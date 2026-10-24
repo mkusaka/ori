@@ -1,0 +1,539 @@
+{
+  "schema_version": 1,
+  "project": "ori",
+  "host": {
+    "system": "Linux",
+    "machine": "x86_64",
+    "python": "3.13.5"
+  },
+  "oracle": {
+    "path": "/usr/bin/git",
+    "sha256": "356db14e102d68a1a37d8a1ac577dfd678d45d46e92f468bef8b7154e7bfdc60",
+    "version": "git version 2.47.3"
+  },
+  "candidate": {
+    "path": "/usr/bin/git",
+    "sha256": "356db14e102d68a1a37d8a1ac577dfd678d45d46e92f468bef8b7154e7bfdc60",
+    "version": "git version 2.47.3"
+  },
+  "summary": {
+    "passed": 25,
+    "failed": 0,
+    "total": 25
+  },
+  "results": [
+    {
+      "case": "init_worktree",
+      "fixture": "empty",
+      "argv": [
+        "init",
+        "-q",
+        "--initial-branch=main"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "init_bare",
+      "fixture": "empty",
+      "argv": [
+        "init",
+        "-q",
+        "--bare",
+        "--initial-branch=main"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "hash_stdin",
+      "fixture": "empty_repo",
+      "argv": [
+        "hash-object",
+        "--stdin"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "30dc7eb343384ec56e496f715bb9ae8c4c507e0edc588b3eec16742ad5e1f6fa",
+        "30dc7eb343384ec56e496f715bb9ae8c4c507e0edc588b3eec16742ad5e1f6fa"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "hash_binary",
+      "fixture": "empty_repo",
+      "argv": [
+        "hash-object",
+        "--stdin"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "5be861726075574469392158f2e757f84268d2b8ee134c98c6db1eaa6a6d6749",
+        "5be861726075574469392158f2e757f84268d2b8ee134c98c6db1eaa6a6d6749"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "hash_write",
+      "fixture": "empty_repo",
+      "argv": [
+        "hash-object",
+        "-w",
+        "--stdin"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "30dc7eb343384ec56e496f715bb9ae8c4c507e0edc588b3eec16742ad5e1f6fa",
+        "30dc7eb343384ec56e496f715bb9ae8c4c507e0edc588b3eec16742ad5e1f6fa"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "hash_file",
+      "fixture": "empty_repo",
+      "argv": [
+        "hash-object",
+        "sample.txt"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "9441b7b2e450588aaf746db17a729fb54a24f43d4b1fa17971bc0a8f9c9b0d7a",
+        "9441b7b2e450588aaf746db17a729fb54a24f43d4b1fa17971bc0a8f9c9b0d7a"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "blob_type",
+      "fixture": "commit",
+      "argv": [
+        "cat-file",
+        "-t",
+        "ce013625030ba8dba906f756967f9e9ca394464a"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "bc103b4a84971ef6459b294a2b98568a2bfb72cded09d4acd1e16366a401f95b",
+        "bc103b4a84971ef6459b294a2b98568a2bfb72cded09d4acd1e16366a401f95b"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "blob_size",
+      "fixture": "commit",
+      "argv": [
+        "cat-file",
+        "-s",
+        "ce013625030ba8dba906f756967f9e9ca394464a"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "06e9d52c1720fca412803e3b07c4b228ff113e303f4c7ab94665319d832bbfb7",
+        "06e9d52c1720fca412803e3b07c4b228ff113e303f4c7ab94665319d832bbfb7"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "blob_pretty",
+      "fixture": "commit",
+      "argv": [
+        "cat-file",
+        "-p",
+        "ce013625030ba8dba906f756967f9e9ca394464a"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+        "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "blob_raw",
+      "fixture": "commit",
+      "argv": [
+        "cat-file",
+        "blob",
+        "ce013625030ba8dba906f756967f9e9ca394464a"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+        "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "commit_pretty",
+      "fixture": "commit",
+      "argv": [
+        "cat-file",
+        "-p",
+        "HEAD"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "d1ae17c9fea9908fbbfb61c4d9a13f314e6ce0efce216482c54fb04a91e2ebc7",
+        "d1ae17c9fea9908fbbfb61c4d9a13f314e6ce0efce216482c54fb04a91e2ebc7"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "tree_pretty",
+      "fixture": "commit",
+      "argv": [
+        "cat-file",
+        "-p",
+        "HEAD^{tree}"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "181b98a3b7a9f5862307c367622d6aed5a3601a5dce4a48ad3dbf596e6fd5f25",
+        "181b98a3b7a9f5862307c367622d6aed5a3601a5dce4a48ad3dbf596e6fd5f25"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "packed_blob",
+      "fixture": "packed",
+      "argv": [
+        "cat-file",
+        "-p",
+        "ce013625030ba8dba906f756967f9e9ca394464a"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+        "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "packed_commit",
+      "fixture": "packed",
+      "argv": [
+        "cat-file",
+        "-p",
+        "HEAD"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "d1ae17c9fea9908fbbfb61c4d9a13f314e6ce0efce216482c54fb04a91e2ebc7",
+        "d1ae17c9fea9908fbbfb61c4d9a13f314e6ce0efce216482c54fb04a91e2ebc7"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "packed_tree",
+      "fixture": "packed",
+      "argv": [
+        "cat-file",
+        "-p",
+        "HEAD^{tree}"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "181b98a3b7a9f5862307c367622d6aed5a3601a5dce4a48ad3dbf596e6fd5f25",
+        "181b98a3b7a9f5862307c367622d6aed5a3601a5dce4a48ad3dbf596e6fd5f25"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "show_ref",
+      "fixture": "commit",
+      "argv": [
+        "show-ref"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "5d53cf38ee27375fbd324a806920bd0d131099c9612bdc46310c6a5c8875b2b8",
+        "5d53cf38ee27375fbd324a806920bd0d131099c9612bdc46310c6a5c8875b2b8"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "show_ref_head",
+      "fixture": "commit",
+      "argv": [
+        "show-ref",
+        "--head"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "c6af281c379e674b3c91fac72a6cc443dd0c9659b8e7819963a7283f0e6a898e",
+        "c6af281c379e674b3c91fac72a6cc443dd0c9659b8e7819963a7283f0e6a898e"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "show_ref_heads",
+      "fixture": "commit",
+      "argv": [
+        "show-ref",
+        "--heads"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "659dfb4fa152728059da608b7f6728d8340af088afef143e7efd2dc0f654c669",
+        "659dfb4fa152728059da608b7f6728d8340af088afef143e7efd2dc0f654c669"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "rev_head",
+      "fixture": "commit",
+      "argv": [
+        "rev-parse",
+        "HEAD"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "26bb064040e269f79cd325473a87c5b9e939e0a5759da147d467f5d6cc4eb385",
+        "26bb064040e269f79cd325473a87c5b9e939e0a5759da147d467f5d6cc4eb385"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "rev_tree",
+      "fixture": "commit",
+      "argv": [
+        "rev-parse",
+        "HEAD^{tree}"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "0001e9de9947a678aecb80279bd6b1d7d8e3364b178178ecbc9a6358a910caa7",
+        "0001e9de9947a678aecb80279bd6b1d7d8e3364b178178ecbc9a6358a910caa7"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "rev_is_worktree",
+      "fixture": "commit",
+      "argv": [
+        "rev-parse",
+        "--is-inside-work-tree"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "a17fcf0a2f50e2d495e4f90ce263410edc183add6c62699a2facbccf60410f74",
+        "a17fcf0a2f50e2d495e4f90ce263410edc183add6c62699a2facbccf60410f74"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "rev_gitdir",
+      "fixture": "commit",
+      "argv": [
+        "rev-parse",
+        "--git-dir"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "fd03f16fc5ad8be70d6e0491fa2e029bc4a31f5b0de6d4adf8e7dd709d23840f",
+        "fd03f16fc5ad8be70d6e0491fa2e029bc4a31f5b0de6d4adf8e7dd709d23840f"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "rev_toplevel",
+      "fixture": "commit",
+      "argv": [
+        "rev-parse",
+        "--show-toplevel"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "edcd185329c5e81d7a1c55291eb3ed04166f008771a0be5ab1915fd837f1cc90",
+        "ef28fb09aa3b1cbab27c194b877c8058e6c4ef09fd3cb6e5abdda1ed88dc6103"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "sha256_hash",
+      "fixture": "sha256",
+      "argv": [
+        "hash-object",
+        "--stdin"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "c36368ebb6b9545c769c519700fe62cf50f9aa8d6a2817516364e7ff3d8aaf99",
+        "c36368ebb6b9545c769c519700fe62cf50f9aa8d6a2817516364e7ff3d8aaf99"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    {
+      "case": "sha256_blob",
+      "fixture": "sha256",
+      "argv": [
+        "cat-file",
+        "-p",
+        "2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4"
+      ],
+      "ok": true,
+      "differences": [],
+      "expected_exit": 0,
+      "actual_exit": 0,
+      "stdout_sha256": [
+        "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+        "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+      ],
+      "stderr_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+# SHA is the exact Git v2.56.0 commit from the strategy investigation.
+# The CI job checks out the immutable version tag; upgrade via reviewed PR.
+[reference]
+name = "git.git"
+version = "v2.56.0"
+commit = "a018953688f1b10bddf91bff8747068f5f4746a4"
+repository = "https://github.com/git/git"
+
+[tracking]
+branches = ["master", "next", "maint"]
+with_breaking_changes = true
+update_mode = "reviewed-pr-only"
+
+[platform]
+required = ["ubuntu-24.04", "macos-15", "macos-15-intel"]
+
+[compatibility]
+product = "ori"
+never_delegate_unsupported_commands = true
+compare = ["stdout-bytes", "stderr-bytes", "exit-status", "loose-object-contents", "refs", "index", "worktree", "pack-files"]

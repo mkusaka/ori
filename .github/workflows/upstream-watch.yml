@@ -1,0 +1,40 @@
+name: Upstream Git change detection
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upstream-master:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Build ori
+        run: cargo build --release
+      - name: Build tracked Git master
+        run: |
+          mkdir -p .build
+          git clone --depth 1 --branch master https://github.com/git/git.git .build/git-master
+          git -C .build/git-master rev-parse HEAD > upstream-commit.txt
+          prefix="$PWD/.build/git-install"
+          make -C .build/git-master -j2 prefix="$prefix" NO_GETTEXT=YesPlease NO_TCLTK=YesPlease NO_PERL=YesPlease NO_CURL=YesPlease NO_EXPAT=YesPlease
+          make -C .build/git-master prefix="$prefix" NO_GETTEXT=YesPlease NO_TCLTK=YesPlease NO_PERL=YesPlease NO_CURL=YesPlease NO_EXPAT=YesPlease install
+      - name: Differential E2E against upstream master (informational)
+        continue-on-error: true
+        run: |
+          python3 tests/e2e.py \
+            --candidate "$PWD/target/release/ori" \
+            --git "$PWD/.build/git-install/bin/git" \
+            --report compat/reports/upstream-master.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ori-upstream-change-report
+          path: |
+            compat/reports/
+            upstream-commit.txt

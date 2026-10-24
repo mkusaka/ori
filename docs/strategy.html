@@ -1,0 +1,1046 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="ori：Linux/macOS対応のRust製Git互換実装に向けた技術戦略・互換性テスト基盤・上流追従・性能評価・ロードマップ。2026年10月24日時点の調査に基づく計画書。">
+  <title>ori | Git互換Rust実装の戦略・戦術・進捗</title>
+  <style>
+:root {
+  color-scheme: light;
+  --bg: #f5f6f6; --paper: #ffffff; --paper-alt: #f9fafb; --ink: #1b2932;
+  --muted: #61727d; --subtle:#85939b; --line: #dfe6e8; --line-strong:#cdd6d8;
+  --accent: #d45c3d; --accent-dim: rgba(212, 92, 61, .09); --green: #357b60;
+  --blue: #426b82; --dark: #17242b; --dark2: #24363f; --code: #192630;
+  --shadow: 0 7px 27px rgba(28,49,60,.045);
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #10191e; --paper:#19262d; --paper-alt:#1d2b33; --ink:#eaf0f1;
+  --muted:#a4b4bc; --subtle:#94a7b0; --line:#35454d; --line-strong:#4c626b;
+  --accent:#ff956f; --accent-dim:rgba(255,149,111,.10); --green:#7dc5a6;
+  --blue:#90b9cc; --shadow: 0 7px 27px rgba(0,0,0,.12);
+}
+* { box-sizing:border-box; }
+html { scroll-behavior:smooth; scroll-padding-top:95px; }
+body { margin:0; background:var(--bg); color:var(--ink); font-family: Inter,-apple-system,BlinkMacSystemFont,"Hiragino Kaku Gothic ProN","Hiragino Sans","Yu Gothic",Meiryo,sans-serif; -webkit-font-smoothing:antialiased; font-size:15px; line-height:1.78; }
+::selection { background:rgba(212,92,61,.24); }
+button,input { font:inherit; }
+button { cursor:pointer; }
+a { color:inherit; }
+a:focus-visible, button:focus-visible, summary:focus-visible { outline:3px solid var(--accent); outline-offset:4px; }
+#scroll-progress { height:3px; width:0; background:var(--accent); position:fixed; top:0; left:0; z-index:300; transition:width .08s linear; }
+.topbar { height:69px; z-index:200; background:var(--paper); border-bottom:1px solid var(--line); position:sticky; top:0; }
+.topbar-inner { max-width:1496px; height:100%; padding:0 35px; margin:auto; display:flex; align-items:center; gap:28px; }
+.brand { display:flex; align-items:center; gap:12px; text-decoration:none; flex-shrink:0; }
+.brand-icon { width:37px;height:37px;display:grid;place-items:center; border-radius:10px; color:#fff; background:#182a32; font-weight:800; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:13px; letter-spacing:-1px; }
+.brand-wordmark { font-size:14px; font-weight:800; letter-spacing:-.04em; line-height:1.2; }
+.brand-wordmark small { display:block; font-size:10px; letter-spacing:.07em; color:var(--muted); font-weight:600; text-transform:uppercase; margin-top:3px; }
+.top-links { display:flex; gap:24px; margin-left:auto; align-items:center; }
+.top-links a { text-decoration:none; color:var(--muted); font-size:12px; font-weight:730; padding:8px 0; }
+.top-links a:hover { color:var(--accent); }
+.header-actions { display:flex;align-items:center;gap:8px;margin-left:15px; }
+.icon-btn { border:1px solid var(--line); background:var(--paper); color:var(--ink); min-height:36px; border-radius:9px; padding:0 12px; font-size:12px; font-weight:750; display:inline-flex; align-items:center; gap:6px; }
+.icon-btn:hover { background:var(--paper-alt); border-color:var(--line-strong); }
+.icon-btn.menubtn {display:none;}
+.hero { max-width:1438px; margin:27px auto 0; padding:0 25px; }
+.hero-inner { background-color:var(--dark); color:#f0f6f6; position:relative; overflow:hidden; border-radius:19px; min-height:410px; isolation:isolate; }
+.hero-inner::before { content:""; position:absolute; inset:0; pointer-events:none; z-index:-1; opacity:.5; background-image:linear-gradient(90deg,rgba(255,255,255,.055) 1px, transparent 1px), linear-gradient(rgba(255,255,255,.055) 1px, transparent 1px); background-size:55px 55px; mask-image:linear-gradient(to left,#000 5%,transparent 94%); }
+.hero-inner::after { content:""; pointer-events:none; position:absolute; width:560px;height:560px;right:-190px;top:-250px;border-radius:50%;background:radial-gradient(circle,rgba(66,121,118,.40), transparent 65%); }
+.hero-grid { display:grid;grid-template-columns:minmax(0,1.3fr) minmax(280px,.7fr); gap:36px; padding:55px 61px 48px; align-items:center; position:relative; }
+.eyebrow { display:flex; align-items:center; gap:10px; font:700 10px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; letter-spacing:.14em; color:#aebdc3; text-transform:uppercase; }
+.eyebrow::before { content:""; width:7px;height:7px;background:#f18b68;border-radius:100%; box-shadow:0 0 0 4px rgba(241,139,104,.12); }
+.hero h1 {font-size:clamp(33px,4vw,58px);letter-spacing:-.075em; line-height:1.24; margin:30px 0 22px; font-weight:790;}
+.hero h1 em { font-style:normal; color:#f28d6e; }
+.hero-lede {max-width:655px;color:#c4d1d6;line-height:1.9;font-size:15px;margin:0 0 29px;}
+.hero-links {display:flex;flex-wrap:wrap;gap:11px;align-items:center;}
+.hero-primary {border-radius:10px;background:#ec8363;color:#1d2529!important;text-decoration:none;font-size:12px;font-weight:850;padding:10px 17px;}
+.hero-primary:hover {background:#ffa486;}
+.hero-plain {color:#d1dce0!important;text-decoration:none;font-size:12px;font-weight:650;padding:10px 14px;border:1px solid rgba(255,255,255,.2);border-radius:10px;}
+.hero-plain:hover {border-color:rgba(255,255,255,.5);}
+.hero-aside {border:1px solid rgba(255,255,255,.16);background:rgba(19,34,41,.7);border-radius:14px;padding:25px 27px;backdrop-filter:blur(8px);position:relative;z-index:1;}
+.hero-aside .title {font-size:10px;color:#a2bbc3;letter-spacing:.15em;font-weight:800;margin:0 0 13px;font-family:ui-monospace,Consolas,monospace;}
+.hero-aside strong {display:block;font-size:20px;line-height:1.45;letter-spacing:-.035em;margin:0 0 18px;}
+.priority-row {display:flex;align-items:center;gap:10px;border-top:1px solid rgba(255,255,255,.12);padding:10px 0;color:#d3dfe2;font-size:12px;font-weight:650;}
+.priority-row:last-child {padding-bottom:0;}
+.priority-row .n {font:650 11px/1 ui-monospace,Consolas,monospace;color:#f2a189;}
+.priority-arrow {color:#748d96;margin-left:auto;}
+.hero-foot {border-top:1px solid rgba(255,255,255,.1); padding:14px 61px 18px; display:flex; gap:17px;flex-wrap:wrap; align-items:center; font-size:11px;color:#abc0c8;letter-spacing:.02em;}
+.hero-foot b{color:#eff4f5;font-weight:650;}
+.hero-foot .sep {width:1px;height:12px;background:rgba(255,255,255,.22);}
+.frame { max-width:1450px; padding:0 29px 85px; margin:0 auto; display:grid;grid-template-columns:226px minmax(0,1fr); gap:35px; align-items:start; }
+.sidebar { position:sticky; top:83px; max-height:calc(100vh - 101px); overflow:auto; padding:28px 5px 30px 0; scrollbar-width:thin; scrollbar-color:var(--line-strong) transparent; }
+.sidebar-head {padding:0 10px 18px;border-bottom:1px solid var(--line);margin-bottom:15px; }
+.sidebar-head h2 {font-size:11px;letter-spacing:.13em;color:var(--muted);font-weight:800;margin:0;}
+.sidebar-head p {font-size:11px;color:var(--subtle);margin:5px 0 0;line-height:1.55;}
+.toc-group {margin-bottom:18px;}
+.toc-group-label {font-size:10px;font-weight:800;letter-spacing:.085em;color:var(--subtle);padding:0 10px;margin:0 0 5px;}
+.toc-link {display:flex;align-items:center;gap:9px;min-height:34px;text-decoration:none;border-radius:8px;padding:6px 9px;color:var(--muted);font-size:12px;font-weight:650;line-height:1.4;transition:background .1s,color .1s;}
+.toc-link:hover {background:var(--paper);color:var(--ink);}
+.toc-link.active {color:var(--accent);background:var(--accent-dim);}
+.toc-dot {height:5px;width:5px;border-radius:100%;background:var(--line-strong);flex-shrink:0;}
+.toc-link.active .toc-dot{background:var(--accent);}
+.toc-meta {font-size:10px;color:var(--subtle);padding:12px 10px 0;line-height:1.75;border-top:1px solid var(--line);}
+.toc-meta code {background:var(--paper);padding:3px 5px;border-radius:4px;font-size:10px;}
+.content {min-width:0;padding-top:35px;}
+.overview {margin-bottom:43px;}
+.section-kicker {font:760 11px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.14em;color:var(--accent);text-transform:uppercase;}
+.overview h2 {font-size:clamp(24px,2.6vw,34px);line-height:1.42;letter-spacing:-.055em;margin:14px 0 14px;}
+.overview > p {color:var(--muted);font-size:14px;margin:0 0 23px;line-height:1.9;}
+.summary-grid {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:23px 0 24px;}
+.summary-card {border:1px solid var(--line);background:var(--paper);border-radius:12px;padding:19px 19px 17px;box-shadow:var(--shadow);}
+.summary-card .mini {font-size:10px;color:var(--muted);letter-spacing:.09em;font-weight:800;margin-bottom:10px;}
+.summary-card strong {display:block;font-size:20px;line-height:1.42;letter-spacing:-.04em;word-break:break-word;}
+.summary-card p {font-size:11px;line-height:1.7;color:var(--muted);margin:8px 0 0;}
+.process-band {background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:20px;}
+.process-title {font-weight:780;font-size:13px;letter-spacing:-.025em;margin-bottom:13px;}
+.process-steps {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:5px;}
+.process-step {position:relative;padding:13px 8px 12px;border-radius:7px;background:var(--paper-alt);text-align:center;min-height:76px;}
+.process-step::after {content:'›';position:absolute;right:-8px;top:29px;z-index:2;color:var(--accent);font-weight:900;font-size:18px;}
+.process-step:last-child::after {display:none;}
+.process-step .n {display:block;color:var(--accent);font:730 9px ui-monospace,Consolas,monospace;margin-bottom:4px;}
+.process-step b {font-size:12px;white-space:nowrap;}
+.notice {border-left:3px solid var(--accent);padding:13px 16px;background:var(--accent-dim);border-radius:0 8px 8px 0;font-size:12px;line-height:1.8;margin-top:18px;}
+.notice strong {font-weight:800;}
+.doc-section {background:var(--paper);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);padding:36px clamp(18px,3vw,43px) 37px; margin-bottom:18px;scroll-margin-top:86px;overflow:hidden; }
+.chapter-kicker {font:800 10px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.11em;color:var(--accent);text-transform:uppercase;margin-bottom:12px;}
+.doc-section h2.chapter-title {font-size:clamp(23px,2.4vw,31px);font-weight:780;letter-spacing:-.06em;line-height:1.46;margin:0 0 24px;padding:0 0 20px;border-bottom:1px solid var(--line);}
+.doc-section h3 {font-size:18px;letter-spacing:-.045em;line-height:1.5; margin:32px 0 13px; scroll-margin-top:100px;}
+.doc-section h3::before {content:"";display:inline-block;width:7px;height:16px;border-radius:2px;background:var(--accent);margin-right:11px;vertical-align:-1px;}
+.doc-section p {margin:0 0 16px;font-size:13px;line-height:1.97;overflow-wrap:anywhere;}
+.doc-section p:last-child {margin-bottom:0;}
+.doc-section strong {font-weight:800;}
+.doc-section > ul, .doc-section > ol {padding-left:1.65em;margin:13px 0 23px;}
+.doc-section li {font-size:13px;line-height:1.86; margin:6px 0;}
+.doc-section li::marker {color:var(--accent);font-weight:700;}
+.doc-section p a:not(.source-ref), .doc-section li a:not(.source-ref) {color:var(--accent);text-underline-offset:3px;}
+.doc-section :not(pre) > code {display:inline-block;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.88em;line-height:1.6;background:var(--paper-alt);border:1px solid var(--line);color:var(--ink);padding:0 5px;border-radius:5px;word-break:break-all;}
+.source-ref {font:750 10px/1 ui-monospace,Consolas,monospace;background:var(--accent-dim);color:var(--accent)!important;border-radius:4px;padding:3px 5px;text-decoration:none;white-space:nowrap;}
+.source-ref:hover{text-decoration:underline;}
+.table-scroll {overflow-x:auto;max-width:100%;margin:20px 0 25px;border:1px solid var(--line);border-radius:9px;scrollbar-width:thin;}
+.data-table {border-collapse:collapse;width:100%;min-width:580px;font-size:12px;line-height:1.78;}
+.data-table thead {background:var(--paper-alt);}
+.data-table th {text-align:left;font-size:11px;letter-spacing:-.01em;color:var(--ink);padding:12px 14px;font-weight:800;border-bottom:1px solid var(--line-strong);white-space:nowrap;}
+.data-table td {padding:12px 14px;vertical-align:top;border-bottom:1px solid var(--line);}
+.data-table tr:last-child td {border-bottom:0;}
+.data-table tr:hover td {background:var(--accent-dim);}
+.data-table td:first-child {font-weight:740;min-width:118px;}
+.data-table code {white-space:normal;}
+.code-panel {background:var(--code);border:1px solid #334651;border-radius:10px;overflow:hidden;margin:21px 0 24px;}
+.code-toolbar {display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:35px;padding:7px 12px;background:#21313c;border-bottom:1px solid #344652;}
+.code-label {font:700 10px ui-monospace,Consolas,monospace;color:#97b3be;letter-spacing:.1em;}
+.copy-btn {color:#c3d6de;border:1px solid #48606b;background:transparent;font-size:10px;border-radius:6px;padding:4px 10px;}
+.copy-btn:hover{background:#304754;}
+.copy-btn.copied{color:#a2e7c6;border-color:#74b899;}
+.code-panel pre {padding:17px 18px;margin:0;overflow-x:auto;color:#d6e5e9;font:12px/1.7 ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;tab-size:2;white-space:pre;}
+.code-panel pre code {font:inherit;background:none;border:0;padding:0;color:inherit;}
+.example-details {border:1px solid var(--line);border-radius:10px;padding:0 18px;margin:12px 0;background:var(--paper-alt);}
+.example-details summary {cursor:pointer;list-style:none;padding:17px 1px;display:flex;justify-content:space-between;align-items:center;gap:15px;}
+.example-details summary::-webkit-details-marker {display:none;}
+.example-details summary strong {display:block;font-size:13px;}
+.example-details summary small {display:block;font-size:11px;color:var(--muted);margin-top:3px;}
+.details-indicator {font-size:22px;line-height:1;color:var(--muted);font-weight:400;}
+.example-details[open] .details-indicator {transform:rotate(45deg);}
+.example-details > .code-panel {margin:0 0 18px;}
+.references {margin-top:20px;}
+.refs-header {margin-bottom:20px;}
+.refs-header h2 {font-size:25px;letter-spacing:-.05em;margin:0 0 9px;}
+.refs-header p {font-size:12px;color:var(--muted);margin:0;max-width:760px;line-height:1.9;}
+.ref-list {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));padding:0;list-style:none;gap:8px;}
+.ref-card {background:var(--paper);border:1px solid var(--line);border-radius:9px;list-style:none;scroll-margin-top:90px;}
+.ref-card:target{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-dim);}
+.ref-card a {display:flex;align-items:flex-start;gap:10px;padding:11px 13px;text-decoration:none;min-height:57px;}
+.ref-card a:hover {background:var(--paper-alt);border-radius:9px;}
+.ref-badge {display:inline-block;color:var(--accent);font:750 10px/1.6 ui-monospace,Consolas,monospace;flex-shrink:0;}
+.ref-title {color:var(--ink);font-size:11px;line-height:1.5;flex:1;overflow-wrap:anywhere;}
+.ref-arrow {color:var(--subtle);font-size:11px;}
+.footer {border-top:1px solid var(--line);padding:30px 0 0;margin-top:38px;display:flex;justify-content:space-between;align-items:center;gap:18px;font-size:11px;color:var(--muted);}
+.footer strong {font-weight:800;color:var(--ink);}
+.to-top {position:fixed;right:23px;bottom:22px;background:var(--dark);color:#fff;border:0;width:42px;height:42px;border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.16);display:grid;place-items:center;z-index:50;opacity:0;transform:translateY(8px);pointer-events:none;transition:opacity .2s,transform .2s;font-size:21px;}
+.to-top.show {opacity:1;pointer-events:auto;transform:none;}
+.mobile-scrim {display:none;}
+@media (min-width:1500px){.frame {grid-template-columns:260px minmax(0,1fr);gap:40px;}.content{max-width:1090px;}}
+@media (max-width:1040px) {
+ .hero-grid {padding:41px 40px 37px;grid-template-columns:1fr 285px;gap:17px;}
+ .hero-foot{padding-left:40px;padding-right:40px;}
+ .frame {grid-template-columns:190px minmax(0,1fr);gap:20px;padding:0 23px 65px;}
+ .sidebar {font-size:11px;}
+ .top-links {gap:12px;}
+}
+@media (max-width:800px) {
+ .topbar-inner{padding:0 18px;gap:11px;}
+ .top-links{display:none;}
+ .header-actions{margin-left:auto;}
+ .icon-btn.menubtn{display:inline-flex;}
+ .hero {margin-top:12px;padding:0 12px;}
+ .hero-grid {grid-template-columns:1fr;padding:35px 28px 24px;}
+ .hero h1 {font-size:clamp(30px,6vw,43px);margin:20px 0 17px;}
+ .hero-aside {padding:18px 22px;}
+ .hero-aside strong {font-size:16px;margin-bottom:12px;}
+ .priority-row{padding:7px 0;}
+ .hero-foot {padding:13px 28px;gap:8px 12px;}
+ .hero-foot .sep {display:none;}
+ .frame {display:block;padding:0 15px 50px;}
+ .content {padding-top:26px;}
+ .sidebar {position:fixed;z-index:211;left:0;top:0;bottom:0;height:100dvh;max-height:none;background:var(--paper);width:min(310px,84vw);padding:32px 15px;overflow-y:auto;box-shadow:15px 0 40px rgba(0,0,0,.18);transform:translateX(-110%);transition:transform .22s;}
+ body.nav-open .sidebar {transform:translateX(0);}
+ body.nav-open .mobile-scrim{display:block;position:fixed;inset:0;background:rgba(2,13,19,.46);z-index:210;}
+ body.nav-open {overflow:hidden;}
+ .summary-grid {grid-template-columns:1fr 1fr;}
+ .summary-card:last-child{grid-column:span 2;}
+ .process-steps {grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;}
+ .process-step:nth-child(3)::after{display:none;}
+ .doc-section {padding:27px 21px;}
+}
+@media (max-width:500px) {
+ .brand-wordmark small{display:none;}
+ .brand-wordmark{font-size:12px;}
+ .brand-icon{width:31px;height:31px;}
+ .topbar {height:61px;}
+ .topbar-inner{gap:9px;}
+ .icon-btn{padding:0 9px;min-height:33px;}
+ .icon-btn.printbtn{display:none;}
+ .hero-grid{padding:30px 20px 21px;}
+ .hero h1{font-size:32px;}
+ .hero-lede{font-size:13px;}
+ .hero-aside{padding:18px;}
+ .hero-foot{padding:12px 20px;}
+ .frame{padding:0 11px 40px;}
+ .overview h2{font-size:26px;}
+ .summary-grid{grid-template-columns:1fr;gap:9px;}
+ .summary-card:last-child{grid-column:auto;}
+ .summary-card{padding:15px;}
+ .process-band{padding:15px 12px;}
+ .process-steps{grid-template-columns:repeat(2,minmax(0,1fr));}
+ .process-step:nth-child(3)::after{display:block;}
+ .process-step:nth-child(2n)::after{display:none;}
+ .doc-section{padding:24px 17px;}
+ .doc-section h2.chapter-title{font-size:23px;}
+ .doc-section h3{font-size:16px;}
+ .ref-list{grid-template-columns:1fr;}
+ .footer{flex-direction:column;align-items:flex-start;}
+ .to-top{right:14px;bottom:14px;}
+}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto;}*,*::before,*::after{transition:none!important;}}
+@media print {
+ :root {color-scheme:light!important; --bg:#fff;--paper:#fff;--ink:#111;--muted:#555;--line:#ddd;--paper-alt:#fafafa;--accent:#ad4e37;--accent-dim:#f6ece9;}
+ html{scroll-behavior:auto;}
+ body{background:#fff;font-size:11px;}
+ .topbar,.sidebar,.to-top,.mobile-scrim,#scroll-progress,.hero-links,.copy-btn{display:none!important;}
+ .hero{padding:0;margin:0;max-width:none;}
+ .hero-inner{border-radius:0;min-height:0;background:#fff!important;color:#111!important;}
+ .hero-inner::before,.hero-inner::after{display:none;}
+ .hero-grid{display:block;padding:12px 0 8px;}
+ .hero h1{color:#111;font-size:31px;margin:12px 0;}
+ .hero h1 em {color:#ad4e37;}
+ .hero-lede,.eyebrow {color:#444;}
+ .hero-aside{display:none;}
+ .hero-foot{padding:8px 0;color:#555;border-color:#bbb;}
+ .hero-foot b{color:#111;}
+ .frame{display:block;padding:0;max-width:none;}
+ .content{padding:0;}
+ .summary-grid{grid-template-columns:repeat(3,1fr);}
+ .doc-section{border:0;border-top:1px solid #ddd;box-shadow:none;padding:23px 0;break-inside:auto;}
+ .doc-section h2,.doc-section h3{break-after:avoid;}
+ .code-panel{break-inside:avoid;}
+ .code-panel pre{white-space:pre-wrap;color:#111;background:#f2f3f3;}
+ .code-panel,.code-toolbar{background:#eee;color:#111;border-color:#ccc;}
+ .code-label{color:#444;}
+ .table-scroll{overflow:visible;border:1px solid #ccc;}
+ .data-table{min-width:0;font-size:10px;}
+ .data-table th,.data-table td{padding:6px;}
+ .ref-list{grid-template-columns:1fr 1fr;}
+ .example-details:not([open]) > .code-panel{display:block;}
+ .example-details > summary {display:none;}
+ .example-details:not([open]):before {content:"契約TOML例";font-weight:700;}
+ @page {size:A4;margin:15mm 14mm;}
+}
+</style>
+</head>
+<body>
+<div id="scroll-progress" aria-hidden="true"></div>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="#top" aria-label="ページ先頭へ"><span class="brand-icon">ori</span><span class="brand-wordmark">ori<small>RUST × GIT / 2026.10.24</small></span></a>
+    <nav class="top-links" aria-label="主要セクション">
+      <a href="#architecture">アーキテクチャ</a>
+      <a href="#harness">互換性基盤</a>
+      <a href="#tracking">上流追従</a>
+      <a href="#roadmap">ロードマップ</a><a href="#implementation">実装状況</a>
+    </nav>
+    <div class="header-actions">
+      <button id="print-button" type="button" class="icon-btn printbtn" aria-label="印刷する">印刷 / PDF</button>
+      <button id="theme-toggle" type="button" class="icon-btn" aria-label="テーマを変更">☾</button>
+      <button id="menu-toggle" type="button" class="icon-btn menubtn" aria-label="目次を開く" aria-expanded="false" aria-controls="page-toc">目次 ≡</button>
+    </div>
+  </div>
+</header>
+<div id="mobile-scrim" class="mobile-scrim" aria-hidden="true"></div>
+<section class="hero" id="top" aria-labelledby="hero-heading">
+  <div class="hero-inner">
+    <div class="hero-grid">
+      <div>
+        <div class="eyebrow">ORI · RUST GIT IMPLEMENTATION &nbsp;/&nbsp; 2026.10.24</div>
+        <h1 id="hero-heading">ori<br><em>Gitを互換のまま速くする。</em></h1>
+        <p class="hero-lede">Linux・macOSを初期対象に、GitのCLI・リポジトリ形式・外部連携を守りながらRustでフルスクラッチ実装する。全機能を最終目標とし、実装本体とGit差分E2Eを並行して拡張する。</p>
+        <div class="hero-links">
+          <a class="hero-primary" href="#roadmap">ロードマップを見る <span aria-hidden="true">↗</span></a>
+          <a class="hero-plain" href="#first-prs">初期PRを見る</a>
+          <a class="hero-plain" href="#sources">調査ソース</a>
+        </div>
+      </div>
+      <div class="hero-aside">
+        <div class="title">DECISION ORDER</div>
+        <strong>速さより先に、<br>正しく置き換えられること。</strong>
+        <div class="priority-row"><span class="n">01</span><span>データ安全性</span><span class="priority-arrow">最優先</span></div>
+        <div class="priority-row"><span class="n">02</span><span>宣言範囲の互換性</span></div>
+        <div class="priority-row"><span class="n">03</span><span>性能</span></div>
+        <div class="priority-row"><span class="n">04</span><span>機能拡張</span></div>
+      </div>
+    </div>
+    <div class="hero-foot"><span>BASELINE CANDIDATE <b>Git v2.56.0</b></span><span class="sep"></span><span>INITIAL OS <b>Linux + macOS</b></span><span class="sep"></span><span>STATUS <b>初期コード＋比較E2E基盤あり／Rust本体未検証</b></span></div>
+  </div>
+</section>
+<div class="frame">
+  <aside class="sidebar" id="page-toc" aria-label="ページ目次">
+    <div class="sidebar-head"><h2>CONTENTS</h2><p>設計から実装順序まで、全章を収録</p></div>
+    <div class="toc-group"><a class="toc-link" href="#overview"><span class="toc-dot"></span><span>一目でわかる全体像</span></a><a class="toc-link" href="#implementation"><span class="toc-dot"></span><span>ori初期コード・E2E</span></a></div>
+    <div class="toc-group"><div class="toc-group-label">全体・前提</div><a class="toc-link" href="#conclusion"><span class="toc-dot"></span><span>結論</span></a><a class="toc-link" href="#targets"><span class="toc-dot"></span><span>調査対象</span></a><a class="toc-link" href="#policy"><span class="toc-dot"></span><span>基本方針</span></a><a class="toc-link" href="#code-review"><span class="toc-dot"></span><span>ソース調査</span></a></div><div class="toc-group"><div class="toc-group-label">互換性の仕組み</div><a class="toc-link" href="#compatibility"><span class="toc-dot"></span><span>互換性の定義</span></a><a class="toc-link" href="#architecture"><span class="toc-dot"></span><span>アーキテクチャ</span></a><a class="toc-link" href="#harness"><span class="toc-dot"></span><span>互換性基盤</span></a><a class="toc-link" href="#upstream-tests"><span class="toc-dot"></span><span>公式テスト</span></a></div><div class="toc-group"><div class="toc-group-label">試験・追従・性能</div><a class="toc-link" href="#matrix"><span class="toc-dot"></span><span>試験マトリクス</span></a><a class="toc-link" href="#tracking"><span class="toc-dot"></span><span>上流追従</span></a><a class="toc-link" href="#safety"><span class="toc-dot"></span><span>安全性</span></a><a class="toc-link" href="#performance"><span class="toc-dot"></span><span>高速化</span></a></div><div class="toc-group"><div class="toc-group-label">実行・品質</div><a class="toc-link" href="#roadmap"><span class="toc-dot"></span><span>ロードマップ</span></a><a class="toc-link" href="#first-prs"><span class="toc-dot"></span><span>初期PR</span></a><a class="toc-link" href="#quality"><span class="toc-dot"></span><span>品質ゲート</span></a><a class="toc-link" href="#license"><span class="toc-dot"></span><span>ライセンス</span></a><a class="toc-link" href="#success"><span class="toc-dot"></span><span>成否の判定</span></a></div>
+    <div class="toc-group"><div class="toc-group-label">付録</div><a class="toc-link" href="#examples"><span class="toc-dot"></span><span>宣言ファイルの例</span></a><a class="toc-link" href="#sources"><span class="toc-dot"></span><span>出典・実コード</span></a></div>
+    <div class="toc-meta">コード参照はコミットに固定<br><code>Git 7e34d817…</code></div>
+  </aside>
+  <main class="content" id="main">
+    <section class="overview" id="overview" aria-labelledby="overview-title">
+      <div class="section-kicker">00 / EXECUTIVE OVERVIEW</div>
+      <h2 id="overview-title">実装と互換性基盤を、<br>同じ速度で育てる。</h2>
+      <p>Git本体を模倣するだけでは、継続的な互換性は守れない。固定した契約を回帰検証しながら、新しいGitとの差を検出・分類・再現し、段階的に対応する。性能は同じ動作・安全性を確保したうえで測定する。</p>
+      <div class="summary-grid">
+        <div class="summary-card"><div class="mini">FIRST DELIVERABLE</div><strong>compat-runner</strong><p>最小比較runnerを実装。Git同士の25ケース一致と故意の差分検出を確認。</p></div>
+        <div class="summary-card"><div class="mini">INITIAL ARCHITECTURE</div><strong>2 Rust crates + E2E</strong><p>ori-core / ori-cli + Python比較テスト。拡張時にplatform等を分割。</p></div>
+        <div class="summary-card"><div class="mini">DEFINITION OF DONE</div><strong>互換 × 安全 × 計測</strong><p>対応済み契約の回帰ゼロ。Gitとの相互運用。公平な性能比較。</p></div>
+      </div>
+      <div class="process-band">
+        <div class="process-title">上流が変わり続ける前提の互換性サイクル</div>
+        <div class="process-steps">
+          <div class="process-step"><span class="n">01</span><b>基準を固定</b></div>
+          <div class="process-step"><span class="n">02</span><b>差分を検出</b></div>
+          <div class="process-step"><span class="n">03</span><b>原因を分類</b></div>
+          <div class="process-step"><span class="n">04</span><b>再現を縮小</b></div>
+          <div class="process-step"><span class="n">05</span><b>実装を修正</b></div>
+          <div class="process-step"><span class="n">06</span><b>基準を承認</b></div>
+        </div>
+      </div>
+      <div class="notice"><strong>資料の位置づけ：</strong>2026年10月24日の設計資料に、oriの初期実装を反映。Rust実装（限定的なGit操作）、比較runner、Linux/macOS CI定義を作成。比較runnerはGit対Gitで自己検証済み。Rust/Cargoがこの作業環境になく、Rust本体のビルド、GitとのE2E、性能測定は未実施。</div>
+    </section>
+
+    <section class="doc-section" id="implementation" aria-labelledby="ori-current">
+      <div class="chapter-kicker">IMPLEMENTATION / 2026.10.24</div>
+      <h2 class="chapter-title" id="ori-current">ori：現在の実装範囲</h2>
+      <p><strong>Linux・macOSの両方が初期の必須検証環境。</strong> 全Git機能を最終目標に置くが、現時点では限定実装。未実装コマンドから本家Gitへの隠れたフォールバックは行わない。</p>
+      <div class="summary-grid">
+        <div class="summary-card"><div class="mini">RUST CODE</div><strong>ori-core / ori-cli</strong><p>init、hash-object、cat-file、rev-parse、show-refの限定実装。loose/pack読み込みはRustで処理。</p></div>
+        <div class="summary-card"><div class="mini">DIFFERENTIAL E2E</div><strong>25 cases</strong><p>stdout / stderr / exit / .git状態・作業ツリーを独立fixtureから比較。自己検証済み。</p></div>
+        <div class="summary-card"><div class="mini">PLATFORM MATRIX</div><strong>Linux + 2×macOS</strong><p>Ubuntu 24.04、macOS 15 ARM64、macOS 15 Intel。CI設定は用意したが未実行。</p></div>
+      </div>
+      <div class="notice"><strong>検証上の制約：</strong>この環境にRust/Cargoがないため、Rustコードは未コンパイル。25件一致はあくまでGit対Gitで確認したテスト基盤の結果であり、ori本体がGit互換になったことを示さない。</div>
+      <div class="code-panel"><div class="code-head"><span>ローカルで実行するテスト</span><button class="copy-code" type="button">コピー</button></div><pre><code>cargo build --workspace
+cargo test --workspace
+python3 tests/e2e.py --self-test
+python3 tests/e2e.py --candidate target/debug/ori --git "$(command -v git)"</code></pre></div>
+      <p>対応範囲の機械可読台帳は <code>compat/features.toml</code>、基準GitとOSの固定設定は <code>compat/targets.lock.toml</code>、CIは <code>.github/workflows/compat.yml</code> にまとめた。</p>
+    </section>
+    <article class="document" aria-label="詳細戦略・戦術"><section class="doc-section" id="conclusion"><div class="chapter-kicker">00 / 結論</div><h2 class="chapter-title">結論</h2><p>GitロジックをRustでフルスクラッチ実装する。同時に、Git本体の変更を検知・分類・再現・取り込む互換性基盤を作る。長期目標はCLI、リポジトリ形式、外部プロトコルのGit互換であり、初期リリースでは検証済みの対応範囲を明示する。</p><p>優先順位は <strong>データ安全性 → 宣言した範囲の互換性 → 性能 → 機能拡張</strong>。これは機能追加を止める順序ではなく、変更を受け入れる際の優先順位である。互換性基盤だけを際限なく作らず、最小ハーネスの直後から小さな実装を縦に通す。</p><p>この文書は上流ソースの読解に基づく実行計画である。oriの初期コードと比較runnerは作成した。比較runnerはGit対Gitで自己検証済みだが、Rust本体のコンパイル・Git対oriのE2E・速度測定は未実施。長期スコープの全機能互換は現時点では達成していない。</p></section><section class="doc-section" id="targets"><div class="chapter-kicker">01 / 調査対象</div><h2 class="chapter-title">0. 調査対象を固定する</h2><div aria-label="表（横にスクロールできます）" class="table-scroll" role="region" tabindex="0"><table class="data-table">
+<thead>
+<tr>
+<th>対象</th>
+<th>確認した版・コミット</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Git安定版</td>
+<td>v2.56.0 / <code>a018953688f1b10bddf91bff8747068f5f4746a4</code></td>
+<td>初期CLI互換基準の推奨候補</td>
+</tr>
+<tr>
+<td>Git上流master</td>
+<td><code>7e34d8174dcda3435d1404c9a30bef46afe6c13e</code></td>
+<td>今回の実装・テストコードの読解対象</td>
+</tr>
+<tr>
+<td>gitoxide main</td>
+<td><code>0b9572d8c201629918c33037d3e7750d6cddee7b</code></td>
+<td>Rustのデータ配置・並列化設計の参考</td>
+</tr>
+</tbody>
+</table></div><p>Git公式サイトは調査時点の最新ソースリリースとして2.56.0（2026-09-28）を掲載している。v2.56.0のタグオブジェクトと参照先コミットも確認した。上流masterは開発版であって安定版ではない。初期基準としての採用は、本プロジェクトで同じ版をビルドし、環境の自己検証を通してから確定する。<a class="source-ref" href="#ref-s1" title="出典 S1">S1</a><a class="source-ref" href="#ref-s2" title="出典 S2">S2</a><a class="source-ref" href="#ref-s3" title="出典 S3">S3</a></p><p>gitoxideは完全なGit CLI再現を非目標としている。今回はその方針を引き継がず、実装上の知見だけを参考にする。<a class="source-ref" href="#ref-s4" title="出典 S4">S4</a></p></section><section class="doc-section" id="policy"><div class="chapter-kicker">02 / 基本方針</div><h2 class="chapter-title">1. 固定する方針と、まだ固定しないこと</h2><h3 id="policy-1">1.1 固定する方針</h3><div aria-label="表（横にスクロールできます）" class="table-scroll" role="region" tabindex="0"><table class="data-table">
+<thead>
+<tr>
+<th>項目</th>
+<th>方針</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Gitロジック</td>
+<td>objects、pack、refs、index、config、pathspec、ignore、diff、transportを自前実装</td>
+</tr>
+<tr>
+<td>基礎依存</td>
+<td>ハッシュ、圧縮、TLS、OS呼び出し、テスト用ライブラリ等は利用可能。バージョンとライセンスを監査</td>
+</tr>
+<tr>
+<td>gitoxide / libgit2</td>
+<td>本体のGit処理には依存しない。参考資料・比較対象として利用</td>
+</tr>
+<tr>
+<td>CLI</td>
+<td>ターゲットGitの引数、設定、環境変数、出力、終了状態、外部連携を契約化</td>
+</tr>
+<tr>
+<td>データ</td>
+<td>標準Gitが扱える既存形式を維持。自動的な形式移行はしない</td>
+</tr>
+<tr>
+<td>C ABI</td>
+<td>初期対象外。テストを流用するためだけにGit内部ABIを再現しない</td>
+</tr>
+<tr>
+<td>公式Gitへの委譲</td>
+<td>製品の未対応処理を隠す自動委譲は禁止。試験fixture生成・基準実装としての実行は明示的に許可</td>
+</tr>
+<tr>
+<td>不明な機能</td>
+<td>成功や「変更なし」に見せず、安全に拒否。拒否は互換対応済みには数えない</td>
+</tr>
+<tr>
+<td>高速化</td>
+<td>同じ意味・安全性を維持する最適化を優先。変更した設定・永続状態・資源消費も検証する</td>
+</tr>
+</tbody>
+</table></div><h3 id="policy-2">1.2 提案する初期スコープ</h3><p>Linuxに加えてmacOS（Apple Silicon／Intel）も初期からビルド・互換E2E・安全性検証の必須対象にする。Linux専用のパス・ロック仕様をcoreに埋め込まず、OS固有の失敗ケースも追跡する。Windowsは後続スコープとする。</p><p>「完全互換」は長期目標であり、最初のリリースの完成条件ではない。初期版は別の実行名で配布し、検証用環境でのみ<code>git</code>として実行する。コマンド名だけでなく、オプション・保存形式・環境の組み合わせを対応範囲として公開する。</p><h3 id="policy-3">1.3 後で決める事項</h3><p>製品名はoriで確定。正式ライセンス、最低対応Git世代、具体的な性能SLO、チーム編成は未確定とする。ただし最低対応世代は、書き込み機能を公開する前に必ず決める。時期はカレンダーではなく後述の完了条件で管理する。</p></section><section class="doc-section" id="code-review"><div class="chapter-kicker">03 / ソース調査</div><h2 class="chapter-title">2. 実コードから得た設計上の判断</h2><div aria-label="表（横にスクロールできます）" class="table-scroll" role="region" tabindex="0"><table class="data-table">
+<thead>
+<tr>
+<th>読んだコード</th>
+<th>確認した事項</th>
+<th>本プロジェクトでの判断</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>git.c::handle_options()</code></td>
+<td><code>--exec-path</code>、pager、<code>--git-dir</code>、<code>--work-tree</code>、<code>-c</code>等をコマンド前に処理</td>
+<td>CLIは単なるsubcommand parserではない。実行コンテキストを先に定義する</td>
+</tr>
+<tr>
+<td><code>builtin/commit.c::cmd_status()</code></td>
+<td>設定解決→pathspec→index読込・refresh→任意ロック→収集→index更新→表示</td>
+<td>statusの表示だけ合っても不十分。index副作用と任意ロックを独立検証</td>
+</tr>
+<tr>
+<td><code>read-cache.c::ie_match_stat()</code></td>
+<td>skip-worktree、assume-valid、fsmonitor、intent-to-add、racy timestampで分岐</td>
+<td>「mtimeとサイズが同じならclean」という独自簡略化は禁止</td>
+</tr>
+<tr>
+<td><code>repo-settings.c::prepare_repo_settings()</code></td>
+<td>feature設定から既定値を変更し、個別設定で上書き</td>
+<td>高速な既定値と明示設定を区別。設定優先順位を独立モジュール化</td>
+</tr>
+<tr>
+<td><code>lockfile.h</code></td>
+<td><code>.lock</code>を排他的作成し、更新後renameする書込み方式</td>
+<td>標準Gitと同じロック資源に参加。Rust内Mutexだけでは不十分</td>
+</tr>
+<tr>
+<td><code>t/test-lib.sh</code>、<code>t/README</code></td>
+<td>PATHとGIT_EXEC_PATHの再設定、test-toolの利用、初期git init、インストール不備時の混在</td>
+<td>プロセス経路監査、strict lane、fixture-assisted laneが必要</td>
+</tr>
+<tr>
+<td><code>t/t7508-status.sh</code></td>
+<td>statusテストの準備がconfig、init、checkout、add、commit、branchに依存</td>
+<td>status単独実装で無改変のファイル全体が通るとは想定しない</td>
+</tr>
+<tr>
+<td><code>t/t1006-cat-file.sh</code></td>
+<td>不正なオプション組合せの終了コード129と診断も検証</td>
+<td>成功系だけでなくparser・失敗系から契約化する</td>
+</tr>
+<tr>
+<td>gitoxide <code>gix-status/.../function.rs</code></td>
+<td>chunk処理、worker別buffer、pathspec絞込み、racy判定、syscall/byte数等の計数</td>
+<td>並列化の前に処理量を減らし、最初から計数できる構造にする</td>
+</tr>
+</tbody>
+</table></div><p>根拠: <a class="source-ref" href="#ref-s5" title="出典 S5">S5</a>〜<a class="source-ref" href="#ref-s14" title="出典 S14">S14</a>。</p><p>特に<code>git status -h</code>を壊れた設定のリポジトリでも表示するテストがある。全コマンドについて「まず設定を全部読んでから引数を処理する」という一律の構造は採用しない。<a class="source-ref" href="#ref-s10" title="出典 S10">S10</a></p></section><section class="doc-section" id="compatibility"><div class="chapter-kicker">04 / 互換性の定義</div><h2 class="chapter-title">3. 「互換」の定義</h2><h3 id="compatibility-1">3.1 三つの基準を分ける</h3><ol>
+<li><strong>CLI基準</strong>: 製品リリースごとに一つのGitコミットを固定する。</li>
+<li><strong>データ相互運用範囲</strong>: hash、refs backend、index形式、拡張、読み書き方向、相手実装・版を列挙する。</li>
+<li><strong>追跡対象</strong>: 安定版更新、master、next、将来の破壊的変更を有効にしたビルドを監視する。</li>
+</ol><p>「最新Gitと同じ」ことと「すべての過去Gitと同じデフォルト」は同時には成立しない場合がある。旧版とのデータ相互運用を維持しつつ、CLI基準の更新はレビューしたリリース変更として扱う。</p><h3 id="compatibility-2">3.2 契約はコマンドより細かい単位にする</h3><p>例: <code>status/porcelain-v1-z/sha1/files/full-index/linux/local-fs</code>。</p><p>各契約に、対象argv、設定、環境、入力、前提となる機能、比較器、許容差、上流の根拠、対応状態、例外、担当を記録する。</p><p>対応状態は<code>planned</code>、<code>implemented</code>、<code>verified</code>、<code>unsupported</code>を区別する。既知の不具合はverifiedに含めない。未対応形式を拒否することは安全性の達成であって、その形式の互換性達成ではない。</p><h3 id="compatibility-3">3.3 何を一致させるか</h3><div aria-label="表（横にスクロールできます）" class="table-scroll" role="region" tabindex="0"><table class="data-table">
+<thead>
+<tr>
+<th>表面</th>
+<th>原則</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>argv、オプション組合せ、設定優先順位、exit status</td>
+<td>指定基準に一致</td>
+</tr>
+<tr>
+<td>機械可読出力、NUL区切り、batch入出力</td>
+<td>原則byte一致。仕様が許す順序差だけ専用比較器で扱う</td>
+</tr>
+<tr>
+<td>objectの内容・OID、refs、indexの論理内容</td>
+<td>意味とidentityを一致。commit内の日時・timezone・header・messageを安易に正規化しない</td>
+</tr>
+<tr>
+<td>作業ツリー</td>
+<td>内容、mode、symlink、削除・追加、保護されるべき未コミット変更を比較</td>
+</tr>
+<tr>
+<td>human output</td>
+<td>初期は固定locale/TTY条件で検証。翻訳・端末条件は独立した対応範囲にする</td>
+</tr>
+<tr>
+<td>hook、filter、credential helper</td>
+<td>argv、stdin、環境、終了扱い、呼び出し回数をモックで比較</td>
+</tr>
+<tr>
+<td>pack圧縮結果、任意cacheの物理配置</td>
+<td>常にbyte一致とはしない。標準Gitでの解釈と安全性を比較</td>
+</tr>
+<tr>
+<td>既存の脆弱な挙動</td>
+<td>無条件に再現しない。安全上の差異を文書化し、基準更新として扱う</td>
+</tr>
+</tbody>
+</table></div><p>porcelain v2の追跡ファイルの出力順序は仕様上未定義である。逆に、この例から他の出力も勝手にsortしてよいとは推論しない。比較器の緩和は実装変更と同じくレビューする。<a class="source-ref" href="#ref-s15" title="出典 S15">S15</a></p></section><section class="doc-section" id="architecture"><div class="chapter-kicker">05 / アーキテクチャ</div><h2 class="chapter-title">4. 実装アーキテクチャ</h2><h3 id="architecture-1">4.1 初期は4つのcrateに抑える</h3><div class="code-panel"><div class="code-toolbar"><span class="code-label">TEXT</span><button aria-label="コードをコピー" class="copy-btn" type="button">コピー</button></div><pre><code class="language-text">workspace/
+  crates/
+    cli/                 # Git互換の入口、引数、診断、出力、外部helper
+    core/                # Gitの意味・形式・操作
+      src/
+        config/
+        repository/
+        object/
+        odb/
+        refs/
+        index/
+        pathspec/
+        ignore/
+        attributes/
+        worktree/
+        status/
+        diff/
+        revision/
+        transport/
+    platform/            # OS path、metadata、locking、rename、sync、process
+    compat-runner/       # oracle・差分・操作列・記録・分類
+  compat/
+    targets.lock.toml
+    contracts/
+    upstream-map.toml
+    deviations.toml
+    regressions/
+  benches/
+  fuzz/
+  docs/adr/
+</code></pre></div><p><code>core</code>内はモジュール境界を持たせ、APIが安定してから必要なものをcrateに切り出す。初日から十数crateの公開API・feature整合性を管理しない。</p><h3 id="architecture-2">4.2 後から直すと高くつく境界を先に決める</h3><p><strong>実行コンテキスト</strong>: argv、cwd、環境、config、locale、TTY、optional locks、互換基準を一回の呼出しに束ねる。将来の常駐化でも、前回の<code>-c</code>やcwdを持ち越さない。</p><p><strong>パスと文字列</strong>: Git内部のpathname・object内容はUTF-8文字列と決めつけない。バイト列の並びとOS pathへの変換を分離し、表示時だけquote/encoding処理する。indexのソートはunsigned byte順である。<a class="source-ref" href="#ref-s16" title="出典 S16">S16</a></p><p><strong>hash</strong>: <code>HashKind</code>と長さを持たせる。全域に<code>[u8; 20]</code>や40桁前提を散らさない。表現の準備とSHA-256対応済み宣言は別である。</p><p><strong>refs</strong>: <code>files</code>と<code>reftable</code>の違いをbackend境界に閉じる。初期にfilesだけ実装しても、上位処理がファイル名からrefsを直接推論しない。</p><p><strong>I/O</strong>: 全アクセスをworktreeモジュールに集めない。ODB、refs、indexもI/Oする。platformにはOS primitiveだけを置き、ロック・format・transactionの意味は各domainに残す。</p><p><strong>diffとrename</strong>: 同じ最終patchが適用できるだけでは、同じdiff出力とは限らない。hunk境界、algorithm設定、rename類似度とlimitは観測可能な契約として扱う。高速な別algorithmへの置換で出力を変える場合は、互換最適化とは数えない。</p><p><strong>cache</strong>: 一回限りのscratch buffer、process内cache、永続cacheを区別する。永続cacheのmiss・破損・古いversionは正しい通常処理へ戻せる設計にする。</p><h3 id="architecture-3">4.3 上流の今後を型に反映する</h3><p>調査した<code>BreakingChanges.adoc</code>にはSHA-256とreftableの新規repoデフォルト化、Rustのビルド必須化等が記載されている。文書は変更され得る計画であり、Git 3.0のリリース日は決まっていない。現時点で全対応を要求する理由ではなく、型とbackendを固定しすぎない理由とする。<a class="source-ref" href="#ref-s17" title="出典 S17">S17</a></p></section><section class="doc-section" id="harness"><div class="chapter-kicker">06 / 互換性基盤</div><h2 class="chapter-title">5. 互換性基盤の構成</h2><h3 id="harness-1">5.1 実行単位</h3><div class="code-panel"><div class="code-toolbar"><span class="code-label">TEXT</span><button aria-label="コードをコピー" class="copy-btn" type="button">コピー</button></div><pre><code class="language-text">固定したfixture仕様
+  → 独立した初期状態を生成
+    → 旧Git / 新Git / Rust版を実行
+      → stdout・stderr・exit・状態・外部呼出しを保存
+        → 契約別に比較
+          → 再現・縮小・原因特定
+            → regression corpus / issue / baseline更新PR
+</code></pre></div><p>M0では三者比較・自動bisectまで一度に作らない。まず同じ公式Gitを二回実行して一致し、出力や終了コードを故意に変えれば不一致を検出するところまで作る。その直後からRust実装を接続する。</p><h3 id="harness-2">5.2 入力環境を固定する</h3><p><code>HOME</code>、XDG設定、system/global config、locale、timezone、author/committer情報、日時、umask、TTY、pager、editor、PATH、templates、ネットワーク接続を明示する。認証情報は入れない。</p><p>各対象は独立したrepoを使う。書き換え可能な<code>.git</code>をhardlink共有しない。同じリポジトリで先に公式Git、次にRust版を走らせない。</p><p>ファイルコピーではctime等まで同一にならない。論理fixtureとmetadata依存fixtureを分け、後者では対象FS上でシナリオを生成する。絶対パスが出力されるケースは、可能なら隔離環境で同じ見かけのパスを使う。失敗を消すための一律文字列置換はしない。</p><h3 id="harness-3">5.3 観測器</h3><p>最初にraw stdout/stderr、終了コード・signal、実行argv、cwd、環境の許可済み部分、実行バイナリのdigestを保存する。</p><p>状態観測はrefs、index entries/stages/flags、object bytes、worktree、reflog、lock/tempfileを目的別に行う。観測のためのGit呼出しがindexをrefreshしたりlazy fetchしたりしないようにする。取得前のraw snapshotを残し、必要に応じて別コピーで標準Gitから解釈する。</p><p>秘密・個人情報を含む実リポジトリは自動アップロードしない。再現bundleは原則生成fixtureを用いる。</p><h3 id="harness-4">5.4 比較器</h3><p>byte-exact、structured-output、logical-repository-state、protocol-transcriptの比較器を分ける。比較対象から除外したものは機械可読で記録する。</p><p>意図しない差が出たら、正規化やallowlistを追加する前に、差を実装バグ・上流変更・環境差・oracle不具合に分類する。</p></section><section class="doc-section" id="upstream-tests"><div class="chapter-kicker">07 / 公式テスト</div><h2 class="chapter-title">6. Git公式テストの取り込み方</h2><h3 id="upstream-tests-1">6.1 二種類の実行レーン</h3><p><strong>fixture-assisted lane</strong>: 初期開発用。公式Gitで準備し、指定した操作だけRust版で実行する。独立したscenario形式を主とし、上流から抽出したテストは出典と変更点を記録する。</p><p><strong>strict upstream lane</strong>: 上流スクリプトの原本を固定SHAで保持する。被試験のGit操作はRust版にだけ到達させ、未実装時は失敗する。test-tool、shell/perl library、template等の補助資材は許可リストで管理する。</p><p>この二つの成功数は混ぜない。前者はコマンドの部分検証、後者は上流シナリオのネイティブ実行という異なる証拠である。</p><h3 id="upstream-tests-2">6.2 <code>GIT_TEST_INSTALLED</code>だけでは足りない</h3><p>上流READMEは不完全なインストールを指定するとC版の一部を黙ってテストし得ると明記している。<code>test-lib.sh</code>はPATHとGIT_EXEC_PATHを設定し、test-toolの存在を確認し、通常は最初のrepoをgit initで生成する。<a class="source-ref" href="#ref-s6" title="出典 S6">S6</a><a class="source-ref" href="#ref-s7" title="出典 S7">S7</a></p><p>したがってrunnerは、<code>git</code>、<code>git-*</code>、<code>--exec-path</code>、子プロセス、helperを識別する。Linuxの初期実装では実行経路の監査を導入し、PATH外からの意図しない公式Git実行も検出する。runnerだけのログを信頼せず、失敗するfake候補バイナリを差してテストが失敗することも検証する。</p><p>公式Gitをfixture生成に使うときは絶対パスで指定し、fixture roleとしてログに残す。候補Gitへの失敗を受けて自動fallbackする設計にはしない。</p><h3 id="upstream-tests-3">6.3 Cユニットテスト</h3><p>Cの内部関数を直接呼ぶテストは、そのままRust CLIへの検証にはならない。入力・期待値・境界条件をRustへ移すか、必要な場合だけ狭い試験用adapterを作る。Git内部structやC ABI全体を再現しない。<a class="source-ref" href="#ref-s18" title="出典 S18">S18</a></p><p>C固有のallocation/leak検査や内部計数に依存するケースは、Git外部契約のテストと区別する。Git内部テスト用の環境変数は必要なものだけadapterで対応し、無視した結果を対応済み機能の検証として扱わない。除外には理由と、代わりに何を検証するかを記録する。</p><h3 id="upstream-tests-4">6.4 テスト結果の分類</h3><p><code>native-pass</code>、<code>assisted-pass</code>、<code>known-mismatch</code>、<code>unsupported</code>、<code>prerequisite-skip</code>、<code>harness-error</code>、<code>flaky</code>を分ける。対応済み契約の必須成功集合は減らさない。原本のテスト数が増えたときは、従来集合の回帰と新規未分類ケースを別に報告する。</p><p>例外キーはテスト番号だけにせず、上流SHA、ファイル、description、body hash、期待する差のsignatureを含める。理由・issue・担当・期限を必須にする。unexpected passも台帳更新の対象にする。</p></section><section class="doc-section" id="matrix"><div class="chapter-kicker">08 / 試験マトリクス</div><h2 class="chapter-title">7. 試験マトリクスと操作列</h2><h3 id="matrix-1">7.1 軸</h3><div aria-label="表（横にスクロールできます）" class="table-scroll" role="region" tabindex="0"><table class="data-table">
+<thead>
+<tr>
+<th>軸</th>
+<th>例</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>保存形式</td>
+<td>SHA-1/SHA-256、files/reftable、loose/pack、index v2/v3/v4、split/sparse、任意/必須拡張</td>
+</tr>
+<tr>
+<td>repo状態</td>
+<td>unborn HEAD、detached、bare、gitfile、linked worktree、submodule、conflict</td>
+</tr>
+<tr>
+<td>path</td>
+<td>空白、改行、非UTF-8、長名、大文字小文字、symlink、file/directory collision</td>
+</tr>
+<tr>
+<td>設定・変換</td>
+<td>global/local/worktree/CLI優先順位、include、ignore、attributes、EOL、filter</td>
+</tr>
+<tr>
+<td>cache</td>
+<td>なし、warm、破損、古いversion、外部更新、監視イベント欠落</td>
+</tr>
+<tr>
+<td>障害</td>
+<td>lock競合、権限、容量不足、short write、途中終了、破損入力</td>
+</tr>
+<tr>
+<td>実行環境</td>
+<td>OS、FS、timestamp精度、TTY/pipe、locale、低FD上限、低メモリ</td>
+</tr>
+</tbody>
+</table></div><p>全組合せを毎PRで回さない。PRでは契約に関連する高リスク組合せ、nightlyではpairwiseと広い回帰、定期的に障害・長い操作列を実行する。既知の問題を生んだ三軸以上の組合せは、pairwiseで代替せず専用回帰として残す。</p><h3 id="matrix-2">7.2 重要な操作列</h3><div class="code-panel"><div class="code-toolbar"><span class="code-label">TEXT</span><button aria-label="コードをコピー" class="copy-btn" type="button">コピー</button></div><pre><code class="language-text">公式Gitでinit・add・commit
+ → Rust版statusでcacheを作る
+ → 公式Gitでadd・checkout・reset等
+ → 外部プログラムでedit・rename・delete
+ → Rust版status/diff
+ → 同じ操作列の公式Git-only結果と比較
+</code></pre></div><p>別系列で、Rust版の書いたindex/objects/refsを公式Gitで使い、その後またRust版に戻す。各工程を<code>reference</code>、<code>candidate</code>、<code>filesystem</code>、<code>mock-helper</code>のactorで記述する。</p><p>自動生成した操作列は失敗時に縮小する。最初は手書きの数十ケースから始め、runnerが信頼できてから自動生成する。</p><p>実ユーザーの同じrepoで公式GitとRust版を二重実行するshadow運用は、初期には採用しない。statusでも更新があり、hook/filter/helperの二重実行が起こり得る。比較は隔離したfixtureまたは同意した安全なsnapshotで行う。</p><h3 id="matrix-3">7.3 cacheとracy対策</h3><p>同じmtime・サイズでも内容が変わるケースを含める。標準Gitの<code>ie_match_stat()</code>はindex timestampと複数のflagを組み合わせて判断するため、単純なstat一致による省略は不可。<a class="source-ref" href="#ref-s9" title="出典 S9">S9</a><a class="source-ref" href="#ref-s19" title="出典 S19">S19</a></p><p>watcherのoverflow、再起動、監視対象外の変更、repo移動、設定・ignore・attributesの更新をテストする。イベントの継続性を証明できないときはcacheを捨て、対応済みの通常走査へ戻す。</p></section><section class="doc-section" id="tracking"><div class="chapter-kicker">09 / 上流追従</div><h2 class="chapter-title">8. 動く上流への追従</h2><h3 id="tracking-1">8.1 実行レーン</h3><div aria-label="表（横にスクロールできます）" class="table-scroll" role="region" tabindex="0"><table class="data-table">
+<thead>
+<tr>
+<th>頻度・用途</th>
+<th>対象</th>
+<th>失敗時</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>PR</td>
+<td>固定基準・対応済み契約・関連する安全性試験</td>
+<td>マージを止める</td>
+</tr>
+<tr>
+<td>nightly stable</td>
+<td>新しい安定版・保守版候補</td>
+<td>差分を分類。基準は自動更新しない</td>
+</tr>
+<tr>
+<td>nightly master</td>
+<td>上流masterの固定snapshot</td>
+<td>次期変更・上流回帰を切り分ける</td>
+</tr>
+<tr>
+<td>定期next / breaking</td>
+<td>next、<code>WITH_BREAKING_CHANGES</code>ビルド</td>
+<td>先行警告。全通常PRは止めない</td>
+</tr>
+<tr>
+<td>dedicated performance</td>
+<td>固定環境、固定corpus、固定build条件</td>
+<td>統計的に意味のある回帰をレビュー</td>
+</tr>
+</tbody>
+</table></div><p>Gitのmaint/master/nextの役割は異なる。branch名だけで結果を保存せず、毎回commitを解決して記録する。<a class="source-ref" href="#ref-s20" title="出典 S20">S20</a></p><h3 id="tracking-2">8.2 三者比較</h3><div aria-label="表（横にスクロールできます）" class="table-scroll" role="region" tabindex="0"><table class="data-table">
+<thead>
+<tr>
+<th>観測</th>
+<th>判断の出発点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>旧Git=新Git、Rustだけ違う</td>
+<td>実装・契約適用・環境の不一致</td>
+</tr>
+<tr>
+<td>旧Git=Rust、新Gitだけ違う</td>
+<td>上流変更候補</td>
+</tr>
+<tr>
+<td>新Git=Rust、旧Gitだけ違う</td>
+<td>未承認の基準変更や先行対応を確認</td>
+</tr>
+<tr>
+<td>全部違う、または反復で変わる</td>
+<td>比較器・fixture・不定性・複数変更を調査</td>
+</tr>
+</tbody>
+</table></div><p>新Gitを無条件の正解にしない。新旧Gitとも独立して実行し、実装バグ、仕様変更、既知の上流bug、未定義動作を区別する。</p><h3 id="tracking-3">8.3 更新の手順</h3><ol>
+<li>上流のsource・tests・manual・release notes・BreakingChangesの差分を保存。</li>
+<li><code>upstream-map.toml</code>で変更されたpathを関連契約・モジュールへ紐付け。</li>
+<li>既存契約と新旧上流テストを実行し、分類前の差分を報告。</li>
+<li>失敗を反復し、fixture/操作列を縮小。</li>
+<li>必要なら上流の最初の変化をbisect。ビルド不能区間や不定テストを記録し、原因確定と誤認しない。</li>
+<li>本体修正・独立回帰・契約更新・例外台帳更新を一つのreview bundleにする。</li>
+<li>古いGitとの相互運用を再実行し、基準更新を承認。</li>
+</ol><p>自動化は差分検出・候補生成までにする。期待値の書換え、比較器の緩和、例外追加、製品の互換基準更新を自動承認しない。</p><h3 id="tracking-4">8.4 追従の容量を測る</h3><p>新規の未分類差分数、最古の未処理日数、分類までの時間、修正までの時間、失効例外数、上流基準の遅れを継続計測する。未分類差分が増え続ける場合は機能追加の並列数を減らし、互換基盤・共通処理へ戻る。単純なテスト通過率だけを進捗指標にしない。</p></section><section class="doc-section" id="safety"><div class="chapter-kicker">10 / 安全性</div><h2 class="chapter-title">9. データ安全性とセキュリティ</h2><h3 id="safety-1">9.1 書込みを公開する条件</h3><p>標準Gitと同じlock資源を使い、取得後に状態を再確認し、競合時に再計算または安全に失敗する。objects、index、refs、reflogの更新順序を明示し、期待する旧OIDを使う更新では競合を検出する。</p><p><code>.lock → write → 必要なsync → close → rename（必要に応じてdirectory sync）</code>は単一ファイル更新の基礎であり、repo全体のtransactionや電源断耐性を自動的に保証しない。RAIIもSIGKILLや電源断時のcleanup保証にはならない。各操作の許容される途中状態を定義する。<a class="source-ref" href="#ref-s11" title="出典 S11">S11</a></p><p>fsyncや整合性検査を削って得た速度を、同条件の高速化として報告しない。</p><h3 id="safety-2">9.2 未知の形式・拡張</h3><p>理解できないrepository formatは操作しない。必須のindex拡張は無視しない。未知の任意拡張は、読取り時に無視できることと、変更後にそのまま再保存して安全なことを混同しない。依存関係が不明ならwriterを止めるか、仕様上許される破棄・再生成を選ぶ。<a class="source-ref" href="#ref-s16" title="出典 S16">S16</a><a class="source-ref" href="#ref-s21" title="出典 S21">S21</a></p><h3 id="safety-3">9.3 安全性の契約</h3><p>未コミット変更の無断上書き禁止、成功していないref更新の成功表示禁止、repository外へのpath escape禁止、未知のfilterを無視したデータ保存禁止、lock競合でのsilent overwrite禁止を明文化する。</p><p><code>safe.directory</code>等の信頼境界、hook/filter/helper実行、packのサイズ・深さ・整数overflow・破損を試験する。Rustのメモリ安全性だけでは、path traversal、誤った更新順序、権限判断は防げない。<a class="source-ref" href="#ref-s22" title="出典 S22">S22</a></p><p>試験用のGitは権限を下げた隔離環境で実行する。古い版のoracleにも脆弱性があり得るため、生成した悪意あるfixtureをホストの通常環境で処理しない。fuzzはdecoderを中心に、ネットワークなし・時間/メモリ上限ありで回す。</p></section><section class="doc-section" id="performance"><div class="chapter-kicker">11 / 高速化</div><h2 class="chapter-title">10. 高速化戦略</h2><h3 id="performance-1">10.1 最初に立てる仮説</h3><div aria-label="表（横にスクロールできます）" class="table-scroll" role="region" tabindex="0"><table class="data-table">
+<thead>
+<tr>
+<th>仮説</th>
+<th>測るもの</th>
+<th>採否</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>CLI起動・config解決・index decodeが過剰</td>
+<td>phase時間、allocation、読み込んだbytes</td>
+<td>small repoを含め改善するか</td>
+</tr>
+<tr>
+<td>同じmetadataを繰り返し取得</td>
+<td>metadata syscall数、directory走査数</td>
+<td>同じ検出結果で回数が減るか</td>
+</tr>
+<tr>
+<td>object展開・buffer生成を繰り返し</td>
+<td>decompression bytes、cache hit、RSS</td>
+<td>CPUとメモリのtrade-offが妥当か</td>
+</tr>
+<tr>
+<td>中大規模repoは分割並列処理が有効</td>
+<td>p50/p95、CPU時間、I/O wait、FD</td>
+<td>小規模・低速ストレージを悪化させないか</td>
+</tr>
+<tr>
+<td>有効な変更監視で増分処理できる</td>
+<td>初回、warm、外部更新後、overflow後</td>
+<td>継続性を失っても正しさを維持するか</td>
+</tr>
+</tbody>
+</table></div><p>順序は、処理の重複削減→データ配置・buffer再利用→適応的並列化→検証可能な永続cache→必要ならdaemon/OS別I/Oとする。<code>io_uring</code>やasync runtimeを採用すること自体を目標にしない。</p><p>gitoxideのstatus実装にはpathspecによる絞込み、worker state、chunk処理、metadata callsや読み込みbytesの計数がある。この設計上の分離は参考にし、具体的な閾値を無測定でコピーしない。<a class="source-ref" href="#ref-s14" title="出典 S14">S14</a></p><h3 id="performance-2">10.2 高速なデフォルトのルール</h3><p><strong>原則デフォルト化可能</strong>: 意味を変えないbuffer再利用、不要なdecodeの削減、同じ結果を出す処理の並列化。</p><p><strong>条件を満たした場合だけ</strong>: 永続cache、untracked cache、監視、index圧縮、メモリ使用量が増える最適化。FS条件、ユーザーの明示設定、相互運用範囲、資源上限を確認する。</p><p><strong>自動ではしない</strong>: untrackedやrename検出の省略、未知のfilter無視、fsync削減、安全性検査削減、互換範囲外のformatへの移行。</p><p><code>feature.manyFiles</code>は単なる並列化フラグではない。<code>index.skipHash</code>、index v4、untracked cacheに関係し、skipHashは古いクライアントとの互換性制約がある。従って「全部ON」を製品ポリシーにしない。<a class="source-ref" href="#ref-s8" title="出典 S8">S8</a><a class="source-ref" href="#ref-s23" title="出典 S23">S23</a></p><h3 id="performance-3">10.3 daemonは追加最適化として分離</h3><p>最初は通常の単発CLIで性能差を出す。daemonは別のプロトコルとcache lifetimeを持つ追加機構にする。daemonなしでも同じ結果になることを必須にする。</p><p>repo/worktree識別、index更新、refs更新、ignore/attributes/config変更、監視token、protocol versionを管理する。監視不能・失効・overflow時には全走査する。ネットワークFS等は能力を検証できるまで有効化しない。共有メモリやmmapは元ファイルの置換・切詰め・GCとの競合条件もレビューする。</p><h3 id="performance-4">10.4 比較対象</h3><p>公式Gitの標準設定、公式Gitの同等機能を保った高速設定、Rust版のcache無効、Rust版の標準設定を比較する。daemonの有無・初回構築費・cache maintenance費を分けて報告する。</p><p>cold processとcold OS page cacheを区別する。small/medium/large、clean/dirty/untracked-heavy、少数巨大ファイル、deep tree、packed repo、設定・filterありをcorpusに含める。各corpusに生成seedまたはcommit、FS、build flags、CPU、RAM、storageを記録する。</p><p>wall timeだけでなくp50/p95、CPU user/system、RSS、syscall、I/O bytes、FD、cacheサイズ・再構築費を保存する。計測のためのstrace等を付けた実行と、latency比較本体を分ける。GitのTrace2でphaseを調べる。上流の<code>t/perf</code>も再利用できるが、既定best-of-Nの測定だけを製品SLOには使わない。<a class="source-ref" href="#ref-s24" title="出典 S24">S24</a><a class="source-ref" href="#ref-s25" title="出典 S25">S25</a></p><p>暫定目標の例は「選定した大規模repoのwarm statusで、調整済みGitに対してp95が半分以下」。これは現時点の予測・実績ではなく、M0の基準計測後に採否を決める目標案である。全コマンドが速くなるという主張はしない。</p></section><section class="doc-section" id="roadmap"><div class="chapter-kicker">12 / ロードマップ</div><h2 class="chapter-title">11. 実装ロードマップ</h2><div aria-label="表（横にスクロールできます）" class="table-scroll" role="region" tabindex="0"><table class="data-table">
+<thead>
+<tr>
+<th>段階</th>
+<th>主な成果</th>
+<th>完了条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>M0: 計測・契約の最小基盤</td>
+<td>targets pin、同じGit同士の比較、fake候補での異常検出、raw evidence</td>
+<td>一致と故意の差を区別でき、被試験実行経路を説明できる</td>
+</tr>
+<tr>
+<td>M1: 読取り基礎</td>
+<td>CLI context、repository/config、hash、loose/pack、files refs、最小rev解決、cat-file/ls-tree/show-ref</td>
+<td>正常・破損・不正argvを比較。packed repoで実用的に読める</td>
+</tr>
+<tr>
+<td>M2: status互換の最初の範囲</td>
+<td>index v2/v3/v4、HEAD対indexとindex対worktreeの比較、pathspec/ignore、porcelain v1 -z、明示したrename/config/attributes範囲</td>
+<td>対応scopeの出力一致、racy試験、未対応の安全な拒否。完全なstatusとはまだ呼ばない</td>
+</tr>
+<tr>
+<td>M3: statusの性能成立</td>
+<td>計数、buffer/検索/走査最適化、並列化、必要なindex refresh書込み、任意cache</td>
+<td>同じ契約でtuned Gitとも比較。初回・外部変更・cache無効で回帰なし</td>
+</tr>
+<tr>
+<td>M4: ローカル書込み</td>
+<td>init、hash-object/write-tree、update-index/ref、add/commit、restore/checkout/reset等を個別に追加</td>
+<td>lock・障害注入・未コミット保護・往復相互運用。filter/hookもscopeに含める</td>
+</tr>
+<tr>
+<td>M5: クライアント通信</td>
+<td>pkt-line、capability、pack受信、fetch/clone、push、SSH/HTTP/helper</td>
+<td>ローカルの公式Gitサーバー相手に双方を検証。中断・拒否・認証・競合を含む</td>
+</tr>
+<tr>
+<td>M6: 範囲拡張と置換</td>
+<td>merge/rebase/cherry-pick/stash、sparse/split、submodule/worktree、署名、複数OS、旧protocol等</td>
+<td>capability matrixに基づくstrict upstream・ecosystem試験。範囲ごとに昇格</td>
+</tr>
+</tbody>
+</table></div><p>M4以降の順序はチームと依存関係によって一部並列化できる。安全性・互換試験はM6で後付けしない。SHA-256、reftable、sparse等は型・検出・拒否をM1から用意し、初期target/ユーザー需要に応じて読書き対応の順番を上げる。</p><p>初期の単純fixtureが通っただけでは、デフォルトstatusを全面対応とはしない。rename検出、conflict stage、intent-to-add、assume-valid/skip-worktree、submodule、attributes/filter、pathspecとの組合せを契約として段階的に満たす。</p><p><code>status</code>もindexを更新し得るため、M3に必要な限定writerはM4の一般writerより先に安全性条件を満たす。M2で更新を省くなら、その差は明記し、完全互換とは宣言しない。</p><p>通信では相手の公式Gitサーバーを使うことと、クライアント処理を公式Gitに委譲することを区別する。前者は相互運用テスト、後者は本計画の本体実装では認めない。</p></section><section class="doc-section" id="first-prs"><div class="chapter-kicker">13 / 初期PR</div><h2 class="chapter-title">12. 最初の実装タスク</h2><div aria-label="表（横にスクロールできます）" class="table-scroll" role="region" tabindex="0"><table class="data-table">
+<thead>
+<tr>
+<th>順番</th>
+<th>PRの範囲</th>
+<th>レビューに必要な証拠</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>ADR: scope、compat policy、source provenance、初期target</td>
+<td>基準SHA、非目標、未対応時の挙動</td>
+</tr>
+<tr>
+<td>2</td>
+<td>最小runner、隔離環境、ログ</td>
+<td>reference/reference一致、fake差分検出、timeout/signalの記録</td>
+</tr>
+<tr>
+<td>3</td>
+<td>fixtureと観測器</td>
+<td>独立repo、書込み共有なし、観測による変化の検出</td>
+</tr>
+<tr>
+<td>4</td>
+<td>CLI skeleton、version/exec-path/usage、実行コンテキスト</td>
+<td>上流parserの限定契約と失敗系</td>
+</tr>
+<tr>
+<td>5</td>
+<td>repository/config/hash/loose object、限定cat-file</td>
+<td>fixtures、binary blob、SHA境界、不正入力</td>
+</tr>
+<tr>
+<td>6</td>
+<td>pack/idx/delta読込み</td>
+<td>truncation、offset、size、delta chainの試験</td>
+</tr>
+<tr>
+<td>7</td>
+<td>files refs、最小revision解決、ls-tree/show-ref</td>
+<td>symbolic/packed refs、unborn/detached</td>
+</tr>
+<tr>
+<td>8</td>
+<td>index decoder、flags、拡張判定</td>
+<td>v2/v3/v4、非UTF-8、conflict stage、未知拡張</td>
+</tr>
+<tr>
+<td>9</td>
+<td>pathspec/ignore、worktree status</td>
+<td>option/config組合せ、untracked、symlink、racy</td>
+</tr>
+<tr>
+<td>10</td>
+<td>porcelain formatter、失敗診断、status契約の昇格</td>
+<td>byte比較、quote/NUL、exit、未対応範囲</td>
+</tr>
+<tr>
+<td>11</td>
+<td>strict upstream adapterと実行経路監査</td>
+<td>C版への意図しない委譲なし、helper分類</td>
+</tr>
+<tr>
+<td>12</td>
+<td>性能corpus、phase/counter計測</td>
+<td>default/tuned Gitとの同条件baseline</td>
+</tr>
+<tr>
+<td>13</td>
+<td>計測で選んだ一つの最適化</td>
+<td>correctness不変、反復比較、資源trade-off</td>
+</tr>
+<tr>
+<td>14</td>
+<td>上流更新の三者比較と差分issue生成</td>
+<td>既知の上流差を検出し、基準を勝手に更新しない</td>
+</tr>
+</tbody>
+</table></div><p>これは一PR一機能という機械的な分割ではない。PR5〜10はテスト可能な小さい縦断単位にさらに分ける。先に全ストレージ層を完成させてから初めてCLIを実行する進め方にはしない。</p></section><section class="doc-section" id="quality"><div class="chapter-kicker">14 / 品質ゲート</div><h2 class="chapter-title">13. 開発運用・品質ゲート</h2><p>全PRに対象契約ID、参照した上流code/test、再現fixture、実行ログ、変化した永続状態、性能影響を記載する。安全性や比較器を緩和する変更は、通常の機能追加より厳しくレビューする。</p><p>上流コード変更→関連契約→実装module→ownerの紐付けを保存する。担当はcompat、storage/safety、worktree/CLI、performance、releaseの役割で分ける。一人開発でもreview checklistは分ける。</p><p>リリースの必須条件は、対応済み契約の回帰ゼロ、必須レーンの未分類失敗ゼロ、既知のデータ破損問題ゼロ、期限切れ例外ゼロ、対象Gitとの相互運用成功、性能結果と資源使用の公開である。これらは試験上の条件であり、欠陥が存在しないという数学的証明を意味しない。</p><p>初期配布では別名binary、検証対象repoを限定した利用、保守的なwriter、明示的な有効化を用いる。性能が成立していない段階で「高速Git」と宣伝しない。cacheを消して元のGitへ戻せる運用を必須にする。</p></section><section class="doc-section" id="license"><div class="chapter-kicker">15 / ライセンス</div><h2 class="chapter-title">14. ライセンスと依存の扱い</h2><p>Git本体はGPLv2のプロジェクトである。独立実装として参考にすること、コードやテストをコピーすること、配布物へ組み込むことは区別する。フルスクラッチという呼び方だけでライセンス上の判断は完了しない。<a class="source-ref" href="#ref-s26" title="出典 S26">S26</a></p><p>参照元SHA、ファイル、著作権表示、コピーの有無、移植した試験の出典を記録する。公式テストはpinした外部checkoutとして扱う構成も検討する。これだけであらゆるライセンス義務が消えるとは判断しない。配布方針確定時に必要な確認を行う。</p><p>基礎crateは利用可とし、Git固有実装を依存で代替していないかレビューする。暗号・圧縮まで自作することを目的にしない。依存lock、更新監査、脆弱性確認、再現可能なbuild情報、SBOMをreleaseに含める。</p></section><section class="doc-section" id="success"><div class="chapter-kicker">16 / 成否の判定</div><h2 class="chapter-title">15. 成否の判定</h2><p>最初の技術的成功は、基礎コマンドの対応そのものではなく、<strong>対応した動作を上流が変わっても失わず、不一致を短い再現例にできること</strong>。</p><p>最初の製品的成功は、<strong>選定した日常操作を、同じ機能・安全性の公式Gitより速くし、標準Gitとの交互利用でも壊さないこと</strong>。</p><p>公式Gitの設定変更だけで性能差が消えるなら、その事実を受け入れる。性能訴求を変えるか、実装の重複処理・データ配置・cache設計の改善へ戻る。フルスクラッチ方針と、未測定の高速化を約束することは別である。</p><p>着手順は <strong>最小compat-runner → cat-file等の小さい縦断実装 → statusの契約拡張 → 同条件の性能検証 → 安全なwriter → networkと複雑な操作</strong>。上流追従は最初から運用に含めるが、自動化を完成させるまで本体実装を止めない。</p><hr/></section></article>
+    <section class="doc-section examples-section" id="examples">
+  <div class="chapter-kicker">17 / CONFIGURATION EXAMPLES</div>
+  <h2 class="chapter-title">宣言ファイルの例</h2>
+  <p>互換性のターゲットと、1ケースの実行条件を表現するTOML。<strong>設計例であり、runnerやRust製Gitが実装済みという意味ではない。</strong></p>
+  <details class="example-details" open>
+    <summary><span><strong>targets.lock.example.toml</strong><small>追跡対象・基準コミット・禁止する自動操作</small></span><span class="details-indicator">+</span></summary>
+    <div class="code-panel"><div class="code-toolbar"><span class="code-label">TOML</span><button type="button" class="copy-btn" aria-label="targets.lockの例をコピー">コピー</button></div><pre><code># 初期のターゲット宣言案。ビルド済み・テスト済みの証明ではない。
+schema_version = 1
+recorded_at = &quot;2026-10-24&quot;
+validation_status = &quot;source-reviewed-not-built&quot;
+
+[policy]
+product_fallback_to_official_git = false
+reference_allowed_for_fixture_setup = true
+auto_promote_baseline = false
+runtime_git_logic_dependencies = []
+
+[targets.reference]
+repository = &quot;git/git&quot;
+ref = &quot;refs/tags/v2.56.0&quot;
+tag_object = &quot;2478544319491bbd2a42cc57a83e3d2f4730a280&quot;
+commit = &quot;a018953688f1b10bddf91bff8747068f5f4746a4&quot;
+role = &quot;proposed-cli-baseline&quot;
+
+[targets.upstream_snapshot]
+repository = &quot;git/git&quot;
+ref = &quot;refs/heads/master&quot;
+commit = &quot;7e34d8174dcda3435d1404c9a30bef46afe6c13e&quot;
+role = &quot;source-review-and-forward-tracking&quot;
+
+[targets.design_reference]
+repository = &quot;GitoxideLabs/gitoxide&quot;
+ref = &quot;refs/heads/main&quot;
+commit = &quot;0b9572d8c201629918c33037d3e7750d6cddee7b&quot;
+role = &quot;design-reference-only&quot;
+
+[build_evidence]
+required_before_execution = [
+  &quot;resolved-commit&quot;, &quot;build-command&quot;, &quot;compiler-version&quot;, &quot;build-flags&quot;,
+  &quot;dependency-versions&quot;, &quot;binary-digest&quot;, &quot;os-and-filesystem&quot;,
+  &quot;test-suite-commit&quot;, &quot;adapter-revision&quot;
+]
+</code></pre></div>
+  </details>
+  <details class="example-details">
+    <summary><span><strong>contract.example.toml</strong><small>status比較の環境・fixture・観測方法を宣言</small></span><span class="details-indicator">+</span></summary>
+    <div class="code-panel"><div class="code-toolbar"><span class="code-label">TOML</span><button type="button" class="copy-btn" aria-label="互換契約の例をコピー">コピー</button></div><pre><code># compat-runner用の宣言形式案。runnerは未実装。
+# このcaseだけの通過を、status全体の互換性として数えない。
+schema_version = 1
+id = &quot;status.porcelain-v1-z.modified-and-untracked.sha1.files&quot;
+status = &quot;planned&quot;
+reference = &quot;git-v2.56.0&quot;
+lane = &quot;fixture-assisted&quot;
+requires = [&quot;sha1&quot;, &quot;files-refs&quot;, &quot;full-index&quot;, &quot;local-fs&quot;, &quot;regular-files&quot;]
+network = &quot;deny&quot;
+helpers = &quot;allowlisted-mocks-only&quot;
+
+[environment]
+LC_ALL = &quot;C&quot;
+TZ = &quot;UTC&quot;
+GIT_CONFIG_NOSYSTEM = &quot;1&quot;
+GIT_AUTHOR_NAME = &quot;Fixture Author&quot;
+GIT_AUTHOR_EMAIL = &quot;fixture@example.invalid&quot;
+GIT_COMMITTER_NAME = &quot;Fixture Committer&quot;
+GIT_COMMITTER_EMAIL = &quot;fixture@example.invalid&quot;
+GIT_AUTHOR_DATE = &quot;2020-01-01T00:00:00+0000&quot;
+GIT_COMMITTER_DATE = &quot;2020-01-01T00:00:00+0000&quot;
+
+[isolation]
+home = &quot;fresh-private-directory&quot;
+xdg_config_home = &quot;fresh-private-directory&quot;
+working_directory = &quot;fresh-private-repository&quot;
+share_writable_files_between_targets = false
+path_policy = &quot;explicit-target-and-helper-paths&quot;
+
+[[setup]]
+actor = &quot;reference&quot;
+argv = [&quot;init&quot;, &quot;--template=&quot;, &quot;--initial-branch=main&quot;, &quot;--object-format=sha1&quot;, &quot;--ref-format=files&quot;, &quot;.&quot;]
+
+[[setup]]
+actor = &quot;reference&quot;
+argv = [&quot;config&quot;, &quot;core.autocrlf&quot;, &quot;false&quot;]
+
+[[setup]]
+actor = &quot;reference&quot;
+argv = [&quot;config&quot;, &quot;commit.gpgSign&quot;, &quot;false&quot;]
+
+[[setup]]
+actor = &quot;filesystem&quot;
+operation = &quot;write-utf8&quot;
+path = &quot;tracked.txt&quot;
+content = &quot;before\n&quot;
+
+[[setup]]
+actor = &quot;reference&quot;
+argv = [&quot;add&quot;, &quot;--&quot;, &quot;tracked.txt&quot;]
+
+[[setup]]
+actor = &quot;reference&quot;
+argv = [&quot;commit&quot;, &quot;-m&quot;, &quot;fixture&quot;]
+
+[[setup]]
+actor = &quot;filesystem&quot;
+operation = &quot;write-utf8&quot;
+path = &quot;tracked.txt&quot;
+content = &quot;after-content\n&quot;
+
+[[setup]]
+actor = &quot;filesystem&quot;
+operation = &quot;write-utf8&quot;
+path = &quot;loose.txt&quot;
+content = &quot;untracked\n&quot;
+
+[subject]
+argv = [&quot;status&quot;, &quot;--porcelain=v1&quot;, &quot;-z&quot;]
+stdin = &quot;empty&quot;
+
+[compare]
+stdout = &quot;exact-bytes&quot;
+stderr = &quot;exact-bytes&quot;
+exit = &quot;exact-code-and-signal&quot;
+repository = [&quot;refs&quot;, &quot;index-logical-entries&quot;, &quot;worktree-bytes-and-modes&quot;]
+retain_raw_artifacts = true
+normalization_rules = []
+
+[evidence]
+required = [&quot;binary-digest&quot;, &quot;exec-audit&quot;, &quot;argv&quot;, &quot;cwd&quot;, &quot;environment-manifest&quot;, &quot;raw-output&quot;, &quot;state-before-after&quot;]
+</code></pre></div>
+  </details>
+</section>
+    <section class="references doc-section" id="sources">
+      <div class="chapter-kicker">18 / SOURCE PROVENANCE</div>
+      <div class="refs-header"><h2>出典と実コード</h2><p>Git本体のコード参照は <code>7e34d8174dcda3435d1404c9a30bef46afe6c13e</code> に固定。gitoxideは <code>0b9572d8c201629918c33037d3e7750d6cddee7b</code> を参照。公式マニュアルは2026年10月24日時点の掲載内容に基づく。</p></div>
+      <ol class="ref-list"><li class="ref-card" id="ref-s1"><a href="https://git-scm.com/" target="_blank" rel="noopener noreferrer" aria-label="出典S1を別タブで開く"><span class="ref-badge">S01</span><span class="ref-title">Git公式サイト、最新ソース版の掲載</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s2"><a href="https://api.github.com/repos/git/git/git/tags/2478544319491bbd2a42cc57a83e3d2f4730a280" target="_blank" rel="noopener noreferrer" aria-label="出典S2を別タブで開く"><span class="ref-badge">S02</span><span class="ref-title">v2.56.0 tag object（参照先commit確認）</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s3"><a href="https://github.com/git/git/commit/7e34d8174dcda3435d1404c9a30bef46afe6c13e" target="_blank" rel="noopener noreferrer" aria-label="出典S3を別タブで開く"><span class="ref-badge">S03</span><span class="ref-title">Git master snapshot</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s4"><a href="https://github.com/GitoxideLabs/gitoxide" target="_blank" rel="noopener noreferrer" aria-label="出典S4を別タブで開く"><span class="ref-badge">S04</span><span class="ref-title">gitoxide Project Goals / Non-Goals</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s5"><a href="https://github.com/git/git/blob/7e34d8174dcda3435d1404c9a30bef46afe6c13e/git.c#L135-L280" target="_blank" rel="noopener noreferrer" aria-label="出典S5を別タブで開く"><span class="ref-badge">S05</span><span class="ref-title">`git.c` lines 135–280</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s6"><a href="https://github.com/git/git/blob/7e34d8174dcda3435d1404c9a30bef46afe6c13e/t/README#L225-L330" target="_blank" rel="noopener noreferrer" aria-label="出典S6を別タブで開く"><span class="ref-badge">S06</span><span class="ref-title">`t/README` lines 225–330</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s7"><a href="https://github.com/git/git/blob/7e34d8174dcda3435d1404c9a30bef46afe6c13e/t/test-lib.sh#L1400-L1630" target="_blank" rel="noopener noreferrer" aria-label="出典S7を別タブで開く"><span class="ref-badge">S07</span><span class="ref-title">`t/test-lib.sh` lines 1400–1630</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s8"><a href="https://github.com/git/git/blob/7e34d8174dcda3435d1404c9a30bef46afe6c13e/repo-settings.c#L1-L235" target="_blank" rel="noopener noreferrer" aria-label="出典S8を別タブで開く"><span class="ref-badge">S08</span><span class="ref-title">`repo-settings.c` lines 1–235</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s9"><a href="https://github.com/git/git/blob/7e34d8174dcda3435d1404c9a30bef46afe6c13e/read-cache.c#L300-L455" target="_blank" rel="noopener noreferrer" aria-label="出典S9を別タブで開く"><span class="ref-badge">S09</span><span class="ref-title">`read-cache.c` lines 300–455</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s10"><a href="https://github.com/git/git/blob/7e34d8174dcda3435d1404c9a30bef46afe6c13e/t/t7508-status.sh#L1-L180" target="_blank" rel="noopener noreferrer" aria-label="出典S10を別タブで開く"><span class="ref-badge">S10</span><span class="ref-title">`t/t7508-status.sh` lines 1–180</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s11"><a href="https://github.com/git/git/blob/7e34d8174dcda3435d1404c9a30bef46afe6c13e/lockfile.h#L1-L150" target="_blank" rel="noopener noreferrer" aria-label="出典S11を別タブで開く"><span class="ref-badge">S11</span><span class="ref-title">`lockfile.h` lines 1–150</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s12"><a href="https://github.com/git/git/blob/7e34d8174dcda3435d1404c9a30bef46afe6c13e/builtin/commit.c#L1420-L1705" target="_blank" rel="noopener noreferrer" aria-label="出典S12を別タブで開く"><span class="ref-badge">S12</span><span class="ref-title">`builtin/commit.c` lines 1420–1705</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s13"><a href="https://github.com/git/git/blob/7e34d8174dcda3435d1404c9a30bef46afe6c13e/t/t1006-cat-file.sh#L1-L110" target="_blank" rel="noopener noreferrer" aria-label="出典S13を別タブで開く"><span class="ref-badge">S13</span><span class="ref-title">`t/t1006-cat-file.sh` lines 1–110</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s14"><a href="https://github.com/GitoxideLabs/gitoxide/blob/0b9572d8c201629918c33037d3e7750d6cddee7b/gix-status/src/index_as_worktree/function.rs#L1-L245" target="_blank" rel="noopener noreferrer" aria-label="出典S14を別タブで開く"><span class="ref-badge">S14</span><span class="ref-title">gitoxide status `function.rs` lines 1–245</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s15"><a href="https://git-scm.com/docs/git-status" target="_blank" rel="noopener noreferrer" aria-label="出典S15を別タブで開く"><span class="ref-badge">S15</span><span class="ref-title">git-status output/background refresh</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s16"><a href="https://git-scm.com/docs/index-format" target="_blank" rel="noopener noreferrer" aria-label="出典S16を別タブで開く"><span class="ref-badge">S16</span><span class="ref-title">index format</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s17"><a href="https://github.com/git/git/blob/7e34d8174dcda3435d1404c9a30bef46afe6c13e/Documentation/BreakingChanges.adoc#L1-L190" target="_blank" rel="noopener noreferrer" aria-label="出典S17を別タブで開く"><span class="ref-badge">S17</span><span class="ref-title">BreakingChanges lines 1–190</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s18"><a href="https://github.com/git/git/blob/7e34d8174dcda3435d1404c9a30bef46afe6c13e/Documentation/technical/unit-tests.adoc#L1-L155" target="_blank" rel="noopener noreferrer" aria-label="出典S18を別タブで開く"><span class="ref-badge">S18</span><span class="ref-title">C unit-test design</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s19"><a href="https://git-scm.com/docs/racy-git" target="_blank" rel="noopener noreferrer" aria-label="出典S19を別タブで開く"><span class="ref-badge">S19</span><span class="ref-title">racy-git</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s20"><a href="https://git-scm.com/docs/gitworkflows" target="_blank" rel="noopener noreferrer" aria-label="出典S20を別タブで開く"><span class="ref-badge">S20</span><span class="ref-title">Git workflows and integration branches</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s21"><a href="https://git-scm.com/docs/repository-version" target="_blank" rel="noopener noreferrer" aria-label="出典S21を別タブで開く"><span class="ref-badge">S21</span><span class="ref-title">repository format requirements</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s22"><a href="https://git-scm.com/docs/git-config#Documentation/git-config.txt-safedirectory" target="_blank" rel="noopener noreferrer" aria-label="出典S22を別タブで開く"><span class="ref-badge">S22</span><span class="ref-title">config trust boundary</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s23"><a href="https://git-scm.com/docs/git-config" target="_blank" rel="noopener noreferrer" aria-label="出典S23を別タブで開く"><span class="ref-badge">S23</span><span class="ref-title">feature.manyFiles/index.skipHash</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s24"><a href="https://git-scm.com/docs/api-trace2" target="_blank" rel="noopener noreferrer" aria-label="出典S24を別タブで開く"><span class="ref-badge">S24</span><span class="ref-title">Trace2</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s25"><a href="https://github.com/git/git/blob/7e34d8174dcda3435d1404c9a30bef46afe6c13e/t/perf/README#L1-L135" target="_blank" rel="noopener noreferrer" aria-label="出典S25を別タブで開く"><span class="ref-badge">S25</span><span class="ref-title">`t/perf/README` lines 1–135</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li>
+<li class="ref-card" id="ref-s26"><a href="https://github.com/git/git" target="_blank" rel="noopener noreferrer" aria-label="出典S26を別タブで開く"><span class="ref-badge">S26</span><span class="ref-title">Git README license statement</span><span class="ref-arrow" aria-hidden="true">↗</span></a></li></ol>
+    </section>
+    <footer class="footer"><div><strong>Rust × Git / Strategy Blueprint</strong><br>固定基準・実装・検証・改善を、一つの計画に。</div><div>Source review: 2026.10.24　•　Single-file HTML / Offline-ready</div></footer>
+  </main>
+</div>
+<button class="to-top" id="to-top" type="button" aria-label="ページ先頭に戻る">↑</button>
+<script>
+(function(){
+  const root = document.documentElement;
+  const theme = document.getElementById('theme-toggle');
+  const menu = document.getElementById('menu-toggle');
+  const scrim = document.getElementById('mobile-scrim');
+  const back = document.getElementById('to-top');
+  const progress = document.getElementById('scroll-progress');
+  const print = document.getElementById('print-button');
+
+  try { const saved=localStorage.getItem('rg-strategy-theme'); if(saved==='dark'||saved==='light')root.dataset.theme=saved; } catch(_e){}
+  function updateTheme(){theme.setAttribute('aria-label',root.dataset.theme==='dark'?'ライトテーマにする':'ダークテーマにする');theme.textContent=root.dataset.theme==='dark'?'☀':'☾';}
+  updateTheme();
+  theme.addEventListener('click',()=>{root.dataset.theme=root.dataset.theme==='dark'?'light':'dark';try{localStorage.setItem('rg-strategy-theme',root.dataset.theme);}catch(_e){}updateTheme();});
+  print.addEventListener('click',()=>window.print());
+  function closeMenu(){document.body.classList.remove('nav-open');menu.setAttribute('aria-expanded','false');}
+  menu.addEventListener('click',()=>{const open=document.body.classList.toggle('nav-open');menu.setAttribute('aria-expanded',String(open));});
+  scrim.addEventListener('click',closeMenu);
+  document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMenu();});
+  document.querySelectorAll('.toc-link').forEach(a=>a.addEventListener('click',closeMenu));
+  document.querySelectorAll('.code-panel .copy-btn').forEach(button=>{
+    button.addEventListener('click',async()=>{
+      const node=button.closest('.code-panel').querySelector('pre code');
+      const text=node ? node.textContent : '';
+      try {
+        if(navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(text);
+        else {const el=document.createElement('textarea');el.value=text;el.style.position='fixed';el.style.opacity='0';document.body.appendChild(el);el.select();if(!document.execCommand('copy'))throw Error('copy failed');el.remove();}
+        button.textContent='コピー済み';button.classList.add('copied');
+        setTimeout(()=>{button.textContent='コピー';button.classList.remove('copied');},1800);
+      } catch (_e) {button.textContent='選択してコピー';setTimeout(()=>button.textContent='コピー',2000);}
+    });
+  });
+  const navLinks=[...document.querySelectorAll('.toc-link')];
+  const ids = navLinks.map(a=>a.getAttribute('href').slice(1));
+  const sections=ids.map(id=>document.getElementById(id)).filter(Boolean);
+  const onScroll=()=>{
+    const max=document.documentElement.scrollHeight-window.innerHeight;
+    progress.style.width=(max>0 ? Math.min(100,Math.round(window.scrollY/max*100)) : 0)+'%';
+    back.classList.toggle('show',window.scrollY>550);
+    let selected=ids[0];
+    for(const s of sections){if(s.getBoundingClientRect().top<165)selected=s.id;else break;}
+    navLinks.forEach(a=>{const active=a.getAttribute('href')==='#'+selected;a.classList.toggle('active',active);if(active)a.setAttribute('aria-current','location');else a.removeAttribute('aria-current');});
+  };
+  let scheduled=false;
+  window.addEventListener('scroll',()=>{if(!scheduled){window.requestAnimationFrame(()=>{onScroll();scheduled=false;});scheduled=true;}},{passive:true});
+  onScroll();
+  back.addEventListener('click',()=>window.scrollTo({top:0,behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'}));
+})();
+</script>
+</body>
+</html>

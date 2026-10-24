@@ -1,0 +1,57 @@
+name: Git compatibility (Linux / macOS)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare-with-git:
+    name: "${{ matrix.os }} | ori vs Git v2.56.0"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy, rustfmt
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Style and unit tests
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo nextest run --workspace
+      - name: Build ori
+        run: cargo build --release --workspace
+      - name: Build pinned reference Git
+        run: |
+          mkdir -p .build
+          git clone --depth 1 --branch v2.56.0 https://github.com/git/git.git .build/git-src
+          actual="$(git -C .build/git-src rev-parse HEAD)"
+          test "$actual" = "a018953688f1b10bddf91bff8747068f5f4746a4"
+          prefix="$PWD/.build/git-install"
+          make -C .build/git-src -j2 prefix="$prefix" NO_GETTEXT=YesPlease NO_TCLTK=YesPlease NO_PERL=YesPlease NO_CURL=YesPlease NO_EXPAT=YesPlease
+          make -C .build/git-src prefix="$prefix" NO_GETTEXT=YesPlease NO_TCLTK=YesPlease NO_PERL=YesPlease NO_CURL=YesPlease NO_EXPAT=YesPlease install
+          .build/git-install/bin/git --version
+      - name: Validate comparison harness
+        run: python3 tests/e2e.py --git "$PWD/.build/git-install/bin/git" --self-test
+      - name: Compare repo state and CLI with reference Git
+        run: |
+          python3 tests/e2e.py \
+            --candidate "$PWD/target/release/ori" \
+            --git "$PWD/.build/git-install/bin/git" \
+            --report "compat/reports/${{ matrix.os }}.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: "ori-compat-${{ matrix.os }}"
+          path: compat/reports/
+          if-no-files-found: ignore

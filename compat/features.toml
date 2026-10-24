@@ -1,0 +1,96 @@
+# Per-command completion is intentionally NOT inferred from existence of a CLI
+# handler. Each feature is verified only when its specific contract passes on
+# Linux and macOS against a pinned Git commit.
+# Values: implemented_unverified | planned | verified
+
+[local_read]
+init = "implemented_unverified" # initial SHA-1/SHA-256 files-backend only
+hash_object = "implemented_unverified" # limited blob, read/write, stdin/path
+cat_file = "implemented_unverified" # limited -p/-s/-t/-e/type
+rev_parse = "implemented_unverified" # limited revs and flags
+show_ref = "implemented_unverified" # files/packed refs subset
+status = "planned"
+diff = "planned"
+log = "planned"
+show = "planned"
+ls_files = "planned"
+ls_tree = "planned"
+grep = "planned"
+blame = "planned"
+reflog = "planned"
+config = "planned"
+for_each_ref = "planned"
+
+[local_write]
+add = "planned"
+commit = "planned"
+branch = "planned"
+switch = "planned"
+checkout = "planned"
+restore = "planned"
+reset = "planned"
+merge = "planned"
+rebase = "planned"
+cherry_pick = "planned"
+revert = "planned"
+stash = "planned"
+tag = "planned"
+worktree = "planned"
+notes = "planned"
+replace = "planned"
+apply = "planned"
+am = "planned"
+
+[remotes]
+clone = "planned"
+fetch = "planned"
+pull = "planned"
+push = "planned"
+remote = "planned"
+submodule = "planned"
+bundle = "planned"
+ls_remote = "planned"
+protocol_v0_v1_v2 = "planned"
+ssh = "planned"
+http = "planned"
+credential_helpers = "planned"
+
+[maintenance_and_plumbing]
+fsck = "planned"
+gc = "planned"
+repack = "planned"
+pack_objects = "planned"
+index_pack = "planned"
+read_tree = "planned"
+write_tree = "planned"
+mktree = "planned"
+commit_tree = "planned"
+update_ref = "planned"
+symbolic_ref = "planned"
+update_index = "planned"
+rev_list = "planned"
+pack_refs = "planned"
+count_objects = "planned"
+verify_pack = "planned"
+archive = "planned"
+filter_branch = "planned"
+
+[formats]
+sha1_loose = "implemented_unverified"
+sha256_loose = "implemented_unverified"
+pack_v2_v3 = "implemented_unverified"
+idx_v2 = "implemented_unverified"
+index_v2_v3_v4 = "planned"
+packed_refs = "implemented_unverified"
+reftable = "planned"
+linked_worktrees = "planned"
+sparse_index = "planned"
+partial_clone = "planned"
+signed_commits_tags = "planned"
+non_utf8_paths = "planned"
+
+[operating_systems]
+linux = "required"
+macos_arm64 = "required"
+macos_x86_64 = "required"
+windows = "later"

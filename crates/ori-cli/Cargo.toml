@@ -1,0 +1,13 @@
+[package]
+name = "ori-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "ori"
+path = "src/main.rs"
+
+[dependencies]
+ori-core = { path = "../ori-core" }
