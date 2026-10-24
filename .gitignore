@@ -28,5 +28,5 @@ rustc-ice-*.txt
 **/__pycache__/
 *.pyc
 .DS_Store
-/.build/
+/.build
 /worktrees/
