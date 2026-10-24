@@ -2,7 +2,9 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::ObjectId;
 use crate::Result;
+use crate::config::{Config, write_lockfile};
 use crate::hash::HashKind;
 use crate::object::{GitObject, read_loose, write_loose};
 use crate::pack;
@@ -18,26 +20,59 @@ impl Repository {
     pub fn discover() -> Result<Self> {
         let cwd = env::current_dir().map_err(|e| e.to_string())?;
         if let Some(git_dir) = env::var_os("GIT_DIR") {
-            let git_dir = absolute_path(&cwd, Path::new(&git_dir));
-            let worktree =
-                env::var_os("GIT_WORK_TREE").map(|value| absolute_path(&cwd, Path::new(&value)));
+            let git_dir = resolve_gitfile(absolute_path(&cwd, Path::new(&git_dir)))?;
+            let config = read_local_config(&git_dir);
+            let configured_bare = config
+                .as_ref()
+                .and_then(|c| c.value("core.bare"))
+                .is_some_and(crate::config::is_true);
+            let worktree = env::var_os("GIT_WORK_TREE")
+                .map(|v| absolute_path(&cwd, Path::new(&v)))
+                .or_else(|| {
+                    config.as_ref().and_then(|c| {
+                        c.value("core.worktree")
+                            .map(|v| absolute_path(&git_dir, Path::new(v)))
+                    })
+                })
+                .or_else(|| {
+                    if configured_bare || env::var("GIT_IMPLICIT_WORK_TREE").as_deref() == Ok("0") {
+                        None
+                    } else {
+                        Some(cwd.clone())
+                    }
+                });
             return Self::open(git_dir, worktree);
         }
+        let ceiling = env::var_os("GIT_CEILING_DIRECTORIES")
+            .map(|v| env::split_paths(&v).collect::<Vec<_>>())
+            .unwrap_or_default();
         for path in cwd.ancestors() {
+            if ceiling.iter().any(|p| path == p) {
+                break;
+            }
             let dot_git = path.join(".git");
             if dot_git.is_dir() {
-                return Self::open(dot_git, Some(path.to_path_buf()));
+                let repo = Self::open(dot_git, Some(path.to_path_buf()))?;
+                return Ok(repo);
             }
             if dot_git.is_file() {
-                let entry = fs::read_to_string(&dot_git).map_err(|e| e.to_string())?;
-                let target = entry
-                    .strip_prefix("gitdir:")
-                    .ok_or("invalid .git gitdir file")?
-                    .trim();
-                let git_dir = absolute_path(path, Path::new(target));
-                return Self::open(git_dir, Some(path.to_path_buf()));
+                let git_dir = resolve_gitfile(dot_git)?;
+                let config = read_local_config(&git_dir);
+                let worktree = config
+                    .as_ref()
+                    .and_then(|c| {
+                        c.value("core.worktree")
+                            .map(|v| absolute_path(&git_dir, Path::new(v)))
+                    })
+                    .or(Some(path.to_path_buf()));
+                return Self::open(git_dir, worktree);
             }
             if path.join("HEAD").is_file() && path.join("objects").is_dir() {
+                if path.file_name().is_some_and(|name| name == ".git")
+                    && let Some(worktree) = path.parent()
+                {
+                    return Self::open(path.to_path_buf(), Some(worktree.to_path_buf()));
+                }
                 return Self::open(path.to_path_buf(), None);
             }
         }
@@ -48,34 +83,86 @@ impl Repository {
         if !git_dir.join("HEAD").is_file() {
             return Err(format!("invalid git directory: {}", git_dir.display()).into());
         }
+        let git_dir = fs::canonicalize(&git_dir).unwrap_or(git_dir);
         let commondir_path = git_dir.join("commondir");
-        let common_dir = if commondir_path.is_file() {
+        let mut common_dir = if let Some(value) = env::var_os("GIT_COMMON_DIR") {
+            absolute_path(&env::current_dir().unwrap_or_default(), Path::new(&value))
+        } else if commondir_path.is_file() {
             let contents = fs::read_to_string(&commondir_path).map_err(|e| e.to_string())?;
             absolute_path(&git_dir, Path::new(contents.trim()))
         } else {
             git_dir.clone()
         };
-        let config = fs::read_to_string(common_dir.join("config")).unwrap_or_default();
-        let hash = match get_git_config(&config, "extensions", "objectformat").as_deref() {
+        if let Ok(path) = fs::canonicalize(&common_dir) {
+            common_dir = path;
+        }
+        let config_path = common_dir.join("config");
+        let config = Config::parse(
+            &fs::read_to_string(&config_path).unwrap_or_default(),
+            config_path.display().to_string(),
+            "local",
+        )?;
+        let hash = match config
+            .value("extensions.objectFormat")
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
             Some("sha256") => HashKind::Sha256,
             None | Some("sha1") => HashKind::Sha1,
             Some(other) => {
                 return Err(format!("unsupported repository object format: {other}").into());
             }
         };
-        if let Some(v) = get_git_config(&config, "extensions", "refstorage")
-            && v != "files"
-        {
-            return Err(format!("unsupported reference backend: {v}").into());
-        }
-        let version = get_git_config(&config, "core", "repositoryformatversion")
-            .unwrap_or_else(|| "0".to_string());
+        let ref_format = config.value("extensions.refStorage");
+        let version = config.value("core.repositoryFormatVersion").unwrap_or("0");
         if version != "0" && version != "1" {
             return Err(format!("unsupported repository format version: {version}").into());
         }
-        // Reading an unknown extension as if it were understood can corrupt a repo.
+        let extensions = config
+            .entries
+            .iter()
+            .filter(|e| e.section.eq_ignore_ascii_case("extensions"))
+            .collect::<Vec<_>>();
+        if version == "0"
+            && let Some(entry) = extensions.first()
+        {
+            return Err(format!(
+                "repo version is 0, but v1-only extension found: {}",
+                entry.key.to_ascii_lowercase()
+            )
+            .into());
+        }
         if version == "1" {
-            reject_unknown_extensions(&config)?;
+            for entry in extensions {
+                let key = entry.key.to_ascii_lowercase();
+                if !matches!(
+                    key.as_str(),
+                    "objectformat"
+                        | "refstorage"
+                        | "noop"
+                        | "worktreeconfig"
+                        | "preciousobjects"
+                        | "partialclone"
+                        | "compatobjectformat"
+                ) {
+                    return Err(format!("unsupported Git repository extension: {key}").into());
+                }
+            }
+        }
+        if let Some(value) = ref_format
+            && value != "files"
+        {
+            return Err(format!("invalid value for 'extensions.refstorage': '{value}'").into());
+        }
+        let mut worktree = worktree;
+        if worktree.is_none()
+            && !config
+                .value("core.bare")
+                .is_some_and(crate::config::is_true)
+        {
+            worktree = config
+                .value("core.worktree")
+                .map(|p| absolute_path(&git_dir, Path::new(p)));
         }
         Ok(Self {
             git_dir,
@@ -85,24 +172,32 @@ impl Repository {
         })
     }
 
+    pub fn is_bare(&self) -> bool {
+        let configured = read_local_config(&self.common_dir)
+            .and_then(|c| c.value("core.bare").map(str::to_owned));
+        configured
+            .map(|v| crate::config::is_true(&v))
+            .unwrap_or(self.worktree.is_none())
+    }
+
     pub fn objects_dir(&self) -> PathBuf {
         env::var_os("GIT_OBJECT_DIRECTORY")
             .map(PathBuf::from)
             .unwrap_or_else(|| self.common_dir.join("objects"))
     }
 
-    pub fn read_object(&self, oid: &[u8]) -> Result<GitObject> {
+    pub fn read_object(&self, oid: &ObjectId) -> Result<GitObject> {
         self.read_object_depth(oid, 0)
     }
 
-    pub(crate) fn read_object_depth(&self, oid: &[u8], depth: usize) -> Result<GitObject> {
-        if oid.len() != self.hash.size() {
-            return Err("object id length mismatch".into());
+    pub(crate) fn read_object_depth(&self, oid: &ObjectId, depth: usize) -> Result<GitObject> {
+        if oid.kind() != self.hash {
+            return Err("object id hash kind mismatch".into());
         }
         if depth > 128 {
             return Err("delta chain depth limit exceeded".into());
         }
-        let oid_text = crate::hash::hex_encode(oid);
+        let oid_text = oid.to_hex();
         let path = self.objects_dir().join(&oid_text[..2]).join(&oid_text[2..]);
         if path.exists() {
             return read_loose(&path, oid, self.hash);
@@ -110,10 +205,10 @@ impl Repository {
         if let Some(obj) = pack::find_packed(self, oid, depth)? {
             return Ok(obj);
         }
-        Err(format!("bad object {}", oid_text).into())
+        Err(format!("bad object {oid_text}").into())
     }
 
-    pub fn write_object(&self, object: &GitObject) -> Result<Vec<u8>> {
+    pub fn write_object(&self, object: &GitObject) -> Result<ObjectId> {
         write_loose(&self.objects_dir(), object, self.hash)
     }
 }
@@ -126,53 +221,36 @@ pub fn absolute_path(base: &Path, target: &Path) -> PathBuf {
     }
 }
 
-fn get_git_config(contents: &str, section: &str, key: &str) -> Option<String> {
-    let mut active = false;
-    let mut result = None;
-    for raw in contents.lines() {
-        let line = raw.trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            let head = &line[1..line.len() - 1];
-            active = head.trim().eq_ignore_ascii_case(section);
-            continue;
-        }
-        if !active || line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=')
-            && k.trim().eq_ignore_ascii_case(key)
-        {
-            result = Some(v.trim().trim_matches('"').to_ascii_lowercase());
-        }
+fn resolve_gitfile(path: PathBuf) -> Result<PathBuf> {
+    if path.is_dir() {
+        return Ok(path);
     }
-    result
+    let contents = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let target = contents
+        .trim()
+        .strip_prefix("gitdir:")
+        .ok_or("invalid .git gitdir file")?
+        .trim();
+    let resolved = absolute_path(path.parent().unwrap_or(Path::new(".")), Path::new(target));
+    if !resolved.join("HEAD").is_file() {
+        return Err(format!("invalid gitfile: {}", path.display()).into());
+    }
+    Ok(resolved)
 }
 
-fn reject_unknown_extensions(config: &str) -> Result<()> {
-    let mut section = String::new();
-    for raw in config.lines() {
-        let line = raw.trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
-        } else if section == "extensions"
-            && !line.is_empty()
-            && !line.starts_with('#')
-            && !line.starts_with(';')
-        {
-            let key = line
-                .split('=')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            // Extensions advertised here are recognized by the reader; this is NOT a
-            // claim that all combinations are writable or fully supported.
-            if !matches!(key.as_str(), "objectformat" | "refstorage" | "noop") {
-                return Err(format!("unsupported Git repository extension: {key}").into());
-            }
-        }
-    }
-    Ok(())
+fn read_local_config(git_dir: &Path) -> Option<Config> {
+    let common = if let Ok(raw) = fs::read_to_string(git_dir.join("commondir")) {
+        absolute_path(git_dir, Path::new(raw.trim()))
+    } else {
+        git_dir.to_path_buf()
+    };
+    let path = common.join("config");
+    Config::parse(
+        &fs::read_to_string(&path).ok()?,
+        path.display().to_string(),
+        "local",
+    )
+    .ok()
 }
 
 #[derive(Default)]
@@ -181,45 +259,182 @@ pub struct InitOptions {
     pub bare: bool,
     pub branch: Option<String>,
     pub object_format: Option<HashKind>,
+    pub ref_format: Option<String>,
+    pub template: Option<PathBuf>,
+    pub separate_git_dir: Option<PathBuf>,
+    pub git_dir: Option<PathBuf>,
+    pub worktree: Option<PathBuf>,
+    pub shared: Option<String>,
 }
 
 pub fn init_at(path: &Path, opt: &InitOptions) -> Result<PathBuf> {
-    let git_dir = if opt.bare {
-        path.to_path_buf()
-    } else {
-        path.join(".git")
-    };
+    if opt.bare && opt.separate_git_dir.is_some() {
+        return Err("--bare and --separate-git-dir cannot be used together".into());
+    }
+    if opt.git_dir.is_some() && opt.separate_git_dir.is_some() {
+        return Err("--separate-git-dir is incompatible with GIT_DIR".into());
+    }
+    if let Some(format) = opt.ref_format.as_deref()
+        && format != "files"
+    {
+        return Err(format!(
+            "reference format '{format}' is not supported by ori (only 'files' is supported)"
+        )
+        .into());
+    }
+    fs::create_dir_all(path).map_err(|e| e.to_string())?;
+    if !opt.bare
+        && let Some(separate) = &opt.separate_git_dir
+    {
+        let marker = path.join(".git");
+        let old_git_dir = if fs::symlink_metadata(&marker).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            fs::read_link(&marker)
+                .ok()
+                .map(|link| absolute_path(marker.parent().unwrap_or(path), &link))
+        } else if marker.is_dir() {
+            Some(marker.clone())
+        } else if marker.is_file() {
+            fs::read_to_string(&marker).ok().and_then(|text| {
+                text.trim().strip_prefix("gitdir:").map(|target| {
+                    absolute_path(marker.parent().unwrap_or(path), Path::new(target.trim()))
+                })
+            })
+        } else {
+            None
+        };
+        let new_git_dir = absolute_path(&env::current_dir().unwrap_or_default(), separate);
+        if let Some(old_git_dir) = old_git_dir
+            && old_git_dir != new_git_dir
+            && old_git_dir.join("HEAD").exists()
+        {
+            if new_git_dir.exists() {
+                return Err(format!(
+                    "cannot move existing git directory to {}: destination exists",
+                    new_git_dir.display()
+                )
+                .into());
+            }
+            if let Some(parent) = new_git_dir.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::rename(old_git_dir, &new_git_dir).map_err(|e| e.to_string())?;
+        }
+    }
+    let mut git_dir = opt
+        .separate_git_dir
+        .as_ref()
+        .map(|p| absolute_path(&env::current_dir().unwrap_or_default(), p))
+        .or_else(|| opt.git_dir.clone())
+        .unwrap_or_else(|| {
+            if opt.bare {
+                path.to_path_buf()
+            } else {
+                path.join(".git")
+            }
+        });
+    if git_dir.is_file() {
+        let marker = git_dir.clone();
+        let text = fs::read_to_string(&marker).map_err(|e| e.to_string())?;
+        let target = text
+            .trim()
+            .strip_prefix("gitdir:")
+            .ok_or("invalid .git gitdir file")?
+            .trim();
+        git_dir = absolute_path(marker.parent().unwrap_or(path), Path::new(target));
+    }
     fs::create_dir_all(&git_dir).map_err(|e| e.to_string())?;
-    for dir in [
-        "objects",
-        "objects/info",
-        "objects/pack",
-        "refs",
-        "refs/heads",
-        "refs/tags",
-        "hooks",
-        "info",
-    ] {
+    let common_dir = if let Ok(contents) = fs::read_to_string(git_dir.join("commondir")) {
+        absolute_path(&git_dir, Path::new(contents.trim()))
+    } else {
+        git_dir.clone()
+    };
+    let config_path = common_dir.join("config");
+    let old_config = fs::read_to_string(&config_path).unwrap_or_default();
+    let existing_repo = git_dir.join("HEAD").exists();
+    let configured = Config::parse(&old_config, config_path.display().to_string(), "local")?;
+    let old_hash = configured.value("extensions.objectFormat");
+    let requested_hash = opt.object_format.map(|h| {
+        if h == HashKind::Sha1 {
+            "sha1"
+        } else {
+            "sha256"
+        }
+    });
+    if existing_repo
+        && let (Some(old), Some(new)) = (old_hash, requested_hash)
+        && old != new
+    {
+        return Err("attempt to reinitialize repository with different object format".into());
+    }
+    if existing_repo {
+        if let Some(separate) = &opt.separate_git_dir {
+            let marker = path.join(".git");
+            if !marker.is_dir() {
+                let target = absolute_path(&env::current_dir().unwrap_or_default(), separate);
+                write_git_marker(path, &target)?;
+            }
+        }
+        return Ok(git_dir);
+    }
+    let object_dir = env::var_os("GIT_OBJECT_DIRECTORY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| git_dir.join("objects"));
+    for dir in ["refs", "refs/heads", "refs/tags", "hooks", "info"] {
         fs::create_dir_all(git_dir.join(dir)).map_err(|e| e.to_string())?;
+    }
+    fs::create_dir_all(object_dir.join("info")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(object_dir.join("pack")).map_err(|e| e.to_string())?;
+    let template = effective_template(opt)?;
+    let template_was_explicit = opt.template.is_some()
+        || env::var_os("GIT_TEMPLATE_DIR").is_some()
+        || Config::read_all(None)?.value("init.templateDir").is_some();
+    if let Some(template) = &template {
+        copy_template(template, &git_dir)?;
     }
     let head_path = git_dir.join("HEAD");
     if !head_path.exists() {
-        let branch = opt.branch.as_deref().unwrap_or("master");
-        if branch.is_empty()
-            || branch.starts_with('.')
-            || branch.chars().any(|ch| " ~^:?*[\\".contains(ch))
-            || branch.contains("..")
-            || branch.ends_with(".lock")
-            || branch.ends_with('/')
-        {
-            return Err("invalid initial branch name".into());
-        }
-        fs::write(&head_path, format!("ref: refs/heads/{branch}\n")).map_err(|e| e.to_string())?;
+        let branch = opt
+            .branch
+            .clone()
+            .or_else(|| {
+                env::var("GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                Config::read_all(None)
+                    .ok()
+                    .and_then(|c| c.value("init.defaultBranch").map(str::to_owned))
+            })
+            .unwrap_or_else(|| "master".to_owned());
+        validate_branch(&branch)?;
+        write_lockfile(&head_path, format!("ref: refs/heads/{branch}\n").as_bytes())?;
     }
-    let config_path = git_dir.join("config");
     if !config_path.exists() {
-        let sha256 = opt.object_format == Some(HashKind::Sha256);
-        let version = if sha256 { 1 } else { 0 };
+        let global = Config::read_all(None)?;
+        let hash = opt
+            .object_format
+            .or_else(|| {
+                env::var("GIT_DEFAULT_HASH")
+                    .ok()
+                    .and_then(|v| match v.as_str() {
+                        "sha1" => Some(HashKind::Sha1),
+                        "sha256" => Some(HashKind::Sha256),
+                        _ => None,
+                    })
+            })
+            .or_else(|| {
+                global
+                    .value("init.defaultObjectFormat")
+                    .and_then(|v| match v {
+                        "sha1" => Some(HashKind::Sha1),
+                        "sha256" => Some(HashKind::Sha256),
+                        _ => None,
+                    })
+            })
+            .unwrap_or(HashKind::Sha1);
+        let version = if hash == HashKind::Sha256 { 1 } else { 0 };
         let mut contents = format!(
             "[core]\n\trepositoryformatversion = {version}\n\tfilemode = true\n\tbare = {}\n",
             opt.bare
@@ -227,36 +442,166 @@ pub fn init_at(path: &Path, opt: &InitOptions) -> Result<PathBuf> {
         if !opt.bare {
             contents.push_str("\tlogallrefupdates = true\n");
         }
-        if sha256 {
+        #[cfg(target_os = "macos")]
+        contents.push_str("\tignorecase = true\n\tprecomposeunicode = true\n");
+        #[cfg(not(target_os = "macos"))]
+        contents.push_str("\tignorecase = false\n");
+        if hash == HashKind::Sha256 {
             contents.push_str("[extensions]\n\tobjectFormat = sha256\n");
         }
-        fs::write(config_path, contents).map_err(|e| e.to_string())?;
+        if let Some(worktree) = &opt.worktree {
+            contents.push_str(&format!("\tworktree = {}\n", worktree.display()));
+        }
+        let shared = opt.shared.clone().or_else(|| {
+            Config::read_all(None)
+                .ok()
+                .and_then(|c| c.value("core.sharedRepository").map(str::to_owned))
+        });
+        if let Some(shared) = shared {
+            contents.push_str(&format!("[core]\n\tsharedRepository = {shared}\n"));
+        }
+        write_lockfile(&config_path, contents.as_bytes())?;
     }
-    let desc_path = git_dir.join("description");
-    if !desc_path.exists() {
-        fs::write(
-            desc_path,
-            b"Unnamed repository; edit this file 'description' to name the repository.\n",
-        )
-        .map_err(|e| e.to_string())?;
-    }
+    let desc = git_dir.join("description");
     let exclude = git_dir.join("info/exclude");
-    if !exclude.exists() {
-        fs::write(
-            exclude,
-            b"# git ls-files --others --exclude-from=.git/info/exclude\n",
-        )
-        .map_err(|e| e.to_string())?;
+    if !template_was_explicit {
+        if !desc.exists() {
+            write_lockfile(
+                &desc,
+                b"Unnamed repository; edit this file 'description' to name the repository.\n",
+            )?;
+        }
+        if !exclude.exists() {
+            write_lockfile(
+                &exclude,
+                b"# git ls-files --others --exclude-from=.git/info/exclude\n",
+            )?;
+        }
+    }
+    if let Some(separate) = &opt.separate_git_dir {
+        let target = absolute_path(&env::current_dir().unwrap_or_default(), separate);
+        write_git_marker(path, &target)?;
+    }
+    let shared = opt.shared.clone().or_else(|| {
+        Config::read_all(None)
+            .ok()
+            .and_then(|c| c.value("core.sharedRepository").map(str::to_owned))
+    });
+    if let Some(shared) = shared {
+        apply_shared_permissions(&git_dir, &shared)?;
     }
     Ok(git_dir)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn config_last_wins() {
-        let c = "[core]\n bare = false\n[core]\n bare = true\n";
-        assert_eq!(get_git_config(c, "core", "bare").as_deref(), Some("true"));
-    }
+fn write_git_marker(worktree: &Path, git_dir: &Path) -> Result<()> {
+    let git_dir = fs::canonicalize(git_dir).unwrap_or_else(|_| git_dir.to_path_buf());
+    let marker = worktree.join(".git");
+    let marker = if fs::symlink_metadata(&marker).is_ok_and(|m| m.file_type().is_symlink()) {
+        fs::read_link(&marker)
+            .map(|link| absolute_path(worktree, &link))
+            .map_err(|e| e.to_string())?
+    } else {
+        marker
+    };
+    write_lockfile(
+        &marker,
+        format!("gitdir: {}\n", git_dir.display()).as_bytes(),
+    )
 }
+
+#[cfg(unix)]
+fn apply_shared_permissions(git_dir: &Path, shared: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let value = shared.trim();
+    if matches!(value, "false" | "no" | "off" | "umask" | "0") {
+        return Ok(());
+    }
+    let requested = match value {
+        "true" | "yes" | "on" | "group" => 0o664,
+        "all" | "world" | "everybody" => 0o666,
+        _ => u32::from_str_radix(value.trim_start_matches('0'), 8).unwrap_or(0o664),
+    } & 0o777;
+    let directory_mode = (requested | ((requested & 0o444) >> 2)) | 0o2000;
+    for path in [
+        git_dir.to_path_buf(),
+        git_dir.join("refs"),
+        git_dir.join("refs/heads"),
+        git_dir.join("refs/tags"),
+        git_dir.join("hooks"),
+        git_dir.join("info"),
+        git_dir.join("objects"),
+        git_dir.join("objects/info"),
+        git_dir.join("objects/pack"),
+    ] {
+        if path.is_dir() {
+            fs::set_permissions(path, fs::Permissions::from_mode(directory_mode))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+#[cfg(not(unix))]
+fn apply_shared_permissions(_git_dir: &Path, _shared: &str) -> Result<()> {
+    Ok(())
+}
+
+fn validate_branch(branch: &str) -> Result<()> {
+    if branch.is_empty()
+        || branch.starts_with('.')
+        || branch.starts_with('-')
+        || branch.ends_with('/')
+        || branch.ends_with(".lock")
+        || branch.contains("..")
+        || branch.contains("//")
+        || branch
+            .chars()
+            .any(|c| c.is_whitespace() || "~^:?*[\\\\".contains(c))
+    {
+        return Err(format!("invalid branch name: {branch}").into());
+    }
+    Ok(())
+}
+
+fn effective_template(opt: &InitOptions) -> Result<Option<PathBuf>> {
+    if let Some(path) = &opt.template {
+        return Ok((!path.as_os_str().is_empty()).then(|| path.clone()));
+    }
+    if let Some(path) = env::var_os("GIT_TEMPLATE_DIR") {
+        return Ok((!path.is_empty()).then(|| PathBuf::from(path)));
+    }
+    let config = Config::read_all(None)?;
+    Ok(config.value("init.templateDir").map(expand_home))
+}
+fn expand_home(value: &str) -> PathBuf {
+    if let Some(home) = env::var_os("HOME") {
+        if value == "~" {
+            return PathBuf::from(home);
+        }
+        if let Some(rest) = value.strip_prefix("~/") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(value)
+}
+fn copy_template(source: &Path, destination: &Path) -> Result<()> {
+    if !source.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let src = entry.path();
+        let dst = destination.join(name);
+        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            fs::create_dir_all(&dst).map_err(|e| e.to_string())?;
+            copy_template(&src, &dst)?;
+        } else if entry.file_type().map_err(|e| e.to_string())?.is_file() {
+            fs::copy(src, dst).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+

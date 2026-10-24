@@ -7,6 +7,7 @@ use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 
+use crate::ObjectId;
 use crate::Result;
 use crate::hash::{HashKind, hex_encode};
 
@@ -53,8 +54,9 @@ impl GitObject {
         data.extend_from_slice(&self.data);
         data
     }
-    pub fn oid(&self, hash: HashKind) -> Vec<u8> {
-        hash.digest(&self.encoded())
+    pub fn oid(&self, hash: HashKind) -> ObjectId {
+        ObjectId::from_bytes(hash, &hash.digest(&self.encoded()))
+            .expect("hash output has the selected hash kind's length")
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self> {
@@ -175,23 +177,23 @@ pub fn read_zlib_limited(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-pub fn read_loose(path: &Path, expected_oid: &[u8], hash: HashKind) -> Result<GitObject> {
+pub fn read_loose(path: &Path, expected_oid: &ObjectId, hash: HashKind) -> Result<GitObject> {
     let compressed = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let decoded = read_zlib_limited(&compressed)?;
     let object = GitObject::parse(&decoded)?;
-    if object.oid(hash) != expected_oid {
-        return Err(format!("corrupt loose object {}", hex_encode(expected_oid)).into());
+    if object.oid(hash) != *expected_oid {
+        return Err(format!("corrupt loose object {expected_oid}").into());
     }
     Ok(object)
 }
 
-pub fn write_loose(objects_dir: &Path, object: &GitObject, hash: HashKind) -> Result<Vec<u8>> {
+pub fn write_loose(objects_dir: &Path, object: &GitObject, hash: HashKind) -> Result<ObjectId> {
     if object.data.len() > MAX_OBJECT_SIZE {
         return Err("object is larger than this implementation's safety limit".into());
     }
     let bytes = object.encoded();
-    let oid = hash.digest(&bytes);
-    let hex = hex_encode(&oid);
+    let oid = ObjectId::from_bytes(hash, &hash.digest(&bytes))?;
+    let hex = oid.to_hex();
     let folder = objects_dir.join(&hex[..2]);
     let target = folder.join(&hex[2..]);
     if target.exists() {
@@ -242,7 +244,7 @@ mod tests {
         };
         assert_eq!(GitObject::parse(&obj.encoded()).unwrap().data, b"hello\n");
         assert_eq!(
-            hex_encode(&obj.oid(HashKind::Sha1)),
+            obj.oid(HashKind::Sha1).to_hex(),
             "ce013625030ba8dba906f756967f9e9ca394464a"
         );
     }

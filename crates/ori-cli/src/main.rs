@@ -1,374 +1,424 @@
-use std::env;
+mod cmd;
+
+mod env {
+    pub use std::env::{args_os, current_dir, current_exe, set_current_dir, var, var_os};
+    pub fn set_var<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(key: K, value: V) {
+        unsafe {
+            std::env::set_var(key, value);
+        }
+    }
+}
 use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::io::{self, Read, Write};
-use std::path::Path;
-use std::process;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
 
-use ori_core::hash::{HashKind, hex_decode, hex_encode};
-use ori_core::object::{GitObject, ObjectKind};
-use ori_core::repo::{InitOptions, Repository, init_at};
+use ori_core::config::Config;
+use ori_core::{Error, Result};
 
-#[derive(Debug)]
-struct Failure {
-    code: i32,
-    message: String,
-}
-
-type CliResult = Result<(), Failure>;
-
-fn fatal(error: impl Into<ori_core::Error>) -> Failure {
-    let error = error.into();
-    Failure {
-        code: error.exit_code(),
-        message: error.to_string(),
-    }
-}
-fn usage(message: impl Into<String>) -> Failure {
-    Failure {
-        code: 129,
-        message: format!("error: {}", message.into()),
-    }
-}
-fn unexpected(e: io::Error) -> Failure {
-    fatal(e.to_string())
-}
-fn eq(value: &OsStr, expected: &str) -> bool {
-    value == OsStr::new(expected)
-}
+const TOP_USAGE: &str = "usage: git [-v | --version] [-h | --help] [-C <path>] [-c <name>=<value>]\n           [--exec-path[=<path>]] [-p | --paginate] [-P | --no-pager]\n           [--no-replace-objects] [--no-optional-locks] [--no-advice]\n           [--bare] [--git-dir=<path>] [--work-tree=<path>] [--namespace=<name>]\n           [--config-env=<name>=<envvar>] <command> [<args>]";
 
 fn main() {
-    let code = match run() {
-        Ok(()) => 0,
-        Err(err) => {
-            if !err.message.is_empty() {
-                eprintln!("{}", err.message);
-            }
-            err.code
+    match run() {
+        Ok(()) => process::exit(0),
+        Err(Error::UsageHelp(text)) => {
+            print!("{text}");
+            process::exit(129);
         }
-    };
-    process::exit(code);
+        Err(error) => {
+            let message = error.to_string();
+            if !message.is_empty() {
+                eprintln!("{message}");
+            }
+            process::exit(error.exit_code());
+        }
+    }
 }
 
-fn run() -> CliResult {
-    let arguments: Vec<OsString> = env::args_os().skip(1).collect();
-    let mut index = 0;
-    while index < arguments.len() {
-        if eq(&arguments[index], "-C") {
-            let path = arguments
-                .get(index + 1)
-                .ok_or_else(|| usage("-C requires a path"))?;
-            env::set_current_dir(Path::new(path)).map_err(unexpected)?;
-            index += 2;
-        } else if let Some(path) = arguments[index].to_str().and_then(|s| s.strip_prefix("-C")) {
-            if path.is_empty() {
-                return Err(usage("-C requires a path"));
+fn run() -> Result<()> {
+    run_with_depth(env::args_os().collect(), 0)
+}
+
+fn run_with_depth(mut args: Vec<OsString>, depth: usize) -> Result<()> {
+    if depth > 16 {
+        return Err(Error::fatal("alias expansion loop detected"));
+    }
+    if args.is_empty() {
+        return Err(Error::Usage(format!("{TOP_USAGE}\n")));
+    }
+    let invocation = args.remove(0);
+    let invocation_name = Path::new(&invocation)
+        .file_name()
+        .unwrap_or(OsStr::new("ori"))
+        .to_string_lossy();
+    let invoked_as_subcommand = invocation_name.strip_prefix("git-").map(str::to_owned);
+
+    let command_override = invoked_as_subcommand;
+    let invoked_as_subcommand = command_override.is_some();
+    let mut i = 0;
+    let mut explicit_version = false;
+    let mut exec_path_only = false;
+    let mut pending_exec_path = None;
+    while i < args.len() {
+        if invoked_as_subcommand {
+            break;
+        }
+        let arg = args[i].to_string_lossy().into_owned();
+        if arg == "--version" || arg == "-v" {
+            explicit_version = true;
+            i += 1;
+            break;
+        } else if arg == "--exec-path" {
+            exec_path_only = true;
+            i += 1;
+            break;
+        } else if let Some(path) = arg.strip_prefix("--exec-path=") {
+            pending_exec_path = Some(path.to_owned());
+            i += 1;
+        } else if arg == "-C" {
+            i += 1;
+            let path = args
+                .get(i)
+                .ok_or_else(|| Error::Usage("error: option '-C' requires a value".into()))?;
+            if !path.is_empty() {
+                env::set_current_dir(Path::new(path))?;
             }
-            env::set_current_dir(path).map_err(unexpected)?;
-            index += 1;
+            i += 1;
+        } else if let Some(path) = arg.strip_prefix("-C") {
+            if path.is_empty() {
+                break;
+            }
+            env::set_current_dir(path)?;
+            i += 1;
+        } else if arg == "-c" || arg == "--config-env" {
+            let config_env = arg == "--config-env";
+            i += 1;
+            let value = args
+                .get(i)
+                .ok_or_else(|| {
+                    Error::Usage(
+                        if config_env {
+                            "error: no config key given for --config-env"
+                        } else {
+                            "error: option '-c' requires a value"
+                        }
+                        .into(),
+                    )
+                })?
+                .to_string_lossy()
+                .into_owned();
+            if config_env {
+                add_config_env(&value)?;
+            } else {
+                add_cli_config(&value)?;
+            }
+            i += 1;
+        } else if let Some(value) = arg.strip_prefix("-c") {
+            if value.is_empty() {
+                break;
+            }
+            add_cli_config(value)?;
+            i += 1;
+        } else if let Some(value) = arg.strip_prefix("--config-env=") {
+            add_config_env(value)?;
+            i += 1;
+        } else if arg == "--bare" {
+            if env::var_os("GIT_DIR").is_none() {
+                env::set_var("GIT_DIR", env::current_dir()?.as_os_str());
+            }
+            env::set_var("GIT_IMPLICIT_WORK_TREE", "0");
+            i += 1;
+        } else if let Some(value) = arg.strip_prefix("--git-dir=") {
+            let path = absolute_from_cwd(value)?;
+            env::set_var("GIT_DIR", path);
+            i += 1;
+        } else if arg == "--git-dir" {
+            i += 1;
+            let value = args
+                .get(i)
+                .ok_or_else(|| Error::Usage("error: option '--git-dir' requires a value".into()))?;
+            env::set_var(
+                "GIT_DIR",
+                absolute_from_cwd(value.to_string_lossy().as_ref())?,
+            );
+            i += 1;
+        } else if let Some(value) = arg.strip_prefix("--work-tree=") {
+            env::set_var("GIT_WORK_TREE", absolute_from_cwd(value)?);
+            i += 1;
+        } else if arg == "--work-tree" {
+            i += 1;
+            let value = args.get(i).ok_or_else(|| {
+                Error::Usage("error: option '--work-tree' requires a value".into())
+            })?;
+            env::set_var(
+                "GIT_WORK_TREE",
+                absolute_from_cwd(value.to_string_lossy().as_ref())?,
+            );
+            i += 1;
+        } else if let Some(value) = arg.strip_prefix("--namespace=") {
+            env::set_var("GIT_NAMESPACE", value);
+            i += 1;
+        } else if arg == "--namespace" {
+            i += 1;
+            let value = args.get(i).ok_or_else(|| {
+                Error::Usage("error: option '--namespace' requires a value".into())
+            })?;
+            env::set_var("GIT_NAMESPACE", value);
+            i += 1;
+        } else if matches!(arg.as_str(), "-p" | "--paginate" | "-P" | "--no-pager") {
+            i += 1;
+        } else if arg == "--no-replace-objects" {
+            env::set_var("GIT_NO_REPLACE_OBJECTS", "1");
+            i += 1;
+        } else if arg == "--literal-pathspecs" {
+            env::set_var("GIT_LITERAL_PATHSPECS", "1");
+            i += 1;
+        } else if arg == "--glob-pathspecs" {
+            env::set_var("GIT_GLOB_PATHSPECS", "1");
+            i += 1;
+        } else if arg == "--noglob-pathspecs" {
+            env::set_var("GIT_NOGLOB_PATHSPECS", "1");
+            i += 1;
+        } else if arg == "--icase-pathspecs" {
+            env::set_var("GIT_ICASE_PATHSPECS", "1");
+            i += 1;
+        } else if arg == "--no-optional-locks" {
+            env::set_var("GIT_OPTIONAL_LOCKS", "0");
+            i += 1;
+        } else if arg == "--no-advice" {
+            env::set_var("GIT_ADVICE", "0");
+            i += 1;
+        } else if arg == "--" {
+            i += 1;
+            break;
+        } else if arg.starts_with('-') && command_override.is_none() {
+            // Unknown leading switches are interpreted as command names by Git only after
+            // command-level parsing. Preserve them for a useful top-level diagnostic.
+            break;
         } else {
             break;
         }
     }
-    let command = arguments
-        .get(index)
-        .ok_or_else(|| usage("no command specified"))?;
-    let args = &arguments[index + 1..];
-    match command.to_str() {
-        Some("init") => cmd_init(args),
-        Some("hash-object") => cmd_hash_object(args),
-        Some("cat-file") => cmd_cat_file(args),
-        Some("rev-parse") => cmd_rev_parse(args),
-        Some("show-ref") => cmd_show_ref(args),
-        Some("--version") | Some("version") => {
-            println!("ori version {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
-        Some(other) => Err(usage(format!(
-            "'{}' is not implemented by ori; no fallback to Git",
-            other
-        ))),
-        None => Err(usage("invalid non-UTF-8 command name")),
+    if let Some(path) = pending_exec_path {
+        env::set_var("GIT_EXEC_PATH", path);
     }
-}
-
-fn cmd_init(args: &[OsString]) -> CliResult {
-    let mut opt = InitOptions::default();
-    let mut target = None;
-    let mut i = 0;
-    while i < args.len() {
-        let value = args[i].as_os_str();
-        let s = value.to_string_lossy();
-        if eq(value, "-q") || eq(value, "--quiet") {
-            opt.quiet = true;
-        } else if eq(value, "--bare") {
-            opt.bare = true;
-        } else if eq(value, "-b") || eq(value, "--initial-branch") {
-            i += 1;
-            opt.branch = Some(
-                args.get(i)
-                    .ok_or_else(|| usage("missing initial branch"))?
-                    .to_str()
-                    .ok_or_else(|| usage("invalid branch encoding"))?
-                    .to_owned(),
+    if explicit_version || args.get(i).is_some_and(|a| a == "version") {
+        if !explicit_version && args.get(i + 1).is_some_and(|a| a == "--build-options") {
+            println!(
+                "git version 2.56.0.ori.{}\ndefault-ref-format: files\ndefault-hash: sha1",
+                env!("CARGO_PKG_VERSION")
             );
-        } else if let Some(branch) = s.strip_prefix("--initial-branch=") {
-            opt.branch = Some(branch.to_owned());
-        } else if let Some(format) = s.strip_prefix("--object-format=") {
-            opt.object_format = Some(match format {
-                "sha1" => HashKind::Sha1,
-                "sha256" => HashKind::Sha256,
-                _ => return Err(usage(format!("unsupported hash format: {format}"))),
-            });
-        } else if s.starts_with('-') {
-            return Err(usage(format!("unsupported init option: {s}")));
-        } else if target.replace(Path::new(value).to_path_buf()).is_some() {
-            return Err(usage("init accepts at most one directory"));
+        } else {
+            println!("git version 2.56.0.ori.{}", env!("CARGO_PKG_VERSION"));
         }
-        i += 1;
+        return Ok(());
     }
-    let target = target.unwrap_or(env::current_dir().map_err(unexpected)?);
-    let path = init_at(&target, &opt).map_err(fatal)?;
-    if !opt.quiet {
-        let absolute = path.canonicalize().map_err(unexpected)?;
-        println!(
-            "Initialized empty Git repository in {}/",
-            absolute.display()
-        );
+    if exec_path_only {
+        let path = env::var_os("GIT_EXEC_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(executable_dir);
+        println!("{}", path.display());
+        return Ok(());
     }
-    Ok(())
-}
-
-fn cmd_hash_object(args: &[OsString]) -> CliResult {
-    let mut write = false;
-    let mut from_stdin = false;
-    let mut file: Option<&OsStr> = None;
-    let mut ending_options = false;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_os_str();
-        if !ending_options && eq(arg, "--") {
-            ending_options = true;
-        } else if !ending_options && (eq(arg, "-w") || eq(arg, "--write")) {
-            write = true;
-        } else if !ending_options && eq(arg, "--stdin") {
-            from_stdin = true;
-        } else if !ending_options && eq(arg, "-t") {
-            i += 1;
-            let kind = args.get(i).ok_or_else(|| usage("-t needs a type"))?;
-            if !eq(kind, "blob") {
-                return Err(usage("hash-object -t supports blob only in this build"));
-            }
-        } else if !ending_options && arg.to_string_lossy().starts_with('-') {
-            return Err(usage(format!(
-                "unsupported hash-object option: {}",
-                arg.to_string_lossy()
-            )));
-        } else if file.replace(arg).is_some() {
-            return Err(usage("too many filenames"));
-        }
-        i += 1;
-    }
-    if from_stdin && file.is_some() {
-        return Err(usage("cannot use --stdin with a filename"));
-    }
-    if !from_stdin && file.is_none() {
-        return Err(usage("hash-object needs a path or --stdin"));
-    }
-    let mut bytes = Vec::new();
-    if from_stdin {
-        io::stdin().read_to_end(&mut bytes).map_err(unexpected)?;
+    let command = if let Some(name) = &command_override {
+        name.clone()
     } else {
-        bytes =
-            fs::read(Path::new(file.ok_or_else(|| usage("missing path"))?)).map_err(unexpected)?;
-    }
-    let object = GitObject {
-        kind: ObjectKind::Blob,
-        data: bytes,
+        args.get(i)
+            .and_then(|arg| arg.to_str())
+            .ok_or_else(|| Error::Usage(format!("{TOP_USAGE}\n")))?
+            .to_owned()
     };
-    let oid = if write {
-        let repo = Repository::discover().map_err(fatal)?;
-        repo.write_object(&object).map_err(fatal)?
+    let command_args = if invoked_as_subcommand {
+        args[i..].to_vec()
     } else {
-        let hash = match Repository::discover() {
-            Ok(repo) => repo.hash,
-            Err(_) => HashKind::Sha1,
-        };
-        object.oid(hash)
+        args[i + 1..].to_vec()
     };
-    println!("{}", hex_encode(&oid));
-    Ok(())
-}
-
-fn cmd_cat_file(args: &[OsString]) -> CliResult {
-    if args.len() != 2 {
-        return Err(usage("cat-file requires a mode and object"));
+    if command != "config" {
+        let repo = ori_core::repo::Repository::discover().ok();
+        Config::read_all(repo.as_ref())?;
     }
-    let mode = args[0].to_str().ok_or_else(|| usage("invalid mode"))?;
-    let name = args[1].to_str().ok_or_else(|| usage("invalid revision"))?;
-    if !matches!(
-        mode,
-        "-t" | "-s" | "-p" | "-e" | "blob" | "tree" | "commit" | "tag"
-    ) {
-        return Err(usage(format!("unsupported cat-file mode: {mode}")));
-    }
-    let repo = Repository::discover().map_err(fatal)?;
-    let oid = resolve_object_name(&repo, name).map_err(fatal)?;
-    let object = repo.read_object(&oid).map_err(fatal)?;
-    let mut stdout = io::stdout().lock();
-    match mode {
-        "-t" => writeln!(stdout, "{}", object.kind.as_str()).map_err(unexpected)?,
-        "-s" => writeln!(stdout, "{}", object.data.len()).map_err(unexpected)?,
-        "-e" => (),
-        "-p" => stdout
-            .write_all(&object.pretty_bytes(repo.hash).map_err(fatal)?)
-            .map_err(unexpected)?,
-        named => {
-            if named != object.kind.as_str() {
-                return Err(fatal(format!(
-                    "object {} is {}, not {}",
-                    name,
-                    object.kind.as_str(),
-                    named
-                )));
+    if command == "rev-parse" {
+        let repo = ori_core::repo::Repository::discover().ok();
+        for entry in Config::read_all(repo.as_ref())?.entries {
+            if entry.section.eq_ignore_ascii_case("core")
+                && entry.key.eq_ignore_ascii_case("bare")
+                && let Some(value) = &entry.value
+            {
+                ori_core::config::canonical_bool(value).map_err(|_| {
+                    Error::fatal(format!(
+                        "bad boolean config value '{value}' for 'core.bare'"
+                    ))
+                })?;
             }
-            stdout.write_all(&object.data).map_err(unexpected)?;
         }
     }
-    Ok(())
-}
-
-fn resolve_object_name(repo: &Repository, name: &str) -> ori_core::Result<Vec<u8>> {
-    if let Some(base) = name.strip_suffix("^{tree}") {
-        let oid = repo.resolve_ref(base)?;
-        let object = repo.read_object(&oid)?;
-        if object.kind == ObjectKind::Tree {
-            return Ok(oid);
-        }
-        if object.kind != ObjectKind::Commit {
-            return Err("^{tree} requires a commit or tree".into());
-        }
-        let tree = object
-            .data
-            .split(|&b| b == b'\n')
-            .find_map(|line| line.strip_prefix(b"tree "))
-            .ok_or("commit has no tree")?;
-        let oid = hex_decode(std::str::from_utf8(tree).map_err(|_| "bad tree id")?)?;
-        if oid.len() != repo.hash.size() {
-            return Err("bad tree ID length".into());
-        }
-        return Ok(oid);
+    if is_builtin(&command) {
+        return cmd::dispatch(&command, &command_args);
     }
-    repo.resolve_ref(name)
-}
-
-fn cmd_rev_parse(args: &[OsString]) -> CliResult {
-    let repo = Repository::discover().map_err(fatal)?;
-    if args.is_empty() {
-        return Err(usage("rev-parse requires arguments in this build"));
-    }
-    let mut verify = false;
-    for arg in args {
-        let option = arg
-            .to_str()
-            .ok_or_else(|| usage("non-UTF-8 revision argument"))?;
-        match option {
-            "--verify" => verify = true,
-            "--git-dir" => {
-                let cwd = env::current_dir().map_err(unexpected)?;
-                let git = if repo.git_dir == cwd.join(".git") {
-                    ".git".to_string()
-                } else {
-                    repo.git_dir.to_string_lossy().to_string()
-                };
-                println!("{git}");
-            }
-            "--show-toplevel" => {
-                let path = repo
-                    .worktree
-                    .as_ref()
-                    .ok_or_else(|| fatal("must be run in a work tree"))?;
-                println!("{}", path.canonicalize().map_err(unexpected)?.display());
-            }
-            "--is-inside-work-tree" => println!("{}", repo.worktree.is_some()),
-            "--show-object-format" => println!(
-                "{}",
-                if repo.hash == HashKind::Sha1 {
-                    "sha1"
-                } else {
-                    "sha256"
+    if let Some(alias) = find_alias(&command) {
+        if let Some(shell) = alias.strip_prefix('!') {
+            if let Ok(repo) = ori_core::repo::Repository::discover()
+                && let Some(worktree) = repo.worktree.as_ref()
+                && let Ok(cwd) = env::current_dir()
+                && let Ok(prefix) = cwd.strip_prefix(worktree)
+            {
+                let prefix = prefix.to_string_lossy();
+                if !prefix.is_empty() {
+                    env::set_var("GIT_PREFIX", format!("{}/", prefix.trim_end_matches('/')));
                 }
-            ),
-            s if !s.starts_with('-') => {
-                println!(
-                    "{}",
-                    hex_encode(&resolve_object_name(&repo, s).map_err(fatal)?)
-                );
+                env::set_current_dir(worktree)?;
             }
-            other => return Err(usage(format!("unsupported rev-parse option: {other}"))),
+            let status = Command::new("sh")
+                .arg("-c")
+                .arg(shell)
+                .arg(&command)
+                .args(command_args)
+                .status()?;
+            return Err(Error::Exit(status.code().unwrap_or(1), String::new()));
         }
+        let mut expanded = split_command(&alias)?;
+        expanded.extend(command_args);
+        let mut argv = vec![OsString::from("ori")];
+        argv.extend(expanded);
+        return run_with_depth(argv, depth + 1);
     }
-    if verify { /* For supported names, resolution above has already verified syntax. */ }
-    Ok(())
+    Err(Error::Exit(
+        1,
+        format!("git: '{command}' is not a git command. See 'git --help'."),
+    ))
 }
 
-fn cmd_show_ref(args: &[OsString]) -> CliResult {
-    let mut include_head = false;
-    let mut heads = false;
-    let mut tags = false;
-    let mut quiet = false;
-    let mut verify = false;
-    let mut patterns = Vec::new();
-    for arg in args {
-        let value = arg
-            .to_str()
-            .ok_or_else(|| usage("non-UTF-8 show-ref argument"))?;
-        match value {
-            "--head" => include_head = true,
-            "--heads" => heads = true,
-            "--tags" => tags = true,
-            "--quiet" | "-q" => quiet = true,
-            "--verify" => verify = true,
-            s if !s.starts_with('-') => patterns.push(s),
-            other => return Err(usage(format!("unsupported show-ref option: {other}"))),
-        }
-    }
-    let repo = Repository::discover().map_err(fatal)?;
-    let mut count = 0;
-    if include_head && let Ok(oid) = repo.resolve_ref("HEAD") {
-        count += 1;
-        if !quiet {
-            println!("{} HEAD", hex_encode(&oid));
-        }
-    }
-    for (name, oid) in repo.enumerate_refs().map_err(fatal)? {
-        if (heads || tags)
-            && !((heads && name.starts_with("refs/heads/"))
-                || (tags && name.starts_with("refs/tags/")))
-        {
-            continue;
-        }
-        if verify && !patterns.contains(&name.as_str()) {
-            continue;
-        }
-        if !patterns.is_empty()
-            && !patterns
-                .iter()
-                .any(|p| name == *p || name.ends_with(&format!("/{p}")))
-        {
-            continue;
-        }
-        count += 1;
-        if !quiet {
-            println!("{} {}", hex_encode(&oid), name);
-        }
-    }
-    if count == 0 {
-        Err(Failure {
-            code: 1,
-            message: String::new(),
-        })
+fn is_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "init"
+            | "hash-object"
+            | "cat-file"
+            | "rev-parse"
+            | "show-ref"
+            | "symbolic-ref"
+            | "branch"
+            | "config"
+            | "version"
+    )
+}
+fn executable_dir() -> PathBuf {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_default()
+}
+fn absolute_from_cwd(value: &str) -> Result<PathBuf> {
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        Ok(path)
     } else {
-        Ok(())
+        Ok(env::current_dir()?.join(path))
     }
+}
+
+fn add_cli_config(spec: &str) -> Result<()> {
+    let (key, value) = spec
+        .split_once('=')
+        .map_or((spec, None), |(k, v)| (k, Some(v)));
+    ori_core::config::split_name(key).map_err(|_| Error::fatal(format!("invalid key: {key}")))?;
+    let count = env::var("ORI_CONFIG_CMD_COUNT")
+        .unwrap_or_default()
+        .parse::<usize>()
+        .unwrap_or(0);
+    env::set_var(format!("ORI_CONFIG_CMD_KEY_{count}"), key);
+    env::set_var(
+        format!("ORI_CONFIG_CMD_VALUE_{count}"),
+        value.unwrap_or("true"),
+    );
+    env::set_var("ORI_CONFIG_CMD_COUNT", (count + 1).to_string());
+    Ok(())
+}
+fn add_config_env(spec: &str) -> Result<()> {
+    let Some((key, variable)) = spec.rsplit_once('=') else {
+        let key = spec.split('=').next().unwrap_or(spec);
+        return Err(Error::Usage(format!("error: invalid config format: {key}")));
+    };
+    ori_core::config::split_name(key).map_err(|_| Error::fatal(format!("invalid key: {key}")))?;
+    if variable.is_empty() {
+        return Err(Error::Usage(format!(
+            "error: missing environment variable name for configuration '{key}'"
+        )));
+    }
+    let value = env::var(variable).map_err(|_| {
+        Error::Usage(format!(
+            "error: missing environment variable '{variable}' for configuration '{key}'"
+        ))
+    })?;
+    let count = env::var("ORI_CONFIG_CMD_COUNT")
+        .unwrap_or_default()
+        .parse::<usize>()
+        .unwrap_or(0);
+    env::set_var(format!("ORI_CONFIG_CMD_KEY_{count}"), key);
+    env::set_var(format!("ORI_CONFIG_CMD_VALUE_{count}"), value);
+    env::set_var("ORI_CONFIG_CMD_COUNT", (count + 1).to_string());
+    Ok(())
+}
+fn find_alias(command: &str) -> Option<String> {
+    let repo = ori_core::repo::Repository::discover().ok();
+    let config = Config::read_all(repo.as_ref()).ok()?;
+    config
+        .entries
+        .iter()
+        .rev()
+        .find(|e| {
+            e.section.eq_ignore_ascii_case("alias")
+                && (e.key.eq_ignore_ascii_case(command) || e.subsection.as_deref() == Some(command))
+        })
+        .and_then(|e| e.value.clone())
+}
+fn split_command(value: &str) -> Result<Vec<OsString>> {
+    let mut result = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut escape = false;
+    let mut started = false;
+    for ch in value.chars() {
+        if escape {
+            word.push(ch);
+            escape = false;
+            started = true;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escape = true;
+            started = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                word.push(ch);
+            }
+            started = true;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            started = true;
+        } else if ch.is_whitespace() {
+            if started {
+                result.push(OsString::from(std::mem::take(&mut word)));
+                started = false;
+            }
+        } else {
+            word.push(ch);
+            started = true;
+        }
+    }
+    if quote.is_some() || escape {
+        return Err(Error::fatal("bad alias command line: unclosed quote"));
+    }
+    if started {
+        result.push(OsString::from(word));
+    }
+    if result.is_empty() {
+        return Err(Error::fatal("empty alias command"));
+    }
+    Ok(result)
 }

@@ -2,21 +2,21 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use crate::ObjectId;
 use crate::Result;
-use crate::hash::hex_decode;
 use crate::repo::Repository;
 
 impl Repository {
-    pub fn resolve_ref(&self, name: &str) -> Result<Vec<u8>> {
+    pub fn resolve_ref(&self, name: &str) -> Result<ObjectId> {
         self.resolve_ref_with_depth(name, 0)
     }
 
-    fn resolve_ref_with_depth(&self, name: &str, depth: usize) -> Result<Vec<u8>> {
+    fn resolve_ref_with_depth(&self, name: &str, depth: usize) -> Result<ObjectId> {
         if depth > 16 {
             return Err("symbolic ref cycle".into());
         }
         if name.len() == self.hash.size() * 2 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return hex_decode(name);
+            return ObjectId::from_hex(self.hash, name);
         }
         if name == "HEAD" {
             return self.read_ref_file(&self.git_dir.join("HEAD"), depth);
@@ -40,23 +40,19 @@ impl Repository {
                 return self.read_ref_file(&path, depth);
             }
             if let Some(value) = self.read_packed_ref(&candidate)? {
-                return hex_decode(&value);
+                return ObjectId::from_hex(self.hash, &value);
             }
         }
         Err(format!("unknown revision or path not in the working tree: '{name}'").into())
     }
 
-    fn read_ref_file(&self, path: &Path, depth: usize) -> Result<Vec<u8>> {
+    fn read_ref_file(&self, path: &Path, depth: usize) -> Result<ObjectId> {
         let data = fs::read_to_string(path).map_err(|e| e.to_string())?;
         let trimmed = data.trim();
         if let Some(target) = trimmed.strip_prefix("ref: ") {
             self.resolve_ref_with_depth(target, depth + 1)
         } else {
-            let oid = hex_decode(trimmed)?;
-            if oid.len() != self.hash.size() {
-                return Err("invalid ref object id length".into());
-            }
-            Ok(oid)
+            ObjectId::from_hex(self.hash, trimmed)
         }
     }
 
@@ -81,8 +77,8 @@ impl Repository {
         Ok(None)
     }
 
-    pub fn enumerate_refs(&self) -> Result<BTreeMap<String, Vec<u8>>> {
-        let mut refs = BTreeMap::<String, Vec<u8>>::new();
+    pub fn enumerate_refs(&self) -> Result<BTreeMap<String, ObjectId>> {
+        let mut refs = BTreeMap::<String, ObjectId>::new();
         let packed = self.common_dir.join("packed-refs");
         if packed.exists() {
             for line in fs::read_to_string(packed)
@@ -94,11 +90,9 @@ impl Repository {
                 }
                 if let Some((oid, key)) = line.split_once(' ')
                     && valid_ref_path(key.trim())
+                    && let Ok(id) = ObjectId::from_hex(self.hash, oid)
                 {
-                    let bytes = hex_decode(oid)?;
-                    if bytes.len() == self.hash.size() {
-                        refs.insert(key.trim().to_owned(), bytes);
-                    }
+                    refs.insert(key.trim().to_owned(), id);
                 }
             }
         }
@@ -110,7 +104,7 @@ impl Repository {
         &self,
         folder: &Path,
         prefix: &str,
-        output: &mut BTreeMap<String, Vec<u8>>,
+        output: &mut BTreeMap<String, ObjectId>,
     ) -> Result<()> {
         if !folder.exists() {
             return Ok(());

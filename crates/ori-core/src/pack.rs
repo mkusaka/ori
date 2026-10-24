@@ -3,6 +3,7 @@
 
 use std::fs;
 
+use crate::ObjectId;
 use crate::Result;
 use crate::hash::HashKind;
 use crate::object::{GitObject, MAX_OBJECT_SIZE, ObjectKind, read_zlib_limited};
@@ -18,7 +19,7 @@ fn u64be(bytes: &[u8]) -> Result<u64> {
 }
 
 /// Find a full OID in a v2 pack index and obtain its pack-relative offset.
-fn find_idx_offset(index: &[u8], oid: &[u8], hash: HashKind) -> Result<Option<usize>> {
+fn find_idx_offset(index: &[u8], oid: &ObjectId, hash: HashKind) -> Result<Option<usize>> {
     if !index.starts_with(b"\xfftOc") {
         return Err("unsupported pack index format (expected IDX v2)".into());
     }
@@ -36,7 +37,7 @@ fn find_idx_offset(index: &[u8], oid: &[u8], hash: HashKind) -> Result<Option<us
     let mut high = n;
     while low < high {
         let mid = low + (high - low) / 2;
-        match table[mid * hash.size()..(mid + 1) * hash.size()].cmp(oid) {
+        match table[mid * hash.size()..(mid + 1) * hash.size()].cmp(oid.as_bytes()) {
             std::cmp::Ordering::Less => low = mid + 1,
             std::cmp::Ordering::Greater => high = mid,
             std::cmp::Ordering::Equal => {
@@ -67,7 +68,7 @@ fn find_idx_offset(index: &[u8], oid: &[u8], hash: HashKind) -> Result<Option<us
     Ok(None)
 }
 
-pub fn find_packed(repo: &Repository, oid: &[u8], depth: usize) -> Result<Option<GitObject>> {
+pub fn find_packed(repo: &Repository, oid: &ObjectId, depth: usize) -> Result<Option<GitObject>> {
     let dir = repo.objects_dir().join("pack");
     if !dir.is_dir() {
         return Ok(None);
@@ -83,7 +84,7 @@ pub fn find_packed(repo: &Repository, oid: &[u8], depth: usize) -> Result<Option
             let data = fs::read(&pack_path).map_err(|e| format!("{}: {e}", pack_path.display()))?;
             verify_pack_header(&data)?;
             let object = unpack_at(&data, offset, repo, depth + 1)?;
-            if object.oid(repo.hash) != oid {
+            if object.oid(repo.hash) != *oid {
                 return Err(
                     format!("pack object ID does not match index: {}", path.display()).into(),
                 );
@@ -182,7 +183,10 @@ fn unpack_at(pack: &[u8], offset: usize, repo: &Repository, depth: usize) -> Res
             let base = if let Some(off) = base_offset {
                 unpack_at(pack, off, repo, depth + 1)?
             } else {
-                repo.read_object_depth(&base_id.ok_or("missing REF_DELTA base")?, depth + 1)?
+                repo.read_object_depth(
+                    &ObjectId::from_bytes(repo.hash, &base_id.ok_or("missing REF_DELTA base")?)?,
+                    depth + 1,
+                )?
             };
             let content = apply_delta(&base.data, &decoded)?;
             Ok(GitObject {
@@ -270,6 +274,8 @@ mod tests {
     }
     #[test]
     fn idx_header_rejection() {
-        assert!(find_idx_offset(b"garbage", &[0u8; 20], HashKind::Sha1).is_err());
+        assert!(
+            find_idx_offset(b"garbage", &ObjectId::null(HashKind::Sha1), HashKind::Sha1).is_err()
+        );
     }
 }

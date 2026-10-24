@@ -1,6 +1,7 @@
 //! Original Rust implementation of a subset of the Git repository format.
 //! Unsupported operations are errors, never delegated to another Git binary.
 
+pub mod config;
 pub mod error;
 pub mod hash;
 pub mod object;
