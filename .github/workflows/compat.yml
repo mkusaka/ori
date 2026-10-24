@@ -24,23 +24,24 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - name: Style and unit tests
+      - name: Style
         run: |
           cargo fmt --all --check
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo nextest run --workspace
-      - name: Build ori
-        run: cargo build --release --workspace
       - name: Build pinned reference Git
         run: |
           mkdir -p .build
-          git clone --depth 1 --branch v2.56.0 https://github.com/git/git.git .build/git-src
-          actual="$(git -C .build/git-src rev-parse HEAD)"
+          git clone --depth 1 --branch v2.56.0 https://github.com/git/git.git .build/git
+          actual="$(git -C .build/git rev-parse HEAD)"
           test "$actual" = "a018953688f1b10bddf91bff8747068f5f4746a4"
           prefix="$PWD/.build/git-install"
-          make -C .build/git-src -j2 prefix="$prefix" NO_GETTEXT=YesPlease NO_TCLTK=YesPlease NO_PERL=YesPlease NO_CURL=YesPlease NO_EXPAT=YesPlease
-          make -C .build/git-src prefix="$prefix" NO_GETTEXT=YesPlease NO_TCLTK=YesPlease NO_PERL=YesPlease NO_CURL=YesPlease NO_EXPAT=YesPlease install
+          make -C .build/git -j4 prefix="$prefix" NO_GETTEXT=YesPlease NO_TCLTK=YesPlease NO_PERL=YesPlease NO_CURL=YesPlease NO_EXPAT=YesPlease all
+          make -C .build/git prefix="$prefix" NO_GETTEXT=YesPlease NO_TCLTK=YesPlease NO_PERL=YesPlease NO_CURL=YesPlease NO_EXPAT=YesPlease install
           .build/git-install/bin/git --version
+      - name: Unit and differential tests
+        run: cargo nextest run --workspace
+      - name: Build ori
+        run: cargo build --release --workspace
       - name: Validate comparison harness
         run: python3 tests/e2e.py --git "$PWD/.build/git-install/bin/git" --self-test
       - name: Compare repo state and CLI with reference Git
@@ -49,6 +50,8 @@ jobs:
             --candidate "$PWD/target/release/ori" \
             --git "$PWD/.build/git-install/bin/git" \
             --report "compat/reports/${{ matrix.os }}.json"
+      - name: Upstream t/ suite with ori as git (no regressions vs baseline)
+        run: python3 tests/upstream.py --ori "$PWD/target/release/ori"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
