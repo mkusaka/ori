@@ -43,11 +43,9 @@ impl Repository {
                 });
             return Self::open(git_dir, worktree);
         }
-        let ceiling = env::var_os("GIT_CEILING_DIRECTORIES")
-            .map(|v| env::split_paths(&v).collect::<Vec<_>>())
-            .unwrap_or_default();
+        let ceiling = ceiling_directories();
         for path in cwd.ancestors() {
-            if ceiling.iter().any(|p| path == p) {
+            if path != cwd && ceiling.iter().any(|p| path == p) {
                 break;
             }
             let dot_git = path.join(".git");
@@ -605,3 +603,43 @@ fn copy_template(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `GIT_CEILING_DIRECTORIES` entries as real paths. Relative entries are
+/// ignored; entries after an empty one are trusted not to be symlinks and are
+/// only normalized lexically, as git(1) documents.
+fn ceiling_directories() -> Vec<PathBuf> {
+    let Some(value) = env::var_os("GIT_CEILING_DIRECTORIES") else {
+        return Vec::new();
+    };
+    let mut resolve = true;
+    let mut dirs = Vec::new();
+    for entry in env::split_paths(&value) {
+        if entry.as_os_str().is_empty() {
+            resolve = false;
+            continue;
+        }
+        if !entry.is_absolute() {
+            continue;
+        }
+        let normalized = if resolve {
+            fs::canonicalize(&entry).unwrap_or_else(|_| lexical_normalize(&entry))
+        } else {
+            lexical_normalize(&entry)
+        };
+        dirs.push(normalized);
+    }
+    dirs
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}

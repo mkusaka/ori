@@ -4,8 +4,8 @@
 The suite comes from a pinned Git checkout (default .build/git, built with
 `make`). Only test-tool and the shell library come from that build; every
 `git` invocation must reach ori. Any `git-*` program found on PATH is shadowed
-by an audit shim, so a script that would fall back to C Git fails and is
-reported instead of silently passing.
+by an audit shim that fails the call and logs it; a script that reached one
+gets no passes counted, so a blocked fallback can never earn ori a pass.
 
 The baseline (compat/upstream-baseline.tsv) records which tests pass. A run
 fails if any baseline test stops passing. --update-baseline rewrites it.
@@ -18,6 +18,8 @@ import concurrent.futures
 import os
 import re
 import shutil
+import tempfile
+import hashlib
 import subprocess
 import sys
 from pathlib import Path
@@ -77,7 +79,7 @@ def prepare_bin(work: Path, ori: Path) -> tuple[Path, Path, Path]:
             shadowed.update(n for n in os.listdir(entry) if n.startswith("git-"))
     for name in shadowed:
         shim = audit_dir / name
-        shim.write_text(f'#!/bin/sh\necho "{name} $*" >> "{audit_log}"\nexit 127\n')
+        shim.write_text(f'#!/bin/sh\necho "{name} $PWD $*" >> "{audit_log}"\nexit 127\n')
         shim.chmod(0o755)
     audit_log.unlink(missing_ok=True)
     return bin_dir, audit_dir, audit_log
@@ -125,7 +127,10 @@ def main() -> int:
     tdir = args.git_src.resolve() / "t"
     if not (args.git_src / "t/helper/test-tool").exists():
         sys.exit(f"build Git first: make -C {args.git_src}")
-    work = ROOT / "target/upstream"
+    # Trash repositories live outside any checkout, so a discovery bug in ori
+    # can never reach this repository.
+    key = hashlib.sha256(str(ROOT).encode()).hexdigest()[:12]
+    work = Path(tempfile.gettempdir()) / f"ori-upstream-{key}"
     bin_dir, audit_dir, audit_log = prepare_bin(work, args.ori.resolve())
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
@@ -140,26 +145,29 @@ def main() -> int:
             name, passed, total = fut.result()
             results[name] = (passed, total)
 
+    audit = audit_log.read_text() if audit_log.exists() else ""
+    tainted = set(re.findall(r"/trash/(t\d{4}[^/]*)/", audit))
+    for name in tainted:
+        results[name + ".sh"] = (set(), results.get(name + ".sh", (set(), 0))[1])
     baseline = read_baseline(args.baseline)
     regressions = {
         name: want - results[name][0]
         for name, want in baseline.items()
         if name in results and want - results[name][0]
     }
-    audit = audit_log.read_text() if audit_log.exists() else ""
     passed = sum(len(p) for p, _ in results.values())
     total = sum(t for _, t in results.values())
     before = sum(len(baseline.get(n, set())) for n in results)
     print(f"{len(scripts)} scripts: {passed}/{total} tests pass (baseline {before})")
     for name, lost in sorted(regressions.items()):
         print(f"REGRESSION {name}: {format_ranges(lost)}")
-    if audit:
-        print("AUDIT: C Git programs were invoked:\n" + audit)
-    if args.update_baseline and not audit and not regressions:
+    if tainted:
+        print("AUDIT: passes discarded for scripts that reached a C git-* program: " + " ".join(sorted(tainted)))
+    if args.update_baseline and not regressions:
         merged = {n: (b, len(b)) for n, b in baseline.items()}
         merged.update(results)
         write_baseline(args.baseline, merged)
-    return 1 if regressions or audit else 0
+    return 1 if regressions else 0
 
 
 if __name__ == "__main__":
