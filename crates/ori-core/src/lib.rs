@@ -9,6 +9,7 @@ pub mod hash;
 pub mod ident;
 pub mod ignore;
 pub mod index;
+pub mod merge_file;
 pub mod object;
 pub mod oid;
 pub mod pack;

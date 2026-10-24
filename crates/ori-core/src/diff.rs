@@ -77,18 +77,85 @@ enum Op {
     Insert(usize),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EditRange {
+    pub old_start: usize,
+    pub old_end: usize,
+    pub new_start: usize,
+    pub new_end: usize,
+}
+
 /// Compare two blob contents and return the unified hunk body.
 pub fn diff(old: &[u8], new: &[u8], options: &DiffOptions) -> DiffResult {
-    if old[..old.len().min(8_000)].contains(&0) || new[..new.len().min(8_000)].contains(&0) {
+    let Some((old_lines, new_lines, ops)) = compute_ops(old, new, options) else {
         return DiffResult::Binary;
+    };
+    let (patch, insertions, deletions) = render(&ops, &old_lines, &new_lines, options);
+    DiffResult::Text {
+        patch,
+        insertions,
+        deletions,
     }
+}
 
+/// Return the changed line ranges selected by the same diff machinery used by
+/// `diff`. The merge engine consumes these ranges without parsing a rendered
+/// patch, whose textual form cannot represent arbitrary input bytes safely.
+pub(crate) fn edit_ranges(old: &[u8], new: &[u8], options: &DiffOptions) -> Option<Vec<EditRange>> {
+    let (_, _, ops) = compute_ops_inner(old, new, options, true)?;
+    let mut ranges = Vec::new();
+    let (mut old_cursor, mut new_cursor) = (0, 0);
+    let mut at = 0;
+    while at < ops.len() {
+        if let Op::Equal(old, new) = ops[at] {
+            old_cursor = old + 1;
+            new_cursor = new + 1;
+            at += 1;
+            continue;
+        }
+        let (old_start, new_start) = (old_cursor, new_cursor);
+        while at < ops.len() {
+            match ops[at] {
+                Op::Equal(..) => break,
+                Op::Delete(index) => old_cursor = index + 1,
+                Op::Insert(index) => new_cursor = index + 1,
+            }
+            at += 1;
+        }
+        ranges.push(EditRange {
+            old_start,
+            old_end: old_cursor,
+            new_start,
+            new_end: new_cursor,
+        });
+    }
+    Some(ranges)
+}
+
+fn compute_ops<'a>(
+    old: &'a [u8],
+    new: &'a [u8],
+    options: &DiffOptions,
+) -> Option<(Vec<Line<'a>>, Vec<Line<'a>>, Vec<Op>)> {
+    compute_ops_inner(old, new, options, false)
+}
+
+fn compute_ops_inner<'a>(
+    old: &'a [u8],
+    new: &'a [u8],
+    options: &DiffOptions,
+    merge_tiebreak: bool,
+) -> Option<(Vec<Line<'a>>, Vec<Line<'a>>, Vec<Op>)> {
+    if old[..old.len().min(8_000)].contains(&0) || new[..new.len().min(8_000)].contains(&0) {
+        return None;
+    }
     let old_lines = lines(old);
     let new_lines = lines(new);
     let mut ops = match &options.algorithm {
         Algorithm::Myers => {
-            if has_repeated_lines(&old_lines, options.whitespace)
-                || has_repeated_lines(&new_lines, options.whitespace)
+            if !merge_tiebreak
+                && (has_repeated_lines(&old_lines, options.whitespace)
+                    || has_repeated_lines(&new_lines, options.whitespace))
             {
                 minimal(&old_lines, &new_lines, options.whitespace)
             } else {
@@ -105,12 +172,7 @@ pub fn diff(old: &[u8], new: &[u8], options: &DiffOptions) -> DiffResult {
     suppress_ignored_changes(&mut ops, &old_lines, &new_lines, options);
     normalize_change_order(&mut ops);
     compact_ops(&mut ops, &old_lines, &new_lines, options.whitespace);
-    let (patch, insertions, deletions) = render(&ops, &old_lines, &new_lines, options);
-    DiffResult::Text {
-        patch,
-        insertions,
-        deletions,
-    }
+    Some((old_lines, new_lines, ops))
 }
 
 fn lines(data: &[u8]) -> Vec<Line<'_>> {
