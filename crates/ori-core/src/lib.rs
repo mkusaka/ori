@@ -8,6 +8,7 @@ pub mod index;
 pub mod object;
 pub mod oid;
 pub mod pack;
+pub mod packfile;
 pub mod refs;
 pub mod repo;
 
