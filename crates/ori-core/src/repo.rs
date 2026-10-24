@@ -46,7 +46,7 @@ impl Repository {
 
     pub fn open(git_dir: PathBuf, worktree: Option<PathBuf>) -> Result<Self> {
         if !git_dir.join("HEAD").is_file() {
-            return Err(format!("invalid git directory: {}", git_dir.display()));
+            return Err(format!("invalid git directory: {}", git_dir.display()).into());
         }
         let commondir_path = git_dir.join("commondir");
         let common_dir = if commondir_path.is_file() {
@@ -59,17 +59,19 @@ impl Repository {
         let hash = match get_git_config(&config, "extensions", "objectformat").as_deref() {
             Some("sha256") => HashKind::Sha256,
             None | Some("sha1") => HashKind::Sha1,
-            Some(other) => return Err(format!("unsupported repository object format: {other}")),
+            Some(other) => {
+                return Err(format!("unsupported repository object format: {other}").into());
+            }
         };
         if let Some(v) = get_git_config(&config, "extensions", "refstorage")
             && v != "files"
         {
-            return Err(format!("unsupported reference backend: {v}"));
+            return Err(format!("unsupported reference backend: {v}").into());
         }
         let version = get_git_config(&config, "core", "repositoryformatversion")
             .unwrap_or_else(|| "0".to_string());
         if version != "0" && version != "1" {
-            return Err(format!("unsupported repository format version: {version}"));
+            return Err(format!("unsupported repository format version: {version}").into());
         }
         // Reading an unknown extension as if it were understood can corrupt a repo.
         if version == "1" {
@@ -108,7 +110,7 @@ impl Repository {
         if let Some(obj) = pack::find_packed(self, oid, depth)? {
             return Ok(obj);
         }
-        Err(format!("bad object {}", oid_text))
+        Err(format!("bad object {}", oid_text).into())
     }
 
     pub fn write_object(&self, object: &GitObject) -> Result<Vec<u8>> {
@@ -166,7 +168,7 @@ fn reject_unknown_extensions(config: &str) -> Result<()> {
             // Extensions advertised here are recognized by the reader; this is NOT a
             // claim that all combinations are writable or fully supported.
             if !matches!(key.as_str(), "objectformat" | "refstorage" | "noop") {
-                return Err(format!("unsupported Git repository extension: {key}"));
+                return Err(format!("unsupported Git repository extension: {key}").into());
             }
         }
     }

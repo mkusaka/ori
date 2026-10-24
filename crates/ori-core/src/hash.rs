@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 
 use crate::Result;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HashKind {
     Sha1,
     Sha256,

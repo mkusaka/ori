@@ -43,9 +43,7 @@ impl Repository {
                 return hex_decode(&value);
             }
         }
-        Err(format!(
-            "unknown revision or path not in the working tree: '{name}'"
-        ))
+        Err(format!("unknown revision or path not in the working tree: '{name}'").into())
     }
 
     fn read_ref_file(&self, path: &Path, depth: usize) -> Result<Vec<u8>> {

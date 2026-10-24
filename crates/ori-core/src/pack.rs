@@ -84,10 +84,9 @@ pub fn find_packed(repo: &Repository, oid: &[u8], depth: usize) -> Result<Option
             verify_pack_header(&data)?;
             let object = unpack_at(&data, offset, repo, depth + 1)?;
             if object.oid(repo.hash) != oid {
-                return Err(format!(
-                    "pack object ID does not match index: {}",
-                    path.display()
-                ));
+                return Err(
+                    format!("pack object ID does not match index: {}", path.display()).into(),
+                );
             }
             return Ok(Some(object));
         }
@@ -191,7 +190,7 @@ fn unpack_at(pack: &[u8], offset: usize, repo: &Repository, depth: usize) -> Res
                 data: content,
             })
         }
-        _ => Err(format!("unsupported packed object type {object_type}")),
+        _ => Err(format!("unsupported packed object type {object_type}").into()),
     }
 }
 

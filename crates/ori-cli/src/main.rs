@@ -17,10 +17,11 @@ struct Failure {
 
 type CliResult = Result<(), Failure>;
 
-fn fatal(message: impl Into<String>) -> Failure {
+fn fatal(error: impl Into<ori_core::Error>) -> Failure {
+    let error = error.into();
     Failure {
-        code: 128,
-        message: format!("fatal: {}", message.into()),
+        code: error.exit_code(),
+        message: error.to_string(),
     }
 }
 fn usage(message: impl Into<String>) -> Failure {

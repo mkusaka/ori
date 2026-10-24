@@ -180,7 +180,7 @@ pub fn read_loose(path: &Path, expected_oid: &[u8], hash: HashKind) -> Result<Gi
     let decoded = read_zlib_limited(&compressed)?;
     let object = GitObject::parse(&decoded)?;
     if object.oid(hash) != expected_oid {
-        return Err(format!("corrupt loose object {}", hex_encode(expected_oid)));
+        return Err(format!("corrupt loose object {}", hex_encode(expected_oid)).into());
     }
     Ok(object)
 }
@@ -223,7 +223,7 @@ pub fn write_loose(objects_dir: &Path, object: &GitObject, hash: HashKind) -> Re
         match fs::hard_link(&tmp, &target) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(e) => Err(format!("install object: {e}")),
+            Err(e) => Err(format!("install object: {e}").into()),
         }
     })();
     let _ = fs::remove_file(&tmp);
