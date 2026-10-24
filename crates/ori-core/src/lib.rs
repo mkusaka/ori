@@ -4,6 +4,7 @@
 pub mod diff;
 pub mod error;
 pub mod hash;
+pub mod merge_file;
 pub mod object;
 pub mod oid;
 pub mod pack;
