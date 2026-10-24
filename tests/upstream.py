@@ -120,6 +120,7 @@ def main() -> int:
     ap.add_argument("--baseline", type=Path, default=ROOT / "compat/upstream-baseline.tsv")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     ap.add_argument("--timeout", type=int, default=300)
+    ap.add_argument("--floor", type=Path, default=ROOT / "compat/upstream-floor.tsv")
     ap.add_argument("--update-baseline", action="store_true")
     ap.add_argument("patterns", nargs="*", default=["t[0-9]*.sh"])
     args = ap.parse_args()
@@ -158,7 +159,12 @@ def main() -> int:
     passed = sum(len(p) for p, _ in results.values())
     total = sum(t for _, t in results.values())
     before = sum(len(baseline.get(n, set())) for n in results)
-    print(f"{len(scripts)} scripts: {passed}/{total} tests pass (baseline {before})")
+    floor = read_baseline(args.floor) if args.floor.exists() else {}
+    attributable = sum(len(p - floor.get(n, set())) for n, (p, _) in results.items())
+    print(
+        f"{len(scripts)} scripts: {passed}/{total} tests pass (baseline {before}); "
+        f"{attributable} above the null-candidate floor"
+    )
     for name, lost in sorted(regressions.items()):
         print(f"REGRESSION {name}: {format_ranges(lost)}")
     if tainted:
