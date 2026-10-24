@@ -3,6 +3,7 @@
 
 pub mod error;
 pub mod hash;
+pub mod index;
 pub mod object;
 pub mod oid;
 pub mod pack;
