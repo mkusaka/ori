@@ -1,7 +1,7 @@
 [workspace]
 members = ["crates/ori-core", "crates/ori-cli"]
 resolver = "3"
-exclude = [".build"]
+exclude = [".build", "worktrees"]
 
 [workspace.package]
 edition = "2024"

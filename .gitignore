@@ -29,3 +29,4 @@ rustc-ice-*.txt
 *.pyc
 .DS_Store
 /.build/
+/worktrees/

@@ -125,7 +125,7 @@ def main() -> int:
     tdir = args.git_src.resolve() / "t"
     if not (args.git_src / "t/helper/test-tool").exists():
         sys.exit(f"build Git first: make -C {args.git_src}")
-    work = ROOT / ".build/upstream"
+    work = ROOT / "target/upstream"
     bin_dir, audit_dir, audit_log = prepare_bin(work, args.ori.resolve())
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
