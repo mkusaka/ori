@@ -168,13 +168,44 @@ impl Repository {
         Ok(())
     }
 
+    /// Expand sparse-directory index entries to the logical file entries they
+    /// represent. The returned entries retain skip-worktree state.
+    pub fn expand_sparse_index_entries(&self, index: &Index) -> Result<Vec<IndexEntry>> {
+        let mut expanded = Vec::new();
+        for entry in &index.entries {
+            if entry.mode & 0o170000 == MODE_TREE && entry.path.ends_with(b"/") {
+                let prefix = &entry.path[..entry.path.len() - 1];
+                let mut children = Vec::new();
+                self.flatten_tree(entry.oid, &mut Vec::new(), &mut children)?;
+                for mut child in children {
+                    let mut path = prefix.to_vec();
+                    path.push(b'/');
+                    path.extend_from_slice(&child.path);
+                    child.path = path;
+                    child.flags.extended = true;
+                    child.flags.skip_worktree = true;
+                    expanded.push(child);
+                }
+            } else {
+                expanded.push(entry.clone());
+            }
+        }
+        expanded.sort_by(|left, right| {
+            left.path
+                .cmp(&right.path)
+                .then(left.stage().cmp(&right.stage()))
+        });
+        Ok(expanded)
+    }
+
     /// Build and write a tree object from a fully merged index.
     pub fn write_tree_from_index(&self, index: &Index, missing_ok: bool) -> Result<ObjectId> {
-        if index.entries.iter().any(|entry| entry.stage() != 0) {
+        let entries = self.expand_sparse_index_entries(index)?;
+        if entries.iter().any(|entry| entry.stage() != 0) {
             return Err(Error::fatal("index contains unmerged entries"));
         }
         let mut root = TreeNode::default();
-        for entry in &index.entries {
+        for entry in &entries {
             let mut node = &mut root;
             let parts: Vec<&[u8]> = entry.path.split(|byte| *byte == b'/').collect();
             if parts.iter().any(|part| part.is_empty()) {

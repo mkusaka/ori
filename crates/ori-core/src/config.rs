@@ -191,15 +191,14 @@ impl Config {
             if config
                 .value("extensions.worktreeConfig")
                 .is_some_and(is_true)
-                && repo.git_dir != repo.common_dir
+                && repo.worktree.is_some()
             {
-                read_config_path(
-                    &mut config,
-                    &repo.git_dir.join("config.worktree"),
-                    "worktree",
-                    false,
-                    Some(repo),
-                )?;
+                let worktree_config = if repo.git_dir != repo.common_dir {
+                    repo.git_dir.join("config.worktree")
+                } else {
+                    repo.common_dir.join("config.worktree")
+                };
+                read_config_path(&mut config, &worktree_config, "worktree", false, Some(repo))?;
             }
         }
         append_environment_pairs(&mut config)?;

@@ -31,6 +31,7 @@ pub mod revert;
 pub mod revision_names;
 pub mod rm;
 pub mod sequencer_cmd;
+pub mod sparse_checkout;
 pub mod stash;
 pub mod status;
 pub mod symbolic_ref;
@@ -39,6 +40,7 @@ pub mod tree_commands;
 pub mod update_index;
 pub mod update_ref;
 pub mod worktree;
+pub mod worktree_builtin;
 pub mod write_tree;
 use ori_core::{Error, Result};
 use std::ffi::OsString;
@@ -182,8 +184,6 @@ const COMMANDS: &[CommandEntry] = &[
             run: tree_commands::commit_tree,
         },
     },
-    // Config's action-dependent grammar (get/set/unset/list plus `-f` and
-    // command-specific option ordering) is retained as a documented exception.
     CommandEntry {
         name: "config",
         handler: Handler::Raw(config::run),
@@ -465,8 +465,6 @@ const COMMANDS: &[CommandEntry] = &[
             run: history_commands::rev_list,
         },
     },
-    // rev-parse has its own historical output grammar and parseopt mode; the
-    // general command option model cannot represent its ordered selectors.
     CommandEntry {
         name: "rev-parse",
         handler: Handler::Raw(rev_parse::run),
@@ -511,6 +509,18 @@ const COMMANDS: &[CommandEntry] = &[
             usage: plumbing::SHOW_REF_USAGE,
             flags: ParseFlags::empty(),
             run: plumbing::show_ref,
+        },
+    },
+    CommandEntry {
+        name: "sparse-checkout",
+        handler: Handler::Parsed {
+            options: sparse_checkout::OPTIONS,
+            usage: sparse_checkout::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: sparse_checkout::run,
         },
     },
     CommandEntry {
@@ -580,6 +590,18 @@ const COMMANDS: &[CommandEntry] = &[
             usage: update_ref::USAGE,
             flags: ParseFlags::empty(),
             run: update_ref::run,
+        },
+    },
+    CommandEntry {
+        name: "worktree",
+        handler: Handler::Parsed {
+            options: worktree_builtin::OPTIONS,
+            usage: worktree_builtin::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: worktree_builtin::run,
         },
     },
     CommandEntry {

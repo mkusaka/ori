@@ -569,7 +569,22 @@ pub fn ls_files(parsed: super::options::ParsedArgs) -> Result<()> {
     let paths = parsed.arguments;
     let repo = Repository::discover()?;
     let root = require_worktree(&repo)?.to_path_buf();
-    let index = repo.read_index()?;
+    let mut index = repo.read_index()?;
+    if !sparse {
+        if index
+            .extensions
+            .iter()
+            .any(|extension| extension.signature() == *b"sdir")
+            && !Config::read_all(Some(&repo))?
+                .value("advice.sparseIndexExpanded")
+                .is_some_and(|value| !is_true(value))
+        {
+            eprint!(
+                "hint: The sparse index is expanding to a full index, a slow operation.\nhint: Your working directory likely has contents that are outside of\nhint: your sparse-checkout patterns. Use 'git sparse-checkout list' to\nhint: see your sparse-checkout definition and compare it to your working\nhint: directory contents. Cleaning up any merge conflicts or staged\nhint: changes before running 'git sparse-checkout clean' or 'git\nhint: sparse-checkout reapply' may assist in this cleanup.\nhint: Disable this message with \"git config set advice.sparseIndexExpanded false\"\n"
+            );
+        }
+        index.entries = repo.expand_sparse_index_entries(&index)?;
+    }
     let selected = select_pathspec(&repo, &paths, false)?;
     if !cached && !deleted && !modified && !others && !ignored && !stage && !unmerged && !killed {
         cached = true;
@@ -599,12 +614,12 @@ pub fn ls_files(parsed: super::options::ParsedArgs) -> Result<()> {
                     Some(entry.clone()),
                     if entry.stage() != 0 {
                         'M'
+                    } else if entry.flags.skip_worktree {
+                        'S'
                     } else if !exists {
                         'R'
                     } else if changed {
                         'C'
-                    } else if entry.flags.skip_worktree {
-                        'S'
                     } else {
                         'H'
                     },
@@ -627,6 +642,9 @@ pub fn ls_files(parsed: super::options::ParsedArgs) -> Result<()> {
                 continue;
             }
             let is_ignored = ignore_match(&provider, &path, false, &io).is_some();
+            if ignored && path.rsplit(|byte| *byte == b'/').next() == Some(b".gitignore") {
+                continue;
+            }
             if (others && !ignored && !is_ignored) || (ignored && is_ignored) {
                 output.push((path, None, '?'));
             }
@@ -722,7 +740,7 @@ pub fn ls_files(parsed: super::options::ParsedArgs) -> Result<()> {
     }
     let mut stdout = io::stdout().lock();
     stdout.write_all(&out)?;
-    let _ = (sparse, with_tree);
+    let _ = with_tree;
     Ok(())
 }
 
@@ -1427,19 +1445,30 @@ pub fn clean(parsed: super::options::ParsedArgs) -> Result<()> {
         removals.insert((path, is_dir));
     }
     for (path, is_dir) in removals {
+        let absolute = worktree_path(root, &path);
+        if fs::symlink_metadata(&absolute).is_err() {
+            continue;
+        }
         if !quiet {
             println!(
-                "{} {}",
+                "{} {}{}",
                 if dry { "Would remove" } else { "Removing" },
-                display_path(&path)
+                display_path(&path),
+                if is_dir { "/" } else { "" }
             );
         }
         if !dry {
-            let p = worktree_path(root, &path);
-            if is_dir {
-                fs::remove_dir_all(p)?;
+            let result = if is_dir {
+                // An unreadable directory cannot be listed, but rmdir still
+                // removes it when it is empty.
+                fs::remove_dir_all(&absolute).or_else(|_| fs::remove_dir(&absolute))
             } else {
-                fs::remove_file(p)?;
+                fs::remove_file(&absolute)
+            };
+            if let Err(error) = result
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                return Err(error.into());
             }
         }
     }
@@ -1643,9 +1672,24 @@ fn scan_files(root: &Path) -> Result<Vec<Vec<u8>>> {
         .filter_map(|(path, is_dir)| (!is_dir).then_some(path))
         .collect())
 }
-fn scan_paths(root: &Path) -> Result<Vec<(Vec<u8>, bool)>> {
+pub(super) fn scan_paths(root: &Path) -> Result<Vec<(Vec<u8>, bool)>> {
     fn recurse(root: &Path, dir: &Path, out: &mut Vec<(Vec<u8>, bool)>) -> Result<()> {
-        for item in fs::read_dir(dir)? {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            // Git warns about an unreadable subdirectory and keeps going.
+            Err(err) if dir != root => {
+                let rel = path_bytes(dir.strip_prefix(root).unwrap_or(dir));
+                let reason = err.to_string();
+                let reason = reason.split(" (os error").next().unwrap_or(&reason);
+                eprintln!(
+                    "warning: could not open directory '{}/': {reason}",
+                    String::from_utf8_lossy(&rel)
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        for item in entries {
             let item = item?;
             let name = item.file_name();
             if dir == root && name == ".git" {

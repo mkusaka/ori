@@ -284,3 +284,16 @@ fn setup_required_filter(t: &Twin, driver: &str, key: &str, command: &str, path:
     );
     t.write(&format!("repo/{path}"), b"filter test contents\n");
 }
+
+#[test]
+fn clean_warns_about_unreadable_directories_and_continues() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"]);
+    t.mkdir("repo/foo");
+    t.chmod("repo/foo", 0o000);
+    t.both("repo", &["clean", "-dfx", "foo"]);
+    t.mkdir("repo/bar");
+    t.mkdir("repo/foobar");
+    t.both("repo", &["clean", "-df", "foobar"]);
+    t.assert_same_state("repo");
+}
