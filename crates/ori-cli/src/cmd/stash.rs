@@ -198,7 +198,11 @@ fn push(repo: &Repository, args: &ParsedArgs, _paths: &[std::ffi::OsString]) -> 
     Ok(())
 }
 
-fn create_stash(repo: &Repository, args: &ParsedArgs, store: bool) -> Result<(ObjectId, ObjectId)> {
+pub(super) fn create_stash(
+    repo: &Repository,
+    args: &ParsedArgs,
+    store: bool,
+) -> Result<(ObjectId, ObjectId)> {
     let head = repo.resolve_ref("HEAD")?;
     let branch = head_branch(repo).unwrap_or_else(|| "HEAD".to_owned());
     let head_commit = read_commit(repo, head)?;
@@ -354,6 +358,30 @@ fn show(repo: &Repository, spec: Option<&std::ffi::OsString>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+pub(super) fn apply_autostash(repo: &Repository, stash_oid: ObjectId) -> Result<bool> {
+    let stash = read_commit(repo, stash_oid)?;
+    let base = *stash
+        .parents
+        .first()
+        .ok_or_else(|| Error::fatal("invalid stash commit"))?;
+    let head = repo.resolve_ref("HEAD")?;
+    let base_tree = ori_core::revision::read_commit(repo, base)?.tree;
+    let head_tree = ori_core::revision::read_commit(repo, head)?.tree;
+    let previous_index = repo.read_index()?;
+    let result = merge::merge_tree_ids(
+        repo,
+        base_tree,
+        head_tree,
+        stash.tree,
+        &MergeOptions::default(),
+    )?;
+    merge::apply_worktree_updates(repo, &result)?;
+    if result.is_clean() {
+        repo.write_index(&previous_index)?;
+    }
+    Ok(result.is_clean())
 }
 
 fn apply(repo: &Repository, spec: Option<&std::ffi::OsString>, pop: bool) -> Result<()> {

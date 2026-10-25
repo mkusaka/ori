@@ -1,4 +1,7 @@
+use std::collections::BTreeSet;
+use std::fs;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use ori_core::merge::{MergeOptions, merge_commits};
 use ori_core::repo::Repository;
@@ -88,35 +91,102 @@ pub fn run(args: ParsedArgs) -> Result<()> {
         let option = value.to_string_lossy();
         options.apply_strategy_option(&option)?;
     }
-    let result = merge_commits(&repo, left, right, &options)?;
-    let nul = args.is_set("z");
-    let mut output = io::stdout().lock();
-    output.write_all(result.tree.to_hex().as_bytes())?;
-    output.write_all(if nul { b"\0" } else { b"\n" })?;
-    if args.is_set("messages") || args.is_set("name-only") {
-        if args.is_set("name-only") {
-            for conflict in &result.conflicts {
-                for path in &conflict.paths {
-                    output.write_all(path)?;
+    let quiet = args.is_set("quiet");
+    let result = if quiet {
+        let existing_objects = loose_object_paths(&repo.objects_dir(), repo.hash.size())?;
+        let result = merge_commits(&repo, left, right, &options);
+        remove_new_loose_objects(&repo.objects_dir(), repo.hash.size(), &existing_objects)?;
+        result?
+    } else {
+        merge_commits(&repo, left, right, &options)?
+    };
+    if !quiet {
+        let nul = args.is_set("z");
+        let mut output = io::stdout().lock();
+        output.write_all(result.tree.to_hex().as_bytes())?;
+        output.write_all(if nul { b"\0" } else { b"\n" })?;
+        if args.is_set("messages") || args.is_set("name-only") {
+            if args.is_set("name-only") {
+                for conflict in &result.conflicts {
+                    for path in &conflict.paths {
+                        output.write_all(path)?;
+                        output.write_all(if nul { b"\0" } else { b"\n" })?;
+                    }
+                }
+            } else {
+                for message in &result.messages {
+                    output.write_all(&message.message)?;
                     output.write_all(if nul { b"\0" } else { b"\n" })?;
                 }
             }
-        } else {
-            for message in &result.messages {
-                output.write_all(&message.message)?;
-                output.write_all(if nul { b"\0" } else { b"\n" })?;
+            if !nul && (!args.is_set("name-only") || !result.conflicts.is_empty()) {
+                output.write_all(b"\n")?;
             }
         }
-        if !nul && (!args.is_set("name-only") || !result.conflicts.is_empty()) {
-            output.write_all(b"\n")?;
-        }
+        output.flush()?;
     }
-    output.flush()?;
     if result.is_clean() {
         Ok(())
     } else {
         Err(Error::Exit(1, String::new()))
     }
+}
+
+fn loose_object_paths(objects_dir: &Path, hash_size: usize) -> Result<BTreeSet<PathBuf>> {
+    let mut paths = BTreeSet::new();
+    for entry in fs::read_dir(objects_dir)? {
+        let entry = entry?;
+        let prefix = entry.file_name();
+        let Some(prefix) = prefix.to_str() else {
+            continue;
+        };
+        if prefix.len() != 2 || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        for object in fs::read_dir(entry.path())? {
+            let object = object?;
+            let suffix = object.file_name();
+            let Some(suffix) = suffix.to_str() else {
+                continue;
+            };
+            if suffix.len() == hash_size * 2 - 2
+                && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && object.file_type()?.is_file()
+            {
+                paths.insert(object.path());
+            }
+        }
+    }
+    Ok(paths)
+}
+
+fn remove_new_loose_objects(
+    objects_dir: &Path,
+    hash_size: usize,
+    existing: &BTreeSet<PathBuf>,
+) -> Result<()> {
+    for object in loose_object_paths(objects_dir, hash_size)?.difference(existing) {
+        match fs::remove_file(object) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        if let Some(fanout) = object.parent() {
+            match fs::remove_dir(fanout) {
+                Ok(()) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                    ) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn commit_arg(repo: &Repository, arg: &std::ffi::OsStr) -> Result<ori_core::ObjectId> {

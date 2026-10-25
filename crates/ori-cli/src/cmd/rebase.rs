@@ -11,7 +11,7 @@ use ori_core::repo::Repository;
 use ori_core::sequencer::{SequencerState, StateLayout, TodoAction, TodoItem, TodoList};
 use ori_core::{Error, ObjectId, Result};
 
-use super::options::{DeclarativeOption as Opt, OptionKind, ParsedArgs};
+use super::options::{DeclarativeOption as Opt, OptionKind, ParsedArgs, ParsedOption};
 
 pub(super) const USAGE: &str = "usage: git rebase [-i] [options] [--exec <cmd>] [--onto <newbase> | --keep-base] [<upstream> [<branch>]]\n   or: git rebase [-i] [options] [--exec <cmd>] [--onto <newbase>] --root [<branch>]\n   or: git rebase --continue | --abort | --skip | --edit-todo";
 pub(super) const OPTIONS: &[Opt] = &[
@@ -220,6 +220,84 @@ pub fn run(args: ParsedArgs) -> Result<()> {
         return Err(Error::UsageHelp(format!("{USAGE}\n")));
     }
     let repo = Repository::discover()?;
+    let is_control_operation = ["continue", "skip", "abort", "quit", "edit-todo"]
+        .iter()
+        .any(|name| args.is_set(name));
+    if is_control_operation || args.is_set("apply") || args.value("whitespace").is_some() {
+        return run_rebase(args, &repo);
+    }
+    let config = Config::read_all(Some(&repo))?;
+    let autostash = args.boolean("autostash").unwrap_or_else(|| {
+        config
+            .value("rebase.autostash")
+            .is_some_and(ori_core::config::is_true)
+    });
+    if !autostash {
+        return run_rebase(args, &repo);
+    }
+    let status = repo.status_snapshot("all", false)?;
+    let dirty = status
+        .items
+        .iter()
+        .any(|item| item.index_status != ' ' || item.worktree_status != ' ');
+    if !dirty {
+        return run_rebase(args, &repo);
+    }
+    let mut stash_args = ParsedArgs::default();
+    stash_args.options.push(ParsedOption {
+        name: "message".to_owned(),
+        value: Some("autostash".into()),
+        negated: false,
+    });
+    let (stash, _) = super::stash::create_stash(&repo, &stash_args, false)?;
+    println!("Created autostash: {}", short_oid(stash));
+    let head = repo.resolve_ref("HEAD")?;
+    super::dispatch(
+        "reset",
+        &["--hard".into(), "--quiet".into(), head.to_hex().into()],
+    )?;
+
+    let result = run_rebase(args, &repo);
+    let defer_error =
+        matches!(&result, Err(Error::Exit(_, message)) if message == "error: nothing to do\n");
+    if let Err(error) = &result
+        && !defer_error
+    {
+        let message = error.to_string();
+        if !message.is_empty() {
+            eprint!("{message}");
+            if !message.ends_with('\n') {
+                eprintln!();
+            }
+        }
+    }
+    match super::stash::apply_autostash(&repo, stash) {
+        Ok(true) => {
+            if result.is_ok() {
+                println!("Applied autostash.");
+            } else {
+                eprintln!("Applied autostash.");
+            }
+        }
+        Ok(false) => eprintln!(
+            "Your local changes are stashed, however applying them\nresulted in conflicts.  You can either resolve the conflicts\nand then discard the stash with \"git stash drop\", or, if you\ndo not want to resolve them now, run \"git reset --hard\" and\napply the local changes later by running \"git stash pop\"."
+        ),
+        Err(error) => return Err(error),
+    }
+    if defer_error && let Err(error) = &result {
+        let message = error.to_string();
+        eprint!("{message}");
+        if !message.ends_with('\n') {
+            eprintln!();
+        }
+    }
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => Err(Error::Exit(error.exit_code(), String::new())),
+    }
+}
+
+fn run_rebase(args: ParsedArgs, repo: &Repository) -> Result<()> {
     let mode_count = ["continue", "skip", "abort", "quit", "edit-todo"]
         .iter()
         .filter(|n| args.is_set(n))
@@ -228,19 +306,19 @@ pub fn run(args: ParsedArgs) -> Result<()> {
         return Err(Error::Usage(format!("{USAGE}\n")));
     }
     if args.is_set("continue") {
-        return continue_rebase(&repo);
+        return continue_rebase(repo);
     }
     if args.is_set("skip") {
-        return skip_rebase(&repo);
+        return skip_rebase(repo);
     }
     if args.is_set("abort") {
-        return abort_rebase(&repo);
+        return abort_rebase(repo);
     }
     if args.is_set("quit") {
-        return quit_rebase(&repo);
+        return quit_rebase(repo);
     }
     if args.is_set("edit-todo") {
-        return edit_todo(&repo);
+        return edit_todo(repo);
     }
     if args.value("whitespace").is_some() {
         return Err(Error::fatal(
@@ -256,7 +334,7 @@ pub fn run(args: ParsedArgs) -> Result<()> {
         let current = fs::read_to_string(repo.git_dir.join("REBASE_HEAD"))
             .map_err(|_| Error::fatal("no rebase in progress"))?;
         let oid = ObjectId::from_hex(repo.hash, current.trim())?;
-        let patch = ori_core::sequencer::commit_patch(&repo, oid)?;
+        let patch = ori_core::sequencer::commit_patch(repo, oid)?;
         use std::io::Write;
         std::io::stdout().lock().write_all(&patch)?;
         return Ok(());
@@ -264,7 +342,13 @@ pub fn run(args: ParsedArgs) -> Result<()> {
     if repo.git_dir.join("rebase-merge").exists() || repo.git_dir.join("rebase-apply").exists() {
         return Err(Error::fatal("A rebase is already in progress."));
     }
-    if !args.is_set("autostash") {
+    let autostash_enabled = match args.boolean("autostash") {
+        Some(enabled) => enabled,
+        None => Config::read_all(Some(repo))?
+            .value("rebase.autostash")
+            .is_some_and(ori_core::config::is_true),
+    };
+    if !autostash_enabled {
         let status = repo.status_snapshot("all", false)?;
         if status
             .items
@@ -275,19 +359,19 @@ pub fn run(args: ParsedArgs) -> Result<()> {
         }
     }
     let head = repo.resolve_ref("HEAD")?;
-    let branch = head_branch(&repo).unwrap_or_else(|| "detached HEAD".into());
+    let branch = head_branch(repo).unwrap_or_else(|| "detached HEAD".into());
     let (upstream, newbase, root, hook_upstream) = if args.is_set("root") {
         (
             None,
             args.value("onto")
-                .map(|v| resolve(&repo, &v.to_string_lossy()))
+                .map(|v| resolve(repo, &v.to_string_lossy()))
                 .transpose()?,
             true,
             None,
         )
     } else {
         let configured_upstream = if args.arguments.is_empty() && branch != "detached HEAD" {
-            let config = Config::read_all(Some(&repo))?;
+            let config = Config::read_all(Some(repo))?;
             config
                 .value(&format!("branch.{branch}.merge"))
                 .map(str::to_owned)
@@ -300,9 +384,9 @@ pub fn run(args: ParsedArgs) -> Result<()> {
             .and_then(|s| s.to_str())
             .or(configured_upstream.as_deref())
             .ok_or_else(|| Error::fatal("No upstream configured for branch"))?;
-        let upstream = resolve(&repo, upstream_arg)?;
+        let upstream = resolve(repo, upstream_arg)?;
         let default_onto = if args.is_set("keep-base") {
-            ori_core::revision::merge_bases(&repo, &[head, upstream])?
+            ori_core::revision::merge_bases(repo, &[head, upstream])?
                 .first()
                 .copied()
                 .unwrap_or(upstream)
@@ -311,7 +395,7 @@ pub fn run(args: ParsedArgs) -> Result<()> {
         };
         let onto = args
             .value("onto")
-            .map(|v| resolve(&repo, &v.to_string_lossy()))
+            .map(|v| resolve(repo, &v.to_string_lossy()))
             .transpose()?
             .unwrap_or(default_onto);
         (
@@ -323,7 +407,7 @@ pub fn run(args: ParsedArgs) -> Result<()> {
     };
     if let Some(upstream) = hook_upstream.as_deref() {
         run_pre_rebase_hook(
-            &repo,
+            repo,
             &args,
             upstream,
             args.arguments
@@ -334,19 +418,19 @@ pub fn run(args: ParsedArgs) -> Result<()> {
         )?;
     }
     let onto = newbase.unwrap_or_else(|| ObjectId::null(repo.hash));
-    let commits = collect_commits(&repo, head, upstream, root)?;
+    let commits = collect_commits(repo, head, upstream, root)?;
     let onto_tree = if root {
         repo.write_object(&ori_core::object::GitObject {
             kind: ori_core::object::ObjectKind::Tree,
             data: Vec::new(),
         })?
     } else {
-        ori_core::revision::read_commit(&repo, onto)?.tree
+        ori_core::revision::read_commit(repo, onto)?.tree
     };
-    let current_tree = ori_core::revision::read_commit(&repo, head)?.tree;
+    let current_tree = ori_core::revision::read_commit(repo, head)?.tree;
     if current_tree != onto_tree {
         let result = merge::merge_tree_ids(
-            &repo,
+            repo,
             current_tree,
             current_tree,
             onto_tree,
@@ -355,7 +439,7 @@ pub fn run(args: ParsedArgs) -> Result<()> {
                 ..MergeOptions::default()
             },
         )?;
-        apply_rebase_result(&repo, &result)?;
+        apply_rebase_result(repo, &result)?;
     }
     repo.set_detached_head(onto)?;
     write_lockfile(
@@ -365,7 +449,7 @@ pub fn run(args: ParsedArgs) -> Result<()> {
     let mut items = commits
         .iter()
         .map(|oid| {
-            let commit = ori_core::revision::read_commit(&repo, *oid)?;
+            let commit = ori_core::revision::read_commit(repo, *oid)?;
             Ok(TodoItem {
                 action: TodoAction::Pick,
                 commit: Some(*oid),
@@ -392,7 +476,7 @@ pub fn run(args: ParsedArgs) -> Result<()> {
         }
     }
     if args.is_set("autosquash") {
-        autosquash(&mut items, &repo)?;
+        autosquash(&mut items, repo)?;
     }
     let mut todo = TodoList::default();
     todo.items = items;
@@ -411,13 +495,24 @@ pub fn run(args: ParsedArgs) -> Result<()> {
         end: commits.len(),
         ..SequencerState::default()
     };
-    state.write(&repo, StateLayout::RebaseMerge)?;
+    state.write(repo, StateLayout::RebaseMerge)?;
     if args.is_set("interactive") {
-        invoke_sequence_editor(&repo)?;
-        state = SequencerState::read_rebase_merge(&repo)?;
-        state.todo.resolve_commits(&repo)?;
+        if let Err(error) = invoke_sequence_editor(repo) {
+            abort_rebase(repo)?;
+            return Err(error);
+        }
+        state = SequencerState::read_rebase_merge(repo)?;
+        state.todo.resolve_commits(repo)?;
+        if state.todo.items.is_empty() {
+            abort_rebase(repo)?;
+            return Err(Error::Exit(1, "error: nothing to do\n".to_owned()));
+        }
     }
-    run_todo(&repo, state)
+    let result = run_todo(repo, state);
+    if result.is_ok() {
+        remove_rebase_state(repo)?;
+    }
+    result
 }
 
 fn run_pre_rebase_hook(
@@ -724,7 +819,10 @@ fn invoke_sequence_editor(repo: &Repository) -> Result<()> {
         .arg(&todo)
         .status()?;
     if !status.success() {
-        return Err(Error::fatal("rebase sequence editor failed"));
+        return Err(Error::Exit(
+            1,
+            format!("error: there was a problem with the editor '{editor}'\n"),
+        ));
     }
     Ok(())
 }
@@ -827,11 +925,7 @@ fn remove_rebase_state(repo: &Repository) -> Result<()> {
     for name in ["rebase-merge", "rebase-apply"] {
         fs::remove_dir_all(repo.git_dir.join(name)).ok();
     }
-    for name in ["REBASE_HEAD", "ORIG_HEAD"] {
-        if name == "REBASE_HEAD" {
-            fs::remove_file(repo.git_dir.join(name)).ok();
-        }
-    }
+    fs::remove_file(repo.git_dir.join("REBASE_HEAD")).ok();
     Ok(())
 }
 fn identity(config: &Config, role: IdentityRole) -> Result<Identity> {
@@ -842,6 +936,10 @@ fn identity(config: &Config, role: IdentityRole) -> Result<Identity> {
         || std::env::var("HOSTNAME").ok(),
     )
 }
+fn short_oid(oid: ObjectId) -> String {
+    oid.to_hex()[..7].to_owned()
+}
+
 fn subject(message: &[u8]) -> String {
     String::from_utf8_lossy(message.split(|b| *b == b'\n').next().unwrap_or_default())
         .trim()

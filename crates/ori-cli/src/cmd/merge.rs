@@ -161,6 +161,16 @@ pub fn run(args: ParsedArgs) -> Result<()> {
     if mode_count > 1 || (mode_count == 1 && !args.arguments.is_empty()) {
         return Err(Error::Usage(format!("{USAGE}\n")));
     }
+    if args.is_set("squash") && args.boolean("ff") == Some(false) {
+        return Err(Error::fatal(
+            "options '--squash' and '--no-ff.' cannot be used together",
+        ));
+    }
+    if args.is_set("squash") && args.boolean("commit") == Some(true) {
+        return Err(Error::fatal(
+            "options '--squash' and '--commit.' cannot be used together",
+        ));
+    }
     let repo = Repository::discover()?;
     if args.is_set("abort") {
         return abort(&repo);

@@ -146,12 +146,14 @@ fn run(args: ParsedArgs, revert: bool) -> Result<()> {
         };
         ori_core::merge::apply_worktree_updates(&repo, &result)?;
         if !result.is_clean() {
-            let marker = if revert {
-                "REVERT_HEAD"
-            } else {
-                "CHERRY_PICK_HEAD"
-            };
-            write_state(&repo, marker, format!("{commit}\n").as_bytes())?;
+            if revert || (!no_commit && std::env::var_os("GIT_CHERRY_PICK_HELP").is_none()) {
+                let marker = if revert {
+                    "REVERT_HEAD"
+                } else {
+                    "CHERRY_PICK_HEAD"
+                };
+                write_state(&repo, marker, format!("{commit}\n").as_bytes())?;
+            }
             let remaining = commits[index + 1..]
                 .iter()
                 .map(|oid| TodoItem {
@@ -199,12 +201,9 @@ fn run(args: ParsedArgs, revert: bool) -> Result<()> {
             return Err(Error::Exit(1, String::new()));
         }
         if no_commit {
-            let marker = if revert {
-                "REVERT_HEAD"
-            } else {
-                "CHERRY_PICK_HEAD"
-            };
-            write_state(&repo, marker, format!("{commit}\n").as_bytes())?;
+            if revert {
+                write_state(&repo, "REVERT_HEAD", format!("{commit}\n").as_bytes())?;
+            }
             let message = if revert {
                 revert_message(&source.message, *commit)
             } else {

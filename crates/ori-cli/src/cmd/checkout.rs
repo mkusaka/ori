@@ -504,7 +504,7 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         .chain(new_map.keys())
         .collect::<BTreeSet<_>>();
     for path in changed {
-        if same_entry(old_map.get(path), new_map.get(path)) {
+        if same_entry(old_map.get(path), new_map.get(path)) && !force {
             continue;
         }
         let absolute = worktree_path(&root, path);
@@ -554,6 +554,9 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
             repo.set_symbolic_head(&branch_ref)?;
         }
     }
+    if force {
+        clear_operation_state(&repo)?;
+    }
     if !quiet && !stay_on_current_head {
         if detach_target {
             let text = commit_title(&repo, target);
@@ -571,6 +574,43 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn clear_operation_state(repo: &Repository) -> Result<()> {
+    clear_reset_state(repo)?;
+    remove_state_file(repo, "REBASE_HEAD")?;
+    remove_state_dir(repo, "rebase-merge")?;
+    remove_state_dir(repo, "rebase-apply")
+}
+
+fn clear_reset_state(repo: &Repository) -> Result<()> {
+    for name in [
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "MERGE_HEAD",
+        "MERGE_MSG",
+        "MERGE_MODE",
+        "AUTO_MERGE",
+    ] {
+        remove_state_file(repo, name)?;
+    }
+    remove_state_dir(repo, "sequencer")
+}
+
+fn remove_state_file(repo: &Repository, name: &str) -> Result<()> {
+    match fs::remove_file(repo.git_dir.join(name)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn remove_state_dir(repo: &Repository, name: &str) -> Result<()> {
+    match fs::remove_dir_all(repo.git_dir.join(name)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn expected_branch_error(repo: &Repository, name: &str) -> Result<Error> {
@@ -906,6 +946,7 @@ fn reset_impl(parsed: ParsedArgs) -> Result<()> {
         }
         repo.write_index(&index)?;
     }
+    clear_reset_state(&repo)?;
     if !quiet && mode == "--hard" {
         println!(
             "HEAD is now at {} {}",
