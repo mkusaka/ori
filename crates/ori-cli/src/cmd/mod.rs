@@ -216,7 +216,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "reflog",
-        handler: Handler::Raw(reflog::run),
+        handler: Handler::Parsed {
+            options: reflog::OPTIONS,
+            usage: reflog::USAGE,
+            flags: ParseFlags::empty(),
+            run: reflog::run,
+        },
     },
     CommandEntry {
         name: "refs",
@@ -248,7 +253,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "show-ref",
-        handler: Handler::Raw(plumbing::show_ref),
+        handler: Handler::Parsed {
+            options: plumbing::SHOW_REF_OPTIONS,
+            usage: plumbing::SHOW_REF_USAGE,
+            flags: ParseFlags::empty(),
+            run: plumbing::show_ref,
+        },
     },
     CommandEntry {
         name: "status",
@@ -269,7 +279,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "tag",
-        handler: Handler::Raw(tag::run),
+        handler: Handler::Parsed {
+            options: tag::OPTIONS,
+            usage: tag::USAGE,
+            flags: ParseFlags::empty(),
+            run: tag::run,
+        },
     },
     CommandEntry {
         name: "update-index",
@@ -277,7 +292,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "update-ref",
-        handler: Handler::Raw(update_ref::run),
+        handler: Handler::Parsed {
+            options: update_ref::OPTIONS,
+            usage: update_ref::USAGE,
+            flags: ParseFlags::empty(),
+            run: update_ref::run,
+        },
     },
     CommandEntry {
         name: "write-tree",
@@ -333,7 +353,11 @@ mod tests {
             "init",
             "merge-base",
             "pack-refs",
+            "reflog",
+            "show-ref",
             "symbolic-ref",
+            "tag",
+            "update-ref",
         ] {
             let entry = super::COMMANDS
                 .iter()

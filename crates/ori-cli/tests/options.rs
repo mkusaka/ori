@@ -65,3 +65,14 @@ fn pack_refs_options_are_parsed_by_the_registry() {
     t.fixture("", &["init", "-q", "repo"]);
     t.both("repo", &["pack-refs", "--all", "--no-prune"]);
 }
+
+#[test]
+fn reflog_options_are_parsed_by_the_registry() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"]);
+    t.write("repo/file", "content\n");
+    t.fixture("repo", &["add", "file"]);
+    t.fixture("repo", &["commit", "-q", "-m", "initial"]);
+    t.both("repo", &["reflog", "show", "--format=%gs"]);
+    t.both("repo", &["reflog", "show", "--pretty=%h"]);
+}

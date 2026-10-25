@@ -9,112 +9,153 @@ use ori_core::repo::Repository;
 use ori_core::wildmatch::{WM_CASEFOLD, wildmatch_str};
 use ori_core::{Error, Result};
 
+use super::options::{DeclarativeOption as Opt, OptionKind, ParsedArgs};
 use super::plumbing::resolve_object_name;
 
-pub fn run(args: &[OsString]) -> Result<()> {
-    let mut list = false;
-    let mut delete = false;
-    let mut force = false;
-    let mut annotate = false;
-    let mut verify = false;
-    let mut create_reflog = false;
-    let mut ignore_case = false;
-    let mut message = None;
-    let mut format = None;
-    let mut sorts = Vec::new();
-    let mut lines = 0usize;
-    let mut positional = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].to_string_lossy();
-        match arg.as_ref() {
-            "-l" | "--list" => list = true,
-            "-d" | "--delete" => delete = true,
-            "-f" | "--force" => force = true,
-            "-a" | "--annotate" => annotate = true,
-            "-m" | "--message" => {
-                i += 1;
-                message = Some(
-                    args.get(i)
-                        .ok_or_else(|| usage("missing tag message"))?
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-                annotate = true;
-            }
-            "-n" => {
-                list = true;
-                lines = 1;
-            }
-            "-i" | "--ignore-case" => {
-                list = true;
-                ignore_case = true;
-            }
-            "-v" | "--verify" => verify = true,
-            "--create-reflog" => create_reflog = true,
-            "--format" => {
-                list = true;
-                i += 1;
-                format = Some(
-                    args.get(i)
-                        .ok_or_else(|| usage("--format requires a value"))?
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-            "--sort" => {
-                i += 1;
-                sorts.push(
-                    args.get(i)
-                        .ok_or_else(|| usage("--sort requires a value"))?
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-            "--color" | "--no-color" | "--omit-empty" | "-e" | "--no-sign" => (),
-            "-s" | "--sign" | "-u" | "--local-user" | "-F" | "--file" => {
-                return Err(Error::fatal(
-                    "signed tags and tag message files are not supported by this build",
-                ));
-            }
-            "--merged" | "--no-merged" | "--contains" | "--no-contains" | "--points-at" => {
-                return Err(Error::fatal(
-                    "tag reachability filtering is not supported by this build",
-                ));
-            }
-            "--" => {
-                positional.extend(
-                    args[i + 1..]
-                        .iter()
-                        .map(|v| v.to_string_lossy().into_owned()),
-                );
-                break;
-            }
-            _ if arg.starts_with("-n") && arg.len() > 2 => {
-                list = true;
-                lines = arg[2..].parse().unwrap_or(1);
-            }
-            _ if arg.starts_with("--format=") => {
-                list = true;
-                format = Some(arg[9..].to_owned());
-            }
-            _ if arg.starts_with("--sort=") => sorts.push(arg[7..].to_owned()),
-            _ if arg.starts_with("--color=") => (),
-            _ if arg.starts_with("--merged=")
-                || arg.starts_with("--no-merged=")
-                || arg.starts_with("--contains=")
-                || arg.starts_with("--no-contains=")
-                || arg.starts_with("--points-at=") =>
-            {
-                return Err(Error::fatal(
-                    "tag reachability filtering is not supported by this build",
-                ));
-            }
-            _ if arg.starts_with('-') => return Err(usage(format!("unknown option `{arg}'"))),
-            _ => positional.push(arg.into_owned()),
-        }
-        i += 1;
+pub(super) const USAGE: &str = "usage: git tag [-a | -s | -u <key-id>] [-f] [-m <msg> | -F <file>] [<tagname> [<commit> | <object>]]\n   or: git tag -d <tagname>...\n   or: git tag -l [-n[<num>]] [--contains <commit>] [--no-contains <commit>] [--points-at <object>] [--column[=<options>]] [--sort=<key>] [--format=<format>] [<pattern>...]\n   or: git tag -v [--format=<format>] <tagname>...";
+pub(super) const OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::boolean(Some('l'), "list", false, "list tag names"),
+    Opt::boolean(Some('d'), "delete", false, "delete tags"),
+    Opt::boolean(Some('f'), "force", false, "replace the tag if it exists"),
+    Opt::boolean(Some('a'), "annotate", false, "make an annotated tag object"),
+    Opt::string(Some('m'), "message", "message", false, "tag message"),
+    Opt::new(
+        Some('n'),
+        None,
+        OptionKind::OptionalString,
+        false,
+        Some("num"),
+        "print <n> lines of the tag message",
+    ),
+    Opt::boolean(
+        Some('i'),
+        "ignore-case",
+        false,
+        "sorting and filtering are case insensitive",
+    ),
+    Opt::boolean(Some('v'), "verify", false, "verify tag signatures"),
+    Opt::boolean(None, "create-reflog", false, "create a reflog"),
+    Opt::string(None, "format", "format", false, "format the output"),
+    Opt::string_list(None, "sort", "key", false, "field name to sort on"),
+    Opt::new(
+        None,
+        Some("color"),
+        OptionKind::OptionalString,
+        true,
+        Some("when"),
+        "respect color when formatting output",
+    ),
+    Opt::boolean(
+        None,
+        "omit-empty",
+        false,
+        "do not output a newline after empty formatted refs",
+    ),
+    Opt::boolean(Some('e'), "edit", false, "force edit of tag message"),
+    Opt::boolean(None, "no-sign", false, "do not GPG-sign the tag"),
+    Opt::boolean(Some('s'), "sign", false, "make a GPG-signed tag"),
+    Opt::string(
+        Some('u'),
+        "local-user",
+        "key-id",
+        false,
+        "use a specific GPG key",
+    ),
+    Opt::string(Some('F'), "file", "file", false, "read message from file"),
+    Opt::string_list(
+        None,
+        "merged",
+        "commit",
+        false,
+        "print only tags merged into the commit",
+    ),
+    Opt::string_list(
+        None,
+        "no-merged",
+        "commit",
+        false,
+        "print only tags not merged into the commit",
+    ),
+    Opt::string_list(
+        None,
+        "contains",
+        "commit",
+        false,
+        "print only tags containing the commit",
+    ),
+    Opt::string_list(
+        None,
+        "no-contains",
+        "commit",
+        false,
+        "print only tags not containing the commit",
+    ),
+    Opt::string_list(
+        None,
+        "points-at",
+        "object",
+        false,
+        "print only tags of the object",
+    ),
+];
+
+pub fn run(parsed: ParsedArgs) -> Result<()> {
+    let list = parsed.is_set("list")
+        || parsed.boolean("format").unwrap_or(false)
+        || parsed.boolean("n").unwrap_or(false)
+        || parsed.is_set("ignore-case");
+    let delete = parsed.is_set("delete");
+    let force = parsed.is_set("force");
+    let annotate = parsed.is_set("annotate") || parsed.value("message").is_some();
+    let verify = parsed.is_set("verify");
+    let create_reflog = parsed.is_set("create-reflog");
+    let ignore_case = parsed.is_set("ignore-case");
+    let message = parsed
+        .value("message")
+        .map(|value| value.to_string_lossy().into_owned());
+    let format = parsed
+        .value("format")
+        .map(|value| value.to_string_lossy().into_owned());
+    let sorts = parsed
+        .values("sort")
+        .into_iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let lines = parsed
+        .value("n")
+        .and_then(|value| value.to_string_lossy().parse().ok())
+        .unwrap_or_else(|| usize::from(parsed.boolean("n").unwrap_or(false)));
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{USAGE}\n")));
     }
+    if parsed.is_set("sign")
+        || parsed.value("local-user").is_some()
+        || parsed.value("file").is_some()
+    {
+        return Err(Error::fatal(
+            "signed tags and tag message files are not supported by this build",
+        ));
+    }
+    if [
+        "merged",
+        "no-merged",
+        "contains",
+        "no-contains",
+        "points-at",
+    ]
+    .iter()
+    .any(|name| !parsed.values(name).is_empty())
+    {
+        return Err(Error::fatal(
+            "tag reachability filtering is not supported by this build",
+        ));
+    }
+    let positional = parsed
+        .arguments
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
     let repo = Repository::discover()?;
     if (delete && (annotate || message.is_some() || list || verify))
         || (list && (annotate || message.is_some() || force))

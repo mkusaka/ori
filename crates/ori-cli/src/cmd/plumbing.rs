@@ -398,62 +398,69 @@ fn legacy_resolve_object_name(repo: &Repository, name: &str) -> Result<ori_core:
     repo.resolve_ref(name)
 }
 
-pub fn show_ref(args: &[OsString]) -> Result<()> {
+pub(super) const SHOW_REF_USAGE: &str = "usage: git show-ref [--head] [-d | --dereference]\n                     [-s | --hash[=<n>]] [--abbrev[=<n>]] [--tags] [--heads] [--] [<pattern>...]\n       git show-ref --verify [-q | --quiet] [--] <ref>...\n       git show-ref --exclude-existing[=<pattern>]";
+pub(super) const SHOW_REF_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::boolean(None, "head", false, "show the HEAD reference"),
+    Opt::boolean(
+        Some('d'),
+        "dereference",
+        false,
+        "dereference tags into object IDs",
+    ),
+    Opt::optional(Some('s'), "hash", "n", false, "only show the SHA1 hash"),
+    Opt::optional(None, "abbrev", "n", false, "abbreviate the object name"),
+    Opt::boolean(None, "tags", false, "only show tags"),
+    Opt::boolean(None, "heads", false, "only show heads"),
+    Opt::boolean(None, "branches", false, "only show branches"),
+    Opt::boolean(Some('q'), "quiet", false, "do not print missing references"),
+    Opt::boolean(None, "verify", false, "enable stricter reference checking"),
+    Opt::boolean(None, "exists", false, "check whether a reference exists"),
+    Opt::optional(
+        None,
+        "exclude-existing",
+        "pattern",
+        false,
+        "show refs not in stdin",
+    ),
+];
+
+pub fn show_ref(parsed: super::options::ParsedArgs) -> Result<()> {
     use ori_core::refs::valid_refname;
-    let mut include_head = false;
-    let mut heads = false;
-    let mut tags = false;
-    let mut quiet = false;
-    let mut verify = false;
-    let mut exists = false;
-    let mut exclude_existing = false;
-    let mut dereference = false;
-    let mut hash_only = false;
-    let mut abbrev = None;
-    let mut exclude_pattern = None;
-    let mut patterns = Vec::new();
-    let mut ended = false;
-    let mut i = 0;
-    while i < args.len() {
-        let value = args[i]
-            .to_str()
-            .ok_or_else(|| usage("non-UTF-8 show-ref argument"))?;
-        if !ended && value == "--" {
-            ended = true;
-            i += 1;
-            continue;
-        }
-        if !ended {
-            match value {
-                "--head" => include_head = true,
-                "--heads" | "--branches" => heads = true,
-                "--tags" => tags = true,
-                "--quiet" | "-q" => quiet = true,
-                "--verify" => verify = true,
-                "--exists" => exists = true,
-                "--exclude-existing" => exclude_existing = true,
-                "--dereference" | "-d" => dereference = true,
-                "--hash" | "-s" => hash_only = true,
-                "--abbrev" => abbrev = Some(7usize),
-                _ if value.starts_with("--hash=") => {
-                    hash_only = true;
-                    abbrev = value[7..].parse().ok();
-                }
-                _ if value.starts_with("--abbrev=") => abbrev = value[9..].parse().ok(),
-                _ if value.starts_with("--exclude-existing=") => {
-                    exclude_existing = true;
-                    exclude_pattern = Some(value[19..].to_owned());
-                }
-                _ if value.starts_with('-') => {
-                    return Err(usage(format!("unsupported show-ref option: {value}")));
-                }
-                _ => patterns.push(value.to_owned()),
-            }
-        } else {
-            patterns.push(value.to_owned());
-        }
-        i += 1;
+    let include_head = parsed.is_set("head");
+    let heads = parsed.is_set("heads") || parsed.is_set("branches");
+    let tags = parsed.is_set("tags");
+    let quiet = parsed.is_set("quiet");
+    let verify = parsed.is_set("verify");
+    let exists = parsed.is_set("exists");
+    let exclude_existing = parsed.boolean("exclude-existing").unwrap_or(false);
+    let dereference = parsed.is_set("dereference");
+    let hash_only = parsed.boolean("hash").unwrap_or(false);
+    let abbrev = if parsed.boolean("abbrev").unwrap_or(false) {
+        Some(
+            parsed
+                .value("abbrev")
+                .and_then(|value| value.to_string_lossy().parse().ok())
+                .unwrap_or(7),
+        )
+    } else if hash_only {
+        parsed
+            .value("hash")
+            .and_then(|value| value.to_string_lossy().parse().ok())
+    } else {
+        None
+    };
+    let exclude_pattern = parsed
+        .value("exclude-existing")
+        .map(|value| value.to_string_lossy().into_owned());
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{SHOW_REF_USAGE}\n")));
     }
+    let patterns = parsed
+        .arguments
+        .iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
     let repo = Repository::discover()?;
     if exists {
         if patterns.len() != 1 {
