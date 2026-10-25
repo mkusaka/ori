@@ -325,23 +325,10 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         .collect::<Vec<_>>();
     let repo = Repository::discover()?;
     let root = require_worktree(&repo)?.to_path_buf();
-    let mut index = repo.read_index()?;
+    let index = repo.read_index()?;
     let old_oid = repo.resolve_ref("HEAD").ok();
     let old_entries = repo.read_tree_entries("HEAD").unwrap_or_default();
     if let Some(name) = orphan {
-        let tracked = index
-            .entries
-            .iter()
-            .map(|e| e.path.clone())
-            .collect::<BTreeSet<_>>();
-        for path in tracked {
-            let p = worktree_path(&root, &path);
-            if p.is_file() || fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
-                let _ = fs::remove_file(p);
-            }
-        }
-        index.entries.clear();
-        repo.write_index(&index)?;
         repo.set_symbolic_head(&format!("refs/heads/{name}"))?;
         if !quiet {
             feedback(checkout, &format!("Switched to a new branch '{name}'"));

@@ -11,58 +11,99 @@ use ori_core::repo::Repository;
 use ori_core::sequencer::{SequencerState, StateLayout, TodoAction, TodoItem, TodoList};
 use ori_core::{Error, ObjectId, Result};
 
-use super::options::{DeclarativeOption as Opt, ParsedArgs};
+use super::options::{DeclarativeOption as Opt, OptionKind, ParsedArgs};
 
-pub(super) const USAGE: &str =
-    "usage: git rebase [-i] [<options>] [--onto <newbase>] <upstream> [<branch>]";
+pub(super) const USAGE: &str = "usage: git rebase [-i] [options] [--exec <cmd>] [--onto <newbase> | --keep-base] [<upstream> [<branch>]]\n   or: git rebase [-i] [options] [--exec <cmd>] [--onto <newbase>] --root [<branch>]\n   or: git rebase --continue | --abort | --skip | --edit-todo";
 pub(super) const OPTIONS: &[Opt] = &[
     Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
-    Opt::boolean(
-        Some('i'),
-        "interactive",
-        false,
-        "make a list of commits to rebase",
-    ),
     Opt::string(
         None,
         "onto",
-        "newbase",
-        false,
+        "revision",
+        true,
         "rebase onto given branch instead of upstream",
     ),
     Opt::boolean(
         None,
-        "root",
-        false,
-        "rebase all commits reachable from the branch",
+        "keep-base",
+        true,
+        "use the merge-base of upstream and branch as the current base",
     ),
-    Opt::boolean(None, "merge", false, "use the merge backend"),
-    Opt::boolean(None, "apply", false, "use the apply backend"),
+    Opt::boolean(None, "no-verify", false, "allow pre-rebase hook to run"),
+    Opt::boolean(None, "verify", false, "opposite of --no-verify"),
+    Opt::boolean(Some('q'), "quiet", true, "be quiet. implies --no-stat"),
+    Opt::boolean(
+        Some('v'),
+        "verbose",
+        true,
+        "display a diffstat of what changed upstream",
+    ),
+    Opt::boolean(
+        Some('n'),
+        "no-stat",
+        false,
+        "do not show diffstat of what changed upstream",
+    ),
+    Opt::boolean(None, "stat", false, "opposite of --no-stat"),
+    Opt::string_list(None, "trailer", "trailer", true, "add custom trailer(s)"),
     Opt::boolean(
         None,
-        "show-current-patch",
-        false,
-        "show the patch being applied",
+        "signoff",
+        true,
+        "add a Signed-off-by trailer to each commit",
     ),
     Opt::boolean(
         None,
-        "continue",
-        false,
-        "continue after resolving a conflict",
+        "committer-date-is-author-date",
+        true,
+        "make committer date match author date",
     ),
-    Opt::boolean(None, "skip", false, "skip the current patch"),
+    Opt::boolean(
+        None,
+        "reset-author-date",
+        true,
+        "ignore author date and use current date",
+    ),
+    Opt::new(
+        Some('C'),
+        None,
+        OptionKind::Integer {
+            unit_suffixes: false,
+        },
+        false,
+        Some("n"),
+        "passed to 'git apply'",
+    ),
+    Opt::boolean(
+        None,
+        "ignore-whitespace",
+        true,
+        "ignore changes in whitespace",
+    ),
+    Opt::string(None, "whitespace", "action", false, "passed to 'git apply'").hidden(),
+    Opt::boolean(None, "keep-empty", false, "keep commits that become empty").hidden(),
+    Opt::boolean(
+        Some('f'),
+        "force-rebase",
+        true,
+        "cherry-pick all commits, even if unchanged",
+    ),
+    Opt::boolean(
+        None,
+        "no-ff",
+        false,
+        "cherry-pick all commits, even if unchanged",
+    ),
+    Opt::boolean(None, "ff", false, "opposite of --no-ff"),
+    Opt::boolean(None, "continue", false, "continue"),
+    Opt::boolean(None, "skip", false, "skip current patch and continue"),
     Opt::boolean(
         None,
         "abort",
         false,
         "abort and check out the original branch",
     ),
-    Opt::boolean(
-        None,
-        "quit",
-        false,
-        "abort but keep HEAD and index unchanged",
-    ),
+    Opt::boolean(None, "quit", false, "abort but keep HEAD where it is"),
     Opt::boolean(
         None,
         "edit-todo",
@@ -71,49 +112,107 @@ pub(super) const OPTIONS: &[Opt] = &[
     ),
     Opt::boolean(
         None,
-        "autosquash",
+        "show-current-patch",
         false,
-        "move fixup and squash commits next to their target",
+        "show the patch file being applied or merged",
     ),
-    Opt::boolean(None, "rebase-merges", false, "recreate merge commits"),
+    Opt::boolean(None, "apply", false, "use apply strategies to rebase"),
+    Opt::boolean(
+        Some('m'),
+        "merge",
+        false,
+        "use merging strategies to rebase",
+    ),
+    Opt::boolean(
+        Some('i'),
+        "interactive",
+        false,
+        "let the user edit the list of commits to rebase",
+    ),
+    Opt::boolean(
+        None,
+        "rerere-autoupdate",
+        true,
+        "update the index with reused conflict resolution if possible",
+    ),
+    Opt::string(
+        None,
+        "empty",
+        "drop|keep|stop",
+        false,
+        "how to handle commits that become empty",
+    ),
+    Opt::boolean(
+        None,
+        "autosquash",
+        true,
+        "move commits that begin with squash!/fixup! under -i",
+    ),
     Opt::boolean(
         None,
         "update-refs",
-        false,
+        true,
         "update branches that point to commits being rebased",
     ),
+    Opt::optional(Some('S'), "gpg-sign", "key-id", true, "GPG-sign commits"),
     Opt::boolean(
         None,
-        "keep-base",
-        false,
-        "use the merge base as the new base",
+        "autostash",
+        true,
+        "automatically stash/stash pop before and after",
+    ),
+    Opt::string_list(
+        Some('x'),
+        "exec",
+        "exec",
+        true,
+        "add exec lines after each commit of the editable list",
+    ),
+    Opt::optional(
+        Some('r'),
+        "rebase-merges",
+        "mode",
+        true,
+        "try to rebase merges instead of skipping them",
     ),
     Opt::boolean(
         None,
         "fork-point",
         true,
-        "use reflog to find a better common ancestor",
+        "use 'merge-base --fork-point' to refine upstream",
     ),
-    Opt::boolean(
-        None,
-        "autostash",
-        false,
-        "automatically stash and unstash changes",
-    ),
-    Opt::boolean(
-        None,
-        "force-rebase",
-        false,
-        "force rebase even if no changes are needed",
+    Opt::string(
+        Some('s'),
+        "strategy",
+        "strategy",
+        true,
+        "use the given merge strategy",
     ),
     Opt::string_list(
-        None,
-        "exec",
-        "command",
-        false,
-        "add exec commands to the todo list",
+        Some('X'),
+        "strategy-option",
+        "option",
+        true,
+        "pass the argument through to the strategy",
     ),
-    Opt::boolean(Some('q'), "quiet", false, "be quiet"),
+    Opt::boolean(
+        None,
+        "root",
+        true,
+        "rebase all reachable commits up to the root(s)",
+    ),
+    Opt::boolean(
+        None,
+        "reschedule-failed-exec",
+        true,
+        "automatically re-schedule any `exec` that fails",
+    ),
+    Opt::boolean(
+        None,
+        "reapply-cherry-picks",
+        true,
+        "apply all changes, even those already present upstream",
+    ),
 ];
 
 pub fn run(args: ParsedArgs) -> Result<()> {
@@ -142,6 +241,11 @@ pub fn run(args: ParsedArgs) -> Result<()> {
     }
     if args.is_set("edit-todo") {
         return edit_todo(&repo);
+    }
+    if args.value("whitespace").is_some() {
+        return Err(Error::fatal(
+            "the apply rebase backend is not supported by this build",
+        ));
     }
     if args.is_set("apply") {
         return Err(Error::fatal(
@@ -172,13 +276,14 @@ pub fn run(args: ParsedArgs) -> Result<()> {
     }
     let head = repo.resolve_ref("HEAD")?;
     let branch = head_branch(&repo).unwrap_or_else(|| "detached HEAD".into());
-    let (upstream, newbase, root) = if args.is_set("root") {
+    let (upstream, newbase, root, hook_upstream) = if args.is_set("root") {
         (
             None,
             args.value("onto")
                 .map(|v| resolve(&repo, &v.to_string_lossy()))
                 .transpose()?,
             true,
+            None,
         )
     } else {
         let configured_upstream = if args.arguments.is_empty() && branch != "detached HEAD" {
@@ -209,8 +314,25 @@ pub fn run(args: ParsedArgs) -> Result<()> {
             .map(|v| resolve(&repo, &v.to_string_lossy()))
             .transpose()?
             .unwrap_or(default_onto);
-        (Some(upstream), Some(onto), false)
+        (
+            Some(upstream),
+            Some(onto),
+            false,
+            Some(upstream_arg.to_owned()),
+        )
     };
+    if let Some(upstream) = hook_upstream.as_deref() {
+        run_pre_rebase_hook(
+            &repo,
+            &args,
+            upstream,
+            args.arguments
+                .get(1)
+                .map(|branch| branch.to_string_lossy())
+                .as_deref()
+                .unwrap_or(""),
+        )?;
+    }
     let onto = newbase.unwrap_or_else(|| ObjectId::null(repo.hash));
     let commits = collect_commits(&repo, head, upstream, root)?;
     let onto_tree = if root {
@@ -296,6 +418,44 @@ pub fn run(args: ParsedArgs) -> Result<()> {
         state.todo.resolve_commits(&repo)?;
     }
     run_todo(&repo, state)
+}
+
+fn run_pre_rebase_hook(
+    repo: &Repository,
+    args: &ParsedArgs,
+    upstream: &str,
+    branch: &str,
+) -> Result<()> {
+    let should_run = args
+        .options
+        .iter()
+        .rev()
+        .find_map(|option| match option.name.as_str() {
+            "no-verify" => Some(false),
+            "verify" => Some(true),
+            _ => None,
+        })
+        .unwrap_or(true);
+    if !should_run {
+        return Ok(());
+    }
+    let hook = repo.git_dir.join("hooks/pre-rebase");
+    if !hook.is_file() {
+        return Ok(());
+    }
+    let status = Command::new(hook)
+        .arg(upstream)
+        .arg(branch)
+        .current_dir(
+            repo.worktree
+                .as_deref()
+                .ok_or_else(|| Error::fatal("this operation must be run in a work tree"))?,
+        )
+        .status()?;
+    if !status.success() {
+        return Err(Error::Exit(1, String::new()));
+    }
+    Ok(())
 }
 
 fn run_todo(repo: &Repository, mut state: SequencerState) -> Result<()> {

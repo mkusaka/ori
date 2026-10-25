@@ -5,37 +5,49 @@ use std::path::PathBuf;
 use ori_core::merge_file::{ConflictStyle, Favor, MergeOptions, merge_file};
 use ori_core::{Error, Result};
 
-use super::options::{DeclarativeOption as Opt, ParsedArgs};
+use super::options::{DeclarativeOption as Opt, OptionKind, ParsedArgs};
 
-pub(super) const USAGE: &str = "usage: git merge-file [<options>] <current> <base> <other>";
+pub(super) const USAGE: &str = "usage: git merge-file [<options>] [-L <name1> [-L <orig> [-L <name2>]]] <file1> <orig-file> <file2>";
 pub(super) const OPTIONS: &[Opt] = &[
-    Opt::boolean(
-        Some('p'),
-        "stdout",
-        false,
-        "send results to standard output",
-    ),
-    Opt::boolean(None, "ours", false, "favor changes from the current branch"),
-    Opt::boolean(None, "theirs", false, "favor changes from the other branch"),
-    Opt::boolean(None, "union", false, "combine changes from both sides"),
-    Opt::boolean(None, "diff3", false, "show conflicts in diff3 format"),
-    Opt::boolean(None, "zdiff3", false, "show conflicts in zdiff3 format"),
-    Opt::boolean(Some('q'), "quiet", false, "do not warn about conflicts"),
-    Opt::string_list(
-        Some('L'),
-        "label",
-        "label",
-        false,
-        "use this label in conflict markers",
-    ),
-    Opt::integer(
-        None,
-        "marker-size",
-        "size",
-        false,
-        "set the conflict marker size",
-    ),
     Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::boolean(Some('p'), "stdout", true, "send results to standard output"),
+    Opt::boolean(
+        None,
+        "object-id",
+        true,
+        "use object IDs instead of filenames",
+    ),
+    Opt::boolean(None, "diff3", true, "use a diff3 based merge"),
+    Opt::boolean(None, "zdiff3", true, "use a zealous diff3 based merge"),
+    Opt::boolean(None, "ours", true, "for conflicts, use our version"),
+    Opt::boolean(None, "theirs", true, "for conflicts, use their version"),
+    Opt::boolean(None, "union", true, "for conflicts, use a union version"),
+    Opt::string(
+        None,
+        "diff-algorithm",
+        "algorithm",
+        false,
+        "choose a diff algorithm",
+    ),
+    Opt::new(
+        Some('L'),
+        None,
+        OptionKind::StringList,
+        false,
+        Some("name"),
+        "set labels for file1/orig-file/file2",
+    ),
+    Opt::new(
+        None,
+        Some("marker-size"),
+        OptionKind::Integer {
+            unit_suffixes: false,
+        },
+        true,
+        Some("n"),
+        "for conflicts, use this marker size",
+    ),
+    Opt::boolean(Some('q'), "quiet", true, "do not warn about conflicts"),
 ];
 
 pub fn run(args: ParsedArgs) -> Result<()> {
@@ -49,7 +61,7 @@ pub fn run(args: ParsedArgs) -> Result<()> {
     let ours = fs::read(&paths[0])?;
     let base = fs::read(&paths[1])?;
     let theirs = fs::read(&paths[2])?;
-    let labels = args.values("label");
+    let labels = args.values("L");
     let mut merge_options = MergeOptions::default();
     for (slot, value) in labels.iter().take(3).enumerate() {
         merge_options.labels[slot] = value.to_string_lossy().as_bytes().to_vec();

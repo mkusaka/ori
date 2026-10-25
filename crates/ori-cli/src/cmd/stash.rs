@@ -15,11 +15,11 @@ use ori_core::{Error, ObjectId, Result};
 
 use super::options::{DeclarativeOption as Opt, ParsedArgs};
 
-pub(super) const USAGE: &str = "usage: git stash list [<options>]\n   or: git stash show [<options>] [<stash>]\n   or: git stash drop [<stash>]\n   or: git stash ( pop | apply ) [<options>] [<stash>]\n   or: git stash branch <branchname> [<stash>]\n   or: git stash ( push | save ) [<options>] [<pathspec>...]";
+pub(super) const USAGE: &str = "usage: git stash list [<log-options>]\n   or: git stash show [-u | --include-untracked | --only-untracked] [<diff-options>] [<stash>]\n   or: git stash drop [-q | --quiet] [<stash>]\n   or: git stash pop [--index] [-q | --quiet] [<stash>]\n   or: git stash apply [--index] [-q | --quiet] [--label-ours=<label>] [--label-theirs=<label>] [--label-base=<label>] [<stash>]\n   or: git stash branch <branchname> [<stash>]\n   or: git stash [push] [-p | --patch] [-S | --staged] [-k | --[no-]keep-index] [-q | --quiet]\n                 [-u | --include-untracked] [-a | --all] [(-m | --message) <message>]\n                 [--pathspec-from-file=<file> [--pathspec-file-nul]]\n                 [--] [<pathspec>...]\n   or: git stash save [-p | --patch] [-S | --staged] [-k | --[no-]keep-index] [-q | --quiet]\n                 [-u | --include-untracked] [-a | --all] [<message>]\n   or: git stash clear\n   or: git stash create [<message>]\n   or: git stash store [(-m | --message) <message>] [-q | --quiet] <commit>\n   or: git stash export (--print | --to-ref <ref>) [<stash>...]\n   or: git stash import <commit>";
 pub(super) const OPTIONS: &[Opt] = &[
     Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
     Opt::boolean(Some('q'), "quiet", false, "be quiet"),
-    Opt::boolean(Some('k'), "keep-index", false, "keep the index changes"),
+    Opt::boolean(Some('k'), "keep-index", true, "keep the index changes"),
     Opt::boolean(
         Some('u'),
         "include-untracked",
@@ -32,8 +32,9 @@ pub(super) const OPTIONS: &[Opt] = &[
         false,
         "include untracked and ignored files",
     ),
+    Opt::boolean(Some('S'), "staged", false, "stash only the staged changes"),
     Opt::boolean(None, "index", false, "try to reinstate the index"),
-    Opt::string(
+    Opt::string_list(
         Some('m'),
         "message",
         "message",
@@ -43,6 +44,71 @@ pub(super) const OPTIONS: &[Opt] = &[
     Opt::string(None, "format", "format", false, "format the stash list"),
     Opt::boolean(Some('p'), "patch", false, "interactively select hunks"),
     Opt::boolean(None, "stat", true, "show the diffstat"),
+    Opt::boolean(
+        None,
+        "only-untracked",
+        false,
+        "only show untracked files in the diff",
+    ),
+    Opt::string(
+        None,
+        "label-ours",
+        "label",
+        false,
+        "label for the current branch",
+    ),
+    Opt::string(None, "label-theirs", "label", false, "label for the stash"),
+    Opt::string(
+        None,
+        "label-base",
+        "label",
+        false,
+        "label for the common base",
+    ),
+    Opt::string(
+        None,
+        "pathspec-from-file",
+        "file",
+        false,
+        "read pathspec from file",
+    ),
+    Opt::boolean(
+        None,
+        "pathspec-file-nul",
+        false,
+        "with --pathspec-from-file, pathspec elements are NUL-separated",
+    ),
+    Opt::boolean(None, "print", false, "print the exported ref"),
+    Opt::string(None, "to-ref", "ref", false, "export to the specified ref"),
+    Opt::optional(
+        None,
+        "pretty",
+        "format",
+        false,
+        "pretty-print the stash list",
+    ),
+    Opt::string(
+        None,
+        "date",
+        "format",
+        false,
+        "show dates in the specified format",
+    ),
+    Opt::string_list(
+        None,
+        "grep",
+        "pattern",
+        false,
+        "limit stashes to matching messages",
+    ),
+    Opt::boolean(None, "all-match", false, "match all --grep patterns"),
+    Opt::boolean(
+        None,
+        "first-parent",
+        false,
+        "follow only the first parent commit",
+    ),
+    Opt::boolean(Some('z'), "null", false, "terminate entries with NUL"),
 ];
 
 pub fn run(args: ParsedArgs) -> Result<()> {

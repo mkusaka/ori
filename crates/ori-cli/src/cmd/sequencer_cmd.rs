@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
 use std::fs;
 
 use ori_core::commit::head_branch;
 use ori_core::config::{Config, write_lockfile};
 use ori_core::ident::{Identity, IdentityRole, build_identity};
-use ori_core::merge::MergeOptions;
+use ori_core::index::Index;
+use ori_core::merge::{MergeOptions, MergeResult, WorktreeUpdate};
+use ori_core::object::ObjectKind;
 use ori_core::object::typed::Commit;
 use ori_core::repo::Repository;
 use ori_core::sequencer::{SequencerState, StateLayout, TodoAction, TodoItem, TodoList};
@@ -11,14 +14,53 @@ use ori_core::{Error, ObjectId, Result};
 
 use super::options::ParsedArgs;
 
-const USAGE_PICK: &str = "usage: git cherry-pick [--edit] [-n] [-m parent-number] [-x] <commit>...";
-const USAGE_REVERT: &str = "usage: git revert [--[no-]edit] [-n] [-m parent-number] <commit>...";
+const USAGE_PICK: &str = super::cherry_pick::USAGE;
+const USAGE_REVERT: &str = super::revert::USAGE;
 
 pub fn run_pick(args: ParsedArgs) -> Result<()> {
     run(args, false)
 }
 pub fn run_revert(args: ParsedArgs) -> Result<()> {
     run(args, true)
+}
+
+fn result_for_tree(repo: &Repository, tree: ObjectId) -> Result<MergeResult> {
+    let entries = repo.read_tree_entries(&tree.to_hex())?;
+    let mut index = Index::new(2, repo.hash)?;
+    let mut worktree_updates = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let object = repo.read_object(&entry.oid)?;
+        if object.kind != ObjectKind::Blob {
+            return Err(Error::fatal("tree entry does not refer to a blob"));
+        }
+        index.insert(entry.clone())?;
+        worktree_updates.push(WorktreeUpdate {
+            path: entry.path.clone(),
+            entry: Some(entry),
+            data: Some(object.data),
+        });
+    }
+    Ok(MergeResult {
+        tree,
+        index,
+        conflicted_index_stages: Vec::new(),
+        conflicts: Vec::new(),
+        messages: Vec::new(),
+        worktree_updates,
+        merged_entries: BTreeMap::new(),
+    })
+}
+
+fn no_commit_requested(args: &ParsedArgs) -> bool {
+    args.options
+        .iter()
+        .filter_map(|option| match option.name.as_str() {
+            "no-commit" => Some(true),
+            "commit" => Some(false),
+            _ => None,
+        })
+        .next_back()
+        .unwrap_or(false)
 }
 
 fn run(args: ParsedArgs, revert: bool) -> Result<()> {
@@ -54,7 +96,7 @@ fn run(args: ParsedArgs, revert: bool) -> Result<()> {
         return Err(Error::fatal("cherry-pick is already in progress"));
     }
     let commits = expand_commits(&repo, &args.arguments)?;
-    let no_commit = args.is_set("no-commit");
+    let no_commit = no_commit_requested(&args);
     let mainline = args
         .integer("mainline")
         .map(|n| usize::try_from(n).unwrap_or(0));
@@ -64,9 +106,30 @@ fn run(args: ParsedArgs, revert: bool) -> Result<()> {
         ));
     }
     for (index, commit) in commits.iter().enumerate() {
-        let head = repo.resolve_ref("HEAD")?;
         let source = ori_core::revision::read_commit(&repo, *commit)?;
-        if args.is_set("ff") && !revert && source.parents.first() == Some(&head) {
+        let head = match repo.resolve_ref("HEAD") {
+            Ok(head) => head,
+            Err(_error) if args.is_set("ff") && !revert && source.parents.is_empty() => {
+                let result = result_for_tree(&repo, source.tree)?;
+                ori_core::merge::apply_worktree_updates(&repo, &result)?;
+                let config = Config::read_all(Some(&repo))?;
+                let committer = identity(&config, IdentityRole::Committer)?;
+                repo.update_head(*commit, &committer, "cherry-pick: fast-forward")?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let ff_parent = mainline
+            .and_then(|parent| parent.checked_sub(1))
+            .unwrap_or(0);
+        if args.is_set("ff")
+            && !revert
+            && (source.parents.len() == 1 || mainline.is_some())
+            && source.parents.get(ff_parent) == Some(&head)
+        {
+            let result =
+                ori_core::merge::merge_commits(&repo, head, *commit, &MergeOptions::default())?;
+            ori_core::merge::apply_worktree_updates(&repo, &result)?;
             let config = Config::read_all(Some(&repo))?;
             let committer = identity(&config, IdentityRole::Committer)?;
             repo.update_head(*commit, &committer, "cherry-pick: fast-forward")?;
@@ -172,7 +235,7 @@ fn run(args: ParsedArgs, revert: bool) -> Result<()> {
             *commit,
             source,
             revert,
-            args.is_set("append-source"),
+            args.is_set("x"),
             !args.is_set("quiet"),
         )?;
     }
@@ -198,14 +261,14 @@ fn continue_current(repo: &Repository, args: &ParsedArgs, revert: bool) -> Resul
             "Committing is not possible because you have unmerged files.",
         ));
     }
-    let no_commit = repo.git_dir.join("sequencer/no-commit").exists() || args.is_set("no-commit");
+    let no_commit = repo.git_dir.join("sequencer/no-commit").exists() || no_commit_requested(args);
     if !no_commit {
         commit_pick(
             repo,
             oid,
             commit,
             revert,
-            args.is_set("append-source"),
+            args.is_set("x"),
             !args.is_set("quiet"),
         )?;
     }
@@ -284,13 +347,13 @@ fn run_todo(repo: &Repository, args: &ParsedArgs, revert: bool) -> Result<()> {
             )?;
             return Err(Error::Exit(1, String::new()));
         }
-        if !args.is_set("no-commit") {
+        if !no_commit_requested(args) {
             commit_pick(
                 repo,
                 *oid,
                 source,
                 revert,
-                args.is_set("append-source"),
+                args.is_set("x"),
                 !args.is_set("quiet"),
             )?;
         }

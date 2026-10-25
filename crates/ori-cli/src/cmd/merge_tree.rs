@@ -6,36 +6,68 @@ use ori_core::{Error, Result};
 
 use super::options::{DeclarativeOption as Opt, ParsedArgs};
 
-pub(super) const USAGE: &str =
-    "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>";
+pub(super) const USAGE: &str = "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>\n   or: git merge-tree [--trivial-merge] <base-tree> <branch1> <branch2>";
 pub(super) const OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
     Opt::boolean(
         None,
         "write-tree",
         false,
         "do a real merge instead of a trivial merge",
     ),
+    Opt::boolean(None, "trivial-merge", false, "do a trivial merge only"),
     Opt::boolean(
         None,
         "messages",
+        true,
+        "also show informational/conflict messages",
+    ),
+    Opt::boolean(
+        None,
+        "quiet",
         false,
-        "show informational messages and conflicts",
+        "suppress all output; only exit status wanted",
+    ),
+    Opt::new(
+        Some('z'),
+        None,
+        super::options::OptionKind::Boolean,
+        false,
+        None,
+        "separate paths with the NUL character",
     ),
     Opt::boolean(
         None,
         "name-only",
         false,
-        "show only names of conflicted files",
+        "list filenames without modes/oids/stages",
     ),
-    Opt::boolean(Some('z'), "z", false, "use NUL terminated output format"),
+    Opt::boolean(
+        None,
+        "allow-unrelated-histories",
+        false,
+        "allow merging unrelated histories",
+    ),
+    Opt::boolean(
+        None,
+        "stdin",
+        false,
+        "perform multiple merges, one per line of input",
+    ),
+    Opt::string(
+        None,
+        "merge-base",
+        "tree-ish",
+        true,
+        "specify a merge-base for the merge",
+    ),
     Opt::string_list(
         Some('X'),
         "strategy-option",
-        "option",
-        false,
-        "option for the merge strategy",
+        "option=value",
+        true,
+        "option for selected merge strategy",
     ),
-    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
 ];
 
 pub fn run(args: ParsedArgs) -> Result<()> {
