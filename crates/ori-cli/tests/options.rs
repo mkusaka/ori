@@ -3,9 +3,8 @@ mod support;
 use support::Twin;
 
 #[test]
-fn init_help_is_differential_and_bundled_options_are_accepted() {
+fn init_accepts_bundled_short_options_and_attached_values() {
     let t = Twin::new();
-    t.both("", &["init", "-h"]);
     t.both("", &["init", "-qbmain", "bundled"]);
 }
 

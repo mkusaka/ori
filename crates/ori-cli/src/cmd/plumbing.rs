@@ -67,15 +67,11 @@ pub fn init(parsed: super::options::ParsedArgs) -> Result<()> {
         bare: env::var("GIT_IMPLICIT_WORK_TREE").as_deref() == Ok("0"),
         ..InitOptions::default()
     };
-    if parsed.options.iter().any(|item| item.name == "help") {
-        println!("{INIT_USAGE}");
-        return Ok(());
-    }
     let mut target: Option<PathBuf> = None;
     let explicit_target = !parsed.arguments.is_empty();
     for item in parsed.options {
         match item.name.as_str() {
-            "help" => unreachable!("handled before option application"),
+            "help" => return Err(Error::UsageHelp(format!("{INIT_USAGE}\n"))),
             "quiet" => opt.quiet = !item.negated,
             "bare" => opt.bare = !item.negated,
             "template" => {
