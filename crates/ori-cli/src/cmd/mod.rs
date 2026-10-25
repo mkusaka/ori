@@ -67,7 +67,10 @@ const COMMANDS: &[CommandEntry] = &[
         handler: Handler::Parsed {
             options: add::OPTIONS,
             usage: add::USAGE,
-            flags: ParseFlags::empty(),
+            flags: ParseFlags {
+                keep_unknown: true,
+                ..ParseFlags::empty()
+            },
             run: add::run,
         },
     },
@@ -188,8 +191,8 @@ const COMMANDS: &[CommandEntry] = &[
             options: diff::OPTIONS,
             usage: diff::USAGE,
             flags: ParseFlags {
-                keep_unknown: true,
                 keep_dashdash: true,
+                usage_on_error: true,
                 ..ParseFlags::empty()
             },
             run: diff::run,

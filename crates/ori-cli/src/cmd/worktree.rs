@@ -642,6 +642,9 @@ pub fn ls_files(parsed: super::options::ParsedArgs) -> Result<()> {
                 continue;
             }
             let is_ignored = ignore_match(&provider, &path, false, &io).is_some();
+            if ignored && path.rsplit(|byte| *byte == b'/').next() == Some(b".gitignore") {
+                continue;
+            }
             if (others && !ignored && !is_ignored) || (ignored && is_ignored) {
                 output.push((path, None, '?'));
             }

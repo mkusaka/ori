@@ -575,7 +575,9 @@ impl Repository {
             return Ok(());
         }
         if !packed.starts_with(b"# pack-refs with:") {
-            packed = b"# pack-refs with: peeled\n".to_vec();
+            let mut with_header = b"# pack-refs with: peeled\n".to_vec();
+            with_header.extend_from_slice(&packed);
+            packed = with_header;
         }
         for (name, oid) in new_lines {
             packed.extend_from_slice(format!("{oid} {name}\n").as_bytes());
