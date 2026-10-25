@@ -62,26 +62,20 @@ pub fn tree_snapshot(repo: &Repository, treeish: &str) -> Result<BTreeMap<Vec<u8
 }
 pub fn index_snapshot(repo: &Repository) -> Result<BTreeMap<Vec<u8>, DiffEntry>> {
     let mut out = BTreeMap::new();
-    for e in repo
-        .read_index()?
-        .entries
-        .into_iter()
-        .filter(|e| e.stage() == 0)
-    {
-        let data = if e.flags.intent_to_add {
+    for entry in repo.read_index()?.entries {
+        let data = if entry.stage() != 0 || entry.mode & 0o170000 == 0o160000 {
+            entry.oid.as_bytes().to_vec()
+        } else if entry.flags.intent_to_add {
             Vec::new()
         } else {
-            read_blob(repo, e.oid)?
+            read_blob(repo, entry.oid)?
         };
-        out.insert(
-            e.path.clone(),
-            DiffEntry {
-                path: e.path,
-                mode: e.mode,
-                oid: e.oid,
-                data,
-            },
-        );
+        out.entry(entry.path.clone()).or_insert(DiffEntry {
+            path: entry.path,
+            mode: entry.mode,
+            oid: entry.oid,
+            data,
+        });
     }
     Ok(out)
 }
@@ -96,9 +90,32 @@ pub fn worktree_snapshot(
     let config = Config::read_all(Some(repo))?;
     let filemode = config.value("core.filemode").is_none_or(is_true);
     let symlinks = config.value("core.symlinks").is_none_or(is_true);
+    let gitlinks = repo
+        .read_index()?
+        .entries
+        .into_iter()
+        .filter(|entry| entry.stage() == 0 && entry.mode & 0o170000 == 0o160000)
+        .map(|entry| (entry.path, entry.mode))
+        .collect::<BTreeMap<_, _>>();
     let mut out = BTreeMap::new();
     for path in paths {
         let full = worktree_path(root, &path);
+        if let Some(&mode) = gitlinks.get(&path) {
+            if let Ok(submodule) = Repository::open_worktree(&full)
+                && let Ok(oid) = submodule.resolve_ref("HEAD")
+            {
+                out.insert(
+                    path.clone(),
+                    DiffEntry {
+                        path,
+                        mode,
+                        oid,
+                        data: oid.as_bytes().to_vec(),
+                    },
+                );
+            }
+            continue;
+        }
         let Ok((data, mode, _)) = read_worktree_file(&full, filemode, symlinks) else {
             continue;
         };
@@ -340,7 +357,11 @@ fn flatten(
                     path: prefix.clone(),
                     mode: e.mode,
                     oid: e.oid,
-                    data: read_blob(repo, e.oid)?,
+                    data: if e.mode & 0o170000 == 0o160000 {
+                        e.oid.as_bytes().to_vec()
+                    } else {
+                        read_blob(repo, e.oid)?
+                    },
                 },
             );
         }

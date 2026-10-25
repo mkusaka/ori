@@ -123,6 +123,25 @@ pub fn add(args: &[OsString]) -> Result<()> {
             }
         }
     }
+    let gitlink_roots = candidates
+        .iter()
+        .filter_map(|path| {
+            if path.is_empty() || path == b"." {
+                return None;
+            }
+            let absolute = worktree_path(&root, path);
+            fs::metadata(&absolute)
+                .ok()
+                .filter(fs::Metadata::is_dir)
+                .and_then(|_| Repository::open_worktree(&absolute).ok())
+                .map(|_| path.clone())
+        })
+        .collect::<Vec<_>>();
+    candidates.retain(|path| {
+        !gitlink_roots
+            .iter()
+            .any(|root| path != root && path.starts_with(&[root.as_slice(), b"/"].concat()))
+    });
     let ignored = ignore_options(&repo)?;
     let ignore_provider = FsProvider { root: root.clone() };
     let file_mode = config_bool(&repo, "core.filemode", true)?;
@@ -153,6 +172,22 @@ pub fn add(args: &[OsString]) -> Result<()> {
         }
         let is_dir = metadata.as_ref().is_ok_and(fs::Metadata::is_dir);
         if is_dir {
+            if !path.is_empty()
+                && path != b"."
+                && let Ok(submodule) = Repository::open_worktree(&absolute)
+            {
+                let oid = submodule.resolve_ref("HEAD")?;
+                let entry = gitlink_index_entry(
+                    &path,
+                    oid,
+                    metadata.as_ref().expect("metadata checked above"),
+                );
+                index.remove(&path, 0);
+                index.insert(entry.clone())?;
+                if verbose {
+                    println!("add '{}'", display_path(&path));
+                }
+            }
             continue;
         }
         if !force && !tracked && ignore_match(&ignore_provider, &path, false, &ignored).is_some() {
@@ -532,6 +567,20 @@ pub fn update_index(args: &[OsString]) -> Result<()> {
             let p = normalize_arg(&path);
             let absolute = worktree_path(&root, &p);
             if fs::metadata(&absolute).is_ok_and(|metadata| metadata.is_dir()) {
+                if add
+                    && !p.is_empty()
+                    && p != b"."
+                    && let Ok(submodule) = Repository::open_worktree(&absolute)
+                {
+                    let oid = submodule.resolve_ref("HEAD")?;
+                    let metadata = fs::symlink_metadata(&absolute)?;
+                    let entry = gitlink_index_entry(&p, oid, &metadata);
+                    index.remove(&p, 0);
+                    index.insert(entry.clone())?;
+                    if verbose {
+                        println!("add '{}'", display_path(&p));
+                    }
+                }
                 continue;
             }
             if !absolute.exists() && fs::symlink_metadata(&absolute).is_err() {
@@ -544,7 +593,14 @@ pub fn update_index(args: &[OsString]) -> Result<()> {
                 )));
             }
             if !add && index.find(&p, 0).is_none() {
-                continue;
+                return Err(Error::Exit(
+                    128,
+                    format!(
+                        "error: {}: cannot add to the index - missing --add option?\nfatal: Unable to process path {}",
+                        display_path(&p),
+                        display_path(&p)
+                    ),
+                ));
             }
             let (data, mode, metadata) = read_worktree_file(&absolute, file_mode, symlinks)?;
             let data = repo.convert_worktree_content(&p, &data, WorktreeConversion::Clean)?;
@@ -2238,6 +2294,26 @@ fn refresh_index(
     }
     Ok(())
 }
+fn gitlink_index_entry(path: &[u8], oid: ObjectId, metadata: &fs::Metadata) -> IndexEntry {
+    let mut entry = IndexEntry {
+        ctime_seconds: 0,
+        ctime_nanoseconds: 0,
+        mtime_seconds: 0,
+        mtime_nanoseconds: 0,
+        dev: 0,
+        ino: 0,
+        mode: 0o160000,
+        uid: 0,
+        gid: 0,
+        size: 0,
+        oid,
+        flags: EntryFlags::default(),
+        path: path.to_vec(),
+    };
+    apply_stat(&mut entry, metadata);
+    entry
+}
+
 fn insert_cacheinfo(
     repo: &Repository,
     index: &mut Index,
@@ -2292,19 +2368,30 @@ fn parse_index_info(repo: &Repository, index: &mut Index, data: &[u8], nul: bool
         }
         let mode_text = std::str::from_utf8(fields[0]).map_err(|_| Error::fatal("invalid mode"))?;
         let mode = u32::from_str_radix(mode_text, 8).map_err(|_| Error::fatal("invalid mode"))?;
-        let oid_text =
-            std::str::from_utf8(fields[1]).map_err(|_| Error::fatal("invalid object name"))?;
         if mode == 0 {
             index.entries.retain(|e| e.path != path);
             continue;
         }
-        let stage = if fields.len() >= 3 {
-            std::str::from_utf8(fields[2])
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0)
+        let (oid_text, stage) = if fields.len() >= 3
+            && matches!(fields[1], b"blob" | b"tree" | b"commit")
+        {
+            (
+                std::str::from_utf8(fields[2]).map_err(|_| Error::fatal("invalid object name"))?,
+                0,
+            )
         } else {
-            0
+            let stage = if fields.len() >= 3 {
+                std::str::from_utf8(fields[2])
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            (
+                std::str::from_utf8(fields[1]).map_err(|_| Error::fatal("invalid object name"))?,
+                stage,
+            )
         };
         let oid = ObjectId::from_hex(repo.hash, oid_text)?;
         index

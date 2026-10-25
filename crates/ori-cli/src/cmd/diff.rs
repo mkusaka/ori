@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use ori_core::diff::{self, DiffOptions, DiffResult, Whitespace};
+use ori_core::diff::{self, Algorithm, DiffOptions, DiffResult, Whitespace};
 use ori_core::hash::HashKind;
 use ori_core::object::typed::Commit;
 use ori_core::pathspec::{GlobalPathspecFlags, Pathspec};
@@ -44,6 +44,12 @@ const OPTIONS: &[OptionSpec] = &[
     spec(Some('z'), "null", ValueKind::Flag),
     spec(None, "abbrev", ValueKind::Optional),
     spec(None, "binary", ValueKind::Flag),
+    spec(None, "minimal", ValueKind::Flag),
+    spec(None, "patience", ValueKind::Flag),
+    spec(None, "histogram", ValueKind::Flag),
+    spec(None, "word-diff", ValueKind::Optional),
+    spec(None, "word-diff-regex", ValueKind::Required),
+    spec(None, "inter-hunk-context", ValueKind::Required),
     spec(None, "cached", ValueKind::Flag),
     spec(None, "cc", ValueKind::Flag),
     spec(None, "color", ValueKind::Optional),
@@ -125,6 +131,10 @@ pub struct RenderOptions {
     abbrev_explicit: bool,
     raw_full: bool,
     context: usize,
+    inter_hunk_context: usize,
+    algorithm: Algorithm,
+    algorithm_explicit: bool,
+    word_diff: bool,
     whitespace: Whitespace,
     ignore_blank_lines: bool,
     ignore_matching_lines: Vec<Vec<u8>>,
@@ -161,6 +171,10 @@ impl Default for RenderOptions {
             abbrev_explicit: false,
             raw_full: false,
             context: 3,
+            inter_hunk_context: 0,
+            algorithm: Algorithm::Myers,
+            algorithm_explicit: false,
+            word_diff: false,
             whitespace: Whitespace::Exact,
             ignore_blank_lines: false,
             ignore_matching_lines: Vec::new(),
@@ -270,6 +284,23 @@ fn parse(args: &[OsString], default: Format) -> Result<Parsed> {
                     "unified" => {
                         out.render.context = value.and_then(|v| v.parse().ok()).unwrap_or(3)
                     }
+                    "inter-hunk-context" => {
+                        out.render.inter_hunk_context = require_usize("--inter-hunk-context")?
+                    }
+                    "minimal" => {
+                        out.render.algorithm = Algorithm::Minimal;
+                        out.render.algorithm_explicit = true;
+                    }
+                    "patience" => {
+                        out.render.algorithm = Algorithm::Patience;
+                        out.render.algorithm_explicit = true;
+                    }
+                    "histogram" => {
+                        out.render.algorithm = Algorithm::Histogram;
+                        out.render.algorithm_explicit = true;
+                    }
+                    "word-diff" => out.render.word_diff = value != Some("none"),
+                    "word-diff-regex" => out.render.word_diff = true,
                     "ignore-space-change" => out.render.whitespace = Whitespace::IgnoreChange,
                     "ignore-all-space" => out.render.whitespace = Whitespace::IgnoreAll,
                     "ignore-space-at-eol" => out.render.whitespace = Whitespace::IgnoreSpaceAtEol,
@@ -433,6 +464,33 @@ fn usage(message: impl Into<String>) -> Error {
     Error::Usage(format!("error: {}\n{USAGE}", message.into()))
 }
 
+fn apply_diff_config(repo: &Repository, render: &mut RenderOptions) -> Result<()> {
+    let config = ori_core::config::Config::read_all(Some(repo))?;
+    if let Some(value) = config.value("diff.interHunkContext") {
+        render.inter_hunk_context = value.parse::<usize>().map_err(|_| {
+            Error::fatal(format!(
+                "bad numeric config value '{value}' for 'diff.interhunkcontext' in file .git/config: invalid unit"
+            ))
+        })?;
+    }
+    if !render.algorithm_explicit
+        && let Some(value) = config.value("diff.algorithm")
+    {
+        render.algorithm = match value {
+            "myers" | "default" => Algorithm::Myers,
+            "minimal" => Algorithm::Minimal,
+            "patience" => Algorithm::Patience,
+            "histogram" => Algorithm::Histogram,
+            _ => {
+                return Err(Error::fatal(format!(
+                    "bad config value for 'diff.algorithm': {value}"
+                )));
+            }
+        };
+    }
+    Ok(())
+}
+
 pub fn run(args: &[OsString]) -> Result<()> {
     execute(args, Format::Patch, Command::Diff)
 }
@@ -461,6 +519,7 @@ fn execute(args: &[OsString], default: Format, command: Command) -> Result<()> {
         return no_index(&parsed);
     }
     let repo = Repository::discover()?;
+    apply_diff_config(&repo, &mut parsed.render)?;
     let comparison = match command {
         Command::Files => compare_files(&repo, &parsed),
         Command::Index => compare_index(&repo, &parsed),
@@ -1282,10 +1341,12 @@ fn effective_change(change: &DiffChange, options: &RenderOptions) -> bool {
         return true;
     }
     let engine = DiffOptions {
+        algorithm: options.algorithm.clone(),
         whitespace: options.whitespace,
         ignore_blank_lines: options.ignore_blank_lines,
         ignore_matching_lines: options.ignore_matching_lines.clone(),
         context: options.context,
+        inter_hunk_context: options.inter_hunk_context,
         ..DiffOptions::default()
     };
     !matches!(diff::diff(&old.data,&new.data,&engine),DiffResult::Text{patch,..} if patch.is_empty())
@@ -1635,7 +1696,9 @@ fn render_patch(
         new.map_or(&[][..], |e| e.data.as_slice()),
     );
     let line_options = DiffOptions {
+        algorithm: opt.algorithm.clone(),
         context: opt.context,
+        inter_hunk_context: opt.inter_hunk_context,
         whitespace: opt.whitespace,
         ignore_blank_lines: opt.ignore_blank_lines,
         ignore_matching_lines: opt.ignore_matching_lines.clone(),
@@ -1662,8 +1725,46 @@ fn render_patch(
         out.extend_from_slice(&prefixed_path(new_path, false, opt));
     }
     out.push(b'\n');
-    out.extend_from_slice(&patch);
+    if opt.word_diff {
+        out.extend_from_slice(&word_diff_patch(&patch));
+    } else {
+        out.extend_from_slice(&patch);
+    }
     Ok(())
+}
+
+fn word_diff_patch(patch: &[u8]) -> Vec<u8> {
+    let lines = patch
+        .split_inclusive(|byte| *byte == b'\n')
+        .collect::<Vec<_>>();
+    let mut output = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        if lines[index].first() == Some(&b'-')
+            && !lines[index].starts_with(b"---")
+            && lines
+                .get(index + 1)
+                .is_some_and(|line| line.first() == Some(&b'+') && !line.starts_with(b"+++"))
+        {
+            let old = lines[index].strip_prefix(b"-").unwrap_or(lines[index]);
+            let new = lines[index + 1]
+                .strip_prefix(b"+")
+                .unwrap_or(lines[index + 1]);
+            output.extend_from_slice(b"[-");
+            output.extend_from_slice(old.strip_suffix(b"\n").unwrap_or(old));
+            output.extend_from_slice(b"-]{+");
+            output.extend_from_slice(new.strip_suffix(b"\n").unwrap_or(new));
+            output.extend_from_slice(b"+}");
+            if new.ends_with(b"\n") {
+                output.push(b'\n');
+            }
+            index += 2;
+        } else {
+            output.extend_from_slice(lines[index]);
+            index += 1;
+        }
+    }
+    output
 }
 
 fn prefixed_path(path: &[u8], source: bool, opt: &RenderOptions) -> Vec<u8> {
@@ -2032,6 +2133,10 @@ pub fn log_render_options(args: &[OsString], show: bool) -> Result<Option<Render
                 | "-B"
                 | "--no-renames"
                 | "--find-copies-harder"
+                | "--minimal"
+                | "--patience"
+                | "--histogram"
+                | "--word-diff"
                 | "--patch-with-stat"
                 | "--patch-with-raw"
         ) || arg.starts_with("-U")
@@ -2039,6 +2144,8 @@ pub fn log_render_options(args: &[OsString], show: bool) -> Result<Option<Render
             || arg.starts_with("-C")
             || arg.starts_with("-B")
             || arg.starts_with("--unified=")
+            || arg.starts_with("--inter-hunk-context=")
+            || arg.starts_with("--word-diff=")
             || arg.starts_with("--stat=")
             || arg.starts_with("--find-renames=")
             || arg.starts_with("--find-copies=")

@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ori_core::config::Config;
 use ori_core::date::{Date, format_date_with_tz};
 use ori_core::object::typed::Commit;
 use ori_core::repo::Repository;
@@ -982,6 +983,9 @@ pub fn log(args: &[OsString], show: bool) -> Result<()> {
         options.max_count = Some(1);
     }
     let repo = Repository::discover()?;
+    if let Some(pretty) = options.pretty.as_deref() {
+        options.pretty = Some(resolve_pretty_format(&repo, pretty)?);
+    }
     let values = walk(&repo, &options)?;
     let sides = left_right_sets(&repo, &options)?;
     let refs = if options.decorate && !options.no_decorate {
@@ -1274,6 +1278,37 @@ fn format_commit(
         output.push_str(&value);
     }
     Ok(output)
+}
+
+fn resolve_pretty_format(repo: &Repository, requested: &str) -> Result<String> {
+    let config = Config::read_all(Some(repo))?;
+    let mut current = requested.to_owned();
+    let mut seen = BTreeSet::new();
+    for _ in 0..16 {
+        if !seen.insert(current.to_ascii_lowercase()) {
+            return Err(Error::fatal(format!(
+                "invalid --pretty format: '{requested}' references an alias which points to itself"
+            )));
+        }
+        if let Some(alias) = config.value(&format!("pretty.{current}")) {
+            current = alias.to_owned();
+            continue;
+        }
+        if matches!(
+            current.as_str(),
+            "oneline" | "short" | "medium" | "full" | "fuller" | "reference" | "email" | "raw"
+        ) || current.starts_with("format:")
+            || current.starts_with("tformat:")
+        {
+            return Ok(current);
+        }
+        return Err(Error::fatal(format!(
+            "invalid --pretty format: {requested}"
+        )));
+    }
+    Err(Error::fatal(format!(
+        "invalid --pretty format: {requested}"
+    )))
 }
 
 fn now_timestamp() -> i64 {

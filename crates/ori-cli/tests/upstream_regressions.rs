@@ -1,0 +1,181 @@
+mod support;
+
+use ori_core::hash::HashKind;
+use ori_core::object::{GitObject, ObjectKind};
+use support::Twin;
+
+#[test]
+fn index_info_accepts_explicit_object_types() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"]);
+    let oid = GitObject {
+        kind: ObjectKind::Blob,
+        data: b"missing object\n".to_vec(),
+    }
+    .oid(HashKind::Sha1)
+    .to_hex();
+    let record = format!("100644 blob {oid}\tmissing-file\n");
+    t.both_stdin("repo", &["update-index", "--index-info"], record.as_bytes());
+}
+
+#[test]
+fn update_index_requires_add_for_new_paths() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"])
+        .write("repo/new-file", b"");
+    t.both("repo", &["update-index", "new-file"]);
+}
+
+#[test]
+fn init_branch_can_be_renamed_before_first_commit() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "initial", "repo"]);
+    t.both("repo", &["branch", "-m", "renamed"]);
+    t.both("repo", &["symbolic-ref", "--short", "HEAD"]);
+}
+
+#[test]
+fn safecrlf_rejects_irreversible_autocrlf_conversions() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"])
+        .fixture("repo", &["config", "core.autocrlf", "input"])
+        .fixture("repo", &["config", "core.safecrlf", "true"])
+        .write("repo/input-crlf.txt", b"first\r\nsecond\r\n")
+        .write("repo/input-mixed.txt", b"first\nsecond\r\n")
+        .write("repo/true-lf.txt", b"first\nsecond\n")
+        .write("repo/true-mixed.txt", b"first\nsecond\r\n");
+    t.both("repo", &["add", "input-crlf.txt"]);
+    t.both("repo", &["add", "input-mixed.txt"]);
+    t.fixture("repo", &["config", "core.autocrlf", "true"]);
+    t.both("repo", &["add", "true-lf.txt"]);
+    t.both("repo", &["add", "true-mixed.txt"]);
+}
+
+#[test]
+fn discovery_inside_git_directory_treats_repository_as_bare() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"]);
+    t.both("repo/.git", &["status"]);
+}
+
+#[test]
+fn git_dir_from_inside_object_store_is_absolute() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"]);
+    t.both("repo/.git/objects", &["rev-parse", "--git-dir"]);
+}
+
+#[test]
+fn cached_gitlink_changes_are_detected_by_diff() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .mkdir("repo/sub1")
+        .mkdir("repo/sub2")
+        .fixture("repo/sub1", &["init", "-q"])
+        .fixture("repo/sub2", &["init", "-q"])
+        .write("repo/sub1/Makefile", b"all:\n\ttrue\n")
+        .write("repo/sub2/Makefile", b"all:\n\ttrue\n");
+    t.fixture("repo/sub1", &["add", "Makefile"])
+        .fixture("repo/sub1", &["commit", "-q", "-m", "subproject 1"])
+        .fixture("repo/sub2", &["add", "Makefile"])
+        .fixture("repo/sub2", &["commit", "-q", "-m", "subproject 2"])
+        .fixture("repo", &["update-index", "--add", "sub1"])
+        .fixture("repo", &["add", "sub2"])
+        .fixture("repo", &["commit", "-q", "-m", "subprojects added"])
+        .fixture("repo", &["branch", "save", "HEAD"])
+        .write("repo/sub1/Makefile", b"all:\n\ttrue\n# changed\n")
+        .fixture("repo/sub1", &["commit", "-qam", "make all"]);
+    let worktree_diff = t.both("repo", &["diff-files", "--exit-code"]);
+    assert_eq!(worktree_diff.code, Some(1));
+    assert_eq!(
+        t.both("repo", &["commit", "-qam", "sub1 changed"]).code,
+        Some(0)
+    );
+    let index_diff = t.both(
+        "repo",
+        &[
+            "diff-index",
+            "--exit-code",
+            "--cached",
+            "save",
+            "--",
+            "sub1",
+        ],
+    );
+    assert_eq!(index_diff.code, Some(1));
+    let tree_diff = t.both(
+        "repo",
+        &["diff-tree", "--exit-code", "HEAD^", "HEAD", "--", "sub1"],
+    );
+    assert_eq!(tree_diff.code, Some(1));
+}
+
+#[test]
+fn word_diff_accepts_builtin_userdiff_patterns() {
+    let t = Twin::new();
+    t.write(".gitattributes", b"*.py diff=python\n")
+        .write("A.py", b"before\n")
+        .write("B.py", b"after\n");
+    t.both("", &["diff", "--no-index", "--word-diff", "A.py", "B.py"]);
+}
+
+#[test]
+fn diff_rejects_invalid_inter_hunk_context_configuration() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"])
+        .fixture("repo", &["config", "diff.interHunkContext", "invalid"]);
+    t.both("repo", &["diff"]);
+}
+
+#[test]
+fn quiet_diff_reports_unmerged_index_entries_as_changes() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"]);
+    let blobs = [b"base\n".as_slice(), b"ours\n", b"theirs\n"].map(|data| {
+        GitObject {
+            kind: ObjectKind::Blob,
+            data: data.to_vec(),
+        }
+        .oid(HashKind::Sha1)
+        .to_hex()
+    });
+    let records = format!(
+        "100644 {} 1\tconflict\n100644 {} 2\tconflict\n100644 {} 3\tconflict\n",
+        blobs[0], blobs[1], blobs[2]
+    );
+    t.both_stdin(
+        "repo",
+        &["update-index", "--index-info"],
+        records.as_bytes(),
+    );
+    t.both("repo", &["diff", "--cached", "--quiet"]);
+    t.both(
+        "repo",
+        &["diff", "--cached", "--quiet", "--ignore-all-space"],
+    );
+}
+
+#[test]
+fn minimal_no_index_diff_uses_minimal_algorithm() {
+    let t = Twin::new();
+    t.write("pre", b"x\nx\nx\nx\n")
+        .write("post", b"x\nx\nx\nA\nB\nC\nD\nx\nE\nF\nG\n");
+    t.both("", &["diff", "--no-index", "--minimal", "pre", "post"]);
+}
+
+#[test]
+fn pretty_aliases_reject_unknown_targets_and_loops() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"])
+        .write("repo/file", b"content\n")
+        .fixture("repo", &["add", "file"])
+        .fixture("repo", &["commit", "-q", "-m", "first"])
+        .fixture(
+            "repo",
+            &["config", "pretty.bad", "format-that-will-never-exist"],
+        );
+    t.both("repo", &["log", "--pretty=bad"]);
+    t.fixture("repo", &["config", "pretty.loop-one", "loop-two"])
+        .fixture("repo", &["config", "pretty.loop-two", "loop-one"]);
+    t.both("repo", &["log", "--pretty=loop-one"]);
+}
