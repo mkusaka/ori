@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::ObjectId;
 use crate::Result;
 use crate::config::{Config, is_true};
+use crate::fsync::{self, Component as FsyncComponent, Policy as FsyncPolicy};
 use crate::ident::{IdentityRole, build_identity};
 use crate::repo::Repository;
 
@@ -322,21 +324,6 @@ impl Repository {
         transaction.commit()
     }
 
-    fn resolve_ref_name(&self, name: &str) -> Result<String> {
-        self.resolve_ref_name_depth(name, 0)
-    }
-
-    fn resolve_ref_name_depth(&self, name: &str, depth: usize) -> Result<String> {
-        if depth > 16 {
-            return Err("symbolic ref cycle".into());
-        }
-        match self.read_ref_value(name)? {
-            Some(RefValue::Symbolic(target)) => self.resolve_ref_name_depth(&target, depth + 1),
-            Some(RefValue::Oid(_)) => Ok(name.to_owned()),
-            None => Ok(name.to_owned()),
-        }
-    }
-
     pub fn ref_path(&self, name: &str) -> Result<Option<PathBuf>> {
         self.ref_path_with_namespace(name, true)
     }
@@ -391,23 +378,39 @@ impl Repository {
             .join("packed-refs")
     }
 
-    fn packed_ref_exists(&self, name: &str) -> Result<bool> {
-        if !self.packed_refs_path().exists() {
-            return Ok(false);
+    fn packed_ref_snapshot(&self) -> Result<HashMap<String, ObjectId>> {
+        let data = match fs::read(self.packed_refs_path()) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(error) => return Err(error.to_string().into()),
+        };
+        let mut refs = HashMap::new();
+        for line in data.split(|b| *b == b'\n') {
+            if line.starts_with(b"#") || line.starts_with(b"^") || line.is_empty() {
+                continue;
+            }
+            let Some(space) = line.iter().position(|byte| *byte == b' ') else {
+                continue;
+            };
+            let (Ok(oid), Ok(name)) = (
+                std::str::from_utf8(&line[..space]),
+                std::str::from_utf8(&line[space + 1..]),
+            ) else {
+                continue;
+            };
+            if valid_refname(name, false, false)
+                && let Ok(oid) = ObjectId::from_hex(self.hash, oid)
+            {
+                refs.insert(name.to_owned(), oid);
+            }
         }
-        Ok(fs::read(self.packed_refs_path())
-            .map_err(|e| e.to_string())?
-            .split(|b| *b == b'\n')
-            .any(|line| {
-                line.iter()
-                    .position(|b| *b == b' ')
-                    .is_some_and(|at| line[at + 1..] == *name.as_bytes())
-            }))
+        Ok(refs)
     }
 
     fn lock_packed_refs_removing<'a>(
         &self,
         names: impl Iterator<Item = &'a str>,
+        policy: &FsyncPolicy,
     ) -> Result<LockFile> {
         let path = self.packed_refs_path();
         let wanted = names.collect::<HashSet<_>>();
@@ -432,10 +435,11 @@ impl Repository {
         let mut lock = acquire_lock(&lock_path)?;
         let file = lock.file.as_mut().expect("new packed-refs lock has a file");
         file.write_all(&result).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
+        fsync::sync(file, FsyncComponent::Reference, policy)?;
         Ok(lock)
     }
 
+    #[allow(clippy::too_many_arguments)] // Carries per-ref values plus the transaction's cached policy.
     fn maybe_log_ref(
         &self,
         name: &str,
@@ -444,6 +448,8 @@ impl Repository {
         message: Option<&str>,
         force: bool,
         suppress_auto: bool,
+        config: &Config,
+        policy: &FsyncPolicy,
     ) -> Result<()> {
         let log_name = if name == "HEAD" || name.starts_with("refs/") {
             name
@@ -461,7 +467,6 @@ impl Repository {
             };
             base.join(relative)
         };
-        let config = Config::read_all(Some(self))?;
         let log_all = config.value("core.logAllRefUpdates").is_some_and(is_true);
         let eligible = log_name == "HEAD"
             || log_name.starts_with("refs/heads/")
@@ -489,7 +494,7 @@ impl Repository {
         line.push('\n');
         let mut contents = fs::read(&log_path).unwrap_or_default();
         contents.extend_from_slice(line.as_bytes());
-        write_ref_lockfile(&log_path, &contents)
+        write_ref_lockfile_with_policy(&log_path, &contents, FsyncComponent::Reference, policy)
     }
 
     fn run_reference_hook(&self, phase: &str, changes: &[ResolvedChange]) -> Result<()> {
@@ -622,6 +627,169 @@ struct ResolvedChange {
     lock: Option<LockFile>,
 }
 
+struct RefLookup<'repo, 'packed> {
+    repo: &'repo Repository,
+    packed: &'packed HashMap<String, ObjectId>,
+    directories: HashMap<PathBuf, Option<HashSet<OsString>>>,
+}
+
+impl<'repo, 'packed> RefLookup<'repo, 'packed> {
+    fn new(repo: &'repo Repository, packed: &'packed HashMap<String, ObjectId>) -> Self {
+        Self {
+            repo,
+            packed,
+            directories: HashMap::new(),
+        }
+    }
+
+    fn read_ref_value(&mut self, name: &str) -> Result<Option<RefValue>> {
+        if let Some(path) = self.repo.ref_path(name)? {
+            let present = if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+            {
+                let parent = parent.to_path_buf();
+                if !self.directories.contains_key(&parent) {
+                    let entries = match fs::read_dir(&parent) {
+                        Ok(entries) => Some(
+                            entries
+                                .flatten()
+                                .map(|entry| entry.file_name())
+                                .collect::<HashSet<_>>(),
+                        ),
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                            ) =>
+                        {
+                            Some(HashSet::new())
+                        }
+                        Err(_) => None,
+                    };
+                    self.directories.insert(parent.clone(), entries);
+                }
+                self.directories
+                    .get(&parent)
+                    .and_then(|entries| entries.as_ref())
+                    .map(|entries| entries.contains(file_name))
+            } else {
+                None
+            };
+            if present.unwrap_or(true)
+                && let Ok(data) = fs::read(&path)
+            {
+                return parse_ref_value(&data, self.repo.hash).map(Some);
+            }
+        }
+        if name == "HEAD" || !name.starts_with("refs/") {
+            return Ok(None);
+        }
+        Ok(self.packed.get(name).copied().map(RefValue::Oid))
+    }
+
+    fn resolve_ref_name(&mut self, name: &str, depth: usize) -> Result<String> {
+        if depth > 16 {
+            return Err("symbolic ref cycle".into());
+        }
+        match self.read_ref_value(name)? {
+            Some(RefValue::Symbolic(target)) => self.resolve_ref_name(&target, depth + 1),
+            Some(RefValue::Oid(_)) | None => Ok(name.to_owned()),
+        }
+    }
+}
+
+fn transaction_worker_count(len: usize) -> usize {
+    if len < 32 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(4, std::num::NonZero::get)
+        .min(16)
+        .min(len)
+}
+
+fn acquire_transaction_locks(changes: &mut [ResolvedChange]) -> Result<()> {
+    let workers = transaction_worker_count(changes.len());
+    if workers == 1 {
+        for change in changes {
+            change.lock = Some(acquire_ref_lock(
+                &change.name,
+                &suffix_path(&change.path, ".lock"),
+            )?);
+        }
+        return Ok(());
+    }
+    let chunk_size = changes.len().div_ceil(workers);
+    std::thread::scope(|scope| -> Result<()> {
+        let handles = changes
+            .chunks_mut(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || -> Result<()> {
+                    for change in chunk {
+                        change.lock = Some(acquire_ref_lock(
+                            &change.name,
+                            &suffix_path(&change.path, ".lock"),
+                        )?);
+                    }
+                    Ok(())
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| "reference lock worker panicked")??;
+        }
+        Ok(())
+    })
+}
+
+fn write_transaction_values(changes: &mut [ResolvedChange], policy: &FsyncPolicy) -> Result<()> {
+    let workers = transaction_worker_count(changes.len());
+    if workers == 1 {
+        for change in changes {
+            write_transaction_value(change, policy)?;
+        }
+        return Ok(());
+    }
+    let chunk_size = changes.len().div_ceil(workers);
+    std::thread::scope(|scope| -> Result<()> {
+        let handles = changes
+            .chunks_mut(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || -> Result<()> {
+                    for change in chunk {
+                        write_transaction_value(change, policy)?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| "reference write worker panicked")??;
+        }
+        Ok(())
+    })
+}
+
+fn write_transaction_value(change: &mut ResolvedChange, policy: &FsyncPolicy) -> Result<()> {
+    if change.original.verify_only {
+        return Ok(());
+    }
+    if let Some(value) = &change.original.new_value {
+        let file = change
+            .lock
+            .as_mut()
+            .and_then(|lock| lock.file.as_mut())
+            .expect("prepared reference lock has a file");
+        file.write_all(&value.encode())
+            .map_err(|error| error.to_string())?;
+        fsync::sync(file, FsyncComponent::Reference, policy)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefTransactionPhase {
     Open,
@@ -637,6 +805,8 @@ pub struct RefTransaction<'repo> {
     changes: Vec<RefChange>,
     resolved: Vec<ResolvedChange>,
     packed_lock: Option<LockFile>,
+    config: Option<Config>,
+    fsync_policy: Option<FsyncPolicy>,
     message: Option<String>,
     suppress_auto_reflog: bool,
 }
@@ -649,6 +819,8 @@ impl<'repo> RefTransaction<'repo> {
             changes: Vec::new(),
             resolved: Vec::new(),
             packed_lock: None,
+            config: None,
+            fsync_policy: None,
             message: message.map(str::to_owned),
             suppress_auto_reflog,
         }
@@ -671,9 +843,11 @@ impl<'repo> RefTransaction<'repo> {
             return Err("reference transaction is not open".into());
         }
         match self.prepare_inner() {
-            Ok((resolved, packed_lock)) => {
+            Ok((resolved, packed_lock, config, fsync_policy)) => {
                 self.resolved = resolved;
                 self.packed_lock = packed_lock;
+                self.config = Some(config);
+                self.fsync_policy = Some(fsync_policy);
                 self.phase = RefTransactionPhase::Prepared;
                 Ok(())
             }
@@ -684,18 +858,26 @@ impl<'repo> RefTransaction<'repo> {
         }
     }
 
-    fn prepare_inner(&self) -> Result<(Vec<ResolvedChange>, Option<LockFile>)> {
+    fn prepare_inner(
+        &self,
+    ) -> Result<(Vec<ResolvedChange>, Option<LockFile>, Config, FsyncPolicy)> {
+        let config = Config::read_all(Some(self.repo))?;
+        FsyncPolicy::validate_config(&config)?;
+        let fsync_policy = FsyncPolicy::from_config(&config, Some(self.repo));
+        let packed = self.repo.packed_ref_snapshot()?;
+        let mut resolve_lookup = RefLookup::new(self.repo, &packed);
         let mut resolved = Vec::with_capacity(self.changes.len());
         let mut unique = HashSet::new();
+        let mut created_parents = HashSet::new();
         for change in &self.changes {
             validate_refname_for_update(&change.name)?;
             let actual_name = if change.no_deref {
                 change.name.clone()
             } else if matches!(
-                self.repo.read_ref_value(&change.name)?,
+                resolve_lookup.read_ref_value(&change.name)?,
                 Some(RefValue::Symbolic(_))
             ) {
-                self.repo.resolve_ref_name(&change.name)?
+                resolve_lookup.resolve_ref_name(&change.name, 0)?
             } else {
                 change.name.clone()
             };
@@ -708,35 +890,33 @@ impl<'repo> RefTransaction<'repo> {
                 .repo
                 .ref_path(&actual_name)?
                 .ok_or("invalid ref path")?;
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let mut lock = acquire_ref_lock(&actual_name, &suffix_path(&path, ".lock"))?;
-            let current = self.repo.read_ref_value(&actual_name)?;
-            check_expected(&actual_name, &current, &change.expected)?;
-            if !change.verify_only
-                && let Some(value) = &change.new_value
+            if let Some(parent) = path.parent()
+                && created_parents.insert(parent.to_path_buf())
             {
-                let file = lock
-                    .file
-                    .as_mut()
-                    .expect("newly acquired ref lock has a file");
-                file.write_all(&value.encode()).map_err(|e| e.to_string())?;
-                file.sync_all().map_err(|e| e.to_string())?;
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             resolved.push(ResolvedChange {
                 original: change.clone(),
                 name: actual_name,
                 path,
-                old: current,
-                lock: Some(lock),
+                old: None,
+                lock: None,
             });
         }
+
+        acquire_transaction_locks(&mut resolved)?;
+        let mut current_lookup = RefLookup::new(self.repo, &packed);
+        for item in &mut resolved {
+            let current = current_lookup.read_ref_value(&item.name)?;
+            check_expected(&item.name, &current, &item.original.expected)?;
+            item.old = current;
+        }
+        write_transaction_values(&mut resolved, &fsync_policy)?;
 
         let mut packed_changed = false;
         for item in &resolved {
             if item.original.new_value.is_none() && !item.original.verify_only {
-                packed_changed |= self.repo.packed_ref_exists(&item.name)?;
+                packed_changed |= packed.contains_key(&item.name);
             }
         }
         let packed_lock = if packed_changed {
@@ -746,6 +926,7 @@ impl<'repo> RefTransaction<'repo> {
                         .iter()
                         .filter(|r| r.original.new_value.is_none() && !r.original.verify_only)
                         .map(|r| r.name.as_str()),
+                    &fsync_policy,
                 )?,
             )
         } else {
@@ -755,7 +936,7 @@ impl<'repo> RefTransaction<'repo> {
         if !resolved.iter().all(|r| r.original.verify_only) {
             self.repo.run_reference_hook("prepared", &resolved)?;
         }
-        Ok((resolved, packed_lock))
+        Ok((resolved, packed_lock, config, fsync_policy))
     }
 
     pub fn commit(&mut self) -> Result<()> {
@@ -810,6 +991,8 @@ impl<'repo> RefTransaction<'repo> {
                 self.message.as_deref(),
                 item.original.create_reflog,
                 self.suppress_auto_reflog,
+                self.config.as_ref().expect("prepared config"),
+                self.fsync_policy.as_ref().expect("prepared fsync policy"),
             )?;
         }
         self.repo.run_reference_hook("committed", &self.resolved)
@@ -1045,6 +1228,17 @@ fn acquire_lock_with(
 
 /// Atomically replace a ref-adjacent file through an exclusive lockfile.
 pub fn write_ref_lockfile(path: &Path, contents: &[u8]) -> Result<()> {
+    let repo = Repository::discover().ok();
+    let policy = FsyncPolicy::load_validated(repo.as_ref())?;
+    write_ref_lockfile_with_policy(path, contents, FsyncComponent::Reference, &policy)
+}
+
+pub fn write_ref_lockfile_with_policy(
+    path: &Path,
+    contents: &[u8],
+    component: FsyncComponent,
+    policy: &FsyncPolicy,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -1053,7 +1247,7 @@ pub fn write_ref_lockfile(path: &Path, contents: &[u8]) -> Result<()> {
     (|| -> Result<()> {
         let file = lock.file.as_mut().expect("new lockfile has a file");
         file.write_all(contents).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
+        fsync::sync(file, component, policy)?;
         lock.publish(path)
     })()
 }

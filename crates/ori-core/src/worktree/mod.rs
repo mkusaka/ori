@@ -14,6 +14,7 @@ use crate::attributes::{
     AttributeFileProvider, AttributeOptions, AttributeValue, check_attributes,
 };
 use crate::config::{Config, is_true};
+use crate::fsync::{self, Component as FsyncComponent, Policy as FsyncPolicy};
 use crate::hash::HashKind;
 use crate::index::{EntryFlags, Index, IndexEntry};
 use crate::object::{GitObject, ObjectKind};
@@ -56,6 +57,7 @@ impl Repository {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        let policy = FsyncPolicy::load_validated(Some(self))?;
         let lock = append_suffix(&path, ".lock");
         let mut file = OpenOptions::new()
             .write(true)
@@ -66,7 +68,7 @@ impl Repository {
             })?;
         let result = (|| -> Result<()> {
             file.write_all(&index.encode_with_skip_hash(skip_hash_enabled(self)?)?)?;
-            file.sync_all()?;
+            fsync::sync(&file, FsyncComponent::Index, &policy)?;
             fs::rename(&lock, &path)?;
             Ok(())
         })();

@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::fs::File::sync_all", reason = "Use ori_core::fsync::sync with the appropriate component." },
+    { path = "std::fs::File::sync_data", reason = "Use ori_core::fsync::sync with the appropriate component." },
+]
