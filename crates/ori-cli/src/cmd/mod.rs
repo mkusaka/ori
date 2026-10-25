@@ -8,29 +8,44 @@ pub mod checkout_index;
 pub mod clean;
 mod command_help;
 pub mod commit;
+pub mod commit_graph;
 pub mod config;
+pub mod count_objects;
 pub mod diff;
 pub mod for_each_ref;
+pub mod fsck;
+pub mod gc;
 pub mod history_commands;
+pub mod index_pack;
 pub mod ls_files;
+pub mod maintenance;
+pub mod multi_pack_index;
 pub mod mv;
 pub mod object_commands;
 pub mod options;
+pub mod pack_objects;
 pub mod pack_refs;
+mod pack_support;
 pub mod plumbing;
+pub mod prune;
+pub mod prune_packed;
 pub mod read_tree;
 pub mod reflog;
 pub mod refs;
+pub mod repack;
 pub mod rev_parse;
 pub mod revision_names;
 pub mod rm;
+pub mod show_index;
 pub mod sparse_checkout;
 pub mod status;
 pub mod symbolic_ref;
 pub mod tag;
 pub mod tree_commands;
+pub mod unpack_objects;
 pub mod update_index;
 pub mod update_ref;
+pub mod verify_pack;
 pub mod worktree;
 pub mod worktree_builtin;
 pub mod write_tree;
@@ -162,6 +177,15 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "commit-graph",
+        handler: Handler::Parsed {
+            options: commit_graph::OPTIONS,
+            usage: commit_graph::USAGE,
+            flags: ParseFlags::empty(),
+            run: commit_graph::run,
+        },
+    },
+    CommandEntry {
         name: "commit-tree",
         handler: Handler::Parsed {
             options: tree_commands::COMMIT_TREE_OPTIONS,
@@ -170,11 +194,18 @@ const COMMANDS: &[CommandEntry] = &[
             run: tree_commands::commit_tree,
         },
     },
-    // Config's action-dependent grammar (get/set/unset/list plus `-f` and
-    // command-specific option ordering) is retained as a documented exception.
     CommandEntry {
         name: "config",
         handler: Handler::Raw(config::run),
+    },
+    CommandEntry {
+        name: "count-objects",
+        handler: Handler::Parsed {
+            options: count_objects::OPTIONS,
+            usage: count_objects::USAGE,
+            flags: ParseFlags::empty(),
+            run: count_objects::run,
+        },
     },
     CommandEntry {
         name: "describe",
@@ -247,12 +278,42 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "fsck",
+        handler: Handler::Parsed {
+            options: fsck::OPTIONS,
+            usage: fsck::USAGE,
+            flags: ParseFlags::empty(),
+            run: fsck::run,
+        },
+    },
+    CommandEntry {
+        name: "gc",
+        handler: Handler::Parsed {
+            options: gc::OPTIONS,
+            usage: gc::USAGE,
+            flags: ParseFlags::empty(),
+            run: gc::run,
+        },
+    },
+    CommandEntry {
         name: "hash-object",
         handler: Handler::Parsed {
             options: object_commands::HASH_OBJECT_OPTIONS,
             usage: object_commands::HASH_OBJECT_USAGE,
             flags: ParseFlags::empty(),
             run: plumbing::hash_object,
+        },
+    },
+    CommandEntry {
+        name: "index-pack",
+        handler: Handler::Parsed {
+            options: index_pack::OPTIONS,
+            usage: index_pack::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: index_pack::run,
         },
     },
     CommandEntry {
@@ -298,6 +359,15 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "maintenance",
+        handler: Handler::Parsed {
+            options: maintenance::OPTIONS,
+            usage: maintenance::USAGE,
+            flags: ParseFlags::empty(),
+            run: maintenance::run,
+        },
+    },
+    CommandEntry {
         name: "merge-base",
         handler: Handler::Parsed {
             options: history_commands::MERGE_BASE_OPTIONS,
@@ -325,6 +395,15 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "multi-pack-index",
+        handler: Handler::Parsed {
+            options: multi_pack_index::OPTIONS,
+            usage: multi_pack_index::USAGE,
+            flags: ParseFlags::empty(),
+            run: multi_pack_index::run,
+        },
+    },
+    CommandEntry {
         name: "mv",
         handler: Handler::Parsed {
             options: mv::OPTIONS,
@@ -343,12 +422,42 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "pack-objects",
+        handler: Handler::Parsed {
+            options: pack_objects::OPTIONS,
+            usage: pack_objects::USAGE,
+            flags: ParseFlags::empty(),
+            run: pack_objects::run,
+        },
+    },
+    CommandEntry {
         name: "pack-refs",
         handler: Handler::Parsed {
             options: pack_refs::OPTIONS,
             usage: pack_refs::USAGE,
             flags: ParseFlags::empty(),
             run: pack_refs::run,
+        },
+    },
+    CommandEntry {
+        name: "prune",
+        handler: Handler::Parsed {
+            options: prune::OPTIONS,
+            usage: prune::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: prune::run,
+        },
+    },
+    CommandEntry {
+        name: "prune-packed",
+        handler: Handler::Parsed {
+            options: prune_packed::OPTIONS,
+            usage: prune_packed::USAGE,
+            flags: ParseFlags::empty(),
+            run: prune_packed::run,
         },
     },
     CommandEntry {
@@ -376,6 +485,15 @@ const COMMANDS: &[CommandEntry] = &[
             usage: refs::USAGE,
             flags: ParseFlags::empty(),
             run: refs::run,
+        },
+    },
+    CommandEntry {
+        name: "repack",
+        handler: Handler::Parsed {
+            options: repack::OPTIONS,
+            usage: repack::USAGE,
+            flags: ParseFlags::empty(),
+            run: repack::run,
         },
     },
     CommandEntry {
@@ -417,8 +535,6 @@ const COMMANDS: &[CommandEntry] = &[
             run: history_commands::rev_list,
         },
     },
-    // rev-parse has its own historical output grammar and parseopt mode; the
-    // general command option model cannot represent its ordered selectors.
     CommandEntry {
         name: "rev-parse",
         handler: Handler::Raw(rev_parse::run),
@@ -445,6 +561,15 @@ const COMMANDS: &[CommandEntry] = &[
                 ..ParseFlags::empty()
             },
             run: |parsed| history_commands::log(parsed, true),
+        },
+    },
+    CommandEntry {
+        name: "show-index",
+        handler: Handler::Parsed {
+            options: show_index::OPTIONS,
+            usage: show_index::USAGE,
+            flags: ParseFlags::empty(),
+            run: show_index::run,
         },
     },
     CommandEntry {
@@ -508,6 +633,15 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "unpack-objects",
+        handler: Handler::Parsed {
+            options: unpack_objects::OPTIONS,
+            usage: unpack_objects::USAGE,
+            flags: ParseFlags::empty(),
+            run: unpack_objects::run,
+        },
+    },
+    CommandEntry {
         name: "update-index",
         handler: Handler::Parsed {
             options: update_index::OPTIONS,
@@ -526,6 +660,18 @@ const COMMANDS: &[CommandEntry] = &[
             usage: update_ref::USAGE,
             flags: ParseFlags::empty(),
             run: update_ref::run,
+        },
+    },
+    CommandEntry {
+        name: "verify-pack",
+        handler: Handler::Parsed {
+            options: verify_pack::OPTIONS,
+            usage: verify_pack::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: verify_pack::run,
         },
     },
     CommandEntry {
