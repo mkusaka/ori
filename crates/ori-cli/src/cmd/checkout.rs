@@ -11,7 +11,8 @@ use ori_core::ident::{IdentityRole, build_identity};
 use ori_core::index::{Index, IndexEntry};
 use ori_core::repo::Repository;
 use ori_core::worktree::{
-    apply_stat, checkout_blob, entry_matches_worktree, os_bytes, require_worktree, worktree_path,
+    apply_stat, checkout_blob, entry_matches_worktree, os_bytes, prepare_worktree_path,
+    remove_worktree_file, require_worktree, worktree_path,
 };
 use ori_core::{Error, ObjectId, Result};
 
@@ -520,7 +521,12 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         for (path, entry) in &new_map {
             if !old_map.contains_key(path)
                 && !index_map.contains_key(path)
-                && worktree_path(&root, path).exists()
+                && worktree_path_obstructed(
+                    &root,
+                    &worktree_path(&root, path),
+                    &old_map,
+                    &index_map,
+                )
             {
                 return Err(Error::Exit(
                     1,
@@ -547,6 +553,7 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
                 super::submodule::checkout_existing(&absolute, entry.oid, force)?;
                 continue;
             }
+            prepare_worktree_path(&root, &absolute)?;
             let object = repo.read_object(&entry.oid)?;
             checkout_blob(&absolute, entry, &object.data, true, true)?;
         } else if old_map
@@ -557,7 +564,7 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         {
             fs::remove_dir(&absolute)?;
         } else {
-            remove_checkout_file(&root, &absolute)?;
+            remove_worktree_file(&root, &absolute)?;
         }
     }
     let mut new_index = Index::new(index.version, repo.hash)?;
@@ -756,6 +763,7 @@ fn restore_impl(parsed: ParsedArgs) -> Result<()> {
         if worktree {
             let absolute = worktree_path(&root, &path);
             if let Some(e) = entry.take() {
+                prepare_worktree_path(&root, &absolute)?;
                 let object = repo.read_object(&e.oid)?;
                 checkout_blob(&absolute, &e, &object.data, true, true)?;
             } else if ((!ours && !theirs) || parsed.boolean("overlay") == Some(false))
@@ -1042,7 +1050,14 @@ fn checkout_tree(
     new: &[IndexEntry],
     force: bool,
 ) -> Result<()> {
-    let old = entry_map(old);
+    let old_entries = old;
+    let mut old_map = entry_map(old_entries);
+    for entry in old_entries.iter().filter(|entry| entry.stage() != 0) {
+        old_map
+            .entry(entry.path.clone())
+            .or_insert_with(|| entry.clone());
+    }
+    let old = old_map;
     let new = entry_map(new);
     let keys = old.keys().chain(new.keys()).collect::<BTreeSet<_>>();
     for path in keys {
@@ -1055,6 +1070,7 @@ fn checkout_tree(
                 super::submodule::checkout_existing(&abs, entry.oid, force)?;
                 continue;
             }
+            prepare_worktree_path(root, &abs)?;
             let object = repo.read_object(&entry.oid)?;
             checkout_blob(&abs, entry, &object.data, true, force)?;
         } else if old
@@ -1065,34 +1081,37 @@ fn checkout_tree(
         {
             fs::remove_dir(&abs)?;
         } else {
-            remove_checkout_file(root, &abs)?;
+            remove_worktree_file(root, &abs)?;
         }
     }
     Ok(())
 }
-fn remove_checkout_file(root: &Path, path: &Path) -> Result<()> {
+fn worktree_path_obstructed(
+    root: &Path,
+    path: &Path,
+    old: &BTreeMap<Vec<u8>, IndexEntry>,
+    index: &BTreeMap<Vec<u8>, IndexEntry>,
+) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
-        return Ok(());
+        return false;
     };
     let mut parent = root.to_path_buf();
-    if let Some(components) = relative.parent() {
-        for component in components.components() {
-            parent.push(component);
-            if fs::symlink_metadata(&parent).is_ok_and(|metadata| metadata.file_type().is_symlink())
-            {
-                return Ok(());
-            }
+    let mut relative_parent = Path::new("").to_path_buf();
+    for component in relative.parent().into_iter().flat_map(Path::components) {
+        parent.push(component);
+        relative_parent.push(component);
+        let Ok(metadata) = fs::symlink_metadata(&parent) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            let ancestor = os_bytes(relative_parent.as_os_str());
+            return !old.contains_key(ancestor) && !index.contains_key(ancestor);
         }
     }
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() || metadata.file_type().is_symlink() => {
-            fs::remove_file(path)?;
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.to_string().into()),
-    }
-    Ok(())
+    let path = os_bytes(relative.as_os_str());
+    fs::symlink_metadata(root.join(relative)).is_ok()
+        && !old.contains_key(path)
+        && !index.contains_key(path)
 }
 
 fn refresh_stats(root: &Path, index: &mut Index) {

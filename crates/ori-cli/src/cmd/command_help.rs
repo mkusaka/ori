@@ -145,6 +145,7 @@ const HELP: &[(&str, i32, bool, &str)] = &[
     ("refs", 0, false, include_str!("help/refs.txt")),
     ("remote", 0, false, include_str!("help/remote.txt")),
     ("repack", 0, false, include_str!("help/repack.txt")),
+    ("rerere", 0, false, include_str!("help/rerere.txt")),
     ("reset", 0, false, include_str!("help/reset.txt")),
     ("restore", 0, false, include_str!("help/restore.txt")),
     ("rev-list", 0, false, include_str!("help/rev-list.txt")),

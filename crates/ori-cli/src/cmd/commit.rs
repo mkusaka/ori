@@ -547,6 +547,7 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     } else {
         format!("commit: {}", subject(&message))
     };
+    ori_core::rerere::record_resolutions(&repo)?;
     let (oid, _tree) = repo.commit_index(
         &index,
         parents,

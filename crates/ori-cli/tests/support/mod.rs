@@ -158,6 +158,15 @@ impl Twin {
         self
     }
 
+    pub fn symlink(&self, target: &str, path: &str) -> &Self {
+        for side in [&self.git, &self.candidate] {
+            let link = side.work().join(path);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(target, link).unwrap();
+        }
+        self
+    }
+
     pub fn chmod(&self, path: &str, mode: u32) -> &Self {
         for side in [&self.git, &self.candidate] {
             fs::set_permissions(side.work().join(path), fs::Permissions::from_mode(mode)).unwrap();
@@ -170,6 +179,16 @@ impl Twin {
             fs::create_dir_all(side.work().join(path)).unwrap();
         }
         self
+    }
+
+    /// Runs `args` with only the reference Git, leaving ori's side untouched.
+    pub fn reference(&self, cwd: &str, args: &[&str]) -> Outcome {
+        self.git.run(&self.reference, cwd, args, b"")
+    }
+
+    /// Runs `args` with only ori, leaving the reference side untouched.
+    pub fn candidate(&self, cwd: &str, args: &[&str]) -> Outcome {
+        self.candidate.run(&self.ori, cwd, args, b"")
     }
 
     /// Runs `args` with Git on one side and ori on the other and asserts the

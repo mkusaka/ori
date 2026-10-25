@@ -459,7 +459,7 @@ pub fn update_index(parsed: super::options::ParsedArgs) -> Result<()> {
         for path in positional.drain(..) {
             let p = normalize_arg(&path);
             let absolute = worktree_path(&root, &p);
-            if fs::metadata(&absolute).is_ok_and(|metadata| metadata.is_dir()) {
+            if fs::symlink_metadata(&absolute).is_ok_and(|metadata| metadata.is_dir()) {
                 if add
                     && !p.is_empty()
                     && p != b"."

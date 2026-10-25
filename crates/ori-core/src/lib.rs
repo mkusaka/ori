@@ -21,6 +21,7 @@ pub mod packfile;
 pub mod pathspec;
 pub mod refs;
 pub mod repo;
+pub mod rerere;
 pub mod revision;
 pub mod sequencer;
 pub mod status;
