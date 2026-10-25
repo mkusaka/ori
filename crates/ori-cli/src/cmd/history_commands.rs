@@ -24,6 +24,7 @@ const WALK_OPTIONS: &[Opt] = &[
         "follow only the first parent commit",
     ),
     Opt::boolean(None, "reverse", false, "output commits in reverse order"),
+    Opt::boolean(None, "graph", false, "draw a text-based graph of commits"),
     Opt::boolean(
         None,
         "topo-order",
@@ -1005,6 +1006,10 @@ fn child_map(commits: &BTreeMap<ObjectId, Commit>) -> BTreeMap<ObjectId, Vec<Obj
     children
 }
 
+fn commit_date(commit: Option<&Commit>) -> i64 {
+    commit.map_or(i64::MIN, |commit| commit.committer.date.timestamp)
+}
+
 fn topo_sort(
     values: &mut [(ObjectId, Commit)],
     children: &BTreeMap<ObjectId, Vec<ObjectId>>,
@@ -1020,17 +1025,43 @@ fn topo_sort(
         .iter()
         .filter_map(|(oid, count)| (*count == 0).then_some(*oid))
         .collect();
+    let mut preferred_parents = Vec::new();
     let mut ordered = Vec::with_capacity(values.len());
-    while let Some(oid) = if prefer_ascending_ties {
-        ready.pop_first()
-    } else {
-        ready.pop_last()
-    } {
+    while !ready.is_empty() {
+        let preferred = preferred_parents
+            .iter()
+            .enumerate()
+            .filter(|(_, oid)| ready.contains(oid))
+            .max_by(|(left_index, left), (right_index, right)| {
+                commit_date(by_id.get(left))
+                    .cmp(&commit_date(by_id.get(right)))
+                    .then_with(|| left_index.cmp(right_index))
+            })
+            .map(|(_, oid)| *oid);
+        let oid = preferred.unwrap_or_else(|| {
+            *ready
+                .iter()
+                .max_by(|left, right| {
+                    commit_date(by_id.get(left))
+                        .cmp(&commit_date(by_id.get(right)))
+                        .then_with(|| {
+                            if prefer_ascending_ties {
+                                right.cmp(left)
+                            } else {
+                                left.cmp(right)
+                            }
+                        })
+                })
+                .expect("ready set is not empty")
+        });
+        ready.remove(&oid);
         if remaining.remove(&oid).is_none() {
             continue;
         }
         ordered.push(oid);
+        preferred_parents.clear();
         if let Some(commit) = by_id.get(&oid) {
+            preferred_parents.extend(commit.parents.iter().copied());
             for parent in &commit.parents {
                 if let Some(count) = remaining.get_mut(parent) {
                     *count -= 1;

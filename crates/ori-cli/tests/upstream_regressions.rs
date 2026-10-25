@@ -179,3 +179,54 @@ fn pretty_aliases_reject_unknown_targets_and_loops() {
         .fixture("repo", &["config", "pretty.loop-two", "loop-one"]);
     t.both("repo", &["log", "--pretty=loop-one"]);
 }
+
+#[test]
+fn checkout_pathspec_file_nul_rejects_quoted_paths() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"])
+        .write("repo/fileA.t", b"first\n")
+        .fixture("repo", &["add", "fileA.t"])
+        .fixture("repo", &["commit", "-q", "-m", "first"])
+        .write("repo/fileA.t", b"second\n")
+        .fixture("repo", &["add", "fileA.t"])
+        .fixture("repo", &["commit", "-q", "-m", "second"])
+        .write("repo/list", b"\"file\\101.t\"\n");
+    t.both(
+        "repo",
+        &[
+            "checkout",
+            "--pathspec-from-file=list",
+            "--pathspec-file-nul",
+            "HEAD^1",
+        ],
+    );
+}
+
+#[test]
+fn pack_refs_preserves_headerless_existing_refs_when_pruning() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"])
+        .write("repo/file", b"contents\n")
+        .fixture("repo", &["add", "file"])
+        .fixture("repo", &["commit", "-q", "-m", "initial"])
+        .fixture("repo", &["branch", "other"])
+        .fixture("repo", &["pack-refs", "--all", "--prune"]);
+    let oid = t
+        .both("repo", &["rev-parse", "HEAD"])
+        .stdout
+        .trim()
+        .to_owned();
+    let branch = t
+        .both("repo", &["symbolic-ref", "--short", "HEAD"])
+        .stdout
+        .trim()
+        .to_owned();
+    t.write(
+        "repo/.git/packed-refs",
+        format!("{oid} refs/heads/{branch}\n{oid} refs/heads/other\n"),
+    );
+    t.both("repo", &["pack-refs", "--all", "--prune"]);
+    t.both("repo", &["update-ref", "-d", "refs/heads/other"]);
+    let main_ref = format!("refs/heads/{branch}");
+    t.both("repo", &["rev-parse", &main_ref]);
+}

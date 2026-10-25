@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::fsync::{self, Component as FsyncComponent, Policy as FsyncPolicy};
 use crate::repo::Repository;
 use crate::{Error, Result};
 
@@ -191,15 +192,14 @@ impl Config {
             if config
                 .value("extensions.worktreeConfig")
                 .is_some_and(is_true)
-                && repo.git_dir != repo.common_dir
+                && repo.worktree.is_some()
             {
-                read_config_path(
-                    &mut config,
-                    &repo.git_dir.join("config.worktree"),
-                    "worktree",
-                    false,
-                    Some(repo),
-                )?;
+                let worktree_config = if repo.git_dir != repo.common_dir {
+                    repo.git_dir.join("config.worktree")
+                } else {
+                    repo.common_dir.join("config.worktree")
+                };
+                read_config_path(&mut config, &worktree_config, "worktree", false, Some(repo))?;
             }
         }
         append_environment_pairs(&mut config)?;
@@ -863,7 +863,7 @@ pub fn write_lockfile(path: &Path, contents: &[u8]) -> Result<()> {
     };
     let result = (|| -> Result<()> {
         file.write_all(contents)?;
-        file.sync_all()?;
+        fsync::sync(&file, FsyncComponent::Other, &FsyncPolicy::disabled())?;
         fs::rename(&lock, path)?;
         Ok(())
     })();

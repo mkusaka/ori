@@ -2,12 +2,14 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use crate::Error;
 use crate::ObjectId;
 use crate::Result;
 use crate::config::{Config, write_lockfile};
 use crate::hash::HashKind;
-use crate::object::{GitObject, read_loose, write_loose};
+use crate::object::{GitObject, read_loose};
 use crate::pack;
 
 pub struct Repository {
@@ -15,6 +17,7 @@ pub struct Repository {
     pub common_dir: PathBuf,
     pub worktree: Option<PathBuf>,
     pub hash: HashKind,
+    fsync_policy: OnceLock<std::result::Result<crate::fsync::Policy, String>>,
 }
 
 impl Repository {
@@ -118,7 +121,9 @@ impl Repository {
             .filter(|e| e.section.eq_ignore_ascii_case("extensions"))
             .collect::<Vec<_>>();
         if version == "0"
-            && let Some(entry) = extensions.first()
+            && let Some(entry) = extensions
+                .iter()
+                .find(|entry| !entry.key.eq_ignore_ascii_case("worktreeconfig"))
         {
             return Err(format!(
                 "repo version is 0, but v1-only extension found: {}",
@@ -163,6 +168,7 @@ impl Repository {
             common_dir,
             worktree,
             hash,
+            fsync_policy: OnceLock::new(),
         })
     }
 
@@ -176,10 +182,11 @@ impl Repository {
     }
 
     pub fn is_bare(&self) -> bool {
-        let configured = read_local_config(&self.common_dir)
-            .and_then(|c| c.value("core.bare").map(str::to_owned));
+        let configured = Config::read_all(Some(self))
+            .ok()
+            .and_then(|config| config.value("core.bare").map(str::to_owned));
         configured
-            .map(|v| crate::config::is_true(&v))
+            .map(|value| crate::config::is_true(&value))
             .unwrap_or(self.worktree.is_none())
     }
 
@@ -333,8 +340,22 @@ impl Repository {
         Ok(dirs)
     }
 
+    pub(crate) fn fsync_policy(&self) -> Result<&crate::fsync::Policy> {
+        self.fsync_policy
+            .get_or_init(|| {
+                crate::fsync::Policy::load_validated(Some(self)).map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map_err(|error| Error::fatal(error.clone()))
+    }
+
     pub fn write_object(&self, object: &GitObject) -> Result<ObjectId> {
-        write_loose(&self.objects_dir(), object, self.hash)
+        crate::object::write_loose_with_policy(
+            &self.objects_dir(),
+            object,
+            self.hash,
+            self.fsync_policy()?,
+        )
     }
 }
 
