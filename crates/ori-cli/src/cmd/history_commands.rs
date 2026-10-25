@@ -329,6 +329,12 @@ fn parse_walk_options(args: &[OsString], log_mode: bool) -> Result<WalkOptions> 
             options.max_parents = Some(value.parse().map_err(|_| usage("invalid --max-parents"))?);
         } else if !end && let Some(value) = arg.strip_prefix("--max-count=") {
             options.max_count = Some(value.parse().map_err(|_| usage("invalid --max-count"))?);
+        } else if !end
+            && arg.len() == 2
+            && arg.starts_with('-')
+            && arg.as_bytes()[1].is_ascii_digit()
+        {
+            options.max_count = Some(arg[1..].parse().map_err(|_| usage("invalid -n value"))?);
         } else if !end && let Some(value) = arg.strip_prefix("-n") {
             options.max_count = Some(value.parse().map_err(|_| usage("invalid -n value"))?);
         } else if !end && let Some(value) = arg.strip_prefix("--skip=") {
@@ -354,13 +360,38 @@ fn parse_walk_options(args: &[OsString], log_mode: bool) -> Result<WalkOptions> 
         } else if !end && let Some(value) = arg.strip_prefix("--pretty=") {
             options.pretty = Some(value.to_owned());
         } else if !end && let Some(value) = arg.strip_prefix("--format=") {
-            options.pretty = Some(format!("format:{value}"));
+            options.pretty = Some(
+                if matches!(
+                    value,
+                    "oneline"
+                        | "short"
+                        | "medium"
+                        | "full"
+                        | "fuller"
+                        | "reference"
+                        | "email"
+                        | "raw"
+                        | "format:"
+                        | "tformat:"
+                ) {
+                    value.to_owned()
+                } else {
+                    format!("format:{value}")
+                },
+            );
         } else if !end
             && (arg == "--cherry-mark"
                 || arg == "--cherry-pick"
                 || arg == "--no-walk"
                 || arg == "--no-patch"
+                || arg == "-s"
                 || arg == "--stat"
+                || arg == "--name-status"
+                || arg == "--name-only"
+                || arg == "--raw"
+                || arg == "--numstat"
+                || arg == "--shortstat"
+                || arg == "--summary"
                 || arg == "-p"
                 || arg == "--patch"
                 || arg == "--graph"
@@ -959,6 +990,7 @@ pub fn log(args: &[OsString], show: bool) -> Result<()> {
         BTreeMap::new()
     };
     let now = now_timestamp();
+    let diff_options = crate::cmd::diff::log_render_options(args, show)?;
     let mut output = Vec::new();
     for (oid, commit) in &values {
         let marker = sides.as_ref().map_or("", |(left, right)| {
@@ -987,6 +1019,22 @@ pub fn log(args: &[OsString], show: bool) -> Result<()> {
         )?;
         if !output.ends_with(b"\n") {
             output.push(b'\n');
+        }
+        if let Some(diff_options) = &diff_options {
+            if diff_options.patch && !output.ends_with(b"\n\n") {
+                output.push(b'\n');
+            }
+            let paths = options
+                .paths
+                .iter()
+                .map(|path| path.as_bytes().to_vec())
+                .collect::<Vec<_>>();
+            output.extend_from_slice(&crate::cmd::diff::render_commit_diff(
+                &repo,
+                commit,
+                diff_options,
+                &paths,
+            )?);
         }
     }
     io::stdout().write_all(&output)?;

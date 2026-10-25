@@ -19,6 +19,7 @@ pub mod pathspec;
 pub mod refs;
 pub mod repo;
 pub mod revision;
+pub mod tree_diff;
 pub mod wildmatch;
 pub mod worktree;
 
