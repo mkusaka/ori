@@ -43,6 +43,13 @@ pub(super) const OPTIONS: &[Opt] = &[
         false,
         "show untracked files",
     ),
+    Opt::optional(
+        None,
+        "ignore-submodules",
+        "when",
+        false,
+        "ignore changes in submodules",
+    ),
     Opt::boolean(None, "no-column", false, "disable column output"),
     Opt::optional(
         None,
@@ -86,7 +93,6 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     if parsed.is_set("help") {
         return Err(Error::UsageHelp(format!("{USAGE}\n")));
     }
-    let paths = parsed.arguments;
     for option in &parsed.options {
         match option.name.as_str() {
             "short" => short = !option.negated,
@@ -150,6 +156,35 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         )));
     }
     let mut snapshot = repo.status_snapshot(untracked, ignored)?;
+    let ignore_submodules = parsed
+        .value("ignore-submodules")
+        .map(|value| value.to_string_lossy().into_owned())
+        .or_else(|| parsed.is_set("ignore-submodules").then(|| "all".to_owned()))
+        .or_else(|| config.value("diff.ignoreSubmodules").map(str::to_owned))
+        .unwrap_or_else(|| "none".to_owned());
+    if !matches!(
+        ignore_submodules.as_str(),
+        "none" | "all" | "dirty" | "untracked"
+    ) {
+        return Err(usage(format!(
+            "'{}' is not a valid ignore-submodules value",
+            ignore_submodules
+        )));
+    }
+    if ignore_submodules != "none" {
+        snapshot.items.retain(|item| {
+            if item.head_mode & 0o170000 != 0o160000 && item.index_mode & 0o170000 != 0o160000 {
+                return true;
+            }
+            match ignore_submodules.as_str() {
+                "all" => false,
+                "dirty" => item.index_status != ' ' || item.worktree_status == 'M',
+                "untracked" => item.worktree_status != '?',
+                _ => true,
+            }
+        });
+    }
+    let paths = parsed.arguments;
     if !paths.is_empty() {
         let cwd = std::env::current_dir()?;
         let worktree = repo

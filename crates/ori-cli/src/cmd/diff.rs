@@ -90,6 +90,7 @@ pub(super) const OPTIONS: &[Opt] = &[
     spec(None, "stdin", ValueKind::Flag),
     spec(None, "dirstat", ValueKind::Optional),
     spec(None, "ignore-matching-lines", ValueKind::Required),
+    spec(None, "ignore-submodules", ValueKind::Optional),
 ];
 
 const fn spec(short: Option<char>, long: &'static str, value: ValueKind) -> Opt {
@@ -160,6 +161,8 @@ pub struct RenderOptions {
     raw_worktree_zero: bool,
     check: bool,
     submodule: bool,
+    submodule_format: Option<String>,
+    ignore_submodules: Option<String>,
     pickaxe: Option<(bool, Vec<u8>)>,
 }
 
@@ -200,6 +203,8 @@ impl Default for RenderOptions {
             raw_worktree_zero: false,
             check: false,
             submodule: false,
+            submodule_format: None,
+            ignore_submodules: None,
             pickaxe: None,
         }
     }
@@ -301,6 +306,7 @@ fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
                         .push(value.unwrap_or("").as_bytes().to_vec()),
                     "combined" | "cc" | "separate" => {}
                     "patch" => {
+                        out.render.format = Format::Patch;
                         out.render.patch = true;
                         out.render.explicit_format = true;
                     }
@@ -385,7 +391,13 @@ fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
                         out.render.explicit_format = true;
                     }
                     "check" => out.render.check = true,
-                    "submodule" => out.render.submodule = true,
+                    "submodule" => {
+                        out.render.submodule = true;
+                        out.render.submodule_format = Some(value.unwrap_or("log").to_owned());
+                    }
+                    "ignore-submodules" => {
+                        out.render.ignore_submodules = Some(value.unwrap_or("all").to_owned())
+                    }
                     "no-prefix" => out.render.no_prefix = true,
                     "relative" => {}
                     "root" => out.root = true,
@@ -469,6 +481,9 @@ fn usage(message: impl Into<String>) -> Error {
 
 fn apply_diff_config(repo: &Repository, render: &mut RenderOptions) -> Result<()> {
     let config = ori_core::config::Config::read_all(Some(repo))?;
+    if render.ignore_submodules.is_none() {
+        render.ignore_submodules = config.value("diff.ignoreSubmodules").map(str::to_owned);
+    }
     if let Some(value) = config.value("diff.interHunkContext") {
         render.inter_hunk_context = value.parse::<usize>().map_err(|_| {
             Error::fatal(format!(
@@ -526,6 +541,18 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
     }
     let repo = Repository::discover()?;
     apply_diff_config(&repo, &mut parsed.render)?;
+    if matches!(command, Command::Diff) && parsed.render.submodule_format.is_none() {
+        parsed.render.submodule_format = ori_core::config::Config::read_all(Some(&repo))?
+            .value("diff.submodule")
+            .map(str::to_owned);
+    }
+    if let Some(format) = parsed.render.submodule_format.as_deref()
+        && !matches!(format, "short" | "log" | "diff")
+    {
+        return Err(Error::fatal(format!(
+            "bad config value for 'diff.submodule': {format}"
+        )));
+    }
     let comparison = match command {
         Command::Files => compare_files(&repo, &parsed),
         Command::Index => compare_index(&repo, &parsed),
@@ -560,6 +587,26 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
         Vec::new()
     };
     changes.retain(|change| effective_change(change, &render));
+    if let Some(ignore) = render.ignore_submodules.as_deref() {
+        if !matches!(ignore, "all" | "dirty" | "untracked" | "none") {
+            return Err(usage(format!(
+                "'{}' is not a valid ignore-submodules value",
+                ignore
+            )));
+        }
+        if ignore == "all" {
+            changes.retain(|change| {
+                !change
+                    .old
+                    .as_ref()
+                    .is_some_and(|entry| entry.mode & 0o170000 == 0o160000)
+                    && !change
+                        .new
+                        .as_ref()
+                        .is_some_and(|entry| entry.mode & 0o170000 == 0o160000)
+            });
+        }
+    }
     changes = apply_pickaxe(changes, &render);
     if render.reverse {
         reverse_changes(&mut changes);
@@ -591,7 +638,15 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
     render.raw_worktree_zero = matches!(command, Command::Files)
         || matches!(command, Command::Index) && !parsed.cached
         || matches!(command, Command::Diff) && parsed.revisions.is_empty() && !parsed.cached;
-    let mut output = render_changes(&repo, &changes, &render)?;
+    let mut output = if render.submodule_format.as_deref() == Some("log") {
+        submodule_worktree_notes(
+            &repo,
+            render.ignore_submodules.as_deref().unwrap_or("untracked"),
+        )?
+    } else {
+        Vec::new()
+    };
+    output.extend(render_changes(&repo, &changes, &render)?);
     if matches!(command, Command::Tree) && parsed.revisions.len() == 1 && !parsed.no_commit_id {
         let oid = ori_core::revision::resolve(&repo, &parsed.revisions[0])?;
         let mut prefixed = format!("{oid}\n").into_bytes();
@@ -876,9 +931,11 @@ fn compare_diff(repo: &Repository, parsed: &Parsed) -> Result<Vec<DiffChange>> {
     if let Some(rev) = parsed.revisions.first() {
         if is_treeish(repo, rev) {
             let tree = tree_diff::tree_snapshot(repo, rev)?;
+            let index = tree_diff::index_snapshot(repo)?;
+            let paths = tree.keys().chain(index.keys()).cloned().collect::<Vec<_>>();
             return Ok(tree_diff::compare(
                 &tree,
-                &tree_diff::worktree_snapshot(repo, tree.keys().cloned())?,
+                &tree_diff::worktree_snapshot(repo, paths)?,
             ));
         }
         let index = tree_diff::index_snapshot(repo)?;
@@ -1121,7 +1178,7 @@ fn no_index(parsed: &Parsed) -> Result<()> {
     changes = filter_changes(changes, parsed.render.diff_filter.as_deref());
     let mut render = parsed.render.clone();
     render.exit_code = true;
-    let output = render_changes_with_hash(HashKind::Sha1, &changes, &render)?;
+    let output = render_changes_with_hash(HashKind::Sha1, &changes, &render, None)?;
     if !render.quiet {
         io::stdout().write_all(&output)?;
     }
@@ -1543,24 +1600,62 @@ fn whitespace_error(line: &[u8], rules: &WhitespaceRules) -> Option<&'static str
     None
 }
 
+fn submodule_worktree_notes(repo: &Repository, ignore: &str) -> Result<Vec<u8>> {
+    if ignore == "all" || ignore == "dirty" {
+        return Ok(Vec::new());
+    }
+    let root = repo
+        .worktree
+        .as_deref()
+        .ok_or("this operation must be run in a work tree")?;
+    let mut entries = repo
+        .read_index()?
+        .entries
+        .into_iter()
+        .filter(|entry| entry.stage() == 0 && entry.mode & 0o170000 == 0o160000)
+        .collect::<Vec<_>>();
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    let mut out = Vec::new();
+    for entry in entries {
+        let path = ori_core::worktree::worktree_path(root, &entry.path);
+        let Ok(child) = Repository::open_worktree(&path) else {
+            continue;
+        };
+        let snapshot = child.status_snapshot("all", false)?;
+        let has_untracked = snapshot.items.iter().any(|item| item.untracked);
+        let has_modified = snapshot.items.iter().any(|item| {
+            !item.untracked && (item.index_status != ' ' || item.worktree_status != ' ')
+        });
+        let name = String::from_utf8_lossy(&entry.path);
+        if has_untracked && ignore != "untracked" {
+            writeln!(out, "Submodule {name} contains untracked content")?;
+        }
+        if has_modified && ignore != "dirty" {
+            writeln!(out, "Submodule {name} contains modified content")?;
+        }
+    }
+    Ok(out)
+}
+
 fn render_changes(
     repo: &Repository,
     changes: &[DiffChange],
     options: &RenderOptions,
 ) -> Result<Vec<u8>> {
-    render_changes_with_hash(repo.hash, changes, options)
+    render_changes_with_hash(repo.hash, changes, options, Some(repo))
 }
 fn render_changes_with_hash(
     hash: HashKind,
     changes: &[DiffChange],
     options: &RenderOptions,
+    repo: Option<&Repository>,
 ) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     match options.format {
         Format::Patch => {
             for change in changes {
                 if options.patch {
-                    render_patch(&mut output, hash, change, options)?;
+                    render_patch(&mut output, hash, change, options, repo)?;
                 }
             }
         }
@@ -1570,7 +1665,7 @@ fn render_changes_with_hash(
             }
             if options.patch {
                 for change in changes {
-                    render_patch(&mut output, hash, change, options)?;
+                    render_patch(&mut output, hash, change, options, repo)?;
                 }
             }
         }
@@ -1597,7 +1692,7 @@ fn render_changes_with_hash(
             render_stat(&mut output, changes, options);
             if options.patch {
                 for change in changes {
-                    render_patch(&mut output, hash, change, options)?;
+                    render_patch(&mut output, hash, change, options, repo)?;
                 }
             }
         }
@@ -1610,14 +1705,118 @@ fn render_changes_with_hash(
     Ok(output)
 }
 
+fn render_submodule_log(out: &mut Vec<u8>, repo: &Repository, change: &DiffChange) -> Result<()> {
+    let old = change
+        .old
+        .as_ref()
+        .filter(|entry| entry.mode & 0o170000 == 0o160000);
+    let new = change
+        .new
+        .as_ref()
+        .filter(|entry| entry.mode & 0o170000 == 0o160000);
+    let path = change.path();
+    let name = String::from_utf8_lossy(path);
+    let short = |oid: ObjectId| oid.to_hex().chars().take(7).collect::<String>();
+    if old.is_none() {
+        let target = new.expect("gitlink change has a new entry");
+        writeln!(
+            out,
+            "Submodule {name} 0000000...{} (new submodule)",
+            short(target.oid)
+        )?;
+        return Ok(());
+    }
+    if new.is_none() {
+        writeln!(
+            out,
+            "Submodule {name} {}...0000000 (submodule deleted)",
+            short(old.unwrap().oid)
+        )?;
+        return Ok(());
+    }
+    let from = old.unwrap().oid;
+    let to = new.unwrap().oid;
+    let worktree = repo
+        .worktree
+        .as_deref()
+        .ok_or("this operation must be run in a work tree")?;
+    let child_path = ori_core::worktree::worktree_path(worktree, path);
+    let Ok(child) = Repository::open_worktree(&child_path) else {
+        writeln!(
+            out,
+            "Submodule {name} {}...{} (commits not present)",
+            short(from),
+            short(to)
+        )?;
+        return Ok(());
+    };
+    if child.read_object(&from).is_err() || child.read_object(&to).is_err() {
+        writeln!(
+            out,
+            "Submodule {name} {}...{} (commits not present)",
+            short(from),
+            short(to)
+        )?;
+        return Ok(());
+    }
+    let (forward, backward) = super::submodule::commit_difference(&child, from, to)?;
+    if forward.is_empty() && backward.is_empty() {
+        writeln!(out, "Submodule {name} {}...{}:", short(from), short(to))?;
+    } else if forward.is_empty() {
+        writeln!(
+            out,
+            "Submodule {name} {}..{} (rewind):",
+            short(from),
+            short(to)
+        )?;
+    } else if backward.is_empty() {
+        writeln!(out, "Submodule {name} {}..{}:", short(from), short(to))?;
+    } else {
+        writeln!(out, "Submodule {name} {}...{}:", short(from), short(to))?;
+    }
+    for subject in forward {
+        writeln!(out, "  > {subject}")?;
+    }
+    for subject in backward {
+        writeln!(out, "  < {subject}")?;
+    }
+    Ok(())
+}
+
 fn render_patch(
     out: &mut Vec<u8>,
     hash: HashKind,
     change: &DiffChange,
     opt: &RenderOptions,
+    repo: Option<&Repository>,
 ) -> Result<()> {
-    let old = change.old.as_ref();
-    let new = change.new.as_ref();
+    let mut old = change.old.as_ref();
+    let mut new = change.new.as_ref();
+    let mut append_submodule_log = false;
+    if opt.submodule_format.as_deref() == Some("log") {
+        let old_gitlink = old.is_some_and(|entry| entry.mode & 0o170000 == 0o160000);
+        let new_gitlink = new.is_some_and(|entry| entry.mode & 0o170000 == 0o160000);
+        if old_gitlink || new_gitlink {
+            if old.is_none_or(|entry| entry.mode & 0o170000 == 0o160000)
+                && new.is_none_or(|entry| entry.mode & 0o170000 == 0o160000)
+            {
+                if let Some(repo) = repo {
+                    render_submodule_log(out, repo, change)?;
+                }
+                return Ok(());
+            }
+            if old_gitlink {
+                if let Some(repo) = repo {
+                    render_submodule_log(out, repo, change)?;
+                }
+                old = None;
+            }
+            if new_gitlink {
+                new = None;
+                append_submodule_log = true;
+            }
+        }
+    }
     let old_path = old.map_or_else(
         || new.map_or(&[][..], |e| e.path.as_slice()),
         |e| e.path.as_slice(),
@@ -1675,10 +1874,13 @@ fn render_patch(
         } else {
             opt.abbrev.max(4).min(hash.size() * 2)
         };
-        let mode = new
-            .or(old)
-            .map(|e| format!(" {:06o}", e.mode))
-            .unwrap_or_default();
+        let mode = if old.is_some() && new.is_some() {
+            new.or(old)
+                .map(|entry| format!(" {:06o}", entry.mode))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         out.extend_from_slice(
             format!(
                 "index {}..{}{}\n",
@@ -1735,6 +1937,9 @@ fn render_patch(
         out.extend_from_slice(&word_diff_patch(&patch));
     } else {
         out.extend_from_slice(&patch);
+    }
+    if append_submodule_log && let Some(repo) = repo {
+        render_submodule_log(out, repo, change)?;
     }
     Ok(())
 }
