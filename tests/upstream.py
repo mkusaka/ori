@@ -18,6 +18,7 @@ import concurrent.futures
 import os
 import re
 import shutil
+import signal
 import tempfile
 import hashlib
 import subprocess
@@ -88,20 +89,25 @@ def prepare_bin(work: Path, ori: Path) -> tuple[Path, Path, Path]:
 def run_script(script: Path, env: dict[str, str], trash: Path, timeout: int, verbose: bool):
     root = trash / script.stem
     shutil.rmtree(root, ignore_errors=True)
+    proc = subprocess.Popen(
+        ["sh", script.name, f"--root={root}", *(["-v"] if verbose else [])],
+        cwd=script.parent,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
     try:
-        proc = subprocess.run(
-            ["sh", script.name, f"--root={root}", *(["-v"] if verbose else [])],
-            cwd=script.parent,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=timeout,
-        )
-        out = proc.stdout.decode(errors="replace")
-        err = proc.stderr.decode(errors="replace")
-    except subprocess.TimeoutExpired as exc:
-        out = (exc.stdout or b"").decode(errors="replace")
-        err = (exc.stderr or b"").decode(errors="replace") + f"\nTIMEOUT after {timeout}s\n"
+        raw_out, raw_err = proc.communicate(timeout=timeout)
+        suffix = ""
+    except subprocess.TimeoutExpired:
+        # Kill the whole session so the script's children do not linger.
+        os.killpg(proc.pid, signal.SIGKILL)
+        raw_out, raw_err = proc.communicate()
+        suffix = f"\nTIMEOUT after {timeout}s\n"
+    out = raw_out.decode(errors="replace")
+    err = raw_err.decode(errors="replace") + suffix
     if verbose:
         print(out + err)
     shutil.rmtree(root, ignore_errors=True)
