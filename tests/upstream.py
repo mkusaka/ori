@@ -140,6 +140,12 @@ def main() -> int:
         help="drop a baseline pass that was false (e.g. a test_must_fail passing only "
         "because ori lacked the command); needs --reason, recorded in compat/upstream-losses.tsv",
     )
+    ap.add_argument(
+        "--accept-vacuous",
+        action="store_true",
+        help="with --update-baseline: also drop lost tests that pass with the null candidate "
+        "(they never exercised ori); needs --reason, recorded like --accept-loss",
+    )
     ap.add_argument("--reason", default="")
     ap.add_argument("--verbose", action="store_true", help="run with -v and print each script's output")
     ap.add_argument("patterns", nargs="*", default=["t[0-9]*.sh"])
@@ -179,6 +185,8 @@ def main() -> int:
         sys.exit("--accept-loss requires --reason")
     for script, tests in accepted.items():
         baseline[script] = baseline.get(script, set()) - tests
+    floor = read_baseline(args.floor) if args.floor.exists() else {}
+
     def lost() -> dict[str, set[int]]:
         return {
             name: want - results[name][0]
@@ -195,10 +203,18 @@ def main() -> int:
             )
             results[name] = (results[name][0] | passed_again, results[name][1])
     regressions = lost()
+    if args.accept_vacuous:
+        if not args.reason:
+            sys.exit("--accept-vacuous requires --reason")
+        for name, tests in list(regressions.items()):
+            vacuous = tests & floor.get(name, set())
+            if vacuous:
+                accepted.setdefault(name, set()).update(vacuous)
+                baseline[name] -= vacuous
+        regressions = lost()
     passed = sum(len(p) for p, _ in results.values())
     total = sum(t for _, t in results.values())
     before = sum(len(baseline.get(n, set())) for n in results)
-    floor = read_baseline(args.floor) if args.floor.exists() else {}
     attributable = sum(len(p - floor.get(n, set())) for n, (p, _) in results.items())
     print(
         f"{len(scripts)} scripts: {passed}/{total} tests pass (baseline {before}); "
