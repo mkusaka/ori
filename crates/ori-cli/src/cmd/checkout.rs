@@ -1159,9 +1159,52 @@ fn worktree_path_obstructed(
         }
     }
     let path = os_bytes(relative.as_os_str());
-    fs::symlink_metadata(root.join(relative)).is_ok()
-        && !old.contains_key(path)
-        && !index.contains_key(path)
+    let absolute = root.join(relative);
+    let Ok(metadata) = fs::symlink_metadata(&absolute) else {
+        return false;
+    };
+    if old.contains_key(path) || index.contains_key(path) {
+        return false;
+    }
+    !metadata.is_dir() || !directory_contains_only_tracked_entries(&absolute, path, old, index)
+}
+
+fn directory_contains_only_tracked_entries(
+    directory: &Path,
+    prefix: &[u8],
+    old: &BTreeMap<Vec<u8>, IndexEntry>,
+    index: &BTreeMap<Vec<u8>, IndexEntry>,
+) -> bool {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let mut path = prefix.to_vec();
+        if !path.is_empty() {
+            path.push(b'/');
+        }
+        path.extend_from_slice(os_bytes(&entry.file_name()));
+        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+            return false;
+        };
+        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            let is_gitlink = old
+                .get(&path)
+                .or_else(|| index.get(&path))
+                .is_some_and(|entry| entry.mode & 0o170000 == 0o160000);
+            if is_gitlink
+                || !directory_contains_only_tracked_entries(&entry.path(), &path, old, index)
+            {
+                return false;
+            }
+        } else if !old.contains_key(&path) && !index.contains_key(&path) {
+            return false;
+        }
+    }
+    true
 }
 
 fn refresh_stats(root: &Path, index: &mut Index) {

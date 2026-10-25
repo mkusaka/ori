@@ -8,6 +8,64 @@ fn initialize(t: &Twin) {
         .fixture("repo", &["config", "user.email", "author@example.com"]);
 }
 
+#[test]
+fn merge_does_not_reapply_an_unchanged_nested_gitlink_after_symlink_checkout() {
+    let t = Twin::new();
+    initialize(&t);
+    t.write("repo/outer-base", b"outer repository\n")
+        .fixture("repo", &["add", "outer-base"])
+        .fixture("repo", &["commit", "-q", "-m", "outer base"])
+        .fixture("repo", &["init", "-q", "-b", "main", "sym"])
+        .symlink(".", "repo/sym/foo")
+        .mkdir("repo/sym/bar")
+        .write("repo/sym/bar/file", b"tracked through symlink ancestor\n")
+        .fixture("repo/sym", &["add", "foo", "bar/file"])
+        .fixture("repo/sym", &["commit", "-q", "-m", "initial"])
+        .fixture("repo/sym", &["switch", "-c", "branch1"])
+        .fixture(
+            "repo/sym",
+            &["commit", "--allow-empty", "-q", "-m", "empty"],
+        )
+        .fixture("repo/sym", &["switch", "main"])
+        .fixture("repo/sym", &["rm", "foo"])
+        .mkdir("repo/sym/foo")
+        .write("repo/sym/foo/bar", b"replacement file\n")
+        .fixture("repo/sym", &["add", "foo/bar"])
+        .fixture(
+            "repo/sym",
+            &["commit", "-q", "-m", "replace symlink with directory"],
+        );
+
+    let checkout = t.both("repo/sym", &["checkout", "branch1"]);
+    assert_eq!(checkout.code, Some(0));
+    let reference = t.reference("repo/sym", &["cherry-pick", "main"]);
+    let candidate = t.candidate("repo/sym", &["cherry-pick", "main"]);
+    assert_eq!(candidate.code, reference.code, "{candidate:?}");
+    assert_eq!(candidate.code, Some(0));
+    t.both("repo/sym", &["ls-files", "-s"]);
+    assert_eq!(t.both("repo/sym", &["status", "--short"]).stdout, "");
+
+    t.fixture("repo", &["switch", "-c", "topic"])
+        .fixture("repo", &["rm", "-rf", "."])
+        .write("repo/sub1", b"just a file\n")
+        .write("repo/sub2/file1", b"content1\n")
+        .write("repo/sub2/file2", b"content2\n")
+        .write("repo/sub2/file3", b"content3\n")
+        .write("repo/simple/bar", b"base\n")
+        .fixture("repo", &["add", "-A"])
+        .fixture("repo", &["commit", "-q", "-m", "base"])
+        .fixture("repo", &["switch", "-c", "other"])
+        .write("repo/simple/bar", b"base\nmore\n")
+        .fixture("repo", &["commit", "-a", "-q", "-m", "changesimplefile"])
+        .fixture("repo", &["switch", "topic"])
+        .fixture("repo", &["rm", "sub1"])
+        .fixture("repo", &["mv", "sub2", "sub1"])
+        .fixture("repo", &["commit", "-q", "-m", "changefiletodir"]);
+    assert_eq!(t.both("repo", &["status", "--short"]).stdout, "");
+    t.both("repo", &["merge", "--quiet", "other"]);
+    assert_eq!(t.both("repo", &["status", "--short"]).stdout, "");
+}
+
 fn rename_fixture(id: usize, first: &str, last: &str) -> Vec<u8> {
     let mut text = format!("{id}: {first}\n");
     for line in 1..=20 {
