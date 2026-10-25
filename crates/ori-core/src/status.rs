@@ -5,11 +5,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::config::{Config, is_true};
-use crate::ignore::{IgnoreFileProvider, IgnoreOptions, check_ignore};
+use crate::ignore::IgnoreOptions;
 use crate::index::IndexEntry;
 use crate::repo::Repository;
+use crate::walk::{DirectoryMode, EntryKind, WalkOptions, WorktreeIgnoreFiles, walk_worktree};
 use crate::worktree::{entry_matches_worktree, os_bytes, worktree_path};
 use crate::{ObjectId, Result};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IgnoredMode {
+    #[default]
+    None,
+    Matching,
+    Traditional,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusItem {
@@ -38,6 +47,48 @@ impl Repository {
     /// Calculate HEAD/index/worktree changes, plus untracked and optionally
     /// ignored paths. `untracked` accepts `no`, `normal`, or `all`.
     pub fn status_snapshot(&self, untracked: &str, show_ignored: bool) -> Result<StatusSnapshot> {
+        self.status_snapshot_with_mode(
+            untracked,
+            if show_ignored {
+                IgnoredMode::Traditional
+            } else {
+                IgnoredMode::None
+            },
+            |_, _| {},
+        )
+    }
+
+    /// Calculate status while forwarding unreadable-directory warnings to the
+    /// presentation layer.
+    pub fn status_snapshot_with_warning<W>(
+        &self,
+        untracked: &str,
+        show_ignored: bool,
+        on_unreadable: W,
+    ) -> Result<StatusSnapshot>
+    where
+        W: FnMut(&[u8], &std::io::Error),
+    {
+        self.status_snapshot_with_mode(
+            untracked,
+            if show_ignored {
+                IgnoredMode::Traditional
+            } else {
+                IgnoredMode::None
+            },
+            on_unreadable,
+        )
+    }
+
+    pub fn status_snapshot_with_mode<W>(
+        &self,
+        untracked: &str,
+        ignored_mode: IgnoredMode,
+        on_unreadable: W,
+    ) -> Result<StatusSnapshot>
+    where
+        W: FnMut(&[u8], &std::io::Error),
+    {
         let root = self
             .worktree
             .as_deref()
@@ -190,7 +241,7 @@ impl Repository {
             );
         }
 
-        if untracked != "no" || show_ignored {
+        if untracked != "no" || ignored_mode != IgnoredMode::None {
             let config = Config::read_all(Some(self))?;
             let excludes = config.value("core.excludesfile").map(expand_home);
             let ignore = IgnoreOptions {
@@ -198,39 +249,75 @@ impl Repository {
                 core_excludes_file: excludes.as_ref().map(|p| os_bytes(p.as_os_str()).to_vec()),
                 command_line_patterns: Vec::new(),
             };
-            let provider = StatusFileProvider {
-                root: root.to_path_buf(),
-            };
-            let mut files = Vec::new();
-            scan(root, root, &mut Vec::new(), &mut files)?;
-            let mut directories = BTreeSet::new();
-            for (path, is_dir) in files {
-                if is_dir {
-                    continue;
-                }
-                if tracked.contains(&path) {
-                    continue;
-                }
-                let ignored = check_ignore(&provider, &path, false, &ignore).is_some();
-                if ignored && !show_ignored {
-                    continue;
-                }
-                if !ignored && untracked == "no" {
-                    continue;
-                }
-                if untracked == "normal"
-                    && !ignored
-                    && let Some(parent) = parent_path(&path)
+            let provider = WorktreeIgnoreFiles::new(root);
+            let config = Config::read_all(Some(self))?;
+            let walked = walk_worktree(
+                root,
+                &index.entries,
+                Some(&provider),
+                Some(&ignore),
+                WalkOptions {
+                    ignore_case: config
+                        .value("core.ignorecase")
+                        .map(is_true)
+                        .unwrap_or(false),
+                    prune_ignored_directories: true,
+                    directory_mode: match (untracked == "normal", ignored_mode) {
+                        (true, IgnoredMode::Traditional) => {
+                            DirectoryMode::UntrackedAndIgnoredTraditional
+                        }
+                        (true, IgnoredMode::Matching) => DirectoryMode::UntrackedAndIgnored,
+                        (true, IgnoredMode::None) => DirectoryMode::Untracked,
+                        (false, IgnoredMode::Traditional) => DirectoryMode::Ignored,
+                        (false, IgnoredMode::Matching) => DirectoryMode::Ignored,
+                        (false, IgnoredMode::None) => DirectoryMode::None,
+                    },
+                    skip_git_entries: true,
+                    current_git_dir: Some(&self.git_dir),
+                    include_empty_directories: false,
+                    measure_ignored_directory_contents: false,
+                },
+                on_unreadable,
+            )?;
+            for entry in walked {
+                if entry.tracked
+                    || tracked.contains(&entry.path)
+                    || (entry.kind == EntryKind::Directory
+                        && entry.ignored
+                        && entry.contains_tracked)
                 {
-                    directories.insert(parent);
+                    continue;
+                }
+                let is_directory = matches!(entry.kind, EntryKind::Directory | EntryKind::Gitlink);
+                let is_collapsed_untracked = untracked == "normal" && entry.untracked;
+                let is_collapsed_ignored = ignored_mode == IgnoredMode::Traditional
+                    && untracked == "normal"
+                    && entry.kind == EntryKind::Directory
+                    && !entry.ignored
+                    && !entry.contains_tracked
+                    && !entry.contains_untracked
+                    && entry.contains_ignored;
+                let ignored_entry = entry.ignored || is_collapsed_ignored;
+                if entry.kind == EntryKind::Directory && !ignored_entry && !is_collapsed_untracked {
+                    continue;
+                }
+                if ignored_entry && ignored_mode == IgnoredMode::None {
+                    continue;
+                }
+                if !ignored_entry && untracked == "no" {
+                    continue;
+                }
+                let mut path = entry.path;
+                if is_directory {
+                    path.push(b'/');
                 }
                 items.entry(path.clone()).or_insert(StatusItem {
                     path,
                     original_path: None,
-                    index_status: if ignored { '!' } else { '?' },
-                    worktree_status: if ignored { '!' } else { '?' },
-                    ignored,
-                    untracked: !ignored,
+                    index_status: if ignored_entry { '!' } else { '?' },
+                    worktree_status: if ignored_entry { '!' } else { '?' },
+                    ignored: ignored_entry,
+                    untracked: !ignored_entry,
                     head_mode: 0,
                     index_mode: 0,
                     worktree_mode: 0,
@@ -238,43 +325,6 @@ impl Repository {
                     index_oid: None,
                     stages: [None, None, None],
                 });
-            }
-            if untracked == "normal" {
-                let all_untracked: BTreeSet<Vec<u8>> = items
-                    .iter()
-                    .filter(|(_, item)| item.untracked)
-                    .map(|(path, _)| path.clone())
-                    .collect();
-                let mut collapsed = Vec::new();
-                for dir in directories {
-                    if all_untracked
-                        .iter()
-                        .any(|path| path.starts_with(&[dir.as_slice(), b"/"].concat()))
-                    {
-                        collapsed.push(dir);
-                    }
-                }
-                collapsed.sort_by_key(Vec::len);
-                collapsed.dedup();
-                for dir in collapsed {
-                    items.retain(|path, item| {
-                        !(item.untracked && path.starts_with(&[dir.as_slice(), b"/"].concat()))
-                    });
-                    items.entry(dir.clone()).or_insert(StatusItem {
-                        path: [dir.as_slice(), b"/"].concat(),
-                        original_path: None,
-                        index_status: '?',
-                        worktree_status: '?',
-                        ignored: false,
-                        untracked: true,
-                        head_mode: 0,
-                        index_mode: 0,
-                        worktree_mode: 0,
-                        head_oid: None,
-                        index_oid: None,
-                        stages: [None, None, None],
-                    });
-                }
             }
         }
         Ok(StatusSnapshot {
@@ -285,52 +335,6 @@ impl Repository {
     }
 }
 
-struct StatusFileProvider {
-    root: PathBuf,
-}
-impl IgnoreFileProvider for StatusFileProvider {
-    fn read_ignore_file(&self, path: &[u8]) -> Option<Vec<u8>> {
-        fs::read(worktree_path(&self.root, path)).ok()
-    }
-}
-
-fn scan(
-    root: &Path,
-    dir: &Path,
-    prefix: &mut Vec<u8>,
-    output: &mut Vec<(Vec<u8>, bool)>,
-) -> Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == ".git" || name == ".hg" {
-            continue;
-        }
-        let bytes = os_bytes(name.as_os_str());
-        let old_len = prefix.len();
-        if !prefix.is_empty() {
-            prefix.push(b'/');
-        }
-        prefix.extend_from_slice(bytes);
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.is_dir() {
-            output.push((prefix.clone(), true));
-            scan(root, &path, prefix, output)?;
-        } else {
-            output.push((prefix.clone(), false));
-        }
-        prefix.truncate(old_len);
-    }
-    let _ = root;
-    Ok(())
-}
-
-fn parent_path(path: &[u8]) -> Option<Vec<u8>> {
-    path.iter()
-        .rposition(|byte| *byte == b'/')
-        .map(|at| path[..at].to_vec())
-}
 fn file_type(mode: u32) -> u32 {
     mode & 0o170000
 }
