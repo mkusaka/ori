@@ -1,12 +1,11 @@
 use std::env;
-use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::io::{self, Read, Write};
+use std::ffi::OsString;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use ori_core::config::Config;
 use ori_core::hash::HashKind;
-use ori_core::object::{GitObject, ObjectKind};
+use ori_core::object::ObjectKind;
 use ori_core::repo::{InitOptions, Repository, init_at};
 use ori_core::{Error, Result};
 
@@ -333,65 +332,6 @@ fn usage(message: impl Into<String>) -> Error {
 
 pub fn hash_object(args: &[OsString]) -> Result<()> {
     super::object_commands::hash_object(args)
-}
-
-#[allow(dead_code)]
-fn legacy_hash_object(args: &[OsString]) -> Result<()> {
-    let mut write = false;
-    let mut from_stdin = false;
-    let mut file: Option<&OsStr> = None;
-    let mut ending = false;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_os_str();
-        if !ending && (arg == OsStr::new("--") || arg == OsStr::new("--end-of-options")) {
-            ending = true;
-        } else if !ending && (arg == OsStr::new("-w") || arg == OsStr::new("--write")) {
-            write = true;
-        } else if !ending && arg == OsStr::new("--stdin") {
-            from_stdin = true;
-        } else if !ending && arg == OsStr::new("-t") {
-            i += 1;
-            if args.get(i).is_none_or(|v| v != "blob") {
-                return Err(usage("hash-object -t supports blob only in this build"));
-            }
-        } else if !ending && arg.to_string_lossy().starts_with('-') {
-            return Err(usage(format!(
-                "unsupported hash-object option: {}",
-                arg.to_string_lossy()
-            )));
-        } else if file.replace(arg).is_some() {
-            return Err(usage("too many filenames"));
-        }
-        i += 1;
-    }
-    if from_stdin && file.is_some() {
-        return Err(usage("cannot use --stdin with a filename"));
-    }
-    if !from_stdin && file.is_none() {
-        return Err(usage("hash-object needs a path or --stdin"));
-    }
-    let mut bytes = Vec::new();
-    if from_stdin {
-        io::stdin().read_to_end(&mut bytes)?;
-    } else {
-        bytes = fs::read(Path::new(file.ok_or_else(|| usage("missing path"))?))?;
-    }
-    let object = GitObject {
-        kind: ObjectKind::Blob,
-        data: bytes,
-    };
-    let oid = if write {
-        Repository::discover()?.write_object(&object)?
-    } else {
-        object.oid(
-            Repository::discover()
-                .map(|r| r.hash)
-                .unwrap_or(HashKind::Sha1),
-        )
-    };
-    println!("{oid}");
-    Ok(())
 }
 
 pub fn cat_file(args: &[OsString]) -> Result<()> {

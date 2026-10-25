@@ -559,11 +559,11 @@ pub fn commit_tree(args: &[OsString]) -> Result<()> {
             }
             message.extend_from_slice(part);
         }
+        while message.last() == Some(&b'\n') {
+            message.pop();
+        }
+        message.push(b'\n');
     }
-    while message.last() == Some(&b'\n') {
-        message.pop();
-    }
-    message.push(b'\n');
     let commit = Commit {
         tree,
         parents,

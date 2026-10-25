@@ -4,6 +4,7 @@ pub mod check_attr;
 pub mod check_ignore;
 pub mod checkout_index;
 pub mod clean;
+pub mod commit;
 pub mod config;
 pub mod history_commands;
 pub mod ls_files;
@@ -36,6 +37,7 @@ const COMMANDS: &[(&str, Handler)] = &[
     ("check-ignore", check_ignore::run),
     ("checkout-index", checkout_index::run),
     ("clean", clean::run),
+    ("commit", commit::run),
     ("commit-tree", tree_commands::commit_tree),
     ("config", config::run),
     ("describe", revision_names::describe),

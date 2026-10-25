@@ -1,11 +1,14 @@
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
 use ori_core::hash::HashKind;
+use ori_core::object::typed::Tree;
 use ori_core::object::{GitObject, ObjectKind};
 use ori_core::repo::Repository;
+use ori_core::worktree::{WorktreeConversion, os_bytes};
 use ori_core::{Error, Result};
 
 use super::plumbing::resolve_object_name;
@@ -115,7 +118,19 @@ pub fn hash_object(args: &[OsString]) -> Result<()> {
             jobs.push((Some(file), bytes));
         }
     }
-    for (_, data) in jobs {
+    for (path, data) in jobs {
+        let data = if kind == ObjectKind::Blob && !no_filters {
+            match (repo.as_ref(), path.as_ref()) {
+                (Some(repo), Some(path)) => repo.convert_worktree_content(
+                    &relative_worktree_path(repo, path),
+                    &data,
+                    WorktreeConversion::Clean,
+                )?,
+                _ => data,
+            }
+        } else {
+            data
+        };
         let object = GitObject { kind, data };
         if !literally {
             validate_object(&object, hash)?;
@@ -132,6 +147,20 @@ pub fn hash_object(args: &[OsString]) -> Result<()> {
         println!("{oid}");
     }
     Ok(())
+}
+
+fn relative_worktree_path(repo: &Repository, path: &std::ffi::OsStr) -> Vec<u8> {
+    let path = Path::new(path);
+    let Some(root) = repo.worktree.as_deref() else {
+        return os_bytes(path.as_os_str()).to_vec();
+    };
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let relative = absolute.strip_prefix(root).unwrap_or(path);
+    os_bytes(relative.as_os_str()).to_vec()
 }
 
 fn validate_object(object: &GitObject, hash: HashKind) -> Result<()> {
@@ -227,6 +256,12 @@ enum CatMode {
     Batch,
     BatchCheck,
     BatchCommand,
+}
+
+#[derive(Clone, Copy)]
+struct BatchOutputOptions {
+    nul_output: bool,
+    follow_symlinks: bool,
 }
 
 pub fn cat_file(args: &[OsString]) -> Result<()> {
@@ -392,7 +427,10 @@ pub fn cat_file(args: &[OsString]) -> Result<()> {
                 custom_format.as_deref(),
                 &oid.to_hex(),
                 "",
-                false,
+                BatchOutputOptions {
+                    nul_output: false,
+                    follow_symlinks: false,
+                },
             )?
         }
         return Ok(());
@@ -401,14 +439,36 @@ pub fn cat_file(args: &[OsString]) -> Result<()> {
         mode,
         CatMode::Batch | CatMode::BatchCheck | CatMode::BatchCommand
     ) {
-        return run_batch(&repo, mode, custom_format.as_deref(), nul_input, nul_output);
+        return run_batch(
+            &repo,
+            mode,
+            custom_format.as_deref(),
+            nul_input,
+            nul_output,
+            follow_symlinks,
+        );
     }
 
     let name = args_after_options[0]
         .to_str()
         .ok_or_else(|| usage("invalid object name"))?;
     let oid = resolve_object_name(&repo, name)?;
-    let object = repo.read_object(&oid)?;
+    let object = match repo.read_object(&oid) {
+        Ok(object) => object,
+        Err(error)
+            if mode == CatMode::Type
+                && error.to_string().contains("unsupported Git object type")
+                && oid.to_hex().len() == repo.hash.size() * 2 =>
+        {
+            return Err(Error::Exit(
+                128,
+                format!(
+                    "error: header for {oid} too long, exceeds 32 bytes\nfatal: git cat-file: could not get object info"
+                ),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     let mut stdout = io::stdout().lock();
     let object = if let Some(requested) = requested_type.as_deref() {
         resolve_typed_object(&repo, oid, requested)?
@@ -441,15 +501,25 @@ fn run_batch(
     custom: Option<&str>,
     nul_input: bool,
     nul_output: bool,
+    follow_symlinks: bool,
 ) -> Result<()> {
     let mut input = Vec::new();
     io::stdin().read_to_end(&mut input)?;
     let separator = if nul_input { 0 } else { b'\n' };
     let mut stdout = io::stdout().lock();
-    for line in input
-        .split(|byte| *byte == separator)
-        .filter(|line| !line.is_empty())
-    {
+    let output_options = BatchOutputOptions {
+        nul_output,
+        follow_symlinks,
+    };
+    let mut lines = if input.is_empty() {
+        Vec::new()
+    } else {
+        input.split(|byte| *byte == separator).collect::<Vec<_>>()
+    };
+    if input.last() == Some(&separator) {
+        lines.pop();
+    }
+    for line in lines {
         let line = String::from_utf8_lossy(line);
         if mode == CatMode::BatchCommand {
             let (command, rest) = line.split_once(char::is_whitespace).unwrap_or((&line, ""));
@@ -472,7 +542,7 @@ fn run_batch(
                 custom,
                 name,
                 "",
-                nul_output,
+                output_options,
             )?;
         } else {
             let (name, rest) = if custom.is_some_and(|format| format.contains("%(rest)")) {
@@ -480,7 +550,7 @@ fn run_batch(
             } else {
                 (line.as_ref(), "")
             };
-            emit_batch(repo, &mut stdout, mode, custom, name, rest, nul_output)?;
+            emit_batch(repo, &mut stdout, mode, custom, name, rest, output_options)?;
         }
     }
     Ok(())
@@ -495,6 +565,111 @@ fn split_name_rest(line: &str) -> (&str, &str) {
     (&line[..end], &line[rest..])
 }
 
+fn resolve_batch_object_name(
+    repo: &Repository,
+    name: &str,
+    follow_symlinks: bool,
+) -> Result<ori_core::ObjectId> {
+    if follow_symlinks
+        && !name.starts_with(':')
+        && let Some((revision, path)) = name.split_once(':')
+    {
+        let revision = if revision.is_empty() {
+            "HEAD"
+        } else {
+            revision
+        };
+        let root = ori_core::revision::resolve(repo, &format!("{revision}^{{tree}}"))?;
+        return resolve_tree_path_following_symlinks(repo, root, path);
+    }
+    resolve_object_name(repo, name)
+}
+
+fn resolve_tree_path_following_symlinks(
+    repo: &Repository,
+    root: ori_core::ObjectId,
+    path: &str,
+) -> Result<ori_core::ObjectId> {
+    let mut pending = path
+        .as_bytes()
+        .split(|byte| *byte == b'/')
+        .filter(|part| !part.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect::<VecDeque<_>>();
+    let mut directories = Vec::<Vec<u8>>::new();
+    let mut tree = root;
+    let mut traversals = 0;
+    while let Some(component) = pending.pop_front() {
+        if component == b"." {
+            continue;
+        }
+        if component == b".." {
+            if directories.pop().is_none() {
+                return Err(Error::fatal("path escapes repository"));
+            }
+            tree = tree_at_path(repo, root, &directories)?;
+            continue;
+        }
+        let object = repo.read_object(&tree)?;
+        let parsed = Tree::parse(&object.data, repo.hash)?;
+        let entry = parsed
+            .entries
+            .into_iter()
+            .find(|entry| entry.name == component)
+            .ok_or_else(|| Error::fatal(format!("path '{}' does not exist in revision", path)))?;
+        if entry.mode & 0o170000 == 0o120000 {
+            traversals += 1;
+            if traversals > 40 {
+                return Err(Error::fatal("symbolic link loop"));
+            }
+            let link = repo.read_object(&entry.oid)?;
+            if link.data.first() == Some(&b'/') {
+                return Err(Error::fatal("symbolic link points outside repository"));
+            }
+            let mut target = link
+                .data
+                .split(|byte| *byte == b'/')
+                .filter(|part| !part.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect::<VecDeque<_>>();
+            target.append(&mut pending);
+            pending = target;
+            continue;
+        }
+        if pending.is_empty() {
+            return Ok(entry.oid);
+        }
+        if entry.mode & 0o170000 != 0o040000 {
+            return Err(Error::fatal("not a directory"));
+        }
+        directories.push(component);
+        tree = entry.oid;
+    }
+    Err(Error::fatal("path is empty"))
+}
+
+fn tree_at_path(
+    repo: &Repository,
+    root: ori_core::ObjectId,
+    directories: &[Vec<u8>],
+) -> Result<ori_core::ObjectId> {
+    let mut tree = root;
+    for directory in directories {
+        let object = repo.read_object(&tree)?;
+        let parsed = Tree::parse(&object.data, repo.hash)?;
+        let entry = parsed
+            .entries
+            .into_iter()
+            .find(|entry| entry.name == *directory)
+            .ok_or_else(|| Error::fatal("path does not exist in revision"))?;
+        if entry.mode & 0o170000 != 0o040000 {
+            return Err(Error::fatal("not a directory"));
+        }
+        tree = entry.oid;
+    }
+    Ok(tree)
+}
+
 fn emit_batch(
     repo: &Repository,
     output: &mut impl Write,
@@ -502,10 +677,18 @@ fn emit_batch(
     custom: Option<&str>,
     name: &str,
     rest: &str,
-    nul_output: bool,
+    output_options: BatchOutputOptions,
 ) -> Result<()> {
-    let line_end: &[u8] = if nul_output { b"\0" } else { b"\n" };
-    let oid = match resolve_object_name(repo, name) {
+    let line_end: &[u8] = if output_options.nul_output {
+        b"\0"
+    } else {
+        b"\n"
+    };
+    let oid = match if name.is_empty() {
+        Err(Error::fatal("empty object name"))
+    } else {
+        resolve_batch_object_name(repo, name, output_options.follow_symlinks)
+    } {
         Ok(oid) => oid,
         Err(error) => {
             let status = if error.to_string().contains("ambiguous") {
