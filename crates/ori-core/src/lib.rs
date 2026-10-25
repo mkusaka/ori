@@ -21,6 +21,7 @@ pub mod refs;
 pub mod repo;
 pub mod revision;
 pub mod status;
+pub mod transport;
 pub mod tree_diff;
 pub mod wildmatch;
 pub mod worktree;
