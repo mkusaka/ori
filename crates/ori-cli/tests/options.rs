@@ -36,3 +36,32 @@ fn init_supports_negation_and_parse_options_diagnostics() {
     t.both("", &["init", "--unknown-option"]);
     t.both("", &["init", "--s"]);
 }
+
+#[test]
+fn check_ref_format_options_are_parsed_by_the_registry() {
+    let t = Twin::new();
+    t.both("", &["check-ref-format", "--branch", "topic"]);
+    t.both("", &["check-ref-format", "--no-allow-onelevel", "one"]);
+}
+
+#[test]
+fn symbolic_ref_options_are_parsed_by_the_registry() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"]);
+    t.fixture(
+        "repo",
+        &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+    );
+    t.both("repo", &["symbolic-ref", "--short", "refs/heads/alias"]);
+    t.both(
+        "repo",
+        &["symbolic-ref", "--no-recurse", "refs/heads/alias"],
+    );
+}
+
+#[test]
+fn pack_refs_options_are_parsed_by_the_registry() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"]);
+    t.both("repo", &["pack-refs", "--all", "--no-prune"]);
+}

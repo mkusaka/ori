@@ -86,7 +86,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "check-ref-format",
-        handler: Handler::Raw(check_ref_format::run),
+        handler: Handler::Parsed {
+            options: check_ref_format::OPTIONS,
+            usage: check_ref_format::USAGE,
+            flags: ParseFlags::empty(),
+            run: check_ref_format::run,
+        },
     },
     CommandEntry {
         name: "checkout",
@@ -198,7 +203,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "pack-refs",
-        handler: Handler::Raw(pack_refs::run),
+        handler: Handler::Parsed {
+            options: pack_refs::OPTIONS,
+            usage: pack_refs::USAGE,
+            flags: ParseFlags::empty(),
+            run: pack_refs::run,
+        },
     },
     CommandEntry {
         name: "read-tree",
@@ -250,7 +260,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "symbolic-ref",
-        handler: Handler::Raw(symbolic_ref::run),
+        handler: Handler::Parsed {
+            options: symbolic_ref::OPTIONS,
+            usage: symbolic_ref::USAGE,
+            flags: ParseFlags::empty(),
+            run: symbolic_ref::run,
+        },
     },
     CommandEntry {
         name: "tag",
@@ -310,7 +325,16 @@ mod tests {
 
     #[test]
     fn migrated_commands_use_the_declarative_registry() {
-        for name in ["branch", "commit", "for-each-ref", "init", "merge-base"] {
+        for name in [
+            "branch",
+            "check-ref-format",
+            "commit",
+            "for-each-ref",
+            "init",
+            "merge-base",
+            "pack-refs",
+            "symbolic-ref",
+        ] {
             let entry = super::COMMANDS
                 .iter()
                 .find(|entry| entry.name == name)

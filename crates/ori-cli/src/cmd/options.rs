@@ -431,34 +431,41 @@ pub fn parse_declarative(
             continue;
         }
         let bundle = arg.strip_prefix('-').unwrap_or("");
-        let chars = bundle.char_indices();
         if bundle.is_empty() {
             return Err(append_usage(unknown_switch('-'), usage));
         }
-        for (offset, ch) in chars {
+        let mut bundle_args = ParsedArgs::default();
+        let mut bundle_index = i;
+        let mut unknown = None;
+        for (offset, ch) in bundle.char_indices() {
             let Some(spec) = specs.iter().find(|spec| spec.short == Some(ch)) else {
-                if flags.keep_unknown {
-                    // Keep an unknown short token intact; partial bundle effects are discarded.
-                    parsed.options.retain(|_| true);
-                    push_argument(&mut parsed, args[i].clone());
-                    break;
-                }
-                return Err(append_usage(unknown_switch(ch), usage));
+                unknown = Some(ch);
+                break;
             };
             let end = offset + ch.len_utf8();
             let suffix = &bundle[end..];
-            let value = parse_short_value(spec, ch, suffix, args, &mut i, usage)?;
+            let value = parse_short_value(spec, ch, suffix, args, &mut bundle_index, usage)?;
             let option = ParsedOption {
                 name: option_name(spec),
                 value,
                 negated: false,
             };
-            record_option(&mut parsed, option, spec, usage)?;
+            record_option(&mut bundle_args, option, spec, usage)?;
             if !matches!(spec.kind, OptionKind::Boolean | OptionKind::Count) {
                 break;
             }
         }
-        i += 1;
+        if let Some(switch) = unknown {
+            if !flags.keep_unknown {
+                return Err(append_usage(unknown_switch(switch), usage));
+            }
+            push_argument(&mut parsed, args[i].clone());
+            i += 1;
+        } else {
+            parsed.options.extend(bundle_args.options);
+            parsed.ordered.extend(bundle_args.ordered);
+            i = bundle_index + 1;
+        }
     }
     Ok(parsed)
 }
@@ -866,6 +873,18 @@ mod tests {
             parsed.arguments,
             os(&["--other", "--", "--end-of-options", "-q"])
         );
+        let unknown_bundle = parse_declarative(
+            &os(&["-qZ"]),
+            OPTIONS,
+            USAGE,
+            ParseFlags {
+                keep_unknown: true,
+                ..ParseFlags::default()
+            },
+        )
+        .unwrap();
+        assert!(!unknown_bundle.is_set("quiet"));
+        assert_eq!(unknown_bundle.arguments, os(&["-qZ"]));
         let stopped = parse_declarative(
             &os(&["operand", "-q"]),
             OPTIONS,

@@ -40,7 +40,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             }
             Ok(())
         }
-        "optimize" => super::pack_refs::run(&args[1..]),
+        "optimize" => super::pack_refs::run_args(&args[1..]),
         "create" | "update" | "delete" => write_ref(subcommand, &args[1..]),
         "rename" => rename(&args[1..]),
         _ => Err(usage(format!("unknown subcommand `{subcommand}'"))),
