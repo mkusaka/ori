@@ -381,6 +381,21 @@ impl Index {
             return Err(Error::fatal("index entry object name has wrong hash kind"));
         }
         validate_entry(&entry, self.version)?;
+        if self.entries.iter().any(|existing| {
+            entry.stage() == 0
+                && existing.stage() == 0
+                && existing.path != entry.path
+                && (entry
+                    .path
+                    .starts_with(&[existing.path.as_slice(), b"/"].concat())
+                    || existing
+                        .path
+                        .starts_with(&[entry.path.as_slice(), b"/"].concat()))
+        }) {
+            return Err(Error::fatal(
+                "invalid path: file/directory conflict in index",
+            ));
+        }
         let key = (entry.path.as_slice(), entry.stage());
         match self.entries.binary_search_by(|existing| {
             existing

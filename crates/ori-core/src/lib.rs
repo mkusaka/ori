@@ -20,6 +20,7 @@ pub mod refs;
 pub mod repo;
 pub mod revision;
 pub mod wildmatch;
+pub mod worktree;
 
 pub use error::{Error, Result};
 pub use oid::ObjectId;

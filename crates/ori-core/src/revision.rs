@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::Config;
-use crate::index::Index;
 use crate::object::typed::Commit;
 use crate::object::{GitObject, ObjectKind};
 use crate::repo::Repository;
@@ -374,16 +373,8 @@ fn resolve_index_path(repo: &Repository, path: &str, default_stage: u8) -> Resul
         }
         _ => (default_stage, path),
     };
-    let index_path = std::env::var_os("GIT_INDEX_FILE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| repo.git_dir.join("index"));
-    let data = std::fs::read(index_path)
-        .map_err(|_| Error::fatal(format!("path '{path}' does not exist in the index")))?;
-    let index = Index::decode(&data)?;
-    index
-        .entries
-        .iter()
-        .find(|entry| entry.stage() == stage && entry.path == path.as_bytes())
+    repo.read_index()?
+        .find(path.as_bytes(), stage)
         .map(|entry| entry.oid)
         .ok_or_else(|| Error::fatal(format!("path '{path}' does not exist in the index")))
 }

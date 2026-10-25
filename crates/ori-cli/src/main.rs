@@ -288,29 +288,7 @@ fn run_with_depth(mut args: Vec<OsString>, depth: usize) -> Result<()> {
 }
 
 fn is_builtin(name: &str) -> bool {
-    matches!(
-        name,
-        "branch"
-            | "cat-file"
-            | "commit-tree"
-            | "config"
-            | "describe"
-            | "hash-object"
-            | "init"
-            | "ls-tree"
-            | "log"
-            | "merge-base"
-            | "mktag"
-            | "mktree"
-            | "name-rev"
-            | "rev-list"
-            | "rev-parse"
-            | "show"
-            | "show-ref"
-            | "symbolic-ref"
-            | "update-ref"
-            | "version"
-    )
+    name == "version" || cmd::is_builtin(name)
 }
 fn executable_dir() -> PathBuf {
     env::current_exe()
