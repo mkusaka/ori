@@ -207,17 +207,65 @@ pub fn run(args: ParsedArgs) -> Result<()> {
             ori_core::revision::resolve(&repo, &format!("{name}^{{commit}}"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let strategy = args
-        .value("strategy")
-        .map(|v| v.to_string_lossy().into_owned())
-        .or_else(|| (targets.len() > 1).then(|| "octopus".to_owned()));
+    let config = Config::read_all(Some(&repo))?;
+    let configured_key = if targets.len() > 1 {
+        "pull.octopus"
+    } else {
+        "pull.twohead"
+    };
+    let mut strategy_names = args
+        .values("strategy")
+        .into_iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    if strategy_names.is_empty() {
+        strategy_names = config
+            .value(configured_key)
+            .unwrap_or(if targets.len() > 1 { "octopus" } else { "ort" })
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+    } else {
+        strategy_names = strategy_names
+            .into_iter()
+            .flat_map(|value| {
+                value
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+    }
+    let strategy = if targets.len() > 1 {
+        strategy_names
+            .iter()
+            .find(|name| name.as_str() == "octopus")
+            .cloned()
+            .or_else(|| strategy_names.first().cloned())
+    } else {
+        strategy_names
+            .iter()
+            .find(|name| matches!(name.as_str(), "ort" | "recursive" | "ours"))
+            .cloned()
+            .or_else(|| strategy_names.first().cloned())
+    };
     if strategy
         .as_deref()
-        .is_some_and(|s| !matches!(s, "ort" | "recursive" | "ours" | "octopus"))
+        .is_some_and(|name| !matches!(name, "ort" | "recursive" | "ours" | "octopus"))
     {
         return Err(Error::fatal("merge strategy not supported by this build"));
     }
     if targets.len() > 1 && strategy.as_deref() != Some("octopus") {
+        write_state(&repo, "ORIG_HEAD", format!("{ours}\n").as_bytes())?;
+        if matches!(strategy.as_deref(), Some("ort" | "recursive")) {
+            let name = strategy.as_deref().unwrap_or("recursive");
+            return Err(Error::Exit(
+                2,
+                format!(
+                    "error: Not handling anything other than two heads merge.\nMerge with strategy {name} failed."
+                ),
+            ));
+        }
         return Err(Error::fatal(
             "Octopus cannot be used with strategies other than octopus.",
         ));

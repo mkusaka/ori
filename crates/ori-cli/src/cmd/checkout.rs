@@ -379,10 +379,26 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         .collect::<Vec<_>>();
     let repo = Repository::discover()?;
     let root = require_worktree(&repo)?.to_path_buf();
-    let index = repo.read_index()?;
+    let mut index = repo.read_index()?;
     let old_oid = repo.resolve_ref("HEAD").ok();
     let old_entries = repo.read_tree_entries("HEAD").unwrap_or_default();
     if let Some(name) = orphan {
+        let tracked = index
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect::<BTreeSet<_>>();
+        for path in tracked {
+            let absolute = worktree_path(&root, &path);
+            if absolute.is_file()
+                || fs::symlink_metadata(&absolute)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            {
+                let _ = fs::remove_file(absolute);
+            }
+        }
+        index.entries.clear();
+        repo.write_index(&index)?;
         repo.set_symbolic_head(&format!("refs/heads/{name}"))?;
         if !quiet {
             feedback(checkout, &format!("Switched to a new branch '{name}'"));
@@ -415,11 +431,23 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
     let default_start = old_oid
         .map(|oid| oid.to_hex())
         .unwrap_or_else(|| "HEAD".to_owned());
+    let branch_ref = if target_name.starts_with("refs/heads/") {
+        target_name.clone()
+    } else {
+        format!("refs/heads/{target_name}")
+    };
+    let branch_target = repo.resolve_ref(&branch_ref).ok();
     let target = if create.is_some() {
         let startpoint = positionals.first().unwrap_or(&default_start);
         ori_core::revision::resolve(&repo, &format!("{startpoint}^{{commit}}"))?
+    } else if let Some(target) = branch_target {
+        target
     } else {
-        ori_core::revision::resolve(&repo, &format!("{target_name}^{{commit}}"))?
+        let target = ori_core::revision::resolve(&repo, &format!("{target_name}^{{commit}}"))?;
+        if !checkout && !detach {
+            return Err(expected_branch_error(&repo, &target_name)?);
+        }
+        target
     };
     let target_entries = repo.read_tree_entries(&target.to_hex())?;
     let old_map = entry_map(&old_entries);
@@ -504,21 +532,29 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
     if let Some((name, replace)) = &create {
         repo.create_branch_ref(name, target, *replace)?;
     }
-    let branch_ref = if target_name.starts_with("refs/heads/") {
-        target_name.clone()
-    } else {
-        format!("refs/heads/{target_name}")
-    };
-    let detach_target =
-        detach || (create.is_none() && repo.resolve_ref(&branch_ref).ok() != Some(target));
-    if detach_target {
-        repo.set_detached_head(target)?;
-    } else if let Some((name, _)) = &create {
-        repo.set_symbolic_head(&format!("refs/heads/{name}"))?;
-    } else {
-        repo.set_symbolic_head(&format!("refs/heads/{target_name}"))?;
+    let stay_on_current_head =
+        checkout && !detach && create.is_none() && target_name == "HEAD" && old_oid == Some(target);
+    let detach_target = detach || (create.is_none() && branch_target.is_none());
+    let ambiguous_branch_tag = checkout
+        && create.is_none()
+        && branch_target.is_some()
+        && !target_name.starts_with("refs/")
+        && repo
+            .resolve_ref(&format!("refs/tags/{target_name}"))
+            .is_ok();
+    if ambiguous_branch_tag {
+        eprintln!("warning: refname '{target_name}' is ambiguous.");
     }
-    if !quiet {
+    if !stay_on_current_head {
+        if detach_target {
+            repo.set_detached_head(target)?;
+        } else if let Some((name, _)) = &create {
+            repo.set_symbolic_head(&format!("refs/heads/{name}"))?;
+        } else {
+            repo.set_symbolic_head(&branch_ref)?;
+        }
+    }
+    if !quiet && !stay_on_current_head {
         if detach_target {
             let text = commit_title(&repo, target);
             feedback(
@@ -535,6 +571,24 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn expected_branch_error(repo: &Repository, name: &str) -> Result<Error> {
+    let config = Config::read_all(Some(repo))?;
+    let message = format!("a branch is expected, got commit '{name}'");
+    if config
+        .value("advice.suggestDetachingHead")
+        .is_none_or(ori_core::config::is_true)
+    {
+        Ok(Error::Exit(
+            128,
+            format!(
+                "fatal: {message}\nhint: If you want to detach HEAD at the commit, try again with the --detach option."
+            ),
+        ))
+    } else {
+        Ok(Error::fatal(message))
+    }
 }
 
 fn restore_impl(parsed: ParsedArgs) -> Result<()> {
@@ -949,12 +1003,8 @@ fn commit_title(repo: &Repository, oid: ObjectId) -> String {
         })
         .unwrap_or_default()
 }
-fn feedback(checkout: bool, message: &str) {
-    if checkout {
-        println!("{message}");
-    } else {
-        eprintln!("{message}");
-    }
+fn feedback(_checkout: bool, message: &str) {
+    eprintln!("{message}");
 }
 
 fn usage_error(message: &str, usage: &str) -> Error {
