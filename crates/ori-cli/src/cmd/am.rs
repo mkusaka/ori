@@ -86,17 +86,16 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         if mail.patch.is_empty() {
             return Err(Error::fatal("Patch is empty."));
         }
-        if let Err(error) = super::apply::apply_patch(ParsedArgs::default(), &mail.patch) {
+        let apply_args = ParsedArgs {
+            options: vec![option("index", None)],
+            ..ParsedArgs::default()
+        };
+        if let Err(error) = super::apply::apply_patch(apply_args, &mail.patch) {
             if !parsed.is_set("3way") || !super::apply::patch_already_applied(&mail.patch)? {
                 return Err(error);
             }
             continue;
         }
-        let add = ParsedArgs {
-            arguments: vec![OsString::from(".")],
-            ..ParsedArgs::default()
-        };
-        super::add::run(add)?;
         let subject = mail.subject;
         let mut message = subject.clone();
         let body = mail.message.trim_ascii();

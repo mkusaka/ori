@@ -221,6 +221,11 @@ pub fn resolve(repo: &Repository, expression: &str) -> Result<ObjectId> {
     Ok(oid)
 }
 
+/// Resolve a revision to its commit object, peeling annotated tags as needed.
+pub fn resolve_commit(repo: &Repository, expression: &str) -> Result<ObjectId> {
+    peel_to_kind(repo, resolve(repo, expression)?, ObjectKind::Commit)
+}
+
 fn take_digits(input: &str) -> (&str, &str) {
     let end = input.bytes().take_while(u8::is_ascii_digit).count();
     (&input[..end], &input[end..])

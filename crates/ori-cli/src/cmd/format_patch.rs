@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use ori_core::config::{Config, write_lockfile};
+use ori_core::config::{Config, is_true, write_lockfile};
 use ori_core::date::format_date;
 use ori_core::object::typed::Commit;
 use ori_core::repo::Repository;
@@ -28,6 +28,7 @@ pub(super) const OPTIONS: &[Opt] = &[
         false,
         "output directory",
     ),
+    Opt::string(None, "output", "dir", false, "output directory"),
     Opt::number(ignore_number, "number of commits to output"),
     Opt::boolean(Some('n'), "numbered", false, "number the output"),
     Opt::boolean(Some('N'), "no-numbered", false, "do not number the output"),
@@ -73,6 +74,21 @@ pub(super) const OPTIONS: &[Opt] = &[
     ),
     Opt::boolean(None, "no-stat", false, "do not include diffstat"),
     Opt::boolean(None, "stat", false, "include diffstat"),
+    Opt::string(
+        None,
+        "attach",
+        "boundary",
+        true,
+        "create multipart/mixed attachments",
+    ),
+    Opt::boolean(None, "no-attach", false, "disable MIME attachments"),
+    Opt::boolean(
+        Some('q'),
+        "quiet",
+        false,
+        "do not print names of generated files",
+    ),
+    Opt::string(None, "pretty", "format", false, "select the output format"),
 ];
 pub fn run(parsed: ParsedArgs) -> Result<()> {
     if parsed.is_set("help") {
@@ -81,6 +97,24 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     if parsed.is_set("range-diff") {
         return Err(Error::fatal("--range-diff is not supported"));
     }
+    if parsed.is_set("stdout") && parsed.value("output").is_some() {
+        return Err(Error::fatal(
+            "options '--stdout' and '--output' cannot be used together",
+        ));
+    }
+    if parsed.is_set("stdout") && parsed.value("output-directory").is_some() {
+        return Err(Error::fatal(
+            "options '--stdout' and '--output-directory' cannot be used together",
+        ));
+    }
+    if parsed.value("output-directory").is_some() && parsed.value("output").is_some() {
+        return Err(Error::fatal(
+            "options '--output' and '--output-directory' cannot be used together",
+        ));
+    }
+    let output_directory = parsed
+        .value("output-directory")
+        .or_else(|| parsed.value("output"));
     let repo = Repository::discover()?;
     let config = Config::read_all(Some(&repo))?;
     let cover_mode = parsed
@@ -128,6 +162,26 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         .or_else(|| config.value("format.subjectPrefix").map(str::to_owned))
         .unwrap_or_else(|| "PATCH".into());
     let headers = collect_headers(&config, &parsed);
+    let attachment = if parsed.is_set("no-attach") {
+        None
+    } else if parsed.is_set("attach") {
+        Some(
+            parsed
+                .value("attach")
+                .map(|value| value.to_string_lossy().into_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "git".to_owned()),
+        )
+    } else {
+        config
+            .value("format.attach")
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let mboxrd = parsed
+        .value("pretty")
+        .is_some_and(|value| value == std::ffi::OsStr::new("mboxrd"))
+        || config.value("format.mboxrd").is_some_and(is_true);
     let numbered = if parsed.is_set("no-numbered") {
         false
     } else {
@@ -147,6 +201,8 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
             parsed.is_set("no-stat"),
             config.value("format.signature"),
             &headers,
+            mboxrd,
+            attachment.as_deref(),
         )?);
     }
     if parsed.is_set("cover-letter") {
@@ -160,7 +216,7 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
             )?,
         );
     }
-    if parsed.is_set("stdout") || parsed.value("output-directory").is_none() {
+    if parsed.is_set("stdout") || output_directory.is_none() {
         let mut out = io::stdout().lock();
         for (i, m) in messages.iter().enumerate() {
             if i > 0 && !(parsed.is_set("cover-letter") && i == 1) {
@@ -170,7 +226,7 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         }
         return Ok(());
     }
-    let dir = PathBuf::from(parsed.value("output-directory").unwrap());
+    let dir = PathBuf::from(output_directory.unwrap());
     std::fs::create_dir_all(&dir)?;
     for (i, message) in messages.iter().enumerate() {
         let number = if parsed.is_set("cover-letter") {
@@ -193,7 +249,11 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
                 .to_owned()
         };
         let filename = format!("{number:04}-{}.patch", subject_slug(&subject));
-        write_lockfile(&dir.join(filename), message)?;
+        let path = dir.join(&filename);
+        write_lockfile(&path, message)?;
+        if !parsed.is_set("quiet") {
+            println!("{}", path.display());
+        }
     }
     Ok(())
 }
@@ -298,10 +358,13 @@ fn select_commits(
             } else {
                 Some(revision::resolve(repo, a)?)
             },
-            revision::resolve(repo, b)?,
+            revision::resolve_commit(repo, b)?,
         )
     } else {
-        (None, revision::resolve(repo, range.unwrap_or("HEAD"))?)
+        (
+            None,
+            revision::resolve_commit(repo, range.unwrap_or("HEAD"))?,
+        )
     };
     let excluded = exclude
         .map(|o| revision::reachable_commits(repo, &[o], false))
@@ -348,6 +411,8 @@ fn render_patch(
     no_stat: bool,
     signature: Option<&str>,
     headers: &[(String, Vec<String>)],
+    mboxrd: bool,
+    attachment: Option<&str>,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(format!("From {oid} Mon Sep 17 00:00:00 2001\n").as_bytes());
@@ -386,6 +451,9 @@ fn render_patch(
     let mut body = body;
     while body.first() == Some(&b'\n') {
         body.remove(0);
+    }
+    if mboxrd {
+        body = quote_mboxrd(&body);
     }
     if !body.is_empty() {
         out.extend_from_slice(&body);
@@ -473,7 +541,63 @@ fn render_patch(
     out.extend_from_slice(b"-- \n");
     out.extend_from_slice(sig.as_bytes());
     out.extend_from_slice(b"\n\n");
+    if let Some(boundary) = attachment {
+        out = wrap_attachment(&out, boundary);
+    }
     Ok(out)
+}
+fn quote_mboxrd(body: &[u8]) -> Vec<u8> {
+    let mut quoted = Vec::with_capacity(body.len());
+    for line in body.split_inclusive(|byte| *byte == b'\n') {
+        let content = line.strip_suffix(b"\n").unwrap_or(line);
+        if content
+            .iter()
+            .position(|byte| *byte != b'>')
+            .is_some_and(|offset| content[offset..].starts_with(b"From "))
+        {
+            quoted.push(b'>');
+        }
+        quoted.extend_from_slice(line);
+    }
+    quoted
+}
+fn wrap_attachment(message: &[u8], boundary: &str) -> Vec<u8> {
+    let Some(header_end) = message.windows(2).position(|window| window == b"\n\n") else {
+        return message.to_vec();
+    };
+    let headers = &message[..header_end];
+    let body = &message[header_end + 2..];
+    let patch_at = body
+        .windows(11)
+        .position(|window| window == b"diff --git ")
+        .unwrap_or(body.len());
+    let text = &body[..patch_at];
+    let patch = &body[patch_at..];
+    let mut out = Vec::with_capacity(message.len() + boundary.len() * 3 + 180);
+    out.extend_from_slice(headers);
+    out.extend_from_slice(
+        format!("\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\n\n")
+            .as_bytes(),
+    );
+    out.extend_from_slice(b"This is a multipart message in MIME format.\n");
+    out.extend_from_slice(format!("--{boundary}\n").as_bytes());
+    out.extend_from_slice(
+        b"Content-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n\n",
+    );
+    out.extend_from_slice(text);
+    if !text.is_empty() && !text.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    out.extend_from_slice(format!("--{boundary}\n").as_bytes());
+    out.extend_from_slice(
+        b"Content-Type: text/x-patch; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n\n",
+    );
+    out.extend_from_slice(patch);
+    if !patch.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    out.extend_from_slice(format!("--{boundary}--\n").as_bytes());
+    out
 }
 fn diffstat(diff: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut files = BTreeMap::<Vec<u8>, (usize, usize)>::new();
