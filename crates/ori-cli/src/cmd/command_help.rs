@@ -4,6 +4,11 @@ use ori_core::Error;
 /// Usage text is data, not an implementation dependency: ori never invokes Git.
 const HELP: &[(&str, i32, bool, &str)] = &[
     ("add", 0, false, include_str!("help/add.txt")),
+    ("am", 0, false, include_str!("help/am.txt")),
+    ("annotate", 0, false, include_str!("help/annotate.txt")),
+    ("apply", 0, false, include_str!("help/apply.txt")),
+    ("archive", 0, false, include_str!("help/archive.txt")),
+    ("blame", 0, false, include_str!("help/blame.txt")),
     ("branch", 0, false, include_str!("help/branch.txt")),
     ("cat-file", 0, false, include_str!("help/cat-file.txt")),
     ("check-attr", 0, false, include_str!("help/check-attr.txt")),
@@ -58,8 +63,15 @@ const HELP: &[(&str, i32, bool, &str)] = &[
         false,
         include_str!("help/for-each-ref.txt"),
     ),
+    (
+        "format-patch",
+        0,
+        false,
+        include_str!("help/format-patch.txt"),
+    ),
     ("fsck", 0, false, include_str!("help/fsck.txt")),
     ("gc", 0, false, include_str!("help/gc.txt")),
+    ("grep", 0, false, include_str!("help/grep.txt")),
     (
         "hash-object",
         0,
@@ -71,6 +83,8 @@ const HELP: &[(&str, i32, bool, &str)] = &[
     ("log", 0, false, include_str!("help/log.txt")),
     ("ls-files", 0, false, include_str!("help/ls-files.txt")),
     ("ls-tree", 0, false, include_str!("help/ls-tree.txt")),
+    ("mailinfo", 0, false, include_str!("help/mailinfo.txt")),
+    ("mailsplit", 0, false, include_str!("help/mailsplit.txt")),
     (
         "maintenance",
         0,
@@ -88,6 +102,7 @@ const HELP: &[(&str, i32, bool, &str)] = &[
     ),
     ("mv", 0, false, include_str!("help/mv.txt")),
     ("name-rev", 0, false, include_str!("help/name-rev.txt")),
+    ("notes", 0, false, include_str!("help/notes.txt")),
     (
         "pack-objects",
         0,
@@ -111,6 +126,7 @@ const HELP: &[(&str, i32, bool, &str)] = &[
     ("rev-list", 0, false, include_str!("help/rev-list.txt")),
     ("rev-parse", 0, false, include_str!("help/rev-parse.txt")),
     ("rm", 0, false, include_str!("help/rm.txt")),
+    ("shortlog", 0, false, include_str!("help/shortlog.txt")),
     ("show", 0, false, include_str!("help/show.txt")),
     ("show-index", 0, false, include_str!("help/show-index.txt")),
     ("show-ref", 0, false, include_str!("help/show-ref.txt")),
