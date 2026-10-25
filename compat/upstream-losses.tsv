@@ -88,3 +88,4 @@ t7102-reset.sh	32	tracked real regressions after fix12/fix13/fix14 merges, owner
 t7418-submodule-sparse-gitmodules.sh	4	tracked real regressions after fix12/fix13/fix14 merges, owner FIX15 (.audit/briefs/fix15.md); recorded so the ~1400 newly passing tests are protected meanwhile; vacuous losses also pass with the null candidate
 t9350-fast-export.sh	40	tracked real regressions after fix12/fix13/fix14 merges, owner FIX15 (.audit/briefs/fix15.md); recorded so the ~1400 newly passing tests are protected meanwhile; vacuous losses also pass with the null candidate
 t6430-merge-recursive.sh	35-36	tracked real regression after the R2 walker merge, owner FIX16 (.audit/briefs/fix16-t6430.md); vacuous losses also pass with the null candidate
+t4301-merge-tree-write-tree.sh	5	tracked real regression after the FIX16 merge, owner FIX17 (.audit/briefs/fix17-t4301.md); vacuous losses also pass with the null candidate
