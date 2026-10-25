@@ -80,10 +80,6 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
                         garbage_size += allocated_kib(&meta);
                     }
                 }
-            } else if !prefix.is_empty() {
-                let meta = entry.metadata().map_err(|e| e.to_string())?;
-                garbage += 1;
-                garbage_size += allocated_kib(&meta);
             }
         }
     }

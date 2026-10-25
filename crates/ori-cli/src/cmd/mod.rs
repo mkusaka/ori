@@ -59,6 +59,7 @@ pub mod stash;
 pub mod status;
 pub mod symbolic_ref;
 pub mod tag;
+pub mod transport_commands;
 pub mod tree_commands;
 pub mod unpack_objects;
 pub mod update_index;
@@ -177,6 +178,15 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "bundle",
+        handler: Handler::Parsed {
+            options: transport_commands::BUNDLE_OPTIONS,
+            usage: transport_commands::BUNDLE_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::bundle,
+        },
+    },
+    CommandEntry {
         name: "cat-file",
         handler: Handler::Parsed {
             options: object_commands::CAT_FILE_OPTIONS,
@@ -252,6 +262,15 @@ const COMMANDS: &[CommandEntry] = &[
             usage: clean::USAGE,
             flags: ParseFlags::empty(),
             run: clean::run,
+        },
+    },
+    CommandEntry {
+        name: "clone",
+        handler: Handler::Parsed {
+            options: transport_commands::CLONE_OPTIONS,
+            usage: transport_commands::CLONE_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::clone,
         },
     },
     CommandEntry {
@@ -353,6 +372,24 @@ const COMMANDS: &[CommandEntry] = &[
                 ..ParseFlags::empty()
             },
             run: diff::diff_tree,
+        },
+    },
+    CommandEntry {
+        name: "fetch",
+        handler: Handler::Parsed {
+            options: transport_commands::FETCH_OPTIONS,
+            usage: transport_commands::FETCH_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::fetch,
+        },
+    },
+    CommandEntry {
+        name: "fetch-pack",
+        handler: Handler::Parsed {
+            options: transport_commands::FETCH_PACK_OPTIONS,
+            usage: transport_commands::FETCH_PACK_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::fetch_pack,
         },
     },
     CommandEntry {
@@ -459,6 +496,15 @@ const COMMANDS: &[CommandEntry] = &[
             usage: ls_files::USAGE,
             flags: ParseFlags::empty(),
             run: ls_files::run,
+        },
+    },
+    CommandEntry {
+        name: "ls-remote",
+        handler: Handler::Parsed {
+            options: transport_commands::LS_REMOTE_OPTIONS,
+            usage: transport_commands::LS_REMOTE_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::ls_remote,
         },
     },
     CommandEntry {
@@ -630,6 +676,24 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "pull",
+        handler: Handler::Parsed {
+            options: transport_commands::PULL_OPTIONS,
+            usage: transport_commands::PULL_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::pull,
+        },
+    },
+    CommandEntry {
+        name: "push",
+        handler: Handler::Parsed {
+            options: transport_commands::PUSH_OPTIONS,
+            usage: transport_commands::PUSH_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::push,
+        },
+    },
+    CommandEntry {
         name: "read-tree",
         handler: Handler::Parsed {
             options: read_tree::OPTIONS,
@@ -648,6 +712,15 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "receive-pack",
+        handler: Handler::Parsed {
+            options: transport_commands::RECEIVE_PACK_OPTIONS,
+            usage: transport_commands::RECEIVE_PACK_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::receive_pack,
+        },
+    },
+    CommandEntry {
         name: "reflog",
         handler: Handler::Parsed {
             options: reflog::OPTIONS,
@@ -663,6 +736,15 @@ const COMMANDS: &[CommandEntry] = &[
             usage: refs::USAGE,
             flags: ParseFlags::empty(),
             run: refs::run,
+        },
+    },
+    CommandEntry {
+        name: "remote",
+        handler: Handler::Parsed {
+            options: transport_commands::REMOTE_OPTIONS,
+            usage: transport_commands::REMOTE_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::remote,
         },
     },
     CommandEntry {
@@ -733,6 +815,15 @@ const COMMANDS: &[CommandEntry] = &[
             usage: rm::USAGE,
             flags: ParseFlags::empty(),
             run: rm::run,
+        },
+    },
+    CommandEntry {
+        name: "send-pack",
+        handler: Handler::Parsed {
+            options: transport_commands::SEND_PACK_OPTIONS,
+            usage: transport_commands::SEND_PACK_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::send_pack,
         },
     },
     CommandEntry {
@@ -868,6 +959,24 @@ const COMMANDS: &[CommandEntry] = &[
             usage: update_ref::USAGE,
             flags: ParseFlags::empty(),
             run: update_ref::run,
+        },
+    },
+    CommandEntry {
+        name: "upload-archive",
+        handler: Handler::Parsed {
+            options: transport_commands::UPLOAD_ARCHIVE_OPTIONS,
+            usage: transport_commands::UPLOAD_ARCHIVE_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::upload_archive,
+        },
+    },
+    CommandEntry {
+        name: "upload-pack",
+        handler: Handler::Parsed {
+            options: transport_commands::UPLOAD_PACK_OPTIONS,
+            usage: transport_commands::UPLOAD_PACK_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::upload_pack,
         },
     },
     CommandEntry {

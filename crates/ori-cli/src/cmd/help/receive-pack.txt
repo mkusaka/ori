@@ -1,0 +1,4 @@
+usage: git receive-pack <git-dir>
+
+    -q, --[no-]quiet      quiet
+

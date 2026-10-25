@@ -16,10 +16,12 @@ use crate::fsync::{Component as FsyncComponent, Policy as FsyncPolicy};
 use crate::hash::HashKind;
 use crate::object::typed::{Commit, Tag, Tree};
 use crate::object::{GitObject, ObjectKind};
-use crate::packfile::{BaseObject, PackInputObject, PackParser, PackWriteOptions, PackWriter};
+use crate::packfile::{
+    BaseObject, PackIndex, PackInputObject, PackParser, PackWriteOptions, PackWriter,
+};
 use crate::refs::{ExpectedValue, RefChange, RefValue, write_ref_lockfile_with_policy};
 use crate::repo::Repository;
-use crate::{ObjectId, Result};
+use crate::{Error, ObjectId, Result};
 
 pub const MAX_PKT_LINE: usize = 65_520;
 pub const MAX_PKT_PAYLOAD: usize = MAX_PKT_LINE - 4;
@@ -41,7 +43,7 @@ fn packet_length(bytes: &[u8]) -> Result<usize> {
 }
 
 pub fn encode_packet(packet: &Packet) -> Result<Vec<u8>> {
-    match packet {
+    let encoded = match packet {
         Packet::Flush => Ok(b"0000".to_vec()),
         Packet::Delim => Ok(b"0001".to_vec()),
         Packet::ResponseEnd => Ok(b"0002".to_vec()),
@@ -57,6 +59,38 @@ pub fn encode_packet(packet: &Packet) -> Result<Vec<u8>> {
             packet.extend_from_slice(data);
             Ok(packet)
         }
+    };
+    if encoded.is_ok() {
+        trace_packet(">", packet);
+    }
+    encoded
+}
+
+fn trace_packet(direction: &str, packet: &Packet) {
+    let Some(trace) = env::var_os("GIT_TRACE_PACKET") else {
+        return;
+    };
+    let payload = match packet {
+        Packet::Flush => "0000".to_owned(),
+        Packet::Delim => "0001".to_owned(),
+        Packet::ResponseEnd => "0002".to_owned(),
+        Packet::Data(data) => {
+            let data = data.strip_suffix(b"\n").unwrap_or(data);
+            if data
+                .iter()
+                .all(|byte| !byte.is_ascii_control() || *byte == b'\t')
+            {
+                String::from_utf8_lossy(data).into_owned()
+            } else {
+                "[binary packet]".to_owned()
+            }
+        }
+    };
+    let line = format!("packet: {direction} {payload}\n");
+    if trace == std::ffi::OsStr::new("1") || trace == std::ffi::OsStr::new("2") {
+        eprint!("{line}");
+    } else if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(trace) {
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
@@ -109,6 +143,9 @@ fn decode_packet_prefix(bytes: &[u8]) -> Result<(Vec<Packet>, usize)> {
             _ => return Err("pkt-line length exceeds maximum".into()),
         }
     }
+    for packet in &packets {
+        trace_packet("<", packet);
+    }
     Ok((packets, position))
 }
 
@@ -124,18 +161,20 @@ pub fn read_packet_or_eof<R: Read>(reader: &mut R) -> Result<Option<Packet>> {
     }
     reader.read_exact(&mut header[1..])?;
     let length = packet_length(&header)?;
-    match length {
-        0 => Ok(Some(Packet::Flush)),
-        1 => Ok(Some(Packet::Delim)),
-        2 => Ok(Some(Packet::ResponseEnd)),
-        3 => Err("invalid reserved pkt-line marker 0003".into()),
+    let packet = match length {
+        0 => Packet::Flush,
+        1 => Packet::Delim,
+        2 => Packet::ResponseEnd,
+        3 => return Err("invalid reserved pkt-line marker 0003".into()),
         4..=MAX_PKT_LINE => {
             let mut payload = vec![0; length - 4];
             reader.read_exact(&mut payload)?;
-            Ok(Some(Packet::Data(payload)))
+            Packet::Data(payload)
         }
-        _ => Err("pkt-line length exceeds maximum".into()),
-    }
+        _ => return Err("pkt-line length exceeds maximum".into()),
+    };
+    trace_packet("<", &packet);
+    Ok(Some(packet))
 }
 
 pub fn write_packet<W: Write>(writer: &mut W, packet: &Packet) -> Result<()> {
@@ -376,8 +415,12 @@ pub struct Refspec {
 
 impl Refspec {
     pub fn parse(value: &str) -> Result<Self> {
-        if value.is_empty() {
-            return Err("empty refspec".into());
+        if value.is_empty()
+            || value.chars().any(char::is_whitespace)
+            || value.chars().any(char::is_control)
+            || value.matches(':').count() > 1
+        {
+            return Err("invalid refspec".into());
         }
         let (force, value) = if let Some(value) = value.strip_prefix('+') {
             (true, value)
@@ -396,8 +439,7 @@ impl Refspec {
             Some((source, destination)) => (source, Some(destination)),
             None => (value, None),
         };
-        if source.is_empty()
-            || source.matches('*').count() > 1
+        if source.matches('*').count() > 1
             || source.contains(['?', '['])
             || (negative && destination.is_some())
             || (negative && source.contains('*') && source.matches('*').count() != 1)
@@ -405,10 +447,10 @@ impl Refspec {
             return Err("invalid refspec".into());
         }
         if let Some(dst) = destination
-            && (dst.is_empty()
-                || dst.matches('*').count() > 1
+            && (dst.matches('*').count() > 1
                 || dst.contains(['?', '['])
-                || source.contains('*') != dst.contains('*'))
+                || source.contains('*') != dst.contains('*')
+                || (!dst.is_empty() && !crate::refs::valid_refname(dst, true, true)))
         {
             return Err("invalid refspec destination".into());
         }
@@ -418,6 +460,33 @@ impl Refspec {
             source: source.to_owned(),
             destination: destination.map(str::to_owned),
         })
+    }
+
+    pub fn parse_fetch(value: &str) -> Result<Self> {
+        if value.is_empty() {
+            return Ok(Self {
+                force: false,
+                negative: false,
+                source: String::new(),
+                destination: None,
+            });
+        }
+        let spec = Self::parse(value)?;
+        if spec.source.contains('~') || (spec.source.contains('^') && !spec.negative) {
+            return Err("invalid fetch refspec source".into());
+        }
+        Ok(spec)
+    }
+
+    pub fn parse_push(value: &str) -> Result<Self> {
+        if value.is_empty() {
+            return Err("empty push refspec".into());
+        }
+        let spec = Self::parse(value)?;
+        if !spec.source.is_empty() && spec.destination.as_deref() == Some("") {
+            return Err("invalid push refspec destination".into());
+        }
+        Ok(spec)
     }
 
     pub fn matches_source(&self, value: &str) -> bool {
@@ -467,16 +536,25 @@ pub struct RemoteConfig {
 impl RemoteConfig {
     pub fn from_config(config: &Config, name: &str) -> Result<Self> {
         let values = |key: &str| {
-            config
-                .get_all(&format!("remote.{name}.{key}"))
-                .into_iter()
-                .filter_map(|entry| entry.value.clone())
-                .collect::<Vec<_>>()
+            let mut values = Vec::new();
+            for entry in config.get_all(&format!("remote.{name}.{key}")) {
+                match entry.value.as_deref() {
+                    Some("") if key == "url" || key == "pushurl" => values.clear(),
+                    Some(value) => values.push(value.to_owned()),
+                    None if entry.scope == "command" => values.clear(),
+                    None => values.push("true".to_owned()),
+                }
+            }
+            values
         };
         let parse_many = |key: &str| {
             values(key)
                 .iter()
-                .map(|value| Refspec::parse(value))
+                .map(|value| match key {
+                    "fetch" => Refspec::parse_fetch(value),
+                    "push" => Refspec::parse_push(value),
+                    _ => Refspec::parse(value),
+                })
                 .collect::<Result<Vec<_>>>()
         };
         Ok(Self {
@@ -712,9 +790,15 @@ pub fn spawn_remote_service(
     let child = match url {
         RemoteUrl::Local(path) | RemoteUrl::File(path) => {
             let mut command = Command::new(program);
+            let invoked_program =
+                fs::canonicalize(service_program).unwrap_or_else(|_| service_program.to_path_buf());
+            let running_program = env::current_exe()
+                .ok()
+                .and_then(|path| fs::canonicalize(path).ok());
             if service_program
                 .file_name()
                 .is_some_and(|name| name == "ori" || name == "ori.exe")
+                || running_program.as_ref() == Some(&invoked_program)
             {
                 command.arg(match service {
                     Service::UploadPack => "upload-pack",
@@ -1130,6 +1214,41 @@ fn create_pack_limited(
     ))
 }
 
+fn has_commit_since(repo: &Repository, starts: &[ObjectId], since: i64) -> Result<bool> {
+    let mut pending = starts.to_vec();
+    let mut visited = HashSet::new();
+    while let Some(oid) = pending.pop() {
+        if !visited.insert(oid) {
+            continue;
+        }
+        let object = repo.read_object(&oid)?;
+        if object.kind == ObjectKind::Tag {
+            pending.push(Tag::parse(&object.data, repo.hash)?.object);
+        } else if object.kind == ObjectKind::Commit {
+            let commit = Commit::parse(&object.data, repo.hash)?;
+            if commit.committer.date.timestamp >= since {
+                return Ok(true);
+            }
+            pending.extend(commit.parents);
+        }
+    }
+    Ok(false)
+}
+
+fn upload_pack_error(line: &[u8]) -> Error {
+    let text = String::from_utf8_lossy(line);
+    let text = text.trim();
+    let message = text.strip_prefix("ERR ").unwrap_or(text);
+    if message == "no commits selected for shallow requests" {
+        Error::Exit(
+            128,
+            "fatal: no commits selected for shallow requests\nfatal: the remote end hung up unexpectedly".into(),
+        )
+    } else {
+        Error::fatal(message)
+    }
+}
+
 fn reachable_commit_ids(repo: &Repository, starts: &[ObjectId]) -> Result<HashSet<ObjectId>> {
     let mut ids = HashSet::new();
     let mut pending = starts.to_vec();
@@ -1163,6 +1282,7 @@ pub fn serve_upload_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>> {
     let mut capabilities = Vec::new();
     let mut filter_requested = false;
     let mut depth = None;
+    let mut deepen_since = None;
     for packet in packets {
         let Packet::Data(data) = packet else { continue };
         let (command, caps) = if let Some(nul) = data.iter().position(|b| *b == 0) {
@@ -1192,6 +1312,12 @@ pub fn serve_upload_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>> {
             if parsed > 0 {
                 depth = Some(parsed);
             }
+        } else if let Some(value) = text.strip_prefix("deepen-since ") {
+            deepen_since = Some(
+                value
+                    .parse::<i64>()
+                    .map_err(|_| "invalid deepen-since date")?,
+            );
         } else if text.starts_with("deepen-") {
             return encode_packets(&[Packet::Data(
                 b"ERR only depth-based shallow fetches are supported\n".to_vec(),
@@ -1246,6 +1372,13 @@ pub fn serve_upload_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>> {
         .filter(|oid| server_reachable.contains(oid))
         .collect::<Vec<_>>();
     let include_tags = capabilities.iter().any(|c| c == "include-tag");
+    if let Some(since) = deepen_since
+        && !has_commit_since(repo, &wants, since)?
+    {
+        return encode_packets(&[Packet::Data(
+            b"ERR no commits selected for shallow requests\n".to_vec(),
+        )]);
+    }
     let (pack, shallow) = create_pack_limited(repo, &wants, &valid_haves, include_tags, depth)?;
     let mut output = Vec::new();
     for oid in &shallow {
@@ -1399,6 +1532,7 @@ fn serve_v2_fetch(repo: &Repository, args: &[String]) -> Result<Vec<u8>> {
     let mut include_tags = false;
     let mut no_progress = false;
     let mut depth = None;
+    let mut deepen_since = None;
     let mut unsupported_filter = None;
     let mut unsupported_deepen = None;
     for arg in args {
@@ -1419,6 +1553,12 @@ fn serve_v2_fetch(repo: &Repository, args: &[String]) -> Result<Vec<u8>> {
             if parsed > 0 {
                 depth = Some(parsed);
             }
+        } else if let Some(value) = arg.strip_prefix("deepen-since ") {
+            deepen_since = Some(
+                value
+                    .parse::<i64>()
+                    .map_err(|_| "invalid deepen-since date")?,
+            );
         } else if let Some(filter) = arg.strip_prefix("filter ") {
             unsupported_filter = Some(filter.to_owned());
         } else if arg.starts_with("deepen-") {
@@ -1447,6 +1587,13 @@ fn serve_v2_fetch(repo: &Repository, args: &[String]) -> Result<Vec<u8>> {
         .into_iter()
         .filter(|oid| reachable.contains(oid))
         .collect::<Vec<_>>();
+    if let Some(since) = deepen_since
+        && !has_commit_since(repo, &wants, since)?
+    {
+        return encode_packets(&[Packet::Data(
+            b"ERR no commits selected for shallow requests\n".to_vec(),
+        )]);
+    }
     let (pack, shallow) = create_pack_limited(repo, &wants, &valid_haves, include_tags, depth)?;
     let mut out = Vec::new();
     if depth.is_some() {
@@ -1579,42 +1726,61 @@ pub fn serve_receive_pack(
             .collect();
         raw_pack = &raw_pack[used..];
     }
+    let config = Config::read_all(Some(repo))?;
+    let max_input_size = config
+        .value("receive.maxInputSize")
+        .or_else(|| config.value("transfer.maxInputSize"))
+        .and_then(parse_transport_size);
     let has_update = commands.iter().any(|c| !c.new.is_null());
+    let mut inserted_object_paths = Vec::new();
     let mut unpack_error = None;
     if has_update {
         let fsync_policy = FsyncPolicy::load_validated(Some(repo))?;
-        let parsed = PackParser::new(repo.hash).parse(Cursor::new(raw_pack), |oid| {
-            match repo.read_object(oid) {
+        if max_input_size.is_some_and(|limit| limit > 0 && raw_pack.len() > limit) {
+            unpack_error = Some(format!(
+                "pack exceeds maximum allowed size ({} bytes)",
+                max_input_size.unwrap()
+            ));
+        } else {
+            let parsed = PackParser::new(repo.hash).parse(Cursor::new(raw_pack), |oid| match repo
+                .read_object(oid)
+            {
                 Ok(object) => Ok(Some(BaseObject {
                     kind: object.kind,
                     data: object.data,
                 })),
                 Err(_) => Ok(None),
-            }
-        });
-        match parsed {
-            Ok(pack) => {
-                for object in pack.objects {
-                    crate::object::write_loose_with_policy(
-                        &repo.objects_dir(),
-                        &GitObject {
-                            kind: object.kind,
-                            data: object.data,
-                        },
-                        repo.hash,
-                        &fsync_policy,
-                    )?;
-                }
-                for command in commands.iter().filter(|command| !command.new.is_null()) {
-                    if let Err(error) =
-                        collect_reachable_objects(repo, &[command.new], &HashSet::new())
-                    {
-                        unpack_error = Some(format!("missing objects: {error}"));
-                        break;
+            });
+            match parsed {
+                Ok(pack) => {
+                    for object in pack.objects {
+                        let hex = object.oid.to_string();
+                        let path = repo.objects_dir().join(&hex[..2]).join(&hex[2..]);
+                        let local_file_existed = path.exists();
+                        crate::object::write_loose_with_policy(
+                            &repo.objects_dir(),
+                            &GitObject {
+                                kind: object.kind,
+                                data: object.data,
+                            },
+                            repo.hash,
+                            &fsync_policy,
+                        )?;
+                        if !local_file_existed {
+                            inserted_object_paths.push(path);
+                        }
+                    }
+                    for command in commands.iter().filter(|command| !command.new.is_null()) {
+                        if let Err(error) =
+                            collect_reachable_objects(repo, &[command.new], &HashSet::new())
+                        {
+                            unpack_error = Some(format!("missing objects: {error}"));
+                            break;
+                        }
                     }
                 }
+                Err(error) => unpack_error = Some(error.to_string()),
             }
-            Err(error) => unpack_error = Some(error.to_string()),
         }
     }
     let mut status = Vec::new();
@@ -1625,7 +1791,6 @@ pub fn serve_receive_pack(
         }
     } else {
         status.push("unpack ok\n".to_owned());
-        let config = Config::read_all(Some(repo))?;
         let deny_current = options
             .deny_current_branch
             .clone()
@@ -1748,12 +1913,37 @@ pub fn serve_receive_pack(
             }
         }
     }
+    if status.iter().any(|line| line.starts_with("ng "))
+        && !status.iter().any(|line| line.starts_with("ok "))
+    {
+        for path in inserted_object_paths {
+            let _ = fs::remove_file(path);
+        }
+    }
     let mut out = Vec::new();
     for line in status {
         out.extend_from_slice(&encode_packet(&Packet::Data(line.into_bytes()))?);
     }
     out.extend_from_slice(b"0000");
     Ok(out)
+}
+
+fn parse_transport_size(value: &str) -> Option<usize> {
+    let value = value.trim().to_ascii_lowercase();
+    let split = value
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(value.len());
+    let number = value[..split].parse::<u128>().ok()?;
+    let suffix = value[split..].trim();
+    let multiplier = match suffix {
+        "" | "b" => 1_u128,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024_u128.pow(2),
+        "g" | "gb" | "gib" => 1024_u128.pow(3),
+        "t" | "tb" | "tib" => 1024_u128.pow(4),
+        _ => return None,
+    };
+    usize::try_from(number.checked_mul(multiplier)?).ok()
 }
 
 fn decode_block_until_flush(input: &[u8]) -> Result<(Vec<Packet>, usize)> {
@@ -2329,6 +2519,7 @@ pub struct FetchPackOptions {
     pub include_tags: bool,
     pub no_progress: bool,
     pub depth: Option<usize>,
+    pub shallow_since: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2353,6 +2544,7 @@ pub fn fetch_from_child(
             include_tags,
             no_progress,
             depth: None,
+            shallow_since: None,
         },
     )
     .map(|result| result.refs)
@@ -2362,6 +2554,24 @@ pub fn fetch_from_child_with_options(
     repo: &Repository,
     child: &mut Child,
     options: &FetchPackOptions,
+) -> Result<FetchPackResult> {
+    fetch_from_child_with_pack_retention(repo, child, options, None)
+}
+
+pub fn fetch_from_child_with_options_and_keep(
+    repo: &Repository,
+    child: &mut Child,
+    options: &FetchPackOptions,
+    keep_pack: bool,
+) -> Result<FetchPackResult> {
+    fetch_from_child_with_pack_retention(repo, child, options, Some(keep_pack))
+}
+
+fn fetch_from_child_with_pack_retention(
+    repo: &Repository,
+    child: &mut Child,
+    options: &FetchPackOptions,
+    keep_pack: Option<bool>,
 ) -> Result<FetchPackResult> {
     let fsync_policy = FsyncPolicy::load_validated(Some(repo))?;
     let mut stdout = child
@@ -2383,7 +2593,9 @@ pub fn fetch_from_child_with_options(
     }
     let (refs, caps) = parse_ref_advertisement(&advertisement, repo.hash)?;
     validate_advertised_hash(&caps, repo.hash)?;
-    if options.depth.is_some_and(|depth| depth > 0) && !caps.iter().any(|cap| cap == "shallow") {
+    if (options.depth.is_some_and(|depth| depth > 0) || options.shallow_since.is_some())
+        && !caps.iter().any(|cap| cap == "shallow")
+    {
         return Err("remote does not support shallow fetches".into());
     }
     let wants = refs
@@ -2446,6 +2658,11 @@ pub fn fetch_from_child_with_options(
             format!("deepen {depth}\n").into_bytes(),
         ))?);
     }
+    if let Some(timestamp) = options.shallow_since {
+        request.extend_from_slice(&encode_packet(&Packet::Data(
+            format!("deepen-since {timestamp}\n").into_bytes(),
+        ))?);
+    }
     request.extend_from_slice(b"0000");
     let haves = repo
         .enumerate_refs()?
@@ -2470,7 +2687,7 @@ pub fn fetch_from_child_with_options(
     for packet in ack_packets {
         if let Packet::Data(line) = packet {
             if line.starts_with(b"ERR ") {
-                return Err(String::from_utf8_lossy(&line[4..]).trim().into());
+                return Err(upload_pack_error(&line));
             }
             let line = line.strip_suffix(b"\n").unwrap_or(&line);
             if let Some(oid) = line.strip_prefix(b"shallow ") {
@@ -2513,16 +2730,48 @@ pub fn fetch_from_child_with_options(
                 Err(_) => Ok(None),
             }
         })?;
-        for object in parsed.objects {
-            crate::object::write_loose_with_policy(
-                &repo.objects_dir(),
-                &GitObject {
-                    kind: object.kind,
-                    data: object.data,
-                },
-                repo.hash,
+        let keep_pack = match keep_pack {
+            Some(keep_pack) => keep_pack,
+            None => {
+                let config = Config::read_all(Some(repo))?;
+                let unpack_limit = config
+                    .value("transfer.unpackLimit")
+                    .map(|value| value.parse::<usize>())
+                    .transpose()
+                    .map_err(|_| "invalid transfer.unpackLimit value")?
+                    .unwrap_or(100);
+                unpack_limit == 0 || parsed.objects.len() > unpack_limit
+            }
+        };
+        if keep_pack {
+            let index = PackIndex::from_pack(&parsed, repo.hash)?.write_v2()?;
+            let pack_name = parsed.checksum.to_string();
+            let pack_dir = repo.objects_dir().join("pack");
+            fs::create_dir_all(&pack_dir)?;
+            write_ref_lockfile_with_policy(
+                &pack_dir.join(format!("pack-{pack_name}.pack")),
+                &data,
+                FsyncComponent::Pack,
                 &fsync_policy,
             )?;
+            write_ref_lockfile_with_policy(
+                &pack_dir.join(format!("pack-{pack_name}.idx")),
+                &index,
+                FsyncComponent::PackMetadata,
+                &fsync_policy,
+            )?;
+        } else {
+            for object in parsed.objects {
+                crate::object::write_loose_with_policy(
+                    &repo.objects_dir(),
+                    &GitObject {
+                        kind: object.kind,
+                        data: object.data,
+                    },
+                    repo.hash,
+                    &fsync_policy,
+                )?;
+            }
         }
     }
     if !shallow.is_empty() || repo.git_dir.join("shallow").exists() {
@@ -2621,7 +2870,9 @@ pub fn fetch_from_v2_child(
             .unwrap_or("")
             .split_whitespace()
             .collect::<HashSet<_>>();
-        if options.depth.is_some_and(|depth| depth > 0) && !fetch_capabilities.contains("shallow") {
+        if (options.depth.is_some_and(|depth| depth > 0) || options.shallow_since.is_some())
+            && !fetch_capabilities.contains("shallow")
+        {
             return Err("remote does not support shallow fetches".into());
         }
         let available = [
@@ -2671,6 +2922,11 @@ pub fn fetch_from_v2_child(
         if let Some(depth) = options.depth.filter(|depth| *depth > 0) {
             request.push(Packet::Data(format!("deepen {depth}\n").into_bytes()));
         }
+        if let Some(timestamp) = options.shallow_since {
+            request.push(Packet::Data(
+                format!("deepen-since {timestamp}\n").into_bytes(),
+            ));
+        }
         request.push(Packet::Data(b"done\n".to_vec()));
         request.push(Packet::Flush);
         stdin.write_all(&encode_packets(&request)?)?;
@@ -2695,7 +2951,7 @@ pub fn fetch_from_v2_child(
                     }
                     let line = data.strip_suffix(b"\n").unwrap_or(&data);
                     if !in_pack && line.starts_with(b"ERR ") {
-                        return Err(String::from_utf8_lossy(line).into_owned().into());
+                        return Err(upload_pack_error(line));
                     }
                     if let Some(oid) = line.strip_prefix(b"shallow ") {
                         shallow.insert(ObjectId::from_hex(
