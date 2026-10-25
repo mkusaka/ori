@@ -5,6 +5,7 @@ pub mod check_ignore;
 pub mod check_ref_format;
 pub mod checkout;
 pub mod checkout_index;
+pub mod cherry_pick;
 pub mod clean;
 pub mod commit;
 pub mod config;
@@ -12,17 +13,24 @@ pub mod diff;
 pub mod for_each_ref;
 pub mod history_commands;
 pub mod ls_files;
+pub mod merge;
+pub mod merge_file_cmd;
+pub mod merge_tree;
 pub mod mv;
 pub mod object_commands;
 pub mod options;
 pub mod pack_refs;
 pub mod plumbing;
 pub mod read_tree;
+pub mod rebase;
 pub mod reflog;
 pub mod refs;
 pub mod rev_parse;
+pub mod revert;
 pub mod revision_names;
 pub mod rm;
+pub mod sequencer_cmd;
+pub mod stash;
 pub mod status;
 pub mod symbolic_ref;
 pub mod tag;
@@ -127,6 +135,15 @@ const COMMANDS: &[CommandEntry] = &[
             usage: checkout_index::USAGE,
             flags: ParseFlags::empty(),
             run: checkout_index::run,
+        },
+    },
+    CommandEntry {
+        name: "cherry-pick",
+        handler: Handler::Parsed {
+            options: cherry_pick::OPTIONS,
+            usage: cherry_pick::USAGE,
+            flags: ParseFlags::empty(),
+            run: cherry_pick::run,
         },
     },
     CommandEntry {
@@ -235,12 +252,39 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "merge",
+        handler: Handler::Parsed {
+            options: merge::OPTIONS,
+            usage: merge::USAGE,
+            flags: ParseFlags::empty(),
+            run: merge::run,
+        },
+    },
+    CommandEntry {
         name: "merge-base",
         handler: Handler::Parsed {
             options: history_commands::MERGE_BASE_OPTIONS,
             usage: history_commands::MERGE_BASE_USAGE,
             flags: ParseFlags::empty(),
             run: history_commands::merge_base,
+        },
+    },
+    CommandEntry {
+        name: "merge-file",
+        handler: Handler::Parsed {
+            options: merge_file_cmd::OPTIONS,
+            usage: merge_file_cmd::USAGE,
+            flags: ParseFlags::empty(),
+            run: merge_file_cmd::run,
+        },
+    },
+    CommandEntry {
+        name: "merge-tree",
+        handler: Handler::Parsed {
+            options: merge_tree::OPTIONS,
+            usage: merge_tree::USAGE,
+            flags: ParseFlags::empty(),
+            run: merge_tree::run,
         },
     },
     CommandEntry {
@@ -298,6 +342,15 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "rebase",
+        handler: Handler::Parsed {
+            options: rebase::OPTIONS,
+            usage: rebase::USAGE,
+            flags: ParseFlags::empty(),
+            run: rebase::run,
+        },
+    },
+    CommandEntry {
         name: "reflog",
         handler: Handler::Parsed {
             options: reflog::OPTIONS,
@@ -327,6 +380,15 @@ const COMMANDS: &[CommandEntry] = &[
         handler: Handler::Raw(rev_parse::run),
     },
     CommandEntry {
+        name: "revert",
+        handler: Handler::Parsed {
+            options: revert::OPTIONS,
+            usage: revert::USAGE,
+            flags: ParseFlags::empty(),
+            run: revert::run,
+        },
+    },
+    CommandEntry {
         name: "rm",
         handler: Handler::Parsed {
             options: rm::OPTIONS,
@@ -346,6 +408,15 @@ const COMMANDS: &[CommandEntry] = &[
             usage: plumbing::SHOW_REF_USAGE,
             flags: ParseFlags::empty(),
             run: plumbing::show_ref,
+        },
+    },
+    CommandEntry {
+        name: "stash",
+        handler: Handler::Parsed {
+            options: stash::OPTIONS,
+            usage: stash::USAGE,
+            flags: ParseFlags::empty(),
+            run: stash::run,
         },
     },
     CommandEntry {
