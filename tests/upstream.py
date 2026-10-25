@@ -85,12 +85,12 @@ def prepare_bin(work: Path, ori: Path) -> tuple[Path, Path, Path]:
     return bin_dir, audit_dir, audit_log
 
 
-def run_script(script: Path, env: dict[str, str], trash: Path, timeout: int):
+def run_script(script: Path, env: dict[str, str], trash: Path, timeout: int, verbose: bool):
     root = trash / script.stem
     shutil.rmtree(root, ignore_errors=True)
     try:
         proc = subprocess.run(
-            ["sh", script.name, f"--root={root}"],
+            ["sh", script.name, f"--root={root}", *(["-v"] if verbose else [])],
             cwd=script.parent,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -98,8 +98,12 @@ def run_script(script: Path, env: dict[str, str], trash: Path, timeout: int):
             timeout=timeout,
         )
         out = proc.stdout.decode(errors="replace")
+        err = proc.stderr.decode(errors="replace")
     except subprocess.TimeoutExpired as exc:
         out = (exc.stdout or b"").decode(errors="replace")
+        err = (exc.stderr or b"").decode(errors="replace") + f"\nTIMEOUT after {timeout}s\n"
+    if verbose:
+        print(out + err)
     shutil.rmtree(root, ignore_errors=True)
     passed, total = set(), 0
     for line in out.splitlines():
@@ -122,6 +126,7 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--floor", type=Path, default=ROOT / "compat/upstream-floor.tsv")
     ap.add_argument("--update-baseline", action="store_true")
+    ap.add_argument("--verbose", action="store_true", help="run with -v and print each script's output")
     ap.add_argument("patterns", nargs="*", default=["t[0-9]*.sh"])
     args = ap.parse_args()
 
@@ -141,7 +146,7 @@ def main() -> int:
     scripts = sorted({p for pat in args.patterns for p in tdir.glob(pat)})
     results: dict[str, tuple[set[int], int]] = {}
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        futures = [pool.submit(run_script, s, env, work / "trash", args.timeout) for s in scripts]
+        futures = [pool.submit(run_script, s, env, work / "trash", args.timeout, args.verbose) for s in scripts]
         for fut in concurrent.futures.as_completed(futures):
             name, passed, total = fut.result()
             results[name] = (passed, total)
