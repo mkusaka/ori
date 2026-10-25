@@ -332,6 +332,11 @@ fn usage(message: impl Into<String>) -> Error {
 }
 
 pub fn hash_object(args: &[OsString]) -> Result<()> {
+    super::object_commands::hash_object(args)
+}
+
+#[allow(dead_code)]
+fn legacy_hash_object(args: &[OsString]) -> Result<()> {
     let mut write = false;
     let mut from_stdin = false;
     let mut file: Option<&OsStr> = None;
@@ -390,6 +395,11 @@ pub fn hash_object(args: &[OsString]) -> Result<()> {
 }
 
 pub fn cat_file(args: &[OsString]) -> Result<()> {
+    super::object_commands::cat_file(args)
+}
+
+#[allow(dead_code)]
+fn legacy_cat_file(args: &[OsString]) -> Result<()> {
     if args.len() != 2 {
         return Err(usage("cat-file requires a mode and object"));
     }
@@ -424,6 +434,11 @@ pub fn cat_file(args: &[OsString]) -> Result<()> {
 }
 
 pub fn resolve_object_name(repo: &Repository, name: &str) -> Result<ori_core::ObjectId> {
+    ori_core::revision::resolve(repo, name)
+}
+
+#[allow(dead_code)]
+fn legacy_resolve_object_name(repo: &Repository, name: &str) -> Result<ori_core::ObjectId> {
     if let Some(base) = name.strip_suffix("^{tree}") {
         let oid = repo.resolve_ref(base)?;
         let object = repo.read_object(&oid)?;

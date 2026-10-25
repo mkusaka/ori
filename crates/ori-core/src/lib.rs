@@ -18,6 +18,7 @@ pub mod packfile;
 pub mod pathspec;
 pub mod refs;
 pub mod repo;
+pub mod revision;
 pub mod wildmatch;
 
 pub use error::{Error, Result};

@@ -25,7 +25,39 @@ fn cat_file_pretty_prints_commit_and_tree() {
 }
 
 #[test]
+fn rev_parse_parseopt_normalizes_options() {
+    let t = repo_with_commit();
+    let spec = "test [<options>] <args>...\n--\nh,help! show help\nq,quiet! quiet mode\no,output=arg output path\n";
+    t.both_stdin(
+        "repo",
+        &[
+            "rev-parse",
+            "--parseopt",
+            "--",
+            "--quiet",
+            "--output=path",
+            "file",
+        ],
+        spec.as_bytes(),
+    );
+}
+
+#[test]
 fn rev_parse_resolves_head() {
     let t = repo_with_commit();
     t.both("repo", &["rev-parse", "HEAD", "HEAD^{tree}"]);
+    t.both("repo", &["rev-parse", "--verify", "--short", "HEAD"]);
+    t.both("repo", &["rev-parse", "--symbolic", "HEAD"]);
+    t.both("repo", &["rev-parse", "--symbolic-full-name", "main"]);
+    t.both("repo", &["rev-parse", "--abbrev-ref", "HEAD"]);
+    t.both("repo", &["rev-parse", "--default", "HEAD", "--verify"]);
+    t.both("repo", &["rev-parse", "--not", "HEAD"]);
+    t.both(
+        "repo",
+        &["rev-parse", "--revs-only", "--max-count=1", "HEAD"],
+    );
+    t.both("repo", &["rev-parse", "--flags", "--max-count=1", "HEAD"]);
+    t.both("repo", &["rev-parse", "--all"]);
+    t.fixture("repo", &["tag", "v1"]);
+    t.both("repo", &["rev-parse", "--tags"]);
 }

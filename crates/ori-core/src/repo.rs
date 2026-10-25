@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -189,6 +190,18 @@ impl Repository {
     }
 
     pub(crate) fn read_object_depth(&self, oid: &ObjectId, depth: usize) -> Result<GitObject> {
+        if env::var("GIT_NO_REPLACE_OBJECTS").as_deref() != Ok("1") {
+            let base =
+                env::var("GIT_REPLACE_REF_BASE").unwrap_or_else(|_| "refs/replace".to_owned());
+            if let Ok(replacement) = self.resolve_ref(&format!("{base}/{oid}"))
+                && replacement != *oid
+            {
+                if depth >= 128 {
+                    return Err("replace object chain depth limit exceeded".into());
+                }
+                return self.read_object_depth(&replacement, depth + 1);
+            }
+        }
         if oid.kind() != self.hash {
             return Err("object id hash kind mismatch".into());
         }
@@ -196,14 +209,124 @@ impl Repository {
             return Err("delta chain depth limit exceeded".into());
         }
         let oid_text = oid.to_hex();
-        let path = self.objects_dir().join(&oid_text[..2]).join(&oid_text[2..]);
-        if path.exists() {
-            return read_loose(&path, oid, self.hash);
-        }
-        if let Some(obj) = pack::find_packed(self, oid, depth)? {
-            return Ok(obj);
+        for objects in self.object_directories()? {
+            let path = objects.join(&oid_text[..2]).join(&oid_text[2..]);
+            if path.exists() {
+                return read_loose(&path, oid, self.hash);
+            }
+            if let Some(obj) = pack::find_packed_in_dir(self, &objects, oid, depth)? {
+                return Ok(obj);
+            }
         }
         Err(format!("bad object {oid_text}").into())
+    }
+
+    /// Return the unique object whose hexadecimal name starts with `prefix`.
+    pub fn resolve_object_prefix(&self, prefix: &str) -> Result<ObjectId> {
+        if prefix.len() < 4
+            || prefix.len() > self.hash.size() * 2
+            || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(format!("short object ID {prefix} is ambiguous or invalid").into());
+        }
+        let prefix = prefix.to_ascii_lowercase();
+        let mut matches = self
+            .all_object_ids()?
+            .into_iter()
+            .filter(|oid| oid.to_hex().starts_with(&prefix));
+        let Some(found) = matches.next() else {
+            return Err(format!("unknown object name: {prefix}").into());
+        };
+        if matches.next().is_some() {
+            return Err(format!("short object ID {prefix} is ambiguous").into());
+        }
+        Ok(found)
+    }
+
+    /// Enumerate object IDs from loose objects and pack indexes in this object
+    /// database and all configured alternates.
+    pub fn all_object_ids(&self) -> Result<BTreeSet<ObjectId>> {
+        let mut ids = BTreeSet::new();
+        for objects in self.object_directories()? {
+            for entry in fs::read_dir(&objects).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let prefix = entry.file_name();
+                let Some(prefix) = prefix.to_str() else {
+                    continue;
+                };
+                if prefix.len() != 2 || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    continue;
+                }
+                if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                    continue;
+                }
+                for object in fs::read_dir(entry.path()).map_err(|e| e.to_string())? {
+                    let object = object.map_err(|e| e.to_string())?;
+                    let Some(suffix) = object.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    let hex = format!("{prefix}{suffix}");
+                    if hex.len() == self.hash.size() * 2
+                        && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        && let Ok(oid) = ObjectId::from_hex(self.hash, &hex)
+                    {
+                        ids.insert(oid);
+                    }
+                }
+            }
+            let pack_dir = objects.join("pack");
+            if pack_dir.is_dir() {
+                for entry in fs::read_dir(&pack_dir).map_err(|e| e.to_string())? {
+                    let path = entry.map_err(|e| e.to_string())?.path();
+                    if path.extension().and_then(|s| s.to_str()) != Some("idx") {
+                        continue;
+                    }
+                    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+                    let index = crate::packfile::index::PackIndex::parse(&bytes, self.hash)?;
+                    ids.extend(index.entries().iter().map(|entry| entry.oid));
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Object stores searched for object reads, in Git precedence order.
+    pub fn object_directories(&self) -> Result<Vec<PathBuf>> {
+        let primary = self.objects_dir();
+        let mut dirs = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut pending = std::collections::VecDeque::from([primary.clone()]);
+        if let Some(raw) = env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES") {
+            pending.extend(env::split_paths(&raw));
+        }
+        while let Some(directory) = pending.pop_front() {
+            let directory = if directory.is_absolute() {
+                directory
+            } else {
+                env::current_dir().unwrap_or_default().join(directory)
+            };
+            let canonical = fs::canonicalize(&directory).unwrap_or_else(|_| directory.clone());
+            if !seen.insert(canonical.clone()) {
+                continue;
+            }
+            if !canonical.is_dir() {
+                continue;
+            }
+            dirs.push(canonical.clone());
+            let alternates = canonical.join("info/alternates");
+            let Ok(contents) = fs::read_to_string(alternates) else {
+                continue;
+            };
+            for line in contents.lines().filter(|line| !line.is_empty()) {
+                let path = PathBuf::from(line);
+                pending.push_back(if path.is_absolute() {
+                    path
+                } else {
+                    canonical.join(path)
+                });
+            }
+        }
+        Ok(dirs)
     }
 
     pub fn write_object(&self, object: &GitObject) -> Result<ObjectId> {
