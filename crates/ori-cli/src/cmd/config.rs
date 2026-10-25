@@ -677,12 +677,33 @@ fn selected_file(opt: &Options, write: bool) -> Result<Option<PathBuf>> {
         ));
     }
     if let Some(repo) = discover_config_repo()? {
-        let worktree = opt.scope.as_deref() == Some("worktree") && repo.git_dir != repo.common_dir;
-        return Ok(Some(if worktree {
-            repo.git_dir.join("config.worktree")
-        } else {
-            repo.common_dir.join("config")
-        }));
+        if opt.scope.as_deref() == Some("worktree") {
+            let extension = Config::read_all(Some(&repo))?
+                .value("extensions.worktreeConfig")
+                .is_some_and(ori_core::config::is_true);
+            if !extension {
+                let has_linked_worktrees = repo
+                    .common_dir
+                    .join("worktrees")
+                    .read_dir()
+                    .ok()
+                    .and_then(|mut entries| entries.next())
+                    .is_some();
+                if has_linked_worktrees {
+                    return Err(Error::fatal(
+                        "--worktree cannot be used with this repository unless extensions.worktreeConfig is enabled",
+                    ));
+                }
+                return Ok(Some(repo.common_dir.join("config")));
+            }
+            let worktree_config = if repo.git_dir != repo.common_dir {
+                repo.git_dir.join("config.worktree")
+            } else {
+                repo.common_dir.join("config.worktree")
+            };
+            return Ok(Some(worktree_config));
+        }
+        return Ok(Some(repo.common_dir.join("config")));
     }
     if matches!(opt.scope.as_deref(), Some("local" | "worktree")) {
         return Err(Error::Exit(

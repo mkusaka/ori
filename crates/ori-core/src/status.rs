@@ -42,7 +42,8 @@ impl Repository {
             .worktree
             .as_deref()
             .ok_or("this operation must be run in a work tree")?;
-        let index = self.read_index()?;
+        let mut index = self.read_index()?;
+        index.entries = self.expand_sparse_index_entries(&index)?;
         let head_oid = self.resolve_ref("HEAD").ok();
         let branch = crate::commit::head_branch(self);
         let head_entries = if head_oid.is_some() {

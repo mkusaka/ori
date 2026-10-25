@@ -118,7 +118,9 @@ impl Repository {
             .filter(|e| e.section.eq_ignore_ascii_case("extensions"))
             .collect::<Vec<_>>();
         if version == "0"
-            && let Some(entry) = extensions.first()
+            && let Some(entry) = extensions
+                .iter()
+                .find(|entry| !entry.key.eq_ignore_ascii_case("worktreeconfig"))
         {
             return Err(format!(
                 "repo version is 0, but v1-only extension found: {}",
@@ -176,10 +178,11 @@ impl Repository {
     }
 
     pub fn is_bare(&self) -> bool {
-        let configured = read_local_config(&self.common_dir)
-            .and_then(|c| c.value("core.bare").map(str::to_owned));
+        let configured = Config::read_all(Some(self))
+            .ok()
+            .and_then(|config| config.value("core.bare").map(str::to_owned));
         configured
-            .map(|v| crate::config::is_true(&v))
+            .map(|value| crate::config::is_true(&value))
             .unwrap_or(self.worktree.is_none())
     }
 
