@@ -173,7 +173,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "merge-base",
-        handler: Handler::Raw(history_commands::merge_base),
+        handler: Handler::Parsed {
+            options: history_commands::MERGE_BASE_OPTIONS,
+            usage: history_commands::MERGE_BASE_USAGE,
+            flags: ParseFlags::empty(),
+            run: history_commands::merge_base,
+        },
     },
     CommandEntry {
         name: "mktag",
@@ -305,7 +310,7 @@ mod tests {
 
     #[test]
     fn migrated_commands_use_the_declarative_registry() {
-        for name in ["branch", "commit", "for-each-ref", "init"] {
+        for name in ["branch", "commit", "for-each-ref", "init", "merge-base"] {
             let entry = super::COMMANDS
                 .iter()
                 .find(|entry| entry.name == name)

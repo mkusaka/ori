@@ -8,6 +8,34 @@ use ori_core::object::typed::Commit;
 use ori_core::repo::Repository;
 use ori_core::{Error, ObjectId, Result};
 
+use super::options::{DeclarativeOption as Opt, ParsedArgs};
+
+pub(super) const MERGE_BASE_USAGE: &str =
+    "usage: git merge-base [-a | --octopus] [-q | --quiet] <commit>...";
+pub(super) const MERGE_BASE_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::boolean(None, "all", false, "output all merge bases"),
+    Opt::boolean(None, "octopus", false, "find ancestors for a n-way merge"),
+    Opt::boolean(
+        None,
+        "independent",
+        false,
+        "list commits not reachable from any other",
+    ),
+    Opt::boolean(
+        None,
+        "is-ancestor",
+        false,
+        "determine whether one commit is an ancestor of another",
+    ),
+    Opt::boolean(
+        None,
+        "fork-point",
+        false,
+        "find the branch point using reflogs",
+    ),
+];
+
 fn usage(message: impl Into<String>) -> Error {
     Error::Usage(format!("error: {}", message.into()))
 }
@@ -16,27 +44,24 @@ fn resolve_commit(repo: &Repository, expression: &str) -> Result<ObjectId> {
     ori_core::revision::resolve(repo, &format!("{expression}^{{commit}}"))
 }
 
-pub fn merge_base(args: &[OsString]) -> Result<()> {
-    let mut all = false;
-    let mut octopus = false;
-    let mut independent = false;
-    let mut is_ancestor = false;
-    let mut fork_point = false;
-    let mut revisions = Vec::new();
-    for arg in args {
-        match arg.to_str() {
-            Some("--all") => all = true,
-            Some("--octopus") => octopus = true,
-            Some("--independent") => independent = true,
-            Some("--is-ancestor") => is_ancestor = true,
-            Some("--fork-point") => fork_point = true,
-            Some(value) if value.starts_with('-') => {
-                return Err(usage(format!("unknown option: {value}")));
-            }
-            Some(value) => revisions.push(value.to_owned()),
-            None => return Err(usage("non-UTF-8 revision")),
-        }
+pub fn merge_base(parsed: ParsedArgs) -> Result<()> {
+    let all = parsed.is_set("all");
+    let octopus = parsed.is_set("octopus");
+    let independent = parsed.is_set("independent");
+    let is_ancestor = parsed.is_set("is-ancestor");
+    let fork_point = parsed.is_set("fork-point");
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{MERGE_BASE_USAGE}\n")));
     }
+    let revisions = parsed
+        .arguments
+        .iter()
+        .map(|arg| {
+            arg.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| usage("non-UTF-8 revision"))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let repo = Repository::discover()?;
     if fork_point {
         if !(1..=2).contains(&revisions.len()) {
