@@ -250,7 +250,8 @@ pub fn checkout(parsed: ParsedArgs) -> Result<()> {
         && parsed.value("orphan").is_none()
     {
         let repo = Repository::discover()?;
-        if repo.resolve_ref(&positionals[0].to_string_lossy()).is_err() {
+        let revision = format!("{}^{{commit}}", positionals[0].to_string_lossy());
+        if ori_core::revision::resolve(&repo, &revision).is_err() {
             return restore_checkout_paths(&parsed, None, &positionals);
         }
     }
@@ -275,6 +276,12 @@ fn restore_checkout_paths(
         path_args.options.push(super::options::ParsedOption {
             name: "source".to_owned(),
             value: Some(source.clone()),
+            negated: false,
+        });
+        // `checkout <tree-ish> -- <paths>` updates the index as well.
+        path_args.options.push(super::options::ParsedOption {
+            name: "staged".to_owned(),
+            value: None,
             negated: false,
         });
     }
@@ -338,6 +345,21 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         repo.set_symbolic_head(&format!("refs/heads/{name}"))?;
         if !quiet {
             feedback(checkout, &format!("Switched to a new branch '{name}'"));
+        }
+        return Ok(());
+    }
+    if detach && create.is_none() && positionals.is_empty() {
+        let target = old_oid.ok_or_else(|| Error::fatal("You are on a branch yet to be born"))?;
+        repo.set_detached_head(target)?;
+        if !quiet {
+            feedback(
+                checkout,
+                &format!(
+                    "HEAD is now at {} {}",
+                    short_oid(target),
+                    commit_title(&repo, target)
+                ),
+            );
         }
         return Ok(());
     }
@@ -439,7 +461,14 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
     if let Some((name, replace)) = &create {
         repo.create_branch_ref(name, target, *replace)?;
     }
-    if detach {
+    let branch_ref = if target_name.starts_with("refs/heads/") {
+        target_name.clone()
+    } else {
+        format!("refs/heads/{target_name}")
+    };
+    let detach_target =
+        detach || (create.is_none() && repo.resolve_ref(&branch_ref).ok() != Some(target));
+    if detach_target {
         repo.set_detached_head(target)?;
     } else if let Some((name, _)) = &create {
         repo.set_symbolic_head(&format!("refs/heads/{name}"))?;
@@ -447,7 +476,7 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         repo.set_symbolic_head(&format!("refs/heads/{target_name}"))?;
     }
     if !quiet {
-        if detach {
+        if detach_target {
             let text = commit_title(&repo, target);
             feedback(
                 checkout,
@@ -493,7 +522,8 @@ fn restore_impl(parsed: ParsedArgs) -> Result<()> {
     let root = require_worktree(&repo)?.to_path_buf();
     let mut index = repo.read_index()?;
     let source_entries = if let Some(name) = source {
-        repo.read_tree_entries(&name)?
+        let tree = ori_core::revision::resolve(&repo, &format!("{name}^{{tree}}"))?;
+        repo.read_tree_entries(&tree.to_hex())?
     } else if staged || ours || theirs {
         repo.read_tree_entries("HEAD").unwrap_or_default()
     } else {
