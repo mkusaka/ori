@@ -233,6 +233,34 @@ fn validate_module_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn ensure_no_symlink_path(root: &Path, path: &[u8]) -> Result<()> {
+    let text =
+        std::str::from_utf8(path).map_err(|_| Error::fatal("submodule path is not valid UTF-8"))?;
+    let mut current = root.to_path_buf();
+    let components = text.split('/').collect::<Vec<_>>();
+    for (index, component) in components.iter().enumerate() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(Error::fatal(format!(
+                    "refusing to access submodule path '{}' through a symlink",
+                    String::from_utf8_lossy(path)
+                )));
+            }
+            Ok(metadata) if index + 1 < components.len() && !metadata.is_dir() => {
+                return Err(Error::fatal(format!(
+                    "submodule path '{}' has a non-directory parent",
+                    String::from_utf8_lossy(path)
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 fn validate_module_path(path: &[u8]) -> Result<()> {
     let text = std::str::from_utf8(path)
         .map_err(|_| Error::fatal("invalid submodule path in .gitmodules"))?;
@@ -551,6 +579,9 @@ fn update_impl(
         .into_iter()
         .cloned()
         .collect::<Vec<_>>();
+    for entry in &chosen {
+        ensure_no_symlink_path(root, &entry.path)?;
+    }
     if initialize {
         for entry in &chosen {
             let module = module_for_path(modules, &entry.path).ok_or_else(|| {
