@@ -1,0 +1,517 @@
+//! Repository-facing index and working-tree operations.
+//!
+//! This module owns filesystem metadata conversion, index locking, work-tree
+//! reads/checkouts, and tree-object construction. Paths in the index remain
+//! byte strings; OS paths are converted losslessly on Unix.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::config::Config;
+use crate::hash::HashKind;
+use crate::index::{EntryFlags, Index, IndexEntry};
+use crate::object::{GitObject, ObjectKind};
+use crate::repo::{Repository, absolute_path};
+use crate::{Error, ObjectId, Result};
+
+#[cfg(unix)]
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+const MODE_REGULAR: u32 = 0o100644;
+const MODE_EXECUTABLE: u32 = 0o100755;
+const MODE_SYMLINK: u32 = 0o120000;
+const MODE_TREE: u32 = 0o040000;
+
+impl Repository {
+    /// The active index path, honoring `GIT_INDEX_FILE`.
+    pub fn index_path(&self) -> PathBuf {
+        env::var_os("GIT_INDEX_FILE")
+            .map(PathBuf::from)
+            .map(|path| absolute_path(&env::current_dir().unwrap_or_default(), &path))
+            .unwrap_or_else(|| self.git_dir.join("index"))
+    }
+
+    /// Read the active index, resolving split-index files. A missing index is
+    /// an empty index at the configured format version.
+    pub fn read_index(&self) -> Result<Index> {
+        let path = self.index_path();
+        match Index::read(&path) {
+            Ok(index) => Ok(index),
+            Err(Error::Fatal(message)) if !path.exists() && message.contains("No such file") => {
+                Index::new(configured_index_version(self)?, self.hash)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Atomically replace the active index through its exclusive lockfile.
+    pub fn write_index(&self, index: &Index) -> Result<()> {
+        let path = self.index_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let lock = append_suffix(&path, ".lock");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+            .map_err(|error| {
+                Error::fatal(format!("Unable to create '{}': {error}", lock.display()))
+            })?;
+        let result = (|| -> Result<()> {
+            file.write_all(&index.encode_with_skip_hash(skip_hash_enabled(self)?)?)?;
+            file.sync_all()?;
+            fs::rename(&lock, &path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&lock);
+        }
+        result
+    }
+
+    /// Read tree or commit content and flatten it into stage-zero index entries.
+    pub fn read_tree_entries(&self, name: &str) -> Result<Vec<IndexEntry>> {
+        let oid = self.resolve_ref(name)?;
+        let object = self.read_object(&oid)?;
+        let tree = if object.kind == ObjectKind::Commit {
+            let tree_line = object
+                .data
+                .split(|byte| *byte == b'\n')
+                .find_map(|line| line.strip_prefix(b"tree "))
+                .ok_or_else(|| Error::fatal("commit has no tree"))?;
+            let tree_name = std::str::from_utf8(tree_line)
+                .map_err(|_| Error::fatal("invalid tree object name"))?;
+            ObjectId::from_hex(self.hash, tree_name)?
+        } else if object.kind == ObjectKind::Tree {
+            oid
+        } else {
+            return Err(Error::fatal(format!("{name} is not a tree")));
+        };
+        let mut entries = Vec::new();
+        self.flatten_tree(tree, &mut Vec::new(), &mut entries)?;
+        Ok(entries)
+    }
+
+    fn flatten_tree(
+        &self,
+        oid: ObjectId,
+        prefix: &mut Vec<u8>,
+        entries: &mut Vec<IndexEntry>,
+    ) -> Result<()> {
+        let object = self.read_object(&oid)?;
+        if object.kind != ObjectKind::Tree {
+            return Err(Error::fatal("object is not a tree"));
+        }
+        let mut at = 0;
+        while at < object.data.len() {
+            let mode_end = object.data[at..]
+                .iter()
+                .position(|byte| *byte == b' ')
+                .map(|size| at + size)
+                .ok_or_else(|| Error::fatal("corrupt tree object"))?;
+            let mode = u32::from_str_radix(
+                std::str::from_utf8(&object.data[at..mode_end])
+                    .map_err(|_| Error::fatal("corrupt tree object"))?,
+                8,
+            )
+            .map_err(|_| Error::fatal("corrupt tree object"))?;
+            let name_start = mode_end + 1;
+            let nul = object.data[name_start..]
+                .iter()
+                .position(|byte| *byte == 0)
+                .map(|size| name_start + size)
+                .ok_or_else(|| Error::fatal("corrupt tree object"))?;
+            let name = &object.data[name_start..nul];
+            let id_start = nul + 1;
+            let id_end = id_start + self.hash.size();
+            let child = ObjectId::from_bytes(
+                self.hash,
+                object
+                    .data
+                    .get(id_start..id_end)
+                    .ok_or_else(|| Error::fatal("corrupt tree object"))?,
+            )?;
+            let old_len = prefix.len();
+            if !prefix.is_empty() {
+                prefix.push(b'/');
+            }
+            prefix.extend_from_slice(name);
+            if mode & 0o170000 == MODE_TREE {
+                self.flatten_tree(child, prefix, entries)?;
+            } else {
+                entries.push(IndexEntry {
+                    ctime_seconds: 0,
+                    ctime_nanoseconds: 0,
+                    mtime_seconds: 0,
+                    mtime_nanoseconds: 0,
+                    dev: 0,
+                    ino: 0,
+                    mode,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    oid: child,
+                    flags: EntryFlags::default(),
+                    path: prefix.clone(),
+                });
+            }
+            prefix.truncate(old_len);
+            at = id_end;
+        }
+        Ok(())
+    }
+
+    /// Build and write a tree object from a fully merged index.
+    pub fn write_tree_from_index(&self, index: &Index, missing_ok: bool) -> Result<ObjectId> {
+        if index.entries.iter().any(|entry| entry.stage() != 0) {
+            return Err(Error::fatal("index contains unmerged entries"));
+        }
+        let mut root = TreeNode::default();
+        for entry in &index.entries {
+            let mut node = &mut root;
+            let parts: Vec<&[u8]> = entry.path.split(|byte| *byte == b'/').collect();
+            if parts.iter().any(|part| part.is_empty()) {
+                return Err(Error::fatal("invalid path in index"));
+            }
+            for part in &parts[..parts.len() - 1] {
+                node = node.directories.entry(part.to_vec()).or_default();
+            }
+            if node.files.contains_key(parts[parts.len() - 1])
+                || node.directories.contains_key(parts[parts.len() - 1])
+            {
+                return Err(Error::fatal("cannot write tree: entry appears twice"));
+            }
+            if !missing_ok {
+                let object = self
+                    .read_object(&entry.oid)
+                    .map_err(|_| Error::fatal(format!("missing blob object '{}'", entry.oid)))?;
+                if object.kind != ObjectKind::Blob && entry.mode & 0o170000 != 0o160000 {
+                    return Err(Error::fatal("invalid object type for tree entry"));
+                }
+            }
+            node.files
+                .insert(parts[parts.len() - 1].to_vec(), (entry.mode, entry.oid));
+        }
+        self.write_tree_node(&root, missing_ok)
+    }
+
+    fn write_tree_node(&self, node: &TreeNode, _missing_ok: bool) -> Result<ObjectId> {
+        let mut children = Vec::<(Vec<u8>, u32, ObjectId)>::new();
+        for (name, (mode, oid)) in &node.files {
+            children.push((name.clone(), *mode, *oid));
+        }
+        for (name, child) in &node.directories {
+            children.push((
+                name.clone(),
+                MODE_TREE,
+                self.write_tree_node(child, _missing_ok)?,
+            ));
+        }
+        children.sort_by(|left, right| {
+            let mut left_name = left.0.clone();
+            let mut right_name = right.0.clone();
+            if left.1 & 0o170000 == MODE_TREE {
+                left_name.push(b'/');
+            }
+            if right.1 & 0o170000 == MODE_TREE {
+                right_name.push(b'/');
+            }
+            left_name.cmp(&right_name)
+        });
+        let mut data = Vec::new();
+        for (name, mode, oid) in children {
+            data.extend_from_slice(format!("{:o}", mode).as_bytes());
+            data.push(b' ');
+            data.extend_from_slice(&name);
+            data.push(0);
+            data.extend_from_slice(oid.as_bytes());
+        }
+        self.write_object(&GitObject {
+            kind: ObjectKind::Tree,
+            data,
+        })
+    }
+}
+
+#[derive(Default)]
+struct TreeNode {
+    files: BTreeMap<Vec<u8>, (u32, ObjectId)>,
+    directories: BTreeMap<Vec<u8>, TreeNode>,
+}
+
+/// Read a work-tree path as a Git blob, retaining symlink targets as blob data.
+pub fn read_worktree_file(
+    path: &Path,
+    file_mode: bool,
+    symlinks: bool,
+) -> Result<(Vec<u8>, u32, fs::Metadata)> {
+    let metadata = fs::symlink_metadata(path)?;
+    let (data, mode) = if metadata.file_type().is_symlink() && symlinks {
+        (path_bytes(&fs::read_link(path)?), MODE_SYMLINK)
+    } else if metadata.is_file() || metadata.file_type().is_symlink() {
+        let data = fs::read(path)?;
+        let mode = if metadata.file_type().is_symlink() {
+            MODE_REGULAR
+        } else if file_mode && is_executable(&metadata) {
+            MODE_EXECUTABLE
+        } else {
+            MODE_REGULAR
+        };
+        (data, mode)
+    } else {
+        return Err(Error::fatal("not a regular file"));
+    };
+    Ok((data, mode, metadata))
+}
+
+/// Fill index stat fields from metadata after a successful content read.
+pub fn apply_stat(entry: &mut IndexEntry, metadata: &fs::Metadata) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        entry.ctime_seconds = metadata.ctime().max(0) as u32;
+        entry.ctime_nanoseconds = metadata.ctime_nsec().max(0) as u32;
+        entry.mtime_seconds = metadata.mtime().max(0) as u32;
+        entry.mtime_nanoseconds = metadata.mtime_nsec().max(0) as u32;
+        entry.dev = metadata.dev() as u32;
+        entry.ino = metadata.ino() as u32;
+        entry.uid = metadata.uid();
+        entry.gid = metadata.gid();
+        entry.size = metadata.len().min(u64::from(u32::MAX)) as u32;
+    }
+    #[cfg(not(unix))]
+    {
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+        if let Some(modified) = modified {
+            entry.mtime_seconds = modified.as_secs().min(u64::from(u32::MAX)) as u32;
+            entry.mtime_nanoseconds = modified.subsec_nanos();
+        }
+        entry.size = metadata.len().min(u64::from(u32::MAX)) as u32;
+    }
+}
+
+/// Compare cached stat data to the work tree, checking content whenever stat
+/// data matches so same-timestamp/size updates cannot evade the racy check.
+pub fn entry_matches_worktree(
+    entry: &IndexEntry,
+    path: &Path,
+    file_mode: bool,
+    symlinks: bool,
+) -> Result<bool> {
+    let Ok((data, mode, metadata)) = read_worktree_file(path, file_mode, symlinks) else {
+        return Ok(false);
+    };
+    let mut current = entry.clone();
+    apply_stat(&mut current, &metadata);
+    current.mode = mode;
+    if !file_mode && entry.mode & 0o170000 == 0o100000 {
+        current.mode = entry.mode;
+    }
+    if current.mode != entry.mode {
+        return Ok(false);
+    }
+    // Hash even on an exact stat match: this is conservative and handles racy
+    // timestamps without relying on timestamp granularity.
+    Ok(entry.oid
+        == GitObject {
+            kind: ObjectKind::Blob,
+            data,
+        }
+        .oid(entry.oid.kind()))
+}
+
+/// Create a working-tree file or symlink from a blob object.
+pub fn checkout_blob(
+    path: &Path,
+    entry: &IndexEntry,
+    data: &[u8],
+    symlinks: bool,
+    force: bool,
+) -> Result<()> {
+    if entry.mode & 0o170000 == 0o160000 {
+        return Err(Error::fatal("cannot checkout submodule"));
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if path.exists() || fs::symlink_metadata(path).is_ok() {
+        if !force {
+            return Err(Error::fatal(format!(
+                "{} already exists, no checkout",
+                path.display()
+            )));
+        }
+        if fs::symlink_metadata(path)?.is_dir() {
+            fs::remove_dir_all(path)?;
+        } else {
+            fs::remove_file(path)?;
+        }
+    }
+    if entry.mode & 0o170000 == MODE_SYMLINK && symlinks {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(os_string(data), path)?;
+        #[cfg(not(unix))]
+        fs::write(path, data)?;
+    } else {
+        fs::write(path, data)?;
+        #[cfg(unix)]
+        if entry.mode & 0o111 != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn worktree_path(root: &Path, index_path: &[u8]) -> PathBuf {
+    root.join(os_string(index_path))
+}
+
+fn configured_index_version(repo: &Repository) -> Result<u32> {
+    if let Some(value) = env::var_os("GIT_INDEX_VERSION") {
+        let text = value.to_string_lossy();
+        return text
+            .parse()
+            .map_err(|_| Error::fatal("invalid GIT_INDEX_VERSION"));
+    }
+    let config = Config::read_all(Some(repo))?;
+    config
+        .value("index.version")
+        .map(|value| {
+            value
+                .parse()
+                .map_err(|_| Error::fatal("invalid index.version"))
+        })
+        .unwrap_or(Ok(2))
+}
+
+fn skip_hash_enabled(repo: &Repository) -> Result<bool> {
+    Ok(Config::read_all(Some(repo))?
+        .value("index.skipHash")
+        .is_some_and(crate::config::is_true))
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    path.as_os_str().as_bytes().to_vec()
+}
+#[cfg(not(unix))]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().as_bytes().to_vec()
+}
+
+#[cfg(unix)]
+fn os_string(bytes: &[u8]) -> std::ffi::OsString {
+    std::ffi::OsString::from_vec(bytes.to_vec())
+}
+#[cfg(not(unix))]
+fn os_string(bytes: &[u8]) -> std::ffi::OsString {
+    std::ffi::OsString::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+#[cfg(unix)]
+fn is_executable(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+#[cfg(not(unix))]
+fn is_executable(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+/// Return the canonical index mode for a regular work-tree file.
+pub fn regular_mode(executable: bool) -> u32 {
+    if executable {
+        MODE_EXECUTABLE
+    } else {
+        MODE_REGULAR
+    }
+}
+
+#[allow(dead_code)]
+pub fn hash_kind(repo: &Repository) -> HashKind {
+    repo.hash
+}
+
+/// Unix path bytes for CLI pathspecs.
+#[cfg(unix)]
+pub fn os_bytes(path: &std::ffi::OsStr) -> &[u8] {
+    path.as_bytes()
+}
+#[cfg(not(unix))]
+pub fn os_bytes(path: &std::ffi::OsStr) -> &[u8] {
+    path.to_str().unwrap_or("").as_bytes()
+}
+
+/// Current worktree path, or a fatal error for bare repositories.
+pub fn require_worktree(repo: &Repository) -> Result<&Path> {
+    repo.worktree
+        .as_deref()
+        .ok_or_else(|| Error::fatal("this operation must be run in a work tree"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(label: &str) -> PathBuf {
+        env::temp_dir().join(format!("ori-worktree-{label}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn content_check_catches_same_size_worktree_edits() {
+        let path = temp_path("racy");
+        let _ = fs::remove_file(&path);
+        fs::write(&path, b"old\n").unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        let mut entry = IndexEntry {
+            ctime_seconds: 0,
+            ctime_nanoseconds: 0,
+            mtime_seconds: 0,
+            mtime_nanoseconds: 0,
+            dev: 0,
+            ino: 0,
+            mode: MODE_REGULAR,
+            uid: 0,
+            gid: 0,
+            size: 4,
+            oid: GitObject {
+                kind: ObjectKind::Blob,
+                data: b"old\n".to_vec(),
+            }
+            .oid(HashKind::Sha1),
+            flags: EntryFlags::default(),
+            path: b"file".to_vec(),
+        };
+        apply_stat(&mut entry, &metadata);
+        fs::write(&path, b"new\n").unwrap();
+        assert!(!entry_matches_worktree(&entry, &path, true, true).unwrap());
+        let _ = fs::remove_file(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_worktree_content_is_the_link_target() {
+        use std::os::unix::fs::symlink;
+        let path = temp_path("symlink");
+        let _ = fs::remove_file(&path);
+        symlink("target", &path).unwrap();
+        let (data, mode, _) = read_worktree_file(&path, true, true).unwrap();
+        assert_eq!(data, b"target");
+        assert_eq!(mode, MODE_SYMLINK);
+        let _ = fs::remove_file(path);
+    }
+}

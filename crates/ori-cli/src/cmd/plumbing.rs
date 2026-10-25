@@ -424,6 +424,26 @@ pub fn cat_file(args: &[OsString]) -> Result<()> {
 }
 
 pub fn resolve_object_name(repo: &Repository, name: &str) -> Result<ori_core::ObjectId> {
+    if let Some(index_spec) = name.strip_prefix(':') {
+        let (stage, path) = if let Some((stage, path)) = index_spec.split_once(':')
+            && !stage.is_empty()
+            && stage.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            (
+                stage
+                    .parse::<u8>()
+                    .map_err(|_| Error::fatal("invalid index stage"))?,
+                path,
+            )
+        } else {
+            (0, index_spec)
+        };
+        let index = repo.read_index()?;
+        return index
+            .find(path.as_bytes(), stage)
+            .map(|entry| entry.oid)
+            .ok_or_else(|| Error::fatal(format!("path '{}' is not in the index", path)));
+    }
     if let Some(base) = name.strip_suffix("^{tree}") {
         let oid = repo.resolve_ref(base)?;
         let object = repo.read_object(&oid)?;

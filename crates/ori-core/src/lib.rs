@@ -19,6 +19,7 @@ pub mod pathspec;
 pub mod refs;
 pub mod repo;
 pub mod wildmatch;
+pub mod worktree;
 
 pub use error::{Error, Result};
 pub use oid::ObjectId;

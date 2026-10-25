@@ -290,15 +290,26 @@ fn run_with_depth(mut args: Vec<OsString>, depth: usize) -> Result<()> {
 fn is_builtin(name: &str) -> bool {
     matches!(
         name,
-        "init"
-            | "hash-object"
+        "add"
+            | "branch"
             | "cat-file"
+            | "check-attr"
+            | "check-ignore"
+            | "checkout-index"
+            | "clean"
+            | "config"
+            | "hash-object"
+            | "init"
+            | "ls-files"
+            | "mv"
+            | "read-tree"
             | "rev-parse"
+            | "rm"
             | "show-ref"
             | "symbolic-ref"
-            | "branch"
-            | "config"
+            | "update-index"
             | "version"
+            | "write-tree"
     )
 }
 fn executable_dir() -> PathBuf {
