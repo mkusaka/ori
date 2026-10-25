@@ -1473,15 +1473,29 @@ pub fn check_ignore(args: &[OsString]) -> Result<()> {
         root: root.to_path_buf(),
     };
     let options = ignore_options(&repo)?;
+    let prefix = env::current_dir()
+        .ok()
+        .and_then(|cwd| {
+            cwd.strip_prefix(root)
+                .ok()
+                .map(|p| os_bytes(p.as_os_str()).to_vec())
+        })
+        .unwrap_or_default();
+    let root_bytes = os_bytes(root.as_os_str()).to_vec();
     let mut any = false;
     let mut process_path = |arg: &OsStr| -> Result<()> {
-        let path = normalize_arg(arg);
-        let tracked = index.entries.iter().any(|e| e.path == path);
+        let typed = normalize_arg(arg);
+        let full = ori_core::pathspec::prefix_path(os_bytes(arg), &prefix, &root_bytes)?;
+        let is_dir = root
+            .join(<OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&full))
+            .is_dir();
+        let tracked = index.entries.iter().any(|e| e.path == full);
         let result = if tracked && !no_index {
             None
         } else {
-            ignore_match(&provider, &path, false, &options)
+            ignore_match(&provider, &full, is_dir, &options)
         };
+        let path = if arg.is_empty() { full.clone() } else { typed };
         let ignored = result.as_ref().is_some_and(|m| m.ignored);
         any |= ignored;
         if quiet {

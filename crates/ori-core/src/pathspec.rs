@@ -268,20 +268,42 @@ fn parse_requirements(input: &[u8]) -> Vec<Requirement> {
         .collect()
 }
 
+/// Resolve a literal path argument given relative to `prefix` (the current
+/// directory inside the work tree) to a repository-relative path.
+pub fn prefix_path(path: &[u8], prefix: &[u8], repository_root: &[u8]) -> Result<Vec<u8>> {
+    join_prefix(path, path, false, prefix, repository_root)
+}
+
 fn resolve_pattern(item: &Item, prefix: &[u8], repository_root: &[u8]) -> Result<Vec<u8>> {
     if item.original == b":" && item.pattern.is_empty() {
         return Ok(Vec::new());
     }
+    join_prefix(
+        &item.original,
+        &item.pattern,
+        item.top,
+        prefix,
+        repository_root,
+    )
+}
+
+fn join_prefix(
+    original: &[u8],
+    pattern: &[u8],
+    top: bool,
+    prefix: &[u8],
+    repository_root: &[u8],
+) -> Result<Vec<u8>> {
     let mut combined = Vec::new();
-    if !item.top && !prefix.is_empty() {
+    if !top && !prefix.is_empty() {
         combined.extend_from_slice(prefix.strip_suffix(b"/").unwrap_or(prefix));
         combined.push(b'/');
     }
-    let mut pattern = item.pattern.as_slice();
-    if item.top && pattern.first() == Some(&b'/') {
+    let mut pattern = pattern;
+    if top && pattern.first() == Some(&b'/') {
         pattern = &pattern[1..];
-    } else if !item.top && pattern.first() == Some(&b'/') {
-        return Err(outside_error(&item.original, repository_root));
+    } else if !top && pattern.first() == Some(&b'/') {
+        return Err(outside_error(original, repository_root));
     }
     combined.extend_from_slice(pattern);
 
@@ -292,7 +314,7 @@ fn resolve_pattern(item: &Item, prefix: &[u8], repository_root: &[u8]) -> Result
             b"" | b"." => {}
             b".." => {
                 if parts.pop().is_none() {
-                    return Err(outside_error(&item.original, repository_root));
+                    return Err(outside_error(original, repository_root));
                 }
             }
             _ => parts.push(part),

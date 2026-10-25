@@ -81,3 +81,17 @@ fn rm_and_mv_update_both_worktree_and_index() {
     twin.both("", &["ls-files"]);
     twin.assert_same_state("");
 }
+
+#[test]
+fn check_ignore_resolves_dot_inside_an_ignored_subdirectory() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"]);
+    t.write("repo/.gitignore", "ignored_dir/\n");
+    t.mkdir("repo/ignored_dir");
+    t.both("repo/ignored_dir", &["check-ignore", "-q", "."]);
+    t.both("repo/ignored_dir", &["check-ignore", "-v", "."]);
+    t.both(
+        "repo/ignored_dir",
+        &["check-ignore", "-v", "../.gitignore", "x"],
+    );
+}
