@@ -32,7 +32,8 @@ pub fn checkout(args: &[OsString]) -> Result<()> {
     }
     if args.len() == 1 && !args[0].to_string_lossy().starts_with('-') {
         let repo = Repository::discover()?;
-        if repo.resolve_ref(&args[0].to_string_lossy()).is_err() {
+        let revision = format!("{}^{{commit}}", args[0].to_string_lossy());
+        if ori_core::revision::resolve(&repo, &revision).is_err() {
             return restore_paths(&[OsString::from("--"), args[0].clone()]);
         }
     }
@@ -163,6 +164,21 @@ fn switch_impl(args: &[OsString], checkout: bool) -> Result<()> {
         }
         return Ok(());
     }
+    if detach && create.is_none() && positionals.is_empty() {
+        let target = old_oid.ok_or_else(|| Error::fatal("You are on a branch yet to be born"))?;
+        repo.set_detached_head(target)?;
+        if !quiet {
+            feedback(
+                checkout,
+                &format!(
+                    "HEAD is now at {} {}",
+                    short_oid(target),
+                    commit_title(&repo, target)
+                ),
+            );
+        }
+        return Ok(());
+    }
     let target_name = if let Some((name, _)) = &create {
         name.clone()
     } else {
@@ -261,7 +277,14 @@ fn switch_impl(args: &[OsString], checkout: bool) -> Result<()> {
     if let Some((name, replace)) = &create {
         repo.create_branch_ref(name, target, *replace)?;
     }
-    if detach {
+    let branch_ref = if target_name.starts_with("refs/heads/") {
+        target_name.clone()
+    } else {
+        format!("refs/heads/{target_name}")
+    };
+    let detach_target =
+        detach || (create.is_none() && repo.resolve_ref(&branch_ref).ok() != Some(target));
+    if detach_target {
         repo.set_detached_head(target)?;
     } else if let Some((name, _)) = &create {
         repo.set_symbolic_head(&format!("refs/heads/{name}"))?;
@@ -269,7 +292,7 @@ fn switch_impl(args: &[OsString], checkout: bool) -> Result<()> {
         repo.set_symbolic_head(&format!("refs/heads/{target_name}"))?;
     }
     if !quiet {
-        if detach {
+        if detach_target {
             let text = commit_title(&repo, target);
             feedback(
                 checkout,
@@ -303,6 +326,7 @@ fn restore_paths(args: &[OsString]) -> Result<()> {
         .iter()
         .find(|arg| !arg.to_string_lossy().starts_with('-'))
     {
+        restore_args.push(OsString::from("--staged"));
         restore_args.push(OsString::from(format!(
             "--source={}",
             source.to_string_lossy()
@@ -375,7 +399,8 @@ fn restore_impl(args: &[OsString]) -> Result<()> {
     let root = require_worktree(&repo)?.to_path_buf();
     let mut index = repo.read_index()?;
     let source_entries = if let Some(name) = source {
-        repo.read_tree_entries(&name)?
+        let tree = ori_core::revision::resolve(&repo, &format!("{name}^{{tree}}"))?;
+        repo.read_tree_entries(&tree.to_hex())?
     } else if staged || ours || theirs {
         repo.read_tree_entries("HEAD").unwrap_or_default()
     } else {
