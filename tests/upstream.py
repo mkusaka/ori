@@ -205,7 +205,10 @@ def main() -> int:
         f"{attributable} above the null-candidate floor"
     )
     for name, lost in sorted(regressions.items()):
-        print(f"REGRESSION {name}: {format_ranges(lost)}")
+        vacuous = lost & floor.get(name, set())
+        real = lost - vacuous
+        detail = f"real {format_ranges(real) or '-'}; vacuous {format_ranges(vacuous) or '-'}"
+        print(f"REGRESSION {name}: {format_ranges(lost)} ({detail})")
     if tainted:
         print("AUDIT: passes discarded for scripts that reached a C git-* program: " + " ".join(sorted(tainted)))
     if args.update_baseline and not regressions:
