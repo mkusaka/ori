@@ -3,6 +3,7 @@ pub mod branch;
 pub mod check_attr;
 pub mod check_ignore;
 pub mod check_ref_format;
+pub mod checkout;
 pub mod checkout_index;
 pub mod clean;
 pub mod commit;
@@ -16,12 +17,12 @@ pub mod options;
 pub mod pack_refs;
 pub mod plumbing;
 pub mod read_tree;
-pub mod ref_commands;
 pub mod reflog;
 pub mod refs;
 pub mod rev_parse;
 pub mod revision_names;
 pub mod rm;
+pub mod status;
 pub mod symbolic_ref;
 pub mod tag;
 pub mod tree_commands;
@@ -29,7 +30,6 @@ pub mod update_index;
 pub mod update_ref;
 pub mod worktree;
 pub mod write_tree;
-
 use ori_core::{Error, Result};
 use std::ffi::OsString;
 
@@ -43,6 +43,7 @@ const COMMANDS: &[(&str, Handler)] = &[
     ("check-attr", check_attr::run),
     ("check-ignore", check_ignore::run),
     ("check-ref-format", check_ref_format::run),
+    ("checkout", checkout::checkout),
     ("checkout-index", checkout_index::run),
     ("clean", clean::run),
     ("commit", commit::run),
@@ -64,11 +65,15 @@ const COMMANDS: &[(&str, Handler)] = &[
     ("read-tree", read_tree::run),
     ("reflog", reflog::run),
     ("refs", refs::run),
+    ("reset", checkout::reset),
+    ("restore", checkout::restore),
     ("rev-list", history_commands::rev_list),
     ("rev-parse", rev_parse::run),
     ("rm", rm::run),
     ("show", |args| history_commands::log(args, true)),
     ("show-ref", plumbing::show_ref),
+    ("status", status::run),
+    ("switch", checkout::switch),
     ("symbolic-ref", symbolic_ref::run),
     ("tag", tag::run),
     ("update-index", update_index::run),
