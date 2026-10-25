@@ -11,7 +11,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
         return Err(usage("subcommand is required"));
     };
     match subcommand {
-        "list" => super::for_each_ref::run(&args[1..]),
+        "list" => super::for_each_ref::run_args(&args[1..]),
         "exists" => {
             if args.len() != 2 {
                 return Err(usage("refs exists requires a refname"));

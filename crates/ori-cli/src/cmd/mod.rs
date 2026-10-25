@@ -139,7 +139,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "for-each-ref",
-        handler: Handler::Raw(for_each_ref::run),
+        handler: Handler::Parsed {
+            options: for_each_ref::OPTIONS,
+            usage: for_each_ref::USAGE,
+            flags: ParseFlags::empty(),
+            run: for_each_ref::run,
+        },
     },
     CommandEntry {
         name: "hash-object",
@@ -300,7 +305,7 @@ mod tests {
 
     #[test]
     fn migrated_commands_use_the_declarative_registry() {
-        for name in ["branch", "commit", "init"] {
+        for name in ["branch", "commit", "for-each-ref", "init"] {
             let entry = super::COMMANDS
                 .iter()
                 .find(|entry| entry.name == name)

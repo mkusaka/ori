@@ -1,11 +1,123 @@
-use std::cmp::Ordering;
-use std::ffi::OsString;
-
 use ori_core::ObjectId;
 use ori_core::object::ObjectKind;
 use ori_core::repo::Repository;
 use ori_core::wildmatch::{WM_CASEFOLD, wildmatch_str};
 use ori_core::{Error, Result};
+use std::cmp::Ordering;
+use std::ffi::OsString;
+
+use super::options::{
+    DeclarativeOption as Opt, OptionKind, ParseFlags, ParsedArgs, parse_declarative,
+};
+
+pub(super) const USAGE: &str = "usage: git for-each-ref [<options>] [<pattern>...]";
+pub(super) const OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::string(
+        None,
+        "format",
+        "format",
+        true,
+        "format to use for the output",
+    ),
+    Opt::new(
+        None,
+        Some("count"),
+        OptionKind::Integer {
+            unit_suffixes: true,
+        },
+        true,
+        Some("n"),
+        "show only <n> matched refs",
+    ),
+    Opt::string_list(None, "sort", "key", true, "field name to sort on"),
+    Opt::string(
+        None,
+        "points-at",
+        "object",
+        true,
+        "print only refs which points at the given object",
+    ),
+    Opt::string_list(
+        None,
+        "exclude",
+        "pattern",
+        true,
+        "exclude refs which match pattern",
+    ),
+    Opt::string(
+        None,
+        "start-after",
+        "marker",
+        true,
+        "start iteration after the provided marker",
+    ),
+    Opt::boolean(
+        Some('s'),
+        "shell",
+        true,
+        "quote placeholders suitably for shells",
+    ),
+    Opt::boolean(
+        Some('p'),
+        "perl",
+        true,
+        "quote placeholders suitably for perl",
+    ),
+    Opt::boolean(
+        None,
+        "python",
+        true,
+        "quote placeholders suitably for python",
+    ),
+    Opt::boolean(None, "tcl", true, "quote placeholders suitably for Tcl"),
+    Opt::boolean(
+        None,
+        "ignore-case",
+        true,
+        "sorting and filtering are case insensitive",
+    ),
+    Opt::boolean(
+        None,
+        "omit-empty",
+        true,
+        "do not output a newline after empty formatted refs",
+    ),
+    Opt::boolean(
+        None,
+        "include-root-refs",
+        true,
+        "also include HEAD ref and pseudorefs",
+    ),
+    Opt::optional(
+        None,
+        "merged",
+        "commit",
+        false,
+        "print only refs that are merged",
+    ),
+    Opt::optional(
+        None,
+        "no-merged",
+        "commit",
+        false,
+        "print only refs that are not merged",
+    ),
+    Opt::optional(
+        None,
+        "contains",
+        "commit",
+        false,
+        "print only refs which contain the commit",
+    ),
+    Opt::optional(
+        None,
+        "no-contains",
+        "commit",
+        false,
+        "print only refs which don't contain the commit",
+    ),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Quote {
@@ -30,7 +142,19 @@ struct Options {
     start_after: Option<String>,
 }
 
-pub fn run(args: &[OsString]) -> Result<()> {
+pub fn run_args(args: &[OsString]) -> Result<()> {
+    run(parse_declarative(
+        args,
+        OPTIONS,
+        USAGE,
+        ParseFlags::empty(),
+    )?)
+}
+
+pub fn run(parsed: ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{USAGE}\n")));
+    }
     let repo = Repository::discover()?;
     let mut options = Options {
         format: "%(objectname) %(objecttype)\t%(refname)".into(),
@@ -45,79 +169,58 @@ pub fn run(args: &[OsString]) -> Result<()> {
         include_root: false,
         start_after: None,
     };
-    let mut i = 0;
-    let mut end = false;
-    while i < args.len() {
-        let arg = args[i].to_string_lossy();
-        if !end && arg == "--" {
-            end = true;
-            i += 1;
-            continue;
-        }
-        if !end {
-            if let Some(v) = arg.strip_prefix("--format=") {
-                options.format = v.to_owned();
-            } else if arg == "--format" {
-                i += 1;
-                options.format = args
-                    .get(i)
-                    .ok_or_else(|| usage("--format requires a value"))?
-                    .to_string_lossy()
-                    .into_owned();
-            } else if let Some(v) = arg.strip_prefix("--count=") {
-                options.count = Some(parse_count(v)?);
-            } else if arg == "--count" {
-                i += 1;
-                options.count = Some(parse_count(&arg_string(args, i)?)?);
-            } else if let Some(v) = arg.strip_prefix("--sort=") {
-                options.sorts.push(v.to_owned());
-            } else if arg == "--sort" {
-                i += 1;
-                options.sorts.push(arg_string(args, i)?);
-            } else if let Some(v) = arg.strip_prefix("--points-at=") {
-                options.points_at = Some(resolve(&repo, v)?);
-            } else if arg == "--points-at" {
-                i += 1;
-                options.points_at = Some(resolve(&repo, &arg_string(args, i)?)?);
-            } else if let Some(v) = arg.strip_prefix("--exclude=") {
-                options.excludes.push(v.to_owned());
-            } else if arg == "--exclude" {
-                i += 1;
-                options.excludes.push(arg_string(args, i)?);
-            } else if let Some(v) = arg.strip_prefix("--start-after=") {
-                options.start_after = Some(v.to_owned());
-            } else if arg == "--shell" {
-                options.quote = Quote::Shell;
-            } else if arg == "--perl" {
-                options.quote = Quote::Perl;
-            } else if arg == "--python" {
-                options.quote = Quote::Python;
-            } else if arg == "--tcl" {
-                options.quote = Quote::Tcl;
-            } else if arg == "--ignore-case" {
-                options.ignore_case = true;
-            } else if arg == "--omit-empty" {
-                options.omit_empty = true;
-            } else if arg == "--include-root-refs" {
-                options.include_root = true;
-            } else if arg.starts_with("--merged")
-                || arg.starts_with("--no-merged")
-                || arg.starts_with("--contains")
-                || arg.starts_with("--no-contains")
-            {
+    if let Some(format) = parsed.value("format") {
+        options.format = format.to_string_lossy().into_owned();
+    }
+    if parsed.boolean("count") == Some(true) {
+        let count = parsed
+            .integer("count")
+            .ok_or_else(|| usage("invalid count"))?;
+        options.count = Some(usize::try_from(count).map_err(|_| usage("invalid count"))?);
+    }
+    options.sorts = parsed
+        .values("sort")
+        .iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect();
+    options.excludes = parsed
+        .values("exclude")
+        .iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect();
+    options.points_at = parsed
+        .value("points-at")
+        .map(|value| resolve(&repo, &value.to_string_lossy()))
+        .transpose()?;
+    options.start_after = parsed
+        .value("start-after")
+        .map(|value| value.to_string_lossy().into_owned());
+    options.ignore_case = parsed.is_set("ignore-case");
+    options.omit_empty = parsed.is_set("omit-empty");
+    options.include_root = parsed.is_set("include-root-refs");
+    for item in &parsed.options {
+        match item.name.as_str() {
+            "shell" if !item.negated => options.quote = Quote::Shell,
+            "shell" => options.quote = Quote::None,
+            "perl" if !item.negated => options.quote = Quote::Perl,
+            "perl" => options.quote = Quote::None,
+            "python" if !item.negated => options.quote = Quote::Python,
+            "python" => options.quote = Quote::None,
+            "tcl" if !item.negated => options.quote = Quote::Tcl,
+            "tcl" => options.quote = Quote::None,
+            "merged" | "no-merged" | "contains" | "no-contains" => {
                 return Err(Error::fatal(
                     "revision reachability filters are not supported by this build",
                 ));
-            } else if arg.starts_with('-') {
-                return Err(usage(format!("unknown option `{arg}'")));
-            } else {
-                options.patterns.push(arg.to_string());
             }
-        } else {
-            options.patterns.push(arg.to_string());
+            _ => {}
         }
-        i += 1;
     }
+    options.patterns = parsed
+        .arguments
+        .iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect();
     if options.start_after.is_some() && (!options.sorts.is_empty() || !options.patterns.is_empty())
     {
         return Err(usage(
@@ -162,14 +265,6 @@ pub fn run(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-fn arg_string(args: &[OsString], index: usize) -> Result<String> {
-    args.get(index)
-        .map(|v| v.to_string_lossy().into_owned())
-        .ok_or_else(|| usage("option requires a value"))
-}
-fn parse_count(value: &str) -> Result<usize> {
-    value.parse().map_err(|_| usage("invalid count"))
-}
 fn resolve(repo: &Repository, value: &str) -> Result<ObjectId> {
     super::plumbing::resolve_object_name(repo, value)
 }

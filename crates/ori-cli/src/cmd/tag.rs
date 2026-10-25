@@ -216,7 +216,7 @@ fn list_tags(
                 .map(|sort| OsString::from(format!("--sort={sort}"))),
         );
         args.extend(patterns.iter().map(OsString::from));
-        return super::for_each_ref::run(&args);
+        return super::for_each_ref::run_args(&args);
     }
     let config_sorts = if sorts.is_empty() {
         Config::read_all(Some(repo))?
