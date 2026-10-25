@@ -1,36 +1,93 @@
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet};
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::ObjectId;
 use crate::Result;
+use crate::config::{Config, is_true};
+use crate::ident::{IdentityRole, build_identity};
 use crate::repo::Repository;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefValue {
+    Oid(ObjectId),
+    Symbolic(String),
+}
+
+impl RefValue {
+    fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Oid(oid) => format!("{oid}\n").into_bytes(),
+            Self::Symbolic(target) => format!("ref: {target}\n").into_bytes(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpectedValue {
+    Any,
+    Exists,
+    Missing,
+    Oid(ObjectId),
+    Symbolic(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct RefChange {
+    pub name: String,
+    pub new_value: Option<RefValue>,
+    pub expected: ExpectedValue,
+    pub verify_only: bool,
+    pub no_deref: bool,
+    pub create_reflog: bool,
+}
+
+impl RefChange {
+    pub fn update(name: impl Into<String>, new_value: RefValue) -> Self {
+        Self {
+            name: name.into(),
+            new_value: Some(new_value),
+            expected: ExpectedValue::Any,
+            verify_only: false,
+            no_deref: false,
+            create_reflog: false,
+        }
+    }
+}
+
 impl Repository {
+    /// Resolve a revision/ref name to an object id. Ref names are searched in
+    /// Git's DWIM order after exact fully-qualified names.
     pub fn resolve_ref(&self, name: &str) -> Result<ObjectId> {
         self.resolve_ref_with_depth(name, 0)
     }
 
     fn resolve_ref_with_depth(&self, name: &str, depth: usize) -> Result<ObjectId> {
+        self.resolve_ref_with_namespace(name, depth, true)
+    }
+
+    fn resolve_ref_with_namespace(
+        &self,
+        name: &str,
+        depth: usize,
+        namespace: bool,
+    ) -> Result<ObjectId> {
         if depth > 16 {
             return Err("symbolic ref cycle".into());
         }
         if name.len() == self.hash.size() * 2 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
             return ObjectId::from_hex(self.hash, name);
         }
-        if (4..self.hash.size() * 2).contains(&name.len())
-            && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            return self.resolve_object_prefix(name);
-        }
-        if name == "HEAD" {
-            return self.read_ref_file(&self.git_dir.join("HEAD"), depth);
-        }
-        let names = if name.starts_with("refs/") {
-            vec![name.to_string()]
+        // DWIM order from gitrevisions(7).
+        let candidates = if name == "HEAD" || name.starts_with("refs/") {
+            vec![name.to_owned()]
         } else {
             vec![
-                name.to_string(),
+                name.to_owned(),
                 format!("refs/{name}"),
                 format!("refs/tags/{name}"),
                 format!("refs/heads/{name}"),
@@ -38,80 +95,137 @@ impl Repository {
                 format!("refs/remotes/{name}/HEAD"),
             ]
         };
-        for candidate in names {
-            if candidate
-                .split('/')
-                .any(|component| component == ".." || component.is_empty())
-                || candidate.starts_with('/')
+        for candidate in candidates {
+            if candidate.starts_with('/')
+                || candidate
+                    .split('/')
+                    .any(|component| component == ".." || component.is_empty())
             {
                 continue;
             }
-            if candidate.starts_with("refs/") && !valid_ref_path(&candidate) {
+            let Some(value) = self.read_ref_value_with_namespace(&candidate, namespace)? else {
                 continue;
+            };
+            match value {
+                RefValue::Oid(oid) => return Ok(oid),
+                RefValue::Symbolic(target) => {
+                    let follow_namespace = namespace && candidate != "HEAD";
+                    return self.resolve_ref_with_namespace(&target, depth + 1, follow_namespace);
+                }
             }
-            let path = self.common_dir.join(&candidate);
-            if path.is_file() {
-                return self.read_ref_file(&path, depth);
-            }
-            if let Some(value) = self.read_packed_ref(&candidate)? {
-                return ObjectId::from_hex(self.hash, &value);
-            }
+        }
+        if (4..self.hash.size() * 2).contains(&name.len())
+            && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return self.resolve_object_prefix(name);
         }
         Err(format!("unknown revision or path not in the working tree: '{name}'").into())
     }
 
-    fn read_ref_file(&self, path: &Path, depth: usize) -> Result<ObjectId> {
-        let data = fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let trimmed = data.trim();
-        if let Some(target) = trimmed.strip_prefix("ref: ") {
-            self.resolve_ref_with_depth(target, depth + 1)
-        } else {
-            ObjectId::from_hex(self.hash, trimmed)
-        }
+    /// Read a loose or packed ref without recursively following symbolic refs.
+    pub fn read_ref_value(&self, name: &str) -> Result<Option<RefValue>> {
+        self.read_ref_value_with_namespace(name, true)
     }
 
-    fn read_packed_ref(&self, name: &str) -> Result<Option<String>> {
-        let packed = self.common_dir.join("packed-refs");
+    fn read_ref_value_with_namespace(
+        &self,
+        name: &str,
+        namespace: bool,
+    ) -> Result<Option<RefValue>> {
+        if let Some(path) = self.ref_path_with_namespace(name, namespace)?
+            && let Ok(data) = fs::read(&path)
+        {
+            return parse_ref_value(&data, self.hash).map(Some);
+        }
+        if name == "HEAD" || !name.starts_with("refs/") {
+            return Ok(None);
+        }
+        let packed = self.packed_refs_path_with_namespace(namespace);
         if !packed.exists() {
             return Ok(None);
         }
-        for line in fs::read_to_string(packed)
+        for line in fs::read(&packed)
             .map_err(|e| e.to_string())?
-            .lines()
+            .split(|b| *b == b'\n')
         {
-            if line.starts_with('#') || line.starts_with('^') {
+            if line.starts_with(b"#") || line.starts_with(b"^") || line.is_empty() {
                 continue;
             }
-            if let Some((oid, key)) = line.split_once(' ')
-                && key.trim() == name
-            {
-                return Ok(Some(oid.to_owned()));
+            let Some(space) = line.iter().position(|byte| *byte == b' ') else {
+                continue;
+            };
+            if line[space + 1..] == *name.as_bytes() {
+                let oid = std::str::from_utf8(&line[..space]).map_err(|e| e.to_string())?;
+                return ObjectId::from_hex(self.hash, oid)
+                    .map(RefValue::Oid)
+                    .map(Some);
             }
         }
         Ok(None)
     }
 
+    /// Resolve a ref and return the terminal name and object id. This is used
+    /// by writers to implement the default symbolic-ref dereference behavior.
+    pub fn resolve_ref_target(&self, name: &str) -> Result<(String, ObjectId)> {
+        self.resolve_ref_target_depth(name, 0)
+    }
+
+    fn resolve_ref_target_depth(&self, name: &str, depth: usize) -> Result<(String, ObjectId)> {
+        if depth > 16 {
+            return Err("symbolic ref cycle".into());
+        }
+        match self.read_ref_value(name)? {
+            Some(RefValue::Oid(oid)) => Ok((name.to_owned(), oid)),
+            Some(RefValue::Symbolic(target)) => self.resolve_ref_target_depth(&target, depth + 1),
+            None => {
+                Err(format!("unknown revision or path not in the working tree: '{name}'").into())
+            }
+        }
+    }
+
+    /// Enumerate all refs below the active ref namespace, resolving symbolic
+    /// refs and preferring loose refs over packed refs.
     pub fn enumerate_refs(&self) -> Result<BTreeMap<String, ObjectId>> {
         let mut refs = BTreeMap::<String, ObjectId>::new();
-        let packed = self.common_dir.join("packed-refs");
+        let packed = self.packed_refs_path();
         if packed.exists() {
-            for line in fs::read_to_string(packed)
+            for line in fs::read(&packed)
                 .map_err(|e| e.to_string())?
-                .lines()
+                .split(|b| *b == b'\n')
             {
-                if line.starts_with('#') || line.starts_with('^') {
+                if line.starts_with(b"#") || line.starts_with(b"^") || line.is_empty() {
                     continue;
                 }
-                if let Some((oid, key)) = line.split_once(' ')
-                    && valid_ref_path(key.trim())
+                let Some(space) = line.iter().position(|byte| *byte == b' ') else {
+                    continue;
+                };
+                let (Ok(oid), Ok(name)) = (
+                    std::str::from_utf8(&line[..space]),
+                    std::str::from_utf8(&line[space + 1..]),
+                ) else {
+                    continue;
+                };
+                if valid_refname(name, false, false)
                     && let Ok(id) = ObjectId::from_hex(self.hash, oid)
                 {
-                    refs.insert(key.trim().to_owned(), id);
+                    refs.insert(name.to_owned(), id);
                 }
             }
         }
-        self.walk_ref_tree(&self.common_dir.join("refs"), "refs", &mut refs)?;
+        let root = self.refs_root();
+        self.walk_ref_tree(&root, "refs", &mut refs)?;
         Ok(refs)
+    }
+
+    /// Return all raw reference values, including symbolic refs.
+    pub fn enumerate_ref_values(&self) -> Result<BTreeMap<String, RefValue>> {
+        let mut values = BTreeMap::new();
+        for (name, oid) in self.enumerate_refs()? {
+            values.insert(name, RefValue::Oid(oid));
+        }
+        let root = self.refs_root();
+        self.walk_raw_refs(&root, "refs", &mut values)?;
+        Ok(values)
     }
 
     fn walk_ref_tree(
@@ -125,11 +239,9 @@ impl Repository {
         }
         for entry in fs::read_dir(folder).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
-            let name = entry
-                .file_name()
-                .to_str()
-                .ok_or("non-UTF-8 ref name not supported")?
-                .to_string();
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
             if name.ends_with(".lock") {
                 continue;
             }
@@ -137,20 +249,690 @@ impl Repository {
             let kind = entry.file_type().map_err(|e| e.to_string())?;
             if kind.is_dir() {
                 self.walk_ref_tree(&entry.path(), &key, output)?;
-            } else if kind.is_file() && valid_ref_path(&key) {
-                output.insert(key, self.read_ref_file(&entry.path(), 0)?);
+            } else if kind.is_file()
+                && valid_refname(&key, false, false)
+                && let Ok(value) = self.read_ref_value(&key)
+            {
+                if let Some(RefValue::Oid(oid)) = value {
+                    output.insert(key, oid);
+                } else if let Some(RefValue::Symbolic(target)) = value
+                    && let Ok(oid) = self.resolve_ref(&target)
+                {
+                    output.insert(key, oid);
+                }
             }
         }
         Ok(())
     }
+
+    fn walk_raw_refs(
+        &self,
+        folder: &Path,
+        prefix: &str,
+        output: &mut BTreeMap<String, RefValue>,
+    ) -> Result<()> {
+        if !folder.exists() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(folder).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.ends_with(".lock") {
+                continue;
+            }
+            let key = format!("{prefix}/{name}");
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if kind.is_dir() {
+                self.walk_raw_refs(&entry.path(), &key, output)?;
+            } else if kind.is_file()
+                && valid_refname(&key, false, false)
+                && let Ok(Some(value)) = self.read_ref_value(&key)
+            {
+                output.insert(key, value);
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply ref changes using exclusive per-ref lockfiles. All expected values
+    /// are checked before any lock is renamed into place.
+    pub fn apply_ref_transaction(
+        &self,
+        changes: &[RefChange],
+        message: Option<&str>,
+    ) -> Result<()> {
+        self.apply_ref_transaction_mode(changes, message, false)
+    }
+
+    /// Apply a ref transaction while suppressing automatic reflog creation.
+    /// Existing reflogs and explicitly requested reflogs are still updated.
+    pub fn apply_ref_transaction_mode(
+        &self,
+        changes: &[RefChange],
+        message: Option<&str>,
+        suppress_auto_reflog: bool,
+    ) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut resolved = Vec::with_capacity(changes.len());
+        let mut unique = HashSet::new();
+        for change in changes {
+            validate_refname_for_update(&change.name)?;
+            let actual_name = if change.no_deref {
+                change.name.clone()
+            } else if matches!(
+                self.read_ref_value(&change.name)?,
+                Some(RefValue::Symbolic(_))
+            ) {
+                self.resolve_ref_name(&change.name)?
+            } else {
+                change.name.clone()
+            };
+            if !unique.insert(actual_name.clone()) {
+                return Err(
+                    format!("multiple updates for ref '{}': cannot lock", actual_name).into(),
+                );
+            }
+            let path = self.ref_path(&actual_name)?.ok_or("invalid ref path")?;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut lock = acquire_lock(&suffix_path(&path, ".lock"))?;
+            let current = self.read_ref_value(&actual_name)?;
+            check_expected(&actual_name, &current, &change.expected)?;
+            if !change.verify_only
+                && let Some(value) = &change.new_value
+            {
+                let file = lock
+                    .file
+                    .as_mut()
+                    .expect("newly acquired ref lock has a file");
+                file.write_all(&value.encode()).map_err(|e| e.to_string())?;
+                file.sync_all().map_err(|e| e.to_string())?;
+            }
+            resolved.push(ResolvedChange {
+                original: change,
+                name: actual_name,
+                path,
+                old: current,
+                lock: Some(lock),
+            });
+        }
+
+        let mut packed_changed = false;
+        for item in &resolved {
+            if item.original.new_value.is_none() && !item.original.verify_only {
+                packed_changed |= self.packed_ref_exists(&item.name)?;
+            }
+        }
+        let mut packed_lock = if packed_changed {
+            Some(
+                self.lock_packed_refs_removing(
+                    resolved
+                        .iter()
+                        .filter(|r| r.original.new_value.is_none() && !r.original.verify_only)
+                        .map(|r| r.name.as_str()),
+                )?,
+            )
+        } else {
+            None
+        };
+
+        if !resolved.iter().all(|r| r.original.verify_only) {
+            self.run_reference_hook("prepared", &resolved)?;
+        }
+        for item in &mut resolved {
+            if let Some(mut lock) = item.lock.take() {
+                drop(lock.file.take());
+                if item.original.verify_only {
+                    fs::remove_file(&lock.path).map_err(|e| e.to_string())?;
+                } else if item.original.new_value.is_some() {
+                    fs::rename(&lock.path, &item.path).map_err(|e| e.to_string())?;
+                } else {
+                    fs::remove_file(&lock.path).map_err(|e| e.to_string())?;
+                    match fs::remove_file(&item.path) {
+                        Ok(()) => (),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                        Err(error) => return Err(error.to_string().into()),
+                    }
+                }
+            }
+        }
+        if let Some(mut lock) = packed_lock.take() {
+            drop(lock.file.take());
+            fs::rename(&lock.path, self.packed_refs_path()).map_err(|e| e.to_string())?;
+        }
+        for item in &resolved {
+            if item.original.verify_only {
+                continue;
+            }
+            if let Some(new_value) = &item.original.new_value {
+                self.maybe_log_ref(
+                    &item.name,
+                    item.old.as_ref(),
+                    Some(new_value),
+                    message,
+                    item.original.create_reflog,
+                    suppress_auto_reflog,
+                )?;
+            } else {
+                self.maybe_log_ref(
+                    &item.name,
+                    item.old.as_ref(),
+                    None,
+                    message,
+                    item.original.create_reflog,
+                    suppress_auto_reflog,
+                )?;
+            }
+        }
+        self.run_reference_hook("committed", &resolved)?;
+        Ok(())
+    }
+
+    fn resolve_ref_name(&self, name: &str) -> Result<String> {
+        self.resolve_ref_name_depth(name, 0)
+    }
+
+    fn resolve_ref_name_depth(&self, name: &str, depth: usize) -> Result<String> {
+        if depth > 16 {
+            return Err("symbolic ref cycle".into());
+        }
+        match self.read_ref_value(name)? {
+            Some(RefValue::Symbolic(target)) => self.resolve_ref_name_depth(&target, depth + 1),
+            Some(RefValue::Oid(_)) => Ok(name.to_owned()),
+            None => Ok(name.to_owned()),
+        }
+    }
+
+    pub fn ref_path(&self, name: &str) -> Result<Option<PathBuf>> {
+        self.ref_path_with_namespace(name, true)
+    }
+
+    fn ref_path_with_namespace(&self, name: &str, namespace: bool) -> Result<Option<PathBuf>> {
+        if name.is_empty() || name.contains('\0') || name.contains("..") {
+            return Ok(None);
+        }
+        if name == "HEAD"
+            || is_pseudoref(name)
+            || (!name.contains('/') && valid_refname(name, true, false))
+        {
+            return Ok(Some(self.git_dir.join(name)));
+        }
+        if !valid_refname(name, false, false) {
+            return Ok(None);
+        }
+        let relative = name.strip_prefix("refs/").ok_or("invalid refname")?;
+        let path = if is_worktree_ref(name) {
+            self.git_dir.join("refs").join(relative)
+        } else if namespace {
+            self.refs_root().join(relative)
+        } else {
+            self.common_dir.join("refs").join(relative)
+        };
+        Ok(Some(path))
+    }
+
+    fn refs_root(&self) -> PathBuf {
+        let mut root = self.common_dir.join("refs");
+        if let Some(namespace) = env::var_os("GIT_NAMESPACE") {
+            let namespace = namespace.to_string_lossy();
+            for part in namespace.split('/').filter(|part| !part.is_empty()) {
+                root = root.join("namespaces").join(part).join("refs");
+            }
+        }
+        root
+    }
+
+    fn packed_refs_path(&self) -> PathBuf {
+        self.packed_refs_path_with_namespace(true)
+    }
+
+    fn packed_refs_path_with_namespace(&self, namespace: bool) -> PathBuf {
+        let root = if namespace {
+            self.refs_root()
+        } else {
+            self.common_dir.join("refs")
+        };
+        root.parent()
+            .unwrap_or(&self.common_dir)
+            .join("packed-refs")
+    }
+
+    fn packed_ref_exists(&self, name: &str) -> Result<bool> {
+        if !self.packed_refs_path().exists() {
+            return Ok(false);
+        }
+        Ok(fs::read(self.packed_refs_path())
+            .map_err(|e| e.to_string())?
+            .split(|b| *b == b'\n')
+            .any(|line| {
+                line.iter()
+                    .position(|b| *b == b' ')
+                    .is_some_and(|at| line[at + 1..] == *name.as_bytes())
+            }))
+    }
+
+    fn lock_packed_refs_removing<'a>(
+        &self,
+        names: impl Iterator<Item = &'a str>,
+    ) -> Result<LockFile> {
+        let path = self.packed_refs_path();
+        let wanted = names.collect::<HashSet<_>>();
+        let data = fs::read(&path).unwrap_or_default();
+        let mut result = Vec::new();
+        for line in data.split_inclusive(|b| *b == b'\n') {
+            if line.starts_with(b"^") {
+                result.extend_from_slice(line);
+                continue;
+            }
+            let keep = line
+                .iter()
+                .position(|b| *b == b' ')
+                .and_then(|at| std::str::from_utf8(&line[at + 1..]).ok())
+                .map(str::trim_end)
+                .is_none_or(|name| !wanted.contains(name));
+            if keep {
+                result.extend_from_slice(line);
+            }
+        }
+        let lock_path = suffix_path(&path, ".lock");
+        let mut lock = acquire_lock(&lock_path)?;
+        let file = lock.file.as_mut().expect("new packed-refs lock has a file");
+        file.write_all(&result).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        Ok(lock)
+    }
+
+    fn maybe_log_ref(
+        &self,
+        name: &str,
+        old: Option<&RefValue>,
+        new: Option<&RefValue>,
+        message: Option<&str>,
+        force: bool,
+        suppress_auto: bool,
+    ) -> Result<()> {
+        let log_name = if name == "HEAD" || name.starts_with("refs/") {
+            name
+        } else {
+            return Ok(());
+        };
+        let log_path = if log_name == "HEAD" || is_pseudoref(log_name) {
+            self.git_dir.join("logs").join(log_name)
+        } else {
+            let relative = log_name.strip_prefix("refs/").unwrap_or(log_name);
+            let base = if is_worktree_ref(log_name) {
+                self.git_dir.join("logs/refs")
+            } else {
+                self.common_dir.join("logs/refs")
+            };
+            base.join(relative)
+        };
+        let config = Config::read_all(Some(self))?;
+        let log_all = config.value("core.logAllRefUpdates").is_some_and(is_true);
+        let eligible = log_name == "HEAD"
+            || log_name.starts_with("refs/heads/")
+            || log_name.starts_with("refs/remotes/")
+            || log_name.starts_with("refs/notes/");
+        if !force && !log_path.exists() && !(!suppress_auto && log_all && eligible) {
+            return Ok(());
+        }
+        if let Some(parent) = log_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let identity = build_identity(
+            IdentityRole::Committer,
+            |key| env::var(key).ok(),
+            |key| config.value(key).map(str::to_owned),
+            || env::var("HOSTNAME").ok(),
+        )?;
+        let old_id = ref_oid(old, self.hash).unwrap_or_else(|| ObjectId::null(self.hash));
+        let new_id = ref_oid(new, self.hash).unwrap_or_else(|| ObjectId::null(self.hash));
+        let mut line = format!("{old_id} {new_id} {}", identity.to_string_lossy());
+        if let Some(message) = message {
+            line.push('\t');
+            line.push_str(&message.replace(['\n', '\r'], " "));
+        }
+        line.push('\n');
+        let mut contents = fs::read(&log_path).unwrap_or_default();
+        contents.extend_from_slice(line.as_bytes());
+        write_ref_lockfile(&log_path, &contents)
+    }
+
+    fn run_reference_hook(&self, phase: &str, changes: &[ResolvedChange<'_>]) -> Result<()> {
+        let hooks_path = Config::read_all(Some(self))?
+            .value("core.hooksPath")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.common_dir.join("hooks"));
+        let hook = hooks_path.join("reference-transaction");
+        if !hook.is_file() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if fs::metadata(&hook)
+                .map_err(|e| e.to_string())?
+                .permissions()
+                .mode()
+                & 0o111
+                == 0
+            {
+                return Ok(());
+            }
+        }
+        let mut input = Vec::new();
+        for change in changes {
+            let old = ref_oid(change.old.as_ref(), self.hash)
+                .unwrap_or_else(|| ObjectId::null(self.hash));
+            let new = ref_oid(change.original.new_value.as_ref(), self.hash)
+                .unwrap_or_else(|| ObjectId::null(self.hash));
+            input.extend_from_slice(format!("{old} {new} {}\n", change.name).as_bytes());
+        }
+        let mut child = Command::new(&hook)
+            .arg(phase)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .env("GIT_DIR", &self.git_dir)
+            .spawn()
+            .map_err(|error| format!("cannot run reference-transaction hook: {error}"))?;
+        if let Some(stdin) = child.stdin.as_mut() {
+            stdin.write_all(&input).map_err(|e| e.to_string())?;
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("reference-transaction hook declined ({phase})").into());
+        }
+        Ok(())
+    }
+
+    /// Atomically pack eligible loose refs into packed-refs.
+    pub fn pack_refs(&self, all: bool, no_prune: bool) -> Result<()> {
+        let mut refs = self.enumerate_ref_values()?;
+        let mut packed = fs::read(self.packed_refs_path()).unwrap_or_default();
+        let existing = packed
+            .split(|b| *b == b'\n')
+            .filter_map(|line| {
+                let space = line.iter().position(|b| *b == b' ')?;
+                Some(
+                    String::from_utf8_lossy(&line[space + 1..])
+                        .trim()
+                        .to_owned(),
+                )
+            })
+            .collect::<HashSet<_>>();
+        let mut new_lines = Vec::new();
+        let mut remove_loose = Vec::new();
+        for (name, value) in refs.iter_mut() {
+            let is_tag = name.starts_with("refs/tags/");
+            let eligible = all || is_tag || existing.contains(name);
+            if !eligible || matches!(value, RefValue::Symbolic(_)) {
+                continue;
+            }
+            let RefValue::Oid(oid) = value else { continue };
+            if !existing.contains(name) {
+                new_lines.push((name.clone(), oid.to_hex()));
+            }
+            if !no_prune && let Some(path) = self.ref_path(name)? {
+                remove_loose.push(path);
+            }
+        }
+        if new_lines.is_empty() && remove_loose.is_empty() {
+            return Ok(());
+        }
+        if !packed.starts_with(b"# pack-refs with:") {
+            packed = b"# pack-refs with: peeled\n".to_vec();
+        }
+        for (name, oid) in new_lines {
+            packed.extend_from_slice(format!("{oid} {name}\n").as_bytes());
+        }
+        let mut lines = packed
+            .split(|b| *b == b'\n')
+            .map(Vec::from)
+            .collect::<Vec<_>>();
+        lines.sort_by(|a, b| {
+            let an = a.split(|x| *x == b' ').nth(1).unwrap_or(a);
+            let bn = b.split(|x| *x == b' ').nth(1).unwrap_or(b);
+            an.cmp(bn)
+        });
+        let mut normalized = Vec::new();
+        for line in lines {
+            if line.is_empty() || line.starts_with(b"#") {
+                continue;
+            }
+            normalized.extend_from_slice(&line);
+            normalized.push(b'\n');
+        }
+        let mut final_data = b"# pack-refs with: peeled\n".to_vec();
+        final_data.extend_from_slice(&normalized);
+        write_ref_lockfile(&self.packed_refs_path(), &final_data)?;
+        for path in remove_loose {
+            let _ = fs::remove_file(path);
+        }
+        Ok(())
+    }
+
+    /// Check whether a ref exists without requiring its object to be present.
+    pub fn ref_exists(&self, name: &str) -> Result<bool> {
+        Ok(self.read_ref_value(name)?.is_some())
+    }
 }
 
-fn valid_ref_path(name: &str) -> bool {
-    name.starts_with("refs/")
-        && !name.contains("..")
-        && !name.contains("@{")
-        && !name.chars().any(|ch| "\\:*?[^~ ".contains(ch))
-        && !name
-            .split('/')
-            .any(|p| p.is_empty() || p == "." || p.ends_with(".lock"))
+struct ResolvedChange<'a> {
+    original: &'a RefChange,
+    name: String,
+    path: PathBuf,
+    old: Option<RefValue>,
+    lock: Option<LockFile>,
+}
+
+fn parse_ref_value(data: &[u8], hash: crate::hash::HashKind) -> Result<RefValue> {
+    let text = std::str::from_utf8(data).map_err(|_| "invalid ref contents")?;
+    let value = text.trim();
+    if let Some(target) = value.strip_prefix("ref: ") {
+        if !valid_refname(target, false, false) {
+            return Err("bad symbolic ref target".into());
+        }
+        Ok(RefValue::Symbolic(target.to_owned()))
+    } else {
+        ObjectId::from_hex(hash, value).map(RefValue::Oid)
+    }
+}
+
+pub fn valid_refname(name: &str, allow_onelevel: bool, refspec_pattern: bool) -> bool {
+    let bytes = name.as_bytes();
+    if name.is_empty()
+        || name == "@"
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.ends_with('.')
+        || name.contains("..")
+        || name.contains("@{")
+        || name.contains("//")
+        || bytes
+            .iter()
+            .any(|b| *b <= 0x20 || *b == 0x7f || b"~^:\\".contains(b))
+    {
+        return false;
+    }
+    let stars = bytes.iter().filter(|b| **b == b'*').count();
+    if name.contains(['?', '[']) || (stars > 0 && (!refspec_pattern || stars > 1)) {
+        return false;
+    }
+    if !allow_onelevel && !name.contains('/') {
+        return false;
+    }
+    name.split('/').all(|component| {
+        !component.is_empty() && !component.starts_with('.') && !component.ends_with(".lock")
+    })
+}
+
+fn validate_refname_for_update(name: &str) -> Result<()> {
+    if name != "HEAD" && !valid_refname(name, true, false) {
+        return Err(format!("'{name}' is not a valid refname").into());
+    }
+    Ok(())
+}
+
+fn check_expected(name: &str, current: &Option<RefValue>, expected: &ExpectedValue) -> Result<()> {
+    let matches = match expected {
+        ExpectedValue::Any => true,
+        ExpectedValue::Exists => current.is_some(),
+        ExpectedValue::Missing => current.is_none(),
+        ExpectedValue::Oid(want) => current.as_ref() == Some(&RefValue::Oid(*want)),
+        ExpectedValue::Symbolic(want) => {
+            current.as_ref() == Some(&RefValue::Symbolic(want.clone()))
+        }
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(format!(
+            "cannot lock ref '{name}': is at {}, but expected {}",
+            show_value(current),
+            show_expected(expected)
+        )
+        .into())
+    }
+}
+
+fn show_value(value: &Option<RefValue>) -> String {
+    match value {
+        None => "(missing)".to_owned(),
+        Some(RefValue::Oid(oid)) => oid.to_string(),
+        Some(RefValue::Symbolic(target)) => format!("ref: {target}"),
+    }
+}
+
+fn show_expected(value: &ExpectedValue) -> String {
+    match value {
+        ExpectedValue::Any => "(any value)".into(),
+        ExpectedValue::Exists => "(existing value)".into(),
+        ExpectedValue::Missing => "(missing)".into(),
+        ExpectedValue::Oid(oid) => oid.to_string(),
+        ExpectedValue::Symbolic(target) => format!("ref: {target}"),
+    }
+}
+
+fn ref_oid(value: Option<&RefValue>, hash: crate::hash::HashKind) -> Option<ObjectId> {
+    match value {
+        Some(RefValue::Oid(oid)) => Some(*oid),
+        _ => value.is_none().then_some(ObjectId::null(hash)),
+    }
+}
+
+fn is_pseudoref(name: &str) -> bool {
+    matches!(
+        name,
+        "ORIG_HEAD"
+            | "FETCH_HEAD"
+            | "MERGE_HEAD"
+            | "CHERRY_PICK_HEAD"
+            | "REVERT_HEAD"
+            | "BISECT_HEAD"
+            | "BISECT_EXPECTED_REV"
+            | "AUTO_MERGE"
+    )
+}
+
+fn is_worktree_ref(name: &str) -> bool {
+    name.starts_with("refs/bisect/") || name.starts_with("refs/worktree/")
+}
+
+fn suffix_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(suffix);
+    PathBuf::from(value)
+}
+
+struct LockFile {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_lock(path: &Path) -> Result<LockFile> {
+    let timeout = env::var("ORI_REFS_LOCK_TIMEOUT")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let start = Instant::now();
+    loop {
+        match OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(file) => {
+                return Ok(LockFile {
+                    path: path.to_path_buf(),
+                    file: Some(file),
+                });
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && start.elapsed() < Duration::from_millis(timeout) =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => {
+                return Err(format!("cannot lock ref '{}': {error}", path.display()).into());
+            }
+        }
+    }
+}
+
+/// Atomically replace a ref-adjacent file through an exclusive lockfile.
+pub fn write_ref_lockfile(path: &Path, contents: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let lock_path = suffix_path(path, ".lock");
+    let mut lock = acquire_lock(&lock_path)?;
+    (|| -> Result<()> {
+        let file = lock.file.as_mut().expect("new lockfile has a file");
+        file.write_all(contents).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(lock.file.take());
+        fs::rename(&lock.path, path).map_err(|e| e.to_string())?;
+        Ok(())
+    })()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refname_validation_matches_format_rules() {
+        for name in ["refs/heads/main", "refs/tags/a.b", "refs/remotes/origin/x"] {
+            assert!(valid_refname(name, false, false), "{name}");
+        }
+        for name in [
+            "",
+            "@",
+            "main",
+            "/refs/heads/x",
+            "refs//heads/x",
+            "refs/heads/.hidden",
+            "refs/heads/x.lock",
+            "refs/heads/a..b",
+            "refs/heads/a@{b",
+            "refs/heads/a b",
+            "refs/heads/a\\b",
+            "refs/heads/a?b",
+        ] {
+            assert!(!valid_refname(name, false, false), "{name}");
+        }
+        assert!(valid_refname("one", true, false));
+        assert!(valid_refname("refs/heads/*", false, true));
+        assert!(!valid_refname("refs/heads/*/*", false, true));
+    }
 }
