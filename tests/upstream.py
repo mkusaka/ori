@@ -74,10 +74,15 @@ def prepare_bin(work: Path, ori: Path) -> tuple[Path, Path, Path]:
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True)
     (bin_dir / "git").symlink_to(ori)
+    # Git installs these server programs next to `git`; remote-side commands
+    # (e.g. a test's fake ssh) run them by name.
+    for name in ("git-upload-pack", "git-receive-pack", "git-upload-archive", "git-shell"):
+        (bin_dir / name).symlink_to(ori)
     shadowed = set()
     for entry in os.environ.get("PATH", "").split(os.pathsep):
         if os.path.isdir(entry):
             shadowed.update(n for n in os.listdir(entry) if n.startswith("git-"))
+    shadowed -= {p.name for p in bin_dir.iterdir()}
     for name in shadowed:
         shim = audit_dir / name
         shim.write_text(f'#!/bin/sh\necho "{name} $PWD $*" >> "{audit_log}"\nexit 127\n')
