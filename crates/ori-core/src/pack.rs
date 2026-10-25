@@ -1,12 +1,13 @@
 //! PACK v2/v3 + IDX v2 reader. Intentionally excludes multi-pack indexes,
 //! alternate object stores, promisor downloads, and IDX v1.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 
 use crate::ObjectId;
 use crate::Result;
 use crate::hash::HashKind;
-use crate::object::{GitObject, MAX_OBJECT_SIZE, ObjectKind, read_zlib_limited};
+use crate::object::{GitObject, MAX_OBJECT_SIZE, ObjectKind, read_zlib_stream_limited};
 use crate::repo::Repository;
 
 fn u32be(bytes: &[u8]) -> Result<u32> {
@@ -69,7 +70,16 @@ fn find_idx_offset(index: &[u8], oid: &ObjectId, hash: HashKind) -> Result<Optio
 }
 
 pub fn find_packed(repo: &Repository, oid: &ObjectId, depth: usize) -> Result<Option<GitObject>> {
-    let dir = repo.objects_dir().join("pack");
+    find_packed_in_dir(repo, &repo.objects_dir(), oid, depth)
+}
+
+pub(crate) fn find_packed_in_dir(
+    repo: &Repository,
+    objects_dir: &std::path::Path,
+    oid: &ObjectId,
+    depth: usize,
+) -> Result<Option<GitObject>> {
+    let dir = objects_dir.join("pack");
     if !dir.is_dir() {
         return Ok(None);
     }
@@ -81,9 +91,8 @@ pub fn find_packed(repo: &Repository, oid: &ObjectId, depth: usize) -> Result<Op
         let index = fs::read(&path).map_err(|e| e.to_string())?;
         if let Some(offset) = find_idx_offset(&index, oid, repo.hash)? {
             let pack_path = path.with_extension("pack");
-            let data = fs::read(&pack_path).map_err(|e| format!("{}: {e}", pack_path.display()))?;
-            verify_pack_header(&data)?;
-            let object = unpack_at(&data, offset, repo, depth + 1)?;
+            verify_pack_header(&pack_path)?;
+            let object = unpack_at_file(&pack_path, offset, repo, depth + 1)?;
             if object.oid(repo.hash) != *oid {
                 return Err(
                     format!("pack object ID does not match index: {}", path.display()).into(),
@@ -95,42 +104,55 @@ pub fn find_packed(repo: &Repository, oid: &ObjectId, depth: usize) -> Result<Op
     Ok(None)
 }
 
-fn verify_pack_header(pack: &[u8]) -> Result<()> {
-    if !pack.starts_with(b"PACK") {
+fn verify_pack_header(path: &std::path::Path) -> Result<()> {
+    let mut file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut header = [0; 12];
+    file.read_exact(&mut header)
+        .map_err(|_| "truncated pack header")?;
+    if &header[..4] != b"PACK" {
         return Err("invalid pack signature".into());
     }
-    let v = u32be(pack.get(4..8).ok_or("truncated pack")?)?;
-    if v != 2 && v != 3 {
+    let version = u32be(&header[4..8])?;
+    if version != 2 && version != 3 {
         return Err("unsupported pack version".into());
     }
-    let _count = u32be(pack.get(8..12).ok_or("truncated pack header")?)?;
+    let _count = u32be(&header[8..12])?;
     Ok(())
 }
 
-fn next(data: &[u8], pos: &mut usize) -> Result<u8> {
-    let b = *data.get(*pos).ok_or("truncated pack object")?;
-    *pos += 1;
-    Ok(b)
+fn next_file(file: &mut File) -> Result<u8> {
+    let mut byte = [0];
+    file.read_exact(&mut byte)
+        .map_err(|_| "truncated pack object")?;
+    Ok(byte[0])
 }
 
-fn unpack_at(pack: &[u8], offset: usize, repo: &Repository, depth: usize) -> Result<GitObject> {
+fn unpack_at_file(
+    path: &std::path::Path,
+    offset: usize,
+    repo: &Repository,
+    depth: usize,
+) -> Result<GitObject> {
     if depth > 128 {
         return Err("pack delta depth limit exceeded".into());
     }
-    if offset < 12 || offset >= pack.len() {
+    let mut file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let file_len = file.metadata().map_err(|error| error.to_string())?.len();
+    if offset < 12 || offset as u64 >= file_len {
         return Err("bad pack object offset".into());
     }
-    let mut pos = offset;
-    let mut c = next(pack, &mut pos)?;
-    let object_type = (c >> 4) & 7;
-    let mut size = (c & 0x0f) as u64;
+    file.seek(SeekFrom::Start(offset as u64))
+        .map_err(|error| error.to_string())?;
+    let mut byte = next_file(&mut file)?;
+    let object_type = (byte >> 4) & 7;
+    let mut size = u64::from(byte & 0x0f);
     let mut shift = 4;
-    while c & 0x80 != 0 {
-        c = next(pack, &mut pos)?;
+    while byte & 0x80 != 0 {
+        byte = next_file(&mut file)?;
         if shift > 56 {
             return Err("pack object size overflow".into());
         }
-        size |= ((c & 0x7f) as u64) << shift;
+        size |= u64::from(byte & 0x7f) << shift;
         shift += 7;
     }
     if size > MAX_OBJECT_SIZE as u64 {
@@ -139,33 +161,27 @@ fn unpack_at(pack: &[u8], offset: usize, repo: &Repository, depth: usize) -> Res
     let mut base_offset = None;
     let mut base_id = None;
     if object_type == 6 {
-        let mut c = next(pack, &mut pos)?;
-        let mut distance = (c & 0x7f) as u64;
-        while c & 0x80 != 0 {
-            c = next(pack, &mut pos)?;
+        byte = next_file(&mut file)?;
+        let mut distance = u64::from(byte & 0x7f);
+        while byte & 0x80 != 0 {
+            byte = next_file(&mut file)?;
             distance = distance
                 .checked_add(1)
-                .and_then(|x| x.checked_shl(7))
-                .and_then(|x| x.checked_add((c & 0x7f) as u64))
+                .and_then(|value| value.checked_shl(7))
+                .and_then(|value| value.checked_add(u64::from(byte & 0x7f)))
                 .ok_or("bad delta offset")?;
         }
         let base = (offset as u64)
             .checked_sub(distance)
             .ok_or("invalid OFS_DELTA base")?;
-        base_offset = Some(base as usize);
+        base_offset = Some(usize::try_from(base).map_err(|_| "pack offset overflow")?);
     } else if object_type == 7 {
-        let end = pos
-            .checked_add(repo.hash.size())
-            .ok_or("base object offset overflow")?;
-        base_id = Some(
-            pack.get(pos..end)
-                .ok_or("truncated REF_DELTA base")?
-                .to_vec(),
-        );
-        pos = end;
+        let mut oid = vec![0; repo.hash.size()];
+        file.read_exact(&mut oid)
+            .map_err(|_| "truncated REF_DELTA base")?;
+        base_id = Some(oid);
     }
-    let compressed = pack.get(pos..).ok_or("truncated pack zlib data")?;
-    let decoded = read_zlib_limited(compressed)?;
+    let decoded = read_zlib_stream_limited(file)?;
     if decoded.len() as u64 != size {
         return Err("incorrect pack object uncompressed size".into());
     }
@@ -180,8 +196,8 @@ fn unpack_at(pack: &[u8], offset: usize, repo: &Repository, depth: usize) -> Res
             data: decoded,
         }),
         6 | 7 => {
-            let base = if let Some(off) = base_offset {
-                unpack_at(pack, off, repo, depth + 1)?
+            let base = if let Some(base_offset) = base_offset {
+                unpack_at_file(path, base_offset, repo, depth + 1)?
             } else {
                 repo.read_object_depth(
                     &ObjectId::from_bytes(repo.hash, &base_id.ok_or("missing REF_DELTA base")?)?,
@@ -196,6 +212,12 @@ fn unpack_at(pack: &[u8], offset: usize, repo: &Repository, depth: usize) -> Res
         }
         _ => Err(format!("unsupported packed object type {object_type}").into()),
     }
+}
+
+fn next(delta: &[u8], pos: &mut usize) -> Result<u8> {
+    let byte = *delta.get(*pos).ok_or("truncated pack delta")?;
+    *pos += 1;
+    Ok(byte)
 }
 
 fn read_varint(delta: &[u8], pos: &mut usize) -> Result<usize> {

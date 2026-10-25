@@ -1,3 +1,5 @@
+pub mod typed;
+
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -165,7 +167,11 @@ fn quote_tree_name(name: &[u8], output: &mut Vec<u8>) {
 }
 
 pub fn read_zlib_limited(bytes: &[u8]) -> Result<Vec<u8>> {
-    let decoder = ZlibDecoder::new(bytes);
+    read_zlib_stream_limited(bytes)
+}
+
+pub fn read_zlib_stream_limited<R: Read>(reader: R) -> Result<Vec<u8>> {
+    let decoder = ZlibDecoder::new(reader);
     let mut data = Vec::new();
     decoder
         .take(MAX_OBJECT_SIZE as u64 + 1024)

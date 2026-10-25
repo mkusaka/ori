@@ -18,6 +18,11 @@ impl Repository {
         if name.len() == self.hash.size() * 2 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
             return ObjectId::from_hex(self.hash, name);
         }
+        if (4..self.hash.size() * 2).contains(&name.len())
+            && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return self.resolve_object_prefix(name);
+        }
         if name == "HEAD" {
             return self.read_ref_file(&self.git_dir.join("HEAD"), depth);
         }
@@ -25,14 +30,23 @@ impl Repository {
             vec![name.to_string()]
         } else {
             vec![
-                format!("refs/heads/{name}"),
-                format!("refs/tags/{name}"),
-                format!("refs/remotes/{name}"),
                 name.to_string(),
+                format!("refs/{name}"),
+                format!("refs/tags/{name}"),
+                format!("refs/heads/{name}"),
+                format!("refs/remotes/{name}"),
+                format!("refs/remotes/{name}/HEAD"),
             ]
         };
         for candidate in names {
-            if !valid_ref_path(&candidate) {
+            if candidate
+                .split('/')
+                .any(|component| component == ".." || component.is_empty())
+                || candidate.starts_with('/')
+            {
+                continue;
+            }
+            if candidate.starts_with("refs/") && !valid_ref_path(&candidate) {
                 continue;
             }
             let path = self.common_dir.join(&candidate);

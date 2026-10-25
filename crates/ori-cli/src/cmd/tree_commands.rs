@@ -1,0 +1,617 @@
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+
+use ori_core::hash::HashKind;
+use ori_core::ident::{IdentityRole, build_identity};
+use ori_core::object::typed::{Commit, Tag, Tree, TreeEntry};
+use ori_core::object::{GitObject, ObjectKind};
+use ori_core::repo::Repository;
+use ori_core::{Error, ObjectId, Result};
+
+fn usage(message: impl Into<String>) -> Error {
+    Error::Usage(format!("error: {}", message.into()))
+}
+
+pub fn mktree(args: &[OsString]) -> Result<()> {
+    let mut nul = false;
+    let mut missing = false;
+    let mut batch = false;
+    for arg in args {
+        match arg.to_str() {
+            Some("-z") => nul = true,
+            Some("--missing") => missing = true,
+            Some("--batch") => batch = true,
+            Some(other) => return Err(usage(format!("unknown option: {other}"))),
+            None => return Err(usage("non-UTF-8 option")),
+        }
+    }
+    let repo = Repository::discover()?;
+    let mut input = Vec::new();
+    io::stdin().read_to_end(&mut input)?;
+    let trees = if batch {
+        split_batches(&input, nul)
+    } else {
+        vec![input.as_slice()]
+    };
+    for tree_bytes in trees {
+        let tree = parse_mktree_input(tree_bytes, nul, repo.hash)?;
+        if !missing {
+            for entry in &tree.entries {
+                if entry.mode & 0o170000 == 0o160000 {
+                    continue;
+                }
+                let object = repo.read_object(&entry.oid).map_err(|_| {
+                    Error::fatal(format!(
+                        "missing object {} for '{}'",
+                        entry.oid,
+                        String::from_utf8_lossy(&entry.name)
+                    ))
+                })?;
+                let expected = mode_kind(entry.mode);
+                if object.kind != expected {
+                    return Err(Error::fatal(format!(
+                        "entry '{}' is {}, but expected {}",
+                        String::from_utf8_lossy(&entry.name),
+                        object.kind.as_str(),
+                        expected.as_str()
+                    )));
+                }
+            }
+        }
+        let object = tree.into_object(repo.hash)?;
+        println!("{}", repo.write_object(&object)?);
+    }
+    Ok(())
+}
+
+fn split_batches(input: &[u8], nul: bool) -> Vec<&[u8]> {
+    let separator: &[u8] = if nul { b"\0\0" } else { b"\n\n" };
+    let mut output = Vec::new();
+    let mut start = 0;
+    while start < input.len() {
+        let Some(offset) = input[start..]
+            .windows(separator.len())
+            .position(|window| window == separator)
+        else {
+            let tail = &input[start..];
+            if !tail.is_empty() {
+                output.push(tail);
+            }
+            break;
+        };
+        let end = start + offset;
+        if end > start {
+            output.push(&input[start..end]);
+        }
+        start = end + separator.len();
+    }
+    output
+}
+
+fn parse_mktree_input(input: &[u8], nul: bool, hash: HashKind) -> Result<Tree> {
+    let delimiter = if nul { 0 } else { b'\n' };
+    let mut entries = Vec::new();
+    let mut names = BTreeSet::new();
+    for line in input
+        .split(|byte| *byte == delimiter)
+        .filter(|line| !line.is_empty())
+    {
+        let tab = line
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .ok_or_else(|| Error::fatal("input format error: missing tab"))?;
+        let header = &line[..tab];
+        let name = if nul {
+            line[tab + 1..].to_vec()
+        } else {
+            unquote_path(&line[tab + 1..])?
+        };
+        if name.is_empty() || name.contains(&b'/') {
+            return Err(Error::fatal("input format error: invalid pathname"));
+        }
+        if !names.insert(name.clone()) {
+            return Err(Error::fatal("input format error: duplicate pathname"));
+        }
+        let fields: Vec<&[u8]> = header.split(|byte| *byte == b' ').collect();
+        if fields.len() != 3 {
+            return Err(Error::fatal(
+                "input format error: expected mode, type, object",
+            ));
+        }
+        let mode_text = std::str::from_utf8(fields[0]).map_err(|_| Error::fatal("invalid mode"))?;
+        let mode = u32::from_str_radix(mode_text.trim_start_matches('0'), 8)
+            .map_err(|_| Error::fatal("invalid mode"))?;
+        let kind = ObjectKind::parse(fields[1])?;
+        let oid_text =
+            std::str::from_utf8(fields[2]).map_err(|_| Error::fatal("invalid object id"))?;
+        let oid = ObjectId::from_hex(hash, oid_text)?;
+        if kind != mode_kind(mode) {
+            return Err(Error::fatal("input format error: mode/type mismatch"));
+        }
+        entries.push(TreeEntry { mode, name, oid });
+    }
+    Ok(Tree { entries })
+}
+
+fn unquote_path(path: &[u8]) -> Result<Vec<u8>> {
+    if path.first() != Some(&b'"') {
+        return Ok(path.to_vec());
+    }
+    if path.last() != Some(&b'"') || path.len() < 2 {
+        return Err(Error::fatal("invalid quoted pathname"));
+    }
+    let mut result = Vec::new();
+    let mut index = 1;
+    while index + 1 < path.len() {
+        if path[index] != b'\\' {
+            result.push(path[index]);
+            index += 1;
+            continue;
+        }
+        index += 1;
+        let escape = *path
+            .get(index)
+            .ok_or_else(|| Error::fatal("invalid quoted pathname"))?;
+        index += 1;
+        match escape {
+            b'n' => result.push(b'\n'),
+            b't' => result.push(b'\t'),
+            b'r' => result.push(b'\r'),
+            b'b' => result.push(8),
+            b'f' => result.push(12),
+            b'v' => result.push(11),
+            b'a' => result.push(7),
+            b'\\' | b'"' => result.push(escape),
+            b'0'..=b'7' => {
+                let mut value = u16::from(escape - b'0');
+                for _ in 0..2 {
+                    let digit = *path
+                        .get(index)
+                        .ok_or_else(|| Error::fatal("invalid octal pathname escape"))?;
+                    if !(b'0'..=b'7').contains(&digit) {
+                        return Err(Error::fatal("invalid octal pathname escape"));
+                    }
+                    value = value * 8 + u16::from(digit - b'0');
+                    index += 1;
+                }
+                result.push(value as u8);
+            }
+            _ => return Err(Error::fatal("invalid quoted pathname")),
+        }
+    }
+    Ok(result)
+}
+
+pub fn ls_tree(args: &[OsString]) -> Result<()> {
+    let mut recursive = false;
+    let mut trees = false;
+    let mut dirs_only = false;
+    let mut long = false;
+    let mut nul = false;
+    let mut name_only = false;
+    let mut object_only = false;
+    let mut full_name = false;
+    let mut full_tree = false;
+    let mut abbrev = None::<usize>;
+    let mut format = None::<String>;
+    let mut positional = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].to_string_lossy();
+        match arg.as_ref() {
+            "-d" => {
+                dirs_only = true;
+                trees = true;
+            }
+            "-r" => recursive = true,
+            "-t" => trees = true,
+            "-l" | "--long" => long = true,
+            "-z" => nul = true,
+            "--name-only" | "--name-status" => name_only = true,
+            "--object-only" => object_only = true,
+            "--full-name" => full_name = true,
+            "--full-tree" => {
+                full_tree = true;
+                full_name = true;
+            }
+            "--abbrev" => abbrev = Some(7),
+            "--format" => {
+                index += 1;
+                format = Some(
+                    args.get(index)
+                        .and_then(|value| value.to_str())
+                        .ok_or_else(|| usage("--format requires a value"))?
+                        .to_owned(),
+                );
+            }
+            _ if arg.starts_with("--abbrev=") => {
+                abbrev = Some(
+                    arg[9..]
+                        .parse()
+                        .map_err(|_| usage("invalid abbreviation length"))?,
+                );
+            }
+            _ if arg.starts_with("--format=") => format = Some(arg[9..].to_owned()),
+            _ if arg.starts_with('-') => return Err(usage(format!("unknown option: {arg}"))),
+            _ => positional.push(args[index].clone()),
+        }
+        index += 1;
+    }
+    if positional.is_empty() {
+        return Err(usage("ls-tree requires a tree-ish"));
+    }
+    if positional.len() > 1 && format.is_some() && (long || name_only || object_only) {
+        return Err(usage(
+            "--format cannot be combined with other format options",
+        ));
+    }
+    if object_only && name_only {
+        return Err(usage("--object-only cannot be combined with --name-only"));
+    }
+    let treeish = positional[0]
+        .to_str()
+        .ok_or_else(|| usage("invalid tree-ish"))?;
+    let repo = Repository::discover()?;
+    let tree_oid = ori_core::revision::resolve(&repo, &format!("{treeish}^{{tree}}"))?;
+    let tree = repo.read_object(&tree_oid)?;
+    let mut collected = Vec::new();
+    collect_entries(
+        &repo,
+        &tree,
+        b"",
+        recursive,
+        trees,
+        dirs_only,
+        &mut collected,
+    )?;
+    let patterns = positional
+        .iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let mut output = Vec::new();
+    for (mode, oid, path) in collected {
+        if !patterns.is_empty()
+            && !patterns
+                .iter()
+                .any(|pattern| matches_path(&path, pattern.as_bytes()))
+        {
+            continue;
+        }
+        let kind = mode_kind(mode);
+        let object_name = abbreviated_name(&repo, oid, abbrev)?;
+        if let Some(format) = &format {
+            let line = format_ls_tree(format, mode, kind, oid, &object_name, &path, &repo)?;
+            output.extend_from_slice(&line);
+        } else if object_only {
+            output.extend_from_slice(object_name.as_bytes());
+        } else if name_only {
+            output.extend_from_slice(&path);
+        } else {
+            output.extend_from_slice(
+                format!("{:06o} {} {}", mode, kind.as_str(), object_name).as_bytes(),
+            );
+            if long {
+                if kind == ObjectKind::Blob {
+                    let size = repo.read_object(&oid)?.data.len();
+                    output.extend_from_slice(format!(" {:>7}", size).as_bytes());
+                } else {
+                    output.extend_from_slice(b"       -");
+                }
+            }
+            output.push(b'\t');
+            output.extend_from_slice(&quote_path(&path, nul));
+        }
+        output.push(if nul { 0 } else { b'\n' });
+    }
+    let _ = (full_name, full_tree);
+    io::stdout().write_all(&output)?;
+    Ok(())
+}
+
+fn collect_entries(
+    repo: &Repository,
+    object: &GitObject,
+    prefix: &[u8],
+    recursive: bool,
+    show_trees: bool,
+    dirs_only: bool,
+    output: &mut Vec<(u32, ObjectId, Vec<u8>)>,
+) -> Result<()> {
+    let tree = Tree::parse(&object.data, repo.hash)?;
+    for entry in tree.entries {
+        let mut path = prefix.to_vec();
+        if !path.is_empty() {
+            path.push(b'/');
+        }
+        path.extend_from_slice(&entry.name);
+        let is_tree = entry.mode & 0o170000 == 0o040000;
+        if is_tree {
+            if !recursive || show_trees {
+                output.push((entry.mode, entry.oid, path.clone()));
+            }
+            if recursive && !dirs_only {
+                let child = repo.read_object(&entry.oid)?;
+                collect_entries(repo, &child, &path, true, show_trees, dirs_only, output)?;
+            }
+        } else if !dirs_only {
+            output.push((entry.mode, entry.oid, path));
+        }
+    }
+    Ok(())
+}
+
+fn mode_kind(mode: u32) -> ObjectKind {
+    match mode & 0o170000 {
+        0o040000 => ObjectKind::Tree,
+        0o160000 => ObjectKind::Commit,
+        _ => ObjectKind::Blob,
+    }
+}
+
+fn matches_path(path: &[u8], pattern: &[u8]) -> bool {
+    let mut normalized = Vec::new();
+    for component in pattern.split(|byte| *byte == b'/') {
+        if component.is_empty() || component == b"." {
+            continue;
+        }
+        if !normalized.is_empty() {
+            normalized.push(b'/');
+        }
+        normalized.extend_from_slice(component);
+    }
+    path == normalized
+        || path.starts_with(&[normalized.as_slice(), b"/"].concat())
+        || normalized.starts_with(&[path, b"/"].concat())
+}
+
+fn abbreviated_name(repo: &Repository, oid: ObjectId, min: Option<usize>) -> Result<String> {
+    let full = oid.to_hex();
+    let Some(minimum) = min else {
+        return Ok(full);
+    };
+    let ids = repo.all_object_ids()?;
+    for len in minimum.max(4)..=full.len() {
+        let prefix = &full[..len];
+        if ids
+            .iter()
+            .filter(|candidate| candidate.to_hex().starts_with(prefix))
+            .count()
+            == 1
+        {
+            return Ok(prefix.to_owned());
+        }
+    }
+    Ok(full)
+}
+
+fn format_ls_tree(
+    format: &str,
+    mode: u32,
+    kind: ObjectKind,
+    oid: ObjectId,
+    abbreviated: &str,
+    path: &[u8],
+    repo: &Repository,
+) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut cursor = 0;
+    while cursor < format.len() {
+        let rest = &format[cursor..];
+        if rest.starts_with("%%") {
+            output.push(b'%');
+            cursor += 2;
+        } else if rest.starts_with("%x") && rest.len() >= 4 {
+            let value = u8::from_str_radix(&rest[2..4], 16)
+                .map_err(|_| usage("invalid %x escape in format"))?;
+            output.push(value);
+            cursor += 4;
+        } else if rest.starts_with("%(") {
+            let end = rest
+                .find(')')
+                .ok_or_else(|| usage("unterminated format atom"))?;
+            let atom = &rest[2..end];
+            match atom {
+                "objectmode" => output.extend_from_slice(format!("{:06o}", mode).as_bytes()),
+                "objecttype" => output.extend_from_slice(kind.as_str().as_bytes()),
+                "objectname" => output.extend_from_slice(abbreviated.as_bytes()),
+                "path" => output.extend_from_slice(path),
+                "objectsize" | "objectsize:padded" => {
+                    if kind != ObjectKind::Blob {
+                        output.push(b'-');
+                    } else {
+                        let size = repo.read_object(&oid)?.data.len();
+                        if atom.ends_with(":padded") {
+                            output.extend_from_slice(format!("{size:>7}").as_bytes());
+                        } else {
+                            output.extend_from_slice(size.to_string().as_bytes());
+                        }
+                    }
+                }
+                _ => return Err(usage(format!("unknown format field: {atom}"))),
+            }
+            cursor += end + 1;
+        } else {
+            let byte = format.as_bytes()[cursor];
+            output.push(byte);
+            cursor += 1;
+        }
+    }
+    Ok(output)
+}
+
+fn quote_path(path: &[u8], nul: bool) -> Vec<u8> {
+    if nul
+        || path
+            .iter()
+            .all(|byte| (0x20..0x7f).contains(byte) && *byte != b'"' && *byte != b'\\')
+    {
+        return path.to_vec();
+    }
+    let mut output = vec![b'"'];
+    for byte in path {
+        match byte {
+            b'"' => output.extend_from_slice(b"\\\""),
+            b'\\' => output.extend_from_slice(b"\\\\"),
+            b'\n' => output.extend_from_slice(b"\\n"),
+            b'\t' => output.extend_from_slice(b"\\t"),
+            b if !(0x20..0x7f).contains(b) => {
+                output.extend_from_slice(format!("\\{:03o}", b).as_bytes())
+            }
+            b => output.push(*b),
+        }
+    }
+    output.push(b'"');
+    output
+}
+
+pub fn commit_tree(args: &[OsString]) -> Result<()> {
+    let mut tree = None::<String>;
+    let mut parents = Vec::new();
+    let mut messages = Vec::<Vec<u8>>::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].to_string_lossy();
+        match arg.as_ref() {
+            "-p" | "--parent" => {
+                index += 1;
+                parents.push(
+                    args.get(index)
+                        .and_then(|value| value.to_str())
+                        .ok_or_else(|| usage("-p requires a parent"))?
+                        .to_owned(),
+                );
+            }
+            "-m" | "--message" => {
+                index += 1;
+                messages.push(
+                    args.get(index)
+                        .ok_or_else(|| usage("-m requires a message"))?
+                        .to_string_lossy()
+                        .as_bytes()
+                        .to_vec(),
+                );
+            }
+            "-F" | "--file" => {
+                index += 1;
+                let path = args.get(index).ok_or_else(|| usage("-F requires a file"))?;
+                if path == "-" {
+                    let mut content = Vec::new();
+                    io::stdin().read_to_end(&mut content)?;
+                    messages.push(content);
+                } else {
+                    messages.push(
+                        std::fs::read(std::path::Path::new(path))
+                            .map_err(|error| Error::fatal(error.to_string()))?,
+                    );
+                }
+            }
+            "--no-gpg-sign" => (),
+            "--gpg-sign" | "-S" => return Err(Error::fatal("gpg signing is not supported by ori")),
+            "--" | "--end-of-options" => {
+                index += 1;
+                if index < args.len()
+                    && (tree
+                        .replace(args[index].to_string_lossy().into_owned())
+                        .is_some()
+                        || index + 1 != args.len())
+                {
+                    return Err(usage("commit-tree accepts one tree"));
+                }
+            }
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown option: {value}")));
+            }
+            value => {
+                if tree.replace(value.to_owned()).is_some() {
+                    return Err(usage("commit-tree accepts one tree"));
+                }
+            }
+        }
+        index += 1;
+    }
+    let tree = tree.ok_or_else(|| usage("commit-tree requires a tree"))?;
+    let repo = Repository::discover()?;
+    let tree = ori_core::revision::resolve(&repo, &format!("{tree}^{{tree}}"))?;
+    for parent in &parents {
+        let oid = ori_core::revision::resolve(&repo, &format!("{parent}^{{commit}}"))?;
+        if repo.read_object(&oid)?.kind != ObjectKind::Commit {
+            return Err(Error::fatal("parent is not a commit"));
+        }
+    }
+    let config = ori_core::config::Config::read_all(Some(&repo))?;
+    let environment = |name: &str| std::env::var(name).ok();
+    let configuration = |key: &str| config.value(key).map(str::to_owned);
+    let author = build_identity(IdentityRole::Author, environment, configuration, || None)?;
+    let committer = build_identity(IdentityRole::Committer, environment, configuration, || None)?;
+    let parents = parents
+        .iter()
+        .map(|parent| ori_core::revision::resolve(&repo, &format!("{parent}^{{commit}}")))
+        .collect::<Result<Vec<_>>>()?;
+    let mut message = Vec::new();
+    if messages.is_empty() {
+        io::stdin().read_to_end(&mut message)?;
+    } else {
+        for (position, part) in messages.iter().enumerate() {
+            if position != 0 {
+                message.extend_from_slice(b"\n\n");
+            }
+            message.extend_from_slice(part);
+        }
+    }
+    while message.last() == Some(&b'\n') {
+        message.pop();
+    }
+    message.push(b'\n');
+    let commit = Commit {
+        tree,
+        parents,
+        author,
+        committer,
+        extra_headers: Vec::new(),
+        message,
+    };
+    let object = commit.into_object(repo.hash)?;
+    println!("{}", repo.write_object(&object)?);
+    Ok(())
+}
+
+pub fn mktag(args: &[OsString]) -> Result<()> {
+    let mut no_strict = false;
+    for arg in args {
+        match arg.to_str() {
+            Some("--no-strict") => no_strict = true,
+            Some("--strict") | Some("--end-of-options") => (),
+            Some(other) if other.starts_with('-') => {
+                return Err(usage(format!("unknown option: {other}")));
+            }
+            Some(other) => return Err(usage(format!("unexpected argument: {other}"))),
+            None => return Err(usage("invalid option")),
+        }
+    }
+    let repo = Repository::discover()?;
+    let mut data = Vec::new();
+    io::stdin().read_to_end(&mut data)?;
+    let tag = Tag::parse(&data, repo.hash)
+        .map_err(|error| Error::fatal(format!("invalid tag: {error}")))?;
+    if !no_strict {
+        let target = repo
+            .read_object(&tag.object)
+            .map_err(|_| Error::fatal("could not read tagged object"))?;
+        if target.kind != tag.target_type {
+            return Err(Error::fatal(format!(
+                "object {} is a {}, not a {}",
+                tag.object,
+                target.kind.as_str(),
+                tag.target_type.as_str()
+            )));
+        }
+    }
+    let oid = repo.write_object(&GitObject {
+        kind: ObjectKind::Tag,
+        data,
+    })?;
+    println!("{oid}");
+    Ok(())
+}

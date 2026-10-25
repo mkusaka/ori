@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
 use ori_core::repo::{Repository, absolute_path};
-use ori_core::{Error, Result};
+use ori_core::{Error, ObjectId, Result};
 
 use super::options::{OptionSpec, ParsedToken, ValueKind, help_error, parse_options};
 use super::plumbing::resolve_object_name;
@@ -30,6 +30,188 @@ const SPECS: &[OptionSpec] = &[
         value: ValueKind::Flag,
         negatable: false,
         help: "quiet",
+    },
+    OptionSpec {
+        short: None,
+        long: "short",
+        value: ValueKind::Optional,
+        negatable: false,
+        help: "verify and abbreviate an object name",
+    },
+    OptionSpec {
+        short: None,
+        long: "symbolic",
+        value: ValueKind::Flag,
+        negatable: false,
+        help: "show symbolic names",
+    },
+    OptionSpec {
+        short: None,
+        long: "symbolic-full-name",
+        value: ValueKind::Flag,
+        negatable: false,
+        help: "show full symbolic ref names",
+    },
+    OptionSpec {
+        short: None,
+        long: "abbrev-ref",
+        value: ValueKind::Optional,
+        negatable: false,
+        help: "show abbreviated ref names",
+    },
+    OptionSpec {
+        short: None,
+        long: "all",
+        value: ValueKind::Flag,
+        negatable: false,
+        help: "show all refs",
+    },
+    OptionSpec {
+        short: None,
+        long: "branches",
+        value: ValueKind::Optional,
+        negatable: false,
+        help: "show branches",
+    },
+    OptionSpec {
+        short: None,
+        long: "tags",
+        value: ValueKind::Optional,
+        negatable: false,
+        help: "show tags",
+    },
+    OptionSpec {
+        short: None,
+        long: "remotes",
+        value: ValueKind::Optional,
+        negatable: false,
+        help: "show remote refs",
+    },
+    OptionSpec {
+        short: None,
+        long: "glob",
+        value: ValueKind::Required,
+        negatable: false,
+        help: "show refs matching a pattern",
+    },
+    OptionSpec {
+        short: None,
+        long: "default",
+        value: ValueKind::Required,
+        negatable: false,
+        help: "default revision",
+    },
+    OptionSpec {
+        short: None,
+        long: "not",
+        value: ValueKind::Flag,
+        negatable: false,
+        help: "toggle revision exclusions",
+    },
+    OptionSpec {
+        short: None,
+        long: "revs-only",
+        value: ValueKind::Flag,
+        negatable: false,
+        help: "show revisions only",
+    },
+    OptionSpec {
+        short: None,
+        long: "no-revs",
+        value: ValueKind::Flag,
+        negatable: false,
+        help: "show flags only",
+    },
+    OptionSpec {
+        short: None,
+        long: "flags",
+        value: ValueKind::Flag,
+        negatable: false,
+        help: "show flags only",
+    },
+    OptionSpec {
+        short: None,
+        long: "no-flags",
+        value: ValueKind::Flag,
+        negatable: false,
+        help: "show revisions only",
+    },
+    OptionSpec {
+        short: None,
+        long: "disambiguate",
+        value: ValueKind::Required,
+        negatable: false,
+        help: "list objects matching a prefix",
+    },
+    OptionSpec {
+        short: None,
+        long: "parseopt",
+        value: ValueKind::Flag,
+        negatable: false,
+        help: "parse options from standard input",
+    },
+    OptionSpec {
+        short: None,
+        long: "keep-dashdash",
+        value: ValueKind::Flag,
+        negatable: false,
+        help: "retain the option terminator",
+    },
+    OptionSpec {
+        short: None,
+        long: "stop-at-non-option",
+        value: ValueKind::Flag,
+        negatable: false,
+        help: "stop parsing at a positional argument",
+    },
+    OptionSpec {
+        short: None,
+        long: "stuck-long",
+        value: ValueKind::Flag,
+        negatable: false,
+        help: "normalize long options",
+    },
+    OptionSpec {
+        short: None,
+        long: "max-count",
+        value: ValueKind::Required,
+        negatable: false,
+        help: "limit revision traversal",
+    },
+    OptionSpec {
+        short: None,
+        long: "max-age",
+        value: ValueKind::Required,
+        negatable: false,
+        help: "limit revision age",
+    },
+    OptionSpec {
+        short: None,
+        long: "min-age",
+        value: ValueKind::Required,
+        negatable: false,
+        help: "limit revision age",
+    },
+    OptionSpec {
+        short: None,
+        long: "first-parent",
+        value: ValueKind::Flag,
+        negatable: false,
+        help: "follow first parent only",
+    },
+    OptionSpec {
+        short: None,
+        long: "boundary",
+        value: ValueKind::Flag,
+        negatable: false,
+        help: "show boundary commits",
+    },
+    OptionSpec {
+        short: None,
+        long: "no-walk",
+        value: ValueKind::Optional,
+        negatable: false,
+        help: "show only the given revisions",
     },
     OptionSpec {
         short: None,
@@ -189,13 +371,115 @@ pub fn run(args: &[OsString]) -> Result<()> {
     let mut path_format_explicit = false;
     let mut verify = false;
     let mut quiet = false;
-    let mut revisions = Vec::new();
+    let mut short = None::<usize>;
+    let mut symbolic = false;
+    let mut symbolic_full_name = false;
+    let mut abbrev_ref = false;
+    let mut default_revision = None::<OsString>;
+    let mut pass_flags = Vec::<String>::new();
+    let mut negate = false;
+    let mut revisions = Vec::<(OsString, bool)>::new();
     for token in parsed.ordered {
         match token {
-            ParsedToken::Argument(arg) => revisions.push(arg),
+            ParsedToken::Argument(arg) => revisions.push((arg, negate)),
             ParsedToken::Option(o) => match o.name.as_str() {
                 "verify" => verify = true,
                 "quiet" => quiet = true,
+                "short" => {
+                    short = Some(
+                        o.value
+                            .as_deref()
+                            .and_then(OsStr::to_str)
+                            .map(str::parse)
+                            .transpose()
+                            .map_err(|_| usage("invalid --short length"))?
+                            .unwrap_or(7),
+                    );
+                    verify = true;
+                }
+                "symbolic" => symbolic = true,
+                "symbolic-full-name" => {
+                    symbolic = true;
+                    symbolic_full_name = true;
+                }
+                "abbrev-ref" => {
+                    symbolic = true;
+                    abbrev_ref = true;
+                }
+                "not" => negate = !negate,
+                "default" => default_revision = o.value.clone(),
+                "revs-only" | "no-flags" | "no-revs" | "flags" => {}
+                "max-count" | "max-age" | "min-age" | "no-walk" => {
+                    let value = o
+                        .value
+                        .as_deref()
+                        .and_then(OsStr::to_str)
+                        .map(|value| format!("--{}={value}", o.name))
+                        .unwrap_or_else(|| format!("--{}", o.name));
+                    pass_flags.push(value);
+                }
+                "first-parent" | "boundary" => pass_flags.push(format!("--{}", o.name)),
+                "disambiguate" => {
+                    let prefix = o
+                        .value
+                        .as_deref()
+                        .and_then(OsStr::to_str)
+                        .ok_or_else(|| usage("--disambiguate requires a prefix"))?;
+                    for oid in repo
+                        .all_object_ids()?
+                        .into_iter()
+                        .filter(|oid| oid.to_hex().starts_with(prefix))
+                    {
+                        println!("{oid}");
+                    }
+                }
+                "all" | "branches" | "tags" | "remotes" | "glob" => {
+                    let category = match o.name.as_str() {
+                        "branches" => Some("refs/heads/"),
+                        "tags" => Some("refs/tags/"),
+                        "remotes" => Some("refs/remotes/"),
+                        _ => None,
+                    };
+                    let pattern = o
+                        .value
+                        .as_deref()
+                        .and_then(OsStr::to_str)
+                        .map(str::to_owned);
+                    for (name, oid) in repo.enumerate_refs()? {
+                        if category.is_some_and(|prefix| !name.starts_with(prefix)) {
+                            continue;
+                        }
+                        if let Some(pattern) = &pattern {
+                            let pattern = if let Some(prefix) = category {
+                                format!("{prefix}{pattern}")
+                            } else if o.name == "glob" && !pattern.starts_with("refs/") {
+                                format!("refs/{pattern}")
+                            } else {
+                                pattern.clone()
+                            };
+                            let pattern = if pattern.chars().any(|ch| matches!(ch, '*' | '?' | '['))
+                            {
+                                pattern
+                            } else {
+                                format!("{pattern}/*")
+                            };
+                            if !ori_core::wildmatch::wildmatch_str(&pattern, &name, 0) {
+                                continue;
+                            }
+                        }
+                        let value = ref_output(
+                            &repo,
+                            &name,
+                            &oid,
+                            symbolic,
+                            symbolic_full_name,
+                            abbrev_ref,
+                        )?;
+                        if let Some(value) = value {
+                            println!("{}{}", if negate { "^" } else { "" }, value);
+                        }
+                    }
+                }
                 "path-format" => {
                     let path_format = o
                         .value
@@ -360,6 +644,14 @@ pub fn run(args: &[OsString]) -> Result<()> {
             },
         }
     }
+    for flag in pass_flags {
+        println!("{flag}");
+    }
+    if revisions.is_empty()
+        && let Some(default) = default_revision
+    {
+        revisions.push((default, negate));
+    }
     if verify {
         if revisions.len() != 1 {
             return Err(if quiet {
@@ -368,26 +660,137 @@ pub fn run(args: &[OsString]) -> Result<()> {
                 Error::fatal("Needed a single revision")
             });
         }
-        let name = revisions[0]
+        let (revision, negated) = &revisions[0];
+        let name = revision
             .to_str()
             .ok_or_else(|| Error::fatal("invalid revision"))?;
         match resolve_object_name(&repo, name) {
-            Ok(oid) => println!("{oid}"),
+            Ok(oid) => {
+                let value = if symbolic || abbrev_ref {
+                    symbolic_output(&repo, name, symbolic_full_name, abbrev_ref)
+                        .unwrap_or_else(|| oid.to_string())
+                } else if let Some(length) = short {
+                    abbreviate(&repo, oid, length)?
+                } else {
+                    oid.to_string()
+                };
+                println!("{}{}", if *negated { "^" } else { "" }, value);
+            }
             Err(_) if quiet => return Err(Error::Exit(1, String::new())),
             Err(e) => return Err(e),
         }
     } else {
-        for rev in revisions {
-            let name = rev
+        for (revision, negated) in revisions {
+            let name = revision
                 .to_str()
                 .ok_or_else(|| Error::fatal("invalid revision"))?;
             if name.starts_with('-') {
                 return Err(usage(format!("unknown option: {name}")));
             }
-            println!("{}", resolve_object_name(&repo, name)?);
+            let oid = resolve_object_name(&repo, name)?;
+            let value = if symbolic || abbrev_ref {
+                match symbolic_output(&repo, name, symbolic_full_name, abbrev_ref) {
+                    Some(value) => value,
+                    None if symbolic_full_name => continue,
+                    None => oid.to_string(),
+                }
+            } else if let Some(length) = short {
+                abbreviate(&repo, oid, length)?
+            } else {
+                oid.to_string()
+            };
+            println!("{}{}", if negated { "^" } else { "" }, value);
         }
     }
     Ok(())
+}
+
+fn ref_output(
+    repo: &Repository,
+    name: &str,
+    oid: &ObjectId,
+    symbolic: bool,
+    symbolic_full_name: bool,
+    abbrev_ref: bool,
+) -> Result<Option<String>> {
+    if !symbolic {
+        return Ok(Some(oid.to_string()));
+    }
+    if abbrev_ref || symbolic_full_name {
+        let Some(full) = full_ref_name(repo, name) else {
+            return Ok(None);
+        };
+        let value = if abbrev_ref {
+            abbreviate_ref(&full)
+        } else {
+            full
+        };
+        Ok(Some(value))
+    } else {
+        Ok(Some(name.to_owned()))
+    }
+}
+
+fn symbolic_output(repo: &Repository, name: &str, full: bool, abbrev: bool) -> Option<String> {
+    if !full && !abbrev {
+        return Some(name.to_owned());
+    }
+    let full_name = full_ref_name(repo, name)?;
+    Some(if abbrev {
+        abbreviate_ref(&full_name)
+    } else {
+        full_name
+    })
+}
+
+fn full_ref_name(repo: &Repository, name: &str) -> Option<String> {
+    let refs = repo.enumerate_refs().ok()?;
+    if name == "HEAD" {
+        let head = std::fs::read_to_string(repo.git_dir.join("HEAD")).ok()?;
+        return head
+            .trim()
+            .strip_prefix("ref: ")
+            .filter(|target| refs.contains_key(*target))
+            .map(str::to_owned);
+    }
+    let candidates = if name.starts_with("refs/") {
+        vec![name.to_owned()]
+    } else {
+        vec![
+            format!("refs/heads/{name}"),
+            format!("refs/tags/{name}"),
+            format!("refs/remotes/{name}"),
+            format!("refs/{name}"),
+        ]
+    };
+    candidates
+        .into_iter()
+        .find(|candidate| refs.contains_key(candidate))
+}
+
+fn abbreviate_ref(name: &str) -> String {
+    name.strip_prefix("refs/heads/")
+        .or_else(|| name.strip_prefix("refs/tags/"))
+        .or_else(|| name.strip_prefix("refs/remotes/"))
+        .unwrap_or(name)
+        .to_owned()
+}
+
+fn abbreviate(repo: &Repository, oid: ObjectId, minimum: usize) -> Result<String> {
+    let hex = oid.to_hex();
+    let objects = repo.all_object_ids()?;
+    for length in minimum.max(4)..=hex.len() {
+        let prefix = &hex[..length];
+        if objects
+            .iter()
+            .filter(|candidate| candidate.to_hex().starts_with(prefix))
+            .count()
+            == 1
+        {
+            return Ok(prefix.to_owned());
+        }
+    }
+    Ok(hex)
 }
 
 fn usage(message: impl Into<String>) -> Error {
