@@ -10,7 +10,10 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::config::Config;
+use crate::attributes::{
+    AttributeFileProvider, AttributeOptions, AttributeValue, check_attributes,
+};
+use crate::config::{Config, is_true};
 use crate::hash::HashKind;
 use crate::index::{EntryFlags, Index, IndexEntry};
 use crate::object::{GitObject, ObjectKind};
@@ -241,6 +244,101 @@ impl Repository {
 struct TreeNode {
     files: BTreeMap<Vec<u8>, (u32, ObjectId)>,
     directories: BTreeMap<Vec<u8>, TreeNode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorktreeConversion {
+    Clean,
+    Smudge,
+}
+
+impl Repository {
+    /// Convert content at the worktree boundary. Until filter execution is
+    /// supported, configured drivers fail closed rather than silently storing
+    /// or writing unfiltered bytes.
+    pub fn convert_worktree_content(
+        &self,
+        path: &[u8],
+        content: &[u8],
+        direction: WorktreeConversion,
+    ) -> Result<Vec<u8>> {
+        let root = self
+            .worktree
+            .clone()
+            .unwrap_or_else(|| env::current_dir().unwrap_or_default());
+        let provider = WorktreeAttributes { root };
+        let config = Config::read_all(Some(self))?;
+        let global_attributes_file = config.value("core.attributesFile").map(|value| {
+            let path = if value == "~" {
+                env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+            } else if let Some(rest) = value.strip_prefix("~/") {
+                env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_default()
+                    .join(rest)
+            } else {
+                PathBuf::from(value)
+            };
+            path_bytes(&path)
+        });
+        let options = AttributeOptions {
+            git_dir: path_bytes(&self.git_dir),
+            global_attributes_file,
+        };
+        let attributes = check_attributes(&provider, path, &[b"filter"], &options);
+        let Some(AttributeValue::Value(driver)) = attributes.get(b"filter".as_slice()) else {
+            return Ok(content.to_vec());
+        };
+        if driver.is_empty() {
+            return Ok(content.to_vec());
+        }
+        let driver = String::from_utf8_lossy(driver);
+        let has_filter = ["clean", "smudge", "process"].iter().any(|operation| {
+            config
+                .get(&format!("filter.{driver}.{operation}"))
+                .is_some()
+        });
+        if !has_filter {
+            return Ok(content.to_vec());
+        }
+        let operation = match direction {
+            WorktreeConversion::Clean => "clean",
+            WorktreeConversion::Smudge => "smudge",
+        };
+        let name = String::from_utf8_lossy(path);
+        if config
+            .value(&format!("filter.{driver}.required"))
+            .is_some_and(is_true)
+        {
+            let driver_name = if operation == "clean" {
+                format!("'{driver}'")
+            } else {
+                driver.to_string()
+            };
+            return Err(Error::fatal(format!(
+                "{name}: {operation} filter {driver_name} failed"
+            )));
+        }
+        Err(Error::fatal(format!(
+            "{name}: {operation} filter '{driver}' is configured, but ori does not support filters"
+        )))
+    }
+}
+
+struct WorktreeAttributes {
+    root: PathBuf,
+}
+
+impl AttributeFileProvider for WorktreeAttributes {
+    fn read_attribute_file(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let path = PathBuf::from(os_string(path));
+        fs::read(if path.is_absolute() {
+            path
+        } else {
+            self.root.join(path)
+        })
+        .ok()
+    }
 }
 
 /// Read a work-tree path as a Git blob, retaining symlink targets as blob data.

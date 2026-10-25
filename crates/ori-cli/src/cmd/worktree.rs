@@ -16,8 +16,8 @@ use ori_core::object::{GitObject, ObjectKind};
 use ori_core::pathspec::{GlobalPathspecFlags, Pathspec};
 use ori_core::repo::Repository;
 use ori_core::worktree::{
-    apply_stat, checkout_blob, entry_matches_worktree, os_bytes, read_worktree_file, regular_mode,
-    require_worktree, worktree_path,
+    WorktreeConversion, apply_stat, checkout_blob, entry_matches_worktree, os_bytes,
+    read_worktree_file, regular_mode, require_worktree, worktree_path,
 };
 use ori_core::{Error, ObjectId, Result};
 
@@ -164,6 +164,7 @@ pub fn add(args: &[OsString]) -> Result<()> {
             continue;
         }
         let (data, mut mode, metadata) = read_worktree_file(&absolute, file_mode, symlinks)?;
+        let data = repo.convert_worktree_content(&path, &data, WorktreeConversion::Clean)?;
         if let Some(executable) = chmod {
             mode = regular_mode(executable);
         } else if let Some(old) = index.entries.iter().find(|entry| entry.path == path) {
@@ -546,6 +547,7 @@ pub fn update_index(args: &[OsString]) -> Result<()> {
                 continue;
             }
             let (data, mode, metadata) = read_worktree_file(&absolute, file_mode, symlinks)?;
+            let data = repo.convert_worktree_content(&p, &data, WorktreeConversion::Clean)?;
             let blob = GitObject {
                 kind: ObjectKind::Blob,
                 data,
@@ -1109,10 +1111,15 @@ pub fn read_tree(args: &[OsString]) -> Result<()> {
         }
         for entry in index.entries.iter().filter(|e| e.stage() == 0) {
             let object = repo.read_object(&entry.oid)?;
+            let content = repo.convert_worktree_content(
+                &entry.path,
+                &object.data,
+                WorktreeConversion::Smudge,
+            )?;
             checkout_blob(
                 &worktree_path(&root, &entry.path),
                 entry,
-                &object.data,
+                &content,
                 true,
                 reset,
             )?;
@@ -1268,7 +1275,12 @@ pub fn checkout_index(args: &[OsString]) -> Result<()> {
                             entry.oid
                         ))
                     })?;
-                    names[n] = create_checkout_temp(&root, &object.data)?;
+                    let content = repo.convert_worktree_content(
+                        &path,
+                        &object.data,
+                        WorktreeConversion::Smudge,
+                    )?;
+                    names[n] = create_checkout_temp(&root, &content)?;
                 }
             }
             println!(
@@ -1318,12 +1330,14 @@ pub fn checkout_index(args: &[OsString]) -> Result<()> {
                 entry.oid
             ))
         })?;
+        let content =
+            repo.convert_worktree_content(&entry.path, &object.data, WorktreeConversion::Smudge)?;
         if temp {
-            let file = create_checkout_temp(&root, &object.data)?;
+            let file = create_checkout_temp(&root, &content)?;
             println!("{}\t{}", file, checkout_display_path(&repo, &entry.path));
             continue;
         }
-        if let Err(error) = checkout_blob(&path, entry, &object.data, symlinks, force) {
+        if let Err(error) = checkout_blob(&path, entry, &content, symlinks, force) {
             if quiet {
                 continue;
             }

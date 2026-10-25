@@ -1,6 +1,12 @@
 mod support;
 
+use std::fs;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use support::Twin;
+
+static DIRECT_TEST_ID: AtomicUsize = AtomicUsize::new(0);
 
 #[test]
 fn add_and_ls_files_stage_tracked_and_untracked_paths() {
@@ -94,4 +100,187 @@ fn check_ignore_resolves_dot_inside_an_ignored_subdirectory() {
         "repo/ignored_dir",
         &["check-ignore", "-v", "../.gitignore", "x"],
     );
+}
+
+#[test]
+fn add_refuses_to_store_content_for_a_required_filter_without_clean() {
+    let t = Twin::new();
+    setup_required_filter(&t, "cleanonly", "smudge", "cat", "test.fc");
+    t.both("repo", &["add", "test.fc"]);
+}
+
+#[test]
+fn update_index_refuses_to_store_unfiltered_worktree_content() {
+    let t = Twin::new();
+    setup_required_filter(&t, "cleanonly", "smudge", "cat", "test.fc");
+    t.both("repo", &["update-index", "--add", "test.fc"]);
+}
+
+#[test]
+fn hash_object_path_refuses_to_store_unfiltered_worktree_content() {
+    let t = Twin::new();
+    setup_required_filter(&t, "cleanonly", "smudge", "cat", "test.fc");
+    t.both("repo", &["hash-object", "-w", "test.fc"]);
+}
+
+#[test]
+fn checkout_index_refuses_to_write_content_without_required_smudge() {
+    let t = Twin::new();
+    setup_required_filter(&t, "smudgeonly", "clean", "cat", "test.txt");
+    t.fixture("repo", &["add", "test.txt"]);
+    t.fixture("repo", &["commit", "-q", "-m", "filtered"]);
+    t.fixture("repo", &["read-tree", "--empty"]);
+    t.fixture("repo", &["clean", "-fd"]);
+    t.write("repo/.gitattributes", b"*.txt filter=smudgeonly\n");
+    t.fixture("repo", &["read-tree", "HEAD"]);
+    t.both("repo", &["checkout-index", "-a", "-f"]);
+}
+
+#[test]
+fn read_tree_update_refuses_to_write_content_without_required_smudge() {
+    let t = Twin::new();
+    setup_required_filter(&t, "smudgeonly", "clean", "cat", "test.txt");
+    t.fixture("repo", &["add", "test.txt"]);
+    t.fixture("repo", &["commit", "-q", "-m", "filtered"]);
+    t.fixture("repo", &["read-tree", "--empty"]);
+    t.fixture("repo", &["clean", "-fd"]);
+    t.write("repo/.gitattributes", b"*.txt filter=smudgeonly\n");
+    t.both("repo", &["read-tree", "-u", "-m", "HEAD"]);
+}
+
+#[test]
+fn nonrequired_configured_filter_is_refused_without_storing_unfiltered_content() {
+    let root = std::env::temp_dir().join(format!(
+        "ori-nonrequired-filter-{}-{}",
+        std::process::id(),
+        DIRECT_TEST_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("home")).unwrap();
+    let git = support::reference_git();
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "filter.optional.clean", "cat"],
+    ] {
+        let output = Command::new(&git)
+            .args(args)
+            .current_dir(&root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "fixture git failed: {output:?}");
+    }
+    fs::write(root.join(".gitattributes"), b"*.txt filter=optional\n").unwrap();
+    fs::write(root.join("file.txt"), b"must not be stored unfiltered\n").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ori"))
+        .args(["add", "file.txt"])
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root.join("home"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("clean filter 'optional' is configured")
+            && stderr.contains("ori does not support filters"),
+        "unexpected error: {stderr:?}"
+    );
+    let listed = Command::new(&git)
+        .args(["ls-files", "--error-unmatch", "file.txt"])
+        .current_dir(&root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        !listed.status.success(),
+        "failed add unexpectedly staged file"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn required_process_filter_clean_error_fails_add() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"]);
+    t.fixture(
+        "repo",
+        &[
+            "config",
+            "filter.protocol.process",
+            "python3 fail_filter.py",
+        ],
+    );
+    t.fixture("repo", &["config", "filter.protocol.required", "true"]);
+    t.write("repo/.gitattributes", b"*.r filter=protocol\n");
+    t.write(
+        "repo/fail_filter.py",
+        br#"import sys
+
+def read_packet():
+    header = sys.stdin.buffer.read(4)
+    if not header:
+        return None
+    if header == b"0000":
+        return b""
+    length = int(header, 16)
+    return sys.stdin.buffer.read(length - 4)
+
+def send_packet(data):
+    sys.stdout.buffer.write(f"{len(data) + 4:04x}".encode() + data)
+    sys.stdout.buffer.flush()
+
+def flush():
+    sys.stdout.buffer.write(b"0000")
+    sys.stdout.buffer.flush()
+
+while read_packet() != b"":
+    pass
+send_packet(b"git-filter-server")
+send_packet(b"version=2")
+flush()
+while read_packet() != b"":
+    pass
+send_packet(b"capability=clean")
+flush()
+while True:
+    packet = read_packet()
+    if packet is None:
+        break
+    while packet != b"":
+        packet = read_packet()
+    while True:
+        packet = read_packet()
+        if packet is None or packet == b"":
+            break
+    send_packet(b"status=error")
+    flush()
+"#,
+    );
+    t.write("repo/test.r", b"this clean filter must fail\n");
+    t.both("repo", &["add", "test.r"]);
+}
+
+fn setup_required_filter(t: &Twin, driver: &str, key: &str, command: &str, path: &str) {
+    t.fixture("", &["init", "-q", "repo"]);
+    t.fixture(
+        "repo",
+        &["config", &format!("filter.{driver}.{key}"), command],
+    );
+    t.fixture(
+        "repo",
+        &["config", &format!("filter.{driver}.required"), "true"],
+    );
+    t.write(
+        "repo/.gitattributes",
+        format!("*.{} filter={}\n", path.rsplit('.').next().unwrap(), driver),
+    );
+    t.write(&format!("repo/{path}"), b"filter test contents\n");
 }
