@@ -9,113 +9,116 @@ use ori_core::object::ObjectKind;
 use ori_core::repo::{InitOptions, Repository, init_at};
 use ori_core::{Error, Result};
 
-use super::options::{OptionSpec, ValueKind, help_error, os_value, parse_options};
+use super::options::{DeclarativeOption as Opt, OptionKind, os_value};
 
-const INIT_USAGE: &str = "usage: git init [-q | --quiet] [--bare] [--template=<template-directory>]\n                [--separate-git-dir <git-dir>] [--object-format=<format>]\n                [--ref-format=<format>]\n                [-b <branch-name> | --initial-branch=<branch-name>]\n                [--shared[=<permissions>]] [<directory>]\n\n    --[no-]template <template-directory>\n                          directory from which templates will be used\n    --[no-]bare           create a bare repository\n    --shared[=<permissions>]\n                          specify that the git repository is to be shared amongst several users\n    -q, --[no-]quiet      be quiet\n    --[no-]separate-git-dir <gitdir>\n                          separate git dir from working tree\n    -b, --[no-]initial-branch <name>\n                          override the name of the initial branch\n    --[no-]object-format <hash>\n                          specify the hash algorithm to use\n    --[no-]ref-format <format>\n                          specify the reference format to use\n";
+pub(super) const INIT_USAGE: &str = "usage: git init [-q | --quiet] [--bare] [--template=<template-directory>]\n                [--separate-git-dir <git-dir>] [--object-format=<format>]\n                [--ref-format=<format>]\n                [-b <branch-name> | --initial-branch=<branch-name>]\n                [--shared[=<permissions>]] [<directory>]\n\n    --[no-]template <template-directory>\n                          directory from which templates will be used\n    --[no-]bare           create a bare repository\n    --shared[=<permissions>]\n                          specify that the git repository is to be shared amongst several users\n    -q, --[no-]quiet      be quiet\n    --[no-]separate-git-dir <gitdir>\n                          separate git dir from working tree\n    -b, --[no-]initial-branch <name>\n                          override the name of the initial branch\n    --[no-]object-format <hash>\n                          specify the hash algorithm to use\n    --[no-]ref-format <format>\n                          specify the reference format to use\n";
 
-const INIT_OPTIONS: &[OptionSpec] = &[
-    OptionSpec {
-        short: Some('h'),
-        long: "help",
-        value: ValueKind::Flag,
-        negatable: false,
-        help: "show the help",
-    },
-    OptionSpec {
-        short: Some('q'),
-        long: "quiet",
-        value: ValueKind::Flag,
-        negatable: true,
-        help: "be quiet",
-    },
-    OptionSpec {
-        short: None,
-        long: "bare",
-        value: ValueKind::Flag,
-        negatable: true,
-        help: "create a bare repository",
-    },
-    OptionSpec {
-        short: None,
-        long: "template",
-        value: ValueKind::Required,
-        negatable: true,
-        help: "directory from which templates will be used",
-    },
-    OptionSpec {
-        short: None,
-        long: "separate-git-dir",
-        value: ValueKind::Required,
-        negatable: true,
-        help: "separate git dir from working tree",
-    },
-    OptionSpec {
-        short: Some('b'),
-        long: "initial-branch",
-        value: ValueKind::Required,
-        negatable: true,
-        help: "override the name of the initial branch",
-    },
-    OptionSpec {
-        short: None,
-        long: "object-format",
-        value: ValueKind::Required,
-        negatable: true,
-        help: "specify the hash algorithm to use",
-    },
-    OptionSpec {
-        short: None,
-        long: "ref-format",
-        value: ValueKind::Required,
-        negatable: true,
-        help: "specify the reference format to use",
-    },
-    OptionSpec {
-        short: None,
-        long: "shared",
-        value: ValueKind::Optional,
-        negatable: false,
-        help: "specify that the git repository is to be shared",
-    },
+pub(super) const INIT_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help"),
+    Opt::string(
+        None,
+        "template",
+        "template-directory",
+        true,
+        "directory from which templates will be used",
+    ),
+    Opt::boolean(None, "bare", true, "create a bare repository"),
+    Opt::new(
+        None,
+        Some("shared"),
+        OptionKind::OptionalString,
+        false,
+        Some("permissions"),
+        "specify that the git repository is to be shared",
+    ),
+    Opt::boolean(Some('q'), "quiet", true, "be quiet"),
+    Opt::string(
+        None,
+        "separate-git-dir",
+        "git-dir",
+        true,
+        "separate git dir from working tree",
+    ),
+    Opt::string(
+        Some('b'),
+        "initial-branch",
+        "branch-name",
+        true,
+        "override the name of the initial branch",
+    ),
+    Opt::string(
+        None,
+        "object-format",
+        "format",
+        true,
+        "specify the hash algorithm to use",
+    ),
+    Opt::string(
+        None,
+        "ref-format",
+        "format",
+        true,
+        "specify the reference format to use",
+    ),
 ];
 
-pub fn init(args: &[OsString]) -> Result<()> {
-    let parsed = parse_options(args, INIT_OPTIONS, INIT_USAGE, false)?;
+pub fn init(parsed: super::options::ParsedArgs) -> Result<()> {
     let mut opt = InitOptions {
         bare: env::var("GIT_IMPLICIT_WORK_TREE").as_deref() == Ok("0"),
         ..InitOptions::default()
     };
+    if parsed.options.iter().any(|item| item.name == "help") {
+        println!("{INIT_USAGE}");
+        return Ok(());
+    }
     let mut target: Option<PathBuf> = None;
     let explicit_target = !parsed.arguments.is_empty();
     for item in parsed.options {
         match item.name.as_str() {
-            "help" => return Err(help_error(INIT_USAGE)),
+            "help" => unreachable!("handled before option application"),
             "quiet" => opt.quiet = !item.negated,
             "bare" => opt.bare = !item.negated,
-            "template" => opt.template = Some(PathBuf::from(item.value.unwrap_or_default())),
+            "template" => {
+                opt.template = (!item.negated)
+                    .then(|| item.value.map(PathBuf::from))
+                    .flatten();
+            }
             "separate-git-dir" => {
-                opt.separate_git_dir =
+                opt.separate_git_dir = if item.negated {
+                    None
+                } else {
                     Some(PathBuf::from(item.value.ok_or_else(|| {
                         usage("--separate-git-dir requires a path")
                     })?))
+                }
             }
             "initial-branch" => {
-                opt.branch = Some(os_value(
-                    item.value.as_deref(),
-                    "initial-branch",
-                    INIT_USAGE,
-                )?)
+                opt.branch = if item.negated {
+                    None
+                } else {
+                    Some(os_value(
+                        item.value.as_deref(),
+                        "initial-branch",
+                        INIT_USAGE,
+                    )?)
+                }
             }
             "object-format" => {
-                let value = os_value(item.value.as_deref(), "object-format", INIT_USAGE)?;
-                opt.object_format = Some(match value.as_str() {
-                    "sha1" => HashKind::Sha1,
-                    "sha256" => HashKind::Sha256,
-                    _ => return Err(Error::fatal(format!("unknown hash algorithm '{value}'"))),
-                });
+                if !item.negated {
+                    let value = os_value(item.value.as_deref(), "object-format", INIT_USAGE)?;
+                    opt.object_format = Some(match value.as_str() {
+                        "sha1" => HashKind::Sha1,
+                        "sha256" => HashKind::Sha256,
+                        _ => return Err(Error::fatal(format!("unknown hash algorithm '{value}'"))),
+                    });
+                }
             }
             "ref-format" => {
-                opt.ref_format = Some(os_value(item.value.as_deref(), "ref-format", INIT_USAGE)?)
+                opt.ref_format = if item.negated {
+                    None
+                } else {
+                    Some(os_value(item.value.as_deref(), "ref-format", INIT_USAGE)?)
+                }
             }
             "shared" => {
                 opt.shared = Some(

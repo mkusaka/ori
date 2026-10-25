@@ -34,67 +34,247 @@ pub mod write_tree;
 use ori_core::{Error, Result};
 use std::ffi::OsString;
 
-type Handler = fn(&[OsString]) -> Result<()>;
+use options::{DeclarativeOption, ParseFlags, ParsedArgs, parse_declarative};
 
-/// Every builtin command, sorted by name. Registering a command is one line.
-const COMMANDS: &[(&str, Handler)] = &[
-    ("add", add::run),
-    ("branch", branch::run),
-    ("cat-file", plumbing::cat_file),
-    ("check-attr", check_attr::run),
-    ("check-ignore", check_ignore::run),
-    ("check-ref-format", check_ref_format::run),
-    ("checkout", checkout::checkout),
-    ("checkout-index", checkout_index::run),
-    ("clean", clean::run),
-    ("commit", commit::run),
-    ("commit-tree", tree_commands::commit_tree),
-    ("config", config::run),
-    ("describe", revision_names::describe),
-    ("diff", diff::run),
-    ("diff-files", diff::diff_files),
-    ("diff-index", diff::diff_index),
-    ("diff-tree", diff::diff_tree),
-    ("for-each-ref", for_each_ref::run),
-    ("hash-object", plumbing::hash_object),
-    ("init", plumbing::init),
-    ("log", |args| history_commands::log(args, false)),
-    ("ls-files", ls_files::run),
-    ("ls-tree", tree_commands::ls_tree),
-    ("merge-base", history_commands::merge_base),
-    ("mktag", tree_commands::mktag),
-    ("mktree", tree_commands::mktree),
-    ("mv", mv::run),
-    ("name-rev", revision_names::name_rev),
-    ("pack-refs", pack_refs::run),
-    ("read-tree", read_tree::run),
-    ("reflog", reflog::run),
-    ("refs", refs::run),
-    ("reset", checkout::reset),
-    ("restore", checkout::restore),
-    ("rev-list", history_commands::rev_list),
-    ("rev-parse", rev_parse::run),
-    ("rm", rm::run),
-    ("show", |args| history_commands::log(args, true)),
-    ("show-ref", plumbing::show_ref),
-    ("status", status::run),
-    ("switch", checkout::switch),
-    ("symbolic-ref", symbolic_ref::run),
-    ("tag", tag::run),
-    ("update-index", update_index::run),
-    ("update-ref", update_ref::run),
-    ("write-tree", write_tree::run),
+type RawHandler = fn(&[OsString]) -> Result<()>;
+type ParsedHandler = fn(ParsedArgs) -> Result<()>;
+
+#[derive(Clone, Copy)]
+enum Handler {
+    Raw(RawHandler),
+    Parsed {
+        options: &'static [DeclarativeOption],
+        usage: &'static str,
+        flags: ParseFlags,
+        run: ParsedHandler,
+    },
+}
+
+struct CommandEntry {
+    name: &'static str,
+    handler: Handler,
+}
+
+/// Every builtin command, sorted by name. Commands migrated to the shared
+/// parser store their declarations here; remaining entries are migrated in
+/// command batches.
+const COMMANDS: &[CommandEntry] = &[
+    CommandEntry {
+        name: "add",
+        handler: Handler::Raw(add::run),
+    },
+    CommandEntry {
+        name: "branch",
+        handler: Handler::Parsed {
+            options: branch::OPTIONS,
+            usage: branch::USAGE,
+            flags: ParseFlags::empty(),
+            run: branch::run,
+        },
+    },
+    CommandEntry {
+        name: "cat-file",
+        handler: Handler::Raw(plumbing::cat_file),
+    },
+    CommandEntry {
+        name: "check-attr",
+        handler: Handler::Raw(check_attr::run),
+    },
+    CommandEntry {
+        name: "check-ignore",
+        handler: Handler::Raw(check_ignore::run),
+    },
+    CommandEntry {
+        name: "check-ref-format",
+        handler: Handler::Raw(check_ref_format::run),
+    },
+    CommandEntry {
+        name: "checkout",
+        handler: Handler::Raw(checkout::checkout),
+    },
+    CommandEntry {
+        name: "checkout-index",
+        handler: Handler::Raw(checkout_index::run),
+    },
+    CommandEntry {
+        name: "clean",
+        handler: Handler::Raw(clean::run),
+    },
+    CommandEntry {
+        name: "commit",
+        handler: Handler::Raw(commit::run),
+    },
+    CommandEntry {
+        name: "commit-tree",
+        handler: Handler::Raw(tree_commands::commit_tree),
+    },
+    CommandEntry {
+        name: "config",
+        handler: Handler::Raw(config::run),
+    },
+    CommandEntry {
+        name: "describe",
+        handler: Handler::Raw(revision_names::describe),
+    },
+    CommandEntry {
+        name: "diff",
+        handler: Handler::Raw(diff::run),
+    },
+    CommandEntry {
+        name: "diff-files",
+        handler: Handler::Raw(diff::diff_files),
+    },
+    CommandEntry {
+        name: "diff-index",
+        handler: Handler::Raw(diff::diff_index),
+    },
+    CommandEntry {
+        name: "diff-tree",
+        handler: Handler::Raw(diff::diff_tree),
+    },
+    CommandEntry {
+        name: "for-each-ref",
+        handler: Handler::Raw(for_each_ref::run),
+    },
+    CommandEntry {
+        name: "hash-object",
+        handler: Handler::Raw(plumbing::hash_object),
+    },
+    CommandEntry {
+        name: "init",
+        handler: Handler::Parsed {
+            options: plumbing::INIT_OPTIONS,
+            usage: plumbing::INIT_USAGE,
+            flags: ParseFlags::empty(),
+            run: plumbing::init,
+        },
+    },
+    CommandEntry {
+        name: "log",
+        handler: Handler::Raw(|args| history_commands::log(args, false)),
+    },
+    CommandEntry {
+        name: "ls-files",
+        handler: Handler::Raw(ls_files::run),
+    },
+    CommandEntry {
+        name: "ls-tree",
+        handler: Handler::Raw(tree_commands::ls_tree),
+    },
+    CommandEntry {
+        name: "merge-base",
+        handler: Handler::Raw(history_commands::merge_base),
+    },
+    CommandEntry {
+        name: "mktag",
+        handler: Handler::Raw(tree_commands::mktag),
+    },
+    CommandEntry {
+        name: "mktree",
+        handler: Handler::Raw(tree_commands::mktree),
+    },
+    CommandEntry {
+        name: "mv",
+        handler: Handler::Raw(mv::run),
+    },
+    CommandEntry {
+        name: "name-rev",
+        handler: Handler::Raw(revision_names::name_rev),
+    },
+    CommandEntry {
+        name: "pack-refs",
+        handler: Handler::Raw(pack_refs::run),
+    },
+    CommandEntry {
+        name: "read-tree",
+        handler: Handler::Raw(read_tree::run),
+    },
+    CommandEntry {
+        name: "reflog",
+        handler: Handler::Raw(reflog::run),
+    },
+    CommandEntry {
+        name: "refs",
+        handler: Handler::Raw(refs::run),
+    },
+    CommandEntry {
+        name: "reset",
+        handler: Handler::Raw(checkout::reset),
+    },
+    CommandEntry {
+        name: "restore",
+        handler: Handler::Raw(checkout::restore),
+    },
+    CommandEntry {
+        name: "rev-list",
+        handler: Handler::Raw(history_commands::rev_list),
+    },
+    CommandEntry {
+        name: "rev-parse",
+        handler: Handler::Raw(rev_parse::run),
+    },
+    CommandEntry {
+        name: "rm",
+        handler: Handler::Raw(rm::run),
+    },
+    CommandEntry {
+        name: "show",
+        handler: Handler::Raw(|args| history_commands::log(args, true)),
+    },
+    CommandEntry {
+        name: "show-ref",
+        handler: Handler::Raw(plumbing::show_ref),
+    },
+    CommandEntry {
+        name: "status",
+        handler: Handler::Raw(status::run),
+    },
+    CommandEntry {
+        name: "switch",
+        handler: Handler::Raw(checkout::switch),
+    },
+    CommandEntry {
+        name: "symbolic-ref",
+        handler: Handler::Raw(symbolic_ref::run),
+    },
+    CommandEntry {
+        name: "tag",
+        handler: Handler::Raw(tag::run),
+    },
+    CommandEntry {
+        name: "update-index",
+        handler: Handler::Raw(update_index::run),
+    },
+    CommandEntry {
+        name: "update-ref",
+        handler: Handler::Raw(update_ref::run),
+    },
+    CommandEntry {
+        name: "write-tree",
+        handler: Handler::Raw(write_tree::run),
+    },
 ];
 
 pub fn is_builtin(command: &str) -> bool {
     COMMANDS
-        .binary_search_by_key(&command, |(name, _)| name)
+        .binary_search_by_key(&command, |entry| entry.name)
         .is_ok()
 }
 
 pub fn dispatch(command: &str, args: &[OsString]) -> Result<()> {
-    match COMMANDS.binary_search_by_key(&command, |(name, _)| name) {
-        Ok(i) => (COMMANDS[i].1)(args),
+    match COMMANDS.binary_search_by_key(&command, |entry| entry.name) {
+        Ok(index) => match COMMANDS[index].handler {
+            Handler::Raw(handler) => handler(args),
+            Handler::Parsed {
+                options,
+                usage,
+                flags,
+                run,
+            } => {
+                let parsed = parse_declarative(args, options, usage, flags)?;
+                run(parsed)
+            }
+        },
         Err(_) => Err(Error::Exit(
             1,
             format!("git: '{command}' is not a git command. See 'git --help'."),
@@ -106,6 +286,21 @@ pub fn dispatch(command: &str, args: &[OsString]) -> Result<()> {
 mod tests {
     #[test]
     fn commands_are_sorted_and_unique() {
-        assert!(super::COMMANDS.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(
+            super::COMMANDS
+                .windows(2)
+                .all(|window| window[0].name < window[1].name)
+        );
+    }
+
+    #[test]
+    fn migrated_commands_use_the_declarative_registry() {
+        for name in ["branch", "init"] {
+            let entry = super::COMMANDS
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap();
+            assert!(matches!(entry.handler, super::Handler::Parsed { .. }));
+        }
     }
 }
