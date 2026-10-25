@@ -95,6 +95,11 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     if parsed.is_set("aggressive") {
         push_flag(&mut repack, "no-reuse-delta");
     }
+    // Default GC includes unreachable objects in the repack; an explicit prune
+    // date uses the existing loose-object expiration path instead.
+    if parsed.boolean("cruft") != Some(false) && parsed.value("prune").is_none() {
+        push_flag(&mut repack, "cruft");
+    }
     let _auto_keeps = if parsed.is_set("auto") {
         Some(protect_existing_packs(&repo)?)
     } else {
