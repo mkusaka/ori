@@ -28,6 +28,7 @@ pub mod sparse_checkout;
 pub mod status;
 pub mod symbolic_ref;
 pub mod tag;
+pub mod transport_commands;
 pub mod tree_commands;
 pub mod update_index;
 pub mod update_ref;
@@ -78,6 +79,15 @@ const COMMANDS: &[CommandEntry] = &[
             usage: branch::USAGE,
             flags: ParseFlags::empty(),
             run: branch::run,
+        },
+    },
+    CommandEntry {
+        name: "bundle",
+        handler: Handler::Parsed {
+            options: transport_commands::BUNDLE_OPTIONS,
+            usage: transport_commands::BUNDLE_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::bundle,
         },
     },
     CommandEntry {
@@ -150,6 +160,15 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "clone",
+        handler: Handler::Parsed {
+            options: transport_commands::CLONE_OPTIONS,
+            usage: transport_commands::CLONE_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::clone,
+        },
+    },
+    CommandEntry {
         name: "commit",
         handler: Handler::Parsed {
             options: commit::OPTIONS,
@@ -167,8 +186,6 @@ const COMMANDS: &[CommandEntry] = &[
             run: tree_commands::commit_tree,
         },
     },
-    // Config's action-dependent grammar (get/set/unset/list plus `-f` and
-    // command-specific option ordering) is retained as a documented exception.
     CommandEntry {
         name: "config",
         handler: Handler::Raw(config::run),
@@ -235,6 +252,24 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "fetch",
+        handler: Handler::Parsed {
+            options: transport_commands::FETCH_OPTIONS,
+            usage: transport_commands::FETCH_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::fetch,
+        },
+    },
+    CommandEntry {
+        name: "fetch-pack",
+        handler: Handler::Parsed {
+            options: transport_commands::FETCH_PACK_OPTIONS,
+            usage: transport_commands::FETCH_PACK_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::fetch_pack,
+        },
+    },
+    CommandEntry {
         name: "for-each-ref",
         handler: Handler::Parsed {
             options: for_each_ref::OPTIONS,
@@ -283,6 +318,15 @@ const COMMANDS: &[CommandEntry] = &[
             usage: ls_files::USAGE,
             flags: ParseFlags::empty(),
             run: ls_files::run,
+        },
+    },
+    CommandEntry {
+        name: "ls-remote",
+        handler: Handler::Parsed {
+            options: transport_commands::LS_REMOTE_OPTIONS,
+            usage: transport_commands::LS_REMOTE_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::ls_remote,
         },
     },
     CommandEntry {
@@ -349,12 +393,39 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "pull",
+        handler: Handler::Parsed {
+            options: transport_commands::PULL_OPTIONS,
+            usage: transport_commands::PULL_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::pull,
+        },
+    },
+    CommandEntry {
+        name: "push",
+        handler: Handler::Parsed {
+            options: transport_commands::PUSH_OPTIONS,
+            usage: transport_commands::PUSH_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::push,
+        },
+    },
+    CommandEntry {
         name: "read-tree",
         handler: Handler::Parsed {
             options: read_tree::OPTIONS,
             usage: read_tree::USAGE,
             flags: ParseFlags::empty(),
             run: read_tree::run,
+        },
+    },
+    CommandEntry {
+        name: "receive-pack",
+        handler: Handler::Parsed {
+            options: transport_commands::SERVER_OPTIONS,
+            usage: transport_commands::SERVER_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::receive_pack,
         },
     },
     CommandEntry {
@@ -373,6 +444,15 @@ const COMMANDS: &[CommandEntry] = &[
             usage: refs::USAGE,
             flags: ParseFlags::empty(),
             run: refs::run,
+        },
+    },
+    CommandEntry {
+        name: "remote",
+        handler: Handler::Parsed {
+            options: transport_commands::REMOTE_OPTIONS,
+            usage: transport_commands::REMOTE_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::remote,
         },
     },
     CommandEntry {
@@ -414,8 +494,6 @@ const COMMANDS: &[CommandEntry] = &[
             run: history_commands::rev_list,
         },
     },
-    // rev-parse has its own historical output grammar and parseopt mode; the
-    // general command option model cannot represent its ordered selectors.
     CommandEntry {
         name: "rev-parse",
         handler: Handler::Raw(rev_parse::run),
@@ -427,6 +505,15 @@ const COMMANDS: &[CommandEntry] = &[
             usage: rm::USAGE,
             flags: ParseFlags::empty(),
             run: rm::run,
+        },
+    },
+    CommandEntry {
+        name: "send-pack",
+        handler: Handler::Parsed {
+            options: transport_commands::SEND_PACK_OPTIONS,
+            usage: transport_commands::SEND_PACK_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::send_pack,
         },
     },
     CommandEntry {
@@ -523,6 +610,24 @@ const COMMANDS: &[CommandEntry] = &[
             usage: update_ref::USAGE,
             flags: ParseFlags::empty(),
             run: update_ref::run,
+        },
+    },
+    CommandEntry {
+        name: "upload-archive",
+        handler: Handler::Parsed {
+            options: transport_commands::SERVER_OPTIONS,
+            usage: transport_commands::SERVER_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::upload_archive,
+        },
+    },
+    CommandEntry {
+        name: "upload-pack",
+        handler: Handler::Parsed {
+            options: transport_commands::SERVER_OPTIONS,
+            usage: transport_commands::SERVER_USAGE,
+            flags: ParseFlags::empty(),
+            run: transport_commands::upload_pack,
         },
     },
     CommandEntry {
