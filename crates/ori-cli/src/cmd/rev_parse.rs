@@ -500,9 +500,8 @@ pub fn run(args: &[OsString]) -> Result<()> {
                     let absolute = if path_format_explicit {
                         absolute_paths
                     } else {
-                        repo.worktree
-                            .as_ref()
-                            .is_some_and(|root| cwd != *root && cwd != repo.git_dir)
+                        (cwd.starts_with(&repo.git_dir) && cwd != repo.git_dir)
+                            || repo.worktree.as_ref().is_some_and(|root| cwd != *root)
                     };
                     println!("{}", format_path(&repo.git_dir, &cwd, absolute, false));
                 }

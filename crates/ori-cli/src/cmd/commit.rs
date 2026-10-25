@@ -821,12 +821,19 @@ fn stage_tracked(repo: &Repository, root: &Path, index: &mut Index) -> Result<()
             remove.push(path);
             continue;
         }
+        let mut entry = index.find(&path, 0).unwrap().clone();
+        if entry.mode & 0o170000 == 0o160000 {
+            let submodule = Repository::open_worktree(&absolute)?;
+            entry.oid = submodule.resolve_ref("HEAD")?;
+            index.remove(&path, 0);
+            index.insert(entry)?;
+            continue;
+        }
         let (data, mode, meta) = read_worktree_file(&absolute, true, true)?;
         let oid = repo.write_object(&GitObject {
             kind: ObjectKind::Blob,
             data,
         })?;
-        let mut entry = index.find(&path, 0).unwrap().clone();
         entry.oid = oid;
         entry.mode = mode;
         apply_stat(&mut entry, &meta);

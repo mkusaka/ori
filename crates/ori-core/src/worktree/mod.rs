@@ -188,11 +188,11 @@ impl Repository {
             {
                 return Err(Error::fatal("cannot write tree: entry appears twice"));
             }
-            if !missing_ok {
+            if !missing_ok && entry.mode & 0o170000 != 0o160000 {
                 let object = self
                     .read_object(&entry.oid)
                     .map_err(|_| Error::fatal(format!("missing blob object '{}'", entry.oid)))?;
-                if object.kind != ObjectKind::Blob && entry.mode & 0o170000 != 0o160000 {
+                if object.kind != ObjectKind::Blob {
                     return Err(Error::fatal("invalid object type for tree entry"));
                 }
             }
@@ -286,42 +286,103 @@ impl Repository {
             global_attributes_file,
         };
         let attributes = check_attributes(&provider, path, &[b"filter"], &options);
-        let Some(AttributeValue::Value(driver)) = attributes.get(b"filter".as_slice()) else {
-            return Ok(content.to_vec());
-        };
-        if driver.is_empty() {
-            return Ok(content.to_vec());
-        }
-        let driver = String::from_utf8_lossy(driver);
-        let has_filter = ["clean", "smudge", "process"].iter().any(|operation| {
-            config
-                .get(&format!("filter.{driver}.{operation}"))
-                .is_some()
-        });
-        if !has_filter {
-            return Ok(content.to_vec());
-        }
-        let operation = match direction {
-            WorktreeConversion::Clean => "clean",
-            WorktreeConversion::Smudge => "smudge",
-        };
-        let name = String::from_utf8_lossy(path);
-        if config
-            .value(&format!("filter.{driver}.required"))
-            .is_some_and(is_true)
+        if let Some(AttributeValue::Value(driver)) = attributes.get(b"filter".as_slice())
+            && !driver.is_empty()
         {
-            let driver_name = if operation == "clean" {
-                format!("'{driver}'")
-            } else {
-                driver.to_string()
-            };
-            return Err(Error::fatal(format!(
-                "{name}: {operation} filter {driver_name} failed"
-            )));
+            let driver = String::from_utf8_lossy(driver);
+            let has_filter = ["clean", "smudge", "process"].iter().any(|operation| {
+                config
+                    .get(&format!("filter.{driver}.{operation}"))
+                    .is_some()
+            });
+            if has_filter {
+                let operation = match direction {
+                    WorktreeConversion::Clean => "clean",
+                    WorktreeConversion::Smudge => "smudge",
+                };
+                let name = String::from_utf8_lossy(path);
+                if config
+                    .value(&format!("filter.{driver}.required"))
+                    .is_some_and(is_true)
+                {
+                    let driver_name = if operation == "clean" {
+                        format!("'{driver}'")
+                    } else {
+                        driver.to_string()
+                    };
+                    return Err(Error::fatal(format!(
+                        "{name}: {operation} filter {driver_name} failed"
+                    )));
+                }
+                return Err(Error::fatal(format!(
+                    "{name}: {operation} filter '{driver}' is configured, but ori does not support filters"
+                )));
+            }
         }
-        Err(Error::fatal(format!(
-            "{name}: {operation} filter '{driver}' is configured, but ori does not support filters"
-        )))
+        convert_autocrlf(content, path, direction, &config)
+    }
+}
+
+fn convert_autocrlf(
+    content: &[u8],
+    path: &[u8],
+    direction: WorktreeConversion,
+    config: &Config,
+) -> Result<Vec<u8>> {
+    let autocrlf = config.value("core.autocrlf").unwrap_or("false");
+    let input = autocrlf.eq_ignore_ascii_case("input");
+    let enabled = input || is_true(autocrlf);
+    if !enabled || content.contains(&0) {
+        return Ok(content.to_vec());
+    }
+
+    let has_crlf = content.windows(2).any(|pair| pair == b"\r\n");
+    let has_lf = content
+        .iter()
+        .enumerate()
+        .any(|(i, byte)| *byte == b'\n' && (i == 0 || content[i - 1] != b'\r'));
+    let safe = config.value("core.safecrlf").is_some_and(is_true);
+    let name = String::from_utf8_lossy(path);
+    match direction {
+        WorktreeConversion::Clean => {
+            if safe {
+                if input && has_crlf {
+                    return Err(Error::fatal(format!(
+                        "CRLF would be replaced by LF in {name}"
+                    )));
+                }
+                if !input && has_lf {
+                    return Err(Error::fatal(format!(
+                        "LF would be replaced by CRLF in {name}"
+                    )));
+                }
+            }
+            if has_crlf {
+                let mut cleaned = Vec::with_capacity(content.len());
+                let mut i = 0;
+                while i < content.len() {
+                    if content[i] == b'\r' && content.get(i + 1) == Some(&b'\n') {
+                        i += 1;
+                    }
+                    cleaned.push(content[i]);
+                    i += 1;
+                }
+                Ok(cleaned)
+            } else {
+                Ok(content.to_vec())
+            }
+        }
+        WorktreeConversion::Smudge if !input => {
+            let mut smudged = Vec::with_capacity(content.len());
+            for (i, byte) in content.iter().copied().enumerate() {
+                if byte == b'\n' && (i == 0 || content[i - 1] != b'\r') {
+                    smudged.push(b'\r');
+                }
+                smudged.push(byte);
+            }
+            Ok(smudged)
+        }
+        WorktreeConversion::Smudge => Ok(content.to_vec()),
     }
 }
 

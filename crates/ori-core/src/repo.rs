@@ -67,11 +67,6 @@ impl Repository {
                 return Self::open(git_dir, worktree);
             }
             if path.join("HEAD").is_file() && path.join("objects").is_dir() {
-                if path.file_name().is_some_and(|name| name == ".git")
-                    && let Some(worktree) = path.parent()
-                {
-                    return Self::open(path.to_path_buf(), Some(worktree.to_path_buf()));
-                }
                 return Self::open(path.to_path_buf(), None);
             }
         }
@@ -169,6 +164,15 @@ impl Repository {
             worktree,
             hash,
         })
+    }
+
+    /// Open the repository associated with a nested worktree directory.
+    /// Submodules and linked worktrees may store `.git` as either a directory
+    /// or a relative gitfile.
+    pub fn open_worktree(path: &Path) -> Result<Self> {
+        let dot_git = path.join(".git");
+        let git_dir = resolve_gitfile(dot_git)?;
+        Self::open(git_dir, Some(path.to_path_buf()))
     }
 
     pub fn is_bare(&self) -> bool {

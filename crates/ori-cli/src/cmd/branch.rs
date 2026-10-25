@@ -309,10 +309,28 @@ fn rename(repo: &Repository, args: &[String], force: bool, quiet: bool) -> Resul
     }
     let old_ref = format!("refs/heads/{old}");
     let new_ref = format!("refs/heads/{new}");
-    let Some(RefValue::Oid(oid)) = repo.read_ref_value(&old_ref)? else {
+    let old_value = repo.read_ref_value(&old_ref)?;
+    let new_exists = repo.ref_exists(&new_ref)?;
+    if old_value.is_none() && current.as_deref() == Some(&old) {
+        if new_exists && !force {
+            return Err(Error::fatal(format!("branch '{new}' already exists")));
+        }
+        repo.apply_ref_transaction(
+            &[RefChange {
+                name: "HEAD".into(),
+                new_value: Some(RefValue::Symbolic(new_ref)),
+                expected: ExpectedValue::Symbolic(old_ref),
+                verify_only: false,
+                no_deref: true,
+                create_reflog: false,
+            }],
+            Some("Branch: renamed"),
+        )?;
+        return Ok(());
+    }
+    let Some(RefValue::Oid(oid)) = old_value else {
         return Err(Error::fatal(format!("branch '{old}' not found")));
     };
-    let new_exists = repo.ref_exists(&new_ref)?;
     if new_exists && !force {
         return Err(Error::fatal(format!("branch '{new}' already exists")));
     }

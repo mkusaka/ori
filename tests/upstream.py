@@ -140,6 +140,12 @@ def main() -> int:
         help="drop a baseline pass that was false (e.g. a test_must_fail passing only "
         "because ori lacked the command); needs --reason, recorded in compat/upstream-losses.tsv",
     )
+    ap.add_argument(
+        "--accept-vacuous",
+        action="store_true",
+        help="with --update-baseline: also drop lost tests that pass with the null candidate "
+        "(they never exercised ori); needs --reason, recorded like --accept-loss",
+    )
     ap.add_argument("--reason", default="")
     ap.add_argument("--verbose", action="store_true", help="run with -v and print each script's output")
     ap.add_argument("patterns", nargs="*", default=["t[0-9]*.sh"])
@@ -179,6 +185,8 @@ def main() -> int:
         sys.exit("--accept-loss requires --reason")
     for script, tests in accepted.items():
         baseline[script] = baseline.get(script, set()) - tests
+    floor = read_baseline(args.floor) if args.floor.exists() else {}
+
     def lost() -> dict[str, set[int]]:
         return {
             name: want - results[name][0]
@@ -188,24 +196,40 @@ def main() -> int:
 
     # Tests can be flaky under full parallel load. Rerun scripts with losses
     # serially; a test counts as passing if any attempt passed.
+    # Only losses outside the null floor can be flaky ori behavior worth a
+    # retry; reruns use a smaller pool so they run under less load.
     for _ in range(2):
-        for name in lost():
-            _, passed_again, _ = run_script(
-                tdir / name, env, work / "trash", args.timeout, args.verbose
+        retry = [n for n, t in lost().items() if t - floor.get(n, set())]
+        with concurrent.futures.ThreadPoolExecutor(max(1, args.jobs // 4)) as pool:
+            reruns = pool.map(
+                lambda n: run_script(tdir / n, env, work / "trash", args.timeout, args.verbose),
+                retry,
             )
-            results[name] = (results[name][0] | passed_again, results[name][1])
+            for name, passed_again, _ in reruns:
+                results[name] = (results[name][0] | passed_again, results[name][1])
     regressions = lost()
+    if args.accept_vacuous:
+        if not args.reason:
+            sys.exit("--accept-vacuous requires --reason")
+        for name, tests in list(regressions.items()):
+            vacuous = tests & floor.get(name, set())
+            if vacuous:
+                accepted.setdefault(name, set()).update(vacuous)
+                baseline[name] -= vacuous
+        regressions = lost()
     passed = sum(len(p) for p, _ in results.values())
     total = sum(t for _, t in results.values())
     before = sum(len(baseline.get(n, set())) for n in results)
-    floor = read_baseline(args.floor) if args.floor.exists() else {}
     attributable = sum(len(p - floor.get(n, set())) for n, (p, _) in results.items())
     print(
         f"{len(scripts)} scripts: {passed}/{total} tests pass (baseline {before}); "
         f"{attributable} above the null-candidate floor"
     )
     for name, lost in sorted(regressions.items()):
-        print(f"REGRESSION {name}: {format_ranges(lost)}")
+        vacuous = lost & floor.get(name, set())
+        real = lost - vacuous
+        detail = f"real {format_ranges(real) or '-'}; vacuous {format_ranges(vacuous) or '-'}"
+        print(f"REGRESSION {name}: {format_ranges(lost)} ({detail})")
     if tainted:
         print("AUDIT: passes discarded for scripts that reached a C git-* program: " + " ".join(sorted(tainted)))
     if args.update_baseline and not regressions:
