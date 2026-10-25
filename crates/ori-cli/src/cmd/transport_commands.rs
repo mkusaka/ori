@@ -19,275 +19,996 @@ use ori_core::transport::{
 use ori_core::worktree::{apply_stat, checkout_blob, worktree_path};
 use ori_core::{Error, Result};
 
-use super::options::{DeclarativeOption as Opt, ParsedArgs};
+use super::options::{
+    DeclarativeOption as Opt, OptionKind, ParsedArgs, ParsedOption, ParsedToken, ValueKind,
+};
 
-pub(super) const CLONE_USAGE: &str = "usage: git clone [<options>] [--] <repository> [<directory>]";
+fn add_negated_alias(parsed: &mut ParsedArgs, name: &str) {
+    let option = ParsedOption {
+        name: name.to_owned(),
+        value: None,
+        negated: true,
+    };
+    parsed.options.push(option.clone());
+    parsed.ordered.push(ParsedToken::Option(option));
+}
+
+fn fetch_no_tags_alias(parsed: &mut ParsedArgs, _option: &ParsedOption) -> Result<()> {
+    add_negated_alias(parsed, "tags");
+    Ok(())
+}
+
+fn pull_no_stat_alias(parsed: &mut ParsedArgs, _option: &ParsedOption) -> Result<()> {
+    add_negated_alias(parsed, "stat");
+    Ok(())
+}
+
+pub(super) const CLONE_USAGE: &str = "usage: git clone [<options>] [--] <repo> [<dir>]";
 pub(super) const CLONE_OPTIONS: &[Opt] = &[
-    Opt::boolean(Some('h'), "help", false, "show the help"),
-    Opt::boolean(None, "bare", false, "create a bare repository"),
-    Opt::boolean(None, "mirror", false, "create a mirror repository"),
-    Opt::string(
-        Some('b'),
-        "branch",
-        "branch",
-        false,
-        "checkout the named branch",
+    Opt::boolean(Some('h'), "help", false, "show help").hidden(),
+    Opt::boolean(Some('v'), "verbose", true, "be more verbose"),
+    Opt::boolean(Some('q'), "quiet", true, "be more quiet"),
+    Opt::boolean(None, "progress", true, "force progress reporting"),
+    Opt::boolean(
+        None,
+        "reject-shallow",
+        true,
+        "don't clone shallow repository",
     ),
-    Opt::integer(None, "depth", "depth", false, "create a shallow clone"),
-    Opt::boolean(None, "single-branch", true, "clone only one branch"),
-    Opt::boolean(None, "tags", true, "fetch tags"),
-    Opt::boolean(None, "no-checkout", false, "do not checkout HEAD"),
-    Opt::string(None, "origin", "name", false, "use the given remote name"),
+    Opt::boolean(Some('n'), "no-checkout", false, "don't create a checkout"),
+    Opt::boolean(None, "checkout", false, "opposite of --no-checkout"),
+    Opt::boolean(None, "bare", true, "create a bare repository"),
+    Opt::boolean(
+        None,
+        "mirror",
+        true,
+        "create a mirror repository (implies --bare)",
+    ),
+    Opt::boolean(Some('l'), "local", true, "to clone from a local repository"),
+    Opt::boolean(
+        None,
+        "no-hardlinks",
+        false,
+        "don't use local hardlinks, always copy",
+    ),
+    Opt::boolean(None, "hardlinks", false, "opposite of --no-hardlinks"),
+    Opt::optional(
+        Some('s'),
+        "shared",
+        "permissions",
+        true,
+        "setup as shared repository",
+    ),
+    Opt::optional(
+        None,
+        "recurse-submodules",
+        "pathspec",
+        true,
+        "initialize submodules in the clone",
+    ),
+    Opt::optional(
+        None,
+        "recursive",
+        "pathspec",
+        true,
+        "alias of --recurse-submodules",
+    ),
+    Opt::integer(
+        Some('j'),
+        "jobs",
+        "n",
+        true,
+        "number of submodules cloned in parallel",
+    ),
     Opt::string(
         None,
         "template",
         "template-directory",
-        false,
+        true,
         "directory from which templates will be used",
     ),
-    Opt::boolean(None, "local", true, "clone from a local repository"),
-    Opt::new(
+    Opt::string_list(None, "reference", "repo", true, "reference repository"),
+    Opt::string_list(
         None,
-        Some("shared"),
-        super::options::OptionKind::OptionalString,
-        false,
-        Some("permissions"),
-        "setup as a shared repository",
+        "reference-if-able",
+        "repo",
+        true,
+        "reference repository",
+    ),
+    Opt::boolean(
+        None,
+        "dissociate",
+        true,
+        "use --reference only while cloning",
+    ),
+    Opt::string(
+        Some('o'),
+        "origin",
+        "name",
+        true,
+        "use <name> instead of 'origin' to track upstream",
+    ),
+    Opt::string(
+        Some('b'),
+        "branch",
+        "branch",
+        true,
+        "checkout <branch> instead of the remote's HEAD",
+    ),
+    Opt::string(
+        None,
+        "revision",
+        "rev",
+        true,
+        "clone single revision <rev> and check out",
+    ),
+    Opt::string(
+        Some('u'),
+        "upload-pack",
+        "path",
+        true,
+        "path to git-upload-pack on the remote",
+    ),
+    Opt::integer(
+        None,
+        "depth",
+        "depth",
+        true,
+        "create a shallow clone of that depth",
+    ),
+    Opt::string(
+        None,
+        "shallow-since",
+        "time",
+        true,
+        "create a shallow clone since a specific time",
     ),
     Opt::string_list(
         None,
-        "reference",
-        "repository",
-        false,
-        "reference repository",
+        "shallow-exclude",
+        "ref",
+        true,
+        "deepen history of shallow clone, excluding ref",
     ),
-    Opt::boolean(None, "recurse-submodules", true, "initialize submodules"),
+    Opt::boolean(
+        None,
+        "single-branch",
+        true,
+        "clone only one branch, HEAD or --branch",
+    ),
+    Opt::boolean(
+        None,
+        "tags",
+        true,
+        "fetch tags, and make later fetches not to follow them",
+    ),
+    Opt::boolean(
+        None,
+        "shallow-submodules",
+        true,
+        "any cloned submodules will be shallow",
+    ),
+    Opt::string(
+        None,
+        "separate-git-dir",
+        "gitdir",
+        true,
+        "separate git dir from working tree",
+    ),
+    Opt::string(
+        None,
+        "ref-format",
+        "format",
+        true,
+        "specify the reference format to use",
+    ),
     Opt::string_list(
         Some('c'),
         "config",
         "key=value",
-        false,
-        "set a configuration variable",
+        true,
+        "set config inside the new repository",
+    ),
+    Opt::string_list(
+        None,
+        "server-option",
+        "server-specific",
+        true,
+        "option to transmit",
+    ),
+    Opt::boolean(Some('4'), "ipv4", false, "use IPv4 addresses only"),
+    Opt::boolean(Some('6'), "ipv6", false, "use IPv6 addresses only"),
+    Opt::string(None, "filter", "args", true, "object filtering"),
+    Opt::boolean(
+        None,
+        "also-filter-submodules",
+        true,
+        "also apply the partial clone filter to submodules",
+    ),
+    Opt::boolean(
+        None,
+        "remote-submodules",
+        true,
+        "any cloned submodules will use their remote-tracking branch",
+    ),
+    Opt::boolean(
+        None,
+        "sparse",
+        true,
+        "initialize sparse-checkout file to include only files at root",
+    ),
+    Opt::string(
+        None,
+        "bundle-uri",
+        "uri",
+        true,
+        "a URI for downloading bundles before fetching from origin remote",
     ),
 ];
 
-pub(super) const FETCH_USAGE: &str = "usage: git fetch [<options>] [<repository> [<refspec>...]]";
+pub(super) const FETCH_USAGE: &str = "usage: git fetch [<options>] [<repository> [<refspec>...]]\n   or: git fetch [<options>] <group>\n   or: git fetch --multiple [<options>] [(<repository>|<group>)...]\n   or: git fetch --all [<options>]";
 pub(super) const FETCH_OPTIONS: &[Opt] = &[
-    Opt::boolean(Some('h'), "help", false, "show the help"),
-    Opt::boolean(None, "all", false, "fetch all remotes"),
-    Opt::boolean(None, "prune", true, "prune remote-tracking branches"),
-    Opt::boolean(None, "tags", true, "fetch all tags"),
+    Opt::boolean(Some('h'), "help", false, "show help").hidden(),
+    Opt::boolean(Some('v'), "verbose", true, "be more verbose"),
+    Opt::boolean(Some('q'), "quiet", true, "be more quiet"),
+    Opt::boolean(None, "all", true, "fetch from all remotes"),
+    Opt::boolean(
+        None,
+        "set-upstream",
+        true,
+        "set upstream for git pull/fetch",
+    ),
+    Opt::boolean(
+        Some('a'),
+        "append",
+        true,
+        "append to .git/FETCH_HEAD instead of overwriting",
+    ),
+    Opt::boolean(
+        None,
+        "atomic",
+        true,
+        "use atomic transaction to update references",
+    ),
+    Opt::string(
+        None,
+        "upload-pack",
+        "path",
+        true,
+        "path to upload pack on remote end",
+    ),
+    Opt::boolean(
+        Some('f'),
+        "force",
+        true,
+        "force overwrite of local reference",
+    ),
+    Opt::boolean(Some('m'), "multiple", true, "fetch from multiple remotes"),
+    Opt::boolean(
+        Some('t'),
+        "tags",
+        true,
+        "fetch all tags and associated objects",
+    ),
+    Opt::new(
+        Some('n'),
+        None,
+        OptionKind::Callback {
+            value: ValueKind::Flag,
+            callback: fetch_no_tags_alias,
+        },
+        false,
+        None,
+        "do not fetch all tags (--no-tags)",
+    ),
+    Opt::integer(
+        Some('j'),
+        "jobs",
+        "n",
+        true,
+        "number of submodules fetched in parallel",
+    ),
+    Opt::boolean(
+        None,
+        "prefetch",
+        true,
+        "modify the refspec to place all refs within refs/prefetch/",
+    ),
+    Opt::boolean(
+        Some('p'),
+        "prune",
+        true,
+        "prune remote-tracking branches no longer on remote",
+    ),
+    Opt::boolean(
+        Some('P'),
+        "prune-tags",
+        true,
+        "prune local tags no longer on remote and clobber changed tags",
+    ),
+    Opt::optional(
+        None,
+        "recurse-submodules",
+        "on-demand",
+        true,
+        "control recursive fetching of submodules",
+    ),
+    Opt::boolean(None, "dry-run", true, "dry run"),
+    Opt::boolean(None, "porcelain", true, "machine-readable output"),
+    Opt::boolean(
+        None,
+        "write-fetch-head",
+        true,
+        "write fetched references to the FETCH_HEAD file",
+    ),
+    Opt::boolean(Some('k'), "keep", true, "keep downloaded pack"),
+    Opt::boolean(
+        Some('u'),
+        "update-head-ok",
+        true,
+        "allow updating of HEAD ref",
+    ),
+    Opt::boolean(None, "progress", true, "force progress reporting"),
     Opt::integer(
         None,
         "depth",
         "depth",
-        false,
-        "deepen history by the specified number",
+        true,
+        "deepen history of shallow clone",
     ),
-    Opt::boolean(
-        None,
-        "unshallow",
-        false,
-        "convert a shallow repository to a complete one",
-    ),
-    Opt::boolean(None, "dry-run", false, "do not make any changes"),
-    Opt::boolean(
-        None,
-        "atomic",
-        false,
-        "use an atomic transaction to update refs",
-    ),
-    Opt::boolean(None, "porcelain", false, "machine-readable output"),
     Opt::string(
         None,
-        "upload-pack",
-        "upload-pack",
-        false,
-        "path to upload-pack on the remote host",
+        "shallow-since",
+        "time",
+        true,
+        "deepen history of shallow repository based on time",
     ),
-    Opt::boolean(None, "write-fetch-head", true, "write the FETCH_HEAD file"),
-    Opt::boolean(None, "quiet", false, "be quiet"),
-    Opt::boolean(None, "verbose", false, "be verbose"),
+    Opt::string_list(
+        None,
+        "shallow-exclude",
+        "ref",
+        true,
+        "deepen history of shallow clone, excluding ref",
+    ),
+    Opt::integer(
+        None,
+        "deepen",
+        "n",
+        true,
+        "deepen history of shallow repository",
+    ),
+    Opt::boolean(None, "unshallow", false, "convert to a complete repository"),
+    Opt::boolean(
+        None,
+        "refetch",
+        false,
+        "re-fetch without negotiating common commits",
+    ),
+    Opt::boolean(
+        None,
+        "update-shallow",
+        true,
+        "accept refs that update .git/shallow",
+    ),
+    Opt::string_list(None, "refmap", "refmap", false, "specify fetch refmap"),
+    Opt::string_list(
+        Some('o'),
+        "server-option",
+        "server-specific",
+        true,
+        "option to transmit",
+    ),
+    Opt::boolean(Some('4'), "ipv4", false, "use IPv4 addresses only"),
+    Opt::boolean(Some('6'), "ipv6", false, "use IPv6 addresses only"),
+    Opt::string_list(
+        None,
+        "negotiation-restrict",
+        "revision",
+        true,
+        "report that we have only objects reachable from this object",
+    ),
+    Opt::string_list(
+        None,
+        "negotiation-tip",
+        "revision",
+        true,
+        "alias of --negotiation-restrict",
+    ),
+    Opt::string_list(
+        None,
+        "negotiation-include",
+        "revision",
+        true,
+        "ensure this ref is always sent as a negotiation have",
+    ),
+    Opt::boolean(
+        None,
+        "negotiate-only",
+        true,
+        "do not fetch a packfile; instead, print ancestors of negotiation tips",
+    ),
+    Opt::string(None, "filter", "args", true, "object filtering"),
+    Opt::boolean(
+        None,
+        "auto-maintenance",
+        true,
+        "run 'maintenance --auto' after fetching",
+    ),
+    Opt::boolean(
+        None,
+        "auto-gc",
+        true,
+        "run 'maintenance --auto' after fetching",
+    ),
+    Opt::boolean(
+        None,
+        "show-forced-updates",
+        true,
+        "check for forced-updates on all updated branches",
+    ),
+    Opt::boolean(
+        None,
+        "write-commit-graph",
+        true,
+        "write the commit-graph after fetching",
+    ),
+    Opt::boolean(None, "stdin", true, "accept refspecs from stdin"),
 ];
 
 pub(super) const PULL_USAGE: &str = "usage: git pull [<options>] [<repository> [<refspec>...]]";
 pub(super) const PULL_OPTIONS: &[Opt] = &[
-    Opt::boolean(Some('h'), "help", false, "show the help"),
-    Opt::boolean(None, "prune", true, "prune remote-tracking branches"),
-    Opt::boolean(None, "tags", true, "fetch all tags"),
+    Opt::boolean(Some('h'), "help", false, "show help").hidden(),
+    Opt::boolean(Some('v'), "verbose", true, "be more verbose"),
+    Opt::boolean(Some('q'), "quiet", true, "be more quiet"),
+    Opt::boolean(None, "progress", true, "force progress reporting"),
+    Opt::optional(
+        None,
+        "recurse-submodules",
+        "on-demand",
+        true,
+        "control recursive fetching of submodules",
+    ),
+    Opt::optional(
+        Some('r'),
+        "rebase",
+        "(false|true|merges|interactive)",
+        true,
+        "incorporate changes by rebasing rather than merging",
+    )
+    .group("Options related to merging"),
+    Opt::new(
+        Some('n'),
+        None,
+        OptionKind::Callback {
+            value: ValueKind::Flag,
+            callback: pull_no_stat_alias,
+        },
+        false,
+        None,
+        "do not show a diffstat at the end of the merge",
+    )
+    .group("Options related to merging"),
+    Opt::boolean(
+        None,
+        "stat",
+        true,
+        "show a diffstat at the end of the merge",
+    )
+    .group("Options related to merging"),
+    Opt::boolean(
+        None,
+        "compact-summary",
+        true,
+        "show a compact-summary at the end of the merge",
+    )
+    .group("Options related to merging"),
+    Opt::optional(
+        None,
+        "log",
+        "n",
+        true,
+        "add (at most <n>) entries from shortlog to merge commit message",
+    )
+    .group("Options related to merging"),
+    Opt::optional(None, "signoff", "...", true, "add a Signed-off-by trailer")
+        .group("Options related to merging"),
+    Opt::boolean(
+        None,
+        "squash",
+        true,
+        "create a single commit instead of doing a merge",
+    )
+    .group("Options related to merging"),
+    Opt::boolean(
+        None,
+        "commit",
+        true,
+        "perform a commit if the merge succeeds (default)",
+    )
+    .group("Options related to merging"),
+    Opt::boolean(None, "edit", true, "edit message before committing")
+        .group("Options related to merging"),
+    Opt::string(
+        None,
+        "cleanup",
+        "mode",
+        true,
+        "how to strip spaces and #comments from message",
+    )
+    .group("Options related to merging"),
+    Opt::boolean(None, "ff", true, "allow fast-forward").group("Options related to merging"),
+    Opt::boolean(
+        None,
+        "ff-only",
+        false,
+        "abort if fast-forward is not possible",
+    )
+    .group("Options related to merging"),
+    Opt::boolean(
+        None,
+        "verify",
+        true,
+        "control use of pre-merge-commit and commit-msg hooks",
+    )
+    .group("Options related to merging"),
+    Opt::boolean(
+        None,
+        "verify-signatures",
+        true,
+        "verify that the named commit has a valid GPG signature",
+    )
+    .group("Options related to merging"),
+    Opt::boolean(
+        None,
+        "autostash",
+        true,
+        "automatically stash/stash pop before and after",
+    )
+    .group("Options related to merging"),
+    Opt::string(Some('s'), "strategy", "strategy", true, "merge strategy")
+        .group("Options related to merging"),
+    Opt::string_list(
+        Some('X'),
+        "strategy-option",
+        "option=value",
+        true,
+        "option for selected strategy",
+    )
+    .group("Options related to merging"),
+    Opt::optional(Some('S'), "gpg-sign", "key-id", true, "GPG sign commit")
+        .group("Options related to merging"),
+    Opt::boolean(
+        None,
+        "allow-unrelated-histories",
+        true,
+        "allow merging unrelated histories",
+    )
+    .group("Options related to merging"),
+    Opt::boolean(None, "all", true, "fetch from all remotes").group("Options related to fetching"),
+    Opt::boolean(
+        Some('a'),
+        "append",
+        true,
+        "append to .git/FETCH_HEAD instead of overwriting",
+    )
+    .group("Options related to fetching"),
+    Opt::string(
+        None,
+        "upload-pack",
+        "path",
+        true,
+        "path to upload pack on remote end",
+    )
+    .group("Options related to fetching"),
+    Opt::boolean(Some('f'), "force", true, "force overwrite of local branch")
+        .group("Options related to fetching"),
+    Opt::boolean(
+        Some('t'),
+        "tags",
+        true,
+        "fetch all tags and associated objects",
+    )
+    .group("Options related to fetching"),
+    Opt::boolean(
+        Some('p'),
+        "prune",
+        true,
+        "prune remote-tracking branches no longer on remote",
+    )
+    .group("Options related to fetching"),
+    Opt::optional(
+        Some('j'),
+        "jobs",
+        "n",
+        true,
+        "number of submodules pulled in parallel",
+    )
+    .group("Options related to fetching"),
+    Opt::boolean(None, "dry-run", true, "dry run").group("Options related to fetching"),
+    Opt::boolean(Some('k'), "keep", true, "keep downloaded pack")
+        .group("Options related to fetching"),
     Opt::integer(
         None,
         "depth",
         "depth",
-        false,
-        "deepen history by the specified number",
-    ),
-    Opt::boolean(
-        None,
-        "unshallow",
-        false,
-        "convert a shallow repository to a complete one",
-    ),
-    Opt::boolean(
-        None,
-        "ff-only",
-        false,
-        "abort unless the merge is a fast-forward",
-    ),
-    Opt::boolean(None, "rebase", true, "rebase instead of merging"),
+        true,
+        "deepen history of shallow clone",
+    )
+    .group("Options related to fetching"),
     Opt::string(
         None,
-        "upload-pack",
-        "upload-pack",
-        false,
-        "path to upload-pack on the remote host",
-    ),
-    Opt::boolean(None, "quiet", false, "be quiet"),
-    Opt::boolean(None, "verbose", false, "be verbose"),
+        "shallow-since",
+        "time",
+        true,
+        "deepen history of shallow clone based on time",
+    )
+    .group("Options related to fetching"),
+    Opt::string_list(
+        None,
+        "shallow-exclude",
+        "ref",
+        true,
+        "deepen history of shallow clone, excluding ref",
+    )
+    .group("Options related to fetching"),
+    Opt::integer(
+        None,
+        "deepen",
+        "n",
+        true,
+        "deepen history of shallow repository",
+    )
+    .group("Options related to fetching"),
+    Opt::boolean(None, "unshallow", false, "convert to a complete repository")
+        .group("Options related to fetching"),
+    Opt::boolean(
+        None,
+        "update-shallow",
+        true,
+        "accept refs that update .git/shallow",
+    )
+    .group("Options related to fetching"),
+    Opt::string_list(None, "refmap", "refmap", false, "specify fetch refmap")
+        .group("Options related to fetching"),
+    Opt::string_list(
+        Some('o'),
+        "server-option",
+        "server-specific",
+        true,
+        "option to transmit",
+    )
+    .group("Options related to fetching"),
+    Opt::boolean(Some('4'), "ipv4", true, "use IPv4 addresses only")
+        .group("Options related to fetching"),
+    Opt::boolean(Some('6'), "ipv6", true, "use IPv6 addresses only")
+        .group("Options related to fetching"),
+    Opt::string_list(
+        None,
+        "negotiation-restrict",
+        "revision",
+        true,
+        "report that we have only objects reachable from this object",
+    )
+    .group("Options related to fetching"),
+    Opt::string_list(
+        None,
+        "negotiation-tip",
+        "revision",
+        true,
+        "alias of --negotiation-restrict",
+    )
+    .group("Options related to fetching"),
+    Opt::string_list(
+        None,
+        "negotiation-include",
+        "revision",
+        true,
+        "ensure this ref is always sent as a negotiation have",
+    )
+    .group("Options related to fetching"),
+    Opt::boolean(
+        None,
+        "show-forced-updates",
+        true,
+        "check for forced-updates on all updated branches",
+    )
+    .group("Options related to fetching"),
+    Opt::boolean(
+        None,
+        "set-upstream",
+        true,
+        "set upstream for git pull/fetch",
+    )
+    .group("Options related to fetching"),
 ];
 
 pub(super) const PUSH_USAGE: &str = "usage: git push [<options>] [<repository> [<refspec>...]]";
 pub(super) const PUSH_OPTIONS: &[Opt] = &[
-    Opt::boolean(Some('h'), "help", false, "show the help"),
-    Opt::boolean(Some('f'), "force", false, "force updates"),
-    Opt::string_list(
+    Opt::boolean(Some('h'), "help", false, "show help").hidden(),
+    Opt::boolean(Some('v'), "verbose", true, "be more verbose"),
+    Opt::boolean(Some('q'), "quiet", true, "be more quiet"),
+    Opt::string(None, "repo", "repository", true, "repository"),
+    Opt::boolean(None, "all", true, "push all branches"),
+    Opt::boolean(None, "branches", true, "alias of --all"),
+    Opt::boolean(None, "mirror", true, "mirror all refs"),
+    Opt::boolean(Some('d'), "delete", true, "delete refs"),
+    Opt::boolean(
+        None,
+        "tags",
+        true,
+        "push tags (can't be used with --all or --branches or --mirror)",
+    ),
+    Opt::boolean(Some('n'), "dry-run", true, "dry run"),
+    Opt::boolean(None, "porcelain", true, "machine-readable output"),
+    Opt::boolean(Some('f'), "force", true, "force updates"),
+    Opt::optional(
         None,
         "force-with-lease",
-        "[<refname>[:<expect>]]",
-        false,
-        "require a specific ref value",
+        "refname:expect",
+        true,
+        "require old value of ref to be at this value",
     ),
-    Opt::boolean(None, "delete", false, "delete refs"),
-    Opt::boolean(None, "tags", false, "push all tags"),
-    Opt::boolean(None, "follow-tags", false, "push missing annotated tags"),
-    Opt::boolean(None, "atomic", false, "request atomic transaction"),
-    Opt::boolean(None, "porcelain", false, "machine-readable output"),
     Opt::boolean(
-        Some('u'),
-        "set-upstream",
-        false,
-        "set upstream for the pushed branch",
+        None,
+        "force-if-includes",
+        true,
+        "require remote updates to be integrated locally",
     ),
-    Opt::boolean(None, "mirror", false, "mirror all refs"),
-    Opt::string_list(
-        Some('o'),
-        "push-option",
-        "option",
-        false,
-        "transmit push option",
+    Opt::optional(
+        None,
+        "recurse-submodules",
+        "check|on-demand|no",
+        true,
+        "control recursive pushing of submodules",
     ),
+    Opt::boolean(None, "thin", true, "use thin pack"),
     Opt::string(
         None,
         "receive-pack",
         "receive-pack",
-        false,
-        "path to receive-pack on the remote host",
+        true,
+        "receive pack program",
     ),
-    Opt::boolean(Some('q'), "quiet", false, "suppress progress reporting"),
-    Opt::boolean(Some('v'), "verbose", false, "be verbose"),
+    Opt::string(None, "exec", "receive-pack", true, "receive pack program"),
+    Opt::boolean(
+        Some('u'),
+        "set-upstream",
+        true,
+        "set upstream for git pull/status",
+    ),
+    Opt::boolean(None, "progress", true, "force progress reporting"),
+    Opt::boolean(None, "prune", true, "prune locally removed refs"),
+    Opt::boolean(None, "no-verify", false, "bypass pre-push hook"),
+    Opt::boolean(None, "verify", false, "opposite of --no-verify"),
+    Opt::boolean(None, "follow-tags", true, "push missing but relevant tags"),
+    Opt::optional(None, "signed", "yes|no|if-asked", true, "GPG sign the push"),
     Opt::boolean(
         None,
-        "ff-only",
-        false,
-        "abort unless the merge is a fast-forward",
+        "atomic",
+        true,
+        "request atomic transaction on remote side",
     ),
-    Opt::boolean(None, "rebase", true, "rebase instead of merging"),
+    Opt::string_list(
+        Some('o'),
+        "push-option",
+        "server-specific",
+        true,
+        "option to transmit",
+    ),
+    Opt::boolean(Some('4'), "ipv4", false, "use IPv4 addresses only"),
+    Opt::boolean(Some('6'), "ipv6", false, "use IPv6 addresses only"),
 ];
 
-pub(super) const REMOTE_USAGE: &str = "usage: git remote [-v | --verbose]\n       git remote add [-f] [--tags | --no-tags] [--] <name> <url>\n       git remote rename <old> <new>\n       git remote remove <name>\n       git remote set-url [--push] <name> <newurl> [<oldurl>]\n       git remote get-url [--push] [--all] <name>";
+pub(super) const REMOTE_USAGE: &str = "usage: git remote [-v | --verbose]\n   or: git remote add [-t <branch>] [-m <master>] [-f] [--tags | --no-tags] [--mirror=<fetch|push>] <name> <url>\n   or: git remote rename [--[no-]progress] <old> <new>\n   or: git remote remove <name>\n   or: git remote set-head <name> (-a | --auto | -d | --delete | <branch>)\n   or: git remote [-v | --verbose] show [-n] <name>\n   or: git remote prune [-n | --dry-run] <name>\n   or: git remote [-v | --verbose] update [-p | --prune] [(<group> | <remote>)...]\n   or: git remote set-branches [--add] <name> <branch>...\n   or: git remote get-url [--push] [--all] <name>\n   or: git remote set-url [--push] <name> <newurl> [<oldurl>]\n   or: git remote set-url --add <name> <newurl>\n   or: git remote set-url --delete <name> <url>";
 pub(super) const REMOTE_OPTIONS: &[Opt] = &[
-    Opt::boolean(Some('h'), "help", false, "show help"),
-    Opt::boolean(Some('v'), "verbose", false, "show URLs"),
-    Opt::boolean(None, "push", false, "use push URLs"),
-    Opt::boolean(None, "all", false, "show all URLs"),
-    Opt::boolean(Some('f'), "fetch", false, "fetch after adding"),
+    Opt::boolean(Some('h'), "help", false, "show help").hidden(),
     Opt::boolean(
-        Some('n'),
-        "no-fetch",
-        false,
-        "do not fetch after showing status",
+        Some('v'),
+        "verbose",
+        true,
+        "be verbose; must be placed before a subcommand",
     ),
-    Opt::boolean(None, "tags", true, "import tags"),
     Opt::string_list(
         Some('t'),
         "track",
         "branch",
         false,
         "track only the named branch",
-    ),
-    Opt::optional(None, "mirror", "fetch|push", false, "set up a mirror"),
-    Opt::boolean(
-        Some('n'),
-        "no-fetch",
+    )
+    .hidden(),
+    Opt::string(
+        Some('m'),
+        "master",
+        "master",
         false,
-        "do not fetch after showing status",
-    ),
-    Opt::boolean(None, "add", false, "add an additional URL"),
-    Opt::boolean(None, "delete", false, "delete URL or remote"),
+        "set the initial branch for the remote",
+    )
+    .hidden(),
+    Opt::boolean(Some('f'), "fetch", false, "fetch after adding").hidden(),
+    Opt::boolean(None, "tags", true, "import tags").hidden(),
+    Opt::optional(None, "mirror", "fetch|push", false, "set up a mirror").hidden(),
+    Opt::boolean(None, "progress", true, "progress reporting").hidden(),
+    Opt::boolean(
+        Some('a'),
+        "auto",
+        false,
+        "set the HEAD branch automatically",
+    )
+    .hidden(),
+    Opt::boolean(Some('d'), "delete", false, "delete the remote HEAD or URL").hidden(),
+    Opt::boolean(Some('n'), "dry-run", false, "dry run").hidden(),
+    Opt::boolean(Some('p'), "prune", false, "prune remote-tracking branches").hidden(),
+    Opt::boolean(None, "add", false, "add a branch or URL").hidden(),
+    Opt::boolean(None, "push", false, "use push URLs").hidden(),
+    Opt::boolean(None, "all", false, "show all URLs").hidden(),
 ];
 
-pub(super) const LS_REMOTE_USAGE: &str =
-    "usage: git ls-remote [<options>] [<repository> [<patterns>...]]";
+pub(super) const LS_REMOTE_USAGE: &str = "usage: git ls-remote [--branches] [--tags] [--refs] [--upload-pack=<exec>]\n                     [-q | --quiet] [--exit-code] [--get-url] [--sort=<key>]\n                     [--symref] [<repository> [<patterns>...]]";
 pub(super) const LS_REMOTE_OPTIONS: &[Opt] = &[
-    Opt::boolean(Some('h'), "help", false, "show help"),
-    Opt::boolean(None, "heads", false, "show only heads"),
-    Opt::boolean(None, "tags", false, "show only tags"),
-    Opt::boolean(None, "refs", false, "do not show peeled tags or pseudorefs"),
-    Opt::boolean(None, "quiet", false, "do not print remote URL"),
-    Opt::boolean(None, "symref", false, "show symbolic refs"),
+    Opt::boolean(Some('h'), "help", false, "show help").hidden(),
+    Opt::boolean(Some('q'), "quiet", true, "do not print remote URL"),
     Opt::string(
         None,
         "upload-pack",
         "exec",
-        false,
-        "path to upload-pack on the remote host",
+        true,
+        "path of git-upload-pack on the remote host",
+    ),
+    Opt::boolean(Some('t'), "tags", true, "limit to tags"),
+    Opt::boolean(Some('b'), "branches", true, "limit to branches"),
+    Opt::boolean(None, "refs", true, "do not show peeled tags"),
+    Opt::boolean(
+        None,
+        "get-url",
+        true,
+        "take url.<base>.insteadOf into account",
+    ),
+    Opt::string_list(None, "sort", "key", true, "field name to sort on"),
+    Opt::boolean(
+        None,
+        "exit-code",
+        true,
+        "exit with exit code 2 if no matching refs are found",
+    ),
+    Opt::boolean(
+        None,
+        "symref",
+        true,
+        "show underlying ref in addition to the object pointed by it",
+    ),
+    Opt::string_list(
+        Some('o'),
+        "server-option",
+        "server-specific",
+        true,
+        "option to transmit",
     ),
 ];
 
-pub(super) const BUNDLE_USAGE: &str = "usage: git bundle create <file> < rev-list options >\n       git bundle verify <file>\n       git bundle list-heads <file> [<refname>...]\n       git bundle unbundle <file> [<refname>...]";
+pub(super) const BUNDLE_USAGE: &str = "usage: git bundle create [-q | --quiet | --progress]\n                         [--version=<version>] <file> <git-rev-list-args>\n   or: git bundle verify [-q | --quiet] <file>\n   or: git bundle list-heads <file> [<refname>...]\n   or: git bundle unbundle [--progress] <file> [<refname>...]";
 pub(super) const BUNDLE_OPTIONS: &[Opt] = &[
-    Opt::boolean(Some('h'), "help", false, "show help"),
+    Opt::boolean(Some('h'), "help", false, "show help").hidden(),
+    Opt::boolean(Some('q'), "quiet", false, "be quiet").hidden(),
+    Opt::boolean(None, "progress", false, "force progress reporting").hidden(),
     Opt::integer(
         None,
         "version",
         "version",
         false,
-        "specify bundle format version",
+        "specify the bundle format version",
+    )
+    .hidden(),
+];
+
+pub(super) const UPLOAD_PACK_USAGE: &str = "usage: git-upload-pack [--[no-]strict] [--timeout=<n>] [--stateless-rpc]\n                       [--advertise-refs] <directory>";
+pub(super) const UPLOAD_PACK_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show help").hidden(),
+    Opt::boolean(
+        None,
+        "strict",
+        true,
+        "do not try <directory>/.git/ if <directory> is no Git directory",
     ),
-];
-
-pub(super) const SERVER_USAGE: &str =
-    "usage: git upload-pack [--strict] [--timeout=<n>] <directory>";
-pub(super) const SERVER_OPTIONS: &[Opt] = &[
-    Opt::boolean(None, "stateless-rpc", false, "serve one request"),
+    Opt::integer(
+        None,
+        "timeout",
+        "n",
+        true,
+        "interrupt transfer after <n> seconds of inactivity",
+    ),
+    Opt::boolean(
+        None,
+        "stateless-rpc",
+        true,
+        "quit after a single request/response exchange",
+    ),
     Opt::boolean(None, "advertise-refs", false, "advertise references"),
-    Opt::boolean(None, "strict", false, "strict object checking"),
-    Opt::integer(None, "timeout", "seconds", false, "timeout in seconds"),
 ];
+pub(super) const RECEIVE_PACK_USAGE: &str = "usage: git receive-pack <git-dir>";
+pub(super) const RECEIVE_PACK_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show help").hidden(),
+    Opt::boolean(Some('q'), "quiet", true, "quiet"),
+];
+pub(super) const UPLOAD_ARCHIVE_USAGE: &str = "usage: git upload-archive <repository>";
+pub(super) const UPLOAD_ARCHIVE_OPTIONS: &[Opt] =
+    &[Opt::boolean(Some('h'), "help", false, "show help").hidden()];
 
-pub(super) const FETCH_PACK_USAGE: &str =
-    "usage: git fetch-pack [<options>] <repository> [<ref>...]";
+pub(super) const FETCH_PACK_USAGE: &str = "usage: git fetch-pack [--all] [--stdin] [--quiet | -q] [--keep | -k] [--thin] [--include-tag] [--upload-pack=<git-upload-pack>] [--depth=<n>] [--no-progress] [--diag-url] [-v] [<host>:]<directory> [<refs>...]";
 pub(super) const FETCH_PACK_OPTIONS: &[Opt] = &[
-    Opt::boolean(Some('h'), "help", false, "show help"),
-    Opt::boolean(Some('k'), "keep", false, "keep downloaded pack"),
-    Opt::boolean(Some('v'), "verbose", false, "be verbose"),
-    Opt::boolean(None, "all", false, "fetch all refs"),
-    Opt::boolean(None, "no-progress", false, "do not show progress"),
-    Opt::integer(None, "depth", "depth", false, "deepen history"),
-];
-pub(super) const SEND_PACK_USAGE: &str =
-    "usage: git send-pack [<options>] <repository> [<refspec>...]";
-pub(super) const SEND_PACK_OPTIONS: &[Opt] = &[
-    Opt::boolean(Some('h'), "help", false, "show help"),
-    Opt::boolean(Some('f'), "force", false, "force updates"),
-    Opt::boolean(None, "atomic", false, "request atomic updates"),
-    Opt::boolean(None, "porcelain", false, "machine-readable output"),
-    Opt::string_list(
-        Some('o'),
-        "push-option",
-        "option",
+    Opt::boolean(Some('h'), "help", false, "show help").hidden(),
+    Opt::boolean(None, "all", false, "fetch all refs").hidden(),
+    Opt::boolean(None, "stdin", false, "read refs from stdin").hidden(),
+    Opt::boolean(Some('q'), "quiet", false, "be quiet").hidden(),
+    Opt::boolean(Some('k'), "keep", false, "keep downloaded pack").hidden(),
+    Opt::boolean(None, "thin", false, "use thin pack").hidden(),
+    Opt::boolean(None, "include-tag", false, "include tag objects").hidden(),
+    Opt::string(
+        None,
+        "upload-pack",
+        "git-upload-pack",
         false,
-        "transmit push option",
+        "path to upload pack program",
+    )
+    .hidden(),
+    Opt::integer(None, "depth", "n", false, "deepen history of shallow clone").hidden(),
+    Opt::boolean(None, "no-progress", false, "do not show progress").hidden(),
+    Opt::boolean(None, "diag-url", false, "show the URL used for the request").hidden(),
+    Opt::boolean(Some('v'), "verbose", false, "be verbose").hidden(),
+];
+pub(super) const SEND_PACK_USAGE: &str = "usage: git send-pack [--mirror] [--dry-run] [--force]\n                     [--receive-pack=<git-receive-pack>]\n                     [--verbose] [--thin] [--atomic]\n                     [--[no-]signed | --signed=(true|false|if-asked)]\n                     [<host>:]<directory> (--all | <ref>...)";
+pub(super) const SEND_PACK_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show help").hidden(),
+    Opt::boolean(Some('v'), "verbose", true, "be more verbose"),
+    Opt::boolean(Some('q'), "quiet", true, "be more quiet"),
+    Opt::string(
+        None,
+        "receive-pack",
+        "receive-pack",
+        true,
+        "receive pack program",
+    ),
+    Opt::string(None, "exec", "receive-pack", true, "receive pack program"),
+    Opt::string(None, "remote", "remote", true, "remote name"),
+    Opt::boolean(None, "all", true, "push all refs"),
+    Opt::boolean(Some('n'), "dry-run", true, "dry run"),
+    Opt::boolean(None, "mirror", true, "mirror all refs"),
+    Opt::boolean(Some('f'), "force", true, "force updates"),
+    Opt::optional(None, "signed", "yes|no|if-asked", true, "GPG sign the push"),
+    Opt::string_list(
+        None,
+        "push-option",
+        "server-specific",
+        true,
+        "option to transmit",
+    ),
+    Opt::boolean(None, "progress", true, "force progress reporting"),
+    Opt::boolean(None, "thin", true, "use thin pack"),
+    Opt::boolean(
+        None,
+        "atomic",
+        true,
+        "request atomic transaction on remote side",
+    ),
+    Opt::boolean(None, "stateless-rpc", true, "use stateless RPC protocol"),
+    Opt::boolean(None, "stdin", true, "read refs from stdin"),
+    Opt::boolean(
+        None,
+        "helper-status",
+        true,
+        "print status from remote helper",
+    ),
+    Opt::optional(
+        None,
+        "force-with-lease",
+        "refname:expect",
+        true,
+        "require old value of ref to be at this value",
+    ),
+    Opt::boolean(
+        None,
+        "force-if-includes",
+        true,
+        "require remote updates to be integrated locally",
     ),
 ];
 
@@ -962,7 +1683,7 @@ pub fn remote(parsed: ParsedArgs) -> Result<()> {
         }
         "prune" => {
             let name = args.get(1).ok_or_else(|| usage(REMOTE_USAGE))?;
-            prune_remote(&repo, &config, name, false)?;
+            prune_remote(&repo, &config, name, parsed.is_set("dry-run"))?;
         }
         "set-head" => {
             if !(2..=3).contains(&args.len()) {
@@ -983,7 +1704,7 @@ pub fn remote(parsed: ParsedArgs) -> Result<()> {
                     Some("remote set-head"),
                 )?;
             } else {
-                let target = if parsed.is_set("all") {
+                let target = if parsed.is_set("auto") {
                     let (_, url, _) = select_remote(&config, Some(name), false)?;
                     let target = advertised(&url, &config, name, None)?
                         .into_iter()
@@ -1136,7 +1857,7 @@ fn open_service_repository(path: &str) -> Result<Repository> {
 
 fn serve_upload(parsed: ParsedArgs, v2: bool) -> Result<()> {
     let args = positional(&parsed);
-    let path = args.last().ok_or_else(|| usage(SERVER_USAGE))?;
+    let path = args.last().ok_or_else(|| usage(UPLOAD_PACK_USAGE))?;
     let repo = open_service_repository(path)?;
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -1191,7 +1912,7 @@ pub fn upload_pack(parsed: ParsedArgs) -> Result<()> {
 }
 pub fn receive_pack(parsed: ParsedArgs) -> Result<()> {
     let args = positional(&parsed);
-    let path = args.last().ok_or_else(|| usage(SERVER_USAGE))?;
+    let path = args.last().ok_or_else(|| usage(RECEIVE_PACK_USAGE))?;
     let repo = open_service_repository(path)?;
     let stdout = io::stdout();
     let ad = advertise_receive_pack(&repo)?;
@@ -1506,6 +2227,35 @@ fn prune_remote(repo: &Repository, config: &Config, remote: &str, dry_run: bool)
     Ok(())
 }
 
+fn canonical_push_destination(
+    destination: &str,
+    source: &str,
+    local: &BTreeMap<String, ori_core::ObjectId>,
+    remote: &BTreeMap<String, ori_core::ObjectId>,
+) -> String {
+    if destination.starts_with("refs/") {
+        return destination.to_owned();
+    }
+
+    let source_namespace =
+        if source.starts_with("refs/tags/") || local.contains_key(&format!("refs/tags/{source}")) {
+            "refs/tags"
+        } else {
+            "refs/heads"
+        };
+    let preferred = format!("{source_namespace}/{destination}");
+    if local.contains_key(&preferred) || remote.contains_key(&preferred) {
+        return preferred;
+    }
+    for namespace in ["refs/heads", "refs/tags"] {
+        let candidate = format!("{namespace}/{destination}");
+        if remote.contains_key(&candidate) || local.contains_key(&candidate) {
+            return candidate;
+        }
+    }
+    preferred
+}
+
 fn push_remote(
     repo: &Repository,
     remote: &str,
@@ -1583,11 +2333,12 @@ fn push_remote(
             continue;
         }
         if let Some(dst) = spec.destination.as_deref() {
+            let dst = canonical_push_destination(dst, &spec.source, &local, &remote_map);
             if spec.source.is_empty() {
                 updates.insert(
-                    dst.to_owned(),
+                    dst.clone(),
                     PushUpdate {
-                        name: dst.to_owned(),
+                        name: dst,
                         new: None,
                         force: parsed.is_set("force") || spec.force,
                     },
@@ -1596,6 +2347,8 @@ fn push_remote(
             }
             for (name, oid) in &local {
                 if let Some(mapped) = spec.map_source(name).filter(|_| spec.matches_source(name)) {
+                    let mapped =
+                        canonical_push_destination(&mapped, &spec.source, &local, &remote_map);
                     updates.insert(
                         mapped.clone(),
                         PushUpdate {
@@ -1606,9 +2359,9 @@ fn push_remote(
                     );
                 } else if !spec.source.contains('*') && name == &spec.source {
                     updates.insert(
-                        dst.to_owned(),
+                        dst.clone(),
                         PushUpdate {
-                            name: dst.to_owned(),
+                            name: dst.clone(),
                             new: Some(*oid),
                             force: parsed.is_set("force") || spec.force,
                         },
@@ -1620,9 +2373,9 @@ fn push_remote(
                     Error::fatal(format!("src refspec {} does not match any", spec.source))
                 })?;
                 updates.insert(
-                    dst.to_owned(),
+                    dst.clone(),
                     PushUpdate {
-                        name: dst.to_owned(),
+                        name: dst,
                         new: Some(oid),
                         force: parsed.is_set("force") || spec.force,
                     },
@@ -2156,6 +2909,11 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
     if parsed.is_set("help") {
         return Err(Error::UsageHelp(format!("{CLONE_USAGE}\n")));
     }
+    if parsed.value("filter").is_some() {
+        return Err(Error::fatal(
+            "partial clone filters are not supported by ori",
+        ));
+    }
     if parsed.is_set("recurse-submodules") {
         return Err(Error::fatal("submodules are not supported by ori"));
     }
@@ -2574,4 +3332,58 @@ pub fn send_pack(parsed: ParsedArgs) -> Result<()> {
         ..ParsedArgs::default()
     };
     push_remote(&repo, &remote, &url, &[], &parsed_push, &args[1..])
+}
+
+#[cfg(test)]
+mod option_spec_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    use crate::cmd::options::{ParseFlags, parse_declarative};
+
+    #[test]
+    fn fetch_short_no_tags_alias_records_the_negated_long_option() {
+        let parsed = parse_declarative(
+            &[OsString::from("-n")],
+            FETCH_OPTIONS,
+            FETCH_USAGE,
+            ParseFlags::empty(),
+        )
+        .unwrap();
+        assert_eq!(parsed.boolean("tags"), Some(false));
+    }
+
+    #[test]
+    fn pull_short_no_stat_alias_records_the_negated_long_option() {
+        let parsed = parse_declarative(
+            &[OsString::from("-n")],
+            PULL_OPTIONS,
+            PULL_USAGE,
+            ParseFlags::empty(),
+        )
+        .unwrap();
+        assert_eq!(parsed.boolean("stat"), Some(false));
+    }
+
+    #[test]
+    fn short_push_destination_resolves_to_an_existing_branch() {
+        let oid = ori_core::ObjectId::null(ori_core::hash::HashKind::Sha1);
+        let local = BTreeMap::from([("refs/heads/main".to_owned(), oid)]);
+        let remote = BTreeMap::new();
+        assert_eq!(
+            canonical_push_destination("main", "main", &local, &remote),
+            "refs/heads/main"
+        );
+    }
+
+    #[test]
+    fn short_push_destination_prefers_an_existing_remote_ref() {
+        let oid = ori_core::ObjectId::null(ori_core::hash::HashKind::Sha1);
+        let local = BTreeMap::new();
+        let remote = BTreeMap::from([("refs/heads/main".to_owned(), oid)]);
+        assert_eq!(
+            canonical_push_destination("main", "main", &local, &remote),
+            "refs/heads/main"
+        );
+    }
 }

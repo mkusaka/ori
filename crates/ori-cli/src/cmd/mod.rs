@@ -422,8 +422,8 @@ const COMMANDS: &[CommandEntry] = &[
     CommandEntry {
         name: "receive-pack",
         handler: Handler::Parsed {
-            options: transport_commands::SERVER_OPTIONS,
-            usage: transport_commands::SERVER_USAGE,
+            options: transport_commands::RECEIVE_PACK_OPTIONS,
+            usage: transport_commands::RECEIVE_PACK_USAGE,
             flags: ParseFlags::empty(),
             run: transport_commands::receive_pack,
         },
@@ -615,8 +615,8 @@ const COMMANDS: &[CommandEntry] = &[
     CommandEntry {
         name: "upload-archive",
         handler: Handler::Parsed {
-            options: transport_commands::SERVER_OPTIONS,
-            usage: transport_commands::SERVER_USAGE,
+            options: transport_commands::UPLOAD_ARCHIVE_OPTIONS,
+            usage: transport_commands::UPLOAD_ARCHIVE_USAGE,
             flags: ParseFlags::empty(),
             run: transport_commands::upload_archive,
         },
@@ -624,8 +624,8 @@ const COMMANDS: &[CommandEntry] = &[
     CommandEntry {
         name: "upload-pack",
         handler: Handler::Parsed {
-            options: transport_commands::SERVER_OPTIONS,
-            usage: transport_commands::SERVER_USAGE,
+            options: transport_commands::UPLOAD_PACK_OPTIONS,
+            usage: transport_commands::UPLOAD_PACK_USAGE,
             flags: ParseFlags::empty(),
             run: transport_commands::upload_pack,
         },

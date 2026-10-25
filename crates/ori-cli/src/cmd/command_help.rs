@@ -5,6 +5,7 @@ use ori_core::Error;
 const HELP: &[(&str, i32, bool, &str)] = &[
     ("add", 0, false, include_str!("help/add.txt")),
     ("branch", 0, false, include_str!("help/branch.txt")),
+    ("bundle", 0, false, include_str!("help/bundle.txt")),
     ("cat-file", 0, false, include_str!("help/cat-file.txt")),
     ("check-attr", 0, false, include_str!("help/check-attr.txt")),
     (
@@ -27,6 +28,7 @@ const HELP: &[(&str, i32, bool, &str)] = &[
         include_str!("help/checkout-index.txt"),
     ),
     ("clean", 0, false, include_str!("help/clean.txt")),
+    ("clone", 0, false, include_str!("help/clone.txt")),
     ("commit", 0, false, include_str!("help/commit.txt")),
     (
         "commit-tree",
@@ -40,6 +42,8 @@ const HELP: &[(&str, i32, bool, &str)] = &[
     ("diff-files", 0, false, include_str!("help/diff-files.txt")),
     ("diff-index", 0, false, include_str!("help/diff-index.txt")),
     ("diff-tree", 0, false, include_str!("help/diff-tree.txt")),
+    ("fetch", 0, false, include_str!("help/fetch.txt")),
+    ("fetch-pack", 0, false, include_str!("help/fetch-pack.txt")),
     (
         "for-each-ref",
         0,
@@ -55,6 +59,7 @@ const HELP: &[(&str, i32, bool, &str)] = &[
     ("init", 0, false, include_str!("help/init.txt")),
     ("log", 0, false, include_str!("help/log.txt")),
     ("ls-files", 0, false, include_str!("help/ls-files.txt")),
+    ("ls-remote", 0, false, include_str!("help/ls-remote.txt")),
     ("ls-tree", 0, false, include_str!("help/ls-tree.txt")),
     ("merge-base", 0, false, include_str!("help/merge-base.txt")),
     ("mktag", 0, false, include_str!("help/mktag.txt")),
@@ -62,14 +67,24 @@ const HELP: &[(&str, i32, bool, &str)] = &[
     ("mv", 0, false, include_str!("help/mv.txt")),
     ("name-rev", 0, false, include_str!("help/name-rev.txt")),
     ("pack-refs", 0, false, include_str!("help/pack-refs.txt")),
+    ("pull", 0, false, include_str!("help/pull.txt")),
+    ("push", 0, false, include_str!("help/push.txt")),
     ("read-tree", 0, false, include_str!("help/read-tree.txt")),
+    (
+        "receive-pack",
+        0,
+        false,
+        include_str!("help/receive-pack.txt"),
+    ),
     ("reflog", 0, false, include_str!("help/reflog.txt")),
     ("refs", 0, false, include_str!("help/refs.txt")),
+    ("remote", 0, false, include_str!("help/remote.txt")),
     ("reset", 0, false, include_str!("help/reset.txt")),
     ("restore", 0, false, include_str!("help/restore.txt")),
     ("rev-list", 0, false, include_str!("help/rev-list.txt")),
     ("rev-parse", 0, false, include_str!("help/rev-parse.txt")),
     ("rm", 0, false, include_str!("help/rm.txt")),
+    ("send-pack", 0, false, include_str!("help/send-pack.txt")),
     ("show", 0, false, include_str!("help/show.txt")),
     ("show-ref", 0, false, include_str!("help/show-ref.txt")),
     (
@@ -94,6 +109,18 @@ const HELP: &[(&str, i32, bool, &str)] = &[
         include_str!("help/update-index.txt"),
     ),
     ("update-ref", 0, false, include_str!("help/update-ref.txt")),
+    (
+        "upload-archive",
+        0,
+        false,
+        include_str!("help/upload-archive.txt"),
+    ),
+    (
+        "upload-pack",
+        0,
+        false,
+        include_str!("help/upload-pack.txt"),
+    ),
     ("worktree", 0, false, include_str!("help/worktree.txt")),
     ("write-tree", 0, false, include_str!("help/write-tree.txt")),
 ];
