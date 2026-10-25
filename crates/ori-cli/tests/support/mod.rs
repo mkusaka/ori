@@ -158,6 +158,13 @@ impl Twin {
         self
     }
 
+    pub fn chmod(&self, path: &str, mode: u32) -> &Self {
+        for side in [&self.git, &self.candidate] {
+            fs::set_permissions(side.work().join(path), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        self
+    }
+
     pub fn mkdir(&self, path: &str) -> &Self {
         for side in [&self.git, &self.candidate] {
             fs::create_dir_all(side.work().join(path)).unwrap();
@@ -221,6 +228,7 @@ impl Twin {
 impl Drop for Twin {
     fn drop(&mut self) {
         if !std::thread::panicking() {
+            restore_permissions(&self.dir);
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
@@ -277,6 +285,20 @@ fn walk_names(base: &Path, rel: &Path, out: &mut Vec<String>) {
             walk_names(base, &name, out);
         } else {
             out.push(s.into_owned());
+        }
+    }
+}
+
+/// Tests may chmod directories unreadable; make the sandbox removable again.
+fn restore_permissions(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o755));
+            restore_permissions(&path);
         }
     }
 }
