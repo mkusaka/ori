@@ -62,16 +62,17 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     super::pack_support::ensure_ref_integrity(&repo)?;
     let packed = packed_ids(&repo)?;
     let loose = loose_ids(&repo)?;
-    let mut selected: BTreeSet<_> = if parsed.is_set("all") {
+    // `gc` combines `--all` with `--cruft`; include unreachable objects too.
+    let mut selected: BTreeSet<_> = if parsed.is_set("cruft")
+        || (parsed.is_set("unpack-unreachable") && parsed.is_set("delete-redundant"))
+    {
+        repo.all_object_ids()?.into_iter().collect()
+    } else if parsed.is_set("all") {
         let roots = repo.enumerate_refs()?.into_values().collect::<Vec<_>>();
         super::pack_support::collect_objects(&repo, &roots, true)?
             .into_iter()
             .map(|object| object.oid(repo.hash))
             .collect::<Result<BTreeSet<_>>>()?
-    } else if parsed.is_set("cruft")
-        || (parsed.is_set("unpack-unreachable") && parsed.is_set("delete-redundant"))
-    {
-        repo.all_object_ids()?.into_iter().collect()
     } else if parsed.is_set("unpack-unreachable") {
         loose.clone()
     } else {

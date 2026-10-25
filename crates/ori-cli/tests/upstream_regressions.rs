@@ -189,6 +189,67 @@ fn merge_tree_quiet_suppresses_conflicted_tree_output() {
 }
 
 #[test]
+fn merge_tree_quiet_conflict_writes_no_loose_objects_after_gc() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/numbers", b"1\n2\n3\n4\n5\n")
+        .write("repo/greeting", b"hello\n")
+        .write("repo/whatever", b"foo\n")
+        .fixture("repo", &["add", "numbers", "greeting", "whatever"])
+        .fixture("repo", &["commit", "-q", "-m", "initial"])
+        .fixture("repo", &["branch", "side1"])
+        .fixture("repo", &["branch", "side2"])
+        .fixture("repo", &["branch", "side3"])
+        .fixture("repo", &["branch", "side4"])
+        .fixture("repo", &["checkout", "-q", "side1"])
+        .write("repo/numbers", b"1\n2\n3\n4\n5\n6\n")
+        .write("repo/greeting", b"hi\n")
+        .write("repo/whatever", b"bar\n")
+        .fixture("repo", &["add", "numbers", "greeting", "whatever"])
+        .fixture("repo", &["commit", "-q", "-m", "modify-stuff"])
+        .fixture("repo", &["checkout", "-q", "side2"])
+        .write("repo/numbers", b"0\n1\n2\n3\n4\n5\n")
+        .write("repo/greeting", b"yo\n")
+        .fixture("repo", &["rm", "whatever"])
+        .mkdir("repo/whatever")
+        .write("repo/whatever/empty", b"")
+        .fixture("repo", &["add", "numbers", "greeting", "whatever/empty"])
+        .fixture("repo", &["commit", "-q", "-m", "other-modifications"])
+        .fixture("repo", &["checkout", "-q", "side3"])
+        .fixture("repo", &["mv", "numbers", "sequence"])
+        .fixture("repo", &["commit", "-q", "-m", "rename-numbers"])
+        .fixture("repo", &["checkout", "-q", "side4"])
+        .write("repo/numbers", b"0\n1\n2\n3\n4\n5\n")
+        .write("repo/greeting", b"yo\n")
+        .fixture("repo", &["add", "numbers", "greeting"])
+        .fixture(
+            "repo",
+            &["commit", "-q", "-m", "other-content-modifications"],
+        )
+        .fixture("repo", &["switch", "--orphan", "unrelated"])
+        .write("repo/something-else", b"")
+        .fixture("repo", &["add", "something-else"])
+        .fixture("repo", &["commit", "-q", "-m", "first-commit"]);
+
+    t.both(
+        "repo",
+        &["merge-tree", "--write-tree", "--quiet", "side1", "side3"],
+    );
+    t.both("repo", &["merge-tree", "--write-tree", "side1", "side3"]);
+    t.both("repo", &["gc"]);
+    let objects_before = t.both("repo", &["count-objects"]);
+    assert_eq!(objects_before.stdout, "0 objects, 0 kilobytes\n");
+
+    let merge = t.both(
+        "repo",
+        &["merge-tree", "--write-tree", "--quiet", "side1", "side2"],
+    );
+    assert_eq!(merge.code, Some(1));
+    assert!(merge.stdout.is_empty());
+    assert_eq!(t.both("repo", &["count-objects"]), objects_before);
+}
+
+#[test]
 fn reset_clears_cherry_pick_head() {
     let t = Twin::new();
     t.fixture("", &["init", "-q", "-b", "main", "repo"])
