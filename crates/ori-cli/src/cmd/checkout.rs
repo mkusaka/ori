@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 
 use ori_core::config::{Config, write_lockfile};
@@ -54,6 +57,7 @@ pub(super) const CHECKOUT_OPTIONS: &[Opt] = &[
     Opt::boolean(Some('d'), "detach", false, "detach HEAD at named commit"),
     Opt::boolean(Some('f'), "force", false, "force checkout"),
     Opt::boolean(None, "discard-changes", false, "force checkout"),
+    Opt::boolean(None, "overlay", true, "use overlay mode"),
     Opt::boolean(Some('q'), "quiet", false, "suppress progress reporting"),
     Opt::boolean(
         None,
@@ -76,6 +80,8 @@ pub(super) const CHECKOUT_OPTIONS: &[Opt] = &[
         "perform a 3-way merge with the new branch",
     ),
     Opt::boolean(None, "patch", false, "select hunks interactively"),
+    Opt::boolean(None, "ours", false, "checkout stage #2"),
+    Opt::boolean(None, "theirs", false, "checkout stage #3"),
     Opt::string(None, "conflict", "style", false, "conflict style"),
     Opt::boolean(
         None,
@@ -115,6 +121,7 @@ pub(super) const SWITCH_OPTIONS: &[Opt] = &[
     ),
     Opt::boolean(Some('d'), "detach", false, "detach HEAD at named commit"),
     Opt::boolean(Some('f'), "force", false, "force checkout"),
+    Opt::boolean(None, "discard-changes", false, "discard local changes"),
     Opt::boolean(Some('q'), "quiet", false, "suppress progress reporting"),
     Opt::boolean(
         None,
@@ -217,11 +224,44 @@ pub fn checkout(parsed: ParsedArgs) -> Result<()> {
     if parsed.is_set("help") {
         return Err(Error::UsageHelp(format!("{CHECKOUT_USAGE}\n")));
     }
+    if parsed.is_set("patch") && parsed.boolean("overlay") == Some(true) {
+        return Err(Error::fatal(
+            "options '-p' and '--overlay' cannot be used together",
+        ));
+    }
     let separator = parsed
         .ordered
         .iter()
         .position(|token| token == &ParsedToken::Argument(OsString::from("--")));
     let positionals = take_positionals(&parsed);
+    if parsed.value("pathspec-from-file").is_some() {
+        if parsed.is_set("patch") {
+            return Err(Error::fatal(
+                "options '--pathspec-from-file' and '--patch' cannot be used together",
+            ));
+        }
+        if parsed.is_set("detach") {
+            return Err(Error::fatal(
+                "options '--pathspec-from-file' and '--detach' cannot be used together",
+            ));
+        }
+        if separator.is_some() {
+            return Err(Error::fatal(
+                "'--pathspec-from-file' and pathspec arguments cannot be used together",
+            ));
+        }
+        if positionals.len() > 1 {
+            return Err(Error::fatal(
+                "'--pathspec-from-file' and pathspec arguments cannot be used together",
+            ));
+        }
+        return restore_checkout_paths(&parsed, positionals.first(), &[]);
+    }
+    if parsed.is_set("pathspec-file-nul") {
+        return Err(Error::fatal(
+            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
+        ));
+    }
     if let Some(separator) = separator {
         let before = parsed.ordered[..separator]
             .iter()
@@ -269,7 +309,21 @@ fn restore_checkout_paths(
     paths: &[OsString],
 ) -> Result<()> {
     let mut path_args = parsed.clone();
-    path_args.options.retain(|option| option.name == "help");
+    path_args.options.retain(|option| {
+        matches!(
+            option.name.as_str(),
+            "help"
+                | "ours"
+                | "theirs"
+                | "ignore-skip-worktree-bits"
+                | "ignore-unmerged"
+                | "quiet"
+                | "progress"
+                | "overlay"
+                | "pathspec-from-file"
+                | "pathspec-file-nul"
+        )
+    });
     path_args.arguments = paths.to_vec();
     if let Some(source) = source {
         path_args.options.push(super::options::ParsedOption {
@@ -375,8 +429,10 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
             }
             let idx = index_map.get(path);
             let local_staged = !same_entry(idx, old);
+            let worktree_path = worktree_path(&root, path);
             let local_work = if let Some(entry) = idx {
-                !entry_matches_worktree(entry, &worktree_path(&root, path), true, true)?
+                fs::symlink_metadata(&worktree_path).is_ok()
+                    && !entry_matches_worktree(entry, &worktree_path, true, true)?
             } else {
                 false
             };
@@ -476,7 +532,19 @@ fn restore_impl(parsed: ParsedArgs) -> Result<()> {
     let mut worktree = parsed.is_set("worktree");
     let ours = parsed.is_set("ours");
     let theirs = parsed.is_set("theirs");
-    let paths = take_positionals(&parsed);
+    let mut paths = take_positionals(&parsed);
+    if let Some(file) = parsed.value("pathspec-from-file") {
+        if !paths.is_empty() {
+            return Err(Error::fatal(
+                "'--pathspec-from-file' and pathspec arguments cannot be used together",
+            ));
+        }
+        paths = read_pathspec_file(file, parsed.is_set("pathspec-file-nul"))?;
+    } else if parsed.is_set("pathspec-file-nul") {
+        return Err(Error::fatal(
+            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
+        ));
+    }
     if paths.is_empty() {
         return Err(usage_error("pathspec required", RESTORE_USAGE));
     }
@@ -493,7 +561,8 @@ fn restore_impl(parsed: ParsedArgs) -> Result<()> {
     let root = require_worktree(&repo)?.to_path_buf();
     let mut index = repo.read_index()?;
     let source_entries = if let Some(name) = source {
-        repo.read_tree_entries(&name)?
+        let tree = ori_core::revision::resolve(&repo, &format!("{name}^{{tree}}"))?;
+        repo.read_tree_entries(&tree.to_hex())?
     } else if staged || ours || theirs {
         repo.read_tree_entries("HEAD").unwrap_or_default()
     } else {
@@ -501,6 +570,15 @@ fn restore_impl(parsed: ParsedArgs) -> Result<()> {
     };
     let source_map = entry_map(&source_entries);
     let selected = select_paths(&repo, &root, &paths, &index.entries)?;
+    if parsed.value("pathspec-from-file").is_some() && selected.is_empty() {
+        return Err(Error::Exit(
+            1,
+            format!(
+                "error: pathspec '{}' did not match any file(s) known to git",
+                quote_pathspec(os_bytes(paths[0].as_os_str()))
+            ),
+        ));
+    }
     for path in selected {
         let mut entry = if ours || theirs {
             index
@@ -524,8 +602,9 @@ fn restore_impl(parsed: ParsedArgs) -> Result<()> {
             if let Some(e) = entry.take() {
                 let object = repo.read_object(&e.oid)?;
                 checkout_blob(&absolute, &e, &object.data, true, true)?;
-            } else if absolute.is_file()
-                || fs::symlink_metadata(&absolute).is_ok_and(|m| m.file_type().is_symlink())
+            } else if ((!ours && !theirs) || parsed.boolean("overlay") == Some(false))
+                && (absolute.is_file()
+                    || fs::symlink_metadata(&absolute).is_ok_and(|m| m.file_type().is_symlink()))
             {
                 fs::remove_file(absolute)?;
             }
@@ -535,6 +614,92 @@ fn restore_impl(parsed: ParsedArgs) -> Result<()> {
         repo.write_index(&index)?;
     }
     Ok(())
+}
+
+fn read_pathspec_file(file: &OsStr, nul: bool) -> Result<Vec<OsString>> {
+    let data = if file == "-" {
+        let mut bytes = Vec::new();
+        std::io::stdin().read_to_end(&mut bytes)?;
+        bytes
+    } else {
+        fs::read(file).map_err(|error| Error::fatal(error.to_string()))?
+    };
+    let delimiter = if nul { 0 } else { b'\n' };
+    data.split(|byte| *byte == delimiter)
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            let mut path = path.to_vec();
+            if !nul && path.last() == Some(&b'\r') {
+                path.pop();
+            }
+            let path = if nul { path } else { unquote_pathspec(&path)? };
+            Ok(os_string_from_bytes(path))
+        })
+        .collect()
+}
+
+fn os_string_from_bytes(path: Vec<u8>) -> OsString {
+    #[cfg(unix)]
+    {
+        OsString::from_vec(path)
+    }
+    #[cfg(not(unix))]
+    {
+        OsString::from(String::from_utf8_lossy(&path).into_owned())
+    }
+}
+
+fn unquote_pathspec(path: &[u8]) -> Result<Vec<u8>> {
+    if path.first() != Some(&b'"') {
+        return Ok(path.to_vec());
+    }
+    if path.last() != Some(&b'"') || path.len() < 2 {
+        return Err(Error::fatal("failed to unquote pathspec from file"));
+    }
+    let mut out = Vec::new();
+    let mut index = 1;
+    while index + 1 < path.len() {
+        if path[index] != b'\\' {
+            out.push(path[index]);
+            index += 1;
+            continue;
+        }
+        index += 1;
+        let escaped = *path
+            .get(index)
+            .ok_or_else(|| Error::fatal("failed to unquote pathspec from file"))?;
+        if escaped.is_ascii_digit() {
+            let mut value = 0_u8;
+            let mut digits = 0;
+            while digits < 3 && path.get(index).is_some_and(u8::is_ascii_digit) {
+                value = value
+                    .wrapping_mul(8)
+                    .wrapping_add(path[index].wrapping_sub(b'0'));
+                index += 1;
+                digits += 1;
+            }
+            out.push(value);
+        } else {
+            out.push(match escaped {
+                b'a' => 0x07,
+                b'b' => 0x08,
+                b't' => b'\t',
+                b'n' => b'\n',
+                b'v' => 0x0b,
+                b'f' => 0x0c,
+                b'r' => b'\r',
+                b'"' => b'"',
+                b'\\' => b'\\',
+                _ => return Err(Error::fatal("failed to unquote pathspec from file")),
+            });
+            index += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn quote_pathspec(path: &[u8]) -> String {
+    String::from_utf8_lossy(path).into_owned()
 }
 
 fn reset_impl(parsed: ParsedArgs) -> Result<()> {
@@ -559,27 +724,50 @@ fn reset_impl(parsed: ParsedArgs) -> Result<()> {
     let quiet = parsed.is_set("quiet");
     let intent = parsed.is_set("intent-to-add");
     let pathspec_file_nul = parsed.is_set("pathspec-file-nul");
-    let mut paths = Vec::new();
-    if let Some(file) = parsed.value("pathspec-from-file") {
-        let data = if file == "-" {
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)?;
-            bytes
-        } else {
-            fs::read(file).map_err(|error| Error::fatal(error.to_string()))?
-        };
-        let delimiter = if pathspec_file_nul { 0 } else { b'\n' };
-        paths.extend(
-            data.split(|byte| *byte == delimiter)
-                .filter(|path| !path.is_empty())
-                .map(|path| OsString::from(String::from_utf8_lossy(path).into_owned())),
-        );
-    }
+    let separator = parsed
+        .ordered
+        .iter()
+        .position(|token| token == &ParsedToken::Argument(OsString::from("--")));
     let positionals = take_positionals(&parsed);
-    let source = positionals
-        .first()
-        .map(|arg| arg.to_string_lossy().into_owned());
-    paths.extend(positionals.into_iter().skip(1));
+    let (source, mut paths) = if let Some(separator) = separator {
+        let before = parsed.ordered[..separator]
+            .iter()
+            .filter_map(|token| match token {
+                ParsedToken::Argument(arg) => Some(arg.clone()),
+                ParsedToken::Option(_) => None,
+            })
+            .collect::<Vec<_>>();
+        let after = parsed.ordered[separator + 1..]
+            .iter()
+            .filter_map(|token| match token {
+                ParsedToken::Argument(arg) => Some(arg.clone()),
+                ParsedToken::Option(_) => None,
+            })
+            .collect::<Vec<_>>();
+        (
+            before.first().map(|arg| arg.to_string_lossy().into_owned()),
+            before.into_iter().skip(1).chain(after).collect::<Vec<_>>(),
+        )
+    } else {
+        (
+            positionals
+                .first()
+                .map(|arg| arg.to_string_lossy().into_owned()),
+            positionals.into_iter().skip(1).collect(),
+        )
+    };
+    if let Some(file) = parsed.value("pathspec-from-file") {
+        if !paths.is_empty() {
+            return Err(Error::fatal(
+                "'--pathspec-from-file' and pathspec arguments cannot be used together",
+            ));
+        }
+        paths = read_pathspec_file(file, pathspec_file_nul)?;
+    } else if pathspec_file_nul {
+        return Err(Error::fatal(
+            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
+        ));
+    }
     let repo = Repository::discover()?;
     let root = repo.worktree.clone();
     let mut index = repo.read_index()?;

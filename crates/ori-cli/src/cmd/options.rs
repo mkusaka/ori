@@ -191,6 +191,7 @@ pub struct ParseFlags {
     pub keep_dashdash: bool,
     pub keep_end_of_options: bool,
     pub allow_number: bool,
+    pub usage_on_error: bool,
 }
 
 impl ParseFlags {
@@ -201,6 +202,7 @@ impl ParseFlags {
             keep_dashdash: false,
             keep_end_of_options: false,
             allow_number: false,
+            usage_on_error: false,
         }
     }
 }
@@ -396,7 +398,13 @@ pub fn parse_declarative(
                     i += 1;
                     continue;
                 }
-                Err(error) => return Err(append_usage(error, usage)),
+                Err(error) => {
+                    return Err(if flags.usage_on_error {
+                        Error::Usage(format!("{}\n", usage.trim_end()))
+                    } else {
+                        append_usage(error, usage)
+                    });
+                }
             };
             let (spec, negated) = resolution;
             let value = parse_long_value(spec, name, attached, negated, args, &mut i, usage)?;
@@ -457,7 +465,11 @@ pub fn parse_declarative(
         }
         if let Some(switch) = unknown {
             if !flags.keep_unknown {
-                return Err(append_usage(unknown_switch(switch), usage));
+                return Err(if flags.usage_on_error {
+                    Error::Usage(format!("{}\n", usage.trim_end()))
+                } else {
+                    append_usage(unknown_switch(switch), usage)
+                });
             }
             push_argument(&mut parsed, args[i].clone());
             i += 1;
