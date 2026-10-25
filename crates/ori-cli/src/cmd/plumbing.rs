@@ -445,33 +445,136 @@ pub fn resolve_object_name(repo: &Repository, name: &str) -> Result<ori_core::Ob
 }
 
 pub fn show_ref(args: &[OsString]) -> Result<()> {
+    use ori_core::refs::valid_refname;
     let mut include_head = false;
     let mut heads = false;
     let mut tags = false;
     let mut quiet = false;
     let mut verify = false;
+    let mut exists = false;
+    let mut exclude_existing = false;
+    let mut dereference = false;
+    let mut hash_only = false;
+    let mut abbrev = None;
+    let mut exclude_pattern = None;
     let mut patterns = Vec::new();
-    for arg in args {
-        let value = arg
+    let mut ended = false;
+    let mut i = 0;
+    while i < args.len() {
+        let value = args[i]
             .to_str()
             .ok_or_else(|| usage("non-UTF-8 show-ref argument"))?;
-        match value {
-            "--head" => include_head = true,
-            "--heads" => heads = true,
-            "--tags" => tags = true,
-            "--quiet" | "-q" => quiet = true,
-            "--verify" => verify = true,
-            s if !s.starts_with('-') => patterns.push(s),
-            other => return Err(usage(format!("unsupported show-ref option: {other}"))),
+        if !ended && value == "--" {
+            ended = true;
+            i += 1;
+            continue;
         }
+        if !ended {
+            match value {
+                "--head" => include_head = true,
+                "--heads" | "--branches" => heads = true,
+                "--tags" => tags = true,
+                "--quiet" | "-q" => quiet = true,
+                "--verify" => verify = true,
+                "--exists" => exists = true,
+                "--exclude-existing" => exclude_existing = true,
+                "--dereference" | "-d" => dereference = true,
+                "--hash" | "-s" => hash_only = true,
+                "--abbrev" => abbrev = Some(7usize),
+                _ if value.starts_with("--hash=") => {
+                    hash_only = true;
+                    abbrev = value[7..].parse().ok();
+                }
+                _ if value.starts_with("--abbrev=") => abbrev = value[9..].parse().ok(),
+                _ if value.starts_with("--exclude-existing=") => {
+                    exclude_existing = true;
+                    exclude_pattern = Some(value[19..].to_owned());
+                }
+                _ if value.starts_with('-') => {
+                    return Err(usage(format!("unsupported show-ref option: {value}")));
+                }
+                _ => patterns.push(value.to_owned()),
+            }
+        } else {
+            patterns.push(value.to_owned());
+        }
+        i += 1;
     }
     let repo = Repository::discover()?;
-    let mut count = 0;
-    if include_head && let Ok(oid) = repo.resolve_ref("HEAD") {
-        count += 1;
-        if !quiet {
-            println!("{oid} HEAD");
+    if exists {
+        if patterns.len() != 1 {
+            return Err(usage("--exists requires exactly one reference"));
         }
+        return match repo.ref_exists(&patterns[0])? {
+            true => Ok(()),
+            false => Err(Error::Exit(2, "error: reference does not exist".into())),
+        };
+    }
+    if exclude_existing {
+        if !patterns.is_empty() {
+            return Err(usage("--exclude-existing does not take refname arguments"));
+        }
+        let mut input = String::new();
+        io::stdin().read_to_string(&mut input)?;
+        for line in input.lines() {
+            let value = line.trim();
+            let refname = value
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .trim_end_matches("^{}");
+            if refname.is_empty() {
+                continue;
+            }
+            if exclude_pattern
+                .as_ref()
+                .is_some_and(|p| !refname.starts_with(p))
+            {
+                continue;
+            }
+            if !valid_refname(refname, false, false) {
+                eprintln!("warning: {} is not a valid ref", refname);
+                continue;
+            }
+            if !repo.ref_exists(refname)? {
+                println!("{value}");
+            }
+        }
+        return Ok(());
+    }
+    if verify {
+        if patterns.len() != 1 {
+            return Err(usage("--verify requires exactly one reference"));
+        }
+        let name = &patterns[0];
+        if !valid_refname(name, true, false) && name != "HEAD" {
+            if !quiet {
+                eprintln!("fatal: '{name}' - not a valid ref");
+            }
+            return Err(Error::Exit(1, String::new()));
+        }
+        match repo.read_ref_value(name)? {
+            None => {
+                if !quiet {
+                    eprintln!("fatal: '{name}' - not a valid ref");
+                }
+                return Err(Error::Exit(1, String::new()));
+            }
+            Some(value) => {
+                let oid = match value {
+                    ori_core::refs::RefValue::Oid(oid) => oid,
+                    ori_core::refs::RefValue::Symbolic(target) => repo.resolve_ref(&target)?,
+                };
+                if !quiet {
+                    print_show_ref(&oid.to_string(), name, hash_only);
+                }
+                return Ok(());
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    if include_head && let Ok(oid) = repo.resolve_ref("HEAD") {
+        rows.push(("HEAD".to_owned(), oid));
     }
     for (name, oid) in repo.enumerate_refs()? {
         if (heads || tags)
@@ -480,24 +583,51 @@ pub fn show_ref(args: &[OsString]) -> Result<()> {
         {
             continue;
         }
-        if verify && !patterns.contains(&name.as_str()) {
+        if !patterns.is_empty() && !patterns.iter().any(|p| pattern_matches_ref(&name, p)) {
             continue;
         }
-        if !patterns.is_empty()
-            && !patterns
-                .iter()
-                .any(|p| name == *p || name.ends_with(&format!("/{p}")))
-        {
-            continue;
+        rows.push((name, oid));
+    }
+    if rows.is_empty() {
+        return Err(Error::Exit(1, String::new()));
+    }
+    for (name, oid) in rows {
+        let mut object_id = oid.to_string();
+        if let Some(width) = abbrev {
+            object_id.truncate(width.max(1).min(object_id.len()));
         }
-        count += 1;
         if !quiet {
-            println!("{oid} {name}");
+            print_show_ref(&object_id, &name, hash_only);
+        }
+        if dereference && name.starts_with("refs/tags/") {
+            let tag_oid = oid;
+            if let Ok(object) = repo.read_object(&tag_oid)
+                && object.kind == ObjectKind::Tag
+                && let Some(target) = object
+                    .data
+                    .split(|b| *b == b'\n')
+                    .find_map(|line| line.strip_prefix(b"object "))
+                && let Ok(text) = std::str::from_utf8(target)
+                && !quiet
+            {
+                print_show_ref(text, &format!("{name}^{{}}"), hash_only);
+            }
         }
     }
-    if count == 0 {
-        Err(Error::Exit(1, String::new()))
+    Ok(())
+}
+
+fn print_show_ref(oid: &str, name: &str, hash_only: bool) {
+    if hash_only {
+        println!("{oid}");
     } else {
-        Ok(())
+        println!("{oid} {name}");
     }
+}
+
+fn pattern_matches_ref(name: &str, pattern: &str) -> bool {
+    name == pattern
+        || name
+            .strip_suffix(pattern)
+            .is_some_and(|prefix| prefix.ends_with('/'))
 }

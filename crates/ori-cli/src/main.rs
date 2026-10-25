@@ -290,14 +290,21 @@ fn run_with_depth(mut args: Vec<OsString>, depth: usize) -> Result<()> {
 fn is_builtin(name: &str) -> bool {
     matches!(
         name,
-        "init"
-            | "hash-object"
+        "branch"
             | "cat-file"
+            | "check-ref-format"
+            | "config"
+            | "for-each-ref"
+            | "hash-object"
+            | "init"
+            | "pack-refs"
+            | "refs"
+            | "reflog"
             | "rev-parse"
             | "show-ref"
             | "symbolic-ref"
-            | "branch"
-            | "config"
+            | "tag"
+            | "update-ref"
             | "version"
     )
 }
