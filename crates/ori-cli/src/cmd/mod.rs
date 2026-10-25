@@ -61,7 +61,12 @@ struct CommandEntry {
 const COMMANDS: &[CommandEntry] = &[
     CommandEntry {
         name: "add",
-        handler: Handler::Raw(add::run),
+        handler: Handler::Parsed {
+            options: add::OPTIONS,
+            usage: add::USAGE,
+            flags: ParseFlags::empty(),
+            run: add::run,
+        },
     },
     CommandEntry {
         name: "branch",
@@ -78,11 +83,24 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "check-attr",
-        handler: Handler::Raw(check_attr::run),
+        handler: Handler::Parsed {
+            options: check_attr::OPTIONS,
+            usage: check_attr::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: check_attr::run,
+        },
     },
     CommandEntry {
         name: "check-ignore",
-        handler: Handler::Raw(check_ignore::run),
+        handler: Handler::Parsed {
+            options: check_ignore::OPTIONS,
+            usage: check_ignore::USAGE,
+            flags: ParseFlags::empty(),
+            run: check_ignore::run,
+        },
     },
     CommandEntry {
         name: "check-ref-format",
@@ -103,7 +121,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "clean",
-        handler: Handler::Raw(clean::run),
+        handler: Handler::Parsed {
+            options: clean::OPTIONS,
+            usage: clean::USAGE,
+            flags: ParseFlags::empty(),
+            run: clean::run,
+        },
     },
     CommandEntry {
         name: "commit",
@@ -195,7 +218,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "mv",
-        handler: Handler::Raw(mv::run),
+        handler: Handler::Parsed {
+            options: mv::OPTIONS,
+            usage: mv::USAGE,
+            flags: ParseFlags::empty(),
+            run: mv::run,
+        },
     },
     CommandEntry {
         name: "name-rev",
@@ -212,7 +240,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "read-tree",
-        handler: Handler::Raw(read_tree::run),
+        handler: Handler::Parsed {
+            options: read_tree::OPTIONS,
+            usage: read_tree::USAGE,
+            flags: ParseFlags::empty(),
+            run: read_tree::run,
+        },
     },
     CommandEntry {
         name: "reflog",
@@ -245,7 +278,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "rm",
-        handler: Handler::Raw(rm::run),
+        handler: Handler::Parsed {
+            options: rm::OPTIONS,
+            usage: rm::USAGE,
+            flags: ParseFlags::empty(),
+            run: rm::run,
+        },
     },
     CommandEntry {
         name: "show",
@@ -262,7 +300,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "status",
-        handler: Handler::Raw(status::run),
+        handler: Handler::Parsed {
+            options: status::OPTIONS,
+            usage: status::USAGE,
+            flags: ParseFlags::empty(),
+            run: status::run,
+        },
     },
     CommandEntry {
         name: "switch",
@@ -301,7 +344,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "write-tree",
-        handler: Handler::Raw(write_tree::run),
+        handler: Handler::Parsed {
+            options: write_tree::OPTIONS,
+            usage: write_tree::USAGE,
+            flags: ParseFlags::empty(),
+            run: write_tree::run,
+        },
     },
 ];
 
@@ -346,18 +394,27 @@ mod tests {
     #[test]
     fn migrated_commands_use_the_declarative_registry() {
         for name in [
+            "add",
             "branch",
+            "check-attr",
+            "check-ignore",
             "check-ref-format",
+            "clean",
             "commit",
             "for-each-ref",
             "init",
             "merge-base",
+            "mv",
             "pack-refs",
+            "read-tree",
             "reflog",
+            "rm",
             "show-ref",
+            "status",
             "symbolic-ref",
             "tag",
             "update-ref",
+            "write-tree",
         ] {
             let entry = super::COMMANDS
                 .iter()

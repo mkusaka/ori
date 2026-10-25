@@ -1,80 +1,120 @@
-use std::ffi::OsString;
 use std::io::{self, Write};
 
 use ori_core::config::{Config, is_true};
 use ori_core::status::{StatusItem, StatusSnapshot};
 use ori_core::{Error, Result};
 
-const USAGE: &str = "usage: git status [<options>] [--] [<pathspec>... ]";
+use super::options::{DeclarativeOption as Opt, OptionKind, ParsedArgs};
 
-pub fn run(args: &[OsString]) -> Result<()> {
+pub(super) const USAGE: &str = "usage: git status [<options>] [--] [<pathspec>...]";
+pub(super) const OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::boolean(Some('s'), "short", false, "give the output in short format"),
+    Opt::boolean(Some('b'), "branch", false, "show the branch information"),
+    Opt::new(
+        Some('z'),
+        None,
+        OptionKind::Boolean,
+        false,
+        None,
+        "terminate entries with NUL",
+    ),
+    Opt::new(
+        None,
+        Some("porcelain"),
+        OptionKind::OptionalString,
+        false,
+        Some("version"),
+        "machine-readable output",
+    ),
+    Opt::boolean(None, "long", false, "give the output in long format"),
+    Opt::new(
+        None,
+        Some("ignored"),
+        OptionKind::OptionalString,
+        true,
+        Some("mode"),
+        "show ignored files",
+    ),
+    Opt::string(
+        None,
+        "untracked-files",
+        "mode",
+        false,
+        "show untracked files",
+    ),
+    Opt::boolean(None, "no-column", false, "disable column output"),
+    Opt::optional(
+        None,
+        "column",
+        "style",
+        false,
+        "show untracked files in columns",
+    ),
+    Opt::boolean(
+        None,
+        "ahead-behind",
+        false,
+        "compute full ahead/behind values",
+    ),
+    Opt::boolean(
+        None,
+        "no-ahead-behind",
+        false,
+        "do not compute ahead/behind values",
+    ),
+    Opt::boolean(None, "show-stash", false, "show stash information"),
+    Opt::boolean(None, "renames", false, "detect renames"),
+    Opt::boolean(None, "no-renames", false, "disable rename detection"),
+    Opt::boolean(Some('v'), "verbose", false, "show detailed information"),
+];
+
+pub fn run(parsed: ParsedArgs) -> Result<()> {
     let mut short = false;
     let mut branch_header = false;
-    let mut nul = false;
-    let mut porcelain: Option<u8> = None;
-    let mut untracked = None::<String>;
-    let mut ignored = false;
-    let mut ignored_mode = String::from("traditional");
-    let mut paths = Vec::new();
-    let mut options = true;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].to_string_lossy();
-        if options && arg == "--" {
-            options = false;
-            i += 1;
-            continue;
-        }
-        if options {
-            match arg.as_ref() {
-                "-s" | "--short" => short = true,
-                "-b" | "--branch" => branch_header = true,
-                "-z" => nul = true,
-                "--porcelain" => porcelain = Some(1),
-                "--long" => {
-                    short = false;
-                    porcelain = None;
-                }
-                "--ignored" => {
-                    ignored = true;
-                }
-                "--no-ignored" => ignored = false,
-                "--no-column" | "--column" | "--ahead-behind" | "--no-ahead-behind"
-                | "--show-stash" | "--renames" | "--no-renames" | "-v" | "--verbose" => {}
-                "-h" | "--help" => return Err(Error::UsageHelp(format!("{USAGE}\n"))),
-                "--untracked-files" => {
-                    i += 1;
-                    untracked = Some(
-                        args.get(i)
-                            .ok_or_else(|| usage("--untracked-files requires a value"))?
-                            .to_string_lossy()
-                            .into_owned(),
-                    );
-                }
-                _ if arg.starts_with("--porcelain=") => {
-                    porcelain = Some(match &arg[12..] {
-                        "v1" | "1" => 1,
-                        "v2" | "2" => 2,
-                        value => {
-                            return Err(usage(format!("unsupported porcelain version '{value}'")));
-                        }
-                    });
-                }
-                _ if arg.starts_with("--untracked-files=") => {
-                    untracked = Some(arg[18..].to_owned())
-                }
-                _ if arg.starts_with("--ignored=") => {
-                    ignored = true;
-                    ignored_mode = arg[10..].to_owned();
-                }
-                _ if arg.starts_with("--column=") => {}
-                _ if arg.starts_with('-') => return Err(usage(format!("unknown option `{arg}'"))),
-                _ => paths.push(args[i].clone()),
+    let nul = parsed.is_set("z");
+    let mut porcelain = None;
+    let untracked = parsed
+        .value("untracked-files")
+        .map(|value| value.to_string_lossy().into_owned());
+    let ignored_option = parsed.boolean("ignored");
+    let mut ignored = ignored_option.unwrap_or(false);
+    let mut ignored_mode = parsed
+        .value("ignored")
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "traditional".into());
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{USAGE}\n")));
+    }
+    let paths = parsed.arguments;
+    for option in &parsed.options {
+        match option.name.as_str() {
+            "short" => short = !option.negated,
+            "branch" => branch_header = !option.negated,
+            "porcelain" => {
+                let version = option
+                    .value
+                    .as_deref()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("1");
+                porcelain = Some(match version {
+                    "v1" | "1" => 1,
+                    "v2" | "2" => 2,
+                    value => return Err(usage(format!("unsupported porcelain version '{value}'"))),
+                });
             }
-        } else {
-            paths.push(args[i].clone());
+            "long" if !option.negated => {
+                short = false;
+                porcelain = None;
+            }
+            "ignored" => {
+                ignored = !option.negated;
+                if let Some(value) = option.value.as_deref() {
+                    ignored_mode = value.to_string_lossy().into_owned();
+                }
+            }
+            _ => (),
         }
-        i += 1;
     }
     if nul && porcelain.is_none() {
         porcelain = Some(1);

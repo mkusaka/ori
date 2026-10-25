@@ -76,3 +76,21 @@ fn reflog_options_are_parsed_by_the_registry() {
     t.both("repo", &["reflog", "show", "--format=%gs"]);
     t.both("repo", &["reflog", "show", "--pretty=%h"]);
 }
+
+#[test]
+fn status_short_bundles_and_optional_formats_are_parsed_by_the_registry() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"]);
+    t.both("repo", &["status", "-s"]);
+    t.both("repo", &["status", "-sz"]);
+    t.both("repo", &["status", "--porcelain=v2"]);
+    t.both("repo", &["status", "--ignored=matching", "--short"]);
+}
+
+#[test]
+fn index_tree_options_are_parsed_by_the_registry() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"]);
+    t.both("repo", &["write-tree", "--missing-ok", "--prefix="]);
+    t.both("repo", &["read-tree", "--empty"]);
+}

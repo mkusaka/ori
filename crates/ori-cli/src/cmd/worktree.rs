@@ -30,64 +30,30 @@ const READ_TREE_USAGE: &str = "usage: git read-tree [(-m [--trivial] [--aggressi
 const CHECKOUT_USAGE: &str = "usage: git checkout-index [-u] [-q] [-a] [-f] [-n] [--prefix=<string>] [--stage=<number>|all] [--temp] [--ignore-skip-worktree-bits] [-z] [--stdin] [--] [<file>...]";
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-pub fn add(args: &[OsString]) -> Result<()> {
-    if command_help(args, ADD_USAGE) {
-        return Ok(());
+pub fn add(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{ADD_USAGE}\n")));
     }
     let mut all = false;
-    let mut update = false;
-    let mut intent = false;
-    let mut force = false;
-    let mut dry_run = false;
-    let mut ignore_missing = false;
-    let mut refresh = false;
-    let mut verbose = false;
-    let mut chmod: Option<bool> = None;
-    let (paths, _) = split_options(args, |arg| match arg {
-        "-A" | "--all" => {
-            all = true;
-            Ok(true)
+    for option in &parsed.options {
+        match option.name.as_str() {
+            "all" => all = !option.negated,
+            "ignore-removal" => all = false,
+            _ => (),
         }
-        "-u" | "--update" => {
-            update = true;
-            Ok(true)
-        }
-        "-N" | "--intent-to-add" => {
-            intent = true;
-            Ok(true)
-        }
-        "-f" | "--force" => {
-            force = true;
-            Ok(true)
-        }
-        "-n" | "--dry-run" => {
-            dry_run = true;
-            Ok(true)
-        }
-        "--ignore-missing" => {
-            ignore_missing = true;
-            Ok(true)
-        }
-        "--refresh" => {
-            refresh = true;
-            Ok(true)
-        }
-        "-v" | "--verbose" => {
-            verbose = true;
-            Ok(true)
-        }
-        "--ignore-errors" | "--renormalize" => Ok(true),
-        "--no-all" | "--ignore-removal" => {
-            all = false;
-            Ok(true)
-        }
-        _ if arg.starts_with("--chmod=") => {
-            chmod = Some(parse_chmod(&arg[8..])?);
-            Ok(true)
-        }
-        "-h" | "--help" => Err(Error::UsageHelp(format!("{ADD_USAGE}\n"))),
-        _ => Ok(false),
-    })?;
+    }
+    let update = parsed.is_set("update");
+    let intent = parsed.is_set("intent-to-add");
+    let force = parsed.is_set("force");
+    let dry_run = parsed.is_set("dry-run");
+    let ignore_missing = parsed.is_set("ignore-missing");
+    let refresh = parsed.is_set("refresh");
+    let verbose = parsed.is_set("verbose");
+    let chmod = parsed
+        .value("chmod")
+        .map(|value| parse_chmod(&value.to_string_lossy()))
+        .transpose()?;
+    let paths = parsed.arguments;
     let repo = Repository::discover()?;
     let root = require_worktree(&repo)?.to_path_buf();
     let mut index = repo.read_index()?;
@@ -939,32 +905,16 @@ pub fn ls_files(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-pub fn write_tree(args: &[OsString]) -> Result<()> {
-    if command_help(
-        args,
-        "usage: git write-tree [--missing-ok] [--prefix=<prefix>/]",
-    ) {
-        return Ok(());
+pub fn write_tree(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(
+            "usage: git write-tree [--missing-ok] [--prefix=<prefix>/]\n".into(),
+        ));
     }
-    let mut missing_ok = false;
-    let mut prefix = None;
-    for arg in args {
-        let value = arg.to_string_lossy();
-        if value == "--missing-ok" {
-            missing_ok = true;
-        } else if let Some(value) = value.strip_prefix("--prefix=") {
-            prefix = Some(value.trim_end_matches('/').to_owned());
-        } else if value == "-h" || value == "--help" {
-            return Err(Error::UsageHelp(
-                "usage: git write-tree [--missing-ok] [--prefix=<prefix>/]\n".into(),
-            ));
-        } else {
-            return Err(usage(
-                "unknown option",
-                "usage: git write-tree [--missing-ok] [--prefix=<prefix>/]",
-            ));
-        }
-    }
+    let missing_ok = parsed.is_set("missing-ok");
+    let prefix = parsed
+        .value("prefix")
+        .map(|value| value.to_string_lossy().trim_end_matches('/').to_owned());
     let repo = Repository::discover()?;
     let index = repo.read_index()?;
     let selected = if let Some(prefix) = prefix {
@@ -988,48 +938,23 @@ pub fn write_tree(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-pub fn read_tree(args: &[OsString]) -> Result<()> {
-    if command_help(args, READ_TREE_USAGE) {
-        return Ok(());
+pub fn read_tree(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{READ_TREE_USAGE}\n")));
     }
-    let mut merge = false;
-    let mut reset = false;
-    let mut update = false;
-    let mut ignore_worktree = false;
-    let mut empty = false;
-    let mut prefix = None;
-    let mut names = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let value = args[i].to_string_lossy();
-        match value.as_ref() {
-            "-m" => merge = true,
-            "--reset" => {
-                merge = true;
-                reset = true;
-            }
-            "-u" => update = true,
-            "-i" => ignore_worktree = true,
-            "--empty" => empty = true,
-            "--trivial" | "--aggressive" | "-q" | "--quiet" | "-n" | "--dry-run" | "-v" => {}
-            "-h" | "--help" => return Err(Error::UsageHelp(format!("{READ_TREE_USAGE}\n"))),
-            _ if value.starts_with("--prefix=") => prefix = Some(value[9..].to_owned()),
-            "--prefix" => {
-                i += 1;
-                prefix = Some(
-                    args.get(i)
-                        .ok_or_else(|| usage("--prefix requires a value", READ_TREE_USAGE))?
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-            _ if value.starts_with('-') => {
-                return Err(usage(&format!("unknown option '{value}'"), READ_TREE_USAGE));
-            }
-            _ => names.push(value.into_owned()),
-        }
-        i += 1;
-    }
+    let merge = parsed.is_set("m") || parsed.is_set("reset");
+    let reset = parsed.is_set("reset");
+    let update = parsed.is_set("u");
+    let ignore_worktree = parsed.is_set("i");
+    let empty = parsed.is_set("empty");
+    let prefix = parsed
+        .value("prefix")
+        .map(|value| value.to_string_lossy().into_owned());
+    let names = parsed
+        .arguments
+        .iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
     if names.len() > 3 || (empty && !names.is_empty()) {
         return Err(usage("invalid number of tree arguments", READ_TREE_USAGE));
     }
@@ -1419,49 +1344,14 @@ fn create_checkout_temp(root: &Path, data: &[u8]) -> Result<String> {
     }
 }
 
-pub fn check_ignore(args: &[OsString]) -> Result<()> {
-    if command_help(args, "usage: git check-ignore [<options>] <pathname>...") {
-        return Ok(());
-    }
-    let mut verbose = false;
-    let mut quiet = false;
-    let mut stdin = false;
-    let mut nul = false;
-    let mut nonmatch = false;
-    let mut no_index = false;
-    let mut paths = Vec::new();
-    let mut end = false;
-    for arg in args {
-        let v = arg.to_string_lossy();
-        if !end && v == "--" {
-            end = true;
-            continue;
-        }
-        if !end {
-            match v.as_ref() {
-                "-v" | "--verbose" => verbose = true,
-                "-q" | "--quiet" => quiet = true,
-                "--stdin" => stdin = true,
-                "-z" => nul = true,
-                "-n" | "--non-matching" => nonmatch = true,
-                "--no-index" => no_index = true,
-                "-h" | "--help" => {
-                    return Err(Error::UsageHelp(
-                        "usage: git check-ignore [<options>] <pathname>...\n".into(),
-                    ));
-                }
-                _ if v.starts_with('-') => {
-                    return Err(usage(
-                        "unknown option",
-                        "usage: git check-ignore [<options>] <pathname>...",
-                    ));
-                }
-                _ => paths.push(arg.clone()),
-            }
-        } else {
-            paths.push(arg.clone())
-        }
-    }
+pub fn check_ignore(parsed: super::options::ParsedArgs) -> Result<()> {
+    let verbose = parsed.is_set("verbose");
+    let quiet = parsed.is_set("quiet");
+    let stdin = parsed.is_set("stdin");
+    let nul = parsed.is_set("z");
+    let nonmatch = parsed.is_set("non-matching");
+    let no_index = parsed.is_set("no-index");
+    let paths = parsed.arguments;
     if stdin && !paths.is_empty() {
         return Err(usage(
             "--stdin cannot be combined with path arguments",
@@ -1586,49 +1476,30 @@ pub fn check_ignore(args: &[OsString]) -> Result<()> {
     }
 }
 
-pub fn check_attr(args: &[OsString]) -> Result<()> {
-    if command_help(
-        args,
-        "usage: git check-attr [-a | --all] [--stdin] [--] <attr>... <pathname>...",
-    ) {
-        return Ok(());
-    }
-    let mut all = false;
-    let mut stdin = false;
-    let mut nul = false;
-    let mut paths = Vec::new();
-    let mut attrs = Vec::new();
-    let mut after = false;
-    for arg in args {
-        let v = arg.to_string_lossy();
-        if !after && v == "--" {
-            after = true;
-            continue;
-        }
-        if !after {
-            match v.as_ref() {
-                "-a" | "--all" => all = true,
-                "--stdin" => stdin = true,
-                "-z" => nul = true,
-                "--cached" => {}
-                "-h" | "--help" => {
-                    return Err(Error::UsageHelp(
-                        "usage: git check-attr [-a | --all] [--] <attr>... <pathname>...\n".into(),
-                    ));
-                }
-                _ if v.starts_with('-') => {
-                    return Err(usage(
-                        "unknown option",
-                        "usage: git check-attr [-a | --all] [--] <attr>... <pathname>...",
-                    ));
-                }
-                _ => attrs.push(v.into_owned()),
-            }
-        } else {
-            paths.push(arg.clone())
-        }
-    }
-    if !after && !all && !stdin && !attrs.is_empty() {
+pub fn check_attr(parsed: super::options::ParsedArgs) -> Result<()> {
+    let all = parsed.is_set("all");
+    let stdin = parsed.is_set("stdin");
+    let nul = parsed.is_set("z");
+    let separator = parsed.arguments.iter().position(|arg| arg == "--");
+    let (mut attrs, mut paths) = if let Some(separator) = separator {
+        (
+            parsed.arguments[..separator]
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            parsed.arguments[separator + 1..].to_vec(),
+        )
+    } else {
+        (
+            parsed
+                .arguments
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            Vec::new(),
+        )
+    };
+    if separator.is_none() && !all && !stdin && !attrs.is_empty() {
         paths = attrs
             .split_off(attrs.len().saturating_sub(1))
             .into_iter()
@@ -1710,76 +1581,31 @@ pub fn check_attr(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-pub fn clean(args: &[OsString]) -> Result<()> {
-    if command_help(
-        args,
-        "usage: git clean [-d] [-f] [-n] [-q] [-x | -X] [--] [<pathspec>...]",
-    ) {
-        return Ok(());
+pub fn clean(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!(
+            "{}\n",
+            "usage: git clean [-d] [-f] [-n] [-q] [-x | -X] [--] [<pathspec>...]"
+        )));
     }
-    let mut force = 0;
-    let mut dirs = false;
-    let mut dry = false;
-    let mut quiet = false;
-    let mut ignored_only = false;
-    let mut include_ignored = false;
-    let mut excludes = Vec::new();
-    let mut paths = Vec::new();
-    let mut end = false;
-    let mut i = 0;
-    while i < args.len() {
-        let v = args[i].to_string_lossy();
-        if !end && v == "--" {
-            end = true;
-        } else if !end {
-            match v.as_ref() {
-                "-f" | "--force" => force += 1,
-                "-d" => dirs = true,
-                "-n" | "--dry-run" => dry = true,
-                "-q" | "--quiet" => quiet = true,
-                "-X" => ignored_only = true,
-                "-x" => include_ignored = true,
-                "-i" | "--interactive" => {
-                    return Err(usage(
-                        "interactive mode is not supported",
-                        "usage: git clean [-d] [-f] [-n] [-q] [-x | -X] [--] [<pathspec>...]",
-                    ));
-                }
-                "-e" | "--exclude" => {
-                    i += 1;
-                    excludes.push(os_bytes(args.get(i).ok_or_else(||usage("-e requires a pattern", "usage: git clean [-d] [-f] [-n] [-q] [-x | -X] [--] [<pathspec>...]"))?.as_os_str()).to_vec())
-                }
-                _ if v.starts_with('-') && v.len() > 2 => {
-                    for flag in v[1..].chars() {
-                        match flag {
-                            'f' => force += 1,
-                            'd' => dirs = true,
-                            'n' => dry = true,
-                            'q' => quiet = true,
-                            'x' => include_ignored = true,
-                            'X' => ignored_only = true,
-                            _ => {
-                                return Err(usage(
-                                    "unknown option",
-                                    "usage: git clean [-d] [-f] [-n] [-q] [-x | -X] [--] [<pathspec>...]",
-                                ));
-                            }
-                        }
-                    }
-                }
-                _ if v.starts_with('-') => {
-                    return Err(usage(
-                        "unknown option",
-                        "usage: git clean [-d] [-f] [-n] [-q] [-x | -X] [--] [<pathspec>...]",
-                    ));
-                }
-                _ => paths.push(args[i].clone()),
-            }
-        } else {
-            paths.push(args[i].clone())
-        }
-        i += 1;
+    let force = parsed.count("force");
+    let dirs = parsed.is_set("d");
+    let dry = parsed.is_set("dry-run");
+    let quiet = parsed.is_set("quiet");
+    let ignored_only = parsed.is_set("X");
+    let include_ignored = parsed.is_set("x");
+    let excludes = parsed
+        .values("exclude")
+        .into_iter()
+        .map(|value| os_bytes(value).to_vec())
+        .collect::<Vec<_>>();
+    if parsed.is_set("interactive") {
+        return Err(usage(
+            "interactive mode is not supported",
+            "usage: git clean [-d] [-f] [-n] [-q] [-x | -X] [--] [<pathspec>...]",
+        ));
     }
+    let paths = parsed.arguments;
     let repo = Repository::discover()?;
     let require_force = Config::read_all(Some(&repo))?
         .value("clean.requireForce")
@@ -1846,40 +1672,17 @@ pub fn clean(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-pub fn rm(args: &[OsString]) -> Result<()> {
-    if command_help(args, RM_USAGE) {
-        return Ok(());
+pub fn rm(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{RM_USAGE}\n")));
     }
-    let mut force = false;
-    let mut cached = false;
-    let mut quiet = false;
-    let mut dry = false;
-    let mut ignore_unmatch = false;
-    let mut recursive = false;
-    let mut paths = Vec::new();
-    let mut end = false;
-    for arg in args {
-        let v = arg.to_string_lossy();
-        if !end && v == "--" {
-            end = true;
-            continue;
-        }
-        if !end {
-            match v.as_ref() {
-                "-f" | "--force" => force = true,
-                "--cached" => cached = true,
-                "-q" | "--quiet" => quiet = true,
-                "-n" | "--dry-run" => dry = true,
-                "--ignore-unmatch" => ignore_unmatch = true,
-                "-r" => recursive = true,
-                "-h" | "--help" => return Err(Error::UsageHelp(format!("{RM_USAGE}\n"))),
-                _ if v.starts_with('-') => return Err(usage("unknown option", RM_USAGE)),
-                _ => paths.push(arg.clone()),
-            }
-        } else {
-            paths.push(arg.clone())
-        }
-    }
+    let force = parsed.is_set("force");
+    let cached = parsed.is_set("cached");
+    let quiet = parsed.is_set("quiet");
+    let dry = parsed.is_set("dry-run");
+    let ignore_unmatch = parsed.is_set("ignore-unmatch");
+    let recursive = parsed.is_set("r");
+    let paths = parsed.arguments;
     if paths.is_empty() {
         return Err(usage(
             "No pathspec was given. Which files should I remove?",
@@ -1934,28 +1737,15 @@ pub fn rm(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-pub fn mv(args: &[OsString]) -> Result<()> {
-    if command_help(args, MV_USAGE) {
-        return Ok(());
+pub fn mv(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{MV_USAGE}\n")));
     }
-    let mut force = false;
-    let mut dry = false;
-    let mut quiet = false;
-    let mut verbose = false;
-    let mut paths = Vec::new();
-    for arg in args {
-        let v = arg.to_string_lossy();
-        match v.as_ref() {
-            "-f" | "--force" => force = true,
-            "-n" | "--dry-run" => dry = true,
-            "-q" | "--quiet" => quiet = true,
-            "-v" | "--verbose" => verbose = true,
-            "-k" => {}
-            "-h" | "--help" => return Err(Error::UsageHelp(format!("{MV_USAGE}\n"))),
-            _ if v.starts_with('-') => return Err(usage("unknown option", MV_USAGE)),
-            _ => paths.push(arg.clone()),
-        }
-    }
+    let force = parsed.is_set("force");
+    let dry = parsed.is_set("dry-run");
+    let quiet = parsed.is_set("quiet");
+    let verbose = parsed.is_set("verbose");
+    let paths = parsed.arguments;
     if paths.len() != 2 {
         return Err(usage("usage: git mv <source> <destination>", MV_USAGE));
     }
