@@ -1,5 +1,6 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use ori_core::repo::{Repository, absolute_path};
@@ -342,6 +343,9 @@ const SPECS: &[OptionSpec] = &[
 ];
 
 pub fn run(args: &[OsString]) -> Result<()> {
+    if args.first().is_some_and(|arg| arg == "--parseopt") {
+        return run_parseopt(&args[1..]);
+    }
     // --sq-quote is intentionally available outside a repository.
     if args.first().is_some_and(|a| a == "--sq-quote") {
         for arg in &args[1..] {
@@ -863,6 +867,267 @@ fn worktree_cdup(worktree: Option<&Path>, cwd: &Path) -> String {
         .count();
     "../".repeat(depth)
 }
+#[derive(Clone)]
+struct ParseOptSpec {
+    short: Option<char>,
+    long: Option<String>,
+    required: bool,
+    optional: bool,
+    no_negation: bool,
+}
+
+fn run_parseopt(args: &[OsString]) -> Result<()> {
+    let mut keep_dashdash = false;
+    let mut stop_at_non_option = false;
+    let mut stuck_long = false;
+    let mut actual = Vec::new();
+    let mut after_separator = false;
+    for arg in args {
+        if after_separator {
+            actual.push(arg.clone());
+            continue;
+        }
+        match arg.to_str() {
+            Some("--") => after_separator = true,
+            Some("--keep-dashdash") => keep_dashdash = true,
+            Some("--stop-at-non-option") => stop_at_non_option = true,
+            Some("--stuck-long") => stuck_long = true,
+            Some(value) => return Err(usage(format!("unknown parseopt option: {value}"))),
+            None => return Err(usage("non-UTF-8 parseopt option")),
+        }
+    }
+    let mut specification = String::new();
+    std::io::stdin().read_to_string(&mut specification)?;
+    let mut sections = specification.splitn(2, "\n--\n");
+    let usage_text = sections.next().unwrap_or_default().trim_end();
+    let option_text = sections
+        .next()
+        .ok_or_else(|| usage("parseopt input is missing the -- separator"))?;
+    let specs = option_text
+        .lines()
+        .filter_map(parseopt_spec)
+        .collect::<Vec<_>>();
+    let mut normalized = Vec::<String>::new();
+    let mut index = 0;
+    let mut ended = false;
+    let mut output_ended = false;
+    while index < actual.len() {
+        let raw = actual[index].to_string_lossy().into_owned();
+        if ended {
+            if !output_ended {
+                normalized.push("--".into());
+                output_ended = true;
+            }
+            normalized.push(raw);
+            index += 1;
+            continue;
+        }
+        if raw == "--" {
+            if keep_dashdash {
+                normalized.push(raw);
+                output_ended = true;
+            }
+            ended = true;
+            index += 1;
+            continue;
+        }
+        if raw == "-" || !raw.starts_with('-') {
+            if !output_ended {
+                normalized.push("--".into());
+                output_ended = true;
+            }
+            normalized.push(raw);
+            index += 1;
+            if stop_at_non_option {
+                ended = true;
+            }
+            continue;
+        }
+        if raw == "--help" || raw == "-h" {
+            return Err(Error::UsageHelp(format!("{usage_text}\n")));
+        }
+        if let Some(long) = raw.strip_prefix("--") {
+            let (name, attached) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value.to_owned())));
+            let (spec, negated) = resolve_parseopt_long(name, &specs)
+                .ok_or_else(|| usage(format!("unknown option: --{name}")))?;
+            if negated && spec.no_negation {
+                return Err(usage(format!("option --no-{name} is not allowed")));
+            }
+            let value = if negated {
+                None
+            } else if let Some(value) = attached {
+                Some(value)
+            } else if spec.required {
+                index += 1;
+                Some(
+                    actual
+                        .get(index)
+                        .ok_or_else(|| usage(format!("option --{name} requires a value")))?
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            } else {
+                None
+            };
+            normalized.extend(format_parseopt_option(
+                spec,
+                negated,
+                value.as_deref(),
+                stuck_long,
+            ));
+        } else {
+            let bundle = raw.trim_start_matches('-');
+            let chars: Vec<char> = bundle.chars().collect();
+            let mut offset = 0;
+            while offset < chars.len() {
+                let ch = chars[offset];
+                let spec = specs
+                    .iter()
+                    .find(|spec| spec.short == Some(ch))
+                    .ok_or_else(|| usage(format!("unknown switch: -{ch}")))?;
+                let attached = if spec.required || spec.optional {
+                    chars
+                        .get(offset + 1..)
+                        .filter(|tail| !tail.is_empty())
+                        .map(|tail| tail.iter().collect::<String>())
+                } else {
+                    None
+                };
+                let value = if spec.required {
+                    if let Some(value) = attached {
+                        Some(value)
+                    } else {
+                        index += 1;
+                        Some(
+                            actual
+                                .get(index)
+                                .ok_or_else(|| usage(format!("option -{ch} requires a value")))?
+                                .to_string_lossy()
+                                .into_owned(),
+                        )
+                    }
+                } else {
+                    attached
+                };
+                normalized.extend(format_parseopt_option(
+                    spec,
+                    false,
+                    value.as_deref(),
+                    stuck_long,
+                ));
+                if spec.required || spec.optional {
+                    break;
+                }
+                offset += 1;
+            }
+        }
+        index += 1;
+    }
+    println!(
+        "set --{}",
+        normalized
+            .iter()
+            .map(|arg| {
+                if arg.starts_with('-') {
+                    format!(" {arg}")
+                } else {
+                    format!(" {}", shell_quote(arg))
+                }
+            })
+            .collect::<String>()
+    );
+    Ok(())
+}
+
+fn parseopt_spec(line: &str) -> Option<ParseOptSpec> {
+    let line = line.trim_start();
+    if line.is_empty() {
+        return None;
+    }
+    let token = line.split_whitespace().next()?;
+    let flag_at = token.find(['=', '?', '*', '!']).unwrap_or(token.len());
+    let (name, flags) = token.split_at(flag_at);
+    let short;
+    let long;
+    if let Some((short_name, long_name)) = name.split_once(',') {
+        short = short_name.chars().next();
+        long = (!long_name.is_empty()).then(|| long_name.to_owned());
+    } else if name.len() == 1 {
+        short = name.chars().next();
+        long = None;
+    } else {
+        short = None;
+        long = Some(name.to_owned());
+    }
+    Some(ParseOptSpec {
+        short,
+        long,
+        required: flags.starts_with('='),
+        optional: flags.starts_with('?'),
+        no_negation: flags.contains('!'),
+    })
+}
+
+fn resolve_parseopt_long<'a>(
+    name: &str,
+    specs: &'a [ParseOptSpec],
+) -> Option<(&'a ParseOptSpec, bool)> {
+    let (name, negated) = name
+        .strip_prefix("no-")
+        .map_or((name, false), |name| (name, true));
+    if let Some(spec) = specs.iter().find(|spec| spec.long.as_deref() == Some(name)) {
+        return Some((spec, negated));
+    }
+    let mut candidates = specs
+        .iter()
+        .filter(|spec| {
+            spec.long
+                .as_deref()
+                .is_some_and(|long| long.starts_with(name))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|spec| spec.long.as_deref());
+    candidates.dedup_by(|left, right| left.long == right.long);
+    (candidates.len() == 1).then(|| (candidates[0], negated))
+}
+
+fn format_parseopt_option(
+    spec: &ParseOptSpec,
+    negated: bool,
+    value: Option<&str>,
+    stuck_long: bool,
+) -> Vec<String> {
+    if let Some(long) = &spec.long
+        && (stuck_long || spec.short.is_none() || negated)
+    {
+        let mut option = format!("--{}{}", if negated { "no-" } else { "" }, long);
+        if let Some(value) = value {
+            if stuck_long || spec.optional {
+                option.push('=');
+                option.push_str(value);
+                return vec![option];
+            }
+            return vec![option, value.to_owned()];
+        }
+        vec![option]
+    } else if let Some(short) = spec.short {
+        let option = format!("-{short}");
+        if let Some(value) = value {
+            if spec.optional {
+                vec![format!("{option}{value}")]
+            } else {
+                vec![option, value.to_owned()]
+            }
+        } else {
+            vec![option]
+        }
+    } else {
+        vec![format!("--{}", spec.long.as_deref().unwrap_or_default())]
+    }
+}
+
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }

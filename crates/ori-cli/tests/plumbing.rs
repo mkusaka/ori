@@ -25,6 +25,24 @@ fn cat_file_pretty_prints_commit_and_tree() {
 }
 
 #[test]
+fn rev_parse_parseopt_normalizes_options() {
+    let t = repo_with_commit();
+    let spec = "test [<options>] <args>...\n--\nh,help! show help\nq,quiet! quiet mode\no,output=arg output path\n";
+    t.both_stdin(
+        "repo",
+        &[
+            "rev-parse",
+            "--parseopt",
+            "--",
+            "--quiet",
+            "--output=path",
+            "file",
+        ],
+        spec.as_bytes(),
+    );
+}
+
+#[test]
 fn rev_parse_resolves_head() {
     let t = repo_with_commit();
     t.both("repo", &["rev-parse", "HEAD", "HEAD^{tree}"]);

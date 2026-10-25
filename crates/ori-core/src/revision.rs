@@ -54,8 +54,32 @@ pub fn merge_bases(repo: &Repository, tips: &[ObjectId]) -> Result<Vec<ObjectId>
             .collect();
         common.retain(|oid| ancestors.contains(oid));
     }
+    Ok(best_common_ancestors(repo, &common))
+}
+
+/// Find best common ancestors between the first tip and the union of the
+/// histories reachable from all remaining tips, as used by non-octopus
+/// multi-commit merge-base queries.
+pub fn merge_base_virtual(repo: &Repository, tips: &[ObjectId]) -> Result<Vec<ObjectId>> {
+    let Some(first) = tips.first() else {
+        return Ok(Vec::new());
+    };
+    let first_ancestors = reachable_commits(repo, &[*first], false)?;
+    let mut other_ancestors = BTreeSet::new();
+    for tip in tips.iter().skip(1) {
+        other_ancestors.extend(reachable_commits(repo, &[*tip], false)?.into_keys());
+    }
+    let common = first_ancestors
+        .keys()
+        .filter(|oid| other_ancestors.contains(oid))
+        .copied()
+        .collect();
+    Ok(best_common_ancestors(repo, &common))
+}
+
+fn best_common_ancestors(repo: &Repository, common: &BTreeSet<ObjectId>) -> Vec<ObjectId> {
     let mut best = Vec::new();
-    for candidate in &common {
+    for candidate in common {
         let is_ancestor_of_other = common
             .iter()
             .filter(|other| *other != candidate)
@@ -67,7 +91,7 @@ pub fn merge_bases(repo: &Repository, tips: &[ObjectId]) -> Result<Vec<ObjectId>
             best.push(*candidate);
         }
     }
-    Ok(best)
+    best
 }
 
 pub fn resolve(repo: &Repository, expression: &str) -> Result<ObjectId> {

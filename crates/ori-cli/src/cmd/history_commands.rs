@@ -21,6 +21,7 @@ pub fn merge_base(args: &[OsString]) -> Result<()> {
     let mut octopus = false;
     let mut independent = false;
     let mut is_ancestor = false;
+    let mut fork_point = false;
     let mut revisions = Vec::new();
     for arg in args {
         match arg.to_str() {
@@ -28,6 +29,7 @@ pub fn merge_base(args: &[OsString]) -> Result<()> {
             Some("--octopus") => octopus = true,
             Some("--independent") => independent = true,
             Some("--is-ancestor") => is_ancestor = true,
+            Some("--fork-point") => fork_point = true,
             Some(value) if value.starts_with('-') => {
                 return Err(usage(format!("unknown option: {value}")));
             }
@@ -36,6 +38,22 @@ pub fn merge_base(args: &[OsString]) -> Result<()> {
         }
     }
     let repo = Repository::discover()?;
+    if fork_point {
+        if !(1..=2).contains(&revisions.len()) {
+            return Err(usage("--fork-point requires one or two commits"));
+        }
+        let target = resolve_commit(
+            &repo,
+            revisions.get(1).map(String::as_str).unwrap_or("HEAD"),
+        )?;
+        let result = fork_point_for(&repo, &revisions[0], target)?;
+        return if let Some(oid) = result {
+            println!("{oid}");
+            Ok(())
+        } else {
+            Err(Error::Exit(1, String::new()))
+        };
+    }
     if is_ancestor {
         if revisions.len() != 2 {
             return Err(usage("--is-ancestor requires two commits"));
@@ -74,6 +92,8 @@ pub fn merge_base(args: &[OsString]) -> Result<()> {
     }
     let bases = if octopus {
         ori_core::revision::merge_bases(&repo, &tips)?
+    } else if tips.len() > 2 {
+        ori_core::revision::merge_base_virtual(&repo, &tips)?
     } else {
         ori_core::revision::merge_bases(&repo, &tips[..2])?
     };
@@ -90,6 +110,41 @@ pub fn merge_base(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
+fn fork_point_for(
+    repo: &Repository,
+    reference: &str,
+    target: ObjectId,
+) -> Result<Option<ObjectId>> {
+    let refs = repo.enumerate_refs()?;
+    let full_name = if reference.starts_with("refs/") {
+        reference.to_owned()
+    } else if refs.contains_key(&format!("refs/heads/{reference}")) {
+        format!("refs/heads/{reference}")
+    } else if refs.contains_key(&format!("refs/remotes/{reference}")) {
+        format!("refs/remotes/{reference}")
+    } else {
+        format!("refs/tags/{reference}")
+    };
+    let reflog = repo.common_dir.join("logs").join(full_name);
+    let contents = match std::fs::read_to_string(reflog) {
+        Ok(contents) => contents,
+        Err(_) => return Ok(None),
+    };
+    let ancestors = ori_core::revision::reachable_commits(repo, &[target], false)?;
+    for line in contents.lines().rev() {
+        let Some(new_oid) = line.split_whitespace().nth(1) else {
+            continue;
+        };
+        let Ok(oid) = ObjectId::from_hex(repo.hash, new_oid) else {
+            continue;
+        };
+        if ancestors.contains_key(&oid) {
+            return Ok(Some(oid));
+        }
+    }
+    Ok(None)
+}
+
 type CommitMap = BTreeMap<ObjectId, Commit>;
 
 #[derive(Default)]
@@ -101,6 +156,7 @@ struct WalkOptions {
     parents: bool,
     children: bool,
     count: bool,
+    objects: bool,
     max_count: Option<usize>,
     skip: usize,
     includes: Vec<String>,
@@ -118,6 +174,13 @@ struct WalkOptions {
     until: Option<i64>,
     merges: Option<bool>,
     paths: Vec<String>,
+    ref_filters: Vec<String>,
+    ref_excludes: Vec<String>,
+    min_parents: Option<usize>,
+    max_parents: Option<usize>,
+    ancestry_path: bool,
+    boundary: bool,
+    range_anchors: Vec<String>,
 }
 
 fn parse_walk_options(args: &[OsString], log_mode: bool) -> Result<WalkOptions> {
@@ -142,8 +205,34 @@ fn parse_walk_options(args: &[OsString], log_mode: bool) -> Result<WalkOptions> 
             options.parents = true;
         } else if !end && arg == "--children" {
             options.children = true;
+        } else if !end && arg == "--ancestry-path" {
+            options.ancestry_path = true;
+        } else if !end && arg == "--boundary" {
+            options.boundary = true;
         } else if !end && arg == "--count" {
             options.count = true;
+        } else if !end && arg == "--objects" {
+            options.objects = true;
+        } else if !end && arg == "--branches" {
+            options.ref_filters.push("refs/heads/*".into());
+        } else if !end && arg == "--tags" {
+            options.ref_filters.push("refs/tags/*".into());
+        } else if !end && arg == "--remotes" {
+            options.ref_filters.push("refs/remotes/*".into());
+        } else if !end && arg == "--exclude" {
+            index += 1;
+            options.ref_excludes.push(
+                args.get(index)
+                    .ok_or_else(|| usage("--exclude requires a pattern"))?
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        } else if !end && arg == "--min-parents" {
+            index += 1;
+            options.min_parents = Some(parse_usize(args.get(index), "--min-parents")?);
+        } else if !end && arg == "--max-parents" {
+            index += 1;
+            options.max_parents = Some(parse_usize(args.get(index), "--max-parents")?);
         } else if !end && arg == "--left-right" {
             options.left_right = true;
         } else if !end && arg == "--decorate" {
@@ -224,6 +313,20 @@ fn parse_walk_options(args: &[OsString], log_mode: bool) -> Result<WalkOptions> 
                     .ok_or_else(|| usage("--format requires a format"))?
                     .to_string_lossy()
             ));
+        } else if !end && let Some(value) = arg.strip_prefix("--branches=") {
+            options.ref_filters.push(ref_pattern("refs/heads/", value));
+        } else if !end && let Some(value) = arg.strip_prefix("--tags=") {
+            options.ref_filters.push(ref_pattern("refs/tags/", value));
+        } else if !end && let Some(value) = arg.strip_prefix("--remotes=") {
+            options
+                .ref_filters
+                .push(ref_pattern("refs/remotes/", value));
+        } else if !end && let Some(value) = arg.strip_prefix("--glob=") {
+            options.ref_filters.push(ref_pattern("refs/", value));
+        } else if !end && let Some(value) = arg.strip_prefix("--min-parents=") {
+            options.min_parents = Some(value.parse().map_err(|_| usage("invalid --min-parents"))?);
+        } else if !end && let Some(value) = arg.strip_prefix("--max-parents=") {
+            options.max_parents = Some(value.parse().map_err(|_| usage("invalid --max-parents"))?);
         } else if !end && let Some(value) = arg.strip_prefix("--max-count=") {
             options.max_count = Some(value.parse().map_err(|_| usage("invalid --max-count"))?);
         } else if !end && let Some(value) = arg.strip_prefix("-n") {
@@ -253,9 +356,7 @@ fn parse_walk_options(args: &[OsString], log_mode: bool) -> Result<WalkOptions> 
         } else if !end && let Some(value) = arg.strip_prefix("--format=") {
             options.pretty = Some(format!("format:{value}"));
         } else if !end
-            && (arg == "--boundary"
-                || arg == "--ancestry-path"
-                || arg == "--cherry-mark"
+            && (arg == "--cherry-mark"
                 || arg == "--cherry-pick"
                 || arg == "--no-walk"
                 || arg == "--no-patch"
@@ -289,6 +390,31 @@ fn parse_usize(value: Option<&OsString>, option: &str) -> Result<usize> {
         .ok_or_else(|| usage(format!("{option} requires a value")))?
         .parse()
         .map_err(|_| usage(format!("invalid value for {option}")))
+}
+
+fn ref_pattern(prefix: &str, value: &str) -> String {
+    if prefix == "refs/" && value.starts_with("refs/") {
+        value.to_owned()
+    } else {
+        format!("{prefix}{value}")
+    }
+}
+
+fn ref_name_matches(pattern: &str, name: &str) -> bool {
+    let short = name.strip_prefix("refs/").unwrap_or(name);
+    if ori_core::wildmatch::wildmatch_str(pattern, name, 0)
+        || ori_core::wildmatch::wildmatch_str(pattern, short, 0)
+    {
+        return true;
+    }
+    if pattern.chars().any(|ch| matches!(ch, '*' | '?' | '[')) {
+        return false;
+    }
+    let pattern = pattern.trim_end_matches("/*");
+    name == pattern
+        || name
+            .strip_prefix(pattern)
+            .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
 fn parse_date(value: &str) -> Result<i64> {
@@ -333,6 +459,7 @@ fn add_revision(options: &mut WalkOptions, expression: &str) -> Result<()> {
         let right = if right.is_empty() { "HEAD" } else { right };
         options.excludes.push(left.to_owned());
         options.includes.push(right.to_owned());
+        options.range_anchors.push(left.to_owned());
         return Ok(());
     }
     options.includes.push(expression.to_owned());
@@ -342,8 +469,19 @@ fn add_revision(options: &mut WalkOptions, expression: &str) -> Result<()> {
 fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commit)>> {
     let mut include_names = options.includes.clone();
     let exclude_names = options.excludes.clone();
-    if options.all {
-        include_names.extend(repo.enumerate_refs()?.into_keys());
+    if options.all || !options.ref_filters.is_empty() {
+        include_names.extend(repo.enumerate_refs()?.into_keys().filter(|name| {
+            let included = options.all
+                || options
+                    .ref_filters
+                    .iter()
+                    .any(|pattern| ref_name_matches(pattern, name));
+            included
+                && !options
+                    .ref_excludes
+                    .iter()
+                    .any(|pattern| ref_name_matches(pattern, name))
+        }));
     }
     if include_names.is_empty() {
         include_names.push("HEAD".into());
@@ -421,9 +559,40 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
     }
     let mut commits = ori_core::revision::reachable_commits(repo, &includes, options.first_parent)?;
     commits.retain(|oid, _| !excluded.contains(oid));
+    if options.ancestry_path && !options.range_anchors.is_empty() {
+        let anchors = options
+            .range_anchors
+            .iter()
+            .map(|name| resolve_commit(repo, name))
+            .collect::<Result<Vec<_>>>()?;
+        let mut on_path = BTreeSet::new();
+        for oid in commits.keys() {
+            let ancestors =
+                ori_core::revision::reachable_commits(repo, &[*oid], options.first_parent)?;
+            if anchors.iter().all(|anchor| ancestors.contains_key(anchor)) {
+                on_path.insert(*oid);
+            }
+        }
+        commits.retain(|oid, _| on_path.contains(oid));
+    }
     let children = child_map(&commits);
     let mut values: Vec<_> = commits.into_iter().collect();
-    topo_sort(&mut values, &children);
+    topo_sort(
+        &mut values,
+        &children,
+        options.all || !options.ref_filters.is_empty(),
+    );
+    if let Some((left, right)) = left_right_sets(repo, options)? {
+        values.sort_by_key(|(oid, _)| {
+            if left.contains_key(oid) {
+                0
+            } else if right.contains_key(oid) {
+                1
+            } else {
+                2
+            }
+        });
+    }
     if !options.paths.is_empty() {
         let paths = normalize_paths(repo, &options.paths);
         let mut changed = BTreeSet::new();
@@ -477,6 +646,12 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
             && options
                 .merges
                 .is_none_or(|merges| (commit.parents.len() > 1) == merges)
+            && options
+                .min_parents
+                .is_none_or(|minimum| commit.parents.len() >= minimum)
+            && options
+                .max_parents
+                .is_none_or(|maximum| commit.parents.len() <= maximum)
     });
     let skip = options.skip.min(values.len());
     values.drain(..skip);
@@ -586,19 +761,27 @@ fn child_map(commits: &BTreeMap<ObjectId, Commit>) -> BTreeMap<ObjectId, Vec<Obj
     children
 }
 
-fn topo_sort(values: &mut [(ObjectId, Commit)], children: &BTreeMap<ObjectId, Vec<ObjectId>>) {
+fn topo_sort(
+    values: &mut [(ObjectId, Commit)],
+    children: &BTreeMap<ObjectId, Vec<ObjectId>>,
+    prefer_ascending_ties: bool,
+) {
     // Stable Kahn order: commits with no selected children are emitted first.
     let mut remaining: BTreeMap<ObjectId, usize> = values
         .iter()
         .map(|(oid, _)| (*oid, children.get(oid).map_or(0, Vec::len)))
         .collect();
     let by_id: BTreeMap<ObjectId, Commit> = values.iter().cloned().collect();
-    let mut ready: Vec<ObjectId> = remaining
+    let mut ready: BTreeSet<ObjectId> = remaining
         .iter()
         .filter_map(|(oid, count)| (*count == 0).then_some(*oid))
         .collect();
     let mut ordered = Vec::with_capacity(values.len());
-    while let Some(oid) = ready.pop() {
+    while let Some(oid) = if prefer_ascending_ties {
+        ready.pop_first()
+    } else {
+        ready.pop_last()
+    } {
         if remaining.remove(&oid).is_none() {
             continue;
         }
@@ -608,7 +791,7 @@ fn topo_sort(values: &mut [(ObjectId, Commit)], children: &BTreeMap<ObjectId, Ve
                 if let Some(count) = remaining.get_mut(parent) {
                     *count -= 1;
                     if *count == 0 {
-                        ready.push(*parent);
+                        ready.insert(*parent);
                     }
                 }
             }
@@ -633,19 +816,26 @@ pub fn rev_list(args: &[OsString]) -> Result<()> {
         println!("{}", values.len());
         return Ok(());
     }
+    let boundaries = if options.boundary {
+        boundary_commits(&repo, &options, &values)?
+    } else {
+        Vec::new()
+    };
     let children = child_map(&values.iter().cloned().collect());
     let sides = left_right_sets(&repo, &options)?;
-    for (oid, commit) in values {
+    let mut seen = BTreeSet::new();
+    for (oid, commit) in &values {
         let marker = sides.as_ref().map_or("", |(left, right)| {
-            if left.contains_key(&oid) {
+            if left.contains_key(oid) {
                 "<"
-            } else if right.contains_key(&oid) {
+            } else if right.contains_key(oid) {
                 ">"
             } else {
                 ""
             }
         });
         let mut line = format!("{marker}{}", oid.to_hex());
+        seen.insert(*oid);
         if options.parents {
             for parent in &commit.parents {
                 line.push(' ');
@@ -653,7 +843,7 @@ pub fn rev_list(args: &[OsString]) -> Result<()> {
             }
         }
         if options.children
-            && let Some(children) = children.get(&oid)
+            && let Some(children) = children.get(oid)
         {
             for child in children {
                 line.push(' ');
@@ -661,6 +851,96 @@ pub fn rev_list(args: &[OsString]) -> Result<()> {
             }
         }
         println!("{line}");
+    }
+    for oid in boundaries {
+        let mut line = format!("-{oid}");
+        if options.parents {
+            let commit = ori_core::revision::read_commit(&repo, oid)?;
+            for parent in commit.parents {
+                line.push(' ');
+                line.push_str(&parent.to_hex());
+            }
+        }
+        println!("{line}");
+    }
+    if options.objects {
+        for (_, commit) in &values {
+            append_tree_objects(&repo, commit.tree, "", &mut seen)?;
+        }
+    }
+    Ok(())
+}
+
+fn boundary_commits(
+    repo: &Repository,
+    options: &WalkOptions,
+    values: &[(ObjectId, Commit)],
+) -> Result<Vec<ObjectId>> {
+    let mut excluded = BTreeSet::new();
+    for name in &options.excludes {
+        if let Some(revision) = name.strip_prefix("@parents:") {
+            let commit = ori_core::revision::read_commit(repo, resolve_commit(repo, revision)?)?;
+            for parent in commit.parents {
+                excluded.extend(
+                    ori_core::revision::reachable_commits(repo, &[parent], false)?.into_keys(),
+                );
+            }
+        } else if let Some(rest) = name.strip_prefix("@parent:") {
+            let (revision, parent) = rest
+                .rsplit_once(':')
+                .ok_or_else(|| usage("invalid parent range"))?;
+            let parent = parent
+                .parse::<usize>()
+                .map_err(|_| usage("invalid parent number"))?;
+            let commit = ori_core::revision::read_commit(repo, resolve_commit(repo, revision)?)?;
+            let oid = *commit
+                .parents
+                .get(parent.saturating_sub(1))
+                .ok_or_else(|| Error::fatal("no such parent"))?;
+            excluded
+                .extend(ori_core::revision::reachable_commits(repo, &[oid], false)?.into_keys());
+        } else {
+            excluded.extend(
+                ori_core::revision::reachable_commits(repo, &[resolve_commit(repo, name)?], false)?
+                    .into_keys(),
+            );
+        }
+    }
+    let mut boundary = BTreeSet::new();
+    for (_, commit) in values {
+        boundary.extend(
+            commit
+                .parents
+                .iter()
+                .filter(|parent| excluded.contains(parent))
+                .copied(),
+        );
+    }
+    Ok(boundary.into_iter().collect())
+}
+
+fn append_tree_objects(
+    repo: &Repository,
+    tree_oid: ObjectId,
+    path: &str,
+    seen: &mut BTreeSet<ObjectId>,
+) -> Result<()> {
+    if seen.insert(tree_oid) {
+        println!("{tree_oid} {path}");
+    }
+    let tree = ori_core::object::typed::Tree::parse(&repo.read_object(&tree_oid)?.data, repo.hash)?;
+    for entry in tree.entries {
+        let name = String::from_utf8_lossy(&entry.name);
+        let entry_path = if path.is_empty() {
+            name.into_owned()
+        } else {
+            format!("{path}/{name}")
+        };
+        if entry.mode & 0o170000 == 0o040000 {
+            append_tree_objects(repo, entry.oid, &entry_path, seen)?;
+        } else if seen.insert(entry.oid) {
+            println!("{} {entry_path}", entry.oid);
+        }
     }
     Ok(())
 }

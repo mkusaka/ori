@@ -60,8 +60,13 @@ fn merge_base_rev_list_and_log_walk_commit_history() {
     t.fixture("repo", &["add", "feature.txt"]);
     t.fixture("repo", &["commit", "-q", "-m", "feature tip"]);
     t.both("repo", &["merge-base", "main", "feature"]);
+    t.both("repo", &["merge-base", "--fork-point", "main", "feature"]);
     t.both("repo", &["rev-list", "--count", "main"]);
+    t.both("repo", &["rev-list", "--branches"]);
+    t.both("repo", &["rev-list", "--branches=feature*"]);
+    t.both("repo", &["rev-list", "--max-parents=1", "main"]);
     t.both("repo", &["rev-list", "--max-count=1", "main"]);
+    t.both("repo", &["rev-list", "--objects", "main"]);
     t.both("repo", &["log", "--oneline", "main"]);
     t.both("repo", &["log", "--format=%s", "main"]);
     t.both("repo", &["rev-list", "--left-right", "main...feature"]);
@@ -70,6 +75,9 @@ fn merge_base_rev_list_and_log_walk_commit_history() {
         "repo",
         &["merge", "--no-ff", "-q", "feature", "-m", "merge"],
     );
+    t.both("repo", &["rev-list", "main..HEAD"]);
+    t.both("repo", &["rev-list", "--boundary", "main..HEAD"]);
+    t.both("repo", &["rev-list", "--ancestry-path", "main..HEAD"]);
     t.both("repo", &["rev-list", "HEAD^@"]);
     t.both("repo", &["rev-list", "HEAD^!"]);
     t.both("repo", &["rev-list", "HEAD^-"]);
