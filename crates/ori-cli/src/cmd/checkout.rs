@@ -511,10 +511,8 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         if let Some(entry) = new_map.get(path) {
             let object = repo.read_object(&entry.oid)?;
             checkout_blob(&absolute, entry, &object.data, true, true)?;
-        } else if absolute.is_file()
-            || fs::symlink_metadata(&absolute).is_ok_and(|m| m.file_type().is_symlink())
-        {
-            fs::remove_file(absolute)?;
+        } else {
+            remove_checkout_file(&root, &absolute)?;
         }
     }
     let mut new_index = Index::new(index.version, repo.hash)?;
@@ -1001,14 +999,37 @@ fn checkout_tree(
         if let Some(entry) = new.get(path) {
             let object = repo.read_object(&entry.oid)?;
             checkout_blob(&abs, entry, &object.data, true, force)?;
-        } else if abs.is_file()
-            || fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink())
-        {
-            fs::remove_file(abs)?;
+        } else {
+            remove_checkout_file(root, &abs)?;
         }
     }
     Ok(())
 }
+fn remove_checkout_file(root: &Path, path: &Path) -> Result<()> {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return Ok(());
+    };
+    let mut parent = root.to_path_buf();
+    if let Some(components) = relative.parent() {
+        for component in components.components() {
+            parent.push(component);
+            if fs::symlink_metadata(&parent).is_ok_and(|metadata| metadata.file_type().is_symlink())
+            {
+                return Ok(());
+            }
+        }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() || metadata.file_type().is_symlink() => {
+            fs::remove_file(path)?;
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string().into()),
+    }
+    Ok(())
+}
+
 fn refresh_stats(root: &Path, index: &mut Index) {
     for entry in &mut index.entries {
         if let Ok(metadata) = fs::symlink_metadata(worktree_path(root, &entry.path)) {

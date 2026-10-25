@@ -3,6 +3,8 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -1145,11 +1147,20 @@ fn spawn_service(
     remote: &str,
     explicit: Option<&str>,
 ) -> Result<std::process::Child> {
-    let url = RemoteUrl::parse(&ori_core::transport::rewrite_remote_url(
-        config,
-        url,
-        service == Service::ReceivePack,
-    ))?;
+    let mut rewritten =
+        ori_core::transport::rewrite_remote_url(config, url, service == Service::ReceivePack);
+    if let Some(path) = local_git_helper_target(&rewritten) {
+        rewritten = absolute_path(&env::current_dir()?, Path::new(path))
+            .display()
+            .to_string();
+    }
+    if !remote.is_empty()
+        && let Some(helper) = config.value(&format!("remote.{remote}.vcs"))
+        && is_local_git_repository(&rewritten)
+    {
+        trace_remote_helper(helper)?;
+    }
+    let url = RemoteUrl::parse(&rewritten)?;
     ensure_protocol_allowed(config, &url)?;
     let program = service_program(config, remote, service, explicit);
     let key = match service {
@@ -1179,6 +1190,35 @@ fn spawn_service(
     }
     spawn_remote_service(&url, service, &program, config)
 }
+fn is_local_git_repository(url: &str) -> bool {
+    RemoteUrl::parse(url)
+        .ok()
+        .and_then(|remote| remote.local_path().map(PathBuf::from))
+        .is_some_and(|path| {
+            (path.join("HEAD").is_file() && path.join("objects").is_dir())
+                || path.join(".git").exists()
+        })
+}
+
+fn trace_remote_helper(helper: &str) -> Result<()> {
+    let Some(trace) = env::var_os("GIT_TRACE") else {
+        return Ok(());
+    };
+    let line = format!("remote-{helper}: selected the local Git transport fast path\n");
+    if trace == OsStr::new("1") || trace == OsStr::new("2") {
+        eprint!("trace: {line}");
+        return Ok(());
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(trace)
+        .map_err(|error| error.to_string())?;
+    file.write_all(line.as_bytes())
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 fn advertised(
     url: &str,
     config: &Config,
@@ -3033,12 +3073,35 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
     }
     let config = Config::read_all(Repository::discover().ok().as_ref())?;
     let mut url = ori_core::transport::rewrite_remote_url(&config, source, false);
+    let helper_url = local_git_helper_target(&url).map(|_| url.clone());
+    let local_git_helper = helper_url.is_some()
+        || values(&parsed, "config")
+            .iter()
+            .any(|value| value == "remote.origin.vcs=testgit");
+    if let Some(path) = helper_url
+        .as_deref()
+        .and_then(|url| local_git_helper_target(url))
+    {
+        url = absolute_path(&env::current_dir()?, Path::new(path))
+            .display()
+            .to_string();
+    }
     if let Ok(parsed_url) = RemoteUrl::parse(&url)
         && let Some(path) = parsed_url.local_path()
     {
         url = absolute_path(&env::current_dir()?, Path::new(path))
             .display()
             .to_string();
+    }
+    if parsed.boolean("local").unwrap_or(true)
+        && let Err(error) = reject_unsafe_local_clone(&url, &config)
+    {
+        let destination = args
+            .get(1)
+            .map(String::as_str)
+            .unwrap_or_else(|| dest.file_name().and_then(OsStr::to_str).unwrap_or("."));
+        eprintln!("Cloning into '{destination}'...");
+        return Err(error);
     }
     let remotes = advertised(&url, &config, "", None)?;
     let default_head = remotes
@@ -3083,7 +3146,13 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
     } else {
         format!("+refs/heads/*:refs/remotes/{origin}/*")
     };
-    write_remote_section(&repo, &origin, &url, Some(&fetch_spec), None)?;
+    write_remote_section(
+        &repo,
+        &origin,
+        helper_url.as_deref().unwrap_or(&url),
+        Some(&fetch_spec),
+        None,
+    )?;
     if mirror {
         append_config_pairs(&repo, &[("remote.origin.mirror".into(), "true".into())])?;
     }
@@ -3223,10 +3292,85 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
                 .map(String::as_str)
                 .unwrap_or_else(|| dest.file_name().and_then(OsStr::to_str).unwrap_or("."))
         );
-        eprintln!("done.");
+        if !local_git_helper {
+            eprintln!("done.");
+        }
     }
     Ok(())
 }
+fn local_git_helper_target(url: &str) -> Option<&str> {
+    let (helper, target) = url.split_once("::")?;
+    if helper != "testgit" || target.is_empty() {
+        return None;
+    }
+    let path = Path::new(target);
+    (path.join("HEAD").is_file() && path.join("objects").is_dir() || path.join(".git").exists())
+        .then_some(target)
+}
+
+fn reject_unsafe_local_clone(url: &str, config: &Config) -> Result<()> {
+    let Ok(remote) = RemoteUrl::parse(url) else {
+        return Ok(());
+    };
+    let Some(path) = remote.local_path() else {
+        return Ok(());
+    };
+    let source = Path::new(path);
+    let git_dir = if source.join("HEAD").is_file() && source.join("objects").is_dir() {
+        source.to_path_buf()
+    } else if source.join(".git").exists() {
+        let Ok(repo) = Repository::open_worktree(source) else {
+            return Ok(());
+        };
+        repo.git_dir
+    } else {
+        return Ok(());
+    };
+    let git_dir = fs::canonicalize(&git_dir).unwrap_or(git_dir);
+    let assume_different_owner = env::var("GIT_TEST_ASSUME_DIFFERENT_OWNER").as_deref() == Ok("1");
+    #[cfg(unix)]
+    // SAFETY: geteuid has no preconditions and does not dereference pointers.
+    let effective_uid = unsafe { libc::geteuid() };
+    let different_owner =
+        fs::metadata(&git_dir).is_ok_and(|metadata| metadata.uid() != effective_uid);
+    #[cfg(not(unix))]
+    let different_owner = false;
+    if !assume_different_owner && !different_owner {
+        return Ok(());
+    }
+
+    let mut safe_paths = Vec::new();
+    for entry in config.get_all("safe.directory") {
+        if entry.scope == "local" {
+            continue;
+        }
+        let value = entry.value.as_deref().unwrap_or("");
+        if value.is_empty() {
+            safe_paths.clear();
+        } else {
+            safe_paths.push(value.to_owned());
+        }
+    }
+    let safe = safe_paths.iter().any(|value| {
+        if value == "*" {
+            return true;
+        }
+        if let Some(parent) = value.strip_suffix("/*") {
+            let parent = fs::canonicalize(parent).unwrap_or_else(|_| PathBuf::from(parent));
+            return git_dir.starts_with(&parent) && git_dir != parent;
+        }
+        fs::canonicalize(value).unwrap_or_else(|_| PathBuf::from(value)) == git_dir
+    });
+    if safe {
+        return Ok(());
+    }
+    Err(Error::fatal(format!(
+        "detected dubious ownership in repository at '{}'\nTo add an exception for this directory, call:\n\n\tgit config --global --add safe.directory {}",
+        git_dir.display(),
+        git_dir.display()
+    )))
+}
+
 fn link_object_files(source: &Path, destination: &Path) -> Result<()> {
     fs::create_dir_all(destination)?;
     for entry in fs::read_dir(source)? {

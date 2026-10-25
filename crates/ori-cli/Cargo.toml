@@ -11,4 +11,5 @@ path = "src/main.rs"
 
 [dependencies]
 flate2.workspace = true
+libc.workspace = true
 ori-core = { path = "../ori-core" }

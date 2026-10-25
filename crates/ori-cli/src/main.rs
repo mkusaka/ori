@@ -279,7 +279,15 @@ fn run_with_depth(mut args: Vec<OsString>, depth: usize) -> Result<()> {
                 .status()?;
             return Err(Error::Exit(status.code().unwrap_or(1), String::new()));
         }
-        let mut expanded = split_command(&alias)?;
+        let mut expanded = ori_core::config::split_cmdline(&alias)
+            .map_err(|error| {
+                let message = error.to_string();
+                let message = message.strip_prefix("fatal: ").unwrap_or(&message);
+                Error::fatal(format!("bad alias.{command} string: {message}"))
+            })?
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
         expanded.extend(command_args);
         let mut argv = vec![OsString::from("ori")];
         argv.extend(expanded);
@@ -363,55 +371,4 @@ fn find_alias(command: &str) -> Option<String> {
                 && (e.key.eq_ignore_ascii_case(command) || e.subsection.as_deref() == Some(command))
         })
         .and_then(|e| e.value.clone())
-}
-fn split_command(value: &str) -> Result<Vec<OsString>> {
-    let mut result = Vec::new();
-    let mut word = String::new();
-    let mut quote = None;
-    let mut escape = false;
-    let mut started = false;
-    for ch in value.chars() {
-        if escape {
-            word.push(ch);
-            escape = false;
-            started = true;
-            continue;
-        }
-        if ch == '\\' && quote != Some('\'') {
-            escape = true;
-            started = true;
-            continue;
-        }
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            } else {
-                word.push(ch);
-            }
-            started = true;
-            continue;
-        }
-        if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-            started = true;
-        } else if ch.is_whitespace() {
-            if started {
-                result.push(OsString::from(std::mem::take(&mut word)));
-                started = false;
-            }
-        } else {
-            word.push(ch);
-            started = true;
-        }
-    }
-    if quote.is_some() || escape {
-        return Err(Error::fatal("bad alias command line: unclosed quote"));
-    }
-    if started {
-        result.push(OsString::from(word));
-    }
-    if result.is_empty() {
-        return Err(Error::fatal("empty alias command"));
-    }
-    Ok(result)
 }

@@ -838,7 +838,8 @@ fn atom(repo: &Repository, name: &str, oid: ObjectId, spec: &str) -> String {
             _ => String::new(),
         },
         "deltabase" => "0".repeat(repo.hash.size() * 2),
-        "upstream" | "push" => upstream(repo, name),
+        "upstream" => upstream(repo, name),
+        "push" => push_ref(repo, name),
         _ => {
             let mut object = object;
             if star
@@ -1064,6 +1065,38 @@ fn date_epoch(value: &str) -> i64 {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0)
 }
+fn push_ref(repo: &Repository, name: &str) -> String {
+    let Some(branch) = name.strip_prefix("refs/heads/") else {
+        return String::new();
+    };
+    let Ok(config) = ori_core::config::Config::read_all(Some(repo)) else {
+        return String::new();
+    };
+    let upstream_remote = config.value(&format!("branch.{branch}.remote"));
+    let merge = config.value(&format!("branch.{branch}.merge"));
+    let push_remote = config
+        .value(&format!("branch.{branch}.pushRemote"))
+        .or_else(|| config.value("remote.pushDefault"))
+        .or(upstream_remote);
+    let default = config.value("push.default").unwrap_or("simple");
+    if default == "simple"
+        && let Some(upstream_remote) = upstream_remote
+        && let Some(push_remote) = push_remote
+        && push_remote != upstream_remote
+    {
+        return String::new();
+    }
+    if default == "simple"
+        && let Some(merge) = merge
+        && merge
+            .strip_prefix("refs/heads/")
+            .is_some_and(|upstream| upstream != branch)
+    {
+        return String::new();
+    }
+    upstream(repo, name)
+}
+
 fn upstream(repo: &Repository, name: &str) -> String {
     let Some(branch) = name.strip_prefix("refs/heads/") else {
         return String::new();

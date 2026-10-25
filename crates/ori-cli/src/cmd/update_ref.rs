@@ -51,6 +51,11 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     if parsed.is_set("help") {
         return Err(Error::UsageHelp(format!("{USAGE}\n")));
     }
+    if std::env::var_os("GIT_QUARANTINE_PATH").is_some() {
+        return Err(Error::fatal(
+            "ref updates forbidden inside quarantine environment",
+        ));
+    }
     let positional = parsed.arguments;
     if stdin {
         if !positional.is_empty() {
