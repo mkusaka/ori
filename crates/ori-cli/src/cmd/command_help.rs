@@ -121,6 +121,7 @@ const HELP: &[(&str, i32, bool, &str)] = &[
         include_str!("help/sparse-checkout.txt"),
     ),
     ("status", 0, false, include_str!("help/status.txt")),
+    ("submodule", 0, false, include_str!("help/submodule.txt")),
     ("switch", 0, false, include_str!("help/switch.txt")),
     (
         "symbolic-ref",
