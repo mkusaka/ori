@@ -1301,6 +1301,8 @@ fn render_commit(
     {
         Some(format) => {
             let text = format_commit(
+                repo,
+                oid,
                 format,
                 &full,
                 &short,
@@ -1375,6 +1377,8 @@ fn render_commit(
 
 #[allow(clippy::too_many_arguments)]
 fn format_commit(
+    repo: &Repository,
+    object_id: ObjectId,
     format: &str,
     oid: &str,
     short: &str,
@@ -1484,7 +1488,17 @@ fn format_commit(
                 .collect::<String>()
                 .trim_matches('-')
                 .to_owned(),
-            'N' => String::new(),
+            'N' => {
+                let note = super::notes::display_note(repo, object_id, None)?;
+                if note.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "{}\n\n",
+                        String::from_utf8_lossy(&note).trim_end_matches('\n')
+                    )
+                }
+            }
             other => format!("%{other}"),
         };
         output.push_str(&value);

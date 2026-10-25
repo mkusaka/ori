@@ -1,4 +1,8 @@
 pub mod add;
+pub mod am;
+pub mod apply;
+pub mod archive;
+pub mod blame;
 pub mod branch;
 pub mod check_attr;
 pub mod check_ignore;
@@ -11,9 +15,14 @@ pub mod commit;
 pub mod config;
 pub mod diff;
 pub mod for_each_ref;
+pub mod format_patch;
+pub mod grep;
 pub mod history_commands;
 pub mod ls_files;
+pub mod mailinfo;
+pub mod mailsplit;
 pub mod mv;
+pub mod notes;
 pub mod object_commands;
 pub mod options;
 pub mod pack_refs;
@@ -24,6 +33,7 @@ pub mod refs;
 pub mod rev_parse;
 pub mod revision_names;
 pub mod rm;
+pub mod shortlog;
 pub mod status;
 pub mod symbolic_ref;
 pub mod tag;
@@ -67,6 +77,66 @@ const COMMANDS: &[CommandEntry] = &[
             usage: add::USAGE,
             flags: ParseFlags::empty(),
             run: add::run,
+        },
+    },
+    CommandEntry {
+        name: "am",
+        handler: Handler::Parsed {
+            options: am::OPTIONS,
+            usage: am::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: am::run,
+        },
+    },
+    CommandEntry {
+        name: "annotate",
+        handler: Handler::Parsed {
+            options: blame::OPTIONS,
+            usage: blame::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: |parsed| blame::run(parsed, true),
+        },
+    },
+    CommandEntry {
+        name: "apply",
+        handler: Handler::Parsed {
+            options: apply::OPTIONS,
+            usage: apply::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: apply::run,
+        },
+    },
+    CommandEntry {
+        name: "archive",
+        handler: Handler::Parsed {
+            options: archive::OPTIONS,
+            usage: archive::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: archive::run,
+        },
+    },
+    CommandEntry {
+        name: "blame",
+        handler: Handler::Parsed {
+            options: blame::OPTIONS,
+            usage: blame::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: |parsed| blame::run(parsed, false),
         },
     },
     CommandEntry {
@@ -242,6 +312,31 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "format-patch",
+        handler: Handler::Parsed {
+            options: format_patch::OPTIONS,
+            usage: format_patch::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                allow_number: true,
+                ..ParseFlags::empty()
+            },
+            run: format_patch::run,
+        },
+    },
+    CommandEntry {
+        name: "grep",
+        handler: Handler::Parsed {
+            options: grep::OPTIONS,
+            usage: grep::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: grep::run,
+        },
+    },
+    CommandEntry {
         name: "hash-object",
         handler: Handler::Parsed {
             options: object_commands::HASH_OBJECT_OPTIONS,
@@ -293,6 +388,24 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "mailinfo",
+        handler: Handler::Parsed {
+            options: mailinfo::OPTIONS,
+            usage: mailinfo::USAGE,
+            flags: ParseFlags::empty(),
+            run: mailinfo::run,
+        },
+    },
+    CommandEntry {
+        name: "mailsplit",
+        handler: Handler::Parsed {
+            options: mailsplit::OPTIONS,
+            usage: mailsplit::USAGE,
+            flags: ParseFlags::empty(),
+            run: mailsplit::run,
+        },
+    },
+    CommandEntry {
         name: "merge-base",
         handler: Handler::Parsed {
             options: history_commands::MERGE_BASE_OPTIONS,
@@ -335,6 +448,18 @@ const COMMANDS: &[CommandEntry] = &[
             usage: revision_names::NAME_REV_USAGE,
             flags: ParseFlags::empty(),
             run: revision_names::name_rev,
+        },
+    },
+    CommandEntry {
+        name: "notes",
+        handler: Handler::Parsed {
+            options: notes::OPTIONS,
+            usage: notes::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: notes::run,
         },
     },
     CommandEntry {
@@ -425,6 +550,18 @@ const COMMANDS: &[CommandEntry] = &[
             usage: rm::USAGE,
             flags: ParseFlags::empty(),
             run: rm::run,
+        },
+    },
+    CommandEntry {
+        name: "shortlog",
+        handler: Handler::Parsed {
+            options: shortlog::OPTIONS,
+            usage: shortlog::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: shortlog::run,
         },
     },
     CommandEntry {
@@ -587,6 +724,10 @@ mod tests {
     fn migrated_commands_use_the_declarative_registry() {
         for name in [
             "add",
+            "annotate",
+            "apply",
+            "archive",
+            "blame",
             "branch",
             "cat-file",
             "check-attr",
@@ -606,6 +747,7 @@ mod tests {
             "diff-index",
             "diff-tree",
             "for-each-ref",
+            "grep",
             "hash-object",
             "init",
             "ls-files",
@@ -615,12 +757,14 @@ mod tests {
             "mktag",
             "mktree",
             "name-rev",
+            "notes",
             "pack-refs",
             "read-tree",
             "reflog",
             "refs",
             "rev-list",
             "log",
+            "shortlog",
             "show",
             "rm",
             "show-ref",

@@ -10,4 +10,5 @@ name = "ori"
 path = "src/main.rs"
 
 [dependencies]
+flate2.workspace = true
 ori-core = { path = "../ori-core" }

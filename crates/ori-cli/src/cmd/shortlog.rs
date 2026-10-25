@@ -1,0 +1,181 @@
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+
+use ori_core::object::typed::Commit;
+use ori_core::repo::Repository;
+use ori_core::{Error, ObjectId, Result};
+
+use super::options::{DeclarativeOption as Opt, ParsedArgs};
+
+pub(super) const USAGE: &str =
+    "usage: git shortlog [<options>] [<revision-range>] [[--] <path>...]";
+pub(super) const OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::boolean(
+        Some('n'),
+        "numbered",
+        false,
+        "sort output according to the number of commits",
+    ),
+    Opt::boolean(
+        Some('s'),
+        "summary",
+        false,
+        "suppress commit description and provide a commit count summary only",
+    ),
+    Opt::boolean(
+        Some('e'),
+        "email",
+        false,
+        "show the email address of each author",
+    ),
+    Opt::boolean(
+        Some('c'),
+        "committer",
+        false,
+        "group by committer rather than author",
+    ),
+    Opt::string_list(None, "group", "type", false, "group commits by <type>"),
+    Opt::string(
+        None,
+        "format",
+        "format",
+        false,
+        "format each commit subject",
+    ),
+    Opt::string(
+        None,
+        "date",
+        "format",
+        false,
+        "show dates in the specified format",
+    ),
+    Opt::integer(
+        Some('w'),
+        "wrap",
+        "width,indent1,indent2",
+        false,
+        "linewrap the output",
+    ),
+];
+
+pub fn run(parsed: ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{USAGE}\n")));
+    }
+    let repo = Repository::discover()?;
+    let mut groups = BTreeMap::<String, Vec<(String, ObjectId)>>::new();
+    let revisions = parsed
+        .arguments
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    if revisions.is_empty() {
+        if parsed.values("group").len() > 1 {
+            return Err(Error::fatal("cannot group stdin input in multiple ways"));
+        }
+        let mut input = Vec::new();
+        io::stdin().read_to_end(&mut input)?;
+        if !input.is_empty() {
+            parse_stdin(&input, parsed.is_set("committer"), &mut groups);
+        } else {
+            return Ok(());
+        }
+    } else {
+        let mut starts = Vec::new();
+        for revision in &revisions {
+            if let Ok(oid) = ori_core::revision::resolve(&repo, revision) {
+                starts.push(oid);
+            }
+        }
+        if starts.is_empty() {
+            return Err(Error::fatal("no commits specified"));
+        }
+        let commits = ori_core::revision::reachable_commits(&repo, &starts, false)?;
+        for (oid, commit) in commits {
+            add_commit(
+                &mut groups,
+                oid,
+                &commit,
+                parsed.is_set("committer"),
+                parsed.is_set("email"),
+            );
+        }
+    }
+    if parsed.is_set("numbered") {
+        let mut rows = groups.into_iter().collect::<Vec<_>>();
+        rows.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+        groups = rows.into_iter().collect();
+    }
+    let mut out = String::new();
+    for (name, commits) in groups {
+        if parsed.is_set("summary") {
+            out.push_str(&format!("{:>6}\t{}\n", commits.len(), name));
+        } else {
+            out.push_str(&format!("{name} ({})\n", commits.len()));
+            for (subject, _) in commits {
+                out.push_str(&format!("    {subject}\n"));
+            }
+            out.push('\n');
+        }
+    }
+    print!("{out}");
+    Ok(())
+}
+
+fn add_commit(
+    groups: &mut BTreeMap<String, Vec<(String, ObjectId)>>,
+    oid: ObjectId,
+    c: &Commit,
+    committer: bool,
+    email: bool,
+) {
+    let ident = if committer { &c.committer } else { &c.author };
+    let mut key = String::from_utf8_lossy(&ident.name).into_owned();
+    if email {
+        key.push_str(&format!(" <{}>", String::from_utf8_lossy(&ident.email)));
+    }
+    let subject =
+        String::from_utf8_lossy(c.message.split(|b| *b == b'\n').next().unwrap_or_default())
+            .into_owned();
+    groups.entry(key).or_default().push((subject, oid));
+}
+fn parse_stdin(
+    input: &[u8],
+    committer: bool,
+    groups: &mut BTreeMap<String, Vec<(String, ObjectId)>>,
+) {
+    let mut oid = ObjectId::from_hex(
+        ori_core::hash::HashKind::Sha1,
+        "0000000000000000000000000000000000000000",
+    )
+    .unwrap();
+    let mut name = String::new();
+    let mut subject = String::new();
+    let mut in_message = false;
+    for line in input.split(|b| *b == b'\n') {
+        if let Some(value) = line.strip_prefix(b"commit ") {
+            if let Ok(s) = std::str::from_utf8(value)
+                && let Ok(id) = ObjectId::from_hex(oid.kind(), s)
+            {
+                oid = id;
+            }
+        } else if let Some(value) =
+            line.strip_prefix(if committer { b"Commit: " } else { b"Author: " }.as_slice())
+        {
+            let text = String::from_utf8_lossy(value);
+            name = text
+                .strip_suffix(">")
+                .and_then(|s| s.rsplit_once(" <").map(|(n, e)| format!("{n} <{e}>")))
+                .unwrap_or_else(|| text.trim().to_owned());
+        } else if line.is_empty() {
+            in_message = true;
+        } else if in_message && subject.is_empty() {
+            subject =
+                String::from_utf8_lossy(line.strip_prefix(b"    ").unwrap_or(line)).into_owned();
+        }
+    }
+    if !name.is_empty() {
+        groups.entry(name).or_default().push((subject, oid));
+    }
+}
