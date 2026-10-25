@@ -1027,6 +1027,11 @@ fn print_summary(
         if let Some(previous) = before.get(&e.path) {
             if previous.oid != e.oid {
                 files += 1;
+                if previous.mode & 0o170000 == 0o160000 || e.mode & 0o170000 == 0o160000 {
+                    adds += 1;
+                    dels += 1;
+                    continue;
+                }
                 if let ori_core::diff::DiffResult::Text {
                     insertions,
                     deletions,
@@ -1043,14 +1048,22 @@ fn print_summary(
         } else {
             files += 1;
             creates.push(e);
-            adds += line_count(&repo.read_object(&e.oid)?.data);
+            if e.mode & 0o170000 == 0o160000 {
+                adds += 1;
+            } else {
+                adds += line_count(&repo.read_object(&e.oid)?.data);
+            }
         }
     }
     for (path, e) in &before {
         if index.find(path, 0).is_none() {
             files += 1;
             removes.push(e);
-            dels += line_count(&repo.read_object(&e.oid)?.data);
+            if e.mode & 0o170000 == 0o160000 {
+                dels += 1;
+            } else {
+                dels += line_count(&repo.read_object(&e.oid)?.data);
+            }
         }
     }
     if files > 0 {

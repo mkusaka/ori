@@ -15,6 +15,9 @@ use ori_core::index::{EntryFlags, Index, IndexEntry};
 use ori_core::object::{GitObject, ObjectKind};
 use ori_core::pathspec::{GlobalPathspecFlags, Pathspec};
 use ori_core::repo::Repository;
+use ori_core::walk::{
+    DirectoryMode, EntryKind, WalkOptions, collapse_worktree_entries, walk_worktree,
+};
 use ori_core::worktree::{
     WorktreeConversion, apply_stat, checkout_blob, entry_matches_worktree, os_bytes,
     read_worktree_file, regular_mode, require_worktree, worktree_path,
@@ -75,9 +78,28 @@ pub fn add(parsed: super::options::ParsedArgs) -> Result<()> {
         }
     }
     if !update {
-        for path in scan_files(&root)? {
-            if selected.matches(&path) {
-                candidates.insert(path);
+        let walk_ignore = ignore_options(&repo)?;
+        let walk_provider = FsProvider { root: root.clone() };
+        let config = Config::read_all(Some(&repo))?;
+        for entry in walk_worktree(
+            &root,
+            &index.entries,
+            Some(&walk_provider),
+            Some(&walk_ignore),
+            WalkOptions {
+                ignore_case: config
+                    .value("core.ignorecase")
+                    .map(is_true)
+                    .unwrap_or(false),
+                prune_ignored_directories: false,
+                skip_git_entries: true,
+                current_git_dir: Some(&repo.git_dir),
+                ..WalkOptions::default()
+            },
+            warn_unreadable_directory,
+        )? {
+            if entry.kind != EntryKind::Directory && selected.matches(&entry.path) {
+                candidates.insert(entry.path);
             }
         }
         for arg in &paths {
@@ -592,7 +614,6 @@ pub fn ls_files(parsed: super::options::ParsedArgs) -> Result<()> {
     if ignored && !(cached || others) {
         return Err(usage("-i must be used with either -c or -o", LS_USAGE));
     }
-    let tracked_set: BTreeSet<Vec<u8>> = index.entries.iter().map(|e| e.path.clone()).collect();
     let mut output = Vec::<(Vec<u8>, Option<IndexEntry>, char)>::new();
     if cached || deleted || modified || unmerged || killed || stage || tags {
         for entry in &index.entries {
@@ -634,24 +655,72 @@ pub fn ls_files(parsed: super::options::ParsedArgs) -> Result<()> {
         }
     }
     if others || ignored {
-        let mut io = ignore_options(&repo)?;
-        io.command_line_patterns.extend(exclude);
+        let mut ignore = ignore_options(&repo)?;
+        ignore.command_line_patterns.extend(exclude);
         let provider = FsProvider { root: root.clone() };
-        for path in scan_files(&root)? {
-            if !selected.matches(&path) || tracked_set.contains(&path) {
+        let config = Config::read_all(Some(&repo))?;
+        let walked = walk_worktree(
+            &root,
+            &index.entries,
+            Some(&provider),
+            Some(&ignore),
+            WalkOptions {
+                ignore_case: config
+                    .value("core.ignorecase")
+                    .map(is_true)
+                    .unwrap_or(false),
+                prune_ignored_directories: !ignored,
+                directory_mode: DirectoryMode::None,
+                skip_git_entries: true,
+                current_git_dir: Some(&repo.git_dir),
+                include_empty_directories: false,
+                measure_ignored_directory_contents: directory && no_empty,
+            },
+            warn_unreadable_directory,
+        )?;
+        let walked = if directory {
+            collapse_worktree_entries(
+                walked,
+                DirectoryMode::UntrackedAndIgnored,
+                !no_empty,
+                |path| selected.matches(path),
+            )
+        } else {
+            walked
+        };
+        for entry in walked {
+            if entry.tracked
+                || !selected.matches(&entry.path)
+                || (ignored
+                    && directory
+                    && entry.path.rsplit(|byte| *byte == b'/').next() == Some(b".gitignore"))
+            {
                 continue;
             }
-            let is_ignored = ignore_match(&provider, &path, false, &io).is_some();
-            if ignored && path.rsplit(|byte| *byte == b'/').next() == Some(b".gitignore") {
-                continue;
+            let is_directory = entry.kind == EntryKind::Directory;
+            if is_directory {
+                if !directory
+                    || (entry.empty && no_empty)
+                    || (entry.ignored && entry.contains_tracked)
+                {
+                    continue;
+                }
+                if !entry.ignored && !entry.untracked && !entry.empty {
+                    continue;
+                }
             }
-            if (others && !ignored && !is_ignored) || (ignored && is_ignored) {
+            if (others && !ignored && !entry.ignored && (entry.untracked || entry.empty))
+                || (ignored && entry.ignored)
+            {
+                let mut path = entry.path;
+                if matches!(entry.kind, EntryKind::Directory | EntryKind::Gitlink) {
+                    path.push(b'/');
+                }
                 output.push((path, None, '?'));
             }
         }
         let _ = exclude_standard;
         let _ = exclude_from;
-        if directory && !no_empty { /* Directory compression is intentionally conservative. */ }
     }
     if error_unmatch {
         for path in &paths {
@@ -1409,24 +1478,38 @@ pub fn clean(parsed: super::options::ParsedArgs) -> Result<()> {
     }
     let root = require_worktree(&repo)?;
     let index = repo.read_index()?;
-    let tracked = index
-        .entries
-        .iter()
-        .map(|e| e.path.clone())
-        .collect::<BTreeSet<_>>();
     let mut options = ignore_options(&repo)?;
     options.command_line_patterns.extend(excludes);
     let provider = FsProvider {
         root: root.to_path_buf(),
     };
     let selected = select_pathspec(&repo, &paths, false)?;
-    let candidates = scan_paths(root)?;
+    let config = Config::read_all(Some(&repo))?;
+    let candidates = walk_worktree(
+        root,
+        &index.entries,
+        Some(&provider),
+        Some(&options),
+        WalkOptions {
+            ignore_case: config
+                .value("core.ignorecase")
+                .map(is_true)
+                .unwrap_or(false),
+            prune_ignored_directories: true,
+            skip_git_entries: true,
+            current_git_dir: Some(&repo.git_dir),
+            ..WalkOptions::default()
+        },
+        warn_unreadable_directory,
+    )?;
     let mut removals = BTreeSet::new();
-    for (path, is_dir) in candidates {
-        if tracked
-            .iter()
-            .any(|t| t == &path || t.starts_with(&[path.as_slice(), b"/"].concat()))
-        {
+    for entry in candidates {
+        let path = entry.path;
+        let is_dir = matches!(entry.kind, EntryKind::Directory | EntryKind::Gitlink);
+        if entry.tracked || entry.contains_tracked {
+            continue;
+        }
+        if entry.kind == EntryKind::Gitlink && force < 2 {
             continue;
         }
         if !paths.is_empty() && !selected.matches(&path) {
@@ -1435,15 +1518,42 @@ pub fn clean(parsed: super::options::ParsedArgs) -> Result<()> {
         if is_dir && !dirs && paths.is_empty() {
             continue;
         }
-        let ignored = ignore_match(&provider, &path, is_dir, &options).is_some_and(|m| m.ignored);
-        if ignored_only && !ignored {
+        if is_dir {
+            if ignored_only && entry.contains_untracked {
+                continue;
+            }
+            if !include_ignored && !ignored_only && entry.contains_ignored {
+                continue;
+            }
+        }
+        if !entry.untracked
+            && !entry.ignored
+            && !entry.empty
+            && !(entry.contains_ignored
+                && (include_ignored || (ignored_only && !entry.contains_untracked)))
+        {
             continue;
         }
-        if !include_ignored && !ignored_only && ignored {
+        if ignored_only && !entry.ignored && !(is_dir && entry.contains_ignored) {
+            continue;
+        }
+        if !include_ignored && !ignored_only && entry.ignored {
             continue;
         }
         removals.insert((path, is_dir));
     }
+    let removal_directories = removals
+        .iter()
+        .filter(|(_, is_dir)| *is_dir)
+        .map(|(path, _)| path.clone())
+        .collect::<Vec<_>>();
+    removals.retain(|(path, _)| {
+        !removal_directories.iter().any(|directory| {
+            path != directory
+                && path.starts_with(directory)
+                && path.get(directory.len()) == Some(&b'/')
+        })
+    });
     for (path, is_dir) in removals {
         let absolute = worktree_path(root, &path);
         if fs::symlink_metadata(&absolute).is_err() {
@@ -1666,52 +1776,13 @@ fn path_bytes(path: &Path) -> Vec<u8> {
     }
     path.to_string_lossy().replace('\\', "/").into_bytes()
 }
-fn scan_files(root: &Path) -> Result<Vec<Vec<u8>>> {
-    Ok(scan_paths(root)?
-        .into_iter()
-        .filter_map(|(path, is_dir)| (!is_dir).then_some(path))
-        .collect())
-}
-pub(super) fn scan_paths(root: &Path) -> Result<Vec<(Vec<u8>, bool)>> {
-    fn recurse(root: &Path, dir: &Path, out: &mut Vec<(Vec<u8>, bool)>) -> Result<()> {
-        let entries = match fs::read_dir(dir) {
-            Ok(entries) => entries,
-            // Git warns about an unreadable subdirectory and keeps going.
-            Err(err) if dir != root => {
-                let rel = path_bytes(dir.strip_prefix(root).unwrap_or(dir));
-                let reason = err.to_string();
-                let reason = reason.split(" (os error").next().unwrap_or(&reason);
-                eprintln!(
-                    "warning: could not open directory '{}/': {reason}",
-                    String::from_utf8_lossy(&rel)
-                );
-                return Ok(());
-            }
-            Err(err) => return Err(err.into()),
-        };
-        for item in entries {
-            let item = item?;
-            let name = item.file_name();
-            if dir == root && name == ".git" {
-                continue;
-            }
-            let path = item.path();
-            let meta = fs::symlink_metadata(&path)?;
-            let rel = path.strip_prefix(root).unwrap_or(&path);
-            let bytes = path_bytes(rel);
-            if meta.is_dir() {
-                out.push((bytes.clone(), true));
-                recurse(root, &path, out)?;
-            } else {
-                out.push((bytes, false));
-            }
-        }
-        Ok(())
-    }
-    let mut output = Vec::new();
-    recurse(root, root, &mut output)?;
-    output.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(output)
+pub(super) fn warn_unreadable_directory(path: &[u8], error: &io::Error) {
+    let reason = error.to_string();
+    let reason = reason.split(" (os error").next().unwrap_or(&reason);
+    eprintln!(
+        "warning: could not open directory '{}/': {reason}",
+        String::from_utf8_lossy(path)
+    );
 }
 
 #[derive(Clone)]

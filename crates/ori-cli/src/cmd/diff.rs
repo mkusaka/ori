@@ -12,7 +12,8 @@ use ori_core::object::typed::Commit;
 use ori_core::pathspec::{GlobalPathspecFlags, Pathspec};
 use ori_core::repo::Repository;
 use ori_core::tree_diff::{self, ChangeKind, DiffChange, DiffEntry};
-use ori_core::worktree::os_bytes;
+use ori_core::walk::{EntryKind, WalkOptions, walk_worktree};
+use ori_core::worktree::{os_bytes, worktree_path};
 use ori_core::{Error, ObjectId, Result};
 
 use super::options::{DeclarativeOption as Opt, OptionKind, ParsedArgs, ParsedToken, ValueKind};
@@ -800,19 +801,32 @@ fn full_worktree_snapshot(repo: &Repository) -> Result<BTreeMap<Vec<u8>, DiffEnt
         .worktree
         .as_deref()
         .ok_or_else(|| Error::fatal("this operation must be run in a work tree"))?;
-    let mut paths = Vec::new();
-    collect_regular_files(root, Path::new(""), &mut paths)?;
-    paths.retain(|path| {
-        !path_label(path)
-            .split(|byte| *byte == b'/')
-            .any(|part| part == b".git")
-    });
+    let paths = walk_worktree(
+        root,
+        &[],
+        None,
+        None,
+        WalkOptions {
+            skip_git_entries: true,
+            current_git_dir: Some(&repo.git_dir),
+            ..WalkOptions::default()
+        },
+        super::worktree::warn_unreadable_directory,
+    )?;
     let mut snapshot = BTreeMap::new();
-    for relative in paths {
-        let path = path_label(&relative);
+    for entry in paths {
+        if entry.kind == EntryKind::Directory
+            || entry
+                .path
+                .split(|byte| *byte == b'/')
+                .any(|part| part == b".git")
+        {
+            continue;
+        }
+        let path = entry.path;
         snapshot.insert(
             path.clone(),
-            tree_diff::filesystem_entry(&root.join(relative), path, repo.hash)?,
+            tree_diff::filesystem_entry(&worktree_path(root, &path), path, repo.hash)?,
         );
     }
     Ok(snapshot)
@@ -1254,18 +1268,26 @@ fn collect_files(
 ) -> Result<BTreeMap<Vec<u8>, DiffEntry>> {
     if path.is_dir() {
         let mut output = BTreeMap::new();
-        let mut paths = Vec::new();
-        collect_regular_files(path, Path::new(""), &mut paths)?;
-        for rel in paths {
-            let rel_bytes = path_label(&rel);
+        let paths = walk_worktree(
+            path,
+            &[],
+            None,
+            None,
+            WalkOptions::default(),
+            super::worktree::warn_unreadable_directory,
+        )?;
+        for entry in paths {
+            if entry.kind == EntryKind::Directory {
+                continue;
+            }
             let mut file_label = label.to_vec();
             if !file_label.is_empty() && !file_label.ends_with(b"/") {
                 file_label.push(b'/');
             }
-            file_label.extend_from_slice(&rel_bytes);
+            file_label.extend_from_slice(&entry.path);
             output.insert(
                 file_label.clone(),
-                tree_diff::filesystem_entry(&path.join(&rel), file_label, hash)?,
+                tree_diff::filesystem_entry(&worktree_path(path, &entry.path), file_label, hash)?,
             );
         }
         Ok(output)
@@ -1274,21 +1296,6 @@ fn collect_files(
         Ok(BTreeMap::from([(label.to_vec(), entry)]))
     }
 }
-fn collect_regular_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in fs::read_dir(root.join(rel))? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let next = rel.join(name);
-        if entry.file_type()?.is_dir() {
-            collect_regular_files(root, &next, out)?;
-        } else {
-            out.push(next);
-        }
-    }
-    out.sort();
-    Ok(())
-}
-
 fn filter_changes(mut changes: Vec<DiffChange>, filter: Option<&[u8]>) -> Vec<DiffChange> {
     let Some(filter) = filter else {
         return changes;

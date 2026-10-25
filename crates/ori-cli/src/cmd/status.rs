@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 
 use ori_core::config::{Config, is_true};
-use ori_core::status::{StatusItem, StatusSnapshot};
+use ori_core::status::{IgnoredMode, StatusItem, StatusSnapshot};
 use ori_core::{Error, Result};
 
 use super::options::{DeclarativeOption as Opt, OptionKind, ParsedArgs};
@@ -37,7 +37,7 @@ pub(super) const OPTIONS: &[Opt] = &[
         "show ignored files",
     ),
     Opt::string(
-        None,
+        Some('u'),
         "untracked-files",
         "mode",
         false,
@@ -149,7 +149,22 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
             ignored_mode
         )));
     }
-    let mut snapshot = repo.status_snapshot(untracked, ignored)?;
+    let walker_ignored_mode = if !ignored {
+        IgnoredMode::None
+    } else if ignored_mode == "matching" {
+        IgnoredMode::Matching
+    } else {
+        IgnoredMode::Traditional
+    };
+    let mut snapshot =
+        repo.status_snapshot_with_mode(untracked, walker_ignored_mode, |path, error| {
+            let reason = error.to_string();
+            let reason = reason.split(" (os error").next().unwrap_or(&reason);
+            eprintln!(
+                "warning: could not open directory '{}/': {reason}",
+                String::from_utf8_lossy(path)
+            );
+        })?;
     if !paths.is_empty() {
         let cwd = std::env::current_dir()?;
         let worktree = repo
