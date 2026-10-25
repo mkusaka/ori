@@ -1950,12 +1950,21 @@ fn fetch_remote(
             .integer("depth")
             .and_then(|d| usize::try_from(d).ok())
     };
+    let shallow_since = option(parsed, "shallow-since")
+        .map(|value| ori_core::date::parse(&value).map(|date| date.timestamp))
+        .transpose()?;
     let has_short_wanted_ref = refspec_args
         .iter()
         .filter_map(|raw| Refspec::parse(raw).ok())
         .any(|spec| !spec.source.starts_with("refs/") && !spec.source.contains('*'));
     let wanted = if has_short_wanted_ref {
         Vec::new()
+    } else if refspec_args.is_empty() {
+        specs
+            .iter()
+            .filter(|spec| !spec.negative && !spec.source.contains('*'))
+            .map(|spec| spec.source.clone())
+            .collect::<Vec<_>>()
     } else {
         refspec_args
             .iter()
@@ -1981,6 +1990,7 @@ fn fetch_remote(
                 include_tags: parsed.boolean("tags").unwrap_or(true),
                 no_progress: parsed.is_set("quiet"),
                 depth,
+                shallow_since,
             },
         )?
     } else {
@@ -1992,9 +2002,11 @@ fn fetch_remote(
                 include_tags: parsed.boolean("tags").unwrap_or(true),
                 no_progress: parsed.is_set("quiet"),
                 depth,
+                shallow_since,
             },
         )?
     };
+    trace_fetch_info(repo, &result.refs, &wanted)?;
     if parsed.is_set("unshallow") {
         match fs::remove_file(repo.git_dir.join("shallow")) {
             Ok(()) => (),
@@ -2053,6 +2065,11 @@ fn fetch_remote(
                 })
             })
         {
+            let destination = if destination.starts_with("refs/") {
+                destination
+            } else {
+                format!("refs/heads/{destination}")
+            };
             let unchanged = matches!(repo.read_ref_value(&destination)?, Some(RefValue::Oid(existing)) if existing == oid);
             if !unchanged {
                 changes.push(RefChange {
@@ -2105,8 +2122,38 @@ fn fetch_remote(
             let _ = &remote_refs;
         }
     }
-    if !parsed.is_set("dry-run") && !changes.is_empty() {
-        repo.apply_ref_transaction(&changes, Some(&format!("fetch {remote}")))?;
+    if !parsed.is_set("dry-run") {
+        for change in &changes {
+            if change.name.starts_with("refs/heads/")
+                && let Some(RefValue::Oid(oid)) = &change.new_value
+                && repo.read_object(oid)?.kind != ori_core::object::ObjectKind::Commit
+            {
+                return Err(Error::Exit(
+                    1,
+                    format!(
+                        "error: trying to write non-commit object {oid} to branch '{}'",
+                        change.name
+                    ),
+                ));
+            }
+        }
+        if !parsed.is_set("update-head-ok")
+            && let Some(branch) = current_branch(repo)?
+        {
+            let branch_ref = format!("refs/heads/{branch}");
+            if changes.iter().any(|change| change.name == branch_ref) {
+                let worktree = repo
+                    .worktree
+                    .as_ref()
+                    .map_or_else(|| ".".to_owned(), |path| path.display().to_string());
+                return Err(Error::fatal(format!(
+                    "refusing to fetch into branch '{branch_ref}' checked out at '{worktree}'"
+                )));
+            }
+        }
+        if !changes.is_empty() {
+            repo.apply_ref_transaction(&changes, Some(&format!("fetch {remote}")))?;
+        }
     }
     if !parsed.is_set("dry-run") && parsed.boolean("write-fetch-head").unwrap_or(true) {
         write_lockfile(&repo.git_dir.join("FETCH_HEAD"), fetch_head.as_bytes())?;
@@ -2175,6 +2222,43 @@ pub fn fetch(parsed: ParsedArgs) -> Result<()> {
     let (remote, url, refspecs) = select_remote(&config, Some(&requested), false)?;
     fetch_remote(&repo, &remote, &url, &refspecs, &parsed, specs)
 }
+fn trace_fetch_info(
+    repo: &Repository,
+    refs: &[ori_core::transport::AdvertisedRef],
+    wanted: &[String],
+) -> Result<()> {
+    let Some(trace) = env::var_os("GIT_TRACE2_EVENT") else {
+        return Ok(());
+    };
+    let haves = repo
+        .enumerate_refs()?
+        .into_values()
+        .filter(|oid| {
+            repo.read_object(oid)
+                .is_ok_and(|object| object.kind == ori_core::object::ObjectKind::Commit)
+        })
+        .count();
+    let wants = refs
+        .iter()
+        .filter(|reference| wanted.is_empty() || wanted.iter().any(|name| name == &reference.name))
+        .filter(|reference| !reference.oid.is_null())
+        .count();
+    let event = format!(
+        "{{\"event\":\"data\",\"key\":\"fetch-info\",\"haves\":{haves},\"wants\":{wants}}}"
+    );
+    if trace == std::ffi::OsStr::new("1") || trace == std::ffi::OsStr::new("2") {
+        eprintln!("{event}");
+    } else {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(trace)
+            .map_err(|error| error.to_string())?;
+        writeln!(file, "{event}").map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn current_branch(repo: &Repository) -> Result<Option<String>> {
     match repo.read_ref_value("HEAD")? {
         Some(RefValue::Symbolic(target)) => {
@@ -3024,6 +3108,11 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
             negated: false,
         },
         super::options::ParsedOption {
+            name: "shallow-since".into(),
+            value: parsed.value("shallow-since").map(OsString::from),
+            negated: false,
+        },
+        super::options::ParsedOption {
             name: "quiet".into(),
             value: None,
             negated: false,
@@ -3053,6 +3142,7 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
     if parsed.boolean("local").unwrap_or(true)
         && !parsed.is_set("shared")
         && depth.is_none()
+        && parsed.value("shallow-since").is_none()
         && let Some(source_path) = RemoteUrl::parse(&url)?.local_path()
     {
         let source_path = PathBuf::from(source_path);
@@ -3309,6 +3399,7 @@ pub fn fetch_pack(parsed: ParsedArgs) -> Result<()> {
             depth: parsed
                 .integer("depth")
                 .and_then(|depth| usize::try_from(depth).ok()),
+            shallow_since: None,
         },
         parsed.is_set("keep"),
     )?

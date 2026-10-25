@@ -21,7 +21,7 @@ use crate::packfile::{
 };
 use crate::refs::{ExpectedValue, RefChange, RefValue, write_ref_lockfile_with_policy};
 use crate::repo::Repository;
-use crate::{ObjectId, Result};
+use crate::{Error, ObjectId, Result};
 
 pub const MAX_PKT_LINE: usize = 65_520;
 pub const MAX_PKT_PAYLOAD: usize = MAX_PKT_LINE - 4;
@@ -43,7 +43,7 @@ fn packet_length(bytes: &[u8]) -> Result<usize> {
 }
 
 pub fn encode_packet(packet: &Packet) -> Result<Vec<u8>> {
-    match packet {
+    let encoded = match packet {
         Packet::Flush => Ok(b"0000".to_vec()),
         Packet::Delim => Ok(b"0001".to_vec()),
         Packet::ResponseEnd => Ok(b"0002".to_vec()),
@@ -59,6 +59,38 @@ pub fn encode_packet(packet: &Packet) -> Result<Vec<u8>> {
             packet.extend_from_slice(data);
             Ok(packet)
         }
+    };
+    if encoded.is_ok() {
+        trace_packet(">", packet);
+    }
+    encoded
+}
+
+fn trace_packet(direction: &str, packet: &Packet) {
+    let Some(trace) = env::var_os("GIT_TRACE_PACKET") else {
+        return;
+    };
+    let payload = match packet {
+        Packet::Flush => "0000".to_owned(),
+        Packet::Delim => "0001".to_owned(),
+        Packet::ResponseEnd => "0002".to_owned(),
+        Packet::Data(data) => {
+            let data = data.strip_suffix(b"\n").unwrap_or(data);
+            if data
+                .iter()
+                .all(|byte| !byte.is_ascii_control() || *byte == b'\t')
+            {
+                String::from_utf8_lossy(data).into_owned()
+            } else {
+                "[binary packet]".to_owned()
+            }
+        }
+    };
+    let line = format!("packet: {direction} {payload}\n");
+    if trace == std::ffi::OsStr::new("1") || trace == std::ffi::OsStr::new("2") {
+        eprint!("{line}");
+    } else if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(trace) {
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
@@ -111,6 +143,9 @@ fn decode_packet_prefix(bytes: &[u8]) -> Result<(Vec<Packet>, usize)> {
             _ => return Err("pkt-line length exceeds maximum".into()),
         }
     }
+    for packet in &packets {
+        trace_packet("<", packet);
+    }
     Ok((packets, position))
 }
 
@@ -126,18 +161,20 @@ pub fn read_packet_or_eof<R: Read>(reader: &mut R) -> Result<Option<Packet>> {
     }
     reader.read_exact(&mut header[1..])?;
     let length = packet_length(&header)?;
-    match length {
-        0 => Ok(Some(Packet::Flush)),
-        1 => Ok(Some(Packet::Delim)),
-        2 => Ok(Some(Packet::ResponseEnd)),
-        3 => Err("invalid reserved pkt-line marker 0003".into()),
+    let packet = match length {
+        0 => Packet::Flush,
+        1 => Packet::Delim,
+        2 => Packet::ResponseEnd,
+        3 => return Err("invalid reserved pkt-line marker 0003".into()),
         4..=MAX_PKT_LINE => {
             let mut payload = vec![0; length - 4];
             reader.read_exact(&mut payload)?;
-            Ok(Some(Packet::Data(payload)))
+            Packet::Data(payload)
         }
-        _ => Err("pkt-line length exceeds maximum".into()),
-    }
+        _ => return Err("pkt-line length exceeds maximum".into()),
+    };
+    trace_packet("<", &packet);
+    Ok(Some(packet))
 }
 
 pub fn write_packet<W: Write>(writer: &mut W, packet: &Packet) -> Result<()> {
@@ -1177,6 +1214,41 @@ fn create_pack_limited(
     ))
 }
 
+fn has_commit_since(repo: &Repository, starts: &[ObjectId], since: i64) -> Result<bool> {
+    let mut pending = starts.to_vec();
+    let mut visited = HashSet::new();
+    while let Some(oid) = pending.pop() {
+        if !visited.insert(oid) {
+            continue;
+        }
+        let object = repo.read_object(&oid)?;
+        if object.kind == ObjectKind::Tag {
+            pending.push(Tag::parse(&object.data, repo.hash)?.object);
+        } else if object.kind == ObjectKind::Commit {
+            let commit = Commit::parse(&object.data, repo.hash)?;
+            if commit.committer.date.timestamp >= since {
+                return Ok(true);
+            }
+            pending.extend(commit.parents);
+        }
+    }
+    Ok(false)
+}
+
+fn upload_pack_error(line: &[u8]) -> Error {
+    let text = String::from_utf8_lossy(line);
+    let text = text.trim();
+    let message = text.strip_prefix("ERR ").unwrap_or(text);
+    if message == "no commits selected for shallow requests" {
+        Error::Exit(
+            128,
+            "fatal: no commits selected for shallow requests\nfatal: the remote end hung up unexpectedly".into(),
+        )
+    } else {
+        Error::fatal(message)
+    }
+}
+
 fn reachable_commit_ids(repo: &Repository, starts: &[ObjectId]) -> Result<HashSet<ObjectId>> {
     let mut ids = HashSet::new();
     let mut pending = starts.to_vec();
@@ -1210,6 +1282,7 @@ pub fn serve_upload_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>> {
     let mut capabilities = Vec::new();
     let mut filter_requested = false;
     let mut depth = None;
+    let mut deepen_since = None;
     for packet in packets {
         let Packet::Data(data) = packet else { continue };
         let (command, caps) = if let Some(nul) = data.iter().position(|b| *b == 0) {
@@ -1239,6 +1312,12 @@ pub fn serve_upload_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>> {
             if parsed > 0 {
                 depth = Some(parsed);
             }
+        } else if let Some(value) = text.strip_prefix("deepen-since ") {
+            deepen_since = Some(
+                value
+                    .parse::<i64>()
+                    .map_err(|_| "invalid deepen-since date")?,
+            );
         } else if text.starts_with("deepen-") {
             return encode_packets(&[Packet::Data(
                 b"ERR only depth-based shallow fetches are supported\n".to_vec(),
@@ -1293,6 +1372,13 @@ pub fn serve_upload_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>> {
         .filter(|oid| server_reachable.contains(oid))
         .collect::<Vec<_>>();
     let include_tags = capabilities.iter().any(|c| c == "include-tag");
+    if let Some(since) = deepen_since
+        && !has_commit_since(repo, &wants, since)?
+    {
+        return encode_packets(&[Packet::Data(
+            b"ERR no commits selected for shallow requests\n".to_vec(),
+        )]);
+    }
     let (pack, shallow) = create_pack_limited(repo, &wants, &valid_haves, include_tags, depth)?;
     let mut output = Vec::new();
     for oid in &shallow {
@@ -1446,6 +1532,7 @@ fn serve_v2_fetch(repo: &Repository, args: &[String]) -> Result<Vec<u8>> {
     let mut include_tags = false;
     let mut no_progress = false;
     let mut depth = None;
+    let mut deepen_since = None;
     let mut unsupported_filter = None;
     let mut unsupported_deepen = None;
     for arg in args {
@@ -1466,6 +1553,12 @@ fn serve_v2_fetch(repo: &Repository, args: &[String]) -> Result<Vec<u8>> {
             if parsed > 0 {
                 depth = Some(parsed);
             }
+        } else if let Some(value) = arg.strip_prefix("deepen-since ") {
+            deepen_since = Some(
+                value
+                    .parse::<i64>()
+                    .map_err(|_| "invalid deepen-since date")?,
+            );
         } else if let Some(filter) = arg.strip_prefix("filter ") {
             unsupported_filter = Some(filter.to_owned());
         } else if arg.starts_with("deepen-") {
@@ -1494,6 +1587,13 @@ fn serve_v2_fetch(repo: &Repository, args: &[String]) -> Result<Vec<u8>> {
         .into_iter()
         .filter(|oid| reachable.contains(oid))
         .collect::<Vec<_>>();
+    if let Some(since) = deepen_since
+        && !has_commit_since(repo, &wants, since)?
+    {
+        return encode_packets(&[Packet::Data(
+            b"ERR no commits selected for shallow requests\n".to_vec(),
+        )]);
+    }
     let (pack, shallow) = create_pack_limited(repo, &wants, &valid_haves, include_tags, depth)?;
     let mut out = Vec::new();
     if depth.is_some() {
@@ -2419,6 +2519,7 @@ pub struct FetchPackOptions {
     pub include_tags: bool,
     pub no_progress: bool,
     pub depth: Option<usize>,
+    pub shallow_since: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2443,6 +2544,7 @@ pub fn fetch_from_child(
             include_tags,
             no_progress,
             depth: None,
+            shallow_since: None,
         },
     )
     .map(|result| result.refs)
@@ -2453,7 +2555,7 @@ pub fn fetch_from_child_with_options(
     child: &mut Child,
     options: &FetchPackOptions,
 ) -> Result<FetchPackResult> {
-    fetch_from_child_with_options_and_keep(repo, child, options, false)
+    fetch_from_child_with_pack_retention(repo, child, options, None)
 }
 
 pub fn fetch_from_child_with_options_and_keep(
@@ -2461,6 +2563,15 @@ pub fn fetch_from_child_with_options_and_keep(
     child: &mut Child,
     options: &FetchPackOptions,
     keep_pack: bool,
+) -> Result<FetchPackResult> {
+    fetch_from_child_with_pack_retention(repo, child, options, Some(keep_pack))
+}
+
+fn fetch_from_child_with_pack_retention(
+    repo: &Repository,
+    child: &mut Child,
+    options: &FetchPackOptions,
+    keep_pack: Option<bool>,
 ) -> Result<FetchPackResult> {
     let fsync_policy = FsyncPolicy::load_validated(Some(repo))?;
     let mut stdout = child
@@ -2482,7 +2593,9 @@ pub fn fetch_from_child_with_options_and_keep(
     }
     let (refs, caps) = parse_ref_advertisement(&advertisement, repo.hash)?;
     validate_advertised_hash(&caps, repo.hash)?;
-    if options.depth.is_some_and(|depth| depth > 0) && !caps.iter().any(|cap| cap == "shallow") {
+    if (options.depth.is_some_and(|depth| depth > 0) || options.shallow_since.is_some())
+        && !caps.iter().any(|cap| cap == "shallow")
+    {
         return Err("remote does not support shallow fetches".into());
     }
     let wants = refs
@@ -2545,6 +2658,11 @@ pub fn fetch_from_child_with_options_and_keep(
             format!("deepen {depth}\n").into_bytes(),
         ))?);
     }
+    if let Some(timestamp) = options.shallow_since {
+        request.extend_from_slice(&encode_packet(&Packet::Data(
+            format!("deepen-since {timestamp}\n").into_bytes(),
+        ))?);
+    }
     request.extend_from_slice(b"0000");
     let haves = repo
         .enumerate_refs()?
@@ -2569,7 +2687,7 @@ pub fn fetch_from_child_with_options_and_keep(
     for packet in ack_packets {
         if let Packet::Data(line) = packet {
             if line.starts_with(b"ERR ") {
-                return Err(String::from_utf8_lossy(&line[4..]).trim().into());
+                return Err(upload_pack_error(&line));
             }
             let line = line.strip_suffix(b"\n").unwrap_or(&line);
             if let Some(oid) = line.strip_prefix(b"shallow ") {
@@ -2612,6 +2730,19 @@ pub fn fetch_from_child_with_options_and_keep(
                 Err(_) => Ok(None),
             }
         })?;
+        let keep_pack = match keep_pack {
+            Some(keep_pack) => keep_pack,
+            None => {
+                let config = Config::read_all(Some(repo))?;
+                let unpack_limit = config
+                    .value("transfer.unpackLimit")
+                    .map(|value| value.parse::<usize>())
+                    .transpose()
+                    .map_err(|_| "invalid transfer.unpackLimit value")?
+                    .unwrap_or(100);
+                unpack_limit == 0 || parsed.objects.len() > unpack_limit
+            }
+        };
         if keep_pack {
             let index = PackIndex::from_pack(&parsed, repo.hash)?.write_v2()?;
             let pack_name = parsed.checksum.to_string();
@@ -2739,7 +2870,9 @@ pub fn fetch_from_v2_child(
             .unwrap_or("")
             .split_whitespace()
             .collect::<HashSet<_>>();
-        if options.depth.is_some_and(|depth| depth > 0) && !fetch_capabilities.contains("shallow") {
+        if (options.depth.is_some_and(|depth| depth > 0) || options.shallow_since.is_some())
+            && !fetch_capabilities.contains("shallow")
+        {
             return Err("remote does not support shallow fetches".into());
         }
         let available = [
@@ -2789,6 +2922,11 @@ pub fn fetch_from_v2_child(
         if let Some(depth) = options.depth.filter(|depth| *depth > 0) {
             request.push(Packet::Data(format!("deepen {depth}\n").into_bytes()));
         }
+        if let Some(timestamp) = options.shallow_since {
+            request.push(Packet::Data(
+                format!("deepen-since {timestamp}\n").into_bytes(),
+            ));
+        }
         request.push(Packet::Data(b"done\n".to_vec()));
         request.push(Packet::Flush);
         stdin.write_all(&encode_packets(&request)?)?;
@@ -2813,7 +2951,7 @@ pub fn fetch_from_v2_child(
                     }
                     let line = data.strip_suffix(b"\n").unwrap_or(&data);
                     if !in_pack && line.starts_with(b"ERR ") {
-                        return Err(String::from_utf8_lossy(line).into_owned().into());
+                        return Err(upload_pack_error(line));
                     }
                     if let Some(oid) = line.strip_prefix(b"shallow ") {
                         shallow.insert(ObjectId::from_hex(

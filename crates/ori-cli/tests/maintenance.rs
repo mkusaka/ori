@@ -17,6 +17,13 @@ fn count_objects_reports_loose_object_counts() {
 }
 
 #[test]
+fn count_objects_ignores_files_at_the_objects_directory_root() {
+    let t = repo();
+    t.write("repo/.git/objects/stray", b"");
+    t.both("repo", &["count-objects", "-v"]);
+}
+
+#[test]
 fn fsck_connectivity_check_accepts_a_valid_repository() {
     let t = repo();
     t.both(
