@@ -15,7 +15,9 @@ use crate::config::{Config, is_true};
 use crate::hash::HashKind;
 use crate::object::typed::{Commit, Tag, Tree};
 use crate::object::{GitObject, ObjectKind};
-use crate::packfile::{BaseObject, PackInputObject, PackParser, PackWriteOptions, PackWriter};
+use crate::packfile::{
+    BaseObject, PackIndex, PackInputObject, PackParser, PackWriteOptions, PackWriter,
+};
 use crate::refs::{ExpectedValue, RefChange, RefValue, write_ref_lockfile};
 use crate::repo::Repository;
 use crate::{ObjectId, Result};
@@ -375,8 +377,12 @@ pub struct Refspec {
 
 impl Refspec {
     pub fn parse(value: &str) -> Result<Self> {
-        if value.is_empty() {
-            return Err("empty refspec".into());
+        if value.is_empty()
+            || value.chars().any(char::is_whitespace)
+            || value.chars().any(char::is_control)
+            || value.matches(':').count() > 1
+        {
+            return Err("invalid refspec".into());
         }
         let (force, value) = if let Some(value) = value.strip_prefix('+') {
             (true, value)
@@ -395,8 +401,7 @@ impl Refspec {
             Some((source, destination)) => (source, Some(destination)),
             None => (value, None),
         };
-        if source.is_empty()
-            || source.matches('*').count() > 1
+        if source.matches('*').count() > 1
             || source.contains(['?', '['])
             || (negative && destination.is_some())
             || (negative && source.contains('*') && source.matches('*').count() != 1)
@@ -404,10 +409,10 @@ impl Refspec {
             return Err("invalid refspec".into());
         }
         if let Some(dst) = destination
-            && (dst.is_empty()
-                || dst.matches('*').count() > 1
+            && (dst.matches('*').count() > 1
                 || dst.contains(['?', '['])
-                || source.contains('*') != dst.contains('*'))
+                || source.contains('*') != dst.contains('*')
+                || (!dst.is_empty() && !crate::refs::valid_refname(dst, true, true)))
         {
             return Err("invalid refspec destination".into());
         }
@@ -417,6 +422,33 @@ impl Refspec {
             source: source.to_owned(),
             destination: destination.map(str::to_owned),
         })
+    }
+
+    pub fn parse_fetch(value: &str) -> Result<Self> {
+        if value.is_empty() {
+            return Ok(Self {
+                force: false,
+                negative: false,
+                source: String::new(),
+                destination: None,
+            });
+        }
+        let spec = Self::parse(value)?;
+        if spec.source.contains('~') || (spec.source.contains('^') && !spec.negative) {
+            return Err("invalid fetch refspec source".into());
+        }
+        Ok(spec)
+    }
+
+    pub fn parse_push(value: &str) -> Result<Self> {
+        if value.is_empty() {
+            return Err("empty push refspec".into());
+        }
+        let spec = Self::parse(value)?;
+        if !spec.source.is_empty() && spec.destination.as_deref() == Some("") {
+            return Err("invalid push refspec destination".into());
+        }
+        Ok(spec)
     }
 
     pub fn matches_source(&self, value: &str) -> bool {
@@ -466,16 +498,25 @@ pub struct RemoteConfig {
 impl RemoteConfig {
     pub fn from_config(config: &Config, name: &str) -> Result<Self> {
         let values = |key: &str| {
-            config
-                .get_all(&format!("remote.{name}.{key}"))
-                .into_iter()
-                .filter_map(|entry| entry.value.clone())
-                .collect::<Vec<_>>()
+            let mut values = Vec::new();
+            for entry in config.get_all(&format!("remote.{name}.{key}")) {
+                match entry.value.as_deref() {
+                    Some("") if key == "url" || key == "pushurl" => values.clear(),
+                    Some(value) => values.push(value.to_owned()),
+                    None if entry.scope == "command" => values.clear(),
+                    None => values.push("true".to_owned()),
+                }
+            }
+            values
         };
         let parse_many = |key: &str| {
             values(key)
                 .iter()
-                .map(|value| Refspec::parse(value))
+                .map(|value| match key {
+                    "fetch" => Refspec::parse_fetch(value),
+                    "push" => Refspec::parse_push(value),
+                    _ => Refspec::parse(value),
+                })
                 .collect::<Result<Vec<_>>>()
         };
         Ok(Self {
@@ -711,9 +752,15 @@ pub fn spawn_remote_service(
     let child = match url {
         RemoteUrl::Local(path) | RemoteUrl::File(path) => {
             let mut command = Command::new(program);
+            let invoked_program =
+                fs::canonicalize(service_program).unwrap_or_else(|_| service_program.to_path_buf());
+            let running_program = env::current_exe()
+                .ok()
+                .and_then(|path| fs::canonicalize(path).ok());
             if service_program
                 .file_name()
                 .is_some_and(|name| name == "ori" || name == "ori.exe")
+                || running_program.as_ref() == Some(&invoked_program)
             {
                 command.arg(match service {
                     Service::UploadPack => "upload-pack",
@@ -1578,40 +1625,59 @@ pub fn serve_receive_pack(
             .collect();
         raw_pack = &raw_pack[used..];
     }
+    let config = Config::read_all(Some(repo))?;
+    let max_input_size = config
+        .value("receive.maxInputSize")
+        .or_else(|| config.value("transfer.maxInputSize"))
+        .and_then(parse_transport_size);
     let has_update = commands.iter().any(|c| !c.new.is_null());
+    let mut inserted_object_paths = Vec::new();
     let mut unpack_error = None;
     if has_update {
-        let parsed = PackParser::new(repo.hash).parse(Cursor::new(raw_pack), |oid| {
-            match repo.read_object(oid) {
+        if max_input_size.is_some_and(|limit| limit > 0 && raw_pack.len() > limit) {
+            unpack_error = Some(format!(
+                "pack exceeds maximum allowed size ({} bytes)",
+                max_input_size.unwrap()
+            ));
+        } else {
+            let parsed = PackParser::new(repo.hash).parse(Cursor::new(raw_pack), |oid| match repo
+                .read_object(oid)
+            {
                 Ok(object) => Ok(Some(BaseObject {
                     kind: object.kind,
                     data: object.data,
                 })),
                 Err(_) => Ok(None),
-            }
-        });
-        match parsed {
-            Ok(pack) => {
-                for object in pack.objects {
-                    crate::object::write_loose(
-                        &repo.objects_dir(),
-                        &GitObject {
-                            kind: object.kind,
-                            data: object.data,
-                        },
-                        repo.hash,
-                    )?;
-                }
-                for command in commands.iter().filter(|command| !command.new.is_null()) {
-                    if let Err(error) =
-                        collect_reachable_objects(repo, &[command.new], &HashSet::new())
-                    {
-                        unpack_error = Some(format!("missing objects: {error}"));
-                        break;
+            });
+            match parsed {
+                Ok(pack) => {
+                    for object in pack.objects {
+                        let hex = object.oid.to_string();
+                        let path = repo.objects_dir().join(&hex[..2]).join(&hex[2..]);
+                        let local_file_existed = path.exists();
+                        crate::object::write_loose(
+                            &repo.objects_dir(),
+                            &GitObject {
+                                kind: object.kind,
+                                data: object.data,
+                            },
+                            repo.hash,
+                        )?;
+                        if !local_file_existed {
+                            inserted_object_paths.push(path);
+                        }
+                    }
+                    for command in commands.iter().filter(|command| !command.new.is_null()) {
+                        if let Err(error) =
+                            collect_reachable_objects(repo, &[command.new], &HashSet::new())
+                        {
+                            unpack_error = Some(format!("missing objects: {error}"));
+                            break;
+                        }
                     }
                 }
+                Err(error) => unpack_error = Some(error.to_string()),
             }
-            Err(error) => unpack_error = Some(error.to_string()),
         }
     }
     let mut status = Vec::new();
@@ -1622,7 +1688,6 @@ pub fn serve_receive_pack(
         }
     } else {
         status.push("unpack ok\n".to_owned());
-        let config = Config::read_all(Some(repo))?;
         let deny_current = options
             .deny_current_branch
             .clone()
@@ -1745,12 +1810,37 @@ pub fn serve_receive_pack(
             }
         }
     }
+    if status.iter().any(|line| line.starts_with("ng "))
+        && !status.iter().any(|line| line.starts_with("ok "))
+    {
+        for path in inserted_object_paths {
+            let _ = fs::remove_file(path);
+        }
+    }
     let mut out = Vec::new();
     for line in status {
         out.extend_from_slice(&encode_packet(&Packet::Data(line.into_bytes()))?);
     }
     out.extend_from_slice(b"0000");
     Ok(out)
+}
+
+fn parse_transport_size(value: &str) -> Option<usize> {
+    let value = value.trim().to_ascii_lowercase();
+    let split = value
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(value.len());
+    let number = value[..split].parse::<u128>().ok()?;
+    let suffix = value[split..].trim();
+    let multiplier = match suffix {
+        "" | "b" => 1_u128,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024_u128.pow(2),
+        "g" | "gb" | "gib" => 1024_u128.pow(3),
+        "t" | "tb" | "tib" => 1024_u128.pow(4),
+        _ => return None,
+    };
+    usize::try_from(number.checked_mul(multiplier)?).ok()
 }
 
 fn decode_block_until_flush(input: &[u8]) -> Result<(Vec<Packet>, usize)> {
@@ -2358,6 +2448,15 @@ pub fn fetch_from_child_with_options(
     child: &mut Child,
     options: &FetchPackOptions,
 ) -> Result<FetchPackResult> {
+    fetch_from_child_with_options_and_keep(repo, child, options, false)
+}
+
+pub fn fetch_from_child_with_options_and_keep(
+    repo: &Repository,
+    child: &mut Child,
+    options: &FetchPackOptions,
+    keep_pack: bool,
+) -> Result<FetchPackResult> {
     let mut stdout = child
         .stdout
         .take()
@@ -2507,15 +2606,24 @@ pub fn fetch_from_child_with_options(
                 Err(_) => Ok(None),
             }
         })?;
-        for object in parsed.objects {
-            crate::object::write_loose(
-                &repo.objects_dir(),
-                &GitObject {
-                    kind: object.kind,
-                    data: object.data,
-                },
-                repo.hash,
-            )?;
+        if keep_pack {
+            let index = PackIndex::from_pack(&parsed, repo.hash)?.write_v2()?;
+            let pack_name = parsed.checksum.to_string();
+            let pack_dir = repo.objects_dir().join("pack");
+            fs::create_dir_all(&pack_dir)?;
+            write_ref_lockfile(&pack_dir.join(format!("pack-{pack_name}.pack")), &data)?;
+            write_ref_lockfile(&pack_dir.join(format!("pack-{pack_name}.idx")), &index)?;
+        } else {
+            for object in parsed.objects {
+                crate::object::write_loose(
+                    &repo.objects_dir(),
+                    &GitObject {
+                        kind: object.kind,
+                        data: object.data,
+                    },
+                    repo.hash,
+                )?;
+            }
         }
     }
     if !shallow.is_empty() || repo.git_dir.join("shallow").exists() {
