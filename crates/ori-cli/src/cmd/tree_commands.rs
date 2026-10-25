@@ -298,11 +298,12 @@ pub fn ls_tree(parsed: ParsedArgs) -> Result<()> {
     let format = parsed
         .value("format")
         .map(|value| value.to_string_lossy().into_owned());
+    let name_status = parsed.is_set("name-status");
     let positional = parsed.arguments;
     if positional.is_empty() {
         return Err(usage("ls-tree requires a tree-ish"));
     }
-    if positional.len() > 1 && format.is_some() && (long || name_only || object_only) {
+    if format.is_some() && (long || name_only || object_only || name_status) {
         return Err(usage(
             "--format cannot be combined with other format options",
         ));

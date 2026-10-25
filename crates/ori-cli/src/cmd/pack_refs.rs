@@ -1,7 +1,7 @@
 use ori_core::repo::Repository;
 use ori_core::{Error, Result};
 
-use super::options::{DeclarativeOption as Opt, ParseFlags, ParsedArgs, parse_declarative};
+use super::options::{DeclarativeOption as Opt, ParsedArgs};
 
 pub(super) const USAGE: &str = "usage: git pack-refs [--all] [--no-prune] [--auto]";
 pub(super) const OPTIONS: &[Opt] = &[
@@ -29,11 +29,6 @@ pub(super) const OPTIONS: &[Opt] = &[
     ),
     Opt::boolean(Some('h'), "help", false, "show the help"),
 ];
-
-pub(super) fn run_args(args: &[std::ffi::OsString]) -> Result<()> {
-    let parsed = parse_declarative(args, OPTIONS, USAGE, ParseFlags::empty())?;
-    run(parsed)
-}
 
 pub fn run(parsed: ParsedArgs) -> Result<()> {
     if parsed.is_set("help") {

@@ -1,6 +1,5 @@
 use std::env;
-use std::ffi::OsString;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use ori_core::config::Config;
@@ -337,65 +336,8 @@ pub fn cat_file(parsed: super::options::ParsedArgs) -> Result<()> {
     super::object_commands::cat_file(parsed)
 }
 
-#[allow(dead_code)]
-fn legacy_cat_file(args: &[OsString]) -> Result<()> {
-    if args.len() != 2 {
-        return Err(usage("cat-file requires a mode and object"));
-    }
-    let mode = args[0].to_str().ok_or_else(|| usage("invalid mode"))?;
-    let name = args[1].to_str().ok_or_else(|| usage("invalid revision"))?;
-    if !matches!(
-        mode,
-        "-t" | "-s" | "-p" | "-e" | "blob" | "tree" | "commit" | "tag"
-    ) {
-        return Err(usage(format!("unsupported cat-file mode: {mode}")));
-    }
-    let repo = Repository::discover()?;
-    let oid = resolve_object_name(&repo, name)?;
-    let object = repo.read_object(&oid)?;
-    let mut stdout = io::stdout().lock();
-    match mode {
-        "-t" => writeln!(stdout, "{}", object.kind.as_str())?,
-        "-s" => writeln!(stdout, "{}", object.data.len())?,
-        "-e" => (),
-        "-p" => stdout.write_all(&object.pretty_bytes(repo.hash)?)?,
-        named => {
-            if named != object.kind.as_str() {
-                return Err(Error::fatal(format!(
-                    "object {name} is {}, not {named}",
-                    object.kind.as_str()
-                )));
-            }
-            stdout.write_all(&object.data)?;
-        }
-    }
-    Ok(())
-}
-
 pub fn resolve_object_name(repo: &Repository, name: &str) -> Result<ori_core::ObjectId> {
     ori_core::revision::resolve(repo, name)
-}
-
-#[allow(dead_code)]
-fn legacy_resolve_object_name(repo: &Repository, name: &str) -> Result<ori_core::ObjectId> {
-    if let Some(base) = name.strip_suffix("^{tree}") {
-        let oid = repo.resolve_ref(base)?;
-        let object = repo.read_object(&oid)?;
-        if object.kind == ObjectKind::Tree {
-            return Ok(oid);
-        }
-        if object.kind != ObjectKind::Commit {
-            return Err("^{tree} requires a commit or tree".into());
-        }
-        let tree = object
-            .data
-            .split(|&b| b == b'\n')
-            .find_map(|line| line.strip_prefix(b"tree "))
-            .ok_or("commit has no tree")?;
-        let hex = std::str::from_utf8(tree).map_err(|_| "bad tree id")?;
-        return ori_core::ObjectId::from_hex(repo.hash, hex);
-    }
-    repo.resolve_ref(name)
 }
 
 pub(super) const SHOW_REF_USAGE: &str = "usage: git show-ref [--head] [-d | --dereference]\n                     [-s | --hash[=<n>]] [--abbrev[=<n>]] [--tags] [--heads] [--] [<pattern>...]\n       git show-ref --verify [-q | --quiet] [--] <ref>...\n       git show-ref --exclude-existing[=<pattern>]";

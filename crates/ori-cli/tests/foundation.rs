@@ -25,17 +25,10 @@ fn init_copies_user_template_files() {
 }
 
 #[test]
-fn init_help_and_unknown_options_use_usage_exit_status() {
-    use std::process::Command;
+fn init_help_and_unknown_options_match_reference_output() {
     let t = Twin::new();
     t.both("", &["init", "--not-an-option"]);
-    let output = Command::new(env!("CARGO_BIN_EXE_ori"))
-        .args(["init", "-h"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(129));
-    assert!(output.stdout.starts_with(b"usage: git init "));
-    assert!(output.stderr.is_empty());
+    t.both("", &["init", "-h"]);
 }
 
 #[test]

@@ -15,10 +15,11 @@ use ori_core::tree_diff::{self, ChangeKind, DiffChange, DiffEntry};
 use ori_core::worktree::os_bytes;
 use ori_core::{Error, ObjectId, Result};
 
-use super::options::{OptionSpec, ValueKind, parse_options};
+use super::options::{DeclarativeOption as Opt, OptionKind, ParsedArgs, ParsedToken, ValueKind};
 
-const USAGE: &str = "usage: git diff [<options>] [<commit>] [--] [<path>...]";
-const OPTIONS: &[OptionSpec] = &[
+pub(super) const USAGE: &str = "usage: git diff [<options>] [<commit>] [--] [<path>...]";
+pub(super) const OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
     spec(Some('0'), "unmerged", ValueKind::Flag),
     spec(Some('1'), "base", ValueKind::Flag),
     spec(Some('2'), "ours", ValueKind::Flag),
@@ -79,25 +80,30 @@ const OPTIONS: &[OptionSpec] = &[
     spec(None, "stat-width", ValueKind::Required),
     spec(None, "summary", ValueKind::Flag),
     spec(None, "text", ValueKind::Flag),
-    spec(None, "unified", ValueKind::Optional),
     spec(None, "no-commit-id", ValueKind::Flag),
     spec(None, "stdin", ValueKind::Flag),
-    spec(None, "order-file", ValueKind::Required),
-    spec(None, "find-copies", ValueKind::Optional),
-    spec(None, "find-renames", ValueKind::Optional),
-    spec(None, "break-rewrites", ValueKind::Optional),
     spec(None, "dirstat", ValueKind::Optional),
     spec(None, "ignore-matching-lines", ValueKind::Required),
 ];
 
-const fn spec(short: Option<char>, long: &'static str, value: ValueKind) -> OptionSpec {
-    OptionSpec {
+const fn spec(short: Option<char>, long: &'static str, value: ValueKind) -> Opt {
+    let kind = match value {
+        ValueKind::Flag => OptionKind::Boolean,
+        ValueKind::Required => OptionKind::String,
+        ValueKind::Optional => OptionKind::OptionalString,
+    };
+    Opt::new(
         short,
-        long,
-        value,
-        negatable: false,
-        help: "diff option",
-    }
+        Some(long),
+        kind,
+        false,
+        if matches!(value, ValueKind::Flag) {
+            None
+        } else {
+            Some("value")
+        },
+        "diff option",
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,31 +208,14 @@ struct Parsed {
     paths: Vec<Vec<u8>>,
 }
 
-fn parse(args: &[OsString], default: Format) -> Result<Parsed> {
-    let mut normalized = Vec::new();
-    for arg in args {
-        match arg.to_str() {
-            Some("--staged") => normalized.push(OsString::from("--cached")),
-            Some("--patch-with-stat") => {
-                normalized.push(OsString::from("--patch"));
-                normalized.push(OsString::from("--stat"));
-            }
-            Some("--patch-with-raw") => {
-                normalized.push(OsString::from("--patch"));
-                normalized.push(OsString::from("--raw"));
-            }
-            Some("--find-copies-harder") => {
-                normalized.push(arg.clone());
-                normalized.push(OsString::from("-C"));
-            }
-            _ => normalized.push(arg.clone()),
-        }
-    }
-    let parsed = parse_options(&normalized, OPTIONS, USAGE, false)?;
+fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
     let mut out = Parsed::default();
     out.render.format = default;
     out.render.patch = default == Format::Patch;
-    let separator_index = normalized.iter().position(|arg| arg == "--");
+    let separator_index = parsed
+        .ordered
+        .iter()
+        .position(|token| matches!(token, ParsedToken::Argument(arg) if arg == "--"));
     for token in &parsed.ordered {
         match token {
             super::options::ParsedToken::Option(option) => {
@@ -284,12 +273,22 @@ fn parse(args: &[OsString], default: Format) -> Result<Parsed> {
                         out.render.patch = true;
                         out.render.explicit_format = true;
                     }
+                    "patch-with-stat" => {
+                        out.render.format = Format::Stat;
+                        out.render.patch = false;
+                        out.render.explicit_format = true;
+                    }
+                    "patch-with-raw" => {
+                        out.render.format = Format::Raw;
+                        out.render.patch = false;
+                        out.render.explicit_format = true;
+                    }
                     "quiet" => {
                         out.render.quiet = true;
                         out.render.exit_code = true;
                     }
                     "recursive" => out.recursive = true,
-                    "no-patch" => {
+                    "no-patch" | "no-patch-short" => {
                         out.no_patch = true;
                         out.render.patch = false;
                     }
@@ -379,15 +378,19 @@ fn parse(args: &[OsString], default: Format) -> Result<Parsed> {
         }
     }
     if let Some(separator) = separator_index {
-        let before = parse_options(&normalized[..separator], OPTIONS, USAGE, false)?;
-        out.revisions = before
-            .arguments
+        out.revisions = parsed.ordered[..separator]
             .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
+            .filter_map(|token| match token {
+                ParsedToken::Argument(arg) => Some(arg.to_string_lossy().into_owned()),
+                ParsedToken::Option(_) => None,
+            })
             .collect();
-        out.paths = normalized[separator + 1..]
+        out.paths = parsed.ordered[separator + 1..]
             .iter()
-            .map(|arg| os_bytes(arg).to_vec())
+            .filter_map(|token| match token {
+                ParsedToken::Argument(arg) => Some(os_bytes(arg).to_vec()),
+                ParsedToken::Option(_) => None,
+            })
             .collect();
     } else {
         out.revisions = parsed
@@ -433,17 +436,17 @@ fn usage(message: impl Into<String>) -> Error {
     Error::Usage(format!("error: {}\n{USAGE}", message.into()))
 }
 
-pub fn run(args: &[OsString]) -> Result<()> {
-    execute(args, Format::Patch, Command::Diff)
+pub fn run(parsed: ParsedArgs) -> Result<()> {
+    execute(parsed, Format::Patch, Command::Diff)
 }
-pub fn diff_files(args: &[OsString]) -> Result<()> {
-    execute(args, Format::Raw, Command::Files)
+pub fn diff_files(parsed: ParsedArgs) -> Result<()> {
+    execute(parsed, Format::Raw, Command::Files)
 }
-pub fn diff_index(args: &[OsString]) -> Result<()> {
-    execute(args, Format::Raw, Command::Index)
+pub fn diff_index(parsed: ParsedArgs) -> Result<()> {
+    execute(parsed, Format::Raw, Command::Index)
 }
-pub fn diff_tree(args: &[OsString]) -> Result<()> {
-    execute(args, Format::Raw, Command::Tree)
+pub fn diff_tree(parsed: ParsedArgs) -> Result<()> {
+    execute(parsed, Format::Raw, Command::Tree)
 }
 
 #[derive(Clone, Copy)]
@@ -454,7 +457,10 @@ enum Command {
     Tree,
 }
 
-fn execute(args: &[OsString], default: Format, command: Command) -> Result<()> {
+fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
+    if args.is_set("help") {
+        return Err(Error::UsageHelp(format!("{USAGE}\n")));
+    }
     let mut parsed = parse(args, default)?;
     classify_positionals(&mut parsed, command);
     if parsed.no_index {
@@ -2011,54 +2017,50 @@ pub fn render_commit_diff(
 }
 
 /// Parse the diff output switches embedded in `log`/`show` arguments.
-pub fn log_render_options(args: &[OsString], show: bool) -> Result<Option<RenderOptions>> {
-    let relevant = |arg: &str| {
-        matches!(
-            arg,
-            "-p" | "--patch"
-                | "-s"
-                | "--no-patch"
-                | "--stat"
-                | "--name-status"
-                | "--name-only"
-                | "--raw"
-                | "--numstat"
-                | "--shortstat"
-                | "--summary"
-                | "--full-index"
-                | "-R"
-                | "-M"
-                | "-C"
-                | "-B"
-                | "--no-renames"
-                | "--find-copies-harder"
-                | "--patch-with-stat"
-                | "--patch-with-raw"
-        ) || arg.starts_with("-U")
-            || arg.starts_with("-M")
-            || arg.starts_with("-C")
-            || arg.starts_with("-B")
-            || arg.starts_with("--unified=")
-            || arg.starts_with("--stat=")
-            || arg.starts_with("--find-renames=")
-            || arg.starts_with("--find-copies=")
-            || arg.starts_with("--diff-filter=")
-            || arg.starts_with("--src-prefix=")
-            || arg.starts_with("--dst-prefix=")
-            || arg == "--no-prefix"
-    };
-    let mut selected = Vec::new();
-    for arg in args {
-        if let Some(text) = arg.to_str()
-            && relevant(text)
+pub fn log_render_options(parsed: &ParsedArgs, show: bool) -> Result<Option<RenderOptions>> {
+    let relevant = [
+        "patch",
+        "no-patch",
+        "no-patch-short",
+        "stat",
+        "name-status",
+        "name-only",
+        "raw",
+        "numstat",
+        "shortstat",
+        "summary",
+        "full-index",
+        "reverse-diff",
+        "find-renames",
+        "find-copies",
+        "break-rewrites",
+        "no-renames",
+        "find-copies-harder",
+        "patch-with-stat",
+        "patch-with-raw",
+        "unified",
+        "diff-filter",
+        "src-prefix",
+        "dst-prefix",
+        "no-prefix",
+    ];
+    let mut selected = ParsedArgs::default();
+    for token in &parsed.ordered {
+        if let ParsedToken::Option(option) = token
+            && relevant.contains(&option.name.as_str())
         {
-            selected.push(arg.clone());
+            let mut option = option.clone();
+            if option.name == "reverse-diff" {
+                option.name = "reverse".into();
+            }
+            selected.options.push(option.clone());
+            selected.ordered.push(ParsedToken::Option(option));
         }
     }
-    if selected.is_empty() && !show {
+    if selected.options.is_empty() && !show {
         return Ok(None);
     }
-    let parsed = parse(&selected, Format::Patch)?;
+    let parsed = parse(selected, Format::Patch)?;
     let mut options = parsed.render;
     if !options.explicit_format && options.patch {
         options.format = Format::Patch;

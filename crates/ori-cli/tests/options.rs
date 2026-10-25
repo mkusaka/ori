@@ -2,6 +2,23 @@ mod support;
 
 use support::Twin;
 
+const COMMAND_REGISTRY_SOURCE: &str = include_str!("../src/cmd/mod.rs");
+
+fn registered_commands() -> impl Iterator<Item = &'static str> {
+    COMMAND_REGISTRY_SOURCE.lines().filter_map(|line| {
+        let line = line.trim();
+        line.strip_prefix("name: \"")?.strip_suffix("\",")
+    })
+}
+
+#[test]
+fn every_registered_command_has_git_compatible_help_output() {
+    let twin = Twin::new();
+    for command in registered_commands() {
+        twin.both("", &[command, "-h"]);
+    }
+}
+
 #[test]
 fn init_accepts_bundled_short_options_and_attached_values() {
     let t = Twin::new();
@@ -93,4 +110,54 @@ fn index_tree_options_are_parsed_by_the_registry() {
     t.fixture("", &["init", "-q", "repo"]);
     t.both("repo", &["write-tree", "--missing-ok", "--prefix="]);
     t.both("repo", &["read-tree", "--empty"]);
+}
+
+#[test]
+fn checkout_family_options_are_parsed_in_the_registry() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"]);
+    t.write("repo/file", "before\n");
+    t.fixture("repo", &["add", "file"]);
+    t.fixture("repo", &["commit", "-q", "-m", "initial"]);
+    t.both("repo", &["switch", "-c", "topic"]);
+    t.both("repo", &["checkout", "-q", "main"]);
+    t.write("repo/file", "changed\n");
+    t.both("repo", &["restore", "--worktree", "--", "file"]);
+    t.both("repo", &["reset", "--soft", "HEAD"]);
+}
+
+#[test]
+fn update_index_options_are_parsed_in_the_registry() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"]);
+    t.write("repo/file", "content\n");
+    t.fixture("repo", &["add", "file"]);
+    t.both("repo", &["update-index", "--assume-unchanged", "file"]);
+    t.both("repo", &["update-index", "--no-assume-unchanged", "file"]);
+    t.both("repo", &["update-index", "--show-index-version"]);
+}
+
+#[test]
+fn history_and_diff_options_are_parsed_in_the_registry() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"]);
+    t.write("repo/file", "before\n");
+    t.fixture("repo", &["add", "file"]);
+    t.fixture("repo", &["commit", "-q", "-m", "initial"]);
+    t.write("repo/file", "after\n");
+    t.both("repo", &["diff", "--stat"]);
+    t.both("repo", &["diff", "--name-only"]);
+    t.both("repo", &["log", "--oneline", "-1"]);
+    t.both("repo", &["rev-list", "--count", "HEAD"]);
+}
+
+#[test]
+fn refs_subcommands_use_preparsed_options() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"]);
+    t.write("repo/file", "content\n");
+    t.fixture("repo", &["add", "file"]);
+    t.fixture("repo", &["commit", "-q", "-m", "initial"]);
+    t.both("repo", &["refs", "list", "--format=%(refname)"]);
+    t.both("repo", &["refs", "verify", "--strict"]);
 }

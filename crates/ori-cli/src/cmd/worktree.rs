@@ -216,201 +216,93 @@ pub fn add(parsed: super::options::ParsedArgs) -> Result<()> {
     Ok(())
 }
 
-pub fn update_index(args: &[OsString]) -> Result<()> {
-    if command_help(args, UPDATE_USAGE) {
-        return Ok(());
+pub fn update_index(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{UPDATE_USAGE}\n")));
     }
-    let mut add = false;
-    let mut remove = false;
-    let mut force_remove = false;
-    let mut refresh = false;
-    let mut really_refresh = false;
-    let mut ignore_missing = false;
-    let mut index_info = false;
-    let mut stdin = false;
-    let mut nul = false;
-    let mut info_only = false;
-    let mut assume: Option<bool> = None;
-    let mut skip: Option<bool> = None;
-    let mut chmod: Option<bool> = None;
-    let mut version: Option<u32> = None;
-    let mut show_version = false;
-    let mut verbose = false;
+    let add = parsed.is_set("add");
+    let force_remove = parsed.is_set("force-remove");
+    let remove = force_remove || parsed.is_set("remove");
+    let refresh = parsed.is_set("refresh") || parsed.is_set("really-refresh");
+    let really_refresh = parsed.is_set("really-refresh");
+    let ignore_missing = parsed.is_set("ignore-missing");
+    let index_info = parsed.is_set("index-info");
+    let _stdin = parsed.is_set("stdin");
+    let nul = parsed.is_set("z");
+    let info_only = parsed.is_set("info-only");
+    let assume = parsed.boolean("assume-unchanged");
+    let skip = parsed.boolean("skip-worktree");
+    let verbose = parsed.is_set("verbose");
+    let show_version = parsed.is_set("show-index-version");
+    let version = parsed
+        .value("index-version")
+        .map(|value| parse_version(&value.to_string_lossy()))
+        .transpose()?;
+    let chmod_values = parsed.values("chmod");
+    let chmod = chmod_values
+        .last()
+        .map(|value| parse_chmod(&value.to_string_lossy()))
+        .transpose()?;
     let mut cacheinfo = Vec::new();
-    let (_paths, _) = split_options(args, |arg| match arg {
-        "--add" => {
-            add = true;
-            Ok(true)
-        }
-        "--remove" => {
-            remove = true;
-            Ok(true)
-        }
-        "--force-remove" => {
-            remove = true;
-            force_remove = true;
-            Ok(true)
-        }
-        "--refresh" => {
-            refresh = true;
-            Ok(true)
-        }
-        "--really-refresh" => {
-            refresh = true;
-            really_refresh = true;
-            Ok(true)
-        }
-        "--ignore-missing" => {
-            ignore_missing = true;
-            Ok(true)
-        }
-        "--index-info" => {
-            index_info = true;
-            Ok(true)
-        }
-        "--stdin" => {
-            stdin = true;
-            Ok(true)
-        }
-        "-z" => {
-            nul = true;
-            Ok(true)
-        }
-        "--info-only" => {
-            info_only = true;
-            Ok(true)
-        }
-        "--assume-unchanged" => {
-            assume = Some(true);
-            Ok(true)
-        }
-        "--no-assume-unchanged" => {
-            assume = Some(false);
-            Ok(true)
-        }
-        "--skip-worktree" => {
-            skip = Some(true);
-            Ok(true)
-        }
-        "--no-skip-worktree" => {
-            skip = Some(false);
-            Ok(true)
-        }
-        "--split-index" | "--no-split-index" => Ok(true),
-        "--verbose" | "-v" => {
-            verbose = true;
-            Ok(true)
-        }
-        "-q" | "--quiet" => Ok(true),
-        "--show-index-version" => {
-            show_version = true;
-            Ok(true)
-        }
-        "--unmerged"
-        | "--ignore-submodules"
-        | "--ignore-skip-worktree-entries"
-        | "--no-ignore-skip-worktree-entries"
-        | "--fsmonitor-valid"
-        | "--no-fsmonitor-valid"
-        | "--again"
-        | "-g"
-        | "--unresolve" => Ok(true),
-        "--cacheinfo" => Ok(true),
-        "-h" | "--help" => Err(Error::UsageHelp(format!("{UPDATE_USAGE}\n"))),
-        _ if arg.starts_with("--index-version=") => {
-            version = Some(parse_version(&arg[16..])?);
-            Ok(true)
-        }
-        _ if arg == "--index-version" => Ok(false),
-        _ if arg.starts_with("--cacheinfo=") => {
-            cacheinfo.push(arg[12..].to_owned());
-            Ok(true)
-        }
-        _ if arg.starts_with("--chmod=") => {
-            chmod = Some(parse_chmod(&arg[8..])?);
-            Ok(true)
-        }
-        "-" => Ok(false),
-        _ if arg.starts_with('-') => Err(usage(&format!("unknown option `{arg}'"), UPDATE_USAGE)),
-        _ => Ok(false),
-    })?;
-    // The option parser above preserves all paths but does not consume separate values.
     let mut positional = Vec::new();
-    let mut end_options = false;
-    let mut i = 0;
-    while i < args.len() {
-        let text = args[i].to_string_lossy();
-        if !end_options && text == "--" {
-            end_options = true;
-            i += 1;
-            continue;
-        }
-        if !end_options && text == "--index-version" {
-            i += 2;
-            continue;
-        }
-        if !end_options && text == "--cacheinfo" {
-            let value = args
-                .get(i + 1)
-                .ok_or_else(|| usage("--cacheinfo requires arguments", UPDATE_USAGE))?;
-            if value.to_string_lossy().contains(',') {
-                i += 2;
-            } else {
-                i += 4;
-            }
-            continue;
-        }
-        if !end_options && text.starts_with("--chmod=") {
-            i += 1;
-            continue;
-        }
-        if !end_options && text.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        positional.push(args[i].clone());
-        i += 1;
-    }
-    let mut i = 0;
-    while i < args.len() {
-        let text = args[i].to_string_lossy();
-        if text == "--index-version" {
-            i += 1;
-            version = Some(parse_version(
-                args.get(i)
-                    .ok_or_else(|| usage("--index-version requires a value", UPDATE_USAGE))?
+    let mut pending_cacheinfo = 0usize;
+    for token in &parsed.ordered {
+        match token {
+            super::options::ParsedToken::Option(option) if option.name == "cacheinfo" => {
+                let value = option
+                    .value
+                    .as_deref()
+                    .ok_or_else(|| usage("--cacheinfo requires arguments", UPDATE_USAGE))?
                     .to_string_lossy()
-                    .as_ref(),
-            )?);
-        } else if text == "--cacheinfo" {
-            let first = args
-                .get(i + 1)
-                .ok_or_else(|| usage("--cacheinfo requires arguments", UPDATE_USAGE))?
-                .to_string_lossy()
-                .into_owned();
-            if first.contains(',') {
-                cacheinfo.push(first);
-                i += 1;
-            } else {
-                let object = args
-                    .get(i + 2)
-                    .ok_or_else(|| {
-                        usage("--cacheinfo requires mode, object, and path", UPDATE_USAGE)
-                    })?
-                    .to_string_lossy();
-                let path = args
-                    .get(i + 3)
-                    .ok_or_else(|| {
-                        usage("--cacheinfo requires mode, object, and path", UPDATE_USAGE)
-                    })?
-                    .to_string_lossy();
-                cacheinfo.push(format!("{first},{object},{path}"));
-                i += 3;
+                    .into_owned();
+                if value.contains(',') {
+                    cacheinfo.push(value);
+                } else {
+                    cacheinfo.push(value);
+                    pending_cacheinfo = 2;
+                }
             }
+            super::options::ParsedToken::Argument(arg) if arg == "--" => {}
+            super::options::ParsedToken::Argument(arg) if pending_cacheinfo > 0 => {
+                if let Some(last) = cacheinfo.last_mut() {
+                    last.push(',');
+                    last.push_str(&arg.to_string_lossy());
+                }
+                pending_cacheinfo -= 1;
+            }
+            super::options::ParsedToken::Argument(arg) => positional.push(arg.clone()),
+            _ => {}
         }
-        i += 1;
     }
-    let chmod_by_path = update_chmod_by_path(args);
+    if pending_cacheinfo > 0 {
+        return Err(usage(
+            "--cacheinfo requires mode, object, and path",
+            UPDATE_USAGE,
+        ));
+    }
+    let mut chmod_by_path = Vec::new();
+    let mut current_chmod = None;
+    for token in &parsed.ordered {
+        match token {
+            super::options::ParsedToken::Option(option) if option.name == "chmod" => {
+                current_chmod = option
+                    .value
+                    .as_deref()
+                    .map(|value| parse_chmod(&value.to_string_lossy()))
+                    .transpose()?;
+            }
+            super::options::ParsedToken::Option(option) if option.name == "cacheinfo" => {
+                current_chmod = None;
+            }
+            super::options::ParsedToken::Argument(arg) if arg == "--" => current_chmod = None,
+            super::options::ParsedToken::Argument(arg) => {
+                if let Some(value) = current_chmod {
+                    chmod_by_path.push((normalize_arg(arg), value));
+                }
+            }
+            _ => {}
+        }
+    }
     let repo = Repository::discover()?;
     let root = repo.worktree.clone().unwrap_or(env::current_dir()?);
     let mut index = repo.read_index()?;
@@ -1626,29 +1518,6 @@ pub fn mv(parsed: super::options::ParsedArgs) -> Result<()> {
     Ok(())
 }
 
-fn split_options(
-    args: &[OsString],
-    mut option: impl FnMut(&str) -> Result<bool>,
-) -> Result<(Vec<OsString>, bool)> {
-    let mut paths = Vec::new();
-    let mut i = 0;
-    let mut end = false;
-    while i < args.len() {
-        let text = args[i].to_string_lossy();
-        if !end && text == "--" {
-            end = true;
-        } else if !end && text.starts_with('-') && text != "-" {
-            if !option(&text)? {
-                paths.push(args[i].clone());
-            }
-        } else {
-            paths.push(args[i].clone());
-        }
-        i += 1;
-    }
-    Ok((paths, end))
-}
-
 struct Selection {
     pathspec: Option<Pathspec>,
 }
@@ -1947,51 +1816,6 @@ fn parse_index_info(repo: &Repository, index: &mut Index, data: &[u8], nul: bool
     }
     Ok(())
 }
-fn update_chmod_by_path(args: &[OsString]) -> Vec<(Vec<u8>, bool)> {
-    let mut result = Vec::new();
-    let mut current = None;
-    let mut end_options = false;
-    let mut i = 0;
-    while i < args.len() {
-        let text = args[i].to_string_lossy();
-        if !end_options && text == "--" {
-            end_options = true;
-            i += 1;
-            continue;
-        }
-        if !end_options && let Some(value) = text.strip_prefix("--chmod=") {
-            current = match value {
-                "+x" => Some(true),
-                "-x" => Some(false),
-                _ => None,
-            };
-            i += 1;
-            continue;
-        }
-        if !end_options && text == "--index-version" {
-            i += 2;
-            continue;
-        }
-        if !end_options && text == "--cacheinfo" {
-            let count = args
-                .get(i + 1)
-                .is_some_and(|value| value.to_string_lossy().contains(','))
-                as usize;
-            i += 2 + if count == 1 { 0 } else { 2 };
-            continue;
-        }
-        if !end_options && text.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        if let Some(value) = current {
-            result.push((normalize_arg(args[i].as_os_str()), value));
-        }
-        i += 1;
-    }
-    result
-}
-
 fn parse_chmod(value: &str) -> Result<bool> {
     match value {
         "+x" => Ok(true),
@@ -2007,18 +1831,6 @@ fn parse_version(value: &str) -> Result<u32> {
         Ok(v)
     } else {
         Err(usage("index version must be 2, 3, or 4", UPDATE_USAGE))
-    }
-}
-fn command_help(args: &[OsString], usage: &str) -> bool {
-    if args
-        .iter()
-        .take_while(|arg| arg.as_os_str() != OsStr::new("--"))
-        .any(|arg| arg == "-h" || arg == "--help")
-    {
-        println!("{usage}");
-        true
-    } else {
-        false
     }
 }
 fn usage(message: &str, usage: &str) -> Error {

@@ -6,6 +6,7 @@ pub mod check_ref_format;
 pub mod checkout;
 pub mod checkout_index;
 pub mod clean;
+mod command_help;
 pub mod commit;
 pub mod config;
 pub mod diff;
@@ -118,7 +119,15 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "checkout",
-        handler: Handler::Raw(checkout::checkout),
+        handler: Handler::Parsed {
+            options: checkout::CHECKOUT_OPTIONS,
+            usage: checkout::CHECKOUT_USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: checkout::checkout,
+        },
     },
     CommandEntry {
         name: "checkout-index",
@@ -156,6 +165,8 @@ const COMMANDS: &[CommandEntry] = &[
             run: tree_commands::commit_tree,
         },
     },
+    // Config's action-dependent grammar (get/set/unset/list plus `-f` and
+    // command-specific option ordering) is retained as a documented exception.
     CommandEntry {
         name: "config",
         handler: Handler::Raw(config::run),
@@ -171,19 +182,55 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "diff",
-        handler: Handler::Raw(diff::run),
+        handler: Handler::Parsed {
+            options: diff::OPTIONS,
+            usage: diff::USAGE,
+            flags: ParseFlags {
+                keep_unknown: true,
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: diff::run,
+        },
     },
     CommandEntry {
         name: "diff-files",
-        handler: Handler::Raw(diff::diff_files),
+        handler: Handler::Parsed {
+            options: diff::OPTIONS,
+            usage: diff::USAGE,
+            flags: ParseFlags {
+                keep_unknown: true,
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: diff::diff_files,
+        },
     },
     CommandEntry {
         name: "diff-index",
-        handler: Handler::Raw(diff::diff_index),
+        handler: Handler::Parsed {
+            options: diff::OPTIONS,
+            usage: diff::USAGE,
+            flags: ParseFlags {
+                keep_unknown: true,
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: diff::diff_index,
+        },
     },
     CommandEntry {
         name: "diff-tree",
-        handler: Handler::Raw(diff::diff_tree),
+        handler: Handler::Parsed {
+            options: diff::OPTIONS,
+            usage: diff::USAGE,
+            flags: ParseFlags {
+                keep_unknown: true,
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: diff::diff_tree,
+        },
     },
     CommandEntry {
         name: "for-each-ref",
@@ -214,7 +261,18 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "log",
-        handler: Handler::Raw(|args| history_commands::log(args, false)),
+        handler: Handler::Parsed {
+            options: history_commands::LOG_OPTIONS,
+            usage: history_commands::LOG_USAGE,
+            flags: ParseFlags {
+                keep_unknown: true,
+                keep_dashdash: true,
+                keep_end_of_options: true,
+                allow_number: true,
+                ..ParseFlags::empty()
+            },
+            run: |parsed| history_commands::log(parsed, false),
+        },
     },
     CommandEntry {
         name: "ls-files",
@@ -308,20 +366,54 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "refs",
-        handler: Handler::Raw(refs::run),
+        handler: Handler::Parsed {
+            options: refs::OPTIONS,
+            usage: refs::USAGE,
+            flags: ParseFlags::empty(),
+            run: refs::run,
+        },
     },
     CommandEntry {
         name: "reset",
-        handler: Handler::Raw(checkout::reset),
+        handler: Handler::Parsed {
+            options: checkout::RESET_OPTIONS,
+            usage: checkout::RESET_USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: checkout::reset,
+        },
     },
     CommandEntry {
         name: "restore",
-        handler: Handler::Raw(checkout::restore),
+        handler: Handler::Parsed {
+            options: checkout::RESTORE_OPTIONS,
+            usage: checkout::RESTORE_USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: checkout::restore,
+        },
     },
     CommandEntry {
         name: "rev-list",
-        handler: Handler::Raw(history_commands::rev_list),
+        handler: Handler::Parsed {
+            options: history_commands::REV_LIST_OPTIONS,
+            usage: history_commands::REV_LIST_USAGE,
+            flags: ParseFlags {
+                keep_unknown: true,
+                keep_dashdash: true,
+                keep_end_of_options: true,
+                allow_number: true,
+                ..ParseFlags::empty()
+            },
+            run: history_commands::rev_list,
+        },
     },
+    // rev-parse has its own historical output grammar and parseopt mode; the
+    // general command option model cannot represent its ordered selectors.
     CommandEntry {
         name: "rev-parse",
         handler: Handler::Raw(rev_parse::run),
@@ -337,7 +429,18 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "show",
-        handler: Handler::Raw(|args| history_commands::log(args, true)),
+        handler: Handler::Parsed {
+            options: history_commands::LOG_OPTIONS,
+            usage: history_commands::LOG_USAGE,
+            flags: ParseFlags {
+                keep_unknown: true,
+                keep_dashdash: true,
+                keep_end_of_options: true,
+                allow_number: true,
+                ..ParseFlags::empty()
+            },
+            run: |parsed| history_commands::log(parsed, true),
+        },
     },
     CommandEntry {
         name: "show-ref",
@@ -359,7 +462,15 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "switch",
-        handler: Handler::Raw(checkout::switch),
+        handler: Handler::Parsed {
+            options: checkout::SWITCH_OPTIONS,
+            usage: checkout::SWITCH_USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: checkout::switch,
+        },
     },
     CommandEntry {
         name: "symbolic-ref",
@@ -381,7 +492,15 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "update-index",
-        handler: Handler::Raw(update_index::run),
+        handler: Handler::Parsed {
+            options: update_index::OPTIONS,
+            usage: update_index::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: update_index::run,
+        },
     },
     CommandEntry {
         name: "update-ref",
@@ -412,7 +531,17 @@ pub fn is_builtin(command: &str) -> bool {
 pub fn dispatch(command: &str, args: &[OsString]) -> Result<()> {
     match COMMANDS.binary_search_by_key(&command, |entry| entry.name) {
         Ok(index) => match COMMANDS[index].handler {
-            Handler::Raw(handler) => handler(args),
+            Handler::Raw(handler) => {
+                if args
+                    .iter()
+                    .take_while(|arg| arg.as_os_str() != std::ffi::OsStr::new("--"))
+                    .any(|arg| arg == "-h" || arg == "--help")
+                {
+                    return Err(command_help::error(command)
+                        .unwrap_or_else(|| Error::UsageHelp(format!("usage: git {command}\n"))));
+                }
+                handler(args)
+            }
             Handler::Parsed {
                 options,
                 usage,
@@ -420,6 +549,10 @@ pub fn dispatch(command: &str, args: &[OsString]) -> Result<()> {
                 run,
             } => {
                 let parsed = parse_declarative(args, options, usage, flags)?;
+                if parsed.is_set("help") {
+                    return Err(command_help::error(command)
+                        .unwrap_or_else(|| Error::UsageHelp(format!("{usage}\n"))));
+                }
                 run(parsed)
             }
         },
@@ -442,6 +575,15 @@ mod tests {
     }
 
     #[test]
+    fn only_documented_grammar_exceptions_keep_raw_handlers() {
+        for entry in super::COMMANDS {
+            if matches!(entry.handler, super::Handler::Raw(_)) {
+                assert!(matches!(entry.name, "config" | "rev-parse"));
+            }
+        }
+    }
+
+    #[test]
     fn migrated_commands_use_the_declarative_registry() {
         for name in [
             "add",
@@ -451,10 +593,18 @@ mod tests {
             "check-ignore",
             "check-ref-format",
             "checkout-index",
+            "checkout",
             "clean",
+            "reset",
+            "restore",
+            "switch",
             "commit",
             "commit-tree",
             "describe",
+            "diff",
+            "diff-files",
+            "diff-index",
+            "diff-tree",
             "for-each-ref",
             "hash-object",
             "init",
@@ -468,11 +618,16 @@ mod tests {
             "pack-refs",
             "read-tree",
             "reflog",
+            "refs",
+            "rev-list",
+            "log",
+            "show",
             "rm",
             "show-ref",
             "status",
             "symbolic-ref",
             "tag",
+            "update-index",
             "update-ref",
             "write-tree",
         ] {

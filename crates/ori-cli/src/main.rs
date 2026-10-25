@@ -24,6 +24,10 @@ fn main() {
             print!("{text}");
             process::exit(129);
         }
+        Err(Error::Output(code, text)) => {
+            print!("{text}");
+            process::exit(code);
+        }
         Err(error) => {
             let message = error.to_string();
             if !message.is_empty() {
