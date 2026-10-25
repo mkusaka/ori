@@ -5,6 +5,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use ori_core::config::{Config, is_true, write_lockfile};
+use ori_core::fsync::{self, Component as FsyncComponent, Policy as FsyncPolicy};
 use ori_core::index::{EntryFlags, Index, IndexEntry, IndexExtension};
 use ori_core::repo::Repository;
 use ori_core::wildmatch::{WM_PATHNAME, wildmatch};
@@ -514,7 +515,7 @@ fn write_rules(_repo: &Repository, path: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|error| Error::fatal(format!("Unable to create '{}': {error}", lock.display())))?;
     let result = (|| -> Result<()> {
         file.write_all(bytes)?;
-        file.sync_all()?;
+        fsync::sync(&file, FsyncComponent::Other, &FsyncPolicy::disabled())?;
         fs::rename(&lock, path)?;
         Ok(())
     })();

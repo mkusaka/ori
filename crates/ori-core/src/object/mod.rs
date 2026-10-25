@@ -11,6 +11,7 @@ use flate2::write::ZlibEncoder;
 
 use crate::ObjectId;
 use crate::Result;
+use crate::fsync::{self, Component as FsyncComponent, Policy as FsyncPolicy};
 use crate::hash::{HashKind, hex_encode};
 
 /// Provisional protective limit for the initial implementation, not a Git format limit.
@@ -194,6 +195,16 @@ pub fn read_loose(path: &Path, expected_oid: &ObjectId, hash: HashKind) -> Resul
 }
 
 pub fn write_loose(objects_dir: &Path, object: &GitObject, hash: HashKind) -> Result<ObjectId> {
+    let policy = FsyncPolicy::load_validated(None)?;
+    write_loose_with_policy(objects_dir, object, hash, &policy)
+}
+
+pub(crate) fn write_loose_with_policy(
+    objects_dir: &Path,
+    object: &GitObject,
+    hash: HashKind,
+    policy: &FsyncPolicy,
+) -> Result<ObjectId> {
     if object.data.len() > MAX_OBJECT_SIZE {
         return Err("object is larger than this implementation's safety limit".into());
     }
@@ -226,7 +237,7 @@ pub fn write_loose(objects_dir: &Path, object: &GitObject, hash: HashKind) -> Re
             file.set_permissions(fs::Permissions::from_mode(0o444))
                 .map_err(|e| e.to_string())?;
         }
-        file.sync_all().map_err(|e| e.to_string())?;
+        fsync::sync(&file, FsyncComponent::LooseObject, policy)?;
         // Link, rather than rename, never replaces a concurrently-written object.
         match fs::hard_link(&tmp, &target) {
             Ok(()) => Ok(()),

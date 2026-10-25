@@ -2,12 +2,14 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use crate::Error;
 use crate::ObjectId;
 use crate::Result;
 use crate::config::{Config, write_lockfile};
 use crate::hash::HashKind;
-use crate::object::{GitObject, read_loose, write_loose};
+use crate::object::{GitObject, read_loose};
 use crate::pack;
 
 pub struct Repository {
@@ -15,6 +17,7 @@ pub struct Repository {
     pub common_dir: PathBuf,
     pub worktree: Option<PathBuf>,
     pub hash: HashKind,
+    fsync_policy: OnceLock<std::result::Result<crate::fsync::Policy, String>>,
 }
 
 impl Repository {
@@ -165,6 +168,7 @@ impl Repository {
             common_dir,
             worktree,
             hash,
+            fsync_policy: OnceLock::new(),
         })
     }
 
@@ -336,8 +340,22 @@ impl Repository {
         Ok(dirs)
     }
 
+    pub(crate) fn fsync_policy(&self) -> Result<&crate::fsync::Policy> {
+        self.fsync_policy
+            .get_or_init(|| {
+                crate::fsync::Policy::load_validated(Some(self)).map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map_err(|error| Error::fatal(error.clone()))
+    }
+
     pub fn write_object(&self, object: &GitObject) -> Result<ObjectId> {
-        write_loose(&self.objects_dir(), object, self.hash)
+        crate::object::write_loose_with_policy(
+            &self.objects_dir(),
+            object,
+            self.hash,
+            self.fsync_policy()?,
+        )
     }
 }
 

@@ -12,11 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use crate::config::{Config, is_true};
+use crate::fsync::{Component as FsyncComponent, Policy as FsyncPolicy};
 use crate::hash::HashKind;
 use crate::object::typed::{Commit, Tag, Tree};
 use crate::object::{GitObject, ObjectKind};
 use crate::packfile::{BaseObject, PackInputObject, PackParser, PackWriteOptions, PackWriter};
-use crate::refs::{ExpectedValue, RefChange, RefValue, write_ref_lockfile};
+use crate::refs::{ExpectedValue, RefChange, RefValue, write_ref_lockfile_with_policy};
 use crate::repo::Repository;
 use crate::{ObjectId, Result};
 
@@ -1581,6 +1582,7 @@ pub fn serve_receive_pack(
     let has_update = commands.iter().any(|c| !c.new.is_null());
     let mut unpack_error = None;
     if has_update {
+        let fsync_policy = FsyncPolicy::load_validated(Some(repo))?;
         let parsed = PackParser::new(repo.hash).parse(Cursor::new(raw_pack), |oid| {
             match repo.read_object(oid) {
                 Ok(object) => Ok(Some(BaseObject {
@@ -1593,13 +1595,14 @@ pub fn serve_receive_pack(
         match parsed {
             Ok(pack) => {
                 for object in pack.objects {
-                    crate::object::write_loose(
+                    crate::object::write_loose_with_policy(
                         &repo.objects_dir(),
                         &GitObject {
                             kind: object.kind,
                             data: object.data,
                         },
                         repo.hash,
+                        &fsync_policy,
                     )?;
                 }
                 for command in commands.iter().filter(|command| !command.new.is_null()) {
@@ -2060,6 +2063,7 @@ impl Bundle {
     pub fn unbundle(&self, repo: &Repository) -> Result<Vec<(String, ObjectId)>> {
         self.verify(repo)?;
         if !self.pack.is_empty() {
+            let fsync_policy = FsyncPolicy::load_validated(Some(repo))?;
             let parsed =
                 PackParser::new(repo.hash).parse(Cursor::new(&self.pack), |oid| {
                     match repo.read_object(oid) {
@@ -2071,13 +2075,14 @@ impl Bundle {
                     }
                 })?;
             for object in parsed.objects {
-                crate::object::write_loose(
+                crate::object::write_loose_with_policy(
                     &repo.objects_dir(),
                     &GitObject {
                         kind: object.kind,
                         data: object.data,
                     },
                     repo.hash,
+                    &fsync_policy,
                 )?;
             }
         }
@@ -2358,6 +2363,7 @@ pub fn fetch_from_child_with_options(
     child: &mut Child,
     options: &FetchPackOptions,
 ) -> Result<FetchPackResult> {
+    let fsync_policy = FsyncPolicy::load_validated(Some(repo))?;
     let mut stdout = child
         .stdout
         .take()
@@ -2508,13 +2514,14 @@ pub fn fetch_from_child_with_options(
             }
         })?;
         for object in parsed.objects {
-            crate::object::write_loose(
+            crate::object::write_loose_with_policy(
                 &repo.objects_dir(),
                 &GitObject {
                     kind: object.kind,
                     data: object.data,
                 },
                 repo.hash,
+                &fsync_policy,
             )?;
         }
     }
@@ -2523,7 +2530,12 @@ pub fn fetch_from_child_with_options(
             .iter()
             .map(|oid| format!("{oid}\n"))
             .collect::<String>();
-        write_ref_lockfile(&repo.git_dir.join("shallow"), contents.as_bytes())?;
+        write_ref_lockfile_with_policy(
+            &repo.git_dir.join("shallow"),
+            contents.as_bytes(),
+            FsyncComponent::Other,
+            &fsync_policy,
+        )?;
     }
     let shallow = shallow.into_iter().collect();
     drop(stdout);
@@ -2541,6 +2553,7 @@ pub fn fetch_from_v2_child(
     child: &mut Child,
     options: &FetchPackOptions,
 ) -> Result<FetchPackResult> {
+    let fsync_policy = FsyncPolicy::load_validated(Some(repo))?;
     let mut stdout = child
         .stdout
         .take()
@@ -2723,13 +2736,14 @@ pub fn fetch_from_v2_child(
                 Err(_) => Ok(None),
             })?;
             for object in parsed.objects {
-                crate::object::write_loose(
+                crate::object::write_loose_with_policy(
                     &repo.objects_dir(),
                     &GitObject {
                         kind: object.kind,
                         data: object.data,
                     },
                     repo.hash,
+                    &fsync_policy,
                 )?;
             }
         }
@@ -2747,7 +2761,12 @@ pub fn fetch_from_v2_child(
             .iter()
             .map(|oid| format!("{oid}\n"))
             .collect::<String>();
-        write_ref_lockfile(&shallow_path, contents.as_bytes())?;
+        write_ref_lockfile_with_policy(
+            &shallow_path,
+            contents.as_bytes(),
+            FsyncComponent::Other,
+            &fsync_policy,
+        )?;
     }
     let status = child.wait()?;
     if !status.success() {
