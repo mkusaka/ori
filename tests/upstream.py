@@ -126,6 +126,15 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--floor", type=Path, default=ROOT / "compat/upstream-floor.tsv")
     ap.add_argument("--update-baseline", action="store_true")
+    ap.add_argument(
+        "--accept-loss",
+        action="append",
+        default=[],
+        metavar="SCRIPT:TESTS",
+        help="drop a baseline pass that was false (e.g. a test_must_fail passing only "
+        "because ori lacked the command); needs --reason, recorded in compat/upstream-losses.tsv",
+    )
+    ap.add_argument("--reason", default="")
     ap.add_argument("--verbose", action="store_true", help="run with -v and print each script's output")
     ap.add_argument("patterns", nargs="*", default=["t[0-9]*.sh"])
     args = ap.parse_args()
@@ -156,6 +165,14 @@ def main() -> int:
     for name in tainted:
         results[name + ".sh"] = (set(), results.get(name + ".sh", (set(), 0))[1])
     baseline = read_baseline(args.baseline)
+    accepted: dict[str, set[int]] = {}
+    for item in args.accept_loss:
+        script, _, tests = item.partition(":")
+        accepted.setdefault(script, set()).update(parse_ranges(tests))
+    if accepted and not args.reason:
+        sys.exit("--accept-loss requires --reason")
+    for script, tests in accepted.items():
+        baseline[script] = baseline.get(script, set()) - tests
     regressions = {
         name: want - results[name][0]
         for name, want in baseline.items()
@@ -178,6 +195,14 @@ def main() -> int:
         merged = {n: (b, len(b)) for n, b in baseline.items()}
         merged.update(results)
         write_baseline(args.baseline, merged)
+        if accepted:
+            losses = ROOT / "compat/upstream-losses.tsv"
+            new = not losses.exists()
+            with losses.open("a") as f:
+                if new:
+                    f.write("script\ttests\treason\n")
+                for script, tests in sorted(accepted.items()):
+                    f.write(f"{script}\t{format_ranges(tests)}\t{args.reason}\n")
     return 1 if regressions else 0
 
 
