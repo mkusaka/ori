@@ -6,10 +6,70 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[test]
+fn update_ref_stdin_2000_refs_is_fast_and_matches_git() {
+    let repo = TestRepo::new();
+    let git = support::reference_git();
+    run_git(
+        &git,
+        &repo.path,
+        &["config", "core.logAllRefUpdates", "false"],
+    );
+    let input = (0..2000)
+        .map(|index| format!("create refs/heads/b/{index} {}\n", repo.oid))
+        .collect::<String>();
+    let home = repo.path.join("home");
+    fs::create_dir_all(&home).expect("create isolated home");
+
+    let started = Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ori"))
+        .args(["update-ref", "--stdin"])
+        .current_dir(&repo.path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TEST_FSYNC", "0")
+        .env("HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn large update-ref transaction");
+    child
+        .stdin
+        .take()
+        .expect("child stdin is open")
+        .write_all(input.as_bytes())
+        .expect("send 2000 ref updates");
+    let output = child
+        .wait_with_output()
+        .expect("wait for large transaction");
+    let elapsed = started.elapsed();
+    assert!(
+        output.status.success(),
+        "large update-ref failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "creating 2000 refs took {elapsed:?}, expected under 10 seconds in a debug build"
+    );
+
+    let twin = support::Twin::new();
+    twin.fixture("", &["init", "-q", "-b", "main", "repo"]);
+    twin.fixture("repo", &["commit", "--allow-empty", "-q", "-m", "base"]);
+    let oid = twin.both("repo", &["rev-parse", "HEAD"]);
+    twin.fixture("repo", &["config", "core.logAllRefUpdates", "false"]);
+    let twin_input = (0..2000)
+        .map(|index| format!("create refs/heads/b/{index} {}\n", oid.stdout.trim()))
+        .collect::<String>();
+    twin.both_stdin("repo", &["update-ref", "--stdin"], twin_input.as_bytes());
+    twin.assert_same_state("repo");
+}
 
 #[test]
 fn prepared_transaction_flushes_replies_and_blocks_a_second_writer() {

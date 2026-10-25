@@ -7,6 +7,7 @@ pub mod config;
 pub mod date;
 pub mod diff;
 pub mod error;
+pub mod fsync;
 pub mod hash;
 pub mod ident;
 pub mod ignore;

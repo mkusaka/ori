@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::fsync::{self, Component as FsyncComponent, Policy as FsyncPolicy};
 use crate::repo::Repository;
 use crate::{Error, Result};
 
@@ -862,7 +863,7 @@ pub fn write_lockfile(path: &Path, contents: &[u8]) -> Result<()> {
     };
     let result = (|| -> Result<()> {
         file.write_all(contents)?;
-        file.sync_all()?;
+        fsync::sync(&file, FsyncComponent::Other, &FsyncPolicy::disabled())?;
         fs::rename(&lock, path)?;
         Ok(())
     })();
