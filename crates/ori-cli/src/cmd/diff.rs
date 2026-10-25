@@ -535,11 +535,11 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
         return Err(Error::UsageHelp(format!("{USAGE}\n")));
     }
     let mut parsed = parse(args, default)?;
-    classify_positionals(&mut parsed, command);
     if parsed.no_index {
         return no_index(&parsed);
     }
     let repo = Repository::discover()?;
+    classify_positionals(&mut parsed, command, &repo);
     apply_diff_config(&repo, &mut parsed.render)?;
     if matches!(command, Command::Diff) && parsed.render.submodule_format.is_none() {
         parsed.render.submodule_format = ori_core::config::Config::read_all(Some(&repo))?
@@ -665,7 +665,7 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
     Ok(())
 }
 
-fn classify_positionals(parsed: &mut Parsed, command: Command) {
+fn classify_positionals(parsed: &mut Parsed, command: Command, repo: &Repository) {
     if parsed.no_index {
         return;
     }
@@ -694,6 +694,11 @@ fn classify_positionals(parsed: &mut Parsed, command: Command) {
                 parsed
                     .paths
                     .extend(parsed.revisions.drain(1..).map(String::into_bytes));
+            } else if parsed.revisions.len() == 1
+                && !is_treeish(repo, &parsed.revisions[0])
+                && pathspec_matches_index(repo, parsed.revisions[0].as_bytes())
+            {
+                parsed.paths.push(parsed.revisions.remove(0).into_bytes());
             }
         }
         Command::Diff => {}
@@ -1023,6 +1028,25 @@ fn maybe_tree_snapshot(repo: &Repository, name: &str) -> Result<BTreeMap<Vec<u8>
 }
 fn is_treeish(repo: &Repository, name: &str) -> bool {
     tree_diff::tree_snapshot(repo, name).is_ok()
+}
+
+fn pathspec_matches_index(repo: &Repository, path: &[u8]) -> bool {
+    let Ok(index) = repo.read_index() else {
+        return false;
+    };
+    let (prefix, root) = repo_prefix(repo);
+    let Ok(spec) = Pathspec::parse(
+        &[path.to_vec()],
+        &prefix,
+        &root,
+        GlobalPathspecFlags::from_environment(),
+    ) else {
+        return false;
+    };
+    index
+        .entries
+        .iter()
+        .any(|entry| spec.match_path(&entry.path, None).is_some())
 }
 
 fn apply_pathspec(

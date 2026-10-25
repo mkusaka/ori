@@ -66,6 +66,10 @@ pub fn add(parsed: super::options::ParsedArgs) -> Result<()> {
         return Err(Error::Exit(0, "Nothing specified, nothing added.\nhint: Maybe you wanted to say 'git add .'?\nhint: Disable this message with \"git config set advice.addEmptyPathspec false\"\n".into()));
     }
     let selected = select_pathspec(&repo, &paths, true)?;
+    let cwd_prefix = std::env::current_dir()?
+        .strip_prefix(&root)
+        .unwrap_or(Path::new(""))
+        .to_path_buf();
     let mut candidates = BTreeSet::new();
     if all || update || paths.is_empty() {
         for entry in &index.entries {
@@ -108,6 +112,25 @@ pub fn add(parsed: super::options::ParsedArgs) -> Result<()> {
     }));
     gitlink_roots.sort();
     gitlink_roots.dedup();
+    for arg in &paths {
+        let mut requested = normalize_arg(arg.as_os_str());
+        if !cwd_prefix.as_os_str().is_empty() {
+            let mut full = path_bytes(&cwd_prefix);
+            full.push(b'/');
+            full.extend_from_slice(&requested);
+            requested = full;
+        }
+        if let Some(root) = gitlink_roots
+            .iter()
+            .find(|root| requested.starts_with(&[root.as_slice(), b"/"].concat()))
+        {
+            return Err(Error::fatal(format!(
+                "Pathspec '{}' is in submodule '{}'",
+                display_path(&requested),
+                display_path(root)
+            )));
+        }
+    }
     candidates.retain(|path| {
         !gitlink_roots
             .iter()
@@ -115,10 +138,6 @@ pub fn add(parsed: super::options::ParsedArgs) -> Result<()> {
     });
     let ignored = ignore_options(&repo)?;
     let submodule_ignores = super::submodule::ignore_settings(&repo, &root)?;
-    let cwd_prefix = std::env::current_dir()?
-        .strip_prefix(&root)
-        .unwrap_or(Path::new(""))
-        .to_path_buf();
     let ignore_provider = FsProvider { root: root.clone() };
     let file_mode = config_bool(&repo, "core.filemode", true)?;
     let symlinks = config_bool(&repo, "core.symlinks", true)?;
@@ -2026,7 +2045,7 @@ fn os_string(bytes: &[u8]) -> OsString {
 fn display_path(path: &[u8]) -> String {
     String::from_utf8_lossy(path).into_owned()
 }
-fn display_path_bytes(path: &[u8], quote: bool) -> Vec<u8> {
+pub(super) fn display_path_bytes(path: &[u8], quote: bool) -> Vec<u8> {
     if !quote
         || path
             .iter()

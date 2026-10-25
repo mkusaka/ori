@@ -15,6 +15,67 @@ fn committed_superproject() -> Twin {
 }
 
 #[test]
+fn add_reset_and_ls_files_match_for_trailing_slash_submodule_path() {
+    let twin = Twin::new();
+    twin.fixture("", &["config", "--global", "protocol.file.allow", "always"]);
+    twin.fixture("", &["init", "-q", "-b", "main", "child"]);
+    twin.write("child/a", "a\n");
+    twin.fixture("child", &["add", "a"]);
+    twin.fixture("child", &["commit", "-q", "-m", "child-one"]);
+    twin.fixture("", &["init", "-q", "-b", "main", "super"]);
+    twin.write("super/t", "initial\n");
+    twin.fixture("super", &["add", "t"]);
+    twin.fixture("super", &["commit", "-q", "-m", "initial"]);
+    twin.fixture("super", &["branch", "initial"]);
+    twin.fixture("super", &["submodule", "add", "../child", "init"]);
+    twin.fixture("super", &["commit", "-q", "-m", "add-submodule"]);
+    twin.fixture("super", &["checkout", "-q", "initial"]);
+    twin.both("super", &["checkout", "-q", "main"]);
+    let add_inside_submodule = twin.both("super", &["add", "init/a"]);
+    assert_ne!(add_inside_submodule.code, Some(0));
+
+    twin.write("super/init/a", "b\n");
+    twin.both("super/init", &["commit", "-q", "-m", "child-two", "a"]);
+    let child_two = twin.both("super/init", &["rev-parse", "HEAD"]);
+    twin.both("super", &["reset", "--hard"]);
+    let after_reset = twin.both("super/init", &["rev-parse", "HEAD"]);
+    assert_eq!(after_reset.stdout, child_two.stdout);
+    twin.both(
+        "super",
+        &["commit", "-q", "-m", "commit-subproject", "init"],
+    );
+
+    twin.write("super/init/a", "c\n");
+    twin.both("super", &["add", "init/"]);
+    let unchanged = twin.both("super", &["diff", "--exit-code", "--cached", "init"]);
+    assert_eq!(unchanged.code, Some(0));
+    twin.assert_same_state("super");
+
+    twin.both("super/init", &["commit", "-q", "-m", "child-three", "a"]);
+    twin.both("super", &["add", "init/"]);
+    let staged_diff = twin.both("super", &["diff", "--exit-code", "--cached", "init"]);
+    assert_eq!(staged_diff.code, Some(1));
+    let commit = twin.both("super/init", &["rev-parse", "HEAD"]);
+    let staged = twin.both("super", &["ls-files", "--stage"]);
+    assert!(
+        staged
+            .stdout
+            .contains(&format!("160000 {} 0\tinit\n", commit.stdout.trim())),
+        "{}",
+        staged.stdout
+    );
+    twin.assert_same_state("super");
+
+    let reset = twin.both("super", &["reset", "init/"]);
+    assert_eq!(reset.stdout, "Unstaged changes after reset:\nM\tinit\n");
+    twin.assert_same_state("super");
+    let clean = twin.both("super", &["diff", "--exit-code", "--cached", "init"]);
+    assert_eq!(clean.code, Some(0));
+    let listed = twin.both("super", &["ls-files", "init/"]);
+    assert_eq!(listed.stdout, "init\n");
+}
+
+#[test]
 fn status_reports_initialized_and_uninitialized_gitlinks() {
     let twin = committed_superproject();
     twin.both("super", &["submodule", "status"]);
