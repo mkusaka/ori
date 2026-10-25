@@ -24,6 +24,7 @@ pub mod refs;
 pub mod rev_parse;
 pub mod revision_names;
 pub mod rm;
+pub mod sparse_checkout;
 pub mod status;
 pub mod symbolic_ref;
 pub mod tag;
@@ -31,6 +32,7 @@ pub mod tree_commands;
 pub mod update_index;
 pub mod update_ref;
 pub mod worktree;
+pub mod worktree_builtin;
 pub mod write_tree;
 use ori_core::{Error, Result};
 use std::ffi::OsString;
@@ -452,6 +454,18 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "sparse-checkout",
+        handler: Handler::Parsed {
+            options: sparse_checkout::OPTIONS,
+            usage: sparse_checkout::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: sparse_checkout::run,
+        },
+    },
+    CommandEntry {
         name: "status",
         handler: Handler::Parsed {
             options: status::OPTIONS,
@@ -509,6 +523,18 @@ const COMMANDS: &[CommandEntry] = &[
             usage: update_ref::USAGE,
             flags: ParseFlags::empty(),
             run: update_ref::run,
+        },
+    },
+    CommandEntry {
+        name: "worktree",
+        handler: Handler::Parsed {
+            options: worktree_builtin::OPTIONS,
+            usage: worktree_builtin::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: worktree_builtin::run,
         },
     },
     CommandEntry {
@@ -624,12 +650,14 @@ mod tests {
             "show",
             "rm",
             "show-ref",
+            "sparse-checkout",
             "status",
             "symbolic-ref",
             "tag",
             "update-index",
             "update-ref",
             "write-tree",
+            "worktree",
         ] {
             let entry = super::COMMANDS
                 .iter()
