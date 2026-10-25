@@ -932,12 +932,11 @@ fn merge_snapshots(
         .filter_map(|path| {
             let old = current.get(&path);
             let new = auto.get(&path);
-            (old.map(|e| (&e.mode, &e.oid, &e.data)) != new.map(|e| (&e.mode, &e.oid, &e.data)))
-                .then(|| WorktreeUpdate {
-                    path: path.clone(),
-                    entry: new.map(|e| to_index_entry(e, 0)),
-                    data: new.map(|e| e.data.clone()),
-                })
+            (!same_entry_identity(old, new)).then(|| WorktreeUpdate {
+                path: path.clone(),
+                entry: new.map(|e| to_index_entry(e, 0)),
+                data: new.map(|e| e.data.clone()),
+            })
         })
         .collect();
     Ok(MergeResult {
@@ -1418,6 +1417,16 @@ fn detect_file_directory_conflicts(
     }
 }
 
+// Tree identity comes from mode and OID; gitlink data is a display string whose
+// formatting differs between tree readers.
+fn same_entry_identity(left: Option<&DiffEntry>, right: Option<&DiffEntry>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => left.mode == right.mode && left.oid == right.oid,
+        _ => false,
+    }
+}
+
 /// Recompute work-tree updates relative to the original checked-out tree after
 /// folding several merge heads into one synthetic result.
 pub fn reset_worktree_update_base(
@@ -1434,9 +1443,7 @@ pub fn reset_worktree_update_base(
         .filter_map(|path| {
             let old = current.get(&path);
             let new = result.merged_entries.get(&path);
-            (old.map(|entry| (&entry.mode, &entry.oid, &entry.data))
-                != new.map(|entry| (&entry.mode, &entry.oid, &entry.data)))
-            .then(|| WorktreeUpdate {
+            (!same_entry_identity(old, new)).then(|| WorktreeUpdate {
                 path,
                 entry: new.map(|entry| to_index_entry(entry, 0)),
                 data: new.map(|entry| entry.data.clone()),
@@ -1544,7 +1551,12 @@ fn apply_worktree_updates_inner(
                 .find(&update.path, 0)
                 .or_else(|| index_before.find(&update.path, 2))
                 .or_else(|| index_before.find(&update.path, 3));
-            let mut current = Some(full.as_path());
+            // The parent update is validated independently. Once it is removed,
+            // the current child path cannot obstruct the replacement tree.
+            let blocked_by_removed_parent = cleared_parent_paths
+                .iter()
+                .any(|parent| full.starts_with(parent));
+            let mut current = (!blocked_by_removed_parent).then_some(full.as_path());
             let mut obstructed = false;
             while let Some(path) = current {
                 if path == root {
