@@ -196,12 +196,17 @@ def main() -> int:
 
     # Tests can be flaky under full parallel load. Rerun scripts with losses
     # serially; a test counts as passing if any attempt passed.
+    # Only losses outside the null floor can be flaky ori behavior worth a
+    # retry; reruns use a smaller pool so they run under less load.
     for _ in range(2):
-        for name in lost():
-            _, passed_again, _ = run_script(
-                tdir / name, env, work / "trash", args.timeout, args.verbose
+        retry = [n for n, t in lost().items() if t - floor.get(n, set())]
+        with concurrent.futures.ThreadPoolExecutor(max(1, args.jobs // 4)) as pool:
+            reruns = pool.map(
+                lambda n: run_script(tdir / n, env, work / "trash", args.timeout, args.verbose),
+                retry,
             )
-            results[name] = (results[name][0] | passed_again, results[name][1])
+            for name, passed_again, _ in reruns:
+                results[name] = (results[name][0] | passed_again, results[name][1])
     regressions = lost()
     if args.accept_vacuous:
         if not args.reason:
