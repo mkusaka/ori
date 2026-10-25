@@ -8,6 +8,7 @@ pub mod checkout_index;
 pub mod clean;
 pub mod commit;
 pub mod config;
+pub mod diff;
 pub mod for_each_ref;
 pub mod history_commands;
 pub mod ls_files;
@@ -50,6 +51,10 @@ const COMMANDS: &[(&str, Handler)] = &[
     ("commit-tree", tree_commands::commit_tree),
     ("config", config::run),
     ("describe", revision_names::describe),
+    ("diff", diff::run),
+    ("diff-files", diff::diff_files),
+    ("diff-index", diff::diff_index),
+    ("diff-tree", diff::diff_tree),
     ("for-each-ref", for_each_ref::run),
     ("hash-object", plumbing::hash_object),
     ("init", plumbing::init),

@@ -1,0 +1,396 @@
+//! Tree/index/work-tree file queues built on top of the line diff engine.
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use crate::config::{Config, is_true};
+use crate::object::typed::{Commit, Tag, Tree};
+use crate::object::{GitObject, ObjectKind};
+use crate::repo::Repository;
+use crate::worktree::{read_worktree_file, worktree_path};
+use crate::{Error, ObjectId, Result};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffEntry {
+    pub path: Vec<u8>,
+    pub mode: u32,
+    pub oid: ObjectId,
+    pub data: Vec<u8>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Deleted,
+    Modified,
+    TypeChanged,
+    Renamed,
+    Copied,
+}
+impl ChangeKind {
+    pub fn letter(self) -> u8 {
+        match self {
+            Self::Added => b'A',
+            Self::Deleted => b'D',
+            Self::Modified => b'M',
+            Self::TypeChanged => b'T',
+            Self::Renamed => b'R',
+            Self::Copied => b'C',
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffChange {
+    pub kind: ChangeKind,
+    pub old: Option<DiffEntry>,
+    pub new: Option<DiffEntry>,
+    pub similarity: Option<u8>,
+}
+impl DiffChange {
+    pub fn path(&self) -> &[u8] {
+        self.new
+            .as_ref()
+            .or(self.old.as_ref())
+            .map_or(b"", |e| e.path.as_slice())
+    }
+}
+
+pub fn tree_snapshot(repo: &Repository, treeish: &str) -> Result<BTreeMap<Vec<u8>, DiffEntry>> {
+    let oid = peel_tree(repo, crate::revision::resolve(repo, treeish)?)?;
+    let mut out = BTreeMap::new();
+    flatten(repo, oid, &mut Vec::new(), &mut out)?;
+    Ok(out)
+}
+pub fn index_snapshot(repo: &Repository) -> Result<BTreeMap<Vec<u8>, DiffEntry>> {
+    let mut out = BTreeMap::new();
+    for e in repo
+        .read_index()?
+        .entries
+        .into_iter()
+        .filter(|e| e.stage() == 0)
+    {
+        let data = if e.flags.intent_to_add {
+            Vec::new()
+        } else {
+            read_blob(repo, e.oid)?
+        };
+        out.insert(
+            e.path.clone(),
+            DiffEntry {
+                path: e.path,
+                mode: e.mode,
+                oid: e.oid,
+                data,
+            },
+        );
+    }
+    Ok(out)
+}
+pub fn worktree_snapshot(
+    repo: &Repository,
+    paths: impl IntoIterator<Item = Vec<u8>>,
+) -> Result<BTreeMap<Vec<u8>, DiffEntry>> {
+    let root = repo
+        .worktree
+        .as_deref()
+        .ok_or_else(|| Error::fatal("this operation must be run in a work tree"))?;
+    let config = Config::read_all(Some(repo))?;
+    let filemode = config.value("core.filemode").is_none_or(is_true);
+    let symlinks = config.value("core.symlinks").is_none_or(is_true);
+    let mut out = BTreeMap::new();
+    for path in paths {
+        let full = worktree_path(root, &path);
+        let Ok((data, mode, _)) = read_worktree_file(&full, filemode, symlinks) else {
+            continue;
+        };
+        let oid = GitObject {
+            kind: ObjectKind::Blob,
+            data: data.clone(),
+        }
+        .oid(repo.hash);
+        out.insert(
+            path.clone(),
+            DiffEntry {
+                path,
+                mode,
+                oid,
+                data,
+            },
+        );
+    }
+    Ok(out)
+}
+pub fn compare(
+    old: &BTreeMap<Vec<u8>, DiffEntry>,
+    new: &BTreeMap<Vec<u8>, DiffEntry>,
+) -> Vec<DiffChange> {
+    let mut paths = old.keys().chain(new.keys()).cloned().collect::<Vec<_>>();
+    paths.sort();
+    paths.dedup();
+    paths
+        .into_iter()
+        .filter_map(|p| match (old.get(&p), new.get(&p)) {
+            (None, Some(n)) => Some(DiffChange {
+                kind: ChangeKind::Added,
+                old: None,
+                new: Some(n.clone()),
+                similarity: None,
+            }),
+            (Some(o), None) => Some(DiffChange {
+                kind: ChangeKind::Deleted,
+                old: Some(o.clone()),
+                new: None,
+                similarity: None,
+            }),
+            (Some(o), Some(n)) if o.mode != n.mode || o.data != n.data => Some(DiffChange {
+                kind: if file_type(o.mode) != file_type(n.mode) {
+                    ChangeKind::TypeChanged
+                } else {
+                    ChangeKind::Modified
+                },
+                old: Some(o.clone()),
+                new: Some(n.clone()),
+                similarity: None,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn detect_renames(
+    changes: &mut Vec<DiffChange>,
+    threshold: u8,
+    _copies: bool,
+    _harder: bool,
+    limit: usize,
+) {
+    let deleted = changes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| (c.kind == ChangeKind::Deleted).then_some(i))
+        .collect::<Vec<_>>();
+    let added = changes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| (c.kind == ChangeKind::Added).then_some(i))
+        .collect::<Vec<_>>();
+    if limit != 0 && deleted.len().saturating_add(added.len()) > limit {
+        return;
+    }
+    let mut candidates = Vec::new();
+    for &d in &deleted {
+        for &a in &added {
+            let (Some(old), Some(new)) = (&changes[d].old, &changes[a].new) else {
+                continue;
+            };
+            if old.mode == new.mode {
+                let score = similarity(&old.data, &new.data);
+                if score >= threshold {
+                    candidates.push((score, d, a));
+                }
+            }
+        }
+    }
+    candidates.sort_by(|x, y| {
+        y.0.cmp(&x.0)
+            .then_with(|| changes[x.2].path().cmp(changes[y.2].path()))
+    });
+    let mut used_d = std::collections::BTreeSet::new();
+    let mut used_a = std::collections::BTreeSet::new();
+    let mut pairs = Vec::new();
+    for candidate in candidates {
+        if !used_d.contains(&candidate.1) && !used_a.contains(&candidate.2) {
+            used_d.insert(candidate.1);
+            used_a.insert(candidate.2);
+            pairs.push(candidate);
+        }
+    }
+    if pairs.is_empty() {
+        return;
+    }
+    let mut consumed = std::collections::BTreeSet::new();
+    let mut replacements = BTreeMap::new();
+    for (score, d, a) in pairs {
+        let (Some(old), Some(new)) = (changes[d].old.clone(), changes[a].new.clone()) else {
+            continue;
+        };
+        consumed.insert(d);
+        consumed.insert(a);
+        replacements.insert(
+            a,
+            DiffChange {
+                kind: ChangeKind::Renamed,
+                old: Some(old),
+                new: Some(new),
+                similarity: Some(score),
+            },
+        );
+    }
+    let original = std::mem::take(changes);
+    *changes = original
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            if consumed.contains(&i) {
+                replacements.remove(&i)
+            } else {
+                Some(c)
+            }
+        })
+        .collect();
+}
+
+pub fn detect_copies(
+    changes: &mut [DiffChange],
+    sources: &[DiffEntry],
+    threshold: u8,
+    limit: usize,
+) {
+    let adds = changes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| (c.kind == ChangeKind::Added).then_some(i))
+        .collect::<Vec<_>>();
+    if limit != 0 && adds.len().saturating_mul(sources.len()) > limit.saturating_mul(limit) {
+        return;
+    }
+    let mut best = BTreeMap::<usize, (u8, usize)>::new();
+    for &a in &adds {
+        let Some(n) = changes[a].new.as_ref() else {
+            continue;
+        };
+        for (s, o) in sources.iter().enumerate() {
+            if o.path == n.path {
+                continue;
+            }
+            let score = similarity(&o.data, &n.data);
+            if score >= threshold && best.get(&a).is_none_or(|(old, _)| score > *old) {
+                best.insert(a, (score, s));
+            }
+        }
+    }
+    for (a, (score, s)) in best {
+        let new = changes[a].new.clone();
+        changes[a] = DiffChange {
+            kind: ChangeKind::Copied,
+            old: Some(sources[s].clone()),
+            new,
+            similarity: Some(score),
+        };
+    }
+}
+fn similarity(a: &[u8], b: &[u8]) -> u8 {
+    if a == b {
+        return 100;
+    }
+    let max = a.len().max(b.len());
+    if max == 0 {
+        return 100;
+    }
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    (((prefix + suffix) * 100) / max).min(100) as u8
+}
+fn file_type(mode: u32) -> u32 {
+    mode & 0o170000
+}
+fn read_blob(repo: &Repository, oid: ObjectId) -> Result<Vec<u8>> {
+    let o = repo.read_object(&oid)?;
+    if o.kind != ObjectKind::Blob {
+        return Err(Error::fatal("diff entry is not a blob"));
+    }
+    Ok(o.data)
+}
+fn peel_tree(repo: &Repository, mut oid: ObjectId) -> Result<ObjectId> {
+    for _ in 0..64 {
+        let o = repo.read_object(&oid)?;
+        match o.kind {
+            ObjectKind::Tree => return Ok(oid),
+            ObjectKind::Commit => oid = Commit::parse(&o.data, repo.hash)?.tree,
+            ObjectKind::Tag => oid = Tag::parse(&o.data, repo.hash)?.object,
+            ObjectKind::Blob => return Err(Error::fatal("expected a tree")),
+        }
+    }
+    Err(Error::fatal("tag chain too deep"))
+}
+fn flatten(
+    repo: &Repository,
+    oid: ObjectId,
+    prefix: &mut Vec<u8>,
+    out: &mut BTreeMap<Vec<u8>, DiffEntry>,
+) -> Result<()> {
+    let o = repo.read_object(&oid)?;
+    let tree = Tree::parse(&o.data, repo.hash)?;
+    for e in tree.entries {
+        let len = prefix.len();
+        if len > 0 {
+            prefix.push(b'/')
+        }
+        prefix.extend_from_slice(&e.name);
+        if e.mode & 0o170000 == 0o040000 {
+            flatten(repo, e.oid, prefix, out)?
+        } else {
+            out.insert(
+                prefix.clone(),
+                DiffEntry {
+                    path: prefix.clone(),
+                    mode: e.mode,
+                    oid: e.oid,
+                    data: read_blob(repo, e.oid)?,
+                },
+            );
+        }
+        prefix.truncate(len)
+    }
+    Ok(())
+}
+
+pub fn filesystem_entry(
+    path: &Path,
+    label: Vec<u8>,
+    hash: crate::hash::HashKind,
+) -> Result<DiffEntry> {
+    let m = fs::symlink_metadata(path)?;
+    let (data, mode) = if m.file_type().is_symlink() {
+        let target = fs::read_link(path)?;
+        #[cfg(unix)]
+        let bytes = {
+            use std::os::unix::ffi::OsStrExt;
+            target.as_os_str().as_bytes().to_vec()
+        };
+        #[cfg(not(unix))]
+        let bytes = target.to_string_lossy().as_bytes().to_vec();
+        (bytes, 0o120000)
+    } else if m.is_file() {
+        (
+            fs::read(path)?,
+            if executable(&m) { 0o100755 } else { 0o100644 },
+        )
+    } else {
+        return Err(Error::fatal("not a regular file"));
+    };
+    let oid = GitObject {
+        kind: ObjectKind::Blob,
+        data: data.clone(),
+    }
+    .oid(hash);
+    Ok(DiffEntry {
+        path: label,
+        mode,
+        oid,
+        data,
+    })
+}
+#[cfg(unix)]
+fn executable(m: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    m.permissions().mode() & 0o111 != 0
+}
+#[cfg(not(unix))]
+fn executable(_: &fs::Metadata) -> bool {
+    false
+}
