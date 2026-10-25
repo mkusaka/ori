@@ -102,7 +102,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "commit",
-        handler: Handler::Raw(commit::run),
+        handler: Handler::Parsed {
+            options: commit::OPTIONS,
+            usage: commit::USAGE,
+            flags: ParseFlags::empty(),
+            run: commit::run,
+        },
     },
     CommandEntry {
         name: "commit-tree",
@@ -295,7 +300,7 @@ mod tests {
 
     #[test]
     fn migrated_commands_use_the_declarative_registry() {
-        for name in ["branch", "init"] {
+        for name in ["branch", "commit", "init"] {
             let entry = super::COMMANDS
                 .iter()
                 .find(|entry| entry.name == name)

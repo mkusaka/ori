@@ -236,11 +236,15 @@ pub struct ParsedArgs {
 
 impl ParsedArgs {
     pub fn is_set(&self, name: &str) -> bool {
+        self.boolean(name).unwrap_or(false)
+    }
+
+    pub fn boolean(&self, name: &str) -> Option<bool> {
         self.options
             .iter()
             .rev()
             .find(|option| option.name == name)
-            .is_some_and(|option| !option.negated)
+            .map(|option| !option.negated)
     }
 
     pub fn value(&self, name: &str) -> Option<&OsStr> {
