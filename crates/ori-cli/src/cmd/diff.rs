@@ -587,26 +587,7 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
         Vec::new()
     };
     changes.retain(|change| effective_change(change, &render));
-    if let Some(ignore) = render.ignore_submodules.as_deref() {
-        if !matches!(ignore, "all" | "dirty" | "untracked" | "none") {
-            return Err(usage(format!(
-                "'{}' is not a valid ignore-submodules value",
-                ignore
-            )));
-        }
-        if ignore == "all" {
-            changes.retain(|change| {
-                !change
-                    .old
-                    .as_ref()
-                    .is_some_and(|entry| entry.mode & 0o170000 == 0o160000)
-                    && !change
-                        .new
-                        .as_ref()
-                        .is_some_and(|entry| entry.mode & 0o170000 == 0o160000)
-            });
-        }
-    }
+    apply_submodule_ignore(&repo, &mut changes, render.ignore_submodules.as_deref())?;
     changes = apply_pickaxe(changes, &render);
     if render.reverse {
         reverse_changes(&mut changes);
@@ -1705,6 +1686,72 @@ fn render_changes_with_hash(
     Ok(output)
 }
 
+fn render_submodule_diff(
+    out: &mut Vec<u8>,
+    repo: &Repository,
+    change: &DiffChange,
+    options: &RenderOptions,
+) -> Result<()> {
+    let old = change
+        .old
+        .as_ref()
+        .filter(|entry| entry.mode & 0o170000 == 0o160000);
+    let new = change
+        .new
+        .as_ref()
+        .filter(|entry| entry.mode & 0o170000 == 0o160000);
+    let name = change.path();
+    let short = |oid: ObjectId| oid.to_hex().chars().take(7).collect::<String>();
+    let Some(new) = new else {
+        return render_submodule_log(out, repo, change);
+    };
+    let worktree = repo
+        .worktree
+        .as_deref()
+        .ok_or("this operation must be run in a work tree")?;
+    let child_path = ori_core::worktree::worktree_path(worktree, name);
+    let Ok(child) = Repository::open_worktree(&child_path) else {
+        return render_submodule_log(out, repo, change);
+    };
+    if child.read_object(&new.oid).is_err()
+        || old.is_some_and(|entry| child.read_object(&entry.oid).is_err())
+    {
+        return render_submodule_log(out, repo, change);
+    }
+    if let Some(old) = old {
+        writeln!(
+            out,
+            "Submodule {} {}...{}:",
+            String::from_utf8_lossy(name),
+            short(old.oid),
+            short(new.oid)
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Submodule {} 0000000...{} (new submodule)",
+            String::from_utf8_lossy(name),
+            short(new.oid)
+        )?;
+    }
+    let old_tree = if let Some(old) = old {
+        tree_diff::tree_snapshot(&child, &old.oid.to_hex())?
+    } else {
+        BTreeMap::new()
+    };
+    let new_tree = tree_diff::tree_snapshot(&child, &new.oid.to_hex())?;
+    let changes = tree_diff::compare(&old_tree, &new_tree);
+    let mut child_options = options.clone();
+    child_options.src_prefix = options.src_prefix.clone();
+    child_options.src_prefix.extend_from_slice(name);
+    child_options.src_prefix.push(b'/');
+    child_options.dst_prefix = options.dst_prefix.clone();
+    child_options.dst_prefix.extend_from_slice(name);
+    child_options.dst_prefix.push(b'/');
+    out.extend_from_slice(&render_changes(&child, &changes, &child_options)?);
+    Ok(())
+}
+
 fn render_submodule_log(out: &mut Vec<u8>, repo: &Repository, change: &DiffChange) -> Result<()> {
     let old = change
         .old
@@ -1793,18 +1840,25 @@ fn render_patch(
     let mut old = change.old.as_ref();
     let mut new = change.new.as_ref();
     let mut append_submodule_log = false;
-    if opt.submodule_format.as_deref() == Some("log") {
-        let old_gitlink = old.is_some_and(|entry| entry.mode & 0o170000 == 0o160000);
-        let new_gitlink = new.is_some_and(|entry| entry.mode & 0o170000 == 0o160000);
-        if old_gitlink || new_gitlink {
-            if old.is_none_or(|entry| entry.mode & 0o170000 == 0o160000)
-                && new.is_none_or(|entry| entry.mode & 0o170000 == 0o160000)
-            {
-                if let Some(repo) = repo {
-                    render_submodule_log(out, repo, change)?;
-                }
-                return Ok(());
+    let format = opt.submodule_format.as_deref();
+    let old_gitlink = old.is_some_and(|entry| entry.mode & 0o170000 == 0o160000);
+    let new_gitlink = new.is_some_and(|entry| entry.mode & 0o170000 == 0o160000);
+    if old_gitlink || new_gitlink {
+        let only_gitlinks = old.is_none_or(|entry| entry.mode & 0o170000 == 0o160000)
+            && new.is_none_or(|entry| entry.mode & 0o170000 == 0o160000);
+        if only_gitlinks && format == Some("log") {
+            if let Some(repo) = repo {
+                render_submodule_log(out, repo, change)?;
             }
+            return Ok(());
+        }
+        if only_gitlinks && format == Some("diff") {
+            if let Some(repo) = repo {
+                render_submodule_diff(out, repo, change, opt)?;
+            }
+            return Ok(());
+        }
+        if matches!(format, Some("log" | "diff")) {
             if old_gitlink {
                 if let Some(repo) = repo {
                     render_submodule_log(out, repo, change)?;
@@ -2310,6 +2364,7 @@ pub fn render_commit_diff(
         )?;
         changes.retain(|change| pathspec.match_path(change.path(), None).is_some());
     }
+    apply_submodule_ignore(repo, &mut changes, options.ignore_submodules.as_deref())?;
     if options.rename_threshold.is_some() {
         tree_diff::detect_renames(
             &mut changes,
@@ -2320,6 +2375,50 @@ pub fn render_commit_diff(
         );
     }
     render_changes(repo, &changes, options)
+}
+
+fn apply_submodule_ignore(
+    repo: &Repository,
+    changes: &mut Vec<DiffChange>,
+    explicit: Option<&str>,
+) -> Result<()> {
+    let config = ori_core::config::Config::read_all(Some(repo))?;
+    let configured = explicit.or_else(|| config.value("diff.ignoreSubmodules"));
+    if let Some(ignore) = configured
+        && !matches!(ignore, "all" | "dirty" | "untracked" | "none")
+    {
+        return Err(usage(format!(
+            "'{}' is not a valid ignore-submodules value",
+            ignore
+        )));
+    }
+    let module_ignores = if configured.is_none() {
+        repo.worktree
+            .as_deref()
+            .map(|root| super::submodule::ignore_settings(repo, root))
+            .transpose()?
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    changes.retain(|change| {
+        let is_gitlink = change
+            .old
+            .as_ref()
+            .is_some_and(|entry| entry.mode & 0o170000 == 0o160000)
+            || change
+                .new
+                .as_ref()
+                .is_some_and(|entry| entry.mode & 0o170000 == 0o160000);
+        if !is_gitlink {
+            return true;
+        }
+        let ignore = configured
+            .or_else(|| module_ignores.get(change.path()).map(String::as_str))
+            .unwrap_or("none");
+        ignore != "all"
+    });
+    Ok(())
 }
 
 /// Parse the diff output switches embedded in `log`/`show` arguments.
@@ -2346,6 +2445,7 @@ pub fn log_render_options(parsed: &ParsedArgs, show: bool) -> Result<Option<Rend
         "patch-with-raw",
         "unified",
         "diff-filter",
+        "ignore-submodules",
         "src-prefix",
         "dst-prefix",
         "no-prefix",

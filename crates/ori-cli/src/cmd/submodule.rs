@@ -66,6 +66,7 @@ struct Submodule {
     url: Option<String>,
     branch: Option<String>,
     update: Option<String>,
+    ignore: Option<String>,
 }
 
 pub fn run(parsed: ParsedArgs) -> Result<()> {
@@ -159,11 +160,24 @@ fn positionals(parsed: &ParsedArgs) -> Vec<OsString> {
     out
 }
 
+pub(super) fn ignore_settings(repo: &Repository, root: &Path) -> Result<BTreeMap<Vec<u8>, String>> {
+    Ok(read_submodules(repo, root)?
+        .into_iter()
+        .filter_map(|module| module.ignore.map(|ignore| (module.path, ignore)))
+        .collect())
+}
+
 fn read_submodules(_repo: &Repository, root: &Path) -> Result<Vec<Submodule>> {
     let path = root.join(".gitmodules");
-    let Ok(text) = fs::read_to_string(&path) else {
-        return Ok(Vec::new());
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
     };
+    if !metadata.file_type().is_file() {
+        return Err(Error::fatal(".gitmodules must be a regular file"));
+    }
+    let text = fs::read_to_string(&path)?;
     let config = Config::parse(&text, path.display().to_string(), "worktree")?;
     let mut modules = BTreeMap::<String, Submodule>::new();
     for entry in &config.entries {
@@ -179,12 +193,14 @@ fn read_submodules(_repo: &Repository, root: &Path) -> Result<Vec<Submodule>> {
             url: None,
             branch: None,
             update: None,
+            ignore: None,
         });
         match entry.key.to_ascii_lowercase().as_str() {
             "path" => module.path = entry.value_or_true().as_bytes().to_vec(),
             "url" => module.url = entry.value.clone(),
             "branch" => module.branch = entry.value.clone(),
             "update" => module.update = entry.value.clone(),
+            "ignore" => module.ignore = entry.value.clone(),
             _ => {}
         }
     }
@@ -192,14 +208,29 @@ fn read_submodules(_repo: &Repository, root: &Path) -> Result<Vec<Submodule>> {
         if !module.path.is_empty() {
             validate_module_path(&module.path)?;
         }
-        if module.name.is_empty() || module.name.split('/').any(|component| component == "..") {
-            return Err(Error::fatal(format!(
-                "invalid submodule name '{}': .gitmodules",
-                module.name
-            )));
-        }
+        validate_module_name(&module.name)?;
     }
     Ok(modules.into_values().collect())
+}
+
+fn validate_module_name(name: &str) -> Result<()> {
+    let unsafe_component = name
+        .split(['/', '\\'])
+        .any(|component| component.is_empty() || component == "." || component == "..");
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.starts_with('\\')
+        || name.ends_with('/')
+        || name.ends_with('\\')
+        || name.contains('\0')
+        || name.chars().any(char::is_control)
+        || unsafe_component
+    {
+        return Err(Error::fatal(format!(
+            "invalid submodule name '{name}': .gitmodules"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_module_path(path: &[u8]) -> Result<()> {
@@ -673,6 +704,7 @@ fn add(
         .value("name")
         .map(|v| v.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.clone());
+    validate_module_name(&name)?;
     if modules.iter().any(|m| {
         m.name == name && !m.path.is_empty() && m.path != path.as_bytes() && !parsed.is_set("force")
     }) {
@@ -708,6 +740,7 @@ fn add(
             .value("branch")
             .map(|v| v.to_string_lossy().into_owned()),
         update: None,
+        ignore: None,
     };
     install_submodule(
         repo,
@@ -1293,6 +1326,7 @@ fn absorb_gitdirs(
                 url: None,
                 branch: None,
                 update: None,
+                ignore: None,
             });
         let destination = repo.common_dir.join("modules").join(&module.name);
         if destination.exists() {
@@ -1863,4 +1897,18 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_module_name;
+
+    #[test]
+    fn validates_submodule_names_without_rejecting_nested_names() {
+        assert!(validate_module_name("valid").is_ok());
+        assert!(validate_module_name("valid/with/paths").is_ok());
+        for name in ["../../modules/evil", "../foo", "/../foo", "foo/../bar"] {
+            assert!(validate_module_name(name).is_err(), "accepted {name:?}");
+        }
+    }
 }

@@ -156,34 +156,47 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         )));
     }
     let mut snapshot = repo.status_snapshot(untracked, ignored)?;
-    let ignore_submodules = parsed
+    let ignore_override = parsed
         .value("ignore-submodules")
         .map(|value| value.to_string_lossy().into_owned())
         .or_else(|| parsed.is_set("ignore-submodules").then(|| "all".to_owned()))
-        .or_else(|| config.value("diff.ignoreSubmodules").map(str::to_owned))
-        .unwrap_or_else(|| "none".to_owned());
-    if !matches!(
-        ignore_submodules.as_str(),
-        "none" | "all" | "dirty" | "untracked"
-    ) {
+        .or_else(|| config.value("diff.ignoreSubmodules").map(str::to_owned));
+    if let Some(ignore) = ignore_override.as_deref()
+        && !matches!(ignore, "none" | "all" | "dirty" | "untracked")
+    {
         return Err(usage(format!(
             "'{}' is not a valid ignore-submodules value",
-            ignore_submodules
+            ignore
         )));
     }
-    if ignore_submodules != "none" {
-        snapshot.items.retain(|item| {
-            if item.head_mode & 0o170000 != 0o160000 && item.index_mode & 0o170000 != 0o160000 {
-                return true;
-            }
-            match ignore_submodules.as_str() {
-                "all" => false,
-                "dirty" => item.index_status != ' ' || item.worktree_status == 'M',
-                "untracked" => item.worktree_status != '?',
-                _ => true,
-            }
-        });
+    let module_ignores = repo
+        .worktree
+        .as_deref()
+        .map(|root| super::submodule::ignore_settings(&repo, root))
+        .transpose()?
+        .unwrap_or_default();
+    for ignore in module_ignores.values() {
+        if !matches!(ignore.as_str(), "none" | "all" | "dirty" | "untracked") {
+            return Err(Error::fatal(format!(
+                "bad config value for 'submodule.ignore': {ignore}"
+            )));
+        }
     }
+    snapshot.items.retain(|item| {
+        if item.head_mode & 0o170000 != 0o160000 && item.index_mode & 0o170000 != 0o160000 {
+            return true;
+        }
+        let ignore = ignore_override
+            .as_deref()
+            .or_else(|| module_ignores.get(&item.path).map(String::as_str))
+            .unwrap_or("none");
+        match ignore {
+            "all" => false,
+            "dirty" => item.index_status != ' ' || item.worktree_status == 'M',
+            "untracked" => item.worktree_status != '?',
+            _ => true,
+        }
+    });
     let paths = parsed.arguments;
     if !paths.is_empty() {
         let cwd = std::env::current_dir()?;

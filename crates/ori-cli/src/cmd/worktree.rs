@@ -89,26 +89,36 @@ pub fn add(parsed: super::options::ParsedArgs) -> Result<()> {
             }
         }
     }
-    let gitlink_roots = candidates
+    let mut gitlink_roots = index
+        .entries
         .iter()
-        .filter_map(|path| {
-            if path.is_empty() || path == b"." {
-                return None;
-            }
-            let absolute = worktree_path(&root, path);
-            fs::metadata(&absolute)
-                .ok()
-                .filter(fs::Metadata::is_dir)
-                .and_then(|_| Repository::open_worktree(&absolute).ok())
-                .map(|_| path.clone())
-        })
+        .filter(|entry| entry.mode & 0o170000 == 0o160000)
+        .map(|entry| entry.path.clone())
         .collect::<Vec<_>>();
+    gitlink_roots.extend(candidates.iter().filter_map(|path| {
+        if path.is_empty() || path == b"." {
+            return None;
+        }
+        let absolute = worktree_path(&root, path);
+        fs::metadata(&absolute)
+            .ok()
+            .filter(fs::Metadata::is_dir)
+            .and_then(|_| Repository::open_worktree(&absolute).ok())
+            .map(|_| path.clone())
+    }));
+    gitlink_roots.sort();
+    gitlink_roots.dedup();
     candidates.retain(|path| {
         !gitlink_roots
             .iter()
             .any(|root| path != root && path.starts_with(&[root.as_slice(), b"/"].concat()))
     });
     let ignored = ignore_options(&repo)?;
+    let submodule_ignores = super::submodule::ignore_settings(&repo, &root)?;
+    let cwd_prefix = std::env::current_dir()?
+        .strip_prefix(&root)
+        .unwrap_or(Path::new(""))
+        .to_path_buf();
     let ignore_provider = FsProvider { root: root.clone() };
     let file_mode = config_bool(&repo, "core.filemode", true)?;
     let symlinks = config_bool(&repo, "core.symlinks", true)?;
@@ -142,6 +152,31 @@ pub fn add(parsed: super::options::ParsedArgs) -> Result<()> {
                 && path != b"."
                 && let Ok(submodule) = Repository::open_worktree(&absolute)
             {
+                let explicitly_selected = paths.iter().any(|arg| {
+                    let requested = normalize_arg(arg.as_os_str());
+                    let requested = if cwd_prefix.as_os_str().is_empty() {
+                        requested
+                    } else {
+                        let mut full = path_bytes(&cwd_prefix);
+                        full.push(b'/');
+                        full.extend_from_slice(&requested);
+                        full
+                    };
+                    requested == path
+                });
+                if (!force || !explicitly_selected)
+                    && submodule_ignores
+                        .get(&path)
+                        .is_some_and(|ignore| ignore == "all")
+                {
+                    if std::env::var_os("GIT_TRACE").is_some() {
+                        eprintln!(
+                            "Skipping submodule due to ignore=all: {}",
+                            display_path(&path)
+                        );
+                    }
+                    continue;
+                }
                 let oid = submodule.resolve_ref("HEAD")?;
                 let entry = gitlink_index_entry(
                     &path,
