@@ -518,9 +518,13 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
             }
         }
         for (path, entry) in &new_map {
+            let absolute = worktree_path(&root, path);
+            let existing_submodule =
+                entry.mode & 0o170000 == 0o160000 && Repository::open_worktree(&absolute).is_ok();
             if !old_map.contains_key(path)
                 && !index_map.contains_key(path)
-                && worktree_path(&root, path).exists()
+                && absolute.exists()
+                && !existing_submodule
             {
                 return Err(Error::Exit(
                     1,
@@ -530,7 +534,6 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
                     ),
                 ));
             }
-            let _ = entry;
         }
     }
     let changed = old_map
@@ -544,7 +547,9 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         let absolute = worktree_path(&root, path);
         if let Some(entry) = new_map.get(path) {
             if entry.mode & 0o170000 == 0o160000 {
-                super::submodule::checkout_existing(&absolute, entry.oid, force)?;
+                if parsed.is_set("recurse-submodules") {
+                    super::submodule::checkout_existing(&absolute, entry.oid, force)?;
+                }
                 continue;
             }
             let object = repo.read_object(&entry.oid)?;
@@ -887,7 +892,9 @@ fn reset_impl(parsed: ParsedArgs) -> Result<()> {
         .iter()
         .position(|token| token == &ParsedToken::Argument(OsString::from("--")));
     let positionals = take_positionals(&parsed);
-    let (source, mut paths) = if let Some(separator) = separator {
+    let single_unseparated_argument =
+        (separator.is_none() && positionals.len() == 1).then(|| positionals[0].clone());
+    let (mut source, mut paths) = if let Some(separator) = separator {
         let before = parsed.ordered[..separator]
             .iter()
             .filter_map(|token| match token {
@@ -929,6 +936,16 @@ fn reset_impl(parsed: ParsedArgs) -> Result<()> {
     let repo = Repository::discover()?;
     let root = repo.worktree.clone();
     let mut index = repo.read_index()?;
+    if paths.is_empty()
+        && let Some(argument) = single_unseparated_argument
+        && let Some(root) = root.as_deref()
+        && let Some(name) = source.as_deref()
+        && repo.read_tree_entries(name).is_err()
+        && !select_paths(&repo, root, std::slice::from_ref(&argument), &index.entries)?.is_empty()
+    {
+        source = None;
+        paths.push(argument);
+    }
     if !paths.is_empty() {
         let name = source.as_deref().unwrap_or("HEAD");
         let entries = repo.read_tree_entries(name)?;
@@ -940,9 +957,9 @@ fn reset_impl(parsed: ParsedArgs) -> Result<()> {
             &paths,
             &index.entries,
         )?;
-        for path in selected {
-            index.entries.retain(|e| e.path != path);
-            if let Some(e) = map.get(&path) {
+        for path in &selected {
+            index.entries.retain(|e| e.path != *path);
+            if let Some(e) = map.get(path) {
                 index.insert(e.clone())?;
             }
         }
@@ -950,6 +967,25 @@ fn reset_impl(parsed: ParsedArgs) -> Result<()> {
             index.version = index.version.max(3);
         }
         repo.write_index(&index)?;
+        if !quiet {
+            let snapshot = repo.status_snapshot("no", false)?;
+            let unstaged = snapshot
+                .items
+                .into_iter()
+                .filter(|item| selected.contains(&item.path) && item.worktree_status != ' ')
+                .collect::<Vec<_>>();
+            if !unstaged.is_empty() {
+                println!("Unstaged changes after reset:");
+                for item in unstaged {
+                    let path = super::worktree::display_path_bytes(&item.path, true);
+                    println!(
+                        "{}\t{}",
+                        item.worktree_status,
+                        String::from_utf8_lossy(&path)
+                    );
+                }
+            }
+        }
         return Ok(());
     }
     let target = ori_core::revision::resolve(
@@ -986,7 +1022,14 @@ fn reset_impl(parsed: ParsedArgs) -> Result<()> {
             let root = root
                 .as_deref()
                 .ok_or("this operation must be run in a work tree")?;
-            checkout_tree(&repo, root, &index.entries, &entries, true)?;
+            checkout_tree(
+                &repo,
+                root,
+                &index.entries,
+                &entries,
+                true,
+                parsed.is_set("recurse-submodules"),
+            )?;
         }
         index.entries = entries;
         if mode == "--hard" || mode == "--merge" || mode == "--keep" {
@@ -1043,6 +1086,7 @@ fn checkout_tree(
     old: &[IndexEntry],
     new: &[IndexEntry],
     force: bool,
+    update_submodules: bool,
 ) -> Result<()> {
     let old = entry_map(old);
     let new = entry_map(new);
@@ -1054,7 +1098,9 @@ fn checkout_tree(
         let abs = worktree_path(root, path);
         if let Some(entry) = new.get(path) {
             if entry.mode & 0o170000 == 0o160000 {
-                super::submodule::checkout_existing(&abs, entry.oid, force)?;
+                if update_submodules {
+                    super::submodule::checkout_existing(&abs, entry.oid, force)?;
+                }
                 continue;
             }
             let object = repo.read_object(&entry.oid)?;
