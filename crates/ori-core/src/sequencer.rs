@@ -605,7 +605,7 @@ fn shell_quote(value: &[u8]) -> Vec<u8> {
     output
 }
 
-fn commit_patch(repo: &Repository, commit_id: ObjectId) -> Result<Vec<u8>> {
+pub fn commit_patch(repo: &Repository, commit_id: ObjectId) -> Result<Vec<u8>> {
     let commit = crate::revision::read_commit(repo, commit_id)?;
     let new_tree = crate::tree_diff::tree_snapshot(repo, &commit.tree.to_hex())?;
     let old_tree = if let Some(parent) = commit.parents.first() {

@@ -31,6 +31,12 @@ const HELP: &[(&str, i32, bool, &str)] = &[
         false,
         include_str!("help/checkout-index.txt"),
     ),
+    (
+        "cherry-pick",
+        0,
+        false,
+        include_str!("help/cherry-pick.txt"),
+    ),
     ("clean", 0, false, include_str!("help/clean.txt")),
     ("commit", 0, false, include_str!("help/commit.txt")),
     (
@@ -91,7 +97,10 @@ const HELP: &[(&str, i32, bool, &str)] = &[
         false,
         include_str!("help/maintenance.txt"),
     ),
+    ("merge", 0, false, include_str!("help/merge.txt")),
     ("merge-base", 0, false, include_str!("help/merge-base.txt")),
+    ("merge-file", 0, false, include_str!("help/merge-file.txt")),
+    ("merge-tree", 0, false, include_str!("help/merge-tree.txt")),
     ("mktag", 0, false, include_str!("help/mktag.txt")),
     ("mktree", 0, false, include_str!("help/mktree.txt")),
     (
@@ -118,6 +127,7 @@ const HELP: &[(&str, i32, bool, &str)] = &[
         include_str!("help/prune-packed.txt"),
     ),
     ("read-tree", 0, false, include_str!("help/read-tree.txt")),
+    ("rebase", 0, false, include_str!("help/rebase.txt")),
     ("reflog", 0, false, include_str!("help/reflog.txt")),
     ("refs", 0, false, include_str!("help/refs.txt")),
     ("repack", 0, false, include_str!("help/repack.txt")),
@@ -125,6 +135,7 @@ const HELP: &[(&str, i32, bool, &str)] = &[
     ("restore", 0, false, include_str!("help/restore.txt")),
     ("rev-list", 0, false, include_str!("help/rev-list.txt")),
     ("rev-parse", 0, false, include_str!("help/rev-parse.txt")),
+    ("revert", 0, false, include_str!("help/revert.txt")),
     ("rm", 0, false, include_str!("help/rm.txt")),
     ("shortlog", 0, false, include_str!("help/shortlog.txt")),
     ("show", 0, false, include_str!("help/show.txt")),
@@ -136,6 +147,7 @@ const HELP: &[(&str, i32, bool, &str)] = &[
         false,
         include_str!("help/sparse-checkout.txt"),
     ),
+    ("stash", 0, false, include_str!("help/stash.txt")),
     ("status", 0, false, include_str!("help/status.txt")),
     ("switch", 0, false, include_str!("help/switch.txt")),
     (

@@ -148,7 +148,7 @@ pub fn add(parsed: super::options::ParsedArgs) -> Result<()> {
                     oid,
                     metadata.as_ref().expect("metadata checked above"),
                 );
-                index.remove(&path, 0);
+                index.entries.retain(|candidate| candidate.path != path);
                 index.insert(entry.clone())?;
                 if verbose {
                     println!("add '{}'", display_path(&path));
@@ -216,7 +216,7 @@ pub fn add(parsed: super::options::ParsedArgs) -> Result<()> {
             entry.flags.skip_worktree = old.flags.skip_worktree;
             entry.flags.extended |= old.flags.extended;
         }
-        index.remove(&path, 0);
+        index.entries.retain(|candidate| candidate.path != path);
         index.insert(entry)?;
         if verbose {
             println!("add '{}'", display_path(&path));

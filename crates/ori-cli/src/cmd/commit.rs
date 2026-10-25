@@ -241,7 +241,7 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
             })
             .unwrap_or(("fixup", value))
     });
-    let parents = if opt.amend {
+    let mut parents = if opt.amend {
         old_commit
             .as_ref()
             .ok_or_else(|| Error::fatal("You have nothing to amend."))?
@@ -250,6 +250,13 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     } else {
         old_oid.into_iter().collect()
     };
+    if !opt.amend
+        && let Ok(heads) = fs::read_to_string(repo.git_dir.join("MERGE_HEAD"))
+    {
+        for head in heads.lines() {
+            parents.push(ObjectId::from_hex(repo.hash, head)?);
+        }
+    }
     let mut commit_index = index.clone();
     if fixup_mode.is_some_and(|(mode, _)| mode == "reword") {
         commit_index.entries = repo.read_tree_entries("HEAD").unwrap_or_default();
@@ -550,6 +557,19 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         &reflog,
     )?;
     repo.write_index(&writeback)?;
+    for name in [
+        "MERGE_HEAD",
+        "MERGE_MSG",
+        "MERGE_MODE",
+        "AUTO_MERGE",
+        "SQUASH_MSG",
+    ] {
+        match fs::remove_file(repo.git_dir.join(name)) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
     run_hook(&repo, &config, "post-commit", &[])?;
     if !opt.quiet {
         print_summary(
@@ -811,8 +831,9 @@ fn stage_tracked(repo: &Repository, root: &Path, index: &mut Index) -> Result<()
     let paths = index
         .entries
         .iter()
-        .filter(|e| e.stage() == 0)
         .map(|e| e.path.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
         .collect::<Vec<_>>();
     let mut remove = Vec::new();
     for path in paths {
@@ -821,11 +842,29 @@ fn stage_tracked(repo: &Repository, root: &Path, index: &mut Index) -> Result<()
             remove.push(path);
             continue;
         }
-        let mut entry = index.find(&path, 0).unwrap().clone();
+        let mut entry = index
+            .find(&path, 0)
+            .cloned()
+            .or_else(|| {
+                index
+                    .entries
+                    .iter()
+                    .find(|e| e.path == path && e.stage() == 2)
+                    .or_else(|| {
+                        index
+                            .entries
+                            .iter()
+                            .find(|e| e.path == path && e.stage() == 3)
+                    })
+                    .or_else(|| index.entries.iter().find(|e| e.path == path))
+                    .cloned()
+            })
+            .ok_or_else(|| Error::fatal("unable to stage tracked path"))?;
         if entry.mode & 0o170000 == 0o160000 {
             let submodule = Repository::open_worktree(&absolute)?;
             entry.oid = submodule.resolve_ref("HEAD")?;
-            index.remove(&path, 0);
+            entry.flags.stage = 0;
+            index.entries.retain(|candidate| candidate.path != path);
             index.insert(entry)?;
             continue;
         }
@@ -836,12 +875,13 @@ fn stage_tracked(repo: &Repository, root: &Path, index: &mut Index) -> Result<()
         })?;
         entry.oid = oid;
         entry.mode = mode;
+        entry.flags.stage = 0;
         apply_stat(&mut entry, &meta);
-        index.remove(&path, 0);
+        index.entries.retain(|candidate| candidate.path != path);
         index.insert(entry)?;
     }
     for path in remove {
-        index.remove(&path, 0);
+        index.entries.retain(|entry| entry.path != path);
     }
     Ok(())
 }

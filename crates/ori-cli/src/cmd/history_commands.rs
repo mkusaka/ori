@@ -188,6 +188,7 @@ const WALK_OPTIONS: &[Opt] = &[
         "omit commits equivalent to the other side",
     ),
     Opt::boolean(None, "no-walk", false, "only show the given commits"),
+    Opt::boolean(None, "graph", false, "show the commit graph"),
     Opt::boolean(None, "no-patch", false, "suppress diff output"),
     Opt::boolean(Some('s'), "no-patch-short", false, "suppress diff output"),
     Opt::optional(None, "stat", "width", false, "show diffstat"),
@@ -485,6 +486,7 @@ fn parse_walk_arguments(parsed: &ParsedArgs, log_mode: bool) -> Result<WalkOptio
             ParsedToken::Option(option) => {
                 let value = option_value(option);
                 match option.name.as_str() {
+                    "graph" => {}
                     "all" => options.all = !option.negated,
                     "first-parent" => options.first_parent = !option.negated,
                     "reverse" => options.reverse = !option.negated,

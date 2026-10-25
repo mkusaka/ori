@@ -120,6 +120,155 @@ fn word_diff_accepts_builtin_userdiff_patterns() {
 }
 
 #[test]
+fn forced_checkout_clears_interrupted_cherry_pick_state() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/file", b"initial\n")
+        .fixture("repo", &["add", "file"])
+        .fixture("repo", &["commit", "-q", "-m", "initial"])
+        .fixture("repo", &["branch", "initial"])
+        .write("repo/file", b"base\n")
+        .fixture("repo", &["add", "file"])
+        .fixture("repo", &["commit", "-q", "-m", "base"])
+        .write("repo/file", b"picked\n")
+        .fixture("repo", &["add", "file"])
+        .fixture("repo", &["commit", "-q", "-m", "picked"])
+        .fixture("repo", &["branch", "picked"])
+        .fixture("repo", &["config", "advice.mergeConflict", "false"])
+        .fixture("repo", &["checkout", "-q", "initial"]);
+
+    t.both("repo", &["cherry-pick", "picked"]);
+    t.both("repo", &["checkout", "-q", "-f", "initial"]);
+    t.both("repo", &["cherry-pick", "picked"]);
+}
+
+#[test]
+fn merge_rejects_incompatible_squash_options() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/file", b"base\n")
+        .fixture("repo", &["add", "file"])
+        .fixture("repo", &["commit", "-q", "-m", "base"])
+        .fixture("repo", &["branch", "side"])
+        .write("repo/file", b"main\n")
+        .fixture("repo", &["commit", "-qam", "main"])
+        .fixture("repo", &["switch", "-q", "side"])
+        .write("repo/file", b"side\n")
+        .fixture("repo", &["commit", "-qam", "side"])
+        .fixture("repo", &["switch", "-q", "main"]);
+
+    t.both("repo", &["merge", "--squash", "--no-ff", "side"]);
+    t.both("repo", &["merge", "--no-ff", "--squash", "side"]);
+    t.both("repo", &["merge", "--squash", "--commit", "side"]);
+    t.both("repo", &["merge", "--commit", "--squash", "side"]);
+}
+
+#[test]
+fn merge_tree_quiet_suppresses_conflicted_tree_output() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/file", b"base\n")
+        .fixture("repo", &["add", "file"])
+        .fixture("repo", &["commit", "-q", "-m", "base"])
+        .fixture("repo", &["switch", "-q", "-c", "side"])
+        .write("repo/file", b"side\n")
+        .fixture("repo", &["commit", "-qam", "side"])
+        .fixture("repo", &["switch", "-q", "main"])
+        .write("repo/file", b"main\n")
+        .fixture("repo", &["commit", "-qam", "main"]);
+
+    t.fixture("repo", &["gc", "--quiet"]);
+    let objects_before = t.both("repo", &["count-objects"]).stdout;
+    let result = t.both(
+        "repo",
+        &["merge-tree", "--write-tree", "--quiet", "main", "side"],
+    );
+    assert_eq!(result.code, Some(1));
+    assert!(result.stdout.is_empty());
+    assert_eq!(t.both("repo", &["count-objects"]).stdout, objects_before);
+}
+
+#[test]
+fn reset_clears_cherry_pick_head() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/file", b"base\n")
+        .fixture("repo", &["add", "file"])
+        .fixture("repo", &["commit", "-q", "-m", "base"])
+        .fixture("repo", &["branch", "base"])
+        .write("repo/file", b"picked\n")
+        .fixture("repo", &["commit", "-qam", "picked"])
+        .fixture("repo", &["branch", "picked"])
+        .fixture("repo", &["checkout", "-q", "base"])
+        .write("repo/file", b"other\n")
+        .fixture("repo", &["commit", "-qam", "other"])
+        .fixture("repo", &["branch", "other"])
+        .fixture("repo", &["config", "advice.mergeConflict", "false"])
+        .fixture("repo", &["checkout", "-q", "other"]);
+
+    t.both("repo", &["cherry-pick", "picked"]);
+    t.both("repo", &["reset", "--quiet"]);
+    t.both(
+        "repo",
+        &["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"],
+    );
+}
+
+#[test]
+fn cherry_pick_no_commit_does_not_leave_cherry_pick_head() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/file", b"base\n")
+        .fixture("repo", &["add", "file"])
+        .fixture("repo", &["commit", "-q", "-m", "base"])
+        .fixture("repo", &["branch", "base"])
+        .write("repo/file", b"picked\n")
+        .fixture("repo", &["commit", "-qam", "picked"])
+        .fixture("repo", &["branch", "picked"])
+        .fixture("repo", &["checkout", "-q", "base"]);
+
+    t.both("repo", &["cherry-pick", "--no-commit", "picked"]);
+    t.both(
+        "repo",
+        &["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"],
+    );
+}
+
+#[test]
+fn interactive_rebase_empty_todo_fails_without_losing_worktree_changes() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/file", b"initial\n")
+        .fixture("repo", &["add", "file"])
+        .fixture("repo", &["commit", "-q", "-m", "initial"])
+        .write("repo/file", b"later\n")
+        .fixture("repo", &["commit", "-qam", "later"])
+        .write("repo/editor.sh", b"#!/bin/sh\n: > \"$1\"\n")
+        .chmod("repo/editor.sh", 0o755)
+        .fixture("repo", &["config", "sequence.editor", "./editor.sh"])
+        .write("repo/file", b"uncommitted\n");
+
+    t.both("repo", &["rebase", "-i", "--autostash", "HEAD^"]);
+    t.both("repo", &["status", "--short"]);
+}
+
+#[test]
+fn interactive_rebase_editor_failure_preserves_worktree_changes() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/file", b"initial\n")
+        .fixture("repo", &["add", "file"])
+        .fixture("repo", &["commit", "-q", "-m", "initial"])
+        .write("repo/file", b"later\n")
+        .fixture("repo", &["commit", "-qam", "later"])
+        .fixture("repo", &["config", "sequence.editor", "false"])
+        .write("repo/file", b"uncommitted\n");
+
+    t.both("repo", &["rebase", "-i", "--autostash", "HEAD^"]);
+    t.both("repo", &["status", "--short"]);
+}
+
+#[test]
 fn diff_rejects_invalid_inter_hunk_context_configuration() {
     let t = Twin::new();
     t.fixture("", &["init", "-q", "repo"])
@@ -229,4 +378,121 @@ fn pack_refs_preserves_headerless_existing_refs_when_pruning() {
     t.both("repo", &["update-ref", "-d", "refs/heads/other"]);
     let main_ref = format!("refs/heads/{branch}");
     t.both("repo", &["rev-parse", &main_ref]);
+}
+
+#[test]
+fn checkout_head_does_not_detach_or_report_a_switch_in_a_superproject() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .mkdir("repo/submodule")
+        .fixture("repo/submodule", &["init", "-q", "-b", "main"])
+        .write("repo/submodule/file", b"first\n")
+        .fixture("repo/submodule", &["add", "file"])
+        .fixture("repo/submodule", &["commit", "-q", "-m", "first"])
+        .fixture("repo", &["add", "submodule"])
+        .fixture("repo", &["commit", "-q", "-m", "superproject"])
+        .fixture("repo", &["config", "diff.ignoreSubmodules", "none"])
+        .fixture(
+            "repo",
+            &[
+                "config",
+                "-f",
+                ".gitmodules",
+                "submodule.submodule.path",
+                "submodule",
+            ],
+        )
+        .fixture(
+            "repo",
+            &[
+                "config",
+                "-f",
+                ".gitmodules",
+                "submodule.submodule.ignore",
+                "untracked",
+            ],
+        )
+        .write("repo/submodule/untracked", b"untracked\n");
+
+    t.both("repo", &["checkout", "HEAD"]);
+    t.both("repo", &["symbolic-ref", "HEAD"]);
+}
+
+#[test]
+fn checkout_prefers_a_local_branch_over_a_same_named_tag() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/base", b"base\n")
+        .fixture("repo", &["add", "base"])
+        .fixture("repo", &["commit", "-q", "-m", "base"])
+        .fixture("repo", &["switch", "-c", "side"])
+        .write("repo/side", b"side\n")
+        .fixture("repo", &["add", "side"])
+        .fixture("repo", &["commit", "-q", "-m", "side"])
+        .fixture("repo", &["switch", "main"])
+        .fixture("repo", &["tag", "both", "side"])
+        .fixture("repo", &["branch", "both", "main"]);
+
+    t.both("repo", &["checkout", "both"]);
+    assert_eq!(
+        t.both("repo", &["symbolic-ref", "HEAD"]).stdout.trim(),
+        "refs/heads/both"
+    );
+}
+
+#[test]
+fn switch_requires_detach_for_a_commit_expression_even_when_advice_is_disabled() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/file", b"contents\n")
+        .fixture("repo", &["add", "file"])
+        .fixture("repo", &["commit", "-q", "-m", "initial"]);
+
+    t.both("repo", &["switch", "main^{commit}"]);
+    t.fixture("repo", &["config", "advice.suggestDetachingHead", "false"]);
+    t.both("repo", &["switch", "main^{commit}"]);
+}
+
+#[test]
+fn orphan_switch_with_discard_changes_clears_the_index() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/tracked", b"tracked\n")
+        .fixture("repo", &["add", "tracked"])
+        .fixture("repo", &["commit", "-q", "-m", "initial"])
+        .write("repo/untracked", b"untracked\n");
+
+    t.both(
+        "repo",
+        &["switch", "--discard-changes", "--orphan", "orphan"],
+    );
+    assert_eq!(t.both("repo", &["ls-files"]).stdout, "");
+}
+
+#[test]
+fn merge_rejects_an_incompatible_configured_octopus_strategy() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/base", b"base\n")
+        .fixture("repo", &["add", "base"])
+        .fixture("repo", &["commit", "-q", "-m", "base"])
+        .fixture("repo", &["branch", "c2"])
+        .fixture("repo", &["branch", "c3"])
+        .fixture("repo", &["switch", "c2"])
+        .write("repo/c2", b"c2\n")
+        .fixture("repo", &["add", "c2"])
+        .fixture("repo", &["commit", "-q", "-m", "c2"])
+        .fixture("repo", &["switch", "main"])
+        .fixture("repo", &["switch", "c3"])
+        .write("repo/c3", b"c3\n")
+        .fixture("repo", &["add", "c3"])
+        .fixture("repo", &["commit", "-q", "-m", "c3"])
+        .fixture("repo", &["switch", "main"])
+        .fixture("repo", &["config", "pull.octopus", "recursive"]);
+
+    let original_head = t.both("repo", &["rev-parse", "HEAD"]).stdout;
+    let outcome = t.both("repo", &["merge", "c2", "c3"]);
+    assert_eq!(outcome.code, Some(2));
+    assert_eq!(t.both("repo", &["rev-parse", "HEAD"]).stdout, original_head);
+    t.assert_same_state("repo");
 }

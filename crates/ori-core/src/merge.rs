@@ -185,13 +185,14 @@ pub fn merge_commits(
         let base_name = bases[0].to_hex();
         effective_options.labels[1] = base_name.as_bytes()[..7.min(base_name.len())].to_vec();
     }
-    merge_tree_ids(
+    let result = merge_tree_ids(
         repo,
         base_tree,
         commit_tree(repo, ours)?,
         commit_tree(repo, theirs)?,
         &effective_options,
-    )
+    )?;
+    Ok(result)
 }
 
 /// Merge commits for cherry-pick/revert/rebase. The selected parent-to-commit
@@ -205,6 +206,9 @@ pub fn pick_commit(
     options: &MergeOptions,
 ) -> Result<MergeResult> {
     let picked = crate::revision::read_commit(repo, commit)?;
+    if picked.parents.len() > 1 && mainline.is_none() {
+        return Err(Error::fatal("commit is a merge but no -m option was given"));
+    }
     let parent_number = mainline.unwrap_or(1);
     let parent = if picked.parents.is_empty() && parent_number == 1 {
         None
@@ -285,7 +289,7 @@ pub fn merge_tree_ids(
     merge_snapshots(repo, &base, &ours, &theirs, options)
 }
 
-fn virtual_merge_base(
+pub fn virtual_merge_base(
     repo: &Repository,
     bases: &[ObjectId],
     options: &MergeOptions,
@@ -343,10 +347,66 @@ fn merge_snapshots(
     let mut messages = Vec::new();
     let mut handled_ours = BTreeSet::<Vec<u8>>::new();
     let mut handled_theirs = BTreeSet::<Vec<u8>>::new();
+    let mut collided_rename_sources = BTreeSet::<Vec<u8>>::new();
+    for (our_source, our_dest) in &our_renames {
+        for (their_source, their_dest) in &their_renames {
+            if our_source == their_source || our_dest != their_dest {
+                continue;
+            }
+            let (Some(our_entry), Some(their_entry)) = (ours.get(our_dest), theirs.get(their_dest))
+            else {
+                continue;
+            };
+            collided_rename_sources.insert(our_source.clone());
+            collided_rename_sources.insert(their_source.clone());
+            handled_ours.insert(our_dest.clone());
+            handled_theirs.insert(their_dest.clone());
+            if equivalent(our_entry, their_entry) {
+                auto.insert(our_dest.clone(), our_entry.clone());
+                continue;
+            }
+            let merged = merge_file::merge_file(
+                &our_entry.data,
+                b"",
+                &their_entry.data,
+                &merge_file::MergeOptions {
+                    style: options.conflict_style,
+                    favor: options.favor,
+                    marker_size: options.marker_size,
+                    labels: options.labels.clone(),
+                    diff: options.diff.clone(),
+                },
+            )?;
+            auto.insert(
+                our_dest.clone(),
+                make_blob_entry(repo, our_dest, our_entry.mode, merged.content)?,
+            );
+            stages.push(to_index_entry(our_entry, 2));
+            stages.push(to_index_entry(their_entry, 3));
+            let message = format!(
+                "CONFLICT (rename/rename): both sides renamed files to {}.",
+                display(our_dest)
+            )
+            .into_bytes();
+            conflicts.push(ConflictDescription {
+                kind: ConflictKind::AddAdd,
+                paths: vec![our_dest.clone()],
+                message: message.clone(),
+            });
+            messages.push(MergeMessage {
+                kind: b"CONFLICT (rename/rename)".to_vec(),
+                paths: vec![our_dest.clone()],
+                message,
+            });
+        }
+    }
     let mut all_base_paths = base.keys().cloned().collect::<Vec<_>>();
     all_base_paths.sort();
 
     for base_path in &all_base_paths {
+        if collided_rename_sources.contains(base_path) {
+            continue;
+        }
         let base_entry = &base[base_path];
         let our_path = our_renames
             .get(base_path)
@@ -412,7 +472,7 @@ fn merge_snapshots(
             continue;
         }
 
-        let output_path = if our_entry.is_some() {
+        let output_path = if our_path != *base_path {
             our_path.clone()
         } else {
             their_path.clone()
@@ -1046,7 +1106,7 @@ fn commit_tree(repo: &Repository, commit: ObjectId) -> Result<ObjectId> {
     Ok(crate::revision::read_commit(repo, commit)?.tree)
 }
 
-fn empty_tree(repo: &Repository) -> Result<ObjectId> {
+pub fn empty_tree(repo: &Repository) -> Result<ObjectId> {
     repo.write_object(&GitObject {
         kind: ObjectKind::Tree,
         data: Vec::new(),
@@ -1313,6 +1373,34 @@ fn detect_file_directory_conflicts(
             });
         }
     }
+}
+
+/// Recompute work-tree updates relative to the original checked-out tree after
+/// folding several merge heads into one synthetic result.
+pub fn reset_worktree_update_base(
+    repo: &Repository,
+    result: &mut MergeResult,
+    current_tree: ObjectId,
+) -> Result<()> {
+    let current = tree_diff::tree_snapshot(repo, &current_tree.to_hex())?;
+    let mut paths = BTreeSet::new();
+    paths.extend(current.keys().cloned());
+    paths.extend(result.merged_entries.keys().cloned());
+    result.worktree_updates = paths
+        .into_iter()
+        .filter_map(|path| {
+            let old = current.get(&path);
+            let new = result.merged_entries.get(&path);
+            (old.map(|entry| (&entry.mode, &entry.oid, &entry.data))
+                != new.map(|entry| (&entry.mode, &entry.oid, &entry.data)))
+            .then(|| WorktreeUpdate {
+                path,
+                entry: new.map(|entry| to_index_entry(entry, 0)),
+                data: new.map(|entry| entry.data.clone()),
+            })
+        })
+        .collect();
+    Ok(())
 }
 
 /// Safely apply a merge result to the current index and working tree. Dirty or
