@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use ori_core::config::Config;
+use ori_core::config::{Config, is_true};
+use ori_core::ignore::IgnoreOptions;
 use ori_core::object::ObjectKind;
 use ori_core::pathspec::{GlobalPathspecFlags, Pathspec};
 use ori_core::repo::Repository;
 use ori_core::tree_diff;
+use ori_core::walk::{EntryKind, WalkOptions, WorktreeIgnoreFiles, walk_worktree};
 use ori_core::worktree::{os_bytes, worktree_path};
 use ori_core::{Error, Result};
 
@@ -305,20 +306,49 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     let prefix = os_bytes(prefix_path.as_os_str());
     let mut files = BTreeMap::<Vec<u8>, Vec<u8>>::new();
     if parsed.is_set("no-index") || parsed.is_set("untracked") {
-        let mut worktree_files = Vec::new();
-        collect_files(root, Path::new(""), &mut worktree_files);
+        let no_index = parsed.is_set("no-index");
+        let index = if no_index {
+            Vec::new()
+        } else {
+            repo.read_index()?.entries
+        };
+        let ignore_files = WorktreeIgnoreFiles::new(root);
+        let ignore_options = IgnoreOptions {
+            git_dir: os_bytes(repo.git_dir.as_os_str()).to_vec(),
+            ..IgnoreOptions::default()
+        };
+        let walked = walk_worktree(
+            root,
+            &index,
+            (!no_index).then_some(&ignore_files as &dyn ori_core::ignore::IgnoreFileProvider),
+            (!no_index).then_some(&ignore_options),
+            WalkOptions {
+                ignore_case: config
+                    .value("core.ignorecase")
+                    .map(is_true)
+                    .unwrap_or(false),
+                prune_ignored_directories: !no_index,
+                skip_git_entries: true,
+                current_git_dir: Some(&repo.git_dir),
+                ..WalkOptions::default()
+            },
+            super::worktree::warn_unreadable_directory,
+        )?;
         let spec = Pathspec::parse(
             &paths,
             prefix,
             os_bytes(root.as_os_str()),
             GlobalPathspecFlags::from_environment(),
         )?;
-        for path in worktree_files {
-            if !paths.is_empty() && spec.match_path(&path, None).is_none() {
+        for entry in walked {
+            if entry.kind != EntryKind::File || (!no_index && !entry.untracked) {
                 continue;
             }
-            if let Ok(data) = fs::read(worktree_path(root, &path)) {
-                files.insert(path, data);
+            if !paths.is_empty() && spec.match_path(&entry.path, None).is_none() {
+                continue;
+            }
+            if let Ok(data) = fs::read(worktree_path(root, &entry.path)) {
+                files.insert(entry.path, data);
             }
         }
     } else if let Some(oid) = revision_oid {
@@ -500,23 +530,6 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     }
 }
 
-fn collect_files(root: &Path, rel: &Path, out: &mut Vec<Vec<u8>>) {
-    let Ok(entries) = fs::read_dir(root.join(rel)) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name == OsStr::new(".git") {
-            continue;
-        }
-        let child = rel.join(name);
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            collect_files(root, &child, out);
-        } else if entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            out.push(os_bytes(child.as_os_str()).to_vec());
-        }
-    }
-}
 fn valid_pattern(pattern: &[u8]) -> bool {
     let mut bracket = false;
     let mut escaped = false;

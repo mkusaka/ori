@@ -8,6 +8,7 @@ use ori_core::config::{Config, is_true, write_lockfile};
 use ori_core::fsync::{self, Component as FsyncComponent, Policy as FsyncPolicy};
 use ori_core::index::{EntryFlags, Index, IndexEntry, IndexExtension};
 use ori_core::repo::Repository;
+use ori_core::walk::{EntryKind, WalkOptions, walk_worktree};
 use ori_core::wildmatch::{WM_PATHNAME, wildmatch};
 use ori_core::worktree::{
     WorktreeConversion, apply_stat, checkout_blob, entry_matches_worktree, os_bytes,
@@ -223,11 +224,22 @@ fn clean(repo: &Repository, root: &Path, parsed: &ParsedArgs) -> Result<()> {
         .iter()
         .map(|entry| entry.path.clone())
         .collect::<BTreeSet<_>>();
-    let paths = super::worktree::scan_paths(root)?;
+    let paths = walk_worktree(
+        root,
+        &index.entries,
+        None,
+        None,
+        WalkOptions {
+            skip_git_entries: true,
+            current_git_dir: Some(&repo.git_dir),
+            ..WalkOptions::default()
+        },
+        super::worktree::warn_unreadable_directory,
+    )?;
     let mut directories = paths
         .iter()
-        .filter(|(_, is_dir)| *is_dir)
-        .map(|(path, _)| path.clone())
+        .filter(|entry| entry.kind == EntryKind::Directory)
+        .map(|entry| entry.path.clone())
         .collect::<Vec<_>>();
     directories.sort_by(|left, right| left.len().cmp(&right.len()).then(left.cmp(right)));
     let mut selected = Vec::<Vec<u8>>::new();
@@ -241,13 +253,13 @@ fn clean(repo: &Repository, root: &Path, parsed: &ParsedArgs) -> Result<()> {
         let prefix = [directory.as_slice(), b"/"].concat();
         let files = paths
             .iter()
-            .filter(|(path, is_dir)| !*is_dir && path.starts_with(&prefix))
+            .filter(|entry| entry.kind != EntryKind::Directory && entry.path.starts_with(&prefix))
             .collect::<Vec<_>>();
         if files.is_empty()
             || !tracked.iter().any(|path| path.starts_with(&prefix))
-            || files
-                .iter()
-                .any(|(path, _)| tracked.contains(path) || matches_rules(&rules, path, cone))
+            || files.iter().any(|entry| {
+                tracked.contains(&entry.path) || matches_rules(&rules, &entry.path, cone)
+            })
             || tracked
                 .iter()
                 .any(|path| path.starts_with(&prefix) && worktree_path(root, path).exists())
@@ -262,13 +274,13 @@ fn clean(repo: &Repository, root: &Path, parsed: &ParsedArgs) -> Result<()> {
     if verbose {
         for directory in &selected {
             let prefix = [directory.as_slice(), b"/"].concat();
-            for (path, is_dir) in &paths {
-                if !is_dir
-                    && path.starts_with(&prefix)
-                    && !tracked.contains(path)
-                    && !matches_rules(&rules, path, cone)
+            for entry in &paths {
+                if entry.kind != EntryKind::Directory
+                    && entry.path.starts_with(&prefix)
+                    && !tracked.contains(&entry.path)
+                    && !matches_rules(&rules, &entry.path, cone)
                 {
-                    output.insert(path.clone());
+                    output.insert(entry.path.clone());
                 }
             }
         }

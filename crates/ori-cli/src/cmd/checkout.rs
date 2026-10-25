@@ -989,6 +989,15 @@ fn reset_impl(parsed: ParsedArgs) -> Result<()> {
         }
         return Ok(());
     }
+    if source.is_none()
+        && mode == "--mixed"
+        && ori_core::commit::head_branch(&repo).is_some()
+        && repo.resolve_ref("HEAD").is_err()
+    {
+        index.entries.clear();
+        repo.write_index(&index)?;
+        return Ok(());
+    }
     let target = ori_core::revision::resolve(
         &repo,
         &format!("{}^{{commit}}", source.as_deref().unwrap_or("HEAD")),

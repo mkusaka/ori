@@ -44,6 +44,17 @@ fn index_cacheinfo_and_stdin_modes_are_supported() {
 }
 
 #[test]
+fn reset_without_head_clears_the_index_and_keeps_worktree_files() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"])
+        .write("repo/file", b"staged before the first commit\n");
+    t.both("repo", &["add", "file"]);
+    t.both("repo", &["reset"]);
+    assert_eq!(t.both("repo", &["ls-files"]).stdout, "");
+    t.assert_same_state("repo");
+}
+
+#[test]
 fn checkout_index_write_tree_and_read_tree_round_trip() {
     let twin = Twin::new();
     twin.fixture("", &["init", "-q"])
@@ -296,4 +307,196 @@ fn clean_warns_about_unreadable_directories_and_continues() {
     t.mkdir("repo/foobar");
     t.both("repo", &["clean", "-df", "foobar"]);
     t.assert_same_state("repo");
+}
+
+#[test]
+fn worktree_walk_treats_nested_repositories_as_gitlinks_even_with_gitfiles() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"]);
+    t.fixture(
+        "repo",
+        &["init", "-q", "--separate-git-dir=../nested.git", "nested"],
+    );
+    t.write("repo/nested/child", b"nested content\n");
+    t.both("repo", &["status", "--short", "--untracked-files=all"]);
+    t.both("repo", &["ls-files", "--others", "--exclude-standard"]);
+    t.both("repo", &["clean", "-dfn"]);
+}
+
+#[test]
+fn add_and_commit_nested_gitlink_without_reading_it_as_a_blob() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"]);
+    t.mkdir("repo/nested");
+    t.fixture("repo/nested", &["init", "-q"]);
+    t.write("repo/nested/file", b"nested content\n");
+    t.fixture("repo/nested", &["add", "file"]);
+    t.fixture("repo/nested", &["commit", "-q", "-m", "nested"]);
+    t.fixture("repo", &["add", "."]);
+    t.both("repo", &["ls-files", "--stage"]);
+    t.both("repo", &["commit", "-m", "outer"]);
+}
+
+#[test]
+fn worktree_walk_honors_core_ignorecase_for_index_membership() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"])
+        .write("repo/Foo", b"same\n");
+    t.fixture("repo", &["add", "Foo"]);
+    t.fixture("repo", &["commit", "-q", "-m", "tracked"]);
+    t.fixture("repo", &["config", "core.ignorecase", "true"]);
+    t.write("repo/foo", b"same\n");
+    t.both("repo", &["status", "--short", "--untracked-files=all"]);
+    t.both("repo", &["ls-files", "--others", "--exclude-standard"]);
+}
+
+#[test]
+fn worktree_walk_respects_status_untracked_modes_and_directory_collapse() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"])
+        .write("repo/dir/a", b"a\n")
+        .write("repo/dir/sub/b", b"b\n")
+        .mkdir("repo/empty");
+    assert_eq!(t.both("repo", &["status", "--short"]).stdout, "?? dir/\n");
+    assert_eq!(
+        t.both("repo", &["status", "--short", "-uall"]).stdout,
+        "?? dir/a\n?? dir/sub/b\n"
+    );
+    t.fixture("repo", &["config", "status.showUntrackedFiles", "no"]);
+    assert_eq!(t.both("repo", &["status", "--short"]).stdout, "");
+    assert_eq!(
+        t.both("repo", &["status", "--short", "-uall"]).stdout,
+        "?? dir/a\n?? dir/sub/b\n"
+    );
+    assert_eq!(
+        t.both(
+            "repo",
+            &["ls-files", "--others", "--exclude-standard", "--directory"]
+        )
+        .stdout,
+        "dir/\nempty/\n"
+    );
+    assert_eq!(
+        t.both(
+            "repo",
+            &[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--directory",
+                "--no-empty-directory",
+            ]
+        )
+        .stdout,
+        "dir/\n"
+    );
+}
+
+#[test]
+fn ls_files_collapses_ignored_directories_around_tracked_paths() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"])
+        .write("repo/.gitignore", b"ignored/\n");
+    t.fixture("repo", &["add", ".gitignore"]);
+    t.mkdir("repo/ignored/empty");
+    let directory = [
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+    ];
+    assert_eq!(t.both("repo", &directory).stdout, "ignored/\n");
+    let no_empty = [
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+        "--no-empty-directory",
+    ];
+    assert_eq!(t.both("repo", &no_empty).stdout, "");
+    t.write("repo/ignored/tracked", b"tracked\n");
+    t.fixture("repo", &["add", "-f", "ignored/tracked"]);
+    assert_eq!(t.both("repo", &directory).stdout, "ignored/empty/\n");
+    assert_eq!(t.both("repo", &no_empty).stdout, "");
+}
+
+#[test]
+fn status_reports_ignored_directories_without_descending_even_in_all_mode() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"])
+        .write("repo/.gitignore", b"ignored/\n")
+        .write("repo/ignored/sub/.gitignore", b"!keep\n")
+        .write("repo/ignored/sub/keep", b"ignored by parent\n");
+    assert_eq!(
+        t.both("repo", &["status", "--short", "--ignored=matching"])
+            .stdout,
+        "?? .gitignore\n!! ignored/\n"
+    );
+    assert_eq!(
+        t.both(
+            "repo",
+            &["status", "--short", "--ignored=matching", "-uall"]
+        )
+        .stdout,
+        "?? .gitignore\n!! ignored/\n"
+    );
+    assert_eq!(
+        t.both(
+            "repo",
+            &["ls-files", "--others", "--ignored", "--exclude-standard",]
+        )
+        .stdout,
+        "ignored/sub/.gitignore\nignored/sub/keep\n"
+    );
+}
+
+#[test]
+fn clean_preserves_ignored_contents_unless_the_mode_includes_them() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"])
+        .write("repo/.gitignore", b"d/ignored\n")
+        .write("repo/d/ignored", b"ignored\n")
+        .write("repo/d/loose", b"untracked\n");
+    assert_eq!(
+        t.both("repo", &["clean", "-fdn"]).stdout,
+        "Would remove .gitignore\nWould remove d/loose\n"
+    );
+    assert_eq!(
+        t.both("repo", &["clean", "-fdXn"]).stdout,
+        "Would remove d/ignored\n"
+    );
+    assert_eq!(
+        t.both("repo", &["clean", "-fdxn"]).stdout,
+        "Would remove .gitignore\nWould remove d/\n"
+    );
+}
+
+#[test]
+fn worktree_walk_does_not_follow_symlinks_to_directories() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"])
+        .write("repo/target/inside", b"target\n");
+    let oid = t
+        .both_stdin("repo", &["hash-object", "-w", "--stdin"], b"target")
+        .stdout
+        .trim()
+        .to_owned();
+    t.fixture(
+        "repo",
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{oid},link"),
+        ],
+    );
+    t.fixture("repo", &["checkout-index", "-f", "--", "link"]);
+    t.fixture("repo", &["read-tree", "--empty"]);
+    assert_eq!(
+        t.both("repo", &["status", "--short", "--untracked-files=all"])
+            .stdout,
+        "?? link\n?? target/inside\n"
+    );
 }
