@@ -80,7 +80,6 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         .open(&lock_path)
         .map_err(|_| Error::fatal("gc is already running on this repository"))?;
     writeln!(lock, "{}", std::process::id()).map_err(|error| error.to_string())?;
-    lock.sync_all().map_err(|error| error.to_string())?;
     let _lock = GcLock(lock_path);
 
     let mut repack = ParsedArgs::default();
