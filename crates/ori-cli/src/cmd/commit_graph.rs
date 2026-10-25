@@ -30,7 +30,13 @@ pub(super) const OPTIONS: &[Opt] = &[
         false,
         "read commit ids from standard input",
     ),
-    Opt::boolean(None, "split", false, "write a split commit graph"),
+    Opt::optional(
+        None,
+        "split",
+        "strategy",
+        false,
+        "write a split commit graph",
+    ),
     Opt::boolean(None, "append", false, "append to the existing graph"),
     Opt::boolean(None, "progress", true, "show progress"),
     Opt::boolean(Some('h'), "help", false, "show the help"),
@@ -59,8 +65,16 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     let path = directory.join("info/commit-graph");
     match command {
         "write" => {
-            if parsed.is_set("split") || parsed.is_set("append") {
-                return Err(Error::fatal("split commit-graph writing is not supported"));
+            let split = parsed
+                .options
+                .iter()
+                .rev()
+                .find(|option| option.name == "split" && !option.negated);
+            let split_strategy = split
+                .and_then(|option| option.value.as_deref())
+                .map(|value| value.to_string_lossy());
+            if parsed.is_set("append") {
+                return Err(Error::fatal("append commit-graph writing is not supported"));
             }
             let commits = if parsed.is_set("stdin-commits") {
                 use std::io::Read;
@@ -89,12 +103,24 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
                 let roots = repo.enumerate_refs()?.into_values().collect::<Vec<_>>();
                 ori_core::revision::reachable_commits(&repo, &roots, false)?
             };
-            let graph = encode_graph(&commits, repo.hash)?;
-            write_lockfile(&path, &graph)?;
+            if split.is_some() && split_strategy.as_deref() != Some("replace") {
+                write_split_incremental(&directory, &path, &commits, repo.hash)?;
+            } else {
+                let graph = encode_graph(&commits, repo.hash, &BTreeMap::new(), 0)?;
+                if split.is_some() {
+                    write_split_replace(&directory, &path, &graph, repo.hash)?;
+                } else {
+                    write_lockfile(&path, &graph)?;
+                }
+            }
         }
         "verify" => {
-            let bytes = fs::read(&path).map_err(|error| error.to_string())?;
-            verify_graph(&bytes, repo.hash)?;
+            if path.is_file() {
+                let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+                verify_graph(&bytes, repo.hash)?;
+            } else {
+                verify_split_graph(&directory, repo.hash)?;
+            }
         }
         _ => {
             return Err(Error::Usage(format!(
@@ -105,15 +131,151 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     Ok(())
 }
 
+fn write_split_replace(
+    objects_dir: &std::path::Path,
+    base_graph: &std::path::Path,
+    graph: &[u8],
+    hash: ori_core::hash::HashKind,
+) -> Result<()> {
+    let checksum_start = graph.len().saturating_sub(hash.size());
+    let checksum = ObjectId::from_bytes(hash, &graph[checksum_start..])?.to_hex();
+    let graph_dir = objects_dir.join("info/commit-graphs");
+    fs::create_dir_all(&graph_dir).map_err(|error| error.to_string())?;
+    write_lockfile(&graph_dir.join(format!("graph-{checksum}.graph")), graph)?;
+    write_lockfile(
+        &graph_dir.join("commit-graph-chain"),
+        format!("{checksum}\n").as_bytes(),
+    )?;
+    if base_graph.exists() {
+        fs::remove_file(base_graph).map_err(|error| error.to_string())?;
+    }
+    for entry in fs::read_dir(&graph_dir).map_err(|error| error.to_string())? {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if path.file_name().is_some_and(|name| {
+            name.to_string_lossy().starts_with("graph-")
+                && name.to_string_lossy().ends_with(".graph")
+                && name.to_string_lossy() != format!("graph-{checksum}.graph")
+        }) {
+            fs::remove_file(path).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn write_split_incremental(
+    objects_dir: &std::path::Path,
+    base_graph: &std::path::Path,
+    commits: &BTreeMap<ObjectId, Commit>,
+    hash: ori_core::hash::HashKind,
+) -> Result<()> {
+    let graph_dir = objects_dir.join("info/commit-graphs");
+    fs::create_dir_all(&graph_dir).map_err(|error| error.to_string())?;
+    let chain_path = graph_dir.join("commit-graph-chain");
+    let mut chain = if chain_path.is_file() {
+        fs::read_to_string(&chain_path)
+            .map_err(|error| error.to_string())?
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let mut base_positions = BTreeMap::new();
+    for entry in &chain {
+        let oid = ObjectId::from_hex(hash, entry)
+            .map_err(|_| Error::fatal("invalid commit-graph chain"))?;
+        let bytes = fs::read(graph_dir.join(format!("graph-{oid}.graph")))
+            .map_err(|error| error.to_string())?;
+        for commit in graph_commit_ids(&bytes, hash)? {
+            let position = u32::try_from(base_positions.len())
+                .map_err(|_| Error::fatal("commit graph has too many commits"))?;
+            base_positions.insert(commit, position);
+        }
+    }
+    let new_commits = commits
+        .iter()
+        .filter(|(oid, _)| !base_positions.contains_key(oid))
+        .map(|(oid, commit)| (*oid, commit.clone()))
+        .collect::<BTreeMap<_, _>>();
+    if new_commits.is_empty() {
+        return Ok(());
+    }
+    let layer_count =
+        u8::try_from(chain.len()).map_err(|_| Error::fatal("commit-graph chain is too long"))?;
+    let graph = encode_graph(&new_commits, hash, &base_positions, layer_count)?;
+    let checksum_start = graph.len().saturating_sub(hash.size());
+    let checksum = ObjectId::from_bytes(hash, &graph[checksum_start..])?.to_hex();
+    write_lockfile(&graph_dir.join(format!("graph-{checksum}.graph")), &graph)?;
+    chain.push(checksum);
+    write_lockfile(&chain_path, format!("{}\n", chain.join("\n")).as_bytes())?;
+    if base_graph.exists() {
+        fs::remove_file(base_graph).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn graph_commit_ids(bytes: &[u8], hash: ori_core::hash::HashKind) -> Result<Vec<ObjectId>> {
+    verify_graph(bytes, hash)?;
+    let count = usize::from(bytes[6]);
+    let trailer = bytes.len() - hash.size();
+    for index in 0..count {
+        let start = 8 + index * 12;
+        let id: [u8; 4] = bytes[start..start + 4].try_into().unwrap();
+        let offset = u64::from_be_bytes(bytes[start + 4..start + 12].try_into().unwrap()) as usize;
+        let next_offset = if index + 1 == count {
+            trailer
+        } else {
+            u64::from_be_bytes(bytes[start + 16..start + 24].try_into().unwrap()) as usize
+        };
+        if &id == b"OIDL" {
+            let data = &bytes[offset..next_offset];
+            if !data.len().is_multiple_of(hash.size()) {
+                return Err(Error::fatal("invalid OIDL chunk length"));
+            }
+            return data
+                .chunks_exact(hash.size())
+                .map(|oid| ObjectId::from_bytes(hash, oid))
+                .collect::<Result<Vec<_>>>();
+        }
+    }
+    Err(Error::fatal("missing OIDL chunk"))
+}
+
+fn verify_split_graph(objects_dir: &std::path::Path, hash: ori_core::hash::HashKind) -> Result<()> {
+    let graph_dir = objects_dir.join("info/commit-graphs");
+    let chain = fs::read_to_string(graph_dir.join("commit-graph-chain"))
+        .map_err(|error| error.to_string())?;
+    let entries = chain.lines().collect::<Vec<_>>();
+    if entries.is_empty() {
+        return Err(Error::fatal("invalid commit-graph chain"));
+    }
+    for entry in entries {
+        let oid = ObjectId::from_hex(hash, entry)
+            .map_err(|_| Error::fatal("invalid commit-graph chain"))?;
+        let path = graph_dir.join(format!("graph-{oid}.graph"));
+        let bytes = fs::read(path).map_err(|error| error.to_string())?;
+        verify_graph(&bytes, hash)?;
+        let trailer = &bytes[bytes.len() - hash.size()..];
+        if trailer != oid.as_bytes() {
+            return Err(Error::fatal("commit-graph chain checksum mismatch"));
+        }
+    }
+    Ok(())
+}
+
 fn encode_graph(
     commits: &BTreeMap<ObjectId, Commit>,
     hash: ori_core::hash::HashKind,
+    base_positions: &BTreeMap<ObjectId, u32>,
+    base_graph_count: u8,
 ) -> Result<Vec<u8>> {
     let ids = commits.keys().copied().collect::<Vec<_>>();
+    let base_count = u32::try_from(base_positions.len())
+        .map_err(|_| Error::fatal("commit graph has too many commits"))?;
     let positions = ids
         .iter()
         .enumerate()
-        .map(|(index, oid)| (*oid, index as u32))
+        .map(|(index, oid)| (*oid, base_count + index as u32))
         .collect::<BTreeMap<_, _>>();
     let mut generations = BTreeMap::new();
     let mut corrected_dates = BTreeMap::new();
@@ -202,6 +364,7 @@ fn encode_graph(
             .map(|parent| {
                 positions
                     .get(parent)
+                    .or_else(|| base_positions.get(parent))
                     .copied()
                     .ok_or_else(|| Error::fatal("commit graph parent is missing"))
             })
@@ -255,7 +418,7 @@ fn encode_graph(
         ori_core::hash::HashKind::Sha256 => 2,
     });
     output.push(count);
-    output.push(0);
+    output.push(base_graph_count);
     let lookup_end = 8 + (chunks.len() + 1) * 12;
     let mut offset = lookup_end;
     for (id, data) in &chunks {

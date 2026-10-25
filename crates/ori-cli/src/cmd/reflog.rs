@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use ori_core::config::Config;
 use ori_core::repo::Repository;
 use ori_core::{Error, Result};
 
@@ -270,24 +271,83 @@ fn expire(repo: &Repository, args: &[String], parsed: &ParsedArgs) -> Result<()>
     if !all && refs.is_empty() {
         return Err(usage("reflog expire requires --all or a ref"));
     }
-    let mut paths = if all {
+    let mut paths: Vec<PathBuf> = if all {
+        let root = repo.git_dir.join("logs");
         let mut list = Vec::new();
-        collect_files(
-            &repo.git_dir.join("logs"),
-            &repo.git_dir.join("logs"),
-            &mut list,
-        );
-        list
+        collect_files(&root, &root, &mut list);
+        list.into_iter().map(|path| root.join(path)).collect()
     } else {
         refs.into_iter().map(|r| log_path(repo, r)).collect()
     };
     paths.sort();
-    if expire_all && !dry_run {
-        for path in paths {
-            write_entries(&path, &[])?;
+    let config = Config::read_all(Some(repo))?;
+    let expiration = parsed
+        .value("expire")
+        .map(|value| value.to_string_lossy().into_owned())
+        .or_else(|| config.value("gc.reflogExpire").map(str::to_owned))
+        .unwrap_or_else(|| "90 days ago".to_owned());
+    let expire_at = reflog_expire_timestamp(&expiration)?;
+    for path in paths {
+        if !path.is_file() || dry_run {
+            continue;
         }
+        let contents = fs::read(&path).map_err(|error| error.to_string())?;
+        let mut retained = Vec::new();
+        for line in contents.split_inclusive(|byte| *byte == b'\n') {
+            if expire_all || reflog_timestamp(line).is_some_and(|timestamp| timestamp < expire_at) {
+                continue;
+            }
+            retained.extend_from_slice(line);
+        }
+        ori_core::refs::write_ref_lockfile(&path, &retained)?;
     }
     Ok(())
+}
+
+fn reflog_timestamp(line: &[u8]) -> Option<i64> {
+    let metadata = std::str::from_utf8(line.split(|byte| *byte == b'\t').next()?).ok()?;
+    let mut fields = metadata.split_whitespace().rev();
+    fields.next()?; // timezone
+    fields.next()?.parse().ok()
+}
+
+fn reflog_expire_timestamp(value: &str) -> Result<i64> {
+    if value == "all" {
+        return Ok(i64::MAX);
+    }
+    if value == "never" {
+        return Ok(i64::MIN);
+    }
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64
+    };
+    if value == "now" {
+        return Ok(now().saturating_add(1));
+    }
+    let words = value.split_whitespace().collect::<Vec<_>>();
+    let (amount, unit) = match words.as_slice() {
+        [duration] => duration.split_once('.'),
+        [amount, unit, "ago"] => Some((*amount, *unit)),
+        _ => None,
+    }
+    .ok_or_else(|| Error::fatal("invalid reflog expiration date"))?;
+    let amount = amount
+        .parse::<i64>()
+        .map_err(|_| Error::fatal("invalid reflog expiration date"))?;
+    let unit = unit.trim_end_matches(".ago").trim_end_matches('s');
+    let seconds = match unit {
+        "minute" => 60,
+        "hour" => 60 * 60,
+        "day" => 24 * 60 * 60,
+        "week" => 7 * 24 * 60 * 60,
+        "month" => 30 * 24 * 60 * 60,
+        "year" => 365 * 24 * 60 * 60,
+        _ => return Err(Error::fatal("invalid reflog expiration date")),
+    };
+    Ok(now().saturating_sub(amount.saturating_mul(seconds)))
 }
 
 fn drop_logs(repo: &Repository, refs: &[String], parsed: &ParsedArgs) -> Result<()> {

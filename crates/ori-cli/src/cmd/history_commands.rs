@@ -729,6 +729,9 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
                     .iter()
                     .any(|pattern| ref_name_matches(pattern, name))
         }));
+        if options.all {
+            include_names.push("HEAD".into());
+        }
     }
     if include_names.is_empty() {
         include_names.push("HEAD".into());
@@ -904,6 +907,9 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
     values.drain(..skip);
     if let Some(max) = options.max_count {
         values.truncate(max);
+    }
+    if options.all && options.max_parents == Some(0) {
+        values.sort_by_key(|value| std::cmp::Reverse(value.0));
     }
     Ok(values)
 }

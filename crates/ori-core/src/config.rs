@@ -38,6 +38,56 @@ pub struct Config {
     pub entries: Vec<ConfigEntry>,
 }
 
+/// Split a Git configuration command line using its quoting and escaping rules.
+pub fn split_cmdline(value: &str) -> Result<Vec<String>> {
+    let mut result = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut escape = false;
+    let mut started = false;
+    for ch in value.chars() {
+        if escape {
+            word.push(ch);
+            escape = false;
+            started = true;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escape = true;
+            started = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                word.push(ch);
+            }
+            started = true;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            started = true;
+        } else if ch.is_whitespace() {
+            if started {
+                result.push(std::mem::take(&mut word));
+                started = false;
+            }
+        } else {
+            word.push(ch);
+            started = true;
+        }
+    }
+    if quote.is_some() || escape {
+        return Err("unclosed quote".into());
+    }
+    if started {
+        result.push(word);
+    }
+    Ok(result)
+}
+
 impl Config {
     pub fn parse(
         contents: &str,

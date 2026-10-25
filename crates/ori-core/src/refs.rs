@@ -338,7 +338,7 @@ impl Repository {
         {
             return Ok(Some(self.git_dir.join(name)));
         }
-        if !valid_refname(name, false, false) {
+        if !name.starts_with("refs/") || !valid_refname(name, false, false) {
             return Ok(None);
         }
         let relative = name.strip_prefix("refs/").ok_or("invalid refname")?;

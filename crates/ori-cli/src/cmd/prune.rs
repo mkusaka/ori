@@ -63,7 +63,7 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     let expire = parsed
         .value("expire")
         .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "2 weeks ago".to_owned());
+        .unwrap_or_else(|| "now".to_owned());
     let expire_at = parse_expire(&expire)?;
     // Objects created recently are temporary roots; keep their dependency closure
     // to avoid racing an in-flight object-producing command.
@@ -124,7 +124,11 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
 
 fn parse_expire(value: &str) -> Result<i64> {
     if value == "now" {
-        return Ok(i64::MAX);
+        return Ok(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64
+            + 1);
     }
     if value == "never" {
         return Ok(i64::MIN);

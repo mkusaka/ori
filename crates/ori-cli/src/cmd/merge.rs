@@ -218,6 +218,15 @@ pub fn run(args: ParsedArgs) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     let config = Config::read_all(Some(&repo))?;
+    if let Some(branch) = head_branch(&repo)
+        && let Some(value) = config.value(&format!("branch.{branch}.mergeoptions"))
+    {
+        ori_core::config::split_cmdline(value).map_err(|_| {
+            Error::fatal(format!(
+                "Bad branch.{branch}.mergeoptions string: unclosed quote"
+            ))
+        })?;
+    }
     let configured_key = if targets.len() > 1 {
         "pull.octopus"
     } else {

@@ -2061,6 +2061,10 @@ fn run_receive_hook(
     command
         .current_dir(repo.worktree.as_deref().unwrap_or(&repo.git_dir))
         .env("GIT_DIR", &repo.git_dir)
+        .env(
+            "GIT_QUARANTINE_PATH",
+            repo.objects_dir().join("incoming-quarantine"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -2096,6 +2100,10 @@ fn run_update_hook(repo: &Repository, command: &PushCommand) -> Result<()> {
         .arg(command.old.to_string())
         .arg(command.new.to_string())
         .env("GIT_DIR", &repo.git_dir)
+        .env(
+            "GIT_QUARANTINE_PATH",
+            repo.objects_dir().join("incoming-quarantine"),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
