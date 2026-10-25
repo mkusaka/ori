@@ -165,7 +165,7 @@ fn parse_item(original: &[u8], global: GlobalPathspecFlags) -> Result<Item> {
     // Global literal mode treats even the magic introducer as path bytes.
     if global.literal {
         item.literal = true;
-        item.pattern = original.to_vec();
+        item.pattern = trim_trailing_slashes(original).to_vec();
         return Ok(item);
     }
 
@@ -226,8 +226,15 @@ fn parse_item(original: &[u8], global: GlobalPathspecFlags) -> Result<Item> {
         return Err(invalid_magic(word, original));
     }
 
-    item.pattern = raw_pattern.to_vec();
+    item.pattern = trim_trailing_slashes(raw_pattern).to_vec();
     Ok(item)
+}
+
+fn trim_trailing_slashes(path: &[u8]) -> &[u8] {
+    let Some(end) = path.iter().rposition(|byte| *byte != b'/') else {
+        return path;
+    };
+    &path[..end + 1]
 }
 
 fn invalid_magic(magic: &[u8], original: &[u8]) -> Error {
@@ -490,6 +497,19 @@ fn item_matches(item: &Item, path: &[u8]) -> Option<MatchKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailing_slashes_match_the_directory_entry() {
+        let pathspec = Pathspec::parse(
+            &[b"init/".to_vec()],
+            b"",
+            b"/repo",
+            GlobalPathspecFlags::default(),
+        )
+        .unwrap();
+        assert!(pathspec.match_path(b"init", None).is_some());
+        assert!(pathspec.match_path(b"init/file", None).is_some());
+    }
 
     #[test]
     fn resolves_parent_relative_pathspecs_against_subdirectory_prefix() {

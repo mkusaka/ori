@@ -63,7 +63,9 @@ pub fn tree_snapshot(repo: &Repository, treeish: &str) -> Result<BTreeMap<Vec<u8
 pub fn index_snapshot(repo: &Repository) -> Result<BTreeMap<Vec<u8>, DiffEntry>> {
     let mut out = BTreeMap::new();
     for entry in repo.read_index()?.entries {
-        let data = if entry.stage() != 0 || entry.mode & 0o170000 == 0o160000 {
+        let data = if entry.mode & 0o170000 == 0o160000 {
+            format!("Subproject commit {}\n", entry.oid).into_bytes()
+        } else if entry.stage() != 0 {
             entry.oid.as_bytes().to_vec()
         } else if entry.flags.intent_to_add {
             Vec::new()
@@ -100,20 +102,19 @@ pub fn worktree_snapshot(
     let mut out = BTreeMap::new();
     for path in paths {
         let full = worktree_path(root, &path);
-        if let Some(&mode) = gitlinks.get(&path) {
-            if let Ok(submodule) = Repository::open_worktree(&full)
-                && let Ok(oid) = submodule.resolve_ref("HEAD")
-            {
-                out.insert(
-                    path.clone(),
-                    DiffEntry {
-                        path,
-                        mode,
-                        oid,
-                        data: oid.as_bytes().to_vec(),
-                    },
-                );
-            }
+        if let Ok(submodule) = Repository::open_worktree(&full)
+            && let Ok(oid) = submodule.resolve_ref("HEAD")
+        {
+            let mode = gitlinks.get(&path).copied().unwrap_or(0o160000);
+            out.insert(
+                path.clone(),
+                DiffEntry {
+                    path,
+                    mode,
+                    oid,
+                    data: format!("Subproject commit {oid}\n").into_bytes(),
+                },
+            );
             continue;
         }
         let Ok((data, mode, _)) = read_worktree_file(&full, filemode, symlinks) else {
@@ -358,7 +359,7 @@ fn flatten(
                     mode: e.mode,
                     oid: e.oid,
                     data: if e.mode & 0o170000 == 0o160000 {
-                        e.oid.as_bytes().to_vec()
+                        format!("Subproject commit {}\n", e.oid).into_bytes()
                     } else {
                         read_blob(repo, e.oid)?
                     },

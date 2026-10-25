@@ -111,7 +111,9 @@ impl Repository {
                 continue;
             }
             let path = worktree_path(root, &entry.path);
-            let code = if fs::symlink_metadata(&path).is_err() {
+            let code = if entry.mode & 0o170000 == 0o160000 {
+                submodule_worktree_status(entry, &path)?
+            } else if fs::symlink_metadata(&path).is_err() {
                 'D'
             } else if !entry_matches_worktree(entry, &path, file_mode, symlinks)? {
                 let mode = fs::symlink_metadata(&path)
@@ -334,6 +336,33 @@ fn parent_path(path: &[u8]) -> Option<Vec<u8>> {
 fn file_type(mode: u32) -> u32 {
     mode & 0o170000
 }
+fn submodule_worktree_status(entry: &IndexEntry, path: &std::path::Path) -> Result<char> {
+    if fs::symlink_metadata(path).is_err() {
+        return Ok('D');
+    }
+    let Ok(submodule) = Repository::open_worktree(path) else {
+        return Ok(' ');
+    };
+    if submodule
+        .resolve_ref("HEAD")
+        .is_ok_and(|head| head != entry.oid)
+    {
+        return Ok('M');
+    }
+    let snapshot = submodule.status_snapshot("all", false)?;
+    if snapshot.items.iter().any(|item| item.untracked) {
+        Ok('?')
+    } else if snapshot
+        .items
+        .iter()
+        .any(|item| item.index_status != ' ' || item.worktree_status != ' ')
+    {
+        Ok('m')
+    } else {
+        Ok(' ')
+    }
+}
+
 fn canonical_mode(mode: u32) -> u32 {
     if file_type(mode) == 0o100000 {
         0o100000

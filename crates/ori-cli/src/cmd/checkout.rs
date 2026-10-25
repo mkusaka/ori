@@ -72,6 +72,12 @@ pub(super) const CHECKOUT_OPTIONS: &[Opt] = &[
         false,
         "do not check if another worktree owns the ref",
     ),
+    Opt::boolean(
+        None,
+        "recurse-submodules",
+        false,
+        "update submodules recursively",
+    ),
     Opt::string(None, "track", "mode", true, "set up tracking mode"),
     Opt::boolean(
         None,
@@ -136,6 +142,12 @@ pub(super) const SWITCH_OPTIONS: &[Opt] = &[
         false,
         "do not check if another worktree owns the ref",
     ),
+    Opt::boolean(
+        None,
+        "recurse-submodules",
+        false,
+        "update submodules recursively",
+    ),
     Opt::string(None, "track", "mode", true, "set up tracking mode"),
     Opt::string(None, "orphan", "new-branch", false, "new unparented branch"),
 ];
@@ -186,6 +198,12 @@ pub(super) const RESET_OPTIONS: &[Opt] = &[
         "record only the fact that the path will be added later",
     ),
     Opt::boolean(None, "refresh", true, "refresh the index after reset"),
+    Opt::boolean(
+        None,
+        "recurse-submodules",
+        false,
+        "update submodules recursively",
+    ),
     Opt::string(
         None,
         "pathspec-from-file",
@@ -468,8 +486,24 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
             let local_staged = !same_entry(idx, old);
             let worktree_path = worktree_path(&root, path);
             let local_work = if let Some(entry) = idx {
-                fs::symlink_metadata(&worktree_path).is_ok()
-                    && !entry_matches_worktree(entry, &worktree_path, true, true)?
+                if entry.mode & 0o170000 == 0o160000 {
+                    let submodule = Repository::open_worktree(&worktree_path).ok();
+                    submodule.as_ref().is_some_and(|submodule| {
+                        submodule
+                            .resolve_ref("HEAD")
+                            .is_ok_and(|head| head != entry.oid)
+                            || submodule.status_snapshot("all", false).is_ok_and(|status| {
+                                status.items.iter().any(|item| {
+                                    item.untracked
+                                        || item.index_status != ' '
+                                        || item.worktree_status != ' '
+                                })
+                            })
+                    })
+                } else {
+                    fs::symlink_metadata(&worktree_path).is_ok()
+                        && !entry_matches_worktree(entry, &worktree_path, true, true)?
+                }
             } else {
                 false
             };
@@ -509,8 +543,19 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         }
         let absolute = worktree_path(&root, path);
         if let Some(entry) = new_map.get(path) {
+            if entry.mode & 0o170000 == 0o160000 {
+                super::submodule::checkout_existing(&absolute, entry.oid, force)?;
+                continue;
+            }
             let object = repo.read_object(&entry.oid)?;
             checkout_blob(&absolute, entry, &object.data, true, true)?;
+        } else if old_map
+            .get(path)
+            .is_some_and(|entry| entry.mode & 0o170000 == 0o160000)
+            && absolute.is_dir()
+            && fs::read_dir(&absolute).is_ok_and(|mut entries| entries.next().is_none())
+        {
+            fs::remove_dir(&absolute)?;
         } else if absolute.is_file()
             || fs::symlink_metadata(&absolute).is_ok_and(|m| m.file_type().is_symlink())
         {
@@ -556,6 +601,9 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
     }
     if force {
         clear_operation_state(&repo)?;
+    }
+    if parsed.is_set("recurse-submodules") {
+        super::submodule::recurse_update(&repo, &root, true, quiet)?;
     }
     if !quiet && !stay_on_current_head {
         if detach_target {
@@ -947,6 +995,12 @@ fn reset_impl(parsed: ParsedArgs) -> Result<()> {
         repo.write_index(&index)?;
     }
     clear_reset_state(&repo)?;
+    if parsed.is_set("recurse-submodules")
+        && mode != "--soft"
+        && let Some(root) = root.as_deref()
+    {
+        super::submodule::recurse_update(&repo, root, true, quiet)?;
+    }
     if !quiet && mode == "--hard" {
         println!(
             "HEAD is now at {} {}",
@@ -999,8 +1053,19 @@ fn checkout_tree(
         }
         let abs = worktree_path(root, path);
         if let Some(entry) = new.get(path) {
+            if entry.mode & 0o170000 == 0o160000 {
+                super::submodule::checkout_existing(&abs, entry.oid, force)?;
+                continue;
+            }
             let object = repo.read_object(&entry.oid)?;
             checkout_blob(&abs, entry, &object.data, true, force)?;
+        } else if old
+            .get(path)
+            .is_some_and(|entry| entry.mode & 0o170000 == 0o160000)
+            && abs.is_dir()
+            && fs::read_dir(&abs).is_ok_and(|mut entries| entries.next().is_none())
+        {
+            fs::remove_dir(&abs)?;
         } else if abs.is_file()
             || fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink())
         {

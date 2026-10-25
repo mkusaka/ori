@@ -57,6 +57,7 @@ pub mod show_index;
 pub mod sparse_checkout;
 pub mod stash;
 pub mod status;
+pub mod submodule;
 pub mod symbolic_ref;
 pub mod tag;
 pub mod transport_commands;
@@ -899,6 +900,19 @@ const COMMANDS: &[CommandEntry] = &[
             usage: status::USAGE,
             flags: ParseFlags::empty(),
             run: status::run,
+        },
+    },
+    CommandEntry {
+        name: "submodule",
+        handler: Handler::Parsed {
+            options: submodule::OPTIONS,
+            usage: submodule::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                keep_end_of_options: true,
+                ..ParseFlags::empty()
+            },
+            run: submodule::run,
         },
     },
     CommandEntry {

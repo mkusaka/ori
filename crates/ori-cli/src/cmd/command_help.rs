@@ -164,6 +164,7 @@ const HELP: &[(&str, i32, bool, &str)] = &[
     ),
     ("stash", 0, false, include_str!("help/stash.txt")),
     ("status", 0, false, include_str!("help/status.txt")),
+    ("submodule", 0, false, include_str!("help/submodule.txt")),
     ("switch", 0, false, include_str!("help/switch.txt")),
     (
         "symbolic-ref",
