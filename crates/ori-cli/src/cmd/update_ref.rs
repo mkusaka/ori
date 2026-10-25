@@ -1,7 +1,7 @@
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io::{self, BufRead, Write};
 
-use ori_core::refs::{ExpectedValue, RefChange, RefValue};
+use ori_core::refs::{ExpectedValue, RefChange, RefTransaction, RefTransactionPhase, RefValue};
 use ori_core::repo::Repository;
 use ori_core::{Error, ObjectId, Result};
 
@@ -58,19 +58,23 @@ pub fn run(args: &[OsString]) -> Result<()> {
                 "--stdin cannot be combined with positional arguments",
             ));
         }
-        let mut input = Vec::new();
-        io::stdin().read_to_end(&mut input)?;
         let repo = Repository::discover()?;
-        let commands = parse_stdin(&input, nul, &repo, no_deref)?;
         if batch_updates {
             // Atomic behavior is safer than partially applying a rejected batch.
         }
+        let stdin = io::stdin();
+        let stdout = io::stdout();
         execute_stdin(
             &repo,
-            commands,
-            message.as_deref(),
-            create_reflog,
-            suppress_auto_reflog,
+            stdin.lock(),
+            stdout.lock(),
+            nul,
+            StdinOptions {
+                default_no_deref: no_deref,
+                message: message.as_deref(),
+                create_reflog,
+                suppress_auto_reflog,
+            },
         )?;
         return Ok(());
     }
@@ -115,6 +119,15 @@ pub fn run(args: &[OsString]) -> Result<()> {
         change.expected = ExpectedValue::Exists;
     }
     repo.apply_ref_transaction_mode(&[change], message.as_deref(), suppress_auto_reflog)
+        .map_err(|error| {
+            let detail = error.to_string();
+            let detail = detail.strip_prefix("fatal: ").unwrap_or(&detail);
+            if detail.starts_with("cannot lock ref ") {
+                Error::fatal(format!("update_ref failed for ref '{name}': {detail}"))
+            } else {
+                error
+            }
+        })
 }
 
 #[derive(Debug)]
@@ -126,277 +139,509 @@ enum StdinCommand {
     Abort,
 }
 
-fn parse_stdin(
-    data: &[u8],
+struct StdinParser<R> {
+    input: R,
     nul: bool,
-    repo: &Repository,
-    default_no_deref: bool,
-) -> Result<Vec<StdinCommand>> {
-    let records = if nul {
-        let mut records = Vec::new();
-        let mut current = Vec::new();
-        let mut boundary = false;
-        if !data.is_empty() {
-            for field in data.split(|byte| *byte == 0) {
-                if field.is_empty() {
-                    if current.is_empty() {
-                        if boundary {
-                            return Err(Error::fatal("empty command in input"));
-                        }
-                    } else {
-                        records.push(std::mem::take(&mut current));
-                        boundary = true;
-                    }
-                } else {
-                    current.push(String::from_utf8_lossy(field).into_owned());
-                    boundary = false;
-                }
-            }
+    pending_nul_field: Option<String>,
+}
+
+impl<R: BufRead> StdinParser<R> {
+    fn new(input: R, nul: bool) -> Self {
+        Self {
+            input,
+            nul,
+            pending_nul_field: None,
         }
-        if !current.is_empty() {
-            records.push(current);
-        }
-        records
-    } else {
-        data.split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(parse_quoted_line)
-            .collect::<Result<Vec<_>>>()?
-    };
-    let mut commands = Vec::new();
-    let mut next_no_deref = false;
-    for record in records {
-        let Some(first) = record.first() else {
-            continue;
+    }
+
+    fn next_command(
+        &mut self,
+        repo: &Repository,
+        default_no_deref: bool,
+        next_no_deref: &mut bool,
+    ) -> Result<Option<StdinCommand>> {
+        let Some(record) = self.next_record()? else {
+            return Ok(None);
         };
-        let (command, inline) = first
+        parse_stdin_record(&record, repo, default_no_deref, next_no_deref)
+    }
+
+    fn next_record(&mut self) -> Result<Option<Vec<String>>> {
+        if self.nul {
+            self.next_nul_record()
+        } else {
+            loop {
+                let mut line = Vec::new();
+                if self.input.read_until(b'\n', &mut line)? == 0 {
+                    return Ok(None);
+                }
+                if line.last() == Some(&b'\n') {
+                    line.pop();
+                }
+                if line.is_empty() {
+                    continue;
+                }
+                return parse_quoted_line(&line).map(Some);
+            }
+        }
+    }
+
+    fn next_nul_record(&mut self) -> Result<Option<Vec<String>>> {
+        let first = loop {
+            let Some(field) = self.read_nul_field()? else {
+                return Ok(None);
+            };
+            if !field.is_empty() {
+                break field;
+            }
+        };
+        let command = first
             .split_once(' ')
-            .map_or((first.as_str(), None), |(a, b)| (a, Some(b)));
-        let mut args = Vec::new();
-        if let Some(value) = inline {
-            args.push(value.to_owned());
-        }
-        args.extend(record.iter().skip(1).cloned());
-        if matches!(command, "start" | "prepare" | "commit" | "abort") {
-            if !args.is_empty() {
-                return Err(usage(format!("invalid {command} command")));
-            }
-            commands.push(match command {
-                "start" => StdinCommand::Start,
-                "prepare" => StdinCommand::Prepare,
-                "commit" => StdinCommand::Commit,
-                _ => StdinCommand::Abort,
-            });
-            continue;
-        }
-        if command == "option" {
-            if args.first().map(String::as_str) != Some("no-deref") {
-                return Err(usage(format!(
-                    "unknown option: {}",
-                    args.first().map(String::as_str).unwrap_or("")
-                )));
-            }
-            next_no_deref = true;
-            continue;
-        }
-        let require = match command {
+            .map_or(first.as_str(), |(command, _)| command)
+            .to_owned();
+        let mut record = vec![first];
+        let mut arg_count = usize::from(record[0].contains(' '));
+        let required = match command.as_str() {
             "update" | "create" | "symref-update" | "symref-create" => 2,
             "delete" | "verify" | "symref-delete" | "symref-verify" => 1,
-            _ => return Err(usage(format!("unknown command: {command}"))),
+            "option" => 1,
+            _ => 0,
         };
-        if args.len() < require {
-            return Err(usage("missing argument in --stdin input"));
+        while arg_count < required {
+            let Some(field) = self.read_nul_field()? else {
+                break;
+            };
+            if is_stdin_command_field(&field) {
+                self.pending_nul_field = Some(field);
+                break;
+            }
+            record.push(field);
+            arg_count += 1;
         }
-        if matches!(command, "symref-delete" | "symref-verify")
-            && !default_no_deref
-            && !next_no_deref
+        if command == "symref-update" && arg_count >= required {
+            if let Some(field) = self.read_nul_field()? {
+                if field == "ref" || field == "oid" {
+                    record.push(field);
+                    if let Some(value) = self.read_nul_field()? {
+                        if is_stdin_command_field(&value) {
+                            self.pending_nul_field = Some(value);
+                        } else {
+                            record.push(value);
+                        }
+                    }
+                } else if is_stdin_command_field(&field) {
+                    self.pending_nul_field = Some(field);
+                } else {
+                    record.push(field);
+                }
+            }
+        } else if matches!(
+            command.as_str(),
+            "update" | "delete" | "verify" | "symref-delete" | "symref-verify"
+        ) && arg_count >= required
+            && let Some(field) = self.read_nul_field()?
         {
-            return Err(Error::fatal(format!(
-                "{command}: cannot operate with deref mode"
+            if is_stdin_command_field(&field) {
+                self.pending_nul_field = Some(field);
+            } else {
+                record.push(field);
+            }
+        }
+        Ok(Some(record))
+    }
+
+    fn read_nul_field(&mut self) -> Result<Option<String>> {
+        if let Some(field) = self.pending_nul_field.take() {
+            return Ok(Some(field));
+        }
+        let mut field = Vec::new();
+        if self.input.read_until(0, &mut field)? == 0 {
+            return Ok(None);
+        }
+        if field.last() == Some(&0) {
+            field.pop();
+        }
+        Ok(Some(String::from_utf8_lossy(&field).into_owned()))
+    }
+}
+
+fn is_stdin_command_field(field: &str) -> bool {
+    let command = field.split_once(' ').map_or(field, |(command, _)| command);
+    matches!(
+        command,
+        "update"
+            | "create"
+            | "delete"
+            | "verify"
+            | "symref-update"
+            | "symref-create"
+            | "symref-delete"
+            | "symref-verify"
+            | "option"
+            | "start"
+            | "prepare"
+            | "commit"
+            | "abort"
+    )
+}
+
+fn parse_stdin_record(
+    record: &[String],
+    repo: &Repository,
+    default_no_deref: bool,
+    next_no_deref: &mut bool,
+) -> Result<Option<StdinCommand>> {
+    let Some(first) = record.first() else {
+        return Ok(None);
+    };
+    let (command, inline) = first
+        .split_once(' ')
+        .map_or((first.as_str(), None), |(command, value)| {
+            (command, Some(value))
+        });
+    let mut args = Vec::new();
+    if let Some(value) = inline {
+        args.push(value.to_owned());
+    }
+    args.extend(record.iter().skip(1).cloned());
+    if matches!(command, "start" | "prepare" | "commit" | "abort") {
+        if !args.is_empty() {
+            return Err(usage(format!("invalid {command} command")));
+        }
+        return Ok(Some(match command {
+            "start" => StdinCommand::Start,
+            "prepare" => StdinCommand::Prepare,
+            "commit" => StdinCommand::Commit,
+            _ => StdinCommand::Abort,
+        }));
+    }
+    if command == "option" {
+        if args.first().map(String::as_str) != Some("no-deref") {
+            return Err(usage(format!(
+                "unknown option: {}",
+                args.first().map(String::as_str).unwrap_or("")
             )));
         }
-        let refname = args[0].clone();
-        let optional = args.get(require).filter(|s| !s.is_empty());
-        let mut change = match command {
-            "update" => {
-                let oid = parse_oid(&args[1], repo)?;
-                let expected = optional
-                    .map(|s| parse_expected(s, repo))
-                    .transpose()?
-                    .unwrap_or(ExpectedValue::Any);
-                RefChange {
-                    name: refname,
-                    new_value: (!oid.is_null()).then_some(RefValue::Oid(oid)),
-                    expected,
-                    verify_only: false,
-                    no_deref: false,
-                    create_reflog: false,
-                }
+        *next_no_deref = true;
+        return Ok(None);
+    }
+    let require = match command {
+        "update" | "create" | "symref-update" | "symref-create" => 2,
+        "delete" | "verify" | "symref-delete" | "symref-verify" => 1,
+        _ => return Err(usage(format!("unknown command: {command}"))),
+    };
+    if args.len() < require {
+        return Err(usage("missing argument in --stdin input"));
+    }
+    if matches!(command, "symref-delete" | "symref-verify") && !default_no_deref && !*next_no_deref
+    {
+        return Err(Error::fatal(format!(
+            "{command}: cannot operate with deref mode"
+        )));
+    }
+    let refname = args[0].clone();
+    let optional = args.get(require).filter(|s| !s.is_empty());
+    let mut change = match command {
+        "update" => {
+            let oid = parse_oid(&args[1], repo)?;
+            let expected = optional
+                .map(|s| parse_expected(s, repo))
+                .transpose()?
+                .unwrap_or(ExpectedValue::Any);
+            RefChange {
+                name: refname,
+                new_value: (!oid.is_null()).then_some(RefValue::Oid(oid)),
+                expected,
+                verify_only: false,
+                no_deref: false,
+                create_reflog: false,
             }
-            "create" => {
-                let oid = parse_oid(&args[1], repo)?;
-                if oid.is_null() {
-                    return Err(usage("zero value is not allowed for create"));
-                }
-                RefChange {
-                    name: refname,
-                    new_value: Some(RefValue::Oid(oid)),
-                    expected: ExpectedValue::Missing,
-                    verify_only: false,
-                    no_deref: false,
-                    create_reflog: false,
-                }
+        }
+        "create" => {
+            let oid = parse_oid(&args[1], repo)?;
+            if oid.is_null() {
+                return Err(usage("zero value is not allowed for create"));
             }
-            "delete" => {
-                let expected = optional
-                    .map(|s| parse_expected(s, repo))
-                    .transpose()?
-                    .unwrap_or(ExpectedValue::Exists);
-                if expected == ExpectedValue::Missing {
-                    return Err(usage("zero value is not allowed for delete"));
-                }
-                RefChange {
-                    name: refname,
-                    new_value: None,
-                    expected,
-                    verify_only: false,
-                    no_deref: false,
-                    create_reflog: false,
-                }
+            RefChange {
+                name: refname,
+                new_value: Some(RefValue::Oid(oid)),
+                expected: ExpectedValue::Missing,
+                verify_only: false,
+                no_deref: false,
+                create_reflog: false,
             }
-            "verify" => {
-                let expected = optional
-                    .map(|s| parse_expected(s, repo))
-                    .transpose()?
-                    .unwrap_or(ExpectedValue::Exists);
-                RefChange {
-                    name: refname,
-                    new_value: None,
-                    expected,
-                    verify_only: true,
-                    no_deref: false,
-                    create_reflog: false,
-                }
+        }
+        "delete" => {
+            let expected = optional
+                .map(|s| parse_expected(s, repo))
+                .transpose()?
+                .unwrap_or(ExpectedValue::Exists);
+            if expected == ExpectedValue::Missing {
+                return Err(usage("zero value is not allowed for delete"));
             }
-            "symref-create" => RefChange {
+            RefChange {
+                name: refname,
+                new_value: None,
+                expected,
+                verify_only: false,
+                no_deref: false,
+                create_reflog: false,
+            }
+        }
+        "verify" => {
+            let expected = optional
+                .map(|s| parse_expected(s, repo))
+                .transpose()?
+                .unwrap_or(ExpectedValue::Exists);
+            RefChange {
+                name: refname,
+                new_value: None,
+                expected,
+                verify_only: true,
+                no_deref: false,
+                create_reflog: false,
+            }
+        }
+        "symref-create" => {
+            if args[1].is_empty() {
+                return Err(usage("missing symbolic ref target"));
+            }
+            RefChange {
                 name: refname,
                 new_value: Some(RefValue::Symbolic(args[1].clone())),
                 expected: ExpectedValue::Missing,
                 verify_only: false,
                 no_deref: true,
                 create_reflog: false,
-            },
-            "symref-update" => {
-                let mut expected = ExpectedValue::Any;
-                if let Some(kind) = args.get(2) {
-                    if kind == "ref" {
-                        expected = ExpectedValue::Symbolic(
-                            args.get(3)
-                                .ok_or_else(|| usage("missing old symbolic target"))?
-                                .clone(),
-                        );
-                    } else if kind == "oid" {
-                        expected = parse_expected(
-                            args.get(3).ok_or_else(|| usage("missing old object id"))?,
-                            repo,
-                        )?;
-                    } else {
-                        return Err(usage("expected `ref` or `oid` after symref-update"));
-                    }
-                }
-                RefChange {
-                    name: refname,
-                    new_value: Some(RefValue::Symbolic(args[1].clone())),
-                    expected,
-                    verify_only: false,
-                    no_deref: true,
-                    create_reflog: false,
+            }
+        }
+        "symref-update" => {
+            if args[1].is_empty() {
+                return Err(usage("missing symbolic ref target"));
+            }
+            let mut expected = ExpectedValue::Any;
+            if let Some(kind) = args.get(2) {
+                if kind == "ref" {
+                    expected = ExpectedValue::Symbolic(
+                        args.get(3)
+                            .ok_or_else(|| usage("missing old symbolic target"))?
+                            .clone(),
+                    );
+                } else if kind == "oid" {
+                    expected = parse_expected(
+                        args.get(3).ok_or_else(|| usage("missing old object id"))?,
+                        repo,
+                    )?;
+                } else {
+                    return Err(usage("expected `ref` or `oid` after symref-update"));
                 }
             }
-            "symref-delete" | "symref-verify" => {
-                let expected = optional
-                    .map(|s| ExpectedValue::Symbolic(s.clone()))
-                    .unwrap_or(ExpectedValue::Exists);
-                RefChange {
-                    name: refname,
-                    new_value: None,
-                    expected,
-                    verify_only: command == "symref-verify",
-                    no_deref: true,
-                    create_reflog: false,
-                }
+            RefChange {
+                name: refname,
+                new_value: Some(RefValue::Symbolic(args[1].clone())),
+                expected,
+                verify_only: false,
+                no_deref: true,
+                create_reflog: false,
             }
-            _ => unreachable!(),
-        };
-        change.no_deref |= default_no_deref || std::mem::take(&mut next_no_deref);
-        commands.push(StdinCommand::Update(change));
-    }
-    Ok(commands)
+        }
+        "symref-delete" => {
+            let expected = optional
+                .map(|s| ExpectedValue::Symbolic(s.clone()))
+                .unwrap_or(ExpectedValue::Exists);
+            RefChange {
+                name: refname,
+                new_value: None,
+                expected,
+                verify_only: false,
+                no_deref: true,
+                create_reflog: false,
+            }
+        }
+        "symref-verify" => {
+            let expected = args
+                .get(require)
+                .filter(|s| !s.is_empty())
+                .map(|s| ExpectedValue::Symbolic(s.clone()))
+                .unwrap_or(ExpectedValue::Missing);
+            RefChange {
+                name: refname,
+                new_value: None,
+                expected,
+                verify_only: true,
+                no_deref: true,
+                create_reflog: false,
+            }
+        }
+        _ => unreachable!(),
+    };
+    change.no_deref |= default_no_deref || std::mem::take(next_no_deref);
+    Ok(Some(StdinCommand::Update(change)))
 }
 
-fn execute_stdin(
-    repo: &Repository,
-    commands: Vec<StdinCommand>,
-    message: Option<&str>,
+struct StdinOptions<'a> {
+    default_no_deref: bool,
+    message: Option<&'a str>,
     create_reflog: bool,
     suppress_auto_reflog: bool,
+}
+
+fn execute_stdin<R: BufRead, W: Write>(
+    repo: &Repository,
+    input: R,
+    mut output: W,
+    nul: bool,
+    options: StdinOptions<'_>,
 ) -> Result<()> {
-    let explicit = commands.iter().any(|c| matches!(c, StdinCommand::Start));
+    let mut parser = StdinParser::new(input, nul);
+    let mut next_no_deref = false;
     let mut pending = Vec::new();
-    let mut open = false;
-    let mut prepared = false;
-    let mut aborted = false;
-    for command in commands {
+    let mut transaction: Option<RefTransaction<'_>> = None;
+    let mut explicit = false;
+    let message = options.message;
+    let suppress_auto_reflog = options.suppress_auto_reflog;
+    while let Some(command) =
+        parser.next_command(repo, options.default_no_deref, &mut next_no_deref)?
+    {
         match command {
             StdinCommand::Update(mut change) => {
-                if prepared {
-                    return Err(Error::fatal("prepared transactions can only be closed"));
+                if let Some(tx) = transaction.as_mut() {
+                    match tx.phase() {
+                        RefTransactionPhase::Open => {
+                            change.create_reflog |= options.create_reflog;
+                            tx.queue(change)?;
+                            continue;
+                        }
+                        RefTransactionPhase::Prepared => {
+                            return Err(Error::fatal("prepared transactions can only be closed"));
+                        }
+                        RefTransactionPhase::Committed | RefTransactionPhase::Aborted => (),
+                    }
                 }
-                change.create_reflog |= create_reflog;
+                change.create_reflog |= options.create_reflog;
                 pending.push(change);
             }
             StdinCommand::Start => {
-                if prepared {
-                    return Err(Error::fatal("prepared transactions can only be closed"));
+                if let Some(tx) = transaction.as_ref() {
+                    match tx.phase() {
+                        RefTransactionPhase::Open => {
+                            return Err(Error::fatal("transaction is already open"));
+                        }
+                        RefTransactionPhase::Prepared => {
+                            return Err(Error::fatal("prepared transactions can only be closed"));
+                        }
+                        RefTransactionPhase::Committed | RefTransactionPhase::Aborted => (),
+                    }
                 }
-                if open {
-                    return Err(Error::fatal("transaction is already open"));
-                }
-                open = true;
-                aborted = false;
-                println!("start: ok");
+                begin_stdin_transaction(
+                    repo,
+                    &mut transaction,
+                    &mut pending,
+                    message,
+                    suppress_auto_reflog,
+                )?;
+                explicit = true;
+                write_status(&mut output, "start")?;
             }
             StdinCommand::Prepare => {
-                if prepared {
+                if transaction
+                    .as_ref()
+                    .is_some_and(|tx| tx.phase() == RefTransactionPhase::Prepared)
+                {
                     return Err(Error::fatal("transaction is already prepared"));
                 }
-                open = true;
-                prepared = true;
-                println!("prepare: ok");
+                if transaction.as_ref().is_none_or(|tx| {
+                    matches!(
+                        tx.phase(),
+                        RefTransactionPhase::Committed | RefTransactionPhase::Aborted
+                    )
+                }) {
+                    begin_stdin_transaction(
+                        repo,
+                        &mut transaction,
+                        &mut pending,
+                        message,
+                        suppress_auto_reflog,
+                    )?;
+                }
+                transaction.as_mut().unwrap().prepare().map_err(|error| {
+                    let detail = error.to_string();
+                    let detail = detail.strip_prefix("fatal: ").unwrap_or(&detail);
+                    Error::fatal(format!("prepare: {detail}"))
+                })?;
+                write_status(&mut output, "prepare")?;
             }
             StdinCommand::Commit => {
-                repo.apply_ref_transaction_mode(&pending, message, suppress_auto_reflog)?;
-                pending.clear();
-                open = false;
-                prepared = false;
-                aborted = false;
-                println!("commit: ok");
+                if transaction.as_ref().is_none_or(|tx| {
+                    matches!(
+                        tx.phase(),
+                        RefTransactionPhase::Committed | RefTransactionPhase::Aborted
+                    )
+                }) {
+                    begin_stdin_transaction(
+                        repo,
+                        &mut transaction,
+                        &mut pending,
+                        message,
+                        suppress_auto_reflog,
+                    )?;
+                }
+                let tx = transaction.as_mut().unwrap();
+                if tx.phase() == RefTransactionPhase::Open {
+                    tx.prepare()?;
+                }
+                tx.commit()?;
+                write_status(&mut output, "commit")?;
             }
             StdinCommand::Abort => {
-                if aborted && !open {
+                if transaction
+                    .as_ref()
+                    .is_some_and(|tx| tx.phase() == RefTransactionPhase::Aborted)
+                {
                     return Err(Error::fatal("transaction is closed"));
                 }
                 pending.clear();
-                open = false;
-                prepared = false;
-                aborted = true;
-                println!("abort: ok");
+                if transaction
+                    .as_ref()
+                    .is_none_or(|tx| tx.phase() == RefTransactionPhase::Committed)
+                {
+                    begin_stdin_transaction(
+                        repo,
+                        &mut transaction,
+                        &mut pending,
+                        message,
+                        suppress_auto_reflog,
+                    )?;
+                }
+                transaction.as_mut().unwrap().abort()?;
+                write_status(&mut output, "abort")?;
             }
         }
     }
-    if !pending.is_empty() && !explicit && !open {
-        repo.apply_ref_transaction_mode(&pending, message, suppress_auto_reflog)?;
+    if !explicit && !pending.is_empty() {
+        repo.apply_ref_transaction_mode(&pending, options.message, options.suppress_auto_reflog)?;
     }
+    Ok(())
+}
+
+fn begin_stdin_transaction<'repo>(
+    repo: &'repo Repository,
+    transaction: &mut Option<RefTransaction<'repo>>,
+    pending: &mut Vec<RefChange>,
+    message: Option<&str>,
+    suppress_auto_reflog: bool,
+) -> Result<()> {
+    let mut new_transaction = RefTransaction::new(repo, message, suppress_auto_reflog);
+    for change in pending.drain(..) {
+        new_transaction.queue(change)?;
+    }
+    *transaction = Some(new_transaction);
+    Ok(())
+}
+
+fn write_status(output: &mut impl Write, command: &str) -> Result<()> {
+    writeln!(output, "{command}: ok")?;
+    output.flush()?;
     Ok(())
 }
 

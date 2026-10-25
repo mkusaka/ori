@@ -3,6 +3,7 @@ pub mod branch;
 pub mod check_attr;
 pub mod check_ignore;
 pub mod check_ref_format;
+pub mod checkout;
 pub mod checkout_index;
 pub mod clean;
 pub mod commit;
@@ -43,6 +44,7 @@ const COMMANDS: &[(&str, Handler)] = &[
     ("check-attr", check_attr::run),
     ("check-ignore", check_ignore::run),
     ("check-ref-format", check_ref_format::run),
+    ("checkout", checkout::run),
     ("checkout-index", checkout_index::run),
     ("clean", clean::run),
     ("commit", commit::run),

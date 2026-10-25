@@ -314,123 +314,12 @@ impl Repository {
         message: Option<&str>,
         suppress_auto_reflog: bool,
     ) -> Result<()> {
-        if changes.is_empty() {
-            return Ok(());
-        }
-        let mut resolved = Vec::with_capacity(changes.len());
-        let mut unique = HashSet::new();
+        let mut transaction = RefTransaction::new(self, message, suppress_auto_reflog);
         for change in changes {
-            validate_refname_for_update(&change.name)?;
-            let actual_name = if change.no_deref {
-                change.name.clone()
-            } else if matches!(
-                self.read_ref_value(&change.name)?,
-                Some(RefValue::Symbolic(_))
-            ) {
-                self.resolve_ref_name(&change.name)?
-            } else {
-                change.name.clone()
-            };
-            if !unique.insert(actual_name.clone()) {
-                return Err(
-                    format!("multiple updates for ref '{}': cannot lock", actual_name).into(),
-                );
-            }
-            let path = self.ref_path(&actual_name)?.ok_or("invalid ref path")?;
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let mut lock = acquire_lock(&suffix_path(&path, ".lock"))?;
-            let current = self.read_ref_value(&actual_name)?;
-            check_expected(&actual_name, &current, &change.expected)?;
-            if !change.verify_only
-                && let Some(value) = &change.new_value
-            {
-                let file = lock
-                    .file
-                    .as_mut()
-                    .expect("newly acquired ref lock has a file");
-                file.write_all(&value.encode()).map_err(|e| e.to_string())?;
-                file.sync_all().map_err(|e| e.to_string())?;
-            }
-            resolved.push(ResolvedChange {
-                original: change,
-                name: actual_name,
-                path,
-                old: current,
-                lock: Some(lock),
-            });
+            transaction.queue(change.clone())?;
         }
-
-        let mut packed_changed = false;
-        for item in &resolved {
-            if item.original.new_value.is_none() && !item.original.verify_only {
-                packed_changed |= self.packed_ref_exists(&item.name)?;
-            }
-        }
-        let mut packed_lock = if packed_changed {
-            Some(
-                self.lock_packed_refs_removing(
-                    resolved
-                        .iter()
-                        .filter(|r| r.original.new_value.is_none() && !r.original.verify_only)
-                        .map(|r| r.name.as_str()),
-                )?,
-            )
-        } else {
-            None
-        };
-
-        if !resolved.iter().all(|r| r.original.verify_only) {
-            self.run_reference_hook("prepared", &resolved)?;
-        }
-        for item in &mut resolved {
-            if let Some(mut lock) = item.lock.take() {
-                drop(lock.file.take());
-                if item.original.verify_only {
-                    fs::remove_file(&lock.path).map_err(|e| e.to_string())?;
-                } else if item.original.new_value.is_some() {
-                    fs::rename(&lock.path, &item.path).map_err(|e| e.to_string())?;
-                } else {
-                    fs::remove_file(&lock.path).map_err(|e| e.to_string())?;
-                    match fs::remove_file(&item.path) {
-                        Ok(()) => (),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                        Err(error) => return Err(error.to_string().into()),
-                    }
-                }
-            }
-        }
-        if let Some(mut lock) = packed_lock.take() {
-            drop(lock.file.take());
-            fs::rename(&lock.path, self.packed_refs_path()).map_err(|e| e.to_string())?;
-        }
-        for item in &resolved {
-            if item.original.verify_only {
-                continue;
-            }
-            if let Some(new_value) = &item.original.new_value {
-                self.maybe_log_ref(
-                    &item.name,
-                    item.old.as_ref(),
-                    Some(new_value),
-                    message,
-                    item.original.create_reflog,
-                    suppress_auto_reflog,
-                )?;
-            } else {
-                self.maybe_log_ref(
-                    &item.name,
-                    item.old.as_ref(),
-                    None,
-                    message,
-                    item.original.create_reflog,
-                    suppress_auto_reflog,
-                )?;
-            }
-        }
-        self.run_reference_hook("committed", &resolved)?;
-        Ok(())
+        transaction.prepare()?;
+        transaction.commit()
     }
 
     fn resolve_ref_name(&self, name: &str) -> Result<String> {
@@ -603,7 +492,7 @@ impl Repository {
         write_ref_lockfile(&log_path, &contents)
     }
 
-    fn run_reference_hook(&self, phase: &str, changes: &[ResolvedChange<'_>]) -> Result<()> {
+    fn run_reference_hook(&self, phase: &str, changes: &[ResolvedChange]) -> Result<()> {
         let hooks_path = Config::read_all(Some(self))?
             .value("core.hooksPath")
             .map(PathBuf::from)
@@ -723,12 +612,228 @@ impl Repository {
     }
 }
 
-struct ResolvedChange<'a> {
-    original: &'a RefChange,
+struct ResolvedChange {
+    original: RefChange,
     name: String,
     path: PathBuf,
     old: Option<RefValue>,
     lock: Option<LockFile>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefTransactionPhase {
+    Open,
+    Prepared,
+    Committed,
+    Aborted,
+}
+
+/// A reference transaction whose prepared phase owns all per-ref lockfiles.
+pub struct RefTransaction<'repo> {
+    repo: &'repo Repository,
+    phase: RefTransactionPhase,
+    changes: Vec<RefChange>,
+    resolved: Vec<ResolvedChange>,
+    packed_lock: Option<LockFile>,
+    message: Option<String>,
+    suppress_auto_reflog: bool,
+}
+
+impl<'repo> RefTransaction<'repo> {
+    pub fn new(repo: &'repo Repository, message: Option<&str>, suppress_auto_reflog: bool) -> Self {
+        Self {
+            repo,
+            phase: RefTransactionPhase::Open,
+            changes: Vec::new(),
+            resolved: Vec::new(),
+            packed_lock: None,
+            message: message.map(str::to_owned),
+            suppress_auto_reflog,
+        }
+    }
+
+    pub fn phase(&self) -> RefTransactionPhase {
+        self.phase
+    }
+
+    pub fn queue(&mut self, change: RefChange) -> Result<()> {
+        if self.phase != RefTransactionPhase::Open {
+            return Err("reference transaction is not open".into());
+        }
+        self.changes.push(change);
+        Ok(())
+    }
+
+    pub fn prepare(&mut self) -> Result<()> {
+        if self.phase != RefTransactionPhase::Open {
+            return Err("reference transaction is not open".into());
+        }
+        match self.prepare_inner() {
+            Ok((resolved, packed_lock)) => {
+                self.resolved = resolved;
+                self.packed_lock = packed_lock;
+                self.phase = RefTransactionPhase::Prepared;
+                Ok(())
+            }
+            Err(error) => {
+                self.phase = RefTransactionPhase::Aborted;
+                Err(error)
+            }
+        }
+    }
+
+    fn prepare_inner(&self) -> Result<(Vec<ResolvedChange>, Option<LockFile>)> {
+        let mut resolved = Vec::with_capacity(self.changes.len());
+        let mut unique = HashSet::new();
+        for change in &self.changes {
+            validate_refname_for_update(&change.name)?;
+            let actual_name = if change.no_deref {
+                change.name.clone()
+            } else if matches!(
+                self.repo.read_ref_value(&change.name)?,
+                Some(RefValue::Symbolic(_))
+            ) {
+                self.repo.resolve_ref_name(&change.name)?
+            } else {
+                change.name.clone()
+            };
+            if !unique.insert(actual_name.clone()) {
+                return Err(
+                    format!("multiple updates for ref '{}': cannot lock", actual_name).into(),
+                );
+            }
+            let path = self
+                .repo
+                .ref_path(&actual_name)?
+                .ok_or("invalid ref path")?;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut lock = acquire_ref_lock(&actual_name, &suffix_path(&path, ".lock"))?;
+            let current = self.repo.read_ref_value(&actual_name)?;
+            check_expected(&actual_name, &current, &change.expected)?;
+            if !change.verify_only
+                && let Some(value) = &change.new_value
+            {
+                let file = lock
+                    .file
+                    .as_mut()
+                    .expect("newly acquired ref lock has a file");
+                file.write_all(&value.encode()).map_err(|e| e.to_string())?;
+                file.sync_all().map_err(|e| e.to_string())?;
+            }
+            resolved.push(ResolvedChange {
+                original: change.clone(),
+                name: actual_name,
+                path,
+                old: current,
+                lock: Some(lock),
+            });
+        }
+
+        let mut packed_changed = false;
+        for item in &resolved {
+            if item.original.new_value.is_none() && !item.original.verify_only {
+                packed_changed |= self.repo.packed_ref_exists(&item.name)?;
+            }
+        }
+        let packed_lock = if packed_changed {
+            Some(
+                self.repo.lock_packed_refs_removing(
+                    resolved
+                        .iter()
+                        .filter(|r| r.original.new_value.is_none() && !r.original.verify_only)
+                        .map(|r| r.name.as_str()),
+                )?,
+            )
+        } else {
+            None
+        };
+
+        if !resolved.iter().all(|r| r.original.verify_only) {
+            self.repo.run_reference_hook("prepared", &resolved)?;
+        }
+        Ok((resolved, packed_lock))
+    }
+
+    pub fn commit(&mut self) -> Result<()> {
+        if self.phase != RefTransactionPhase::Prepared {
+            return Err("reference transaction is not prepared".into());
+        }
+        match self.commit_inner() {
+            Ok(()) => {
+                self.phase = RefTransactionPhase::Committed;
+                Ok(())
+            }
+            Err(error) => {
+                self.phase = RefTransactionPhase::Aborted;
+                self.resolved.clear();
+                self.packed_lock.take();
+                Err(error)
+            }
+        }
+    }
+
+    fn commit_inner(&mut self) -> Result<()> {
+        if self.resolved.is_empty() {
+            return Ok(());
+        }
+        for item in &mut self.resolved {
+            if let Some(mut lock) = item.lock.take() {
+                if item.original.verify_only {
+                    lock.remove()?;
+                } else if item.original.new_value.is_some() {
+                    lock.publish(&item.path)?;
+                } else {
+                    lock.remove()?;
+                    match fs::remove_file(&item.path) {
+                        Ok(()) => (),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                        Err(error) => return Err(error.to_string().into()),
+                    }
+                }
+            }
+        }
+        if let Some(mut lock) = self.packed_lock.take() {
+            lock.publish(&self.repo.packed_refs_path())?;
+        }
+        for item in &self.resolved {
+            if item.original.verify_only {
+                continue;
+            }
+            self.repo.maybe_log_ref(
+                &item.name,
+                item.old.as_ref(),
+                item.original.new_value.as_ref(),
+                self.message.as_deref(),
+                item.original.create_reflog,
+                self.suppress_auto_reflog,
+            )?;
+        }
+        self.repo.run_reference_hook("committed", &self.resolved)
+    }
+
+    pub fn abort(&mut self) -> Result<()> {
+        if matches!(
+            self.phase,
+            RefTransactionPhase::Committed | RefTransactionPhase::Aborted
+        ) {
+            return Err("reference transaction is closed".into());
+        }
+        self.resolved.clear();
+        self.packed_lock.take();
+        self.phase = RefTransactionPhase::Aborted;
+        Ok(())
+    }
+}
+
+impl Drop for RefTransaction<'_> {
+    fn drop(&mut self) {
+        if self.phase != RefTransactionPhase::Committed {
+            self.resolved.clear();
+            self.packed_lock.take();
+        }
+    }
 }
 
 fn parse_ref_value(data: &[u8], hash: crate::hash::HashKind) -> Result<RefValue> {
@@ -853,16 +958,64 @@ fn suffix_path(path: &Path, suffix: &str) -> PathBuf {
 struct LockFile {
     path: PathBuf,
     file: Option<File>,
+    active: bool,
+}
+
+impl LockFile {
+    fn publish(&mut self, target: &Path) -> Result<()> {
+        self.file.take();
+        self.active = false;
+        if let Err(error) = fs::rename(&self.path, target) {
+            self.active = true;
+            return Err(error.to_string().into());
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self) -> Result<()> {
+        self.file.take();
+        self.active = false;
+        if let Err(error) = fs::remove_file(&self.path) {
+            self.active = true;
+            return Err(error.to_string().into());
+        }
+        Ok(())
+    }
 }
 
 impl Drop for LockFile {
     fn drop(&mut self) {
         self.file.take();
-        let _ = fs::remove_file(&self.path);
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
 fn acquire_lock(path: &Path) -> Result<LockFile> {
+    acquire_lock_with(path, |error| {
+        format!("cannot lock ref '{}': {error}", path.display())
+    })
+}
+
+fn acquire_ref_lock(name: &str, path: &Path) -> Result<LockFile> {
+    acquire_lock_with(path, |error| {
+        let reason = if error.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "Unable to create '{}': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale",
+                path.display()
+            )
+        } else {
+            format!("Unable to create '{}': {error}", path.display())
+        };
+        format!("cannot lock ref '{name}': {reason}")
+    })
+}
+
+fn acquire_lock_with(
+    path: &Path,
+    error_message: impl Fn(&std::io::Error) -> String,
+) -> Result<LockFile> {
     let timeout = env::var("ORI_REFS_LOCK_TIMEOUT")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -874,6 +1027,7 @@ fn acquire_lock(path: &Path) -> Result<LockFile> {
                 return Ok(LockFile {
                     path: path.to_path_buf(),
                     file: Some(file),
+                    active: true,
                 });
             }
             Err(error)
@@ -882,9 +1036,7 @@ fn acquire_lock(path: &Path) -> Result<LockFile> {
             {
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(error) => {
-                return Err(format!("cannot lock ref '{}': {error}", path.display()).into());
-            }
+            Err(error) => return Err(error_message(&error).into()),
         }
     }
 }
@@ -900,9 +1052,7 @@ pub fn write_ref_lockfile(path: &Path, contents: &[u8]) -> Result<()> {
         let file = lock.file.as_mut().expect("new lockfile has a file");
         file.write_all(contents).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
-        drop(lock.file.take());
-        fs::rename(&lock.path, path).map_err(|e| e.to_string())?;
-        Ok(())
+        lock.publish(path)
     })()
 }
 
