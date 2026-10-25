@@ -135,6 +135,7 @@ const HELP: &[(&str, i32, bool, &str)] = &[
     ("push", 0, false, include_str!("help/push.txt")),
     ("read-tree", 0, false, include_str!("help/read-tree.txt")),
     ("rebase", 0, false, include_str!("help/rebase.txt")),
+    ("rerere", 0, false, include_str!("help/rerere.txt")),
     (
         "receive-pack",
         0,

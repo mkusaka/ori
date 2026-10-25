@@ -190,7 +190,7 @@ pub fn detect_renames(
         .enumerate()
         .filter_map(|(i, c)| (c.kind == ChangeKind::Added).then_some(i))
         .collect::<Vec<_>>();
-    if limit != 0 && deleted.len().saturating_add(added.len()) > limit {
+    if limit != 0 && deleted.len().max(added.len()) > limit {
         return;
     }
     let mut candidates = Vec::new();

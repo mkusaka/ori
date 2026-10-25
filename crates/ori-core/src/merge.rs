@@ -14,7 +14,8 @@ use crate::object::{GitObject, ObjectKind};
 use crate::repo::Repository;
 use crate::tree_diff::{self, ChangeKind, DiffChange, DiffEntry};
 use crate::worktree::{
-    WorktreeConversion, checkout_blob, entry_matches_worktree, require_worktree, worktree_path,
+    WorktreeConversion, checkout_blob, entry_matches_worktree, os_bytes, prepare_worktree_path,
+    remove_worktree_file, require_worktree, worktree_path,
 };
 use crate::{Error, ObjectId, Result};
 
@@ -34,6 +35,7 @@ pub struct MergeOptions {
     pub conflict_style: ConflictStyle,
     pub marker_size: usize,
     pub rename_threshold: u8,
+    pub rename_limit: usize,
     pub find_renames: bool,
     pub directory_renames: DirectoryRenames,
     pub renormalize: bool,
@@ -50,6 +52,7 @@ impl Default for MergeOptions {
             conflict_style: ConflictStyle::Merge,
             marker_size: 7,
             rename_threshold: 50,
+            rename_limit: 0,
             find_renames: true,
             directory_renames: DirectoryRenames::Conflicts,
             renormalize: false,
@@ -155,6 +158,8 @@ pub struct MergeResult {
     pub conflicted_index_stages: Vec<IndexEntry>,
     pub conflicts: Vec<ConflictDescription>,
     pub messages: Vec<MergeMessage>,
+    /// Largest rename side skipped by the configured rename limit.
+    pub rename_limit_exceeded: Option<usize>,
     pub worktree_updates: Vec<WorktreeUpdate>,
     /// The resulting tree, including conflict-marker blobs where applicable.
     pub merged_entries: BTreeMap<Vec<u8>, DiffEntry>,
@@ -327,15 +332,40 @@ fn merge_snapshots(
     let mut our_changes = tree_diff::compare(base, ours);
     let mut their_changes = tree_diff::compare(base, theirs);
     if options.find_renames {
-        tree_diff::detect_renames(&mut our_changes, options.rename_threshold, false, false, 0);
+        tree_diff::detect_renames(
+            &mut our_changes,
+            options.rename_threshold,
+            false,
+            false,
+            options.rename_limit,
+        );
         tree_diff::detect_renames(
             &mut their_changes,
             options.rename_threshold,
             false,
             false,
-            0,
+            options.rename_limit,
         );
     }
+    let rename_limit_exceeded = if options.rename_limit == 0 {
+        None
+    } else {
+        [&our_changes, &their_changes]
+            .into_iter()
+            .map(|changes| {
+                let deleted = changes
+                    .iter()
+                    .filter(|change| change.kind == ChangeKind::Deleted)
+                    .count();
+                let added = changes
+                    .iter()
+                    .filter(|change| change.kind == ChangeKind::Added)
+                    .count();
+                deleted.max(added)
+            })
+            .filter(|count| *count > options.rename_limit)
+            .max()
+    };
     let our_renames = rename_map(&our_changes);
     let their_renames = rename_map(&their_changes);
     let our_dirs = directory_renames(&our_changes);
@@ -916,6 +946,7 @@ fn merge_snapshots(
         conflicted_index_stages,
         conflicts,
         messages,
+        rename_limit_exceeded,
         worktree_updates,
         merged_entries: auto,
     })
@@ -1011,13 +1042,21 @@ fn merge_entries(
         };
         return Ok((repath(chosen, path), Some(ConflictKind::Binary), 0, false));
     }
+    let merge_attribute = repo.worktree_attribute(path, b"merge")?;
+    let favor = if options.favor == Favor::Normal
+        && matches!(merge_attribute, crate::attributes::AttributeValue::Value(value) if value == b"union")
+    {
+        Favor::Union
+    } else {
+        options.favor
+    };
     let result = merge_file::merge_file(
         &data[0],
         &data[1],
         &data[2],
         &merge_file::MergeOptions {
             style: options.conflict_style,
-            favor: options.favor,
+            favor,
             marker_size: options.marker_size,
             labels: options.labels.clone(),
             diff: options.diff.clone(),
@@ -1134,7 +1173,11 @@ fn to_index_entry(entry: &DiffEntry, stage: u8) -> IndexEntry {
         mode: entry.mode,
         uid: 0,
         gid: 0,
-        size: entry.data.len().min(u32::MAX as usize) as u32,
+        size: if stage == 0 {
+            entry.data.len().min(u32::MAX as usize) as u32
+        } else {
+            0
+        },
         oid: entry.oid,
         flags: EntryFlags {
             stage,
@@ -1403,9 +1446,57 @@ pub fn reset_worktree_update_base(
     Ok(())
 }
 
+fn directory_will_be_cleared(
+    directory: &std::path::Path,
+    prefix: &[u8],
+    index: &Index,
+    updates: &BTreeMap<&[u8], &WorktreeUpdate>,
+) -> Result<bool> {
+    for item in fs::read_dir(directory)? {
+        let item = item?;
+        let path = item.path();
+        let file_name = item.file_name();
+        let name = os_bytes(&file_name);
+        let mut child = prefix.to_vec();
+        if !child.is_empty() {
+            child.push(b'/');
+        }
+        child.extend_from_slice(name);
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            if !directory_will_be_cleared(&path, &child, index, updates)? {
+                return Ok(false);
+            }
+            continue;
+        }
+        let tracked = index.entries.iter().any(|entry| entry.path == child);
+        let scheduled_for_removal = updates
+            .get(child.as_slice())
+            .is_some_and(|update| update.entry.is_none());
+        if !tracked || !scheduled_for_removal {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Safely apply a merge result to the current index and working tree. Dirty or
 /// untracked obstructions are detected before the first path is changed.
 pub fn apply_worktree_updates(repo: &Repository, result: &MergeResult) -> Result<()> {
+    apply_worktree_updates_inner(repo, result, false)
+}
+
+/// Apply a merge result while discarding worktree changes, as for an abort or
+/// hard reset.
+pub fn force_apply_worktree_updates(repo: &Repository, result: &MergeResult) -> Result<()> {
+    apply_worktree_updates_inner(repo, result, true)
+}
+
+fn apply_worktree_updates_inner(
+    repo: &Repository,
+    result: &MergeResult,
+    force: bool,
+) -> Result<()> {
     let root = require_worktree(repo)?;
     let index_before = repo.read_index()?;
     let config = crate::config::Config::read_all(Some(repo))?;
@@ -1415,71 +1506,118 @@ pub fn apply_worktree_updates(repo: &Repository, result: &MergeResult) -> Result
     let symlinks = config
         .value("core.symlinks")
         .is_none_or(crate::config::is_true);
-    let mut blocked = Vec::new();
-    for update in &result.worktree_updates {
-        let full = worktree_path(root, &update.path);
-        let tracked = index_before
-            .find(&update.path, 0)
-            .or_else(|| index_before.find(&update.path, 2))
-            .or_else(|| index_before.find(&update.path, 3));
-        let mut current = Some(full.as_path());
-        let mut obstructed = false;
-        while let Some(path) = current {
-            if path == root {
-                break;
+    let updates_by_path = result
+        .worktree_updates
+        .iter()
+        .map(|update| (update.path.as_slice(), update))
+        .collect::<BTreeMap<_, _>>();
+    let submodules = index_before
+        .entries
+        .iter()
+        .filter(|entry| entry.stage() == 0 && entry.mode & 0o170000 == 0o160000)
+        .map(|entry| entry.path.clone())
+        .collect::<Vec<_>>();
+    let inside_submodule = |path: &[u8]| {
+        submodules.iter().any(|submodule| {
+            path.len() > submodule.len()
+                && path.starts_with(submodule)
+                && path.get(submodule.len()) == Some(&b'/')
+        })
+    };
+    if !force {
+        let mut blocked = Vec::new();
+        for update in &result.worktree_updates {
+            if inside_submodule(&update.path) {
+                continue;
             }
-            match fs::symlink_metadata(path) {
-                Ok(_) if path == full => {
-                    if let Some(entry) = tracked {
-                        obstructed = !entry_matches_worktree(entry, &full, filemode, symlinks)?;
-                    } else {
-                        obstructed = update.entry.is_some();
-                    }
+            let full = worktree_path(root, &update.path);
+            let cleared_parent_paths = updates_by_path
+                .iter()
+                .filter_map(|(path, parent)| {
+                    let mut prefix = path.to_vec();
+                    prefix.push(b'/');
+                    (update.path.starts_with(&prefix) && parent.entry.is_none())
+                        .then_some(worktree_path(root, path))
+                })
+                .collect::<BTreeSet<_>>();
+            let tracked = index_before
+                .find(&update.path, 0)
+                .or_else(|| index_before.find(&update.path, 2))
+                .or_else(|| index_before.find(&update.path, 3));
+            let mut current = Some(full.as_path());
+            let mut obstructed = false;
+            while let Some(path) = current {
+                if path == root {
+                    break;
                 }
-                Ok(metadata) if !metadata.is_dir() => obstructed = true,
-                Ok(_) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) => {}
-                Err(error) => return Err(error.into()),
+                match fs::symlink_metadata(path) {
+                    Ok(metadata) if path == full => {
+                        if let Some(entry) = tracked {
+                            obstructed = !entry_matches_worktree(entry, &full, filemode, symlinks)?;
+                        } else if metadata.is_dir() && update.entry.is_some() {
+                            obstructed = !directory_will_be_cleared(
+                                &full,
+                                &update.path,
+                                &index_before,
+                                &updates_by_path,
+                            )?;
+                        } else {
+                            obstructed = update.entry.is_some();
+                        }
+                    }
+                    Ok(metadata) if !metadata.is_dir() => {
+                        obstructed = !cleared_parent_paths.contains(path);
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                if obstructed {
+                    break;
+                }
+                current = path.parent();
             }
             if obstructed {
-                break;
+                blocked.push(update.path.clone());
             }
-            current = path.parent();
         }
-        if obstructed {
-            blocked.push(update.path.clone());
+        if !blocked.is_empty() {
+            blocked.sort();
+            blocked.dedup();
+            let mut message =
+                b"error: Your local changes to the following files would be overwritten by merge:\n"
+                    .to_vec();
+            for path in blocked {
+                message.extend_from_slice(b"\t");
+                message.extend_from_slice(&path);
+                message.push(b'\n');
+            }
+            message.extend_from_slice(
+                b"Please commit your changes or stash them before you merge.\nAborting\n",
+            );
+            return Err(Error::Exit(
+                1,
+                String::from_utf8_lossy(&message).into_owned(),
+            ));
         }
-    }
-    if !blocked.is_empty() {
-        blocked.sort();
-        blocked.dedup();
-        let mut message =
-            b"error: Your local changes to the following files would be overwritten by merge:\n"
-                .to_vec();
-        for path in blocked {
-            message.extend_from_slice(b"\t");
-            message.extend_from_slice(&path);
-            message.push(b'\n');
-        }
-        message.extend_from_slice(
-            b"Please commit your changes or stash them before you merge.\nAborting\n",
-        );
-        return Err(Error::Exit(
-            1,
-            String::from_utf8_lossy(&message).into_owned(),
-        ));
     }
     for update in &result.worktree_updates {
+        if inside_submodule(&update.path) {
+            continue;
+        }
         let full = worktree_path(root, &update.path);
         match (&update.entry, &update.data) {
-            (Some(entry), Some(data)) => checkout_blob(&full, entry, data, symlinks, true)?,
+            (Some(entry), Some(data)) => {
+                prepare_worktree_path(root, &full)?;
+                checkout_blob(&full, entry, data, symlinks, true)?;
+            }
             _ => match fs::symlink_metadata(&full) {
                 Ok(meta) if meta.is_dir() => fs::remove_dir_all(full)?,
-                Ok(_) => fs::remove_file(full)?,
+                Ok(_) => remove_worktree_file(root, &full)?,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
                 Err(error) => return Err(error.into()),
             },

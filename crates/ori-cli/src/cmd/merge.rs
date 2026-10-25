@@ -261,13 +261,13 @@ pub fn run(args: ParsedArgs) -> Result<()> {
     };
     if strategy
         .as_deref()
-        .is_some_and(|name| !matches!(name, "ort" | "recursive" | "ours" | "octopus"))
+        .is_some_and(|name| !matches!(name, "ort" | "recursive" | "resolve" | "ours" | "octopus"))
     {
         return Err(Error::fatal("merge strategy not supported by this build"));
     }
     if targets.len() > 1 && strategy.as_deref() != Some("octopus") {
         write_state(&repo, "ORIG_HEAD", format!("{ours}\n").as_bytes())?;
-        if matches!(strategy.as_deref(), Some("ort" | "recursive")) {
+        if matches!(strategy.as_deref(), Some("ort" | "recursive" | "resolve")) {
             let name = strategy.as_deref().unwrap_or("recursive");
             return Err(Error::Exit(
                 2,
@@ -290,8 +290,16 @@ pub fn run(args: ParsedArgs) -> Result<()> {
     let target = targets[0];
     let mut options = MergeOptions {
         allow_unrelated_histories: args.is_set("allow-unrelated-histories"),
+        rename_limit: config
+            .value("merge.renamelimit")
+            .or_else(|| config.value("diff.renamelimit"))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0),
         ..MergeOptions::default()
     };
+    if let Some(label) = args.arguments.first().and_then(|arg| arg.to_str()) {
+        options.labels[2] = label.as_bytes().to_vec();
+    }
     for value in args.values("strategy-option") {
         options.apply_strategy_option(&value.to_string_lossy())?;
     }
@@ -326,6 +334,14 @@ pub fn run(args: ParsedArgs) -> Result<()> {
         &mut result,
         ori_core::revision::read_commit(&repo, ours)?.tree,
     )?;
+    if !args.is_set("quiet")
+        && let Some(limit) = result.rename_limit_exceeded
+    {
+        eprintln!("warning: exhaustive rename detection was skipped due to too many files.");
+        eprintln!(
+            "warning: you may want to set your merge.renamelimit variable to at least {limit} and retry the command."
+        );
+    }
     let squash = args.is_set("squash");
     let no_ff = args.boolean("ff") == Some(false);
     let is_ff = targets.len() == 1
@@ -355,6 +371,16 @@ pub fn run(args: ParsedArgs) -> Result<()> {
     }
     write_state(&repo, "ORIG_HEAD", format!("{ours}\n").as_bytes())?;
     merge::apply_worktree_updates(&repo, &result)?;
+    if !result.is_clean() {
+        let autoupdate = args.boolean("rerere-autoupdate").unwrap_or_else(|| {
+            config
+                .value("rerere.autoupdate")
+                .is_some_and(ori_core::config::is_true)
+        });
+        for path in ori_core::rerere::handle_conflicts(&repo, autoupdate)? {
+            eprintln!("Recorded preimage for '{}'", String::from_utf8_lossy(&path));
+        }
+    }
     let mut message = args
         .values("message")
         .iter()
@@ -407,12 +433,12 @@ pub fn run(args: ParsedArgs) -> Result<()> {
         write_state(&repo, "MERGE_HEAD", merge_heads.as_bytes())?;
         write_state(&repo, "ORIG_HEAD", format!("{ours}\n").as_bytes())?;
         write_state(&repo, "MERGE_MSG", message.as_bytes())?;
+        write_state(&repo, "MERGE_MODE", b"")?;
         write_state(&repo, "AUTO_MERGE", format!("{}\n", result.tree).as_bytes())?;
-        if !args.is_set("quiet") {
-            for item in &result.messages {
-                println!("{}", String::from_utf8_lossy(&item.message));
-            }
+        for item in &result.messages {
+            println!("{}", String::from_utf8_lossy(&item.message));
         }
+        println!("Automatic merge failed; fix conflicts and then commit the result.");
         return Err(Error::Exit(1, String::new()));
     }
     if args.boolean("commit") == Some(false) {
@@ -427,9 +453,10 @@ pub fn run(args: ParsedArgs) -> Result<()> {
         )?;
         write_state(&repo, "ORIG_HEAD", format!("{ours}\n").as_bytes())?;
         write_state(&repo, "MERGE_MSG", message.as_bytes())?;
+        write_state(&repo, "MERGE_MODE", b"")?;
         write_state(&repo, "AUTO_MERGE", format!("{}\n", result.tree).as_bytes())?;
         if !args.is_set("quiet") {
-            println!("Automatic merge went well; stopped before committing as requested");
+            eprintln!("Automatic merge went well; stopped before committing as requested");
         }
         return Ok(());
     }

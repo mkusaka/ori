@@ -46,6 +46,7 @@ fn result_for_tree(repo: &Repository, tree: ObjectId) -> Result<MergeResult> {
         conflicted_index_stages: Vec::new(),
         conflicts: Vec::new(),
         messages: Vec::new(),
+        rename_limit_exceeded: None,
         worktree_updates,
         merged_entries: BTreeMap::new(),
     })

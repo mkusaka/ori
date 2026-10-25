@@ -47,6 +47,7 @@ pub mod rebase;
 pub mod reflog;
 pub mod refs;
 pub mod repack;
+pub mod rerere;
 pub mod rev_parse;
 pub mod revert;
 pub mod revision_names;
@@ -754,6 +755,15 @@ const COMMANDS: &[CommandEntry] = &[
             usage: repack::USAGE,
             flags: ParseFlags::empty(),
             run: repack::run,
+        },
+    },
+    CommandEntry {
+        name: "rerere",
+        handler: Handler::Parsed {
+            options: rerere::OPTIONS,
+            usage: rerere::USAGE,
+            flags: ParseFlags::empty(),
+            run: rerere::run,
         },
     },
     CommandEntry {

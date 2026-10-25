@@ -350,11 +350,9 @@ fn run_rebase(args: ParsedArgs, repo: &Repository) -> Result<()> {
     };
     if !autostash_enabled {
         let status = repo.status_snapshot("all", false)?;
-        if status
-            .items
-            .iter()
-            .any(|item| item.index_status != ' ' || item.worktree_status != ' ' || item.untracked)
-        {
+        if status.items.iter().any(|item| {
+            !item.untracked && (item.index_status != ' ' || item.worktree_status != ' ')
+        }) {
             return Err(Error::Exit(1, "error: cannot rebase: You have unstaged changes.\nerror: Please commit or stash them.\n".to_owned()));
         }
     }
@@ -606,6 +604,15 @@ fn run_todo(repo: &Repository, mut state: SequencerState) -> Result<()> {
         let result =
             ori_core::sequencer::apply_pick(repo, head, oid, None, &MergeOptions::default())?;
         apply_rebase_result(repo, &result)?;
+        if !result.is_clean() {
+            let config = Config::read_all(Some(repo))?;
+            let autoupdate = config
+                .value("rerere.autoupdate")
+                .is_some_and(ori_core::config::is_true);
+            for path in ori_core::rerere::handle_conflicts(repo, autoupdate)? {
+                eprintln!("Recorded preimage for '{}'", String::from_utf8_lossy(&path));
+            }
+        }
         write_lockfile(
             &repo.git_dir.join("AUTO_MERGE"),
             format!("{}\n", result.tree).as_bytes(),
@@ -639,6 +646,7 @@ fn continue_rebase(repo: &Repository) -> Result<()> {
             ));
         }
         let source = ori_core::revision::read_commit(repo, current)?;
+        ori_core::rerere::record_resolutions(repo)?;
         commit_rebased(
             repo,
             &source,
@@ -909,7 +917,7 @@ fn reset_to(repo: &Repository, target: ObjectId) -> Result<()> {
                 ..MergeOptions::default()
             },
         )?;
-        merge::apply_worktree_updates(repo, &result)?;
+        merge::force_apply_worktree_updates(repo, &result)?;
         let config = Config::read_all(Some(repo))?;
         repo.update_head(
             target,

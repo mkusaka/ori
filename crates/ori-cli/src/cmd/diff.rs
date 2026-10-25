@@ -868,6 +868,22 @@ fn compare_diff(repo: &Repository, parsed: &Parsed) -> Result<Vec<DiffChange>> {
         }
         return Ok(tree_diff::compare(&old, &new));
     }
+    if parsed.revisions.len() == 1
+        && let Some((left, right)) = parsed.revisions[0].split_once("...")
+    {
+        let left = if left.is_empty() { "HEAD" } else { left };
+        let right = if right.is_empty() { "HEAD" } else { right };
+        let left = ori_core::revision::resolve(repo, &format!("{left}^{{commit}}"))?;
+        let right = ori_core::revision::resolve(repo, &format!("{right}^{{commit}}"))?;
+        let base = ori_core::revision::merge_bases(repo, &[left, right])?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::fatal("no merge base found"))?;
+        let base_tree = ori_core::revision::read_commit(repo, base)?.tree;
+        let old = tree_diff::tree_snapshot(repo, &base_tree.to_hex())?;
+        let new = tree_diff::tree_snapshot(repo, &right.to_hex())?;
+        return Ok(tree_diff::compare(&old, &new));
+    }
     if parsed.revisions.len() >= 2 {
         let left = tree_diff::tree_snapshot(repo, &parsed.revisions[0])?;
         let right = tree_diff::tree_snapshot(repo, &parsed.revisions[1])?;
@@ -1675,10 +1691,10 @@ fn render_patch(
         } else {
             opt.abbrev.max(4).min(hash.size() * 2)
         };
-        let mode = new
-            .or(old)
-            .map(|e| format!(" {:06o}", e.mode))
-            .unwrap_or_default();
+        let mode = match (old, new) {
+            (Some(old), Some(new)) if old.mode == new.mode => format!(" {:06o}", new.mode),
+            _ => String::new(),
+        };
         out.extend_from_slice(
             format!(
                 "index {}..{}{}\n",

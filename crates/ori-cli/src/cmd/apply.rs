@@ -1,11 +1,16 @@
 use std::fs;
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use flate2::read::ZlibDecoder;
+use ori_core::attributes::{
+    AttributeFileProvider, AttributeOptions, AttributeValue, check_attributes,
+};
 use ori_core::config::write_lockfile;
 use ori_core::index::{EntryFlags, IndexEntry};
+use ori_core::merge_file::{self, ConflictStyle, Favor, MergeOptions};
 use ori_core::object::{GitObject, ObjectKind};
 use ori_core::repo::Repository;
 use ori_core::worktree::{os_bytes, require_worktree, worktree_path};
@@ -88,6 +93,24 @@ pub(super) const OPTIONS: &[Opt] = &[
     ),
     Opt::boolean(None, "reject", false, "leave rejected hunks in .rej files"),
     Opt::boolean(None, "3way", false, "attempt a three-way merge"),
+    Opt::boolean(
+        None,
+        "ours",
+        false,
+        "resolve conflicts in favor of our version",
+    ),
+    Opt::boolean(
+        None,
+        "theirs",
+        false,
+        "resolve conflicts in favor of their version",
+    ),
+    Opt::boolean(
+        None,
+        "union",
+        false,
+        "resolve conflicts by concatenating both sides",
+    ),
     Opt::boolean(None, "binary", false, "accept binary patches"),
     Opt::boolean(
         None,
@@ -168,6 +191,7 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8]) -> Result<()> {
     let root = require_worktree(&repo)?.to_path_buf();
     let mut index = repo.read_index()?;
     let cached = parsed.is_set("cached");
+    let mut threeway_conflict = false;
     let update_index = cached || parsed.is_set("index");
     for file in files {
         let path = file.path.clone();
@@ -180,7 +204,8 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8]) -> Result<()> {
         } else {
             full.exists()
         };
-        if (file.new_file && exists) || (file.deleted_file && !exists) {
+        let has_threeway_base = parsed.is_set("3way") && file.base_oid.is_some();
+        if ((file.new_file && exists) || (file.deleted_file && !exists)) && !has_threeway_base {
             return Err(Error::Exit(
                 1,
                 format!("error: patch failed: {}\n", String::from_utf8_lossy(&path)),
@@ -208,7 +233,27 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8]) -> Result<()> {
                 ),
             ));
         }
+        if parsed.is_set("3way")
+            && file.base_oid.is_some()
+            && ((file.new_file && exists) || (file.deleted_file && !exists))
+        {
+            eprintln!("Performing three-way merge...");
+            threeway_conflict |= apply_threeway(
+                &repo,
+                &mut index,
+                &file,
+                &current,
+                &full,
+                ThreeWayApplySettings {
+                    cached,
+                    update_index,
+                    favor: apply_favor(&repo, &root, &file.path, &parsed)?,
+                },
+            )?;
+            continue;
+        }
         if !parsed.is_set("unidiff-zero")
+            && !parsed.is_set("3way")
             && file
                 .hunks
                 .iter()
@@ -231,17 +276,34 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8]) -> Result<()> {
                 binary.clone()
             }
         } else {
-            apply_hunks(
+            match apply_hunks(
                 &current,
                 &file.hunks,
                 parsed.is_set("ignore-whitespace") || parsed.is_set("ignore-space-change"),
-            )
-            .map_err(|_| {
-                Error::Exit(
-                    1,
-                    format!("error: patch failed: {}\n", String::from_utf8_lossy(&path)),
-                )
-            })?
+            ) {
+                Ok(result) => result,
+                Err(_) if parsed.is_set("3way") && file.base_oid.is_some() => {
+                    threeway_conflict |= apply_threeway(
+                        &repo,
+                        &mut index,
+                        &file,
+                        &current,
+                        &full,
+                        ThreeWayApplySettings {
+                            cached,
+                            update_index,
+                            favor: apply_favor(&repo, &root, &file.path, &parsed)?,
+                        },
+                    )?;
+                    continue;
+                }
+                Err(_) => {
+                    return Err(Error::Exit(
+                        1,
+                        format!("error: patch failed: {}\n", String::from_utf8_lossy(&path)),
+                    ));
+                }
+            }
         };
         if parsed.is_set("check") {
             continue;
@@ -303,7 +365,197 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8]) -> Result<()> {
     if update_index && !parsed.is_set("check") {
         repo.write_index(&index)?;
     }
+    if threeway_conflict {
+        if !cached {
+            ori_core::rerere::handle_conflicts(&repo, false)?;
+        }
+        return Err(Error::Exit(1, String::new()));
+    }
     Ok(())
+}
+
+fn apply_favor(repo: &Repository, root: &Path, path: &[u8], parsed: &ParsedArgs) -> Result<Favor> {
+    if parsed.is_set("ours") {
+        return Ok(Favor::Ours);
+    }
+    if parsed.is_set("theirs") {
+        return Ok(Favor::Theirs);
+    }
+    if parsed.is_set("union") {
+        return Ok(Favor::Union);
+    }
+    let files = ApplyAttributeFiles {
+        root,
+        git_dir: &repo.git_dir,
+    };
+    let attributes = check_attributes(&files, path, &[b"merge"], &AttributeOptions::default());
+    Ok(match attributes.get(b"merge".as_slice()) {
+        Some(AttributeValue::Value(value)) if value == b"union" => Favor::Union,
+        _ => Favor::Normal,
+    })
+}
+
+struct ApplyAttributeFiles<'a> {
+    root: &'a Path,
+    git_dir: &'a Path,
+}
+
+impl AttributeFileProvider for ApplyAttributeFiles<'_> {
+    fn read_attribute_file(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let path = if path == b".git" {
+            self.git_dir.to_path_buf()
+        } else if let Some(path) = path.strip_prefix(b".git/") {
+            self.git_dir.join(os_string_from_bytes(path))
+        } else {
+            self.root.join(os_string_from_bytes(path))
+        };
+        fs::read(path).ok()
+    }
+}
+
+fn os_string_from_bytes(bytes: &[u8]) -> std::ffi::OsString {
+    std::ffi::OsString::from_vec(bytes.to_vec())
+}
+
+struct ThreeWayApplySettings {
+    cached: bool,
+    update_index: bool,
+    favor: Favor,
+}
+
+fn apply_threeway(
+    repo: &Repository,
+    index: &mut ori_core::index::Index,
+    file: &FilePatch,
+    current: &[u8],
+    full: &Path,
+    settings: ThreeWayApplySettings,
+) -> Result<bool> {
+    let base_name = file
+        .base_oid
+        .as_deref()
+        .ok_or_else(|| Error::fatal("missing blob id in three-way patch"))?;
+    let base_oid = if base_name.bytes().all(|byte| byte == b'0') {
+        None
+    } else {
+        Some(repo.resolve_object_prefix(base_name)?)
+    };
+    let base_data = if let Some(base_oid) = base_oid {
+        let base_object = repo.read_object(&base_oid)?;
+        if base_object.kind != ObjectKind::Blob {
+            return Err(Error::fatal("three-way patch base is not a blob"));
+        }
+        base_object.data
+    } else {
+        repo.write_object(&GitObject {
+            kind: ObjectKind::Blob,
+            data: Vec::new(),
+        })?;
+        Vec::new()
+    };
+    let patched = apply_hunks(&base_data, &file.hunks, false).map_err(|_| {
+        Error::Exit(
+            1,
+            format!(
+                "error: patch failed: {}\n",
+                String::from_utf8_lossy(&file.path)
+            ),
+        )
+    })?;
+    let merged = merge_file::merge_file(
+        current,
+        &base_data,
+        &patched,
+        &MergeOptions {
+            style: ConflictStyle::Merge,
+            favor: settings.favor,
+            marker_size: 7,
+            labels: [b"ours".to_vec(), b"base".to_vec(), b"theirs".to_vec()],
+            diff: ori_core::diff::DiffOptions::default(),
+        },
+    )?;
+    let mode = index
+        .find(&file.path, 0)
+        .map(|entry| entry.mode)
+        .or(file.new_mode)
+        .unwrap_or(0o100644);
+    let current_oid = repo.write_object(&GitObject {
+        kind: ObjectKind::Blob,
+        data: current.to_vec(),
+    })?;
+    let patched_oid = repo.write_object(&GitObject {
+        kind: ObjectKind::Blob,
+        data: patched,
+    })?;
+    let merged_oid = if merged.conflicts == 0 {
+        Some(repo.write_object(&GitObject {
+            kind: ObjectKind::Blob,
+            data: merged.content.clone(),
+        })?)
+    } else {
+        None
+    };
+    if settings.update_index {
+        index.remove(&file.path, 0);
+        if merged.conflicts > 0 {
+            let mut stages = Vec::new();
+            if let Some(base_oid) = base_oid {
+                stages.push((1, base_oid));
+            }
+            stages.extend([(2, current_oid), (3, patched_oid)]);
+            for (stage, oid) in stages {
+                let entry = IndexEntry {
+                    ctime_seconds: 0,
+                    ctime_nanoseconds: 0,
+                    mtime_seconds: 0,
+                    mtime_nanoseconds: 0,
+                    dev: 0,
+                    ino: 0,
+                    mode,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    oid,
+                    flags: EntryFlags {
+                        stage,
+                        ..EntryFlags::default()
+                    },
+                    path: file.path.clone(),
+                };
+                index.insert(entry)?;
+            }
+        } else {
+            index.insert(IndexEntry {
+                ctime_seconds: 0,
+                ctime_nanoseconds: 0,
+                mtime_seconds: 0,
+                mtime_nanoseconds: 0,
+                dev: 0,
+                ino: 0,
+                mode,
+                uid: 0,
+                gid: 0,
+                size: merged.content.len().min(u32::MAX as usize) as u32,
+                oid: merged_oid.expect("clean three-way result has an object id"),
+                flags: EntryFlags::default(),
+                path: file.path.clone(),
+            })?;
+        }
+    }
+    if merged.conflicts > 0 {
+        eprintln!(
+            "Applied patch to '{}' with conflicts.",
+            String::from_utf8_lossy(&file.path)
+        );
+        eprintln!("U {}", String::from_utf8_lossy(&file.path));
+    }
+    if !settings.cached {
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_lockfile(full, &merged.content)?;
+    }
+    Ok(merged.conflicts > 0)
 }
 
 #[derive(Clone, Debug)]
@@ -311,6 +563,7 @@ struct FilePatch {
     path: Vec<u8>,
     hunks: Vec<Hunk>,
     binary: Option<(bool, Vec<u8>)>,
+    base_oid: Option<String>,
     new_mode: Option<u32>,
     new_file: bool,
     deleted_file: bool,
@@ -360,12 +613,27 @@ fn parse_patch(
                     path: full,
                     hunks: Vec::new(),
                     binary: None,
+                    base_oid: None,
                     new_mode: None,
                     new_file: false,
                     deleted_file: false,
                     added: 0,
                     deleted: 0,
                 });
+            }
+        }
+        if lines[i].starts_with(b"index ")
+            && let Some(file) = files.last_mut()
+        {
+            let ids = lines[i][6..]
+                .split(|byte| *byte == b' ')
+                .next()
+                .unwrap_or_default();
+            if let Some(at) = ids.windows(2).position(|pair| pair == b"..") {
+                let old = &ids[..at];
+                let new = &ids[at + 2..];
+                let selected = if reverse { new } else { old };
+                file.base_oid = std::str::from_utf8(selected).ok().map(str::to_owned);
             }
         }
         if lines[i].starts_with(b"new file mode ")

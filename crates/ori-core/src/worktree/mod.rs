@@ -286,6 +286,38 @@ pub enum WorktreeConversion {
 }
 
 impl Repository {
+    /// Resolve a worktree attribute for a repository-relative path.
+    pub fn worktree_attribute(&self, path: &[u8], name: &[u8]) -> Result<AttributeValue> {
+        let root = self
+            .worktree
+            .clone()
+            .unwrap_or_else(|| env::current_dir().unwrap_or_default());
+        let provider = WorktreeAttributes { root };
+        let config = Config::read_all(Some(self))?;
+        let global_attributes_file = config.value("core.attributesFile").map(|value| {
+            let path = if value == "~" {
+                env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+            } else if let Some(rest) = value.strip_prefix("~/") {
+                env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_default()
+                    .join(rest)
+            } else {
+                PathBuf::from(value)
+            };
+            path_bytes(&path)
+        });
+        let options = AttributeOptions {
+            git_dir: path_bytes(&self.git_dir),
+            global_attributes_file,
+        };
+        let attributes = check_attributes(&provider, path, &[name], &options);
+        Ok(attributes
+            .get(name)
+            .cloned()
+            .unwrap_or(AttributeValue::Unspecified))
+    }
+
     /// Convert content at the worktree boundary. Until filter execution is
     /// supported, configured drivers fail closed rather than silently storing
     /// or writing unfiltered bytes.
@@ -519,7 +551,88 @@ pub fn entry_matches_worktree(
         .oid(entry.oid.kind()))
 }
 
+/// Remove non-directory ancestors that would redirect a checkout through a
+/// file or symlink instead of creating the requested repository path.
+pub fn prepare_worktree_path(root: &Path, path: &Path) -> Result<()> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| Error::fatal("worktree path is outside repository"))?;
+    let mut parent = root.to_path_buf();
+    for component in relative.parent().into_iter().flat_map(Path::components) {
+        parent.push(component);
+        match fs::symlink_metadata(&parent) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => remove_worktree_file(root, &parent)?,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 /// Create a working-tree file or symlink from a blob object.
+pub fn remove_worktree_file(root: &Path, path: &Path) -> Result<()> {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return Err(Error::fatal("worktree path is outside repository"));
+    };
+    let mut parent = root.to_path_buf();
+    for component in relative.parent().into_iter().flat_map(Path::components) {
+        parent.push(component);
+        match fs::symlink_metadata(&parent) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return Ok(()),
+            Ok(metadata) if !metadata.is_dir() => return Ok(()),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_dir() => fs::remove_file(path)?,
+        Ok(_) => return Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut parent = path.parent();
+    while let Some(directory) = parent {
+        if directory == root {
+            break;
+        }
+        match fs::remove_dir(directory) {
+            Ok(()) => parent = directory.parent(),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::NotADirectory
+                        | std::io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                break;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 pub fn checkout_blob(
     path: &Path,
     entry: &IndexEntry,
