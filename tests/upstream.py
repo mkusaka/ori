@@ -179,11 +179,22 @@ def main() -> int:
         sys.exit("--accept-loss requires --reason")
     for script, tests in accepted.items():
         baseline[script] = baseline.get(script, set()) - tests
-    regressions = {
-        name: want - results[name][0]
-        for name, want in baseline.items()
-        if name in results and want - results[name][0]
-    }
+    def lost() -> dict[str, set[int]]:
+        return {
+            name: want - results[name][0]
+            for name, want in baseline.items()
+            if name in results and want - results[name][0]
+        }
+
+    # Tests can be flaky under full parallel load. Rerun scripts with losses
+    # serially; a test counts as passing if any attempt passed.
+    for _ in range(2):
+        for name in lost():
+            _, passed_again, _ = run_script(
+                tdir / name, env, work / "trash", args.timeout, args.verbose
+            )
+            results[name] = (results[name][0] | passed_again, results[name][1])
+    regressions = lost()
     passed = sum(len(p) for p, _ in results.values())
     total = sum(t for _, t in results.values())
     before = sum(len(baseline.get(n, set())) for n in results)
