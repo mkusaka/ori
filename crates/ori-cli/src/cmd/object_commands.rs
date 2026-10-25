@@ -11,70 +11,171 @@ use ori_core::repo::Repository;
 use ori_core::worktree::{WorktreeConversion, os_bytes};
 use ori_core::{Error, Result};
 
+use super::options::{DeclarativeOption as Opt, OptionKind, ParsedArgs};
 use super::plumbing::resolve_object_name;
+
+pub(super) const HASH_OBJECT_USAGE: &str = "usage: git hash-object [-t <type>] [-w] [--path=<file>] [--no-filters] [--stdin [--] <file>...]";
+pub(super) const HASH_OBJECT_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::string(
+        Some('t'),
+        "type",
+        "type",
+        false,
+        "specify the type of object to create",
+    ),
+    Opt::boolean(
+        Some('w'),
+        "write",
+        false,
+        "write the object into the object database",
+    ),
+    Opt::boolean(None, "stdin", false, "read the object from standard input"),
+    Opt::boolean(None, "stdin-paths", false, "read file names from stdin"),
+    Opt::boolean(
+        None,
+        "literally",
+        false,
+        "treat the input as the object payload",
+    ),
+    Opt::boolean(
+        None,
+        "no-filters",
+        false,
+        "store the contents without filters",
+    ),
+    Opt::string(
+        None,
+        "path",
+        "file",
+        false,
+        "process file as if it were at this path",
+    ),
+];
+pub(super) const CAT_FILE_USAGE: &str = "usage: git cat-file <type> <object>\n   or: git cat-file (-e | -p | -t | -s) <object>\n   or: git cat-file (--batch | --batch-check | --batch-command)";
+pub(super) const CAT_FILE_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::new(
+        Some('t'),
+        None,
+        OptionKind::Boolean,
+        false,
+        None,
+        "show object type",
+    ),
+    Opt::new(
+        Some('s'),
+        None,
+        OptionKind::Boolean,
+        false,
+        None,
+        "show object size",
+    ),
+    Opt::new(
+        Some('p'),
+        None,
+        OptionKind::Boolean,
+        false,
+        None,
+        "pretty-print object's content",
+    ),
+    Opt::new(
+        Some('e'),
+        None,
+        OptionKind::Boolean,
+        false,
+        None,
+        "check if object exists",
+    ),
+    Opt::optional(
+        None,
+        "batch",
+        "format",
+        false,
+        "show info and contents for all objects",
+    ),
+    Opt::optional(
+        None,
+        "batch-check",
+        "format",
+        false,
+        "show info for all objects",
+    ),
+    Opt::optional(
+        None,
+        "batch-command",
+        "format",
+        false,
+        "read commands from stdin",
+    ),
+    Opt::boolean(
+        None,
+        "batch-all-objects",
+        false,
+        "show all objects in the object database",
+    ),
+    Opt::new(
+        Some('Z'),
+        None,
+        OptionKind::Boolean,
+        false,
+        None,
+        "input and output is NUL-delimited",
+    ),
+    Opt::new(
+        Some('z'),
+        None,
+        OptionKind::Boolean,
+        false,
+        None,
+        "input is NUL-delimited",
+    ),
+    Opt::boolean(None, "buffer", false, "buffer output"),
+    Opt::boolean(None, "no-buffer", false, "disable buffering"),
+    Opt::boolean(None, "unordered", false, "do not sort objects"),
+    Opt::boolean(
+        None,
+        "follow-symlinks",
+        false,
+        "follow symlinks in the working tree",
+    ),
+    Opt::boolean(None, "textconv", false, "apply textconv filters"),
+    Opt::boolean(None, "filters", false, "apply filters"),
+    Opt::string(None, "path", "path", false, "use path-specific filters"),
+    Opt::optional(
+        None,
+        "filter",
+        "filter-spec",
+        false,
+        "filter object contents",
+    ),
+    Opt::boolean(None, "no-filter", false, "disable filters"),
+];
 
 fn usage(message: impl Into<String>) -> Error {
     Error::Usage(format!("error: {}", message.into()))
 }
 
-pub fn hash_object(args: &[OsString]) -> Result<()> {
-    let mut kind = ObjectKind::Blob;
-    let mut write = false;
-    let mut stdin = false;
-    let mut stdin_paths = false;
-    let mut literally = false;
-    let mut no_filters = false;
-    let mut path = None::<OsString>;
-    let mut files = Vec::<OsString>::new();
-    let mut ended = false;
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        if !ended && (arg == "--" || arg == "--end-of-options") {
-            ended = true;
-        } else if !ended && (arg == "-w" || arg == "--write") {
-            write = true;
-        } else if !ended && arg == "--stdin" {
-            if stdin {
-                return Err(usage("multiple --stdin options are not allowed"));
-            }
-            stdin = true;
-        } else if !ended && arg == "--stdin-paths" {
-            stdin_paths = true;
-        } else if !ended && arg == "--literally" {
-            literally = true;
-        } else if !ended && arg == "--no-filters" {
-            no_filters = true;
-        } else if !ended && arg == "--path" {
-            index += 1;
-            path = Some(
-                args.get(index)
-                    .cloned()
-                    .ok_or_else(|| usage("--path requires a value"))?,
-            );
-        } else if !ended && let Some(value) = arg.to_string_lossy().strip_prefix("--path=") {
-            path = Some(OsString::from(value));
-        } else if !ended && (arg == "-t" || arg == "--type") {
-            index += 1;
-            let value = args
-                .get(index)
-                .and_then(|arg| arg.to_str())
-                .ok_or_else(|| usage("-t requires a type"))?;
-            kind = ObjectKind::parse(value.as_bytes())
-                .map_err(|_| usage(format!("invalid object type: {value}")))?;
-        } else if !ended && let Some(value) = arg.to_string_lossy().strip_prefix("--type=") {
-            kind = ObjectKind::parse(value.as_bytes())
-                .map_err(|_| usage(format!("invalid object type: {value}")))?;
-        } else if !ended && arg.to_string_lossy().starts_with('-') {
-            return Err(usage(format!(
-                "unsupported hash-object option: {}",
-                arg.to_string_lossy()
-            )));
-        } else {
-            files.push(arg.clone());
-        }
-        index += 1;
+pub fn hash_object(parsed: ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{HASH_OBJECT_USAGE}\n")));
     }
+    if parsed.count("stdin") > 1 {
+        return Err(usage("multiple --stdin options are not allowed"));
+    }
+    let mut kind = ObjectKind::Blob;
+    if let Some(value) = parsed.value("type") {
+        let value = value.to_str().ok_or_else(|| usage("invalid object type"))?;
+        kind = ObjectKind::parse(value.as_bytes())
+            .map_err(|_| usage(format!("invalid object type: {value}")))?;
+    }
+    let write = parsed.is_set("write");
+    let stdin = parsed.is_set("stdin");
+    let stdin_paths = parsed.is_set("stdin-paths");
+    let literally = parsed.is_set("literally");
+    let no_filters = parsed.is_set("no-filters");
+    let path = parsed.value("path").map(OsString::from);
+    let files = parsed.arguments;
     if stdin_paths && stdin {
         return Err(usage("cannot use --stdin and --stdin-paths together"));
     }
@@ -264,76 +365,61 @@ struct BatchOutputOptions {
     follow_symlinks: bool,
 }
 
-pub fn cat_file(args: &[OsString]) -> Result<()> {
+pub fn cat_file(parsed: ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{CAT_FILE_USAGE}\n")));
+    }
     let mut mode = None;
     let mut custom_format = None::<String>;
-    let mut batch_all = false;
-    let mut textconv = false;
-    let mut filters = false;
-    let mut path_option = false;
-    let mut buffer = false;
-    let mut follow_symlinks = false;
-    let mut nul_input = false;
-    let mut nul_output = false;
+    let batch_all = parsed.is_set("batch-all-objects");
+    let textconv = parsed.is_set("textconv");
+    let filters = parsed.is_set("filters");
+    let path_option = parsed.boolean("path").unwrap_or(false);
+    let buffer = parsed.is_set("buffer") || parsed.is_set("no-buffer");
+    let follow_symlinks = parsed.is_set("follow-symlinks");
+    let nul_input = parsed.is_set("z") || parsed.is_set("Z");
+    let nul_output = parsed.is_set("Z");
     let mut requested_type = None::<String>;
-    let mut args_after_options = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let value = args[index].to_string_lossy();
-        if value == "-t" {
-            set_mode(&mut mode, CatMode::Type)?;
-        } else if value == "-s" {
-            set_mode(&mut mode, CatMode::Size)?;
-        } else if value == "-p" {
-            set_mode(&mut mode, CatMode::Pretty)?;
-        } else if value == "-e" {
-            set_mode(&mut mode, CatMode::Exists)?;
-        } else if value == "--batch" {
-            set_mode(&mut mode, CatMode::Batch)?;
-        } else if value == "--batch-check" {
-            set_mode(&mut mode, CatMode::BatchCheck)?;
-        } else if value == "--batch-command" {
-            set_mode(&mut mode, CatMode::BatchCommand)?;
-        } else if let Some(format) = value.strip_prefix("--batch=") {
-            set_mode(&mut mode, CatMode::Batch)?;
-            custom_format = Some(format.to_owned());
-        } else if let Some(format) = value.strip_prefix("--batch-check=") {
-            set_mode(&mut mode, CatMode::BatchCheck)?;
-            custom_format = Some(format.to_owned());
-        } else if let Some(format) = value.strip_prefix("--batch-command=") {
-            set_mode(&mut mode, CatMode::BatchCommand)?;
-            custom_format = Some(format.to_owned());
-        } else if value == "--batch-all-objects" {
-            batch_all = true;
-        } else if value == "-Z" {
-            nul_input = true;
-            nul_output = true;
-        } else if value == "-z" {
-            nul_input = true;
-        } else if value == "--buffer" || value == "--no-buffer" {
-            buffer = true;
-        } else if value == "--unordered" {
-        } else if value == "--follow-symlinks" {
-            follow_symlinks = true;
-        } else if value == "--textconv" {
-            textconv = true;
-        } else if value == "--filters" {
-            filters = true;
-        } else if value.starts_with("--path=") {
-            path_option = true;
-        } else if value.starts_with("--filter=") || value == "--no-filter" {
-        } else if value.starts_with('-') {
-            return Err(usage(format!("unsupported cat-file option: {value}")));
-        } else if matches!(value.as_ref(), "blob" | "tree" | "commit" | "tag")
-            && mode.is_none()
-            && args_after_options.is_empty()
-        {
-            set_mode(&mut mode, CatMode::Raw)?;
-            requested_type = Some(value.to_string());
-        } else {
-            args_after_options.push(args[index].clone());
+    for option in &parsed.options {
+        match option.name.as_str() {
+            "t" => set_mode(&mut mode, CatMode::Type)?,
+            "s" => set_mode(&mut mode, CatMode::Size)?,
+            "p" => set_mode(&mut mode, CatMode::Pretty)?,
+            "e" => set_mode(&mut mode, CatMode::Exists)?,
+            "batch" => {
+                set_mode(&mut mode, CatMode::Batch)?;
+                custom_format = option
+                    .value
+                    .as_deref()
+                    .map(|value| value.to_string_lossy().into_owned());
+            }
+            "batch-check" => {
+                set_mode(&mut mode, CatMode::BatchCheck)?;
+                custom_format = option
+                    .value
+                    .as_deref()
+                    .map(|value| value.to_string_lossy().into_owned());
+            }
+            "batch-command" => {
+                set_mode(&mut mode, CatMode::BatchCommand)?;
+                custom_format = option
+                    .value
+                    .as_deref()
+                    .map(|value| value.to_string_lossy().into_owned());
+            }
+            _ => (),
         }
-        index += 1;
+    }
+    let mut args_after_options = parsed.arguments;
+    if mode.is_none()
+        && args_after_options
+            .first()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| matches!(value, "blob" | "tree" | "commit" | "tag"))
+    {
+        let kind = args_after_options.remove(0).to_string_lossy().into_owned();
+        set_mode(&mut mode, CatMode::Raw)?;
+        requested_type = Some(kind);
     }
 
     if textconv && filters {

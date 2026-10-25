@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::ffi::OsString;
 use std::io::{self, Read};
 
 use ori_core::object::ObjectKind;
@@ -8,6 +7,8 @@ use ori_core::repo::Repository;
 use ori_core::revision;
 use ori_core::wildmatch::wildmatch_str;
 use ori_core::{Error, ObjectId, Result};
+
+use super::options::{DeclarativeOption as Opt, ParsedArgs};
 
 type NameDistances = BTreeMap<ObjectId, (usize, Vec<usize>)>;
 type NamedRef = (String, ObjectId, NameDistances);
@@ -121,55 +122,113 @@ fn ref_matches(name: &str, patterns: &[String], exclusions: &[String]) -> bool {
             .any(|pattern| wildmatch_str(pattern, name, 0) || wildmatch_str(pattern, short, 0))
 }
 
-pub fn describe(args: &[OsString]) -> Result<()> {
-    let mut tags = false;
-    let mut all = false;
-    let mut always = false;
-    let mut long = false;
-    let mut exact = false;
-    let mut abbrev = 7usize;
-    let mut patterns = Vec::new();
-    let mut exclusions = Vec::new();
-    let mut revisions = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let arg = args[index].to_string_lossy();
-        match arg.as_ref() {
-            "--tags" => tags = true,
-            "--all" => all = true,
-            "--always" => always = true,
-            "--long" => long = true,
-            "--exact-match" | "--candidates=0" => exact = true,
-            "--match" => {
-                index += 1;
-                patterns.push(
-                    args.get(index)
-                        .ok_or_else(|| usage("--match requires a pattern"))?
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-            "--exclude" => {
-                index += 1;
-                exclusions.push(
-                    args.get(index)
-                        .ok_or_else(|| usage("--exclude requires a pattern"))?
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-            value if value.starts_with("--match=") => patterns.push(value[8..].to_owned()),
-            value if value.starts_with("--exclude=") => exclusions.push(value[10..].to_owned()),
-            value if value.starts_with("--abbrev=") => {
-                abbrev = value[9..].parse().map_err(|_| usage("invalid --abbrev"))?
-            }
-            value if value.starts_with('-') => {
-                return Err(usage(format!("unknown option: {value}")));
-            }
-            value => revisions.push(value.to_owned()),
-        }
-        index += 1;
+pub(super) const DESCRIBE_USAGE: &str = "usage: git describe [<options>] <committish>...";
+pub(super) const DESCRIBE_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::boolean(None, "tags", false, "consider lightweight tags"),
+    Opt::boolean(None, "all", false, "consider all refs"),
+    Opt::boolean(
+        None,
+        "always",
+        false,
+        "show abbreviated commit object as fallback",
+    ),
+    Opt::boolean(None, "long", false, "always output long format"),
+    Opt::boolean(None, "exact-match", false, "only output exact matches"),
+    Opt::integer(None, "candidates", "n", false, "consider up to n commits"),
+    Opt::string_list(
+        None,
+        "match",
+        "pattern",
+        false,
+        "only consider tags matching pattern",
+    ),
+    Opt::string_list(
+        None,
+        "exclude",
+        "pattern",
+        false,
+        "do not consider tags matching pattern",
+    ),
+    Opt::integer(
+        None,
+        "abbrev",
+        "n",
+        false,
+        "use n digits to display object names",
+    ),
+];
+pub(super) const NAME_REV_USAGE: &str = "usage: git name-rev [<options>] <committish>...";
+pub(super) const NAME_REV_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::boolean(None, "tags", false, "only use tags to name the commits"),
+    Opt::boolean(None, "name-only", false, "print only the name"),
+    Opt::boolean(
+        None,
+        "no-undefined",
+        false,
+        "die if a reference is undefined",
+    ),
+    Opt::boolean(
+        None,
+        "always",
+        false,
+        "show abbreviated commit object as fallback",
+    ),
+    Opt::boolean(
+        None,
+        "all",
+        false,
+        "list all commits reachable from all refs",
+    ),
+    Opt::boolean(
+        None,
+        "annotate-stdin",
+        false,
+        "transform object names in stdin",
+    ),
+    Opt::boolean(None, "stdin", false, "transform object names in stdin"),
+    Opt::string_list(
+        None,
+        "refs",
+        "pattern",
+        false,
+        "only use refs matching pattern",
+    ),
+    Opt::string_list(
+        None,
+        "exclude",
+        "pattern",
+        false,
+        "exclude refs matching pattern",
+    ),
+];
+
+pub fn describe(parsed: ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{DESCRIBE_USAGE}\n")));
     }
+    let tags = parsed.is_set("tags");
+    let all = parsed.is_set("all");
+    let always = parsed.is_set("always");
+    let long = parsed.is_set("long");
+    let exact = parsed.is_set("exact-match") || parsed.integer("candidates") == Some(0);
+    let abbrev = parsed.integer("abbrev").unwrap_or(7).max(0) as usize;
+    let patterns = parsed
+        .values("match")
+        .into_iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let exclusions = parsed
+        .values("exclude")
+        .into_iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let mut revisions = parsed
+        .arguments
+        .iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
     if revisions.is_empty() {
         revisions.push("HEAD".into());
     }
@@ -222,53 +281,31 @@ pub fn describe(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-pub fn name_rev(args: &[OsString]) -> Result<()> {
-    let mut tags_only = false;
-    let mut name_only = false;
-    let mut no_undefined = false;
-    let mut always = false;
-    let mut all = false;
-    let mut annotate_stdin = false;
-    let mut patterns = Vec::new();
-    let mut exclusions = Vec::new();
-    let mut revisions = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let arg = args[index].to_string_lossy();
-        match arg.as_ref() {
-            "--tags" => tags_only = true,
-            "--name-only" => name_only = true,
-            "--no-undefined" => no_undefined = true,
-            "--always" => always = true,
-            "--all" => all = true,
-            "--annotate-stdin" | "--stdin" => annotate_stdin = true,
-            "--refs" => {
-                index += 1;
-                patterns.push(
-                    args.get(index)
-                        .ok_or_else(|| usage("--refs requires a pattern"))?
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-            "--exclude" => {
-                index += 1;
-                exclusions.push(
-                    args.get(index)
-                        .ok_or_else(|| usage("--exclude requires a pattern"))?
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-            value if value.starts_with("--refs=") => patterns.push(value[7..].to_owned()),
-            value if value.starts_with("--exclude=") => exclusions.push(value[10..].to_owned()),
-            value if value.starts_with('-') => {
-                return Err(usage(format!("unknown option: {value}")));
-            }
-            value => revisions.push(value.to_owned()),
-        }
-        index += 1;
+pub fn name_rev(parsed: ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{NAME_REV_USAGE}\n")));
     }
+    let tags_only = parsed.is_set("tags");
+    let name_only = parsed.is_set("name-only");
+    let no_undefined = parsed.is_set("no-undefined");
+    let always = parsed.is_set("always");
+    let all = parsed.is_set("all");
+    let annotate_stdin = parsed.is_set("annotate-stdin") || parsed.is_set("stdin");
+    let patterns = parsed
+        .values("refs")
+        .into_iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let exclusions = parsed
+        .values("exclude")
+        .into_iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let revisions = parsed
+        .arguments
+        .iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
     let repo = Repository::discover()?;
     let refs = repo.enumerate_refs()?;
     let mut names = Vec::new();

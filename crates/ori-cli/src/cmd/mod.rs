@@ -79,7 +79,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "cat-file",
-        handler: Handler::Raw(plumbing::cat_file),
+        handler: Handler::Parsed {
+            options: object_commands::CAT_FILE_OPTIONS,
+            usage: object_commands::CAT_FILE_USAGE,
+            flags: ParseFlags::empty(),
+            run: plumbing::cat_file,
+        },
     },
     CommandEntry {
         name: "check-attr",
@@ -117,7 +122,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "checkout-index",
-        handler: Handler::Raw(checkout_index::run),
+        handler: Handler::Parsed {
+            options: checkout_index::OPTIONS,
+            usage: checkout_index::USAGE,
+            flags: ParseFlags::empty(),
+            run: checkout_index::run,
+        },
     },
     CommandEntry {
         name: "clean",
@@ -139,7 +149,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "commit-tree",
-        handler: Handler::Raw(tree_commands::commit_tree),
+        handler: Handler::Parsed {
+            options: tree_commands::COMMIT_TREE_OPTIONS,
+            usage: tree_commands::COMMIT_TREE_USAGE,
+            flags: ParseFlags::empty(),
+            run: tree_commands::commit_tree,
+        },
     },
     CommandEntry {
         name: "config",
@@ -147,7 +162,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "describe",
-        handler: Handler::Raw(revision_names::describe),
+        handler: Handler::Parsed {
+            options: revision_names::DESCRIBE_OPTIONS,
+            usage: revision_names::DESCRIBE_USAGE,
+            flags: ParseFlags::empty(),
+            run: revision_names::describe,
+        },
     },
     CommandEntry {
         name: "diff",
@@ -176,7 +196,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "hash-object",
-        handler: Handler::Raw(plumbing::hash_object),
+        handler: Handler::Parsed {
+            options: object_commands::HASH_OBJECT_OPTIONS,
+            usage: object_commands::HASH_OBJECT_USAGE,
+            flags: ParseFlags::empty(),
+            run: plumbing::hash_object,
+        },
     },
     CommandEntry {
         name: "init",
@@ -193,11 +218,21 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "ls-files",
-        handler: Handler::Raw(ls_files::run),
+        handler: Handler::Parsed {
+            options: ls_files::OPTIONS,
+            usage: ls_files::USAGE,
+            flags: ParseFlags::empty(),
+            run: ls_files::run,
+        },
     },
     CommandEntry {
         name: "ls-tree",
-        handler: Handler::Raw(tree_commands::ls_tree),
+        handler: Handler::Parsed {
+            options: tree_commands::LS_TREE_OPTIONS,
+            usage: tree_commands::LS_TREE_USAGE,
+            flags: ParseFlags::empty(),
+            run: tree_commands::ls_tree,
+        },
     },
     CommandEntry {
         name: "merge-base",
@@ -210,11 +245,21 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "mktag",
-        handler: Handler::Raw(tree_commands::mktag),
+        handler: Handler::Parsed {
+            options: tree_commands::MKTAG_OPTIONS,
+            usage: tree_commands::MKTAG_USAGE,
+            flags: ParseFlags::empty(),
+            run: tree_commands::mktag,
+        },
     },
     CommandEntry {
         name: "mktree",
-        handler: Handler::Raw(tree_commands::mktree),
+        handler: Handler::Parsed {
+            options: tree_commands::MKTREE_OPTIONS,
+            usage: tree_commands::MKTREE_USAGE,
+            flags: ParseFlags::empty(),
+            run: tree_commands::mktree,
+        },
     },
     CommandEntry {
         name: "mv",
@@ -227,7 +272,12 @@ const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "name-rev",
-        handler: Handler::Raw(revision_names::name_rev),
+        handler: Handler::Parsed {
+            options: revision_names::NAME_REV_OPTIONS,
+            usage: revision_names::NAME_REV_USAGE,
+            flags: ParseFlags::empty(),
+            run: revision_names::name_rev,
+        },
     },
     CommandEntry {
         name: "pack-refs",
@@ -396,15 +446,25 @@ mod tests {
         for name in [
             "add",
             "branch",
+            "cat-file",
             "check-attr",
             "check-ignore",
             "check-ref-format",
+            "checkout-index",
             "clean",
             "commit",
+            "commit-tree",
+            "describe",
             "for-each-ref",
+            "hash-object",
             "init",
+            "ls-files",
+            "ls-tree",
             "merge-base",
             "mv",
+            "mktag",
+            "mktree",
+            "name-rev",
             "pack-refs",
             "read-tree",
             "reflog",

@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::ffi::OsString;
 use std::io::{self, Read, Write};
 
 use ori_core::hash::HashKind;
@@ -9,23 +8,117 @@ use ori_core::object::{GitObject, ObjectKind};
 use ori_core::repo::Repository;
 use ori_core::{Error, ObjectId, Result};
 
+use super::options::{DeclarativeOption as Opt, OptionKind, ParsedArgs};
+
+pub(super) const MKTREE_USAGE: &str = "usage: git mktree [-z] [--missing] [--batch]";
+pub(super) const MKTREE_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::new(
+        Some('z'),
+        None,
+        OptionKind::Boolean,
+        false,
+        None,
+        "input is NUL-terminated",
+    ),
+    Opt::boolean(None, "missing", false, "allow missing objects"),
+    Opt::boolean(None, "batch", false, "input multiple trees"),
+];
+pub(super) const COMMIT_TREE_USAGE: &str =
+    "usage: git commit-tree <tree> [-p <parent>...] [-m <message>] [-F <file>]";
+pub(super) const COMMIT_TREE_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::string_list(
+        Some('p'),
+        "parent",
+        "parent",
+        false,
+        "id of a parent commit object",
+    ),
+    Opt::string_list(Some('m'), "message", "message", false, "commit message"),
+    Opt::string_list(
+        Some('F'),
+        "file",
+        "file",
+        false,
+        "read commit message from file",
+    ),
+    Opt::optional(
+        Some('S'),
+        "gpg-sign",
+        "key-id",
+        false,
+        "GPG sign the commit",
+    ),
+    Opt::boolean(None, "no-gpg-sign", false, "do not GPG sign the commit"),
+];
+pub(super) const MKTAG_USAGE: &str = "usage: git mktag [--strict | --no-strict]";
+pub(super) const MKTAG_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::boolean(None, "strict", true, "enable strict tag validation"),
+];
+pub(super) const LS_TREE_USAGE: &str = "usage: git ls-tree [<options>] <tree-ish> [<path>...]";
+pub(super) const LS_TREE_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::new(
+        Some('d'),
+        None,
+        OptionKind::Boolean,
+        false,
+        None,
+        "only show trees",
+    ),
+    Opt::new(
+        Some('r'),
+        None,
+        OptionKind::Boolean,
+        false,
+        None,
+        "recurse into subtrees",
+    ),
+    Opt::new(
+        Some('t'),
+        None,
+        OptionKind::Boolean,
+        false,
+        None,
+        "show trees when recursing",
+    ),
+    Opt::boolean(Some('l'), "long", false, "show object size"),
+    Opt::new(
+        Some('z'),
+        None,
+        OptionKind::Boolean,
+        false,
+        None,
+        "terminate entries with NUL",
+    ),
+    Opt::boolean(None, "name-only", false, "list only filenames"),
+    Opt::boolean(None, "name-status", false, "list only filenames"),
+    Opt::boolean(None, "object-only", false, "list only object names"),
+    Opt::boolean(None, "full-name", false, "use full path names"),
+    Opt::boolean(None, "full-tree", false, "list entire tree"),
+    Opt::optional(
+        None,
+        "abbrev",
+        "n",
+        false,
+        "use <n> digits to display object names",
+    ),
+    Opt::string(None, "format", "format", false, "format the output"),
+];
+
 fn usage(message: impl Into<String>) -> Error {
     Error::Usage(format!("error: {}", message.into()))
 }
 
-pub fn mktree(args: &[OsString]) -> Result<()> {
-    let mut nul = false;
-    let mut missing = false;
-    let mut batch = false;
-    for arg in args {
-        match arg.to_str() {
-            Some("-z") => nul = true,
-            Some("--missing") => missing = true,
-            Some("--batch") => batch = true,
-            Some(other) => return Err(usage(format!("unknown option: {other}"))),
-            None => return Err(usage("non-UTF-8 option")),
-        }
+pub fn mktree(parsed: ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{MKTREE_USAGE}\n")));
     }
+    let nul = parsed.is_set("z");
+    let missing = parsed.is_set("missing");
+    let batch = parsed.is_set("batch");
     let repo = Repository::discover()?;
     let mut input = Vec::new();
     io::stdin().read_to_end(&mut input)?;
@@ -183,61 +276,29 @@ fn unquote_path(path: &[u8]) -> Result<Vec<u8>> {
     Ok(result)
 }
 
-pub fn ls_tree(args: &[OsString]) -> Result<()> {
-    let mut recursive = false;
-    let mut trees = false;
-    let mut dirs_only = false;
-    let mut long = false;
-    let mut nul = false;
-    let mut name_only = false;
-    let mut object_only = false;
-    let mut full_name = false;
-    let mut full_tree = false;
-    let mut abbrev = None::<usize>;
-    let mut format = None::<String>;
-    let mut positional = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let arg = args[index].to_string_lossy();
-        match arg.as_ref() {
-            "-d" => {
-                dirs_only = true;
-                trees = true;
-            }
-            "-r" => recursive = true,
-            "-t" => trees = true,
-            "-l" | "--long" => long = true,
-            "-z" => nul = true,
-            "--name-only" | "--name-status" => name_only = true,
-            "--object-only" => object_only = true,
-            "--full-name" => full_name = true,
-            "--full-tree" => {
-                full_tree = true;
-                full_name = true;
-            }
-            "--abbrev" => abbrev = Some(7),
-            "--format" => {
-                index += 1;
-                format = Some(
-                    args.get(index)
-                        .and_then(|value| value.to_str())
-                        .ok_or_else(|| usage("--format requires a value"))?
-                        .to_owned(),
-                );
-            }
-            _ if arg.starts_with("--abbrev=") => {
-                abbrev = Some(
-                    arg[9..]
-                        .parse()
-                        .map_err(|_| usage("invalid abbreviation length"))?,
-                );
-            }
-            _ if arg.starts_with("--format=") => format = Some(arg[9..].to_owned()),
-            _ if arg.starts_with('-') => return Err(usage(format!("unknown option: {arg}"))),
-            _ => positional.push(args[index].clone()),
-        }
-        index += 1;
+pub fn ls_tree(parsed: ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{LS_TREE_USAGE}\n")));
     }
+    let dirs_only = parsed.is_set("d");
+    let recursive = parsed.is_set("r");
+    let trees = dirs_only || parsed.is_set("t");
+    let long = parsed.is_set("long");
+    let nul = parsed.is_set("z");
+    let name_only = parsed.is_set("name-only") || parsed.is_set("name-status");
+    let object_only = parsed.is_set("object-only");
+    let full_tree = parsed.is_set("full-tree");
+    let full_name = full_tree || parsed.is_set("full-name");
+    let abbrev = parsed.boolean("abbrev").map(|_| {
+        parsed
+            .value("abbrev")
+            .and_then(|value| value.to_string_lossy().parse().ok())
+            .unwrap_or(7)
+    });
+    let format = parsed
+        .value("format")
+        .map(|value| value.to_string_lossy().into_owned());
+    let positional = parsed.arguments;
     if positional.is_empty() {
         return Err(usage("ls-tree requires a tree-ish"));
     }
@@ -466,36 +527,39 @@ fn quote_path(path: &[u8], nul: bool) -> Vec<u8> {
     output
 }
 
-pub fn commit_tree(args: &[OsString]) -> Result<()> {
-    let mut tree = None::<String>;
+pub fn commit_tree(parsed: ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{COMMIT_TREE_USAGE}\n")));
+    }
+    if parsed.boolean("gpg-sign").unwrap_or(false) {
+        return Err(Error::fatal("gpg signing is not supported by ori"));
+    }
     let mut parents = Vec::new();
     let mut messages = Vec::<Vec<u8>>::new();
-    let mut index = 0;
-    while index < args.len() {
-        let arg = args[index].to_string_lossy();
-        match arg.as_ref() {
-            "-p" | "--parent" => {
-                index += 1;
-                parents.push(
-                    args.get(index)
-                        .and_then(|value| value.to_str())
-                        .ok_or_else(|| usage("-p requires a parent"))?
-                        .to_owned(),
-                );
-            }
-            "-m" | "--message" => {
-                index += 1;
-                messages.push(
-                    args.get(index)
-                        .ok_or_else(|| usage("-m requires a message"))?
-                        .to_string_lossy()
-                        .as_bytes()
-                        .to_vec(),
-                );
-            }
-            "-F" | "--file" => {
-                index += 1;
-                let path = args.get(index).ok_or_else(|| usage("-F requires a file"))?;
+    for option in &parsed.options {
+        match option.name.as_str() {
+            "parent" => parents.push(
+                option
+                    .value
+                    .as_deref()
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| usage("-p requires a parent"))?
+                    .to_owned(),
+            ),
+            "message" => messages.push(
+                option
+                    .value
+                    .as_deref()
+                    .ok_or_else(|| usage("-m requires a message"))?
+                    .to_string_lossy()
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            "file" => {
+                let path = option
+                    .value
+                    .as_deref()
+                    .ok_or_else(|| usage("-F requires a file"))?;
                 if path == "-" {
                     let mut content = Vec::new();
                     io::stdin().read_to_end(&mut content)?;
@@ -507,30 +571,17 @@ pub fn commit_tree(args: &[OsString]) -> Result<()> {
                     );
                 }
             }
-            "--no-gpg-sign" => (),
-            "--gpg-sign" | "-S" => return Err(Error::fatal("gpg signing is not supported by ori")),
-            "--" | "--end-of-options" => {
-                index += 1;
-                if index < args.len()
-                    && (tree
-                        .replace(args[index].to_string_lossy().into_owned())
-                        .is_some()
-                        || index + 1 != args.len())
-                {
-                    return Err(usage("commit-tree accepts one tree"));
-                }
-            }
-            value if value.starts_with('-') => {
-                return Err(usage(format!("unknown option: {value}")));
-            }
-            value => {
-                if tree.replace(value.to_owned()).is_some() {
-                    return Err(usage("commit-tree accepts one tree"));
-                }
-            }
+            _ => (),
         }
-        index += 1;
     }
+    if parsed.arguments.len() != 1 {
+        return Err(usage(if parsed.arguments.is_empty() {
+            "commit-tree requires a tree"
+        } else {
+            "commit-tree accepts one tree"
+        }));
+    }
+    let tree = parsed.arguments[0].to_str().map(str::to_owned);
     let tree = tree.ok_or_else(|| usage("commit-tree requires a tree"))?;
     let repo = Repository::discover()?;
     let tree = ori_core::revision::resolve(&repo, &format!("{tree}^{{tree}}"))?;
@@ -577,19 +628,17 @@ pub fn commit_tree(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-pub fn mktag(args: &[OsString]) -> Result<()> {
-    let mut no_strict = false;
-    for arg in args {
-        match arg.to_str() {
-            Some("--no-strict") => no_strict = true,
-            Some("--strict") | Some("--end-of-options") => (),
-            Some(other) if other.starts_with('-') => {
-                return Err(usage(format!("unknown option: {other}")));
-            }
-            Some(other) => return Err(usage(format!("unexpected argument: {other}"))),
-            None => return Err(usage("invalid option")),
-        }
+pub fn mktag(parsed: ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{MKTAG_USAGE}\n")));
     }
+    if !parsed.arguments.is_empty() {
+        return Err(usage(format!(
+            "unexpected argument: {}",
+            parsed.arguments[0].to_string_lossy()
+        )));
+    }
+    let no_strict = parsed.boolean("strict") == Some(false);
     let repo = Repository::discover()?;
     let mut data = Vec::new();
     io::stdin().read_to_end(&mut data)?;

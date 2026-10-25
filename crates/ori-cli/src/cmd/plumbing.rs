@@ -329,12 +329,12 @@ fn usage(message: impl Into<String>) -> Error {
     Error::Usage(format!("error: {}", message.into()))
 }
 
-pub fn hash_object(args: &[OsString]) -> Result<()> {
-    super::object_commands::hash_object(args)
+pub fn hash_object(parsed: super::options::ParsedArgs) -> Result<()> {
+    super::object_commands::hash_object(parsed)
 }
 
-pub fn cat_file(args: &[OsString]) -> Result<()> {
-    super::object_commands::cat_file(args)
+pub fn cat_file(parsed: super::options::ParsedArgs) -> Result<()> {
+    super::object_commands::cat_file(parsed)
 }
 
 #[allow(dead_code)]

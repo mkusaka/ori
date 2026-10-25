@@ -571,181 +571,54 @@ pub fn update_index(args: &[OsString]) -> Result<()> {
     repo.write_index(&index)
 }
 
-pub fn ls_files(args: &[OsString]) -> Result<()> {
-    if command_help(args, LS_USAGE) {
-        return Ok(());
+pub fn ls_files(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{LS_USAGE}\n")));
     }
-    let mut cached = false;
-    let mut deleted = false;
-    let mut modified = false;
-    let mut others = false;
-    let mut ignored = false;
-    let mut stage = false;
-    let mut unmerged = false;
-    let mut killed = false;
-    let mut tags = false;
-    let mut verbose = false;
-    let mut nul = false;
-    let mut error_unmatch = false;
-    let mut full_name = false;
-    let mut debug = false;
-    let mut directory = false;
-    let mut no_empty = false;
-    let mut dedup = false;
-    let mut format: Option<String> = None;
-    let mut abbrev = None;
-    let mut exclude_standard = false;
-    let mut exclude = Vec::<Vec<u8>>::new();
-    let mut exclude_from = Vec::new();
-    let mut eol = false;
-    let mut sparse = false;
-    let mut with_tree = None;
-    let (paths, _) = split_options(args, |arg| match arg {
-        "-c" | "--cached" => {
-            cached = true;
-            Ok(true)
-        }
-        "-d" | "--deleted" => {
-            deleted = true;
-            Ok(true)
-        }
-        "-m" | "--modified" => {
-            modified = true;
-            Ok(true)
-        }
-        "-o" | "--others" => {
-            others = true;
-            Ok(true)
-        }
-        "-i" | "--ignored" => {
-            ignored = true;
-            Ok(true)
-        }
-        "-s" | "--stage" => {
-            stage = true;
-            Ok(true)
-        }
-        "-u" | "--unmerged" => {
-            unmerged = true;
-            stage = true;
-            Ok(true)
-        }
-        "-k" | "--killed" => {
-            killed = true;
-            Ok(true)
-        }
-        "-t" | "-v" | "-f" => {
-            tags = true;
-            verbose |= arg == "-v";
-            Ok(true)
-        }
-        "-z" => {
-            nul = true;
-            Ok(true)
-        }
-        "--error-unmatch" => {
-            error_unmatch = true;
-            Ok(true)
-        }
-        "--full-name" => {
-            full_name = true;
-            Ok(true)
-        }
-        "--debug" => {
-            debug = true;
-            Ok(true)
-        }
-        "--directory" => {
-            directory = true;
-            Ok(true)
-        }
-        "--no-empty-directory" => {
-            no_empty = true;
-            Ok(true)
-        }
-        "--deduplicate" => {
-            dedup = true;
-            Ok(true)
-        }
-        "--exclude-standard" => {
-            exclude_standard = true;
-            Ok(true)
-        }
-        "--eol" => {
-            eol = true;
-            Ok(true)
-        }
-        "--sparse" => {
-            sparse = true;
-            Ok(true)
-        }
-        _ if arg.starts_with("--format=") => {
-            format = Some(arg[9..].to_owned());
-            Ok(true)
-        }
-        "--format" => Ok(false),
-        "-x" | "--exclude" | "-X" | "--exclude-from" | "--exclude-per-directory" => Ok(false),
-        _ if arg.starts_with("--exclude=") => {
-            exclude.push(arg.as_bytes()[10..].to_vec());
-            Ok(true)
-        }
-        _ if arg.starts_with("--abbrev=") => {
-            abbrev = arg[9..].parse::<usize>().ok();
-            Ok(true)
-        }
-        "--abbrev" => {
-            abbrev = Some(7);
-            Ok(true)
-        }
-        _ if arg.starts_with("--with-tree=") => {
-            with_tree = Some(arg[12..].to_owned());
-            Ok(true)
-        }
-        "--with-tree" => Ok(false),
-        "-h" | "--help" => Err(Error::UsageHelp(format!("{LS_USAGE}\n"))),
-        "-" => Ok(false),
-        _ if arg.starts_with('-') => Err(usage("unknown option", LS_USAGE)),
-        _ => Ok(false),
-    })?;
-    // Capture option values that use separate argv words.
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].to_string_lossy().as_ref() {
-            "--format" | "--with-tree" => {
-                i += 1;
-                let value = args
-                    .get(i)
-                    .ok_or_else(|| usage("option requires a value", LS_USAGE))?
-                    .to_string_lossy()
-                    .into_owned();
-                if args[i - 1] == "--format" {
-                    format = Some(value);
-                } else {
-                    with_tree = Some(value);
-                }
-            }
-            "-x" | "--exclude" => {
-                i += 1;
-                exclude.push(
-                    os_bytes(
-                        args.get(i)
-                            .ok_or_else(|| usage("option requires a value", LS_USAGE))?
-                            .as_os_str(),
-                    )
-                    .to_vec(),
-                );
-            }
-            "-X" | "--exclude-from" | "--exclude-per-directory" => {
-                i += 1;
-                exclude_from.push(PathBuf::from(
-                    args.get(i)
-                        .ok_or_else(|| usage("option requires a value", LS_USAGE))?,
-                ));
-            }
-            _ => {}
-        }
-        i += 1;
-    }
+    let mut cached = parsed.is_set("cached");
+    let deleted = parsed.is_set("deleted");
+    let modified = parsed.is_set("modified");
+    let others = parsed.is_set("others");
+    let ignored = parsed.is_set("ignored");
+    let stage = parsed.is_set("stage") || parsed.is_set("unmerged");
+    let unmerged = parsed.is_set("unmerged");
+    let killed = parsed.is_set("killed");
+    let tags = parsed.is_set("tag") || parsed.is_set("verbose") || parsed.is_set("f");
+    let verbose = parsed.is_set("verbose");
+    let nul = parsed.is_set("z");
+    let error_unmatch = parsed.is_set("error-unmatch");
+    let full_name = parsed.is_set("full-name");
+    let debug = parsed.is_set("debug");
+    let directory = parsed.is_set("directory");
+    let no_empty = parsed.is_set("no-empty-directory");
+    let dedup = parsed.is_set("deduplicate");
+    let format = parsed
+        .value("format")
+        .map(|value| value.to_string_lossy().into_owned());
+    let abbrev = parsed.boolean("abbrev").map(|_| {
+        parsed
+            .value("abbrev")
+            .and_then(|value| value.to_string_lossy().parse::<usize>().ok())
+            .unwrap_or(7)
+    });
+    let exclude_standard = parsed.is_set("exclude-standard");
+    let exclude = parsed
+        .values("exclude")
+        .into_iter()
+        .map(|value| os_bytes(value).to_vec())
+        .collect::<Vec<_>>();
+    let exclude_from = parsed
+        .values("exclude-from")
+        .into_iter()
+        .chain(parsed.values("exclude-per-directory"))
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    let eol = parsed.is_set("eol");
+    let sparse = parsed.is_set("sparse");
+    let with_tree = parsed
+        .value("with-tree")
+        .map(|value| value.to_string_lossy().into_owned());
+    let paths = parsed.arguments;
     let repo = Repository::discover()?;
     let root = require_worktree(&repo)?.to_path_buf();
     let index = repo.read_index()?;
@@ -1053,86 +926,39 @@ pub fn read_tree(parsed: super::options::ParsedArgs) -> Result<()> {
     repo.write_index(&index)
 }
 
-pub fn checkout_index(args: &[OsString]) -> Result<()> {
-    if command_help(args, CHECKOUT_USAGE) {
-        return Ok(());
+pub fn checkout_index(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{CHECKOUT_USAGE}\n")));
     }
-    let mut all = false;
-    let mut force = false;
-    let mut update = false;
-    let mut quiet = false;
-    let mut no_create = false;
-    let mut stdin = false;
-    let mut nul = false;
-    let mut ignore_skip = false;
-    let mut prefix = Vec::new();
-    let mut stage: Option<Option<u8>> = None;
-    let mut temp = false;
-    let mut no_temp = false;
-    let mut paths = Vec::new();
-    let mut i = 0;
-    let mut options = true;
-    while i < args.len() {
-        let value = args[i].to_string_lossy();
-        if options && value == "--" {
-            options = false;
-        } else if options {
-            match value.as_ref() {
-                "-a" | "--all" => all = true,
-                "-f" | "--force" => force = true,
-                "-u" | "--index" => update = true,
-                "-q" | "--quiet" => quiet = true,
-                "-n" | "--no-create" => no_create = true,
-                "--stdin" => stdin = true,
-                "-z" => nul = true,
-                "--ignore-skip-worktree-bits" => ignore_skip = true,
-                "--temp" => temp = true,
-                "--no-temp" => no_temp = true,
-                "-h" | "--help" => return Err(Error::UsageHelp(format!("{CHECKOUT_USAGE}\n"))),
-                "--prefix" => {
-                    i += 1;
-                    prefix = os_bytes(
-                        args.get(i)
-                            .ok_or_else(|| usage("--prefix requires a value", CHECKOUT_USAGE))?
-                            .as_os_str(),
-                    )
-                    .to_vec();
-                }
-                "--stage" => {
-                    i += 1;
-                    let v = args
-                        .get(i)
-                        .ok_or_else(|| usage("--stage requires a value", CHECKOUT_USAGE))?
-                        .to_string_lossy();
-                    stage = Some(if v == "all" {
-                        None
-                    } else {
-                        Some(
-                            v.parse()
-                                .map_err(|_| usage("invalid stage", CHECKOUT_USAGE))?,
-                        )
-                    });
-                }
-                _ if value.starts_with("--prefix=") => prefix = value.as_bytes()[9..].to_vec(),
-                _ if value.starts_with("--stage=") => {
-                    let v = &value[8..];
-                    stage = Some(if v == "all" {
-                        None
-                    } else {
-                        Some(
-                            v.parse()
-                                .map_err(|_| usage("invalid stage", CHECKOUT_USAGE))?,
-                        )
-                    });
-                }
-                _ if value.starts_with('-') => return Err(usage("unknown option", CHECKOUT_USAGE)),
-                _ => paths.push(args[i].clone()),
+    let all = parsed.is_set("all");
+    let force = parsed.is_set("force");
+    let update = parsed.is_set("index");
+    let quiet = parsed.is_set("quiet");
+    let no_create = parsed.is_set("no-create");
+    let stdin = parsed.is_set("stdin");
+    let nul = parsed.is_set("z");
+    let ignore_skip = parsed.is_set("ignore-skip-worktree-bits");
+    let prefix = parsed
+        .value("prefix")
+        .map(|value| os_bytes(value).to_vec())
+        .unwrap_or_default();
+    let stage = parsed
+        .value("stage")
+        .map(|value| {
+            let value = value.to_string_lossy();
+            if value == "all" {
+                Ok(None)
+            } else {
+                value
+                    .parse::<u8>()
+                    .map(Some)
+                    .map_err(|_| usage("invalid stage", CHECKOUT_USAGE))
             }
-        } else {
-            paths.push(args[i].clone());
-        }
-        i += 1;
-    }
+        })
+        .transpose()?;
+    let mut temp = parsed.is_set("temp");
+    let no_temp = parsed.is_set("no-temp");
+    let mut paths = parsed.arguments;
     if stdin {
         let mut data = Vec::new();
         io::stdin().read_to_end(&mut data)?;
