@@ -2,8 +2,10 @@ pub mod add;
 pub mod branch;
 pub mod check_attr;
 pub mod check_ignore;
+pub mod checkout;
 pub mod checkout_index;
 pub mod clean;
+pub mod commit;
 pub mod config;
 pub mod history_commands;
 pub mod ls_files;
@@ -16,6 +18,7 @@ pub mod ref_commands;
 pub mod rev_parse;
 pub mod revision_names;
 pub mod rm;
+pub mod status;
 pub mod symbolic_ref;
 pub mod tree_commands;
 pub mod update_index;
@@ -34,8 +37,10 @@ const COMMANDS: &[(&str, Handler)] = &[
     ("cat-file", plumbing::cat_file),
     ("check-attr", check_attr::run),
     ("check-ignore", check_ignore::run),
+    ("checkout", checkout::checkout),
     ("checkout-index", checkout_index::run),
     ("clean", clean::run),
+    ("commit", commit::run),
     ("commit-tree", tree_commands::commit_tree),
     ("config", config::run),
     ("describe", revision_names::describe),
@@ -50,11 +55,15 @@ const COMMANDS: &[(&str, Handler)] = &[
     ("mv", mv::run),
     ("name-rev", revision_names::name_rev),
     ("read-tree", read_tree::run),
+    ("reset", checkout::reset),
+    ("restore", checkout::restore),
     ("rev-list", history_commands::rev_list),
     ("rev-parse", rev_parse::run),
     ("rm", rm::run),
     ("show", |args| history_commands::log(args, true)),
     ("show-ref", plumbing::show_ref),
+    ("status", status::run),
+    ("switch", checkout::switch),
     ("symbolic-ref", symbolic_ref::run),
     ("update-index", update_index::run),
     ("update-ref", ref_commands::update_ref),

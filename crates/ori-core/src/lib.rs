@@ -2,6 +2,7 @@
 //! Unsupported operations are errors, never delegated to another Git binary.
 
 pub mod attributes;
+pub mod commit;
 pub mod config;
 pub mod date;
 pub mod diff;
@@ -19,6 +20,7 @@ pub mod pathspec;
 pub mod refs;
 pub mod repo;
 pub mod revision;
+pub mod status;
 pub mod wildmatch;
 pub mod worktree;
 
