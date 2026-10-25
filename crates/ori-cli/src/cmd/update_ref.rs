@@ -1,57 +1,57 @@
-use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
 
 use ori_core::refs::{ExpectedValue, RefChange, RefTransaction, RefTransactionPhase, RefValue};
 use ori_core::repo::Repository;
 use ori_core::{Error, ObjectId, Result};
 
+use super::options::{DeclarativeOption as Opt, OptionKind, ParsedArgs};
 use super::plumbing::resolve_object_name;
 
-const USAGE: &str = "usage: git update-ref [<options>] -d <ref> [<old-oid>]\n   or: git update-ref [<options>] <ref> <new-oid> [<old-oid>]\n   or: git update-ref [<options>] --stdin [-z]";
+pub(super) const USAGE: &str = "usage: git update-ref [<options>] -d <ref> [<old-oid>]\n   or: git update-ref [<options>] <ref> <new-oid> [<old-oid>]\n   or: git update-ref [<options>] --stdin [-z]";
+pub(super) const OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::string(
+        Some('m'),
+        "message",
+        "message",
+        false,
+        "reason for the update",
+    ),
+    Opt::boolean(None, "no-deref", false, "do not dereference symrefs"),
+    Opt::boolean(None, "create-reflog", true, "create a reflog"),
+    Opt::boolean(Some('d'), "delete", false, "delete the reference"),
+    Opt::boolean(None, "stdin", false, "read updates from stdin"),
+    Opt::new(
+        Some('z'),
+        None,
+        OptionKind::Boolean,
+        false,
+        None,
+        "separate records with NUL",
+    ),
+    Opt::boolean(
+        None,
+        "batch-updates",
+        false,
+        "allow partial updates from stdin",
+    ),
+];
 
-pub fn run(args: &[OsString]) -> Result<()> {
-    let mut message = None;
-    let mut no_deref = false;
-    let mut create_reflog = false;
-    let mut suppress_auto_reflog = false;
-    let mut delete = false;
-    let mut stdin = false;
-    let mut nul = false;
-    let mut batch_updates = false;
-    let mut positional = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].to_string_lossy();
-        match arg.as_ref() {
-            "-m" | "--message" => {
-                i += 1;
-                message = Some(
-                    args.get(i)
-                        .ok_or_else(|| usage("option requires a message"))?
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-            "--no-deref" => no_deref = true,
-            "--create-reflog" => {
-                create_reflog = true;
-                suppress_auto_reflog = false;
-            }
-            "--no-create-reflog" => {
-                create_reflog = false;
-                suppress_auto_reflog = true;
-            }
-            "-d" | "--delete" => delete = true,
-            "--stdin" => stdin = true,
-            "-z" => nul = true,
-            "--batch-updates" => batch_updates = true,
-            "-h" | "--help" => return Err(Error::UsageHelp(format!("{USAGE}\n"))),
-            "--" => positional.extend(args[i + 1..].iter().cloned()),
-            _ if arg.starts_with('-') => return Err(usage(format!("unknown option `{arg}'"))),
-            _ => positional.push(args[i].clone()),
-        }
-        i += 1;
+pub fn run(parsed: ParsedArgs) -> Result<()> {
+    let message = parsed
+        .value("message")
+        .map(|value| value.to_string_lossy().into_owned());
+    let no_deref = parsed.is_set("no-deref");
+    let create_reflog = parsed.boolean("create-reflog").unwrap_or(false);
+    let suppress_auto_reflog = parsed.boolean("create-reflog") == Some(false);
+    let delete = parsed.is_set("delete");
+    let stdin = parsed.is_set("stdin");
+    let nul = parsed.is_set("z");
+    let batch_updates = parsed.is_set("batch-updates");
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{USAGE}\n")));
     }
+    let positional = parsed.arguments;
     if stdin {
         if !positional.is_empty() {
             return Err(usage(

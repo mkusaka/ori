@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::fs;
 
 use ori_core::config::Config;
@@ -8,42 +7,89 @@ use ori_core::repo::Repository;
 use ori_core::wildmatch::wildmatch_str;
 use ori_core::{Error, Result};
 
+use super::options::{DeclarativeOption as Opt, OptionKind, ParsedArgs};
 use super::plumbing::resolve_object_name;
 
-pub fn run(args: &[OsString]) -> Result<()> {
-    let mut delete = false;
-    let mut force = false;
-    let mut move_branch = false;
-    let mut list = false;
-    let mut all = false;
-    let mut remotes = false;
-    let mut verbose = 0;
-    let mut quiet = false;
-    let mut positional = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].to_string_lossy();
-        match arg.as_ref() {
-            "-d" | "--delete" => delete = true,
-            "-D" => { delete = true; force = true; },
-            "-f" | "--force" => force = true,
-            "-m" | "--move" => move_branch = true,
-            "-M" => { move_branch = true; force = true; },
-            "-l" | "--list" => list = true,
-            "-a" | "--all" => { all = true; list = true; },
-            "-r" | "--remotes" => { remotes = true; list = true; },
-            "-v" | "--verbose" => { verbose += 1; list = true; },
-            "-q" | "--quiet" => quiet = true,
-            "--show-current" => { let repo = Repository::discover()?; if let Some(name) = current_branch(&repo)? { println!("{name}"); } return Ok(()); },
-            "--help" | "-h" => return Err(Error::UsageHelp("usage: git branch [<options>] [-r | -a] [--list] [<pattern>...]\n       git branch [-f] <branch-name> [<start-point>]\n       git branch (-m|-M) [<old-branch>] <new-branch>\n       git branch (-d|-D) <branch-name>...\n".into())),
-            "--" => { positional.extend(args[i+1..].iter().map(|v| v.to_string_lossy().into_owned())); break; }
-            _ if arg.starts_with("--sort=") => (),
-            _ if arg.starts_with('-') && arg.chars().skip(1).all(|c| c == 'v') => { verbose += arg.len()-1; list = true; },
-            _ if arg.starts_with('-') => return Err(usage(format!("unknown option `{arg}'"))),
-            _ => positional.push(arg.into_owned()),
-        }
-        i += 1;
+pub(super) const USAGE: &str = "usage: git branch [<options>] [-r | -a] [--list] [<pattern>...]\n       git branch [-f] <branch-name> [<start-point>]\n       git branch (-m|-M) [<old-branch>] <new-branch>\n       git branch (-d|-D) <branch-name>...\n";
+pub(super) const OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help"),
+    Opt::boolean(Some('d'), "delete", true, "delete fully merged branch"),
+    Opt::new(
+        Some('D'),
+        None,
+        OptionKind::Boolean,
+        false,
+        None,
+        "delete branch even if not merged",
+    ),
+    Opt::boolean(Some('f'), "force", true, "force create, move or delete"),
+    Opt::boolean(
+        Some('m'),
+        "move",
+        true,
+        "move/rename a branch and its reflog",
+    ),
+    Opt::new(
+        Some('M'),
+        None,
+        OptionKind::Boolean,
+        false,
+        None,
+        "move/rename a branch, even if the new name exists",
+    ),
+    Opt::boolean(Some('l'), "list", true, "list branches"),
+    Opt::boolean(
+        Some('a'),
+        "all",
+        true,
+        "list both remote-tracking and local branches",
+    ),
+    Opt::boolean(
+        Some('r'),
+        "remotes",
+        true,
+        "list or delete (if used with -d) the remote-tracking branches",
+    ),
+    Opt::count(
+        Some('v'),
+        "verbose",
+        true,
+        "show hash and subject, provide twice to show in-place edits",
+    ),
+    Opt::boolean(Some('q'), "quiet", true, "suppress informational messages"),
+    Opt::boolean(None, "show-current", false, "show the current branch name"),
+    Opt::string_list(None, "sort", "key", false, "field name to sort on"),
+];
+
+pub fn run(parsed: ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(USAGE.to_owned()));
     }
+    if parsed.is_set("show-current") {
+        let repo = Repository::discover()?;
+        if let Some(name) = current_branch(&repo)? {
+            println!("{name}");
+        }
+        return Ok(());
+    }
+    // `-D` and `-M` are short-only parse-options entries; their canonical names are the letters.
+    let delete = parsed.is_set("delete") || parsed.is_set("D");
+    let move_branch = parsed.is_set("move") || parsed.is_set("M");
+    let force = parsed.is_set("force") || parsed.is_set("D") || parsed.is_set("M");
+    let list = parsed.is_set("list")
+        || parsed.is_set("all")
+        || parsed.is_set("remotes")
+        || parsed.count("verbose") > 0;
+    let all = parsed.is_set("all");
+    let remotes = parsed.is_set("remotes");
+    let verbose = parsed.count("verbose");
+    let quiet = parsed.is_set("quiet");
+    let _sort_keys = parsed.values("sort");
+    let positional = parsed
+        .arguments
+        .iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
     let repo = Repository::discover()?;
     if move_branch {
         return rename(&repo, &positional, force, quiet);

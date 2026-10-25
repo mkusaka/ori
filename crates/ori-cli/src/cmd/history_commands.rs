@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 use std::io::{self, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -9,6 +8,296 @@ use ori_core::object::typed::Commit;
 use ori_core::repo::Repository;
 use ori_core::{Error, ObjectId, Result};
 
+use super::options::{DeclarativeOption as Opt, ParsedArgs, ParsedToken};
+
+pub(super) const REV_LIST_USAGE: &str =
+    "usage: git rev-list [<options>] <commit>... [--] [<path>...]";
+pub(super) const LOG_USAGE: &str = "usage: git log [<options>] [<revision range>] [[--] <path>...]";
+
+const WALK_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::boolean(None, "all", false, "show all commits"),
+    Opt::boolean(
+        None,
+        "first-parent",
+        false,
+        "follow only the first parent commit",
+    ),
+    Opt::boolean(None, "reverse", false, "output commits in reverse order"),
+    Opt::boolean(
+        None,
+        "topo-order",
+        false,
+        "show commits in topological order",
+    ),
+    Opt::boolean(None, "date-order", false, "show commits in date order"),
+    Opt::boolean(
+        None,
+        "author-date-order",
+        false,
+        "show commits in author date order",
+    ),
+    Opt::boolean(None, "parents", false, "show parent commits"),
+    Opt::boolean(None, "children", false, "show children commits"),
+    Opt::boolean(
+        None,
+        "ancestry-path",
+        false,
+        "show only commits on the ancestry path",
+    ),
+    Opt::boolean(None, "boundary", false, "show boundary commits"),
+    Opt::boolean(None, "count", false, "print a count of commits"),
+    Opt::boolean(
+        None,
+        "objects",
+        false,
+        "show objects touched by the revision",
+    ),
+    Opt::optional(None, "branches", "branch", false, "show branch commits"),
+    Opt::optional(None, "tags", "tag", false, "show tag commits"),
+    Opt::optional(
+        None,
+        "remotes",
+        "remote",
+        false,
+        "show remote-tracking commits",
+    ),
+    Opt::string_list(
+        None,
+        "exclude",
+        "glob",
+        false,
+        "do not include refs matching the pattern",
+    ),
+    Opt::string(
+        None,
+        "glob",
+        "glob-pattern",
+        false,
+        "show commits from refs matching the glob",
+    ),
+    Opt::string(
+        None,
+        "min-parents",
+        "number",
+        false,
+        "show only commits with at least this many parents",
+    ),
+    Opt::string(
+        None,
+        "max-parents",
+        "number",
+        false,
+        "show only commits with at most this many parents",
+    ),
+    Opt::boolean(
+        None,
+        "left-right",
+        false,
+        "mark commits reachable from only one side",
+    ),
+    Opt::boolean(None, "decorate", true, "print ref names"),
+    Opt::boolean(None, "abbrev-commit", false, "show abbreviated commit ids"),
+    Opt::boolean(None, "merges", false, "show merge commits"),
+    Opt::boolean(None, "no-merges", false, "do not show merge commits"),
+    Opt::boolean(None, "oneline", false, "show each commit on one line"),
+    Opt::boolean(
+        Some('i'),
+        "regexp-ignore-case",
+        false,
+        "match regular expressions case-insensitively",
+    ),
+    Opt::boolean(
+        Some('E'),
+        "extended-regexp",
+        false,
+        "use extended regular expressions",
+    ),
+    Opt::boolean(
+        Some('F'),
+        "fixed-strings",
+        false,
+        "consider the pattern a fixed string",
+    ),
+    Opt::string(
+        None,
+        "author",
+        "pattern",
+        false,
+        "limit commits to matching author",
+    ),
+    Opt::string(
+        None,
+        "committer",
+        "pattern",
+        false,
+        "limit commits to matching committer",
+    ),
+    Opt::string(
+        None,
+        "grep",
+        "pattern",
+        false,
+        "limit commits to matching messages",
+    ),
+    Opt::string(
+        None,
+        "since",
+        "date",
+        false,
+        "show commits more recent than date",
+    ),
+    Opt::string(
+        None,
+        "after",
+        "date",
+        false,
+        "show commits more recent than date",
+    ),
+    Opt::string(None, "until", "date", false, "show commits older than date"),
+    Opt::string(
+        None,
+        "before",
+        "date",
+        false,
+        "show commits older than date",
+    ),
+    Opt::string(
+        Some('n'),
+        "max-count",
+        "number",
+        false,
+        "limit the number of commits",
+    ),
+    Opt::string(
+        None,
+        "skip",
+        "number",
+        false,
+        "skip the specified number of commits",
+    ),
+    Opt::optional(None, "pretty", "format", false, "pretty-print the contents"),
+    Opt::string(None, "format", "format", false, "pretty-print the contents"),
+    Opt::number(number_option, "limit the number of commits"),
+    Opt::boolean(None, "cherry-mark", false, "mark equivalent commits"),
+    Opt::boolean(
+        None,
+        "cherry-pick",
+        false,
+        "omit commits equivalent to the other side",
+    ),
+    Opt::boolean(None, "no-walk", false, "only show the given commits"),
+    Opt::boolean(None, "no-patch", false, "suppress diff output"),
+    Opt::boolean(Some('s'), "no-patch-short", false, "suppress diff output"),
+    Opt::optional(None, "stat", "width", false, "show diffstat"),
+    Opt::boolean(None, "name-status", false, "show names and status"),
+    Opt::boolean(None, "name-only", false, "show only names"),
+    Opt::boolean(None, "raw", false, "show raw diff"),
+    Opt::boolean(None, "numstat", false, "show numeric diffstat"),
+    Opt::boolean(
+        None,
+        "shortstat",
+        false,
+        "show only summary line of diffstat",
+    ),
+    Opt::boolean(None, "summary", false, "show condensed summary"),
+    Opt::boolean(Some('p'), "patch", false, "generate patch"),
+    Opt::boolean(Some('R'), "reverse-diff", false, "reverse the diff"),
+    Opt::optional(
+        Some('U'),
+        "unified",
+        "n",
+        false,
+        "generate diffs with <n> lines context",
+    ),
+    Opt::optional(Some('M'), "find-renames", "n", false, "detect renames"),
+    Opt::optional(Some('C'), "find-copies", "n", false, "detect copies"),
+    Opt::optional(
+        Some('B'),
+        "break-rewrites",
+        "n",
+        false,
+        "break complete rewrite changes into pairs",
+    ),
+    Opt::boolean(
+        None,
+        "find-copies-harder",
+        false,
+        "use unmodified files as source to find copies",
+    ),
+    Opt::boolean(None, "no-renames", false, "disable rename detection"),
+    Opt::boolean(None, "full-index", false, "show full object names"),
+    Opt::string(
+        None,
+        "diff-filter",
+        "types",
+        false,
+        "select files by diff type",
+    ),
+    Opt::string(
+        None,
+        "src-prefix",
+        "prefix",
+        false,
+        "show the given source prefix",
+    ),
+    Opt::string(
+        None,
+        "dst-prefix",
+        "prefix",
+        false,
+        "show the given destination prefix",
+    ),
+    Opt::boolean(
+        None,
+        "no-prefix",
+        false,
+        "do not show any source or destination prefix",
+    ),
+    Opt::boolean(None, "patch-with-stat", false, "synonym for -p --stat"),
+    Opt::boolean(None, "patch-with-raw", false, "synonym for -p --raw"),
+    Opt::optional(
+        None,
+        "date",
+        "format",
+        false,
+        "show dates in the specified format",
+    ),
+];
+
+fn number_option(_: &mut ParsedArgs, _: &super::options::ParsedOption) -> Result<()> {
+    Ok(())
+}
+
+pub(super) const REV_LIST_OPTIONS: &[Opt] = WALK_OPTIONS;
+pub(super) const LOG_OPTIONS: &[Opt] = WALK_OPTIONS;
+
+pub(super) const MERGE_BASE_USAGE: &str =
+    "usage: git merge-base [-a | --octopus] [-q | --quiet] <commit>...";
+pub(super) const MERGE_BASE_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::boolean(None, "all", false, "output all merge bases"),
+    Opt::boolean(None, "octopus", false, "find ancestors for a n-way merge"),
+    Opt::boolean(
+        None,
+        "independent",
+        false,
+        "list commits not reachable from any other",
+    ),
+    Opt::boolean(
+        None,
+        "is-ancestor",
+        false,
+        "determine whether one commit is an ancestor of another",
+    ),
+    Opt::boolean(
+        None,
+        "fork-point",
+        false,
+        "find the branch point using reflogs",
+    ),
+];
+
 fn usage(message: impl Into<String>) -> Error {
     Error::Usage(format!("error: {}", message.into()))
 }
@@ -17,27 +306,24 @@ fn resolve_commit(repo: &Repository, expression: &str) -> Result<ObjectId> {
     ori_core::revision::resolve(repo, &format!("{expression}^{{commit}}"))
 }
 
-pub fn merge_base(args: &[OsString]) -> Result<()> {
-    let mut all = false;
-    let mut octopus = false;
-    let mut independent = false;
-    let mut is_ancestor = false;
-    let mut fork_point = false;
-    let mut revisions = Vec::new();
-    for arg in args {
-        match arg.to_str() {
-            Some("--all") => all = true,
-            Some("--octopus") => octopus = true,
-            Some("--independent") => independent = true,
-            Some("--is-ancestor") => is_ancestor = true,
-            Some("--fork-point") => fork_point = true,
-            Some(value) if value.starts_with('-') => {
-                return Err(usage(format!("unknown option: {value}")));
-            }
-            Some(value) => revisions.push(value.to_owned()),
-            None => return Err(usage("non-UTF-8 revision")),
-        }
+pub fn merge_base(parsed: ParsedArgs) -> Result<()> {
+    let all = parsed.is_set("all");
+    let octopus = parsed.is_set("octopus");
+    let independent = parsed.is_set("independent");
+    let is_ancestor = parsed.is_set("is-ancestor");
+    let fork_point = parsed.is_set("fork-point");
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{MERGE_BASE_USAGE}\n")));
     }
+    let revisions = parsed
+        .arguments
+        .iter()
+        .map(|arg| {
+            arg.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| usage("non-UTF-8 revision"))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let repo = Repository::discover()?;
     if fork_point {
         if !(1..=2).contains(&revisions.len()) {
@@ -184,244 +470,170 @@ struct WalkOptions {
     range_anchors: Vec<String>,
 }
 
-fn parse_walk_options(args: &[OsString], log_mode: bool) -> Result<WalkOptions> {
+fn parse_walk_arguments(parsed: &ParsedArgs, log_mode: bool) -> Result<WalkOptions> {
     let mut options = WalkOptions::default();
-    let mut index = 0;
     let mut end = false;
-    while index < args.len() {
-        let arg = args[index].to_string_lossy();
-        if !end && arg == "--" {
-            end = true;
-        } else if !end && arg == "--all" {
-            options.all = true;
-        } else if !end && arg == "--first-parent" {
-            options.first_parent = true;
-        } else if !end && arg == "--reverse" {
-            options.reverse = true;
-        } else if !end
-            && (arg == "--topo-order" || arg == "--date-order" || arg == "--author-date-order")
-        {
-            options.topo_order |= arg == "--topo-order";
-        } else if !end && arg == "--parents" {
-            options.parents = true;
-        } else if !end && arg == "--children" {
-            options.children = true;
-        } else if !end && arg == "--ancestry-path" {
-            options.ancestry_path = true;
-        } else if !end && arg == "--boundary" {
-            options.boundary = true;
-        } else if !end && arg == "--count" {
-            options.count = true;
-        } else if !end && arg == "--objects" {
-            options.objects = true;
-        } else if !end && arg == "--branches" {
-            options.ref_filters.push("refs/heads/*".into());
-        } else if !end && arg == "--tags" {
-            options.ref_filters.push("refs/tags/*".into());
-        } else if !end && arg == "--remotes" {
-            options.ref_filters.push("refs/remotes/*".into());
-        } else if !end && arg == "--exclude" {
-            index += 1;
-            options.ref_excludes.push(
-                args.get(index)
-                    .ok_or_else(|| usage("--exclude requires a pattern"))?
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        } else if !end && arg == "--min-parents" {
-            index += 1;
-            options.min_parents = Some(parse_usize(args.get(index), "--min-parents")?);
-        } else if !end && arg == "--max-parents" {
-            index += 1;
-            options.max_parents = Some(parse_usize(args.get(index), "--max-parents")?);
-        } else if !end && arg == "--left-right" {
-            options.left_right = true;
-        } else if !end && arg == "--decorate" {
-            options.decorate = true;
-        } else if !end && arg == "--no-decorate" {
-            options.no_decorate = true;
-        } else if !end && arg == "--abbrev-commit" {
-            options.abbrev_commit = true;
-        } else if !end && arg == "--merges" {
-            options.merges = Some(true);
-        } else if !end && arg == "--no-merges" {
-            options.merges = Some(false);
-        } else if !end && arg == "--oneline" {
-            options.pretty = Some("oneline".into());
-            options.abbrev_commit = true;
-        } else if !end && arg == "-i" {
-            options.grep_ignore_case = true;
-        } else if !end && (arg == "-E" || arg == "-F" || arg == "--fixed-strings") {
-        } else if !end && arg == "--author" {
-            index += 1;
-            options.author = Some(
-                args.get(index)
-                    .ok_or_else(|| usage("--author requires a value"))?
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        } else if !end && arg == "--committer" {
-            index += 1;
-            options.committer = Some(
-                args.get(index)
-                    .ok_or_else(|| usage("--committer requires a value"))?
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        } else if !end && arg == "--grep" {
-            index += 1;
-            options.grep = Some(
-                args.get(index)
-                    .ok_or_else(|| usage("--grep requires a value"))?
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        } else if !end && arg == "--since" {
-            index += 1;
-            options.since = Some(parse_date(
-                args.get(index)
-                    .ok_or_else(|| usage("--since requires a date"))?
-                    .to_string_lossy()
-                    .as_ref(),
-            )?);
-        } else if !end && arg == "--until" {
-            index += 1;
-            options.until = Some(parse_date(
-                args.get(index)
-                    .ok_or_else(|| usage("--until requires a date"))?
-                    .to_string_lossy()
-                    .as_ref(),
-            )?);
-        } else if !end && arg == "--max-count" {
-            index += 1;
-            options.max_count = Some(parse_usize(args.get(index), "--max-count")?);
-        } else if !end && arg == "--skip" {
-            index += 1;
-            options.skip = parse_usize(args.get(index), "--skip")?;
-        } else if !end && arg == "--pretty" {
-            index += 1;
-            options.pretty = Some(
-                args.get(index)
-                    .ok_or_else(|| usage("--pretty requires a format"))?
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        } else if !end && arg == "--format" {
-            index += 1;
-            options.pretty = Some(format!(
-                "format:{}",
-                args.get(index)
-                    .ok_or_else(|| usage("--format requires a format"))?
-                    .to_string_lossy()
-            ));
-        } else if !end && let Some(value) = arg.strip_prefix("--branches=") {
-            options.ref_filters.push(ref_pattern("refs/heads/", value));
-        } else if !end && let Some(value) = arg.strip_prefix("--tags=") {
-            options.ref_filters.push(ref_pattern("refs/tags/", value));
-        } else if !end && let Some(value) = arg.strip_prefix("--remotes=") {
-            options
-                .ref_filters
-                .push(ref_pattern("refs/remotes/", value));
-        } else if !end && let Some(value) = arg.strip_prefix("--glob=") {
-            options.ref_filters.push(ref_pattern("refs/", value));
-        } else if !end && let Some(value) = arg.strip_prefix("--min-parents=") {
-            options.min_parents = Some(value.parse().map_err(|_| usage("invalid --min-parents"))?);
-        } else if !end && let Some(value) = arg.strip_prefix("--max-parents=") {
-            options.max_parents = Some(value.parse().map_err(|_| usage("invalid --max-parents"))?);
-        } else if !end && let Some(value) = arg.strip_prefix("--max-count=") {
-            options.max_count = Some(value.parse().map_err(|_| usage("invalid --max-count"))?);
-        } else if !end
-            && arg.len() == 2
-            && arg.starts_with('-')
-            && arg.as_bytes()[1].is_ascii_digit()
-        {
-            options.max_count = Some(arg[1..].parse().map_err(|_| usage("invalid -n value"))?);
-        } else if !end && let Some(value) = arg.strip_prefix("-n") {
-            options.max_count = Some(value.parse().map_err(|_| usage("invalid -n value"))?);
-        } else if !end && let Some(value) = arg.strip_prefix("--skip=") {
-            options.skip = value.parse().map_err(|_| usage("invalid --skip"))?;
-        } else if !end && let Some(value) = arg.strip_prefix("--author=") {
-            options.author = Some(value.to_owned());
-        } else if !end && let Some(value) = arg.strip_prefix("--committer=") {
-            options.committer = Some(value.to_owned());
-        } else if !end && let Some(value) = arg.strip_prefix("--grep=") {
-            options.grep = Some(value.to_owned());
-        } else if !end
-            && let Some(value) = arg
-                .strip_prefix("--since=")
-                .or_else(|| arg.strip_prefix("--after="))
-        {
-            options.since = Some(parse_date(value)?);
-        } else if !end
-            && let Some(value) = arg
-                .strip_prefix("--until=")
-                .or_else(|| arg.strip_prefix("--before="))
-        {
-            options.until = Some(parse_date(value)?);
-        } else if !end && let Some(value) = arg.strip_prefix("--pretty=") {
-            options.pretty = Some(value.to_owned());
-        } else if !end && let Some(value) = arg.strip_prefix("--format=") {
-            options.pretty = Some(
-                if matches!(
-                    value,
-                    "oneline"
-                        | "short"
-                        | "medium"
-                        | "full"
-                        | "fuller"
-                        | "reference"
-                        | "email"
-                        | "raw"
-                        | "format:"
-                        | "tformat:"
-                ) {
-                    value.to_owned()
+    for token in &parsed.ordered {
+        let option_value = |option: &super::options::ParsedOption| {
+            option
+                .value
+                .as_deref()
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        match token {
+            ParsedToken::Option(option) => {
+                let value = option_value(option);
+                match option.name.as_str() {
+                    "all" => options.all = !option.negated,
+                    "first-parent" => options.first_parent = !option.negated,
+                    "reverse" => options.reverse = !option.negated,
+                    "topo-order" => options.topo_order = !option.negated,
+                    "date-order" | "author-date-order" => {}
+                    "parents" => options.parents = !option.negated,
+                    "children" => options.children = !option.negated,
+                    "ancestry-path" => options.ancestry_path = !option.negated,
+                    "boundary" => options.boundary = !option.negated,
+                    "count" => options.count = !option.negated,
+                    "objects" => options.objects = !option.negated,
+                    "branches" => {
+                        options.ref_filters.push(value.map_or_else(
+                            || "refs/heads/*".into(),
+                            |v| ref_pattern("refs/heads/", &v),
+                        ))
+                    }
+                    "tags" => {
+                        options.ref_filters.push(value.map_or_else(
+                            || "refs/tags/*".into(),
+                            |v| ref_pattern("refs/tags/", &v),
+                        ))
+                    }
+                    "remotes" => options.ref_filters.push(value.map_or_else(
+                        || "refs/remotes/*".into(),
+                        |v| ref_pattern("refs/remotes/", &v),
+                    )),
+                    "exclude" => {
+                        if let Some(value) = value {
+                            options.ref_excludes.push(value);
+                        }
+                    }
+                    "glob" => {
+                        if let Some(value) = value {
+                            options.ref_filters.push(ref_pattern("refs/", &value));
+                        }
+                    }
+                    "min-parents" => {
+                        options.min_parents = value.as_deref().and_then(|v| v.parse().ok())
+                    }
+                    "max-parents" => {
+                        options.max_parents = value.as_deref().and_then(|v| v.parse().ok())
+                    }
+                    "left-right" => options.left_right = !option.negated,
+                    "decorate" => {
+                        options.decorate = !option.negated;
+                        options.no_decorate = option.negated;
+                    }
+                    "abbrev-commit" => options.abbrev_commit = !option.negated,
+                    "merges" => options.merges = Some(true),
+                    "no-merges" => options.merges = Some(false),
+                    "oneline" => {
+                        options.pretty = Some("oneline".into());
+                        options.abbrev_commit = true;
+                    }
+                    "regexp-ignore-case" => options.grep_ignore_case = !option.negated,
+                    "extended-regexp" | "fixed-strings" => {}
+                    "author" => options.author = value,
+                    "committer" => options.committer = value,
+                    "grep" => options.grep = value,
+                    "since" | "after" => {
+                        if let Some(value) = value {
+                            options.since = Some(parse_date(&value)?);
+                        }
+                    }
+                    "until" | "before" => {
+                        if let Some(value) = value {
+                            options.until = Some(parse_date(&value)?);
+                        }
+                    }
+                    "max-count" => {
+                        if let Some(value) = value {
+                            options.max_count =
+                                Some(value.parse().map_err(|_| usage("invalid -n value"))?);
+                        }
+                    }
+                    "skip" => {
+                        if let Some(value) = value {
+                            options.skip = value.parse().map_err(|_| usage("invalid --skip"))?;
+                        }
+                    }
+                    "number" => {
+                        if let Some(value) = value {
+                            options.max_count = Some(
+                                value
+                                    .trim_start_matches('-')
+                                    .parse()
+                                    .map_err(|_| usage("invalid -n value"))?,
+                            );
+                        }
+                    }
+                    "pretty" => options.pretty = Some(value.unwrap_or_else(|| "medium".into())),
+                    "format" => {
+                        if let Some(value) = value {
+                            options.pretty = Some(
+                                if matches!(
+                                    value.as_str(),
+                                    "oneline"
+                                        | "short"
+                                        | "medium"
+                                        | "full"
+                                        | "fuller"
+                                        | "reference"
+                                        | "email"
+                                        | "raw"
+                                        | "format:"
+                                        | "tformat:"
+                                ) {
+                                    value
+                                } else {
+                                    format!("format:{value}")
+                                },
+                            );
+                        }
+                    }
+                    "cherry-mark" | "cherry-pick" | "no-walk" | "no-patch" | "no-patch-short"
+                    | "stat" | "name-status" | "name-only" | "raw" | "numstat" | "shortstat"
+                    | "summary" | "patch" | "reverse-diff" | "unified" | "find-renames"
+                    | "find-copies" | "break-rewrites" | "find-copies-harder" | "no-renames"
+                    | "full-index" | "diff-filter" | "src-prefix" | "dst-prefix" | "no-prefix"
+                    | "patch-with-stat" | "patch-with-raw" | "date" => {}
+                    "help" => {
+                        return Err(Error::UsageHelp(format!(
+                            "{}\n",
+                            if log_mode { LOG_USAGE } else { REV_LIST_USAGE }
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            ParsedToken::Argument(arg) => {
+                let text = arg.to_string_lossy();
+                if text == "--" {
+                    end = true;
+                    continue;
+                }
+                if text == "--end-of-options" {
+                    continue;
+                }
+                if end {
+                    options.paths.push(text.into_owned());
+                } else if !log_mode && text == "--merges" {
+                    options.includes.push(text.into_owned());
                 } else {
-                    format!("format:{value}")
-                },
-            );
-        } else if !end
-            && (arg == "--cherry-mark"
-                || arg == "--cherry-pick"
-                || arg == "--no-walk"
-                || arg == "--no-patch"
-                || arg == "-s"
-                || arg == "--stat"
-                || arg == "--name-status"
-                || arg == "--name-only"
-                || arg == "--raw"
-                || arg == "--numstat"
-                || arg == "--shortstat"
-                || arg == "--summary"
-                || arg == "-p"
-                || arg == "--patch"
-                || arg == "--graph"
-                || arg == "--date"
-                || arg.starts_with("--date="))
-        {
-        } else if end {
-            options.paths.push(arg.into_owned());
-        } else if arg.starts_with('-') && !arg.starts_with("^-") {
-            return Err(usage(format!("unknown option: {arg}")));
-        } else {
-            let revision = arg.to_string();
-            if !log_mode && revision == "--merges" {
-                options.includes.push(revision);
-            } else {
-                add_revision(&mut options, &revision)?;
+                    add_revision(&mut options, &text)?;
+                }
             }
         }
-        index += 1;
     }
     Ok(options)
-}
-
-fn parse_usize(value: Option<&OsString>, option: &str) -> Result<usize> {
-    value
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| usage(format!("{option} requires a value")))?
-        .parse()
-        .map_err(|_| usage(format!("invalid value for {option}")))
 }
 
 fn ref_pattern(prefix: &str, value: &str) -> String {
@@ -840,8 +1052,8 @@ fn topo_sort(
     }
 }
 
-pub fn rev_list(args: &[OsString]) -> Result<()> {
-    let options = parse_walk_options(args, false)?;
+pub fn rev_list(parsed: ParsedArgs) -> Result<()> {
+    let options = parse_walk_arguments(&parsed, false)?;
     let repo = Repository::discover()?;
     let values = walk(&repo, &options)?;
     if options.count {
@@ -977,8 +1189,8 @@ fn append_tree_objects(
     Ok(())
 }
 
-pub fn log(args: &[OsString], show: bool) -> Result<()> {
-    let mut options = parse_walk_options(args, true)?;
+pub fn log(parsed: ParsedArgs, show: bool) -> Result<()> {
+    let mut options = parse_walk_arguments(&parsed, true)?;
     if show {
         options.max_count = Some(1);
     }
@@ -994,7 +1206,7 @@ pub fn log(args: &[OsString], show: bool) -> Result<()> {
         BTreeMap::new()
     };
     let now = now_timestamp();
-    let diff_options = crate::cmd::diff::log_render_options(args, show)?;
+    let diff_options = crate::cmd::diff::log_render_options(&parsed, show)?;
     let mut output = Vec::new();
     for (oid, commit) in &values {
         let marker = sides.as_ref().map_or("", |(left, right)| {

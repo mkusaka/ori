@@ -9,6 +9,8 @@ pub enum Error {
     Usage(String),
     /// Usage/help block printed to stdout, exit 129.
     UsageHelp(String),
+    /// Output printed to stdout, then exit with the given status.
+    Output(i32, String),
     /// Printed verbatim when non-empty, then exit with the given status.
     Exit(i32, String),
 }
@@ -22,7 +24,7 @@ impl Error {
         match self {
             Self::Fatal(_) => 128,
             Self::Usage(_) | Self::UsageHelp(_) => 129,
-            Self::Exit(code, _) => *code,
+            Self::Output(code, _) | Self::Exit(code, _) => *code,
         }
     }
 }
@@ -31,7 +33,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Fatal(msg) => write!(f, "fatal: {msg}"),
-            Self::Usage(msg) | Self::UsageHelp(msg) | Self::Exit(_, msg) => f.write_str(msg),
+            Self::Usage(msg) | Self::UsageHelp(msg) | Self::Output(_, msg) | Self::Exit(_, msg) => {
+                f.write_str(msg)
+            }
         }
     }
 }

@@ -1,6 +1,5 @@
 use std::env;
-use std::ffi::OsString;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use ori_core::config::Config;
@@ -9,78 +8,60 @@ use ori_core::object::ObjectKind;
 use ori_core::repo::{InitOptions, Repository, init_at};
 use ori_core::{Error, Result};
 
-use super::options::{OptionSpec, ValueKind, help_error, os_value, parse_options};
+use super::options::{DeclarativeOption as Opt, OptionKind, os_value};
 
-const INIT_USAGE: &str = "usage: git init [-q | --quiet] [--bare] [--template=<template-directory>]\n                [--separate-git-dir <git-dir>] [--object-format=<format>]\n                [--ref-format=<format>]\n                [-b <branch-name> | --initial-branch=<branch-name>]\n                [--shared[=<permissions>]] [<directory>]\n\n    --[no-]template <template-directory>\n                          directory from which templates will be used\n    --[no-]bare           create a bare repository\n    --shared[=<permissions>]\n                          specify that the git repository is to be shared amongst several users\n    -q, --[no-]quiet      be quiet\n    --[no-]separate-git-dir <gitdir>\n                          separate git dir from working tree\n    -b, --[no-]initial-branch <name>\n                          override the name of the initial branch\n    --[no-]object-format <hash>\n                          specify the hash algorithm to use\n    --[no-]ref-format <format>\n                          specify the reference format to use\n";
+pub(super) const INIT_USAGE: &str = "usage: git init [-q | --quiet] [--bare] [--template=<template-directory>]\n                [--separate-git-dir <git-dir>] [--object-format=<format>]\n                [--ref-format=<format>]\n                [-b <branch-name> | --initial-branch=<branch-name>]\n                [--shared[=<permissions>]] [<directory>]\n\n    --[no-]template <template-directory>\n                          directory from which templates will be used\n    --[no-]bare           create a bare repository\n    --shared[=<permissions>]\n                          specify that the git repository is to be shared amongst several users\n    -q, --[no-]quiet      be quiet\n    --[no-]separate-git-dir <gitdir>\n                          separate git dir from working tree\n    -b, --[no-]initial-branch <name>\n                          override the name of the initial branch\n    --[no-]object-format <hash>\n                          specify the hash algorithm to use\n    --[no-]ref-format <format>\n                          specify the reference format to use\n";
 
-const INIT_OPTIONS: &[OptionSpec] = &[
-    OptionSpec {
-        short: Some('h'),
-        long: "help",
-        value: ValueKind::Flag,
-        negatable: false,
-        help: "show the help",
-    },
-    OptionSpec {
-        short: Some('q'),
-        long: "quiet",
-        value: ValueKind::Flag,
-        negatable: true,
-        help: "be quiet",
-    },
-    OptionSpec {
-        short: None,
-        long: "bare",
-        value: ValueKind::Flag,
-        negatable: true,
-        help: "create a bare repository",
-    },
-    OptionSpec {
-        short: None,
-        long: "template",
-        value: ValueKind::Required,
-        negatable: true,
-        help: "directory from which templates will be used",
-    },
-    OptionSpec {
-        short: None,
-        long: "separate-git-dir",
-        value: ValueKind::Required,
-        negatable: true,
-        help: "separate git dir from working tree",
-    },
-    OptionSpec {
-        short: Some('b'),
-        long: "initial-branch",
-        value: ValueKind::Required,
-        negatable: true,
-        help: "override the name of the initial branch",
-    },
-    OptionSpec {
-        short: None,
-        long: "object-format",
-        value: ValueKind::Required,
-        negatable: true,
-        help: "specify the hash algorithm to use",
-    },
-    OptionSpec {
-        short: None,
-        long: "ref-format",
-        value: ValueKind::Required,
-        negatable: true,
-        help: "specify the reference format to use",
-    },
-    OptionSpec {
-        short: None,
-        long: "shared",
-        value: ValueKind::Optional,
-        negatable: false,
-        help: "specify that the git repository is to be shared",
-    },
+pub(super) const INIT_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help"),
+    Opt::string(
+        None,
+        "template",
+        "template-directory",
+        true,
+        "directory from which templates will be used",
+    ),
+    Opt::boolean(None, "bare", true, "create a bare repository"),
+    Opt::new(
+        None,
+        Some("shared"),
+        OptionKind::OptionalString,
+        false,
+        Some("permissions"),
+        "specify that the git repository is to be shared",
+    ),
+    Opt::boolean(Some('q'), "quiet", true, "be quiet"),
+    Opt::string(
+        None,
+        "separate-git-dir",
+        "git-dir",
+        true,
+        "separate git dir from working tree",
+    ),
+    Opt::string(
+        Some('b'),
+        "initial-branch",
+        "branch-name",
+        true,
+        "override the name of the initial branch",
+    ),
+    Opt::string(
+        None,
+        "object-format",
+        "format",
+        true,
+        "specify the hash algorithm to use",
+    ),
+    Opt::string(
+        None,
+        "ref-format",
+        "format",
+        true,
+        "specify the reference format to use",
+    ),
 ];
 
-pub fn init(args: &[OsString]) -> Result<()> {
-    let parsed = parse_options(args, INIT_OPTIONS, INIT_USAGE, false)?;
+pub fn init(parsed: super::options::ParsedArgs) -> Result<()> {
     let mut opt = InitOptions {
         bare: env::var("GIT_IMPLICIT_WORK_TREE").as_deref() == Ok("0"),
         ..InitOptions::default()
@@ -89,33 +70,50 @@ pub fn init(args: &[OsString]) -> Result<()> {
     let explicit_target = !parsed.arguments.is_empty();
     for item in parsed.options {
         match item.name.as_str() {
-            "help" => return Err(help_error(INIT_USAGE)),
+            "help" => return Err(Error::UsageHelp(format!("{INIT_USAGE}\n"))),
             "quiet" => opt.quiet = !item.negated,
             "bare" => opt.bare = !item.negated,
-            "template" => opt.template = Some(PathBuf::from(item.value.unwrap_or_default())),
+            "template" => {
+                opt.template = (!item.negated)
+                    .then(|| item.value.map(PathBuf::from))
+                    .flatten();
+            }
             "separate-git-dir" => {
-                opt.separate_git_dir =
+                opt.separate_git_dir = if item.negated {
+                    None
+                } else {
                     Some(PathBuf::from(item.value.ok_or_else(|| {
                         usage("--separate-git-dir requires a path")
                     })?))
+                }
             }
             "initial-branch" => {
-                opt.branch = Some(os_value(
-                    item.value.as_deref(),
-                    "initial-branch",
-                    INIT_USAGE,
-                )?)
+                opt.branch = if item.negated {
+                    None
+                } else {
+                    Some(os_value(
+                        item.value.as_deref(),
+                        "initial-branch",
+                        INIT_USAGE,
+                    )?)
+                }
             }
             "object-format" => {
-                let value = os_value(item.value.as_deref(), "object-format", INIT_USAGE)?;
-                opt.object_format = Some(match value.as_str() {
-                    "sha1" => HashKind::Sha1,
-                    "sha256" => HashKind::Sha256,
-                    _ => return Err(Error::fatal(format!("unknown hash algorithm '{value}'"))),
-                });
+                if !item.negated {
+                    let value = os_value(item.value.as_deref(), "object-format", INIT_USAGE)?;
+                    opt.object_format = Some(match value.as_str() {
+                        "sha1" => HashKind::Sha1,
+                        "sha256" => HashKind::Sha256,
+                        _ => return Err(Error::fatal(format!("unknown hash algorithm '{value}'"))),
+                    });
+                }
             }
             "ref-format" => {
-                opt.ref_format = Some(os_value(item.value.as_deref(), "ref-format", INIT_USAGE)?)
+                opt.ref_format = if item.negated {
+                    None
+                } else {
+                    Some(os_value(item.value.as_deref(), "ref-format", INIT_USAGE)?)
+                }
             }
             "shared" => {
                 opt.shared = Some(
@@ -330,131 +328,81 @@ fn usage(message: impl Into<String>) -> Error {
     Error::Usage(format!("error: {}", message.into()))
 }
 
-pub fn hash_object(args: &[OsString]) -> Result<()> {
-    super::object_commands::hash_object(args)
+pub fn hash_object(parsed: super::options::ParsedArgs) -> Result<()> {
+    super::object_commands::hash_object(parsed)
 }
 
-pub fn cat_file(args: &[OsString]) -> Result<()> {
-    super::object_commands::cat_file(args)
-}
-
-#[allow(dead_code)]
-fn legacy_cat_file(args: &[OsString]) -> Result<()> {
-    if args.len() != 2 {
-        return Err(usage("cat-file requires a mode and object"));
-    }
-    let mode = args[0].to_str().ok_or_else(|| usage("invalid mode"))?;
-    let name = args[1].to_str().ok_or_else(|| usage("invalid revision"))?;
-    if !matches!(
-        mode,
-        "-t" | "-s" | "-p" | "-e" | "blob" | "tree" | "commit" | "tag"
-    ) {
-        return Err(usage(format!("unsupported cat-file mode: {mode}")));
-    }
-    let repo = Repository::discover()?;
-    let oid = resolve_object_name(&repo, name)?;
-    let object = repo.read_object(&oid)?;
-    let mut stdout = io::stdout().lock();
-    match mode {
-        "-t" => writeln!(stdout, "{}", object.kind.as_str())?,
-        "-s" => writeln!(stdout, "{}", object.data.len())?,
-        "-e" => (),
-        "-p" => stdout.write_all(&object.pretty_bytes(repo.hash)?)?,
-        named => {
-            if named != object.kind.as_str() {
-                return Err(Error::fatal(format!(
-                    "object {name} is {}, not {named}",
-                    object.kind.as_str()
-                )));
-            }
-            stdout.write_all(&object.data)?;
-        }
-    }
-    Ok(())
+pub fn cat_file(parsed: super::options::ParsedArgs) -> Result<()> {
+    super::object_commands::cat_file(parsed)
 }
 
 pub fn resolve_object_name(repo: &Repository, name: &str) -> Result<ori_core::ObjectId> {
     ori_core::revision::resolve(repo, name)
 }
 
-#[allow(dead_code)]
-fn legacy_resolve_object_name(repo: &Repository, name: &str) -> Result<ori_core::ObjectId> {
-    if let Some(base) = name.strip_suffix("^{tree}") {
-        let oid = repo.resolve_ref(base)?;
-        let object = repo.read_object(&oid)?;
-        if object.kind == ObjectKind::Tree {
-            return Ok(oid);
-        }
-        if object.kind != ObjectKind::Commit {
-            return Err("^{tree} requires a commit or tree".into());
-        }
-        let tree = object
-            .data
-            .split(|&b| b == b'\n')
-            .find_map(|line| line.strip_prefix(b"tree "))
-            .ok_or("commit has no tree")?;
-        let hex = std::str::from_utf8(tree).map_err(|_| "bad tree id")?;
-        return ori_core::ObjectId::from_hex(repo.hash, hex);
-    }
-    repo.resolve_ref(name)
-}
+pub(super) const SHOW_REF_USAGE: &str = "usage: git show-ref [--head] [-d | --dereference]\n                     [-s | --hash[=<n>]] [--abbrev[=<n>]] [--tags] [--heads] [--] [<pattern>...]\n       git show-ref --verify [-q | --quiet] [--] <ref>...\n       git show-ref --exclude-existing[=<pattern>]";
+pub(super) const SHOW_REF_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::boolean(None, "head", false, "show the HEAD reference"),
+    Opt::boolean(
+        Some('d'),
+        "dereference",
+        false,
+        "dereference tags into object IDs",
+    ),
+    Opt::optional(Some('s'), "hash", "n", false, "only show the SHA1 hash"),
+    Opt::optional(None, "abbrev", "n", false, "abbreviate the object name"),
+    Opt::boolean(None, "tags", false, "only show tags"),
+    Opt::boolean(None, "heads", false, "only show heads"),
+    Opt::boolean(None, "branches", false, "only show branches"),
+    Opt::boolean(Some('q'), "quiet", false, "do not print missing references"),
+    Opt::boolean(None, "verify", false, "enable stricter reference checking"),
+    Opt::boolean(None, "exists", false, "check whether a reference exists"),
+    Opt::optional(
+        None,
+        "exclude-existing",
+        "pattern",
+        false,
+        "show refs not in stdin",
+    ),
+];
 
-pub fn show_ref(args: &[OsString]) -> Result<()> {
+pub fn show_ref(parsed: super::options::ParsedArgs) -> Result<()> {
     use ori_core::refs::valid_refname;
-    let mut include_head = false;
-    let mut heads = false;
-    let mut tags = false;
-    let mut quiet = false;
-    let mut verify = false;
-    let mut exists = false;
-    let mut exclude_existing = false;
-    let mut dereference = false;
-    let mut hash_only = false;
-    let mut abbrev = None;
-    let mut exclude_pattern = None;
-    let mut patterns = Vec::new();
-    let mut ended = false;
-    let mut i = 0;
-    while i < args.len() {
-        let value = args[i]
-            .to_str()
-            .ok_or_else(|| usage("non-UTF-8 show-ref argument"))?;
-        if !ended && value == "--" {
-            ended = true;
-            i += 1;
-            continue;
-        }
-        if !ended {
-            match value {
-                "--head" => include_head = true,
-                "--heads" | "--branches" => heads = true,
-                "--tags" => tags = true,
-                "--quiet" | "-q" => quiet = true,
-                "--verify" => verify = true,
-                "--exists" => exists = true,
-                "--exclude-existing" => exclude_existing = true,
-                "--dereference" | "-d" => dereference = true,
-                "--hash" | "-s" => hash_only = true,
-                "--abbrev" => abbrev = Some(7usize),
-                _ if value.starts_with("--hash=") => {
-                    hash_only = true;
-                    abbrev = value[7..].parse().ok();
-                }
-                _ if value.starts_with("--abbrev=") => abbrev = value[9..].parse().ok(),
-                _ if value.starts_with("--exclude-existing=") => {
-                    exclude_existing = true;
-                    exclude_pattern = Some(value[19..].to_owned());
-                }
-                _ if value.starts_with('-') => {
-                    return Err(usage(format!("unsupported show-ref option: {value}")));
-                }
-                _ => patterns.push(value.to_owned()),
-            }
-        } else {
-            patterns.push(value.to_owned());
-        }
-        i += 1;
+    let include_head = parsed.is_set("head");
+    let heads = parsed.is_set("heads") || parsed.is_set("branches");
+    let tags = parsed.is_set("tags");
+    let quiet = parsed.is_set("quiet");
+    let verify = parsed.is_set("verify");
+    let exists = parsed.is_set("exists");
+    let exclude_existing = parsed.boolean("exclude-existing").unwrap_or(false);
+    let dereference = parsed.is_set("dereference");
+    let hash_only = parsed.boolean("hash").unwrap_or(false);
+    let abbrev = if parsed.boolean("abbrev").unwrap_or(false) {
+        Some(
+            parsed
+                .value("abbrev")
+                .and_then(|value| value.to_string_lossy().parse().ok())
+                .unwrap_or(7),
+        )
+    } else if hash_only {
+        parsed
+            .value("hash")
+            .and_then(|value| value.to_string_lossy().parse().ok())
+    } else {
+        None
+    };
+    let exclude_pattern = parsed
+        .value("exclude-existing")
+        .map(|value| value.to_string_lossy().into_owned());
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{SHOW_REF_USAGE}\n")));
     }
+    let patterns = parsed
+        .arguments
+        .iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
     let repo = Repository::discover()?;
     if exists {
         if patterns.len() != 1 {

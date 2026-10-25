@@ -1,53 +1,41 @@
-use std::ffi::OsString;
-
 use ori_core::refs::{ExpectedValue, RefChange, RefValue, valid_refname};
 use ori_core::repo::Repository;
 use ori_core::{Error, Result};
 
-const USAGE: &str = "usage: git symbolic-ref [-m <reason>] <name> <ref>\n   or: git symbolic-ref [-q] [--short] [--no-recurse] <name>\n   or: git symbolic-ref --delete [-q] <name>";
+use super::options::{DeclarativeOption as Opt, ParsedArgs};
 
-pub fn run(args: &[OsString]) -> Result<()> {
-    let mut quiet = false;
-    let mut short = false;
-    let mut recurse = true;
-    let mut delete = false;
-    let mut message = None;
-    let mut names = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let text = args[i]
-            .to_str()
-            .ok_or_else(|| usage("invalid symbolic-ref argument"))?;
-        match text {
-            "-q" | "--quiet" => quiet = true,
-            "--short" => short = true,
-            "--recurse" => recurse = true,
-            "--no-recurse" => recurse = false,
-            "-d" | "--delete" => delete = true,
-            "-m" | "--message" => {
-                i += 1;
-                message = Some(
-                    args.get(i)
-                        .ok_or_else(|| usage("option requires a message"))?
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-            "--" => names.extend(
-                args[i + 1..]
-                    .iter()
-                    .map(|arg| arg.to_string_lossy().into_owned()),
-            ),
-            _ if text.starts_with('-') => {
-                return Err(usage(format!(
-                    "unknown option `{}`",
-                    text.trim_start_matches('-')
-                )));
-            }
-            _ => names.push(text.to_owned()),
-        }
-        i += 1;
+pub(super) const USAGE: &str = "usage: git symbolic-ref [-m <reason>] <name> <ref>\n   or: git symbolic-ref [-q] [--short] [--no-recurse] <name>\n   or: git symbolic-ref --delete [-q] <name>";
+pub(super) const OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('q'), "quiet", false, "quiet"),
+    Opt::boolean(None, "short", false, "shorten the refname"),
+    Opt::boolean(None, "recurse", true, "dereference symbolic refs"),
+    Opt::boolean(Some('d'), "delete", false, "delete the symbolic ref"),
+    Opt::string(
+        Some('m'),
+        "message",
+        "reason",
+        false,
+        "set the reflog message",
+    ),
+    Opt::boolean(Some('h'), "help", false, "show the help"),
+];
+
+pub fn run(parsed: ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{USAGE}\n")));
     }
+    let quiet = parsed.is_set("quiet");
+    let short = parsed.is_set("short");
+    let recurse = parsed.boolean("recurse").unwrap_or(true);
+    let delete = parsed.is_set("delete");
+    let message = parsed
+        .value("message")
+        .map(|value| value.to_string_lossy().into_owned());
+    let names = parsed
+        .arguments
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
     let Some(name) = names.first() else {
         return Err(Error::Usage(format!("{USAGE}\n")));
     };
@@ -121,8 +109,4 @@ pub fn run(args: &[OsString]) -> Result<()> {
     target = RefValue::Symbolic(value);
     let _ = target;
     Ok(())
-}
-
-fn usage(message: impl Into<String>) -> Error {
-    Error::Usage(format!("error: {}\n{USAGE}", message.into()))
 }

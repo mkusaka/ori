@@ -1,0 +1,16 @@
+usage: git refs migrate --ref-format=<format> [--no-reflog] [--dry-run]
+   or: git refs verify [--strict] [--verbose]
+   or: git refs list [--count=<count>] [--shell|--perl|--python|--tcl]
+                                [(--sort=<key>)...] [--format=<format>]
+                                [--include-root-refs] [--points-at=<object>]
+                                [--merged[=<object>]] [--no-merged[=<object>]]
+                                [--contains[=<object>]] [--no-contains[=<object>]]
+                                [(--exclude=<pattern>)...] [--start-after=<marker>]
+                                [ --stdin | (<pattern>...)]
+   or: git refs exists <ref>
+   or: git refs optimize [--all] [--no-prune] [--auto] [--include <pattern>] [--exclude <pattern>]
+   or: git refs create [--message=<reason>] [--no-deref] [--create-reflog] <ref> <new-value>
+   or: git refs delete [--message=<reason>] [--no-deref] <ref> [<old-value>]
+   or: git refs update [--message=<reason>] [--no-deref] [--create-reflog] <ref> <new-value> [<old-value>]
+   or: git refs rename [--message=<reason>] <old-ref> <new-ref>
+

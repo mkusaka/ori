@@ -12,132 +12,310 @@ use ori_core::worktree::{
 };
 use ori_core::{Error, ObjectId, Result};
 
-const CHECKOUT_USAGE: &str = "usage: git checkout [<options>] <branch>\n   or: git checkout [<options>] [<branch>] -- <file>...";
-const SWITCH_USAGE: &str = "usage: git switch [<options>] [<branch>]";
-const RESTORE_USAGE: &str =
-    "usage: git restore [<options>] [--source=<tree-ish>] [--] <pathspec>...";
-const RESET_USAGE: &str = "usage: git reset [<mode>] [<commit>]";
+use super::options::{DeclarativeOption as Opt, ParsedArgs, ParsedToken};
 
-pub fn switch(args: &[OsString]) -> Result<()> {
-    switch_impl(args, false)
+pub(super) const CHECKOUT_USAGE: &str = "usage: git checkout [<options>] <branch>\n   or: git checkout [<options>] [<branch>] -- <file>...";
+pub(super) const SWITCH_USAGE: &str = "usage: git switch [<options>] [<branch>]";
+pub(super) const RESTORE_USAGE: &str =
+    "usage: git restore [<options>] [--source=<tree-ish>] [--] <pathspec>...";
+pub(super) const RESET_USAGE: &str = "usage: git reset [<mode>] [<commit>]";
+
+pub(super) const CHECKOUT_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::string(
+        Some('b'),
+        "branch",
+        "branch",
+        false,
+        "create and switch to a branch",
+    ),
+    Opt::string(
+        Some('B'),
+        "force-branch",
+        "branch",
+        false,
+        "create or reset and switch to a branch",
+    ),
+    Opt::string(
+        Some('c'),
+        "create",
+        "branch",
+        false,
+        "create and switch to a branch",
+    ),
+    Opt::string(
+        Some('C'),
+        "force-create",
+        "branch",
+        false,
+        "create or reset and switch to a branch",
+    ),
+    Opt::string(None, "orphan", "new-branch", false, "new unparented branch"),
+    Opt::boolean(Some('d'), "detach", false, "detach HEAD at named commit"),
+    Opt::boolean(Some('f'), "force", false, "force checkout"),
+    Opt::boolean(None, "discard-changes", false, "force checkout"),
+    Opt::boolean(Some('q'), "quiet", false, "suppress progress reporting"),
+    Opt::boolean(
+        None,
+        "guess",
+        true,
+        "second guess 'git checkout <no-such-branch>'",
+    ),
+    Opt::boolean(None, "progress", true, "force progress reporting"),
+    Opt::boolean(
+        None,
+        "ignore-other-worktrees",
+        false,
+        "do not check if another worktree owns the ref",
+    ),
+    Opt::string(None, "track", "mode", true, "set up tracking mode"),
+    Opt::boolean(
+        None,
+        "merge",
+        false,
+        "perform a 3-way merge with the new branch",
+    ),
+    Opt::boolean(None, "patch", false, "select hunks interactively"),
+    Opt::string(None, "conflict", "style", false, "conflict style"),
+    Opt::boolean(
+        None,
+        "ignore-skip-worktree-bits",
+        false,
+        "do not limit pathspecs to sparse entries",
+    ),
+    Opt::string(
+        None,
+        "pathspec-from-file",
+        "file",
+        false,
+        "read pathspec from file",
+    ),
+    Opt::boolean(
+        None,
+        "pathspec-file-nul",
+        false,
+        "with --pathspec-from-file, pathspec elements are NUL-separated",
+    ),
+];
+pub(super) const SWITCH_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::string(
+        Some('c'),
+        "create",
+        "branch",
+        false,
+        "create and switch to a branch",
+    ),
+    Opt::string(
+        Some('C'),
+        "force-create",
+        "branch",
+        false,
+        "create or reset and switch to a branch",
+    ),
+    Opt::boolean(Some('d'), "detach", false, "detach HEAD at named commit"),
+    Opt::boolean(Some('f'), "force", false, "force checkout"),
+    Opt::boolean(Some('q'), "quiet", false, "suppress progress reporting"),
+    Opt::boolean(
+        None,
+        "guess",
+        true,
+        "second guess 'git switch <no-such-branch>'",
+    ),
+    Opt::boolean(None, "progress", true, "force progress reporting"),
+    Opt::boolean(
+        None,
+        "ignore-other-worktrees",
+        false,
+        "do not check if another worktree owns the ref",
+    ),
+    Opt::string(None, "track", "mode", true, "set up tracking mode"),
+    Opt::string(None, "orphan", "new-branch", false, "new unparented branch"),
+];
+
+pub(super) const RESTORE_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::string(None, "source", "tree-ish", false, "which tree-ish to use"),
+    Opt::boolean(None, "staged", false, "restore the index"),
+    Opt::boolean(None, "worktree", false, "restore the working tree"),
+    Opt::boolean(None, "ours", false, "checkout stage #2"),
+    Opt::boolean(None, "theirs", false, "checkout stage #3"),
+    Opt::boolean(Some('q'), "quiet", false, "suppress progress reporting"),
+    Opt::boolean(None, "progress", true, "force progress reporting"),
+    Opt::boolean(None, "ignore-unmerged", false, "ignore unmerged entries"),
+    Opt::boolean(
+        None,
+        "ignore-skip-worktree-bits",
+        false,
+        "do not limit pathspecs to sparse entries",
+    ),
+    Opt::string(
+        None,
+        "pathspec-from-file",
+        "file",
+        false,
+        "read pathspec from file",
+    ),
+    Opt::boolean(
+        None,
+        "pathspec-file-nul",
+        false,
+        "with --pathspec-from-file, pathspec elements are NUL-separated",
+    ),
+];
+
+pub(super) const RESET_OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::boolean(None, "soft", false, "reset only HEAD"),
+    Opt::boolean(None, "mixed", false, "reset HEAD and index"),
+    Opt::boolean(None, "hard", false, "reset HEAD, index, and working tree"),
+    Opt::boolean(None, "merge", false, "reset HEAD, index, and working tree"),
+    Opt::boolean(None, "keep", false, "reset HEAD but keep local changes"),
+    Opt::boolean(Some('q'), "quiet", false, "be quiet, only report errors"),
+    Opt::boolean(
+        Some('N'),
+        "intent-to-add",
+        false,
+        "record only the fact that the path will be added later",
+    ),
+    Opt::boolean(None, "refresh", true, "refresh the index after reset"),
+    Opt::string(
+        None,
+        "pathspec-from-file",
+        "file",
+        false,
+        "read pathspec from file",
+    ),
+    Opt::boolean(
+        None,
+        "pathspec-file-nul",
+        false,
+        "with --pathspec-from-file, pathspec elements are NUL-separated",
+    ),
+];
+
+fn take_positionals(parsed: &ParsedArgs) -> Vec<OsString> {
+    let mut skipped_separator = false;
+    parsed
+        .arguments
+        .iter()
+        .filter_map(|arg| {
+            if !skipped_separator && arg == "--" {
+                skipped_separator = true;
+                None
+            } else {
+                Some(arg.clone())
+            }
+        })
+        .collect()
 }
-pub fn checkout(args: &[OsString]) -> Result<()> {
-    if args.iter().any(|arg| arg == "--") {
-        return restore_paths(args);
+
+pub fn switch(parsed: ParsedArgs) -> Result<()> {
+    switch_impl(parsed, false)
+}
+pub fn checkout(parsed: ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{CHECKOUT_USAGE}\n")));
     }
-    if args.len() >= 2 && !args[0].to_string_lossy().starts_with('-') {
-        let mut path_args = vec![args[0].clone(), OsString::from("--")];
-        path_args.extend_from_slice(&args[1..]);
-        return restore_paths(&path_args);
+    let separator = parsed
+        .ordered
+        .iter()
+        .position(|token| token == &ParsedToken::Argument(OsString::from("--")));
+    let positionals = take_positionals(&parsed);
+    if let Some(separator) = separator {
+        let before = parsed.ordered[..separator]
+            .iter()
+            .filter_map(|token| match token {
+                ParsedToken::Argument(arg) if arg != "--" => Some(arg.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let after = parsed.ordered[separator + 1..]
+            .iter()
+            .filter_map(|token| match token {
+                ParsedToken::Argument(arg) => Some(arg.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        return restore_checkout_paths(&parsed, before.first(), &after);
     }
-    if args.len() == 1 && !args[0].to_string_lossy().starts_with('-') {
+    if positionals.len() >= 2 {
+        return restore_checkout_paths(&parsed, positionals.first(), &positionals[1..]);
+    }
+    if positionals.len() == 1
+        && parsed.value("branch").is_none()
+        && parsed.value("force-branch").is_none()
+        && parsed.value("create").is_none()
+        && parsed.value("force-create").is_none()
+        && parsed.value("orphan").is_none()
+    {
         let repo = Repository::discover()?;
-        if repo.resolve_ref(&args[0].to_string_lossy()).is_err() {
-            return restore_paths(&[OsString::from("--"), args[0].clone()]);
+        if repo.resolve_ref(&positionals[0].to_string_lossy()).is_err() {
+            return restore_checkout_paths(&parsed, None, &positionals);
         }
     }
-    switch_impl(args, true)
+    switch_impl(parsed, true)
 }
-pub fn restore(args: &[OsString]) -> Result<()> {
-    restore_impl(args)
+pub fn restore(parsed: ParsedArgs) -> Result<()> {
+    restore_impl(parsed)
 }
-pub fn reset(args: &[OsString]) -> Result<()> {
-    reset_impl(args)
+pub fn reset(parsed: ParsedArgs) -> Result<()> {
+    reset_impl(parsed)
 }
 
-fn switch_impl(args: &[OsString], checkout: bool) -> Result<()> {
+fn restore_checkout_paths(
+    parsed: &ParsedArgs,
+    source: Option<&OsString>,
+    paths: &[OsString],
+) -> Result<()> {
+    let mut path_args = parsed.clone();
+    path_args.options.retain(|option| option.name == "help");
+    path_args.arguments = paths.to_vec();
+    if let Some(source) = source {
+        path_args.options.push(super::options::ParsedOption {
+            name: "source".to_owned(),
+            value: Some(source.clone()),
+            negated: false,
+        });
+    }
+    path_args.options.push(super::options::ParsedOption {
+        name: "worktree".to_owned(),
+        value: None,
+        negated: false,
+    });
+    restore_impl(path_args)
+}
+
+fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
     let usage = if checkout {
         CHECKOUT_USAGE
     } else {
         SWITCH_USAGE
     };
-    let mut create = None::<(String, bool)>;
-    let mut detach = false;
-    let mut orphan = None;
-    let mut force = false;
-    let mut quiet = false;
-    let mut positionals = Vec::<String>::new();
-    let mut end = false;
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].to_string_lossy();
-        if end {
-            positionals.push(a.into_owned());
-            i += 1;
-            continue;
-        }
-        if a == "--" {
-            end = true;
-            i += 1;
-            continue;
-        }
-        match a.as_ref() {
-            "-c" | "--create" => {
-                i += 1;
-                create = Some((
-                    args.get(i)
-                        .ok_or_else(|| usage_error("-c requires a branch", usage))?
-                        .to_string_lossy()
-                        .into_owned(),
-                    false,
-                ));
-            }
-            "-C" | "--force-create" => {
-                i += 1;
-                create = Some((
-                    args.get(i)
-                        .ok_or_else(|| usage_error("-C requires a branch", usage))?
-                        .to_string_lossy()
-                        .into_owned(),
-                    true,
-                ));
-            }
-            "-b" => {
-                i += 1;
-                create = Some((
-                    args.get(i)
-                        .ok_or_else(|| usage_error("-b requires a branch", usage))?
-                        .to_string_lossy()
-                        .into_owned(),
-                    false,
-                ));
-            }
-            "-B" => {
-                i += 1;
-                create = Some((
-                    args.get(i)
-                        .ok_or_else(|| usage_error("-B requires a branch", usage))?
-                        .to_string_lossy()
-                        .into_owned(),
-                    true,
-                ));
-            }
-            "--detach" | "-d" => detach = true,
-            "--orphan" => {
-                i += 1;
-                orphan = Some(
-                    args.get(i)
-                        .ok_or_else(|| usage_error("--orphan requires a branch", usage))?
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-            "-f" | "--force" | "--discard-changes" => force = true,
-            "-q" | "--quiet" => quiet = true,
-            "--no-guess"
-            | "--guess"
-            | "--progress"
-            | "--no-progress"
-            | "--ignore-other-worktrees" => {}
-            "-h" | "--help" => return Err(Error::UsageHelp(format!("{usage}\n"))),
-            "--" => end = true,
-            _ if a.starts_with('-') => {
-                return Err(usage_error(&format!("unknown option `{a}'"), usage));
-            }
-            _ => positionals.push(a.into_owned()),
-        }
-        i += 1;
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{usage}\n")));
     }
+    let mut create = None::<(String, bool)>;
+    for option in &parsed.options {
+        let force_create = matches!(option.name.as_str(), "force-branch" | "force-create");
+        if matches!(
+            option.name.as_str(),
+            "branch" | "force-branch" | "create" | "force-create"
+        ) && let Some(value) = option.value.as_deref()
+        {
+            create = Some((value.to_string_lossy().into_owned(), force_create));
+        }
+    }
+    let detach = parsed.is_set("detach");
+    let orphan = parsed
+        .value("orphan")
+        .map(|value| value.to_string_lossy().into_owned());
+    let force = parsed.is_set("force") || parsed.is_set("discard-changes");
+    let quiet = parsed.is_set("quiet");
+    let positionals = take_positionals(&parsed)
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
     let repo = Repository::discover()?;
     let root = require_worktree(&repo)?.to_path_buf();
     let mut index = repo.read_index()?;
@@ -287,78 +465,18 @@ fn switch_impl(args: &[OsString], checkout: bool) -> Result<()> {
     Ok(())
 }
 
-fn restore_paths(args: &[OsString]) -> Result<()> {
-    let separator = args.iter().position(|a| a == "--").unwrap_or(args.len());
-    let before = &args[..separator];
-    let paths = if separator < args.len() {
-        args[separator + 1..].to_vec()
-    } else {
-        Vec::new()
-    };
-    if paths.is_empty() {
-        return Err(usage_error("pathspec required", CHECKOUT_USAGE));
+fn restore_impl(parsed: ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{RESTORE_USAGE}\n")));
     }
-    let mut restore_args = vec![OsString::from("--worktree")];
-    if let Some(source) = before
-        .iter()
-        .find(|arg| !arg.to_string_lossy().starts_with('-'))
-    {
-        restore_args.push(OsString::from(format!(
-            "--source={}",
-            source.to_string_lossy()
-        )));
-    }
-    restore_args.extend(paths);
-    restore_impl(&restore_args)
-}
-fn restore_impl(args: &[OsString]) -> Result<()> {
-    let mut source = None::<String>;
-    let mut staged = false;
-    let mut worktree = false;
-    let mut ours = false;
-    let mut theirs = false;
-    let mut paths = Vec::new();
-    let mut end = false;
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].to_string_lossy();
-        if end {
-            paths.push(args[i].clone());
-            i += 1;
-            continue;
-        }
-        if a == "--" {
-            end = true;
-            i += 1;
-            continue;
-        }
-        match a.as_ref() {
-            "--staged" => staged = true,
-            "--worktree" => worktree = true,
-            "--ours" => ours = true,
-            "--theirs" => theirs = true,
-            "-q" | "--quiet" | "--progress" | "--no-progress" => {}
-            "--source" => {
-                i += 1;
-                source = Some(
-                    args.get(i)
-                        .ok_or_else(|| usage_error("--source requires a value", RESTORE_USAGE))?
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-            "-h" | "--help" => return Err(Error::UsageHelp(format!("{RESTORE_USAGE}\n"))),
-            _ if a.starts_with("--source=") => source = Some(a[9..].to_owned()),
-            _ if a.starts_with('-') => {
-                return Err(usage_error(
-                    &format!("unknown option `{a}'",),
-                    RESTORE_USAGE,
-                ));
-            }
-            _ => paths.push(args[i].clone()),
-        }
-        i += 1;
-    }
+    let source = parsed
+        .value("source")
+        .map(|value| value.to_string_lossy().into_owned());
+    let staged = parsed.is_set("staged");
+    let mut worktree = parsed.is_set("worktree");
+    let ours = parsed.is_set("ours");
+    let theirs = parsed.is_set("theirs");
+    let paths = take_positionals(&parsed);
     if paths.is_empty() {
         return Err(usage_error("pathspec required", RESTORE_USAGE));
     }
@@ -419,73 +537,49 @@ fn restore_impl(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-fn reset_impl(args: &[OsString]) -> Result<()> {
-    let mut mode = "--mixed";
-    let mut quiet = false;
-    let mut intent = false;
-    let mut source = None::<String>;
-    let mut paths = Vec::new();
-    let mut end = false;
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].to_string_lossy();
-        if end {
-            paths.push(args[i].clone());
-            i += 1;
-            continue;
-        }
-        if a == "--" {
-            end = true;
-            i += 1;
-            continue;
-        }
-        match a.as_ref() {
-            "--soft" | "--mixed" | "--hard" | "--merge" | "--keep" => {
-                mode = Box::leak(a.into_owned().into_boxed_str())
-            }
-            "-q" | "--quiet" => quiet = true,
-            "-N" => intent = true,
-            "--refresh" | "--no-refresh" => {}
-            "--pathspec-file-nul" => {}
-            "--pathspec-from-file" => {
-                i += 1;
-                let f = args.get(i).ok_or_else(|| {
-                    usage_error("--pathspec-from-file requires a value", RESET_USAGE)
-                })?;
-                let data = if f == "-" {
-                    let mut b = Vec::new();
-                    std::io::Read::read_to_end(&mut std::io::stdin(), &mut b)?;
-                    b
-                } else {
-                    fs::read(f)?
-                };
-                paths.extend(
-                    data.split(|b| *b == b'\n')
-                        .filter(|p| !p.is_empty())
-                        .map(|p| OsString::from(String::from_utf8_lossy(p).into_owned())),
-                );
-            }
-            "-h" | "--help" => return Err(Error::UsageHelp(format!("{RESET_USAGE}\n"))),
-            _ if a.starts_with("--pathspec-from-file=") => {
-                let p = &a[21..];
-                let data = fs::read(p).map_err(|e| Error::fatal(e.to_string()))?;
-                paths.extend(
-                    data.split(|b| *b == b'\n')
-                        .filter(|p| !p.is_empty())
-                        .map(|p| OsString::from(String::from_utf8_lossy(p).into_owned())),
-                );
-            }
-            _ if a.starts_with('-') => {
-                return Err(usage_error(&format!("unknown option `{a}'"), RESET_USAGE));
-            }
-            _ => {
-                if source.replace(a.into_owned()).is_some() {
-                    paths.push(args[i].clone());
-                }
-            }
-        }
-        i += 1;
+fn reset_impl(parsed: ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{RESET_USAGE}\n")));
     }
+    let mut mode = "--mixed";
+    for option in &parsed.options {
+        if matches!(
+            option.name.as_str(),
+            "soft" | "mixed" | "hard" | "merge" | "keep"
+        ) {
+            mode = match option.name.as_str() {
+                "soft" => "--soft",
+                "hard" => "--hard",
+                "merge" => "--merge",
+                "keep" => "--keep",
+                _ => "--mixed",
+            };
+        }
+    }
+    let quiet = parsed.is_set("quiet");
+    let intent = parsed.is_set("intent-to-add");
+    let pathspec_file_nul = parsed.is_set("pathspec-file-nul");
+    let mut paths = Vec::new();
+    if let Some(file) = parsed.value("pathspec-from-file") {
+        let data = if file == "-" {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)?;
+            bytes
+        } else {
+            fs::read(file).map_err(|error| Error::fatal(error.to_string()))?
+        };
+        let delimiter = if pathspec_file_nul { 0 } else { b'\n' };
+        paths.extend(
+            data.split(|byte| *byte == delimiter)
+                .filter(|path| !path.is_empty())
+                .map(|path| OsString::from(String::from_utf8_lossy(path).into_owned())),
+        );
+    }
+    let positionals = take_positionals(&parsed);
+    let source = positionals
+        .first()
+        .map(|arg| arg.to_string_lossy().into_owned());
+    paths.extend(positionals.into_iter().skip(1));
     let repo = Repository::discover()?;
     let root = repo.worktree.clone();
     let mut index = repo.read_index()?;

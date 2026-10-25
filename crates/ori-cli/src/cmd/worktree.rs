@@ -30,64 +30,30 @@ const READ_TREE_USAGE: &str = "usage: git read-tree [(-m [--trivial] [--aggressi
 const CHECKOUT_USAGE: &str = "usage: git checkout-index [-u] [-q] [-a] [-f] [-n] [--prefix=<string>] [--stage=<number>|all] [--temp] [--ignore-skip-worktree-bits] [-z] [--stdin] [--] [<file>...]";
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-pub fn add(args: &[OsString]) -> Result<()> {
-    if command_help(args, ADD_USAGE) {
-        return Ok(());
+pub fn add(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{ADD_USAGE}\n")));
     }
     let mut all = false;
-    let mut update = false;
-    let mut intent = false;
-    let mut force = false;
-    let mut dry_run = false;
-    let mut ignore_missing = false;
-    let mut refresh = false;
-    let mut verbose = false;
-    let mut chmod: Option<bool> = None;
-    let (paths, _) = split_options(args, |arg| match arg {
-        "-A" | "--all" => {
-            all = true;
-            Ok(true)
+    for option in &parsed.options {
+        match option.name.as_str() {
+            "all" => all = !option.negated,
+            "ignore-removal" => all = false,
+            _ => (),
         }
-        "-u" | "--update" => {
-            update = true;
-            Ok(true)
-        }
-        "-N" | "--intent-to-add" => {
-            intent = true;
-            Ok(true)
-        }
-        "-f" | "--force" => {
-            force = true;
-            Ok(true)
-        }
-        "-n" | "--dry-run" => {
-            dry_run = true;
-            Ok(true)
-        }
-        "--ignore-missing" => {
-            ignore_missing = true;
-            Ok(true)
-        }
-        "--refresh" => {
-            refresh = true;
-            Ok(true)
-        }
-        "-v" | "--verbose" => {
-            verbose = true;
-            Ok(true)
-        }
-        "--ignore-errors" | "--renormalize" => Ok(true),
-        "--no-all" | "--ignore-removal" => {
-            all = false;
-            Ok(true)
-        }
-        _ if arg.starts_with("--chmod=") => {
-            chmod = Some(parse_chmod(&arg[8..])?);
-            Ok(true)
-        }
-        "-h" | "--help" => Err(Error::UsageHelp(format!("{ADD_USAGE}\n"))),
-        _ => Ok(false),
-    })?;
+    }
+    let update = parsed.is_set("update");
+    let intent = parsed.is_set("intent-to-add");
+    let force = parsed.is_set("force");
+    let dry_run = parsed.is_set("dry-run");
+    let ignore_missing = parsed.is_set("ignore-missing");
+    let refresh = parsed.is_set("refresh");
+    let verbose = parsed.is_set("verbose");
+    let chmod = parsed
+        .value("chmod")
+        .map(|value| parse_chmod(&value.to_string_lossy()))
+        .transpose()?;
+    let paths = parsed.arguments;
     let repo = Repository::discover()?;
     let root = require_worktree(&repo)?.to_path_buf();
     let mut index = repo.read_index()?;
@@ -285,201 +251,93 @@ pub fn add(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-pub fn update_index(args: &[OsString]) -> Result<()> {
-    if command_help(args, UPDATE_USAGE) {
-        return Ok(());
+pub fn update_index(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{UPDATE_USAGE}\n")));
     }
-    let mut add = false;
-    let mut remove = false;
-    let mut force_remove = false;
-    let mut refresh = false;
-    let mut really_refresh = false;
-    let mut ignore_missing = false;
-    let mut index_info = false;
-    let mut stdin = false;
-    let mut nul = false;
-    let mut info_only = false;
-    let mut assume: Option<bool> = None;
-    let mut skip: Option<bool> = None;
-    let mut chmod: Option<bool> = None;
-    let mut version: Option<u32> = None;
-    let mut show_version = false;
-    let mut verbose = false;
+    let add = parsed.is_set("add");
+    let force_remove = parsed.is_set("force-remove");
+    let remove = force_remove || parsed.is_set("remove");
+    let refresh = parsed.is_set("refresh") || parsed.is_set("really-refresh");
+    let really_refresh = parsed.is_set("really-refresh");
+    let ignore_missing = parsed.is_set("ignore-missing");
+    let index_info = parsed.is_set("index-info");
+    let _stdin = parsed.is_set("stdin");
+    let nul = parsed.is_set("z");
+    let info_only = parsed.is_set("info-only");
+    let assume = parsed.boolean("assume-unchanged");
+    let skip = parsed.boolean("skip-worktree");
+    let verbose = parsed.is_set("verbose");
+    let show_version = parsed.is_set("show-index-version");
+    let version = parsed
+        .value("index-version")
+        .map(|value| parse_version(&value.to_string_lossy()))
+        .transpose()?;
+    let chmod_values = parsed.values("chmod");
+    let chmod = chmod_values
+        .last()
+        .map(|value| parse_chmod(&value.to_string_lossy()))
+        .transpose()?;
     let mut cacheinfo = Vec::new();
-    let (_paths, _) = split_options(args, |arg| match arg {
-        "--add" => {
-            add = true;
-            Ok(true)
-        }
-        "--remove" => {
-            remove = true;
-            Ok(true)
-        }
-        "--force-remove" => {
-            remove = true;
-            force_remove = true;
-            Ok(true)
-        }
-        "--refresh" => {
-            refresh = true;
-            Ok(true)
-        }
-        "--really-refresh" => {
-            refresh = true;
-            really_refresh = true;
-            Ok(true)
-        }
-        "--ignore-missing" => {
-            ignore_missing = true;
-            Ok(true)
-        }
-        "--index-info" => {
-            index_info = true;
-            Ok(true)
-        }
-        "--stdin" => {
-            stdin = true;
-            Ok(true)
-        }
-        "-z" => {
-            nul = true;
-            Ok(true)
-        }
-        "--info-only" => {
-            info_only = true;
-            Ok(true)
-        }
-        "--assume-unchanged" => {
-            assume = Some(true);
-            Ok(true)
-        }
-        "--no-assume-unchanged" => {
-            assume = Some(false);
-            Ok(true)
-        }
-        "--skip-worktree" => {
-            skip = Some(true);
-            Ok(true)
-        }
-        "--no-skip-worktree" => {
-            skip = Some(false);
-            Ok(true)
-        }
-        "--split-index" | "--no-split-index" => Ok(true),
-        "--verbose" | "-v" => {
-            verbose = true;
-            Ok(true)
-        }
-        "-q" | "--quiet" => Ok(true),
-        "--show-index-version" => {
-            show_version = true;
-            Ok(true)
-        }
-        "--unmerged"
-        | "--ignore-submodules"
-        | "--ignore-skip-worktree-entries"
-        | "--no-ignore-skip-worktree-entries"
-        | "--fsmonitor-valid"
-        | "--no-fsmonitor-valid"
-        | "--again"
-        | "-g"
-        | "--unresolve" => Ok(true),
-        "--cacheinfo" => Ok(true),
-        "-h" | "--help" => Err(Error::UsageHelp(format!("{UPDATE_USAGE}\n"))),
-        _ if arg.starts_with("--index-version=") => {
-            version = Some(parse_version(&arg[16..])?);
-            Ok(true)
-        }
-        _ if arg == "--index-version" => Ok(false),
-        _ if arg.starts_with("--cacheinfo=") => {
-            cacheinfo.push(arg[12..].to_owned());
-            Ok(true)
-        }
-        _ if arg.starts_with("--chmod=") => {
-            chmod = Some(parse_chmod(&arg[8..])?);
-            Ok(true)
-        }
-        "-" => Ok(false),
-        _ if arg.starts_with('-') => Err(usage(&format!("unknown option `{arg}'"), UPDATE_USAGE)),
-        _ => Ok(false),
-    })?;
-    // The option parser above preserves all paths but does not consume separate values.
     let mut positional = Vec::new();
-    let mut end_options = false;
-    let mut i = 0;
-    while i < args.len() {
-        let text = args[i].to_string_lossy();
-        if !end_options && text == "--" {
-            end_options = true;
-            i += 1;
-            continue;
-        }
-        if !end_options && text == "--index-version" {
-            i += 2;
-            continue;
-        }
-        if !end_options && text == "--cacheinfo" {
-            let value = args
-                .get(i + 1)
-                .ok_or_else(|| usage("--cacheinfo requires arguments", UPDATE_USAGE))?;
-            if value.to_string_lossy().contains(',') {
-                i += 2;
-            } else {
-                i += 4;
-            }
-            continue;
-        }
-        if !end_options && text.starts_with("--chmod=") {
-            i += 1;
-            continue;
-        }
-        if !end_options && text.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        positional.push(args[i].clone());
-        i += 1;
-    }
-    let mut i = 0;
-    while i < args.len() {
-        let text = args[i].to_string_lossy();
-        if text == "--index-version" {
-            i += 1;
-            version = Some(parse_version(
-                args.get(i)
-                    .ok_or_else(|| usage("--index-version requires a value", UPDATE_USAGE))?
+    let mut pending_cacheinfo = 0usize;
+    for token in &parsed.ordered {
+        match token {
+            super::options::ParsedToken::Option(option) if option.name == "cacheinfo" => {
+                let value = option
+                    .value
+                    .as_deref()
+                    .ok_or_else(|| usage("--cacheinfo requires arguments", UPDATE_USAGE))?
                     .to_string_lossy()
-                    .as_ref(),
-            )?);
-        } else if text == "--cacheinfo" {
-            let first = args
-                .get(i + 1)
-                .ok_or_else(|| usage("--cacheinfo requires arguments", UPDATE_USAGE))?
-                .to_string_lossy()
-                .into_owned();
-            if first.contains(',') {
-                cacheinfo.push(first);
-                i += 1;
-            } else {
-                let object = args
-                    .get(i + 2)
-                    .ok_or_else(|| {
-                        usage("--cacheinfo requires mode, object, and path", UPDATE_USAGE)
-                    })?
-                    .to_string_lossy();
-                let path = args
-                    .get(i + 3)
-                    .ok_or_else(|| {
-                        usage("--cacheinfo requires mode, object, and path", UPDATE_USAGE)
-                    })?
-                    .to_string_lossy();
-                cacheinfo.push(format!("{first},{object},{path}"));
-                i += 3;
+                    .into_owned();
+                if value.contains(',') {
+                    cacheinfo.push(value);
+                } else {
+                    cacheinfo.push(value);
+                    pending_cacheinfo = 2;
+                }
             }
+            super::options::ParsedToken::Argument(arg) if arg == "--" => {}
+            super::options::ParsedToken::Argument(arg) if pending_cacheinfo > 0 => {
+                if let Some(last) = cacheinfo.last_mut() {
+                    last.push(',');
+                    last.push_str(&arg.to_string_lossy());
+                }
+                pending_cacheinfo -= 1;
+            }
+            super::options::ParsedToken::Argument(arg) => positional.push(arg.clone()),
+            _ => {}
         }
-        i += 1;
     }
-    let chmod_by_path = update_chmod_by_path(args);
+    if pending_cacheinfo > 0 {
+        return Err(usage(
+            "--cacheinfo requires mode, object, and path",
+            UPDATE_USAGE,
+        ));
+    }
+    let mut chmod_by_path = Vec::new();
+    let mut current_chmod = None;
+    for token in &parsed.ordered {
+        match token {
+            super::options::ParsedToken::Option(option) if option.name == "chmod" => {
+                current_chmod = option
+                    .value
+                    .as_deref()
+                    .map(|value| parse_chmod(&value.to_string_lossy()))
+                    .transpose()?;
+            }
+            super::options::ParsedToken::Option(option) if option.name == "cacheinfo" => {
+                current_chmod = None;
+            }
+            super::options::ParsedToken::Argument(arg) if arg == "--" => current_chmod = None,
+            super::options::ParsedToken::Argument(arg) => {
+                if let Some(value) = current_chmod {
+                    chmod_by_path.push((normalize_arg(arg), value));
+                }
+            }
+            _ => {}
+        }
+    }
     let repo = Repository::discover()?;
     let root = repo.worktree.clone().unwrap_or(env::current_dir()?);
     let mut index = repo.read_index()?;
@@ -661,181 +519,54 @@ pub fn update_index(args: &[OsString]) -> Result<()> {
     repo.write_index(&index)
 }
 
-pub fn ls_files(args: &[OsString]) -> Result<()> {
-    if command_help(args, LS_USAGE) {
-        return Ok(());
+pub fn ls_files(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{LS_USAGE}\n")));
     }
-    let mut cached = false;
-    let mut deleted = false;
-    let mut modified = false;
-    let mut others = false;
-    let mut ignored = false;
-    let mut stage = false;
-    let mut unmerged = false;
-    let mut killed = false;
-    let mut tags = false;
-    let mut verbose = false;
-    let mut nul = false;
-    let mut error_unmatch = false;
-    let mut full_name = false;
-    let mut debug = false;
-    let mut directory = false;
-    let mut no_empty = false;
-    let mut dedup = false;
-    let mut format: Option<String> = None;
-    let mut abbrev = None;
-    let mut exclude_standard = false;
-    let mut exclude = Vec::<Vec<u8>>::new();
-    let mut exclude_from = Vec::new();
-    let mut eol = false;
-    let mut sparse = false;
-    let mut with_tree = None;
-    let (paths, _) = split_options(args, |arg| match arg {
-        "-c" | "--cached" => {
-            cached = true;
-            Ok(true)
-        }
-        "-d" | "--deleted" => {
-            deleted = true;
-            Ok(true)
-        }
-        "-m" | "--modified" => {
-            modified = true;
-            Ok(true)
-        }
-        "-o" | "--others" => {
-            others = true;
-            Ok(true)
-        }
-        "-i" | "--ignored" => {
-            ignored = true;
-            Ok(true)
-        }
-        "-s" | "--stage" => {
-            stage = true;
-            Ok(true)
-        }
-        "-u" | "--unmerged" => {
-            unmerged = true;
-            stage = true;
-            Ok(true)
-        }
-        "-k" | "--killed" => {
-            killed = true;
-            Ok(true)
-        }
-        "-t" | "-v" | "-f" => {
-            tags = true;
-            verbose |= arg == "-v";
-            Ok(true)
-        }
-        "-z" => {
-            nul = true;
-            Ok(true)
-        }
-        "--error-unmatch" => {
-            error_unmatch = true;
-            Ok(true)
-        }
-        "--full-name" => {
-            full_name = true;
-            Ok(true)
-        }
-        "--debug" => {
-            debug = true;
-            Ok(true)
-        }
-        "--directory" => {
-            directory = true;
-            Ok(true)
-        }
-        "--no-empty-directory" => {
-            no_empty = true;
-            Ok(true)
-        }
-        "--deduplicate" => {
-            dedup = true;
-            Ok(true)
-        }
-        "--exclude-standard" => {
-            exclude_standard = true;
-            Ok(true)
-        }
-        "--eol" => {
-            eol = true;
-            Ok(true)
-        }
-        "--sparse" => {
-            sparse = true;
-            Ok(true)
-        }
-        _ if arg.starts_with("--format=") => {
-            format = Some(arg[9..].to_owned());
-            Ok(true)
-        }
-        "--format" => Ok(false),
-        "-x" | "--exclude" | "-X" | "--exclude-from" | "--exclude-per-directory" => Ok(false),
-        _ if arg.starts_with("--exclude=") => {
-            exclude.push(arg.as_bytes()[10..].to_vec());
-            Ok(true)
-        }
-        _ if arg.starts_with("--abbrev=") => {
-            abbrev = arg[9..].parse::<usize>().ok();
-            Ok(true)
-        }
-        "--abbrev" => {
-            abbrev = Some(7);
-            Ok(true)
-        }
-        _ if arg.starts_with("--with-tree=") => {
-            with_tree = Some(arg[12..].to_owned());
-            Ok(true)
-        }
-        "--with-tree" => Ok(false),
-        "-h" | "--help" => Err(Error::UsageHelp(format!("{LS_USAGE}\n"))),
-        "-" => Ok(false),
-        _ if arg.starts_with('-') => Err(usage("unknown option", LS_USAGE)),
-        _ => Ok(false),
-    })?;
-    // Capture option values that use separate argv words.
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].to_string_lossy().as_ref() {
-            "--format" | "--with-tree" => {
-                i += 1;
-                let value = args
-                    .get(i)
-                    .ok_or_else(|| usage("option requires a value", LS_USAGE))?
-                    .to_string_lossy()
-                    .into_owned();
-                if args[i - 1] == "--format" {
-                    format = Some(value);
-                } else {
-                    with_tree = Some(value);
-                }
-            }
-            "-x" | "--exclude" => {
-                i += 1;
-                exclude.push(
-                    os_bytes(
-                        args.get(i)
-                            .ok_or_else(|| usage("option requires a value", LS_USAGE))?
-                            .as_os_str(),
-                    )
-                    .to_vec(),
-                );
-            }
-            "-X" | "--exclude-from" | "--exclude-per-directory" => {
-                i += 1;
-                exclude_from.push(PathBuf::from(
-                    args.get(i)
-                        .ok_or_else(|| usage("option requires a value", LS_USAGE))?,
-                ));
-            }
-            _ => {}
-        }
-        i += 1;
-    }
+    let mut cached = parsed.is_set("cached");
+    let deleted = parsed.is_set("deleted");
+    let modified = parsed.is_set("modified");
+    let others = parsed.is_set("others");
+    let ignored = parsed.is_set("ignored");
+    let stage = parsed.is_set("stage") || parsed.is_set("unmerged");
+    let unmerged = parsed.is_set("unmerged");
+    let killed = parsed.is_set("killed");
+    let tags = parsed.is_set("tag") || parsed.is_set("verbose") || parsed.is_set("f");
+    let verbose = parsed.is_set("verbose");
+    let nul = parsed.is_set("z");
+    let error_unmatch = parsed.is_set("error-unmatch");
+    let full_name = parsed.is_set("full-name");
+    let debug = parsed.is_set("debug");
+    let directory = parsed.is_set("directory");
+    let no_empty = parsed.is_set("no-empty-directory");
+    let dedup = parsed.is_set("deduplicate");
+    let format = parsed
+        .value("format")
+        .map(|value| value.to_string_lossy().into_owned());
+    let abbrev = parsed.boolean("abbrev").map(|_| {
+        parsed
+            .value("abbrev")
+            .and_then(|value| value.to_string_lossy().parse::<usize>().ok())
+            .unwrap_or(7)
+    });
+    let exclude_standard = parsed.is_set("exclude-standard");
+    let exclude = parsed
+        .values("exclude")
+        .into_iter()
+        .map(|value| os_bytes(value).to_vec())
+        .collect::<Vec<_>>();
+    let exclude_from = parsed
+        .values("exclude-from")
+        .into_iter()
+        .chain(parsed.values("exclude-per-directory"))
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    let eol = parsed.is_set("eol");
+    let sparse = parsed.is_set("sparse");
+    let with_tree = parsed
+        .value("with-tree")
+        .map(|value| value.to_string_lossy().into_owned());
+    let paths = parsed.arguments;
     let repo = Repository::discover()?;
     let root = require_worktree(&repo)?.to_path_buf();
     let index = repo.read_index()?;
@@ -995,32 +726,16 @@ pub fn ls_files(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-pub fn write_tree(args: &[OsString]) -> Result<()> {
-    if command_help(
-        args,
-        "usage: git write-tree [--missing-ok] [--prefix=<prefix>/]",
-    ) {
-        return Ok(());
+pub fn write_tree(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(
+            "usage: git write-tree [--missing-ok] [--prefix=<prefix>/]\n".into(),
+        ));
     }
-    let mut missing_ok = false;
-    let mut prefix = None;
-    for arg in args {
-        let value = arg.to_string_lossy();
-        if value == "--missing-ok" {
-            missing_ok = true;
-        } else if let Some(value) = value.strip_prefix("--prefix=") {
-            prefix = Some(value.trim_end_matches('/').to_owned());
-        } else if value == "-h" || value == "--help" {
-            return Err(Error::UsageHelp(
-                "usage: git write-tree [--missing-ok] [--prefix=<prefix>/]\n".into(),
-            ));
-        } else {
-            return Err(usage(
-                "unknown option",
-                "usage: git write-tree [--missing-ok] [--prefix=<prefix>/]",
-            ));
-        }
-    }
+    let missing_ok = parsed.is_set("missing-ok");
+    let prefix = parsed
+        .value("prefix")
+        .map(|value| value.to_string_lossy().trim_end_matches('/').to_owned());
     let repo = Repository::discover()?;
     let index = repo.read_index()?;
     let selected = if let Some(prefix) = prefix {
@@ -1044,48 +759,23 @@ pub fn write_tree(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-pub fn read_tree(args: &[OsString]) -> Result<()> {
-    if command_help(args, READ_TREE_USAGE) {
-        return Ok(());
+pub fn read_tree(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{READ_TREE_USAGE}\n")));
     }
-    let mut merge = false;
-    let mut reset = false;
-    let mut update = false;
-    let mut ignore_worktree = false;
-    let mut empty = false;
-    let mut prefix = None;
-    let mut names = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let value = args[i].to_string_lossy();
-        match value.as_ref() {
-            "-m" => merge = true,
-            "--reset" => {
-                merge = true;
-                reset = true;
-            }
-            "-u" => update = true,
-            "-i" => ignore_worktree = true,
-            "--empty" => empty = true,
-            "--trivial" | "--aggressive" | "-q" | "--quiet" | "-n" | "--dry-run" | "-v" => {}
-            "-h" | "--help" => return Err(Error::UsageHelp(format!("{READ_TREE_USAGE}\n"))),
-            _ if value.starts_with("--prefix=") => prefix = Some(value[9..].to_owned()),
-            "--prefix" => {
-                i += 1;
-                prefix = Some(
-                    args.get(i)
-                        .ok_or_else(|| usage("--prefix requires a value", READ_TREE_USAGE))?
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-            _ if value.starts_with('-') => {
-                return Err(usage(&format!("unknown option '{value}'"), READ_TREE_USAGE));
-            }
-            _ => names.push(value.into_owned()),
-        }
-        i += 1;
-    }
+    let merge = parsed.is_set("m") || parsed.is_set("reset");
+    let reset = parsed.is_set("reset");
+    let update = parsed.is_set("u");
+    let ignore_worktree = parsed.is_set("i");
+    let empty = parsed.is_set("empty");
+    let prefix = parsed
+        .value("prefix")
+        .map(|value| value.to_string_lossy().into_owned());
+    let names = parsed
+        .arguments
+        .iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
     if names.len() > 3 || (empty && !names.is_empty()) {
         return Err(usage("invalid number of tree arguments", READ_TREE_USAGE));
     }
@@ -1184,86 +874,39 @@ pub fn read_tree(args: &[OsString]) -> Result<()> {
     repo.write_index(&index)
 }
 
-pub fn checkout_index(args: &[OsString]) -> Result<()> {
-    if command_help(args, CHECKOUT_USAGE) {
-        return Ok(());
+pub fn checkout_index(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{CHECKOUT_USAGE}\n")));
     }
-    let mut all = false;
-    let mut force = false;
-    let mut update = false;
-    let mut quiet = false;
-    let mut no_create = false;
-    let mut stdin = false;
-    let mut nul = false;
-    let mut ignore_skip = false;
-    let mut prefix = Vec::new();
-    let mut stage: Option<Option<u8>> = None;
-    let mut temp = false;
-    let mut no_temp = false;
-    let mut paths = Vec::new();
-    let mut i = 0;
-    let mut options = true;
-    while i < args.len() {
-        let value = args[i].to_string_lossy();
-        if options && value == "--" {
-            options = false;
-        } else if options {
-            match value.as_ref() {
-                "-a" | "--all" => all = true,
-                "-f" | "--force" => force = true,
-                "-u" | "--index" => update = true,
-                "-q" | "--quiet" => quiet = true,
-                "-n" | "--no-create" => no_create = true,
-                "--stdin" => stdin = true,
-                "-z" => nul = true,
-                "--ignore-skip-worktree-bits" => ignore_skip = true,
-                "--temp" => temp = true,
-                "--no-temp" => no_temp = true,
-                "-h" | "--help" => return Err(Error::UsageHelp(format!("{CHECKOUT_USAGE}\n"))),
-                "--prefix" => {
-                    i += 1;
-                    prefix = os_bytes(
-                        args.get(i)
-                            .ok_or_else(|| usage("--prefix requires a value", CHECKOUT_USAGE))?
-                            .as_os_str(),
-                    )
-                    .to_vec();
-                }
-                "--stage" => {
-                    i += 1;
-                    let v = args
-                        .get(i)
-                        .ok_or_else(|| usage("--stage requires a value", CHECKOUT_USAGE))?
-                        .to_string_lossy();
-                    stage = Some(if v == "all" {
-                        None
-                    } else {
-                        Some(
-                            v.parse()
-                                .map_err(|_| usage("invalid stage", CHECKOUT_USAGE))?,
-                        )
-                    });
-                }
-                _ if value.starts_with("--prefix=") => prefix = value.as_bytes()[9..].to_vec(),
-                _ if value.starts_with("--stage=") => {
-                    let v = &value[8..];
-                    stage = Some(if v == "all" {
-                        None
-                    } else {
-                        Some(
-                            v.parse()
-                                .map_err(|_| usage("invalid stage", CHECKOUT_USAGE))?,
-                        )
-                    });
-                }
-                _ if value.starts_with('-') => return Err(usage("unknown option", CHECKOUT_USAGE)),
-                _ => paths.push(args[i].clone()),
+    let all = parsed.is_set("all");
+    let force = parsed.is_set("force");
+    let update = parsed.is_set("index");
+    let quiet = parsed.is_set("quiet");
+    let no_create = parsed.is_set("no-create");
+    let stdin = parsed.is_set("stdin");
+    let nul = parsed.is_set("z");
+    let ignore_skip = parsed.is_set("ignore-skip-worktree-bits");
+    let prefix = parsed
+        .value("prefix")
+        .map(|value| os_bytes(value).to_vec())
+        .unwrap_or_default();
+    let stage = parsed
+        .value("stage")
+        .map(|value| {
+            let value = value.to_string_lossy();
+            if value == "all" {
+                Ok(None)
+            } else {
+                value
+                    .parse::<u8>()
+                    .map(Some)
+                    .map_err(|_| usage("invalid stage", CHECKOUT_USAGE))
             }
-        } else {
-            paths.push(args[i].clone());
-        }
-        i += 1;
-    }
+        })
+        .transpose()?;
+    let mut temp = parsed.is_set("temp");
+    let no_temp = parsed.is_set("no-temp");
+    let mut paths = parsed.arguments;
     if stdin {
         let mut data = Vec::new();
         io::stdin().read_to_end(&mut data)?;
@@ -1475,49 +1118,14 @@ fn create_checkout_temp(root: &Path, data: &[u8]) -> Result<String> {
     }
 }
 
-pub fn check_ignore(args: &[OsString]) -> Result<()> {
-    if command_help(args, "usage: git check-ignore [<options>] <pathname>...") {
-        return Ok(());
-    }
-    let mut verbose = false;
-    let mut quiet = false;
-    let mut stdin = false;
-    let mut nul = false;
-    let mut nonmatch = false;
-    let mut no_index = false;
-    let mut paths = Vec::new();
-    let mut end = false;
-    for arg in args {
-        let v = arg.to_string_lossy();
-        if !end && v == "--" {
-            end = true;
-            continue;
-        }
-        if !end {
-            match v.as_ref() {
-                "-v" | "--verbose" => verbose = true,
-                "-q" | "--quiet" => quiet = true,
-                "--stdin" => stdin = true,
-                "-z" => nul = true,
-                "-n" | "--non-matching" => nonmatch = true,
-                "--no-index" => no_index = true,
-                "-h" | "--help" => {
-                    return Err(Error::UsageHelp(
-                        "usage: git check-ignore [<options>] <pathname>...\n".into(),
-                    ));
-                }
-                _ if v.starts_with('-') => {
-                    return Err(usage(
-                        "unknown option",
-                        "usage: git check-ignore [<options>] <pathname>...",
-                    ));
-                }
-                _ => paths.push(arg.clone()),
-            }
-        } else {
-            paths.push(arg.clone())
-        }
-    }
+pub fn check_ignore(parsed: super::options::ParsedArgs) -> Result<()> {
+    let verbose = parsed.is_set("verbose");
+    let quiet = parsed.is_set("quiet");
+    let stdin = parsed.is_set("stdin");
+    let nul = parsed.is_set("z");
+    let nonmatch = parsed.is_set("non-matching");
+    let no_index = parsed.is_set("no-index");
+    let paths = parsed.arguments;
     if stdin && !paths.is_empty() {
         return Err(usage(
             "--stdin cannot be combined with path arguments",
@@ -1642,49 +1250,30 @@ pub fn check_ignore(args: &[OsString]) -> Result<()> {
     }
 }
 
-pub fn check_attr(args: &[OsString]) -> Result<()> {
-    if command_help(
-        args,
-        "usage: git check-attr [-a | --all] [--stdin] [--] <attr>... <pathname>...",
-    ) {
-        return Ok(());
-    }
-    let mut all = false;
-    let mut stdin = false;
-    let mut nul = false;
-    let mut paths = Vec::new();
-    let mut attrs = Vec::new();
-    let mut after = false;
-    for arg in args {
-        let v = arg.to_string_lossy();
-        if !after && v == "--" {
-            after = true;
-            continue;
-        }
-        if !after {
-            match v.as_ref() {
-                "-a" | "--all" => all = true,
-                "--stdin" => stdin = true,
-                "-z" => nul = true,
-                "--cached" => {}
-                "-h" | "--help" => {
-                    return Err(Error::UsageHelp(
-                        "usage: git check-attr [-a | --all] [--] <attr>... <pathname>...\n".into(),
-                    ));
-                }
-                _ if v.starts_with('-') => {
-                    return Err(usage(
-                        "unknown option",
-                        "usage: git check-attr [-a | --all] [--] <attr>... <pathname>...",
-                    ));
-                }
-                _ => attrs.push(v.into_owned()),
-            }
-        } else {
-            paths.push(arg.clone())
-        }
-    }
-    if !after && !all && !stdin && !attrs.is_empty() {
+pub fn check_attr(parsed: super::options::ParsedArgs) -> Result<()> {
+    let all = parsed.is_set("all");
+    let stdin = parsed.is_set("stdin");
+    let nul = parsed.is_set("z");
+    let separator = parsed.arguments.iter().position(|arg| arg == "--");
+    let (mut attrs, mut paths) = if let Some(separator) = separator {
+        (
+            parsed.arguments[..separator]
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            parsed.arguments[separator + 1..].to_vec(),
+        )
+    } else {
+        (
+            parsed
+                .arguments
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            Vec::new(),
+        )
+    };
+    if separator.is_none() && !all && !stdin && !attrs.is_empty() {
         paths = attrs
             .split_off(attrs.len().saturating_sub(1))
             .into_iter()
@@ -1766,76 +1355,31 @@ pub fn check_attr(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-pub fn clean(args: &[OsString]) -> Result<()> {
-    if command_help(
-        args,
-        "usage: git clean [-d] [-f] [-n] [-q] [-x | -X] [--] [<pathspec>...]",
-    ) {
-        return Ok(());
+pub fn clean(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!(
+            "{}\n",
+            "usage: git clean [-d] [-f] [-n] [-q] [-x | -X] [--] [<pathspec>...]"
+        )));
     }
-    let mut force = 0;
-    let mut dirs = false;
-    let mut dry = false;
-    let mut quiet = false;
-    let mut ignored_only = false;
-    let mut include_ignored = false;
-    let mut excludes = Vec::new();
-    let mut paths = Vec::new();
-    let mut end = false;
-    let mut i = 0;
-    while i < args.len() {
-        let v = args[i].to_string_lossy();
-        if !end && v == "--" {
-            end = true;
-        } else if !end {
-            match v.as_ref() {
-                "-f" | "--force" => force += 1,
-                "-d" => dirs = true,
-                "-n" | "--dry-run" => dry = true,
-                "-q" | "--quiet" => quiet = true,
-                "-X" => ignored_only = true,
-                "-x" => include_ignored = true,
-                "-i" | "--interactive" => {
-                    return Err(usage(
-                        "interactive mode is not supported",
-                        "usage: git clean [-d] [-f] [-n] [-q] [-x | -X] [--] [<pathspec>...]",
-                    ));
-                }
-                "-e" | "--exclude" => {
-                    i += 1;
-                    excludes.push(os_bytes(args.get(i).ok_or_else(||usage("-e requires a pattern", "usage: git clean [-d] [-f] [-n] [-q] [-x | -X] [--] [<pathspec>...]"))?.as_os_str()).to_vec())
-                }
-                _ if v.starts_with('-') && v.len() > 2 => {
-                    for flag in v[1..].chars() {
-                        match flag {
-                            'f' => force += 1,
-                            'd' => dirs = true,
-                            'n' => dry = true,
-                            'q' => quiet = true,
-                            'x' => include_ignored = true,
-                            'X' => ignored_only = true,
-                            _ => {
-                                return Err(usage(
-                                    "unknown option",
-                                    "usage: git clean [-d] [-f] [-n] [-q] [-x | -X] [--] [<pathspec>...]",
-                                ));
-                            }
-                        }
-                    }
-                }
-                _ if v.starts_with('-') => {
-                    return Err(usage(
-                        "unknown option",
-                        "usage: git clean [-d] [-f] [-n] [-q] [-x | -X] [--] [<pathspec>...]",
-                    ));
-                }
-                _ => paths.push(args[i].clone()),
-            }
-        } else {
-            paths.push(args[i].clone())
-        }
-        i += 1;
+    let force = parsed.count("force");
+    let dirs = parsed.is_set("d");
+    let dry = parsed.is_set("dry-run");
+    let quiet = parsed.is_set("quiet");
+    let ignored_only = parsed.is_set("X");
+    let include_ignored = parsed.is_set("x");
+    let excludes = parsed
+        .values("exclude")
+        .into_iter()
+        .map(|value| os_bytes(value).to_vec())
+        .collect::<Vec<_>>();
+    if parsed.is_set("interactive") {
+        return Err(usage(
+            "interactive mode is not supported",
+            "usage: git clean [-d] [-f] [-n] [-q] [-x | -X] [--] [<pathspec>...]",
+        ));
     }
+    let paths = parsed.arguments;
     let repo = Repository::discover()?;
     let require_force = Config::read_all(Some(&repo))?
         .value("clean.requireForce")
@@ -1902,40 +1446,17 @@ pub fn clean(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-pub fn rm(args: &[OsString]) -> Result<()> {
-    if command_help(args, RM_USAGE) {
-        return Ok(());
+pub fn rm(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{RM_USAGE}\n")));
     }
-    let mut force = false;
-    let mut cached = false;
-    let mut quiet = false;
-    let mut dry = false;
-    let mut ignore_unmatch = false;
-    let mut recursive = false;
-    let mut paths = Vec::new();
-    let mut end = false;
-    for arg in args {
-        let v = arg.to_string_lossy();
-        if !end && v == "--" {
-            end = true;
-            continue;
-        }
-        if !end {
-            match v.as_ref() {
-                "-f" | "--force" => force = true,
-                "--cached" => cached = true,
-                "-q" | "--quiet" => quiet = true,
-                "-n" | "--dry-run" => dry = true,
-                "--ignore-unmatch" => ignore_unmatch = true,
-                "-r" => recursive = true,
-                "-h" | "--help" => return Err(Error::UsageHelp(format!("{RM_USAGE}\n"))),
-                _ if v.starts_with('-') => return Err(usage("unknown option", RM_USAGE)),
-                _ => paths.push(arg.clone()),
-            }
-        } else {
-            paths.push(arg.clone())
-        }
-    }
+    let force = parsed.is_set("force");
+    let cached = parsed.is_set("cached");
+    let quiet = parsed.is_set("quiet");
+    let dry = parsed.is_set("dry-run");
+    let ignore_unmatch = parsed.is_set("ignore-unmatch");
+    let recursive = parsed.is_set("r");
+    let paths = parsed.arguments;
     if paths.is_empty() {
         return Err(usage(
             "No pathspec was given. Which files should I remove?",
@@ -1990,28 +1511,15 @@ pub fn rm(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-pub fn mv(args: &[OsString]) -> Result<()> {
-    if command_help(args, MV_USAGE) {
-        return Ok(());
+pub fn mv(parsed: super::options::ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{MV_USAGE}\n")));
     }
-    let mut force = false;
-    let mut dry = false;
-    let mut quiet = false;
-    let mut verbose = false;
-    let mut paths = Vec::new();
-    for arg in args {
-        let v = arg.to_string_lossy();
-        match v.as_ref() {
-            "-f" | "--force" => force = true,
-            "-n" | "--dry-run" => dry = true,
-            "-q" | "--quiet" => quiet = true,
-            "-v" | "--verbose" => verbose = true,
-            "-k" => {}
-            "-h" | "--help" => return Err(Error::UsageHelp(format!("{MV_USAGE}\n"))),
-            _ if v.starts_with('-') => return Err(usage("unknown option", MV_USAGE)),
-            _ => paths.push(arg.clone()),
-        }
-    }
+    let force = parsed.is_set("force");
+    let dry = parsed.is_set("dry-run");
+    let quiet = parsed.is_set("quiet");
+    let verbose = parsed.is_set("verbose");
+    let paths = parsed.arguments;
     if paths.len() != 2 {
         return Err(usage("usage: git mv <source> <destination>", MV_USAGE));
     }
@@ -2064,29 +1572,6 @@ pub fn mv(args: &[OsString]) -> Result<()> {
         println!("Renaming {} to {}", display_path(&src), display_path(&dst));
     }
     Ok(())
-}
-
-fn split_options(
-    args: &[OsString],
-    mut option: impl FnMut(&str) -> Result<bool>,
-) -> Result<(Vec<OsString>, bool)> {
-    let mut paths = Vec::new();
-    let mut i = 0;
-    let mut end = false;
-    while i < args.len() {
-        let text = args[i].to_string_lossy();
-        if !end && text == "--" {
-            end = true;
-        } else if !end && text.starts_with('-') && text != "-" {
-            if !option(&text)? {
-                paths.push(args[i].clone());
-            }
-        } else {
-            paths.push(args[i].clone());
-        }
-        i += 1;
-    }
-    Ok((paths, end))
 }
 
 struct Selection {
@@ -2418,51 +1903,6 @@ fn parse_index_info(repo: &Repository, index: &mut Index, data: &[u8], nul: bool
     }
     Ok(())
 }
-fn update_chmod_by_path(args: &[OsString]) -> Vec<(Vec<u8>, bool)> {
-    let mut result = Vec::new();
-    let mut current = None;
-    let mut end_options = false;
-    let mut i = 0;
-    while i < args.len() {
-        let text = args[i].to_string_lossy();
-        if !end_options && text == "--" {
-            end_options = true;
-            i += 1;
-            continue;
-        }
-        if !end_options && let Some(value) = text.strip_prefix("--chmod=") {
-            current = match value {
-                "+x" => Some(true),
-                "-x" => Some(false),
-                _ => None,
-            };
-            i += 1;
-            continue;
-        }
-        if !end_options && text == "--index-version" {
-            i += 2;
-            continue;
-        }
-        if !end_options && text == "--cacheinfo" {
-            let count = args
-                .get(i + 1)
-                .is_some_and(|value| value.to_string_lossy().contains(','))
-                as usize;
-            i += 2 + if count == 1 { 0 } else { 2 };
-            continue;
-        }
-        if !end_options && text.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        if let Some(value) = current {
-            result.push((normalize_arg(args[i].as_os_str()), value));
-        }
-        i += 1;
-    }
-    result
-}
-
 fn parse_chmod(value: &str) -> Result<bool> {
     match value {
         "+x" => Ok(true),
@@ -2478,18 +1918,6 @@ fn parse_version(value: &str) -> Result<u32> {
         Ok(v)
     } else {
         Err(usage("index version must be 2, 3, or 4", UPDATE_USAGE))
-    }
-}
-fn command_help(args: &[OsString], usage: &str) -> bool {
-    if args
-        .iter()
-        .take_while(|arg| arg.as_os_str() != OsStr::new("--"))
-        .any(|arg| arg == "-h" || arg == "--help")
-    {
-        println!("{usage}");
-        true
-    } else {
-        false
     }
 }
 fn usage(message: &str, usage: &str) -> Error {

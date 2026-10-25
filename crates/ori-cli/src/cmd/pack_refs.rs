@@ -1,42 +1,45 @@
-use std::ffi::OsString;
-
 use ori_core::repo::Repository;
 use ori_core::{Error, Result};
 
-pub fn run(args: &[OsString]) -> Result<()> {
-    let mut all = false;
-    let mut no_prune = false;
-    let mut help = false;
-    for arg in args {
-        match arg
-            .to_str()
-            .ok_or_else(|| Error::Usage("error: invalid pack-refs argument".into()))?
-        {
-            "--all" => all = true,
-            "--no-prune" => no_prune = true,
-            "--auto" => (),
-            "--include" | "--exclude" => {
-                return Err(Error::fatal(
-                    "include/exclude pattern filtering is not supported",
-                ));
-            }
-            "-h" | "--help" => help = true,
-            option if option.starts_with("--include=") || option.starts_with("--exclude=") => {
-                return Err(Error::fatal(
-                    "include/exclude pattern filtering is not supported",
-                ));
-            }
-            option => {
-                return Err(Error::Usage(format!(
-                    "error: unknown option `{option}'\nusage: git pack-refs [--all] [--no-prune] [--auto]"
-                )));
-            }
-        }
+use super::options::{DeclarativeOption as Opt, ParsedArgs};
+
+pub(super) const USAGE: &str = "usage: git pack-refs [--all] [--no-prune] [--auto]";
+pub(super) const OPTIONS: &[Opt] = &[
+    Opt::boolean(None, "all", false, "pack all refs"),
+    Opt::boolean(None, "prune", true, "prune loose refs after packing"),
+    Opt::boolean(
+        None,
+        "auto",
+        false,
+        "pack refs according to repository state",
+    ),
+    Opt::string_list(
+        None,
+        "include",
+        "pattern",
+        false,
+        "include refs matching pattern",
+    ),
+    Opt::string_list(
+        None,
+        "exclude",
+        "pattern",
+        false,
+        "exclude refs matching pattern",
+    ),
+    Opt::boolean(Some('h'), "help", false, "show the help"),
+];
+
+pub fn run(parsed: ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{USAGE}\n")));
     }
-    if help {
-        return Err(Error::UsageHelp(
-            "usage: git pack-refs [--all] [--no-prune] [--auto]\n".into(),
+    if !parsed.values("include").is_empty() || !parsed.values("exclude").is_empty() {
+        return Err(Error::fatal(
+            "include/exclude pattern filtering is not supported",
         ));
     }
+    let all = parsed.is_set("all");
+    let no_prune = !parsed.boolean("prune").unwrap_or(true);
     Repository::discover()?.pack_refs(all, no_prune)
 }

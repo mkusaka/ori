@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -17,7 +17,154 @@ use ori_core::worktree::{
 };
 use ori_core::{Error, ObjectId, Result};
 
-const USAGE: &str = "usage: git commit [<options>] [--] <pathspec>...";
+use super::options::{DeclarativeOption as Opt, ParsedArgs};
+
+pub(super) const USAGE: &str = "usage: git commit [<options>] [--] <pathspec>...";
+pub(super) const OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help"),
+    Opt::string_list(
+        Some('m'),
+        "message",
+        "message",
+        false,
+        "use the given message as the commit message",
+    ),
+    Opt::string(Some('F'), "file", "file", false, "read message from file"),
+    Opt::string(
+        Some('C'),
+        "reuse-message",
+        "commit",
+        false,
+        "reuse and edit the message from the specified commit",
+    ),
+    Opt::string(
+        Some('c'),
+        "reedit-message",
+        "commit",
+        false,
+        "reuse and edit the message from the specified commit",
+    ),
+    Opt::boolean(None, "amend", false, "amend the tip of the current branch"),
+    Opt::boolean(None, "allow-empty", false, "allow an empty commit"),
+    Opt::boolean(
+        None,
+        "allow-empty-message",
+        false,
+        "allow an empty commit message",
+    ),
+    Opt::boolean(
+        Some('a'),
+        "all",
+        false,
+        "stage all modified and deleted paths",
+    ),
+    Opt::boolean(Some('o'), "only", false, "commit only the specified paths"),
+    Opt::boolean(
+        Some('i'),
+        "include",
+        false,
+        "stage specified files before committing",
+    ),
+    Opt::boolean(
+        None,
+        "reset-author",
+        false,
+        "use the current identity for the author",
+    ),
+    Opt::boolean(Some('s'), "signoff", false, "add a Signed-off-by trailer"),
+    Opt::boolean(Some('e'), "edit", true, "edit the commit message"),
+    Opt::boolean(Some('q'), "quiet", false, "suppress commit summary message"),
+    Opt::boolean(
+        Some('v'),
+        "verbose",
+        false,
+        "show diff in commit message template",
+    ),
+    Opt::boolean(None, "dry-run", false, "show what would be committed"),
+    Opt::boolean(
+        Some('n'),
+        "no-verify",
+        false,
+        "bypass the pre-commit and commit-msg hooks",
+    ),
+    Opt::boolean(None, "verify", false, "allow hooks to run"),
+    Opt::string(None, "author", "author", true, "override the commit author"),
+    Opt::string(None, "date", "date", true, "override the author date"),
+    Opt::string(
+        None,
+        "cleanup",
+        "mode",
+        true,
+        "how to strip whitespace and commentary from the message",
+    ),
+    Opt::string(
+        Some('t'),
+        "template",
+        "file",
+        true,
+        "use the specified template file",
+    ),
+    Opt::string(
+        None,
+        "fixup",
+        "[amend|reword:]commit",
+        false,
+        "use autosquash formatted message to fixup the specified commit",
+    ),
+    Opt::string(
+        None,
+        "squash",
+        "commit",
+        false,
+        "use autosquash formatted message to squash the specified commit",
+    ),
+    Opt::boolean(None, "short", false, "show status concisely"),
+    Opt::boolean(
+        None,
+        "porcelain",
+        false,
+        "show status in a machine-readable format",
+    ),
+    Opt::boolean(None, "long", false, "show status in long format"),
+    Opt::boolean(
+        None,
+        "no-status",
+        false,
+        "do not include status information in the commit message template",
+    ),
+    Opt::boolean(
+        None,
+        "status",
+        false,
+        "include status information in the commit message template",
+    ),
+    Opt::boolean(
+        None,
+        "no-post-rewrite",
+        false,
+        "bypass the post-rewrite hook",
+    ),
+    Opt::boolean(None, "no-gpg-sign", false, "do not GPG-sign the commit"),
+    Opt::string(
+        None,
+        "untracked-files",
+        "mode",
+        false,
+        "show untracked files",
+    ),
+    Opt::boolean(
+        None,
+        "interactive",
+        false,
+        "interactively choose hunks of patches",
+    ),
+    Opt::boolean(
+        Some('p'),
+        "patch",
+        false,
+        "interactively choose hunks of patches",
+    ),
+];
 
 #[derive(Default)]
 struct Options {
@@ -47,8 +194,8 @@ struct Options {
     paths: Vec<OsString>,
 }
 
-pub fn run(args: &[OsString]) -> Result<()> {
-    let opt = parse_args(args)?;
+pub fn run(parsed: ParsedArgs) -> Result<()> {
+    let opt = options_from_parsed(parsed)?;
     let repo = Repository::discover()?;
     let root = require_worktree(&repo)?.to_path_buf();
     let config = Config::read_all(Some(&repo))?;
@@ -471,164 +618,95 @@ fn default_commit_template(repo: &Repository, index: &Index, config: &Config) ->
     Ok(text.into_bytes())
 }
 
-// ponytail: expands bundled short flags for this hand-written parser only;
-// replaced when commands move to the shared declarative option parser.
-fn expand_short_bundles(args: &[OsString]) -> Vec<OsString> {
-    const TAKES_VALUE: &str = "mFCct";
-    let mut out = Vec::new();
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        let text = arg.to_string_lossy();
-        if text == "--" {
-            out.push(arg.clone());
-            out.extend(rest.cloned());
-            break;
-        }
-        if text.len() <= 2 || text.starts_with("--") || !text.starts_with('-') {
-            out.push(arg.clone());
-            continue;
-        }
-        for (pos, flag) in text[1..].char_indices() {
-            out.push(OsString::from(format!("-{flag}")));
-            if TAKES_VALUE.contains(flag) {
-                let value = &text[1 + pos + flag.len_utf8()..];
-                if !value.is_empty() {
-                    out.push(OsString::from(value));
-                }
-                break;
-            }
-        }
+fn options_from_parsed(parsed: ParsedArgs) -> Result<Options> {
+    let mut options = Options::default();
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{USAGE}\n")));
     }
-    out
-}
+    options.messages = parsed
+        .values("message")
+        .into_iter()
+        .map(|message| os_bytes(message).to_vec())
+        .collect();
+    options.file = parsed.value("file").map(OsStr::to_os_string);
+    options.reuse = parsed
+        .value("reedit-message")
+        .or_else(|| parsed.value("reuse-message"))
+        .map(|value| value.to_string_lossy().into_owned());
+    options.reedit = parsed.is_set("reedit-message");
+    options.amend = parsed.is_set("amend");
+    options.allow_empty = parsed.is_set("allow-empty");
+    options.allow_empty_message = parsed.is_set("allow-empty-message");
+    options.all = parsed.is_set("all");
+    options.only = parsed.is_set("only");
+    options.include = parsed.is_set("include");
+    options.reset_author = parsed.is_set("reset-author");
+    options.signoff = parsed.is_set("signoff");
+    options.cleanup = parsed
+        .value("cleanup")
+        .map(|value| value.to_string_lossy().into_owned());
+    options.template = parsed.value("template").map(OsStr::to_os_string);
+    options.edit = parsed.boolean("edit");
+    options.fixup = parsed
+        .value("fixup")
+        .map(|value| value.to_string_lossy().into_owned());
+    options.squash = parsed
+        .value("squash")
+        .map(|value| value.to_string_lossy().into_owned());
+    options.quiet = parsed.is_set("quiet");
+    options.verbose = parsed.is_set("verbose");
+    options.dry_run = ["dry-run", "short", "porcelain", "long"]
+        .into_iter()
+        .any(|name| parsed.is_set(name));
+    options.no_verify = parsed.is_set("no-verify");
+    options.author = parsed
+        .value("author")
+        .map(|value| value.to_string_lossy().into_owned());
+    options.date = parsed
+        .value("date")
+        .map(|value| value.to_string_lossy().into_owned());
+    options.paths = parsed.arguments;
 
-fn parse_args(args: &[OsString]) -> Result<Options> {
-    let args = &expand_short_bundles(args)[..];
-    let mut o = Options::default();
-    let mut i = 0;
-    let mut end = false;
-    while i < args.len() {
-        let a = args[i].to_string_lossy();
-        if end || a == "-" || !a.starts_with('-') {
-            o.paths.push(args[i].clone());
-            i += 1;
-            continue;
-        }
-        if a == "--" {
-            end = true;
-            i += 1;
-            continue;
-        }
-        let mut take = |name: &str| -> Result<OsString> {
-            i += 1;
-            args.get(i)
-                .cloned()
-                .ok_or_else(|| usage(format!("option `{name}' requires a value")))
-        };
-        match a.as_ref() {
-            "-m" | "--message" => o
-                .messages
-                .push(take("message")?.to_string_lossy().as_bytes().to_vec()),
-            "-F" | "--file" => o.file = Some(take("file")?),
-            "-C" | "--reuse-message" => {
-                o.reuse = Some(take("reuse-message")?.to_string_lossy().into_owned())
-            }
-            "-c" | "--reedit-message" => {
-                o.reuse = Some(take("reedit-message")?.to_string_lossy().into_owned());
-                o.reedit = true;
-            }
-            "--amend" => o.amend = true,
-            "--allow-empty" => o.allow_empty = true,
-            "--allow-empty-message" => o.allow_empty_message = true,
-            "-a" | "--all" => o.all = true,
-            "-o" | "--only" => o.only = true,
-            "-i" | "--include" => o.include = true,
-            "--reset-author" => o.reset_author = true,
-            "-s" | "--signoff" => o.signoff = true,
-            "-e" | "--edit" => o.edit = Some(true),
-            "--no-edit" => o.edit = Some(false),
-            "-q" | "--quiet" => o.quiet = true,
-            "-v" | "--verbose" => o.verbose = true,
-            "--dry-run" => o.dry_run = true,
-            "-n" | "--no-verify" => o.no_verify = true,
-            "--author" => o.author = Some(take("author")?.to_string_lossy().into_owned()),
-            "--date" => o.date = Some(take("date")?.to_string_lossy().into_owned()),
-            "--cleanup" => o.cleanup = Some(take("cleanup")?.to_string_lossy().into_owned()),
-            "-t" | "--template" => o.template = Some(take("template")?),
-            "--fixup" => o.fixup = Some(take("fixup")?.to_string_lossy().into_owned()),
-            "--squash" => o.squash = Some(take("squash")?.to_string_lossy().into_owned()),
-            "--short" | "--porcelain" | "--long" => o.dry_run = true,
-            "--no-status"
-            | "--status"
-            | "--no-post-rewrite"
-            | "--no-gpg-sign"
-            | "--verify"
-            | "--untracked-files=no"
-            | "--untracked-files=all"
-            | "--untracked-files=normal"
-            | "--interactive"
-            | "--patch"
-            | "-p" => {}
-            "--untracked-files" => {
-                let _ = take("untracked-files")?;
-            }
-            "-h" | "--help" => return Err(Error::UsageHelp(format!("{USAGE}\n"))),
-            _ if a.starts_with("--message=") => o.messages.push(a[10..].as_bytes().to_vec()),
-            _ if a.starts_with("--file=") => o.file = Some(OsString::from(&a[7..])),
-            _ if a.starts_with("--reuse-message=") => o.reuse = Some(a[16..].to_owned()),
-            _ if a.starts_with("--reedit-message=") => {
-                o.reuse = Some(a[17..].to_owned());
-                o.reedit = true;
-            }
-            _ if a.starts_with("--author=") => o.author = Some(a[9..].to_owned()),
-            _ if a.starts_with("--date=") => o.date = Some(a[7..].to_owned()),
-            _ if a.starts_with("--cleanup=") => o.cleanup = Some(a[10..].to_owned()),
-            _ if a.starts_with("--template=") => o.template = Some(OsString::from(&a[11..])),
-            _ if a.starts_with("--fixup=") => o.fixup = Some(a[8..].to_owned()),
-            _ if a.starts_with("--squash=") => o.squash = Some(a[9..].to_owned()),
-            _ if a.starts_with("-m") && a.len() > 2 => o.messages.push(a[2..].as_bytes().to_vec()),
-            _ => return Err(usage(format!("unknown option `{a}'"))),
-        }
-        i += 1;
-    }
-    if !o.messages.is_empty() && (o.file.is_some() || o.reuse.is_some()) {
+    if !options.messages.is_empty() && (options.file.is_some() || options.reuse.is_some()) {
         return Err(usage("options -m, -F, -c and -C are mutually exclusive"));
     }
-    if o.file.is_some() && o.reuse.is_some() {
+    if options.file.is_some() && options.reuse.is_some() {
         return Err(usage("options -F and -C are mutually exclusive"));
     }
-    if o.include && o.only {
+    if options.include && options.only {
         return Err(Error::fatal(
             "options '-i/--include' and '-o/--only' cannot be used together",
         ));
     }
-    if o.all && !o.paths.is_empty() {
+    if options.all && !options.paths.is_empty() {
         return Err(Error::fatal("paths and -a are incompatible"));
     }
-    if o.fixup.is_some() && o.squash.is_some() {
+    if options.fixup.is_some() && options.squash.is_some() {
         return Err(usage("--fixup and --squash are mutually exclusive"));
     }
-    if o.fixup.is_some() && (o.file.is_some() || o.reuse.is_some()) {
+    if options.fixup.is_some() && (options.file.is_some() || options.reuse.is_some()) {
         return Err(usage("--fixup is incompatible with -C, -c and -F"));
     }
-    if let Some(value) = o.fixup.as_deref() {
-        if value.starts_with("reword:") && !o.messages.is_empty() {
+    if let Some(value) = options.fixup.as_deref() {
+        if value.starts_with("reword:") && !options.messages.is_empty() {
             return Err(Error::fatal(
                 "options '-m' and '--fixup:reword' cannot be used together",
             ));
         }
-        if value.starts_with("amend:") && !o.messages.is_empty() {
+        if value.starts_with("amend:") && !options.messages.is_empty() {
             return Err(Error::fatal(
                 "options '-m' and '--fixup:amend' cannot be used together",
             ));
         }
-        if value.starts_with("reword:") && (o.all || o.include || o.only || !o.paths.is_empty()) {
+        if value.starts_with("reword:")
+            && (options.all || options.include || options.only || !options.paths.is_empty())
+        {
             return Err(Error::fatal(
                 "reword option of '--fixup' and '--patch/--interactive/--all/--include/--only' cannot be used together",
             ));
         }
     }
-    Ok(o)
+    Ok(options)
 }
 fn usage(s: impl Into<String>) -> Error {
     Error::Usage(format!("error: {}\n{USAGE}", s.into()))

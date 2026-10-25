@@ -1,37 +1,89 @@
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use ori_core::repo::Repository;
 use ori_core::{Error, Result};
 
-pub fn run(args: &[OsString]) -> Result<()> {
-    let mut values = args
-        .iter()
-        .map(|a| a.to_str().ok_or_else(|| usage("invalid reflog argument")))
-        .collect::<Result<Vec<_>>>()?;
-    if values.is_empty()
-        || !matches!(
-            values[0],
-            "show" | "exists" | "delete" | "expire" | "list" | "write" | "drop"
-        )
-    {
-        values.insert(0, "show");
+use super::options::{DeclarativeOption as Opt, OptionKind, ParsedArgs, ParsedToken};
+
+pub(super) const USAGE: &str = "usage: git reflog [show|exists|delete|expire|list|drop]";
+pub(super) const OPTIONS: &[Opt] = &[
+    Opt::boolean(Some('h'), "help", false, "show the help").hidden(),
+    Opt::string(None, "format", "format", false, "format the output"),
+    Opt::string(None, "pretty", "format", false, "pretty-print the contents"),
+    Opt::boolean(
+        Some('n'),
+        "dry-run",
+        false,
+        "do not actually prune anything",
+    ),
+    Opt::boolean(None, "verbose", false, "be verbose"),
+    Opt::boolean(
+        None,
+        "rewrite",
+        false,
+        "rewrite the old and new object names",
+    ),
+    Opt::boolean(
+        None,
+        "updateref",
+        false,
+        "update the ref with the last entry",
+    ),
+    Opt::boolean(None, "all", false, "process all available refs"),
+    Opt::new(
+        None,
+        Some("expire"),
+        OptionKind::OptionalString,
+        false,
+        Some("time"),
+        "prune entries older than the given time",
+    ),
+];
+
+pub fn run(parsed: ParsedArgs) -> Result<()> {
+    if parsed.is_set("help") {
+        return Err(Error::UsageHelp(format!("{USAGE}\n")));
     }
-    let command = values[0];
+    let values = parsed
+        .arguments
+        .iter()
+        .map(|arg| {
+            arg.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| usage("invalid reflog argument"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let command_given = matches!(
+        parsed.ordered.first(),
+        Some(ParsedToken::Argument(value))
+            if matches!(value.to_str(), Some("show" | "exists" | "delete" | "expire" | "list" | "write" | "drop"))
+    );
+    let command = if command_given {
+        values[0].as_str()
+    } else {
+        "show"
+    };
+    let operands = if command_given {
+        &values[1..]
+    } else {
+        &values[..]
+    };
     let repo = Repository::discover()?;
     match command {
         "exists" => {
-            if values.len() != 2 {
+            reject_unexpected_options(&parsed, &[])?;
+            if operands.len() != 1 {
                 return Err(usage("reflog exists requires a ref"));
             }
-            if log_path(&repo, values[1]).is_file() {
+            if log_path(&repo, &operands[0]).is_file() {
                 Ok(())
             } else {
                 Err(Error::Exit(1, String::new()))
             }
         }
         "list" => {
+            reject_unexpected_options(&parsed, &[])?;
             let root = repo.git_dir.join("logs");
             let mut paths = Vec::new();
             collect_files(&root, &root, &mut paths);
@@ -41,39 +93,32 @@ pub fn run(args: &[OsString]) -> Result<()> {
             }
             Ok(())
         }
-        "show" => show(&repo, &values[1..]),
-        "delete" => delete(&repo, &values[1..]),
-        "expire" => expire(&repo, &values[1..]),
-        "drop" => drop_logs(&repo, &values[1..]),
+        "show" => {
+            reject_unexpected_options(&parsed, &["format", "pretty"])?;
+            show(&repo, operands, &parsed)
+        }
+        "delete" => {
+            reject_unexpected_options(&parsed, &["dry-run", "verbose", "rewrite", "updateref"])?;
+            delete(&repo, operands, &parsed)
+        }
+        "expire" => {
+            reject_unexpected_options(&parsed, &["dry-run", "all", "expire"])?;
+            expire(&repo, operands, &parsed)
+        }
+        "drop" => {
+            reject_unexpected_options(&parsed, &["all"])?;
+            drop_logs(&repo, operands, &parsed)
+        }
         "write" => Err(Error::fatal("reflog write is not supported yet")),
         _ => unreachable!(),
     }
 }
 
-fn show(repo: &Repository, args: &[&str]) -> Result<()> {
-    let mut format = "%h %gs".to_owned();
-    let mut name = "HEAD";
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i];
-        if let Some(value) = arg
-            .strip_prefix("--format=")
-            .or_else(|| arg.strip_prefix("--pretty="))
-        {
-            format = value.to_owned();
-        } else if matches!(arg, "--format" | "--pretty") {
-            i += 1;
-            format = args
-                .get(i)
-                .ok_or_else(|| usage("missing format"))?
-                .to_string();
-        } else if arg.starts_with('-') {
-            return Err(usage(format!("unsupported reflog option `{arg}'")));
-        } else {
-            name = arg;
-        }
-        i += 1;
-    }
+fn show(repo: &Repository, args: &[String], parsed: &ParsedArgs) -> Result<()> {
+    let format = last_option_value(parsed, &["format", "pretty"])
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "%h %gs".to_owned());
+    let name = args.last().map(String::as_str).unwrap_or("HEAD");
     let path = log_path(repo, name);
     let data =
         fs::read(&path).map_err(|_| Error::Exit(128, format!("fatal: no reflog for '{name}'")))?;
@@ -111,6 +156,29 @@ fn parse_entries(data: &[u8]) -> Vec<Entry> {
         })
         .collect()
 }
+fn reject_unexpected_options(parsed: &ParsedArgs, allowed: &[&str]) -> Result<()> {
+    if let Some(option) = parsed
+        .options
+        .iter()
+        .find(|option| !allowed.contains(&option.name.as_str()))
+    {
+        return Err(usage(format!(
+            "option `--{}' is not valid for this reflog command",
+            option.name
+        )));
+    }
+    Ok(())
+}
+
+fn last_option_value<'a>(parsed: &'a ParsedArgs, names: &[&str]) -> Option<&'a std::ffi::OsStr> {
+    parsed
+        .options
+        .iter()
+        .filter(|option| names.contains(&option.name.as_str()))
+        .filter_map(|option| option.value.as_deref())
+        .next_back()
+}
+
 fn format_reflog(format: &str, name: &str, index: usize, entry: &Entry) -> String {
     let abbreviated = entry.new.chars().take(7).collect::<String>();
     let mut out = String::new();
@@ -149,23 +217,15 @@ fn format_reflog(format: &str, name: &str, index: usize, entry: &Entry) -> Strin
     out
 }
 
-fn delete(repo: &Repository, args: &[&str]) -> Result<()> {
-    let mut dry_run = false;
-    let mut verbose = false;
-    let mut rewrite = false;
-    let mut update_ref = false;
-    let mut spec = None;
-    for arg in args {
-        match *arg {
-            "-n" | "--dry-run" => dry_run = true,
-            "--verbose" => verbose = true,
-            "--rewrite" => rewrite = true,
-            "--updateref" => update_ref = true,
-            _ if arg.starts_with('-') => return Err(usage(format!("unknown option `{arg}'"))),
-            _ => spec = Some(*arg),
-        }
+fn delete(repo: &Repository, args: &[String], parsed: &ParsedArgs) -> Result<()> {
+    let dry_run = parsed.is_set("dry-run");
+    let verbose = parsed.is_set("verbose");
+    let rewrite = parsed.is_set("rewrite");
+    let update_ref = parsed.is_set("updateref");
+    if args.len() != 1 {
+        return Err(usage("reflog delete requires a log entry"));
     }
-    let spec = spec.ok_or_else(|| usage("reflog delete requires a log entry"))?;
+    let spec = args[0].as_str();
     let (name, index) = parse_specifier(spec)?;
     let path = log_path(repo, name);
     let data = fs::read(&path).map_err(|_| Error::Exit(1, String::new()))?;
@@ -200,20 +260,13 @@ fn delete(repo: &Repository, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn expire(repo: &Repository, args: &[&str]) -> Result<()> {
-    let all = args.contains(&"--all");
-    let mut dry_run = false;
-    let mut refs = Vec::new();
-    let mut expire_all = false;
-    for arg in args {
-        if *arg == "--dry-run" || *arg == "-n" {
-            dry_run = true;
-        } else if arg.starts_with("--expire=all") {
-            expire_all = true;
-        } else if !arg.starts_with('-') {
-            refs.push(*arg);
-        }
-    }
+fn expire(repo: &Repository, args: &[String], parsed: &ParsedArgs) -> Result<()> {
+    let all = parsed.is_set("all");
+    let dry_run = parsed.is_set("dry-run");
+    let expire_all = parsed
+        .value("expire")
+        .is_some_and(|value| value.to_string_lossy().starts_with("all"));
+    let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
     if !all && refs.is_empty() {
         return Err(usage("reflog expire requires --all or a ref"));
     }
@@ -237,8 +290,8 @@ fn expire(repo: &Repository, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn drop_logs(repo: &Repository, refs: &[&str]) -> Result<()> {
-    if refs.contains(&"--all") {
+fn drop_logs(repo: &Repository, refs: &[String], parsed: &ParsedArgs) -> Result<()> {
+    if parsed.is_set("all") {
         let root = repo.git_dir.join("logs");
         let mut paths = Vec::new();
         collect_files(&root, &root, &mut paths);
