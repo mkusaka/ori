@@ -43,3 +43,13 @@ t7518-ident-corner-cases.sh	2	vacuous: the lost test also passes with the null c
 t7603-merge-reduce-heads.sh	6,9,11	vacuous: the lost test also passes with the null candidate, so its earlier pass never exercised ori; lost once waves 2-3 implemented the commands it touches
 t7611-merge-abort.sh	5	vacuous: the lost test also passes with the null candidate, so its earlier pass never exercised ori; lost once waves 2-3 implemented the commands it touches
 t9210-scalar.sh	21	vacuous: the lost test also passes with the null candidate, so its earlier pass never exercised ori; lost once waves 2-3 implemented the commands it touches
+t1302-repo-version.sh	15,17	vacuous: also passes with the null candidate; lost after R1/W4c/W4d/FIX4/FIX7 exercised the commands
+t2012-checkout-last.sh	2	vacuous: also passes with the null candidate; lost after R1/W4c/W4d/FIX4/FIX7 exercised the commands
+t2400-worktree-add.sh	66,69	vacuous: also passes with the null candidate; lost after R1/W4c/W4d/FIX4/FIX7 exercised the commands
+t3105-ls-tree-output.sh	54,56,58,60	vacuous: also passes with the null candidate; lost after R1/W4c/W4d/FIX4/FIX7 exercised the commands
+t3800-mktag.sh	5,11,17,23,29,35,41,47,59,65,112,118,124,130,136	vacuous: also passes with the null candidate; lost after R1/W4c/W4d/FIX4/FIX7 exercised the commands
+t5302-pack-index.sh	14	vacuous: also passes with the null candidate; lost after R1/W4c/W4d/FIX4/FIX7 exercised the commands
+t6011-rev-list-with-bad-commit.sh	5	vacuous: also passes with the null candidate; lost after R1/W4c/W4d/FIX4/FIX7 exercised the commands
+t7450-bad-git-dotfiles.sh	9	vacuous: also passes with the null candidate; lost after R1/W4c/W4d/FIX4/FIX7 exercised the commands
+t7700-repack.sh	38	vacuous: also passes with the null candidate; lost after R1/W4c/W4d/FIX4/FIX7 exercised the commands
+t7900-maintenance.sh	75	vacuous: also passes with the null candidate; lost after R1/W4c/W4d/FIX4/FIX7 exercised the commands

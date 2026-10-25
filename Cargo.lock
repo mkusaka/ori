@@ -110,6 +110,7 @@ name = "ori-core"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "libc",
  "sha1",
  "sha2",
 ]

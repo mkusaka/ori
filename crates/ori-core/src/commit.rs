@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
+use crate::fsync::{self, Component as FsyncComponent, Policy as FsyncPolicy};
 use crate::ident::Identity;
 use crate::object::typed::Commit;
 use crate::repo::Repository;
@@ -45,23 +46,32 @@ impl Repository {
                 "a branch named '{name}' already exists"
             )));
         }
-        write_ref_lock(&path, format!("{oid}\n").as_bytes())
+        let policy = FsyncPolicy::load_validated(Some(self))?;
+        write_ref_lock(&path, format!("{oid}\n").as_bytes(), &policy)
     }
 
     pub fn set_symbolic_head(&self, target: &str) -> Result<()> {
+        let policy = FsyncPolicy::load_validated(Some(self))?;
         write_ref_lock(
             &self.git_dir.join("HEAD"),
             format!("ref: {target}\n").as_bytes(),
+            &policy,
         )
     }
 
     pub fn set_detached_head(&self, oid: ObjectId) -> Result<()> {
-        write_ref_lock(&self.git_dir.join("HEAD"), format!("{oid}\n").as_bytes())
+        let policy = FsyncPolicy::load_validated(Some(self))?;
+        write_ref_lock(
+            &self.git_dir.join("HEAD"),
+            format!("{oid}\n").as_bytes(),
+            &policy,
+        )
     }
 
     /// Update the ref named by HEAD. The write side is intentionally kept in
     /// this one method so refs backend changes remain localized.
     pub fn update_head(&self, new: ObjectId, committer: &Identity, message: &str) -> Result<()> {
+        let policy = FsyncPolicy::load_validated(Some(self))?;
         let head_path = self.git_dir.join("HEAD");
         let head = fs::read_to_string(&head_path).map_err(|e| e.to_string())?;
         let symbolic = head.trim().strip_prefix("ref: ");
@@ -76,7 +86,7 @@ impl Repository {
                 ObjectId::from_hex(self.hash, head.trim()).ok(),
             )
         };
-        write_ref_lock(&ref_path, format!("{new}\n").as_bytes())?;
+        write_ref_lock(&ref_path, format!("{new}\n").as_bytes(), &policy)?;
 
         let old = old.unwrap_or_else(|| ObjectId::null(self.hash));
         let line = reflog_line(old, new, committer, message);
@@ -85,7 +95,7 @@ impl Repository {
             logs.push(self.common_dir.join("logs").join(&ref_name));
         }
         for log in logs {
-            append_reflog(&log, &line)?;
+            append_reflog(&log, &line, &policy)?;
         }
         Ok(())
     }
@@ -109,7 +119,7 @@ fn reflog_line(old: ObjectId, new: ObjectId, identity: &Identity, message: &str)
     line
 }
 
-fn append_reflog(path: &Path, line: &[u8]) -> Result<()> {
+fn append_reflog(path: &Path, line: &[u8], policy: &FsyncPolicy) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -124,7 +134,7 @@ fn append_reflog(path: &Path, line: &[u8]) -> Result<()> {
             file.write_all(&fs::read(path)?)?;
         }
         file.write_all(line)?;
-        file.sync_all()?;
+        fsync::sync(&file, FsyncComponent::Reference, policy)?;
         fs::rename(&lock, path)?;
         Ok(())
     })();
@@ -134,7 +144,7 @@ fn append_reflog(path: &Path, line: &[u8]) -> Result<()> {
     result
 }
 
-fn write_ref_lock(path: &Path, contents: &[u8]) -> Result<()> {
+fn write_ref_lock(path: &Path, contents: &[u8], policy: &FsyncPolicy) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -146,7 +156,7 @@ fn write_ref_lock(path: &Path, contents: &[u8]) -> Result<()> {
         .map_err(|e| Error::fatal(format!("Unable to create '{}': {e}", lock.display())))?;
     let result = (|| -> Result<()> {
         file.write_all(contents)?;
-        file.sync_all()?;
+        fsync::sync(&file, FsyncComponent::Reference, policy)?;
         fs::rename(&lock, path)?;
         Ok(())
     })();

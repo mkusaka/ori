@@ -12,13 +12,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use crate::config::{Config, is_true};
+use crate::fsync::{Component as FsyncComponent, Policy as FsyncPolicy};
 use crate::hash::HashKind;
 use crate::object::typed::{Commit, Tag, Tree};
 use crate::object::{GitObject, ObjectKind};
 use crate::packfile::{
     BaseObject, PackIndex, PackInputObject, PackParser, PackWriteOptions, PackWriter,
 };
-use crate::refs::{ExpectedValue, RefChange, RefValue, write_ref_lockfile};
+use crate::refs::{ExpectedValue, RefChange, RefValue, write_ref_lockfile_with_policy};
 use crate::repo::Repository;
 use crate::{ObjectId, Result};
 
@@ -1634,6 +1635,7 @@ pub fn serve_receive_pack(
     let mut inserted_object_paths = Vec::new();
     let mut unpack_error = None;
     if has_update {
+        let fsync_policy = FsyncPolicy::load_validated(Some(repo))?;
         if max_input_size.is_some_and(|limit| limit > 0 && raw_pack.len() > limit) {
             unpack_error = Some(format!(
                 "pack exceeds maximum allowed size ({} bytes)",
@@ -1655,13 +1657,14 @@ pub fn serve_receive_pack(
                         let hex = object.oid.to_string();
                         let path = repo.objects_dir().join(&hex[..2]).join(&hex[2..]);
                         let local_file_existed = path.exists();
-                        crate::object::write_loose(
+                        crate::object::write_loose_with_policy(
                             &repo.objects_dir(),
                             &GitObject {
                                 kind: object.kind,
                                 data: object.data,
                             },
                             repo.hash,
+                            &fsync_policy,
                         )?;
                         if !local_file_existed {
                             inserted_object_paths.push(path);
@@ -2150,6 +2153,7 @@ impl Bundle {
     pub fn unbundle(&self, repo: &Repository) -> Result<Vec<(String, ObjectId)>> {
         self.verify(repo)?;
         if !self.pack.is_empty() {
+            let fsync_policy = FsyncPolicy::load_validated(Some(repo))?;
             let parsed =
                 PackParser::new(repo.hash).parse(Cursor::new(&self.pack), |oid| {
                     match repo.read_object(oid) {
@@ -2161,13 +2165,14 @@ impl Bundle {
                     }
                 })?;
             for object in parsed.objects {
-                crate::object::write_loose(
+                crate::object::write_loose_with_policy(
                     &repo.objects_dir(),
                     &GitObject {
                         kind: object.kind,
                         data: object.data,
                     },
                     repo.hash,
+                    &fsync_policy,
                 )?;
             }
         }
@@ -2457,6 +2462,7 @@ pub fn fetch_from_child_with_options_and_keep(
     options: &FetchPackOptions,
     keep_pack: bool,
 ) -> Result<FetchPackResult> {
+    let fsync_policy = FsyncPolicy::load_validated(Some(repo))?;
     let mut stdout = child
         .stdout
         .take()
@@ -2611,17 +2617,28 @@ pub fn fetch_from_child_with_options_and_keep(
             let pack_name = parsed.checksum.to_string();
             let pack_dir = repo.objects_dir().join("pack");
             fs::create_dir_all(&pack_dir)?;
-            write_ref_lockfile(&pack_dir.join(format!("pack-{pack_name}.pack")), &data)?;
-            write_ref_lockfile(&pack_dir.join(format!("pack-{pack_name}.idx")), &index)?;
+            write_ref_lockfile_with_policy(
+                &pack_dir.join(format!("pack-{pack_name}.pack")),
+                &data,
+                FsyncComponent::Pack,
+                &fsync_policy,
+            )?;
+            write_ref_lockfile_with_policy(
+                &pack_dir.join(format!("pack-{pack_name}.idx")),
+                &index,
+                FsyncComponent::PackMetadata,
+                &fsync_policy,
+            )?;
         } else {
             for object in parsed.objects {
-                crate::object::write_loose(
+                crate::object::write_loose_with_policy(
                     &repo.objects_dir(),
                     &GitObject {
                         kind: object.kind,
                         data: object.data,
                     },
                     repo.hash,
+                    &fsync_policy,
                 )?;
             }
         }
@@ -2631,7 +2648,12 @@ pub fn fetch_from_child_with_options_and_keep(
             .iter()
             .map(|oid| format!("{oid}\n"))
             .collect::<String>();
-        write_ref_lockfile(&repo.git_dir.join("shallow"), contents.as_bytes())?;
+        write_ref_lockfile_with_policy(
+            &repo.git_dir.join("shallow"),
+            contents.as_bytes(),
+            FsyncComponent::Other,
+            &fsync_policy,
+        )?;
     }
     let shallow = shallow.into_iter().collect();
     drop(stdout);
@@ -2649,6 +2671,7 @@ pub fn fetch_from_v2_child(
     child: &mut Child,
     options: &FetchPackOptions,
 ) -> Result<FetchPackResult> {
+    let fsync_policy = FsyncPolicy::load_validated(Some(repo))?;
     let mut stdout = child
         .stdout
         .take()
@@ -2831,13 +2854,14 @@ pub fn fetch_from_v2_child(
                 Err(_) => Ok(None),
             })?;
             for object in parsed.objects {
-                crate::object::write_loose(
+                crate::object::write_loose_with_policy(
                     &repo.objects_dir(),
                     &GitObject {
                         kind: object.kind,
                         data: object.data,
                     },
                     repo.hash,
+                    &fsync_policy,
                 )?;
             }
         }
@@ -2855,7 +2879,12 @@ pub fn fetch_from_v2_child(
             .iter()
             .map(|oid| format!("{oid}\n"))
             .collect::<String>();
-        write_ref_lockfile(&shallow_path, contents.as_bytes())?;
+        write_ref_lockfile_with_policy(
+            &shallow_path,
+            contents.as_bytes(),
+            FsyncComponent::Other,
+            &fsync_policy,
+        )?;
     }
     let status = child.wait()?;
     if !status.success() {

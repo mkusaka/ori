@@ -642,6 +642,9 @@ pub fn ls_files(parsed: super::options::ParsedArgs) -> Result<()> {
                 continue;
             }
             let is_ignored = ignore_match(&provider, &path, false, &io).is_some();
+            if ignored && path.rsplit(|byte| *byte == b'/').next() == Some(b".gitignore") {
+                continue;
+            }
             if (others && !ignored && !is_ignored) || (ignored && is_ignored) {
                 output.push((path, None, '?'));
             }
@@ -1448,14 +1451,17 @@ pub fn clean(parsed: super::options::ParsedArgs) -> Result<()> {
         }
         if !quiet {
             println!(
-                "{} {}",
+                "{} {}{}",
                 if dry { "Would remove" } else { "Removing" },
-                display_path(&path)
+                display_path(&path),
+                if is_dir { "/" } else { "" }
             );
         }
         if !dry {
             let result = if is_dir {
-                fs::remove_dir_all(&absolute)
+                // An unreadable directory cannot be listed, but rmdir still
+                // removes it when it is empty.
+                fs::remove_dir_all(&absolute).or_else(|_| fs::remove_dir(&absolute))
             } else {
                 fs::remove_file(&absolute)
             };
@@ -1668,7 +1674,22 @@ fn scan_files(root: &Path) -> Result<Vec<Vec<u8>>> {
 }
 pub(super) fn scan_paths(root: &Path) -> Result<Vec<(Vec<u8>, bool)>> {
     fn recurse(root: &Path, dir: &Path, out: &mut Vec<(Vec<u8>, bool)>) -> Result<()> {
-        for item in fs::read_dir(dir)? {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            // Git warns about an unreadable subdirectory and keeps going.
+            Err(err) if dir != root => {
+                let rel = path_bytes(dir.strip_prefix(root).unwrap_or(dir));
+                let reason = err.to_string();
+                let reason = reason.split(" (os error").next().unwrap_or(&reason);
+                eprintln!(
+                    "warning: could not open directory '{}/': {reason}",
+                    String::from_utf8_lossy(&rel)
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        for item in entries {
             let item = item?;
             let name = item.file_name();
             if dir == root && name == ".git" {
