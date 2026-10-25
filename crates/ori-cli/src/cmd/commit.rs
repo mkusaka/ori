@@ -793,12 +793,25 @@ fn stage_paths(
             index.remove(&path, 0);
             continue;
         }
+        let mut entry = index.find(&path, 0).cloned().unwrap();
+        if let Ok(submodule) = Repository::open_worktree(&absolute) {
+            entry.mode = 0o160000;
+            entry.oid = submodule.resolve_ref("HEAD")?;
+            index.remove(&path, 0);
+            index.insert(entry)?;
+            continue;
+        }
+        if entry.mode & 0o170000 == 0o160000 {
+            return Err(Error::fatal(format!(
+                "submodule '{}' is not initialized",
+                String::from_utf8_lossy(&path)
+            )));
+        }
         let (data, mode, meta) = read_worktree_file(&absolute, filemode, symlinks)?;
         let oid = repo.write_object(&GitObject {
             kind: ObjectKind::Blob,
             data,
         })?;
-        let mut entry = index.find(&path, 0).cloned().unwrap();
         entry.oid = oid;
         entry.mode = mode;
         apply_stat(&mut entry, &meta);
@@ -822,12 +835,18 @@ fn stage_tracked(repo: &Repository, root: &Path, index: &mut Index) -> Result<()
             continue;
         }
         let mut entry = index.find(&path, 0).unwrap().clone();
-        if entry.mode & 0o170000 == 0o160000 {
-            let submodule = Repository::open_worktree(&absolute)?;
+        if let Ok(submodule) = Repository::open_worktree(&absolute) {
+            entry.mode = 0o160000;
             entry.oid = submodule.resolve_ref("HEAD")?;
             index.remove(&path, 0);
             index.insert(entry)?;
             continue;
+        }
+        if entry.mode & 0o170000 == 0o160000 {
+            return Err(Error::fatal(format!(
+                "submodule '{}' is not initialized",
+                String::from_utf8_lossy(&path)
+            )));
         }
         let (data, mode, meta) = read_worktree_file(&absolute, true, true)?;
         let oid = repo.write_object(&GitObject {
@@ -1027,6 +1046,9 @@ fn print_summary(
         if let Some(previous) = before.get(&e.path) {
             if previous.oid != e.oid {
                 files += 1;
+                if previous.mode & 0o170000 == 0o160000 || e.mode & 0o170000 == 0o160000 {
+                    continue;
+                }
                 if let ori_core::diff::DiffResult::Text {
                     insertions,
                     deletions,
@@ -1043,14 +1065,18 @@ fn print_summary(
         } else {
             files += 1;
             creates.push(e);
-            adds += line_count(&repo.read_object(&e.oid)?.data);
+            if e.mode & 0o170000 != 0o160000 {
+                adds += line_count(&repo.read_object(&e.oid)?.data);
+            }
         }
     }
     for (path, e) in &before {
         if index.find(path, 0).is_none() {
             files += 1;
             removes.push(e);
-            dels += line_count(&repo.read_object(&e.oid)?.data);
+            if e.mode & 0o170000 != 0o160000 {
+                dels += line_count(&repo.read_object(&e.oid)?.data);
+            }
         }
     }
     if files > 0 {

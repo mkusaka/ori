@@ -1516,12 +1516,17 @@ pub fn rm(parsed: super::options::ParsedArgs) -> Result<()> {
             )));
         }
         if !dry {
+            let is_gitlink = index
+                .find(&path, 0)
+                .is_some_and(|entry| entry.mode & 0o170000 == 0o160000);
             index.entries.retain(|e| e.path != path);
             if !cached {
                 let p = worktree_path(&root, &path);
                 if p.is_file() || fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())
                 {
                     fs::remove_file(p)?;
+                } else if p.is_dir() && is_gitlink {
+                    fs::remove_dir_all(p)?;
                 } else if p.is_dir() && !recursive {
                     return Err(Error::fatal(format!(
                         "not removing '{}' recursively without -r",
