@@ -72,6 +72,12 @@ const HELP: &[(&str, i32, bool, &str)] = &[
     ("rm", 0, false, include_str!("help/rm.txt")),
     ("show", 0, false, include_str!("help/show.txt")),
     ("show-ref", 0, false, include_str!("help/show-ref.txt")),
+    (
+        "sparse-checkout",
+        0,
+        false,
+        include_str!("help/sparse-checkout.txt"),
+    ),
     ("status", 0, false, include_str!("help/status.txt")),
     ("switch", 0, false, include_str!("help/switch.txt")),
     (
@@ -88,6 +94,7 @@ const HELP: &[(&str, i32, bool, &str)] = &[
         include_str!("help/update-index.txt"),
     ),
     ("update-ref", 0, false, include_str!("help/update-ref.txt")),
+    ("worktree", 0, false, include_str!("help/worktree.txt")),
     ("write-tree", 0, false, include_str!("help/write-tree.txt")),
 ];
 
