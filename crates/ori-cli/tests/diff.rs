@@ -137,3 +137,139 @@ fn log_patch_and_stat_output() {
     twin.both("repo", &["log", "-1", "-p"]);
     twin.both("repo", &["show", "--stat", "--format=oneline", "HEAD"]);
 }
+
+#[test]
+fn word_diff_modes_regex_and_color_words() {
+    let twin = committed_repo();
+    twin.write("repo/alpha.txt", "one two three\n");
+    twin.fixture("repo", &["add", "alpha.txt"]);
+    twin.fixture("repo", &["commit", "-q", "-m", "word base"]);
+    twin.write("repo/alpha.txt", "one changed three\n");
+    twin.both("repo", &["diff", "--word-diff=plain"]);
+    twin.both("repo", &["diff", "--word-diff=porcelain"]);
+    twin.both("repo", &["diff", "--word-diff=color", "--color=always"]);
+    twin.both("repo", &["diff", "--word-diff-regex=[a-z]+"]);
+    twin.both("repo", &["diff", "--color-words=[a-z]+", "--color=always"]);
+}
+
+#[test]
+fn diff_color_config_and_moved_lines() {
+    let twin = committed_repo();
+    twin.write(
+        "repo/alpha.txt",
+        "one\ntwo\nthis-is-a-long-line-that-moves\nbase\n",
+    );
+    twin.fixture("repo", &["add", "alpha.txt"]);
+    twin.fixture("repo", &["commit", "-q", "-m", "move base"]);
+    twin.write(
+        "repo/alpha.txt",
+        "this-is-a-long-line-that-moves\none\ntwo\n",
+    );
+    twin.both("repo", &["-c", "color.diff=always", "diff"]);
+    twin.both("repo", &["diff", "--color=always", "--color-moved"]);
+    twin.both(
+        "repo",
+        &[
+            "diff",
+            "--color=always",
+            "--color-moved=zebra",
+            "--color-moved-ws=allow-indentation-change",
+        ],
+    );
+}
+
+#[test]
+fn diff_stat_dirstat_relative_rotation_and_line_prefix() {
+    let twin = committed_repo();
+    twin.write("repo/alpha.txt", "one\ntwo\nthree\nbase\n");
+    twin.fixture("repo", &["add", "alpha.txt"]);
+    twin.fixture("repo", &["commit", "-q", "-m", "stat base"]);
+    twin.mkdir("repo/sub");
+    twin.write("repo/sub/z", "before\n");
+    twin.fixture("repo", &["add", "sub/z"]);
+    twin.fixture("repo", &["commit", "-q", "-m", "sub base"]);
+    twin.write("repo/alpha.txt", "ONE\nTWO\nTHREE\n");
+    twin.write("repo/sub/z", "after\n");
+    twin.both(
+        "repo",
+        &["diff", "--stat", "--stat-width=40", "--stat-name-width=10"],
+    );
+    twin.both("repo", &["diff", "--dirstat=files,0,cumulative"]);
+    twin.both("repo", &["diff", "--line-prefix=| "]);
+    twin.both("repo", &["diff", "--rotate-to=sub/z"]);
+    twin.both("repo", &["diff", "--skip-to=alpha.txt"]);
+    twin.both("repo/sub", &["diff", "--relative"]);
+    twin.both("repo", &["diff", "--output=diff-output"]);
+    twin.both("repo", &["hash-object", "diff-output"]);
+}
+
+#[test]
+fn function_context_and_word_regex_attributes() {
+    let twin = committed_repo();
+    twin.write(
+        "repo/alpha.txt",
+        "function first() {\n  old\n}\n\nfunction second() {\n  stay\n}\n",
+    );
+    twin.fixture("repo", &["add", "alpha.txt"]);
+    twin.fixture("repo", &["commit", "-q", "-m", "function base"]);
+    twin.write("repo/.gitattributes", "*.txt diff=custom\n");
+    twin.fixture("repo", &["config", "diff.custom.wordRegex", "[a-z]+"]);
+    twin.fixture("repo", &["config", "diff.custom.xfuncname", "^function .*"]);
+    twin.write(
+        "repo/alpha.txt",
+        "function first() {\n  changed\n}\n\nfunction second() {\n  stay\n}\n",
+    );
+    twin.both("repo", &["diff", "--function-context"]);
+    twin.both("repo", &["diff", "--color-words"]);
+}
+
+#[test]
+fn external_diff_textconv_and_output_file() {
+    let twin = committed_repo();
+    twin.write("repo/alpha.txt", "old text\n");
+    twin.fixture("repo", &["add", "alpha.txt"]);
+    twin.fixture("repo", &["commit", "-q", "-m", "text base"]);
+    twin.write("repo/alpha.txt", "new text\n");
+    twin.fixture("repo", &["config", "diff.external", "printf EXTERNAL"]);
+    twin.both("repo", &["diff"]);
+    twin.both("repo", &["diff", "--no-ext-diff"]);
+    twin.fixture("repo", &["config", "--unset", "diff.external"]);
+    twin.write("repo/.gitattributes", "*.txt diff=uppercase\n");
+    twin.write(
+        "repo/uppercase",
+        "#!/bin/sh\ntr '[:lower:]' '[:upper:]' < \"$1\"\n",
+    );
+    twin.chmod("repo/uppercase", 0o755);
+    twin.fixture(
+        "repo",
+        &["config", "diff.uppercase.textconv", "./uppercase"],
+    );
+    twin.both("repo", &["diff"]);
+    twin.both("repo", &["diff", "--no-textconv"]);
+}
+
+#[test]
+fn combined_diff_for_merge_commits_in_diff_log_and_show() {
+    let twin = Twin::new();
+    twin.fixture("", &["init", "-q", "-b", "main", "repo"]);
+    twin.write("repo/f", "base\nleft\nright\n");
+    twin.fixture("repo", &["add", "f"]);
+    twin.fixture("repo", &["commit", "-q", "-m", "base"]);
+    twin.fixture("repo", &["branch", "side"]);
+    twin.fixture("repo", &["checkout", "-q", "side"]);
+    twin.write("repo/f", "base\nside\nright\n");
+    twin.fixture("repo", &["commit", "-qam", "side"]);
+    twin.fixture("repo", &["checkout", "-q", "main"]);
+    twin.write("repo/f", "base\nmain\nright\n");
+    twin.fixture("repo", &["commit", "-qam", "main"]);
+    twin.fixture(
+        "repo",
+        &["merge", "-q", "--no-commit", "-s", "ours", "side"],
+    );
+    twin.write("repo/f", "base\nresolved\nright\n");
+    twin.fixture("repo", &["add", "f"]);
+    twin.fixture("repo", &["commit", "-q", "-m", "merge"]);
+    twin.both("repo", &["diff-tree", "--cc", "-p", "HEAD"]);
+    twin.both("repo", &["show", "--cc", "--format=", "HEAD"]);
+    twin.both("repo", &["log", "-1", "-c", "--format=oneline"]);
+}
