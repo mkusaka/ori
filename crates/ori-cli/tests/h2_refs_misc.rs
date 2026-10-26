@@ -125,6 +125,22 @@ fn fsck_connectivity_handles_unreferenced_commit_objects() {
 }
 
 #[test]
+fn fsck_dangling_packed_commits_follow_git_object_order() {
+    let t = committed_repo();
+    for name in ["dangling-a", "dangling-b", "dangling-c", "dangling-d"] {
+        t.fixture("repo", &["checkout", "-qb", name, "main"])
+            .write(&format!("repo/{name}.txt"), format!("{name}\n"))
+            .fixture("repo", &["add", &format!("{name}.txt")])
+            .fixture("repo", &["commit", "-q", "-m", name]);
+    }
+    t.fixture("repo", &["repack", "-a", "-d", "-q"]);
+    for name in ["dangling-a", "dangling-b", "dangling-c", "dangling-d"] {
+        t.fixture("repo", &["update-ref", "-d", &format!("refs/heads/{name}")]);
+    }
+    t.both("repo", &["fsck", "--connectivity-only", "--no-reflogs"]);
+}
+
+#[test]
 fn fsck_rejects_shell_commands_in_committed_gitmodules() {
     let t = Twin::new();
     t.fixture("", &["init", "-q", "-b", "main", "repo"])
