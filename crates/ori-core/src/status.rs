@@ -121,6 +121,9 @@ impl Repository {
                 }
                 continue;
             }
+            if entry.flags.intent_to_add {
+                continue;
+            }
             let old = head.get(&entry.path);
             let code = match old {
                 None => 'A',
@@ -162,8 +165,14 @@ impl Repository {
                 continue;
             }
             let path = worktree_path(root, &entry.path);
-            let code = if entry.mode & 0o170000 == 0o160000 {
-                submodule_worktree_status(entry, &path)?
+            let code = if entry.flags.intent_to_add {
+                if fs::symlink_metadata(&path).is_err() {
+                    'D'
+                } else {
+                    'A'
+                }
+            } else if entry.mode & 0o170000 == 0o160000 {
+                submodule_worktree_status(entry, &path, untracked != "no")?
             } else if fs::symlink_metadata(&path).is_err() {
                 'D'
             } else if !entry_matches_worktree_with_conversion(
@@ -199,7 +208,10 @@ impl Repository {
 
         for path in staged.keys().chain(unstaged.keys()) {
             let head_entry = head.get(path);
-            let index_entry = index.find(path, 0);
+            let index_entry = index
+                .find(path, 0)
+                .filter(|entry| !entry.flags.intent_to_add);
+            let stat_entry = index.find(path, 0);
             items.insert(
                 path.clone(),
                 StatusItem {
@@ -211,7 +223,7 @@ impl Repository {
                     untracked: false,
                     head_mode: head_entry.map_or(0, |e| e.mode),
                     index_mode: index_entry.map_or(0, |e| e.mode),
-                    worktree_mode: worktree_mode(root, path, index_entry),
+                    worktree_mode: worktree_mode(root, path, stat_entry),
                     head_oid: head_entry.map(|e| e.oid),
                     index_oid: index_entry.map(|e| e.oid),
                     stages: [None, None, None],
@@ -347,7 +359,11 @@ impl Repository {
 fn file_type(mode: u32) -> u32 {
     mode & 0o170000
 }
-fn submodule_worktree_status(entry: &IndexEntry, path: &std::path::Path) -> Result<char> {
+fn submodule_worktree_status(
+    entry: &IndexEntry,
+    path: &std::path::Path,
+    include_untracked: bool,
+) -> Result<char> {
     if fs::symlink_metadata(path).is_err() {
         return Ok('D');
     }
@@ -360,8 +376,9 @@ fn submodule_worktree_status(entry: &IndexEntry, path: &std::path::Path) -> Resu
     {
         return Ok('M');
     }
-    let snapshot = submodule.status_snapshot("all", false)?;
-    if snapshot.items.iter().any(|item| item.untracked) {
+    let snapshot =
+        submodule.status_snapshot(if include_untracked { "all" } else { "no" }, false)?;
+    if include_untracked && snapshot.items.iter().any(|item| item.untracked) {
         Ok('?')
     } else if snapshot
         .items
@@ -383,7 +400,7 @@ fn canonical_mode(mode: u32) -> u32 {
 }
 fn worktree_mode(root: &Path, path: &[u8], index_entry: Option<&IndexEntry>) -> u32 {
     if let Some(entry) = index_entry
-        && entry.flags.skip_worktree
+        && (entry.flags.skip_worktree || entry.mode & 0o170000 == 0o160000)
     {
         return entry.mode;
     }

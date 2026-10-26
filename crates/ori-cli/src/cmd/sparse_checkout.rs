@@ -449,9 +449,9 @@ fn collapse_sparse_directories(repo: &Repository, index: &mut Index) -> Result<(
             .filter(|entry| entry.path.starts_with(&prefix))
             .collect::<Vec<_>>();
         if children.is_empty()
-            || children
-                .iter()
-                .any(|entry| !entry.flags.skip_worktree || entry.stage() != 0)
+            || children.iter().any(|entry| {
+                !entry.flags.skip_worktree || entry.flags.intent_to_add || entry.stage() != 0
+            })
         {
             continue;
         }
