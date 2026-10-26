@@ -83,15 +83,49 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         }
     } else {
         let mut starts = Vec::new();
+        let mut excluded = std::collections::BTreeSet::new();
         for revision in &revisions {
-            if let Ok(oid) = ori_core::revision::resolve(&repo, revision) {
-                starts.push(oid);
+            if let Some(revision) = revision.strip_prefix('^') {
+                let oid = ori_core::revision::resolve_commit(&repo, revision)?;
+                excluded.extend(ori_core::revision::reachable_commit_ids(
+                    &repo,
+                    &[oid],
+                    false,
+                )?);
+            } else if let Some((left, right)) = revision.split_once("...") {
+                let left = if left.is_empty() { "HEAD" } else { left };
+                let right = if right.is_empty() { "HEAD" } else { right };
+                let left_oid = ori_core::revision::resolve_commit(&repo, left)?;
+                let right_oid = ori_core::revision::resolve_commit(&repo, right)?;
+                starts.extend([left_oid, right_oid]);
+                let bases = ori_core::revision::merge_bases(&repo, &[left_oid, right_oid])?;
+                for base in bases {
+                    excluded.extend(ori_core::revision::reachable_commit_ids(
+                        &repo,
+                        &[base],
+                        false,
+                    )?);
+                }
+            } else if let Some((left, right)) = revision.split_once("..") {
+                let left = if left.is_empty() { "HEAD" } else { left };
+                let right = if right.is_empty() { "HEAD" } else { right };
+                let left_oid = ori_core::revision::resolve_commit(&repo, left)?;
+                let right_oid = ori_core::revision::resolve_commit(&repo, right)?;
+                excluded.extend(ori_core::revision::reachable_commit_ids(
+                    &repo,
+                    &[left_oid],
+                    false,
+                )?);
+                starts.push(right_oid);
+            } else {
+                starts.push(ori_core::revision::resolve_commit(&repo, revision)?);
             }
         }
         if starts.is_empty() {
             return Err(Error::fatal("no commits specified"));
         }
-        let commits = ori_core::revision::reachable_commits(&repo, &starts, false)?;
+        let mut commits = ori_core::revision::reachable_commits(&repo, &starts, false)?;
+        commits.retain(|oid, _| !excluded.contains(oid));
         for (oid, commit) in commits {
             add_commit(
                 &mut groups,
@@ -102,13 +136,12 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
             );
         }
     }
+    let mut rows = groups.into_iter().collect::<Vec<_>>();
     if parsed.is_set("numbered") {
-        let mut rows = groups.into_iter().collect::<Vec<_>>();
         rows.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
-        groups = rows.into_iter().collect();
     }
     let mut out = String::new();
-    for (name, commits) in groups {
+    for (name, commits) in rows {
         if parsed.is_set("summary") {
             out.push_str(&format!("{:>6}\t{}\n", commits.len(), name));
         } else {

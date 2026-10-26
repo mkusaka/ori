@@ -10,6 +10,18 @@ use super::options::{OptionSpec, ParsedToken, ValueKind, help_error, parse_optio
 use super::plumbing::resolve_object_name;
 
 const USAGE: &str = "usage: git rev-parse [<options>] [<arg>...]";
+enum RevParseOutput {
+    Line(String),
+    Argument {
+        value: OsString,
+        negated: bool,
+        symbolic: bool,
+        symbolic_full_name: bool,
+        abbrev_ref: bool,
+        short: Option<usize>,
+    },
+}
+
 const SPECS: &[OptionSpec] = &[
     OptionSpec {
         short: Some('h'),
@@ -380,12 +392,22 @@ pub fn run(args: &[OsString]) -> Result<()> {
     let mut symbolic_full_name = false;
     let mut abbrev_ref = false;
     let mut default_revision = None::<OsString>;
-    let mut pass_flags = Vec::<String>::new();
     let mut negate = false;
     let mut revisions = Vec::<(OsString, bool)>::new();
+    let mut outputs = Vec::<RevParseOutput>::new();
     for token in parsed.ordered {
         match token {
-            ParsedToken::Argument(arg) => revisions.push((arg, negate)),
+            ParsedToken::Argument(arg) => {
+                revisions.push((arg.clone(), negate));
+                outputs.push(RevParseOutput::Argument {
+                    value: arg,
+                    negated: negate,
+                    symbolic,
+                    symbolic_full_name,
+                    abbrev_ref,
+                    short,
+                });
+            }
             ParsedToken::Option(o) => match o.name.as_str() {
                 "verify" => verify = true,
                 "quiet" => quiet = true,
@@ -420,9 +442,11 @@ pub fn run(args: &[OsString]) -> Result<()> {
                         .and_then(OsStr::to_str)
                         .map(|value| format!("--{}={value}", o.name))
                         .unwrap_or_else(|| format!("--{}", o.name));
-                    pass_flags.push(value);
+                    outputs.push(RevParseOutput::Line(value));
                 }
-                "first-parent" | "boundary" => pass_flags.push(format!("--{}", o.name)),
+                "first-parent" | "boundary" => {
+                    outputs.push(RevParseOutput::Line(format!("--{}", o.name)));
+                }
                 "disambiguate" => {
                     let prefix = o
                         .value
@@ -434,7 +458,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
                         .into_iter()
                         .filter(|oid| oid.to_hex().starts_with(prefix))
                     {
-                        println!("{oid}");
+                        outputs.push(RevParseOutput::Line(oid.to_string()));
                     }
                 }
                 "all" | "branches" | "tags" | "remotes" | "glob" => {
@@ -480,7 +504,11 @@ pub fn run(args: &[OsString]) -> Result<()> {
                             abbrev_ref,
                         )?;
                         if let Some(value) = value {
-                            println!("{}{}", if negate { "^" } else { "" }, value);
+                            outputs.push(RevParseOutput::Line(format!(
+                                "{}{}",
+                                if negate { "^" } else { "" },
+                                value
+                            )));
                         }
                     }
                 }
@@ -503,56 +531,64 @@ pub fn run(args: &[OsString]) -> Result<()> {
                         (cwd.starts_with(&repo.git_dir) && cwd != repo.git_dir)
                             || repo.worktree.as_ref().is_some_and(|root| cwd != *root)
                     };
-                    println!("{}", format_path(&repo.git_dir, &cwd, absolute, false));
+                    outputs.push(RevParseOutput::Line(format_path(
+                        &repo.git_dir,
+                        &cwd,
+                        absolute,
+                        false,
+                    )));
                 }
-                "absolute-git-dir" => println!("{}", absolute(&repo.git_dir).display()),
-                "git-common-dir" => println!(
-                    "{}",
-                    format_path(&repo.common_dir, &cwd, absolute_paths, false)
-                ),
+                "absolute-git-dir" => outputs.push(RevParseOutput::Line(
+                    absolute(&repo.git_dir).display().to_string(),
+                )),
+                "git-common-dir" => outputs.push(RevParseOutput::Line(format_path(
+                    &repo.common_dir,
+                    &cwd,
+                    absolute_paths,
+                    false,
+                ))),
                 "show-toplevel" => {
                     let worktree = repo
                         .worktree
                         .as_ref()
                         .filter(|p| cwd.starts_with(p) && !cwd.starts_with(&repo.git_dir))
                         .ok_or_else(|| Error::fatal("this operation must be run in a work tree"))?;
-                    println!(
-                        "{}",
-                        format_path(
-                            worktree,
-                            &cwd,
-                            !path_format_explicit || absolute_paths,
-                            false
-                        )
-                    );
+                    outputs.push(RevParseOutput::Line(format_path(
+                        worktree,
+                        &cwd,
+                        !path_format_explicit || absolute_paths,
+                        false,
+                    )));
                 }
-                "show-prefix" => println!(
-                    "{}",
-                    if cwd.starts_with(&repo.git_dir) {
+                "show-prefix" => {
+                    outputs.push(RevParseOutput::Line(if cwd.starts_with(&repo.git_dir) {
                         String::new()
                     } else {
                         worktree_prefix(repo.worktree.as_deref(), &cwd)
-                    }
-                ),
-                "show-cdup" => println!(
-                    "{}",
-                    if cwd.starts_with(&repo.git_dir) {
+                    }))
+                }
+                "show-cdup" => {
+                    outputs.push(RevParseOutput::Line(if cwd.starts_with(&repo.git_dir) {
                         String::new()
                     } else {
                         worktree_cdup(repo.worktree.as_deref(), &cwd)
-                    }
-                ),
-                "is-inside-git-dir" => println!("{}", cwd.starts_with(&repo.git_dir)),
-                "is-inside-work-tree" => println!(
-                    "{}",
-                    !repo.is_bare()
-                        && !cwd.starts_with(&repo.git_dir)
-                        && repo.worktree.as_ref().is_some_and(|p| cwd.starts_with(p))
-                ),
-                "is-bare-repository" => println!("{}", repo.is_bare()),
-                "is-shallow-repository" => {
-                    println!("{}", repo.common_dir.join("shallow").is_file())
+                    }))
                 }
+                "is-inside-git-dir" => outputs.push(RevParseOutput::Line(
+                    cwd.starts_with(&repo.git_dir).to_string(),
+                )),
+                "is-inside-work-tree" => outputs.push(RevParseOutput::Line(
+                    (!repo.is_bare()
+                        && !cwd.starts_with(&repo.git_dir)
+                        && repo.worktree.as_ref().is_some_and(|p| cwd.starts_with(p)))
+                    .to_string(),
+                )),
+                "is-bare-repository" => {
+                    outputs.push(RevParseOutput::Line(repo.is_bare().to_string()));
+                }
+                "is-shallow-repository" => outputs.push(RevParseOutput::Line(
+                    repo.common_dir.join("shallow").is_file().to_string(),
+                )),
                 "show-object-format" => {
                     let mode = o
                         .value
@@ -560,8 +596,10 @@ pub fn run(args: &[OsString]) -> Result<()> {
                         .and_then(OsStr::to_str)
                         .unwrap_or("storage");
                     match mode {
-                        "storage" | "input" | "output" => println!("{}", hash_name(repo.hash)),
-                        "compat" => println!(),
+                        "storage" | "input" | "output" => {
+                            outputs.push(RevParseOutput::Line(hash_name(repo.hash).to_owned()));
+                        }
+                        "compat" => outputs.push(RevParseOutput::Line(String::new())),
                         _ => {
                             return Err(Error::fatal(format!(
                                 "unknown mode for --show-object-format: {mode}"
@@ -569,7 +607,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
                         }
                     }
                 }
-                "show-ref-format" => println!("files"),
+                "show-ref-format" => outputs.push(RevParseOutput::Line("files".to_owned())),
                 "local-env-vars" => {
                     for name in [
                         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -588,7 +626,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
                         "GIT_SHALLOW_FILE",
                         "GIT_COMMON_DIR",
                     ] {
-                        println!("{name}");
+                        outputs.push(RevParseOutput::Line(name.to_owned()));
                     }
                 }
                 "git-path" => {
@@ -611,7 +649,12 @@ pub fn run(args: &[OsString]) -> Result<()> {
                     } else {
                         cwd.join(base)
                     };
-                    println!("{}", format_path(&resolved, &cwd, absolute_paths, false));
+                    outputs.push(RevParseOutput::Line(format_path(
+                        &resolved,
+                        &cwd,
+                        absolute_paths,
+                        false,
+                    )));
                 }
                 "resolve-git-dir" => {
                     let raw = o
@@ -641,19 +684,29 @@ pub fn run(args: &[OsString]) -> Result<()> {
                             path.display()
                         )));
                     }
-                    println!("{}", format_path(&resolved, &cwd, absolute_paths, false));
+                    outputs.push(RevParseOutput::Line(format_path(
+                        &resolved,
+                        &cwd,
+                        absolute_paths,
+                        false,
+                    )));
                 }
                 _ => {}
             },
         }
     }
-    for flag in pass_flags {
-        println!("{flag}");
-    }
     if revisions.is_empty()
         && let Some(default) = default_revision
     {
-        revisions.push((default, negate));
+        revisions.push((default.clone(), negate));
+        outputs.push(RevParseOutput::Argument {
+            value: default,
+            negated: negate,
+            symbolic,
+            symbolic_full_name,
+            abbrev_ref,
+            short,
+        });
     }
     if verify {
         if revisions.len() != 1 {
@@ -683,26 +736,38 @@ pub fn run(args: &[OsString]) -> Result<()> {
             Err(e) => return Err(e),
         }
     } else {
-        for (revision, negated) in revisions {
-            let name = revision
-                .to_str()
-                .ok_or_else(|| Error::fatal("invalid revision"))?;
-            if name.starts_with('-') {
-                return Err(usage(format!("unknown option: {name}")));
-            }
-            let oid = resolve_object_name(&repo, name)?;
-            let value = if symbolic || abbrev_ref {
-                match symbolic_output(&repo, name, symbolic_full_name, abbrev_ref) {
-                    Some(value) => value,
-                    None if symbolic_full_name => continue,
-                    None => oid.to_string(),
+        for output in outputs {
+            match output {
+                RevParseOutput::Line(line) => println!("{line}"),
+                RevParseOutput::Argument {
+                    value: revision,
+                    negated,
+                    symbolic,
+                    symbolic_full_name,
+                    abbrev_ref,
+                    short,
+                } => {
+                    let name = revision
+                        .to_str()
+                        .ok_or_else(|| Error::fatal("invalid revision"))?;
+                    if name.starts_with('-') {
+                        return Err(usage(format!("unknown option: {name}")));
+                    }
+                    let oid = resolve_object_name(&repo, name)?;
+                    let value = if symbolic || abbrev_ref {
+                        match symbolic_output(&repo, name, symbolic_full_name, abbrev_ref) {
+                            Some(value) => value,
+                            None if symbolic_full_name => continue,
+                            None => oid.to_string(),
+                        }
+                    } else if let Some(length) = short {
+                        abbreviate(&repo, oid, length)?
+                    } else {
+                        oid.to_string()
+                    };
+                    println!("{}{}", if negated { "^" } else { "" }, value);
                 }
-            } else if let Some(length) = short {
-                abbreviate(&repo, oid, length)?
-            } else {
-                oid.to_string()
-            };
-            println!("{}{}", if negated { "^" } else { "" }, value);
+            }
         }
     }
     Ok(())
@@ -735,6 +800,15 @@ fn ref_output(
 }
 
 fn symbolic_output(repo: &Repository, name: &str, full: bool, abbrev: bool) -> Option<String> {
+    if name == "HEAD"
+        && abbrev
+        && matches!(
+            repo.read_ref_value("HEAD"),
+            Ok(Some(ori_core::refs::RefValue::Oid(_)))
+        )
+    {
+        return Some("HEAD".to_owned());
+    }
     if !full && !abbrev {
         return Some(name.to_owned());
     }
