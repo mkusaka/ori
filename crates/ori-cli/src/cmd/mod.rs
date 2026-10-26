@@ -17,6 +17,8 @@ pub mod commit_graph;
 pub mod config;
 pub mod count_objects;
 pub mod diff;
+pub mod fast_export;
+pub mod fast_import;
 pub mod for_each_ref;
 pub mod format_patch;
 pub mod fsck;
@@ -374,6 +376,28 @@ const COMMANDS: &[CommandEntry] = &[
                 ..ParseFlags::empty()
             },
             run: diff::diff_tree,
+        },
+    },
+    CommandEntry {
+        name: "fast-export",
+        handler: Handler::Parsed {
+            options: fast_export::OPTIONS,
+            usage: fast_export::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                keep_end_of_options: true,
+                ..ParseFlags::empty()
+            },
+            run: fast_export::run,
+        },
+    },
+    CommandEntry {
+        name: "fast-import",
+        handler: Handler::Parsed {
+            options: fast_import::OPTIONS,
+            usage: fast_import::USAGE,
+            flags: ParseFlags::empty(),
+            run: fast_import::run,
         },
     },
     CommandEntry {
@@ -1125,6 +1149,8 @@ mod tests {
             "diff-files",
             "diff-index",
             "diff-tree",
+            "fast-export",
+            "fast-import",
             "for-each-ref",
             "grep",
             "hash-object",

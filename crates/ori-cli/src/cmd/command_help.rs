@@ -65,6 +65,18 @@ const HELP: &[(&str, i32, bool, &str)] = &[
     ("diff-files", 0, false, include_str!("help/diff-files.txt")),
     ("diff-index", 0, false, include_str!("help/diff-index.txt")),
     ("diff-tree", 0, false, include_str!("help/diff-tree.txt")),
+    (
+        "fast-export",
+        0,
+        false,
+        include_str!("help/fast-export.txt"),
+    ),
+    (
+        "fast-import",
+        0,
+        false,
+        include_str!("help/fast-import.txt"),
+    ),
     ("fetch", 0, false, include_str!("help/fetch.txt")),
     ("fetch-pack", 0, false, include_str!("help/fetch-pack.txt")),
     (
