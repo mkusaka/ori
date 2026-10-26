@@ -1,7 +1,7 @@
 //! PACK v2/v3 + IDX v2 reader. Intentionally excludes multi-pack indexes,
 //! alternate object stores, promisor downloads, and IDX v1.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 
 use crate::ObjectId;
@@ -73,24 +73,54 @@ pub fn find_packed(repo: &Repository, oid: &ObjectId, depth: usize) -> Result<Op
     find_packed_in_dir(repo, &repo.objects_dir(), oid, depth)
 }
 
+pub(crate) fn load_pack_index_files(
+    objects_dir: &std::path::Path,
+) -> Result<Vec<(std::path::PathBuf, Vec<u8>)>> {
+    let dir = objects_dir.join("pack");
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut indexes = Vec::new();
+    for entry in fs::read_dir(&dir).map_err(|error| error.to_string())? {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if path.extension().and_then(|extension| extension.to_str()) == Some("idx") {
+            indexes.push((
+                path.clone(),
+                fs::read(&path).map_err(|error| error.to_string())?,
+            ));
+        }
+    }
+    Ok(indexes)
+}
+
 pub(crate) fn find_packed_in_dir(
     repo: &Repository,
     objects_dir: &std::path::Path,
     oid: &ObjectId,
     depth: usize,
 ) -> Result<Option<GitObject>> {
-    for (path, index) in repo.pack_index_files(objects_dir)?.iter() {
+    let indexes = repo.cached_pack_index_files(objects_dir)?;
+    find_packed_in_files(repo, &indexes, oid, depth)
+}
+
+fn find_packed_in_files(
+    repo: &Repository,
+    indexes: &[(std::path::PathBuf, Vec<u8>)],
+    oid: &ObjectId,
+    depth: usize,
+) -> Result<Option<GitObject>> {
+    for (path, index) in indexes {
         if let Some(offset) = find_idx_offset(index, oid, repo.hash)? {
             let pack_path = path.with_extension("pack");
-            if !repo.pack_header_verified(&pack_path) {
-                verify_pack_header(&pack_path)?;
-                repo.mark_pack_header_verified(&pack_path);
-            }
+            let verified = repo.is_pack_object_verified(&pack_path, offset);
             let object = unpack_at_file(&pack_path, offset, repo, depth + 1)?;
-            if object.oid(repo.hash) != *oid {
-                return Err(
-                    format!("pack object ID does not match index: {}", path.display()).into(),
-                );
+            if !verified {
+                if object.oid(repo.hash) != *oid {
+                    return Err(
+                        format!("pack object ID does not match index: {}", path.display()).into(),
+                    );
+                }
+                repo.mark_pack_object_verified(&pack_path, offset);
             }
             return Ok(Some(object));
         }
@@ -98,8 +128,9 @@ pub(crate) fn find_packed_in_dir(
     Ok(None)
 }
 
-fn verify_pack_header(path: &std::path::Path) -> Result<()> {
-    let mut file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+fn verify_pack_header(file: &mut File) -> Result<()> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| error.to_string())?;
     let mut header = [0; 12];
     file.read_exact(&mut header)
         .map_err(|_| "truncated pack header")?;
@@ -130,7 +161,13 @@ fn unpack_at_file(
     if depth > 128 {
         return Err("pack delta depth limit exceeded".into());
     }
-    let mut file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if let Some(object) = repo.cached_pack_object(path, offset) {
+        return Ok(object);
+    }
+    let mut file = repo.cached_pack_file(path)?;
+    if repo.mark_pack_file_verified(path) {
+        verify_pack_header(&mut file)?;
+    }
     let file_len = file.metadata().map_err(|error| error.to_string())?.len();
     if offset < 12 || offset as u64 >= file_len {
         return Err("bad pack object offset".into());
@@ -179,8 +216,8 @@ fn unpack_at_file(
     if decoded.len() as u64 != size {
         return Err("incorrect pack object uncompressed size".into());
     }
-    match object_type {
-        1..=4 => Ok(GitObject {
+    let object = match object_type {
+        1..=4 => GitObject {
             kind: match object_type {
                 1 => ObjectKind::Commit,
                 2 => ObjectKind::Tree,
@@ -188,7 +225,7 @@ fn unpack_at_file(
                 _ => ObjectKind::Tag,
             },
             data: decoded,
-        }),
+        },
         6 | 7 => {
             let base = if let Some(base_offset) = base_offset {
                 unpack_at_file(path, base_offset, repo, depth + 1)?
@@ -199,13 +236,15 @@ fn unpack_at_file(
                 )?
             };
             let content = apply_delta(&base.data, &decoded)?;
-            Ok(GitObject {
+            GitObject {
                 kind: base.kind,
                 data: content,
-            })
+            }
         }
-        _ => Err(format!("unsupported packed object type {object_type}").into()),
-    }
+        _ => return Err(format!("unsupported packed object type {object_type}").into()),
+    };
+    repo.cache_pack_object(path, offset, &object);
+    Ok(object)
 }
 
 fn next(delta: &[u8], pos: &mut usize) -> Result<u8> {

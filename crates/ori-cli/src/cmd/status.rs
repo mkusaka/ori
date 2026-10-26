@@ -254,11 +254,22 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
             .cmp(&group(right))
             .then(left.path.cmp(&right.path))
     });
+    let detached_at = if snapshot.branch.is_none() {
+        snapshot.head_oid.and_then(|head| {
+            repo.enumerate_refs()
+                .ok()?
+                .values()
+                .any(|oid| *oid == head)
+                .then(|| format!("HEAD detached at {}", &head.to_hex()[..7]))
+        })
+    } else {
+        None
+    };
     let output = match porcelain {
         Some(1) => porcelain_v1(&snapshot, nul, branch_header),
         Some(2) => porcelain_v2(&snapshot, nul, branch_header),
         _ if short => short_format(&snapshot, nul, branch_header),
-        _ => long_format(&snapshot, &config),
+        _ => long_format(&snapshot, &config, detached_at.as_deref()),
     };
     io::stdout().lock().write_all(&output)?;
     Ok(())
@@ -407,13 +418,19 @@ fn format_path(path: &[u8], nul: bool) -> Vec<u8> {
     out.push(b'"');
     out
 }
-fn long_format(snapshot: &StatusSnapshot, config: &Config) -> Vec<u8> {
+fn long_format(snapshot: &StatusSnapshot, config: &Config, detached_at: Option<&str>) -> Vec<u8> {
     let hints = config.value("advice.statushints").is_none_or(is_true)
         && std::env::var("GIT_ADVICE").as_deref() != Ok("0");
     let mut out = Vec::new();
     match &snapshot.branch {
         Some(branch) => out.extend_from_slice(format!("On branch {branch}\n").as_bytes()),
-        None => out.extend_from_slice(b"HEAD detached\n"),
+        None => out.extend_from_slice(
+            format!(
+                "{}\n",
+                detached_at.unwrap_or("Not currently on any branch.")
+            )
+            .as_bytes(),
+        ),
     }
     if snapshot.head_oid.is_none() {
         out.extend_from_slice(b"\nNo commits yet\n");
@@ -521,7 +538,7 @@ fn long_format(snapshot: &StatusSnapshot, config: &Config) -> Vec<u8> {
     }
     if staged.is_empty() && unstaged.is_empty() && unmerged.is_empty() {
         if untracked.is_empty() && ignored.is_empty() {
-            out.extend_from_slice(b"\nnothing to commit, working tree clean\n");
+            out.extend_from_slice(b"nothing to commit, working tree clean\n");
         } else if staged.is_empty() {
             out.extend_from_slice(b"\nnothing added to commit but untracked files present (use \"git add\" to track)\n");
         }

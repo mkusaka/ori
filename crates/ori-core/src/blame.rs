@@ -3,7 +3,7 @@
 //! never requires materializing whole trees or re-diffing a blob pair.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry};
 
 use crate::diff::{self, DiffOptions, EditRange, Whitespace};
 use crate::object::ObjectKind;
@@ -36,6 +36,7 @@ struct Claim {
 struct CommitInfo {
     tree: ObjectId,
     parents: Vec<ObjectId>,
+    committer_timestamp: i64,
     bloom: Option<crate::commit_graph::BloomFilter>,
 }
 
@@ -62,10 +63,11 @@ struct EqualRange {
 #[derive(Clone, Debug)]
 struct LineMap {
     equal: Vec<EqualRange>,
+    moved: HashMap<usize, usize>,
 }
 
 impl LineMap {
-    fn new(old: &[u8], new: &[u8], edits: &[EditRange]) -> Self {
+    fn new(old: &[u8], new: &[u8], edits: &[EditRange], find_moves: bool) -> Self {
         let mut equal = Vec::with_capacity(edits.len() + 1);
         let (mut old_cursor, mut new_cursor) = (0, 0);
         for edit in edits {
@@ -79,19 +81,53 @@ impl LineMap {
             old_cursor = edit.old_end;
             new_cursor = edit.new_end;
         }
-        let old_lines = line_count(old);
-        let new_lines = line_count(new);
-        if old_cursor < old_lines && new_cursor < new_lines {
+        let old_line_count = line_count(old);
+        let new_line_count = line_count(new);
+        if old_cursor < old_line_count && new_cursor < new_line_count {
             equal.push(EqualRange {
                 old_start: old_cursor,
                 new_start: new_cursor,
-                new_end: new_lines,
+                new_end: new_line_count,
             });
         }
-        Self { equal }
+        let mut line_map = Self {
+            equal,
+            moved: HashMap::new(),
+        };
+        if find_moves {
+            let old_lines = line_slices(old);
+            let new_lines = line_slices(new);
+            let matched_old = (0..new_lines.len())
+                .filter_map(|line| line_map.equal_old_line(line))
+                .collect::<HashSet<_>>();
+            let matched_new = (0..new_lines.len())
+                .filter(|line| line_map.equal_old_line(*line).is_some())
+                .collect::<HashSet<_>>();
+            let mut candidates = HashMap::<&[u8], VecDeque<usize>>::new();
+            for (line_no, line) in old_lines.iter().enumerate() {
+                if !matched_old.contains(&line_no) {
+                    candidates.entry(*line).or_default().push_back(line_no);
+                }
+            }
+            let mut moved = Vec::new();
+            let mut score = 0;
+            for (line_no, line) in new_lines.iter().enumerate() {
+                if matched_new.contains(&line_no) {
+                    continue;
+                }
+                if let Some(old_line) = candidates.get_mut(*line).and_then(VecDeque::pop_front) {
+                    score += moved_line_score(line);
+                    moved.push((line_no, old_line));
+                }
+            }
+            if score >= 20 {
+                line_map.moved.extend(moved);
+            }
+        }
+        line_map
     }
 
-    fn old_line(&self, new_line: usize) -> Option<usize> {
+    fn equal_old_line(&self, new_line: usize) -> Option<usize> {
         let index = self
             .equal
             .partition_point(|range| range.new_end <= new_line);
@@ -100,6 +136,13 @@ impl LineMap {
             return None;
         }
         Some(range.old_start + new_line - range.new_start)
+    }
+
+    fn old_line(&self, new_line: usize) -> Option<usize> {
+        self.moved
+            .get(&new_line)
+            .copied()
+            .or_else(|| self.equal_old_line(new_line))
     }
 }
 
@@ -111,6 +154,8 @@ pub fn blame(
     tip: ObjectId,
     path: &[u8],
     ignore_whitespace: bool,
+    indent_heuristic: bool,
+    find_moves: bool,
     find_copies: bool,
 ) -> Result<BlameResult> {
     let path = path.strip_prefix(b"./").unwrap_or(path).to_vec();
@@ -148,6 +193,7 @@ pub fn blame(
     );
 
     let diff_options = DiffOptions {
+        indent_heuristic,
         whitespace: if ignore_whitespace {
             Whitespace::IgnoreAll
         } else {
@@ -167,14 +213,14 @@ pub fn blame(
         for claim in claims {
             by_path.entry(claim.path.clone()).or_default().push(claim);
         }
-        for (current_path, mut claims) in by_path {
+        for (current_path, claims) in by_path {
             let Some((_, current_blob)) =
                 path_entry(repo, commit, &current_path, &mut path_entries)?
             else {
                 continue;
             };
-            let mut plans = Vec::<(usize, ObjectId, Vec<u8>, Vec<(usize, Option<usize>)>)>::new();
-            for parent in &commit.parents {
+            let mut plans = Vec::<(usize, usize, ObjectId, Vec<u8>, Vec<Option<usize>>)>::new();
+            for (parent_index, parent) in commit.parents.iter().enumerate() {
                 let candidates = FrontierContext {
                     repo,
                     commits: &commits,
@@ -199,7 +245,8 @@ pub fn blame(
                             let old = read_blob(repo, parent_blob, &mut blob_contents)?;
                             let new = read_blob(repo, current_blob, &mut blob_contents)?;
                             let edits = diff::edit_ranges_for_blame(&old, &new, &diff_options);
-                            let map = edits.map(|edits| LineMap::new(&old, &new, &edits));
+                            let map =
+                                edits.map(|edits| LineMap::new(&old, &new, &edits, find_moves));
                             entry.insert(map);
                         }
                         line_maps.get(&key).and_then(Option::as_ref)
@@ -207,44 +254,49 @@ pub fn blame(
                     let mapped = claims
                         .iter()
                         .map(|claim| {
-                            let parent_line = if parent_blob == current_blob {
+                            if parent_blob == current_blob {
                                 Some(claim.source_line)
                             } else {
                                 mapping.and_then(|map| map.old_line(claim.source_line))
-                            };
-                            (claim.result_line, parent_line)
+                            }
                         })
                         .collect::<Vec<_>>();
-                    let score = mapped.iter().filter(|(_, line)| line.is_some()).count();
+                    let score = mapped.iter().filter(|line| line.is_some()).count();
                     if score > 0 {
-                        plans.push((score, candidate, parent_path, mapped));
+                        plans.push((score, parent_index, candidate, parent_path, mapped));
                     }
                 }
             }
-            plans.sort_by_key(|plan| Reverse(plan.0));
-            for (_, candidate, parent_path, mapped) in plans {
-                if claims.is_empty() {
+            let parent_bias = claims.len().div_ceil(48);
+            plans.sort_by_key(|plan| {
+                Reverse(
+                    plan.0
+                        .saturating_add(parent_bias.saturating_mul(commit.parents.len() - plan.1)),
+                )
+            });
+            let mut remaining = claims.into_iter().enumerate().collect::<Vec<_>>();
+            for (_, _, candidate, parent_path, mapped) in plans {
+                if remaining.is_empty() {
                     break;
                 }
-                let mapped = mapped.into_iter().collect::<HashMap<_, _>>();
-                let mut remaining = Vec::with_capacity(claims.len());
-                for claim in claims {
-                    if let Some(Some(parent_line)) = mapped.get(&claim.result_line) {
+                let mut next = Vec::with_capacity(remaining.len());
+                for (claim_index, claim) in remaining {
+                    if let Some(parent_line) = mapped[claim_index] {
                         lines[claim.result_line] = LineOrigin {
                             commit: candidate,
-                            line: *parent_line,
+                            line: parent_line,
                             path: parent_path.clone(),
                         };
                         pending.entry(candidate).or_default().push(Claim {
                             result_line: claim.result_line,
-                            source_line: *parent_line,
+                            source_line: parent_line,
                             path: parent_path.clone(),
                         });
                     } else {
-                        remaining.push(claim);
+                        next.push((claim_index, claim));
                     }
                 }
-                claims = remaining;
+                remaining = next;
             }
         }
         if pending.is_empty() {
@@ -302,6 +354,30 @@ fn read_blob(
     }
     cache.insert(oid, object.data.clone());
     Ok(object.data)
+}
+
+fn line_slices(bytes: &[u8]) -> Vec<&[u8]> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\n' {
+            lines.push(&bytes[start..index]);
+            start = index + 1;
+        }
+    }
+    if start < bytes.len() {
+        lines.push(&bytes[start..]);
+    }
+    lines
+}
+
+fn moved_line_score(line: &[u8]) -> usize {
+    line.iter()
+        .filter(|byte| byte.is_ascii_alphanumeric())
+        .count()
 }
 
 fn line_count(bytes: &[u8]) -> usize {
@@ -419,6 +495,7 @@ fn reachable_nodes(
             CommitInfo {
                 tree: commit.tree,
                 parents: commit.parents.clone(),
+                committer_timestamp: commit.committer_timestamp,
                 bloom: commit.bloom.clone(),
             }
         } else {
@@ -426,6 +503,7 @@ fn reachable_nodes(
             CommitInfo {
                 tree: commit.tree,
                 parents: commit.parents,
+                committer_timestamp: commit.committer.date.timestamp,
                 bloom: None,
             }
         };
@@ -450,19 +528,54 @@ fn descendants_first(commits: &BTreeMap<ObjectId, CommitInfo>) -> Vec<ObjectId> 
     }
     let mut ready = child_count
         .iter()
-        .filter_map(|(oid, count)| (*count == 0).then_some(*oid))
-        .collect::<VecDeque<_>>();
+        .filter_map(|(oid, count)| {
+            (*count == 0).then_some((std::cmp::Reverse(commits[oid].committer_timestamp), *oid))
+        })
+        .collect::<BTreeSet<_>>();
     let mut order = Vec::with_capacity(commits.len());
-    while let Some(oid) = ready.pop_front() {
+    while let Some((_, oid)) = ready.pop_first() {
         order.push(oid);
         for parent in &commits[&oid].parents {
             if let Some(count) = child_count.get_mut(parent) {
                 *count -= 1;
                 if *count == 0 {
-                    ready.push_back(*parent);
+                    ready.insert((
+                        std::cmp::Reverse(commits[parent].committer_timestamp),
+                        *parent,
+                    ));
                 }
             }
         }
     }
     order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moved_line_map_recovers_unmatched_exact_lines() {
+        let old = concat!(
+            "header stable\n",
+            "moved block alpha has enough alphanumeric characters\n",
+            "moved block beta has enough alphanumeric characters\n",
+            "moved block gamma has enough alphanumeric characters\n",
+            "middle stable\n",
+            "tail stable\n",
+        );
+        let new = concat!(
+            "header stable\n",
+            "middle stable\n",
+            "tail stable\n",
+            "moved block alpha has enough alphanumeric characters\n",
+            "moved block beta has enough alphanumeric characters\n",
+            "moved block gamma has enough alphanumeric characters\n",
+        );
+        let options = DiffOptions::default();
+        let edits = diff::edit_ranges_for_blame(old.as_bytes(), new.as_bytes(), &options).unwrap();
+        let map = LineMap::new(old.as_bytes(), new.as_bytes(), &edits, true);
+        assert_eq!(map.old_line(1), Some(4), "edits: {edits:?}, map: {map:?}");
+        assert_eq!(map.old_line(2), Some(5), "edits: {edits:?}, map: {map:?}");
+    }
 }

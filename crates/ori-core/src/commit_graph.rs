@@ -15,6 +15,7 @@ use crate::{ObjectId, Result};
 pub(crate) struct GraphCommit {
     pub tree: ObjectId,
     pub parents: Vec<ObjectId>,
+    pub committer_timestamp: i64,
     pub bloom: Option<BloomFilter>,
 }
 
@@ -81,6 +82,7 @@ struct RawCommit {
     oid: Option<ObjectId>,
     tree: Option<ObjectId>,
     parents: Vec<usize>,
+    committer_timestamp: Option<i64>,
     bloom: Option<BloomFilter>,
 }
 
@@ -129,6 +131,7 @@ fn load_from_dir(objects: &Path, hash: HashKind) -> Option<CommitGraph> {
             GraphCommit {
                 tree,
                 parents,
+                committer_timestamp: commit.committer_timestamp?,
                 bloom: commit.bloom,
             },
         );
@@ -237,6 +240,9 @@ fn parse_graph(
         let parent_start = row_start + hash.size();
         let first = read_u32(&commit_data[parent_start..parent_start + 4])?;
         let second = read_u32(&commit_data[parent_start + 4..parent_start + 8])?;
+        let date_high = read_u32(&commit_data[parent_start + 8..parent_start + 12])? & 0x3;
+        let date_low = read_u32(&commit_data[parent_start + 12..parent_start + 16])?;
+        let committer_timestamp = ((u64::from(date_high) << 32) | u64::from(date_low)) as i64;
         let mut parents = Vec::new();
         if first != 0x7000_0000 {
             parents.push(
@@ -274,6 +280,7 @@ fn parse_graph(
             oid: Some(oid),
             tree: Some(tree),
             parents,
+            committer_timestamp: Some(committer_timestamp),
             bloom: blooms
                 .as_ref()
                 .and_then(|filters| filters.get(index))

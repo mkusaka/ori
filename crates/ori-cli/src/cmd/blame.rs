@@ -109,6 +109,7 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
         range = parse_range(&value.to_string_lossy()).or(range);
     }
     let mut revision = "HEAD".to_owned();
+    let mut revision_range = false;
     let mut reverse_end = None;
     let mut file = None;
     for arg in args {
@@ -120,10 +121,18 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
         {
             revision = start.to_owned();
             reverse_end = Some(ori_core::revision::resolve(&repo, end)?);
+        } else if !parsed.is_set("reverse")
+            && let Some((start, end)) = arg.split_once("..")
+            && ori_core::revision::resolve(&repo, start).is_ok()
+            && ori_core::revision::resolve(&repo, end).is_ok()
+        {
+            revision = end.to_owned();
+            revision_range = true;
         } else if let Some(r) = parse_range(&arg) {
             range = Some(r);
         } else if file.is_none() {
             if ori_core::revision::resolve(&repo, &arg).is_ok() {
+                revision_range = arg.contains("..");
                 revision = arg;
             } else {
                 file = Some(arg);
@@ -134,11 +143,18 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
     }
     let file = file.ok_or_else(|| Error::Usage(format!("error: no file specified\n{USAGE}")))?;
     let tip = ori_core::revision::resolve_commit(&repo, &revision)?;
+    let config = ori_core::config::Config::read_all(Some(&repo))?;
+    let indent_heuristic = config
+        .value("diff.indentHeuristic")
+        .is_none_or(ori_core::config::is_true);
+    let mailmap = Mailmap::load(&repo)?;
     let blame = ori_core::blame::blame(
         &repo,
         tip,
         file.as_bytes(),
         parsed.is_set("ignore-space-change"),
+        indent_heuristic,
+        parsed.is_set("find-moves"),
         parsed.is_set("find-copies"),
     )?;
     let target_path = blame.path;
@@ -148,11 +164,14 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
         .iter()
         .map(|line| line.commit)
         .collect::<Vec<_>>();
-    let origin_lines = blame
+    let mut origin_lines = blame
         .lines
         .iter()
         .map(|line| line.line + 1)
         .collect::<Vec<_>>();
+    if revision_range && reverse_end.is_none() {
+        origin_lines = (1..=final_lines.len()).collect();
+    }
     let origin_paths = blame
         .lines
         .iter()
@@ -172,10 +191,12 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
         .map(|r| r.1.min(final_lines.len()))
         .unwrap_or(final_lines.len());
     let mut output = Vec::new();
+    let line_width = final_lines.len().to_string().len();
     let mut commits = std::collections::HashMap::<ObjectId, Commit>::new();
     let mut abbreviations = None;
     let mut abbreviation_cache = std::collections::HashMap::<ObjectId, String>::new();
-    let mut previous_group = None;
+    let mut previous_group: Option<(ObjectId, Vec<u8>, usize)> = None;
+    let mut seen_commits = BTreeSet::new();
     for (idx, line) in final_lines.iter().enumerate() {
         let line_no = idx + 1;
         if line_no < first || line_no > last {
@@ -186,6 +207,9 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
             entry.insert(ori_core::revision::read_commit(&repo, oid)?);
         }
         let commit = &commits[&oid];
+        let (author_name, author_email) = mailmap.map(&commit.author.name, &commit.author.email);
+        let (committer_name, committer_email) =
+            mailmap.map(&commit.committer.name, &commit.committer.email);
         let source_line = origin_lines.get(idx).copied().unwrap_or(line_no);
         let source_path = origin_paths
             .get(idx)
@@ -193,12 +217,21 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
             .unwrap_or(&target_path);
         if parsed.is_set("line-porcelain") || parsed.is_set("porcelain") {
             let line_porcelain = parsed.is_set("line-porcelain");
-            let group_start = previous_group != Some(oid);
-            let group_count = origins
-                .iter()
-                .enumerate()
-                .skip(idx)
-                .take_while(|(n, id)| *n < last && **id == oid)
+            let group_start = previous_group.as_ref().is_none_or(
+                |(previous_oid, previous_path, previous_line)| {
+                    *previous_oid != oid
+                        || previous_path.as_slice() != source_path
+                        || previous_line + 1 != source_line
+                },
+            );
+            let group_count = (idx..last)
+                .take_while(|line_idx| {
+                    origins.get(*line_idx) == Some(&oid)
+                        && origin_paths
+                            .get(*line_idx)
+                            .is_some_and(|path| path.as_slice() == source_path)
+                        && origin_lines.get(*line_idx) == Some(&(source_line + (*line_idx - idx)))
+                })
                 .count();
             if group_start {
                 output.extend_from_slice(
@@ -208,16 +241,12 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
                 output
                     .extend_from_slice(format!("{} {} {}\n", oid, source_line, line_no).as_bytes());
             }
-            if group_start || line_porcelain {
+            if line_porcelain || seen_commits.insert(oid) {
                 output.extend_from_slice(
-                    format!("author {}\n", String::from_utf8_lossy(&commit.author.name)).as_bytes(),
+                    format!("author {}\n", String::from_utf8_lossy(author_name)).as_bytes(),
                 );
                 output.extend_from_slice(
-                    format!(
-                        "author-mail <{}>\n",
-                        String::from_utf8_lossy(&commit.author.email)
-                    )
-                    .as_bytes(),
+                    format!("author-mail <{}>\n", String::from_utf8_lossy(author_email)).as_bytes(),
                 );
                 output.extend_from_slice(
                     format!("author-time {}\n", commit.author.date.timestamp).as_bytes(),
@@ -230,16 +259,12 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
                     .as_bytes(),
                 );
                 output.extend_from_slice(
-                    format!(
-                        "committer {}\n",
-                        String::from_utf8_lossy(&commit.committer.name)
-                    )
-                    .as_bytes(),
+                    format!("committer {}\n", String::from_utf8_lossy(committer_name)).as_bytes(),
                 );
                 output.extend_from_slice(
                     format!(
                         "committer-mail <{}>\n",
-                        String::from_utf8_lossy(&commit.committer.email)
+                        String::from_utf8_lossy(committer_email)
                     )
                     .as_bytes(),
                 );
@@ -285,7 +310,7 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
             output.push(b'\t');
             output.extend_from_slice(line);
             output.push(b'\n');
-            previous_group = Some(oid);
+            previous_group = Some((oid, source_path.to_vec(), source_line));
         } else if _annotate {
             let hash = if parsed.is_set("long") {
                 oid.to_hex()
@@ -296,7 +321,7 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
             output.extend_from_slice(
                 format!(
                     "{hash}\t(  {}\t{date}\t{source_line})",
-                    String::from_utf8_lossy(&commit.author.name)
+                    String::from_utf8_lossy(author_name)
                 )
                 .as_bytes(),
             );
@@ -333,10 +358,10 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
             output.push(b'(');
             if parsed.is_set("show-email") {
                 output.extend_from_slice(
-                    format!("<{}>", String::from_utf8_lossy(&commit.author.email)).as_bytes(),
+                    format!("<{}>", String::from_utf8_lossy(author_email)).as_bytes(),
                 );
             } else if !parsed.is_set("short") {
-                output.extend_from_slice(String::from_utf8_lossy(&commit.author.name).as_bytes());
+                output.extend_from_slice(String::from_utf8_lossy(author_name).as_bytes());
             }
             if !parsed.is_set("short") {
                 output.push(b' ');
@@ -348,7 +373,7 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
                 output.extend_from_slice(date.as_bytes());
                 output.push(b' ');
             }
-            output.extend_from_slice(format!("{source_line}) ").as_bytes());
+            output.extend_from_slice(format!("{source_line:>line_width$}) ").as_bytes());
             output.extend_from_slice(line);
             output.push(b'\n');
         }
@@ -362,12 +387,11 @@ fn split_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
     if bytes.is_empty() {
         return Vec::new();
     }
-    bytes
-        .split(|b| *b == b'\n')
-        .enumerate()
-        .filter(|(i, line)| !(line.is_empty() && *i == bytes.split(|b| *b == b'\n').count() - 1))
-        .map(|(_, line)| line.to_vec())
-        .collect()
+    let mut lines = bytes.split(|byte| *byte == b'\n').collect::<Vec<_>>();
+    if bytes.ends_with(b"\n") {
+        lines.pop();
+    }
+    lines.into_iter().map(<[u8]>::to_vec).collect()
 }
 fn parse_range(value: &str) -> Option<(usize, usize)> {
     let value = value.strip_prefix("-L").unwrap_or(value);
@@ -433,6 +457,123 @@ fn timezone(offset: i32) -> String {
     let n = offset.abs();
     format!("{sign}{:02}{:02}", n / 60, n % 60)
 }
+
+#[derive(Default)]
+struct Mailmap {
+    entries: Vec<MailmapEntry>,
+}
+
+struct MailmapEntry {
+    old_name: Option<Vec<u8>>,
+    old_email: Vec<u8>,
+    new_name: Option<Vec<u8>>,
+    new_email: Option<Vec<u8>>,
+}
+
+impl Mailmap {
+    fn load(repo: &Repository) -> Result<Self> {
+        let Some(worktree) = repo.worktree.as_ref() else {
+            return Ok(Self::default());
+        };
+        let path = worktree.join(".mailmap");
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            return Ok(Self::default());
+        };
+        if !metadata.file_type().is_file() {
+            return Ok(Self::default());
+        }
+        Ok(Self::parse(&fs::read(path)?))
+    }
+
+    fn parse(contents: &[u8]) -> Self {
+        let mut entries = Vec::new();
+        for raw_line in contents.split(|byte| *byte == b'\n') {
+            let line = trim_mailmap(
+                raw_line
+                    .split(|byte| *byte == b'#')
+                    .next()
+                    .unwrap_or_default(),
+            );
+            let mut addresses = Vec::new();
+            let mut at = 0;
+            while at < line.len() {
+                let Some(relative_open) = line[at..].iter().position(|byte| *byte == b'<') else {
+                    break;
+                };
+                let open = at + relative_open;
+                let Some(relative_close) = line[open + 1..].iter().position(|byte| *byte == b'>')
+                else {
+                    break;
+                };
+                let close = open + 1 + relative_close;
+                addresses.push((open, close, line[open + 1..close].to_vec()));
+                at = close + 1;
+            }
+            let entry = match addresses.as_slice() {
+                [(open, close, old_email)] => {
+                    let old_name = nonempty(trim_mailmap(&line[close + 1..]).to_vec());
+                    let new_name = nonempty(trim_mailmap(&line[..*open]).to_vec());
+                    let new_email = old_name
+                        .as_ref()
+                        .and(new_name.as_ref())
+                        .map(|_| old_email.clone());
+                    MailmapEntry {
+                        old_name,
+                        old_email: old_email.clone(),
+                        new_name,
+                        new_email,
+                    }
+                }
+                [
+                    (first_open, first_close, new_email),
+                    (second_open, _, old_email),
+                ] => MailmapEntry {
+                    old_name: nonempty(trim_mailmap(&line[first_close + 1..*second_open]).to_vec()),
+                    old_email: old_email.clone(),
+                    new_name: nonempty(trim_mailmap(&line[..*first_open]).to_vec()),
+                    new_email: nonempty(new_email.clone()),
+                },
+                _ => continue,
+            };
+            if !entry.old_email.is_empty() {
+                entries.push(entry);
+            }
+        }
+        entries.sort_by_key(|entry| entry.old_name.is_none());
+        Self { entries }
+    }
+
+    fn map<'a>(&'a self, name: &'a [u8], email: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+        let Some(entry) = self.entries.iter().find(|entry| {
+            entry.old_email.eq_ignore_ascii_case(email)
+                && entry
+                    .old_name
+                    .as_ref()
+                    .is_none_or(|old_name| old_name.eq_ignore_ascii_case(name))
+        }) else {
+            return (name, email);
+        };
+        (
+            entry.new_name.as_deref().unwrap_or(name),
+            entry.new_email.as_deref().unwrap_or(email),
+        )
+    }
+}
+
+fn trim_mailmap(mut bytes: &[u8]) -> &[u8] {
+    while bytes.first().is_some_and(u8::is_ascii_whitespace) {
+        bytes = &bytes[1..];
+    }
+    while bytes.last().is_some_and(u8::is_ascii_whitespace) {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+fn nonempty(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    (!bytes.is_empty()).then_some(bytes)
+}
+
 fn ignored_revisions(repo: &Repository, parsed: &ParsedArgs) -> Result<BTreeSet<ObjectId>> {
     let mut out = BTreeSet::new();
     if let Some(file) = parsed.value("ignore-revs-file") {

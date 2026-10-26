@@ -38,6 +38,7 @@ pub struct DiffOptions {
     pub context: usize,
     pub inter_hunk_context: usize,
     pub function_context: bool,
+    pub indent_heuristic: bool,
     /// Optional byte regular expression selected by a diff driver's xfuncname.
     pub function_pattern: Option<Vec<u8>>,
 }
@@ -52,6 +53,7 @@ impl Default for DiffOptions {
             context: 3,
             inter_hunk_context: 0,
             function_context: false,
+            indent_heuristic: true,
             function_pattern: None,
         }
     }
@@ -101,6 +103,27 @@ pub fn diff(old: &[u8], new: &[u8], options: &DiffOptions) -> DiffResult {
     }
 }
 
+/// Return the matching old/new line indexes selected by the configured diff
+/// algorithm. The pair indexes are zero-based and preserve diff tie-breaking.
+pub fn matching_lines(
+    old: &[u8],
+    new: &[u8],
+    options: &DiffOptions,
+) -> Option<Vec<(usize, usize)>> {
+    if old.is_empty() || new.is_empty() {
+        return Some(Vec::new());
+    }
+    let (_, _, ops) = compute_ops(old, new, options)?;
+    Some(
+        ops.into_iter()
+            .filter_map(|op| match op {
+                Op::Equal(old, new) => Some((old, new)),
+                Op::Delete(_) | Op::Insert(_) => None,
+            })
+            .collect(),
+    )
+}
+
 /// Return the changed line ranges selected by the same diff machinery used by
 /// `diff`. The merge engine consumes these ranges without parsing a rendered
 /// patch, whose textual form cannot represent arbitrary input bytes safely.
@@ -125,7 +148,7 @@ fn edit_ranges_with_limit(
     options: &DiffOptions,
     trace_limit: Option<usize>,
 ) -> Option<Vec<EditRange>> {
-    let (_, _, ops) = compute_ops_inner(old, new, options, true, trace_limit)?;
+    let (_, _, ops) = compute_ops_inner(old, new, options, trace_limit)?;
     let mut ranges = Vec::new();
     let (mut old_cursor, mut new_cursor) = (0, 0);
     let mut at = 0;
@@ -160,14 +183,13 @@ fn compute_ops<'a>(
     new: &'a [u8],
     options: &DiffOptions,
 ) -> Option<(Vec<Line<'a>>, Vec<Line<'a>>, Vec<Op>)> {
-    compute_ops_inner(old, new, options, false, None)
+    compute_ops_inner(old, new, options, None)
 }
 
 fn compute_ops_inner<'a>(
     old: &'a [u8],
     new: &'a [u8],
     options: &DiffOptions,
-    merge_tiebreak: bool,
     trace_limit: Option<usize>,
 ) -> Option<(Vec<Line<'a>>, Vec<Line<'a>>, Vec<Op>)> {
     if old[..old.len().min(8_000)].contains(&0) || new[..new.len().min(8_000)].contains(&0) {
@@ -177,7 +199,7 @@ fn compute_ops_inner<'a>(
     let new_lines = lines(new);
     let mut ops = match &options.algorithm {
         Algorithm::Myers => {
-            if !merge_tiebreak
+            if options.indent_heuristic
                 && (has_repeated_lines(&old_lines, options.whitespace)
                     || has_repeated_lines(&new_lines, options.whitespace))
             {
@@ -200,7 +222,9 @@ fn compute_ops_inner<'a>(
     };
     suppress_ignored_changes(&mut ops, &old_lines, &new_lines, options);
     normalize_change_order(&mut ops);
-    compact_ops(&mut ops, &old_lines, &new_lines, options.whitespace);
+    if options.indent_heuristic {
+        compact_ops(&mut ops, &old_lines, &new_lines, options.whitespace);
+    }
     Some((old_lines, new_lines, ops))
 }
 
@@ -353,19 +377,25 @@ fn myers_with_limit(
         return Some((0..n).map(Op::Delete).collect());
     }
     let max = n + m;
-    let offset = max as isize;
-    let mut v = vec![0isize; max * 2 + 3];
-    v[(offset + 1) as usize] = 0;
-    let mut trace = Vec::new();
+    let mut trace = Vec::<isize>::new();
+    let mut trace_entries = 0usize;
     let mut distance = 0;
     'search: for d in 0..=max {
         let di = d as isize;
+        let previous_start = trace_entries.saturating_sub(d);
+        let previous_offset = d.saturating_sub(1) as isize;
+        let mut found = false;
         for k in (-di..=di).step_by(2) {
-            let index = (offset + k) as usize;
-            let mut x = if k == -di || (k != di && v[index - 1] < v[index + 1]) {
-                v[index + 1]
+            let mut x = if d == 0 {
+                0
+            } else if k == -di
+                || (k != di
+                    && trace[previous_start + ((previous_offset + k - 1) / 2) as usize]
+                        < trace[previous_start + ((previous_offset + k + 1) / 2) as usize])
+            {
+                trace[previous_start + ((previous_offset + k + 1) / 2) as usize]
             } else {
-                v[index - 1] + 1
+                trace[previous_start + ((previous_offset + k - 1) / 2) as usize] + 1
             };
             let mut y = x - k;
             while x < n as isize && y < m as isize && same(&old[x as usize], &new[y as usize], mode)
@@ -373,51 +403,46 @@ fn myers_with_limit(
                 x += 1;
                 y += 1;
             }
-            v[index] = x;
+            trace.push(x);
             if x >= n as isize && y >= m as isize {
-                if trace_limit.is_some_and(|limit| {
-                    (trace.len() + 1)
-                        .saturating_mul(v.len())
-                        .saturating_mul(std::mem::size_of::<isize>())
-                        > limit
-                }) {
-                    return None;
-                }
-                trace.push(v.clone());
                 distance = d;
-                break 'search;
+                found = true;
+                break;
             }
         }
-        if trace_limit.is_some_and(|limit| {
-            (trace.len() + 1)
-                .saturating_mul(v.len())
-                .saturating_mul(std::mem::size_of::<isize>())
-                > limit
-        }) {
+        let entries = trace.len();
+        if trace_limit
+            .is_some_and(|limit| entries.saturating_mul(std::mem::size_of::<isize>()) > limit)
+        {
             return None;
         }
-        trace.push(v.clone());
+        trace_entries = entries;
+        if found {
+            break 'search;
+        }
     }
-    Some(backtrack(&trace, distance, n, m, offset))
+    Some(backtrack(&trace, distance, n, m))
 }
 
-fn backtrack(trace: &[Vec<isize>], distance: usize, n: usize, m: usize, offset: isize) -> Vec<Op> {
+fn backtrack(trace: &[isize], distance: usize, n: usize, m: usize) -> Vec<Op> {
     let mut x = n as isize;
     let mut y = m as isize;
     let mut reversed = Vec::with_capacity(n + m);
     for d in (1..=distance).rev() {
-        let previous = &trace[d - 1];
+        let previous_start = d * (d - 1) / 2;
+        let previous_offset = (d - 1) as isize;
         let k = x - y;
         let di = d as isize;
         let prev_k = if k == -di
             || (k != di
-                && previous[(offset + k - 1) as usize] < previous[(offset + k + 1) as usize])
+                && trace[previous_start + ((previous_offset + k - 1) / 2) as usize]
+                    < trace[previous_start + ((previous_offset + k + 1) / 2) as usize])
         {
             k + 1
         } else {
             k - 1
         };
-        let prev_x = previous[(offset + prev_k) as usize];
+        let prev_x = trace[previous_start + ((previous_offset + prev_k) / 2) as usize];
         let prev_y = prev_x - prev_k;
         while x > prev_x && y > prev_y {
             x -= 1;

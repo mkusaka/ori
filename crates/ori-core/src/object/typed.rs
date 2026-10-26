@@ -19,6 +19,46 @@ pub struct Tree {
 }
 
 impl Tree {
+    pub fn find_entry(data: &[u8], hash: HashKind, name: &[u8]) -> Result<Option<(u32, ObjectId)>> {
+        let mut offset = 0;
+        while offset < data.len() {
+            let mode_end = data[offset..]
+                .iter()
+                .position(|byte| *byte == b' ')
+                .map(|n| offset + n)
+                .ok_or("malformed tree entry: missing mode separator")?;
+            let mode_text = std::str::from_utf8(&data[offset..mode_end])
+                .map_err(|_| "malformed tree entry mode")?;
+            if mode_text.is_empty() || !mode_text.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
+            {
+                return Err("malformed tree entry mode".into());
+            }
+            let mode =
+                u32::from_str_radix(mode_text, 8).map_err(|_| "malformed tree entry mode")?;
+            let name_start = mode_end + 1;
+            let name_end = data[name_start..]
+                .iter()
+                .position(|byte| *byte == 0)
+                .map(|n| name_start + n)
+                .ok_or("malformed tree entry: missing name terminator")?;
+            if name_end == name_start {
+                return Err("empty filename in tree entry".into());
+            }
+            let oid_start = name_end + 1;
+            let oid_end = oid_start
+                .checked_add(hash.size())
+                .ok_or("tree object id overflow")?;
+            let oid_bytes = data
+                .get(oid_start..oid_end)
+                .ok_or("truncated tree object id")?;
+            if &data[name_start..name_end] == name {
+                return Ok(Some((mode, ObjectId::from_bytes(hash, oid_bytes)?)));
+            }
+            offset = oid_end;
+        }
+        Ok(None)
+    }
+
     pub fn parse(data: &[u8], hash: HashKind) -> Result<Self> {
         let mut entries = Vec::new();
         let mut offset = 0;
@@ -323,6 +363,14 @@ mod tests {
         };
         let bytes = tree.serialize(HashKind::Sha1).unwrap();
         assert_eq!(Tree::parse(&bytes, HashKind::Sha1).unwrap(), tree);
+        assert_eq!(
+            Tree::find_entry(&bytes, HashKind::Sha1, b"file").unwrap(),
+            Some((0o100644, oid))
+        );
+        assert_eq!(
+            Tree::find_entry(&bytes, HashKind::Sha1, b"missing").unwrap(),
+            None
+        );
     }
 
     #[test]

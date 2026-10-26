@@ -738,11 +738,12 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
             "bad config value for 'diff.submodule': {format}"
         )));
     }
+    let mut warnings = Vec::new();
     let comparison = match command {
-        Command::Files => compare_files(&repo, &parsed),
-        Command::Index => compare_index(&repo, &parsed),
+        Command::Files => compare_files(&repo, &parsed, &mut warnings),
+        Command::Index => compare_index(&repo, &parsed, &mut warnings),
         Command::Tree => compare_tree_command(&repo, &parsed),
-        Command::Diff => compare_diff(&repo, &parsed),
+        Command::Diff => compare_diff(&repo, &parsed, &mut warnings),
     };
     let mut changes = match comparison {
         Ok(changes) => changes,
@@ -755,6 +756,9 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
         }
         Err(error) => return Err(error),
     };
+    for warning in warnings {
+        eprint!("{warning}");
+    }
     let options = apply_pathspec(&repo, &parsed, changes)?;
     changes = options;
     let mut render = parsed.render.clone();
@@ -1093,13 +1097,21 @@ fn full_worktree_snapshot(repo: &Repository) -> Result<BTreeMap<Vec<u8>, DiffEnt
     Ok(snapshot)
 }
 
-fn compare_files(repo: &Repository, _parsed: &Parsed) -> Result<Vec<DiffChange>> {
+fn compare_files(
+    repo: &Repository,
+    _parsed: &Parsed,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<DiffChange>> {
     let index = tree_diff::index_snapshot(repo)?;
-    let work = tree_diff::worktree_snapshot(repo, index.keys().cloned())?;
+    let work = worktree_snapshot_for_diff(repo, index.keys().cloned(), warnings)?;
     Ok(tree_diff::compare(&index, &work))
 }
 
-fn compare_index(repo: &Repository, parsed: &Parsed) -> Result<Vec<DiffChange>> {
+fn compare_index(
+    repo: &Repository,
+    parsed: &Parsed,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<DiffChange>> {
     let treeish = parsed
         .revisions
         .first()
@@ -1119,7 +1131,7 @@ fn compare_index(repo: &Repository, parsed: &Parsed) -> Result<Vec<DiffChange>> 
         let mut paths = tree.keys().chain(index.keys()).cloned().collect::<Vec<_>>();
         paths.sort();
         paths.dedup();
-        let mut work = tree_diff::worktree_snapshot(repo, paths)?;
+        let mut work = worktree_snapshot_for_diff(repo, paths, warnings)?;
         if parsed.render.copies_harder {
             work = full_worktree_snapshot(repo)?;
         }
@@ -1127,7 +1139,11 @@ fn compare_index(repo: &Repository, parsed: &Parsed) -> Result<Vec<DiffChange>> 
     }
 }
 
-fn compare_diff(repo: &Repository, parsed: &Parsed) -> Result<Vec<DiffChange>> {
+fn compare_diff(
+    repo: &Repository,
+    parsed: &Parsed,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<DiffChange>> {
     if parsed.cached {
         let before = parsed
             .revisions
@@ -1159,10 +1175,15 @@ fn compare_diff(repo: &Repository, parsed: &Parsed) -> Result<Vec<DiffChange>> {
         let new = tree_diff::tree_snapshot(repo, &right.to_hex())?;
         return Ok(tree_diff::compare(&old, &new));
     }
+    if parsed.revisions.len() == 1
+        && let Some((left, right)) = parsed.revisions[0].split_once("..")
+    {
+        let left = if left.is_empty() { "HEAD" } else { left };
+        let right = if right.is_empty() { "HEAD" } else { right };
+        return compare_revision_operands(repo, left, right);
+    }
     if parsed.revisions.len() >= 2 {
-        let left = tree_diff::tree_snapshot(repo, &parsed.revisions[0])?;
-        let right = tree_diff::tree_snapshot(repo, &parsed.revisions[1])?;
-        return Ok(tree_diff::compare(&left, &right));
+        return compare_revision_operands(repo, &parsed.revisions[0], &parsed.revisions[1]);
     }
     if let Some(rev) = parsed.revisions.first() {
         if is_treeish(repo, rev) {
@@ -1171,7 +1192,7 @@ fn compare_diff(repo: &Repository, parsed: &Parsed) -> Result<Vec<DiffChange>> {
             let paths = tree.keys().chain(index.keys()).cloned().collect::<Vec<_>>();
             return Ok(tree_diff::compare(
                 &tree,
-                &tree_diff::worktree_snapshot(repo, paths)?,
+                &worktree_snapshot_for_diff(repo, paths, warnings)?,
             ));
         }
         let index = tree_diff::index_snapshot(repo)?;
@@ -1193,10 +1214,20 @@ fn compare_diff(repo: &Repository, parsed: &Parsed) -> Result<Vec<DiffChange>> {
             .collect::<Vec<_>>();
         return Ok(tree_diff::compare(
             &index,
-            &tree_diff::worktree_snapshot(repo, selected)?,
+            &worktree_snapshot_for_diff(repo, selected, warnings)?,
         ));
     }
-    compare_files(repo, parsed)
+    compare_files(repo, parsed, warnings)
+}
+
+fn worktree_snapshot_for_diff(
+    repo: &Repository,
+    paths: impl IntoIterator<Item = Vec<u8>>,
+    warnings: &mut Vec<String>,
+) -> Result<BTreeMap<Vec<u8>, DiffEntry>> {
+    let snapshot = tree_diff::worktree_snapshot_for_diff(repo, paths)?;
+    warnings.extend(snapshot.warnings);
+    Ok(snapshot.entries)
 }
 
 fn compare_tree_command(repo: &Repository, parsed: &Parsed) -> Result<Vec<DiffChange>> {
@@ -1252,6 +1283,57 @@ fn compare_tree_command(repo: &Repository, parsed: &Parsed) -> Result<Vec<DiffCh
     } else {
         Err(Error::fatal("diff-tree requires a tree-ish"))
     }
+}
+
+fn revision_blob_entry(repo: &Repository, name: &str) -> Result<Option<DiffEntry>> {
+    let oid = ori_core::revision::resolve(repo, name)?;
+    let object = repo.read_object(&oid)?;
+    if object.kind != ori_core::object::ObjectKind::Blob {
+        return Ok(None);
+    }
+    let (path, mode) = if let Some((treeish, path)) = name.split_once(':') {
+        if let Some(entry) = tree_diff::tree_entry(repo, treeish, path.as_bytes())? {
+            (entry.path, entry.mode)
+        } else {
+            (path.as_bytes().to_vec(), 0o100644)
+        }
+    } else {
+        (name.as_bytes().to_vec(), 0o100644)
+    };
+    Ok(Some(DiffEntry {
+        path,
+        mode,
+        oid,
+        data: object.data,
+    }))
+}
+
+fn revision_diff_snapshot(repo: &Repository, name: &str) -> Result<BTreeMap<Vec<u8>, DiffEntry>> {
+    if let Some(entry) = revision_blob_entry(repo, name)? {
+        return Ok(BTreeMap::from([(entry.path.clone(), entry)]));
+    }
+    tree_diff::tree_snapshot(repo, name)
+}
+
+fn compare_revision_operands(
+    repo: &Repository,
+    old_name: &str,
+    new_name: &str,
+) -> Result<Vec<DiffChange>> {
+    if let (Some(old), Some(new)) = (
+        revision_blob_entry(repo, old_name)?,
+        revision_blob_entry(repo, new_name)?,
+    ) {
+        return Ok(vec![DiffChange {
+            kind: ChangeKind::Modified,
+            old: Some(old),
+            new: Some(new),
+            similarity: None,
+        }]);
+    }
+    let old = revision_diff_snapshot(repo, old_name)?;
+    let new = revision_diff_snapshot(repo, new_name)?;
+    Ok(tree_diff::compare(&old, &new))
 }
 
 fn maybe_tree_snapshot(repo: &Repository, name: &str) -> Result<BTreeMap<Vec<u8>, DiffEntry>> {
@@ -2841,6 +2923,7 @@ fn render_patch(
         ignore_blank_lines: opt.ignore_blank_lines,
         ignore_matching_lines: opt.ignore_matching_lines.clone(),
         function_context: opt.function_context,
+        indent_heuristic: true,
         function_pattern,
     };
     let DiffResult::Text { patch, .. } = diff::diff(old_data, new_data, &line_options) else {
@@ -3373,7 +3456,6 @@ fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
         .iter()
         .filter_map(|(_, d)| d.parse::<usize>().ok())
         .sum::<usize>();
-    let graph_width = 40usize.min(opt.stat_width.saturating_sub(10));
     let natural_name_width = changes
         .iter()
         .map(|change| {
@@ -3396,10 +3478,12 @@ fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
         .min(natural_name_width);
     let max_value = counts
         .iter()
-        .filter_map(|(a, d)| Some(a.parse::<usize>().ok()?.max(d.parse().ok()?)))
+        .filter_map(|(a, d)| Some(a.parse::<usize>().ok()?.saturating_add(d.parse().ok()?)))
         .max()
         .unwrap_or(1)
         .max(1);
+    let count_width = max_value.to_string().len();
+    let graph_width = 40usize.min(opt.stat_width.saturating_sub(name_width + count_width + 6));
     for (emitted, ((name, (adds, dels)), change)) in
         names.iter().zip(&counts).zip(changes).enumerate()
     {
@@ -3437,18 +3521,17 @@ fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
             } else {
                 (n * graph_width / max_value).max(1).min(graph_width)
             };
-            let plus = (units * a)
-                .checked_div(n)
-                .unwrap_or(0)
-                .max(usize::from(a > 0));
-            (
-                format!(
-                    "{}{}",
-                    "+".repeat(plus),
-                    "-".repeat(units.saturating_sub(plus))
-                ),
-                n,
-            )
+            let plus = if a == 0 {
+                0
+            } else {
+                (units * a).checked_div(n).unwrap_or(0).max(1)
+            };
+            let minus = if d == 0 {
+                0
+            } else {
+                (units * d).checked_div(n).unwrap_or(0).max(1)
+            };
+            (format!("{}{}", "+".repeat(plus), "-".repeat(minus)), n)
         };
         let _ = change;
         let padding = name_width.saturating_sub(label.len());
@@ -3457,7 +3540,7 @@ fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
         out.extend(std::iter::repeat_n(b' ', padding));
         out.extend_from_slice(
             format!(
-                " | {changed}{}\n",
+                " | {changed:>count_width$}{}\n",
                 if graph.is_empty() {
                     String::new()
                 } else {
@@ -3479,16 +3562,23 @@ fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
         } else {
             "deletions"
         };
-        if changed_files == 1 {
-            out.extend_from_slice(
-                format!(
-                    " 1 file changed, {total_added} {insertion}(+), {total_deleted} {deletion}(-)\n"
-                )
-                .as_bytes(),
-            );
+        let summary = match (total_added > 0, total_deleted > 0) {
+            (true, true) => format!("{total_added} {insertion}(+), {total_deleted} {deletion}(-)"),
+            (true, false) => format!("{total_added} {insertion}(+)"),
+            (false, true) => format!("{total_deleted} {deletion}(-)"),
+            (false, false) => "0 insertions(+), 0 deletions(-)".to_owned(),
+        };
+        let changed = if changed_files == 1 {
+            "1 file changed"
         } else {
-            out.extend_from_slice(format!(" {changed_files} files changed, {total_added} {insertion}(+), {total_deleted} {deletion}(-)\n").as_bytes());
-        }
+            "files changed"
+        };
+        let changed_count = if changed_files == 1 {
+            String::new()
+        } else {
+            format!("{changed_files} ")
+        };
+        out.extend_from_slice(format!(" {changed_count}{changed}, {summary}\n").as_bytes());
     }
 }
 

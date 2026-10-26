@@ -117,6 +117,17 @@ fn summary_and_diff_show_submodule_commit_changes() {
 }
 
 #[test]
+fn diff_log_reports_a_gitlink_removed_from_the_worktree() {
+    let twin = committed_superproject();
+    twin.fixture("super", &["rm", "-f", "sub"])
+        .fixture("super", &["commit", "-q", "-m", "remove-submodule"])
+        .fixture("super", &["reset", "--mixed", "HEAD^"]);
+
+    twin.both("super", &["diff-index", "-p", "--submodule=log", "HEAD"]);
+    twin.both("super", &["diff-index", "-p", "--submodule=diff", "HEAD"]);
+}
+
+#[test]
 fn update_init_clones_and_checks_out_the_recorded_gitlink() {
     let twin = committed_superproject();
     twin.fixture("super", &["submodule", "deinit", "-f", "--", "sub"]);
