@@ -9,7 +9,9 @@ use crate::ignore::IgnoreOptions;
 use crate::index::IndexEntry;
 use crate::repo::Repository;
 use crate::walk::{DirectoryMode, EntryKind, WalkOptions, WorktreeIgnoreFiles, walk_worktree};
-use crate::worktree::{entry_matches_worktree_with_conversion, os_bytes, worktree_path};
+use crate::worktree::{
+    entry_matches_worktree_with_conversion_and_index_mtime, os_bytes, worktree_path,
+};
 use crate::{ObjectId, Result};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -94,6 +96,9 @@ impl Repository {
             .as_deref()
             .ok_or("this operation must be run in a work tree")?;
         let mut index = self.read_index()?;
+        let index_mtime = fs::metadata(self.index_path())
+            .ok()
+            .and_then(|metadata| metadata.modified().ok());
         index.entries = self.expand_sparse_index_entries(&index)?;
         let head_oid = self.resolve_ref("HEAD").ok();
         let branch = crate::commit::head_branch(self);
@@ -106,6 +111,10 @@ impl Repository {
             .into_iter()
             .map(|entry| (entry.path.clone(), entry))
             .collect();
+        let file_mode = Config::read_all(Some(self))?
+            .value("core.filemode")
+            .map(is_true)
+            .unwrap_or(true);
         let mut staged: BTreeMap<Vec<u8>, char> = BTreeMap::new();
         let mut unstaged: BTreeMap<Vec<u8>, char> = BTreeMap::new();
         let mut items = BTreeMap::<Vec<u8>, StatusItem>::new();
@@ -129,7 +138,8 @@ impl Repository {
                 None => 'A',
                 Some(old)
                     if old.oid != entry.oid
-                        || canonical_mode(old.mode) != canonical_mode(entry.mode) =>
+                        || canonical_mode(old.mode, file_mode)
+                            != canonical_mode(entry.mode, file_mode) =>
                 {
                     if file_type(old.mode) != file_type(entry.mode) {
                         'T'
@@ -150,10 +160,6 @@ impl Repository {
             let _ = old;
         }
 
-        let file_mode = Config::read_all(Some(self))?
-            .value("core.filemode")
-            .map(is_true)
-            .unwrap_or(true);
         let symlinks = Config::read_all(Some(self))?
             .value("core.symlinks")
             .map(is_true)
@@ -175,13 +181,14 @@ impl Repository {
                 submodule_worktree_status(entry, &path, untracked != "no")?
             } else if fs::symlink_metadata(&path).is_err() {
                 'D'
-            } else if !entry_matches_worktree_with_conversion(
+            } else if !entry_matches_worktree_with_conversion_and_index_mtime(
                 self,
                 entry,
                 &path,
                 &entry.path,
                 file_mode,
                 symlinks,
+                index_mtime,
             )? {
                 let mode = fs::symlink_metadata(&path)
                     .ok()
@@ -391,8 +398,8 @@ fn submodule_worktree_status(
     }
 }
 
-fn canonical_mode(mode: u32) -> u32 {
-    if file_type(mode) == 0o100000 {
+fn canonical_mode(mode: u32, file_mode: bool) -> u32 {
+    if !file_mode && file_type(mode) == 0o100000 {
         0o100000
     } else {
         mode

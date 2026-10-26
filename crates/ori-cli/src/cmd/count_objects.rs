@@ -32,6 +32,7 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     let mut garbage_size = 0_u64;
     let mut packed = BTreeSet::new();
     let mut packs = Vec::new();
+    let mut pack_size_bytes = 0_u64;
     if objects.is_dir() {
         for entry in fs::read_dir(&objects).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
@@ -46,11 +47,17 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
                         let path = file.path();
                         match path.extension().and_then(|s| s.to_str()) {
                             Some("idx") => {
+                                pack_size_bytes +=
+                                    file.metadata().map_err(|e| e.to_string())?.len();
                                 let bytes = fs::read(&path).map_err(|e| e.to_string())?;
                                 let index = PackIndex::parse(&bytes, repo.hash)?;
                                 packed.extend(index.entries().iter().map(|row| row.oid));
                             }
-                            Some("pack") => packs.push(path),
+                            Some("pack") => {
+                                pack_size_bytes +=
+                                    file.metadata().map_err(|e| e.to_string())?.len();
+                                packs.push(path);
+                            }
                             _ => {}
                         }
                     }
@@ -99,12 +106,7 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     println!("size: {}", size(loose_size));
     println!("in-pack: {}", packed.len());
     println!("packs: {}", packs.len());
-    let pack_size = packs
-        .iter()
-        .filter_map(|path| fs::metadata(path).ok())
-        .map(|m| allocated_kib(&m))
-        .sum::<u64>();
-    println!("size-pack: {}", size(pack_size));
+    println!("size-pack: {}", size(pack_size_bytes / 1024));
     println!("prune-packable: {prune_packable}");
     println!("garbage: {garbage}");
     println!("size-garbage: {}", size(garbage_size));

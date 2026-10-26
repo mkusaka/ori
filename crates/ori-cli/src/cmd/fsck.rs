@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
 use ori_core::index::Index;
 use ori_core::object::{GitObject, ObjectKind};
+use ori_core::packfile::PackIndex;
 use ori_core::repo::Repository;
 use ori_core::{Error, ObjectId, Result};
 
@@ -45,6 +46,7 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     }
     let repo = Repository::discover()?;
     let all = repo.all_object_ids()?;
+    let connectivity_only = parsed.is_set("connectivity-only");
     let mut roots = Vec::new();
     if parsed.arguments.is_empty() {
         roots.extend(repo.enumerate_refs()?.into_values());
@@ -77,6 +79,16 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         if !reachable.insert(oid) {
             continue;
         }
+        if connectivity_only {
+            match repo.object_info(&oid) {
+                Ok(info) if info.kind == ObjectKind::Blob => continue,
+                Err(error) => {
+                    problems.push(format!("missing object {oid}: {error}"));
+                    continue;
+                }
+                _ => {}
+            }
+        }
         let object = match repo.read_object(&oid) {
             Ok(object) => object,
             Err(error) => {
@@ -106,11 +118,34 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     }
 
     if parsed.is_set("unreachable") || parsed.boolean("dangling") != Some(false) {
-        let unreachable = all.difference(&reachable).copied().collect::<Vec<_>>();
+        let mut unreachable = all.difference(&reachable).copied().collect::<Vec<_>>();
+        let pack_order = packed_object_order(&repo)?;
+        unreachable.sort_by_key(|oid| {
+            pack_order
+                .get(oid)
+                .copied()
+                .unwrap_or((usize::MAX, u64::MAX))
+        });
+        let mut objects = Vec::new();
         for oid in unreachable {
+            if connectivity_only
+                && repo
+                    .object_info(&oid)
+                    .is_ok_and(|info| info.kind == ObjectKind::Blob)
+            {
+                continue;
+            }
             let Ok(object) = repo.read_object(&oid) else {
                 continue;
             };
+            if parsed.boolean("dangling") != Some(false)
+                && let Ok(references) = object_references(&object, repo.hash)
+            {
+                used.extend(references);
+            }
+            objects.push((oid, object));
+        }
+        for (oid, object) in objects {
             if parsed.is_set("unreachable") {
                 println!("unreachable {} {}", object.kind.as_str(), oid);
             }
@@ -192,7 +227,6 @@ fn object_references(object: &GitObject, hash: ori_core::hash::HashKind) -> Resu
                 let mode = &object.data[position..space];
                 if mode == b"40000"
                     || mode == b"040000"
-                    || mode == b"160000"
                     || mode == b"100644"
                     || mode == b"100755"
                     || mode == b"120000"
@@ -204,6 +238,34 @@ fn object_references(object: &GitObject, hash: ori_core::hash::HashKind) -> Resu
             Ok(result)
         }
     }
+}
+
+fn packed_object_order(repo: &Repository) -> Result<HashMap<ObjectId, (usize, u64)>> {
+    let mut result = HashMap::new();
+    let mut pack_number = 0;
+    for objects in repo.object_directories()? {
+        let pack_dir = objects.join("pack");
+        let Ok(entries) = fs::read_dir(pack_dir) else {
+            continue;
+        };
+        let mut indexes = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "idx"))
+            .collect::<Vec<_>>();
+        indexes.sort();
+        for path in indexes {
+            let index = PackIndex::parse(
+                &fs::read(path).map_err(|error| error.to_string())?,
+                repo.hash,
+            )?;
+            for entry in index.entries() {
+                result.insert(entry.oid, (pack_number, entry.offset));
+            }
+            pack_number += 1;
+        }
+    }
+    Ok(result)
 }
 
 fn parse_oid(bytes: &[u8], hash: ori_core::hash::HashKind) -> Result<ObjectId> {

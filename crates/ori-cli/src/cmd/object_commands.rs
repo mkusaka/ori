@@ -539,6 +539,31 @@ pub fn cat_file(parsed: ParsedArgs) -> Result<()> {
         .to_str()
         .ok_or_else(|| usage("invalid object name"))?;
     let oid = resolve_object_name(&repo, name)?;
+    if requested_type.is_none() && matches!(mode, CatMode::Type | CatMode::Size) {
+        let info = match repo.object_info(&oid) {
+            Ok(info) => info,
+            Err(error)
+                if mode == CatMode::Type
+                    && error.to_string().contains("unsupported Git object type")
+                    && oid.to_hex().len() == repo.hash.size() * 2 =>
+            {
+                return Err(Error::Exit(
+                    128,
+                    format!(
+                        "error: header for {oid} too long, exceeds 32 bytes\nfatal: git cat-file: could not get object info"
+                    ),
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        let mut stdout = io::stdout().lock();
+        if mode == CatMode::Type {
+            writeln!(stdout, "{}", info.kind.as_str())?;
+        } else {
+            writeln!(stdout, "{}", info.size)?;
+        }
+        return Ok(());
+    }
     let object = match repo.read_object(&oid) {
         Ok(object) => object,
         Err(error)
@@ -787,6 +812,27 @@ fn emit_batch(
             return Ok(());
         }
     };
+    let format = custom.unwrap_or("%(objectname) %(objecttype) %(objectsize)");
+    if mode == CatMode::BatchCheck {
+        let object_info = match repo.object_info(&oid) {
+            Ok(info) => info,
+            Err(_) => {
+                output.write_all(format!("{name} missing").as_bytes())?;
+                output.write_all(line_end)?;
+                return Ok(());
+            }
+        };
+        let info = expand_format(
+            format,
+            &oid.to_hex(),
+            object_info.kind.as_str(),
+            object_info.size,
+            rest,
+        );
+        output.write_all(info.as_bytes())?;
+        output.write_all(line_end)?;
+        return Ok(());
+    }
     let object = match repo.read_object(&oid) {
         Ok(object) => object,
         Err(_) => {
@@ -795,7 +841,6 @@ fn emit_batch(
             return Ok(());
         }
     };
-    let format = custom.unwrap_or("%(objectname) %(objecttype) %(objectsize)");
     let info = expand_format(
         format,
         &oid.to_hex(),
@@ -805,10 +850,8 @@ fn emit_batch(
     );
     output.write_all(info.as_bytes())?;
     output.write_all(line_end)?;
-    if mode == CatMode::Batch {
-        output.write_all(&object.data)?;
-        output.write_all(line_end)?;
-    }
+    output.write_all(&object.data)?;
+    output.write_all(line_end)?;
     Ok(())
 }
 

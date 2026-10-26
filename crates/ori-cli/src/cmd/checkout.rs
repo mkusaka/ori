@@ -79,7 +79,7 @@ pub(super) const CHECKOUT_OPTIONS: &[Opt] = &[
         false,
         "update submodules recursively",
     ),
-    Opt::string(None, "track", "mode", true, "set up tracking mode"),
+    Opt::optional(Some('t'), "track", "mode", true, "set up tracking mode"),
     Opt::boolean(
         None,
         "no-track",
@@ -155,7 +155,7 @@ pub(super) const SWITCH_OPTIONS: &[Opt] = &[
         false,
         "update submodules recursively",
     ),
-    Opt::string(None, "track", "mode", true, "set up tracking mode"),
+    Opt::optional(Some('t'), "track", "mode", true, "set up tracking mode"),
     Opt::boolean(
         None,
         "no-track",
@@ -539,6 +539,15 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         format!("refs/heads/{target_name}")
     };
     let branch_target = repo.resolve_ref(&branch_ref).ok();
+    if parsed.is_set("track") && create.is_none() && branch_target.is_some() {
+        return Err(Error::fatal(format!(
+            "'{}' is not a valid remote branch name",
+            positionals
+                .first()
+                .map(String::as_str)
+                .unwrap_or(&target_name)
+        )));
+    }
     let target = if create.is_some() {
         let startpoint = positionals.first().unwrap_or(&default_start);
         ori_core::revision::resolve(&repo, &format!("{startpoint}^{{commit}}"))?
@@ -552,11 +561,17 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         target
     };
     let tracking = if let Some((name, _)) = &create {
-        let startpoint = positionals.first().unwrap_or(&default_start);
+        let tracking_start = positionals
+            .first()
+            .cloned()
+            .or_else(|| {
+                ori_core::commit::head_branch(&repo).map(|branch| format!("refs/heads/{branch}"))
+            })
+            .unwrap_or_else(|| default_start.clone());
         super::branch::branch_tracking_configuration(
             &repo,
             name,
-            startpoint,
+            &tracking_start,
             parsed.is_set("track"),
             parsed.value("track").and_then(|value| value.to_str()),
             parsed.is_set("no-track"),
