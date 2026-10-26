@@ -155,6 +155,11 @@ def main() -> int:
     ap.add_argument("--verbose", action="store_true", help="run with -v and print each script's output")
     ap.add_argument("patterns", nargs="*", default=["t[0-9]*.sh"])
     args = ap.parse_args()
+    if args.update_baseline and os.environ.get("ORI_COORDINATOR") != "1":
+        sys.exit(
+            "--update-baseline is reserved for the coordinator (set ORI_COORDINATOR=1); "
+            "report losses instead of editing the baseline"
+        )
 
     tdir = args.git_src.resolve() / "t"
     if not (args.git_src / "t/helper/test-tool").exists():
