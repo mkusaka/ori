@@ -1,0 +1,258 @@
+mod support;
+use std::path::Path;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use support::Twin;
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn repo() -> Twin {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"]);
+    t.write("repo/file", b"one\n");
+    t.fixture("repo", &["add", "file"]);
+    t.fixture("repo", &["commit", "-q", "-m", "one"]);
+    t.write("repo/file", b"two\n");
+    t.fixture("repo", &["commit", "-qam", "two"]);
+    t
+}
+
+fn git(repo: &Path, args: &[&str]) -> Output {
+    Command::new(support::reference_git())
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "A U Thor")
+        .env("GIT_AUTHOR_EMAIL", "author@example.com")
+        .env("GIT_AUTHOR_DATE", "1112911993 -0700")
+        .env("GIT_COMMITTER_NAME", "C O Mitter")
+        .env("GIT_COMMITTER_EMAIL", "committer@example.com")
+        .env("GIT_COMMITTER_DATE", "1112911993 -0700")
+        .output()
+        .unwrap()
+}
+
+fn ori(repo: &Path, args: &[&str]) -> Output {
+    ori_command(repo, args, false)
+}
+
+fn ori_command(repo: &Path, args: &[&str], external_midx_rev: bool) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ori"));
+    command
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "A U Thor")
+        .env("GIT_AUTHOR_EMAIL", "author@example.com")
+        .env("GIT_AUTHOR_DATE", "1112911993 -0700")
+        .env("GIT_COMMITTER_NAME", "C O Mitter")
+        .env("GIT_COMMITTER_EMAIL", "committer@example.com")
+        .env("GIT_COMMITTER_DATE", "1112911993 -0700");
+    if external_midx_rev {
+        command.env("GIT_TEST_MIDX_WRITE_REV", "1");
+    }
+    command.output().unwrap()
+}
+
+fn standalone_repo() -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "ori-bitmap-git-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&path).unwrap();
+    assert!(git(&path, &["init", "-q"]).status.success());
+    assert!(
+        git(&path, &["config", "user.name", "A U Thor"])
+            .status
+            .success()
+    );
+    assert!(
+        git(&path, &["config", "user.email", "author@example.com"])
+            .status
+            .success()
+    );
+    std::fs::write(path.join("file"), b"one\n").unwrap();
+    assert!(git(&path, &["add", "file"]).status.success());
+    assert!(git(&path, &["commit", "-q", "-m", "one"]).status.success());
+    path
+}
+
+#[test]
+fn repack_bitmap_is_readable_by_git_and_rev_list() {
+    let t = repo();
+    t.fixture("repo", &["repack", "-a", "-d", "-q", "-b"]);
+
+    let written = t.candidate(
+        "repo",
+        &["repack", "-a", "-d", "-q", "--write-bitmap-index"],
+    );
+    assert_eq!(
+        written.code,
+        Some(0),
+        "ori failed to write bitmap: {written:?}"
+    );
+
+    let actual = t.candidate("repo", &["rev-list", "--test-bitmap", "HEAD"]);
+    assert_eq!(
+        actual.code,
+        Some(0),
+        "ori failed to test pack bitmap: {actual:?}"
+    );
+    assert!(
+        actual.stdout.contains("OK!"),
+        "bitmap was not verified: {actual:?}"
+    );
+
+    t.both(
+        "repo",
+        &["rev-list", "--use-bitmap-index", "--count", "--all"],
+    );
+    t.both(
+        "repo",
+        &[
+            "rev-list",
+            "--use-bitmap-index",
+            "--count",
+            "--objects",
+            "--all",
+        ],
+    );
+    let object_args = [
+        "rev-list",
+        "--use-bitmap-index",
+        "--objects",
+        "--no-object-names",
+        "--all",
+    ];
+    let expected = t.reference("repo", &object_args);
+    let actual = t.candidate("repo", &object_args);
+    assert_eq!(actual.code, expected.code);
+    let sorted_lines = |output: &str| {
+        let mut lines = output.lines().map(str::to_owned).collect::<Vec<_>>();
+        lines.sort_unstable();
+        lines
+    };
+    assert_eq!(sorted_lines(&actual.stdout), sorted_lines(&expected.stdout));
+    let path = standalone_repo();
+    assert!(
+        git(&path, &["config", "pack.writeBitmapLookupTable", "true"])
+            .status
+            .success()
+    );
+    let written = ori(&path, &["repack", "-a", "-d", "-q", "-b"]);
+    assert!(written.status.success(), "ori repack failed: {written:?}");
+    let loaded = git(&path, &["rev-list", "--test-bitmap", "HEAD"]);
+    assert!(
+        loaded.status.success(),
+        "Git rejected ori's bitmap: {loaded:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&loaded.stderr).contains("OK!"),
+        "Git output: {loaded:?}"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn multi_pack_index_bitmap_is_readable_by_git() {
+    let t = repo();
+    t.fixture("repo", &["repack", "-a", "-d", "-q", "-b"]);
+    t.write("repo/file", b"three\n");
+    t.fixture("repo", &["commit", "-qam", "three"]);
+    t.fixture("repo", &["repack", "-q"]);
+    t.fixture(
+        "repo",
+        &["multi-pack-index", "write", "--bitmap", "--no-progress"],
+    );
+
+    let written = t.candidate(
+        "repo",
+        &["multi-pack-index", "write", "--bitmap", "--no-progress"],
+    );
+    assert_eq!(
+        written.code,
+        Some(0),
+        "ori failed to write MIDX bitmap: {written:?}"
+    );
+
+    let actual = t.candidate("repo", &["rev-list", "--test-bitmap", "HEAD"]);
+    assert_eq!(
+        actual.code,
+        Some(0),
+        "ori failed to test MIDX bitmap: {actual:?}"
+    );
+    assert!(
+        actual.stdout.contains("OK!"),
+        "bitmap was not verified: {actual:?}"
+    );
+
+    let path = standalone_repo();
+    assert!(
+        git(&path, &["config", "pack.writeBitmapLookupTable", "true"])
+            .status
+            .success()
+    );
+    let written = ori(&path, &["repack", "-a", "-d", "-q", "-b"]);
+    assert!(
+        written.status.success(),
+        "ori initial repack failed: {written:?}"
+    );
+    std::fs::write(path.join("file"), b"two\n").unwrap();
+    assert!(git(&path, &["commit", "-qam", "two"]).status.success());
+    let repacked = ori(&path, &["repack", "-q"]);
+    assert!(
+        repacked.status.success(),
+        "ori incremental repack failed: {repacked:?}"
+    );
+    let preferred_pack = std::fs::read_dir(path.join(".git/objects/pack"))
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .find(|candidate| {
+            candidate
+                .extension()
+                .is_some_and(|extension| extension == "idx")
+        })
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let preferred_option = format!("--preferred-pack={preferred_pack}");
+    let written = ori_command(
+        &path,
+        &[
+            "multi-pack-index",
+            "write",
+            "--bitmap",
+            "--no-progress",
+            &preferred_option,
+        ],
+        true,
+    );
+    assert!(
+        written.status.success(),
+        "ori MIDX write failed: {written:?}"
+    );
+    let loaded = git(&path, &["rev-list", "--test-bitmap", "HEAD"]);
+    assert!(
+        loaded.status.success(),
+        "Git rejected ori's MIDX bitmap: {loaded:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&loaded.stderr).contains("OK!"),
+        "Git output: {loaded:?}"
+    );
+    let expected_count = git(&path, &["rev-list", "--count", "HEAD"]);
+    let actual_count = ori(
+        &path,
+        &["rev-list", "--count", "--use-bitmap-index", "HEAD"],
+    );
+    assert_eq!(
+        actual_count.stdout, expected_count.stdout,
+        "ori failed to use an external MIDX reverse index"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
