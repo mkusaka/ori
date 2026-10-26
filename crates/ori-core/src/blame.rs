@@ -161,8 +161,7 @@ pub fn blame(
     find_copies: bool,
 ) -> Result<BlameResult> {
     let path = path.strip_prefix(b"./").unwrap_or(path).to_vec();
-    let graph = crate::commit_graph::CommitGraph::load(repo);
-    let commits = reachable_nodes(repo, tip, graph.as_ref())?;
+    let commits = reachable_nodes(repo, tip, commit_graph_usable(repo))?;
     let order = descendants_first(&commits);
     let mut path_entries = PathEntryCache::new();
     let mut blob_contents = HashMap::new();
@@ -493,7 +492,7 @@ impl FrontierContext<'_> {
 fn reachable_nodes(
     repo: &Repository,
     tip: ObjectId,
-    graph: Option<&crate::commit_graph::CommitGraph>,
+    use_graph: bool,
 ) -> Result<BTreeMap<ObjectId, CommitInfo>> {
     let mut pending = vec![tip];
     let mut commits = BTreeMap::new();
@@ -501,7 +500,8 @@ fn reachable_nodes(
         if commits.contains_key(&oid) {
             continue;
         }
-        let info = if let Some(commit) = graph.and_then(|graph| graph.get(&oid)) {
+        let info = if let Some(commit) = use_graph.then(|| repo.commit_graph_entry(&oid)).flatten()
+        {
             CommitInfo {
                 tree: commit.tree,
                 parents: commit.parents.clone(),
@@ -558,6 +558,19 @@ fn descendants_first(commits: &BTreeMap<ObjectId, CommitInfo>) -> Vec<ObjectId> 
         }
     }
     order
+}
+
+/// Whether commit-graph data (parents and changed-path filters) describes the
+/// history Git itself would walk: not when disabled, shallow or grafted.
+fn commit_graph_usable(repo: &Repository) -> bool {
+    let disabled = crate::config::Config::read_all(Some(repo)).is_ok_and(|config| {
+        config
+            .value("core.commitgraph")
+            .is_some_and(|value| !crate::config::is_true(value))
+    });
+    !disabled
+        && !repo.common_dir.join("shallow").is_file()
+        && !repo.common_dir.join("info/grafts").is_file()
 }
 
 #[cfg(test)]

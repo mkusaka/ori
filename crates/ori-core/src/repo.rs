@@ -1,8 +1,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
+use std::sync::{Mutex, OnceLock};
 
 use crate::Error;
 use crate::ObjectId;
@@ -12,8 +13,7 @@ use crate::hash::HashKind;
 use crate::object::{GitObject, read_loose};
 use crate::pack;
 
-type PackIndexFiles = Arc<Vec<(PathBuf, Vec<u8>)>>;
-type CachedPackIndexFiles = std::result::Result<PackIndexFiles, String>;
+type CachedPackLookup = std::result::Result<pack::PackIndexLookup, String>;
 
 pub struct Repository {
     pub git_dir: PathBuf,
@@ -21,10 +21,12 @@ pub struct Repository {
     pub worktree: Option<PathBuf>,
     pub hash: HashKind,
     fsync_policy: OnceLock<std::result::Result<crate::fsync::Policy, String>>,
-    pack_index_files: Mutex<HashMap<PathBuf, CachedPackIndexFiles>>,
+    pack_lookup: OnceLock<CachedPackLookup>,
     pack_object_cache: Mutex<PackObjectCache>,
-    pack_files: Mutex<HashMap<PathBuf, File>>,
-    verified_pack_files: Mutex<BTreeSet<PathBuf>>,
+    pack_info_cache: Mutex<PackInfoCache>,
+    delta_cache_limit: OnceLock<usize>,
+    commit_graph: OnceLock<std::result::Result<Option<crate::commit_graph::CommitGraph>, String>>,
+    pack_data: Mutex<HashMap<PathBuf, Arc<crate::mapped_file::MappedFile>>>,
     verified_pack_objects: Mutex<HashSet<(PathBuf, usize)>>,
     replace_refs_present: OnceLock<bool>,
     object_directories: OnceLock<std::result::Result<Vec<PathBuf>, String>>,
@@ -37,18 +39,51 @@ struct PackObjectCache {
     bytes: usize,
 }
 
-impl PackObjectCache {
-    // ponytail: retain common delta bases across large batch walks without
-    // allowing a single command to cache an unbounded expanded object pack.
-    const MAX_BYTES: usize = 512 * 1024 * 1024;
-    const MAX_OBJECT_BYTES: usize = 4 * 1024 * 1024;
+#[derive(Default)]
+struct PackInfoCache {
+    objects: HashMap<(PathBuf, usize), crate::object::ObjectInfo>,
+    insertion_order: VecDeque<(PathBuf, usize)>,
+    bytes: usize,
+}
 
+impl PackInfoCache {
+    const MAX_BYTES: usize = 32 * 1024 * 1024;
+
+    fn get(&self, path: &Path, offset: usize) -> Option<crate::object::ObjectInfo> {
+        self.objects.get(&(path.to_path_buf(), offset)).copied()
+    }
+
+    fn insert(&mut self, path: &Path, offset: usize, info: crate::object::ObjectInfo) {
+        let key = (path.to_path_buf(), offset);
+        if self.objects.contains_key(&key) {
+            return;
+        }
+        let size = key.0.as_os_str().len() + std::mem::size_of::<crate::object::ObjectInfo>() + 16;
+        self.objects.insert(key.clone(), info);
+        self.insertion_order.push_back(key);
+        self.bytes += size;
+        while self.bytes > Self::MAX_BYTES {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            if self.objects.remove(&oldest).is_some() {
+                self.bytes = self.bytes.saturating_sub(
+                    oldest.0.as_os_str().len()
+                        + std::mem::size_of::<crate::object::ObjectInfo>()
+                        + 16,
+                );
+            }
+        }
+    }
+}
+
+impl PackObjectCache {
     fn get(&self, path: &Path, offset: usize) -> Option<GitObject> {
         self.objects.get(&(path.to_path_buf(), offset)).cloned()
     }
 
-    fn insert(&mut self, path: &Path, offset: usize, object: &GitObject) {
-        if object.data.len() > Self::MAX_OBJECT_BYTES {
+    fn insert(&mut self, path: &Path, offset: usize, object: &GitObject, max_bytes: usize) {
+        if max_bytes == 0 || object.data.len() > max_bytes {
             return;
         }
         let key = (path.to_path_buf(), offset);
@@ -59,7 +94,7 @@ impl PackObjectCache {
         self.objects.insert(key.clone(), object.clone());
         self.insertion_order.push_back(key);
         self.bytes += size;
-        while self.bytes > Self::MAX_BYTES {
+        while self.bytes > max_bytes {
             let Some(oldest) = self.insertion_order.pop_front() else {
                 break;
             };
@@ -219,10 +254,12 @@ impl Repository {
             worktree,
             hash,
             fsync_policy: OnceLock::new(),
-            pack_index_files: Mutex::new(HashMap::new()),
+            pack_lookup: OnceLock::new(),
             pack_object_cache: Mutex::new(PackObjectCache::default()),
-            pack_files: Mutex::new(HashMap::new()),
-            verified_pack_files: Mutex::new(BTreeSet::new()),
+            pack_info_cache: Mutex::new(PackInfoCache::default()),
+            delta_cache_limit: OnceLock::new(),
+            commit_graph: OnceLock::new(),
+            pack_data: Mutex::new(HashMap::new()),
             verified_pack_objects: Mutex::new(HashSet::new()),
             replace_refs_present: OnceLock::new(),
             object_directories: OnceLock::new(),
@@ -272,29 +309,24 @@ impl Repository {
         })
     }
 
-    pub(crate) fn cached_pack_file(&self, path: &Path) -> Result<File> {
+    pub(crate) fn cached_pack_data(
+        &self,
+        path: &Path,
+    ) -> Result<Arc<crate::mapped_file::MappedFile>> {
         let mut files = self
-            .pack_files
+            .pack_data
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !files.contains_key(path) {
             files.insert(
                 path.to_path_buf(),
-                File::open(path).map_err(|error| format!("{}: {error}", path.display()))?,
+                Arc::new(crate::mapped_file::MappedFile::open(path)?),
             );
         }
         files
             .get(path)
-            .ok_or_else(|| crate::Error::fatal("pack file cache insertion failed"))?
-            .try_clone()
-            .map_err(|error| error.to_string().into())
-    }
-
-    pub(crate) fn mark_pack_file_verified(&self, path: &Path) -> bool {
-        self.verified_pack_files
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(path.to_path_buf())
+            .cloned()
+            .ok_or_else(|| crate::Error::fatal("pack map cache insertion failed"))
     }
 
     pub(crate) fn is_pack_object_verified(&self, path: &Path, offset: usize) -> bool {
@@ -311,6 +343,29 @@ impl Repository {
             .insert((path.to_path_buf(), offset));
     }
 
+    pub(crate) fn cached_pack_info(
+        &self,
+        path: &Path,
+        offset: usize,
+    ) -> Option<crate::object::ObjectInfo> {
+        self.pack_info_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(path, offset)
+    }
+
+    pub(crate) fn cache_pack_info(
+        &self,
+        path: &Path,
+        offset: usize,
+        info: crate::object::ObjectInfo,
+    ) {
+        self.pack_info_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path, offset, info);
+    }
+
     pub(crate) fn cached_pack_object(&self, path: &Path, offset: usize) -> Option<GitObject> {
         self.pack_object_cache
             .lock()
@@ -319,34 +374,118 @@ impl Repository {
     }
 
     pub(crate) fn cache_pack_object(&self, path: &Path, offset: usize, object: &GitObject) {
+        let limit = *self.delta_cache_limit.get_or_init(|| {
+            Config::read_all(Some(self))
+                .ok()
+                .and_then(|config| {
+                    config
+                        .value("core.deltaBaseCacheLimit")
+                        .and_then(parse_size)
+                })
+                .unwrap_or(96 * 1024 * 1024)
+        });
         self.pack_object_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(path, offset, object);
+            .insert(path, offset, object, limit);
     }
 
-    pub(crate) fn cached_pack_index_files(&self, objects_dir: &Path) -> Result<PackIndexFiles> {
-        let objects_dir =
-            fs::canonicalize(objects_dir).unwrap_or_else(|_| objects_dir.to_path_buf());
-        let mut cache = self
-            .pack_index_files
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(indexes) = cache.get(&objects_dir) {
-            return indexes.clone().map_err(Into::into);
+    pub(crate) fn cached_pack_lookup(&self) -> Result<&pack::PackIndexLookup> {
+        match self.pack_lookup.get_or_init(|| {
+            let objects = self.objects_dir();
+            let objects = fs::canonicalize(&objects).unwrap_or(objects);
+            pack::PackIndexLookup::load(&objects, self.hash).map_err(|error| error.to_string())
+        }) {
+            Ok(lookup) => Ok(lookup),
+            Err(error) => Err(error.clone().into()),
         }
-        let indexes = pack::load_pack_index_files(&objects_dir)
-            .map(Arc::new)
-            .map_err(|error| error.to_string());
-        cache.insert(objects_dir, indexes.clone());
-        indexes.map_err(Into::into)
+    }
+
+    pub(crate) fn commit_graph_entry(
+        &self,
+        oid: &ObjectId,
+    ) -> Option<&crate::commit_graph::CommitGraphEntry> {
+        if env::var("GIT_NO_REPLACE_OBJECTS").as_deref() != Ok("1") {
+            let base =
+                env::var("GIT_REPLACE_REF_BASE").unwrap_or_else(|_| "refs/replace".to_owned());
+            if self.has_replace_refs(&base) {
+                return None;
+            }
+        }
+        self.commit_graph
+            .get_or_init(|| {
+                crate::commit_graph::CommitGraph::load(&self.objects_dir(), self.hash)
+                    .map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .and_then(|graph| graph.get(oid))
     }
 
     pub fn read_object(&self, oid: &ObjectId) -> Result<GitObject> {
         self.read_object_depth(oid, 0)
     }
 
+    /// Read only an object's type and uncompressed size. Packed bodies are not
+    /// inflated, except for delta instruction streams whose result size is needed.
+    pub fn object_info(&self, oid: &ObjectId) -> Result<crate::object::ObjectInfo> {
+        self.object_info_depth(oid, 0)
+    }
+
+    pub(crate) fn object_info_depth(
+        &self,
+        oid: &ObjectId,
+        depth: usize,
+    ) -> Result<crate::object::ObjectInfo> {
+        if depth > 128 {
+            return Err("delta chain depth limit exceeded".into());
+        }
+        if env::var("GIT_NO_REPLACE_OBJECTS").as_deref() != Ok("1") {
+            let base =
+                env::var("GIT_REPLACE_REF_BASE").unwrap_or_else(|_| "refs/replace".to_owned());
+            if self.has_replace_refs(&base)
+                && let Ok(replacement) = self.resolve_ref(&format!("{base}/{oid}"))
+                && replacement != *oid
+            {
+                return self.object_info_depth(&replacement, depth + 1);
+            }
+        }
+        if oid.kind() != self.hash {
+            return Err("object id hash kind mismatch".into());
+        }
+        let hex = oid.to_hex();
+        for objects in self.cached_object_directories()? {
+            let loose = objects.join(&hex[..2]).join(&hex[2..]);
+            if loose.is_file() {
+                return crate::object::read_loose_info(&loose);
+            }
+            let location = if self.is_primary_objects_dir(objects)? {
+                self.cached_pack_lookup()?.locate(oid)
+            } else {
+                pack::PackIndexLookup::load(objects, self.hash)?.locate(oid)
+            };
+            if let Some((path, offset)) = location {
+                return pack::object_info_at(self, &path, offset, depth + 1);
+            }
+        }
+        Err(format!("bad object {hex}").into())
+    }
+
     pub(crate) fn read_object_depth(&self, oid: &ObjectId, depth: usize) -> Result<GitObject> {
+        self.read_object_depth_inner(oid, depth, false)
+    }
+
+    pub(crate) fn read_delta_base_depth(&self, oid: &ObjectId, depth: usize) -> Result<GitObject> {
+        self.read_object_depth_inner(oid, depth, true)
+    }
+
+    fn read_object_depth_inner(
+        &self,
+        oid: &ObjectId,
+        depth: usize,
+        is_delta_base: bool,
+    ) -> Result<GitObject> {
         if env::var("GIT_NO_REPLACE_OBJECTS").as_deref() != Ok("1") {
             let base =
                 env::var("GIT_REPLACE_REF_BASE").unwrap_or_else(|_| "refs/replace".to_owned());
@@ -357,7 +496,7 @@ impl Repository {
                 if depth >= 128 {
                     return Err("replace object chain depth limit exceeded".into());
                 }
-                return self.read_object_depth(&replacement, depth + 1);
+                return self.read_object_depth_inner(&replacement, depth + 1, is_delta_base);
             }
         }
         if oid.kind() != self.hash {
@@ -372,7 +511,9 @@ impl Repository {
             if path.exists() {
                 return read_loose(&path, oid, self.hash);
             }
-            if let Some(obj) = pack::find_packed_in_dir(self, objects, oid, depth)? {
+            if let Some(obj) =
+                pack::find_packed_in_dir_with_cache(self, objects, oid, depth, is_delta_base)?
+            {
                 return Ok(obj);
             }
         }
@@ -432,17 +573,11 @@ impl Repository {
                     }
                 }
             }
-            let pack_dir = objects.join("pack");
-            if pack_dir.is_dir() {
-                for entry in fs::read_dir(&pack_dir).map_err(|e| e.to_string())? {
-                    let path = entry.map_err(|e| e.to_string())?.path();
-                    if path.extension().and_then(|s| s.to_str()) != Some("idx") {
-                        continue;
-                    }
-                    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
-                    let index = crate::packfile::index::PackIndex::parse(&bytes, self.hash)?;
-                    ids.extend(index.entries().iter().map(|entry| entry.oid));
-                }
+            if self.is_primary_objects_dir(objects)? {
+                ids.extend(self.cached_pack_lookup()?.object_ids());
+            } else {
+                let lookup = pack::PackIndexLookup::load(objects, self.hash)?;
+                ids.extend(lookup.object_ids());
             }
         }
         Ok(ids)
@@ -461,6 +596,13 @@ impl Repository {
             Ok(directories) => Ok(directories),
             Err(error) => Err(error.clone().into()),
         }
+    }
+
+    pub(crate) fn is_primary_objects_dir(&self, path: &Path) -> Result<bool> {
+        Ok(self
+            .cached_object_directories()?
+            .first()
+            .is_some_and(|primary| primary == path))
     }
 
     fn discover_object_directories(&self) -> Result<Vec<PathBuf>> {
@@ -518,6 +660,24 @@ impl Repository {
             self.fsync_policy()?,
         )
     }
+}
+
+fn parse_size(value: &str) -> Option<usize> {
+    let value = value.trim();
+    let split = value
+        .bytes()
+        .position(|byte| !byte.is_ascii_digit())
+        .unwrap_or(value.len());
+    let number = value[..split].parse::<usize>().ok()?;
+    let suffix = value[split..].trim().to_ascii_lowercase();
+    let multiplier = match suffix.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1024,
+        "m" | "mb" => 1024 * 1024,
+        "g" | "gb" => 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    number.checked_mul(multiplier)
 }
 
 pub fn absolute_path(base: &Path, target: &Path) -> PathBuf {

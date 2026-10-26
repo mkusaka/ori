@@ -1,8 +1,10 @@
 //! Revision and object-name resolution shared by plumbing and history commands.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
 use crate::config::Config;
+use crate::ident::parse_identity;
 use crate::object::typed::Commit;
 use crate::object::{GitObject, ObjectKind};
 use crate::repo::Repository;
@@ -30,7 +32,125 @@ fn read_commit_with_id(repo: &Repository, mut oid: ObjectId) -> Result<(ObjectId
     Err(Error::fatal("tag chain too deep"))
 }
 
+/// Return up to `limit` commits in Git's date-priority walk order without
+/// parsing message, author, or unused commit bodies.
+pub fn date_ordered_commit_ids(
+    repo: &Repository,
+    starts: &[ObjectId],
+    limit: usize,
+    first_parent: bool,
+) -> Result<Vec<ObjectId>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut infos = HashMap::new();
+    let mut queue = BinaryHeap::new();
+    let mut sequence = 0_u64;
+    for start in starts {
+        let oid = peel_to_kind(repo, *start, ObjectKind::Commit)?;
+        let info = commit_walk_info(repo, oid)?;
+        let timestamp = info.1;
+        infos.insert(oid, info);
+        queue.push((timestamp, Reverse(sequence), Reverse(oid)));
+        sequence += 1;
+    }
+    let mut seen = BTreeSet::new();
+    let mut ordered = Vec::with_capacity(limit);
+    while ordered.len() < limit {
+        let Some((_, _, Reverse(oid))) = queue.pop() else {
+            break;
+        };
+        if !seen.insert(oid) {
+            continue;
+        }
+        ordered.push(oid);
+        if ordered.len() == limit {
+            break;
+        }
+        let parents = infos
+            .get(&oid)
+            .map(|info| info.0.clone())
+            .ok_or_else(|| Error::fatal("missing commit walk metadata"))?;
+        let parents = if first_parent {
+            parents.into_iter().take(1).collect::<Vec<_>>()
+        } else {
+            parents
+        };
+        for parent in parents {
+            let info = if let Some(info) = infos.get(&parent) {
+                info
+            } else {
+                infos
+                    .entry(parent)
+                    .or_insert(commit_walk_info(repo, parent)?)
+            };
+            queue.push((info.1, Reverse(sequence), Reverse(parent)));
+            sequence += 1;
+        }
+    }
+    Ok(ordered)
+}
+
+fn commit_walk_info(repo: &Repository, oid: ObjectId) -> Result<(Vec<ObjectId>, i64)> {
+    if let Some(graph) = repo.commit_graph_entry(&oid) {
+        return Ok((graph.parents.clone(), graph.committer_timestamp));
+    }
+    let object = repo.read_object(&oid)?;
+    if object.kind != ObjectKind::Commit {
+        return Err(Error::fatal("parent operation requires a commit"));
+    }
+    let mut parents = Vec::new();
+    let mut timestamp = None;
+    for line in object.data.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(value) = line.strip_prefix(b"parent ") {
+            let text =
+                std::str::from_utf8(value).map_err(|_| Error::fatal("malformed commit object"))?;
+            parents.push(ObjectId::from_hex(repo.hash, text)?);
+        } else if let Some(value) = line.strip_prefix(b"committer ") {
+            timestamp = Some(parse_identity(value)?.date.timestamp);
+        }
+    }
+    Ok((
+        parents,
+        timestamp.ok_or_else(|| Error::fatal("malformed commit: missing committer"))?,
+    ))
+}
+
 /// Return all commits reachable from `starts`, in no specified display order.
+pub fn reachable_commit_ids(
+    repo: &Repository,
+    starts: &[ObjectId],
+    first_parent: bool,
+) -> Result<BTreeSet<ObjectId>> {
+    let mut pending = starts.to_vec();
+    let mut seen = BTreeSet::new();
+    while let Some(oid) = pending.pop() {
+        let oid = peel_to_kind(repo, oid, ObjectKind::Commit)?;
+        if !seen.insert(oid) {
+            continue;
+        }
+        if let Some(graph) = repo.commit_graph_entry(&oid) {
+            debug_assert!(graph.generation > 0);
+            if first_parent {
+                pending.extend(graph.parents.first().copied());
+            } else {
+                pending.extend(graph.parents.iter().copied());
+            }
+        } else {
+            let parents = commit_parents(repo, oid)?;
+            if first_parent {
+                pending.extend(parents.first().copied());
+            } else {
+                pending.extend(parents);
+            }
+        }
+    }
+    Ok(seen)
+}
+
 pub fn reachable_commits(
     repo: &Repository,
     starts: &[ObjectId],
@@ -58,16 +178,12 @@ pub fn merge_bases(repo: &Repository, tips: &[ObjectId]) -> Result<Vec<ObjectId>
     let Some(first) = tips.first() else {
         return Ok(Vec::new());
     };
-    let mut common: BTreeSet<ObjectId> = reachable_commits(repo, &[*first], false)?
-        .into_keys()
-        .collect();
+    let mut common = reachable_commit_ids(repo, &[*first], false)?;
     for tip in tips.iter().skip(1) {
-        let ancestors: BTreeSet<ObjectId> = reachable_commits(repo, &[*tip], false)?
-            .into_keys()
-            .collect();
+        let ancestors = reachable_commit_ids(repo, &[*tip], false)?;
         common.retain(|oid| ancestors.contains(oid));
     }
-    Ok(best_common_ancestors(repo, &common))
+    best_common_ancestors(repo, &common)
 }
 
 /// Find best common ancestors between the first tip and the union of the
@@ -77,34 +193,33 @@ pub fn merge_base_virtual(repo: &Repository, tips: &[ObjectId]) -> Result<Vec<Ob
     let Some(first) = tips.first() else {
         return Ok(Vec::new());
     };
-    let first_ancestors = reachable_commits(repo, &[*first], false)?;
+    let first_ancestors = reachable_commit_ids(repo, &[*first], false)?;
     let mut other_ancestors = BTreeSet::new();
     for tip in tips.iter().skip(1) {
-        other_ancestors.extend(reachable_commits(repo, &[*tip], false)?.into_keys());
+        other_ancestors.extend(reachable_commit_ids(repo, &[*tip], false)?);
     }
     let common = first_ancestors
-        .keys()
-        .filter(|oid| other_ancestors.contains(oid))
+        .intersection(&other_ancestors)
         .copied()
         .collect();
-    Ok(best_common_ancestors(repo, &common))
+    best_common_ancestors(repo, &common)
 }
 
-fn best_common_ancestors(repo: &Repository, common: &BTreeSet<ObjectId>) -> Vec<ObjectId> {
+fn best_common_ancestors(repo: &Repository, common: &BTreeSet<ObjectId>) -> Result<Vec<ObjectId>> {
     let mut best = Vec::new();
     for candidate in common {
         let is_ancestor_of_other = common
             .iter()
             .filter(|other| *other != candidate)
             .any(|other| {
-                reachable_commits(repo, &[*other], false)
-                    .is_ok_and(|ancestors| ancestors.contains_key(candidate))
+                reachable_commit_ids(repo, &[*other], false)
+                    .is_ok_and(|ancestors| ancestors.contains(candidate))
             });
         if !is_ancestor_of_other {
             best.push(*candidate);
         }
     }
-    best
+    Ok(best)
 }
 
 pub fn resolve(repo: &Repository, expression: &str) -> Result<ObjectId> {
@@ -263,6 +378,9 @@ fn peel_tag(repo: &Repository, mut oid: ObjectId) -> Result<ObjectId> {
 
 fn peel_to_kind(repo: &Repository, mut oid: ObjectId, wanted: ObjectKind) -> Result<ObjectId> {
     for _ in 0..64 {
+        if wanted == ObjectKind::Commit && repo.commit_graph_entry(&oid).is_some() {
+            return Ok(oid);
+        }
         let object = repo.read_object(&oid)?;
         if object.kind == wanted {
             return Ok(oid);
@@ -304,6 +422,9 @@ fn commit_tree(repo: &Repository, object: &GitObject) -> Result<ObjectId> {
 }
 
 fn commit_parents(repo: &Repository, oid: ObjectId) -> Result<Vec<ObjectId>> {
+    if let Some(graph) = repo.commit_graph_entry(&oid) {
+        return Ok(graph.parents.clone());
+    }
     let object = repo.read_object(&oid)?;
     if object.kind != ObjectKind::Commit {
         return Err(Error::fatal("parent operation requires a commit"));

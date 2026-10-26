@@ -1,22 +1,25 @@
-//! Reader for Git's commit-graph files, used to avoid inflating every commit
-//! merely to discover its parents and root tree during history walks.
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::config::{Config, is_true};
+use crate::ObjectId;
+use crate::Result;
 use crate::hash::HashKind;
-use crate::repo::Repository;
-use crate::{ObjectId, Result};
 
 #[derive(Clone, Debug)]
-pub(crate) struct GraphCommit {
+pub(crate) struct CommitGraphEntry {
     pub tree: ObjectId,
     pub parents: Vec<ObjectId>,
+    pub generation: u32,
     pub committer_timestamp: i64,
+    /// Changed-path Bloom filter, when the graph carries one for the commit.
     pub bloom: Option<BloomFilter>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CommitGraph {
+    entries: HashMap<ObjectId, CommitGraphEntry>,
 }
 
 #[derive(Clone, Debug)]
@@ -47,278 +50,248 @@ impl BloomFilter {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct CommitGraph {
-    commits: HashMap<ObjectId, GraphCommit>,
-}
-
-impl CommitGraph {
-    pub fn load(repo: &Repository) -> Option<Self> {
-        if Config::read_all(Some(repo))
-            .ok()?
-            .value("core.commitgraph")
-            .is_some_and(|value| !is_true(value))
-            || shallow_or_replaced(repo)
-        {
-            return None;
-        }
-        let object_dirs = repo.object_directories().ok()?;
-        for objects in object_dirs {
-            let graph = load_from_dir(&objects, repo.hash);
-            if let Some(graph) = graph {
-                return Some(graph);
-            }
-        }
-        None
-    }
-
-    pub fn get(&self, oid: &ObjectId) -> Option<&GraphCommit> {
-        self.commits.get(oid)
-    }
-}
-
-#[derive(Default)]
-struct RawCommit {
-    oid: Option<ObjectId>,
-    tree: Option<ObjectId>,
-    parents: Vec<usize>,
-    committer_timestamp: Option<i64>,
+#[derive(Debug)]
+struct RawEntry {
+    oid: ObjectId,
+    tree: ObjectId,
+    parents: Vec<u32>,
+    generation: u32,
+    committer_timestamp: i64,
     bloom: Option<BloomFilter>,
 }
 
-fn load_from_dir(objects: &Path, hash: HashKind) -> Option<CommitGraph> {
-    let info = objects.join("info");
-    let chain = info.join("commit-graphs/commit-graph-chain");
-    let paths = if chain.is_file() {
-        let content = fs::read_to_string(chain).ok()?;
-        content
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(|line| {
-                info.join("commit-graphs")
-                    .join(format!("graph-{line}.graph"))
-            })
-            .collect::<Vec<_>>()
-    } else {
-        let single = info.join("commit-graph");
-        single.is_file().then_some(single).into_iter().collect()
-    };
-    if paths.is_empty() {
-        return None;
+impl CommitGraph {
+    pub(crate) fn load(objects: &Path, hash: HashKind) -> Result<Option<Self>> {
+        let single = objects.join("info/commit-graph");
+        if single.is_file() {
+            return parse(&fs::read(single).map_err(|error| error.to_string())?, hash).map(Some);
+        }
+        let graph_dir = objects.join("info/commit-graphs");
+        let chain_path = graph_dir.join("commit-graph-chain");
+        if !chain_path.is_file() {
+            return Ok(None);
+        }
+        let chain = fs::read_to_string(chain_path).map_err(|error| error.to_string())?;
+        let mut raw_entries = Vec::new();
+        for checksum in chain.lines().filter(|line| !line.is_empty()) {
+            let path = graph_dir.join(format!("graph-{checksum}.graph"));
+            let bytes = fs::read(path).map_err(|error| error.to_string())?;
+            let layer = parse_raw(&bytes, hash)?;
+            raw_entries.extend(layer);
+        }
+        Ok(Some(resolve(raw_entries)?))
     }
 
-    let mut raw = Vec::<RawCommit>::new();
-    for (base_graphs, path) in paths.into_iter().enumerate() {
-        let bytes = fs::read(path).ok()?;
-        let parsed = parse_graph(&bytes, hash, raw.len(), base_graphs).ok()?;
-        raw.extend(parsed);
+    pub(crate) fn get(&self, oid: &ObjectId) -> Option<&CommitGraphEntry> {
+        self.entries.get(oid)
     }
-    let oids = raw
-        .iter()
-        .map(|commit| commit.oid)
-        .collect::<Option<Vec<_>>>()?;
-    let mut commits = HashMap::with_capacity(raw.len());
-    for (position, commit) in raw.into_iter().enumerate() {
-        let oid = oids[position];
-        let tree = commit.tree?;
-        let parents = commit
-            .parents
-            .into_iter()
-            .map(|parent| oids.get(parent).copied())
-            .collect::<Option<Vec<_>>>()?;
-        commits.insert(
-            oid,
-            GraphCommit {
-                tree,
-                parents,
-                committer_timestamp: commit.committer_timestamp?,
-                bloom: commit.bloom,
-            },
-        );
-    }
-    Some(CommitGraph { commits })
 }
 
-fn parse_graph(
-    bytes: &[u8],
-    hash: HashKind,
-    base_position: usize,
-    base_graphs: usize,
-) -> Result<Vec<RawCommit>> {
-    let minimum = 8 + hash.size();
-    if bytes.len() < minimum
-        || &bytes[..4] != b"CGPH"
-        || bytes[4] != 1
-        || usize::from(bytes[7]) != base_graphs
-    {
+fn parse(bytes: &[u8], hash: HashKind) -> Result<CommitGraph> {
+    resolve(parse_raw(bytes, hash)?)
+}
+
+fn parse_raw(bytes: &[u8], hash: HashKind) -> Result<Vec<RawEntry>> {
+    let hash_size = hash.size();
+    if bytes.len() < 8 + 12 + hash_size || &bytes[..4] != b"CGPH" || bytes[4] != 1 {
         return Err("invalid commit-graph header".into());
     }
-    let expected_hash = match hash {
-        HashKind::Sha1 => 1,
-        HashKind::Sha256 => 2,
+    let hash_version = match bytes[5] {
+        1 => HashKind::Sha1,
+        2 => HashKind::Sha256,
+        _ => return Err("unsupported commit-graph hash version".into()),
     };
-    if bytes[5] != expected_hash {
-        return Err("commit-graph hash algorithm mismatch".into());
+    if hash_version != hash {
+        return Err("commit-graph hash kind mismatch".into());
     }
     let chunk_count = usize::from(bytes[6]);
-    let lookup_start = 8usize;
-    let lookup_end = lookup_start
+    let table_end = 8_usize
         .checked_add(
             (chunk_count + 1)
                 .checked_mul(12)
-                .ok_or("chunk lookup overflow")?,
+                .ok_or("commit-graph chunk table overflow")?,
         )
-        .ok_or("chunk lookup overflow")?;
-    let lookup = bytes
-        .get(lookup_start..lookup_end)
-        .ok_or("truncated commit-graph chunk lookup")?;
-    let trailer_start = bytes.len() - hash.size();
-    if hash.digest(&bytes[..trailer_start]) != bytes[trailer_start..] {
-        return Err("commit-graph checksum mismatch".into());
+        .ok_or("commit-graph chunk table overflow")?;
+    let trailer_start = bytes
+        .len()
+        .checked_sub(hash_size)
+        .ok_or("truncated commit-graph")?;
+    if table_end > trailer_start || hash.digest(&bytes[..trailer_start]) != bytes[trailer_start..] {
+        return Err("commit-graph checksum mismatch or truncated chunk table".into());
     }
-
-    let mut entries = Vec::with_capacity(chunk_count);
-    for index in 0..chunk_count {
-        let start = index * 12;
-        let id: [u8; 4] = lookup[start..start + 4]
+    let mut chunks = HashMap::<[u8; 4], (usize, usize)>::new();
+    for row in 0..chunk_count {
+        let position = 8 + row * 12;
+        let id: [u8; 4] = bytes[position..position + 4]
             .try_into()
-            .map_err(|_| "invalid commit-graph chunk id")?;
-        let offset = usize::try_from(u64::from_be_bytes(
-            lookup[start + 4..start + 12]
+            .map_err(|_| "truncated commit-graph chunk table")?;
+        let start = usize::try_from(u64::from_be_bytes(
+            bytes[position + 4..position + 12]
                 .try_into()
-                .map_err(|_| "invalid commit-graph chunk offset")?,
+                .map_err(|_| "truncated commit-graph chunk offset")?,
         ))
         .map_err(|_| "commit-graph chunk offset overflow")?;
-        entries.push((id, offset));
-    }
-    entries.sort_unstable_by_key(|(_, offset)| *offset);
-    let mut chunks = HashMap::new();
-    for (index, (id, start)) in entries.iter().enumerate() {
-        let end = entries
-            .get(index + 1)
-            .map_or(trailer_start, |(_, offset)| *offset);
-        if *start > end || end > trailer_start {
-            return Err("invalid commit-graph chunk bounds".into());
+        let next_position = position + 12;
+        let end = usize::try_from(u64::from_be_bytes(
+            bytes[next_position + 4..next_position + 12]
+                .try_into()
+                .map_err(|_| "truncated commit-graph chunk offset")?,
+        ))
+        .map_err(|_| "commit-graph chunk offset overflow")?;
+        if start < table_end || end < start || end > trailer_start {
+            return Err("invalid commit-graph chunk boundaries".into());
         }
-        chunks.insert(*id, &bytes[*start..end]);
+        if chunks.insert(id, (start, end)).is_some() {
+            return Err("duplicate commit-graph chunk".into());
+        }
     }
-    let fanout = chunks
-        .get(b"OIDF")
-        .ok_or("missing commit-graph OID fanout chunk")?;
+    let chunk = |name: &[u8; 4]| -> Result<&[u8]> {
+        let (start, end) = chunks
+            .get(name)
+            .copied()
+            .ok_or("missing commit-graph chunk")?;
+        bytes
+            .get(start..end)
+            .ok_or_else(|| "invalid commit-graph chunk".into())
+    };
+    let fanout = chunk(b"OIDF")?;
     if fanout.len() != 256 * 4 {
-        return Err("invalid commit-graph OID fanout chunk".into());
+        return Err("invalid commit-graph fanout chunk".into());
     }
     let count = read_u32(&fanout[255 * 4..256 * 4])? as usize;
-    let oid_data = chunks
-        .get(b"OIDL")
-        .ok_or("missing commit-graph OID lookup chunk")?;
-    let commit_data = chunks
-        .get(b"CDAT")
-        .ok_or("missing commit-graph commit data chunk")?;
-    let oid_bytes = count.checked_mul(hash.size()).ok_or("OIDL size overflow")?;
-    let row_size = hash.size().checked_add(16).ok_or("CDAT size overflow")?;
-    if oid_data.len() != oid_bytes || commit_data.len() != count * row_size {
-        return Err("invalid commit-graph data chunk size".into());
+    let oids = chunk(b"OIDL")?;
+    if oids.len()
+        != count
+            .checked_mul(hash_size)
+            .ok_or("commit-graph OID count overflow")?
+    {
+        return Err("invalid commit-graph OID lookup chunk".into());
     }
-    let edge_data = chunks.get(b"EDGE").copied().unwrap_or_default();
-    let (edge_chunks, edge_remainder) = edge_data.as_chunks::<4>();
-    if !edge_remainder.is_empty() {
-        return Err("invalid commit-graph edge chunk size".into());
+    let cdat = chunk(b"CDAT")?;
+    let stride = hash_size + 16;
+    if cdat.len()
+        != count
+            .checked_mul(stride)
+            .ok_or("commit-graph data size overflow")?
+    {
+        return Err("invalid commit-graph data chunk".into());
     }
-    let edges = edge_chunks
-        .iter()
-        .map(|chunk| read_u32(chunk))
-        .collect::<Result<Vec<_>>>()?;
-    let blooms = parse_bloom_filters(&chunks, count);
-
-    let mut commits = Vec::with_capacity(count);
+    let edge = chunks.get(b"EDGE").map(|(start, end)| &bytes[*start..*end]);
+    let blooms = match (chunks.get(b"BIDX"), chunks.get(b"BDAT")) {
+        (Some(&(index_start, index_end)), Some(&(data_start, data_end))) => bloom_filters(
+            &bytes[index_start..index_end],
+            &bytes[data_start..data_end],
+            count,
+        ),
+        _ => None,
+    };
+    let mut entries: Vec<RawEntry> = Vec::with_capacity(count);
     for index in 0..count {
-        let oid_start = index * hash.size();
-        let oid = ObjectId::from_bytes(hash, &oid_data[oid_start..oid_start + hash.size()])?;
-        let row_start = index * row_size;
-        let tree = ObjectId::from_bytes(hash, &commit_data[row_start..row_start + hash.size()])?;
-        let parent_start = row_start + hash.size();
-        let first = read_u32(&commit_data[parent_start..parent_start + 4])?;
-        let second = read_u32(&commit_data[parent_start + 4..parent_start + 8])?;
-        let date_high = read_u32(&commit_data[parent_start + 8..parent_start + 12])? & 0x3;
-        let date_low = read_u32(&commit_data[parent_start + 12..parent_start + 16])?;
-        let committer_timestamp = ((u64::from(date_high) << 32) | u64::from(date_low)) as i64;
-        let mut parents = Vec::new();
-        if first != 0x7000_0000 {
-            parents.push(
-                base_position
-                    .checked_add(first as usize)
-                    .ok_or("commit-graph parent position overflow")?,
-            );
+        let oid_start = index * hash_size;
+        let oid = ObjectId::from_bytes(hash, &oids[oid_start..oid_start + hash_size])?;
+        if index > 0 && entries[index - 1].oid >= oid {
+            return Err("commit-graph object IDs are not sorted".into());
         }
-        if second != 0x7000_0000 {
-            if second & 0x8000_0000 == 0 {
-                parents.push(
-                    base_position
-                        .checked_add(second as usize)
-                        .ok_or("commit-graph parent position overflow")?,
-                );
-            } else {
-                let mut edge_index = (second & 0x7fff_ffff) as usize;
-                loop {
-                    let edge = *edges
-                        .get(edge_index)
-                        .ok_or("commit-graph edge index out of bounds")?;
-                    parents.push(
-                        base_position
-                            .checked_add((edge & 0x7fff_ffff) as usize)
-                            .ok_or("commit-graph parent position overflow")?,
-                    );
-                    edge_index += 1;
-                    if edge & 0x8000_0000 != 0 {
-                        break;
-                    }
+        let start = index * stride;
+        let tree = ObjectId::from_bytes(hash, &cdat[start..start + hash_size])?;
+        let p1 = read_u32(&cdat[start + hash_size..start + hash_size + 4])?;
+        let p2 = read_u32(&cdat[start + hash_size + 4..start + hash_size + 8])?;
+        let generation_time = read_u32(&cdat[start + hash_size + 8..start + hash_size + 12])?;
+        let generation = generation_time >> 2;
+        let timestamp_low = read_u32(&cdat[start + hash_size + 12..start + hash_size + 16])?;
+        let committer_timestamp =
+            ((((generation_time & 0x3) as u64) << 32) | u64::from(timestamp_low)) as i64;
+        let mut parents = Vec::new();
+        if p1 != 0x7000_0000 {
+            parents.push(p1);
+        }
+        if p2 & 0x8000_0000 != 0 {
+            let edge = edge.ok_or("missing commit-graph edge list")?;
+            let mut position = (p2 & 0x7fff_ffff) as usize;
+            loop {
+                let byte_position = position
+                    .checked_mul(4)
+                    .ok_or("commit-graph edge offset overflow")?;
+                let value = read_u32(
+                    edge.get(byte_position..byte_position + 4)
+                        .ok_or("commit-graph edge position out of range")?,
+                )?;
+                parents.push(value & 0x7fff_ffff);
+                position += 1;
+                if value & 0x8000_0000 != 0 {
+                    break;
                 }
             }
+        } else if p2 != 0x7000_0000 {
+            parents.push(p2);
         }
-        commits.push(RawCommit {
-            oid: Some(oid),
-            tree: Some(tree),
+        entries.push(RawEntry {
+            oid,
+            tree,
             parents,
-            committer_timestamp: Some(committer_timestamp),
-            bloom: blooms
-                .as_ref()
-                .and_then(|filters| filters.get(index))
-                .cloned()
-                .flatten(),
+            generation,
+            committer_timestamp,
+            bloom: blooms.as_ref().map(|filters| filters[index].clone()),
         });
     }
-    Ok(commits)
+    Ok(entries)
 }
 
-fn parse_bloom_filters(
-    chunks: &HashMap<[u8; 4], &[u8]>,
-    count: usize,
-) -> Option<Vec<Option<BloomFilter>>> {
-    let index = *chunks.get(b"BIDX")?;
-    let data = *chunks.get(b"BDAT")?;
-    let (index_chunks, index_remainder) = index.as_chunks::<4>();
-    if !index_remainder.is_empty() || index_chunks.len() != count || data.len() < 12 {
+fn resolve(raw_entries: Vec<RawEntry>) -> Result<CommitGraph> {
+    let ids = raw_entries
+        .iter()
+        .map(|entry| entry.oid)
+        .collect::<Vec<_>>();
+    let mut entries = HashMap::with_capacity(raw_entries.len());
+    for raw in raw_entries {
+        let parents = raw
+            .parents
+            .into_iter()
+            .map(|position| {
+                ids.get(position as usize)
+                    .copied()
+                    .ok_or_else(|| "commit-graph parent position out of range".into())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        entries.insert(
+            raw.oid,
+            CommitGraphEntry {
+                tree: raw.tree,
+                parents,
+                generation: raw.generation,
+                committer_timestamp: raw.committer_timestamp,
+                bloom: raw.bloom,
+            },
+        );
+    }
+    Ok(CommitGraph { entries })
+}
+
+/// Filters from a layer's BIDX (cumulative end offsets) and BDAT chunks, or
+/// `None` when the chunks are malformed, so that no filter is trusted.
+fn bloom_filters(index: &[u8], data: &[u8], count: usize) -> Option<Vec<BloomFilter>> {
+    let (ends, remainder) = index.as_chunks::<4>();
+    if !remainder.is_empty() || ends.len() != count || data.len() < 12 {
         return None;
     }
     let version = read_u32(&data[..4]).ok()?;
     let hashes = read_u32(&data[4..8]).ok()?;
     let filter_data = Arc::new(data.to_vec());
     let data_end = data.len() - 12;
-    let mut filters = Vec::with_capacity(count);
     let mut previous = 0usize;
-    for item in index_chunks {
-        let end = read_u32(&item[..]).ok()? as usize;
+    let mut filters = Vec::with_capacity(count);
+    for end in ends {
+        let end = u32::from_be_bytes(*end) as usize;
         if end < previous || end > data_end {
             return None;
         }
-        filters.push(Some(BloomFilter {
+        filters.push(BloomFilter {
             data: Arc::clone(&filter_data),
             start: 12 + previous,
             end: 12 + end,
             version,
             hashes,
-        }));
+        });
         previous = end;
     }
     Some(filters)
@@ -361,19 +334,67 @@ fn read_u32(bytes: &[u8]) -> Result<u32> {
     Ok(u32::from_be_bytes(bytes))
 }
 
-fn shallow_or_replaced(repo: &Repository) -> bool {
-    if repo.common_dir.join("shallow").is_file() || repo.common_dir.join("info/grafts").is_file() {
-        return true;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_commit_graph_parents_tree_and_generation() {
+        let hash = HashKind::Sha1;
+        let first = ObjectId::null(hash);
+        let second = ObjectId::from_hex(hash, "ffffffffffffffffffffffffffffffffffffffff").unwrap();
+        let tree = ObjectId::from_hex(hash, "1111111111111111111111111111111111111111").unwrap();
+        let mut fanout = Vec::with_capacity(256 * 4);
+        for bucket in 0..256 {
+            let count = if bucket < 255 { 1 } else { 2 };
+            fanout.extend_from_slice(&(count_u32(count)).to_be_bytes());
+        }
+        let mut oid_lookup = Vec::new();
+        oid_lookup.extend_from_slice(first.as_bytes());
+        oid_lookup.extend_from_slice(second.as_bytes());
+        let mut commit_data = Vec::new();
+        for (parent, generation) in [(0x7000_0000_u32, 1_u32), (0, 2)] {
+            commit_data.extend_from_slice(tree.as_bytes());
+            commit_data.extend_from_slice(&parent.to_be_bytes());
+            commit_data.extend_from_slice(&0x7000_0000_u32.to_be_bytes());
+            commit_data.extend_from_slice(&(generation << 2).to_be_bytes());
+            commit_data.extend_from_slice(&0_u32.to_be_bytes());
+        }
+        let bytes = encode_graph(
+            hash,
+            vec![
+                (*b"CDAT", commit_data),
+                (*b"OIDF", fanout),
+                (*b"OIDL", oid_lookup),
+            ],
+        );
+        let graph = parse(&bytes, hash).unwrap();
+        assert_eq!(graph.get(&first).unwrap().tree, tree);
+        assert!(graph.get(&first).unwrap().parents.is_empty());
+        assert_eq!(graph.get(&second).unwrap().parents, vec![first]);
+        assert_eq!(graph.get(&second).unwrap().generation, 2);
+        assert_eq!(graph.get(&first).unwrap().committer_timestamp, 0);
     }
-    if std::env::var("GIT_NO_REPLACE_OBJECTS").as_deref() == Ok("1") {
-        return false;
+
+    fn count_u32(value: usize) -> u32 {
+        u32::try_from(value).unwrap()
     }
-    if repo.common_dir.join("refs/replace").is_dir() {
-        return true;
+
+    fn encode_graph(hash: HashKind, mut chunks: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
+        chunks.sort_by_key(|(id, _)| *id);
+        let mut output = vec![b'C', b'G', b'P', b'H', 1, 1, chunks.len() as u8, 0];
+        let mut offset = 8 + (chunks.len() + 1) * 12;
+        for (id, data) in &chunks {
+            output.extend_from_slice(id);
+            output.extend_from_slice(&(offset as u64).to_be_bytes());
+            offset += data.len();
+        }
+        output.extend_from_slice(&[0; 4]);
+        output.extend_from_slice(&(offset as u64).to_be_bytes());
+        for (_, data) in chunks {
+            output.extend_from_slice(&data);
+        }
+        output.extend_from_slice(&hash.digest(&output));
+        output
     }
-    fs::read(repo.common_dir.join("packed-refs")).is_ok_and(|bytes| {
-        bytes
-            .split(|byte| *byte == b'\n')
-            .any(|line| line.starts_with(b"refs/replace/"))
-    })
 }

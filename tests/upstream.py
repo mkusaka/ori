@@ -18,7 +18,9 @@ import concurrent.futures
 import os
 import re
 import shutil
+import fcntl
 import signal
+import time
 import tempfile
 import hashlib
 import subprocess
@@ -91,10 +93,47 @@ def prepare_bin(work: Path, ori: Path) -> tuple[Path, Path, Path]:
     return bin_dir, audit_dir, audit_log
 
 
+SLOTS = Path(tempfile.gettempdir()) / "ori-upstream-slots"
+
+
+def acquire_slot():
+    """Machine-wide limit shared by every checkout's runner: one slot per CPU.
+
+    Several worktrees run the suite at once; without a shared limit they
+    oversubscribe the machine, tests time out, and fork fails with EAGAIN."""
+    SLOTS.mkdir(exist_ok=True)
+    while True:
+        for i in range(os.cpu_count() or 4):
+            handle = open(SLOTS / f"slot-{i}", "w")
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return handle
+            except BlockingIOError:
+                handle.close()
+        time.sleep(0.5)
+
+
+def spawn(argv, **kwargs):
+    for attempt in range(30):
+        try:
+            return subprocess.Popen(argv, **kwargs)
+        except BlockingIOError:
+            time.sleep(min(2.0, 0.1 * 2**attempt))
+    return subprocess.Popen(argv, **kwargs)
+
+
 def run_script(script: Path, env: dict[str, str], trash: Path, timeout: int, verbose: bool):
+    slot = acquire_slot()
+    try:
+        return run_script_in_slot(script, env, trash, timeout, verbose)
+    finally:
+        slot.close()
+
+
+def run_script_in_slot(script: Path, env: dict[str, str], trash: Path, timeout: int, verbose: bool):
     root = trash / script.stem
     shutil.rmtree(root, ignore_errors=True)
-    proc = subprocess.Popen(
+    proc = spawn(
         ["sh", script.name, f"--root={root}", *(["-v"] if verbose else [])],
         cwd=script.parent,
         env=env,
@@ -155,6 +194,11 @@ def main() -> int:
     ap.add_argument("--verbose", action="store_true", help="run with -v and print each script's output")
     ap.add_argument("patterns", nargs="*", default=["t[0-9]*.sh"])
     args = ap.parse_args()
+    if args.update_baseline and os.environ.get("ORI_COORDINATOR") != "1":
+        sys.exit(
+            "--update-baseline is reserved for the coordinator (set ORI_COORDINATOR=1); "
+            "report losses instead of editing the baseline"
+        )
 
     tdir = args.git_src.resolve() / "t"
     if not (args.git_src / "t/helper/test-tool").exists():

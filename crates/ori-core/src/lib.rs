@@ -4,7 +4,7 @@
 pub mod attributes;
 pub mod blame;
 pub mod commit;
-pub(crate) mod commit_graph;
+mod commit_graph;
 pub mod config;
 pub mod date;
 pub mod diff;
@@ -14,6 +14,7 @@ pub mod hash;
 pub mod ident;
 pub mod ignore;
 pub mod index;
+mod mapped_file;
 pub mod merge;
 pub mod merge_file;
 pub mod object;

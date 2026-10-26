@@ -1,9 +1,10 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ori_core::config::Config;
+use ori_core::config::{Config, is_true};
 use ori_core::date::{Date, format_date_with_tz};
 use ori_core::object::typed::Commit;
 use ori_core::repo::Repository;
@@ -41,11 +42,89 @@ const WALK_OPTIONS: &[Opt] = &[
     ),
     Opt::boolean(None, "parents", false, "show parent commits"),
     Opt::boolean(None, "children", false, "show children commits"),
-    Opt::boolean(
+    Opt::optional(
         None,
         "ancestry-path",
+        "commit",
         false,
         "show only commits on the ancestry path",
+    ),
+    Opt::boolean(None, "full-history", false, "do not prune history"),
+    Opt::boolean(
+        None,
+        "simplify-merges",
+        false,
+        "simplify the history by removing needless merges",
+    ),
+    Opt::boolean(None, "show-pulls", false, "show merges that pulled changes"),
+    Opt::boolean(
+        None,
+        "follow",
+        true,
+        "continue listing history beyond renames",
+    ),
+    Opt::boolean(
+        None,
+        "source",
+        false,
+        "show the ref name used to reach each commit",
+    ),
+    Opt::boolean(
+        None,
+        "all-match",
+        false,
+        "require all grep patterns to match",
+    ),
+    Opt::boolean(
+        None,
+        "invert-grep",
+        false,
+        "show commits whose messages do not match",
+    ),
+    Opt::boolean(
+        None,
+        "pickaxe-regex",
+        false,
+        "treat -S as an extended regular expression",
+    ),
+    Opt::boolean(
+        None,
+        "pickaxe-all",
+        false,
+        "show all changes in commits selected by -S or -G",
+    ),
+    Opt::boolean(
+        None,
+        "mailmap",
+        true,
+        "use mailmap to map author and committer identities",
+    ),
+    Opt::boolean(
+        None,
+        "use-mailmap",
+        true,
+        "use mailmap to map author and committer identities",
+    ),
+    Opt::boolean(None, "log-size", false, "include the commit message size"),
+    Opt::boolean(
+        None,
+        "i-still-use-this",
+        false,
+        "acknowledge legacy whatchanged behavior",
+    )
+    .hidden(),
+    Opt::string_list(
+        Some('L'),
+        "line-range",
+        "range:file",
+        false,
+        "trace line history",
+    ),
+    Opt::boolean(
+        None,
+        "full-diff",
+        false,
+        "show the full diff for line history",
     ),
     Opt::boolean(None, "boundary", false, "show boundary commits"),
     Opt::boolean(None, "count", false, "print a count of commits"),
@@ -106,7 +185,22 @@ const WALK_OPTIONS: &[Opt] = &[
         false,
         "mark commits reachable from only one side",
     ),
-    Opt::boolean(None, "decorate", true, "print ref names"),
+    Opt::optional(None, "decorate", "style", true, "print ref names"),
+    Opt::string_list(
+        None,
+        "decorate-refs",
+        "pattern",
+        false,
+        "decorate refs matching pattern",
+    ),
+    Opt::string_list(
+        None,
+        "decorate-refs-exclude",
+        "pattern",
+        false,
+        "exclude refs from decorations",
+    ),
+    Opt::boolean(None, "clear-decorations", false, "clear decoration filters"),
     Opt::boolean(None, "abbrev-commit", false, "show abbreviated commit ids"),
     Opt::boolean(None, "merges", false, "show merge commits"),
     Opt::boolean(None, "no-merges", false, "do not show merge commits"),
@@ -129,21 +223,22 @@ const WALK_OPTIONS: &[Opt] = &[
         false,
         "consider the pattern a fixed string",
     ),
-    Opt::string(
+    Opt::boolean(None, "basic-regexp", false, "use basic regular expressions"),
+    Opt::string_list(
         None,
         "author",
         "pattern",
         false,
         "limit commits to matching author",
     ),
-    Opt::string(
+    Opt::string_list(
         None,
         "committer",
         "pattern",
         false,
         "limit commits to matching committer",
     ),
-    Opt::string(
+    Opt::string_list(
         None,
         "grep",
         "pattern",
@@ -196,8 +291,28 @@ const WALK_OPTIONS: &[Opt] = &[
         false,
         "omit commits equivalent to the other side",
     ),
-    Opt::boolean(None, "no-walk", false, "only show the given commits"),
-    Opt::boolean(None, "graph", false, "show the commit graph"),
+    Opt::optional(
+        None,
+        "no-walk",
+        "mode",
+        false,
+        "only show the given commits",
+    ),
+    Opt::string(
+        Some('S'),
+        "pickaxe-s",
+        "string",
+        false,
+        "show commits changing the number of occurrences",
+    ),
+    Opt::string(
+        Some('G'),
+        "pickaxe-g",
+        "regex",
+        false,
+        "show commits changing matching lines",
+    ),
+    Opt::boolean(None, "do-walk", false, "override a previous --no-walk"),
     Opt::boolean(None, "no-patch", false, "suppress diff output"),
     Opt::boolean(Some('s'), "no-patch-short", false, "suppress diff output"),
     Opt::optional(None, "stat", "width", false, "show diffstat"),
@@ -546,13 +661,41 @@ fn fork_point_for(
 
 type CommitMap = BTreeMap<ObjectId, Commit>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GrepPatternType {
+    Basic,
+    Extended,
+    Fixed,
+}
+
 #[derive(Default)]
 struct WalkOptions {
     all: bool,
     first_parent: bool,
     reverse: bool,
     topo_order: bool,
+    graph: bool,
+    no_walk: Option<bool>,
     parents: bool,
+    full_history: bool,
+    simplify_merges: bool,
+    show_pulls: bool,
+    source: bool,
+    follow: bool,
+    line_ranges: Vec<String>,
+    pickaxe: Option<(bool, String)>,
+    pickaxe_regex: bool,
+    pickaxe_all: bool,
+    use_mailmap: Option<bool>,
+    all_match: bool,
+    invert_grep: bool,
+    grep_pattern_type: Option<GrepPatternType>,
+    date_format: Option<String>,
+    color: Option<String>,
+    decorate_style: Option<String>,
+    decorate_refs: Vec<String>,
+    decorate_excludes: Vec<String>,
+    decorate_all_refs: bool,
     children: bool,
     count: bool,
     objects: bool,
@@ -567,9 +710,9 @@ struct WalkOptions {
     decorate: bool,
     no_decorate: bool,
     left_right: bool,
-    author: Option<String>,
-    committer: Option<String>,
-    grep: Option<String>,
+    author: Vec<String>,
+    committer: Vec<String>,
+    grep: Vec<String>,
     grep_ignore_case: bool,
     since: Option<i64>,
     until: Option<i64>,
@@ -582,9 +725,14 @@ struct WalkOptions {
     ancestry_path: bool,
     boundary: bool,
     range_anchors: Vec<String>,
+    ancestry_anchors: Vec<String>,
 }
 
-fn parse_walk_arguments(parsed: &ParsedArgs, log_mode: bool) -> Result<WalkOptions> {
+fn parse_walk_arguments(
+    parsed: &ParsedArgs,
+    log_mode: bool,
+    repo: Option<&Repository>,
+) -> Result<WalkOptions> {
     let mut options = WalkOptions::default();
     let mut end = false;
     for token in &parsed.ordered {
@@ -598,15 +746,42 @@ fn parse_walk_arguments(parsed: &ParsedArgs, log_mode: bool) -> Result<WalkOptio
             ParsedToken::Option(option) => {
                 let value = option_value(option);
                 match option.name.as_str() {
-                    "graph" => {}
+                    "graph" => options.graph = !option.negated,
                     "all" => options.all = !option.negated,
+                    "full-history" => options.full_history = !option.negated,
+                    "simplify-merges" => options.simplify_merges = !option.negated,
+                    "show-pulls" => options.show_pulls = !option.negated,
+                    "follow" => options.follow = !option.negated,
+                    "source" => options.source = !option.negated,
+                    "line-range" => {
+                        if let Some(value) = value {
+                            options.line_ranges.push(value);
+                        }
+                    }
+                    "pickaxe-s" => options.pickaxe = value.map(|v| (false, v)),
+                    "pickaxe-g" => options.pickaxe = value.map(|v| (true, v)),
+                    "pickaxe-regex" => options.pickaxe_regex = !option.negated,
+                    "pickaxe-all" => options.pickaxe_all = !option.negated,
+                    "mailmap" | "use-mailmap" => options.use_mailmap = Some(!option.negated),
+                    "all-match" => options.all_match = !option.negated,
+                    "invert-grep" => options.invert_grep = !option.negated,
+                    "extended-regexp" => {
+                        options.grep_pattern_type = Some(GrepPatternType::Extended)
+                    }
+                    "fixed-strings" => options.grep_pattern_type = Some(GrepPatternType::Fixed),
+                    "basic-regexp" => options.grep_pattern_type = Some(GrepPatternType::Basic),
                     "first-parent" => options.first_parent = !option.negated,
                     "reverse" => options.reverse = !option.negated,
                     "topo-order" => options.topo_order = !option.negated,
                     "date-order" | "author-date-order" => {}
                     "parents" => options.parents = !option.negated,
                     "children" => options.children = !option.negated,
-                    "ancestry-path" => options.ancestry_path = !option.negated,
+                    "ancestry-path" => {
+                        options.ancestry_path = !option.negated;
+                        if let Some(anchor) = value {
+                            options.ancestry_anchors.push(anchor);
+                        }
+                    }
                     "boundary" => options.boundary = !option.negated,
                     "count" => options.count = !option.negated,
                     "objects" => options.objects = !option.negated,
@@ -648,6 +823,23 @@ fn parse_walk_arguments(parsed: &ParsedArgs, log_mode: bool) -> Result<WalkOptio
                     "decorate" => {
                         options.decorate = !option.negated;
                         options.no_decorate = option.negated;
+                        options.decorate_style =
+                            value.or_else(|| (!option.negated).then(|| "short".into()));
+                    }
+                    "decorate-refs" => {
+                        if let Some(value) = value {
+                            options.decorate_refs.push(value);
+                        }
+                    }
+                    "decorate-refs-exclude" => {
+                        if let Some(value) = value {
+                            options.decorate_excludes.push(value);
+                        }
+                    }
+                    "clear-decorations" => {
+                        options.decorate_refs.clear();
+                        options.decorate_excludes.clear();
+                        options.decorate_all_refs = true;
                     }
                     "abbrev-commit" => options.abbrev_commit = !option.negated,
                     "merges" => options.merges = Some(true),
@@ -657,10 +849,21 @@ fn parse_walk_arguments(parsed: &ParsedArgs, log_mode: bool) -> Result<WalkOptio
                         options.abbrev_commit = true;
                     }
                     "regexp-ignore-case" => options.grep_ignore_case = !option.negated,
-                    "extended-regexp" | "fixed-strings" => {}
-                    "author" => options.author = value,
-                    "committer" => options.committer = value,
-                    "grep" => options.grep = value,
+                    "author" => {
+                        if let Some(value) = value {
+                            options.author.push(value);
+                        }
+                    }
+                    "committer" => {
+                        if let Some(value) = value {
+                            options.committer.push(value);
+                        }
+                    }
+                    "grep" => {
+                        if let Some(value) = value {
+                            options.grep.push(value);
+                        }
+                    }
                     "since" | "after" => {
                         if let Some(value) = value {
                             options.since = Some(parse_date(&value)?);
@@ -693,6 +896,11 @@ fn parse_walk_arguments(parsed: &ParsedArgs, log_mode: bool) -> Result<WalkOptio
                         }
                     }
                     "pretty" => options.pretty = Some(value.unwrap_or_else(|| "medium".into())),
+                    "do-walk" => options.no_walk = None,
+                    "no-walk" => options.no_walk = Some(value.as_deref() == Some("unsorted")),
+                    "date" => options.date_format = value,
+                    "color" => options.color = Some(value.unwrap_or_else(|| "auto".into())),
+                    "no-color" => options.color = Some("never".into()),
                     "format" => {
                         if let Some(value) = value {
                             options.pretty = Some(
@@ -706,22 +914,22 @@ fn parse_walk_arguments(parsed: &ParsedArgs, log_mode: bool) -> Result<WalkOptio
                                         | "reference"
                                         | "email"
                                         | "raw"
-                                        | "format:"
-                                        | "tformat:"
-                                ) {
+                                ) || value.starts_with("format:")
+                                    || value.starts_with("tformat:")
+                                {
                                     value
                                 } else {
-                                    format!("format:{value}")
+                                    format!("tformat:{value}")
                                 },
                             );
                         }
                     }
-                    "cherry-mark" | "cherry-pick" | "no-walk" | "no-patch" | "no-patch-short"
+                    "cherry-mark" | "cherry-pick" | "log-size" | "no-patch" | "no-patch-short"
                     | "stat" | "name-status" | "name-only" | "raw" | "numstat" | "shortstat"
                     | "summary" | "patch" | "reverse-diff" | "unified" | "find-renames"
                     | "find-copies" | "break-rewrites" | "find-copies-harder" | "no-renames"
                     | "full-index" | "diff-filter" | "src-prefix" | "dst-prefix" | "no-prefix"
-                    | "patch-with-stat" | "patch-with-raw" | "date" => {}
+                    | "patch-with-stat" | "patch-with-raw" => {}
                     "help" => {
                         return Err(Error::UsageHelp(format!(
                             "{}\n",
@@ -744,6 +952,15 @@ fn parse_walk_arguments(parsed: &ParsedArgs, log_mode: bool) -> Result<WalkOptio
                     options.paths.push(text.into_owned());
                 } else if !log_mode && text == "--merges" {
                     options.includes.push(text.into_owned());
+                } else if log_mode
+                    && !text.contains("..")
+                    && !text.starts_with('^')
+                    && !text.ends_with("^@")
+                    && !text.ends_with("^!")
+                    && !text.contains("^-")
+                    && repo.is_some_and(|repo| resolve_commit(repo, &text).is_err())
+                {
+                    options.paths.push(text.into_owned());
                 } else {
                     add_revision(&mut options, &text)?;
                 }
@@ -781,6 +998,80 @@ fn ref_name_matches(pattern: &str, name: &str) -> bool {
 fn parse_date(value: &str) -> Result<i64> {
     let now = now_timestamp();
     Ok(ori_core::date::approxidate(value, now)?.timestamp)
+}
+
+fn regex_match(pattern: &str, text: &str, extended: bool, ignore_case: bool) -> Result<bool> {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+
+    let pattern = CString::new(pattern).map_err(|_| Error::fatal("invalid regular expression"))?;
+    let mut raw = MaybeUninit::<libc::regex_t>::zeroed();
+    let mut flags = libc::REG_NOSUB;
+    if extended {
+        flags |= libc::REG_EXTENDED;
+    }
+    if ignore_case {
+        flags |= libc::REG_ICASE;
+    }
+    // POSIX regex objects are initialized by regcomp and freed exactly once.
+    let status = unsafe { libc::regcomp(raw.as_mut_ptr(), pattern.as_ptr(), flags) };
+    if status != 0 {
+        return Err(Error::fatal("invalid regular expression"));
+    }
+    let mut regex = unsafe { raw.assume_init() };
+    let mut found = false;
+    for line in text.lines().chain(std::iter::once("")) {
+        let Ok(line) = CString::new(line) else {
+            continue;
+        };
+        if unsafe { libc::regexec(&regex, line.as_ptr(), 0, std::ptr::null_mut(), 0) } == 0 {
+            found = true;
+            break;
+        }
+    }
+    unsafe { libc::regfree(&mut regex) };
+    Ok(found)
+}
+
+fn pattern_matches(
+    pattern: &str,
+    text: &str,
+    kind: GrepPatternType,
+    ignore_case: bool,
+) -> Result<bool> {
+    if kind == GrepPatternType::Fixed {
+        if ignore_case {
+            return Ok(text.to_lowercase().contains(&pattern.to_lowercase()));
+        }
+        return Ok(text.contains(pattern));
+    }
+    regex_match(
+        pattern,
+        text,
+        kind == GrepPatternType::Extended,
+        ignore_case,
+    )
+}
+
+fn patterns_match(
+    patterns: &[String],
+    text: &str,
+    kind: GrepPatternType,
+    ignore_case: bool,
+    require_all: bool,
+) -> Result<bool> {
+    if patterns.is_empty() {
+        return Ok(true);
+    }
+    let mut found = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        found.push(pattern_matches(pattern, text, kind, ignore_case)?);
+    }
+    Ok(if require_all {
+        found.into_iter().all(|v| v)
+    } else {
+        found.into_iter().any(|v| v)
+    })
 }
 
 fn add_revision(options: &mut WalkOptions, expression: &str) -> Result<()> {
@@ -888,7 +1179,7 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
         }
     }
     let mut excluded = symmetric_common;
-    for name in exclude_names {
+    for name in &exclude_names {
         if let Some(revision) = name.strip_prefix("@parents:") {
             let commit = ori_core::revision::read_commit(repo, resolve_commit(repo, revision)?)?;
             for parent in commit.parents {
@@ -912,43 +1203,93 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
                 .extend(ori_core::revision::reachable_commits(repo, &[oid], false)?.into_keys());
         } else {
             excluded.extend(
-                ori_core::revision::reachable_commits(
-                    repo,
-                    &[resolve_commit(repo, &name)?],
-                    false,
-                )?
-                .into_keys(),
+                ori_core::revision::reachable_commits(repo, &[resolve_commit(repo, name)?], false)?
+                    .into_keys(),
             );
         }
     }
-    let mut commits = ori_core::revision::reachable_commits(repo, &includes, options.first_parent)?;
+    let no_walk_active = options.no_walk.is_some()
+        && exclude_names.is_empty()
+        && !options
+            .includes
+            .iter()
+            .any(|name| name.starts_with("@symdiff:") || name.contains(".."));
+    if no_walk_active && options.graph {
+        return Err(Error::fatal("cannot combine --graph and --no-walk"));
+    }
+    let no_walk_order = includes.clone();
+    let mut commits = if no_walk_active {
+        let mut direct = BTreeMap::new();
+        for oid in &includes {
+            direct
+                .entry(*oid)
+                .or_insert(ori_core::revision::read_commit(repo, *oid)?);
+        }
+        direct
+    } else {
+        ori_core::revision::reachable_commits(repo, &includes, options.first_parent)?
+    };
     commits.retain(|oid, _| !excluded.contains(oid));
-    if options.ancestry_path && !options.range_anchors.is_empty() {
-        let anchors = options
+    if options.ancestry_path
+        && (!options.range_anchors.is_empty() || !options.ancestry_anchors.is_empty())
+    {
+        let range_anchors = options
             .range_anchors
             .iter()
             .map(|name| resolve_commit(repo, name))
+            .collect::<Result<Vec<_>>>()?;
+        let ancestry_anchors = options
+            .ancestry_anchors
+            .iter()
+            .map(|name| resolve_commit(repo, name))
+            .collect::<Result<Vec<_>>>()?;
+        let ancestry_sets = ancestry_anchors
+            .iter()
+            .map(|anchor| {
+                ori_core::revision::reachable_commits(repo, &[*anchor], options.first_parent)
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut on_path = BTreeSet::new();
         for oid in commits.keys() {
             let ancestors =
                 ori_core::revision::reachable_commits(repo, &[*oid], options.first_parent)?;
-            if anchors.iter().all(|anchor| ancestors.contains_key(anchor)) {
+            let in_range = range_anchors
+                .iter()
+                .all(|anchor| ancestors.contains_key(anchor));
+            let related_to_anchor =
+                ancestry_anchors
+                    .iter()
+                    .zip(&ancestry_sets)
+                    .all(|(anchor, descendants)| {
+                        ancestors.contains_key(anchor) || descendants.contains_key(oid)
+                    });
+            if in_range && related_to_anchor {
                 on_path.insert(*oid);
             }
         }
         commits.retain(|oid, _| on_path.contains(oid));
     }
     let children = child_map(&commits);
-    let mut values: Vec<_> = commits.into_iter().collect();
-    if options.topo_order {
-        topo_sort(
-            &mut values,
-            &children,
-            options.all || !options.ref_filters.is_empty(),
-        );
+    let mut values: Vec<_> = if no_walk_active && options.no_walk == Some(true) {
+        no_walk_order
+            .iter()
+            .filter_map(|oid| commits.get(oid).cloned().map(|commit| (*oid, commit)))
+            .collect()
     } else {
-        date_sort(&mut values, &includes, options.first_parent);
+        commits.into_iter().collect()
+    };
+    if no_walk_active && options.no_walk == Some(false) {
+        values.sort_by_key(|(_, commit)| std::cmp::Reverse(commit.committer.date.timestamp));
+    } else if !no_walk_active {
+        if options.topo_order || options.graph {
+            topo_sort(
+                &mut values,
+                &children,
+                options.all || !options.ref_filters.is_empty(),
+            );
+        } else {
+            date_sort(&mut values, &includes, options.first_parent);
+        }
     }
     if let Some((left, right)) = left_right_sets(repo, options)? {
         values.sort_by_key(|(oid, _)| {
@@ -963,13 +1304,60 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
     }
     if !options.paths.is_empty() {
         let paths = normalize_paths(repo, &options.paths);
-        let mut changed = BTreeSet::new();
+        if options.follow && paths.len() == 1 {
+            let mut followed_path = paths[0].as_bytes().to_vec();
+            let mut changed = BTreeSet::new();
+            for (oid, commit) in &values {
+                let mut changes = commit_tree_changes(repo, *oid, commit)?;
+                ori_core::tree_diff::detect_renames(&mut changes, 50, false, false, 0);
+                let touched = changes.iter().any(|change| {
+                    change.path() == followed_path
+                        || change
+                            .old
+                            .as_ref()
+                            .is_some_and(|entry| entry.path == followed_path)
+                });
+                if touched {
+                    changed.insert(*oid);
+                    if let Some(rename) = changes.iter().find(|change| {
+                        change.kind == ori_core::tree_diff::ChangeKind::Renamed
+                            && change
+                                .new
+                                .as_ref()
+                                .is_some_and(|entry| entry.path == followed_path)
+                    }) && let Some(old) = &rename.old
+                    {
+                        followed_path = old.path.clone();
+                    }
+                }
+            }
+            values.retain(|(oid, _)| changed.contains(oid));
+        } else {
+            let mut changed = BTreeSet::new();
+            for (oid, commit) in &values {
+                if commit_changes_path_mode(repo, *oid, commit, &paths, options)? {
+                    changed.insert(*oid);
+                }
+            }
+            values.retain(|(oid, _)| changed.contains(oid));
+        }
+    }
+    if let Some((regex, needle)) = &options.pickaxe {
+        let mut selected = BTreeSet::new();
         for (oid, commit) in &values {
-            if commit_changes_path(repo, *oid, commit, &paths)? {
-                changed.insert(*oid);
+            if pickaxe_matches(
+                repo,
+                *oid,
+                commit,
+                *regex,
+                needle,
+                options.pickaxe_regex,
+                options.first_parent,
+            )? {
+                selected.insert(*oid);
             }
         }
-        values.retain(|(oid, _)| changed.contains(oid));
+        values.retain(|(oid, _)| selected.contains(oid));
     }
     if options.reverse {
         values.reverse();
@@ -985,26 +1373,32 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
             if left.contains_key(oid) { /* assigned when formatting */ }
         }
     }
-    values.retain(|(_, commit)| {
+    let config = Config::read_all(Some(repo))?;
+    let pattern_type = options.grep_pattern_type.unwrap_or_else(|| {
+        match config.value("grep.patterntype").unwrap_or("basic") {
+            "fixed" => GrepPatternType::Fixed,
+            "extended" => GrepPatternType::Extended,
+            _ => GrepPatternType::Basic,
+        }
+    });
+    let mut filtered = Vec::with_capacity(values.len());
+    for (oid, commit) in values {
         let author = String::from_utf8_lossy(&commit.author.to_bytes()).into_owned();
         let committer = String::from_utf8_lossy(&commit.committer.to_bytes()).into_owned();
         let message = String::from_utf8_lossy(&commit.message);
-        options
-            .author
-            .as_ref()
-            .is_none_or(|needle| author.to_lowercase().contains(&needle.to_lowercase()))
-            && options
-                .committer
-                .as_ref()
-                .is_none_or(|needle| committer.to_lowercase().contains(&needle.to_lowercase()))
-            && options.grep.as_ref().is_none_or(|needle| {
-                let (haystack, needle) = if options.grep_ignore_case {
-                    (message.to_lowercase(), needle.to_lowercase())
-                } else {
-                    (message.to_string(), needle.clone())
-                };
-                haystack.contains(&needle)
-            })
+        let author_matches = patterns_match(&options.author, &author, pattern_type, true, false)?;
+        let committer_matches =
+            patterns_match(&options.committer, &committer, pattern_type, true, false)?;
+        let grep_matches = patterns_match(
+            &options.grep,
+            &message,
+            pattern_type,
+            options.grep_ignore_case,
+            options.all_match,
+        )?;
+        if author_matches
+            && committer_matches
+            && (options.grep.is_empty() || (grep_matches != options.invert_grep))
             && options
                 .since
                 .is_none_or(|since| commit.committer.date.timestamp >= since)
@@ -1020,7 +1414,11 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
             && options
                 .max_parents
                 .is_none_or(|maximum| commit.parents.len() <= maximum)
-    });
+        {
+            filtered.push((oid, commit));
+        }
+    }
+    values = filtered;
     let skip = options.skip.min(values.len());
     values.drain(..skip);
     if let Some(max) = options.max_count {
@@ -1062,6 +1460,162 @@ fn normalize_paths(repo: &Repository, paths: &[String]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+fn commit_tree_changes(
+    repo: &Repository,
+    oid: ObjectId,
+    commit: &Commit,
+) -> Result<Vec<ori_core::tree_diff::DiffChange>> {
+    let current = ori_core::tree_diff::tree_snapshot(repo, &oid.to_hex())?;
+    let previous = if let Some(parent) = commit.parents.first() {
+        ori_core::tree_diff::tree_snapshot(repo, &parent.to_hex())?
+    } else {
+        BTreeMap::new()
+    };
+    Ok(ori_core::tree_diff::compare(&previous, &current))
+}
+
+fn pickaxe_matches(
+    repo: &Repository,
+    oid: ObjectId,
+    commit: &Commit,
+    regex: bool,
+    needle: &str,
+    pickaxe_regex: bool,
+    first_parent: bool,
+) -> Result<bool> {
+    if commit.parents.len() > 1 && !first_parent {
+        return Ok(false);
+    }
+    Ok(!pickaxe_matching_paths(
+        repo,
+        oid,
+        commit,
+        regex,
+        needle,
+        pickaxe_regex,
+        first_parent,
+    )?
+    .is_empty())
+}
+
+fn pickaxe_matching_paths(
+    repo: &Repository,
+    oid: ObjectId,
+    commit: &Commit,
+    regex: bool,
+    needle: &str,
+    pickaxe_regex: bool,
+    first_parent: bool,
+) -> Result<BTreeSet<Vec<u8>>> {
+    if commit.parents.len() > 1 && !first_parent {
+        return Ok(BTreeSet::new());
+    }
+    let mut changes = commit_tree_changes(repo, oid, commit)?;
+    ori_core::tree_diff::detect_renames(&mut changes, 50, false, false, 0);
+    let mut paths = BTreeSet::new();
+    for change in changes {
+        let old = change
+            .old
+            .as_ref()
+            .map_or(&[][..], |entry| entry.data.as_slice());
+        let new = change
+            .new
+            .as_ref()
+            .map_or(&[][..], |entry| entry.data.as_slice());
+        let matched = if !regex {
+            if pickaxe_regex {
+                let old_text = String::from_utf8_lossy(old);
+                let new_text = String::from_utf8_lossy(new);
+                let mut old_count = 0;
+                let mut new_count = 0;
+                for line in old_text.lines() {
+                    old_count += usize::from(regex_match(needle, line, true, false)?);
+                }
+                for line in new_text.lines() {
+                    new_count += usize::from(regex_match(needle, line, true, false)?);
+                }
+                old_count != new_count
+            } else {
+                count_bytes(old, needle.as_bytes()) != count_bytes(new, needle.as_bytes())
+            }
+        } else {
+            let old_lines = String::from_utf8_lossy(old)
+                .lines()
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>();
+            let new_lines = String::from_utf8_lossy(new)
+                .lines()
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>();
+            let mut matched = false;
+            for line in old_lines.symmetric_difference(&new_lines) {
+                if regex_match(needle, line, true, false)? {
+                    matched = true;
+                    break;
+                }
+            }
+            matched
+        };
+        if matched {
+            paths.insert(change.path().to_vec());
+        }
+    }
+    Ok(paths)
+}
+
+fn count_bytes(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    haystack
+        .windows(needle.len())
+        .filter(|window| *window == needle)
+        .count()
+}
+
+fn commit_changes_path_mode(
+    repo: &Repository,
+    oid: ObjectId,
+    commit: &Commit,
+    paths: &[String],
+    options: &WalkOptions,
+) -> Result<bool> {
+    if commit.parents.len() <= 1
+        || options.full_history && !options.show_pulls && !options.simplify_merges
+    {
+        return commit_changes_path(repo, oid, commit, paths);
+    }
+    let mut changed = Vec::new();
+    for path in paths {
+        let current = path_at_revision(repo, oid, &commit.tree, path);
+        for parent in &commit.parents {
+            let parent_commit = ori_core::revision::read_commit(repo, *parent)?;
+            changed.push(current != path_at_revision(repo, *parent, &parent_commit.tree, path));
+        }
+    }
+    if options.simplify_merges {
+        Ok(!changed.iter().skip(1).any(|changed| !*changed))
+    } else if options.show_pulls {
+        Ok(changed.iter().all(|changed| *changed)
+            || changed.first() == Some(&true) && changed.iter().skip(1).any(|changed| !*changed))
+    } else {
+        Ok(!changed.is_empty() && changed.iter().all(|changed| *changed))
+    }
+}
+
+fn path_at_revision(
+    repo: &Repository,
+    oid: ObjectId,
+    tree: &ObjectId,
+    path: &str,
+) -> Option<ObjectId> {
+    if path.is_empty() {
+        Some(*tree)
+    } else {
+        ori_core::revision::resolve(repo, &format!("{}:{path}", oid.to_hex())).ok()
+    }
 }
 
 fn commit_changes_path(
@@ -1198,9 +1752,7 @@ fn topo_sort(
     children: &BTreeMap<ObjectId, Vec<ObjectId>>,
     prefer_ascending_ties: bool,
 ) {
-    // Kahn ordering emits no commit before its selected children. Continue
-    // down the previous commit's parent lane whenever that parent is ready;
-    // this keeps topo-order from interleaving independent histories.
+    // Stable Kahn order: commits with no selected children are emitted first.
     let mut remaining: BTreeMap<ObjectId, usize> = values
         .iter()
         .map(|(oid, _)| (*oid, children.get(oid).map_or(0, Vec::len)))
@@ -1210,10 +1762,11 @@ fn topo_sort(
         .iter()
         .filter_map(|(oid, count)| (*count == 0).then_some(*oid))
         .collect();
+    let mut preferred_parents = Vec::new();
     let mut ordered = Vec::with_capacity(values.len());
     let mut previous = None;
     while !ready.is_empty() {
-        let preferred_parent = previous.and_then(|child| {
+        let previous_parent = previous.and_then(|child| {
             by_id.get(&child).and_then(|commit| {
                 commit
                     .parents
@@ -1223,7 +1776,25 @@ fn topo_sort(
                     .copied()
             })
         });
-        let oid = preferred_parent.unwrap_or_else(|| {
+        let preferred = previous_parent.or_else(|| {
+            preferred_parents
+                .iter()
+                .enumerate()
+                .filter(|(_, oid)| ready.contains(oid))
+                .max_by(|(left_index, left), (right_index, right)| {
+                    commit_date(by_id.get(left))
+                        .cmp(&commit_date(by_id.get(right)))
+                        .then_with(|| {
+                            if prefer_ascending_ties {
+                                right_index.cmp(left_index)
+                            } else {
+                                left_index.cmp(right_index)
+                            }
+                        })
+                })
+                .map(|(_, oid)| *oid)
+        });
+        let oid = preferred.unwrap_or_else(|| {
             *ready
                 .iter()
                 .max_by(|left, right| {
@@ -1246,6 +1817,17 @@ fn topo_sort(
         ordered.push(oid);
         previous = Some(oid);
         if let Some(commit) = by_id.get(&oid) {
+            if prefer_ascending_ties {
+                preferred_parents.retain(|parent| *parent != oid);
+                for parent in commit.parents.iter().rev() {
+                    if !preferred_parents.contains(parent) {
+                        preferred_parents.push(*parent);
+                    }
+                }
+            } else {
+                preferred_parents.clear();
+                preferred_parents.extend(commit.parents.iter().copied());
+            }
             for parent in &commit.parents {
                 if let Some(count) = remaining.get_mut(parent) {
                     *count -= 1;
@@ -1268,8 +1850,8 @@ fn topo_sort(
 }
 
 pub fn rev_list(parsed: ParsedArgs) -> Result<()> {
-    let options = parse_walk_arguments(&parsed, false)?;
     let repo = Repository::discover()?;
+    let options = parse_walk_arguments(&parsed, false, Some(&repo))?;
     if parsed.is_set("test-bitmap") {
         let expression = options.includes.first().ok_or_else(|| {
             Error::Usage(format!(
@@ -1471,31 +2053,578 @@ fn append_tree_objects(
     Ok(())
 }
 
-pub fn log(parsed: ParsedArgs, show: bool) -> Result<()> {
-    let mut options = parse_walk_arguments(&parsed, true)?;
-    if show {
-        options.max_count = Some(1);
+#[derive(Clone)]
+struct MailmapRule {
+    canonical_name: Option<String>,
+    canonical_email: Option<String>,
+    old_name: Option<String>,
+    old_email: String,
+}
+
+fn load_mailmap(repo: &Repository, config: &Config) -> Result<Vec<MailmapRule>> {
+    let mut contents = Vec::new();
+    if let Some(root) = &repo.worktree {
+        let path = root.join(".mailmap");
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+            contents.extend(std::fs::read(path)?);
+            contents.push(b'\n');
+        }
     }
+    if let Some(file) = config.value("mailmap.file") {
+        let path = PathBuf::from(file);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            repo.worktree
+                .as_deref()
+                .unwrap_or(&repo.common_dir)
+                .join(path)
+        };
+        if let Ok(data) = std::fs::read(path) {
+            contents.extend(data);
+            contents.push(b'\n');
+        }
+    }
+    if let Some(blob) = config.value("mailmap.blob") {
+        let oid = ori_core::revision::resolve(repo, blob)?;
+        let object = repo.read_object(&oid)?;
+        if object.kind != ori_core::object::ObjectKind::Blob {
+            return Err(Error::fatal("mailmap.blob must name a blob"));
+        }
+        contents.extend(object.data);
+        contents.push(b'\n');
+    }
+    let text = String::from_utf8_lossy(&contents);
+    Ok(text.lines().filter_map(parse_mailmap_rule).collect())
+}
+
+fn parse_mailmap_rule(line: &str) -> Option<MailmapRule> {
+    let line = line.split('#').next()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut addresses = Vec::<(usize, usize, String)>::new();
+    let mut start = 0;
+    while let Some(open) = line[start..].find('<') {
+        let open = start + open;
+        let close = line[open + 1..].find('>')? + open + 1;
+        addresses.push((open, close + 1, line[open + 1..close].trim().to_owned()));
+        start = close + 1;
+    }
+    match addresses.as_slice() {
+        [(open, _, old_email)] => Some(MailmapRule {
+            canonical_name: nonempty(line[..*open].trim()),
+            canonical_email: None,
+            old_name: None,
+            old_email: old_email.clone(),
+        }),
+        [
+            (first_open, first_end, canonical_email),
+            (second_open, _, old_email),
+        ] => Some(MailmapRule {
+            canonical_name: nonempty(line[..*first_open].trim()),
+            canonical_email: nonempty(canonical_email),
+            old_name: nonempty(line[*first_end..*second_open].trim()),
+            old_email: old_email.clone(),
+        }),
+        _ => None,
+    }
+}
+
+fn nonempty(value: &str) -> Option<String> {
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn map_mailmap(rules: &[MailmapRule], name: &str, email: &str) -> (String, String) {
+    for rule in rules.iter().rev() {
+        if !rule.old_email.eq_ignore_ascii_case(email)
+            || rule
+                .old_name
+                .as_ref()
+                .is_some_and(|old| !old.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        return (
+            rule.canonical_name
+                .clone()
+                .unwrap_or_else(|| name.to_owned()),
+            rule.canonical_email
+                .clone()
+                .unwrap_or_else(|| email.to_owned()),
+        );
+    }
+    (name.to_owned(), email.to_owned())
+}
+
+fn decorations_for(
+    repo: &Repository,
+    oid: ObjectId,
+    refs: &BTreeMap<String, ObjectId>,
+    style: &str,
+) -> Result<Vec<String>> {
+    let short = style != "full";
+    let branch = ori_core::commit::head_branch(repo);
+    let head = repo.resolve_ref("HEAD").ok() == Some(oid);
+    let mut values = Vec::new();
+    if head && !refs.is_empty() {
+        if let Some(branch) = branch.as_deref() {
+            let full = format!("refs/heads/{branch}");
+            if refs.get(&full) == Some(&oid) {
+                values.push(format!("HEAD -> {}", branch));
+            } else {
+                values.push("HEAD".into());
+            }
+        } else {
+            values.push("HEAD".into());
+        }
+    }
+    for name in refs
+        .iter()
+        .filter_map(|(name, target)| (*target == oid).then_some(name))
+    {
+        if head
+            && branch
+                .as_deref()
+                .is_some_and(|branch| name == &format!("refs/heads/{branch}"))
+        {
+            continue;
+        }
+        let value = if name.starts_with("refs/tags/") {
+            format!(
+                "tag: {}",
+                if short {
+                    name.trim_start_matches("refs/tags/")
+                } else {
+                    name
+                }
+            )
+        } else if short {
+            name.strip_prefix("refs/heads/")
+                .or_else(|| name.strip_prefix("refs/remotes/"))
+                .unwrap_or(name)
+                .to_owned()
+        } else {
+            name.clone()
+        };
+        values.push(value);
+    }
+    Ok(values)
+}
+
+fn graph_prefix(lanes: &[ObjectId], target: usize, width: usize, first: bool) -> Vec<u8> {
+    let mut prefix = Vec::with_capacity(width * 2);
+    for index in 0..width {
+        if first && index == target {
+            prefix.extend_from_slice(b"* ");
+        } else if index < lanes.len() {
+            prefix.extend_from_slice(b"| ");
+        } else {
+            prefix.extend_from_slice(b"  ");
+        }
+    }
+    prefix
+}
+
+fn write_colored_graph_line(output: &mut Vec<u8>, line: &[u8], colors: &[String]) {
+    if colors.is_empty() {
+        output.extend_from_slice(line);
+        return;
+    }
+    for (index, byte) in line.iter().copied().enumerate() {
+        if byte == b' ' || byte == b'*' {
+            output.push(byte);
+            continue;
+        }
+        let lane = if matches!(byte, b'-' | b'.') {
+            index.div_ceil(2) + 1
+        } else {
+            index.div_ceil(2)
+        };
+        if let Some(sequence) = color_sequence(&colors[lane % colors.len()]) {
+            output.extend_from_slice(sequence.as_bytes());
+            output.push(byte);
+            output.extend_from_slice(b"\x1b[m");
+        } else {
+            output.push(byte);
+        }
+    }
+}
+
+fn render_graph_commit(
+    output: &mut Vec<u8>,
+    lanes: &mut Vec<ObjectId>,
+    oid: ObjectId,
+    commit: &Commit,
+    rendered: &[u8],
+    visible: &BTreeSet<ObjectId>,
+    colors: Option<&[String]>,
+) {
+    let parents = commit
+        .parents
+        .iter()
+        .filter(|parent| visible.contains(parent))
+        .copied()
+        .collect::<Vec<_>>();
+    let lane = lanes
+        .iter()
+        .position(|item| *item == oid)
+        .unwrap_or_else(|| {
+            lanes.push(oid);
+            lanes.len() - 1
+        });
+    let width = lanes.len().max(parents.len()).max(lane + 1);
+    let mut first_line = true;
+    for line in rendered.split_inclusive(|byte| *byte == b'\n') {
+        let mut prefix = graph_prefix(lanes, lane, width, first_line);
+        if first_line && parents.len() > 2 {
+            let marker = lane * 2;
+            let dashes = if parents.len() == 3 {
+                1
+            } else {
+                parents.len() - 1
+            };
+            let last = marker + dashes + 1;
+            if last < prefix.len() {
+                prefix[marker + 1..last].fill(b'-');
+                prefix[last] = b'.';
+            }
+        }
+        if first_line
+            && lane == 0
+            && parents.len() == 1
+            && lanes.iter().position(|item| *item == parents[0]) == Some(1)
+        {
+            prefix[2] = b'/';
+        }
+        if let Some(colors) = colors {
+            write_colored_graph_line(output, &prefix, colors);
+        } else {
+            output.extend_from_slice(&prefix);
+        }
+        output.extend_from_slice(line);
+        first_line = false;
+    }
+    if !rendered.is_empty() && !rendered.ends_with(b"\n") {
+        output.push(b'\n');
+    }
+    if rendered.is_empty() {
+        return;
+    }
+    let old_lanes = lanes.clone();
+    let mut next = lanes.clone();
+    if lane < next.len() {
+        next.remove(lane);
+    }
+    for (offset, parent) in parents.iter().enumerate() {
+        if !next.contains(parent) {
+            next.insert((lane + offset).min(next.len()), *parent);
+        }
+    }
+    let joined = parents.len() <= 1
+        && parents
+            .first()
+            .and_then(|parent| old_lanes.iter().position(|item| item == parent))
+            .is_some_and(|parent_lane| parent_lane != lane);
+    if parents.len() > 1 || joined {
+        let edge_width = old_lanes
+            .len()
+            .max(next.len())
+            .max(parents.len())
+            .max(lane + 1);
+        let mut edge = vec![b' '; edge_width * 2];
+        for col in 0..edge_width {
+            if col < lane {
+                edge[col * 2] = b'|';
+            }
+        }
+        if parents.len() > 1 {
+            edge[lane * 2] = b'|';
+            if let Some(first_parent) = parents.first()
+                && let Some(parent_lane) = next.iter().position(|item| item == first_parent)
+                && parent_lane != lane
+            {
+                let connector = lane * 2 + 1;
+                if connector < edge.len() {
+                    edge[connector] = if parent_lane > lane { b'\\' } else { b'/' };
+                }
+            }
+            for parent in parents.iter().skip(1) {
+                if let Some(col) = next.iter().position(|item| item == parent) {
+                    let index = if col > lane { col * 2 - 1 } else { col * 2 };
+                    edge[index] = if col > lane { b'\\' } else { b'/' };
+                }
+            }
+        } else if let Some(parent) = parents.first()
+            && let Some(parent_lane) = next.iter().position(|item| item == parent)
+        {
+            edge[parent_lane * 2] = b'|';
+            let old_parent_lane = old_lanes
+                .iter()
+                .position(|item| item == parent)
+                .unwrap_or(parent_lane);
+            let connector = if old_parent_lane > lane {
+                lane * 2 + 1
+            } else {
+                lane * 2 - 1
+            };
+            if connector < edge.len() {
+                edge[connector] = b'/';
+            }
+        }
+        if let Some(colors) = colors {
+            write_colored_graph_line(output, &edge, colors);
+            output.push(b'\n');
+        } else {
+            output.extend_from_slice(&edge);
+            output.push(b'\n');
+        }
+    }
+    *lanes = next;
+}
+
+pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
     let repo = Repository::discover()?;
+    let tag_header = if show {
+        show_tag_header(&repo, &parsed)?
+    } else {
+        Vec::new()
+    };
+    if show && let Some(bytes) = show_non_commit_objects(&repo, &parsed)? {
+        io::stdout().write_all(&bytes)?;
+        return Ok(());
+    }
+    let mut options = parse_walk_arguments(&parsed, true, Some(&repo))?;
+    let config = Config::read_all(Some(&repo))?;
+    options.follow = parsed.boolean("follow").unwrap_or_else(|| {
+        config
+            .value("log.follow")
+            .is_some_and(ori_core::config::is_true)
+    });
+    if !options.line_ranges.is_empty() {
+        if !options.paths.is_empty() {
+            return Err(Error::fatal("cannot be used with pathspec"));
+        }
+        if options.follow {
+            return Err(Error::fatal("-L and --follow are incompatible"));
+        }
+        if let Some(name) = ["stat", "numstat", "shortstat", "dirstat"]
+            .into_iter()
+            .find(|name| parsed.is_set(name))
+        {
+            return Err(Error::fatal(format!("{name} does not yet support -L")));
+        }
+        if parsed.is_set("full-diff") {
+            return Err(Error::fatal("--full-diff does not yet support -L"));
+        }
+        if options
+            .line_ranges
+            .iter()
+            .any(|range| range.starts_with("--"))
+        {
+            return Err(Error::fatal("invalid -L range"));
+        }
+        options.paths = options
+            .line_ranges
+            .iter()
+            .map(|spec| line_range_path(spec).map(str::to_owned))
+            .collect::<Result<Vec<_>>>()?;
+        options.paths.sort();
+        options.paths.dedup();
+        if !parsed.is_set("no-patch") && !parsed.is_set("no-patch-short") && !parsed.is_set("patch")
+        {
+            let patch = super::options::ParsedOption {
+                name: "patch".into(),
+                value: None,
+                negated: false,
+            };
+            parsed.options.push(patch.clone());
+            parsed.ordered.push(ParsedToken::Option(patch));
+        }
+    }
+    if show && options.excludes.is_empty() {
+        options.no_walk = Some(true);
+    }
+    if options.date_format.is_none() {
+        options.date_format = config.value("log.date").map(str::to_owned);
+    }
+    if !options.abbrev_commit {
+        options.abbrev_commit = config
+            .value("log.abbrevcommit")
+            .is_some_and(ori_core::config::is_true);
+    }
+    if options.use_mailmap.is_none() {
+        options.use_mailmap = Some(
+            config
+                .value("log.mailmap")
+                .is_some_and(ori_core::config::is_true),
+        );
+    }
+    if parsed.boolean("decorate").is_none() {
+        options.decorate_style = config
+            .value("log.decorate")
+            .map(str::to_owned)
+            .or(Some("auto".into()));
+        options.decorate = options
+            .decorate_style
+            .as_deref()
+            .is_some_and(|style| !matches!(style, "no" | "false" | "off" | "auto"));
+    } else if options
+        .decorate_style
+        .as_deref()
+        .is_some_and(|style| matches!(style, "no" | "false" | "off" | "auto"))
+    {
+        options.decorate = false;
+    }
+    if options.color.is_none() {
+        options.color = config
+            .value("color.log")
+            .or_else(|| config.value("color.ui"))
+            .map(str::to_owned);
+    }
+    if config.value("log.initialdecorationset") == Some("all") {
+        options.decorate_all_refs = true;
+    }
     if let Some(pretty) = options.pretty.as_deref() {
         options.pretty = Some(resolve_pretty_format(&repo, pretty)?);
     }
-    let values = walk(&repo, &options)?;
+    let mut values = walk(&repo, &options)?;
+    let mut line_ranges_by_commit = BTreeMap::new();
+    if !options.line_ranges.is_empty() {
+        let (filtered, ranges) = line_log_filter(&repo, values, &options.line_ranges)?;
+        values = filtered;
+        line_ranges_by_commit = ranges;
+    }
     let sides = left_right_sets(&repo, &options)?;
-    let refs = if options.decorate && !options.no_decorate {
+    let all_refs = if options.decorate && !options.no_decorate {
         repo.enumerate_refs()?
     } else {
         BTreeMap::new()
     };
+    let mut refs = BTreeMap::new();
+    let config_excludes = config
+        .get_all("log.excludeDecoration")
+        .into_iter()
+        .map(|entry| entry.value_or_true().to_owned())
+        .collect::<Vec<_>>();
+    for (name, oid) in all_refs {
+        let in_default_set = options.decorate_all_refs
+            || name.starts_with("refs/heads/")
+            || name.starts_with("refs/remotes/")
+            || name.starts_with("refs/tags/")
+            || name.starts_with("refs/stash");
+        let requested = options.decorate_refs.is_empty()
+            || options
+                .decorate_refs
+                .iter()
+                .any(|pattern| ref_name_matches(pattern, &name));
+        let config_excluded = if options.decorate_refs.is_empty() {
+            config_excludes
+                .iter()
+                .any(|pattern| ref_name_matches(pattern, &name))
+        } else {
+            false
+        };
+        let excluded = options
+            .decorate_excludes
+            .iter()
+            .any(|pattern| ref_name_matches(pattern, &name));
+        if (in_default_set && requested || !options.decorate_refs.is_empty() && requested)
+            && !config_excluded
+            && !excluded
+        {
+            refs.insert(name, oid);
+        }
+    }
     let now = now_timestamp();
     let abbreviation = if options.abbrev_commit {
         Some(default_abbreviation_length(&repo)?)
     } else {
         None
     };
-    let diff_options = crate::cmd::diff::log_render_options(&parsed, show)?;
-    let mut output = Vec::new();
-    for (oid, commit) in &values {
+    let mut diff_options = crate::cmd::diff::log_render_options(&parsed, show)?;
+    let numeric_line_ranges = !options.line_ranges.is_empty()
+        && options.line_ranges.iter().all(|spec| {
+            let Some((range, _)) = spec.rsplit_once(':') else {
+                return false;
+            };
+            range.split(',').all(|part| {
+                part.is_empty()
+                    || part
+                        .trim_start_matches(['+', '-'])
+                        .chars()
+                        .all(|digit| digit.is_ascii_digit())
+            })
+        });
+    if numeric_line_ranges
+        && !parsed.is_set("unified")
+        && let Some(diff_options) = &mut diff_options
+    {
+        diff_options.set_context(0);
+    }
+    let mut output = tag_header;
+    let mut source_by_commit = BTreeMap::<ObjectId, String>::new();
+    if options.source {
+        let roots = if options.all {
+            let mut roots = repo.enumerate_refs()?.into_iter().collect::<Vec<_>>();
+            roots.push(("HEAD".to_owned(), resolve_commit(&repo, "HEAD")?));
+            roots
+        } else if options.includes.is_empty() {
+            vec![("HEAD".to_owned(), resolve_commit(&repo, "HEAD")?)]
+        } else {
+            options
+                .includes
+                .iter()
+                .filter_map(|name| {
+                    resolve_commit(&repo, name)
+                        .ok()
+                        .map(|oid| (name.clone(), oid))
+                })
+                .collect()
+        };
+        for (name, root) in roots {
+            for oid in ori_core::revision::reachable_commits(&repo, &[root], options.first_parent)?
+                .into_keys()
+            {
+                source_by_commit.entry(oid).or_insert_with(|| name.clone());
+            }
+        }
+    }
+    let mailmap = load_mailmap(&repo, &config)?;
+    let pretty = options.pretty.as_deref().unwrap_or("medium");
+    let empty_format = ["format", "pretty"].into_iter().any(|name| {
+        parsed
+            .value(name)
+            .is_some_and(|value| value.to_str() == Some(""))
+    });
+    let mut graph_lanes = Vec::<ObjectId>::new();
+    let visible_commits = values.iter().map(|(oid, _)| *oid).collect::<BTreeSet<_>>();
+    let mut children_by_parent = BTreeMap::<ObjectId, Vec<ObjectId>>::new();
+    for (child, commit) in &values {
+        for parent in &commit.parents {
+            if visible_commits.contains(parent) {
+                children_by_parent.entry(*parent).or_default().push(*child);
+            }
+        }
+    }
+    for children in children_by_parent.values_mut() {
+        children.sort();
+    }
+    for (commit_index, (oid, commit)) in values.iter().enumerate() {
+        if commit_index > 0 && !options.graph {
+            if pretty.is_empty() || pretty.starts_with("format:") || pretty.starts_with("tformat:")
+            {
+                if !output.ends_with(b"\n") {
+                    output.push(b'\n');
+                }
+            } else if pretty != "oneline" && pretty != "reference" && !output.ends_with(b"\n\n") {
+                if output.ends_with(b"\n") {
+                    output.push(b'\n');
+                } else {
+                    output.extend_from_slice(b"\n\n");
+                }
+            }
+        }
         let marker = sides.as_ref().map_or("", |(left, right)| {
             if left.contains_key(oid) {
                 "<"
@@ -1505,44 +2634,112 @@ pub fn log(parsed: ParsedArgs, show: bool) -> Result<()> {
                 ""
             }
         });
-        output.extend_from_slice(marker.as_bytes());
-        let commit_output_start = output.len();
-        let pretty = options.pretty.as_deref().unwrap_or("medium");
+        let decorations = decorations_for(
+            &repo,
+            *oid,
+            &refs,
+            options.decorate_style.as_deref().unwrap_or("short"),
+        )?;
+        let graph_palette = config.value("log.graphcolors").map(|value| {
+            value
+                .split(',')
+                .map(|color| color.trim().to_owned())
+                .collect::<Vec<_>>()
+        });
+        let graph_colors = (options.color.as_deref() == Some("always"))
+            .then_some(graph_palette.as_deref())
+            .flatten();
+        let mut rendered = Vec::new();
+        let source = source_by_commit.get(oid).map(String::as_str).unwrap_or("");
         render_commit(
-            &mut output,
+            &mut rendered,
             &repo,
             *oid,
             commit,
             pretty,
             abbreviation,
-            refs.iter()
-                .filter(|(_, id)| *id == oid)
-                .map(|(name, _)| name.as_str())
-                .collect(),
+            decorations.clone(),
             now,
+            &options,
+            &mailmap,
+            source,
+            &children_by_parent,
         )?;
-        if output.len() > commit_output_start && !output.ends_with(b"\n") {
+        if empty_format {
+            rendered.clear();
+        }
+        if options.graph {
+            render_graph_commit(
+                &mut output,
+                &mut graph_lanes,
+                *oid,
+                commit,
+                &rendered,
+                &visible_commits,
+                graph_colors,
+            );
+        } else {
+            output.extend_from_slice(marker.as_bytes());
+            output.extend_from_slice(&rendered);
+        }
+        if !options.graph
+            && !empty_format
+            && (pretty.starts_with("tformat:")
+                || (!pretty.starts_with("format:") && !output.ends_with(b"\n")))
+        {
             output.push(b'\n');
         }
+        let commit_output_start = output.len().saturating_sub(rendered.len());
         if let Some(diff_options) = &diff_options {
-            if output.len() > commit_output_start
-                && diff_options.patch
-                && !output.ends_with(b"\n\n")
-            {
-                output.push(b'\n');
-            }
-            let paths = options
+            let mut paths = options
                 .paths
                 .iter()
                 .map(|path| path.as_bytes().to_vec())
                 .collect::<Vec<_>>();
-            output.extend_from_slice(&crate::cmd::diff::render_commit_diff(
-                &repo,
-                commit,
-                diff_options,
-                &paths,
-            )?);
+            if paths.is_empty()
+                && !options.pickaxe_all
+                && let Some((regex, needle)) = &options.pickaxe
+            {
+                paths = pickaxe_matching_paths(
+                    &repo,
+                    *oid,
+                    commit,
+                    *regex,
+                    needle,
+                    options.pickaxe_regex,
+                    options.first_parent,
+                )?
+                .into_iter()
+                .collect();
+            }
+            let mut diff =
+                crate::cmd::diff::render_commit_diff(&repo, commit, diff_options, &paths)?;
+            if (empty_format || pretty.is_empty() || pretty == "format:" || pretty == "tformat:")
+                && diff.starts_with(b"\n")
+            {
+                diff.remove(0);
+            }
+            if diff_options.patch
+                && let Some(ranges) = line_ranges_by_commit.get(oid)
+            {
+                diff = filter_line_log_patch(&diff, ranges);
+            }
+            if !diff.is_empty() {
+                if output.len() > commit_output_start
+                    && !output.ends_with(b"\n\n")
+                    && (diff_options.patch || diff.starts_with(b":"))
+                {
+                    output.push(b'\n');
+                }
+                output.extend_from_slice(&diff);
+            }
         }
+    }
+    if options.graph && pretty.starts_with("format:") && output.ends_with(b"\n") {
+        output.pop();
+    }
+    if log_color_enabled(&parsed, &repo)? {
+        output = colorize_log_headers(output);
     }
     if let Some(path) = diff_options
         .as_ref()
@@ -1553,6 +2750,640 @@ pub fn log(parsed: ParsedArgs, show: bool) -> Result<()> {
         io::stdout().write_all(&output)?;
     }
     Ok(())
+}
+
+#[derive(Clone)]
+struct LineTrack {
+    path: String,
+    start: usize,
+    end: usize,
+}
+
+fn line_range_path(spec: &str) -> Result<&str> {
+    spec.rsplit_once(':')
+        .map(|(_, path)| path)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| Error::fatal("argument not .start,end:file"))
+}
+
+fn file_at_commit(repo: &Repository, oid: ObjectId, path: &str) -> Result<Option<Vec<u8>>> {
+    let Ok(blob) = ori_core::revision::resolve(repo, &format!("{}:{path}", oid.to_hex())) else {
+        return Ok(None);
+    };
+    let object = repo.read_object(&blob)?;
+    Ok((object.kind == ori_core::object::ObjectKind::Blob).then_some(object.data))
+}
+
+fn split_file_lines(data: &[u8]) -> Vec<Vec<u8>> {
+    if data.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = data
+        .split(|byte| *byte == b'\n')
+        .map(<[u8]>::to_vec)
+        .collect::<Vec<_>>();
+    if data.ends_with(b"\n") {
+        lines.pop();
+    }
+    lines
+}
+
+fn find_range_line(lines: &[Vec<u8>], token: &str, from: usize) -> Result<usize> {
+    let pattern = token.strip_prefix('^').unwrap_or(token);
+    let pattern = pattern
+        .strip_prefix('/')
+        .and_then(|value| value.strip_suffix('/'))
+        .unwrap_or(pattern);
+    for (index, line) in lines.iter().enumerate().skip(from) {
+        let text = String::from_utf8_lossy(line);
+        if regex_match(pattern, &text, false, false)? {
+            return Ok(index);
+        }
+    }
+    Err(Error::fatal(format!(
+        "no match for {:?} in line range",
+        token
+    )))
+}
+
+fn initial_line_track(repo: &Repository, oid: ObjectId, spec: &str) -> Result<LineTrack> {
+    let (range, path) = spec
+        .rsplit_once(':')
+        .ok_or_else(|| Error::fatal("argument not .start,end:file"))?;
+    if path.is_empty() || range.is_empty() {
+        return Err(Error::fatal("argument not .start,end:file"));
+    }
+    let data = file_at_commit(repo, oid, path)?
+        .ok_or_else(|| Error::fatal(format!("There is no path {path} in the commit")))?;
+    let lines = split_file_lines(&data);
+    let (start, end) = if let Some(function) = range.strip_prefix(':') {
+        let start = find_range_line(&lines, function, 0)?;
+        let end = lines
+            .iter()
+            .enumerate()
+            .skip(start + 1)
+            .find_map(|(index, line)| {
+                let text = String::from_utf8_lossy(line);
+                (text.contains('(') && !text.trim_start().starts_with('#')).then_some(index)
+            })
+            .unwrap_or(lines.len());
+        (start, end.max(start + 1))
+    } else {
+        let (start_text, end_text) = range.split_once(',').unwrap_or((range, ""));
+        let start = if start_text.is_empty() {
+            0
+        } else if start_text.starts_with('/') || start_text.starts_with("^/") {
+            find_range_line(&lines, start_text, 0)?
+        } else {
+            let line = start_text
+                .parse::<usize>()
+                .map_err(|_| Error::fatal("argument not .start,end:file"))?;
+            if line == 0 || line > lines.len() {
+                return Err(Error::fatal(format!(
+                    "file {path} has only {} lines",
+                    lines.len()
+                )));
+            }
+            line - 1
+        };
+        let end = if end_text.is_empty() {
+            lines.len()
+        } else if end_text.starts_with('+') || end_text.starts_with('-') {
+            let offset = end_text
+                .parse::<isize>()
+                .map_err(|_| Error::fatal("argument not .start,end:file"))?;
+            (start as isize + offset + 1).clamp(0, lines.len() as isize) as usize
+        } else if end_text.starts_with('/') || end_text.starts_with("^/") {
+            find_range_line(&lines, end_text, start)?.saturating_add(1)
+        } else {
+            let line = end_text
+                .parse::<usize>()
+                .map_err(|_| Error::fatal("argument not .start,end:file"))?;
+            if line == 0 {
+                return Err(Error::fatal("argument not .start,end:file"));
+            }
+            line.min(lines.len())
+        };
+        (start, end.max(start + 1).min(lines.len().max(start + 1)))
+    };
+    Ok(LineTrack {
+        path: path.to_owned(),
+        start,
+        end,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct LineHunk {
+    old_start: usize,
+    old_end: usize,
+    new_start: usize,
+    new_end: usize,
+}
+
+fn line_diff_hunks(old: &[Vec<u8>], new: &[Vec<u8>]) -> Vec<LineHunk> {
+    let (n, m) = (old.len(), new.len());
+    if n.saturating_mul(m) > 25_000_000 {
+        let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let suffix = old[prefix..]
+            .iter()
+            .rev()
+            .zip(new[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        return (prefix != n || prefix != m)
+            .then_some(LineHunk {
+                old_start: prefix,
+                old_end: n - suffix,
+                new_start: prefix,
+                new_end: m - suffix,
+            })
+            .into_iter()
+            .collect();
+    }
+    let width = m + 1;
+    let mut lcs = vec![0u32; (n + 1) * width];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i * width + j] = if old[i] == new[j] {
+                1 + lcs[(i + 1) * width + j + 1]
+            } else {
+                lcs[(i + 1) * width + j].max(lcs[i * width + j + 1])
+            };
+        }
+    }
+    let mut matches = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if old[i] == new[j] {
+            matches.push((i, j));
+            i += 1;
+            j += 1;
+        } else if lcs[(i + 1) * width + j] >= lcs[i * width + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    matches.push((n, m));
+    let (mut old_start, mut new_start) = (0, 0);
+    let mut hunks = Vec::new();
+    for (old_match, new_match) in matches {
+        if old_start != old_match || new_start != new_match {
+            hunks.push(LineHunk {
+                old_start,
+                old_end: old_match,
+                new_start,
+                new_end: new_match,
+            });
+        }
+        old_start = old_match + 1;
+        new_start = new_match + 1;
+    }
+    hunks
+}
+
+fn map_line_position(position: usize, is_end: bool, hunks: &[LineHunk]) -> usize {
+    let mut shift = 0isize;
+    for hunk in hunks {
+        if position < hunk.new_start {
+            break;
+        }
+        if position == hunk.new_start {
+            return hunk.old_start;
+        }
+        if position < hunk.new_end {
+            return if is_end { hunk.old_end } else { hunk.old_start };
+        }
+        if position == hunk.new_end {
+            return hunk.old_end;
+        }
+        shift +=
+            (hunk.old_end - hunk.old_start) as isize - (hunk.new_end - hunk.new_start) as isize;
+    }
+    (position as isize + shift).max(0) as usize
+}
+
+type LineLogResult = (Vec<(ObjectId, Commit)>, BTreeMap<ObjectId, Vec<LineTrack>>);
+
+fn line_log_filter(
+    repo: &Repository,
+    values: Vec<(ObjectId, Commit)>,
+    specs: &[String],
+) -> Result<LineLogResult> {
+    if values.is_empty() {
+        return Ok((values, BTreeMap::new()));
+    }
+    let mut tracks = specs
+        .iter()
+        .map(|spec| initial_line_track(repo, values[0].0, spec))
+        .collect::<Result<Vec<_>>>()?;
+    let paths = tracks
+        .iter()
+        .map(|track| track.path.clone())
+        .collect::<BTreeSet<_>>();
+    let mut selected = BTreeSet::new();
+    let mut ranges_by_commit = BTreeMap::<ObjectId, Vec<LineTrack>>::new();
+    for (oid, commit) in &values {
+        let mut changes = BTreeMap::new();
+        for path in &paths {
+            let Some(new_data) = file_at_commit(repo, *oid, path)? else {
+                continue;
+            };
+            let old_data = if let Some(parent) = commit.parents.first() {
+                file_at_commit(repo, *parent, path)?.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let old_lines = split_file_lines(&old_data);
+            let new_lines = split_file_lines(&new_data);
+            changes.insert(path.clone(), line_diff_hunks(&old_lines, &new_lines));
+        }
+        for track in &mut tracks {
+            let Some(hunks) = changes.get(&track.path) else {
+                continue;
+            };
+            let touched = hunks.iter().any(|hunk| {
+                if hunk.new_start == hunk.new_end {
+                    track.start <= hunk.new_start && hunk.new_start <= track.end
+                } else {
+                    hunk.new_start < track.end && hunk.new_end > track.start
+                }
+            });
+            if touched {
+                selected.insert(*oid);
+                ranges_by_commit
+                    .entry(*oid)
+                    .or_default()
+                    .push(track.clone());
+            }
+            track.start = map_line_position(track.start, false, hunks);
+            track.end = map_line_position(track.end, true, hunks).max(track.start + 1);
+        }
+    }
+    Ok((
+        values
+            .into_iter()
+            .filter(|(oid, _)| selected.contains(oid))
+            .collect(),
+        ranges_by_commit,
+    ))
+}
+
+fn parse_hunk_header(line: &[u8]) -> Option<(usize, usize, usize, usize, &[u8])> {
+    let first = line.windows(2).position(|window| window == b"@@")?;
+    let second = line[first + 2..]
+        .windows(2)
+        .position(|window| window == b"@@")?
+        + first
+        + 2;
+    let fields = line[first + 2..second]
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty())
+        .collect::<Vec<_>>();
+    let parse = |field: &[u8]| {
+        let value = field.get(1..)?;
+        let (start, count) = value
+            .iter()
+            .position(|byte| *byte == b',')
+            .map_or((value, None), |comma| {
+                (&value[..comma], Some(&value[comma + 1..]))
+            });
+        Some((
+            std::str::from_utf8(start).ok()?.parse().ok()?,
+            count
+                .and_then(|count| std::str::from_utf8(count).ok()?.parse().ok())
+                .unwrap_or(1),
+        ))
+    };
+    let (old_start, old_count) = parse(fields.iter().find(|field| field.starts_with(b"-"))?)?;
+    let (new_start, new_count) = parse(fields.iter().find(|field| field.starts_with(b"+"))?)?;
+    Some((
+        old_start,
+        old_count,
+        new_start,
+        new_count,
+        &line[second + 2..],
+    ))
+}
+
+fn trim_line_log_hunk(hunk: &[Vec<u8>], path: &[u8], ranges: &[LineTrack]) -> Option<Vec<Vec<u8>>> {
+    let (old_start, _, new_start, _, _suffix) = parse_hunk_header(hunk.first()?)?;
+    let mut old_line = old_start;
+    let mut new_line = new_start;
+    let mut first_old = None;
+    let mut first_new = None;
+    let mut old_count = 0usize;
+    let mut new_count = 0usize;
+    let mut body = Vec::new();
+    let mut selected_previous = false;
+    for line in hunk.iter().skip(1) {
+        let marker = *line.first().unwrap_or(&0);
+        if marker == b'\\' {
+            if selected_previous {
+                body.push(line.clone());
+            }
+            continue;
+        }
+        let line_number = new_line.saturating_sub(1);
+        let selected = ranges.iter().any(|range| {
+            range.path.as_bytes() == path && range.start <= line_number && line_number < range.end
+        });
+        match marker {
+            b'+' => {
+                selected_previous = selected;
+                if selected {
+                    first_new.get_or_insert(new_line);
+                    new_count += 1;
+                    body.push(line.clone());
+                }
+                new_line += 1;
+            }
+            b'-' => {
+                selected_previous = selected;
+                if selected {
+                    first_old.get_or_insert(old_line);
+                    old_count += 1;
+                    body.push(line.clone());
+                }
+                old_line += 1;
+            }
+            b' ' => {
+                selected_previous = selected;
+                if selected {
+                    first_old.get_or_insert(old_line);
+                    first_new.get_or_insert(new_line);
+                    old_count += 1;
+                    new_count += 1;
+                    body.push(line.clone());
+                }
+                old_line += 1;
+                new_line += 1;
+            }
+            _ => {
+                selected_previous = false;
+            }
+        }
+    }
+    if body.is_empty() {
+        return None;
+    }
+    let old_header_start = if old_count == 0 {
+        old_start
+    } else {
+        first_old.unwrap_or(old_start)
+    };
+    let new_header_start = if new_count == 0 {
+        new_start
+    } else {
+        first_new.unwrap_or(new_start)
+    };
+    let mut result = vec![
+        format!("@@ -{old_header_start},{old_count} +{new_header_start},{new_count} @@\n")
+            .into_bytes(),
+    ];
+    result.extend(body);
+    Some(result)
+}
+
+fn append_selected_diff_file(
+    output: &mut Vec<u8>,
+    header: &[Vec<u8>],
+    hunks: &[Vec<Vec<u8>>],
+    path: &[u8],
+    ranges: &[LineTrack],
+) {
+    let selected = hunks
+        .iter()
+        .filter_map(|hunk| trim_line_log_hunk(hunk, path, ranges))
+        .collect::<Vec<_>>();
+    if selected.is_empty() {
+        return;
+    }
+    for line in header {
+        output.extend_from_slice(line);
+    }
+    for hunk in selected {
+        for line in hunk {
+            output.extend_from_slice(&line);
+        }
+    }
+}
+
+fn filter_line_log_patch(diff: &[u8], ranges: &[LineTrack]) -> Vec<u8> {
+    let mut output = Vec::new();
+    let mut header = Vec::<Vec<u8>>::new();
+    let mut hunks = Vec::<Vec<Vec<u8>>>::new();
+    let mut current_hunk = None::<Vec<Vec<u8>>>;
+    let mut path = Vec::<u8>::new();
+    for line in diff.split_inclusive(|byte| *byte == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            if !header.is_empty() {
+                if let Some(hunk) = current_hunk.take() {
+                    hunks.push(hunk);
+                }
+                append_selected_diff_file(&mut output, &header, &hunks, &path, ranges);
+            }
+            header.clear();
+            hunks.clear();
+            current_hunk = None;
+            path.clear();
+            header.push(line.to_vec());
+        } else if line.starts_with(b"+++ b/") || path.is_empty() && line.starts_with(b"--- a/") {
+            path = line[6..].strip_suffix(b"\n").unwrap_or(&line[6..]).to_vec();
+            header.push(line.to_vec());
+        } else if line.starts_with(b"@@ ") {
+            if let Some(hunk) = current_hunk.take() {
+                hunks.push(hunk);
+            }
+            current_hunk = Some(vec![line.to_vec()]);
+        } else if let Some(hunk) = current_hunk.as_mut() {
+            hunk.push(line.to_vec());
+        } else {
+            header.push(line.to_vec());
+        }
+    }
+    if !header.is_empty() {
+        if let Some(hunk) = current_hunk {
+            hunks.push(hunk);
+        }
+        append_selected_diff_file(&mut output, &header, &hunks, &path, ranges);
+    }
+    output
+}
+
+fn show_tag_header(repo: &Repository, parsed: &ParsedArgs) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let now = now_timestamp();
+    let timezone = std::env::var("TZ").unwrap_or_else(|_| "UTC".into());
+    for operand in parsed
+        .arguments
+        .iter()
+        .filter(|arg| arg.as_os_str() != "--")
+    {
+        let Ok(oid) = ori_core::revision::resolve(repo, &operand.to_string_lossy()) else {
+            continue;
+        };
+        let object = repo.read_object(&oid)?;
+        if object.kind != ori_core::object::ObjectKind::Tag {
+            continue;
+        }
+        let tag = ori_core::object::typed::Tag::parse(&object.data, repo.hash)?;
+        output
+            .extend_from_slice(format!("tag {}\n", String::from_utf8_lossy(&tag.name)).as_bytes());
+        if let Some(tagger) = tag.tagger {
+            output.extend_from_slice(
+                format!(
+                    "Tagger: {} <{}>\nDate:   {}\n",
+                    String::from_utf8_lossy(&tagger.name),
+                    String::from_utf8_lossy(&tagger.email),
+                    format_date_with_tz(tagger.date, "default", now, &timezone)?
+                )
+                .as_bytes(),
+            );
+        }
+        output.push(b'\n');
+        output.extend_from_slice(&tag.message);
+        if !output.ends_with(b"\n") {
+            output.push(b'\n');
+        }
+        output.push(b'\n');
+    }
+    Ok(output)
+}
+
+fn show_non_commit_objects(repo: &Repository, parsed: &ParsedArgs) -> Result<Option<Vec<u8>>> {
+    let operands = parsed
+        .arguments
+        .iter()
+        .filter(|arg| arg.as_os_str() != "--")
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    if operands.is_empty() {
+        return Ok(None);
+    }
+    let mut resolved = Vec::new();
+    let mut has_non_commit = false;
+    for operand in &operands {
+        let oid = match ori_core::revision::resolve(repo, operand) {
+            Ok(oid) => oid,
+            Err(error) if operand.starts_with(':') => return Err(error),
+            Err(_) => return Ok(None),
+        };
+        let object = repo.read_object(&oid)?;
+        if object.kind != ori_core::object::ObjectKind::Commit {
+            has_non_commit = true;
+        }
+        resolved.push((operand.clone(), oid, object));
+    }
+    if !has_non_commit
+        || resolved
+            .iter()
+            .any(|(_, _, object)| object.kind == ori_core::object::ObjectKind::Tag)
+    {
+        return Ok(None);
+    }
+    if resolved
+        .iter()
+        .any(|(_, _, object)| object.kind == ori_core::object::ObjectKind::Commit)
+    {
+        return Err(Error::fatal(
+            "cannot mix commit and non-commit objects in this show invocation",
+        ));
+    }
+    let mut output = Vec::new();
+    for (operand, _oid, object) in resolved {
+        match object.kind {
+            ori_core::object::ObjectKind::Blob => output.extend_from_slice(&object.data),
+            ori_core::object::ObjectKind::Tree => {
+                let tree = ori_core::object::typed::Tree::parse(&object.data, repo.hash)?;
+                output.extend_from_slice(format!("tree {operand}\n\n").as_bytes());
+                for entry in tree.entries {
+                    output.extend_from_slice(&entry.name);
+                    if entry.mode & 0o170000 == 0o040000 {
+                        output.push(b'/');
+                    }
+                    output.push(b'\n');
+                }
+            }
+            ori_core::object::ObjectKind::Tag => {
+                output.extend_from_slice(&object.data);
+                if !output.ends_with(b"\n") {
+                    output.push(b'\n');
+                }
+            }
+            ori_core::object::ObjectKind::Commit => unreachable!(),
+        }
+    }
+    Ok(Some(output))
+}
+
+fn log_color_enabled(parsed: &ParsedArgs, repo: &Repository) -> Result<bool> {
+    let config = Config::read_all(Some(repo))?;
+    let mut choice = None;
+    for option in &parsed.options {
+        match option.name.as_str() {
+            "color" => {
+                let value = option
+                    .value
+                    .as_deref()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("always");
+                choice = Some(match value.to_ascii_lowercase().as_str() {
+                    "always" | "true" | "yes" | "on" => true,
+                    "auto" => {
+                        io::stdout().is_terminal() || std::env::var_os("GIT_PAGER_IN_USE").is_some()
+                    }
+                    "never" | "false" | "no" | "off" => false,
+                    _ => return Err(Error::fatal(format!("invalid color value: {value}"))),
+                });
+            }
+            "no-color" => choice = Some(false),
+            _ => (),
+        }
+    }
+    let enabled = choice.unwrap_or_else(|| match config.value("color.ui").unwrap_or("auto") {
+        "always" => true,
+        "never" | "false" => false,
+        "auto" => io::stdout().is_terminal() || std::env::var_os("GIT_PAGER_IN_USE").is_some(),
+        value => is_true(value),
+    });
+    if std::env::var_os("GIT_PAGER_IN_USE").is_some()
+        && config
+            .value("color.pager")
+            .is_some_and(|value| !is_true(value))
+    {
+        return Ok(false);
+    }
+    Ok(enabled)
+}
+
+fn colorize_log_headers(output: Vec<u8>) -> Vec<u8> {
+    let mut colored = Vec::with_capacity(output.len() + 16);
+    let mut at = 0;
+    while at < output.len() {
+        let end = output[at..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(output.len(), |offset| at + offset + 1);
+        let line = &output[at..end];
+        if line.starts_with(b"commit ") {
+            colored.extend_from_slice(b"\x1b[33m");
+            colored.extend_from_slice(line);
+            if line.ends_with(b"\n") {
+                colored.splice(
+                    colored.len() - 1..colored.len() - 1,
+                    b"\x1b[m".iter().copied(),
+                );
+            } else {
+                colored.extend_from_slice(b"\x1b[m");
+            }
+        } else {
+            colored.extend_from_slice(line);
+        }
+        at = end;
+    }
+    colored
 }
 
 fn default_abbreviation_length(repo: &Repository) -> Result<usize> {
@@ -1581,14 +3412,19 @@ fn render_commit(
     commit: &Commit,
     pretty: &str,
     abbreviation: Option<usize>,
-    decorations: Vec<&str>,
+    decorations: Vec<String>,
     now: i64,
+    options: &WalkOptions,
+    mailmap: &[MailmapRule],
+    source: &str,
+    children_by_parent: &BTreeMap<ObjectId, Vec<ObjectId>>,
 ) -> Result<()> {
     let full = oid.to_hex();
     let short = abbreviation.map_or_else(
         || full.clone(),
         |length| full[..length.min(full.len())].to_owned(),
     );
+    let short_hash = full[..7.min(full.len())].to_owned();
     let subject = String::from_utf8_lossy(
         commit
             .message
@@ -1602,7 +3438,36 @@ fn render_commit(
     let author_email = String::from_utf8_lossy(&commit.author.email).into_owned();
     let committer_name = String::from_utf8_lossy(&commit.committer.name).into_owned();
     let committer_email = String::from_utf8_lossy(&commit.committer.email).into_owned();
+    let (mapped_author_name, mapped_author_email) =
+        map_mailmap(mailmap, &author_name, &author_email);
+    let (mapped_committer_name, mapped_committer_email) =
+        map_mailmap(mailmap, &committer_name, &committer_email);
+    let author_name = if options.use_mailmap == Some(true) {
+        &mapped_author_name
+    } else {
+        &author_name
+    };
+    let author_email = if options.use_mailmap == Some(true) {
+        &mapped_author_email
+    } else {
+        &author_email
+    };
+    let committer_name = if options.use_mailmap == Some(true) {
+        &mapped_committer_name
+    } else {
+        &committer_name
+    };
+    let committer_email = if options.use_mailmap == Some(true) {
+        &mapped_committer_email
+    } else {
+        &committer_email
+    };
     let date = |date: Date, mode: &str| {
+        let mode = if mode == "default" {
+            options.date_format.as_deref().unwrap_or("default")
+        } else {
+            mode
+        };
         format_date_with_tz(
             date,
             mode,
@@ -1620,14 +3485,22 @@ fn render_commit(
                 oid,
                 format,
                 &full,
-                &short,
+                &short_hash,
                 commit,
                 &subject,
                 &body,
-                &author_name,
-                &author_email,
-                &committer_name,
-                &committer_email,
+                author_name,
+                author_email,
+                committer_name,
+                committer_email,
+                &mapped_author_name,
+                &mapped_author_email,
+                &mapped_committer_name,
+                &mapped_committer_email,
+                &decorations,
+                source,
+                options.date_format.as_deref().unwrap_or("default"),
+                options.color.as_deref() == Some("always"),
                 &date,
             )?;
             output.extend_from_slice(text.as_bytes());
@@ -1665,9 +3538,33 @@ fn render_commit(
                 }
                 _ => {
                     output.extend_from_slice(format!("commit {full}").as_bytes());
+                    if options.parents {
+                        for parent in &commit.parents {
+                            output.extend_from_slice(format!(" {}", parent.to_hex()).as_bytes());
+                        }
+                    }
+                    if options.children
+                        && let Some(children) = children_by_parent.get(&oid)
+                    {
+                        for child in children {
+                            output.extend_from_slice(format!(" {}", child.to_hex()).as_bytes());
+                        }
+                    }
                     if !decorations.is_empty() {
                         output
                             .extend_from_slice(format!(" ({})", decorations.join(", ")).as_bytes());
+                    }
+                    if commit.parents.len() > 1 {
+                        let parents = commit
+                            .parents
+                            .iter()
+                            .map(|parent| {
+                                let value = parent.to_hex();
+                                value[..7.min(value.len())].to_owned()
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        output.extend_from_slice(format!("\nMerge: {parents}").as_bytes());
                     }
                     output.extend_from_slice(
                         format!(
@@ -1690,13 +3587,26 @@ fn render_commit(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct PendingPadding {
+    width: usize,
+    mode: Option<PadMode>,
+}
+
+#[derive(Clone, Copy)]
+enum PadMode {
+    Truncate,
+    LeftTruncate,
+    MiddleTruncate,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_commit(
     repo: &Repository,
     object_id: ObjectId,
     format: &str,
     oid: &str,
-    short: &str,
+    _short: &str,
     commit: &Commit,
     subject: &str,
     body: &str,
@@ -1704,11 +3614,23 @@ fn format_commit(
     author_email: &str,
     committer_name: &str,
     committer_email: &str,
+    mapped_author_name: &str,
+    mapped_author_email: &str,
+    mapped_committer_name: &str,
+    mapped_committer_email: &str,
+    decorations: &[String],
+    source: &str,
+    date_mode: &str,
+    color_enabled: bool,
     date: &impl Fn(Date, &str) -> Result<String>,
 ) -> Result<String> {
     let mut output = String::new();
     let chars: Vec<char> = format.chars().collect();
     let mut index = 0;
+    let mut padding = None;
+    let mut wrapping: Option<(usize, usize, usize)> = None;
+    let mut color = color_enabled;
+    let mut active_color: Option<&'static str> = None;
     while index < chars.len() {
         if chars[index] != '%' {
             output.push(chars[index]);
@@ -1725,6 +3647,84 @@ fn format_commit(
             output.push('%');
             continue;
         }
+        if code == '<' && chars.get(index) == Some(&'(') {
+            index += 1;
+            let start = index;
+            while index < chars.len() && chars[index] != ')' {
+                index += 1;
+            }
+            let spec = chars[start..index.min(chars.len())]
+                .iter()
+                .collect::<String>();
+            index = (index + 1).min(chars.len());
+            let mut parts = spec.split(',');
+            let width = parts.next().unwrap_or_default().trim().parse().unwrap_or(0);
+            let mode = match parts.next().unwrap_or_default().trim() {
+                "trunc" => Some(PadMode::Truncate),
+                "ltrunc" => Some(PadMode::LeftTruncate),
+                "mtrunc" => Some(PadMode::MiddleTruncate),
+                _ => None,
+            };
+            padding = Some(PendingPadding { width, mode });
+            continue;
+        }
+        if code == 'w' && chars.get(index) == Some(&'(') {
+            index += 1;
+            let start = index;
+            while index < chars.len() && chars[index] != ')' {
+                index += 1;
+            }
+            let spec = chars[start..index.min(chars.len())]
+                .iter()
+                .collect::<String>();
+            index = (index + 1).min(chars.len());
+            let mut fields = spec.split(',');
+            let width = fields.next().unwrap_or_default().parse().unwrap_or(0);
+            let indent1 = fields.next().unwrap_or("0").parse().unwrap_or(0);
+            let indent2 = fields.next().unwrap_or("0").parse().unwrap_or(0);
+            wrapping = (width > 0).then_some((width, indent1, indent2));
+            continue;
+        }
+        if code == 'C' {
+            let spec = if chars.get(index) == Some(&'(') {
+                index += 1;
+                let start = index;
+                while index < chars.len() && chars[index] != ')' {
+                    index += 1;
+                }
+                let value = chars[start..index.min(chars.len())]
+                    .iter()
+                    .collect::<String>();
+                index = (index + 1).min(chars.len());
+                value
+            } else {
+                let start = index;
+                while index < chars.len() && chars[index].is_ascii_alphabetic() {
+                    index += 1;
+                }
+                chars[start..index].iter().collect::<String>()
+            };
+            let (force, name) = spec
+                .strip_prefix("always,")
+                .map_or((false, spec.as_str()), |name| (true, name));
+            if name == "auto" {
+                color = true;
+                continue;
+            }
+            let sequence = color_sequence(name);
+            if name == "reset" {
+                active_color = None;
+                if color || force {
+                    output.push_str("\x1b[m");
+                }
+            } else if let Some(sequence) = sequence {
+                active_color = Some(sequence);
+                if color || force {
+                    output.push_str(sequence);
+                }
+            }
+            continue;
+        }
         if code == 'n' {
             output.push('\n');
             continue;
@@ -1737,34 +3737,94 @@ fn format_commit(
                 continue;
             }
         }
-        if matches!(code, 'a' | 'c')
-            && chars
-                .get(index)
-                .is_some_and(|next| matches!(next, 'n' | 'e' | 'd' | 'D' | 'I' | 'r'))
-        {
-            let field = chars[index];
-            index += 1;
-            let value = match (code, field) {
-                ('a', 'n') => author_name.to_owned(),
-                ('a', 'e') => author_email.to_owned(),
-                ('c', 'n') => committer_name.to_owned(),
-                ('c', 'e') => committer_email.to_owned(),
-                ('a', 'd') => date(commit.author.date, "default")?,
-                ('a', 'D') => date(commit.author.date, "rfc")?,
-                ('a', 'I') => date(commit.author.date, "iso-strict")?,
-                ('a', 'r') => date(commit.author.date, "relative")?,
-                ('c', 'd') => date(commit.committer.date, "default")?,
-                ('c', 'D') => date(commit.committer.date, "rfc")?,
-                ('c', 'I') => date(commit.committer.date, "iso-strict")?,
-                ('c', 'r') => date(commit.committer.date, "relative")?,
-                _ => unreachable!(),
+        if code == '(' {
+            let start = index - 1;
+            let mut depth = 1usize;
+            while index < chars.len() && depth > 0 {
+                if chars[index] == '(' {
+                    depth += 1;
+                }
+                if chars[index] == ')' {
+                    depth -= 1;
+                }
+                index += 1;
+            }
+            let token = chars[start + 1..index.saturating_sub(1)]
+                .iter()
+                .collect::<String>();
+            let value = if let Some(options) = token.strip_prefix("trailers:") {
+                format_trailers(body, options)
+            } else if token == "trailers" {
+                format_trailers(body, "")
+            } else if token.starts_with("describe") {
+                describe_commit(
+                    repo,
+                    object_id,
+                    token.strip_prefix("describe").unwrap_or(""),
+                )?
+            } else {
+                format!("%({token})")
             };
             output.push_str(&value);
             continue;
         }
+        if matches!(code, 'a' | 'c')
+            && chars
+                .get(index)
+                .is_some_and(|next| "nNeElLdDriItIsah".contains(*next))
+        {
+            let field = chars[index];
+            index += 1;
+            let (raw_name, raw_email, map_name, map_email, stamp) = if code == 'a' {
+                (
+                    author_name,
+                    author_email,
+                    mapped_author_name,
+                    mapped_author_email,
+                    commit.author.date,
+                )
+            } else {
+                (
+                    committer_name,
+                    committer_email,
+                    mapped_committer_name,
+                    mapped_committer_email,
+                    commit.committer.date,
+                )
+            };
+            let value = match field {
+                'n' => raw_name.to_owned(),
+                'N' => map_name.to_owned(),
+                'e' => raw_email.to_owned(),
+                'E' => map_email.to_owned(),
+                'l' => raw_email.split('@').next().unwrap_or(raw_email).to_owned(),
+                'L' => map_email.split('@').next().unwrap_or(map_email).to_owned(),
+                'd' => date(stamp, date_mode)?,
+                'D' => date(stamp, "rfc")?,
+                'r' => date(stamp, "relative")?,
+                'I' => date(stamp, "iso-strict")?,
+                'i' => date(stamp, "iso")?,
+                's' => date(stamp, "short")?,
+                'a' => date(stamp, "human")?,
+                't' => stamp.timestamp.to_string(),
+                'h' => date(stamp, "human")?,
+                _ => String::new(),
+            };
+            append_formatted(&mut output, &value, &mut padding, active_color, color);
+            continue;
+        }
+        if code == 'G'
+            && chars
+                .get(index)
+                .is_some_and(|field| matches!(field, '?' | 'G' | 'S' | 'K' | 'F' | 'P' | 'T'))
+        {
+            return Err(Error::fatal(
+                "GPG signature placeholders are unavailable because signature verification is not implemented",
+            ));
+        }
         let value = match code {
             'H' => oid.to_owned(),
-            'h' => short.to_owned(),
+            'h' => oid[..7.min(oid.len())].to_owned(),
             'T' => commit.tree.to_hex(),
             't' => {
                 let tree = commit.tree.to_hex();
@@ -1809,16 +3869,303 @@ fn format_commit(
                     String::new()
                 } else {
                     format!(
-                        "{}\n\n",
+                        "{}\n",
                         String::from_utf8_lossy(&note).trim_end_matches('\n')
                     )
                 }
             }
+            'd' => {
+                if decorations.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", decorations.join(", "))
+                }
+            }
+            'D' => decorations
+                .iter()
+                .map(|item| item.strip_prefix("HEAD -> ").unwrap_or(item))
+                .collect::<Vec<_>>()
+                .join(", "),
+            'S' => source.to_owned(),
+            'm' => String::new(),
+            'e' => String::new(),
             other => format!("%{other}"),
         };
-        output.push_str(&value);
+        append_formatted(&mut output, &value, &mut padding, active_color, color);
+    }
+    if let Some((width, first, continuation)) = wrapping {
+        output = wrap_text(&output, width, first, continuation);
+    }
+    if color && active_color.is_some() {
+        output.push_str("\x1b[m");
     }
     Ok(output)
+}
+
+fn color_sequence(name: &str) -> Option<&'static str> {
+    match name {
+        "red" => Some("\x1b[31m"),
+        "green" => Some("\x1b[32m"),
+        "yellow" => Some("\x1b[33m"),
+        "blue" => Some("\x1b[34m"),
+        "magenta" => Some("\x1b[35m"),
+        "cyan" => Some("\x1b[36m"),
+        "bold" => Some("\x1b[1m"),
+        "dim" => Some("\x1b[2m"),
+        _ => None,
+    }
+}
+
+fn append_formatted(
+    output: &mut String,
+    value: &str,
+    padding: &mut Option<PendingPadding>,
+    color: Option<&str>,
+    enabled: bool,
+) {
+    let mut value = value.to_owned();
+    if let Some(spec) = padding.take() {
+        value = pad_value(&value, spec);
+    }
+    if enabled && let Some(color) = color {
+        output.push_str(color);
+    }
+    output.push_str(&value);
+    if enabled && color.is_some() {
+        output.push_str("\x1b[m");
+    }
+}
+
+fn pad_value(value: &str, spec: PendingPadding) -> String {
+    let width = value.chars().count();
+    if width > spec.width {
+        let Some(mode) = spec.mode else {
+            return value.to_owned();
+        };
+        if spec.width < 2 {
+            return value.chars().take(spec.width).collect();
+        }
+        let keep = spec.width - 2;
+        return match mode {
+            PadMode::Truncate => format!("{}..", value.chars().take(keep).collect::<String>()),
+            PadMode::LeftTruncate => {
+                format!("..{}", value.chars().skip(width - keep).collect::<String>())
+            }
+            PadMode::MiddleTruncate => {
+                let left = keep / 2;
+                let right = keep - left;
+                format!(
+                    "{}..{}",
+                    value.chars().take(left).collect::<String>(),
+                    value.chars().skip(width - right).collect::<String>()
+                )
+            }
+        };
+    }
+    format!("{value}{}", " ".repeat(spec.width - width))
+}
+
+fn wrap_text(text: &str, width: usize, first_indent: usize, continuation_indent: usize) -> String {
+    let mut out = String::new();
+    let mut line = String::new();
+    let mut indent = first_indent;
+    let mut column = indent;
+    line.push_str(&" ".repeat(indent));
+    for word in text.split_inclusive(char::is_whitespace) {
+        if word == "\n" || word.ends_with('\n') {
+            let piece = word.trim_end_matches('\n');
+            if !piece.is_empty() {
+                line.push_str(piece);
+            }
+            out.push_str(&line);
+            out.push('\n');
+            line.clear();
+            indent = continuation_indent;
+            column = indent;
+            line.push_str(&" ".repeat(indent));
+            continue;
+        }
+        let word_width = word.chars().count();
+        if column > indent && column + word_width > width {
+            out.push_str(line.trim_end());
+            out.push('\n');
+            line.clear();
+            indent = continuation_indent;
+            column = indent;
+            line.push_str(&" ".repeat(indent));
+        }
+        line.push_str(word);
+        column += word_width;
+    }
+    out.push_str(line.trim_end());
+    out
+}
+
+fn format_trailers(message: &str, spec: &str) -> String {
+    let mut options = BTreeMap::<String, String>::new();
+    for item in spec.replace("%x2C", ",").replace("%x20", " ").split(',') {
+        if item.is_empty() {
+            continue;
+        }
+        let (key, value) = item.split_once('=').unwrap_or((item, "true"));
+        options.insert(key.trim().to_ascii_lowercase(), value.trim().to_owned());
+    }
+    let mut lines = message.trim_end_matches('\n').lines().collect::<Vec<_>>();
+    let mut start = lines.len();
+    while start > 0
+        && (lines[start - 1].starts_with(' ')
+            || lines[start - 1].starts_with('\t')
+            || lines[start - 1].contains(':'))
+    {
+        start -= 1;
+    }
+    if start == lines.len() {
+        return String::new();
+    }
+    while start > 0 && lines[start - 1].trim().is_empty() {
+        start -= 1;
+    }
+    lines = lines[start..].to_vec();
+    let keys = options
+        .iter()
+        .filter(|(key, _)| key.as_str() == "key")
+        .map(|(_, value)| value.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    let only = options
+        .get("only")
+        .is_none_or(|value| !matches!(value.as_str(), "false" | "no" | "off" | "0"));
+    let unfold = options
+        .get("unfold")
+        .is_some_and(|value| matches!(value.as_str(), "true" | "yes" | "on" | "1"));
+    let key_only = options.contains_key("keyonly");
+    let value_only = options.contains_key("valueonly");
+    let kv_separator = options
+        .get("key_value_separator")
+        .map(String::as_str)
+        .unwrap_or(": ");
+    let mut trailers: Vec<String> = Vec::new();
+    for line in lines {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if unfold && let Some(last) = trailers.last_mut() {
+                last.push(' ');
+                last.push_str(line.trim());
+            } else if !only {
+                trailers.push(line.to_owned());
+            }
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            if !only {
+                trailers.push(line.to_owned());
+            }
+            continue;
+        };
+        if !keys.is_empty()
+            && !keys.iter().any(|wanted| {
+                wanted
+                    .trim_end_matches(':')
+                    .eq_ignore_ascii_case(key.trim())
+            })
+        {
+            continue;
+        }
+        let rendered = if key_only {
+            key.to_owned()
+        } else if value_only {
+            value.trim_start().to_owned()
+        } else {
+            format!("{key}{kv_separator}{}", value.trim_start())
+        };
+        trailers.push(rendered);
+    }
+    trailers.join(options.get("separator").map(String::as_str).unwrap_or("\n"))
+}
+
+fn describe_commit(repo: &Repository, oid: ObjectId, spec: &str) -> Result<String> {
+    let mut tags = false;
+    let mut abbrev = 7usize;
+    let mut patterns = Vec::new();
+    let mut excludes = Vec::new();
+    let options = spec
+        .strip_prefix(':')
+        .unwrap_or("")
+        .split(',')
+        .filter(|s| !s.is_empty());
+    for option in options {
+        if option == "tags" || option == "tags=true" {
+            tags = true;
+        } else if option == "tags=false" {
+            tags = false;
+        } else if let Some(value) = option.strip_prefix("abbrev=") {
+            abbrev = value.parse().unwrap_or(7);
+        } else if let Some(value) = option.strip_prefix("match=") {
+            patterns.push(value);
+        } else if let Some(value) = option.strip_prefix("exclude=") {
+            excludes.push(value);
+        }
+    }
+    let mut distances = BTreeMap::new();
+    let mut queue = std::collections::VecDeque::from([(oid, 0usize)]);
+    while let Some((current, distance)) = queue.pop_front() {
+        if distances.contains_key(&current) {
+            continue;
+        }
+        distances.insert(current, distance);
+        for parent in ori_core::revision::read_commit(repo, current)?.parents {
+            queue.push_back((parent, distance + 1));
+        }
+    }
+    let mut candidates = Vec::new();
+    for (name, target) in repo.enumerate_refs()? {
+        let Some(tag) = name.strip_prefix("refs/tags/") else {
+            continue;
+        };
+        if !patterns.is_empty()
+            && !patterns
+                .iter()
+                .any(|pattern| ori_core::wildmatch::wildmatch_str(pattern, tag, 0))
+        {
+            continue;
+        }
+        if excludes
+            .iter()
+            .any(|pattern| ori_core::wildmatch::wildmatch_str(pattern, tag, 0))
+        {
+            continue;
+        }
+        if !tags && repo.read_object(&target)?.kind != ori_core::object::ObjectKind::Tag {
+            continue;
+        }
+        let Ok(commit) = ori_core::revision::resolve_commit(repo, &name) else {
+            continue;
+        };
+        if let Some(distance) = distances.get(&commit) {
+            candidates.push((*distance, tag.to_owned(), commit));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let Some((distance, tag, _)) = candidates.first() else {
+        return Ok(String::new());
+    };
+    if *distance == 0 {
+        return Ok(tag.clone());
+    }
+    let full = oid.to_hex();
+    let unique = repo
+        .all_object_ids()?
+        .into_iter()
+        .filter(|candidate| {
+            candidate
+                .to_hex()
+                .starts_with(&full[..abbrev.min(full.len())])
+        })
+        .count();
+    let prefix_len = if unique == 1 {
+        abbrev.min(full.len())
+    } else {
+        7.min(full.len())
+    };
+    Ok(format!("{tag}-{distance}-g{}", &full[..prefix_len]))
 }
 
 pub(super) fn resolve_pretty_format(repo: &Repository, requested: &str) -> Result<String> {
@@ -1842,6 +4189,9 @@ pub(super) fn resolve_pretty_format(repo: &Repository, requested: &str) -> Resul
             || current.starts_with("tformat:")
         {
             return Ok(current);
+        }
+        if current.contains('%') {
+            return Ok(format!("tformat:{current}"));
         }
         return Err(Error::fatal(format!(
             "invalid --pretty format: {requested}"

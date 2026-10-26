@@ -730,6 +730,7 @@ fn run_todo(repo: &Repository, mut state: SequencerState) -> Result<()> {
 
 fn continue_rebase(repo: &Repository) -> Result<()> {
     let mut state = SequencerState::read_rebase_merge(repo)?;
+    state.todo.resolve_commits(repo)?;
     if let Some(current) = state.current {
         let index = repo.read_index()?;
         if index.entries.iter().any(|entry| entry.stage() != 0) {
@@ -763,6 +764,7 @@ fn continue_rebase(repo: &Repository) -> Result<()> {
 
 fn skip_rebase(repo: &Repository) -> Result<()> {
     let mut state = SequencerState::read_rebase_merge(repo)?;
+    state.todo.resolve_commits(repo)?;
     reset_to(repo, repo.resolve_ref("HEAD")?)?;
     state.current = None;
     if !state.todo.items.is_empty() {

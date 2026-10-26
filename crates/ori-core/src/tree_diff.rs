@@ -10,6 +10,9 @@ use crate::repo::Repository;
 use crate::worktree::{read_worktree_file, worktree_path};
 use crate::{Error, ObjectId, Result};
 
+type TreeSnapshot = BTreeMap<Vec<u8>, DiffEntry>;
+type TreeSnapshotPair = (TreeSnapshot, TreeSnapshot);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffEntry {
     pub path: Vec<u8>,
@@ -139,6 +142,168 @@ pub fn tree_snapshot(repo: &Repository, treeish: &str) -> Result<BTreeMap<Vec<u8
     let mut out = BTreeMap::new();
     flatten(repo, oid, &mut Vec::new(), &mut out)?;
     Ok(out)
+}
+
+/// Flatten only paths below changed subtrees when comparing two trees.
+pub fn tree_snapshot_to_worktree(repo: &Repository, before: &str) -> Result<TreeSnapshotPair> {
+    let (mut old, head) = tree_snapshot_pair(repo, before, "HEAD")?;
+    let status = repo.status_snapshot("no", false)?;
+    let mut paths = old
+        .keys()
+        .chain(head.keys())
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    paths.extend(
+        status
+            .items
+            .iter()
+            .filter(|item| !item.untracked)
+            .map(|item| item.path.clone()),
+    );
+    for path in &paths {
+        if !old.contains_key(path)
+            && !head.contains_key(path)
+            && let Some(entry) = tree_entry(repo, before, path)?
+        {
+            old.insert(path.clone(), entry);
+        }
+    }
+    let worktree = worktree_snapshot(repo, paths.into_iter().collect::<Vec<_>>())?;
+    Ok((old, worktree))
+}
+
+pub fn tree_snapshot_pair(repo: &Repository, left: &str, right: &str) -> Result<TreeSnapshotPair> {
+    let left = peel_tree(repo, crate::revision::resolve(repo, left)?)?;
+    let right = peel_tree(repo, crate::revision::resolve(repo, right)?)?;
+    let mut old = BTreeMap::new();
+    let mut new = BTreeMap::new();
+    compare_tree_nodes(
+        repo,
+        TreeNode::Tree(left),
+        TreeNode::Tree(right),
+        &mut Vec::new(),
+        &mut old,
+        &mut new,
+    )?;
+    Ok((old, new))
+}
+
+#[derive(Clone)]
+enum TreeNode {
+    Tree(ObjectId),
+    Entry(crate::object::typed::TreeEntry),
+}
+
+fn compare_tree_nodes(
+    repo: &Repository,
+    left: TreeNode,
+    right: TreeNode,
+    prefix: &mut Vec<u8>,
+    old: &mut BTreeMap<Vec<u8>, DiffEntry>,
+    new: &mut BTreeMap<Vec<u8>, DiffEntry>,
+) -> Result<()> {
+    match (&left, &right) {
+        (TreeNode::Tree(left), TreeNode::Tree(right)) if left == right => Ok(()),
+        (TreeNode::Tree(left), TreeNode::Tree(right)) => {
+            let left_entries = tree_entries(repo, *left)?;
+            let right_entries = tree_entries(repo, *right)?;
+            let mut names = left_entries
+                .keys()
+                .chain(right_entries.keys())
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>();
+            while let Some(name) = names.pop_first() {
+                let left = left_entries.get(&name).cloned().map(tree_node);
+                let right = right_entries.get(&name).cloned().map(tree_node);
+                let length = prefix.len();
+                if length > 0 {
+                    prefix.push(b'/');
+                }
+                prefix.extend_from_slice(&name);
+                match (left, right) {
+                    (Some(left), Some(right)) => {
+                        compare_tree_nodes(repo, left, right, prefix, old, new)?;
+                    }
+                    (Some(node), None) => collect_tree_node(repo, node, prefix, old)?,
+                    (None, Some(node)) => collect_tree_node(repo, node, prefix, new)?,
+                    (None, None) => unreachable!(),
+                }
+                prefix.truncate(length);
+            }
+            Ok(())
+        }
+        (TreeNode::Entry(left), TreeNode::Entry(right))
+            if left.mode == right.mode && left.oid == right.oid =>
+        {
+            Ok(())
+        }
+        _ => {
+            collect_tree_node(repo, left, prefix, old)?;
+            collect_tree_node(repo, right, prefix, new)
+        }
+    }
+}
+
+fn tree_node(entry: crate::object::typed::TreeEntry) -> TreeNode {
+    if entry.mode & 0o170000 == 0o040000 {
+        TreeNode::Tree(entry.oid)
+    } else {
+        TreeNode::Entry(entry)
+    }
+}
+
+fn tree_entries(
+    repo: &Repository,
+    oid: ObjectId,
+) -> Result<BTreeMap<Vec<u8>, crate::object::typed::TreeEntry>> {
+    let object = repo.read_object(&oid)?;
+    if object.kind != ObjectKind::Tree {
+        return Err(Error::fatal("object is not a tree"));
+    }
+    Ok(Tree::parse(&object.data, repo.hash)?
+        .entries
+        .into_iter()
+        .map(|entry| (entry.name.clone(), entry))
+        .collect())
+}
+
+fn collect_tree_node(
+    repo: &Repository,
+    node: TreeNode,
+    prefix: &mut Vec<u8>,
+    output: &mut BTreeMap<Vec<u8>, DiffEntry>,
+) -> Result<()> {
+    match node {
+        TreeNode::Tree(oid) => {
+            for entry in tree_entries(repo, oid)?.into_values() {
+                let length = prefix.len();
+                if length > 0 {
+                    prefix.push(b'/');
+                }
+                prefix.extend_from_slice(&entry.name);
+                collect_tree_node(repo, tree_node(entry), prefix, output)?;
+                prefix.truncate(length);
+            }
+            Ok(())
+        }
+        TreeNode::Entry(entry) => {
+            let data = if entry.mode & 0o170000 == 0o160000 {
+                format!("Subproject commit {}\n", entry.oid).into_bytes()
+            } else {
+                read_blob(repo, entry.oid)?
+            };
+            output.insert(
+                prefix.clone(),
+                DiffEntry {
+                    path: prefix.clone(),
+                    mode: entry.mode,
+                    oid: entry.oid,
+                    data,
+                },
+            );
+            Ok(())
+        }
+    }
 }
 
 /// Read one entry from a tree without expanding unrelated subtrees or blobs.
@@ -521,6 +686,9 @@ fn read_blob(repo: &Repository, oid: ObjectId) -> Result<Vec<u8>> {
 }
 fn peel_tree(repo: &Repository, mut oid: ObjectId) -> Result<ObjectId> {
     for _ in 0..64 {
+        if let Some(commit) = repo.commit_graph_entry(&oid) {
+            return Ok(commit.tree);
+        }
         let o = repo.read_object(&oid)?;
         match o.kind {
             ObjectKind::Tree => return Ok(oid),

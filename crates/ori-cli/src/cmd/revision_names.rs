@@ -29,6 +29,25 @@ fn peel_commit(repo: &Repository, mut oid: ObjectId) -> Result<Option<ObjectId>>
     Err(Error::fatal("tag peeling exceeded maximum depth"))
 }
 
+fn describe_date(repo: &Repository, oid: ObjectId) -> Result<i64> {
+    let object = repo.read_object(&oid)?;
+    let field = if object.kind == ObjectKind::Tag {
+        "tagger"
+    } else {
+        "committer"
+    };
+    let prefix = format!("{field} ");
+    Ok(object
+        .data
+        .split(|byte| *byte == b'\n')
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| line.strip_prefix(prefix.as_bytes()))
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .and_then(|value| value.split_whitespace().rev().nth(1))
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0))
+}
+
 fn shortest_abbreviation(repo: &Repository, oid: ObjectId, minimum: usize) -> Result<String> {
     let hex = oid.to_hex();
     let all = repo.all_object_ids()?;
@@ -242,9 +261,8 @@ pub fn describe(parsed: ParsedArgs) -> Result<()> {
         let mut candidates = Vec::new();
         for (refname, ref_oid) in &refs {
             let is_tag = refname.starts_with("refs/tags/");
-            if (!all && !is_tag)
-                || (!tags && is_tag && repo.read_object(ref_oid)?.kind != ObjectKind::Tag)
-            {
+            let ref_object = repo.read_object(ref_oid)?;
+            if (!all && !is_tag) || (!tags && is_tag && ref_object.kind != ObjectKind::Tag) {
                 continue;
             }
             if !is_tag && !all {
@@ -259,11 +277,16 @@ pub fn describe(parsed: ParsedArgs) -> Result<()> {
             if let Some(commit) = peel_commit(&repo, *ref_oid)?
                 && let Some((distance, _)) = distances.get(&commit)
             {
-                candidates.push((*distance, short, commit));
+                candidates.push((*distance, describe_date(&repo, *ref_oid)?, short, commit));
             }
         }
-        candidates.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-        if let Some((distance, name, _)) = candidates.into_iter().next() {
+        candidates.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| right.1.cmp(&left.1))
+                .then_with(|| left.2.cmp(&right.2))
+        });
+        if let Some((distance, _, name, _)) = candidates.into_iter().next() {
             if distance == 0 && !long {
                 println!("{name}");
             } else {

@@ -77,7 +77,7 @@ pub(super) const OPTIONS: &[Opt] = &[
     Opt::boolean(
         Some('v'),
         "verbose",
-        false,
+        true,
         "show diff in commit message template",
     ),
     Opt::boolean(None, "dry-run", false, "show what would be committed"),
@@ -188,7 +188,7 @@ struct Options {
     fixup: Option<String>,
     squash: Option<String>,
     quiet: bool,
-    verbose: bool,
+    verbose: Option<usize>,
     dry_run: bool,
     no_verify: bool,
     paths: Vec<OsString>,
@@ -199,6 +199,9 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     let repo = Repository::discover()?;
     let root = require_worktree(&repo)?.to_path_buf();
     let config = Config::read_all(Some(&repo))?;
+    if !opt.paths.is_empty() && repo.git_dir.join("MERGE_HEAD").exists() {
+        return Err(Error::fatal("cannot do a partial commit during a merge."));
+    }
     let mut index = repo.read_index()?;
     if opt.all {
         stage_tracked(&repo, &root, &mut index)?;
@@ -435,6 +438,16 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
             message.push(b'\n');
         }
     }
+    let verbose = opt.verbose.unwrap_or_else(|| {
+        config
+            .value("commit.verbose")
+            .map(|value| {
+                value
+                    .parse::<usize>()
+                    .unwrap_or_else(|_| usize::from(is_true(value)))
+            })
+            .unwrap_or(0)
+    });
     let cleanup = opt
         .cleanup
         .as_deref()
@@ -465,6 +478,28 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         }
     }
     let template_before_edit = message.clone();
+    let verbose_marker = if edit && verbose > 0 && config.value("commit.status").is_none_or(is_true)
+    {
+        let marker = format!(
+            "\n{} ------------------------ >8 ------------------------\n",
+            config
+                .value("core.commentchar")
+                .unwrap_or("#")
+                .chars()
+                .next()
+                .unwrap_or('#')
+        );
+        message.extend_from_slice(marker.as_bytes());
+        message.extend_from_slice(&verbose_diff(
+            &repo,
+            &index,
+            verbose,
+            config.value("diff.mnemonicprefix").is_some_and(is_true),
+        )?);
+        Some(marker.into_bytes())
+    } else {
+        None
+    };
     write_lockfile(&edit_path, &message)?;
     let source = if template_was_selected {
         "template"
@@ -483,6 +518,13 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         run_editor(&config, &edit_path)?;
     }
     message = fs::read(&edit_path)?;
+    if let Some(marker) = &verbose_marker
+        && let Some(position) = message
+            .windows(marker.len())
+            .position(|window| window == marker)
+    {
+        message.truncate(position);
+    }
     if edit && template_was_selected {
         if message == template_before_edit {
             return Err(Error::Exit(
@@ -587,6 +629,189 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     Ok(())
 }
 
+fn verbose_diff(
+    repo: &Repository,
+    index: &Index,
+    verbosity: usize,
+    mnemonic: bool,
+) -> Result<Vec<u8>> {
+    let head = repo.read_tree_entries("HEAD").unwrap_or_default();
+    let old = head
+        .into_iter()
+        .map(|entry| (entry.path.clone(), entry))
+        .collect::<BTreeMap<_, _>>();
+    let staged = index
+        .entries
+        .iter()
+        .filter(|entry| entry.stage() == 0 && !entry.flags.intent_to_add)
+        .map(|entry| (entry.path.clone(), entry))
+        .collect::<BTreeMap<_, _>>();
+    let paths = old
+        .keys()
+        .chain(staged.keys())
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut output = Vec::new();
+    let (old_prefix, new_prefix) = if mnemonic { ("c", "i") } else { ("a", "b") };
+    for path in paths {
+        let old_entry = old.get(&path);
+        let new_entry = staged.get(&path).copied();
+        if old_entry
+            .zip(new_entry)
+            .is_some_and(|(a, b)| a.oid == b.oid && a.mode == b.mode)
+        {
+            continue;
+        }
+        let old_data = old_entry
+            .map(|entry| repo.read_object(&entry.oid))
+            .transpose()?
+            .map(|object| object.data)
+            .unwrap_or_default();
+        let new_data = new_entry
+            .map(|entry| repo.read_object(&entry.oid))
+            .transpose()?
+            .map(|object| object.data)
+            .unwrap_or_default();
+        append_verbose_file_diff(
+            &mut output,
+            VerboseFileDiff {
+                path: &path,
+                old: &old_data,
+                new: &new_data,
+                old_oid: old_entry.map(|entry| entry.oid),
+                new_oid: new_entry.map(|entry| entry.oid),
+                old_mode: old_entry.map_or(0, |entry| entry.mode),
+                new_mode: new_entry.map_or(0, |entry| entry.mode),
+                old_prefix,
+                new_prefix,
+            },
+        );
+    }
+    if verbosity > 1 {
+        let root = require_worktree(repo)?;
+        for entry in index.entries.iter().filter(|entry| {
+            entry.stage() == 0 && !entry.flags.intent_to_add && entry.mode & 0o170000 != 0o160000
+        }) {
+            let absolute = worktree_path(root, &entry.path);
+            if fs::symlink_metadata(&absolute).is_err() {
+                let old_data = repo.read_object(&entry.oid)?.data;
+                append_verbose_file_diff(
+                    &mut output,
+                    VerboseFileDiff {
+                        path: &entry.path,
+                        old: &old_data,
+                        new: &[],
+                        old_oid: Some(entry.oid),
+                        new_oid: None,
+                        old_mode: entry.mode,
+                        new_mode: 0,
+                        old_prefix: if mnemonic { "i" } else { "a" },
+                        new_prefix: if mnemonic { "w" } else { "b" },
+                    },
+                );
+                continue;
+            }
+            let (data, mode, _) = read_worktree_file(&absolute, true, true)?;
+            let worktree_oid = GitObject {
+                kind: ObjectKind::Blob,
+                data: data.clone(),
+            }
+            .oid(repo.hash);
+            if entry.oid == worktree_oid && entry.mode == mode {
+                continue;
+            }
+            let old_data = repo.read_object(&entry.oid)?.data;
+            append_verbose_file_diff(
+                &mut output,
+                VerboseFileDiff {
+                    path: &entry.path,
+                    old: &old_data,
+                    new: &data,
+                    old_oid: Some(entry.oid),
+                    new_oid: Some(worktree_oid),
+                    old_mode: entry.mode,
+                    new_mode: mode,
+                    old_prefix: if mnemonic { "i" } else { "a" },
+                    new_prefix: if mnemonic { "w" } else { "b" },
+                },
+            );
+        }
+    }
+    Ok(output)
+}
+
+struct VerboseFileDiff<'a> {
+    path: &'a [u8],
+    old: &'a [u8],
+    new: &'a [u8],
+    old_oid: Option<ObjectId>,
+    new_oid: Option<ObjectId>,
+    old_mode: u32,
+    new_mode: u32,
+    old_prefix: &'a str,
+    new_prefix: &'a str,
+}
+
+fn append_verbose_file_diff(output: &mut Vec<u8>, diff: VerboseFileDiff<'_>) {
+    let VerboseFileDiff {
+        path,
+        old,
+        new,
+        old_oid,
+        new_oid,
+        old_mode,
+        new_mode,
+        old_prefix,
+        new_prefix,
+    } = diff;
+    let path = String::from_utf8_lossy(path);
+    output.extend_from_slice(
+        format!("diff --git {old_prefix}/{path} {new_prefix}/{path}\n").as_bytes(),
+    );
+    if old_mode == 0 {
+        output.extend_from_slice(format!("new file mode {new_mode:06o}\n").as_bytes());
+    } else if new_mode == 0 {
+        output.extend_from_slice(format!("deleted file mode {old_mode:06o}\n").as_bytes());
+    } else if old_mode != new_mode {
+        output.extend_from_slice(
+            format!("old mode {old_mode:06o}\nnew mode {new_mode:06o}\n").as_bytes(),
+        );
+    }
+    if let (Some(old_oid), Some(new_oid)) = (old_oid, new_oid) {
+        output.extend_from_slice(
+            format!(
+                "index {}..{} {:06o}\n",
+                &old_oid.to_hex()[..7],
+                &new_oid.to_hex()[..7],
+                new_mode
+            )
+            .as_bytes(),
+        );
+    }
+    output.extend_from_slice(
+        format!(
+            "--- {}\n+++ {}\n",
+            if old_mode == 0 {
+                "/dev/null".to_owned()
+            } else {
+                format!("{old_prefix}/{path}")
+            },
+            if new_mode == 0 {
+                "/dev/null".to_owned()
+            } else {
+                format!("{new_prefix}/{path}")
+            }
+        )
+        .as_bytes(),
+    );
+    match ori_core::diff::diff(old, new, &ori_core::diff::DiffOptions::default()) {
+        ori_core::diff::DiffResult::Text { patch, .. } => output.extend_from_slice(&patch),
+        ori_core::diff::DiffResult::Binary => output.extend_from_slice(
+            format!("Binary files {old_prefix}/{path} and {new_prefix}/{path} differ\n").as_bytes(),
+        ),
+    }
+}
+
 fn default_commit_template(repo: &Repository, index: &Index, config: &Config) -> Result<Vec<u8>> {
     if config
         .value("commit.status")
@@ -675,7 +900,17 @@ fn options_from_parsed(parsed: ParsedArgs) -> Result<Options> {
         .value("squash")
         .map(|value| value.to_string_lossy().into_owned());
     options.quiet = parsed.is_set("quiet");
-    options.verbose = parsed.is_set("verbose");
+    options.verbose = parsed
+        .options
+        .iter()
+        .rfind(|option| option.name == "verbose")
+        .map(|option| {
+            if option.negated {
+                0
+            } else {
+                parsed.count("verbose")
+            }
+        });
     options.dry_run = ["dry-run", "short", "porcelain", "long"]
         .into_iter()
         .any(|name| parsed.is_set(name));
