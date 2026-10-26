@@ -249,6 +249,21 @@ fn external_diff_textconv_and_output_file() {
 }
 
 #[test]
+fn format_patch_ignores_global_color_ui() {
+    let twin = committed_repo();
+    twin.write("repo/alpha.txt", "one\ntwo\nchanged\n");
+    twin.fixture("repo", &["add", "alpha.txt"]);
+    twin.fixture("repo", &["commit", "-q", "-m", "format patch"]);
+    twin.fixture("repo", &["config", "color.ui", "always"]);
+    let args = ["format-patch", "--stdout", "--no-stat", "-1"];
+    let expected = twin.reference("repo", &args);
+    let actual = twin.candidate("repo", &args);
+    assert_eq!(actual.code, expected.code);
+    assert!(!expected.stdout.contains("\u{1b}["));
+    assert!(!actual.stdout.contains("\u{1b}["));
+}
+
+#[test]
 fn combined_diff_for_merge_commits_in_diff_log_and_show() {
     let twin = Twin::new();
     twin.fixture("", &["init", "-q", "-b", "main", "repo"]);
