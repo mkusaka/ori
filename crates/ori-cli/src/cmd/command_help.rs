@@ -209,6 +209,13 @@ const HELP: &[(&str, i32, bool, &str)] = &[
     ("write-tree", 0, false, include_str!("help/write-tree.txt")),
 ];
 
+#[cfg(test)]
+pub(super) fn text(command: &str) -> Option<&'static str> {
+    HELP.iter()
+        .find(|(name, ..)| *name == command)
+        .map(|(_, _, _, text)| *text)
+}
+
 pub(super) fn error(command: &str) -> Option<Error> {
     let (_, code, stderr, text) = HELP.iter().find(|(name, ..)| *name == command)?;
     if *stderr {

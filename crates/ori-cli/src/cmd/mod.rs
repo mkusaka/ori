@@ -22,6 +22,8 @@ pub mod format_patch;
 pub mod fsck;
 pub mod gc;
 pub mod grep;
+#[cfg(test)]
+mod help_option_spec;
 pub mod history_commands;
 pub mod index_pack;
 pub mod ls_files;
@@ -1160,5 +1162,452 @@ mod tests {
                 .unwrap();
             assert!(matches!(entry.handler, super::Handler::Parsed { .. }));
         }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct HelpOption {
+        short: Option<char>,
+        long: Option<String>,
+        value: super::options::ValueKind,
+        negatable: bool,
+        value_explicit: bool,
+        negation_explicit: bool,
+    }
+
+    fn parse_help_options(help: &str) -> Vec<HelpOption> {
+        use super::options::ValueKind;
+
+        let mut parsed = Vec::new();
+        for line in help.lines() {
+            let Some(line) = line.strip_prefix("    ") else {
+                continue;
+            };
+            if !line.starts_with('-') {
+                continue;
+            }
+            let display = line.find("  ").map_or(line, |end| &line[..end]).trim_end();
+            for alternative in display.split(" | ") {
+                let mut short = None;
+                let mut long = None;
+                let mut value = ValueKind::Flag;
+                let mut negatable = false;
+                let mut value_explicit = false;
+                let mut rest = alternative.trim();
+
+                while rest.starts_with('-') {
+                    if let Some(tail) = rest.strip_prefix("--") {
+                        if let Some(tail) = tail.strip_prefix("[no-]") {
+                            let end = tail
+                                .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
+                                .unwrap_or(tail.len());
+                            long = Some(tail[..end].to_owned());
+                            negatable = true;
+                            rest = &tail[end..];
+                        } else {
+                            let end = tail
+                                .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
+                                .unwrap_or(tail.len());
+                            long = Some(tail[..end].to_owned());
+                            rest = &tail[end..];
+                        }
+                    } else {
+                        let mut chars = rest.chars();
+                        let _dash = chars.next();
+                        let Some(name) = chars.next() else {
+                            break;
+                        };
+                        if name.is_ascii_alphabetic() || name.is_ascii_digit() {
+                            if name == 'N' && rest.starts_with("-NUM") {
+                                break;
+                            }
+                            short = Some(name);
+                            rest = &rest[2..];
+                        } else {
+                            break;
+                        }
+                    }
+
+                    let suffix = rest.trim_start();
+                    if suffix.starts_with("[=") || suffix.starts_with("[<") {
+                        value = ValueKind::Optional;
+                        value_explicit = true;
+                    } else if suffix.starts_with('=')
+                        || suffix.starts_with('<')
+                        || suffix.starts_with('(')
+                    {
+                        value = ValueKind::Required;
+                        value_explicit = true;
+                    }
+
+                    let suffix = rest.trim_start();
+                    if let Some(after_comma) = suffix.strip_prefix(',') {
+                        rest = after_comma.trim_start();
+                    } else if let Some(separator) = rest.find(", -") {
+                        rest = rest[separator + 2..].trim_start();
+                    } else {
+                        break;
+                    }
+                }
+
+                if short.is_some() || long.is_some() {
+                    parsed.push(HelpOption {
+                        short,
+                        long,
+                        value,
+                        negatable,
+                        value_explicit,
+                        negation_explicit: true,
+                    });
+                }
+            }
+        }
+        parsed
+    }
+
+    fn usage_value(command: &str, name: &str, suffix: &str) -> (super::options::ValueKind, bool) {
+        use super::options::ValueKind;
+
+        if command == "remote" && matches!(name, "add" | "delete") {
+            return (ValueKind::Flag, false);
+        }
+        let trimmed = suffix.trim_start();
+        if suffix.starts_with("[=") || suffix.starts_with("[<") {
+            (ValueKind::Optional, true)
+        } else if suffix.starts_with('=') || suffix.starts_with('<') || trimmed.starts_with('<') {
+            (ValueKind::Required, true)
+        } else {
+            (ValueKind::Flag, false)
+        }
+    }
+
+    fn parse_usage_options(command: &str, help: &str) -> Vec<HelpOption> {
+        let mut parsed = Vec::new();
+        for line in help
+            .lines()
+            .filter(|line| line.starts_with("usage: git ") || line.starts_with("   or: git "))
+        {
+            let marker = format!("git {command}");
+            let Some(command_start) = line.rfind(&marker) else {
+                continue;
+            };
+            let line = &line[command_start + marker.len()..];
+            let bytes = line.as_bytes();
+            let mut index = 0;
+            while index < bytes.len() {
+                if bytes[index] != b'-'
+                    || (index > 0
+                        && (bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'-'))
+                {
+                    index += 1;
+                    continue;
+                }
+                if bytes.get(index + 1) == Some(&b'-') {
+                    let start = index + 2;
+                    if bytes.get(start).is_none_or(|byte| {
+                        !byte.is_ascii_alphanumeric() && !line[start..].starts_with("[no-]")
+                    }) {
+                        index += 2;
+                        continue;
+                    }
+                    let (name, negatable, end) = if line[start..].starts_with("[no-]") {
+                        let name_start = start + "[no-]".len();
+                        let name_end = line[name_start..]
+                            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
+                            .map_or(line.len(), |offset| name_start + offset);
+                        (&line[name_start..name_end], true, name_end)
+                    } else {
+                        let end = line[start..]
+                            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
+                            .map_or(line.len(), |offset| start + offset);
+                        (&line[start..end], false, end)
+                    };
+                    let (value, value_explicit) = usage_value(command, name, &line[end..]);
+                    parsed.push(HelpOption {
+                        short: None,
+                        long: Some(name.to_owned()),
+                        value,
+                        negatable,
+                        value_explicit,
+                        negation_explicit: negatable,
+                    });
+                    index = end;
+                } else if let Some(byte) = bytes.get(index + 1)
+                    && byte.is_ascii_alphanumeric()
+                {
+                    let name = *byte as char;
+                    let end = index + 2;
+                    let (value, value_explicit) =
+                        usage_value(command, &name.to_string(), &line[end..]);
+                    parsed.push(HelpOption {
+                        short: Some(name),
+                        long: None,
+                        value,
+                        negatable: false,
+                        value_explicit,
+                        negation_explicit: false,
+                    });
+                    index = end;
+                } else {
+                    index += 1;
+                }
+            }
+        }
+        parsed
+    }
+
+    fn help_options_for_command(command: &str, help: &str) -> Vec<HelpOption> {
+        let mut shown = parse_help_options(help);
+        let details = shown.clone();
+        for mut option in parse_usage_options(command, help) {
+            if details.iter().any(|detail| {
+                (option.short.is_some() && option.short == detail.short)
+                    || (option.long.is_some() && option.long == detail.long)
+            }) {
+                continue;
+            }
+            if let Some(existing) = shown
+                .iter_mut()
+                .find(|existing| existing.short == option.short && existing.long == option.long)
+            {
+                if !existing.value_explicit && option.value_explicit {
+                    if existing.value == super::options::ValueKind::Flag
+                        && option.value == super::options::ValueKind::Required
+                    {
+                        existing.value = super::options::ValueKind::Optional;
+                    } else {
+                        existing.value = option.value;
+                    }
+                    existing.value_explicit = true;
+                }
+                if option.negation_explicit {
+                    existing.negatable = option.negatable;
+                    existing.negation_explicit = true;
+                }
+            } else {
+                if option.value_explicit
+                    && option.value == super::options::ValueKind::Required
+                    && shown.iter().any(|existing| {
+                        existing.short == option.short
+                            && existing.long == option.long
+                            && existing.value == super::options::ValueKind::Flag
+                            && !existing.value_explicit
+                    })
+                {
+                    option.value = super::options::ValueKind::Optional;
+                }
+                shown.push(option);
+            }
+        }
+        shown
+    }
+
+    fn declaration_matches_help(
+        declaration: &super::options::DeclarativeOption,
+        option: &HelpOption,
+    ) -> bool {
+        let names_match = if option.short.is_some() && option.long.is_some() {
+            declaration.short == option.short && declaration.long == option.long.as_deref()
+        } else if let Some(short) = option.short {
+            declaration.short == Some(short)
+        } else if let Some(long) = option.long.as_deref() {
+            declaration.long == Some(long)
+                || long
+                    .strip_prefix("no-")
+                    .is_some_and(|base| declaration.long == Some(base) && declaration.negatable)
+        } else {
+            false
+        };
+        let value = match declaration.kind {
+            super::options::OptionKind::Boolean | super::options::OptionKind::Count => {
+                Some(super::options::ValueKind::Flag)
+            }
+            super::options::OptionKind::String
+            | super::options::OptionKind::Integer { .. }
+            | super::options::OptionKind::StringList => Some(super::options::ValueKind::Required),
+            super::options::OptionKind::OptionalString => Some(super::options::ValueKind::Optional),
+            super::options::OptionKind::Callback { value, .. } => Some(value),
+            super::options::OptionKind::Number(_) => None,
+        };
+        !declaration.hidden
+            && names_match
+            && (!option.value_explicit && value.is_some() || value == Some(option.value))
+            && (!option.negation_explicit || declaration.negatable == option.negatable)
+    }
+
+    #[test]
+    fn registered_command_help_options_match_their_declarative_specs() {
+        let mut errors = Vec::new();
+        for entry in super::COMMANDS {
+            let help = super::command_help::text(entry.name)
+                .unwrap_or_else(|| panic!("missing captured help for {}", entry.name));
+            let shown = help_options_for_command(entry.name, help);
+            let declared = super::help_option_spec::for_command(entry.name);
+            let parser_specs = match entry.handler {
+                super::Handler::Parsed { options, .. } => Some(
+                    super::help_option_spec::effective_options(entry.name, options),
+                ),
+                super::Handler::Raw(_) => None,
+            };
+            if !super::help_option_spec::has_command(entry.name) {
+                errors.push(format!(
+                    "{}: missing declarative registry option row",
+                    entry.name
+                ));
+            }
+            let mut names = Vec::new();
+            for spec in &declared {
+                let name = (spec.short, spec.long);
+                if names.contains(&name) {
+                    errors.push(format!(
+                        "{}: duplicate registry option {:?}",
+                        entry.name, name
+                    ));
+                } else {
+                    names.push(name);
+                }
+            }
+
+            for option in &shown {
+                let matching = declared.iter().find(|spec| {
+                    if option.short.is_some() && option.long.is_some() {
+                        spec.short == option.short && spec.long == option.long.as_deref()
+                    } else if let Some(short) = option.short {
+                        spec.short == Some(short)
+                    } else if let Some(long) = option.long.as_deref() {
+                        spec.long == Some(long)
+                            || long
+                                .strip_prefix("no-")
+                                .is_some_and(|base| spec.long == Some(base) && spec.negatable)
+                    } else {
+                        false
+                    }
+                });
+                match matching {
+                    Some(spec) => {
+                        if (option.value_explicit && spec.value != option.value)
+                            || (option.negation_explicit && spec.negatable != option.negatable)
+                        {
+                            errors.push(format!(
+                                "{}: help {:?} has value/negation {:?}/{}, spec says {:?}/{}",
+                                entry.name,
+                                option,
+                                option.value,
+                                option.negatable,
+                                spec.value,
+                                spec.negatable
+                            ));
+                        }
+                    }
+                    None => errors.push(format!(
+                        "{}: help option {:?} is not declared by the registry spec",
+                        entry.name, option
+                    )),
+                }
+                if parser_specs.as_ref().is_some_and(|specs| {
+                    !specs
+                        .iter()
+                        .any(|spec| declaration_matches_help(spec, option))
+                }) {
+                    errors.push(format!(
+                        "{}: parser rejects help option {:?}",
+                        entry.name, option
+                    ));
+                }
+            }
+
+            if let Some(parser_specs) = &parser_specs {
+                for spec in parser_specs.iter().filter(|spec| !spec.hidden) {
+                    if spec.short.is_none() && spec.long.is_none() {
+                        continue;
+                    }
+                    if !shown
+                        .iter()
+                        .any(|option| declaration_matches_help(spec, option))
+                    {
+                        errors.push(format!(
+                            "{}: non-hidden parser option -{:?}/--{:?} is missing from help",
+                            entry.name, spec.short, spec.long
+                        ));
+                    }
+                }
+            }
+
+            for spec in &declared {
+                let present = shown.iter().any(|option| {
+                    let names_match = if spec.short.is_some() && spec.long.is_some() {
+                        option.short == spec.short && option.long.as_deref() == spec.long
+                    } else if let Some(short) = spec.short {
+                        option.short == Some(short)
+                    } else if let Some(long) = spec.long {
+                        option.long.as_deref() == Some(long)
+                    } else {
+                        false
+                    };
+                    names_match
+                        && (!option.value_explicit || option.value == spec.value)
+                        && (!option.negation_explicit || option.negatable == spec.negatable)
+                });
+                if !present {
+                    errors.push(format!(
+                        "{}: visible registry spec option -{:?}/--{:?} ({:?}, negatable={}) is missing from help",
+                        entry.name, spec.short, spec.long, spec.value, spec.negatable
+                    ));
+                }
+            }
+
+            if let super::Handler::Parsed { options, .. } = entry.handler {
+                let resolved = super::help_option_spec::effective_options(entry.name, options);
+                for (original, effective) in options.iter().zip(&resolved) {
+                    if original.short.is_none() && original.long.is_none() {
+                        continue;
+                    }
+                    let short_listed = original
+                        .short
+                        .is_some_and(|short| declared.iter().any(|spec| spec.short == Some(short)));
+                    let long_listed = original
+                        .long
+                        .is_some_and(|long| declared.iter().any(|spec| spec.long == Some(long)));
+                    let matches_help = shown
+                        .iter()
+                        .any(|option| declaration_matches_help(effective, option));
+                    if matches_help == effective.hidden {
+                        errors.push(format!(
+                            "{}: parser option -{:?}/--{:?} should be {} in the resolved spec",
+                            entry.name,
+                            effective.short,
+                            effective.long,
+                            if matches_help { "visible" } else { "hidden" }
+                        ));
+                    }
+                    if short_listed && original.long.is_some() && !long_listed {
+                        let hidden_alias = resolved.iter().any(|spec| {
+                            spec.hidden && spec.short.is_none() && spec.long == original.long
+                        });
+                        if !hidden_alias {
+                            errors.push(format!(
+                                "{}: omitted long alias {:?} is not marked hidden",
+                                entry.name, original.long
+                            ));
+                        }
+                    }
+                    if long_listed && original.short.is_some() && !short_listed {
+                        let hidden_alias = resolved.iter().any(|spec| {
+                            spec.hidden && spec.short == original.short && spec.long.is_none()
+                        });
+                        if !hidden_alias {
+                            errors.push(format!(
+                                "{}: omitted short alias {:?} is not marked hidden",
+                                entry.name, original.short
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            errors.is_empty(),
+            "help/spec option mismatches:\n{}",
+            errors.join("\n")
+        );
     }
 }
