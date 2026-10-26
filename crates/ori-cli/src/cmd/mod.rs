@@ -24,6 +24,7 @@ pub mod gc;
 pub mod grep;
 pub mod history_commands;
 pub mod index_pack;
+pub mod log;
 pub mod ls_files;
 pub mod mailinfo;
 pub mod mailsplit;
@@ -479,8 +480,8 @@ const COMMANDS: &[CommandEntry] = &[
     CommandEntry {
         name: "log",
         handler: Handler::Parsed {
-            options: history_commands::LOG_OPTIONS,
-            usage: history_commands::LOG_USAGE,
+            options: log::OPTIONS,
+            usage: log::USAGE,
             flags: ParseFlags {
                 keep_unknown: true,
                 keep_dashdash: true,
@@ -488,7 +489,7 @@ const COMMANDS: &[CommandEntry] = &[
                 allow_number: true,
                 ..ParseFlags::empty()
             },
-            run: |parsed| history_commands::log(parsed, false),
+            run: log::run,
         },
     },
     CommandEntry {
@@ -852,8 +853,8 @@ const COMMANDS: &[CommandEntry] = &[
     CommandEntry {
         name: "show",
         handler: Handler::Parsed {
-            options: history_commands::LOG_OPTIONS,
-            usage: history_commands::LOG_USAGE,
+            options: log::OPTIONS,
+            usage: log::USAGE,
             flags: ParseFlags {
                 keep_unknown: true,
                 keep_dashdash: true,
@@ -861,7 +862,7 @@ const COMMANDS: &[CommandEntry] = &[
                 allow_number: true,
                 ..ParseFlags::empty()
             },
-            run: |parsed| history_commands::log(parsed, true),
+            run: log::show,
         },
     },
     CommandEntry {
@@ -1016,6 +1017,21 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "whatchanged",
+        handler: Handler::Parsed {
+            options: log::OPTIONS,
+            usage: log::USAGE,
+            flags: ParseFlags {
+                keep_unknown: true,
+                keep_dashdash: true,
+                keep_end_of_options: true,
+                allow_number: true,
+                ..ParseFlags::empty()
+            },
+            run: log::whatchanged,
+        },
+    },
+    CommandEntry {
         name: "worktree",
         handler: Handler::Parsed {
             options: worktree_builtin::OPTIONS,
@@ -1143,6 +1159,7 @@ mod tests {
             "refs",
             "rev-list",
             "log",
+            "whatchanged",
             "shortlog",
             "show",
             "rm",
