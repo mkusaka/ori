@@ -98,3 +98,12 @@ t7201-co.sh	3	tracked real regressions after the FIX15/D1 merges, owner FIX18 (.
 t7416-submodule-dash-url.sh	15	tracked real regressions after the FIX15/D1 merges, owner FIX18 (.audit/briefs/fix18.md); vacuous losses also pass with the null candidate
 t8001-annotate.sh	38-42,45-46,56-57,72-73,76,107-113	tracked real regressions after the FIX15/D1 merges, owner FIX18 (.audit/briefs/fix18.md); vacuous losses also pass with the null candidate
 t5621-clone-revision.sh	13	vacuous: also passes with the null candidate
+t0020-crlf.sh	7	tracked real regressions after the P1 merge, owner FIX20 (.audit/briefs/fix20.md); vacuous losses also pass with the null candidate
+t4041-diff-submodule-option.sh	38,40,42-44,46	tracked real regressions after the P1 merge, owner FIX20 (.audit/briefs/fix20.md); vacuous losses also pass with the null candidate
+t4060-diff-submodule-option-diff-format.sh	38,40,42,44	tracked real regressions after the P1 merge, owner FIX20 (.audit/briefs/fix20.md); vacuous losses also pass with the null candidate
+t4061-diff-indent.sh	13	tracked real regressions after the P1 merge, owner FIX20 (.audit/briefs/fix20.md); vacuous losses also pass with the null candidate
+t4063-diff-blobs.sh	10	tracked real regressions after the P1 merge, owner FIX20 (.audit/briefs/fix20.md); vacuous losses also pass with the null candidate
+t6003-rev-list-topo-order.sh	6-8,11	tracked real regressions after the P1 merge, owner FIX20 (.audit/briefs/fix20.md); vacuous losses also pass with the null candidate
+t1507-rev-parse-upstream.sh	8	tracked real regression: clone refuses --bundle-uri while Git continues; owner FIX22 (.audit/briefs/fix22-bundle-uri.md); vacuous losses also pass with the null candidate
+t5558-clone-bundle-uri.sh	10	tracked real regression: clone refuses --bundle-uri while Git continues; owner FIX22 (.audit/briefs/fix22-bundle-uri.md); vacuous losses also pass with the null candidate
+t5815-submodule-protos.sh	4	tracked real regression: clone refuses --bundle-uri while Git continues; owner FIX22 (.audit/briefs/fix22-bundle-uri.md); vacuous losses also pass with the null candidate

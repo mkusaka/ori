@@ -38,6 +38,7 @@ pub struct DiffOptions {
     pub context: usize,
     pub inter_hunk_context: usize,
     pub function_context: bool,
+    pub indent_heuristic: bool,
     /// Optional byte regular expression selected by a diff driver's xfuncname.
     pub function_pattern: Option<Vec<u8>>,
 }
@@ -52,6 +53,7 @@ impl Default for DiffOptions {
             context: 3,
             inter_hunk_context: 0,
             function_context: false,
+            indent_heuristic: true,
             function_pattern: None,
         }
     }
@@ -99,6 +101,27 @@ pub fn diff(old: &[u8], new: &[u8], options: &DiffOptions) -> DiffResult {
         insertions,
         deletions,
     }
+}
+
+/// Return the matching old/new line indexes selected by the configured diff
+/// algorithm. The pair indexes are zero-based and preserve diff tie-breaking.
+pub fn matching_lines(
+    old: &[u8],
+    new: &[u8],
+    options: &DiffOptions,
+) -> Option<Vec<(usize, usize)>> {
+    if old.is_empty() || new.is_empty() {
+        return Some(Vec::new());
+    }
+    let (_, _, ops) = compute_ops(old, new, options)?;
+    Some(
+        ops.into_iter()
+            .filter_map(|op| match op {
+                Op::Equal(old, new) => Some((old, new)),
+                Op::Delete(_) | Op::Insert(_) => None,
+            })
+            .collect(),
+    )
 }
 
 /// Return the changed line ranges selected by the same diff machinery used by
@@ -156,7 +179,8 @@ fn compute_ops_inner<'a>(
     let new_lines = lines(new);
     let mut ops = match &options.algorithm {
         Algorithm::Myers => {
-            if !merge_tiebreak
+            if options.indent_heuristic
+                && !merge_tiebreak
                 && (has_repeated_lines(&old_lines, options.whitespace)
                     || has_repeated_lines(&new_lines, options.whitespace))
             {
@@ -174,7 +198,9 @@ fn compute_ops_inner<'a>(
     };
     suppress_ignored_changes(&mut ops, &old_lines, &new_lines, options);
     normalize_change_order(&mut ops);
-    compact_ops(&mut ops, &old_lines, &new_lines, options.whitespace);
+    if options.indent_heuristic {
+        compact_ops(&mut ops, &old_lines, &new_lines, options.whitespace);
+    }
     Some((old_lines, new_lines, ops))
 }
 

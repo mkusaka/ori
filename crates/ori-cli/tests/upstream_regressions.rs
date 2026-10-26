@@ -35,6 +35,96 @@ fn init_branch_can_be_renamed_before_first_commit() {
 }
 
 #[test]
+fn diff_does_not_reject_safecrlf_conversion_of_worktree_content() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"])
+        .fixture("repo", &["config", "core.autocrlf", "input"])
+        .write("repo/tracked.txt", b"first\nsecond\n");
+    t.fixture("repo", &["add", "tracked.txt"])
+        .fixture("repo", &["commit", "-q", "-m", "initial"])
+        .fixture("repo", &["config", "core.safecrlf", "true"])
+        .write("repo/tracked.txt", b"first\nsecond\r\n");
+
+    t.both("repo", &["diff", "HEAD"]);
+}
+
+#[test]
+fn rev_list_topo_order_keeps_each_head_chain_together() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/base", b"base\n");
+    t.fixture("repo", &["add", "base"])
+        .fixture("repo", &["commit", "-q", "-m", "base"])
+        .fixture("repo", &["branch", "a"])
+        .fixture("repo", &["checkout", "-q", "a"])
+        .write("repo/a", b"a1\n")
+        .fixture("repo", &["add", "a"])
+        .fixture("repo", &["commit", "-q", "-m", "a1"])
+        .fixture("repo", &["branch", "a1"])
+        .write("repo/a", b"a2\n")
+        .fixture("repo", &["add", "a"])
+        .fixture("repo", &["commit", "-q", "-m", "a2"])
+        .fixture("repo", &["branch", "a2"])
+        .fixture("repo", &["checkout", "-q", "main"])
+        .fixture("repo", &["branch", "b"])
+        .fixture("repo", &["checkout", "-q", "b"])
+        .write("repo/b", b"b1\n")
+        .fixture("repo", &["add", "b"])
+        .fixture("repo", &["commit", "-q", "-m", "b1"])
+        .fixture("repo", &["branch", "b1"])
+        .write("repo/b", b"b2\n")
+        .fixture("repo", &["add", "b"])
+        .fixture("repo", &["commit", "-q", "-m", "b2"])
+        .fixture("repo", &["branch", "b2"])
+        .fixture("repo", &["checkout", "-q", "main"])
+        .fixture("repo", &["branch", "c"])
+        .fixture("repo", &["checkout", "-q", "c"])
+        .write("repo/c", b"c1\n")
+        .fixture("repo", &["add", "c"])
+        .fixture("repo", &["commit", "-q", "-m", "c1"])
+        .fixture("repo", &["branch", "c1"])
+        .write("repo/c", b"c2\n")
+        .fixture("repo", &["add", "c"])
+        .fixture("repo", &["commit", "-q", "-m", "c2"])
+        .fixture("repo", &["branch", "c2"])
+        .fixture("repo", &["checkout", "-q", "a2"])
+        .fixture("repo", &["merge", "-q", "--no-edit", "b2"])
+        .fixture("repo", &["merge", "-q", "--no-edit", "c2"]);
+
+    t.both("repo", &["rev-list", "--topo-order", "HEAD"]);
+}
+
+#[test]
+fn diff_accepts_a_range_of_blob_paths_from_a_tree() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"])
+        .write("repo/one", b"one\n")
+        .write("repo/two", b"two\n")
+        .chmod("repo/two", 0o755);
+    t.fixture("repo", &["add", "one", "two"])
+        .fixture("repo", &["commit", "-q", "-m", "base"]);
+
+    t.both("repo", &["diff", "HEAD:one..HEAD:two"]);
+}
+
+#[test]
+fn blame_honors_disabled_indent_heuristic_for_ambiguous_lines() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/spaces.txt", b"1\n2\na\n\nb\n3\n4\n");
+    t.fixture("repo", &["add", "spaces.txt"])
+        .fixture("repo", &["commit", "-q", "-m", "initial"])
+        .fixture("repo", &["branch", "old"])
+        .write("repo/spaces.txt", b"1\n2\na\n\nb\na\n\nb\n3\n4\n")
+        .fixture("repo", &["add", "spaces.txt"])
+        .fixture("repo", &["commit", "-q", "-m", "insert duplicate block"])
+        .fixture("repo", &["branch", "new"])
+        .fixture("repo", &["config", "diff.indentHeuristic", "false"]);
+
+    t.both("repo", &["blame", "old..new", "--", "spaces.txt"]);
+}
+
+#[test]
 fn safecrlf_rejects_irreversible_autocrlf_conversions() {
     let t = Twin::new();
     t.fixture("", &["init", "-q", "repo"])
