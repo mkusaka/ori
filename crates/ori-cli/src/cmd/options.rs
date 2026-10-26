@@ -32,12 +32,6 @@ pub enum OptionKind {
 
 pub type OptionCallback = fn(&mut ParsedArgs, &ParsedOption) -> Result<()>;
 
-#[derive(Clone, Copy, Debug)]
-pub enum ParsedName {
-    Explicit(&'static str),
-    Short,
-}
-
 /// An option declaration. `group` starts a new usage group when it changes.
 #[derive(Clone, Copy, Debug)]
 pub struct DeclarativeOption {
@@ -45,8 +39,6 @@ pub struct DeclarativeOption {
     pub long: Option<&'static str>,
     pub kind: OptionKind,
     pub negatable: bool,
-    /// Internal name stored in `ParsedArgs` when the public option spelling differs.
-    pub parsed_name: Option<ParsedName>,
     pub argument: Option<&'static str>,
     pub help: &'static str,
     pub hidden: bool,
@@ -67,7 +59,6 @@ impl DeclarativeOption {
             long,
             kind,
             negatable,
-            parsed_name: None,
             argument,
             help,
             hidden: false,
@@ -183,16 +174,6 @@ impl DeclarativeOption {
 
     pub const fn hidden(mut self) -> Self {
         self.hidden = true;
-        self
-    }
-
-    pub const fn parsed_name(mut self, name: &'static str) -> Self {
-        self.parsed_name = Some(ParsedName::Explicit(name));
-        self
-    }
-
-    pub const fn parsed_name_from_short(mut self) -> Self {
-        self.parsed_name = Some(ParsedName::Short);
         self
     }
 
@@ -428,7 +409,7 @@ pub fn parse_declarative(
             let (spec, negated) = resolution;
             let value = parse_long_value(spec, name, attached, negated, args, &mut i, usage)?;
             let option = ParsedOption {
-                name: option_name(spec),
+                name: spec.long.unwrap_or_default().to_owned(),
                 value,
                 negated,
             };
@@ -502,18 +483,10 @@ pub fn parse_declarative(
 }
 
 fn option_name(spec: &DeclarativeOption) -> String {
-    match spec.parsed_name {
-        Some(ParsedName::Explicit(name)) => name.to_owned(),
-        Some(ParsedName::Short) => spec
-            .short
-            .map(|short| short.to_string())
-            .unwrap_or_else(|| "number".to_owned()),
-        None => spec
-            .long
-            .map(str::to_owned)
-            .or_else(|| spec.short.map(|short| short.to_string()))
-            .unwrap_or_else(|| "number".to_owned()),
-    }
+    spec.long
+        .map(str::to_owned)
+        .or_else(|| spec.short.map(|short| short.to_string()))
+        .unwrap_or_else(|| "number".to_owned())
 }
 
 fn parse_long_value(
