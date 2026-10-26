@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 
+use ori_core::config::{Config, is_true};
 use ori_core::date::format_date;
 use ori_core::object::typed::Commit;
 use ori_core::repo::Repository;
@@ -156,6 +157,9 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
         current = parent;
     }
     chain.reverse();
+    let indent_heuristic = Config::read_all(Some(&repo))?
+        .value("diff.indentHeuristic")
+        .is_none_or(is_true);
     let mut previous_blob = None;
     let mut previous_data = Vec::new();
     let mut origins: Vec<ObjectId> = Vec::new();
@@ -170,6 +174,7 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
             &origins,
             *oid,
             parsed.is_set("ignore-space-change"),
+            indent_heuristic,
         );
         previous_data = content;
         previous_blob = Some(*blob_oid);
@@ -406,6 +411,7 @@ fn map_lines(
     parent_origins: &[ObjectId],
     current: ObjectId,
     ignore_space: bool,
+    indent_heuristic: bool,
 ) -> Vec<ObjectId> {
     let line_count = |bytes: &[u8]| {
         if bytes.is_empty() {
@@ -425,6 +431,7 @@ fn map_lines(
         } else {
             ori_core::diff::Whitespace::Exact
         },
+        indent_heuristic,
         ..Default::default()
     };
     let matches = ori_core::diff::matching_lines(parent, new, &options).unwrap_or_default();
