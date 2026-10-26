@@ -297,6 +297,45 @@ pub fn run(args: ParsedArgs) -> Result<()> {
     }
 }
 
+fn validate_apply_context_options(args: &ParsedArgs, repo: &Repository) -> Result<()> {
+    let config = Config::read_all(Some(repo))?;
+    let rebase_merges = args.boolean("rebase-merges").unwrap_or_else(|| {
+        config
+            .value("rebase.rebaseMerges")
+            .is_some_and(ori_core::config::is_true)
+    });
+    let update_refs = args.boolean("update-refs").unwrap_or_else(|| {
+        config
+            .value("rebase.updateRefs")
+            .is_some_and(ori_core::config::is_true)
+    });
+    let incompatible = [
+        (args.is_set("merge"), "--merge"),
+        (args.value("strategy").is_some(), "--strategy"),
+        (
+            !args.values("strategy-option").is_empty(),
+            "--strategy-option",
+        ),
+        (args.is_set("autosquash"), "--autosquash"),
+        (args.is_set("interactive"), "--interactive"),
+        (!args.values("exec").is_empty(), "--exec"),
+        (args.is_set("keep-empty"), "--keep-empty"),
+        (args.value("empty").is_some(), "--empty"),
+        (
+            args.boolean("reapply-cherry-picks").is_some(),
+            "--reapply-cherry-picks",
+        ),
+        (rebase_merges, "--rebase-merges; use --no-rebase-merges"),
+        (update_refs, "--update-refs; use --no-update-refs"),
+    ];
+    if let Some((_, option)) = incompatible.iter().find(|(set, _)| *set) {
+        return Err(Error::fatal(format!(
+            "--apply is incompatible with {option}"
+        )));
+    }
+    Ok(())
+}
+
 fn run_rebase(args: ParsedArgs, repo: &Repository) -> Result<()> {
     let mode_count = ["continue", "skip", "abort", "quit", "edit-todo"]
         .iter()
@@ -319,6 +358,9 @@ fn run_rebase(args: ParsedArgs, repo: &Repository) -> Result<()> {
     }
     if args.is_set("edit-todo") {
         return edit_todo(repo);
+    }
+    if args.value("C").is_some() {
+        validate_apply_context_options(&args, repo)?;
     }
     if args.value("whitespace").is_some() {
         return Err(Error::fatal(
@@ -356,8 +398,43 @@ fn run_rebase(args: ParsedArgs, repo: &Repository) -> Result<()> {
             return Err(Error::Exit(1, "error: cannot rebase: You have unstaged changes.\nerror: Please commit or stash them.\n".to_owned()));
         }
     }
-    let head = repo.resolve_ref("HEAD")?;
-    let branch = head_branch(repo).unwrap_or_else(|| "detached HEAD".into());
+    if args.is_set("interactive")
+        && let Some(format) = Config::read_all(Some(repo))?.value("rebase.instructionFormat")
+        && !format.is_empty()
+        && !format.contains('%')
+        && super::history_commands::resolve_pretty_format(repo, format).is_err()
+    {
+        return Err(Error::fatal(format!("invalid --pretty format: # {format}")));
+    }
+    let mut head = repo.resolve_ref("HEAD")?;
+    let mut branch = head_branch(repo).unwrap_or_else(|| "detached HEAD".into());
+    if !args.is_set("root")
+        && let Some(branch_arg) = args.arguments.get(1).and_then(|arg| arg.to_str())
+    {
+        let branch_name = branch_arg.strip_prefix("refs/heads/").unwrap_or(branch_arg);
+        let branch_head = resolve(repo, branch_arg)?;
+        let current_branch = head_branch(repo);
+        if head != branch_head || current_branch.as_deref() != Some(branch_name) {
+            let current_tree = ori_core::revision::read_commit(repo, head)?.tree;
+            let branch_tree = ori_core::revision::read_commit(repo, branch_head)?.tree;
+            if current_tree != branch_tree {
+                let result = merge::merge_tree_ids(
+                    repo,
+                    current_tree,
+                    current_tree,
+                    branch_tree,
+                    &MergeOptions {
+                        allow_unrelated_histories: true,
+                        ..MergeOptions::default()
+                    },
+                )?;
+                apply_rebase_result(repo, &result)?;
+            }
+            repo.set_symbolic_head(&format!("refs/heads/{branch_name}"))?;
+        }
+        head = branch_head;
+        branch = branch_name.to_owned();
+    }
     let (upstream, newbase, root, hook_upstream) = if args.is_set("root") {
         (
             None,
@@ -743,13 +820,51 @@ fn commit_rebased(
     let committer = identity(&config, IdentityRole::Committer)?;
     let head = repo.resolve_ref("HEAD")?;
     let mut message = source.message.clone();
+    let mut author = source.author.clone();
+    let mut parents = vec![head];
     match item.action {
-        TodoAction::Reword => message = item.arguments.clone(),
+        TodoAction::Reword => {
+            let edit_path = repo.git_dir.join("COMMIT_EDITMSG");
+            write_lockfile(&edit_path, &message)?;
+            super::commit::run_editor(&config, &edit_path)?;
+            let edited = fs::read(&edit_path)?;
+            message = super::commit::clean_message(
+                &edited,
+                "strip",
+                true,
+                config.value("core.commentchar").unwrap_or("#"),
+            );
+            if message.iter().all(u8::is_ascii_whitespace) {
+                return Err(Error::Exit(
+                    1,
+                    "Aborting commit due to empty commit message.\n".into(),
+                ));
+            }
+        }
         TodoAction::Fixup | TodoAction::Squash => {
             let previous = ori_core::revision::read_commit(repo, head)?;
+            parents = previous.parents.clone();
+            author = previous.author.clone();
             if item.action == TodoAction::Squash {
-                message.extend_from_slice(b"\n\n");
-                message.extend_from_slice(&previous.message);
+                message = previous.message.clone();
+                let source_body = if subject(&source.message).starts_with("squash! ") {
+                    source
+                        .message
+                        .iter()
+                        .position(|byte| *byte == b'\n')
+                        .map(|newline| &source.message[newline + 1..])
+                        .unwrap_or_default()
+                } else {
+                    &source.message
+                };
+                let source_body = trim_message_newlines(source_body);
+                if !source_body.is_empty() {
+                    let existing_message = trim_message_newlines(&message);
+                    let mut combined = existing_message.to_vec();
+                    combined.extend_from_slice(b"\n\n");
+                    combined.extend_from_slice(source_body);
+                    message = combined;
+                }
             } else {
                 message = previous.message;
             }
@@ -758,8 +873,8 @@ fn commit_rebased(
     }
     repo.commit_index(
         &index,
-        vec![head],
-        source.author.clone(),
+        parents,
+        author,
         committer,
         Vec::new(),
         message,
@@ -818,6 +933,7 @@ fn invoke_sequence_editor(repo: &Repository) -> Result<()> {
         .or_else(|| config.value("sequence.editor").map(str::to_owned))
         .or_else(|| std::env::var("GIT_EDITOR").ok())
         .or_else(|| config.value("core.editor").map(str::to_owned))
+        .or_else(|| std::env::var("EDITOR").ok())
         .unwrap_or_else(|| ":".into());
     let todo = repo.git_dir.join("rebase-merge/git-rebase-todo");
     let status = Command::new("sh")
@@ -850,16 +966,40 @@ fn autosquash(items: &mut Vec<TodoItem>, repo: &Repository) -> Result<()> {
             index += 1;
             continue;
         };
-        if let Some(at) = items.iter().position(|item| {
+        let target_oid = ori_core::revision::resolve(repo, target).ok();
+        let mut target_prefixes = vec![target];
+        let mut nested_target = target;
+        while let Some(rest) = nested_target
+            .strip_prefix("fixup! ")
+            .or_else(|| nested_target.strip_prefix("squash! "))
+        {
+            target_prefixes.push(rest);
+            nested_target = rest;
+        }
+        if let Some(at) = items.iter().take(index).position(|item| {
             item.commit.is_some_and(|oid| {
-                ori_core::revision::read_commit(repo, oid)
-                    .is_ok_and(|c| subject(&c.message).starts_with(target))
+                target_oid == Some(oid)
+                    || ori_core::revision::read_commit(repo, oid).is_ok_and(|c| {
+                        let title = subject(&c.message);
+                        target_prefixes
+                            .iter()
+                            .any(|prefix| title.starts_with(prefix))
+                    })
             })
         }) {
-            let item = items.remove(index);
+            let mut item = items.remove(index);
             let at = at.min(items.len());
-            items[at].action = action;
-            items.insert(at + 1, item);
+            item.action = action;
+            let mut insert_at = at + 1;
+            while insert_at < items.len()
+                && matches!(
+                    items[insert_at].action,
+                    TodoAction::Fixup | TodoAction::Squash
+                )
+            {
+                insert_at += 1;
+            }
+            items.insert(insert_at, item);
         } else {
             index += 1;
         }
@@ -917,7 +1057,7 @@ fn reset_to(repo: &Repository, target: ObjectId) -> Result<()> {
                 ..MergeOptions::default()
             },
         )?;
-        merge::force_apply_worktree_updates(repo, &result)?;
+        merge::apply_worktree_updates_preserving_untracked(repo, &result)?;
         let config = Config::read_all(Some(repo))?;
         repo.update_head(
             target,
@@ -946,6 +1086,16 @@ fn identity(config: &Config, role: IdentityRole) -> Result<Identity> {
 }
 fn short_oid(oid: ObjectId) -> String {
     oid.to_hex()[..7].to_owned()
+}
+
+fn trim_message_newlines(mut message: &[u8]) -> &[u8] {
+    while message.first() == Some(&b'\n') {
+        message = &message[1..];
+    }
+    while message.last() == Some(&b'\n') {
+        message = &message[..message.len() - 1];
+    }
+    message
 }
 
 fn subject(message: &[u8]) -> String {

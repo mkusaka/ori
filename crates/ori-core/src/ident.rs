@@ -114,6 +114,35 @@ where
     C: Fn(&str) -> Option<String>,
     H: Fn() -> Option<String>,
 {
+    build_identity_with_config_only(role, environment, config, hostname, true)
+}
+
+pub fn build_reflog_identity<E, C, H>(
+    role: IdentityRole,
+    environment: E,
+    config: C,
+    hostname: H,
+) -> Result<Identity>
+where
+    E: Fn(&str) -> Option<String>,
+    C: Fn(&str) -> Option<String>,
+    H: Fn() -> Option<String>,
+{
+    build_identity_with_config_only(role, environment, config, hostname, false)
+}
+
+fn build_identity_with_config_only<E, C, H>(
+    role: IdentityRole,
+    environment: E,
+    config: C,
+    hostname: H,
+    honor_config_only: bool,
+) -> Result<Identity>
+where
+    E: Fn(&str) -> Option<String>,
+    C: Fn(&str) -> Option<String>,
+    H: Fn() -> Option<String>,
+{
     let label = role.label();
     let prefix = role.config_prefix();
     let env_value = |suffix: &str| environment(&format!("GIT_{label}_{suffix}"));
@@ -128,14 +157,13 @@ where
 
     let environment_email = env_value("EMAIL");
     let explicit_email = environment_email.is_some();
+    let use_config_only = honor_config_only
+        && config("user.useConfigOnly").is_some_and(|value| value.eq_ignore_ascii_case("true"));
     let mut email = environment_email
         .or_else(|| config_value(&format!("{prefix}.email")))
         .or_else(|| config_value("user.email"))
-        .or_else(|| environment("EMAIL"))
+        .or_else(|| (!use_config_only).then(|| environment("EMAIL")).flatten())
         .map(|value| sanitize(&value));
-
-    let use_config_only =
-        config("user.useConfigOnly").is_some_and(|value| value.eq_ignore_ascii_case("true"));
     if email.as_ref().is_none_or(Vec::is_empty) && !explicit_email && !use_config_only {
         let login = environment("USER")
             .or_else(|| environment("USERNAME"))
@@ -259,4 +287,45 @@ fn format_offset(offset: i32) -> String {
     let sign = if offset < 0 { '-' } else { '+' };
     let value = offset.unsigned_abs();
     format!("{sign}{:02}{:02}", value / 60, value % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IdentityRole, build_identity, build_reflog_identity};
+
+    #[test]
+    fn config_only_commits_ignore_the_generic_email_environment_variable() {
+        let environment = |key: &str| match key {
+            "EMAIL" | "USER" => Some("fallback@example.com".to_owned()),
+            _ => None,
+        };
+        let config = |key: &str| match key {
+            "user.name" => Some("Test User".to_owned()),
+            "user.useConfigOnly" => Some("true".to_owned()),
+            _ => None,
+        };
+
+        assert!(
+            build_identity(IdentityRole::Committer, environment, config, || Some(
+                "localhost".to_owned()
+            ),)
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn reflog_identity_can_use_hostname_fallback_with_config_only_enabled() {
+        let environment = |_: &str| None;
+        let config = |key: &str| match key {
+            "user.name" => Some("Test User".to_owned()),
+            "user.useConfigOnly" => Some("true".to_owned()),
+            _ => None,
+        };
+
+        let identity = build_reflog_identity(IdentityRole::Committer, environment, config, || {
+            Some("localhost".to_owned())
+        })
+        .unwrap();
+        assert_eq!(identity.email, b"Test@localhost");
+    }
 }

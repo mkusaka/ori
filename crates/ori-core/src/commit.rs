@@ -68,6 +68,24 @@ impl Repository {
         )
     }
 
+    pub fn log_head_checkout(
+        &self,
+        old: Option<ObjectId>,
+        new: ObjectId,
+        committer: &Identity,
+        from: &str,
+        to: &str,
+    ) -> Result<()> {
+        let policy = FsyncPolicy::load_validated(Some(self))?;
+        let old = old.unwrap_or_else(|| ObjectId::null(self.hash));
+        let message = format!("checkout: moving from {from} to {to}");
+        append_reflog(
+            &self.git_dir.join("logs/HEAD"),
+            &reflog_line(old, new, committer, &message),
+            &policy,
+        )
+    }
+
     /// Update the ref named by HEAD. The write side is intentionally kept in
     /// this one method so refs backend changes remain localized.
     pub fn update_head(&self, new: ObjectId, committer: &Identity, message: &str) -> Result<()> {

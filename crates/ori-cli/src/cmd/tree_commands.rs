@@ -481,7 +481,11 @@ fn format_ls_tree(
                 "path" => output.extend_from_slice(path),
                 "objectsize" | "objectsize:padded" => {
                     if kind != ObjectKind::Blob {
-                        output.push(b'-');
+                        if atom.ends_with(":padded") {
+                            output.extend_from_slice(format!("{:>7}", "-").as_bytes());
+                        } else {
+                            output.push(b'-');
+                        }
                     } else {
                         let size = repo.read_object(&oid)?.data.len();
                         if atom.ends_with(":padded") {

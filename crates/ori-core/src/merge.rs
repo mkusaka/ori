@@ -1483,19 +1483,34 @@ fn directory_will_be_cleared(
 /// Safely apply a merge result to the current index and working tree. Dirty or
 /// untracked obstructions are detected before the first path is changed.
 pub fn apply_worktree_updates(repo: &Repository, result: &MergeResult) -> Result<()> {
-    apply_worktree_updates_inner(repo, result, false)
+    apply_worktree_updates_inner(repo, result, WorktreeUpdateMode::Safe)
 }
 
-/// Apply a merge result while discarding worktree changes, as for an abort or
-/// hard reset.
+/// Apply updates while discarding tracked worktree changes but preserving
+/// untracked files that would otherwise be overwritten.
+pub fn apply_worktree_updates_preserving_untracked(
+    repo: &Repository,
+    result: &MergeResult,
+) -> Result<()> {
+    apply_worktree_updates_inner(repo, result, WorktreeUpdateMode::PreserveUntracked)
+}
+
+/// Apply a merge result while discarding all worktree changes, as for a hard reset.
 pub fn force_apply_worktree_updates(repo: &Repository, result: &MergeResult) -> Result<()> {
-    apply_worktree_updates_inner(repo, result, true)
+    apply_worktree_updates_inner(repo, result, WorktreeUpdateMode::Force)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorktreeUpdateMode {
+    Safe,
+    PreserveUntracked,
+    Force,
 }
 
 fn apply_worktree_updates_inner(
     repo: &Repository,
     result: &MergeResult,
-    force: bool,
+    mode: WorktreeUpdateMode,
 ) -> Result<()> {
     let root = require_worktree(repo)?;
     let index_before = repo.read_index()?;
@@ -1524,7 +1539,7 @@ fn apply_worktree_updates_inner(
                 && path.get(submodule.len()) == Some(&b'/')
         })
     };
-    if !force {
+    if mode != WorktreeUpdateMode::Force {
         let mut blocked = Vec::new();
         for update in &result.worktree_updates {
             if inside_submodule(&update.path) {
@@ -1553,7 +1568,23 @@ fn apply_worktree_updates_inner(
                 match fs::symlink_metadata(path) {
                     Ok(metadata) if path == full => {
                         if let Some(entry) = tracked {
-                            obstructed = !entry_matches_worktree(entry, &full, filemode, symlinks)?;
+                            obstructed = match mode {
+                                WorktreeUpdateMode::Safe => {
+                                    !entry_matches_worktree(entry, &full, filemode, symlinks)?
+                                }
+                                WorktreeUpdateMode::PreserveUntracked
+                                    if metadata.is_dir() && update.entry.is_some() =>
+                                {
+                                    !directory_will_be_cleared(
+                                        &full,
+                                        &update.path,
+                                        &index_before,
+                                        &updates_by_path,
+                                    )?
+                                }
+                                WorktreeUpdateMode::PreserveUntracked => false,
+                                WorktreeUpdateMode::Force => unreachable!(),
+                            };
                         } else if metadata.is_dir() && update.entry.is_some() {
                             obstructed = !directory_will_be_cleared(
                                 &full,
@@ -1583,6 +1614,33 @@ fn apply_worktree_updates_inner(
             }
             if obstructed {
                 blocked.push(update.path.clone());
+            }
+        }
+        for entry in result
+            .index
+            .entries
+            .iter()
+            .filter(|entry| entry.stage() == 0)
+        {
+            if index_before.find(&entry.path, 0).is_some()
+                || index_before.find(&entry.path, 1).is_some()
+                || index_before.find(&entry.path, 2).is_some()
+                || index_before.find(&entry.path, 3).is_some()
+                || updates_by_path.contains_key(entry.path.as_slice())
+            {
+                continue;
+            }
+            let full = worktree_path(root, &entry.path);
+            let Ok(metadata) = fs::symlink_metadata(&full) else {
+                continue;
+            };
+            let obstructed = if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                !directory_will_be_cleared(&full, &entry.path, &index_before, &updates_by_path)?
+            } else {
+                true
+            };
+            if obstructed {
+                blocked.push(entry.path.clone());
             }
         }
         if !blocked.is_empty() {

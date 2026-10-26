@@ -11,7 +11,7 @@ use crate::ObjectId;
 use crate::Result;
 use crate::config::{Config, is_true};
 use crate::fsync::{self, Component as FsyncComponent, Policy as FsyncPolicy};
-use crate::ident::{IdentityRole, build_identity};
+use crate::ident::{IdentityRole, build_reflog_identity};
 use crate::repo::Repository;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -478,11 +478,15 @@ impl Repository {
         if let Some(parent) = log_path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let identity = build_identity(
+        let identity = build_reflog_identity(
             IdentityRole::Committer,
             |key| env::var(key).ok(),
             |key| config.value(key).map(str::to_owned),
-            || env::var("HOSTNAME").ok(),
+            || {
+                env::var("HOSTNAME")
+                    .ok()
+                    .or_else(|| Some("localhost".to_owned()))
+            },
         )?;
         let old_id = ref_oid(old, self.hash).unwrap_or_else(|| ObjectId::null(self.hash));
         let new_id = ref_oid(new, self.hash).unwrap_or_else(|| ObjectId::null(self.hash));

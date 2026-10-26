@@ -290,6 +290,14 @@ pub fn run(args: ParsedArgs) -> Result<()> {
         ));
     }
     targets = reduce_merge_heads(&repo, ours, &targets)?;
+    if strategy.as_deref() == Some("resolve")
+        && targets.len() == 1
+        && ori_core::revision::merge_bases(&repo, &[ours, targets[0]])?.len() > 1
+    {
+        return Err(Error::fatal(
+            "the resolve strategy does not support criss-cross merges",
+        ));
+    }
     if targets.is_empty() {
         if !args.is_set("quiet") {
             println!("Already up to date.");

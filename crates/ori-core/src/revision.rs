@@ -515,7 +515,7 @@ fn reflog_new_oid(repo: &Repository, line: &str) -> Result<ObjectId> {
     ObjectId::from_hex(repo.hash, new)
 }
 
-fn previous_checkout(repo: &Repository, count: usize) -> Result<String> {
+pub fn previous_checkout(repo: &Repository, count: usize) -> Result<String> {
     if count == 0 {
         let head = std::fs::read_to_string(repo.git_dir.join("HEAD"))
             .map_err(|error| Error::fatal(error.to_string()))?;
