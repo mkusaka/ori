@@ -1,3 +1,4 @@
+use ori_core::config::{Config, is_true};
 use ori_core::packfile::{PackInputObject, PackWriteOptions, PackWriter};
 use ori_core::repo::Repository;
 use ori_core::{Error, Result};
@@ -8,7 +9,7 @@ use super::options::{DeclarativeOption as Opt, ParsedArgs};
 use super::pack_support::{loose_ids, packed_ids, write_pack_pair};
 
 pub(super) const USAGE: &str =
-    "usage: git repack [-a | -A] [-d] [-f] [-F] [-l] [-q] [--window=<n>] [--depth=<n>]";
+    "usage: git repack [-a | -A] [-d] [-f] [-F] [-l] [-q] [-b] [-m] [--window=<n>] [--depth=<n>]";
 pub(super) const OPTIONS: &[Opt] = &[
     Opt::boolean(Some('a'), "all", false, "pack all referenced objects"),
     Opt::optional(
@@ -35,14 +36,20 @@ pub(super) const OPTIONS: &[Opt] = &[
         "preserve unreachable objects",
     ),
     Opt::boolean(None, "cruft", false, "pack unreachable objects separately"),
-    Opt::boolean(None, "write-midx", false, "write a multi-pack-index"),
+    Opt::boolean(Some('m'), "write-midx", true, "write a multi-pack-index"),
     Opt::boolean(
         None,
         "keep-largest-pack",
         false,
         "keep the largest existing pack",
     ),
-    Opt::boolean(None, "write-bitmap-index", false, "write a bitmap index"),
+    Opt::boolean(
+        Some('b'),
+        "write-bitmap-index",
+        true,
+        "write a bitmap index",
+    ),
+    Opt::boolean(None, "path-walk", true, "enumerate objects by path"),
     Opt::integer(None, "window", "n", true, "delta compression window size"),
     Opt::integer(None, "depth", "n", true, "maximum delta depth"),
     Opt::boolean(Some('h'), "help", false, "show the help"),
@@ -52,14 +59,32 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     if parsed.is_set("help") {
         return Err(Error::UsageHelp(format!("{USAGE}\n")));
     }
-    if parsed.is_set("write-bitmap-index") {
-        return Err(Error::fatal("bitmap index writing is not supported"));
-    }
     if parsed.is_set("cruft") && parsed.is_set("keep-unreachable") {
         return Err(Error::fatal("--cruft and -k are incompatible"));
     }
     let repo = Repository::discover()?;
     super::pack_support::ensure_ref_integrity(&repo)?;
+    let config = Config::read_all(Some(&repo))?;
+    let bitmap_requested = parsed.boolean("write-bitmap-index").unwrap_or_else(|| {
+        config
+            .value("repack.writeBitmaps")
+            .or_else(|| config.value("pack.writeBitmaps"))
+            .map(is_true)
+            .unwrap_or_else(|| repo.is_bare())
+    });
+    let has_kept_pack = repo
+        .objects_dir()
+        .join("pack")
+        .read_dir()
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "keep"));
+    let split_pack_limit = config
+        .value("pack.packSizeLimit")
+        .is_some_and(|value| !matches!(value.trim(), "0" | "0k" | "0m" | "0g"));
+    let bitmap_enabled = bitmap_requested && !has_kept_pack && !split_pack_limit;
     let packed = packed_ids(&repo)?;
     let loose = loose_ids(&repo)?;
     // `gc` combines `--all` with `--cruft`; include unreachable objects too.
@@ -125,6 +150,9 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         let parsed_pack = super::pack_support::parse_pack(&repo, &bytes)?;
         let base = pack_dir.join(format!("pack-{}", parsed_pack.checksum));
         let (checksum, pack_path, _) = write_pack_pair(&repo, &base, &bytes)?;
+        if bitmap_enabled && !parsed.is_set("write-midx") {
+            super::pack_support::write_pack_bitmap(&repo, &base, &parsed_pack)?;
+        }
         new_pack = Some((checksum, pack_path));
     }
     if parsed.is_set("delete-redundant") {
@@ -142,9 +170,35 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     if parsed.is_set("write-midx") {
         let mut args = ParsedArgs::default();
         args.arguments.push("write".into());
+        if bitmap_enabled {
+            args.options.push(super::options::ParsedOption {
+                name: "bitmap".into(),
+                value: None,
+                negated: false,
+            });
+        }
         super::multi_pack_index::run(args)?;
     }
+    if !bitmap_enabled {
+        remove_bitmap_files(&repo.objects_dir().join("pack"))?;
+    }
     super::pack_support::write_pack_info(&repo)?;
+    Ok(())
+}
+
+fn remove_bitmap_files(directory: &std::path::Path) -> Result<()> {
+    if !directory.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "bitmap")
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
     Ok(())
 }
 
@@ -186,6 +240,7 @@ fn remove_redundant_packs(
             let _ = fs::remove_file(&idx);
             let _ = fs::remove_file(idx.with_extension("pack"));
             let _ = fs::remove_file(idx.with_extension("rev"));
+            let _ = fs::remove_file(idx.with_extension("bitmap"));
         }
     }
     Ok(())
