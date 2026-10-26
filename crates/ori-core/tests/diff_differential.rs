@@ -91,9 +91,12 @@ fn blame_edit_ranges_bound_trace_memory_for_large_reorders() {
         .map(|line| format!("line-{line:05}\n"))
         .collect::<String>();
     let started = std::time::Instant::now();
-    let edits =
-        diff::edit_ranges_for_blame(old.as_bytes(), new.as_bytes(), &DiffOptions::default())
-            .expect("text diff should produce edit ranges");
+    let options = DiffOptions {
+        context: 0,
+        ..DiffOptions::default()
+    };
+    let edits = diff::edit_ranges(old.as_bytes(), new.as_bytes(), &options)
+        .expect("text diff should produce edit ranges");
     assert!(!edits.is_empty());
     assert!(
         started.elapsed() < std::time::Duration::from_secs(10),

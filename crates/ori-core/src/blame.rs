@@ -193,6 +193,7 @@ pub fn blame(
     );
 
     let diff_options = DiffOptions {
+        context: 0,
         indent_heuristic,
         whitespace: if ignore_whitespace {
             Whitespace::IgnoreAll
@@ -244,7 +245,7 @@ pub fn blame(
                         if let Entry::Vacant(entry) = line_maps.entry(key) {
                             let old = read_blob(repo, parent_blob, &mut blob_contents)?;
                             let new = read_blob(repo, current_blob, &mut blob_contents)?;
-                            let edits = diff::edit_ranges_for_blame(&old, &new, &diff_options);
+                            let edits = diff::edit_ranges(&old, &new, &diff_options);
                             let map =
                                 edits.map(|edits| LineMap::new(&old, &new, &edits, find_moves));
                             entry.insert(map);
@@ -573,7 +574,7 @@ mod tests {
             "moved block gamma has enough alphanumeric characters\n",
         );
         let options = DiffOptions::default();
-        let edits = diff::edit_ranges_for_blame(old.as_bytes(), new.as_bytes(), &options).unwrap();
+        let edits = diff::edit_ranges(old.as_bytes(), new.as_bytes(), &options).unwrap();
         let map = LineMap::new(old.as_bytes(), new.as_bytes(), &edits, true);
         assert_eq!(map.old_line(1), Some(4), "edits: {edits:?}, map: {map:?}");
         assert_eq!(map.old_line(2), Some(5), "edits: {edits:?}, map: {map:?}");
