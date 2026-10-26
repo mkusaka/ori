@@ -35,6 +35,31 @@ fn describe_all_keeps_reference_namespace_in_the_name() {
 }
 
 #[test]
+fn describe_all_counts_the_commit_set_difference_across_merges() {
+    let t = committed_repo();
+    t.fixture("repo", &["branch", "side"]);
+    t.write("repo/root.txt", b"side one\n");
+    t.fixture("repo", &["commit", "-qam", "side one"]);
+    t.write("repo/root.txt", b"side two\n");
+    t.fixture("repo", &["commit", "-qam", "side two"]);
+    t.fixture("repo", &["tag", "side-point"]);
+    t.fixture("repo", &["checkout", "-q", "main"]);
+    t.write("repo/root.txt", b"main point\n");
+    t.fixture("repo", &["commit", "-qam", "main point"]);
+    t.fixture("repo", &["tag", "main-point"]);
+    t.fixture(
+        "repo",
+        &["merge", "--no-ff", "-q", "side", "-m", "merge side"],
+    );
+    t.write("repo/root.txt", b"after merge\n");
+    t.fixture("repo", &["commit", "-qam", "after merge"]);
+    t.fixture("repo", &["checkout", "-q", "--detach", "HEAD"]);
+    t.fixture("repo", &["branch", "-D", "main"]);
+    t.fixture("repo", &["branch", "-D", "side"]);
+    t.both("repo", &["describe", "--all", "HEAD"]);
+}
+
+#[test]
 fn shortlog_accepts_revision_ranges() {
     let t = committed_repo();
     t.write("repo/root.txt", b"second\n");
@@ -92,6 +117,7 @@ fn name_rev_and_merge_base_share_ancestor_walks() {
     t.write("repo/side.txt", b"side\n");
     t.fixture("repo", &["add", "side.txt"]);
     t.fixture("repo", &["commit", "-q", "-m", "side tip"]);
+    t.fixture("repo", &["commit-graph", "write", "--reachable"]);
     t.both("repo", &["name-rev", "HEAD~1"]);
     t.both("repo", &["merge-base", "main", "side"]);
 }

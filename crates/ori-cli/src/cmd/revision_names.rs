@@ -256,7 +256,8 @@ pub fn describe(parsed: ParsedArgs) -> Result<()> {
         for (refname, ref_oid) in &refs {
             let is_tag = refname.starts_with("refs/tags/");
             let ref_object = repo.read_object(ref_oid)?;
-            if (!all && !is_tag) || (!tags && is_tag && ref_object.kind != ObjectKind::Tag) {
+            if (!all && !is_tag) || (!all && !tags && is_tag && ref_object.kind != ObjectKind::Tag)
+            {
                 continue;
             }
             if !is_tag && !all {
