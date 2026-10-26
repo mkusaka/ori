@@ -6,6 +6,8 @@
 //! hook and do not abort traversal; failures opening the work-tree root remain
 //! errors.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -112,6 +114,54 @@ struct Summary {
     unreadable: bool,
 }
 
+struct IndexPaths {
+    exact: HashSet<Vec<u8>>,
+    gitlinks: HashSet<Vec<u8>>,
+    tracked_directories: HashSet<Vec<u8>>,
+    ignore_case: bool,
+}
+
+impl IndexPaths {
+    fn new(index: &[IndexEntry], ignore_case: bool) -> Self {
+        let mut paths = Self {
+            exact: HashSet::with_capacity(index.len()),
+            gitlinks: HashSet::new(),
+            tracked_directories: HashSet::new(),
+            ignore_case,
+        };
+        for entry in index {
+            let path = canonical_path(&entry.path, ignore_case);
+            paths.exact.insert(path.clone());
+            if entry.mode == 0o160000 {
+                paths.gitlinks.insert(path.clone());
+            }
+            for (at, byte) in path.iter().enumerate() {
+                if *byte == b'/' {
+                    paths.tracked_directories.insert(path[..at].to_vec());
+                }
+            }
+        }
+        paths
+    }
+
+    fn classify(&self, path: &[u8]) -> (bool, bool, bool) {
+        let key = canonical_path(path, self.ignore_case);
+        (
+            self.exact.contains(&key),
+            self.gitlinks.contains(&key),
+            self.tracked_directories.contains(&key),
+        )
+    }
+}
+
+fn canonical_path(path: &[u8], ignore_case: bool) -> Vec<u8> {
+    if ignore_case {
+        path.iter().map(u8::to_ascii_lowercase).collect()
+    } else {
+        path.to_vec()
+    }
+}
+
 /// Walk a work tree once, classifying every visited entry against the index and
 /// ignore rules. The ignore provider/options may be omitted for callers such
 /// as directory-to-directory diff that only need filesystem kinds.
@@ -127,11 +177,12 @@ where
     W: FnMut(&[u8], &io::Error),
 {
     let mut entries = Vec::new();
+    let index_paths = IndexPaths::new(index, options.ignore_case);
     walk_directory(
         root,
         root,
         &mut Vec::new(),
-        index,
+        &index_paths,
         ignore_files,
         ignore_options,
         options,
@@ -176,7 +227,7 @@ fn walk_directory<W>(
     root: &Path,
     directory: &Path,
     prefix: &mut Vec<u8>,
-    index: &[IndexEntry],
+    index_paths: &IndexPaths,
     ignore_files: Option<&dyn IgnoreFileProvider>,
     ignore_options: Option<&IgnoreOptions>,
     options: WalkOptions<'_>,
@@ -215,12 +266,7 @@ where
         prefix.extend_from_slice(os_bytes(&name));
         let path = child.path();
         let metadata = fs::symlink_metadata(&path)?;
-        let exact = index
-            .iter()
-            .any(|item| paths_equal(&item.path, prefix, options.ignore_case));
-        let indexed_gitlink = index.iter().any(|item| {
-            item.mode == 0o160000 && paths_equal(&item.path, prefix, options.ignore_case)
-        });
+        let (exact, indexed_gitlink, tracked_descendant) = index_paths.classify(prefix);
         let is_directory = metadata.is_dir();
         let is_nested_repository = is_directory
             && path.join(".git").exists()
@@ -236,22 +282,18 @@ where
         } else {
             EntryKind::File
         };
-        let tracked_descendant = index.iter().any(|item| {
-            item.path.len() > prefix.len()
-                && path_starts_with(&item.path, prefix, options.ignore_case)
-                && item.path.get(prefix.len()) == Some(&b'/')
-        });
-        let ignored = ignore_files
-            .zip(ignore_options)
-            .and_then(|(files, ignore)| {
-                check_ignore(
-                    files,
-                    prefix,
-                    kind == EntryKind::Directory || kind == EntryKind::Gitlink,
-                    ignore,
-                )
-            })
-            .is_some_and(|matched| matched.ignored);
+        let ignored = !exact
+            && ignore_files
+                .zip(ignore_options)
+                .and_then(|(files, ignore)| {
+                    check_ignore(
+                        files,
+                        prefix,
+                        kind == EntryKind::Directory || kind == EntryKind::Gitlink,
+                        ignore,
+                    )
+                })
+                .is_some_and(|matched| matched.ignored);
 
         if kind == EntryKind::Directory {
             let position = output.len();
@@ -286,7 +328,7 @@ where
                     root,
                     &path,
                     prefix,
-                    index,
+                    index_paths,
                     ignore_files,
                     ignore_options,
                     options,
@@ -447,45 +489,36 @@ fn path_below(path: &[u8], parent: &[u8]) -> bool {
     path.len() > parent.len() && path.starts_with(parent) && path.get(parent.len()) == Some(&b'/')
 }
 
-fn paths_equal(left: &[u8], right: &[u8], ignore_case: bool) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    if ignore_case {
-        left.iter()
-            .zip(right)
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-    } else {
-        left == right
-    }
-}
-
-fn path_starts_with(path: &[u8], prefix: &[u8], ignore_case: bool) -> bool {
-    if path.len() < prefix.len() {
-        return false;
-    }
-    paths_equal(&path[..prefix.len()], prefix, ignore_case)
-}
-
 /// A filesystem-backed ignore provider for core work-tree operations.
 pub struct WorktreeIgnoreFiles {
     root: PathBuf,
+    cache: RefCell<HashMap<Vec<u8>, Option<Vec<u8>>>>,
 }
 
 impl WorktreeIgnoreFiles {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            cache: RefCell::new(HashMap::new()),
+        }
     }
 }
 
 impl IgnoreFileProvider for WorktreeIgnoreFiles {
     fn read_ignore_file(&self, path: &[u8]) -> Option<Vec<u8>> {
+        if let Some(contents) = self.cache.borrow().get(path) {
+            return contents.clone();
+        }
         let relative = worktree_path(Path::new(""), path);
-        let path = if relative.is_absolute() {
+        let file = if relative.is_absolute() {
             relative
         } else {
             self.root.join(relative)
         };
-        fs::read(path).ok()
+        let contents = fs::read(file).ok();
+        self.cache
+            .borrow_mut()
+            .insert(path.to_vec(), contents.clone());
+        contents
     }
 }
