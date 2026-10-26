@@ -82,6 +82,12 @@ pub(super) const CHECKOUT_OPTIONS: &[Opt] = &[
     Opt::string(None, "track", "mode", true, "set up tracking mode"),
     Opt::boolean(
         None,
+        "no-track",
+        false,
+        "do not set up tracking configuration",
+    ),
+    Opt::boolean(
+        None,
         "merge",
         false,
         "perform a 3-way merge with the new branch",
@@ -150,6 +156,12 @@ pub(super) const SWITCH_OPTIONS: &[Opt] = &[
         "update submodules recursively",
     ),
     Opt::string(None, "track", "mode", true, "set up tracking mode"),
+    Opt::boolean(
+        None,
+        "no-track",
+        false,
+        "do not set up tracking configuration",
+    ),
     Opt::string(None, "orphan", "new-branch", false, "new unparented branch"),
 ];
 
@@ -516,6 +528,19 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         }
         target
     };
+    let tracking = if let Some((name, _)) = &create {
+        let startpoint = positionals.first().unwrap_or(&default_start);
+        super::branch::branch_tracking_configuration(
+            &repo,
+            name,
+            startpoint,
+            parsed.is_set("track"),
+            parsed.value("track").and_then(|value| value.to_str()),
+            parsed.is_set("no-track"),
+        )?
+    } else {
+        None
+    };
     let target_entries = repo.read_tree_entries(&target.to_hex())?;
     let old_map = entry_map(&old_entries);
     let new_map = entry_map(&target_entries);
@@ -630,6 +655,10 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
     repo.write_index(&new_index)?;
     if let Some((name, replace)) = &create {
         repo.create_branch_ref(name, target, *replace)?;
+        if let Some((remote, merges, label)) = tracking {
+            super::branch::write_branch_tracking(&repo, name, &remote, &merges)?;
+            println!("branch '{name}' set up to track '{label}'.");
+        }
     }
     let stay_on_current_head =
         checkout && !detach && create.is_none() && target_name == "HEAD" && old_oid == Some(target);

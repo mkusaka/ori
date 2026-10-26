@@ -98,3 +98,6 @@ t7201-co.sh	3	tracked real regressions after the FIX15/D1 merges, owner FIX18 (.
 t7416-submodule-dash-url.sh	15	tracked real regressions after the FIX15/D1 merges, owner FIX18 (.audit/briefs/fix18.md); vacuous losses also pass with the null candidate
 t8001-annotate.sh	38-42,45-46,56-57,72-73,76,107-113	tracked real regressions after the FIX15/D1 merges, owner FIX18 (.audit/briefs/fix18.md); vacuous losses also pass with the null candidate
 t5621-clone-revision.sh	13	vacuous: also passes with the null candidate
+t5558-clone-bundle-uri.sh	10	T1 transport brief explicitly defers bundle URI downloads; ori rejects these requests cleanly.
+t1507-rev-parse-upstream.sh	8	vacuous: this test also passes with the null candidate, so its prior test_must_fail pass did not exercise ori.
+t5815-submodule-protos.sh	4	vacuous: this test also passes with the null candidate, so its prior test_must_fail pass did not exercise ori.

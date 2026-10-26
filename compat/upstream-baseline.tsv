@@ -134,7 +134,7 @@ t1503-rev-parse-verify.sh	9	12	1-2,4,6,8-12
 t1504-ceiling-dirs.sh	44	44	1-44
 t1505-rev-parse-last.sh	7	7	1-7
 t1506-rev-parse-diagnosis.sh	7	30	1-2,4,23-24,26-27
-t1507-rev-parse-upstream.sh	7	29	8,10,12,20,24,28-29
+t1507-rev-parse-upstream.sh	6	29	10,12,20,24,28-29
 t1508-at-combinations.sh	18	35	2-4,8-9,17-20,22,25,27-29,31-34
 t1510-repo-setup.sh	11	109	5,20,31,42,52-53,56,65,77,87,103
 t1511-rev-parse-caret.sh	10	17	1-6,8-9,13-14
@@ -551,7 +551,6 @@ t5547-push-quarantine.sh	6	7	1-6
 t5548-push-porcelain.sh	2	12	1,8
 t5553-set-upstream.sh	6	21	1-3,6,10-11
 t5555-http-smart-common.sh	3	10	1,4-5
-t5558-clone-bundle-uri.sh	1	21	10
 t5560-http-backend-noserver.sh	2	14	1,14
 t5562-http-backend-content-length.sh	4	16	1-3,6
 t5566-push-group.sh	1	9	1
@@ -590,7 +589,7 @@ t5802-connect-helper.sh	2	8	1,6
 t5810-proto-disable-local.sh	52	52	1-52
 t5813-proto-disable-ssh.sh	32	81	1-2,8-9,13-15,21,25-27,33-34,38-40,46,50-52,58-59,63-65,71,75-80
 t5814-proto-disable-ext.sh	11	27	1-2,8-9,13-15,21,25-27
-t5815-submodule-protos.sh	6	8	1-2,4-6,8
+t5815-submodule-protos.sh	5	8	1-2,5-6,8
 t6000-rev-list-misc.sh	7	24	1,5-6,8,15-17
 t6001-rev-list-graft.sh	3	14	1-2,6
 t6002-rev-list-bisect.sh	2	53	46,50
