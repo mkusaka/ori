@@ -783,6 +783,18 @@ impl Service {
     }
 }
 
+fn apply_protocol_config(command: &mut Command, config: &Config) {
+    match config.value("protocol.version") {
+        Some("2") => {
+            command.env("GIT_PROTOCOL", "version=2");
+        }
+        Some(_) => {
+            command.env_remove("GIT_PROTOCOL");
+        }
+        None => {}
+    }
+}
+
 /// Spawn a selected remote service. The caller chooses the service executable;
 /// no implicit `git` fallback is performed.
 pub fn spawn_remote_service(
@@ -810,6 +822,7 @@ pub fn spawn_remote_service(
                     Service::ReceivePack => "receive-pack",
                 });
             }
+            apply_protocol_config(&mut command, config);
             command
                 .arg(path)
                 .stdin(Stdio::piped())
@@ -827,6 +840,7 @@ pub fn spawn_remote_service(
             {
                 command.env("GIT_PROTOCOL", protocol);
             }
+            apply_protocol_config(&mut command, config);
             command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -891,9 +905,12 @@ fn peeled_target(repo: &Repository, mut oid: ObjectId) -> Option<ObjectId> {
 }
 
 pub fn advertised_refs(repo: &Repository) -> Result<Vec<AdvertisedRef>> {
+    let config = Config::read_all(Some(repo))?;
+    let hidden = |name: &str| ref_is_hidden(&config, name);
     let mut refs = Vec::new();
     let head_target = ref_symref(repo, "HEAD");
-    if let Ok(oid) = repo.resolve_ref("HEAD") {
+    let hidden_head = hidden("HEAD") || head_target.as_deref().is_some_and(hidden);
+    if !hidden_head && let Ok(oid) = repo.resolve_ref("HEAD") {
         refs.push(AdvertisedRef {
             name: "HEAD".into(),
             oid,
@@ -902,6 +919,9 @@ pub fn advertised_refs(repo: &Repository) -> Result<Vec<AdvertisedRef>> {
         });
     }
     for (name, oid) in repo.enumerate_refs()? {
+        if hidden(&name) {
+            continue;
+        }
         refs.push(AdvertisedRef {
             name,
             oid,
@@ -917,9 +937,47 @@ pub fn advertised_refs(repo: &Repository) -> Result<Vec<AdvertisedRef>> {
     Ok(refs)
 }
 
+fn ref_is_hidden(config: &Config, name: &str) -> bool {
+    ref_is_hidden_by(config, &["transfer.hiderefs", "uploadpack.hiderefs"], name)
+}
+
+fn ref_is_hidden_by(config: &Config, keys: &[&str], name: &str) -> bool {
+    let rules = config
+        .entries
+        .iter()
+        .filter(|entry| {
+            keys.iter().any(|key| {
+                entry
+                    .section
+                    .eq_ignore_ascii_case(key.split('.').next().unwrap_or_default())
+                    && entry
+                        .key
+                        .eq_ignore_ascii_case(key.split('.').nth(1).unwrap_or_default())
+            })
+        })
+        .filter_map(|entry| entry.value.as_deref())
+        .collect::<Vec<_>>();
+    let mut winning_rule = None;
+    for (order, rule) in rules.iter().enumerate() {
+        let (hidden, prefix) = rule
+            .strip_prefix('!')
+            .map_or((true, *rule), |prefix| (false, prefix));
+        if prefix.is_empty() || !name.starts_with(prefix) {
+            continue;
+        }
+        let specificity = prefix.len();
+        if winning_rule.is_none_or(|(best, best_order, _)| {
+            specificity > best || (specificity == best && order > best_order)
+        }) {
+            winning_rule = Some((specificity, order, hidden));
+        }
+    }
+    winning_rule.is_some_and(|(_, _, hidden)| hidden)
+}
+
 pub fn advertise_upload_pack(repo: &Repository, protocol_v2: bool) -> Result<Vec<u8>> {
     if protocol_v2 {
-        return encode_v2_capabilities(repo.hash);
+        return encode_v2_capabilities(repo);
     }
     let refs = advertised_refs(repo)?;
     let symref = refs
@@ -988,16 +1046,23 @@ fn validate_advertised_hash(capabilities: &[String], hash: HashKind) -> Result<(
     }
 }
 
-fn encode_v2_capabilities(hash: HashKind) -> Result<Vec<u8>> {
-    encode_packets(&[
+fn encode_v2_capabilities(repo: &Repository) -> Result<Vec<u8>> {
+    let mut packets = vec![
         Packet::Data(b"version 2\n".to_vec()),
         Packet::Data(b"agent=ori/0.1\n".to_vec()),
-        Packet::Data(format!("object-format={}\n", hash_name(hash)).into_bytes()),
+        Packet::Data(format!("object-format={}\n", hash_name(repo.hash)).into_bytes()),
         Packet::Data(b"ls-refs\n".to_vec()),
         Packet::Data(b"fetch=shallow wait-for-done include-tag no-progress ofs-delta\n".to_vec()),
         Packet::Data(b"object-info\n".to_vec()),
-        Packet::Flush,
-    ])
+    ];
+    if Config::read_all(Some(repo))?
+        .value("uploadpack.advertiseBundleURIs")
+        .is_some_and(is_true)
+    {
+        packets.push(Packet::Data(b"bundle-uri\n".to_vec()));
+    }
+    packets.push(Packet::Flush);
+    encode_packets(&packets)
 }
 
 pub fn parse_ref_advertisement(
@@ -1033,9 +1098,13 @@ pub fn parse_ref_advertisement(
             continue;
         }
         let oid = ObjectId::from_hex(hash, oid_text)?;
-        let name = std::str::from_utf8(&data[space + 1..])
+        let fields = std::str::from_utf8(&data[space + 1..])
             .map_err(|_| "invalid ref name")?
-            .to_owned();
+            .split_ascii_whitespace()
+            .collect::<Vec<_>>();
+        let Some(name) = fields.first() else {
+            continue;
+        };
         if let Some(base) = name.strip_suffix("^{}") {
             if let Some(reference) = refs
                 .iter_mut()
@@ -1045,18 +1114,28 @@ pub fn parse_ref_advertisement(
             }
             continue;
         }
+        let symref_target = fields
+            .iter()
+            .find_map(|field| field.strip_prefix("symref-target:"))
+            .map(str::to_owned);
+        let peeled = fields
+            .iter()
+            .find_map(|field| field.strip_prefix("peeled:"))
+            .and_then(|value| ObjectId::from_hex(hash, value).ok());
         refs.push(AdvertisedRef {
-            name,
+            name: (*name).to_owned(),
             oid,
-            peeled: None,
-            symref_target: None,
+            peeled,
+            symref_target,
         });
     }
     for capability in &caps {
-        if let Some(value) = capability.strip_prefix("symref=HEAD:")
-            && let Some(head) = refs.iter_mut().find(|reference| reference.name == "HEAD")
+        if let Some((name, target)) = capability
+            .strip_prefix("symref=")
+            .and_then(|value| value.split_once(':'))
+            && let Some(reference) = refs.iter_mut().find(|reference| reference.name == name)
         {
-            head.symref_target = Some(value.to_owned());
+            reference.symref_target = Some(target.to_owned());
         }
     }
     Ok((refs, caps))
@@ -1064,6 +1143,36 @@ pub fn parse_ref_advertisement(
 
 fn parse_oid_text(text: &str, hash: HashKind) -> Result<ObjectId> {
     ObjectId::from_hex(hash, text)
+}
+
+fn upload_pack_reachable_objects(
+    repo: &Repository,
+    advertised: &HashSet<ObjectId>,
+) -> Result<HashSet<ObjectId>> {
+    let starts = advertised.iter().copied().collect::<Vec<_>>();
+    Ok(collect_reachable_objects(repo, &starts, &HashSet::new())?
+        .into_keys()
+        .collect())
+}
+
+fn upload_pack_allows_want(
+    repo: &Repository,
+    want: ObjectId,
+    advertised: &HashSet<ObjectId>,
+    config: &Config,
+    reachable_objects: &HashSet<ObjectId>,
+) -> bool {
+    if advertised.contains(&want) || repo.hash != HashKind::Sha1 {
+        return advertised.contains(&want);
+    }
+    config
+        .value("uploadpack.allowAnySHA1InWant")
+        .is_some_and(is_true)
+        && repo.read_object(&want).is_ok()
+        || config
+            .value("uploadpack.allowReachableSHA1InWant")
+            .is_some_and(is_true)
+            && reachable_objects.contains(&want)
 }
 
 fn object_references(repo: &Repository, object: &GitObject) -> Result<Vec<ObjectId>> {
@@ -1111,6 +1220,8 @@ fn collect_reachable_limited(
     starts: &[ObjectId],
     stop_commits: &HashSet<ObjectId>,
     max_commit_depth: Option<usize>,
+    shallow_since: Option<i64>,
+    excluded_commits: &HashSet<ObjectId>,
 ) -> Result<(BTreeMap<ObjectId, GitObject>, Vec<ObjectId>)> {
     let mut pending = starts
         .iter()
@@ -1122,7 +1233,7 @@ fn collect_reachable_limited(
     while let Some((oid, depth)) = pending.pop() {
         let object = repo.read_object(&oid)?;
         if object.kind == ObjectKind::Commit {
-            if stop_commits.contains(&oid) {
+            if stop_commits.contains(&oid) || excluded_commits.contains(&oid) {
                 continue;
             }
             let depth = depth.unwrap_or(1);
@@ -1131,18 +1242,31 @@ fn collect_reachable_limited(
             }
             visited_depth.insert(oid, depth);
             let commit = Commit::parse(&object.data, repo.hash)?;
+            if shallow_since.is_some_and(|since| commit.committer.date.timestamp < since) {
+                continue;
+            }
             pending.push((commit.tree, None));
-            if max_commit_depth.is_some_and(|limit| depth >= limit) {
-                if !commit.parents.is_empty() {
-                    shallow.insert(oid);
+            let mut stopped = false;
+            for parent in commit.parents {
+                let excluded = excluded_commits.contains(&parent);
+                let before_since = if let Some(since) = shallow_since {
+                    repo.read_object(&parent).is_ok_and(|parent| {
+                        parent.kind == ObjectKind::Commit
+                            && Commit::parse(&parent.data, repo.hash)
+                                .is_ok_and(|commit| commit.committer.date.timestamp < since)
+                    })
+                } else {
+                    false
+                };
+                if excluded || before_since || max_commit_depth.is_some_and(|limit| depth >= limit)
+                {
+                    stopped = true;
+                } else {
+                    pending.push((parent, Some(depth + 1)));
                 }
-            } else {
-                pending.extend(
-                    commit
-                        .parents
-                        .into_iter()
-                        .map(|parent| (parent, Some(depth + 1))),
-                );
+            }
+            if stopped || max_commit_depth.is_some_and(|limit| depth >= limit) {
+                shallow.insert(oid);
             }
             objects.insert(oid, object);
         } else {
@@ -1175,7 +1299,16 @@ fn create_pack(
     haves: &[ObjectId],
     include_tags: bool,
 ) -> Result<Vec<u8>> {
-    create_pack_limited(repo, wants, haves, include_tags, None).map(|(pack, _)| pack)
+    create_pack_limited(
+        repo,
+        wants,
+        haves,
+        include_tags,
+        None,
+        None,
+        &HashSet::new(),
+    )
+    .map(|(pack, _)| pack)
 }
 
 fn create_pack_limited(
@@ -1184,9 +1317,18 @@ fn create_pack_limited(
     haves: &[ObjectId],
     include_tags: bool,
     max_commit_depth: Option<usize>,
+    shallow_since: Option<i64>,
+    excluded_commits: &HashSet<ObjectId>,
 ) -> Result<(Vec<u8>, Vec<ObjectId>)> {
     let common = common_commits(repo, haves)?;
-    let (mut objects, shallow) = collect_reachable_limited(repo, wants, &common, max_commit_depth)?;
+    let (mut objects, shallow) = collect_reachable_limited(
+        repo,
+        wants,
+        &common,
+        max_commit_depth,
+        shallow_since,
+        excluded_commits,
+    )?;
     if include_tags {
         for reference in advertised_refs(repo)?
             .into_iter()
@@ -1255,6 +1397,32 @@ fn upload_pack_error(line: &[u8]) -> Error {
     }
 }
 
+fn negotiation_haves(repo: &Repository, options: &FetchPackOptions) -> Result<Vec<ObjectId>> {
+    let mut tips = if options.restrict_negotiation
+        || options.negotiation_algorithm.as_deref() == Some("noop")
+    {
+        Vec::new()
+    } else {
+        let config = Config::read_all(Some(repo))?;
+        repo.enumerate_refs()?
+            .into_iter()
+            .filter(|(name, _)| {
+                !ref_is_hidden_by(&config, &["fetch.hiderefs", "transfer.hiderefs"], name)
+            })
+            .map(|(_, oid)| oid)
+            .collect()
+    };
+    if options.restrict_negotiation {
+        tips.extend(options.negotiation_tips.iter().copied());
+    }
+    tips.extend(options.negotiation_include.iter().copied());
+    let mut haves = reachable_commit_ids(repo, &tips)?
+        .into_iter()
+        .collect::<Vec<_>>();
+    haves.sort_unstable();
+    Ok(haves)
+}
+
 fn reachable_commit_ids(repo: &Repository, starts: &[ObjectId]) -> Result<HashSet<ObjectId>> {
     let mut ids = HashSet::new();
     let mut pending = starts.to_vec();
@@ -1274,6 +1442,19 @@ fn reachable_commit_ids(repo: &Repository, starts: &[ObjectId]) -> Result<HashSe
     Ok(ids)
 }
 
+fn resolve_shallow_excludes(repo: &Repository, names: &[String]) -> Result<HashSet<ObjectId>> {
+    let mut starts = Vec::new();
+    for name in names {
+        let oid = repo
+            .resolve_ref(name)
+            .or_else(|_| repo.resolve_ref(&format!("refs/heads/{name}")))
+            .or_else(|_| repo.resolve_ref(&format!("refs/tags/{name}")))
+            .map_err(|_| format!("no such ref '{name}'"))?;
+        starts.push(oid);
+    }
+    reachable_commit_ids(repo, &starts)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct UploadPackOptions {
     pub protocol_v2: bool,
@@ -1289,6 +1470,8 @@ pub fn serve_upload_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>> {
     let mut filter_requested = false;
     let mut depth = None;
     let mut deepen_since = None;
+    let mut shallow_excludes = Vec::new();
+    let mut client_shallow = BTreeSet::new();
     for packet in packets {
         let Packet::Data(data) = packet else { continue };
         let (command, caps) = if let Some(nul) = data.iter().position(|b| *b == 0) {
@@ -1324,19 +1507,21 @@ pub fn serve_upload_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>> {
                     .parse::<i64>()
                     .map_err(|_| "invalid deepen-since date")?,
             );
+        } else if let Some(reference) = text.strip_prefix("deepen-not ") {
+            shallow_excludes.push(reference.to_owned());
         } else if text.starts_with("deepen-") {
             return encode_packets(&[Packet::Data(
                 b"ERR only depth-based shallow fetches are supported\n".to_vec(),
             )]);
-        } else if text.starts_with("shallow ") {
-            // Existing client boundaries are accounted for through the have list.
+        } else if let Some(oid) = text.strip_prefix("shallow ") {
+            client_shallow.insert(parse_oid_text(oid, repo.hash)?);
         } else if text.starts_with("done") { /* complete negotiation */
         } else if caps && !command.starts_with(b"want ") {
             return Err("invalid capability request".into());
         }
     }
     if wants.is_empty() {
-        return Err("upload-pack request contains no want".into());
+        return Ok(Vec::new());
     }
     if let Some(unknown) = capabilities.iter().find(|cap| {
         !matches!(
@@ -1355,8 +1540,17 @@ pub fn serve_upload_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>> {
         )]);
     }
     let advertised: HashSet<ObjectId> = advertised_refs(repo)?.into_iter().map(|r| r.oid).collect();
+    let config = Config::read_all(Some(repo))?;
+    let reachable_objects = if config
+        .value("uploadpack.allowReachableSHA1InWant")
+        .is_some_and(is_true)
+    {
+        upload_pack_reachable_objects(repo, &advertised)?
+    } else {
+        HashSet::new()
+    };
     for want in &wants {
-        if !advertised.contains(want) {
+        if !upload_pack_allows_want(repo, *want, &advertised, &config, &reachable_objects) {
             return encode_packets(&[Packet::Data(
                 format!("ERR want {want} not valid\n").into_bytes(),
             )]);
@@ -1373,10 +1567,14 @@ pub fn serve_upload_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>> {
     }
     let server_reachable =
         reachable_commit_ids(repo, &advertised.iter().copied().collect::<Vec<_>>())?;
-    let valid_haves = haves
-        .into_iter()
-        .filter(|oid| server_reachable.contains(oid))
-        .collect::<Vec<_>>();
+    let valid_haves = if depth.is_some() || deepen_since.is_some() || !shallow_excludes.is_empty() {
+        Vec::new()
+    } else {
+        haves
+            .into_iter()
+            .filter(|oid| server_reachable.contains(oid))
+            .collect::<Vec<_>>()
+    };
     let include_tags = capabilities.iter().any(|c| c == "include-tag");
     if let Some(since) = deepen_since
         && !has_commit_since(repo, &wants, since)?
@@ -1385,14 +1583,29 @@ pub fn serve_upload_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>> {
             b"ERR no commits selected for shallow requests\n".to_vec(),
         )]);
     }
-    let (pack, shallow) = create_pack_limited(repo, &wants, &valid_haves, include_tags, depth)?;
+    let excluded = resolve_shallow_excludes(repo, &shallow_excludes)?;
+    let (pack, shallow) = create_pack_limited(
+        repo,
+        &wants,
+        &valid_haves,
+        include_tags,
+        depth,
+        deepen_since,
+        &excluded,
+    )?;
+    let new_shallow = shallow.iter().copied().collect::<BTreeSet<_>>();
     let mut output = Vec::new();
+    for oid in client_shallow.difference(&new_shallow) {
+        output.extend_from_slice(&encode_packet(&Packet::Data(
+            format!("unshallow {oid}\n").into_bytes(),
+        ))?);
+    }
     for oid in &shallow {
         output.extend_from_slice(&encode_packet(&Packet::Data(
             format!("shallow {oid}\n").into_bytes(),
         ))?);
     }
-    if !shallow.is_empty() {
+    if !shallow.is_empty() || client_shallow.iter().any(|oid| !new_shallow.contains(oid)) {
         output.extend_from_slice(b"0000");
     }
     if !capabilities
@@ -1449,6 +1662,7 @@ pub fn serve_upload_pack_v2(repo: &Repository, request: &[u8]) -> Result<Vec<u8>
     match command.as_str() {
         "ls-refs" => serve_ls_refs(repo, &args),
         "object-info" => serve_object_info(repo, &args),
+        "bundle-uri" => serve_bundle_uri(repo),
         "fetch" => {
             args.extend(request_capabilities);
             serve_v2_fetch(repo, &args)
@@ -1457,6 +1671,65 @@ pub fn serve_upload_pack_v2(repo: &Repository, request: &[u8]) -> Result<Vec<u8>
             format!("ERR unsupported command '{command}'\n").into_bytes(),
         )]),
     }
+}
+
+fn serve_bundle_uri(repo: &Repository) -> Result<Vec<u8>> {
+    let config = Config::read_all(Some(repo))?;
+    let mut packets = vec![
+        Packet::Data(
+            format!(
+                "bundle.version={}\n",
+                config.value("bundle.version").unwrap_or("1")
+            )
+            .into_bytes(),
+        ),
+        Packet::Data(
+            format!(
+                "bundle.mode={}\n",
+                config.value("bundle.mode").unwrap_or("all")
+            )
+            .into_bytes(),
+        ),
+    ];
+    if let Some(heuristic) = config.value("bundle.heuristic") {
+        packets.push(Packet::Data(
+            format!("bundle.heuristic={heuristic}\n").into_bytes(),
+        ));
+    }
+    for entry in &config.entries {
+        if !entry.section.eq_ignore_ascii_case("bundle") {
+            continue;
+        }
+        let Some(id) = entry.subsection.as_deref() else {
+            continue;
+        };
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            continue;
+        }
+        let key = entry.key.to_ascii_lowercase();
+        let wire_key = match key.as_str() {
+            "uri" => "uri",
+            "creationtoken" => "creationToken",
+            "filter" => "filter",
+            "location" => "location",
+            _ => continue,
+        };
+        let Some(value) = entry.value.as_deref() else {
+            continue;
+        };
+        if key == "uri" && value.is_empty() {
+            continue;
+        }
+        packets.push(Packet::Data(
+            format!("bundle.{id}.{wire_key}={value}\n").into_bytes(),
+        ));
+    }
+    packets.push(Packet::Flush);
+    encode_packets(&packets)
 }
 
 fn serve_ls_refs(repo: &Repository, args: &[String]) -> Result<Vec<u8>> {
@@ -1535,10 +1808,13 @@ fn serve_v2_fetch(repo: &Repository, args: &[String]) -> Result<Vec<u8>> {
     let mut wants = Vec::new();
     let mut haves = Vec::new();
     let mut done = false;
+    let mut wait_for_done = false;
     let mut include_tags = false;
     let mut no_progress = false;
     let mut depth = None;
     let mut deepen_since = None;
+    let mut shallow_excludes = Vec::new();
+    let mut client_shallow = BTreeSet::new();
     let mut unsupported_filter = None;
     let mut unsupported_deepen = None;
     for arg in args {
@@ -1548,6 +1824,8 @@ fn serve_v2_fetch(repo: &Repository, args: &[String]) -> Result<Vec<u8>> {
             haves.push(parse_oid_text(oid, repo.hash)?);
         } else if arg == "done" {
             done = true;
+        } else if arg == "wait-for-done" {
+            wait_for_done = true;
         } else if arg == "include-tag" {
             include_tags = true;
         } else if arg == "no-progress" {
@@ -1565,6 +1843,10 @@ fn serve_v2_fetch(repo: &Repository, args: &[String]) -> Result<Vec<u8>> {
                     .parse::<i64>()
                     .map_err(|_| "invalid deepen-since date")?,
             );
+        } else if let Some(oid) = arg.strip_prefix("shallow ") {
+            client_shallow.insert(parse_oid_text(oid, repo.hash)?);
+        } else if let Some(reference) = arg.strip_prefix("deepen-not ") {
+            shallow_excludes.push(reference.to_owned());
         } else if let Some(filter) = arg.strip_prefix("filter ") {
             unsupported_filter = Some(filter.to_owned());
         } else if arg.starts_with("deepen-") {
@@ -1582,17 +1864,50 @@ fn serve_v2_fetch(repo: &Repository, args: &[String]) -> Result<Vec<u8>> {
         )]);
     }
     if wants.is_empty() {
+        if wait_for_done && done {
+            let advertised = advertised_refs(repo)?
+                .into_iter()
+                .map(|reference| reference.oid)
+                .collect::<Vec<_>>();
+            let reachable = reachable_commit_ids(repo, &advertised)?;
+            let mut response = vec![Packet::Data(b"acknowledgments\n".to_vec())];
+            for oid in haves.into_iter().filter(|oid| reachable.contains(oid)) {
+                response.push(Packet::Data(format!("ACK {oid}\n").into_bytes()));
+            }
+            response.push(Packet::Flush);
+            return encode_packets(&response);
+        }
         return encode_packets(&[Packet::Flush]);
     }
     let advertised = advertised_refs(repo)?
         .into_iter()
         .map(|r| r.oid)
-        .collect::<Vec<_>>();
+        .collect::<HashSet<_>>();
+    let config = Config::read_all(Some(repo))?;
+    let reachable_objects = if config
+        .value("uploadpack.allowReachableSHA1InWant")
+        .is_some_and(is_true)
+    {
+        upload_pack_reachable_objects(repo, &advertised)?
+    } else {
+        HashSet::new()
+    };
+    if wants
+        .iter()
+        .any(|want| !upload_pack_allows_want(repo, *want, &advertised, &config, &reachable_objects))
+    {
+        return encode_packets(&[Packet::Data(b"ERR want is not valid\n".to_vec())]);
+    }
+    let advertised = advertised.into_iter().collect::<Vec<_>>();
     let reachable = reachable_commit_ids(repo, &advertised)?;
-    let valid_haves = haves
-        .into_iter()
-        .filter(|oid| reachable.contains(oid))
-        .collect::<Vec<_>>();
+    let valid_haves = if depth.is_some() || deepen_since.is_some() || !shallow_excludes.is_empty() {
+        Vec::new()
+    } else {
+        haves
+            .into_iter()
+            .filter(|oid| reachable.contains(oid))
+            .collect::<Vec<_>>()
+    };
     if let Some(since) = deepen_since
         && !has_commit_since(repo, &wants, since)?
     {
@@ -1600,10 +1915,25 @@ fn serve_v2_fetch(repo: &Repository, args: &[String]) -> Result<Vec<u8>> {
             b"ERR no commits selected for shallow requests\n".to_vec(),
         )]);
     }
-    let (pack, shallow) = create_pack_limited(repo, &wants, &valid_haves, include_tags, depth)?;
+    let excluded = resolve_shallow_excludes(repo, &shallow_excludes)?;
+    let (pack, shallow) = create_pack_limited(
+        repo,
+        &wants,
+        &valid_haves,
+        include_tags,
+        depth,
+        deepen_since,
+        &excluded,
+    )?;
+    let new_shallow = shallow.iter().copied().collect::<BTreeSet<_>>();
     let mut out = Vec::new();
-    if depth.is_some() {
+    if depth.is_some() || deepen_since.is_some() || !shallow_excludes.is_empty() {
         out.extend_from_slice(&encode_packet(&Packet::Data(b"shallow-info\n".to_vec()))?);
+        for oid in client_shallow.difference(&new_shallow) {
+            out.extend_from_slice(&encode_packet(&Packet::Data(
+                format!("unshallow {oid}\n").into_bytes(),
+            ))?);
+        }
         for oid in shallow {
             out.extend_from_slice(&encode_packet(&Packet::Data(
                 format!("shallow {oid}\n").into_bytes(),
@@ -2527,19 +2857,73 @@ fn strip_upload_acknowledgments(bytes: &[u8]) -> Result<(usize, Vec<Packet>)> {
     }
 }
 
+fn fetch_depth(
+    repo: &Repository,
+    wants: &[ObjectId],
+    shallow: &BTreeSet<ObjectId>,
+    options: &FetchPackOptions,
+) -> Result<Option<usize>> {
+    if let Some(depth) = options.depth {
+        return Ok(Some(depth));
+    }
+    let Some(increment) = options.deepen else {
+        return Ok(None);
+    };
+    if shallow.is_empty() {
+        return Ok(None);
+    }
+    let mut pending = wants.iter().map(|oid| (*oid, 1_usize)).collect::<Vec<_>>();
+    let mut visited = HashMap::new();
+    let mut boundary_depth = 0;
+    while let Some((oid, depth)) = pending.pop() {
+        if visited.get(&oid).is_some_and(|seen| *seen <= depth) {
+            continue;
+        }
+        visited.insert(oid, depth);
+        let object = repo.read_object(&oid)?;
+        match object.kind {
+            ObjectKind::Tag => pending.push((Tag::parse(&object.data, repo.hash)?.object, depth)),
+            ObjectKind::Commit if shallow.contains(&oid) => {
+                boundary_depth = boundary_depth.max(depth);
+            }
+            ObjectKind::Commit => pending.extend(
+                Commit::parse(&object.data, repo.hash)?
+                    .parents
+                    .into_iter()
+                    .map(|parent| (parent, depth.saturating_add(1))),
+            ),
+            _ => {}
+        }
+    }
+    if boundary_depth == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(boundary_depth.saturating_add(increment)))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FetchPackOptions {
     pub wanted_refs: Vec<String>,
+    pub wanted_oids: Vec<ObjectId>,
+    pub negotiation_tips: Vec<ObjectId>,
+    pub negotiation_include: Vec<ObjectId>,
+    pub restrict_negotiation: bool,
+    pub negotiation_algorithm: Option<String>,
+    pub negotiate_only: bool,
     pub include_tags: bool,
     pub no_progress: bool,
     pub depth: Option<usize>,
+    pub deepen: Option<usize>,
     pub shallow_since: Option<i64>,
+    pub shallow_exclude: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchPackResult {
     pub refs: Vec<AdvertisedRef>,
     pub shallow: Vec<ObjectId>,
+    pub negotiated: Vec<ObjectId>,
 }
 
 /// Fetch using one have round and a final `done` message.
@@ -2555,10 +2939,18 @@ pub fn fetch_from_child(
         child,
         &FetchPackOptions {
             wanted_refs: wanted.to_vec(),
+            wanted_oids: Vec::new(),
+            negotiation_tips: Vec::new(),
+            negotiation_include: Vec::new(),
+            restrict_negotiation: false,
+            negotiation_algorithm: None,
+            negotiate_only: false,
             include_tags,
             no_progress,
             depth: None,
+            deepen: None,
             shallow_since: None,
+            shallow_exclude: Vec::new(),
         },
     )
     .map(|result| result.refs)
@@ -2607,18 +2999,24 @@ fn fetch_from_child_with_pack_retention(
     }
     let (refs, caps) = parse_ref_advertisement(&advertisement, repo.hash)?;
     validate_advertised_hash(&caps, repo.hash)?;
-    if (options.depth.is_some_and(|depth| depth > 0) || options.shallow_since.is_some())
+    if (options.depth.is_some_and(|depth| depth > 0)
+        || options.deepen.is_some()
+        || options.shallow_since.is_some()
+        || !options.shallow_exclude.is_empty())
         && !caps.iter().any(|cap| cap == "shallow")
     {
         return Err("remote does not support shallow fetches".into());
     }
-    let wants = refs
+    let mut wants = refs
         .iter()
         .filter(|r| {
-            options.wanted_refs.is_empty() || options.wanted_refs.iter().any(|w| w == &r.name)
+            !options.negotiate_only
+                && ((options.wanted_refs.is_empty() && options.wanted_oids.is_empty())
+                    || options.wanted_refs.iter().any(|w| w == &r.name))
         })
         .map(|r| r.oid)
         .collect::<Vec<_>>();
+    wants.extend(options.wanted_oids.iter().copied());
     if wants.is_empty() {
         let _ = write_packet(&mut stdin, &Packet::Flush);
         drop(stdin);
@@ -2627,6 +3025,7 @@ fn fetch_from_child_with_pack_retention(
         return Ok(FetchPackResult {
             refs,
             shallow: Vec::new(),
+            negotiated: Vec::new(),
         });
     }
     let caps_to_request = [
@@ -2662,14 +3061,20 @@ fn fetch_from_child_with_pack_retention(
         .lines()
         .filter_map(|line| ObjectId::from_hex(repo.hash, line).ok())
         .collect::<BTreeSet<_>>();
+    let depth = fetch_depth(repo, &wants, &shallow, options)?;
     for oid in &shallow {
         request.extend_from_slice(&encode_packet(&Packet::Data(
             format!("shallow {oid}\n").into_bytes(),
         ))?);
     }
-    if let Some(depth) = options.depth.filter(|depth| *depth > 0) {
+    if let Some(depth) = depth.filter(|depth| *depth > 0) {
         request.extend_from_slice(&encode_packet(&Packet::Data(
             format!("deepen {depth}\n").into_bytes(),
+        ))?);
+    }
+    for reference in &options.shallow_exclude {
+        request.extend_from_slice(&encode_packet(&Packet::Data(
+            format!("deepen-not {reference}\n").into_bytes(),
         ))?);
     }
     if let Some(timestamp) = options.shallow_since {
@@ -2678,14 +3083,14 @@ fn fetch_from_child_with_pack_retention(
         ))?);
     }
     request.extend_from_slice(b"0000");
-    let haves = repo
-        .enumerate_refs()?
-        .into_values()
-        .filter(|oid| {
-            repo.read_object(oid)
-                .is_ok_and(|object| object.kind == ObjectKind::Commit)
-        })
-        .collect::<Vec<_>>();
+    let haves = if depth.is_some()
+        || options.shallow_since.is_some()
+        || !options.shallow_exclude.is_empty()
+    {
+        Vec::new()
+    } else {
+        negotiation_haves(repo, options)?
+    };
     for oid in haves {
         request.extend_from_slice(&encode_packet(&Packet::Data(
             format!("have {oid}\n").into_bytes(),
@@ -2788,13 +3193,20 @@ fn fetch_from_child_with_pack_retention(
             }
         }
     }
-    if !shallow.is_empty() || repo.git_dir.join("shallow").exists() {
+    let shallow_path = repo.git_dir.join("shallow");
+    if shallow.is_empty() {
+        match fs::remove_file(&shallow_path) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+    } else {
         let contents = shallow
             .iter()
             .map(|oid| format!("{oid}\n"))
             .collect::<String>();
         write_ref_lockfile_with_policy(
-            &repo.git_dir.join("shallow"),
+            &shallow_path,
             contents.as_bytes(),
             FsyncComponent::Other,
             &fsync_policy,
@@ -2806,7 +3218,11 @@ fn fetch_from_child_with_pack_retention(
     if !status.success() {
         return Err("remote upload-pack failed".into());
     }
-    Ok(FetchPackResult { refs, shallow })
+    Ok(FetchPackResult {
+        refs,
+        shallow,
+        negotiated: Vec::new(),
+    })
 }
 
 /// Fetch from a protocol-v2 upload-pack child. The client uses the documented
@@ -2859,25 +3275,29 @@ pub fn fetch_from_v2_child(
         }
     }
     let refs = parse_v2_ref_list(&ls_response, repo.hash)?;
-    let wants = refs
+    let mut wants = refs
         .iter()
         .filter(|reference| {
-            options.wanted_refs.is_empty()
-                || options
-                    .wanted_refs
-                    .iter()
-                    .any(|wanted| wanted == &reference.name)
+            !options.negotiate_only
+                && ((options.wanted_refs.is_empty() && options.wanted_oids.is_empty())
+                    || options
+                        .wanted_refs
+                        .iter()
+                        .any(|wanted| wanted == &reference.name))
         })
         .map(|reference| reference.oid)
         .filter(|oid| !oid.is_null())
         .collect::<Vec<_>>();
+    wants.extend(options.wanted_oids.iter().copied());
     let shallow_path = repo.git_dir.join("shallow");
     let mut shallow = fs::read_to_string(&shallow_path)
         .unwrap_or_default()
         .lines()
         .filter_map(|line| ObjectId::from_hex(repo.hash, line).ok())
         .collect::<BTreeSet<_>>();
-    if !wants.is_empty() {
+    let mut negotiated = Vec::new();
+    if !wants.is_empty() || options.negotiate_only {
+        let depth = fetch_depth(repo, &wants, &shallow, options)?;
         let fetch_capabilities = capabilities
             .iter()
             .find_map(|cap| cap.strip_prefix("fetch="))
@@ -2919,21 +3339,27 @@ pub fn fetch_from_v2_child(
         for oid in &wants {
             request.push(Packet::Data(format!("want {oid}\n").into_bytes()));
         }
-        let haves = repo
-            .enumerate_refs()?
-            .into_values()
-            .filter(|oid| {
-                repo.read_object(oid)
-                    .is_ok_and(|object| object.kind == ObjectKind::Commit)
-            })
-            .collect::<Vec<_>>();
+        let haves = negotiation_haves(repo, options)?;
         for oid in &shallow {
             request.push(Packet::Data(format!("shallow {oid}\n").into_bytes()));
         }
+        for reference in &options.shallow_exclude {
+            request.push(Packet::Data(
+                format!("deepen-not {reference}\n").into_bytes(),
+            ));
+        }
+        let haves = if depth.is_some()
+            || options.shallow_since.is_some()
+            || !options.shallow_exclude.is_empty()
+        {
+            Vec::new()
+        } else {
+            haves
+        };
         for oid in haves {
             request.push(Packet::Data(format!("have {oid}\n").into_bytes()));
         }
-        if let Some(depth) = options.depth.filter(|depth| *depth > 0) {
+        if let Some(depth) = depth.filter(|depth| *depth > 0) {
             request.push(Packet::Data(format!("deepen {depth}\n").into_bytes()));
         }
         if let Some(timestamp) = options.shallow_since {
@@ -2964,6 +3390,16 @@ pub fn fetch_from_v2_child(
                         continue;
                     }
                     let line = data.strip_suffix(b"\n").unwrap_or(&data);
+                    if options.negotiate_only
+                        && let Some(oid) = line.strip_prefix(b"ACK ")
+                    {
+                        negotiated.push(ObjectId::from_hex(
+                            repo.hash,
+                            std::str::from_utf8(oid)
+                                .map_err(|_| "invalid acknowledged object id")?,
+                        )?);
+                        continue;
+                    }
                     if !in_pack && line.starts_with(b"ERR ") {
                         return Err(upload_pack_error(line));
                     }
@@ -3026,17 +3462,25 @@ pub fn fetch_from_v2_child(
     if !trailing.is_empty() {
         return Err("unexpected trailing protocol-v2 data".into());
     }
-    if !shallow.is_empty() || shallow_path.exists() {
-        let contents = shallow
-            .iter()
-            .map(|oid| format!("{oid}\n"))
-            .collect::<String>();
-        write_ref_lockfile_with_policy(
-            &shallow_path,
-            contents.as_bytes(),
-            FsyncComponent::Other,
-            &fsync_policy,
-        )?;
+    if !options.negotiate_only {
+        if shallow.is_empty() {
+            match fs::remove_file(&shallow_path) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            let contents = shallow
+                .iter()
+                .map(|oid| format!("{oid}\n"))
+                .collect::<String>();
+            write_ref_lockfile_with_policy(
+                &shallow_path,
+                contents.as_bytes(),
+                FsyncComponent::Other,
+                &fsync_policy,
+            )?;
+        }
     }
     let status = child.wait()?;
     if !status.success() {
@@ -3045,6 +3489,7 @@ pub fn fetch_from_v2_child(
     Ok(FetchPackResult {
         refs,
         shallow: shallow.into_iter().collect(),
+        negotiated,
     })
 }
 

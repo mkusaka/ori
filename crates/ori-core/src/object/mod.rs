@@ -46,6 +46,12 @@ impl ObjectKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectInfo {
+    pub kind: ObjectKind,
+    pub size: usize,
+}
+
 #[derive(Clone)]
 pub struct GitObject {
     pub kind: ObjectKind,
@@ -183,6 +189,42 @@ pub fn read_zlib_stream_limited<R: Read>(reader: R) -> Result<Vec<u8>> {
         return Err("object is larger than this implementation's safety limit".into());
     }
     Ok(data)
+}
+
+pub fn read_loose_info(path: &Path) -> Result<ObjectInfo> {
+    let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut decoder = ZlibDecoder::new(file);
+    let mut header = Vec::with_capacity(32);
+    loop {
+        let mut byte = [0];
+        decoder
+            .read_exact(&mut byte)
+            .map_err(|error| format!("{}: zlib decompression failed: {error}", path.display()))?;
+        if byte[0] == 0 {
+            break;
+        }
+        if header.len() >= 64 {
+            return Err("loose object header is too long".into());
+        }
+        header.push(byte[0]);
+    }
+    let separator = header
+        .iter()
+        .position(|byte| *byte == b' ')
+        .ok_or("invalid Git object header")?;
+    let kind = ObjectKind::parse(&header[..separator])?;
+    let size_text =
+        std::str::from_utf8(&header[separator + 1..]).map_err(|_| "invalid object size")?;
+    if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("invalid object size".into());
+    }
+    let size = size_text
+        .parse::<usize>()
+        .map_err(|_| "object size overflow")?;
+    if size > MAX_OBJECT_SIZE {
+        return Err("Git object exceeds safety limit".into());
+    }
+    Ok(ObjectInfo { kind, size })
 }
 
 pub fn read_loose(path: &Path, expected_oid: &ObjectId, hash: HashKind) -> Result<GitObject> {

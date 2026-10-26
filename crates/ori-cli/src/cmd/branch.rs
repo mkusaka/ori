@@ -57,8 +57,61 @@ pub(super) const OPTIONS: &[Opt] = &[
         "show hash and subject, provide twice to show in-place edits",
     ),
     Opt::boolean(Some('q'), "quiet", true, "suppress informational messages"),
+    Opt::optional(
+        None,
+        "track",
+        "direct|inherit",
+        false,
+        "set up tracking mode for the new branch",
+    ),
+    Opt::boolean(
+        None,
+        "no-track",
+        false,
+        "do not set up tracking configuration",
+    ),
     Opt::boolean(None, "show-current", false, "show the current branch name"),
     Opt::string_list(None, "sort", "key", false, "field name to sort on"),
+    Opt::string(None, "format", "format", true, "format the output"),
+    Opt::boolean(None, "omit-empty", false, "omit empty formatted refs"),
+    Opt::boolean(
+        Some('i'),
+        "ignore-case",
+        false,
+        "sorting and filtering are case insensitive",
+    ),
+    Opt::string(
+        None,
+        "points-at",
+        "object",
+        false,
+        "list branches pointing at object",
+    ),
+    Opt::integer(
+        None,
+        "abbrev",
+        "n",
+        false,
+        "use at least <n> hexadecimal digits",
+    ),
+    Opt::boolean(None, "no-abbrev", false, "show full object names"),
+    Opt::optional(None, "merged", "commit", false, "list merged branches"),
+    Opt::optional(None, "no-merged", "commit", false, "list unmerged branches"),
+    Opt::optional(
+        None,
+        "contains",
+        "commit",
+        false,
+        "list branches containing commit",
+    ),
+    Opt::optional(
+        None,
+        "no-contains",
+        "commit",
+        false,
+        "list branches not containing commit",
+    ),
+    Opt::optional(None, "column", "options", true, "list branches in columns"),
 ];
 
 pub fn run(parsed: ParsedArgs) -> Result<()> {
@@ -79,10 +132,18 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     let list = parsed.is_set("list")
         || parsed.is_set("all")
         || parsed.is_set("remotes")
-        || parsed.count("verbose") > 0;
+        || parsed.count("verbose") > 0
+        || parsed.value("format").is_some()
+        || parsed.value("points-at").is_some()
+        || ["merged", "no-merged", "contains", "no-contains"]
+            .iter()
+            .any(|name| parsed.boolean(name).is_some());
     let all = parsed.is_set("all");
     let remotes = parsed.is_set("remotes");
     let verbose = parsed.count("verbose");
+    if parsed.is_set("column") && verbose > 0 {
+        return Err(usage("--column and --verbose are incompatible"));
+    }
     let quiet = parsed.is_set("quiet");
     let _sort_keys = parsed.values("sort");
     let positional = parsed
@@ -91,20 +152,29 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         .map(|value| value.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     let repo = Repository::discover()?;
+    if (move_branch || delete)
+        && ["merged", "no-merged", "contains", "no-contains"]
+            .iter()
+            .any(|name| parsed.boolean(name).is_some())
+    {
+        return Err(usage(
+            "reachability filters are incompatible with branch modification",
+        ));
+    }
     if move_branch {
         return rename(&repo, &positional, force, quiet);
     }
     if delete {
-        return delete_branches(&repo, &positional, force, quiet);
+        return delete_branches(&repo, &positional, force, quiet, remotes);
     }
     if list || positional.is_empty() {
-        return list_branches(&repo, all, remotes, verbose, &positional);
+        return list_branches(&repo, all, remotes, verbose, &positional, &parsed);
     }
     if positional.len() > 2 {
         return Err(usage("too many arguments"));
     }
     let name = &positional[0];
-    if !valid_refname(&format!("refs/heads/{name}"), false, false) {
+    if name == "HEAD" || !valid_refname(&format!("refs/heads/{name}"), false, false) {
         return Err(Error::fatal(format!("'{name}' is not a valid branch name")));
     }
     let refname = format!("refs/heads/{name}");
@@ -115,11 +185,26 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         )));
     }
     let start = positional.get(1).map(String::as_str).unwrap_or("HEAD");
-    let oid = resolve_object_name(&repo, start)?;
+    let oid = resolve_object_name(&repo, start).or_else(|error| {
+        let Some((remote, branch)) = start.split_once('/') else {
+            return Err(error);
+        };
+        repo.resolve_ref(&format!("refs/remotes/{remote}/{branch}"))
+            .map_err(|_| error)
+    })?;
     let object = repo.read_object(&oid)?;
     if object.kind != ObjectKind::Commit {
         return Err(Error::fatal(format!("not a valid object name: '{start}'")));
     }
+    let track_mode = parsed.value("track").and_then(|value| value.to_str());
+    let tracking = branch_tracking_configuration(
+        &repo,
+        name,
+        start,
+        parsed.is_set("track"),
+        track_mode,
+        parsed.is_set("no-track"),
+    )?;
     let change = RefChange {
         name: refname,
         new_value: Some(RefValue::Oid(oid)),
@@ -133,8 +218,191 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         create_reflog: true,
     };
     repo.apply_ref_transaction(&[change], Some(&format!("branch: Created from {start}")))?;
+    if let Some((remote, merges, label)) = tracking {
+        write_branch_tracking(&repo, name, &remote, &merges)?;
+        if !quiet {
+            println!("branch '{name}' set up to track '{label}'.");
+        }
+    }
     let _ = quiet;
     Ok(())
+}
+
+pub(super) fn branch_tracking_configuration(
+    repo: &Repository,
+    new_branch: &str,
+    start: &str,
+    explicit: bool,
+    requested_mode: Option<&str>,
+    no_track: bool,
+) -> Result<Option<(String, Vec<String>, String)>> {
+    if no_track {
+        return Ok(None);
+    }
+    let config = Config::read_all(Some(repo))?;
+    let auto_mode = config.value("branch.autoSetupMerge").unwrap_or("true");
+    let mode = requested_mode.unwrap_or(auto_mode);
+    let is_remote_start = remote_tracking_start(repo, &config, start)?.is_some();
+    let should_track = explicit
+        || (auto_mode != "false"
+            && (is_remote_start || auto_mode == "always" || auto_mode == "inherit"));
+    if !should_track {
+        return Ok(None);
+    }
+    if mode == "inherit" {
+        let source = start
+            .strip_prefix("refs/heads/")
+            .map(str::to_owned)
+            .or_else(|| {
+                repo.ref_exists(&format!("refs/heads/{start}"))
+                    .ok()
+                    .filter(|exists| *exists)
+                    .map(|_| start.to_owned())
+            })
+            .or_else(|| {
+                (start == "HEAD")
+                    .then(|| current_branch(repo).ok().flatten())
+                    .flatten()
+            })
+            .ok_or_else(|| Error::fatal("cannot inherit tracking information from a non-branch"))?;
+        let remote = config
+            .value(&format!("branch.{source}.remote"))
+            .ok_or_else(|| Error::fatal(format!("branch '{source}' has no upstream information")))?
+            .to_owned();
+        let merges = config_values(&config, &format!("branch.{source}.merge"));
+        if merges.is_empty() {
+            return Err(Error::fatal(format!(
+                "branch '{source}' has no upstream information"
+            )));
+        }
+        let first_merge = merges
+            .first()
+            .map(|merge| merge.strip_prefix("refs/heads/").unwrap_or(merge))
+            .unwrap_or(&source);
+        let label = if remote == "." {
+            first_merge.to_owned()
+        } else {
+            format!("{remote}/{first_merge}")
+        };
+        return Ok(Some((remote, merges, label)));
+    }
+    if let Some((remote, branch, tracking)) = remote_tracking_start(repo, &config, start)? {
+        if mode == "simple" && new_branch != branch {
+            return Ok(None);
+        }
+        let remote_config = ori_core::transport::RemoteConfig::from_config(&config, &remote)?;
+        let source = format!("refs/heads/{branch}");
+        if !remote_config.fetch.iter().any(|spec| {
+            !spec.negative && spec.map_source(&source).as_deref() == Some(tracking.as_str())
+        }) {
+            if explicit {
+                return Err(Error::fatal(format!(
+                    "cannot set up tracking information; starting point '{start}' is not fetched from remote '{remote}'"
+                )));
+            }
+            return Ok(None);
+        }
+        let label = format!("{remote}/{branch}");
+        return Ok(Some((remote, vec![source], label)));
+    }
+    let local_branch = start
+        .strip_prefix("refs/heads/")
+        .map(str::to_owned)
+        .or_else(|| {
+            repo.ref_exists(&format!("refs/heads/{start}"))
+                .ok()
+                .filter(|exists| *exists)
+                .map(|_| start.to_owned())
+        })
+        .or_else(|| {
+            (start == "HEAD")
+                .then(|| current_branch(repo).ok().flatten())
+                .flatten()
+        });
+    if let Some(branch) = local_branch
+        && (explicit || auto_mode == "always")
+    {
+        return Ok(Some((
+            ".".to_owned(),
+            vec![format!("refs/heads/{branch}")],
+            branch,
+        )));
+    }
+    if explicit {
+        return Err(Error::fatal(format!(
+            "cannot set up tracking information; starting point '{start}' is not a branch"
+        )));
+    }
+    Ok(None)
+}
+
+fn remote_tracking_start(
+    repo: &Repository,
+    config: &Config,
+    start: &str,
+) -> Result<Option<(String, String, String)>> {
+    let tracking = if let Some(tail) = start.strip_prefix("refs/remotes/") {
+        tail.to_owned()
+    } else if let Some((remote, branch)) = start.split_once('/') {
+        let candidate = format!("{remote}/{branch}");
+        if !repo.ref_exists(&format!("refs/remotes/{candidate}"))? {
+            return Ok(None);
+        }
+        candidate
+    } else {
+        return Ok(None);
+    };
+    let Some((remote, branch)) = tracking.split_once('/') else {
+        return Ok(None);
+    };
+    let remote_config = ori_core::transport::RemoteConfig::from_config(config, remote)?;
+    Ok(remote_config
+        .fetch
+        .iter()
+        .any(|spec| {
+            !spec.negative
+                && spec.map_source(&format!("refs/heads/{branch}")).as_deref()
+                    == Some(format!("refs/remotes/{tracking}").as_str())
+        })
+        .then(|| {
+            (
+                remote.to_owned(),
+                branch.to_owned(),
+                format!("refs/remotes/{tracking}"),
+            )
+        }))
+}
+
+pub(super) fn write_branch_tracking(
+    repo: &Repository,
+    branch: &str,
+    remote: &str,
+    merges: &[String],
+) -> Result<()> {
+    let mut config = Config::read_all(Some(repo))?;
+    config.push_pair(
+        &format!("branch.{branch}.remote"),
+        Some(remote.to_owned()),
+        "config",
+        "local",
+    )?;
+    for merge in merges {
+        config.push_pair(
+            &format!("branch.{branch}.merge"),
+            Some(merge.clone()),
+            "config",
+            "local",
+        )?;
+    }
+    super::transport_commands::rewrite_local_config(repo, &config)
+}
+
+fn config_values(config: &Config, key: &str) -> Vec<String> {
+    config
+        .get_all(key)
+        .into_iter()
+        .filter_map(|entry| entry.value.clone())
+        .collect()
 }
 
 fn current_branch(repo: &Repository) -> Result<Option<String>> {
@@ -151,6 +419,7 @@ fn list_branches(
     remotes: bool,
     verbose: usize,
     patterns: &[String],
+    parsed: &ParsedArgs,
 ) -> Result<()> {
     let current = current_branch(repo)?;
     let config = Config::read_all(Some(repo))?;
@@ -161,12 +430,65 @@ fn list_branches(
             "malformed value for branch.autoSetupRebase: {value}"
         )));
     }
-    let abbrev = config
-        .value("core.abbrev")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(7)
-        .max(4);
-    let mut names = repo
+    let abbrev = if parsed.is_set("no-abbrev") {
+        repo.hash.size() * 2
+    } else {
+        parsed
+            .integer("abbrev")
+            .map(|value| value.max(0) as usize)
+            .or_else(|| {
+                config
+                    .value("core.abbrev")
+                    .and_then(|v| v.parse::<usize>().ok())
+            })
+            .unwrap_or(7)
+            .max(4)
+    };
+    let mut filter_args = parsed.clone();
+    let mut patterns = patterns.to_vec();
+    for filter in ["merged", "no-merged", "contains", "no-contains"] {
+        while let Some(candidate) = patterns.first() {
+            let Some(option_index) = filter_args
+                .options
+                .iter()
+                .position(|option| option.name == filter && option.value.is_none())
+            else {
+                break;
+            };
+            if ori_core::revision::resolve_commit(repo, candidate).is_err() {
+                if resolve_object_name(repo, candidate).is_ok() {
+                    return Err(Error::fatal(format!("'{candidate}' is not a commit")));
+                }
+                break;
+            }
+            filter_args.options[option_index].value = Some(candidate.into());
+            patterns.remove(0);
+        }
+    }
+    let ignore_case = parsed.is_set("ignore-case");
+    let mut sort_keys = parsed
+        .values("sort")
+        .into_iter()
+        .map(|v| v.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    if sort_keys.is_empty() {
+        sort_keys = config
+            .get_all("branch.sort")
+            .into_iter()
+            .map(|entry| entry.value_or_true().to_owned())
+            .collect();
+    }
+    for key in &sort_keys {
+        super::for_each_ref::validate_sort_spec(key)?;
+    }
+    let format = parsed
+        .value("format")
+        .map(|value| value.to_string_lossy().into_owned());
+    let wanted = parsed
+        .value("points-at")
+        .map(|value| resolve_object_name(repo, &value.to_string_lossy()))
+        .transpose()?;
+    let mut rows = repo
         .enumerate_refs()?
         .into_iter()
         .filter_map(|(name, oid)| {
@@ -182,19 +504,92 @@ fn list_branches(
                 }
                 v
             };
+            let flags = if ignore_case {
+                ori_core::wildmatch::WM_CASEFOLD
+            } else {
+                0
+            };
             if !patterns.is_empty()
                 && !patterns
                     .iter()
-                    .any(|p| wildmatch_str(p, short, 0) || short.starts_with(&format!("{p}/")))
+                    .any(|p| wildmatch_str(p, short, flags) || short.starts_with(&format!("{p}/")))
             {
                 return None;
             }
-            Some((short.to_owned(), oid))
+            if wanted.is_some_and(|wanted| wanted != oid) {
+                return None;
+            }
+            Some((name, oid))
         })
         .collect::<Vec<_>>();
-    names.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, oid) in names {
-        let marker = if current.as_deref() == Some(&name) {
+    super::for_each_ref::filter_reachability(repo, &mut rows, &filter_args)?;
+    super::for_each_ref::sort_ref_rows_with_case(repo, &mut rows, &sort_keys, ignore_case);
+    if let Some(format) = format {
+        for (full_name, oid) in rows {
+            let rendered = super::for_each_ref::format_ref(repo, &full_name, oid, &format)?;
+            if !rendered.is_empty() || !parsed.is_set("omit-empty") {
+                super::for_each_ref::print_line(&rendered)?;
+            }
+        }
+        return Ok(());
+    }
+    let column_mode = if verbose == 0 {
+        parsed
+            .value("column")
+            .map(|value| value.to_string_lossy().into_owned())
+            .or_else(|| {
+                if parsed.is_set("column") {
+                    Some("column".to_owned())
+                } else {
+                    config
+                        .value("column.branch")
+                        .or_else(|| config.value("column.ui"))
+                        .map(str::to_owned)
+                }
+            })
+            .and_then(|value| {
+                value
+                    .split_whitespace()
+                    .find(|mode| matches!(*mode, "column" | "row" | "dense"))
+                    .map(str::to_owned)
+            })
+    } else {
+        None
+    };
+    if let Some(mode) = column_mode {
+        let names = rows
+            .iter()
+            .map(|(full_name, _)| {
+                let name = full_name
+                    .strip_prefix("refs/heads/")
+                    .or_else(|| full_name.strip_prefix("refs/remotes/"))
+                    .unwrap_or(full_name);
+                let marker =
+                    if full_name.starts_with("refs/heads/") && current.as_deref() == Some(name) {
+                        "* "
+                    } else {
+                        "  "
+                    };
+                format!("{marker}{name}")
+            })
+            .collect::<Vec<_>>();
+        let width = std::env::var("COLUMNS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(77);
+        let render_mode = format!("branch-{mode}");
+        for line in super::for_each_ref::render_columns(&names, &render_mode, width) {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    for (full_name, oid) in rows {
+        let name = full_name
+            .strip_prefix("refs/heads/")
+            .or_else(|| full_name.strip_prefix("refs/remotes/"))
+            .unwrap_or(&full_name)
+            .to_owned();
+        let marker = if full_name.starts_with("refs/heads/") && current.as_deref() == Some(&name) {
             '*'
         } else {
             ' '
@@ -208,8 +603,25 @@ fn list_branches(
                 .filter(|o| o.kind == ObjectKind::Commit)
                 .map(|o| commit_subject(&o.data))
                 .unwrap_or_default();
+            let tracking = super::for_each_ref::upstream_status(repo, &full_name)
+                .map(|(upstream, status)| {
+                    let short = upstream.strip_prefix("refs/remotes/").unwrap_or(&upstream);
+                    let details = status.trim_start_matches('[').trim_end_matches(']');
+                    if verbose > 1 {
+                        if details.is_empty() {
+                            format!(" [{short}]")
+                        } else {
+                            format!(" [{short}: {details}]")
+                        }
+                    } else if details.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{details}]")
+                    }
+                })
+                .unwrap_or_default();
             println!(
-                "{marker} {name} {}{oid_text} {subject}",
+                "{marker} {name} {}{oid_text}{tracking} {subject}",
                 if marker == '*' { " " } else { "" }
             );
         } else {
@@ -219,19 +631,36 @@ fn list_branches(
     Ok(())
 }
 pub(super) fn commit_subject(data: &[u8]) -> String {
-    let body = data
+    let crlf = data
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|position| (position, 4));
+    let lf = data
         .windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|p| &data[p + 2..])
-        .unwrap_or(&[]);
-    String::from_utf8_lossy(body)
-        .trim_start_matches('\n')
+        .position(|window| window == b"\n\n")
+        .map(|position| (position, 2));
+    let message = match (crlf, lf) {
+        (Some((crlf_position, _)), Some((lf_position, lf_len))) if lf_position < crlf_position => {
+            &data[lf_position + lf_len..]
+        }
+        (Some((position, length)), _) => &data[position + length..],
+        (None, Some((position, length))) => &data[position + length..],
+        (None, None) => &[][..],
+    };
+    String::from_utf8_lossy(message)
         .lines()
-        .next()
-        .unwrap_or("")
-        .to_owned()
+        .map(str::trim_end)
+        .take_while(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
-fn delete_branches(repo: &Repository, names: &[String], force: bool, quiet: bool) -> Result<()> {
+fn delete_branches(
+    repo: &Repository,
+    names: &[String],
+    force: bool,
+    quiet: bool,
+    remotes: bool,
+) -> Result<()> {
     if names.is_empty() {
         return Err(usage("branch name required"));
     }
@@ -239,6 +668,8 @@ fn delete_branches(repo: &Repository, names: &[String], force: bool, quiet: bool
     for name in names {
         let refname = if name.starts_with("refs/") {
             name.clone()
+        } else if remotes {
+            format!("refs/remotes/{name}")
         } else {
             format!("refs/heads/{name}")
         };
@@ -254,7 +685,10 @@ fn delete_branches(repo: &Repository, names: &[String], force: bool, quiet: bool
         let Some(RefValue::Oid(oid)) = repo.read_ref_value(&refname)? else {
             return Err(Error::fatal(format!("branch '{name}' not found")));
         };
-        if !force && let Some(head) = repo.read_ref_value("HEAD")? {
+        if !force
+            && !remotes
+            && let Some(head) = repo.read_ref_value("HEAD")?
+        {
             let head_oid = match head {
                 RefValue::Oid(id) => Some(id),
                 RefValue::Symbolic(target) => repo.read_ref_value(&target)?.and_then(|v| match v {
@@ -262,7 +696,25 @@ fn delete_branches(repo: &Repository, names: &[String], force: bool, quiet: bool
                     _ => None,
                 }),
             };
-            if head_oid != Some(oid) {
+            let merge_base = head_oid.or_else(|| {
+                let config = Config::read_all(Some(repo)).ok()?;
+                let remote = config.value(&format!("branch.{name}.remote"))?;
+                let merge = config.value(&format!("branch.{name}.merge"))?;
+                let target = if remote == "." {
+                    merge.to_owned()
+                } else {
+                    format!(
+                        "refs/remotes/{remote}/{}",
+                        merge.strip_prefix("refs/heads/").unwrap_or(merge)
+                    )
+                };
+                repo.resolve_ref(&target).ok()
+            });
+            let merged = merge_base.is_some_and(|base| {
+                ori_core::revision::reachable_commits(repo, &[base], false)
+                    .is_ok_and(|reachable| reachable.contains_key(&oid))
+            });
+            if !merged {
                 return Err(Error::fatal(format!(
                     "The branch '{name}' is not fully merged."
                 )));
@@ -280,11 +732,26 @@ fn delete_branches(repo: &Repository, names: &[String], force: bool, quiet: bool
             Some("branch: Deleted"),
         )?;
         let _ = fs::remove_file(repo.common_dir.join("logs").join(&refname));
+        if !remotes {
+            let mut config = Config::read_all(Some(repo))?;
+            config.entries.retain(|entry| {
+                !entry.section.eq_ignore_ascii_case("branch")
+                    || entry.subsection.as_deref() != Some(name)
+            });
+            super::transport_commands::rewrite_local_config(repo, &config)?;
+        }
         if !quiet {
-            println!(
-                "Deleted branch {name} (was {}).",
-                oid.to_string().chars().take(7).collect::<String>()
-            );
+            if remotes {
+                println!(
+                    "Deleted remote-tracking branch {name} (was {}).",
+                    oid.to_string().chars().take(7).collect::<String>()
+                );
+            } else {
+                println!(
+                    "Deleted branch {name} (was {}).",
+                    oid.to_string().chars().take(7).collect::<String>()
+                );
+            }
         }
     }
     Ok(())

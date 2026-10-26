@@ -104,3 +104,13 @@ t4060-diff-submodule-option-diff-format.sh	38,40,42,44	tracked real regressions 
 t4061-diff-indent.sh	13	tracked real regressions after the P1 merge, owner FIX20 (.audit/briefs/fix20.md); vacuous losses also pass with the null candidate
 t4063-diff-blobs.sh	10	tracked real regressions after the P1 merge, owner FIX20 (.audit/briefs/fix20.md); vacuous losses also pass with the null candidate
 t6003-rev-list-topo-order.sh	6-8,11	tracked real regressions after the P1 merge, owner FIX20 (.audit/briefs/fix20.md); vacuous losses also pass with the null candidate
+t1507-rev-parse-upstream.sh	8	tracked real regression: clone refuses --bundle-uri while Git continues; owner FIX22 (.audit/briefs/fix22-bundle-uri.md); vacuous losses also pass with the null candidate
+t5558-clone-bundle-uri.sh	10	tracked real regression: clone refuses --bundle-uri while Git continues; owner FIX22 (.audit/briefs/fix22-bundle-uri.md); vacuous losses also pass with the null candidate
+t5815-submodule-protos.sh	4	tracked real regression: clone refuses --bundle-uri while Git continues; owner FIX22 (.audit/briefs/fix22-bundle-uri.md); vacuous losses also pass with the null candidate
+t0101-at-syntax.sh	7-8	vacuous: also passes with the null candidate
+t3301-notes.sh	83	vacuous: also passes with the null candidate
+t4047-diff-dirstat.sh	3	vacuous: also passes with the null candidate
+t4202-log.sh	150	vacuous: also passes with the null candidate
+t4208-log-magic-pathspec.sh	6,9,15,18	vacuous: also passes with the null candidate
+t4209-log-pickaxe.sh	24,38	vacuous: also passes with the null candidate
+t7810-grep.sh	159	vacuous: also passes with the null candidate

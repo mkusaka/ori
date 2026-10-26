@@ -219,6 +219,10 @@ impl RenderOptions {
     pub fn disable_color(&mut self) {
         self.color = Some("never".to_owned());
     }
+
+    pub fn set_context(&mut self, lines: usize) {
+        self.context = lines;
+    }
 }
 
 impl Default for RenderOptions {
@@ -976,10 +980,9 @@ fn unchanged_sources(
                 (before, work)
             }
         }
-        Command::Tree if parsed.revisions.len() >= 2 => (
-            tree_diff::tree_snapshot(repo, &parsed.revisions[0])?,
-            tree_diff::tree_snapshot(repo, &parsed.revisions[1])?,
-        ),
+        Command::Tree if parsed.revisions.len() >= 2 => {
+            tree_diff::tree_snapshot_pair(repo, &parsed.revisions[0], &parsed.revisions[1])?
+        }
         Command::Tree if parsed.revisions.len() == 1 => {
             let commit = Commit::parse(
                 &repo
@@ -1006,10 +1009,18 @@ fn unchanged_sources(
             )?,
             tree_diff::index_snapshot(repo)?,
         ),
-        Command::Diff if parsed.revisions.len() >= 2 => (
-            tree_diff::tree_snapshot(repo, &parsed.revisions[0])?,
-            tree_diff::tree_snapshot(repo, &parsed.revisions[1])?,
-        ),
+        Command::Diff if parsed.revisions.len() >= 2 => {
+            tree_diff::tree_snapshot_pair(repo, &parsed.revisions[0], &parsed.revisions[1])?
+        }
+        Command::Diff
+            if !parsed.render.copies_harder
+                && parsed
+                    .revisions
+                    .first()
+                    .is_some_and(|r| is_treeish(repo, r)) =>
+        {
+            tree_diff::tree_snapshot_to_worktree(repo, &parsed.revisions[0])?
+        }
         Command::Diff
             if parsed
                 .revisions
@@ -1018,8 +1029,7 @@ fn unchanged_sources(
         {
             let old = tree_diff::tree_snapshot(repo, &parsed.revisions[0])?;
             let index = tree_diff::index_snapshot(repo)?;
-            let paths = old.keys().chain(index.keys()).cloned().collect::<Vec<_>>();
-            let mut paths = paths;
+            let mut paths = old.keys().chain(index.keys()).cloned().collect::<Vec<_>>();
             paths.sort();
             paths.dedup();
             (old, tree_diff::worktree_snapshot(repo, paths)?)
@@ -1171,8 +1181,7 @@ fn compare_diff(
             .next()
             .ok_or_else(|| Error::fatal("no merge base found"))?;
         let base_tree = ori_core::revision::read_commit(repo, base)?.tree;
-        let old = tree_diff::tree_snapshot(repo, &base_tree.to_hex())?;
-        let new = tree_diff::tree_snapshot(repo, &right.to_hex())?;
+        let (old, new) = tree_diff::tree_snapshot_pair(repo, &base_tree.to_hex(), &right.to_hex())?;
         return Ok(tree_diff::compare(&old, &new));
     }
     if parsed.revisions.len() == 1
@@ -1343,7 +1352,7 @@ fn maybe_tree_snapshot(repo: &Repository, name: &str) -> Result<BTreeMap<Vec<u8>
     tree_diff::tree_snapshot(repo, name)
 }
 fn is_treeish(repo: &Repository, name: &str) -> bool {
-    tree_diff::tree_snapshot(repo, name).is_ok()
+    ori_core::revision::resolve(repo, &format!("{name}^{{tree}}")).is_ok()
 }
 
 fn pathspec_matches_index(repo: &Repository, path: &[u8]) -> bool {
@@ -4044,7 +4053,13 @@ pub fn log_render_options(parsed: &ParsedArgs, show: bool) -> Result<Option<Rend
             selected.ordered.push(ParsedToken::Option(option));
         }
     }
-    if selected.options.is_empty() && !show {
+    if (selected.options.is_empty()
+        || selected
+            .options
+            .iter()
+            .all(|option| matches!(option.name.as_str(), "color" | "no-color")))
+        && !show
+    {
         return Ok(None);
     }
     let parsed = parse(selected, Format::Patch)?;

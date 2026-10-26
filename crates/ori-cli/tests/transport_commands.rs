@@ -169,3 +169,429 @@ fn remote_configuration_and_empty_ls_remote_match_git() {
     twin.both("client", &["ls-remote", "../remote.git"]);
     twin.assert_same_state("client");
 }
+
+#[test]
+fn fetch_deepen_extends_shallow_history_and_updates_shallow_file() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "--bare", "remote.git"])
+        .fixture(".", &["init", "-b", "main", "source"])
+        .write("source/file", "one\n")
+        .fixture("source", &["add", "file"])
+        .fixture("source", &["commit", "-m", "one"])
+        .write("source/file", "two\n")
+        .fixture("source", &["commit", "-am", "two"])
+        .write("source/file", "three\n")
+        .fixture("source", &["commit", "-am", "three"])
+        .fixture("source", &["push", "../remote.git", "HEAD:refs/heads/main"])
+        .fixture("remote.git", &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let root_commit = twin
+        .both("source", &["rev-parse", "HEAD~2"])
+        .stdout
+        .trim()
+        .to_owned();
+
+    twin.both(
+        ".",
+        &[
+            "clone",
+            "--quiet",
+            "--no-local",
+            "--depth=1",
+            "remote.git",
+            "client",
+        ],
+    );
+    twin.both("client", &["fetch", "--quiet", "--deepen=2", "origin"]);
+    twin.both("client", &["rev-parse", "--is-shallow-repository"]);
+    twin.both("client", &["cat-file", "-e", &root_commit]);
+}
+
+#[test]
+fn force_with_lease_empty_expectation_rejects_an_existing_remote_ref() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "--bare", "remote.git"])
+        .fixture(".", &["init", "-b", "main", "source"])
+        .write("source/base", "base\n")
+        .fixture("source", &["add", "base"])
+        .fixture("source", &["commit", "-m", "base"])
+        .fixture("source", &["push", "../remote.git", "HEAD:refs/heads/main"])
+        .fixture("remote.git", &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    twin.both(".", &["clone", "--quiet", "remote.git", "client"]);
+    twin.fixture("source", &["branch", "feature"])
+        .fixture("source", &["push", "../remote.git", "feature"]);
+    twin.both("client", &["switch", "-c", "feature"]);
+    twin.write("client/local", "local\n")
+        .fixture("client", &["add", "local"])
+        .fixture("client", &["commit", "-m", "local"]);
+
+    twin.both(
+        "client",
+        &["push", "--force-with-lease=feature:", "origin", "feature"],
+    );
+}
+
+#[test]
+fn fetch_can_want_an_unadvertised_object_when_upload_pack_allows_it() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "source"])
+        .write("source/file", "reachable\n")
+        .fixture("source", &["add", "file"])
+        .fixture("source", &["commit", "-m", "reachable"]);
+    let blob = twin.both_stdin(
+        "source",
+        &["hash-object", "-w", "--stdin"],
+        b"unreachable\n",
+    );
+    twin.fixture(
+        "source",
+        &["config", "uploadpack.allowAnySHA1InWant", "true"],
+    )
+    .fixture(".", &["init", "client"]);
+
+    twin.both(
+        "client",
+        &[
+            "fetch-pack",
+            "--no-progress",
+            "../source",
+            blob.stdout.trim(),
+        ],
+    );
+    assert_eq!(
+        twin.reference("client", &["cat-file", "-e", blob.stdout.trim()])
+            .code,
+        Some(0)
+    );
+    assert_eq!(
+        twin.candidate("client", &["cat-file", "-e", blob.stdout.trim()])
+            .code,
+        Some(0)
+    );
+}
+
+#[test]
+fn fetch_hide_refs_excludes_hidden_local_tips_from_negotiation() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "--bare", "remote.git"])
+        .fixture(".", &["init", "-b", "main", "source"])
+        .write("source/file", "one\n")
+        .fixture("source", &["add", "file"])
+        .fixture("source", &["commit", "-m", "one"])
+        .fixture("source", &["tag", "reachable"])
+        .fixture("source", &["push", "../remote.git", "HEAD:refs/heads/main"])
+        .fixture("source", &["push", "../remote.git", "refs/tags/reachable"])
+        .fixture("remote.git", &["symbolic-ref", "HEAD", "refs/heads/main"])
+        .both(".", &["clone", "--quiet", "remote.git", "client"]);
+    twin.both("client", &["config", "--add", "fetch.hideRefs", "refs"]);
+    twin.both(
+        "client",
+        &["config", "--add", "fetch.hideRefs", "!refs/tags/"],
+    );
+    twin.both("client", &["fetch", "--quiet", "origin"]);
+}
+
+#[test]
+fn fetch_follow_remote_head_obeys_create_and_never_modes() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "--bare", "remote.git"])
+        .fixture(".", &["init", "-b", "main", "source"])
+        .write("source/file", "main\n")
+        .fixture("source", &["add", "file"])
+        .fixture("source", &["commit", "-m", "main"])
+        .fixture("source", &["push", "../remote.git", "HEAD:refs/heads/main"])
+        .fixture("remote.git", &["symbolic-ref", "HEAD", "refs/heads/main"])
+        .both(".", &["clone", "--quiet", "remote.git", "client"]);
+    twin.both(
+        "client",
+        &["update-ref", "--no-deref", "-d", "refs/remotes/origin/HEAD"],
+    );
+    twin.both(
+        "client",
+        &["config", "remote.origin.followRemoteHEAD", "never"],
+    );
+    twin.both("client", &["fetch", "origin"]);
+    twin.both(
+        "client",
+        &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
+    );
+
+    twin.both(
+        "client",
+        &["config", "remote.origin.followRemoteHEAD", "create"],
+    );
+    twin.both("client", &["fetch", "origin"]);
+    twin.both("client", &["symbolic-ref", "refs/remotes/origin/HEAD"]);
+}
+
+#[test]
+fn branch_track_accepts_a_remote_tracking_start_point() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "--bare", "remote.git"])
+        .fixture(".", &["init", "-b", "main", "source"])
+        .write("source/file", "main\n")
+        .fixture("source", &["add", "file"])
+        .fixture("source", &["commit", "-m", "main"])
+        .fixture("source", &["push", "../remote.git", "HEAD:refs/heads/main"])
+        .fixture("remote.git", &["symbolic-ref", "HEAD", "refs/heads/main"])
+        .both(".", &["clone", "--quiet", "remote.git", "client"]);
+
+    twin.both(
+        "client",
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "refs/heads/main:refs/heads/upstream",
+        ],
+    );
+    twin.both("client", &["fetch", "--quiet", "origin"]);
+    twin.both("client", &["branch", "--track", "topic", "origin/main"]);
+    twin.both("client", &["config", "get", "branch.topic.remote"]);
+    twin.both("client", &["config", "get", "branch.topic.merge"]);
+}
+
+#[test]
+fn fetch_set_upstream_records_remote_and_merge_ref() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-b", "main", "source"])
+        .write("source/file", "main\n")
+        .fixture("source", &["add", "file"])
+        .fixture("source", &["commit", "-m", "main"])
+        .fixture(".", &["init", "--bare", "--initial-branch=main", "client"])
+        .both("client", &["remote", "add", "origin", "../source"]);
+
+    twin.both("client", &["fetch", "origin", "--set-upstream", "main"]);
+    twin.both("client", &["config", "get", "branch.main.remote"]);
+    twin.both("client", &["config", "get", "branch.main.merge"]);
+}
+
+#[test]
+fn negotiate_only_reports_common_commits_without_fetching() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "--bare", "remote.git"])
+        .fixture(".", &["init", "-b", "main", "source"])
+        .write("source/base", "base\n")
+        .fixture("source", &["add", "base"])
+        .fixture("source", &["commit", "-m", "base"])
+        .fixture("source", &["push", "../remote.git", "HEAD:refs/heads/main"])
+        .fixture("remote.git", &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    twin.both(".", &["clone", "--quiet", "remote.git", "client"]);
+    twin.both("client", &["config", "protocol.version", "2"]);
+    twin.write("client/local", "local\n")
+        .fixture("client", &["add", "local"])
+        .fixture("client", &["commit", "-m", "local"]);
+    let common = twin.reference("remote.git", &["rev-parse", "HEAD"]);
+
+    let reference = twin.reference(
+        "client",
+        &[
+            "fetch",
+            "--no-tags",
+            "--negotiate-only",
+            "--negotiation-tip=HEAD",
+            "origin",
+        ],
+    );
+    let candidate = twin.candidate(
+        "client",
+        &[
+            "fetch",
+            "--no-tags",
+            "--negotiate-only",
+            "--negotiation-tip=HEAD",
+            "origin",
+        ],
+    );
+    assert_eq!(reference.code, Some(0), "{}", reference.stderr);
+    assert_eq!(candidate.code, Some(0), "{}", candidate.stderr);
+    assert!(
+        reference
+            .stdout
+            .lines()
+            .any(|line| line == common.stdout.trim())
+    );
+    assert!(
+        candidate
+            .stdout
+            .lines()
+            .any(|line| line == common.stdout.trim())
+    );
+}
+
+#[test]
+fn signed_push_is_refused_when_the_receiver_does_not_advertise_signing() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "--bare", "remote.git"])
+        .fixture(".", &["init", "-b", "main", "source"])
+        .write("source/base", "base\n")
+        .fixture("source", &["add", "base"])
+        .fixture("source", &["commit", "-m", "base"])
+        .fixture("source", &["push", "../remote.git", "HEAD:refs/heads/main"])
+        .fixture("remote.git", &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    twin.both(".", &["clone", "--quiet", "remote.git", "client"]);
+    twin.write("client/next", "next\n")
+        .fixture("client", &["add", "next"])
+        .fixture("client", &["commit", "-m", "next"]);
+
+    twin.both("client", &["push", "--signed", "origin", "HEAD"]);
+}
+
+#[test]
+fn clone_shallow_exclude_stops_before_excluded_history() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "--bare", "remote.git"])
+        .fixture(".", &["init", "-b", "main", "source"])
+        .write("source/file", "one\n")
+        .fixture("source", &["add", "file"])
+        .fixture("source", &["commit", "-m", "one"])
+        .write("source/file", "two\n")
+        .fixture("source", &["commit", "-am", "two"])
+        .fixture("source", &["branch", "excluded"]);
+    let excluded_commit = twin
+        .both("source", &["rev-parse", "HEAD"])
+        .stdout
+        .trim()
+        .to_owned();
+    twin.write("source/file", "three\n")
+        .fixture("source", &["commit", "-am", "three"])
+        .fixture("source", &["push", "--all", "../remote.git"])
+        .fixture("remote.git", &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    twin.both(
+        ".",
+        &[
+            "clone",
+            "--quiet",
+            "--no-local",
+            "--single-branch",
+            "--branch=main",
+            "--shallow-exclude=excluded",
+            "remote.git",
+            "client",
+        ],
+    );
+    twin.both("client", &["rev-parse", "--is-shallow-repository"]);
+    let reference = twin.reference("client", &["cat-file", "-e", &excluded_commit]);
+    let candidate = twin.candidate("client", &["cat-file", "-e", &excluded_commit]);
+    assert_eq!(reference.code, Some(1));
+    assert_ne!(candidate.code, Some(0), "excluded history was transferred");
+}
+
+#[test]
+fn ls_remote_symref_and_sort_are_applied_to_the_remote_refs() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "--bare", "remote.git"])
+        .fixture(".", &["init", "-b", "main", "source"])
+        .write("source/file", "branch\n")
+        .fixture("source", &["add", "file"])
+        .fixture("source", &["commit", "-m", "branch"])
+        .fixture("source", &["push", "../remote.git", "HEAD:refs/heads/main"])
+        .fixture("remote.git", &["symbolic-ref", "HEAD", "refs/heads/main"])
+        .fixture(".", &["init", "client"])
+        .both("client", &["remote", "add", "origin", "../remote.git"]);
+
+    twin.both(
+        "client",
+        &[
+            "ls-remote",
+            "--quiet",
+            "--symref",
+            "--sort=-refname",
+            "origin",
+        ],
+    );
+}
+
+#[test]
+fn upload_pack_hide_refs_filters_remote_advertisements() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "--bare", "remote.git"])
+        .fixture(".", &["init", "-b", "main", "source"])
+        .write("source/file", "tag target\n")
+        .fixture("source", &["add", "file"])
+        .fixture("source", &["commit", "-m", "tag target"])
+        .fixture("source", &["tag", "hidden"])
+        .fixture("source", &["push", "../remote.git", "HEAD:refs/heads/main"])
+        .fixture("source", &["push", "../remote.git", "refs/tags/hidden"])
+        .fixture("remote.git", &["symbolic-ref", "HEAD", "refs/heads/main"])
+        .fixture(
+            "remote.git",
+            &["config", "uploadpack.hideRefs", "refs/tags"],
+        )
+        .fixture(".", &["init", "client"]);
+
+    twin.both("client", &["ls-remote", "--quiet", "../remote.git"]);
+}
+
+#[test]
+fn fetch_prune_config_removes_stale_branches_and_tags() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "--bare", "remote.git"])
+        .fixture(".", &["init", "-b", "main", "source"])
+        .write("source/file", "one\n")
+        .fixture("source", &["add", "file"])
+        .fixture("source", &["commit", "-m", "one"])
+        .fixture("source", &["branch", "stale"])
+        .fixture("source", &["tag", "remote-tag"])
+        .fixture("source", &["push", "--all", "../remote.git"])
+        .fixture("source", &["push", "--tags", "../remote.git"])
+        .fixture("remote.git", &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    twin.both(".", &["clone", "--quiet", "remote.git", "client"]);
+    twin.both("client", &["tag", "local-only"]);
+    twin.fixture("source", &["push", "--delete", "../remote.git", "stale"])
+        .fixture(
+            "source",
+            &["push", "--delete", "../remote.git", "refs/tags/remote-tag"],
+        );
+    twin.both("client", &["config", "fetch.prune", "true"]);
+    twin.both("client", &["config", "fetch.pruneTags", "true"]);
+    twin.both("client", &["fetch", "--quiet", "origin"]);
+    twin.both(
+        "client",
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/remotes/origin/stale",
+        ],
+    );
+    twin.both("client", &["tag", "--list"]);
+}
+
+#[test]
+fn branch_track_local_and_inherit_modes_configure_upstreams() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-b", "main", "repo"])
+        .write("repo/file", "content\n")
+        .fixture("repo", &["add", "file"])
+        .fixture("repo", &["commit", "-m", "initial"])
+        .fixture("repo", &["config", "branch.main.remote", "origin"])
+        .fixture(
+            "repo",
+            &["config", "branch.main.merge", "refs/heads/upstream"],
+        );
+
+    twin.both("repo", &["branch", "--track", "direct", "main"]);
+    twin.both("repo", &["config", "get", "branch.direct.remote"]);
+    twin.both("repo", &["config", "get", "branch.direct.merge"]);
+    twin.both(
+        "repo",
+        &["checkout", "--track=inherit", "-b", "inherited", "main"],
+    );
+    twin.both("repo", &["config", "get", "branch.inherited.remote"]);
+    twin.both("repo", &["config", "get", "branch.inherited.merge"]);
+}
+
+#[test]
+fn fetch_set_upstream_without_a_selected_branch_does_not_configure_tracking() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-b", "main", "source"])
+        .write("source/file", "content\n")
+        .fixture("source", &["add", "file"])
+        .fixture("source", &["commit", "-m", "initial"])
+        .fixture(".", &["init", "-b", "main", "client"])
+        .both("client", &["remote", "add", "origin", "../source"]);
+
+    twin.both("client", &["fetch", "--quiet", "--set-upstream", "origin"]);
+    twin.both("client", &["config", "get", "branch.main.remote"]);
+}

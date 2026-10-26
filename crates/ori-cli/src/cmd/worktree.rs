@@ -680,7 +680,9 @@ pub fn ls_files(parsed: super::options::ParsedArgs) -> Result<()> {
             if !unmerged && entry.stage() != 0 && !(stage || tags) {
                 continue;
             }
-            let exists = fs::symlink_metadata(worktree_path(&root, &entry.path)).is_ok();
+            let inspect_worktree = deleted || modified || tags;
+            let exists =
+                inspect_worktree && fs::symlink_metadata(worktree_path(&root, &entry.path)).is_ok();
             let changed = exists
                 && !entry_matches_worktree(entry, &worktree_path(&root, &entry.path), true, true)?;
             if cached || stage || unmerged || tags {
@@ -1717,59 +1719,267 @@ pub fn mv(parsed: super::options::ParsedArgs) -> Result<()> {
     let dry = parsed.is_set("dry-run");
     let quiet = parsed.is_set("quiet");
     let verbose = parsed.is_set("verbose");
+    let keep_going = parsed.is_set("k");
     let paths = parsed.arguments;
-    if paths.len() != 2 {
+    if paths.len() < 2 {
         return Err(usage("usage: git mv <source> <destination>", MV_USAGE));
     }
     let repo = Repository::discover()?;
     let root = require_worktree(&repo)?.to_path_buf();
-    let mut index = repo.read_index()?;
-    let src = normalize_arg(paths[0].as_os_str());
-    let dst = normalize_arg(paths[1].as_os_str());
-    let src_abs = worktree_path(&root, &src);
-    let dst_abs = worktree_path(&root, &dst);
-    if !src_abs.exists() && fs::symlink_metadata(&src_abs).is_err() {
-        return Err(Error::fatal(format!(
-            "bad source, source={} is not in the index",
-            display_path(&src)
-        )));
-    }
-    if dst_abs.exists() && !force {
-        return Err(Error::fatal(format!(
-            "destination '{}' already exists",
-            display_path(&dst)
-        )));
-    }
-    let moved = index
-        .entries
+    let cwd = env::current_dir()?;
+    let source_args = &paths[..paths.len() - 1];
+    let destination_arg = paths.last().unwrap();
+    let destination_has_slash = os_bytes(destination_arg.as_os_str()).ends_with(b"/");
+    let destination = mv_argument_path(&root, &cwd, destination_arg.as_os_str())?;
+    let destination_abs = worktree_path(&root, &destination);
+    let source_paths = source_args
         .iter()
-        .filter(|e| e.path == src || e.path.starts_with(&[src.as_slice(), b"/"].concat()))
-        .cloned()
-        .collect::<Vec<_>>();
-    if moved.is_empty() {
-        return Err(Error::fatal(format!(
-            "{} is not under version control",
-            display_path(&src)
-        )));
+        .map(|source| mv_argument_path(&root, &cwd, source.as_os_str()))
+        .collect::<Result<Vec<_>>>()?;
+    let destination_exists_directory = destination_abs.is_dir();
+    let destination_is_directory =
+        source_paths.len() > 1 || destination_has_slash || destination_exists_directory;
+    if source_paths.len() > 1 && !destination_abs.is_dir() {
+        return Err(Error::fatal("destination must be a directory"));
     }
-    if !dry {
-        if let Some(parent) = dst_abs.parent() {
-            fs::create_dir_all(parent)?;
+    if destination_has_slash && !destination_abs.exists() {
+        let first = &source_paths[0];
+        if !worktree_path(&root, first).is_dir() {
+            return Err(Error::fatal("destination directory does not exist"));
         }
-        fs::rename(&src_abs, &dst_abs)?;
-        index
+    }
+    for (at, source) in source_paths.iter().enumerate() {
+        for other in &source_paths[at + 1..] {
+            let source_prefix = [source.as_slice(), b"/"].concat();
+            let other_prefix = [other.as_slice(), b"/"].concat();
+            if source.starts_with(&other_prefix) || other.starts_with(&source_prefix) {
+                let (child, parent) = if source.len() > other.len() {
+                    (source, other)
+                } else {
+                    (other, source)
+                };
+                return Err(Error::fatal(format!(
+                    "cannot move both '{}' and its parent directory '{}'",
+                    display_path(child),
+                    display_path(parent)
+                )));
+            }
+        }
+    }
+    let mut index = repo.read_index()?;
+    let mut moved_any = false;
+    for source in source_paths {
+        if source.is_empty()
+            || source == destination
+            || destination.starts_with(&[source.as_slice(), b"/"].concat())
+        {
+            let message = format!("cannot move {} into itself", display_path(&source));
+            if !keep_going {
+                return Err(Error::fatal(message));
+            }
+            continue;
+        }
+        let source_abs = worktree_path(&root, &source);
+        if !source_abs.exists() && fs::symlink_metadata(&source_abs).is_err() {
+            let message = format!(
+                "bad source, source={} is not in the index",
+                display_path(&source)
+            );
+            if !keep_going {
+                return Err(Error::fatal(message));
+            }
+            continue;
+        }
+        let source_is_directory = source_abs.is_dir();
+        let target = if source_args.len() > 1 || destination_exists_directory {
+            let name = source_abs
+                .file_name()
+                .ok_or_else(|| Error::fatal("bad source"))?;
+            let mut target = destination.clone();
+            if !target.is_empty() {
+                target.extend_from_slice(b"/");
+            }
+            target.extend_from_slice(os_bytes(name));
+            target
+        } else if destination_has_slash && !destination_abs.exists() && source_is_directory {
+            destination.clone()
+        } else if destination_is_directory {
+            let name = source_abs
+                .file_name()
+                .ok_or_else(|| Error::fatal("bad source"))?;
+            let mut target = destination.clone();
+            target.extend_from_slice(b"/");
+            target.extend_from_slice(os_bytes(name));
+            target
+        } else {
+            destination.clone()
+        };
+        let target_abs = worktree_path(&root, &target);
+        if let Some(message) =
+            validate_mv_destination(&root, &target_abs, destination_is_directory, &target, force)
+        {
+            if !keep_going {
+                return Err(Error::fatal(message));
+            }
+            continue;
+        }
+        if index
             .entries
-            .retain(|e| e.path != src && !e.path.starts_with(&[src.as_slice(), b"/"].concat()));
-        for mut entry in moved {
-            entry.path.splice(0..src.len(), dst.iter().copied());
-            index.insert(entry)?;
+            .iter()
+            .any(|entry| entry.path == source && entry.stage() > 0)
+        {
+            let message = format!(
+                "{} is conflicted and cannot be moved",
+                display_path(&source)
+            );
+            if !keep_going {
+                return Err(Error::fatal(message));
+            }
+            continue;
         }
+        let prefix = [source.as_slice(), b"/"].concat();
+        let mut moved = index
+            .entries
+            .iter()
+            .filter(|entry| entry.path == source || entry.path.starts_with(&prefix))
+            .cloned()
+            .collect::<Vec<_>>();
+        if moved.is_empty() {
+            let message = format!("{} is not under version control", display_path(&source));
+            if !keep_going {
+                return Err(Error::fatal(message));
+            }
+            continue;
+        }
+        if !dry {
+            if (target_abs.exists() || fs::symlink_metadata(&target_abs).is_ok()) && force {
+                if target_abs.is_dir() {
+                    fs::remove_dir_all(&target_abs)?;
+                } else {
+                    fs::remove_file(&target_abs)?;
+                }
+                index.entries.retain(|entry| {
+                    entry.path != target
+                        && !entry.path.starts_with(&[target.as_slice(), b"/"].concat())
+                });
+            }
+            if let Some(parent) = target_abs.parent()
+                && !parent.is_dir()
+            {
+                let message = if parent.exists() {
+                    "destination is not a directory"
+                } else {
+                    "destination directory does not exist"
+                };
+                if !keep_going {
+                    return Err(Error::fatal(message));
+                }
+                continue;
+            }
+            if force {
+                for entry in &mut moved {
+                    let absolute = worktree_path(&root, &entry.path);
+                    if let Ok((data, mode, metadata)) = read_worktree_file(&absolute, true, true) {
+                        let data = repo.convert_worktree_content(
+                            &entry.path,
+                            &data,
+                            WorktreeConversion::Clean,
+                        )?;
+                        entry.oid = repo.write_object(&GitObject {
+                            kind: ObjectKind::Blob,
+                            data,
+                        })?;
+                        entry.mode = mode;
+                        apply_stat(entry, &metadata);
+                    }
+                }
+            }
+            fs::rename(&source_abs, &target_abs)?;
+            index
+                .entries
+                .retain(|entry| entry.path != source && !entry.path.starts_with(&prefix));
+            for mut entry in moved {
+                entry.path.splice(0..source.len(), target.iter().copied());
+                index.insert(entry)?;
+            }
+            moved_any = true;
+        }
+        if verbose && !quiet {
+            println!(
+                "Renaming {} to {}",
+                display_path(&source),
+                display_path(&target)
+            );
+        }
+    }
+    if !dry && moved_any {
         repo.write_index(&index)?;
     }
-    if verbose && !quiet {
-        println!("Renaming {} to {}", display_path(&src), display_path(&dst));
-    }
     Ok(())
+}
+
+fn mv_argument_path(root: &Path, cwd: &Path, argument: &OsStr) -> Result<Vec<u8>> {
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let input = PathBuf::from(argument);
+    let full = if input.is_absolute() {
+        input
+    } else {
+        cwd.join(input)
+    };
+    let relative = full
+        .strip_prefix(&root)
+        .map_err(|_| Error::fatal("absolute path is outside the repository"))?;
+    let mut normalized = PathBuf::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::CurDir => (),
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err(Error::fatal("path is outside the repository"));
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(path_bytes(&normalized))
+}
+
+fn validate_mv_destination(
+    root: &Path,
+    target: &Path,
+    destination_is_directory: bool,
+    display: &[u8],
+    force: bool,
+) -> Option<String> {
+    if (target.exists() || fs::symlink_metadata(target).is_ok()) && !force {
+        if fs::symlink_metadata(target).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            return Some("destination exists".to_owned());
+        }
+        return Some(format!(
+            "destination '{}' already exists",
+            display_path(display)
+        ));
+    }
+    let mut missing_parent = false;
+    let mut parent = target.parent()?;
+    while parent.starts_with(root) && parent != root {
+        match fs::symlink_metadata(parent) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Some("destination is beyond a symbolic link".to_owned());
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Some("destination is not a directory".to_owned());
+            }
+            Err(_) => missing_parent = true,
+            _ => (),
+        }
+        parent = parent.parent()?;
+    }
+    if missing_parent || (destination_is_directory && !target.parent().is_some_and(Path::is_dir)) {
+        return Some("destination directory does not exist".to_owned());
+    }
+    None
 }
 
 struct Selection {

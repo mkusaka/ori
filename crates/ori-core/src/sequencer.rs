@@ -90,7 +90,9 @@ impl TodoItem {
         } else {
             if let Some(commit) = self.commit {
                 line.push(b' ');
-                line.extend_from_slice(commit.to_hex().as_bytes());
+                let hex = commit.to_hex();
+                let bytes = hex.as_bytes();
+                line.extend_from_slice(&bytes[..7.min(bytes.len())]);
             } else if let Some(commit_text) = &self.commit_text {
                 line.push(b' ');
                 line.extend_from_slice(commit_text);
