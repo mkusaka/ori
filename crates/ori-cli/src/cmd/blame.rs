@@ -293,12 +293,14 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
                 );
                 if commit.parents.is_empty() {
                     output.extend_from_slice(b"boundary\n");
-                } else if let Some(parent) = commit.parents.first() {
+                } else if let Some((parent, parent_path)) =
+                    blame.previous.get(&(oid, source_path.to_vec()))
+                {
                     output.extend_from_slice(
                         format!(
                             "previous {} {}\n",
                             parent,
-                            String::from_utf8_lossy(source_path)
+                            String::from_utf8_lossy(parent_path)
                         )
                         .as_bytes(),
                     );

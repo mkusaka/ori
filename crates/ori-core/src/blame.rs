@@ -2,7 +2,6 @@
 //! engines. Contents and edit maps are cached by object id so unchanged history
 //! never requires materializing whole trees or re-diffing a blob pair.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry};
 
 use crate::diff::{self, DiffOptions, EditRange, Whitespace};
@@ -23,6 +22,9 @@ pub struct BlameResult {
     pub path: Vec<u8>,
     pub content: Vec<u8>,
     pub lines: Vec<LineOrigin>,
+    /// For each blamed commit and path, the first parent that still had the
+    /// file (possibly under another name) and that name.
+    pub previous: HashMap<(ObjectId, Vec<u8>), (ObjectId, Vec<u8>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +182,7 @@ pub fn blame(
             path: path.clone(),
         })
         .collect::<Vec<_>>();
+    let mut previous = HashMap::new();
     let mut pending = HashMap::<ObjectId, Vec<Claim>>::new();
     pending.insert(
         tip,
@@ -231,6 +234,11 @@ pub fn blame(
                     find_copies,
                 }
                 .find(*parent, current_blob, &current_path)?;
+                if let Some((_, parent_path)) = candidates.first() {
+                    previous
+                        .entry((oid, current_path.clone()))
+                        .or_insert_with(|| (*parent, parent_path.clone()));
+                }
                 for (candidate, parent_path) in candidates {
                     let parent_commit = &commits[&candidate];
                     let Some((_, parent_blob)) =
@@ -262,19 +270,19 @@ pub fn blame(
                             }
                         })
                         .collect::<Vec<_>>();
-                    let score = mapped.iter().filter(|line| line.is_some()).count();
+                    let score = if parent_blob == current_blob {
+                        usize::MAX
+                    } else {
+                        mapped.iter().filter(|line| line.is_some()).count()
+                    };
                     if score > 0 {
                         plans.push((score, parent_index, candidate, parent_path, mapped));
                     }
                 }
             }
-            let parent_bias = claims.len().div_ceil(48);
-            plans.sort_by_key(|plan| {
-                Reverse(
-                    plan.0
-                        .saturating_add(parent_bias.saturating_mul(commit.parents.len() - plan.1)),
-                )
-            });
+            if let Some(same) = plans.iter().position(|plan| plan.0 == usize::MAX) {
+                plans = vec![plans.swap_remove(same)];
+            }
             let mut remaining = claims.into_iter().enumerate().collect::<Vec<_>>();
             for (_, _, candidate, parent_path, mapped) in plans {
                 if remaining.is_empty() {
@@ -309,6 +317,7 @@ pub fn blame(
         path,
         content,
         lines,
+        previous,
     })
 }
 

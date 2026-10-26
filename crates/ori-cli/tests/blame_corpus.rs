@@ -54,6 +54,87 @@ fn blame_matches_git_across_moves_merges_and_renames() {
     t.both("repo", &["blame", "--line-porcelain", "-M", "renamed.txt"]);
 }
 
+fn commit_file(t: &Twin, path: &str, contents: &str, message: &str) {
+    t.write(&format!("repo/{path}"), contents)
+        .fixture("repo", &["add", path])
+        .fixture("repo", &["commit", "-q", "-m", message]);
+}
+
+#[test]
+fn merge_hands_lines_to_parents_in_order() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"]);
+    let numbered = |line: &dyn Fn(usize) -> String| -> String {
+        (1..=10)
+            .map(|i| match i {
+                5 => format!("{}shared\n", line(i)),
+                _ => line(i),
+            })
+            .collect()
+    };
+    commit_file(
+        &t,
+        "f",
+        &(1..=10).map(|i| format!("line {i}\n")).collect::<String>(),
+        "base",
+    );
+    t.fixture("repo", &["checkout", "-q", "-b", "side"]);
+    commit_file(
+        &t,
+        "f",
+        &numbered(&|i| format!("line {i}\n")),
+        "side adds shared",
+    );
+    t.fixture("repo", &["checkout", "-q", "main"]);
+    let main = numbered(&|i| match i {
+        1..=8 => format!("main {i}\n"),
+        _ => format!("line {i}\n"),
+    });
+    commit_file(&t, "f", &main, "main rewrites and adds shared");
+    t.fixture(
+        "repo",
+        &["merge", "-q", "-s", "ours", "--no-commit", "side"],
+    );
+    let merged = numbered(&|i| match i {
+        1 => "main 1\n".to_owned(),
+        _ => format!("line {i}\n"),
+    });
+    commit_file(&t, "f", &merged, "merge side, closer to it");
+    t.both("repo", &["blame", "--porcelain", "f"]);
+}
+
+#[test]
+fn porcelain_names_previous_only_when_a_parent_had_the_file() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"]);
+    commit_file(&t, "lib.c", "one\ntwo\nthree\n", "base");
+    commit_file(
+        &t,
+        "copy.c",
+        "one\ntwo\nthree\nfour\n",
+        "copy without rename",
+    );
+    commit_file(&t, "copy.c", "zero\none\ntwo\nthree\nfour\n", "edit copy");
+    t.fixture("repo", &["mv", "copy.c", "moved.c"])
+        .fixture("repo", &["commit", "-q", "-m", "rename"]);
+    t.both("repo", &["blame", "--porcelain", "moved.c"]);
+    t.both("repo", &["blame", "--line-porcelain", "lib.c"]);
+}
+
+#[test]
+fn blame_matches_lines_with_unchanged_tail_dropped() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"]);
+    let filler: String = (0..102).map(|i| format!("f{i:08}\n")).collect();
+    // The first tail is dropped up to "M"; the longer ones keep "}" visible.
+    for extra in ["", "g\n", "gg\n"] {
+        let tail = format!("M\n}}\n{filler}{extra}");
+        commit_file(&t, "f", &format!("b\nX\nb\n{tail}"), "old");
+        commit_file(&t, "f", &format!("}}\nb\nb\nY\nb\n{tail}"), "new");
+        t.both("repo", &["blame", "--porcelain", "f"]);
+    }
+}
+
 #[test]
 fn full_git_source_blame_porcelain_matches_reference() {
     if std::env::var("ORI_BLAME_CORPUS").as_deref() != Ok("full") {
