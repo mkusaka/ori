@@ -209,6 +209,26 @@ fn diff_stat_uses_git_default_algorithm_for_reordered_repeated_blocks() {
 }
 
 #[test]
+fn diffstat_scales_each_nonzero_side_independently() {
+    let t = Twin::new();
+    let large = (0..1000)
+        .map(|line| format!("large {line}\n"))
+        .collect::<String>();
+    let small = (0..100)
+        .map(|line| format!("small {line}\n"))
+        .collect::<String>();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/large.txt", b"stable\n")
+        .write("repo/small.txt", b"before\n")
+        .fixture("repo", &["add", "."])
+        .fixture("repo", &["commit", "-q", "-m", "base"])
+        .write("repo/large.txt", format!("stable\n{large}"))
+        .write("repo/small.txt", small)
+        .fixture("repo", &["commit", "-qam", "scaled changes"]);
+    t.both("repo", &["diff", "HEAD~", "HEAD", "--stat"]);
+}
+
+#[test]
 fn configured_abbreviation_is_shared_by_history_diff_and_describe() {
     let t = repository_with_merge();
     t.fixture("repo", &["config", "core.abbrev", "12"])
