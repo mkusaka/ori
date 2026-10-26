@@ -326,6 +326,10 @@ fn log_quiet_suppresses_only_the_default_diff() {
         &["show", "--quiet", "--stat", "--format=%s", "HEAD^"],
     );
     t.both("repo", &["log", "-q", "-1", "--format=%s"]);
+    t.both("repo", &["show", "--quiet", "HEAD"]);
+    t.both("repo", &["show", "-s", "HEAD"]);
+    t.both("repo", &["show", "--format=%s", "HEAD"]);
+    t.both("repo", &["show", "--oneline", "HEAD"]);
 }
 
 #[test]
@@ -334,4 +338,17 @@ fn show_no_diff_merges_prints_merges_without_their_diff() {
     t.both("repo", &["show", "--no-diff-merges", "HEAD", "HEAD^"]);
     t.both("repo", &["show", "--no-diff-merges"]);
     t.both("repo", &["show", "--diff-merges=off", "--format=%s"]);
+}
+
+#[test]
+fn suppressed_merge_diff_keeps_one_line_formats_compact() {
+    let t = repository_with_merge();
+    for args in [
+        vec!["show", "-s", "--format=%s", "HEAD", "HEAD^"],
+        vec!["show", "-s", "--format=%s", "HEAD"],
+        vec!["show", "--oneline", "-s", "HEAD", "HEAD^"],
+        vec!["show", "-s", "HEAD", "HEAD^"],
+    ] {
+        t.both("repo", &args);
+    }
 }

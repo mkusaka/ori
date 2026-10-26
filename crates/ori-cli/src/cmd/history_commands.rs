@@ -3059,6 +3059,8 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
             && merge_mode == MergeDiffMode::Off
             && options.diff_merges.is_none()
             && diff_options.is_some()
+            && !parsed.is_set("no-patch")
+            && !parsed.is_set("no-patch-short")
         {
             while output.ends_with(b"\n\n\n") {
                 output.pop();
