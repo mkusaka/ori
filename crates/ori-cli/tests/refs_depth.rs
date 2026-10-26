@@ -33,6 +33,15 @@ fn history() -> Twin {
 }
 
 #[test]
+fn show_keeps_multiple_explicit_commits_in_argument_order() {
+    let t = history();
+    t.both(
+        "repo",
+        &["show", "--no-patch", "--format=%H", "HEAD~", "HEAD"],
+    );
+}
+
+#[test]
 fn for_each_ref_formats_commit_contents_trailers_and_upstream_metadata() {
     let t = history();
     t.both(
