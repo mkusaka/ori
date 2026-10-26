@@ -9,7 +9,9 @@ use crate::ignore::IgnoreOptions;
 use crate::index::IndexEntry;
 use crate::repo::Repository;
 use crate::walk::{DirectoryMode, EntryKind, WalkOptions, WorktreeIgnoreFiles, walk_worktree};
-use crate::worktree::{entry_matches_worktree_with_conversion, os_bytes, worktree_path};
+use crate::worktree::{
+    entry_matches_worktree_with_conversion_and_index_mtime, os_bytes, worktree_path,
+};
 use crate::{ObjectId, Result};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -94,6 +96,9 @@ impl Repository {
             .as_deref()
             .ok_or("this operation must be run in a work tree")?;
         let mut index = self.read_index()?;
+        let index_mtime = fs::metadata(self.index_path())
+            .ok()
+            .and_then(|metadata| metadata.modified().ok());
         index.entries = self.expand_sparse_index_entries(&index)?;
         let head_oid = self.resolve_ref("HEAD").ok();
         let branch = crate::commit::head_branch(self);
@@ -176,13 +181,14 @@ impl Repository {
                 submodule_worktree_status(entry, &path, untracked != "no")?
             } else if fs::symlink_metadata(&path).is_err() {
                 'D'
-            } else if !entry_matches_worktree_with_conversion(
+            } else if !entry_matches_worktree_with_conversion_and_index_mtime(
                 self,
                 entry,
                 &path,
                 &entry.path,
                 file_mode,
                 symlinks,
+                index_mtime,
             )? {
                 let mode = fs::symlink_metadata(&path)
                     .ok()

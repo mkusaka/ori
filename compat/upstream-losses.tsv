@@ -114,3 +114,7 @@ t4202-log.sh	150	vacuous: also passes with the null candidate
 t4208-log-magic-pathspec.sh	6,9,15,18	vacuous: also passes with the null candidate
 t4209-log-pickaxe.sh	24,38	vacuous: also passes with the null candidate
 t7810-grep.sh	159	vacuous: also passes with the null candidate
+t2072-restore-pathspec-file.sh	2-8,10,12	wave-6 merges; t7512:41 owned by RB2, t7406/t2072/t9903 owned by FX1
+t7406-submodule-update.sh	24	wave-6 merges; t7512:41 owned by RB2, t7406/t2072/t9903 owned by FX1
+t7512-status-help.sh	41	wave-6 merges; t7512:41 owned by RB2, t7406/t2072/t9903 owned by FX1
+t9903-bash-prompt.sh	4-5,11-13,15,17,22-24,26,36,38,45,53,59,61,63,66	wave-6 merges; t7512:41 owned by RB2, t7406/t2072/t9903 owned by FX1

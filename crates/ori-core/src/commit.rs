@@ -68,6 +68,21 @@ impl Repository {
         )
     }
 
+    pub fn log_head_rebase(
+        &self,
+        old: ObjectId,
+        new: ObjectId,
+        committer: &Identity,
+        message: &str,
+    ) -> Result<()> {
+        let policy = FsyncPolicy::load_validated(Some(self))?;
+        append_reflog(
+            &self.git_dir.join("logs/HEAD"),
+            &reflog_line(old, new, committer, message),
+            &policy,
+        )
+    }
+
     pub fn log_head_checkout(
         &self,
         old: Option<ObjectId>,

@@ -8,12 +8,12 @@ use flate2::read::ZlibDecoder;
 use ori_core::attributes::{
     AttributeFileProvider, AttributeOptions, AttributeValue, check_attributes,
 };
-use ori_core::config::write_lockfile;
+use ori_core::config::{Config, is_true, write_lockfile};
 use ori_core::index::{EntryFlags, IndexEntry};
 use ori_core::merge_file::{self, ConflictStyle, Favor, MergeOptions};
 use ori_core::object::{GitObject, ObjectKind};
 use ori_core::repo::Repository;
-use ori_core::worktree::{os_bytes, require_worktree, worktree_path};
+use ori_core::worktree::{WorktreeConversion, os_bytes, require_worktree, worktree_path};
 use ori_core::{Error, Result};
 
 use super::options::{DeclarativeOption as Opt, ParsedArgs};
@@ -191,6 +191,9 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8]) -> Result<()> {
     let root = require_worktree(&repo)?.to_path_buf();
     let mut index = repo.read_index()?;
     let cached = parsed.is_set("cached");
+    let autocrlf_enabled = Config::read_all(Some(&repo))?
+        .value("core.autocrlf")
+        .is_some_and(|value| value.eq_ignore_ascii_case("input") || is_true(value));
     let mut threeway_conflict = false;
     let update_index = cached || parsed.is_set("index");
     for file in files {
@@ -211,6 +214,21 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8]) -> Result<()> {
                 format!("error: patch failed: {}\n", String::from_utf8_lossy(&path)),
             ));
         }
+        let worktree_current = if cached {
+            None
+        } else {
+            Some(fs::read(&full).unwrap_or_default())
+        };
+        let cleaned_worktree = worktree_current
+            .as_deref()
+            .map(|data| {
+                if autocrlf_enabled {
+                    repo.convert_worktree_content(&path, data, WorktreeConversion::Clean)
+                } else {
+                    Ok(data.to_vec())
+                }
+            })
+            .transpose()?;
         let current = if update_index {
             if let Some(entry) = index.find(&path, 0) {
                 repo.read_object(&entry.oid)?.data
@@ -218,12 +236,12 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8]) -> Result<()> {
                 Vec::new()
             }
         } else {
-            fs::read(&full).unwrap_or_default()
+            cleaned_worktree.clone().unwrap_or_default()
         };
         if parsed.is_set("index")
             && !cached
             && exists
-            && fs::read(&full).ok().as_deref() != Some(current.as_slice())
+            && cleaned_worktree.as_deref() != Some(current.as_slice())
         {
             return Err(Error::Exit(
                 1,
@@ -320,7 +338,12 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8]) -> Result<()> {
                 if let Some(parent) = full.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                write_lockfile(&full, &result)?;
+                let worktree_result = if autocrlf_enabled {
+                    repo.convert_worktree_content(&path, &result, WorktreeConversion::Smudge)?
+                } else {
+                    result.clone()
+                };
+                write_lockfile(&full, &worktree_result)?;
                 if let Some(mode) = file.new_mode {
                     fs::set_permissions(
                         &full,

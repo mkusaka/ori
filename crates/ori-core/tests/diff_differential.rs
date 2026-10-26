@@ -82,6 +82,30 @@ fn assert_same(old: &[u8], new: &[u8], opts: &[&str], options: &DiffOptions) {
 }
 
 #[test]
+fn blame_edit_ranges_bound_trace_memory_for_large_reorders() {
+    let old = (0..6_000)
+        .map(|line| format!("line-{line:05}\n"))
+        .collect::<String>();
+    let new = (0..6_000)
+        .rev()
+        .map(|line| format!("line-{line:05}\n"))
+        .collect::<String>();
+    let started = std::time::Instant::now();
+    let options = DiffOptions {
+        context: 0,
+        ..DiffOptions::default()
+    };
+    let edits = diff::edit_ranges(old.as_bytes(), new.as_bytes(), &options)
+        .expect("text diff should produce edit ranges");
+    assert!(!edits.is_empty());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "large blame diff took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
 fn hand_picked_algorithm_whitespace_and_hunk_boundaries_match_git() {
     let cases: &[(&[u8], &[u8], &[&str])] = &[
         (

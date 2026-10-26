@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+mod myers;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Algorithm {
     #[default]
@@ -83,7 +85,7 @@ enum Op {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct EditRange {
+pub struct EditRange {
     pub old_start: usize,
     pub old_end: usize,
     pub new_start: usize,
@@ -127,8 +129,8 @@ pub fn matching_lines(
 /// Return the changed line ranges selected by the same diff machinery used by
 /// `diff`. The merge engine consumes these ranges without parsing a rendered
 /// patch, whose textual form cannot represent arbitrary input bytes safely.
-pub(crate) fn edit_ranges(old: &[u8], new: &[u8], options: &DiffOptions) -> Option<Vec<EditRange>> {
-    let (_, _, ops) = compute_ops_inner(old, new, options, true)?;
+pub fn edit_ranges(old: &[u8], new: &[u8], options: &DiffOptions) -> Option<Vec<EditRange>> {
+    let (_, _, ops) = compute_ops(old, new, options)?;
     let mut ranges = Vec::new();
     let (mut old_cursor, mut new_cursor) = (0, 0);
     let mut at = 0;
@@ -163,46 +165,128 @@ fn compute_ops<'a>(
     new: &'a [u8],
     options: &DiffOptions,
 ) -> Option<(Vec<Line<'a>>, Vec<Line<'a>>, Vec<Op>)> {
-    compute_ops_inner(old, new, options, false)
-}
-
-fn compute_ops_inner<'a>(
-    old: &'a [u8],
-    new: &'a [u8],
-    options: &DiffOptions,
-    merge_tiebreak: bool,
-) -> Option<(Vec<Line<'a>>, Vec<Line<'a>>, Vec<Op>)> {
     if old[..old.len().min(8_000)].contains(&0) || new[..new.len().min(8_000)].contains(&0) {
         return None;
     }
     let old_lines = lines(old);
     let new_lines = lines(new);
-    let mut ops = match &options.algorithm {
-        Algorithm::Myers => {
-            if options.indent_heuristic
-                && !merge_tiebreak
-                && old_lines.len().max(new_lines.len()) <= 100
-                && (has_repeated_lines(&old_lines, options.whitespace)
-                    || has_repeated_lines(&new_lines, options.whitespace))
-            {
-                minimal(&old_lines, &new_lines, options.whitespace)
-            } else {
-                myers(&old_lines, &new_lines, options.whitespace)
-            }
-        }
-        Algorithm::Minimal => minimal(&old_lines, &new_lines, options.whitespace),
-        Algorithm::Patience => patience(&old_lines, &new_lines, options.whitespace),
-        Algorithm::Histogram => histogram(&old_lines, &new_lines, options.whitespace),
+    let (old_kept, _) = if options.context == 0 {
+        unchanged_tail_cut(old, new)
+    } else {
+        (old.len(), new.len())
+    };
+    let tail = lines(&old[old_kept..]).len();
+    let old_head = &old_lines[..old_lines.len() - tail];
+    let new_head = &new_lines[..new_lines.len() - tail];
+    let (a, b) = line_classes(old_head, new_head, options.whitespace);
+    let mode = options.whitespace;
+    let mut flags = match &options.algorithm {
+        Algorithm::Myers => myers::diff(&a, &b, false),
+        Algorithm::Minimal => myers::diff(&a, &b, true),
+        Algorithm::Patience => flags_from_ops(&patience(old_head, new_head, mode), &a, &b),
+        Algorithm::Histogram => flags_from_ops(&histogram(old_head, new_head, mode), &a, &b),
         Algorithm::Anchored(prefixes) => {
-            anchored(&old_lines, &new_lines, options.whitespace, prefixes)
+            flags_from_ops(&anchored(old_head, new_head, mode, prefixes), &a, &b)
         }
     };
+    let old_text: Vec<&[u8]> = old_head.iter().map(|line| line.bytes).collect();
+    let new_text: Vec<&[u8]> = new_head.iter().map(|line| line.bytes).collect();
+    let heuristic = options.indent_heuristic;
+    myers::compact(
+        &a,
+        &mut flags.old,
+        &flags.new,
+        heuristic.then_some(&old_text),
+    );
+    myers::compact(
+        &b,
+        &mut flags.new,
+        &flags.old,
+        heuristic.then_some(&new_text),
+    );
+    let mut ops = ops_from_flags(&flags);
+    let (old_len, new_len) = (old_head.len(), new_head.len());
+    ops.extend((0..tail).map(|i| Op::Equal(old_len + i, new_len + i)));
     suppress_ignored_changes(&mut ops, &old_lines, &new_lines, options);
     normalize_change_order(&mut ops);
-    if options.indent_heuristic {
-        compact_ops(&mut ops, &old_lines, &new_lines, options.whitespace);
-    }
     Some((old_lines, new_lines, ops))
+}
+
+/// One equivalence class id per line, shared by both sides.
+fn line_classes(old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace) -> (Vec<u32>, Vec<u32>) {
+    let mut classes = HashMap::new();
+    let mut class = |line: &Line<'_>| {
+        let next = classes.len() as u32;
+        *classes.entry(comparison_key(line, mode)).or_insert(next)
+    };
+    let a = old.iter().map(&mut class).collect();
+    let b = new.iter().map(&mut class).collect();
+    (a, b)
+}
+
+fn flags_from_ops(ops: &[Op], a: &[u32], b: &[u32]) -> myers::Flags {
+    let mut flags = myers::Flags {
+        old: vec![false; a.len()],
+        new: vec![false; b.len()],
+    };
+    for op in ops {
+        match *op {
+            Op::Delete(i) => flags.old[i] = true,
+            Op::Insert(j) => flags.new[j] = true,
+            Op::Equal(..) => {}
+        }
+    }
+    flags
+}
+
+fn ops_from_flags(flags: &myers::Flags) -> Vec<Op> {
+    let (old, new) = (&flags.old, &flags.new);
+    let mut ops = Vec::with_capacity(old.len() + new.len());
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        if i < old.len() && old[i] {
+            ops.push(Op::Delete(i));
+            i += 1;
+        } else if j < new.len() && new[j] {
+            ops.push(Op::Insert(j));
+            j += 1;
+        } else {
+            ops.push(Op::Equal(i, j));
+            i += 1;
+            j += 1;
+        }
+    }
+    ops
+}
+
+/// The default matcher without sliding, for the patience and histogram
+/// algorithms' regions that have no anchor line.
+fn myers(old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace) -> Vec<Op> {
+    let (a, b) = line_classes(old, new, mode);
+    ops_from_flags(&myers::diff(&a, &b, false))
+}
+
+/// Byte lengths of `old` and `new` left for line matching when no context is
+/// wanted: the shared tail is dropped in whole 1024-byte blocks, then the cut
+/// moves forward to the end of the line it falls in.
+fn unchanged_tail_cut(old: &[u8], new: &[u8]) -> (usize, usize) {
+    const BLOCK: usize = 1024;
+    let common = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let trimmed = common / BLOCK * BLOCK;
+    if trimmed == 0 {
+        return (old.len(), new.len());
+    }
+    let cut = old.len() - trimmed;
+    let keep = old[cut..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(old.len(), |at| cut + at + 1);
+    (keep, new.len() - (old.len() - keep))
 }
 
 fn lines(data: &[u8]) -> Vec<Line<'_>> {
@@ -268,15 +352,6 @@ fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
 
-fn has_repeated_lines(lines: &[Line<'_>], mode: Whitespace) -> bool {
-    let mut seen = HashMap::new();
-    lines.iter().any(|line| {
-        let count = seen.entry(comparison_key(line, mode)).or_insert(0usize);
-        *count += 1;
-        *count > 1
-    })
-}
-
 fn comparison_key(line: &Line<'_>, mode: Whitespace) -> (Vec<u8>, bool) {
     (
         comparable(line, mode),
@@ -285,230 +360,10 @@ fn comparison_key(line: &Line<'_>, mode: Whitespace) -> (Vec<u8>, bool) {
 }
 
 fn same(a: &Line<'_>, b: &Line<'_>, mode: Whitespace) -> bool {
+    if mode == Whitespace::Exact {
+        return a.bytes == b.bytes && a.terminated == b.terminated;
+    }
     comparison_key(a, mode) == comparison_key(b, mode)
-}
-
-fn minimal(old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace) -> Vec<Op> {
-    let n = old.len();
-    let m = new.len();
-    if n.saturating_mul(m) > 4_000_000 {
-        return myers_minimal(old, new, mode);
-    }
-    let mut lcs = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            lcs[i][j] = if same(&old[i], &new[j], mode) {
-                lcs[i + 1][j + 1] + 1
-            } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
-            };
-        }
-    }
-    let mut i = 0;
-    let mut j = 0;
-    let mut out = Vec::with_capacity(n + m);
-    while i < n || j < m {
-        if i < n && j < m && same(&old[i], &new[j], mode) {
-            let old_occurs_later = old[i + 1..].iter().any(|line| same(line, &old[i], mode));
-            if !old_occurs_later && j + 1 < m && lcs[i][j + 1] == lcs[i][j] {
-                out.push(Op::Insert(j));
-                j += 1;
-            } else {
-                out.push(Op::Equal(i, j));
-                i += 1;
-                j += 1;
-            }
-        } else if i < n && (j == m || lcs[i + 1][j] > lcs[i][j + 1]) {
-            out.push(Op::Delete(i));
-            i += 1;
-        } else if j < m {
-            out.push(Op::Insert(j));
-            j += 1;
-        } else {
-            out.push(Op::Delete(i));
-            i += 1;
-        }
-    }
-    out
-}
-
-fn myers(old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace) -> Vec<Op> {
-    // Keep the full trace for ordinary files; large histories use the bounded
-    // frontier below to avoid quadratic trace memory.
-    if old.len().max(new.len()) <= 100 {
-        myers_minimal(old, new, mode)
-    } else {
-        myers_segmented(old, new, mode)
-    }
-}
-
-fn myers_segmented(old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace) -> Vec<Op> {
-    let n = old.len();
-    let m = new.len();
-    if n == 0 {
-        return (0..m).map(Op::Insert).collect();
-    }
-    if m == 0 {
-        return (0..n).map(Op::Delete).collect();
-    }
-    // The trace stores a frontier per edit distance, so cap it before
-    // finishing the remaining suffix with the exact minimal matcher.
-    const SEARCH_BUDGET: usize = 256;
-    let max = n + m;
-    let last_distance = SEARCH_BUDGET.min(max);
-    let offset = last_distance as isize + 1;
-    let mut v = vec![0isize; last_distance * 2 + 3];
-    v[(offset + 1) as usize] = 0;
-    let mut trace = Vec::new();
-    let mut endpoint = None;
-    for d in 0..=last_distance {
-        let di = d as isize;
-        for k in (-di..=di).step_by(2) {
-            let index = (offset + k) as usize;
-            let mut x = if k == -di || (k != di && v[index - 1] < v[index + 1]) {
-                v[index + 1]
-            } else {
-                v[index - 1] + 1
-            };
-            let mut y = x - k;
-            while x < n as isize && y < m as isize && same(&old[x as usize], &new[y as usize], mode)
-            {
-                x += 1;
-                y += 1;
-            }
-            v[index] = x;
-            if x >= n as isize && y >= m as isize {
-                endpoint = Some((d, x as usize, y as usize));
-                break;
-            }
-        }
-        trace.push(v.clone());
-        if endpoint.is_some() {
-            break;
-        }
-    }
-    if let Some((distance, x, y)) = endpoint {
-        return backtrack(&trace, distance, x, y, offset);
-    }
-
-    let mut frontier = Vec::new();
-    for (index, x) in v.iter().copied().enumerate() {
-        let k = index as isize - offset;
-        if k.unsigned_abs() > last_distance || (k + last_distance as isize) % 2 != 0 {
-            continue;
-        }
-        let y = x - k;
-        if x < 0 || y < 0 || x as usize > n || y as usize > m {
-            continue;
-        }
-        let progress = x + y;
-        frontier.push((progress as usize, x as usize, y as usize, index));
-    }
-    let furthest = frontier.iter().map(|(progress, _, _, _)| *progress).max();
-    let target_progress = furthest.unwrap_or(0);
-    let best = frontier.into_iter().min_by_key(|(progress, x, _, index)| {
-        (progress.abs_diff(target_progress), usize::MAX - x, *index)
-    });
-    let Some((_, x, y, _)) = best.filter(|(_, x, y, _)| *x > 0 || *y > 0) else {
-        return myers_minimal(old, new, mode);
-    };
-    let mut result = backtrack(&trace, last_distance, x, y, offset);
-    result.extend(
-        myers_minimal(&old[x..], &new[y..], mode)
-            .into_iter()
-            .map(|op| shift_op(op, x, y)),
-    );
-    result
-}
-
-fn myers_minimal(old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace) -> Vec<Op> {
-    let n = old.len();
-    let m = new.len();
-    if n == 0 {
-        return (0..m).map(Op::Insert).collect();
-    }
-    if m == 0 {
-        return (0..n).map(Op::Delete).collect();
-    }
-    let max = n + m;
-    let offset = max as isize;
-    let mut v = vec![0isize; max * 2 + 3];
-    v[(offset + 1) as usize] = 0;
-    let mut trace = Vec::new();
-    let mut distance = 0;
-    'search: for d in 0..=max {
-        let di = d as isize;
-        for k in (-di..=di).step_by(2) {
-            let index = (offset + k) as usize;
-            let mut x = if k == -di || (k != di && v[index - 1] < v[index + 1]) {
-                v[index + 1]
-            } else {
-                v[index - 1] + 1
-            };
-            let mut y = x - k;
-            while x < n as isize && y < m as isize && same(&old[x as usize], &new[y as usize], mode)
-            {
-                x += 1;
-                y += 1;
-            }
-            v[index] = x;
-            if x >= n as isize && y >= m as isize {
-                trace.push(v.clone());
-                distance = d;
-                break 'search;
-            }
-        }
-        trace.push(v.clone());
-    }
-    backtrack(&trace, distance, n, m, offset)
-}
-
-fn backtrack(trace: &[Vec<isize>], distance: usize, n: usize, m: usize, offset: isize) -> Vec<Op> {
-    let mut x = n as isize;
-    let mut y = m as isize;
-    let mut reversed = Vec::with_capacity(n + m);
-    for d in (1..=distance).rev() {
-        let previous = &trace[d - 1];
-        let k = x - y;
-        let di = d as isize;
-        let prev_k = if k == -di
-            || (k != di
-                && previous[(offset + k - 1) as usize] < previous[(offset + k + 1) as usize])
-        {
-            k + 1
-        } else {
-            k - 1
-        };
-        let prev_x = previous[(offset + prev_k) as usize];
-        let prev_y = prev_x - prev_k;
-        while x > prev_x && y > prev_y {
-            x -= 1;
-            y -= 1;
-            reversed.push(Op::Equal(x as usize, y as usize));
-        }
-        if x == prev_x {
-            y -= 1;
-            reversed.push(Op::Insert(y as usize));
-        } else {
-            x -= 1;
-            reversed.push(Op::Delete(x as usize));
-        }
-    }
-    while x > 0 && y > 0 {
-        x -= 1;
-        y -= 1;
-        reversed.push(Op::Equal(x as usize, y as usize));
-    }
-    while x > 0 {
-        x -= 1;
-        reversed.push(Op::Delete(x as usize));
-    }
-    while y > 0 {
-        y -= 1;
-        reversed.push(Op::Insert(y as usize));
-    }
-    reversed.reverse();
-    reversed
 }
 
 fn patience(old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace) -> Vec<Op> {
@@ -1083,86 +938,6 @@ fn normalize_change_order(ops: &mut [Op]) {
         }
         ops[start..end].sort_by_key(|op| if matches!(op, Op::Delete(_)) { 0 } else { 1 });
         start = end;
-    }
-}
-
-fn compact_ops(ops: &mut Vec<Op>, old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace) {
-    // When a block is duplicated next to a blank-line boundary, move the
-    // common boundary across that separator. This is the characteristic
-    // indentation/blank-line slide used to avoid showing a change after a
-    // visually complete block when it reads more naturally before it.
-    let mut at = 0;
-    while at < ops.len() {
-        if !matches!(ops[at], Op::Insert(_)) {
-            at += 1;
-            continue;
-        }
-        let insert_end = (at..ops.len())
-            .find(|&i| !matches!(ops[i], Op::Insert(_)))
-            .unwrap_or(ops.len());
-        let equal_end = (insert_end..ops.len())
-            .find(|&i| !matches!(ops[i], Op::Equal(..)))
-            .unwrap_or(ops.len());
-        let matched_end = (insert_end + (insert_end - at)).min(equal_end);
-        let inserted = &ops[at..insert_end];
-        let matched = &ops[insert_end..matched_end];
-        if inserted.is_empty() || inserted.len() != matched.len() {
-            at = insert_end.max(at + 1);
-            continue;
-        }
-        let same_block = inserted.iter().zip(matched).all(|(add, equal)| {
-            let (Op::Insert(n), Op::Equal(_, m)) = (*add, *equal) else {
-                return false;
-            };
-            same(&new[n], &new[m], mode)
-                && same(
-                    &old[match *equal {
-                        Op::Equal(o, _) => o,
-                        _ => unreachable!(),
-                    }],
-                    &new[m],
-                    mode,
-                )
-        });
-        let split = matched
-            .iter()
-            .position(|op| match *op {
-                Op::Equal(_, j) => new[j].bytes.iter().all(|b| is_space(*b)),
-                _ => false,
-            })
-            .map(|i| i + 1);
-        let Some(split) = split.filter(|_| same_block) else {
-            at = matched_end.max(at + 1);
-            continue;
-        };
-        let insert_ids: Vec<_> = inserted
-            .iter()
-            .filter_map(|op| {
-                if let Op::Insert(j) = *op {
-                    Some(j)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let equal_ids: Vec<_> = matched
-            .iter()
-            .filter_map(|op| {
-                if let Op::Equal(i, j) = *op {
-                    Some((i, j))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let mut replacement = Vec::with_capacity(inserted.len() + matched.len());
-        replacement.extend((0..split).map(|i| Op::Equal(equal_ids[i].0, insert_ids[i])));
-        replacement.extend(insert_ids[split..].iter().copied().map(Op::Insert));
-        replacement.extend(equal_ids[..split].iter().map(|&(_, j)| Op::Insert(j)));
-        replacement.extend(equal_ids[split..].iter().map(|&(i, j)| Op::Equal(i, j)));
-        let consumed = inserted.len() + matched.len();
-        ops.splice(at..matched_end, replacement);
-        at += consumed;
     }
 }
 

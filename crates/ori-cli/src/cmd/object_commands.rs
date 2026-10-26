@@ -216,7 +216,7 @@ pub fn hash_object(parsed: ParsedArgs) -> Result<()> {
         for file in files {
             let bytes =
                 fs::read(Path::new(&file)).map_err(|error| Error::fatal(error.to_string()))?;
-            jobs.push((Some(file), bytes));
+            jobs.push((Some(path.clone().unwrap_or(file)), bytes));
         }
     }
     for (path, data) in jobs {

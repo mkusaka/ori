@@ -11,8 +11,8 @@ use ori_core::ident::{IdentityRole, build_reflog_identity};
 use ori_core::index::{Index, IndexEntry};
 use ori_core::repo::Repository;
 use ori_core::worktree::{
-    apply_stat, checkout_blob, entry_matches_worktree, os_bytes, prepare_worktree_path,
-    remove_worktree_file, require_worktree, worktree_path,
+    WorktreeConversion, apply_stat, checkout_blob, entry_matches_worktree_with_conversion,
+    os_bytes, prepare_worktree_path, remove_worktree_file, require_worktree, worktree_path,
 };
 use ori_core::{Error, ObjectId, Result};
 
@@ -79,7 +79,7 @@ pub(super) const CHECKOUT_OPTIONS: &[Opt] = &[
         false,
         "update submodules recursively",
     ),
-    Opt::string(None, "track", "mode", true, "set up tracking mode"),
+    Opt::optional(Some('t'), "track", "mode", true, "set up tracking mode"),
     Opt::boolean(
         None,
         "no-track",
@@ -155,7 +155,7 @@ pub(super) const SWITCH_OPTIONS: &[Opt] = &[
         false,
         "update submodules recursively",
     ),
-    Opt::string(None, "track", "mode", true, "set up tracking mode"),
+    Opt::optional(Some('t'), "track", "mode", true, "set up tracking mode"),
     Opt::boolean(
         None,
         "no-track",
@@ -298,6 +298,22 @@ pub fn checkout(parsed: ParsedArgs) -> Result<()> {
         return Err(Error::fatal(
             "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
         ));
+    }
+    if positionals.is_empty()
+        && parsed.is_set("force")
+        && parsed.value("branch").is_none()
+        && parsed.value("force-branch").is_none()
+        && parsed.value("create").is_none()
+        && parsed.value("force-create").is_none()
+        && parsed.value("orphan").is_none()
+    {
+        let repo = Repository::discover()?;
+        let current = ori_core::commit::head_branch(&repo)
+            .or_else(|| repo.resolve_ref("HEAD").ok().map(|oid| oid.to_hex()))
+            .ok_or_else(|| Error::fatal("not currently on any branch"))?;
+        let mut current_checkout = parsed.clone();
+        current_checkout.arguments.push(OsString::from(current));
+        return switch_impl(current_checkout, true);
     }
     if let Some(separator) = separator {
         let before = parsed.ordered[..separator]
@@ -443,7 +459,14 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
                 let clean = if let Some(staged) = index.find(&entry.path, 0) {
                     staged.oid == entry.oid
                         && staged.mode == entry.mode
-                        && entry_matches_worktree(entry, &path, true, true)?
+                        && entry_matches_worktree_with_conversion(
+                            &repo,
+                            entry,
+                            &path,
+                            &entry.path,
+                            true,
+                            true,
+                        )?
                 } else {
                     false
                 };
@@ -516,6 +539,15 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         format!("refs/heads/{target_name}")
     };
     let branch_target = repo.resolve_ref(&branch_ref).ok();
+    if parsed.is_set("track") && create.is_none() && branch_target.is_some() {
+        return Err(Error::fatal(format!(
+            "'{}' is not a valid remote branch name",
+            positionals
+                .first()
+                .map(String::as_str)
+                .unwrap_or(&target_name)
+        )));
+    }
     let target = if create.is_some() {
         let startpoint = positionals.first().unwrap_or(&default_start);
         ori_core::revision::resolve(&repo, &format!("{startpoint}^{{commit}}"))?
@@ -529,11 +561,17 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         target
     };
     let tracking = if let Some((name, _)) = &create {
-        let startpoint = positionals.first().unwrap_or(&default_start);
+        let tracking_start = positionals
+            .first()
+            .cloned()
+            .or_else(|| {
+                ori_core::commit::head_branch(&repo).map(|branch| format!("refs/heads/{branch}"))
+            })
+            .unwrap_or_else(|| default_start.clone());
         super::branch::branch_tracking_configuration(
             &repo,
             name,
-            startpoint,
+            &tracking_start,
             parsed.is_set("track"),
             parsed.value("track").and_then(|value| value.to_str()),
             parsed.is_set("no-track"),
@@ -576,7 +614,14 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
                     })
                 } else {
                     fs::symlink_metadata(&worktree_path).is_ok()
-                        && !entry_matches_worktree(entry, &worktree_path, true, true)?
+                        && !entry_matches_worktree_with_conversion(
+                            &repo,
+                            entry,
+                            &worktree_path,
+                            &entry.path,
+                            true,
+                            true,
+                        )?
                 }
             } else {
                 false
@@ -610,10 +655,17 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
             }
         }
     }
-    let changed = old_map
+    let mut changed = old_map
         .keys()
         .chain(new_map.keys())
-        .collect::<BTreeSet<_>>();
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    changed.sort_by(|left, right| {
+        is_gitattributes_path(right)
+            .cmp(&is_gitattributes_path(left))
+            .then_with(|| left.cmp(right))
+    });
     for path in changed {
         if same_entry(old_map.get(path), new_map.get(path)) && !force {
             continue;
@@ -628,7 +680,13 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
             }
             prepare_worktree_path(&root, &absolute)?;
             let object = repo.read_object(&entry.oid)?;
-            checkout_blob(&absolute, entry, &object.data, true, true)?;
+            let content = repo.convert_worktree_content_with_index(
+                &entry.path,
+                &object.data,
+                WorktreeConversion::Smudge,
+                &target_entries,
+            )?;
+            checkout_blob(&absolute, entry, &content, true, true)?;
         } else if old_map
             .get(path)
             .is_some_and(|entry| entry.mode & 0o170000 == 0o160000)
@@ -840,6 +898,7 @@ fn restore_impl(parsed: ParsedArgs) -> Result<()> {
         ));
     }
     let mut updated_from_index = 0;
+    let mut write_index = staged;
     for path in selected {
         let mut entry = if ours || theirs {
             index
@@ -866,7 +925,23 @@ fn restore_impl(parsed: ParsedArgs) -> Result<()> {
             if let Some(e) = entry.take() {
                 prepare_worktree_path(&root, &absolute)?;
                 let object = repo.read_object(&e.oid)?;
-                checkout_blob(&absolute, &e, &object.data, true, true)?;
+                let content = repo.convert_worktree_content(
+                    &e.path,
+                    &object.data,
+                    WorktreeConversion::Smudge,
+                )?;
+                checkout_blob(&absolute, &e, &content, true, true)?;
+                if let Ok(metadata) = fs::symlink_metadata(&absolute)
+                    && let Some(index_entry) = index
+                        .entries
+                        .iter_mut()
+                        .find(|candidate| candidate.path == path && candidate.stage() == 0)
+                    && index_entry.oid == e.oid
+                    && index_entry.mode == e.mode
+                {
+                    apply_stat(index_entry, &metadata);
+                    write_index = true;
+                }
             } else if ((!ours && !theirs) || parsed.boolean("overlay") == Some(false))
                 && (absolute.is_file()
                     || fs::symlink_metadata(&absolute).is_ok_and(|m| m.file_type().is_symlink()))
@@ -875,7 +950,7 @@ fn restore_impl(parsed: ParsedArgs) -> Result<()> {
             }
         }
     }
-    if staged {
+    if write_index {
         repo.write_index(&index)?;
     }
     if (ours || theirs) && !parsed.is_set("quiet") && updated_from_index > 0 {
@@ -1220,6 +1295,7 @@ fn checkout_tree(
     update_submodules: bool,
 ) -> Result<()> {
     let old_entries = old;
+    let target_entries = new.to_vec();
     let mut old_map = entry_map(old_entries);
     for entry in old_entries.iter().filter(|entry| entry.stage() != 0) {
         old_map
@@ -1228,7 +1304,17 @@ fn checkout_tree(
     }
     let old = old_map;
     let new = entry_map(new);
-    let keys = old.keys().chain(new.keys()).collect::<BTreeSet<_>>();
+    let mut keys = old
+        .keys()
+        .chain(new.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    keys.sort_by(|left, right| {
+        is_gitattributes_path(right)
+            .cmp(&is_gitattributes_path(left))
+            .then_with(|| left.cmp(right))
+    });
     for path in keys {
         if same_entry(old.get(path), new.get(path)) && !force {
             continue;
@@ -1243,7 +1329,13 @@ fn checkout_tree(
             }
             prepare_worktree_path(root, &abs)?;
             let object = repo.read_object(&entry.oid)?;
-            checkout_blob(&abs, entry, &object.data, true, force)?;
+            let content = repo.convert_worktree_content_with_index(
+                &entry.path,
+                &object.data,
+                WorktreeConversion::Smudge,
+                &target_entries,
+            )?;
+            checkout_blob(&abs, entry, &content, true, force)?;
         } else if old
             .get(path)
             .is_some_and(|entry| entry.mode & 0o170000 == 0o160000)
@@ -1335,7 +1427,13 @@ fn checkout_orphan_start_point(
         if let Some(entry) = new_map.get(&path) {
             prepare_worktree_path(root, &absolute)?;
             let object = repo.read_object(&entry.oid)?;
-            checkout_blob(&absolute, entry, &object.data, true, true)?;
+            let content = repo.convert_worktree_content_with_index(
+                &entry.path,
+                &object.data,
+                WorktreeConversion::Smudge,
+                &target_entries,
+            )?;
+            checkout_blob(&absolute, entry, &content, true, true)?;
         } else {
             remove_worktree_file(root, &absolute)?;
         }
@@ -1425,6 +1523,10 @@ fn refresh_stats(root: &Path, index: &mut Index) {
             apply_stat(entry, &metadata);
         }
     }
+}
+
+fn is_gitattributes_path(path: &[u8]) -> bool {
+    path == b".gitattributes" || path.ends_with(b"/.gitattributes")
 }
 
 fn entry_map(entries: &[IndexEntry]) -> BTreeMap<Vec<u8>, IndexEntry> {
