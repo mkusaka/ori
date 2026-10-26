@@ -716,24 +716,33 @@ pub fn run(args: &[OsString]) -> Result<()> {
                 Error::fatal("Needed a single revision")
             });
         }
-        let (revision, negated) = &revisions[0];
-        let name = revision
-            .to_str()
-            .ok_or_else(|| Error::fatal("invalid revision"))?;
-        match resolve_object_name(&repo, name) {
-            Ok(oid) => {
-                let value = if symbolic || abbrev_ref {
-                    symbolic_output(&repo, name, symbolic_full_name, abbrev_ref)
-                        .unwrap_or_else(|| oid.to_string())
-                } else if let Some(length) = short {
-                    abbreviate(&repo, oid, length)?
-                } else {
-                    oid.to_string()
-                };
-                println!("{}{}", if *negated { "^" } else { "" }, value);
+        for output in outputs {
+            match output {
+                RevParseOutput::Line(line) => println!("{line}"),
+                RevParseOutput::Argument {
+                    value: revision,
+                    negated,
+                    ..
+                } => {
+                    let name = revision
+                        .to_str()
+                        .ok_or_else(|| Error::fatal("invalid revision"))?;
+                    let oid = match resolve_object_name(&repo, name) {
+                        Ok(oid) => oid,
+                        Err(_) if quiet => return Err(Error::Exit(1, String::new())),
+                        Err(e) => return Err(e),
+                    };
+                    let value = if symbolic || abbrev_ref {
+                        symbolic_output(&repo, name, symbolic_full_name, abbrev_ref)
+                            .unwrap_or_else(|| oid.to_string())
+                    } else if let Some(length) = short {
+                        abbreviate(&repo, oid, length)?
+                    } else {
+                        oid.to_string()
+                    };
+                    println!("{}{}", if negated { "^" } else { "" }, value);
+                }
             }
-            Err(_) if quiet => return Err(Error::Exit(1, String::new())),
-            Err(e) => return Err(e),
         }
     } else {
         for output in outputs {
