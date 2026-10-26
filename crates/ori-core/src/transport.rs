@@ -498,6 +498,11 @@ impl Refspec {
         let destination = self.destination.as_ref()?;
         Some(destination.replace('*', capture))
     }
+
+    pub fn map_destination(&self, value: &str) -> Option<String> {
+        let capture = wildcard_match(self.destination.as_deref()?, value)?;
+        Some(self.source.replace('*', capture))
+    }
 }
 
 fn wildcard_match<'a>(pattern: &str, value: &'a str) -> Option<&'a str> {
@@ -1073,7 +1078,8 @@ fn object_references(repo: &Repository, object: &GitObject) -> Result<Vec<Object
         ObjectKind::Tree => Ok(Tree::parse(&object.data, repo.hash)?
             .entries
             .into_iter()
-            .map(|e| e.oid)
+            .filter(|entry| entry.mode & 0o170000 != 0o160000)
+            .map(|entry| entry.oid)
             .collect()),
         ObjectKind::Tag => Ok(vec![Tag::parse(&object.data, repo.hash)?.object]),
     }
@@ -3143,6 +3149,10 @@ mod tests {
         assert_eq!(
             positive.map_source("refs/heads/topic"),
             Some("refs/remotes/origin/topic".into())
+        );
+        assert_eq!(
+            positive.map_destination("refs/remotes/origin/topic"),
+            Some("refs/heads/topic".into())
         );
         let negative = Refspec::parse("^refs/heads/private").unwrap();
         assert!(negative.matches_source("refs/heads/private"));

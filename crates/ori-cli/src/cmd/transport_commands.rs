@@ -2178,6 +2178,7 @@ fn fetch_remote(
             }
         }
         if !parsed.is_set("update-head-ok")
+            && repo.worktree.is_some()
             && let Some(branch) = current_branch(repo)?
         {
             let branch_ref = format!("refs/heads/{branch}");
@@ -2327,22 +2328,35 @@ fn prune_remote(repo: &Repository, config: &Config, remote: &str, dry_run: bool)
     } else {
         specs
     };
+    let expected_destinations = actual
+        .iter()
+        .filter(|source| matches_refspecs(&specs, source))
+        .flat_map(|source| {
+            specs
+                .iter()
+                .filter(|spec| !spec.negative)
+                .filter_map(|spec| spec.map_source(source))
+        })
+        .collect::<BTreeSet<_>>();
+    let remote_head = format!("refs/remotes/{remote}/HEAD");
     let mut changes = Vec::new();
     for (name, _) in repo.enumerate_refs()? {
-        for spec in &specs {
-            if let Some(src) = name.strip_prefix(spec.destination.as_deref().unwrap_or("")) {
-                let source = spec.source.replace('*', src);
-                if !actual.contains(source.as_str()) {
-                    changes.push(RefChange {
-                        name: name.clone(),
-                        new_value: None,
-                        expected: ExpectedValue::Any,
-                        verify_only: false,
-                        no_deref: true,
-                        create_reflog: false,
-                    });
-                }
-            }
+        if name == remote_head {
+            continue;
+        }
+        let is_prunable = specs
+            .iter()
+            .filter(|spec| !spec.negative)
+            .any(|spec| spec.map_destination(&name).is_some());
+        if is_prunable && !expected_destinations.contains(&name) {
+            changes.push(RefChange {
+                name,
+                new_value: None,
+                expected: ExpectedValue::Any,
+                verify_only: false,
+                no_deref: true,
+                create_reflog: false,
+            });
         }
     }
     if !dry_run && !changes.is_empty() {
@@ -2580,6 +2594,11 @@ fn push_remote(
         }
     }
     let updates = updates.into_values().collect::<Vec<_>>();
+    let recurse_submodules = option(parsed, "recurse-submodules")
+        .or_else(|| config.value("push.recurseSubmodules").map(str::to_owned));
+    if recurse_submodules.as_deref() == Some("check") {
+        check_push_submodules(repo)?;
+    }
     let mut child = spawn_service(
         url,
         Service::ReceivePack,
@@ -2695,6 +2714,60 @@ fn push_remote(
     }
     Ok(())
 }
+fn check_push_submodules(repo: &Repository) -> Result<()> {
+    let root = repo
+        .worktree
+        .as_deref()
+        .ok_or_else(|| Error::fatal("cannot check submodules in a bare repository"))?;
+    for (branch, tip) in repo
+        .enumerate_refs()?
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("refs/heads/"))
+    {
+        for entry in repo.read_tree_entries(&tip.to_string())? {
+            if entry.mode & 0o170000 != 0o160000 {
+                continue;
+            }
+            let path = worktree_path(root, &entry.path);
+            let submodule = Repository::open_worktree(&path).map_err(|_| {
+                Error::fatal(format!(
+                    "submodule '{}' is not initialized while checking push",
+                    String::from_utf8_lossy(&entry.path)
+                ))
+            })?;
+            let object = submodule.read_object(&entry.oid).map_err(|_| {
+                Error::fatal(format!("submodule commit {} is not available", entry.oid))
+            })?;
+            if object.kind != ori_core::object::ObjectKind::Commit {
+                return Err(Error::fatal(format!(
+                    "submodule entry {} is a tag, not a commit",
+                    entry.oid
+                )));
+            }
+            let remote_tips = submodule
+                .enumerate_refs()?
+                .into_iter()
+                .filter(|(name, _)| name.starts_with("refs/remotes/"))
+                .filter_map(|(_, oid)| {
+                    submodule
+                        .read_object(&oid)
+                        .ok()
+                        .filter(|object| object.kind == ori_core::object::ObjectKind::Commit)
+                        .map(|_| oid)
+                })
+                .collect::<Vec<_>>();
+            let reachable = ori_core::revision::reachable_commits(&submodule, &remote_tips, false)?;
+            if !reachable.contains_key(&entry.oid) {
+                return Err(Error::fatal(format!(
+                    "submodule commit {} is not available on a remote (branch {branch})",
+                    entry.oid
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn abbreviate(oid: ori_core::ObjectId) -> String {
     oid.to_string().chars().take(7).collect()
 }
@@ -3286,12 +3359,15 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
         eprintln!("warning: remote HEAD refers to nonexistent ref, unable to checkout");
     }
     if !parsed.is_set("quiet") {
-        eprintln!(
-            "Cloning into '{}'...",
-            args.get(1)
-                .map(String::as_str)
-                .unwrap_or_else(|| dest.file_name().and_then(OsStr::to_str).unwrap_or("."))
-        );
+        let destination = args
+            .get(1)
+            .map(String::as_str)
+            .unwrap_or_else(|| dest.file_name().and_then(OsStr::to_str).unwrap_or("."));
+        if bare {
+            eprintln!("Cloning into bare repository '{destination}'...");
+        } else {
+            eprintln!("Cloning into '{destination}'...");
+        }
         if !local_git_helper {
             eprintln!("done.");
         }
