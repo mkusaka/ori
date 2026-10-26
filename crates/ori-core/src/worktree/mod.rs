@@ -9,6 +9,7 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::attributes::{
     AttributeFileProvider, AttributeOptions, AttributeValue, check_attributes,
@@ -613,6 +614,27 @@ pub fn entry_matches_worktree_with_conversion(
     file_mode: bool,
     symlinks: bool,
 ) -> Result<bool> {
+    entry_matches_worktree_with_conversion_and_index_mtime(
+        repo, entry, path, repo_path, file_mode, symlinks, None,
+    )
+}
+
+/// Compare a worktree path using the index's modification time to avoid
+/// reading unchanged files whose cached stat data is safely older than the
+/// index.
+pub fn entry_matches_worktree_with_conversion_and_index_mtime(
+    repo: &Repository,
+    entry: &IndexEntry,
+    path: &Path,
+    repo_path: &[u8],
+    file_mode: bool,
+    symlinks: bool,
+    index_mtime: Option<SystemTime>,
+) -> Result<bool> {
+    if index_mtime.is_some_and(|mtime| cached_stat_matches(entry, path, file_mode, symlinks, mtime))
+    {
+        return Ok(true);
+    }
     let Ok((data, mode, metadata)) = read_worktree_file(path, file_mode, symlinks) else {
         return Ok(false);
     };
@@ -640,6 +662,47 @@ pub fn entry_matches_worktree_with_conversion(
     }
     let cleaned = repo.convert_worktree_content(repo_path, &data, WorktreeConversion::Clean)?;
     Ok(hash(cleaned) == entry.oid)
+}
+
+fn cached_stat_matches(
+    entry: &IndexEntry,
+    path: &Path,
+    file_mode: bool,
+    symlinks: bool,
+    index_mtime: SystemTime,
+) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = metadata.modified() else {
+        return false;
+    };
+    if modified >= index_mtime || (!metadata.is_file() && !metadata.file_type().is_symlink()) {
+        return false;
+    }
+    let mode = if metadata.file_type().is_symlink() && symlinks {
+        MODE_SYMLINK
+    } else if file_mode && is_executable(&metadata) {
+        MODE_EXECUTABLE
+    } else {
+        MODE_REGULAR
+    };
+    let mut current = entry.clone();
+    apply_stat(&mut current, &metadata);
+    current.mode = mode;
+    if !file_mode && entry.mode & 0o170000 == 0o100000 {
+        current.mode = entry.mode;
+    }
+    current.ctime_seconds == entry.ctime_seconds
+        && current.ctime_nanoseconds == entry.ctime_nanoseconds
+        && current.mtime_seconds == entry.mtime_seconds
+        && current.mtime_nanoseconds == entry.mtime_nanoseconds
+        && current.dev == entry.dev
+        && current.ino == entry.ino
+        && current.uid == entry.uid
+        && current.gid == entry.gid
+        && current.size == entry.size
+        && current.mode == entry.mode
 }
 
 /// Remove non-directory ancestors that would redirect a checkout through a
@@ -895,6 +958,51 @@ mod tests {
         apply_stat(&mut entry, &metadata);
         fs::write(&path, b"new\n").unwrap();
         assert!(!entry_matches_worktree(&entry, &path, true, true).unwrap());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn cached_stat_fast_path_requires_matching_metadata_before_index_time() {
+        use std::time::Duration;
+
+        let path = temp_path("cached-stat");
+        let _ = fs::remove_file(&path);
+        fs::write(&path, b"same\n").unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        let mut entry = IndexEntry {
+            ctime_seconds: 0,
+            ctime_nanoseconds: 0,
+            mtime_seconds: 0,
+            mtime_nanoseconds: 0,
+            dev: 0,
+            ino: 0,
+            mode: MODE_REGULAR,
+            uid: 0,
+            gid: 0,
+            size: 5,
+            oid: GitObject {
+                kind: ObjectKind::Blob,
+                data: b"same\n".to_vec(),
+            }
+            .oid(HashKind::Sha1),
+            flags: EntryFlags::default(),
+            path: b"file".to_vec(),
+        };
+        apply_stat(&mut entry, &metadata);
+        let modified = metadata.modified().unwrap();
+        let safely_later = modified + Duration::from_secs(2);
+        assert!(cached_stat_matches(&entry, &path, true, true, safely_later));
+        assert!(!cached_stat_matches(&entry, &path, true, true, modified));
+
+        fs::write(&path, b"evil\n").unwrap();
+        let changed_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(!cached_stat_matches(
+            &entry,
+            &path,
+            true,
+            true,
+            changed_mtime + Duration::from_secs(2),
+        ));
         let _ = fs::remove_file(path);
     }
 

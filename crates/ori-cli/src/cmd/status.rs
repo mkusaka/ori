@@ -715,41 +715,45 @@ fn long_format(
     let hints = config.value("advice.statushints").is_none_or(is_true)
         && std::env::var("GIT_ADVICE").as_deref() != Ok("0");
     let mut out = Vec::new();
-    match &snapshot.branch {
-        Some(branch) => {
-            out.extend_from_slice(format!("On branch {branch}\n").as_bytes());
-            if let Some((upstream, ahead, behind)) = branch_tracking(repo, branch) {
-                if ahead > 0 && behind > 0 {
-                    out.extend_from_slice(
+    if let Some((directory, interactive)) = active_rebase(repo) {
+        append_rebase_progress(&mut out, repo, &directory, interactive);
+    } else {
+        match &snapshot.branch {
+            Some(branch) => {
+                out.extend_from_slice(format!("On branch {branch}\n").as_bytes());
+                if let Some((upstream, ahead, behind)) = branch_tracking(repo, branch) {
+                    if ahead > 0 && behind > 0 {
+                        out.extend_from_slice(
                         format!("Your branch and '{upstream}' have diverged,\nand have {ahead} and {behind} different commits each, respectively.\n").as_bytes(),
                     );
-                    if hints {
-                        out.extend_from_slice(b"  (use \"git pull\" if you want to integrate the remote branch with yours)\n");
+                        if hints {
+                            out.extend_from_slice(b"  (use \"git pull\" if you want to integrate the remote branch with yours)\n");
+                        }
+                    } else if ahead > 0 {
+                        out.extend_from_slice(
+                            format!(
+                                "Your branch is ahead of '{upstream}' by {ahead} commit{}.\n",
+                                if ahead == 1 { "" } else { "s" }
+                            )
+                            .as_bytes(),
+                        );
+                    } else if behind > 0 {
+                        out.extend_from_slice(format!("Your branch is behind '{upstream}' by {behind} commit{}, and can be fast-forwarded.\n", if behind == 1 { "" } else { "s" }).as_bytes());
+                    } else {
+                        out.extend_from_slice(
+                            format!("Your branch is up to date with '{upstream}'.\n").as_bytes(),
+                        );
                     }
-                } else if ahead > 0 {
-                    out.extend_from_slice(
-                        format!(
-                            "Your branch is ahead of '{upstream}' by {ahead} commit{}.\n",
-                            if ahead == 1 { "" } else { "s" }
-                        )
-                        .as_bytes(),
-                    );
-                } else if behind > 0 {
-                    out.extend_from_slice(format!("Your branch is behind '{upstream}' by {behind} commit{}, and can be fast-forwarded.\n", if behind == 1 { "" } else { "s" }).as_bytes());
-                } else {
-                    out.extend_from_slice(
-                        format!("Your branch is up to date with '{upstream}'.\n").as_bytes(),
-                    );
                 }
             }
+            None => out.extend_from_slice(
+                format!(
+                    "{}\n",
+                    detached_at.unwrap_or("Not currently on any branch.")
+                )
+                .as_bytes(),
+            ),
         }
-        None => out.extend_from_slice(
-            format!(
-                "{}\n",
-                detached_at.unwrap_or("Not currently on any branch.")
-            )
-            .as_bytes(),
-        ),
     }
     let staged: Vec<_> = snapshot
         .items
@@ -918,32 +922,66 @@ fn detached_description(
     repo: &ori_core::repo::Repository,
     head: ori_core::ObjectId,
 ) -> Option<String> {
-    let refs = repo.enumerate_refs().ok()?;
-    if let Some(name) = refs
-        .iter()
-        .filter(|(name, oid)| name.starts_with("refs/tags/") && **oid == head)
-        .map(|(name, _)| name.trim_start_matches("refs/tags/").to_owned())
-        .min_by_key(String::len)
-    {
-        return Some(format!("HEAD detached at {name}"));
-    }
-    if let Ok(log) = fs::read_to_string(repo.common_dir.join("logs/HEAD")) {
-        for line in log.lines().rev() {
-            let Some((_, message)) = line.split_once("\t") else {
-                continue;
-            };
-            let Some(target) = message
-                .strip_prefix("checkout: moving from ")
-                .and_then(|text| text.rsplit_once(" to ").map(|(_, to)| to))
-            else {
-                continue;
-            };
-            if refs.contains_key(&format!("refs/tags/{target}")) {
-                return Some(format!("HEAD detached from {target}"));
-            }
+    let log = fs::read_to_string(repo.git_dir.join("logs/HEAD")).ok()?;
+    let refs = repo.enumerate_refs().unwrap_or_default();
+    let mut expected = head.to_hex();
+    let mut followed_commits = false;
+    for line in log.lines().rev() {
+        let (metadata, message) = line.split_once('\t')?;
+        let mut fields = metadata.split_ascii_whitespace();
+        let old = fields.next()?;
+        let new = fields.next()?;
+        if !new.eq_ignore_ascii_case(&expected) {
+            return None;
         }
+        if message.starts_with("commit") {
+            expected = old.to_owned();
+            followed_commits = true;
+            continue;
+        }
+        let target = message
+            .strip_prefix("checkout: moving from ")
+            .and_then(|text| text.rsplit_once(" to ").map(|(_, to)| to))?;
+        let name = detached_target_name(target, new, &head, &refs);
+        return Some(format!(
+            "HEAD detached {} {name}",
+            if followed_commits { "from" } else { "at" }
+        ));
     }
-    Some(format!("HEAD detached at {}", &head.to_hex()[..7]))
+    None
+}
+
+fn detached_target_name(
+    target: &str,
+    checkout_oid: &str,
+    head: &ori_core::ObjectId,
+    refs: &std::collections::BTreeMap<String, ori_core::ObjectId>,
+) -> String {
+    if let Some(name) = target.strip_prefix("refs/tags/") {
+        return name.to_owned();
+    }
+    if target.starts_with("refs/heads/") || target.starts_with("refs/remotes/") {
+        return target.to_owned();
+    }
+    if refs.contains_key(&format!("refs/heads/{target}")) {
+        return format!("refs/heads/{target}");
+    }
+    if refs.contains_key(&format!("refs/tags/{target}")) {
+        return target.to_owned();
+    }
+    if refs.contains_key(target) {
+        return target.to_owned();
+    }
+    let short_oid = if target == "HEAD" || is_object_name(target, head.kind().size() * 2) {
+        checkout_oid.to_owned()
+    } else {
+        head.to_hex()
+    };
+    short_oid[..short_oid.len().min(7)].to_owned()
+}
+
+fn is_object_name(value: &str, full_length: usize) -> bool {
+    value.len() == full_length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn branch_tracking(
@@ -988,6 +1026,102 @@ fn read_marker(repo: &ori_core::repo::Repository, name: &str) -> Option<String> 
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+fn active_rebase(repo: &ori_core::repo::Repository) -> Option<(std::path::PathBuf, bool)> {
+    let merge = repo.git_dir.join("rebase-merge");
+    if merge.is_dir() {
+        return Some((merge.clone(), merge.join("interactive").exists()));
+    }
+    let apply = repo.git_dir.join("rebase-apply");
+    if apply.is_dir() && !apply.join("applying").exists() {
+        return Some((apply, false));
+    }
+    None
+}
+
+fn append_rebase_progress(
+    out: &mut Vec<u8>,
+    repo: &ori_core::repo::Repository,
+    directory: &std::path::Path,
+    interactive: bool,
+) {
+    let onto = read_marker_from(directory, "onto").unwrap_or_default();
+    let short_onto = &onto[..onto.len().min(7)];
+    if !interactive {
+        out.extend_from_slice(format!("rebase in progress; onto {short_onto}\n").as_bytes());
+        return;
+    }
+
+    out.extend_from_slice(
+        format!("interactive rebase in progress; onto {short_onto}\n").as_bytes(),
+    );
+    let done = rebase_commands(repo, directory.join("done"));
+    let todo = rebase_commands(repo, directory.join("git-rebase-todo"));
+    if let Some(last) = done.last() {
+        let count = done.len();
+        out.extend_from_slice(
+            format!(
+                "Last command done ({count} command{} done):\n   {last}\n",
+                if count == 1 { "" } else { "s" }
+            )
+            .as_bytes(),
+        );
+    } else {
+        out.extend_from_slice(b"No commands done.\n");
+    }
+    if let Some(next) = todo.first() {
+        let count = todo.len();
+        out.extend_from_slice(
+            format!(
+                "Next command to do ({count} remaining command{}):\n   {next}\n",
+                if count == 1 { "" } else { "s" }
+            )
+            .as_bytes(),
+        );
+    } else {
+        out.extend_from_slice(b"No commands remaining.\n");
+    }
+}
+
+fn read_marker_from(directory: &std::path::Path, name: &str) -> Option<String> {
+    fs::read_to_string(directory.join(name))
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn rebase_commands(repo: &ori_core::repo::Repository, path: std::path::PathBuf) -> Vec<String> {
+    fs::read_to_string(path)
+        .map(|contents| {
+            contents
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| abbreviate_rebase_command(repo, line))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn abbreviate_rebase_command(repo: &ori_core::repo::Repository, line: &str) -> String {
+    let Some((command, remainder)) = line.split_once(' ') else {
+        return line.to_owned();
+    };
+    let Some((object_name, description)) = remainder.split_once(' ') else {
+        return line.to_owned();
+    };
+    let full_length = repo.hash.size() * 2;
+    if !is_object_name(object_name, full_length) {
+        return line.to_owned();
+    }
+    let short_length = (7..=full_length)
+        .find(|length| {
+            repo.resolve_object_prefix(&object_name[..*length])
+                .is_ok_and(|oid| oid.to_hex() == object_name)
+        })
+        .unwrap_or(full_length);
+    format!("{command} {} {description}", &object_name[..short_length])
 }
 
 fn append_operation_hints(
@@ -1057,15 +1191,20 @@ fn append_operation_hints(
             .map(|value| value.trim().to_owned())
             .unwrap_or_default();
         let short_onto = &onto[..onto.len().min(7)];
-        if dirname == "rebase-apply" && !short_onto.is_empty() {
-            out.extend_from_slice(format!("rebase in progress; onto {short_onto}\n").as_bytes());
-        }
         let head_name = fs::read_to_string(dir.join("head-name"))
             .ok()
             .map(|value| value.trim().to_owned())
             .unwrap_or_else(|| format!("refs/heads/{branch}"));
         let rebasing = head_name.strip_prefix("refs/heads/").unwrap_or(&head_name);
-        if short_onto.is_empty() {
+        let editing = dir.join("interactive").exists() && dir.join("amend").exists();
+        if editing && !short_onto.is_empty() {
+            out.extend_from_slice(
+                format!(
+                    "You are currently editing a commit while rebasing branch '{rebasing}' on '{short_onto}'.\n"
+                )
+                .as_bytes(),
+            );
+        } else if short_onto.is_empty() {
             out.extend_from_slice(
                 format!("You are currently rebasing branch '{rebasing}'.\n").as_bytes(),
             );
@@ -1076,7 +1215,11 @@ fn append_operation_hints(
             );
         }
         if hints {
-            if unmerged {
+            if editing {
+                out.extend_from_slice(
+                    b"  (use \"git commit --amend\" to amend the current commit)\n  (use \"git rebase --continue\" once you are satisfied with your changes)\n\n",
+                );
+            } else if unmerged {
                 out.extend_from_slice(
                     b"  (fix conflicts and then run \"git rebase --continue\")\n",
                 );
@@ -1090,9 +1233,11 @@ fn append_operation_hints(
             if unmerged {
                 out.extend_from_slice(b"  (use \"git rebase --skip\" to skip this patch)\n");
             }
-            out.extend_from_slice(
-                b"  (use \"git rebase --abort\" to check out the original branch)\n\n",
-            );
+            if !editing {
+                out.extend_from_slice(
+                    b"  (use \"git rebase --abort\" to check out the original branch)\n\n",
+                );
+            }
         }
     }
     if let Some(started) = read_marker(repo, "BISECT_START") {
