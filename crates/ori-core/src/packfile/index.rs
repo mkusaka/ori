@@ -132,6 +132,21 @@ impl PackIndex {
             parse_v1(bytes, hash)
         }
     }
+
+    /// Parse index tables for object lookup without checking the trailing checksum.
+    /// Git's object lookup also tolerates a stale checksum table; verification
+    /// commands use `parse` to enforce the checksum.
+    pub fn parse_for_lookup(bytes: &[u8], hash: HashKind) -> Result<Self> {
+        let minimum = FANOUT_BYTES + 2 * hash.size();
+        if bytes.len() < minimum {
+            return Err("truncated pack index".into());
+        }
+        if bytes.starts_with(b"\xfftOc") {
+            parse_v2(bytes, hash)
+        } else {
+            parse_v1(bytes, hash)
+        }
+    }
 }
 
 fn parse_v1(bytes: &[u8], hash: HashKind) -> Result<PackIndex> {

@@ -1254,6 +1254,41 @@ fn topo_sort(
 pub fn rev_list(parsed: ParsedArgs) -> Result<()> {
     let options = parse_walk_arguments(&parsed, false)?;
     let repo = Repository::discover()?;
+    if options.count
+        && !options.objects
+        && !options.all
+        && options.includes.len() <= 1
+        && options.excludes.is_empty()
+        && options.paths.is_empty()
+        && options.since.is_none()
+        && options.until.is_none()
+        && options.author.is_none()
+        && options.committer.is_none()
+        && options.grep.is_none()
+        && options.merges.is_none()
+        && options.min_parents.is_none()
+        && options.max_parents.is_none()
+        && !options.ancestry_path
+        && !options.boundary
+        && options.ref_filters.is_empty()
+        && options.ref_excludes.is_empty()
+        && options.max_count.is_none()
+        && options.skip == 0
+        && !options.left_right
+        && options.range_anchors.is_empty()
+        && options.includes.iter().all(|name| !name.starts_with('@'))
+    {
+        let root = if let Some(name) = options.includes.first() {
+            resolve_commit(&repo, name)?
+        } else {
+            resolve_commit(&repo, "HEAD")?
+        };
+        println!(
+            "{}",
+            ori_core::revision::reachable_commit_ids(&repo, &[root], options.first_parent)?.len()
+        );
+        return Ok(());
+    }
     if parsed.is_set("test-bitmap") {
         let expression = options.includes.first().ok_or_else(|| {
             Error::Usage(format!(
@@ -1464,7 +1499,54 @@ pub fn log(parsed: ParsedArgs, show: bool) -> Result<()> {
     if let Some(pretty) = options.pretty.as_deref() {
         options.pretty = Some(resolve_pretty_format(&repo, pretty)?);
     }
-    let values = walk(&repo, &options)?;
+    let values = if let Some(max_count) = options.max_count
+        && options.pretty.as_deref() == Some("oneline")
+        && !options.all
+        && options.includes.len() <= 1
+        && options.excludes.is_empty()
+        && options.paths.is_empty()
+        && options.since.is_none()
+        && options.until.is_none()
+        && options.author.is_none()
+        && options.committer.is_none()
+        && options.grep.is_none()
+        && options.merges.is_none()
+        && options.min_parents.is_none()
+        && options.max_parents.is_none()
+        && !options.ancestry_path
+        && !options.boundary
+        && options.ref_filters.is_empty()
+        && options.ref_excludes.is_empty()
+        && !options.left_right
+        && !options.topo_order
+        && !options.reverse
+        && !options.parents
+        && !options.children
+        && !options.count
+        && !options.objects
+        && options.range_anchors.is_empty()
+        && options.includes.iter().all(|name| !name.starts_with('@'))
+    {
+        let root = if let Some(name) = options.includes.first() {
+            resolve_commit(&repo, name)?
+        } else {
+            resolve_commit(&repo, "HEAD")?
+        };
+        let limit = options.skip.saturating_add(max_count);
+        let ordered = ori_core::revision::date_ordered_commit_ids(
+            &repo,
+            &[root],
+            limit,
+            options.first_parent,
+        )?;
+        ordered
+            .into_iter()
+            .skip(options.skip)
+            .map(|oid| Ok((oid, ori_core::revision::read_commit(&repo, oid)?)))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        walk(&repo, &options)?
+    };
     let sides = left_right_sets(&repo, &options)?;
     let refs = if options.decorate && !options.no_decorate {
         repo.enumerate_refs()?
