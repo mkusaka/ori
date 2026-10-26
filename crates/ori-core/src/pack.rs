@@ -1,7 +1,7 @@
 //! PACK v2/v3 + IDX v2 reader. Intentionally excludes multi-pack indexes,
 //! alternate object stores, promisor downloads, and IDX v1.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
 use crate::ObjectId;
@@ -79,19 +79,13 @@ pub(crate) fn find_packed_in_dir(
     oid: &ObjectId,
     depth: usize,
 ) -> Result<Option<GitObject>> {
-    let dir = objects_dir.join("pack");
-    if !dir.is_dir() {
-        return Ok(None);
-    }
-    for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("idx") {
-            continue;
-        }
-        let index = fs::read(&path).map_err(|e| e.to_string())?;
-        if let Some(offset) = find_idx_offset(&index, oid, repo.hash)? {
+    for (path, index) in repo.pack_index_files(objects_dir)?.iter() {
+        if let Some(offset) = find_idx_offset(index, oid, repo.hash)? {
             let pack_path = path.with_extension("pack");
-            verify_pack_header(&pack_path)?;
+            if !repo.pack_header_verified(&pack_path) {
+                verify_pack_header(&pack_path)?;
+                repo.mark_pack_header_verified(&pack_path);
+            }
             let object = unpack_at_file(&pack_path, offset, repo, depth + 1)?;
             if object.oid(repo.hash) != *oid {
                 return Err(

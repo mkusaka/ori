@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, hash_map::Entry};
 use std::fs;
 
 use ori_core::date::format_date;
@@ -133,59 +133,31 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
         }
     }
     let file = file.ok_or_else(|| Error::Usage(format!("error: no file specified\n{USAGE}")))?;
-    let tip = ori_core::revision::resolve(&repo, &revision)?;
-    let (target_path, final_data) = target_blob(&repo, tip, &file)?;
-    let final_lines = split_lines(&final_data);
-    let mut chain = Vec::<(ObjectId, Commit)>::new();
-    let mut current = tip;
-    let mut seen = BTreeSet::new();
-    loop {
-        if !seen.insert(current) {
-            break;
-        }
-        let commit = ori_core::revision::read_commit(&repo, current)?;
-        chain.push((current, commit.clone()));
-        let Some(parent) = commit.parents.first().copied() else {
-            break;
-        };
-        current = parent;
-    }
-    chain.reverse();
-    let mut previous_lines: Vec<Vec<u8>> = Vec::new();
-    let mut origins: Vec<ObjectId> = Vec::new();
-    for (oid, commit) in &chain {
-        let (path, content) =
-            target_blob(&repo, *oid, &file).unwrap_or((target_path.clone(), Vec::new()));
-        let new_lines = split_lines(&content);
-        let parent_path_content = commit
-            .parents
-            .first()
-            .and_then(|p| target_blob(&repo, *p, &file).ok())
-            .map(|(_, b)| split_lines(&b))
-            .unwrap_or_default();
-        let parent_origins = if !commit.parents.is_empty() && !origins.is_empty() {
-            origins.clone()
-        } else {
-            Vec::new()
-        };
-        let (mapped, mut next_origins) = map_lines(
-            &new_lines,
-            &parent_path_content,
-            &parent_origins,
-            *oid,
-            parsed.is_set("ignore-space-change"),
-        );
-        let _ = path;
-        previous_lines = mapped;
-        origins = next_origins;
-        if origins.len() != previous_lines.len() {
-            next_origins = vec![*oid; previous_lines.len()];
-            origins = next_origins;
-        }
-    }
-    if origins.len() != final_lines.len() {
-        origins = vec![tip; final_lines.len()];
-    }
+    let tip = ori_core::revision::resolve_commit(&repo, &revision)?;
+    let blame = ori_core::blame::blame(
+        &repo,
+        tip,
+        file.as_bytes(),
+        parsed.is_set("ignore-space-change"),
+        parsed.is_set("find-copies"),
+    )?;
+    let target_path = blame.path;
+    let final_lines = split_lines(&blame.content);
+    let mut origins = blame
+        .lines
+        .iter()
+        .map(|line| line.commit)
+        .collect::<Vec<_>>();
+    let origin_lines = blame
+        .lines
+        .iter()
+        .map(|line| line.line + 1)
+        .collect::<Vec<_>>();
+    let origin_paths = blame
+        .lines
+        .iter()
+        .map(|line| line.path.clone())
+        .collect::<Vec<_>>();
     if let Some(end) = reverse_end {
         origins = vec![end; final_lines.len()];
     }
@@ -200,6 +172,9 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
         .map(|r| r.1.min(final_lines.len()))
         .unwrap_or(final_lines.len());
     let mut output = Vec::new();
+    let mut commits = std::collections::HashMap::<ObjectId, Commit>::new();
+    let mut abbreviations = None;
+    let mut abbreviation_cache = std::collections::HashMap::<ObjectId, String>::new();
     let mut previous_group = None;
     for (idx, line) in final_lines.iter().enumerate() {
         let line_no = idx + 1;
@@ -207,7 +182,15 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
             continue;
         }
         let oid = origins.get(idx).copied().unwrap_or(tip);
-        let commit = ori_core::revision::read_commit(&repo, oid)?;
+        if let Entry::Vacant(entry) = commits.entry(oid) {
+            entry.insert(ori_core::revision::read_commit(&repo, oid)?);
+        }
+        let commit = &commits[&oid];
+        let source_line = origin_lines.get(idx).copied().unwrap_or(line_no);
+        let source_path = origin_paths
+            .get(idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&target_path);
         if parsed.is_set("line-porcelain") || parsed.is_set("porcelain") {
             let line_porcelain = parsed.is_set("line-porcelain");
             let group_start = previous_group != Some(oid);
@@ -219,10 +202,11 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
                 .count();
             if group_start {
                 output.extend_from_slice(
-                    format!("{} {} {} {}\n", oid, line_no, line_no, group_count).as_bytes(),
+                    format!("{} {} {} {}\n", oid, source_line, line_no, group_count).as_bytes(),
                 );
             } else {
-                output.extend_from_slice(format!("{} {} {}\n", oid, line_no, line_no).as_bytes());
+                output
+                    .extend_from_slice(format!("{} {} {}\n", oid, source_line, line_no).as_bytes());
             }
             if group_start || line_porcelain {
                 output.extend_from_slice(
@@ -289,13 +273,13 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
                         format!(
                             "previous {} {}\n",
                             parent,
-                            String::from_utf8_lossy(&target_path)
+                            String::from_utf8_lossy(source_path)
                         )
                         .as_bytes(),
                     );
                 }
                 output.extend_from_slice(
-                    format!("filename {}\n", String::from_utf8_lossy(&target_path)).as_bytes(),
+                    format!("filename {}\n", String::from_utf8_lossy(source_path)).as_bytes(),
                 );
             }
             output.push(b'\t');
@@ -303,16 +287,15 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
             output.push(b'\n');
             previous_group = Some(oid);
         } else if _annotate {
-            let full = oid.to_hex();
             let hash = if parsed.is_set("long") {
-                full.clone()
+                oid.to_hex()
             } else {
-                full[..7.min(full.len())].to_owned()
+                oid.to_hex()[..7.min(oid.to_hex().len())].to_owned()
             };
             let date = format_date(commit.author.date, "iso", commit.author.date.timestamp)?;
             output.extend_from_slice(
                 format!(
-                    "{hash}\t(  {}\t{date}\t{line_no})",
+                    "{hash}\t(  {}\t{date}\t{source_line})",
                     String::from_utf8_lossy(&commit.author.name)
                 )
                 .as_bytes(),
@@ -320,23 +303,28 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
             output.extend_from_slice(line);
             output.push(b'\n');
         } else if parsed.is_set("show-number") {
-            output.extend_from_slice(
-                format!(
-                    "{} {}\t",
-                    short_oid(&repo, oid, parsed.is_set("long"), commit.parents.is_empty()),
-                    line_no
-                )
-                .as_bytes(),
-            );
+            let hash = abbreviated_oid(
+                &repo,
+                oid,
+                parsed.is_set("long"),
+                commit.parents.is_empty(),
+                parsed.is_set("reverse"),
+                &mut abbreviations,
+                &mut abbreviation_cache,
+            )?;
+            output.extend_from_slice(format!("{hash} {source_line}\t").as_bytes());
             output.extend_from_slice(line);
             output.push(b'\n');
         } else {
-            let mut hash = if parsed.is_set("reverse") && !parsed.is_set("long") {
-                let hex = oid.to_hex();
-                hex[..7.min(hex.len())].to_owned()
-            } else {
-                short_oid(&repo, oid, parsed.is_set("long"), commit.parents.is_empty())
-            };
+            let mut hash = abbreviated_oid(
+                &repo,
+                oid,
+                parsed.is_set("long"),
+                commit.parents.is_empty(),
+                parsed.is_set("reverse"),
+                &mut abbreviations,
+                &mut abbreviation_cache,
+            )?;
             if commit.parents.is_empty() && !parsed.is_set("root") && !parsed.is_set("reverse") {
                 hash.insert(0, '^');
             }
@@ -360,27 +348,16 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
                 output.extend_from_slice(date.as_bytes());
                 output.push(b' ');
             }
-            output.extend_from_slice(format!("{line_no}) ").as_bytes());
+            output.extend_from_slice(format!("{source_line}) ").as_bytes());
             output.extend_from_slice(line);
             output.push(b'\n');
         }
     }
-    let _ = previous_lines;
     use std::io::Write;
     std::io::stdout().lock().write_all(&output)?;
     Ok(())
 }
 
-fn target_blob(repo: &Repository, commit: ObjectId, path: &str) -> Result<(Vec<u8>, Vec<u8>)> {
-    let tree = ori_core::tree_diff::tree_snapshot(repo, &commit.to_hex())?;
-    let path_bytes = path.as_bytes();
-    let entry = tree
-        .iter()
-        .find(|(p, _)| p.as_slice() == path_bytes || p.ends_with(path_bytes))
-        .map(|(p, e)| (p.clone(), e.clone()))
-        .ok_or_else(|| Error::fatal(format!("cannot stat '{path}': No such file or directory")))?;
-    Ok((entry.0, repo.read_object(&entry.1.oid)?.data))
-}
 fn split_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
     if bytes.is_empty() {
         return Vec::new();
@@ -392,55 +369,6 @@ fn split_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
         .map(|(_, line)| line.to_vec())
         .collect()
 }
-fn map_lines(
-    new: &[Vec<u8>],
-    parent: &[Vec<u8>],
-    parent_origins: &[ObjectId],
-    current: ObjectId,
-    ignore_space: bool,
-) -> (Vec<Vec<u8>>, Vec<ObjectId>) {
-    let n = new.len();
-    let m = parent.len();
-    let mut lcs = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            lcs[i][j] = if comparable(&new[i], ignore_space) == comparable(&parent[j], ignore_space)
-            {
-                lcs[i + 1][j + 1] + 1
-            } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
-            };
-        }
-    }
-    let mut mapped = Vec::new();
-    let mut origins = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < n {
-        if j < m && comparable(&new[i], ignore_space) == comparable(&parent[j], ignore_space) {
-            mapped.push(new[i].clone());
-            origins.push(parent_origins.get(j).copied().unwrap_or(current));
-            i += 1;
-            j += 1;
-        } else if j < m && lcs[i][j + 1] > lcs[i + 1][j] {
-            j += 1;
-        } else {
-            mapped.push(new[i].clone());
-            origins.push(current);
-            i += 1;
-        }
-    }
-    (mapped, origins)
-}
-fn comparable(line: &[u8], ignore: bool) -> Vec<u8> {
-    if ignore {
-        line.iter()
-            .copied()
-            .filter(|b| !b.is_ascii_whitespace())
-            .collect()
-    } else {
-        line.to_vec()
-    }
-}
 fn parse_range(value: &str) -> Option<(usize, usize)> {
     let value = value.strip_prefix("-L").unwrap_or(value);
     if let Some((a, b)) = value.split_once(',') {
@@ -450,23 +378,55 @@ fn parse_range(value: &str) -> Option<(usize, usize)> {
         Some((n, n))
     }
 }
-fn short_oid(repo: &Repository, oid: ObjectId, long: bool, root: bool) -> String {
+fn abbreviated_oid(
+    repo: &Repository,
+    oid: ObjectId,
+    long: bool,
+    root: bool,
+    reverse: bool,
+    all_hex: &mut Option<Vec<String>>,
+    cache: &mut std::collections::HashMap<ObjectId, String>,
+) -> Result<String> {
     let hex = oid.to_hex();
     if long {
-        return hex;
+        return Ok(hex);
     }
+    if let Some(abbreviation) = cache.get(&oid) {
+        return Ok(abbreviation.clone());
+    }
+    if reverse {
+        return Ok(hex[..7.min(hex.len())].to_owned());
+    }
+    if all_hex.is_none() {
+        let Ok(ids) = repo.all_object_ids() else {
+            return Ok(hex);
+        };
+        let mut object_hex = ids.into_iter().map(|id| id.to_hex()).collect::<Vec<_>>();
+        object_hex.sort_unstable();
+        *all_hex = Some(object_hex);
+    }
+    let Some(all_hex) = all_hex.as_ref() else {
+        return Ok(hex);
+    };
+    let Ok(index) = all_hex.binary_search(&hex) else {
+        return Ok(hex);
+    };
+    let shared = |other: &str| {
+        hex.bytes()
+            .zip(other.bytes())
+            .take_while(|(left, right)| left == right)
+            .count()
+    };
+    let common = index
+        .checked_sub(1)
+        .and_then(|previous| all_hex.get(previous))
+        .map_or(0, |previous| shared(previous))
+        .max(all_hex.get(index + 1).map_or(0, |next| shared(next)));
     let minimum = if root { 7 } else { 8 };
-    for len in minimum..=hex.len() {
-        if repo.all_object_ids().is_ok_and(|ids| {
-            ids.iter()
-                .filter(|id| id.to_hex().starts_with(&hex[..len]))
-                .count()
-                == 1
-        }) {
-            return hex[..len].to_owned();
-        }
-    }
-    hex
+    let length = minimum.max(common + 1).min(hex.len());
+    let abbreviation = hex[..length].to_owned();
+    cache.insert(oid, abbreviation.clone());
+    Ok(abbreviation)
 }
 fn timezone(offset: i32) -> String {
     let sign = if offset < 0 { '-' } else { '+' };

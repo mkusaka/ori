@@ -81,7 +81,7 @@ enum Op {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct EditRange {
+pub struct EditRange {
     pub old_start: usize,
     pub old_end: usize,
     pub new_start: usize,
@@ -104,8 +104,28 @@ pub fn diff(old: &[u8], new: &[u8], options: &DiffOptions) -> DiffResult {
 /// Return the changed line ranges selected by the same diff machinery used by
 /// `diff`. The merge engine consumes these ranges without parsing a rendered
 /// patch, whose textual form cannot represent arbitrary input bytes safely.
-pub(crate) fn edit_ranges(old: &[u8], new: &[u8], options: &DiffOptions) -> Option<Vec<EditRange>> {
-    let (_, _, ops) = compute_ops_inner(old, new, options, true)?;
+pub fn edit_ranges(old: &[u8], new: &[u8], options: &DiffOptions) -> Option<Vec<EditRange>> {
+    edit_ranges_with_limit(old, new, options, None)
+}
+
+/// Return blame edit ranges while bounding Myers trace memory. Oversized diff
+/// regions are split around unique patience anchors before using a coarse
+/// fallback for any remaining pathological region.
+pub fn edit_ranges_for_blame(
+    old: &[u8],
+    new: &[u8],
+    options: &DiffOptions,
+) -> Option<Vec<EditRange>> {
+    edit_ranges_with_limit(old, new, options, Some(256 * 1024 * 1024))
+}
+
+fn edit_ranges_with_limit(
+    old: &[u8],
+    new: &[u8],
+    options: &DiffOptions,
+    trace_limit: Option<usize>,
+) -> Option<Vec<EditRange>> {
+    let (_, _, ops) = compute_ops_inner(old, new, options, true, trace_limit)?;
     let mut ranges = Vec::new();
     let (mut old_cursor, mut new_cursor) = (0, 0);
     let mut at = 0;
@@ -140,7 +160,7 @@ fn compute_ops<'a>(
     new: &'a [u8],
     options: &DiffOptions,
 ) -> Option<(Vec<Line<'a>>, Vec<Line<'a>>, Vec<Op>)> {
-    compute_ops_inner(old, new, options, false)
+    compute_ops_inner(old, new, options, false, None)
 }
 
 fn compute_ops_inner<'a>(
@@ -148,6 +168,7 @@ fn compute_ops_inner<'a>(
     new: &'a [u8],
     options: &DiffOptions,
     merge_tiebreak: bool,
+    trace_limit: Option<usize>,
 ) -> Option<(Vec<Line<'a>>, Vec<Line<'a>>, Vec<Op>)> {
     if old[..old.len().min(8_000)].contains(&0) || new[..new.len().min(8_000)].contains(&0) {
         return None;
@@ -161,6 +182,11 @@ fn compute_ops_inner<'a>(
                     || has_repeated_lines(&new_lines, options.whitespace))
             {
                 minimal(&old_lines, &new_lines, options.whitespace)
+            } else if let Some(limit) = trace_limit {
+                myers_with_limit(&old_lines, &new_lines, options.whitespace, Some(limit))
+                    .unwrap_or_else(|| {
+                        patience_bounded(&old_lines, &new_lines, options.whitespace, limit)
+                    })
             } else {
                 myers(&old_lines, &new_lines, options.whitespace)
             }
@@ -258,6 +284,9 @@ fn comparison_key(line: &Line<'_>, mode: Whitespace) -> (Vec<u8>, bool) {
 }
 
 fn same(a: &Line<'_>, b: &Line<'_>, mode: Whitespace) -> bool {
+    if mode == Whitespace::Exact {
+        return a.bytes == b.bytes && a.terminated == b.terminated;
+    }
     comparison_key(a, mode) == comparison_key(b, mode)
 }
 
@@ -306,13 +335,22 @@ fn minimal(old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace) -> Vec<Op> {
 }
 
 fn myers(old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace) -> Vec<Op> {
+    myers_with_limit(old, new, mode, None).expect("unbounded Myers diff cannot hit a trace limit")
+}
+
+fn myers_with_limit(
+    old: &[Line<'_>],
+    new: &[Line<'_>],
+    mode: Whitespace,
+    trace_limit: Option<usize>,
+) -> Option<Vec<Op>> {
     let n = old.len();
     let m = new.len();
     if n == 0 {
-        return (0..m).map(Op::Insert).collect();
+        return Some((0..m).map(Op::Insert).collect());
     }
     if m == 0 {
-        return (0..n).map(Op::Delete).collect();
+        return Some((0..n).map(Op::Delete).collect());
     }
     let max = n + m;
     let offset = max as isize;
@@ -337,14 +375,30 @@ fn myers(old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace) -> Vec<Op> {
             }
             v[index] = x;
             if x >= n as isize && y >= m as isize {
+                if trace_limit.is_some_and(|limit| {
+                    (trace.len() + 1)
+                        .saturating_mul(v.len())
+                        .saturating_mul(std::mem::size_of::<isize>())
+                        > limit
+                }) {
+                    return None;
+                }
                 trace.push(v.clone());
                 distance = d;
                 break 'search;
             }
         }
+        if trace_limit.is_some_and(|limit| {
+            (trace.len() + 1)
+                .saturating_mul(v.len())
+                .saturating_mul(std::mem::size_of::<isize>())
+                > limit
+        }) {
+            return None;
+        }
         trace.push(v.clone());
     }
-    backtrack(&trace, distance, n, m, offset)
+    Some(backtrack(&trace, distance, n, m, offset))
 }
 
 fn backtrack(trace: &[Vec<isize>], distance: usize, n: usize, m: usize, offset: isize) -> Vec<Op> {
@@ -453,6 +507,105 @@ fn patience_range(
     }
     out.extend(patience_range(old, new, mode, oi, old_end, nj, new_end));
     out
+}
+
+fn patience_bounded(old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace, limit: usize) -> Vec<Op> {
+    patience_bounded_range(old, new, mode, 0, old.len(), 0, new.len(), limit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn patience_bounded_range(
+    old: &[Line<'_>],
+    new: &[Line<'_>],
+    mode: Whitespace,
+    old_start: usize,
+    old_end: usize,
+    new_start: usize,
+    new_end: usize,
+    limit: usize,
+) -> Vec<Op> {
+    if old_start == old_end {
+        return (new_start..new_end).map(Op::Insert).collect();
+    }
+    if new_start == new_end {
+        return (old_start..old_end).map(Op::Delete).collect();
+    }
+    let mut old_counts = HashMap::<(Vec<u8>, bool), (usize, usize)>::new();
+    let mut new_counts = HashMap::<(Vec<u8>, bool), (usize, usize)>::new();
+    for (index, line) in old.iter().enumerate().take(old_end).skip(old_start) {
+        let entry = old_counts
+            .entry(comparison_key(line, mode))
+            .or_insert((0, index));
+        entry.0 += 1;
+    }
+    for (index, line) in new.iter().enumerate().take(new_end).skip(new_start) {
+        let entry = new_counts
+            .entry(comparison_key(line, mode))
+            .or_insert((0, index));
+        entry.0 += 1;
+    }
+    let mut candidates = Vec::new();
+    for (key, &(old_count, old_index)) in &old_counts {
+        if old_count == 1
+            && let Some(&(new_count, new_index)) = new_counts.get(key)
+            && new_count == 1
+        {
+            candidates.push((old_index, new_index));
+        }
+    }
+    candidates.sort_unstable_by_key(|&(old_index, _)| old_index);
+    let anchors = longest_increasing_anchors(&candidates);
+    if anchors.is_empty() {
+        let old_slice = &old[old_start..old_end];
+        let new_slice = &new[new_start..new_end];
+        return myers_with_limit(old_slice, new_slice, mode, Some(limit))
+            .unwrap_or_else(|| coarse_diff(old_slice, new_slice, mode))
+            .into_iter()
+            .map(|op| shift_op(op, old_start, new_start))
+            .collect();
+    }
+    let mut out = Vec::new();
+    let (mut old_cursor, mut new_cursor) = (old_start, new_start);
+    for (old_anchor, new_anchor) in anchors {
+        out.extend(patience_bounded_range(
+            old, new, mode, old_cursor, old_anchor, new_cursor, new_anchor, limit,
+        ));
+        out.push(Op::Equal(old_anchor, new_anchor));
+        old_cursor = old_anchor + 1;
+        new_cursor = new_anchor + 1;
+    }
+    out.extend(patience_bounded_range(
+        old, new, mode, old_cursor, old_end, new_cursor, new_end, limit,
+    ));
+    out
+}
+
+fn coarse_diff(old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace) -> Vec<Op> {
+    let mut prefix = 0;
+    while prefix < old.len() && prefix < new.len() && same(&old[prefix], &new[prefix], mode) {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old.len() - prefix
+        && suffix < new.len() - prefix
+        && same(
+            &old[old.len() - suffix - 1],
+            &new[new.len() - suffix - 1],
+            mode,
+        )
+    {
+        suffix += 1;
+    }
+    let mut ops = (0..prefix)
+        .map(|index| Op::Equal(index, index))
+        .collect::<Vec<_>>();
+    ops.extend((prefix..old.len() - suffix).map(Op::Delete));
+    ops.extend((prefix..new.len() - suffix).map(Op::Insert));
+    ops.extend(
+        (0..suffix)
+            .map(|offset| Op::Equal(old.len() - suffix + offset, new.len() - suffix + offset)),
+    );
+    ops
 }
 
 fn longest_increasing_anchors(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {

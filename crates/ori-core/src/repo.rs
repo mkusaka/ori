@@ -1,8 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::Error;
 use crate::ObjectId;
@@ -12,12 +12,17 @@ use crate::hash::HashKind;
 use crate::object::{GitObject, read_loose};
 use crate::pack;
 
+type PackIndexFiles = Arc<Vec<(PathBuf, Vec<u8>)>>;
+type PackIndexCache = OnceLock<Mutex<BTreeMap<PathBuf, PackIndexFiles>>>;
+
 pub struct Repository {
     pub git_dir: PathBuf,
     pub common_dir: PathBuf,
     pub worktree: Option<PathBuf>,
     pub hash: HashKind,
     fsync_policy: OnceLock<std::result::Result<crate::fsync::Policy, String>>,
+    pack_indexes: PackIndexCache,
+    verified_pack_headers: OnceLock<Mutex<BTreeSet<PathBuf>>>,
 }
 
 impl Repository {
@@ -169,6 +174,8 @@ impl Repository {
             worktree,
             hash,
             fsync_policy: OnceLock::new(),
+            pack_indexes: OnceLock::new(),
+            verified_pack_headers: OnceLock::new(),
         })
     }
 
@@ -299,6 +306,53 @@ impl Repository {
             }
         }
         Ok(ids)
+    }
+
+    /// Return the pack indexes for an object directory, reading each index at
+    /// most once for the lifetime of this repository handle.
+    pub(crate) fn pack_index_files(&self, objects_dir: &Path) -> Result<PackIndexFiles> {
+        let cache = self
+            .pack_indexes
+            .get_or_init(|| Mutex::new(BTreeMap::new()));
+        let mut cache = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(indexes) = cache.get(objects_dir) {
+            return Ok(Arc::clone(indexes));
+        }
+        let dir = objects_dir.join("pack");
+        let mut indexes = Vec::new();
+        if dir.is_dir() {
+            for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
+                let path = entry.map_err(|e| e.to_string())?.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("idx") {
+                    indexes.push((path.clone(), fs::read(&path).map_err(|e| e.to_string())?));
+                }
+            }
+        }
+        let indexes = Arc::new(indexes);
+        cache.insert(objects_dir.to_path_buf(), Arc::clone(&indexes));
+        Ok(indexes)
+    }
+
+    pub(crate) fn pack_header_verified(&self, path: &Path) -> bool {
+        let cache = self
+            .verified_pack_headers
+            .get_or_init(|| Mutex::new(BTreeSet::new()));
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(path)
+    }
+
+    pub(crate) fn mark_pack_header_verified(&self, path: &Path) {
+        let cache = self
+            .verified_pack_headers
+            .get_or_init(|| Mutex::new(BTreeSet::new()));
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path.to_path_buf());
     }
 
     /// Object stores searched for object reads, in Git precedence order.
