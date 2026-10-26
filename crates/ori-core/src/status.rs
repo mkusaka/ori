@@ -106,6 +106,10 @@ impl Repository {
             .into_iter()
             .map(|entry| (entry.path.clone(), entry))
             .collect();
+        let file_mode = Config::read_all(Some(self))?
+            .value("core.filemode")
+            .map(is_true)
+            .unwrap_or(true);
         let mut staged: BTreeMap<Vec<u8>, char> = BTreeMap::new();
         let mut unstaged: BTreeMap<Vec<u8>, char> = BTreeMap::new();
         let mut items = BTreeMap::<Vec<u8>, StatusItem>::new();
@@ -129,7 +133,8 @@ impl Repository {
                 None => 'A',
                 Some(old)
                     if old.oid != entry.oid
-                        || canonical_mode(old.mode) != canonical_mode(entry.mode) =>
+                        || canonical_mode(old.mode, file_mode)
+                            != canonical_mode(entry.mode, file_mode) =>
                 {
                     if file_type(old.mode) != file_type(entry.mode) {
                         'T'
@@ -150,10 +155,6 @@ impl Repository {
             let _ = old;
         }
 
-        let file_mode = Config::read_all(Some(self))?
-            .value("core.filemode")
-            .map(is_true)
-            .unwrap_or(true);
         let symlinks = Config::read_all(Some(self))?
             .value("core.symlinks")
             .map(is_true)
@@ -391,8 +392,8 @@ fn submodule_worktree_status(
     }
 }
 
-fn canonical_mode(mode: u32) -> u32 {
-    if file_type(mode) == 0o100000 {
+fn canonical_mode(mode: u32, file_mode: bool) -> u32 {
+    if !file_mode && file_type(mode) == 0o100000 {
         0o100000
     } else {
         mode
