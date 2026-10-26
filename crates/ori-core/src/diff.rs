@@ -38,6 +38,8 @@ pub struct DiffOptions {
     pub context: usize,
     pub inter_hunk_context: usize,
     pub function_context: bool,
+    /// Optional byte regular expression selected by a diff driver's xfuncname.
+    pub function_pattern: Option<Vec<u8>>,
 }
 
 impl Default for DiffOptions {
@@ -50,6 +52,7 @@ impl Default for DiffOptions {
             context: 3,
             inter_hunk_context: 0,
             function_context: false,
+            function_pattern: None,
         }
     }
 }
@@ -1073,7 +1076,7 @@ fn render(
             while p > 0 {
                 p -= 1;
                 if let Some(line) = old_line_for_op(ops[p], old)
-                    && is_funcname(line.bytes)
+                    && is_funcname(line.bytes, options.function_pattern.as_deref())
                 {
                     start = p;
                     break;
@@ -1082,9 +1085,9 @@ fn render(
             let mut p = i;
             while p < ops.len() {
                 if let Some(line) = old_line_for_op(ops[p], old)
-                    && is_funcname(line.bytes)
+                    && is_funcname(line.bytes, options.function_pattern.as_deref())
                 {
-                    end = p;
+                    end = p + 1;
                     break;
                 }
                 p += 1;
@@ -1110,7 +1113,7 @@ fn render(
         append_range(&mut out, new_start, new_count);
         out.extend_from_slice(b" @@");
         if !options.function_context
-            && let Some(name) = function_name(ops, start, old)
+            && let Some(name) = function_name(ops, start, old, options.function_pattern.as_deref())
             && !name.is_empty()
         {
             out.push(b' ');
@@ -1200,13 +1203,21 @@ fn old_line_for_op<'a>(op: Op, old: &'a [Line<'a>]) -> Option<&'a Line<'a>> {
         Op::Insert(_) => None,
     }
 }
-fn is_funcname(line: &[u8]) -> bool {
-    matches!(line.first(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'$'))
+fn is_funcname(line: &[u8], pattern: Option<&[u8]>) -> bool {
+    pattern.map_or_else(
+        || matches!(line.first(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'$')),
+        |pattern| regex_matches(pattern, line),
+    )
 }
-fn function_name<'a>(ops: &[Op], start: usize, old: &'a [Line<'a>]) -> Option<&'a [u8]> {
-    let line = (0..start.min(ops.len()))
-        .rev()
-        .find_map(|i| old_line_for_op(ops[i], old).filter(|line| is_funcname(line.bytes)))?;
+fn function_name<'a>(
+    ops: &[Op],
+    start: usize,
+    old: &'a [Line<'a>],
+    pattern: Option<&[u8]>,
+) -> Option<&'a [u8]> {
+    let line = (0..start.min(ops.len())).rev().find_map(|i| {
+        old_line_for_op(ops[i], old).filter(|line| is_funcname(line.bytes, pattern))
+    })?;
     let end = line
         .bytes
         .iter()
