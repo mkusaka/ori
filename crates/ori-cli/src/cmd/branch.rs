@@ -59,6 +59,46 @@ pub(super) const OPTIONS: &[Opt] = &[
     Opt::boolean(Some('q'), "quiet", true, "suppress informational messages"),
     Opt::boolean(None, "show-current", false, "show the current branch name"),
     Opt::string_list(None, "sort", "key", false, "field name to sort on"),
+    Opt::string(None, "format", "format", true, "format the output"),
+    Opt::boolean(None, "omit-empty", false, "omit empty formatted refs"),
+    Opt::boolean(
+        Some('i'),
+        "ignore-case",
+        false,
+        "sorting and filtering are case insensitive",
+    ),
+    Opt::string(
+        None,
+        "points-at",
+        "object",
+        false,
+        "list branches pointing at object",
+    ),
+    Opt::integer(
+        None,
+        "abbrev",
+        "n",
+        false,
+        "use at least <n> hexadecimal digits",
+    ),
+    Opt::boolean(None, "no-abbrev", false, "show full object names"),
+    Opt::optional(None, "merged", "commit", false, "list merged branches"),
+    Opt::optional(None, "no-merged", "commit", false, "list unmerged branches"),
+    Opt::optional(
+        None,
+        "contains",
+        "commit",
+        false,
+        "list branches containing commit",
+    ),
+    Opt::optional(
+        None,
+        "no-contains",
+        "commit",
+        false,
+        "list branches not containing commit",
+    ),
+    Opt::optional(None, "column", "options", true, "list branches in columns"),
 ];
 
 pub fn run(parsed: ParsedArgs) -> Result<()> {
@@ -79,10 +119,18 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     let list = parsed.is_set("list")
         || parsed.is_set("all")
         || parsed.is_set("remotes")
-        || parsed.count("verbose") > 0;
+        || parsed.count("verbose") > 0
+        || parsed.value("format").is_some()
+        || parsed.value("points-at").is_some()
+        || ["merged", "no-merged", "contains", "no-contains"]
+            .iter()
+            .any(|name| parsed.boolean(name).is_some());
     let all = parsed.is_set("all");
     let remotes = parsed.is_set("remotes");
     let verbose = parsed.count("verbose");
+    if parsed.is_set("column") && verbose > 0 {
+        return Err(usage("--column and --verbose are incompatible"));
+    }
     let quiet = parsed.is_set("quiet");
     let _sort_keys = parsed.values("sort");
     let positional = parsed
@@ -91,6 +139,15 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         .map(|value| value.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     let repo = Repository::discover()?;
+    if (move_branch || delete)
+        && ["merged", "no-merged", "contains", "no-contains"]
+            .iter()
+            .any(|name| parsed.boolean(name).is_some())
+    {
+        return Err(usage(
+            "reachability filters are incompatible with branch modification",
+        ));
+    }
     if move_branch {
         return rename(&repo, &positional, force, quiet);
     }
@@ -98,7 +155,7 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         return delete_branches(&repo, &positional, force, quiet);
     }
     if list || positional.is_empty() {
-        return list_branches(&repo, all, remotes, verbose, &positional);
+        return list_branches(&repo, all, remotes, verbose, &positional, &parsed);
     }
     if positional.len() > 2 {
         return Err(usage("too many arguments"));
@@ -151,6 +208,7 @@ fn list_branches(
     remotes: bool,
     verbose: usize,
     patterns: &[String],
+    parsed: &ParsedArgs,
 ) -> Result<()> {
     let current = current_branch(repo)?;
     let config = Config::read_all(Some(repo))?;
@@ -161,12 +219,65 @@ fn list_branches(
             "malformed value for branch.autoSetupRebase: {value}"
         )));
     }
-    let abbrev = config
-        .value("core.abbrev")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(7)
-        .max(4);
-    let mut names = repo
+    let abbrev = if parsed.is_set("no-abbrev") {
+        repo.hash.size() * 2
+    } else {
+        parsed
+            .integer("abbrev")
+            .map(|value| value.max(0) as usize)
+            .or_else(|| {
+                config
+                    .value("core.abbrev")
+                    .and_then(|v| v.parse::<usize>().ok())
+            })
+            .unwrap_or(7)
+            .max(4)
+    };
+    let mut filter_args = parsed.clone();
+    let mut patterns = patterns.to_vec();
+    for filter in ["merged", "no-merged", "contains", "no-contains"] {
+        while let Some(candidate) = patterns.first() {
+            let Some(option_index) = filter_args
+                .options
+                .iter()
+                .position(|option| option.name == filter && option.value.is_none())
+            else {
+                break;
+            };
+            if ori_core::revision::resolve_commit(repo, candidate).is_err() {
+                if resolve_object_name(repo, candidate).is_ok() {
+                    return Err(Error::fatal(format!("'{candidate}' is not a commit")));
+                }
+                break;
+            }
+            filter_args.options[option_index].value = Some(candidate.into());
+            patterns.remove(0);
+        }
+    }
+    let ignore_case = parsed.is_set("ignore-case");
+    let mut sort_keys = parsed
+        .values("sort")
+        .into_iter()
+        .map(|v| v.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    if sort_keys.is_empty() {
+        sort_keys = config
+            .get_all("branch.sort")
+            .into_iter()
+            .map(|entry| entry.value_or_true().to_owned())
+            .collect();
+    }
+    for key in &sort_keys {
+        super::for_each_ref::validate_sort_spec(key)?;
+    }
+    let format = parsed
+        .value("format")
+        .map(|value| value.to_string_lossy().into_owned());
+    let wanted = parsed
+        .value("points-at")
+        .map(|value| resolve_object_name(repo, &value.to_string_lossy()))
+        .transpose()?;
+    let mut rows = repo
         .enumerate_refs()?
         .into_iter()
         .filter_map(|(name, oid)| {
@@ -182,19 +293,92 @@ fn list_branches(
                 }
                 v
             };
+            let flags = if ignore_case {
+                ori_core::wildmatch::WM_CASEFOLD
+            } else {
+                0
+            };
             if !patterns.is_empty()
                 && !patterns
                     .iter()
-                    .any(|p| wildmatch_str(p, short, 0) || short.starts_with(&format!("{p}/")))
+                    .any(|p| wildmatch_str(p, short, flags) || short.starts_with(&format!("{p}/")))
             {
                 return None;
             }
-            Some((short.to_owned(), oid))
+            if wanted.is_some_and(|wanted| wanted != oid) {
+                return None;
+            }
+            Some((name, oid))
         })
         .collect::<Vec<_>>();
-    names.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, oid) in names {
-        let marker = if current.as_deref() == Some(&name) {
+    super::for_each_ref::filter_reachability(repo, &mut rows, &filter_args)?;
+    super::for_each_ref::sort_ref_rows_with_case(repo, &mut rows, &sort_keys, ignore_case);
+    if let Some(format) = format {
+        for (full_name, oid) in rows {
+            let rendered = super::for_each_ref::format_ref(repo, &full_name, oid, &format)?;
+            if !rendered.is_empty() || !parsed.is_set("omit-empty") {
+                super::for_each_ref::print_line(&rendered)?;
+            }
+        }
+        return Ok(());
+    }
+    let column_mode = if verbose == 0 {
+        parsed
+            .value("column")
+            .map(|value| value.to_string_lossy().into_owned())
+            .or_else(|| {
+                if parsed.is_set("column") {
+                    Some("column".to_owned())
+                } else {
+                    config
+                        .value("column.branch")
+                        .or_else(|| config.value("column.ui"))
+                        .map(str::to_owned)
+                }
+            })
+            .and_then(|value| {
+                value
+                    .split_whitespace()
+                    .find(|mode| matches!(*mode, "column" | "row" | "dense"))
+                    .map(str::to_owned)
+            })
+    } else {
+        None
+    };
+    if let Some(mode) = column_mode {
+        let names = rows
+            .iter()
+            .map(|(full_name, _)| {
+                let name = full_name
+                    .strip_prefix("refs/heads/")
+                    .or_else(|| full_name.strip_prefix("refs/remotes/"))
+                    .unwrap_or(full_name);
+                let marker =
+                    if full_name.starts_with("refs/heads/") && current.as_deref() == Some(name) {
+                        "* "
+                    } else {
+                        "  "
+                    };
+                format!("{marker}{name}")
+            })
+            .collect::<Vec<_>>();
+        let width = std::env::var("COLUMNS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(77);
+        let render_mode = format!("branch-{mode}");
+        for line in super::for_each_ref::render_columns(&names, &render_mode, width) {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    for (full_name, oid) in rows {
+        let name = full_name
+            .strip_prefix("refs/heads/")
+            .or_else(|| full_name.strip_prefix("refs/remotes/"))
+            .unwrap_or(&full_name)
+            .to_owned();
+        let marker = if full_name.starts_with("refs/heads/") && current.as_deref() == Some(&name) {
             '*'
         } else {
             ' '
@@ -208,8 +392,25 @@ fn list_branches(
                 .filter(|o| o.kind == ObjectKind::Commit)
                 .map(|o| commit_subject(&o.data))
                 .unwrap_or_default();
+            let tracking = super::for_each_ref::upstream_status(repo, &full_name)
+                .map(|(upstream, status)| {
+                    let short = upstream.strip_prefix("refs/remotes/").unwrap_or(&upstream);
+                    let details = status.trim_start_matches('[').trim_end_matches(']');
+                    if verbose > 1 {
+                        if details.is_empty() {
+                            format!(" [{short}]")
+                        } else {
+                            format!(" [{short}: {details}]")
+                        }
+                    } else if details.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{details}]")
+                    }
+                })
+                .unwrap_or_default();
             println!(
-                "{marker} {name} {}{oid_text} {subject}",
+                "{marker} {name} {}{oid_text}{tracking} {subject}",
                 if marker == '*' { " " } else { "" }
             );
         } else {
@@ -219,17 +420,28 @@ fn list_branches(
     Ok(())
 }
 pub(super) fn commit_subject(data: &[u8]) -> String {
-    let body = data
+    let crlf = data
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|position| (position, 4));
+    let lf = data
         .windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|p| &data[p + 2..])
-        .unwrap_or(&[]);
-    String::from_utf8_lossy(body)
-        .trim_start_matches('\n')
+        .position(|window| window == b"\n\n")
+        .map(|position| (position, 2));
+    let message = match (crlf, lf) {
+        (Some((crlf_position, _)), Some((lf_position, lf_len))) if lf_position < crlf_position => {
+            &data[lf_position + lf_len..]
+        }
+        (Some((position, length)), _) => &data[position + length..],
+        (None, Some((position, length))) => &data[position + length..],
+        (None, None) => &[][..],
+    };
+    String::from_utf8_lossy(message)
         .lines()
-        .next()
-        .unwrap_or("")
-        .to_owned()
+        .map(str::trim_end)
+        .take_while(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 fn delete_branches(repo: &Repository, names: &[String], force: bool, quiet: bool) -> Result<()> {
     if names.is_empty() {

@@ -55,7 +55,7 @@ impl Side {
         self.root.join("work")
     }
 
-    fn command(&self, git: &Path, cwd: &str, args: &[&str]) -> Command {
+    fn command(&self, git: &Path, cwd: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(git);
         cmd.args(args)
             .current_dir(self.work().join(cwd))
@@ -80,12 +80,24 @@ impl Side {
         ] {
             cmd.env(k, v);
         }
+        cmd.envs(extra_env.iter().copied());
         cmd
     }
 
     fn run(&self, git: &Path, cwd: &str, args: &[&str], stdin: &[u8]) -> Outcome {
+        self.run_env(git, cwd, args, stdin, &[])
+    }
+
+    fn run_env(
+        &self,
+        git: &Path,
+        cwd: &str,
+        args: &[&str],
+        stdin: &[u8],
+        extra_env: &[(&str, &str)],
+    ) -> Outcome {
         let mut child = self
-            .command(git, cwd, args)
+            .command(git, cwd, args, extra_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -198,8 +210,22 @@ impl Twin {
     }
 
     pub fn both_stdin(&self, cwd: &str, args: &[&str], stdin: &[u8]) -> Outcome {
-        let want = self.git.run(&self.reference, cwd, args, stdin);
-        let got = self.candidate.run(&self.ori, cwd, args, stdin);
+        self.both_stdin_env(cwd, args, stdin, &[])
+    }
+
+    pub fn both_with_env(&self, cwd: &str, args: &[&str], env: &[(&str, &str)]) -> Outcome {
+        self.both_stdin_env(cwd, args, b"", env)
+    }
+
+    fn both_stdin_env(
+        &self,
+        cwd: &str,
+        args: &[&str],
+        stdin: &[u8],
+        env: &[(&str, &str)],
+    ) -> Outcome {
+        let want = self.git.run_env(&self.reference, cwd, args, stdin, env);
+        let got = self.candidate.run_env(&self.ori, cwd, args, stdin, env);
         assert_eq!(got, want, "ori differs from git for {args:?} in {cwd:?}");
         want
     }

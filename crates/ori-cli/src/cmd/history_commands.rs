@@ -1480,7 +1480,22 @@ pub fn log(parsed: ParsedArgs, show: bool) -> Result<()> {
     if let Some(pretty) = options.pretty.as_deref() {
         options.pretty = Some(resolve_pretty_format(&repo, pretty)?);
     }
-    let values = walk(&repo, &options)?;
+    let values = if show && options.excludes.is_empty() && options.includes.len() > 1 {
+        options
+            .includes
+            .iter()
+            .map(|name| {
+                let oid = super::plumbing::resolve_object_name(&repo, name)?;
+                let object = repo.read_object(&oid)?;
+                if object.kind != ori_core::object::ObjectKind::Commit {
+                    return Err(Error::fatal(format!("'{name}' is not a commit")));
+                }
+                Ok((oid, Commit::parse(&object.data, repo.hash)?))
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        walk(&repo, &options)?
+    };
     let sides = left_right_sets(&repo, &options)?;
     let refs = if options.decorate && !options.no_decorate {
         repo.enumerate_refs()?
