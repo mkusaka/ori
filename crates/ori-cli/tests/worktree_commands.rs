@@ -76,6 +76,21 @@ fn ignore_attribute_and_clean_commands_use_repository_rules() {
 }
 
 #[test]
+fn status_and_diff_clean_explicit_crlf_worktree_content() {
+    let twin = Twin::new();
+    twin.fixture("", &["init", "-q", "repo"])
+        .write("repo/.gitattributes", b"*.txt text eol=crlf\n")
+        .write("repo/file.txt", b"first\nsecond\n");
+    twin.fixture("repo", &["add", "."])
+        .fixture("repo", &["commit", "-q", "-m", "initial"])
+        .fixture("repo", &["checkout-index", "--force", "--all"]);
+    twin.both("repo", &["status"]);
+    twin.both("repo", &["status", "--porcelain=v2", "-uall"]);
+    twin.both("repo", &["diff", "HEAD", "--stat"]);
+    twin.assert_same_state("repo");
+}
+
+#[test]
 fn rm_and_mv_update_both_worktree_and_index() {
     let twin = Twin::new();
     twin.fixture("", &["init", "-q"])

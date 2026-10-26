@@ -8,7 +8,7 @@ use crate::config::{Config, is_true};
 use crate::ignore::{IgnoreFileProvider, IgnoreOptions, check_ignore};
 use crate::index::IndexEntry;
 use crate::repo::Repository;
-use crate::worktree::{entry_matches_worktree, os_bytes, worktree_path};
+use crate::worktree::{entry_matches_worktree_with_conversion, os_bytes, worktree_path};
 use crate::{ObjectId, Result};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,7 +115,14 @@ impl Repository {
                 submodule_worktree_status(entry, &path)?
             } else if fs::symlink_metadata(&path).is_err() {
                 'D'
-            } else if !entry_matches_worktree(entry, &path, file_mode, symlinks)? {
+            } else if !entry_matches_worktree_with_conversion(
+                self,
+                entry,
+                &path,
+                &entry.path,
+                file_mode,
+                symlinks,
+            )? {
                 let mode = fs::symlink_metadata(&path)
                     .ok()
                     .map(|m| {

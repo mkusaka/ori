@@ -925,6 +925,16 @@ fn compare_diff(repo: &Repository, parsed: &Parsed) -> Result<Vec<DiffChange>> {
         let new = tree_diff::tree_snapshot(repo, &right.to_hex())?;
         return Ok(tree_diff::compare(&old, &new));
     }
+    if parsed.revisions.len() == 1
+        && let Some((left, right)) = parsed.revisions[0].split_once("..")
+    {
+        let left = if left.is_empty() { "HEAD" } else { left };
+        let right = if right.is_empty() { "HEAD" } else { right };
+        return Ok(tree_diff::compare(
+            &tree_diff::tree_snapshot(repo, left)?,
+            &tree_diff::tree_snapshot(repo, right)?,
+        ));
+    }
     if parsed.revisions.len() >= 2 {
         let left = tree_diff::tree_snapshot(repo, &parsed.revisions[0])?;
         let right = tree_diff::tree_snapshot(repo, &parsed.revisions[1])?;
@@ -2261,7 +2271,6 @@ fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
         .iter()
         .filter_map(|(_, d)| d.parse::<usize>().ok())
         .sum::<usize>();
-    let graph_width = 40usize.min(opt.stat_width.saturating_sub(10));
     let natural_name_width = changes
         .iter()
         .map(|change| {
@@ -2281,10 +2290,12 @@ fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
     let name_width = opt.stat_name_width.unwrap_or(natural_name_width);
     let max_value = counts
         .iter()
-        .filter_map(|(a, d)| Some(a.parse::<usize>().ok()?.max(d.parse().ok()?)))
+        .filter_map(|(a, d)| Some(a.parse::<usize>().ok()?.saturating_add(d.parse().ok()?)))
         .max()
         .unwrap_or(1)
         .max(1);
+    let count_width = max_value.to_string().len();
+    let graph_width = 40usize.min(opt.stat_width.saturating_sub(name_width + count_width + 6));
     for (emitted, ((name, (adds, dels)), change)) in
         names.iter().zip(&counts).zip(changes).enumerate()
     {
@@ -2322,18 +2333,17 @@ fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
             } else {
                 (n * graph_width / max_value).max(1).min(graph_width)
             };
-            let plus = (units * a)
-                .checked_div(n)
-                .unwrap_or(0)
-                .max(usize::from(a > 0));
-            (
-                format!(
-                    "{}{}",
-                    "+".repeat(plus),
-                    "-".repeat(units.saturating_sub(plus))
-                ),
-                n,
-            )
+            let plus = if a == 0 {
+                0
+            } else {
+                (units * a).checked_div(n).unwrap_or(0).max(1)
+            };
+            let minus = if d == 0 {
+                0
+            } else {
+                (units * d).checked_div(n).unwrap_or(0).max(1)
+            };
+            (format!("{}{}", "+".repeat(plus), "-".repeat(minus)), n)
         };
         let _ = change;
         let padding = name_width.saturating_sub(label.len());
@@ -2342,7 +2352,7 @@ fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
         out.extend(std::iter::repeat_n(b' ', padding));
         out.extend_from_slice(
             format!(
-                " | {changed}{}\n",
+                " | {changed:>count_width$}{}\n",
                 if graph.is_empty() {
                     String::new()
                 } else {
@@ -2364,16 +2374,23 @@ fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
         } else {
             "deletions"
         };
-        if changed_files == 1 {
-            out.extend_from_slice(
-                format!(
-                    " 1 file changed, {total_added} {insertion}(+), {total_deleted} {deletion}(-)\n"
-                )
-                .as_bytes(),
-            );
+        let summary = match (total_added > 0, total_deleted > 0) {
+            (true, true) => format!("{total_added} {insertion}(+), {total_deleted} {deletion}(-)"),
+            (true, false) => format!("{total_added} {insertion}(+)"),
+            (false, true) => format!("{total_deleted} {deletion}(-)"),
+            (false, false) => "0 insertions(+), 0 deletions(-)".to_owned(),
+        };
+        let changed = if changed_files == 1 {
+            "1 file changed"
         } else {
-            out.extend_from_slice(format!(" {changed_files} files changed, {total_added} {insertion}(+), {total_deleted} {deletion}(-)\n").as_bytes());
-        }
+            "files changed"
+        };
+        let changed_count = if changed_files == 1 {
+            String::new()
+        } else {
+            format!("{changed_files} ")
+        };
+        out.extend_from_slice(format!(" {changed_count}{changed}, {summary}\n").as_bytes());
     }
 }
 

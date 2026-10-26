@@ -349,7 +349,7 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
             if !paths.is_empty() && spec.match_path(&entry.path, None).is_none() {
                 continue;
             }
-            let bytes = if cached {
+            let bytes = if cached || entry.mode & 0o170000 == 0o120000 {
                 repo.read_object(&entry.oid)?.data
             } else {
                 match fs::read(worktree_path(root, &entry.path)) {

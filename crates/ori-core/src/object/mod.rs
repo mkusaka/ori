@@ -46,6 +46,7 @@ impl ObjectKind {
     }
 }
 
+#[derive(Clone)]
 pub struct GitObject {
     pub kind: ObjectKind,
     pub data: Vec<u8>,
