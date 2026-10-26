@@ -2133,14 +2133,14 @@ fn append_tree_objects(
 }
 
 #[derive(Clone)]
-struct MailmapRule {
+pub(super) struct MailmapRule {
     canonical_name: Option<String>,
     canonical_email: Option<String>,
     old_name: Option<String>,
     old_email: String,
 }
 
-fn load_mailmap(repo: &Repository, config: &Config) -> Result<Vec<MailmapRule>> {
+pub(super) fn load_mailmap(repo: &Repository, config: &Config) -> Result<Vec<MailmapRule>> {
     let mut contents = Vec::new();
     if let Some(root) = &repo.worktree {
         let path = root.join(".mailmap");
@@ -2214,7 +2214,7 @@ fn nonempty(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-fn map_mailmap(rules: &[MailmapRule], name: &str, email: &str) -> (String, String) {
+pub(super) fn map_mailmap(rules: &[MailmapRule], name: &str, email: &str) -> (String, String) {
     for rule in rules.iter().rev() {
         if !rule.old_email.eq_ignore_ascii_case(email)
             || rule
@@ -2659,7 +2659,7 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
         options.use_mailmap = Some(
             config
                 .value("log.mailmap")
-                .is_some_and(ori_core::config::is_true),
+                .is_none_or(ori_core::config::is_true),
         );
     }
     if parsed.boolean("decorate").is_none() {

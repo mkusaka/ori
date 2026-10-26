@@ -124,6 +124,10 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         if starts.is_empty() {
             return Err(Error::fatal("no commits specified"));
         }
+        let mailmap = super::history_commands::load_mailmap(
+            &repo,
+            &ori_core::config::Config::read_all(Some(&repo))?,
+        )?;
         let mut commits = ori_core::revision::reachable_commits(&repo, &starts, false)?;
         commits.retain(|oid, _| !excluded.contains(oid));
         for (oid, commit) in commits {
@@ -131,6 +135,7 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
                 &mut groups,
                 oid,
                 &commit,
+                &mailmap,
                 parsed.is_set("committer"),
                 parsed.is_set("email"),
             );
@@ -160,13 +165,18 @@ fn add_commit(
     groups: &mut BTreeMap<String, Vec<(String, ObjectId)>>,
     oid: ObjectId,
     c: &Commit,
+    mailmap: &[super::history_commands::MailmapRule],
     committer: bool,
     email: bool,
 ) {
     let ident = if committer { &c.committer } else { &c.author };
-    let mut key = String::from_utf8_lossy(&ident.name).into_owned();
+    let (mut key, mapped_email) = super::history_commands::map_mailmap(
+        mailmap,
+        &String::from_utf8_lossy(&ident.name),
+        &String::from_utf8_lossy(&ident.email),
+    );
     if email {
-        key.push_str(&format!(" <{}>", String::from_utf8_lossy(&ident.email)));
+        key.push_str(&format!(" <{mapped_email}>"));
     }
     let subject =
         String::from_utf8_lossy(c.message.split(|b| *b == b'\n').next().unwrap_or_default())

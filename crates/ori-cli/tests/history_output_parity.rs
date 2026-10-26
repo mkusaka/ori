@@ -260,6 +260,36 @@ fn diff_hunk_function_context_is_limited_to_eighty_bytes() {
 }
 
 #[test]
+fn log_mailmap_defaults_on_and_matches_email_case_insensitively() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/file", b"line\n")
+        .fixture("repo", &["add", "file"])
+        .fixture(
+            "repo",
+            &[
+                "commit",
+                "-q",
+                "-m",
+                "mailmapped author",
+                "--author=Johannes Schindelin <johannes.schindelin@gmx.de>",
+            ],
+        )
+        .write(
+            "repo/.mailmap",
+            b"Johannes Schindelin <Johannes.Schindelin@gmx.de> <JOHANNES.SCHINDELIN@GMX.DE>\n",
+        );
+
+    t.both("repo", &["log", "-1", "-p"]);
+    t.both("repo", &["show", "-1"]);
+    t.both("repo", &["whatchanged", "-1", "-p"]);
+    t.both("repo", &["log", "--no-use-mailmap", "-1", "-p"]);
+    t.both("repo", &["-c", "log.mailmap=false", "log", "-1", "-p"]);
+    t.both("repo", &["blame", "file"]);
+    t.both("repo", &["shortlog", "-sne", "HEAD"]);
+}
+
+#[test]
 fn configured_abbreviation_is_shared_by_history_diff_and_describe() {
     let t = repository_with_merge();
     t.fixture("repo", &["config", "core.abbrev", "12"])
