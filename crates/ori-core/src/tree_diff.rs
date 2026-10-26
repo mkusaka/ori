@@ -1,5 +1,5 @@
 //! Tree/index/work-tree file queues built on top of the line diff engine.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -60,6 +60,138 @@ impl DiffChange {
             .or(self.old.as_ref())
             .map_or(b"", |e| e.path.as_slice())
     }
+}
+
+/// Look up a single entry in a tree without flattening unrelated paths or
+/// reading their blobs. `path` is a repository-relative byte path.
+pub fn path_entry(
+    repo: &Repository,
+    mut tree: ObjectId,
+    path: &[u8],
+) -> Result<Option<(u32, ObjectId)>> {
+    let components = path
+        .split(|byte| *byte == b'/')
+        .filter(|component| !component.is_empty() && *component != b".")
+        .collect::<Vec<_>>();
+    if components.is_empty() {
+        return Ok(None);
+    }
+    for (index, component) in components.iter().enumerate() {
+        let object = repo.read_object(&tree)?;
+        if object.kind != ObjectKind::Tree {
+            return Ok(None);
+        }
+        let Some((mode, oid)) = Tree::find_entry(&object.data, repo.hash, component)? else {
+            return Ok(None);
+        };
+        if index + 1 == components.len() {
+            return Ok(Some((mode, oid)));
+        }
+        if mode & 0o170000 != 0o040000 {
+            return Ok(None);
+        }
+        tree = oid;
+    }
+    Ok(None)
+}
+
+/// The file deleted between `old_tree` and `new_tree` that `content` was most
+/// likely renamed from, judged by the same similarity score and default 50%
+/// threshold as rename detection in `diff -M`.
+pub fn similar_deleted_path(
+    repo: &Repository,
+    old_tree: ObjectId,
+    new_tree: ObjectId,
+    content: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    let mut old_files = Vec::new();
+    list_files(repo, old_tree, &mut Vec::new(), &mut old_files)?;
+    let mut new_files = Vec::new();
+    list_files(repo, new_tree, &mut Vec::new(), &mut new_files)?;
+    let remaining = new_files
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect::<BTreeSet<_>>();
+    let mut best: Option<(u8, Vec<u8>)> = None;
+    for (path, oid) in old_files {
+        if remaining.contains(&path) {
+            continue;
+        }
+        let score = similarity(&read_blob(repo, oid)?, content);
+        if score >= 50 && best.as_ref().is_none_or(|(held, _)| score > *held) {
+            best = Some((score, path));
+        }
+    }
+    Ok(best.map(|(_, path)| path))
+}
+
+/// Regular files and symlinks under `tree`, in tree order.
+fn list_files(
+    repo: &Repository,
+    tree: ObjectId,
+    prefix: &mut Vec<u8>,
+    out: &mut Vec<(Vec<u8>, ObjectId)>,
+) -> Result<()> {
+    let object = repo.read_object(&tree)?;
+    if object.kind != ObjectKind::Tree {
+        return Err(Error::fatal("not a tree object"));
+    }
+    for entry in Tree::parse(&object.data, repo.hash)?.entries {
+        let old_len = prefix.len();
+        if old_len > 0 {
+            prefix.push(b'/');
+        }
+        prefix.extend_from_slice(&entry.name);
+        match entry.mode & 0o170000 {
+            0o040000 => list_files(repo, entry.oid, prefix, out)?,
+            0o160000 => {}
+            _ => out.push((prefix.clone(), entry.oid)),
+        }
+        prefix.truncate(old_len);
+    }
+    Ok(())
+}
+
+/// Find the first path in a tree that refers to a particular blob. This is
+/// used at rename boundaries after the path-limited lookup misses.
+pub fn find_blob_path(
+    repo: &Repository,
+    tree: ObjectId,
+    blob: ObjectId,
+) -> Result<Option<Vec<u8>>> {
+    find_blob_path_inner(repo, tree, blob, &mut Vec::new())
+}
+
+fn find_blob_path_inner(
+    repo: &Repository,
+    tree: ObjectId,
+    blob: ObjectId,
+    path: &mut Vec<u8>,
+) -> Result<Option<Vec<u8>>> {
+    let object = repo.read_object(&tree)?;
+    if object.kind != ObjectKind::Tree {
+        return Err(Error::fatal("not a tree object"));
+    }
+    let parsed = Tree::parse(&object.data, repo.hash)?;
+    for entry in parsed.entries {
+        let old_len = path.len();
+        if old_len > 0 {
+            path.push(b'/');
+        }
+        path.extend_from_slice(&entry.name);
+        let result = if entry.mode & 0o170000 == 0o040000 {
+            find_blob_path_inner(repo, entry.oid, blob, path)?
+        } else if entry.mode & 0o170000 != 0o160000 && entry.oid == blob {
+            Some(path.clone())
+        } else {
+            None
+        };
+        path.truncate(old_len);
+        if result.is_some() {
+            return Ok(result);
+        }
+    }
+    Ok(None)
 }
 
 pub fn tree_snapshot(repo: &Repository, treeish: &str) -> Result<BTreeMap<Vec<u8>, DiffEntry>> {

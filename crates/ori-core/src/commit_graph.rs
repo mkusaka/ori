@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::ObjectId;
 use crate::Result;
@@ -12,11 +13,41 @@ pub(crate) struct CommitGraphEntry {
     pub parents: Vec<ObjectId>,
     pub generation: u32,
     pub committer_timestamp: i64,
+    /// Changed-path Bloom filter, when the graph carries one for the commit.
+    pub bloom: Option<BloomFilter>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct CommitGraph {
     entries: HashMap<ObjectId, CommitGraphEntry>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BloomFilter {
+    data: Arc<Vec<u8>>,
+    start: usize,
+    end: usize,
+    version: u32,
+    hashes: u32,
+}
+
+impl BloomFilter {
+    pub fn might_contain(&self, path: &[u8]) -> bool {
+        if self.version != 2 {
+            return true;
+        }
+        let filter = &self.data[self.start..self.end];
+        if filter.is_empty() {
+            return false;
+        }
+        let bit_count = filter.len() * 8;
+        let first = murmur3(path, 0x293a_e76f);
+        let second = murmur3(path, 0x07e6_46e2);
+        (0..self.hashes).all(|index| {
+            let bit = first.wrapping_add(index.wrapping_mul(second)) as usize % bit_count;
+            filter[bit / 8] & (1 << (bit % 8)) != 0
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -26,6 +57,7 @@ struct RawEntry {
     parents: Vec<u32>,
     generation: u32,
     committer_timestamp: i64,
+    bloom: Option<BloomFilter>,
 }
 
 impl CommitGraph {
@@ -145,6 +177,14 @@ fn parse_raw(bytes: &[u8], hash: HashKind) -> Result<Vec<RawEntry>> {
         return Err("invalid commit-graph data chunk".into());
     }
     let edge = chunks.get(b"EDGE").map(|(start, end)| &bytes[*start..*end]);
+    let blooms = match (chunks.get(b"BIDX"), chunks.get(b"BDAT")) {
+        (Some(&(index_start, index_end)), Some(&(data_start, data_end))) => bloom_filters(
+            &bytes[index_start..index_end],
+            &bytes[data_start..data_end],
+            count,
+        ),
+        _ => None,
+    };
     let mut entries: Vec<RawEntry> = Vec::with_capacity(count);
     for index in 0..count {
         let oid_start = index * hash_size;
@@ -191,6 +231,7 @@ fn parse_raw(bytes: &[u8], hash: HashKind) -> Result<Vec<RawEntry>> {
             parents,
             generation,
             committer_timestamp,
+            bloom: blooms.as_ref().map(|filters| filters[index].clone()),
         });
     }
     Ok(entries)
@@ -219,10 +260,71 @@ fn resolve(raw_entries: Vec<RawEntry>) -> Result<CommitGraph> {
                 parents,
                 generation: raw.generation,
                 committer_timestamp: raw.committer_timestamp,
+                bloom: raw.bloom,
             },
         );
     }
     Ok(CommitGraph { entries })
+}
+
+/// Filters from a layer's BIDX (cumulative end offsets) and BDAT chunks, or
+/// `None` when the chunks are malformed, so that no filter is trusted.
+fn bloom_filters(index: &[u8], data: &[u8], count: usize) -> Option<Vec<BloomFilter>> {
+    let (ends, remainder) = index.as_chunks::<4>();
+    if !remainder.is_empty() || ends.len() != count || data.len() < 12 {
+        return None;
+    }
+    let version = read_u32(&data[..4]).ok()?;
+    let hashes = read_u32(&data[4..8]).ok()?;
+    let filter_data = Arc::new(data.to_vec());
+    let data_end = data.len() - 12;
+    let mut previous = 0usize;
+    let mut filters = Vec::with_capacity(count);
+    for end in ends {
+        let end = u32::from_be_bytes(*end) as usize;
+        if end < previous || end > data_end {
+            return None;
+        }
+        filters.push(BloomFilter {
+            data: Arc::clone(&filter_data),
+            start: 12 + previous,
+            end: 12 + end,
+            version,
+            hashes,
+        });
+        previous = end;
+    }
+    Some(filters)
+}
+
+fn murmur3(bytes: &[u8], seed: u32) -> u32 {
+    const C1: u32 = 0xcc9e_2d51;
+    const C2: u32 = 0x1b87_3593;
+    let mut hash = seed;
+    let (chunks, tail) = bytes.as_chunks::<4>();
+    for chunk in chunks {
+        let mut key = u32::from_le_bytes(*chunk);
+        key = key.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
+        hash ^= key;
+        hash = hash
+            .rotate_left(13)
+            .wrapping_mul(5)
+            .wrapping_add(0xe654_6b64);
+    }
+    let mut key = 0u32;
+    for (index, byte) in tail.iter().enumerate() {
+        key |= u32::from(*byte) << (index * 8);
+    }
+    if !tail.is_empty() {
+        key = key.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
+        hash ^= key;
+    }
+    hash ^= bytes.len() as u32;
+    hash ^= hash >> 16;
+    hash = hash.wrapping_mul(0x85eb_ca6b);
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(0xc2b2_ae35);
+    hash ^ (hash >> 16)
 }
 
 fn read_u32(bytes: &[u8]) -> Result<u32> {

@@ -12,9 +12,24 @@ use crate::{Error, ObjectId, Result};
 
 /// Read and parse a commit-ish object, peeling annotated tags when needed.
 pub fn read_commit(repo: &Repository, oid: ObjectId) -> Result<Commit> {
-    let oid = peel_to_kind(repo, oid, ObjectKind::Commit)?;
-    let object = repo.read_object(&oid)?;
-    Commit::parse(&object.data, repo.hash)
+    read_commit_with_id(repo, oid).map(|(_, commit)| commit)
+}
+
+fn read_commit_with_id(repo: &Repository, mut oid: ObjectId) -> Result<(ObjectId, Commit)> {
+    for _ in 0..64 {
+        let object = repo.read_object(&oid)?;
+        match object.kind {
+            ObjectKind::Commit => return Ok((oid, Commit::parse(&object.data, repo.hash)?)),
+            ObjectKind::Tag => oid = tag_target(&object, repo.hash)?,
+            kind => {
+                return Err(Error::fatal(format!(
+                    "expected commit, got {}",
+                    kind.as_str()
+                )));
+            }
+        }
+    }
+    Err(Error::fatal("tag chain too deep"))
 }
 
 /// Return up to `limit` commits in Git's date-priority walk order without
@@ -143,12 +158,11 @@ pub fn reachable_commits(
 ) -> Result<BTreeMap<ObjectId, Commit>> {
     let mut pending = starts.to_vec();
     let mut commits = BTreeMap::new();
-    while let Some(oid) = pending.pop() {
-        let oid = peel_to_kind(repo, oid, ObjectKind::Commit)?;
+    while let Some(candidate) = pending.pop() {
+        let (oid, commit) = read_commit_with_id(repo, candidate)?;
         if commits.contains_key(&oid) {
             continue;
         }
-        let commit = read_commit(repo, oid)?;
         if first_parent {
             pending.extend(commit.parents.first().copied());
         } else {

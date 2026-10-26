@@ -50,6 +50,8 @@ pub(super) const OPTIONS: &[Opt] = &[
     spec(None, "abbrev", ValueKind::Optional),
     spec(None, "binary", ValueKind::Flag),
     spec(None, "minimal", ValueKind::Flag),
+    spec(None, "indent-heuristic", ValueKind::Flag),
+    spec(None, "no-indent-heuristic", ValueKind::Flag),
     spec(None, "patience", ValueKind::Flag),
     spec(None, "histogram", ValueKind::Flag),
     spec(None, "word-diff", ValueKind::Optional),
@@ -169,6 +171,7 @@ pub struct RenderOptions {
     inter_hunk_context: usize,
     algorithm: Algorithm,
     algorithm_explicit: bool,
+    indent_heuristic: Option<bool>,
     word_diff: WordDiffMode,
     word_regex: Option<Vec<u8>>,
     word_regex_explicit: bool,
@@ -242,6 +245,7 @@ impl Default for RenderOptions {
             inter_hunk_context: 0,
             algorithm: Algorithm::Myers,
             algorithm_explicit: false,
+            indent_heuristic: None,
             word_diff: WordDiffMode::None,
             word_regex: None,
             word_regex_explicit: false,
@@ -361,6 +365,8 @@ fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
                     "inter-hunk-context" => {
                         out.render.inter_hunk_context = require_usize("--inter-hunk-context")?
                     }
+                    "indent-heuristic" => out.render.indent_heuristic = Some(true),
+                    "no-indent-heuristic" => out.render.indent_heuristic = Some(false),
                     "minimal" => {
                         out.render.algorithm = Algorithm::Minimal;
                         out.render.algorithm_explicit = true;
@@ -670,6 +676,11 @@ fn apply_diff_config(repo: &Repository, render: &mut RenderOptions) -> Result<()
         } else {
             value.to_owned()
         });
+    }
+    if render.indent_heuristic.is_none()
+        && let Some(value) = config.value("diff.indentHeuristic")
+    {
+        render.indent_heuristic = Some(ori_core::config::is_true(value));
     }
     if !render.algorithm_explicit
         && let Some(value) = config.value("diff.algorithm")
@@ -1861,6 +1872,7 @@ fn effective_change(change: &DiffChange, options: &RenderOptions) -> bool {
         ignore_matching_lines: options.ignore_matching_lines.clone(),
         context: options.context,
         inter_hunk_context: options.inter_hunk_context,
+        indent_heuristic: options.indent_heuristic.unwrap_or(true),
         ..DiffOptions::default()
     };
     !matches!(diff::diff(&old.data,&new.data,&engine),DiffResult::Text{patch,..} if patch.is_empty())
@@ -2932,7 +2944,7 @@ fn render_patch(
         ignore_blank_lines: opt.ignore_blank_lines,
         ignore_matching_lines: opt.ignore_matching_lines.clone(),
         function_context: opt.function_context,
-        indent_heuristic: true,
+        indent_heuristic: opt.indent_heuristic.unwrap_or(true),
         function_pattern,
     };
     let DiffResult::Text { patch, .. } = diff::diff(old_data, new_data, &line_options) else {
@@ -4010,6 +4022,8 @@ pub fn log_render_options(parsed: &ParsedArgs, show: bool) -> Result<Option<Rend
         "dst-prefix",
         "no-prefix",
         "minimal",
+        "indent-heuristic",
+        "no-indent-heuristic",
         "patience",
         "histogram",
         "word-diff",
