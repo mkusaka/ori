@@ -215,6 +215,12 @@ pub struct RenderOptions {
     pickaxe: Option<(bool, Vec<u8>)>,
 }
 
+impl RenderOptions {
+    pub fn disable_color(&mut self) {
+        self.color = Some("never".to_owned());
+    }
+}
+
 impl Default for RenderOptions {
     fn default() -> Self {
         Self {

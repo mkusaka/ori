@@ -331,7 +331,9 @@ fn collect_headers(config: &Config, parsed: &ParsedArgs) -> Vec<(String, Vec<Str
 }
 
 fn patch_id(repo: &Repository, _oid: ObjectId, commit: &Commit) -> Result<Vec<u8>> {
-    let diff = diff::render_commit_diff(repo, commit, &RenderOptions::default(), &[])?;
+    let mut options = RenderOptions::default();
+    options.disable_color();
+    let diff = diff::render_commit_diff(repo, commit, &options, &[])?;
     let mut id = Vec::new();
     for line in diff.split(|b| *b == b'\n') {
         if line.starts_with(b"diff --git ") {
@@ -471,7 +473,9 @@ fn render_patch(
         out.extend_from_slice(&commit.author.email);
         out.extend_from_slice(b">\n");
     }
-    let mut diff = diff::render_commit_diff(repo, commit, &RenderOptions::default(), &[])?;
+    let mut diff_options = RenderOptions::default();
+    diff_options.disable_color();
+    let mut diff = diff::render_commit_diff(repo, commit, &diff_options, &[])?;
     if diff
         .split(|b| *b == b'\n')
         .any(|l| l.starts_with(b"new file mode "))
