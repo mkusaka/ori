@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::io::{self, Read};
 
 use ori_core::object::ObjectKind;
@@ -9,9 +10,6 @@ use ori_core::wildmatch::wildmatch_str;
 use ori_core::{Error, ObjectId, Result};
 
 use super::options::{DeclarativeOption as Opt, ParsedArgs};
-
-type NameDistances = BTreeMap<ObjectId, (usize, Vec<usize>)>;
-type NamedRef = (String, ObjectId, NameDistances);
 
 fn usage(message: impl Into<String>) -> Error {
     Error::Usage(format!("error: {}", message.into()))
@@ -76,8 +74,7 @@ fn ancestry_distances(
             continue;
         }
         result.insert(oid, (path.len(), path.clone()));
-        let commit = revision::read_commit(repo, oid)?;
-        for (index, parent) in commit.parents.into_iter().enumerate() {
+        for (index, parent) in revision::commit_parents(repo, oid)?.into_iter().enumerate() {
             let mut next = path.clone();
             next.push(index + 1);
             queue.push_back((parent, next));
@@ -95,9 +92,7 @@ fn suffix(path: &[usize]) -> String {
         } else {
             if first_parent_steps > 0 {
                 out.push('~');
-                if first_parent_steps > 1 {
-                    out.push_str(&first_parent_steps.to_string());
-                }
+                out.push_str(&first_parent_steps.to_string());
                 first_parent_steps = 0;
             }
             out.push('^');
@@ -106,9 +101,7 @@ fn suffix(path: &[usize]) -> String {
     }
     if first_parent_steps > 0 {
         out.push('~');
-        if first_parent_steps > 1 {
-            out.push_str(&first_parent_steps.to_string());
-        }
+        out.push_str(&first_parent_steps.to_string());
     }
     out
 }
@@ -231,7 +224,8 @@ pub fn describe(parsed: ParsedArgs) -> Result<()> {
     let all = parsed.is_set("all");
     let always = parsed.is_set("always");
     let long = parsed.is_set("long");
-    let exact = parsed.is_set("exact-match") || parsed.integer("candidates") == Some(0);
+    let candidate_limit = parsed.integer("candidates").unwrap_or(10).max(0) as usize;
+    let exact = parsed.is_set("exact-match") || candidate_limit == 0;
     let abbrev = parsed.integer("abbrev").unwrap_or(7).max(0) as usize;
     let patterns = parsed
         .values("match")
@@ -262,13 +256,18 @@ pub fn describe(parsed: ParsedArgs) -> Result<()> {
         for (refname, ref_oid) in &refs {
             let is_tag = refname.starts_with("refs/tags/");
             let ref_object = repo.read_object(ref_oid)?;
-            if (!all && !is_tag) || (!tags && is_tag && ref_object.kind != ObjectKind::Tag) {
+            if (!all && !is_tag) || (!all && !tags && is_tag && ref_object.kind != ObjectKind::Tag)
+            {
                 continue;
             }
             if !is_tag && !all {
                 continue;
             }
-            let short = short_ref(refname, true, true);
+            let short = if all {
+                refname.strip_prefix("refs/").unwrap_or(refname).to_owned()
+            } else {
+                short_ref(refname, true, true)
+            };
             if !ref_matches(refname, &patterns, &exclusions)
                 || !ref_matches(&short, &patterns, &exclusions)
             {
@@ -280,13 +279,34 @@ pub fn describe(parsed: ParsedArgs) -> Result<()> {
                 candidates.push((*distance, describe_date(&repo, *ref_oid)?, short, commit));
             }
         }
-        candidates.sort_by(|left, right| {
+        let exact_match = candidates
+            .iter()
+            .filter(|candidate| candidate.0 == 0)
+            .max_by(|left, right| left.1.cmp(&right.1).then_with(|| right.2.cmp(&left.2)))
+            .cloned();
+        if let Some((_, _, name, _)) = exact_match.filter(|_| !long) {
+            println!("{name}");
+            continue;
+        }
+        if exact && candidates.iter().all(|candidate| candidate.0 != 0) {
+            return Err(Error::fatal(format!("no tag exactly matches '{input}'")));
+        }
+        candidates.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.2.cmp(&right.2)));
+        candidates.truncate(candidate_limit.max(1));
+        let target_ancestors = revision::reachable_commit_ids(&repo, &[target], false)?;
+        let mut measured = Vec::with_capacity(candidates.len());
+        for (_, date, name, commit) in candidates {
+            let candidate_ancestors = revision::reachable_commit_ids(&repo, &[commit], false)?;
+            let distance = target_ancestors.difference(&candidate_ancestors).count();
+            measured.push((distance, date, name));
+        }
+        measured.sort_by(|left, right| {
             left.0
                 .cmp(&right.0)
                 .then_with(|| right.1.cmp(&left.1))
                 .then_with(|| left.2.cmp(&right.2))
         });
-        if let Some((distance, _, name, _)) = candidates.into_iter().next() {
+        if let Some((distance, _, name)) = measured.into_iter().next() {
             if distance == 0 && !long {
                 println!("{name}");
             } else {
@@ -331,7 +351,7 @@ pub fn name_rev(parsed: ParsedArgs) -> Result<()> {
         .collect::<Vec<_>>();
     let repo = Repository::discover()?;
     let refs = repo.enumerate_refs()?;
-    let mut names = Vec::new();
+    let mut named_tips = Vec::new();
     for (refname, oid) in refs {
         if tags_only && !refname.starts_with("refs/tags/") {
             continue;
@@ -340,13 +360,14 @@ pub fn name_rev(parsed: ParsedArgs) -> Result<()> {
             continue;
         }
         if let Some(commit) = peel_commit(&repo, oid)? {
-            names.push((refname, commit, ancestry_distances(&repo, commit)?));
+            named_tips.push((short_ref(&refname, tags_only, name_only), commit));
         }
     }
+    let names = shared_name_walk(&repo, &named_tips)?;
     if all {
-        let tips = names.iter().map(|(_, oid, _)| *oid).collect::<Vec<_>>();
+        let tips = named_tips.iter().map(|(_, oid)| *oid).collect::<Vec<_>>();
         for (oid, _) in revision::reachable_commits(&repo, &tips, false)? {
-            if let Some(name) = best_name(oid, &names, tags_only, name_only) {
+            if let Some((_, _, name)) = names.get(&oid) {
                 println!("{} {}", oid, name);
             }
         }
@@ -355,7 +376,7 @@ pub fn name_rev(parsed: ParsedArgs) -> Result<()> {
     if annotate_stdin {
         let mut input = String::new();
         io::stdin().read_to_string(&mut input)?;
-        print!("{}", annotate(&repo, &input, &names, tags_only, name_only)?);
+        print!("{}", annotate(&repo, &input, &names, name_only)?);
         return Ok(());
     }
     if revisions.is_empty() {
@@ -368,7 +389,7 @@ pub fn name_rev(parsed: ParsedArgs) -> Result<()> {
         });
         match resolved {
             Ok(oid) => {
-                if let Some(name) = best_name(oid, &names, tags_only, name_only) {
+                if let Some((_, _, name)) = names.get(&oid) {
                     if name_only {
                         println!("{name}");
                     } else {
@@ -398,35 +419,58 @@ pub fn name_rev(parsed: ParsedArgs) -> Result<()> {
     Ok(())
 }
 
-fn best_name(
-    target: ObjectId,
-    names: &[NamedRef],
-    tags_only: bool,
-    name_only: bool,
-) -> Option<String> {
-    names
-        .iter()
-        .filter_map(|(refname, _, distances)| {
-            distances.get(&target).map(|(distance, path)| {
-                let base = short_ref(refname, tags_only, name_only);
-                let suffix = suffix(path);
-                let name = if suffix.is_empty() {
-                    base
-                } else {
-                    format!("{base}{suffix}")
-                };
-                (*distance, name)
-            })
-        })
-        .min_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)))
-        .map(|(_, name)| name)
+fn shared_name_walk(
+    repo: &Repository,
+    named_tips: &[(String, ObjectId)],
+) -> Result<BTreeMap<ObjectId, (usize, usize, String)>> {
+    let mut pending = BinaryHeap::new();
+    for (base, oid) in named_tips {
+        pending.push(Reverse((
+            0_usize,
+            0_usize,
+            base.clone(),
+            *oid,
+            Vec::<usize>::new(),
+            base.clone(),
+        )));
+    }
+    let mut names = BTreeMap::<ObjectId, (usize, usize, String)>::new();
+    while let Some(Reverse((secondary_parents, distance, name, oid, path, base))) = pending.pop() {
+        let candidate = (secondary_parents, distance, name.clone());
+        if names.get(&oid).is_some_and(|current| current < &candidate) {
+            continue;
+        }
+        let improved = names.get(&oid) != Some(&candidate);
+        if !improved {
+            continue;
+        }
+        names.insert(oid, candidate);
+        for (index, parent) in revision::commit_parents(repo, oid)?.into_iter().enumerate() {
+            let mut parent_path = path.clone();
+            parent_path.push(index + 1);
+            let suffix = suffix(&parent_path);
+            let parent_name = if suffix.is_empty() {
+                base.clone()
+            } else {
+                format!("{base}{suffix}")
+            };
+            pending.push(Reverse((
+                secondary_parents + usize::from(index > 0),
+                distance + 1,
+                parent_name,
+                parent,
+                parent_path,
+                base.clone(),
+            )));
+        }
+    }
+    Ok(names)
 }
 
 fn annotate(
     repo: &Repository,
     input: &str,
-    names: &[NamedRef],
-    tags_only: bool,
+    names: &BTreeMap<ObjectId, (usize, usize, String)>,
     name_only: bool,
 ) -> Result<String> {
     let bytes = input.as_bytes();
@@ -449,7 +493,7 @@ fn annotate(
         let replacement = ObjectId::from_hex(repo.hash, hex)
             .ok()
             .and_then(|oid| peel_commit(repo, oid).ok().flatten())
-            .and_then(|oid| best_name(oid, names, tags_only, name_only));
+            .and_then(|oid| names.get(&oid).map(|(_, _, name)| name.clone()));
         if let Some(name) = replacement {
             if name_only {
                 out.extend_from_slice(name.as_bytes());
