@@ -3751,33 +3751,24 @@ fn render_commit(
     )
     .into_owned();
     let body = String::from_utf8_lossy(&commit.message).into_owned();
-    let author_name = String::from_utf8_lossy(&commit.author.name).into_owned();
-    let author_email = String::from_utf8_lossy(&commit.author.email).into_owned();
-    let committer_name = String::from_utf8_lossy(&commit.committer.name).into_owned();
-    let committer_email = String::from_utf8_lossy(&commit.committer.email).into_owned();
+    let raw_author_name = String::from_utf8_lossy(&commit.author.name).into_owned();
+    let raw_author_email = String::from_utf8_lossy(&commit.author.email).into_owned();
+    let raw_committer_name = String::from_utf8_lossy(&commit.committer.name).into_owned();
+    let raw_committer_email = String::from_utf8_lossy(&commit.committer.email).into_owned();
     let (mapped_author_name, mapped_author_email) =
-        map_mailmap(mailmap, &author_name, &author_email);
+        map_mailmap(mailmap, &raw_author_name, &raw_author_email);
     let (mapped_committer_name, mapped_committer_email) =
-        map_mailmap(mailmap, &committer_name, &committer_email);
-    let author_name = if options.use_mailmap == Some(true) {
+        map_mailmap(mailmap, &raw_committer_name, &raw_committer_email);
+    let use_mailmap = options.use_mailmap == Some(true);
+    let author_name = if use_mailmap {
         &mapped_author_name
     } else {
-        &author_name
+        &raw_author_name
     };
-    let author_email = if options.use_mailmap == Some(true) {
+    let author_email = if use_mailmap {
         &mapped_author_email
     } else {
-        &author_email
-    };
-    let committer_name = if options.use_mailmap == Some(true) {
-        &mapped_committer_name
-    } else {
-        &committer_name
-    };
-    let committer_email = if options.use_mailmap == Some(true) {
-        &mapped_committer_email
-    } else {
-        &committer_email
+        &raw_author_email
     };
     let date = |date: Date, mode: &str| {
         let mode = if mode == "default" {
@@ -3806,10 +3797,10 @@ fn render_commit(
                 commit,
                 &subject,
                 &body,
-                author_name,
-                author_email,
-                committer_name,
-                committer_email,
+                &raw_author_name,
+                &raw_author_email,
+                &raw_committer_name,
+                &raw_committer_email,
                 &mapped_author_name,
                 &mapped_author_email,
                 &mapped_committer_name,

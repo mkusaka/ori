@@ -281,6 +281,11 @@ fn log_mailmap_defaults_on_and_matches_email_case_insensitively() {
         );
 
     t.both("repo", &["log", "-1", "-p"]);
+    t.both("repo", &["log", "--format=%an <%ae>|%aN <%aE>"]);
+    t.both(
+        "repo",
+        &["log", "--use-mailmap", "--format=%an <%ae>|%aN <%aE>"],
+    );
     t.both("repo", &["show", "-1"]);
     t.both("repo", &["whatchanged", "-1", "-p"]);
     t.both("repo", &["log", "--no-use-mailmap", "-1", "-p"]);
