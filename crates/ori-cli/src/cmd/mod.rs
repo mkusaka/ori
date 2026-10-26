@@ -24,6 +24,7 @@ pub mod gc;
 pub mod grep;
 pub mod history_commands;
 pub mod index_pack;
+pub mod interpret_trailers;
 pub mod ls_files;
 pub mod mailinfo;
 pub mod mailsplit;
@@ -66,6 +67,7 @@ pub mod tree_commands;
 pub mod unpack_objects;
 pub mod update_index;
 pub mod update_ref;
+pub mod var;
 pub mod verify_pack;
 pub mod worktree;
 pub mod worktree_builtin;
@@ -474,6 +476,18 @@ const COMMANDS: &[CommandEntry] = &[
             usage: plumbing::INIT_USAGE,
             flags: ParseFlags::empty(),
             run: plumbing::init,
+        },
+    },
+    CommandEntry {
+        name: "interpret-trailers",
+        handler: Handler::Parsed {
+            options: interpret_trailers::OPTIONS,
+            usage: interpret_trailers::USAGE,
+            flags: ParseFlags {
+                keep_dashdash: true,
+                ..ParseFlags::empty()
+            },
+            run: interpret_trailers::run,
         },
     },
     CommandEntry {
@@ -1004,6 +1018,15 @@ const COMMANDS: &[CommandEntry] = &[
         },
     },
     CommandEntry {
+        name: "var",
+        handler: Handler::Parsed {
+            options: var::OPTIONS,
+            usage: var::USAGE,
+            flags: ParseFlags::empty(),
+            run: var::run,
+        },
+    },
+    CommandEntry {
         name: "verify-pack",
         handler: Handler::Parsed {
             options: verify_pack::OPTIONS,
@@ -1129,6 +1152,7 @@ mod tests {
             "grep",
             "hash-object",
             "init",
+            "interpret-trailers",
             "ls-files",
             "ls-tree",
             "merge-base",
