@@ -4101,7 +4101,7 @@ pub fn log_render_options(parsed: &ParsedArgs, show: bool) -> Result<Option<Rend
             .options
             .iter()
             .all(|option| matches!(option.name.as_str(), "color" | "no-color")))
-        && !show
+        && (!show || parsed.is_set("quiet"))
     {
         return Ok(None);
     }

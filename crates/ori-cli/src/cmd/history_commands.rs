@@ -390,7 +390,7 @@ const WALK_OPTIONS: &[Opt] = &[
         None,
         "diff-merges",
         "format",
-        false,
+        true,
         "choose merge diff format",
     ),
     Opt::boolean(
@@ -506,7 +506,16 @@ fn number_option(_: &mut ParsedArgs, _: &super::options::ParsedOption) -> Result
 }
 
 pub(super) const REV_LIST_OPTIONS: &[Opt] = WALK_OPTIONS;
-pub(super) const LOG_OPTIONS: &[Opt] = WALK_OPTIONS;
+pub(super) const LOG_OPTIONS: &[Opt] = &{
+    let mut options = [WALK_OPTIONS[0]; WALK_OPTIONS.len() + 1];
+    let mut index = 0;
+    while index < WALK_OPTIONS.len() {
+        options[index] = WALK_OPTIONS[index];
+        index += 1;
+    }
+    options[index] = Opt::boolean(Some('q'), "quiet", true, "suppress the default diff output");
+    options
+};
 
 pub(super) const MERGE_BASE_USAGE: &str =
     "usage: git merge-base [-a | --octopus] [-q | --quiet] <commit>...";
@@ -3045,7 +3054,12 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
                 output.extend_from_slice(&diff);
             }
         }
-        if show && commit.parents.len() > 1 && merge_mode == MergeDiffMode::Off {
+        if show
+            && commit.parents.len() > 1
+            && merge_mode == MergeDiffMode::Off
+            && options.diff_merges.is_none()
+            && diff_options.is_some()
+        {
             while output.ends_with(b"\n\n\n") {
                 output.pop();
             }

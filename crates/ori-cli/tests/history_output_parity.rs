@@ -304,3 +304,23 @@ fn configured_abbreviation_is_shared_by_history_diff_and_describe() {
     t.both("repo", &["-c", "core.abbrev=no", "branch", "-v"]);
     t.both("repo", &["-c", "core.abbrev=no", "blame", "base"]);
 }
+
+#[test]
+fn log_quiet_suppresses_only_the_default_diff() {
+    let t = repository_with_merge();
+    t.both("repo", &["show", "--quiet", "--format=%s", "HEAD"]);
+    t.both("repo", &["show", "--quiet", "--format=%s", "HEAD^"]);
+    t.both(
+        "repo",
+        &["show", "--quiet", "--stat", "--format=%s", "HEAD^"],
+    );
+    t.both("repo", &["log", "-q", "-1", "--format=%s"]);
+}
+
+#[test]
+fn show_no_diff_merges_prints_merges_without_their_diff() {
+    let t = repository_with_merge();
+    t.both("repo", &["show", "--no-diff-merges", "HEAD", "HEAD^"]);
+    t.both("repo", &["show", "--no-diff-merges"]);
+    t.both("repo", &["show", "--diff-merges=off", "--format=%s"]);
+}
