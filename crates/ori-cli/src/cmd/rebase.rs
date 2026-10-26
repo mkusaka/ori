@@ -1138,6 +1138,7 @@ fn abort_rebase(repo: &Repository) -> Result<()> {
     {
         repo.set_symbolic_head(&format!("refs/heads/{name}"))?;
     }
+    fs::remove_file(repo.git_dir.join("AUTO_MERGE")).ok();
     remove_rebase_state(repo)
 }
 fn quit_rebase(repo: &Repository) -> Result<()> {
