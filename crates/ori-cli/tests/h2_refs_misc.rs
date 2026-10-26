@@ -88,6 +88,25 @@ fn rev_parse_emits_each_argument_with_the_mode_active_at_that_position() {
 }
 
 #[test]
+fn rev_parse_short_keeps_mode_outputs_when_verifying_a_revision() {
+    let t = committed_repo();
+    t.both(
+        "repo",
+        &[
+            "rev-parse",
+            "--git-dir",
+            "--is-inside-git-dir",
+            "--is-bare-repository",
+            "--is-inside-work-tree",
+            "--show-ref-format",
+            "--short",
+            "--verify",
+            "HEAD",
+        ],
+    );
+}
+
+#[test]
 fn count_objects_reports_repacked_pack_disk_usage() {
     let t = committed_repo();
     t.fixture("repo", &["repack", "-a", "-d", "-q"]);
@@ -103,6 +122,44 @@ fn fsck_connectivity_handles_unreferenced_commit_objects() {
         &["commit-tree", tree.stdout.trim(), "-m", "unreferenced"],
     );
     t.both("repo", &["fsck", "--connectivity-only"]);
+}
+
+#[test]
+fn fsck_rejects_shell_commands_in_committed_gitmodules() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write(
+            "repo/.gitmodules",
+            b"[submodule \"submodule\"]\n\tpath = submodule\n\turl = ../child\n\tupdate = !false\n",
+        )
+        .fixture("repo", &["add", ".gitmodules"])
+        .fixture(
+            "repo",
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000,1111111111111111111111111111111111111111,submodule",
+            ],
+        )
+        .fixture("repo", &["commit", "-q", "-m", "unsafe update command"]);
+
+    t.both("repo", &["fsck"]);
+}
+
+#[test]
+fn fsck_rejects_shell_commands_in_nested_gitmodules_files() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write(
+            "repo/nested/.gitmodules",
+            b"[submodule \"nested\"]\n\tpath = nested\n\turl = ../child\n\tupdate = !false\n",
+        )
+        .fixture("repo", &["add", "."])
+        .fixture("repo", &["commit", "-q", "-m", "nested config"]);
+
+    let fsck = t.both("repo", &["fsck"]);
+    assert_eq!(fsck.code, Some(1));
 }
 
 #[test]

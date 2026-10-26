@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
+use ori_core::config::Config;
 use ori_core::index::Index;
 use ori_core::object::{GitObject, ObjectKind};
 use ori_core::packfile::PackIndex;
@@ -75,6 +76,7 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     let mut used = BTreeSet::new();
     let mut pending = roots;
     let mut problems = Vec::new();
+    let mut gitmodules_update_problems = Vec::new();
     while let Some(oid) = pending.pop() {
         if !reachable.insert(oid) {
             continue;
@@ -98,6 +100,9 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         };
         for warning in tree_warnings(&object, oid, repo.hash) {
             eprintln!("warning: {warning}");
+        }
+        if let Some(error) = gitmodules_update_problem(&repo, &object) {
+            gitmodules_update_problems.push(error);
         }
         let references = match object_references(&object, repo.hash) {
             Ok(references) => references,
@@ -170,13 +175,63 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
             }
         }
     }
-    if !problems.is_empty() {
+    if !problems.is_empty() || !gitmodules_update_problems.is_empty() {
         for problem in problems {
             eprintln!("error: {problem}");
         }
-        return Err(Error::Exit(2, String::new()));
+        for problem in &gitmodules_update_problems {
+            eprintln!("{problem}");
+        }
+        return Err(Error::Exit(
+            if gitmodules_update_problems.is_empty() {
+                2
+            } else {
+                1
+            },
+            String::new(),
+        ));
     }
     Ok(())
+}
+
+fn gitmodules_update_problem(repo: &Repository, tree: &GitObject) -> Option<String> {
+    if tree.kind != ObjectKind::Tree {
+        return None;
+    }
+    let mut position = 0;
+    while position < tree.data.len() {
+        let space = tree.data[position..]
+            .iter()
+            .position(|byte| *byte == b' ')?
+            + position;
+        let nul = tree.data[space + 1..].iter().position(|byte| *byte == 0)? + space + 1;
+        let name = &tree.data[space + 1..nul];
+        let start = nul + 1;
+        let end = start.checked_add(repo.hash.size())?;
+        let oid = ObjectId::from_bytes(repo.hash, tree.data.get(start..end)?).ok()?;
+        let mode = &tree.data[position..space];
+        if name == b".gitmodules" && matches!(mode, b"100644" | b"100755") {
+            let object = repo.read_object(&oid).ok()?;
+            if object.kind != ObjectKind::Blob {
+                return None;
+            }
+            let contents = std::str::from_utf8(&object.data).ok()?;
+            let config = Config::parse(contents, "object", "local").ok()?;
+            for entry in config.entries {
+                if entry.section.eq_ignore_ascii_case("submodule")
+                    && entry.key.eq_ignore_ascii_case("update")
+                    && let Some(value) = entry.value.filter(|value| value.starts_with('!'))
+                {
+                    return Some(format!(
+                        "error in blob {oid}: gitmodulesUpdate: disallowed submodule update setting: {value}"
+                    ));
+                }
+            }
+            return None;
+        }
+        position = end;
+    }
+    None
 }
 
 fn object_references(object: &GitObject, hash: ori_core::hash::HashKind) -> Result<Vec<ObjectId>> {

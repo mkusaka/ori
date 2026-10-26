@@ -936,6 +936,8 @@ fn restore_impl(parsed: ParsedArgs) -> Result<()> {
                         .entries
                         .iter_mut()
                         .find(|candidate| candidate.path == path && candidate.stage() == 0)
+                    && index_entry.oid == e.oid
+                    && index_entry.mode == e.mode
                 {
                     apply_stat(index_entry, &metadata);
                     write_index = true;
