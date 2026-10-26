@@ -44,6 +44,23 @@ impl TodoAction {
         }
     }
 
+    fn abbreviated_spelling(self) -> &'static [u8] {
+        match self {
+            Self::Pick => b"p",
+            Self::Reword => b"r",
+            Self::Edit => b"e",
+            Self::Squash => b"s",
+            Self::Fixup => b"f",
+            Self::Drop => b"d",
+            Self::Exec => b"x",
+            Self::Break => b"b",
+            Self::Label => b"l",
+            Self::Reset => b"t",
+            Self::Merge => b"m",
+            Self::UpdateRef => b"update-ref",
+        }
+    }
+
     fn parse(action: &[u8]) -> Option<Self> {
         Some(match action {
             b"p" | b"pick" => Self::Pick,
@@ -78,7 +95,15 @@ pub struct TodoItem {
 
 impl TodoItem {
     pub fn render(&self) -> Vec<u8> {
-        let mut line = self.action.spelling().to_vec();
+        self.render_with_abbreviation(false)
+    }
+
+    fn render_with_abbreviation(&self, abbreviated: bool) -> Vec<u8> {
+        let mut line = if abbreviated {
+            self.action.abbreviated_spelling().to_vec()
+        } else {
+            self.action.spelling().to_vec()
+        };
         let commit_is_in_arguments = self.action == TodoAction::Merge
             || (self.action == TodoAction::Fixup
                 && (self.arguments.starts_with(b"-C ") || self.arguments.starts_with(b"-c ")));
@@ -184,17 +209,31 @@ impl TodoList {
     }
 
     pub fn render(&self) -> Vec<u8> {
-        self.items.iter().flat_map(TodoItem::render).collect()
+        self.render_with_abbreviation(false)
     }
 
-    /// Resolve abbreviated commit names against a repository before executing
-    /// todo commands. Git's own todo files normally contain seven-character IDs.
+    pub fn render_with_abbreviation(&self, abbreviated: bool) -> Vec<u8> {
+        self.items
+            .iter()
+            .flat_map(|item| item.render_with_abbreviation(abbreviated))
+            .collect()
+    }
+
+    /// Resolve commit names against a repository before executing todo commands.
+    /// Git's own todo files normally contain abbreviated object IDs, but users
+    /// may also put revision expressions in an edited interactive todo list.
     pub fn resolve_commits(&mut self, repo: &Repository) -> Result<()> {
         for item in &mut self.items {
-            if let Some(prefix) = item.commit_text.take() {
-                let prefix = std::str::from_utf8(&prefix)
-                    .map_err(|_| Error::fatal("invalid abbreviated commit in rebase todo"))?;
-                item.commit = Some(repo.resolve_object_prefix(prefix)?);
+            if let Some(name) = item.commit_text.take() {
+                let name = std::str::from_utf8(&name)
+                    .map_err(|_| Error::fatal("invalid commit in rebase todo"))?;
+                let is_abbreviation = (4..repo.hash.size() * 2).contains(&name.len())
+                    && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+                item.commit = Some(if is_abbreviation {
+                    repo.resolve_object_prefix(name)?
+                } else {
+                    crate::revision::resolve(repo, &format!("{name}^{{commit}}"))?
+                });
             }
         }
         self.source = None;
@@ -282,6 +321,9 @@ fn parse_todo_oid(
     {
         return Ok((None, Some(token.to_vec())));
     }
+    if !name.is_empty() {
+        return Ok((None, Some(token.to_vec())));
+    }
     Err(Error::fatal(message))
 }
 
@@ -331,6 +373,18 @@ pub struct SequencerState {
     pub current: Option<ObjectId>,
     pub message: Option<Vec<u8>>,
     pub interactive: bool,
+    pub quiet: bool,
+    pub committer_date_is_author_date: bool,
+    pub ignore_date: bool,
+    pub signoff: bool,
+    pub trailers: Vec<Vec<u8>>,
+    pub empty_mode: Option<String>,
+    pub keep_empty: bool,
+    pub reschedule_failed_exec: bool,
+    pub reapply_cherry_picks: bool,
+    pub force_rebase: bool,
+    pub force_rewrite: bool,
+    pub abbreviate_commands: bool,
     pub msgnum: usize,
     pub end: usize,
     pub strategy: Option<String>,
@@ -378,9 +432,21 @@ impl SequencerState {
 
     fn write_rebase_merge(&self, repo: &Repository, directory: &Path) -> Result<()> {
         write_state(directory, "head", &line_oid(self.head))?;
-        write_state(directory, "git-rebase-todo", &self.todo.render())?;
-        write_state(directory, "git-rebase-todo.backup", &self.todo.render())?;
-        write_state(directory, "done", &self.done.render())?;
+        write_state(
+            directory,
+            "git-rebase-todo",
+            &self.todo.render_with_abbreviation(self.abbreviate_commands),
+        )?;
+        write_state(
+            directory,
+            "git-rebase-todo.backup",
+            &self.todo.render_with_abbreviation(self.abbreviate_commands),
+        )?;
+        write_state(
+            directory,
+            "done",
+            &self.done.render_with_abbreviation(self.abbreviate_commands),
+        )?;
         write_state(
             directory,
             "head-name",
@@ -409,11 +475,65 @@ impl SequencerState {
         } else {
             remove_state(directory, "message")?;
         }
-        // The merge backend uses the interactive sequencer internally even
-        // for non-interactive rebases; Git recognizes these marker files.
-        write_state(directory, "interactive", b"")?;
-        write_state(directory, "no-reschedule-failed-exec", b"")?;
+        if self.interactive {
+            write_state(directory, "interactive", b"")?;
+        } else {
+            remove_state(directory, "interactive")?;
+        }
+        let editing = self.interactive
+            && self.current.is_none()
+            && self
+                .done
+                .items
+                .last()
+                .is_some_and(|item| item.action == TodoAction::Edit);
+        if editing {
+            write_state(directory, "amend", b"")?;
+        } else {
+            remove_state(directory, "amend")?;
+        }
+        if self.reschedule_failed_exec {
+            remove_state(directory, "no-reschedule-failed-exec")?;
+        } else {
+            write_state(directory, "no-reschedule-failed-exec", b"")?;
+        }
         write_state(directory, "drop_redundant_commits", b"")?;
+        for (name, enabled) in [
+            ("quiet", self.quiet),
+            (
+                "committer-date-is-author-date",
+                self.committer_date_is_author_date,
+            ),
+            ("ignore-date", self.ignore_date),
+            ("signoff", self.signoff),
+            ("keep-empty", self.keep_empty),
+            ("reschedule-failed-exec", self.reschedule_failed_exec),
+            ("reapply-cherry-picks", self.reapply_cherry_picks),
+            ("force-rebase", self.force_rebase),
+            ("force-rewrite", self.force_rewrite),
+            ("abbreviateCommands", self.abbreviate_commands),
+        ] {
+            if enabled {
+                write_state(directory, name, b"")?;
+            } else {
+                remove_state(directory, name)?;
+            }
+        }
+        if let Some(empty_mode) = &self.empty_mode {
+            write_state(directory, "empty", format!("{empty_mode}\n").as_bytes())?;
+        } else {
+            remove_state(directory, "empty")?;
+        }
+        if self.trailers.is_empty() {
+            remove_state(directory, "trailers")?;
+        } else {
+            let trailers = self
+                .trailers
+                .iter()
+                .flat_map(|trailer| trailer.iter().copied().chain(std::iter::once(b'\n')))
+                .collect::<Vec<_>>();
+            write_state(directory, "trailers", &trailers)?;
+        }
         if let Some(current) = self.current {
             write_state(directory, "author-script", &author_script(repo, current)?)?;
             write_state(directory, "patch", &commit_patch(repo, current)?)?;
@@ -474,6 +594,27 @@ impl SequencerState {
             current: oid_file("stopped-sha")?,
             message: read("message"),
             interactive: directory.join("interactive").exists(),
+            quiet: directory.join("quiet").exists(),
+            committer_date_is_author_date: directory.join("committer-date-is-author-date").exists(),
+            ignore_date: directory.join("ignore-date").exists(),
+            signoff: directory.join("signoff").exists(),
+            trailers: read("trailers")
+                .map(|bytes| {
+                    bytes
+                        .split(|byte| *byte == b'\n')
+                        .filter(|line| !line.is_empty())
+                        .map(<[u8]>::to_vec)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            empty_mode: read("empty")
+                .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned()),
+            keep_empty: directory.join("keep-empty").exists(),
+            reschedule_failed_exec: directory.join("reschedule-failed-exec").exists(),
+            reapply_cherry_picks: directory.join("reapply-cherry-picks").exists(),
+            force_rebase: directory.join("force-rebase").exists(),
+            force_rewrite: directory.join("force-rewrite").exists(),
+            abbreviate_commands: directory.join("abbreviateCommands").exists(),
             msgnum: read("msgnum")
                 .and_then(|b| String::from_utf8_lossy(&b).trim().parse().ok())
                 .unwrap_or(0),

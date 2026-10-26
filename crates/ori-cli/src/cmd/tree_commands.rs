@@ -317,6 +317,11 @@ pub fn ls_tree(parsed: ParsedArgs) -> Result<()> {
     let repo = Repository::discover()?;
     let tree_oid = ori_core::revision::resolve(&repo, &format!("{treeish}^{{tree}}"))?;
     let tree = repo.read_object(&tree_oid)?;
+    let patterns = positional
+        .iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
     let mut collected = Vec::new();
     collect_entries(
         &repo,
@@ -327,11 +332,28 @@ pub fn ls_tree(parsed: ParsedArgs) -> Result<()> {
         dirs_only,
         &mut collected,
     )?;
-    let patterns = positional
-        .iter()
-        .skip(1)
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
+    for pattern in patterns.iter().filter(|pattern| pattern.ends_with('/')) {
+        let path = pattern.trim_end_matches('/');
+        if path.is_empty() {
+            continue;
+        }
+        if let Some(directory) = find_tree_path(&repo, tree_oid, path)? {
+            collected.retain(|(_, _, entry_path)| {
+                entry_path != path.as_bytes()
+                    && !entry_path.starts_with(&[path.as_bytes(), b"/"].concat())
+            });
+            let object = repo.read_object(&directory)?;
+            collect_entries(
+                &repo,
+                &object,
+                path.as_bytes(),
+                recursive,
+                trees,
+                dirs_only,
+                &mut collected,
+            )?;
+        }
+    }
     let mut output = Vec::new();
     for (mode, oid, path) in collected {
         if !patterns.is_empty()
@@ -370,6 +392,26 @@ pub fn ls_tree(parsed: ParsedArgs) -> Result<()> {
     let _ = (full_name, full_tree);
     io::stdout().write_all(&output)?;
     Ok(())
+}
+
+fn find_tree_path(repo: &Repository, root: ObjectId, path: &str) -> Result<Option<ObjectId>> {
+    let mut tree_oid = root;
+    for component in path.split('/').filter(|component| !component.is_empty()) {
+        let object = repo.read_object(&tree_oid)?;
+        let tree = Tree::parse(&object.data, repo.hash)?;
+        let Some(entry) = tree
+            .entries
+            .into_iter()
+            .find(|entry| entry.name == component.as_bytes())
+        else {
+            return Ok(None);
+        };
+        if entry.mode & 0o170000 != 0o040000 {
+            return Ok(None);
+        }
+        tree_oid = entry.oid;
+    }
+    Ok(Some(tree_oid))
 }
 
 fn collect_entries(

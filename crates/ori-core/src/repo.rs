@@ -15,6 +15,24 @@ use crate::pack;
 
 type CachedPackLookup = std::result::Result<pack::PackIndexLookup, String>;
 
+fn unique_abbreviation_length(ids: &BTreeSet<ObjectId>, minimum: usize) -> usize {
+    let mut length = minimum;
+    let mut previous: Option<String> = None;
+    for oid in ids {
+        let current = oid.to_hex();
+        if let Some(previous) = previous.as_deref() {
+            let common = previous
+                .bytes()
+                .zip(current.bytes())
+                .take_while(|(left, right)| left == right)
+                .count();
+            length = length.max(common + 1);
+        }
+        previous = Some(current);
+    }
+    length
+}
+
 pub struct Repository {
     pub git_dir: PathBuf,
     pub common_dir: PathBuf,
@@ -540,6 +558,26 @@ impl Repository {
             return Err(format!("short object ID {prefix} is ambiguous").into());
         }
         Ok(found)
+    }
+
+    /// Return the default object-name abbreviation length, honoring
+    /// `core.abbrev` and deriving `auto` from the repository's object IDs.
+    pub fn abbreviation_length(&self) -> Result<usize> {
+        let full_length = self.hash.size() * 2;
+        match Config::read_all(Some(self))?.value("core.abbrev") {
+            Some("no") => Ok(full_length),
+            Some("auto") | None => self.default_abbreviation_length(),
+            Some(value) => value
+                .parse::<usize>()
+                .map(|length| length.clamp(4, full_length))
+                .map_err(|_| Error::fatal(format!("bad config value for 'core.abbrev': {value}"))),
+        }
+    }
+
+    /// Compute the shortest prefix length that uniquely names every object,
+    /// with Git's seven-hex-digit default minimum.
+    pub fn default_abbreviation_length(&self) -> Result<usize> {
+        Ok(unique_abbreviation_length(&self.all_object_ids()?, 7))
     }
 
     /// Enumerate object IDs from loose objects and pack indexes in this object
@@ -1111,4 +1149,21 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod abbreviation_tests {
+    use super::*;
+
+    #[test]
+    fn auto_abbreviation_is_long_enough_to_make_all_ids_unique() {
+        let ids = [
+            ObjectId::from_hex(HashKind::Sha1, "1234567890000000000000000000000000000000").unwrap(),
+            ObjectId::from_hex(HashKind::Sha1, "12345678a0000000000000000000000000000000").unwrap(),
+            ObjectId::from_hex(HashKind::Sha1, "abcdef0000000000000000000000000000000000").unwrap(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(unique_abbreviation_length(&ids, 7), 9);
+    }
 }

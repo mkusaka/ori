@@ -2,6 +2,7 @@
 //! Unsupported operations are errors, never delegated to another Git binary.
 
 pub mod attributes;
+pub mod blame;
 pub mod commit;
 mod commit_graph;
 pub mod config;

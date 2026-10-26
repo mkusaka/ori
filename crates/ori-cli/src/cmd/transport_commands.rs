@@ -18,7 +18,7 @@ use ori_core::transport::{
     matches_refspecs, send_pack_to_child, serve_receive_pack, serve_upload_pack,
     serve_upload_pack_v2, spawn_remote_service,
 };
-use ori_core::worktree::{apply_stat, checkout_blob, worktree_path};
+use ori_core::worktree::{WorktreeConversion, apply_stat, checkout_blob, worktree_path};
 use ori_core::{Error, Result};
 
 use super::options::{
@@ -4774,7 +4774,9 @@ fn checkout_commit(repo: &Repository, oid: ori_core::ObjectId) -> Result<()> {
     for entry in &mut entries {
         let path = worktree_path(root, &entry.path);
         let object = repo.read_object(&entry.oid)?;
-        checkout_blob(&path, entry, &object.data, symlinks, false)?;
+        let content =
+            repo.convert_worktree_content(&entry.path, &object.data, WorktreeConversion::Smudge)?;
+        checkout_blob(&path, entry, &content, symlinks, false)?;
         apply_stat(entry, &fs::symlink_metadata(path)?);
     }
     let mut index = repo.read_index()?;
