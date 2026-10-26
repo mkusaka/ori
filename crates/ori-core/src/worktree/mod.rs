@@ -327,6 +327,27 @@ impl Repository {
         content: &[u8],
         direction: WorktreeConversion,
     ) -> Result<Vec<u8>> {
+        self.convert_worktree_content_with_warning(path, content, direction, false)
+            .map(|(content, _)| content)
+    }
+
+    /// Convert content for a diff and return any safecrlf warning instead of
+    /// rejecting the comparison. Git treats safecrlf=true as warn during diff.
+    pub fn convert_worktree_content_for_diff(
+        &self,
+        path: &[u8],
+        content: &[u8],
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        self.convert_worktree_content_with_warning(path, content, WorktreeConversion::Clean, true)
+    }
+
+    fn convert_worktree_content_with_warning(
+        &self,
+        path: &[u8],
+        content: &[u8],
+        direction: WorktreeConversion,
+        safecrlf_warn_only: bool,
+    ) -> Result<(Vec<u8>, Option<String>)> {
         let root = self
             .worktree
             .clone()
@@ -391,6 +412,7 @@ impl Repository {
             &config,
             attributes.get(b"text".as_slice()),
             attributes.get(b"eol".as_slice()),
+            safecrlf_warn_only,
         )
     }
 }
@@ -402,7 +424,8 @@ fn convert_autocrlf(
     config: &Config,
     text: Option<&AttributeValue>,
     eol: Option<&AttributeValue>,
-) -> Result<Vec<u8>> {
+    safecrlf_warn_only: bool,
+) -> Result<(Vec<u8>, Option<String>)> {
     let autocrlf = config.value("core.autocrlf").unwrap_or("false");
     let input = autocrlf.eq_ignore_ascii_case("input");
     let autocrlf_enabled = input || is_true(autocrlf);
@@ -416,7 +439,7 @@ fn convert_autocrlf(
     let enabled =
         !text_disabled && (text_forced || (!is_binary && (text_auto || autocrlf_enabled)));
     if !enabled {
-        return Ok(content.to_vec());
+        return Ok((content.to_vec(), None));
     }
     let eol_crlf =
         eol.is_some_and(|value| matches!(value, AttributeValue::Value(value) if value == b"crlf"));
@@ -429,18 +452,26 @@ fn convert_autocrlf(
         .any(|(i, byte)| *byte == b'\n' && (i == 0 || content[i - 1] != b'\r'));
     let safe = config.value("core.safecrlf").is_some_and(is_true);
     let name = String::from_utf8_lossy(path);
+    let mut warning = None;
     match direction {
         WorktreeConversion::Clean => {
             if safe {
-                if input && has_crlf {
-                    return Err(Error::fatal(format!(
-                        "CRLF would be replaced by LF in {name}"
-                    )));
-                }
-                if !input && has_lf {
-                    return Err(Error::fatal(format!(
-                        "LF would be replaced by CRLF in {name}"
-                    )));
+                let conversion = if input && has_crlf {
+                    Some(("CRLF", "LF"))
+                } else if !input && has_lf {
+                    Some(("LF", "CRLF"))
+                } else {
+                    None
+                };
+                if let Some((from, to)) = conversion {
+                    if !safecrlf_warn_only {
+                        return Err(Error::fatal(format!(
+                            "{from} would be replaced by {to} in {name}"
+                        )));
+                    }
+                    warning = Some(format!(
+                        "warning: in the working copy of '{name}', {from} will be replaced by {to} the next time Git touches it\n"
+                    ));
                 }
             }
             if has_crlf {
@@ -453,9 +484,9 @@ fn convert_autocrlf(
                     cleaned.push(content[i]);
                     i += 1;
                 }
-                Ok(cleaned)
+                Ok((cleaned, warning))
             } else {
-                Ok(content.to_vec())
+                Ok((content.to_vec(), warning))
             }
         }
         WorktreeConversion::Smudge if smudge_crlf => {
@@ -466,9 +497,9 @@ fn convert_autocrlf(
                 }
                 smudged.push(byte);
             }
-            Ok(smudged)
+            Ok((smudged, None))
         }
-        WorktreeConversion::Smudge => Ok(content.to_vec()),
+        WorktreeConversion::Smudge => Ok((content.to_vec(), None)),
     }
 }
 

@@ -17,6 +17,11 @@ pub struct DiffEntry {
     pub oid: ObjectId,
     pub data: Vec<u8>,
 }
+
+pub struct WorktreeSnapshot {
+    pub entries: BTreeMap<Vec<u8>, DiffEntry>,
+    pub warnings: Vec<String>,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeKind {
     Added,
@@ -142,6 +147,21 @@ pub fn worktree_snapshot(
     repo: &Repository,
     paths: impl IntoIterator<Item = Vec<u8>>,
 ) -> Result<BTreeMap<Vec<u8>, DiffEntry>> {
+    Ok(worktree_snapshot_inner(repo, paths, false)?.entries)
+}
+
+pub fn worktree_snapshot_for_diff(
+    repo: &Repository,
+    paths: impl IntoIterator<Item = Vec<u8>>,
+) -> Result<WorktreeSnapshot> {
+    worktree_snapshot_inner(repo, paths, true)
+}
+
+fn worktree_snapshot_inner(
+    repo: &Repository,
+    paths: impl IntoIterator<Item = Vec<u8>>,
+    safecrlf_warn_only: bool,
+) -> Result<WorktreeSnapshot> {
     let root = repo
         .worktree
         .as_deref()
@@ -161,6 +181,8 @@ pub fn worktree_snapshot(
         .map(|entry| (entry.path, entry.mode))
         .collect::<BTreeMap<_, _>>();
     let mut out = BTreeMap::new();
+    let mut warnings = Vec::new();
+    let paths = paths.into_iter().collect::<std::collections::BTreeSet<_>>();
     for path in paths {
         let full = worktree_path(root, &path);
         if let Ok(submodule) = Repository::open_worktree(&full)
@@ -179,6 +201,11 @@ pub fn worktree_snapshot(
             continue;
         }
         if let (Some(mode), Some(oid)) = (gitlinks.get(&path), indexed.get(&path)) {
+            // An existing but uninitialized submodule still represents its
+            // indexed gitlink. A missing path, however, is a worktree deletion.
+            if fs::symlink_metadata(&full).is_err() {
+                continue;
+            }
             out.insert(
                 path.clone(),
                 DiffEntry {
@@ -199,11 +226,17 @@ pub fn worktree_snapshot(
         }
         .oid(repo.hash);
         if mode != 0o120000 && indexed.get(&path).is_some_and(|oid| *oid != raw_oid) {
-            data = repo.convert_worktree_content(
-                &path,
-                &data,
-                crate::worktree::WorktreeConversion::Clean,
-            )?;
+            if safecrlf_warn_only {
+                let (cleaned, warning) = repo.convert_worktree_content_for_diff(&path, &data)?;
+                data = cleaned;
+                warnings.extend(warning);
+            } else {
+                data = repo.convert_worktree_content(
+                    &path,
+                    &data,
+                    crate::worktree::WorktreeConversion::Clean,
+                )?;
+            }
         }
         let oid = GitObject {
             kind: ObjectKind::Blob,
@@ -220,7 +253,10 @@ pub fn worktree_snapshot(
             },
         );
     }
-    Ok(out)
+    Ok(WorktreeSnapshot {
+        entries: out,
+        warnings,
+    })
 }
 pub fn compare(
     old: &BTreeMap<Vec<u8>, DiffEntry>,

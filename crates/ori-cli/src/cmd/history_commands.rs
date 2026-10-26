@@ -1198,7 +1198,9 @@ fn topo_sort(
     children: &BTreeMap<ObjectId, Vec<ObjectId>>,
     prefer_ascending_ties: bool,
 ) {
-    // Stable Kahn order: commits with no selected children are emitted first.
+    // Kahn ordering emits no commit before its selected children. Continue
+    // down the previous commit's parent lane whenever that parent is ready;
+    // this keeps topo-order from interleaving independent histories.
     let mut remaining: BTreeMap<ObjectId, usize> = values
         .iter()
         .map(|(oid, _)| (*oid, children.get(oid).map_or(0, Vec::len)))
@@ -1209,26 +1211,40 @@ fn topo_sort(
         .filter_map(|(oid, count)| (*count == 0).then_some(*oid))
         .collect();
     let mut ordered = Vec::with_capacity(values.len());
+    let mut previous = None;
     while !ready.is_empty() {
-        let oid = *ready
-            .iter()
-            .max_by(|left, right| {
-                commit_date(by_id.get(left))
-                    .cmp(&commit_date(by_id.get(right)))
-                    .then_with(|| {
-                        if prefer_ascending_ties {
-                            right.cmp(left)
-                        } else {
-                            left.cmp(right)
-                        }
-                    })
+        let preferred_parent = previous.and_then(|child| {
+            by_id.get(&child).and_then(|commit| {
+                commit
+                    .parents
+                    .iter()
+                    .rev()
+                    .find(|parent| ready.contains(parent))
+                    .copied()
             })
-            .expect("ready set is not empty");
+        });
+        let oid = preferred_parent.unwrap_or_else(|| {
+            *ready
+                .iter()
+                .max_by(|left, right| {
+                    commit_date(by_id.get(left))
+                        .cmp(&commit_date(by_id.get(right)))
+                        .then_with(|| {
+                            if prefer_ascending_ties {
+                                right.cmp(left)
+                            } else {
+                                left.cmp(right)
+                            }
+                        })
+                })
+                .expect("ready set is not empty")
+        });
         ready.remove(&oid);
         if remaining.remove(&oid).is_none() {
             continue;
         }
         ordered.push(oid);
+        previous = Some(oid);
         if let Some(commit) = by_id.get(&oid) {
             for parent in &commit.parents {
                 if let Some(count) = remaining.get_mut(parent) {
