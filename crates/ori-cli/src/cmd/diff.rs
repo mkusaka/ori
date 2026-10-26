@@ -226,6 +226,21 @@ impl RenderOptions {
     pub fn set_context(&mut self, lines: usize) {
         self.context = lines;
     }
+
+    pub fn set_default_abbreviation(&mut self, length: usize) {
+        if !self.abbrev_explicit {
+            self.abbrev = length;
+        }
+    }
+
+    pub fn set_combined(&mut self, dense: bool) {
+        self.combined = true;
+        self.combined_dense = dense;
+    }
+
+    pub fn is_patch_format(&self) -> bool {
+        self.format == Format::Patch
+    }
 }
 
 impl Default for RenderOptions {
@@ -732,6 +747,9 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
     let repo = Repository::discover()?;
     classify_positionals(&mut parsed, command, &repo);
     apply_diff_config(&repo, &mut parsed.render)?;
+    if !parsed.render.abbrev_explicit {
+        parsed.render.abbrev = repo.abbreviation_length()?;
+    }
     if !parsed.render.no_external_diff
         && !parsed.render.external_diff
         && matches!(command, Command::Diff)
@@ -3504,7 +3522,7 @@ fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
         .unwrap_or(1)
         .max(1);
     let count_width = max_value.to_string().len();
-    let graph_width = 40usize.min(opt.stat_width.saturating_sub(name_width + count_width + 6));
+    let graph_width = opt.stat_width.saturating_sub(name_width + count_width + 6);
     for (emitted, ((name, (adds, dels)), change)) in
         names.iter().zip(&counts).zip(changes).enumerate()
     {
@@ -3542,15 +3560,17 @@ fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
             } else {
                 (n * graph_width / max_value).max(1).min(graph_width)
             };
-            let plus = if a == 0 {
-                0
-            } else {
-                (units * a).checked_div(n).unwrap_or(0).max(1)
-            };
             let minus = if d == 0 {
                 0
             } else {
                 (units * d).checked_div(n).unwrap_or(0).max(1)
+            };
+            let plus = if a == 0 {
+                0
+            } else if d == 0 {
+                units
+            } else {
+                units.saturating_sub(minus).max(1)
             };
             (format!("{}{}", "+".repeat(plus), "-".repeat(minus)), n)
         };
@@ -3892,9 +3912,23 @@ pub fn render_commit_diff(
     options: &RenderOptions,
     paths: &[Vec<u8>],
 ) -> Result<Vec<u8>> {
+    render_commit_diff_parent(repo, commit, options, paths, 0)
+}
+
+pub fn render_commit_diff_parent(
+    repo: &Repository,
+    commit: &Commit,
+    options: &RenderOptions,
+    paths: &[Vec<u8>],
+    parent_index: usize,
+) -> Result<Vec<u8>> {
     let mut options = options.clone();
     apply_diff_config(repo, &mut options)?;
-    if options.combined && commit.parents.len() > 1 {
+    if options.combined
+        && options.format == Format::Patch
+        && commit.parents.len() > 1
+        && parent_index == 0
+    {
         let mut output = render_combined_commit_diff(repo, commit, &options, paths)?;
         if let Some(prefix) = &options.line_prefix {
             output = prefix_lines(&output, prefix);
@@ -3902,7 +3936,7 @@ pub fn render_commit_diff(
         return Ok(output);
     }
     let after = tree_diff::tree_snapshot(repo, &commit.tree.to_hex())?;
-    let before = if let Some(parent) = commit.parents.first() {
+    let before = if let Some(parent) = commit.parents.get(parent_index) {
         tree_diff::tree_snapshot(repo, &parent.to_hex())?
     } else {
         BTreeMap::new()
