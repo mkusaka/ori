@@ -1683,7 +1683,9 @@ fn apply_worktree_updates_inner(
         match (&update.entry, &update.data) {
             (Some(entry), Some(data)) => {
                 prepare_worktree_path(root, &full)?;
-                checkout_blob(&full, entry, data, symlinks, true)?;
+                let content =
+                    repo.convert_worktree_content(&update.path, data, WorktreeConversion::Smudge)?;
+                checkout_blob(&full, entry, &content, symlinks, true)?;
             }
             _ => match fs::symlink_metadata(&full) {
                 Ok(meta) if meta.is_dir() => fs::remove_dir_all(full)?,

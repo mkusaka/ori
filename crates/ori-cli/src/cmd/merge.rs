@@ -3,6 +3,7 @@ use ori_core::config::{Config, write_lockfile};
 use ori_core::ident::{IdentityRole, build_identity};
 use ori_core::merge::{self, MergeOptions, MergeResult};
 use ori_core::repo::Repository;
+use ori_core::worktree::WorktreeConversion;
 use ori_core::{Error, ObjectId, Result};
 use std::fs;
 
@@ -592,7 +593,9 @@ fn abort(repo: &Repository) -> Result<()> {
         let path = ori_core::worktree::worktree_path(root, &update.path);
         match (&update.entry, &update.data) {
             (Some(entry), Some(data)) => {
-                ori_core::worktree::checkout_blob(&path, entry, data, symlinks, true)?
+                let content =
+                    repo.convert_worktree_content(&update.path, data, WorktreeConversion::Smudge)?;
+                ori_core::worktree::checkout_blob(&path, entry, &content, symlinks, true)?
             }
             _ => match fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path)?,

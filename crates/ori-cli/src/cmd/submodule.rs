@@ -12,7 +12,9 @@ use ori_core::config::{Config, write_lockfile};
 use ori_core::index::{EntryFlags, Index, IndexEntry};
 use ori_core::object::{GitObject, ObjectKind};
 use ori_core::repo::{Repository, absolute_path};
-use ori_core::worktree::{apply_stat, checkout_blob, os_bytes, require_worktree, worktree_path};
+use ori_core::worktree::{
+    WorktreeConversion, apply_stat, checkout_blob, os_bytes, require_worktree, worktree_path,
+};
 use ori_core::{Error, ObjectId, Result};
 
 use super::options::{DeclarativeOption as Opt, ParsedArgs, ParsedToken};
@@ -1697,7 +1699,9 @@ fn checkout_submodule(repo: &Repository, target: ObjectId, force: bool) -> Resul
         if !force && full.exists() {
             continue;
         }
-        checkout_blob(&full, &entry, &object.data, true, force)?;
+        let content =
+            repo.convert_worktree_content(&entry.path, &object.data, WorktreeConversion::Smudge)?;
+        checkout_blob(&full, &entry, &content, true, force)?;
         if let Ok(metadata) = fs::symlink_metadata(&full) {
             let mut updated = entry;
             apply_stat(&mut updated, &metadata);

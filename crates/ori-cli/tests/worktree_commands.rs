@@ -175,7 +175,7 @@ fn read_tree_update_refuses_to_write_content_without_required_smudge() {
 }
 
 #[test]
-fn nonrequired_configured_filter_is_refused_without_storing_unfiltered_content() {
+fn configured_nonrequired_clean_filter_is_supported_and_stages_filtered_content() {
     let root = std::env::temp_dir().join(format!(
         "ori-nonrequired-filter-{}-{}",
         std::process::id(),
@@ -212,23 +212,19 @@ fn nonrequired_configured_filter_is_refused_without_storing_unfiltered_content()
         .env("TZ", "UTC")
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(128));
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("clean filter 'optional' is configured")
-            && stderr.contains("ori does not support filters"),
-        "unexpected error: {stderr:?}"
+        output.status.success(),
+        "configured clean filter failed: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    let listed = Command::new(&git)
-        .args(["ls-files", "--error-unmatch", "file.txt"])
+    let staged = Command::new(env!("CARGO_BIN_EXE_ori"))
+        .args(["cat-file", "blob", ":file.txt"])
         .current_dir(&root)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .unwrap();
-    assert!(
-        !listed.status.success(),
-        "failed add unexpectedly staged file"
-    );
+    assert!(staged.status.success(), "staged blob could not be read");
+    assert_eq!(staged.stdout, b"must not be stored unfiltered\n");
     fs::remove_dir_all(root).unwrap();
 }
 

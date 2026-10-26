@@ -19,8 +19,8 @@ use ori_core::walk::{
     DirectoryMode, EntryKind, WalkOptions, collapse_worktree_entries, walk_worktree,
 };
 use ori_core::worktree::{
-    WorktreeConversion, apply_stat, checkout_blob, entry_matches_worktree, os_bytes,
-    read_worktree_file, regular_mode, require_worktree, worktree_path,
+    WorktreeConversion, apply_stat, checkout_blob, entry_matches_worktree_with_conversion,
+    os_bytes, read_worktree_file, regular_mode, require_worktree, worktree_path,
 };
 use ori_core::{Error, ObjectId, Result};
 
@@ -45,7 +45,8 @@ pub fn add(parsed: super::options::ParsedArgs) -> Result<()> {
             _ => (),
         }
     }
-    let update = parsed.is_set("update");
+    let renormalize = parsed.is_set("renormalize");
+    let update = parsed.is_set("update") || renormalize;
     let intent = parsed.is_set("intent-to-add");
     let force = parsed.is_set("force");
     let dry_run = parsed.is_set("dry-run");
@@ -682,7 +683,14 @@ pub fn ls_files(parsed: super::options::ParsedArgs) -> Result<()> {
             }
             let exists = fs::symlink_metadata(worktree_path(&root, &entry.path)).is_ok();
             let changed = exists
-                && !entry_matches_worktree(entry, &worktree_path(&root, &entry.path), true, true)?;
+                && !entry_matches_worktree_with_conversion(
+                    &repo,
+                    entry,
+                    &worktree_path(&root, &entry.path),
+                    &entry.path,
+                    true,
+                    true,
+                )?;
             if cached || stage || unmerged || tags {
                 output.push((
                     entry.path.clone(),
@@ -2143,7 +2151,7 @@ fn refresh_index(
             needs.push(entry.path.clone());
             continue;
         }
-        if entry_matches_worktree(entry, &path, true, true)? {
+        if entry_matches_worktree_with_conversion(repo, entry, &path, &entry.path, true, true)? {
             let metadata = fs::symlink_metadata(path)?;
             apply_stat(entry, &metadata);
         } else {
@@ -2410,13 +2418,27 @@ fn rm_entry_is_safe(
             return Ok(true);
         }
         for conflict_entry in conflict_entries {
-            if entry_matches_worktree(conflict_entry, &worktree_path, true, true)? {
+            if entry_matches_worktree_with_conversion(
+                repo,
+                conflict_entry,
+                &worktree_path,
+                &conflict_entry.path,
+                true,
+                true,
+            )? {
                 return Ok(true);
             }
         }
         return Ok(false);
     };
-    let matches_worktree = entry_matches_worktree(entry, &worktree_path(root, path), true, true)?;
+    let matches_worktree = entry_matches_worktree_with_conversion(
+        repo,
+        entry,
+        &worktree_path(root, path),
+        path,
+        true,
+        true,
+    )?;
     let head_matches = repo
         .read_tree_entries("HEAD")
         .ok()
@@ -2448,7 +2470,7 @@ fn inherit_stat(old: &[IndexEntry], new: &mut [IndexEntry]) {
     }
 }
 fn merge_two_tree(
-    _repo: &Repository,
+    repo: &Repository,
     index: &[IndexEntry],
     head: &[IndexEntry],
     target: &[IndexEntry],
@@ -2474,8 +2496,15 @@ fn merge_two_tree(
         };
         let clean = current.is_none_or(|entry| {
             ignore_worktree
-                || entry_matches_worktree(entry, &worktree_path(root, &path), true, true)
-                    .unwrap_or(false)
+                || entry_matches_worktree_with_conversion(
+                    repo,
+                    entry,
+                    &worktree_path(root, &path),
+                    &path,
+                    true,
+                    true,
+                )
+                .unwrap_or(false)
         });
         let chosen = if reset || same(current, old) {
             new
