@@ -951,7 +951,13 @@ fn parse_walk_arguments(
                     options.paths.push(text.into_owned());
                 } else if !log_mode && text == "--merges" {
                     options.includes.push(text.into_owned());
-                } else if log_mode && repo.is_some_and(|repo| resolve_commit(repo, &text).is_err())
+                } else if log_mode
+                    && !text.contains("..")
+                    && !text.starts_with('^')
+                    && !text.ends_with("^@")
+                    && !text.ends_with("^!")
+                    && !text.contains("^-")
+                    && repo.is_some_and(|repo| resolve_commit(repo, &text).is_err())
                 {
                     options.paths.push(text.into_owned());
                 } else {
@@ -1375,20 +1381,9 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
         let author = String::from_utf8_lossy(&commit.author.to_bytes()).into_owned();
         let committer = String::from_utf8_lossy(&commit.committer.to_bytes()).into_owned();
         let message = String::from_utf8_lossy(&commit.message);
-        let author_matches = patterns_match(
-            &options.author,
-            &author,
-            GrepPatternType::Basic,
-            true,
-            false,
-        )?;
-        let committer_matches = patterns_match(
-            &options.committer,
-            &committer,
-            GrepPatternType::Basic,
-            true,
-            false,
-        )?;
+        let author_matches = patterns_match(&options.author, &author, pattern_type, true, false)?;
+        let committer_matches =
+            patterns_match(&options.committer, &committer, pattern_type, true, false)?;
         let grep_matches = patterns_match(
             &options.grep,
             &message,
@@ -1715,7 +1710,13 @@ fn topo_sort(
             .max_by(|(left_index, left), (right_index, right)| {
                 commit_date(by_id.get(left))
                     .cmp(&commit_date(by_id.get(right)))
-                    .then_with(|| right_index.cmp(left_index))
+                    .then_with(|| {
+                        if prefer_ascending_ties {
+                            right_index.cmp(left_index)
+                        } else {
+                            left_index.cmp(right_index)
+                        }
+                    })
             })
             .map(|(_, oid)| *oid);
         let oid = preferred.unwrap_or_else(|| {
@@ -1739,12 +1740,17 @@ fn topo_sort(
             continue;
         }
         ordered.push(oid);
-        preferred_parents.retain(|parent| *parent != oid);
         if let Some(commit) = by_id.get(&oid) {
-            for parent in commit.parents.iter().rev() {
-                if !preferred_parents.contains(parent) {
-                    preferred_parents.push(*parent);
+            if prefer_ascending_ties {
+                preferred_parents.retain(|parent| *parent != oid);
+                for parent in commit.parents.iter().rev() {
+                    if !preferred_parents.contains(parent) {
+                        preferred_parents.push(*parent);
+                    }
                 }
+            } else {
+                preferred_parents.clear();
+                preferred_parents.extend(commit.parents.iter().copied());
             }
             for parent in &commit.parents {
                 if let Some(count) = remaining.get_mut(parent) {
@@ -2596,9 +2602,9 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
             output.extend_from_slice(&rendered);
         }
         if !options.graph
-            && !output.ends_with(b"\n")
             && !empty_format
-            && !pretty.starts_with("format:")
+            && (pretty.starts_with("tformat:")
+                || (!pretty.starts_with("format:") && !output.ends_with(b"\n")))
         {
             output.push(b'\n');
         }
@@ -3175,8 +3181,10 @@ fn show_non_commit_objects(repo: &Repository, parsed: &ParsedArgs) -> Result<Opt
     let mut resolved = Vec::new();
     let mut has_non_commit = false;
     for operand in &operands {
-        let Ok(oid) = ori_core::revision::resolve(repo, operand) else {
-            return Ok(None);
+        let oid = match ori_core::revision::resolve(repo, operand) {
+            Ok(oid) => oid,
+            Err(error) if operand.starts_with(':') => return Err(error),
+            Err(_) => return Ok(None),
         };
         let object = repo.read_object(&oid)?;
         if object.kind != ori_core::object::ObjectKind::Commit {
@@ -3692,7 +3700,7 @@ fn format_commit(
                     String::new()
                 } else {
                     format!(
-                        "{}\n\n",
+                        "{}\n",
                         String::from_utf8_lossy(&note).trim_end_matches('\n')
                     )
                 }
