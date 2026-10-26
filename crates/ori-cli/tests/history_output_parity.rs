@@ -224,39 +224,45 @@ fn diffstat_scales_each_nonzero_side_independently() {
         .fixture("repo", &["commit", "-q", "-m", "base"])
         .write("repo/large.txt", format!("stable\n{large}"))
         .write("repo/small.txt", small)
-        .fixture("repo", &["commit", "-qam", "scaled changes"]);
+        .fixture("repo", &["commit", "-qam", "scaled changes"])
+        .write("repo/large.txt", "stable\nlarge 0\n")
+        .write("repo/small.txt", "small 0\nsmall 1\nnew\n")
+        .fixture("repo", &["commit", "-qam", "mostly deletions"]);
+    t.both("repo", &["diff", "HEAD~2", "HEAD~", "--stat"]);
     t.both("repo", &["diff", "HEAD~", "HEAD", "--stat"]);
 }
 
 #[test]
 fn diff_hunk_function_context_is_limited_to_eighty_bytes() {
-    let t = Twin::new();
-    let function = format!("AB {}\n", "日".repeat(50));
-    let body = (b"  B\n  C\n  D\n  E\n  F\n  G\n  H\n  I\n  J\n  K\n").to_vec();
-    let mut original = function.into_bytes();
-    original.extend_from_slice(&body);
-    t.fixture("", &["init", "-q", "-b", "main", "repo"])
-        .write("repo/file", &original)
-        .fixture("repo", &["add", "file"])
-        .fixture("repo", &["commit", "-q", "-m", "base"]);
-    let changed = original
-        .windows(b"  E\n".len())
-        .position(|window| window == b"  E\n")
-        .unwrap();
-    original.splice(changed..changed + 4, b"  E changed\n".iter().copied());
-    t.write("repo/file", original);
-    let output = t.both("repo", &["diff"]);
-    let hunk = output
-        .stdout
-        .lines()
-        .find(|line| line.starts_with("@@"))
-        .unwrap();
-    let context = hunk.rsplit_once("@@ ").unwrap().1;
-    assert_eq!(
-        context.len(),
-        78,
-        "cut at 80 bytes, backed off to a character boundary"
-    );
+    for (function, expected) in [
+        (
+            format!("AB {}\n", "日".repeat(50)),
+            "AB ".len() + 25 * "日".len(),
+        ),
+        (format!("{} 日日\n", "x".repeat(78)), 79),
+    ] {
+        let t = Twin::new();
+        let mut original = function.into_bytes();
+        original.extend_from_slice(b"  B\n  C\n  D\n  E\n  F\n  G\n  H\n  I\n  J\n  K\n");
+        t.fixture("", &["init", "-q", "-b", "main", "repo"])
+            .write("repo/file", &original)
+            .fixture("repo", &["add", "file"])
+            .fixture("repo", &["commit", "-q", "-m", "base"]);
+        let changed = original
+            .windows(b"  E\n".len())
+            .position(|window| window == b"  E\n")
+            .unwrap();
+        original.splice(changed..changed + 4, b"  E changed\n".iter().copied());
+        t.write("repo/file", original);
+        let output = t.both("repo", &["diff"]);
+        let hunk = output
+            .stdout
+            .lines()
+            .find(|line| line.starts_with("@@"))
+            .unwrap();
+        let context = hunk.rsplit_once("@@ ").unwrap().1;
+        assert_eq!(context.len(), expected, "cut at 80 bytes: {context:?}");
+    }
 }
 
 #[test]
@@ -300,7 +306,7 @@ fn configured_abbreviation_is_shared_by_history_diff_and_describe() {
     t.fixture("repo", &["config", "core.abbrev", "12"])
         .fixture("repo", &["tag", "v1"]);
     t.both("repo", &["log", "-1"]);
-    t.both("repo", &["log", "-1", "--format=%h"]);
+    t.both("repo", &["log", "-1", "--format=%h %p %t"]);
     t.both("repo", &["show", "--stat", "HEAD"]);
     t.both("repo", &["diff", "HEAD~", "HEAD"]);
     t.both("repo", &["describe", "--tags", "HEAD"]);

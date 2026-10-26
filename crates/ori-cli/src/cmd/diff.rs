@@ -3563,9 +3563,14 @@ fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
                         1 + x * graph_width.saturating_sub(1) / max_value
                     }
                 };
-                let minus = scale(d);
-                let plus = scale(n).saturating_sub(minus).max(usize::from(a > 0));
-                (plus, minus)
+                let total = scale(n);
+                if a < d {
+                    let plus = scale(a);
+                    (plus, total.saturating_sub(plus).max(usize::from(d > 0)))
+                } else {
+                    let minus = scale(d);
+                    (total.saturating_sub(minus).max(usize::from(a > 0)), minus)
+                }
             };
             (format!("{}{}", "+".repeat(plus), "-".repeat(minus)), n)
         };
