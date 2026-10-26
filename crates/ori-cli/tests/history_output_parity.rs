@@ -229,6 +229,37 @@ fn diffstat_scales_each_nonzero_side_independently() {
 }
 
 #[test]
+fn diff_hunk_function_context_is_limited_to_eighty_bytes() {
+    let t = Twin::new();
+    let function = format!("AB {}\n", "日".repeat(50));
+    let body = (b"  B\n  C\n  D\n  E\n  F\n  G\n  H\n  I\n  J\n  K\n").to_vec();
+    let mut original = function.into_bytes();
+    original.extend_from_slice(&body);
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/file", &original)
+        .fixture("repo", &["add", "file"])
+        .fixture("repo", &["commit", "-q", "-m", "base"]);
+    let changed = original
+        .windows(b"  E\n".len())
+        .position(|window| window == b"  E\n")
+        .unwrap();
+    original.splice(changed..changed + 4, b"  E changed\n".iter().copied());
+    t.write("repo/file", original);
+    let output = t.both("repo", &["diff"]);
+    let hunk = output
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("@@"))
+        .unwrap();
+    let context = hunk.rsplit_once("@@ ").unwrap().1;
+    assert_eq!(
+        context.len(),
+        78,
+        "cut at 80 bytes, backed off to a character boundary"
+    );
+}
+
+#[test]
 fn configured_abbreviation_is_shared_by_history_diff_and_describe() {
     let t = repository_with_merge();
     t.fixture("repo", &["config", "core.abbrev", "12"])

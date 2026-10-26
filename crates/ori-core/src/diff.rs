@@ -1109,10 +1109,14 @@ fn function_name<'a>(
     let line = (0..start.min(ops.len())).rev().find_map(|i| {
         old_line_for_op(ops[i], old).filter(|line| is_funcname(line.bytes, pattern))
     })?;
-    let end = line
-        .bytes
+    let bytes = &line.bytes[..line.bytes.len().min(80)];
+    let bytes = match std::str::from_utf8(bytes) {
+        Ok(_) => bytes,
+        Err(error) => &bytes[..error.valid_up_to()],
+    };
+    let end = bytes
         .iter()
         .rposition(|b| !is_space(*b))
         .map_or(0, |i| i + 1);
-    Some(&line.bytes[..end])
+    Some(&bytes[..end])
 }
