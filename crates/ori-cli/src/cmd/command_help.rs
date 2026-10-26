@@ -205,6 +205,12 @@ const HELP: &[(&str, i32, bool, &str)] = &[
         false,
         include_str!("help/verify-pack.txt"),
     ),
+    (
+        "whatchanged",
+        0,
+        false,
+        include_str!("help/whatchanged.txt"),
+    ),
     ("worktree", 0, false, include_str!("help/worktree.txt")),
     ("write-tree", 0, false, include_str!("help/write-tree.txt")),
 ];

@@ -433,19 +433,24 @@ fn drop_stash(repo: &Repository, spec: Option<&std::ffi::OsString>) -> Result<()
     } else {
         fs::remove_file(&ref_path).ok();
     }
+
     let log = fs::read(&log_path).unwrap_or_default();
-    let lines = log
+    let mut lines = log
         .split(|b| *b == b'\n')
         .filter(|line| !line.is_empty())
+        .map(<[u8]>::to_vec)
         .collect::<Vec<_>>();
-    let keep = lines
-        .into_iter()
-        .rev()
-        .take(entries.len())
-        .collect::<Vec<_>>();
+    let line_index = lines.len().saturating_sub(index + 1);
+    if line_index < lines.len() {
+        let removed_old = reflog_old_value(&lines[line_index]);
+        lines.remove(line_index);
+        if let (Some(old), Some(next)) = (removed_old, lines.get_mut(line_index)) {
+            *next = rewrite_reflog_old_value(next, &old);
+        }
+    }
     let mut out = Vec::new();
-    for line in keep.into_iter().rev() {
-        out.extend_from_slice(line);
+    for line in lines {
+        out.extend_from_slice(&line);
         out.push(b'\n');
     }
     if !out.is_empty() {
@@ -624,6 +629,20 @@ fn reflog_subjects(repo: &Repository) -> Vec<String> {
         .into_iter()
         .rev()
         .collect()
+}
+
+fn reflog_old_value(line: &[u8]) -> Option<Vec<u8>> {
+    let separator = line.iter().position(|byte| *byte == b' ')?;
+    Some(line[..separator].to_vec())
+}
+
+fn rewrite_reflog_old_value(line: &[u8], old: &[u8]) -> Vec<u8> {
+    let Some(separator) = line.iter().position(|byte| *byte == b' ') else {
+        return line.to_vec();
+    };
+    let mut rewritten = old.to_vec();
+    rewritten.extend_from_slice(&line[separator..]);
+    rewritten
 }
 
 fn reflog(repo: &Repository) -> Result<Vec<ObjectId>> {

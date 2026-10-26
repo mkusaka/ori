@@ -219,6 +219,10 @@ impl RenderOptions {
     pub fn disable_color(&mut self) {
         self.color = Some("never".to_owned());
     }
+
+    pub fn set_context(&mut self, lines: usize) {
+        self.context = lines;
+    }
 }
 
 impl Default for RenderOptions {
@@ -4044,7 +4048,13 @@ pub fn log_render_options(parsed: &ParsedArgs, show: bool) -> Result<Option<Rend
             selected.ordered.push(ParsedToken::Option(option));
         }
     }
-    if selected.options.is_empty() && !show {
+    if (selected.options.is_empty()
+        || selected
+            .options
+            .iter()
+            .all(|option| matches!(option.name.as_str(), "color" | "no-color")))
+        && !show
+    {
         return Ok(None);
     }
     let parsed = parse(selected, Format::Patch)?;

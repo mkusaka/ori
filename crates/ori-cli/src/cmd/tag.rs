@@ -378,14 +378,14 @@ fn tag_reflog_message(repo: &Repository, target: ori_core::ObjectId) -> Result<S
         .next()
         .unwrap_or("")
         .to_owned();
+    let full_oid = commit_oid.to_hex();
+    let short_oid = &full_oid[..7.min(full_oid.len())];
     let date = ori_core::date::format_date(
         commit.committer.date,
-        "default",
+        "short",
         commit.committer.date.timestamp,
     )?;
-    Ok(format!(
-        "format:tag: tagging {commit_oid} ({subject}, {date})"
-    ))
+    Ok(format!("tag: tagging {short_oid} ({subject}, {date})"))
 }
 
 fn tag_ref_points_at(

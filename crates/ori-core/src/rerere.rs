@@ -185,14 +185,11 @@ fn read_records(repo: &Repository) -> Result<Vec<(String, Vec<u8>)>> {
 
 fn has_conflict_marker(contents: &[u8]) -> bool {
     contents.split(|byte| *byte == b'\n').any(|line| {
-        [
-            b"<<<<<<<".as_slice(),
-            b"=======".as_slice(),
-            b">>>>>>>".as_slice(),
-            b"|||||||".as_slice(),
-        ]
-        .iter()
-        .any(|marker| line.starts_with(marker))
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        line.starts_with(b"<<<<<<<")
+            || line == b"======="
+            || line.starts_with(b">>>>>>>")
+            || line.starts_with(b"|||||||")
     })
 }
 
@@ -217,7 +214,7 @@ fn normalize_conflicts(contents: &[u8]) -> Option<Vec<u8>> {
         } else if in_conflict && line.starts_with(b"<<<<<<<") {
             nested_markers = 1;
             output.extend_from_slice(line);
-        } else if line.starts_with(b"=======") && in_conflict {
+        } else if marker_line(line) == b"=======" && in_conflict {
             saw_separator = true;
             output.extend_from_slice(b"=======\n");
         } else if line.starts_with(b">>>>>>>") && in_conflict && saw_separator {
@@ -231,6 +228,11 @@ fn normalize_conflicts(contents: &[u8]) -> Option<Vec<u8>> {
         }
     }
     (saw_conflict && !in_conflict && nested_markers == 0).then_some(output)
+}
+
+fn marker_line(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
 }
 
 fn remove_if_exists(path: &std::path::Path) -> Result<()> {

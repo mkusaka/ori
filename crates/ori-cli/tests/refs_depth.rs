@@ -33,6 +33,21 @@ fn history() -> Twin {
 }
 
 #[test]
+fn tag_create_reflog_uses_short_commit_and_short_date() {
+    let t = history();
+    t.both("repo", &["tag", "--create-reflog", "tag-with-reflog"]);
+    t.both(
+        "repo",
+        &[
+            "reflog",
+            "show",
+            "--format=%gs",
+            "refs/tags/tag-with-reflog",
+        ],
+    );
+}
+
+#[test]
 fn show_keeps_multiple_explicit_commits_in_argument_order() {
     let t = history();
     t.both(
