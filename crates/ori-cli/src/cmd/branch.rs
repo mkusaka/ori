@@ -242,6 +242,15 @@ pub(super) fn branch_tracking_configuration(
     let config = Config::read_all(Some(repo))?;
     let auto_mode = config.value("branch.autoSetupMerge").unwrap_or("true");
     let mode = requested_mode.unwrap_or(auto_mode);
+    if explicit
+        && (start.starts_with("refs/tags/")
+            || (!start.starts_with("refs/heads/")
+                && repo.ref_exists(&format!("refs/tags/{start}"))?))
+    {
+        return Err(Error::fatal(format!(
+            "cannot set up tracking information; starting point '{start}' is not a branch"
+        )));
+    }
     let is_remote_start = remote_tracking_start(repo, &config, start)?.is_some();
     let should_track = explicit
         || (auto_mode != "false"
@@ -784,6 +793,11 @@ fn delete_branches(
         } else {
             format!("refs/heads/{name}")
         };
+        if !remotes && branch_is_being_rebased(repo, &refname) {
+            return Err(Error::fatal(format!(
+                "Cannot delete branch '{name}' while it is being rebased"
+            )));
+        }
         if current
             .as_deref()
             .is_some_and(|c| refname == format!("refs/heads/{c}"))
@@ -867,6 +881,22 @@ fn delete_branches(
     }
     Ok(())
 }
+fn branch_is_being_rebased(repo: &Repository, refname: &str) -> bool {
+    let mut git_dirs = Vec::new();
+    if let Ok(worktrees) = fs::read_dir(repo.common_dir.join("worktrees")) {
+        git_dirs.extend(worktrees.flatten().map(|worktree| worktree.path()));
+    }
+    git_dirs.into_iter().any(|git_dir| {
+        let head_is_symbolic = fs::read_to_string(git_dir.join("HEAD"))
+            .is_ok_and(|head| head.trim_start().starts_with("ref: "));
+        !head_is_symbolic
+            && ["rebase-merge", "rebase-apply"].into_iter().any(|layout| {
+                fs::read_to_string(git_dir.join(layout).join("head-name"))
+                    .is_ok_and(|head_name| head_name.trim() == refname)
+            })
+    })
+}
+
 fn rename(repo: &Repository, args: &[String], force: bool, quiet: bool) -> Result<()> {
     if args.is_empty() || args.len() > 2 {
         return Err(usage("branch -m requires a new branch name"));

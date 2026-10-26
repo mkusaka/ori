@@ -680,7 +680,9 @@ pub fn ls_files(parsed: super::options::ParsedArgs) -> Result<()> {
             if !unmerged && entry.stage() != 0 && !(stage || tags) {
                 continue;
             }
-            let exists = fs::symlink_metadata(worktree_path(&root, &entry.path)).is_ok();
+            let inspect_worktree = deleted || modified || tags;
+            let exists =
+                inspect_worktree && fs::symlink_metadata(worktree_path(&root, &entry.path)).is_ok();
             let changed = exists
                 && !entry_matches_worktree(entry, &worktree_path(&root, &entry.path), true, true)?;
             if cached || stage || unmerged || tags {
