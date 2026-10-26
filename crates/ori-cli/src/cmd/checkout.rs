@@ -425,10 +425,19 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         if let Some(startpoint) = positionals.first() {
             let target = ori_core::revision::resolve(&repo, &format!("{startpoint}^{{commit}}"))?;
             checkout_orphan_start_point(&repo, &root, &old_entries, target, force)?;
-        } else if force {
+        } else if !checkout {
             for entry in &old_entries {
                 let path = worktree_path(&root, &entry.path);
-                remove_worktree_file(&root, &path)?;
+                let clean = if let Some(staged) = index.find(&entry.path, 0) {
+                    staged.oid == entry.oid
+                        && staged.mode == entry.mode
+                        && entry_matches_worktree(entry, &path, true, true)?
+                } else {
+                    false
+                };
+                if force || clean {
+                    remove_worktree_file(&root, &path)?;
+                }
             }
             let mut orphan_index = index;
             orphan_index.entries.clear();
@@ -801,6 +810,7 @@ fn restore_impl(parsed: ParsedArgs) -> Result<()> {
             ),
         ));
     }
+    let mut updated_from_index = 0;
     for path in selected {
         let mut entry = if ours || theirs {
             index
@@ -813,6 +823,9 @@ fn restore_impl(parsed: ParsedArgs) -> Result<()> {
         } else {
             index.find(&path, 0).cloned()
         };
+        if (ours || theirs) && entry.is_some() {
+            updated_from_index += 1;
+        }
         if staged {
             index.entries.retain(|e| e.path != path);
             if let Some(e) = entry.clone() {
@@ -835,6 +848,17 @@ fn restore_impl(parsed: ParsedArgs) -> Result<()> {
     }
     if staged {
         repo.write_index(&index)?;
+    }
+    if (ours || theirs) && !parsed.is_set("quiet") && updated_from_index > 0 {
+        let noun = if updated_from_index == 1 {
+            "path"
+        } else {
+            "paths"
+        };
+        feedback(
+            true,
+            &format!("Updated {updated_from_index} {noun} from the index"),
+        );
     }
     Ok(())
 }
