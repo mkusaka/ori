@@ -204,7 +204,7 @@ impl Repository {
                     untracked: false,
                     head_mode: head_entry.map_or(0, |e| e.mode),
                     index_mode: index_entry.map_or(0, |e| e.mode),
-                    worktree_mode: worktree_mode(root, path, index_entry.map(|e| e.mode)),
+                    worktree_mode: worktree_mode(root, path, index_entry),
                     head_oid: head_entry.map(|e| e.oid),
                     index_oid: index_entry.map(|e| e.oid),
                     stages: [None, None, None],
@@ -374,7 +374,12 @@ fn canonical_mode(mode: u32) -> u32 {
         mode
     }
 }
-fn worktree_mode(root: &Path, path: &[u8], fallback: Option<u32>) -> u32 {
+fn worktree_mode(root: &Path, path: &[u8], index_entry: Option<&IndexEntry>) -> u32 {
+    if let Some(entry) = index_entry
+        && entry.flags.skip_worktree
+    {
+        return entry.mode;
+    }
     let absolute = worktree_path(root, path);
     fs::symlink_metadata(absolute)
         .ok()
@@ -384,7 +389,7 @@ fn worktree_mode(root: &Path, path: &[u8], fallback: Option<u32>) -> u32 {
             } else if meta.is_dir() {
                 0o040000
             } else {
-                fallback.unwrap_or(0o100644)
+                index_entry.map_or(0o100644, |entry| entry.mode)
             }
         })
         .unwrap_or(0)

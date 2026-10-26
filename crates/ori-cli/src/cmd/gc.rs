@@ -1,7 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 
-use ori_core::config::Config;
+use ori_core::config::{Config, is_true};
 use ori_core::repo::Repository;
 use ori_core::{Error, Result};
 
@@ -58,6 +58,7 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         return Err(Error::Output(0, format!("{USAGE}\n")));
     }
     let repo = Repository::discover()?;
+    let config = Config::read_all(Some(&repo))?;
     if parsed.is_set("auto") {
         if !auto_needed(&repo)? {
             return Ok(());
@@ -86,6 +87,12 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     if !parsed.is_set("auto") {
         push_flag(&mut repack, "all");
         push_flag(&mut repack, "delete-redundant");
+        let use_cruft = parsed
+            .boolean("cruft")
+            .unwrap_or_else(|| config.value("gc.cruftPacks").map(is_true).unwrap_or(true));
+        if use_cruft {
+            push_flag(&mut repack, "cruft");
+        }
     }
     push_flag(&mut repack, "local");
     push_flag(&mut repack, "quiet");
@@ -106,7 +113,6 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         None
     };
     super::repack::run(repack)?;
-    let config = Config::read_all(Some(&repo))?;
     if config
         .value("gc.writeCommitGraph")
         .is_some_and(|value| value == "true" || value == "1")

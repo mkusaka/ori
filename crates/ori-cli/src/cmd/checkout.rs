@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 
 use ori_core::config::{Config, write_lockfile};
-use ori_core::ident::{IdentityRole, build_identity};
+use ori_core::ident::{IdentityRole, build_reflog_identity};
 use ori_core::index::{Index, IndexEntry};
 use ori_core::repo::Repository;
 use ori_core::worktree::{
@@ -253,6 +253,12 @@ pub fn checkout(parsed: ParsedArgs) -> Result<()> {
         .iter()
         .position(|token| token == &ParsedToken::Argument(OsString::from("--")));
     let positionals = take_positionals(&parsed);
+    if separator.is_none()
+        && positionals.as_slice() == [OsString::from("-")]
+        && parsed.value("pathspec-from-file").is_none()
+    {
+        return switch_impl(parsed, true);
+    }
     if parsed.value("pathspec-from-file").is_some() {
         if parsed.is_set("patch") {
             return Err(Error::fatal(
@@ -396,28 +402,56 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
+    let invalid_orphan_positionals = if checkout {
+        positionals.len() > 1
+    } else {
+        !positionals.is_empty()
+    };
+    if orphan.is_some()
+        && (create.is_some() || detach || parsed.is_set("track") || invalid_orphan_positionals)
+    {
+        return Err(usage_error(
+            "--orphan cannot be combined with a start point or branch creation options",
+            usage,
+        ));
+    }
     let repo = Repository::discover()?;
     let root = require_worktree(&repo)?.to_path_buf();
-    let mut index = repo.read_index()?;
+    let index = repo.read_index()?;
     let old_oid = repo.resolve_ref("HEAD").ok();
     let old_entries = repo.read_tree_entries("HEAD").unwrap_or_default();
     if let Some(name) = orphan {
-        let tracked = index
-            .entries
-            .iter()
-            .map(|entry| entry.path.clone())
-            .collect::<BTreeSet<_>>();
-        for path in tracked {
-            let absolute = worktree_path(&root, &path);
-            if absolute.is_file()
-                || fs::symlink_metadata(&absolute)
-                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
-            {
-                let _ = fs::remove_file(absolute);
+        let config = Config::read_all(Some(&repo))?;
+        if let Some(startpoint) = positionals.first() {
+            let target = ori_core::revision::resolve(&repo, &format!("{startpoint}^{{commit}}"))?;
+            checkout_orphan_start_point(&repo, &root, &old_entries, target, force)?;
+        } else if force {
+            for entry in &old_entries {
+                let path = worktree_path(&root, &entry.path);
+                remove_worktree_file(&root, &path)?;
             }
+            let mut orphan_index = index;
+            orphan_index.entries.clear();
+            repo.write_index(&orphan_index)?;
         }
-        index.entries.clear();
-        repo.write_index(&index)?;
+        let committer = build_reflog_identity(
+            IdentityRole::Committer,
+            |key| std::env::var(key).ok(),
+            |key| config.value(key).map(str::to_owned),
+            || {
+                std::env::var("HOSTNAME")
+                    .ok()
+                    .or_else(|| Some("localhost".into()))
+            },
+        )?;
+        let from = ori_core::commit::head_branch(&repo).or_else(|| old_oid.map(short_oid));
+        repo.log_head_checkout(
+            old_oid,
+            ObjectId::null(repo.hash),
+            &committer,
+            from.as_deref().unwrap_or("HEAD"),
+            &name,
+        )?;
         repo.set_symbolic_head(&format!("refs/heads/{name}"))?;
         if !quiet {
             feedback(checkout, &format!("Switched to a new branch '{name}'"));
@@ -446,6 +480,11 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
             .first()
             .cloned()
             .ok_or_else(|| usage_error("a branch name is required", usage))?
+    };
+    let target_name = if target_name == "-" {
+        ori_core::revision::previous_checkout(&repo, 1)?
+    } else {
+        target_name
     };
     let default_start = old_oid
         .map(|oid| oid.to_hex())
@@ -484,7 +523,7 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
                 continue;
             }
             let idx = index_map.get(path);
-            let local_staged = !same_entry(idx, old);
+            let local_staged = !same_entry(idx, old) && !same_entry(idx, new);
             let worktree_path = worktree_path(&root, path);
             let local_work = if let Some(entry) = idx {
                 if entry.mode & 0o170000 == 0o160000 {
@@ -570,7 +609,8 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
     let mut new_index = Index::new(index.version, repo.hash)?;
     new_index.entries = target_entries;
     for (path, entry) in &index_map {
-        if same_entry(old_map.get(path), new_map.get(path))
+        if !force
+            && same_entry(old_map.get(path), new_map.get(path))
             && !same_entry(Some(entry), old_map.get(path))
         {
             new_index.remove(path, 0);
@@ -596,6 +636,25 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
         eprintln!("warning: refname '{target_name}' is ambiguous.");
     }
     if !stay_on_current_head {
+        let config = Config::read_all(Some(&repo))?;
+        let committer = build_reflog_identity(
+            IdentityRole::Committer,
+            |name| std::env::var(name).ok(),
+            |key| config.value(key).map(str::to_owned),
+            || {
+                std::env::var("HOSTNAME")
+                    .ok()
+                    .or_else(|| Some("localhost".into()))
+            },
+        )?;
+        let from = ori_core::commit::head_branch(&repo).or_else(|| old_oid.map(short_oid));
+        repo.log_head_checkout(
+            old_oid,
+            target,
+            &committer,
+            from.as_deref().unwrap_or("HEAD"),
+            &target_name,
+        )?;
         if detach_target {
             repo.set_detached_head(target)?;
         } else if let Some((name, _)) = &create {
@@ -942,10 +1001,15 @@ fn reset_impl(parsed: ParsedArgs) -> Result<()> {
         && let Some(root) = root.as_deref()
         && let Some(name) = source.as_deref()
         && repo.read_tree_entries(name).is_err()
-        && !select_paths(&repo, root, std::slice::from_ref(&argument), &index.entries)?.is_empty()
     {
-        source = None;
-        paths.push(argument);
+        let selected = select_paths(&repo, root, std::slice::from_ref(&argument), &index.entries)?;
+        let exists_in_worktree = selected
+            .iter()
+            .any(|path| fs::symlink_metadata(worktree_path(root, path)).is_ok());
+        if exists_in_worktree {
+            source = None;
+            paths.push(argument);
+        }
     }
     if !paths.is_empty() {
         let name = source.as_deref().unwrap_or("HEAD");
@@ -1015,11 +1079,15 @@ fn reset_impl(parsed: ParsedArgs) -> Result<()> {
         )?;
     }
     let config = Config::read_all(Some(&repo))?;
-    let committer = build_identity(
+    let committer = build_reflog_identity(
         IdentityRole::Committer,
         |n| std::env::var(n).ok(),
         |k| config.value(k).map(str::to_owned),
-        || None,
+        || {
+            std::env::var("HOSTNAME")
+                .ok()
+                .or_else(|| Some("localhost".into()))
+        },
     )?;
     repo.update_head(
         target,
@@ -1136,6 +1204,97 @@ fn checkout_tree(
     }
     Ok(())
 }
+fn checkout_orphan_start_point(
+    repo: &Repository,
+    root: &Path,
+    old_entries: &[IndexEntry],
+    target: ObjectId,
+    force: bool,
+) -> Result<()> {
+    let target_entries = repo.read_tree_entries(&target.to_hex())?;
+    let old_map = entry_map(old_entries);
+    let new_map = entry_map(&target_entries);
+    let index = repo.read_index()?;
+    let index_map = entry_map(&index.entries);
+
+    if !force {
+        let status = repo.status_snapshot("all", false)?;
+        let mut changed = status
+            .items
+            .iter()
+            .filter(|item| {
+                !item.untracked && (item.index_status != ' ' || item.worktree_status != ' ')
+            })
+            .map(|item| item.path.clone())
+            .collect::<Vec<_>>();
+        changed.sort();
+        changed.dedup();
+        if !changed.is_empty() {
+            let mut message = String::from(
+                "error: Your local changes to the following files would be overwritten by checkout:\n",
+            );
+            for path in changed {
+                message.push_str(&format!("\t{}\n", String::from_utf8_lossy(&path)));
+            }
+            message.push_str(
+                "Please commit your changes or stash them before you switch branches.\nAborting\n",
+            );
+            return Err(Error::Exit(1, message));
+        }
+        let mut blocked = new_map
+            .iter()
+            .filter(|(path, _)| {
+                !old_map.contains_key(*path)
+                    && !index_map.contains_key(*path)
+                    && worktree_path_obstructed(
+                        root,
+                        &worktree_path(root, path),
+                        &old_map,
+                        &index_map,
+                    )
+            })
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        blocked.sort();
+        blocked.dedup();
+        if !blocked.is_empty() {
+            let mut message = String::from(
+                "error: The following untracked working tree files would be overwritten by checkout:\n",
+            );
+            for path in blocked {
+                message.push_str(&format!("\t{}\n", String::from_utf8_lossy(&path)));
+            }
+            message.push_str("Please move or remove them before you switch branches.\nAborting\n");
+            return Err(Error::Exit(1, message));
+        }
+    }
+
+    let paths = old_map
+        .keys()
+        .chain(new_map.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for path in paths {
+        if same_entry(old_map.get(&path), new_map.get(&path)) {
+            continue;
+        }
+        let absolute = worktree_path(root, &path);
+        if let Some(entry) = new_map.get(&path) {
+            prepare_worktree_path(root, &absolute)?;
+            let object = repo.read_object(&entry.oid)?;
+            checkout_blob(&absolute, entry, &object.data, true, true)?;
+        } else {
+            remove_worktree_file(root, &absolute)?;
+        }
+    }
+
+    let mut new_index = Index::new(index.version, repo.hash)?;
+    new_index.entries = target_entries;
+    refresh_stats(root, &mut new_index);
+    repo.write_index(&new_index)?;
+    Ok(())
+}
+
 fn worktree_path_obstructed(
     root: &Path,
     path: &Path,

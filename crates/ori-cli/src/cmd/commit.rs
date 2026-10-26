@@ -919,7 +919,7 @@ fn parse_author(value: &str, fallback: &Identity) -> Result<Identity> {
         .to_owned();
     parse_identity(format!("{value} {} {zone}", fallback.date.timestamp).as_bytes())
 }
-fn clean_message(message: &[u8], mode: &str, edited: bool, comment: &str) -> Vec<u8> {
+pub(super) fn clean_message(message: &[u8], mode: &str, edited: bool, comment: &str) -> Vec<u8> {
     let mode = if mode == "default" {
         if edited { "strip" } else { "whitespace" }
     } else {
@@ -992,7 +992,7 @@ fn run_hook(repo: &Repository, config: &Config, name: &str, args: &[&str]) -> Re
     }
     Ok(())
 }
-fn run_editor(config: &Config, path: &Path) -> Result<()> {
+pub(super) fn run_editor(config: &Config, path: &Path) -> Result<()> {
     let editor = std::env::var("GIT_EDITOR")
         .ok()
         .filter(|s| !s.is_empty())

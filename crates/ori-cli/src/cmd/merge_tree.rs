@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use ori_core::config::Config;
 use ori_core::merge::{MergeOptions, merge_commits};
 use ori_core::repo::Repository;
 use ori_core::{Error, Result};
@@ -86,7 +87,23 @@ pub fn run(args: ParsedArgs) -> Result<()> {
     let repo = Repository::discover()?;
     let left = commit_arg(&repo, &args.arguments[0])?;
     let right = commit_arg(&repo, &args.arguments[1])?;
-    let mut options = MergeOptions::default();
+    let config = Config::read_all(Some(&repo))?;
+    let mut options = MergeOptions {
+        rename_limit: config
+            .value("merge.renamelimit")
+            .or_else(|| config.value("diff.renamelimit"))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0),
+        ..MergeOptions::default()
+    };
+    if config.value("diff.renames").is_some_and(|value| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "false" | "no" | "off" | "0"
+        )
+    }) {
+        options.find_renames = false;
+    }
     for value in args.values("strategy-option") {
         let option = value.to_string_lossy();
         options.apply_strategy_option(&option)?;

@@ -1545,7 +1545,7 @@ fn format_commit(
     Ok(output)
 }
 
-fn resolve_pretty_format(repo: &Repository, requested: &str) -> Result<String> {
+pub(super) fn resolve_pretty_format(repo: &Repository, requested: &str) -> Result<String> {
     let config = Config::read_all(Some(repo))?;
     let mut current = requested.to_owned();
     let mut seen = BTreeSet::new();
