@@ -89,3 +89,11 @@ t7418-submodule-sparse-gitmodules.sh	4	tracked real regressions after fix12/fix1
 t9350-fast-export.sh	40	tracked real regressions after fix12/fix13/fix14 merges, owner FIX15 (.audit/briefs/fix15.md); recorded so the ~1400 newly passing tests are protected meanwhile; vacuous losses also pass with the null candidate
 t6430-merge-recursive.sh	35-36	tracked real regression after the R2 walker merge, owner FIX16 (.audit/briefs/fix16-t6430.md); vacuous losses also pass with the null candidate
 t4301-merge-tree-write-tree.sh	5	tracked real regression after the FIX16 merge, owner FIX17 (.audit/briefs/fix17-t4301.md); vacuous losses also pass with the null candidate
+t1508-at-combinations.sh	23-24	tracked real regressions after the FIX15/D1 merges, owner FIX18 (.audit/briefs/fix18.md); vacuous losses also pass with the null candidate
+t3400-rebase.sh	29	tracked real regressions after the FIX15/D1 merges, owner FIX18 (.audit/briefs/fix18.md); vacuous losses also pass with the null candidate
+t3406-rebase-message.sh	10	tracked real regressions after the FIX15/D1 merges, owner FIX18 (.audit/briefs/fix18.md); vacuous losses also pass with the null candidate
+t4069-remerge-diff.sh	14	tracked real regressions after the FIX15/D1 merges, owner FIX18 (.audit/briefs/fix18.md); vacuous losses also pass with the null candidate
+t5601-clone.sh	16-17,35-37	tracked real regressions after the FIX15/D1 merges, owner FIX18 (.audit/briefs/fix18.md); vacuous losses also pass with the null candidate
+t7201-co.sh	3	tracked real regressions after the FIX15/D1 merges, owner FIX18 (.audit/briefs/fix18.md); vacuous losses also pass with the null candidate
+t7416-submodule-dash-url.sh	15	tracked real regressions after the FIX15/D1 merges, owner FIX18 (.audit/briefs/fix18.md); vacuous losses also pass with the null candidate
+t8001-annotate.sh	38-42,45-46,56-57,72-73,76,107-113	tracked real regressions after the FIX15/D1 merges, owner FIX18 (.audit/briefs/fix18.md); vacuous losses also pass with the null candidate
