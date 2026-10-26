@@ -1,10 +1,10 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ori_core::config::Config;
+use ori_core::config::{Config, is_true};
 use ori_core::date::{Date, format_date_with_tz};
 use ori_core::object::typed::Commit;
 use ori_core::repo::Repository;
@@ -2738,6 +2738,9 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
     if options.graph && pretty.starts_with("format:") && output.ends_with(b"\n") {
         output.pop();
     }
+    if log_color_enabled(&parsed, &repo)? {
+        output = colorize_log_headers(output);
+    }
     if let Some(path) = diff_options
         .as_ref()
         .and_then(|options| options.output.as_ref())
@@ -3313,6 +3316,74 @@ fn show_non_commit_objects(repo: &Repository, parsed: &ParsedArgs) -> Result<Opt
         }
     }
     Ok(Some(output))
+}
+
+fn log_color_enabled(parsed: &ParsedArgs, repo: &Repository) -> Result<bool> {
+    let config = Config::read_all(Some(repo))?;
+    let mut choice = None;
+    for option in &parsed.options {
+        match option.name.as_str() {
+            "color" => {
+                let value = option
+                    .value
+                    .as_deref()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("always");
+                choice = Some(match value.to_ascii_lowercase().as_str() {
+                    "always" | "true" | "yes" | "on" => true,
+                    "auto" => {
+                        io::stdout().is_terminal() || std::env::var_os("GIT_PAGER_IN_USE").is_some()
+                    }
+                    "never" | "false" | "no" | "off" => false,
+                    _ => return Err(Error::fatal(format!("invalid color value: {value}"))),
+                });
+            }
+            "no-color" => choice = Some(false),
+            _ => (),
+        }
+    }
+    let enabled = choice.unwrap_or_else(|| match config.value("color.ui").unwrap_or("auto") {
+        "always" => true,
+        "never" | "false" => false,
+        "auto" => io::stdout().is_terminal() || std::env::var_os("GIT_PAGER_IN_USE").is_some(),
+        value => is_true(value),
+    });
+    if std::env::var_os("GIT_PAGER_IN_USE").is_some()
+        && config
+            .value("color.pager")
+            .is_some_and(|value| !is_true(value))
+    {
+        return Ok(false);
+    }
+    Ok(enabled)
+}
+
+fn colorize_log_headers(output: Vec<u8>) -> Vec<u8> {
+    let mut colored = Vec::with_capacity(output.len() + 16);
+    let mut at = 0;
+    while at < output.len() {
+        let end = output[at..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(output.len(), |offset| at + offset + 1);
+        let line = &output[at..end];
+        if line.starts_with(b"commit ") {
+            colored.extend_from_slice(b"\x1b[33m");
+            colored.extend_from_slice(line);
+            if line.ends_with(b"\n") {
+                colored.splice(
+                    colored.len() - 1..colored.len() - 1,
+                    b"\x1b[m".iter().copied(),
+                );
+            } else {
+                colored.extend_from_slice(b"\x1b[m");
+            }
+        } else {
+            colored.extend_from_slice(line);
+        }
+        at = end;
+    }
+    colored
 }
 
 fn default_abbreviation_length(repo: &Repository) -> Result<usize> {

@@ -9,8 +9,10 @@ mod env {
     }
 }
 use std::ffi::{OsStr, OsString};
+use std::io::{self, IsTerminal, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
+use std::process::{self, Command, Stdio};
 
 use ori_core::config::Config;
 use ori_core::{Error, Result};
@@ -60,6 +62,7 @@ fn run_with_depth(mut args: Vec<OsString>, depth: usize) -> Result<()> {
     let invoked_as_subcommand = command_override.is_some();
     let mut i = 0;
     let mut explicit_version = false;
+    let mut pager_mode = None;
     let mut exec_path_only = false;
     let mut pending_exec_path = None;
     while i < args.len() {
@@ -168,7 +171,11 @@ fn run_with_depth(mut args: Vec<OsString>, depth: usize) -> Result<()> {
             })?;
             env::set_var("GIT_NAMESPACE", value);
             i += 1;
-        } else if matches!(arg.as_str(), "-p" | "--paginate" | "-P" | "--no-pager") {
+        } else if matches!(arg.as_str(), "-p" | "--paginate") {
+            pager_mode = Some(true);
+            i += 1;
+        } else if matches!(arg.as_str(), "-P" | "--no-pager") {
+            pager_mode = Some(false);
             i += 1;
         } else if arg == "--no-replace-objects" {
             env::set_var("GIT_NO_REPLACE_OBJECTS", "1");
@@ -256,6 +263,9 @@ fn run_with_depth(mut args: Vec<OsString>, depth: usize) -> Result<()> {
         }
     }
     if is_builtin(&command) {
+        if let Some(pager) = selected_pager(&command, &command_args, pager_mode)? {
+            return run_with_pager(&pager, || cmd::dispatch(&command, &command_args));
+        }
         return cmd::dispatch(&command, &command_args);
     }
     if let Some(alias) = find_alias(&command) {
@@ -293,6 +303,14 @@ fn run_with_depth(mut args: Vec<OsString>, depth: usize) -> Result<()> {
         argv.extend(expanded);
         return run_with_depth(argv, depth + 1);
     }
+    let exec_path = env::var_os("GIT_EXEC_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(executable_dir);
+    let external = exec_path.join(format!("git-{command}"));
+    if !invoked_as_subcommand && external.is_file() {
+        let status = Command::new(external).args(command_args).status()?;
+        return Err(Error::Exit(status.code().unwrap_or(1), String::new()));
+    }
     Err(Error::Exit(
         1,
         format!("git: '{command}' is not a git command. See 'git --help'."),
@@ -307,6 +325,146 @@ fn executable_dir() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_default()
+}
+
+fn selected_pager(
+    command: &str,
+    args: &[OsString],
+    forced: Option<bool>,
+) -> Result<Option<String>> {
+    if !io::stdout().is_terminal() || forced == Some(false) {
+        return Ok(None);
+    }
+    let repo = ori_core::repo::Repository::discover().ok();
+    let config = Config::read_all(repo.as_ref())?;
+    let command_setting = config.value(&format!("pager.{command}"));
+    let mut command_pager = None;
+    let command_enabled = if let Some(setting) = command_setting {
+        if let Ok(boolean) = ori_core::config::canonical_bool(setting) {
+            boolean == "true"
+        } else {
+            command_pager = Some(setting.to_owned());
+            true
+        }
+    } else {
+        false
+    };
+    let enabled = if forced == Some(true) {
+        true
+    } else if command_setting.is_some() {
+        command_enabled
+    } else {
+        default_pager_command(command, args)
+            || config
+                .value("pager.default")
+                .is_some_and(ori_core::config::is_true)
+    };
+    if !enabled {
+        return Ok(None);
+    }
+    let from_environment = std::env::var("GIT_PAGER").ok();
+    if from_environment.as_deref() == Some("") {
+        return Ok(None);
+    }
+    let configured = command_pager
+        .or_else(|| config.value("core.pager").map(str::to_owned))
+        .or_else(|| std::env::var("PAGER").ok());
+    let pager = from_environment
+        .or(configured)
+        .unwrap_or_else(|| "less".to_owned());
+    if pager.is_empty()
+        || ori_core::config::canonical_bool(&pager).is_ok_and(|value| value == "false")
+    {
+        return Ok(None);
+    }
+    Ok(Some(pager))
+}
+
+fn default_pager_command(command: &str, args: &[OsString]) -> bool {
+    let args = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    match command {
+        "log" | "show" | "diff" | "grep" | "blame" | "shortlog" | "notes" => true,
+        "rev-list" | "status" | "commit" | "mv" | "add" | "rm" => false,
+        "tag" => {
+            !args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "-a" | "-s" | "-u" | "--annotate" | "--sign"))
+                && (args.is_empty()
+                    || args.iter().any(|arg| {
+                        matches!(
+                            arg.as_str(),
+                            "-l" | "--list"
+                                | "--contains"
+                                | "--no-contains"
+                                | "--merged"
+                                | "--no-merged"
+                        )
+                    }))
+        }
+        "branch" => !args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--edit-description" | "--set-upstream-to" | "-u" | "-d" | "-D" | "-m" | "-M"
+            )
+        }),
+        "config" => {
+            !args.iter().any(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "--edit" | "-e" | "--get" | "--get-regexp" | "--get-all"
+                )
+            }) || args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--get-urlmatch" | "--list" | "-l"))
+        }
+        _ => false,
+    }
+}
+
+fn run_with_pager(pager: &str, run: impl FnOnce() -> Result<()>) -> Result<()> {
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(pager)
+        .stdin(Stdio::piped())
+        .env("GIT_PAGER_IN_USE", "true")
+        .env(
+            "LESS",
+            std::env::var_os("LESS").unwrap_or_else(|| "FRX".into()),
+        )
+        .env("LV", std::env::var_os("LV").unwrap_or_else(|| "-c".into()))
+        .spawn()?;
+    let pipe = child.stdin.as_ref().expect("piped pager stdin").as_raw_fd();
+    let saved_stdout = unsafe { libc::dup(libc::STDOUT_FILENO) };
+    if saved_stdout < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if unsafe { libc::dup2(pipe, libc::STDOUT_FILENO) } < 0 {
+        let error = io::Error::last_os_error();
+        unsafe {
+            libc::close(saved_stdout);
+        }
+        return Err(error.into());
+    }
+    let result = run();
+    let _ = io::stdout().flush();
+    let restore_result = unsafe { libc::dup2(saved_stdout, libc::STDOUT_FILENO) };
+    unsafe {
+        libc::close(saved_stdout);
+    }
+    drop(child.stdin.take());
+    let pager_status = child.wait()?;
+    if restore_result < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    result?;
+    if pager_status.success() {
+        Ok(())
+    } else {
+        Err(Error::Exit(pager_status.code().unwrap_or(1), String::new()))
+    }
 }
 fn absolute_from_cwd(value: &str) -> Result<PathBuf> {
     let path = PathBuf::from(value);
