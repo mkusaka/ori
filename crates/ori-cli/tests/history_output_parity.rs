@@ -219,3 +219,16 @@ fn configured_abbreviation_is_shared_by_history_diff_and_describe() {
     t.both("repo", &["diff", "HEAD~", "HEAD"]);
     t.both("repo", &["describe", "--tags", "HEAD"]);
 }
+
+#[test]
+fn suppressed_merge_diff_keeps_one_line_formats_compact() {
+    let t = repository_with_merge();
+    for args in [
+        vec!["show", "-s", "--format=%s", "HEAD", "HEAD^"],
+        vec!["show", "-s", "--format=%s", "HEAD"],
+        vec!["show", "--oneline", "-s", "HEAD", "HEAD^"],
+        vec!["show", "-s", "HEAD", "HEAD^"],
+    ] {
+        t.both("repo", &args);
+    }
+}

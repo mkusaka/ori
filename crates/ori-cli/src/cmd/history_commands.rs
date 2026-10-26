@@ -3045,7 +3045,14 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
                 output.extend_from_slice(&diff);
             }
         }
-        if show && commit.parents.len() > 1 && merge_mode == MergeDiffMode::Off {
+        if show
+            && commit.parents.len() > 1
+            && merge_mode == MergeDiffMode::Off
+            && !empty_format
+            && pretty != "oneline"
+            && !pretty.starts_with("format:")
+            && !pretty.starts_with("tformat:")
+        {
             while output.ends_with(b"\n\n\n") {
                 output.pop();
             }
