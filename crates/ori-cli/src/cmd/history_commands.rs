@@ -258,6 +258,107 @@ const WALK_OPTIONS: &[Opt] = &[
     ),
     Opt::boolean(None, "patch-with-stat", false, "synonym for -p --stat"),
     Opt::boolean(None, "patch-with-raw", false, "synonym for -p --raw"),
+    Opt::boolean(Some('c'), "combined", false, "show combined diff"),
+    Opt::boolean(None, "cc", false, "show dense combined diff"),
+    Opt::boolean(
+        None,
+        "combined-all-paths",
+        false,
+        "show paths for all parents",
+    ),
+    Opt::optional(None, "word-diff", "mode", false, "show word diff"),
+    Opt::string(
+        None,
+        "word-diff-regex",
+        "regex",
+        false,
+        "use regex to define words",
+    ),
+    Opt::optional(None, "color-words", "regex", false, "show color word diff"),
+    Opt::optional(None, "color", "when", false, "show colored diff"),
+    Opt::boolean(None, "no-color", false, "turn off colored diff"),
+    Opt::optional(None, "color-moved", "mode", false, "color moved lines"),
+    Opt::string(
+        None,
+        "color-moved-ws",
+        "mode",
+        false,
+        "ignore whitespace in moved lines",
+    ),
+    Opt::boolean(
+        None,
+        "function-context",
+        false,
+        "show whole function context",
+    ),
+    Opt::boolean(None, "ext-diff", false, "allow external diff helpers"),
+    Opt::boolean(None, "no-ext-diff", false, "disallow external diff helpers"),
+    Opt::boolean(None, "textconv", false, "allow text conversion filters"),
+    Opt::boolean(
+        None,
+        "no-textconv",
+        false,
+        "disallow text conversion filters",
+    ),
+    Opt::optional(
+        None,
+        "relative",
+        "path",
+        false,
+        "show paths relative to subdirectory",
+    ),
+    Opt::string(
+        None,
+        "line-prefix",
+        "prefix",
+        false,
+        "prepend a prefix to every line",
+    ),
+    Opt::string(
+        None,
+        "rotate-to",
+        "path",
+        false,
+        "show the change for path first",
+    ),
+    Opt::string(None, "skip-to", "path", false, "skip output until path"),
+    Opt::string(
+        Some('O'),
+        "order-file",
+        "file",
+        false,
+        "control the order of files",
+    ),
+    Opt::string(
+        None,
+        "stat-width",
+        "width",
+        false,
+        "generate diffstat with given width",
+    ),
+    Opt::string(
+        None,
+        "stat-name-width",
+        "width",
+        false,
+        "generate diffstat with given name width",
+    ),
+    Opt::string(None, "stat-count", "count", false, "limit diffstat lines"),
+    Opt::string(None, "output", "file", false, "output to a specific file"),
+    Opt::optional(
+        None,
+        "dirstat",
+        "params",
+        false,
+        "show directory statistics",
+    ),
+    Opt::integer(
+        None,
+        "stat-graph-width",
+        "width",
+        false,
+        "set diffstat graph width",
+    ),
     Opt::optional(
         None,
         "date",
@@ -1258,6 +1359,7 @@ pub fn log(parsed: ParsedArgs, show: bool) -> Result<()> {
             }
         });
         output.extend_from_slice(marker.as_bytes());
+        let commit_output_start = output.len();
         let pretty = options.pretty.as_deref().unwrap_or("medium");
         render_commit(
             &mut output,
@@ -1272,11 +1374,14 @@ pub fn log(parsed: ParsedArgs, show: bool) -> Result<()> {
                 .collect(),
             now,
         )?;
-        if !output.ends_with(b"\n") {
+        if output.len() > commit_output_start && !output.ends_with(b"\n") {
             output.push(b'\n');
         }
         if let Some(diff_options) = &diff_options {
-            if diff_options.patch && !output.ends_with(b"\n\n") {
+            if output.len() > commit_output_start
+                && diff_options.patch
+                && !output.ends_with(b"\n\n")
+            {
                 output.push(b'\n');
             }
             let paths = options
@@ -1292,7 +1397,14 @@ pub fn log(parsed: ParsedArgs, show: bool) -> Result<()> {
             )?);
         }
     }
-    io::stdout().write_all(&output)?;
+    if let Some(path) = diff_options
+        .as_ref()
+        .and_then(|options| options.output.as_ref())
+    {
+        ori_core::config::write_lockfile(path, &output)?;
+    } else {
+        io::stdout().write_all(&output)?;
+    }
     Ok(())
 }
 

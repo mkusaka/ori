@@ -1,10 +1,13 @@
 //! Diff-family command parsing and byte-oriented output formatting.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
+use std::rc::Rc;
 
 use ori_core::diff::{self, Algorithm, DiffOptions, DiffResult, Whitespace};
 use ori_core::hash::HashKind;
@@ -51,14 +54,19 @@ pub(super) const OPTIONS: &[Opt] = &[
     spec(None, "histogram", ValueKind::Flag),
     spec(None, "word-diff", ValueKind::Optional),
     spec(None, "word-diff-regex", ValueKind::Required),
+    spec(None, "color-words", ValueKind::Optional),
+    spec(None, "color-moved", ValueKind::Optional),
+    spec(None, "color-moved-ws", ValueKind::Required),
     spec(None, "inter-hunk-context", ValueKind::Required),
     spec(None, "cached", ValueKind::Flag),
     spec(None, "cc", ValueKind::Flag),
+    spec(None, "combined-all-paths", ValueKind::Flag),
     spec(None, "color", ValueKind::Optional),
     spec(None, "diff-filter", ValueKind::Required),
     spec(None, "dst-prefix", ValueKind::Required),
     spec(None, "exit-code", ValueKind::Flag),
     spec(None, "full-index", ValueKind::Flag),
+    spec(None, "function-context", ValueKind::Flag),
     spec(None, "find-copies-harder", ValueKind::Flag),
     spec(None, "ignore-blank-lines", ValueKind::Flag),
     spec(None, "ignore-cr-at-eol", ValueKind::Flag),
@@ -67,6 +75,9 @@ pub(super) const OPTIONS: &[Opt] = &[
     spec(None, "name-status", ValueKind::Flag),
     spec(None, "no-color", ValueKind::Flag),
     spec(None, "no-ext-diff", ValueKind::Flag),
+    spec(None, "ext-diff", ValueKind::Flag),
+    spec(None, "textconv", ValueKind::Flag),
+    spec(None, "no-textconv", ValueKind::Flag),
     spec(None, "no-index", ValueKind::Flag),
     spec(None, "no-prefix", ValueKind::Flag),
     spec(None, "no-renames", ValueKind::Flag),
@@ -75,6 +86,8 @@ pub(super) const OPTIONS: &[Opt] = &[
     spec(None, "patch-with-stat", ValueKind::Flag),
     spec(None, "raw", ValueKind::Flag),
     spec(None, "relative", ValueKind::Optional),
+    spec(None, "rotate-to", ValueKind::Required),
+    spec(None, "skip-to", ValueKind::Required),
     spec(None, "root", ValueKind::Flag),
     spec(None, "shortstat", ValueKind::Flag),
     spec(None, "check", ValueKind::Flag),
@@ -85,6 +98,9 @@ pub(super) const OPTIONS: &[Opt] = &[
     spec(None, "stat-count", ValueKind::Required),
     spec(None, "stat-name-width", ValueKind::Required),
     spec(None, "stat-width", ValueKind::Required),
+    spec(None, "stat-graph-width", ValueKind::Required),
+    spec(None, "dirstat-by-file", ValueKind::Optional),
+    spec(None, "cumulative", ValueKind::Flag),
     spec(None, "summary", ValueKind::Flag),
     spec(None, "text", ValueKind::Flag),
     spec(None, "no-commit-id", ValueKind::Flag),
@@ -92,6 +108,8 @@ pub(super) const OPTIONS: &[Opt] = &[
     spec(None, "dirstat", ValueKind::Optional),
     spec(None, "ignore-matching-lines", ValueKind::Required),
     spec(None, "ignore-submodules", ValueKind::Optional),
+    spec(None, "output", ValueKind::Required),
+    spec(None, "line-prefix", ValueKind::Required),
 ];
 
 const fn spec(short: Option<char>, long: &'static str, value: ValueKind) -> Opt {
@@ -118,12 +136,21 @@ const fn spec(short: Option<char>, long: &'static str, value: ValueKind) -> Opt 
 enum Format {
     Patch,
     Raw,
+    Dirstat,
     NameOnly,
     NameStatus,
     Stat,
     Numstat,
     Shortstat,
     Summary,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WordDiffMode {
+    None,
+    Plain,
+    Color,
+    Porcelain,
 }
 
 #[derive(Clone, Debug)]
@@ -142,7 +169,9 @@ pub struct RenderOptions {
     inter_hunk_context: usize,
     algorithm: Algorithm,
     algorithm_explicit: bool,
-    word_diff: bool,
+    word_diff: WordDiffMode,
+    word_regex: Option<Vec<u8>>,
+    word_regex_explicit: bool,
     whitespace: Whitespace,
     ignore_blank_lines: bool,
     ignore_matching_lines: Vec<Vec<u8>>,
@@ -157,12 +186,31 @@ pub struct RenderOptions {
     stat_width: usize,
     stat_name_width: Option<usize>,
     stat_count: Option<usize>,
+    stat_graph_width: Option<usize>,
+    dirstat: Option<String>,
     order_file: Option<PathBuf>,
+    rotate_to: Option<Vec<u8>>,
+    skip_to: Option<Vec<u8>>,
+    relative: Option<Option<Vec<u8>>>,
+    line_prefix: Option<Vec<u8>>,
+    pub output: Option<PathBuf>,
+    function_context: bool,
+    combined: bool,
+    combined_dense: bool,
+    combined_all_paths: bool,
+    color: Option<String>,
+    color_moved: Option<String>,
+    color_moved_ws: Option<String>,
+    external_diff: bool,
+    no_external_diff: bool,
+    textconv: bool,
+    textconv_explicit: bool,
     explicit_format: bool,
     raw_worktree_zero: bool,
     check: bool,
     submodule: bool,
     submodule_format: Option<String>,
+    external_exit_status: Rc<Cell<Option<i32>>>,
     ignore_submodules: Option<String>,
     pickaxe: Option<(bool, Vec<u8>)>,
 }
@@ -184,7 +232,9 @@ impl Default for RenderOptions {
             inter_hunk_context: 0,
             algorithm: Algorithm::Myers,
             algorithm_explicit: false,
-            word_diff: false,
+            word_diff: WordDiffMode::None,
+            word_regex: None,
+            word_regex_explicit: false,
             whitespace: Whitespace::Exact,
             ignore_blank_lines: false,
             ignore_matching_lines: Vec::new(),
@@ -199,12 +249,31 @@ impl Default for RenderOptions {
             stat_width: 80,
             stat_name_width: None,
             stat_count: None,
+            stat_graph_width: None,
+            dirstat: None,
             order_file: None,
+            rotate_to: None,
+            skip_to: None,
+            relative: None,
+            line_prefix: None,
+            output: None,
+            function_context: false,
+            combined: false,
+            combined_dense: false,
+            combined_all_paths: false,
+            color: None,
+            color_moved: None,
+            color_moved_ws: None,
+            external_diff: false,
+            no_external_diff: false,
+            textconv: true,
+            textconv_explicit: false,
             explicit_format: false,
             raw_worktree_zero: false,
             check: false,
             submodule: false,
             submodule_format: None,
+            external_exit_status: Rc::new(Cell::new(None)),
             ignore_submodules: None,
             pickaxe: None,
         }
@@ -294,8 +363,32 @@ fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
                         out.render.algorithm = Algorithm::Histogram;
                         out.render.algorithm_explicit = true;
                     }
-                    "word-diff" => out.render.word_diff = value != Some("none"),
-                    "word-diff-regex" => out.render.word_diff = true,
+                    "word-diff" => {
+                        out.render.word_diff = match value.unwrap_or("plain") {
+                            "plain" => WordDiffMode::Plain,
+                            "color" => WordDiffMode::Color,
+                            "porcelain" => WordDiffMode::Porcelain,
+                            "none" => WordDiffMode::None,
+                            other => return Err(usage(format!("invalid word-diff mode: {other}"))),
+                        };
+                    }
+                    "word-diff-regex" => {
+                        out.render.word_diff = WordDiffMode::Plain;
+                        out.render.word_regex = value.map(|v| v.as_bytes().to_vec());
+                        out.render.word_regex_explicit = true;
+                    }
+                    "color-words" => {
+                        out.render.word_diff = WordDiffMode::Color;
+                        out.render.word_regex = value.map(|v| v.as_bytes().to_vec());
+                        out.render.word_regex_explicit = value.is_some();
+                        if out.render.color.is_none() {
+                            out.render.color = Some("always".to_owned());
+                        }
+                    }
+                    "color-moved" => {
+                        out.render.color_moved = Some(value.unwrap_or("zebra").to_owned())
+                    }
+                    "color-moved-ws" => out.render.color_moved_ws = value.map(str::to_owned),
                     "ignore-space-change" => out.render.whitespace = Whitespace::IgnoreChange,
                     "ignore-all-space" => out.render.whitespace = Whitespace::IgnoreAll,
                     "ignore-space-at-eol" => out.render.whitespace = Whitespace::IgnoreSpaceAtEol,
@@ -305,7 +398,13 @@ fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
                         .render
                         .ignore_matching_lines
                         .push(value.unwrap_or("").as_bytes().to_vec()),
-                    "combined" | "cc" | "separate" => {}
+                    "combined" => out.render.combined = true,
+                    "cc" => {
+                        out.render.combined = true;
+                        out.render.combined_dense = true;
+                    }
+                    "combined-all-paths" => out.render.combined_all_paths = true,
+                    "separate" => {}
                     "patch" => {
                         out.render.format = Format::Patch;
                         out.render.patch = true;
@@ -342,8 +441,25 @@ fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
                     }
                     "cached" | "staged" => out.cached = true,
                     "no-index" => out.no_index = true,
-                    "no-ext-diff" => {}
-                    "color" | "no-color" => {}
+                    "no-ext-diff" => {
+                        out.render.external_diff = false;
+                        out.render.no_external_diff = true;
+                    }
+                    "ext-diff" => {
+                        out.render.external_diff = true;
+                        out.render.no_external_diff = false;
+                    }
+                    "textconv" => {
+                        out.render.textconv = true;
+                        out.render.textconv_explicit = true;
+                    }
+                    "no-textconv" => {
+                        out.render.textconv = false;
+                        out.render.textconv_explicit = true;
+                    }
+                    "color" => out.render.color = Some(value.unwrap_or("auto").to_owned()),
+                    "no-color" => out.render.color = Some("never".to_owned()),
+                    "function-context" => out.render.function_context = true,
                     "diff-filter" => out.render.diff_filter = value.map(|s| s.as_bytes().to_vec()),
                     "dst-prefix" => {
                         out.render.dst_prefix = value.unwrap_or("b/").as_bytes().to_vec()
@@ -400,7 +516,11 @@ fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
                         out.render.ignore_submodules = Some(value.unwrap_or("all").to_owned())
                     }
                     "no-prefix" => out.render.no_prefix = true,
-                    "relative" => {}
+                    "relative" => out.render.relative = Some(value.map(|v| v.as_bytes().to_vec())),
+                    "rotate-to" => out.render.rotate_to = value.map(|v| v.as_bytes().to_vec()),
+                    "skip-to" => out.render.skip_to = value.map(|v| v.as_bytes().to_vec()),
+                    "line-prefix" => out.render.line_prefix = value.map(|v| v.as_bytes().to_vec()),
+                    "output" => out.render.output = value.map(PathBuf::from),
                     "root" => out.root = true,
                     "no-commit-id" => out.no_commit_id = true,
                     "stdin" => out.stdin = true,
@@ -409,12 +529,27 @@ fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
                         out.render.stat_name_width = Some(require_usize("--stat-name-width")?)
                     }
                     "stat-width" => out.render.stat_width = require_usize("--stat-width")?,
+                    "stat-graph-width" => {
+                        out.render.stat_graph_width = Some(require_usize("--stat-graph-width")?)
+                    }
                     "order-file" => out.render.order_file = value.map(PathBuf::from),
                     "dirstat" => {
-                        out.render.format = Format::Stat;
+                        out.render.format = Format::Dirstat;
                         out.render.patch = false;
                         out.render.explicit_format = true;
+                        out.render.dirstat = Some(value.unwrap_or("").to_owned());
                     }
+                    "dirstat-by-file" => {
+                        out.render.format = Format::Dirstat;
+                        out.render.patch = false;
+                        out.render.explicit_format = true;
+                        out.render.dirstat = Some(format!("files,{}", value.unwrap_or("")));
+                    }
+                    "cumulative" => out
+                        .render
+                        .dirstat
+                        .get_or_insert_with(String::new)
+                        .push_str(",cumulative"),
                     _ => {}
                 }
             }
@@ -492,6 +627,40 @@ fn apply_diff_config(repo: &Repository, render: &mut RenderOptions) -> Result<()
             ))
         })?;
     }
+    if let Some(value) = config.value("diff.statWidth") {
+        render.stat_width = value.parse().unwrap_or(render.stat_width);
+    }
+    if render.stat_graph_width.is_none()
+        && let Some(value) = config.value("diff.statGraphWidth")
+    {
+        render.stat_graph_width = value.parse().ok();
+    }
+    if render.stat_name_width.is_none()
+        && let Some(value) = config.value("diff.statNameWidth")
+    {
+        render.stat_name_width = value.parse().ok();
+    }
+    if render.stat_count.is_none()
+        && let Some(value) = config.value("diff.statCount")
+    {
+        render.stat_count = value.parse().ok();
+    }
+    if render.word_regex.is_none()
+        && let Some(value) = config.value("diff.wordRegex")
+    {
+        render.word_regex = Some(value.as_bytes().to_vec());
+    }
+    if render.color.is_none()
+        && let Some(value) = config
+            .value("color.diff")
+            .or_else(|| config.value("color.ui"))
+    {
+        render.color = Some(if ori_core::config::is_true(value) {
+            "always".to_owned()
+        } else {
+            value.to_owned()
+        });
+    }
     if !render.algorithm_explicit
         && let Some(value) = config.value("diff.algorithm")
     {
@@ -542,6 +711,15 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
     let repo = Repository::discover()?;
     classify_positionals(&mut parsed, command, &repo);
     apply_diff_config(&repo, &mut parsed.render)?;
+    if !parsed.render.no_external_diff
+        && !parsed.render.external_diff
+        && matches!(command, Command::Diff)
+    {
+        parsed.render.external_diff = true;
+    }
+    if matches!(command, Command::Tree) && !parsed.render.textconv_explicit {
+        parsed.render.textconv = false;
+    }
     if matches!(command, Command::Diff) && parsed.render.submodule_format.is_none() {
         parsed.render.submodule_format = ori_core::config::Config::read_all(Some(&repo))?
             .value("diff.submodule")
@@ -574,6 +752,12 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
     let options = apply_pathspec(&repo, &parsed, changes)?;
     changes = options;
     let mut render = parsed.render.clone();
+    if let Some(relative) = &render.relative {
+        let base = relative
+            .as_ref()
+            .map_or_else(|| repo_prefix(&repo).0, Clone::clone);
+        relativize_changes(&mut changes, &base);
+    }
     render.raw_full = default == Format::Raw && !render.abbrev_explicit;
     if matches!(command, Command::Files | Command::Index | Command::Tree)
         && !render.explicit_format
@@ -616,19 +800,32 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
         );
     }
     order_changes(&mut changes, render.order_file.as_deref())?;
+    rotate_changes(
+        &mut changes,
+        render.rotate_to.as_deref(),
+        render.skip_to.as_deref(),
+    )?;
     changes = filter_changes(changes, render.diff_filter.as_deref());
     render.raw_worktree_zero = matches!(command, Command::Files)
         || matches!(command, Command::Index) && !parsed.cached
         || matches!(command, Command::Diff) && parsed.revisions.is_empty() && !parsed.cached;
-    let mut output = if render.submodule_format.as_deref() == Some("log") {
-        submodule_worktree_notes(
-            &repo,
-            render.ignore_submodules.as_deref().unwrap_or("untracked"),
-        )?
-    } else {
-        Vec::new()
-    };
-    output.extend(render_changes(&repo, &changes, &render)?);
+    let mut output =
+        if matches!(command, Command::Tree) && render.combined && parsed.revisions.len() == 1 {
+            let oid = ori_core::revision::resolve(&repo, &parsed.revisions[0])?;
+            let commit = ori_core::revision::read_commit(&repo, oid)?;
+            render_combined_commit_diff(&repo, &commit, &render, &parsed.paths)?
+        } else {
+            let mut output = if render.submodule_format.as_deref() == Some("log") {
+                submodule_worktree_notes(
+                    &repo,
+                    render.ignore_submodules.as_deref().unwrap_or("untracked"),
+                )?
+            } else {
+                Vec::new()
+            };
+            output.extend(render_changes(&repo, &changes, &render)?);
+            output
+        };
     if matches!(command, Command::Tree) && parsed.revisions.len() == 1 && !parsed.no_commit_id {
         let oid = ori_core::revision::resolve(&repo, &parsed.revisions[0])?;
         let mut prefixed = format!("{oid}\n").into_bytes();
@@ -641,8 +838,16 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
         Vec::new()
     };
     if !render.quiet {
-        io::stdout().write_all(&check_output)?;
-        io::stdout().write_all(&output)?;
+        let mut emitted = check_output.clone();
+        emitted.extend_from_slice(&output);
+        if let Some(prefix) = &render.line_prefix {
+            emitted = prefix_lines(&emitted, prefix);
+        }
+        if let Some(path) = &render.output {
+            ori_core::config::write_lockfile(path, &emitted)?;
+        } else {
+            io::stdout().write_all(&emitted)?;
+        }
     }
     if matches!(command, Command::Tree)
         && parsed.stdin
@@ -659,6 +864,15 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
     }
     if render.submodule && changes.is_empty() && (render.exit_code || render.quiet) {
         return Err(Error::Exit(1, String::new()));
+    }
+    if (render.exit_code || render.quiet)
+        && let Some(status) = render.external_exit_status.get()
+    {
+        return if status == 0 {
+            Ok(())
+        } else {
+            Err(Error::Exit(1, String::new()))
+        };
     }
     if render.exit_code && !changes.is_empty() {
         return Err(Error::Exit(1, String::new()));
@@ -1424,6 +1638,118 @@ fn order_changes(changes: &mut [DiffChange], order: Option<&Path>) -> Result<()>
     Ok(())
 }
 
+fn rotate_changes(
+    changes: &mut Vec<DiffChange>,
+    rotate: Option<&[u8]>,
+    skip: Option<&[u8]>,
+) -> Result<()> {
+    if let Some(target) = rotate {
+        let Some(index) = changes.iter().position(|change| change.path() == target) else {
+            return Err(Error::fatal(format!(
+                "No such path '{}' in the diff",
+                String::from_utf8_lossy(target)
+            )));
+        };
+        changes.rotate_left(index);
+    }
+    if let Some(target) = skip {
+        let Some(index) = changes.iter().position(|change| change.path() == target) else {
+            return Err(Error::fatal(format!(
+                "No such path '{}' in the diff",
+                String::from_utf8_lossy(target)
+            )));
+        };
+        changes.drain(..index);
+    }
+    Ok(())
+}
+
+fn relativize_changes(changes: &mut Vec<DiffChange>, prefix: &[u8]) {
+    if prefix.is_empty() {
+        return;
+    }
+    let mut prefix = prefix.to_vec();
+    while prefix.last() == Some(&b'/') {
+        prefix.pop();
+    }
+    let mut slash_prefix = prefix.clone();
+    slash_prefix.push(b'/');
+    changes.retain_mut(|change| {
+        let mut included = false;
+        for entry in [&mut change.old, &mut change.new].into_iter().flatten() {
+            if entry.path == prefix {
+                entry.path.clear();
+                included = true;
+            } else if let Some(relative) = entry.path.strip_prefix(slash_prefix.as_slice()) {
+                entry.path = relative.to_vec();
+                included = true;
+            }
+        }
+        included
+    });
+}
+
+fn prefix_lines(input: &[u8], prefix: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(input.len());
+    for line in input.split_inclusive(|byte| *byte == b'\n') {
+        output.extend_from_slice(prefix);
+        output.extend_from_slice(line);
+    }
+    output
+}
+
+fn render_dirstat(output: &mut Vec<u8>, changes: &[DiffChange], options: &RenderOptions) {
+    let value = options.dirstat.as_deref().unwrap_or("");
+    let mut by_files = false;
+    let mut cumulative = false;
+    let mut threshold = 3.0_f64;
+    for part in value.split(',').filter(|part| !part.is_empty()) {
+        match part {
+            "files" => by_files = true,
+            "cumulative" => cumulative = true,
+            "noncumulative" => cumulative = false,
+            "lines" | "changes" => by_files = false,
+            _ => {
+                if let Ok(number) = part.parse::<f64>() {
+                    threshold = number;
+                }
+            }
+        }
+    }
+    let mut totals = BTreeMap::<Vec<u8>, usize>::new();
+    let mut total = 0usize;
+    for change in changes {
+        let weight = if by_files {
+            1
+        } else {
+            let (added, deleted) = change_counts(change);
+            added.parse::<usize>().unwrap_or(0) + deleted.parse::<usize>().unwrap_or(0)
+        };
+        total += weight;
+        let path = change.path();
+        for (index, byte) in path.iter().enumerate() {
+            if *byte == b'/' {
+                *totals.entry(path[..=index].to_vec()).or_default() += weight;
+                if !cumulative {
+                    break;
+                }
+            }
+        }
+    }
+    if total == 0 {
+        return;
+    }
+    for (path, weight) in totals {
+        let percent = weight as f64 * 100.0 / total as f64;
+        if percent + f64::EPSILON < threshold {
+            continue;
+        }
+        output.extend_from_slice(format!("{percent:6.1}% ").as_bytes());
+        output.extend_from_slice(&quote_path(&path, false));
+        output.push(b'\n');
+    }
+}
+
 fn effective_change(change: &DiffChange, options: &RenderOptions) -> bool {
     let (Some(old), Some(new)) = (&change.old, &change.new) else {
         return true;
@@ -1681,9 +2007,17 @@ fn render_changes_with_hash(
     let mut output = Vec::new();
     match options.format {
         Format::Patch => {
-            for change in changes {
+            for (index, change) in changes.iter().enumerate() {
                 if options.patch {
-                    render_patch(&mut output, hash, change, options, repo)?;
+                    render_patch(
+                        &mut output,
+                        hash,
+                        change,
+                        options,
+                        repo,
+                        index + 1,
+                        changes.len(),
+                    )?;
                 }
             }
         }
@@ -1692,11 +2026,20 @@ fn render_changes_with_hash(
                 render_raw(&mut output, hash, change, options);
             }
             if options.patch {
-                for change in changes {
-                    render_patch(&mut output, hash, change, options, repo)?;
+                for (index, change) in changes.iter().enumerate() {
+                    render_patch(
+                        &mut output,
+                        hash,
+                        change,
+                        options,
+                        repo,
+                        index + 1,
+                        changes.len(),
+                    )?;
                 }
             }
         }
+        Format::Dirstat => render_dirstat(&mut output, changes, options),
         Format::NameOnly => {
             for change in changes {
                 output.extend_from_slice(&quote_path(change.path(), options.nul));
@@ -1719,8 +2062,16 @@ fn render_changes_with_hash(
         Format::Stat | Format::Shortstat => {
             render_stat(&mut output, changes, options);
             if options.patch {
-                for change in changes {
-                    render_patch(&mut output, hash, change, options, repo)?;
+                for (index, change) in changes.iter().enumerate() {
+                    render_patch(
+                        &mut output,
+                        hash,
+                        change,
+                        options,
+                        repo,
+                        index + 1,
+                        changes.len(),
+                    )?;
                 }
             }
         }
@@ -1730,7 +2081,280 @@ fn render_changes_with_hash(
             }
         }
     }
+    if options.patch && color_enabled(options, repo) {
+        output = colorize_diff(output, options, repo)?;
+    }
     Ok(output)
+}
+
+fn color_enabled(options: &RenderOptions, repo: Option<&Repository>) -> bool {
+    let configured = options.color.clone().or_else(|| {
+        let repo = repo?;
+        let config = ori_core::config::Config::read_all(Some(repo)).ok()?;
+        config
+            .value("color.diff")
+            .or_else(|| config.value("color.ui"))
+            .map(str::to_owned)
+    });
+    match configured
+        .as_deref()
+        .unwrap_or("auto")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "always" | "true" | "yes" | "on" | "1" => true,
+        "never" | "false" | "no" | "off" | "0" => false,
+        _ => io::stdout().is_terminal(),
+    }
+}
+
+fn colorize_diff(
+    input: Vec<u8>,
+    options: &RenderOptions,
+    repo: Option<&Repository>,
+) -> Result<Vec<u8>> {
+    let config = repo
+        .map(|repo| ori_core::config::Config::read_all(Some(repo)))
+        .transpose()?;
+    let style = |slot: &str, default: &str| {
+        config
+            .as_ref()
+            .and_then(|config| config.value(&format!("color.diff.{slot}")))
+            .unwrap_or(default)
+            .to_owned()
+    };
+    let meta = color_open(&style("meta", "bold"));
+    let frag = color_open(&style("frag", "cyan"));
+    let old = color_open(&style("old", "red"));
+    let new = color_open(&style("new", "green"));
+    let old_moved = color_open(&style("oldMoved", "bold magenta"));
+    let new_moved = color_open(&style("newMoved", "bold cyan"));
+    let (moved_old, moved_new) = options.color_moved.as_ref().map_or_else(
+        || {
+            (
+                std::collections::BTreeSet::new(),
+                std::collections::BTreeSet::new(),
+            )
+        },
+        |_| {
+            color_moved_lines(
+                &input,
+                options.color_moved_ws.as_deref().unwrap_or("default"),
+            )
+        },
+    );
+    let mut output = Vec::with_capacity(input.len() + input.len() / 3);
+    for line in input.split_inclusive(|byte| *byte == b'\n') {
+        if line.contains(&0x1b) {
+            output.extend_from_slice(line);
+            continue;
+        }
+        let body = line.strip_suffix(b"\n").unwrap_or(line);
+        let moved_key = if body.first().is_some_and(|byte| matches!(byte, b'+' | b'-')) {
+            Some(normalize_moved_line(
+                &body[1..],
+                options.color_moved_ws.as_deref().unwrap_or("default"),
+            ))
+        } else {
+            None
+        };
+        let color = if body.starts_with(b"@@") {
+            Some(&frag)
+        } else if body.starts_with(b"diff ")
+            || body.starts_with(b"index ")
+            || body.starts_with(b"old mode ")
+            || body.starts_with(b"new mode ")
+            || body.starts_with(b"new file mode ")
+            || body.starts_with(b"deleted file mode ")
+            || body.starts_with(b"similarity index ")
+            || body.starts_with(b"rename ")
+            || body.starts_with(b"copy ")
+            || body.starts_with(b"--- ")
+            || body.starts_with(b"+++ ")
+        {
+            Some(&meta)
+        } else if body.starts_with(b"+") && !body.starts_with(b"+++") {
+            Some(
+                if moved_key
+                    .as_ref()
+                    .is_some_and(|key| moved_new.contains(key))
+                {
+                    &new_moved
+                } else {
+                    &new
+                },
+            )
+        } else if body.starts_with(b"-") && !body.starts_with(b"---") {
+            Some(
+                if moved_key
+                    .as_ref()
+                    .is_some_and(|key| moved_old.contains(key))
+                {
+                    &old_moved
+                } else {
+                    &old
+                },
+            )
+        } else {
+            None
+        };
+        if body.starts_with(b"+") && !body.starts_with(b"+++") {
+            let added_color = color.unwrap_or(&new);
+            output.extend_from_slice(added_color);
+            output.push(b'+');
+            output.extend_from_slice(b"\x1b[m");
+            output.extend_from_slice(added_color);
+            output.extend_from_slice(&body[1..]);
+            output.extend_from_slice(b"\x1b[m");
+        } else if body.starts_with(b" ")
+            || options.word_diff == WordDiffMode::Color && color.is_none() && !body.is_empty()
+        {
+            output.extend_from_slice(body);
+            output.extend_from_slice(b"\x1b[m");
+        } else if let Some(color) = color {
+            output.extend_from_slice(color);
+            output.extend_from_slice(body);
+            output.extend_from_slice(b"\x1b[m");
+        } else if options.word_diff == WordDiffMode::Plain {
+            output.extend_from_slice(&color_plain_word_markers(body, &old, &new));
+        } else {
+            output.extend_from_slice(body);
+        }
+        if line.ends_with(b"\n") {
+            output.push(b'\n');
+        }
+    }
+    Ok(output)
+}
+
+fn color_moved_lines(
+    input: &[u8],
+    whitespace: &str,
+) -> (
+    std::collections::BTreeSet<Vec<u8>>,
+    std::collections::BTreeSet<Vec<u8>>,
+) {
+    let mut deleted = BTreeMap::<Vec<u8>, usize>::new();
+    let mut added = BTreeMap::<Vec<u8>, usize>::new();
+    for line in input.split(|byte| *byte == b'\n') {
+        if line.starts_with(b"-") && !line.starts_with(b"---") {
+            *deleted
+                .entry(normalize_moved_line(&line[1..], whitespace))
+                .or_default() += 1;
+        } else if line.starts_with(b"+") && !line.starts_with(b"+++") {
+            *added
+                .entry(normalize_moved_line(&line[1..], whitespace))
+                .or_default() += 1;
+        }
+    }
+    let mut old = std::collections::BTreeSet::new();
+    let mut new = std::collections::BTreeSet::new();
+    for (line, count) in deleted {
+        if added.get(&line).is_some_and(|added| *added > 0) && count > 0 {
+            old.insert(line.clone());
+            new.insert(line);
+        }
+    }
+    (old, new)
+}
+
+fn normalize_moved_line(line: &[u8], whitespace: &str) -> Vec<u8> {
+    match whitespace {
+        "ignore-all-space" => line
+            .iter()
+            .copied()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect(),
+        "allow-indentation-change" => line
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace())
+            .map_or_else(Vec::new, |start| line[start..].to_vec()),
+        _ => {
+            let mut output = Vec::with_capacity(line.len());
+            let mut in_space = false;
+            for byte in line {
+                if byte.is_ascii_whitespace() {
+                    if !in_space {
+                        output.push(b' ');
+                    }
+                    in_space = true;
+                } else {
+                    output.push(*byte);
+                    in_space = false;
+                }
+            }
+            output
+        }
+    }
+}
+
+fn color_open(style: &str) -> Vec<u8> {
+    let mut codes = Vec::new();
+    for word in style.split_whitespace() {
+        let code = match word.to_ascii_lowercase().as_str() {
+            "bold" => Some("1"),
+            "dim" | "faint" => Some("2"),
+            "ul" | "underline" => Some("4"),
+            "blink" => Some("5"),
+            "reverse" => Some("7"),
+            "strike" => Some("9"),
+            "black" => Some("30"),
+            "red" => Some("31"),
+            "green" => Some("32"),
+            "yellow" => Some("33"),
+            "blue" => Some("34"),
+            "magenta" => Some("35"),
+            "cyan" => Some("36"),
+            "white" => Some("37"),
+            "brightblack" => Some("90"),
+            "brightred" => Some("91"),
+            "brightgreen" => Some("92"),
+            "brightyellow" => Some("93"),
+            "brightblue" => Some("94"),
+            "brightmagenta" => Some("95"),
+            "brightcyan" => Some("96"),
+            "brightwhite" => Some("97"),
+            _ => None,
+        };
+        if let Some(code) = code {
+            codes.push(code);
+        }
+    }
+    if codes.is_empty() {
+        Vec::new()
+    } else {
+        format!("\x1b[{}m", codes.join(";")).into_bytes()
+    }
+}
+
+fn color_plain_word_markers(line: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+    let mut output = Vec::new();
+    let mut at = 0;
+    while at < line.len() {
+        if line[at..].starts_with(b"[-")
+            && let Some(end) = line[at + 2..].windows(2).position(|pair| pair == b"-]")
+        {
+            output.extend_from_slice(old);
+            output.extend_from_slice(b"[-");
+            output.extend_from_slice(&line[at + 2..at + 2 + end]);
+            output.extend_from_slice(b"-]");
+            output.extend_from_slice(b"\x1b[m");
+            at += end + 4;
+        } else if line[at..].starts_with(b"{+")
+            && let Some(end) = line[at + 2..].windows(2).position(|pair| pair == b"+}")
+        {
+            output.extend_from_slice(new);
+            output.extend_from_slice(b"{+");
+            output.extend_from_slice(&line[at + 2..at + 2 + end]);
+            output.extend_from_slice(b"+}");
+            output.extend_from_slice(b"\x1b[m");
+            at += end + 4;
+        } else {
+            output.push(line[at]);
+            at += 1;
+        }
+    }
+    output
 }
 
 fn render_submodule_diff(
@@ -1877,12 +2501,178 @@ fn render_submodule_log(out: &mut Vec<u8>, repo: &Repository, change: &DiffChang
     Ok(())
 }
 
+fn diff_driver(repo: &Repository, path: &[u8]) -> Result<Option<String>> {
+    match repo.worktree_attribute(path, b"diff")? {
+        ori_core::attributes::AttributeValue::Value(driver) if !driver.is_empty() => {
+            Ok(Some(String::from_utf8_lossy(&driver).into_owned()))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn diff_function_pattern(repo: &Repository, path: &[u8]) -> Result<Option<Vec<u8>>> {
+    let Some(driver) = diff_driver(repo, path)? else {
+        return Ok(None);
+    };
+    let config = ori_core::config::Config::read_all(Some(repo))?;
+    Ok(config
+        .value(&format!("diff.{driver}.xfuncname"))
+        .map(|value| value.as_bytes().to_vec()))
+}
+
+fn diff_word_regex(repo: &Repository, path: &[u8]) -> Result<Option<Vec<u8>>> {
+    let Some(driver) = diff_driver(repo, path)? else {
+        return Ok(None);
+    };
+    let config = ori_core::config::Config::read_all(Some(repo))?;
+    Ok(config
+        .value(&format!("diff.{driver}.wordRegex"))
+        .map(|value| value.as_bytes().to_vec()))
+}
+
+fn run_external_diff(
+    output: &mut Vec<u8>,
+    repo: &Repository,
+    change: &DiffChange,
+    old: Option<&DiffEntry>,
+    new: Option<&DiffEntry>,
+    options: &RenderOptions,
+    path_position: (usize, usize),
+) -> Result<bool> {
+    let (path_counter, path_total) = path_position;
+    let config = ori_core::config::Config::read_all(Some(repo))?;
+    let driver = diff_driver(repo, change.path())?;
+    let attribute_command = driver
+        .as_deref()
+        .and_then(|name| config.value(&format!("diff.{name}.command")));
+    if driver.is_none()
+        && matches!(
+            repo.worktree_attribute(change.path(), b"diff")?,
+            ori_core::attributes::AttributeValue::Unset
+        )
+    {
+        let left = old.map_or(&[][..], |entry| entry.path.as_slice());
+        let right = new.map_or(left, |entry| entry.path.as_slice());
+        output.extend_from_slice(b"Binary files ");
+        output.extend_from_slice(&prefixed_path(left, true, &RenderOptions::default()));
+        output.extend_from_slice(b" and ");
+        output.extend_from_slice(&prefixed_path(right, false, &RenderOptions::default()));
+        output.extend_from_slice(b" differ\\n");
+        return Ok(true);
+    }
+    let command = attribute_command
+        .map(str::to_owned)
+        .or_else(|| std::env::var("GIT_EXTERNAL_DIFF").ok())
+        .or_else(|| config.value("diff.external").map(str::to_owned));
+    let Some(command) = command else {
+        return Ok(false);
+    };
+    static NEXT_TEMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let temp = std::env::temp_dir().join(format!(
+        "ori-diff-{}-{}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    fs::create_dir(&temp)?;
+    let old_file = temp.join("old");
+    let new_file = temp.join("new");
+    fs::write(
+        &old_file,
+        old.map_or(&[][..], |entry| entry.data.as_slice()),
+    )?;
+    fs::write(
+        &new_file,
+        new.map_or(&[][..], |entry| entry.data.as_slice()),
+    )?;
+    let null = ObjectId::null(repo.hash).to_hex();
+    let old_oid = old.map_or_else(|| null.clone(), |entry| entry.oid.to_hex());
+    let new_oid = new.map_or_else(|| null.clone(), |entry| entry.oid.to_hex());
+    let old_mode = old.map_or(0, |entry| entry.mode);
+    let new_mode = new.map_or(0, |entry| entry.mode);
+    let invocation = format!("{command} \"$@\"");
+    let status = ProcessCommand::new("sh")
+        .arg("-c")
+        .arg(invocation)
+        .arg("git")
+        .arg(os_string(change.path()))
+        .arg(&old_file)
+        .arg(old_oid)
+        .arg(format!("{old_mode:06o}"))
+        .arg(&new_file)
+        .arg(new_oid)
+        .arg(format!("{new_mode:06o}"))
+        .env("GIT_DIFF_PATH_COUNTER", path_counter.to_string())
+        .env("GIT_DIFF_PATH_TOTAL", path_total.to_string())
+        .current_dir(repo.worktree.as_deref().unwrap_or(Path::new(".")))
+        .stdin(Stdio::null())
+        .output();
+    let _ = fs::remove_dir_all(&temp);
+    let result = status?;
+    output.extend_from_slice(&result.stdout);
+    if !options.quiet && !result.stderr.is_empty() {
+        io::stderr().write_all(&result.stderr)?;
+    }
+    let trust = std::env::var("GIT_EXTERNAL_DIFF_TRUST_EXIT_CODE")
+        .ok()
+        .is_some_and(|value| ori_core::config::is_true(&value))
+        || driver
+            .as_deref()
+            .and_then(|name| config.value(&format!("diff.{name}.trustExitCode")))
+            .is_some_and(ori_core::config::is_true)
+        || config
+            .value("diff.trustExitCode")
+            .is_some_and(ori_core::config::is_true);
+    let status = result.status.code().unwrap_or(128);
+    if trust && status <= 1 {
+        options.external_exit_status.set(Some(
+            options.external_exit_status.get().unwrap_or(0).max(status),
+        ));
+    } else if !(options.quiet && status <= 1) && !result.status.success() {
+        return Err(Error::fatal("external diff died, stopping at file"));
+    }
+    Ok(true)
+}
+
+fn textconv_blob(repo: &Repository, path: &[u8], data: &[u8]) -> Result<Option<Vec<u8>>> {
+    let Some(driver) = diff_driver(repo, path)? else {
+        return Ok(None);
+    };
+    let config = ori_core::config::Config::read_all(Some(repo))?;
+    let Some(command) = config.value(&format!("diff.{driver}.textconv")) else {
+        return Ok(None);
+    };
+    static NEXT_TEMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "ori-textconv-{}-{}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    fs::write(&path, data)?;
+    let invocation = format!("{command} \"$1\"");
+    let result = ProcessCommand::new("sh")
+        .arg("-c")
+        .arg(invocation)
+        .arg("textconv")
+        .arg(&path)
+        .current_dir(repo.worktree.as_deref().unwrap_or(Path::new(".")))
+        .stdin(Stdio::null())
+        .output();
+    let _ = fs::remove_file(&path);
+    let result = result?;
+    if !result.status.success() {
+        return Err(Error::fatal(format!("textconv filter '{command}' failed")));
+    }
+    Ok(Some(result.stdout))
+}
+
 fn render_patch(
     out: &mut Vec<u8>,
     hash: HashKind,
     change: &DiffChange,
     opt: &RenderOptions,
     repo: Option<&Repository>,
+    path_counter: usize,
+    path_total: usize,
 ) -> Result<()> {
     let mut old = change.old.as_ref();
     let mut new = change.new.as_ref();
@@ -1923,6 +2713,12 @@ fn render_patch(
         |e| e.path.as_slice(),
     );
     let new_path = new.map_or(old_path, |e| e.path.as_slice());
+    if opt.external_diff
+        && let Some(repo) = repo
+        && run_external_diff(out, repo, change, old, new, opt, (path_counter, path_total))?
+    {
+        return Ok(());
+    }
     out.extend_from_slice(b"diff --git ");
     out.extend_from_slice(&prefixed_path(old_path, true, opt));
     out.push(b' ');
@@ -1989,7 +2785,36 @@ fn render_patch(
             .as_bytes(),
         );
     }
-    if old.is_some_and(|e| e.data.contains(&0)) || new.is_some_and(|e| e.data.contains(&0)) {
+    let original_old = old.map_or(&[][..], |e| e.data.as_slice());
+    let original_new = new.map_or(&[][..], |e| e.data.as_slice());
+    let converted = if opt.textconv {
+        if let Some(repo) = repo {
+            Some((
+                old.filter(|entry| entry.mode & 0o170000 != 0o120000)
+                    .map(|entry| textconv_blob(repo, old_path, &entry.data))
+                    .transpose()?
+                    .flatten(),
+                new.filter(|entry| entry.mode & 0o170000 != 0o120000)
+                    .map(|entry| textconv_blob(repo, new_path, &entry.data))
+                    .transpose()?
+                    .flatten(),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (old_data, new_data) =
+        converted
+            .as_ref()
+            .map_or((original_old, original_new), |(old, new)| {
+                (
+                    old.as_deref().unwrap_or(original_old),
+                    new.as_deref().unwrap_or(original_new),
+                )
+            });
+    if old_data.contains(&0) || new_data.contains(&0) {
         out.extend_from_slice(b"Binary files ");
         out.extend_from_slice(&prefixed_path(old_path, true, opt));
         out.extend_from_slice(b" and ");
@@ -1997,10 +2822,11 @@ fn render_patch(
         out.extend_from_slice(b" differ\n");
         return Ok(());
     }
-    let (old_data, new_data) = (
-        old.map_or(&[][..], |e| e.data.as_slice()),
-        new.map_or(&[][..], |e| e.data.as_slice()),
-    );
+    let function_pattern = if let Some(repo) = repo {
+        diff_function_pattern(repo, new_path)?
+    } else {
+        None
+    };
     let line_options = DiffOptions {
         algorithm: opt.algorithm.clone(),
         context: opt.context,
@@ -2008,7 +2834,8 @@ fn render_patch(
         whitespace: opt.whitespace,
         ignore_blank_lines: opt.ignore_blank_lines,
         ignore_matching_lines: opt.ignore_matching_lines.clone(),
-        ..DiffOptions::default()
+        function_context: opt.function_context,
+        function_pattern,
     };
     let DiffResult::Text { patch, .. } = diff::diff(old_data, new_data, &line_options) else {
         out.extend_from_slice(b"Binary files differ\n");
@@ -2031,8 +2858,20 @@ fn render_patch(
         out.extend_from_slice(&prefixed_path(new_path, false, opt));
     }
     out.push(b'\n');
-    if opt.word_diff {
-        out.extend_from_slice(&word_diff_patch(&patch));
+    if opt.word_diff != WordDiffMode::None {
+        let regex = if opt.word_regex_explicit {
+            opt.word_regex.clone()
+        } else if let Some(repo) = repo {
+            diff_word_regex(repo, new_path)?.or_else(|| opt.word_regex.clone())
+        } else {
+            opt.word_regex.clone()
+        };
+        out.extend_from_slice(&word_diff_patch(
+            &patch,
+            opt.word_diff,
+            regex.as_deref(),
+            color_enabled(opt, repo),
+        ));
     } else {
         out.extend_from_slice(&patch);
     }
@@ -2042,7 +2881,12 @@ fn render_patch(
     Ok(())
 }
 
-fn word_diff_patch(patch: &[u8]) -> Vec<u8> {
+fn word_diff_patch(
+    patch: &[u8],
+    mode: WordDiffMode,
+    regex: Option<&[u8]>,
+    colored: bool,
+) -> Vec<u8> {
     let lines = patch
         .split_inclusive(|byte| *byte == b'\n')
         .collect::<Vec<_>>();
@@ -2059,21 +2903,276 @@ fn word_diff_patch(patch: &[u8]) -> Vec<u8> {
             let new = lines[index + 1]
                 .strip_prefix(b"+")
                 .unwrap_or(lines[index + 1]);
-            output.extend_from_slice(b"[-");
-            output.extend_from_slice(old.strip_suffix(b"\n").unwrap_or(old));
-            output.extend_from_slice(b"-]{+");
-            output.extend_from_slice(new.strip_suffix(b"\n").unwrap_or(new));
-            output.extend_from_slice(b"+}");
-            if new.ends_with(b"\n") {
-                output.push(b'\n');
-            }
+            render_word_line(&mut output, old, new, mode, regex, colored);
             index += 2;
+        } else if lines[index].first() == Some(&b'-') && !lines[index].starts_with(b"---") {
+            render_word_line(&mut output, &lines[index][1..], b"", mode, regex, colored);
+            index += 1;
+        } else if lines[index].first() == Some(&b'+') && !lines[index].starts_with(b"+++") {
+            render_word_line(&mut output, b"", &lines[index][1..], mode, regex, colored);
+            index += 1;
+        } else if mode == WordDiffMode::Porcelain && lines[index].first() == Some(&b' ') {
+            render_porcelain_segment(&mut output, b' ', &lines[index][1..]);
+            index += 1;
+        } else if mode == WordDiffMode::Color && lines[index].first() == Some(&b' ') {
+            output.extend_from_slice(&lines[index][1..]);
+            index += 1;
         } else {
             output.extend_from_slice(lines[index]);
             index += 1;
         }
     }
     output
+}
+
+fn render_word_line(
+    output: &mut Vec<u8>,
+    old: &[u8],
+    new: &[u8],
+    mode: WordDiffMode,
+    regex: Option<&[u8]>,
+    colored: bool,
+) {
+    let old_terminated = old.ends_with(b"\n");
+    let new_terminated = new.ends_with(b"\n");
+    let old = old.strip_suffix(b"\n").unwrap_or(old);
+    let new = new.strip_suffix(b"\n").unwrap_or(new);
+    match mode {
+        WordDiffMode::Plain | WordDiffMode::Color => {
+            let fragments = word_diff_fragments(old, new, regex);
+            emit_word_fragments(output, &fragments, mode, colored);
+            if new_terminated || (new.is_empty() && old_terminated) {
+                output.push(b'\n');
+            }
+        }
+        WordDiffMode::Porcelain => {
+            for (kind, bytes) in word_diff_fragments(old, new, regex) {
+                render_porcelain_segment(output, kind, &bytes);
+            }
+            if new_terminated || (new.is_empty() && old_terminated) {
+                output.extend_from_slice(b"~\n");
+            }
+        }
+        WordDiffMode::None => {}
+    }
+}
+
+fn render_porcelain_segment(output: &mut Vec<u8>, marker: u8, bytes: &[u8]) {
+    let mut start = 0;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\n' {
+            output.push(marker);
+            output.extend_from_slice(&bytes[start..index]);
+            output.push(b'\n');
+            output.extend_from_slice(b"~\n");
+            start = index + 1;
+        }
+    }
+    if start < bytes.len() {
+        output.push(marker);
+        output.extend_from_slice(&bytes[start..]);
+        output.push(b'\n');
+    }
+}
+
+fn word_diff_fragments(old: &[u8], new: &[u8], regex: Option<&[u8]>) -> Vec<(u8, Vec<u8>)> {
+    let old_tokens = word_tokens(old, regex);
+    let new_tokens = word_tokens(new, regex);
+    let rows = old_tokens.len() + 1;
+    let cols = new_tokens.len() + 1;
+    if rows.saturating_mul(cols) > 1_000_000 {
+        return vec![(b'-', old.to_vec()), (b'+', new.to_vec())];
+    }
+    let mut lcs = vec![0usize; rows * cols];
+    for i in (0..old_tokens.len()).rev() {
+        for j in (0..new_tokens.len()).rev() {
+            lcs[i * cols + j] = if old_tokens[i] == new_tokens[j] {
+                lcs[(i + 1) * cols + j + 1] + 1
+            } else {
+                lcs[(i + 1) * cols + j].max(lcs[i * cols + j + 1])
+            };
+        }
+    }
+    let mut ops = Vec::<(u8, Vec<u8>)>::new();
+    let (mut i, mut j) = (0, 0);
+    while i < old_tokens.len() || j < new_tokens.len() {
+        if i < old_tokens.len() && j < new_tokens.len() && old_tokens[i] == new_tokens[j] {
+            ops.push((b' ', old_tokens[i].clone()));
+            i += 1;
+            j += 1;
+        } else if i < old_tokens.len()
+            && (j == new_tokens.len() || lcs[(i + 1) * cols + j] >= lcs[i * cols + j + 1])
+        {
+            ops.push((b'-', old_tokens[i].clone()));
+            i += 1;
+        } else {
+            ops.push((b'+', new_tokens[j].clone()));
+            j += 1;
+        }
+    }
+    let mut grouped = Vec::<(u8, Vec<u8>)>::new();
+    for (kind, bytes) in ops {
+        if let Some((last_kind, last)) = grouped.last_mut()
+            && *last_kind == kind
+        {
+            last.extend_from_slice(&bytes);
+        } else {
+            grouped.push((kind, bytes));
+        }
+    }
+    grouped
+}
+
+fn word_tokens(input: &[u8], regex: Option<&[u8]>) -> Vec<Vec<u8>> {
+    let mut matches = Vec::<(usize, usize)>::new();
+    let mut at = 0;
+    while at < input.len() {
+        if let Some(end) = word_match_end(input, at, regex)
+            && end > at
+        {
+            matches.push((at, end));
+            at = end;
+        } else {
+            at += 1;
+        }
+    }
+    if matches.is_empty() {
+        return vec![input.to_vec()];
+    }
+    let mut tokens = Vec::new();
+    let mut cursor = 0;
+    for (start, end) in matches {
+        if cursor < start {
+            tokens.push(input[cursor..start].to_vec());
+        }
+        tokens.push(input[start..end].to_vec());
+        cursor = end;
+    }
+    if cursor < input.len() {
+        tokens.push(input[cursor..].to_vec());
+    }
+    tokens
+}
+
+fn word_match_end(input: &[u8], at: usize, regex: Option<&[u8]>) -> Option<usize> {
+    let pattern = regex.unwrap_or(b"[^[:space:]]+");
+    if pattern == b"[^[:space:]]+" {
+        let mut end = at;
+        while input
+            .get(end)
+            .is_some_and(|byte| !byte.is_ascii_whitespace())
+        {
+            end += 1;
+        }
+        return (end > at).then_some(end);
+    }
+    let (atom_start, atom_end, negate, class) = if pattern.first() == Some(&b'.') {
+        (1, 1, false, false)
+    } else if pattern.first() == Some(&b'[') {
+        let close = pattern.iter().position(|byte| *byte == b']')?;
+        (
+            1 + usize::from(pattern.get(1) == Some(&b'^')),
+            close,
+            pattern.get(1) == Some(&b'^'),
+            true,
+        )
+    } else {
+        return Some(at + 1);
+    };
+    let atom = &pattern[atom_start..atom_end];
+    let matches = |byte: u8| {
+        let hit = if !class {
+            true
+        } else if atom == b":space:" {
+            byte.is_ascii_whitespace()
+        } else if atom == b":alnum:" {
+            byte.is_ascii_alphanumeric()
+        } else if atom == b":alpha:" {
+            byte.is_ascii_alphabetic()
+        } else if atom == b":digit:" {
+            byte.is_ascii_digit()
+        } else if atom.len() == 3 && atom[1] == b'-' {
+            (atom[0]..=atom[2]).contains(&byte)
+        } else {
+            atom.contains(&byte)
+        };
+        hit != negate
+    };
+    if !input.get(at).is_some_and(|byte| matches(*byte)) {
+        return None;
+    }
+    let quantifier = pattern.get(if class { atom_end + 1 } else { 1 }).copied();
+    let repeat = matches!(quantifier, Some(b'+' | b'*'));
+    let min = usize::from(quantifier != Some(b'*'));
+    let mut end = at;
+    while end < input.len() && matches(input[end]) && (repeat || end == at) {
+        end += 1;
+    }
+    (end - at >= min).then_some(end)
+}
+
+fn emit_word_fragments(
+    output: &mut Vec<u8>,
+    fragments: &[(u8, Vec<u8>)],
+    mode: WordDiffMode,
+    colored: bool,
+) {
+    let mut index = 0;
+    while index < fragments.len() {
+        if fragments[index].0 == b' ' {
+            output.extend_from_slice(&fragments[index].1);
+            index += 1;
+            continue;
+        }
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        while index < fragments.len() && fragments[index].0 != b' ' {
+            if fragments[index].0 == b'-' {
+                old.extend_from_slice(&fragments[index].1);
+            } else {
+                new.extend_from_slice(&fragments[index].1);
+            }
+            index += 1;
+        }
+        if !old.is_empty() {
+            if mode == WordDiffMode::Plain {
+                if colored {
+                    output.extend_from_slice(b"\x1b[31m");
+                }
+                output.extend_from_slice(b"[-");
+                output.extend_from_slice(&old);
+                output.extend_from_slice(b"-]");
+                if colored {
+                    output.extend_from_slice(b"\x1b[m");
+                }
+            } else if colored {
+                output.extend_from_slice(b"\x1b[31m");
+                output.extend_from_slice(&old);
+                output.extend_from_slice(b"\x1b[m");
+            } else {
+                output.extend_from_slice(&old);
+            }
+        }
+        if !new.is_empty() {
+            if mode == WordDiffMode::Plain {
+                if colored {
+                    output.extend_from_slice(b"\x1b[32m");
+                }
+                output.extend_from_slice(b"{+");
+                output.extend_from_slice(&new);
+                output.extend_from_slice(b"+}");
+                if colored {
+                    output.extend_from_slice(b"\x1b[m");
+                }
+            } else if colored {
+                output.extend_from_slice(b"\x1b[32m");
+                output.extend_from_slice(&new);
+                output.extend_from_slice(b"\x1b[m");
+            } else {
+                output.extend_from_slice(&new);
+            }
+        }
+    }
 }
 
 fn prefixed_path(path: &[u8], source: bool, opt: &RenderOptions) -> Vec<u8> {
@@ -2285,7 +3384,10 @@ fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
         })
         .max()
         .unwrap_or(0);
-    let name_width = opt.stat_name_width.unwrap_or(natural_name_width);
+    let name_width = opt
+        .stat_name_width
+        .unwrap_or(natural_name_width)
+        .min(natural_name_width);
     let max_value = counts
         .iter()
         .filter_map(|(a, d)| Some(a.parse::<usize>().ok()?.max(d.parse().ok()?)))
@@ -2384,6 +3486,288 @@ fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
     }
 }
 
+fn render_combined_commit_diff(
+    repo: &Repository,
+    commit: &Commit,
+    options: &RenderOptions,
+    paths: &[Vec<u8>],
+) -> Result<Vec<u8>> {
+    if commit.parents.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let parent_trees = commit
+        .parents
+        .iter()
+        .map(|parent| tree_diff::tree_snapshot(repo, &parent.to_hex()))
+        .collect::<Result<Vec<_>>>()?;
+    let result_tree = tree_diff::tree_snapshot(repo, &commit.tree.to_hex())?;
+    let selected_paths = if paths.is_empty() {
+        result_tree
+            .keys()
+            .chain(parent_trees.iter().flat_map(|tree| tree.keys()))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    } else {
+        let (prefix, root) = repo_prefix(repo);
+        let pathspec = Pathspec::parse(
+            paths,
+            &prefix,
+            &root,
+            GlobalPathspecFlags::from_environment(),
+        )?;
+        result_tree
+            .keys()
+            .chain(parent_trees.iter().flat_map(|tree| tree.keys()))
+            .filter(|path| pathspec.match_path(path, None).is_some())
+            .cloned()
+            .collect()
+    };
+    let mut output = Vec::new();
+    for path in selected_paths {
+        let parents = parent_trees
+            .iter()
+            .map(|tree| tree.get(&path))
+            .collect::<Vec<_>>();
+        let result = result_tree.get(&path);
+        if parents.iter().all(|entry| match (entry, result) {
+            (None, None) => true,
+            (Some(old), Some(new)) => old.mode == new.mode && old.data == new.data,
+            _ => false,
+        }) {
+            continue;
+        }
+        if options.format == Format::Raw {
+            let mut statuses = Vec::new();
+            for parent in &parents {
+                statuses.push(if parent.is_none() {
+                    b'A'
+                } else if result.is_none() {
+                    b'D'
+                } else {
+                    b'M'
+                });
+            }
+            output.extend_from_slice(b"::");
+            for (index, parent) in parents.iter().enumerate() {
+                if index > 0 {
+                    output.push(b' ');
+                }
+                output.extend_from_slice(
+                    format!("{:06o}", parent.map_or(0, |entry| entry.mode)).as_bytes(),
+                );
+            }
+            output.push(b' ');
+            output.extend_from_slice(
+                format!("{:06o}", result.map_or(0, |entry| entry.mode)).as_bytes(),
+            );
+            output.push(b' ');
+            for (index, parent) in parents.iter().enumerate() {
+                if index > 0 {
+                    output.push(b' ');
+                }
+                let oid = parent.map_or_else(
+                    || ObjectId::null(repo.hash).to_hex(),
+                    |entry| entry.oid.to_hex(),
+                );
+                output.extend_from_slice(&oid.as_bytes()[..options.abbrev.max(4).min(oid.len())]);
+            }
+            output.extend_from_slice(b" ");
+            let oid = result.map_or_else(
+                || ObjectId::null(repo.hash).to_hex(),
+                |entry| entry.oid.to_hex(),
+            );
+            output.extend_from_slice(&oid.as_bytes()[..options.abbrev.max(4).min(oid.len())]);
+            output.push(b' ');
+            output.extend_from_slice(&statuses);
+            output.push(b'\t');
+            output.extend_from_slice(&quote_path(&path, options.nul));
+            if options.combined_all_paths {
+                for parent in &parents {
+                    output.push(b'\t');
+                    output.extend_from_slice(&quote_path(
+                        parent.map_or(&path, |entry| entry.path.as_slice()),
+                        options.nul,
+                    ));
+                }
+            }
+            output.push(if options.nul { 0 } else { b'\n' });
+            continue;
+        }
+        let result_entry = result;
+        let old_lines = parents
+            .iter()
+            .map(|entry| entry.map_or(&[][..], |entry| entry.data.as_slice()))
+            .map(split_diff_lines)
+            .collect::<Vec<_>>();
+        let new_lines = result_entry.map_or(&[][..], |entry| entry.data.as_slice());
+        let new_lines = split_diff_lines(new_lines);
+        let alignments = old_lines
+            .iter()
+            .map(|old| align_lines(old, &new_lines))
+            .collect::<Vec<_>>();
+        let oid_width = if options.full_index {
+            repo.hash.size() * 2
+        } else {
+            options.abbrev.max(4).min(repo.hash.size() * 2)
+        };
+        let old_oids = parents
+            .iter()
+            .map(|entry| {
+                let oid = entry.map_or_else(
+                    || ObjectId::null(repo.hash).to_hex(),
+                    |entry| entry.oid.to_hex(),
+                );
+                oid[..oid_width].to_owned()
+            })
+            .collect::<Vec<_>>();
+        if options.combined_dense {
+            output.extend_from_slice(b"diff --cc ");
+        } else {
+            output.extend_from_slice(b"diff --combined ");
+        }
+        output.extend_from_slice(&quote_path(&path, false));
+        output.push(b'\n');
+        output.extend_from_slice(b"index ");
+        output.extend_from_slice(old_oids.join(",").as_bytes());
+        output.extend_from_slice(b"..");
+        let result_oid = result_entry.map_or_else(
+            || ObjectId::null(repo.hash).to_hex(),
+            |entry| entry.oid.to_hex(),
+        );
+        output.extend_from_slice(&result_oid.as_bytes()[..oid_width]);
+        output.push(b'\n');
+        if options.combined_all_paths {
+            for parent in &parents {
+                output.extend_from_slice(b"--- ");
+                output.extend_from_slice(&prefixed_path(
+                    parent.map_or(&path, |entry| entry.path.as_slice()),
+                    true,
+                    options,
+                ));
+                output.push(b'\n');
+            }
+        } else {
+            output.extend_from_slice(b"--- ");
+            output.extend_from_slice(&prefixed_path(&path, true, options));
+            output.push(b'\n');
+        }
+        output.extend_from_slice(b"+++ ");
+        output.extend_from_slice(&prefixed_path(&path, false, options));
+        output.push(b'\n');
+        output.extend_from_slice(b"@@@");
+        for lines in &old_lines {
+            output.extend_from_slice(b" -");
+            append_combined_range(&mut output, lines.len());
+        }
+        output.extend_from_slice(b" +");
+        append_combined_range(&mut output, new_lines.len());
+        output.extend_from_slice(b" @@@\n");
+        for (slot, new_line) in new_lines.iter().enumerate() {
+            let mut deleted = Vec::<(Vec<u8>, Vec<u8>)>::new();
+            for (parent_index, (_, by_slot)) in alignments.iter().enumerate() {
+                if let Some(lines) = by_slot.get(slot) {
+                    for line in lines {
+                        if let Some((_, markers)) = deleted.iter_mut().find(|(old, _)| old == line)
+                        {
+                            markers[parent_index] = b'-';
+                        } else {
+                            let mut markers = vec![b' '; parents.len()];
+                            markers[parent_index] = b'-';
+                            deleted.push((line.clone(), markers));
+                        }
+                    }
+                }
+            }
+            for (line, markers) in deleted {
+                output.extend_from_slice(&markers);
+                output.extend_from_slice(&line);
+                output.push(b'\n');
+            }
+            let mut markers = Vec::with_capacity(parents.len());
+            for alignment in &alignments {
+                markers.push(if alignment.0[slot].is_some() {
+                    b' '
+                } else {
+                    b'+'
+                });
+            }
+            output.extend_from_slice(&markers);
+            output.extend_from_slice(new_line);
+            output.push(b'\n');
+        }
+        let slot = new_lines.len();
+        for (parent_index, (_, by_slot)) in alignments.iter().enumerate() {
+            if let Some(lines) = by_slot.get(slot) {
+                for line in lines {
+                    let mut markers = vec![b' '; parents.len()];
+                    markers[parent_index] = b'-';
+                    output.extend_from_slice(&markers);
+                    output.extend_from_slice(line);
+                    output.push(b'\n');
+                }
+            }
+        }
+    }
+    if options.patch && color_enabled(options, Some(repo)) {
+        output = colorize_diff(output, options, Some(repo))?;
+    }
+    Ok(output)
+}
+
+fn split_diff_lines(data: &[u8]) -> Vec<Vec<u8>> {
+    if data.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = data
+        .split(|byte| *byte == b'\n')
+        .map(<[u8]>::to_vec)
+        .collect::<Vec<_>>();
+    if data.ends_with(b"\n") {
+        lines.pop();
+    }
+    lines
+}
+
+fn align_lines(old: &[Vec<u8>], new: &[Vec<u8>]) -> (Vec<Option<usize>>, Vec<Vec<Vec<u8>>>) {
+    let cols = new.len() + 1;
+    let mut lcs = vec![0usize; (old.len() + 1) * cols];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            lcs[i * cols + j] = if old[i] == new[j] {
+                lcs[(i + 1) * cols + j + 1] + 1
+            } else {
+                lcs[(i + 1) * cols + j].max(lcs[i * cols + j + 1])
+            };
+        }
+    }
+    let mut mapping = vec![None; new.len()];
+    let mut deleted = vec![Vec::new(); new.len() + 1];
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        if i < old.len() && j < new.len() && old[i] == new[j] {
+            mapping[j] = Some(i);
+            i += 1;
+            j += 1;
+        } else if i < old.len()
+            && (j == new.len() || lcs[(i + 1) * cols + j] >= lcs[i * cols + j + 1])
+        {
+            deleted[j].push(old[i].clone());
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    (mapping, deleted)
+}
+
+fn append_combined_range(output: &mut Vec<u8>, count: usize) {
+    if count == 0 {
+        output.extend_from_slice(b"0,0");
+    } else {
+        output.extend_from_slice(format!("1,{count}").as_bytes());
+    }
+}
+
 /// Render one commit's tree diff, shared with `log` and `show`.
 pub fn render_commit_diff(
     repo: &Repository,
@@ -2391,6 +3775,15 @@ pub fn render_commit_diff(
     options: &RenderOptions,
     paths: &[Vec<u8>],
 ) -> Result<Vec<u8>> {
+    let mut options = options.clone();
+    apply_diff_config(repo, &mut options)?;
+    if options.combined && commit.parents.len() > 1 {
+        let mut output = render_combined_commit_diff(repo, commit, &options, paths)?;
+        if let Some(prefix) = &options.line_prefix {
+            output = prefix_lines(&output, prefix);
+        }
+        return Ok(output);
+    }
     let after = tree_diff::tree_snapshot(repo, &commit.tree.to_hex())?;
     let before = if let Some(parent) = commit.parents.first() {
         tree_diff::tree_snapshot(repo, &parent.to_hex())?
@@ -2409,6 +3802,12 @@ pub fn render_commit_diff(
         changes.retain(|change| pathspec.match_path(change.path(), None).is_some());
     }
     apply_submodule_ignore(repo, &mut changes, options.ignore_submodules.as_deref())?;
+    if let Some(relative) = &options.relative {
+        let base = relative
+            .as_ref()
+            .map_or_else(|| repo_prefix(repo).0, Clone::clone);
+        relativize_changes(&mut changes, &base);
+    }
     if options.rename_threshold.is_some() {
         tree_diff::detect_renames(
             &mut changes,
@@ -2418,7 +3817,19 @@ pub fn render_commit_diff(
             0,
         );
     }
-    render_changes(repo, &changes, options)
+    order_changes(&mut changes, options.order_file.as_deref())?;
+    rotate_changes(
+        &mut changes,
+        options.rotate_to.as_deref(),
+        options.skip_to.as_deref(),
+    )?;
+    changes = filter_changes(changes, options.diff_filter.as_deref());
+    let output = render_changes(repo, &changes, &options)?;
+    Ok(if let Some(prefix) = &options.line_prefix {
+        prefix_lines(&output, prefix)
+    } else {
+        output
+    })
 }
 
 fn apply_submodule_ignore(
@@ -2497,6 +3908,31 @@ pub fn log_render_options(parsed: &ParsedArgs, show: bool) -> Result<Option<Rend
         "patience",
         "histogram",
         "word-diff",
+        "word-diff-regex",
+        "color-words",
+        "color",
+        "no-color",
+        "color-moved",
+        "color-moved-ws",
+        "combined",
+        "cc",
+        "combined-all-paths",
+        "function-context",
+        "ext-diff",
+        "no-ext-diff",
+        "textconv",
+        "no-textconv",
+        "relative",
+        "line-prefix",
+        "rotate-to",
+        "skip-to",
+        "order-file",
+        "stat-width",
+        "stat-name-width",
+        "stat-count",
+        "stat-graph-width",
+        "dirstat",
+        "output",
         "inter-hunk-context",
     ];
     let mut selected = ParsedArgs::default();
