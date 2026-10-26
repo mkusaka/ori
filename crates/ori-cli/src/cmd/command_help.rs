@@ -90,6 +90,12 @@ const HELP: &[(&str, i32, bool, &str)] = &[
     ),
     ("index-pack", 0, false, include_str!("help/index-pack.txt")),
     ("init", 0, false, include_str!("help/init.txt")),
+    (
+        "interpret-trailers",
+        0,
+        false,
+        include_str!("help/interpret-trailers.txt"),
+    ),
     ("log", 0, false, include_str!("help/log.txt")),
     ("ls-files", 0, false, include_str!("help/ls-files.txt")),
     ("ls-remote", 0, false, include_str!("help/ls-remote.txt")),
@@ -199,6 +205,7 @@ const HELP: &[(&str, i32, bool, &str)] = &[
         false,
         include_str!("help/upload-pack.txt"),
     ),
+    ("var", 0, false, include_str!("help/var.txt")),
     (
         "verify-pack",
         0,
