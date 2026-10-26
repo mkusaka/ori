@@ -20,7 +20,13 @@ use ori_core::{Error, Result};
 const TOP_USAGE: &str = "usage: git [-v | --version] [-h | --help] [-C <path>] [-c <name>=<value>]\n           [--exec-path[=<path>]] [-p | --paginate] [-P | --no-pager]\n           [--no-replace-objects] [--no-optional-locks] [--no-advice]\n           [--bare] [--git-dir=<path>] [--work-tree=<path>] [--namespace=<name>]\n           [--config-env=<name>=<envvar>] <command> [<args>]";
 
 fn main() {
-    match run() {
+    let result = run();
+    ori_core::worktree::shutdown_filter_processes();
+    let diagnostics = ori_core::worktree::take_worktree_diagnostics();
+    if !diagnostics.is_empty() {
+        let _ = io::stderr().write_all(&diagnostics);
+    }
+    match result {
         Ok(()) => process::exit(0),
         Err(Error::UsageHelp(text)) => {
             print!("{text}");
