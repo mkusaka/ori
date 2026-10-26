@@ -68,8 +68,8 @@ pub(super) const OPTIONS: &[Opt] = &[
     ),
     Opt::boolean(Some('l'), "long", false, "show long object names"),
     Opt::boolean(Some('t'), "show-timestamps", false, "show raw timestamps"),
-    Opt::boolean(None, "show-name", false, "show filename in the output"),
-    Opt::boolean(None, "show-number", false, "show line numbers"),
+    Opt::boolean(Some('f'), "show-name", false, "show filename in the output"),
+    Opt::boolean(Some('n'), "show-number", false, "show line numbers"),
     Opt::boolean(
         None,
         "reverse",
@@ -109,6 +109,7 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
         range = parse_range(&value.to_string_lossy()).or(range);
     }
     let mut revision = "HEAD".to_owned();
+    let mut explicit_revision = false;
     let mut revision_range = false;
     let mut reverse_end = None;
     let mut file = None;
@@ -120,6 +121,7 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
             && let Some((start, end)) = arg.split_once("..")
         {
             revision = start.to_owned();
+            explicit_revision = true;
             reverse_end = Some(ori_core::revision::resolve(&repo, end)?);
         } else if !parsed.is_set("reverse")
             && let Some((start, end)) = arg.split_once("..")
@@ -127,12 +129,14 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
             && ori_core::revision::resolve(&repo, end).is_ok()
         {
             revision = end.to_owned();
+            explicit_revision = true;
             revision_range = true;
         } else if let Some(r) = parse_range(&arg) {
             range = Some(r);
         } else if file.is_none() {
             if ori_core::revision::resolve(&repo, &arg).is_ok() {
                 revision_range = arg.contains("..");
+                explicit_revision = true;
                 revision = arg;
             } else {
                 file = Some(arg);
@@ -143,6 +147,15 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
     }
     let file = file.ok_or_else(|| Error::Usage(format!("error: no file specified\n{USAGE}")))?;
     let tip = ori_core::revision::resolve_commit(&repo, &revision)?;
+    let tip_tree = ori_core::revision::read_commit(&repo, tip)?.tree;
+    let lookup = file.strip_prefix("./").unwrap_or(&file);
+    if ori_core::tree_diff::path_entry(&repo, tip_tree, lookup.as_bytes())?.is_none() {
+        return Err(Error::fatal(if explicit_revision {
+            format!("no such path {file} in {revision}")
+        } else {
+            format!("no such path '{file}' in HEAD")
+        }));
+    }
     let config = ori_core::config::Config::read_all(Some(&repo))?;
     let indent_heuristic = config
         .value("diff.indentHeuristic")
@@ -191,7 +204,7 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
         .map(|r| r.1.min(final_lines.len()))
         .unwrap_or(final_lines.len());
     let mut output = Vec::new();
-    let line_width = final_lines.len().to_string().len();
+    let mut rows = Vec::new();
     let mut commits = std::collections::HashMap::<ObjectId, Commit>::new();
     let mut abbreviations = None;
     let mut abbreviation_cache = std::collections::HashMap::<ObjectId, String>::new();
@@ -329,59 +342,126 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
             );
             output.extend_from_slice(line);
             output.push(b'\n');
-        } else if parsed.is_set("show-number") {
-            let hash = abbreviated_oid(
-                &repo,
-                oid,
-                parsed.is_set("long"),
-                commit.parents.is_empty(),
-                parsed.is_set("reverse"),
-                &mut abbreviations,
-                &mut abbreviation_cache,
-            )?;
-            output.extend_from_slice(format!("{hash} {source_line}\t").as_bytes());
-            output.extend_from_slice(line);
-            output.push(b'\n');
         } else {
-            let mut hash = abbreviated_oid(
+            let boundary =
+                commit.parents.is_empty() && !parsed.is_set("root") && !parsed.is_set("reverse");
+            let who = if parsed.is_set("show-email") {
+                format!("<{}>", String::from_utf8_lossy(author_email))
+            } else {
+                String::from_utf8_lossy(author_name).into_owned()
+            };
+            let date = if parsed.is_set("show-timestamps") {
+                format!(
+                    "{} {}",
+                    commit.author.date.timestamp,
+                    timezone(commit.author.date.offset_minutes)
+                )
+            } else {
+                format_date(commit.author.date, "iso", commit.author.date.timestamp)?
+            };
+            rows.push(Row {
+                oid,
+                boundary,
+                path: source_path.to_vec(),
+                source_line,
+                who,
+                date,
+                line_no,
+                content: line.clone(),
+            });
+        }
+    }
+    if !rows.is_empty() {
+        write_rows(&mut output, &rows, &parsed, &target_path, |oid, room| {
+            abbreviated_oid(
                 &repo,
                 oid,
                 parsed.is_set("long"),
-                commit.parents.is_empty(),
+                !room,
                 parsed.is_set("reverse"),
                 &mut abbreviations,
                 &mut abbreviation_cache,
-            )?;
-            if commit.parents.is_empty() && !parsed.is_set("root") && !parsed.is_set("reverse") {
-                hash.insert(0, '^');
-            }
-            output.extend_from_slice(hash.as_bytes());
-            output.push(b' ');
-            output.push(b'(');
-            if parsed.is_set("show-email") {
-                output.extend_from_slice(
-                    format!("<{}>", String::from_utf8_lossy(author_email)).as_bytes(),
-                );
-            } else if !parsed.is_set("short") {
-                output.extend_from_slice(String::from_utf8_lossy(author_name).as_bytes());
-            }
-            if !parsed.is_set("short") {
-                output.push(b' ');
-                let date = if parsed.is_set("show-timestamps") {
-                    commit.author.date.timestamp.to_string()
-                } else {
-                    format_date(commit.author.date, "iso", commit.author.date.timestamp)?
-                };
-                output.extend_from_slice(date.as_bytes());
-                output.push(b' ');
-            }
-            output.extend_from_slice(format!("{source_line:>line_width$}) ").as_bytes());
-            output.extend_from_slice(line);
-            output.push(b'\n');
-        }
+            )
+        })?;
     }
     use std::io::Write;
     std::io::stdout().lock().write_all(&output)?;
+    Ok(())
+}
+
+/// One line of the default (human-readable) output.
+struct Row {
+    oid: ObjectId,
+    boundary: bool,
+    path: Vec<u8>,
+    source_line: usize,
+    who: String,
+    date: String,
+    line_no: usize,
+    content: Vec<u8>,
+}
+
+/// Columns are padded to the widest value among the printed lines. Hashes
+/// leave room for the boundary marker only when some line needs it, and the
+/// file name column appears when asked for or when some line comes from
+/// another path.
+fn write_rows(
+    output: &mut Vec<u8>,
+    rows: &[Row],
+    parsed: &ParsedArgs,
+    target_path: &[u8],
+    mut abbreviate: impl FnMut(ObjectId, bool) -> Result<String>,
+) -> Result<()> {
+    let room = rows.iter().any(|row| row.boundary);
+    let show_name =
+        parsed.is_set("show-name") || rows.iter().any(|row| row.path.as_slice() != target_path);
+    let digits = |value: usize| value.to_string().len();
+    let name_width = rows
+        .iter()
+        .map(|row| String::from_utf8_lossy(&row.path).chars().count())
+        .max()
+        .unwrap_or(0);
+    let source_width = rows
+        .iter()
+        .map(|row| digits(row.source_line))
+        .max()
+        .unwrap_or(1);
+    let who_width = rows
+        .iter()
+        .map(|row| row.who.chars().count())
+        .max()
+        .unwrap_or(0);
+    let line_width = rows
+        .iter()
+        .map(|row| digits(row.line_no))
+        .max()
+        .unwrap_or(1);
+    for row in rows {
+        let mut hash = abbreviate(row.oid, room && !row.boundary)?;
+        if row.boundary {
+            if parsed.is_set("long") {
+                hash.pop();
+            }
+            hash.insert(0, '^');
+        }
+        output.extend_from_slice(hash.as_bytes());
+        if show_name {
+            let path = String::from_utf8_lossy(&row.path);
+            output.extend_from_slice(format!(" {path:<name_width$}").as_bytes());
+        }
+        if parsed.is_set("show-number") {
+            output.extend_from_slice(format!(" {:>source_width$}", row.source_line).as_bytes());
+        }
+        if parsed.is_set("short") {
+            output.push(b' ');
+        } else {
+            let pad = who_width - row.who.chars().count();
+            output.extend_from_slice(format!(" ({}{:pad$} {} ", row.who, "", row.date).as_bytes());
+        }
+        output.extend_from_slice(format!("{:>line_width$}) ", row.line_no).as_bytes());
+        output.extend_from_slice(&row.content);
+        output.push(b'\n');
+    }
     Ok(())
 }
 

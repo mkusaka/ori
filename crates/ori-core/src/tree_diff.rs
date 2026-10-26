@@ -1,5 +1,5 @@
 //! Tree/index/work-tree file queues built on top of the line diff engine.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -93,6 +93,63 @@ pub fn path_entry(
         tree = oid;
     }
     Ok(None)
+}
+
+/// The file deleted between `old_tree` and `new_tree` that `content` was most
+/// likely renamed from, judged by the same similarity score and default 50%
+/// threshold as rename detection in `diff -M`.
+pub fn similar_deleted_path(
+    repo: &Repository,
+    old_tree: ObjectId,
+    new_tree: ObjectId,
+    content: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    let mut old_files = Vec::new();
+    list_files(repo, old_tree, &mut Vec::new(), &mut old_files)?;
+    let mut new_files = Vec::new();
+    list_files(repo, new_tree, &mut Vec::new(), &mut new_files)?;
+    let remaining = new_files
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect::<BTreeSet<_>>();
+    let mut best: Option<(u8, Vec<u8>)> = None;
+    for (path, oid) in old_files {
+        if remaining.contains(&path) {
+            continue;
+        }
+        let score = similarity(&read_blob(repo, oid)?, content);
+        if score >= 50 && best.as_ref().is_none_or(|(held, _)| score > *held) {
+            best = Some((score, path));
+        }
+    }
+    Ok(best.map(|(_, path)| path))
+}
+
+/// Regular files and symlinks under `tree`, in tree order.
+fn list_files(
+    repo: &Repository,
+    tree: ObjectId,
+    prefix: &mut Vec<u8>,
+    out: &mut Vec<(Vec<u8>, ObjectId)>,
+) -> Result<()> {
+    let object = repo.read_object(&tree)?;
+    if object.kind != ObjectKind::Tree {
+        return Err(Error::fatal("not a tree object"));
+    }
+    for entry in Tree::parse(&object.data, repo.hash)?.entries {
+        let old_len = prefix.len();
+        if old_len > 0 {
+            prefix.push(b'/');
+        }
+        prefix.extend_from_slice(&entry.name);
+        match entry.mode & 0o170000 {
+            0o040000 => list_files(repo, entry.oid, prefix, out)?,
+            0o160000 => {}
+            _ => out.push((prefix.clone(), entry.oid)),
+        }
+        prefix.truncate(old_len);
+    }
+    Ok(())
 }
 
 /// Find the first path in a tree that refers to a particular blob. This is

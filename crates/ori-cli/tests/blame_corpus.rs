@@ -135,6 +135,66 @@ fn blame_matches_lines_with_unchanged_tail_dropped() {
     }
 }
 
+/// Three authors with names of different lengths; the file is renamed and
+/// edited in the last commit, so some lines come from the old name.
+fn renamed_history() -> Twin {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"]);
+    let base: String = (1..=12).map(|i| format!("line {i}\n")).collect();
+    commit_file(&t, "a", &base, "base");
+    t.write("repo/a", base.replace("line 3\n", "LINE 3\n"))
+        .fixture("repo", &["add", "a"])
+        .fixture(
+            "repo",
+            &[
+                "commit",
+                "-q",
+                "--author=Bartholomew Longname <b@x>",
+                "-m",
+                "two",
+            ],
+        )
+        .fixture("repo", &["mv", "a", "b"]);
+    t.write(
+        "repo/b",
+        base.replace("line 3\n", "LINE 3\n")
+            .replace("line 9\n", "LINE 9\n"),
+    )
+    .fixture("repo", &["add", "b"])
+    .fixture(
+        "repo",
+        &["commit", "-q", "--author=Cy <c@x>", "-m", "three"],
+    );
+    t
+}
+
+#[test]
+fn renamed_and_edited_file_keeps_lines_from_its_old_name() {
+    let t = renamed_history();
+    t.both("repo", &["blame", "--porcelain", "b"]);
+}
+
+#[test]
+fn default_output_pads_columns_like_git() {
+    let t = renamed_history();
+    for args in [
+        &["blame", "b"][..],
+        &["blame", "-L", "2,4", "b"],
+        &["blame", "-L", "9,9", "b"],
+        &["blame", "-n", "-L", "9,10", "b"],
+        &["blame", "-s", "-n", "b"],
+        &["blame", "-e", "-L", "8,10", "b"],
+        &["blame", "-f", "-L", "9,9", "b"],
+        &["blame", "-t", "-L", "8,9", "b"],
+        &["blame", "-l", "-L", "8,9", "b"],
+        &["blame", "--root", "-L", "8,9", "b"],
+        &["blame", "nothere"],
+        &["blame", "HEAD~1", "--", "b"],
+    ] {
+        t.both("repo", args);
+    }
+}
+
 #[test]
 fn full_git_source_blame_porcelain_matches_reference() {
     if std::env::var("ORI_BLAME_CORPUS").as_deref() != Ok("full") {

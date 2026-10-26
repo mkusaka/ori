@@ -435,17 +435,9 @@ impl FrontierContext<'_> {
                     Some((_, blob)) if blob == content => {}
                     Some(_) => break vec![(current, current_path.clone())],
                     None => {
-                        if let Some(old_path) =
-                            crate::tree_diff::find_blob_path(repo, commit.tree, content)?
-                        {
-                            let source_remains =
-                                crate::tree_diff::path_entry(repo, child_tree, &old_path)?
-                                    .is_some();
-                            if !source_remains || find_copies {
-                                break vec![(current, old_path)];
-                            }
-                        }
-                        break Vec::new();
+                        break rename_source(repo, commit.tree, child_tree, content, find_copies)?
+                            .map(|old_path| vec![(current, old_path)])
+                            .unwrap_or_default();
                     }
                 }
                 known_target = true;
@@ -469,16 +461,12 @@ impl FrontierContext<'_> {
                 }
                 Some(_) => break vec![(current, current_path.clone())],
                 None => {
-                    if let Some(old_path) =
-                        crate::tree_diff::find_blob_path(repo, commits[&parent].tree, content)?
+                    let parent_tree = commits[&parent].tree;
+                    break match rename_source(repo, parent_tree, child_tree, content, find_copies)?
                     {
-                        let source_remains =
-                            crate::tree_diff::path_entry(repo, child_tree, &old_path)?.is_some();
-                        if !source_remains || find_copies {
-                            break vec![(parent, old_path)];
-                        }
-                    }
-                    break vec![(current, current_path.clone())];
+                        Some(old_path) => vec![(parent, old_path)],
+                        None => vec![(current, current_path.clone())],
+                    };
                 }
             }
         };
@@ -558,6 +546,26 @@ fn descendants_first(commits: &BTreeMap<ObjectId, CommitInfo>) -> Vec<ObjectId> 
         }
     }
     order
+}
+
+/// Where `content` lived in `parent_tree` when its path is missing there: an
+/// identical blob that is gone from `child_tree` (or any, when copies are
+/// followed), else the most similar file deleted on the way to `child_tree`.
+fn rename_source(
+    repo: &Repository,
+    parent_tree: ObjectId,
+    child_tree: ObjectId,
+    content: ObjectId,
+    find_copies: bool,
+) -> Result<Option<Vec<u8>>> {
+    if let Some(old_path) = crate::tree_diff::find_blob_path(repo, parent_tree, content)? {
+        let source_remains = crate::tree_diff::path_entry(repo, child_tree, &old_path)?.is_some();
+        if !source_remains || find_copies {
+            return Ok(Some(old_path));
+        }
+    }
+    let data = repo.read_object(&content)?.data;
+    crate::tree_diff::similar_deleted_path(repo, parent_tree, child_tree, &data)
 }
 
 /// Whether commit-graph data (parents and changed-path filters) describes the
