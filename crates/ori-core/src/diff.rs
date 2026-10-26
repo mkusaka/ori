@@ -181,6 +181,7 @@ fn compute_ops_inner<'a>(
         Algorithm::Myers => {
             if options.indent_heuristic
                 && !merge_tiebreak
+                && old_lines.len().max(new_lines.len()) <= 100
                 && (has_repeated_lines(&old_lines, options.whitespace)
                     || has_repeated_lines(&new_lines, options.whitespace))
             {
@@ -291,7 +292,7 @@ fn minimal(old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace) -> Vec<Op> {
     let n = old.len();
     let m = new.len();
     if n.saturating_mul(m) > 4_000_000 {
-        return myers(old, new, mode);
+        return myers_minimal(old, new, mode);
     }
     let mut lcs = vec![vec![0usize; m + 1]; n + 1];
     for i in (0..n).rev() {
@@ -332,6 +333,95 @@ fn minimal(old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace) -> Vec<Op> {
 }
 
 fn myers(old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace) -> Vec<Op> {
+    // Keep the full trace for ordinary files; large histories use the bounded
+    // frontier below to avoid quadratic trace memory.
+    if old.len().max(new.len()) <= 100 {
+        myers_minimal(old, new, mode)
+    } else {
+        myers_segmented(old, new, mode)
+    }
+}
+
+fn myers_segmented(old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace) -> Vec<Op> {
+    let n = old.len();
+    let m = new.len();
+    if n == 0 {
+        return (0..m).map(Op::Insert).collect();
+    }
+    if m == 0 {
+        return (0..n).map(Op::Delete).collect();
+    }
+    // The trace stores a frontier per edit distance, so cap it before
+    // finishing the remaining suffix with the exact minimal matcher.
+    const SEARCH_BUDGET: usize = 256;
+    let max = n + m;
+    let last_distance = SEARCH_BUDGET.min(max);
+    let offset = last_distance as isize + 1;
+    let mut v = vec![0isize; last_distance * 2 + 3];
+    v[(offset + 1) as usize] = 0;
+    let mut trace = Vec::new();
+    let mut endpoint = None;
+    for d in 0..=last_distance {
+        let di = d as isize;
+        for k in (-di..=di).step_by(2) {
+            let index = (offset + k) as usize;
+            let mut x = if k == -di || (k != di && v[index - 1] < v[index + 1]) {
+                v[index + 1]
+            } else {
+                v[index - 1] + 1
+            };
+            let mut y = x - k;
+            while x < n as isize && y < m as isize && same(&old[x as usize], &new[y as usize], mode)
+            {
+                x += 1;
+                y += 1;
+            }
+            v[index] = x;
+            if x >= n as isize && y >= m as isize {
+                endpoint = Some((d, x as usize, y as usize));
+                break;
+            }
+        }
+        trace.push(v.clone());
+        if endpoint.is_some() {
+            break;
+        }
+    }
+    if let Some((distance, x, y)) = endpoint {
+        return backtrack(&trace, distance, x, y, offset);
+    }
+
+    let mut frontier = Vec::new();
+    for (index, x) in v.iter().copied().enumerate() {
+        let k = index as isize - offset;
+        if k.unsigned_abs() > last_distance || (k + last_distance as isize) % 2 != 0 {
+            continue;
+        }
+        let y = x - k;
+        if x < 0 || y < 0 || x as usize > n || y as usize > m {
+            continue;
+        }
+        let progress = x + y;
+        frontier.push((progress as usize, x as usize, y as usize, index));
+    }
+    let furthest = frontier.iter().map(|(progress, _, _, _)| *progress).max();
+    let target_progress = furthest.unwrap_or(0);
+    let best = frontier.into_iter().min_by_key(|(progress, x, _, index)| {
+        (progress.abs_diff(target_progress), usize::MAX - x, *index)
+    });
+    let Some((_, x, y, _)) = best.filter(|(_, x, y, _)| *x > 0 || *y > 0) else {
+        return myers_minimal(old, new, mode);
+    };
+    let mut result = backtrack(&trace, last_distance, x, y, offset);
+    result.extend(
+        myers_minimal(&old[x..], &new[y..], mode)
+            .into_iter()
+            .map(|op| shift_op(op, x, y)),
+    );
+    result
+}
+
+fn myers_minimal(old: &[Line<'_>], new: &[Line<'_>], mode: Whitespace) -> Vec<Op> {
     let n = old.len();
     let m = new.len();
     if n == 0 {

@@ -232,7 +232,6 @@ pub fn describe(parsed: ParsedArgs) -> Result<()> {
     let always = parsed.is_set("always");
     let long = parsed.is_set("long");
     let exact = parsed.is_set("exact-match") || parsed.integer("candidates") == Some(0);
-    let abbrev = parsed.integer("abbrev").unwrap_or(7).max(0) as usize;
     let patterns = parsed
         .values("match")
         .into_iter()
@@ -252,6 +251,10 @@ pub fn describe(parsed: ParsedArgs) -> Result<()> {
         revisions.push("HEAD".into());
     }
     let repo = Repository::discover()?;
+    let abbrev = parsed
+        .integer("abbrev")
+        .map(|length| length.max(0) as usize)
+        .map_or_else(|| repo.abbreviation_length(), Ok)?;
     let refs = repo.enumerate_refs()?;
     for input in revisions {
         let oid = revision::resolve(&repo, &input)?;
