@@ -4140,7 +4140,7 @@ fn format_commit(
             'T' => commit.tree.to_hex(),
             't' => {
                 let tree = commit.tree.to_hex();
-                tree[..7.min(tree.len())].to_owned()
+                tree[..short.len().min(tree.len())].to_owned()
             }
             'P' => commit
                 .parents
@@ -4153,7 +4153,7 @@ fn format_commit(
                 .iter()
                 .map(|id| {
                     let hex = id.to_hex();
-                    hex[..7.min(hex.len())].to_owned()
+                    hex[..short.len().min(hex.len())].to_owned()
                 })
                 .collect::<Vec<_>>()
                 .join(" "),
