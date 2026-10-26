@@ -1311,6 +1311,67 @@ fn advertised_for_ls_remote(
     ori_core::transport::parse_ref_advertisement(&response, hash).map(|(refs, _)| refs)
 }
 
+fn advertised_bundle_uris(
+    url: &str,
+    config: &Config,
+    remote: &str,
+    program: Option<&str>,
+) -> Result<Option<Vec<String>>> {
+    let protocol_v2 = config.value("protocol.version") == Some("2")
+        || env::var("GIT_PROTOCOL")
+            .is_ok_and(|value| value.split(':').any(|part| part == "version=2"));
+    if !protocol_v2 {
+        return Ok(None);
+    }
+    let mut child = spawn_service(url, Service::UploadPack, config, remote, program)?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::fatal("upload-pack did not provide stdout"))?;
+    let mut advertisement = Vec::new();
+    loop {
+        let packet = ori_core::transport::read_packet(&mut stdout)?;
+        let flush = packet == Packet::Flush;
+        advertisement.extend_from_slice(&ori_core::transport::encode_packet(&packet)?);
+        if flush {
+            break;
+        }
+    }
+    let capabilities = ori_core::transport::decode_packets(&advertisement)?;
+    let supports_bundle_uri = capabilities.iter().any(|packet| {
+        matches!(packet, Packet::Data(data) if data.strip_suffix(b"\n").unwrap_or(data) == b"bundle-uri")
+    });
+    if !supports_bundle_uri {
+        drop(child.stdin.take());
+        drop(stdout);
+        let _ = child.wait();
+        return Ok(None);
+    }
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| Error::fatal("upload-pack did not provide stdin"))?;
+    ori_core::transport::write_packet(&mut stdin, &Packet::Data(b"command=bundle-uri\n".to_vec()))?;
+    ori_core::transport::write_packet(&mut stdin, &Packet::Flush)?;
+    let mut pairs = Vec::new();
+    loop {
+        let packet = ori_core::transport::read_packet(&mut stdout)?;
+        if packet == Packet::Flush {
+            break;
+        }
+        if let Packet::Data(data) = packet {
+            let line = std::str::from_utf8(&data)
+                .map_err(|_| Error::fatal("invalid bundle-uri response"))?
+                .trim_end_matches('\n');
+            pairs.push(line.to_owned());
+        }
+    }
+    drop(stdin);
+    drop(stdout);
+    let _ = child.wait();
+    Ok(Some(pairs))
+}
+
 fn write_remote_section(
     repo: &Repository,
     name: &str,
@@ -3995,11 +4056,6 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
             "partial clone filters are not supported by ori",
         ));
     }
-    if parsed.value("bundle-uri").is_some() {
-        return Err(Error::fatal(
-            "bundle URI downloads are not supported by ori",
-        ));
-    }
     let args = positional(&parsed);
     if args.is_empty() || args.len() > 2 {
         return Err(usage(format!("{CLONE_USAGE}\n")));
@@ -4062,7 +4118,16 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
         eprintln!("Cloning into '{destination}'...");
         return Err(error);
     }
-    let remotes = advertised(&url, &config, "", None)?;
+    let remotes = advertised_for_ls_remote(&url, &config, "", None, true)?;
+    let discovered_bundle_uris = if option(&parsed, "bundle-uri").is_none()
+        && config
+            .value("transfer.bundleURI")
+            .is_some_and(ori_core::config::is_true)
+    {
+        advertised_bundle_uris(&url, &config, "", None)?
+    } else {
+        None
+    };
     let default_head = remotes
         .iter()
         .find(|r| r.name == "HEAD")
@@ -4072,6 +4137,23 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
     let branch = option(&parsed, "branch")
         .or(default_head)
         .unwrap_or_else(|| "master".into());
+    let source_hash = remotes
+        .first()
+        .map(|reference| reference.oid.kind())
+        .or_else(|| {
+            let source_path = PathBuf::from(RemoteUrl::parse(&url).ok()?.local_path()?);
+            if source_path.join("HEAD").is_file() {
+                Repository::open(source_path, None)
+                    .ok()
+                    .map(|repo| repo.hash)
+            } else if source_path.join(".git").exists() {
+                Repository::open_worktree(&source_path)
+                    .ok()
+                    .map(|repo| repo.hash)
+            } else {
+                None
+            }
+        });
     let bare = parsed.is_set("bare") || parsed.is_set("mirror");
     let mirror = parsed.is_set("mirror");
     let origin = option(&parsed, "origin").unwrap_or_else(|| "origin".into());
@@ -4080,6 +4162,7 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
         &InitOptions {
             bare,
             branch: Some(branch.clone()),
+            object_format: source_hash,
             template: option(&parsed, "template").map(PathBuf::from),
             shared: parsed
                 .value("shared")
@@ -4125,6 +4208,21 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
     }
     if !clone_config.is_empty() {
         append_config_pairs(&repo, &clone_config)?;
+    }
+    // Import before the local-clone fast path so bundle refs are checked against
+    // only the objects provided by the bundle, as they are during a remote clone.
+    if let Some(bundle_uri) = option(&parsed, "bundle-uri") {
+        if let Some(token) = import_bundle_uri(&repo, &bundle_uri) {
+            append_config_pairs(
+                &repo,
+                &[
+                    ("fetch.bundleURI".into(), bundle_uri),
+                    ("fetch.bundleCreationToken".into(), token.to_string()),
+                ],
+            )?;
+        }
+    } else if let Some(bundle_data) = discovered_bundle_uris {
+        import_advertised_bundle_list(&repo, &bundle_data);
     }
     let depth = parsed
         .integer("depth")
@@ -4270,6 +4368,304 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
     }
     Ok(())
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BundleListMode {
+    All,
+    Any,
+}
+
+#[derive(Clone, Debug)]
+struct BundleListEntry {
+    id: String,
+    uri: Option<String>,
+    creation_token: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct BundleList {
+    mode: BundleListMode,
+    heuristic: Option<String>,
+    entries: Vec<BundleListEntry>,
+}
+
+fn parse_bundle_list(contents: &str) -> std::result::Result<BundleList, String> {
+    let config =
+        Config::parse(contents, "bundle list", "local").map_err(|error| error.to_string())?;
+    let version = config
+        .value("bundle.version")
+        .ok_or_else(|| "bundle list is missing bundle.version".to_owned())?
+        .parse::<u8>()
+        .map_err(|_| "invalid bundle.version".to_owned())?;
+    if version != 1 {
+        return Err(format!("unsupported bundle list version {version}"));
+    }
+    let mode = match config.value("bundle.mode") {
+        Some("all") => BundleListMode::All,
+        Some("any") => BundleListMode::Any,
+        _ => return Err("bundle list has an invalid bundle.mode".into()),
+    };
+    let heuristic = config.value("bundle.heuristic").map(str::to_owned);
+    let mut entries: Vec<BundleListEntry> = Vec::new();
+    for item in &config.entries {
+        if !item.section.eq_ignore_ascii_case("bundle") {
+            continue;
+        }
+        let Some(id) = item.subsection.as_deref() else {
+            continue;
+        };
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(format!("invalid bundle ID '{id}'"));
+        }
+        let index = entries
+            .iter()
+            .position(|entry| entry.id == id)
+            .unwrap_or_else(|| {
+                entries.push(BundleListEntry {
+                    id: id.to_owned(),
+                    uri: None,
+                    creation_token: None,
+                });
+                entries.len() - 1
+            });
+        match item.key.to_ascii_lowercase().as_str() {
+            "uri" => entries[index].uri = item.value.clone().filter(|value| !value.is_empty()),
+            "creationtoken" => {
+                entries[index].creation_token = item
+                    .value
+                    .as_deref()
+                    .and_then(|value| value.parse::<u64>().ok());
+                if item.value.is_some() && entries[index].creation_token.is_none() {
+                    return Err(format!("invalid creationToken for bundle '{id}'"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if entries.is_empty() {
+        return Err("bundle list contains no bundles".into());
+    }
+    Ok(BundleList {
+        mode,
+        heuristic,
+        entries,
+    })
+}
+
+fn bundle_uri_path(uri: &str, base: Option<&Path>) -> std::result::Result<PathBuf, String> {
+    if uri.chars().any(|ch| matches!(ch, '\n' | '\r' | '\0')) {
+        return Err("URI is malformed".into());
+    }
+    let parsed = RemoteUrl::parse(uri).map_err(|error| error.to_string())?;
+    let path = match parsed {
+        RemoteUrl::Local(path) | RemoteUrl::File(path) => PathBuf::from(path),
+        RemoteUrl::Http(_) | RemoteUrl::Https(_) => {
+            return Err("HTTP downloads are unavailable".into());
+        }
+        _ => return Err("unsupported bundle URI transport".into()),
+    };
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(base
+            .map(Path::to_path_buf)
+            .unwrap_or(env::current_dir().map_err(|error| error.to_string())?)
+            .join(path))
+    }
+}
+
+fn warn_bundle_download(uri: &str) {
+    eprintln!("warning: failed to download bundle from URI '{uri}'");
+    eprintln!("warning: failed to fetch objects from bundle URI '{uri}'");
+}
+
+fn import_bundle_refs(repo: &Repository, bundle: &Bundle, uri: &str) -> bool {
+    let refs = match bundle.unbundle(repo) {
+        Ok(refs) => refs,
+        Err(error) => {
+            eprintln!("warning: failed to unbundle bundle from URI '{uri}': {error}");
+            return false;
+        }
+    };
+    if Config::read_all(Some(repo))
+        .ok()
+        .and_then(|config| {
+            config
+                .value("fetch.fsckObjects")
+                .map(ori_core::config::is_true)
+        })
+        .unwrap_or(false)
+    {
+        for (name, oid) in &refs {
+            if let Ok(object) = repo.read_object(oid)
+                && object.kind == ori_core::object::ObjectKind::Commit
+                && commit_missing_email(&object.data)
+            {
+                eprintln!("warning: fsck error in bundle '{uri}': missingEmail in {name}");
+                return false;
+            }
+        }
+    }
+    let mut success = true;
+    for (name, oid) in refs {
+        let Some(suffix) = name.strip_prefix("refs/") else {
+            continue;
+        };
+        let destination = format!("refs/bundles/{suffix}");
+        if repo.read_object(&oid).is_err() {
+            eprintln!("warning: trying to write ref '{destination}' with nonexistent object {oid}");
+            success = false;
+            continue;
+        }
+        let change = RefChange {
+            name: destination.clone(),
+            new_value: Some(RefValue::Oid(oid)),
+            expected: ExpectedValue::Any,
+            verify_only: false,
+            no_deref: true,
+            create_reflog: true,
+        };
+        if let Err(error) = repo.apply_ref_transaction(&[change], Some("clone: from bundle")) {
+            eprintln!("warning: failed to write bundle ref '{destination}': {error}");
+            success = false;
+        }
+    }
+    success
+}
+
+fn commit_missing_email(data: &[u8]) -> bool {
+    data.split(|byte| *byte == b'\n')
+        .take_while(|line| !line.is_empty())
+        .filter(|line| line.starts_with(b"author ") || line.starts_with(b"committer "))
+        .any(|line| {
+            let Some(open) = line.iter().position(|byte| *byte == b'<') else {
+                return true;
+            };
+            !line[open + 1..].contains(&b'>')
+        })
+}
+
+fn import_bundle_uri(repo: &Repository, uri: &str) -> Option<u64> {
+    import_bundle_uri_at(repo, uri, None, 0).1
+}
+
+fn import_bundle_uri_at(
+    repo: &Repository,
+    uri: &str,
+    base: Option<&Path>,
+    depth: usize,
+) -> (bool, Option<u64>) {
+    if depth > 4 {
+        eprintln!("warning: bundle URI list nesting is too deep at '{uri}'");
+        return (false, None);
+    }
+    let path = match bundle_uri_path(uri, base) {
+        Ok(path) => path,
+        Err(_) => {
+            warn_bundle_download(uri);
+            return (false, None);
+        }
+    };
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            warn_bundle_download(uri);
+            return (false, None);
+        }
+    };
+    if let Ok(bundle) = Bundle::parse(&bytes, repo.hash) {
+        return (import_bundle_refs(repo, &bundle, uri), None);
+    }
+    let Ok(contents) = std::str::from_utf8(&bytes) else {
+        eprintln!("warning: bundle URI '{uri}' is not a bundle or bundle list");
+        return (false, None);
+    };
+    let list = match parse_bundle_list(contents) {
+        Ok(list) => list,
+        Err(_) => {
+            eprintln!("warning: bundle URI '{uri}' is not a bundle or bundle list");
+            return (false, None);
+        }
+    };
+    let list_base = path.parent().unwrap_or(Path::new("."));
+    let mut entries = list.entries;
+    if list.heuristic.as_deref() == Some("creationToken") {
+        entries.sort_by_key(|entry| entry.creation_token.unwrap_or(u64::MAX));
+    }
+    let mut successes = 0;
+    let mut complete = true;
+    let mut max_token = None;
+    for entry in &entries {
+        let Some(child_uri) = entry.uri.as_deref() else {
+            eprintln!("warning: bundle '{}' has no URI", entry.id);
+            complete = false;
+            continue;
+        };
+        let (success, _) = import_bundle_uri_at(repo, child_uri, Some(list_base), depth + 1);
+        if success {
+            successes += 1;
+            if let Some(token) = entry.creation_token {
+                max_token = Some(max_token.map_or(token, |current: u64| current.max(token)));
+            }
+        } else {
+            complete = false;
+        }
+        if list.mode == BundleListMode::Any && success {
+            break;
+        }
+    }
+    let success = successes > 0;
+    let token = (success && complete && list.heuristic.as_deref() == Some("creationToken"))
+        .then_some(max_token)
+        .flatten();
+    (success, token)
+}
+
+fn import_advertised_bundle_list(repo: &Repository, pairs: &[String]) {
+    let mut contents = String::from("[bundle]\n");
+    for pair in pairs {
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let Some(key) = name.strip_prefix("bundle.") else {
+            continue;
+        };
+        if let Some((id, field)) = key.split_once('.') {
+            if matches!(field, "uri" | "creationToken" | "filter" | "location") {
+                contents.push_str(&format!(
+                    "[bundle \"{}\"]\n\t{} = {}\n",
+                    escape_config(id),
+                    field,
+                    escape_config(value)
+                ));
+            }
+        } else if matches!(key, "version" | "mode" | "heuristic") {
+            contents.push_str(&format!("\t{} = {}\n", key, escape_config(value)));
+        }
+    }
+    let list = match parse_bundle_list(&contents) {
+        Ok(list) => list,
+        Err(_) => return,
+    };
+    let mut entries = list.entries;
+    if list.heuristic.as_deref() == Some("creationToken") {
+        entries.sort_by_key(|entry| entry.creation_token.unwrap_or(u64::MAX));
+    }
+    for entry in entries {
+        let Some(uri) = entry.uri else {
+            eprintln!("warning: bundle '{}' has no URI", entry.id);
+            continue;
+        };
+        let (success, _) = import_bundle_uri_at(repo, &uri, None, 0);
+        if list.mode == BundleListMode::Any && success {
+            break;
+        }
+    }
+}
+
 fn local_git_helper_target(url: &str) -> Option<&str> {
     let (helper, target) = url.split_once("::")?;
     if helper != "testgit" || target.is_empty() {
@@ -4352,8 +4748,14 @@ fn link_object_files(source: &Path, destination: &Path) -> Result<()> {
         let kind = entry.file_type()?;
         if kind.is_dir() {
             link_object_files(&source_path, &destination_path)?;
-        } else if kind.is_file() && fs::hard_link(&source_path, &destination_path).is_err() {
-            fs::copy(&source_path, &destination_path)?;
+        } else if kind.is_file() {
+            // A bundle may already have written this content-addressed object.
+            if destination_path.exists() {
+                continue;
+            }
+            if fs::hard_link(&source_path, &destination_path).is_err() {
+                fs::copy(&source_path, &destination_path)?;
+            }
         }
     }
     Ok(())

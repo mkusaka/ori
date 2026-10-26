@@ -977,7 +977,7 @@ fn ref_is_hidden_by(config: &Config, keys: &[&str], name: &str) -> bool {
 
 pub fn advertise_upload_pack(repo: &Repository, protocol_v2: bool) -> Result<Vec<u8>> {
     if protocol_v2 {
-        return encode_v2_capabilities(repo.hash);
+        return encode_v2_capabilities(repo);
     }
     let refs = advertised_refs(repo)?;
     let symref = refs
@@ -1046,16 +1046,23 @@ fn validate_advertised_hash(capabilities: &[String], hash: HashKind) -> Result<(
     }
 }
 
-fn encode_v2_capabilities(hash: HashKind) -> Result<Vec<u8>> {
-    encode_packets(&[
+fn encode_v2_capabilities(repo: &Repository) -> Result<Vec<u8>> {
+    let mut packets = vec![
         Packet::Data(b"version 2\n".to_vec()),
         Packet::Data(b"agent=ori/0.1\n".to_vec()),
-        Packet::Data(format!("object-format={}\n", hash_name(hash)).into_bytes()),
+        Packet::Data(format!("object-format={}\n", hash_name(repo.hash)).into_bytes()),
         Packet::Data(b"ls-refs\n".to_vec()),
         Packet::Data(b"fetch=shallow wait-for-done include-tag no-progress ofs-delta\n".to_vec()),
         Packet::Data(b"object-info\n".to_vec()),
-        Packet::Flush,
-    ])
+    ];
+    if Config::read_all(Some(repo))?
+        .value("uploadpack.advertiseBundleURIs")
+        .is_some_and(is_true)
+    {
+        packets.push(Packet::Data(b"bundle-uri\n".to_vec()));
+    }
+    packets.push(Packet::Flush);
+    encode_packets(&packets)
 }
 
 pub fn parse_ref_advertisement(
@@ -1655,6 +1662,7 @@ pub fn serve_upload_pack_v2(repo: &Repository, request: &[u8]) -> Result<Vec<u8>
     match command.as_str() {
         "ls-refs" => serve_ls_refs(repo, &args),
         "object-info" => serve_object_info(repo, &args),
+        "bundle-uri" => serve_bundle_uri(repo),
         "fetch" => {
             args.extend(request_capabilities);
             serve_v2_fetch(repo, &args)
@@ -1663,6 +1671,65 @@ pub fn serve_upload_pack_v2(repo: &Repository, request: &[u8]) -> Result<Vec<u8>
             format!("ERR unsupported command '{command}'\n").into_bytes(),
         )]),
     }
+}
+
+fn serve_bundle_uri(repo: &Repository) -> Result<Vec<u8>> {
+    let config = Config::read_all(Some(repo))?;
+    let mut packets = vec![
+        Packet::Data(
+            format!(
+                "bundle.version={}\n",
+                config.value("bundle.version").unwrap_or("1")
+            )
+            .into_bytes(),
+        ),
+        Packet::Data(
+            format!(
+                "bundle.mode={}\n",
+                config.value("bundle.mode").unwrap_or("all")
+            )
+            .into_bytes(),
+        ),
+    ];
+    if let Some(heuristic) = config.value("bundle.heuristic") {
+        packets.push(Packet::Data(
+            format!("bundle.heuristic={heuristic}\n").into_bytes(),
+        ));
+    }
+    for entry in &config.entries {
+        if !entry.section.eq_ignore_ascii_case("bundle") {
+            continue;
+        }
+        let Some(id) = entry.subsection.as_deref() else {
+            continue;
+        };
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            continue;
+        }
+        let key = entry.key.to_ascii_lowercase();
+        let wire_key = match key.as_str() {
+            "uri" => "uri",
+            "creationtoken" => "creationToken",
+            "filter" => "filter",
+            "location" => "location",
+            _ => continue,
+        };
+        let Some(value) = entry.value.as_deref() else {
+            continue;
+        };
+        if key == "uri" && value.is_empty() {
+            continue;
+        }
+        packets.push(Packet::Data(
+            format!("bundle.{id}.{wire_key}={value}\n").into_bytes(),
+        ));
+    }
+    packets.push(Packet::Flush);
+    encode_packets(&packets)
 }
 
 fn serve_ls_refs(repo: &Repository, args: &[String]) -> Result<Vec<u8>> {
