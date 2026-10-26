@@ -36,6 +36,31 @@ fn interactive_sequence_editor_can_drop_a_pick_and_preserves_state() {
 }
 
 #[test]
+fn interactive_todo_resolves_revision_expressions() {
+    let t = Twin::new();
+    linear_topic(&t);
+    t.write(
+        "repo/revision-editor.sh",
+        b"#!/bin/sh\ncat >\"$1\" <<'EOF'\nedit topic^\npick topic\nEOF\n",
+    )
+    .chmod("repo/revision-editor.sh", 0o755)
+    .fixture(
+        "repo",
+        &["config", "sequence.editor", "./revision-editor.sh"],
+    );
+
+    let git_rebase = t.reference("repo", &["rebase", "-i", "main"]);
+    let ori_rebase = t.candidate("repo", &["rebase", "-i", "main"]);
+    assert_eq!(git_rebase.code, Some(0), "{git_rebase:?}");
+    assert_eq!(ori_rebase.code, Some(0), "{ori_rebase:?}");
+    let git_abort = t.reference("repo", &["rebase", "--abort"]);
+    let ori_abort = t.candidate("repo", &["rebase", "--abort"]);
+    assert_eq!(git_abort.code, Some(0), "{git_abort:?}");
+    assert_eq!(ori_abort.code, Some(0), "{ori_abort:?}");
+    t.assert_same_state("repo");
+}
+
+#[test]
 fn root_rebase_onto_rewrites_root_and_descendants() {
     let t = Twin::new();
     t.fixture("", &["init", "-q", "-b", "main", "repo"])

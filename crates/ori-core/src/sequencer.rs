@@ -219,14 +219,21 @@ impl TodoList {
             .collect()
     }
 
-    /// Resolve abbreviated commit names against a repository before executing
-    /// todo commands. Git's own todo files normally contain seven-character IDs.
+    /// Resolve commit names against a repository before executing todo commands.
+    /// Git's own todo files normally contain abbreviated object IDs, but users
+    /// may also put revision expressions in an edited interactive todo list.
     pub fn resolve_commits(&mut self, repo: &Repository) -> Result<()> {
         for item in &mut self.items {
-            if let Some(prefix) = item.commit_text.take() {
-                let prefix = std::str::from_utf8(&prefix)
-                    .map_err(|_| Error::fatal("invalid abbreviated commit in rebase todo"))?;
-                item.commit = Some(repo.resolve_object_prefix(prefix)?);
+            if let Some(name) = item.commit_text.take() {
+                let name = std::str::from_utf8(&name)
+                    .map_err(|_| Error::fatal("invalid commit in rebase todo"))?;
+                let is_abbreviation = (4..repo.hash.size() * 2).contains(&name.len())
+                    && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+                item.commit = Some(if is_abbreviation {
+                    repo.resolve_object_prefix(name)?
+                } else {
+                    crate::revision::resolve(repo, &format!("{name}^{{commit}}"))?
+                });
             }
         }
         self.source = None;
@@ -312,6 +319,9 @@ fn parse_todo_oid(
     if (4..hash.size() * 2).contains(&name.len())
         && name.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
+        return Ok((None, Some(token.to_vec())));
+    }
+    if !name.is_empty() {
         return Ok((None, Some(token.to_vec())));
     }
     Err(Error::fatal(message))
@@ -465,9 +475,23 @@ impl SequencerState {
         } else {
             remove_state(directory, "message")?;
         }
-        // The merge backend uses the interactive sequencer internally even
-        // for non-interactive rebases; Git recognizes these marker files.
-        write_state(directory, "interactive", b"")?;
+        if self.interactive {
+            write_state(directory, "interactive", b"")?;
+        } else {
+            remove_state(directory, "interactive")?;
+        }
+        let editing = self.interactive
+            && self.current.is_none()
+            && self
+                .done
+                .items
+                .last()
+                .is_some_and(|item| item.action == TodoAction::Edit);
+        if editing {
+            write_state(directory, "amend", b"")?;
+        } else {
+            remove_state(directory, "amend")?;
+        }
         if self.reschedule_failed_exec {
             remove_state(directory, "no-reschedule-failed-exec")?;
         } else {
