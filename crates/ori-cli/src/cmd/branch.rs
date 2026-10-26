@@ -592,25 +592,118 @@ fn list_branches(
         }
         return Ok(());
     }
-    for (full_name, oid) in rows {
-        let name = full_name
-            .strip_prefix("refs/heads/")
-            .or_else(|| full_name.strip_prefix("refs/remotes/"))
-            .unwrap_or(&full_name)
-            .to_owned();
-        let marker = if full_name.starts_with("refs/heads/") && current.as_deref() == Some(&name) {
-            '*'
+    let symbolic_remote_refs = if all || remotes {
+        repo.enumerate_ref_values()?
+            .into_iter()
+            .filter_map(|(name, value)| {
+                let RefValue::Symbolic(target) = value else {
+                    return None;
+                };
+                name.starts_with("refs/remotes/").then_some((name, target))
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let symbolic_names = symbolic_remote_refs
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    rows.retain(|(name, _)| !symbolic_names.contains(name.as_str()));
+    let detached = if current.is_none() && (all || remotes || verbose > 0) {
+        repo.resolve_ref("HEAD").ok().map(|oid| {
+            let text = unique_abbreviation(repo, oid, abbrev).unwrap_or_else(|_| oid.to_string());
+            let has_checkout_reflog = fs::read(repo.git_dir.join("logs/HEAD")).is_ok_and(|log| {
+                log.windows(b"checkout: moving from".len())
+                    .any(|window| window == b"checkout: moving from")
+            });
+            let name = if has_checkout_reflog {
+                format!("(HEAD detached at {text})")
+            } else {
+                "(no branch)".to_owned()
+            };
+            (oid, name, text)
+        })
+    } else {
+        None
+    };
+    let display_name = |full_name: &str| {
+        if let Some(local) = full_name.strip_prefix("refs/heads/") {
+            local.to_owned()
+        } else if let Some(remote) = full_name.strip_prefix("refs/remotes/") {
+            if all {
+                format!("remotes/{remote}")
+            } else {
+                remote.to_owned()
+            }
         } else {
-            ' '
-        };
+            full_name.to_owned()
+        }
+    };
+    let width = rows
+        .iter()
+        .map(|(name, _)| display_name(name).len())
+        .chain(
+            symbolic_remote_refs
+                .iter()
+                .map(|(name, _)| display_name(name).len()),
+        )
+        .chain(detached.iter().map(|(_, name, _)| name.len()))
+        .max()
+        .unwrap_or(0);
+    if let Some((oid, name, oid_text)) = detached {
+        if verbose > 0 {
+            let subject = repo
+                .read_object(&oid)
+                .ok()
+                .filter(|object| object.kind == ObjectKind::Commit)
+                .map(|object| commit_subject(&object.data))
+                .unwrap_or_default();
+            println!("* {name:<width$} {oid_text} {subject}");
+        } else {
+            println!("* {name}");
+        }
+    }
+    let mut remotes = rows
+        .iter()
+        .filter(|(name, _)| name.starts_with("refs/remotes/"))
+        .map(|(name, oid)| (name.clone(), Some(*oid), None::<String>))
+        .collect::<Vec<_>>();
+    remotes.extend(
+        symbolic_remote_refs
+            .into_iter()
+            .map(|(name, target)| (name, None, Some(target))),
+    );
+    remotes.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut ordered_rows = rows
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("refs/heads/"))
+        .map(|(name, oid)| (name, Some(oid), None))
+        .collect::<Vec<_>>();
+    ordered_rows.extend(remotes);
+    for (full_name, oid, symbolic_target) in ordered_rows {
+        let name = display_name(&full_name);
+        if let Some(target) = symbolic_target {
+            let target = target.strip_prefix("refs/remotes/").unwrap_or(&target);
+            if verbose > 0 {
+                println!("  {name:<width$} -> {target}");
+            } else {
+                println!("  {name}");
+            }
+            continue;
+        }
+        let oid = oid.expect("non-symbolic branch has an object id");
+        let current_branch =
+            full_name.starts_with("refs/heads/") && current.as_deref() == Some(name.as_str());
+        let marker = if current_branch { "* " } else { "  " };
         if verbose > 0 {
             let mut oid_text = oid.to_string();
             oid_text.truncate(abbrev.min(oid_text.len()));
             let subject = repo
                 .read_object(&oid)
                 .ok()
-                .filter(|o| o.kind == ObjectKind::Commit)
-                .map(|o| commit_subject(&o.data))
+                .filter(|object| object.kind == ObjectKind::Commit)
+                .map(|object| commit_subject(&object.data))
                 .unwrap_or_default();
             let tracking = super::for_each_ref::upstream_status(repo, &full_name)
                 .map(|(upstream, status)| {
@@ -629,16 +722,34 @@ fn list_branches(
                     }
                 })
                 .unwrap_or_default();
-            println!(
-                "{marker} {name} {}{oid_text}{tracking} {subject}",
-                if marker == '*' { " " } else { "" }
-            );
+            println!("{marker}{name:<width$} {oid_text}{tracking} {subject}");
         } else {
-            println!("{marker} {name}");
+            println!("{marker}{name}");
         }
     }
     Ok(())
 }
+pub(super) fn unique_abbreviation(
+    repo: &Repository,
+    oid: ori_core::ObjectId,
+    minimum: usize,
+) -> Result<String> {
+    let full = oid.to_hex();
+    let objects = repo.all_object_ids()?;
+    for length in minimum.max(4)..=full.len() {
+        let prefix = &full[..length];
+        if objects
+            .iter()
+            .filter(|candidate| candidate.to_hex().starts_with(prefix))
+            .count()
+            == 1
+        {
+            return Ok(prefix.to_owned());
+        }
+    }
+    Ok(full)
+}
+
 pub(super) fn commit_subject(data: &[u8]) -> String {
     let crlf = data
         .windows(4)

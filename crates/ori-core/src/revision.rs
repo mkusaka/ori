@@ -161,14 +161,19 @@ pub fn reachable_commits(
 
 /// Find all best common ancestors for the supplied commits.
 pub fn merge_bases(repo: &Repository, tips: &[ObjectId]) -> Result<Vec<ObjectId>> {
-    let Some(first) = tips.first() else {
+    if tips.is_empty() {
         return Ok(Vec::new());
-    };
-    let mut common = reachable_commit_ids(repo, &[*first], false)?;
-    for tip in tips.iter().skip(1) {
-        let ancestors = reachable_commit_ids(repo, &[*tip], false)?;
-        common.retain(|oid| ancestors.contains(oid));
     }
+    if tips.len() > 64 {
+        return Err(Error::fatal("merge-base accepts at most 64 commits"));
+    }
+    let groups = tips.iter().map(|tip| vec![*tip]).collect::<Vec<_>>();
+    let required = if groups.len() == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << groups.len()) - 1
+    };
+    let common = shared_ancestor_walk(repo, &groups, required)?;
     best_common_ancestors(repo, &common)
 }
 
@@ -179,33 +184,71 @@ pub fn merge_base_virtual(repo: &Repository, tips: &[ObjectId]) -> Result<Vec<Ob
     let Some(first) = tips.first() else {
         return Ok(Vec::new());
     };
-    let first_ancestors = reachable_commit_ids(repo, &[*first], false)?;
-    let mut other_ancestors = BTreeSet::new();
-    for tip in tips.iter().skip(1) {
-        other_ancestors.extend(reachable_commit_ids(repo, &[*tip], false)?);
-    }
-    let common = first_ancestors
-        .intersection(&other_ancestors)
-        .copied()
-        .collect();
+    let groups = vec![vec![*first], tips.iter().skip(1).copied().collect()];
+    let common = shared_ancestor_walk(repo, &groups, 0b11)?;
     best_common_ancestors(repo, &common)
 }
 
-fn best_common_ancestors(repo: &Repository, common: &BTreeSet<ObjectId>) -> Result<Vec<ObjectId>> {
-    let mut best = Vec::new();
-    for candidate in common {
-        let is_ancestor_of_other = common
-            .iter()
-            .filter(|other| *other != candidate)
-            .any(|other| {
-                reachable_commit_ids(repo, &[*other], false)
-                    .is_ok_and(|ancestors| ancestors.contains(candidate))
-            });
-        if !is_ancestor_of_other {
-            best.push(*candidate);
+fn shared_ancestor_walk(
+    repo: &Repository,
+    groups: &[Vec<ObjectId>],
+    required: u64,
+) -> Result<BTreeSet<ObjectId>> {
+    let mut queue = BinaryHeap::new();
+    let mut sequence = 0_u64;
+    for (index, roots) in groups.iter().enumerate() {
+        let bit = 1_u64 << index;
+        for root in roots {
+            let oid = peel_to_kind(repo, *root, ObjectKind::Commit)?;
+            let generation = repo
+                .commit_graph_entry(&oid)
+                .map(|entry| entry.generation)
+                .unwrap_or(0);
+            queue.push((generation, Reverse(sequence), Reverse(oid), bit));
+            sequence += 1;
         }
     }
-    Ok(best)
+    let mut seen = HashMap::<ObjectId, u64>::new();
+    while let Some((_, _, Reverse(oid), mask)) = queue.pop() {
+        let previous = seen.get(&oid).copied().unwrap_or(0);
+        let added = mask & !previous;
+        if added == 0 {
+            continue;
+        }
+        let combined = previous | added;
+        seen.insert(oid, combined);
+        for parent in commit_parents(repo, oid)? {
+            let generation = repo
+                .commit_graph_entry(&parent)
+                .map(|entry| entry.generation)
+                .unwrap_or(0);
+            queue.push((generation, Reverse(sequence), Reverse(parent), added));
+            sequence += 1;
+        }
+    }
+    let common = seen
+        .into_iter()
+        .filter_map(|(oid, mask)| (mask & required == required).then_some(oid))
+        .collect();
+    Ok(common)
+}
+
+fn best_common_ancestors(repo: &Repository, common: &BTreeSet<ObjectId>) -> Result<Vec<ObjectId>> {
+    let mut dominated = BTreeSet::new();
+    let mut expanded = BTreeSet::new();
+    let mut pending = common.iter().copied().collect::<Vec<_>>();
+    while let Some(descendant) = pending.pop() {
+        if !expanded.insert(descendant) {
+            continue;
+        }
+        for parent in commit_parents(repo, descendant)? {
+            if common.contains(&parent) {
+                dominated.insert(parent);
+                pending.push(parent);
+            }
+        }
+    }
+    Ok(common.difference(&dominated).copied().collect())
 }
 
 pub fn resolve(repo: &Repository, expression: &str) -> Result<ObjectId> {
@@ -407,7 +450,8 @@ fn commit_tree(repo: &Repository, object: &GitObject) -> Result<ObjectId> {
     ObjectId::from_hex(repo.hash, text)
 }
 
-fn commit_parents(repo: &Repository, oid: ObjectId) -> Result<Vec<ObjectId>> {
+/// Return a commit's parent IDs, using commit-graph metadata when available.
+pub fn commit_parents(repo: &Repository, oid: ObjectId) -> Result<Vec<ObjectId>> {
     if let Some(graph) = repo.commit_graph_entry(&oid) {
         return Ok(graph.parents.clone());
     }
