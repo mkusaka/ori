@@ -299,4 +299,8 @@ fn configured_abbreviation_is_shared_by_history_diff_and_describe() {
     t.both("repo", &["show", "--stat", "HEAD"]);
     t.both("repo", &["diff", "HEAD~", "HEAD"]);
     t.both("repo", &["describe", "--tags", "HEAD"]);
+    t.both("repo", &["branch", "-v"]);
+    t.both("repo", &["blame", "-L", "1,1", "--", "base"]);
+    t.both("repo", &["-c", "core.abbrev=no", "branch", "-v"]);
+    t.both("repo", &["-c", "core.abbrev=no", "blame", "base"]);
 }

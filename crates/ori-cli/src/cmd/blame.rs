@@ -372,12 +372,17 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
         }
     }
     if !rows.is_empty() {
+        let abbreviation = if parsed.is_set("long") {
+            0
+        } else {
+            repo.abbreviation_length()?
+        };
         write_rows(&mut output, &rows, &parsed, &target_path, |oid, room| {
             abbreviated_oid(
                 &repo,
                 oid,
                 parsed.is_set("long"),
-                !room,
+                abbreviation + usize::from(room),
                 parsed.is_set("reverse"),
                 &mut abbreviations,
                 &mut abbreviation_cache,
@@ -488,7 +493,7 @@ fn abbreviated_oid(
     repo: &Repository,
     oid: ObjectId,
     long: bool,
-    root: bool,
+    minimum: usize,
     reverse: bool,
     all_hex: &mut Option<Vec<String>>,
     cache: &mut std::collections::HashMap<ObjectId, String>,
@@ -528,7 +533,6 @@ fn abbreviated_oid(
         .and_then(|previous| all_hex.get(previous))
         .map_or(0, |previous| shared(previous))
         .max(all_hex.get(index + 1).map_or(0, |next| shared(next)));
-    let minimum = if root { 7 } else { 8 };
     let length = minimum.max(common + 1).min(hex.len());
     let abbreviation = hex[..length].to_owned();
     cache.insert(oid, abbreviation.clone());
