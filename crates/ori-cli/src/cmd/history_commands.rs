@@ -129,10 +129,18 @@ const WALK_OPTIONS: &[Opt] = &[
     Opt::boolean(None, "count", false, "print a count of commits"),
     Opt::boolean(
         None,
+        "use-bitmap-index",
+        true,
+        "use bitmap index if available",
+    ),
+    Opt::boolean(None, "test-bitmap", false, "test bitmap index consistency"),
+    Opt::boolean(
+        None,
         "objects",
         false,
         "show objects touched by the revision",
     ),
+    Opt::boolean(None, "no-object-names", false, "do not show object names"),
     Opt::optional(None, "branches", "branch", false, "show branch commits"),
     Opt::optional(None, "tags", "tag", false, "show tag commits"),
     Opt::optional(
@@ -690,6 +698,8 @@ struct WalkOptions {
     children: bool,
     count: bool,
     objects: bool,
+    use_bitmap_index: bool,
+    no_object_names: bool,
     max_count: Option<usize>,
     skip: usize,
     includes: Vec<String>,
@@ -774,6 +784,8 @@ fn parse_walk_arguments(
                     "boundary" => options.boundary = !option.negated,
                     "count" => options.count = !option.negated,
                     "objects" => options.objects = !option.negated,
+                    "use-bitmap-index" => options.use_bitmap_index = !option.negated,
+                    "no-object-names" => options.no_object_names = !option.negated,
                     "branches" => {
                         options.ref_filters.push(value.map_or_else(
                             || "refs/heads/*".into(),
@@ -1758,9 +1770,59 @@ fn topo_sort(
 pub fn rev_list(parsed: ParsedArgs) -> Result<()> {
     let repo = Repository::discover()?;
     let options = parse_walk_arguments(&parsed, false, Some(&repo))?;
+    if parsed.is_set("test-bitmap") {
+        let expression = options.includes.first().ok_or_else(|| {
+            Error::Usage(format!(
+                "error: --test-bitmap requires a commit\n{REV_LIST_USAGE}"
+            ))
+        })?;
+        let output = super::pack_support::test_bitmap(&repo, expression)?;
+        print!("{output}");
+        return Ok(());
+    }
     let values = walk(&repo, &options)?;
+    let bitmap_objects = if options.use_bitmap_index
+        && options.excludes.is_empty()
+        && options.paths.is_empty()
+        && options.max_count.is_none()
+        && options.since.is_none()
+        && options.until.is_none()
+    {
+        let roots = if options.all || !options.ref_filters.is_empty() {
+            repo.enumerate_refs()?.into_values().collect::<Vec<_>>()
+        } else {
+            options
+                .includes
+                .iter()
+                .filter_map(|name| resolve_commit(&repo, name).ok())
+                .collect()
+        };
+        let mut objects = BTreeSet::new();
+        let mut complete = !roots.is_empty();
+        for root in roots {
+            if let Some(bitmap) = super::pack_support::bitmap_objects_for_oid(&repo, root)? {
+                objects.extend(bitmap);
+            } else {
+                complete = false;
+                break;
+            }
+        }
+        complete.then_some(objects)
+    } else {
+        None
+    };
     if options.count {
-        println!("{}", values.len());
+        if options.objects {
+            if let Some(objects) = &bitmap_objects {
+                println!("{}", objects.len());
+            } else {
+                let roots = values.iter().map(|(oid, _)| *oid).collect::<Vec<_>>();
+                let objects = super::pack_support::collect_objects(&repo, &roots, true)?;
+                println!("{}", objects.len());
+            }
+        } else {
+            println!("{}", values.len());
+        }
         return Ok(());
     }
     let boundaries = if options.boundary {
@@ -1811,8 +1873,16 @@ pub fn rev_list(parsed: ParsedArgs) -> Result<()> {
         println!("{line}");
     }
     if options.objects {
-        for (_, commit) in &values {
-            append_tree_objects(&repo, commit.tree, "", &mut seen)?;
+        if let Some(objects) = &bitmap_objects {
+            for oid in objects {
+                if seen.insert(*oid) {
+                    println!("{oid}");
+                }
+            }
+        } else {
+            for (_, commit) in &values {
+                append_tree_objects(&repo, commit.tree, "", options.no_object_names, &mut seen)?;
+            }
         }
     }
     Ok(())
@@ -1870,10 +1940,15 @@ fn append_tree_objects(
     repo: &Repository,
     tree_oid: ObjectId,
     path: &str,
+    no_object_names: bool,
     seen: &mut BTreeSet<ObjectId>,
 ) -> Result<()> {
     if seen.insert(tree_oid) {
-        println!("{tree_oid} {path}");
+        if no_object_names {
+            println!("{tree_oid}");
+        } else {
+            println!("{tree_oid} {path}");
+        }
     }
     let tree = ori_core::object::typed::Tree::parse(&repo.read_object(&tree_oid)?.data, repo.hash)?;
     for entry in tree.entries {
@@ -1884,9 +1959,13 @@ fn append_tree_objects(
             format!("{path}/{name}")
         };
         if entry.mode & 0o170000 == 0o040000 {
-            append_tree_objects(repo, entry.oid, &entry_path, seen)?;
+            append_tree_objects(repo, entry.oid, &entry_path, no_object_names, seen)?;
         } else if seen.insert(entry.oid) {
-            println!("{} {entry_path}", entry.oid);
+            if no_object_names {
+                println!("{}", entry.oid);
+            } else {
+                println!("{} {entry_path}", entry.oid);
+            }
         }
     }
     Ok(())

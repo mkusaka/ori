@@ -3,6 +3,7 @@
 //! This module is deliberately independent of repository I/O so pack streams
 //! can be consumed from the wire or composed by higher-level commands.
 
+pub mod bitmap;
 mod crc;
 pub mod delta;
 pub mod index;

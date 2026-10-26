@@ -30,6 +30,7 @@ pub struct MultiPackIndex {
     pub pack_names: Vec<Vec<u8>>,
     fanout: [u32; 256],
     objects: Vec<ObjectLocation>,
+    reverse_index: Option<Vec<u32>>,
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +50,30 @@ impl MultiPackIndex {
     /// Write a classic MIDX v1. Duplicate object IDs are attributed to the
     /// lexicographically first pack name.
     pub fn write(hash: HashKind, packs: &[MidxPack]) -> Result<Vec<u8>> {
+        Self::write_internal(hash, packs, None, false)
+    }
+
+    /// Write a MIDX with the RIDX chunk required to interpret bitmap order.
+    pub fn write_with_reverse_index(hash: HashKind, packs: &[MidxPack]) -> Result<Vec<u8>> {
+        Self::write_internal(hash, packs, None, true)
+    }
+
+    /// Write a MIDX that prefers a named pack for duplicate objects.
+    pub fn write_with_preferred_pack(
+        hash: HashKind,
+        packs: &[MidxPack],
+        preferred_pack: Option<&[u8]>,
+        include_reverse_index: bool,
+    ) -> Result<Vec<u8>> {
+        Self::write_internal(hash, packs, preferred_pack, include_reverse_index)
+    }
+
+    fn write_internal(
+        hash: HashKind,
+        packs: &[MidxPack],
+        preferred_pack: Option<&[u8]>,
+        include_reverse_index: bool,
+    ) -> Result<Vec<u8>> {
         if packs.len() > u32::MAX as usize {
             return Err("too many packs for multi-pack-index".into());
         }
@@ -66,15 +91,26 @@ impl MultiPackIndex {
             }
         }
 
-        // Pack names are in lexicographic order; the first occurrence wins if
-        // an object is present in more than one pack.
+        let preferred_pack_id = preferred_pack
+            .map(|name| {
+                sorted_packs
+                    .iter()
+                    .position(|pack| pack.name == name)
+                    .ok_or("preferred pack is not in the multi-pack-index")
+            })
+            .transpose()?;
+        let mut pack_priority: Vec<usize> = (0..sorted_packs.len()).collect();
+        if let Some(preferred) = preferred_pack_id {
+            pack_priority.retain(|pack_id| *pack_id != preferred);
+            pack_priority.insert(0, preferred);
+        }
         let mut object_locations = BTreeMap::new();
-        for (pack_id, pack) in sorted_packs.iter().enumerate() {
-            let pack_id = u32::try_from(pack_id).map_err(|_| "MIDX pack id overflow")?;
-            for entry in pack.index.entries() {
+        for pack_id in pack_priority {
+            let pack_id_u32 = u32::try_from(pack_id).map_err(|_| "MIDX pack id overflow")?;
+            for entry in sorted_packs[pack_id].index.entries() {
                 object_locations
                     .entry(entry.oid)
-                    .or_insert((pack_id, entry.offset));
+                    .or_insert((pack_id_u32, entry.offset));
             }
         }
         if object_locations.len() > u32::MAX as usize {
@@ -139,6 +175,26 @@ impl MultiPackIndex {
             (*b"OIDL", oidl),
             (*b"OOFF", ooff),
         ];
+        if include_reverse_index {
+            let mut pseudo_pack_positions: Vec<usize> = (0..objects.len()).collect();
+            pseudo_pack_positions.sort_by(|left, right| {
+                let left_object = &objects[*left];
+                let right_object = &objects[*right];
+                let left_preferred = preferred_pack_id == Some(left_object.pack_id as usize);
+                let right_preferred = preferred_pack_id == Some(right_object.pack_id as usize);
+                right_preferred
+                    .cmp(&left_preferred)
+                    .then_with(|| right_object.pack_id.cmp(&left_object.pack_id))
+                    .then_with(|| left_object.offset.cmp(&right_object.offset))
+            });
+            let mut ridx = Vec::with_capacity(objects.len() * 4);
+            for position in pseudo_pack_positions {
+                let position =
+                    u32::try_from(position).map_err(|_| "MIDX reverse index overflow")?;
+                ridx.extend_from_slice(&position.to_be_bytes());
+            }
+            chunks.push((*b"RIDX", ridx));
+        }
         if has_large_offsets {
             chunks.push((*b"LOFF", loff));
         }
@@ -355,6 +411,7 @@ impl MultiPackIndex {
         if large_seen.is_some_and(|seen| seen.iter().any(|used| !used)) {
             return Err("unused MIDX large offset entry".into());
         }
+        let mut reverse_index = None;
         if let Some(reverse) = chunks.get(b"RIDX") {
             let ridx = &bytes[reverse.0..reverse.1];
             if ridx.len()
@@ -365,13 +422,16 @@ impl MultiPackIndex {
                 return Err("invalid multi-pack-index reverse index length".into());
             }
             let mut seen = vec![false; object_count];
+            let mut positions = Vec::with_capacity(object_count);
             for row in ridx.as_chunks::<4>().0 {
                 let position = read_u32(row)? as usize;
                 if position >= object_count || seen[position] {
                     return Err("invalid multi-pack-index reverse index".into());
                 }
                 seen[position] = true;
+                positions.push(position as u32);
             }
+            reverse_index = Some(positions);
         }
 
         Ok(Self {
@@ -380,7 +440,69 @@ impl MultiPackIndex {
             pack_names,
             fanout,
             objects,
+            reverse_index,
         })
+    }
+
+    /// MIDX-index positions in pseudo-pack order, suitable for the RIDX data.
+    pub fn bitmap_positions(&self) -> Vec<u32> {
+        self.bitmap_positions_for_preferred_pack(None)
+    }
+
+    /// Return pseudo-pack positions while prioritizing an optional pack name.
+    pub fn bitmap_positions_for_preferred_pack(&self, preferred_pack: Option<&[u8]>) -> Vec<u32> {
+        if preferred_pack.is_none()
+            && let Some(reverse_index) = &self.reverse_index
+        {
+            return reverse_index.clone();
+        }
+        let preferred_pack_id = preferred_pack.and_then(|name| {
+            self.pack_names
+                .iter()
+                .position(|pack_name| pack_name == name)
+        });
+        let mut positions: Vec<usize> = (0..self.objects.len()).collect();
+        positions.sort_by(|left, right| {
+            let left_object = &self.objects[*left];
+            let right_object = &self.objects[*right];
+            let left_preferred = preferred_pack_id == Some(left_object.pack_id as usize);
+            let right_preferred = preferred_pack_id == Some(right_object.pack_id as usize);
+            right_preferred
+                .cmp(&left_preferred)
+                .then_with(|| right_object.pack_id.cmp(&left_object.pack_id))
+                .then_with(|| left_object.offset.cmp(&right_object.offset))
+        });
+        positions
+            .into_iter()
+            .map(|position| position as u32)
+            .collect()
+    }
+
+    /// Object IDs in the MIDX pseudo-pack order used by reachability bitmaps.
+    pub fn bitmap_order(&self) -> Vec<ObjectId> {
+        self.bitmap_order_for_preferred_pack(None)
+    }
+
+    pub fn bitmap_order_for_preferred_pack(&self, preferred_pack: Option<&[u8]>) -> Vec<ObjectId> {
+        self.bitmap_positions_for_preferred_pack(preferred_pack)
+            .into_iter()
+            .map(|position| self.objects[position as usize].oid)
+            .collect()
+    }
+
+    pub fn bitmap_order_from_positions(&self, positions: &[u32]) -> Result<Vec<ObjectId>> {
+        if positions.len() != self.objects.len() {
+            return Err("MIDX reverse index length does not match object count".into());
+        }
+        positions
+            .iter()
+            .map(|position| {
+                self.objects
+                    .get(*position as usize)
+                    .map(|object| object.oid)
+                    .ok_or_else(|| "MIDX reverse index position is out of range".into())
+            })
+            .collect()
     }
 
     pub fn lookup(&self, oid: &ObjectId) -> Option<PackLocation> {

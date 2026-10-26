@@ -2186,6 +2186,26 @@ fn rm_entry_is_safe(
     cached: bool,
 ) -> Result<bool> {
     let Some(entry) = index.find(path, 0) else {
+        let conflict_entries = index
+            .entries
+            .iter()
+            .filter(|candidate| candidate.path == path && candidate.stage() != 0)
+            .collect::<Vec<_>>();
+        if cached || conflict_entries.is_empty() {
+            return Ok(false);
+        }
+        let worktree_path = worktree_path(root, path);
+        if matches!(
+            fs::symlink_metadata(&worktree_path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return Ok(true);
+        }
+        for conflict_entry in conflict_entries {
+            if entry_matches_worktree(conflict_entry, &worktree_path, true, true)? {
+                return Ok(true);
+            }
+        }
         return Ok(false);
     };
     let matches_worktree = entry_matches_worktree(entry, &worktree_path(root, path), true, true)?;

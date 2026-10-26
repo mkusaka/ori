@@ -23,6 +23,13 @@ pub(super) const OPTIONS: &[Opt] = &[
     Opt::boolean(None, "all", false, "include all refs"),
     Opt::boolean(
         None,
+        "local",
+        true,
+        "exclude objects from alternate object stores",
+    ),
+    Opt::boolean(None, "path-walk", true, "use path-based object enumeration"),
+    Opt::boolean(
+        None,
         "unpacked",
         false,
         "limit to objects not already packed",
@@ -52,7 +59,13 @@ pub(super) const OPTIONS: &[Opt] = &[
         "ignore objects in the named pack",
     ),
     Opt::boolean(None, "honor-pack-keep", false, "honor pack keep files"),
-    Opt::boolean(None, "write-bitmap-index", false, "write a bitmap index"),
+    Opt::boolean(
+        None,
+        "use-bitmap-index",
+        true,
+        "use a bitmap index if available",
+    ),
+    Opt::boolean(None, "write-bitmap-index", true, "write a bitmap index"),
     Opt::boolean(
         None,
         "no-reuse-delta",
@@ -77,9 +90,6 @@ pub(super) const OPTIONS: &[Opt] = &[
 pub fn run(parsed: ParsedArgs) -> Result<()> {
     if parsed.is_set("help") {
         return Err(Error::UsageHelp(format!("{USAGE}\n")));
-    }
-    if parsed.is_set("write-bitmap-index") {
-        return Err(Error::fatal("--write-bitmap-index is not supported"));
     }
     let repo = Repository::discover()?;
     super::pack_support::validate_packs(&repo)?;
@@ -112,7 +122,46 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     if include.is_empty() && !revs_mode {
         // A direct object list is the default mode and may be empty.
     }
-    let mut objects = collect_objects(&repo, &include, revs_mode)?;
+    let bitmap_ids = if parsed.is_set("use-bitmap-index") && !include.is_empty() {
+        let mut reachable = BTreeSet::new();
+        let mut complete = true;
+        for oid in &include {
+            if let Some(objects) = super::pack_support::bitmap_objects_for_oid(&repo, *oid)? {
+                reachable.extend(objects);
+            } else {
+                complete = false;
+                break;
+            }
+        }
+        if complete {
+            for oid in &exclude {
+                if let Some(objects) = super::pack_support::bitmap_objects_for_oid(&repo, *oid)? {
+                    for object in objects {
+                        reachable.remove(&object);
+                    }
+                } else {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        complete.then_some(reachable)
+    } else {
+        None
+    };
+    let mut objects = if let Some(ids) = bitmap_ids {
+        ids.into_iter()
+            .map(|oid| {
+                let object = repo.read_object(&oid)?;
+                Ok(ori_core::packfile::PackInputObject::new(
+                    object.kind,
+                    object.data,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        collect_objects(&repo, &include, revs_mode)?
+    };
     if !exclude.is_empty() {
         let excluded = collect_objects(&repo, &exclude, true)?
             .into_iter()
@@ -131,6 +180,15 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
                 .oid(repo.hash)
                 .is_ok_and(|oid| !packed.contains(&oid))
         });
+    }
+    if parsed.is_set("local") {
+        let mut local = super::pack_support::loose_ids(&repo)?;
+        local.extend(packed_ids(&repo)?);
+        objects.retain(|object| object.oid(repo.hash).is_ok_and(|oid| local.contains(&oid)));
+    }
+    if parsed.is_set("honor-pack-keep") {
+        let kept = super::pack_support::kept_pack_ids(&repo)?;
+        objects.retain(|object| object.oid(repo.hash).is_ok_and(|oid| !kept.contains(&oid)));
     }
     let keep = parsed
         .values("keep-pack")
@@ -201,6 +259,9 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         .map_err(|_| Error::Usage(format!("error: invalid index version\n{USAGE}")))?;
     let (checksum, _, _) =
         super::pack_support::write_pack_pair_version(&repo, &base_name, &bytes, index_version)?;
+    if parsed.is_set("write-bitmap-index") {
+        super::pack_support::write_pack_bitmap(&repo, &base_name, &pack)?;
+    }
     println!("{checksum}");
     Ok(())
 }

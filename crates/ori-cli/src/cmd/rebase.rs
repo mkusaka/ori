@@ -411,10 +411,21 @@ fn run_rebase(args: ParsedArgs, repo: &Repository) -> Result<()> {
     if !args.is_set("root")
         && let Some(branch_arg) = args.arguments.get(1).and_then(|arg| arg.to_str())
     {
-        let branch_name = branch_arg.strip_prefix("refs/heads/").unwrap_or(branch_arg);
+        let branch_ref = if let Some(name) = branch_arg.strip_prefix("refs/heads/") {
+            let full_name = format!("refs/heads/{name}");
+            repo.ref_exists(&full_name)?.then_some(full_name)
+        } else if branch_arg.starts_with("refs/") {
+            None
+        } else {
+            let full_name = format!("refs/heads/{branch_arg}");
+            repo.ref_exists(&full_name)?.then_some(full_name)
+        };
+        let branch_name = branch_ref
+            .as_deref()
+            .and_then(|name| name.strip_prefix("refs/heads/"));
         let branch_head = resolve(repo, branch_arg)?;
         let current_branch = head_branch(repo);
-        if head != branch_head || current_branch.as_deref() != Some(branch_name) {
+        if head != branch_head || current_branch.as_deref() != branch_name {
             let current_tree = ori_core::revision::read_commit(repo, head)?.tree;
             let branch_tree = ori_core::revision::read_commit(repo, branch_head)?.tree;
             if current_tree != branch_tree {
@@ -430,10 +441,14 @@ fn run_rebase(args: ParsedArgs, repo: &Repository) -> Result<()> {
                 )?;
                 apply_rebase_result(repo, &result)?;
             }
-            repo.set_symbolic_head(&format!("refs/heads/{branch_name}"))?;
+            if let Some(branch_ref) = &branch_ref {
+                repo.set_symbolic_head(branch_ref)?;
+            } else {
+                repo.set_detached_head(branch_head)?;
+            }
         }
         head = branch_head;
-        branch = branch_name.to_owned();
+        branch = branch_name.unwrap_or("detached HEAD").to_owned();
     }
     let (upstream, newbase, root, hook_upstream) = if args.is_set("root") {
         (

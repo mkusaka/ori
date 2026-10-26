@@ -97,3 +97,4 @@ t5601-clone.sh	16-17,35-37	tracked real regressions after the FIX15/D1 merges, o
 t7201-co.sh	3	tracked real regressions after the FIX15/D1 merges, owner FIX18 (.audit/briefs/fix18.md); vacuous losses also pass with the null candidate
 t7416-submodule-dash-url.sh	15	tracked real regressions after the FIX15/D1 merges, owner FIX18 (.audit/briefs/fix18.md); vacuous losses also pass with the null candidate
 t8001-annotate.sh	38-42,45-46,56-57,72-73,76,107-113	tracked real regressions after the FIX15/D1 merges, owner FIX18 (.audit/briefs/fix18.md); vacuous losses also pass with the null candidate
+t5621-clone-revision.sh	13	vacuous: also passes with the null candidate

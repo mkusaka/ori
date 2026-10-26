@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use ori_core::config::write_lockfile;
@@ -67,7 +68,28 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         .ok_or_else(|| Error::Usage(format!("{USAGE}\n")))?;
     let midx_path = directory.join("multi-pack-index");
     match action {
-        "write" => write_midx(&directory, &midx_path, repo.hash)?,
+        "write" => {
+            let stdin_packs = if parsed.is_set("stdin-packs") {
+                let mut input = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut input)
+                    .map_err(|error| error.to_string())?;
+                Some(input.lines().map(str::to_owned).collect::<Vec<_>>())
+            } else {
+                None
+            };
+            write_midx(
+                &directory,
+                &midx_path,
+                repo.hash,
+                parsed.is_set("bitmap"),
+                parsed
+                    .value("preferred-pack")
+                    .and_then(|value| value.to_str()),
+                stdin_packs.as_deref(),
+            )?;
+        }
+
         "verify" => {
             let bytes = fs::read(&midx_path).map_err(|error| error.to_string())?;
             let midx = MultiPackIndex::parse(&bytes, repo.hash)?;
@@ -99,11 +121,22 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     Ok(())
 }
 
-fn read_packs(directory: &Path, hash: ori_core::hash::HashKind) -> Result<Vec<MidxPack>> {
+fn read_packs(
+    directory: &Path,
+    hash: ori_core::hash::HashKind,
+    selected_names: Option<&[String]>,
+) -> Result<Vec<MidxPack>> {
     let mut packs = Vec::new();
     for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
         let path = entry.map_err(|error| error.to_string())?.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("idx") {
+        if path.extension().and_then(|extension| extension.to_str()) != Some("idx")
+            || selected_names.is_some_and(|names| {
+                !names.iter().any(|name| {
+                    path.file_name()
+                        .is_some_and(|file| file == std::ffi::OsStr::new(name))
+                })
+            })
+        {
             continue;
         }
         let bytes = fs::read(&path).map_err(|error| error.to_string())?;
@@ -120,19 +153,138 @@ fn read_packs(directory: &Path, hash: ori_core::hash::HashKind) -> Result<Vec<Mi
     Ok(packs)
 }
 
-fn write_midx(directory: &Path, path: &Path, hash: ori_core::hash::HashKind) -> Result<()> {
-    let packs = read_packs(directory, hash)?;
+fn write_midx(
+    directory: &Path,
+    path: &Path,
+    hash: ori_core::hash::HashKind,
+    write_bitmap: bool,
+    preferred_pack: Option<&str>,
+    selected_names: Option<&[String]>,
+) -> Result<()> {
+    let packs = read_packs(directory, hash, selected_names)?;
     if packs.is_empty() {
         return Err(Error::fatal("no pack files to index"));
     }
-    let bytes = MultiPackIndex::write(hash, &packs)?;
-    write_lockfile(path, &bytes)
+    let preferred_pack = preferred_pack.map(|name| {
+        if name.ends_with(".idx") {
+            name.to_owned()
+        } else if let Some(base) = name.strip_suffix(".pack") {
+            format!("{base}.idx")
+        } else {
+            format!("{name}.idx")
+        }
+    });
+    let preferred_name = preferred_pack.as_deref().map(str::as_bytes);
+    let write_external_reverse_index =
+        write_bitmap && std::env::var("GIT_TEST_MIDX_WRITE_REV").as_deref() == Ok("1");
+    let bytes = MultiPackIndex::write_with_preferred_pack(
+        hash,
+        &packs,
+        preferred_name,
+        write_bitmap && !write_external_reverse_index,
+    )?;
+    write_lockfile(path, &bytes)?;
+    let bitmap_files = fs::read_dir(directory)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|candidate| {
+                    candidate
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            name.starts_with("multi-pack-index-") && name.ends_with(".bitmap")
+                        })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if !write_bitmap {
+        for candidate in bitmap_files {
+            let _ = fs::remove_file(candidate);
+        }
+        if let Ok(entries) = fs::read_dir(directory) {
+            for entry in entries.flatten() {
+                let candidate = entry.path();
+                if candidate
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    == Some("rev")
+                    && candidate
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("multi-pack-index-"))
+                {
+                    let _ = fs::remove_file(candidate);
+                }
+            }
+        }
+        return Ok(());
+    }
+    let midx = MultiPackIndex::parse(&bytes, hash)?;
+    let bitmap_order = midx.bitmap_order_for_preferred_pack(preferred_name);
+    if bitmap_order.is_empty() {
+        for candidate in bitmap_files {
+            let _ = fs::remove_file(candidate);
+        }
+        eprintln!("warning: refusing to write bitmap without any objects");
+        return Ok(());
+    }
+    let checksum = ori_core::ObjectId::from_bytes(hash, &bytes[bytes.len() - hash.size()..])?;
+    if write_external_reverse_index {
+        let reverse_index = write_midx_reverse_index(
+            hash,
+            checksum,
+            &midx.bitmap_positions_for_preferred_pack(preferred_name),
+        )?;
+        write_lockfile(
+            &directory.join(format!("multi-pack-index-{checksum}.rev")),
+            &reverse_index,
+        )?;
+    }
+    let bitmap_path = directory.join(format!("multi-pack-index-{checksum}.bitmap"));
+    let bitmap = super::pack_support::bitmap_bytes_for_order(
+        &Repository::discover()?,
+        checksum,
+        &bitmap_order,
+    )?;
+    write_lockfile(&bitmap_path, &bitmap)?;
+    for candidate in bitmap_files {
+        if candidate != bitmap_path {
+            let _ = fs::remove_file(candidate);
+        }
+    }
+    Ok(())
+}
+
+fn write_midx_reverse_index(
+    hash: ori_core::hash::HashKind,
+    checksum: ori_core::ObjectId,
+    positions: &[u32],
+) -> Result<Vec<u8>> {
+    let mut output = Vec::with_capacity(12 + positions.len() * 4 + 2 * hash.size());
+    output.extend_from_slice(b"RIDX");
+    output.extend_from_slice(&1_u32.to_be_bytes());
+    output.extend_from_slice(
+        &match hash {
+            ori_core::hash::HashKind::Sha1 => 1_u32,
+            ori_core::hash::HashKind::Sha256 => 2_u32,
+        }
+        .to_be_bytes(),
+    );
+    for position in positions {
+        output.extend_from_slice(&position.to_be_bytes());
+    }
+    output.extend_from_slice(checksum.as_bytes());
+    let trailer = hash.digest(&output);
+    output.extend_from_slice(&trailer);
+    Ok(output)
 }
 
 fn expire_packs(directory: &Path, midx_path: &Path, hash: ori_core::hash::HashKind) -> Result<()> {
     let bytes = fs::read(midx_path).map_err(|error| error.to_string())?;
     let midx = MultiPackIndex::parse(&bytes, hash)?;
-    let packs = read_packs(directory, hash)?;
+    let packs = read_packs(directory, hash, None)?;
     for pack in packs {
         let name =
             String::from_utf8(pack.name.clone()).map_err(|_| Error::fatal("invalid pack name"))?;
@@ -159,17 +311,17 @@ fn expire_packs(directory: &Path, midx_path: &Path, hash: ori_core::hash::HashKi
             let _ = fs::remove_file(base.with_extension("keep"));
         }
     }
-    write_midx(directory, midx_path, hash)
+    write_midx(directory, midx_path, hash, false, None, None)
 }
 
 fn repack(repo: &Repository, directory: &Path, midx_path: &Path) -> Result<()> {
-    let packs = read_packs(directory, repo.hash)?;
+    let packs = read_packs(directory, repo.hash, None)?;
     let ids = packs
         .iter()
         .flat_map(|pack| pack.index.entries().iter().map(|entry| entry.oid))
         .collect::<std::collections::BTreeSet<_>>();
     if ids.is_empty() {
-        return write_midx(directory, midx_path, repo.hash);
+        return write_midx(directory, midx_path, repo.hash, false, None, None);
     }
     let mut inputs = Vec::new();
     for oid in ids {
@@ -195,5 +347,5 @@ fn repack(repo: &Repository, directory: &Path, midx_path: &Path) -> Result<()> {
         }
         let _ = fs::remove_file(directory.join(index_name.as_ref()));
     }
-    write_midx(directory, midx_path, repo.hash)
+    write_midx(directory, midx_path, repo.hash, false, None, None)
 }
