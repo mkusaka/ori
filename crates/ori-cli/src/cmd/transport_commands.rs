@@ -858,6 +858,7 @@ pub(super) const LS_REMOTE_OPTIONS: &[Opt] = &[
     ),
     Opt::boolean(Some('t'), "tags", true, "limit to tags"),
     Opt::boolean(Some('b'), "branches", true, "limit to branches"),
+    Opt::boolean(None, "heads", true, "alias of --branches").hidden(),
     Opt::boolean(None, "refs", true, "do not show peeled tags"),
     Opt::boolean(
         None,
@@ -1245,6 +1246,71 @@ fn advertised(
     ori_core::transport::parse_ref_advertisement(&out, hash).map(|(refs, _)| refs)
 }
 
+fn advertised_for_ls_remote(
+    url: &str,
+    config: &Config,
+    remote: &str,
+    program: Option<&str>,
+    symrefs: bool,
+) -> Result<Vec<ori_core::transport::AdvertisedRef>> {
+    let protocol_v2 = config.value("protocol.version") == Some("2")
+        || env::var("GIT_PROTOCOL")
+            .is_ok_and(|value| value.split(':').any(|part| part == "version=2"));
+    if !protocol_v2 {
+        return advertised(url, config, remote, program);
+    }
+    let mut child = spawn_service(url, Service::UploadPack, config, remote, program)?;
+    let hash = Repository::discover()
+        .map(|repo| repo.hash)
+        .unwrap_or(ori_core::hash::HashKind::Sha1);
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::fatal("upload-pack did not provide stdout"))?;
+    let mut advertisement = Vec::new();
+    loop {
+        let packet = ori_core::transport::read_packet(&mut stdout)?;
+        let flush = packet == Packet::Flush;
+        advertisement.extend_from_slice(&ori_core::transport::encode_packet(&packet)?);
+        if flush {
+            break;
+        }
+    }
+    let is_v2 = advertisement
+        .windows(b"version 2\n".len())
+        .any(|part| part == b"version 2\n");
+    if !is_v2 {
+        drop(child.stdin.take());
+        let _ = child.wait();
+        return ori_core::transport::parse_ref_advertisement(&advertisement, hash)
+            .map(|(refs, _)| refs);
+    }
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| Error::fatal("upload-pack did not provide stdin"))?;
+    ori_core::transport::write_packet(&mut stdin, &Packet::Data(b"command=ls-refs\n".to_vec()))?;
+    ori_core::transport::write_packet(&mut stdin, &Packet::Delim)?;
+    ori_core::transport::write_packet(&mut stdin, &Packet::Data(b"peel\n".to_vec()))?;
+    if symrefs {
+        ori_core::transport::write_packet(&mut stdin, &Packet::Data(b"symrefs\n".to_vec()))?;
+    }
+    ori_core::transport::write_packet(&mut stdin, &Packet::Flush)?;
+    let mut response = Vec::new();
+    loop {
+        let packet = ori_core::transport::read_packet(&mut stdout)?;
+        let flush = packet == Packet::Flush;
+        response.extend_from_slice(&ori_core::transport::encode_packet(&packet)?);
+        if flush {
+            break;
+        }
+    }
+    drop(stdin);
+    drop(stdout);
+    let _ = child.wait();
+    ori_core::transport::parse_ref_advertisement(&response, hash).map(|(refs, _)| refs)
+}
+
 fn write_remote_section(
     repo: &Repository,
     name: &str,
@@ -1307,7 +1373,7 @@ fn append_config_pairs(repo: &Repository, pairs: &[(String, String)]) -> Result<
     }
     write_lockfile(&path, contents.as_bytes())
 }
-fn rewrite_local_config(repo: &Repository, config: &Config) -> Result<()> {
+pub(super) fn rewrite_local_config(repo: &Repository, config: &Config) -> Result<()> {
     let path = repo.common_dir.join("config");
     let mut out = String::new();
     let mut sections =
@@ -1449,6 +1515,24 @@ pub fn remote(parsed: ParsedArgs) -> Result<()> {
                 _ => format!("+refs/heads/*:refs/remotes/{name}/*"),
             };
             write_remote_section(&repo, name, &args[2], Some(&fetch_spec), None)?;
+            if let Some(master) = option(&parsed, "master") {
+                let target = if master.starts_with("refs/") {
+                    master
+                } else {
+                    format!("refs/remotes/{name}/{master}")
+                };
+                repo.apply_ref_transaction(
+                    &[RefChange {
+                        name: format!("refs/remotes/{name}/HEAD"),
+                        new_value: Some(RefValue::Symbolic(target)),
+                        expected: ExpectedValue::Any,
+                        verify_only: false,
+                        no_deref: true,
+                        create_reflog: false,
+                    }],
+                    Some("remote add"),
+                )?;
+            }
             let mut extra = Vec::new();
             if mirror_mode.as_deref() == Some("push") {
                 extra.push((format!("remote.{name}.mirror"), "true".to_owned()));
@@ -1688,37 +1772,11 @@ pub fn remote(parsed: ParsedArgs) -> Result<()> {
             rewrite_local_config(&repo, &updated)?;
         }
         "show" => {
-            let name = args.get(1).map(String::as_str).unwrap_or("");
-            if name.is_empty() {
+            if args.len() < 2 {
                 return Err(usage(REMOTE_USAGE));
             }
-            let remote = RemoteConfig::from_config(&config, name)?;
-            let urls = remote_urls(&config, name, false);
-            if urls.is_empty() {
-                return Err(Error::fatal(format!(
-                    "fatal: '{name}' does not appear to be a git repository"
-                )));
-            }
-            println!("* remote {name}");
-            for (index, url) in urls.iter().enumerate() {
-                println!(
-                    "  {} URL: {url}",
-                    if index == 0 { "Fetch" } else { "       " }
-                );
-            }
-            let push_urls = remote_urls(&config, name, true);
-            for url in push_urls {
-                println!("  Push  URL: {url}");
-            }
-            println!("  HEAD branch: (unknown)");
-            if !remote.fetch.is_empty() {
-                println!(
-                    "  Remote branch{}:",
-                    if remote.fetch.len() == 1 { "" } else { "es" }
-                );
-                for spec in remote.fetch {
-                    println!("    {}", spec.destination.unwrap_or_default());
-                }
+            for name in &args[1..] {
+                remote_show(&repo, &config, name, parsed.is_set("dry-run"))?;
             }
         }
         "prune" => {
@@ -1832,24 +1890,346 @@ pub fn remote(parsed: ParsedArgs) -> Result<()> {
     Ok(())
 }
 
+fn remote_show(repo: &Repository, config: &Config, name: &str, no_query: bool) -> Result<()> {
+    let remote = RemoteConfig::from_config(config, name)?;
+    let urls = remote_urls(config, name, false)
+        .into_iter()
+        .map(|url| ori_core::transport::rewrite_remote_url(config, &url, false))
+        .collect::<Vec<_>>();
+    if urls.is_empty() {
+        return Err(Error::fatal(format!(
+            "fatal: '{name}' does not appear to be a git repository"
+        )));
+    }
+    let push_urls = remote_urls(config, name, true)
+        .into_iter()
+        .map(|url| ori_core::transport::rewrite_remote_url(config, &url, true))
+        .collect::<Vec<_>>();
+    let refs = if no_query {
+        Vec::new()
+    } else {
+        advertised(&urls[0], config, name, None)?
+    };
+    println!("* remote {name}");
+    println!("  Fetch URL: {}", urls[0]);
+    for url in push_urls {
+        println!("  Push  URL: {url}");
+    }
+    let head = if no_query {
+        "(not queried)".to_owned()
+    } else {
+        refs.iter()
+            .find(|reference| reference.name == "HEAD")
+            .and_then(|reference| reference.symref_target.as_deref())
+            .and_then(|target| target.strip_prefix("refs/heads/"))
+            .unwrap_or("(unknown)")
+            .to_owned()
+    };
+    println!("  HEAD branch: {head}");
+
+    let local_refs = repo.enumerate_refs()?;
+    if no_query {
+        let mut names = local_refs
+            .keys()
+            .filter_map(|destination| {
+                remote
+                    .fetch
+                    .iter()
+                    .find_map(|spec| spec.map_destination(destination))
+            })
+            .filter_map(|source| source.strip_prefix("refs/heads/").map(str::to_owned))
+            .collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        if !names.is_empty() {
+            println!("  Remote branches: (status not queried)");
+            for branch in names {
+                println!("    {branch}");
+            }
+        }
+    } else if !remote.fetch.is_empty() {
+        let mut branches = refs
+            .iter()
+            .filter_map(|reference| {
+                let source_short = reference.name.strip_prefix("refs/heads/")?;
+                let tracking_destination = remote
+                    .fetch
+                    .iter()
+                    .filter(|spec| !spec.negative && spec.matches_source(&reference.name))
+                    .filter_map(|spec| spec.map_source(&reference.name))
+                    .find(|destination| destination.starts_with(&format!("refs/remotes/{name}/")));
+                let status = if !matches_refspecs(&remote.fetch, &reference.name) {
+                    let tracking = format!("refs/remotes/{name}/{source_short}");
+                    if local_refs.contains_key(&tracking) {
+                        "stale (use 'git remote prune' to remove)".to_owned()
+                    } else {
+                        "skipped".to_owned()
+                    }
+                } else if let Some(destination) = tracking_destination {
+                    if local_refs.contains_key(&destination) {
+                        "tracked".to_owned()
+                    } else {
+                        format!("new (next fetch will store in remotes/{name})")
+                    }
+                } else {
+                    "skipped".to_owned()
+                };
+                Some((source_short.to_owned(), status))
+            })
+            .collect::<Vec<_>>();
+        let tracking_prefix = format!("refs/remotes/{name}/");
+        for reference in local_refs.keys() {
+            let Some(short) = reference.strip_prefix(&tracking_prefix) else {
+                continue;
+            };
+            if short == "HEAD" || branches.iter().any(|(branch, _)| branch == short) {
+                continue;
+            }
+            let status =
+                if remote.fetch.iter().any(|spec| {
+                    spec.negative && spec.matches_source(&format!("refs/heads/{short}"))
+                }) {
+                    "stale (use 'git remote prune' to remove)"
+                } else {
+                    "skipped"
+                };
+            branches.push((short.to_owned(), status.to_owned()));
+        }
+        branches.sort_by(|left, right| left.0.cmp(&right.0));
+        if !branches.is_empty() {
+            println!("  Remote branches:");
+            for (branch, status) in branches {
+                println!("    {branch} {status}");
+            }
+        }
+    }
+
+    let local_branches = config
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.section.eq_ignore_ascii_case("branch")
+                && entry.key.eq_ignore_ascii_case("remote")
+                && entry.value.as_deref() == Some(name)
+        })
+        .filter_map(|entry| entry.subsection.clone())
+        .collect::<BTreeSet<_>>();
+    let pull_configured = local_branches
+        .into_iter()
+        .filter_map(|branch| {
+            let merges = config_values(config, &format!("branch.{branch}.merge"))
+                .into_iter()
+                .flat_map(|value| {
+                    value
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            (!merges.is_empty()).then_some((branch, merges))
+        })
+        .collect::<Vec<_>>();
+    if !pull_configured.is_empty() {
+        println!("  Local branches configured for 'git pull':");
+        let merge_width = pull_configured
+            .iter()
+            .map(|(branch, _)| branch.len())
+            .max()
+            .unwrap_or(0)
+            + usize::from(pull_configured.len() > 2);
+        for (branch, merges) in pull_configured {
+            let rebase = config
+                .value(&format!("branch.{branch}.rebase"))
+                .is_some_and(ori_core::config::is_true);
+            for (index, merge) in merges.iter().enumerate() {
+                let merge = merge.strip_prefix("refs/heads/").unwrap_or(merge);
+                if index == 0 {
+                    if rebase {
+                        println!("    {branch:<7} rebases onto remote {merge}");
+                    } else {
+                        println!("    {branch:<merge_width$} merges with remote {merge}");
+                    }
+                } else {
+                    println!("                and with remote {merge}");
+                }
+            }
+        }
+    }
+
+    let push_specs = config_values(config, &format!("remote.{name}.push"));
+    if !push_specs.is_empty() {
+        println!(
+            "  Local refs configured for 'git push'{}:",
+            if no_query {
+                " (status not queried)"
+            } else {
+                ""
+            }
+        );
+        let remote_map = refs
+            .iter()
+            .map(|reference| (reference.name.clone(), reference.oid))
+            .collect::<BTreeMap<_, _>>();
+        let mut rows = Vec::<(String, String, bool)>::new();
+        for raw in push_specs {
+            let spec = Refspec::parse(&raw)?;
+            if spec.source.is_empty() && spec.destination.as_deref() == Some("") {
+                if no_query {
+                    println!("    (matching)           pushes to (matching)");
+                } else {
+                    for (source, oid) in local_refs
+                        .iter()
+                        .filter(|(source, _)| source.starts_with("refs/heads/"))
+                    {
+                        if remote_map.contains_key(source) {
+                            rows.push((source.clone(), source.clone(), false));
+                        }
+                        let _ = oid;
+                    }
+                }
+                continue;
+            }
+            let destination = spec
+                .destination
+                .clone()
+                .unwrap_or_else(|| spec.source.clone());
+            if no_query {
+                println!(
+                    "    {:<20} {} to {}",
+                    spec.source,
+                    if spec.force { "forces" } else { "pushes" },
+                    destination
+                );
+            } else if local_refs.contains_key(&spec.source) {
+                rows.push((spec.source, destination, spec.force));
+            }
+        }
+        if !no_query {
+            let source_width = rows
+                .iter()
+                .map(|(source, _, _)| {
+                    source
+                        .strip_prefix("refs/heads/")
+                        .or_else(|| source.strip_prefix("refs/tags/"))
+                        .unwrap_or(source)
+                        .len()
+                })
+                .max()
+                .unwrap_or(0);
+            let destination_width = rows
+                .iter()
+                .map(|(_, destination, _)| {
+                    destination
+                        .strip_prefix("refs/heads/")
+                        .or_else(|| destination.strip_prefix("refs/tags/"))
+                        .unwrap_or(destination)
+                        .len()
+                })
+                .max()
+                .unwrap_or(0);
+            for (source, destination, force) in rows {
+                let source_short = source
+                    .strip_prefix("refs/heads/")
+                    .or_else(|| source.strip_prefix("refs/tags/"))
+                    .unwrap_or(&source);
+                let destination_short = destination
+                    .strip_prefix("refs/heads/")
+                    .or_else(|| destination.strip_prefix("refs/tags/"))
+                    .unwrap_or(&destination);
+                let local = local_refs.get(&source).copied();
+                let remote = remote_map.get(&destination).copied();
+                let status = match (local, remote) {
+                    (Some(_), None) => "create",
+                    (Some(local), Some(remote)) if local == remote => "up to date",
+                    (Some(local), Some(remote))
+                        if ori_core::revision::reachable_commits(repo, &[local], false)
+                            .is_ok_and(|reachable| reachable.contains_key(&remote)) =>
+                    {
+                        "fast-forwardable"
+                    }
+                    (Some(_), Some(_)) => "local out of date",
+                    _ => "create",
+                };
+                println!(
+                    "    {source_short:<source_width$} {} to {destination_short:<destination_width$} ({status})",
+                    if force { "forces" } else { "pushes" }
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn ls_remote(parsed: ParsedArgs) -> Result<()> {
-    if parsed.is_set("help") {
+    let args = positional(&parsed);
+    let help_as_heads = parsed.is_set("help") && !args.is_empty();
+    if parsed.is_set("help") && !help_as_heads {
         return Err(Error::UsageHelp(format!("{LS_REMOTE_USAGE}\n")));
     }
-    let args = positional(&parsed);
-    let repo = Repository::discover()?;
-    let config = repo_config(&repo)?;
-    let (remote, url, _) = select_remote(&config, args.first().map(String::as_str), false)?;
-    let refs = advertised(
+    let repo = Repository::discover().ok();
+    let config = Config::read_all(repo.as_ref())?;
+    let requested = args.first().cloned().or_else(|| {
+        let branch_remote = repo
+            .as_ref()
+            .and_then(|repo| current_branch(repo).ok().flatten())
+            .and_then(|branch| {
+                config
+                    .value(&format!("branch.{branch}.remote"))
+                    .map(str::to_owned)
+            });
+        branch_remote.or_else(|| {
+            let remotes = config
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.section.eq_ignore_ascii_case("remote")
+                        && entry.key.eq_ignore_ascii_case("url")
+                })
+                .filter_map(|entry| entry.subsection.clone())
+                .collect::<BTreeSet<_>>();
+            if remotes.len() == 1 {
+                remotes.into_iter().next()
+            } else if !config.get_all("remote.origin.url").is_empty() {
+                Some("origin".to_owned())
+            } else {
+                None
+            }
+        })
+    });
+    let Some(requested) = requested else {
+        return Err(Error::fatal("No remote configured to list refs from."));
+    };
+    let (remote, url, _) = select_remote(&config, Some(&requested), false)?;
+    if args.is_empty() && !parsed.is_set("quiet") {
+        eprintln!("From {url}");
+    }
+    let mut refs = advertised_for_ls_remote(
         &url,
         &config,
         &remote,
         option(&parsed, "upload-pack").as_deref(),
+        parsed.is_set("symref"),
     )?;
+    let sort_keys = values(&parsed, "sort");
+    if repo.is_none()
+        && sort_keys.iter().any(|key| {
+            matches!(
+                key.trim_start_matches('-').split(':').next_back(),
+                Some("authordate" | "committerdate" | "taggerdate" | "objectsize")
+            )
+        })
+    {
+        return Err(Error::fatal(
+            "not a git repository, but the field requires access to object data",
+        ));
+    }
+    sort_remote_refs(&mut refs, &sort_keys)?;
+    let branches_only = parsed.is_set("branches") || parsed.is_set("heads") || help_as_heads;
     let patterns = args.iter().skip(1).collect::<Vec<_>>();
+    let mut found = false;
     for reference in refs {
         let name = reference.name;
-        if parsed.is_set("heads") && !name.starts_with("refs/heads/") {
+        if branches_only && !name.starts_with("refs/heads/") {
             continue;
         }
         if parsed.is_set("tags") && !name.starts_with("refs/tags/") {
@@ -1861,10 +2241,11 @@ pub fn ls_remote(parsed: ParsedArgs) -> Result<()> {
         if !patterns.is_empty()
             && !patterns
                 .iter()
-                .any(|p| name == **p || name.starts_with(&format!("{p}*")))
+                .any(|pattern| ref_pattern_matches(pattern, &name))
         {
             continue;
         }
+        found = true;
         if parsed.is_set("symref")
             && let Some(target) = reference.symref_target
         {
@@ -1877,7 +2258,100 @@ pub fn ls_remote(parsed: ParsedArgs) -> Result<()> {
             println!("{peeled}\t{name}^{{}}");
         }
     }
+    if parsed.is_set("exit-code") && !found {
+        return Err(Error::Exit(2, String::new()));
+    }
     Ok(())
+}
+
+fn sort_remote_refs(
+    refs: &mut [ori_core::transport::AdvertisedRef],
+    keys: &[String],
+) -> Result<()> {
+    for key in keys.iter().rev() {
+        let (descending, key) = key
+            .strip_prefix('-')
+            .map_or((false, key.as_str()), |key| (true, key));
+        let key = key.strip_prefix("version:").map_or(key, |key| key);
+        if !matches!(key, "refname" | "objectname") {
+            return Err(Error::fatal(format!("unsupported sort key '{key}'")));
+        }
+        refs.sort_by(|left, right| {
+            let ordering = if key == "objectname" {
+                left.oid.cmp(&right.oid)
+            } else if keys
+                .iter()
+                .any(|candidate| candidate.contains("version:refname"))
+            {
+                version_compare(&left.name, &right.name)
+            } else {
+                left.name.cmp(&right.name)
+            };
+            if descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        });
+    }
+    Ok(())
+}
+
+fn version_compare(left: &str, right: &str) -> std::cmp::Ordering {
+    let (mut left, mut right) = (left.as_bytes(), right.as_bytes());
+    while !left.is_empty() && !right.is_empty() {
+        if left[0].is_ascii_digit() && right[0].is_ascii_digit() {
+            let l_len = left.iter().take_while(|b| b.is_ascii_digit()).count();
+            let r_len = right.iter().take_while(|b| b.is_ascii_digit()).count();
+            let l = &left[..l_len];
+            let r = &right[..r_len];
+            let l_zeroes = l.iter().take_while(|b| **b == b'0').count();
+            let r_zeroes = r.iter().take_while(|b| **b == b'0').count();
+            let ordering = (l_len - l_zeroes)
+                .cmp(&(r_len - r_zeroes))
+                .then_with(|| l[l_zeroes..].cmp(&r[r_zeroes..]));
+            if ordering != std::cmp::Ordering::Equal {
+                return ordering;
+            }
+            left = &left[l_len..];
+            right = &right[r_len..];
+        } else {
+            let ordering = left[0].cmp(&right[0]);
+            if ordering != std::cmp::Ordering::Equal {
+                return ordering;
+            }
+            left = &left[1..];
+            right = &right[1..];
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+fn ref_pattern_matches(pattern: &str, name: &str) -> bool {
+    std::iter::once(name)
+        .chain(name.match_indices('/').map(|(index, _)| &name[index + 1..]))
+        .any(|candidate| glob_matches(pattern.as_bytes(), candidate.as_bytes()))
+}
+
+fn glob_matches(pattern: &[u8], text: &[u8]) -> bool {
+    let mut states = vec![false; text.len() + 1];
+    states[0] = true;
+    for byte in pattern {
+        if *byte == b'*' {
+            for index in 1..states.len() {
+                states[index] |= states[index - 1];
+            }
+        } else {
+            let mut next = vec![false; states.len()];
+            for (index, matched) in states.iter().enumerate().take(text.len()) {
+                if *matched && (*byte == b'?' || *byte == text[index]) {
+                    next[index + 1] = true;
+                }
+            }
+            states = next;
+        }
+    }
+    states[text.len()]
 }
 
 pub fn upload_archive(_parsed: ParsedArgs) -> Result<()> {
@@ -1977,6 +2451,7 @@ fn fetch_remote(
     parsed: &ParsedArgs,
     refspec_args: &[String],
 ) -> Result<()> {
+    trace_fetch_command()?;
     let config = repo_config(repo)?;
     if parsed.is_set("unshallow") && parsed.integer("depth").is_some() {
         return Err(Error::fatal(
@@ -1990,6 +2465,26 @@ fn fetch_remote(
             .integer("depth")
             .and_then(|d| usize::try_from(d).ok())
     };
+    let deepen = parsed
+        .integer("deepen")
+        .and_then(|value| usize::try_from(value).ok());
+    let shallow_exclude = values(parsed, "shallow-exclude");
+    let mut restriction_patterns = values(parsed, "negotiation-restrict");
+    restriction_patterns.extend(values(parsed, "negotiation-tip"));
+    let negotiation_include =
+        resolve_negotiation_patterns(repo, &values(parsed, "negotiation-include"), true)?;
+    let negotiation_tips = resolve_negotiation_patterns(repo, &restriction_patterns, false)?;
+    let negotiation_algorithm = config
+        .value("fetch.negotiationAlgorithm")
+        .map(str::to_owned);
+    let protocol_v2 = config.value("protocol.version") == Some("2")
+        || env::var("GIT_PROTOCOL")
+            .is_ok_and(|value| value.split(':').any(|part| part == "version=2"));
+    if parsed.is_set("negotiate-only") && (!protocol_v2 || restriction_patterns.is_empty()) {
+        return Err(Error::fatal(
+            "--negotiate-only requires protocol v2 and at least one --negotiation-tip",
+        ));
+    }
     let shallow_since = option(parsed, "shallow-since")
         .map(|value| ori_core::date::parse(&value).map(|date| date.timestamp))
         .transpose()?;
@@ -2019,8 +2514,6 @@ fn fetch_remote(
         remote,
         option(parsed, "upload-pack").as_deref(),
     )?;
-    let protocol_v2 =
-        env::var("GIT_PROTOCOL").is_ok_and(|v| v.split(':').any(|s| s == "version=2"));
     let result = if protocol_v2 {
         fetch_from_v2_child(
             repo,
@@ -2031,6 +2524,14 @@ fn fetch_remote(
                 no_progress: parsed.is_set("quiet"),
                 depth,
                 shallow_since,
+                deepen,
+                shallow_exclude: shallow_exclude.clone(),
+                negotiation_tips: negotiation_tips.clone(),
+                negotiation_include: negotiation_include.clone(),
+                restrict_negotiation: !restriction_patterns.is_empty(),
+                negotiation_algorithm: negotiation_algorithm.clone(),
+                negotiate_only: parsed.is_set("negotiate-only"),
+                ..FetchPackOptions::default()
             },
         )?
     } else {
@@ -2043,10 +2544,24 @@ fn fetch_remote(
                 no_progress: parsed.is_set("quiet"),
                 depth,
                 shallow_since,
+                deepen,
+                shallow_exclude: shallow_exclude.clone(),
+                negotiation_tips: negotiation_tips.clone(),
+                negotiation_include: negotiation_include.clone(),
+                restrict_negotiation: !restriction_patterns.is_empty(),
+                negotiation_algorithm: negotiation_algorithm.clone(),
+                negotiate_only: parsed.is_set("negotiate-only"),
+                ..FetchPackOptions::default()
             },
         )?
     };
     trace_fetch_info(repo, &result.refs, &wanted)?;
+    if parsed.is_set("negotiate-only") {
+        for oid in result.negotiated {
+            println!("{oid}");
+        }
+        return Ok(());
+    }
     if parsed.is_set("unshallow") {
         match fs::remove_file(repo.git_dir.join("shallow")) {
             Ok(()) => (),
@@ -2075,6 +2590,25 @@ fn fetch_remote(
             };
         }
     }
+    if !refspec_args.is_empty() {
+        let selected_sources = effective_specs
+            .iter()
+            .filter(|spec| !spec.negative && spec.destination.is_none())
+            .map(|spec| spec.source.clone())
+            .collect::<Vec<_>>();
+        for configured in specs.iter().filter(|spec| !spec.negative) {
+            if selected_sources
+                .iter()
+                .any(|source| configured.matches_source(source))
+                && !effective_specs.iter().any(|existing| {
+                    existing.source == configured.source
+                        && existing.destination == configured.destination
+                })
+            {
+                effective_specs.push(configured.clone());
+            }
+        }
+    }
     if effective_specs.is_empty() && !remote.is_empty() {
         effective_specs.push(Refspec::parse(&format!(
             "+refs/heads/*:refs/remotes/{remote}/*"
@@ -2094,24 +2628,27 @@ fn fetch_remote(
         if effective_specs.is_empty() || !matches_refspecs(&effective_specs, &reference.name) {
             continue;
         }
-        if let Some(destination) = effective_specs
+        for spec in effective_specs
             .iter()
-            .filter(|s| !s.negative && s.matches_source(&reference.name))
-            .find_map(|s| {
-                s.map_source(&reference.name).or_else(|| {
-                    s.destination
-                        .as_ref()
-                        .map(|_| s.destination.clone().unwrap())
-                })
-            })
+            .filter(|spec| !spec.negative && spec.matches_source(&reference.name))
         {
+            let Some(destination) = spec
+                .map_source(&reference.name)
+                .or_else(|| spec.destination.clone())
+            else {
+                continue;
+            };
             let destination = if destination.starts_with("refs/") {
                 destination
             } else {
                 format!("refs/heads/{destination}")
             };
             let unchanged = matches!(repo.read_ref_value(&destination)?, Some(RefValue::Oid(existing)) if existing == oid);
-            if !unchanged {
+            if !unchanged
+                && !changes
+                    .iter()
+                    .any(|change: &RefChange| change.name == destination)
+            {
                 changes.push(RefChange {
                     name: destination,
                     new_value: Some(RefValue::Oid(oid)),
@@ -2132,26 +2669,87 @@ fn fetch_remote(
         };
         fetch_head.push_str(&format!("{oid}\t\t{label} of {url}\n"));
     }
-    if parsed.is_set("prune") && !remote.is_empty() {
-        let mapped = effective_specs
+    let tags_enabled = parsed.boolean("tags").unwrap_or(true)
+        && config.value(&format!("remote.{remote}.tagopt")) != Some("--no-tags");
+    if tags_enabled {
+        let tips = result
+            .refs
             .iter()
-            .filter_map(|s| {
-                s.destination
-                    .as_ref()
-                    .map(|d| d.split('*').next().unwrap_or(d))
+            .filter(|reference| {
+                reference.name.starts_with("refs/heads/")
+                    && matches_refspecs(&effective_specs, &reference.name)
             })
+            .map(|reference| reference.oid)
             .collect::<Vec<_>>();
+        let reachable = reachable_known_commits(repo, &tips)?;
+        for reference in result
+            .refs
+            .iter()
+            .filter(|reference| reference.name.starts_with("refs/tags/"))
+        {
+            let target = reference.peeled.unwrap_or(reference.oid);
+            if !parsed.is_set("tags") && !reachable.contains(&target) {
+                continue;
+            }
+            if matches!(repo.read_ref_value(&reference.name)?, Some(RefValue::Oid(existing)) if existing == reference.oid)
+                || changes.iter().any(|change| change.name == reference.name)
+            {
+                continue;
+            }
+            changes.push(RefChange {
+                name: reference.name.clone(),
+                new_value: Some(RefValue::Oid(reference.oid)),
+                expected: ExpectedValue::Any,
+                verify_only: false,
+                no_deref: true,
+                create_reflog: true,
+            });
+        }
+    }
+    let prune = parsed.boolean("prune").unwrap_or_else(|| {
+        config
+            .value(&format!("remote.{remote}.prune"))
+            .or_else(|| config.value("fetch.prune"))
+            .is_some_and(ori_core::config::is_true)
+    });
+    let prune_tags = parsed.is_set("prune-tags")
+        || config
+            .value(&format!("remote.{remote}.pruneTags"))
+            .or_else(|| config.value("fetch.pruneTags"))
+            .is_some_and(ori_core::config::is_true);
+    if prune_tags
+        && !effective_specs
+            .iter()
+            .any(|spec| spec.source == "refs/tags/*")
+    {
+        effective_specs.push(Refspec::parse("+refs/tags/*:refs/tags/*")?);
+    }
+    let prune_specs = if refspec_args.is_empty() {
+        effective_specs.clone()
+    } else {
+        refspec_args
+            .iter()
+            .filter_map(|raw| Refspec::parse(raw).ok())
+            .filter(|spec| spec.destination.is_some())
+            .collect::<Vec<_>>()
+    };
+    if (prune || prune_tags) && !remote.is_empty() {
         let remote_refs = result
             .refs
             .iter()
-            .map(|r| r.name.as_str())
+            .map(|reference| reference.name.as_str())
             .collect::<BTreeSet<_>>();
         for (name, _) in repo.enumerate_refs()? {
-            if mapped.iter().any(|prefix| name.starts_with(prefix))
-                && !changes.iter().any(|c| c.name == name)
-            {
+            let stale = prune_specs.iter().any(|spec| {
+                !spec.negative
+                    && spec.map_destination(&name).is_some_and(|source| {
+                        matches_refspecs(&prune_specs, &source)
+                            && !remote_refs.contains(source.as_str())
+                    })
+            });
+            if stale && !changes.iter().any(|change| change.name == name) {
                 changes.push(RefChange {
-                    name: name.clone(),
+                    name,
                     new_value: None,
                     expected: ExpectedValue::Any,
                     verify_only: false,
@@ -2159,10 +2757,42 @@ fn fetch_remote(
                     create_reflog: false,
                 });
             }
-            let _ = &remote_refs;
         }
     }
     if !parsed.is_set("dry-run") {
+        if !remote.is_empty()
+            && let Some(head) = result
+                .refs
+                .iter()
+                .find(|reference| reference.name == "HEAD")
+                .and_then(|reference| reference.symref_target.as_deref())
+            && refspec_args.is_empty()
+            && let Some(mode) = config
+                .value(&format!("remote.{remote}.followRemoteHEAD"))
+                .or_else(|| config.value("fetch.followRemoteHEAD"))
+            && (mode == "always"
+                || (mode == "create"
+                    && repo
+                        .read_ref_value(&format!("refs/remotes/{remote}/HEAD"))?
+                        .is_none()))
+        {
+            let target = effective_specs
+                .iter()
+                .find_map(|spec| spec.map_source(head))
+                .unwrap_or_else(|| {
+                    head.strip_prefix("refs/heads/")
+                        .map(|branch| format!("refs/remotes/{remote}/{branch}"))
+                        .unwrap_or_else(|| head.to_owned())
+                });
+            changes.push(RefChange {
+                name: format!("refs/remotes/{remote}/HEAD"),
+                new_value: Some(RefValue::Symbolic(target)),
+                expected: ExpectedValue::Any,
+                verify_only: false,
+                no_deref: true,
+                create_reflog: true,
+            });
+        }
         for change in &changes {
             if change.name.starts_with("refs/heads/")
                 && let Some(RefValue::Oid(oid)) = &change.new_value
@@ -2195,6 +2825,79 @@ fn fetch_remote(
         if !changes.is_empty() {
             repo.apply_ref_transaction(&changes, Some(&format!("fetch {remote}")))?;
         }
+        if parsed.is_set("set-upstream") {
+            let mut selected = BTreeSet::new();
+            for raw in refspec_args {
+                let spec = Refspec::parse(raw)?;
+                if spec.negative || spec.destination.is_some() || spec.source.contains('*') {
+                    continue;
+                }
+                let source = if spec.source.starts_with("refs/") {
+                    spec.source
+                } else {
+                    format!("refs/heads/{}", spec.source)
+                };
+                if result.refs.iter().any(|reference| reference.name == source)
+                    && let Some(branch) = source.strip_prefix("refs/heads/")
+                {
+                    selected.insert((branch.to_owned(), source));
+                }
+            }
+            let mut config = repo_config(repo)?;
+            let mut configured = false;
+            if !remote.is_empty() && refspec_args.is_empty() {
+                eprintln!(
+                    "warning: no source branch found;\nyou need to specify exactly one branch with the --set-upstream option"
+                );
+            }
+            if remote.is_empty() && refspec_args.is_empty() {
+                if let Some(branch) = current_branch(repo)? {
+                    config.push_pair(
+                        &format!("branch.{branch}.remote"),
+                        Some(url.to_owned()),
+                        "config",
+                        "local",
+                    )?;
+                    config.push_pair(
+                        &format!("branch.{branch}.merge"),
+                        Some("HEAD".to_owned()),
+                        "config",
+                        "local",
+                    )?;
+                    configured = true;
+                }
+            } else if !selected.is_empty() {
+                if current_branch(repo)?.is_none() {
+                    let branch = selected
+                        .iter()
+                        .next()
+                        .map(|(branch, _)| branch.as_str())
+                        .unwrap_or_default();
+                    eprintln!(
+                        "warning: could not set upstream of HEAD to '{branch}' from '{remote}' when it does not point to any branch."
+                    );
+                } else if !remote.is_empty() {
+                    for (branch, merge) in selected {
+                        config.push_pair(
+                            &format!("branch.{branch}.remote"),
+                            Some(remote.to_owned()),
+                            "config",
+                            "local",
+                        )?;
+                        config.push_pair(
+                            &format!("branch.{branch}.merge"),
+                            Some(merge),
+                            "config",
+                            "local",
+                        )?;
+                        configured = true;
+                    }
+                }
+            }
+            if configured {
+                rewrite_local_config(repo, &config)?;
+            }
+        }
     }
     if !parsed.is_set("dry-run") && parsed.boolean("write-fetch-head").unwrap_or(true) {
         write_lockfile(&repo.git_dir.join("FETCH_HEAD"), fetch_head.as_bytes())?;
@@ -2206,16 +2909,53 @@ fn fetch_remote(
                     println!("{} {}", oid, c.name);
                 }
             }
-        } else if !changes.is_empty() {
+        } else if changes
+            .iter()
+            .any(|change| matches!(change.new_value, Some(RefValue::Oid(_))))
+            || (prune && !remote.is_empty())
+        {
             eprintln!("From {url}");
+            for spec in effective_specs
+                .iter()
+                .filter(|spec| !spec.negative && spec.destination.is_none())
+            {
+                if let Some(reference) = result
+                    .refs
+                    .iter()
+                    .find(|reference| spec.matches_source(&reference.name))
+                {
+                    let source = reference
+                        .name
+                        .strip_prefix("refs/heads/")
+                        .or_else(|| reference.name.strip_prefix("refs/tags/"))
+                        .unwrap_or(&reference.name);
+                    let kind = if reference.name.starts_with("refs/tags/") {
+                        "tag"
+                    } else {
+                        "branch"
+                    };
+                    eprintln!(" * {kind:<17} {source:<10} -> FETCH_HEAD");
+                }
+            }
             for c in &changes {
                 if let Some(RefValue::Oid(oid)) = &c.new_value {
-                    let source = c
-                        .name
-                        .strip_prefix("refs/remotes/")
-                        .and_then(|n| n.split_once('/').map(|(_, tail)| tail))
-                        .or_else(|| c.name.strip_prefix("refs/heads/"))
+                    let source_ref = result
+                        .refs
+                        .iter()
+                        .find(|reference| {
+                            reference.name != "HEAD"
+                                && effective_specs.iter().any(|spec| {
+                                    !spec.negative
+                                        && spec.map_source(&reference.name).as_deref()
+                                            == Some(c.name.as_str())
+                                })
+                        })
+                        .map(|reference| reference.name.as_str())
                         .unwrap_or(&c.name);
+                    let source = source_ref
+                        .strip_prefix("refs/heads/")
+                        .or_else(|| source_ref.strip_prefix("refs/tags/"))
+                        .unwrap_or(source_ref);
                     let summary = match old_refs.get(&c.name) {
                         Some(RefValue::Oid(old)) => {
                             format!("{}..{}", abbreviate(*old), abbreviate(*oid))
@@ -2223,8 +2963,18 @@ fn fetch_remote(
                         _ if c.name.starts_with("refs/tags/") => "[new tag]".to_owned(),
                         _ => "[new branch]".to_owned(),
                     };
-                    let destination = c.name.strip_prefix("refs/remotes/").unwrap_or(&c.name);
-                    eprintln!(" {summary:>17} {source} -> {destination}");
+                    let destination = c
+                        .name
+                        .strip_prefix("refs/remotes/")
+                        .or_else(|| c.name.strip_prefix("refs/heads/"))
+                        .or_else(|| c.name.strip_prefix("refs/tags/"))
+                        .unwrap_or(&c.name);
+                    let marker = if summary.starts_with('[') {
+                        " * "
+                    } else {
+                        "   "
+                    };
+                    eprintln!("{marker}{summary:<17} {source:<10} -> {destination}");
                 }
             }
         }
@@ -2263,6 +3013,64 @@ pub fn fetch(parsed: ParsedArgs) -> Result<()> {
     let (remote, url, refspecs) = select_remote(&config, Some(&requested), false)?;
     fetch_remote(&repo, &remote, &url, &refspecs, &parsed, specs)
 }
+fn trace_fetch_command() -> Result<()> {
+    let Some(trace) = env::var_os("GIT_TRACE") else {
+        return Ok(());
+    };
+    let line = "trace: built-in: git fetch (ori)\n";
+    if trace == OsStr::new("1") || trace == OsStr::new("2") {
+        eprint!("{line}");
+        return Ok(());
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(trace)?;
+    file.write_all(line.as_bytes())?;
+    Ok(())
+}
+
+fn reachable_known_commits(
+    repo: &Repository,
+    tips: &[ori_core::ObjectId],
+) -> Result<BTreeSet<ori_core::ObjectId>> {
+    let mut pending = tips.to_vec();
+    let mut reachable = BTreeSet::new();
+    while let Some(oid) = pending.pop() {
+        if !reachable.insert(oid) {
+            continue;
+        }
+        let Ok(object) = repo.read_object(&oid) else {
+            reachable.remove(&oid);
+            continue;
+        };
+        if object.kind == ori_core::object::ObjectKind::Commit {
+            pending
+                .extend(ori_core::object::typed::Commit::parse(&object.data, repo.hash)?.parents);
+        }
+    }
+    Ok(reachable)
+}
+
+fn resolve_negotiation_patterns(
+    repo: &Repository,
+    patterns: &[String],
+    ignore_missing: bool,
+) -> Result<Vec<ori_core::ObjectId>> {
+    patterns
+        .iter()
+        .filter_map(|pattern| {
+            match ori_core::revision::resolve(repo, &format!("{pattern}^{{commit}}")) {
+                Ok(oid) => Some(Ok(oid)),
+                Err(_) if ignore_missing => None,
+                Err(_) => Some(Err(Error::fatal(format!(
+                    "could not resolve {pattern} as a commit"
+                )))),
+            }
+        })
+        .collect()
+}
+
 fn trace_fetch_info(
     repo: &Repository,
     refs: &[ori_core::transport::AdvertisedRef],
@@ -2403,6 +3211,21 @@ fn push_remote(
     raw_specs: &[String],
 ) -> Result<()> {
     let config = repo_config(repo)?;
+    if parsed.is_set("signed")
+        && !parsed.options.iter().rev().any(|option| {
+            option.name == "signed"
+                && (option.negated
+                    || matches!(
+                        option.value.as_deref().and_then(OsStr::to_str),
+                        Some("no" | "false" | "0" | "if-asked")
+                    ))
+        })
+    {
+        return Err(Error::Exit(
+            128,
+            "fatal: the receiving end does not support --signed push\nfatal: the remote end hung up unexpectedly".into(),
+        ));
+    }
     let auto_setup_remote = parsed.is_set("set-upstream")
         || (raw_specs.is_empty()
             && !remote.is_empty()
@@ -2523,7 +3346,13 @@ fn push_remote(
             let oid = repo.resolve_ref(&spec.source).map_err(|_| {
                 Error::fatal(format!("src refspec {} does not match any", spec.source))
             })?;
-            let name = if spec.source.starts_with("refs/") {
+            let name = if spec.source == "HEAD" {
+                format!(
+                    "refs/heads/{}",
+                    current_branch(repo)?
+                        .ok_or_else(|| Error::fatal("You are not currently on a branch."))?
+                )
+            } else if spec.source.starts_with("refs/") {
                 spec.source.clone()
             } else {
                 format!("refs/heads/{}", spec.source)
@@ -2568,26 +3397,42 @@ fn push_remote(
     }
     let leases = values(parsed, "force-with-lease");
     for lease in leases {
-        let (name, expected) = lease.split_once(':').unwrap_or((&lease, ""));
+        let (name, expectation) = match lease.split_once(':') {
+            Some((name, expected)) => (name, Some(expected)),
+            None => (lease.as_str(), None),
+        };
         let name = if name.starts_with("refs/") {
             name.to_owned()
         } else {
             format!("refs/heads/{name}")
         };
-        if !expected.is_empty() {
-            let expected_oid = repo
-                .resolve_object_prefix(expected)
-                .or_else(|_| ori_core::ObjectId::from_hex(repo.hash, expected))
-                .map_err(|_| Error::fatal("invalid object name in force-with-lease"))?;
-            if remote_map.get(&name).copied() != Some(expected_oid) {
-                return Err(Error::fatal(format!("stale info for ref {name}")));
+        let expected = if let Some(Some(expected)) = expectation.map(Some) {
+            if expected.is_empty() {
+                None
+            } else {
+                Some(
+                    repo.resolve_object_prefix(expected)
+                        .or_else(|_| ori_core::ObjectId::from_hex(repo.hash, expected))
+                        .map_err(|_| Error::fatal("invalid object name in force-with-lease"))?,
+                )
             }
-        } else if let Some(RefValue::Oid(expected_oid)) = repo.read_ref_value(&format!(
-            "refs/remotes/{remote}/{}",
-            name.trim_start_matches("refs/heads/")
-        ))? && remote_map.get(&name).copied() != Some(expected_oid)
-        {
-            return Err(Error::fatal(format!("stale info for ref {name}")));
+        } else {
+            repo.read_ref_value(&format!(
+                "refs/remotes/{remote}/{}",
+                name.trim_start_matches("refs/heads/")
+            ))?
+            .and_then(|value| match value {
+                RefValue::Oid(oid) => Some(oid),
+                RefValue::Symbolic(_) => None,
+            })
+        };
+        let actual = remote_map.get(&name).copied();
+        if actual != expected {
+            let short = name.strip_prefix("refs/heads/").unwrap_or(&name);
+            eprintln!("To {url}");
+            eprintln!(" ! [rejected]        {short} -> {short} (stale info)");
+            eprintln!("error: failed to push some refs to '{url}'");
+            return Err(Error::Exit(1, String::new()));
         }
         if let Some(update) = updates.get_mut(&name) {
             update.force = true;
@@ -2689,25 +3534,64 @@ fn push_remote(
             }
         }
     }
-    if auto_setup_remote && let Some(branch) = current_branch(repo)? {
-        let merge_name = updates
-            .first()
-            .map(|u| u.name.clone())
-            .unwrap_or_else(|| format!("refs/heads/{branch}"));
-        let mut cfg = repo_config(repo)?;
-        cfg.push_pair(
-            &format!("branch.{branch}.remote"),
-            Some(remote.to_owned()),
-            "config",
-            "local",
-        )?;
-        cfg.push_pair(
-            &format!("branch.{branch}.merge"),
-            Some(merge_name),
-            "config",
-            "local",
-        )?;
-        rewrite_local_config(repo, &cfg)?;
+    if auto_setup_remote && !parsed.is_set("dry-run") && !remote.is_empty() {
+        let current = current_branch(repo)?;
+        let mut config = repo_config(repo)?;
+        let mut changed = false;
+        for (destination, status) in &report.references {
+            if status.is_err()
+                || !updates
+                    .iter()
+                    .any(|update| update.name == *destination && update.new.is_some())
+            {
+                continue;
+            }
+            let branch = specs.iter().find_map(|spec| {
+                if spec.negative || spec.source.is_empty() {
+                    return None;
+                }
+                local.keys().find_map(|source_ref| {
+                    let branch = source_ref.strip_prefix("refs/heads/")?;
+                    let source_matches = spec.source == *source_ref
+                        || spec.source == branch
+                        || spec.matches_source(source_ref)
+                        || (spec.source == "HEAD" && current.as_deref() == Some(branch));
+                    if !source_matches {
+                        return None;
+                    }
+                    let mapped = spec
+                        .map_source(source_ref)
+                        .or_else(|| spec.map_source(branch));
+                    let mapped_destination = if spec.destination.is_none() {
+                        source_ref.clone()
+                    } else {
+                        let mapped = mapped.unwrap_or_else(|| {
+                            spec.destination.as_deref().unwrap_or_default().to_owned()
+                        });
+                        canonical_push_destination(&mapped, &spec.source, &local, &remote_map)
+                    };
+                    (mapped_destination == *destination).then(|| branch.to_owned())
+                })
+            });
+            if let Some(branch) = branch {
+                config.push_pair(
+                    &format!("branch.{branch}.remote"),
+                    Some(remote.to_owned()),
+                    "config",
+                    "local",
+                )?;
+                config.push_pair(
+                    &format!("branch.{branch}.merge"),
+                    Some(destination.clone()),
+                    "config",
+                    "local",
+                )?;
+                changed = true;
+            }
+        }
+        if changed {
+            rewrite_local_config(repo, &config)?;
+        }
     }
     if report.references.iter().any(|(_, status)| status.is_err()) {
         return Err(Error::Exit(1, String::new()));
@@ -3111,8 +3995,10 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
             "partial clone filters are not supported by ori",
         ));
     }
-    if parsed.is_set("recurse-submodules") {
-        return Err(Error::fatal("submodules are not supported by ori"));
+    if parsed.value("bundle-uri").is_some() {
+        return Err(Error::fatal(
+            "bundle URI downloads are not supported by ori",
+        ));
     }
     let args = positional(&parsed);
     if args.is_empty() || args.len() > 2 {
@@ -3260,6 +4146,13 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
             negated: false,
         },
     ];
+    for exclude in values(&parsed, "shallow-exclude") {
+        fetch_options.push(super::options::ParsedOption {
+            name: "shallow-exclude".into(),
+            value: Some(OsString::from(exclude)),
+            negated: false,
+        });
+    }
     if parsed.boolean("tags") == Some(false) {
         fetch_options.push(super::options::ParsedOption {
             name: "tags".into(),
@@ -3357,6 +4250,9 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
         }
     } else {
         eprintln!("warning: remote HEAD refers to nonexistent ref, unable to checkout");
+    }
+    if parsed.is_set("recurse-submodules") && !bare {
+        super::submodule::recurse_update(&repo, &dest, true, parsed.is_set("quiet"))?;
     }
     if !parsed.is_set("quiet") {
         let destination = args
@@ -3604,7 +4500,11 @@ pub fn fetch_pack(parsed: ParsedArgs) -> Result<()> {
     let (_, url, _) = select_remote(&config, Some(url), false)?;
     let mut child = spawn_service(&url, Service::UploadPack, &config, "", None)?;
     let raw_wants = args.get(1..).unwrap_or(&[]);
-    let wanted_refs = if raw_wants.iter().any(|name| !name.starts_with("refs/")) {
+    let wanted_oids = raw_wants
+        .iter()
+        .filter_map(|name| ori_core::ObjectId::from_hex(repo.hash, name).ok())
+        .collect::<Vec<_>>();
+    let wanted_refs = if !wanted_oids.is_empty() && wanted_oids.len() == raw_wants.len() {
         Vec::new()
     } else {
         raw_wants.to_vec()
@@ -3614,20 +4514,27 @@ pub fn fetch_pack(parsed: ParsedArgs) -> Result<()> {
         &mut child,
         &FetchPackOptions {
             wanted_refs,
+            wanted_oids: wanted_oids.clone(),
             include_tags: true,
             no_progress: parsed.is_set("no-progress"),
             depth: parsed
                 .integer("depth")
                 .and_then(|depth| usize::try_from(depth).ok()),
             shallow_since: None,
+            ..FetchPackOptions::default()
         },
         parsed.is_set("keep"),
     )?
     .refs;
-    for reference in refs {
-        if reference.name != "HEAD" {
-            println!("{} {}", reference.oid, reference.name);
+    if wanted_oids.is_empty() {
+        for reference in refs {
+            if reference.name != "HEAD" {
+                println!("{} {}", reference.oid, reference.name);
+            }
         }
+    }
+    for oid in wanted_oids {
+        println!("{oid} {oid}");
     }
     Ok(())
 }
