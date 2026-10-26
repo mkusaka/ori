@@ -42,6 +42,15 @@ fn diff_index_and_diff_tree_commands() {
 }
 
 #[test]
+fn diff_two_dot_revision_range() {
+    let twin = committed_repo();
+    twin.write("repo/alpha.txt", "one\nchanged\nthree\n");
+    twin.fixture("repo", &["add", "alpha.txt"]);
+    twin.fixture("repo", &["commit", "-q", "-m", "update"]);
+    twin.both("repo", &["diff", "HEAD~1..HEAD", "--stat"]);
+}
+
+#[test]
 fn diff_no_index_compares_files() {
     let twin = committed_repo();
     twin.write("repo/left", "before\n");

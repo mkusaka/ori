@@ -101,6 +101,27 @@ pub fn diff(old: &[u8], new: &[u8], options: &DiffOptions) -> DiffResult {
     }
 }
 
+/// Return the matching old/new line indexes selected by the configured diff
+/// algorithm. The pair indexes are zero-based and preserve diff tie-breaking.
+pub fn matching_lines(
+    old: &[u8],
+    new: &[u8],
+    options: &DiffOptions,
+) -> Option<Vec<(usize, usize)>> {
+    if old.is_empty() || new.is_empty() {
+        return Some(Vec::new());
+    }
+    let (_, _, ops) = compute_ops(old, new, options)?;
+    Some(
+        ops.into_iter()
+            .filter_map(|op| match op {
+                Op::Equal(old, new) => Some((old, new)),
+                Op::Delete(_) | Op::Insert(_) => None,
+            })
+            .collect(),
+    )
+}
+
 /// Return the changed line ranges selected by the same diff machinery used by
 /// `diff`. The merge engine consumes these ranges without parsing a rendered
 /// patch, whose textual form cannot represent arbitrary input bytes safely.

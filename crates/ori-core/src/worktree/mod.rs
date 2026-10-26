@@ -350,7 +350,7 @@ impl Repository {
             git_dir: path_bytes(&self.git_dir),
             global_attributes_file,
         };
-        let attributes = check_attributes(&provider, path, &[b"filter"], &options);
+        let attributes = check_attributes(&provider, path, &[b"filter", b"text", b"eol"], &options);
         if let Some(AttributeValue::Value(driver)) = attributes.get(b"filter".as_slice())
             && !driver.is_empty()
         {
@@ -384,7 +384,14 @@ impl Repository {
                 )));
             }
         }
-        convert_autocrlf(content, path, direction, &config)
+        convert_autocrlf(
+            content,
+            path,
+            direction,
+            &config,
+            attributes.get(b"text".as_slice()),
+            attributes.get(b"eol".as_slice()),
+        )
     }
 }
 
@@ -393,13 +400,27 @@ fn convert_autocrlf(
     path: &[u8],
     direction: WorktreeConversion,
     config: &Config,
+    text: Option<&AttributeValue>,
+    eol: Option<&AttributeValue>,
 ) -> Result<Vec<u8>> {
     let autocrlf = config.value("core.autocrlf").unwrap_or("false");
     let input = autocrlf.eq_ignore_ascii_case("input");
-    let enabled = input || is_true(autocrlf);
-    if !enabled || content.contains(&0) {
+    let autocrlf_enabled = input || is_true(autocrlf);
+    let text_disabled = matches!(text, Some(AttributeValue::Unset))
+        || matches!(text, Some(AttributeValue::Value(value)) if value == b"unset");
+    let text_auto = matches!(text, Some(AttributeValue::Value(value)) if value == b"auto");
+    let text_forced = matches!(text, Some(AttributeValue::Set))
+        || matches!(text, Some(AttributeValue::Value(value)) if value == b"set")
+        || eol.is_some_and(|value| matches!(value, AttributeValue::Value(value) if value == b"lf" || value == b"crlf"));
+    let is_binary = content.contains(&0);
+    let enabled =
+        !text_disabled && (text_forced || (!is_binary && (text_auto || autocrlf_enabled)));
+    if !enabled {
         return Ok(content.to_vec());
     }
+    let eol_crlf =
+        eol.is_some_and(|value| matches!(value, AttributeValue::Value(value) if value == b"crlf"));
+    let smudge_crlf = eol_crlf || (eol.is_none() && autocrlf_enabled && !input);
 
     let has_crlf = content.windows(2).any(|pair| pair == b"\r\n");
     let has_lf = content
@@ -437,7 +458,7 @@ fn convert_autocrlf(
                 Ok(content.to_vec())
             }
         }
-        WorktreeConversion::Smudge if !input => {
+        WorktreeConversion::Smudge if smudge_crlf => {
             let mut smudged = Vec::with_capacity(content.len());
             for (i, byte) in content.iter().copied().enumerate() {
                 if byte == b'\n' && (i == 0 || content[i - 1] != b'\r') {
@@ -549,6 +570,45 @@ pub fn entry_matches_worktree(
             data,
         }
         .oid(entry.oid.kind()))
+}
+
+/// Compare a worktree path after applying the repository's clean conversion
+/// when its raw bytes do not already match the indexed blob.
+pub fn entry_matches_worktree_with_conversion(
+    repo: &Repository,
+    entry: &IndexEntry,
+    path: &Path,
+    repo_path: &[u8],
+    file_mode: bool,
+    symlinks: bool,
+) -> Result<bool> {
+    let Ok((data, mode, metadata)) = read_worktree_file(path, file_mode, symlinks) else {
+        return Ok(false);
+    };
+    let mut current = entry.clone();
+    apply_stat(&mut current, &metadata);
+    current.mode = mode;
+    if !file_mode && entry.mode & 0o170000 == 0o100000 {
+        current.mode = entry.mode;
+    }
+    if current.mode != entry.mode {
+        return Ok(false);
+    }
+    let hash = |data| {
+        GitObject {
+            kind: ObjectKind::Blob,
+            data,
+        }
+        .oid(entry.oid.kind())
+    };
+    if hash(data.clone()) == entry.oid {
+        return Ok(true);
+    }
+    if mode == MODE_SYMLINK {
+        return Ok(false);
+    }
+    let cleaned = repo.convert_worktree_content(repo_path, &data, WorktreeConversion::Clean)?;
+    Ok(hash(cleaned) == entry.oid)
 }
 
 /// Remove non-directory ancestors that would redirect a checkout through a

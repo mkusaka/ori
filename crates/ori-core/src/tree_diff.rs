@@ -60,6 +60,63 @@ pub fn tree_snapshot(repo: &Repository, treeish: &str) -> Result<BTreeMap<Vec<u8
     flatten(repo, oid, &mut Vec::new(), &mut out)?;
     Ok(out)
 }
+
+/// Read one entry from a tree without expanding unrelated subtrees or blobs.
+pub fn tree_entry(repo: &Repository, treeish: &str, path: &[u8]) -> Result<Option<DiffEntry>> {
+    let oid = crate::revision::resolve(repo, treeish)?;
+    let Some((path, mode, oid)) = tree_entry_oid(repo, oid, path)? else {
+        return Ok(None);
+    };
+    let data = if mode & 0o170000 == 0o160000 {
+        format!("Subproject commit {oid}\n").into_bytes()
+    } else {
+        read_blob(repo, oid)?
+    };
+    Ok(Some(DiffEntry {
+        path,
+        mode,
+        oid,
+        data,
+    }))
+}
+
+/// Resolve a path in a tree without reading the referenced blob.
+pub fn tree_entry_oid(
+    repo: &Repository,
+    treeish: ObjectId,
+    path: &[u8],
+) -> Result<Option<(Vec<u8>, u32, ObjectId)>> {
+    let mut tree_oid = peel_tree(repo, treeish)?;
+    let components = path.split(|byte| *byte == b'/').collect::<Vec<_>>();
+    if components.iter().any(|component| component.is_empty()) {
+        return Ok(None);
+    }
+    let mut full_path = Vec::with_capacity(path.len());
+    for (index, component) in components.iter().enumerate() {
+        let tree = Tree::parse(&repo.read_object(&tree_oid)?.data, repo.hash)?;
+        let Some(entry) = tree
+            .entries
+            .into_iter()
+            .find(|entry| entry.name == *component)
+        else {
+            return Ok(None);
+        };
+        if !full_path.is_empty() {
+            full_path.push(b'/');
+        }
+        full_path.extend_from_slice(component);
+        let is_last = index + 1 == components.len();
+        if !is_last {
+            if entry.mode & 0o170000 != 0o040000 {
+                return Ok(None);
+            }
+            tree_oid = entry.oid;
+            continue;
+        }
+        return Ok(Some((full_path, entry.mode, entry.oid)));
+    }
+    Ok(None)
+}
 pub fn index_snapshot(repo: &Repository) -> Result<BTreeMap<Vec<u8>, DiffEntry>> {
     let mut out = BTreeMap::new();
     for entry in repo.read_index()?.entries {
@@ -92,9 +149,13 @@ pub fn worktree_snapshot(
     let config = Config::read_all(Some(repo))?;
     let filemode = config.value("core.filemode").is_none_or(is_true);
     let symlinks = config.value("core.symlinks").is_none_or(is_true);
-    let gitlinks = repo
-        .read_index()?
-        .entries
+    let index = repo.read_index()?.entries;
+    let indexed = index
+        .iter()
+        .filter(|entry| entry.stage() == 0)
+        .map(|entry| (entry.path.clone(), entry.oid))
+        .collect::<BTreeMap<_, _>>();
+    let gitlinks = index
         .into_iter()
         .filter(|entry| entry.stage() == 0 && entry.mode & 0o170000 == 0o160000)
         .map(|entry| (entry.path, entry.mode))
@@ -117,9 +178,33 @@ pub fn worktree_snapshot(
             );
             continue;
         }
-        let Ok((data, mode, _)) = read_worktree_file(&full, filemode, symlinks) else {
+        if let (Some(mode), Some(oid)) = (gitlinks.get(&path), indexed.get(&path)) {
+            out.insert(
+                path.clone(),
+                DiffEntry {
+                    path: path.clone(),
+                    mode: *mode,
+                    oid: *oid,
+                    data: format!("Subproject commit {oid}\n").into_bytes(),
+                },
+            );
+            continue;
+        }
+        let Ok((mut data, mode, _)) = read_worktree_file(&full, filemode, symlinks) else {
             continue;
         };
+        let raw_oid = GitObject {
+            kind: ObjectKind::Blob,
+            data: data.clone(),
+        }
+        .oid(repo.hash);
+        if mode != 0o120000 && indexed.get(&path).is_some_and(|oid| *oid != raw_oid) {
+            data = repo.convert_worktree_content(
+                &path,
+                &data,
+                crate::worktree::WorktreeConversion::Clean,
+            )?;
+        }
         let oid = GitObject {
             kind: ObjectKind::Blob,
             data: data.clone(),

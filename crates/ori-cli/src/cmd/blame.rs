@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 
 use ori_core::date::format_date;
@@ -136,7 +136,7 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
     let tip = ori_core::revision::resolve(&repo, &revision)?;
     let (target_path, final_data) = target_blob(&repo, tip, &file)?;
     let final_lines = split_lines(&final_data);
-    let mut chain = Vec::<(ObjectId, Commit)>::new();
+    let mut chain = Vec::<(ObjectId, Commit, ObjectId)>::new();
     let mut current = tip;
     let mut seen = BTreeSet::new();
     loop {
@@ -144,48 +144,44 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
             break;
         }
         let commit = ori_core::revision::read_commit(&repo, current)?;
-        chain.push((current, commit.clone()));
+        let Some((_, _, blob_oid)) =
+            ori_core::tree_diff::tree_entry_oid(&repo, commit.tree, &target_path)?
+        else {
+            break;
+        };
+        chain.push((current, commit.clone(), blob_oid));
         let Some(parent) = commit.parents.first().copied() else {
             break;
         };
         current = parent;
     }
     chain.reverse();
-    let mut previous_lines: Vec<Vec<u8>> = Vec::new();
+    let mut previous_blob = None;
+    let mut previous_data = Vec::new();
     let mut origins: Vec<ObjectId> = Vec::new();
-    for (oid, commit) in &chain {
-        let (path, content) =
-            target_blob(&repo, *oid, &file).unwrap_or((target_path.clone(), Vec::new()));
-        let new_lines = split_lines(&content);
-        let parent_path_content = commit
-            .parents
-            .first()
-            .and_then(|p| target_blob(&repo, *p, &file).ok())
-            .map(|(_, b)| split_lines(&b))
-            .unwrap_or_default();
-        let parent_origins = if !commit.parents.is_empty() && !origins.is_empty() {
-            origins.clone()
-        } else {
-            Vec::new()
-        };
-        let (mapped, mut next_origins) = map_lines(
-            &new_lines,
-            &parent_path_content,
-            &parent_origins,
+    for (oid, _commit, blob_oid) in &chain {
+        if previous_blob == Some(*blob_oid) {
+            continue;
+        }
+        let content = repo.read_object(blob_oid)?.data;
+        origins = map_lines(
+            &content,
+            &previous_data,
+            &origins,
             *oid,
             parsed.is_set("ignore-space-change"),
         );
-        let _ = path;
-        previous_lines = mapped;
-        origins = next_origins;
-        if origins.len() != previous_lines.len() {
-            next_origins = vec![*oid; previous_lines.len()];
-            origins = next_origins;
-        }
+        previous_data = content;
+        previous_blob = Some(*blob_oid);
     }
     if origins.len() != final_lines.len() {
         origins = vec![tip; final_lines.len()];
     }
+    let abbreviation_lengths = if parsed.is_set("long") {
+        HashMap::new()
+    } else {
+        short_oid_lengths(&repo, &origins)?
+    };
     if let Some(end) = reverse_end {
         origins = vec![end; final_lines.len()];
     }
@@ -200,6 +196,7 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
         .map(|r| r.1.min(final_lines.len()))
         .unwrap_or(final_lines.len());
     let mut output = Vec::new();
+    let line_width = final_lines.len().to_string().len();
     let mut previous_group = None;
     for (idx, line) in final_lines.iter().enumerate() {
         let line_no = idx + 1;
@@ -323,7 +320,12 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
             output.extend_from_slice(
                 format!(
                     "{} {}\t",
-                    short_oid(&repo, oid, parsed.is_set("long"), commit.parents.is_empty()),
+                    short_oid(
+                        &abbreviation_lengths,
+                        oid,
+                        parsed.is_set("long"),
+                        commit.parents.is_empty(),
+                    ),
                     line_no
                 )
                 .as_bytes(),
@@ -335,7 +337,12 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
                 let hex = oid.to_hex();
                 hex[..7.min(hex.len())].to_owned()
             } else {
-                short_oid(&repo, oid, parsed.is_set("long"), commit.parents.is_empty())
+                short_oid(
+                    &abbreviation_lengths,
+                    oid,
+                    parsed.is_set("long"),
+                    commit.parents.is_empty(),
+                )
             };
             if commit.parents.is_empty() && !parsed.is_set("root") && !parsed.is_set("reverse") {
                 hash.insert(0, '^');
@@ -360,18 +367,20 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
                 output.extend_from_slice(date.as_bytes());
                 output.push(b' ');
             }
-            output.extend_from_slice(format!("{line_no}) ").as_bytes());
+            output.extend_from_slice(format!("{line_no:>line_width$}) ").as_bytes());
             output.extend_from_slice(line);
             output.push(b'\n');
         }
     }
-    let _ = previous_lines;
     use std::io::Write;
     std::io::stdout().lock().write_all(&output)?;
     Ok(())
 }
 
 fn target_blob(repo: &Repository, commit: ObjectId, path: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+    if let Some(entry) = ori_core::tree_diff::tree_entry(repo, &commit.to_hex(), path.as_bytes())? {
+        return Ok((entry.path, entry.data));
+    }
     let tree = ori_core::tree_diff::tree_snapshot(repo, &commit.to_hex())?;
     let path_bytes = path.as_bytes();
     let entry = tree
@@ -385,61 +394,45 @@ fn split_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
     if bytes.is_empty() {
         return Vec::new();
     }
-    bytes
-        .split(|b| *b == b'\n')
-        .enumerate()
-        .filter(|(i, line)| !(line.is_empty() && *i == bytes.split(|b| *b == b'\n').count() - 1))
-        .map(|(_, line)| line.to_vec())
-        .collect()
+    let mut lines = bytes.split(|byte| *byte == b'\n').collect::<Vec<_>>();
+    if bytes.ends_with(b"\n") {
+        lines.pop();
+    }
+    lines.into_iter().map(<[u8]>::to_vec).collect()
 }
 fn map_lines(
-    new: &[Vec<u8>],
-    parent: &[Vec<u8>],
+    new: &[u8],
+    parent: &[u8],
     parent_origins: &[ObjectId],
     current: ObjectId,
     ignore_space: bool,
-) -> (Vec<Vec<u8>>, Vec<ObjectId>) {
-    let n = new.len();
-    let m = parent.len();
-    let mut lcs = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            lcs[i][j] = if comparable(&new[i], ignore_space) == comparable(&parent[j], ignore_space)
-            {
-                lcs[i + 1][j + 1] + 1
-            } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
-            };
-        }
-    }
-    let mut mapped = Vec::new();
-    let mut origins = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < n {
-        if j < m && comparable(&new[i], ignore_space) == comparable(&parent[j], ignore_space) {
-            mapped.push(new[i].clone());
-            origins.push(parent_origins.get(j).copied().unwrap_or(current));
-            i += 1;
-            j += 1;
-        } else if j < m && lcs[i][j + 1] > lcs[i + 1][j] {
-            j += 1;
+) -> Vec<ObjectId> {
+    let line_count = |bytes: &[u8]| {
+        if bytes.is_empty() {
+            0
         } else {
-            mapped.push(new[i].clone());
-            origins.push(current);
-            i += 1;
+            bytes.iter().filter(|byte| **byte == b'\n').count()
+                + usize::from(!bytes.ends_with(b"\n"))
         }
+    };
+    let new_count = line_count(new);
+    if new == parent && parent_origins.len() == new_count {
+        return parent_origins.to_vec();
     }
-    (mapped, origins)
-}
-fn comparable(line: &[u8], ignore: bool) -> Vec<u8> {
-    if ignore {
-        line.iter()
-            .copied()
-            .filter(|b| !b.is_ascii_whitespace())
-            .collect()
-    } else {
-        line.to_vec()
+    let options = ori_core::diff::DiffOptions {
+        whitespace: if ignore_space {
+            ori_core::diff::Whitespace::IgnoreAll
+        } else {
+            ori_core::diff::Whitespace::Exact
+        },
+        ..Default::default()
+    };
+    let matches = ori_core::diff::matching_lines(parent, new, &options).unwrap_or_default();
+    let mut origins = vec![current; new_count];
+    for (old_index, new_index) in matches {
+        origins[new_index] = parent_origins.get(old_index).copied().unwrap_or(current);
     }
+    origins
 }
 fn parse_range(value: &str) -> Option<(usize, usize)> {
     let value = value.strip_prefix("-L").unwrap_or(value);
@@ -450,23 +443,46 @@ fn parse_range(value: &str) -> Option<(usize, usize)> {
         Some((n, n))
     }
 }
-fn short_oid(repo: &Repository, oid: ObjectId, long: bool, root: bool) -> String {
+fn short_oid_lengths(repo: &Repository, origins: &[ObjectId]) -> Result<HashMap<ObjectId, usize>> {
+    let needed = origins.iter().copied().collect::<HashSet<_>>();
+    let mut lengths = needed
+        .iter()
+        .map(|oid| (*oid, 7))
+        .collect::<HashMap<_, _>>();
+    if lengths.is_empty() {
+        return Ok(lengths);
+    }
+    let mut minimum = 7;
+    let mut previous: Option<(ObjectId, String)> = None;
+    for oid in repo.all_object_ids()? {
+        let hex = oid.to_hex();
+        if let Some((_, previous_hex)) = previous.as_ref() {
+            let common = previous_hex
+                .bytes()
+                .zip(hex.bytes())
+                .take_while(|(left, right)| left == right)
+                .count();
+            minimum = minimum.max(common + 1);
+        }
+        previous = Some((oid, hex));
+    }
+    for length in lengths.values_mut() {
+        *length = minimum;
+    }
+    Ok(lengths)
+}
+
+fn short_oid(lengths: &HashMap<ObjectId, usize>, oid: ObjectId, long: bool, root: bool) -> String {
     let hex = oid.to_hex();
     if long {
         return hex;
     }
+    let Some(unique_length) = lengths.get(&oid) else {
+        return hex;
+    };
     let minimum = if root { 7 } else { 8 };
-    for len in minimum..=hex.len() {
-        if repo.all_object_ids().is_ok_and(|ids| {
-            ids.iter()
-                .filter(|id| id.to_hex().starts_with(&hex[..len]))
-                .count()
-                == 1
-        }) {
-            return hex[..len].to_owned();
-        }
-    }
-    hex
+    let length = (*unique_length).max(minimum).min(hex.len());
+    hex[..length].to_owned()
 }
 fn timezone(offset: i32) -> String {
     let sign = if offset < 0 { '-' } else { '+' };

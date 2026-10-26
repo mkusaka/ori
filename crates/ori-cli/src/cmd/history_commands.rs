@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::io::{self, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -940,11 +941,15 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
     }
     let children = child_map(&commits);
     let mut values: Vec<_> = commits.into_iter().collect();
-    topo_sort(
-        &mut values,
-        &children,
-        options.all || !options.ref_filters.is_empty(),
-    );
+    if options.topo_order {
+        topo_sort(
+            &mut values,
+            &children,
+            options.all || !options.ref_filters.is_empty(),
+        );
+    } else {
+        date_sort(&mut values, &includes, options.first_parent);
+    }
     if let Some((left, right)) = left_right_sets(repo, options)? {
         values.sort_by_key(|(oid, _)| {
             if left.contains_key(oid) {
@@ -1131,6 +1136,63 @@ fn commit_date(commit: Option<&Commit>) -> i64 {
     commit.map_or(i64::MIN, |commit| commit.committer.date.timestamp)
 }
 
+fn date_sort(values: &mut [(ObjectId, Commit)], roots: &[ObjectId], first_parent: bool) {
+    let by_id = values.iter().cloned().collect::<BTreeMap<_, _>>();
+    let mut queue = BinaryHeap::new();
+    let mut sequence = 0u64;
+    for root in roots {
+        if let Some(commit) = by_id.get(root) {
+            queue.push((
+                commit.committer.date.timestamp,
+                Reverse(sequence),
+                Reverse(*root),
+            ));
+            sequence += 1;
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut ordered = Vec::with_capacity(values.len());
+    while let Some((_, _, Reverse(oid))) = queue.pop() {
+        if !seen.insert(oid) {
+            continue;
+        }
+        let Some(commit) = by_id.get(&oid) else {
+            continue;
+        };
+        ordered.push(oid);
+        let parents = if first_parent {
+            &commit.parents[..commit.parents.len().min(1)]
+        } else {
+            &commit.parents
+        };
+        for parent in parents {
+            if let Some(parent_commit) = by_id.get(parent) {
+                queue.push((
+                    parent_commit.committer.date.timestamp,
+                    Reverse(sequence),
+                    Reverse(*parent),
+                ));
+                sequence += 1;
+            }
+        }
+    }
+    if ordered.len() != values.len() {
+        let mut remainder = values
+            .iter()
+            .filter(|(oid, _)| !seen.contains(oid))
+            .map(|(oid, commit)| (*oid, commit.committer.date.timestamp))
+            .collect::<Vec<_>>();
+        remainder.sort_by_key(|(oid, date)| (Reverse(*date), *oid));
+        ordered.extend(remainder.into_iter().map(|(oid, _)| oid));
+    }
+    for (index, oid) in ordered.into_iter().enumerate() {
+        if let Some(commit) = by_id.get(&oid) {
+            values[index] = (oid, commit.clone());
+        }
+    }
+}
+
 fn topo_sort(
     values: &mut [(ObjectId, Commit)],
     children: &BTreeMap<ObjectId, Vec<ObjectId>>,
@@ -1146,43 +1208,28 @@ fn topo_sort(
         .iter()
         .filter_map(|(oid, count)| (*count == 0).then_some(*oid))
         .collect();
-    let mut preferred_parents = Vec::new();
     let mut ordered = Vec::with_capacity(values.len());
     while !ready.is_empty() {
-        let preferred = preferred_parents
+        let oid = *ready
             .iter()
-            .enumerate()
-            .filter(|(_, oid)| ready.contains(oid))
-            .max_by(|(left_index, left), (right_index, right)| {
+            .max_by(|left, right| {
                 commit_date(by_id.get(left))
                     .cmp(&commit_date(by_id.get(right)))
-                    .then_with(|| left_index.cmp(right_index))
+                    .then_with(|| {
+                        if prefer_ascending_ties {
+                            right.cmp(left)
+                        } else {
+                            left.cmp(right)
+                        }
+                    })
             })
-            .map(|(_, oid)| *oid);
-        let oid = preferred.unwrap_or_else(|| {
-            *ready
-                .iter()
-                .max_by(|left, right| {
-                    commit_date(by_id.get(left))
-                        .cmp(&commit_date(by_id.get(right)))
-                        .then_with(|| {
-                            if prefer_ascending_ties {
-                                right.cmp(left)
-                            } else {
-                                left.cmp(right)
-                            }
-                        })
-                })
-                .expect("ready set is not empty")
-        });
+            .expect("ready set is not empty");
         ready.remove(&oid);
         if remaining.remove(&oid).is_none() {
             continue;
         }
         ordered.push(oid);
-        preferred_parents.clear();
         if let Some(commit) = by_id.get(&oid) {
-            preferred_parents.extend(commit.parents.iter().copied());
             for parent in &commit.parents {
                 if let Some(count) = remaining.get_mut(parent) {
                     *count -= 1;
@@ -1425,6 +1472,11 @@ pub fn log(parsed: ParsedArgs, show: bool) -> Result<()> {
         BTreeMap::new()
     };
     let now = now_timestamp();
+    let abbreviation = if options.abbrev_commit {
+        Some(default_abbreviation_length(&repo)?)
+    } else {
+        None
+    };
     let diff_options = crate::cmd::diff::log_render_options(&parsed, show)?;
     let mut output = Vec::new();
     for (oid, commit) in &values {
@@ -1446,7 +1498,7 @@ pub fn log(parsed: ParsedArgs, show: bool) -> Result<()> {
             *oid,
             commit,
             pretty,
-            options.abbrev_commit,
+            abbreviation,
             refs.iter()
                 .filter(|(_, id)| *id == oid)
                 .map(|(name, _)| name.as_str())
@@ -1487,6 +1539,24 @@ pub fn log(parsed: ParsedArgs, show: bool) -> Result<()> {
     Ok(())
 }
 
+fn default_abbreviation_length(repo: &Repository) -> Result<usize> {
+    let mut minimum = 7;
+    let mut previous: Option<String> = None;
+    for oid in repo.all_object_ids()? {
+        let current = oid.to_hex();
+        if let Some(previous) = previous.as_deref() {
+            let common = previous
+                .bytes()
+                .zip(current.bytes())
+                .take_while(|(left, right)| left == right)
+                .count();
+            minimum = minimum.max(common + 1);
+        }
+        previous = Some(current);
+    }
+    Ok(minimum)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_commit(
     output: &mut Vec<u8>,
@@ -1494,16 +1564,15 @@ fn render_commit(
     oid: ObjectId,
     commit: &Commit,
     pretty: &str,
-    abbrev: bool,
+    abbreviation: Option<usize>,
     decorations: Vec<&str>,
     now: i64,
 ) -> Result<()> {
     let full = oid.to_hex();
-    let short = if abbrev {
-        full[..7.min(full.len())].to_owned()
-    } else {
-        full.clone()
-    };
+    let short = abbreviation.map_or_else(
+        || full.clone(),
+        |length| full[..length.min(full.len())].to_owned(),
+    );
     let subject = String::from_utf8_lossy(
         commit
             .message
