@@ -4904,6 +4904,9 @@ pub fn fetch_pack(parsed: ParsedArgs) -> Result<()> {
     let args = positional(&parsed);
     let url = args.first().ok_or_else(|| usage(FETCH_PACK_USAGE))?;
     let repo = Repository::discover()?;
+    if parsed.is_set("diag-url") {
+        return diag_url(url);
+    }
     let config = repo_config(&repo)?;
     let (_, url, _) = select_remote(&config, Some(url), false)?;
     let mut child = spawn_service(&url, Service::UploadPack, &config, "", None)?;
@@ -4946,6 +4949,51 @@ pub fn fetch_pack(parsed: ParsedArgs) -> Result<()> {
     }
     Ok(())
 }
+/// `fetch-pack --diag-url`: print how `url` splits into protocol, host and path.
+fn diag_url(url: &str) -> Result<()> {
+    let split_authority = |rest: &str| {
+        let end = rest.find('/').unwrap_or(rest.len());
+        (rest[..end].to_owned(), rest[end..].to_owned())
+    };
+    let mut out = format!("Diag: url={url}\n");
+    if let Some(rest) = url.strip_prefix("file://") {
+        let (host, path) = split_authority(rest);
+        out += &format!("Diag: protocol=file\nDiag: hostandport={host}\nDiag: path={path}\n");
+    } else if let Some(rest) = url.strip_prefix("git://") {
+        let (host, path) = split_authority(rest);
+        let path = path
+            .strip_prefix('/')
+            .filter(|p| p.starts_with('~'))
+            .unwrap_or(&path);
+        out += &format!("Diag: protocol=git\nDiag: hostandport={host}\nDiag: path={path}\n");
+    } else {
+        match RemoteUrl::parse(url)? {
+            RemoteUrl::Ssh {
+                user,
+                host,
+                port,
+                path,
+            } => {
+                let user = user.map(|user| format!("{user}@")).unwrap_or_default();
+                let port = port.map_or("NONE".to_owned(), |port| port.to_string());
+                out += &format!(
+                    "Diag: protocol=ssh\nDiag: userandhost={user}{host}\nDiag: port={port}\nDiag: path={path}\n"
+                );
+            }
+            RemoteUrl::Local(path) => {
+                out += &format!("Diag: protocol=file\nDiag: hostandport=\nDiag: path={path}\n");
+            }
+            _ => {
+                return Err(Error::fatal(format!(
+                    "unsupported URL for --diag-url: {url}"
+                )));
+            }
+        }
+    }
+    print!("{out}");
+    Ok(())
+}
+
 pub fn send_pack(parsed: ParsedArgs) -> Result<()> {
     let args = positional(&parsed);
     let url = args.first().ok_or_else(|| usage(SEND_PACK_USAGE))?;

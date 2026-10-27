@@ -694,3 +694,27 @@ fn clone_of_an_existing_directory_named_like_host_path_is_local() {
     twin.both("foobar", &["log", "--format=%H %s"]);
     twin.both("foobar", &["config", "remote.origin.url"]);
 }
+
+#[test]
+fn fetch_pack_diag_url_reports_how_each_url_form_is_parsed() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-q", "repo"]);
+    for url in [
+        "ssh+git://host/~re:po",
+        "git+ssh://user@[::1]:/repo",
+        "ssh://user@::1:/~re/po",
+        "ssh://User@[::1]:22/repo",
+        "ssh://user@h:abc/x",
+        "git://user@[::1]:/~re:po",
+        "git://User@host:22/re/po",
+        "file://User@[::1]/~repo",
+        "file:///repo",
+        "./[::1]:23:repo",
+        "./file:[:aa/~repo",
+        "host:re:po",
+        "[::1]:/~re/po",
+        "/abs/repo",
+    ] {
+        twin.both("repo", &["fetch-pack", "--diag-url", url]);
+    }
+}

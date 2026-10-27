@@ -307,7 +307,7 @@ impl RemoteUrl {
                 user: user.map(|user| percent_decode(&user)).transpose()?,
                 host,
                 port,
-                path: format!("/{path}"),
+                path: ssh_path(&format!("/{path}")),
             });
         }
         if let Some(rest) = input.strip_prefix("git://") {
@@ -346,7 +346,7 @@ impl RemoteUrl {
                     user,
                     host,
                     port,
-                    path: input[colon + 1..].to_owned(),
+                    path: ssh_path(&input[colon + 1..]),
                 });
             }
         }
@@ -359,6 +359,14 @@ impl RemoteUrl {
             _ => None,
         }
     }
+}
+
+/// A remote `/~user/repo` path means `~user/repo` relative to that home.
+fn ssh_path(path: &str) -> String {
+    path.strip_prefix('/')
+        .filter(|rest| rest.starts_with('~'))
+        .unwrap_or(path)
+        .to_owned()
 }
 
 /// The colon ending the host of an scp-like `[user@]host:path`, if `input`
@@ -415,7 +423,7 @@ fn split_ssh_authority(authority: &str) -> Result<(Option<String>, String, Optio
         _ => (None, inner),
     };
     let host = match host.split_once(':') {
-        Some((name, rest)) if port.is_none() && !rest.contains(':') => {
+        Some((name, rest)) if port.is_none() && rest.bytes().all(|b| b.is_ascii_digit()) => {
             port = parse_port(rest)?;
             name.to_owned()
         }
@@ -838,11 +846,6 @@ impl SshCommand {
                     SshVariant::Simple
                 }
             }
-        };
-        let path = if path.starts_with("/~") {
-            &path[1..]
-        } else {
-            path
         };
         let mut command = self.base_command();
         command
@@ -3760,12 +3763,7 @@ mod tests {
             use_shell: false,
             variant: Some(SshVariant::Plink),
         };
-        let url = RemoteUrl::Ssh {
-            user: Some("u".into()),
-            host: "h".into(),
-            port: Some(2222),
-            path: "/~repo".into(),
-        };
+        let url = RemoteUrl::parse("ssh://u@h:2222/~repo").unwrap();
         let command = ssh.command_for(&url, "git-upload-pack", true).unwrap();
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
