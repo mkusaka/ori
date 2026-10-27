@@ -481,7 +481,7 @@ fn reachable_ref_commits(
     Ok(commits)
 }
 
-fn bitmap_commit_tip(repo: &Repository, mut oid: ObjectId) -> Result<Option<ObjectId>> {
+pub(super) fn bitmap_commit_tip(repo: &Repository, mut oid: ObjectId) -> Result<Option<ObjectId>> {
     for _ in 0..64 {
         let object = repo.read_object(&oid)?;
         match object.kind {

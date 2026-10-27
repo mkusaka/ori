@@ -492,3 +492,67 @@ fn full_repack_removes_multi_pack_index_of_deleted_packs() {
     t.fixture("repo", &["fsck"]);
     t.both("repo", &["rev-list", "--count", "--objects", "--all"]);
 }
+
+#[test]
+fn rev_list_walks_refs_to_tags_trees_and_blobs() {
+    let t = quiet_repo();
+    let blob = t.both_stdin("repo", &["hash-object", "-w", "--stdin"], b"tagged blob\n");
+    let blob = blob.stdout.trim();
+    t.fixture("repo", &["tag", "tagged-blob", blob]);
+    t.fixture("repo", &["tag", "-a", "-m", "blob", "annotated-blob", blob]);
+    t.fixture(
+        "repo",
+        &["tag", "-a", "-m", "commit", "annotated", "HEAD~1"],
+    );
+    t.fixture("repo", &["update-ref", "refs/tree", "HEAD~1^{tree}"]);
+    for args in [
+        &["rev-list", "--all"][..],
+        &["log", "--oneline", "--all"],
+        &["rev-list", "tagged-blob"],
+        &["rev-list", "--objects", "--all"],
+        &["rev-list", "--objects", "annotated-blob"],
+        &["rev-list", "--objects", "--no-object-names", "annotated"],
+        &["rev-list", "--objects", "tagged-blob", "HEAD"],
+        &["rev-list", "--objects", "refs/tree"],
+        &["rev-list", "--count", "--objects", "--all"],
+    ] {
+        t.both("repo", args);
+    }
+    t.fixture("repo", &["repack", "-adbq"]);
+    for args in [
+        &[
+            "rev-list",
+            "--use-bitmap-index",
+            "--count",
+            "--objects",
+            "--all",
+        ][..],
+        &[
+            "rev-list",
+            "--use-bitmap-index",
+            "--count",
+            "--objects",
+            "tagged-blob",
+            "HEAD",
+        ],
+    ] {
+        t.both("repo", args);
+    }
+    let args = [
+        "rev-list",
+        "--use-bitmap-index",
+        "--objects",
+        "--no-object-names",
+        "tagged-blob",
+        "HEAD",
+    ];
+    let expected = t.reference("repo", &args);
+    let actual = t.candidate("repo", &args);
+    let sorted = |output: &str| {
+        let mut lines = output.lines().map(str::to_owned).collect::<Vec<_>>();
+        lines.sort_unstable();
+        lines
+    };
+    assert_eq!(actual.code, expected.code, "{actual:?}");
+    assert_eq!(sorted(&actual.stdout), sorted(&expected.stdout));
+}
