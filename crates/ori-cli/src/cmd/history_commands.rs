@@ -2300,289 +2300,81 @@ fn decorations_for(
     Ok(values)
 }
 
-fn graph_prefix(
-    lanes: &[ObjectId],
-    target: usize,
-    width: usize,
-    first: bool,
-    pending_slashes: &BTreeSet<usize>,
-    spread_pending: bool,
-) -> Vec<u8> {
-    let mut prefix = Vec::with_capacity(width * 2);
-    for index in 0..width {
-        if first && index == target {
-            prefix.extend_from_slice(b"* ");
-        } else if index < lanes.len() {
-            prefix.extend_from_slice(b"| ");
-        } else {
-            prefix.extend_from_slice(b"  ");
-        }
-    }
-    for &start in pending_slashes {
-        let end = if spread_pending {
-            lanes.len()
-        } else {
-            start + 1
-        };
-        for lane in start..end {
-            if lane < width && lane != target {
-                prefix[lane * 2] = if lane > target { b'\\' } else { b'/' };
-            }
-        }
-    }
-    prefix
-}
-
-fn graph_edge_transition(edge: &mut [u8], from: usize, to: usize) {
-    let width = edge.len() / 2;
-    if from >= width || to >= width {
-        return;
-    }
-    if from == to {
-        edge[from * 2] = b'|';
-    }
-    if to > from {
-        for column in from..to {
-            edge[column * 2 + 1] = b'\\';
-        }
-    } else if to < from {
-        for column in to..from {
-            edge[column * 2 + 1] = b'/';
-        }
-    }
-}
-
-fn write_colored_graph_line(output: &mut Vec<u8>, line: &[u8], colors: &[String]) {
-    if colors.is_empty() {
-        output.extend_from_slice(line);
-        return;
-    }
-    for (index, byte) in line.iter().copied().enumerate() {
-        if byte == b' ' || byte == b'*' {
-            output.push(byte);
-            continue;
-        }
-        let lane = if matches!(byte, b'-' | b'.') {
-            index.div_ceil(2) + 1
-        } else {
-            index.div_ceil(2)
-        };
-        if let Some(sequence) = color_sequence(&colors[lane % colors.len()]) {
-            output.extend_from_slice(sequence.as_bytes());
-            output.push(byte);
-            output.extend_from_slice(b"\x1b[m");
-        } else {
-            output.push(byte);
-        }
-    }
-}
-
-struct GraphRenderContext<'a> {
-    visible: &'a BTreeSet<ObjectId>,
-    include_unshown_parents: bool,
-    pending_slashes: &'a mut BTreeSet<usize>,
-    colors: Option<&'a [String]>,
-}
-
-fn render_graph_commit(
+/// Interleaves a commit's graph rows with its message the way Git does:
+/// the commit row carries the first line, later lines take the following
+/// rows (padding once they run out), and leftover rows follow the message.
+/// Formats that separate commits get a separator row; formats that end in a
+/// terminator get one terminator row.
+fn write_graph_commit(
     output: &mut Vec<u8>,
-    lanes: &mut Vec<ObjectId>,
-    oid: ObjectId,
-    commit: &Commit,
-    rendered: &[u8],
-    context: GraphRenderContext<'_>,
-) {
-    let GraphRenderContext {
-        visible,
-        include_unshown_parents,
-        pending_slashes,
-        colors,
-    } = context;
-    let parents = commit
-        .parents
-        .iter()
-        .filter(|parent| visible.contains(parent))
-        .copied()
-        .collect::<Vec<_>>();
-    let lane = lanes
-        .iter()
-        .position(|item| *item == oid)
-        .unwrap_or_else(|| {
-            lanes.push(oid);
-            lanes.len() - 1
-        });
-    let width = if include_unshown_parents {
-        lanes
-            .len()
-            .saturating_add(usize::from(commit.parents.len() > 1))
-            .max(commit.parents.len() + lane)
-            .max(lane + 1)
-            .max(
-                pending_slashes
-                    .iter()
-                    .filter(|slash_lane| **slash_lane != lane)
-                    .map(|lane| lane + 2)
-                    .max()
-                    .unwrap_or(0),
-            )
-    } else {
-        lanes.len().max(parents.len()).max(lane + 1)
+    rows: super::log_graph::Rows,
+    message: &[u8],
+    separate: bool,
+    terminated: bool,
+    pending: &mut Vec<super::log_graph::Row>,
+    palette: &[&str],
+) -> bool {
+    let super::log_graph::Rows {
+        before,
+        commit,
+        after,
+        padding_before,
+        padding_after,
+    } = rows;
+    let mut before = before.into_iter();
+    let mut after = after.into_iter();
+    let emit = |output: &mut Vec<u8>, row: &super::log_graph::Row, text: &[u8]| {
+        row.render(palette, output);
+        output.extend_from_slice(text);
+        output.push(b'\n');
     };
-    let previous_slashes = if include_unshown_parents {
-        std::mem::take(pending_slashes)
-    } else {
-        BTreeSet::new()
-    };
-    let mut first_line = true;
-    for line in rendered.split_inclusive(|byte| *byte == b'\n') {
-        let mut prefix = graph_prefix(
-            lanes,
-            lane,
-            width,
-            first_line,
-            &previous_slashes,
-            include_unshown_parents && commit.parents.len() > 1,
-        );
-        if first_line
-            && lane == 0
-            && parents.len() == 1
-            && lanes.iter().position(|item| *item == parents[0]) == Some(1)
-        {
-            prefix[2] = b'/';
-        }
-        if first_line && parents.len() > 2 {
-            let marker = lane * 2;
-            let dashes = if parents.len() == 3 {
-                1
-            } else {
-                parents.len() - 1
-            };
-            let last = marker + dashes + 1;
-            if last < prefix.len() {
-                prefix[marker + 1..last].fill(b'-');
-                prefix[last] = b'.';
+    if separate && !terminated {
+        if pending.is_empty() && output.ends_with(b"\n") {
+            match before.next() {
+                Some(row) => emit(output, &row, b""),
+                None => emit(output, &padding_before, b""),
+            }
+        } else {
+            output.push(b'\n');
+            for row in pending.drain(..) {
+                emit(output, &row, b"");
             }
         }
-        if let Some(colors) = colors {
-            write_colored_graph_line(output, &prefix, colors);
-        } else {
-            output.extend_from_slice(&prefix);
+    }
+    for row in before {
+        emit(output, &row, b"");
+    }
+    let complete = message.ends_with(b"\n");
+    let body = message.strip_suffix(b"\n").unwrap_or(message);
+    let mut lines = body.split(|byte| *byte == b'\n');
+    let mut padded = false;
+    commit.render(palette, output);
+    output.extend_from_slice(lines.next().unwrap_or_default());
+    for line in lines {
+        output.push(b'\n');
+        match after.next() {
+            Some(row) => row.render(palette, output),
+            None => {
+                padded = true;
+                padding_after.render(palette, output);
+            }
         }
         output.extend_from_slice(line);
-        first_line = false;
     }
-    if !rendered.is_empty() && !rendered.ends_with(b"\n") {
+    if complete || terminated {
         output.push(b'\n');
     }
-    if rendered.is_empty() {
-        return;
+    if !complete && !terminated {
+        pending.extend(after);
+        return padded;
     }
-    let old_lanes = lanes.clone();
-    let mut next = lanes.clone();
-    if lane < next.len() {
-        next.remove(lane);
+    for row in after {
+        emit(output, &row, b"");
     }
-    let lane_parents = if include_unshown_parents {
-        &commit.parents
-    } else {
-        &parents
-    };
-    for (offset, parent) in lane_parents.iter().enumerate() {
-        if !next.contains(parent) {
-            next.insert((lane + offset).min(next.len()), *parent);
-        }
+    if complete && terminated {
+        emit(output, &padding_after, b"");
     }
-    let joined = parents.len() <= 1
-        && parents
-            .first()
-            .and_then(|parent| old_lanes.iter().position(|item| item == parent))
-            .is_some_and(|parent_lane| parent_lane != lane);
-    let is_merge = if include_unshown_parents {
-        commit.parents.len() > 1
-    } else {
-        parents.len() > 1
-    };
-    let mut pending_after_commit = Vec::new();
-    if is_merge || joined {
-        let parent_count = if include_unshown_parents {
-            commit.parents.len()
-        } else {
-            parents.len()
-        };
-        let edge_width = old_lanes
-            .len()
-            .max(next.len())
-            .max(parent_count + lane)
-            .max(lane + 1);
-        let mut edge = vec![b' '; edge_width * 2];
-        for col in 0..edge_width {
-            if col < lane {
-                edge[col * 2] = b'|';
-            }
-        }
-        if is_merge && include_unshown_parents {
-            for (source, old_oid) in old_lanes.iter().enumerate() {
-                if *old_oid == oid {
-                    for (parent_index, parent) in commit.parents.iter().enumerate() {
-                        let existing_lane = next.iter().position(|item| item == parent);
-                        let destination = existing_lane
-                            .filter(|parent_lane| parent_index == 0 || *parent_lane > lane)
-                            .unwrap_or(lane + parent_index);
-                        graph_edge_transition(&mut edge, source, destination);
-                        if parent_index > 0 {
-                            pending_after_commit.push(destination);
-                        }
-                    }
-                } else if let Some(destination) = next.iter().position(|item| item == old_oid) {
-                    graph_edge_transition(&mut edge, source, destination);
-                }
-            }
-        } else if is_merge {
-            edge[lane * 2] = b'|';
-            if let Some(first_parent) = parents.first()
-                && let Some(parent_lane) = next.iter().position(|item| item == first_parent)
-                && parent_lane != lane
-            {
-                let connector = lane * 2 + 1;
-                if connector < edge.len() {
-                    edge[connector] = if parent_lane > lane { b'\\' } else { b'/' };
-                }
-            }
-            for parent in parents.iter().skip(1) {
-                if let Some(col) = next.iter().position(|item| item == parent) {
-                    let index = if col > lane { col * 2 - 1 } else { col * 2 };
-                    edge[index] = if col > lane { b'\\' } else { b'/' };
-                }
-            }
-        } else if let Some(parent) = parents.first()
-            && let Some(parent_lane) = next.iter().position(|item| item == parent)
-        {
-            edge[parent_lane * 2] = b'|';
-            let old_parent_lane = old_lanes
-                .iter()
-                .position(|item| item == parent)
-                .unwrap_or(parent_lane);
-            let connector = if old_parent_lane > lane {
-                lane * 2 + 1
-            } else {
-                lane * 2 - 1
-            };
-            if connector < edge.len() {
-                edge[connector] = b'/';
-            }
-        }
-        if let Some(colors) = colors {
-            write_colored_graph_line(output, &edge, colors);
-            output.push(b'\n');
-        } else {
-            output.extend_from_slice(&edge);
-            output.push(b'\n');
-        }
-    }
-    if include_unshown_parents {
-        pending_slashes.extend(pending_after_commit);
-    }
-    *lanes = next;
+    padded
 }
 
 pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
@@ -2808,8 +2600,21 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
             .value(name)
             .is_some_and(|value| value.to_str() == Some(""))
     });
-    let mut graph_lanes = Vec::<ObjectId>::new();
-    let mut graph_pending_slashes = BTreeSet::<usize>::new();
+    let graph_palette = config.value("log.graphcolors").map(|value| {
+        value
+            .split(',')
+            .map(|color| color.trim().to_owned())
+            .collect::<Vec<_>>()
+    });
+    let graph_palette = if options.color.as_deref() == Some("always") {
+        super::log_graph::palette(graph_palette.as_deref())
+    } else {
+        Vec::new()
+    };
+    let mut graph = super::log_graph::Graph::new(graph_palette.len());
+    let graph_terminated =
+        pretty == "oneline" || pretty == "reference" || pretty.starts_with("tformat:");
+    let mut graph_pending = Vec::<super::log_graph::Row>::new();
     let visible_commits = values.iter().map(|(oid, _)| *oid).collect::<BTreeSet<_>>();
     let mut children_by_parent = BTreeMap::<ObjectId, Vec<ObjectId>>::new();
     for (child, commit) in &values {
@@ -2861,15 +2666,6 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
             &refs,
             options.decorate_style.as_deref().unwrap_or("short"),
         )?;
-        let graph_palette = config.value("log.graphcolors").map(|value| {
-            value
-                .split(',')
-                .map(|color| color.trim().to_owned())
-                .collect::<Vec<_>>()
-        });
-        let graph_colors = (options.color.as_deref() == Some("always"))
-            .then_some(graph_palette.as_deref())
-            .flatten();
         let mut rendered = Vec::new();
         let source = source_by_commit.get(oid).map(String::as_str).unwrap_or("");
         render_commit(
@@ -2897,19 +2693,30 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
             let include_unshown_parents = options.paths.is_empty()
                 && options.excludes.is_empty()
                 && options.max_count.is_some();
-            render_graph_commit(
+            let parents = commit
+                .parents
+                .iter()
+                .filter(|parent| include_unshown_parents || visible_commits.contains(parent))
+                .copied()
+                .collect::<Vec<_>>();
+            let rows = graph.add(*oid, &parents, marker.bytes().next().unwrap_or(b'*'));
+            let message = if pretty == "oneline" || pretty == "reference" {
+                rendered.strip_suffix(b"\n").unwrap_or(&rendered)
+            } else {
+                &rendered
+            };
+            let padded = write_graph_commit(
                 &mut output,
-                &mut graph_lanes,
-                *oid,
-                commit,
-                &rendered,
-                GraphRenderContext {
-                    visible: &visible_commits,
-                    include_unshown_parents,
-                    pending_slashes: &mut graph_pending_slashes,
-                    colors: graph_colors,
-                },
+                rows,
+                message,
+                commit_index > 0,
+                graph_terminated,
+                &mut graph_pending,
+                &graph_palette,
             );
+            if padded {
+                graph.padded();
+            }
         } else {
             output.extend_from_slice(marker.as_bytes());
             output.extend_from_slice(&rendered);
@@ -3070,8 +2877,9 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
             }
         }
     }
-    if options.graph && pretty.starts_with("format:") && output.ends_with(b"\n") {
-        output.pop();
+    for row in graph_pending {
+        output.push(b'\n');
+        row.render(&graph_palette, &mut output);
     }
     if log_color_enabled(&parsed, &repo)? {
         output = colorize_log_headers(output);
@@ -4216,7 +4024,7 @@ fn format_commit(
     Ok(output)
 }
 
-fn color_sequence(name: &str) -> Option<&'static str> {
+pub(super) fn color_sequence(name: &str) -> Option<&'static str> {
     match name {
         "red" => Some("\x1b[31m"),
         "green" => Some("\x1b[32m"),

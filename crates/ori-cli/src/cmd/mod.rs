@@ -26,6 +26,7 @@ pub mod history_commands;
 pub mod index_pack;
 pub mod interpret_trailers;
 pub mod log;
+mod log_graph;
 pub mod ls_files;
 pub mod mailinfo;
 pub mod mailsplit;
