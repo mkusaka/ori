@@ -954,3 +954,53 @@ fn push_refspecs_expand_like_git_push() {
         twin.both(&remote, &["for-each-ref"]);
     }
 }
+
+#[test]
+fn shallow_boundary_uses_each_commits_shortest_depth() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-q", "-b", "main", "src"]);
+    for message in ["one", "two", "three"] {
+        twin.fixture("src", &["commit", "-q", "--allow-empty", "-m", message]);
+    }
+    twin.fixture("src", &["switch", "-q", "-c", "branch"]);
+    for message in ["four", "five"] {
+        twin.fixture("src", &["commit", "-q", "--allow-empty", "-m", message]);
+    }
+    twin.fixture("src", &["switch", "-q", "main"])
+        .fixture("src", &["merge", "-q", "--no-ff", "-m", "merge", "branch"]);
+    let clone = [
+        "clone",
+        "-q",
+        "--bare",
+        "--depth",
+        "3",
+        "--no-local",
+        "src",
+        "deep.git",
+    ];
+    assert_eq!(
+        twin.candidate(".", &clone).code,
+        twin.reference(".", &clone).code
+    );
+    twin.both("deep.git", &["config", "--get-all", "remote.origin.fetch"]);
+    let history = |twin: &Twin| {
+        // Equal commit dates make log order a tie-break detail; compare sets.
+        let lines = |out: support::Outcome| {
+            let mut lines = out.stdout.lines().map(str::to_owned).collect::<Vec<_>>();
+            lines.sort();
+            lines
+        };
+        let args = ["log", "--format=%s", "--all"];
+        assert_eq!(
+            lines(twin.candidate("deep.git", &args)),
+            lines(twin.reference("deep.git", &args))
+        );
+    };
+    history(&twin);
+    let deepen = ["fetch", "-q", "origin", "--deepen=1"];
+    assert_eq!(
+        twin.candidate("deep.git", &deepen).code,
+        twin.reference("deep.git", &deepen).code
+    );
+    history(&twin);
+}

@@ -1453,6 +1453,8 @@ fn collect_reachable_limited(
                 continue;
             }
             visited_depth.insert(oid, depth);
+            // Reached again by a shorter path: decide its boundary afresh.
+            shallow.remove(&oid);
             let commit = Commit::parse(&object.data, repo.hash)?;
             if shallow_since.is_some_and(|since| commit.committer.date.timestamp < since) {
                 continue;

@@ -4292,6 +4292,8 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
         .unwrap_or(parsed.integer("depth").is_some_and(|depth| depth > 0));
     let fetch_spec = if mirror {
         "+refs/*:refs/*".to_owned()
+    } else if bare && single_branch {
+        format!("+refs/heads/{branch}:refs/heads/{branch}")
     } else if bare {
         "+refs/heads/*:refs/heads/*".to_owned()
     } else if single_branch {
@@ -4299,11 +4301,12 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
     } else {
         format!("+refs/heads/*:refs/remotes/{origin}/*")
     };
+    // A bare clone records no fetch refspec: it has no remote-tracking refs.
     write_remote_section(
         &repo,
         &origin,
         helper_url.as_deref().unwrap_or(&url),
-        Some(&fetch_spec),
+        (!bare || mirror).then_some(fetch_spec.as_str()),
         None,
     )?;
     if mirror {
