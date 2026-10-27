@@ -1094,8 +1094,11 @@ fn index_from_map(
     tree: &BTreeMap<Vec<u8>, FileEntry>,
 ) -> Result<ori_core::index::Index> {
     let mut index = ori_core::index::Index::new(2, repo.hash)?;
-    for (path, file) in tree {
-        index.insert(ori_core::index::IndexEntry {
+    // The map is already in index order and import commands keep it free of
+    // file/directory conflicts, so skip `Index::insert`'s linear checks.
+    index.entries = tree
+        .iter()
+        .map(|(path, file)| ori_core::index::IndexEntry {
             ctime_seconds: 0,
             ctime_nanoseconds: 0,
             mtime_seconds: 0,
@@ -1109,8 +1112,8 @@ fn index_from_map(
             oid: file.oid,
             flags: Default::default(),
             path: path.clone(),
-        })?;
-    }
+        })
+        .collect();
     Ok(index)
 }
 
