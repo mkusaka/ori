@@ -86,6 +86,74 @@ fn graph_octopus_merge_matches_git() {
     t.both("repo", &["log", "--graph", "--first-parent", "--oneline"]);
 }
 
+/// Builds commits with explicit parents on an empty tree and tags each one.
+/// Every commit here descends from the one before it, so the topological
+/// order Git draws is forced even though the fixture dates are all equal.
+fn tagged_dag(commits: &[(&str, &[&str])]) -> Twin {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"]);
+    for (name, parents) in commits {
+        let mut args = vec![
+            "commit-tree",
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            "-m",
+            name,
+        ];
+        for parent in *parents {
+            args.extend(["-p", parent]);
+        }
+        let oid = t.reference("repo", &args).stdout.trim().to_owned();
+        t.fixture("repo", &args)
+            .fixture("repo", &["tag", name, &oid]);
+    }
+    t
+}
+
+#[test]
+fn graph_collapses_far_lanes_with_horizontal_runs() {
+    let t = tagged_dag(&[
+        ("c0", &[]),
+        ("c1", &["c0"]),
+        ("c2", &["c1"]),
+        ("c3", &["c2"]),
+        ("c4", &["c3"]),
+        ("octopus", &["c4", "c1", "c2", "c3"]),
+    ]);
+    for format in ["--oneline", "--format=medium", "--format=%s%n%b"] {
+        t.both("repo", &["log", "--graph", format, "octopus"]);
+    }
+}
+
+#[test]
+fn graph_expands_octopus_lanes_and_continues_diagonals() {
+    let t = tagged_dag(&[
+        ("c0", &[]),
+        ("c1", &["c0"]),
+        ("c2", &["c1"]),
+        ("c3", &["c2"]),
+        ("c4", &["c3"]),
+        ("c5", &["c4"]),
+        ("merge", &["c5", "c3"]),
+        ("octopus", &["merge", "c1", "c4"]),
+        ("top", &["octopus", "c2"]),
+    ]);
+    for format in ["--oneline", "--format=medium", "--format=format:%s"] {
+        t.both("repo", &["log", "--graph", format, "top"]);
+    }
+    t.both(
+        "repo",
+        &[
+            "-c",
+            "log.graphColors=red,green,yellow,blue,magenta,cyan",
+            "log",
+            "--graph",
+            "--color=always",
+            "--format=%s",
+            "top",
+        ],
+    );
+}
+
 #[test]
 fn log_filters_dates_decorations_sources_and_no_walk_match_git() {
     let t = repo_with_history();

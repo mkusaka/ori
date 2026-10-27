@@ -441,17 +441,12 @@ fn list_branches(
     }
     let abbrev = if parsed.is_set("no-abbrev") {
         repo.hash.size() * 2
+    } else if let Some(value) = parsed.integer("abbrev") {
+        (value.max(0) as usize).max(4)
+    } else if verbose > 0 || current.is_none() {
+        repo.abbreviation_length()?
     } else {
-        parsed
-            .integer("abbrev")
-            .map(|value| value.max(0) as usize)
-            .or_else(|| {
-                config
-                    .value("core.abbrev")
-                    .and_then(|v| v.parse::<usize>().ok())
-            })
-            .unwrap_or(7)
-            .max(4)
+        7
     };
     let mut filter_args = parsed.clone();
     let mut patterns = patterns.to_vec();

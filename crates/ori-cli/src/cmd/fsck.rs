@@ -1,11 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 use ori_core::config::Config;
 use ori_core::index::Index;
 use ori_core::object::{GitObject, ObjectKind};
-use ori_core::packfile::PackIndex;
 use ori_core::repo::Repository;
 use ori_core::{Error, ObjectId, Result};
 
@@ -124,12 +123,14 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
 
     if parsed.is_set("unreachable") || parsed.boolean("dangling") != Some(false) {
         let mut unreachable = all.difference(&reachable).copied().collect::<Vec<_>>();
-        let pack_order = packed_object_order(&repo)?;
+        // Git lists them in the slot order of its in-memory object table: the
+        // first four id bytes as a little-endian integer, modulo a power of two
+        // at least twice the object count (minimum 32).
+        // ponytail: ignores linear-probing displacement on slot collisions.
+        let slots = (2 * all.len()).next_power_of_two().max(32);
         unreachable.sort_by_key(|oid| {
-            pack_order
-                .get(oid)
-                .copied()
-                .unwrap_or((usize::MAX, u64::MAX))
+            let bytes = oid.as_bytes();
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize % slots
         });
         let mut objects = Vec::new();
         for oid in unreachable {
@@ -293,34 +294,6 @@ fn object_references(object: &GitObject, hash: ori_core::hash::HashKind) -> Resu
             Ok(result)
         }
     }
-}
-
-fn packed_object_order(repo: &Repository) -> Result<HashMap<ObjectId, (usize, u64)>> {
-    let mut result = HashMap::new();
-    let mut pack_number = 0;
-    for objects in repo.object_directories()? {
-        let pack_dir = objects.join("pack");
-        let Ok(entries) = fs::read_dir(pack_dir) else {
-            continue;
-        };
-        let mut indexes = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|extension| extension == "idx"))
-            .collect::<Vec<_>>();
-        indexes.sort();
-        for path in indexes {
-            let index = PackIndex::parse(
-                &fs::read(path).map_err(|error| error.to_string())?,
-                repo.hash,
-            )?;
-            for entry in index.entries() {
-                result.insert(entry.oid, (pack_number, entry.offset));
-            }
-            pack_number += 1;
-        }
-    }
-    Ok(result)
 }
 
 fn parse_oid(bytes: &[u8], hash: ori_core::hash::HashKind) -> Result<ObjectId> {
