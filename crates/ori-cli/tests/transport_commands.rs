@@ -811,3 +811,29 @@ fn fetch_prune_options_and_url_fetches_follow_git() {
     twin.both("one", &["fetch", "--prune", "--prune-tags", url]);
     twin.both("one", &["for-each-ref"]);
 }
+
+#[test]
+fn command_line_config_does_not_reach_the_receiving_repository() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-q", "-b", "main", "local"])
+        .write("local/a", "a\n")
+        .fixture("local", &["add", "a"])
+        .fixture("local", &["commit", "-q", "-m", "a"])
+        .fixture(".", &["init", "-q", "-b", "main", "remote"])
+        .write("remote/b", "b\n")
+        .fixture("remote", &["add", "b"])
+        .fixture("remote", &["commit", "-q", "-m", "b"]);
+    let push = [
+        "-c",
+        "receive.denyCurrentBranch=false",
+        "push",
+        "--force",
+        "../remote",
+        "main",
+    ];
+    assert_eq!(
+        twin.candidate("local", &push).code,
+        twin.reference("local", &push).code
+    );
+    twin.both("remote", &["rev-parse", "main"]);
+}

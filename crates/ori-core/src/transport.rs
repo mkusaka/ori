@@ -753,7 +753,7 @@ impl SshCommand {
     }
 
     fn base_command(&self) -> Command {
-        if self.use_shell {
+        let mut command = if self.use_shell {
             let mut command = Command::new("sh");
             command
                 .arg("-c")
@@ -762,7 +762,9 @@ impl SshCommand {
             command
         } else {
             Command::new(&self.program)
-        }
+        };
+        clear_local_repo_env(&mut command);
+        command
     }
 
     /// Options before the host for `variant`, as documented for `ssh.variant`.
@@ -920,6 +922,39 @@ impl Service {
     }
 }
 
+/// Environment variables that describe the local repository (Git's
+/// `rev-parse --local-env-vars`). A transport must not hand them, or `-c`
+/// settings, to the process serving the other repository.
+pub const LOCAL_REPO_ENV: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
+fn clear_local_repo_env(command: &mut Command) {
+    for name in LOCAL_REPO_ENV {
+        command.env_remove(name);
+    }
+    // ori carries `-c` settings in ORI_CONFIG_CMD_* rather than GIT_CONFIG_PARAMETERS.
+    for (name, _) in env::vars_os() {
+        if name.to_string_lossy().starts_with("ORI_CONFIG_CMD_") {
+            command.env_remove(name);
+        }
+    }
+}
+
 pub fn requests_protocol_v2(config: &Config) -> bool {
     config.value("protocol.version") == Some("2")
         || env::var("GIT_PROTOCOL").is_ok_and(|v| v.split(':').any(|s| s == "version=2"))
@@ -949,6 +984,7 @@ pub fn spawn_remote_service(
     let child = match url {
         RemoteUrl::Local(path) | RemoteUrl::File(path) => {
             let mut command = Command::new(program);
+            clear_local_repo_env(&mut command);
             let invoked_program =
                 fs::canonicalize(service_program).unwrap_or_else(|_| service_program.to_path_buf());
             let running_program = env::current_exe()
