@@ -75,3 +75,32 @@ fn exec_path_is_the_directory_containing_ori() {
         .into_owned();
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
 }
+
+#[test]
+fn init_with_empty_template_creates_the_same_git_dir_layout_as_git() {
+    use std::process::Command;
+    let root = std::env::temp_dir().join(format!("ori-empty-template-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let layout = |program: &std::path::Path, name: &str| {
+        let status = Command::new(program)
+            .args(["init", "-q", "--template=", name])
+            .current_dir(&root)
+            .env("HOME", &root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_TEMPLATE_DIR")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut entries = std::fs::read_dir(root.join(name).join(".git"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        entries.sort();
+        entries
+    };
+    let want = layout(&support::reference_git(), "git");
+    let got = layout(std::path::Path::new(env!("CARGO_BIN_EXE_ori")), "ori");
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(got, want);
+}

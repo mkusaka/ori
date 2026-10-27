@@ -895,7 +895,7 @@ pub fn init_at(path: &Path, opt: &InitOptions) -> Result<PathBuf> {
     let object_dir = env::var_os("GIT_OBJECT_DIRECTORY")
         .map(PathBuf::from)
         .unwrap_or_else(|| git_dir.join("objects"));
-    for dir in ["refs", "refs/heads", "refs/tags", "hooks", "info"] {
+    for dir in ["refs", "refs/heads", "refs/tags"] {
         fs::create_dir_all(git_dir.join(dir)).map_err(|e| e.to_string())?;
     }
     fs::create_dir_all(object_dir.join("info")).map_err(|e| e.to_string())?;
@@ -980,6 +980,9 @@ pub fn init_at(path: &Path, opt: &InitOptions) -> Result<PathBuf> {
     let desc = git_dir.join("description");
     let exclude = git_dir.join("info/exclude");
     if !template_was_explicit {
+        for dir in ["hooks", "info"] {
+            fs::create_dir_all(git_dir.join(dir)).map_err(|e| e.to_string())?;
+        }
         if !desc.exists() {
             write_lockfile(
                 &desc,
