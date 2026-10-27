@@ -377,13 +377,17 @@ pub fn bitmap_bytes_for_order(
             preferred_tips.insert(commit);
         }
     }
+    let mut ref_tips = HashSet::new();
+    for oid in refs.values() {
+        ref_tips.extend(bitmap_commit_tip(repo, *oid)?);
+    }
     let commits = reachable_ref_commits(repo, &refs)?;
     let mut selected_commits = commits.keys().copied().collect::<Vec<_>>();
     selected_commits.sort_by_key(|oid| positions.get(oid).copied().unwrap_or(usize::MAX));
     if selected_commits.len() > 100
         && let Some(skip) = selected_commits
             .iter()
-            .position(|oid| !preferred_tips.contains(oid))
+            .position(|oid| !preferred_tips.contains(oid) && !ref_tips.contains(oid))
     {
         selected_commits.remove(skip);
     }
