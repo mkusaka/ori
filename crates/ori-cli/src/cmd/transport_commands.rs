@@ -3595,7 +3595,7 @@ fn push_remote(
         }
     }
     if specs.is_empty() {
-        specs = default_push_specs(repo, &config, &remote_map, remote)?;
+        specs = default_push_specs(repo, &config, remote)?;
     }
     let plan = resolve_push_specs(
         repo,
@@ -3605,6 +3605,12 @@ fn push_remote(
         parsed.is_set("prune"),
         url,
     )?;
+    if plan.is_empty() && !parsed.is_set("follow-tags") {
+        eprintln!(
+            "No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.\nfatal: the remote end hung up unexpectedly\nerror: failed to push some refs to '{url}'"
+        );
+        return Err(Error::Exit(1, String::new()));
+    }
     let order = plan
         .iter()
         .map(|planned| planned.update.name.clone())
@@ -4037,16 +4043,19 @@ fn abbreviate(oid: ori_core::ObjectId) -> String {
     oid.to_string().chars().take(7).collect()
 }
 fn default_push_remote(repo: &Repository, config: &Config) -> Result<Option<String>> {
-    if let Some(branch) = current_branch(repo)? {
-        for key in [
-            format!("branch.{branch}.pushRemote"),
-            "remote.pushDefault".to_owned(),
-            format!("branch.{branch}.remote"),
-        ] {
-            if let Some(remote) = config.value(&key) {
-                return Ok(Some(remote.to_owned()));
-            }
-        }
+    let branch = current_branch(repo)?;
+    // remote.pushDefault applies even on a detached HEAD.
+    let keys = [
+        branch
+            .as_ref()
+            .map(|branch| format!("branch.{branch}.pushRemote")),
+        Some("remote.pushDefault".to_owned()),
+        branch
+            .as_ref()
+            .map(|branch| format!("branch.{branch}.remote")),
+    ];
+    if let Some(remote) = keys.iter().flatten().find_map(|key| config.value(key)) {
+        return Ok(Some(remote.to_owned()));
     }
     if !config.get_all("remote.origin.url").is_empty() {
         return Ok(Some("origin".into()));
@@ -4064,29 +4073,17 @@ fn default_push_remote(repo: &Repository, config: &Config) -> Result<Option<Stri
 fn default_push_specs(
     repo: &Repository,
     config: &Config,
-    remote: &BTreeMap<String, ori_core::ObjectId>,
     remote_name: &str,
 ) -> Result<Vec<Refspec>> {
     let mode = config.value("push.default").unwrap_or("simple");
+    if mode == "matching" {
+        return Ok(vec![Refspec::parse(":")?]);
+    }
     let branch =
         current_branch(repo)?.ok_or_else(|| Error::fatal("You are not currently on a branch."))?;
     let name = format!("refs/heads/{branch}");
     match mode {
         "nothing" => Err(Error::fatal("The current branch has no upstream branch.")),
-        "matching" => {
-            let matches = repo
-                .enumerate_refs()?
-                .keys()
-                .filter(|n| n.starts_with("refs/heads/") && remote.contains_key(*n))
-                .map(|n| Refspec::parse(&format!("+{n}:{n}")))
-                .collect::<Result<Vec<_>>>()?;
-            if matches.is_empty() {
-                return Err(Error::fatal(
-                    "No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.",
-                ));
-            }
-            Ok(matches)
-        }
         "current" => Ok(vec![Refspec::parse(&format!("{name}:{name}"))?]),
         "upstream" | "tracking" => {
             let branch_remote = config.value(&format!("branch.{branch}.remote"));

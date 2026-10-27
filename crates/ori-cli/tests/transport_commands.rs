@@ -1085,3 +1085,21 @@ fn receive_hooks_run_in_git_dir_with_deletions_first() {
     twin.both("remote", &["for-each-ref"]);
     twin.assert_same_state("remote");
 }
+
+#[test]
+fn push_default_remote_applies_on_a_detached_head() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-q", "-b", "main", "src"])
+        .fixture("src", &["commit", "-q", "--allow-empty", "-m", "one"])
+        .fixture(".", &["init", "-q", "--bare", "down.git"])
+        .fixture("src", &["push", "-q", "../down.git", "main"])
+        .fixture("src", &["commit", "-q", "--allow-empty", "-m", "two"])
+        .fixture("src", &["checkout", "-q", "--detach"])
+        .fixture("src", &["config", "remote.down.url", "../down.git"])
+        .fixture("src", &["config", "remote.pushdefault", "down"])
+        .fixture("src", &["config", "push.default", "matching"]);
+    twin.both("src", &["push"]);
+    twin.both("down.git", &["for-each-ref"]);
+    twin.fixture(".", &["init", "-q", "--bare", "empty.git"]);
+    twin.both("src", &["push", "../empty.git", ":"]);
+}
