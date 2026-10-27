@@ -13,8 +13,6 @@ use crate::hash::HashKind;
 use crate::object::{GitObject, read_loose};
 use crate::pack;
 
-type CachedPackLookup = std::result::Result<pack::PackIndexLookup, String>;
-
 fn unique_abbreviation_length(ids: &BTreeSet<ObjectId>, minimum: usize) -> usize {
     let mut length = minimum;
     let mut previous: Option<String> = None;
@@ -39,7 +37,7 @@ pub struct Repository {
     pub worktree: Option<PathBuf>,
     pub hash: HashKind,
     fsync_policy: OnceLock<std::result::Result<crate::fsync::Policy, String>>,
-    pack_lookup: OnceLock<CachedPackLookup>,
+    pack_lookup: Mutex<Option<Arc<pack::PackIndexLookup>>>,
     pack_object_cache: Mutex<PackObjectCache>,
     pack_info_cache: Mutex<PackInfoCache>,
     delta_cache_limit: OnceLock<usize>,
@@ -272,7 +270,7 @@ impl Repository {
             worktree,
             hash,
             fsync_policy: OnceLock::new(),
-            pack_lookup: OnceLock::new(),
+            pack_lookup: Mutex::new(None),
             pack_object_cache: Mutex::new(PackObjectCache::default()),
             pack_info_cache: Mutex::new(PackInfoCache::default()),
             delta_cache_limit: OnceLock::new(),
@@ -408,15 +406,27 @@ impl Repository {
             .insert(path, offset, object, limit);
     }
 
-    pub(crate) fn cached_pack_lookup(&self) -> Result<&pack::PackIndexLookup> {
-        match self.pack_lookup.get_or_init(|| {
-            let objects = self.objects_dir();
-            let objects = fs::canonicalize(&objects).unwrap_or(objects);
-            pack::PackIndexLookup::load(&objects, self.hash).map_err(|error| error.to_string())
-        }) {
-            Ok(lookup) => Ok(lookup),
-            Err(error) => Err(error.clone().into()),
+    pub(crate) fn cached_pack_lookup(&self) -> Result<Arc<pack::PackIndexLookup>> {
+        let mut slot = self
+            .pack_lookup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(lookup) = slot.as_ref() {
+            return Ok(Arc::clone(lookup));
         }
+        let objects = self.objects_dir();
+        let objects = fs::canonicalize(&objects).unwrap_or(objects);
+        let lookup = Arc::new(pack::PackIndexLookup::load(&objects, self.hash)?);
+        *slot = Some(Arc::clone(&lookup));
+        Ok(lookup)
+    }
+
+    /// Forget the pack list so packs written since it was loaded are found.
+    pub fn reprepare_packs(&self) {
+        *self
+            .pack_lookup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     pub(crate) fn commit_graph_entry(
