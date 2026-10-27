@@ -2364,7 +2364,14 @@ pub fn serve_receive_pack(
                 Some(RefValue::Oid(oid)) => Some(oid),
                 _ => None,
             };
-            let err = if current_oid != (!cmd.old.is_null()).then_some(cmd.old) {
+            // Git refuses names outside refs/ or with a single level below it.
+            let funny = !cmd
+                .name
+                .strip_prefix("refs/")
+                .is_some_and(|rest| crate::refs::valid_refname(rest, false, false));
+            let err = if funny {
+                Some("funny refname".to_owned())
+            } else if current_oid != (!cmd.old.is_null()).then_some(cmd.old) {
                 Some("stale info".to_owned())
             } else if cmd.new.is_null() && deny_delete {
                 Some("deletion prohibited".into())

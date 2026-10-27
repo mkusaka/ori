@@ -3258,33 +3258,199 @@ fn prune_remote(repo: &Repository, config: &Config, remote: &str, dry_run: bool)
     Ok(())
 }
 
-fn canonical_push_destination(
-    destination: &str,
-    source: &str,
-    local: &BTreeMap<String, ori_core::ObjectId>,
-    remote: &BTreeMap<String, ori_core::ObjectId>,
-) -> String {
-    if destination.starts_with("refs/") {
-        return destination.to_owned();
-    }
+/// The full ref names `name` abbreviates among `refs`, by Git's ref matching
+/// rules, keeping only `refs/heads/` and `refs/tags/` matches when there are
+/// any ("strong" matches win over "weak" ones).
+fn match_push_ref<'a>(name: &str, refs: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
+    let candidates = [
+        name.to_owned(),
+        format!("refs/{name}"),
+        format!("refs/tags/{name}"),
+        format!("refs/heads/{name}"),
+        format!("refs/remotes/{name}"),
+        format!("refs/remotes/{name}/HEAD"),
+    ];
+    let (strong, weak): (Vec<_>, Vec<_>) = refs
+        .filter(|full| full.starts_with("refs/") && candidates.contains(full))
+        .partition(|full| full.starts_with("refs/heads/") || full.starts_with("refs/tags/"));
+    if strong.is_empty() { weak } else { strong }
+}
 
-    let source_namespace =
-        if source.starts_with("refs/tags/") || local.contains_key(&format!("refs/tags/{source}")) {
-            "refs/tags"
-        } else {
-            "refs/heads"
+/// Ref updates a push will request, keyed by destination, with the local
+/// ref each one comes from (absent for deletions and object expressions).
+type PushPlan = BTreeMap<String, (PushUpdate, Option<String>)>;
+
+/// Expand push refspecs into ref updates, following git-push(1)'s
+/// `<refspec>` rules. Errors are reported the way Git reports them: every
+/// failing refspec is listed and nothing is pushed.
+fn resolve_push_specs(
+    repo: &Repository,
+    specs: &[Refspec],
+    remote: &BTreeMap<String, ori_core::ObjectId>,
+    force_all: bool,
+    url: &str,
+) -> Result<PushPlan> {
+    let local = repo.enumerate_refs()?;
+    let mut updates = PushPlan::new();
+    let mut errors = Vec::new();
+    let mut add =
+        |name: String, new: Option<ori_core::ObjectId>, force: bool, source: Option<String>| {
+            let update = PushUpdate {
+                name: name.clone(),
+                new,
+                force: force_all || force,
+            };
+            updates.insert(name, (update, source));
         };
-    let preferred = format!("{source_namespace}/{destination}");
-    if local.contains_key(&preferred) || remote.contains_key(&preferred) {
-        return preferred;
-    }
-    for namespace in ["refs/heads", "refs/tags"] {
-        let candidate = format!("{namespace}/{destination}");
-        if remote.contains_key(&candidate) || local.contains_key(&candidate) {
-            return candidate;
+    for spec in specs.iter().filter(|spec| !spec.negative) {
+        let dst = spec.destination.as_deref();
+        if spec.source.is_empty() && dst == Some("") {
+            for (name, oid) in local
+                .iter()
+                .filter(|(name, _)| name.starts_with("refs/heads/"))
+            {
+                if remote.contains_key(name) {
+                    add(name.clone(), Some(*oid), spec.force, Some(name.clone()));
+                }
+            }
+            continue;
         }
+        if spec.source.contains('*') {
+            for (name, oid) in &local {
+                let mapped = match dst {
+                    Some(_) => spec.map_source(name),
+                    None => spec.matches_source(name).then(|| name.clone()),
+                };
+                if let Some(mapped) = mapped {
+                    add(mapped, Some(*oid), spec.force, Some(name.clone()));
+                }
+            }
+            continue;
+        }
+        if spec.source.is_empty() {
+            let dst = dst.unwrap_or_default();
+            if dst.starts_with("refs/") {
+                add(dst.to_owned(), None, spec.force, None);
+                continue;
+            }
+            match match_push_ref(dst, remote.keys()).as_slice() {
+                [one] => add((*one).clone(), None, spec.force, None),
+                [] => errors.push(format!(
+                    "error: unable to delete '{dst}': remote ref does not exist"
+                )),
+                _ => errors.push(format!("error: dst refspec {dst} matches more than one")),
+            }
+            continue;
+        }
+        let source = if spec.source == "@" {
+            "HEAD"
+        } else {
+            spec.source.as_str()
+        };
+        let (source_ref, oid) = if source == "HEAD" {
+            match repo.read_ref_value("HEAD")? {
+                Some(RefValue::Symbolic(target)) if local.contains_key(&target) => {
+                    (Some(target.clone()), local[&target])
+                }
+                Some(RefValue::Oid(oid)) => (None, oid),
+                _ => {
+                    errors.push("error: src refspec HEAD does not match any".to_owned());
+                    continue;
+                }
+            }
+        } else {
+            match match_push_ref(source, local.keys()).as_slice() {
+                [one] => (Some((*one).clone()), local[*one]),
+                [] => match ori_core::revision::resolve(repo, source) {
+                    Ok(oid) => (None, oid),
+                    Err(_) => {
+                        errors.push(format!("error: src refspec {source} does not match any"));
+                        continue;
+                    }
+                },
+                _ => {
+                    errors.push(format!("error: src refspec {source} matches more than one"));
+                    continue;
+                }
+            }
+        };
+        let destination = match dst {
+            Some(dst) if dst.starts_with("refs/") => dst.to_owned(),
+            Some(dst) => match match_push_ref(dst, remote.keys()).as_slice() {
+                [one] => (*one).clone(),
+                [] => match source_ref.as_deref().filter(|name| {
+                    name.starts_with("refs/heads/") || name.starts_with("refs/tags/")
+                }) {
+                    Some(name) => {
+                        let namespace = if name.starts_with("refs/heads/") {
+                            "refs/heads"
+                        } else {
+                            "refs/tags"
+                        };
+                        format!("{namespace}/{dst}")
+                    }
+                    None => {
+                        errors.push(unqualified_destination_error(repo, source, dst));
+                        continue;
+                    }
+                },
+                _ => {
+                    errors.push(format!("error: dst refspec {dst} matches more than one"));
+                    continue;
+                }
+            },
+            None => match source_ref.clone() {
+                Some(name) => name,
+                None if source == "HEAD" => {
+                    return Err(Error::fatal("You are not currently on a branch."));
+                }
+                None => {
+                    errors.push(unqualified_destination_error(repo, source, source));
+                    continue;
+                }
+            },
+        };
+        add(destination, Some(oid), spec.force, source_ref);
     }
-    preferred
+    if !errors.is_empty() {
+        for error in errors {
+            eprintln!("{error}");
+        }
+        eprintln!("error: failed to push some refs to '{url}'");
+        return Err(Error::Exit(1, String::new()));
+    }
+    let negative = specs
+        .iter()
+        .filter(|spec| spec.negative)
+        .cloned()
+        .collect::<Vec<_>>();
+    if !negative.is_empty() {
+        updates.retain(|name, _| !negative.iter().any(|spec| spec.matches_source(name)));
+    }
+    Ok(updates)
+}
+
+/// Git's message for a `<src>:<dst>` whose `<dst>` is neither a full ref
+/// name nor guessable from the remote's refs or the kind of `<src>`.
+fn unqualified_destination_error(repo: &Repository, source: &str, dst: &str) -> String {
+    let mut message = format!(
+        "error: The destination you provided is not a full refname (i.e.,\nstarting with \"refs/\"). We tried to guess what you meant by:\n\n- Looking for a ref that matches '{dst}' on the remote side.\n- Checking if the <src> being pushed ('{source}')\n  is a ref in \"refs/{{heads,tags}}/\". If so we add a corresponding\n  refs/{{heads,tags}}/ prefix on the remote side.\n\nNeither worked, so we gave up. You must fully qualify the ref."
+    );
+    match ori_core::revision::resolve(repo, source)
+        .ok()
+        .and_then(|oid| repo.read_object(&oid).ok())
+    {
+        Some(object) if object.kind == ori_core::object::ObjectKind::Commit => {
+            message.push_str(&format!(
+                "\nhint: The <src> part of the refspec is a commit object.\nhint: Did you mean to create a new branch by pushing to\nhint: '{source}:refs/heads/{dst}'?"
+            ));
+        }
+        None => message.push_str(&format!(
+            "\nhint: The <src> part of the refspec ('{source}') is an object ID that doesn't exist."
+        )),
+        Some(_) => {}
+    }
+    message
 }
 
 fn push_remote(
@@ -3329,7 +3495,17 @@ fn push_remote(
         .iter()
         .map(|r| (r.name.clone(), r.oid))
         .collect::<BTreeMap<_, _>>();
-    let mut specs = if !raw_specs.is_empty() {
+    if parsed.is_set("delete") {
+        if raw_specs.is_empty() {
+            return Err(Error::fatal("--delete doesn't make sense without any refs"));
+        }
+        if raw_specs.iter().any(|spec| spec.contains(':')) {
+            return Err(Error::fatal("--delete only accepts plain target ref names"));
+        }
+    }
+    let mut specs = if parsed.is_set("delete") {
+        Vec::new()
+    } else if !raw_specs.is_empty() {
         raw_specs
             .iter()
             .map(|s| Refspec::parse(s))
@@ -3372,86 +3548,15 @@ fn push_remote(
     if specs.is_empty() {
         specs = default_push_specs(repo, &config, &remote_map, remote)?;
     }
-    let local = repo.enumerate_refs()?;
-    let mut updates = BTreeMap::<String, PushUpdate>::new();
-    for spec in &specs {
-        if spec.negative {
-            continue;
-        }
-        if let Some(dst) = spec.destination.as_deref() {
-            let dst = canonical_push_destination(dst, &spec.source, &local, &remote_map);
-            if spec.source.is_empty() {
-                updates.insert(
-                    dst.clone(),
-                    PushUpdate {
-                        name: dst,
-                        new: None,
-                        force: parsed.is_set("force") || spec.force,
-                    },
-                );
-                continue;
-            }
-            for (name, oid) in &local {
-                if let Some(mapped) = spec.map_source(name).filter(|_| spec.matches_source(name)) {
-                    let mapped =
-                        canonical_push_destination(&mapped, &spec.source, &local, &remote_map);
-                    updates.insert(
-                        mapped.clone(),
-                        PushUpdate {
-                            name: mapped,
-                            new: Some(*oid),
-                            force: parsed.is_set("force") || spec.force,
-                        },
-                    );
-                } else if !spec.source.contains('*') && name == &spec.source {
-                    updates.insert(
-                        dst.clone(),
-                        PushUpdate {
-                            name: dst.clone(),
-                            new: Some(*oid),
-                            force: parsed.is_set("force") || spec.force,
-                        },
-                    );
-                }
-            }
-            if !spec.source.contains('*') && !local.contains_key(&spec.source) {
-                let oid = repo.resolve_ref(&spec.source).map_err(|_| {
-                    Error::fatal(format!("src refspec {} does not match any", spec.source))
-                })?;
-                updates.insert(
-                    dst.clone(),
-                    PushUpdate {
-                        name: dst,
-                        new: Some(oid),
-                        force: parsed.is_set("force") || spec.force,
-                    },
-                );
-            }
-        } else {
-            let oid = repo.resolve_ref(&spec.source).map_err(|_| {
-                Error::fatal(format!("src refspec {} does not match any", spec.source))
-            })?;
-            let name = if spec.source == "HEAD" {
-                format!(
-                    "refs/heads/{}",
-                    current_branch(repo)?
-                        .ok_or_else(|| Error::fatal("You are not currently on a branch."))?
-                )
-            } else if spec.source.starts_with("refs/") {
-                spec.source.clone()
-            } else {
-                format!("refs/heads/{}", spec.source)
-            };
-            updates.insert(
-                name.clone(),
-                PushUpdate {
-                    name,
-                    new: Some(oid),
-                    force: parsed.is_set("force") || spec.force,
-                },
-            );
-        }
-    }
+    let plan = resolve_push_specs(repo, &specs, &remote_map, parsed.is_set("force"), url)?;
+    let sources = plan
+        .iter()
+        .filter_map(|(name, (_, source))| Some((name.clone(), source.clone()?)))
+        .collect::<BTreeMap<_, _>>();
+    let mut updates = plan
+        .into_iter()
+        .map(|(name, (update, _))| (name, update))
+        .collect::<BTreeMap<_, _>>();
     if parsed.is_set("follow-tags") {
         let tips = updates
             .values()
@@ -3620,7 +3725,6 @@ fn push_remote(
         }
     }
     if auto_setup_remote && !parsed.is_set("dry-run") && !remote.is_empty() {
-        let current = current_branch(repo)?;
         let mut config = repo_config(repo)?;
         let mut changed = false;
         for (destination, status) in &report.references {
@@ -3631,33 +3735,9 @@ fn push_remote(
             {
                 continue;
             }
-            let branch = specs.iter().find_map(|spec| {
-                if spec.negative || spec.source.is_empty() {
-                    return None;
-                }
-                local.keys().find_map(|source_ref| {
-                    let branch = source_ref.strip_prefix("refs/heads/")?;
-                    let source_matches = spec.source == *source_ref
-                        || spec.source == branch
-                        || spec.matches_source(source_ref)
-                        || (spec.source == "HEAD" && current.as_deref() == Some(branch));
-                    if !source_matches {
-                        return None;
-                    }
-                    let mapped = spec
-                        .map_source(source_ref)
-                        .or_else(|| spec.map_source(branch));
-                    let mapped_destination = if spec.destination.is_none() {
-                        source_ref.clone()
-                    } else {
-                        let mapped = mapped.unwrap_or_else(|| {
-                            spec.destination.as_deref().unwrap_or_default().to_owned()
-                        });
-                        canonical_push_destination(&mapped, &spec.source, &local, &remote_map)
-                    };
-                    (mapped_destination == *destination).then(|| branch.to_owned())
-                })
-            });
+            let branch = sources
+                .get(destination)
+                .and_then(|source| source.strip_prefix("refs/heads/"));
             if let Some(branch) = branch {
                 config.push_pair(
                     &format!("branch.{branch}.remote"),
@@ -5093,24 +5173,21 @@ mod option_spec_tests {
     }
 
     #[test]
-    fn short_push_destination_resolves_to_an_existing_branch() {
-        let oid = ori_core::ObjectId::null(ori_core::hash::HashKind::Sha1);
-        let local = BTreeMap::from([("refs/heads/main".to_owned(), oid)]);
-        let remote = BTreeMap::new();
+    fn short_push_names_prefer_branches_and_tags_over_other_refs() {
+        let names = [
+            "refs/heads/main".to_owned(),
+            "refs/remotes/origin/main".to_owned(),
+            "refs/remotes/main".to_owned(),
+        ];
         assert_eq!(
-            canonical_push_destination("main", "main", &local, &remote),
-            "refs/heads/main"
+            match_push_ref("main", names.iter()),
+            vec!["refs/heads/main"]
         );
-    }
-
-    #[test]
-    fn short_push_destination_prefers_an_existing_remote_ref() {
-        let oid = ori_core::ObjectId::null(ori_core::hash::HashKind::Sha1);
-        let local = BTreeMap::new();
-        let remote = BTreeMap::from([("refs/heads/main".to_owned(), oid)]);
         assert_eq!(
-            canonical_push_destination("main", "main", &local, &remote),
-            "refs/heads/main"
+            match_push_ref("origin/main", names.iter()),
+            vec!["refs/remotes/origin/main"]
         );
+        let ambiguous = ["refs/heads/frotz".to_owned(), "refs/tags/frotz".to_owned()];
+        assert_eq!(match_push_ref("frotz", ambiguous.iter()).len(), 2);
     }
 }

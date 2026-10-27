@@ -904,3 +904,53 @@ fn fetch_pack_reports_only_requested_refs_and_missing_ones() {
         b"refs/heads/B\nrefs/heads/A\n",
     );
 }
+
+#[test]
+fn push_refspecs_expand_like_git_push() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-q", "-b", "main", "src"])
+        .write("src/a", "a\n")
+        .fixture("src", &["add", "a"])
+        .fixture("src", &["commit", "-q", "-m", "first"])
+        .fixture("src", &["tag", "frotz"])
+        .fixture("src", &["branch", "old"])
+        .write("src/b", "b\n")
+        .fixture("src", &["add", "b"])
+        .fixture("src", &["commit", "-q", "-m", "second"]);
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["refs/heads/main", "refs/heads/old"], &[":"]),
+        (&["refs/remotes/origin/main"], &["main:origin/main"]),
+        (&["refs/heads/frotz", "refs/tags/frotz"], &["main:frotz"]),
+        (&[], &["frotz"]),
+        (&[], &["@:branch"]),
+        (&[], &["main^:branch"]),
+        (&["refs/heads/main"], &[":nothere"]),
+        (&["refs/heads/main"], &["main", "nonexist"]),
+        (&["refs/heads/main"], &["HEAD:refs/onelevel"]),
+    ];
+    for (i, (remote_refs, args)) in cases.iter().enumerate() {
+        let remote = format!("remote{i}");
+        twin.fixture(".", &["init", "-q", "--bare", &remote]);
+        for name in *remote_refs {
+            twin.fixture(
+                "src",
+                &[
+                    "push",
+                    "-q",
+                    &format!("../{remote}"),
+                    &format!("old:{name}"),
+                ],
+            );
+        }
+        let mut push = vec!["push", "-q"];
+        let target = format!("../{remote}");
+        push.push(&target);
+        push.extend_from_slice(args);
+        assert_eq!(
+            twin.candidate("src", &push).code,
+            twin.reference("src", &push).code,
+            "exit status of {push:?}"
+        );
+        twin.both(&remote, &["for-each-ref"]);
+    }
+}
