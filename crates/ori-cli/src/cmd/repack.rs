@@ -160,10 +160,13 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         let (checksum, pack_path, _) = write_pack_pair(&repo, &base, &bytes)?;
         if bitmap_enabled && !parsed.is_set("write-midx") {
             super::pack_support::write_pack_bitmap(&repo, &base, &parsed_pack)?;
+        } else {
+            // An identical earlier pack may have left its bitmap behind.
+            let _ = fs::remove_file(base.with_extension("bitmap"));
         }
         new_pack = Some((checksum, pack_path));
     }
-    let mut removed_packs = false;
+    let mut removed_packs = Vec::new();
     if parsed.is_set("delete-redundant") {
         removed_packs = remove_redundant_packs(
             &repo,
@@ -187,8 +190,8 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
             });
         }
         super::multi_pack_index::run(args)?;
-    } else if removed_packs {
-        remove_multi_pack_index(&pack_dir)?;
+    } else if !removed_packs.is_empty() {
+        remove_multi_pack_index(&repo, &pack_dir, &removed_packs)?;
     }
     super::pack_support::write_pack_info(&repo)?;
     Ok(())
@@ -196,7 +199,22 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
 
 /// A MIDX naming a deleted pack is stale; Git drops it with its bitmap and
 /// reverse index.
-fn remove_multi_pack_index(directory: &std::path::Path) -> Result<()> {
+fn remove_multi_pack_index(
+    repo: &Repository,
+    directory: &std::path::Path,
+    removed_packs: &[Vec<u8>],
+) -> Result<()> {
+    let Ok(bytes) = fs::read(directory.join("multi-pack-index")) else {
+        return Ok(());
+    };
+    if ori_core::packfile::MultiPackIndex::parse(&bytes, repo.hash).is_ok_and(|midx| {
+        !midx
+            .pack_names
+            .iter()
+            .any(|name| removed_packs.contains(name))
+    }) {
+        return Ok(());
+    }
     for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
         let path = entry.map_err(|error| error.to_string())?.path();
         if path
@@ -215,12 +233,12 @@ fn remove_redundant_packs(
     packed_new: &BTreeSet<ori_core::ObjectId>,
     keep_checksum: Option<ori_core::ObjectId>,
     keep_largest: Option<&str>,
-) -> Result<bool> {
+) -> Result<Vec<Vec<u8>>> {
     let directory = repo.objects_dir().join("pack");
     if !directory.is_dir() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
-    let mut removed = false;
+    let mut removed = Vec::new();
     for entry in fs::read_dir(&directory).map_err(|error| error.to_string())? {
         let idx = entry.map_err(|error| error.to_string())?.path();
         if idx.extension().and_then(|extension| extension.to_str()) != Some("idx") {
@@ -250,7 +268,7 @@ fn remove_redundant_packs(
             let _ = fs::remove_file(idx.with_extension("pack"));
             let _ = fs::remove_file(idx.with_extension("rev"));
             let _ = fs::remove_file(idx.with_extension("bitmap"));
-            removed = true;
+            removed.push(format!("{name}.idx").into_bytes());
         }
     }
     Ok(removed)

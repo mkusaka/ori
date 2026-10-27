@@ -476,6 +476,14 @@ fn incremental_repack_keeps_bitmaps_and_refuses_to_write_one() {
 }
 
 #[test]
+fn full_repack_without_bitmap_drops_the_bitmap_of_an_identical_pack() {
+    let t = quiet_repo();
+    t.both("repo", &["repack", "-adbq"]);
+    t.both("repo", &["repack", "-adq"]);
+    t.both("repo", &["rev-list", "--test-bitmap", "HEAD"]);
+}
+
+#[test]
 fn full_repack_removes_multi_pack_index_of_deleted_packs() {
     let t = quiet_repo();
     t.fixture("repo", &["repack", "-adbq"]);
@@ -555,4 +563,26 @@ fn rev_list_walks_refs_to_tags_trees_and_blobs() {
     };
     assert_eq!(actual.code, expected.code, "{actual:?}");
     assert_eq!(sorted(&actual.stdout), sorted(&expected.stdout));
+}
+
+#[test]
+fn full_repack_keeps_multi_pack_index_when_its_packs_survive() {
+    let t = quiet_repo();
+    let pack_args = [
+        "pack-objects",
+        "--revs",
+        "--all",
+        "-q",
+        ".git/objects/pack/pack",
+    ];
+    t.fixture("repo", &pack_args);
+    let pack = t.reference("repo", &pack_args).stdout.trim().to_owned();
+    t.write(&format!("repo/.git/objects/pack/pack-{pack}.keep"), b"");
+    t.fixture("repo", &["multi-pack-index", "write", "--no-progress"]);
+    t.write("repo/file", b"three\n");
+    t.fixture("repo", &["commit", "-qam", "three"]);
+    t.fixture("repo", &["repack", "-q"]);
+    t.both("repo", &["repack", "-a", "-d", "-q"]);
+    t.both("repo", &["multi-pack-index", "verify"]);
+    t.fixture("repo", &["fsck"]);
 }
