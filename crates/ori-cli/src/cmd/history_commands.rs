@@ -1,5 +1,4 @@
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -50,6 +49,19 @@ const WALK_OPTIONS: &[Opt] = &[
         "show only commits on the ancestry path",
     ),
     Opt::boolean(None, "full-history", false, "do not prune history"),
+    Opt::boolean(
+        None,
+        "dense",
+        false,
+        "show only commits that change the paths",
+    ),
+    Opt::boolean(None, "sparse", false, "show all walked commits"),
+    Opt::boolean(
+        None,
+        "exclude-first-parent-only",
+        false,
+        "exclude only the first-parent history of negative revisions",
+    ),
     Opt::boolean(
         None,
         "simplify-merges",
@@ -700,11 +712,13 @@ struct WalkOptions {
     all: bool,
     first_parent: bool,
     reverse: bool,
-    topo_order: bool,
+    order: Option<ori_core::rev_walk::Order>,
     graph: bool,
     no_walk: Option<bool>,
     parents: bool,
     full_history: bool,
+    sparse: bool,
+    exclude_first_parent_only: bool,
     simplify_merges: bool,
     show_pulls: bool,
     source: bool,
@@ -777,6 +791,11 @@ fn parse_walk_arguments(
                     "graph" => options.graph = !option.negated,
                     "all" => options.all = !option.negated,
                     "full-history" => options.full_history = !option.negated,
+                    "sparse" => options.sparse = !option.negated,
+                    "dense" => options.sparse = option.negated,
+                    "exclude-first-parent-only" => {
+                        options.exclude_first_parent_only = !option.negated
+                    }
                     "simplify-merges" => options.simplify_merges = !option.negated,
                     "show-pulls" => options.show_pulls = !option.negated,
                     "follow" => options.follow = !option.negated,
@@ -823,8 +842,11 @@ fn parse_walk_arguments(
                         });
                     }
                     "reverse" => options.reverse = !option.negated,
-                    "topo-order" => options.topo_order = !option.negated,
-                    "date-order" | "author-date-order" => {}
+                    "topo-order" => options.order = Some(ori_core::rev_walk::Order::Topo),
+                    "date-order" => options.order = Some(ori_core::rev_walk::Order::CommitDate),
+                    "author-date-order" => {
+                        options.order = Some(ori_core::rev_walk::Order::AuthorDate)
+                    }
                     "parents" => options.parents = !option.negated,
                     "children" => options.children = !option.negated,
                     "ancestry-path" => {
@@ -1169,9 +1191,19 @@ fn add_revision(options: &mut WalkOptions, expression: &str) -> Result<()> {
     Ok(())
 }
 
-fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commit)>> {
+/// The selected commits in output order. Each commit carries the parents to
+/// display; `real_parents` keeps the recorded parents of commits whose
+/// displayed parents were rewritten, for diffs. `selected` also holds the
+/// commits that --skip and --max-count cut, which still get graph lanes.
+struct Walked {
+    commits: Vec<(ObjectId, Commit)>,
+    real_parents: BTreeMap<ObjectId, Vec<ObjectId>>,
+    selected: BTreeSet<ObjectId>,
+}
+
+fn walk(repo: &Repository, options: &WalkOptions) -> Result<Walked> {
+    use ori_core::rev_walk::{Order, Simplification, WalkSpec};
     let mut include_names = options.includes.clone();
-    let exclude_names = options.excludes.clone();
     if options.all || !options.ref_filters.is_empty() {
         include_names.extend(repo.enumerate_refs()?.into_keys().filter(|name| {
             let included = options.all
@@ -1192,52 +1224,28 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
     if include_names.is_empty() {
         include_names.push("HEAD".into());
     }
-    let mut includes = Vec::new();
-    let mut symmetric_common = BTreeSet::new();
+    let mut spec = WalkSpec::default();
+    let mut bottoms = Vec::new();
     for name in include_names {
         if let Some(revision) = name.strip_prefix("@parents:") {
             let commit = ori_core::revision::read_commit(repo, resolve_commit(repo, revision)?)?;
-            includes.extend(commit.parents);
+            spec.tips.extend(commit.parents);
         } else if let Some(rest) = name.strip_prefix("@symdiff:") {
             let (left, right) = rest
                 .split_once(':')
                 .ok_or_else(|| usage("invalid symmetric range"))?;
-            let left_oid = resolve_commit(repo, left)?;
-            let right_oid = resolve_commit(repo, right)?;
-            let left_set = ori_core::revision::reachable_commits(repo, &[left_oid], false)?;
-            let right_set = ori_core::revision::reachable_commits(repo, &[right_oid], false)?;
-            let bases = ori_core::revision::merge_bases(repo, &[left_oid, right_oid])?;
-            let common = if let Some(base) = bases.first() {
-                ori_core::revision::reachable_commits(repo, &[*base], false)?
-            } else {
-                BTreeMap::new()
-            };
-            includes.extend(
-                left_set
-                    .keys()
-                    .filter(|oid| !common.contains_key(oid))
-                    .copied(),
-            );
-            includes.extend(
-                right_set
-                    .keys()
-                    .filter(|oid| !common.contains_key(oid))
-                    .copied(),
-            );
-            symmetric_common.extend(common.into_keys());
+            let left = resolve_commit(repo, left)?;
+            let right = resolve_commit(repo, right)?;
+            spec.tips.extend([left, right]);
+            bottoms.extend(ori_core::revision::merge_bases(repo, &[left, right])?);
         } else {
-            includes.push(resolve_commit(repo, &name)?);
+            spec.tips.push(resolve_commit(repo, &name)?);
         }
     }
-    let mut excluded = symmetric_common;
-    for name in &exclude_names {
+    for name in &options.excludes {
         if let Some(revision) = name.strip_prefix("@parents:") {
             let commit = ori_core::revision::read_commit(repo, resolve_commit(repo, revision)?)?;
-            for parent in commit.parents {
-                excluded.extend(
-                    ori_core::revision::reachable_commits(repo, &[parent], false)?.into_keys(),
-                );
-            }
+            bottoms.extend(commit.parents);
         } else if let Some(rest) = name.strip_prefix("@parent:") {
             let (revision, parent) = rest
                 .rsplit_once(':')
@@ -1246,173 +1254,130 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
                 .parse::<usize>()
                 .map_err(|_| usage("invalid parent number"))?;
             let commit = ori_core::revision::read_commit(repo, resolve_commit(repo, revision)?)?;
-            let oid = *commit
-                .parents
-                .get(parent.saturating_sub(1))
-                .ok_or_else(|| Error::fatal(format!("no such parent: {parent}")))?;
-            excluded
-                .extend(ori_core::revision::reachable_commits(repo, &[oid], false)?.into_keys());
-        } else {
-            excluded.extend(
-                ori_core::revision::reachable_commits(repo, &[resolve_commit(repo, name)?], false)?
-                    .into_keys(),
+            bottoms.push(
+                *commit
+                    .parents
+                    .get(parent.saturating_sub(1))
+                    .ok_or_else(|| Error::fatal(format!("no such parent: {parent}")))?,
             );
+        } else {
+            bottoms.push(resolve_commit(repo, name)?);
         }
     }
-    let no_walk_active = options.no_walk.is_some()
-        && exclude_names.is_empty()
+    spec.uninteresting = ori_core::revision::reachable_commit_ids(
+        repo,
+        &bottoms,
+        options.exclude_first_parent_only,
+    )?
+    .into_iter()
+    .collect();
+    spec.bottoms = bottoms.into_iter().collect();
+    spec.no_walk = options.no_walk.is_some()
+        && options.excludes.is_empty()
         && !options
             .includes
             .iter()
             .any(|name| name.starts_with("@symdiff:") || name.contains(".."));
-    if no_walk_active && options.graph {
+    if spec.no_walk && options.graph {
         return Err(Error::fatal("cannot combine --graph and --no-walk"));
     }
-    let no_walk_order = includes.clone();
-    let mut commits = if no_walk_active {
-        let mut direct = BTreeMap::new();
-        for oid in &includes {
-            direct
-                .entry(*oid)
-                .or_insert(ori_core::revision::read_commit(repo, *oid)?);
-        }
-        direct
-    } else {
-        ori_core::revision::reachable_commits(repo, &includes, options.first_parent)?
-    };
-    commits.retain(|oid, _| !excluded.contains(oid));
-    if options.ancestry_path
-        && (!options.range_anchors.is_empty() || !options.ancestry_anchors.is_empty())
-    {
-        let range_anchors = options
-            .range_anchors
-            .iter()
-            .map(|name| resolve_commit(repo, name))
-            .collect::<Result<Vec<_>>>()?;
-        let ancestry_anchors = options
-            .ancestry_anchors
-            .iter()
-            .map(|name| resolve_commit(repo, name))
-            .collect::<Result<Vec<_>>>()?;
-        let ancestry_sets = ancestry_anchors
-            .iter()
-            .map(|anchor| {
-                ori_core::revision::reachable_commits(repo, &[*anchor], options.first_parent)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut on_path = BTreeSet::new();
-        for oid in commits.keys() {
-            let ancestors =
-                ori_core::revision::reachable_commits(repo, &[*oid], options.first_parent)?;
-            let in_range = range_anchors
+    if options.ancestry_path {
+        spec.ancestry_path = Some(
+            options
+                .ancestry_anchors
                 .iter()
-                .all(|anchor| ancestors.contains_key(anchor));
-            let related_to_anchor =
-                ancestry_anchors
-                    .iter()
-                    .zip(&ancestry_sets)
-                    .all(|(anchor, descendants)| {
-                        ancestors.contains_key(anchor) || descendants.contains_key(oid)
-                    });
-            if in_range && related_to_anchor {
-                on_path.insert(*oid);
-            }
-        }
-        commits.retain(|oid, _| on_path.contains(oid));
+                .map(|name| resolve_commit(repo, name))
+                .collect::<Result<_>>()?,
+        );
     }
-    let children = child_map(&commits);
-    let mut values: Vec<_> = if no_walk_active && options.no_walk == Some(true) {
-        no_walk_order
+    let follow = options.follow && options.paths.len() == 1;
+    let paths = normalize_paths(repo, &options.paths);
+    if !follow {
+        spec.paths = paths
             .iter()
-            .filter_map(|oid| commits.get(oid).cloned().map(|commit| (*oid, commit)))
-            .collect()
+            .map(|path| path.trim_end_matches('/').as_bytes().to_vec())
+            .collect();
+    }
+    spec.simplification = if options.simplify_merges {
+        Simplification::SimplifyMerges
+    } else if options.full_history {
+        Simplification::FullHistory
     } else {
-        commits.into_iter().collect()
+        Simplification::Default
     };
-    if no_walk_active && options.no_walk == Some(false) {
-        values.sort_by_key(|(_, commit)| std::cmp::Reverse(commit.committer.date.timestamp));
-    } else if !no_walk_active {
-        if options.topo_order || options.graph {
-            topo_sort(
-                &mut values,
-                &children,
-                options.all || !options.ref_filters.is_empty(),
-                !options.graph,
+    spec.sparse = options.sparse;
+    spec.show_pulls = options.show_pulls;
+    spec.first_parent = options.first_parent;
+    spec.rewrite_parents = options.parents || options.children || options.graph;
+    spec.order = match options.order {
+        Some(order) => order,
+        None if options.graph || options.simplify_merges => Order::Topo,
+        None => Order::Walk,
+    };
+    let walked = ori_core::rev_walk::walk(repo, &spec)?;
+    let mut real_parents = BTreeMap::new();
+    let mut values = Vec::with_capacity(walked.len());
+    for entry in walked {
+        let mut commit = entry.commit;
+        if entry.parents != commit.parents {
+            real_parents.insert(
+                entry.oid,
+                std::mem::replace(&mut commit.parents, entry.parents),
             );
-        } else {
-            date_sort(&mut values, &includes, options.first_parent);
         }
+        values.push((entry.oid, commit));
     }
-    if let Some((left, right)) = left_right_sets(repo, options)? {
-        values.sort_by_key(|(oid, _)| {
-            if left.contains_key(oid) {
-                0
-            } else if right.contains_key(oid) {
-                1
-            } else {
-                2
+    if spec.no_walk && options.no_walk == Some(true) {
+        values.sort_by_key(|(oid, _)| spec.tips.iter().position(|tip| tip == oid));
+    }
+    if follow {
+        let mut followed_path = paths[0].as_bytes().to_vec();
+        let mut changed = BTreeSet::new();
+        let limit = options
+            .max_count
+            .filter(|_| {
+                options.pickaxe.is_none()
+                    && options.author.is_empty()
+                    && options.committer.is_empty()
+                    && options.grep.is_empty()
+                    && options.since.is_none()
+                    && options.until.is_none()
+                    && options.merges.is_none()
+                    && options.min_parents.is_none()
+                    && options.max_parents.is_none()
+            })
+            .map(|count| count.saturating_add(options.skip));
+        for (oid, commit) in &values {
+            if limit.is_some_and(|limit| changed.len() >= limit) {
+                break;
             }
-        });
-    }
-    if !options.paths.is_empty() {
-        let paths = normalize_paths(repo, &options.paths);
-        if options.follow && paths.len() == 1 {
-            let mut followed_path = paths[0].as_bytes().to_vec();
-            let mut changed = BTreeSet::new();
-            let limit = options
-                .max_count
-                .filter(|_| {
-                    options.pickaxe.is_none()
-                        && options.author.is_empty()
-                        && options.committer.is_empty()
-                        && options.grep.is_empty()
-                        && options.since.is_none()
-                        && options.until.is_none()
-                        && options.merges.is_none()
-                        && options.min_parents.is_none()
-                        && options.max_parents.is_none()
-                })
-                .map(|count| count.saturating_add(options.skip));
-            for (oid, commit) in &values {
-                if limit.is_some_and(|limit| changed.len() >= limit) {
-                    break;
-                }
-                if commit.parents.len() > 1 {
-                    continue;
-                }
-                let mut changes = commit_tree_changes(repo, *oid, commit)?;
-                ori_core::tree_diff::detect_renames(&mut changes, 50, false, false, 0);
-                let touched = changes.iter().any(|change| {
-                    change.path() == followed_path
-                        || change
-                            .old
+            if commit.parents.len() > 1 {
+                continue;
+            }
+            let mut changes = commit_tree_changes(repo, *oid, commit)?;
+            ori_core::tree_diff::detect_renames(&mut changes, 50, false, false, 0);
+            let touched = changes.iter().any(|change| {
+                change.path() == followed_path
+                    || change
+                        .old
+                        .as_ref()
+                        .is_some_and(|entry| entry.path == followed_path)
+            });
+            if touched {
+                changed.insert(*oid);
+                if let Some(rename) = changes.iter().find(|change| {
+                    change.kind == ori_core::tree_diff::ChangeKind::Renamed
+                        && change
+                            .new
                             .as_ref()
                             .is_some_and(|entry| entry.path == followed_path)
-                });
-                if touched {
-                    changed.insert(*oid);
-                    if let Some(rename) = changes.iter().find(|change| {
-                        change.kind == ori_core::tree_diff::ChangeKind::Renamed
-                            && change
-                                .new
-                                .as_ref()
-                                .is_some_and(|entry| entry.path == followed_path)
-                    }) && let Some(old) = &rename.old
-                    {
-                        followed_path = old.path.clone();
-                    }
+                }) && let Some(old) = &rename.old
+                {
+                    followed_path = old.path.clone();
                 }
             }
-            values.retain(|(oid, _)| changed.contains(oid));
-        } else {
-            let mut changed = BTreeSet::new();
-            for (oid, commit) in &values {
-                if commit_changes_path_mode(repo, *oid, commit, &paths, options)? {
-                    changed.insert(*oid);
-                }
-            }
-            values.retain(|(oid, _)| changed.contains(oid));
         }
+        values.retain(|(oid, _)| changed.contains(oid));
     }
     if let Some((regex, needle)) = &options.pickaxe {
         let mut selected = BTreeSet::new();
@@ -1431,20 +1396,6 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
         }
         values.retain(|(oid, _)| selected.contains(oid));
     }
-    if options.reverse {
-        values.reverse();
-    }
-    if options.left_right && !values.is_empty() && options.includes.len() >= 2 {
-        // Marker assignment is determined by reachability from the first root.
-        let left = ori_core::revision::reachable_commits(
-            repo,
-            &[resolve_commit(repo, &options.includes[0])?],
-            false,
-        )?;
-        for (oid, _) in &mut values {
-            if left.contains_key(oid) { /* assigned when formatting */ }
-        }
-    }
     let config = Config::read_all(Some(repo))?;
     let pattern_type = options.grep_pattern_type.unwrap_or_else(|| {
         match config.value("grep.patterntype").unwrap_or("basic") {
@@ -1455,6 +1406,7 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
     });
     let mut filtered = Vec::with_capacity(values.len());
     for (oid, commit) in values {
+        let parent_count = real_parents.get(&oid).unwrap_or(&commit.parents).len();
         let author = String::from_utf8_lossy(&commit.author.to_bytes()).into_owned();
         let committer = String::from_utf8_lossy(&commit.committer.to_bytes()).into_owned();
         let message = String::from_utf8_lossy(&commit.message);
@@ -1479,27 +1431,35 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
                 .is_none_or(|until| commit.committer.date.timestamp <= until)
             && options
                 .merges
-                .is_none_or(|merges| (commit.parents.len() > 1) == merges)
+                .is_none_or(|merges| (parent_count > 1) == merges)
             && options
                 .min_parents
-                .is_none_or(|minimum| commit.parents.len() >= minimum)
+                .is_none_or(|minimum| parent_count >= minimum)
             && options
                 .max_parents
-                .is_none_or(|maximum| commit.parents.len() <= maximum)
+                .is_none_or(|maximum| parent_count <= maximum)
         {
             filtered.push((oid, commit));
         }
     }
-    values = filtered;
+    let mut values = filtered;
+    let selected = values.iter().map(|(oid, _)| *oid).collect();
     let skip = options.skip.min(values.len());
     values.drain(..skip);
     if let Some(max) = options.max_count {
         values.truncate(max);
     }
+    if options.reverse {
+        values.reverse();
+    }
     if options.all && options.max_parents == Some(0) {
         values.sort_by_key(|value| std::cmp::Reverse(value.0));
     }
-    Ok(values)
+    Ok(Walked {
+        commits: values,
+        real_parents,
+        selected,
+    })
 }
 
 fn normalize_paths(repo: &Repository, paths: &[String]) -> Vec<String> {
@@ -1648,82 +1608,6 @@ fn count_bytes(haystack: &[u8], needle: &[u8]) -> usize {
         .count()
 }
 
-fn commit_changes_path_mode(
-    repo: &Repository,
-    oid: ObjectId,
-    commit: &Commit,
-    paths: &[String],
-    options: &WalkOptions,
-) -> Result<bool> {
-    if commit.parents.len() <= 1
-        || options.full_history && !options.show_pulls && !options.simplify_merges
-    {
-        return commit_changes_path(repo, oid, commit, paths);
-    }
-    let mut changed = Vec::new();
-    for path in paths {
-        let current = path_at_revision(repo, oid, &commit.tree, path);
-        for parent in &commit.parents {
-            let parent_commit = ori_core::revision::read_commit(repo, *parent)?;
-            changed.push(current != path_at_revision(repo, *parent, &parent_commit.tree, path));
-        }
-    }
-    if options.simplify_merges {
-        Ok(!changed.iter().skip(1).any(|changed| !*changed))
-    } else if options.show_pulls {
-        Ok(changed.iter().all(|changed| *changed)
-            || changed.first() == Some(&true) && changed.iter().skip(1).any(|changed| !*changed))
-    } else {
-        Ok(!changed.is_empty() && changed.iter().all(|changed| *changed))
-    }
-}
-
-fn path_at_revision(
-    repo: &Repository,
-    oid: ObjectId,
-    tree: &ObjectId,
-    path: &str,
-) -> Option<ObjectId> {
-    if path.is_empty() {
-        Some(*tree)
-    } else {
-        ori_core::revision::resolve(repo, &format!("{}:{path}", oid.to_hex())).ok()
-    }
-}
-
-fn commit_changes_path(
-    repo: &Repository,
-    oid: ObjectId,
-    commit: &Commit,
-    paths: &[String],
-) -> Result<bool> {
-    for path in paths {
-        let current = if path.is_empty() {
-            Some(commit.tree)
-        } else {
-            ori_core::revision::resolve(repo, &format!("{}:{path}", oid.to_hex())).ok()
-        };
-        if commit.parents.is_empty() {
-            if current.is_some() {
-                return Ok(true);
-            }
-            continue;
-        }
-        for parent in &commit.parents {
-            let parent_commit = ori_core::revision::read_commit(repo, *parent)?;
-            let previous = if path.is_empty() {
-                Some(parent_commit.tree)
-            } else {
-                ori_core::revision::resolve(repo, &format!("{}:{path}", parent.to_hex())).ok()
-            };
-            if current != previous {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
 fn left_right_sets(
     repo: &Repository,
     options: &WalkOptions,
@@ -1747,194 +1631,19 @@ fn left_right_sets(
     Ok(Some((left, right)))
 }
 
-fn child_map(commits: &BTreeMap<ObjectId, Commit>) -> BTreeMap<ObjectId, Vec<ObjectId>> {
+/// Children of each listed commit among `commits`, most recently listed
+/// child first.
+fn child_map(commits: &[(ObjectId, Commit)]) -> BTreeMap<ObjectId, Vec<ObjectId>> {
+    let listed = commits.iter().map(|(oid, _)| *oid).collect::<BTreeSet<_>>();
     let mut children = BTreeMap::<ObjectId, Vec<ObjectId>>::new();
-    for (child, commit) in commits {
+    for (child, commit) in commits.iter().rev() {
         for parent in &commit.parents {
-            if commits.contains_key(parent) {
+            if listed.contains(parent) {
                 children.entry(*parent).or_default().push(*child);
             }
         }
     }
     children
-}
-
-fn commit_date(commit: Option<&Commit>) -> i64 {
-    commit.map_or(i64::MIN, |commit| commit.committer.date.timestamp)
-}
-
-fn date_sort(values: &mut [(ObjectId, Commit)], roots: &[ObjectId], first_parent: bool) {
-    let by_id = values.iter().cloned().collect::<BTreeMap<_, _>>();
-    let mut queue = BinaryHeap::new();
-    let mut sequence = 0u64;
-    for root in roots {
-        if let Some(commit) = by_id.get(root) {
-            queue.push((
-                commit.committer.date.timestamp,
-                Reverse(sequence),
-                Reverse(*root),
-            ));
-            sequence += 1;
-        }
-    }
-
-    let mut seen = BTreeSet::new();
-    let mut ordered = Vec::with_capacity(values.len());
-    while let Some((_, _, Reverse(oid))) = queue.pop() {
-        if !seen.insert(oid) {
-            continue;
-        }
-        let Some(commit) = by_id.get(&oid) else {
-            continue;
-        };
-        ordered.push(oid);
-        let parents = if first_parent {
-            &commit.parents[..commit.parents.len().min(1)]
-        } else {
-            &commit.parents
-        };
-        for parent in parents {
-            if let Some(parent_commit) = by_id.get(parent) {
-                queue.push((
-                    parent_commit.committer.date.timestamp,
-                    Reverse(sequence),
-                    Reverse(*parent),
-                ));
-                sequence += 1;
-            }
-        }
-    }
-    if ordered.len() != values.len() {
-        let mut remainder = values
-            .iter()
-            .filter(|(oid, _)| !seen.contains(oid))
-            .map(|(oid, commit)| (*oid, commit.committer.date.timestamp))
-            .collect::<Vec<_>>();
-        remainder.sort_by_key(|(oid, date)| (Reverse(*date), *oid));
-        ordered.extend(remainder.into_iter().map(|(oid, _)| oid));
-    }
-    for (index, oid) in ordered.into_iter().enumerate() {
-        if let Some(commit) = by_id.get(&oid) {
-            values[index] = (oid, commit.clone());
-        }
-    }
-}
-
-fn topo_sort(
-    values: &mut [(ObjectId, Commit)],
-    children: &BTreeMap<ObjectId, Vec<ObjectId>>,
-    prefer_ascending_ties: bool,
-    preserve_pending_lanes: bool,
-) {
-    // Stable Kahn order: commits with no selected children are emitted first.
-    let mut remaining: BTreeMap<ObjectId, usize> = values
-        .iter()
-        .map(|(oid, _)| (*oid, children.get(oid).map_or(0, Vec::len)))
-        .collect();
-    let by_id: BTreeMap<ObjectId, Commit> = values.iter().cloned().collect();
-    let mut ready: BTreeSet<ObjectId> = remaining
-        .iter()
-        .filter_map(|(oid, count)| (*count == 0).then_some(*oid))
-        .collect();
-    let mut preferred_parents = Vec::new();
-    let mut ordered = Vec::with_capacity(values.len());
-    let mut previous = None;
-    while !ready.is_empty() {
-        let previous_parent = previous.and_then(|child| {
-            by_id.get(&child).and_then(|commit| {
-                commit
-                    .parents
-                    .iter()
-                    .rev()
-                    .find(|parent| ready.contains(parent))
-                    .copied()
-            })
-        });
-        let preferred = previous_parent.or_else(|| {
-            if preserve_pending_lanes {
-                preferred_parents
-                    .iter()
-                    .find(|oid| ready.contains(oid))
-                    .copied()
-            } else {
-                preferred_parents
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, oid)| ready.contains(oid))
-                    .max_by(|(left_index, left), (right_index, right)| {
-                        commit_date(by_id.get(left))
-                            .cmp(&commit_date(by_id.get(right)))
-                            .then_with(|| {
-                                if prefer_ascending_ties {
-                                    right_index.cmp(left_index)
-                                } else {
-                                    left_index.cmp(right_index)
-                                }
-                            })
-                    })
-                    .map(|(_, oid)| *oid)
-            }
-        });
-        let oid = preferred.unwrap_or_else(|| {
-            *ready
-                .iter()
-                .max_by(|left, right| {
-                    commit_date(by_id.get(left))
-                        .cmp(&commit_date(by_id.get(right)))
-                        .then_with(|| {
-                            if prefer_ascending_ties {
-                                right.cmp(left)
-                            } else {
-                                left.cmp(right)
-                            }
-                        })
-                })
-                .expect("ready set is not empty")
-        });
-        ready.remove(&oid);
-        if remaining.remove(&oid).is_none() {
-            continue;
-        }
-        ordered.push(oid);
-        previous = Some(oid);
-        if let Some(commit) = by_id.get(&oid) {
-            if preserve_pending_lanes {
-                preferred_parents.retain(|parent| *parent != oid);
-                for parent in commit.parents.iter().rev() {
-                    if !preferred_parents.contains(parent) {
-                        preferred_parents.insert(0, *parent);
-                    }
-                }
-            } else if prefer_ascending_ties {
-                preferred_parents.retain(|parent| *parent != oid);
-                for parent in commit.parents.iter().rev() {
-                    if !preferred_parents.contains(parent) {
-                        preferred_parents.push(*parent);
-                    }
-                }
-            } else {
-                preferred_parents.clear();
-                preferred_parents.extend(commit.parents.iter().copied());
-            }
-            for parent in &commit.parents {
-                if let Some(count) = remaining.get_mut(parent) {
-                    *count -= 1;
-                    if *count == 0 {
-                        ready.insert(*parent);
-                    }
-                }
-            }
-        }
-    }
-    for oid in remaining.keys() {
-        ordered.push(*oid);
-    }
-    let map: BTreeMap<_, _> = values.iter().cloned().collect();
-    for (index, oid) in ordered.into_iter().enumerate() {
-        if let Some(commit) = map.get(&oid) {
-            values[index] = (oid, commit.clone());
-        }
-    }
 }
 
 pub fn rev_list(parsed: ParsedArgs) -> Result<()> {
@@ -1950,7 +1659,7 @@ pub fn rev_list(parsed: ParsedArgs) -> Result<()> {
         print!("{output}");
         return Ok(());
     }
-    let values = walk(&repo, &options)?;
+    let values = walk(&repo, &options)?.commits;
     let bitmap_objects = if options.use_bitmap_index
         && options.excludes.is_empty()
         && options.paths.is_empty()
@@ -2000,7 +1709,7 @@ pub fn rev_list(parsed: ParsedArgs) -> Result<()> {
     } else {
         Vec::new()
     };
-    let children = child_map(&values.iter().cloned().collect());
+    let children = child_map(&values);
     let sides = left_right_sets(&repo, &options)?;
     let mut seen = BTreeSet::new();
     for (oid, commit) in &values {
@@ -2491,7 +2200,11 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
     if let Some(pretty) = options.pretty.as_deref() {
         options.pretty = Some(resolve_pretty_format(&repo, pretty)?);
     }
-    let mut values = walk(&repo, &options)?;
+    let Walked {
+        commits: mut values,
+        real_parents,
+        selected,
+    } = walk(&repo, &options)?;
     let mut line_ranges_by_commit = BTreeMap::new();
     if !options.line_ranges.is_empty() {
         let (filtered, ranges) = line_log_filter(&repo, values, &options.line_ranges)?;
@@ -2615,18 +2328,7 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
     let graph_terminated =
         pretty == "oneline" || pretty == "reference" || pretty.starts_with("tformat:");
     let mut graph_pending = Vec::<super::log_graph::Row>::new();
-    let visible_commits = values.iter().map(|(oid, _)| *oid).collect::<BTreeSet<_>>();
-    let mut children_by_parent = BTreeMap::<ObjectId, Vec<ObjectId>>::new();
-    for (child, commit) in &values {
-        for parent in &commit.parents {
-            if visible_commits.contains(parent) {
-                children_by_parent.entry(*parent).or_default().push(*child);
-            }
-        }
-    }
-    for children in children_by_parent.values_mut() {
-        children.sort();
-    }
+    let children_by_parent = child_map(&values);
     for (commit_index, (oid, commit)) in values.iter().enumerate() {
         if commit_index > 0 && !options.graph {
             if pretty.is_empty() || pretty.starts_with("format:") || pretty.starts_with("tformat:")
@@ -2658,8 +2360,13 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
                 MergeDiffMode::Off
             }
         });
-        let merge_parent = (commit.parents.len() > 1 && merge_mode == MergeDiffMode::Separate)
-            .then(|| commit.parents[0]);
+        let real_commit = real_parents.get(oid).map(|parents| Commit {
+            parents: parents.clone(),
+            ..commit.clone()
+        });
+        let diff_commit = real_commit.as_ref().unwrap_or(commit);
+        let merge_parent = (diff_commit.parents.len() > 1 && merge_mode == MergeDiffMode::Separate)
+            .then(|| diff_commit.parents[0]);
         let decorations = decorations_for(
             &repo,
             *oid,
@@ -2688,15 +2395,10 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
             rendered.clear();
         }
         if options.graph {
-            // A limited, unfiltered walk still needs lanes for parents just
-            // beyond the output boundary so continuation rows stay aligned.
-            let include_unshown_parents = options.paths.is_empty()
-                && options.excludes.is_empty()
-                && options.max_count.is_some();
             let parents = commit
                 .parents
                 .iter()
-                .filter(|parent| include_unshown_parents || visible_commits.contains(parent))
+                .filter(|parent| selected.contains(parent))
                 .copied()
                 .collect::<Vec<_>>();
             let rows = graph.add(*oid, &parents, marker.bytes().next().unwrap_or(b'*'));
@@ -2742,7 +2444,7 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
                 paths = pickaxe_matching_paths(
                     &repo,
                     *oid,
-                    commit,
+                    diff_commit,
                     *regex,
                     needle,
                     options.pickaxe_regex,
@@ -2766,8 +2468,8 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
                 MergeDiffMode::DenseCombined => render_options.set_combined(true),
                 _ => {}
             }
-            if commit.parents.len() > 1 && merge_mode == MergeDiffMode::Separate {
-                for parent_index in 0..commit.parents.len() {
+            if diff_commit.parents.len() > 1 && merge_mode == MergeDiffMode::Separate {
+                for parent_index in 0..diff_commit.parents.len() {
                     if parent_index > 0 {
                         if !output.ends_with(b"\n\n") {
                             output.push(b'\n');
@@ -2777,11 +2479,11 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
                             &mut repeated,
                             &repo,
                             *oid,
-                            commit,
+                            diff_commit,
                             pretty,
                             abbreviation,
                             default_abbreviation,
-                            Some(commit.parents[parent_index]),
+                            Some(diff_commit.parents[parent_index]),
                             decorations.clone(),
                             now,
                             &options,
@@ -2797,7 +2499,7 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
                     }
                     let mut diff = crate::cmd::diff::render_commit_diff_parent(
                         &repo,
-                        commit,
+                        diff_commit,
                         &render_options,
                         &paths,
                         parent_index,
@@ -2817,29 +2519,37 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
                 continue;
             }
             let mut diff = Vec::new();
-            if commit.parents.len() > 1 && merge_mode == MergeDiffMode::Off {
+            if diff_commit.parents.len() > 1 && merge_mode == MergeDiffMode::Off {
                 // Git does not show merge diffs in ordinary log output.
-            } else if commit.parents.len() > 1
+            } else if diff_commit.parents.len() > 1
                 && matches!(
                     merge_mode,
                     MergeDiffMode::Combined | MergeDiffMode::DenseCombined
                 )
             {
-                diff =
-                    crate::cmd::diff::render_commit_diff(&repo, commit, &render_options, &paths)?;
-            } else if commit.parents.len() > 1 && merge_mode == MergeDiffMode::Separate {
-                for parent_index in 0..commit.parents.len() {
+                diff = crate::cmd::diff::render_commit_diff(
+                    &repo,
+                    diff_commit,
+                    &render_options,
+                    &paths,
+                )?;
+            } else if diff_commit.parents.len() > 1 && merge_mode == MergeDiffMode::Separate {
+                for parent_index in 0..diff_commit.parents.len() {
                     diff.extend(crate::cmd::diff::render_commit_diff_parent(
                         &repo,
-                        commit,
+                        diff_commit,
                         &render_options,
                         &paths,
                         parent_index,
                     )?);
                 }
             } else {
-                diff =
-                    crate::cmd::diff::render_commit_diff(&repo, commit, &render_options, &paths)?;
+                diff = crate::cmd::diff::render_commit_diff(
+                    &repo,
+                    diff_commit,
+                    &render_options,
+                    &paths,
+                )?;
             }
             if (empty_format || pretty.is_empty() || pretty == "format:" || pretty == "tformat:")
                 && diff.starts_with(b"\n")
@@ -2862,7 +2572,7 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
             }
         }
         if show
-            && commit.parents.len() > 1
+            && diff_commit.parents.len() > 1
             && merge_mode == MergeDiffMode::Off
             && options.diff_merges.is_none()
             && diff_options.is_some()

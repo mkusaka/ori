@@ -25,6 +25,7 @@ pub mod pathspec;
 pub mod refs;
 pub mod repo;
 pub mod rerere;
+pub mod rev_walk;
 pub mod revision;
 pub mod sequencer;
 pub mod status;
