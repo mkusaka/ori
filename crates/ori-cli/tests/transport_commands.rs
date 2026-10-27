@@ -1037,3 +1037,51 @@ fn push_status_lines_and_rejections_match_git() {
     twin.both("src", &["push", "../r", "v1"]);
     twin.both("r", &["for-each-ref"]);
 }
+
+#[test]
+fn receive_hooks_run_in_git_dir_with_deletions_first() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-q", "-b", "main", "src"])
+        .write("src/f", "1\n")
+        .fixture("src", &["add", "f"])
+        .fixture("src", &["commit", "-q", "-m", "one"])
+        .fixture(".", &["init", "-q", "-b", "trunk", "remote"])
+        .fixture("src", &["push", "-q", "../remote", "main:a", "main:b"])
+        .write("src/f", "2\n")
+        .fixture("src", &["commit", "-q", "-a", "-m", "two"]);
+    for hook in ["pre-receive", "post-receive"] {
+        let path = format!("remote/.git/hooks/{hook}");
+        twin.write(
+            &path,
+            format!("#!/bin/sh\nsed 's/^/{hook} /' >>../hooks.log\n"),
+        )
+        .chmod(&path, 0o755);
+    }
+    for hook in ["update", "post-update"] {
+        let path = format!("remote/.git/hooks/{hook}");
+        twin.write(
+            &path,
+            format!("#!/bin/sh\necho {hook} \"$@\" >>../hooks.log\n"),
+        )
+        .chmod(&path, 0o755);
+    }
+    let push = [
+        "push",
+        "-q",
+        "../remote",
+        "main:a",
+        ":b",
+        ":refs/heads/none",
+    ];
+    assert_eq!(
+        twin.candidate("src", &push).code,
+        twin.reference("src", &push).code
+    );
+    let alone = ["push", "-q", "../remote", ":refs/heads/none"];
+    assert_eq!(
+        twin.candidate("src", &alone).code,
+        twin.reference("src", &alone).code
+    );
+    twin.both("remote", &["for-each-ref"]);
+    twin.assert_same_state("remote");
+}

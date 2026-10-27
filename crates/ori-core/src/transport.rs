@@ -2422,11 +2422,15 @@ pub fn serve_receive_pack(
             rejected_atomic = true;
         }
         if !rejected_atomic {
-            for (command, outcome) in commands.iter().zip(&mut outcomes) {
-                if outcome.is_ok()
-                    && let Err(error) = run_update_hook(repo, command)
+            // Like Git, deletions are processed before other updates.
+            let deletions_first = (0..commands.len())
+                .filter(|i| commands[*i].new.is_null())
+                .chain((0..commands.len()).filter(|i| !commands[*i].new.is_null()));
+            for i in deletions_first {
+                if outcomes[i].is_ok()
+                    && let Err(error) = run_update_hook(repo, &commands[i])
                 {
-                    *outcome = Err(error.to_string());
+                    outcomes[i] = Err(error.to_string());
                 }
             }
             if atomic && outcomes.iter().any(|outcome| outcome.is_err()) {
@@ -2450,14 +2454,25 @@ pub fn serve_receive_pack(
                         },
                         verify_only: false,
                         no_deref: true,
-                        create_reflog: true,
+                        create_reflog: !cmd.new.is_null(),
                     })
                     .collect::<Vec<_>>();
                 if !tx.is_empty() {
                     repo.apply_ref_transaction(&tx, Some("push"))?;
                 }
-                if !accepted.is_empty() {
-                    let _ = run_receive_hook(repo, "post-receive", &accepted, &push_options, None);
+                // Deleting a ref that did not exist changed nothing to report.
+                let changed = accepted
+                    .iter()
+                    .copied()
+                    .filter(|cmd| !(cmd.old.is_null() && cmd.new.is_null()))
+                    .collect::<Vec<_>>();
+                if !changed.is_empty() {
+                    let _ = run_receive_hook(repo, "post-receive", &changed, &push_options, None);
+                    let names = changed
+                        .iter()
+                        .map(|cmd| cmd.name.clone())
+                        .collect::<Vec<_>>();
+                    let _ = run_receive_hook(repo, "post-update", &[], &[], Some(&names));
                 }
             }
         }
@@ -2620,8 +2635,9 @@ fn run_receive_hook(
     if let Some(args) = args {
         command.args(args);
     }
+    // Hooks run by receive-pack always start in $GIT_DIR (githooks(5)).
     command
-        .current_dir(repo.worktree.as_deref().unwrap_or(&repo.git_dir))
+        .current_dir(&repo.git_dir)
         .env("GIT_DIR", &repo.git_dir)
         .env(
             "GIT_QUARANTINE_PATH",
@@ -2656,7 +2672,7 @@ fn run_update_hook(repo: &Repository, command: &PushCommand) -> Result<()> {
         return Ok(());
     }
     let mut child = Command::new("/bin/sh")
-        .current_dir(repo.worktree.as_deref().unwrap_or(&repo.git_dir))
+        .current_dir(&repo.git_dir)
         .arg(&path)
         .arg(&command.name)
         .arg(command.old.to_string())
