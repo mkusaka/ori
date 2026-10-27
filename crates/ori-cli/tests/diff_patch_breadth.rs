@@ -177,3 +177,67 @@ fn raw_blob_pair_names_the_old_path() {
     twin.both("repo", &["diff", "--raw", "HEAD:file", "HEAD:other"]);
     twin.both("repo", &["diff", "--name-only", "HEAD:file", "HEAD:other"]);
 }
+
+fn merged_tree_history() -> Twin {
+    let twin = Twin::new();
+    twin.fixture("", &["init", "-q", "-b", "main", "repo"]);
+    twin.write("repo/file0", "1\n2\n");
+    twin.write("repo/dir/sub", "A\nB\n");
+    twin.fixture("repo", &["add", "."]);
+    twin.fixture("repo", &["commit", "-q", "-m", "initial"]);
+    twin.fixture("repo", &["checkout", "-q", "-b", "side"]);
+    twin.write("repo/file0", "1\n2\nside\n");
+    twin.write("repo/dir/sub", "A\nB\nside\n");
+    twin.write("repo/file3", "new\n");
+    twin.fixture("repo", &["add", "."]);
+    twin.fixture("repo", &["commit", "-q", "-m", "side"]);
+    twin.fixture("repo", &["checkout", "-q", "main"]);
+    twin.write("repo/file0", "main\n1\n2\n");
+    twin.write("repo/dir/sub", "main\nA\nB\n");
+    twin.fixture("repo", &["commit", "-q", "-am", "main"]);
+    twin.fixture("repo", &["merge", "-q", "--no-edit", "side"]);
+    twin
+}
+
+#[test]
+fn diff_tree_recursion_merges_and_output_combinations() {
+    let twin = merged_tree_history();
+    for args in [
+        &["diff-tree", "HEAD^"][..],
+        &["diff-tree", "--root", "--abbrev", "HEAD~2"],
+        &["diff-tree", "-r", "HEAD~2"],
+        &["diff-tree", "HEAD~2", "side", "--", "dir/sub"],
+        &["diff-tree", "--name-only", "HEAD~2", "side"],
+        &["diff-tree", "--stat", "HEAD~2", "side"],
+        &["diff-tree", "HEAD"],
+        &["diff-tree", "-m", "HEAD"],
+        &["diff-tree", "-p", "-m", "HEAD"],
+        &["diff-tree", "-c", "HEAD"],
+        &["diff-tree", "--cc", "HEAD"],
+        &["diff-tree", "-c", "--stat", "--summary", "HEAD"],
+        &["diff-tree", "--cc", "--patch-with-stat", "HEAD"],
+        &["diff-tree", "--patch-with-stat", "HEAD~2", "side"],
+        &["diff-tree", "--patch-with-raw", "HEAD~2", "side"],
+        &["diff", "--stat", "--summary", "HEAD~2", "side"],
+        &["diff", "--summary", "-p", "HEAD~2", "side"],
+        &["diff", "-p", "--summary", "HEAD~2", "side"],
+    ] {
+        twin.both("repo", args);
+    }
+    let ellipsis = [("GIT_PRINT_SHA1_ELLIPSIS", "yes")];
+    twin.both_with_env(
+        "repo",
+        &["diff-tree", "-r", "--abbrev", "HEAD~2", "side"],
+        &ellipsis,
+    );
+    twin.both_with_env("repo", &["diff-tree", "-c", "--abbrev", "HEAD"], &ellipsis);
+}
+
+#[test]
+fn log_root_diff_follows_log_showroot() {
+    let twin = merged_tree_history();
+    twin.fixture("repo", &["config", "log.showroot", "false"]);
+    twin.both("repo", &["log", "-p", "--first-parent"]);
+    twin.both("repo", &["log", "--root", "--stat", "--first-parent"]);
+    twin.both("repo", &["show", "--stat", "HEAD~2"]);
+}

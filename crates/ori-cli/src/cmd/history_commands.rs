@@ -382,6 +382,7 @@ const WALK_OPTIONS: &[Opt] = &[
     ),
     Opt::boolean(None, "patch-with-stat", false, "synonym for -p --stat"),
     Opt::boolean(None, "patch-with-raw", false, "synonym for -p --raw"),
+    Opt::boolean(None, "root", false, "show the root commit's diff"),
     Opt::boolean(Some('m'), "separate", false, "show diffs for each parent"),
     Opt::boolean(Some('c'), "combined", false, "show combined diff"),
     Opt::boolean(None, "cc", false, "show dense combined diff"),
@@ -994,7 +995,7 @@ fn parse_walk_arguments(
                     | "summary" | "patch" | "reverse-diff" | "unified" | "find-renames"
                     | "find-copies" | "break-rewrites" | "find-copies-harder" | "no-renames"
                     | "full-index" | "diff-filter" | "src-prefix" | "dst-prefix" | "no-prefix"
-                    | "patch-with-stat" | "patch-with-raw" => {}
+                    | "patch-with-stat" | "patch-with-raw" | "root" => {}
                     "help" => {
                         return Err(Error::UsageHelp(format!(
                             "{}\n",

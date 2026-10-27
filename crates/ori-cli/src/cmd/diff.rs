@@ -160,6 +160,9 @@ enum WordDiffMode {
 pub struct RenderOptions {
     format: Format,
     pub patch: bool,
+    /// `--summary` alongside another format: creation, deletion and mode
+    /// lines after it.
+    summary: bool,
     exit_code: bool,
     quiet: bool,
     reverse: bool,
@@ -211,6 +214,8 @@ pub struct RenderOptions {
     textconv_explicit: bool,
     explicit_format: bool,
     raw_worktree_zero: bool,
+    /// log without `--root`: a root commit's diff follows `log.showroot`.
+    root_from_config: bool,
     /// `--no-index` never hashes the old side either.
     raw_old_zero: bool,
     check: bool,
@@ -251,6 +256,7 @@ impl Default for RenderOptions {
         Self {
             format: Format::Patch,
             patch: true,
+            summary: false,
             exit_code: false,
             quiet: false,
             reverse: false,
@@ -303,6 +309,7 @@ impl Default for RenderOptions {
             explicit_format: false,
             raw_worktree_zero: false,
             raw_old_zero: false,
+            root_from_config: false,
             check: false,
             submodule: false,
             submodule_format: None,
@@ -328,6 +335,10 @@ struct Parsed {
     break_rewrites: bool,
     revisions: Vec<String>,
     paths: Vec<Vec<u8>>,
+    /// `-m`: diff a merge against each parent in turn.
+    separate: bool,
+    /// The commit diff-tree names before its changes, when there are any.
+    commit_header: Option<ObjectId>,
     /// `--max-depth`; negative values mean no limit.
     max_depth: Option<usize>,
     depth_limit: Option<DepthLimit>,
@@ -528,7 +539,7 @@ fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
                         out.render.combined_dense = true;
                     }
                     "combined-all-paths" => out.render.combined_all_paths = true,
-                    "separate" => {}
+                    "separate" => out.separate = true,
                     "patch" => {
                         out.render.format = Format::Patch;
                         out.render.patch = true;
@@ -536,12 +547,12 @@ fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
                     }
                     "patch-with-stat" => {
                         out.render.format = Format::Stat;
-                        out.render.patch = false;
+                        out.render.patch = true;
                         out.render.explicit_format = true;
                     }
                     "patch-with-raw" => {
                         out.render.format = Format::Raw;
-                        out.render.patch = false;
+                        out.render.patch = true;
                         out.render.explicit_format = true;
                     }
                     "quiet" => {
@@ -627,9 +638,12 @@ fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
                         out.render.explicit_format = true;
                     }
                     "summary" => {
-                        out.render.format = Format::Summary;
-                        out.render.patch = false;
-                        out.render.explicit_format = true;
+                        out.render.summary = true;
+                        if !out.render.explicit_format {
+                            out.render.format = Format::Summary;
+                            out.render.patch = false;
+                            out.render.explicit_format = true;
+                        }
                     }
                     "check" => out.render.check = true,
                     "submodule" => {
@@ -677,6 +691,7 @@ fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
                             ))
                         })?;
                         out.max_depth = usize::try_from(depth).ok();
+                        out.recursive = true;
                     }
                     "cumulative" => out
                         .render
@@ -688,6 +703,11 @@ fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
             }
             super::options::ParsedToken::Argument(_) => {}
         }
+    }
+    if out.render.combined_dense && !out.render.explicit_format {
+        out.render.format = Format::Patch;
+        out.render.patch = true;
+        out.render.explicit_format = true;
     }
     if let Some(separator) = separator_index {
         out.revisions = parsed.ordered[..separator]
@@ -886,6 +906,24 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
                 .collect(),
         });
     }
+    // diff-tree reports top-level entries unless asked to recurse; content
+    // formats and combined diffs always recurse.
+    if matches!(command, Command::Tree)
+        && parsed.depth_limit.is_none()
+        && !parsed.recursive
+        && !parsed.tree
+        && !parsed.render.patch
+        && !parsed.render.combined
+        && matches!(
+            parsed.render.format,
+            Format::Raw | Format::NameOnly | Format::NameStatus
+        )
+    {
+        parsed.depth_limit = Some(DepthLimit {
+            max: 0,
+            specs: Vec::new(),
+        });
+    }
     apply_diff_config(&repo, &mut parsed.render)?;
     if !parsed.render.abbrev_explicit {
         parsed.render.abbrev = repo.abbreviation_length()?;
@@ -911,12 +949,34 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
             "bad config value for 'diff.submodule': {format}"
         )));
     }
+    if matches!(command, Command::Tree) && parsed.revisions.len() == 1 && !parsed.stdin {
+        let oid = ori_core::revision::resolve(&repo, &parsed.revisions[0])?;
+        parsed.commit_header = Some(oid);
+        if let Ok(commit) = ori_core::revision::read_commit(&repo, oid)
+            && commit.parents.len() > 1
+            && !parsed.render.combined
+        {
+            if parsed.separate {
+                for parent in commit.parents {
+                    let mut against = parsed.clone();
+                    against.revisions = vec![parent.to_hex(), oid.to_hex()];
+                    run_diff(&repo, against, default, command)?;
+                }
+            }
+            return Ok(());
+        }
+    }
+    run_diff(&repo, parsed, default, command)
+}
+
+/// Compare, filter and print one diff once options and config are settled.
+fn run_diff(repo: &Repository, parsed: Parsed, default: Format, command: Command) -> Result<()> {
     let mut warnings = Vec::new();
     let comparison = match command {
-        Command::Files => compare_files(&repo, &parsed, &mut warnings),
-        Command::Index => compare_index(&repo, &parsed, &mut warnings),
-        Command::Tree => compare_tree_command(&repo, &parsed),
-        Command::Diff => compare_diff(&repo, &parsed, &mut warnings),
+        Command::Files => compare_files(repo, &parsed, &mut warnings),
+        Command::Index => compare_index(repo, &parsed, &mut warnings),
+        Command::Tree => compare_tree_command(repo, &parsed),
+        Command::Diff => compare_diff(repo, &parsed, &mut warnings),
     };
     let mut changes = match comparison {
         Ok(changes) => changes,
@@ -932,13 +992,13 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
     for warning in warnings {
         eprint!("{warning}");
     }
-    let options = apply_pathspec(&repo, &parsed, changes)?;
+    let options = apply_pathspec(repo, &parsed, changes)?;
     changes = options;
     let mut render = parsed.render.clone();
     if let Some(relative) = &render.relative {
         let base = relative
             .as_ref()
-            .map_or_else(|| repo_prefix(&repo).0, Clone::clone);
+            .map_or_else(|| repo_prefix(repo).0, Clone::clone);
         relativize_changes(&mut changes, &base);
     }
     render.raw_full = default == Format::Raw && !render.abbrev_explicit;
@@ -950,12 +1010,12 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
         render.patch = false;
     }
     let copy_sources = if render.copies_harder {
-        unchanged_sources(&repo, &parsed, command)?
+        unchanged_sources(repo, &parsed, command)?
     } else {
         Vec::new()
     };
     changes.retain(|change| effective_change(change, &render));
-    apply_submodule_ignore(&repo, &mut changes, render.ignore_submodules.as_deref())?;
+    apply_submodule_ignore(repo, &mut changes, render.ignore_submodules.as_deref())?;
     changes = apply_pickaxe(changes, &render);
     if render.reverse {
         reverse_changes(&mut changes);
@@ -974,7 +1034,7 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
         );
     }
     if render.copies_harder {
-        let sources = filter_copy_sources(&repo, &parsed, copy_sources)?;
+        let sources = filter_copy_sources(repo, &parsed, copy_sources)?;
         tree_diff::detect_copies(
             &mut changes,
             &sources,
@@ -992,31 +1052,59 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
     render.raw_worktree_zero = matches!(command, Command::Files)
         || matches!(command, Command::Index) && !parsed.cached
         || matches!(command, Command::Diff) && parsed.revisions.is_empty() && !parsed.cached;
-    let mut output =
-        if matches!(command, Command::Tree) && render.combined && parsed.revisions.len() == 1 {
-            let oid = ori_core::revision::resolve(&repo, &parsed.revisions[0])?;
-            let commit = ori_core::revision::read_commit(&repo, oid)?;
-            render_combined_commit_diff(&repo, &commit, &render, &parsed.paths)?
+    let merge = parsed
+        .commit_header
+        .filter(|_| render.combined)
+        .map(|oid| ori_core::revision::read_commit(repo, oid))
+        .transpose()?
+        .filter(|commit| commit.parents.len() > 1);
+    let mut output = if let Some(commit) = merge {
+        // Summary formats describe the change from the first parent; the
+        // patch and raw forms are combined.
+        let mut output = Vec::new();
+        if !matches!(render.format, Format::Raw | Format::Patch) {
+            let mut summary = render.clone();
+            summary.patch = false;
+            output = render_changes(repo, &changes, &summary)?;
+        }
+        if render.patch || render.format == Format::Raw {
+            if !output.is_empty() {
+                output.push(b'\n');
+            }
+            let mut combined = render.clone();
+            if combined.format != Format::Raw {
+                combined.format = Format::Patch;
+            }
+            output.extend(render_combined_commit_diff(
+                repo,
+                &commit,
+                &combined,
+                &parsed.paths,
+            )?);
+        }
+        output
+    } else {
+        let mut output = if render.submodule_format.as_deref() == Some("log") {
+            submodule_worktree_notes(
+                repo,
+                render.ignore_submodules.as_deref().unwrap_or("untracked"),
+            )?
         } else {
-            let mut output = if render.submodule_format.as_deref() == Some("log") {
-                submodule_worktree_notes(
-                    &repo,
-                    render.ignore_submodules.as_deref().unwrap_or("untracked"),
-                )?
-            } else {
-                Vec::new()
-            };
-            output.extend(render_changes(&repo, &changes, &render)?);
-            output
+            Vec::new()
         };
-    if matches!(command, Command::Tree) && parsed.revisions.len() == 1 && !parsed.no_commit_id {
-        let oid = ori_core::revision::resolve(&repo, &parsed.revisions[0])?;
+        output.extend(render_changes(repo, &changes, &render)?);
+        output
+    };
+    if let Some(oid) = parsed.commit_header
+        && !parsed.no_commit_id
+        && !output.is_empty()
+    {
         let mut prefixed = format!("{oid}\n").into_bytes();
         prefixed.extend_from_slice(&output);
         output = prefixed;
     }
     let check_output = if render.check {
-        check_whitespace(&repo, &changes)?
+        check_whitespace(repo, &changes)?
     } else {
         Vec::new()
     };
@@ -1442,11 +1530,7 @@ fn compare_tree_command(repo: &Repository, parsed: &Parsed) -> Result<Vec<DiffCh
             }
             return Ok(Vec::new());
         }
-        let mut output = Vec::new();
-        for parent in commit.parents {
-            output.extend(compare_trees(repo, parsed, Some(&parent.to_hex()), rev)?);
-        }
-        Ok(output)
+        compare_trees(repo, parsed, Some(&commit.parents[0].to_hex()), rev)
     } else {
         Err(Error::fatal("diff-tree requires a tree-ish"))
     }
@@ -1569,9 +1653,21 @@ fn apply_pathspec(
         &root,
         GlobalPathspecFlags::from_environment(),
     )?;
+    let leading = spec.literal_patterns().unwrap_or_default();
     Ok(changes
         .into_iter()
-        .filter(|change| spec.match_path(change.path(), None).is_some())
+        .filter(|change| {
+            let path = change.path();
+            spec.match_path(path, None).is_some()
+                || change
+                    .new
+                    .as_ref()
+                    .or(change.old.as_ref())
+                    .is_some_and(|entry| entry.mode & 0o170000 == 0o040000)
+                    && leading.iter().any(|pattern| {
+                        pattern.starts_with(path) && pattern.get(path.len()) == Some(&b'/')
+                    })
+        })
         .collect())
 }
 
@@ -2303,37 +2399,10 @@ fn render_changes_with_hash(
     };
     let changes = &*files;
     match options.format {
-        Format::Patch => {
-            for (index, change) in changes.iter().enumerate() {
-                if options.patch {
-                    render_patch(
-                        &mut output,
-                        hash,
-                        change,
-                        options,
-                        repo,
-                        index + 1,
-                        changes.len(),
-                    )?;
-                }
-            }
-        }
+        Format::Patch | Format::Summary => {}
         Format::Raw => {
             for change in all {
                 render_raw(&mut output, hash, change, options);
-            }
-            if options.patch {
-                for (index, change) in changes.iter().enumerate() {
-                    render_patch(
-                        &mut output,
-                        hash,
-                        change,
-                        options,
-                        repo,
-                        index + 1,
-                        changes.len(),
-                    )?;
-                }
             }
         }
         Format::Dirstat => render_dirstat(&mut output, changes, options),
@@ -2356,26 +2425,28 @@ fn render_changes_with_hash(
                 render_numstat(&mut output, change, options);
             }
         }
-        Format::Stat | Format::Shortstat => {
-            render_stat(&mut output, changes, options);
-            if options.patch {
-                for (index, change) in changes.iter().enumerate() {
-                    render_patch(
-                        &mut output,
-                        hash,
-                        change,
-                        options,
-                        repo,
-                        index + 1,
-                        changes.len(),
-                    )?;
-                }
-            }
+        Format::Stat | Format::Shortstat => render_stat(&mut output, changes, options),
+    }
+    let names_only = matches!(options.format, Format::NameOnly | Format::NameStatus);
+    if options.format == Format::Summary || options.summary && !names_only {
+        for change in changes {
+            render_summary(&mut output, change);
         }
-        Format::Summary => {
-            for change in changes {
-                render_summary(&mut output, change);
-            }
+    }
+    if options.patch && !names_only {
+        if !output.is_empty() && !changes.is_empty() {
+            output.push(b'\n');
+        }
+        for (index, change) in changes.iter().enumerate() {
+            render_patch(
+                &mut output,
+                hash,
+                change,
+                options,
+                repo,
+                index + 1,
+                changes.len(),
+            )?;
         }
     }
     if options.patch && color_enabled(options, repo) {
@@ -3530,16 +3601,11 @@ fn render_raw(out: &mut Vec<u8>, hash: HashKind, change: &DiffChange, opt: &Rend
     } else {
         new.map_or_else(|| ObjectId::null(hash).to_hex(), |e| e.oid.to_hex())
     };
-    let len = if opt.raw_full {
-        old_oid.len()
-    } else {
-        opt.abbrev.max(4).min(old_oid.len())
-    };
     out.extend_from_slice(
         format!(
             ":{old_mode:06o} {new_mode:06o} {} {} {}",
-            &old_oid[..len],
-            &new_oid[..len],
+            raw_oid(&old_oid, opt),
+            raw_oid(&new_oid, opt),
             change.kind.letter() as char
         )
         .as_bytes(),
@@ -3562,6 +3628,19 @@ fn render_raw(out: &mut Vec<u8>, hash: HashKind, change: &DiffChange, opt: &Rend
     out.extend_from_slice(&quote_path(path, opt.nul));
     out.push(if opt.nul { 0 } else { b'\n' });
 }
+/// An object name as raw output prints it: full, or abbreviated with the
+/// ellipsis `GIT_PRINT_SHA1_ELLIPSIS=yes` asks for.
+fn raw_oid(hex: &str, opt: &RenderOptions) -> String {
+    let len = if opt.raw_full {
+        hex.len()
+    } else {
+        opt.abbrev.max(4).min(hex.len())
+    };
+    let ellipsis = len < hex.len()
+        && std::env::var_os("GIT_PRINT_SHA1_ELLIPSIS").is_some_and(|value| value == "yes");
+    format!("{}{}", &hex[..len], if ellipsis { "..." } else { "" })
+}
+
 fn render_numstat(out: &mut Vec<u8>, change: &DiffChange, opt: &RenderOptions) {
     let (added, deleted) = change_counts(change);
     let path = if change.kind == ChangeKind::Renamed {
@@ -3843,7 +3922,7 @@ fn render_combined_commit_diff(
             .map(|tree| tree.get(&path))
             .collect::<Vec<_>>();
         let result = result_tree.get(&path);
-        if parents.iter().all(|entry| match (entry, result) {
+        if parents.iter().any(|entry| match (entry, result) {
             (None, None) => true,
             (Some(old), Some(new)) => old.mode == new.mode && old.data == new.data,
             _ => false,
@@ -3883,14 +3962,14 @@ fn render_combined_commit_diff(
                     || ObjectId::null(repo.hash).to_hex(),
                     |entry| entry.oid.to_hex(),
                 );
-                output.extend_from_slice(&oid.as_bytes()[..options.abbrev.max(4).min(oid.len())]);
+                output.extend_from_slice(raw_oid(&oid, options).as_bytes());
             }
             output.extend_from_slice(b" ");
             let oid = result.map_or_else(
                 || ObjectId::null(repo.hash).to_hex(),
                 |entry| entry.oid.to_hex(),
             );
-            output.extend_from_slice(&oid.as_bytes()[..options.abbrev.max(4).min(oid.len())]);
+            output.extend_from_slice(raw_oid(&oid, options).as_bytes());
             output.push(b' ');
             output.extend_from_slice(&statuses);
             output.push(b'\t');
@@ -4101,6 +4180,14 @@ pub fn render_commit_diff_parent(
 ) -> Result<Vec<u8>> {
     let mut options = options.clone();
     apply_diff_config(repo, &mut options)?;
+    if commit.parents.is_empty()
+        && options.root_from_config
+        && ori_core::config::Config::read_all(Some(repo))?
+            .value("log.showroot")
+            .is_some_and(|value| !ori_core::config::is_true(value))
+    {
+        return Ok(Vec::new());
+    }
     if options.combined
         && options.format == Format::Patch
         && commit.parents.len() > 1
@@ -4287,10 +4374,12 @@ pub fn log_render_options(parsed: &ParsedArgs, show: bool) -> Result<Option<Rend
     {
         return Ok(None);
     }
+    let root = parsed.is_set("root");
     let parsed = parse(selected, Format::Patch)?;
     let mut options = parsed.render;
     if !options.explicit_format && options.patch {
         options.format = Format::Patch;
     }
+    options.root_from_config = !root;
     Ok(Some(options))
 }
