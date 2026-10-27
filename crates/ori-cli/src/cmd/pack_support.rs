@@ -949,5 +949,6 @@ pub fn write_pack_pair_version(
     }
     write_lockfile(&pack_path, bytes)?;
     write_lockfile(&index_path, &index_bytes)?;
+    repo.reprepare_packs();
     Ok((pack.checksum, pack_path, index_path))
 }

@@ -17,6 +17,19 @@ fn fast_import_writes_marked_objects_and_commits_from_exact_and_delimited_data()
 }
 
 #[test]
+fn fast_import_reads_objects_from_its_checkpoint_pack_in_a_packed_repository() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/base", "base\n")
+        .fixture("repo", &["add", "base"])
+        .fixture("repo", &["commit", "-q", "-m", "base"])
+        .fixture("repo", &["repack", "-adq"]);
+    let stream = b"commit refs/heads/main\ncommitter C O Mitter <committer@example.com> 1112911993 -0700\ndata 6\nfirst\nfrom refs/heads/main^0\nM 100644 inline first\ndata 6\nfirst\n\nblob\nmark :1\ndata 7\nmarked\n\ncommit refs/heads/main\ncommitter C O Mitter <committer@example.com> 1112911993 -0700\ndata 7\nsecond\nM 100644 :1 second\n\ncheckpoint\n\ncommit refs/heads/main\ncommitter C O Mitter <committer@example.com> 1112911993 -0700\ndata 6\nthird\nM 100644 :1 other\n\ndone\n";
+    t.both_stdin("repo", &["fast-import", "--quiet", "--done"], stream);
+    t.both("repo", &["ls-tree", "-r", "main"]);
+}
+
+#[test]
 fn fast_import_applies_from_delete_copy_rename_and_inline_file_changes() {
     let t = Twin::new();
     t.fixture("", &["init", "-q", "-b", "main", "repo"]);
