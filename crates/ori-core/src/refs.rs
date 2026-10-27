@@ -439,6 +439,24 @@ impl Repository {
         Ok(lock)
     }
 
+    /// Where the reflog of `name` lives, for names that can have one.
+    fn reflog_path(&self, name: &str) -> Option<PathBuf> {
+        if name != "HEAD" && !name.starts_with("refs/") {
+            return None;
+        }
+        Some(if name == "HEAD" || is_pseudoref(name) {
+            self.git_dir.join("logs").join(name)
+        } else {
+            let relative = name.strip_prefix("refs/").unwrap_or(name);
+            let base = if is_worktree_ref(name) {
+                self.git_dir.join("logs/refs")
+            } else {
+                self.common_dir.join("logs/refs")
+            };
+            base.join(relative)
+        })
+    }
+
     #[allow(clippy::too_many_arguments)] // Carries per-ref values plus the transaction's cached policy.
     fn maybe_log_ref(
         &self,
@@ -451,22 +469,10 @@ impl Repository {
         config: &Config,
         policy: &FsyncPolicy,
     ) -> Result<()> {
-        let log_name = if name == "HEAD" || name.starts_with("refs/") {
-            name
-        } else {
+        let Some(log_path) = self.reflog_path(name) else {
             return Ok(());
         };
-        let log_path = if log_name == "HEAD" || is_pseudoref(log_name) {
-            self.git_dir.join("logs").join(log_name)
-        } else {
-            let relative = log_name.strip_prefix("refs/").unwrap_or(log_name);
-            let base = if is_worktree_ref(log_name) {
-                self.git_dir.join("logs/refs")
-            } else {
-                self.common_dir.join("logs/refs")
-            };
-            base.join(relative)
-        };
+        let log_name = name;
         let log_all = config.value("core.logAllRefUpdates").is_some_and(is_true);
         let eligible = log_name == "HEAD"
             || log_name.starts_with("refs/heads/")
@@ -986,6 +992,17 @@ impl<'repo> RefTransaction<'repo> {
         }
         for item in &self.resolved {
             if item.original.verify_only {
+                continue;
+            }
+            // A deleted ref takes its reflog with it, as in Git.
+            if item.original.new_value.is_none() && item.name != "HEAD" {
+                if let Some(path) = self.repo.reflog_path(&item.name) {
+                    match fs::remove_file(path) {
+                        Ok(()) => (),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                        Err(error) => return Err(error.to_string().into()),
+                    }
+                }
                 continue;
             }
             self.repo.maybe_log_ref(

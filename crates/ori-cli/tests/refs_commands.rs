@@ -171,3 +171,13 @@ fn branch_and_tag_create_list_delete() {
     t.both("repo", &["branch", "-D", "topic"]);
     t.assert_same_state("repo");
 }
+
+#[test]
+fn deleting_a_ref_deletes_its_reflog() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-q", "-b", "main", "repo"])
+        .fixture("repo", &["commit", "-q", "--allow-empty", "-m", "x"])
+        .fixture("repo", &["branch", "doomed"]);
+    twin.both("repo", &["update-ref", "-d", "refs/heads/doomed"]);
+    twin.assert_same_state("repo");
+}
