@@ -447,7 +447,7 @@ pub fn bitmap_bytes_for_order(
         .value("pack.writeBitmapLookupTable")
         .is_some_and(is_true);
     let name_hashes = if write_hashes {
-        Some(bitmap_name_hashes(repo, &refs, object_count, &positions)?)
+        Some(bitmap_name_hashes(repo, &refs, object_order, &positions)?)
     } else {
         None
     };
@@ -553,10 +553,9 @@ fn reachable_tree_objects(
 fn bitmap_name_hashes(
     repo: &Repository,
     refs: &BTreeMap<String, ObjectId>,
-    object_count: usize,
+    object_order: &[ObjectId],
     positions: &HashMap<ObjectId, usize>,
 ) -> Result<Vec<u32>> {
-    let mut hashes = vec![0; object_count];
     let mut path_hashes = HashMap::new();
     let mut visited_trees = HashSet::new();
     for oid in refs.values() {
@@ -575,12 +574,13 @@ fn bitmap_name_hashes(
             )?;
         }
     }
-    for (oid, hash) in path_hashes {
-        if let Some(&position) = positions.get(&oid) {
-            hashes[position] = hash;
-        }
-    }
-    Ok(hashes)
+    // The name-hash cache is in index (object id) order, not bitmap order.
+    let mut index_order = object_order.to_vec();
+    index_order.sort_unstable();
+    Ok(index_order
+        .iter()
+        .map(|oid| path_hashes.get(oid).copied().unwrap_or(0))
+        .collect())
 }
 
 fn bitmap_tree_name_hashes(
