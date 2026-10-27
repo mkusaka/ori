@@ -118,3 +118,4 @@ t2072-restore-pathspec-file.sh	2-8,10,12	wave-6 merges; t7512:41 owned by RB2, t
 t7406-submodule-update.sh	24	wave-6 merges; t7512:41 owned by RB2, t7406/t2072/t9903 owned by FX1
 t7512-status-help.sh	41	wave-6 merges; t7512:41 owned by RB2, t7406/t2072/t9903 owned by FX1
 t9903-bash-prompt.sh	4-5,11-13,15,17,22-24,26,36,38,45,53,59,61,63,66	wave-6 merges; t7512:41 owned by RB2, t7406/t2072/t9903 owned by FX1
+t6700-tree-depth.sh	4,6,8	fi1-fast-import merge (fast-import/export + FI2 bitmap fixes)

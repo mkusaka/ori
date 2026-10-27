@@ -3179,6 +3179,7 @@ fn fetch_from_child_with_pack_retention(
                 FsyncComponent::PackMetadata,
                 &fsync_policy,
             )?;
+            repo.reprepare_packs();
         } else {
             for object in parsed.objects {
                 crate::object::write_loose_with_policy(

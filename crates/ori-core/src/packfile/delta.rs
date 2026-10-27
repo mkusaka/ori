@@ -114,69 +114,89 @@ fn append_bounded(output: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<()
 
 /// Create a valid Git delta using greedy matching of eight-byte base windows.
 pub fn encode_delta(base: &[u8], target: &[u8]) -> Result<Vec<u8>> {
-    if base.len() > MAX_OBJECT_SIZE || target.len() > MAX_OBJECT_SIZE {
-        return Err("delta input exceeds safety limit".into());
-    }
+    DeltaIndex::new(base)?.encode(target)
+}
 
-    let mut output = Vec::new();
-    write_varint(base.len(), &mut output);
-    write_varint(target.len(), &mut output);
+/// Match positions of one delta base, built once and reused for every target
+/// tried against that base.
+pub struct DeltaIndex<'a> {
+    base: &'a [u8],
+    positions: std::collections::HashMap<[u8; MIN_MATCH], Vec<usize>>,
+}
 
-    let mut positions: std::collections::HashMap<[u8; MIN_MATCH], Vec<usize>> =
-        std::collections::HashMap::new();
-    if base.len() >= MIN_MATCH {
-        for start in 0..=base.len() - MIN_MATCH {
-            let key: [u8; MIN_MATCH] = base[start..start + MIN_MATCH].try_into().unwrap();
-            let candidates = positions.entry(key).or_default();
-            // Bound pathological repeated-byte inputs while retaining nearby matches.
-            if candidates.len() < 64 {
-                candidates.push(start);
+impl<'a> DeltaIndex<'a> {
+    pub fn new(base: &'a [u8]) -> Result<Self> {
+        if base.len() > MAX_OBJECT_SIZE {
+            return Err("delta input exceeds safety limit".into());
+        }
+        let mut positions: std::collections::HashMap<[u8; MIN_MATCH], Vec<usize>> =
+            std::collections::HashMap::new();
+        if base.len() >= MIN_MATCH {
+            for start in 0..=base.len() - MIN_MATCH {
+                let key: [u8; MIN_MATCH] = base[start..start + MIN_MATCH].try_into().unwrap();
+                let candidates = positions.entry(key).or_default();
+                // Bound pathological repeated-byte inputs while retaining nearby matches.
+                if candidates.len() < 64 {
+                    candidates.push(start);
+                }
             }
         }
+        Ok(Self { base, positions })
     }
 
-    let mut target_pos = 0;
-    let mut literal_start = 0;
-    while target_pos + MIN_MATCH <= target.len() {
-        let key: [u8; MIN_MATCH] = target[target_pos..target_pos + MIN_MATCH]
-            .try_into()
-            .unwrap();
-        let mut best = None;
-        if let Some(candidates) = positions.get(&key) {
-            for &base_pos in candidates {
-                let max_length = base.len() - base_pos;
-                let mut length = MIN_MATCH;
-                while length < max_length
-                    && target_pos + length < target.len()
-                    && base[base_pos + length] == target[target_pos + length]
-                {
-                    length += 1;
-                }
-                if best.is_none_or(|(_, best_length)| length > best_length) {
-                    best = Some((base_pos, length));
-                    if target_pos + length == target.len() {
-                        break;
+    pub fn encode(&self, target: &[u8]) -> Result<Vec<u8>> {
+        if target.len() > MAX_OBJECT_SIZE {
+            return Err("delta input exceeds safety limit".into());
+        }
+        let base = self.base;
+        let positions = &self.positions;
+        let mut output = Vec::new();
+        write_varint(base.len(), &mut output);
+        write_varint(target.len(), &mut output);
+
+        let mut target_pos = 0;
+        let mut literal_start = 0;
+        while target_pos + MIN_MATCH <= target.len() {
+            let key: [u8; MIN_MATCH] = target[target_pos..target_pos + MIN_MATCH]
+                .try_into()
+                .unwrap();
+            let mut best = None;
+            if let Some(candidates) = positions.get(&key) {
+                for &base_pos in candidates {
+                    let max_length = base.len() - base_pos;
+                    let mut length = MIN_MATCH;
+                    while length < max_length
+                        && target_pos + length < target.len()
+                        && base[base_pos + length] == target[target_pos + length]
+                    {
+                        length += 1;
+                    }
+                    if best.is_none_or(|(_, best_length)| length > best_length) {
+                        best = Some((base_pos, length));
+                        if target_pos + length == target.len() {
+                            break;
+                        }
                     }
                 }
             }
-        }
 
-        if let Some((base_pos, length)) = best.filter(|(_, length)| *length >= MIN_MATCH) {
-            write_insert_chunks(&target[literal_start..target_pos], &mut output);
-            let mut copied = 0;
-            while copied < length {
-                let chunk = (length - copied).min(COPY_CHUNK_MAX);
-                write_copy(base_pos + copied, chunk, &mut output)?;
-                copied += chunk;
+            if let Some((base_pos, length)) = best.filter(|(_, length)| *length >= MIN_MATCH) {
+                write_insert_chunks(&target[literal_start..target_pos], &mut output);
+                let mut copied = 0;
+                while copied < length {
+                    let chunk = (length - copied).min(COPY_CHUNK_MAX);
+                    write_copy(base_pos + copied, chunk, &mut output)?;
+                    copied += chunk;
+                }
+                target_pos += length;
+                literal_start = target_pos;
+            } else {
+                target_pos += 1;
             }
-            target_pos += length;
-            literal_start = target_pos;
-        } else {
-            target_pos += 1;
         }
+        write_insert_chunks(&target[literal_start..], &mut output);
+        Ok(output)
     }
-    write_insert_chunks(&target[literal_start..], &mut output);
-    Ok(output)
 }
 
 fn write_insert_chunks(bytes: &[u8], output: &mut Vec<u8>) {

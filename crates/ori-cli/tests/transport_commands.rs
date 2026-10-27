@@ -96,6 +96,33 @@ fn clone_keeps_large_fetches_packed_like_git() {
 }
 
 #[test]
+fn fetch_into_a_packed_repository_can_read_a_kept_pack() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-b", "main", "source"])
+        .write("source/base", "base\n")
+        .fixture("source", &["add", "base"])
+        .fixture("source", &["commit", "-m", "base"])
+        .fixture(
+            ".",
+            &["clone", "--no-local", "--bare", "source", "clone.git"],
+        );
+    for index in 0..110 {
+        twin.write(
+            &format!("source/file-{index:03}"),
+            format!("contents {index}\n"),
+        );
+    }
+    twin.fixture("source", &["add", "."])
+        .fixture("source", &["commit", "-m", "large tree"]);
+
+    twin.both(
+        ".",
+        &["--git-dir=clone.git", "fetch", "origin", "main:main"],
+    );
+    twin.both(".", &["--git-dir=clone.git", "rev-parse", "main"]);
+}
+
+#[test]
 fn clone_shallow_since_with_no_matching_commits_fails_like_git() {
     let twin = Twin::new();
     twin.fixture(".", &["init", "--bare", "remote.git"])

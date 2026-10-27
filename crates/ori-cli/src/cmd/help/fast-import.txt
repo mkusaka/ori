@@ -1,0 +1,32 @@
+usage: git fast-import [<options>]
+
+Common
+    --date-format <fmt>   format of the commit/tag dates
+    --stats               display some basic statistics (objects, packfiles and memory)
+    --quiet               disable the output shown by --stats
+    --force               force updating modified existing branches
+    --done                require a terminating 'done' command
+    --max-pack-size <n>   maximum size of each output pack file
+    --big-file-threshold <n>
+                          maximum size of a blob that will be deltified
+    --depth <n>           maximum delta depth
+    --active-branches <n> maximum number of branches to maintain active
+
+Marks
+    --import-marks <file> import marks from <file>
+    --import-marks-if-exists <file>
+                          import marks from <file> if it exists
+    --export-marks <file> dump marks to <file>
+    --[no-]relative-marks are --(import|export)-marks= paths relative to '.git/info/fast-import'?
+
+Submodule rewrite
+    --rewrite-submodules-from <name:filename>
+                          rewrite object IDs for submodule <name> from <filename>
+    --rewrite-submodules-to <name:filename>
+                          rewrite object IDs for submodule <name> to <filename>
+
+Signing
+    --signed-commits <mode>
+                          how to handle signed commits
+    --signed-tags <mode>  how to handle signed tags
+
