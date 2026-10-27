@@ -475,30 +475,12 @@ fn render_patch(
     }
     let mut diff_options = RenderOptions::default();
     diff_options.disable_color();
-    let mut diff = diff::render_commit_diff(repo, commit, &diff_options, &[])?;
-    if diff
-        .split(|b| *b == b'\n')
-        .any(|l| l.starts_with(b"new file mode "))
-    {
-        diff = diff
-            .split_inclusive(|b| *b == b'\n')
-            .flat_map(|line| {
-                if line.starts_with(b"index ") {
-                    line.strip_suffix(b" 100644\n")
-                        .map(|s| [s, b"\n"].concat())
-                        .unwrap_or_else(|| line.to_vec())
-                } else {
-                    line.to_vec()
-                }
-            })
-            .collect();
-    }
+    let diff = diff::render_commit_diff(repo, commit, &diff_options, &[])?;
     if !no_stat {
-        let (stat, summary) = diffstat(&diff);
+        let stat = diffstat(&diff);
         if !stat.is_empty() {
             out.extend_from_slice(b"---\n");
             out.extend_from_slice(&stat);
-            out.extend_from_slice(&summary);
             let mut current_path = Vec::new();
             let mut old_mode = None;
             for line in diff.split(|b| *b == b'\n') {
@@ -603,7 +585,7 @@ fn wrap_attachment(message: &[u8], boundary: &str) -> Vec<u8> {
     out.extend_from_slice(format!("--{boundary}--\n").as_bytes());
     out
 }
-fn diffstat(diff: &[u8]) -> (Vec<u8>, Vec<u8>) {
+fn diffstat(diff: &[u8]) -> Vec<u8> {
     let mut files = BTreeMap::<Vec<u8>, (usize, usize)>::new();
     let mut name = None::<Vec<u8>>;
     for line in diff.split(|b| *b == b'\n') {
@@ -624,61 +606,13 @@ fn diffstat(diff: &[u8]) -> (Vec<u8>, Vec<u8>) {
             }
         }
     }
-    let width = files.keys().map(|n| n.len()).max().unwrap_or(0);
-    let count_width = files
-        .values()
-        .map(|(a, d)| (a + d).to_string().len())
-        .max()
-        .unwrap_or(1);
+    let rows = files
+        .into_iter()
+        .map(|(name, counts)| (String::from_utf8_lossy(&name).into_owned(), Some(counts)))
+        .collect::<Vec<_>>();
     let mut stat = Vec::new();
-    let mut adds = 0;
-    let mut dels = 0;
-    for (n, (a, d)) in &files {
-        adds += a;
-        dels += d;
-        let total = a + d;
-        let bar = format!("{}{}", "+".repeat((*a).min(40)), "-".repeat((*d).min(40)));
-        let line = if bar.is_empty() {
-            format!(
-                " {:width$} | {:count_width$}\n",
-                String::from_utf8_lossy(n),
-                total,
-                width = width,
-                count_width = count_width
-            )
-        } else {
-            format!(
-                " {:width$} | {:count_width$} {}\n",
-                String::from_utf8_lossy(n),
-                total,
-                bar,
-                width = width,
-                count_width = count_width
-            )
-        };
-        stat.extend_from_slice(line.as_bytes());
-    }
-    let count = files.len();
-    let mut summary = format!(" {count} file{} changed", if count == 1 { "" } else { "s" });
-    if adds > 0 {
-        summary.push_str(&format!(
-            ", {adds} insertion{}(+)",
-            if adds == 1 { "" } else { "s" }
-        ));
-    } else if dels == 0 && !files.is_empty() {
-        summary.push_str(", 0 insertions(+)");
-    }
-    if dels > 0 {
-        summary.push_str(&format!(
-            ", {dels} deletion{}(-)",
-            if dels == 1 { "" } else { "s" }
-        ));
-    }
-    if adds == 0 && dels == 0 && !files.is_empty() {
-        summary.push_str(", 0 deletions(-)");
-    }
-    summary.push('\n');
-    (stat, summary.into_bytes())
+    super::diff::write_diffstat(&mut stat, &rows, 72, None, None, true);
+    stat
 }
 fn render_cover(
     commits: &[(ObjectId, Commit)],

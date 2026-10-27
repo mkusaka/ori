@@ -905,33 +905,48 @@ fn lines_equal(a: &[u8], b: &[u8], ignore: bool) -> bool {
             .eq(b.iter().copied().filter(|b| !b.is_ascii_whitespace()))
     }
 }
+/// `apply --stat` rounds each side's bar against the largest change, unlike
+/// the diff machinery's diffstat.
 fn print_stats(files: &[FilePatch], numstat: bool, summary: bool) {
-    let mut insertions = 0;
-    let mut deletions = 0;
-    let width = files.iter().map(|f| f.path.len()).max().unwrap_or(0);
-    for f in files {
-        insertions += f.added;
-        deletions += f.deleted;
-        let name = String::from_utf8_lossy(&f.path);
-        if numstat {
-            println!("{}\t{}\t{}", f.added, f.deleted, name);
-        } else if !summary {
-            let n = f.added + f.deleted;
-            let bar = format!(
-                "{}{}",
-                "+".repeat(f.added.min(40)),
-                "-".repeat(f.deleted.min(40))
+    if numstat {
+        for f in files {
+            println!(
+                "{}\t{}\t{}",
+                f.added,
+                f.deleted,
+                String::from_utf8_lossy(&f.path)
             );
-            println!(" {:width$} | {:>4} {}", name, n, bar, width = width);
         }
+        return;
     }
-    if !numstat && !summary {
-        let n = files.len();
+    if summary {
+        return;
+    }
+    let name_width = files.iter().map(|f| f.path.len()).max().unwrap_or(0);
+    let width = 70_usize.saturating_sub(name_width);
+    let max = files.iter().map(|f| f.added + f.deleted).max().unwrap_or(0);
+    let scale = |x: usize| {
+        if max > width {
+            (x * width + max / 2) / max
+        } else {
+            x
+        }
+    };
+    for f in files {
         println!(
-            " {n} file{} changed, {insertions} insertion{}(+), {deletions} deletion{}(-)",
-            if n == 1 { "" } else { "s" },
-            if insertions == 1 { "" } else { "s" },
-            if deletions == 1 { "" } else { "s" }
+            " {:name_width$} |{:>5} {}{}",
+            String::from_utf8_lossy(&f.path),
+            f.added + f.deleted,
+            "+".repeat(scale(f.added)),
+            "-".repeat(scale(f.deleted)),
         );
     }
+    print!(
+        "{}",
+        super::diff::diffstat_summary(
+            files.len(),
+            files.iter().map(|f| f.added).sum(),
+            files.iter().map(|f| f.deleted).sum(),
+        )
+    );
 }

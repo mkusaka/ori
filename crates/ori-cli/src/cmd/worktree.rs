@@ -38,10 +38,17 @@ pub fn add(parsed: super::options::ParsedArgs) -> Result<()> {
         return Err(Error::UsageHelp(format!("{ADD_USAGE}\n")));
     }
     let mut all = false;
+    let mut ignore_removal = false;
     for option in &parsed.options {
         match option.name.as_str() {
-            "all" => all = !option.negated,
-            "ignore-removal" => all = false,
+            "all" => {
+                all = !option.negated;
+                ignore_removal = option.negated;
+            }
+            "ignore-removal" => {
+                ignore_removal = !option.negated;
+                all = false;
+            }
             _ => (),
         }
     }
@@ -74,8 +81,10 @@ pub fn add(parsed: super::options::ParsedArgs) -> Result<()> {
         .strip_prefix(&root)
         .unwrap_or(Path::new(""))
         .to_path_buf();
+    // A pathspec also stages removals unless --ignore-removal says otherwise.
+    let removals = all || !ignore_removal && !paths.is_empty();
     let mut candidates = BTreeSet::new();
-    if all || update || paths.is_empty() {
+    if removals || update || paths.is_empty() {
         for entry in &index.entries {
             if paths.is_empty() || selected.matches(&entry.path) {
                 candidates.insert(entry.path.clone());
@@ -176,9 +185,9 @@ pub fn add(parsed: super::options::ParsedArgs) -> Result<()> {
                 !force && ignore_match(&ignore_provider, &path, false, &ignored).is_some();
             if is_ignored && ignore_missing {
                 ignored_paths.push(path);
-            } else if !ignore_missing && !(all || update) {
+            } else if !ignore_missing && !(update || removals && tracked) {
                 unmatched_paths.push(path);
-            } else if (all || update)
+            } else if (update || removals)
                 && !index
                     .entries
                     .iter()

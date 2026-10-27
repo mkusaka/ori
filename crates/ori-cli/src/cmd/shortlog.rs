@@ -128,13 +128,16 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
             &repo,
             &ori_core::config::Config::read_all(Some(&repo))?,
         )?;
-        let mut commits = ori_core::revision::reachable_commits(&repo, &starts, false)?;
-        commits.retain(|oid, _| !excluded.contains(oid));
-        for (oid, commit) in commits {
+        let spec = ori_core::rev_walk::WalkSpec {
+            tips: starts,
+            uninteresting: excluded.into_iter().collect(),
+            ..Default::default()
+        };
+        for walked in ori_core::rev_walk::walk(&repo, &spec)?.into_iter().rev() {
             add_commit(
                 &mut groups,
-                oid,
-                &commit,
+                walked.oid,
+                &walked.commit,
                 &mailmap,
                 parsed.is_set("committer"),
                 parsed.is_set("email"),
@@ -150,9 +153,9 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         if parsed.is_set("summary") {
             out.push_str(&format!("{:>6}\t{}\n", commits.len(), name));
         } else {
-            out.push_str(&format!("{name} ({})\n", commits.len()));
+            out.push_str(&format!("{name} ({}):\n", commits.len()));
             for (subject, _) in commits {
-                out.push_str(&format!("    {subject}\n"));
+                out.push_str(&format!("      {subject}\n"));
             }
             out.push('\n');
         }

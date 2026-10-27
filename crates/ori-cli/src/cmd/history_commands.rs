@@ -517,17 +517,25 @@ fn number_option(_: &mut ParsedArgs, _: &super::options::ParsedOption) -> Result
     Ok(())
 }
 
-pub(super) const REV_LIST_OPTIONS: &[Opt] = WALK_OPTIONS;
-pub(super) const LOG_OPTIONS: &[Opt] = &{
+const fn with_quiet(quiet: Opt) -> [Opt; WALK_OPTIONS.len() + 1] {
     let mut options = [WALK_OPTIONS[0]; WALK_OPTIONS.len() + 1];
     let mut index = 0;
     while index < WALK_OPTIONS.len() {
         options[index] = WALK_OPTIONS[index];
         index += 1;
     }
-    options[index] = Opt::boolean(Some('q'), "quiet", true, "suppress the default diff output");
+    options[index] = quiet;
     options
-};
+}
+
+pub(super) const REV_LIST_OPTIONS: &[Opt] =
+    &with_quiet(Opt::boolean(None, "quiet", false, "print nothing"));
+pub(super) const LOG_OPTIONS: &[Opt] = &with_quiet(Opt::boolean(
+    Some('q'),
+    "quiet",
+    true,
+    "suppress the default diff output",
+));
 
 pub(super) const MERGE_BASE_USAGE: &str =
     "usage: git merge-base [-a | --octopus] [-q | --quiet] <commit>...";
@@ -1025,6 +1033,8 @@ fn parse_walk_arguments(
                     options.paths.push(text.into_owned());
                 } else if !log_mode && text == "--merges" {
                     options.includes.push(text.into_owned());
+                } else if log_mode && text.starts_with('-') && text != "-" {
+                    return Err(Error::fatal(format!("unrecognized argument: {text}")));
                 } else if log_mode
                     && !text.contains("..")
                     && !text.starts_with('^')
@@ -1660,6 +1670,13 @@ pub fn rev_list(parsed: ParsedArgs) -> Result<()> {
         return Ok(());
     }
     let values = walk(&repo, &options)?.commits;
+    if parsed.is_set("quiet") {
+        if options.objects {
+            let roots = values.iter().map(|(oid, _)| *oid).collect::<Vec<_>>();
+            super::pack_support::collect_objects(&repo, &roots, true)?;
+        }
+        return Ok(());
+    }
     let bitmap_objects = if options.use_bitmap_index
         && options.excludes.is_empty()
         && options.paths.is_empty()
@@ -2394,6 +2411,7 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
         if empty_format {
             rendered.clear();
         }
+        let mut graph_padding = None;
         if options.graph {
             let parents = commit
                 .parents
@@ -2402,6 +2420,7 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
                 .copied()
                 .collect::<Vec<_>>();
             let rows = graph.add(*oid, &parents, marker.bytes().next().unwrap_or(b'*'));
+            graph_padding = Some(rows.padding_after.clone());
             let message = if pretty == "oneline" || pretty == "reference" {
                 rendered.strip_suffix(b"\n").unwrap_or(&rendered)
             } else {
@@ -2430,6 +2449,7 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
         {
             output.push(b'\n');
         }
+        let diff_start = output.len();
         let mut commit_output_start = output.len().saturating_sub(rendered.len());
         if let Some(diff_options) = &diff_options {
             let mut paths = options
@@ -2454,6 +2474,9 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
                 .collect();
             }
             let mut render_options = diff_options.clone();
+            if let Some(padding) = &graph_padding {
+                render_options.reserve_stat_columns(padding.width());
+            }
             let merge_mode = if !render_options.is_patch_format()
                 && matches!(
                     merge_mode,
@@ -2584,6 +2607,13 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
             }
             if output.ends_with(b"\n") && !output.ends_with(b"\n\n") {
                 output.push(b'\n');
+            }
+        }
+        if let Some(padding) = &graph_padding {
+            let diff = output.split_off(diff_start);
+            for line in diff.split_inclusive(|byte| *byte == b'\n') {
+                padding.render(&graph_palette, &mut output);
+                output.extend_from_slice(line);
             }
         }
     }
@@ -3399,13 +3429,26 @@ fn render_commit(
                         .join(" ");
                     output.extend_from_slice(format!("\nMerge: {parents}").as_bytes());
                 }
-                output.extend_from_slice(
-                    format!(
-                        "\nAuthor: {author_name} <{author_email}>\nDate:   {}\n\n",
+                let (committer_name, committer_email) = if use_mailmap {
+                    (&mapped_committer_name, &mapped_committer_email)
+                } else {
+                    (&raw_committer_name, &raw_committer_email)
+                };
+                let people = match pretty {
+                    "full" => format!(
+                        "Author: {author_name} <{author_email}>\nCommit: {committer_name} <{committer_email}>"
+                    ),
+                    "fuller" => format!(
+                        "Author:     {author_name} <{author_email}>\nAuthorDate: {}\nCommit:     {committer_name} <{committer_email}>\nCommitDate: {}",
+                        date(commit.author.date, "default")?,
+                        date(commit.committer.date, "default")?
+                    ),
+                    _ => format!(
+                        "Author: {author_name} <{author_email}>\nDate:   {}",
                         date(commit.author.date, "default")?
-                    )
-                    .as_bytes(),
-                );
+                    ),
+                };
+                output.extend_from_slice(format!("\n{people}\n\n").as_bytes());
                 for line in body.lines() {
                     output.extend_from_slice(format!("    {line}\n").as_bytes());
                 }

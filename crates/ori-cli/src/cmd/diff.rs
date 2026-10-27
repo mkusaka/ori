@@ -238,6 +238,11 @@ impl RenderOptions {
         self.combined_dense = dense;
     }
 
+    /// Leave `columns` of the diffstat width for a prefix such as the graph.
+    pub fn reserve_stat_columns(&mut self, columns: usize) {
+        self.stat_width = self.stat_width.saturating_sub(columns);
+    }
+
     pub fn is_patch_format(&self) -> bool {
         self.format == Format::Patch
     }
@@ -458,7 +463,9 @@ fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
                     "recursive" => out.recursive = true,
                     "no-patch" | "no-patch-short" => {
                         out.no_patch = true;
+                        out.render.format = Format::Patch;
                         out.render.patch = false;
+                        out.render.explicit_format = false;
                     }
                     "tree" => out.tree = true,
                     "null" => out.render.nul = true,
@@ -576,11 +583,15 @@ fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
                         out.render.explicit_format = true;
                         out.render.dirstat = Some(format!("files,{}", value.unwrap_or("")));
                     }
-                    "cumulative" => out
-                        .render
-                        .dirstat
-                        .get_or_insert_with(String::new)
-                        .push_str(",cumulative"),
+                    "cumulative" => {
+                        out.render.format = Format::Dirstat;
+                        out.render.patch = false;
+                        out.render.explicit_format = true;
+                        out.render
+                            .dirstat
+                            .get_or_insert_with(String::new)
+                            .push_str(",cumulative");
+                    }
                     _ => {}
                 }
             }
@@ -3479,102 +3490,106 @@ fn render_summary(out: &mut Vec<u8>, change: &DiffChange) {
     }
 }
 fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
-    if changes.is_empty() {
-        return;
-    }
-    let counts = changes.iter().map(change_counts).collect::<Vec<_>>();
-    let names = changes
-        .iter()
-        .map(|c| String::from_utf8_lossy(c.path()).into_owned())
-        .collect::<Vec<_>>();
-    let total_added = counts
-        .iter()
-        .filter_map(|(a, _)| a.parse::<usize>().ok())
-        .sum::<usize>();
-    let total_deleted = counts
-        .iter()
-        .filter_map(|(_, d)| d.parse::<usize>().ok())
-        .sum::<usize>();
-    let natural_name_width = changes
+    let rows = changes
         .iter()
         .map(|change| {
-            if change.kind == ChangeKind::Renamed {
+            let name = if change.kind == ChangeKind::Renamed {
                 format!(
                     "{} => {}",
                     String::from_utf8_lossy(&change.old.as_ref().unwrap().path),
                     String::from_utf8_lossy(&change.new.as_ref().unwrap().path)
                 )
-                .len()
             } else {
-                String::from_utf8_lossy(change.path()).len()
-            }
+                String::from_utf8_lossy(change.path()).into_owned()
+            };
+            let (adds, dels) = change_counts(change);
+            let counts = adds.parse().ok().zip(dels.parse().ok());
+            (name, counts)
         })
-        .max()
-        .unwrap_or(0);
-    let name_width = opt
-        .stat_name_width
+        .collect::<Vec<_>>();
+    write_diffstat(
+        out,
+        &rows,
+        opt.stat_width,
+        opt.stat_name_width,
+        opt.stat_count,
+        opt.format == Format::Stat,
+    );
+}
+
+/// Writes diffstat lines for `(name, Some((insertions, deletions)))` rows,
+/// `None` marking a binary file, scaling bars to fit `width` columns, then
+/// the "N files changed" line when `summary` is set.
+pub(crate) fn write_diffstat(
+    out: &mut Vec<u8>,
+    rows: &[(String, Option<(usize, usize)>)],
+    width: usize,
+    name_width_limit: Option<usize>,
+    count_limit: Option<usize>,
+    summary: bool,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let total_added = rows
+        .iter()
+        .filter_map(|(_, c)| c.map(|c| c.0))
+        .sum::<usize>();
+    let total_deleted = rows
+        .iter()
+        .filter_map(|(_, c)| c.map(|c| c.1))
+        .sum::<usize>();
+    let natural_name_width = rows.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
+    let name_width = name_width_limit
         .unwrap_or(natural_name_width)
         .min(natural_name_width);
-    let max_value = counts
+    let max_value = rows
         .iter()
-        .filter_map(|(a, d)| Some(a.parse::<usize>().ok()?.saturating_add(d.parse().ok()?)))
+        .filter_map(|(_, c)| c.map(|(a, d)| a.saturating_add(d)))
         .max()
         .unwrap_or(1)
         .max(1);
     let count_width = max_value.to_string().len();
-    let graph_width = opt.stat_width.saturating_sub(name_width + count_width + 6);
-    for (emitted, ((name, (adds, dels)), change)) in
-        names.iter().zip(&counts).zip(changes).enumerate()
-    {
-        if opt.stat_count.is_some_and(|limit| emitted >= limit) {
+    let graph_width = width.saturating_sub(name_width + count_width + 6);
+    for (emitted, (display_name, counts)) in rows.iter().enumerate() {
+        if count_limit.is_some_and(|limit| emitted >= limit) {
             out.extend_from_slice(b" ...\n");
             break;
         }
-        let display_name = if change.kind == ChangeKind::Renamed {
-            format!(
-                "{} => {}",
-                String::from_utf8_lossy(&change.old.as_ref().unwrap().path),
-                String::from_utf8_lossy(&change.new.as_ref().unwrap().path)
-            )
-        } else {
-            name.clone()
-        };
         let label = if display_name.len() > name_width && name_width > 3 {
             format!(
                 "...{}",
                 &display_name[display_name.len() - (name_width - 3)..]
             )
         } else {
-            display_name
+            display_name.clone()
         };
-        let (graph, changed) = if adds == "-" {
-            ("-".to_owned(), 1)
-        } else {
-            let a = adds.parse::<usize>().unwrap_or(0);
-            let d = dels.parse::<usize>().unwrap_or(0);
-            let n = a + d;
-            let (plus, minus) = if max_value <= graph_width {
-                (a, d)
-            } else {
-                let scale = |x: usize| {
-                    if x == 0 {
-                        0
+        let (graph, changed) = match *counts {
+            None => ("-".to_owned(), 1),
+            Some((a, d)) => {
+                let n = a + d;
+                let (plus, minus) = if max_value <= graph_width {
+                    (a, d)
+                } else {
+                    let scale = |x: usize| {
+                        if x == 0 {
+                            0
+                        } else {
+                            1 + x * graph_width.saturating_sub(1) / max_value
+                        }
+                    };
+                    let total = scale(n);
+                    if a < d {
+                        let plus = scale(a);
+                        (plus, total.saturating_sub(plus).max(usize::from(d > 0)))
                     } else {
-                        1 + x * graph_width.saturating_sub(1) / max_value
+                        let minus = scale(d);
+                        (total.saturating_sub(minus).max(usize::from(a > 0)), minus)
                     }
                 };
-                let total = scale(n);
-                if a < d {
-                    let plus = scale(a);
-                    (plus, total.saturating_sub(plus).max(usize::from(d > 0)))
-                } else {
-                    let minus = scale(d);
-                    (total.saturating_sub(minus).max(usize::from(a > 0)), minus)
-                }
-            };
-            (format!("{}{}", "+".repeat(plus), "-".repeat(minus)), n)
+                (format!("{}{}", "+".repeat(plus), "-".repeat(minus)), n)
+            }
         };
-        let _ = change;
         let padding = name_width.saturating_sub(label.len());
         out.push(b' ');
         out.extend_from_slice(label.as_bytes());
@@ -3591,36 +3606,35 @@ fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
             .as_bytes(),
         );
     }
-    if opt.format == Format::Stat {
-        let changed_files = changes.len();
-        let insertion = if total_added == 1 {
-            "insertion"
-        } else {
-            "insertions"
-        };
-        let deletion = if total_deleted == 1 {
-            "deletion"
-        } else {
-            "deletions"
-        };
-        let summary = match (total_added > 0, total_deleted > 0) {
-            (true, true) => format!("{total_added} {insertion}(+), {total_deleted} {deletion}(-)"),
-            (true, false) => format!("{total_added} {insertion}(+)"),
-            (false, true) => format!("{total_deleted} {deletion}(-)"),
-            (false, false) => "0 insertions(+), 0 deletions(-)".to_owned(),
-        };
-        let changed = if changed_files == 1 {
-            "1 file changed"
-        } else {
-            "files changed"
-        };
-        let changed_count = if changed_files == 1 {
-            String::new()
-        } else {
-            format!("{changed_files} ")
-        };
-        out.extend_from_slice(format!(" {changed_count}{changed}, {summary}\n").as_bytes());
+    if summary {
+        out.extend_from_slice(diffstat_summary(rows.len(), total_added, total_deleted).as_bytes());
     }
+}
+
+/// The " N files changed, X insertions(+), Y deletions(-)" line.
+pub(crate) fn diffstat_summary(files: usize, added: usize, deleted: usize) -> String {
+    let insertion = if added == 1 {
+        "insertion"
+    } else {
+        "insertions"
+    };
+    let deletion = if deleted == 1 {
+        "deletion"
+    } else {
+        "deletions"
+    };
+    let summary = match (added > 0, deleted > 0) {
+        (true, true) => format!("{added} {insertion}(+), {deleted} {deletion}(-)"),
+        (true, false) => format!("{added} {insertion}(+)"),
+        (false, true) => format!("{deleted} {deletion}(-)"),
+        (false, false) => "0 insertions(+), 0 deletions(-)".to_owned(),
+    };
+    let changed = if files == 1 {
+        "1 file changed".to_owned()
+    } else {
+        format!("{files} files changed")
+    };
+    format!(" {changed}, {summary}\n")
 }
 
 fn render_combined_commit_diff(

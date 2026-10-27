@@ -113,11 +113,15 @@ pub fn run(parsed: ParsedArgs, _annotate: bool) -> Result<()> {
     let mut revision_range = false;
     let mut reverse_end = None;
     let mut file = None;
+    let mut after_separator = false;
     for arg in args {
-        if arg == "--" {
+        if arg == "--" && !after_separator {
+            after_separator = true;
             continue;
         }
-        if parsed.is_set("reverse")
+        if after_separator {
+            file = Some(arg);
+        } else if parsed.is_set("reverse")
             && let Some((start, end)) = arg.split_once("..")
         {
             revision = start.to_owned();

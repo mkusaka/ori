@@ -272,3 +272,124 @@ tc s1 f s1 s1 && tc s2 g s2 s2 && $G checkout -q main && tc m2 h m2 m2 &&
         t.both("repo", &full);
     }
 }
+
+fn two_commit_repo(t: &Twin) {
+    scripted(
+        t,
+        r#"$G init -q -b main repo && cd repo &&
+seq 1 50 >main && $G add main && c $G commit -q -m one &&
+seq 1 200 >main && echo x >other && $G add main other && c $G commit -q -m two
+"#,
+    );
+}
+
+#[test]
+fn full_and_fuller_pretty_formats() {
+    let t = Twin::new();
+    two_commit_repo(&t);
+    for format in [
+        "--pretty=full",
+        "--pretty=fuller",
+        "--format=full",
+        "--format=fuller",
+    ] {
+        t.both("repo", &["log", format]);
+        t.both("repo", &["show", "-s", format]);
+    }
+}
+
+#[test]
+fn shortlog_lists_subjects_under_name_with_count() {
+    let t = Twin::new();
+    two_commit_repo(&t);
+    t.both("repo", &["shortlog", "HEAD"]);
+    t.both("repo", &["shortlog", "-e", "HEAD"]);
+}
+
+#[test]
+fn no_patch_cancels_earlier_diff_formats() {
+    let t = Twin::new();
+    two_commit_repo(&t);
+    t.both("repo", &["show", "--stat", "-s"]);
+    t.both("repo", &["show", "-s", "--stat"]);
+    t.both("repo", &["log", "-p", "--no-patch", "-n", "1"]);
+}
+
+#[test]
+fn rev_list_quiet_prints_nothing() {
+    let t = Twin::new();
+    two_commit_repo(&t);
+    t.both("repo", &["rev-list", "--quiet", "HEAD"]);
+    t.both("repo", &["rev-list", "--quiet", "--objects", "HEAD"]);
+}
+
+#[test]
+fn blame_path_after_double_dash_is_a_path_even_if_it_names_a_branch() {
+    let t = Twin::new();
+    two_commit_repo(&t);
+    t.both("repo", &["blame", "--", "main"]);
+    t.both("repo", &["blame", "-L", "1,3", "HEAD~1", "--", "main"]);
+}
+
+#[test]
+fn graph_prefixes_diff_output_with_graph_columns() {
+    let t = Twin::new();
+    two_commit_repo(&t);
+    for extra in [
+        &["-p"][..],
+        &["-p", "--format=%s"],
+        &["--stat"],
+        &["--raw"],
+        &["--name-status", "--format=%s"],
+    ] {
+        let mut args = vec!["log", "--graph"];
+        args.extend_from_slice(extra);
+        t.both("repo", &args);
+    }
+}
+
+#[test]
+fn unknown_log_options_are_errors_not_paths() {
+    let t = Twin::new();
+    two_commit_repo(&t);
+    t.both("repo", &["log", "--bogus-opt"]);
+    t.both("repo", &["show", "-x"]);
+    t.both("repo", &["log", "--oneline", "--", "--bogus-opt"]);
+}
+
+#[test]
+fn format_patch_and_apply_scale_diffstat_bars() {
+    let t = Twin::new();
+    two_commit_repo(&t);
+    t.both("repo", &["format-patch", "-1", "--stdout"]);
+    let patch = t.reference("repo", &["diff", "HEAD~1", "HEAD"]);
+    t.both_stdin("repo", &["apply", "--stat"], patch.stdout.as_bytes());
+    t.both_stdin("repo", &["apply", "--numstat"], patch.stdout.as_bytes());
+    scripted(
+        &t,
+        r#"cd repo && seq 1 2000 | sed 's/^/x/' >main && seq 1 60 >other &&
+for i in 1 2 3; do echo q$i >>other; done
+"#,
+    );
+    let wide = t.reference("repo", &["diff"]);
+    t.both_stdin("repo", &["apply", "--stat"], wide.stdout.as_bytes());
+}
+
+#[test]
+fn add_pathspec_stages_removals_unless_ignore_removal() {
+    let t = Twin::new();
+    scripted(
+        &t,
+        r#"$G init -q -b main repo && cd repo && mkdir d &&
+echo a >a && echo b >d/b && echo c >d/c && $G add . && c $G commit -q -m base &&
+rm a d/b
+"#,
+    );
+    t.both("repo", &["add", "--ignore-removal", "."]);
+    t.both("repo", &["status", "--short"]);
+    t.both("repo", &["add", "d"]);
+    t.both("repo", &["status", "--short"]);
+    t.both("repo", &["add", "."]);
+    t.both("repo", &["status", "--short"]);
+    t.assert_same_state("repo");
+}

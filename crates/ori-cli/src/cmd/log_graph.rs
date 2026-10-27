@@ -92,6 +92,10 @@ impl Row {
         self.0[pos] = (ch, color);
     }
 
+    pub(super) fn width(&self) -> usize {
+        self.0.len()
+    }
+
     pub(super) fn render(&self, palette: &[&str], out: &mut Vec<u8>) {
         for &(ch, color) in &self.0 {
             match color.filter(|_| ch != b' ' && !palette.is_empty()) {
