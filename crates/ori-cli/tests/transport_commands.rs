@@ -718,3 +718,40 @@ fn fetch_pack_diag_url_reports_how_each_url_form_is_parsed() {
         twin.both("repo", &["fetch-pack", "--diag-url", url]);
     }
 }
+
+#[test]
+fn fetch_with_a_glob_refspec_downloads_the_matched_refs_and_follows_tags() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-q", "-b", "main", "src"])
+        .write("src/a", "a\n")
+        .fixture("src", &["add", "a"])
+        .fixture("src", &["commit", "-q", "-m", "a"])
+        .fixture(".", &["clone", "-q", "src", "one"])
+        .write("src/b", "b\n")
+        .fixture("src", &["add", "b"])
+        .fixture("src", &["commit", "-q", "-m", "b"])
+        .fixture("src", &["branch", "newbranch"])
+        .fixture("src", &["tag", "newtag"]);
+    twin.both(
+        "one",
+        &["fetch", "../src", "+refs/heads/*:refs/remotes/origin/*"],
+    );
+    twin.both("one", &["cat-file", "-t", "refs/remotes/origin/main"]);
+    twin.both("one", &["rev-parse", "--verify", "refs/tags/newtag"]);
+}
+
+#[test]
+fn fetch_backfills_annotated_tags_on_history_the_client_already_has() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-q", "-b", "main", "src"])
+        .write("src/a", "a\n")
+        .fixture("src", &["add", "a"])
+        .fixture("src", &["commit", "-q", "-m", "a"])
+        .fixture(".", &["clone", "-q", "src", "one"])
+        .fixture("src", &["tag", "-a", "-m", "old", "old"])
+        .write("src/b", "b\n")
+        .fixture("src", &["add", "b"])
+        .fixture("src", &["commit", "-q", "-m", "b"]);
+    twin.both("one", &["fetch"]);
+    twin.both("one", &["cat-file", "-t", "refs/tags/old"]);
+}

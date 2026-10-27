@@ -2531,14 +2531,15 @@ fn fetch_remote(
     } else if refspec_args.is_empty() {
         specs
             .iter()
-            .filter(|spec| !spec.negative && !spec.source.contains('*'))
+            .filter(|spec| !spec.negative)
             .map(|spec| spec.source.clone())
             .collect::<Vec<_>>()
     } else {
         refspec_args
             .iter()
             .filter_map(|raw| Refspec::parse(raw).ok())
-            .map(|r| r.source)
+            .filter(|spec| !spec.negative)
+            .map(|spec| spec.source)
             .collect::<Vec<_>>()
     };
     let write_fetch_head =
@@ -2547,54 +2548,36 @@ fn fetch_remote(
     if write_fetch_head && !parsed.is_set("append") {
         write_lockfile(&repo.git_dir.join("FETCH_HEAD"), b"")?;
     }
-    let mut child = spawn_service(
-        url,
-        Service::UploadPack,
-        &config,
-        remote,
-        option(parsed, "upload-pack").as_deref(),
-    )?;
-    let result = if protocol_v2 {
-        fetch_from_v2_child(
-            repo,
-            &mut child,
-            &FetchPackOptions {
-                wanted_refs: wanted.clone(),
-                include_tags: parsed.boolean("tags").unwrap_or(true),
-                no_progress: parsed.is_set("quiet"),
-                depth,
-                shallow_since,
-                deepen,
-                shallow_exclude: shallow_exclude.clone(),
-                negotiation_tips: negotiation_tips.clone(),
-                negotiation_include: negotiation_include.clone(),
-                restrict_negotiation: !restriction_patterns.is_empty(),
-                negotiation_algorithm: negotiation_algorithm.clone(),
-                negotiate_only: parsed.is_set("negotiate-only"),
-                ..FetchPackOptions::default()
-            },
-        )?
-    } else {
-        fetch_from_child_with_options(
-            repo,
-            &mut child,
-            &FetchPackOptions {
-                wanted_refs: wanted.clone(),
-                include_tags: parsed.boolean("tags").unwrap_or(true),
-                no_progress: parsed.is_set("quiet"),
-                depth,
-                shallow_since,
-                deepen,
-                shallow_exclude: shallow_exclude.clone(),
-                negotiation_tips: negotiation_tips.clone(),
-                negotiation_include: negotiation_include.clone(),
-                restrict_negotiation: !restriction_patterns.is_empty(),
-                negotiation_algorithm: negotiation_algorithm.clone(),
-                negotiate_only: parsed.is_set("negotiate-only"),
-                ..FetchPackOptions::default()
-            },
-        )?
+    let download = |wanted: &[String]| -> Result<ori_core::transport::FetchPackResult> {
+        let mut child = spawn_service(
+            url,
+            Service::UploadPack,
+            &config,
+            remote,
+            option(parsed, "upload-pack").as_deref(),
+        )?;
+        let options = FetchPackOptions {
+            wanted_refs: wanted.to_vec(),
+            include_tags: parsed.boolean("tags").unwrap_or(true),
+            no_progress: parsed.is_set("quiet"),
+            depth,
+            shallow_since,
+            deepen,
+            shallow_exclude: shallow_exclude.clone(),
+            negotiation_tips: negotiation_tips.clone(),
+            negotiation_include: negotiation_include.clone(),
+            restrict_negotiation: !restriction_patterns.is_empty(),
+            negotiation_algorithm: negotiation_algorithm.clone(),
+            negotiate_only: parsed.is_set("negotiate-only"),
+            ..FetchPackOptions::default()
+        };
+        if protocol_v2 {
+            fetch_from_v2_child(repo, &mut child, &options)
+        } else {
+            fetch_from_child_with_options(repo, &mut child, &options)
+        }
     };
+    let result = download(&wanted)?;
     trace_fetch_info(repo, &result.refs, &wanted)?;
     if parsed.is_set("negotiate-only") {
         for oid in result.negotiated {
@@ -2722,6 +2705,7 @@ fn fetch_remote(
             .map(|reference| reference.oid)
             .collect::<Vec<_>>();
         let reachable = reachable_known_commits(repo, &tips)?;
+        let mut backfill = Vec::new();
         for reference in result
             .refs
             .iter()
@@ -2736,6 +2720,9 @@ fn fetch_remote(
             {
                 continue;
             }
+            if repo.object_info(&reference.oid).is_err() {
+                backfill.push(reference.name.clone());
+            }
             changes.push(RefChange {
                 name: reference.name.clone(),
                 new_value: Some(RefValue::Oid(reference.oid)),
@@ -2744,6 +2731,10 @@ fn fetch_remote(
                 no_deref: true,
                 create_reflog: true,
             });
+        }
+        // Tags into history we already had arrive in a second request, as in Git.
+        if !backfill.is_empty() {
+            download(&backfill)?;
         }
     }
     let prune = parsed.boolean("prune").unwrap_or_else(|| {

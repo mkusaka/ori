@@ -3034,6 +3034,7 @@ fn fetch_depth(
 
 #[derive(Clone, Debug, Default)]
 pub struct FetchPackOptions {
+    /// Ref names or `*` patterns (refspec sources) to download.
     pub wanted_refs: Vec<String>,
     pub wanted_oids: Vec<ObjectId>,
     pub negotiation_tips: Vec<ObjectId>,
@@ -3054,6 +3055,13 @@ pub struct FetchPackResult {
     pub refs: Vec<AdvertisedRef>,
     pub shallow: Vec<ObjectId>,
     pub negotiated: Vec<ObjectId>,
+}
+
+fn wants_ref(options: &FetchPackOptions, name: &str) -> bool {
+    options
+        .wanted_refs
+        .iter()
+        .any(|wanted| wildcard_match(wanted, name).is_some())
 }
 
 /// Fetch using one have round and a final `done` message.
@@ -3134,7 +3142,7 @@ fn fetch_from_child_with_pack_retention(
         .filter(|r| {
             !options.negotiate_only
                 && ((options.wanted_refs.is_empty() && options.wanted_oids.is_empty())
-                    || options.wanted_refs.iter().any(|w| w == &r.name))
+                    || wants_ref(options, &r.name))
         })
         .map(|r| r.oid)
         .collect::<Vec<_>>();
@@ -3403,10 +3411,7 @@ pub fn fetch_from_v2_child(
         .filter(|reference| {
             !options.negotiate_only
                 && ((options.wanted_refs.is_empty() && options.wanted_oids.is_empty())
-                    || options
-                        .wanted_refs
-                        .iter()
-                        .any(|wanted| wanted == &reference.name))
+                    || wants_ref(options, &reference.name))
         })
         .map(|reference| reference.oid)
         .filter(|oid| !oid.is_null())
