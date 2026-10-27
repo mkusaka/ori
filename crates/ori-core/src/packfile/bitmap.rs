@@ -41,6 +41,17 @@ impl EwahBitmap {
         Ok(bitmap)
     }
 
+    /// Git sizes each EWAH by its last set bit (entries round up to a whole
+    /// word), so on read every bitmap is resized to the object count.
+    fn resize_to(&mut self, bit_len: usize) -> Result<()> {
+        if self.positions().any(|position| position >= bit_len) {
+            return Err("bitmap entry size mismatch".into());
+        }
+        self.bit_len = bit_len;
+        self.words.resize(bit_len.div_ceil(64), 0);
+        Ok(())
+    }
+
     pub fn bit_len(&self) -> usize {
         self.bit_len
     }
@@ -340,18 +351,20 @@ impl BitmapIndex {
         let entry_count = read_u32(bytes, &mut 8)? as usize;
         let checksum = ObjectId::from_bytes(hash, &bytes[12..12 + hash.size()])?;
         let mut cursor = 12 + hash.size();
-        let type_bitmaps = [
+        let mut type_bitmaps = [
             EwahBitmap::read_ewah(bytes, &mut cursor)?,
             EwahBitmap::read_ewah(bytes, &mut cursor)?,
             EwahBitmap::read_ewah(bytes, &mut cursor)?,
             EwahBitmap::read_ewah(bytes, &mut cursor)?,
         ];
-        let object_count = type_bitmaps[0].bit_len();
-        if type_bitmaps
+        // Every object has a type, so the longest type bitmap spans them all.
+        let object_count = type_bitmaps
             .iter()
-            .any(|bitmap| bitmap.bit_len() != object_count)
-        {
-            return Err("bitmap type index size mismatch".into());
+            .map(EwahBitmap::bit_len)
+            .max()
+            .unwrap_or(0);
+        for bitmap in &mut type_bitmaps {
+            bitmap.resize_to(object_count)?;
         }
         let mut records = Vec::with_capacity(entry_count);
         let mut lookup = Vec::with_capacity(entry_count);
@@ -370,17 +383,11 @@ impl BitmapIndex {
             {
                 return Err("invalid bitmap entry metadata".into());
             }
-            if position as usize >= object_count
-                || records
-                    .last()
-                    .is_some_and(|previous: &BitmapRecord| previous.position >= position)
-            {
+            if position as usize >= object_count {
                 return Err("invalid bitmap commit position".into());
             }
-            let bitmap = EwahBitmap::read_ewah(bytes, &mut cursor)?;
-            if bitmap.bit_len() != object_count {
-                return Err("bitmap entry size mismatch".into());
-            }
+            let mut bitmap = EwahBitmap::read_ewah(bytes, &mut cursor)?;
+            bitmap.resize_to(object_count)?;
             let row = records.len();
             lookup.push(BitmapLookup {
                 commit_position: position,
@@ -409,18 +416,27 @@ impl BitmapIndex {
             let table = bytes
                 .get(cursor..end)
                 .ok_or("truncated bitmap lookup table")?;
-            for (row, chunk) in table.as_chunks::<16>().0.iter().enumerate() {
+            // The table is sorted by commit position, not entry order, and
+            // `xor_row` indexes the table itself.
+            let mut table_rows = Vec::with_capacity(entry_count);
+            for chunk in table.as_chunks::<16>().0 {
                 let commit_position = u32::from_be_bytes(chunk[..4].try_into().unwrap());
                 let offset = u64::from_be_bytes(chunk[4..12].try_into().unwrap());
                 let xor_row = u32::from_be_bytes(chunk[12..16].try_into().unwrap());
-                if commit_position != lookup[row].commit_position
-                    || offset != lookup[row].offset
-                    || (xor_row != u32::MAX && xor_row as usize >= row)
+                if !lookup
+                    .iter()
+                    .any(|entry| entry.commit_position == commit_position && entry.offset == offset)
+                    || (xor_row != u32::MAX && xor_row as usize >= entry_count)
                 {
                     return Err("corrupt bitmap lookup table".into());
                 }
-                lookup[row].xor_row = xor_row;
+                table_rows.push(BitmapLookup {
+                    commit_position,
+                    offset,
+                    xor_row,
+                });
             }
+            lookup = table_rows;
             cursor = end;
         }
         let mut name_hashes = Vec::new();

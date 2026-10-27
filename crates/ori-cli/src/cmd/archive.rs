@@ -74,6 +74,22 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     let treeish = treeish.to_string_lossy().into_owned();
     let oid = ori_core::revision::resolve(&repo, &treeish)?;
     let snapshot = tree_diff::tree_snapshot(&repo, &oid.to_hex())?;
+    let config = ori_core::config::Config::read_all(Some(&repo))?;
+    // ponytail: only file paths are checked, so a deep chain ending in an
+    // empty tree slips through; walk trees here if that ever matters.
+    let max_depth = ori_core::config::max_tree_depth(&config);
+    if snapshot
+        .keys()
+        .any(|path| path.iter().filter(|byte| **byte == b'/').count() > max_depth)
+    {
+        let tree = ori_core::revision::resolve(&repo, &format!("{treeish}^{{tree}}"))?;
+        return Err(Error::Exit(
+            128,
+            format!(
+                "error: exceeded maximum allowed tree depth\nfatal: failed to unpack tree object {tree}"
+            ),
+        ));
+    }
     let prefix = parsed
         .value("prefix")
         .map(|s| s.to_string_lossy().into_owned())
@@ -85,7 +101,6 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         .map(|s| os_bytes(s).to_vec())
         .collect::<Vec<_>>();
     let spec = Pathspec::parse(&paths, b"", b"/", GlobalPathspecFlags::default())?;
-    let config = ori_core::config::Config::read_all(Some(&repo))?;
     let mut files = BTreeMap::new();
     let provider = TreeAttributes {
         repo: &repo,

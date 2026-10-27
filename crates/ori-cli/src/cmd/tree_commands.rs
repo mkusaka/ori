@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 
+use ori_core::config::Config;
 use ori_core::hash::HashKind;
 use ori_core::ident::{IdentityRole, build_identity};
 use ori_core::object::typed::{Commit, Tag, Tree, TreeEntry};
@@ -322,16 +323,16 @@ pub fn ls_tree(parsed: ParsedArgs) -> Result<()> {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
-    let mut collected = Vec::new();
-    collect_entries(
-        &repo,
-        &tree,
-        b"",
+    let max_depth = ori_core::config::max_tree_depth(&Config::read_all(Some(&repo))?);
+    let walk = TreeWalk {
+        repo: &repo,
         recursive,
-        trees,
+        show_trees: trees,
         dirs_only,
-        &mut collected,
-    )?;
+        max_depth,
+    };
+    let mut collected = Vec::new();
+    walk.collect(&tree, b"", &mut collected)?;
     for pattern in patterns.iter().filter(|pattern| pattern.ends_with('/')) {
         let path = pattern.trim_end_matches('/');
         if path.is_empty() {
@@ -343,15 +344,7 @@ pub fn ls_tree(parsed: ParsedArgs) -> Result<()> {
                     && !entry_path.starts_with(&[path.as_bytes(), b"/"].concat())
             });
             let object = repo.read_object(&directory)?;
-            collect_entries(
-                &repo,
-                &object,
-                path.as_bytes(),
-                recursive,
-                trees,
-                dirs_only,
-                &mut collected,
-            )?;
+            walk.collect(&object, path.as_bytes(), &mut collected)?;
         }
     }
     let mut output = Vec::new();
@@ -414,36 +407,49 @@ fn find_tree_path(repo: &Repository, root: ObjectId, path: &str) -> Result<Optio
     Ok(Some(tree_oid))
 }
 
-fn collect_entries(
-    repo: &Repository,
-    object: &GitObject,
-    prefix: &[u8],
+struct TreeWalk<'a> {
+    repo: &'a Repository,
     recursive: bool,
     show_trees: bool,
     dirs_only: bool,
-    output: &mut Vec<(u32, ObjectId, Vec<u8>)>,
-) -> Result<()> {
-    let tree = Tree::parse(&object.data, repo.hash)?;
-    for entry in tree.entries {
-        let mut path = prefix.to_vec();
-        if !path.is_empty() {
-            path.push(b'/');
-        }
-        path.extend_from_slice(&entry.name);
-        let is_tree = entry.mode & 0o170000 == 0o040000;
-        if is_tree {
-            if !recursive || show_trees {
-                output.push((entry.mode, entry.oid, path.clone()));
+    max_depth: usize,
+}
+
+impl TreeWalk<'_> {
+    fn collect(
+        &self,
+        object: &GitObject,
+        prefix: &[u8],
+        output: &mut Vec<(u32, ObjectId, Vec<u8>)>,
+    ) -> Result<()> {
+        let tree = Tree::parse(&object.data, self.repo.hash)?;
+        for entry in tree.entries {
+            let mut path = prefix.to_vec();
+            if !path.is_empty() {
+                path.push(b'/');
             }
-            if recursive && !dirs_only {
-                let child = repo.read_object(&entry.oid)?;
-                collect_entries(repo, &child, &path, true, show_trees, dirs_only, output)?;
+            path.extend_from_slice(&entry.name);
+            let is_tree = entry.mode & 0o170000 == 0o040000;
+            if is_tree {
+                if !self.recursive || self.show_trees {
+                    output.push((entry.mode, entry.oid, path.clone()));
+                }
+                if self.recursive && !self.dirs_only {
+                    if path.iter().filter(|byte| **byte == b'/').count() >= self.max_depth {
+                        return Err(Error::Exit(
+                            1,
+                            "error: exceeded maximum allowed tree depth".into(),
+                        ));
+                    }
+                    let child = self.repo.read_object(&entry.oid)?;
+                    self.collect(&child, &path, output)?;
+                }
+            } else if !self.dirs_only {
+                output.push((entry.mode, entry.oid, path));
             }
-        } else if !dirs_only {
-            output.push((entry.mode, entry.oid, path));
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn mode_kind(mode: u32) -> ObjectKind {

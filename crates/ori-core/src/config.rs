@@ -847,6 +847,14 @@ pub fn canonical_bool(value: &str) -> Result<String> {
     Err(format!("bad boolean config value '{value}'").into())
 }
 
+/// `core.maxTreeDepth`: how many trees deep Git walks before giving up.
+pub fn max_tree_depth(config: &Config) -> usize {
+    config
+        .value("core.maxTreeDepth")
+        .and_then(|value| canonical_int(value).ok()?.parse().ok())
+        .unwrap_or(2048)
+}
+
 pub fn canonical_int(value: &str) -> Result<String> {
     let (digits, factor) = match value.as_bytes().last().copied() {
         Some(b'k' | b'K') => (&value[..value.len() - 1], 1024i64),

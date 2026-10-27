@@ -1169,9 +1169,8 @@ fn add_revision(options: &mut WalkOptions, expression: &str) -> Result<()> {
     Ok(())
 }
 
-fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commit)>> {
+fn tip_names(repo: &Repository, options: &WalkOptions) -> Result<Vec<String>> {
     let mut include_names = options.includes.clone();
-    let exclude_names = options.excludes.clone();
     if options.all || !options.ref_filters.is_empty() {
         include_names.extend(repo.enumerate_refs()?.into_keys().filter(|name| {
             let included = options.all
@@ -1192,6 +1191,28 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
     if include_names.is_empty() {
         include_names.push("HEAD".into());
     }
+    Ok(include_names)
+}
+
+/// Tags, trees and blobs named as tips, which `--objects` lists after the
+/// commits and before the commits' trees.
+fn non_commit_tips(repo: &Repository, options: &WalkOptions) -> Result<Vec<ObjectId>> {
+    let mut tips = Vec::new();
+    for name in tip_names(repo, options)? {
+        if name.starts_with('@') {
+            continue;
+        }
+        let oid = ori_core::revision::resolve(repo, &name)?;
+        if repo.read_object(&oid)?.kind != ori_core::object::ObjectKind::Commit {
+            tips.push(oid);
+        }
+    }
+    Ok(tips)
+}
+
+fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commit)>> {
+    let include_names = tip_names(repo, options)?;
+    let exclude_names = options.excludes.clone();
     let mut includes = Vec::new();
     let mut symmetric_common = BTreeSet::new();
     for name in include_names {
@@ -1225,8 +1246,10 @@ fn walk(repo: &Repository, options: &WalkOptions) -> Result<Vec<(ObjectId, Commi
                     .copied(),
             );
             symmetric_common.extend(common.into_keys());
-        } else {
-            includes.push(resolve_commit(repo, &name)?);
+        } else if let Some(commit) =
+            super::pack_support::bitmap_commit_tip(repo, ori_core::revision::resolve(repo, &name)?)?
+        {
+            includes.push(commit);
         }
     }
     let mut excluded = symmetric_common;
@@ -1964,8 +1987,9 @@ pub fn rev_list(parsed: ParsedArgs) -> Result<()> {
             options
                 .includes
                 .iter()
-                .filter_map(|name| resolve_commit(&repo, name).ok())
-                .collect()
+                .map(|name| resolve_commit(&repo, name))
+                .collect::<Result<Vec<_>>>()
+                .unwrap_or_default()
         };
         let mut objects = BTreeSet::new();
         let mut complete = !roots.is_empty();
@@ -1986,7 +2010,8 @@ pub fn rev_list(parsed: ParsedArgs) -> Result<()> {
             if let Some(objects) = &bitmap_objects {
                 println!("{}", objects.len());
             } else {
-                let roots = values.iter().map(|(oid, _)| *oid).collect::<Vec<_>>();
+                let mut roots = values.iter().map(|(oid, _)| *oid).collect::<Vec<_>>();
+                roots.extend(non_commit_tips(&repo, &options)?);
                 let objects = super::pack_support::collect_objects(&repo, &roots, true)?;
                 println!("{}", objects.len());
             }
@@ -2050,8 +2075,56 @@ pub fn rev_list(parsed: ParsedArgs) -> Result<()> {
                 }
             }
         } else {
+            let max_depth = ori_core::config::max_tree_depth(&Config::read_all(Some(&repo))?);
+            for mut oid in non_commit_tips(&repo, &options)? {
+                loop {
+                    let object = repo.read_object(&oid)?;
+                    match object.kind {
+                        ori_core::object::ObjectKind::Tag => {
+                            let tag = ori_core::object::typed::Tag::parse(&object.data, repo.hash)?;
+                            if seen.insert(oid) {
+                                if options.no_object_names {
+                                    println!("{oid}");
+                                } else {
+                                    println!("{oid} {}", String::from_utf8_lossy(&tag.name));
+                                }
+                            }
+                            oid = tag.object;
+                        }
+                        ori_core::object::ObjectKind::Tree => {
+                            append_tree_objects(
+                                &repo,
+                                oid,
+                                "",
+                                options.no_object_names,
+                                max_depth,
+                                &mut seen,
+                            )?;
+                            break;
+                        }
+                        ori_core::object::ObjectKind::Blob => {
+                            if seen.insert(oid) {
+                                if options.no_object_names {
+                                    println!("{oid}");
+                                } else {
+                                    println!("{oid} ");
+                                }
+                            }
+                            break;
+                        }
+                        ori_core::object::ObjectKind::Commit => break,
+                    }
+                }
+            }
             for (_, commit) in &values {
-                append_tree_objects(&repo, commit.tree, "", options.no_object_names, &mut seen)?;
+                append_tree_objects(
+                    &repo,
+                    commit.tree,
+                    "",
+                    options.no_object_names,
+                    max_depth,
+                    &mut seen,
+                )?;
             }
         }
     }
@@ -2111,6 +2184,7 @@ fn append_tree_objects(
     tree_oid: ObjectId,
     path: &str,
     no_object_names: bool,
+    max_depth: usize,
     seen: &mut BTreeSet<ObjectId>,
 ) -> Result<()> {
     if seen.insert(tree_oid) {
@@ -2129,7 +2203,17 @@ fn append_tree_objects(
             format!("{path}/{name}")
         };
         if entry.mode & 0o170000 == 0o040000 {
-            append_tree_objects(repo, entry.oid, &entry_path, no_object_names, seen)?;
+            if entry_path.matches('/').count() >= max_depth {
+                return Err(Error::fatal("exceeded maximum allowed tree depth"));
+            }
+            append_tree_objects(
+                repo,
+                entry.oid,
+                &entry_path,
+                no_object_names,
+                max_depth,
+                seen,
+            )?;
         } else if entry.mode & 0o170000 != 0o160000 && seen.insert(entry.oid) {
             if no_object_names {
                 println!("{}", entry.oid);

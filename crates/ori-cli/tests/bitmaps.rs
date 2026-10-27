@@ -327,3 +327,262 @@ fn multi_pack_index_bitmap_is_readable_by_git() {
     );
     std::fs::remove_dir_all(path).unwrap();
 }
+
+fn history_repo(commits: usize) -> std::path::PathBuf {
+    let path = standalone_repo();
+    // Background auto-maintenance would repack while the test inspects packs.
+    assert!(
+        git(&path, &["config", "maintenance.auto", "false"])
+            .status
+            .success()
+    );
+    for i in 0..commits {
+        let dir = path.join(format!("d{i}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f"), format!("{i}\n")).unwrap();
+        std::fs::write(path.join(format!("f{i}")), format!("{i}\n")).unwrap();
+        assert!(git(&path, &["add", "-A"]).status.success());
+        assert!(
+            git(&path, &["commit", "-q", "-m", &format!("c{i}")])
+                .status
+                .success()
+        );
+    }
+    path
+}
+
+fn assert_bitmap_verified(output: Output, who: &str, commit: &str) {
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && text.contains("OK!"),
+        "{who} could not verify the bitmap for {commit}: {output:?}"
+    );
+}
+
+#[test]
+fn git_reads_ori_pack_and_midx_bitmaps_for_every_commit() {
+    let path = history_repo(12);
+    let written = ori(&path, &["repack", "-a", "-d", "-q", "-b"]);
+    assert!(written.status.success(), "ori repack failed: {written:?}");
+    for commit in ["HEAD", "HEAD~3", "HEAD~7", "HEAD~12"] {
+        assert_bitmap_verified(
+            git(&path, &["rev-list", "--test-bitmap", commit]),
+            "Git",
+            commit,
+        );
+    }
+    let clone = path.with_extension("clone");
+    let cloned = git(
+        &path,
+        &["clone", "-q", "--no-local", ".", clone.to_str().unwrap()],
+    );
+    assert!(cloned.status.success(), "Git clone failed: {cloned:?}");
+    std::fs::remove_dir_all(&clone).unwrap();
+
+    for i in 0..3 {
+        std::fs::write(path.join(format!("extra{i}")), b"x\n").unwrap();
+        assert!(git(&path, &["add", "-A"]).status.success());
+        assert!(
+            git(&path, &["commit", "-q", "-m", "extra"])
+                .status
+                .success()
+        );
+        assert!(git(&path, &["repack", "-q"]).status.success());
+    }
+    let written = ori(
+        &path,
+        &["multi-pack-index", "write", "--bitmap", "--no-progress"],
+    );
+    assert!(written.status.success(), "ori MIDX failed: {written:?}");
+    for commit in ["HEAD", "HEAD~3", "HEAD~7", "HEAD~12"] {
+        assert_bitmap_verified(
+            git(&path, &["rev-list", "--test-bitmap", commit]),
+            "Git",
+            commit,
+        );
+    }
+    let cloned = git(
+        &path,
+        &["clone", "-q", "--no-local", ".", clone.to_str().unwrap()],
+    );
+    assert!(cloned.status.success(), "Git clone failed: {cloned:?}");
+    std::fs::remove_dir_all(&clone).unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn ori_reads_git_pack_and_midx_bitmaps() {
+    let path = history_repo(12);
+    assert!(
+        git(&path, &["repack", "-a", "-d", "-q", "-b"])
+            .status
+            .success()
+    );
+    for commit in ["HEAD", "HEAD~3"] {
+        assert_bitmap_verified(
+            ori(&path, &["rev-list", "--test-bitmap", commit]),
+            "ori",
+            commit,
+        );
+    }
+    for i in 0..3 {
+        std::fs::write(path.join(format!("extra{i}")), b"x\n").unwrap();
+        assert!(git(&path, &["add", "-A"]).status.success());
+        assert!(
+            git(&path, &["commit", "-q", "-m", "extra"])
+                .status
+                .success()
+        );
+        assert!(git(&path, &["repack", "-q"]).status.success());
+    }
+    assert!(
+        git(
+            &path,
+            &["multi-pack-index", "write", "--bitmap", "--no-progress"]
+        )
+        .status
+        .success()
+    );
+    assert_bitmap_verified(
+        ori(&path, &["rev-list", "--test-bitmap", "HEAD"]),
+        "ori",
+        "HEAD",
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+fn quiet_repo() -> Twin {
+    let t = repo();
+    t.fixture("repo", &["config", "maintenance.auto", "false"]);
+    t
+}
+
+#[test]
+fn incremental_repack_keeps_bitmaps_and_refuses_to_write_one() {
+    let t = quiet_repo();
+    t.fixture("repo", &["repack", "-adbq"]);
+    t.write("repo/file", b"three\n");
+    t.fixture("repo", &["commit", "-qam", "three"]);
+    t.both("repo", &["repack", "-d", "-q"]);
+    t.fixture("repo", &["rev-list", "--test-bitmap", "HEAD~1"]);
+
+    t.write("repo/file", b"four\n");
+    t.fixture("repo", &["commit", "-qam", "four"]);
+    t.both("repo", &["repack", "-d", "-q", "-b"]);
+    t.both("repo", &["-c", "pack.writeBitmaps=true", "repack", "-q"]);
+    t.both("repo", &["repack", "-q", "-b", "--no-write-bitmap-index"]);
+    t.fixture("repo", &["rev-list", "--test-bitmap", "HEAD~2"]);
+}
+
+#[test]
+fn full_repack_without_bitmap_drops_the_bitmap_of_an_identical_pack() {
+    let t = quiet_repo();
+    t.both("repo", &["repack", "-adbq"]);
+    t.both("repo", &["repack", "-adq"]);
+    t.both("repo", &["rev-list", "--test-bitmap", "HEAD"]);
+}
+
+#[test]
+fn full_repack_removes_multi_pack_index_of_deleted_packs() {
+    let t = quiet_repo();
+    t.fixture("repo", &["repack", "-adbq"]);
+    t.write("repo/file", b"three\n");
+    t.fixture("repo", &["commit", "-qam", "three"]);
+    t.fixture("repo", &["repack", "-q"]);
+    t.fixture(
+        "repo",
+        &["multi-pack-index", "write", "--bitmap", "--no-progress"],
+    );
+    t.write("repo/file", b"four\n");
+    t.fixture("repo", &["commit", "-qam", "four"]);
+    t.both("repo", &["repack", "-a", "-d", "-q"]);
+    t.fixture("repo", &["fsck"]);
+    t.both("repo", &["rev-list", "--count", "--objects", "--all"]);
+}
+
+#[test]
+fn rev_list_walks_refs_to_tags_trees_and_blobs() {
+    let t = quiet_repo();
+    let blob = t.both_stdin("repo", &["hash-object", "-w", "--stdin"], b"tagged blob\n");
+    let blob = blob.stdout.trim();
+    t.fixture("repo", &["tag", "tagged-blob", blob]);
+    t.fixture("repo", &["tag", "-a", "-m", "blob", "annotated-blob", blob]);
+    t.fixture(
+        "repo",
+        &["tag", "-a", "-m", "commit", "annotated", "HEAD~1"],
+    );
+    t.fixture("repo", &["update-ref", "refs/tree", "HEAD~1^{tree}"]);
+    for args in [
+        &["rev-list", "--all"][..],
+        &["log", "--oneline", "--all"],
+        &["rev-list", "tagged-blob"],
+        &["rev-list", "--objects", "--all"],
+        &["rev-list", "--objects", "annotated-blob"],
+        &["rev-list", "--objects", "--no-object-names", "annotated"],
+        &["rev-list", "--objects", "tagged-blob", "HEAD"],
+        &["rev-list", "--objects", "refs/tree"],
+        &["rev-list", "--count", "--objects", "--all"],
+    ] {
+        t.both("repo", args);
+    }
+    t.fixture("repo", &["repack", "-adbq"]);
+    for args in [
+        &[
+            "rev-list",
+            "--use-bitmap-index",
+            "--count",
+            "--objects",
+            "--all",
+        ][..],
+        &[
+            "rev-list",
+            "--use-bitmap-index",
+            "--count",
+            "--objects",
+            "tagged-blob",
+            "HEAD",
+        ],
+    ] {
+        t.both("repo", args);
+    }
+    let args = [
+        "rev-list",
+        "--use-bitmap-index",
+        "--objects",
+        "--no-object-names",
+        "tagged-blob",
+        "HEAD",
+    ];
+    let expected = t.reference("repo", &args);
+    let actual = t.candidate("repo", &args);
+    let sorted = |output: &str| {
+        let mut lines = output.lines().map(str::to_owned).collect::<Vec<_>>();
+        lines.sort_unstable();
+        lines
+    };
+    assert_eq!(actual.code, expected.code, "{actual:?}");
+    assert_eq!(sorted(&actual.stdout), sorted(&expected.stdout));
+}
+
+#[test]
+fn full_repack_keeps_multi_pack_index_when_its_packs_survive() {
+    let t = quiet_repo();
+    let pack_args = [
+        "pack-objects",
+        "--revs",
+        "--all",
+        "-q",
+        ".git/objects/pack/pack",
+    ];
+    t.fixture("repo", &pack_args);
+    let pack = t.reference("repo", &pack_args).stdout.trim().to_owned();
+    t.write(&format!("repo/.git/objects/pack/pack-{pack}.keep"), b"");
+    t.fixture("repo", &["multi-pack-index", "write", "--no-progress"]);
+    t.write("repo/file", b"three\n");
+    t.fixture("repo", &["commit", "-qam", "three"]);
+    t.fixture("repo", &["repack", "-q"]);
+    t.both("repo", &["repack", "-a", "-d", "-q"]);
+    t.both("repo", &["multi-pack-index", "verify"]);
+    t.fixture("repo", &["fsck"]);
+}

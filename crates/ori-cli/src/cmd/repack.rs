@@ -65,13 +65,21 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     let repo = Repository::discover()?;
     super::pack_support::ensure_ref_integrity(&repo)?;
     let config = Config::read_all(Some(&repo))?;
-    let bitmap_requested = parsed.boolean("write-bitmap-index").unwrap_or_else(|| {
+    let all_into_one =
+        parsed.is_set("all") || parsed.is_set("unpack-unreachable") || parsed.is_set("cruft");
+    let explicit_bitmap = parsed.boolean("write-bitmap-index").or_else(|| {
         config
             .value("repack.writeBitmaps")
             .or_else(|| config.value("pack.writeBitmaps"))
             .map(is_true)
-            .unwrap_or_else(|| repo.is_bare())
     });
+    if explicit_bitmap == Some(true) && !all_into_one && !parsed.is_set("write-midx") {
+        return Err(Error::fatal(
+            "Incremental repacks are incompatible with bitmap indexes.  Use\n\
+             --no-write-bitmap-index or disable the pack.writeBitmaps configuration.",
+        ));
+    }
+    let bitmap_requested = explicit_bitmap.unwrap_or(all_into_one && repo.is_bare());
     let has_kept_pack = repo
         .objects_dir()
         .join("pack")
@@ -152,11 +160,15 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         let (checksum, pack_path, _) = write_pack_pair(&repo, &base, &bytes)?;
         if bitmap_enabled && !parsed.is_set("write-midx") {
             super::pack_support::write_pack_bitmap(&repo, &base, &parsed_pack)?;
+        } else {
+            // An identical earlier pack may have left its bitmap behind.
+            let _ = fs::remove_file(base.with_extension("bitmap"));
         }
         new_pack = Some((checksum, pack_path));
     }
+    let mut removed_packs = Vec::new();
     if parsed.is_set("delete-redundant") {
-        remove_redundant_packs(
+        removed_packs = remove_redundant_packs(
             &repo,
             &selected,
             new_pack.as_ref().map(|(checksum, _)| *checksum),
@@ -178,23 +190,37 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
             });
         }
         super::multi_pack_index::run(args)?;
-    }
-    if !bitmap_enabled {
-        remove_bitmap_files(&repo.objects_dir().join("pack"))?;
+    } else if !removed_packs.is_empty() {
+        remove_multi_pack_index(&repo, &pack_dir, &removed_packs)?;
     }
     super::pack_support::write_pack_info(&repo)?;
     Ok(())
 }
 
-fn remove_bitmap_files(directory: &std::path::Path) -> Result<()> {
-    if !directory.is_dir() {
+/// A MIDX naming a deleted pack is stale; Git drops it with its bitmap and
+/// reverse index.
+fn remove_multi_pack_index(
+    repo: &Repository,
+    directory: &std::path::Path,
+    removed_packs: &[Vec<u8>],
+) -> Result<()> {
+    let Ok(bytes) = fs::read(directory.join("multi-pack-index")) else {
+        return Ok(());
+    };
+    if ori_core::packfile::MultiPackIndex::parse(&bytes, repo.hash).is_ok_and(|midx| {
+        !midx
+            .pack_names
+            .iter()
+            .any(|name| removed_packs.contains(name))
+    }) {
         return Ok(());
     }
     for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
         let path = entry.map_err(|error| error.to_string())?.path();
         if path
-            .extension()
-            .is_some_and(|extension| extension == "bitmap")
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("multi-pack-index"))
         {
             let _ = fs::remove_file(path);
         }
@@ -207,11 +233,12 @@ fn remove_redundant_packs(
     packed_new: &BTreeSet<ori_core::ObjectId>,
     keep_checksum: Option<ori_core::ObjectId>,
     keep_largest: Option<&str>,
-) -> Result<()> {
+) -> Result<Vec<Vec<u8>>> {
     let directory = repo.objects_dir().join("pack");
     if !directory.is_dir() {
-        return Ok(());
+        return Ok(Vec::new());
     }
+    let mut removed = Vec::new();
     for entry in fs::read_dir(&directory).map_err(|error| error.to_string())? {
         let idx = entry.map_err(|error| error.to_string())?.path();
         if idx.extension().and_then(|extension| extension.to_str()) != Some("idx") {
@@ -241,7 +268,8 @@ fn remove_redundant_packs(
             let _ = fs::remove_file(idx.with_extension("pack"));
             let _ = fs::remove_file(idx.with_extension("rev"));
             let _ = fs::remove_file(idx.with_extension("bitmap"));
+            removed.push(format!("{name}.idx").into_bytes());
         }
     }
-    Ok(())
+    Ok(removed)
 }
