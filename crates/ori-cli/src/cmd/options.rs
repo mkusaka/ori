@@ -618,6 +618,14 @@ fn resolve_long<'a>(
     if let Some(spec) = specs.iter().find(|spec| spec.long == Some(name)) {
         return Ok((spec, false));
     }
+    // An exact `--no-<name>` wins over abbreviations such as `--no-<name>-tags`.
+    if let Some(spec) = name.strip_prefix("no-").and_then(|long| {
+        specs
+            .iter()
+            .find(|spec| spec.negatable && spec.long == Some(long))
+    }) {
+        return Ok((spec, true));
+    }
     let (prefix, negated) = name
         .strip_prefix("no-")
         .map_or((name, false), |prefix| (prefix, true));

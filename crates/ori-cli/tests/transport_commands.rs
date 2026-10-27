@@ -784,3 +784,30 @@ fn fetch_from_a_shallow_repository_needs_update_shallow_for_new_roots() {
     );
     twin.assert_same_state("other");
 }
+
+#[test]
+fn fetch_prune_options_and_url_fetches_follow_git() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-q", "-b", "main", "src"])
+        .write("src/a", "a\n")
+        .fixture("src", &["add", "a"])
+        .fixture("src", &["commit", "-q", "-m", "a"])
+        .fixture("src", &["branch", "gone"])
+        .fixture("src", &["tag", "gone-tag"])
+        .fixture(".", &["clone", "-q", "src", "one"])
+        .fixture("src", &["branch", "-D", "gone"])
+        .fixture("src", &["tag", "-d", "gone-tag"]);
+    twin.both("one", &["fetch", "--no-prune"]);
+    twin.both("one", &["for-each-ref"]);
+    let url = "../src";
+    let heads = "+refs/heads/*:refs/remotes/origin/*";
+    twin.both(
+        "one",
+        &["-c", "remote.origin.prune=true", "fetch", url, heads],
+    );
+    twin.both("one", &["for-each-ref"]);
+    twin.both("one", &["-c", "fetch.prune=true", "fetch", url, heads]);
+    twin.both("one", &["for-each-ref"]);
+    twin.both("one", &["fetch", "--prune", "--prune-tags", url]);
+    twin.both("one", &["for-each-ref"]);
+}

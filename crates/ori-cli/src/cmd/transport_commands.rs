@@ -2786,13 +2786,17 @@ fn fetch_remote(
             .filter(|spec| spec.destination.is_some())
             .collect::<Vec<_>>()
     };
-    if (prune || prune_tags) && !remote.is_empty() {
+    if prune || prune_tags {
         let remote_refs = result
             .refs
             .iter()
             .map(|reference| reference.name.as_str())
             .collect::<BTreeSet<_>>();
         for (name, _) in repo.enumerate_refs()? {
+            // A symref such as refs/remotes/origin/HEAD is not a stale copy of anything.
+            if matches!(repo.read_ref_value(&name)?, Some(RefValue::Symbolic(_))) {
+                continue;
+            }
             let stale = prune_specs.iter().any(|spec| {
                 !spec.negative
                     && spec.map_destination(&name).is_some_and(|source| {
@@ -2964,10 +2968,17 @@ fn fetch_remote(
             }
         } else if changes
             .iter()
-            .any(|change| matches!(change.new_value, Some(RefValue::Oid(_))))
-            || (prune && !remote.is_empty())
+            .any(|change| !matches!(change.new_value, Some(RefValue::Symbolic(_))))
         {
             eprintln!("From {url}");
+            for c in changes.iter().filter(|c| c.new_value.is_none()) {
+                eprintln!(
+                    " - {:<17} {:<10} -> {}",
+                    "[deleted]",
+                    "(none)",
+                    short_ref(&c.name)
+                );
+            }
             for spec in effective_specs
                 .iter()
                 .filter(|spec| !spec.negative && spec.destination.is_none())
@@ -3016,12 +3027,7 @@ fn fetch_remote(
                         _ if c.name.starts_with("refs/tags/") => "[new tag]".to_owned(),
                         _ => "[new branch]".to_owned(),
                     };
-                    let destination = c
-                        .name
-                        .strip_prefix("refs/remotes/")
-                        .or_else(|| c.name.strip_prefix("refs/heads/"))
-                        .or_else(|| c.name.strip_prefix("refs/tags/"))
-                        .unwrap_or(&c.name);
+                    let destination = short_ref(&c.name);
                     let marker = if summary.starts_with('[') {
                         " * "
                     } else {
@@ -3033,6 +3039,14 @@ fn fetch_remote(
         }
     }
     Ok(())
+}
+
+/// How fetch output names a local ref.
+fn short_ref(name: &str) -> &str {
+    name.strip_prefix("refs/remotes/")
+        .or_else(|| name.strip_prefix("refs/heads/"))
+        .or_else(|| name.strip_prefix("refs/tags/"))
+        .unwrap_or(name)
 }
 
 pub fn fetch(parsed: ParsedArgs) -> Result<()> {
