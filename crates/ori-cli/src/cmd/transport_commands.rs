@@ -4943,15 +4943,23 @@ pub fn fetch_pack(parsed: ParsedArgs) -> Result<()> {
     let config = repo_config(&repo)?;
     let (_, url, _) = select_remote(&config, Some(url), false)?;
     let mut child = spawn_service(&url, Service::UploadPack, &config, "", None)?;
-    let raw_wants = args.get(1..).unwrap_or(&[]);
+    let mut raw_wants = args.get(1..).unwrap_or(&[]).to_vec();
+    if parsed.is_set("stdin") {
+        for line in io::stdin().lines() {
+            raw_wants.push(line?);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    raw_wants.retain(|name| seen.insert(name.clone()));
     let wanted_oids = raw_wants
         .iter()
         .filter_map(|name| ori_core::ObjectId::from_hex(repo.hash, name).ok())
         .collect::<Vec<_>>();
-    let wanted_refs = if !wanted_oids.is_empty() && wanted_oids.len() == raw_wants.len() {
+    let all = parsed.is_set("all");
+    let wanted_refs = if all || (!wanted_oids.is_empty() && wanted_oids.len() == raw_wants.len()) {
         Vec::new()
     } else {
-        raw_wants.to_vec()
+        raw_wants.clone()
     };
     let refs = fetch_from_child_with_options_and_keep(
         &repo,
@@ -4970,15 +4978,27 @@ pub fn fetch_pack(parsed: ParsedArgs) -> Result<()> {
         parsed.is_set("keep"),
     )?
     .refs;
-    if wanted_oids.is_empty() {
-        for reference in refs {
-            if reference.name != "HEAD" {
-                println!("{} {}", reference.oid, reference.name);
-            }
+    let mut missing = false;
+    for name in raw_wants.iter().filter(|name| {
+        ori_core::ObjectId::from_hex(repo.hash, name).is_err()
+            && !refs.iter().any(|reference| &reference.name == *name)
+    }) {
+        eprintln!("error: no such remote ref {name}");
+        missing = true;
+    }
+    for reference in &refs {
+        if all
+            || raw_wants.contains(&reference.name)
+            || (raw_wants.is_empty() && reference.name != "HEAD")
+        {
+            println!("{} {}", reference.oid, reference.name);
         }
     }
     for oid in wanted_oids {
         println!("{oid} {oid}");
+    }
+    if missing {
+        return Err(Error::Exit(1, String::new()));
     }
     Ok(())
 }

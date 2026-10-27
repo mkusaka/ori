@@ -858,3 +858,49 @@ fn history_of_a_shallow_clone_stops_at_its_shallow_roots() {
     twin.both("shallow", &["log", "--format=%s %p"]);
     twin.both("shallow", &["rev-list", "--parents", "HEAD"]);
 }
+
+#[test]
+fn fetch_pack_reports_only_requested_refs_and_missing_ones() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-q", "-b", "main", "src"]);
+    for name in ["A", "B", "C"] {
+        twin.fixture("src", &["commit", "-q", "--allow-empty", "-m", name])
+            .fixture("src", &["branch", name])
+            .fixture("src", &["tag", &format!("t{name}")]);
+    }
+    twin.fixture(".", &["init", "-q", "one"])
+        .fixture(".", &["init", "-q", "two"])
+        .fixture(".", &["init", "-q", "three"]);
+    twin.both(
+        "one",
+        &[
+            "fetch-pack",
+            "--no-progress",
+            "../src",
+            "refs/tags/tB",
+            "refs/heads/C",
+            "refs/heads/C",
+        ],
+    );
+    twin.both(
+        "two",
+        &[
+            "fetch-pack",
+            "--no-progress",
+            "../src",
+            "refs/heads/A",
+            "refs/heads/xyz",
+        ],
+    );
+    twin.both_stdin(
+        "three",
+        &[
+            "fetch-pack",
+            "--stdin",
+            "--no-progress",
+            "../src",
+            "refs/heads/A",
+        ],
+        b"refs/heads/B\nrefs/heads/A\n",
+    );
+}
