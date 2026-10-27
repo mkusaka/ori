@@ -122,6 +122,9 @@ pub(super) struct Graph {
     palette_len: usize,
     last: LastRow,
     padded: bool,
+    /// The column of the previous commit when its rows ended on a post-merge
+    /// row; octopus expansion rows continue the diagonals right of it.
+    post_merge_at: Option<usize>,
 }
 
 pub(super) fn palette(configured: Option<&[String]>) -> Vec<&'static str> {
@@ -152,6 +155,7 @@ impl Graph {
             palette_len: palette_len.max(1),
             last: LastRow::Other,
             padded: false,
+            post_merge_at: None,
         }
     }
 
@@ -256,8 +260,7 @@ impl Graph {
         for offset in 0..expansion {
             let mut row = Row::new(width);
             for (i, lane) in old.iter().enumerate() {
-                let continues =
-                    offset > 0 || matches!(&self.last, LastRow::PostMerge(entered) if entered[i]);
+                let continues = offset > 0 || self.post_merge_at.is_some_and(|at| i > at);
                 if i <= ci || !continues {
                     row.put(2 * i, b'|', lane_color(lane));
                 } else {
@@ -383,6 +386,7 @@ impl Graph {
             after.push(row);
             entered_slash = Some(entered);
         }
+        self.post_merge_at = (merge && entered_slash.is_none()).then_some(ci);
         self.last = match entered_slash {
             Some(entered) => LastRow::Collapse(entered),
             None if widened => LastRow::PostMerge(entered_right),
