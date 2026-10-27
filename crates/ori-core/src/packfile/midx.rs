@@ -184,7 +184,7 @@ impl MultiPackIndex {
                 let right_preferred = preferred_pack_id == Some(right_object.pack_id as usize);
                 right_preferred
                     .cmp(&left_preferred)
-                    .then_with(|| right_object.pack_id.cmp(&left_object.pack_id))
+                    .then_with(|| left_object.pack_id.cmp(&right_object.pack_id))
                     .then_with(|| left_object.offset.cmp(&right_object.offset))
             });
             let mut ridx = Vec::with_capacity(objects.len() * 4);
@@ -469,7 +469,7 @@ impl MultiPackIndex {
             let right_preferred = preferred_pack_id == Some(right_object.pack_id as usize);
             right_preferred
                 .cmp(&left_preferred)
-                .then_with(|| right_object.pack_id.cmp(&left_object.pack_id))
+                .then_with(|| left_object.pack_id.cmp(&right_object.pack_id))
                 .then_with(|| left_object.offset.cmp(&right_object.offset))
         });
         positions

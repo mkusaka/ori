@@ -327,3 +327,127 @@ fn multi_pack_index_bitmap_is_readable_by_git() {
     );
     std::fs::remove_dir_all(path).unwrap();
 }
+
+fn history_repo(commits: usize) -> std::path::PathBuf {
+    let path = standalone_repo();
+    // Background auto-maintenance would repack while the test inspects packs.
+    assert!(
+        git(&path, &["config", "maintenance.auto", "false"])
+            .status
+            .success()
+    );
+    for i in 0..commits {
+        let dir = path.join(format!("d{i}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f"), format!("{i}\n")).unwrap();
+        std::fs::write(path.join(format!("f{i}")), format!("{i}\n")).unwrap();
+        assert!(git(&path, &["add", "-A"]).status.success());
+        assert!(
+            git(&path, &["commit", "-q", "-m", &format!("c{i}")])
+                .status
+                .success()
+        );
+    }
+    path
+}
+
+fn assert_bitmap_verified(output: Output, who: &str, commit: &str) {
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && text.contains("OK!"),
+        "{who} could not verify the bitmap for {commit}: {output:?}"
+    );
+}
+
+#[test]
+fn git_reads_ori_pack_and_midx_bitmaps_for_every_commit() {
+    let path = history_repo(12);
+    let written = ori(&path, &["repack", "-a", "-d", "-q", "-b"]);
+    assert!(written.status.success(), "ori repack failed: {written:?}");
+    for commit in ["HEAD", "HEAD~3", "HEAD~7", "HEAD~12"] {
+        assert_bitmap_verified(
+            git(&path, &["rev-list", "--test-bitmap", commit]),
+            "Git",
+            commit,
+        );
+    }
+    let clone = path.with_extension("clone");
+    let cloned = git(
+        &path,
+        &["clone", "-q", "--no-local", ".", clone.to_str().unwrap()],
+    );
+    assert!(cloned.status.success(), "Git clone failed: {cloned:?}");
+    std::fs::remove_dir_all(&clone).unwrap();
+
+    for i in 0..3 {
+        std::fs::write(path.join(format!("extra{i}")), b"x\n").unwrap();
+        assert!(git(&path, &["add", "-A"]).status.success());
+        assert!(
+            git(&path, &["commit", "-q", "-m", "extra"])
+                .status
+                .success()
+        );
+        assert!(git(&path, &["repack", "-q"]).status.success());
+    }
+    let written = ori(
+        &path,
+        &["multi-pack-index", "write", "--bitmap", "--no-progress"],
+    );
+    assert!(written.status.success(), "ori MIDX failed: {written:?}");
+    for commit in ["HEAD", "HEAD~3", "HEAD~7", "HEAD~12"] {
+        assert_bitmap_verified(
+            git(&path, &["rev-list", "--test-bitmap", commit]),
+            "Git",
+            commit,
+        );
+    }
+    let cloned = git(
+        &path,
+        &["clone", "-q", "--no-local", ".", clone.to_str().unwrap()],
+    );
+    assert!(cloned.status.success(), "Git clone failed: {cloned:?}");
+    std::fs::remove_dir_all(&clone).unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn ori_reads_git_pack_and_midx_bitmaps() {
+    let path = history_repo(12);
+    assert!(
+        git(&path, &["repack", "-a", "-d", "-q", "-b"])
+            .status
+            .success()
+    );
+    for commit in ["HEAD", "HEAD~3"] {
+        assert_bitmap_verified(
+            ori(&path, &["rev-list", "--test-bitmap", commit]),
+            "ori",
+            commit,
+        );
+    }
+    for i in 0..3 {
+        std::fs::write(path.join(format!("extra{i}")), b"x\n").unwrap();
+        assert!(git(&path, &["add", "-A"]).status.success());
+        assert!(
+            git(&path, &["commit", "-q", "-m", "extra"])
+                .status
+                .success()
+        );
+        assert!(git(&path, &["repack", "-q"]).status.success());
+    }
+    assert!(
+        git(
+            &path,
+            &["multi-pack-index", "write", "--bitmap", "--no-progress"]
+        )
+        .status
+        .success()
+    );
+    assert_bitmap_verified(
+        ori(&path, &["rev-list", "--test-bitmap", "HEAD"]),
+        "ori",
+        "HEAD",
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
