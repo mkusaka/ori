@@ -2066,6 +2066,7 @@ pub fn rev_list(parsed: ParsedArgs) -> Result<()> {
                 }
             }
         } else {
+            let max_depth = ori_core::config::max_tree_depth(&Config::read_all(Some(&repo))?);
             for mut oid in non_commit_tips(&repo, &options)? {
                 loop {
                     let object = repo.read_object(&oid)?;
@@ -2087,6 +2088,7 @@ pub fn rev_list(parsed: ParsedArgs) -> Result<()> {
                                 oid,
                                 "",
                                 options.no_object_names,
+                                max_depth,
                                 &mut seen,
                             )?;
                             break;
@@ -2106,7 +2108,14 @@ pub fn rev_list(parsed: ParsedArgs) -> Result<()> {
                 }
             }
             for (_, commit) in &values {
-                append_tree_objects(&repo, commit.tree, "", options.no_object_names, &mut seen)?;
+                append_tree_objects(
+                    &repo,
+                    commit.tree,
+                    "",
+                    options.no_object_names,
+                    max_depth,
+                    &mut seen,
+                )?;
             }
         }
     }
@@ -2166,6 +2175,7 @@ fn append_tree_objects(
     tree_oid: ObjectId,
     path: &str,
     no_object_names: bool,
+    max_depth: usize,
     seen: &mut BTreeSet<ObjectId>,
 ) -> Result<()> {
     if seen.insert(tree_oid) {
@@ -2184,7 +2194,17 @@ fn append_tree_objects(
             format!("{path}/{name}")
         };
         if entry.mode & 0o170000 == 0o040000 {
-            append_tree_objects(repo, entry.oid, &entry_path, no_object_names, seen)?;
+            if entry_path.matches('/').count() >= max_depth {
+                return Err(Error::fatal("exceeded maximum allowed tree depth"));
+            }
+            append_tree_objects(
+                repo,
+                entry.oid,
+                &entry_path,
+                no_object_names,
+                max_depth,
+                seen,
+            )?;
         } else if entry.mode & 0o170000 != 0o160000 && seen.insert(entry.oid) {
             if no_object_names {
                 println!("{}", entry.oid);

@@ -93,3 +93,26 @@ fn mktag_writes_a_valid_annotated_tag_object() {
     );
     t.both_stdin("repo", &["mktag"], body.as_bytes());
 }
+
+#[test]
+fn core_max_tree_depth_limits_archive_ls_tree_and_rev_list() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "repo"]);
+    let deep = format!("repo/{}file", "a/".repeat(50));
+    t.write(&deep, b"deep\n");
+    t.fixture("repo", &["add", "."]);
+    t.fixture("repo", &["commit", "-qm", "deep"]);
+    for depth in ["50", "49"] {
+        let limit = format!("core.maxTreeDepth={depth}");
+        t.both("repo", &["-c", &limit, "ls-tree", "-r", "HEAD"]);
+        t.both("repo", &["-c", &limit, "rev-list", "--objects", "HEAD"]);
+        let archive = ["-c", limit.as_str(), "archive", "HEAD"];
+        let expected = t.reference("repo", &archive);
+        let actual = t.candidate("repo", &archive);
+        assert_eq!(
+            (actual.code, &actual.stderr),
+            (expected.code, &expected.stderr),
+            "archive with {limit}"
+        );
+    }
+}
