@@ -839,3 +839,22 @@ fn command_line_config_does_not_reach_the_receiving_repository() {
     );
     twin.both("remote", &["rev-parse", "main"]);
 }
+
+#[test]
+fn history_of_a_shallow_clone_stops_at_its_shallow_roots() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-q", "-b", "main", "src"]);
+    for n in ["1", "2", "3"] {
+        twin.write("src/f", n)
+            .fixture("src", &["add", "f"])
+            .fixture("src", &["commit", "-q", "-m", n]);
+    }
+    twin.fixture(
+        ".",
+        &["clone", "-q", "--no-local", "--depth=2", "src", "shallow"],
+    )
+    .fixture("shallow", &["commit-graph", "write", "--reachable"]);
+    twin.both("shallow", &["rev-list", "--count", "HEAD"]);
+    twin.both("shallow", &["log", "--format=%s %p"]);
+    twin.both("shallow", &["rev-list", "--parents", "HEAD"]);
+}

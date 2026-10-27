@@ -19,7 +19,13 @@ fn read_commit_with_id(repo: &Repository, mut oid: ObjectId) -> Result<(ObjectId
     for _ in 0..64 {
         let object = repo.read_object(&oid)?;
         match object.kind {
-            ObjectKind::Commit => return Ok((oid, Commit::parse(&object.data, repo.hash)?)),
+            ObjectKind::Commit => {
+                let mut commit = Commit::parse(&object.data, repo.hash)?;
+                if repo.shallow_commits().contains(&oid) {
+                    commit.parents.clear();
+                }
+                return Ok((oid, commit));
+            }
             ObjectKind::Tag => oid = tag_target(&object, repo.hash)?,
             kind => {
                 return Err(Error::fatal(format!(
@@ -112,6 +118,9 @@ fn commit_walk_info(repo: &Repository, oid: ObjectId) -> Result<(Vec<ObjectId>, 
         } else if let Some(value) = line.strip_prefix(b"committer ") {
             timestamp = Some(parse_identity(value)?.date.timestamp);
         }
+    }
+    if repo.shallow_commits().contains(&oid) {
+        parents.clear();
     }
     Ok((
         parents,
@@ -468,6 +477,9 @@ fn commit_tree(repo: &Repository, object: &GitObject) -> Result<ObjectId> {
 pub fn commit_parents(repo: &Repository, oid: ObjectId) -> Result<Vec<ObjectId>> {
     if let Some(graph) = repo.commit_graph_entry(&oid) {
         return Ok(graph.parents.clone());
+    }
+    if repo.shallow_commits().contains(&oid) {
+        return Ok(Vec::new());
     }
     let object = repo.read_object(&oid)?;
     if object.kind != ObjectKind::Commit {

@@ -1197,7 +1197,9 @@ pub fn advertise_upload_pack(repo: &Repository, protocol_v2: bool) -> Result<Vec
                 ));
             }
         }
-        for oid in shallow_commits(repo) {
+        let mut shallow = repo.shallow_commits().iter().copied().collect::<Vec<_>>();
+        shallow.sort();
+        for oid in shallow {
             packets.push(Packet::Data(format!("shallow {oid}\n").into_bytes()));
         }
     }
@@ -1376,20 +1378,11 @@ fn upload_pack_allows_want(
             && reachable_objects.contains(&want)
 }
 
-/// Commits listed in `.git/shallow`: their parents are absent by design.
-pub fn shallow_commits(repo: &Repository) -> BTreeSet<ObjectId> {
-    fs::read_to_string(repo.git_dir.join("shallow"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| ObjectId::from_hex(repo.hash, line).ok())
-        .collect()
-}
-
 fn object_references(
     repo: &Repository,
     oid: &ObjectId,
     object: &GitObject,
-    shallow: &BTreeSet<ObjectId>,
+    shallow: &HashSet<ObjectId>,
 ) -> Result<Vec<ObjectId>> {
     match object.kind {
         ObjectKind::Blob => Ok(Vec::new()),
@@ -1416,7 +1409,7 @@ fn collect_reachable_objects(
     starts: &[ObjectId],
     stop_commits: &HashSet<ObjectId>,
 ) -> Result<BTreeMap<ObjectId, GitObject>> {
-    let shallow = shallow_commits(repo);
+    let shallow = repo.shallow_commits();
     let mut pending = starts.to_vec();
     let mut objects = BTreeMap::new();
     while let Some(oid) = pending.pop() {
@@ -1448,7 +1441,7 @@ fn collect_reachable_limited(
     let mut objects = BTreeMap::new();
     let mut visited_depth = HashMap::<ObjectId, usize>::new();
     let mut shallow = BTreeSet::new();
-    let server_shallow = shallow_commits(repo);
+    let server_shallow = repo.shallow_commits();
     while let Some((oid, depth)) = pending.pop() {
         let object = repo.read_object(&oid)?;
         if object.kind == ObjectKind::Commit {
@@ -3443,6 +3436,7 @@ fn fetch_from_child_with_pack_retention(
             &fsync_policy,
         )?;
     }
+    repo.reload_shallow();
     let shallow = shallow.into_iter().collect();
     drop(stdout);
     let status = child.wait()?;
@@ -3710,6 +3704,7 @@ pub fn fetch_from_v2_child(
                 &fsync_policy,
             )?;
         }
+        repo.reload_shallow();
     }
     let status = child.wait()?;
     if !status.success() {

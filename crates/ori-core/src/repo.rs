@@ -46,6 +46,7 @@ pub struct Repository {
     verified_pack_objects: Mutex<HashSet<(PathBuf, usize)>>,
     replace_refs_present: OnceLock<bool>,
     object_directories: OnceLock<std::result::Result<Vec<PathBuf>, String>>,
+    shallow: Mutex<Option<Arc<HashSet<ObjectId>>>>,
 }
 
 #[derive(Default)]
@@ -279,6 +280,7 @@ impl Repository {
             verified_pack_objects: Mutex::new(HashSet::new()),
             replace_refs_present: OnceLock::new(),
             object_directories: OnceLock::new(),
+            shallow: Mutex::new(None),
         })
     }
 
@@ -421,6 +423,32 @@ impl Repository {
         Ok(lookup)
     }
 
+    /// Commits listed in the shallow file. History stops at them: their
+    /// parents are absent by design.
+    pub fn shallow_commits(&self) -> Arc<HashSet<ObjectId>> {
+        let mut slot = self
+            .shallow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(slot.get_or_insert_with(|| {
+            Arc::new(
+                fs::read_to_string(self.git_dir.join("shallow"))
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|line| ObjectId::from_hex(self.hash, line).ok())
+                    .collect(),
+            )
+        }))
+    }
+
+    /// Forget the shallow list after the shallow file was rewritten.
+    pub fn reload_shallow(&self) {
+        *self
+            .shallow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     /// Forget the pack list so packs written since it was loaded are found.
     pub fn reprepare_packs(&self) {
         *self
@@ -433,6 +461,10 @@ impl Repository {
         &self,
         oid: &ObjectId,
     ) -> Option<&crate::commit_graph::CommitGraphEntry> {
+        // As in Git, the commit-graph is not used in a shallow repository.
+        if !self.shallow_commits().is_empty() {
+            return None;
+        }
         if env::var("GIT_NO_REPLACE_OBJECTS").as_deref() != Ok("1") {
             let base =
                 env::var("GIT_REPLACE_REF_BASE").unwrap_or_else(|_| "refs/replace".to_owned());
