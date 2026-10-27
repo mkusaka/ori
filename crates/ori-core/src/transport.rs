@@ -825,6 +825,13 @@ impl SshCommand {
             .as_ref()
             .map(|u| format!("{u}@{host}"))
             .unwrap_or_else(|| host.clone());
+        // Either would be read as an option by ssh or by the remote command.
+        if target.starts_with('-') {
+            return Err(Error::fatal(format!("strange hostname '{target}' blocked")));
+        }
+        if path.starts_with('-') {
+            return Err(Error::fatal(format!("strange pathname '{path}' blocked")));
+        }
         let variant = match self.variant {
             Some(variant) => variant,
             None => {

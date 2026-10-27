@@ -677,6 +677,8 @@ fn ssh_command_arguments_follow_the_variant_of_the_configured_program() {
         "[::1]:/~repo",
         "user@[::1]:rep",
         "[user@myhost:123]:src",
+        "ssh://-remote/repo.git",
+        "remote:-repo.git",
     ] {
         run(&[("GIT_SSH", "../fake ssh/ssh")], &["ls-remote", url]);
     }
