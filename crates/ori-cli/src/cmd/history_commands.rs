@@ -695,6 +695,17 @@ enum MergeDiffMode {
     DenseCombined,
 }
 
+fn merge_diff_mode(value: &str) -> Option<MergeDiffMode> {
+    Some(match value {
+        "off" | "none" => MergeDiffMode::Off,
+        "on" | "m" | "separate" => MergeDiffMode::Separate,
+        "first-parent" | "1" => MergeDiffMode::FirstParent,
+        "combined" | "c" => MergeDiffMode::Combined,
+        "dense-combined" | "cc" => MergeDiffMode::DenseCombined,
+        _ => return None,
+    })
+}
+
 #[derive(Default)]
 struct WalkOptions {
     all: bool,
@@ -745,6 +756,8 @@ struct WalkOptions {
     until: Option<i64>,
     merges: Option<bool>,
     diff_merges: Option<MergeDiffMode>,
+    /// `-m` or `--diff-merges=on`: the mode comes from `log.diffMerges`.
+    diff_merges_on: bool,
     paths: Vec<String>,
     ref_filters: Vec<String>,
     ref_excludes: Vec<String>,
@@ -799,28 +812,29 @@ fn parse_walk_arguments(
                     "fixed-strings" => options.grep_pattern_type = Some(GrepPatternType::Fixed),
                     "basic-regexp" => options.grep_pattern_type = Some(GrepPatternType::Basic),
                     "first-parent" => options.first_parent = !option.negated,
-                    "separate" => options.diff_merges = Some(MergeDiffMode::Separate),
-                    "combined" => options.diff_merges = Some(MergeDiffMode::Combined),
-                    "cc" => options.diff_merges = Some(MergeDiffMode::DenseCombined),
-                    "dd" => options.diff_merges = Some(MergeDiffMode::FirstParent),
-                    "diff-merges" => {
-                        options.diff_merges = Some(if option.negated {
-                            MergeDiffMode::Off
-                        } else {
-                            match value.as_deref().unwrap_or("on") {
-                                "off" | "none" => MergeDiffMode::Off,
-                                "on" | "m" => MergeDiffMode::Separate,
-                                "separate" => MergeDiffMode::Separate,
-                                "first-parent" | "1" => MergeDiffMode::FirstParent,
-                                "combined" | "c" => MergeDiffMode::Combined,
-                                "dense-combined" | "cc" => MergeDiffMode::DenseCombined,
-                                other => {
-                                    return Err(usage(format!(
-                                        "invalid diff-merges mode: {other}"
-                                    )));
-                                }
-                            }
+                    "separate" => {
+                        options.diff_merges = Some(MergeDiffMode::Separate);
+                        options.diff_merges_on = true;
+                    }
+                    "combined" | "cc" | "dd" => {
+                        options.diff_merges_on = false;
+                        options.diff_merges = Some(match option.name.as_str() {
+                            "combined" => MergeDiffMode::Combined,
+                            "cc" => MergeDiffMode::DenseCombined,
+                            _ => MergeDiffMode::FirstParent,
                         });
+                    }
+                    "diff-merges" => {
+                        let mode = if option.negated {
+                            "off"
+                        } else {
+                            value.as_deref().unwrap_or("on")
+                        };
+                        options.diff_merges_on = matches!(mode, "on" | "m");
+                        options.diff_merges =
+                            Some(merge_diff_mode(mode).ok_or_else(|| {
+                                usage(format!("invalid diff-merges mode: {mode}"))
+                            })?);
                     }
                     "reverse" => options.reverse = !option.negated,
                     "topo-order" => options.topo_order = !option.negated,
@@ -2532,6 +2546,11 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
     if show && options.excludes.is_empty() {
         options.no_walk = Some(true);
     }
+    if options.diff_merges_on
+        && let Some(mode) = config.value("log.diffMerges").and_then(merge_diff_mode)
+    {
+        options.diff_merges = Some(mode);
+    }
     if options.date_format.is_none() {
         options.date_format = config.value("log.date").map(str::to_owned);
     }
@@ -2742,7 +2761,9 @@ pub fn log(mut parsed: ParsedArgs, show: bool) -> Result<()> {
                 MergeDiffMode::Off
             }
         });
-        let merge_parent = (commit.parents.len() > 1 && merge_mode == MergeDiffMode::Separate)
+        let merge_parent = (diff_options.is_some()
+            && commit.parents.len() > 1
+            && merge_mode == MergeDiffMode::Separate)
             .then(|| commit.parents[0]);
         let decorations = decorations_for(
             &repo,

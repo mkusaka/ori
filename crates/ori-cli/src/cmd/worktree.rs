@@ -487,12 +487,10 @@ pub fn update_index(parsed: super::options::ParsedArgs) -> Result<()> {
             ignore_missing,
             really_refresh,
         )?;
-    } else if remove {
+    } else if force_remove {
         for path in &positional {
             let p = normalize_arg(path);
-            if force_remove || !worktree_path(&root, &p).exists() {
-                index.entries.retain(|entry| entry.path != p);
-            }
+            index.entries.retain(|entry| entry.path != p);
         }
     } else {
         let selected = select_pathspec(&repo, &positional, false)?;
@@ -519,6 +517,10 @@ pub fn update_index(parsed: super::options::ParsedArgs) -> Result<()> {
                 continue;
             }
             if !absolute.exists() && fs::symlink_metadata(&absolute).is_err() {
+                if remove {
+                    index.entries.retain(|entry| entry.path != p);
+                    continue;
+                }
                 if ignore_missing {
                     continue;
                 }

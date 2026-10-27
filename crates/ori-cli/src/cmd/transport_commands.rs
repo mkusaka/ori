@@ -3860,6 +3860,9 @@ pub fn pull(parsed: ParsedArgs) -> Result<()> {
     fetch(fetch_args)?;
     let repo = Repository::discover()?;
     let config = repo_config(&repo)?;
+    if parsed.arguments.len() > 1 && parsed.boolean("rebase") != Some(true) {
+        return merge_fetch_head(&repo, &parsed);
+    }
     let branch =
         current_branch(&repo)?.ok_or_else(|| Error::fatal("You are not currently on a branch."))?;
     let upstream = config
@@ -3955,6 +3958,64 @@ pub fn pull(parsed: ParsedArgs) -> Result<()> {
     )?;
     println!("Merge made by the 'ort' strategy.");
     Ok(())
+}
+
+/// `pull <repository> <refspec>...`: merge the heads fetch marked for merge
+/// through `merge`, so strategies and fast-forward rules match it.
+fn merge_fetch_head(repo: &Repository, parsed: &ParsedArgs) -> Result<()> {
+    let fetch_head = fs::read_to_string(repo.git_dir.join("FETCH_HEAD"))?;
+    let (heads, sources): (Vec<_>, Vec<_>) = fetch_head
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let (oid, mark, source) = (fields.next()?, fields.next()?, fields.next()?);
+            mark.is_empty().then(|| {
+                let source = source.strip_suffix(" of .").unwrap_or(source);
+                (OsString::from(oid), source.to_owned())
+            })
+        })
+        .unzip();
+    if heads.is_empty() {
+        return Err(Error::fatal("No merge candidates found."));
+    }
+    // ponytail: names every head in one list; fmt-merge-msg groups them per
+    // kind and repository, add that when pulling several refspecs matters.
+    let message = format!("Merge {}", sources.join(", "));
+    let mut options = parsed
+        .options
+        .iter()
+        .filter(|option| {
+            matches!(
+                option.name.as_str(),
+                "quiet"
+                    | "verbose"
+                    | "stat"
+                    | "compact-summary"
+                    | "log"
+                    | "squash"
+                    | "commit"
+                    | "edit"
+                    | "cleanup"
+                    | "ff"
+                    | "ff-only"
+                    | "verify-signatures"
+                    | "strategy"
+                    | "strategy-option"
+                    | "allow-unrelated-histories"
+            )
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    options.push(ParsedOption {
+        name: "message".to_owned(),
+        value: Some(message.into()),
+        negated: false,
+    });
+    super::merge::run(ParsedArgs {
+        options,
+        arguments: heads,
+        ..ParsedArgs::default()
+    })
 }
 
 fn rebase_pull(

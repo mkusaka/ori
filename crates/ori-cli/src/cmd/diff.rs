@@ -211,6 +211,8 @@ pub struct RenderOptions {
     textconv_explicit: bool,
     explicit_format: bool,
     raw_worktree_zero: bool,
+    /// `--no-index` never hashes the old side either.
+    raw_old_zero: bool,
     check: bool,
     submodule: bool,
     submodule_format: Option<String>,
@@ -300,6 +302,7 @@ impl Default for RenderOptions {
             textconv_explicit: false,
             explicit_format: false,
             raw_worktree_zero: false,
+            raw_old_zero: false,
             check: false,
             submodule: false,
             submodule_format: None,
@@ -1701,6 +1704,8 @@ fn no_index(parsed: &Parsed) -> Result<()> {
     changes = filter_changes(changes, parsed.render.diff_filter.as_deref());
     let mut render = parsed.render.clone();
     render.exit_code = true;
+    render.raw_worktree_zero = true;
+    render.raw_old_zero = true;
     let output = render_changes_with_hash(HashKind::Sha1, &changes, &render, None)?;
     if !render.quiet {
         io::stdout().write_all(&output)?;
@@ -1852,7 +1857,7 @@ fn collect_files(
             }
             file_label.extend_from_slice(&entry.path);
             output.insert(
-                file_label.clone(),
+                entry.path.clone(),
                 tree_diff::filesystem_entry(&worktree_path(path, &entry.path), file_label, hash)?,
             );
         }
@@ -2282,17 +2287,21 @@ fn render_changes_with_hash(
     let mut output = Vec::new();
     // Trees reach the queue only as `--max-depth` boundaries; they have no
     // content to patch or count.
-    let files = changes
-        .iter()
-        .filter(|change| {
-            ![&change.old, &change.new]
-                .iter()
-                .any(|side| side.as_ref().is_some_and(|e| e.mode & 0o170000 == 0o040000))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
+    let is_tree = |change: &DiffChange| {
+        [&change.old, &change.new]
+            .iter()
+            .any(|side| side.as_ref().is_some_and(|e| e.mode & 0o170000 == 0o040000))
+    };
     let all = changes;
-    let changes = files.as_slice();
+    let files: std::borrow::Cow<[DiffChange]> = if all.iter().any(is_tree) {
+        all.iter()
+            .filter(|change| !is_tree(change))
+            .cloned()
+            .collect()
+    } else {
+        all.into()
+    };
+    let changes = &*files;
     match options.format {
         Format::Patch => {
             for (index, change) in changes.iter().enumerate() {
@@ -3509,7 +3518,10 @@ fn render_raw(out: &mut Vec<u8>, hash: HashKind, change: &DiffChange, opt: &Rend
     let new = change.new.as_ref();
     let old_mode = old.map_or(0, |e| e.mode);
     let new_mode = new.map_or(0, |e| e.mode);
-    let old_oid = old.map_or_else(|| ObjectId::null(hash).to_hex(), |e| e.oid.to_hex());
+    let old_oid = match old {
+        Some(e) if !opt.raw_old_zero => e.oid.to_hex(),
+        _ => ObjectId::null(hash).to_hex(),
+    };
     let new_oid = if opt.raw_worktree_zero
         && new.is_some()
         && !matches!(change.kind, ChangeKind::Renamed | ChangeKind::Copied)
@@ -3543,7 +3555,11 @@ fn render_raw(out: &mut Vec<u8>, hash: HashKind, change: &DiffChange, opt: &Rend
         ));
         out.push(if opt.nul { 0 } else { b'\t' });
     }
-    out.extend_from_slice(&quote_path(change.path(), opt.nul));
+    let path = match change.kind {
+        ChangeKind::Renamed | ChangeKind::Copied => change.path(),
+        _ => old.or(new).map_or(&[][..], |e| e.path.as_slice()),
+    };
+    out.extend_from_slice(&quote_path(path, opt.nul));
     out.push(if opt.nul { 0 } else { b'\n' });
 }
 fn render_numstat(out: &mut Vec<u8>, change: &DiffChange, opt: &RenderOptions) {

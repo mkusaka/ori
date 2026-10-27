@@ -76,3 +76,104 @@ fn diff_max_depth_between_trees_and_unsupported_sides() {
         &["diff-index", "--max-depth=-1", "--name-only", "HEAD^"],
     );
 }
+
+#[test]
+fn pull_from_local_repository_merges_named_branch_with_strategy() {
+    let twin = Twin::new();
+    twin.fixture("", &["init", "-q", "-b", "main", "repo"]);
+    twin.write("repo/a", "a\n");
+    twin.fixture("repo", &["add", "a"]);
+    twin.fixture("repo", &["commit", "-q", "-m", "a"]);
+    twin.fixture("repo", &["branch", "side"]);
+    twin.fixture("repo", &["checkout", "-q", "side"]);
+    twin.write("repo/b", "b\n");
+    twin.fixture("repo", &["add", "b"]);
+    twin.fixture("repo", &["commit", "-q", "-m", "b"]);
+    twin.fixture("repo", &["checkout", "-q", "main"]);
+    twin.write("repo/c", "c\n");
+    twin.fixture("repo", &["add", "c"]);
+    twin.fixture("repo", &["commit", "-q", "-m", "c"]);
+    let env = [
+        ("GIT_AUTHOR_DATE", "2006-06-26 00:04:00 +0000"),
+        ("GIT_COMMITTER_DATE", "2006-06-26 00:04:00 +0000"),
+    ];
+    twin.both_with_env(
+        "repo",
+        &["pull", "-q", "-s", "ours", "--no-rebase", ".", "side"],
+        &env,
+    );
+    twin.assert_same_state("repo");
+    twin.both("repo", &["log", "-1", "--format=%H %P%n%B"]);
+}
+
+#[test]
+fn update_index_remove_still_updates_present_paths() {
+    let twin = Twin::new();
+    twin.fixture("", &["init", "-q", "-b", "main", "repo"]);
+    twin.write("repo/kept", "1\n");
+    twin.fixture("repo", &["add", "kept"]);
+    let blob = "100644,d00491fd7e5bb6fa28c517a0bb32b8b506539d4d,gone";
+    twin.fixture("repo", &["update-index", "--add", "--cacheinfo", blob]);
+    twin.write("repo/kept", "1\n2\n");
+    twin.both("repo", &["update-index", "--remove", "kept", "gone"]);
+    twin.assert_same_state("repo");
+}
+
+fn merged_history() -> Twin {
+    let twin = Twin::new();
+    twin.fixture("", &["init", "-q", "-b", "main", "repo"]);
+    twin.write("repo/file", "1\n2\n3\n");
+    twin.fixture("repo", &["add", "file"]);
+    twin.fixture("repo", &["commit", "-q", "-m", "initial"]);
+    twin.fixture("repo", &["checkout", "-q", "-b", "side"]);
+    twin.write("repo/file", "1\n2\n3\nside\n");
+    twin.fixture("repo", &["commit", "-q", "-am", "side"]);
+    twin.fixture("repo", &["checkout", "-q", "main"]);
+    twin.write("repo/file", "main\n1\n2\n3\n");
+    twin.fixture("repo", &["commit", "-q", "-am", "main"]);
+    twin.fixture("repo", &["merge", "-q", "--no-edit", "side"]);
+    twin
+}
+
+#[test]
+fn log_m_follows_log_diff_merges_and_needs_a_diff_for_from_headers() {
+    let twin = merged_history();
+    twin.both("repo", &["log", "-m"]);
+    twin.both(
+        "repo",
+        &["-c", "log.diffMerges=first-parent", "log", "-p", "-m"],
+    );
+    twin.both(
+        "repo",
+        &[
+            "-c",
+            "log.diffMerges=first-parent",
+            "log",
+            "-p",
+            "--diff-merges=on",
+        ],
+    );
+}
+
+#[test]
+fn diff_no_index_pairs_directory_entries_by_relative_path() {
+    let twin = Twin::new();
+    twin.write("left/sub", "A\nB\n");
+    twin.write("left/only", "x\n");
+    twin.write("right/sub", "A\nC\n");
+    twin.write("same/sub", "A\nB\n");
+    twin.write("same/only", "x\n");
+    twin.both("", &["diff", "--no-index", "left", "right"]);
+    twin.both("", &["diff", "--no-index", "--raw", "left", "right"]);
+    twin.both("", &["diff", "--no-index", "left", "same"]);
+}
+
+#[test]
+fn raw_blob_pair_names_the_old_path() {
+    let twin = merged_history();
+    twin.write("repo/other", "other\n");
+    twin.fixture("repo", &["add", "other"]);
+    twin.fixture("repo", &["commit", "-q", "-m", "other"]);
+    twin.both("repo", &["diff", "--raw", "HEAD:file", "HEAD:other"]);
+    twin.both("repo", &["diff", "--name-only", "HEAD:file", "HEAD:other"]);
+}
