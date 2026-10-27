@@ -2544,7 +2544,7 @@ fn decode_block_until_flush(input: &[u8]) -> Result<(Vec<Packet>, usize)> {
     }
 }
 
-fn is_ancestor(repo: &Repository, ancestor: ObjectId, descendant: ObjectId) -> Result<bool> {
+pub fn is_ancestor(repo: &Repository, ancestor: ObjectId, descendant: ObjectId) -> Result<bool> {
     let mut seen = HashSet::new();
     let mut pending = vec![descendant];
     while let Some(oid) = pending.pop() {
@@ -2954,13 +2954,6 @@ pub fn send_pack_to_child(
             .get(update.name.as_str())
             .copied()
             .unwrap_or_else(|| ObjectId::null(repo.hash));
-        if let Some(new) = update.new
-            && !update.force
-            && !old.is_null()
-            && !is_ancestor(repo, old, new)?
-        {
-            return Err(format!("non-fast-forward update rejected for {}", update.name).into());
-        }
         let new = update.new.unwrap_or_else(|| ObjectId::null(repo.hash));
         let mut line = format!("{old} {new} {}", update.name).into_bytes();
         if i == 0 && !caps.is_empty() {

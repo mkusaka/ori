@@ -1004,3 +1004,36 @@ fn shallow_boundary_uses_each_commits_shortest_depth() {
     );
     history(&twin);
 }
+
+#[test]
+fn push_status_lines_and_rejections_match_git() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-q", "-b", "main", "src"])
+        .write("src/f", "1\n")
+        .fixture("src", &["add", "f"])
+        .fixture("src", &["commit", "-q", "-m", "one"])
+        .fixture("src", &["tag", "-a", "-m", "t", "v1"])
+        .fixture("src", &["branch", "other"])
+        .fixture(".", &["init", "-q", "--bare", "r"]);
+    twin.both(
+        "src",
+        &["push", "../r", "main", "v1", "HEAD:refs/foo/bar", "other"],
+    );
+    twin.both("src", &["push", "../r", "main"]);
+    twin.write("src/f", "2\n")
+        .fixture("src", &["commit", "-q", "-a", "-m", "two"]);
+    twin.both("src", &["push", "../r", "main"]);
+    twin.fixture("src", &["reset", "-q", "--hard", "HEAD~1"])
+        .write("src/f", "3\n")
+        .fixture("src", &["commit", "-q", "-a", "-m", "three"]);
+    twin.both("src", &["push", "../r", "main"]);
+    twin.both(
+        "src",
+        &["push", "--porcelain", "--dry-run", "../r", "main", "other"],
+    );
+    twin.both("src", &["push", "../r", "+main", "other:refs/heads/other2"]);
+    twin.both("src", &["push", "--porcelain", "../r", ":other2"]);
+    twin.fixture("src", &["tag", "-f", "-a", "-m", "t2", "v1"]);
+    twin.both("src", &["push", "../r", "v1"]);
+    twin.both("r", &["for-each-ref"]);
+}

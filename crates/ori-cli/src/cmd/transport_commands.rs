@@ -3276,32 +3276,48 @@ fn match_push_ref<'a>(name: &str, refs: impl Iterator<Item = &'a String>) -> Vec
     if strong.is_empty() { weak } else { strong }
 }
 
-/// Ref updates a push will request, keyed by destination, with the local
-/// ref each one comes from (absent for deletions and object expressions).
-type PushPlan = BTreeMap<String, (PushUpdate, Option<String>)>;
+/// One ref update a push will request.
+struct PlannedPush {
+    update: PushUpdate,
+    /// The local ref it comes from (absent for deletions and expressions).
+    source: Option<String>,
+    /// How status lines name the source: the full ref, or what was typed.
+    label: String,
+}
 
 /// Expand push refspecs into ref updates, following git-push(1)'s
-/// `<refspec>` rules. Errors are reported the way Git reports them: every
-/// failing refspec is listed and nothing is pushed.
+/// `<refspec>` rules, in refspec order. Errors are reported the way Git
+/// reports them: every failing refspec is listed and nothing is pushed.
 fn resolve_push_specs(
     repo: &Repository,
     specs: &[Refspec],
     remote: &BTreeMap<String, ori_core::ObjectId>,
     force_all: bool,
+    prune: bool,
     url: &str,
-) -> Result<PushPlan> {
+) -> Result<Vec<PlannedPush>> {
     let local = repo.enumerate_refs()?;
-    let mut updates = PushPlan::new();
+    let mut updates = Vec::<PlannedPush>::new();
     let mut errors = Vec::new();
-    let mut add =
-        |name: String, new: Option<ori_core::ObjectId>, force: bool, source: Option<String>| {
-            let update = PushUpdate {
-                name: name.clone(),
+    let mut add = |name: &str,
+                   new: Option<ori_core::ObjectId>,
+                   force: bool,
+                   source: Option<&str>,
+                   label: &str| {
+        let planned = PlannedPush {
+            update: PushUpdate {
+                name: name.to_owned(),
                 new,
                 force: force_all || force,
-            };
-            updates.insert(name, (update, source));
+            },
+            source: source.map(str::to_owned),
+            label: label.to_owned(),
         };
+        match updates.iter_mut().find(|p| p.update.name == name) {
+            Some(existing) => *existing = planned,
+            None => updates.push(planned),
+        }
+    };
     for spec in specs.iter().filter(|spec| !spec.negative) {
         let dst = spec.destination.as_deref();
         if spec.source.is_empty() && dst == Some("") {
@@ -3310,7 +3326,14 @@ fn resolve_push_specs(
                 .filter(|(name, _)| name.starts_with("refs/heads/"))
             {
                 if remote.contains_key(name) {
-                    add(name.clone(), Some(*oid), spec.force, Some(name.clone()));
+                    add(name, Some(*oid), spec.force, Some(name), name);
+                }
+            }
+            if prune {
+                for name in remote.keys().filter(|name| name.starts_with("refs/heads/")) {
+                    if !local.contains_key(name) {
+                        add(name, None, spec.force, None, "");
+                    }
                 }
             }
             continue;
@@ -3322,7 +3345,18 @@ fn resolve_push_specs(
                     None => spec.matches_source(name).then(|| name.clone()),
                 };
                 if let Some(mapped) = mapped {
-                    add(mapped, Some(*oid), spec.force, Some(name.clone()));
+                    add(&mapped, Some(*oid), spec.force, Some(name), name);
+                }
+            }
+            if prune {
+                for name in remote.keys() {
+                    let source = match dst {
+                        Some(_) => spec.map_destination(name),
+                        None => spec.matches_source(name).then(|| name.clone()),
+                    };
+                    if source.is_some_and(|source| !local.contains_key(&source)) {
+                        add(name, None, spec.force, None, "");
+                    }
                 }
             }
             continue;
@@ -3330,11 +3364,11 @@ fn resolve_push_specs(
         if spec.source.is_empty() {
             let dst = dst.unwrap_or_default();
             if dst.starts_with("refs/") {
-                add(dst.to_owned(), None, spec.force, None);
+                add(dst, None, spec.force, None, "");
                 continue;
             }
             match match_push_ref(dst, remote.keys()).as_slice() {
-                [one] => add((*one).clone(), None, spec.force, None),
+                [one] => add(one, None, spec.force, None, ""),
                 [] => errors.push(format!(
                     "error: unable to delete '{dst}': remote ref does not exist"
                 )),
@@ -3410,7 +3444,17 @@ fn resolve_push_specs(
                 }
             },
         };
-        add(destination, Some(oid), spec.force, source_ref);
+        let label = match &source_ref {
+            Some(name) if source != "HEAD" => name.as_str(),
+            _ => spec.source.as_str(),
+        };
+        add(
+            &destination,
+            Some(oid),
+            spec.force,
+            source_ref.as_deref(),
+            label,
+        );
     }
     if !errors.is_empty() {
         for error in errors {
@@ -3424,9 +3468,14 @@ fn resolve_push_specs(
         .filter(|spec| spec.negative)
         .cloned()
         .collect::<Vec<_>>();
-    if !negative.is_empty() {
-        updates.retain(|name, _| !negative.iter().any(|spec| spec.matches_source(name)));
-    }
+    updates.retain(|planned| {
+        !negative.iter().any(|spec| {
+            planned
+                .source
+                .as_deref()
+                .is_some_and(|source| spec.matches_source(source))
+        })
+    });
     Ok(updates)
 }
 
@@ -3539,7 +3588,7 @@ fn push_remote(
             specs.push(Refspec::parse(&format!("+{name}:{name}"))?);
             let _ = oid;
         }
-        for name in remote_map.keys() {
+        for name in remote_map.keys().filter(|name| name.starts_with("refs/")) {
             if !local.contains_key(name) {
                 specs.push(Refspec::parse(&format!(":{name}"))?);
             }
@@ -3548,14 +3597,29 @@ fn push_remote(
     if specs.is_empty() {
         specs = default_push_specs(repo, &config, &remote_map, remote)?;
     }
-    let plan = resolve_push_specs(repo, &specs, &remote_map, parsed.is_set("force"), url)?;
+    let plan = resolve_push_specs(
+        repo,
+        &specs,
+        &remote_map,
+        parsed.is_set("force"),
+        parsed.is_set("prune"),
+        url,
+    )?;
+    let order = plan
+        .iter()
+        .map(|planned| planned.update.name.clone())
+        .collect::<Vec<_>>();
+    let mut labels = plan
+        .iter()
+        .map(|planned| (planned.update.name.clone(), planned.label.clone()))
+        .collect::<BTreeMap<_, _>>();
     let sources = plan
         .iter()
-        .filter_map(|(name, (_, source))| Some((name.clone(), source.clone()?)))
+        .filter_map(|planned| Some((planned.update.name.clone(), planned.source.clone()?)))
         .collect::<BTreeMap<_, _>>();
     let mut updates = plan
         .into_iter()
-        .map(|(name, (update, _))| (name, update))
+        .map(|planned| (planned.update.name.clone(), planned.update))
         .collect::<BTreeMap<_, _>>();
     if parsed.is_set("follow-tags") {
         let tips = updates
@@ -3628,35 +3692,91 @@ fn push_remote(
             update.force = true;
         }
     }
-    let updates = updates.into_values().collect::<Vec<_>>();
+    // Git lists refs the remote already has in name order, then new ones in
+    // refspec order.
+    let mut updates = updates.into_values().collect::<Vec<_>>();
+    updates.sort_by_key(|update| {
+        let position = order
+            .iter()
+            .position(|name| *name == update.name)
+            .unwrap_or(usize::MAX);
+        match remote_map.contains_key(&update.name) {
+            true => (0, update.name.clone(), 0),
+            false => (1, String::new(), position),
+        }
+    });
+    for update in &updates {
+        labels
+            .entry(update.name.clone())
+            .or_insert_with(|| update.name.clone());
+    }
     let recurse_submodules = option(parsed, "recurse-submodules")
         .or_else(|| config.value("push.recurseSubmodules").map(str::to_owned));
     if recurse_submodules.as_deref() == Some("check") {
         check_push_submodules(repo)?;
     }
-    let mut child = spawn_service(
-        url,
-        Service::ReceivePack,
-        &config,
-        remote,
-        option(parsed, "receive-pack").as_deref(),
-    )?;
-    let report = send_pack_to_child(
-        repo,
-        &mut child,
-        &updates,
-        parsed.is_set("atomic"),
-        &values(parsed, "push-option"),
-    )?;
-    if !remote.is_empty() {
+    // Decide locally what Git decides before contacting receive-pack.
+    let mut statuses = Vec::new();
+    for update in &updates {
+        let old = remote_map.get(&update.name).copied();
+        let status = match (old, update.new) {
+            (Some(old), Some(new)) if old == new => PushStatus::UpToDate,
+            (Some(_), Some(_)) if update.name.starts_with("refs/tags/") && !update.force => {
+                PushStatus::Rejected("already exists")
+            }
+            (Some(old), Some(_)) if !update.force && repo.read_object(&old).is_err() => {
+                PushStatus::Rejected("fetch first")
+            }
+            (Some(old), Some(new))
+                if !update.force && !ori_core::transport::is_ancestor(repo, old, new)? =>
+            {
+                PushStatus::Rejected("non-fast-forward")
+            }
+            _ => PushStatus::Pushed,
+        };
+        statuses.push(status);
+    }
+    let to_send = updates
+        .iter()
+        .zip(&statuses)
+        .filter(|(_, status)| matches!(status, PushStatus::Pushed))
+        .map(|(update, _)| update.clone())
+        .collect::<Vec<_>>();
+    if !to_send.is_empty() && !parsed.is_set("dry-run") {
+        let mut child = spawn_service(
+            url,
+            Service::ReceivePack,
+            &config,
+            remote,
+            option(parsed, "receive-pack").as_deref(),
+        )?;
+        let report = send_pack_to_child(
+            repo,
+            &mut child,
+            &to_send,
+            parsed.is_set("atomic"),
+            &values(parsed, "push-option"),
+        )?;
+        for (update, status) in updates.iter().zip(statuses.iter_mut()) {
+            if let Some((_, Err(reason))) = report
+                .references
+                .iter()
+                .find(|(name, _)| *name == update.name)
+            {
+                *status = PushStatus::RemoteRejected(reason.clone());
+            }
+        }
+    }
+    let pushed = |name: &str| {
+        updates
+            .iter()
+            .zip(&statuses)
+            .any(|(update, status)| update.name == name && matches!(status, PushStatus::Pushed))
+    };
+    if !remote.is_empty() && !parsed.is_set("dry-run") {
         let tracking = updates
             .iter()
-            .filter(|update| {
-                report
-                    .references
-                    .iter()
-                    .any(|(name, status)| name == &update.name && status.is_ok())
-            })
+            .filter(|update| pushed(&update.name))
             .filter_map(|update| {
                 let tail = update
                     .name
@@ -3676,63 +3796,21 @@ fn push_remote(
             repo.apply_ref_transaction(&tracking, Some("push"))?;
         }
     }
-    if parsed.is_set("porcelain") {
-        for (name, status) in &report.references {
-            println!("{}\t{}", if status.is_ok() { "ok" } else { "ng" }, name);
-        }
-    } else {
-        eprintln!("To {url}");
-        for (name, status) in &report.references {
-            match status {
-                Ok(()) => {
-                    if let Some(update) = updates.iter().find(|u| &u.name == name) {
-                        let source = raw_specs
-                            .iter()
-                            .filter_map(|spec| Refspec::parse(spec).ok())
-                            .find(|spec| spec.destination.as_deref() == Some(name.as_str()))
-                            .map(|spec| spec.source)
-                            .unwrap_or_else(|| name.clone());
-                        let source_short = source
-                            .strip_prefix("refs/heads/")
-                            .or_else(|| source.strip_prefix("refs/tags/"))
-                            .unwrap_or(&source);
-                        let dest_short = name
-                            .strip_prefix("refs/heads/")
-                            .or_else(|| name.strip_prefix("refs/tags/"))
-                            .or_else(|| name.strip_prefix("refs/remotes/"))
-                            .unwrap_or(name);
-                        let change = match (remote_map.get(name).copied(), update.new) {
-                            (Some(old), Some(new)) if old == new => "up to date".to_owned(),
-                            (Some(old), Some(new)) => {
-                                format!("{}..{}", abbreviate(old), abbreviate(new))
-                            }
-                            (None, Some(new)) => {
-                                let kind = repo.read_object(&new).ok().map(|o| o.kind);
-                                if kind == Some(ori_core::object::ObjectKind::Tag) {
-                                    "[new tag]".into()
-                                } else {
-                                    "[new branch]".into()
-                                }
-                            }
-                            (Some(_), None) => "[deleted]".into(),
-                            (None, None) => "[deleted]".into(),
-                        };
-                        eprintln!("   {change:<17} {source_short} -> {dest_short}");
-                    }
-                }
-                Err(reason) => eprintln!(" ! [rejected]        {name} -> {name} ({reason})"),
-            }
-        }
-    }
+    print_push_report(
+        repo,
+        url,
+        &updates,
+        &statuses,
+        &labels,
+        &remote_map,
+        parsed.is_set("porcelain"),
+    );
     if auto_setup_remote && !parsed.is_set("dry-run") && !remote.is_empty() {
         let mut config = repo_config(repo)?;
         let mut changed = false;
-        for (destination, status) in &report.references {
-            if status.is_err()
-                || !updates
-                    .iter()
-                    .any(|update| update.name == *destination && update.new.is_some())
-            {
+        for update in &updates {
+            let destination = &update.name;
+            if !pushed(destination) || update.new.is_none() {
                 continue;
             }
             let branch = sources
@@ -3758,11 +3836,149 @@ fn push_remote(
             rewrite_local_config(repo, &config)?;
         }
     }
-    if report.references.iter().any(|(_, status)| status.is_err()) {
+    if statuses.iter().any(|status| {
+        matches!(
+            status,
+            PushStatus::Rejected(_) | PushStatus::RemoteRejected(_)
+        )
+    }) {
         return Err(Error::Exit(1, String::new()));
     }
     Ok(())
 }
+
+enum PushStatus {
+    Pushed,
+    UpToDate,
+    Rejected(&'static str),
+    RemoteRejected(String),
+}
+
+/// Print push results as Git does: a status line per ref in refspec order
+/// (tab-separated on stdout with --porcelain), then the failure summary.
+fn print_push_report(
+    repo: &Repository,
+    url: &str,
+    updates: &[PushUpdate],
+    statuses: &[PushStatus],
+    labels: &BTreeMap<String, String>,
+    remote: &BTreeMap<String, ori_core::ObjectId>,
+    porcelain: bool,
+) {
+    let all_up_to_date = statuses
+        .iter()
+        .all(|status| matches!(status, PushStatus::UpToDate));
+    if all_up_to_date && !porcelain {
+        eprintln!("Everything up-to-date");
+        return;
+    }
+    let mut lines = vec![format!("To {url}")];
+    let mut hints = BTreeSet::new();
+    let rejected = |status: &PushStatus| {
+        matches!(
+            status,
+            PushStatus::Rejected(_) | PushStatus::RemoteRejected(_)
+        )
+    };
+    // Rejections are listed after everything else.
+    let ordered = updates
+        .iter()
+        .zip(statuses)
+        .filter(|(_, status)| !rejected(status))
+        .chain(
+            updates
+                .iter()
+                .zip(statuses)
+                .filter(|(_, status)| rejected(status)),
+        );
+    for (update, status) in ordered {
+        let label = labels.get(&update.name).map_or("", String::as_str);
+        let old = remote.get(&update.name).copied();
+        let (flag, summary, reason) = match status {
+            PushStatus::UpToDate => ('=', "[up to date]".to_owned(), None),
+            PushStatus::Rejected(reason) => {
+                hints.insert(*reason);
+                ('!', "[rejected]".to_owned(), Some((*reason).to_owned()))
+            }
+            PushStatus::RemoteRejected(reason) => {
+                ('!', "[remote rejected]".to_owned(), Some(reason.clone()))
+            }
+            PushStatus::Pushed => match (old, update.new) {
+                (_, None) => ('-', "[deleted]".to_owned(), None),
+                (None, Some(_)) => {
+                    let kind = if update.name.starts_with("refs/heads/") {
+                        "[new branch]"
+                    } else if update.name.starts_with("refs/tags/") {
+                        "[new tag]"
+                    } else {
+                        "[new reference]"
+                    };
+                    ('*', kind.to_owned(), None)
+                }
+                (Some(old), Some(new))
+                    if ori_core::transport::is_ancestor(repo, old, new).unwrap_or(false) =>
+                {
+                    (
+                        ' ',
+                        format!("{}..{}", abbreviate(old), abbreviate(new)),
+                        None,
+                    )
+                }
+                (Some(old), Some(new)) => (
+                    '+',
+                    format!("{}...{}", abbreviate(old), abbreviate(new)),
+                    Some("forced update".to_owned()),
+                ),
+            },
+        };
+        let reason = reason
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default();
+        if porcelain {
+            lines.push(format!(
+                "{flag}\t{label}:{}\t{summary}{reason}",
+                update.name
+            ));
+        } else if matches!(status, PushStatus::UpToDate) {
+            continue;
+        } else if update.new.is_none() && flag == '-' {
+            lines.push(format!(" - {summary:<17} {}", short_ref(&update.name)));
+        } else {
+            lines.push(format!(
+                " {flag} {summary:<17} {} -> {}{reason}",
+                short_ref(label),
+                short_ref(&update.name)
+            ));
+        }
+    }
+    if porcelain {
+        lines.push("Done".to_owned());
+        for line in lines {
+            println!("{line}");
+        }
+    } else {
+        for line in lines {
+            eprintln!("{line}");
+        }
+    }
+    if statuses.iter().any(rejected) {
+        eprintln!("error: failed to push some refs to '{url}'");
+    }
+    if hints.contains("non-fast-forward") {
+        eprintln!(
+            "hint: Updates were rejected because the tip of your current branch is behind\nhint: its remote counterpart. If you want to integrate the remote changes,\nhint: use 'git pull' before pushing again.\nhint: See the 'Note about fast-forwards' in 'git push --help' for details."
+        );
+    }
+    if hints.contains("fetch first") {
+        eprintln!(
+            "hint: Updates were rejected because the remote contains work that you do not\nhint: have locally. This is usually caused by another repository pushing to\nhint: the same ref. If you want to integrate the remote changes, use\nhint: 'git pull' before pushing again.\nhint: See the 'Note about fast-forwards' in 'git push --help' for details."
+        );
+    }
+    if hints.contains("already exists") {
+        eprintln!("hint: Updates were rejected because the tag already exists in the remote.");
+    }
+}
+
 fn check_push_submodules(repo: &Repository) -> Result<()> {
     let root = repo
         .worktree
