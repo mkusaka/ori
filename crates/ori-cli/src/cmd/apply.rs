@@ -13,6 +13,7 @@ use ori_core::index::{EntryFlags, IndexEntry};
 use ori_core::merge_file::{self, ConflictStyle, Favor, MergeOptions};
 use ori_core::object::{GitObject, ObjectKind};
 use ori_core::repo::Repository;
+use ori_core::whitespace::WhitespaceRule;
 use ori_core::worktree::{WorktreeConversion, os_bytes, require_worktree, worktree_path};
 use ori_core::{Error, Result};
 
@@ -140,7 +141,13 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         let bytes = fs::read(path)?;
         patch.extend_from_slice(&bytes);
     }
-    apply_patch(parsed, &patch)
+    // ponytail: several patch files are named after the first one in
+    // whitespace messages, with line numbers counted across all of them.
+    let name = parsed.arguments.first().map_or_else(
+        || "<stdin>".to_owned(),
+        |arg| arg.to_string_lossy().into_owned(),
+    );
+    apply_patch(parsed, &patch, Some(&name))
 }
 
 pub(super) fn patch_already_applied(patch: &[u8]) -> Result<bool> {
@@ -152,14 +159,15 @@ pub(super) fn patch_already_applied(patch: &[u8]) -> Result<bool> {
     }
     for file in files {
         let current = fs::read(worktree_path(&root, &file.path)).unwrap_or_default();
-        if apply_hunks(&current, &file.hunks, false).is_err() {
+        if apply_hunks(&current, &file.hunks, false, true).is_err() {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8]) -> Result<()> {
+/// `name` labels whitespace complaints; without one they are not checked.
+pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8], name: Option<&str>) -> Result<()> {
     if patch.is_empty() {
         return Err(Error::Exit(
             128,
@@ -175,16 +183,25 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8]) -> Result<()> {
         .value("directory")
         .map(PathBuf::from)
         .unwrap_or_default();
-    let files = parse_patch(patch, reverse, strip, &directory)?;
+    let mut files = parse_patch(patch, reverse, strip, &directory)?;
     if files.is_empty() {
         return Err(Error::Exit(
             128,
             "error: No valid patches in input\n".into(),
         ));
     }
+    let whitespace_failure = match name {
+        Some(name) => check_whitespace(&parsed, &mut files, name)?,
+        None => None,
+    };
     let stat_mode = parsed.is_set("stat") || parsed.is_set("numstat") || parsed.is_set("summary");
     if stat_mode {
         print_stats(&files, parsed.is_set("numstat"), parsed.is_set("summary"));
+    }
+    if let Some(failure) = whitespace_failure {
+        return Err(failure);
+    }
+    if stat_mode {
         return Ok(());
     }
     let repo = Repository::discover()?;
@@ -270,18 +287,6 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8]) -> Result<()> {
             )?;
             continue;
         }
-        if !parsed.is_set("unidiff-zero")
-            && !parsed.is_set("3way")
-            && file
-                .hunks
-                .iter()
-                .any(|h| !h.lines.iter().any(|(kind, _)| *kind == b' '))
-        {
-            return Err(Error::Exit(
-                1,
-                format!("error: patch failed: {}\n", String::from_utf8_lossy(&path)),
-            ));
-        }
         let result = if let Some((is_delta, binary)) = &file.binary {
             if *is_delta {
                 ori_core::packfile::apply_delta(&current, binary).map_err(|_| {
@@ -298,6 +303,7 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8]) -> Result<()> {
                 &current,
                 &file.hunks,
                 parsed.is_set("ignore-whitespace") || parsed.is_set("ignore-space-change"),
+                parsed.is_set("unidiff-zero"),
             ) {
                 Ok(result) => result,
                 Err(_) if parsed.is_set("3way") && file.base_oid.is_some() => {
@@ -397,6 +403,134 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WhitespaceAction {
+    Nowarn,
+    Warn,
+    Fix,
+    Error,
+    ErrorAll,
+}
+
+/// Report the whitespace problems added lines carry, fixing them under
+/// `--whitespace=fix`. Returns the error to stop with under `error` modes.
+fn check_whitespace(
+    parsed: &ParsedArgs,
+    files: &mut [FilePatch],
+    name: &str,
+) -> Result<Option<Error>> {
+    let repo = Repository::discover().ok();
+    let config = Config::read_all(repo.as_ref())?;
+    let requested = parsed
+        .value("whitespace")
+        .map(|value| value.to_string_lossy().into_owned())
+        .or_else(|| config.value("apply.whitespace").map(str::to_owned));
+    let action = match requested.as_deref().unwrap_or("warn") {
+        "nowarn" => WhitespaceAction::Nowarn,
+        "warn" => WhitespaceAction::Warn,
+        "fix" | "strip" => WhitespaceAction::Fix,
+        "error" => WhitespaceAction::Error,
+        "error-all" => WhitespaceAction::ErrorAll,
+        other => {
+            return Err(Error::fatal(format!(
+                "unrecognized whitespace option '{other}'"
+            )));
+        }
+    };
+    if action == WhitespaceAction::Nowarn {
+        return Ok(None);
+    }
+    let configured = match config.value("core.whitespace") {
+        Some(value) => WhitespaceRule::parse(value)?,
+        None => WhitespaceRule::default(),
+    };
+    let root = repo
+        .as_ref()
+        .and_then(|repo| repo.worktree.clone())
+        .unwrap_or_default();
+    let git_dir = repo
+        .as_ref()
+        .map(|repo| repo.git_dir.clone())
+        .unwrap_or_default();
+    let attribute_files = ApplyAttributeFiles {
+        root: &root,
+        git_dir: &git_dir,
+    };
+    let (mut lines, mut shown) = (0usize, 0usize);
+    for file in files.iter_mut() {
+        let attributes = check_attributes(
+            &attribute_files,
+            &file.path,
+            &[b"whitespace"],
+            &AttributeOptions::default(),
+        );
+        let rule = match attributes.get(b"whitespace".as_slice()) {
+            Some(AttributeValue::Set) => WhitespaceRule::all(configured.tab_width),
+            Some(AttributeValue::Unset) => WhitespaceRule::none(),
+            Some(AttributeValue::Value(value)) => {
+                WhitespaceRule::parse(&String::from_utf8_lossy(value))?
+            }
+            _ => configured,
+        };
+        for hunk in &mut file.hunks {
+            for ((kind, data), number) in hunk.lines.iter_mut().zip(&hunk.line_numbers) {
+                if *kind != b'+' {
+                    continue;
+                }
+                let newline = data.ends_with(b"\n");
+                let content = &data[..data.len() - usize::from(newline)];
+                let errors = rule.line_errors(content);
+                if errors.is_empty() {
+                    continue;
+                }
+                lines += 1;
+                if action == WhitespaceAction::ErrorAll || shown < 5 {
+                    shown += 1;
+                    eprintln!(
+                        "{name}:{number}: {}.\n{}",
+                        errors.join(", "),
+                        String::from_utf8_lossy(content)
+                    );
+                }
+                if action == WhitespaceAction::Fix {
+                    let mut fixed = rule.fix_line(content);
+                    if newline {
+                        fixed.push(b'\n');
+                    }
+                    *data = fixed;
+                }
+            }
+        }
+    }
+    if lines == 0 {
+        return Ok(None);
+    }
+    let squelched = lines - shown;
+    if squelched > 0 {
+        let plural = if squelched == 1 { "" } else { "s" };
+        eprintln!("warning: squelched {squelched} whitespace error{plural}");
+    }
+    let (noun, verb) = if lines == 1 {
+        ("line", "adds")
+    } else {
+        ("lines", "add")
+    };
+    Ok(match action {
+        WhitespaceAction::Error | WhitespaceAction::ErrorAll => Some(Error::Exit(
+            128,
+            format!("error: {lines} {noun} {verb} whitespace errors."),
+        )),
+        WhitespaceAction::Fix => {
+            eprintln!("warning: {lines} {noun} applied after fixing whitespace errors.");
+            None
+        }
+        _ => {
+            eprintln!("warning: {lines} {noun} {verb} whitespace errors.");
+            None
+        }
+    })
+}
+
 fn apply_favor(repo: &Repository, root: &Path, path: &[u8], parsed: &ParsedArgs) -> Result<Favor> {
     if parsed.is_set("ours") {
         return Ok(Favor::Ours);
@@ -476,7 +610,7 @@ fn apply_threeway(
         })?;
         Vec::new()
     };
-    let patched = apply_hunks(&base_data, &file.hunks, false).map_err(|_| {
+    let patched = apply_hunks(&base_data, &file.hunks, false, true).map_err(|_| {
         Error::Exit(
             1,
             format!(
@@ -598,6 +732,8 @@ struct Hunk {
     old_start: usize,
     old_count: usize,
     lines: Vec<(u8, Vec<u8>)>,
+    /// The patch input line each entry of `lines` came from.
+    line_numbers: Vec<usize>,
 }
 fn parse_patch(
     input: &[u8],
@@ -607,8 +743,38 @@ fn parse_patch(
 ) -> Result<Vec<FilePatch>> {
     let lines = input.split_inclusive(|b| *b == b'\n').collect::<Vec<_>>();
     let mut files = Vec::<FilePatch>::new();
+    let full_path = |selected: Vec<u8>| {
+        let mut full = if directory.as_os_str().is_empty() {
+            selected
+        } else {
+            let mut v = os_bytes(directory.as_os_str()).to_vec();
+            if !v.is_empty() {
+                v.push(b'/');
+            }
+            v.extend_from_slice(&selected);
+            v
+        };
+        if full.starts_with(b"b/") {
+            full.drain(..2);
+        }
+        full
+    };
+    // A git header whose two names disagree without a rename names nothing;
+    // the ---/+++ lines name the file instead.
+    let mut name_from_markers = false;
     let mut i = 0;
     while i < lines.len() {
+        let marker = if reverse { &b"--- "[..] } else { &b"+++ "[..] };
+        if name_from_markers && lines[i].starts_with(marker) {
+            name_from_markers = false;
+            let name = lines[i][4..].strip_suffix(b"\n").unwrap_or(&lines[i][4..]);
+            let name = name.split(|b| *b == b'\t').next().unwrap_or(name);
+            if name != b"/dev/null"
+                && let Some(file) = files.last_mut()
+            {
+                file.path = full_path(strip_name(name, strip));
+            }
+        }
         if lines[i].starts_with(b"diff --git ") {
             let p = lines[i][11..]
                 .strip_suffix(b"\n")
@@ -618,22 +784,10 @@ fn parse_patch(
             if p.len() >= 2 {
                 let old = strip_name(p[0], strip);
                 let new = strip_name(p[1], strip);
+                name_from_markers = old != new;
                 let selected = if reverse { old } else { new };
-                let mut full = if directory.as_os_str().is_empty() {
-                    selected.clone()
-                } else {
-                    let mut v = os_bytes(directory.as_os_str()).to_vec();
-                    if !v.is_empty() {
-                        v.push(b'/');
-                    }
-                    v.extend_from_slice(&selected);
-                    v
-                };
-                if full.starts_with(b"b/") {
-                    full.drain(..2);
-                }
                 files.push(FilePatch {
-                    path: full,
+                    path: full_path(selected),
                     hunks: Vec::new(),
                     binary: None,
                     base_oid: None,
@@ -714,6 +868,7 @@ fn parse_patch(
                 old_start: if reverse { new_start } else { old_start },
                 old_count: if reverse { new_count } else { old_count },
                 lines: Vec::new(),
+                line_numbers: Vec::new(),
             };
             i += 1;
             while i < lines.len()
@@ -735,6 +890,7 @@ fn parse_patch(
                     .filter(|b| matches!(b, b' ' | b'+' | b'-'))
                 {
                     let mut data = line[1..].to_vec();
+                    h.line_numbers.push(i + 1);
                     if reverse && kind == b'+' {
                         h.lines.push((b'-', data));
                     } else if reverse && kind == b'-' {
@@ -846,10 +1002,13 @@ fn parse_hunk_header(line: &[u8]) -> Result<(usize, usize, usize, usize)> {
         nc.parse().map_err(|_| Error::fatal("malformed patch"))?,
     ))
 }
+/// Without `--unidiff-zero`, a hunk with no leading context must apply at
+/// the start of the file and one with no trailing context at its end.
 fn apply_hunks(
     original: &[u8],
     hunks: &[Hunk],
     ignore_space: bool,
+    unidiff_zero: bool,
 ) -> std::result::Result<Vec<u8>, ()> {
     let source = original
         .split_inclusive(|b| *b == b'\n')
@@ -889,6 +1048,11 @@ fn apply_hunks(
             }
         }
         if consumed != h.old_count {
+            return Err(());
+        }
+        let leading = h.lines.first().is_some_and(|(kind, _)| *kind == b' ');
+        let trailing = h.lines.last().is_some_and(|(kind, _)| *kind == b' ');
+        if !unidiff_zero && (!leading && at != 0 || !trailing && cursor != source.len()) {
             return Err(());
         }
     }

@@ -90,7 +90,7 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
             options: vec![option("index", None)],
             ..ParsedArgs::default()
         };
-        if let Err(error) = super::apply::apply_patch(apply_args, &mail.patch) {
+        if let Err(error) = super::apply::apply_patch(apply_args, &mail.patch, None) {
             if !parsed.is_set("3way") || !super::apply::patch_already_applied(&mail.patch)? {
                 return Err(error);
             }

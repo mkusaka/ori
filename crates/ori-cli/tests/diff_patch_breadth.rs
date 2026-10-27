@@ -241,3 +241,76 @@ fn log_root_diff_follows_log_showroot() {
     twin.both("repo", &["log", "--root", "--stat", "--first-parent"]);
     twin.both("repo", &["show", "--stat", "HEAD~2"]);
 }
+
+const WHITESPACE_SAMPLE: &str = "An SP in an ordinary line\tand a HT.
+\tA HT (%).
+ \tA SP and a HT (@%).
+ \t A SP, a HT and a SP (@%).
+       Seven SP.
+        Eight SP (#).
+       \tSeven SP and a HT (@%).
+        \tEight SP and a HT (@#%).
+        \t Eight SP, a HT and a SP (@#%).
+                Sixteen SP (#=).
+     a  Five SP, a non WS, two SP.
+A line with a (!) trailing SP 
+A line with a (!) trailing HT\t
+";
+
+fn whitespace_patch() -> Twin {
+    let twin = Twin::new();
+    twin.fixture("", &["init", "-q", "-b", "main", "repo"]);
+    twin.write("repo/target", "");
+    twin.fixture("repo", &["add", "target"]);
+    twin.write("repo/target", WHITESPACE_SAMPLE);
+    twin.write("repo/patch", whitespace_patch_text());
+    twin
+}
+
+fn whitespace_patch_text() -> String {
+    let mut patch = String::from(
+        "diff --git a/target b/target\nindex e69de29..0000000 100644\n--- a/target\n+++ b/target\n",
+    );
+    let lines = WHITESPACE_SAMPLE.lines().count();
+    patch.push_str(&format!("@@ -0,0 +1,{lines} @@\n"));
+    for line in WHITESPACE_SAMPLE.lines() {
+        patch.push('+');
+        patch.push_str(line);
+        patch.push('\n');
+    }
+    patch
+}
+
+#[test]
+fn apply_reports_and_fixes_whitespace_by_rule() {
+    let twin = whitespace_patch();
+    for rule in [
+        None,
+        Some("-trailing,-space,-indent,tab"),
+        Some("indent,tabwidth=16"),
+        Some("trailing,space,indent,-tab"),
+    ] {
+        for action in ["warn", "error", "error-all", "fix", "nowarn"] {
+            twin.write("repo/target", "");
+            let whitespace = format!("--whitespace={action}");
+            let mut args = Vec::new();
+            let config;
+            if let Some(rule) = rule {
+                config = format!("core.whitespace={rule}");
+                args.extend(["-c", config.as_str()]);
+            }
+            args.extend(["apply", whitespace.as_str(), "patch"]);
+            twin.both("repo", &args);
+            twin.assert_same_state("repo");
+        }
+    }
+    twin.write("repo/.gitattributes", "target -whitespace\n");
+    twin.write("repo/target", "");
+    twin.both("repo", &["apply", "--whitespace=error-all", "patch"]);
+}
+
+#[test]
+fn format_patch_keeps_index_modes_beside_a_new_file() {
+    let twin = merged_tree_history();
+    twin.both("repo", &["format-patch", "--stdout", "-1", "side"]);
+}

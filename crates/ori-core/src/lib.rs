@@ -31,6 +31,7 @@ pub mod status;
 pub mod transport;
 pub mod tree_diff;
 pub mod walk;
+pub mod whitespace;
 pub mod wildmatch;
 pub mod worktree;
 

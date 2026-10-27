@@ -16,6 +16,7 @@ use ori_core::pathspec::{GlobalPathspecFlags, Pathspec};
 use ori_core::repo::Repository;
 use ori_core::tree_diff::{self, ChangeKind, DiffChange, DiffEntry};
 use ori_core::walk::{EntryKind, WalkOptions, walk_worktree};
+use ori_core::whitespace::WhitespaceRule;
 use ori_core::worktree::{os_bytes, worktree_path};
 use ori_core::{Error, ObjectId, Result};
 
@@ -2180,27 +2181,10 @@ fn occurrences(haystack: &[u8], needle: &[u8]) -> usize {
 }
 fn check_whitespace(repo: &Repository, changes: &[DiffChange]) -> Result<Vec<u8>> {
     let config = ori_core::config::Config::read_all(Some(repo))?;
-    let mut rules = WhitespaceRules::default();
-    if let Some(value) = config.value("core.whitespace") {
-        for field in value
-            .split(',')
-            .map(str::trim)
-            .filter(|field| !field.is_empty())
-        {
-            if let Some(disabled) = field.strip_prefix('-') {
-                rules.set(disabled, false);
-            } else if let Some(width) = field.strip_prefix("tabwidth=") {
-                rules.tab_width = width.parse().unwrap_or(8).max(1);
-            } else {
-                rules.set(field, true);
-            }
-        }
-    }
-    if rules.indent_with_non_tab && rules.tab_in_indent {
-        return Err(Error::fatal(
-            "tab-in-indent and indent-with-non-tab are mutually exclusive",
-        ));
-    }
+    let rules = match config.value("core.whitespace") {
+        Some(value) => WhitespaceRule::parse(value)?,
+        None => WhitespaceRule::default(),
+    };
     let mut out = Vec::new();
     for change in changes {
         let Some(new) = &change.new else { continue };
@@ -2227,13 +2211,14 @@ fn check_whitespace(repo: &Repository, changes: &[DiffChange]) -> Result<Vec<u8>
             }
             if patch_line.first() == Some(&b'+') && !patch_line.starts_with(b"+++") {
                 let line = &patch_line[1..];
-                if let Some(error) = whitespace_error(line, &rules) {
+                let errors = rules.line_errors(line);
+                if !errors.is_empty() {
                     out.extend_from_slice(
                         format!(
                             "{}:{}: {}.\n+",
                             String::from_utf8_lossy(&new.path),
                             line_no,
-                            error
+                            errors.join(", ")
                         )
                         .as_bytes(),
                     );
@@ -2260,74 +2245,6 @@ fn check_whitespace(repo: &Repository, changes: &[DiffChange]) -> Result<Vec<u8>
         }
     }
     Ok(out)
-}
-
-#[derive(Clone, Copy)]
-struct WhitespaceRules {
-    trailing: bool,
-    space_before_tab: bool,
-    indent_with_non_tab: bool,
-    tab_in_indent: bool,
-    tab_width: usize,
-}
-impl Default for WhitespaceRules {
-    fn default() -> Self {
-        Self {
-            trailing: true,
-            space_before_tab: true,
-            indent_with_non_tab: false,
-            tab_in_indent: false,
-            tab_width: 8,
-        }
-    }
-}
-impl WhitespaceRules {
-    fn set(&mut self, name: &str, enabled: bool) {
-        match name {
-            "trailing-space" | "blank-at-eol" | "blank-at-eof" => self.trailing = enabled,
-            "space-before-tab" => self.space_before_tab = enabled,
-            "indent-with-non-tab" => self.indent_with_non_tab = enabled,
-            "tab-in-indent" => self.tab_in_indent = enabled,
-            _ => {}
-        }
-    }
-}
-fn whitespace_error(line: &[u8], rules: &WhitespaceRules) -> Option<&'static str> {
-    if rules.trailing && line.last().is_some_and(|byte| matches!(byte, b' ' | b'\t')) {
-        return Some("trailing whitespace");
-    }
-    let indent_len = line
-        .iter()
-        .take_while(|byte| matches!(byte, b' ' | b'\t'))
-        .count();
-    let indent = &line[..indent_len];
-    if rules.space_before_tab {
-        let mut saw_space = false;
-        for byte in indent {
-            if *byte == b' ' {
-                saw_space = true;
-            }
-            if *byte == b'\t' && saw_space {
-                return Some("space before tab in indent");
-            }
-        }
-    }
-    if rules.tab_in_indent && indent.contains(&b'\t') {
-        return Some("tab in indent");
-    }
-    if rules.indent_with_non_tab && indent.contains(&b' ') {
-        let columns = indent.iter().fold(0, |columns, byte| {
-            if *byte == b'\t' {
-                (columns / rules.tab_width + 1) * rules.tab_width
-            } else {
-                columns + 1
-            }
-        });
-        if columns >= rules.tab_width {
-            return Some("indent with spaces");
-        }
-    }
-    None
 }
 
 fn submodule_worktree_notes(repo: &Repository, ignore: &str) -> Result<Vec<u8>> {

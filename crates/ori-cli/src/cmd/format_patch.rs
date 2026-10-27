@@ -475,24 +475,7 @@ fn render_patch(
     }
     let mut diff_options = RenderOptions::default();
     diff_options.disable_color();
-    let mut diff = diff::render_commit_diff(repo, commit, &diff_options, &[])?;
-    if diff
-        .split(|b| *b == b'\n')
-        .any(|l| l.starts_with(b"new file mode "))
-    {
-        diff = diff
-            .split_inclusive(|b| *b == b'\n')
-            .flat_map(|line| {
-                if line.starts_with(b"index ") {
-                    line.strip_suffix(b" 100644\n")
-                        .map(|s| [s, b"\n"].concat())
-                        .unwrap_or_else(|| line.to_vec())
-                } else {
-                    line.to_vec()
-                }
-            })
-            .collect();
-    }
+    let diff = diff::render_commit_diff(repo, commit, &diff_options, &[])?;
     if !no_stat {
         let (stat, summary) = diffstat(&diff);
         if !stat.is_empty() {
