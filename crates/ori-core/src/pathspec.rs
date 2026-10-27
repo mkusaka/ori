@@ -142,6 +142,15 @@ impl Pathspec {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
+
+    /// The resolved positive patterns, or `None` when any of them is a wildcard.
+    pub fn literal_patterns(&self) -> Option<Vec<&[u8]>> {
+        self.items
+            .iter()
+            .filter(|item| !item.negative)
+            .map(|item| (!item.wildcard).then_some(item.pattern.as_slice()))
+            .collect()
+    }
 }
 
 fn parse_item(original: &[u8], global: GlobalPathspecFlags) -> Result<Item> {

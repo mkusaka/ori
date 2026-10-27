@@ -112,6 +112,7 @@ pub(super) const OPTIONS: &[Opt] = &[
     spec(None, "ignore-submodules", ValueKind::Optional),
     spec(None, "output", ValueKind::Required),
     spec(None, "line-prefix", ValueKind::Required),
+    spec(None, "max-depth", ValueKind::Required),
 ];
 
 const fn spec(short: Option<char>, long: &'static str, value: ValueKind) -> Opt {
@@ -324,6 +325,95 @@ struct Parsed {
     break_rewrites: bool,
     revisions: Vec<String>,
     paths: Vec<Vec<u8>>,
+    /// `--max-depth`; negative values mean no limit.
+    max_depth: Option<usize>,
+    depth_limit: Option<DepthLimit>,
+}
+
+/// `--max-depth`: tree diffs stop descending this many directory levels below
+/// the shallowest pathspec covering a directory (below each top-level entry
+/// when no pathspec is given) and report the boundary tree itself.
+#[derive(Clone, Debug)]
+struct DepthLimit {
+    max: usize,
+    specs: Vec<Vec<u8>>,
+}
+
+impl DepthLimit {
+    fn descends(&self, dir: &[u8]) -> bool {
+        let depth = |path: &[u8]| path.split(|byte| *byte == b'/').count();
+        if self.specs.is_empty() {
+            return depth(dir) - 1 < self.max;
+        }
+        let mut shallowest = None::<usize>;
+        for spec in &self.specs {
+            if spec.starts_with(dir) && spec.get(dir.len()) == Some(&b'/') {
+                return true;
+            }
+            if spec.is_empty() {
+                shallowest = Some(depth(dir) - 1);
+            } else if dir.starts_with(spec) && matches!(dir.get(spec.len()), None | Some(b'/')) {
+                let below = depth(dir) - depth(spec);
+                shallowest = Some(shallowest.map_or(below, |best| best.min(below)));
+            }
+        }
+        shallowest.is_none_or(|below| below < self.max)
+    }
+
+    fn collapse(
+        &self,
+        repo: &Repository,
+        changes: Vec<DiffChange>,
+        old: Option<&str>,
+        new: &str,
+    ) -> Result<Vec<DiffChange>> {
+        let old = old
+            .map(|name| ori_core::revision::resolve(repo, name))
+            .transpose()?;
+        let new = ori_core::revision::resolve(repo, new)?;
+        let tree_at = |side: Option<ObjectId>, dir: &[u8]| -> Result<Option<DiffEntry>> {
+            let Some(side) = side else { return Ok(None) };
+            Ok(tree_diff::tree_entry_oid(repo, side, dir)?
+                .filter(|(_, mode, _)| mode & 0o170000 == 0o040000)
+                .map(|(path, mode, oid)| DiffEntry {
+                    path,
+                    mode,
+                    oid,
+                    data: Vec::new(),
+                }))
+        };
+        let mut out: Vec<DiffChange> = Vec::with_capacity(changes.len());
+        for change in changes {
+            let path = change.path();
+            let boundary = path
+                .iter()
+                .enumerate()
+                .filter(|(_, byte)| **byte == b'/')
+                .map(|(at, _)| &path[..at])
+                .find(|dir| !self.descends(dir));
+            let Some(dir) = boundary else {
+                out.push(change);
+                continue;
+            };
+            if out.last().is_some_and(|last| last.path() == dir) {
+                continue;
+            }
+            let (before, after) = (tree_at(old, dir)?, tree_at(Some(new), dir)?);
+            let kind = match (&before, &after) {
+                (Some(_), Some(_)) => ChangeKind::Modified,
+                (None, Some(_)) => ChangeKind::Added,
+                (Some(_), None) => ChangeKind::Deleted,
+                (None, None) => continue,
+            };
+            out.push(DiffChange {
+                kind,
+                old: before,
+                new: after,
+                similarity: None,
+            });
+        }
+        Ok(out)
+    }
 }
 
 fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
@@ -576,6 +666,15 @@ fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
                         out.render.explicit_format = true;
                         out.render.dirstat = Some(format!("files,{}", value.unwrap_or("")));
                     }
+                    "max-depth" => {
+                        let depth = value.and_then(|v| v.parse::<i64>().ok()).ok_or_else(|| {
+                            Error::Usage(format!(
+                                "error: invalid value for '--max-depth': '{}'",
+                                value.unwrap_or("")
+                            ))
+                        })?;
+                        out.max_depth = usize::try_from(depth).ok();
+                    }
                     "cumulative" => out
                         .render
                         .dirstat
@@ -746,6 +845,44 @@ fn execute(args: ParsedArgs, default: Format, command: Command) -> Result<()> {
     }
     let repo = Repository::discover()?;
     classify_positionals(&mut parsed, command, &repo);
+    if let Some(max) = parsed.max_depth {
+        let (prefix, root) = repo_prefix(&repo);
+        let spec = Pathspec::parse(
+            &parsed.paths,
+            &prefix,
+            &root,
+            GlobalPathspecFlags::from_environment(),
+        )?;
+        let Some(specs) = spec.literal_patterns() else {
+            return Err(Error::fatal(
+                "max-depth cannot be used with wildcard pathspecs",
+            ));
+        };
+        let unsupported = match command {
+            Command::Tree => None,
+            Command::Files => Some("worktree"),
+            Command::Index => Some("index"),
+            Command::Diff if parsed.cached => Some("index"),
+            Command::Diff => match parsed.revisions.as_slice() {
+                [] => Some("worktree"),
+                [range] if range.contains("..") => None,
+                [_] => Some("index"),
+                _ => None,
+            },
+        };
+        if let Some(side) = unsupported {
+            return Err(Error::fatal(format!(
+                "max-depth is not supported for {side} diffs"
+            )));
+        }
+        parsed.depth_limit = Some(DepthLimit {
+            max,
+            specs: specs
+                .into_iter()
+                .map(|spec| spec.strip_suffix(b"/").unwrap_or(spec).to_vec())
+                .collect(),
+        });
+    }
     apply_diff_config(&repo, &mut parsed.render)?;
     if !parsed.render.abbrev_explicit {
         parsed.render.abbrev = repo.abbreviation_length()?;
@@ -1218,10 +1355,10 @@ fn compare_diff(
     {
         let left = if left.is_empty() { "HEAD" } else { left };
         let right = if right.is_empty() { "HEAD" } else { right };
-        return compare_revision_operands(repo, left, right);
+        return compare_revision_operands(repo, parsed, left, right);
     }
     if parsed.revisions.len() >= 2 {
-        return compare_revision_operands(repo, &parsed.revisions[0], &parsed.revisions[1]);
+        return compare_revision_operands(repo, parsed, &parsed.revisions[0], &parsed.revisions[1]);
     }
     if let Some(rev) = parsed.revisions.first() {
         if is_treeish(repo, rev) {
@@ -1277,18 +1414,13 @@ fn compare_tree_command(repo: &Repository, parsed: &Parsed) -> Result<Vec<DiffCh
         for line in input.lines() {
             let pair = line.split_whitespace().collect::<Vec<_>>();
             if pair.len() >= 2 {
-                let a = tree_diff::tree_snapshot(repo, pair[0])?;
-                let b = tree_diff::tree_snapshot(repo, pair[1])?;
-                output.extend(tree_diff::compare(&a, &b));
+                output.extend(compare_trees(repo, parsed, Some(pair[0]), pair[1])?);
             }
         }
         return Ok(output);
     }
     if revisions.len() >= 2 {
-        return Ok(tree_diff::compare(
-            &tree_diff::tree_snapshot(repo, &revisions[0])?,
-            &tree_diff::tree_snapshot(repo, &revisions[1])?,
-        ));
+        return compare_trees(repo, parsed, Some(&revisions[0]), &revisions[1]);
     }
     let Some(rev) = revisions.first() else {
         return Err(usage("diff-tree requires a tree-ish"));
@@ -1303,23 +1435,34 @@ fn compare_tree_command(repo: &Repository, parsed: &Parsed) -> Result<Vec<DiffCh
     if let Some(commit) = commit {
         if commit.parents.is_empty() {
             if parsed.root {
-                let empty = BTreeMap::new();
-                return Ok(tree_diff::compare(
-                    &empty,
-                    &tree_diff::tree_snapshot(repo, rev)?,
-                ));
+                return compare_trees(repo, parsed, None, rev);
             }
             return Ok(Vec::new());
         }
-        let after = tree_diff::tree_snapshot(repo, rev)?;
         let mut output = Vec::new();
         for parent in commit.parents {
-            let before = tree_diff::tree_snapshot(repo, &parent.to_hex())?;
-            output.extend(tree_diff::compare(&before, &after));
+            output.extend(compare_trees(repo, parsed, Some(&parent.to_hex()), rev)?);
         }
         Ok(output)
     } else {
         Err(Error::fatal("diff-tree requires a tree-ish"))
+    }
+}
+
+fn compare_trees(
+    repo: &Repository,
+    parsed: &Parsed,
+    old: Option<&str>,
+    new: &str,
+) -> Result<Vec<DiffChange>> {
+    let before = match old {
+        Some(name) => tree_diff::tree_snapshot(repo, name)?,
+        None => BTreeMap::new(),
+    };
+    let changes = tree_diff::compare(&before, &tree_diff::tree_snapshot(repo, new)?);
+    match &parsed.depth_limit {
+        Some(limit) => limit.collapse(repo, changes, old, new),
+        None => Ok(changes),
     }
 }
 
@@ -1355,6 +1498,7 @@ fn revision_diff_snapshot(repo: &Repository, name: &str) -> Result<BTreeMap<Vec<
 
 fn compare_revision_operands(
     repo: &Repository,
+    parsed: &Parsed,
     old_name: &str,
     new_name: &str,
 ) -> Result<Vec<DiffChange>> {
@@ -1371,7 +1515,11 @@ fn compare_revision_operands(
     }
     let old = revision_diff_snapshot(repo, old_name)?;
     let new = revision_diff_snapshot(repo, new_name)?;
-    Ok(tree_diff::compare(&old, &new))
+    let changes = tree_diff::compare(&old, &new);
+    match &parsed.depth_limit {
+        Some(limit) => limit.collapse(repo, changes, Some(old_name), new_name),
+        None => Ok(changes),
+    }
 }
 
 fn maybe_tree_snapshot(repo: &Repository, name: &str) -> Result<BTreeMap<Vec<u8>, DiffEntry>> {
@@ -1880,7 +2028,7 @@ fn effective_change(change: &DiffChange, options: &RenderOptions) -> bool {
     let (Some(old), Some(new)) = (&change.old, &change.new) else {
         return true;
     };
-    if old.mode != new.mode {
+    if old.mode != new.mode || old.mode & 0o170000 == 0o040000 {
         return true;
     }
     let engine = DiffOptions {
@@ -2132,6 +2280,19 @@ fn render_changes_with_hash(
     repo: Option<&Repository>,
 ) -> Result<Vec<u8>> {
     let mut output = Vec::new();
+    // Trees reach the queue only as `--max-depth` boundaries; they have no
+    // content to patch or count.
+    let files = changes
+        .iter()
+        .filter(|change| {
+            ![&change.old, &change.new]
+                .iter()
+                .any(|side| side.as_ref().is_some_and(|e| e.mode & 0o170000 == 0o040000))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let all = changes;
+    let changes = files.as_slice();
     match options.format {
         Format::Patch => {
             for (index, change) in changes.iter().enumerate() {
@@ -2149,7 +2310,7 @@ fn render_changes_with_hash(
             }
         }
         Format::Raw => {
-            for change in changes {
+            for change in all {
                 render_raw(&mut output, hash, change, options);
             }
             if options.patch {
@@ -2168,13 +2329,13 @@ fn render_changes_with_hash(
         }
         Format::Dirstat => render_dirstat(&mut output, changes, options),
         Format::NameOnly => {
-            for change in changes {
+            for change in all {
                 output.extend_from_slice(&quote_path(change.path(), options.nul));
                 output.push(if options.nul { 0 } else { b'\n' });
             }
         }
         Format::NameStatus => {
-            for change in changes {
+            for change in all {
                 output.push(change.kind.letter());
                 output.push(if options.nul { 0 } else { b'\t' });
                 output.extend_from_slice(&quote_path(change.path(), options.nul));
