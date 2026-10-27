@@ -209,15 +209,135 @@ fn diff_stat_uses_git_default_algorithm_for_reordered_repeated_blocks() {
 }
 
 #[test]
+fn diffstat_scales_each_nonzero_side_independently() {
+    let t = Twin::new();
+    let large = (0..1000)
+        .map(|line| format!("large {line}\n"))
+        .collect::<String>();
+    let small = (0..100)
+        .map(|line| format!("small {line}\n"))
+        .collect::<String>();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/large.txt", b"stable\n")
+        .write("repo/small.txt", b"before\n")
+        .fixture("repo", &["add", "."])
+        .fixture("repo", &["commit", "-q", "-m", "base"])
+        .write("repo/large.txt", format!("stable\n{large}"))
+        .write("repo/small.txt", small)
+        .fixture("repo", &["commit", "-qam", "scaled changes"])
+        .write("repo/large.txt", "stable\nlarge 0\n")
+        .write("repo/small.txt", "small 0\nsmall 1\nnew\n")
+        .fixture("repo", &["commit", "-qam", "mostly deletions"]);
+    t.both("repo", &["diff", "HEAD~2", "HEAD~", "--stat"]);
+    t.both("repo", &["diff", "HEAD~", "HEAD", "--stat"]);
+}
+
+#[test]
+fn diff_hunk_function_context_is_limited_to_eighty_bytes() {
+    for (function, expected) in [
+        (
+            format!("AB {}\n", "日".repeat(50)),
+            "AB ".len() + 25 * "日".len(),
+        ),
+        (format!("{} 日日\n", "x".repeat(78)), 79),
+    ] {
+        let t = Twin::new();
+        let mut original = function.into_bytes();
+        original.extend_from_slice(b"  B\n  C\n  D\n  E\n  F\n  G\n  H\n  I\n  J\n  K\n");
+        t.fixture("", &["init", "-q", "-b", "main", "repo"])
+            .write("repo/file", &original)
+            .fixture("repo", &["add", "file"])
+            .fixture("repo", &["commit", "-q", "-m", "base"]);
+        let changed = original
+            .windows(b"  E\n".len())
+            .position(|window| window == b"  E\n")
+            .unwrap();
+        original.splice(changed..changed + 4, b"  E changed\n".iter().copied());
+        t.write("repo/file", original);
+        let output = t.both("repo", &["diff"]);
+        let hunk = output
+            .stdout
+            .lines()
+            .find(|line| line.starts_with("@@"))
+            .unwrap();
+        let context = hunk.rsplit_once("@@ ").unwrap().1;
+        assert_eq!(context.len(), expected, "cut at 80 bytes: {context:?}");
+    }
+}
+
+#[test]
+fn log_mailmap_defaults_on_and_matches_email_case_insensitively() {
+    let t = Twin::new();
+    t.fixture("", &["init", "-q", "-b", "main", "repo"])
+        .write("repo/file", b"line\n")
+        .fixture("repo", &["add", "file"])
+        .fixture(
+            "repo",
+            &[
+                "commit",
+                "-q",
+                "-m",
+                "mailmapped author",
+                "--author=Johannes Schindelin <johannes.schindelin@gmx.de>",
+            ],
+        )
+        .write(
+            "repo/.mailmap",
+            b"Johannes Schindelin <Johannes.Schindelin@gmx.de> <JOHANNES.SCHINDELIN@GMX.DE>\n",
+        );
+
+    t.both("repo", &["log", "-1", "-p"]);
+    t.both("repo", &["log", "--format=%an <%ae>|%aN <%aE>"]);
+    t.both(
+        "repo",
+        &["log", "--use-mailmap", "--format=%an <%ae>|%aN <%aE>"],
+    );
+    t.both("repo", &["show", "-1"]);
+    t.both("repo", &["whatchanged", "-1", "-p"]);
+    t.both("repo", &["log", "--no-use-mailmap", "-1", "-p"]);
+    t.both("repo", &["-c", "log.mailmap=false", "log", "-1", "-p"]);
+    t.both("repo", &["blame", "file"]);
+    t.both("repo", &["shortlog", "-sne", "HEAD"]);
+}
+
+#[test]
 fn configured_abbreviation_is_shared_by_history_diff_and_describe() {
     let t = repository_with_merge();
     t.fixture("repo", &["config", "core.abbrev", "12"])
         .fixture("repo", &["tag", "v1"]);
     t.both("repo", &["log", "-1"]);
-    t.both("repo", &["log", "-1", "--format=%h"]);
+    t.both("repo", &["log", "-1", "--format=%h %p %t"]);
     t.both("repo", &["show", "--stat", "HEAD"]);
     t.both("repo", &["diff", "HEAD~", "HEAD"]);
     t.both("repo", &["describe", "--tags", "HEAD"]);
+    t.both("repo", &["branch", "-v"]);
+    t.both("repo", &["blame", "-L", "1,1", "--", "base"]);
+    t.both("repo", &["-c", "core.abbrev=no", "branch", "-v"]);
+    t.both("repo", &["-c", "core.abbrev=no", "blame", "base"]);
+}
+
+#[test]
+fn log_quiet_suppresses_only_the_default_diff() {
+    let t = repository_with_merge();
+    t.both("repo", &["show", "--quiet", "--format=%s", "HEAD"]);
+    t.both("repo", &["show", "--quiet", "--format=%s", "HEAD^"]);
+    t.both(
+        "repo",
+        &["show", "--quiet", "--stat", "--format=%s", "HEAD^"],
+    );
+    t.both("repo", &["log", "-q", "-1", "--format=%s"]);
+    t.both("repo", &["show", "--quiet", "HEAD"]);
+    t.both("repo", &["show", "-s", "HEAD"]);
+    t.both("repo", &["show", "--format=%s", "HEAD"]);
+    t.both("repo", &["show", "--oneline", "HEAD"]);
+}
+
+#[test]
+fn show_no_diff_merges_prints_merges_without_their_diff() {
+    let t = repository_with_merge();
+    t.both("repo", &["show", "--no-diff-merges", "HEAD", "HEAD^"]);
+    t.both("repo", &["show", "--no-diff-merges"]);
+    t.both("repo", &["show", "--diff-merges=off", "--format=%s"]);
 }
 
 #[test]

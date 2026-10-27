@@ -3553,24 +3553,24 @@ fn render_stat(out: &mut Vec<u8>, changes: &[DiffChange], opt: &RenderOptions) {
             let a = adds.parse::<usize>().unwrap_or(0);
             let d = dels.parse::<usize>().unwrap_or(0);
             let n = a + d;
-            let units = if n == 0 {
-                0
-            } else if max_value <= graph_width {
-                n
+            let (plus, minus) = if max_value <= graph_width {
+                (a, d)
             } else {
-                (n * graph_width / max_value).max(1).min(graph_width)
-            };
-            let minus = if d == 0 {
-                0
-            } else {
-                (units * d).checked_div(n).unwrap_or(0).max(1)
-            };
-            let plus = if a == 0 {
-                0
-            } else if d == 0 {
-                units
-            } else {
-                units.saturating_sub(minus).max(1)
+                let scale = |x: usize| {
+                    if x == 0 {
+                        0
+                    } else {
+                        1 + x * graph_width.saturating_sub(1) / max_value
+                    }
+                };
+                let total = scale(n);
+                if a < d {
+                    let plus = scale(a);
+                    (plus, total.saturating_sub(plus).max(usize::from(d > 0)))
+                } else {
+                    let minus = scale(d);
+                    (total.saturating_sub(minus).max(usize::from(a > 0)), minus)
+                }
             };
             (format!("{}{}", "+".repeat(plus), "-".repeat(minus)), n)
         };
@@ -4106,7 +4106,7 @@ pub fn log_render_options(parsed: &ParsedArgs, show: bool) -> Result<Option<Rend
             .options
             .iter()
             .all(|option| matches!(option.name.as_str(), "color" | "no-color")))
-        && !show
+        && (!show || parsed.is_set("quiet"))
     {
         return Ok(None);
     }
