@@ -2569,6 +2569,7 @@ fn fetch_remote(
             restrict_negotiation: !restriction_patterns.is_empty(),
             negotiation_algorithm: negotiation_algorithm.clone(),
             negotiate_only: parsed.is_set("negotiate-only"),
+            update_shallow: parsed.is_set("update-shallow"),
             ..FetchPackOptions::default()
         };
         if protocol_v2 {
@@ -2736,6 +2737,27 @@ fn fetch_remote(
         if !backfill.is_empty() {
             download(&backfill)?;
         }
+    }
+    if !result.new_shallow_roots.is_empty() {
+        let roots = result
+            .new_shallow_roots
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let mut kept = Vec::new();
+        for change in changes {
+            if let Some(RefValue::Oid(oid)) = &change.new_value
+                && !reachable_known_commits(repo, &[*oid])?.is_disjoint(&roots)
+            {
+                eprintln!(
+                    "warning: rejected {} because shallow roots are not allowed to be updated",
+                    change.name
+                );
+            } else {
+                kept.push(change);
+            }
+        }
+        changes = kept;
     }
     let prune = parsed.boolean("prune").unwrap_or_else(|| {
         config
@@ -4253,6 +4275,12 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
             negated: true,
         });
     }
+    // Cloning a shallow repository makes the clone shallow at the same roots.
+    fetch_options.push(super::options::ParsedOption {
+        name: "update-shallow".into(),
+        value: None,
+        negated: false,
+    });
     let fetch_opts = ParsedArgs {
         options: fetch_options,
         ..ParsedArgs::default()

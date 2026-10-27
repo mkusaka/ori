@@ -755,3 +755,32 @@ fn fetch_backfills_annotated_tags_on_history_the_client_already_has() {
     twin.both("one", &["fetch"]);
     twin.both("one", &["cat-file", "-t", "refs/tags/old"]);
 }
+
+#[test]
+fn fetch_from_a_shallow_repository_needs_update_shallow_for_new_roots() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-q", "-b", "main", "src"]);
+    for n in ["1", "2", "3"] {
+        twin.write("src/f", n)
+            .fixture("src", &["add", "f"])
+            .fixture("src", &["commit", "-q", "-m", n]);
+    }
+    twin.fixture(
+        ".",
+        &["clone", "-q", "--no-local", "--depth=1", "src", "shallow"],
+    )
+    .fixture(".", &["init", "-q", "-b", "main", "other"])
+    .write("other/x", "x")
+    .fixture("other", &["add", "x"])
+    .fixture("other", &["commit", "-q", "-m", "x"]);
+    let refspec = "refs/heads/*:refs/remotes/shallow/*";
+    twin.both("other", &["fetch", "../shallow/.git", refspec]);
+    twin.both("other", &["for-each-ref"]);
+    // Git also prints "error: Could not read <parent>" here; compare the result only.
+    let args = ["fetch", "--update-shallow", "../shallow/.git", refspec];
+    assert_eq!(
+        twin.candidate("other", &args).code,
+        twin.reference("other", &args).code
+    );
+    twin.assert_same_state("other");
+}

@@ -1154,6 +1154,9 @@ pub fn advertise_upload_pack(repo: &Repository, protocol_v2: bool) -> Result<Vec
                 ));
             }
         }
+        for oid in shallow_commits(repo) {
+            packets.push(Packet::Data(format!("shallow {oid}\n").into_bytes()));
+        }
     }
     packets.push(Packet::Flush);
     encode_packets(&packets)
@@ -1224,7 +1227,10 @@ pub fn parse_ref_advertisement(
                 .collect();
             data.truncate(nul);
         }
-        if data.starts_with(b"version ") || data.starts_with(b"# service=") {
+        if data.starts_with(b"version ")
+            || data.starts_with(b"# service=")
+            || data.starts_with(b"shallow ")
+        {
             continue;
         }
         let Some(space) = data.iter().position(|b| *b == b' ') else {
@@ -1279,6 +1285,20 @@ pub fn parse_ref_advertisement(
     Ok((refs, caps))
 }
 
+/// The `shallow <oid>` lines a shallow server appends to its v0 advertisement.
+fn advertised_shallow(bytes: &[u8], hash: HashKind) -> Result<Vec<ObjectId>> {
+    decode_packets(bytes)?
+        .into_iter()
+        .filter_map(|packet| match packet {
+            Packet::Data(data) => data
+                .strip_prefix(b"shallow ")
+                .map(|oid| String::from_utf8_lossy(oid).trim_end().to_owned()),
+            _ => None,
+        })
+        .map(|oid| ObjectId::from_hex(hash, &oid))
+        .collect()
+}
+
 fn parse_oid_text(text: &str, hash: HashKind) -> Result<ObjectId> {
     ObjectId::from_hex(hash, text)
 }
@@ -1313,13 +1333,29 @@ fn upload_pack_allows_want(
             && reachable_objects.contains(&want)
 }
 
-fn object_references(repo: &Repository, object: &GitObject) -> Result<Vec<ObjectId>> {
+/// Commits listed in `.git/shallow`: their parents are absent by design.
+pub fn shallow_commits(repo: &Repository) -> BTreeSet<ObjectId> {
+    fs::read_to_string(repo.git_dir.join("shallow"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| ObjectId::from_hex(repo.hash, line).ok())
+        .collect()
+}
+
+fn object_references(
+    repo: &Repository,
+    oid: &ObjectId,
+    object: &GitObject,
+    shallow: &BTreeSet<ObjectId>,
+) -> Result<Vec<ObjectId>> {
     match object.kind {
         ObjectKind::Blob => Ok(Vec::new()),
         ObjectKind::Commit => {
             let commit = Commit::parse(&object.data, repo.hash)?;
             let mut refs = vec![commit.tree];
-            refs.extend(commit.parents);
+            if !shallow.contains(oid) {
+                refs.extend(commit.parents);
+            }
             Ok(refs)
         }
         ObjectKind::Tree => Ok(Tree::parse(&object.data, repo.hash)?
@@ -1337,6 +1373,7 @@ fn collect_reachable_objects(
     starts: &[ObjectId],
     stop_commits: &HashSet<ObjectId>,
 ) -> Result<BTreeMap<ObjectId, GitObject>> {
+    let shallow = shallow_commits(repo);
     let mut pending = starts.to_vec();
     let mut objects = BTreeMap::new();
     while let Some(oid) = pending.pop() {
@@ -1347,7 +1384,7 @@ fn collect_reachable_objects(
         if object.kind == ObjectKind::Commit && stop_commits.contains(&oid) {
             continue;
         }
-        pending.extend(object_references(repo, &object)?);
+        pending.extend(object_references(repo, &oid, &object, &shallow)?);
         objects.insert(oid, object);
     }
     Ok(objects)
@@ -1368,6 +1405,7 @@ fn collect_reachable_limited(
     let mut objects = BTreeMap::new();
     let mut visited_depth = HashMap::<ObjectId, usize>::new();
     let mut shallow = BTreeSet::new();
+    let server_shallow = shallow_commits(repo);
     while let Some((oid, depth)) = pending.pop() {
         let object = repo.read_object(&oid)?;
         if object.kind == ObjectKind::Commit {
@@ -1385,7 +1423,12 @@ fn collect_reachable_limited(
             }
             pending.push((commit.tree, None));
             let mut stopped = false;
-            for parent in commit.parents {
+            let parents = if server_shallow.contains(&oid) {
+                Vec::new()
+            } else {
+                commit.parents
+            };
+            for parent in parents {
                 let excluded = excluded_commits.contains(&parent);
                 let before_since = if let Some(since) = shallow_since {
                     repo.read_object(&parent).is_ok_and(|parent| {
@@ -1411,7 +1454,7 @@ fn collect_reachable_limited(
             if objects.contains_key(&oid) {
                 continue;
             }
-            let refs = object_references(repo, &object)?;
+            let refs = object_references(repo, &oid, &object, &server_shallow)?;
             pending.extend(refs.into_iter().map(|reference| (reference, depth)));
             objects.insert(oid, object);
         }
@@ -3048,6 +3091,8 @@ pub struct FetchPackOptions {
     pub deepen: Option<usize>,
     pub shallow_since: Option<i64>,
     pub shallow_exclude: Vec<String>,
+    /// Accept the server's shallow roots into `.git/shallow`.
+    pub update_shallow: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3055,6 +3100,9 @@ pub struct FetchPackResult {
     pub refs: Vec<AdvertisedRef>,
     pub shallow: Vec<ObjectId>,
     pub negotiated: Vec<ObjectId>,
+    /// Server shallow roots the fetched history ends at, left out of
+    /// `.git/shallow` because `update_shallow` was not set.
+    pub new_shallow_roots: Vec<ObjectId>,
 }
 
 fn wants_ref(options: &FetchPackOptions, name: &str) -> bool {
@@ -3077,18 +3125,9 @@ pub fn fetch_from_child(
         child,
         &FetchPackOptions {
             wanted_refs: wanted.to_vec(),
-            wanted_oids: Vec::new(),
-            negotiation_tips: Vec::new(),
-            negotiation_include: Vec::new(),
-            restrict_negotiation: false,
-            negotiation_algorithm: None,
-            negotiate_only: false,
             include_tags,
             no_progress,
-            depth: None,
-            deepen: None,
-            shallow_since: None,
-            shallow_exclude: Vec::new(),
+            ..FetchPackOptions::default()
         },
     )
     .map(|result| result.refs)
@@ -3156,6 +3195,7 @@ fn fetch_from_child_with_pack_retention(
             refs,
             shallow: Vec::new(),
             negotiated: Vec::new(),
+            new_shallow_roots: Vec::new(),
         });
     }
     let caps_to_request = [
@@ -3324,6 +3364,23 @@ fn fetch_from_child_with_pack_retention(
             }
         }
     }
+    let has_missing_parent = |oid: &ObjectId| {
+        repo.read_object(oid).is_ok_and(|object| {
+            Commit::parse(&object.data, repo.hash).is_ok_and(|commit| {
+                commit
+                    .parents
+                    .iter()
+                    .any(|parent| repo.read_object(parent).is_err())
+            })
+        })
+    };
+    let mut new_shallow_roots = advertised_shallow(&advertisement, repo.hash)?
+        .into_iter()
+        .filter(|oid| !shallow.contains(oid) && has_missing_parent(oid))
+        .collect::<Vec<_>>();
+    if options.update_shallow {
+        shallow.extend(new_shallow_roots.drain(..));
+    }
     let shallow_path = repo.git_dir.join("shallow");
     if shallow.is_empty() {
         match fs::remove_file(&shallow_path) {
@@ -3353,6 +3410,7 @@ fn fetch_from_child_with_pack_retention(
         refs,
         shallow,
         negotiated: Vec::new(),
+        new_shallow_roots,
     })
 }
 
@@ -3618,6 +3676,7 @@ pub fn fetch_from_v2_child(
         refs,
         shallow: shallow.into_iter().collect(),
         negotiated,
+        new_shallow_roots: Vec::new(),
     })
 }
 
