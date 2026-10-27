@@ -451,3 +451,44 @@ fn ori_reads_git_pack_and_midx_bitmaps() {
     );
     std::fs::remove_dir_all(path).unwrap();
 }
+
+fn quiet_repo() -> Twin {
+    let t = repo();
+    t.fixture("repo", &["config", "maintenance.auto", "false"]);
+    t
+}
+
+#[test]
+fn incremental_repack_keeps_bitmaps_and_refuses_to_write_one() {
+    let t = quiet_repo();
+    t.fixture("repo", &["repack", "-adbq"]);
+    t.write("repo/file", b"three\n");
+    t.fixture("repo", &["commit", "-qam", "three"]);
+    t.both("repo", &["repack", "-d", "-q"]);
+    t.fixture("repo", &["rev-list", "--test-bitmap", "HEAD~1"]);
+
+    t.write("repo/file", b"four\n");
+    t.fixture("repo", &["commit", "-qam", "four"]);
+    t.both("repo", &["repack", "-d", "-q", "-b"]);
+    t.both("repo", &["-c", "pack.writeBitmaps=true", "repack", "-q"]);
+    t.both("repo", &["repack", "-q", "-b", "--no-write-bitmap-index"]);
+    t.fixture("repo", &["rev-list", "--test-bitmap", "HEAD~2"]);
+}
+
+#[test]
+fn full_repack_removes_multi_pack_index_of_deleted_packs() {
+    let t = quiet_repo();
+    t.fixture("repo", &["repack", "-adbq"]);
+    t.write("repo/file", b"three\n");
+    t.fixture("repo", &["commit", "-qam", "three"]);
+    t.fixture("repo", &["repack", "-q"]);
+    t.fixture(
+        "repo",
+        &["multi-pack-index", "write", "--bitmap", "--no-progress"],
+    );
+    t.write("repo/file", b"four\n");
+    t.fixture("repo", &["commit", "-qam", "four"]);
+    t.both("repo", &["repack", "-a", "-d", "-q"]);
+    t.fixture("repo", &["fsck"]);
+    t.both("repo", &["rev-list", "--count", "--objects", "--all"]);
+}
