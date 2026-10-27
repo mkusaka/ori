@@ -321,10 +321,7 @@ pub fn write_pack_bitmap(
     let bytes = bitmap_bytes_for_order(repo, pack.checksum, &order)?;
     write_lockfile(&base.with_extension("bitmap"), &bytes)?;
     let index = BitmapIndex::parse(&bytes, repo.hash)?;
-    let mut commits = BTreeSet::new();
-    for oid in repo.enumerate_refs()?.into_values() {
-        commits.extend(ori_core::revision::reachable_commits(repo, &[oid], false)?.into_keys());
-    }
+    let commits = reachable_ref_commits(repo, &repo.enumerate_refs()?)?;
     trace_bitmap_selection(index.records.len(), commits.len())
 }
 
@@ -370,19 +367,17 @@ pub fn bitmap_bytes_for_order(
         };
         preferred_patterns.push(format!("{}/", pattern.trim_end_matches('/')));
     }
-    let preferred_tips = refs
-        .iter()
-        .filter(|(name, _)| {
-            preferred_patterns
-                .iter()
-                .any(|pattern| name.starts_with(pattern))
-        })
-        .filter_map(|(_, oid)| ori_core::revision::resolve_commit(repo, &oid.to_hex()).ok())
-        .collect::<HashSet<_>>();
-    let mut commits = BTreeMap::new();
-    for oid in refs.values() {
-        commits.extend(ori_core::revision::reachable_commits(repo, &[*oid], false)?);
+    let mut preferred_tips = HashSet::new();
+    for (name, oid) in &refs {
+        if preferred_patterns
+            .iter()
+            .any(|pattern| name.starts_with(pattern))
+            && let Some(commit) = bitmap_commit_tip(repo, *oid)?
+        {
+            preferred_tips.insert(commit);
+        }
     }
+    let commits = reachable_ref_commits(repo, &refs)?;
     let mut selected_commits = commits.keys().copied().collect::<Vec<_>>();
     selected_commits.sort_by_key(|oid| positions.get(oid).copied().unwrap_or(usize::MAX));
     if selected_commits.len() > 100
@@ -452,7 +447,7 @@ pub fn bitmap_bytes_for_order(
         .value("pack.writeBitmapLookupTable")
         .is_some_and(is_true);
     let name_hashes = if write_hashes {
-        Some(bitmap_name_hashes(repo, &refs, object_count, &positions)?)
+        Some(bitmap_name_hashes(repo, &refs, object_order, &positions)?)
     } else {
         None
     };
@@ -469,6 +464,36 @@ pub fn bitmap_bytes_for_order(
         trace_bitmap_lookup_table()?;
     }
     Ok(bytes)
+}
+
+fn reachable_ref_commits(
+    repo: &Repository,
+    refs: &BTreeMap<String, ObjectId>,
+) -> Result<BTreeMap<ObjectId, Commit>> {
+    let mut commits = BTreeMap::new();
+    for oid in refs.values() {
+        if let Some(tip) = bitmap_commit_tip(repo, *oid)? {
+            commits.extend(ori_core::revision::reachable_commits(repo, &[tip], false)?);
+        }
+    }
+    Ok(commits)
+}
+
+fn bitmap_commit_tip(repo: &Repository, mut oid: ObjectId) -> Result<Option<ObjectId>> {
+    for _ in 0..64 {
+        let object = repo.read_object(&oid)?;
+        match object.kind {
+            ObjectKind::Commit => return Ok(Some(oid)),
+            ObjectKind::Tag => {
+                let Some(target) = references(&object, repo.hash)?.into_iter().next() else {
+                    return Err("malformed tag object".into());
+                };
+                oid = target;
+            }
+            ObjectKind::Tree | ObjectKind::Blob => return Ok(None),
+        }
+    }
+    Err("tag chain too deep".into())
 }
 
 fn reachable_commit_objects(
@@ -528,14 +553,16 @@ fn reachable_tree_objects(
 fn bitmap_name_hashes(
     repo: &Repository,
     refs: &BTreeMap<String, ObjectId>,
-    object_count: usize,
+    object_order: &[ObjectId],
     positions: &HashMap<ObjectId, usize>,
 ) -> Result<Vec<u32>> {
-    let mut hashes = vec![0; object_count];
     let mut path_hashes = HashMap::new();
     let mut visited_trees = HashSet::new();
     for oid in refs.values() {
-        let reachable = ori_core::revision::reachable_commits(repo, &[*oid], false)?;
+        let Some(tip) = bitmap_commit_tip(repo, *oid)? else {
+            continue;
+        };
+        let reachable = ori_core::revision::reachable_commits(repo, &[tip], false)?;
         for commit in reachable.values() {
             bitmap_tree_name_hashes(
                 repo,
@@ -547,12 +574,13 @@ fn bitmap_name_hashes(
             )?;
         }
     }
-    for (oid, hash) in path_hashes {
-        if let Some(&position) = positions.get(&oid) {
-            hashes[position] = hash;
-        }
-    }
-    Ok(hashes)
+    // The name-hash cache is in index (object id) order, not bitmap order.
+    let mut index_order = object_order.to_vec();
+    index_order.sort_unstable();
+    Ok(index_order
+        .iter()
+        .map(|oid| path_hashes.get(oid).copied().unwrap_or(0))
+        .collect())
 }
 
 fn bitmap_tree_name_hashes(
@@ -921,5 +949,6 @@ pub fn write_pack_pair_version(
     }
     write_lockfile(&pack_path, bytes)?;
     write_lockfile(&index_path, &index_bytes)?;
+    repo.reprepare_packs();
     Ok((pack.checksum, pack_path, index_path))
 }

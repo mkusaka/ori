@@ -157,6 +157,77 @@ fn repack_bitmap_is_readable_by_git_and_rev_list() {
 }
 
 #[test]
+fn repack_bitmap_skips_refs_to_non_commit_objects() {
+    let t = repo();
+    let blob = t.both_stdin("repo", &["hash-object", "-w", "--stdin"], b"tagged blob\n");
+    t.both("repo", &["tag", "tagged-blob", blob.stdout.trim()]);
+    t.both("repo", &["repack", "-adbq"]);
+    let actual = t.candidate("repo", &["rev-list", "--test-bitmap", "HEAD"]);
+    assert!(
+        actual.stdout.contains("OK!"),
+        "bitmap was not verified: {actual:?}"
+    );
+}
+
+#[test]
+fn name_hash_cache_is_in_index_order_for_pack_and_midx_bitmaps() {
+    let path = standalone_repo();
+    assert!(
+        git(&path, &["config", "pack.writeBitmapLookupTable", "true"])
+            .status
+            .success()
+    );
+    std::fs::write(path.join("base2.t"), b"base2\n").unwrap();
+    assert!(git(&path, &["add", "base2.t"]).status.success());
+    assert!(
+        git(&path, &["commit", "-q", "-m", "base2"])
+            .status
+            .success()
+    );
+    let written = ori(&path, &["repack", "-a", "-d", "-q", "-b"]);
+    assert!(written.status.success(), "ori repack failed: {written:?}");
+    let test_tool =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.build/git/t/helper/test-tool");
+    let dump_hashes = || {
+        Command::new(&test_tool)
+            .args(["bitmap", "dump-hashes"])
+            .current_dir(&path)
+            .output()
+            .unwrap()
+    };
+    let pack_hashes = dump_hashes();
+    assert!(pack_hashes.status.success(), "{pack_hashes:?}");
+
+    std::fs::write(path.join("new.t"), b"new\n").unwrap();
+    assert!(git(&path, &["add", "new.t"]).status.success());
+    assert!(git(&path, &["commit", "-q", "-m", "new"]).status.success());
+    let repacked = ori(&path, &["repack", "-q"]);
+    assert!(repacked.status.success(), "ori repack failed: {repacked:?}");
+    let written = ori(
+        &path,
+        &["multi-pack-index", "write", "--bitmap", "--no-progress"],
+    );
+    assert!(
+        written.status.success(),
+        "ori MIDX write failed: {written:?}"
+    );
+
+    let midx_hashes = dump_hashes();
+    assert!(midx_hashes.status.success(), "{midx_hashes:?}");
+    let midx_hashes = String::from_utf8(midx_hashes.stdout).unwrap();
+    let pack_hashes = String::from_utf8(pack_hashes.stdout).unwrap();
+    let missing = pack_hashes
+        .lines()
+        .filter(|line| !midx_hashes.lines().any(|midx_line| midx_line == *line))
+        .collect::<Vec<_>>();
+    assert!(
+        missing.is_empty(),
+        "MIDX bitmap dropped cached hashes: {missing:?}"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn multi_pack_index_bitmap_is_readable_by_git() {
     let t = repo();
     t.fixture("repo", &["repack", "-a", "-d", "-q", "-b"]);

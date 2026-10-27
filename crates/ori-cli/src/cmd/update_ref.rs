@@ -97,7 +97,7 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         }
         let expected = match names.get(1) {
             Some(value) => parse_expected(value, &repo)?,
-            None => ExpectedValue::Exists,
+            None => ExpectedValue::Any,
         };
         (names[0], None, expected)
     } else {
@@ -112,7 +112,7 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         let value = (!new.is_null()).then_some(RefValue::Oid(new));
         (names[0], value, expected)
     };
-    let mut change = RefChange {
+    let change = RefChange {
         name: name.to_owned(),
         new_value,
         expected,
@@ -120,9 +120,6 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         no_deref,
         create_reflog,
     };
-    if delete && change.expected == ExpectedValue::Any {
-        change.expected = ExpectedValue::Exists;
-    }
     repo.apply_ref_transaction_mode(&[change], message.as_deref(), suppress_auto_reflog)
         .map_err(|error| {
             let detail = error.to_string();

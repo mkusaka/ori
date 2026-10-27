@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 use flate2::Compression;
@@ -8,7 +8,7 @@ use crate::Result;
 use crate::hash::HashKind;
 use crate::object::{MAX_OBJECT_SIZE, ObjectKind};
 use crate::oid::ObjectId;
-use crate::packfile::delta::encode_delta;
+use crate::packfile::delta::DeltaIndex;
 
 #[derive(Clone, Debug)]
 pub struct PackInputObject {
@@ -125,6 +125,7 @@ impl PackWriter {
         output.extend_from_slice(&2_u32.to_be_bytes());
         output.extend_from_slice(&(objects.len() as u32).to_be_bytes());
         let mut written: Vec<WrittenObject<'_>> = Vec::with_capacity(objects.len());
+        let mut base_indexes = HashMap::new();
         for ordered in &objects {
             let full_compressed = compress(&ordered.input.data, self.options.compression)?;
             let full_header =
@@ -132,7 +133,13 @@ impl PackWriter {
             let full_size = full_header.len() + full_compressed.len();
             let start_offset = output.len() as u64;
 
-            let best = self.find_delta(ordered, &written, start_offset, full_size)?;
+            let best = self.find_delta(
+                ordered,
+                &written,
+                &mut base_indexes,
+                start_offset,
+                full_size,
+            )?;
             let depth = if let Some(candidate) = best {
                 let entry_type = if self.options.delta_base_offset { 6 } else { 7 };
                 let header = encode_object_header(entry_type, candidate.delta.len());
@@ -145,8 +152,7 @@ impl PackWriter {
                 } else {
                     output.extend_from_slice(written[candidate.base_index].oid.as_bytes());
                 }
-                let compressed = compress(&candidate.delta, self.options.compression)?;
-                output.extend_from_slice(&compressed);
+                output.extend_from_slice(&candidate.compressed);
                 written[candidate.base_index].depth + 1
             } else {
                 output.extend_from_slice(&full_header);
@@ -170,10 +176,11 @@ impl PackWriter {
         })
     }
 
-    fn find_delta(
+    fn find_delta<'a>(
         &self,
         object: &OrderedObject<'_>,
-        written: &[WrittenObject<'_>],
+        written: &[WrittenObject<'a>],
+        base_indexes: &mut HashMap<usize, DeltaIndex<'a>>,
         offset: u64,
         full_size: usize,
     ) -> Result<Option<DeltaCandidate>> {
@@ -181,6 +188,7 @@ impl PackWriter {
             return Ok(None);
         }
         let first = written.len().saturating_sub(self.options.window);
+        base_indexes.retain(|base_index, _| *base_index >= first);
         let mut best: Option<DeltaCandidate> = None;
         let mut best_size = full_size;
         let mut best_preferred = false;
@@ -193,7 +201,13 @@ impl PackWriter {
             if base.kind != object.input.kind {
                 continue;
             }
-            let delta = encode_delta(&base.data, &object.input.data)?;
+            let index = match base_indexes.entry(base_index) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(DeltaIndex::new(&base.data)?)
+                }
+            };
+            let delta = index.encode(&object.input.data)?;
             let compressed = compress(&delta, self.options.compression)?;
             let delta_header = encode_object_header(
                 if self.options.delta_base_offset { 6 } else { 7 },
@@ -214,7 +228,11 @@ impl PackWriter {
             if size + 2 <= full_size && improves {
                 best_size = size;
                 best_preferred = preferred;
-                best = Some(DeltaCandidate { base_index, delta });
+                best = Some(DeltaCandidate {
+                    base_index,
+                    delta,
+                    compressed,
+                });
             }
         }
         Ok(best)
@@ -239,6 +257,7 @@ struct WrittenObject<'a> {
 struct DeltaCandidate {
     base_index: usize,
     delta: Vec<u8>,
+    compressed: Vec<u8>,
 }
 
 fn object_id(hash: HashKind, kind: ObjectKind, data: &[u8]) -> Result<ObjectId> {
