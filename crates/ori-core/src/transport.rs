@@ -150,7 +150,25 @@ fn decode_packet_prefix(bytes: &[u8]) -> Result<(Vec<Packet>, usize)> {
 }
 
 pub fn read_packet<R: Read>(reader: &mut R) -> Result<Packet> {
-    read_packet_or_eof(reader)?.ok_or_else(|| "unexpected EOF while reading pkt-line".into())
+    read_packet_or_eof(reader)?.ok_or_else(|| "the remote end hung up unexpectedly".into())
+}
+
+/// Reads a server's opening packets up to the first flush. EOF before the
+/// first packet means the connection itself failed.
+pub fn read_advertisement<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
+    let mut advertisement = Vec::new();
+    let mut packet = read_packet_or_eof(reader)?.ok_or_else(|| {
+        Error::fatal(
+            "Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.",
+        )
+    })?;
+    loop {
+        advertisement.extend_from_slice(&encode_packet(&packet)?);
+        if packet == Packet::Flush {
+            return Ok(advertisement);
+        }
+        packet = read_packet(reader)?;
+    }
 }
 
 pub fn read_packet_or_eof<R: Read>(reader: &mut R) -> Result<Option<Packet>> {
@@ -246,7 +264,6 @@ pub enum RemoteUrl {
         host: String,
         port: Option<u16>,
         path: String,
-        scp_like: bool,
     },
     Git {
         host: String,
@@ -275,24 +292,22 @@ impl RemoteUrl {
             };
             return Ok(Self::File(percent_decode(&path)?));
         }
-        if let Some(rest) = input.strip_prefix("ssh://") {
+        if let Some(rest) = ["ssh://", "git+ssh://", "ssh+git://"]
+            .iter()
+            .find_map(|scheme| input.strip_prefix(scheme))
+        {
             let (authority, path) = rest
                 .split_once('/')
                 .ok_or("ssh URL is missing repository path")?;
-            let (user, host_port) = match authority.rsplit_once('@') {
-                Some((user, hp)) if !user.is_empty() => (Some(percent_decode(user)?), hp),
-                _ => (None, authority),
-            };
-            let (host, port) = split_host_port(host_port)?;
+            let (user, host, port) = split_ssh_authority(authority)?;
             if host.is_empty() {
                 return Err("ssh URL is missing host".into());
             }
             return Ok(Self::Ssh {
-                user,
+                user: user.map(|user| percent_decode(&user)).transpose()?,
                 host,
                 port,
                 path: format!("/{path}"),
-                scp_like: false,
             });
         }
         if let Some(rest) = input.strip_prefix("git://") {
@@ -316,29 +331,22 @@ impl RemoteUrl {
                 });
             }
         }
-        if input.contains("::") {
+        if input.split_once("::").is_some_and(|(helper, _)| {
+            !helper.is_empty()
+                && helper
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+        }) {
             return Err("unsupported remote helper syntax".into());
         }
-        if !input.starts_with('/')
-            && !input.starts_with("./")
-            && !input.starts_with("../")
-            && let Some(colon) = input.find(':')
-            && !input[..colon].contains('/')
-            && !input[..colon].is_empty()
-            && !input[..colon].contains(char::is_whitespace)
-        {
-            let authority = &input[..colon];
-            let (user, host) = match authority.rsplit_once('@') {
-                Some((user, host)) if !user.is_empty() => (Some(user.to_owned()), host.to_owned()),
-                _ => (None, authority.to_owned()),
-            };
+        if let Some(colon) = scp_colon(input) {
+            let (user, host, port) = split_ssh_authority(&input[..colon])?;
             if !host.is_empty() {
                 return Ok(Self::Ssh {
                     user,
                     host,
-                    port: None,
+                    port,
                     path: input[colon + 1..].to_owned(),
-                    scp_like: true,
                 });
             }
         }
@@ -351,6 +359,69 @@ impl RemoteUrl {
             _ => None,
         }
     }
+}
+
+/// The colon ending the host of an scp-like `[user@]host:path`, if `input`
+/// has that shape: a bracketed host may contain colons, and no slash may come
+/// before the separating colon.
+fn scp_colon(input: &str) -> Option<usize> {
+    if input.starts_with('/') || input.starts_with("./") || input.starts_with("../") {
+        return None;
+    }
+    let host_start = input
+        .find('@')
+        .filter(|at| !input[..*at].contains(['/', '[', ':']))
+        .map_or(0, |at| at + 1);
+    let search_from = if input[host_start..].starts_with('[') {
+        host_start + input[host_start..].find(']')? + 1
+    } else {
+        host_start
+    };
+    let colon = search_from + input[search_from..].find(':')?;
+    let authority = &input[..colon];
+    (!authority.is_empty() && !authority.contains('/') && !authority.contains(char::is_whitespace))
+        .then_some(colon)
+}
+
+/// Splits `[user@]host[:port]` where the host, or `user@host:port` as a
+/// whole, may be enclosed in brackets.
+fn split_ssh_authority(authority: &str) -> Result<(Option<String>, String, Option<u16>)> {
+    let parse_port = |port: &str| -> Result<Option<u16>> {
+        if port.is_empty() {
+            Ok(None)
+        } else {
+            port.parse()
+                .map(Some)
+                .map_err(|_| "invalid host port".into())
+        }
+    };
+    let (inner, mut port) = match (authority.find('['), authority.find(']')) {
+        (Some(open), Some(close)) if open < close => {
+            let tail = &authority[close + 1..];
+            let port = match tail.strip_prefix(':') {
+                Some(port) => parse_port(port)?,
+                None if tail.is_empty() => None,
+                None => return Err("invalid host port".into()),
+            };
+            (
+                format!("{}{}", &authority[..open], &authority[open + 1..close]),
+                port,
+            )
+        }
+        _ => (authority.to_owned(), None),
+    };
+    let (user, host) = match inner.rsplit_once('@') {
+        Some((user, host)) if !user.is_empty() => (Some(user.to_owned()), host.to_owned()),
+        _ => (None, inner),
+    };
+    let host = match host.split_once(':') {
+        Some((name, rest)) if port.is_none() && !rest.contains(':') => {
+            port = parse_port(rest)?;
+            name.to_owned()
+        }
+        _ => host,
+    };
+    Ok((user, host, port))
 }
 
 fn split_host_port(authority: &str) -> Result<(String, Option<u16>)> {
@@ -604,118 +675,181 @@ pub enum SshVariant {
     Simple,
 }
 
+// ponytail: process-wide because -4/-6 apply to every connection of one
+// fetch/push/clone; thread it through the transport calls if that changes.
+static IP_FAMILY: std::sync::OnceLock<char> = std::sync::OnceLock::new();
+
+/// Restrict SSH connections to IPv4 (`'4'`) or IPv6 (`'6'`).
+pub fn set_ip_family(family: char) {
+    let _ = IP_FAMILY.set(family);
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SshCommand {
     pub program: String,
-    pub arguments: Vec<String>,
-    pub variant: SshVariant,
-    pub pass_git_protocol: bool,
+    /// `GIT_SSH_COMMAND` and `core.sshCommand` are shell snippets; `GIT_SSH`
+    /// names a program.
+    pub use_shell: bool,
+    /// `None` means the basename was not recognized: probe with `-G`.
+    pub variant: Option<SshVariant>,
 }
 
 impl SshCommand {
     pub fn from_config(config: &Config) -> Result<Self> {
-        let command = env::var("GIT_SSH_COMMAND")
+        let (program, use_shell) = match env::var("GIT_SSH_COMMAND")
             .ok()
             .or_else(|| config.value("core.sshCommand").map(str::to_owned))
-            .or_else(|| env::var("GIT_SSH").ok())
-            .unwrap_or_else(|| "ssh".into());
-        let mut words = shell_split(&command)?;
-        if words.is_empty() {
-            return Err("empty SSH command".into());
-        }
-        let program = words.remove(0);
+        {
+            Some(command) => (command, true),
+            None => (env::var("GIT_SSH").unwrap_or_else(|_| "ssh".into()), false),
+        };
         let variant_text = env::var("GIT_SSH_VARIANT")
             .ok()
             .or_else(|| config.value("ssh.variant").map(str::to_owned))
             .map(|value| value.to_ascii_lowercase());
-        let automatic_variant = || {
-            let name = Path::new(&program)
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_ascii_lowercase();
-            if name.contains("tortoiseplink") {
-                SshVariant::TortoisePlink
-            } else if name.contains("plink") {
-                SshVariant::Plink
-            } else if name.contains("putty") {
-                SshVariant::Putty
-            } else {
-                SshVariant::Ssh
-            }
-        };
         let variant = match variant_text.as_deref() {
-            Some("ssh" | "openssh") => SshVariant::Ssh,
-            Some("plink") => SshVariant::Plink,
-            Some("putty") => SshVariant::Putty,
-            Some("tortoiseplink") => SshVariant::TortoisePlink,
-            Some("simple") => SshVariant::Simple,
-            Some("auto") | None => automatic_variant(),
-            Some(other) => return Err(format!("unknown ssh variant '{other}'").into()),
+            Some("plink") => Some(SshVariant::Plink),
+            Some("putty") => Some(SshVariant::Putty),
+            Some("tortoiseplink") => Some(SshVariant::TortoisePlink),
+            Some("simple") => Some(SshVariant::Simple),
+            Some("auto") | None => Self::variant_from_basename(&program, use_shell),
+            Some(_) => Some(SshVariant::Ssh),
         };
         Ok(Self {
             program,
-            arguments: words,
+            use_shell,
             variant,
-            pass_git_protocol: matches!(
-                variant,
-                SshVariant::Ssh | SshVariant::Plink | SshVariant::Putty
-            ),
         })
     }
 
-    pub fn arguments_for(
+    fn variant_from_basename(program: &str, use_shell: bool) -> Option<SshVariant> {
+        let first = if use_shell {
+            match shell_split(program) {
+                Ok(words) => words.into_iter().next().unwrap_or_default(),
+                Err(_) => return Some(SshVariant::Ssh),
+            }
+        } else {
+            program.to_owned()
+        };
+        let name = Path::new(&first)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        match name.strip_suffix(".exe").unwrap_or(&name) {
+            "ssh" => Some(SshVariant::Ssh),
+            "plink" => Some(SshVariant::Plink),
+            "tortoiseplink" => Some(SshVariant::TortoisePlink),
+            _ => None,
+        }
+    }
+
+    fn base_command(&self) -> Command {
+        if self.use_shell {
+            let mut command = Command::new("sh");
+            command
+                .arg("-c")
+                .arg(format!("{} \"$@\"", self.program))
+                .arg(&self.program);
+            command
+        } else {
+            Command::new(&self.program)
+        }
+    }
+
+    /// Options before the host for `variant`, as documented for `ssh.variant`.
+    fn options(
+        variant: SshVariant,
+        port: Option<u16>,
+        ip_family: Option<char>,
+        protocol_v2: bool,
+    ) -> Result<Vec<String>> {
+        let mut args = Vec::new();
+        if variant == SshVariant::Ssh && protocol_v2 {
+            args.extend(["-o".into(), "SendEnv=GIT_PROTOCOL".into()]);
+        }
+        if let Some(family) = ip_family {
+            if variant == SshVariant::Simple {
+                return Err(Error::fatal(format!(
+                    "ssh variant 'simple' does not support -{family}"
+                )));
+            }
+            args.push(format!("-{family}"));
+        }
+        if variant == SshVariant::TortoisePlink {
+            args.push("-batch".into());
+        }
+        if let Some(port) = port {
+            args.push(match variant {
+                SshVariant::Ssh => "-p".into(),
+                SshVariant::Simple => {
+                    return Err(Error::fatal(
+                        "ssh variant 'simple' does not support setting port",
+                    ));
+                }
+                _ => "-P".into(),
+            });
+            args.push(port.to_string());
+        }
+        Ok(args)
+    }
+
+    /// Build the command that runs `service` on the remote end of `remote`.
+    pub fn command_for(
         &self,
         remote: &RemoteUrl,
         service: &str,
-        path_override: Option<&str>,
-    ) -> Result<Vec<String>> {
+        protocol_v2: bool,
+    ) -> Result<Command> {
+        let ip_family = IP_FAMILY.get().copied();
         let RemoteUrl::Ssh {
             user,
             host,
             port,
             path,
-            scp_like,
         } = remote
         else {
             return Err("SSH command requires an SSH remote".into());
         };
-        let mut args = self.arguments.clone();
-        if self.pass_git_protocol && env::var_os("GIT_PROTOCOL").is_some() {
-            match self.variant {
-                SshVariant::Ssh => args.extend(["-o".into(), "SendEnv=GIT_PROTOCOL".into()]),
-                SshVariant::Plink | SshVariant::Putty => {
-                    args.extend(["-send-env".into(), "GIT_PROTOCOL".into()])
-                }
-                SshVariant::TortoisePlink | SshVariant::Simple => {}
-            }
-        }
-        if let Some(port) = port {
-            args.push(match self.variant {
-                SshVariant::Plink | SshVariant::Putty | SshVariant::TortoisePlink => "-P".into(),
-                _ => "-p".into(),
-            });
-            args.push(port.to_string());
-        }
-        if matches!(
-            self.variant,
-            SshVariant::Plink | SshVariant::Putty | SshVariant::TortoisePlink
-        ) {
-            args.push("-batch".into());
-        }
         let target = user
             .as_ref()
             .map(|u| format!("{u}@{host}"))
             .unwrap_or_else(|| host.clone());
-        let remote_path = path_override.unwrap_or(path);
-        let path = if !scp_like && remote_path.starts_with('/') && remote_path.starts_with("/~") {
-            &remote_path[1..]
-        } else {
-            remote_path
+        let variant = match self.variant {
+            Some(variant) => variant,
+            None => {
+                let probe = self
+                    .base_command()
+                    .arg("-G")
+                    .args(Self::options(
+                        SshVariant::Ssh,
+                        *port,
+                        ip_family,
+                        protocol_v2,
+                    )?)
+                    .arg(&target)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                if probe.is_ok_and(|status| status.success()) {
+                    SshVariant::Ssh
+                } else {
+                    SshVariant::Simple
+                }
+            }
         };
-        args.push(target);
-        args.push(format!("{} '{}'", service, path.replace('\'', "'\\''")));
-        Ok(args)
+        let path = if path.starts_with("/~") {
+            &path[1..]
+        } else {
+            path
+        };
+        let mut command = self.base_command();
+        command
+            .args(Self::options(variant, *port, ip_family, protocol_v2)?)
+            .arg(target)
+            .arg(format!("{} '{}'", service, path.replace('\'', "'\\''")));
+        Ok(command)
     }
 }
 
@@ -783,6 +917,11 @@ impl Service {
     }
 }
 
+pub fn requests_protocol_v2(config: &Config) -> bool {
+    config.value("protocol.version") == Some("2")
+        || env::var("GIT_PROTOCOL").is_ok_and(|v| v.split(':').any(|s| s == "version=2"))
+}
+
 fn apply_protocol_config(command: &mut Command, config: &Config) {
     match config.value("protocol.version") {
         Some("2") => {
@@ -831,15 +970,11 @@ pub fn spawn_remote_service(
                 .spawn()?
         }
         RemoteUrl::Ssh { .. } => {
-            let ssh = SshCommand::from_config(config)?;
-            let args = ssh.arguments_for(url, service.executable_name(), None)?;
-            let mut command = Command::new(ssh.program);
-            command.args(args);
-            if ssh.pass_git_protocol
-                && let Ok(protocol) = env::var("GIT_PROTOCOL")
-            {
-                command.env("GIT_PROTOCOL", protocol);
-            }
+            let mut command = SshCommand::from_config(config)?.command_for(
+                url,
+                service.executable_name(),
+                requests_protocol_v2(config),
+            )?;
             apply_protocol_config(&mut command, config);
             command
                 .stdin(Stdio::piped())
@@ -2699,15 +2834,7 @@ pub fn send_pack_to_child(
         .stdin
         .take()
         .ok_or("remote service stdin is unavailable")?;
-    let mut advertisement = Vec::new();
-    loop {
-        let packet = read_packet(&mut stdout)?;
-        let flush = packet == Packet::Flush;
-        advertisement.extend_from_slice(&encode_packet(&packet)?);
-        if flush {
-            break;
-        }
-    }
+    let advertisement = read_advertisement(&mut stdout)?;
     let (refs, server_caps) = parse_ref_advertisement(&advertisement, repo.hash)?;
     validate_advertised_hash(&server_caps, repo.hash)?;
     let ref_map = refs
@@ -2988,15 +3115,7 @@ fn fetch_from_child_with_pack_retention(
         .stdin
         .take()
         .ok_or("remote service stdin is unavailable")?;
-    let mut advertisement = Vec::new();
-    loop {
-        let packet = read_packet(&mut stdout)?;
-        let is_flush = packet == Packet::Flush;
-        advertisement.extend_from_slice(&encode_packet(&packet)?);
-        if is_flush {
-            break;
-        }
-    }
+    let advertisement = read_advertisement(&mut stdout)?;
     let (refs, caps) = parse_ref_advertisement(&advertisement, repo.hash)?;
     validate_advertised_hash(&caps, repo.hash)?;
     if (options.depth.is_some_and(|depth| depth > 0)
@@ -3243,8 +3362,8 @@ pub fn fetch_from_v2_child(
         .take()
         .ok_or("remote service stdin is unavailable")?;
     let mut capabilities = Vec::new();
-    loop {
-        match read_packet(&mut stdout)? {
+    for packet in decode_packets(&read_advertisement(&mut stdout)?)? {
+        match packet {
             Packet::Flush => break,
             Packet::Data(data) => {
                 capabilities.push(String::from_utf8_lossy(&data).trim_end().to_owned())
@@ -3569,7 +3688,7 @@ mod tests {
     fn url_parser_distinguishes_local_colon_paths_and_ssh_paths() {
         assert!(matches!(
             RemoteUrl::parse("foo:bar").unwrap(),
-            RemoteUrl::Ssh { scp_like: true, .. }
+            RemoteUrl::Ssh { .. }
         ));
         assert_eq!(
             RemoteUrl::parse("./foo:bar").unwrap(),
@@ -3582,7 +3701,6 @@ mod tests {
                 host: "example.org".into(),
                 port: None,
                 path: "~/repo".into(),
-                scp_like: true
             }
         );
         assert!(RemoteUrl::parse("ext::sh -c evil").is_err());
@@ -3637,25 +3755,22 @@ mod tests {
 
     #[test]
     fn ssh_options_respect_variant_port_and_path_rules() {
-        let config = Config::parse("[ssh]\nvariant = plink\n", "test", "local").unwrap();
         let ssh = SshCommand {
             program: "plink".into(),
-            arguments: vec![],
-            variant: SshVariant::Plink,
-            pass_git_protocol: true,
+            use_shell: false,
+            variant: Some(SshVariant::Plink),
         };
         let url = RemoteUrl::Ssh {
             user: Some("u".into()),
             host: "h".into(),
             port: Some(2222),
-            path: "/repo".into(),
-            scp_like: false,
+            path: "/~repo".into(),
         };
+        let command = ssh.command_for(&url, "git-upload-pack", true).unwrap();
         assert_eq!(
-            ssh.arguments_for(&url, "git-upload-pack", None).unwrap(),
-            vec!["-P", "2222", "-batch", "u@h", "git-upload-pack '/repo'"]
+            command.get_args().collect::<Vec<_>>(),
+            vec!["-P", "2222", "u@h", "git-upload-pack '~repo'"]
         );
-        let _ = config;
     }
 
     #[test]

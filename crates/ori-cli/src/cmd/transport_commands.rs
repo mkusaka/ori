@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use ori_core::config::{Config, write_lockfile};
 use ori_core::refs::{ExpectedValue, RefChange, RefValue};
@@ -1174,15 +1174,11 @@ fn spawn_service(
             .flatten()
     });
     if let (RemoteUrl::Ssh { .. }, Some(override_program)) = (&url, configured_override) {
-        let ssh = SshCommand::from_config(config)?;
-        let args = ssh.arguments_for(&url, override_program, None)?;
-        let mut command = Command::new(&ssh.program);
-        command.args(args);
-        if ssh.pass_git_protocol
-            && let Ok(protocol) = env::var("GIT_PROTOCOL")
-        {
-            command.env("GIT_PROTOCOL", protocol);
-        }
+        let mut command = SshCommand::from_config(config)?.command_for(
+            &url,
+            override_program,
+            ori_core::transport::requests_protocol_v2(config),
+        )?;
         return Ok(command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1227,17 +1223,10 @@ fn advertised(
     program: Option<&str>,
 ) -> Result<Vec<ori_core::transport::AdvertisedRef>> {
     let mut child = spawn_service(url, Service::UploadPack, config, remote, program)?;
-    let mut out = Vec::new();
-    if let Some(stdout) = child.stdout.as_mut() {
-        loop {
-            let packet = ori_core::transport::read_packet(stdout)?;
-            let flush = packet == ori_core::transport::Packet::Flush;
-            out.extend_from_slice(&ori_core::transport::encode_packet(&packet)?);
-            if flush {
-                break;
-            }
-        }
-    }
+    let out = match child.stdout.as_mut() {
+        Some(stdout) => ori_core::transport::read_advertisement(stdout)?,
+        None => Vec::new(),
+    };
     drop(child.stdin.take());
     let _ = child.wait();
     let hash = Repository::discover()
@@ -1267,15 +1256,7 @@ fn advertised_for_ls_remote(
         .stdout
         .take()
         .ok_or_else(|| Error::fatal("upload-pack did not provide stdout"))?;
-    let mut advertisement = Vec::new();
-    loop {
-        let packet = ori_core::transport::read_packet(&mut stdout)?;
-        let flush = packet == Packet::Flush;
-        advertisement.extend_from_slice(&ori_core::transport::encode_packet(&packet)?);
-        if flush {
-            break;
-        }
-    }
+    let advertisement = ori_core::transport::read_advertisement(&mut stdout)?;
     let is_v2 = advertisement
         .windows(b"version 2\n".len())
         .any(|part| part == b"version 2\n");
@@ -1328,15 +1309,7 @@ fn advertised_bundle_uris(
         .stdout
         .take()
         .ok_or_else(|| Error::fatal("upload-pack did not provide stdout"))?;
-    let mut advertisement = Vec::new();
-    loop {
-        let packet = ori_core::transport::read_packet(&mut stdout)?;
-        let flush = packet == Packet::Flush;
-        advertisement.extend_from_slice(&ori_core::transport::encode_packet(&packet)?);
-        if flush {
-            break;
-        }
-    }
+    let advertisement = ori_core::transport::read_advertisement(&mut stdout)?;
     let capabilities = ori_core::transport::decode_packets(&advertisement)?;
     let supports_bundle_uri = capabilities.iter().any(|packet| {
         matches!(packet, Packet::Data(data) if data.strip_suffix(b"\n").unwrap_or(data) == b"bundle-uri")
@@ -2568,6 +2541,12 @@ fn fetch_remote(
             .map(|r| r.source)
             .collect::<Vec<_>>()
     };
+    let write_fetch_head =
+        !parsed.is_set("dry-run") && parsed.boolean("write-fetch-head").unwrap_or(true);
+    // Git empties FETCH_HEAD before connecting, so a failed fetch leaves it empty.
+    if write_fetch_head && !parsed.is_set("append") {
+        write_lockfile(&repo.git_dir.join("FETCH_HEAD"), b"")?;
+    }
     let mut child = spawn_service(
         url,
         Service::UploadPack,
@@ -2960,7 +2939,7 @@ fn fetch_remote(
             }
         }
     }
-    if !parsed.is_set("dry-run") && parsed.boolean("write-fetch-head").unwrap_or(true) {
+    if write_fetch_head {
         write_lockfile(&repo.git_dir.join("FETCH_HEAD"), fetch_head.as_bytes())?;
     }
     if !parsed.is_set("quiet") {
@@ -3047,6 +3026,7 @@ pub fn fetch(parsed: ParsedArgs) -> Result<()> {
     if parsed.is_set("help") {
         return Err(Error::UsageHelp(format!("{FETCH_USAGE}\n")));
     }
+    select_ip_family(&parsed);
     let args = positional(&parsed);
     let repo = Repository::discover()?;
     let config = repo_config(&repo)?;
@@ -3074,6 +3054,23 @@ pub fn fetch(parsed: ParsedArgs) -> Result<()> {
     let (remote, url, refspecs) = select_remote(&config, Some(&requested), false)?;
     fetch_remote(&repo, &remote, &url, &refspecs, &parsed, specs)
 }
+/// `-4`/`-6`: the last one given wins.
+fn select_ip_family(parsed: &ParsedArgs) {
+    if let Some(family) =
+        parsed
+            .options
+            .iter()
+            .rev()
+            .find_map(|option| match option.name.as_str() {
+                "ipv4" => Some('4'),
+                "ipv6" => Some('6'),
+                _ => None,
+            })
+    {
+        ori_core::transport::set_ip_family(family);
+    }
+}
+
 fn trace_fetch_command() -> Result<()> {
     let Some(trace) = env::var_os("GIT_TRACE") else {
         return Ok(());
@@ -3822,6 +3819,7 @@ pub fn push(parsed: ParsedArgs) -> Result<()> {
     if parsed.is_set("help") {
         return Err(Error::UsageHelp(format!("{PUSH_USAGE}\n")));
     }
+    select_ip_family(&parsed);
     let args = positional(&parsed);
     let repo = Repository::discover()?;
     let config = repo_config(&repo)?;
@@ -4051,6 +4049,7 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
     if parsed.is_set("help") {
         return Err(Error::UsageHelp(format!("{CLONE_USAGE}\n")));
     }
+    select_ip_family(&parsed);
     if parsed.value("filter").is_some() {
         return Err(Error::fatal(
             "partial clone filters are not supported by ori",
@@ -4101,7 +4100,12 @@ pub fn clone(parsed: ParsedArgs) -> Result<()> {
             .display()
             .to_string();
     }
-    if let Ok(parsed_url) = RemoteUrl::parse(&url)
+    // An existing directory is a local source even if it looks like host:path.
+    if Path::new(&url).is_dir() {
+        url = absolute_path(&env::current_dir()?, Path::new(&url))
+            .display()
+            .to_string();
+    } else if let Ok(parsed_url) = RemoteUrl::parse(&url)
         && let Some(path) = parsed_url.local_path()
     {
         url = absolute_path(&env::current_dir()?, Path::new(path))

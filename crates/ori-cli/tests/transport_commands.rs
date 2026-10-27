@@ -622,3 +622,75 @@ fn fetch_set_upstream_without_a_selected_branch_does_not_configure_tracking() {
     twin.both("client", &["fetch", "--quiet", "--set-upstream", "origin"]);
     twin.both("client", &["config", "get", "branch.main.remote"]);
 }
+
+#[test]
+fn ssh_command_arguments_follow_the_variant_of_the_configured_program() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-q", "repo"]);
+    for name in ["ssh", "plink", "plink.exe", "tortoiseplink", "uplink"] {
+        let path = format!("fake ssh/{name}");
+        twin.write(
+            &path,
+            "#!/bin/sh\necho \"${0##*/}: $*\" >>ssh.log\nexit 1\n",
+        )
+        .chmod(&path, 0o755);
+    }
+    let run = |env: &[(&str, &str)], args: &[&str]| {
+        let mut full = vec!["-c", "protocol.version=0"];
+        full.extend_from_slice(args);
+        twin.both_with_env("repo", &full, env);
+    };
+    for name in ["ssh", "plink", "tortoiseplink", "uplink"] {
+        let program = format!("../fake ssh/{name}");
+        run(&[("GIT_SSH", &program)], &["ls-remote", "[myhost:123]:src"]);
+        run(&[("GIT_SSH", &program)], &["ls-remote", "user@myhost:src"]);
+    }
+    run(
+        &[("GIT_SSH_COMMAND", "'../fake ssh/plink.exe' -v")],
+        &["ls-remote", "[myhost:123]:src"],
+    );
+    run(
+        &[("GIT_SSH", "../fake ssh/plink"), ("GIT_SSH_VARIANT", "ssh")],
+        &["ls-remote", "[myhost:123]:src"],
+    );
+    run(
+        &[("GIT_SSH", "../fake ssh/tortoiseplink")],
+        &["fetch", "-4", "[myhost:123]:src"],
+    );
+    run(
+        &[("GIT_SSH", "../fake ssh/ssh")],
+        &["fetch", "-4", "-6", "user@myhost:src"],
+    );
+    run(
+        &[
+            ("GIT_SSH", "../fake ssh/uplink"),
+            ("GIT_SSH_VARIANT", "simple"),
+        ],
+        &["fetch", "-4", "myhost:src"],
+    );
+    for url in [
+        "ssh://host.xz:22/~repo",
+        "ssh://host.xz:/home/user/repo",
+        "ssh://[user@::1]:22/~repo",
+        "ssh://user@[::1]:/home/user/repo",
+        "git+ssh://host.xz/repo",
+        "[::1]:/~repo",
+        "user@[::1]:rep",
+        "[user@myhost:123]:src",
+    ] {
+        run(&[("GIT_SSH", "../fake ssh/ssh")], &["ls-remote", url]);
+    }
+    twin.assert_same_state("repo");
+}
+
+#[test]
+fn clone_of_an_existing_directory_named_like_host_path_is_local() {
+    let twin = Twin::new();
+    twin.fixture(".", &["init", "-q", "-b", "main", "foo:bar"])
+        .write("foo:bar/file", "content\n")
+        .fixture("foo:bar", &["add", "file"])
+        .fixture("foo:bar", &["commit", "-q", "-m", "initial"]);
+    twin.both(".", &["clone", "foo:bar", "foobar"]);
+    twin.both("foobar", &["log", "--format=%H %s"]);
+    twin.both("foobar", &["config", "remote.origin.url"]);
+}
