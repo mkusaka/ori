@@ -548,6 +548,16 @@ fn switch_impl(parsed: ParsedArgs, checkout: bool) -> Result<()> {
                 .unwrap_or(&target_name)
         )));
     }
+    if create.is_some() && positionals.is_empty() && old_oid.is_none() {
+        repo.set_symbolic_head(&branch_ref)?;
+        if !quiet {
+            feedback(
+                checkout,
+                &format!("Switched to a new branch '{target_name}'"),
+            );
+        }
+        return Ok(());
+    }
     let target = if create.is_some() {
         let startpoint = positionals.first().unwrap_or(&default_start);
         ori_core::revision::resolve(&repo, &format!("{startpoint}^{{commit}}"))?

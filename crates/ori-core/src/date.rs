@@ -98,6 +98,11 @@ pub fn parse_with_tz(input: &str, tz: &str) -> Result<Date> {
     if let Some(raw) = parse_raw_if_obvious(text) {
         return raw;
     }
+    if let Ok(timestamp) = text.parse::<i64>()
+        && timestamp >= 100_000_000
+    {
+        return Ok(Date::new(timestamp, zone_info(tz, timestamp).offset));
+    }
     if let Some(date) = parse_iso_or_civil(text, tz)? {
         return Ok(date);
     }

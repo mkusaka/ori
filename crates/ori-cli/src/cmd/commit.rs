@@ -268,6 +268,7 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
     if old_commit
         .as_ref()
         .is_some_and(|commit| commit.tree == tree)
+        && parents.len() < 2
         && !opt.allow_empty
         && !opt.amend
         && opt.fixup.is_none()
@@ -455,6 +456,11 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         .unwrap_or(if edit { "strip" } else { "whitespace" });
     let template_was_selected = opt.template.is_some() || config.value("commit.template").is_some();
     let edit_path = repo.git_dir.join("COMMIT_EDITMSG");
+    let merge_message = if message.is_empty() && opt.reuse.is_none() {
+        fs::read(repo.git_dir.join("MERGE_MSG")).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     if edit && message.is_empty() {
         let template = opt
             .template
@@ -476,6 +482,9 @@ pub fn run(parsed: ParsedArgs) -> Result<()> {
         } else {
             message = default_commit_template(&repo, &index, &config)?;
         }
+    }
+    if !merge_message.is_empty() {
+        message.splice(0..0, merge_message);
     }
     let template_before_edit = message.clone();
     let verbose_marker = if edit && verbose > 0 && config.value("commit.status").is_none_or(is_true)

@@ -108,7 +108,7 @@ fn suffix(path: &[usize]) -> String {
 
 fn short_ref(name: &str, tags_only: bool, name_only: bool) -> String {
     if let Some(tag) = name.strip_prefix("refs/tags/") {
-        if tags_only || name_only {
+        if tags_only && name_only {
             tag.to_owned()
         } else {
             format!("tags/{tag}")
