@@ -157,6 +157,19 @@ fn repack_bitmap_is_readable_by_git_and_rev_list() {
 }
 
 #[test]
+fn repack_bitmap_skips_refs_to_non_commit_objects() {
+    let t = repo();
+    let blob = t.both_stdin("repo", &["hash-object", "-w", "--stdin"], b"tagged blob\n");
+    t.both("repo", &["tag", "tagged-blob", blob.stdout.trim()]);
+    t.both("repo", &["repack", "-adbq"]);
+    let actual = t.candidate("repo", &["rev-list", "--test-bitmap", "HEAD"]);
+    assert!(
+        actual.stdout.contains("OK!"),
+        "bitmap was not verified: {actual:?}"
+    );
+}
+
+#[test]
 fn multi_pack_index_bitmap_is_readable_by_git() {
     let t = repo();
     t.fixture("repo", &["repack", "-a", "-d", "-q", "-b"]);
