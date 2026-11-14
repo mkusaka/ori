@@ -564,6 +564,7 @@ fn parse(parsed: ParsedArgs, default: Format) -> Result<Parsed> {
                     "no-patch" | "no-patch-short" => {
                         out.no_patch = true;
                         out.render.patch = false;
+                        out.render.summary = false;
                     }
                     "tree" => out.tree = true,
                     "null" => out.render.nul = true,

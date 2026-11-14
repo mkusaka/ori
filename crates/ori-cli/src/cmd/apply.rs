@@ -190,7 +190,7 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8], name: Option<&str>) 
             "error: No valid patches in input\n".into(),
         ));
     }
-    let whitespace_failure = match name {
+    let mut whitespace = match name {
         Some(name) => check_whitespace(&parsed, &mut files, name)?,
         None => None,
     };
@@ -198,8 +198,11 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8], name: Option<&str>) 
     if stat_mode {
         print_stats(&files, parsed.is_set("numstat"), parsed.is_set("summary"));
     }
-    if let Some(failure) = whitespace_failure {
-        return Err(failure);
+    if let Some(check) = &whitespace
+        && check.stops()
+        && check.lines > 0
+    {
+        return Err(check.finish().unwrap_or(Error::Exit(128, String::new())));
     }
     if stat_mode {
         return Ok(());
@@ -211,9 +214,12 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8], name: Option<&str>) 
     let autocrlf_enabled = Config::read_all(Some(&repo))?
         .value("core.autocrlf")
         .is_some_and(|value| value.eq_ignore_ascii_case("input") || is_true(value));
+    let file_mode = Config::read_all(Some(&repo))?
+        .value("core.filemode")
+        .is_none_or(is_true);
     let mut threeway_conflict = false;
     let update_index = cached || parsed.is_set("index");
-    for file in files {
+    for (file_index, mut file) in files.into_iter().enumerate() {
         let path = file.path.clone();
         if path.contains(&0) || (path.starts_with(b"../") && !parsed.is_set("unsafe-paths")) {
             return Err(Error::fatal("invalid path in patch"));
@@ -224,6 +230,27 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8], name: Option<&str>) 
         } else {
             full.exists()
         };
+        let current_mode = if update_index || !file_mode {
+            index.find(&path, 0).map(|entry| entry.mode)
+        } else {
+            fs::symlink_metadata(&full).ok().map(|meta| {
+                if meta.file_type().is_symlink() {
+                    0o120000
+                } else if meta.permissions().mode() & 0o111 != 0 {
+                    0o100755
+                } else {
+                    0o100644
+                }
+            })
+        };
+        if let (Some(current), Some(expected)) = (current_mode, file.preimage_mode)
+            && current != expected
+        {
+            eprintln!(
+                "warning: {} has type {current:o}, expected {expected:o}",
+                String::from_utf8_lossy(&path)
+            );
+        }
         let has_threeway_base = parsed.is_set("3way") && file.base_oid.is_some();
         if ((file.new_file && exists) || (file.deleted_file && !exists)) && !has_threeway_base {
             return Err(Error::Exit(
@@ -255,6 +282,13 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8], name: Option<&str>) 
         } else {
             cleaned_worktree.clone().unwrap_or_default()
         };
+        if let Some(check) = whitespace.as_mut() {
+            let before = check.lines;
+            check.blank_at_eof(file_index, &mut file, &current);
+            if check.stops() && check.lines > before {
+                return Err(check.finish().unwrap_or(Error::Exit(128, String::new())));
+            }
+        }
         if parsed.is_set("index")
             && !cached
             && exists
@@ -394,6 +428,9 @@ pub(super) fn apply_patch(parsed: ParsedArgs, patch: &[u8], name: Option<&str>) 
     if update_index && !parsed.is_set("check") {
         repo.write_index(&index)?;
     }
+    if let Some(error) = whitespace.as_ref().and_then(WhitespaceCheck::finish) {
+        return Err(error);
+    }
     if threeway_conflict {
         if !cached {
             ori_core::rerere::handle_conflicts(&repo, false)?;
@@ -412,13 +449,122 @@ enum WhitespaceAction {
     ErrorAll,
 }
 
+/// Whitespace problems found in a patch: reported as they are found and
+/// summarised once the patch is applied.
+struct WhitespaceCheck {
+    action: WhitespaceAction,
+    name: String,
+    /// The rule for each file of the patch, in order.
+    rules: Vec<WhitespaceRule>,
+    lines: usize,
+    shown: usize,
+    fixed: usize,
+}
+
+impl WhitespaceCheck {
+    fn report(&mut self, message: String) {
+        if self.action == WhitespaceAction::ErrorAll || self.shown < 5 {
+            self.shown += 1;
+            eprintln!("{message}");
+        }
+    }
+
+    fn stops(&self) -> bool {
+        matches!(
+            self.action,
+            WhitespaceAction::Error | WhitespaceAction::ErrorAll
+        )
+    }
+
+    /// Blank lines the last hunk leaves at the end of `preimage`, which
+    /// only applying can tell. Under fix they are dropped.
+    fn blank_at_eof(&mut self, file_index: usize, file: &mut FilePatch, preimage: &[u8]) {
+        let rule = self.rules[file_index];
+        let Some(hunk) = file.hunks.last_mut() else {
+            return;
+        };
+        let end = hunk.old_start.saturating_sub(1) + hunk.old_count;
+        if !rule.blank_at_eof || end < preimage.split_inclusive(|b| *b == b'\n').count() {
+            return;
+        }
+        let run = hunk
+            .lines
+            .iter()
+            .rev()
+            .take_while(|(kind, data)| {
+                matches!(kind, b' ' | b'+') && data.iter().all(u8::is_ascii_whitespace)
+            })
+            .count();
+        let start = hunk.lines.len() - run;
+        let Some(first) = (start..hunk.lines.len()).find(|at| hunk.lines[*at].0 == b'+') else {
+            return;
+        };
+        let data = &hunk.lines[first].1;
+        let message = format!(
+            "{}:{}: new blank line at EOF.\n+{}",
+            self.name,
+            hunk.line_numbers[first],
+            String::from_utf8_lossy(data.strip_suffix(b"\n").unwrap_or(data))
+        );
+        self.report(message);
+        if self.action == WhitespaceAction::Fix {
+            let keep = (0..hunk.lines.len())
+                .map(|at| at < start || hunk.lines[at].0 != b'+')
+                .collect::<Vec<_>>();
+            let mut flags = keep.iter();
+            hunk.lines.retain(|_| *flags.next().unwrap_or(&true));
+            let mut flags = keep.iter();
+            hunk.line_numbers.retain(|_| *flags.next().unwrap_or(&true));
+        } else {
+            self.lines += 1;
+        }
+    }
+
+    /// The closing summary; the error to stop with under the error modes.
+    fn finish(&self) -> Option<Error> {
+        let total = self.lines + self.fixed;
+        if total == 0 {
+            return None;
+        }
+        let squelched = total.saturating_sub(self.shown);
+        if squelched > 0 && self.action != WhitespaceAction::ErrorAll {
+            let plural = if squelched == 1 { "" } else { "s" };
+            eprintln!("warning: squelched {squelched} whitespace error{plural}");
+        }
+        let lines = if self.action == WhitespaceAction::Fix {
+            self.fixed
+        } else {
+            self.lines
+        };
+        let (noun, verb) = if lines == 1 {
+            ("line", "adds")
+        } else {
+            ("lines", "add")
+        };
+        match self.action {
+            _ if self.stops() => Some(Error::Exit(
+                128,
+                format!("error: {lines} {noun} {verb} whitespace errors."),
+            )),
+            WhitespaceAction::Fix => {
+                eprintln!("warning: {lines} {noun} applied after fixing whitespace errors.");
+                None
+            }
+            _ => {
+                eprintln!("warning: {lines} {noun} {verb} whitespace errors.");
+                None
+            }
+        }
+    }
+}
+
 /// Report the whitespace problems added lines carry, fixing them under
-/// `--whitespace=fix`. Returns the error to stop with under `error` modes.
+/// `--whitespace=fix`. `None` when nothing is to be checked.
 fn check_whitespace(
     parsed: &ParsedArgs,
     files: &mut [FilePatch],
     name: &str,
-) -> Result<Option<Error>> {
+) -> Result<Option<WhitespaceCheck>> {
     let repo = Repository::discover().ok();
     let config = Config::read_all(repo.as_ref())?;
     let requested = parsed
@@ -456,7 +602,14 @@ fn check_whitespace(
         root: &root,
         git_dir: &git_dir,
     };
-    let (mut lines, mut shown) = (0usize, 0usize);
+    let mut check = WhitespaceCheck {
+        action,
+        name: name.to_owned(),
+        rules: Vec::with_capacity(files.len()),
+        lines: 0,
+        shown: 0,
+        fixed: 0,
+    };
     for file in files.iter_mut() {
         let attributes = check_attributes(
             &attribute_files,
@@ -472,6 +625,7 @@ fn check_whitespace(
             }
             _ => configured,
         };
+        check.rules.push(rule);
         for hunk in &mut file.hunks {
             for ((kind, data), number) in hunk.lines.iter_mut().zip(&hunk.line_numbers) {
                 if *kind != b'+' {
@@ -479,56 +633,33 @@ fn check_whitespace(
                 }
                 let newline = data.ends_with(b"\n");
                 let content = &data[..data.len() - usize::from(newline)];
-                let errors = rule.line_errors(content);
+                let mut errors = rule.line_errors(content);
+                let incomplete = !newline && rule.incomplete_line && !file.postimage_symlink;
+                if incomplete {
+                    errors.push("no newline at the end of file");
+                }
                 if errors.is_empty() {
                     continue;
                 }
-                lines += 1;
-                if action == WhitespaceAction::ErrorAll || shown < 5 {
-                    shown += 1;
-                    eprintln!(
-                        "{name}:{number}: {}.\n{}",
-                        errors.join(", "),
-                        String::from_utf8_lossy(content)
-                    );
-                }
+                check.report(format!(
+                    "{name}:{number}: {}.\n{}",
+                    errors.join(", "),
+                    String::from_utf8_lossy(content)
+                ));
                 if action == WhitespaceAction::Fix {
                     let mut fixed = rule.fix_line(content);
-                    if newline {
+                    if newline || incomplete {
                         fixed.push(b'\n');
                     }
                     *data = fixed;
+                    check.fixed += 1;
+                } else {
+                    check.lines += 1;
                 }
             }
         }
     }
-    if lines == 0 {
-        return Ok(None);
-    }
-    let squelched = lines - shown;
-    if squelched > 0 {
-        let plural = if squelched == 1 { "" } else { "s" };
-        eprintln!("warning: squelched {squelched} whitespace error{plural}");
-    }
-    let (noun, verb) = if lines == 1 {
-        ("line", "adds")
-    } else {
-        ("lines", "add")
-    };
-    Ok(match action {
-        WhitespaceAction::Error | WhitespaceAction::ErrorAll => Some(Error::Exit(
-            128,
-            format!("error: {lines} {noun} {verb} whitespace errors."),
-        )),
-        WhitespaceAction::Fix => {
-            eprintln!("warning: {lines} {noun} applied after fixing whitespace errors.");
-            None
-        }
-        _ => {
-            eprintln!("warning: {lines} {noun} {verb} whitespace errors.");
-            None
-        }
-    })
+    Ok(Some(check))
 }
 
 fn apply_favor(repo: &Repository, root: &Path, path: &[u8], parsed: &ParsedArgs) -> Result<Favor> {
@@ -722,6 +853,10 @@ struct FilePatch {
     binary: Option<(bool, Vec<u8>)>,
     base_oid: Option<String>,
     new_mode: Option<u32>,
+    /// The file the patch produces is a symbolic link.
+    postimage_symlink: bool,
+    /// The mode the patch expects the file to have before it applies.
+    preimage_mode: Option<u32>,
     new_file: bool,
     deleted_file: bool,
     added: usize,
@@ -792,6 +927,8 @@ fn parse_patch(
                     binary: None,
                     base_oid: None,
                     new_mode: None,
+                    postimage_symlink: false,
+                    preimage_mode: None,
                     new_file: false,
                     deleted_file: false,
                     added: 0,
@@ -823,6 +960,40 @@ fn parse_patch(
             && let Some(file) = files.last_mut()
         {
             file.new_mode = parse_mode(&lines[i][9..]);
+        }
+        let postimage_mode = if reverse {
+            [&b"deleted file mode "[..], b"old mode "]
+        } else {
+            [&b"new file mode "[..], b"new mode "]
+        }
+        .iter()
+        .find_map(|prefix| lines[i].strip_prefix(*prefix))
+        .or_else(|| {
+            lines[i]
+                .starts_with(b"index ")
+                .then(|| lines[i].rsplit(|byte| *byte == b' ').next())
+                .flatten()
+        });
+        if let Some(mode) = postimage_mode.and_then(parse_mode)
+            && let Some(file) = files.last_mut()
+        {
+            file.postimage_symlink = mode == 0o120000;
+        }
+        let preimage_mode = if reverse {
+            lines[i].strip_prefix(b"new mode ")
+        } else {
+            lines[i].strip_prefix(b"old mode ")
+        }
+        .or_else(|| {
+            lines[i]
+                .starts_with(b"index ")
+                .then(|| lines[i].rsplit(|byte| *byte == b' ').next())
+                .flatten()
+        });
+        if let Some(mode) = preimage_mode.and_then(parse_mode)
+            && let Some(file) = files.last_mut()
+        {
+            file.preimage_mode = Some(mode);
         }
         if lines[i].starts_with(b"deleted file mode ")
             && let Some(file) = files.last_mut()
@@ -884,6 +1055,9 @@ fn parse_patch(
                     }
                 } else if line.starts_with(b"-- ") {
                     break;
+                } else if line == b"\n" {
+                    h.line_numbers.push(i + 1);
+                    h.lines.push((b' ', line.to_vec()));
                 } else if let Some(kind) = line
                     .first()
                     .copied()
