@@ -1002,7 +1002,7 @@ fn run_todo(repo: &Repository, mut state: SequencerState) -> Result<()> {
             && !state.ignore_date
             && !state.committer_date_is_author_date
             && (state.keep_empty || !started_empty)
-            && item.action == TodoAction::Pick
+            && matches!(item.action, TodoAction::Pick | TodoAction::Reword)
             && source.parents.first() == Some(&head)
         {
             let result = merge::merge_tree_ids(
@@ -1014,6 +1014,9 @@ fn run_todo(repo: &Repository, mut state: SequencerState) -> Result<()> {
             )?;
             apply_rebase_result(repo, &result)?;
             repo.set_detached_head(oid)?;
+            if item.action == TodoAction::Reword {
+                reword_head(repo)?;
+            }
             state.done.items.push(item);
             processed += 1;
             state.write(repo, StateLayout::RebaseMerge)?;
@@ -1372,24 +1375,6 @@ fn commit_rebased(
     let mut author = source.author.clone();
     let mut parents = vec![head];
     match item.action {
-        TodoAction::Reword => {
-            let edit_path = repo.git_dir.join("COMMIT_EDITMSG");
-            write_lockfile(&edit_path, &message)?;
-            super::commit::run_editor(&config, &edit_path)?;
-            let edited = fs::read(&edit_path)?;
-            message = super::commit::clean_message(
-                &edited,
-                "strip",
-                true,
-                config.value("core.commentchar").unwrap_or("#"),
-            );
-            if message.iter().all(u8::is_ascii_whitespace) {
-                return Err(Error::Exit(
-                    1,
-                    "Aborting commit due to empty commit message.\n".into(),
-                ));
-            }
-        }
         TodoAction::Fixup | TodoAction::Squash => {
             let previous = ori_core::revision::read_commit(repo, head)?;
             parents = previous.parents.clone();
@@ -1472,6 +1457,42 @@ fn commit_rebased(
         Vec::new(),
         message,
         "rebase",
+    )?;
+    if item.action == TodoAction::Reword {
+        reword_head(repo)?;
+    }
+    Ok(())
+}
+
+/// Like Git, a reword picks the commit first and then amends its message,
+/// so the editor sees a clean tree with HEAD at the picked commit.
+fn reword_head(repo: &Repository) -> Result<()> {
+    let config = Config::read_all(Some(repo))?;
+    let head = repo.resolve_ref("HEAD")?;
+    let commit = ori_core::revision::read_commit(repo, head)?;
+    let edit_path = repo.git_dir.join("COMMIT_EDITMSG");
+    write_lockfile(&edit_path, &commit.message)?;
+    super::commit::run_editor(&config, &edit_path)?;
+    let message = super::commit::clean_message(
+        &fs::read(&edit_path)?,
+        "strip",
+        true,
+        config.value("core.commentchar").unwrap_or("#"),
+    );
+    if message.iter().all(u8::is_ascii_whitespace) {
+        return Err(Error::Exit(
+            1,
+            "Aborting commit due to empty commit message.\n".into(),
+        ));
+    }
+    repo.commit_index(
+        &repo.read_index()?,
+        commit.parents,
+        commit.author,
+        identity(&config, IdentityRole::Committer)?,
+        Vec::new(),
+        message,
+        "rebase (reword)",
     )?;
     Ok(())
 }
