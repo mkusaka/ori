@@ -115,6 +115,7 @@ pub mod reftable;
 pub mod regex;
 pub mod replace_object;
 pub mod repository;
+pub mod rerere;
 pub mod resolve_undo;
 pub mod run_command;
 pub mod setup;

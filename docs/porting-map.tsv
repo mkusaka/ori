@@ -182,6 +182,7 @@ sub-process.c	gitcore::sub_process	ported
 attr.c	gitcore::attr	ported
 convert.c	gitcore::convert	ported
 merge-ll.c	gitcore::merge_ll	ported
+rerere.c	gitcore::rerere	ported
 userdiff.c	gitcore::userdiff	ported (textconv caching waits for notes-cache.c)
 reflog.c	gitcore::reflog	ported
 refspec.c	gitcore::refspec	ported (apply_negative_refspecs() waits for remote.c)
