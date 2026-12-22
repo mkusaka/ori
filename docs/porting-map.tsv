@@ -96,9 +96,9 @@ git-zlib.c	gitcore::git_zlib	ported
 diffcore-delta.c	gitcore::diffcore_delta	partial (filespec caching left to the caller)
 alloc.c	gitcore::alloc	ported
 blob.c	gitcore::blob	ported
-tree.c	gitcore::tree	partial (parsing pending)
-tag.c	gitcore::tag	partial (parsing, signature checks pending)
-commit.c	gitcore::commit	partial (lookup, lists, buffers; parsing and the rest pending)
+tree.c	gitcore::tree	ported
+tag.c	gitcore::tag	partial (signature checks pending)
+commit.c	gitcore::commit	partial (creating commits, signatures, fork points, hooks pending)
 commit-slab.h	gitcore::commit_slab	ported
 commit-graph.c	gitcore::commit_graph	pending (placeholder: no lookups)
 object-file.c	gitcore::object_file	partial (work tree files, transactions pending)
@@ -121,6 +121,9 @@ write-or-die.c	gitcore::write_or_die	ported
 packfile.c	gitcore::packfile	pending
 promisor-remote.c	gitcore::promisor_remote	pending (dies when needed)
 progress.c	gitcore::progress	pending (dies when needed)
+tree-walk.c	gitcore::tree_walk	ported (attribute pathspecs, trace2 statistics pending)
+shallow.c	gitcore::shallow	partial (shallow file and grafts)
+pathspec.c	gitcore::pathspec	pending (types only)
 alias.c	gitcore::alias	ported
 pager.c	gitcore::pager	ported
 common-init.c	gitcore::common_init	ported
