@@ -29,6 +29,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("parse-options-flags", parse_options::cmd_parse_options_flags),
     ("parse-subcommand", parse_options::cmd_parse_subcommand),
     ("progress", progress::cmd_progress),
+    ("promisor-remote", objects::cmd_promisor_remote),
     ("rev-parse", objects::cmd_rev_parse),
     ("run-command", run_command::cmd_run_command),
     ("string-list", cmd_string_list),

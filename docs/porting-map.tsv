@@ -138,7 +138,7 @@ pack-objects.c	gitcore::pack_objects	ported
 chunk-format.c	gitcore::chunk_format	ported
 midx.c	gitcore::midx	ported
 pack-bitmap.c	gitcore::pack_bitmap	pending (only the checksum verification)
-promisor-remote.c	gitcore::promisor_remote	pending (dies when needed)
+promisor-remote.c	gitcore::promisor_remote	ported (object filters of list-objects-filter-options.c pending)
 tree-walk.c	gitcore::tree_walk	ported (attribute pathspecs pending)
 shallow.c	gitcore::shallow	partial (shallow file and grafts)
 pathspec.c	gitcore::pathspec	pending (types only)
