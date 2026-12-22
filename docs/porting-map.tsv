@@ -143,3 +143,4 @@ builtin/url-parse.c	gitcore::builtin::url_parse	ported
 attr.c	gitcore::attr	ported (index lookups wait for read-cache.c)
 convert.c	gitcore::convert	ported (index lookups wait for read-cache.c)
 merge-ll.c	gitcore::merge_ll	ported
+userdiff.c	gitcore::userdiff	ported (textconv caching waits for notes-cache.c)

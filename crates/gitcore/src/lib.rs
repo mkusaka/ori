@@ -100,6 +100,7 @@ pub mod tree_walk;
 mod unicode_width;
 pub mod url;
 pub mod urlmatch;
+pub mod userdiff;
 pub mod utf8;
 pub mod varint;
 pub mod version;
