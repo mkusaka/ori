@@ -97,9 +97,13 @@ impl Repo {
     }
 
     pub fn test_tool(&self, args: &[&str]) -> Output {
+        self.test_tool_in(args, b"")
+    }
+
+    pub fn test_tool_in(&self, args: &[&str], input: &[u8]) -> Output {
         let mut cmd = Command::new(self.upstream.join("t/helper/test-tool"));
         cmd.args(args).current_dir(&self.dir).env("GIT_EXEC_PATH", &self.upstream);
-        run(isolate(&mut cmd), b"")
+        run(isolate(&mut cmd), input)
     }
 
     /// Runs the test `name` of this program in another process, with this

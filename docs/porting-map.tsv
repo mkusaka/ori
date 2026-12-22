@@ -125,6 +125,8 @@ hash-lookup.c	gitcore::hash_lookup	ported
 pack-revindex.c	gitcore::pack_revindex	ported
 pack-mtimes.c	gitcore::pack_mtimes	ported
 pack-check.c	gitcore::pack_check	ported
+pack-write.c	gitcore::pack_write	ported
+pack-objects.c	gitcore::pack_objects	ported
 chunk-format.c	gitcore::chunk_format	ported
 midx.c	gitcore::midx	ported
 pack-bitmap.c	gitcore::pack_bitmap	pending (only the checksum verification)
