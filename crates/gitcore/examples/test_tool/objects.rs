@@ -9,10 +9,13 @@ use gitcore::object_name::{
 };
 use gitcore::repository::{Repository, the_repository};
 use gitcore::usage::b;
-use gitcore::{die, environment, printf, setup};
+use gitcore::{die, environment, printf, promisor_remote, setup};
 
 fn open() -> (&'static Repository, Option<&'static [u8]>) {
     let r = the_repository();
+    if gitcore::parse::git_env_bool("GIT_NO_LAZY_FETCH", false) {
+        r.fetch_if_missing.set(false);
+    }
     let prefix = setup::setup_git_directory(r);
     gitcore::config::repo_config(Some(r), &mut |k, v, ctx| environment::git_default_config(k, v, ctx));
     (r, prefix)
@@ -95,6 +98,29 @@ pub fn cmd_check_mailmap(args: &mut Vec<Vec<u8>>) -> i32 {
             mailmap.map_user(&mut mail, &mut name);
             printf!("{}{}<{}>\n", b(name), if name.is_empty() { "" } else { " " }, b(mail));
         }
+    }
+    0
+}
+
+/// `promisor-remote info`, `promisor-remote reply <info>` or `promisor-remote list`
+pub fn cmd_promisor_remote(args: &mut Vec<Vec<u8>>) -> i32 {
+    let (r, _) = open();
+    match (args[1].as_slice(), args.get(2)) {
+        (b"info", _) => printf!("{}\n", b(&promisor_remote::promisor_remote_info(r).unwrap_or_default())),
+        (b"reply", Some(info)) => {
+            // Fetching sends two requests, each with a reply.
+            promisor_remote::promisor_remote_reply(info);
+            printf!("{}\n", b(&promisor_remote::promisor_remote_reply(info).unwrap_or_default()));
+        }
+        (b"list", accepted) => {
+            if let Some(accepted) = accepted {
+                promisor_remote::mark_promisor_remotes_as_accepted(r, accepted);
+            }
+            if let Some(remote) = promisor_remote::repo_promisor_remote_find(r, None) {
+                printf!("{} {}\n", b(&remote.name), i32::from(remote.accepted.get()));
+            }
+        }
+        _ => die!("usage: promisor-remote (info | reply <info> | list [<accepted>])"),
     }
     0
 }

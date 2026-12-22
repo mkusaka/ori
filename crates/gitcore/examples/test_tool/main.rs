@@ -46,6 +46,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("ref-store", refs::cmd_ref_store),
     ("reflog", refs::cmd_reflog),
     ("refs", refs::cmd_refs),
+    ("promisor-remote", objects::cmd_promisor_remote),
     ("rev-parse", objects::cmd_rev_parse),
     ("run-command", run_command::cmd_run_command),
     ("scrap-cache-tree", index::cmd_scrap_cache_tree),

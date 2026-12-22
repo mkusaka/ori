@@ -1,9 +1,13 @@
 //! Parsing of `--filter=<filter-spec>`. Ported from
 //! list-objects-filter-options.c.
 
+use crate::config::repo_config_set;
 use crate::object::ObjectType;
 use crate::parse::git_parse_ulong;
 use crate::parse_options::{Opt, opt_callback};
+use crate::promisor_remote::{repo_promisor_remote_find, repo_promisor_remote_reinit};
+use crate::repository::the_repository;
+use crate::setup::upgrade_repository_format;
 use crate::strbuf::addstr_urlencode;
 use crate::url::url_percent_decode;
 use crate::usage::b;
@@ -229,6 +233,39 @@ impl ListObjectsFilterOptions {
         self.release();
         self.no_filter = true;
     }
+
+    /// `partial_clone_get_default_filter_spec()`: takes over the filter that is
+    /// configured for the promisor remote, but silently ignores it if it is
+    /// invalid.
+    pub fn partial_clone_get_default_filter_spec(&mut self, remote: &[u8]) {
+        let promisor = repo_promisor_remote_find(the_repository(), Some(remote));
+        let filter = promisor.and_then(|promisor| promisor.partial_clone_filter.borrow().clone());
+        if let Some(filter) = filter
+            && self.gently_parse(&filter).is_ok()
+        {
+            self.filter_spec.extend(filter);
+        }
+    }
+}
+
+/// Makes `remote` a promisor remote, and records the filter for subsequent
+/// fetches from it unless there is one already.
+pub fn partial_clone_register(remote: &[u8], filter_options: &mut ListObjectsFilterOptions) {
+    let r = the_repository();
+    if let Some(promisor) = repo_promisor_remote_find(r, Some(remote)) {
+        if promisor.partial_clone_filter.borrow().is_some() {
+            return;
+        }
+    } else {
+        if upgrade_repository_format(r, 1) < 0 {
+            die!("unable to upgrade repository format to support partial clone");
+        }
+        repo_config_set(r, &xstrfmt!("remote.{}.promisor", b(remote)), Some(b"true"));
+    }
+    let filter_name = xstrfmt!("remote.{}.partialclonefilter", b(remote));
+    repo_config_set(r, &filter_name, Some(filter_options.expand_spec()));
+    // Make sure the config info are reset
+    repo_promisor_remote_reinit(r);
 }
 
 /// `OPT_PARSE_LIST_OBJECTS_FILTER()`
