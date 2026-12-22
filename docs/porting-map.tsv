@@ -1,5 +1,5 @@
 # upstream file	rust module	status
-usage.c	gitcore::usage	ported (trace2 hooks pending)
+usage.c	gitcore::usage	ported
 strbuf.c	gitcore::strbuf	partial (path helpers pending; re-encoding lives in gitcore::utf8)
 wrapper.c	gitcore::wrapper	partial (mmap, writev pending)
 hash.c	gitcore::hash	ported
@@ -45,7 +45,7 @@ setup.c	gitcore::setup	partial (creating the reference database, moving linked w
 tempfile.c	gitcore::tempfile	ported
 lockfile.c	gitcore::lockfile	ported
 trace.c	gitcore::trace	ported
-run-command.c	gitcore::run_command	partial (parallel processes, auto maintenance, start_bg_command pending)
+run-command.c	gitcore::run_command	ported
 exec-cmd.c	gitcore::exec_cmd	ported
 advice.c	gitcore::advice	ported
 ident.c	gitcore::ident	ported
@@ -54,7 +54,7 @@ chdir-notify.c	gitcore::chdir_notify	ported
 copy.c	gitcore::copy	ported
 version.c	gitcore::version	partial
 compat/precompose_utf8.c	gitcore::precompose_utf8	ported
-trace2.c	gitcore::trace2	placeholder (dies if tracing is requested)
+trace2.c	gitcore::trace2	ported
 refs.c	gitcore::refs	partial (names and storage formats only)
 odb.c	gitcore::odb	ported
 object-name.c	gitcore::object_name	partial (configuration only)
@@ -108,7 +108,7 @@ odb/source.c	gitcore::odb::source	ported
 odb/source-files.c	gitcore::odb::source_files	partial (optimize pending)
 odb/source-loose.c	gitcore::odb::source_loose	ported
 odb/source-inmemory.c	gitcore::odb::source_inmemory	ported
-odb/source-packed.c	gitcore::odb::source_packed	pending (dies when packs exist)
+odb/source-packed.c	gitcore::odb::source_packed	partial (object filters in for_each_object pending)
 odb/streaming.c	gitcore::odb::streaming	ported
 odb/transaction.c	gitcore::odb::transaction	ported
 oid-array.c	gitcore::oid_array	ported
@@ -118,10 +118,18 @@ oidtree.c	gitcore::oidtree	ported
 replace-object.c	gitcore::replace_object	ported (reading the references pending)
 statinfo.c	gitcore::statinfo	ported
 write-or-die.c	gitcore::write_or_die	ported
-packfile.c	gitcore::packfile	pending
+packfile.c	gitcore::packfile	partial (promisor object names pending)
+packfile-list.c	gitcore::packfile_list	ported
+csum-file.c	gitcore::csum_file	ported
+hash-lookup.c	gitcore::hash_lookup	ported
+pack-revindex.c	gitcore::pack_revindex	ported
+pack-mtimes.c	gitcore::pack_mtimes	ported
+pack-check.c	gitcore::pack_check	ported
+chunk-format.c	gitcore::chunk_format	ported
+midx.c	gitcore::midx	ported
+pack-bitmap.c	gitcore::pack_bitmap	pending (only the checksum verification)
 promisor-remote.c	gitcore::promisor_remote	pending (dies when needed)
-progress.c	gitcore::progress	pending (dies when needed)
-tree-walk.c	gitcore::tree_walk	ported (attribute pathspecs, trace2 statistics pending)
+tree-walk.c	gitcore::tree_walk	ported (attribute pathspecs pending)
 shallow.c	gitcore::shallow	partial (shallow file and grafts)
 pathspec.c	gitcore::pathspec	pending (types only)
 alias.c	gitcore::alias	ported
@@ -133,3 +141,20 @@ git.c	gitcore::git	ported (unported commands die)
 builtin/init-db.c	gitcore::builtin::init_db	ported
 tmp-objdir.c	gitcore::tmp_objdir	ported
 gpg-interface.c	gitcore::gpg_interface	ported
+progress.c	gitcore::progress	ported
+hook.c	gitcore::hook	ported
+thread-utils.c	gitcore::thread_utils	ported (online_cpus; the mutex helpers are std::sync)
+trace2/tr2_cfg.c	gitcore::trace2::tr2_cfg	ported
+trace2/tr2_cmd_name.c	gitcore::trace2::tr2_cmd_name	ported
+trace2/tr2_ctr.c	gitcore::trace2::tr2_ctr	ported
+trace2/tr2_dst.c	gitcore::trace2::tr2_dst	ported
+trace2/tr2_sid.c	gitcore::trace2::tr2_sid	ported
+trace2/tr2_sysenv.c	gitcore::trace2::tr2_sysenv	ported
+trace2/tr2_tbuf.c	gitcore::trace2::tr2_tbuf	ported
+trace2/tr2_tgt_event.c	gitcore::trace2::tr2_tgt_event	ported
+trace2/tr2_tgt_normal.c	gitcore::trace2::tr2_tgt_normal	ported
+trace2/tr2_tgt_perf.c	gitcore::trace2::tr2_tgt_perf	ported
+trace2/tr2_tls.c	gitcore::trace2::tr2_tls	ported
+trace2/tr2_tmr.c	gitcore::trace2::tr2_tmr	ported
+compat/darwin/procinfo.c	gitcore::procinfo	ported
+compat/linux/procinfo.c	gitcore::procinfo	ported

@@ -6,9 +6,10 @@
 //! formatting through these helpers is lossless.
 
 use crate::ctype::iscntrl;
-use crate::stdio;
 use crate::wrapper::write_in_full;
-use std::cell::Cell;
+use crate::{stdio, trace2};
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
@@ -169,43 +170,146 @@ fn die_is_recursing() -> bool {
     false
 }
 
-pub fn die_fmt(args: fmt::Arguments<'_>) -> ! {
+/// Turns the format of a Rust macro into that of the C function, which trace2
+/// records to aggregate messages. The types are unknown, so that every
+/// argument becomes a `%s`.
+fn c_format(fmt: &str) -> String {
+    let mut out = String::with_capacity(fmt.len());
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '%' => out.push_str("%%"),
+            '{' | '}' if chars.peek() == Some(&c) => {
+                chars.next();
+                out.push(c);
+            }
+            '{' => {
+                chars.by_ref().find(|&c| c == '}');
+                out.push_str("%s");
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// `fmt_with_err()`
+fn fmt_with_err(fmt: &str, e: i32) -> Cow<'_, str> {
+    if !trace2::is_enabled() {
+        return Cow::Borrowed(fmt);
+    }
+    let escaped = strerror(e).replace('{', "{{").replace('}', "}}");
+    Cow::Owned(format!("{fmt}: {escaped}"))
+}
+
+fn fmt_of(args: &fmt::Arguments<'_>) -> Cow<'static, str> {
+    args.as_str().map_or(Cow::Borrowed("{}"), |s| Cow::Owned(s.replace('{', "{{").replace('}', "}}")))
+}
+
+thread_local! {
+    /// The format of the message that is being passed to a routine.
+    static CURRENT_FMT: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn trace_error(msg: &[u8]) {
+    if trace2::is_enabled() {
+        let fmt = CURRENT_FMT.with_borrow(String::clone);
+        trace2::cmd_error(&fmt, msg);
+    }
+}
+
+fn set_fmt(fmt: &str) {
+    if trace2::is_enabled() {
+        CURRENT_FMT.set(c_format(fmt));
+    }
+}
+
+/// `die_message_builtin()`, for the routines that replace others.
+pub fn die_message_builtin(msg: &[u8]) {
+    trace_error(msg);
+    freport(2, "fatal: ", msg);
+}
+
+// The functions ending in `_fl` take the format as written in the source. The
+// ones ending in `_fmt` are for callers without one.
+
+#[track_caller]
+pub fn die_fl(fmt: &str, args: fmt::Arguments<'_>) -> ! {
     let msg = render(args);
     if die_is_recursing() {
         let _ = write_in_full(2, b"fatal: recursion detected in die handler\n");
         stdio::exit(128);
     }
+    set_fmt(fmt);
     if let Some(f) = THREAD_DIE.with(Cell::get).or_else(|| get(&DIE_ROUTINE)) {
         f(&msg);
     }
-    freport(2, "fatal: ", &msg);
+    die_message_builtin(&msg);
     stdio::exit(128)
 }
 
+#[track_caller]
+pub fn die_fmt(args: fmt::Arguments<'_>) -> ! {
+    die_fl(&fmt_of(&args), args)
+}
+
 pub fn die_message_fmt(args: fmt::Arguments<'_>) -> i32 {
-    freport(2, "fatal: ", &render(args));
+    set_fmt(&fmt_of(&args));
+    die_message_builtin(&render(args));
     128
 }
 
-pub fn error_fmt(args: fmt::Arguments<'_>) -> i32 {
+pub fn error_fl(fmt: &str, args: fmt::Arguments<'_>) -> i32 {
     let msg = render(args);
+    set_fmt(fmt);
     match get(&ERROR_ROUTINE) {
         Some(f) => f(&msg),
-        None => freport(2, "error: ", &msg),
+        None => {
+            trace_error(&msg);
+            freport(2, "error: ", &msg);
+        }
     }
     -1
 }
 
-pub fn warning_fmt(args: fmt::Arguments<'_>) {
+pub fn error_fmt(args: fmt::Arguments<'_>) -> i32 {
+    error_fl(&fmt_of(&args), args)
+}
+
+pub fn warning_fl(fmt: &str, args: fmt::Arguments<'_>) {
     let msg = render(args);
+    set_fmt(fmt);
     match get(&WARN_ROUTINE) {
         Some(f) => f(&msg),
-        None => freport(2, "warning: ", &msg),
+        None => {
+            trace_error(&msg);
+            freport(2, "warning: ", &msg);
+        }
     }
 }
 
+pub fn warning_fmt(args: fmt::Arguments<'_>) {
+    warning_fl(&fmt_of(&args), args);
+}
+
+#[track_caller]
+pub fn die_errno_fl(e: i32, fmt: &str, args: fmt::Arguments<'_>) -> ! {
+    die_fl(&fmt_with_err(fmt, e), format_args!("{args}: {}", strerror(e)))
+}
+
+pub fn error_errno_fl(e: i32, fmt: &str, args: fmt::Arguments<'_>) -> i32 {
+    error_fl(&fmt_with_err(fmt, e), format_args!("{args}: {}", strerror(e)))
+}
+
+pub fn warning_errno_fl(e: i32, fmt: &str, args: fmt::Arguments<'_>) {
+    warning_fl(&fmt_with_err(fmt, e), format_args!("{args}: {}", strerror(e)));
+}
+
+#[track_caller]
 pub fn usage_fmt(args: fmt::Arguments<'_>) -> ! {
     freport(2, "usage: ", &render(args));
+    // An error before the command dispatch leaves us without a verb to report.
+    trace2::cmd_name("_usage_");
     stdio::exit(129)
 }
 
@@ -217,9 +321,17 @@ pub fn show_usage_if_asked(args: &[Vec<u8>], usage: &str) {
     }
 }
 
+/// `bug()`: unlike `BUG()` it returns, but the process cannot succeed.
 pub fn bug_report_fmt(file: &str, line: u32, args: fmt::Arguments<'_>) {
+    bug_report_fl(file, line, &fmt_of(&args), args);
+}
+
+pub fn bug_report_fl(file: &str, line: u32, fmt: &str, args: fmt::Arguments<'_>) {
     BUG_CALLED.store(true, Ordering::Relaxed);
-    freport(2, &format!("BUG: {file}:{line}: "), &render(args));
+    let msg = render(args);
+    freport(2, &format!("BUG: {file}:{line}: "), &msg);
+    set_fmt(fmt);
+    trace_error(&msg);
 }
 
 /// `BUG_exit_code`: makes `BUG()` exit instead of aborting (test helpers).
@@ -227,9 +339,22 @@ pub fn set_bug_exit_code(code: i32) {
     BUG_EXIT_CODE.store(code, Ordering::Relaxed);
 }
 
+#[track_caller]
 pub fn bug_fmt(file: &str, line: u32, args: fmt::Arguments<'_>) -> ! {
+    bug_fl(file, line, &fmt_of(&args), args)
+}
+
+#[track_caller]
+pub fn bug_fl(file: &str, line: u32, fmt: &str, args: fmt::Arguments<'_>) -> ! {
+    static IN_BUG: AtomicBool = AtomicBool::new(false);
     BUG_CALLED.store(false, Ordering::Relaxed);
-    freport(2, &format!("BUG: {file}:{line}: "), &render(args));
+    let msg = render(args);
+    freport(2, &format!("BUG: {file}:{line}: "), &msg);
+    if IN_BUG.swap(true, Ordering::Relaxed) {
+        std::process::abort();
+    }
+    set_fmt(fmt);
+    trace_error(&msg);
     match BUG_EXIT_CODE.load(Ordering::Relaxed) {
         0 => {}
         code => stdio::exit(code),
@@ -242,6 +367,15 @@ pub fn bug_if_bug(file: &str, line: u32, args: fmt::Arguments<'_>) {
     if BUG_CALLED.load(Ordering::Relaxed) {
         bug_fmt(file, line, args);
     }
+}
+
+/// `check_bug_if_BUG()` of common-exit.c.
+pub(crate) fn check_bug_on_exit() {
+    bug_if_bug(
+        "common-exit.c",
+        8,
+        format_args!("on exit(): had bug() call(s) in this process without explicit BUG_if_bug()"),
+    );
 }
 
 pub fn you_still_use_that(command: &str, hint: Option<&str>) -> ! {
@@ -264,36 +398,51 @@ pub fn you_still_use_that(command: &str, hint: Option<&str>) -> ! {
 
 #[macro_export]
 macro_rules! die {
+    ($fmt:literal $($a:tt)*) => { $crate::usage::die_fl($fmt, format_args!($fmt $($a)*)) };
     ($($a:tt)*) => { $crate::usage::die_fmt(format_args!($($a)*)) };
 }
 #[macro_export]
 macro_rules! die_errno {
+    ($fmt:literal $($a:tt)*) => {{
+        let e = $crate::usage::errno();
+        $crate::usage::die_errno_fl(e, $fmt, format_args!($fmt $($a)*))
+    }};
     ($($a:tt)*) => {{
         let e = $crate::usage::errno();
-        $crate::usage::die_fmt(format_args!("{}: {}", format_args!($($a)*), $crate::usage::strerror(e)))
+        $crate::usage::die_errno_fl(e, "{}", format_args!($($a)*))
     }};
 }
 /// Reports an error and evaluates to -1, like C's `error()`.
 #[macro_export]
 macro_rules! error {
+    ($fmt:literal $($a:tt)*) => { $crate::usage::error_fl($fmt, format_args!($fmt $($a)*)) };
     ($($a:tt)*) => { $crate::usage::error_fmt(format_args!($($a)*)) };
 }
 #[macro_export]
 macro_rules! error_errno {
+    ($fmt:literal $($a:tt)*) => {{
+        let e = $crate::usage::errno();
+        $crate::usage::error_errno_fl(e, $fmt, format_args!($fmt $($a)*))
+    }};
     ($($a:tt)*) => {{
         let e = $crate::usage::errno();
-        $crate::usage::error_fmt(format_args!("{}: {}", format_args!($($a)*), $crate::usage::strerror(e)))
+        $crate::usage::error_errno_fl(e, "{}", format_args!($($a)*))
     }};
 }
 #[macro_export]
 macro_rules! warning {
+    ($fmt:literal $($a:tt)*) => { $crate::usage::warning_fl($fmt, format_args!($fmt $($a)*)) };
     ($($a:tt)*) => { $crate::usage::warning_fmt(format_args!($($a)*)) };
 }
 #[macro_export]
 macro_rules! warning_errno {
+    ($fmt:literal $($a:tt)*) => {{
+        let e = $crate::usage::errno();
+        $crate::usage::warning_errno_fl(e, $fmt, format_args!($fmt $($a)*))
+    }};
     ($($a:tt)*) => {{
         let e = $crate::usage::errno();
-        $crate::usage::warning_fmt(format_args!("{}: {}", format_args!($($a)*), $crate::usage::strerror(e)))
+        $crate::usage::warning_errno_fl(e, "{}", format_args!($($a)*))
     }};
 }
 #[macro_export]
@@ -303,7 +452,16 @@ macro_rules! usagef {
 /// Reports an internal error and aborts, like C's `BUG()`.
 #[macro_export]
 macro_rules! BUG {
+    ($fmt:literal $($a:tt)*) => { $crate::usage::bug_fl(file!(), line!(), $fmt, format_args!($fmt $($a)*)) };
     ($($a:tt)*) => { $crate::usage::bug_fmt(file!(), line!(), format_args!($($a)*)) };
+}
+/// Reports an internal error like C's `bug()`. The process ends with `BUG()` at
+/// the latest when it exits.
+#[macro_export]
+macro_rules! bug {
+    ($fmt:literal $($a:tt)*) => {
+        $crate::usage::bug_report_fl(file!(), line!(), $fmt, format_args!($fmt $($a)*))
+    };
 }
 
 #[cfg(test)]
@@ -316,6 +474,11 @@ mod tests {
         assert_eq!(render(format_args!("{}", b(&all))), all);
         let reserved = raw_char(0x41).to_string();
         assert_eq!(render(format_args!("<{}>", b(&reserved))), [b"<", reserved.as_bytes(), b">"].concat());
+    }
+
+    #[test]
+    fn formats_for_trace2() {
+        assert_eq!(c_format("100% {{x}} '{}' {name} {:>3}"), "100%% {x} '%s' %s %s");
     }
 
     #[test]

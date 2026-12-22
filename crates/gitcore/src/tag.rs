@@ -7,6 +7,7 @@ use crate::gpg_interface::{GPG_VERIFY_OMIT_STATUS, GPG_VERIFY_VERBOSE, PayloadTy
 use crate::hash::ObjectId;
 use crate::hex::parse_oid_hex;
 use crate::object::{Object, ObjectType};
+use crate::packfile::is_promisor_object;
 use crate::parse::strtoumax;
 use crate::repository::{Repository, leak};
 use crate::tree::lookup_tree;
@@ -128,12 +129,6 @@ impl TagRef {
 
 fn split_line(s: &[u8]) -> Option<(&[u8], &[u8])> {
     s.iter().position(|&c| c == b'\n').map(|nl| (&s[..nl], &s[nl + 1..]))
-}
-
-/// `is_promisor_object()` belongs to packfile.c.
-fn is_promisor_object(r: &'static Repository, oid: &ObjectId) -> bool {
-    crate::promisor_remote::repo_has_promisor_remote(r)
-        && die!("not ported: checking whether {} is a promised object", oid)
 }
 
 /// `deref_tag()`: follows tags. If that fails, reports an error that mentions

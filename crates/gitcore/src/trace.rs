@@ -111,7 +111,10 @@ static TRACE_BARE: TraceKey = TraceKey::new("GIT_TRACE_BARE");
 /// Traces name the upstream file, so `run_command.rs` shows as `run-command.c`.
 pub fn upstream_file(file: &str) -> String {
     let base = file.rsplit("/src/").next().unwrap_or(file);
-    base.strip_suffix(".rs").map_or_else(|| base.to_string(), |s| format!("{}.c", s.replace('_', "-")))
+    let Some(stem) = base.strip_suffix(".rs") else { return base.to_string() };
+    // Unlike most, the files in trace2/ have underscores in their names.
+    let stem = if stem.starts_with("trace2/") { stem.to_string() } else { stem.replace('_', "-") };
+    format!("{stem}.c")
 }
 
 pub fn local_tm(secs: libc::time_t) -> libc::tm {
