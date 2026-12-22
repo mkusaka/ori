@@ -21,7 +21,7 @@ use crate::object_file::{
     finalize_object_file, for_each_file_in_obj_subdir, for_each_loose_file_in_source, format_object_header, git_open,
     loose_path, read_loose_object, set_file_times, unpack_loose_header, unpack_loose_rest,
 };
-use crate::oidtree::OidTree;
+use crate::oidtree::{OidPrefix, OidTree};
 use crate::path::{adjust_shared_perm, safe_create_dir_in_gitdir};
 use crate::progress::start_progress;
 use crate::repository::Repository;
@@ -89,9 +89,9 @@ impl OdbSourceLoose {
         loose_path(self.base.path(), oid)
     }
 
-    /// `odb_source_loose_cache()`: reads the subdirectory that may have `oid`.
-    fn load_cache(&self, oid: &ObjectId) {
-        let subdir = oid.raw()[0];
+    /// `odb_source_loose_cache()`: reads the subdirectory of the names that start
+    /// with the byte `subdir`.
+    fn load_cache(&self, subdir: u8) {
         if self.subdir_seen.borrow()[usize::from(subdir)] {
             return;
         }
@@ -168,7 +168,7 @@ impl OdbSourceLoose {
             oi => {
                 if flags & OBJECT_INFO_QUICK != 0 && oi.as_ref().is_none_or(|oi| !oi.wants(WANT_DISK_SIZE | WANT_MTIME))
                 {
-                    self.load_cache(oid);
+                    self.load_cache(oid.raw()[0]);
                     return if self.cache.borrow().contains(oid) { Ok(()) } else { Err(ReadError::NotFound) };
                 }
                 let st = lstat(path).ok_or_else(failure)?;
@@ -475,7 +475,7 @@ impl OdbSource for OdbSourceLoose {
         &'static self,
         request: Option<&ObjectInfo>,
         cb: &mut ForEachObjectCb<'_>,
-        opts: &ForEachObjectOptions<'_>,
+        opts: &ForEachObjectOptions,
     ) -> i32 {
         // There are no loose promisor objects, so we can return immediately.
         if opts.flags & ODB_FOR_EACH_OBJECT_PROMISOR_ONLY != 0 {
@@ -491,8 +491,8 @@ impl OdbSource for OdbSourceLoose {
             if ret.is_err() { -1 } else { cb(oid, Some(&mut oi)) }
         };
         if let Some(prefix) = opts.prefix {
-            self.load_cache(prefix);
-            let found: Vec<_> = self.cache.borrow().each(prefix, opts.prefix_hex_len).map(|(oid, _)| *oid).collect();
+            self.load_cache(prefix.hash[0]);
+            let found: Vec<_> = self.cache.borrow().each(prefix).map(|(oid, _)| *oid).collect();
             return found.iter().map(|oid| visit(oid, None)).find(|&r| r != 0).unwrap_or(0);
         }
         for_each_loose_file_in_source(self, Some(&mut |oid, path| visit(oid, Some(path))), None, None)
@@ -526,9 +526,13 @@ impl OdbSource for OdbSourceLoose {
     }
 
     fn find_abbrev_len(&'static self, oid: &ObjectId, min_len: u32) -> Option<u32> {
-        self.load_cache(oid);
+        self.load_cache(oid.raw()[0]);
         let cache = self.cache.borrow();
-        Some(cache.each(oid, min_len as usize).fold(min_len, |len, (o, _)| extend_abbrev_len(oid, o, len)))
+        Some(
+            cache
+                .each(OidPrefix::new(oid, min_len as usize))
+                .fold(min_len, |len, (o, _)| extend_abbrev_len(oid, o, len)),
+        )
     }
 
     fn freshen_object(&'static self, oid: &ObjectId, mtime: Option<i64>) -> bool {
