@@ -65,7 +65,7 @@ refs/files-backend.c	gitcore::refs::files_backend	ported
 worktree.c	gitcore::worktree	ported (rebase and bisect state wait for wt-status.c)
 dir-iterator.c	gitcore::dir_iterator	ported
 odb.c	gitcore::odb	ported
-object-name.c	gitcore::object_name	ported (index entries, upstream branches of remote.c and descriptions of ambiguous commits pending)
+object-name.c	gitcore::object_name	ported (upstream branches of remote.c and descriptions of ambiguous commits pending)
 object.c	gitcore::object	ported
 dir.c	gitcore::dir	ported (nested submodules in connect_work_tree_and_git_dir() for submodule-config.c)
 reftable/basics.c	gitcore::reftable::basics	ported
@@ -109,7 +109,7 @@ tag.c	gitcore::tag	ported
 commit.c	gitcore::commit	partial (ignored_log_message_bytes pending)
 commit-slab.h	gitcore::commit_slab	ported
 commit-graph.c	gitcore::commit_graph	pending (placeholder: no lookups)
-object-file.c	gitcore::object_file	partial (work tree files, transactions pending)
+object-file.c	gitcore::object_file	ported
 object-file-convert.c	gitcore::object_file_convert	ported
 loose.c	gitcore::loose	ported
 odb/source.c	gitcore::odb::source	ported
@@ -203,3 +203,4 @@ compat/simple-ipc/ipc-shared.c	gitcore::simple_ipc	ported
 compat/simple-ipc/ipc-unix-socket.c	gitcore::simple_ipc	ported
 unix-socket.c	gitcore::unix_socket	ported
 unix-stream-server.c	gitcore::unix_stream_server	ported
+fsck.c	gitcore::fsck	ported (with private copies of the checks of submodule-config.c)
