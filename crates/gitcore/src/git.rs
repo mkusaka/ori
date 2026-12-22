@@ -2,8 +2,8 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    check_ref_format, column, config, credential, diff, get_tar_commit_id, hook, init_db, interpret_trailers, mailinfo,
-    mailsplit, stripspace, url_parse,
+    check_ref_format, column, config, credential, credential_cache, credential_cache_daemon, credential_store, diff,
+    get_tar_commit_id, hook, init_db, interpret_trailers, mailinfo, mailsplit, stripspace, url_parse,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -415,9 +415,9 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("config", Some(config::cmd_config), RUN_SETUP_GENTLY | DELAY_PAGER_CONFIG),
     cmd("count-objects", None, RUN_SETUP),
     cmd("credential", Some(credential::cmd_credential), RUN_SETUP_GENTLY | NO_PARSEOPT),
-    cmd("credential-cache", None, 0),
-    cmd("credential-cache--daemon", None, 0),
-    cmd("credential-store", None, 0),
+    cmd("credential-cache", Some(credential_cache::cmd_credential_cache), 0),
+    cmd("credential-cache--daemon", Some(credential_cache_daemon::cmd_credential_cache_daemon), 0),
+    cmd("credential-store", Some(credential_store::cmd_credential_store), 0),
     cmd("describe", None, RUN_SETUP),
     cmd("diagnose", None, RUN_SETUP_GENTLY),
     cmd("diff", Some(diff::cmd_diff), NO_PARSEOPT),
