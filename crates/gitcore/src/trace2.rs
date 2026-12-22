@@ -31,6 +31,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
+pub(crate) use tr2_tbuf::utc_datetime;
 use tr2_tgt::Target;
 
 pub use tr2_ctr::CounterId;
@@ -438,6 +439,12 @@ pub fn region_leave_printf(category: &str, label: &str, repo: Option<&Repository
     region_leave_at(Location::caller(), Some(category), Some(label), repo_id(repo), Some(args));
 }
 
+/// [`region_enter`] by `Repository::trace2_repo_id`.
+#[track_caller]
+pub fn region_enter_id(category: &str, label: &str, repo: Option<i32>) {
+    region_enter_at(Location::caller(), Some(category), Some(label), repo, None);
+}
+
 /// [`region_leave`] by `Repository::trace2_repo_id`.
 #[track_caller]
 pub fn region_leave_id(category: &str, label: &str, repo: Option<i32>) {
@@ -455,6 +462,12 @@ fn data_at(at: At, category: &str, repo: Option<i32>, key: &str, value: &[u8]) {
 #[track_caller]
 pub fn data_string(category: &str, repo: Option<&Repository>, key: &str, value: impl AsRef<[u8]>) {
     data_at(Location::caller(), category, repo_id(repo), key, value.as_ref());
+}
+
+/// [`data_string`] by `Repository::trace2_repo_id`.
+#[track_caller]
+pub fn data_string_id(category: &str, repo: Option<i32>, key: &str, value: impl AsRef<[u8]>) {
+    data_at(Location::caller(), category, repo, key, value.as_ref());
 }
 
 #[track_caller]

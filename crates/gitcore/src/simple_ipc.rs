@@ -233,11 +233,16 @@ pub struct IpcServer {
     worker_threads: Vec<JoinHandle<()>>,
 }
 
-/// Stops a server from any thread.
+/// Starts and stops a server from any thread.
 #[derive(Clone)]
-pub struct IpcServerStopper(Arc<ServerShared>);
+pub struct IpcServerHandle(Arc<ServerShared>);
 
-impl IpcServerStopper {
+impl IpcServerHandle {
+    /// `ipc_server_start_async()`: lets the threads process connections.
+    pub fn start_async(&self) {
+        self.0.start_async();
+    }
+
     /// `ipc_server_stop_async()`
     pub fn stop_async(&self) {
         self.0.stop_async();
@@ -432,6 +437,11 @@ impl ServerShared {
         trace2::thread_exit();
     }
 
+    fn start_async(&self) {
+        self.lock().started = true;
+        self.work_available.notify_all();
+    }
+
     /// Gently tell the IPC server threads to shutdown. Can be run on any thread.
     fn stop_async(&self) {
         trace2::region_enter("ipc-server", "server-stop-async", None);
@@ -561,8 +571,7 @@ impl IpcServer {
 
     /// `ipc_server_start_async()`: lets the threads process connections.
     pub fn start_async(&self) {
-        self.shared.lock().started = true;
-        self.shared.work_available.notify_all();
+        self.shared.start_async();
     }
 
     /// `ipc_server_stop_async()`
@@ -570,8 +579,8 @@ impl IpcServer {
         self.shared.stop_async();
     }
 
-    pub fn stopper(&self) -> IpcServerStopper {
-        IpcServerStopper(self.shared.clone())
+    pub fn handle(&self) -> IpcServerHandle {
+        IpcServerHandle(self.shared.clone())
     }
 
     /// `ipc_server_await()`: waits for all threads to stop.

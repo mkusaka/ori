@@ -241,3 +241,19 @@ git-curl-compat.h	githttp::curl	ported (looks at the libcurl that is running)
 rerere.c	gitcore::rerere	ported
 submodule-config.c	gitcore::submodule_config	ported
 submodule.c	gitcore::submodule	partial (finding the submodules changed in a range of commits and --submodule=log wait for revision.c)
+fsmonitor--daemon.h	gitcore::fsmonitor_daemon	ported
+builtin/fsmonitor--daemon.c	gitcore::fsmonitor_daemon, gitcore::builtin::fsmonitor_daemon	ported
+compat/fsmonitor/fsm-listen-darwin.c	gitcore::fsm_listen	ported
+compat/fsmonitor/fsm-darwin-gcc.h	gitcore::fsm_listen	ported
+compat/fsmonitor/fsm-listen-linux.c	gitcore::fsm_listen	ported (only type-checked, not run on Linux yet)
+compat/fsmonitor/fsm-health-darwin.c	gitcore::builtin::fsmonitor_daemon	ported
+compat/fsmonitor/fsm-health-linux.c	gitcore::builtin::fsmonitor_daemon	ported
+entry.c	gitcore::entry	ported (submodule updates wait for submodule.c)
+entry.h	gitcore::entry	ported
+parallel-checkout.c	gitcore::parallel_checkout	ported
+parallel-checkout.h	gitcore::parallel_checkout	ported
+builtin/checkout--worker.c	gitcore::builtin::checkout_worker	ported
+builtin/checkout-index.c	gitcore::builtin::checkout_index	ported
+unpack-trees.c	gitcore::unpack_trees	ported (submodule updates wait for submodule.c)
+unpack-trees.h	gitcore::unpack_trees	ported
+builtin/read-tree.c	gitcore::builtin::read_tree	ported
