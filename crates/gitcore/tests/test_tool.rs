@@ -547,3 +547,46 @@ fn hooks() {
         );
     }
 }
+
+/// Each server answers the clients of both sides.
+#[test]
+fn simple_ipc() {
+    let Some(pair) = Pair::new("ipc") else { return };
+    let same = |args: &[&str]| pair.compare(&[&["simple-ipc"], args].concat(), &[], "", |s| s.to_owned());
+    // The other side's server is at a path that takes chdir() to reach.
+    let far = format!("{}/ipc", ["../theirs", &"d".repeat(120)].join("/"));
+    let (far_theirs, far_ours) = (format!("--name={far}"), format!("--name={}", far.replace("theirs", "ours")));
+    for side in ["theirs", "ours"] {
+        std::fs::create_dir(pair.root.join(side).join("d".repeat(120))).unwrap();
+    }
+    assert_eq!(same(&["is-active"]).code, Some(1));
+    assert_eq!(same(&["send", "--token=ping"]).code, Some(1));
+    assert_eq!(same(&["start-daemon", "--threads=4"]).code, Some(0));
+    assert_eq!(same(&["is-active"]).code, Some(0));
+    assert_eq!(same(&["run-daemon"]).code, Some(1));
+    assert_eq!(pair.run("theirs", &["simple-ipc", "start-daemon", &far_theirs], &[], "").code, Some(0));
+    assert_eq!(pair.run("ours", &["simple-ipc", "start-daemon", &far_ours], &[], "").code, Some(0));
+    for command in ["ping", "big", "chunk", "other"] {
+        let token = format!("--token={command}");
+        let answer = same(&["send", &token]);
+        assert_eq!(answer.code, Some(0));
+        for name in [&far_theirs, &far_ours] {
+            assert_eq!(same(&["send", &token, name]).out, answer.out);
+        }
+    }
+    same(&["sendbytes", "--bytecount=100000", "--byte=A"]);
+    for (side, name) in [("theirs", "--name=../ours/ipc-test"), ("ours", "--name=../theirs/ipc-test")] {
+        let args = ["simple-ipc", "multiple", name, "--threads=7", "--bytecount=19", "--batchsize=13"];
+        let out = pair.run(side, &args, &[], "");
+        assert!(out.out.ends_with("client (good 91) (join 0), (errors 0)\n"), "{}", show(&out));
+        assert_eq!(out.out.lines().filter(|l| l.starts_with("sent:C") && l.contains(" rcvd:C")).count(), 13);
+    }
+    assert_eq!(same(&["stop-daemon"]).code, Some(0));
+    for (side, name) in [("theirs", &far_ours), ("ours", &far_theirs)] {
+        assert_eq!(pair.run(side, &["simple-ipc", "stop-daemon", name], &[], "").code, Some(0));
+        assert_eq!(same(&["is-active", name]).code, Some(1));
+    }
+    assert_eq!(same(&["is-active"]).code, Some(1));
+    pair.file("ipc-test", "a file is in the way", 0o644);
+    same(&["is-active"]);
+}

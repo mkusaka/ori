@@ -5,7 +5,7 @@
 
 use crate::abspath::{absolute_path, is_absolute_path};
 use crate::chdir_notify;
-use crate::dir::read_dir;
+use crate::dir::{REMOVE_DIR_KEEP_TOPLEVEL, read_dir, remove_dir_recursively};
 use crate::loose::loose_object_idx_merge;
 use crate::object_file::{FOF_SKIP_COLLISION_CHECK, finalize_object_file};
 use crate::odb::source::OdbSource;
@@ -13,9 +13,8 @@ use crate::odb::source_files::OdbFilesDir;
 use crate::path::adjust_shared_perm;
 use crate::quote::quote_c_style;
 use crate::repository::Repository;
-use crate::strbuf;
 use crate::usage::{b, errno, set_errno};
-use crate::wrapper::{getenv, git_mkdtemp, lstat, mkdir, rmdir, s_isdir, stat, unlink};
+use crate::wrapper::{getenv, git_mkdtemp, mkdir, s_isdir, stat};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -48,36 +47,8 @@ fn remove_tmp_objdir() {
     let path = lock(&THE_TMP_OBJDIR).take();
     if let Some(path) = path {
         let path = lock(&path).clone();
-        remove_dir_recursively(&path, false);
+        remove_dir_recursively(&path, 0);
     }
-}
-
-/// `remove_dir_recursively()` of dir.c, without the flags that are not used
-/// here and without its protection of the original current directory.
-fn remove_dir_recursively(path: &[u8], keep_toplevel: bool) -> i32 {
-    let gone = || errno() == libc::ENOENT;
-    let Some(entries) = read_dir(path) else {
-        return match errno() {
-            libc::ENOENT if !keep_toplevel => 0,
-            // An empty dir could be removable even if it is unreadable
-            libc::EACCES if !keep_toplevel => rmdir(path),
-            _ => -1,
-        };
-    };
-    for entry in entries {
-        let mut child = path.to_vec();
-        strbuf::complete(&mut child, b'/');
-        child.extend_from_slice(&entry.name);
-        let removed = match lstat(&child) {
-            None => gone(),
-            Some(st) if s_isdir(st.st_mode) => remove_dir_recursively(&child, false) == 0,
-            Some(_) => unlink(&child) == 0 || gone(),
-        };
-        if !removed {
-            return -1;
-        }
-    }
-    if keep_toplevel || rmdir(path) == 0 || gone() { 0 } else { -1 }
 }
 
 /// Puts the new value at the end of a list, separated by ':' (which is what
@@ -216,7 +187,7 @@ impl TmpObjdir {
     pub fn destroy(mut self) -> i32 {
         lock(&THE_TMP_OBJDIR).take();
         self.restore_source();
-        let err = remove_dir_recursively(&lock(&self.path), false);
+        let err = remove_dir_recursively(&lock(&self.path), 0);
         if let Some(id) = self.chdir_id {
             chdir_notify::unregister(id);
         }
@@ -226,7 +197,7 @@ impl TmpObjdir {
     /// `tmp_objdir_discard_objects()`: removes all objects, while leaving the
     /// directory around so more objects can be added.
     pub fn discard_objects(&self) {
-        remove_dir_recursively(&lock(&self.path), true);
+        remove_dir_recursively(&lock(&self.path), REMOVE_DIR_KEEP_TOPLEVEL);
     }
 
     /// `tmp_objdir_migrate()`: moves the objects into the main object database

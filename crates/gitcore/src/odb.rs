@@ -20,6 +20,7 @@ use crate::object_file::hash_object_file;
 use crate::object_file_convert::{convert_object_file, repo_oid_to_algop};
 use crate::oid_array::OidArray;
 use crate::oidset::OidMap;
+use crate::oidtree::OidPrefix;
 use crate::replace_object::lookup_replace_object;
 use crate::repository::{ObjectStorageFormat, Repository, leak};
 use crate::run_command::{ChildProcess, finish_command, start_command};
@@ -212,11 +213,10 @@ pub type ForEachObjectCb<'a> = dyn FnMut(&ObjectId, Option<&mut ObjectInfo>) -> 
 
 /// `struct odb_for_each_object_options`
 #[derive(Default, Clone, Copy)]
-pub struct ForEachObjectOptions<'a> {
+pub struct ForEachObjectOptions {
     pub flags: u32,
-    /// Only objects whose first `prefix_hex_len` digits match.
-    pub prefix: Option<&'a ObjectId>,
-    pub prefix_hex_len: usize,
+    /// Only objects whose names match.
+    pub prefix: Option<OidPrefix>,
 }
 
 /// Called with the contents of each object, or `None` for a large blob that has
@@ -709,7 +709,7 @@ impl Odb {
     pub fn for_each_object(
         &self,
         request: Option<&ObjectInfo>,
-        opts: &ForEachObjectOptions<'_>,
+        opts: &ForEachObjectOptions,
         cb: &mut ForEachObjectCb<'_>,
     ) -> i32 {
         self.source().for_each_object(request, cb, opts)

@@ -1,6 +1,5 @@
 //! Detecting changed files by their stat data. Ported from statinfo.c.
 
-use crate::environment::RepoConfigValues;
 use crate::object::{S_IFMT, S_IFREG};
 use crate::repository::the_repository;
 use libc::stat as Stat;
@@ -32,6 +31,26 @@ fn munge_st_size(st_size: libc::off_t) -> u32 {
     // doesn't get marked as racily clean (zero).
     let size = st_size as u32;
     if size == 0 && st_size != 0 { 0x8000_0000 } else { size }
+}
+
+/// The configuration of [`StatData::compare`], which is bound to the main
+/// thread; pass a copy to other threads.
+#[derive(Clone, Copy, Debug)]
+pub struct StatConfig {
+    pub trust_ctime: bool,
+    pub check_stat: bool,
+    pub use_nanosec: bool,
+}
+
+impl StatConfig {
+    pub fn current() -> StatConfig {
+        let cfg = the_repository().cfg();
+        StatConfig {
+            trust_ctime: cfg.trust_ctime.get(),
+            check_stat: cfg.check_stat.get(),
+            use_nanosec: cfg.use_nanosec.get(),
+        }
+    }
 }
 
 impl StatData {
@@ -66,12 +85,12 @@ impl StatData {
 
     /// `match_stat_data()`: how the file has changed since `self` was filled.
     pub fn compare(&self, st: &Stat) -> u32 {
-        self.compare_with(st, the_repository().cfg())
+        self.compare_with(st, StatConfig::current())
     }
 
-    fn compare_with(&self, st: &Stat, cfg: &RepoConfigValues) -> u32 {
+    pub fn compare_with(&self, st: &Stat, cfg: StatConfig) -> u32 {
         let new = StatData::new(st);
-        let (trust_ctime, check_stat) = (cfg.trust_ctime.get(), cfg.check_stat.get());
+        let StatConfig { trust_ctime, check_stat, use_nanosec } = cfg;
         let mut changed = 0;
         if self.mtime_sec != new.mtime_sec {
             changed |= MTIME_CHANGED;
@@ -79,7 +98,7 @@ impl StatData {
         if trust_ctime && check_stat && self.ctime_sec != new.ctime_sec {
             changed |= CTIME_CHANGED;
         }
-        if cfg.use_nanosec.get() {
+        if use_nanosec {
             if check_stat && self.mtime_nsec != new.mtime_nsec {
                 changed |= MTIME_CHANGED;
             }

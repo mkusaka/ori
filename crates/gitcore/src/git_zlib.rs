@@ -344,6 +344,24 @@ fn checksum(mut sum: u32, data: &[u8], func: unsafe extern "C" fn(z::uLong, *con
     sum
 }
 
+/// Compresses a buffer at once; `deflate_it()` of diff.c.
+pub fn deflate_buffer(data: &[u8], level: i32) -> Vec<u8> {
+    let mut stream = GitZstream::deflate_init(level);
+    let mut deflated = vec![0; stream.deflate_bound(data.len())];
+    let (mut consumed, mut produced) = (0, 0);
+    loop {
+        let io = stream.deflate(&data[consumed..], &mut deflated[produced..], Z_FINISH);
+        consumed += io.consumed;
+        produced += io.produced;
+        if io.status != Z_OK {
+            break;
+        }
+    }
+    stream.deflate_end();
+    deflated.truncate(produced);
+    deflated
+}
+
 /// `crc32()`; start with 0.
 pub fn crc32(crc: u32, data: &[u8]) -> u32 {
     checksum(crc, data, z::crc32)

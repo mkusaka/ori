@@ -19,6 +19,7 @@ use gitcore::odb::{
     ForEachObjectOptions, FsckOptions, OBJECT_INFO_LOOKUP_REPLACE, ODB_FOR_EACH_OBJECT_PACK_ORDER, ODB_FSCK_FULL,
     ObjectInfo, Odb, WANT_CONTENT, WANT_DELTA_BASE, WANT_DISK_SIZE, WANT_SIZE, WANT_TYPE, enable_obj_read_lock,
 };
+use gitcore::oidtree::OidPrefix;
 use gitcore::pack_objects::{pack_name_hash, pack_name_hash_v2};
 use gitcore::pack_write::{
     PackIdxEntry, PackIdxOption, WRITE_IDX_STRICT, WRITE_IDX_VERIFY, WRITE_MTIMES, WRITE_REV, WRITE_REV_VERIFY,
@@ -131,7 +132,7 @@ fn worker() {
         }
         "prefix" => {
             for oid in &oids {
-                let opts = ForEachObjectOptions { prefix: Some(oid), prefix_hex_len: 2, ..Default::default() };
+                let opts = ForEachObjectOptions { prefix: Some(OidPrefix::new(oid, 2)), ..Default::default() };
                 odb.for_each_object(None, &opts, &mut |found, _| {
                     println!("> {found}");
                     0

@@ -21,12 +21,12 @@ use crate::hash::ObjectId;
 use crate::object::ObjectType;
 use crate::object_file::hash_object_file;
 use crate::odb::streaming::StreamFilter;
-use crate::pending::IndexState;
 use crate::pkt_line::{
     LARGE_PACKET_DATA_MAX, PACKET_READ_GENTLE_ON_EOF, packet_flush_gently, packet_read_line, packet_write_fmt_gently,
     read_packetized_to_strbuf, write_packetized_from_buf_no_flush, write_packetized_from_fd_no_flush,
 };
 use crate::quote::sq_quote_buf;
+use crate::read_cache::IndexState;
 use crate::repository::the_repository;
 use crate::run_command::{Async, ChildProcess, finish_async, finish_command, start_async, start_command};
 use crate::strbuf;

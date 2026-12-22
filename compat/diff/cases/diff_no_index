@@ -1,0 +1,284 @@
+# output formats
+git diff --no-index  a b
+git diff --no-index -p a b
+git diff --no-index -u a b
+git diff --no-index -U0 a b
+git diff --no-index -U1 a b
+git diff --no-index -U100 a b
+git diff --no-index --inter-hunk-context=3 a b
+git diff --no-index -s a b
+git diff --no-index --raw a b
+git diff --no-index --raw --abbrev=12 a b
+git diff --no-index --raw --no-abbrev a b
+git diff --no-index --patch-with-raw a b
+git diff --no-index --stat a b
+git diff --no-index --stat=40 a b
+git diff --no-index --stat=80,20 a b
+git diff --no-index --stat=80,20,3 a b
+git diff --no-index --stat-width=60 a b
+git diff --no-index --stat-name-width=10 a b
+git diff --no-index --stat-graph-width=8 a b
+git diff --no-index --stat-count=2 a b
+git diff --no-index --compact-summary a b
+git diff --no-index --numstat a b
+git diff --no-index --shortstat a b
+git diff --no-index --dirstat a b
+git diff --no-index -X a b
+git diff --no-index --dirstat=lines a b
+git diff --no-index --dirstat=files,2,cumulative a b
+git diff --no-index --dirstat=changes,lines,10 a b
+git diff --no-index --dirstat-by-file a b
+git diff --no-index --summary a b
+git diff --no-index --patch-with-stat a b
+git diff --no-index -z a b
+git diff --no-index -z --raw a b
+git diff --no-index -z --numstat a b
+git diff --no-index -z --name-status a b
+git diff --no-index --name-only a b
+git diff --no-index --name-status a b
+git diff --no-index --full-index a b
+git diff --no-index --binary a b
+git diff --no-index --abbrev=20 a b
+git diff --no-index --check a b
+git diff --no-index --exit-code a b
+git diff --no-index --quiet a b
+git diff --no-index -q a b
+git diff --no-index --stat --summary a b
+git diff --no-index --raw --stat --numstat --shortstat --summary -p a b
+# renames
+git diff --no-index --no-renames a b
+git diff --no-index -M a b
+git diff --no-index -M90% a b
+git diff --no-index -M100% a b
+git diff --no-index -M10 a b
+git diff --no-index -C a b
+git diff --no-index -C90% a b
+git diff --no-index -C -C a b
+git diff --no-index --find-copies-harder a b
+git diff --no-index -B a b
+git diff --no-index -B20% a b
+git diff --no-index -B80%/90% a b
+git diff --no-index -B -M a b
+git diff --no-index -B -C --stat a b
+git diff --no-index -D a b
+git diff --no-index -M -D a b
+git diff --no-index -l1 a b
+git diff --no-index -l1 --stat a b
+git diff --no-index -l1 -C -C --stat a b
+git diff --no-index -M --raw a b
+git diff --no-index -C -C --raw a b
+git diff --no-index -B --raw a b
+git diff --no-index -B/50% --summary a b
+git diff --no-index --no-rename-empty a b
+# comparison
+git diff --no-index --minimal a b
+git diff --no-index --patience a b
+git diff --no-index --histogram a b
+git diff --no-index --diff-algorithm=myers a b
+git diff --no-index --diff-algorithm=minimal a b
+git diff --no-index --diff-algorithm=patience a b
+git diff --no-index --diff-algorithm=histogram a b
+git diff --no-index --anchored=alpha a b
+git diff --no-index --indent-heuristic a b
+git diff --no-index --no-indent-heuristic a b
+git diff --no-index -b a b
+git diff --no-index -w a b
+git diff --no-index --ignore-space-at-eol a b
+git diff --no-index --ignore-cr-at-eol a b
+git diff --no-index --ignore-blank-lines a b
+git diff --no-index -b --ignore-blank-lines a b
+git diff --no-index -w --stat a b
+git diff --no-index -I alpha a b
+git diff --no-index -I ^beta -I gamma a b
+git diff --no-index -I alpha --stat a b
+git diff --no-index -W a b
+git diff --no-index --function-context a b
+git diff --no-index -W -U1 a b
+git diff --no-index -a a b
+git diff --no-index --text a b
+git diff --no-index --text --stat a b
+git diff --no-index --diff-algorithm=x a b
+git diff --no-index -I ( a b
+# selection and order
+git diff --no-index -R a b
+git diff --no-index -R --stat a b
+git diff --no-index --diff-filter=A a b
+git diff --no-index --diff-filter=ad a b
+git diff --no-index --diff-filter=MR a b
+git diff --no-index --diff-filter=T a b
+git diff --no-index --diff-filter=x a b
+git diff --no-index -Oorder a b
+git diff --no-index -Oorder --name-only a b
+git diff --no-index -Onope a b
+git diff --no-index --skip-to=mode a b
+git diff --no-index --rotate-to=mode a b
+git diff --no-index --rotate-to=mode --name-only a b
+git diff --no-index --skip-to=nope a b
+git diff --no-index -S alpha --name-only a b
+git diff --no-index -S changed_value a b
+git diff --no-index -S edited --pickaxe-all --name-only a b
+git diff --no-index -G alpha.beta --name-only a b
+git diff --no-index -S alph.* --pickaxe-regex --name-only a b
+git diff --no-index -G changed_VALUE -i --name-only a b
+git diff --no-index -G x -S y a b
+git diff --no-index --pickaxe-regex -G x a b
+git diff --no-index --max-depth=0 a b
+git diff --no-index --max-depth=1 a b
+# presentation
+git diff --no-index --color a b
+git diff --no-index --color -M -C a b
+git diff --no-index --color --stat a b
+git diff --no-index --color --summary --compact-summary a b
+git diff --no-index --color --check a b
+git diff --no-index --color=never a b
+git diff --no-index --color=x a b
+git diff --no-index --color --ws-error-highlight=all a b
+git diff --no-index --color --ws-error-highlight=old,context a b
+git diff --no-index --ws-error-highlight=x a b
+git diff --no-index --color --color-moved a b
+git diff --no-index --color-moved=x a b
+git diff --no-index --color --color-moved=no a b
+git diff --no-index --color --color-moved=plain a b
+git diff --no-index --color --color-moved=blocks a b
+git diff --no-index --color --color-moved=zebra a b
+git diff --no-index --color --color-moved=dimmed-zebra a b
+git diff --no-index --color --color-moved --color-moved-ws=ignore-all-space a b
+git diff --no-index --color --color-moved --color-moved-ws=allow-indentation-change a b
+git diff --no-index --color --color-moved --color-moved-ws=ignore-space-change,ignore-space-at-eol a b
+git diff --no-index --color-moved-ws=x a b
+git diff --no-index --no-prefix a b
+git diff --no-index --default-prefix a b
+git diff --no-index --src-prefix=X/ a b
+git diff --no-index --dst-prefix=Y/ a b
+git diff --no-index --line-prefix=>  a b
+git diff --no-index --line-prefix=> --stat a b
+git diff --no-index --output-indicator-new=> --output-indicator-old=< --output-indicator-context=. a b
+git diff --no-index --output-indicator-new=xx a b
+git diff --no-index --output=out a b
+git diff --no-index --output=out --stat a b
+git diff --no-index --relative a b
+git diff --no-index --no-relative a b
+git diff --no-index --ita-invisible-in-index a b
+git diff --no-index --submodule a b
+git diff --no-index --submodule=log a b
+git diff --no-index --submodule=x a b
+git diff --no-index --ignore-submodules a b
+git diff --no-index --ignore-submodules=x a b
+git diff --no-index --no-ext-diff a b
+git diff --no-index --no-textconv a b
+git diff --no-index --graph a b
+git diff --no-index --nope a b
+# words
+git diff --no-index --word-diff a b
+git diff --no-index --word-diff=plain a b
+git diff --no-index --word-diff=porcelain a b
+git diff --no-index --word-diff=color a b
+git diff --no-index --word-diff=none a b
+git diff --no-index --word-diff=x a b
+git diff --no-index --color-words a b
+git diff --no-index --color-words=[a-z]+ a b
+git diff --no-index --word-diff --word-diff-regex=. a b
+git diff --no-index --word-diff-regex=[A-Za-z0-9_]+|[^[:space:]] a b
+git diff --no-index --word-diff -U0 a b
+git diff --no-index --word-diff --stat a b
+git diff --no-index --color --word-diff a b
+git diff --no-index --word-diff -w a b
+git diff --no-index --word-diff-regex=( a b
+# configuration
+git -c diff.noprefix diff --no-index a/ws b/ws
+git -c diff.mnemonicprefix diff --no-index a/ws b/ws
+git -c diff.srcprefix=S/ -c diff.dstprefix=D/ diff --no-index a/ws b/ws
+git -c diff.context=1 diff --no-index a/src b/src
+git -c diff.interhunkcontext=9 diff --no-index a b
+git -c diff.context=-1 diff --no-index a b
+git -c diff.context=x diff --no-index a b
+git -c diff.renames=false diff --no-index --stat a b
+git -c diff.renames=copies diff --no-index --stat a b
+git -c diff.renamelimit=1 diff --no-index --stat a b
+git -c diff.algorithm=patience diff --no-index a b
+git -c diff.algorithm=x diff --no-index a b
+git -c diff.colormoved=zebra diff --no-index --color a b
+git -c diff.colormoved=x diff --no-index --color a b
+git -c diff.colormovedws=ignore-all-space -c diff.colormoved diff --no-index --color a b
+git -c diff.wserrorhighlight=all diff --no-index --color a b
+git -c diff.dirstat=lines,5 diff --no-index --dirstat a b
+git -c diff.dirstat=x diff --no-index --dirstat a b
+git -c diff.statnamewidth=10 diff --no-index --stat a b
+git -c diff.statgraphwidth=5 diff --no-index --stat a b
+git -c diff.orderfile=order diff --no-index --name-only a b
+git -c diff.suppressblankempty diff --no-index a/ws b/ws
+git -c diff.wordregex=. diff --no-index --word-diff a/words b/words
+git -c diff.external=echo diff --no-index a/ws b/ws
+git -c diff.external=false diff --no-index a/ws b/ws
+git -c diff.external=echo diff --no-index --no-ext-diff a/ws b/ws
+git -c diff.external=echo -c diff.trustexitcode diff --no-index a/ws b/ws
+GIT_EXTERNAL_DIFF='echo $GIT_DIFF_PATH_COUNTER $GIT_DIFF_PATH_TOTAL;:' git diff --no-index a/dir b/dir
+GIT_DIFF_OPTS=-u1 git diff --no-index a/src b/src
+git -c core.quotepath=false diff --no-index --stat a b
+git -c core.whitespace=tab-in-indent,cr-at-eol diff --no-index --check a b
+git -c core.whitespace=x diff --no-index --check a b
+git -c color.diff.new=blue -c color.diff.meta='bold red' diff --no-index --color a/ws b/ws
+git -c color.diff.new=nope diff --no-index --color a/ws b/ws
+git -c color.ui=always diff --no-index a/ws b/ws
+git -c color.diff=always diff --no-index a/ws b/ws
+git -c core.abbrev=30 diff --no-index a/ws b/ws
+git -c core.abbrev=no diff --no-index a/ws b/ws
+git -c diff.indentheuristic=false diff --no-index a/src b/src
+git -c diff.relative diff --no-index --name-only a b
+git -c diff.noindex=x diff --no-index --name-only a b
+# paths
+git diff --no-index
+git diff --no-index -h
+git diff --no-index a
+git diff --no-index a b c
+git diff --no-index a b src
+git diff --no-index a b dir/one 'src'
+git diff --no-index a b '*.c'
+git diff --no-index a b ':!src'
+git diff --no-index a b ':(glob)**/base.txt'
+git diff --no-index a b ':(icase)SRC'
+git diff --no-index a/ws b/ws c
+git diff --no-index a/ws b
+git diff --no-index a b/ws
+git diff --no-index a b/nope
+git diff --no-index nope a
+git diff --no-index same1 same2
+git diff --no-index same1 same1
+git diff --no-index --exit-code same1 same2
+git diff --no-index --raw same1 same2
+git diff --no-index a/ws /dev/null
+git diff --no-index /dev/null b/ws
+git diff --no-index --stat /dev/null b/bin
+git diff --no-index - a/ws <b/ws
+git diff --no-index a/ws - <b/ws
+git diff --no-index --stat - a/ws <b/ws
+git diff --no-index - a <b/ws
+git diff --no-index -- a/ws b/ws
+git diff --no-index -- - b/ws <a/ws
+git diff --no-index dangling a/ws
+git diff --no-index a/link b/link
+git diff --no-index a/type b/type
+git diff --no-index a/tree-file b/tree-file
+git diff --no-index -R a/tree-file b/tree-file
+git diff a/ws b/ws
+git diff a/ws
+git diff -h
+cd a && git diff --no-index ws ../b/ws
+cd a && git diff --no-index --stat . ../b
+mkfifo p && (cat b/ws >p &) && git diff --no-index p a/ws
+mkfifo p && ln -s p q && (cat b/ws >p &) && git diff --no-index a/ws q
+mkfifo p && git diff --no-index a p
+git init -q r && cd r && git diff --no-index ../a/ws ../b/ws
+git init -q r && cd r && mkdir s && cd s && git diff --no-index ../../a/ws ../../b/ws
+git init -q r && cd r && cp ../a/ws x && cp ../b/ws y && git diff --no-index x y
+git init -q r && cd r && cp ../a/ws x && git diff x ../b/ws
+git init -q r && cd r && cp ../a/ws x && cp ../b/ws y && echo '* -diff' >.gitattributes && git diff --no-index x y
+git init -q r && cd r && cp ../a/ws x && cp ../b/ws y && echo '* diff=up' >.gitattributes && git -c diff.up.textconv='tr a-z A-Z <' diff --no-index x y
+git init -q r && cd r && cp ../a/bin x && cp ../b/bin y && echo '* diff=up' >.gitattributes && git -c diff.up.textconv='wc -c <' diff --no-index --stat -p x y
+git init -q r && cd r && cp ../a/src/code.c x && cp ../b/src/code.c y && echo '* diff=cpp' >.gitattributes && git diff --no-index x y
+git init -q r && cd r && cp ../a/src/code.c x && cp ../b/src/code.c y && echo '* diff=cpp' >.gitattributes && git diff --no-index --word-diff x y
+git init -q r && cd r && cp ../a/ws x && cp ../b/ws y && echo '* diff=e' >.gitattributes && git -c diff.e.command='echo external' diff --no-index x y
+git init -q r && cd r && cp ../a/crlf x && cp ../b/crlf y && echo '* text' >.gitattributes && git diff --no-index x y
+git init -q r && cd r && cp ../a/ws x && cp ../b/ws y && echo '* whitespace=-trailing' >.gitattributes && git diff --no-index --check x y
+git init -q r && cd r && cp ../a/ws x && cp ../b/ws y && echo '* conflict-marker-size=3' >.gitattributes && git diff --no-index --check x y
+git init -q --object-format=sha256 r && cd r && cp ../a/ws x && cp ../b/ws y && git diff --no-index --full-index x y
