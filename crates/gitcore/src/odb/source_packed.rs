@@ -12,10 +12,12 @@ use super::{
     ObjectInfo, Odb, ReadError,
 };
 use crate::hash::ObjectId;
+use crate::list_objects_filter_options::ListObjectsFilterChoice;
 use crate::midx::{MidxFill, MultiPackIndex, load_multi_pack_index};
 use crate::object::ObjectType;
 use crate::object_file::set_file_times;
 use crate::oidtree::{OidPrefix, match_hex_prefix};
+use crate::pack_bitmap::{can_filter_bitmap, prepare_bitmap_git_for_source};
 use crate::packfile::{
     PACKDIR_FILE_GARBAGE, PACKDIR_FILE_IDX, PACKDIR_FILE_PACK, PackEntry, PackedGit, count_open_pack_fd,
     for_each_file_in_pack_dir,
@@ -346,7 +348,7 @@ impl OdbSourcePacked {
         &'static self,
         m: &MultiPackIndex,
         prefix: &OidPrefix,
-        opts: &ForEachObjectOptions,
+        opts: &ForEachObjectOptions<'_>,
         request: Option<&ObjectInfo>,
         cb: &mut ForEachObjectCb<'_>,
     ) -> i32 {
@@ -392,7 +394,7 @@ impl OdbSourcePacked {
     fn for_each_prefixed_object(
         &'static self,
         prefix: &OidPrefix,
-        opts: &ForEachObjectOptions,
+        opts: &ForEachObjectOptions<'_>,
         request: Option<&ObjectInfo>,
         cb: &mut ForEachObjectCb<'_>,
     ) -> i32 {
@@ -431,13 +433,30 @@ impl OdbSourcePacked {
 
     fn for_each_unprefixed_object(
         &'static self,
-        opts: &ForEachObjectOptions,
+        opts: &ForEachObjectOptions<'_>,
         request: Option<&ObjectInfo>,
         cb: &mut ForEachObjectCb<'_>,
     ) -> i32 {
+        let filter = opts.filter.filter(|f| f.choice != ListObjectsFilterChoice::Disabled && can_filter_bitmap(f));
+        let bitmap = filter.and_then(|filter| Some((filter, prepare_bitmap_git_for_source(self)?)));
+        if let Some((filter, bitmap)) = &bitmap {
+            let ret = bitmap.for_each_bitmapped_object(filter, &mut |oid, _, _, pack, offset| {
+                let Some(pack) = pack.filter(|p| !should_exclude_pack(p, opts.flags)) else { return 0 };
+                self.yield_object(oid, pack, || offset, None, request, cb)
+            });
+            if ret != 0 {
+                return ret;
+            }
+        }
+
         let mut pack_errors = false;
         for p in self.get_packs() {
             if should_exclude_pack(p, opts.flags) {
+                continue;
+            }
+            // Objects covered by the bitmap have already been yielded
+            // above; skip them here to avoid duplicates.
+            if bitmap.as_ref().is_some_and(|(_, bitmap)| bitmap.contains_pack(p)) {
                 continue;
             }
             if !p.open_pack_index() {
@@ -609,7 +628,7 @@ impl OdbSource for OdbSourcePacked {
         &'static self,
         request: Option<&ObjectInfo>,
         cb: &mut ForEachObjectCb<'_>,
-        opts: &ForEachObjectOptions,
+        opts: &ForEachObjectOptions<'_>,
     ) -> i32 {
         self.skip_mru_updates.set(true);
         let ret = match opts.prefix {

@@ -41,7 +41,7 @@ config.c	gitcore::config	ported (blobs wait for the object database)
 environment.c	gitcore::environment	ported
 repository.c	gitcore::repository	partial (submodule_init, read_index pending)
 repo-settings.c	gitcore::repository	ported
-setup.c	gitcore::setup	partial (creating the reference database, moving linked worktrees pending)
+setup.c	gitcore::setup	ported
 tempfile.c	gitcore::tempfile	ported
 lockfile.c	gitcore::lockfile	ported
 trace.c	gitcore::trace	ported
@@ -55,12 +55,12 @@ copy.c	gitcore::copy	ported
 version.c	gitcore::version	partial
 compat/precompose_utf8.c	gitcore::precompose_utf8	ported
 trace2.c	gitcore::trace2	ported
-refs.c	gitcore::refs	ported (reference-transaction hook, submodules by name pending)
+refs.c	gitcore::refs	ported (submodules by name pending)
 refs/refs-internal.h	gitcore::refs::internal	ported
 refs/iterator.c	gitcore::refs::iterator	ported
 refs/ref-cache.c	gitcore::refs::ref_cache	ported
 refs/debug.c	gitcore::refs::debug	ported
-refs/packed-backend.c	gitcore::refs::packed_backend	ported (trace2 counter of jumps pending)
+refs/packed-backend.c	gitcore::refs::packed_backend	ported
 refs/files-backend.c	gitcore::refs::files_backend	ported
 worktree.c	gitcore::worktree	ported (rebase and bisect state wait for wt-status.c)
 dir-iterator.c	gitcore::dir_iterator	ported
@@ -108,7 +108,7 @@ tree.c	gitcore::tree	ported
 tag.c	gitcore::tag	ported
 commit.c	gitcore::commit	partial (ignored_log_message_bytes pending)
 commit-slab.h	gitcore::commit_slab	ported
-commit-graph.c	gitcore::commit_graph	pending (placeholder: no lookups)
+commit-graph.c	gitcore::commit_graph	ported
 object-file.c	gitcore::object_file	ported
 object-file-convert.c	gitcore::object_file_convert	ported
 loose.c	gitcore::loose	ported
@@ -137,8 +137,8 @@ pack-write.c	gitcore::pack_write	ported
 pack-objects.c	gitcore::pack_objects	ported
 chunk-format.c	gitcore::chunk_format	ported
 midx.c	gitcore::midx	ported
-pack-bitmap.c	gitcore::pack_bitmap	pending (only the checksum verification)
-promisor-remote.c	gitcore::promisor_remote	ported (object filters of list-objects-filter-options.c pending)
+pack-bitmap.c	gitcore::pack_bitmap	partial (walks that fill in missing bitmaps need revision.c)
+promisor-remote.c	gitcore::promisor_remote	ported
 tree-walk.c	gitcore::tree_walk	ported
 shallow.c	gitcore::shallow	ported (get_shallow_commits_by_rev_list needs revision.c)
 pathspec.c	gitcore::pathspec	ported
@@ -204,3 +204,22 @@ compat/simple-ipc/ipc-unix-socket.c	gitcore::simple_ipc	ported
 unix-socket.c	gitcore::unix_socket	ported
 unix-stream-server.c	gitcore::unix_stream_server	ported
 fsck.c	gitcore::fsck	ported (with private copies of the checks of submodule-config.c)
+bloom.c	gitcore::bloom	ported
+midx-write.c	gitcore::midx_write	partial (bitmaps with promisor packs need revision.c)
+pack-bitmap-write.c	gitcore::pack_bitmap_write	ported
+pseudo-merge.c	gitcore::pseudo_merge	ported
+diff.c	gitcore::diff	partial (submodule formats, submodule.<name>.ignore and notes cache of textconv pending)
+diffcore-break.c	gitcore::diffcore_break	ported
+diffcore-order.c	gitcore::diffcore_order	ported
+diffcore-pickaxe.c	gitcore::diffcore_pickaxe	ported
+diffcore-rename.c	gitcore::diffcore_rename	ported
+diffcore-rotate.c	gitcore::diffcore_rotate	ported
+strmap.c	gitcore::strmap	ported (with the iteration order of hashmap.c)
+tree-diff.c	gitcore::tree_diff	ported
+reflog.c	gitcore::reflog	ported
+refspec.c	gitcore::refspec	ported (apply_negative_refspecs() waits for remote.c)
+pack-refs.c	gitcore::pack_refs	ported
+list-objects-filter-options.c	gitcore::list_objects_filter_options	ported
+diff-no-index.c	gitcore::diff_no_index	ported
+builtin/diff.c	gitcore::builtin::diff	partial (only --no-index)
+refs/reftable-backend.c	gitcore::refs::reftable_backend	ported

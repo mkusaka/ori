@@ -9,6 +9,7 @@ use crate::config::{config_error_nonbool, git_config_bool, parse_config_key};
 use crate::ctype::{is_glob_special, isspace};
 use crate::date::{DateModeType, Timestamp, show_date};
 use crate::hash::ObjectId;
+use crate::hook::{RunHooksOpt, run_hooks_opt};
 use crate::lockfile::LOCK_SUFFIX;
 use crate::object::{ObjectType, PEEL_OBJECT_VERIFY_TAGGED_OBJECT_TYPE, PeelStatus};
 use crate::object_name::{InterpretBranchNameOptions, repo_interpret_branch_name};
@@ -1559,7 +1560,7 @@ impl RefStore {
     }
 
     /// `refs_verify_refname_available()`
-    pub(crate) fn verify_refname_available(
+    pub fn verify_refname_available(
         &'static self,
         refname: &[u8],
         extras: Option<&StringList<usize>>,
@@ -2004,21 +2005,36 @@ impl RefTransaction {
         Ok(())
     }
 
-    /// Runs the `reference-transaction` hook. Placeholder for `run_hooks_opt()`
-    /// of hook.c: succeeds only if there is no such hook.
-    fn run_hook(&self, _state: &str) -> i32 {
-        let repo = self.ref_store.repo;
-        let name = b"reference-transaction";
-        let path = crate::path::repo_git_path(repo, "hooks/reference-transaction");
-        let mut configured = false;
-        repo.config().iterate(&mut |var, value, _| {
-            configured |= matches!(parse_config_key(var, b"hook"), Some((Some(_), b"event"))) && value == Some(name);
-            0
-        });
-        if configured || crate::wrapper::access(&path, libc::X_OK) >= 0 {
-            die!("not ported: running the {} hook", b(name));
-        }
-        0
+    /// Runs the `reference-transaction` hook, which gets the updates on stdin.
+    fn run_hook(&self, state: &str) -> i32 {
+        let null = self.ref_store.repo.hash_algo().null_oid().to_string().into_bytes();
+        let value = |flag: bool, target: &Option<Vec<u8>>, oid: &ObjectId| match target {
+            _ if !flag => null.clone(),
+            Some(target) => [b"ref:", target.as_slice()].concat(),
+            None => oid.to_string().into_bytes(),
+        };
+        let feed_pipe = || -> crate::hook::FeedPipe<'_> {
+            let mut updates = self.updates.iter();
+            Box::new(move |hook_stdin_fd| {
+                let Some(u) = updates.next() else { return 1 };
+                if u.flags & REF_LOG_ONLY != 0 {
+                    return 0;
+                }
+                let old = value(u.flags & REF_HAVE_OLD != 0, &u.old_target, &u.old_oid);
+                let new = value(u.flags & REF_HAVE_NEW != 0, &u.new_target, &u.new_oid);
+                let line = xstrfmt!("{} {} {}\n", b(&old), b(&new), b(&u.refname));
+                if !crate::wrapper::write_in_full(hook_stdin_fd, &line) && errno() != libc::EPIPE {
+                    return -1;
+                }
+                0
+            })
+        };
+        let opt = RunHooksOpt {
+            args: vec![state.as_bytes().to_vec()],
+            feed_pipe: Some(Box::new(feed_pipe)),
+            ..RunHooksOpt::default()
+        };
+        run_hooks_opt(Some(self.ref_store.repo), "reference-transaction", opt)
     }
 
     /// Locks the references and verifies that the updates can succeed.

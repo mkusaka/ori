@@ -4,11 +4,14 @@
 #![allow(clippy::ptr_arg)]
 
 mod checks;
+mod files;
 mod hook;
 mod index;
 mod objects;
 mod parse_options;
+mod pkt_line;
 mod progress;
+mod refs;
 mod run_command;
 mod shallow;
 mod simple_ipc;
@@ -30,6 +33,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("dump-fsmonitor", index::cmd_dump_fsmonitor),
     ("dump-split-index", index::cmd_dump_split_index),
     ("early-scan-options", parse_options::cmd_early_scan_options),
+    ("files", files::cmd_files),
     ("fork-point", objects::cmd_fork_point),
     ("fsck-names", checks::cmd_fsck_names),
     ("fsck-objects", checks::cmd_fsck_objects),
@@ -38,15 +42,21 @@ const CMDS: &[(&str, Cmd)] = &[
     ("help", cmd_help),
     ("hook", hook::cmd_hook),
     ("ingest-pack", checks::cmd_ingest_pack),
+    ("init", refs::cmd_init),
     ("interpret-branch-name", objects::cmd_interpret_branch_name),
     ("lazy-init-name-hash", index::cmd_lazy_init_name_hash),
     ("mktag", checks::cmd_mktag),
+    ("pack-refs", refs::cmd_pack_refs),
     ("parse-options", parse_options::cmd_parse_options),
     ("parse-options-flags", parse_options::cmd_parse_options_flags),
     ("parse-subcommand", parse_options::cmd_parse_subcommand),
+    ("pkt-line", pkt_line::cmd_pkt_line),
     ("progress", progress::cmd_progress),
     ("promisor-remote", objects::cmd_promisor_remote),
     ("read-cache", index::cmd_read_cache),
+    ("ref-store", refs::cmd_ref_store),
+    ("reflog", refs::cmd_reflog),
+    ("refs", refs::cmd_refs),
     ("rev-parse", objects::cmd_rev_parse),
     ("run-command", run_command::cmd_run_command),
     ("scrap-cache-tree", index::cmd_scrap_cache_tree),
@@ -54,6 +64,8 @@ const CMDS: &[(&str, Cmd)] = &[
     ("simple-ipc", simple_ipc::cmd_simple_ipc),
     ("string-list", cmd_string_list),
     ("trace2", trace2::cmd_trace2),
+    ("update-ref", refs::cmd_update_ref),
+    ("worktree", refs::cmd_worktree),
     ("write-cache", index::cmd_write_cache),
 ];
 
