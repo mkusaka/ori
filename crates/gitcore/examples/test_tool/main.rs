@@ -14,6 +14,7 @@ mod pkt_line;
 mod progress;
 mod refs;
 mod run_command;
+mod shallow;
 mod simple_ipc;
 mod trace2;
 
@@ -30,6 +31,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("check-connected", connection::cmd_check_connected),
     ("check-mailmap", objects::cmd_check_mailmap),
     ("column-filter", cmd_column_filter),
+    ("mapped-object", objects::cmd_mapped_object),
     ("dump-cache-tree", index::cmd_dump_cache_tree),
     ("dump-fsmonitor", index::cmd_dump_fsmonitor),
     ("dump-split-index", index::cmd_dump_split_index),
@@ -63,6 +65,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("rev-parse", objects::cmd_rev_parse),
     ("run-command", run_command::cmd_run_command),
     ("scrap-cache-tree", index::cmd_scrap_cache_tree),
+    ("shallow", shallow::cmd_shallow),
     ("simple-ipc", simple_ipc::cmd_simple_ipc),
     ("string-list", cmd_string_list),
     ("trace2", trace2::cmd_trace2),

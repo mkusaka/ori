@@ -90,3 +90,46 @@ fn maps_like_upstream() {
     up.git(&["config", "core.bare", "true"]);
     check(&[]);
 }
+
+#[test]
+fn maps_headers_like_upstream() {
+    let Some(up) = Repo::new("mailmap-headers", "sha1") else { return };
+    up.write(".mailmap", MAILMAP.to_owned() + "A Much Longer Name <long@x> <l@x>\nS <s@x> <much-longer-address@x>\n");
+    up.commit("x", 1_100_000_000, 1_100_000_000);
+    let tree = format!("tree {}\n", up.text(&["rev-parse", "HEAD^{tree}"]));
+    let idents = [
+        "A <l@x>",
+        "Somebody <much-longer-address@x>",
+        "<l@x>",
+        "Unknown <u@x>",
+        "Old Name <commit@x>",
+        "A <l@x> <l@x>",
+        "broken",
+        "A <l@x",
+        "",
+        "A\0 <l@x>",
+    ];
+    let ends = [
+        "\n\nauthor A <l@x> 1 +0000\n\ncommitter A <l@x> 1 +0000\n",
+        "\n",
+        "\nencoding x\n\nauthor A <l@x> 1 +0000\n",
+        "\n\n\nauthor A <l@x> 1 +0000",
+        "\n\n",
+    ];
+    for (i, author) in idents.iter().enumerate() {
+        for committer in idents {
+            let end = ends[i % ends.len()];
+            for (ty, text) in [
+                ("commit", format!("{tree}author {author} 1 +0000\ncommitter {committer} 2 +0000{end}")),
+                (
+                    "tag",
+                    format!("object {}\ntype tree\ntag x\ntagger {committer} 2 +0000{end}", &tree[5..tree.len() - 1]),
+                ),
+            ] {
+                let oid = up.git_with(&["hash-object", "--literally", "-t", ty, "-w", "--stdin"], &[], text.as_bytes());
+                let oid = String::from_utf8(oid).unwrap();
+                up.compare(&["mapped-object", oid.trim()], &["cat-file", "--use-mailmap", ty, oid.trim()], &[]);
+            }
+        }
+    }
+}

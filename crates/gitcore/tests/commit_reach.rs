@@ -149,7 +149,6 @@ fn reach_sha256() {
 }
 
 #[test]
-#[ignore = "needs ensure_generations_valid() of the commit-graph"]
 fn ahead_behind_and_branch_base() {
     let Some(up) = Repo::new("ahead-behind", "sha1") else { return };
     let r = up.open();
