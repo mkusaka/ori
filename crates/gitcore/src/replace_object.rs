@@ -24,15 +24,23 @@ pub fn replace_refs_enabled(r: &'static Repository) -> bool {
 /// `prepare_replace_object()`
 fn prepare_replace_object(r: &'static Repository) {
     let map = &r.objects().replace_map;
-    if map.borrow().is_none() {
-        let mut found = OidMap::default();
-        crate::refs::for_each_replace_ref(r, &mut |original, replacement, name| {
-            if found.insert(*original, *replacement).is_some() {
-                die!("duplicate replace ref: {}", crate::usage::b(name));
-            }
-        });
-        *map.borrow_mut() = Some(found);
+    if map.borrow().is_some() {
+        return;
     }
+    let mut found = OidMap::default();
+    crate::refs::get_main_ref_store(r).for_each_replace_ref(&mut |ref_| {
+        // Get the original from the last component of the name.
+        let hash = ref_.name.rsplit(|&c| c == b'/').next().unwrap_or_default();
+        let Some(original) = crate::hex::get_oid_hex(hash, r.hash_algo()) else {
+            warning!("bad replace ref name: {}", crate::usage::b(ref_.name));
+            return 0;
+        };
+        if found.insert(original, ref_.oid).is_some() {
+            die!("duplicate replace ref: {}", crate::usage::b(ref_.name));
+        }
+        0
+    });
+    *map.borrow_mut() = Some(found);
 }
 
 /// The name of the object that replaces `oid`, or `oid` itself.
