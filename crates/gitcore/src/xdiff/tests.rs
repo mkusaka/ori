@@ -1,5 +1,6 @@
 use super::xutils::{xdl_blankline, xdl_hash_record, xdl_recmatch};
 use super::*;
+use std::rc::Rc;
 
 struct Text(Vec<u8>);
 
@@ -80,7 +81,7 @@ fn anchors_keep_a_line_in_place() {
 fn ignored_changes_are_dropped() {
     let xpp = XpParam { flags: XDF_IGNORE_BLANK_LINES, ..Default::default() };
     assert_eq!(diff("a\nb\n", "a\n\nb\n", &xpp, &context(1)), "");
-    let ignore_regex = [Regex::new(b"^#", 0).unwrap()];
+    let ignore_regex = [Rc::new(Regex::new(b"^#", 0).unwrap())];
     let xpp = XpParam { ignore_regex: &ignore_regex, ..Default::default() };
     assert_eq!(diff("#1\na\nb\nc\n", "#2\na\nb\nd\n", &xpp, &context(0)), "@@ -4 +4 @@\n-c\n+d\n");
 }

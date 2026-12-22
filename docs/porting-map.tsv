@@ -182,3 +182,11 @@ attr.c	gitcore::attr	ported (index lookups wait for read-cache.c)
 convert.c	gitcore::convert	ported (index lookups wait for read-cache.c)
 merge-ll.c	gitcore::merge_ll	ported
 userdiff.c	gitcore::userdiff	ported (textconv caching waits for notes-cache.c)
+diff.c	gitcore::diff	partial (submodule formats, notes cache of textconv and hashing of work tree files pending)
+diffcore-break.c	gitcore::diffcore_break	ported
+diffcore-order.c	gitcore::diffcore_order	ported
+diffcore-pickaxe.c	gitcore::diffcore_pickaxe	ported
+diffcore-rename.c	gitcore::diffcore_rename	ported
+diffcore-rotate.c	gitcore::diffcore_rotate	ported
+strmap.c	gitcore::strmap	ported (with the iteration order of hashmap.c)
+tree-diff.c	gitcore::tree_diff	ported
