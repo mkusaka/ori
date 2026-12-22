@@ -17,6 +17,7 @@ use std::os::unix::ffi::OsStringExt;
 type Cmd = fn(&mut Vec<Vec<u8>>) -> i32;
 
 const CMDS: &[(&str, Cmd)] = &[
+    ("column-filter", cmd_column_filter),
     ("early-scan-options", parse_options::cmd_early_scan_options),
     ("help", cmd_help),
     ("hook", hook::cmd_hook),
@@ -28,6 +29,23 @@ const CMDS: &[(&str, Cmd)] = &[
     ("string-list", cmd_string_list),
     ("trace2", trace2::cmd_trace2),
 ];
+
+/// `<colopts> <width> <indent> <padding>`: copies its input through the filter.
+/// Ends with what each call returned, in and out of turn.
+fn cmd_column_filter(args: &mut Vec<Vec<u8>>) -> i32 {
+    use gitcore::column::{ColumnOptions, run_column_filter, stop_column_filter};
+    let number = |i: usize| gitcore::cstdlib::atoi(&args[i]);
+    let indent = Some(args[3].clone()).filter(|indent| !indent.is_empty());
+    let opts = ColumnOptions { width: number(2), indent, padding: number(4), nl: None };
+    let mut input = Vec::new();
+    strbuf::read(&mut input, 0, 0);
+    gitcore::printf!("before\n");
+    let (first, second) = (run_column_filter(number(1) as u32, Some(&opts)), run_column_filter(0, None));
+    stdio::stdout().write(&input);
+    let (third, fourth) = (stop_column_filter(), stop_column_filter());
+    gitcore::printf!("after {} {} {} {}\n", first, second, third, fourth);
+    0
+}
 
 /// t/helper/test-string-list.c
 fn cmd_string_list(args: &mut Vec<Vec<u8>>) -> i32 {

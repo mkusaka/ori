@@ -547,3 +547,18 @@ fn hooks() {
         );
     }
 }
+
+#[test]
+fn column_filter() {
+    let Some(pair) = Pair::new("column") else { return };
+    let lines: String = (0..30).map(|i| format!("{}\n", "word".repeat(i % 5 + 1))).collect();
+    for (args, options) in [
+        (["16", "0", "", "0"], &["--raw-mode=16", "--padding=1"][..]),
+        (["17", "60", "> ", "2"], &["--raw-mode=17", "--width=60", "--indent=> ", "--padding=2"]),
+        (["144", "50", "", "1"], &["--raw-mode=144", "--width=50", "--padding=1"]),
+    ] {
+        let expected = pair.run("theirs", &[&["git", "column"], options].concat(), &[("COLUMNS", "70")], &lines);
+        let ours = pair.run("ours", &[&["column-filter"][..], &args].concat(), &[("COLUMNS", "70")], &lines);
+        assert_eq!(ours.out, format!("before\n{}after 0 -1 0 -1\n", expected.out));
+    }
+}
