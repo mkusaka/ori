@@ -120,22 +120,66 @@ impl OptInt for Option<bool> {
     }
 }
 
-/// Object-safe access to a `Cell` holding an [`OptInt`].
-pub trait IntSlot {
+/// A variable of integer options: a `&Cell`, or a [`Field`] of a structure.
+pub trait IntVar {
+    type Int: OptInt;
+    fn read(&self) -> Self::Int;
+    fn write(&self, v: Self::Int);
+}
+
+impl<T: OptInt> IntVar for Cell<T> {
+    type Int = T;
+    fn read(&self) -> T {
+        self.get()
+    }
+    fn write(&self, v: T) {
+        self.set(v);
+    }
+}
+
+impl<V: IntVar> IntVar for &V {
+    type Int = V::Int;
+    fn read(&self) -> V::Int {
+        (**self).read()
+    }
+    fn write(&self, v: V::Int) {
+        (**self).write(v);
+    }
+}
+
+/// A field of a structure behind a `RefCell`. Callbacks can modify the rest of
+/// the structure between two uses.
+pub struct Field<'a, S, T> {
+    pub owner: &'a RefCell<S>,
+    pub get: fn(&mut S) -> &mut T,
+}
+
+impl<S, T: OptInt> IntVar for Field<'_, S, T> {
+    type Int = T;
+    fn read(&self) -> T {
+        *(self.get)(&mut self.owner.borrow_mut())
+    }
+    fn write(&self, v: T) {
+        *(self.get)(&mut self.owner.borrow_mut()) = v;
+    }
+}
+
+/// Object-safe access to an [`IntVar`].
+trait IntSlot {
     fn load(&self) -> i64;
     fn save(&self, v: i64);
     fn bits(&self) -> u32;
 }
 
-impl<T: OptInt> IntSlot for Cell<T> {
+impl<V: IntVar> IntSlot for V {
     fn load(&self) -> i64 {
-        self.get().to_i64()
+        self.read().to_i64()
     }
     fn save(&self, v: i64) {
-        self.set(T::from_i64(v));
+        self.write(V::Int::from_i64(v));
     }
     fn bits(&self) -> u32 {
-        T::BITS
+        V::Int::BITS
     }
 }
 
@@ -163,6 +207,24 @@ impl<T> Slot<T> for RefCell<T> {
     }
     fn modify(&self, f: &mut dyn FnMut(&mut T)) {
         f(&mut self.borrow_mut());
+    }
+}
+
+impl<T, V: Slot<T>> Slot<T> for &V {
+    fn store(&self, v: T) {
+        (**self).store(v);
+    }
+    fn modify(&self, f: &mut dyn FnMut(&mut T)) {
+        (**self).modify(f);
+    }
+}
+
+impl<S, T> Slot<T> for Field<'_, S, T> {
+    fn store(&self, v: T) {
+        *(self.get)(&mut self.owner.borrow_mut()) = v;
+    }
+    fn modify(&self, f: &mut dyn FnMut(&mut T)) {
+        f((self.get)(&mut self.owner.borrow_mut()));
     }
 }
 
@@ -268,22 +330,22 @@ enum Kind<'a> {
         select: Rc<dyn Fn() + 'a>,
         addr: usize,
     },
-    Bit(&'a dyn IntSlot),
-    Negbit(&'a dyn IntSlot),
+    Bit(Rc<dyn IntSlot + 'a>),
+    Negbit(Rc<dyn IntSlot + 'a>),
     /// The second field holds the bits to clear.
-    Bitop(&'a dyn IntSlot, i64),
-    Countup(&'a dyn IntSlot),
-    SetInt(&'a dyn IntSlot),
+    Bitop(Rc<dyn IntSlot + 'a>, i64),
+    Countup(Rc<dyn IntSlot + 'a>),
+    SetInt(Rc<dyn IntSlot + 'a>),
     /// OPTION_SET_INT for values that are not integers in Rust.
     SetValue(Rc<dyn Fn() + 'a>),
-    String(&'a dyn Slot<OptString>),
-    Integer(&'a dyn IntSlot),
-    Unsigned(&'a dyn IntSlot),
+    String(Rc<dyn Slot<OptString> + 'a>),
+    Integer(Rc<dyn IntSlot + 'a>),
+    Unsigned(Rc<dyn IntSlot + 'a>),
     Callback(Callback<'a>),
     /// OPTION_CALLBACK with `ll_callback` set.
     CallbackLl(LlCallback<'a>),
     LowlevelCallback(LlCallback<'a>),
-    Filename(&'a dyn Slot<OptString>),
+    Filename(Rc<dyn Slot<OptString> + 'a>),
 }
 
 /// `struct option`. The end of the slice replaces `OPT_END()`.
@@ -376,58 +438,58 @@ pub fn opt_hidden_group<'a>(h: &'a (impl Text + ?Sized)) -> Opt<'a> {
 }
 
 /// Sets the bits of `b`; the negated form clears them.
-pub fn opt_bit<'a, T: OptInt>(
+pub fn opt_bit<'a, V: IntVar + 'a>(
     s: u8,
     l: &'a (impl Text + ?Sized),
-    v: &'a Cell<T>,
+    v: V,
     h: &'a (impl Text + ?Sized),
-    b: T,
+    b: V::Int,
 ) -> Opt<'a> {
-    Opt::new(Kind::Bit(v), s, l, h, PARSE_OPT_NOARG).defval(b.to_i64())
+    Opt::new(Kind::Bit(Rc::new(v)), s, l, h, PARSE_OPT_NOARG).defval(b.to_i64())
 }
 
 /// Clears the bits of `b`; the negated form sets them.
-pub fn opt_negbit<'a, T: OptInt>(
+pub fn opt_negbit<'a, V: IntVar + 'a>(
     s: u8,
     l: &'a (impl Text + ?Sized),
-    v: &'a Cell<T>,
+    v: V,
     h: &'a (impl Text + ?Sized),
-    b: T,
+    b: V::Int,
 ) -> Opt<'a> {
-    Opt::new(Kind::Negbit(v), s, l, h, PARSE_OPT_NOARG).defval(b.to_i64())
+    Opt::new(Kind::Negbit(Rc::new(v)), s, l, h, PARSE_OPT_NOARG).defval(b.to_i64())
 }
 
 /// Clears the bits of `clear`, then sets those of `set`.
-pub fn opt_bitop<'a, T: OptInt>(
+pub fn opt_bitop<'a, V: IntVar + 'a>(
     s: u8,
     l: &'a (impl Text + ?Sized),
-    v: &'a Cell<T>,
+    v: V,
     h: &'a (impl Text + ?Sized),
-    set: T,
-    clear: T,
+    set: V::Int,
+    clear: V::Int,
 ) -> Opt<'a> {
-    let kind = Kind::Bitop(v, clear.to_i64());
+    let kind = Kind::Bitop(Rc::new(v), clear.to_i64());
     Opt::new(kind, s, l, h, PARSE_OPT_NOARG | PARSE_OPT_NONEG).defval(set.to_i64())
 }
 
-pub fn opt_countup<'a, T: OptInt>(
+pub fn opt_countup<'a, V: IntVar + 'a>(
     s: u8,
     l: &'a (impl Text + ?Sized),
-    v: &'a Cell<T>,
+    v: V,
     h: &'a (impl Text + ?Sized),
 ) -> Opt<'a> {
-    Opt::new(Kind::Countup(v), s, l, h, PARSE_OPT_NOARG)
+    Opt::new(Kind::Countup(Rc::new(v)), s, l, h, PARSE_OPT_NOARG)
 }
 
 /// Stores `i`; the negated form stores 0.
-pub fn opt_set_int<'a, T: OptInt>(
+pub fn opt_set_int<'a, V: IntVar + 'a>(
     s: u8,
     l: &'a (impl Text + ?Sized),
-    v: &'a Cell<T>,
+    v: V,
     h: &'a (impl Text + ?Sized),
-    i: T,
+    i: V::Int,
 ) -> Opt<'a> {
-    Opt::new(Kind::SetInt(v), s, l, h, PARSE_OPT_NOARG).defval(i.to_i64())
+    Opt::new(Kind::SetInt(Rc::new(v)), s, l, h, PARSE_OPT_NOARG).defval(i.to_i64())
 }
 
 /// `OPT_SET_INT_F(..., PARSE_OPT_NONEG)` for a variable of any type, such as
@@ -445,19 +507,19 @@ pub fn opt_set<'a, T: Copy + 'a>(
 
 /// Stores 1; the negated form stores 0. Works for `bool`, integers and
 /// `Option<bool>`.
-pub fn opt_bool<'a, T: OptInt>(
+pub fn opt_bool<'a, V: IntVar + 'a>(
     s: u8,
     l: &'a (impl Text + ?Sized),
-    v: &'a Cell<T>,
+    v: V,
     h: &'a (impl Text + ?Sized),
 ) -> Opt<'a> {
-    opt_set_int(s, l, v, h, T::from_i64(1))
+    opt_set_int(s, l, v, h, V::Int::from_i64(1))
 }
 
-pub fn opt_hidden_bool<'a, T: OptInt>(
+pub fn opt_hidden_bool<'a, V: IntVar + 'a>(
     s: u8,
     l: &'a (impl Text + ?Sized),
-    v: &'a Cell<T>,
+    v: V,
     h: &'a (impl Text + ?Sized),
 ) -> Opt<'a> {
     opt_bool(s, l, v, h).flags(PARSE_OPT_HIDDEN)
@@ -474,32 +536,32 @@ pub fn opt_cmdmode<'a, T: Copy + PartialEq + 'a>(
     opt_set(s, l, v, h, mode).cmdmode(v)
 }
 
-pub fn opt_integer<'a, T: SignedOptInt>(
+pub fn opt_integer<'a, V: IntVar<Int: SignedOptInt> + 'a>(
     s: u8,
     l: &'a (impl Text + ?Sized),
-    v: &'a Cell<T>,
+    v: V,
     h: &'a (impl Text + ?Sized),
 ) -> Opt<'a> {
-    Opt::new(Kind::Integer(v), s, l, h, 0).argh("n")
+    Opt::new(Kind::Integer(Rc::new(v)), s, l, h, 0).argh("n")
 }
 
-pub fn opt_unsigned<'a, T: UnsignedOptInt>(
+pub fn opt_unsigned<'a, V: IntVar<Int: UnsignedOptInt> + 'a>(
     s: u8,
     l: &'a (impl Text + ?Sized),
-    v: &'a Cell<T>,
+    v: V,
     h: &'a (impl Text + ?Sized),
 ) -> Opt<'a> {
-    Opt::new(Kind::Unsigned(v), s, l, h, PARSE_OPT_NONEG).argh("n")
+    Opt::new(Kind::Unsigned(Rc::new(v)), s, l, h, PARSE_OPT_NONEG).argh("n")
 }
 
 pub fn opt_string<'a>(
     s: u8,
     l: &'a (impl Text + ?Sized),
-    v: &'a impl Slot<OptString>,
+    v: impl Slot<OptString> + 'a,
     a: &'a (impl Text + ?Sized),
     h: &'a (impl Text + ?Sized),
 ) -> Opt<'a> {
-    let mut opt = Opt::new(Kind::String(v), s, l, h, 0);
+    let mut opt = Opt::new(Kind::String(Rc::new(v)), s, l, h, 0);
     opt.argh = non_empty(a);
     opt
 }
@@ -508,10 +570,10 @@ pub fn opt_string<'a>(
 pub fn opt_filename<'a>(
     s: u8,
     l: &'a (impl Text + ?Sized),
-    v: &'a impl Slot<OptString>,
+    v: impl Slot<OptString> + 'a,
     h: &'a (impl Text + ?Sized),
 ) -> Opt<'a> {
-    Opt::new(Kind::Filename(v), s, l, h, 0).argh("file")
+    Opt::new(Kind::Filename(Rc::new(v)), s, l, h, 0).argh("file")
 }
 
 /// The callback captures the variables that C passes as `opt->value`.
