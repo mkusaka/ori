@@ -140,7 +140,7 @@ midx.c	gitcore::midx	ported
 pack-bitmap.c	gitcore::pack_bitmap	pending (only the checksum verification)
 promisor-remote.c	gitcore::promisor_remote	ported (object filters of list-objects-filter-options.c pending)
 tree-walk.c	gitcore::tree_walk	ported (attribute pathspecs pending)
-shallow.c	gitcore::shallow	partial (shallow file and grafts)
+shallow.c	gitcore::shallow	ported (get_shallow_commits_by_rev_list needs revision.c)
 pathspec.c	gitcore::pathspec	ported
 alias.c	gitcore::alias	ported
 pager.c	gitcore::pager	ported

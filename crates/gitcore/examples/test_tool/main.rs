@@ -10,6 +10,7 @@ mod objects;
 mod parse_options;
 mod progress;
 mod run_command;
+mod shallow;
 mod simple_ipc;
 mod trace2;
 
@@ -48,6 +49,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("rev-parse", objects::cmd_rev_parse),
     ("run-command", run_command::cmd_run_command),
     ("scrap-cache-tree", index::cmd_scrap_cache_tree),
+    ("shallow", shallow::cmd_shallow),
     ("simple-ipc", simple_ipc::cmd_simple_ipc),
     ("string-list", cmd_string_list),
     ("trace2", trace2::cmd_trace2),
