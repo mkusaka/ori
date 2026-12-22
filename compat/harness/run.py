@@ -50,8 +50,9 @@ def run_one(script, impl_dir, lane, out, timeout, verbose):
     env = {k: os.environ[k] for k in keep if k in os.environ}
     env.update(LANES[lane], TEST_OUTPUT_DIRECTORY=str(root), LANG="C", LC_ALL="C",
                TEST_NO_MALLOC_CHECK="1", GIT_TEST_CHAIN_LINT="0",
-               GIT_TEST_EXT_CHAIN_LINT="0", GIT_TEST_HTTPD="auto",
-               GIT_TEST_GIT_DAEMON="auto")
+               GIT_TEST_EXT_CHAIN_LINT="0")
+    # GIT_TEST_HTTPD and GIT_TEST_GIT_DAEMON stay unset: upstream then runs
+    # those tests when a server is available and skips them otherwise.
     if impl_dir:
         env["GIT_TEST_INSTALLED"] = str(impl_dir)
     args = ["/bin/sh", script] + (["-v", "--verbose-log"] if verbose else [])

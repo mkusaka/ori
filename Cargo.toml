@@ -16,6 +16,7 @@ undocumented_unsafe_blocks = "warn"
 too_many_arguments = "allow"
 collapsible_else_if = "allow"
 collapsible_if = "allow"
+type_complexity = "allow"
 
 [profile.dev]
 opt-level = 1
