@@ -75,3 +75,16 @@ pub fn write_or_die(fd: i32, buf: &[u8]) {
         die_errno!("write error");
     }
 }
+
+pub fn fwrite_or_die(f: &mut Stream, buf: &[u8]) {
+    f.write(buf);
+    if f.error() {
+        die_errno!("fwrite error");
+    }
+}
+
+pub fn fflush_or_die(f: &mut Stream) {
+    if !f.flush() {
+        die_errno!("fflush error");
+    }
+}

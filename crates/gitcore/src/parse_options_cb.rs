@@ -20,9 +20,9 @@ fn int_from_strtol(arg: &[u8]) -> Option<i32> {
 
 /// `OPT__ABBREV()`. `default_abbrev` supplies DEFAULT_ABBREV (core.abbrev)
 /// when the option is parsed.
-pub fn opt_abbrev<'a>(v: &'a Cell<i32>, default_abbrev: impl Fn() -> i32 + 'a) -> Opt<'a> {
+pub fn opt_abbrev<'a>(v: impl Slot<i32> + 'a, default_abbrev: impl Fn() -> i32 + 'a) -> Opt<'a> {
     opt_callback(0, "abbrev", "n", "use <n> digits to display object names", move |opt, arg, unset| {
-        v.set(match arg {
+        v.store(match arg {
             None if unset => 0,
             None => default_abbrev(),
             Some(arg) => match int_from_strtol(arg) {
@@ -61,17 +61,17 @@ pub fn opt_expiry_date<'a>(
 
 /// `OPT_COLOR_FLAG()`; `parse` is `git_config_colorbool(NULL, arg)` from
 /// color.c, with `None` for GIT_COLOR_UNKNOWN.
-pub fn opt_color_flag<'a, T: Copy>(
+pub fn opt_color_flag<'a, T>(
     s: u8,
     l: &'a (impl Text + ?Sized),
-    v: &'a Cell<T>,
+    v: impl Slot<T> + 'a,
     h: &'a (impl Text + ?Sized),
     parse: impl Fn(&[u8]) -> Option<T> + 'a,
 ) -> Opt<'a> {
     opt_callback(s, l, "when", h, move |opt, arg, unset| {
         let arg = arg.or(if unset { Some(b"never") } else { opt.defval.str() });
         match arg.and_then(&parse) {
-            Some(value) => v.set(value),
+            Some(value) => v.store(value),
             None => return error!("option `{}' expects \"always\", \"auto\", or \"never\"", b(opt.long())),
         }
         0
@@ -81,8 +81,8 @@ pub fn opt_color_flag<'a, T: Copy>(
 }
 
 /// `OPT__COLOR()`.
-pub fn opt_color<'a, T: Copy>(
-    v: &'a Cell<T>,
+pub fn opt_color<'a, T>(
+    v: impl Slot<T> + 'a,
     h: &'a (impl Text + ?Sized),
     parse: impl Fn(&[u8]) -> Option<T> + 'a,
 ) -> Opt<'a> {
@@ -113,22 +113,22 @@ pub fn opt_verbosity(v: &Cell<i32>) -> [Opt<'_>; 2] {
 }
 
 /// `OPT__VERBOSE()`.
-pub fn opt_verbose<'a, T: OptInt>(v: &'a Cell<T>, h: &'a (impl Text + ?Sized)) -> Opt<'a> {
+pub fn opt_verbose<'a, V: IntVar + 'a>(v: V, h: &'a (impl Text + ?Sized)) -> Opt<'a> {
     opt_countup(b'v', "verbose", v, h)
 }
 
 /// `OPT__QUIET()`.
-pub fn opt_quiet<'a, T: OptInt>(v: &'a Cell<T>, h: &'a (impl Text + ?Sized)) -> Opt<'a> {
+pub fn opt_quiet<'a, V: IntVar + 'a>(v: V, h: &'a (impl Text + ?Sized)) -> Opt<'a> {
     opt_countup(b'q', "quiet", v, h)
 }
 
 /// `OPT__DRY_RUN()`.
-pub fn opt_dry_run<'a, T: OptInt>(v: &'a Cell<T>, h: &'a (impl Text + ?Sized)) -> Opt<'a> {
+pub fn opt_dry_run<'a, V: IntVar + 'a>(v: V, h: &'a (impl Text + ?Sized)) -> Opt<'a> {
     opt_bool(b'n', "dry-run", v, h)
 }
 
 /// `OPT__FORCE()`.
-pub fn opt_force<'a, T: OptInt>(v: &'a Cell<T>, h: &'a (impl Text + ?Sized), flags: u32) -> Opt<'a> {
+pub fn opt_force<'a, V: IntVar + 'a>(v: V, h: &'a (impl Text + ?Sized), flags: u32) -> Opt<'a> {
     opt_countup(b'f', "force", v, h).flags(flags)
 }
 
