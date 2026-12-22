@@ -10,7 +10,7 @@ use crate::odb::source::OdbSource;
 use crate::odb::source_packed::OdbSourcePacked;
 use crate::packfile::PackedGit;
 use crate::usage::b;
-use crate::wrapper::{close, fstat};
+use crate::wrapper::{access, close, fstat};
 
 /// `midx_bitmap_filename()`
 pub fn midx_bitmap_filename(midx: &MultiPackIndex) -> Vec<u8> {
@@ -20,6 +20,15 @@ pub fn midx_bitmap_filename(midx: &MultiPackIndex) -> Vec<u8> {
 /// `pack_bitmap_filename()`
 pub fn pack_bitmap_filename(p: &PackedGit) -> Vec<u8> {
     p.sibling_path(".bitmap")
+}
+
+/// Whether the multi-pack index has a usable bitmap.
+pub fn midx_bitmap_exists(midx: &MultiPackIndex) -> bool {
+    let name = midx_bitmap_filename(midx);
+    if access(&name, libc::F_OK) != 0 {
+        return false;
+    }
+    die!("not ported: reading the bitmap file {}", b(&name));
 }
 
 fn verify_bitmap_file(algo: HashAlgo, name: &[u8]) -> bool {

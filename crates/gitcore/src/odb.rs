@@ -77,6 +77,9 @@ pub struct Odb {
     inmemory_objects: Cell<Option<&'static OdbSourceInmemory>>,
     /// The cached result of [`Odb::count_objects`] and its flags.
     object_count: Cell<Option<(u64, u32)>>,
+    pub(crate) commit_graph: RefCell<Option<Rc<crate::commit_graph::CommitGraph>>>,
+    /// If loading has been attempted.
+    pub(crate) commit_graph_attempted: Cell<bool>,
 }
 
 /// Honor `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
@@ -391,6 +394,8 @@ pub fn odb_new(repo: &'static Repository, flags: u32) -> &'static Odb {
         replace_map: RefCell::new(None),
         inmemory_objects: Cell::new(None),
         object_count: Cell::new(None),
+        commit_graph: RefCell::new(None),
+        commit_graph_attempted: Cell::new(false),
     }));
     odb.source.set(Some(source::odb_source_new(
         odb,
@@ -808,7 +813,7 @@ impl Odb {
     /// `odb_close()`: the database can still be used, but reopens its files.
     pub fn close(&self) {
         self.source().close();
-        crate::commit_graph::close_commit_graph(self);
+        crate::commit_graph::commit_graph_close(self);
     }
 
     /// `odb_prepare()`

@@ -100,7 +100,7 @@ tree.c	gitcore::tree	ported
 tag.c	gitcore::tag	ported
 commit.c	gitcore::commit	partial (ignored_log_message_bytes pending)
 commit-slab.h	gitcore::commit_slab	ported
-commit-graph.c	gitcore::commit_graph	pending (placeholder: no lookups)
+commit-graph.c	gitcore::commit_graph	ported
 object-file.c	gitcore::object_file	partial (work tree files, transactions pending)
 loose.c	gitcore::loose	ported
 odb/source.c	gitcore::odb::source	ported
@@ -220,3 +220,5 @@ editor.c	gitcore::editor	ported
 credential.c	gitcore::credential	ported
 compat/terminal.c	gitcore::terminal	ported
 prompt.c	gitcore::prompt	ported
+bloom.c	gitcore::bloom	partial (computing filters needs diff.c)
+midx-write.c	gitcore::midx_write	partial (bitmaps pending)
