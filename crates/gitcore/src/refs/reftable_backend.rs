@@ -398,7 +398,9 @@ impl ReftableRefStore {
         if let Some(i) = tx_data.iter().position(|table| Rc::ptr_eq(&table.be, &be)) {
             return Ok(i);
         }
-        let addition = be.stack.borrow_mut().new_addition(&self.write_options(refs).opts).inspect_err(|e| {
+        // Reading the configuration can read HEAD, and thus this stack.
+        let opts = &self.write_options(refs).opts;
+        let addition = be.stack.borrow_mut().new_addition(opts).inspect_err(|e| {
             if *e == Error::Lock {
                 err.extend_from_slice(b"cannot lock references");
             }
@@ -911,7 +913,8 @@ impl ReftableRefStore {
         // easily insert the reflog existence dummies.
         self.err.get()?;
         let (be, refname) = self.backend_for(refs, refname, true)?;
-        let mut add = be.stack.borrow_mut().new_addition(&self.write_options(refs).opts)?;
+        let opts = &self.write_options(refs).opts;
+        let mut add = be.stack.borrow_mut().new_addition(opts)?;
         let ret = self.expire_locked(refs, &be, &mut add, refname, flags, policy);
         // Future improvement: we could skip writing records that were not
         // changed.
@@ -1010,20 +1013,24 @@ impl ReftableRefStore {
         };
         let mut errors = 0;
         if let Ok(backend) = &backend {
-            let verbose = o.verbose();
-            errors |= fsck::fsck_check(
+            // Reported when the stack is not borrowed anymore.
+            let events = RefCell::new(Vec::new());
+            fsck::fsck_check(
                 &backend.stack.borrow(),
-                &mut |info| match info.error {
-                    fsck::FsckError::TableName => {
-                        o.report_ref(info.path, FsckRefMsg::BadReftableTableName, info.msg.as_bytes())
-                    }
+                &mut |info| {
+                    events.borrow_mut().push((Some(info.path.to_vec()), info.msg.as_bytes().to_vec()));
+                    0
                 },
-                &mut |msg| {
-                    if verbose {
-                        eprintf!("{}\n", b(msg));
-                    }
-                },
+                &mut |msg| events.borrow_mut().push((None, msg.to_vec())),
             );
+            let verbose = o.verbose();
+            for (path, msg) in events.take() {
+                match path {
+                    Some(path) => errors |= o.report_ref(&path, FsckRefMsg::BadReftableTableName, &msg),
+                    None if verbose => eprintf!("{}\n", b(&msg)),
+                    None => {}
+                }
+            }
         }
 
         let mut iter = self.ref_iterator_for_stack(refs, backend, b"", &[], 0);

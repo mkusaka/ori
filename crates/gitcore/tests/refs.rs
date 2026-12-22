@@ -234,7 +234,9 @@ impl Pair {
         } else if args == ["git", "refs", "verify"] && ours.err.contains("could not read record for worktree") {
             // Upstream ignores that it could not seek to the first record.
             theirs = ours.clone();
-        } else if args.contains(&"delete-refs") && theirs.code >= Some(244) {
+        } else if args.contains(&"delete-refs")
+            && [": cannot lock references\n", ": reftable: transaction "].iter().any(|m| theirs.err.contains(m))
+        {
             // The codes of the reftable library leak from transactions, where
             // they coincide with unrelated errors.
             theirs.code = Some(255);
@@ -875,6 +877,10 @@ fn reftable_stacks() {
             p.store(&["update-ref", "m", &format!("refs/other/{value}"), &c[0], "", "0"]);
             p.store(&["update-ref", "m", &format!("refs/heads/{value}"), &c[0], "", "0"]);
         }
+        p.write("included", "[core]\n\tlogAllRefUpdates = always\n");
+        p.setup(&["config", "includeIf.onbranch:main.path", "$PWD/included"]);
+        p.store(&["update-ref", "m", "refs/other/included", &c[0], "", "0"]);
+        p.git(&["reflog", "expire", "--expire=now", "main"]);
         p.setup(&["config", "core.sharedRepository", "0660"]);
         p.store(&["update-ref", "m", "refs/heads/shared", &c[0], "", "0"]);
         damage_tables(p, |path, _| {
