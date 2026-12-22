@@ -18,6 +18,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::rc::Rc;
 
 const RELEASES: [&str; 3] = ["v2.40.0", "v2.45.0", "v2.98.0"];
 const ALGORITHMS: [(&str, u64); 4] =
@@ -381,8 +382,8 @@ fn hunks_by_file(out: &[u8]) -> HashMap<String, Vec<u8>> {
 }
 
 fn our_diff(a: &[u8], b: &[u8], algorithm: u64, v: &Variant) -> Result<Vec<u8>, XdiffError> {
-    let ignore_regex: Vec<Regex> =
-        v.ignore.iter().map(|re| Regex::new(re.as_bytes(), REG_EXTENDED | REG_NEWLINE).unwrap()).collect();
+    let ignore_regex: Vec<Rc<Regex>> =
+        v.ignore.iter().map(|re| Rc::new(Regex::new(re.as_bytes(), REG_EXTENDED | REG_NEWLINE).unwrap())).collect();
     let anchors: Vec<Vec<u8>> = v.anchor.iter().map(|a| a.as_bytes().to_vec()).collect();
     let algorithm = if v.anchor.is_some() { XDF_PATIENCE_DIFF } else { algorithm };
     let flags = (XDF_INDENT_HEURISTIC | v.set | algorithm) & !v.clear;

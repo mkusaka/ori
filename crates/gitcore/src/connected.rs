@@ -7,6 +7,7 @@
 
 use crate::hash::ObjectId;
 use crate::odb::{ForEachObjectOptions, ODB_FOR_EACH_OBJECT_PROMISOR_ONLY};
+use crate::oidtree::OidPrefix;
 use crate::packfile::PackedGit;
 use crate::parse::git_parse_ulong;
 use crate::promisor_remote::repo_has_promisor_remote;
@@ -62,8 +63,7 @@ fn check_connected_promisor(
         let mut found = false;
         let opts = ForEachObjectOptions {
             flags: ODB_FOR_EACH_OBJECT_PROMISOR_ONLY,
-            prefix: Some(oid),
-            prefix_hex_len: repo.hash_algo().hexsz(),
+            prefix: Some(OidPrefix::new(oid, repo.hash_algo().hexsz())),
         };
         let err = repo.objects().for_each_object(None, &opts, &mut |_, _| {
             found = true;

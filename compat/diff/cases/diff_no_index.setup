@@ -1,0 +1,53 @@
+python3 - <<'P'
+import os, random
+random.seed(7)
+def w(p, s, mode=None):
+    os.makedirs(os.path.dirname(p) or '.', exist_ok=True)
+    open(p, 'wb').write(s if isinstance(s, bytes) else s.encode())
+    if mode: os.chmod(p, mode)
+words = 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron'.split()
+def text(n): return [' '.join(random.choice(words) for _ in range(random.randint(1, 8))) for _ in range(n)]
+def join(l): return '\n'.join(l) + '\n'
+# A C file with an edited function, a moved one and whitespace changes
+def func(i, body): return [f'static int function_{i}(int argument)', '{'] + ['\t' + b + ';' for b in body] + ['}', '']
+bodies = [text(9) for _ in range(6)]
+c1 = sum((func(i, b) for i, b in enumerate(bodies)), [])
+b2 = [list(b) for b in bodies]
+b2[1][4] = 'return changed_value'
+b2[4][2] = b2[4][2] + ' appended'
+order = [0, 1, 3, 4, 2, 5]
+c2 = sum((func(i, b2[i]) for i in order), [])
+c2 = [l.replace('\t', '    ') if 'function' not in l and i > 50 else l for i, l in enumerate(c2)]
+w('a/src/code.c', join(c1)); w('b/src/code.c', join(c2))
+# Renames: exact, with edits, to another directory, and copies
+r = [text(40) for _ in range(5)]
+w('a/old-exact', join(r[0])); w('b/new-exact', join(r[0]))
+e = list(r[1]); e[3] = 'edited'; e[20:22] = ['one more', 'line']
+w('a/dir/one/base.txt', join(r[1])); w('b/dir/two/base.txt', join(e))
+e = list(r[2]); e[10:16] = text(9)
+w('a/dir/one/other.txt', join(r[2])); w('b/dir/two/renamed.txt', join(e))
+w('a/copied', join(r[3])); w('b/copied', join(r[3])); w('b/copy', join(r[3][:-1] + ['tail']))
+# Rewritten, emptied and created files
+w('a/rewrite', join(text(60))); w('b/rewrite', join(text(60)))
+w('a/empty-later', join(text(3))); w('b/empty-later', '')
+w('a/gone', join(text(5))); w('b/made', join(text(5)))
+# Binary
+data = bytes(random.randrange(256) for _ in range(3000))
+w('a/bin', data); w('b/bin', data[:1000] + b'patched' + data[1100:]); w('b/bin-new', data[::-1])
+# Modes and types
+w('a/mode', 'same\n'); w('b/mode', 'same\n', 0o755)
+w('a/type', 'target'); os.symlink('target', 'b/type')
+os.symlink('x', 'a/link'); os.symlink('y', 'b/link')
+w('a/tree-file/x', '1\n'); w('b/tree-file', '2\n')
+# Newlines and whitespace
+w('a/no-nl', 'a\nb'); w('b/no-nl', 'a\nb\n'); w('a/nl', 'a\nb\n'); w('b/nl', 'a\nc')
+w('a/crlf', 'one\r\ntwo\r\nthree\r\n'); w('b/crlf', 'one\ntwo\r\nthree!\r\n')
+w('a/ws', 'a b  c\n\n\nd\te\n  f\n'); w('b/ws', 'a  b c\n\nd e \n \tf\n<<<<<<< x\n\n\n')
+# Words
+w('a/words', 'h(4)\n\na = b + c\nThe quick brown fox jumps\n'); w('b/words', 'h(4),hh[44]\n\na = b + c\n\naa = a\n\naeff = aeff * ( aaa )\nThe slow brown foxes jump\n')
+w('a/quo\tted "name"', 'x\n'); w('b/quo\tted "name"', 'y\n'); w('a/ünï', '1\n'); w('b/ünï', '2\n')
+w('a/tail', join(['context'] * 30)); w('b/tail', join(['context'] * 30 + ['more']))
+w('same1', 'x\n'); w('same2', 'x\n')
+w('order', '*.c\nws\n')
+P
+ln -s /nonexistent dangling

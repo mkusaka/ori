@@ -4,6 +4,7 @@ pub mod check_ref_format;
 pub mod column;
 pub mod config;
 pub mod credential;
+pub mod diff;
 pub mod get_tar_commit_id;
 pub mod hook;
 pub mod init_db;

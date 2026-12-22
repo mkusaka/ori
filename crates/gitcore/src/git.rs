@@ -2,7 +2,7 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    check_ref_format, column, config, credential, get_tar_commit_id, hook, init_db, interpret_trailers, mailinfo,
+    check_ref_format, column, config, credential, diff, get_tar_commit_id, hook, init_db, interpret_trailers, mailinfo,
     mailsplit, stripspace, url_parse,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
@@ -420,7 +420,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("credential-store", None, 0),
     cmd("describe", None, RUN_SETUP),
     cmd("diagnose", None, RUN_SETUP_GENTLY),
-    cmd("diff", None, NO_PARSEOPT),
+    cmd("diff", Some(diff::cmd_diff), NO_PARSEOPT),
     cmd("diff-files", None, RUN_SETUP | NEED_WORK_TREE | NO_PARSEOPT),
     cmd("diff-index", None, RUN_SETUP | NO_PARSEOPT),
     cmd("diff-pairs", None, RUN_SETUP),

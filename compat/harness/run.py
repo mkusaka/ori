@@ -13,6 +13,9 @@ ROOT = Path(__file__).resolve().parents[2]
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
 UP = WORK / "upstream"
 LANES = json.loads((Path(__file__).parent / "lanes.json").read_text())
+# Servers listen on the number of the script by default, so that lanes which run
+# at the same time would compete for them.
+PORTS = ("LIB_HTTPD_PORT", "LIB_GIT_DAEMON_PORT", "LIB_GIT_SVN_PORT", "SVNSERVE_PORT", "P4DPORT")
 TAP = re.compile(r"^(not ok|ok) (\d+)(?: - (.*?))?(?: # (SKIP|skip|TODO)\b ?(.*))?$")
 
 
@@ -44,7 +47,35 @@ def parse_tap(text):
     return tests, plan, skip_all, bail
 
 
-def run_one(script, impl_dir, lane, out, timeout, verbose):
+def parse_subject(text):
+    """The numbers of the tests which start the implementation, from the verbose
+    output of a run whose `git` writes a line "##git" for every start."""
+    used, current = set(), None
+    for line in text.splitlines():
+        m = re.match(r"^(?:expecting success|checking known breakage) of \d+\.(\d+) ", line)
+        if m:
+            current = int(m[1])
+        elif line == "##git" and current:
+            used.add(current)
+    return sorted(used)
+
+
+def make_tracer(build, directory):
+    """Wrappers of all programs of a build, for parse_subject()."""
+    directory.mkdir()
+    for program in (build / "bin-wrappers").iterdir():
+        if program.name.startswith("test-") or not os.access(program, os.X_OK):
+            continue
+        wrapper = directory / program.name
+        wrapper.write_text(f"""#!/bin/sh
+if test -n "$ORI_TAP"; then echo "##git" >>"$ORI_TAP"; fi
+exec "{program}" "$@"
+""")
+        wrapper.chmod(0o755)
+    return directory
+
+
+def run_one(script, impl_dir, lane, out, timeout, verbose, trace=False):
     root = Path(tempfile.mkdtemp(prefix="o", dir=out / "tmp"))
     keep = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR")
     env = {k: os.environ[k] for k in keep if k in os.environ}
@@ -53,13 +84,17 @@ def run_one(script, impl_dir, lane, out, timeout, verbose):
                GIT_TEST_EXT_CHAIN_LINT="0")
     # GIT_TEST_HTTPD and GIT_TEST_GIT_DAEMON stay unset: upstream then runs
     # those tests when a server is available and skips them otherwise.
+    port = 10000 * (1 + list(LANES).index(lane)) + int(re.match(r"t(\d+)", script)[1])
+    env.update({name: str(port) for name in PORTS})
+    tap = out / "tap" / (script[:-3] + ".tap")
+    if trace:
+        env["ORI_TAP"] = str(tap)
     if impl_dir:
         env["GIT_TEST_INSTALLED"] = str(impl_dir)
-    args = ["/bin/sh", script] + (["-v", "--verbose-log"] if verbose else [])
+    args = ["/bin/sh", script] + (["-v"] if trace else ["-v", "--verbose-log"] if verbose else [])
     start = time.time()
-    tap = out / "tap" / (script[:-3] + ".tap")
     timed_out = False
-    with open(tap, "wb") as fh:
+    with open(tap, "ab") as fh:
         p = subprocess.Popen(args, cwd=UP / "t", env=env, stdin=subprocess.DEVNULL,
                              stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
         try:
@@ -71,7 +106,8 @@ def run_one(script, impl_dir, lane, out, timeout, verbose):
         except (ProcessLookupError, PermissionError):
             pass
         p.wait()
-    tests, plan, skip_all, bail = parse_tap(tap.read_text(errors="replace"))
+    text = tap.read_text(errors="replace")
+    tests, plan, skip_all, bail = parse_tap(text)
     if verbose:
         for f in (root / "test-results").glob("*.out"):
             shutil.copy(f, out / "tap" / (script[:-3] + ".log"))
@@ -79,7 +115,7 @@ def run_one(script, impl_dir, lane, out, timeout, verbose):
     shutil.rmtree(root, ignore_errors=True)
     return {"script": script, "exit": rc, "timeout": timed_out, "plan": plan,
             "skip_all": skip_all, "bail": bail, "seconds": round(time.time() - start, 2),
-            "tests": tests}
+            "tests": tests, **({"subject": parse_subject(text)} if trace else {})}
 
 
 def main():
@@ -91,13 +127,25 @@ def main():
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("--update", action="store_true",
+                    help="keep the records of all other scripts; the binary must be the same")
+    ap.add_argument("--trace-subject", action="store_true",
+                    help="record which tests start the implementation (for upstream)")
     ap.add_argument("tests", nargs="*", help="globs such as 't00*'; default: all")
     a = ap.parse_args()
     out = WORK / "runs" / (a.label or a.impl) / a.lane
-    shutil.rmtree(out, ignore_errors=True)
-    (out / "tap").mkdir(parents=True)
+    old_meta, records = {}, {}
+    if a.update:
+        old_meta = json.loads((out / "meta.json").read_text())
+        records = {r["script"]: r for r in map(json.loads, open(out / "results.jsonl"))}
+    else:
+        shutil.rmtree(out, ignore_errors=True)
+    (out / "tap").mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(out / "tmp", ignore_errors=True)
     (out / "tmp").mkdir()
     impl = Path(a.ori_dir) if a.impl == "ori" else None
+    if a.trace_subject:
+        impl = make_tracer(UP, out / "tracer")
     scripts = sorted(p.name for p in (UP / "t").glob("t[0-9]*.sh"))
     if a.tests:
         scripts = [s for s in scripts if any(fnmatch.fnmatch(s, g.rstrip("*") + "*") for g in a.tests)]
@@ -110,17 +158,25 @@ def main():
                                             capture_output=True, text=True).stdout.strip()
         meta["ori_dirty"] = bool(subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"],
                                                 capture_output=True, text=True).stdout)
+    if a.update:
+        if old_meta["binary_sha256"] != meta["binary_sha256"]:
+            sys.exit("--update: the records are those of another binary")
+        meta = {**old_meta, "updated": [*old_meta.get("updated", []), {"at": meta["started"], "scripts": scripts}]}
+        for s in scripts:
+            (out / "tap" / (s[:-3] + ".tap")).unlink(missing_ok=True)
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
     # Start historically slow scripts first so they do not dominate the tail.
     prev = WORK / "runs" / "upstream" / a.lane / "timing.json"
     if prev.exists():
         t = json.loads(prev.read_text())
         scripts.sort(key=lambda s: -t.get(s, 0))
-    totals, timing = {}, {}
-    with open(out / "results.jsonl", "w") as fh, cf.ThreadPoolExecutor(a.jobs) as ex:
-        futs = [ex.submit(run_one, s, impl, a.lane, out, a.timeout, a.verbose) for s in scripts]
+    totals = {}
+    timing = {s: r["seconds"] for s, r in records.items()}
+    with open(out / "results.jsonl.new", "w") as fh, cf.ThreadPoolExecutor(a.jobs) as ex:
+        futs = [ex.submit(run_one, s, impl, a.lane, out, a.timeout, a.verbose, a.trace_subject) for s in scripts]
         for i, f in enumerate(cf.as_completed(futs), 1):
             r = f.result()
+            records.pop(r["script"], None)
             fh.write(json.dumps(r, sort_keys=True) + "\n"); fh.flush()
             timing[r["script"]] = r["seconds"]
             for t in r["tests"]:
@@ -129,6 +185,9 @@ def main():
             if nf or r["timeout"] or (r["exit"] and not nf):
                 print(f"[{i}/{len(scripts)}] {r['script']}: {nf} failed of {len(r['tests'])}"
                       f" exit={r['exit']}{' TIMEOUT' if r['timeout'] else ''}", flush=True)
+        for record in records.values():
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+    (out / "results.jsonl.new").replace(out / "results.jsonl")
     (out / "timing.json").write_text(json.dumps(timing, sort_keys=True, indent=0))
     shutil.rmtree(out / "tmp", ignore_errors=True)
     print(json.dumps(totals, sort_keys=True))

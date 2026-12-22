@@ -19,7 +19,7 @@ use crate::pathspec::{
     PATHSPEC_ALL_MAGIC, PATHSPEC_EXCLUDE, PATHSPEC_GLOB, PATHSPEC_ICASE, PATHSPEC_MAXDEPTH, PATHSPEC_ONESTAR, Pathspec,
     PathspecItem, match_pathspec_attrs,
 };
-use crate::pending::IndexState;
+use crate::read_cache::IndexState;
 use crate::refs::repo_resolve_gitlink_ref;
 use crate::repository::the_repository;
 use crate::setup::{have_repository, is_nonbare_repository_dir, original_cwd};
@@ -805,7 +805,7 @@ impl PatternList {
                 let racy = |sd: &StatData| istate.map_or_else(|| sd.compare(&st), |i| i.match_stat_data_racy(sd, &st));
                 if !oid_stat.valid || racy(&oid_stat.stat) != 0 {
                     let indexed = istate.and_then(|istate| {
-                        let ce = istate.entry(istate.name_pos(fname).ok()?);
+                        let ce = istate.ce(istate.name_pos(fname).ok()?);
                         let same = ce.stage() == 0
                             && ce.uptodate()
                             && !crate::convert::would_convert_to_git(Some(istate), fname);
@@ -826,7 +826,7 @@ impl PatternList {
             }
             // The file may be in the index but not in a sparse work tree.
             let blob = istate.and_then(|istate| {
-                let ce = istate.entry(istate.name_pos(fname).ok()?);
+                let ce = istate.ce(istate.name_pos(fname).ok()?);
                 if ce.skip_worktree() { do_read_blob(&ce.oid(), oid_stat) } else { None }
             });
             match blob {
@@ -1298,7 +1298,7 @@ fn directory_exists_in_index(istate: &IndexState, dirname: &[u8]) -> ExistStatus
     // Do not use the alphabetically sorted index to look up the directory name
     // if it is case insensitive; instead, use the directory hash.
     if the_repository().ignore_case() {
-        if istate.dir_exists(dirname) {
+        if istate.dir_find(dirname).is_some() {
             return ExistStatus::Directory;
         }
         return match istate.file_exists(dirname, true) {
@@ -1312,7 +1312,7 @@ fn directory_exists_in_index(istate: &IndexState, dirname: &[u8]) -> ExistStatus
     // entry, but as the files it contains) will sort with the '/' at the end.
     let start = istate.name_pos(dirname).unwrap_or_else(|pos| pos);
     for pos in start..istate.nr() {
-        let ce = istate.entry(pos);
+        let ce = istate.ce(pos);
         let Some(rest) = ce.name().strip_prefix(dirname) else { break };
         match rest.first() {
             Some(b'/') => return ExistStatus::Directory,
@@ -1543,7 +1543,7 @@ fn get_index_dtype(istate: &IndexState, path: &[u8]) -> u8 {
     // Try to look it up as a directory.
     let Err(start) = istate.name_pos(path) else { return libc::DT_UNKNOWN };
     for pos in start..istate.nr() {
-        let ce = istate.entry(pos);
+        let ce = istate.ce(pos);
         let Some(rest) = ce.name().strip_prefix(path) else { break };
         match at(rest, 0).cmp(&b'/') {
             std::cmp::Ordering::Less => continue,
@@ -2236,8 +2236,10 @@ pub fn connect_work_tree_and_git_dir(work_tree: &[u8], git_dir: &[u8], recurse_i
 fn connect_wt_gitdir_in_nested(sub_worktree: &[u8], sub_gitdir: &[u8]) {
     // If the submodule has no working tree, we can ignore it.
     let Some(subrepo) = crate::repository::Repository::open(sub_gitdir, Some(sub_worktree)) else { return };
-    let index = IndexState::read(subrepo);
-    if index.nr() > 0 {
+    subrepo.read_index();
+    let index = subrepo.index();
+    index.ensure_full_index();
+    if index.entries().iter().any(|ce| ce.is_gitlink()) {
         die!("not ported: connecting nested submodules");
     }
 }

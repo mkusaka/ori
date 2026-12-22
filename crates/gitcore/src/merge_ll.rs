@@ -7,8 +7,8 @@ use crate::config::{config_error_nonbool, git_config_string, parse_config_key, r
 use crate::convert::renormalize_buffer;
 use crate::cstdlib::{at, strtol_i};
 use crate::ctype::isspace;
-use crate::pending::IndexState;
 use crate::quote::sq_quote_buf;
+use crate::read_cache::IndexState;
 use crate::repository::the_repository;
 use crate::run_command::{ChildProcess, run_command};
 use crate::strbuf;

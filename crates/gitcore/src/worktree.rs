@@ -5,7 +5,7 @@ use crate::abspath::{
 };
 use crate::config::{ConfigSet, repo_config_set_gently, repo_config_set_in_file_gently};
 use crate::environment::fspatheq;
-use crate::hash::ObjectId;
+use crate::hash::{HashAlgo, ObjectId};
 use crate::path::{file_exists, relative_path, repo_common_path, worktree_git_path};
 use crate::refs::{
     REF_ISSYMREF, RefWorktreeType, Reference, get_main_ref_store, get_worktree_ref_store, parse_worktree_ref,
@@ -61,7 +61,8 @@ impl Worktree {
             path,
             id,
             head_ref: None,
-            head_oid: repo.hash_algo().null_oid(),
+            // Not known yet while `git init` moves the repository.
+            head_oid: repo.hash_algo_opt().unwrap_or(HashAlgo::Sha1).null_oid(),
             is_detached: false,
             is_bare: false,
             is_current: false,

@@ -12,7 +12,7 @@ use super::{
 use crate::hash::ObjectId;
 use crate::object::ObjectType;
 use crate::object_file::hash_object_file;
-use crate::oidtree::OidTree;
+use crate::oidtree::{OidPrefix, OidTree};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -113,16 +113,16 @@ impl OdbSource for OdbSourceInmemory {
         &'static self,
         request: Option<&ObjectInfo>,
         cb: &mut ForEachObjectCb<'_>,
-        opts: &ForEachObjectOptions<'_>,
+        opts: &ForEachObjectOptions,
     ) -> i32 {
         // In-memory objects are neither promisor objects nor do they live in
         // the local object directory, so there is nothing to iterate over.
         if opts.flags & (ODB_FOR_EACH_OBJECT_PROMISOR_ONLY | ODB_FOR_EACH_OBJECT_LOCAL_ONLY) != 0 {
             return 0;
         }
-        let null = self.base.odb.repo.hash_algo().null_oid();
-        let (prefix, len) = opts.prefix.map_or((&null, 0), |p| (p, opts.prefix_hex_len));
-        let found: Vec<_> = self.objects.borrow().each(prefix, len).map(|(oid, o)| (*oid, o.clone())).collect();
+        let all = || OidPrefix::new(&self.base.odb.repo.hash_algo().null_oid(), 0);
+        let prefix = opts.prefix.unwrap_or_else(all);
+        let found: Vec<_> = self.objects.borrow().each(prefix).map(|(oid, o)| (*oid, o.clone())).collect();
         for (oid, object) in found {
             let mut oi = request.map(ObjectInfo::fresh);
             if let Some(oi) = &mut oi {
@@ -142,7 +142,11 @@ impl OdbSource for OdbSourceInmemory {
 
     fn find_abbrev_len(&'static self, oid: &ObjectId, min_len: u32) -> Option<u32> {
         let objects = self.objects.borrow();
-        Some(objects.each(oid, min_len as usize).fold(min_len, |len, (o, _)| extend_abbrev_len(oid, o, len)))
+        Some(
+            objects
+                .each(OidPrefix::new(oid, min_len as usize))
+                .fold(min_len, |len, (o, _)| extend_abbrev_len(oid, o, len)),
+        )
     }
 
     fn freshen_object(&'static self, oid: &ObjectId, _mtime: Option<i64>) -> bool {

@@ -5,6 +5,7 @@ use crate::commit_graph::{
     commit_graph_generation, commit_graph_position, get_commit_tree_in_graph, load_commit_graph_info,
     parse_commit_in_graph,
 };
+use crate::commit_reach::repo_get_merge_bases_many;
 use crate::commit_slab::CommitSlab;
 use crate::ctype::isspace;
 use crate::environment::{DEFAULT_ABBREV, GIT_COMMIT_ENCODING, GRAFTS_KEEP_TRUE_PARENTS};
@@ -13,17 +14,19 @@ use crate::gpg_interface::{
 };
 use crate::hash::{HASH_ALGOS, HashAlgo, ObjectId};
 use crate::hex::{get_oid_hex, parse_oid_hex};
+use crate::hook::{RunHooksOpt, run_hooks_opt};
 use crate::ident::{IDENT_STRICT, git_author_info, git_committer_info};
 use crate::object::{Object, ObjectType, PeelStatus};
 use crate::object_file::hash_object_file;
 use crate::object_file_convert::{convert_object_file, repo_oid_to_algop};
-use crate::object_name::{repo_find_unique_abbrev, repo_get_oid, repo_peel_to_type};
+use crate::object_name::{repo_find_unique_abbrev, repo_get_oid, repo_get_oid_committish, repo_peel_to_type};
 use crate::odb::{
     OBJECT_INFO_DIE_IF_CORRUPT, OBJECT_INFO_LOOKUP_REPLACE, OBJECT_INFO_SKIP_FETCH_OBJECT, ObjectInfo, WANT_CONTENT,
     WANT_SIZE, WANT_TYPE,
 };
 use crate::parse::{git_env_bool, strtoumax};
 use crate::prio_queue::PrioQueue;
+use crate::refs::{get_main_ref_store, repo_dwim_ref};
 use crate::repository::{Repository, the_repository};
 use crate::strbuf;
 use crate::tree::lookup_tree;
@@ -270,6 +273,16 @@ pub fn lookup_commit_or_die(oid: &ObjectId, ref_name: &[u8]) -> CommitRef {
         warning!("{} {} is not a commit!", b(ref_name), oid);
     }
     c
+}
+
+pub fn lookup_commit_reference_by_name(name: &[u8]) -> Option<CommitRef> {
+    lookup_commit_reference_by_name_gently(name, false)
+}
+
+pub fn lookup_commit_reference_by_name_gently(name: &[u8], quiet: bool) -> Option<CommitRef> {
+    let r = the_repository();
+    let oid = repo_get_oid_committish(r, name)?;
+    lookup_commit_reference_gently(r, &oid, quiet).filter(|c| c.parse(r) == 0)
 }
 
 /// `lookup_commit_object()`: respects replacement objects; `None` if the object
@@ -1306,6 +1319,71 @@ pub fn get_merge_parent(name: &[u8]) -> Option<CommitRef> {
         set_merge_remote_desc(commit, name, obj);
     }
     Some(commit)
+}
+
+/// `get_fork_point()`: the commit at which the history of `commit` forked from
+/// what the reference has been, according to its reflog.
+pub fn get_fork_point(refname: &[u8], commit: CommitRef) -> Option<CommitRef> {
+    /// Of revision.h
+    const TMP_MARK: u32 = 1 << 4;
+    let r = the_repository();
+    let (oid, full_refname) = match repo_dwim_ref(r, refname, false) {
+        (1, Some(found)) => found,
+        (0, _) => die!("No such ref: '{}'", b(refname)),
+        _ => die!("Ambiguous refname: '{}'", b(refname)),
+    };
+
+    let mut revs: Vec<CommitRef> = Vec::new();
+    let add_one_commit = |oid: &ObjectId, revs: &mut Vec<CommitRef>| {
+        if oid.is_null() {
+            return;
+        }
+        if let Some(commit) = lookup_commit(r, oid).filter(|c| !c.object.has(TMP_MARK) && c.parse(r) == 0) {
+            revs.push(commit);
+            commit.object.set_flags(TMP_MARK);
+        }
+    };
+    let mut initial = true;
+    get_main_ref_store(r).for_each_reflog_ent(&full_refname, &mut |ent| {
+        if std::mem::take(&mut initial) {
+            add_one_commit(&ent.old_oid, &mut revs);
+        }
+        add_one_commit(&ent.new_oid, &mut revs);
+        0
+    });
+    if revs.is_empty() {
+        add_one_commit(&oid, &mut revs);
+    }
+    for commit in &revs {
+        commit.object.clear_flags(TMP_MARK);
+    }
+
+    let Some(bases) = repo_get_merge_bases_many(r, commit, &revs) else { crate::stdio::exit(128) };
+    // There should be one and only one merge base, when we found
+    // a common ancestor among reflog entries.
+    // And the found one must be one of the reflog entries
+    match bases.as_slice() {
+        [base] if revs.contains(base) => Some(*base),
+        _ => None,
+    }
+}
+
+/// `run_commit_hook()`; `invoked_hook` tells whether there was a hook.
+pub fn run_commit_hook(
+    editor_is_used: bool,
+    index_file: &[u8],
+    invoked_hook: Option<&Cell<bool>>,
+    name: &str,
+    args: &[&[u8]],
+) -> i32 {
+    let mut opt = RunHooksOpt { invoked_hook, ..RunHooksOpt::force_serial() };
+    opt.env.push([b"GIT_INDEX_FILE=", index_file].concat());
+    // Let the hook know that no editor will be launched.
+    if !editor_is_used {
+        opt.env.push(b"GIT_EDITOR=:".to_vec());
+    }
+    opt.args.extend(args.iter().map(|arg| arg.to_vec()));
+    run_hooks_opt(Some(the_repository()), name, opt)
 }
 
 #[cfg(test)]
