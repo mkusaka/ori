@@ -126,13 +126,15 @@ oidtree.c	gitcore::oidtree	ported
 replace-object.c	gitcore::replace_object	ported
 statinfo.c	gitcore::statinfo	ported
 write-or-die.c	gitcore::write_or_die	ported
-packfile.c	gitcore::packfile	partial (promisor object names pending)
+packfile.c	gitcore::packfile	ported
 packfile-list.c	gitcore::packfile_list	ported
 csum-file.c	gitcore::csum_file	ported
 hash-lookup.c	gitcore::hash_lookup	ported
 pack-revindex.c	gitcore::pack_revindex	ported
 pack-mtimes.c	gitcore::pack_mtimes	ported
 pack-check.c	gitcore::pack_check	ported
+pack-write.c	gitcore::pack_write	ported
+pack-objects.c	gitcore::pack_objects	ported
 chunk-format.c	gitcore::chunk_format	ported
 midx.c	gitcore::midx	ported
 pack-bitmap.c	gitcore::pack_bitmap	pending (only the checksum verification)
@@ -167,3 +169,10 @@ trace2/tr2_tmr.c	gitcore::trace2::tr2_tmr	ported
 compat/darwin/procinfo.c	gitcore::procinfo	ported
 compat/linux/procinfo.c	gitcore::procinfo	ported
 commit-reach.c	gitcore::commit_reach	ported
+builtin/check-ref-format.c	gitcore::builtin::check_ref_format	ported (--branch waits for object names)
+builtin/column.c	gitcore::builtin::column	ported
+builtin/config.c	gitcore::builtin::config	ported (edit waits for editor.c, --worktree with linked worktrees for worktree.c)
+builtin/get-tar-commit-id.c	gitcore::builtin::get_tar_commit_id	ported
+builtin/mailsplit.c	gitcore::builtin::mailsplit	ported
+builtin/stripspace.c	gitcore::builtin::stripspace	ported
+builtin/url-parse.c	gitcore::builtin::url_parse	ported

@@ -1,0 +1,101 @@
+# check-ref-format
+git check-ref-format
+git check-ref-format -h
+git check-ref-format a/b
+git check-ref-format a
+git check-ref-format --allow-onelevel a
+git check-ref-format --allow-onelevel --no-allow-onelevel a
+git check-ref-format --normalize //a///b
+git check-ref-format --print /a/b/
+git check-ref-format --refspec-pattern 'a/*'
+git check-ref-format --refspec-pattern 'a/*/*'
+git check-ref-format 'a/*'
+git check-ref-format --nope a/b
+git check-ref-format a/b c
+git check-ref-format a..b/c
+git check-ref-format a/b.lock
+git check-ref-format a/.b
+git check-ref-format 'a/@{b'
+git check-ref-format @
+cd out && git check-ref-format a/b
+git check-ref-format --branch main
+git check-ref-format --branch @{-1}
+git check-ref-format --branch -x
+# stripspace
+git stripspace <text
+git stripspace -s <text
+git stripspace --strip-comments <text
+git stripspace -c <text
+git -c core.commentchar=';' stripspace -c <text
+git -c core.commentchar='a' stripspace -s <text
+git -c core.commentstring='//' stripspace -c <text
+printf '\n\n' | git stripspace
+printf 'a\n\n\tb' | git stripspace -c
+git stripspace -s -c <text
+git stripspace x
+git stripspace -h
+cd ../ && git stripspace -s <repo/text
+# column
+git column --mode=always <list
+git column --mode=column --width=30 <list
+git column --mode=row --width=30 <list
+git column --mode=column,dense --width=20 <list
+git column --mode=row,dense --width=20 <list
+git column --mode=row,nodense --width=20 --padding=5 <list
+git column --mode=column --width=30 --indent='  ' --nl='|' <list
+git column --mode=plain --indent='> ' <list
+git column --mode=never <list
+git column --mode=auto <list
+git column --mode=bogus <list
+git column --raw-mode=17 --width=40 <list
+git column --padding=-1 <list
+git column --width=1 --mode=column <list
+COLUMNS=25 git column --mode=always <list
+git -c column.ui=always,row column --width=30 <list
+git -c column.ui=always -c column.x=row column --command=x --width=30 <list
+git column --width=30 --command=x <list
+git -c column.ui=bogus column <list
+git column extra <list
+git column --mode=always <empty
+printf '\303\244\303\244\nb\n\033[31mc\033[m\n' | git column --mode=always --width=9
+# get-tar-commit-id
+git get-tar-commit-id <sha1.tar
+git get-tar-commit-id <tree.tar
+known:git get-tar-commit-id <empty
+known:git get-tar-commit-id <text
+git get-tar-commit-id x <sha1.tar
+git get-tar-commit-id -h
+# url-parse
+git url-parse https://user:pw@example.com:8080/a/b?x#y
+for c in scheme user password host port path nope; do git url-parse -c $c https://user:pw@example.com:8080/a/b; done
+for c in scheme user password host port path; do git url-parse -c $c git@host:~x/y; done
+for c in scheme user password host port path; do git url-parse -c $c ssh://h/~x; done
+git url-parse -c path file:///x/y http://a/b
+git url-parse -c host /local
+git url-parse -c host local
+git url-parse -c host http://
+git url-parse
+git url-parse -h
+# mailsplit
+git mailsplit -oout mbox
+git mailsplit -oout -d3 -f7 --keep-cr mbox
+git mailsplit -oout --mboxrd <mbox
+git mailsplit out <mbox
+git mailsplit mbox out
+git mailsplit -oout -- mbox mbox
+git mailsplit -oout bare
+git mailsplit -oout -b bare
+git mailsplit -oout md
+git mailsplit -oout md mbox
+known:git mailsplit -oout md2
+git mailsplit -oout empty
+git mailsplit -oout <empty
+git mailsplit -oout nosuch
+git mailsplit -onosuch mbox
+git mailsplit -oout -d2 mbox
+git mailsplit -oout -d10 mbox
+git mailsplit -oout --bogus mbox
+git mailsplit
+git mailsplit -h
+printf ' \n\n' | git mailsplit -oout
+: >out/0001; git mailsplit -oout mbox

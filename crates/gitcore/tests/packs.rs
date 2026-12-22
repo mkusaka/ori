@@ -5,14 +5,28 @@
 mod common;
 
 use common::{Repo, Rng, job, open, overwrite, worker_output};
-use gitcore::hash::ObjectId;
+use gitcore::bswap::get_be32;
+use gitcore::csum_file::CSUM_HASH_IN_STREAM;
+use gitcore::environment::FSYNC_COMPONENT_PACK;
+use gitcore::hash::{HashCtx, ObjectId};
 use gitcore::hex::get_oid_hex;
 use gitcore::object::ObjectType;
 use gitcore::odb::{
     ForEachObjectOptions, FsckOptions, OBJECT_INFO_LOOKUP_REPLACE, ODB_FOR_EACH_OBJECT_PACK_ORDER, ODB_FSCK_FULL,
     ObjectInfo, Odb, WANT_CONTENT, WANT_DELTA_BASE, WANT_DISK_SIZE, WANT_SIZE, WANT_TYPE, enable_obj_read_lock,
 };
+use gitcore::pack_objects::{pack_name_hash, pack_name_hash_v2};
+use gitcore::pack_write::{
+    PackIdxEntry, PackIdxOption, WRITE_IDX_STRICT, WRITE_IDX_VERIFY, WRITE_MTIMES, WRITE_REV, WRITE_REV_VERIFY,
+    create_tmp_packfile, fixup_pack_header_footer, rename_tmp_packfile_idx, stage_tmp_packfiles, write_idx_file,
+    write_rev_file,
+};
+use gitcore::packfile::repo_packs;
+use gitcore::repository::Repository;
+use std::ffi::OsStr;
 use std::io::Read as _;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 /// The object database for the threads that read objects.
@@ -37,7 +51,7 @@ fn worker() {
     let algo = repo.hash_algo();
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input).unwrap();
-    let oids: Vec<ObjectId> = input.lines().map(|l| get_oid_hex(l.as_bytes(), algo).unwrap()).collect();
+    let oids: Vec<ObjectId> = input.lines().filter_map(|l| get_oid_hex(l.as_bytes(), algo)).collect();
     println!();
     match job.as_str() {
         // As cat-file --batch-check
@@ -128,8 +142,95 @@ fn worker() {
             let ret = odb.fsck(&mut FsckOptions { flags: ODB_FSCK_FULL, object_cb: &mut cb });
             println!("> {ret}\n> {nr}");
         }
+        "write" => write_again(repo, &std::fs::read_to_string("limit").unwrap_or_default()),
+        "name-hash" => {
+            for name in input.lines().map(str::as_bytes) {
+                println!(
+                    "> {:10} {:10} {}",
+                    pack_name_hash(name),
+                    pack_name_hash_v2(name),
+                    String::from_utf8_lossy(name)
+                );
+            }
+        }
         _ => panic!("unknown job {job}"),
     }
+}
+
+/// Writes what is next to the only pack again, and the pack with another number
+/// of objects and back.
+fn write_again(repo: &'static Repository, limit: &str) {
+    let algo = repo.hash_algo();
+    let p = repo_packs(repo).remove(0);
+    assert!(p.open_pack_index());
+    let hash = ObjectId::from_raw(
+        &std::fs::read(path(&p.pack_name)).unwrap()[p.pack_size.get() as usize - algo.rawsz()..],
+        algo,
+    );
+    let (idx, v2) = (std::fs::read(path(&p.pack_name).with_extension("idx")).unwrap(), p.index_version() == 2);
+    let mtimes = p.is_cruft.get();
+    assert!(!mtimes || p.load_pack_mtimes());
+    let mut entries: Vec<(PackIdxEntry, u32)> = (0..p.num_objects.get())
+        .map(|i| {
+            let crc32 = if v2 {
+                get_be32(&idx, 1032 + (algo.rawsz() * p.num_objects.get() as usize) + 4 * i as usize)
+            } else {
+                0
+            };
+            let oid = p.nth_packed_object_id(i).unwrap();
+            let entry = PackIdxEntry { oid, crc32, offset: p.nth_packed_object_offset(i) };
+            (entry, if mtimes { p.nth_packed_mtime(i) } else { 0 })
+        })
+        .collect();
+    entries.sort_by_key(|(e, _)| e.offset);
+
+    struct Entry(PackIdxEntry, u32);
+    impl AsRef<PackIdxEntry> for Entry {
+        fn as_ref(&self) -> &PackIdxEntry {
+            &self.0
+        }
+    }
+    let entries: Vec<Entry> = entries.into_iter().map(|(e, mtime)| Entry(e, mtime)).collect();
+    let mut list: Vec<&Entry> = entries.iter().collect();
+    let base = |ext: &str| [p.pack_name.strip_suffix(b"pack").unwrap(), ext.as_bytes()].concat();
+    let mut opts = PackIdxOption { version: p.index_version() as u32, ..Default::default() };
+    if let Ok(limit) = limit.trim_end().parse() {
+        opts.off32_limit = limit;
+    }
+    // Verification of what upstream wrote
+    let verify = PackIdxOption { flags: WRITE_IDX_VERIFY | WRITE_IDX_STRICT, ..opts.clone() };
+    write_idx_file(repo, Some(&base("idx")), &mut list, &verify, &hash);
+    write_rev_file(repo, Some(&base("rev")), &list, &hash, WRITE_REV_VERIFY);
+
+    let (mut f, tmp) = create_tmp_packfile(repo);
+    f.write(&std::fs::read(path(&p.pack_name)).unwrap()[..p.pack_size.get() as usize - algo.rawsz()]);
+    let (written, fd) = f.finalize(FSYNC_COMPONENT_PACK, CSUM_HASH_IN_STREAM);
+    assert_eq!(written, hash);
+    // Drop the hash and compute it again, as after thin packs are completed.
+    let truncate = |fd: i32| {
+        // SAFETY: a plain system call.
+        assert_eq!(unsafe { libc::ftruncate(fd, p.pack_size.get() - algo.rawsz() as i64) }, 0);
+    };
+    truncate(fd);
+    let (other, _) = fixup_pack_header_footer(algo, fd, &tmp, 1, None);
+    assert_ne!(other, hash);
+    truncate(fd);
+    let end = p.pack_size.get() - algo.rawsz() as i64;
+    let (again, rest) = fixup_pack_header_footer(algo, fd, &tmp, p.num_objects.get(), Some((&other, end)));
+    assert_eq!(again, hash);
+    assert_eq!(rest, Some(HashCtx::new(algo).finish()));
+
+    let dir = p.pack_name.rsplitn(2, |&c| c == b'/').last().unwrap();
+    let prefix = [dir, b"/../again."].concat();
+    list.reverse();
+    opts.flags = WRITE_REV | if mtimes { WRITE_MTIMES } else { 0 };
+    let idx = stage_tmp_packfiles(repo, &prefix, &tmp, &mut list, Some(&|e: &Entry| e.1), &opts, &hash);
+    rename_tmp_packfile_idx(repo, &prefix, &idx);
+    println!("> ok");
+}
+
+fn path(name: &[u8]) -> &Path {
+    Path::new(OsStr::from_bytes(name))
 }
 
 /// What a job prints; it must succeed.
@@ -366,4 +467,52 @@ fn damaged_packs() {
         overwrite(path, &good);
     }
     compare(&repo);
+}
+
+/// Compares the files that ori wrote for a copy of a pack.
+fn compare_written(repo: &Repo) {
+    assert_eq!(ori(repo, "write", b""), "ok\n");
+    let pack = &repo.packs("pack")[0];
+    for ext in ["pack", "idx", "rev", "mtimes"] {
+        let (theirs, ours) = (pack.with_extension(ext), repo.dir.join(".git/objects/again").with_extension(ext));
+        if !theirs.exists() {
+            assert!(!ours.exists());
+            continue;
+        }
+        assert!(std::fs::read(&theirs).unwrap() == std::fs::read(&ours).unwrap(), "{ext}");
+        assert_eq!(std::fs::metadata(&ours).unwrap().permissions().mode() & 0o777, 0o444, "{ext}");
+        std::fs::remove_file(ours).unwrap();
+    }
+    let left = std::fs::read_dir(repo.pack_dir())
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().as_bytes().starts_with(b"tmp_"));
+    assert_eq!(left.count(), 0);
+}
+
+#[test]
+fn writes_the_same_files() {
+    formats(|repo| {
+        repo.git(&["repack", "-adfq"]);
+        repo.git(&["index-pack", "--rev-index", repo.packs("pack")[0].to_str().unwrap()]);
+        compare_written(repo);
+        index_pack(repo, "2,0x4000");
+        std::fs::write(repo.dir.join("limit"), "16384").unwrap();
+        compare_written(repo);
+        std::fs::remove_file(repo.dir.join("limit")).unwrap();
+        index_pack(repo, "1");
+        compare_written(repo);
+        // Only cruft
+        repo.git(&["update-ref", "-d", "refs/heads/main"]);
+        repo.git(&["-c", "pack.writeReverseIndex=true", "repack", "--cruft", "-dq"]);
+        assert_eq!((repo.packs("pack").len(), repo.packs("mtimes").len()), (1, 1));
+        compare_written(repo);
+    });
+}
+
+#[test]
+fn name_hashes() {
+    let Some(repo) = Repo::new("sha1") else { return };
+    let names = "a\nMakefile\ndir/file.c\nother/file.c\nwith space/and\ttab\n\u{e9}t\u{e9}/x\n/\na//b\n";
+    let theirs = repo.test_tool_in(&["name-hash"], names.as_bytes());
+    assert_eq!(ori(&repo, "name-hash", names.as_bytes()), String::from_utf8(theirs.stdout).unwrap());
 }
