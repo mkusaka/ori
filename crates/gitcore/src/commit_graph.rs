@@ -36,3 +36,18 @@ pub fn commit_graph_generation(_c: CommitRef) -> u64 {
 pub fn get_commit_tree_in_graph(_r: &'static Repository, c: CommitRef) -> Option<TreeRef> {
     BUG!("get_commit_tree_in_graph called from non-commit-graph commit {}", c.object.oid)
 }
+
+/// `generation_numbers_enabled()`
+pub fn generation_numbers_enabled(_r: &'static Repository) -> bool {
+    false
+}
+
+/// `corrected_commit_dates_enabled()`
+pub fn corrected_commit_dates_enabled(_r: &'static Repository) -> bool {
+    false
+}
+
+/// `ensure_generations_valid()`
+pub fn ensure_generations_valid(_r: &'static Repository, _commits: &[CommitRef]) {
+    die!("not ported: computing generation numbers")
+}

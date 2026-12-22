@@ -2,8 +2,10 @@
 //!
 //! Copyright (c) 2007 Junio C Hamano
 
+use crate::attr::{AttrValue, StaticAttrCheck};
 use crate::cstdlib::atoi;
 use crate::ctype::isspace;
+use crate::pending::IndexState;
 use crate::stdio::Stream;
 use crate::usage::b;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -106,31 +108,25 @@ pub fn parse_whitespace_rule(string: &[u8]) -> u32 {
     rule
 }
 
-/// The state of the `whitespace` attribute of a path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WhitespaceAttr<'a> {
-    /// `whitespace`
-    True,
-    /// `-whitespace`
-    False,
-    /// `!whitespace`, or not mentioned at all
-    Unset,
-    /// `whitespace=<value>`
-    Value(&'a [u8]),
+pub fn whitespace_rule(istate: Option<&IndexState>, pathname: &[u8]) -> u32 {
+    thread_local! {
+        static CHECK: StaticAttrCheck = const { StaticAttrCheck::new(&["whitespace"]) };
+    }
+    let [value] = CHECK.with(|check| check.check(istate, pathname));
+    rule_from_attr(&value)
 }
 
-/// `whitespace_rule()`, given the result of the attribute lookup.
-pub fn whitespace_rule(attr: WhitespaceAttr<'_>) -> u32 {
+fn rule_from_attr(value: &AttrValue) -> u32 {
     let cfg = whitespace_rule_cfg();
-    match attr {
-        WhitespaceAttr::True => WHITESPACE_RULE_NAMES
+    match value {
+        AttrValue::True => WHITESPACE_RULE_NAMES
             .iter()
             .filter(|r| !r.loosens_error && !r.exclude_default)
             .fold(ws_tab_width(cfg), |all, r| all | r.bits),
-        WhitespaceAttr::False => ws_tab_width(cfg),
+        AttrValue::False => ws_tab_width(cfg),
         // reset to default
-        WhitespaceAttr::Unset => cfg,
-        WhitespaceAttr::Value(value) => parse_whitespace_rule(value),
+        AttrValue::Unset => cfg,
+        AttrValue::Value(value) => parse_whitespace_rule(value),
     }
 }
 
@@ -410,13 +406,10 @@ mod tests {
 
     #[test]
     fn attribute_states() {
-        assert_eq!(whitespace_rule(WhitespaceAttr::Unset), WS_DEFAULT_RULE);
-        assert_eq!(whitespace_rule(WhitespaceAttr::False), 8);
-        assert_eq!(
-            whitespace_rule(WhitespaceAttr::True),
-            WS_DEFAULT_RULE | WS_INDENT_WITH_NON_TAB | WS_INCOMPLETE_LINE
-        );
-        assert_eq!(whitespace_rule(WhitespaceAttr::Value(b"-blank-at-eof")), WS_DEFAULT_RULE & !WS_BLANK_AT_EOF);
+        assert_eq!(rule_from_attr(&AttrValue::Unset), WS_DEFAULT_RULE);
+        assert_eq!(rule_from_attr(&AttrValue::False), 8);
+        assert_eq!(rule_from_attr(&AttrValue::True), WS_DEFAULT_RULE | WS_INDENT_WITH_NON_TAB | WS_INCOMPLETE_LINE);
+        assert_eq!(rule_from_attr(&AttrValue::Value((*b"-blank-at-eof").into())), WS_DEFAULT_RULE & !WS_BLANK_AT_EOF);
     }
 
     #[test]

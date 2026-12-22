@@ -21,7 +21,7 @@ use crate::packfile::{
     for_each_file_in_pack_dir,
 };
 use crate::packfile_list::PackfileList;
-use crate::packs_pending::start_delayed_progress;
+use crate::progress::start_delayed_progress;
 use crate::progress::start_progress;
 use crate::run_command::{ChildProcess, run_command};
 use crate::usage::b;

@@ -1,9 +1,10 @@
 //! Git's interface to xdiff. Ported from xdiff-interface.c.
 //!
-//! `read_mmblob()`, `git_xmerge_config()` and `git_xmerge_style` depend on the
-//! object database and the configuration and are not ported yet.
+//! `read_mmblob()` depends on the object database and is not ported yet.
 
+use crate::config::{KeyValueInfo, config_error_nonbool};
 use crate::ctype::isspace;
+use crate::environment::{Int, git_default_config};
 use crate::regex::Regex;
 use crate::usage::b;
 use crate::wrapper::{fopen_read, stat};
@@ -273,6 +274,22 @@ pub fn conflict_style_name(style: i32) -> &'static str {
         XDL_MERGE_ZEALOUS_DIFF3 => "zdiff3",
         _ => "merge",
     }
+}
+
+/// The value of `merge.conflictStyle`, or -1.
+pub static GIT_XMERGE_STYLE: Int = Int::new(-1);
+
+pub fn git_xmerge_config(var: &[u8], value: Option<&[u8]>, kvi: &KeyValueInfo) -> i32 {
+    if var != b"merge.conflictstyle" {
+        return git_default_config(var, value, kvi);
+    }
+    let Some(value) = value else { return config_error_nonbool(var) };
+    let style = parse_conflict_style_name(value);
+    GIT_XMERGE_STYLE.set(style.unwrap_or(-1));
+    if style.is_none() {
+        return error!("unknown style '{}' given for '{}'", b(value), b(var));
+    }
+    0
 }
 
 #[cfg(test)]
