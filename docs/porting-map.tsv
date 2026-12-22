@@ -65,7 +65,7 @@ refs/files-backend.c	gitcore::refs::files_backend	ported
 worktree.c	gitcore::worktree	ported (rebase and bisect state wait for wt-status.c)
 dir-iterator.c	gitcore::dir_iterator	ported
 odb.c	gitcore::odb	ported
-object-name.c	gitcore::object_name	partial (configuration only)
+object-name.c	gitcore::object_name	ported (index entries, upstream branches of remote.c and descriptions of ambiguous commits pending)
 object.c	gitcore::object	ported
 dir.c	gitcore::dir	partial (removing files and directories only)
 reftable/basics.c	gitcore::reftable::basics	ported
@@ -176,3 +176,4 @@ builtin/get-tar-commit-id.c	gitcore::builtin::get_tar_commit_id	ported
 builtin/mailsplit.c	gitcore::builtin::mailsplit	ported
 builtin/stripspace.c	gitcore::builtin::stripspace	ported
 builtin/url-parse.c	gitcore::builtin::url_parse	ported
+mailmap.c	gitcore::mailmap	ported

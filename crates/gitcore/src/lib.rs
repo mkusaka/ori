@@ -62,6 +62,7 @@ pub mod levenshtein;
 pub mod linear_assignment;
 pub mod lockfile;
 pub mod loose;
+pub mod mailmap;
 pub mod midx;
 pub mod mmap;
 pub mod object;

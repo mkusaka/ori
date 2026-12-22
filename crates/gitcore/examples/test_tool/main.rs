@@ -4,6 +4,7 @@
 #![allow(clippy::ptr_arg)]
 
 mod hook;
+mod objects;
 mod parse_options;
 mod progress;
 mod run_command;
@@ -17,13 +18,18 @@ use std::os::unix::ffi::OsStringExt;
 type Cmd = fn(&mut Vec<Vec<u8>>) -> i32;
 
 const CMDS: &[(&str, Cmd)] = &[
+    ("check-mailmap", objects::cmd_check_mailmap),
     ("early-scan-options", parse_options::cmd_early_scan_options),
+    ("fork-point", objects::cmd_fork_point),
+    ("get-oid-mb", objects::cmd_get_oid_mb),
     ("help", cmd_help),
     ("hook", hook::cmd_hook),
+    ("interpret-branch-name", objects::cmd_interpret_branch_name),
     ("parse-options", parse_options::cmd_parse_options),
     ("parse-options-flags", parse_options::cmd_parse_options_flags),
     ("parse-subcommand", parse_options::cmd_parse_subcommand),
     ("progress", progress::cmd_progress),
+    ("rev-parse", objects::cmd_rev_parse),
     ("run-command", run_command::cmd_run_command),
     ("string-list", cmd_string_list),
     ("trace2", trace2::cmd_trace2),
