@@ -1,0 +1,18 @@
+git init -q -b main .
+printf 'zero\none\ntwo two\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\n' >list
+printf '\n\n# c\n  a  \n\n\n\tb\t\n#d\n\n\n' >text
+mkdir out md md/cur md/new md2
+{
+	printf '\n \nFrom nobody Mon Sep 17 00:00:00 2001\nSubject: 1\r\n\r\nbody\r\n>From x\n>>From y\n'
+	printf 'From me\nFrom nobody Mon Sep 17 00:00:00 1990\nFrom nobody Mon Sep 17 00:00:00 2001\nSubject: 2\n\nlast'
+} >mbox
+printf 'Subject: bare\n\nFrom nobody Mon Sep 17 00:00:00 2001\nx\n' >bare
+: >empty
+for i in 1 2 10 100 20; do printf 'Subject: %s\n\nx\n' $i >md/cur/$i.a; done
+printf 'Subject: new\n\nx\n' >md/new/5.b
+printf 'Subject: dot\n' >md/cur/.skip
+: >>file
+mkdir md2/cur && : >md2/cur/1
+git -c user.name=a -c user.email=b commit -q --allow-empty -m x
+git archive HEAD >sha1.tar
+git archive HEAD^{tree} >tree.tar

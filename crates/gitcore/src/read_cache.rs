@@ -31,6 +31,7 @@ use crate::path::{is_ntfs_dotgit, is_ntfs_dotgitmodules};
 use crate::pathspec::Pathspec;
 use crate::progress::start_delayed_progress;
 use crate::promisor_remote::promisor_remote_get_direct;
+use crate::refs::repo_resolve_gitlink_ref;
 use crate::repository::{Repository, the_repository};
 use crate::resolve_undo::ResolveUndo;
 use crate::split_index::SplitIndex;
@@ -41,7 +42,7 @@ use crate::trace2;
 use crate::usage::{b, errno};
 use crate::utf8::{is_hfs_dotgit, is_hfs_dotgitmodules};
 use crate::wrapper::{Stat, lstat};
-use pending::{INDEX_RENORMALIZE, INDEX_WRITE_OBJECT, resolve_gitlink_head};
+use pending::{INDEX_RENORMALIZE, INDEX_WRITE_OBJECT};
 use std::cell::{Cell, Ref, RefCell};
 use std::cmp::Ordering;
 use std::rc::Rc;
@@ -248,7 +249,7 @@ fn ce_compare_gitlink(ce: &CacheEntry) -> bool {
     // nobody populated that sub-project).
     //
     // If so, we consider it always to match.
-    resolve_gitlink_head(the_repository(), ce.name()).is_some_and(|oid| oid != ce.oid())
+    repo_resolve_gitlink_ref(the_repository(), ce.name(), b"HEAD").is_some_and(|oid| oid != ce.oid())
 }
 
 pub(crate) fn ce_match_stat_basic(ce: &CacheEntry, st: &Stat) -> u32 {

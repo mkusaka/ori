@@ -3,11 +3,15 @@
 // Every command has the same signature, whether or not it edits `args`.
 #![allow(clippy::ptr_arg)]
 
+mod hook;
 mod parse_options;
+mod progress;
+mod run_command;
+mod trace2;
 
 use gitcore::string_list::StringList;
 use gitcore::usage::b;
-use gitcore::{die, eprintf, error, help, stdio, strbuf};
+use gitcore::{die, eprintf, error, exec_cmd, help, procinfo, setup, stdio, strbuf};
 use std::os::unix::ffi::OsStringExt;
 
 type Cmd = fn(&mut Vec<Vec<u8>>) -> i32;
@@ -15,10 +19,14 @@ type Cmd = fn(&mut Vec<Vec<u8>>) -> i32;
 const CMDS: &[(&str, Cmd)] = &[
     ("early-scan-options", parse_options::cmd_early_scan_options),
     ("help", cmd_help),
+    ("hook", hook::cmd_hook),
     ("parse-options", parse_options::cmd_parse_options),
     ("parse-options-flags", parse_options::cmd_parse_options_flags),
     ("parse-subcommand", parse_options::cmd_parse_subcommand),
+    ("progress", progress::cmd_progress),
+    ("run-command", run_command::cmd_run_command),
     ("string-list", cmd_string_list),
+    ("trace2", trace2::cmd_trace2),
 ];
 
 /// t/helper/test-string-list.c
@@ -59,15 +67,41 @@ fn cmd_help(args: &mut Vec<Vec<u8>>) -> i32 {
     0
 }
 
+/// init_git() of common-init.c, as far as the commands here need it.
+fn init_git(argv: &[Vec<u8>]) {
+    gitcore::trace2::initialize_clock();
+    setup::sanitize_stdfds();
+    // SAFETY: restores the default disposition before any thread exists.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    exec_cmd::git_resolve_executable_dir(&argv[0]);
+    gitcore::repository::the_repository().initialize();
+    gitcore::trace2::initialize();
+    gitcore::trace2::cmd_start(argv);
+    procinfo::collect_process_info(procinfo::ProcessInfoReason::Startup);
+}
+
 fn main() {
-    let mut args: Vec<Vec<u8>> = std::env::args_os().skip(1).map(OsStringExt::into_vec).collect();
+    let mut args: Vec<Vec<u8>> = std::env::args_os().map(OsStringExt::into_vec).collect();
+    init_git(&args);
     gitcore::usage::set_bug_exit_code(99);
+    args.remove(0);
+    if args.first().is_some_and(|a| a == b"-C") && args.len() > 1 {
+        let dir = args.drain(..2).next_back().unwrap();
+        if std::env::set_current_dir(std::ffi::OsString::from_vec(dir)).is_err() {
+            die!("could not change the directory");
+        }
+    }
     let Some(name) = args.first() else {
         eprintf!("usage: test_tool <toolname> [args]\n");
         stdio::exit(128);
     };
     match CMDS.iter().find(|(n, _)| n.as_bytes() == name) {
-        Some((_, f)) => stdio::exit(f(&mut args)),
+        Some((name, f)) => {
+            gitcore::trace2::cmd_name(name);
+            gitcore::trace2::cmd_list_config();
+            gitcore::trace2::cmd_list_env_vars();
+            stdio::exit(f(&mut args))
+        }
         None => {
             error!("there is no tool named '{}'", b(name));
             stdio::exit(128);

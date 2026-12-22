@@ -2,12 +2,10 @@
 //! Each one dies when it would have to do its work. To be replaced by the real
 //! ones and removed.
 
-use crate::hash::{HashAlgo, HashCtx, ObjectId};
+use crate::hash::ObjectId;
 use crate::pathspec::Pathspec;
 use crate::read_cache::IndexState;
-use crate::repository::Repository;
-use crate::usage::{b, errno};
-use crate::wrapper::write_in_full;
+use crate::usage::b;
 use std::cell::Cell;
 
 /// dir.c: `struct untracked_cache`; cannot be created yet.
@@ -117,78 +115,4 @@ pub fn match_pathspec(
         die!("not ported: matching a pathspec against the index");
     }
     true
-}
-
-/// refs.c: `repo_resolve_gitlink_ref()` of `HEAD`
-pub fn resolve_gitlink_head(_r: &'static Repository, path: &[u8]) -> Option<ObjectId> {
-    crate::wrapper::lstat(&xstrfmt!("{}/.git", b(path)))?;
-    die!("not ported: resolving HEAD of the submodule '{}'", b(path))
-}
-
-/// csum-file.c, as far as the index needs it.
-pub struct Hashfile {
-    fd: i32,
-    name: Vec<u8>,
-    buffer: Vec<u8>,
-    total: u64,
-    ctx: HashCtx,
-    algo: HashAlgo,
-    pub skip_hash: bool,
-}
-
-const BUFFER_LEN: usize = 128 * 1024;
-
-impl Hashfile {
-    pub fn new(algo: HashAlgo, fd: i32, name: &[u8]) -> Hashfile {
-        let buffer = Vec::with_capacity(BUFFER_LEN);
-        Hashfile { fd, name: name.to_vec(), buffer, total: 0, ctx: HashCtx::new(algo), algo, skip_hash: false }
-    }
-
-    fn write_out(&mut self, data: &[u8]) {
-        if !write_in_full(self.fd, data) {
-            if errno() == libc::ENOSPC {
-                die!("sha1 file '{}' write error. Out of diskspace", b(&self.name));
-            }
-            die_errno!("sha1 file '{}' write error", b(&self.name));
-        }
-        self.total += data.len() as u64;
-    }
-
-    fn flush(&mut self) {
-        let mut buffer = std::mem::take(&mut self.buffer);
-        if !self.skip_hash {
-            self.ctx.update(&buffer);
-        }
-        self.write_out(&buffer);
-        buffer.clear();
-        self.buffer = buffer;
-    }
-
-    pub fn write(&mut self, mut data: &[u8]) {
-        while !data.is_empty() {
-            let (now, rest) = data.split_at(data.len().min(BUFFER_LEN - self.buffer.len()));
-            self.buffer.extend_from_slice(now);
-            if self.buffer.len() == BUFFER_LEN {
-                self.flush();
-            }
-            data = rest;
-        }
-    }
-
-    /// `hashfile_total()`
-    pub fn total(&self) -> u64 {
-        self.total + self.buffer.len() as u64
-    }
-
-    /// `finalize_hashfile()` with `CSUM_HASH_IN_STREAM`; does not close.
-    pub fn finalize(mut self, fsync_component: Option<u32>) -> ObjectId {
-        self.flush();
-        let ctx = std::mem::replace(&mut self.ctx, HashCtx::new(self.algo));
-        let oid = if self.skip_hash { self.algo.null_oid() } else { ctx.finish() };
-        self.write_out(oid.raw());
-        if let Some(component) = fsync_component {
-            crate::write_or_die::fsync_component_or_die(component, self.fd, &self.name);
-        }
-        oid
-    }
 }

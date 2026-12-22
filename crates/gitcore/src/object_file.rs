@@ -496,27 +496,6 @@ pub fn for_each_loose_file_in_source(
     0
 }
 
-/// `repo_oid_to_algop()` of loose.c: the name in another hash algorithm.
-pub fn repo_oid_to_algop(_r: &'static Repository, src: &ObjectId, to: HashAlgo) -> Option<ObjectId> {
-    if src.algo() == to {
-        return Some(*src);
-    }
-    die!("not ported: the {} name of {}", to.name(), src)
-}
-
-/// `convert_object_file()` of object-file-convert.c; `None` after an error if
-/// `gentle`.
-pub fn convert_object_file(
-    _r: &'static Repository,
-    _from: HashAlgo,
-    to: HashAlgo,
-    _buf: &[u8],
-    ty: ObjectType,
-    _gentle: bool,
-) -> Option<Vec<u8>> {
-    die!("not ported: converting a {} to {}", ty.name(), to.name())
-}
-
 /// `odb_transaction_files_begin()`
 pub fn odb_transaction_files_begin(_source: &'static dyn OdbSource, _flags: u32) -> Option<Rc<dyn OdbTransaction>> {
     die!("not ported: object transactions")

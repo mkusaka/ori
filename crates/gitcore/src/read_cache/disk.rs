@@ -1,8 +1,9 @@
 //! Reading and writing the index file; the second half of read-cache.c.
 
-use super::pending::{Hashfile, read_untracked_extension, write_untracked_extension};
+use super::pending::{read_untracked_extension, write_untracked_extension};
 use super::*;
 use crate::cache_tree::{cache_tree_read, cache_tree_write};
+use crate::csum_file::{CSUM_FSYNC, CSUM_HASH_IN_STREAM, Hashfile};
 use crate::date::approxidate;
 use crate::dir::read_dir;
 use crate::environment::{FSYNC_COMPONENT_INDEX, Text};
@@ -1029,7 +1030,8 @@ impl IndexState {
         }
 
         let fsync = ALTERNATE_INDEX_OUTPUT.get().is_none() && flags & COMMIT_LOCK != 0;
-        self.oid.set(f.finalize(fsync.then_some(FSYNC_COMPONENT_INDEX)));
+        let csum_fsync = if fsync { CSUM_FSYNC } else { 0 };
+        self.oid.set(f.finalize(FSYNC_COMPONENT_INDEX, CSUM_HASH_IN_STREAM | csum_fsync).0);
 
         if !tempfile.close() {
             error!("could not close '{}'", b(tempfile.path()));
