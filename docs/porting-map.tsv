@@ -147,3 +147,5 @@ common-main.c	gitcore::common_init	ported
 common-exit.c	gitcore::stdio	partial (trace2, check of bug() pending)
 git.c	gitcore::git	ported (unported commands die)
 builtin/init-db.c	gitcore::builtin::init_db	ported
+pkt-line.c	gitcore::pkt_line	ported (demultiplex_sideband() dies until sideband.c is ported)
+sub-process.c	gitcore::sub_process	ported
