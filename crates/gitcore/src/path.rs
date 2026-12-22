@@ -1,9 +1,12 @@
-//! Path manipulation that does not depend on a repository. Ported from
-//! path.c.
+//! Path manipulation. Ported from path.c.
 
 use crate::abspath::{is_absolute_path, is_dir_sep, offset_1st_component, realpath_forgiving};
 use crate::ctype::isdigit;
-use crate::wrapper::{getenv, xgetcwd};
+use crate::lockfile::LOCK_SUFFIX;
+use crate::repository::Repository;
+use crate::strbuf;
+use crate::usage::{b, errno, set_errno};
+use crate::wrapper::*;
 
 /// `cleanup_path()`: drops a leading `./` and the slashes after it.
 pub fn cleanup_path(path: &mut Vec<u8>) {
@@ -333,7 +336,6 @@ pub fn looks_like_command_line_option(s: &[u8]) -> bool {
 }
 
 fn xdg_home(var: &str, fallback: &str, subdir: &str, filename: &str) -> Option<Vec<u8>> {
-    use crate::usage::b;
     if let Some(dir) = getenv(var).filter(|d| !d.is_empty()) {
         return Some(mkpath!("{}/{}/{}", b(&dir), subdir, filename));
     }
@@ -375,9 +377,373 @@ pub fn format_path(path: &[u8], prefix: Option<&[u8]>, format: PathFormat) -> Ve
     }
 }
 
+/// Whether `buf` is `dir`, slashes, and then exactly `file`.
+fn is_dir_file(buf: &[u8], dir: &[u8], file: &[u8]) -> bool {
+    let Some(rest) = buf.strip_prefix(dir) else { return false };
+    let slashes = rest.iter().take_while(|&&c| is_dir_sep(c)).count();
+    slashes > 0 && &rest[slashes..] == file
+}
+
+fn replace_dir(buf: &mut Vec<u8>, mut len: usize, newdir: &[u8]) {
+    let need_sep = buf.get(len).is_some_and(|&c| !is_dir_sep(c)) && !newdir.last().is_some_and(|&c| is_dir_sep(c));
+    if need_sep {
+        len -= 1; // Keep one byte, to be replaced with '/'.
+    }
+    buf.splice(..len, newdir.iter().copied());
+    if need_sep {
+        buf[newdir.len()] = b'/';
+    }
+}
+
+struct CommonDir {
+    /// Not considered garbage by `report_linked_checkout_garbage()`.
+    ignore_garbage: bool,
+    is_dir: bool,
+    /// Belongs to the common dir, though it may contain paths that don't.
+    is_common: bool,
+    path: &'static [u8],
+}
+
+const fn common(ignore_garbage: u8, is_dir: u8, is_common: u8, path: &'static str) -> CommonDir {
+    CommonDir {
+        ignore_garbage: ignore_garbage != 0,
+        is_dir: is_dir != 0,
+        is_common: is_common != 0,
+        path: path.as_bytes(),
+    }
+}
+
+static COMMON_LIST: [CommonDir; 24] = [
+    common(0, 1, 1, "branches"),
+    common(0, 1, 1, "common"),
+    common(0, 1, 1, "hooks"),
+    common(0, 1, 1, "info"),
+    common(0, 0, 0, "info/sparse-checkout"),
+    common(1, 1, 1, "logs"),
+    common(1, 0, 0, "logs/HEAD"),
+    common(0, 1, 0, "logs/refs/bisect"),
+    common(0, 1, 0, "logs/refs/rewritten"),
+    common(0, 1, 0, "logs/refs/worktree"),
+    common(0, 1, 1, "lost-found"),
+    common(0, 1, 1, "objects"),
+    common(0, 1, 1, "refs"),
+    common(0, 1, 0, "refs/bisect"),
+    common(0, 1, 0, "refs/rewritten"),
+    common(0, 1, 0, "refs/worktree"),
+    common(0, 1, 1, "remotes"),
+    common(0, 1, 1, "worktrees"),
+    common(0, 1, 1, "rr-cache"),
+    common(0, 1, 1, "svn"),
+    common(0, 0, 1, "config"),
+    common(1, 0, 1, "gc.pid"),
+    common(0, 0, 1, "packed-refs"),
+    common(0, 0, 1, "shallow"),
+];
+
+/// Whether a path relative to the git directory lives in the common
+/// directory.
+///
+/// Upstream keeps the list in a trie and asks for the longest matching
+/// prefix, then for shorter ones as long as the callback answers with a
+/// negative value. Its only callback never does, so the longest prefix that
+/// ends at a slash or at the end of the path decides.
+fn is_common_path(path: &[u8]) -> bool {
+    // Consecutive slashes count as one.
+    let mut key = path.to_vec();
+    key.dedup_by(|a, b| *a == b'/' && *b == b'/');
+    COMMON_LIST
+        .iter()
+        .filter_map(|dir| Some((dir, key.strip_prefix(dir.path)?)))
+        .filter(|(_, rest)| matches!(rest.first(), None | Some(b'/')))
+        .max_by_key(|(dir, _)| dir.path.len())
+        .is_some_and(|(dir, rest)| dir.is_common && (dir.is_dir || rest.is_empty()))
+}
+
+fn update_common_dir(buf: &mut Vec<u8>, git_dir_len: usize, common_dir: &[u8]) {
+    let has_lock_suffix = buf.ends_with(LOCK_SUFFIX);
+    if has_lock_suffix {
+        buf.truncate(buf.len() - LOCK_SUFFIX.len());
+    }
+    if is_common_path(&buf[git_dir_len..]) {
+        replace_dir(buf, git_dir_len, common_dir);
+    }
+    if has_lock_suffix {
+        buf.extend_from_slice(LOCK_SUFFIX);
+    }
+}
+
+/// Paths in a linked worktree's git directory that belong to the common one.
+pub fn linked_checkout_garbage(r: &Repository) -> Vec<Vec<u8>> {
+    if !r.different_commondir.get() {
+        return Vec::new();
+    }
+    let paths = COMMON_LIST.iter().filter(|p| !p.ignore_garbage);
+    paths.map(|p| xstrfmt!("{}/{}", b(r.git_dir()), b(p.path))).filter(|p| file_exists(p)).collect()
+}
+
+fn adjust_git_path(repo: &'static Repository, buf: &mut Vec<u8>, git_dir_len: usize) {
+    let base = &buf[git_dir_len..];
+    if is_dir_file(base, b"info", b"grafts") {
+        *buf = repo.graft_file().to_vec();
+    } else if base == b"index" {
+        *buf = repo.index_file().to_vec();
+    } else if dir_prefix(base, b"objects") {
+        replace_dir(buf, git_dir_len + 7, repo.objects().source_path());
+    } else if let Some(hooks) = repo.hooks_path()
+        && dir_prefix(base, b"hooks")
+    {
+        replace_dir(buf, git_dir_len + 5, hooks);
+    } else if repo.different_commondir.get() {
+        update_common_dir(buf, git_dir_len, repo.common_dir());
+    }
+}
+
+fn below(dir: &[u8], rel: &[u8]) -> Vec<u8> {
+    let mut buf = dir.to_vec();
+    if buf.last().is_some_and(|&c| !is_dir_sep(c)) {
+        buf.push(b'/');
+    }
+    buf.extend_from_slice(rel);
+    buf
+}
+
+/// `repo_git_path()`: a path below the git directory, adjusted for paths
+/// shared between worktrees or set by the environment or configuration.
+pub fn repo_git_path(repo: &'static Repository, rel: impl AsRef<[u8]>) -> Vec<u8> {
+    let mut buf = below(repo.git_dir(), rel.as_ref());
+    let len = buf.len() - rel.as_ref().len();
+    adjust_git_path(repo, &mut buf, len);
+    cleanup_path(&mut buf);
+    buf
+}
+
+/// `worktree_git_path()`; `id` is `None` for the main worktree.
+pub fn worktree_git_path(repo: &Repository, id: Option<&[u8]>, rel: impl AsRef<[u8]>) -> Vec<u8> {
+    let dir = match id {
+        None => repo.common_dir().to_vec(),
+        Some(id) => repo_common_path(repo, xstrfmt!("worktrees/{}", b(id))),
+    };
+    let mut buf = below(&dir, rel.as_ref());
+    cleanup_path(&mut buf);
+    buf
+}
+
+/// `repo_worktree_path()`; `None` if the repository has no worktree.
+pub fn repo_worktree_path(repo: &Repository, rel: impl AsRef<[u8]>) -> Option<Vec<u8>> {
+    let mut buf = below(repo.work_tree()?, rel.as_ref());
+    cleanup_path(&mut buf);
+    Some(buf)
+}
+
+/// `do_submodule_path()` once the submodule's git directory is known.
+pub fn submodule_git_path(submodule_git_dir: &[u8], rel: impl AsRef<[u8]>) -> Vec<u8> {
+    let mut buf = submodule_git_dir.to_vec();
+    strbuf::complete(&mut buf, b'/');
+    let len = buf.len();
+    buf.extend_from_slice(rel.as_ref());
+    let (common_dir, different) = crate::setup::get_common_dir_noenv(&buf[..len]);
+    if different {
+        update_common_dir(&mut buf, len, &common_dir);
+    }
+    cleanup_path(&mut buf);
+    buf
+}
+
+/// `repo_common_path()`: a path below the directory shared by all worktrees.
+pub fn repo_common_path(repo: &Repository, rel: impl AsRef<[u8]>) -> Vec<u8> {
+    let mut buf = below(repo.common_dir(), rel.as_ref());
+    cleanup_path(&mut buf);
+    buf
+}
+
+fn home_of(username: &[u8]) -> Option<Vec<u8>> {
+    let name = cstr(username);
+    // SAFETY: the record returned by getpwnam() is copied right away.
+    unsafe {
+        let pw = libc::getpwnam(name.as_ptr());
+        if pw.is_null() || (*pw).pw_dir.is_null() {
+            return None;
+        }
+        Some(std::ffi::CStr::from_ptr((*pw).pw_dir).to_bytes().to_vec())
+    }
+}
+
+/// Expands `~`, `~user` and `%(prefix)/` at the start of a path.
+pub fn interpolate_path(path: &[u8], real_home: bool) -> Option<Vec<u8>> {
+    if let Some(rest) = path.strip_prefix(b"%(prefix)/") {
+        return Some(crate::exec_cmd::system_path(rest));
+    }
+    let Some(rest) = path.strip_prefix(b"~") else { return Some(path.to_vec()) };
+    let (username, rest) = rest.split_at(rest.iter().position(|&c| c == b'/').unwrap_or(rest.len()));
+    let mut buf = if username.is_empty() {
+        let home = getenv("HOME")?;
+        if real_home { crate::abspath::realpath(&home) } else { home }
+    } else {
+        home_of(username)?
+    };
+    buf.extend_from_slice(rest);
+    Some(buf)
+}
+
+const S_IFMT: u32 = libc::S_IFMT as u32;
+
+pub fn calc_shared_perm(repo: &'static Repository, mode: u32) -> u32 {
+    let shared_repo = repo.shared_repository();
+    let mut tweak = shared_repo.unsigned_abs();
+    if mode & 0o200 == 0 {
+        tweak &= !0o222;
+    }
+    if mode & 0o100 != 0 {
+        // Copy read bits to execute bits.
+        tweak |= (tweak & 0o444) >> 2;
+    }
+    if shared_repo < 0 { (mode & !0o777) | tweak } else { mode | tweak }
+}
+
+/// Applies `core.sharedRepository`. Returns -1 if the path cannot be
+/// inspected and -2 if its mode cannot be changed.
+pub fn adjust_shared_perm(repo: &'static Repository, path: &[u8]) -> i32 {
+    if repo.shared_repository() == 0 {
+        return 0;
+    }
+    let Some(st) = lstat(path) else { return -1 };
+    let old_mode = u32::from(st.st_mode);
+    let mut new_mode = calc_shared_perm(repo, old_mode);
+    if s_isdir(st.st_mode) {
+        new_mode |= (new_mode & 0o444) >> 2;
+        // g+s matters only if access is granted based on group membership.
+        if new_mode & 0o60 != 0 {
+            new_mode |= libc::S_ISGID as u32;
+        }
+    }
+    if (old_mode ^ new_mode) & !S_IFMT != 0 && chmod(path, new_mode & !S_IFMT) < 0 {
+        return -2;
+    }
+    0
+}
+
+pub fn safe_create_dir(repo: &'static Repository, dir: &[u8], share: bool) {
+    if mkdir(dir, 0o777) < 0 {
+        if errno() != libc::EEXIST {
+            eprintf!("{}: {}\n", b(dir), crate::usage::strerror(errno()));
+            crate::stdio::exit(1);
+        }
+    } else if share && adjust_shared_perm(repo, dir) != 0 {
+        die!("Could not make {} writable by group", b(dir));
+    }
+}
+
+pub fn safe_create_dir_in_gitdir(repo: &'static Repository, path: &[u8]) -> i32 {
+    if mkdir(path, 0o777) != 0 {
+        let saved_errno = errno();
+        if saved_errno != libc::EEXIST {
+            return -1;
+        }
+        // A symlink in a worktree set up by git-new-workdir may point at a
+        // directory that its original repository does not have yet.
+        let created = lstat(path).is_some_and(|st| s_islnk(st.st_mode))
+            && strbuf::readlink(path).is_some_and(|dir| is_absolute_path(&dir) && mkdir(&dir, 0o777) == 0);
+        if !created {
+            set_errno(saved_errno);
+            return -1;
+        }
+    }
+    adjust_shared_perm(repo, path)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScldError {
+    Failed,
+    Perms,
+    Exists,
+    /// A directory was removed under us; trying again may help.
+    Vanished,
+}
+
+/// Creates the directory that is to contain `path`. With a repository,
+/// `core.sharedRepository` is honored; working tree files must not do that.
+/// On failure `errno` describes the problem.
+pub fn safe_create_leading_directories(repo: Option<&'static Repository>, path: &[u8]) -> Result<(), ScldError> {
+    let mut next_component = offset_1st_component(path);
+    loop {
+        let Some(slash) = path[next_component..].iter().position(|&c| is_dir_sep(c)).map(|i| next_component + i) else {
+            return Ok(());
+        };
+        next_component = slash + path[slash..].iter().take_while(|&&c| is_dir_sep(c)).count();
+        if next_component == path.len() {
+            return Ok(());
+        }
+        let dir = &path[..slash];
+        if let Some(st) = stat(dir) {
+            if !s_isdir(st.st_mode) {
+                set_errno(libc::ENOTDIR);
+                return Err(ScldError::Exists);
+            }
+        } else if mkdir(dir, 0o777) != 0 {
+            let err = errno();
+            if err == libc::EEXIST && stat(dir).is_some_and(|st| s_isdir(st.st_mode)) {
+                continue; // Somebody created it since we checked.
+            }
+            return Err(if errno() == libc::ENOENT { ScldError::Vanished } else { ScldError::Failed });
+        } else if repo.is_some_and(|r| adjust_shared_perm(r, dir) != 0) {
+            return Err(ScldError::Perms);
+        }
+    }
+}
+
+pub fn safe_create_file_with_leading_directories(repo: &'static Repository, path: &[u8]) -> i32 {
+    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
+    let fd = open(path, flags, 0o600);
+    if fd >= 0 {
+        return fd;
+    }
+    let _ = safe_create_leading_directories(Some(repo), path);
+    open(path, flags, 0o600)
+}
+
+/// `file_exists()` from dir.c.
+pub fn file_exists(path: &[u8]) -> bool {
+    lstat(path).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_paths() {
+        for (path, want) in [
+            ("a", false),
+            ("logstore", false),
+            ("logs", true),
+            ("logs/", true),
+            ("logs/HEAD", false),
+            ("logs/HEADS", true),
+            ("logs/refs/bisected", true),
+            ("logs/refs/bisect", false),
+            ("logs//refs//bisect/a", false),
+            ("refs/heads/a", true),
+            ("refs/bisect/bad", false),
+            ("info/sparse-checkout", false),
+            ("info/sparse-checkouts", true),
+            ("config", true),
+            ("config.worktree", false),
+            ("config/x", false),
+            ("HEAD", false),
+        ] {
+            assert_eq!(is_common_path(path.as_bytes()), want, "{path}");
+        }
+    }
+
+    #[test]
+    fn replaces_directory() {
+        let mut p = b"/r/.git/worktrees/w/objects/ab".to_vec();
+        replace_dir(&mut p, 27, b"/alt");
+        assert_eq!(p, b"/alt/ab");
+        let mut p = b"/w/refs/x".to_vec();
+        replace_dir(&mut p, 3, b"/common");
+        assert_eq!(p, b"/common/refs/x");
+    }
 
     fn norm(s: &str) -> Option<String> {
         normalize_path(s.as_bytes()).map(|v| String::from_utf8(v).unwrap())

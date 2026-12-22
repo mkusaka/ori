@@ -417,6 +417,18 @@ pub fn getcwd() -> Option<Vec<u8>> {
     }
 }
 
+/// `xgethostname()`; on failure `errno` is set.
+pub fn gethostname() -> Option<Vec<u8>> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for its size.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    // The name may have been truncated without a terminator.
+    let end = buf[..255].iter().position(|&c| c == 0).unwrap_or(255);
+    Some(buf[..end].to_vec())
+}
+
 pub fn xgetcwd() -> Vec<u8> {
     getcwd().unwrap_or_else(|| die_errno!("unable to get current working directory"))
 }

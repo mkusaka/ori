@@ -1,0 +1,89 @@
+//! Conversion of decomposed file names on macOS. Ported from
+//! compat/precompose_utf8.c; elsewhere names are used as they are.
+
+use crate::repository::the_repository;
+
+#[cfg(target_os = "macos")]
+use crate::{
+    config::repo_config_set,
+    path::repo_git_path,
+    usage::b,
+    utf8::{Iconv, reencode_string_iconv},
+    wrapper::{access, close, open, unlink},
+};
+
+#[cfg(target_os = "macos")]
+pub fn probe_utf8_pathname_composition() {
+    const AUML_NFC: &[u8] = b"\xc3\xa4";
+    const AUML_NFD: &[u8] = b"\x61\xcc\x88";
+    let repo = the_repository();
+    if repo.cfg().precomposed_unicode.get().is_some() {
+        return; // Defined in the global config; respect it.
+    }
+    let nfc = repo_git_path(repo, AUML_NFC);
+    let fd = open(&nfc, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600);
+    if fd >= 0 {
+        close(fd);
+        let precomposed = access(&repo_git_path(repo, AUML_NFD), libc::R_OK) == 0;
+        repo.cfg().precomposed_unicode.set(Some(precomposed));
+        let value: &[u8] = if precomposed { b"true" } else { b"false" };
+        repo_config_set(repo, b"core.precomposeunicode", Some(value));
+        if unlink(&nfc) != 0 {
+            die_errno!("failed to unlink '{}'", b(&nfc));
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn probe_utf8_pathname_composition() {}
+
+#[cfg(target_os = "macos")]
+pub fn precompose_string_if_needed(name: &[u8]) -> Vec<u8> {
+    let repo = the_repository();
+    let cfg = repo.cfg();
+    if name.is_ascii() {
+        return name.to_vec();
+    }
+    if cfg.precomposed_unicode.get().is_none() {
+        cfg.precomposed_unicode.set(repo.config_get_bool("core.precomposeunicode"));
+    }
+    if cfg.precomposed_unicode.get() != Some(true) {
+        return name.to_vec();
+    }
+    Iconv::open(b"UTF-8", b"UTF-8-MAC")
+        .and_then(|mut conv| reencode_string_iconv(name, &mut conv, 0))
+        .unwrap_or_else(|| name.to_vec())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn precompose_string_if_needed(name: &[u8]) -> Vec<u8> {
+    let _ = the_repository();
+    name.to_vec()
+}
+
+/// Converts the arguments and the prefix of a command.
+pub fn precompose_argv_prefix(argv: &mut [Vec<u8>], prefix: Option<&'static [u8]>) -> Option<&'static [u8]> {
+    for arg in argv {
+        *arg = precompose_string_if_needed(arg);
+    }
+    prefix.map(|p| {
+        let new = precompose_string_if_needed(p);
+        if new == p { p } else { crate::repository::leak(new) }
+    })
+}
+
+/// Converts a directory entry. Unlike in the functions above, a missing
+/// setting means no conversion.
+pub fn precompose_entry_name(name: Vec<u8>) -> Vec<u8> {
+    #[cfg(target_os = "macos")]
+    if !name.is_ascii() && the_repository().cfg().precomposed_unicode.get() == Some(true) {
+        let Some(mut conv) = Iconv::open(b"UTF-8", b"UTF-8-MAC") else {
+            die!(
+                "iconv_open(UTF-8,UTF-8-MAC) failed, but needed:\n    precomposed unicode is not supported.\n    If you want to use decomposed unicode, run\n    \"git config core.precomposeunicode false\"\n"
+            );
+        };
+        // Names that cannot be converted are shown as they are.
+        return reencode_string_iconv(&name, &mut conv, 0).unwrap_or(name);
+    }
+    name
+}
