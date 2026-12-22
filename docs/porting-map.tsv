@@ -238,3 +238,4 @@ compat/terminal.c	gitcore::terminal	ported
 prompt.c	gitcore::prompt	ported
 http.c	githttp::http	ported
 git-curl-compat.h	githttp::curl	ported (looks at the libcurl that is running)
+rerere.c	gitcore::rerere	ported

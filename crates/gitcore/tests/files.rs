@@ -872,3 +872,118 @@ fn pkt_line() {
         compare(&["unpack"], damaged.as_bytes());
     }
 }
+
+/// Everything that rerere changes: its records, the files and the index.
+fn rerere_state(repo: &Repo) -> String {
+    let find = r#"find .git/rr-cache .git/MERGE_RR *.txt -type f | LC_ALL=C sort |
+        while read -r file; do echo "== $file"; cat -v "$file"; done; find .git/rr-cache -type d | LC_ALL=C sort"#;
+    text(&repo.run("/bin/sh", &["-c", find], &[], b"").stdout) + &repo.text(&["ls-files", "-s"])
+}
+
+#[test]
+fn rerere() {
+    for seed in 0..4 {
+        let format = if seed % 3 == 2 { "sha256" } else { "sha1" };
+        let mut rng = Rng(seed * 50_021 + 9);
+        // The same steps in two repositories.
+        let mut repos = Vec::new();
+        for who in ["theirs", "ours"] {
+            let Some(repo) = Repo::new(&format!("rerere-{seed}-{who}"), format) else { return };
+            repos.push(repo);
+        }
+        let style = *["merge", "diff3", "zdiff3"].get(rng.below(3)).unwrap();
+        let both = |args: &[&str]| repos.iter().for_each(|repo| drop(repo.run("git", args, &[], b"")));
+        let write = |name: &str, data: &str| repos.iter().for_each(|repo| repo.write(name, data));
+        both(&["config", "merge.conflictStyle", style]);
+        both(&["config", "rerere.enabled", "false"]);
+        write(".gitattributes", "wide.txt conflict-marker-size=10\n");
+        let names = ["a.txt", "b.txt", "wide.txt", "gone.txt"];
+        let base: String = (0..30).map(|i| format!("line {i}\n")).collect();
+        let edit = |rng: &mut Rng, who: &str| -> String {
+            let mut lines: Vec<String> = base.lines().map(String::from).collect();
+            lines[5] = format!("{who} {}", rng.below(3));
+            if rng.chance(50) {
+                lines[20] = format!("{who} again {}\0x", rng.below(2));
+            }
+            if rng.chance(30) {
+                lines[12] = "same".into();
+            }
+            lines.join("\n") + if rng.chance(80) { "\n" } else { "" }
+        };
+        names.iter().for_each(|name| write(name, &base));
+        both(&["add", "."]);
+        both(&["commit", "-q", "-m", "base"]);
+        both(&["branch", "side"]);
+        for (who, branch) in [("our", ""), ("their", "side")] {
+            if !branch.is_empty() {
+                both(&["checkout", "-q", branch]);
+            }
+            for name in &names[..3] {
+                write(name, &edit(&mut rng, who));
+            }
+            if who == "our" {
+                both(&["rm", "-q", "gone.txt"]);
+            } else {
+                write("gone.txt", "changed\n");
+            }
+            both(&["commit", "-qam", who]);
+        }
+
+        let tool = tool();
+        let step = |what: &str, args: &[&str]| {
+            let enabled =
+                [("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "rerere.enabled"), ("GIT_CONFIG_VALUE_0", "true")];
+            let want = repos[0].run("git", &[&["rerere"], args].concat(), &enabled, b"");
+            let got = repos[1].run(&tool, &[&["files", "rerere"], args].concat(), &enabled, b"");
+            let what = format!("seed {seed} {what}: rerere {args:?}");
+            same(&what, &got.stderr, &want.stderr);
+            same(&what, &got.stdout, &want.stdout);
+            assert_eq!(got.status.code(), want.status.code(), "{what}");
+            same(&what, rerere_state(&repos[1]).as_bytes(), rerere_state(&repos[0]).as_bytes());
+        };
+        let conflict = || {
+            both(&["reset", "-q", "--hard", "side"]);
+            both(&["merge", "-q", "master"]);
+            both(&["merge", "-q", "main"]);
+        };
+        conflict();
+        step("first", &[]);
+        step("first", &["status"]);
+        step("first", &["remaining"]);
+        step("unresolved", &[]);
+        // Resolve one of them well, one badly and leave one.
+        write("a.txt", &(edit(&mut rng, "resolved") + "end\n"));
+        both(&["add", "a.txt"]);
+        write("wide.txt", if rng.chance(50) { "" } else { "<<<<<<<<<< x\nbad\n" });
+        step("resolved", &["remaining"]);
+        step("resolved", &[]);
+        step("resolved", &["status"]);
+        write("b.txt", &edit(&mut rng, "resolved"));
+        write("wide.txt", "wide\n");
+        step("all resolved", &[]);
+        conflict();
+        step("again", if rng.chance(50) { &["--rerere-autoupdate"] } else { &[] });
+        step("again", &["remaining"]);
+        step("forget", &["forget", "a.txt", ":(glob)w*"]);
+        step("forget again", &["forget", "a.txt"]);
+        step("after forget", &[]);
+        write("a.txt", "other resolution\n");
+        step("other", &[]);
+        // Records of other variants, stray files, and age.
+        for repo in &repos {
+            let script = r#"cd .git/rr-cache && first=$(ls | LC_ALL=C sort | head -n 1) && cd "$first" &&
+                cp preimage preimage.2; echo x >postimage.2; echo x >postimage.4; echo x >preimage.x
+                cd .. && mkdir notanid && for d in *; do touch -t 200101010000 "$d"/*; break; done"#;
+            repo.run("/bin/sh", &["-c", script], &[], b"");
+        }
+        conflict();
+        step("variants", &[]);
+        step("gc", &["gc"]);
+        conflict();
+        step("clear", &[]);
+        step("clear", &["clear"]);
+        write(".git/MERGE_RR", "nonsense\0");
+        step("corrupt", &["status"]);
+        step("corrupt", &[]);
+    }
+}
