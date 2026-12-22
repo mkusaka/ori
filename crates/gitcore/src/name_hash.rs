@@ -125,6 +125,17 @@ impl<T> HashMap<T> {
         None
     }
 
+    /// `hashmap_iter_next()`: the hash and the item in the order of the table.
+    fn iter(&self) -> impl Iterator<Item = (u32, &T)> {
+        self.table
+            .iter()
+            .flat_map(|&first| {
+                let node = |id: u32| self.nodes.get(id as usize);
+                std::iter::successors(node(first), move |n| node(n.next))
+            })
+            .filter_map(|n| Some((n.hash, n.item.as_ref()?)))
+    }
+
     fn get(&self, id: u32) -> &T {
         match &self.nodes[id as usize].item {
             Some(item) => item,
@@ -408,6 +419,15 @@ impl IndexState {
     pub fn test_lazy_init_name_hash(&self, try_threaded: bool) -> usize {
         LAZY_TRY_THREADED.set(try_threaded);
         self.lazy_init_name_hash()
+    }
+
+    /// For t/helper/ as well: calls `dir` with the hash, the number of users and
+    /// the name of each directory, and `name` with the hash and each entry.
+    pub fn dump_name_hash(&self, mut dir: impl FnMut(u32, i32, &[u8]), mut name: impl FnMut(u32, &CacheEntry)) {
+        if let Some(hash) = &*self.name_hash.borrow() {
+            hash.dirs.iter().for_each(|(h, d)| dir(h, d.nr, &d.name));
+            hash.names.iter().for_each(|(h, ce)| name(h, ce));
+        }
     }
 
     pub(crate) fn add_name_hash(&self, ce: &CeRef) {
