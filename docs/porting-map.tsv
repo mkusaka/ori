@@ -22,7 +22,7 @@ varint.c	gitcore::varint	ported
 base85.c	gitcore::base85	ported
 color.c	gitcore::color	ported (config bool parsing and pager state passed as closures)
 column.c	gitcore::column	partial (run_column_filter, stop_column_filter pending on run-command; pager state passed as closures)
-ws.c	gitcore::ws	ported (whitespace attribute lookup result passed in)
+ws.c	gitcore::ws	ported
 prio-queue.c	gitcore::prio_queue	ported
 linear-assignment.c	gitcore::linear_assignment	ported
 json-writer.c	gitcore::json_writer	ported
@@ -59,7 +59,7 @@ refs.c	gitcore::refs	ported (reference-transaction hook, submodules by name pend
 odb.c	gitcore::odb	ported
 object-name.c	gitcore::object_name	partial (configuration only)
 object.c	gitcore::object	ported
-dir.c	gitcore::dir	partial (removing files and directories only)
+dir.c	gitcore::dir	ported (index lookups wait for read-cache.c; nested submodules in connect_work_tree_and_git_dir() for submodule-config.c)
 reftable/basics.c	gitcore::reftable::basics	ported
 reftable/block.c	gitcore::reftable::block	ported
 reftable/blocksource.c	gitcore::reftable::blocksource	ported
@@ -82,7 +82,7 @@ xdiff/xmerge.c	gitcore::xdiff::xmerge	ported
 xdiff/xpatience.c	gitcore::xdiff::xpatience	ported
 xdiff/xprepare.c	gitcore::xdiff::xprepare	ported
 xdiff/xutils.c	gitcore::xdiff::xutils	ported
-xdiff-interface.c	gitcore::xdiff_interface	partial (read_mmblob, git_xmerge_config, git_xmerge_style pending)
+xdiff-interface.c	gitcore::xdiff_interface	partial (read_mmblob() pending)
 compat/regcomp_enhanced.c	gitcore::regex	ported
 diff-delta.c	gitcore::diff_delta	ported
 patch-delta.c	gitcore::patch_delta	ported
@@ -121,7 +121,7 @@ packfile.c	gitcore::packfile	ported
 promisor-remote.c	gitcore::promisor_remote	pending (dies when needed)
 tree-walk.c	gitcore::tree_walk	ported (attribute pathspecs pending)
 shallow.c	gitcore::shallow	partial (shallow file and grafts)
-pathspec.c	gitcore::pathspec	pending (types only)
+pathspec.c	gitcore::pathspec	ported (index lookups wait for read-cache.c)
 alias.c	gitcore::alias	ported
 pager.c	gitcore::pager	ported
 common-init.c	gitcore::common_init	ported
@@ -193,3 +193,7 @@ compat/fsmonitor/fsm-settings-unix.c	gitcore::fsmonitor_settings	ported
 compat/fsmonitor/fsm-ipc-unix.c	gitcore::fsmonitor_ipc	ported
 compat/fsmonitor/fsm-path-utils-darwin.c	gitcore::fsmonitor_path_utils	ported
 compat/fsmonitor/fsm-path-utils-linux.c	gitcore::fsmonitor_path_utils	ported
+attr.c	gitcore::attr	ported (index lookups wait for read-cache.c)
+convert.c	gitcore::convert	ported (index lookups wait for read-cache.c)
+merge-ll.c	gitcore::merge_ll	ported
+userdiff.c	gitcore::userdiff	ported (textconv caching waits for notes-cache.c)
