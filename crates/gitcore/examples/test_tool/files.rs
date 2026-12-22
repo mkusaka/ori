@@ -398,7 +398,8 @@ pub fn cmd_files(args: &mut Vec<Vec<u8>>) -> i32 {
         setup_work_tree(repo);
     }
     repo_config(Some(repo), &mut |var, value, kvi| git_xmerge_config(var, value, kvi));
-    let istate = &IndexState::new(repo);
+    repo.read_index();
+    let istate = &*repo.index();
     let rest = args.get(2..).unwrap_or_default();
     match args.get(1).map(Vec::as_slice) {
         Some(b"check-attr") => check_attr(istate, prefix, rest),
