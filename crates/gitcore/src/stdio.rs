@@ -1,0 +1,258 @@
+//! Buffered streams with C stdio semantics, plus `exit()`/`atexit()`.
+//!
+//! Upstream relies on stdio details (full buffering unless a terminal, sticky
+//! error flags, flushing at exit), so they are modelled explicitly here.
+
+use crate::usage::{errno, set_errno};
+use crate::wrapper::{write_in_full, xread};
+use std::fmt;
+use std::sync::{Mutex, MutexGuard};
+
+const BUFSZ: usize = 8192;
+
+/// The subset of C's `FILE` that Git uses. Closes its descriptor on drop.
+#[derive(Debug)]
+pub struct Stream {
+    fd: i32,
+    rbuf: Vec<u8>,
+    rpos: usize,
+    wbuf: Vec<u8>,
+    line_buffered: Option<bool>,
+    eof: bool,
+    err: bool,
+    owned: bool,
+}
+
+impl Stream {
+    /// `fdopen()`: takes ownership of `fd`.
+    pub const fn from_fd(fd: i32) -> Stream {
+        Stream {
+            fd,
+            rbuf: Vec::new(),
+            rpos: 0,
+            wbuf: Vec::new(),
+            line_buffered: Some(false),
+            eof: false,
+            err: false,
+            owned: true,
+        }
+    }
+
+    const fn standard(fd: i32) -> Stream {
+        Stream {
+            fd,
+            rbuf: Vec::new(),
+            rpos: 0,
+            wbuf: Vec::new(),
+            line_buffered: None,
+            eof: false,
+            err: false,
+            owned: false,
+        }
+    }
+
+    pub fn fd(&self) -> i32 {
+        self.fd
+    }
+
+    pub fn error(&self) -> bool {
+        self.err
+    }
+
+    pub fn eof(&self) -> bool {
+        self.eof
+    }
+
+    fn fill(&mut self) -> bool {
+        if self.rpos < self.rbuf.len() {
+            return true;
+        }
+        if self.eof {
+            return false;
+        }
+        self.rbuf.resize(BUFSZ, 0);
+        self.rpos = 0;
+        let n = xread(self.fd, &mut self.rbuf);
+        self.rbuf.truncate(n.max(0) as usize);
+        match n {
+            0 => self.eof = true,
+            n if n < 0 => self.err = true,
+            _ => return true,
+        }
+        false
+    }
+
+    pub fn getc(&mut self) -> Option<u8> {
+        if !self.fill() {
+            return None;
+        }
+        self.rpos += 1;
+        Some(self.rbuf[self.rpos - 1])
+    }
+
+    /// `ungetc()` of the byte most recently returned by [`Self::getc`].
+    pub fn ungetc(&mut self, c: u8) {
+        if self.rpos > 0 && self.rbuf[self.rpos - 1] == c {
+            self.rpos -= 1;
+        } else {
+            self.rbuf.insert(self.rpos, c);
+        }
+    }
+
+    /// `getdelim()`: appends through `term`; false when nothing was read.
+    pub fn read_until(&mut self, term: u8, out: &mut Vec<u8>) -> bool {
+        let start = out.len();
+        while self.fill() {
+            let avail = &self.rbuf[self.rpos..];
+            if let Some(i) = avail.iter().position(|&c| c == term) {
+                out.extend_from_slice(&avail[..=i]);
+                self.rpos += i + 1;
+                return true;
+            }
+            out.extend_from_slice(avail);
+            self.rpos = self.rbuf.len();
+        }
+        out.len() > start
+    }
+
+    /// `fread()`: short only at end of file or on error.
+    pub fn read(&mut self, buf: &mut [u8]) -> usize {
+        let mut done = 0;
+        while done < buf.len() && self.fill() {
+            let n = (self.rbuf.len() - self.rpos).min(buf.len() - done);
+            buf[done..done + n].copy_from_slice(&self.rbuf[self.rpos..self.rpos + n]);
+            self.rpos += n;
+            done += n;
+        }
+        done
+    }
+
+    pub fn write(&mut self, data: &[u8]) {
+        let fd = self.fd;
+        let lb = *self.line_buffered.get_or_insert_with(|| {
+            let saved = errno();
+            // SAFETY: isatty only inspects the descriptor.
+            let tty = unsafe { libc::isatty(fd) } == 1;
+            set_errno(saved);
+            tty
+        });
+        self.wbuf.extend_from_slice(data);
+        if self.wbuf.len() >= BUFSZ || (lb && data.contains(&b'\n')) {
+            self.flush();
+        }
+    }
+
+    pub fn putc(&mut self, c: u8) {
+        self.write(&[c]);
+    }
+
+    pub fn printf(&mut self, args: fmt::Arguments<'_>) {
+        let mut v = Vec::new();
+        crate::strbuf::addf(&mut v, args);
+        self.write(&v);
+    }
+
+    /// `fflush()`: returns false on error, which also sticks to the stream.
+    pub fn flush(&mut self) -> bool {
+        if self.wbuf.is_empty() {
+            return true;
+        }
+        let ok = write_in_full(self.fd, &self.wbuf);
+        self.wbuf.clear();
+        self.err |= !ok;
+        ok
+    }
+
+    /// `fclose()`: false if flushing or closing failed, or an error is pending.
+    pub fn close(mut self) -> bool {
+        let pending = self.err;
+        let flushed = self.flush();
+        let saved = errno();
+        self.owned = false;
+        // SAFETY: the stream owned this descriptor and forgets it here.
+        let closed = unsafe { libc::close(self.fd) } == 0;
+        if !flushed {
+            set_errno(saved);
+        } else if closed && pending {
+            set_errno(libc::EIO);
+        }
+        flushed && closed && !pending
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if self.owned {
+            self.flush();
+            // SAFETY: the stream owns this descriptor.
+            unsafe { libc::close(self.fd) };
+        }
+    }
+}
+
+static STDIN: Mutex<Stream> = Mutex::new(Stream::standard(0));
+static STDOUT: Mutex<Stream> = Mutex::new(Stream::standard(1));
+
+pub fn stdin() -> MutexGuard<'static, Stream> {
+    STDIN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn stdout() -> MutexGuard<'static, Stream> {
+    STDOUT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn flush_stdout() -> bool {
+    stdout().flush()
+}
+
+/// Forgets unwritten output; a forked child must not repeat it.
+pub fn discard_stdout() {
+    stdout().wbuf.clear();
+}
+
+pub fn puts(line: impl AsRef<[u8]>) {
+    let mut out = stdout();
+    out.write(line.as_ref());
+    out.write(b"\n");
+}
+
+pub fn eprint_fmt(args: fmt::Arguments<'_>) {
+    let mut v = Vec::new();
+    crate::strbuf::addf(&mut v, args);
+    let _ = write_in_full(2, &v);
+}
+
+/// `printf()` to the buffered standard output.
+#[macro_export]
+macro_rules! printf {
+    ($($a:tt)*) => { $crate::stdio::stdout().printf(format_args!($($a)*)) };
+}
+/// `fprintf(stderr, ...)`.
+#[macro_export]
+macro_rules! eprintf {
+    ($($a:tt)*) => { $crate::stdio::eprint_fmt(format_args!($($a)*)) };
+}
+
+static ATEXIT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+
+/// Registers a handler to run at exit, in reverse order of registration.
+pub fn atexit(f: fn()) {
+    ATEXIT.lock().unwrap_or_else(|e| e.into_inner()).push(f);
+}
+
+/// Runs exit handlers, flushes standard output and terminates.
+pub fn exit(code: i32) -> ! {
+    loop {
+        // Release the lock before the call: handlers may register or exit.
+        let next = ATEXIT.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        match next {
+            Some(f) => f(),
+            None => break,
+        }
+    }
+    if let Ok(mut out) = STDOUT.try_lock() {
+        out.flush();
+    }
+    // SAFETY: plain process termination; all Rust-side cleanup is done.
+    unsafe { libc::_exit(code) }
+}

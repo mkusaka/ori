@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/gitcore", "crates/ori"]
+
+[workspace.package]
+version = "2.98.0"
+edition = "2024"
+rust-version = "1.96"
+license = "GPL-2.0-only"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+too_many_arguments = "allow"
+collapsible_else_if = "allow"
+collapsible_if = "allow"
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.release]
+debug = "line-tables-only"
+codegen-units = 16

@@ -1,0 +1,318 @@
+//! Error reporting. Ported from usage.c.
+//!
+//! C's `%s` copies arbitrary bytes, while Rust formatting only carries UTF-8.
+//! [`b`] therefore maps every byte that is not part of valid UTF-8 to a
+//! character in a reserved range, and [`crate::strbuf::addf`] maps it back, so
+//! formatting through these helpers is lossless.
+
+use crate::ctype::iscntrl;
+use crate::stdio;
+use crate::wrapper::write_in_full;
+use std::cell::Cell;
+use std::fmt;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+const RAW_BASE: u32 = 0x10_FF00;
+
+/// Displays bytes losslessly when the sink is `strbuf::addf`.
+#[derive(Clone, Copy)]
+pub struct B<'a>(&'a [u8]);
+
+pub fn b<T: AsRef<[u8]> + ?Sized>(bytes: &T) -> B<'_> {
+    B(bytes.as_ref())
+}
+
+fn raw_char(byte: u8) -> char {
+    char::from_u32(RAW_BASE + u32::from(byte)).expect("reserved range is valid")
+}
+
+impl fmt::Display for B<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use fmt::Write;
+        if f.width().is_some() || f.precision().is_some() {
+            // C pads and truncates by bytes.
+            let max = f.precision().unwrap_or(usize::MAX).min(self.0.len());
+            let body = &self.0[..max];
+            let pad = f.width().unwrap_or(0).saturating_sub(body.len());
+            let right = matches!(f.align(), Some(fmt::Alignment::Right));
+            for _ in 0..if right { pad } else { 0 } {
+                f.write_char(' ')?;
+            }
+            write!(f, "{}", B(body))?;
+            for _ in 0..if right { 0 } else { pad } {
+                f.write_char(' ')?;
+            }
+            return Ok(());
+        }
+        for chunk in self.0.utf8_chunks() {
+            let mut rest = chunk.valid();
+            while let Some(pos) = rest.find(|c| c as u32 >= RAW_BASE) {
+                let (head, tail) = rest.split_at(pos);
+                f.write_str(head)?;
+                let len = tail.chars().next().map_or(0, char::len_utf8);
+                for &byte in &tail.as_bytes()[..len] {
+                    f.write_char(raw_char(byte))?;
+                }
+                rest = &tail[len..];
+            }
+            f.write_str(rest)?;
+            for &byte in chunk.invalid() {
+                f.write_char(raw_char(byte))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Appends formatted text, restoring raw bytes produced by [`B`].
+pub(crate) fn push_decoded(out: &mut Vec<u8>, s: &str) {
+    let mut rest = s;
+    while let Some(pos) = rest.find(|c| c as u32 >= RAW_BASE) {
+        let (head, tail) = rest.split_at(pos);
+        out.extend_from_slice(head.as_bytes());
+        let c = tail.chars().next().expect("find() returned a character");
+        out.push((c as u32 - RAW_BASE) as u8);
+        rest = &tail[c.len_utf8()..];
+    }
+    out.extend_from_slice(rest.as_bytes());
+}
+
+pub fn errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+pub fn set_errno(e: i32) {
+    // SAFETY: the errno location is always valid for the calling thread.
+    unsafe {
+        #[cfg(target_os = "macos")]
+        {
+            *libc::__error() = e;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            *libc::__errno_location() = e;
+        }
+    }
+}
+
+pub fn strerror(e: i32) -> String {
+    // SAFETY: strerror returns a valid NUL-terminated string.
+    unsafe { std::ffi::CStr::from_ptr(libc::strerror(e)) }.to_string_lossy().into_owned()
+}
+
+fn render(args: fmt::Arguments<'_>) -> Vec<u8> {
+    let mut v = Vec::new();
+    crate::strbuf::addf(&mut v, args);
+    v
+}
+
+/// `vfreportf()`: one sanitized, truncated line written with a single write.
+fn freport(fd: i32, prefix: &str, msg: &[u8]) {
+    const MAX: usize = 4096;
+    let mut line = prefix.as_bytes().to_vec();
+    let start = line.len();
+    let msg = &msg[..msg.iter().position(|&c| c == 0).unwrap_or(msg.len())];
+    line.extend_from_slice(&msg[..msg.len().min(MAX - 1 - start)]);
+    for c in &mut line[start..] {
+        if iscntrl(*c) && *c != b'\t' && *c != b'\n' {
+            *c = b'?';
+        }
+    }
+    line.push(b'\n');
+    let _ = write_in_full(fd, &line);
+}
+
+pub type ReportFn = fn(&[u8]);
+
+static DIE_ROUTINE: Mutex<Option<fn(&[u8]) -> !>> = Mutex::new(None);
+static ERROR_ROUTINE: Mutex<Option<ReportFn>> = Mutex::new(None);
+static WARN_ROUTINE: Mutex<Option<ReportFn>> = Mutex::new(None);
+static DYING: AtomicUsize = AtomicUsize::new(0);
+static BUG_CALLED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static THREAD_DIE: Cell<Option<fn(&[u8]) -> !>> = const { Cell::new(None) };
+}
+
+fn get<T: Copy>(slot: &Mutex<Option<T>>) -> Option<T> {
+    *slot.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn set_die_routine(f: Option<fn(&[u8]) -> !>) {
+    *DIE_ROUTINE.lock().unwrap_or_else(|e| e.into_inner()) = f;
+}
+
+/// Installs a die routine for the current thread only (async procs).
+pub fn set_thread_die_routine(f: Option<fn(&[u8]) -> !>) {
+    THREAD_DIE.with(|c| c.set(f));
+}
+
+pub fn set_error_routine(f: Option<ReportFn>) -> Option<ReportFn> {
+    std::mem::replace(&mut *ERROR_ROUTINE.lock().unwrap_or_else(|e| e.into_inner()), f)
+}
+
+pub fn set_warn_routine(f: Option<ReportFn>) -> Option<ReportFn> {
+    std::mem::replace(&mut *WARN_ROUTINE.lock().unwrap_or_else(|e| e.into_inner()), f)
+}
+
+fn die_is_recursing() -> bool {
+    const RECURSION_LIMIT: usize = 1024;
+    let n = DYING.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > RECURSION_LIMIT {
+        return true;
+    }
+    if n == 2 {
+        warning_fmt(format_args!("die() called many times. Recursion error or racy threaded death!"));
+    }
+    false
+}
+
+pub fn die_fmt(args: fmt::Arguments<'_>) -> ! {
+    let msg = render(args);
+    if die_is_recursing() {
+        let _ = write_in_full(2, b"fatal: recursion detected in die handler\n");
+        stdio::exit(128);
+    }
+    if let Some(f) = THREAD_DIE.with(Cell::get).or_else(|| get(&DIE_ROUTINE)) {
+        f(&msg);
+    }
+    freport(2, "fatal: ", &msg);
+    stdio::exit(128)
+}
+
+pub fn die_message_fmt(args: fmt::Arguments<'_>) -> i32 {
+    freport(2, "fatal: ", &render(args));
+    128
+}
+
+pub fn error_fmt(args: fmt::Arguments<'_>) -> i32 {
+    let msg = render(args);
+    match get(&ERROR_ROUTINE) {
+        Some(f) => f(&msg),
+        None => freport(2, "error: ", &msg),
+    }
+    -1
+}
+
+pub fn warning_fmt(args: fmt::Arguments<'_>) {
+    let msg = render(args);
+    match get(&WARN_ROUTINE) {
+        Some(f) => f(&msg),
+        None => freport(2, "warning: ", &msg),
+    }
+}
+
+pub fn usage_fmt(args: fmt::Arguments<'_>) -> ! {
+    freport(2, "usage: ", &render(args));
+    stdio::exit(129)
+}
+
+pub fn show_usage_if_asked(args: &[Vec<u8>], usage: &str) {
+    if args.len() == 2 && (args[1] == b"-h" || args[1] == b"--help-all") {
+        stdio::flush_stdout();
+        freport(1, "usage: ", usage.as_bytes());
+        stdio::exit(0);
+    }
+}
+
+pub fn bug_report_fmt(file: &str, line: u32, args: fmt::Arguments<'_>) {
+    BUG_CALLED.store(true, Ordering::Relaxed);
+    freport(2, &format!("BUG: {file}:{line}: "), &render(args));
+}
+
+pub fn bug_fmt(file: &str, line: u32, args: fmt::Arguments<'_>) -> ! {
+    BUG_CALLED.store(false, Ordering::Relaxed);
+    freport(2, &format!("BUG: {file}:{line}: "), &render(args));
+    std::process::abort()
+}
+
+/// `BUG_if_bug()`: abort if [`bug!`] was called since the last check.
+pub fn bug_if_bug(file: &str, line: u32, args: fmt::Arguments<'_>) {
+    if BUG_CALLED.load(Ordering::Relaxed) {
+        bug_fmt(file, line, args);
+    }
+}
+
+pub fn you_still_use_that(command: &str, hint: Option<&str>) -> ! {
+    let mut enc = Vec::new();
+    crate::strbuf::add_percentencode(&mut enc, command.as_bytes(), crate::strbuf::ENCODE_SLASH);
+    let mut msg = format!("'{command}' will be removed soon.\n");
+    msg.push_str(hint.unwrap_or(""));
+    msg.push_str(&format!(
+        "If you need a replacement:\n\n\
+         - Read https://git-scm.com/docs/BreakingChanges.html.\n\n\
+         - Check what others on the mailing list suggest as a replacement:\n  \
+         https://lore.kernel.org/git/?q={}\n\n\
+         - Send an email to <git@vger.kernel.org> asking for help, only if\n  \
+         suggestions by others do not work for you.\n\n",
+        String::from_utf8_lossy(&enc)
+    ));
+    let _ = write_in_full(2, msg.as_bytes());
+    die_fmt(format_args!("refusing to run without --i-still-use-this"))
+}
+
+#[macro_export]
+macro_rules! die {
+    ($($a:tt)*) => { $crate::usage::die_fmt(format_args!($($a)*)) };
+}
+#[macro_export]
+macro_rules! die_errno {
+    ($($a:tt)*) => {{
+        let e = $crate::usage::errno();
+        $crate::usage::die_fmt(format_args!("{}: {}", format_args!($($a)*), $crate::usage::strerror(e)))
+    }};
+}
+/// Reports an error and evaluates to -1, like C's `error()`.
+#[macro_export]
+macro_rules! error {
+    ($($a:tt)*) => { $crate::usage::error_fmt(format_args!($($a)*)) };
+}
+#[macro_export]
+macro_rules! error_errno {
+    ($($a:tt)*) => {{
+        let e = $crate::usage::errno();
+        $crate::usage::error_fmt(format_args!("{}: {}", format_args!($($a)*), $crate::usage::strerror(e)))
+    }};
+}
+#[macro_export]
+macro_rules! warning {
+    ($($a:tt)*) => { $crate::usage::warning_fmt(format_args!($($a)*)) };
+}
+#[macro_export]
+macro_rules! warning_errno {
+    ($($a:tt)*) => {{
+        let e = $crate::usage::errno();
+        $crate::usage::warning_fmt(format_args!("{}: {}", format_args!($($a)*), $crate::usage::strerror(e)))
+    }};
+}
+#[macro_export]
+macro_rules! usagef {
+    ($($a:tt)*) => { $crate::usage::usage_fmt(format_args!($($a)*)) };
+}
+/// Reports an internal error and aborts, like C's `BUG()`.
+#[macro_export]
+macro_rules! BUG {
+    ($($a:tt)*) => { $crate::usage::bug_fmt(file!(), line!(), format_args!($($a)*)) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_bytes_survive_formatting() {
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(render(format_args!("{}", b(&all))), all);
+        let reserved = raw_char(0x41).to_string();
+        assert_eq!(render(format_args!("<{}>", b(&reserved))), [b"<", reserved.as_bytes(), b">"].concat());
+    }
+
+    #[test]
+    fn padding_counts_bytes() {
+        assert_eq!(
+            render(format_args!("{:4}|{:>4}|{:.1}", b("\u{e9}"), b("a"), b("xyz"))),
+            "\u{e9}  |   a|x".as_bytes()
+        );
+    }
+}

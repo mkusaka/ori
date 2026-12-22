@@ -1,0 +1,10 @@
+# upstream file	rust module	status
+usage.c	gitcore::usage	ported (trace2 hooks pending)
+strbuf.c	gitcore::strbuf	partial (strftime, re-encoding, path helpers pending)
+wrapper.c	gitcore::wrapper	partial (mmap, writev pending)
+hash.c	gitcore::hash	ported
+sha1dc_git.c	gitcore::hash	ported via sha1-checked
+hex.c	gitcore::hex	ported
+hex-ll.c	gitcore::hex	ported
+ctype.c	gitcore::ctype	ported
+sigchain.c	gitcore::sigchain	ported
