@@ -589,6 +589,8 @@ fn simple_ipc() {
     assert_eq!(same(&["is-active"]).code, Some(1));
     pair.file("ipc-test", "a file is in the way", 0o644);
     same(&["is-active"]);
+}
+
 #[test]
 fn column_filter() {
     let Some(pair) = Pair::new("column") else { return };
