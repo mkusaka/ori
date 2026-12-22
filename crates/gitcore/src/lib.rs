@@ -5,11 +5,28 @@
 
 #[macro_use]
 pub mod usage;
-pub mod ctype;
-pub mod hash;
-pub mod hex;
-pub mod sigchain;
-pub mod stdio;
 #[macro_use]
 pub mod strbuf;
+pub mod base85;
+pub mod color;
+pub mod column;
+pub mod cstdlib;
+pub mod ctype;
+pub mod date;
+pub mod hash;
+pub mod hex;
+pub mod json_writer;
+pub mod levenshtein;
+pub mod linear_assignment;
+pub mod prio_queue;
+pub mod sigchain;
+pub mod stdio;
+mod unicode_width;
+pub mod url;
+pub mod urlmatch;
+pub mod utf8;
+pub mod varint;
+pub mod versioncmp;
+pub mod wildmatch;
 pub mod wrapper;
+pub mod ws;

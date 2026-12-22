@@ -1,6 +1,6 @@
 # upstream file	rust module	status
 usage.c	gitcore::usage	ported (trace2 hooks pending)
-strbuf.c	gitcore::strbuf	partial (strftime, re-encoding, path helpers pending)
+strbuf.c	gitcore::strbuf	partial (path helpers pending; re-encoding lives in gitcore::utf8)
 wrapper.c	gitcore::wrapper	partial (mmap, writev pending)
 hash.c	gitcore::hash	ported
 sha1dc_git.c	gitcore::hash	ported via sha1-checked
@@ -8,3 +8,19 @@ hex.c	gitcore::hex	ported
 hex-ll.c	gitcore::hex	ported
 ctype.c	gitcore::ctype	ported
 sigchain.c	gitcore::sigchain	ported
+wildmatch.c	gitcore::wildmatch	ported
+date.c	gitcore::date	ported (pager state for auto: formats passed as a closure)
+utf8.c	gitcore::utf8	ported
+unicode-width.h	gitcore::unicode_width	ported (generated tables)
+versioncmp.c	gitcore::versioncmp	ported (versionsort.suffix list passed as a closure)
+levenshtein.c	gitcore::levenshtein	ported
+url.c	gitcore::url	ported (DOS drive prefixes not handled)
+urlmatch.c	gitcore::urlmatch	ported (config callbacks as the UrlmatchCallbacks trait)
+varint.c	gitcore::varint	ported
+base85.c	gitcore::base85	ported
+color.c	gitcore::color	ported (config bool parsing and pager state passed as closures)
+column.c	gitcore::column	partial (run_column_filter, stop_column_filter pending on run-command; pager state passed as closures)
+ws.c	gitcore::ws	ported (whitespace attribute lookup result passed in)
+prio-queue.c	gitcore::prio_queue	ported
+linear-assignment.c	gitcore::linear_assignment	ported
+json-writer.c	gitcore::json_writer	ported
