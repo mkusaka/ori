@@ -25,6 +25,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("add-files", checks::cmd_add_files),
     ("cache-tree", index::cmd_cache_tree),
     ("check-mailmap", objects::cmd_check_mailmap),
+    ("mapped-object", objects::cmd_mapped_object),
     ("dump-cache-tree", index::cmd_dump_cache_tree),
     ("dump-fsmonitor", index::cmd_dump_fsmonitor),
     ("dump-split-index", index::cmd_dump_split_index),

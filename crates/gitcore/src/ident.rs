@@ -4,6 +4,7 @@
 
 use crate::config::{config_error_nonbool, git_config_bool};
 use crate::ctype::isspace;
+use crate::mailmap::Mailmap;
 use crate::strbuf;
 use crate::usage::b;
 use crate::wrapper::*;
@@ -250,6 +251,42 @@ pub fn split_ident_line(line: &[u8]) -> Option<IdentSplit<'_>> {
         split.date = Some((date, &rest[..=n]));
     }
     Some(split)
+}
+
+/// Returns the end of the replaced part minus the end of the line it had before, or 0
+/// if nothing was replaced. `start..end` is the line without its header.
+fn rewrite_ident_line(buf: &mut Vec<u8>, start: usize, end: usize, mailmap: &Mailmap) -> isize {
+    let person = &buf[start..end];
+    let Some(IdentSplit { mut name, mut mail, .. }) = split_ident_line(person) else { return 0 };
+    let mail_end = mail.as_ptr() as usize - person.as_ptr() as usize + mail.len();
+    if !mailmap.map_user(&mut mail, &mut name) {
+        return 0;
+    }
+    let namemail = [name, b" <", mail, b">"].concat();
+    buf.splice(start..start + mail_end + 1, namemail.iter().copied());
+    // As in C this is one more than the difference of the lengths, so
+    // apply_mailmap_to_header() misses the end of the headers after such a line.
+    namemail.len() as isize - mail_end as isize
+}
+
+/// Replaces the identities in the lines that start with one of `header` (which include
+/// the space after the keyword) of a commit or tag.
+pub fn apply_mailmap_to_header(buf: &mut Vec<u8>, header: &[&[u8]], mailmap: &Mailmap) {
+    let line_end = |buf: &[u8], from: usize| {
+        buf[from..].iter().position(|&c| c == b'\n' || c == 0).map_or(buf.len(), |len| from + len)
+    };
+    let mut offset = 0;
+    while !matches!(buf.get(offset), None | Some(0 | b'\n')) {
+        let end = line_end(buf, offset);
+        let found = header.iter().find(|header| buf[offset..].starts_with(header));
+        offset = match found {
+            Some(header) => end.wrapping_add_signed(rewrite_ident_line(buf, offset + header.len(), end, mailmap)),
+            None => end,
+        };
+        if buf.get(offset) == Some(&b'\n') {
+            offset += 1;
+        }
+    }
 }
 
 fn ident_env_hint(whose: WantIdent) {
