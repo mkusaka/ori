@@ -1,0 +1,214 @@
+# listing
+git config list
+git config -l
+git config list -z
+git config list --show-origin --show-scope
+git config list -z --show-origin --show-scope
+git config list --name-only
+git config list --local
+git config list --global
+git config list --global --includes
+git config list --system
+git config list --worktree
+git config list --file other
+git config list --file nosuch
+git config list --file bad
+git config list --type=int
+git config list --type=bool
+git config list --type=bool-or-int
+git config list --type=bool-or-str
+git config list --type=color
+git config list --type=path
+git config list extra
+git config list --blob HEAD:nosuch
+git -c x.y=1 -c x.z config list --show-origin --show-scope
+printf '[s]\n\tin = 1\n' | git config list --file - --show-origin
+GIT_CONFIG=other git config list --show-origin
+GIT_CONFIG=other git config list --local
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=e.k GIT_CONFIG_VALUE_0=v git config list --show-scope
+# get
+git config get a.b
+git config get --type=int a.b
+git config a.b
+git config --get a.b
+git config --int a.b
+git config --int --bool a.b
+git config --type=int --int a.b
+git config --type=int --no-type a.b
+git config --type=nope a.b
+git config --bool a.yes
+git config --bool a.empty
+git config --bool-or-int a.yes
+git config --bool-or-int a.b
+git config --bool-or-str a.s
+git config --bool a.s
+git config --int a.s
+git config --int a.yes
+git config --path a.p
+git config --path a.opt
+git config --path a.yes
+git config --expiry-date a.abs
+git config --expiry-date a.s
+git config --type=color a.col
+git config --type=color a.badcol
+git config a.yes
+git config get --show-names a.yes
+git config get --show-names a.b
+git config get --all multi.v
+git config get --all --show-names --show-origin --show-scope multi.v
+git config get multi.v
+git config get --value=o multi.v
+git config get --all --value=o multi.v
+git config get --all --value='!o' multi.v
+git config get --all --value=one --fixed-value multi.v
+git config get --fixed-value multi.v
+git config get --value='(' multi.v
+git config get --regexp --all --show-names 'A\.[be]'
+git config get --regexp '('
+git config get --default=5k --type=int no.such
+git config get --default=x --type=int no.such
+git config get --default=x --all no.such
+git config get --default=:(optional)/none --type=path no.such
+git config get no.such
+git config get nodot
+git config get 'a.b c'
+git config get
+git config get a b
+git config get sec.Sub.key
+git config get 'sec.Sub.Dot x.KEY'
+git config get 'sec.sub.dot x.key'
+git config get --type=color --default=red ''
+git config --get-all multi.v
+git config --get-all multi.v '^t'
+git config --get-regexp 'multi|a.y'
+git config --get-regexp --name-only 'multi|a.y'
+git config -z --get-regexp 'multi|a.y'
+git config --get --default=q no.such
+git config --get-all --default=q no.such
+git config --get a.b --fixed-value
+git config --name-only --get a.b
+git config --show-origin --get a.b
+git config --show-origin --add a.b c
+git config --get
+git config --get a b c
+# URL matching
+git config get --url=https://weak.example.com http.sslverify
+git config --get-urlmatch http.sslVerify https://good.example.com
+git config --get-urlmatch http https://weak.example.com
+git config --get-urlmatch --show-scope --bool http.SSLverify https://weak.example.com
+git config --get-urlmatch -z http https://www.example.com/path/x
+git config --get-urlmatch http.nosuch https://weak.example.com
+git config --get-urlmatch http bogus
+git config get --url=https://x --all http.y
+# colors
+git config --get-color a.col
+git config --get-color a.none 'blue ul'
+git config --get-color a.none bogus
+git config --get-color a.badcol
+known:git config --get-color a.yes
+git config --int --get-color a.col
+git config --get-colorbool color.diff
+git config --get-colorbool color.diff true
+git config --get-colorbool color.x true
+git config --get-colorbool color.x false
+git config --get-colorbool color.x
+git config --get-colorbool color.x maybe
+# set
+git config set new.key value
+git config new.key 'a # b'
+git config new.sub.key '  lead'
+git config a.b 2
+git config set multi.v x
+git config multi.v x
+git config multi.v x '^t'
+git config multi.v x '^one'
+git config set --all multi.v x
+git config set --all --value=^t multi.v x
+git config set --append multi.v x
+git config set --append --value=x multi.v x
+git config set --value=two --fixed-value multi.v x
+git config set --fixed-value multi.v x
+git config --replace-all multi.v x
+git config --replace-all multi.v x 'o$'
+git config --replace-all --fixed-value multi.v x one
+git config --fixed-value multi.v x
+git config --add multi.v x
+git config --add multi.v x y
+git config --int new.i 1M
+git config --int new.i zz
+git config --bool new.i 01
+git config --bool new.i zz
+git config --bool-or-int new.i 12
+git config --bool-or-str new.i oN
+git config --path new.i '~/x'
+git config --expiry-date new.i '1 day'
+git config --type=color new.i red
+git config --type=color new.i zz
+git config set --comment='why not' new.c 1
+git config set --comment='# hash' new.c 1
+git config set --comment="$(printf 'a\nb')" new.c 1
+git config --comment=x --get a.b
+git config set a.b
+git config set a.b=c
+git config a.b=c
+git config set 'a.b c'
+git config set a
+git config set a.b c d
+git config set nodot x
+git config set 1a.2b x
+git config set a.b_c x
+git config --file newfile x.y z
+git config --file bad x.y z
+git config --file /nonexistent/f x.y z
+git config --file - x.y z
+git config --global x.y z
+git config --worktree x.y z
+git config --blob x x.y z
+git config --global --local x.y z
+git config --global --file x x.y z
+touch .git/config.lock; git config x.y z
+# unset, sections
+git config unset a.b
+git config unset no.such
+git config unset multi.v
+git config unset --all multi.v
+git config unset --value=^t multi.v
+git config unset --all --value=^t multi.v
+git config --unset a.b
+git config --unset a.b nomatch
+git config --unset multi.v two --fixed-value
+git config --unset-all multi.v
+git config --unset-all multi.v ^t
+git config --unset 'sec.Sub.Dot x.key'
+git config rename-section a b
+git config rename-section http.https://weak.example.com http.x
+git config rename-section nosuch b
+git config rename-section a 'b c'
+git config rename-section a
+git config --rename-section multi m.u.lti
+git config remove-section a
+git config --remove-section 'sec.Sub.Dot x'
+git config --remove-section nosuch
+# usage
+git config
+git config -h
+git config get -h
+git config list -h
+git config set -h
+git config unset -h
+git config edit -h
+git config rename-section -h
+git config remove-section -h
+git config --nope
+git config list --nope
+git config --get --list
+git config a b c d
+git config edit --file -
+# outside of a repository
+cd ..; git config list
+cd ..; git config a.b c
+cd ..; git config --local a.b
+cd ..; git config --worktree a.b
+cd ..; git config --blob x a.b
+mkdir d; cd d; git config --file ../other f.x; git config --file new n.x y; git config x.y z
+unset HOME; git config --global a.b c

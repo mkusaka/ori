@@ -89,6 +89,11 @@ pub const S_IFGITLINK: u32 = 0o160000;
 /// Unknown mode (impossible combination `S_IFIFO|S_IFCHR`).
 pub const S_IFINVALID: u32 = 0o030000;
 
+/// `S_ISDIR()` for the mode of a tree entry.
+pub fn s_isdir(mode: u32) -> bool {
+    mode & S_IFMT == S_IFDIR
+}
+
 pub fn s_isgitlink(mode: u32) -> bool {
     mode & S_IFMT == S_IFGITLINK
 }
@@ -201,6 +206,8 @@ pub struct ParsedObjectPool {
     obj_hash: RefCell<Vec<Option<ObjectRef>>>,
     nr_objs: Cell<usize>,
     alloc: AllocState,
+    pub(crate) grafts: crate::commit::CommitGrafts,
+    pub(crate) shallow: crate::shallow::ShallowState,
 }
 
 fn insert_obj_hash(obj: ObjectRef, hash: &mut [Option<ObjectRef>]) {
@@ -384,7 +391,7 @@ impl Repository {
                 if commit.parse_buffer(self, &buffer, true) != 0 {
                     return None;
                 }
-                crate::commit::save_buffer(self, commit, buffer);
+                crate::commit::save_buffer(commit, buffer);
                 Some(commit.obj())
             }
             ObjectType::Tag => {

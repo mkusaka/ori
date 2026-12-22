@@ -741,11 +741,11 @@ pub fn finish_command(cmd: &mut ChildProcess) -> i32 {
     ret
 }
 
-/// Waits for a child from a signal handler.
-pub fn finish_command_in_signal(cmd: &ChildProcess) -> i32 {
-    let ret = wait_or_whine(cmd.pid, b"", true);
+/// `finish_command_in_signal()`, for a child known by its numbers.
+pub fn finish_command_in_signal(pid: i32, trace2_child_id: i32, us_start: u64) -> i32 {
+    let ret = wait_or_whine(pid, b"", true);
     if ret != -1 {
-        trace2::child_exit(cmd, ret);
+        trace2::child_exit_in_signal(pid, trace2_child_id, us_start, ret);
     }
     ret
 }

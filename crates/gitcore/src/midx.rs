@@ -15,11 +15,12 @@ use crate::object_file::git_open;
 use crate::odb::source::OdbSource;
 use crate::odb::source_packed::OdbSourcePacked;
 use crate::packfile::{PackEntry, PackedGit, for_each_file_in_pack_dir, for_each_file_in_pack_subdir};
-use crate::packs_pending::{start_delayed_progress, start_sparse_progress};
 use crate::parse::git_env_bool;
 use crate::progress::Progress;
+use crate::progress::{start_delayed_progress, start_sparse_progress};
 use crate::repository::Repository;
 use crate::stdio::Stream;
+use crate::trace2;
 use crate::usage::{b, errno, set_errno};
 use crate::wrapper::{close, fstat, is_missing_file_error, rmdir, stat, unlink};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -256,6 +257,9 @@ fn load_multi_pack_index_one(source: &'static OdbSourcePacked, midx_name: &[u8])
         pack_names.push(name);
     }
 
+    let r = Some(source.base().odb.repo);
+    trace2::data_intmax("midx", r, "load/num_packs", i64::from(num_packs));
+    trace2::data_intmax("midx", r, "load/num_objects", i64::from(num_objects));
     Some(MultiPackIndex {
         source,
         data,

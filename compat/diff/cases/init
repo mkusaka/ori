@@ -1,0 +1,24 @@
+git init
+git init -q
+git init -b trunk d/e
+git init --bare
+git init --bare --shared=group x.git
+git init --shared=0660 x
+git init --template=../repo/tmpl x
+git init --template= x
+git init --separate-git-dir=gd wt
+git init --object-format=sha256 x
+git init --object-format=md5 x
+git init --ref-format=reftable x
+git init --ref-format=nope x
+git init && git init
+git init && git init -b other
+git init -b 'bad..name' x
+git -c init.defaultBranch=conf init x
+git -c core.logAllRefUpdates=always init x
+GIT_DIR=here.git git init
+GIT_DIR=here.git GIT_WORK_TREE=there git init
+GIT_DEFAULT_HASH=sha256 git init x
+git init a b
+git init --separate-git-dir=gd --bare
+git init -h
