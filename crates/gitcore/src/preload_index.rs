@@ -4,6 +4,7 @@
 
 use crate::parse::git_env_bool;
 use crate::pathspec::Pathspec;
+use crate::pathspec::ce_path_match;
 use crate::progress::start_delayed_progress;
 use crate::read_cache::*;
 use crate::repository::Repository;
@@ -91,7 +92,7 @@ impl IndexState {
         let entries = self.entries().to_vec();
         let matched: Option<Vec<bool>> = pathspec
             .filter(|ps| !ps.items.is_empty())
-            .map(|ps| entries.iter().map(|ce| self.ce_path_match(ce, ps, None)).collect());
+            .map(|ps| entries.iter().map(|ce| ce_path_match(self, ce, ps, None) != 0).collect());
         // SAFETY: isatty() only inspects the descriptor.
         let show_progress = refresh_flags & REFRESH_PROGRESS != 0 && unsafe { libc::isatty(2) } != 0;
         let mut pd = show_progress.then(|| start_delayed_progress(self.repo, "Refreshing index", nr as u64));

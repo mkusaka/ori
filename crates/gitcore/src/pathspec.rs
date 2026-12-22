@@ -3,14 +3,15 @@
 
 use crate::abspath::absolute_path;
 use crate::attr::{AttrCheck, AttrValue, git_attr, git_check_attr};
+use crate::cache_entry::CacheEntry;
 use crate::cstdlib::{at, c_str, strtol};
 use crate::ctype::{is_pathspec_magic, isalnum};
 use crate::dir::{
     match_pathspec, no_wildcard, path_in_cone_mode_sparse_checkout, path_in_sparse_checkout, simple_length,
 };
 use crate::parse::git_env_bool;
-use crate::pending::{CacheEntry, IndexState};
 use crate::quote::unquote_c_style;
+use crate::read_cache::IndexState;
 use crate::repository::the_repository;
 use crate::setup::prefix_path_gently;
 use crate::strbuf;
@@ -167,7 +168,7 @@ pub fn add_pathspec_matches_against_index(
         return;
     }
     for i in 0..istate.nr() {
-        let ce = istate.entry(i);
+        let ce = istate.ce(i);
         if sw_action == PsSkipWorktreeAction::Ignore
             && (ce.skip_worktree() || !path_in_sparse_checkout(ce.name(), istate))
         {
@@ -190,7 +191,7 @@ pub fn find_pathspecs_matching_against_index(
 pub fn find_pathspecs_matching_skip_worktree(pathspec: &Pathspec, istate: &IndexState) -> Vec<u8> {
     let mut seen = vec![0; pathspec.nr()];
     for i in 0..istate.nr() {
-        let ce = istate.entry(i);
+        let ce = istate.ce(i);
         if ce.skip_worktree() || !path_in_sparse_checkout(ce.name(), istate) {
             ce_path_match(istate, &ce, pathspec, Some(&mut seen));
         }
@@ -637,7 +638,7 @@ pub fn pathspec_needs_expanded_index(istate: &IndexState, pathspec: &Pathspec) -
             {
                 return false;
             }
-            (0..istate.nr()).map(|pos| istate.entry(pos)).filter(CacheEntry::is_sparse_dir).any(|ce| {
+            (0..istate.nr()).map(|pos| istate.ce(pos)).filter(|ce| ce.is_sparse_dir()).any(|ce| {
                 let name = ce.name();
                 // Either the sparse directory is the first component of the
                 // pathspec, or the part before the wildcard is shorter and the

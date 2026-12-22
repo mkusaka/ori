@@ -1,6 +1,7 @@
 //! The part of the index that remembers which files a file system monitor has not
 //! seen changing. Ported from fsmonitor.c and fsmonitor.h.
 
+use crate::dir::{add_untracked_cache, untracked_cache_invalidate_path, untracked_cache_invalidate_trimmed_path};
 use crate::ewah::EwahBitmap;
 use crate::fsmonitor_ipc;
 use crate::fsmonitor_settings::{FsmonitorMode, FsmonitorReason};
@@ -218,7 +219,7 @@ impl IndexState {
         // spelling to invalidate the untracked-cache.  So we may not need to do
         // this.  For now, I'm going to be conservative and always do it; we can
         // revisit this later.
-        self.untracked_cache_invalidate_trimmed_path(ce.name(), false);
+        untracked_cache_invalidate_trimmed_path(self, ce.name(), false);
         invalidate_ce_fsm(&ce);
         1
     }
@@ -262,7 +263,7 @@ impl IndexState {
         // unqualified (no trailing slash hint in the FSEvent), it may refer to a
         // file or directory. So we should not assume one or the other and should
         // always let the untracked cache decide what needs to invalidated.
-        self.untracked_cache_invalidate_trimmed_path(name, false);
+        untracked_cache_invalidate_trimmed_path(self, name, false);
 
         if let Ok(pos) = pos {
             // An exact match on a tracked file. We assume that we do not need to
@@ -314,7 +315,7 @@ impl IndexState {
         // whether or not we find an exact match for it in the index or find it to
         // be proper prefix of one or more files in the index), since the FSEvent
         // is hinting that there may be changes on or within the directory.
-        self.untracked_cache_invalidate_trimmed_path(name, false);
+        untracked_cache_invalidate_trimmed_path(self, name, false);
 
         // Mark all entries for the folder invalid
         let (Ok(pos) | Err(pos)) = pos;
@@ -542,7 +543,7 @@ impl IndexState {
         }
         // reset the untracked cache
         if self.untracked.borrow().is_some() {
-            self.add_untracked_cache();
+            add_untracked_cache(self);
             if let Some(untracked) = &*self.untracked.borrow() {
                 untracked.use_fsmonitor.set(true);
             }
@@ -621,7 +622,7 @@ impl IndexState {
     pub fn mark_fsmonitor_invalid(&self, ce: &CacheEntry) {
         if self.repo.fsmonitor_mode() > FsmonitorMode::Disabled {
             ce.clear_flags(CE_FSMONITOR_VALID);
-            self.untracked_cache_invalidate_path(ce.name(), true);
+            untracked_cache_invalidate_path(self, ce.name(), true);
             trace_printf_key!(&TRACE_FSMONITOR, "mark_fsmonitor_invalid '{}'", b(ce.name()));
         }
     }

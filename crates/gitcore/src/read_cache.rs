@@ -14,10 +14,10 @@ mod pending;
 
 pub use crate::cache_entry::*;
 pub use disk::{COMMIT_LOCK, SKIP_IF_UNCHANGED, VERIFY_CE_ORDER, VERIFY_INDEX_CHECKSUM, set_alternate_index_output};
-pub(crate) use pending::match_pathspec;
-pub use pending::{PatternList, PatternMatch, UntrackedCache};
 
 use crate::cache_tree::CacheTree;
+use crate::convert::would_convert_to_git;
+use crate::dir::{PatternList, UntrackedCache, untracked_cache_add_to_index, untracked_cache_remove_from_index};
 use crate::environment::ASSUME_UNCHANGED;
 use crate::ewah::EwahBitmap;
 use crate::hash::ObjectId;
@@ -29,6 +29,7 @@ use crate::object::{
 use crate::odb::OBJECT_INFO_FOR_PREFETCH;
 use crate::path::{is_ntfs_dotgit, is_ntfs_dotgitmodules};
 use crate::pathspec::Pathspec;
+use crate::pathspec::ce_path_match;
 use crate::progress::start_delayed_progress;
 use crate::promisor_remote::promisor_remote_get_direct;
 use crate::refs::repo_resolve_gitlink_ref;
@@ -42,7 +43,7 @@ use crate::trace2;
 use crate::usage::{b, errno};
 use crate::utf8::{is_hfs_dotgit, is_hfs_dotgitmodules};
 use crate::wrapper::{Stat, lstat};
-use pending::{INDEX_RENORMALIZE, INDEX_WRITE_OBJECT};
+pub use pending::*;
 use std::cell::{Cell, Ref, RefCell};
 use std::cmp::Ordering;
 use std::rc::Rc;
@@ -159,7 +160,7 @@ pub struct IndexState {
     /// The checksum of the file, or null.
     pub oid: Cell<ObjectId>,
     pub file_stat: Cell<StatData>,
-    pub untracked: RefCell<Option<Box<UntrackedCache>>>,
+    pub untracked: RefCell<Option<Rc<UntrackedCache>>>,
     pub fsmonitor_last_update: RefCell<Option<Vec<u8>>>,
     pub fsmonitor_dirty: RefCell<Option<EwahBitmap>>,
     pub sparse_checkout_patterns: RefCell<Option<Rc<PatternList>>>,
@@ -655,7 +656,7 @@ impl IndexState {
 
     fn ce_compare_data(&self, ce: &CacheEntry, st: &Stat) -> bool {
         let fd = crate::object_file::git_open(ce.name());
-        fd < 0 || self.index_fd(fd, st, ce.name(), 0).is_none_or(|oid| oid != ce.oid())
+        fd < 0 || index_fd(self, fd, st, ObjectType::Blob, Some(ce.name()), 0).is_none_or(|oid| oid != ce.oid())
     }
 
     fn ce_modified_check_fs(&self, ce: &CacheEntry, st: &Stat) -> u32 {
@@ -755,7 +756,7 @@ impl IndexState {
         // ie_match_stat() already said it is different, then we know it is.
         if changed & DATA_CHANGED != 0
             && (ce.is_gitlink() || ce.stat_data.get().size != 0)
-            && !(u32::from(st.st_mode) & S_IFMT == S_IFREG && self.would_convert_to_git(ce.name()))
+            && !(u32::from(st.st_mode) & S_IFMT == S_IFREG && would_convert_to_git(Some(self), ce.name()))
         {
             return changed;
         }
@@ -857,11 +858,6 @@ impl IndexState {
         }
     }
 
-    /// `ce_path_match()`
-    pub fn ce_path_match(&self, ce: &CacheEntry, pathspec: &Pathspec, seen: Option<&mut [u8]>) -> bool {
-        match_pathspec(self, pathspec, ce.name(), 0, seen, ce.mode() & S_IFMT == S_IFDIR || ce.is_gitlink())
-    }
-
     // Changing entries
 
     /// `set_index_entry()` once the entry is in place.
@@ -892,7 +888,7 @@ impl IndexState {
         new.index.set(0);
 
         self.cache_tree_invalidate_path(old.name());
-        self.untracked_cache_remove_from_index(old.name());
+        untracked_cache_remove_from_index(self, old.name());
         self.remove_entry_at(nr);
 
         // Refresh the new index entry. Using 'refresh_cache_entry' ensures we
@@ -931,7 +927,7 @@ impl IndexState {
         for ce in &removed {
             if invalidate {
                 self.cache_tree_invalidate_path(ce.name());
-                self.untracked_cache_remove_from_index(ce.name());
+                untracked_cache_remove_from_index(self, ce.name());
             }
             self.remove_name_hash(ce);
             self.save_or_free_index_entry(ce);
@@ -943,7 +939,7 @@ impl IndexState {
     pub fn remove_file(&self, path: &[u8]) {
         let (Ok(pos) | Err(pos)) = self.name_pos(path);
         self.cache_tree_invalidate_path(path);
-        self.untracked_cache_remove_from_index(path);
+        untracked_cache_remove_from_index(self, path);
         while self.get(pos).is_some_and(|ce| ce.name() == path) {
             self.remove_entry_at(pos);
         }
@@ -1048,7 +1044,7 @@ impl IndexState {
         if intent_only {
             set_object_name_for_intent_to_add_entry(&ce);
         } else {
-            match self.index_path(path, st, hash_flags) {
+            match index_path(self, path, st, hash_flags) {
                 Some(oid) => ce.set_oid(&oid),
                 None => {
                     error!("unable to index file '{}'", b(path));
@@ -1252,7 +1248,7 @@ impl IndexState {
         };
 
         if !keep_cache_tree {
-            self.untracked_cache_add_to_index(ce.name());
+            untracked_cache_add_to_index(self, ce.name());
         }
 
         // Inserting a merged entry ("stage 0") into the index will always
@@ -1365,7 +1361,7 @@ impl IndexState {
                 continue;
             }
 
-            let filtered = pathspec.is_some_and(|ps| !self.ce_path_match(&ce, ps, seen.as_deref_mut()));
+            let filtered = pathspec.is_some_and(|ps| ce_path_match(self, &ce, ps, seen.as_deref_mut()) == 0);
 
             if ce.stage() != 0 {
                 while self.get(i).is_some_and(|other| other.same_name(&ce)) {

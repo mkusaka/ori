@@ -4,6 +4,7 @@
 use crate::advice::Advice;
 use crate::cache_tree::{CacheTree, WRITE_TREE_MISSING_OK};
 use crate::config::repo_config_set_worktree_gently;
+use crate::dir::{PatternList, PatternMatch, path_in_sparse_checkout, sparse_checkout_patterns};
 use crate::hash::ObjectId;
 use crate::object::{S_IFDIR, s_isdir};
 use crate::parse::git_env_bool;
@@ -129,7 +130,7 @@ impl IndexState {
         // Is the current path outside of the sparse cone? Then check if the
         // region can be replaced by a sparse directory entry (everything is
         // sparse and merged).
-        if !self.path_in_sparse_checkout(ct_path)
+        if !path_in_sparse_checkout(ct_path, self)
             && entries.iter().all(|ce| ce.stage() == 0 && !ce.is_gitlink() && ce.skip_worktree())
         {
             out.push(self.construct_sparse_dir_entry(ct_path, ct));
@@ -179,15 +180,12 @@ impl IndexState {
                 return false;
             }
         }
-        if self.init_sparse_checkout_patterns() {
-            return false;
-        }
         // We need cone-mode patterns to use sparse-index. If a user edits their
         // sparse-checkout file manually, then we can detect during parsing that
         // they are not actually using cone-mode patterns and hence we need to
         // abort this conversion _without error_. Warnings already exist in the
         // pattern parsing to inform the user of their bad patterns.
-        self.sparse_checkout_patterns.borrow().as_ref().is_some_and(|pl| pl.use_cone_patterns)
+        sparse_checkout_patterns(self).is_some_and(|pl| pl.use_cone_patterns)
     }
 
     /// The entries have changed so much that the monitor has to start again.
@@ -267,7 +265,7 @@ impl IndexState {
                 // expand every directory at root at least one level deep instead
                 // of using sparse directory entries.
                 name.extend_from_slice(b"/-");
-                if pl.path_matches(&name, self) != PatternMatch::NotMatched {
+                if pl.path_matches(&name, 0, &mut { libc::DT_DIR }, self) != PatternMatch::NotMatched {
                     return ReadTree::Recurse;
                 }
                 // The path "{base}{path}/" is a sparse directory. Create the
@@ -341,7 +339,9 @@ impl IndexState {
         for ce in entries {
             if ce.is_sparse_dir() {
                 // We now have a sparse directory entry. Should we expand?
-                if pl.is_none_or(|pl| pl.path_matches(ce.name(), self) != PatternMatch::NotMatched) {
+                if pl.is_none_or(|pl| {
+                    pl.path_matches(ce.name(), 0, &mut { libc::DT_DIR }, self) != PatternMatch::NotMatched
+                }) {
                     if !ce.skip_worktree() {
                         warning!("index entry is a directory, but not sparse ({:08x})", ce.flags());
                     }

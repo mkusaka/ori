@@ -15,8 +15,9 @@ use crate::hash::ObjectId;
 use crate::object::{ObjectType, S_IFGITLINK, canon_mode};
 use crate::parse::git_env_bool;
 use crate::path::repo_git_path;
-use crate::pending::{IndexState, repo_get_oid_treeish};
+use crate::pending::repo_get_oid_treeish;
 use crate::quote::unquote_c_style;
+use crate::read_cache::IndexState;
 use crate::refs::repo_resolve_gitlink_ref;
 use crate::repository::the_repository;
 use crate::setup::have_repository;
@@ -462,7 +463,7 @@ fn read_attr_from_index(istate: Option<&IndexState>, path: &[u8], flags: u32) ->
         && let Err(pos) = istate.name_pos_sparse(path)
         && pos > 0
     {
-        let ce = istate.entry(pos - 1);
+        let ce = istate.ce(pos - 1);
         if ce.is_sparse_dir()
             && let Some(relative_path) = path.strip_prefix(ce.name())
         {
@@ -703,7 +704,7 @@ fn default_attr_source() -> Option<&'static ObjectId> {
 fn builtin_object_mode_attr(istate: Option<&IndexState>, path: &[u8]) -> AttrValue {
     let index_mode = || {
         let istate = istate.unwrap_or_else(|| BUG!("the attribute builtin_objectmode needs an index"));
-        istate.name_pos(path).ok().map(|pos| istate.entry(pos).mode())
+        istate.name_pos(path).ok().map(|pos| istate.ce(pos).mode())
     };
     let mode = if direction() == GitAttrDirection::Checkin {
         let Some(st) = lstat(path) else { die_errno!("unable to stat '{}'", b(path)) };
