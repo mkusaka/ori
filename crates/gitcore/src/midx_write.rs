@@ -1,36 +1,49 @@
 //! Writing, expiring and repacking multi-pack indices. Ported from midx-write.c.
 
+use crate::alloc::{CommitRef, ObjectRef};
 use crate::chunk_format::{ChunkWriter, oid_version};
+use crate::commit::{compare_commits_by_commit_date, list_iter};
 use crate::csum_file::{CSUM_FSYNC, CSUM_HASH_IN_STREAM, Hashfile};
 use crate::environment::FSYNC_COMPONENT_PACK_METADATA;
 use crate::hash::{HashAlgo, ObjectId};
+use crate::hash_lookup::oid_pos;
+use crate::hex::parse_oid_hex;
 use crate::lockfile::{LOCK_DIE_ON_ERROR, LockFile};
 use crate::midx::{
     MIDX_CHUNK_ALIGNMENT, MIDX_CHUNK_BITMAPPED_PACKS_WIDTH, MIDX_CHUNK_OFFSET_WIDTH, MIDX_CHUNKID_BITMAPPEDPACKS,
     MIDX_CHUNKID_LARGEOFFSETS, MIDX_CHUNKID_OBJECTOFFSETS, MIDX_CHUNKID_OIDFANOUT, MIDX_CHUNKID_OIDLOOKUP,
     MIDX_CHUNKID_PACKNAMES, MIDX_CHUNKID_REVINDEX, MIDX_EXT_BITMAP, MIDX_EXT_MIDX, MIDX_EXT_REV,
     MIDX_LARGE_OFFSET_NEEDED, MIDX_PROGRESS, MIDX_SIGNATURE, MIDX_VERSION_V1, MIDX_VERSION_V2, MIDX_WRITE_BITMAP,
-    MIDX_WRITE_COMPACT, MIDX_WRITE_INCREMENTAL, MIDX_WRITE_NO_CHAIN, MIDX_WRITE_REV_INDEX, MultiPackIndex,
-    clear_incremental_midx_files_ext, clear_midx_files_ext, cmp_idx_or_pack_name, get_midx_chain_filename,
-    get_midx_filename, get_midx_filename_ext, get_split_midx_filename_ext, load_multi_pack_index,
+    MIDX_WRITE_BITMAP_HASH_CACHE, MIDX_WRITE_BITMAP_LOOKUP_TABLE, MIDX_WRITE_COMPACT, MIDX_WRITE_INCREMENTAL,
+    MIDX_WRITE_NO_CHAIN, MIDX_WRITE_REV_INDEX, MultiPackIndex, clear_incremental_midx_files_ext, clear_midx_files_ext,
+    cmp_idx_or_pack_name, get_midx_chain_filename, get_midx_filename, get_midx_filename_ext,
+    get_split_midx_filename_ext, load_multi_pack_index,
 };
 use crate::object_file::finalize_object_file;
 use crate::odb::source::OdbSource;
 use crate::odb::source_packed::OdbSourcePacked;
-use crate::pack_bitmap::midx_bitmap_exists;
+use crate::oidset::OidSet;
+use crate::pack_bitmap::{
+    BITMAP_OPT_HASH_CACHE, BITMAP_OPT_LOOKUP_TABLE, NEEDS_BITMAP, bitmap_is_preferred_refname, prepare_midx_bitmap_git,
+};
+use crate::pack_bitmap_write::BitmapWriter;
+use crate::pack_objects::PackingData;
 use crate::pack_write::{WRITE_REV, write_rev_file_order};
-use crate::packfile::{PackedGit, for_each_file_in_pack_dir, unlink_pack_path};
+use crate::packfile::{PackedGit, for_each_file_in_pack_dir, repo_packs, unlink_pack_path};
 use crate::parse::git_env_bool;
 use crate::path::{adjust_shared_perm, safe_create_leading_directories};
+use crate::prio_queue::PrioQueue;
 use crate::progress::{Progress, start_delayed_progress};
+use crate::refs::{REF_ISBROKEN, REF_ISSYMREF, get_main_ref_store};
 use crate::repository::Repository;
 use crate::run_command::{ChildProcess, finish_command, start_command};
 use crate::stdio::Stream;
+use crate::strbuf;
 use crate::string_list::StringList;
 use crate::tempfile::{Tempfile, mks_tempfile_sm};
 use crate::trace2;
 use crate::usage::{b, errno};
-use crate::wrapper::{link, unlink};
+use crate::wrapper::{link, unlink, xfopen_read};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -779,7 +792,7 @@ fn write_midx_with_context<'a>(
             && !ctx.midx_needs_update(&midx)
         {
             let want_bitmap = opts.flags & MIDX_WRITE_BITMAP != 0;
-            if !want_bitmap || midx_bitmap_exists(&midx) {
+            if prepare_midx_bitmap_git(&midx).is_some() || !want_bitmap {
                 // The correct MIDX already exists, and so does a
                 // corresponding bitmap (or one wasn't requested).
                 if !want_bitmap {
@@ -962,7 +975,10 @@ fn write_midx_with_context<'a>(
     }
 
     if opts.flags & MIDX_WRITE_BITMAP != 0 {
-        write_midx_bitmap(ctx, &midx_hash, opts.refs_snapshot, opts.flags);
+        if !write_midx_bitmap(ctx, &midx_hash, opts) {
+            error!("could not write multi-pack bitmap");
+            return None;
+        }
     }
 
     if ctx.num_multi_pack_indexes_before == u32::MAX {
@@ -1018,9 +1034,150 @@ fn write_midx_with_context<'a>(
     Some(())
 }
 
-/// Selecting the commits needs revision.c, list-objects.c and refs.c.
-fn write_midx_bitmap(_ctx: &WriteMidxContext<'_>, midx_hash: &ObjectId, _refs_snapshot: Option<&[u8]>, _flags: u32) {
-    die!("not ported: writing the bitmap of the multi-pack-index {}", midx_hash);
+/// The tips to select commits from, with those of `pack.preferBitmapTips` marked.
+fn bitmap_tips(r: &'static Repository, refs_snapshot: Option<&[u8]>) -> Vec<CommitRef> {
+    let mut tips = Vec::new();
+    let mut add = |object: ObjectRef, preferred: bool| {
+        if preferred {
+            object.set_flags(NEEDS_BITMAP);
+        }
+        // handle_commit()
+        let mut object = object;
+        while let Some(tag) = object.as_tag() {
+            let (oid, needs_bitmap) = (tag.tagged_oid(), object.has(NEEDS_BITMAP));
+            object = r.parse_object(&oid).unwrap_or_else(|| die!("bad object {}", oid));
+            if needs_bitmap {
+                object.set_flags(NEEDS_BITMAP);
+            }
+        }
+        tips.extend(object.as_commit());
+    };
+    if let Some(refs_snapshot) = refs_snapshot {
+        // read_refs_snapshot()
+        let mut f = xfopen_read(refs_snapshot);
+        let mut line = Vec::new();
+        while strbuf::getline(&mut line, &mut f) {
+            let preferred = line.starts_with(b"+");
+            let Some((oid, end)) = parse_oid_hex(&line[usize::from(preferred)..], r.hash_algo()) else {
+                die!("could not parse line: {}", b(&line));
+            };
+            if !end.is_empty() {
+                die!("malformed line: {}", b(&line));
+            }
+            add(r.parse_object_or_die(&oid, None), preferred);
+        }
+        f.close();
+    } else {
+        // add_ref_to_pending()
+        get_main_ref_store(r).for_each_ref(&mut |ref_| {
+            if ref_.flags & REF_ISSYMREF != 0 && ref_.flags & REF_ISBROKEN != 0 {
+                warning!("symbolic ref is dangling: {}", b(ref_.name));
+                return 0;
+            }
+            let oid = ref_.get_peeled_oid(r).unwrap_or(ref_.oid);
+            let object = r.parse_object_or_die(&oid, Some(ref_.name));
+            if object.as_commit().is_some() {
+                add(object, bitmap_is_preferred_refname(r, ref_.name));
+            }
+            0
+        });
+    }
+    tips
+}
+
+/// `find_commits_for_midx_bitmap()`. In C, this is a revision walk that excludes
+/// promisor objects; it is done here without revision.c for repositories that
+/// have none.
+fn find_commits_for_midx_bitmap(ctx: &WriteMidxContext<'_>, refs_snapshot: Option<&[u8]>) -> Vec<CommitRef> {
+    let r = ctx.repo;
+    trace2::region_enter("midx", "find_commits_for_midx_bitmap", Some(r));
+    if repo_packs(r).iter().any(|p| p.pack_promisor.get()) {
+        die!("not ported: excluding promisor objects from a walk (revision.c)");
+    }
+    let tips = bitmap_tips(r, refs_snapshot);
+    r.fetch_if_missing.set(false);
+    let mut commits = Vec::new();
+    let mut seen = OidSet::default();
+    let mut queue = PrioQueue::new(|a: &CommitRef, b: &CommitRef| compare_commits_by_commit_date(*a, *b));
+    let mut put = |queue: &mut PrioQueue<'_, CommitRef>, c: CommitRef| {
+        if seen.insert(c.object.oid) {
+            queue.put(c);
+        }
+    };
+    for tip in tips {
+        put(&mut queue, tip);
+    }
+    while let Some(c) = queue.get() {
+        for p in list_iter(c.parents()) {
+            if p.parse(r) != 0 {
+                die!("Failed to traverse parents of commit {}", c.object.oid);
+            }
+            put(&mut queue, p);
+        }
+        // bitmap_show_commit()
+        if oid_pos(&c.object.oid, ctx.entries.len(), |i| ctx.entries[i].oid).is_ok() {
+            commits.push(c);
+        }
+    }
+    trace2::region_leave("midx", "find_commits_for_midx_bitmap", Some(r));
+    commits
+}
+
+fn prepare_midx_packing_data(ctx: &WriteMidxContext<'_>) -> PackingData {
+    trace2::region_enter("midx", "prepare_midx_packing_data", Some(ctx.repo));
+    let mut pdata = PackingData::new(ctx.repo);
+    for &pos in &ctx.pack_order {
+        let from = &ctx.entries[pos as usize];
+        let to = pdata.alloc(&from.oid);
+        pdata.set_in_pack(to, ctx.info[ctx.midx_pack_perm(from.pack_int_id) as usize].p);
+    }
+    trace2::region_leave("midx", "prepare_midx_packing_data", Some(ctx.repo));
+    pdata
+}
+
+fn write_midx_bitmap(ctx: &mut WriteMidxContext<'_>, midx_hash: &ObjectId, opts: &WriteMidxOpts<'_>) -> bool {
+    if ctx.entries.is_empty() {
+        BUG!("cannot write a bitmap without any objects");
+    }
+    let mut pdata = prepare_midx_packing_data(ctx);
+    let commits = find_commits_for_midx_bitmap(ctx, opts.refs_snapshot);
+    // The previous steps translated the information from
+    // 'entries' into information suitable for constructing
+    // bitmaps. We no longer need that array, so clear it to
+    // reduce memory pressure.
+    ctx.entries = Vec::new();
+
+    trace2::region_enter("midx", "write_midx_bitmap", Some(ctx.repo));
+    let mut options = 0;
+    if opts.flags & MIDX_WRITE_BITMAP_HASH_CACHE != 0 {
+        options |= BITMAP_OPT_HASH_CACHE;
+    }
+    if opts.flags & MIDX_WRITE_BITMAP_LOOKUP_TABLE != 0 {
+        options |= BITMAP_OPT_LOOKUP_TABLE;
+    }
+
+    let mut writer = BitmapWriter::new(ctx.repo, ctx.base_midx.clone().filter(|_| ctx.incremental));
+    writer.show_progress(opts.flags & MIDX_PROGRESS != 0);
+    // The objects of pdata are already in MIDX order; c.f., midx_pack_order()
+    // for the definition of this order.
+    let mut index: Vec<usize> = (0..pdata.objects.len()).collect();
+    writer.build_type_index(&mut pdata, &index);
+
+    // finish() expects objects in lex order, but pack_order
+    // gives us exactly that. use it directly instead of re-sorting the
+    // array.
+    for (i, &pos) in ctx.pack_order.iter().enumerate() {
+        index[pos as usize] = i;
+    }
+
+    writer.select_commits(&pdata, commits);
+    let ok = writer.build(&mut pdata);
+    if ok {
+        writer.set_checksum(midx_hash);
+        writer.finish(&pdata, &index, &ctx.sibling_path(midx_hash, MIDX_EXT_BITMAP), options);
+    }
+    trace2::region_leave("midx", "write_midx_bitmap", Some(ctx.repo));
+    ok
 }
 
 /// `write_midx_file()`: covers all packs. The functions that write return 0 on
