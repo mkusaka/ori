@@ -10,6 +10,8 @@ pub mod usage;
 pub mod stdio;
 #[macro_use]
 pub mod strbuf;
+pub mod submodule;
+pub mod submodule_config;
 #[macro_use]
 pub mod path;
 #[macro_use]

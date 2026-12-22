@@ -1690,40 +1690,6 @@ fn register_ref_store_map(map: &RefStoreMap, type_: &str, refs: Refs, name: &[u8
     }
 }
 
-/// `validate_submodule_path()` of submodule.c: no component may be a symbolic
-/// link. Missing ones are allowed.
-fn validate_submodule_path(path: &[u8]) -> bool {
-    let is_link = |p: &[u8]| crate::wrapper::lstat(p).is_some_and(|st| crate::wrapper::s_islnk(st.st_mode));
-    for (i, _) in path.iter().enumerate().filter(|(_, c)| **c == b'/') {
-        if is_link(&path[..i]) {
-            let p = b(&path[..i]);
-            error!("expected '{}' in submodule path '{}' not to be a symbolic link", p, p);
-            return false;
-        }
-    }
-    if is_link(path) {
-        error!("expected submodule path '{}' not to be a symbolic link", b(path));
-        return false;
-    }
-    true
-}
-
-/// `submodule_to_gitdir()` of submodule.c. Placeholder: finding a repository in
-/// the `modules` directory by the name of the submodule is not ported.
-pub(crate) fn submodule_to_gitdir(_repo: &'static Repository, submodule: &[u8]) -> Option<Vec<u8>> {
-    if !validate_submodule_path(submodule) {
-        crate::stdio::exit(128);
-    }
-    let mut dot_git = submodule.to_vec();
-    crate::strbuf::complete(&mut dot_git, b'/');
-    dot_git.extend_from_slice(b".git");
-    let gitdir = crate::setup::read_gitfile(&dot_git).unwrap_or(dot_git);
-    if !crate::setup::is_git_directory(&gitdir) {
-        die!("not ported: finding the git directory of the submodule '{}'", b(submodule));
-    }
-    Some(gitdir)
-}
-
 /// The read-only store of the submodule at `submodule`, or `None` if there is
 /// no such repository.
 pub fn repo_get_submodule_ref_store(repo: &'static Repository, submodule: &[u8]) -> Option<Refs> {
@@ -1740,14 +1706,8 @@ pub fn repo_get_submodule_ref_store(repo: &'static Repository, submodule: &[u8])
     if !crate::setup::is_nonbare_repository_dir(submodule) {
         return None;
     }
-    let gitdir = submodule_to_gitdir(repo, submodule)?;
-    // repo_submodule_init()
-    let in_worktree = |rel: &[u8]| crate::path::repo_worktree_path(repo, rel);
-    let subrepo = in_worktree(&[submodule, b"/.git"].concat())
-        .and_then(|dir| Repository::open(&dir, in_worktree(submodule).as_deref()))
-        .unwrap_or_else(|| die!("not ported: opening the submodule '{}' by its name", b(submodule)));
-    let prefix = repo.submodule_prefix.get().unwrap_or_default();
-    subrepo.submodule_prefix.set(Some(crate::repository::leak([prefix, submodule, b"/"].concat())));
+    let gitdir = crate::submodule::submodule_to_gitdir(repo, submodule)?;
+    let subrepo = Repository::submodule_init(repo, submodule, None)?;
     let format = subrepo.ref_storage_format.get();
     let refs = ref_store_backend_init(format, subrepo, &gitdir, REF_STORE_READ | REF_STORE_ODB);
     register_ref_store_map(&repo.submodule_ref_stores, "submodule", refs, submodule);

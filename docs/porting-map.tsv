@@ -39,7 +39,7 @@ t/unit-tests/u-string-list.c	gitcore::string_list tests	ported
 path.c	gitcore::path	ported (submodule paths take the resolved git directory)
 config.c	gitcore::config	ported (blobs wait for the object database)
 environment.c	gitcore::environment	ported
-repository.c	gitcore::repository	partial (submodule_init, read_index pending)
+repository.c	gitcore::repository	ported
 repo-settings.c	gitcore::repository	ported
 setup.c	gitcore::setup	ported
 tempfile.c	gitcore::tempfile	ported
@@ -55,11 +55,11 @@ copy.c	gitcore::copy	ported
 version.c	gitcore::version	ported
 compat/precompose_utf8.c	gitcore::precompose_utf8	ported
 trace2.c	gitcore::trace2	ported
-refs.c	gitcore::refs	ported (submodules by name pending)
+refs.c	gitcore::refs	ported
 odb.c	gitcore::odb	ported
 object-name.c	gitcore::object_name	ported (upstream branches of remote.c and descriptions of ambiguous commits pending)
 object.c	gitcore::object	ported
-dir.c	gitcore::dir	ported (nested submodules in connect_work_tree_and_git_dir() for submodule-config.c)
+dir.c	gitcore::dir	ported
 reftable/basics.c	gitcore::reftable::basics	ported
 reftable/block.c	gitcore::reftable::block	ported
 reftable/blocksource.c	gitcore::reftable::blocksource	ported
@@ -186,7 +186,7 @@ attr.c	gitcore::attr	ported
 convert.c	gitcore::convert	ported
 merge-ll.c	gitcore::merge_ll	ported
 userdiff.c	gitcore::userdiff	ported (textconv caching waits for notes-cache.c)
-diff.c	gitcore::diff	partial (submodule formats, submodule.<name>.ignore and notes cache of textconv pending)
+diff.c	gitcore::diff	partial (--submodule=log with commits to list and notes cache of textconv pending)
 diffcore-break.c	gitcore::diffcore_break	ported
 diffcore-order.c	gitcore::diffcore_order	ported
 diffcore-pickaxe.c	gitcore::diffcore_pickaxe	ported
@@ -222,7 +222,7 @@ list-objects-filter-options.c	gitcore::list_objects_filter_options	ported
 diff-no-index.c	gitcore::diff_no_index	ported
 builtin/diff.c	gitcore::builtin::diff	partial (only --no-index)
 refs/reftable-backend.c	gitcore::refs::reftable_backend	ported
-fsck.c	gitcore::fsck	ported (with private copies of the checks of submodule-config.c)
+fsck.c	gitcore::fsck	ported
 protocol.c	gitcore::protocol	ported
 protocol-caps.c	gitcore::protocol_caps	ported
 connected.c	gitcore::connected	ported (the transport hands over the lock file of a self-contained pack)
@@ -239,3 +239,5 @@ prompt.c	gitcore::prompt	ported
 http.c	githttp::http	ported
 git-curl-compat.h	githttp::curl	ported (looks at the libcurl that is running)
 rerere.c	gitcore::rerere	ported
+submodule-config.c	gitcore::submodule_config	ported
+submodule.c	gitcore::submodule	partial (finding the submodules changed in a range of commits and --submodule=log wait for revision.c)

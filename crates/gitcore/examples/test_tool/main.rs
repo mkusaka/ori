@@ -16,6 +16,7 @@ mod refs;
 mod run_command;
 mod shallow;
 mod simple_ipc;
+mod submodule;
 mod trace2;
 
 use gitcore::string_list::StringList;
@@ -68,6 +69,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("shallow", shallow::cmd_shallow),
     ("simple-ipc", simple_ipc::cmd_simple_ipc),
     ("string-list", cmd_string_list),
+    ("submodule", submodule::cmd_submodule),
     ("trace2", trace2::cmd_trace2),
     ("update-ref", refs::cmd_update_ref),
     ("worktree", refs::cmd_worktree),

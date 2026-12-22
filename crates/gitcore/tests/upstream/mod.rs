@@ -47,7 +47,12 @@ impl Repo {
 
     fn command(&self, program: &str) -> Command {
         let mut cmd = Command::new(self.upstream.join(program));
+        // Also what ours runs is upstream's git.
+        let mut path = self.upstream.clone().into_os_string();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
         cmd.current_dir(&self.dir)
+            .env("PATH", path)
             .env("GIT_EXEC_PATH", &self.upstream)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
