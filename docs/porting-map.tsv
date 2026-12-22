@@ -217,3 +217,4 @@ pack-refs.c	gitcore::pack_refs	ported
 list-objects-filter-options.c	gitcore::list_objects_filter_options	ported
 diff-no-index.c	gitcore::diff_no_index	ported
 builtin/diff.c	gitcore::builtin::diff	partial (only --no-index)
+refs/reftable-backend.c	gitcore::refs::reftable_backend	ported

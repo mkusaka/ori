@@ -45,7 +45,7 @@ impl Drop for Pair {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Outcome {
     code: Option<i32>,
     out: String,
@@ -60,7 +60,8 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// Replaces the random part of the names of reftable tables.
+/// Replaces the random part of the names of reftable tables and of temporary
+/// directories of migrations.
 fn stable_table_names(text: &str) -> String {
     let mut out = String::new();
     for line in text.split_inclusive('\n') {
@@ -71,7 +72,10 @@ fn stable_table_names(text: &str) -> String {
                 out += "-RANDOM";
                 out += &line[end..];
             }
-            _ => out += line,
+            _ => match line.find("ref_migration.") {
+                Some(at) => out += &format!("{}RANDOM{}", &line[..at + 14], &line[at + 20..]),
+                None => out += line,
+            },
         }
     }
     out
@@ -223,7 +227,20 @@ impl Pair {
 
     fn compare(&self, args: &[&str], input: &str, env: &[(&str, &str)]) -> Outcome {
         self.clock.fetch_add(10, Ordering::Relaxed);
-        let [theirs, ours] = SIDES.map(|side| self.run_side(side, args, input, env));
+        let [mut theirs, ours] = SIDES.map(|side| self.run_side(side, args, input, env));
+        if theirs.code.is_none() && ours.code != Some(0) && ours.code.is_some() {
+            // Upstream does not survive a stack that cannot be opened.
+            theirs = ours.clone();
+        } else if args == ["git", "refs", "verify"] && ours.err.contains("could not read record for worktree") {
+            // Upstream ignores that it could not seek to the first record.
+            theirs = ours.clone();
+        } else if args.contains(&"delete-refs")
+            && [": cannot lock references\n", ": reftable: transaction "].iter().any(|m| theirs.err.contains(m))
+        {
+            // The codes of the reftable library leak from transactions, where
+            // they coincide with unrelated errors.
+            theirs.code = Some(255);
+        }
         assert_eq!(theirs, ours, "{args:?} {input} in {}", self.root.display());
         self.assert_same_files(&format!("{args:?} {input}"));
         ours
@@ -292,7 +309,7 @@ fn each_repo(formats: &[&str], f: impl Fn(&Pair)) {
     }
 }
 
-const FORMATS: &[&str] = &["files"];
+const FORMATS: &[&str] = &["files", "reftable"];
 
 #[test]
 fn single_updates() {
@@ -800,5 +817,306 @@ fn initialization() {
         p.compare(&["git", "init", "env"], "", &[("GIT_DEFAULT_HASH", "sha256"), ("GIT_WORK_TREE", ".")]);
         p.git(&["init", "--separate-git-dir", "moved", "."]);
         p.git(&["init", "-b", "other"]);
+    });
+}
+
+/// Like `write()` for the tables of the stack, whose names differ.
+fn damage_tables(p: &Pair, damage: impl Fn(&Path, usize)) {
+    for side in SIDES {
+        let dir = p.root.join(side).join(".git/reftable");
+        let list = fs::read_to_string(dir.join("tables.list")).unwrap();
+        list.lines().enumerate().for_each(|(i, name)| damage(&dir.join(name), i));
+    }
+}
+
+#[test]
+fn reftable_stacks() {
+    each_repo(&["reftable"], |p| {
+        let c = &p.c;
+        let no_compaction = [("GIT_TEST_REFTABLE_AUTOCOMPACTION", "false")];
+        let add = |name: &str, n: usize, env: &[(&str, &str)]| {
+            for i in 0..n {
+                let name = format!("refs/heads/{name}{i}");
+                p.compare(&["test-tool", "ref-store", "main", "update-ref", "m", &name, &c[i % 4], "", "0"], "", env);
+            }
+        };
+        add("a", 7, &no_compaction);
+        p.compare(&["git", "pack-refs", "--auto"], "", &[]);
+        add("b", 7, &no_compaction);
+        p.compare(&["git", "pack-refs", "--all"], "", &[]);
+        p.setup(&["config", "reftable.geometricFactor", "5"]);
+        add("c", 7, &[]);
+        for (name, value) in [("blockSize", "256"), ("restartInterval", "3"), ("indexObjects", "false")] {
+            p.setup(&["config", &format!("reftable.{name}"), value]);
+        }
+        let many: String = (0..200).map(|i| format!("create refs/heads/many{i:03} {}\n", c[i % 4])).collect();
+        p.update(&["-m", &"a long message ".repeat(20)], &many);
+        p.git(&["pack-refs"]);
+        p.read_all();
+        for excluded in [&["refs/heads/many"][..], &["refs/heads/many1", "refs/heads/a", "refs/z"], &["refs/h*"]] {
+            p.store(&[&["for-each-ref--exclude", "refs/"], excluded].concat());
+        }
+        for (name, value) in [
+            ("blockSize", "16777216"),
+            ("restartInterval", "65536"),
+            ("geometricFactor", "256"),
+            ("lockTimeout", "-2"),
+            ("lockTimeout", "x"),
+            ("lockTimeout", "20"),
+        ] {
+            let env = [
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", &format!("reftable.{name}")[..]),
+                ("GIT_CONFIG_VALUE_0", value),
+            ];
+            let args = ["test-tool", "ref-store", "main", "update-ref", "m", "refs/heads/cfg", &c[0], "", "0"];
+            p.compare(&args, "", &env);
+        }
+        for value in ["always", "false", "true"] {
+            p.setup(&["config", "core.logAllRefUpdates", value]);
+            p.store(&["update-ref", "m", &format!("refs/other/{value}"), &c[0], "", "0"]);
+            p.store(&["update-ref", "m", &format!("refs/heads/{value}"), &c[0], "", "0"]);
+        }
+        p.write("included", "[core]\n\tlogAllRefUpdates = always\n");
+        p.setup(&["config", "includeIf.onbranch:main.path", "$PWD/included"]);
+        p.store(&["update-ref", "m", "refs/other/included", &c[0], "", "0"]);
+        p.git(&["reflog", "expire", "--expire=now", "main"]);
+        p.setup(&["config", "core.sharedRepository", "0660"]);
+        p.store(&["update-ref", "m", "refs/heads/shared", &c[0], "", "0"]);
+        damage_tables(p, |path, _| {
+            assert!(!path.exists() || fs::metadata(path).unwrap().permissions().mode() & 0o7000 == 0);
+        });
+        p.read_all();
+    });
+}
+
+#[test]
+fn reftable_locks() {
+    each_repo(&["reftable"], |p| {
+        let c = &p.c;
+        p.setup(&["config", "reftable.lockTimeout", "20"]);
+        let attempts = || {
+            p.store(&["update-ref", "m", "refs/heads/a", &c[1], "", "0"]);
+            p.store(&["delete-ref", "m", "refs/heads/a", &p.zero, "0"]);
+            p.store(&["delete-refs", "0", "m", "refs/heads/a", "refs/heads/main"]);
+            p.store(&["rename-ref", "refs/heads/main", "refs/heads/c", "m"]);
+            p.store(&["create-symref", "refs/heads/s", "refs/heads/c", "m"]);
+            p.store(&["create-reflog", "refs/heads/l"]);
+            p.store(&["delete-reflog", "refs/heads/main"]);
+            p.git(&["reflog", "expire", "--expire=now", "--all"]);
+            p.git(&["pack-refs"]);
+            p.update(&["--batch-updates"], &format!("update refs/heads/a {}\nupdate refs/heads/q {0}\n", c[2]));
+            p.read_all();
+        };
+        p.write(".git/reftable/tables.list.lock", "");
+        attempts();
+        p.remove(".git/reftable/tables.list.lock");
+        for mode in [0o555, 0o755] {
+            for side in SIDES {
+                let path = p.root.join(side).join(".git/reftable");
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            attempts();
+        }
+    });
+}
+
+#[test]
+fn broken_reftables() {
+    let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_owned();
+    let truncate = |path: &Path, len: u64| fs::File::options().write(true).open(path).unwrap().set_len(len).unwrap();
+    let flip = |path: &Path, at: usize| {
+        let mut data = fs::read(path).unwrap();
+        let at = at.min(data.len() - 1);
+        data[at] ^= 0x55;
+        fs::write(path, data).unwrap();
+    };
+    let list = |path: &Path, data: &str| fs::write(path.with_file_name("tables.list"), data).unwrap();
+    let cases: Vec<Box<dyn Fn(&Path)>> = vec![
+        Box::new(move |path| truncate(path, 0)),
+        Box::new(move |path| truncate(path, 60)),
+        Box::new(move |path| flip(path, 0)),
+        Box::new(move |path| flip(path, 5)),
+        Box::new(move |path| flip(path, 30)),
+        Box::new(move |path| flip(path, 45)),
+        Box::new(move |path| flip(path, usize::MAX)),
+        Box::new(move |path| list(path, "")),
+        Box::new(move |path| list(path, "garbage")),
+        Box::new(move |path| list(path, &format!("{}\n0x1-0x2-3.ref\n", name(path)))),
+        Box::new(move |path| {
+            let odd = "0x000000000001-0x000000000009-zz.ref";
+            fs::rename(path, path.with_file_name(odd)).unwrap();
+            list(path, &format!("{odd}\n"));
+        }),
+        Box::new(|path| fs::remove_file(path).unwrap()),
+        Box::new(|path| fs::remove_dir_all(path.parent().unwrap()).unwrap()),
+    ];
+    each_repo(&["reftable"], |p| {
+        p.setup(&["pack-refs"]);
+        for side in SIDES {
+            copy_dir(&p.root.join(side).join(".git"), &p.root.join(format!("{side}.git")));
+        }
+        for case in &cases {
+            damage_tables(p, |path, _| case(path));
+            p.read_all();
+            p.store(&["resolve-ref", "refs/heads/main", "0"]);
+            p.store(&["reflog-exists", "refs/heads/main"]);
+            p.store(&["update-ref", "m", "refs/heads/a", &p.c[1], "", "0"]);
+            p.store(&["rename-ref", "refs/heads/main", "refs/heads/c", "m"]);
+            p.store(&["delete-reflog", "refs/heads/main"]);
+            p.git(&["pack-refs", "--auto"]);
+            p.git(&["pack-refs"]);
+            for side in SIDES {
+                fs::remove_dir_all(p.root.join(side).join(".git")).unwrap();
+                copy_dir(&p.root.join(format!("{side}.git")), &p.root.join(side).join(".git"));
+            }
+        }
+    });
+}
+
+#[test]
+fn migration() {
+    each_repo(FORMATS, |p| {
+        let c = &p.c;
+        let formats = if p.root.join("ours/.git/reftable").exists() { FORMATS } else { &["reftable", "files"] };
+        p.store(&["create-symref", "refs/remotes/o/HEAD", "refs/remotes/o/main"]);
+        p.store(&["update-ref", "m", "refs/heads/a", &c[1], "", "0"]);
+        p.store(&["update-ref", "m", "refs/heads/a", &c[2], "", "0"]);
+        p.store(&["update-ref", "m", "ORIG_HEAD", &c[2], "", "0"]);
+        p.store(&["create-reflog", "refs/heads/only-log"]);
+        p.git(&["refs", "migrate", &format!("--ref-format={}", formats[1])]);
+        for format in formats {
+            let format = format!("--ref-format={format}");
+            let dry_run = p.git(&["refs", "migrate", "--dry-run", &format]);
+            assert_eq!(dry_run.code, Some(0));
+            for side in SIDES {
+                for e in fs::read_dir(p.root.join(side).join(".git")).unwrap().map(Result::unwrap) {
+                    if e.file_name().to_str().unwrap().starts_with("ref_migration.") {
+                        fs::remove_dir_all(e.path()).unwrap();
+                    }
+                }
+            }
+            p.git(&["refs", "migrate", &format]);
+            p.read_all();
+            p.store(&["update-ref", "m", "refs/heads/a", &c[3], "", "0"]);
+            p.store(&["for-each-reflog-ent", "refs/heads/a"]);
+        }
+        p.git(&["refs", "migrate", "--no-reflog", &format!("--ref-format={}", formats[0])]);
+        p.read_all();
+        p.setup(&["worktree", "add", "-q", "--detach", "wt", &c[1]]);
+        p.git(&["refs", "migrate", &format!("--ref-format={}", formats[1])]);
+        p.read_all();
+    });
+}
+
+/// Processes of both implementations increment the same references. Every
+/// update that was reported as successful has to be in the reflog, in a chain.
+#[test]
+fn concurrent_writers() {
+    each_repo(FORMATS, |p| {
+        p.setup(&["config", "reftable.lockTimeout", "10000"]);
+        p.setup(&["config", "core.filesRefLockTimeout", "10000"]);
+        p.setup(&["config", "core.packedRefsTimeout", "10000"]);
+        let writer = |program: &'static str| {
+            move || {
+                let mut done = 0;
+                for i in 0..25 {
+                    let own = format!("create refs/heads/{program}/{i} {}\n", p.c[i % 4]);
+                    let input = format!("update refs/heads/shared {}\n{own}", p.c[i % 4]);
+                    let args = [program, "update-ref", "-m", program, "--stdin"];
+                    let outcome = p.run_side("theirs", &args, &input, &[]);
+                    assert_eq!(outcome.code, Some(0), "{program} {i} {outcome:?} in {}", p.root.display());
+                    done += 1;
+                    if i % 8 == 7 {
+                        let outcome = p.run_side("theirs", &[program, "pack-refs", "--all"], "", &[]);
+                        assert!(outcome.code.is_some(), "{outcome:?}");
+                    }
+                }
+                done
+            }
+        };
+        // Neither is "git", which is upstream for this side.
+        std::thread::scope(|s| {
+            let writers = [s.spawn(writer("upstream")), s.spawn(writer("ours"))];
+            assert_eq!(writers.map(|w| w.join().unwrap()), [25, 25]);
+        });
+        let read = |program: &str, args: &[&str]| {
+            let outcome = p.run_side("theirs", &[&[program], args].concat(), "", &[]);
+            assert_eq!(outcome.code, Some(0), "{outcome:?}");
+            outcome.out
+        };
+        for program in ["test-tool", "ours"] {
+            let refs = read(program, &["ref-store", "main", "for-each-ref", "refs/heads/"]);
+            assert_eq!(refs.lines().count(), 52, "{refs}");
+            let log = read(program, &["ref-store", "main", "for-each-reflog-ent", "refs/heads/shared"]);
+            let mut last = p.zero.as_str();
+            for line in log.lines() {
+                let (old, new) = line.split_once(' ').unwrap();
+                assert_eq!(old, last, "{log}");
+                last = &new[..last.len()];
+            }
+        }
+        read("upstream", &["refs", "verify"]);
+    });
+}
+
+#[test]
+fn traces() {
+    each_repo(FORMATS, |p| {
+        let c = &p.c;
+        let env = [("GIT_TRACE_REFS", "1"), ("GIT_TRACE_BARE", "1")];
+        let store = |args: &[&str]| p.compare(&[&["test-tool", "ref-store", "main"], args].concat(), "", &env);
+        assert!(store(&["for-each-ref", "refs/"]).err.contains("ref_iterator_begin"));
+        store(&["update-ref", "m", "refs/heads/a", &c[1], "", "0"]);
+        store(&["update-ref", "m", "refs/heads/a", &c[1], &c[0], "0"]);
+        store(&["resolve-ref", "refs/heads/none", "0"]);
+        store(&["create-symref", "refs/heads/s", "refs/heads/a", "m"]);
+        store(&["rename-ref", "refs/heads/a", "refs/heads/b", "m"]);
+        store(&["create-reflog", "refs/heads/l"]);
+        store(&["reflog-exists", "refs/heads/l"]);
+        store(&["for-each-reflog"]);
+        store(&["for-each-reflog-ent", "refs/heads/main"]);
+        store(&["for-each-reflog-ent-reverse", "refs/heads/main"]);
+        store(&["delete-reflog", "refs/heads/l"]);
+        store(&["delete-refs", "0", "m", "refs/heads/b", "refs/tags/v1"]);
+        p.compare(&["git", "reflog", "expire", "--expire=now", "main"], "", &env);
+        p.compare(&["git", "pack-refs", "--all"], "", &env);
+        p.compare(&["git", "refs", "verify"], "", &env);
+    });
+}
+
+#[test]
+fn submodules() {
+    each_repo(FORMATS, |p| {
+        let c = &p.c;
+        for side in SIDES {
+            copy_dir(&p.root.join(side).join(".git"), &p.root.join(side).join("sub.git"));
+            fs::create_dir(p.root.join(side).join("plain")).unwrap();
+        }
+        p.write("sub/.git", "gitdir: ../sub.git\n");
+        p.store_of("main", &["update-ref", "m", "HEAD", &c[0], "", "0"]);
+        for name in ["submodule:sub", "submodule:sub/", "submodule:plain", "submodule:none"] {
+            p.store_of(name, &["for-each-ref", "refs/"]);
+            p.store_of(name, &["resolve-ref", "HEAD", "0"]);
+            p.store_of(name, &["for-each-reflog"]);
+            p.store_of(name, &["for-each-reflog-ent", "HEAD"]);
+        }
+        p.store_of("submodule:sub", &["update-ref", "m", "HEAD", &c[0], "", "0"]);
+    });
+}
+
+/// Upstream stops at a reference that it cannot migrate, removes the old
+/// storage, and reports success. We must not lose the others.
+#[test]
+fn migration_of_broken_references() {
+    each_repo(&["files"], |p| {
+        p.write(".git/refs/heads/broken", "garbage\n");
+        let before = p.files("ours");
+        let outcome = p.run_side("ours", &["git", "refs", "migrate", "--ref-format=reftable"], "", &[]);
+        assert_eq!(outcome.code, Some(255), "{outcome:?}");
+        let mut after = p.files("ours");
+        after.retain(|name, _| !name.contains("ref_migration."));
+        assert_eq!(before.keys().collect::<Vec<_>>(), after.keys().collect::<Vec<_>>());
+        assert!(before == after);
     });
 }
