@@ -1,0 +1,21 @@
+#!/bin/sh
+# Installs a build of ori into a prefix, laid out like an installed Git:
+#   compat/install.sh <directory with the git binary> <prefix> <upstream build>
+# The upstream build only supplies data files: the repository templates.
+set -eu
+
+bin=$1 prefix=$2 upstream=$3
+mkdir -p "$prefix/bin" "$prefix/libexec/git-core" "$prefix/share/git-core/templates"
+# Replace the file instead of writing into it: running processes keep the old one.
+cp "$bin/git" "$prefix/bin/git.new"
+mv -f "$prefix/bin/git.new" "$prefix/bin/git"
+ln -f "$prefix/bin/git" "$prefix/libexec/git-core/git"
+cp -R "$upstream/templates/blt/." "$prefix/share/git-core/templates/"
+
+# Programs that others start by their full names.
+for name in git-upload-pack git-receive-pack git-upload-archive; do
+	ln -f "$prefix/bin/git" "$prefix/bin/$name"
+done
+"$prefix/bin/git" --list-cmds=builtins | while read -r name; do
+	ln -f "$prefix/bin/git" "$prefix/libexec/git-core/git-$name"
+done

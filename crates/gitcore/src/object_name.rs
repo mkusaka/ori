@@ -1,7 +1,9 @@
 //! Names of objects. Ported from object-name.c; only configuration so far.
 
+use crate::alloc::ObjectRef;
 use crate::config::config_error_nonbool;
 use crate::hash::ObjectId;
+use crate::object::ObjectType;
 use crate::repository::Repository;
 use crate::usage::b;
 use std::cell::Cell;
@@ -38,6 +40,67 @@ pub fn set_disambiguate_hint_config(var: &[u8], value: Option<&[u8]>) -> i32 {
         _ => return error!("unknown hint type for '{}': {}", b(var), b(value)),
     });
     0
+}
+
+/// The failures of `enum get_oid_result`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GetOidError {
+    /// The requested object is missing.
+    MissingObject,
+    ShortNameAmbiguous,
+    /// The initial symlink is there, but (transitively) points to a missing
+    /// in-tree file. This and the following only apply when symlinks are
+    /// followed.
+    DanglingSymlink,
+    SymlinkLoop,
+    /// Somewhere along the symlink chain, a path is requested which contains a
+    /// file as a non-final element.
+    NotDir,
+}
+
+/// `repo_peel_to_type()`: follows tags, and commits to their tree, until there
+/// is an object of the expected type. If that is not possible, and `name` is
+/// given, reports an error.
+pub fn repo_peel_to_type(
+    r: &'static Repository,
+    name: Option<&[u8]>,
+    o: Option<ObjectRef>,
+    expected_type: ObjectType,
+) -> Option<ObjectRef> {
+    let mut o = o?;
+    loop {
+        if !o.parsed() {
+            r.parse_object(&o.oid)?;
+        }
+        if expected_type == ObjectType::Any || o.type_() == expected_type {
+            return Some(o);
+        }
+        o = if let Some(tag) = o.as_tag() {
+            tag.tagged()?
+        } else if let Some(commit) = o.as_commit() {
+            commit.tree(r)?.obj()
+        } else {
+            if let Some(name) = name {
+                error!(
+                    "{}: expected {} type, but the object dereferences to {} type",
+                    b(name),
+                    expected_type.name(),
+                    o.type_().name()
+                );
+            }
+            return None;
+        };
+    }
+}
+
+/// `repo_find_unique_abbrev()`: the shortest unambiguous name with at least
+/// `len` digits, or for a negative `len` with the default number of them.
+pub fn repo_find_unique_abbrev(r: &'static Repository, oid: &ObjectId, len: i32) -> String {
+    let hexsz = oid.algo().hexsz();
+    let len = r.objects().find_abbrev_len(oid, u32::try_from(len).ok());
+    let mut hex = oid.to_string();
+    hex.truncate(len.map_or(hexsz, |len| len as usize));
+    hex
 }
 
 pub fn repo_get_oid(_repo: &'static Repository, name: &[u8]) -> Option<ObjectId> {

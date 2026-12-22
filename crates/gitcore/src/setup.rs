@@ -1,21 +1,26 @@
 //! Discovery and setup of repositories. Ported from setup.c.
 
 use crate::abspath::{
-    absolute_path, is_absolute_path, is_dir_sep, offset_1st_component, prefix_filename, realpath, realpath_gently,
+    absolute_path, is_absolute_path, is_dir_sep, is_directory, offset_1st_component, prefix_filename, realpath,
+    realpath_gently,
 };
 use crate::chdir_notify::{self, chdir_notify, reparent_relative_path};
 use crate::config::*;
+use crate::copy::copy_file;
 use crate::ctype::{isalnum, isspace};
-use crate::dir::{dir_inside_of, is_inside_dir};
-use crate::environment::{Flag, Text, fspatheq, fspathncmp, git_default_core_config};
+use crate::dir::{Dir, dir_inside_of, is_inside_dir, read_dir};
+use crate::environment::{Flag, Text, fspatheq, fspathncmp, git_default_config, git_default_core_config};
 use crate::hash::HashAlgo;
 use crate::hex::get_oid_hex_any;
 use crate::odb::{ODB_NEW_HONOR_ENV, odb_new};
 use crate::parse::{git_env_bool, strtoumax};
 use crate::path::*;
-use crate::precompose_utf8::precompose_string_if_needed;
+use crate::precompose_utf8::{precompose_string_if_needed, probe_utf8_pathname_composition};
 use crate::quote::sq_quote_buf_pretty;
-use crate::repository::{ObjectStorageFormat, RefStorageFormat, Repository, SetGitdirArgs, leak};
+use crate::repository::{
+    OLD_PERM_EVERYBODY, OLD_PERM_GROUP, ObjectStorageFormat, PERM_EVERYBODY, PERM_GROUP, RefStorageFormat, Repository,
+    SetGitdirArgs, leak,
+};
 use crate::strbuf;
 use crate::trace::TRACE_SETUP;
 use crate::usage::{b, errno, strerror};
@@ -1444,9 +1449,530 @@ pub fn get_template_dir(option_template: Option<&[u8]>) -> Vec<u8> {
     configured.unwrap_or_else(|| crate::exec_cmd::system_path(b"share/git-core/templates"))
 }
 
-/// Reads `core.*` early for `create_repository()`.
-pub fn read_core_config(repo: &'static Repository) {
+/// `path` and `template_path` end in a slash.
+fn copy_templates_1(repo: &'static Repository, path: &[u8], template_path: &[u8], dir: Dir) {
+    // Note: if ".git/hooks" file exists in the repository being
+    // re-initialized, /etc/core-git/templates/hooks/update would
+    // cause "git init" to fail here.  I think this is sane but
+    // it means that the set of templates we ship by default, along
+    // with the way the namespace under .git/ is organized, should
+    // be really carefully chosen.
+    safe_create_dir(repo, path, true);
+    for de in dir {
+        if de.name.starts_with(b".") {
+            continue;
+        }
+        let mut path = [path, &de.name].concat();
+        let mut template_path = [template_path, &de.name].concat();
+        let exists = lstat(&path).is_some();
+        if !exists && errno() != libc::ENOENT {
+            die_errno!("cannot stat '{}'", b(&path));
+        }
+        let Some(st_template) = lstat(&template_path) else {
+            die_errno!("cannot stat template '{}'", b(&template_path));
+        };
+
+        if s_isdir(st_template.st_mode) {
+            let Some(subdir) = read_dir(&template_path) else {
+                die_errno!("cannot opendir '{}'", b(&template_path));
+            };
+            path.push(b'/');
+            template_path.push(b'/');
+            copy_templates_1(repo, &path, &template_path, subdir);
+        } else if exists {
+        } else if s_islnk(st_template.st_mode) {
+            let Some(lnk) = strbuf::readlink(&template_path) else {
+                die_errno!("cannot readlink '{}'", b(&template_path));
+            };
+            if symlink(&lnk, &path) != 0 {
+                die_errno!("cannot symlink '{}' '{}'", b(&lnk), b(&path));
+            }
+        } else if s_isreg(st_template.st_mode) {
+            if !copy_file(repo, &path, &template_path, u32::from(st_template.st_mode)) {
+                die_errno!("cannot copy '{}' to '{}'", b(&template_path), b(&path));
+            }
+        } else {
+            error!("ignoring template {}", b(&template_path));
+        }
+    }
+}
+
+fn copy_templates(repo: &'static Repository, option_template: Option<&[u8]>) {
+    let template_dir = get_template_dir(option_template);
+    if template_dir.is_empty() {
+        return;
+    }
+    let mut template_path = template_dir.clone();
+    strbuf::complete(&mut template_path, b'/');
+    let Some(dir) = read_dir(&template_path) else {
+        warning!("templates not found in {}", b(&template_dir));
+        return;
+    };
+
+    // Make sure that template is from the correct vintage
+    let mut template_format = RepositoryFormat::default();
+    template_format.read(&[&template_path[..], b"config"].concat());
+
+    // No mention of version at all is OK, but anything else should be
+    // verified.
+    if template_format.version >= 0
+        && let Err(err) = template_format.verify()
+    {
+        warning!("not copying templates from '{}': {}", b(&template_dir), b(&err));
+        return;
+    }
+
+    let mut path = repo.common_dir().to_vec();
+    strbuf::complete(&mut path, b'/');
+    copy_templates_1(repo, &path, &template_path, dir);
+}
+
+/// If the git_dir is not directly inside the working tree, then git will not
+/// find it by default, and we need to set the worktree explicitly.
+fn needs_work_tree_config(git_dir: &[u8], work_tree: &[u8]) -> bool {
+    !(work_tree == b"/" && git_dir == b"/.git" || git_dir.strip_prefix(work_tree) == Some(b"/.git"))
+}
+
+/// The format of a repository without a hash algorithm is only used by a clone
+/// that does not know the one of the remote repository yet.
+pub fn initialize_repository_version(
+    repo: &'static Repository,
+    hash_algo: Option<HashAlgo>,
+    ref_storage_format: RefStorageFormat,
+    object_storage_format: ObjectStorageFormat,
+    reinit: bool,
+) {
+    let mut target_version = GIT_REPO_VERSION;
+    let ref_payload = repo.ref_storage_payload.get();
+    let object_payload = repo.object_storage_payload.get();
+
+    // Note that we initialize the repository version to 1 when the ref
+    // storage format is unknown. This is on purpose so that we can add the
+    // correct object format to the config during git-clone(1). The format
+    // version will get adjusted by git-clone(1) once it has learned about
+    // the remote repository's format.
+    if hash_algo != Some(HashAlgo::Sha1)
+        || ref_storage_format != RefStorageFormat::Files
+        || ref_payload.is_some()
+        || object_storage_format != ObjectStorageFormat::Files
+        || object_payload.is_some()
+    {
+        target_version = GIT_REPO_VERSION_READ;
+    }
+
+    let set_extension = |key: &[u8], value: Option<Vec<u8>>| match value {
+        Some(value) => repo_config_set(repo, key, Some(&value)),
+        None if reinit => _ = repo_config_set_gently(repo, key, None),
+        None => {}
+    };
+    let with_payload = |name: &str, payload: Option<&[u8]>, default: bool| match payload {
+        Some(payload) => Some(xstrfmt!("{}://{}", name, b(payload))),
+        None => (!default).then(|| name.as_bytes().to_vec()),
+    };
+    let hash = hash_algo.filter(|&algo| algo != HashAlgo::Sha1);
+    set_extension(b"extensions.objectformat", hash.map(|algo| algo.name().as_bytes().to_vec()));
+    let is_files = ref_storage_format == RefStorageFormat::Files;
+    set_extension(b"extensions.refstorage", with_payload(ref_storage_format.name(), ref_payload, is_files));
+    let is_files = object_storage_format == ObjectStorageFormat::Files;
+    set_extension(b"extensions.objectstorage", with_payload(object_storage_format.name(), object_payload, is_files));
+
+    if reinit {
+        let mut repo_fmt = RepositoryFormat::default();
+        repo_fmt.read(&repo_common_path(repo, "config"));
+        if !repo_fmt.v1_only_extensions.is_empty() {
+            target_version = GIT_REPO_VERSION_READ;
+        }
+    }
+
+    if repo.config_get_bool("init.defaultsubmodulepathconfig").unwrap_or(false) {
+        // extensions.submodulepathconfig requires at least version 1
+        target_version = target_version.max(1);
+        repo_config_set(repo, b"extensions.submodulepathconfig", Some(b"true"));
+    }
+
+    repo_config_set(repo, b"core.repositoryformatversion", Some(target_version.to_string().as_bytes()));
+}
+
+fn is_reinit(repo: &'static Repository) -> bool {
+    let head = repo_git_path(repo, "HEAD");
+    access(&head, libc::R_OK) == 0 || strbuf::readlink(&head).is_some()
+}
+
+pub fn create_reference_database(repo: &'static Repository, initial_branch: Option<&[u8]>, _quiet: bool) {
+    let reinit = is_reinit(repo);
+    if reinit && initial_branch.is_some() {
+        warning!("re-init: ignored --initial-branch={}", b(initial_branch.unwrap_or_default()));
+    }
+    die!("not ported: creating the reference database");
+}
+
+/// Returns whether the repository existed before.
+fn create_default_files(
+    repo: &'static Repository,
+    template_path: Option<&[u8]>,
+    original_git_dir: &[u8],
+    fmt: &RepositoryFormat,
+    init_shared_repository: Option<i32>,
+) -> bool {
+    let work_tree = repo.work_tree();
+    let set = |key: &str, value: &[u8]| repo_config_set(repo, key.as_bytes(), Some(value));
+
+    // First copy the templates -- we might have the default
+    // config file there, in which case we would want to read
+    // from it after installing.
+    //
+    // Before reading that config, we also need to clear out any cached
+    // values (since we've just potentially changed what's available on
+    // disk).
+    copy_templates(repo, template_path);
+    repo.config_clear();
+    repo.reset_shared_repository();
+    repo_config(Some(repo), &mut |var, value, kvi| git_default_config(var, value, kvi));
+
+    let reinit = is_reinit(repo);
+
+    // We must make sure command-line options continue to override any
+    // values we might have just re-read from the config.
+    if let Some(shared) = init_shared_repository {
+        repo.set_shared_repository(shared);
+    }
+    repo.bare_cfg.set(Some(work_tree.is_none()));
+
+    // We would have created the above under user's umask -- under
+    // shared-repository settings, we would need to fix them up.
+    if repo.shared_repository() != 0 {
+        adjust_shared_perm(repo, repo.git_dir());
+    }
+
+    initialize_repository_version(repo, Some(fmt.hash_algo), fmt.ref_storage_format, fmt.object_storage_format, reinit);
+
+    // Check filemode trustability
+    let path = repo_git_path(repo, "config");
+    let filemode = lstat(&path).is_none_or(|st1| {
+        let mode = st1.st_mode;
+        let trusted = chmod(&path, u32::from(mode ^ libc::S_IXUSR)) == 0
+            && lstat(&path).is_some_and(|st2| st2.st_mode != mode)
+            && chmod(&path, u32::from(mode)) == 0;
+        trusted && (reinit || mode & libc::S_IXUSR == 0)
+    });
+    set("core.filemode", if filemode { b"true" } else { b"false" });
+
+    if repo.is_bare() {
+        set("core.bare", b"true");
+    } else {
+        set("core.bare", b"false");
+        // allow template config file to override the default
+        if repo.config_get_string_tmp("core.logallrefupdates").is_none() {
+            set("core.logallrefupdates", b"true");
+        }
+        let work_tree = work_tree.unwrap_or_default();
+        if needs_work_tree_config(original_git_dir, work_tree) {
+            set("core.worktree", work_tree);
+        }
+    }
+
+    if !reinit {
+        // Check if symlink is supported in the work tree
+        let mut path = repo_git_path(repo, "tXXXXXX");
+        let fd = git_mkstemps_mode(&mut path, 0, 0o600);
+        if fd < 0 {
+            die_errno!("Unable to create temporary file '{}'", b(&path));
+        }
+        if close(fd) == 0
+            && unlink(&path) == 0
+            && symlink(b"testing", &path) == 0
+            && lstat(&path).is_some_and(|st| s_islnk(st.st_mode))
+        {
+            unlink(&path); // good
+        } else {
+            set("core.symlinks", b"false");
+        }
+
+        // Check if the filesystem is case-insensitive
+        if access(&repo_git_path(repo, "CoNfIg"), libc::F_OK) == 0 {
+            set("core.ignorecase", b"true");
+        }
+        probe_utf8_pathname_composition();
+    }
+    reinit
+}
+
+pub fn create_object_database(repo: &'static Repository, alternates: &[Vec<u8>]) {
+    // Create the "objects" directory in the common directory. This is done
+    // so that the repository can be discovered regardless of the backend
+    // used.
+    //
+    // Note that we only do this in case the object directory wasn't
+    // overwritten via an environment variable. If it _is_ being overridden
+    // then we skip this step, as the repository won't be discoverable
+    // anyway without the environment variable.
+    if getenv("GIT_OBJECT_DIRECTORY").is_none() {
+        safe_create_dir(repo, &repo_common_path(repo, "objects"), true);
+    }
+    repo.set_objects(odb_new(repo, ODB_NEW_HONOR_ENV));
+    if repo.objects().source().create_on_disk(alternates) < 0 {
+        die!("failed creating object database");
+    }
+}
+
+fn separate_git_dir(_repo: &'static Repository, git_dir: &[u8], git_link: &[u8]) {
+    if let Some(st) = stat(git_link) {
+        let src = match st.st_mode {
+            mode if s_isreg(mode) => read_gitfile(git_link).unwrap_or_default(),
+            mode if s_isdir(mode) => git_link.to_vec(),
+            mode => die!("unable to handle file type {}", mode),
+        };
+        if is_directory(&[&src[..], b"/worktrees"].concat()) {
+            die!("not ported: repairing worktrees after moving the repository");
+        }
+        if rename(&src, git_dir) != 0 {
+            die_errno!("unable to move {} to {}", b(&src), b(git_dir));
+        }
+    }
+    write_file_buf(git_link, &xstrfmt!("gitdir: {}\n", b(git_dir)));
+}
+
+/// A storage format from the command line, the environment or the configuration.
+type Format<F> = (F, Option<Vec<u8>>);
+
+#[derive(Default)]
+struct DefaultFormatConfig {
+    hash: Option<HashAlgo>,
+    ref_storage: Option<Format<RefStorageFormat>>,
+    object_storage: Option<Format<ObjectStorageFormat>>,
+}
+
+impl DefaultFormatConfig {
+    fn read(&mut self, key: &[u8], value: Option<&[u8]>) -> i32 {
+        let text = match key {
+            b"init.defaultobjectformat"
+            | b"init.defaultrefstorageformat"
+            | b"init.defaultrefformat"
+            | b"init.defaultobjectstorageformat" => match value {
+                Some(value) => value,
+                None => return config_error_nonbool(key),
+            },
+            // Enable the reftable format when "features.experimental" is enabled.
+            // "init.defaultRefStorageFormat" takes precedence over this setting.
+            b"feature.experimental" => {
+                if self.ref_storage.is_none() && git_config_bool(key, value) {
+                    self.ref_storage = Some((RefStorageFormat::Reftable, None));
+                }
+                return 0;
+            }
+            _ => return 0,
+        };
+        match key {
+            b"init.defaultobjectformat" => {
+                self.hash = HashAlgo::by_name(text);
+                if self.hash.is_none() {
+                    warning!("unknown hash algorithm '{}'", b(text));
+                }
+            }
+            b"init.defaultobjectstorageformat" => {
+                let format = ObjectStorageFormat::by_uri(text);
+                self.object_storage = (format.0 != ObjectStorageFormat::Unknown).then_some(format);
+                if self.object_storage.is_none() {
+                    warning!("unknown object storage format '{}'", b(text));
+                }
+            }
+            _ => {
+                let format = RefStorageFormat::by_uri(text);
+                self.ref_storage = (format.0 != RefStorageFormat::Unknown).then_some(format);
+                if self.ref_storage.is_none() {
+                    warning!("unknown ref storage format '{}'", b(text));
+                }
+            }
+        }
+        0
+    }
+}
+
+/// Finds the storage format in the order of preference: the command line,
+/// `env`, the existing repository, `default_env`, the configuration, and
+/// finally the files format.
+fn choose_format<F: Copy + PartialEq + Default>(
+    kind: &str,
+    by_uri: fn(&[u8]) -> Format<F>,
+    option: Option<&[u8]>,
+    env: &[&str],
+    existing: Option<Format<F>>,
+    default_env: &[&str],
+    configured: Option<Format<F>>,
+    files: F,
+) -> Format<F> {
+    let check = |uri: &[u8], place: &str| {
+        let format = by_uri(uri);
+        if format.0 == F::default() {
+            die!("unknown {} storage format specified via {}: '{}'", kind, place, b(uri));
+        }
+        format
+    };
+    let from_env = |names: &[&str]| names.iter().find_map(|name| getenv(name).map(|uri| check(&uri, name)));
+    option
+        .map(|uri| check(uri, "command line"))
+        .or_else(|| from_env(env))
+        .or(existing)
+        .or_else(|| from_env(default_env))
+        .or(configured)
+        .unwrap_or((files, None))
+}
+
+fn repository_format_configure(
+    repo_fmt: &mut RepositoryFormat,
+    hash: Option<HashAlgo>,
+    ref_storage_format_uri: Option<&[u8]>,
+    object_storage_format_uri: Option<&[u8]>,
+) {
+    let mut cfg = DefaultFormatConfig::default();
+    let opts =
+        ConfigOptions { respect_includes: true, ignore_repo: true, ignore_worktree: true, ..ConfigOptions::default() };
+    config_with_options(&mut |key, value, _| cfg.read(key, value), None, None, &opts);
+    let exists = repo_fmt.version >= 0;
+
+    // If the user specified a hash algorithm on the command line, then use
+    // that.  Otherwise, if the repository exists, use that algorithm; if
+    // not, choose the environment variable or config option in that order,
+    // and then fall back to the default.
+    //
+    // If the repository is already initialized and we pick a different
+    // algorithm than the current one, we will reject that below.
+    let hash = hash
+        .or(exists.then_some(repo_fmt.hash_algo))
+        .or_else(|| {
+            let env = getenv("GIT_DEFAULT_HASH")?;
+            Some(HashAlgo::by_name(&env).unwrap_or_else(|| die!("unknown hash algorithm '{}'", b(&env))))
+        })
+        .or(cfg.hash)
+        .unwrap_or(HashAlgo::Sha1);
+
+    let refs = choose_format(
+        "ref",
+        RefStorageFormat::by_uri,
+        ref_storage_format_uri,
+        &["GIT_REF_STORAGE_FORMAT", "GIT_REFERENCE_BACKEND"],
+        exists.then(|| (repo_fmt.ref_storage_format, repo_fmt.ref_storage_payload.clone())),
+        &["GIT_DEFAULT_REF_STORAGE_FORMAT", "GIT_DEFAULT_REF_FORMAT"],
+        cfg.ref_storage,
+        RefStorageFormat::Files,
+    );
+    let objects = choose_format(
+        "object",
+        ObjectStorageFormat::by_uri,
+        object_storage_format_uri,
+        &["GIT_OBJECT_STORAGE_FORMAT"],
+        exists.then(|| (repo_fmt.object_storage_format, repo_fmt.object_storage_payload.clone())),
+        &["GIT_DEFAULT_OBJECT_STORAGE_FORMAT"],
+        cfg.object_storage,
+        ObjectStorageFormat::Files,
+    );
+
+    // If we have a preexisting repository we need to verify that its
+    // current storage formats do not change.
+    if exists {
+        if hash != repo_fmt.hash_algo {
+            die!("attempt to reinitialize repository with different hash");
+        }
+        if refs.0 != repo_fmt.ref_storage_format {
+            die!("attempt to reinitialize repository with different reference storage format");
+        }
+        if refs.1.as_deref().unwrap_or_default() != repo_fmt.ref_storage_payload.as_deref().unwrap_or_default() {
+            die!("attempt to reinitialize repository with different reference storage payload");
+        }
+        if objects.0 != repo_fmt.object_storage_format {
+            die!("attempt to reinitialize repository with different object storage format");
+        }
+        if objects.1.as_deref().unwrap_or_default() != repo_fmt.object_storage_payload.as_deref().unwrap_or_default() {
+            die!("attempt to reinitialize repository with different object storage payload");
+        }
+    }
+
+    repo_fmt.hash_algo = hash;
+    (repo_fmt.ref_storage_format, repo_fmt.ref_storage_payload) = refs;
+    (repo_fmt.object_storage_format, repo_fmt.object_storage_payload) = objects;
+}
+
+/// The arguments of [`create_repository`].
+#[derive(Default)]
+pub struct CreateRepository<'a> {
+    pub git_dir: &'a [u8],
+    pub real_git_dir: Option<&'a [u8]>,
+    pub worktree: Option<&'a [u8]>,
+    pub template_dir: Option<&'a [u8]>,
+    pub hash: Option<HashAlgo>,
+    pub ref_storage_format_uri: Option<&'a [u8]>,
+    pub object_storage_format_uri: Option<&'a [u8]>,
+    pub init_shared_repository: Option<i32>,
+    /// Whether the repository may exist already.
+    pub reinit_ok: bool,
+}
+
+/// Returns whether the repository existed before.
+pub fn create_repository(repo: &'static Repository, args: &CreateRepository<'_>) -> bool {
+    let original_git_dir = realpath(args.git_dir);
+    repo.clear();
+    repo.initialize();
+
+    if let Some(real_git_dir) = args.real_git_dir {
+        for dir in [args.git_dir, real_git_dir] {
+            if !args.reinit_ok && stat(dir).is_some() {
+                die!("{} already exists", b(dir));
+            }
+        }
+        apply_and_export_relative_gitdir(repo, real_git_dir, true);
+        separate_git_dir(repo, repo.git_dir(), &original_git_dir);
+    } else {
+        apply_and_export_relative_gitdir(repo, args.git_dir, true);
+    }
+    let git_dir = repo.git_dir();
+
+    if let Some(worktree) = args.worktree {
+        set_git_work_tree(repo, worktree);
+    }
+
+    // Check to see if the repository version is right.
+    // Note that a newly created repository does not have
+    // config file, so this will not fail.  What we are catching
+    // is an attempt to reinitialize new repository with an old tool.
+    let mut repo_fmt = RepositoryFormat::default();
+    repo_fmt.read_and_verify(git_dir, None);
+    repository_format_configure(&mut repo_fmt, args.hash, args.ref_storage_format_uri, args.object_storage_format_uri);
+    if let Err(err) = apply_repository_format(repo, &repo_fmt, true) {
+        die!("{}", b(&err));
+    }
+
+    // This must happen after we have set up the repository format such that
+    // we can evaluate includeIf conditions correctly in the case of
+    // re-initialization.
     repo_config(Some(repo), &mut |var, value, kvi| git_default_core_config(var, value, kvi));
+
+    if let Some(shared) = args.init_shared_repository {
+        repo.set_shared_repository(shared);
+    }
+
+    safe_create_dir(repo, git_dir, false);
+
+    let reinit =
+        create_default_files(repo, args.template_dir, &original_git_dir, &repo_fmt, args.init_shared_repository);
+
+    let shared = repo.shared_repository();
+    if shared != 0 {
+        // We do not spell "group" and such, so that
+        // the configuration can be read by older version
+        // of git. Note, we use octal numbers for new share modes,
+        // and compatibility values for PERM_GROUP and
+        // PERM_EVERYBODY.
+        let value = match shared {
+            // force to the mode value
+            mode if mode < 0 => format!("0{:o}", -mode),
+            PERM_GROUP => OLD_PERM_GROUP.to_string(),
+            PERM_EVERYBODY => OLD_PERM_EVERYBODY.to_string(),
+            _ => BUG!("invalid value for shared_repository"),
+        };
+        repo_config_set(repo, b"core.sharedrepository", Some(value.as_bytes()));
+        repo_config_set(repo, b"receive.denyNonFastforwards", Some(b"true"));
+    }
+    reinit
 }
 
 #[cfg(test)]

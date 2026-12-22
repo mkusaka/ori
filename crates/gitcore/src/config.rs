@@ -145,7 +145,7 @@ pub struct ConfigOptions {
     pub system_gently: bool,
     /// Include all `includeIf.hasconfig:remote.*.url` files, verifying that
     /// they do not configure remote URLs themselves.
-    unconditional_remote_url: bool,
+    pub(crate) unconditional_remote_url: bool,
     pub commondir: Option<Vec<u8>>,
     pub git_dir: Option<Vec<u8>>,
 }
