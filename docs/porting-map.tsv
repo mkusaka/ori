@@ -57,7 +57,7 @@ compat/precompose_utf8.c	gitcore::precompose_utf8	ported
 trace2.c	gitcore::trace2	ported
 refs.c	gitcore::refs	ported (submodules by name pending)
 odb.c	gitcore::odb	ported
-object-name.c	gitcore::object_name	ported (index entries, upstream branches of remote.c and descriptions of ambiguous commits pending)
+object-name.c	gitcore::object_name	ported (upstream branches of remote.c and descriptions of ambiguous commits pending)
 object.c	gitcore::object	ported
 dir.c	gitcore::dir	ported (nested submodules in connect_work_tree_and_git_dir() for submodule-config.c)
 reftable/basics.c	gitcore::reftable::basics	ported
@@ -101,7 +101,7 @@ tag.c	gitcore::tag	ported
 commit.c	gitcore::commit	partial (ignored_log_message_bytes pending)
 commit-slab.h	gitcore::commit_slab	ported
 commit-graph.c	gitcore::commit_graph	pending (placeholder: no lookups)
-object-file.c	gitcore::object_file	partial (work tree files, transactions pending)
+object-file.c	gitcore::object_file	ported
 loose.c	gitcore::loose	ported
 odb/source.c	gitcore::odb::source	ported
 odb/source-files.c	gitcore::odb::source_files	partial (optimize pending)
@@ -198,8 +198,14 @@ preload-index.c	gitcore::preload_index	ported
 sparse-index.c	gitcore::sparse_index	ported (updating the cache tree waits for object transactions)
 fsmonitor.c	gitcore::fsmonitor	ported
 fsmonitor-settings.c	gitcore::fsmonitor_settings	ported
-fsmonitor-ipc.c	gitcore::fsmonitor_ipc	partial (queries pending)
+fsmonitor-ipc.c	gitcore::fsmonitor_ipc	ported
 compat/fsmonitor/fsm-settings-unix.c	gitcore::fsmonitor_settings	ported
 compat/fsmonitor/fsm-ipc-unix.c	gitcore::fsmonitor_ipc	ported
 compat/fsmonitor/fsm-path-utils-darwin.c	gitcore::fsmonitor_path_utils	ported
 compat/fsmonitor/fsm-path-utils-linux.c	gitcore::fsmonitor_path_utils	ported
+simple-ipc.h	gitcore::simple_ipc	ported
+compat/simple-ipc/ipc-shared.c	gitcore::simple_ipc	ported
+compat/simple-ipc/ipc-unix-socket.c	gitcore::simple_ipc	ported
+unix-socket.c	gitcore::unix_socket	ported
+unix-stream-server.c	gitcore::unix_stream_server	ported
+fsck.c	gitcore::fsck	ported (with private copies of the checks of submodule-config.c)

@@ -11,7 +11,7 @@ use gitcore::repository::{Repository, the_repository};
 use gitcore::usage::b;
 use gitcore::{die, environment, printf, promisor_remote, setup};
 
-fn open() -> (&'static Repository, Option<&'static [u8]>) {
+pub fn open() -> (&'static Repository, Option<&'static [u8]>) {
     let r = the_repository();
     if gitcore::parse::git_env_bool("GIT_NO_LAZY_FETCH", false) {
         r.fetch_if_missing.set(false);

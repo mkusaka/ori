@@ -111,6 +111,39 @@ fn sha256() {
     check("sha256");
 }
 
+/// Entries of the index, at each stage, below a sparse directory and missing.
+#[test]
+fn index_entries() {
+    let Some(up) = Repo::new("index-names", "sha1") else { return };
+    history(&up);
+    up.git(&["checkout", "-q", "-b", "conflict", "light"]);
+    up.write("a", "a3\n");
+    up.commit("conflict", 1_100_000_300, 1_100_000_300);
+    assert_eq!(up.run("git", &["merge", "-q", "main"], &[], b"").status.code(), Some(1));
+    up.write("untracked", "x");
+    let names = ":a :0:a :1:a :2:a :3:a :4:a :dir/b :2:dir/b :dir :dir/ :none :1:none :untracked :3:untracked :dir/none
+        :./a :../a :b :0:b :0:./b :./b :1:./b :./dir/b :0: :: : :a/b :dir/b/x :b/ :./untracked :../untracked :./ :../dir";
+    let compare = |names: &str| {
+        for name in names.split_whitespace() {
+            for args in [&["rev-parse", name][..], &["rev-parse", "--verify", name]] {
+                up.compare(args, args, &[]);
+                let args = [&["-C", "dir"], args].concat();
+                up.compare(&args, &args, &[]);
+            }
+        }
+    };
+    compare(names);
+
+    up.git(&["reset", "-q", "--hard", "main"]);
+    up.git(&["sparse-checkout", "set", "--cone", "--sparse-index", "none"]);
+    let out = String::from_utf8(up.git(&["ls-files", "--sparse", "--stage"])).unwrap();
+    assert!(out.contains("040000"), "{out}");
+    std::fs::create_dir_all(up.dir.join("dir")).unwrap();
+    compare(":a :dir :dir/ :dir/b :0:dir/ :1:dir/ :./b :b :none");
+    std::fs::remove_file(up.dir.join(".git/index")).unwrap();
+    compare(":a :dir/b :none");
+}
+
 /// Names that several blobs, trees and tags share.
 #[test]
 fn ambiguous_short_names() {
