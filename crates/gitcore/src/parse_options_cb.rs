@@ -18,25 +18,35 @@ fn int_from_strtol(arg: &[u8]) -> Option<i32> {
     (len == arg.len()).then_some(v as i32)
 }
 
+pub fn parse_opt_abbrev_cb(
+    v: &impl Slot<i32>,
+    opt: &Opt<'_>,
+    arg: Option<&[u8]>,
+    unset: bool,
+    default_abbrev: i32,
+) -> i32 {
+    v.store(match arg {
+        None if unset => 0,
+        None => default_abbrev,
+        Some(arg) => match int_from_strtol(arg) {
+            Some(n) if !arg.is_empty() => {
+                if n != 0 && n < MINIMUM_ABBREV {
+                    MINIMUM_ABBREV
+                } else {
+                    n
+                }
+            }
+            _ => return error!("option `{}' expects a numerical value", b(opt.long())),
+        },
+    });
+    0
+}
+
 /// `OPT__ABBREV()`. `default_abbrev` supplies DEFAULT_ABBREV (core.abbrev)
 /// when the option is parsed.
 pub fn opt_abbrev<'a>(v: impl Slot<i32> + 'a, default_abbrev: impl Fn() -> i32 + 'a) -> Opt<'a> {
     opt_callback(0, "abbrev", "n", "use <n> digits to display object names", move |opt, arg, unset| {
-        v.store(match arg {
-            None if unset => 0,
-            None => default_abbrev(),
-            Some(arg) => match int_from_strtol(arg) {
-                Some(n) if !arg.is_empty() => {
-                    if n != 0 && n < MINIMUM_ABBREV {
-                        MINIMUM_ABBREV
-                    } else {
-                        n
-                    }
-                }
-                _ => return error!("option `{}' expects a numerical value", b(opt.long())),
-            },
-        });
-        0
+        parse_opt_abbrev_cb(&v, opt, arg, unset, default_abbrev())
     })
     .flags(PARSE_OPT_OPTARG)
 }

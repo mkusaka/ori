@@ -218,3 +218,9 @@ list-objects-filter-options.c	gitcore::list_objects_filter_options	ported
 diff-no-index.c	gitcore::diff_no_index	ported
 builtin/diff.c	gitcore::builtin::diff	partial (only --no-index)
 refs/reftable-backend.c	gitcore::refs::reftable_backend	ported
+builtin/symbolic-ref.c	gitcore::builtin::symbolic_ref	ported
+builtin/show-ref.c	gitcore::builtin::show_ref	ported
+builtin/update-ref.c	gitcore::builtin::update_ref	ported
+builtin/pack-refs.c	gitcore::builtin::pack_refs	ported
+builtin/refs.c	gitcore::builtin::refs	partial (verify waits for fsck.c options, list for ref-filter.c)
+builtin/reflog.c	gitcore::builtin::reflog	partial (show waits for builtin/log.c, expire --stale-fix for reachable.c)

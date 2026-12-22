@@ -222,14 +222,14 @@ pub enum RefValue<'a> {
 }
 
 impl<'a> RefValue<'a> {
-    fn oid(self) -> Option<&'a ObjectId> {
+    pub fn oid(self) -> Option<&'a ObjectId> {
         match self {
             RefValue::Oid(oid) => Some(oid),
             RefValue::Target(_) => None,
         }
     }
 
-    fn target(self) -> Option<&'a [u8]> {
+    pub fn target(self) -> Option<&'a [u8]> {
         match self {
             RefValue::Oid(_) => None,
             RefValue::Target(target) => Some(target),
