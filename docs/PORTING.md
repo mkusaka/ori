@@ -35,6 +35,72 @@ transitions and ordering of the C code; do not infer behaviour from tests.
   subsystem.
 * `unsafe` is limited to system calls and needs a `SAFETY` comment.
 
+## Option tables
+
+`parse_options` mirrors parse-options.h. A table is an array of `Opt` values
+that borrow the variables they set, in the argument order of the C macros:
+
+```rust
+const USAGE: &[&str] = &["git frob [<options>] <path>..."];
+
+let verbose = Cell::new(0i32);
+let force = Cell::new(false);
+let mode = Cell::new(Mode::Unset); // any Copy + PartialEq type
+let message: RefCell<OptString> = RefCell::new(None);
+let depth = Cell::new(-1i32);
+let options = [
+    opt_verbose(&verbose, "be verbose"),
+    opt_bool(b'f', "force", &force, "overwrite files"),
+    opt_group("Modes"),
+    opt_cmdmode(b'l', "list", &mode, "list frobs", Mode::List),
+    opt_cmdmode(b'd', "delete", &mode, "delete frobs", Mode::Delete),
+    opt_string(b'm', "message", &message, "msg", "message").flags(PARSE_OPT_NONEG),
+    opt_callback(0, "depth", "n", "limit depth", |opt, arg, unset| {
+        let Some(arg) = arg.filter(|_| !unset) else {
+            return error!("{} needs a value", b(opt.long()));
+        };
+        depth.set(git_parse_int(arg).unwrap_or(0));
+        0
+    }),
+];
+parse_options(args, prefix, &options, USAGE, PARSE_OPT_KEEP_DASHDASH);
+if args.is_empty() {
+    usage_msg_opt(format_args!("no path given"), USAGE, &options);
+}
+```
+
+| C | Rust |
+| --- | --- |
+| `argc = parse_options(argc, argv, ...)` | `args` is the remaining `Vec<Vec<u8>>`; `args[0]` is dropped as in C |
+| `OPT_END()` | not needed |
+| short name `0`, long name or argh `NULL` | `0`, `""` |
+| `OPT_X_F(..., flags)`, `.flags`, `.defval`, `.argh` | builder methods, e.g. `opt_x(...).flags(f).defval("HEAD")` |
+| `OPT__NAME()` | `opt_name()` |
+| `int` flag, tri-state `int` | `Cell<bool>` or `Cell<i32>`, `Cell<Option<bool>>` |
+| `char *`, `struct string_list`, `struct strvec` | `RefCell<OptString>`, `RefCell<StringList>`, `RefCell<Vec<Vec<u8>>>` |
+| `opt->value` in a callback | a captured variable |
+| `PARSE_OPT_CMDMODE` on a callback | `.cmdmode(&var)` |
+| `OPT_SET_INT` with an enum | `opt_set`, which cannot be negated |
+| `OPT__VERBOSITY`, `OPT_IPVERSION` (two entries) | `let [v, q] = opt_verbosity(&n);`, then list both |
+| `OPT_SUBCOMMAND("x", &fn, cmd_x)` | `opt_subcommand("x", &func, cmd_x)` with `func: Cell<Option<FnType>>` |
+| `PARSE_OPT_ONE_SHOT` on `argv + i` | `parse_options_one_shot(args, i, ...)` |
+| `ctx->argv[0]`, `ctx->argv += n` | `ctx.args()[0]`, `ctx.advance(n)` |
+| `parse_options_dup()` | `options.to_vec()` |
+| usage `NULL` | an empty slice |
+
+Options apply from left to right and may share a variable. To store into plain
+struct fields, use `Cell::from_mut(&mut opts.field)` and `drop(options)` before
+reading them. Never keep a `RefCell` borrow alive while parsing.
+
+## Generated tables
+
+`command_list.rs` is the counterpart of command-list.h. After changing the
+base version, run:
+
+```
+python3 compat/generate_command_list.py <upstream source> crates/gitcore/src/command_list.rs
+```
+
 ## Unported behaviour
 
 Code paths that are not ported yet must `die!("not ported: ...")`. Never
@@ -45,4 +111,6 @@ failure does not count as passing because of such an error.
 
 * `compat/upstream/build.sh` builds the reference; `compat/harness/run.py`
   runs the unmodified upstream tests against either implementation.
+* `compat/harness/test_tool_diff.py` compares the `test_tool` example with
+  upstream's `test-tool` (`cargo build --examples` first).
 * `cargo test` and `cargo clippy --all-targets` stay clean.
