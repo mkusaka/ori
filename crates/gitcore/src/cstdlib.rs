@@ -7,6 +7,11 @@ pub(crate) fn at(s: &[u8], i: usize) -> u8 {
     s.get(i).copied().unwrap_or(0)
 }
 
+/// The C string at the start of `s`: what precedes the first NUL.
+pub fn c_str(s: &[u8]) -> &[u8] {
+    &s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]
+}
+
 /// Returns the sign, the magnitude (`None` on overflow) and the number of
 /// bytes consumed, which is 0 if there are no digits.
 fn scan(s: &[u8]) -> (bool, Option<u64>, usize) {
@@ -49,6 +54,12 @@ pub fn strtoumax(s: &[u8]) -> (u64, usize) {
 /// `atoi()`, which truncates the result of `strtol()`.
 pub fn atoi(s: &[u8]) -> i32 {
     strtol(s).0 as i32
+}
+
+/// `strtol_i(s, 10, ...)` of git-compat-util.h: the whole string as an `int`.
+pub fn strtol_i(s: &[u8]) -> Option<i32> {
+    let (value, used) = strtol(s);
+    if used == 0 || used != s.len() { None } else { i32::try_from(value).ok() }
 }
 
 #[cfg(test)]

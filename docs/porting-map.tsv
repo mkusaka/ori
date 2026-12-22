@@ -121,3 +121,5 @@ write-or-die.c	gitcore::write_or_die	ported
 packfile.c	gitcore::packfile	pending
 promisor-remote.c	gitcore::promisor_remote	pending (dies when needed)
 progress.c	gitcore::progress	pending (dies when needed)
+pkt-line.c	gitcore::pkt_line	ported (demultiplex_sideband() dies until sideband.c is ported)
+sub-process.c	gitcore::sub_process	ported
