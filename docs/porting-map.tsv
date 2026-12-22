@@ -200,6 +200,12 @@ userdiff.c	gitcore::userdiff	ported (textconv caching waits for notes-cache.c)
 simple-ipc.h	gitcore::simple_ipc	ported
 compat/simple-ipc/ipc-shared.c	gitcore::simple_ipc	ported
 compat/simple-ipc/ipc-unix-socket.c	gitcore::simple_ipc	ported
+entry.c	gitcore::entry	ported (submodule updates wait for submodule.c)
+entry.h	gitcore::entry	ported
+parallel-checkout.c	gitcore::parallel_checkout	ported
+parallel-checkout.h	gitcore::parallel_checkout	ported
+builtin/checkout--worker.c	gitcore::builtin::checkout_worker	ported
+builtin/checkout-index.c	gitcore::builtin::checkout_index	ported
 unix-socket.c	gitcore::unix_socket	ported
 unix-stream-server.c	gitcore::unix_stream_server	ported
 mailmap.c	gitcore::mailmap	ported

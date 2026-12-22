@@ -45,6 +45,11 @@ impl Repo {
         Some(repo)
     }
 
+    /// The repository in another directory, which will be removed as well.
+    pub fn at(&self, dir: PathBuf) -> Repo {
+        Repo { upstream: self.upstream.clone(), dir }
+    }
+
     fn command(&self, program: &str) -> Command {
         let mut cmd = Command::new(self.upstream.join(program));
         cmd.current_dir(&self.dir)
