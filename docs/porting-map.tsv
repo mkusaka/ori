@@ -222,3 +222,4 @@ compat/terminal.c	gitcore::terminal	ported
 prompt.c	gitcore::prompt	ported
 bloom.c	gitcore::bloom	partial (computing filters needs diff.c)
 midx-write.c	gitcore::midx_write	partial (bitmaps pending)
+refs/reftable-backend.c	gitcore::refs::reftable_backend	ported
