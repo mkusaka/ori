@@ -1,0 +1,15 @@
+[package]
+name = "githttp"
+description = "HTTP support for the Git client, for the programs that link libcurl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+curl-sys = { version = "0.4", default-features = false }
+gitcore = { path = "../gitcore" }
+libc = "0.2"
+
+[lints]
+workspace = true
