@@ -22,7 +22,7 @@ pub fn replace_refs_enabled(r: &'static Repository) -> bool {
 }
 
 /// `prepare_replace_object()`
-fn prepare_replace_object(r: &'static Repository) {
+pub(crate) fn prepare_replace_object(r: &'static Repository) {
     let map = &r.objects().replace_map;
     if map.borrow().is_some() {
         return;

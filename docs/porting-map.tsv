@@ -100,7 +100,8 @@ tree.c	gitcore::tree	ported
 tag.c	gitcore::tag	ported
 commit.c	gitcore::commit	partial (ignored_log_message_bytes pending)
 commit-slab.h	gitcore::commit_slab	ported
-commit-graph.c	gitcore::commit_graph	pending (placeholder: no lookups)
+commit-graph.c	gitcore::commit_graph	ported
+bloom.c	gitcore::bloom	ported
 object-file.c	gitcore::object_file	partial (work tree files, transactions pending)
 loose.c	gitcore::loose	ported
 odb/source.c	gitcore::odb::source	ported
@@ -118,24 +119,21 @@ replace-object.c	gitcore::replace_object	ported
 statinfo.c	gitcore::statinfo	ported
 write-or-die.c	gitcore::write_or_die	ported
 packfile.c	gitcore::packfile	ported
+packfile-list.c	gitcore::packfile_list	ported
+csum-file.c	gitcore::csum_file	ported
+hash-lookup.c	gitcore::hash_lookup	ported
+pack-revindex.c	gitcore::pack_revindex	ported
+pack-mtimes.c	gitcore::pack_mtimes	ported
+pack-check.c	gitcore::pack_check	ported
+pack-write.c	gitcore::pack_write	ported
+pack-objects.c	gitcore::pack_objects	ported
+chunk-format.c	gitcore::chunk_format	ported
+midx.c	gitcore::midx	ported
+midx-write.c	gitcore::midx_write	partial (bitmaps with promisor packs need revision.c)
+pack-bitmap.c	gitcore::pack_bitmap	partial (walks that fill in missing bitmaps need revision.c)
+pack-bitmap-write.c	gitcore::pack_bitmap_write	ported
+pseudo-merge.c	gitcore::pseudo_merge	ported
 promisor-remote.c	gitcore::promisor_remote	ported
-tree-walk.c	gitcore::tree_walk	ported (attribute pathspecs pending)
-shallow.c	gitcore::shallow	partial (shallow file and grafts)
-pathspec.c	gitcore::pathspec	ported
-alias.c	gitcore::alias	ported
-pager.c	gitcore::pager	ported
-common-init.c	gitcore::common_init	ported
-common-main.c	gitcore::common_init	ported
-common-exit.c	gitcore::stdio	partial (check of bug() pending)
-git.c	gitcore::git	ported (unported commands die)
-builtin/init-db.c	gitcore::builtin::init_db	ported
-builtin/check-ref-format.c	gitcore::builtin::check_ref_format	ported (--branch waits for object names)
-builtin/column.c	gitcore::builtin::column	ported
-builtin/config.c	gitcore::builtin::config	ported (edit waits for editor.c, --worktree with linked worktrees for worktree.c)
-builtin/get-tar-commit-id.c	gitcore::builtin::get_tar_commit_id	ported
-builtin/mailsplit.c	gitcore::builtin::mailsplit	ported
-builtin/stripspace.c	gitcore::builtin::stripspace	ported
-builtin/url-parse.c	gitcore::builtin::url_parse	ported
 progress.c	gitcore::progress	ported
 hook.c	gitcore::hook	ported
 thread-utils.c	gitcore::thread_utils	ported (online_cpus; the mutex helpers are std::sync)
@@ -153,6 +151,23 @@ trace2/tr2_tls.c	gitcore::trace2::tr2_tls	ported
 trace2/tr2_tmr.c	gitcore::trace2::tr2_tmr	ported
 compat/darwin/procinfo.c	gitcore::procinfo	ported
 compat/linux/procinfo.c	gitcore::procinfo	ported
+tree-walk.c	gitcore::tree_walk	ported (attribute pathspecs pending)
+shallow.c	gitcore::shallow	partial (shallow file and grafts)
+pathspec.c	gitcore::pathspec	ported
+alias.c	gitcore::alias	ported
+pager.c	gitcore::pager	ported
+common-init.c	gitcore::common_init	ported
+common-main.c	gitcore::common_init	ported
+common-exit.c	gitcore::stdio	partial (check of bug() pending)
+git.c	gitcore::git	ported (unported commands die)
+builtin/init-db.c	gitcore::builtin::init_db	ported
+builtin/check-ref-format.c	gitcore::builtin::check_ref_format	ported (--branch waits for object names)
+builtin/column.c	gitcore::builtin::column	ported
+builtin/config.c	gitcore::builtin::config	ported (edit waits for editor.c, --worktree with linked worktrees for worktree.c)
+builtin/get-tar-commit-id.c	gitcore::builtin::get_tar_commit_id	ported
+builtin/mailsplit.c	gitcore::builtin::mailsplit	ported
+builtin/stripspace.c	gitcore::builtin::stripspace	ported
+builtin/url-parse.c	gitcore::builtin::url_parse	ported
 refs/refs-internal.h	gitcore::refs::internal	ported
 refs/iterator.c	gitcore::refs::iterator	ported
 refs/ref-cache.c	gitcore::refs::ref_cache	ported
@@ -162,20 +177,9 @@ refs/files-backend.c	gitcore::refs::files_backend	ported
 worktree.c	gitcore::worktree	ported (rebase and bisect state wait for wt-status.c)
 dir-iterator.c	gitcore::dir_iterator	ported
 object-file-convert.c	gitcore::object_file_convert	ported
-packfile-list.c	gitcore::packfile_list	ported
-csum-file.c	gitcore::csum_file	ported
-hash-lookup.c	gitcore::hash_lookup	ported
-pack-revindex.c	gitcore::pack_revindex	ported
-pack-mtimes.c	gitcore::pack_mtimes	ported
-pack-check.c	gitcore::pack_check	ported
-chunk-format.c	gitcore::chunk_format	ported
-midx.c	gitcore::midx	ported
-pack-bitmap.c	gitcore::pack_bitmap	pending (only the checksum verification)
 tmp-objdir.c	gitcore::tmp_objdir	ported
 gpg-interface.c	gitcore::gpg_interface	ported
 commit-reach.c	gitcore::commit_reach	ported
-pack-write.c	gitcore::pack_write	ported
-pack-objects.c	gitcore::pack_objects	ported
 pkt-line.c	gitcore::pkt_line	ported (demultiplex_sideband() dies until sideband.c is ported)
 sub-process.c	gitcore::sub_process	ported
 attr.c	gitcore::attr	ported

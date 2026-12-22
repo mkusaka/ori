@@ -113,7 +113,7 @@ impl OdbSource for OdbSourceInmemory {
         &'static self,
         request: Option<&ObjectInfo>,
         cb: &mut ForEachObjectCb<'_>,
-        opts: &ForEachObjectOptions,
+        opts: &ForEachObjectOptions<'_>,
     ) -> i32 {
         // In-memory objects are neither promisor objects nor do they live in
         // the local object directory, so there is nothing to iterate over.
