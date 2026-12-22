@@ -184,7 +184,7 @@ convert.c	gitcore::convert	ported
 merge-ll.c	gitcore::merge_ll	ported
 rerere.c	gitcore::rerere	ported
 submodule-config.c	gitcore::submodule_config	ported
-submodule.c	gitcore::submodule	partial (finding the submodules changed in a range of commits, and showing their differences, wait for revision.c and diff.c)
+submodule.c	gitcore::submodule	partial (finding the submodules changed in a range of commits and --submodule=log wait for revision.c)
 userdiff.c	gitcore::userdiff	ported (textconv caching waits for notes-cache.c)
 reflog.c	gitcore::reflog	ported
 refspec.c	gitcore::refspec	ported (apply_negative_refspecs() waits for remote.c)

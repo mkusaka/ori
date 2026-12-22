@@ -1,10 +1,14 @@
 //! `test-tool submodule`, `submodule-config` and `submodule-nested-repo-config`,
 //! and more commands that call functions of submodule.c.
 
+use gitcore::config::repo_config;
+use gitcore::diff::*;
+use gitcore::diffcore::{DIRTY_SUBMODULE_MODIFIED, DIRTY_SUBMODULE_UNTRACKED};
 use gitcore::repository::{Repository, the_repository};
 use gitcore::setup::{setup_git_directory, setup_work_tree};
 use gitcore::submodule::*;
 use gitcore::submodule_config::*;
+use gitcore::tree_diff::diff_tree_oid;
 use gitcore::usage::b;
 use gitcore::{die, eprintf, object_name, printf, stdio, strbuf};
 
@@ -95,6 +99,23 @@ pub fn cmd_submodule(args: &mut Vec<Vec<u8>>) -> i32 {
             let checked = commit(1).is_none()
                 || submodule_move_head(arg(0), None, commit(1), commit(2), force | SUBMODULE_MOVE_HEAD_DRY_RUN) == 0;
             return flag(checked && submodule_move_head(arg(0), None, commit(1), commit(2), force) == 0);
+        }
+        // git diff-tree -p -r <options> <old> <new>
+        b"diff-tree" => {
+            repo_config(Some(repo), &mut git_diff_basic_config);
+            let mut opt = DiffOptions::new(repo);
+            opt.flags.recursive = true;
+            let (mut options, trees) = (rest[..rest.len() - 2].to_vec(), &rest[rest.len() - 2..]);
+            while !options.is_empty() {
+                let used = diff_opt_parse(&mut opt, &mut options, 0, None);
+                options.drain(..used);
+            }
+            opt.output_format |= DIFF_FORMAT_PATCH;
+            diff_setup_done(&mut opt);
+            let tree = |i: usize| object_name::repo_get_oid_treeish(repo, &trees[i]);
+            diff_tree_oid(tree(0).as_ref(), tree(1).as_ref(), b"", &mut opt);
+            diffcore_std(&mut opt);
+            diff_flush(&mut opt);
         }
         // git mv and git rm on .gitmodules
         b"rename" => return flag(update_path_in_gitmodules(arg(0), arg(1)) == 0),

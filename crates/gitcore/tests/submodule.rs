@@ -132,7 +132,7 @@ fn names_and_urls() {
         https:///example.com/foo.git\nhttp://example.com:test/foo.git\nhttps::example.com/foo.git\n\
         http:::example.com/foo.git\n../a\n../\n..\n./../../x:y\nhttps:/x\nhttp:\nhttp://\nhttps://[::1]:3/x\n\
         ftps://x%0a/\nftp://host/%0A\ngit@host:path\nssh://h/%zz\n./%zz\nhttps://u:p@h/x\nhttps::\n/abs/%0a\n\n\
-        ext::sh -c x\nhttps://h/%00x\n../..//..///:x\n./a/../../:x\n";
+        ext::sh -c x\nhttps://h/%00x\n./%00%0a\n../..//..///:x\n./a/../../:x\n";
     helper(&repo, &["check-url"], urls);
 }
 
@@ -369,6 +369,52 @@ fn adding_and_removing() {
     let additions: [&[&str]; 3] =
         [&["git", "checkout", "-q", "main"], &["move-head", "sub", "", &new], &["move-head", "dir/other", "", &other]];
     in_both("move-add", "git -c submodule.recurse=true checkout -q HEAD~2", &checkout(&["main"]), &additions);
+}
+
+#[test]
+fn differences() {
+    let Some(repo) = superproject("submodule-differences", "sha1") else { return };
+    // Commits that nobody has, on one side and on both.
+    let id = |c: char| c.to_string().repeat(40);
+    for (tag, commit) in [("gone", id('1')), ("gone-too", id('2'))] {
+        repo.git(&["update-index", "--cacheinfo", &format!("160000,{commit},sub")]);
+        let tree = repo.text(&["write-tree"]);
+        repo.git(&["tag", tag, &tree]);
+    }
+    repo.git(&["reset", "-q"]);
+    let check = |options: &[&str], trees: [&str; 2]| {
+        let theirs = [&["diff-tree", "-p", "-r"], options, &trees[..]].concat();
+        same(&repo, &[&["diff-tree"], options, &trees[..]].concat(), "git", &theirs, "")
+    };
+    let missing = [["HEAD~2", "HEAD"], ["HEAD", "HEAD~2"], ["HEAD", "gone"], ["gone", "HEAD"], ["gone", "gone-too"]];
+    let present = [["HEAD~1", "HEAD"], ["HEAD", "HEAD~1"]];
+    let all = |has_objects: bool| {
+        for trees in missing {
+            check(&["--submodule=log"], trees);
+            check(&["--submodule=diff"], trees);
+        }
+        for trees in present {
+            let shown = check(&["--submodule=diff"], trees);
+            assert_eq!(shown.contains("sub/file"), has_objects, "{shown}");
+            check(&["--submodule=diff", "-R", "--color=always", "--src-prefix=x/"], trees);
+        }
+    };
+    all(true);
+    for value in ["all", "dirty", "none"] {
+        repo.git(&["config", "submodule.sub.ignore", value]);
+        check(&["--submodule=diff"], present[0]);
+        check(&["--ignore-submodules=none"], present[0]);
+        check(&["--ignore-submodules"], present[0]);
+    }
+    repo.git(&["config", "--unset", "submodule.sub.ignore"]);
+    repo.git(&["config", "-f", ".gitmodules", "submodule.sub.ignore", "all"]);
+    check(&[], present[0]);
+    repo.git(&["checkout", "-q", ".gitmodules"]);
+    // With only the git directory.
+    std::fs::remove_dir_all(repo.dir.join("sub")).unwrap();
+    all(true);
+    std::fs::remove_dir_all(repo.dir.join(".git/modules/sub")).unwrap();
+    all(false);
 }
 
 #[test]

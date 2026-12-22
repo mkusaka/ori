@@ -8,6 +8,7 @@
 //! submodule path or name.
 
 use crate::config::*;
+use crate::cstdlib::c_str;
 use crate::dir::{starts_with_dot_dot_slash, starts_with_dot_slash};
 use crate::hash::ObjectId;
 use crate::object::{ObjectType, s_isdir, s_isgitlink};
@@ -182,6 +183,11 @@ fn url_to_curl_url(url: &[u8]) -> Option<&[u8]> {
     explicit.or_else(|| implied.iter().any(|prefix| url.starts_with(prefix)).then_some(url))
 }
 
+/// Only up to an encoded NUL, as upstream.
+fn decodes_to_newline(url: &[u8]) -> bool {
+    c_str(&url_decode(url)).contains(&b'\n')
+}
+
 /// Is the URL valid per RFC3986?
 pub fn check_submodule_url(url: &[u8]) -> bool {
     if looks_like_command_line_option(url) {
@@ -190,7 +196,7 @@ pub fn check_submodule_url(url: &[u8]) -> bool {
     if submodule_url_is_relative(url) || url.starts_with(b"git://") {
         // This could be appended to an http URL and url-decoded;
         // check for malicious characters.
-        if url_decode(url).contains(&b'\n') {
+        if decodes_to_newline(url) {
             return false;
         }
         // URLs which escape their root via "../" can overwrite
@@ -202,7 +208,7 @@ pub fn check_submodule_url(url: &[u8]) -> bool {
         return dotdots == 0 || !matches!(next.first(), Some(b':' | b'/'));
     }
     if let Some(curl_url) = url_to_curl_url(url) {
-        return url_normalize(curl_url).is_ok_and(|normalized| !url_decode(&normalized.url).contains(&b'\n'));
+        return url_normalize(curl_url).is_ok_and(|normalized| !decodes_to_newline(&normalized.url));
     }
     true
 }

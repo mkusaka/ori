@@ -2,7 +2,12 @@
 
 use crate::abspath::{absolute_path, is_dir_sep, is_directory, realpath, realpath_gently};
 use crate::advise;
+use crate::alloc::CommitRef;
+use crate::commit::{clear_commit_marks, lookup_commit_reference};
+use crate::commit_reach::repo_get_merge_bases;
 use crate::config::{git_config_bool, repo_config, repo_config_rename_section_in_file, repo_config_set_in_file_gently};
+use crate::diff::*;
+use crate::diffcore::{DIRTY_SUBMODULE_MODIFIED, DIRTY_SUBMODULE_UNTRACKED};
 use crate::dir::{connect_work_tree_and_git_dir, is_empty_dir, match_pathspec, read_dir, relocate_gitdir};
 use crate::environment::DEFAULT_ABBREV;
 use crate::hash::ObjectId;
@@ -52,9 +57,6 @@ pub enum SubmoduleUpdateStrategy {
     None,
     Command(Vec<u8>),
 }
-
-pub const DIRTY_SUBMODULE_UNTRACKED: u32 = 1;
-pub const DIRTY_SUBMODULE_MODIFIED: u32 = 2;
 
 pub const SUBMODULE_REMOVAL_DIE_ON_ERROR: u32 = 1 << 0;
 pub const SUBMODULE_REMOVAL_IGNORE_UNTRACKED: u32 = 1 << 1;
@@ -152,23 +154,13 @@ pub fn stage_updated_gitmodules(istate: &IndexState) {
     }
 }
 
-/// Which changes of a submodule the configuration wants to be ignored; for
-/// `set_diffopt_flags_from_submodule_config()`.
-pub enum SubmoduleIgnore {
-    Unspecified,
-    /// A value for `handle_ignore_submodules_arg()`.
-    Arg(Vec<u8>),
-    /// Only set `ignore_submodules`: .gitmodules is not merged.
-    All,
-}
-
-pub fn submodule_ignore_config(path: &[u8]) -> SubmoduleIgnore {
+pub fn set_diffopt_flags_from_submodule_config(flags: &mut DiffFlags, path: &[u8]) {
     let r = the_repository();
-    let Some(submodule) = submodule_from_path(r, None, path) else { return SubmoduleIgnore::Unspecified };
+    let Some(submodule) = submodule_from_path(r, None, path) else { return };
     match submodule_config_string(r, &submodule.name, "ignore").or_else(|| submodule.ignore.clone()) {
-        Some(ignore) => SubmoduleIgnore::Arg(ignore),
-        None if is_gitmodules_unmerged(&r.index()) => SubmoduleIgnore::All,
-        None => SubmoduleIgnore::Unspecified,
+        Some(ignore) => handle_ignore_submodules_arg(flags, &ignore),
+        None if is_gitmodules_unmerged(&r.index()) => flags.ignore_submodules = true,
+        None => {}
     }
 }
 
@@ -312,6 +304,182 @@ pub fn open_submodule(path: &[u8]) -> Option<&'static Repository> {
     // Mark it as a submodule
     out.submodule_prefix.set(Some(crate::repository::leak(path.to_vec())));
     Some(out)
+}
+
+/// What a submodule changed from and to, as shown in a diff.
+struct SubmoduleChange {
+    sub: Option<&'static Repository>,
+    left: Option<CommitRef>,
+    right: Option<CommitRef>,
+}
+
+impl SubmoduleChange {
+    fn release(self) {
+        [self.left, self.right].into_iter().flatten().for_each(|commit| clear_commit_marks(commit, !0));
+        if let Some(sub) = self.sub {
+            sub.clear();
+        }
+    }
+}
+
+/// Helper function to display the submodule header line prior to the full
+/// summary output.
+///
+/// If it can locate the submodule git directory it will create a repository
+/// handle for the submodule and lookup both the left and right commits.
+fn show_submodule_header(
+    o: &mut DiffOptions,
+    path: &[u8],
+    one: &ObjectId,
+    two: &ObjectId,
+    dirty_submodule: u32,
+) -> SubmoduleChange {
+    let sub = open_submodule(path);
+    if dirty_submodule & DIRTY_SUBMODULE_UNTRACKED != 0 {
+        diff_emit_submodule_untracked(o, path);
+    }
+    if dirty_submodule & DIRTY_SUBMODULE_MODIFIED != 0 {
+        diff_emit_submodule_modified(o, path);
+    }
+
+    let mut message = match () {
+        _ if one.is_null() => Some("(new submodule)"),
+        _ if two.is_null() => Some("(submodule deleted)"),
+        _ if sub.is_none() => Some("(commits not present)"),
+        _ => None,
+    };
+    let (mut left, mut right) = (None, None);
+    let (mut fast_forward, mut fast_backward) = (false, false);
+    if let Some(sub) = sub {
+        // Attempt to lookup the commit references, and determine if this is
+        // a fast forward or fast backwards update.
+        left = lookup_commit_reference(sub, one);
+        right = lookup_commit_reference(sub, two);
+
+        // Warn about missing commits in the submodule project, but only if
+        // they aren't null.
+        if !one.is_null() && left.is_none() || !two.is_null() && right.is_none() {
+            message = Some("(commits not present)");
+        }
+        match (left, right) {
+            (Some(left), Some(right)) => match repo_get_merge_bases(sub, left, right) {
+                None => message = Some("(corrupt repository)"),
+                Some(merge_bases) => {
+                    fast_forward = merge_bases.first() == Some(&left);
+                    fast_backward = !fast_forward && merge_bases.first() == Some(&right);
+                }
+            },
+            // Upstream finds that they are the same.
+            (None, None) => fast_forward = true,
+            // Reports a commit that cannot be parsed.
+            (Some(left), None) if left.parse(sub) != 0 => {
+                error!("could not parse commit {}", left.object.oid);
+                message = Some("(corrupt repository)");
+            }
+            _ => {}
+        }
+    }
+    let change = SubmoduleChange { sub, left, right };
+    if sub.is_some() && one == two && message != Some("(corrupt repository)") {
+        return change;
+    }
+
+    let repo = sub.unwrap_or(o.repo);
+    let abbrev = |oid| repo_find_unique_abbrev(repo, oid, DEFAULT_ABBREV.get());
+    let dots = if fast_backward || fast_forward { ".." } else { "..." };
+    let mut sb = xstrfmt!("Submodule {} {}{}{}", b(path), abbrev(one), dots, abbrev(two));
+    match message {
+        Some(message) => addf!(sb, " {}\n", message),
+        None => addf!(sb, "{}:\n", if fast_backward { " (rewind)" } else { "" }),
+    }
+    diff_emit_submodule_header(o, &sb);
+    change
+}
+
+pub fn show_submodule_diff_summary(
+    o: &mut DiffOptions,
+    path: &[u8],
+    one: &ObjectId,
+    two: &ObjectId,
+    dirty_submodule: u32,
+) {
+    let change = show_submodule_header(o, path, one, two, dirty_submodule);
+    // If we don't have both a left and a right pointer, there is no
+    // reason to try and display a summary. The header line should contain
+    // all the information the user needs.
+    if change.left.is_some() && change.right.is_some() && change.left != change.right {
+        die!("not ported: listing the commits of a submodule");
+    }
+    change.release();
+}
+
+pub fn show_submodule_inline_diff(
+    o: &mut DiffOptions,
+    path: &[u8],
+    one: &ObjectId,
+    two: &ObjectId,
+    dirty_submodule: u32,
+) {
+    let change = show_submodule_header(o, path, one, two, dirty_submodule);
+    // We need a valid left and right commit to display a difference
+    if (change.left.is_some() || one.is_null()) && (change.right.is_some() || two.is_null()) {
+        run_submodule_diff(o, path, [change.left.map(|_| one), change.right.map(|_| two)], dirty_submodule, change.sub);
+    }
+    change.release();
+}
+
+fn run_submodule_diff(
+    o: &mut DiffOptions,
+    path: &[u8],
+    oids: [Option<&ObjectId>; 2],
+    dirty_submodule: u32,
+    sub: Option<&'static Repository>,
+) {
+    let empty_tree = the_repository().hash_algo().empty_tree();
+    let [old_oid, new_oid] = oids.map(|oid| oid.unwrap_or(empty_tree).to_string());
+
+    // TODO: other options may need to be passed here.
+    let mut cp = git_in_submodule(path);
+    cp.out = -1;
+    cp.args(["diff", "--submodule=diff"]);
+    cp.arg(if want_color(o.use_color) { "--color=always" } else { "--color=never" });
+    let (mut src, mut dst) = (&o.a_prefix, &o.b_prefix);
+    if o.flags.reverse_diff {
+        (src, dst) = (dst, src);
+    }
+    for (option, prefix) in [("src", src), ("dst", dst)] {
+        cp.arg(xstrfmt!("--{}-prefix={}{}/", option, b(prefix.as_deref().unwrap_or_default()), b(path)));
+    }
+    cp.arg(old_oid);
+    // If the submodule has modified content, we will diff against the
+    // work tree, under the assumption that the user has asked for the
+    // diff format and wishes to actually see all differences even if they
+    // haven't yet been committed to the submodule yet.
+    if dirty_submodule & DIRTY_SUBMODULE_MODIFIED == 0 {
+        cp.arg(new_oid);
+    }
+
+    if !is_directory(path) {
+        // fall back to absorbed git dir, if any
+        let Some(sub) = sub else { return };
+        cp.dir = Some(sub.git_dir().to_vec());
+        cp.env.extend([b"GIT_DIR=.".to_vec(), b"GIT_WORK_TREE=.".to_vec()]);
+    }
+
+    if start_command(&mut cp) != 0 {
+        diff_emit_submodule_error(o, b"(diff failed)\n");
+        return;
+    }
+    let mut fp = Stream::from_fd(cp.out);
+    let mut line = Vec::new();
+    while fp.read_until(b'\n', &mut line) {
+        diff_emit_submodule_pipethrough(o, &line);
+        line.clear();
+    }
+    fp.close();
+    if finish_command(&mut cp) != 0 {
+        diff_emit_submodule_error(o, b"(diff failed)\n");
+    }
 }
 
 /// Check if we want to update any submodule.
