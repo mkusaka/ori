@@ -1,0 +1,69 @@
+//! Decimal number parsing with the exact semantics of the C library's
+//! `strtol()` family, which upstream uses to scan text: leading white space
+//! and a sign are accepted, and overflow saturates.
+
+/// `*(s + i)` for a NUL-terminated string: the terminator past the end.
+pub(crate) fn at(s: &[u8], i: usize) -> u8 {
+    s.get(i).copied().unwrap_or(0)
+}
+
+/// Returns the sign, the magnitude (`None` on overflow) and the number of
+/// bytes consumed, which is 0 if there are no digits.
+fn scan(s: &[u8]) -> (bool, Option<u64>, usize) {
+    let mut i = s.iter().take_while(|c| matches!(c, b' ' | b'\t'..=b'\r')).count();
+    let negative = at(s, i) == b'-';
+    if negative || at(s, i) == b'+' {
+        i += 1;
+    }
+    let digits = s[i.min(s.len())..].iter().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+        return (false, Some(0), 0);
+    }
+    let value = s[i..i + digits].iter().try_fold(0u64, |v, &c| v.checked_mul(10)?.checked_add(u64::from(c - b'0')));
+    (negative, value, i + digits)
+}
+
+/// `strtol(s, &end, 10)`: the value and the number of bytes consumed.
+pub fn strtol(s: &[u8]) -> (i64, usize) {
+    let (negative, value, used) = scan(s);
+    let value = match value {
+        Some(v) if negative => 0i64.checked_sub_unsigned(v),
+        Some(v) => i64::try_from(v).ok(),
+        None => None,
+    };
+    (value.unwrap_or(if negative { i64::MIN } else { i64::MAX }), used)
+}
+
+/// `strtoumax(s, &end, 10)`, also `strtoul()` on LP64 systems. A minus sign
+/// negates the result in unsigned arithmetic, as C specifies.
+pub fn strtoumax(s: &[u8]) -> (u64, usize) {
+    let (negative, value, used) = scan(s);
+    let value = match value {
+        Some(v) if negative => v.wrapping_neg(),
+        Some(v) => v,
+        None => u64::MAX,
+    };
+    (value, used)
+}
+
+/// `atoi()`, which truncates the result of `strtol()`.
+pub fn atoi(s: &[u8]) -> i32 {
+    strtol(s).0 as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follows_the_c_library() {
+        assert_eq!(strtol(b" \x0b-12x"), (-12, 5));
+        assert_eq!(strtol(b"- 1"), (0, 0));
+        assert_eq!(strtol(b"-9223372036854775808"), (i64::MIN, 20));
+        assert_eq!(strtol(b"9223372036854775808"), (i64::MAX, 19));
+        assert_eq!(strtoumax(b"-1"), (u64::MAX, 2));
+        assert_eq!(strtoumax(b"99999999999999999999z"), (u64::MAX, 20));
+        assert_eq!(strtoumax(b"+"), (0, 0));
+        assert_eq!(atoi(b"4294967297"), 1);
+    }
+}

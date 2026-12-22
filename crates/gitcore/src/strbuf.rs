@@ -4,6 +4,7 @@
 //! equivalent are not repeated here.
 
 use crate::ctype::{isalnum, isspace};
+use crate::date::{tm_to_time_t, tz_to_minutes};
 use crate::hex::hex2chr;
 use crate::stdio::Stream;
 use crate::usage::{b, errno, push_decoded, set_errno};
@@ -142,6 +143,15 @@ pub fn complete(sb: &mut Vec<u8>, term: u8) {
 
 pub fn complete_line(sb: &mut Vec<u8>) {
     complete(sb, b'\n');
+}
+
+/// `strbuf_addchars()`: appends `n` copies of `c`.
+pub fn addchars(sb: &mut Vec<u8>, c: u8, n: i32) {
+    match usize::try_from(n) {
+        Ok(n) => sb.resize(sb.len() + n, c),
+        // C converts the count to a huge size_t.
+        Err(_) => die!("you want to use way too much memory"),
+    }
 }
 
 /// `strbuf_expand_step()`: copies literal text up to the next `%`, leaving
@@ -392,6 +402,66 @@ pub fn stripspace(sb: &mut Vec<u8>, comment_prefix: Option<&[u8]>) {
         out.push(b'\n');
     }
     *sb = out;
+}
+
+/// `strbuf_addftime()`: appends `tm` formatted by strftime(3).
+///
+/// There is no portable way to pass timezone information to strftime, so we
+/// handle %z and %Z here. Likewise '%s', because going back to an epoch time
+/// requires knowing the zone.
+///
+/// Note that `tz_offset` is in the "[-+]HHMM" decimal form; this is what we
+/// want for %z, but the computation for %s has to convert to number of
+/// seconds.
+pub fn addftime(sb: &mut Vec<u8>, mut fmt: &[u8], tm: &libc::tm, tz_offset: i32, suppress_tz_name: bool) {
+    if fmt.is_empty() {
+        return;
+    }
+
+    let mut munged_fmt = Vec::new();
+    while expand_step(&mut munged_fmt, &mut fmt) {
+        match fmt.first() {
+            Some(b'%') => munged_fmt.extend_from_slice(b"%%"),
+            Some(b's') => {
+                let time = tm_to_time_t(tm).wrapping_sub(60 * i64::from(tz_to_minutes(tz_offset)));
+                addf(&mut munged_fmt, format_args!("{}", time as u64));
+            }
+            Some(b'z') => addf(&mut munged_fmt, format_args!("{tz_offset:+05}")),
+            Some(b'Z') if suppress_tz_name => (),
+            _ => {
+                munged_fmt.push(b'%');
+                continue;
+            }
+        }
+        fmt = &fmt[1..];
+    }
+
+    let old = sb.len();
+    let mut try_format = |fmt: &[u8], hint: usize| {
+        let fmt = cstr(fmt);
+        sb.resize(old + hint, 0);
+        // SAFETY: the buffer has `hint` writable bytes after `old`, the format
+        // is a C string, and `tm_zone` is null or was set by the C library.
+        let len = unsafe { libc::strftime(sb[old..].as_mut_ptr().cast(), hint, fmt.as_ptr(), tm) };
+        sb.truncate(old + len);
+        len
+    };
+    let mut hint = 128;
+    if try_format(&munged_fmt, hint) == 0 {
+        // strftime reports "0" if it could not fit the result in the buffer.
+        // Unfortunately, it also reports "0" if the requested time string
+        // takes 0 bytes. So our strategy is to munge the format so that the
+        // output contains at least one character, and then drop the extra
+        // character before returning.
+        munged_fmt.push(b' ');
+        loop {
+            hint *= 2;
+            if try_format(&munged_fmt, hint) != 0 {
+                break;
+            }
+        }
+        sb.pop(); // drop munged space
+    }
 }
 
 pub fn strip_file_from_path(sb: &mut Vec<u8>) {
