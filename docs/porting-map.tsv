@@ -1,5 +1,5 @@
 # upstream file	rust module	status
-usage.c	gitcore::usage	ported (trace2 hooks pending)
+usage.c	gitcore::usage	ported
 strbuf.c	gitcore::strbuf	partial (path helpers pending; re-encoding lives in gitcore::utf8)
 wrapper.c	gitcore::wrapper	partial (mmap, writev pending)
 hash.c	gitcore::hash	ported
@@ -45,7 +45,7 @@ setup.c	gitcore::setup	partial (creating repositories pending)
 tempfile.c	gitcore::tempfile	ported
 lockfile.c	gitcore::lockfile	ported
 trace.c	gitcore::trace	ported
-run-command.c	gitcore::run_command	partial (parallel processes, auto maintenance, start_bg_command pending)
+run-command.c	gitcore::run_command	ported
 exec-cmd.c	gitcore::exec_cmd	ported
 advice.c	gitcore::advice	ported
 ident.c	gitcore::ident	ported
@@ -54,7 +54,7 @@ chdir-notify.c	gitcore::chdir_notify	ported
 copy.c	gitcore::copy	ported
 version.c	gitcore::version	partial
 compat/precompose_utf8.c	gitcore::precompose_utf8	ported
-trace2.c	gitcore::trace2	placeholder (dies if tracing is requested)
+trace2.c	gitcore::trace2	ported
 refs.c	gitcore::refs	partial (names and storage formats only)
 odb.c	gitcore::odb	ported
 object-name.c	gitcore::object_name	partial (configuration only)
@@ -120,4 +120,20 @@ statinfo.c	gitcore::statinfo	ported
 write-or-die.c	gitcore::write_or_die	ported
 packfile.c	gitcore::packfile	pending
 promisor-remote.c	gitcore::promisor_remote	pending (dies when needed)
-progress.c	gitcore::progress	pending (dies when needed)
+progress.c	gitcore::progress	ported
+hook.c	gitcore::hook	ported
+thread-utils.c	gitcore::thread_utils	ported (online_cpus; the mutex helpers are std::sync)
+trace2/tr2_cfg.c	gitcore::trace2::tr2_cfg	ported
+trace2/tr2_cmd_name.c	gitcore::trace2::tr2_cmd_name	ported
+trace2/tr2_ctr.c	gitcore::trace2::tr2_ctr	ported
+trace2/tr2_dst.c	gitcore::trace2::tr2_dst	ported
+trace2/tr2_sid.c	gitcore::trace2::tr2_sid	ported
+trace2/tr2_sysenv.c	gitcore::trace2::tr2_sysenv	ported
+trace2/tr2_tbuf.c	gitcore::trace2::tr2_tbuf	ported
+trace2/tr2_tgt_event.c	gitcore::trace2::tr2_tgt_event	ported
+trace2/tr2_tgt_normal.c	gitcore::trace2::tr2_tgt_normal	ported
+trace2/tr2_tgt_perf.c	gitcore::trace2::tr2_tgt_perf	ported
+trace2/tr2_tls.c	gitcore::trace2::tr2_tls	ported
+trace2/tr2_tmr.c	gitcore::trace2::tr2_tmr	ported
+compat/darwin/procinfo.c	gitcore::procinfo	ported
+compat/linux/procinfo.c	gitcore::procinfo	ported
