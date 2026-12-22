@@ -11,5 +11,11 @@ libc = "0.2"
 sha1-checked = "0.10"
 sha2 = "0.10"
 
+# Run the tests in the example as part of `cargo test`.
+[[example]]
+name = "test_tool"
+path = "examples/test_tool/main.rs"
+test = true
+
 [lints]
 workspace = true

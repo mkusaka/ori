@@ -11,7 +11,7 @@ use crate::wrapper::write_in_full;
 use std::cell::Cell;
 use std::fmt;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 const RAW_BASE: u32 = 0x10_FF00;
 
@@ -130,6 +130,7 @@ static ERROR_ROUTINE: Mutex<Option<ReportFn>> = Mutex::new(None);
 static WARN_ROUTINE: Mutex<Option<ReportFn>> = Mutex::new(None);
 static DYING: AtomicUsize = AtomicUsize::new(0);
 static BUG_CALLED: AtomicBool = AtomicBool::new(false);
+static BUG_EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 
 thread_local! {
     static THREAD_DIE: Cell<Option<fn(&[u8]) -> !>> = const { Cell::new(None) };
@@ -221,9 +222,18 @@ pub fn bug_report_fmt(file: &str, line: u32, args: fmt::Arguments<'_>) {
     freport(2, &format!("BUG: {file}:{line}: "), &render(args));
 }
 
+/// `BUG_exit_code`: makes `BUG()` exit instead of aborting (test helpers).
+pub fn set_bug_exit_code(code: i32) {
+    BUG_EXIT_CODE.store(code, Ordering::Relaxed);
+}
+
 pub fn bug_fmt(file: &str, line: u32, args: fmt::Arguments<'_>) -> ! {
     BUG_CALLED.store(false, Ordering::Relaxed);
     freport(2, &format!("BUG: {file}:{line}: "), &render(args));
+    match BUG_EXIT_CODE.load(Ordering::Relaxed) {
+        0 => {}
+        code => stdio::exit(code),
+    }
     std::process::abort()
 }
 
