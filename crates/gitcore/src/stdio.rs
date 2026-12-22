@@ -23,6 +23,7 @@ pub struct Stream {
     eof: bool,
     err: bool,
     owned: bool,
+    unbuffered: bool,
 }
 
 impl Stream {
@@ -37,6 +38,7 @@ impl Stream {
             eof: false,
             err: false,
             owned: true,
+            unbuffered: false,
         }
     }
 
@@ -50,11 +52,17 @@ impl Stream {
             eof: false,
             err: false,
             owned: false,
+            unbuffered: false,
         }
     }
 
     pub fn fd(&self) -> i32 {
         self.fd
+    }
+
+    /// `setbuf(fp, NULL)` for reading: never takes more than was asked for.
+    pub fn set_unbuffered(&mut self) {
+        self.unbuffered = true;
     }
 
     pub fn error(&self) -> bool {
@@ -72,7 +80,7 @@ impl Stream {
         if self.eof {
             return false;
         }
-        self.rbuf.resize(BUFSZ, 0);
+        self.rbuf.resize(if self.unbuffered { 1 } else { BUFSZ }, 0);
         self.rpos = 0;
         let n = xread(self.fd, &mut self.rbuf);
         self.rbuf.truncate(n.max(0) as usize);
