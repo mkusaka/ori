@@ -6,6 +6,7 @@
 mod hook;
 mod parse_options;
 mod progress;
+mod refs;
 mod run_command;
 mod trace2;
 
@@ -20,13 +21,20 @@ const CMDS: &[(&str, Cmd)] = &[
     ("early-scan-options", parse_options::cmd_early_scan_options),
     ("help", cmd_help),
     ("hook", hook::cmd_hook),
+    ("init", refs::cmd_init),
+    ("pack-refs", refs::cmd_pack_refs),
     ("parse-options", parse_options::cmd_parse_options),
     ("parse-options-flags", parse_options::cmd_parse_options_flags),
     ("parse-subcommand", parse_options::cmd_parse_subcommand),
     ("progress", progress::cmd_progress),
+    ("ref-store", refs::cmd_ref_store),
+    ("reflog", refs::cmd_reflog),
+    ("refs", refs::cmd_refs),
     ("run-command", run_command::cmd_run_command),
     ("string-list", cmd_string_list),
     ("trace2", trace2::cmd_trace2),
+    ("update-ref", refs::cmd_update_ref),
+    ("worktree-list", refs::cmd_worktree_list),
 ];
 
 /// t/helper/test-string-list.c

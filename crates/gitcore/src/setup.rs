@@ -1,8 +1,7 @@
 //! Discovery and setup of repositories. Ported from setup.c.
 
 use crate::abspath::{
-    absolute_path, is_absolute_path, is_dir_sep, is_directory, offset_1st_component, prefix_filename, realpath,
-    realpath_gently,
+    absolute_path, is_absolute_path, is_dir_sep, offset_1st_component, prefix_filename, realpath, realpath_gently,
 };
 use crate::chdir_notify::{self, chdir_notify, reparent_relative_path};
 use crate::config::*;
@@ -17,13 +16,16 @@ use crate::parse::{git_env_bool, strtoumax};
 use crate::path::*;
 use crate::precompose_utf8::{precompose_string_if_needed, probe_utf8_pathname_composition};
 use crate::quote::sq_quote_buf_pretty;
+use crate::refs::{check_refname_format, get_main_ref_store, repo_default_branch_name};
 use crate::repository::{
     OLD_PERM_EVERYBODY, OLD_PERM_GROUP, ObjectStorageFormat, PERM_EVERYBODY, PERM_GROUP, RefStorageFormat, Repository,
     SetGitdirArgs, leak,
 };
+use crate::stdio::exit;
 use crate::strbuf;
 use crate::trace::TRACE_SETUP;
 use crate::usage::{b, errno, strerror};
+use crate::worktree::repair_worktrees_after_gitdir_move;
 use crate::wrapper::*;
 
 /// `--bare` was given: treat the repository as bare even if it is not.
@@ -561,62 +563,6 @@ pub fn upgrade_repository_format(repo: &'static Repository, target_version: i32)
     }
     repo_config_set(repo, b"core.repositoryformatversion", Some(target_version.to_string().as_bytes()));
     1
-}
-
-/// Writes the formats of a new or, with `reinit`, a changed repository to its
-/// configuration. `hash_algo` is `None` if it is not known yet.
-pub fn initialize_repository_version(
-    repo: &'static Repository,
-    hash_algo: Option<HashAlgo>,
-    ref_storage_format: RefStorageFormat,
-    object_storage_format: ObjectStorageFormat,
-    reinit: bool,
-) {
-    use crate::config::{repo_config_set, repo_config_set_gently};
-    let ref_payload = repo.ref_storage_payload.get();
-    let object_payload = repo.object_storage_payload.get();
-    // The version is 1 when the format of the references is unknown. This is on
-    // purpose so that git-clone can add the correct object format. It adjusts
-    // the version once it has learned about the format of the remote.
-    let mut target_version = 0;
-    if hash_algo != Some(HashAlgo::Sha1)
-        || ref_storage_format != RefStorageFormat::Files
-        || ref_payload.is_some()
-        || object_storage_format != ObjectStorageFormat::Files
-        || object_payload.is_some()
-    {
-        target_version = 1;
-    }
-    let set_extension = |key: &str, value: Option<Vec<u8>>| {
-        if let Some(value) = value {
-            repo_config_set(repo, key.as_bytes(), Some(&value));
-        } else if reinit {
-            repo_config_set_gently(repo, key.as_bytes(), None);
-        }
-    };
-    let uri = |name: &str, payload: Option<&[u8]>, default: bool| match payload {
-        Some(payload) => Some(xstrfmt!("{}://{}", name, b(payload))),
-        None => (!default).then(|| name.as_bytes().to_vec()),
-    };
-    let hash_name = hash_algo.filter(|a| *a != HashAlgo::Sha1).map(|a| a.name().as_bytes().to_vec());
-    set_extension("extensions.objectformat", hash_name);
-    let default = ref_storage_format == RefStorageFormat::Files;
-    set_extension("extensions.refstorage", uri(ref_storage_format.name(), ref_payload, default));
-    let default = object_storage_format == ObjectStorageFormat::Files;
-    set_extension("extensions.objectstorage", uri(object_storage_format.name(), object_payload, default));
-    if reinit {
-        let mut format = RepositoryFormat::default();
-        format.read(&crate::path::repo_common_path(repo, "config"));
-        if !format.v1_only_extensions.is_empty() {
-            target_version = 1;
-        }
-    }
-    if repo.config_get_bool("init.defaultsubmodulepathconfig") == Some(true) {
-        // This extension requires at least version 1.
-        target_version = 1;
-        repo_config_set(repo, b"extensions.submodulepathconfig", Some(b"true"));
-    }
-    repo_config_set(repo, b"core.repositoryformatversion", Some(&xstrfmt!("{}", target_version)));
 }
 
 /// `READ_GITFILE_ERR_*`.
@@ -1413,7 +1359,7 @@ pub fn daemonize() {
         _ => {
             // Leave the temporary files to the child.
             crate::tempfile::reassign_tempfile_ownership(parent_pid, child_pid);
-            crate::stdio::exit(0);
+            exit(0);
         }
     }
     // SAFETY: no memory is involved.
@@ -1598,12 +1544,28 @@ fn is_reinit(repo: &'static Repository) -> bool {
     access(&head, libc::R_OK) == 0 || strbuf::readlink(&head).is_some()
 }
 
-pub fn create_reference_database(repo: &'static Repository, initial_branch: Option<&[u8]>, _quiet: bool) {
+pub fn create_reference_database(repo: &'static Repository, initial_branch: Option<&[u8]>, quiet: bool) {
     let reinit = is_reinit(repo);
-    if reinit && initial_branch.is_some() {
-        warning!("re-init: ignored --initial-branch={}", b(initial_branch.unwrap_or_default()));
+    let mut err = Vec::new();
+    if get_main_ref_store(repo).create_on_disk(0, &mut err) != 0 {
+        die!("failed to set up refs db: {}", b(&err));
     }
-    die!("not ported: creating the reference database");
+    if reinit {
+        if let Some(initial_branch) = initial_branch {
+            warning!("re-init: ignored --initial-branch={}", b(initial_branch));
+        }
+        return;
+    }
+
+    // Point the HEAD symref to the initial branch if HEAD does not yet exist.
+    let initial_branch = initial_branch.map_or_else(|| repo_default_branch_name(repo, quiet), <[u8]>::to_vec);
+    let ref_ = [b"refs/heads/", &initial_branch[..]].concat();
+    if !check_refname_format(&ref_, 0) {
+        die!("invalid initial branch name: '{}'", b(&initial_branch));
+    }
+    if get_main_ref_store(repo).update_symref(b"HEAD", &ref_, None) < 0 {
+        exit(1);
+    }
 }
 
 /// Returns whether the repository existed before.
@@ -1715,19 +1677,17 @@ pub fn create_object_database(repo: &'static Repository, alternates: &[Vec<u8>])
     }
 }
 
-fn separate_git_dir(_repo: &'static Repository, git_dir: &[u8], git_link: &[u8]) {
+fn separate_git_dir(repo: &'static Repository, git_dir: &[u8], git_link: &[u8]) {
     if let Some(st) = stat(git_link) {
         let src = match st.st_mode {
             mode if s_isreg(mode) => read_gitfile(git_link).unwrap_or_default(),
             mode if s_isdir(mode) => git_link.to_vec(),
             mode => die!("unable to handle file type {}", mode),
         };
-        if is_directory(&[&src[..], b"/worktrees"].concat()) {
-            die!("not ported: repairing worktrees after moving the repository");
-        }
         if rename(&src, git_dir) != 0 {
             die_errno!("unable to move {} to {}", b(&src), b(git_dir));
         }
+        repair_worktrees_after_gitdir_move(repo, &src);
     }
     write_file_buf(git_link, &xstrfmt!("gitdir: {}\n", b(git_dir)));
 }
