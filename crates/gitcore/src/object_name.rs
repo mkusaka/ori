@@ -93,6 +93,16 @@ pub fn repo_peel_to_type(
     }
 }
 
+/// `repo_find_unique_abbrev()`: the shortest unambiguous name with at least
+/// `len` digits, or for a negative `len` with the default number of them.
+pub fn repo_find_unique_abbrev(r: &'static Repository, oid: &ObjectId, len: i32) -> String {
+    let hexsz = oid.algo().hexsz();
+    let len = r.objects().find_abbrev_len(oid, u32::try_from(len).ok());
+    let mut hex = oid.to_string();
+    hex.truncate(len.map_or(hexsz, |len| len as usize));
+    hex
+}
+
 pub fn repo_get_oid(_repo: &'static Repository, name: &[u8]) -> Option<ObjectId> {
     die!("not ported: resolving the object name '{}'", b(name))
 }

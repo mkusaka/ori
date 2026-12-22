@@ -97,13 +97,13 @@ diffcore-delta.c	gitcore::diffcore_delta	partial (filespec caching left to the c
 alloc.c	gitcore::alloc	ported
 blob.c	gitcore::blob	ported
 tree.c	gitcore::tree	ported
-tag.c	gitcore::tag	partial (signature checks pending)
-commit.c	gitcore::commit	partial (creating commits, signatures, fork points, hooks pending)
+tag.c	gitcore::tag	ported
+commit.c	gitcore::commit	partial (get_fork_point, ignored_log_message_bytes, run_commit_hook pending)
 commit-slab.h	gitcore::commit_slab	ported
 commit-graph.c	gitcore::commit_graph	pending (placeholder: no lookups)
 object-file.c	gitcore::object_file	partial (work tree files, transactions pending)
-object-file-convert.c	gitcore::object_file	pending (dies when needed)
-loose.c	gitcore::loose	pending (dies when needed)
+object-file-convert.c	gitcore::object_file_convert	ported
+loose.c	gitcore::loose	ported
 odb/source.c	gitcore::odb::source	ported
 odb/source-files.c	gitcore::odb::source_files	partial (optimize pending)
 odb/source-loose.c	gitcore::odb::source_loose	ported
@@ -131,3 +131,5 @@ common-main.c	gitcore::common_init	ported
 common-exit.c	gitcore::stdio	partial (trace2, check of bug() pending)
 git.c	gitcore::git	ported (unported commands die)
 builtin/init-db.c	gitcore::builtin::init_db	ported
+tmp-objdir.c	gitcore::tmp_objdir	ported
+gpg-interface.c	gitcore::gpg_interface	ported
