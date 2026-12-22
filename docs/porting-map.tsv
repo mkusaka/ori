@@ -74,3 +74,23 @@ reftable/system.c	gitcore::reftable::system	ported (local tempfile/lockfile; con
 reftable/table.c	gitcore::reftable::table	ported
 reftable/tree.c	gitcore::reftable::tree	ported
 reftable/writer.c	gitcore::reftable::writer	ported
+xdiff/xdiff.h	gitcore::xdiff	ported
+xdiff/xdiffi.c	gitcore::xdiff::xdiffi	ported
+xdiff/xemit.c	gitcore::xdiff::xemit	ported
+xdiff/xhistogram.c	gitcore::xdiff::xhistogram	ported
+xdiff/xmerge.c	gitcore::xdiff::xmerge	ported
+xdiff/xpatience.c	gitcore::xdiff::xpatience	ported
+xdiff/xprepare.c	gitcore::xdiff::xprepare	ported
+xdiff/xutils.c	gitcore::xdiff::xutils	ported
+xdiff-interface.c	gitcore::xdiff_interface	partial (read_mmblob, git_xmerge_config, git_xmerge_style pending)
+compat/regcomp_enhanced.c	gitcore::regex	ported
+diff-delta.c	gitcore::diff_delta	ported
+patch-delta.c	gitcore::patch_delta	ported
+delta.h	gitcore::{diff_delta,patch_delta}	ported
+ewah/bitmap.c	gitcore::ewah::bitmap	ported
+ewah/ewah_bitmap.c	gitcore::ewah::ewah_bitmap	ported
+ewah/ewah_io.c	gitcore::ewah::ewah_io	ported
+ewah/ewah_rlw.c	gitcore::ewah::ewah_rlw	ported
+kwset.c	gitcore::kwset	ported
+git-zlib.c	gitcore::git_zlib	ported
+diffcore-delta.c	gitcore::diffcore_delta	partial (filespec caching left to the caller)

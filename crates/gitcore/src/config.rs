@@ -11,7 +11,7 @@ use crate::lockfile::LockFile;
 use crate::parse::*;
 use crate::path::*;
 use crate::quote::{sq_dequote_step, sq_quote_buf, sq_quote_buf_pretty};
-use crate::regex::{self, Regex};
+use crate::regex::{REG_EXTENDED, Regex};
 use crate::repository::Repository;
 use crate::stdio;
 use crate::strbuf;
@@ -2022,7 +2022,7 @@ fn rewrite_config<'a>(
                 Some(p) => (p, true),
                 None => (p, false),
             };
-            match Regex::new(p, regex::EXTENDED) {
+            match Regex::new(p, REG_EXTENDED) {
                 Ok(re) => Matcher::Regex(re, negate),
                 Err(_) => {
                     error!("invalid pattern: {}", b(p));

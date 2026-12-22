@@ -1,76 +1,86 @@
-//! Safe wrapper around the C library's POSIX regular expressions.
+//! POSIX regular expressions of the C library. Covers `regcomp()`,
+//! compat/regcomp_enhanced.c and `regexec_buf()` of git-compat-util.h.
 
-use crate::wrapper::cstr;
+use std::ffi::CString;
 use std::mem::MaybeUninit;
 
-pub const EXTENDED: i32 = libc::REG_EXTENDED;
-pub const ICASE: i32 = libc::REG_ICASE;
-pub const NEWLINE: i32 = libc::REG_NEWLINE;
-pub const NOTBOL: i32 = libc::REG_NOTBOL;
-/// Same value in glibc, musl-compatible BSD code and macOS.
+pub use libc::{REG_EXTENDED, REG_ICASE, REG_NEWLINE, REG_NOTBOL, REG_NOTEOL};
+
+/// The matched buffer is delimited by `pmatch[0]`. Git requires this
+/// extension; it has the same value on glibc and the BSDs.
 const REG_STARTEND: i32 = 4;
 
-pub struct Regex(libc::regex_t);
+/// Enables features such as `\|` in basic expressions on macOS.
+#[cfg(target_os = "macos")]
+const REG_ENHANCED: i32 = 0o400;
 
-impl std::fmt::Debug for Regex {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Regex")
-    }
+/// Byte offsets of a match or a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegMatch {
+    pub start: usize,
+    pub end: usize,
 }
 
-/// Start and end offsets; `None` if the group did not participate.
-pub type Match = Option<(usize, usize)>;
+/// A compiled expression.
+pub struct Regex {
+    preg: Box<libc::regex_t>,
+}
 
 impl Regex {
-    /// `regcomp()`; the error is the text from `regerror()`.
-    pub fn new(pattern: &[u8], flags: i32) -> Result<Regex, String> {
-        let pattern = cstr(pattern);
-        let mut re = MaybeUninit::<libc::regex_t>::zeroed();
-        // Upstream enables the enhanced basic syntax on macOS.
+    /// `regcomp()`. Like in C, the pattern ends at its first NUL. Errors are
+    /// returned as `regerror()` text.
+    pub fn new(pattern: &[u8], cflags: i32) -> Result<Regex, String> {
+        let end = crate::xdiff::xutils::memchr(0, pattern).unwrap_or(pattern.len());
+        let pattern = CString::new(&pattern[..end]).expect("the pattern was cut at its first NUL");
         #[cfg(target_os = "macos")]
-        let flags = if flags & EXTENDED == 0 { flags | 0o400 } else { flags };
-        // SAFETY: `re` is valid for writes and `pattern` is NUL-terminated.
-        let err = unsafe { libc::regcomp(re.as_mut_ptr(), pattern.as_ptr(), flags) };
+        let cflags = if cflags & REG_EXTENDED == 0 { cflags | REG_ENHANCED } else { cflags };
+
+        let mut preg = Box::new(MaybeUninit::<libc::regex_t>::zeroed());
+        // SAFETY: `preg` is writable and the pattern is NUL-terminated.
+        let err = unsafe { libc::regcomp(preg.as_mut_ptr(), pattern.as_ptr(), cflags) };
         if err != 0 {
-            let mut msg = [0u8; 1024];
-            // SAFETY: `re` was passed to regcomp(); `msg` has the given size.
-            let n = unsafe { libc::regerror(err, re.as_ptr(), msg.as_mut_ptr().cast(), msg.len()) };
-            let n = n.saturating_sub(1).min(msg.len() - 1);
-            return Err(String::from_utf8_lossy(&msg[..n]).into_owned());
+            let mut buf = [0u8; 1024];
+            // SAFETY: `buf` is writable for the given length, and regerror()
+            // accepts the structure of a failed regcomp().
+            unsafe { libc::regerror(err, preg.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            return Err(String::from_utf8_lossy(&buf[..len]).into_owned());
         }
-        // SAFETY: regcomp() succeeded, so `re` is initialized.
-        Ok(Regex(unsafe { re.assume_init() }))
+        // SAFETY: regcomp() succeeded, so the structure is initialized.
+        Ok(Regex { preg: unsafe { preg.assume_init() } })
     }
 
-    /// `regexec_buf()`: fills `groups` and tells whether `text` matched.
-    pub fn exec(&self, text: &[u8], groups: &mut [Match], flags: i32) -> bool {
-        let mut pm = vec![libc::regmatch_t { rm_so: -1, rm_eo: -1 }; groups.len().max(1)];
-        pm[0].rm_so = 0;
-        pm[0].rm_eo = text.len() as libc::regoff_t;
-        // An empty slice's pointer may dangle, but no byte of it is read.
-        // SAFETY: REG_STARTEND limits the scan to `text`; `pm` has the
-        // advertised number of elements.
-        let r = unsafe {
-            libc::regexec(&self.0, text.as_ptr().cast(), groups.len().max(1), pm.as_mut_ptr(), flags | REG_STARTEND)
+    /// `regexec_buf()`. Fills `pmatch`, which must not be empty, with the
+    /// match and its groups, and returns whether there was a match.
+    pub fn exec_buf(&self, buf: &[u8], pmatch: &mut [Option<RegMatch>], eflags: i32) -> bool {
+        const MAX_GROUPS: usize = 32;
+        assert!(!pmatch.is_empty() && pmatch.len() <= MAX_GROUPS);
+        // SAFETY: regmatch_t consists of integers, for which zero is valid.
+        let mut raw: [libc::regmatch_t; MAX_GROUPS] = unsafe { std::mem::zeroed() };
+        raw[0].rm_eo = buf.len() as libc::regoff_t;
+        // SAFETY: the expression is compiled, REG_STARTEND limits the access
+        // to `buf`, and `raw` has room for `pmatch.len()` entries.
+        let ret = unsafe {
+            libc::regexec(&*self.preg, buf.as_ptr().cast(), pmatch.len(), raw.as_mut_ptr(), eflags | REG_STARTEND)
         };
-        if r != 0 {
+        if ret != 0 {
             return false;
         }
-        for (g, m) in groups.iter_mut().zip(&pm) {
-            *g = (m.rm_so >= 0).then_some((m.rm_so as usize, m.rm_eo as usize));
+        for (dst, src) in pmatch.iter_mut().zip(&raw) {
+            *dst = (src.rm_so >= 0).then_some(RegMatch { start: src.rm_so as usize, end: src.rm_eo as usize });
         }
         true
     }
 
-    pub fn is_match(&self, text: &[u8]) -> bool {
-        self.exec(text, &mut [], 0)
+    pub fn is_match(&self, buf: &[u8]) -> bool {
+        self.exec_buf(buf, &mut [None], 0)
     }
 }
 
 impl Drop for Regex {
     fn drop(&mut self) {
-        // SAFETY: initialized by a successful regcomp() and freed only here.
-        unsafe { libc::regfree(&mut self.0) }
+        // SAFETY: the structure was initialized by regcomp() and is freed once.
+        unsafe { libc::regfree(&mut *self.preg) };
     }
 }
 
@@ -79,12 +89,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn groups_and_flags() {
-        let re = Regex::new(b"(a+)(x)?b", EXTENDED | ICASE).unwrap();
-        let mut g = [None; 3];
-        assert!(re.exec(b"..AAb..", &mut g, 0));
-        assert_eq!(g, [Some((2, 5)), Some((2, 4)), None]);
-        assert!(!re.is_match(b""));
-        assert!(Regex::new(b"(", EXTENDED).is_err());
+    fn matches_are_limited_to_the_buffer() {
+        let re = Regex::new(b"a(b)?(c*)$", REG_EXTENDED).unwrap();
+        let mut m = [None; 3];
+        assert!(re.exec_buf(&b"xaccZZ"[..4], &mut m, 0));
+        assert_eq!(m, [Some(RegMatch { start: 1, end: 4 }), None, Some(RegMatch { start: 2, end: 4 })]);
+        assert!(!re.is_match(b"xacZ"));
+        assert!(Regex::new(b"(", REG_EXTENDED).is_err());
+    }
+
+    #[test]
+    fn basic_expressions_support_alternation() {
+        assert!(Regex::new(br"^\(foo\|bar\)$", 0).unwrap().is_match(b"bar"));
     }
 }
