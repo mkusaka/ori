@@ -568,6 +568,17 @@ fn home_of(username: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// `dirname(3)`
+pub fn dirname(path: &[u8]) -> &[u8] {
+    let path = &path[..path.iter().rposition(|&c| c != b'/').map_or(path.len().min(1), |i| i + 1)];
+    let Some(slash) = path.iter().rposition(|&c| c == b'/') else { return b"." };
+    let dir = &path[..slash];
+    match dir.iter().rposition(|&c| c != b'/') {
+        Some(i) => &dir[..=i],
+        None => b"/",
+    }
+}
+
 /// Expands `~`, `~user` and `%(prefix)/` at the start of a path.
 pub fn interpolate_path(path: &[u8], real_home: bool) -> Option<Vec<u8>> {
     if let Some(rest) = path.strip_prefix(b"%(prefix)/") {
