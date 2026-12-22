@@ -68,6 +68,7 @@ pub mod json_writer;
 pub mod kwset;
 pub mod levenshtein;
 pub mod linear_assignment;
+pub mod list_objects_filter_options;
 pub mod lockfile;
 pub mod loose;
 pub mod mailmap;
