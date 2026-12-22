@@ -4,6 +4,7 @@
 #![allow(clippy::ptr_arg)]
 
 mod checks;
+mod connection;
 mod files;
 mod hook;
 mod index;
@@ -27,7 +28,9 @@ type Cmd = fn(&mut Vec<Vec<u8>>) -> i32;
 const CMDS: &[(&str, Cmd)] = &[
     ("add-files", checks::cmd_add_files),
     ("cache-tree", index::cmd_cache_tree),
+    ("check-connected", connection::cmd_check_connected),
     ("check-mailmap", objects::cmd_check_mailmap),
+    ("column-filter", cmd_column_filter),
     ("dump-cache-tree", index::cmd_dump_cache_tree),
     ("dump-fsmonitor", index::cmd_dump_fsmonitor),
     ("dump-split-index", index::cmd_dump_split_index),
@@ -45,6 +48,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("interpret-branch-name", objects::cmd_interpret_branch_name),
     ("lazy-init-name-hash", index::cmd_lazy_init_name_hash),
     ("mktag", checks::cmd_mktag),
+    ("object-info", connection::cmd_object_info),
     ("pack-refs", refs::cmd_pack_refs),
     ("parse-options", parse_options::cmd_parse_options),
     ("parse-options-flags", parse_options::cmd_parse_options_flags),
@@ -52,6 +56,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("pkt-line", pkt_line::cmd_pkt_line),
     ("progress", progress::cmd_progress),
     ("promisor-remote", objects::cmd_promisor_remote),
+    ("protocol-version", connection::cmd_protocol_version),
     ("read-cache", index::cmd_read_cache),
     ("ref-store", refs::cmd_ref_store),
     ("reflog", refs::cmd_reflog),
@@ -67,6 +72,23 @@ const CMDS: &[(&str, Cmd)] = &[
     ("worktree", refs::cmd_worktree),
     ("write-cache", index::cmd_write_cache),
 ];
+
+/// `<colopts> <width> <indent> <padding>`: copies its input through the filter.
+/// Ends with what each call returned, in and out of turn.
+fn cmd_column_filter(args: &mut Vec<Vec<u8>>) -> i32 {
+    use gitcore::column::{ColumnOptions, run_column_filter, stop_column_filter};
+    let number = |i: usize| gitcore::cstdlib::atoi(&args[i]);
+    let indent = Some(args[3].clone()).filter(|indent| !indent.is_empty());
+    let opts = ColumnOptions { width: number(2), indent, padding: number(4), nl: None };
+    let mut input = Vec::new();
+    strbuf::read(&mut input, 0, 0);
+    gitcore::printf!("before\n");
+    let (first, second) = (run_column_filter(number(1) as u32, Some(&opts)), run_column_filter(0, None));
+    stdio::stdout().write(&input);
+    let (third, fourth) = (stop_column_filter(), stop_column_filter());
+    gitcore::printf!("after {} {} {} {}\n", first, second, third, fourth);
+    0
+}
 
 /// t/helper/test-string-list.c
 fn cmd_string_list(args: &mut Vec<Vec<u8>>) -> i32 {

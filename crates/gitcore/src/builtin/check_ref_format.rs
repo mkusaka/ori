@@ -2,8 +2,9 @@
 //!
 //! GIT - The information manager from hell
 
-use crate::refs::{REFNAME_ALLOW_ONELEVEL, REFNAME_REFSPEC_PATTERN, check_refname_format};
-use crate::repository::Repository;
+use crate::refs::{REFNAME_ALLOW_ONELEVEL, REFNAME_REFSPEC_PATTERN, check_branch_ref, check_refname_format};
+use crate::repository::{Repository, the_repository};
+use crate::setup::setup_git_directory_gently;
 use crate::stdio::puts;
 use crate::usage::{b, show_usage_if_asked};
 
@@ -28,6 +29,18 @@ fn collapse_slashes(refname: &[u8]) -> Vec<u8> {
     ret
 }
 
+fn check_ref_format_branch(arg: &[u8]) -> i32 {
+    let r = the_repository();
+    setup_git_directory_gently(r, Some(&mut 0));
+    let mut sb = Vec::new();
+    let is_valid = check_branch_ref(r, &mut sb, arg);
+    let Some(name) = sb.strip_prefix(b"refs/heads/").filter(|_| is_valid) else {
+        die!("'{}' is not a valid branch name", b(arg));
+    };
+    printf!("{}\n", b(name));
+    0
+}
+
 pub fn cmd_check_ref_format(
     args: Vec<Vec<u8>>,
     prefix: Option<&'static [u8]>,
@@ -39,7 +52,7 @@ pub fn cmd_check_ref_format(
     show_usage_if_asked(&args, USAGE);
 
     if args.len() == 3 && args[1] == b"--branch" {
-        die!("not ported: expanding the branch name '{}'", b(&args[2]));
+        return check_ref_format_branch(&args[2]);
     }
 
     let mut normalize = false;

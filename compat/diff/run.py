@@ -9,7 +9,7 @@ setup both times. Exit status, standard output, standard error and all files
 below the directory must be equal. Lines that start with `known:` have a
 difference listed in docs/known-differences.md: they must keep differing.
 """
-import argparse, concurrent.futures as cf, os, shutil, stat, subprocess, sys, tempfile
+import argparse, concurrent.futures as cf, os, re, shutil, stat, subprocess, sys, tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -24,19 +24,23 @@ ENV = {
 }
 
 
+# Tables of reftable get random names.
+TABLE = re.compile(rb"(-0x[0-9a-f]{12}-)[0-9a-f]{8}(\.(?:ref|log))")
+
+
 def tree(root):
     found = {}
     for base, dirs, files in os.walk(root):
         for name in dirs + files:
             path = Path(base, name)
             mode = path.lstat().st_mode
-            key = str(path.relative_to(root))
+            key = os.fsdecode(TABLE.sub(rb"\1X\2", os.fsencode(path.relative_to(root))))
             if stat.S_ISLNK(mode):
                 found[key] = b"link " + os.fsencode(os.readlink(path))
             elif stat.S_ISREG(mode):
                 # The index records inode numbers and times.
                 data = path.read_bytes() if path.name != "index" else b"index"
-                found[key] = b"%o\n" % stat.S_IMODE(mode) + data
+                found[key] = b"%o\n" % stat.S_IMODE(mode) + TABLE.sub(rb"\1X\2", data)
             else:
                 found[key] = b"%o" % mode
     return found

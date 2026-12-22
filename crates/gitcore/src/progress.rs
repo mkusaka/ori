@@ -3,6 +3,7 @@
 // Copyright (c) 2007 by Nicolas Pitre <nico@fluxnic.net>
 // Distributed under the GNU General Public License, version 2.
 
+use crate::pager::term_columns;
 use crate::parse::git_env_ulong;
 use crate::repository::Repository;
 use crate::strbuf::add_humanised_bytes;
@@ -10,7 +11,6 @@ use crate::trace::getnanotime;
 use crate::trace2;
 use crate::usage::b;
 use crate::utf8::utf8_strwidth;
-use crate::wrapper::getenv;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed};
@@ -114,26 +114,6 @@ fn is_foreground_fd(fd: i32) -> bool {
     }
 }
 
-/// `term_columns()` belongs to pager.c, which is not ported yet; use that
-/// function once it exists. `setup_pager()` exports its value as `COLUMNS`, so
-/// both agree.
-fn term_columns() -> usize {
-    static COLUMNS: OnceLock<usize> = OnceLock::new();
-    *COLUMNS.get_or_init(|| {
-        if let Some(n) = getenv("COLUMNS").map(|v| crate::cstdlib::atoi(&v)).filter(|&n| n > 0) {
-            return n as usize;
-        }
-        // SAFETY: TIOCGWINSZ fills in the winsize, which is valid when zeroed.
-        unsafe {
-            let mut ws: libc::winsize = std::mem::zeroed();
-            if libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col != 0 {
-                return usize::from(ws.ws_col);
-            }
-        }
-        80
-    })
-}
-
 /// 1024ths of a second: `x * 1024 / 10^9` as `(x * 4398) >> 32`.
 fn misecs(ns: u64) -> u32 {
     (ns.wrapping_mul(4398) >> 32) as u32
@@ -185,7 +165,7 @@ impl Progress {
         let clear_len = if len < last_count_len { last_count_len - len + 1 } else { 0 };
         // The "+ 2" accounts for the ": ".
         let progress_line_len = self.title_len + len + 2;
-        let cols = term_columns();
+        let cols = term_columns() as usize;
         if self.split {
             eprintf!("  {}{:>clear_len$}", counters, b(eol));
         } else if done.is_none() && cols < progress_line_len {

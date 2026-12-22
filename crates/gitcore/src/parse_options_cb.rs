@@ -4,11 +4,17 @@
 //! Callbacks that need another subsystem take the missing part as a closure.
 //! `OPT__NAME()` macros map to `opt_name()`.
 
+use crate::alloc::CommitRef;
+use crate::commit::{CommitList, list_insert, lookup_commit_reference};
+use crate::hash::ObjectId;
+use crate::object_name::repo_get_oid;
+use crate::oid_array::OidArray;
 use crate::parse::strtoimax;
 use crate::parse_options::*;
+use crate::repository::the_repository;
 use crate::string_list::StringList;
 use crate::usage::b;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 const MINIMUM_ABBREV: i32 = 4;
 
@@ -280,7 +286,52 @@ fn opt_contains_or_with<'a>(
     .defval("HEAD")
 }
 
-/// `OPT_CONTAINS()`; `add` resolves the name and adds the commit.
+fn object_name(arg: Option<&[u8]>, complain: impl FnOnce(&[u8]) -> i32) -> Result<ObjectId, i32> {
+    let arg = arg.ok_or(-1)?;
+    repo_get_oid(the_repository(), arg).ok_or_else(|| complain(arg))
+}
+
+fn commit_name(arg: Option<&[u8]>, unset: bool) -> Result<CommitRef, i32> {
+    bug_on_opt_neg(unset);
+    let oid = object_name(arg, |arg| error!("malformed object name {}", b(arg)))?;
+    lookup_commit_reference(the_repository(), &oid)
+        .ok_or_else(|| error!("no such commit {}", b(arg.unwrap_or_default())))
+}
+
+fn status(result: Result<(), i32>) -> i32 {
+    result.err().unwrap_or(0)
+}
+
+/// `parse_opt_commits()`: prepends the commit named by the argument.
+pub fn parse_opt_commits(list: &Cell<CommitList>, arg: Option<&[u8]>, unset: bool) -> i32 {
+    status(commit_name(arg, unset).map(|c| list_insert(c, list)))
+}
+
+pub fn parse_opt_commit(target: &Cell<Option<CommitRef>>, arg: Option<&[u8]>, unset: bool) -> i32 {
+    status(commit_name(arg, unset).map(|c| target.set(Some(c))))
+}
+
+/// `parse_opt_object_name()`: appends; the negated option clears the list.
+pub fn parse_opt_object_name(list: &RefCell<OidArray>, arg: Option<&[u8]>, unset: bool) -> i32 {
+    if unset {
+        list.borrow_mut().clear();
+        return 0;
+    }
+    let oid = object_name(arg, |arg| error!("malformed object name '{}'", b(arg)));
+    status(oid.map(|oid| list.borrow_mut().append(oid)))
+}
+
+/// `parse_opt_object_id()`: the negated option stores the null object name.
+pub fn parse_opt_object_id(target: &Cell<ObjectId>, arg: Option<&[u8]>, unset: bool) -> i32 {
+    if unset {
+        target.set(the_repository().hash_algo().null_oid());
+        return 0;
+    }
+    let oid = object_name(arg, |arg| error!("malformed object name '{}'", b(arg)));
+    status(oid.map(|oid| target.set(oid)))
+}
+
+/// `OPT_CONTAINS()`; `add` calls [`parse_opt_commits`] with the list.
 pub fn opt_contains<'a>(h: &'a (impl Text + ?Sized), add: impl Fn(&[u8]) -> i32 + 'a) -> Opt<'a> {
     opt_contains_or_with("contains", h, 0, add)
 }

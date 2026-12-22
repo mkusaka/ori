@@ -368,11 +368,18 @@ pub fn cmd_refs(args: &mut Vec<Vec<u8>>) -> i32 {
                 match arg.as_slice() {
                     b"--dry-run" => flags |= REPO_MIGRATE_REF_STORAGE_FORMAT_DRYRUN,
                     b"--no-reflog" => flags |= REPO_MIGRATE_REF_STORAGE_FORMAT_SKIP_REFLOG,
-                    arg => format = RefStorageFormat::by_name(arg.strip_prefix(b"--ref-storage-format=").unwrap()),
+                    arg => {
+                        let name = arg.strip_prefix(b"--ref-storage-format=").or(arg.strip_prefix(b"--ref-format="));
+                        format = RefStorageFormat::by_name(name.expect("a known option"));
+                    }
                 }
             }
+            let format = format.expect("a format");
+            if repo.ref_storage_format.get() == format {
+                return error!("repository already uses '{}' format", format.name());
+            }
             let mut err = Vec::new();
-            if repo_migrate_ref_storage_format(repo, format.expect("a format"), flags, &mut err) < 0 {
+            if repo_migrate_ref_storage_format(repo, format, flags, &mut err) < 0 {
                 return error!("{}", b(&err));
             }
             0

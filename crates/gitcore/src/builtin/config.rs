@@ -3,6 +3,7 @@
 use crate::abspath::{is_absolute_path, prefix_filename};
 use crate::color::*;
 use crate::config::*;
+use crate::editor::launch_editor;
 use crate::environment::{PAGER_USE_COLOR, git_default_config};
 use crate::git::setup_auto_pager;
 use crate::pager::pager_in_use;
@@ -16,6 +17,7 @@ use crate::setup::have_repository;
 use crate::stdio::{self, puts, stdout};
 use crate::urlmatch::{UrlmatchCallbacks, UrlmatchConfig, url_normalize, urlmatch_config_entry};
 use crate::usage::{b, errno};
+use crate::worktree::get_worktrees;
 use crate::wrapper::{close, getenv, open, write_in_full};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -186,10 +188,7 @@ impl LocationArgs {
 }
 
 fn has_linked_worktrees(repo: &'static Repository) -> bool {
-    if crate::path::file_exists(&[repo.common_dir(), b"/worktrees"].concat()) {
-        die!("not ported: listing worktrees");
-    }
-    false
+    get_worktrees(repo).len() > 1
 }
 
 impl Location {
@@ -799,7 +798,7 @@ fn show_editor(location: &Location) -> i32 {
             die_errno!("cannot create configuration file {}", b(&config_file));
         }
     }
-    die!("not ported: launching an editor for '{}'", b(&config_file));
+    if launch_editor(&config_file, None, &[]) != 0 { -1 } else { 0 }
 }
 
 fn cmd_config_list(mut args: Args, prefix: Prefix) -> i32 {

@@ -81,6 +81,11 @@ impl EwahBitmap {
         self.bit_size
     }
 
+    /// The length of the compressed form in words.
+    pub fn buffer_size(&self) -> usize {
+        self.buffer.len()
+    }
+
     fn current(&self) -> Rlw {
         Rlw(self.buffer[self.rlw])
     }
