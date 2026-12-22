@@ -15,8 +15,9 @@ use crate::hash::ObjectId;
 use crate::object::{ObjectType, S_IFGITLINK, canon_mode};
 use crate::parse::git_env_bool;
 use crate::path::repo_git_path;
-use crate::pending::{IndexState, repo_get_oid_treeish, resolve_gitlink_head};
+use crate::pending::{IndexState, repo_get_oid_treeish};
 use crate::quote::unquote_c_style;
+use crate::refs::repo_resolve_gitlink_ref;
 use crate::repository::the_repository;
 use crate::setup::have_repository;
 use crate::stdio::Stream;
@@ -713,7 +714,7 @@ fn builtin_object_mode_attr(istate: Option<&IndexState>, path: &[u8]) -> AttrVal
             match index_mode() {
                 Some(m) if m & S_IFGITLINK == S_IFGITLINK => mode = m,
                 Some(_) => {}
-                None if resolve_gitlink_head(the_repository(), path).is_some() => mode = S_IFGITLINK,
+                None if repo_resolve_gitlink_ref(the_repository(), path, b"HEAD").is_some() => mode = S_IFGITLINK,
                 None => {}
             }
         }

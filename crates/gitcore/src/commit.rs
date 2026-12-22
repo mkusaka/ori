@@ -1,16 +1,23 @@
 //! Commits. Ported from commit.c.
 
-use crate::alloc::{CommitRef, TreeRef};
+use crate::alloc::{CommitRef, ObjectRef, TreeRef};
 use crate::commit_graph::{
     commit_graph_generation, commit_graph_position, get_commit_tree_in_graph, load_commit_graph_info,
     parse_commit_in_graph,
 };
 use crate::commit_slab::CommitSlab;
 use crate::ctype::isspace;
-use crate::environment::GRAFTS_KEEP_TRUE_PARENTS;
-use crate::hash::{HashAlgo, ObjectId};
+use crate::environment::{DEFAULT_ABBREV, GIT_COMMIT_ENCODING, GRAFTS_KEEP_TRUE_PARENTS};
+use crate::gpg_interface::{
+    PayloadType, SIGN_BUFFER_USE_DEFAULT_KEY, SignatureCheck, TrustLevel, parse_signature, sign_buffer,
+};
+use crate::hash::{HASH_ALGOS, HashAlgo, ObjectId};
 use crate::hex::{get_oid_hex, parse_oid_hex};
+use crate::ident::{IDENT_STRICT, git_author_info, git_committer_info};
 use crate::object::{Object, ObjectType, PeelStatus};
+use crate::object_file::hash_object_file;
+use crate::object_file_convert::{convert_object_file, repo_oid_to_algop};
+use crate::object_name::{repo_find_unique_abbrev, repo_get_oid, repo_peel_to_type};
 use crate::odb::{
     OBJECT_INFO_DIE_IF_CORRUPT, OBJECT_INFO_LOOKUP_REPLACE, OBJECT_INFO_SKIP_FETCH_OBJECT, ObjectInfo, WANT_CONTENT,
     WANT_SIZE, WANT_TYPE,
@@ -18,8 +25,10 @@ use crate::odb::{
 use crate::parse::{git_env_bool, strtoumax};
 use crate::prio_queue::PrioQueue;
 use crate::repository::{Repository, the_repository};
+use crate::strbuf;
 use crate::tree::lookup_tree;
 use crate::usage::b;
+use crate::utf8::is_encoding_utf8;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::rc::Rc;
@@ -910,6 +919,393 @@ pub fn for_each_mergetag(
     let extra = read_commit_extra_headers(r, commit, &[]);
     let mut tags = extra.iter().filter(|e| e.key == b"mergetag");
     tags.find_map(|e| Some(f(commit, e)).filter(|&res| res != 0)).unwrap_or(0)
+}
+
+/// The header with the signature for the hash algorithm.
+fn gpg_sig_header(algo: HashAlgo) -> &'static [u8] {
+    match algo {
+        HashAlgo::Sha1 => b"gpgsig",
+        HashAlgo::Sha256 => b"gpgsig-sha256",
+    }
+}
+
+/// `add_header_signature()`: inserts the signature at the end of the header.
+pub fn add_header_signature(buf: &mut Vec<u8>, sig: &[u8], algo: HashAlgo) {
+    // find the end of the header
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let inspos = buf[..end].windows(2).position(|w| w == b"\n\n").map_or(buf.len(), |eoh| eoh + 1);
+    let mut header = Vec::new();
+    for line in sig.split_inclusive(|&c| c == b'\n') {
+        if header.is_empty() {
+            header.extend_from_slice(gpg_sig_header(algo));
+        }
+        header.push(b' ');
+        header.extend_from_slice(line);
+    }
+    buf.splice(inspos..inspos, header);
+}
+
+/// `parse_buffer_signed_by_header()`: splits a commit; false if there is no
+/// signature for the algorithm. Other signatures belong to neither part.
+pub fn parse_buffer_signed_by_header(
+    buffer: &[u8],
+    payload: &mut Vec<u8>,
+    signature: &mut Vec<u8>,
+    algo: HashAlgo,
+) -> bool {
+    let header = gpg_sig_header(algo);
+    let (mut in_signature, mut saw_signature, mut other_signature) = (false, false, false);
+    let mut rest = buffer;
+    while !rest.is_empty() {
+        let (line, next) = rest.split_at(rest.iter().position(|&c| c == b'\n').map_or(rest.len(), |i| i + 1));
+        let mut sig = None;
+        if in_signature && line[0] == b' ' {
+            sig = Some(&line[1..]);
+        } else if let Some(value) = line.strip_prefix(header).and_then(|v| v.strip_prefix(b" ")) {
+            sig = Some(value);
+            other_signature = false;
+        } else if line.starts_with(b"gpgsig") {
+            other_signature = true;
+        } else if other_signature && line[0] != b' ' {
+            other_signature = false;
+        }
+        in_signature = sig.is_some();
+        if let Some(sig) = sig {
+            signature.extend_from_slice(sig);
+            saw_signature = true;
+        } else if line[0] == b'\n' {
+            // dump the whole remainder of the buffer
+            payload.extend_from_slice(rest);
+            break;
+        } else if !other_signature {
+            payload.extend_from_slice(line);
+        }
+        rest = next;
+    }
+    saw_signature
+}
+
+/// `parse_signed_commit()`: the payload and the signature.
+pub fn parse_signed_commit(commit: CommitRef, algo: HashAlgo) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (mut payload, mut signature) = (Vec::new(), Vec::new());
+    let buffer = commit.buffer(the_repository());
+    parse_buffer_signed_by_header(&buffer, &mut payload, &mut signature, algo).then_some((payload, signature))
+}
+
+/// `remove_signature()`: whether there were signatures in the header.
+pub fn remove_signature(buf: &mut Vec<u8>) -> bool {
+    let (mut signature_found, mut in_signature) = (false, false);
+    let mut out = Vec::with_capacity(buf.len());
+    let mut rest = &buf[..];
+    while !rest.is_empty() {
+        let (line, next) = rest.split_at(rest.iter().position(|&c| c == b'\n').map_or(rest.len(), |i| i + 1));
+        if in_signature && line[0] == b' ' {
+            // Still inside a signature, ignore the content.
+        } else if line.starts_with(b"gpgsig") {
+            let known = |algo| line.strip_prefix(gpg_sig_header(algo)).is_some_and(|v| v.starts_with(b" "));
+            if HASH_ALGOS.into_iter().any(known) {
+                signature_found = true;
+                in_signature = true;
+            }
+        } else if line[0] == b'\n' {
+            // dump the whole remainder of the buffer
+            out.extend_from_slice(rest);
+            break;
+        } else {
+            in_signature = false;
+            out.extend_from_slice(line);
+        }
+        rest = next;
+    }
+    *buf = out;
+    signature_found
+}
+
+/// `handle_signed_tag()`: the header for a merged signed tag.
+fn handle_signed_tag(parent: CommitRef) -> Option<CommitExtraHeader> {
+    let tag = merge_remote_util(parent)?.obj?;
+    // We could verify this signature and either omit the tag when
+    // it does not validate, but the integrator may not have the
+    // public key of the signer of the tag being merged, while a
+    // later auditor may have it while auditing, so let's not run
+    // the verification here for now...
+    match the_repository().objects().read_object(&tag.oid) {
+        Some((ObjectType::Tag, buf)) if parse_signature(&buf).is_some() => {
+            Some(CommitExtraHeader { key: b"mergetag".to_vec(), value: buf })
+        }
+        _ => None,
+    }
+}
+
+/// `append_merge_tag_headers()`
+pub fn append_merge_tag_headers(parents: CommitList, extra: &mut Vec<CommitExtraHeader>) {
+    extra.extend(list_iter(parents).filter_map(handle_signed_tag));
+}
+
+/// `verify_commit_buffer()`: whether the commit has a good signature.
+pub fn verify_commit_buffer(buffer: &[u8], sigc: &mut SignatureCheck) -> bool {
+    let (mut payload, mut signature) = (Vec::new(), Vec::new());
+    sigc.result = b'N';
+    if !parse_buffer_signed_by_header(buffer, &mut payload, &mut signature, the_repository().hash_algo()) {
+        return false;
+    }
+    sigc.payload_type = PayloadType::Commit;
+    sigc.payload = payload;
+    sigc.check(&signature)
+}
+
+/// `check_commit_signature()`
+pub fn check_commit_signature(commit: CommitRef, sigc: &mut SignatureCheck) -> bool {
+    verify_commit_buffer(&commit.buffer(the_repository()), sigc)
+}
+
+/// `verify_merge_signature()`: dies unless the commit has a good signature.
+pub fn verify_merge_signature(commit: CommitRef, verbosity: i32, check_trust: bool) {
+    let mut sigc = SignatureCheck::default();
+    let good = check_commit_signature(commit, &mut sigc);
+    let hex = repo_find_unique_abbrev(the_repository(), &commit.object.oid, DEFAULT_ABBREV.get());
+    let signer = sigc.signer.as_deref().unwrap_or(b"(null)");
+    match sigc.result {
+        b'G' => {
+            if !good || (check_trust && sigc.trust_level < TrustLevel::Marginal) {
+                die!("Commit {} has an untrusted GPG signature, allegedly by {}.", hex, b(signer));
+            }
+        }
+        b'B' => die!("Commit {} has a bad GPG signature allegedly by {}.", hex, b(signer)),
+        _ => die!("Commit {} does not have a GPG signature.", hex),
+    }
+    if verbosity >= 0 {
+        printf!("Commit {} has a good GPG signature by {}\n", hex, b(signer));
+    }
+}
+
+/// `convert_commit_extra_headers()`
+fn convert_commit_extra_headers(orig: &[CommitExtraHeader], compat: HashAlgo) -> Option<Vec<CommitExtraHeader>> {
+    let r = the_repository();
+    let convert = |h: &CommitExtraHeader| {
+        let mut h = h.clone();
+        if h.key == b"mergetag" {
+            h.value = convert_object_file(r, r.hash_algo(), compat, &h.value, ObjectType::Tag, true)?;
+        }
+        Some(h)
+    };
+    orig.iter().map(convert).collect()
+}
+
+/// `commit_tree()`: see [`commit_tree_extended`].
+pub fn commit_tree(
+    msg: &[u8],
+    tree: &ObjectId,
+    parents: CommitList,
+    author: Option<&[u8]>,
+    sign_commit: Option<&[u8]>,
+) -> Option<ObjectId> {
+    let mut extra = Vec::new();
+    append_merge_tag_headers(parents, &mut extra);
+    commit_tree_extended(msg, tree, parents, author, None, sign_commit, &extra)
+}
+
+/// `has_invalid_utf8()`: the offset of the first invalid sequence.
+fn has_invalid_utf8(buf: &[u8]) -> Option<usize> {
+    const MAX_CODEPOINT: [u32; 4] = [0x7f, 0x7ff, 0xffff, 0x10ffff];
+    let mut offset = 0;
+    while let Some(&c) = buf.get(offset) {
+        // Simple US-ASCII? No worries.
+        if c < 0x80 {
+            offset += 1;
+            continue;
+        }
+        // Count how many more high bits set: that's how
+        // many more bytes this sequence should have.
+        //
+        // Must be between 1 and 3 more bytes. Longer sequences result in
+        // codepoints beyond U+10FFFF, which are guaranteed never to exist.
+        let bytes = c.leading_ones() as usize - 1;
+        if !(1..=3).contains(&bytes) {
+            return Some(offset);
+        }
+        // Do we *have* that many bytes?
+        let Some(rest) = buf.get(offset + 1..offset + 1 + bytes) else { return Some(offset) };
+        let mut codepoint = u32::from(c) & (0x3f >> bytes);
+        // And verify that they are good continuation bytes
+        for &c in rest {
+            codepoint = codepoint << 6 | u32::from(c & 0x3f);
+            if c & 0xc0 != 0x80 {
+                return Some(offset);
+            }
+        }
+        // Reject codepoints that are out of range for the sequence length.
+        if codepoint <= MAX_CODEPOINT[bytes - 1] || codepoint > MAX_CODEPOINT[bytes]
+            // Surrogates are only for UTF-16 and cannot be encoded in UTF-8.
+            || codepoint & 0x1f_f800 == 0xd800
+            // U+xxFFFE and U+xxFFFF are guaranteed non-characters.
+            || codepoint & 0xfffe == 0xfffe
+            // So are anything in the range U+FDD0..U+FDEF.
+            || (0xfdd0..=0xfdef).contains(&codepoint)
+        {
+            return Some(offset);
+        }
+        offset += 1 + bytes;
+    }
+    None
+}
+
+/// `ensure_utf8()`: false if the buffer was not in proper utf8 format. In that
+/// case any non-utf8 characters are assumed to be Latin1 and converted.
+fn ensure_utf8(buf: &mut Vec<u8>) -> bool {
+    let mut ok = true;
+    let mut pos = 0;
+    while let Some(bad) = has_invalid_utf8(&buf[pos..]) {
+        pos += bad;
+        ok = false;
+        // We know 'c' must be in the range 128-255
+        let c = buf[pos];
+        buf.splice(pos..=pos, [0xc0 + (c >> 6), 0x80 + (c & 0x3f)]);
+        pos += 2;
+    }
+    ok
+}
+
+const COMMIT_UTF8_WARN: &str = "Warning: commit message did not conform to UTF-8.\n\
+    You may want to amend it after fixing the message, or set the config\n\
+    variable i18n.commitEncoding to the encoding your project uses.\n";
+
+fn write_commit_tree(
+    msg: &[u8],
+    tree: &ObjectId,
+    parents: &[ObjectId],
+    author: Option<&[u8]>,
+    committer: Option<&[u8]>,
+    extra: &[CommitExtraHeader],
+) -> Vec<u8> {
+    let mut buffer = Vec::with_capacity(8192);
+    addf!(buffer, "tree {}\n", tree);
+    // NOTE! This ordering means that the same exact tree merged with a
+    // different order of parents will be a _different_ changeset even
+    // if everything else stays the same.
+    for parent in parents {
+        addf!(buffer, "parent {}\n", parent);
+    }
+    // Person/date information
+    let author = author.map_or_else(|| git_author_info(IDENT_STRICT), <[u8]>::to_vec);
+    addf!(buffer, "author {}\n", b(&author));
+    let committer = committer.map_or_else(|| git_committer_info(IDENT_STRICT), <[u8]>::to_vec);
+    addf!(buffer, "committer {}\n", b(&committer));
+    // Not having i18n.commitencoding is the same as having utf-8
+    if let Some(encoding) = GIT_COMMIT_ENCODING.get().filter(|e| !is_encoding_utf8(Some(e))) {
+        addf!(buffer, "encoding {}\n", b(&encoding));
+    }
+    for h in extra {
+        buffer.extend_from_slice(&h.key);
+        if h.value.is_empty() {
+            buffer.push(b'\n');
+        } else {
+            strbuf::add_lines(&mut buffer, b" ", &h.value);
+        }
+    }
+    buffer.push(b'\n');
+    // And add the comment
+    buffer.extend_from_slice(msg);
+    buffer
+}
+
+/// `commit_tree_extended()`: writes a commit. Without `author` or `committer`,
+/// uses the configured identities; signs if there is a `sign_commit`, which may
+/// be empty for the default key. `None` after an error.
+pub fn commit_tree_extended(
+    msg: &[u8],
+    tree: &ObjectId,
+    parents: CommitList,
+    author: Option<&[u8]>,
+    committer: Option<&[u8]>,
+    sign_commit: Option<&[u8]>,
+    extra: &[CommitExtraHeader],
+) -> Option<ObjectId> {
+    let r = the_repository();
+    // Not having i18n.commitencoding is the same as having utf-8
+    let encoding_is_utf8 = is_encoding_utf8(GIT_COMMIT_ENCODING.get().as_deref());
+    r.objects().assert_oid_type(tree, ObjectType::Tree);
+    if msg.contains(&0) {
+        error!("a NUL byte in commit log message not allowed.");
+        return None;
+    }
+    let sign = |buffer: &[u8]| {
+        let mut sig = Vec::new();
+        if sign_commit.is_some() && sign_buffer(buffer, &mut sig, sign_commit, SIGN_BUFFER_USE_DEFAULT_KEY) != 0 {
+            return None;
+        }
+        Some(sig)
+    };
+
+    let parents: Vec<ObjectId> = list_iter(parents).map(|p| p.object.oid).collect();
+    let mut buffer = write_commit_tree(msg, tree, &parents, author, committer, extra);
+    // And check the encoding.
+    let warned = encoding_is_utf8 && !ensure_utf8(&mut buffer);
+    if warned {
+        eprintf!("{}", COMMIT_UTF8_WARN);
+    }
+    let sig = sign(&buffer)?;
+
+    let Some(compat) = r.compat_hash_algo() else {
+        add_header_signature(&mut buffer, &sig, r.hash_algo());
+        return r.objects().write_object(&buffer, ObjectType::Commit);
+    };
+    let map = |oid: &ObjectId| repo_oid_to_algop(r, oid, compat);
+    let mapped_tree = map(tree)?;
+    let mapped_parents = parents.iter().map(map).collect::<Option<Vec<_>>>()?;
+    let compat_extra = convert_commit_extra_headers(extra, compat)?;
+    let mut compat_buffer = write_commit_tree(msg, &mapped_tree, &mapped_parents, author, committer, &compat_extra);
+    if encoding_is_utf8 && !ensure_utf8(&mut compat_buffer) && !warned {
+        eprintf!("{}", COMMIT_UTF8_WARN);
+    }
+    let compat_sig = sign(&compat_buffer)?;
+
+    // We write algorithms in the order they were implemented in
+    // Git to produce a stable hash when multiple algorithms are
+    // used.
+    let mut sigs = [(compat, &compat_sig), (r.hash_algo(), &sig)];
+    sigs.sort_by_key(|(algo, _)| *algo);
+    for (algo, sig) in sigs {
+        add_header_signature(&mut buffer, sig, algo);
+        add_header_signature(&mut compat_buffer, sig, algo);
+    }
+    let compat_oid = hash_object_file(compat, &compat_buffer, ObjectType::Commit);
+    r.objects().write_object_ext(&buffer, ObjectType::Commit, Some(&compat_oid), 0)
+}
+
+/// `struct merge_remote_desc`: what the user called a merged commit.
+#[derive(Clone, Debug)]
+pub struct MergeRemoteDesc {
+    /// The named object, which is a tag or the commit itself.
+    pub obj: Option<ObjectRef>,
+    pub name: Vec<u8>,
+}
+
+thread_local! {
+    static MERGE_DESC_SLAB: RefCell<CommitSlab<Option<Rc<MergeRemoteDesc>>>> = const { RefCell::new(CommitSlab::new()) };
+}
+
+/// `merge_remote_util()`
+pub fn merge_remote_util(commit: CommitRef) -> Option<Rc<MergeRemoteDesc>> {
+    MERGE_DESC_SLAB.with_borrow(|slab| slab.peek(commit).cloned().flatten())
+}
+
+/// `set_merge_remote_desc()`
+pub fn set_merge_remote_desc(commit: CommitRef, name: &[u8], obj: Option<ObjectRef>) {
+    let desc = Rc::new(MergeRemoteDesc { obj, name: name.to_vec() });
+    MERGE_DESC_SLAB.with_borrow_mut(|slab| *slab.at(commit) = Some(desc));
+}
+
+/// `get_merge_parent()`: the commit with the name, which is remembered for
+/// [`append_merge_tag_headers`].
+pub fn get_merge_parent(name: &[u8]) -> Option<CommitRef> {
+    let r = the_repository();
+    let obj = r.parse_object(&repo_get_oid(r, name)?);
+    let commit = repo_peel_to_type(r, Some(name), obj, ObjectType::Commit)?.as_commit()?;
+    if merge_remote_util(commit).is_none() {
+        set_merge_remote_desc(commit, name, obj);
+    }
+    Some(commit)
 }
 
 #[cfg(test)]

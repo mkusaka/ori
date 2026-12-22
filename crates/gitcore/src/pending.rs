@@ -134,14 +134,6 @@ pub fn repo_get_oid_treeish(_r: &'static Repository, name: &[u8]) -> Option<Obje
     die!("not ported: resolving the tree-ish '{}'", b(name))
 }
 
-/// refs.c: `repo_resolve_gitlink_ref()` of `HEAD`
-pub fn resolve_gitlink_head(_r: &'static Repository, path: &[u8]) -> Option<ObjectId> {
-    if is_missing_file(&xstrfmt!("{}/.git", b(path))) {
-        return None;
-    }
-    die!("not ported: resolving HEAD of the submodule '{}'", b(path))
-}
-
 /// read-cache.c
 pub fn verify_path(path: &[u8], _mode: u32) -> bool {
     die!("not ported: verifying the path '{}'", b(path))

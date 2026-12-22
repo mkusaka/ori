@@ -19,7 +19,8 @@ use crate::pathspec::{
     PATHSPEC_ALL_MAGIC, PATHSPEC_EXCLUDE, PATHSPEC_GLOB, PATHSPEC_ICASE, PATHSPEC_MAXDEPTH, PATHSPEC_ONESTAR, Pathspec,
     PathspecItem, match_pathspec_attrs,
 };
-use crate::pending::{IndexState, resolve_gitlink_head};
+use crate::pending::IndexState;
+use crate::refs::repo_resolve_gitlink_ref;
 use crate::repository::the_repository;
 use crate::setup::{have_repository, is_nonbare_repository_dir, original_cwd};
 use crate::statinfo::StatData;
@@ -2131,7 +2132,7 @@ fn is_original_cwd(path: &[u8]) -> bool {
 
 fn remove_dir_recurse(path: &mut Vec<u8>, mut flag: u32, kept_up: Option<&mut bool>) -> i32 {
     let keep_toplevel = flag & REMOVE_DIR_KEEP_TOPLEVEL != 0;
-    if flag & REMOVE_DIR_KEEP_NESTED_GIT != 0 && resolve_gitlink_head(the_repository(), path).is_some() {
+    if flag & REMOVE_DIR_KEEP_NESTED_GIT != 0 && repo_resolve_gitlink_ref(the_repository(), path, b"HEAD").is_some() {
         // Do not descend and nuke a nested git work tree.
         if let Some(kept_up) = kept_up {
             *kept_up = true;
@@ -2187,8 +2188,8 @@ fn remove_dir_recurse(path: &mut Vec<u8>, mut flag: u32, kept_up: Option<&mut bo
 /// Remove path and its contents, recursively. `flag` is a combination of the
 /// `REMOVE_DIR_*` constants. Returns 0 on success, -1 on error; in the latter
 /// case, part of the contents may be gone.
-pub fn remove_dir_recursively(path: &mut Vec<u8>, flag: u32) -> i32 {
-    remove_dir_recurse(path, flag, None)
+pub fn remove_dir_recursively(path: &[u8], flag: u32) -> i32 {
+    remove_dir_recurse(&mut path.to_vec(), flag, None)
 }
 
 /// Removes a file, and its parent directories if they become empty.

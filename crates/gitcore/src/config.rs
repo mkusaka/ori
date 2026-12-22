@@ -11,6 +11,7 @@ use crate::lockfile::LockFile;
 use crate::parse::*;
 use crate::path::*;
 use crate::quote::{sq_dequote_step, sq_quote_buf, sq_quote_buf_pretty};
+use crate::refs::REF_ISSYMREF;
 use crate::regex::{REG_EXTENDED, Regex};
 use crate::repository::Repository;
 use crate::stdio;
@@ -295,10 +296,13 @@ fn include_by_branch(data: &IncludeData<'_>, cond: &[u8]) -> bool {
     if repo.ref_storage_format.get() == crate::repository::RefStorageFormat::Unknown {
         return false;
     }
-    let Some(branch) = crate::refs::head_branch_for_config(repo) else { return false };
+    let Ok(head) = crate::refs::get_main_ref_store(repo).resolve_ref_unsafe(b"HEAD", 0) else { return false };
+    let Some(shortname) = head.name.strip_prefix(b"refs/heads/").filter(|_| head.flags & REF_ISSYMREF != 0) else {
+        return false;
+    };
     let mut pattern = cond.to_vec();
     add_trailing_starstar_for_dir(&mut pattern);
-    wildmatch(&pattern, &branch, WM_PATHNAME)
+    wildmatch(&pattern, shortname, WM_PATHNAME)
 }
 
 fn include_by_hostname(cond: &[u8]) -> bool {
