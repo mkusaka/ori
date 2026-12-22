@@ -33,6 +33,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("dump-split-index", index::cmd_dump_split_index),
     ("early-scan-options", parse_options::cmd_early_scan_options),
     ("files", files::cmd_files),
+    ("fsmonitor-client", index::cmd_fsmonitor_client),
     ("fork-point", objects::cmd_fork_point),
     ("get-oid-mb", objects::cmd_get_oid_mb),
     ("help", cmd_help),

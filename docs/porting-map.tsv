@@ -193,6 +193,13 @@ compat/fsmonitor/fsm-settings-unix.c	gitcore::fsmonitor_settings	ported
 compat/fsmonitor/fsm-ipc-unix.c	gitcore::fsmonitor_ipc	ported
 compat/fsmonitor/fsm-path-utils-darwin.c	gitcore::fsmonitor_path_utils	ported
 compat/fsmonitor/fsm-path-utils-linux.c	gitcore::fsmonitor_path_utils	ported
+fsmonitor--daemon.h	gitcore::fsmonitor_daemon	ported
+builtin/fsmonitor--daemon.c	gitcore::fsmonitor_daemon, gitcore::builtin::fsmonitor_daemon	ported
+compat/fsmonitor/fsm-listen-darwin.c	gitcore::fsm_listen	ported
+compat/fsmonitor/fsm-darwin-gcc.h	gitcore::fsm_listen	ported
+compat/fsmonitor/fsm-listen-linux.c	gitcore::fsm_listen	ported (only type-checked, not run on Linux yet)
+compat/fsmonitor/fsm-health-darwin.c	gitcore::builtin::fsmonitor_daemon	ported
+compat/fsmonitor/fsm-health-linux.c	gitcore::builtin::fsmonitor_daemon	ported
 attr.c	gitcore::attr	ported
 convert.c	gitcore::convert	ported
 merge-ll.c	gitcore::merge_ll	ported

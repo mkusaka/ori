@@ -56,7 +56,11 @@ pub mod entry;
 pub mod environment;
 pub mod ewah;
 pub mod exec_cmd;
+#[cfg_attr(target_os = "macos", path = "fsm_listen_darwin.rs")]
+#[cfg_attr(target_os = "linux", path = "fsm_listen_linux.rs")]
+pub mod fsm_listen;
 pub mod fsmonitor;
+pub mod fsmonitor_daemon;
 pub mod fsmonitor_ipc;
 pub mod fsmonitor_path_utils;
 pub mod fsmonitor_settings;

@@ -1,0 +1,220 @@
+//! The daemon that watches the file system, compared with upstream's. Both listen
+//! on the same socket, so that every client can talk to either of them.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+
+mod upstream;
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::process::Output;
+use std::time::{Duration, Instant};
+use upstream::Repo;
+
+/// Our `git`, which is built along with the tests.
+fn our_git() -> String {
+    let exe = std::env::current_exe().unwrap();
+    let git = exe.ancestors().skip(1).map(|p| p.join("git")).find(|p| p.is_file());
+    git.expect("cargo builds the command along with the tests").to_str().unwrap().to_owned()
+}
+
+fn show(output: &Output) -> String {
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    format!("{:?}\n{}{}", output.status.code(), text(&output.stdout), text(&output.stderr))
+}
+
+/// A repository and the implementation that watches it.
+struct Watched {
+    repo: Repo,
+    /// The program, and the directory where it finds itself.
+    git: (String, String),
+}
+
+impl Watched {
+    fn new(name: &str, ours: bool, separate_git_dir: bool) -> Option<Watched> {
+        let repo = Repo::new(name, "sha1")?;
+        let bin = repo.dir.join("bin");
+        fs::create_dir(&bin).unwrap();
+        symlink(our_git(), bin.join("git")).unwrap();
+        let bin = bin.to_str().unwrap().to_owned();
+        if separate_git_dir {
+            repo.git(&["init", "-q", "--separate-git-dir=real.git", "work"]);
+        } else {
+            repo.git(&["init", "-q", "work"]);
+        }
+        let git = if ours {
+            (our_git(), bin)
+        } else {
+            let exec_path = repo.text(&["--exec-path"]);
+            ("git".to_owned(), exec_path)
+        };
+        Some(Watched { repo, git })
+    }
+
+    fn daemon(&self, args: &[&str]) -> String {
+        let args = [&["-C", "work", "fsmonitor--daemon"], args].concat();
+        let env = [("GIT_EXEC_PATH", self.git.1.as_str()), ("GIT_TEST_FSMONITOR_TOKEN", "true")];
+        show(&self.repo.run(&self.git.0, &args, &env, b"")).replace(self.repo.dir.to_str().unwrap(), "<dir>")
+    }
+
+    /// What the daemon answers to both clients: the token and the paths.
+    fn query(&self, token: &str) -> (String, BTreeSet<String>) {
+        let args = ["-C", "work", "fsmonitor-client", "query", "--token", token];
+        let parse = |out: Output| {
+            assert!(out.status.success(), "{}", show(&out));
+            let text = String::from_utf8(out.stdout).unwrap();
+            let mut fields = text.split_terminator('\0').map(str::to_owned);
+            (fields.next().unwrap(), fields.collect::<BTreeSet<_>>())
+        };
+        let theirs = parse(self.repo.run("t/helper/test-tool", &args, &[], b""));
+        let ours = parse(self.repo.ours(&args, &[], b""));
+        assert_eq!(theirs, ours, "{token}");
+        ours
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        if self.repo.dir.join("work/.git").exists() {
+            self.daemon(&["stop"]);
+        }
+    }
+}
+
+/// Everything that is done to the work tree, and what the daemon says about it.
+fn scenario(w: &Watched) -> Vec<String> {
+    let mut log = Vec::new();
+    let work = w.repo.dir.join("work");
+    for i in 0..3 {
+        w.repo.write(&format!("work/dir{i}/file"), "x");
+    }
+    log.push(w.daemon(&["status"]));
+    log.push(w.daemon(&["stop"]));
+    log.push(w.daemon(&["start"]));
+    log.push(w.daemon(&["start"]));
+    log.push(w.daemon(&["run"]));
+    log.push(w.daemon(&["status"]));
+
+    // Tokens without a history, which get a trivial answer.
+    for token in ["0", "garbage", "builtin:", "builtin:other:0", "builtin:test_00000001", "builtin:test_00000001:x"] {
+        let (current, paths) = w.query(token);
+        log.push(format!("{token}: {current} {paths:?}"));
+    }
+
+    let mut token = w.query("0").0;
+    let steps: &[(&str, &dyn Fn())] = &[
+        ("nothing", &|| ()),
+        ("create", &|| w.repo.write("work/new", "x")),
+        ("modify", &|| w.repo.write("work/dir0/file", "changed")),
+        ("nested", &|| w.repo.write("work/a/b/c/file", "x")),
+        ("into a new directory", &|| w.repo.write("work/a/b/c/other", "x")),
+        ("rename", &|| fs::rename(work.join("new"), work.join("renamed")).unwrap()),
+        ("rename a directory", &|| fs::rename(work.join("dir1"), work.join("a/moved")).unwrap()),
+        ("in a renamed directory", &|| w.repo.write("work/a/moved/file", "changed")),
+        ("symlink", &|| symlink("renamed", work.join("link")).unwrap()),
+        ("delete", &|| fs::remove_file(work.join("renamed")).unwrap()),
+        ("delete a directory", &|| fs::remove_dir_all(work.join("dir2")).unwrap()),
+        ("names like .git", &|| w.repo.write("work/.gitignore", "x")),
+        ("in .git", &|| w.repo.write("work/.git-not/x", "x")),
+        ("composed", &|| w.repo.write("work/\u{e9}", "x")),
+        ("decomposed", &|| w.repo.write("work/a\u{308}", "x")),
+        ("many", &|| (0..1500).for_each(|i| w.repo.write(&format!("work/many/{i}-{}", "n".repeat(60)), ""))),
+    ];
+    let start = token.clone();
+    let mut all = BTreeSet::new();
+    for (what, step) in steps {
+        step();
+        let (next, paths) = w.query(&token);
+        token = next;
+        all.extend(paths.iter().cloned());
+        log.push(format!("{what}: {paths:?}"));
+    }
+    // From the start at once.
+    assert_eq!(w.query(&start).1, all);
+
+    let args = ["-C", "work", "fsmonitor-client", "flush"];
+    for out in [w.repo.run("t/helper/test-tool", &args, &[], b""), w.repo.ours(&args, &[], b"")] {
+        log.push(show(&out));
+    }
+    let (next, paths) = w.query(&token);
+    log.push(format!("after the flush: {next} {paths:?}"));
+    log.push(w.daemon(&["stop"]));
+    log.push(w.daemon(&["status"]));
+    for args in [&["run", "--ipc-threads=0"][..], &["x"], &[], &["-h"], &["start", "stop"]] {
+        log.push(w.daemon(args));
+    }
+    log
+}
+
+fn compare(name: &str, separate_git_dir: bool) {
+    let sides = [false, true].map(|ours| Watched::new(&format!("{name}-{ours}"), ours, separate_git_dir));
+    let [Some(theirs), Some(ours)] = sides else { return };
+    let [theirs, ours] =
+        std::thread::scope(|s| [&theirs, &ours].map(|w| s.spawn(|| scenario(w))).map(|thread| thread.join().unwrap()));
+    for (theirs, ours) in theirs.iter().zip(&ours) {
+        assert_eq!(ours, theirs);
+    }
+    assert!(ours.iter().any(|l| l.starts_with("create: {\"new\"")), "no events: {ours:#?}");
+}
+
+#[test]
+fn watches_the_work_tree() {
+    compare("fsm", false);
+}
+
+#[test]
+fn watches_a_separate_git_dir() {
+    compare("fsm-gitdir", true);
+}
+
+#[test]
+fn stops_without_its_repository() {
+    for (i, change) in ["remove", "rename", "rename the work tree"].into_iter().enumerate() {
+        let Some(w) = Watched::new(&format!("fsm-stop{i}"), true, false) else { return };
+        let work = w.repo.dir.join("work");
+        let pid = start_with_pid(&w);
+        match change {
+            "remove" => fs::remove_dir_all(work.join(".git")).unwrap(),
+            "rename" => fs::rename(work.join(".git"), work.join(".other")).unwrap(),
+            _ => fs::rename(&work, w.repo.dir.join("moved")).unwrap(),
+        }
+        let start = Instant::now();
+        // SAFETY: signal 0 only checks whether the process exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(start.elapsed() < Duration::from_secs(20), "{change}: the daemon is still there");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Starts the daemon. The names of its cookie files begin with the process id.
+fn start_with_pid(w: &Watched) -> i32 {
+    let trace = w.repo.dir.join("trace");
+    let env = [("GIT_EXEC_PATH", w.git.1.as_str()), ("GIT_TRACE_FSMONITOR", trace.to_str().unwrap())];
+    let out = w.repo.run(&w.git.0, &["-C", "work", "fsmonitor--daemon", "start"], &env, b"");
+    assert!(out.status.success(), "{}", show(&out));
+    w.query("0");
+    let trace = fs::read_to_string(trace).unwrap();
+    let cookie = trace.split("cookie-seen: '").nth(1).unwrap();
+    cookie.split('-').next().unwrap().parse().unwrap()
+}
+
+/// Commands use the daemon through the index.
+#[test]
+fn index_uses_the_daemon() {
+    let Some(w) = Watched::new("fsm-index", true, false) else { return };
+    let git = |args: &[&str]| w.repo.text(&[&["-C", "work"], args].concat());
+    w.repo.write("work/a", "a");
+    w.repo.write("work/b", "b");
+    git(&["add", "."]);
+    git(&["commit", "-qm", "x"]);
+    assert!(w.daemon(&["start"]).starts_with("Some(0)"));
+    git(&["config", "core.fsmonitor", "true"]);
+    git(&["update-index", "--fsmonitor"]);
+    assert_eq!(git(&["status", "--porcelain"]), "");
+    w.repo.write("work/a", "changed");
+    w.repo.write("work/new", "new");
+    assert_eq!(git(&["status", "--porcelain"]), " M a\n?? new");
+    let dump = String::from_utf8(w.repo.ours(&["-C", "work", "dump-fsmonitor"], &[], b"").stdout).unwrap();
+    assert!(dump.contains("builtin:") && dump.trim_end().ends_with("-+"), "{dump}");
+}
