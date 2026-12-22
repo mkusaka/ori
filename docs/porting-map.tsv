@@ -210,12 +210,12 @@ compat/simple-ipc/ipc-shared.c	gitcore::simple_ipc	ported
 compat/simple-ipc/ipc-unix-socket.c	gitcore::simple_ipc	ported
 unix-socket.c	gitcore::unix_socket	ported
 unix-stream-server.c	gitcore::unix_stream_server	ported
-fsck.c	gitcore::fsck	ported (with private copies of the checks of submodule-config.c)
+fsck.c	gitcore::fsck	ported
 bloom.c	gitcore::bloom	ported
 midx-write.c	gitcore::midx_write	partial (bitmaps with promisor packs need revision.c)
 pack-bitmap-write.c	gitcore::pack_bitmap_write	ported
 pseudo-merge.c	gitcore::pseudo_merge	ported
-diff.c	gitcore::diff	partial (submodule formats, submodule.<name>.ignore and notes cache of textconv pending)
+diff.c	gitcore::diff	partial (--submodule=log with commits to list and notes cache of textconv pending)
 diffcore-break.c	gitcore::diffcore_break	ported
 diffcore-order.c	gitcore::diffcore_order	ported
 diffcore-pickaxe.c	gitcore::diffcore_pickaxe	ported
