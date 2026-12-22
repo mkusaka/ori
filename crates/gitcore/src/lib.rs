@@ -60,6 +60,7 @@ pub mod linear_assignment;
 pub mod lockfile;
 pub mod loose;
 pub mod midx;
+pub mod midx_write;
 pub mod mmap;
 pub mod object;
 pub mod object_file;

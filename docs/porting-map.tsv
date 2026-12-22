@@ -129,6 +129,7 @@ pack-write.c	gitcore::pack_write	ported
 pack-objects.c	gitcore::pack_objects	ported
 chunk-format.c	gitcore::chunk_format	ported
 midx.c	gitcore::midx	ported
+midx-write.c	gitcore::midx_write	partial (bitmaps pending)
 pack-bitmap.c	gitcore::pack_bitmap	pending (only the checksum verification)
 promisor-remote.c	gitcore::promisor_remote	pending (dies when needed)
 progress.c	gitcore::progress	ported
