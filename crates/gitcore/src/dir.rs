@@ -25,6 +25,8 @@ use crate::repository::the_repository;
 use crate::setup::{have_repository, is_nonbare_repository_dir, original_cwd};
 use crate::statinfo::StatData;
 use crate::strbuf;
+use crate::submodule::{is_submodule_active, submodule_name_to_gitdir};
+use crate::submodule_config::submodule_from_path;
 use crate::symlinks::has_symlink_leading_path;
 use crate::usage::{b, errno};
 use crate::utf8::skip_utf8_bom;
@@ -2238,10 +2240,23 @@ fn connect_wt_gitdir_in_nested(sub_worktree: &[u8], sub_gitdir: &[u8]) {
     let Some(subrepo) = crate::repository::Repository::open(sub_gitdir, Some(sub_worktree)) else { return };
     subrepo.read_index();
     let index = subrepo.index();
+    // TODO: audit for interaction with sparse-index.
     index.ensure_full_index();
-    if index.entries().iter().any(|ce| ce.is_gitlink()) {
-        die!("not ported: connecting nested submodules");
+    let mut paths: Vec<Vec<u8>> =
+        index.entries().iter().filter(|ce| ce.is_gitlink()).map(|ce| ce.name().to_vec()).collect();
+    // Skip entries with the same name in different stages
+    // to make sure an entry is returned only once.
+    paths.dedup();
+    for path in paths {
+        let Some(sub) = submodule_from_path(subrepo, None, &path) else { continue };
+        if !is_submodule_active(subrepo, &path) {
+            // .gitmodules broken or inactive sub
+            continue;
+        }
+        let sub_wt = [sub_worktree, b"/", sub.path()].concat();
+        connect_work_tree_and_git_dir(&sub_wt, &submodule_name_to_gitdir(subrepo, &sub.name), true);
     }
+    subrepo.clear();
 }
 
 /// Migrate the git directory of the given path from `old_git_dir` to

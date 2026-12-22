@@ -376,7 +376,7 @@ pub fn find_shared_symref<'a>(worktrees: &'a [Worktree], symref: &[u8], target: 
 
 /// Whether the submodule has, or may have, linked worktrees.
 pub fn submodule_uses_worktrees(repo: &'static Repository, path: &[u8]) -> bool {
-    let Some(gitdir) = crate::refs::submodule_to_gitdir(repo, path) else { return false };
+    let Some(gitdir) = crate::submodule::submodule_to_gitdir(repo, path) else { return false };
     // The environment is that of the superproject.
     let dir = crate::setup::get_common_dir_noenv(&gitdir).0;
     let mut format = RepositoryFormat::default();

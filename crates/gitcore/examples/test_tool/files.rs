@@ -88,6 +88,7 @@ fn check_ignore(istate: &IndexState, prefix: Prefix, args: &[Vec<u8>]) -> i32 {
     records(|path| {
         let flags = PATHSPEC_SYMLINK_LEADING_PATH | PATHSPEC_KEEP_ORDER;
         let pathspec = parse_pathspec(PATHSPEC_ALL_MAGIC & !PATHSPEC_FROMTOP, flags, prefix, &[path]);
+        gitcore::submodule::die_path_inside_submodule(istate, &pathspec);
         let seen = find_pathspecs_matching_against_index(&pathspec, istate, PsSkipWorktreeAction::Heed);
         for (item, &seen) in pathspec.items.iter().zip(&seen) {
             let mut pattern = || dir.last_matching_pattern(istate, &item.match_, &mut libc::DT_UNKNOWN.clone());

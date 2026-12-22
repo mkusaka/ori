@@ -3,8 +3,8 @@
 // Every command has the same signature, whether or not it edits `args`.
 #![allow(clippy::ptr_arg)]
 
-mod files;
 mod checks;
+mod files;
 mod hook;
 mod index;
 mod objects;
@@ -14,6 +14,7 @@ mod progress;
 mod refs;
 mod run_command;
 mod simple_ipc;
+mod submodule;
 mod trace2;
 
 use gitcore::string_list::StringList;
@@ -60,6 +61,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("scrap-cache-tree", index::cmd_scrap_cache_tree),
     ("simple-ipc", simple_ipc::cmd_simple_ipc),
     ("string-list", cmd_string_list),
+    ("submodule", submodule::cmd_submodule),
     ("trace2", trace2::cmd_trace2),
     ("update-ref", refs::cmd_update_ref),
     ("worktree", refs::cmd_worktree),
