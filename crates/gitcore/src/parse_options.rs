@@ -507,12 +507,7 @@ pub fn opt_set<'a, T: Copy + 'a>(
 
 /// Stores 1; the negated form stores 0. Works for `bool`, integers and
 /// `Option<bool>`.
-pub fn opt_bool<'a, V: IntVar + 'a>(
-    s: u8,
-    l: &'a (impl Text + ?Sized),
-    v: V,
-    h: &'a (impl Text + ?Sized),
-) -> Opt<'a> {
+pub fn opt_bool<'a, V: IntVar + 'a>(s: u8, l: &'a (impl Text + ?Sized), v: V, h: &'a (impl Text + ?Sized)) -> Opt<'a> {
     opt_set_int(s, l, v, h, V::Int::from_i64(1))
 }
 

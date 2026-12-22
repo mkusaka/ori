@@ -299,6 +299,19 @@ impl EwahBitmap {
         }
     }
 
+    /// The number of bits in the buffer of a bitmap that may be damaged, or
+    /// `None` if words are missing at its end, so that it cannot be iterated.
+    pub fn checked_len(&self) -> Option<usize> {
+        let (mut words, mut pointer) = (0, 0);
+        while let Some(&word) = self.buffer.get(pointer) {
+            let word = Rlw(word);
+            let literal_words = word.literal_words() as usize;
+            words += word.running_len() as usize + literal_words;
+            pointer += 1 + literal_words;
+        }
+        if pointer == self.buffer.len() { words.checked_mul(BITS_IN_EWORD) } else { None }
+    }
+
     /// Clear all the bits in the bitmap. Does not free or resize
     /// memory.
     fn clear(&mut self) {
