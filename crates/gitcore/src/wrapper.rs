@@ -1,6 +1,7 @@
 //! Thin wrappers around system calls. Ported from wrapper.c.
 
 use crate::stdio::Stream;
+use crate::trace2;
 use crate::usage::{b, errno, set_errno};
 use std::ffi::CString;
 
@@ -487,6 +488,13 @@ fn fsync_loop(fd: i32) -> i32 {
 }
 
 pub fn git_fsync(fd: i32, action: FsyncAction) -> i32 {
+    trace2::counter_add(
+        match action {
+            FsyncAction::WriteoutOnly => trace2::CounterId::FsyncWriteoutOnly,
+            FsyncAction::HardwareFlush => trace2::CounterId::FsyncHardwareFlush,
+        },
+        1,
+    );
     #[cfg(target_os = "macos")]
     match action {
         // On macOS fsync() writes back but does not flush the device cache.

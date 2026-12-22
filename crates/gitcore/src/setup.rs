@@ -292,8 +292,8 @@ fn setup_original_cwd(repo: &'static Repository) {
     TMP_ORIGINAL_CWD.set(None);
     ORIGINAL_CWD.set(None);
     let Some(cwd) = realpath_gently(&tmp) else {
-        crate::trace2::data_string("setup", "realpath-path", &tmp);
-        crate::trace2::data_string("setup", "realpath-failure", strerror(errno()).as_bytes());
+        crate::trace2::data_string("setup", Some(repo), "realpath-path", &tmp);
+        crate::trace2::data_string("setup", Some(repo), "realpath-failure", strerror(errno()).as_bytes());
         return;
     };
     // The directory is only protected inside the work tree, whose root is
@@ -1111,7 +1111,7 @@ fn repo_discovery_find_dir(
             return DiscoveryResult::Discovered;
         }
         if is_git_directory(dir) {
-            crate::trace2::data_string("setup", "implicit-bare-repository", dir);
+            crate::trace2::data_string("setup", None, "implicit-bare-repository", &*dir);
             if !bare_repositories_allowed() && !is_implicit_bare_repo(dir) {
                 return DiscoveryResult::DisallowedBare;
             }

@@ -2,6 +2,7 @@
 //! common-main.c and common-exit.c.
 
 use crate::parse::git_env_bool;
+use crate::procinfo::{ProcessInfoReason, collect_process_info};
 use crate::repository::the_repository;
 use crate::setup::{TMP_ORIGINAL_CWD, sanitize_stdfds};
 use crate::wrapper::{getcwd, getenv};
@@ -57,7 +58,7 @@ pub fn init_git(argv: &[Vec<u8>]) {
 
     trace2::initialize();
     trace2::cmd_start(argv);
-    trace2::collect_process_info_startup();
+    collect_process_info(ProcessInfoReason::Startup);
 
     if let Some(cwd) = getcwd() {
         TMP_ORIGINAL_CWD.set(Some(cwd));

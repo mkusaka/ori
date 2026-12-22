@@ -11,7 +11,7 @@ use crate::usage::b;
 use crate::wrapper::{close, getenv, setenv, unsetenv};
 use crate::{sigchain, stdio};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Once, OnceLock};
 
 const DEFAULT_PAGER: &[u8] = b"less";
@@ -21,6 +21,8 @@ thread_local! {
     static PAGER_PROCESS: Cell<Option<ChildProcess>> = const { Cell::new(None) };
 }
 static PAGER_PID: AtomicI32 = AtomicI32::new(0);
+static PAGER_TRACE2_ID: AtomicI32 = AtomicI32::new(-1);
+static PAGER_US_START: AtomicU64 = AtomicU64::new(0);
 static OLD_FD1: AtomicI32 = AtomicI32::new(-1);
 static OLD_FD2: AtomicI32 = AtomicI32::new(-1);
 
@@ -51,13 +53,18 @@ fn close_pager_fds() {
     }
 }
 
+fn finish_pager_in_signal() {
+    let us_start = PAGER_US_START.load(SeqCst);
+    finish_command_in_signal(PAGER_PID.load(SeqCst), PAGER_TRACE2_ID.load(SeqCst), us_start);
+}
+
 fn finish_pager() {
     stdio::flush_stdout();
     close_pager_fds();
     match PAGER_PROCESS.take() {
         Some(mut process) => _ = finish_command(&mut process),
         // The process exits in another thread than the one that started it.
-        None => _ = finish_command_in_signal(PAGER_PID.load(SeqCst)),
+        None => finish_pager_in_signal(),
     }
 }
 
@@ -88,7 +95,7 @@ extern "C" fn wait_for_pager_signal(signo: i32) {
         return;
     }
     close_pager_fds();
-    finish_command_in_signal(PAGER_PID.load(SeqCst));
+    finish_pager_in_signal();
     sigchain::pop_and_raise(signo);
 }
 
@@ -150,6 +157,8 @@ pub fn setup_pager(r: &'static Repository) {
 
     // original process continues, but writes to the pipe
     PAGER_PID.store(process.pid, SeqCst);
+    PAGER_TRACE2_ID.store(process.trace2_child_id, SeqCst);
+    PAGER_US_START.store(process.trace2_child_us_start, SeqCst);
     OLD_FD1.store(dup(1), SeqCst);
     dup2(process.in_, 1);
     if isatty(2) {
