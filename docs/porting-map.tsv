@@ -108,7 +108,7 @@ odb/source.c	gitcore::odb::source	ported
 odb/source-files.c	gitcore::odb::source_files	partial (optimize pending)
 odb/source-loose.c	gitcore::odb::source_loose	ported
 odb/source-inmemory.c	gitcore::odb::source_inmemory	ported
-odb/source-packed.c	gitcore::odb::source_packed	pending (dies when packs exist)
+odb/source-packed.c	gitcore::odb::source_packed	partial (object filters in for_each_object pending)
 odb/streaming.c	gitcore::odb::streaming	ported
 odb/transaction.c	gitcore::odb::transaction	ported
 oid-array.c	gitcore::oid_array	ported
@@ -118,6 +118,15 @@ oidtree.c	gitcore::oidtree	ported
 replace-object.c	gitcore::replace_object	ported (reading the references pending)
 statinfo.c	gitcore::statinfo	ported
 write-or-die.c	gitcore::write_or_die	ported
-packfile.c	gitcore::packfile	pending
+packfile.c	gitcore::packfile	partial (promisor object names pending)
+packfile-list.c	gitcore::packfile_list	ported
+csum-file.c	gitcore::csum_file	ported
+hash-lookup.c	gitcore::hash_lookup	ported
+pack-revindex.c	gitcore::pack_revindex	ported
+pack-mtimes.c	gitcore::pack_mtimes	ported
+pack-check.c	gitcore::pack_check	ported
+chunk-format.c	gitcore::chunk_format	ported
+midx.c	gitcore::midx	ported
+pack-bitmap.c	gitcore::pack_bitmap	pending (only the checksum verification)
 promisor-remote.c	gitcore::promisor_remote	pending (dies when needed)
 progress.c	gitcore::progress	pending (dies when needed)
