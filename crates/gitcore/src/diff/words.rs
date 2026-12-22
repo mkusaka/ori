@@ -171,7 +171,7 @@ fn write_helper(o: &mut DiffOptions, st_el: StyleElem, newline: &[u8], mut buf: 
 impl DiffWords {
     /// `init_diff_words_data()`
     pub fn new(o: &DiffOptions, one: &DiffFilespec, two: &DiffFilespec) -> DiffWords {
-        let from_driver = |spec: &DiffFilespec| load_driver(spec, o.index().as_deref()).word_regex.clone();
+        let from_driver = |spec: &DiffFilespec| load_driver(spec, Some(&o.repo.index())).word_regex.clone();
         let word_regex = o
             .word_regex
             .clone()

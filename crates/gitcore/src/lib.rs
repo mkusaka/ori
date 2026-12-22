@@ -46,6 +46,7 @@ pub mod ctype;
 pub mod date;
 pub mod diff;
 pub mod diff_delta;
+pub mod diff_no_index;
 pub mod diffcore;
 pub mod diffcore_break;
 pub mod diffcore_delta;

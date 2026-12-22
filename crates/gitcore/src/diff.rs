@@ -38,7 +38,6 @@ use crate::hash::ObjectId;
 use crate::oidset::OidSet;
 use crate::pager::pager_in_use;
 use crate::pathspec::Pathspec;
-use crate::pending::IndexState;
 use crate::regex::Regex;
 use crate::repository::Repository;
 use crate::stdio::Stream;
@@ -513,11 +512,6 @@ impl DiffOptions {
         }
     }
 
-    /// The index, if it has been read.
-    pub(crate) fn index(&self) -> Option<Rc<IndexState>> {
-        loaded_index(self.repo)
-    }
-
     /// A copy with an empty queue; `memcpy()` of the options in C, where the
     /// queue is global.
     pub fn copy(&self) -> DiffOptions {
@@ -565,12 +559,6 @@ impl DiffOptions {
             None => diff_addremove(self, change),
         }
     }
-}
-
-/// The index of a repository if it has been read, which these functions never do
-/// themselves.
-pub(crate) fn loaded_index(_r: &'static Repository) -> Option<Rc<IndexState>> {
-    None
 }
 
 /// Whether two filespecs are known to have the same contents.

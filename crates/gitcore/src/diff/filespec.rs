@@ -3,12 +3,14 @@
 use super::*;
 use crate::convert::{CheckoutMetadata, convert_to_git, convert_to_working_tree, would_convert_to_git};
 use crate::diffcore::{DiffFilepair, FileData};
+use crate::dir::path_in_sparse_checkout;
 use crate::environment::{CONV_EOL_RNDTRP_DIE, CONV_EOL_RNDTRP_WARN, GLOBAL_CONV_FLAGS_EOL};
 use crate::mmap::Mmap;
 use crate::object::{S_IFLNK, s_isdir as s_isdir_mode, s_isgitlink};
 use crate::odb::*;
 use crate::pager::setup_pager;
 use crate::parse::git_env_bool;
+use crate::read_cache::{CE_VALID, IndexState, index_path};
 use crate::repository::the_repository;
 use crate::run_command::{ChildProcess, finish_command, run_command, start_command};
 use crate::strbuf;
@@ -45,7 +47,7 @@ pub struct PopulateOptions<'a> {
 /// Given a name and object name pair, if the index tells us the file in
 /// the work tree has that object contents, return true, so that
 /// [`prepare_temp_file`] does not have to inflate and extract.
-fn reuse_worktree_file(istate: Option<&IndexState>, name: &[u8], _oid: &ObjectId, want_file: bool) -> bool {
+fn reuse_worktree_file(istate: &IndexState, name: &[u8], oid: &ObjectId, want_file: bool) -> bool {
     // We do not read the cache ourselves here, because the
     // benchmark with my previous version that always reads cache
     // shows that it makes things worse for diff-tree comparing
@@ -57,15 +59,34 @@ fn reuse_worktree_file(istate: Option<&IndexState>, name: &[u8], _oid: &ObjectId
     // file. Practically, this code only helps when we are used
     // by diff-cache --cached, which does read the cache before
     // calling us.
-    if istate.is_none() {
+    if istate.nr() == 0 {
         return false;
     }
     // Similarly, if we'd have to convert the file contents anyway, that
     // makes the optimization not worthwhile.
-    if !want_file && would_convert_to_git(istate, name) {
+    if !want_file && would_convert_to_git(Some(istate), name) {
         return false;
     }
-    die!("not ported: looking up '{}' in the index", b(name))
+    // If this path does not match our sparse-checkout definition,
+    // then the file will not be in the working directory.
+    if !path_in_sparse_checkout(name, istate) {
+        return false;
+    }
+    let Ok(pos) = istate.name_pos(name) else { return false };
+    let ce = istate.ce(pos);
+
+    // This is not the sha1 we are looking for, or
+    // unreusable because it is not a regular file.
+    if *oid != ce.oid() || !ce.is_reg() {
+        return false;
+    }
+    // If ce is marked as "assume unchanged", there is no
+    // guarantee that work tree matches what we are looking for.
+    if ce.has(CE_VALID) || ce.skip_worktree() {
+        return false;
+    }
+    // If ce matches the file in the work tree, we can reuse it.
+    ce.uptodate() || lstat(name).is_some_and(|st| istate.ie_match_stat(&ce, &st, 0) == 0)
 }
 
 fn diff_populate_gitlink(s: &DiffFilespec, size_only: bool) {
@@ -105,11 +126,11 @@ pub fn diff_populate_filespec(r: &'static Repository, s: &DiffFilespec, options:
         return true;
     }
 
-    let istate = loaded_index(r);
-    let istate = istate.as_deref();
+    let index = r.index();
+    let istate = Some(&*index);
     let path = s.path();
     let oid = s.oid.get();
-    if !s.oid_valid.get() || reuse_worktree_file(istate, &path, &oid, false) {
+    if !s.oid_valid.get() || reuse_worktree_file(&index, &path, &oid, false) {
         let Some(st) = lstat(&path) else {
             empty();
             return false;
@@ -245,7 +266,7 @@ pub(super) fn load_driver(one: &DiffFilespec, istate: Option<&IndexState>) -> Rc
 
 pub fn diff_filespec_is_binary(r: &'static Repository, one: &DiffFilespec) -> bool {
     if one.is_binary.get() == -1 {
-        let driver = load_driver(one, loaded_index(r).as_deref());
+        let driver = load_driver(one, Some(&r.index()));
         if driver.binary != -1 {
             one.is_binary.set(driver.binary);
         } else {
@@ -302,13 +323,13 @@ fn prepare_temp_file(r: &'static Repository, one: &DiffFilespec) -> DiffTempfile
         return not_a_valid_file();
     }
 
-    let istate = loaded_index(r);
-    let istate = istate.as_deref();
+    let index = r.index();
+    let istate = Some(&*index);
     let path = one.path();
     let mode = one.mode.get();
     let valid = one.oid_valid.get();
     let oid = if valid { one.oid.get() } else { r.hash_algo().null_oid() };
-    if !s_isgitlink(mode) && (!valid || reuse_worktree_file(istate, &path, &oid, true)) {
+    if !s_isgitlink(mode) && (!valid || reuse_worktree_file(&index, &path, &oid, true)) {
         let Some(st) = lstat(&path) else {
             if errno() == libc::ENOENT {
                 return not_a_valid_file();
@@ -416,7 +437,7 @@ pub fn get_textconv(r: &'static Repository, one: &DiffFilespec) -> Option<Rc<Use
     if !one.valid() {
         return None;
     }
-    userdiff_get_textconv(r, &load_driver(one, loaded_index(r).as_deref()))
+    userdiff_get_textconv(r, &load_driver(one, Some(&r.index())))
 }
 
 fn run_textconv(r: &'static Repository, pgm: &[u8], spec: &DiffFilespec) -> Option<Vec<u8>> {
@@ -492,8 +513,11 @@ pub(super) fn diff_fill_oid_info(one: &DiffFilespec) {
             return;
         }
         let path = one.path();
-        let Some(_st) = lstat(&path) else { die_errno!("stat '{}'", b(&path)) };
-        die!("not ported: hashing '{}'", b(&path));
+        let Some(st) = lstat(&path) else { die_errno!("stat '{}'", b(&path)) };
+        let Some(oid) = index_path(&the_repository().index(), &path, &st, 0) else {
+            die!("cannot hash {}", b(&path));
+        };
+        one.oid.set(oid);
     }
 }
 

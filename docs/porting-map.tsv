@@ -182,7 +182,7 @@ attr.c	gitcore::attr	ported
 convert.c	gitcore::convert	ported
 merge-ll.c	gitcore::merge_ll	ported
 userdiff.c	gitcore::userdiff	ported (textconv caching waits for notes-cache.c)
-diff.c	gitcore::diff	partial (submodule formats, notes cache of textconv and hashing of work tree files pending)
+diff.c	gitcore::diff	partial (submodule formats, submodule.<name>.ignore and notes cache of textconv pending)
 diffcore-break.c	gitcore::diffcore_break	ported
 diffcore-order.c	gitcore::diffcore_order	ported
 diffcore-pickaxe.c	gitcore::diffcore_pickaxe	ported
@@ -215,3 +215,5 @@ reflog.c	gitcore::reflog	ported
 refspec.c	gitcore::refspec	ported (apply_negative_refspecs() waits for remote.c)
 pack-refs.c	gitcore::pack_refs	ported
 list-objects-filter-options.c	gitcore::list_objects_filter_options	ported
+diff-no-index.c	gitcore::diff_no_index	ported
+builtin/diff.c	gitcore::builtin::diff	partial (only --no-index)

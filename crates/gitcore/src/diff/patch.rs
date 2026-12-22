@@ -324,7 +324,7 @@ fn sane_truncate_line(line: &[u8]) -> usize {
 
 /// The whitespace rule for a new file.
 fn whitespace_rule_for(o: &DiffOptions, path: &[u8], two: &DiffFilespec) -> u32 {
-    let rule = whitespace_rule(o.index().as_deref(), path);
+    let rule = whitespace_rule(Some(&o.repo.index()), path);
     // symlink being an incomplete line is not a news
     if two.mode.get() & S_IFMT == S_IFLNK { rule & !WS_INCOMPLETE_LINE } else { rule }
 }
@@ -619,7 +619,7 @@ fn emit_binary_diff(o: &mut DiffOptions, one: &[u8], two: &[u8]) {
 }
 
 fn diff_funcname_pattern(o: &DiffOptions, one: &DiffFilespec) -> Option<UserdiffFuncname> {
-    let driver = load_driver(one, o.index().as_deref());
+    let driver = load_driver(one, Some(&o.repo.index()));
     driver.funcname.pattern.is_some().then(|| driver.funcname.clone())
 }
 
@@ -1059,7 +1059,7 @@ fn builtin_checkdiff(filename: &[u8], attr_path: &[u8], one: &DiffFilespec, two:
     let mut data = Checkdiff {
         filename,
         lineno: 0,
-        conflict_marker_size: ll_merge_marker_size(o.index().as_deref(), attr_path),
+        conflict_marker_size: ll_merge_marker_size(Some(&o.repo.index()), attr_path),
         o,
         ws_rule: whitespace_rule_for(o, attr_path, two),
         status: 0,
@@ -1195,7 +1195,7 @@ fn run_diff_cmd(
     let PairNames { name, other, attr_path } = names;
     let mut drv = None;
     if o.flags.allow_external || !o.ignore_driver_algorithm {
-        drv = userdiff_find_by_path(o.index().as_deref(), attr_path);
+        drv = userdiff_find_by_path(Some(&o.repo.index()), attr_path);
     }
     let from_driver = drv.as_ref().map(|drv| &drv.external).filter(|ext| o.flags.allow_external && ext.cmd.is_some());
     let pgm = from_driver.or(pgm);
@@ -1288,7 +1288,7 @@ pub(super) fn run_diff(p: &DiffFilepair, o: &mut DiffOptions) {
 pub(super) fn run_diffstat(p: &DiffFilepair, o: &mut DiffOptions, diffstat: &mut Diffstat) {
     let (name, other) = pair_paths(p);
     if !o.ignore_driver_algorithm
-        && let Some(drv) = userdiff_find_by_path(o.index().as_deref(), &name)
+        && let Some(drv) = userdiff_find_by_path(Some(&o.repo.index()), &name)
         && let Some(algorithm) = &drv.algorithm
     {
         set_diff_algorithm(o, algorithm);
