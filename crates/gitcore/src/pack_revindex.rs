@@ -298,11 +298,11 @@ impl MultiPackIndex {
             // If the MIDX has a `RIDX` chunk, then use its contents for
             // the reverse index instead of trying to load a separate `.rev`
             // file.
-            crate::trace2::data_string("load_midx_revindex", Some(self.repo()), "source", b"midx");
+            crate::trace2::data_string("load_midx_revindex", Some(repo), "source", b"midx");
             self.revindex_loaded.set(true);
             return true;
         }
-        crate::trace2::data_string("load_midx_revindex", Some(self.repo()), "source", b"rev");
+        crate::trace2::data_string("load_midx_revindex", Some(repo), "source", b"rev");
         let name = self.sibling_path(MIDX_EXT_REV);
         let Ok(Some(map)) = load_revindex_from_disk(repo.hash_algo(), &name, self.num_objects) else { return false };
         *self.revindex_map.borrow_mut() = Some(map);

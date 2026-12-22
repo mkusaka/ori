@@ -107,6 +107,8 @@ impl Repo {
     /// Enters the repository, which only one test per process can do.
     pub fn open(&self) -> &'static Repository {
         std::env::set_current_dir(&self.dir).unwrap();
+        gitcore::wrapper::setenv("GIT_CONFIG_NOSYSTEM", b"1");
+        gitcore::wrapper::setenv("GIT_CONFIG_GLOBAL", b"/dev/null");
         let repo = the_repository();
         repo.initialize();
         gitcore::setup::setup_git_directory(repo);

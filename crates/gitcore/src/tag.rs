@@ -3,13 +3,16 @@
 use crate::alloc::{ObjectRef, TagRef};
 use crate::blob::lookup_blob;
 use crate::commit::lookup_commit;
+use crate::gpg_interface::{GPG_VERIFY_OMIT_STATUS, GPG_VERIFY_VERBOSE, PayloadType, SignatureCheck, parse_signature};
 use crate::hash::ObjectId;
 use crate::hex::parse_oid_hex;
 use crate::object::{Object, ObjectType};
+use crate::packfile::is_promisor_object;
 use crate::parse::strtoumax;
 use crate::repository::{Repository, leak};
 use crate::tree::lookup_tree;
 use crate::usage::b;
+use crate::wrapper::write_in_full;
 use std::cell::Cell;
 
 #[repr(C)]
@@ -128,12 +131,6 @@ fn split_line(s: &[u8]) -> Option<(&[u8], &[u8])> {
     s.iter().position(|&c| c == b'\n').map(|nl| (&s[..nl], &s[nl + 1..]))
 }
 
-/// `is_promisor_object()` belongs to packfile.c.
-fn is_promisor_object(r: &'static Repository, oid: &ObjectId) -> bool {
-    crate::promisor_remote::repo_has_promisor_remote(r)
-        && die!("not ported: checking whether {} is a promised object", oid)
-}
-
 /// `deref_tag()`: follows tags. If that fails, reports an error that mentions
 /// `warn`, if given.
 pub fn deref_tag(r: &'static Repository, o: Option<ObjectRef>, warn: Option<&[u8]>) -> Option<ObjectRef> {
@@ -150,6 +147,43 @@ pub fn deref_tag(r: &'static Repository, o: Option<ObjectRef>, warn: Option<&[u8
         error!("missing object referenced by '{}'", b(warn));
     }
     o
+}
+
+/// `run_gpg_verify()`
+fn run_gpg_verify(buf: &[u8], flags: u32) -> bool {
+    let Some((payload, signature)) = parse_signature(buf) else {
+        if flags & GPG_VERIFY_VERBOSE != 0 {
+            // Upstream ignores errors, too.
+            let _ = write_in_full(1, buf);
+        }
+        error!("no signature found");
+        return false;
+    };
+    let mut sigc = SignatureCheck { payload, payload_type: PayloadType::Tag, ..Default::default() };
+    let good = sigc.check(signature);
+    if flags & GPG_VERIFY_OMIT_STATUS == 0 {
+        sigc.print(flags);
+    }
+    good
+}
+
+/// `gpg_verify_tag()`: whether the tag has a good signature. Upstream returns
+/// the opposite.
+pub fn gpg_verify_tag(r: &'static Repository, oid: &ObjectId, name_to_report: Option<&[u8]>, flags: u32) -> bool {
+    let name = name_to_report.map_or_else(|| oid.to_string().into_bytes(), <[u8]>::to_vec);
+    match r.objects().object_type(oid) {
+        Some(ObjectType::Tag) => {}
+        ty => {
+            let ty = ty.map_or("(null)", ObjectType::name);
+            error!("{}: cannot verify a non-tag object of type {}.", b(&name), ty);
+            return false;
+        }
+    }
+    let Some((_, buf)) = r.objects().read_object(oid) else {
+        error!("{}: unable to read file.", b(&name));
+        return false;
+    };
+    run_gpg_verify(&buf, flags)
 }
 
 #[cfg(test)]

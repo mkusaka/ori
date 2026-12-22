@@ -1,18 +1,20 @@
 //! Walking trees. Ported from tree-walk.c.
 
 use crate::hash::{HashAlgo, ObjectId};
+use crate::json_writer::JsonWriter;
 use crate::object::{ObjectType, S_IFINVALID, canon_mode, parse_mode, s_isdir, s_isgitlink};
 use crate::object_name::GetOidError;
 use crate::pathspec::{
     PATHSPEC_ALL_MAGIC, PATHSPEC_EXCLUDE, PATHSPEC_GLOB, PATHSPEC_ICASE, PATHSPEC_MAXDEPTH, PATHSPEC_ONESTAR, Pathspec,
     PathspecItem,
 };
-use crate::repository::Repository;
+use crate::repository::{Repository, the_repository};
+use crate::trace2;
 use crate::tree::name_compare;
 use crate::usage::b;
 use crate::wildmatch::{WM_CASEFOLD, WM_PATHNAME, wildmatch};
-use std::cell::Cell;
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 
 /// `struct name_entry`: an entry in a tree. The path borrows the buffer of the
 /// tree.
@@ -172,25 +174,26 @@ pub struct TraverseInfo<'a> {
 pub type TraverseCallback<'a> =
     dyn for<'b> FnMut(u64, u64, &[Option<NameEntry<'b>>], &mut TraverseInfo<'_>) -> i32 + 'a;
 
-/// `trace2_traverse_trees_statistics_atexit()` reports these.
-#[derive(Clone, Copy, Default)]
-pub struct TraverseStatistics {
-    pub count: u32,
-    pub cur_depth: i32,
-    pub max_depth: i32,
-}
+static TRAVERSE_TREES_COUNT: AtomicI64 = AtomicI64::new(0);
+static TRAVERSE_TREES_CUR_DEPTH: AtomicI64 = AtomicI64::new(0);
+static TRAVERSE_TREES_MAX_DEPTH: AtomicI64 = AtomicI64::new(0);
 
-thread_local! {
-    static STATISTICS: Cell<TraverseStatistics> = const { Cell::new(TraverseStatistics { count: 0, cur_depth: 0, max_depth: 0 }) };
-}
-
-pub fn traverse_trees_statistics() -> TraverseStatistics {
-    STATISTICS.get()
+fn trace2_traverse_trees_statistics_atexit() {
+    let mut jw = JsonWriter::new();
+    jw.object_begin(false);
+    jw.object_intmax("traverse_trees_count", TRAVERSE_TREES_COUNT.load(Relaxed));
+    jw.object_intmax("traverse_trees_max_depth", TRAVERSE_TREES_MAX_DEPTH.load(Relaxed));
+    jw.end();
+    trace2::data_json("traverse_trees", Some(the_repository()), "statistics", &jw);
 }
 
 impl<'a> TraverseInfo<'a> {
     /// `setup_traverse_info()`: for a traversal that starts at `base`.
     pub fn new(base: &'a [u8]) -> TraverseInfo<'a> {
+        static REGISTERED: AtomicBool = AtomicBool::new(false);
+        if trace2::is_enabled() && !REGISTERED.swap(true, Relaxed) {
+            crate::stdio::atexit(trace2_traverse_trees_statistics_atexit);
+        }
         let name = base.strip_suffix(b"/").unwrap_or(base);
         TraverseInfo { name, pathlen: if name.is_empty() { 0 } else { name.len() + 1 }, ..Default::default() }
     }
@@ -315,14 +318,12 @@ pub fn traverse_trees(
     info: &mut TraverseInfo<'_>,
     f: &mut TraverseCallback<'_>,
 ) -> i32 {
-    let mut stats = STATISTICS.get();
-    if stats.cur_depth > r.settings().max_allowed_tree_depth {
+    if TRAVERSE_TREES_CUR_DEPTH.load(Relaxed) > i64::from(r.settings().max_allowed_tree_depth) {
         return error!("exceeded maximum allowed tree depth");
     }
-    stats.count += 1;
-    stats.cur_depth += 1;
-    stats.max_depth = stats.max_depth.max(stats.cur_depth);
-    STATISTICS.set(stats);
+    TRAVERSE_TREES_COUNT.fetch_add(1, Relaxed);
+    let depth = TRAVERSE_TREES_CUR_DEPTH.fetch_add(1, Relaxed) + 1;
+    TRAVERSE_TREES_MAX_DEPTH.fetch_max(depth, Relaxed);
 
     let mut ret = 0;
     let mut tx: Vec<_> = trees.iter().map(|d| TreeDescX { d: *d, skip: Vec::new() }).collect();
@@ -391,9 +392,7 @@ pub fn traverse_trees(
     }
     info.traverse_path = Vec::new();
 
-    let mut stats = STATISTICS.get();
-    stats.cur_depth -= 1;
-    STATISTICS.set(stats);
+    TRAVERSE_TREES_CUR_DEPTH.fetch_sub(1, Relaxed);
     ret
 }
 
@@ -957,7 +956,6 @@ mod tests {
         assert_eq!(ret, 0);
         let seen: Vec<_> = seen.iter().map(|(p, m, d)| (p.as_str(), *m, *d)).collect();
         assert_eq!(seen, [("a", 2, 0), ("t", 3, 1), ("t-1", 1, 0), ("t-2", 3, 0), ("t=1", 1, 0)]);
-        assert_eq!(traverse_trees_statistics().cur_depth, 0);
         assert_eq!(traverse_trees(r, &descs, &mut info, &mut |_, _, _, _| -7), -7);
     }
 }

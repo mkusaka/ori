@@ -163,6 +163,16 @@ impl OdbSourceFiles {
         self.dirs.borrow()[0]
     }
 
+    /// Makes `dir` the primary object directory, and the old one an alternate.
+    pub fn push_primary(&self, dir: &'static OdbFilesDir) {
+        self.dirs.borrow_mut().insert(0, dir);
+    }
+
+    /// Undoes [`OdbSourceFiles::push_primary`].
+    pub fn pop_primary(&self) -> &'static OdbFilesDir {
+        self.dirs.borrow_mut().remove(0)
+    }
+
     /// `odb_source_files_find_dir()`
     pub fn find_dir(&self, obj_dir: &[u8]) -> Option<&'static OdbFilesDir> {
         let real = realpath(obj_dir);
