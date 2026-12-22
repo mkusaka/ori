@@ -105,10 +105,10 @@ bloom.c	gitcore::bloom	ported
 object-file.c	gitcore::object_file	ported
 loose.c	gitcore::loose	ported
 odb/source.c	gitcore::odb::source	ported
-odb/source-files.c	gitcore::odb::source_files	partial (optimize pending)
+odb/source-files.c	gitcore::odb::source_files	ported
 odb/source-loose.c	gitcore::odb::source_loose	ported
 odb/source-inmemory.c	gitcore::odb::source_inmemory	ported
-odb/source-packed.c	gitcore::odb::source_packed	partial (object filters in for_each_object pending)
+odb/source-packed.c	gitcore::odb::source_packed	ported
 odb/streaming.c	gitcore::odb::streaming	ported
 odb/transaction.c	gitcore::odb::transaction	ported
 oid-array.c	gitcore::oid_array	ported
@@ -257,3 +257,9 @@ builtin/checkout-index.c	gitcore::builtin::checkout_index	ported
 unpack-trees.c	gitcore::unpack_trees	ported (submodule updates wait for submodule.c)
 unpack-trees.h	gitcore::unpack_trees	ported
 builtin/read-tree.c	gitcore::builtin::read_tree	ported
+repack.c	gitcore::repack	ported
+repack-cruft.c	gitcore::repack_cruft	ported
+repack-filtered.c	gitcore::repack_filtered	partial (dropping promisor blobs needs list-objects-filter.c)
+repack-geometry.c	gitcore::repack_geometry	ported
+repack-midx.c	gitcore::repack_midx	ported
+repack-promisor.c	gitcore::repack_promisor	ported

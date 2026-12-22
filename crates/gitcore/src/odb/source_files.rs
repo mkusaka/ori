@@ -9,20 +9,29 @@ use super::transaction::OdbTransaction;
 use super::{
     ForEachObjectCb, ForEachObjectOptions, FsckOptions, GeneratePackOptions, OBJECT_INFO_QUICK,
     ODB_COUNT_OBJECTS_APPROXIMATE, ODB_FOR_EACH_OBJECT_LOCAL_ONLY, ODB_FOR_EACH_OBJECT_PROMISOR_ONLY, ODB_FSCK_FULL,
-    ODB_FSCK_PROGRESS, ODB_NEW_HONOR_ENV, ODB_PREPARE_FLUSH_CACHES, ObjectInfo, Odb, OptimizeOptions, PackGenerator,
-    PackProgress, ReadError,
+    ODB_FSCK_PROGRESS, ODB_NEW_HONOR_ENV, ODB_OPTIMIZE_AUTO, ODB_OPTIMIZE_NO_REUSE_DELTAS, ODB_OPTIMIZE_VERBOSE,
+    ODB_PREPARE_FLUSH_CACHES, ObjectInfo, Odb, OptimizeOptions, OptimizeStrategy, PackGenerator, PackProgress,
+    ReadError,
 };
 use crate::abspath::{absolute_path, is_absolute_path, is_directory, realpath, realpath_gently};
 use crate::hash::ObjectId;
 use crate::lockfile::{LOCK_DIE_ON_ERROR, LockFile};
 use crate::object::ObjectType;
 use crate::object_file::odb_transaction_files_begin;
+use crate::pack_objects::DEFAULT_DELTA_CACHE_SIZE;
+use crate::pack_write::DEFAULT_DELTA_BASE_CACHE_LIMIT;
+use crate::packfile::PackedGit;
 use crate::path::{safe_create_dir, safe_create_leading_directories};
+use crate::promisor_remote::repo_has_promisor_remote;
 use crate::quote::unquote_c_style;
+use crate::repack::{ExistingPacks, PackObjectsArgs};
+use crate::repack_geometry::PackGeometry;
+use crate::repository::Repository;
 use crate::run_command::{ChildProcess, finish_command, run_command, start_command};
 use crate::statinfo::StatValidity;
 use crate::stdio::Stream;
 use crate::strbuf;
+use crate::string_list::StringList;
 use crate::usage::{b, errno};
 use crate::wrapper::{close, fopen_read, getenv, open, warn_on_fopen_errors};
 use std::cell::{Cell, RefCell};
@@ -286,6 +295,154 @@ impl OdbSourceFiles {
     }
 }
 
+impl OdbSourceFiles {
+    fn too_many_loose_objects(&'static self, limit: i32) -> bool {
+        if limit <= 0 {
+            return false;
+        }
+        // This is weird, but stems from legacy behaviour: the GC auto
+        // threshold was always essentially interpreted as if it was rounded up
+        // to the next multiple 256 of, so we retain this behaviour for now.
+        let count = self.primary().loose.count_objects(ODB_COUNT_OBJECTS_APPROXIMATE);
+        count.is_some_and(|count| count > (limit as u64).next_multiple_of(256))
+    }
+
+    /// The packs of at least the size `limit`, or the largest pack if it is 0.
+    fn find_base_packs(&'static self, limit: u64) -> Vec<&'static PackedGit> {
+        let packs = self.primary().packed.get_packs().into_iter().filter(|p| !p.is_cruft.get());
+        if limit != 0 {
+            return packs.filter(|p| p.pack_size.get() as u64 >= limit).collect();
+        }
+        let largest = |a: &'static PackedGit, b: &'static PackedGit| {
+            if a.pack_size.get() < b.pack_size.get() { b } else { a }
+        };
+        packs.reduce(largest).into_iter().collect()
+    }
+
+    fn too_many_packs(&'static self, gc_auto_pack_limit: i32) -> bool {
+        // Perhaps check the size of the pack and count only
+        // very small ones here?
+        gc_auto_pack_limit > 0
+            && self.primary().packed.get_packs().iter().filter(|p| !p.pack_keep.get()).count()
+                > gc_auto_pack_limit as usize
+    }
+
+    /// The sizes are those of the structures of C, so that the same packs are kept.
+    fn estimate_repack_memory(&'static self, pack: Option<&'static PackedGit>) -> u64 {
+        const SIZEOF_OBJECT_ENTRY: u64 = 80;
+        const SIZEOF_BLOB: u64 = 40;
+        const SIZEOF_TREE: u64 = 56;
+        let nr_objects = self.count_objects(ODB_COUNT_OBJECTS_APPROXIMATE).unwrap_or(0);
+        let Some(pack) = pack.filter(|_| nr_objects != 0) else { return 0 };
+        let repo = self.base.odb.repo;
+        let limit = |key: &str, default: usize| repo.config_get_ulong(key).unwrap_or(default as u64);
+
+        // First we have to scan through at least one pack.
+        // Assume enough room in OS file cache to keep the entire pack
+        // or we may accidentally evict data of other processes from
+        // the cache.
+        let os_cache = pack.pack_size.get() as u64 + pack.with_index(|idx| idx.len() as u64).unwrap_or(0);
+        // then pack-objects needs lots more for book keeping
+        let mut heap = SIZEOF_OBJECT_ENTRY * nr_objects;
+        // internal rev-list --all --objects takes up some memory too,
+        // let's say half of it is for blobs
+        heap += SIZEOF_BLOB * nr_objects / 2;
+        // and the other half is for trees (commits and tags are
+        // usually insignificant)
+        heap += SIZEOF_TREE * nr_objects / 2;
+        // and then obj_hash[], underestimated in fact
+        heap += 8 * nr_objects;
+        // revindex is used also
+        heap += (8 + 4) * nr_objects;
+        // read_sha1_file() (either at delta calculation phase, or
+        // writing phase) also fills up the delta base cache
+        heap = heap.wrapping_add(limit("core.deltabasecachelimit", DEFAULT_DELTA_BASE_CACHE_LIMIT));
+        // and of course pack-objects has its own delta cache
+        heap = heap.wrapping_add(limit("pack.deltacachesize", DEFAULT_DELTA_CACHE_SIZE));
+
+        os_cache.wrapping_add(heap)
+    }
+}
+
+fn total_ram() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `si` is plain data that sysinfo() fills in.
+        let (ret, si) = unsafe {
+            let mut si: libc::sysinfo = std::mem::zeroed();
+            (libc::sysinfo(&mut si), si)
+        };
+        if ret == 0 {
+            return si.totalram as u64 * u64::from(si.mem_unit.max(1));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
+        let mut physical_memory = 0u64;
+        let mut len = size_of::<u64>();
+        // SAFETY: `physical_memory` is valid for `len` bytes and `mib` has two entries.
+        let ret = unsafe {
+            let out = (&raw mut physical_memory).cast();
+            libc::sysctl(mib.as_mut_ptr(), 2, out, &mut len, std::ptr::null_mut(), 0)
+        };
+        if ret == 0 {
+            return physical_memory;
+        }
+    }
+    0
+}
+
+fn add_repack_all_option(
+    repo: &'static Repository,
+    opts: &OptimizeOptions,
+    keep_pack: &[&'static PackedGit],
+    cmd: &mut ChildProcess,
+) {
+    let repack_filter = repo.config_get_string("gc.repackfilter");
+    let repack_filter_to = repo.config_get_string("gc.repackfilterto");
+    let prune_expire = opts.prune_expire.as_deref();
+    let mut arg = |name: &str, value: &[u8]| _ = cmd.arg([name.as_bytes(), value].concat());
+
+    if prune_expire == Some(b"now") && !(opts.cruft_packs && opts.expire_to.is_some()) {
+        arg("-a", b"");
+    } else if opts.cruft_packs {
+        arg("--cruft", b"");
+        if let Some(expire) = prune_expire {
+            arg("--cruft-expiration=", expire);
+        }
+        if opts.max_cruft_size != 0 {
+            arg("--max-cruft-size=", opts.max_cruft_size.to_string().as_bytes());
+        }
+        if let Some(expire_to) = &opts.expire_to {
+            arg("--expire-to=", expire_to);
+        }
+    } else {
+        arg("-A", b"");
+        if let Some(expire) = prune_expire {
+            arg("--unpack-unreachable=", expire);
+        }
+    }
+
+    keep_pack.iter().for_each(|p| arg("--keep-pack=", p.basename()));
+
+    for (name, value) in [("--filter=", repack_filter), ("--filter-to=", repack_filter_to)] {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            arg(name, &value);
+        }
+    }
+}
+
+/// The geometry of the local packs that are not kept.
+fn local_geometry(repo: &'static Repository) -> PackGeometry {
+    let split_factor = repo.config_get_int("maintenance.geometric-repack.splitFactor").unwrap_or(2);
+    let mut geometry = PackGeometry { split_factor, ..Default::default() };
+    let po_args = PackObjectsArgs { local: true, pack_kept_objects: Some(false), ..Default::default() };
+    geometry.init(&ExistingPacks::collect(repo, &StringList::new()), &po_args);
+    geometry.split();
+    geometry
+}
+
 impl OdbSource for OdbSourceFiles {
     fn base(&self) -> &SourceBase {
         &self.base
@@ -461,12 +618,142 @@ impl OdbSource for OdbSourceFiles {
         odb_transaction_files_begin(self, flags)
     }
 
-    fn optimize(&'static self, _opts: &OptimizeOptions) -> i32 {
-        die!("not ported: optimizing the object database")
+    fn optimize(&'static self, opts: &OptimizeOptions) -> i32 {
+        let repo = self.base.odb.repo;
+        let gc_auto_threshold = repo.config_get_int("gc.auto").unwrap_or(6700);
+        let gc_auto_pack_limit = repo.config_get_int("gc.autopacklimit").unwrap_or(50);
+        let big_pack_threshold = repo.config_get_ulong("gc.bigpackthreshold").unwrap_or(0);
+        let auto = opts.flags & ODB_OPTIMIZE_AUTO != 0;
+        let verbose = opts.flags & ODB_OPTIMIZE_VERBOSE != 0;
+
+        if repo.repository_format_precious_objects.get() {
+            return 0;
+        }
+
+        let mut repack_cmd = ChildProcess::new();
+        repack_cmd.git_cmd = true;
+        repack_cmd.close_odb = Some(repo);
+        repack_cmd.args(["repack", "-d", "-l"]);
+        if opts.flags & ODB_OPTIMIZE_NO_REUSE_DELTAS != 0 {
+            repack_cmd.arg("-f");
+        }
+        if opts.depth > 0 {
+            repack_cmd.arg(format!("--depth={}", opts.depth));
+        }
+        if opts.window > 0 {
+            repack_cmd.arg(format!("--window={}", opts.window));
+        }
+        if !verbose {
+            repack_cmd.arg("-q");
+        }
+
+        // There's three cases we need to consider:
+        //
+        //   - If we're invoked without `--auto` we'll need to perform a full
+        //     repack.
+        //
+        //   - If we're invoked with `--auto` and there's too many packs, then
+        //     we perform a full repack, as well.
+        //
+        //   - Otherwise we perform an incremental repack.
+        match opts.strategy {
+            OptimizeStrategy::Incremental if !auto => {
+                let keep_pack = match opts.keep_largest_pack {
+                    Some(true) => self.find_base_packs(0),
+                    None if big_pack_threshold != 0 => self.find_base_packs(big_pack_threshold),
+                    _ => Vec::new(),
+                };
+                add_repack_all_option(repo, opts, &keep_pack, &mut repack_cmd);
+            }
+            OptimizeStrategy::Incremental if self.too_many_packs(gc_auto_pack_limit) => {
+                let mut keep_pack = self.find_base_packs(big_pack_threshold);
+                if big_pack_threshold != 0 {
+                    if keep_pack.len() as u64 >= gc_auto_pack_limit as u64 {
+                        keep_pack = self.find_base_packs(0);
+                    }
+                } else {
+                    let mem_have = total_ram();
+                    let mem_want = self.estimate_repack_memory(keep_pack.first().copied());
+
+                    // Only allow 1/2 of memory for pack-objects, leave
+                    // the rest for the OS and other processes in the
+                    // system.
+                    if mem_have == 0 || mem_want < mem_have / 2 {
+                        keep_pack.clear();
+                    }
+                }
+                add_repack_all_option(repo, opts, &keep_pack, &mut repack_cmd);
+            }
+            // add_repack_incremental_option()
+            OptimizeStrategy::Incremental => _ = repack_cmd.arg("--no-write-bitmap-index"),
+            OptimizeStrategy::Geometric => {
+                let geometry = local_geometry(repo);
+                if geometry.split < geometry.pack.len() {
+                    repack_cmd.arg(format!("--geometric={}", geometry.split_factor));
+                } else {
+                    add_repack_all_option(repo, opts, &[], &mut repack_cmd);
+                }
+                if repo.settings().core_multi_pack_index {
+                    repack_cmd.arg("--write-midx");
+                }
+            }
+        }
+
+        // The arguments are gone after the command has run.
+        if run_command(&mut repack_cmd) != 0 {
+            return error!("failed to run repack");
+        }
+
+        // Geometric repacking uses cruft packs, so we don't have to prune separately.
+        if opts.strategy != OptimizeStrategy::Geometric
+            && let Some(prune_expire) = &opts.prune_expire
+        {
+            let mut prune_cmd = ChildProcess::new();
+            prune_cmd.git_cmd = true;
+            // run `git prune` even if using cruft packs
+            prune_cmd.args(["prune", "--expire"]).arg(prune_expire);
+            if !verbose {
+                prune_cmd.arg("--no-progress");
+            }
+            if repo_has_promisor_remote(repo) {
+                prune_cmd.arg("--exclude-promisor-objects");
+            }
+            if run_command(&mut prune_cmd) != 0 {
+                return error!("failed to run prune");
+            }
+        }
+
+        if auto && self.too_many_loose_objects(gc_auto_threshold) {
+            warning!("There are too many unreachable loose objects; run 'git prune' to remove them.");
+        }
+        0
     }
 
-    fn optimize_required(&'static self, _opts: &OptimizeOptions) -> bool {
-        die!("not ported: checking whether to optimize the object database")
+    fn optimize_required(&'static self, opts: &OptimizeOptions) -> bool {
+        let repo = self.base.odb.repo;
+        match opts.strategy {
+            OptimizeStrategy::Incremental => {
+                let gc_auto_threshold = repo.config_get_int("gc.auto").unwrap_or(6700);
+                let gc_auto_pack_limit = repo.config_get_int("gc.autopacklimit").unwrap_or(50);
+
+                // Setting gc.auto to 0 or negative can disable the
+                // automatic gc.
+                gc_auto_threshold > 0
+                    && (self.too_many_packs(gc_auto_pack_limit) || self.too_many_loose_objects(gc_auto_threshold))
+            }
+            OptimizeStrategy::Geometric => {
+                match repo.config_get_int("maintenance.geometric-repack.auto").unwrap_or(6700) {
+                    0 => false,
+                    ..0 => true,
+                    // When we'd merge at least two packs with one another we always
+                    // perform the repack.
+                    //
+                    // Otherwise, we estimate the number of loose objects to determine
+                    // whether we want to create a new packfile or not.
+                    auto_value => local_geometry(repo).split != 0 || self.too_many_loose_objects(auto_value),
+                }
+            }
+        }
     }
 
     fn generate_pack(&'static self, opts: &GeneratePackOptions) -> Option<PackGenerator> {
