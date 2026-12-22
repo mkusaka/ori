@@ -3,6 +3,7 @@
 // Every command has the same signature, whether or not it edits `args`.
 #![allow(clippy::ptr_arg)]
 
+mod checks;
 mod files;
 mod hook;
 mod index;
@@ -23,6 +24,7 @@ use std::os::unix::ffi::OsStringExt;
 type Cmd = fn(&mut Vec<Vec<u8>>) -> i32;
 
 const CMDS: &[(&str, Cmd)] = &[
+    ("add-files", checks::cmd_add_files),
     ("cache-tree", index::cmd_cache_tree),
     ("check-mailmap", objects::cmd_check_mailmap),
     ("dump-cache-tree", index::cmd_dump_cache_tree),
@@ -31,12 +33,17 @@ const CMDS: &[(&str, Cmd)] = &[
     ("early-scan-options", parse_options::cmd_early_scan_options),
     ("files", files::cmd_files),
     ("fork-point", objects::cmd_fork_point),
+    ("fsck-names", checks::cmd_fsck_names),
+    ("fsck-objects", checks::cmd_fsck_objects),
     ("get-oid-mb", objects::cmd_get_oid_mb),
+    ("hash-object", checks::cmd_hash_object),
     ("help", cmd_help),
     ("hook", hook::cmd_hook),
+    ("ingest-pack", checks::cmd_ingest_pack),
     ("init", refs::cmd_init),
     ("interpret-branch-name", objects::cmd_interpret_branch_name),
     ("lazy-init-name-hash", index::cmd_lazy_init_name_hash),
+    ("mktag", checks::cmd_mktag),
     ("pack-refs", refs::cmd_pack_refs),
     ("parse-options", parse_options::cmd_parse_options),
     ("parse-options-flags", parse_options::cmd_parse_options_flags),

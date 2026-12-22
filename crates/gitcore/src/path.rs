@@ -717,6 +717,13 @@ pub fn file_exists(path: &[u8]) -> bool {
     lstat(path).is_some()
 }
 
+pub fn repo_file_exists(repo: &'static Repository, path: &[u8]) -> bool {
+    if !repo.is_the_repository() {
+        BUG!("do not know how to check file existence in arbitrary repo");
+    }
+    file_exists(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

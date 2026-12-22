@@ -60,6 +60,7 @@ pub mod dir_iterator;
 pub mod environment;
 pub mod ewah;
 pub mod exec_cmd;
+pub mod fsck;
 pub mod fsmonitor;
 pub mod fsmonitor_ipc;
 pub mod fsmonitor_path_utils;

@@ -1,18 +1,17 @@
 //! Walking trees. Ported from tree-walk.c.
 
-use crate::dir::within_depth;
+use crate::dir::{git_fnmatch, within_depth};
 use crate::hash::{HashAlgo, ObjectId};
 use crate::json_writer::JsonWriter;
 use crate::object::{ObjectType, S_IFINVALID, canon_mode, parse_mode, s_isdir, s_isgitlink};
 use crate::object_name::GetOidError;
 use crate::pathspec::{
-    PATHSPEC_ALL_MAGIC, PATHSPEC_EXCLUDE, PATHSPEC_GLOB, PATHSPEC_ICASE, PATHSPEC_MAXDEPTH, PATHSPEC_ONESTAR, Pathspec,
-    PathspecItem, match_pathspec_attrs,
+    PATHSPEC_ALL_MAGIC, PATHSPEC_EXCLUDE, PATHSPEC_ICASE, PATHSPEC_MAXDEPTH, Pathspec, PathspecItem,
+    match_pathspec_attrs,
 };
 use crate::repository::{Repository, the_repository};
 use crate::trace2;
 use crate::tree::name_compare;
-use crate::wildmatch::{WM_CASEFOLD, WM_PATHNAME, wildmatch};
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 
@@ -563,25 +562,6 @@ pub enum Interesting {
     Entry = 1,
     /// yes, and all subsequent entries will be
     AllEntries = 2,
-}
-
-/// `git_fnmatch()` of dir.c, returning whether there is a match.
-fn git_fnmatch(item: &PathspecItem, mut pattern: &[u8], mut string: &[u8], prefix: usize) -> bool {
-    if prefix > 0 {
-        if !item.eq_n(pattern, string, prefix) {
-            return false;
-        }
-        pattern = &pattern[prefix..];
-        string = &string[prefix..];
-    }
-    if item.flags & PATHSPEC_ONESTAR != 0 {
-        pattern = &pattern[1..];
-        return string.len() >= pattern.len() && item.eq(pattern, &string[string.len() - pattern.len()..]);
-    }
-    let casefold = if item.magic & PATHSPEC_ICASE != 0 { WM_CASEFOLD } else { 0 };
-    // wildmatch has not learned no FNM_PATHNAME mode yet
-    let pathname = if item.magic & PATHSPEC_GLOB != 0 { WM_PATHNAME } else { 0 };
-    wildmatch(pattern, string, casefold | pathname)
 }
 
 fn match_entry(item: &PathspecItem, entry: &NameEntry<'_>, match_: &[u8], never_interesting: &mut Interesting) -> bool {

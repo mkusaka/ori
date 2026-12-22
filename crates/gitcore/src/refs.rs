@@ -171,25 +171,7 @@ pub struct RefsOptimizeOpts<'a> {
 }
 
 /// Problems of references that fsck reports.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FsckRefMsg {
-    BadHeadTarget,
-    BadPackedRefEntry,
-    BadPackedRefHeader,
-    BadReferentName,
-    BadReftableTableName,
-    BadRefContent,
-    BadRefFiletype,
-    BadRefName,
-    BadRefOid,
-    EmptyPackedRefsFile,
-    PackedRefEntryNotTerminated,
-    PackedRefUnsorted,
-    RefMissingNewline,
-    SymlinkRef,
-    SymrefTargetIsNotARef,
-    TrailingRefContent,
-}
+pub use crate::fsck::FsckMsgId as FsckRefMsg;
 
 /// The part of `struct fsck_options` used here; implemented by fsck.
 pub trait FsckRefReporter {

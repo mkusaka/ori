@@ -57,7 +57,7 @@ compat/precompose_utf8.c	gitcore::precompose_utf8	ported
 trace2.c	gitcore::trace2	ported
 refs.c	gitcore::refs	ported (submodules by name pending)
 odb.c	gitcore::odb	ported
-object-name.c	gitcore::object_name	ported (index entries, upstream branches of remote.c and descriptions of ambiguous commits pending)
+object-name.c	gitcore::object_name	ported (upstream branches of remote.c and descriptions of ambiguous commits pending)
 object.c	gitcore::object	ported
 dir.c	gitcore::dir	ported (nested submodules in connect_work_tree_and_git_dir() for submodule-config.c)
 reftable/basics.c	gitcore::reftable::basics	ported
@@ -102,7 +102,7 @@ commit.c	gitcore::commit	partial (ignored_log_message_bytes pending)
 commit-slab.h	gitcore::commit_slab	ported
 commit-graph.c	gitcore::commit_graph	ported
 bloom.c	gitcore::bloom	ported
-object-file.c	gitcore::object_file	partial (work tree files, transactions pending)
+object-file.c	gitcore::object_file	ported
 loose.c	gitcore::loose	ported
 odb/source.c	gitcore::odb::source	ported
 odb/source-files.c	gitcore::odb::source_files	partial (optimize pending)
@@ -222,3 +222,4 @@ list-objects-filter-options.c	gitcore::list_objects_filter_options	ported
 diff-no-index.c	gitcore::diff_no_index	ported
 builtin/diff.c	gitcore::builtin::diff	partial (only --no-index)
 refs/reftable-backend.c	gitcore::refs::reftable_backend	ported
+fsck.c	gitcore::fsck	ported (with private copies of the checks of submodule-config.c)
