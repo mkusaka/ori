@@ -669,7 +669,14 @@ fn writes_the_same_multi_pack_index() {
             // Objects that are in several packs
             repo.git(&["repack", "-q"]);
             let some = repo.git(&["rev-parse", "main~5", "main~5^{tree}", branch]);
+            let before = repo.packs("pack");
             repo.git_in(&["pack-objects", "-q", ".git/objects/pack/pack"], some.as_bytes());
+            // The newest pack is used for objects in several packs. The small one must be
+            // the older one, for expiring to find it unused however long this takes.
+            for pack in repo.packs("pack").iter().filter(|pack| !before.contains(pack)) {
+                let time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+                std::fs::File::open(pack).unwrap().set_modified(time).unwrap();
+            }
         }
         let names: Vec<String> =
             repo.packs("idx").iter().map(|p| p.file_name().unwrap().to_str().unwrap().to_owned()).collect();
