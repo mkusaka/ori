@@ -61,6 +61,11 @@ impl IndexState {
         if repo.is_initialized() && crate::setup::have_repository() && !is_missing_file(repo.index_file()) {
             die!("not ported: reading the index");
         }
+        IndexState::new(repo)
+    }
+
+    /// An index that has not been read.
+    pub fn new(repo: &'static Repository) -> IndexState {
         IndexState {
             repo,
             untracked: RefCell::default(),

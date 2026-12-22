@@ -4,6 +4,8 @@
 #![allow(clippy::ptr_arg)]
 
 mod parse_options;
+mod pkt_line;
+mod worktree;
 
 use gitcore::string_list::StringList;
 use gitcore::usage::b;
@@ -18,7 +20,9 @@ const CMDS: &[(&str, Cmd)] = &[
     ("parse-options", parse_options::cmd_parse_options),
     ("parse-options-flags", parse_options::cmd_parse_options_flags),
     ("parse-subcommand", parse_options::cmd_parse_subcommand),
+    ("pkt-line", pkt_line::cmd_pkt_line),
     ("string-list", cmd_string_list),
+    ("worktree", worktree::cmd_worktree),
 ];
 
 /// t/helper/test-string-list.c
