@@ -4,11 +4,12 @@ use crate::alloc::{CommitRef, TreeRef};
 use crate::bswap::get_be32;
 use crate::commit_graph::{CommitGraph, repo_find_commit_pos_in_graph};
 use crate::commit_slab::CommitSlab;
-use crate::hash::ObjectId;
+use crate::diff::{DiffOptions, diff_setup_done, diffcore_std};
 use crate::object::s_isdir;
 use crate::parse::git_env_bool;
 use crate::repository::Repository;
 use crate::tree::lookup_tree;
+use crate::tree_diff::diff_tree_oid;
 use crate::tree_walk::TreeDesc;
 use crate::usage::b;
 use std::cell::RefCell;
@@ -311,17 +312,6 @@ pub const BLOOM_TRUNC_LARGE: u32 = 1 << 2;
 pub const BLOOM_TRUNC_EMPTY: u32 = 1 << 3;
 pub const BLOOM_UPGRADED: u32 = 1 << 4;
 
-/// The paths of `diff_queued_diff` after a recursive `diff_tree_oid()` without
-/// rename detection and `diffcore_std()`, stopping after `max_changes` changes.
-fn diff_tree_paths(
-    _r: &'static Repository,
-    _old: Option<&ObjectId>,
-    _new: &ObjectId,
-    _max_changes: u32,
-) -> Vec<Vec<u8>> {
-    die!("not ported: comparing trees (diff.c), which changed-path Bloom filters need")
-}
-
 /// `get_or_compute_bloom_filter()`: with `settings`, filters of another version
 /// are upgraded, computed again or ignored. `compute_if_not_present` requires
 /// settings. `computed` receives the `BLOOM_*` flags.
@@ -356,11 +346,20 @@ pub fn get_or_compute_bloom_filter(
     }
     let settings = settings.filter(|_| compute_if_not_present)?;
 
+    let mut diffopt = DiffOptions::new(r);
+    diffopt.flags.recursive = true;
+    diffopt.detect_rename = 0;
+    diffopt.max_changes = settings.max_changed_paths as i32;
+    diff_setup_done(&mut diffopt);
+
     // ensure commit is parsed so we have parent information
     c.parse(r);
-    let parent = c.parents().map(|p| p.item.get());
+    let parent = c.parents().map(|p| p.item.get().object.oid);
+    diff_tree_oid(parent.as_ref(), Some(&c.object.oid), b"", &mut diffopt);
+    diffcore_std(&mut diffopt);
+
     let max_changed_paths = settings.max_changed_paths as usize;
-    let changes = diff_tree_paths(r, parent.as_ref().map(|p| &p.object.oid), &c.object.oid, settings.max_changed_paths);
+    let changes: Vec<Rc<[u8]>> = diffopt.queue.iter().map(|p| p.two.path()).collect();
     let mut paths: HashSet<&[u8]> = HashSet::new();
     if changes.len() <= max_changed_paths {
         for path in &changes {
@@ -370,7 +369,7 @@ pub fn get_or_compute_bloom_filter(
             // 'git log dir/subdir', too.
             //
             // Note that directories are added without the trailing '/'.
-            let mut path = path.as_slice();
+            let mut path = &path[..];
             while !path.is_empty() {
                 paths.insert(path);
                 path = &path[..path.iter().rposition(|&c| c == b'/').unwrap_or(0)];

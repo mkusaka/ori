@@ -1,9 +1,10 @@
-//! Stand-ins for what reachability bitmaps use of revision.c, list-objects.c
-//! and list-objects-filter-options.c, which are not ported yet. Walks die. To be
-//! replaced by the real ones and removed.
+//! Stand-ins for what reachability bitmaps use of revision.c and list-objects.c,
+//! which are not ported yet. Walks die. To be replaced by the real ones and
+//! removed.
 
 use crate::alloc::{CommitRef, ObjectRef};
-use crate::object::{ObjectArray, ObjectType, add_object_array};
+use crate::list_objects_filter_options::ListObjectsFilterOptions;
+use crate::object::{ObjectArray, add_object_array};
 use crate::repository::{Repository, the_repository};
 
 pub const SEEN: u32 = 1 << 0;
@@ -13,19 +14,6 @@ pub const BOUNDARY: u32 = 1 << 5;
 const ADDED: u32 = 1 << 7;
 const TOPO_WALK_EXPLORED: u32 = 1 << 23;
 const TOPO_WALK_INDEGREE: u32 = 1 << 24;
-
-/// `struct list_objects_filter_options`
-#[derive(Clone, Debug, Default)]
-pub enum ListObjectsFilterOptions {
-    #[default]
-    Disabled,
-    BlobNone,
-    BlobLimit(u64),
-    TreeDepth(u64),
-    SparseOid,
-    ObjectType(ObjectType),
-    Combine(Vec<ListObjectsFilterOptions>),
-}
 
 type IncludeCheck<T> = Option<Box<dyn FnMut(T) -> bool>>;
 
@@ -53,7 +41,7 @@ impl RevInfo {
             repo,
             pending: Vec::new(),
             prune: false,
-            filter: ListObjectsFilterOptions::Disabled,
+            filter: ListObjectsFilterOptions::default(),
             unpacked: false,
             ignore_missing_links: false,
             boundary: false,

@@ -5,14 +5,14 @@ mod common;
 
 use common::{Repo, Rng, job, open, overwrite, worker_output};
 use gitcore::hex::get_oid_hex;
+use gitcore::list_objects_filter_options::ListObjectsFilterOptions;
 use gitcore::midx::{
     MIDX_WRITE_BITMAP, MIDX_WRITE_BITMAP_HASH_CACHE, MIDX_WRITE_BITMAP_LOOKUP_TABLE, MIDX_WRITE_INCREMENTAL,
     MIDX_WRITE_REV_INDEX,
 };
 use gitcore::midx_write::write_midx_file;
-use gitcore::object::ObjectType;
-use gitcore::odb::ODB_FOR_EACH_OBJECT_PACK_ORDER;
-use gitcore::pack_bitmap::pending::{ListObjectsFilterOptions, RevInfo, UNINTERESTING};
+use gitcore::odb::{ForEachObjectOptions, ODB_FOR_EACH_OBJECT_PACK_ORDER, ObjectInfo, WANT_TYPE};
+use gitcore::pack_bitmap::pending::{RevInfo, UNINTERESTING};
 use gitcore::pack_bitmap::{
     BitmapIndex, prepare_bitmap_walk, test_bitmap_commits, test_bitmap_commits_with_offset, test_bitmap_hashes,
     test_bitmap_pseudo_merge_commits, test_bitmap_pseudo_merge_objects, test_bitmap_pseudo_merges, verify_bitmap_files,
@@ -53,6 +53,15 @@ fn worker() {
         ["dump-pseudo-merge-commits", n] => dump(&|| test_bitmap_pseudo_merge_commits(repo, n.parse().unwrap())),
         ["dump-pseudo-merge-objects", n] => dump(&|| test_bitmap_pseudo_merge_objects(repo, n.parse().unwrap())),
         ["walk", ref options @ ..] => walk(repo, options, &input),
+        ["objects", filter] => {
+            let mut options = ListObjectsFilterOptions::default();
+            options.parse(filter.as_bytes());
+            let opts = ForEachObjectOptions { filter: Some(&options), ..Default::default() };
+            repo.objects().for_each_object(Some(&ObjectInfo::new(WANT_TYPE)), &opts, &mut |oid, oi| {
+                println!("> {oid} {}", oi.unwrap().type_.name());
+                0
+            })
+        }
         ["fsck"] => i32::from(!verify_bitmap_files(repo.objects().source().files().primary().packed)),
         _ => panic!("unknown job {job}"),
     };
@@ -125,16 +134,9 @@ fn walk(repo: &'static Repository, options: &[&str], input: &str) -> i32 {
     (revs.tag_objects, revs.tree_objects, revs.blob_objects) = (true, true, true);
     let mut count = false;
     for option in options {
-        revs.filter = match *option {
-            "--count" => {
-                count = true;
-                continue;
-            }
-            "--filter=blob:none" => ListObjectsFilterOptions::BlobNone,
-            "--filter=blob:limit=1000" => ListObjectsFilterOptions::BlobLimit(1000),
-            "--filter=tree:0" => ListObjectsFilterOptions::TreeDepth(0),
-            "--filter=object:type=tree" => ListObjectsFilterOptions::ObjectType(ObjectType::Tree),
-            _ => panic!("unknown option {option}"),
+        match option.strip_prefix("--filter=") {
+            Some(spec) => revs.filter.parse(spec.as_bytes()),
+            None => count = true,
         }
     }
     for line in input.lines() {
@@ -311,6 +313,21 @@ fn compare_reading(repo: &Repo) {
             let err = String::from_utf8_lossy(&ours.stderr);
             assert!(worker_output(&ours) == theirs + "0\n", "{option} {input}: {err}");
         }
+    }
+    for filter in ["blob:none", "object:type=commit", "combine:blob:none+object:type=tree"] {
+        let mut args =
+            vec!["cat-file", "--batch-all-objects", "--unordered", "--batch-check=%(objectname) %(objecttype)"];
+        let filter_arg = format!("--filter={filter}");
+        args.push(&filter_arg);
+        let theirs = repo.try_git(&args, b"");
+        if filter.starts_with("combine") {
+            // cat-file does not support it.
+            assert!(!theirs.status.success());
+            continue;
+        }
+        let ours = repo.worker("worker", &format!("objects {filter}"), b"");
+        let theirs = String::from_utf8(theirs.stdout).unwrap() + "0\n";
+        assert!(worker_output(&ours) == theirs, "{filter}: {}", String::from_utf8_lossy(&ours.stderr));
     }
     for tip in [commits[0], commits[commits.len() - 1]] {
         repo.git(&["rev-list", "--test-bitmap", tip]);

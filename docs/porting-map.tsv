@@ -101,7 +101,7 @@ tag.c	gitcore::tag	ported
 commit.c	gitcore::commit	partial (ignored_log_message_bytes pending)
 commit-slab.h	gitcore::commit_slab	ported
 commit-graph.c	gitcore::commit_graph	ported
-bloom.c	gitcore::bloom	partial (computing filters needs diff.c)
+bloom.c	gitcore::bloom	ported
 object-file.c	gitcore::object_file	partial (work tree files, transactions pending)
 loose.c	gitcore::loose	ported
 odb/source.c	gitcore::odb::source	ported

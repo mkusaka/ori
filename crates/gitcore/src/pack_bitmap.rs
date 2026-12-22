@@ -10,6 +10,7 @@ use crate::commit::list_iter;
 use crate::csum_file::hashfile_checksum_valid;
 use crate::ewah::{BITS_IN_EWORD, Bitmap, EwahBitmap, EwahOrIterator, ewah_xor};
 use crate::hash::{HashAlgo, ObjectId};
+use crate::list_objects_filter_options::{ListObjectsFilterChoice, ListObjectsFilterOptions};
 use crate::midx::{BitmappedPack, MIDX_EXT_BITMAP, MultiPackIndex, get_midx_filename};
 use crate::mmap::Mmap;
 use crate::object::{ObjectArray, ObjectType, add_object_array};
@@ -28,8 +29,8 @@ use crate::repository::Repository;
 use crate::trace2;
 use crate::usage::{b, errno};
 use crate::wrapper::{close, fstat};
+pub use pending::RevInfo;
 use pending::{BOUNDARY, SEEN, UNINTERESTING, reset_revision_walk};
-pub use pending::{ListObjectsFilterOptions, RevInfo};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -1203,26 +1204,28 @@ impl BitmapIndex {
             return false;
         }
         let mut exclude = |ty| self.filter_bitmap_exclude_type(tips, to_filter, ty);
-        match filter {
-            ListObjectsFilterOptions::BlobNone => exclude(ObjectType::Blob),
-            ListObjectsFilterOptions::BlobLimit(limit) => self.filter_bitmap_blob_limit(tips, to_filter, *limit),
-            ListObjectsFilterOptions::TreeDepth(_) => {
+        match &filter.choice {
+            ListObjectsFilterChoice::BlobNone => exclude(ObjectType::Blob),
+            ListObjectsFilterChoice::BlobLimit(limit) => self.filter_bitmap_blob_limit(tips, to_filter, *limit),
+            ListObjectsFilterChoice::TreeDepth(_) => {
                 exclude(ObjectType::Tree);
                 exclude(ObjectType::Blob);
             }
-            ListObjectsFilterOptions::ObjectType(object_type) => {
+            ListObjectsFilterChoice::ObjectType(object_type) => {
                 for ty in [ObjectType::Tag, ObjectType::Commit, ObjectType::Tree, ObjectType::Blob] {
                     if ty != *object_type {
                         exclude(ty);
                     }
                 }
             }
-            ListObjectsFilterOptions::Combine(sub) => {
+            ListObjectsFilterChoice::Combine(sub) => {
                 for filter in sub {
                     self.filter_bitmap(tips, to_filter, filter);
                 }
             }
-            ListObjectsFilterOptions::Disabled | ListObjectsFilterOptions::SparseOid => {}
+            ListObjectsFilterChoice::Disabled
+            | ListObjectsFilterChoice::SparseOid(_)
+            | ListObjectsFilterChoice::Auto => {}
         }
         true
     }
@@ -1607,14 +1610,16 @@ impl BitmapIndex {
 
 /// `can_filter_bitmap()`: check whether the filter can be computed via the bitmap.
 pub fn can_filter_bitmap(filter: &ListObjectsFilterOptions) -> bool {
-    match filter {
-        ListObjectsFilterOptions::Disabled
-        | ListObjectsFilterOptions::BlobNone
-        | ListObjectsFilterOptions::BlobLimit(_)
-        | ListObjectsFilterOptions::TreeDepth(0)
-        | ListObjectsFilterOptions::ObjectType(_) => true,
-        ListObjectsFilterOptions::TreeDepth(_) | ListObjectsFilterOptions::SparseOid => false,
-        ListObjectsFilterOptions::Combine(sub) => sub.iter().all(can_filter_bitmap),
+    match &filter.choice {
+        ListObjectsFilterChoice::Disabled
+        | ListObjectsFilterChoice::BlobNone
+        | ListObjectsFilterChoice::BlobLimit(_)
+        | ListObjectsFilterChoice::TreeDepth(0)
+        | ListObjectsFilterChoice::ObjectType(_) => true,
+        ListObjectsFilterChoice::TreeDepth(_)
+        | ListObjectsFilterChoice::SparseOid(_)
+        | ListObjectsFilterChoice::Auto => false,
+        ListObjectsFilterChoice::Combine(sub) => sub.iter().all(can_filter_bitmap),
     }
 }
 
@@ -1714,7 +1719,7 @@ pub fn prepare_bitmap_walk(revs: &mut RevInfo, filter_provided_objects: bool) ->
         wants_bitmap.and_not(haves_bitmap);
     }
 
-    let is_filtered = !matches!(revs.filter, ListObjectsFilterOptions::Disabled);
+    let is_filtered = revs.filter.choice != ListObjectsFilterChoice::Disabled;
     let tips = if is_filtered && filter_provided_objects { &[] } else { &wants[..] };
     bitmap_git.filter_bitmap(tips, &mut wants_bitmap, &revs.filter);
 
