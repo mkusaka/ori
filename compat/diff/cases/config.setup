@@ -1,0 +1,44 @@
+git init -q -b main .
+cat >"$HOME/.gitconfig" <<\EOF
+[user]
+	name = A U Thor
+[include]
+	path = extra
+[multi]
+	v = zero
+EOF
+printf '[extra]\n\tfoo = "a b"\n' >"$HOME/extra"
+cat >>.git/config <<\EOF
+; comment
+[a]
+	b = 1k
+	yes
+	no = off
+	s = " spaced # value "
+	col = red bold
+	badcol = nocolor
+	p = ~/x
+	opt = :(optional)~/none
+	date = 2 weeks ago
+	abs = 2005-04-07 22:13:13 +0000
+	empty =
+[multi]
+	v = one
+	v = two	# trailing
+	v = "thr\tee"
+[Sec "Sub.Dot x"]
+	Key = val
+[color]
+	ui = auto
+	diff = always
+[http]
+	sslVerify = true
+	cookieFile = c0
+[http "https://weak.example.com"]
+	sslVerify = false
+	cookieFile = /tmp/cookie.txt
+[http "https://*.example.com/path"]
+	cookieFile = star
+EOF
+printf '[f]\n\tx = 1\n' >other
+printf 'broken' >bad

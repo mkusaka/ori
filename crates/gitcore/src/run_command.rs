@@ -743,6 +743,15 @@ pub fn finish_command(cmd: &mut ChildProcess) -> i32 {
     ret
 }
 
+/// `finish_command_in_signal()`; async-signal-safe.
+pub fn finish_command_in_signal(pid: i32) -> i32 {
+    let ret = wait_or_whine(pid, b"", true);
+    if ret != -1 {
+        trace2::child_exit_in_signal(pid, ret);
+    }
+    ret
+}
+
 pub fn run_command(cmd: &mut ChildProcess) -> i32 {
     if cmd.out < 0 || cmd.err < 0 {
         BUG!("run_command with a pipe can cause deadlock");

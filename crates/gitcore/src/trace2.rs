@@ -12,6 +12,13 @@ pub fn initialize() {
     }
 }
 
+pub fn initialize_clock() {}
+pub fn cmd_start(_argv: &[Vec<u8>]) {}
+pub fn cmd_name(_name: &str) {}
+pub fn cmd_alias(_alias: &[u8], _argv: &[Vec<u8>]) {}
+pub fn collect_process_info_startup() {}
+/// Async-signal-safe.
+pub fn child_exit_in_signal(_pid: i32, _code: i32) {}
 pub fn child_start(_cmd: &mut ChildProcess) {}
 pub fn child_exit(_cmd: &ChildProcess, _code: i32) {}
 pub fn child_ready(_cmd: &ChildProcess, _what: &str) {}
