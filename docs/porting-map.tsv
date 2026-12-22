@@ -176,3 +176,5 @@ gpg-interface.c	gitcore::gpg_interface	ported
 commit-reach.c	gitcore::commit_reach	ported
 pack-write.c	gitcore::pack_write	ported
 pack-objects.c	gitcore::pack_objects	ported
+pkt-line.c	gitcore::pkt_line	ported (demultiplex_sideband() dies until sideband.c is ported)
+sub-process.c	gitcore::sub_process	ported
