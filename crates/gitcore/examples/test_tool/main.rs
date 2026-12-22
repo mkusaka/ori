@@ -5,6 +5,7 @@
 
 mod files;
 mod hook;
+mod index;
 mod objects;
 mod parse_options;
 mod pkt_line;
@@ -21,7 +22,11 @@ use std::os::unix::ffi::OsStringExt;
 type Cmd = fn(&mut Vec<Vec<u8>>) -> i32;
 
 const CMDS: &[(&str, Cmd)] = &[
+    ("cache-tree", index::cmd_cache_tree),
     ("check-mailmap", objects::cmd_check_mailmap),
+    ("dump-cache-tree", index::cmd_dump_cache_tree),
+    ("dump-fsmonitor", index::cmd_dump_fsmonitor),
+    ("dump-split-index", index::cmd_dump_split_index),
     ("early-scan-options", parse_options::cmd_early_scan_options),
     ("files", files::cmd_files),
     ("fork-point", objects::cmd_fork_point),
@@ -30,21 +35,25 @@ const CMDS: &[(&str, Cmd)] = &[
     ("hook", hook::cmd_hook),
     ("init", refs::cmd_init),
     ("interpret-branch-name", objects::cmd_interpret_branch_name),
+    ("lazy-init-name-hash", index::cmd_lazy_init_name_hash),
     ("pack-refs", refs::cmd_pack_refs),
     ("parse-options", parse_options::cmd_parse_options),
     ("parse-options-flags", parse_options::cmd_parse_options_flags),
     ("parse-subcommand", parse_options::cmd_parse_subcommand),
     ("pkt-line", pkt_line::cmd_pkt_line),
     ("progress", progress::cmd_progress),
+    ("read-cache", index::cmd_read_cache),
     ("ref-store", refs::cmd_ref_store),
     ("reflog", refs::cmd_reflog),
     ("refs", refs::cmd_refs),
     ("rev-parse", objects::cmd_rev_parse),
     ("run-command", run_command::cmd_run_command),
+    ("scrap-cache-tree", index::cmd_scrap_cache_tree),
     ("string-list", cmd_string_list),
     ("trace2", trace2::cmd_trace2),
     ("update-ref", refs::cmd_update_ref),
     ("worktree", refs::cmd_worktree),
+    ("write-cache", index::cmd_write_cache),
 ];
 
 /// t/helper/test-string-list.c

@@ -2,12 +2,14 @@
 
 use crate::config::{ConfigSet, git_config_perm};
 use crate::environment::RepoConfigValues;
+use crate::fsmonitor_settings::FsmonitorSettings;
 use crate::hash::HashAlgo;
 use crate::hook::HookConfig;
 use crate::lockfile::LockFile;
 use crate::object::ParsedObjectPool;
 use crate::odb::Odb;
 use crate::parse::{git_env_bool, git_parse_maybe_bool};
+use crate::read_cache::IndexState;
 use crate::setup::{self, RepositoryFormat};
 use crate::usage::b;
 use crate::wrapper::getenv;
@@ -128,6 +130,10 @@ pub struct Repository {
     pub disable_ref_updates: Cell<bool>,
 
     settings: RefCell<RepoSettings>,
+    /// `settings.fsmonitor`
+    pub(crate) fsmonitor: RefCell<Option<FsmonitorSettings>>,
+    /// Created when first asked for; see `index()`.
+    pub(crate) index: RefCell<Option<Rc<IndexState>>>,
     big_file_threshold: Cell<u64>,
     warn_ambiguous_refs: Cell<Option<bool>>,
     hooks_path: PathCell,
@@ -337,6 +343,7 @@ impl Repository {
         self.config_values.reset();
         self.config_clear();
         self.objects.set(None);
+        *self.index.borrow_mut() = None;
         self.hash_algo.set(None);
         self.compat_hash_algo.set(None);
         self.ref_storage_format.set(RefStorageFormat::default());
@@ -420,6 +427,7 @@ impl Repository {
 
     pub fn clear_settings(&self) {
         *self.settings.borrow_mut() = RepoSettings::default();
+        *self.fsmonitor.borrow_mut() = None;
         self.warn_ambiguous_refs.set(None);
         self.big_file_threshold.set(0);
         self.shared_repository.set(None);

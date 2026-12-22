@@ -241,7 +241,8 @@ impl LockFile {
         self.tempfile.is_some()
     }
 
-    fn temp(&mut self) -> &mut Tempfile {
+    /// `lk->tempfile`
+    pub(crate) fn temp(&mut self) -> &mut Tempfile {
         self.tempfile.as_mut().unwrap_or_else(|| BUG!("lock file is not held"))
     }
 

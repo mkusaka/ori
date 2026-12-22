@@ -186,3 +186,18 @@ reflog.c	gitcore::reflog	ported
 refspec.c	gitcore::refspec	ported (apply_negative_refspecs() waits for remote.c)
 pack-refs.c	gitcore::pack_refs	ported
 mailmap.c	gitcore::mailmap	ported
+read-cache.c	gitcore::read_cache, gitcore::read_cache::disk	partial (adding from the working tree waits for index_fd; repo_index_has_changes, overlay_tree_on_index and add_files_to_cache pending)
+read-cache-ll.h	gitcore::read_cache, gitcore::cache_entry	ported
+cache-tree.c	gitcore::cache_tree	ported (updating waits for object transactions)
+split-index.c	gitcore::split_index	ported
+name-hash.c	gitcore::name_hash	ported
+resolve-undo.c	gitcore::resolve_undo	ported
+preload-index.c	gitcore::preload_index	ported
+sparse-index.c	gitcore::sparse_index	partial (waits for the sparse-checkout patterns of dir.c)
+fsmonitor.c	gitcore::fsmonitor	ported
+fsmonitor-settings.c	gitcore::fsmonitor_settings	ported
+fsmonitor-ipc.c	gitcore::fsmonitor_ipc	partial (queries pending)
+compat/fsmonitor/fsm-settings-unix.c	gitcore::fsmonitor_settings	ported
+compat/fsmonitor/fsm-ipc-unix.c	gitcore::fsmonitor_ipc	ported
+compat/fsmonitor/fsm-path-utils-darwin.c	gitcore::fsmonitor_path_utils	ported
+compat/fsmonitor/fsm-path-utils-linux.c	gitcore::fsmonitor_path_utils	ported
