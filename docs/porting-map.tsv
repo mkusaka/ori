@@ -100,7 +100,8 @@ tree.c	gitcore::tree	ported
 tag.c	gitcore::tag	ported
 commit.c	gitcore::commit	partial (get_fork_point, ignored_log_message_bytes, run_commit_hook pending)
 commit-slab.h	gitcore::commit_slab	ported
-commit-graph.c	gitcore::commit_graph	pending (placeholder: no lookups)
+commit-graph.c	gitcore::commit_graph	ported
+bloom.c	gitcore::bloom	partial (computing filters needs diff.c)
 object-file.c	gitcore::object_file	partial (work tree files, transactions pending)
 loose.c	gitcore::loose	ported
 odb/source.c	gitcore::odb::source	ported

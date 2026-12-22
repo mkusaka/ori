@@ -22,6 +22,7 @@ pub mod alias;
 pub mod alloc;
 pub mod base85;
 pub mod blob;
+pub mod bloom;
 pub mod bswap;
 pub mod builtin;
 pub mod chdir_notify;
