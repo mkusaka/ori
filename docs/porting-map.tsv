@@ -37,7 +37,7 @@ t/helper/test-parse-options.c	gitcore example test_tool	ported
 t/helper/test-string-list.c	gitcore example test_tool	ported
 t/unit-tests/u-string-list.c	gitcore::string_list tests	ported
 path.c	gitcore::path	ported (submodule paths take the resolved git directory)
-config.c	gitcore::config	ported (blobs and onbranch: wait for the object database and refs)
+config.c	gitcore::config	ported (blobs wait for the object database)
 environment.c	gitcore::environment	ported
 repository.c	gitcore::repository	partial (submodule_init, read_index pending)
 repo-settings.c	gitcore::repository	ported
@@ -55,11 +55,19 @@ copy.c	gitcore::copy	ported
 version.c	gitcore::version	partial
 compat/precompose_utf8.c	gitcore::precompose_utf8	ported
 trace2.c	gitcore::trace2	placeholder (dies if tracing is requested)
-refs.c	gitcore::refs	partial (names and storage formats only)
+refs.c	gitcore::refs	ported (reference-transaction hook, submodules by name pending)
+refs/refs-internal.h	gitcore::refs::internal	ported
+refs/iterator.c	gitcore::refs::iterator	ported
+refs/ref-cache.c	gitcore::refs::ref_cache	ported
+refs/debug.c	gitcore::refs::debug	ported
+refs/packed-backend.c	gitcore::refs::packed_backend	ported (trace2 counter of jumps pending)
+refs/files-backend.c	gitcore::refs::files_backend	ported
+worktree.c	gitcore::worktree	ported (rebase and bisect state wait for wt-status.c)
+dir-iterator.c	gitcore::dir_iterator	ported
 odb.c	gitcore::odb	ported
 object-name.c	gitcore::object_name	partial (configuration only)
 object.c	gitcore::object	ported
-dir.c	gitcore::dir	partial (dir_inside_of only)
+dir.c	gitcore::dir	partial (removing files and directories only)
 reftable/basics.c	gitcore::reftable::basics	ported
 reftable/block.c	gitcore::reftable::block	ported
 reftable/blocksource.c	gitcore::reftable::blocksource	ported
@@ -115,7 +123,7 @@ oid-array.c	gitcore::oid_array	ported
 oidset.c	gitcore::oidset	ported
 oidmap.c	gitcore::oidset	ported
 oidtree.c	gitcore::oidtree	ported
-replace-object.c	gitcore::replace_object	ported (reading the references pending)
+replace-object.c	gitcore::replace_object	ported
 statinfo.c	gitcore::statinfo	ported
 write-or-die.c	gitcore::write_or_die	ported
 packfile.c	gitcore::packfile	pending

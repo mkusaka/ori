@@ -144,6 +144,11 @@ pub struct Repository {
     pub parsed_objects: ParsedObjectPool,
     /// The object database, once the repository has been set up.
     pub(crate) objects: Cell<Option<&'static Odb>>,
+    /// The stores of the current worktree, of submodules and of other
+    /// worktrees; see `refs::get_main_ref_store()`.
+    pub(crate) refs_private: Cell<Option<crate::refs::Refs>>,
+    pub(crate) submodule_ref_stores: crate::refs::RefStoreMap,
+    pub(crate) worktree_ref_stores: crate::refs::RefStoreMap,
     pub(crate) alternate_shallow_file: PathCell,
     cached_paths: [PathCell; 8],
 
@@ -309,6 +314,7 @@ impl Repository {
 
     /// `repo_clear()` for a repository that is about to be set up again.
     pub fn clear(&self) {
+        crate::refs::repo_release_ref_stores(self);
         for path in [
             &self.gitdir,
             &self.commondir,

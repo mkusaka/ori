@@ -47,3 +47,31 @@ pub fn repo_get_oid(_repo: &'static Repository, name: &[u8]) -> Option<ObjectId>
 pub fn maybe_die_on_misspelt_object_name(_repo: &'static Repository, name: &[u8], _prefix: Option<&[u8]>) {
     die!("not ported: diagnosing the object name '{}'", b(name))
 }
+
+/// Bits of [`InterpretBranchNameOptions::allowed`].
+pub const INTERPRET_BRANCH_LOCAL: u32 = 1 << 0;
+pub const INTERPRET_BRANCH_REMOTE: u32 = 1 << 1;
+pub const INTERPRET_BRANCH_HEAD: u32 = 1 << 2;
+
+#[derive(Clone, Copy, Default)]
+pub struct InterpretBranchNameOptions {
+    /// Allowable expansions; 0 for any, even outside of these namespaces.
+    pub allowed: u32,
+    /// Fail instead of dying if there is no upstream or push branch.
+    pub nonfatal_dangling_mark: bool,
+}
+
+/// Expands `@{-N}`, `@` and `<branch>@{upstream}` or `@{push}` into `buf`.
+/// Returns the number of bytes of `name` consumed, 0 if there were not enough
+/// switches, or -1 if there is nothing to expand. All of these need an `@`.
+pub fn repo_interpret_branch_name(
+    _r: &'static Repository,
+    name: &[u8],
+    _buf: &mut Vec<u8>,
+    _options: &InterpretBranchNameOptions,
+) -> isize {
+    if name.contains(&b'@') {
+        die!("not ported: expanding the branch name '{}'", b(name));
+    }
+    -1
+}
