@@ -8,3 +8,17 @@ hex.c	gitcore::hex	ported
 hex-ll.c	gitcore::hex	ported
 ctype.c	gitcore::ctype	ported
 sigchain.c	gitcore::sigchain	ported
+reftable/basics.c	gitcore::reftable::basics	ported
+reftable/block.c	gitcore::reftable::block	ported
+reftable/blocksource.c	gitcore::reftable::blocksource	ported
+reftable/error.c	gitcore::reftable::error	ported
+reftable/fsck.c	gitcore::reftable::fsck	ported
+reftable/iter.c	gitcore::reftable::iter	ported
+reftable/merged.c	gitcore::reftable::merged	ported
+reftable/pq.c	gitcore::reftable::pq	ported
+reftable/record.c	gitcore::reftable::record	ported
+reftable/stack.c	gitcore::reftable::stack	ported
+reftable/system.c	gitcore::reftable::system	ported (local tempfile/lockfile; configuration through Hooks)
+reftable/table.c	gitcore::reftable::table	ported
+reftable/tree.c	gitcore::reftable::tree	ported
+reftable/writer.c	gitcore::reftable::writer	ported

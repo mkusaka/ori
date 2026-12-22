@@ -8,6 +8,7 @@ pub mod usage;
 pub mod ctype;
 pub mod hash;
 pub mod hex;
+pub mod reftable;
 pub mod sigchain;
 pub mod stdio;
 #[macro_use]
