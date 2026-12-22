@@ -399,7 +399,7 @@ impl OdbSource for OdbSourceFiles {
         &'static self,
         request: Option<&ObjectInfo>,
         cb: &mut ForEachObjectCb<'_>,
-        opts: &ForEachObjectOptions<'_>,
+        opts: &ForEachObjectOptions,
     ) -> i32 {
         for dir in self.dirs() {
             if opts.flags & ODB_FOR_EACH_OBJECT_LOCAL_ONLY != 0 && !dir.local {

@@ -5,6 +5,7 @@
 
 mod hook;
 mod index;
+mod objects;
 mod parse_options;
 mod progress;
 mod run_command;
@@ -20,18 +21,24 @@ type Cmd = fn(&mut Vec<Vec<u8>>) -> i32;
 
 const CMDS: &[(&str, Cmd)] = &[
     ("cache-tree", index::cmd_cache_tree),
+    ("check-mailmap", objects::cmd_check_mailmap),
     ("dump-cache-tree", index::cmd_dump_cache_tree),
     ("dump-fsmonitor", index::cmd_dump_fsmonitor),
     ("dump-split-index", index::cmd_dump_split_index),
     ("early-scan-options", parse_options::cmd_early_scan_options),
+    ("fork-point", objects::cmd_fork_point),
+    ("get-oid-mb", objects::cmd_get_oid_mb),
     ("help", cmd_help),
     ("hook", hook::cmd_hook),
+    ("interpret-branch-name", objects::cmd_interpret_branch_name),
     ("lazy-init-name-hash", index::cmd_lazy_init_name_hash),
     ("parse-options", parse_options::cmd_parse_options),
     ("parse-options-flags", parse_options::cmd_parse_options_flags),
     ("parse-subcommand", parse_options::cmd_parse_subcommand),
     ("progress", progress::cmd_progress),
+    ("promisor-remote", objects::cmd_promisor_remote),
     ("read-cache", index::cmd_read_cache),
+    ("rev-parse", objects::cmd_rev_parse),
     ("run-command", run_command::cmd_run_command),
     ("scrap-cache-tree", index::cmd_scrap_cache_tree),
     ("simple-ipc", simple_ipc::cmd_simple_ipc),

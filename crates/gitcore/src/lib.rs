@@ -70,6 +70,7 @@ pub mod levenshtein;
 pub mod linear_assignment;
 pub mod lockfile;
 pub mod loose;
+pub mod mailmap;
 pub mod merge_ll;
 pub mod midx;
 pub mod mmap;

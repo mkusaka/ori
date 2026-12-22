@@ -57,7 +57,7 @@ compat/precompose_utf8.c	gitcore::precompose_utf8	ported
 trace2.c	gitcore::trace2	ported
 refs.c	gitcore::refs	ported (reference-transaction hook, submodules by name pending)
 odb.c	gitcore::odb	ported
-object-name.c	gitcore::object_name	partial (configuration only)
+object-name.c	gitcore::object_name	ported (index entries, upstream branches of remote.c and descriptions of ambiguous commits pending)
 object.c	gitcore::object	ported
 dir.c	gitcore::dir	ported (nested submodules in connect_work_tree_and_git_dir() for submodule-config.c)
 reftable/basics.c	gitcore::reftable::basics	ported
@@ -118,7 +118,7 @@ replace-object.c	gitcore::replace_object	ported
 statinfo.c	gitcore::statinfo	ported
 write-or-die.c	gitcore::write_or_die	ported
 packfile.c	gitcore::packfile	ported
-promisor-remote.c	gitcore::promisor_remote	pending (dies when needed)
+promisor-remote.c	gitcore::promisor_remote	ported (object filters of list-objects-filter-options.c pending)
 tree-walk.c	gitcore::tree_walk	ported (attribute pathspecs pending)
 shallow.c	gitcore::shallow	partial (shallow file and grafts)
 pathspec.c	gitcore::pathspec	ported
@@ -202,3 +202,4 @@ compat/simple-ipc/ipc-shared.c	gitcore::simple_ipc	ported
 compat/simple-ipc/ipc-unix-socket.c	gitcore::simple_ipc	ported
 unix-socket.c	gitcore::unix_socket	ported
 unix-stream-server.c	gitcore::unix_stream_server	ported
+mailmap.c	gitcore::mailmap	ported
