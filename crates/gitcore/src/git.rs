@@ -1,7 +1,7 @@
 //! The `git` command: global options, aliases and dispatch. Ported from git.c.
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
-use crate::builtin::init_db;
+use crate::builtin::{check_ref_format, column, config, get_tar_commit_id, init_db, mailsplit, stripspace, url_parse};
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
 use crate::help::{self, Cmdnames};
@@ -397,7 +397,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("check-attr", None, RUN_SETUP),
     cmd("check-ignore", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("check-mailmap", None, RUN_SETUP),
-    cmd("check-ref-format", None, NO_PARSEOPT),
+    cmd("check-ref-format", Some(check_ref_format::cmd_check_ref_format), NO_PARSEOPT),
     cmd("checkout", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("checkout--worker", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("checkout-index", None, RUN_SETUP | NEED_WORK_TREE),
@@ -405,11 +405,11 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("cherry-pick", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("clean", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("clone", None, 0),
-    cmd("column", None, RUN_SETUP_GENTLY),
+    cmd("column", Some(column::cmd_column), RUN_SETUP_GENTLY),
     cmd("commit", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("commit-graph", None, RUN_SETUP),
     cmd("commit-tree", None, RUN_SETUP),
-    cmd("config", None, RUN_SETUP_GENTLY | DELAY_PAGER_CONFIG),
+    cmd("config", Some(config::cmd_config), RUN_SETUP_GENTLY | DELAY_PAGER_CONFIG),
     cmd("count-objects", None, RUN_SETUP),
     cmd("credential", None, RUN_SETUP_GENTLY | NO_PARSEOPT),
     cmd("credential-cache", None, 0),
@@ -436,7 +436,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("fsck-objects", None, RUN_SETUP),
     cmd("fsmonitor--daemon", None, RUN_SETUP),
     cmd("gc", None, RUN_SETUP),
-    cmd("get-tar-commit-id", None, NO_PARSEOPT),
+    cmd("get-tar-commit-id", Some(get_tar_commit_id::cmd_get_tar_commit_id), NO_PARSEOPT),
     cmd("grep", None, RUN_SETUP_GENTLY),
     cmd("hash-object", None, 0),
     cmd("help", None, 0),
@@ -452,7 +452,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("ls-remote", None, RUN_SETUP_GENTLY),
     cmd("ls-tree", None, RUN_SETUP),
     cmd("mailinfo", None, RUN_SETUP_GENTLY),
-    cmd("mailsplit", None, NO_PARSEOPT),
+    cmd("mailsplit", Some(mailsplit::cmd_mailsplit), NO_PARSEOPT),
     cmd("maintenance", None, RUN_SETUP),
     cmd("merge", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("merge-base", None, RUN_SETUP),
@@ -509,7 +509,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("stage", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("stash", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("status", None, RUN_SETUP | NEED_WORK_TREE),
-    cmd("stripspace", None, 0),
+    cmd("stripspace", Some(stripspace::cmd_stripspace), 0),
     cmd("submodule--helper", None, RUN_SETUP),
     cmd("switch", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("symbolic-ref", None, RUN_SETUP),
@@ -522,7 +522,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("upload-archive", None, NO_PARSEOPT),
     cmd("upload-archive--writer", None, NO_PARSEOPT),
     cmd("upload-pack", None, 0),
-    cmd("url-parse", None, 0),
+    cmd("url-parse", Some(url_parse::cmd_url_parse), 0),
     cmd("var", None, RUN_SETUP_GENTLY),
     cmd("verify-commit", None, RUN_SETUP),
     cmd("verify-pack", None, 0),

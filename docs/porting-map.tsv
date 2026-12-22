@@ -128,3 +128,10 @@ common-main.c	gitcore::common_init	ported
 common-exit.c	gitcore::stdio	partial (trace2, check of bug() pending)
 git.c	gitcore::git	ported (unported commands die)
 builtin/init-db.c	gitcore::builtin::init_db	ported
+builtin/check-ref-format.c	gitcore::builtin::check_ref_format	ported (--branch waits for object names)
+builtin/column.c	gitcore::builtin::column	ported
+builtin/config.c	gitcore::builtin::config	ported (edit waits for editor.c, --worktree with linked worktrees for worktree.c)
+builtin/get-tar-commit-id.c	gitcore::builtin::get_tar_commit_id	ported
+builtin/mailsplit.c	gitcore::builtin::mailsplit	ported
+builtin/stripspace.c	gitcore::builtin::stripspace	ported
+builtin/url-parse.c	gitcore::builtin::url_parse	ported
