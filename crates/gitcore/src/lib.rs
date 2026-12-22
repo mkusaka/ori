@@ -49,6 +49,7 @@ pub mod precompose_utf8;
 pub mod prio_queue;
 pub mod quote;
 pub mod refs;
+pub mod reftable;
 pub mod regex;
 pub mod repository;
 pub mod run_command;

@@ -60,3 +60,17 @@ odb.c	gitcore::odb	partial (location and storage formats only)
 object-name.c	gitcore::object_name	partial (configuration only)
 object.c	gitcore::object	partial (type names only)
 dir.c	gitcore::dir	partial (dir_inside_of only)
+reftable/basics.c	gitcore::reftable::basics	ported
+reftable/block.c	gitcore::reftable::block	ported
+reftable/blocksource.c	gitcore::reftable::blocksource	ported
+reftable/error.c	gitcore::reftable::error	ported
+reftable/fsck.c	gitcore::reftable::fsck	ported
+reftable/iter.c	gitcore::reftable::iter	ported
+reftable/merged.c	gitcore::reftable::merged	ported
+reftable/pq.c	gitcore::reftable::pq	ported
+reftable/record.c	gitcore::reftable::record	ported
+reftable/stack.c	gitcore::reftable::stack	ported
+reftable/system.c	gitcore::reftable::system	ported (local tempfile/lockfile; configuration through Hooks)
+reftable/table.c	gitcore::reftable::table	ported
+reftable/tree.c	gitcore::reftable::tree	ported
+reftable/writer.c	gitcore::reftable::writer	ported

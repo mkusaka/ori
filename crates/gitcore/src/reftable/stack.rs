@@ -1,0 +1,973 @@
+// Copyright 2020 Google LLC
+//
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file or at
+// https://developers.google.com/open-source/licenses/bsd
+
+//! Mutable stacks of reftables. Ported from stack.c, stack.h and
+//! reftable-stack.h.
+//!
+//! The stack presents an interface to a mutable sequence of reftables. It can be
+//! mutated by pushing a table to the top of the stack. The stack automatically
+//! compacts files on disk to ensure good amortized performance.
+
+use super::basics::{Hash, parse_names};
+use super::block::header_size;
+use super::blocksource::BlockSource;
+use super::constants::DEFAULT_GEOMETRIC_FACTOR;
+use super::error::{Error, Result};
+use super::iter::RecordIterator;
+use super::merged::MergedTable;
+use super::record::{LogRecord, LogValue, RefRecord};
+use super::system::{self, Fd, Flock, TmpFile, file_id};
+use super::table::Table;
+use super::writer::{Output, WriteOptions, Writer};
+use crate::usage::errno;
+use crate::wrapper;
+use std::cell::Cell;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::rc::Rc;
+
+fn stack_filename(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    [dir, b"/", name].concat()
+}
+
+struct FdWriter(i32);
+
+impl Output for FdWriter {
+    fn write(&mut self, data: &[u8]) -> Result<()> {
+        system::write_data(self.0, data)
+    }
+    fn flush(&mut self) -> Result<()> {
+        system::fsync(self.0)
+    }
+}
+
+/// Reads a file with names. A missing file has none.
+pub(super) fn read_lines(filename: &[u8]) -> Result<Vec<Vec<u8>>> {
+    match Fd::open(filename) {
+        Some(fd) => parse_names(&fd.read_all()?),
+        None if errno() == libc::ENOENT => Ok(Vec::new()),
+        None => Err(Error::Io),
+    }
+}
+
+/// The contents of a "tables.list" file.
+fn join_lines<'a>(names: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for name in names {
+        buf.extend_from_slice(name);
+        buf.push(b'\n');
+    }
+    buf
+}
+
+/// Options related to opening a stack.
+#[derive(Clone, Default)]
+pub struct StackOptions {
+    pub hash_id: Hash,
+
+    /// Callback function to execute whenever the stack is being reloaded. This
+    /// can be used e.g. to discard cached information that relies on the old
+    /// stack's data. It runs while the stack is mutably borrowed.
+    pub on_reload: Option<Rc<dyn Fn()>>,
+
+    /// Do not yield tombstones.
+    pub suppress_deletions: bool,
+}
+
+/// Policy for expiring reflog entries.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LogExpiryConfig {
+    /// Drop entries older than this timestamp.
+    pub time: u64,
+
+    /// Drop older entries.
+    pub min_update_index: u64,
+}
+
+/// Statistics on past compactions.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CompactionStats {
+    /// Total number of bytes written.
+    pub bytes: u64,
+    /// Total number of entries written, including failures.
+    pub entries_written: u64,
+    /// How often we tried to compact.
+    pub attempts: i32,
+    /// Failures happen on concurrent updates.
+    pub failures: i32,
+}
+
+pub struct Stack {
+    pub(super) list_file: Vec<u8>,
+    /// Kept open together with the identity of the file; see `reload()`.
+    list_fd: Option<(Fd, (u64, u64))>,
+
+    /// Set while an [`Addition`] holds the stack locked. Used by `uptodate()`
+    /// to skip reload checks while locked.
+    list_locked: Rc<Cell<bool>>,
+
+    reftable_dir: Vec<u8>,
+
+    opts: StackOptions,
+
+    /// Also holds the list of tables, which upstream stores separately.
+    pub(super) merged: MergedTable,
+    /// Whether the tables have ever been loaded.
+    loaded: bool,
+    pub(super) stats: CompactionStats,
+}
+
+impl Stack {
+    /// `reftable_new_stack()`: opens a reftable stack. The tables along with
+    /// the table list will be stored in `dir`. Typically, this should be
+    /// .git/reftable.
+    pub fn new(dir: &[u8], opts: &StackOptions) -> Result<Stack> {
+        let mut st = Stack {
+            list_file: stack_filename(dir, b"tables.list"),
+            list_fd: None,
+            list_locked: Rc::default(),
+            reftable_dir: dir.to_vec(),
+            opts: opts.clone(),
+            merged: MergedTable::default(),
+            loaded: false,
+            stats: CompactionStats::default(),
+        };
+        st.reload_maybe_reuse(true)?;
+        Ok(st)
+    }
+
+    pub fn tables(&self) -> &[Rc<Table>] {
+        &self.merged.tables
+    }
+
+    fn filename(&self, name: &[u8]) -> Vec<u8> {
+        stack_filename(&self.reftable_dir, name)
+    }
+
+    /// Initializes an iterator over the refs in the merged tables of the stack.
+    pub fn init_ref_iterator(&self) -> Result<RecordIterator<'static>> {
+        self.merged.init_ref_iterator()
+    }
+
+    /// Initializes an iterator over the logs in the merged tables of the stack.
+    pub fn init_log_iterator(&self) -> Result<RecordIterator<'static>> {
+        self.merged.init_log_iterator()
+    }
+
+    /// Returns the merged table for seeking.
+    pub fn merged_table(&self) -> &MergedTable {
+        &self.merged
+    }
+
+    /// Returns the hash of the stack.
+    pub fn hash_id(&self) -> Hash {
+        self.merged.hash_id()
+    }
+
+    /// Returns statistics for compaction up till now.
+    pub fn compaction_stats(&self) -> &CompactionStats {
+        &self.stats
+    }
+
+    fn reload_once(&mut self, names: &[Vec<u8>], reuse_open: bool) -> Result<()> {
+        // Dropping these on failure leaves the old stack as it is.
+        let mut cur: Vec<Option<Rc<Table>>> = self.merged.tables.iter().cloned().map(Some).collect();
+        let mut new_tables = Vec::with_capacity(names.len());
+
+        for name in names {
+            // This is linear; we assume compaction keeps the number of tables
+            // under control so this is not quadratic.
+            let reused = if reuse_open {
+                cur.iter_mut().find(|t| t.as_ref().is_some_and(|t| t.name() == name)).and_then(Option::take)
+            } else {
+                None
+            };
+            new_tables.push(match reused {
+                Some(table) => table,
+                None => {
+                    let source = BlockSource::from_file(&self.filename(name))?;
+                    Rc::new(Table::new(source, name)?)
+                }
+            });
+        }
+
+        // Success!
+        let mut new_merged = MergedTable::new(new_tables, self.opts.hash_id)?;
+        new_merged.suppress_deletions = self.opts.suppress_deletions;
+
+        // Close the old, non-reused tables and proactively try to unlink them.
+        // This is done for systems like Windows, where the underlying file of
+        // such an open table wouldn't have been possible to be unlinked by the
+        // compacting process.
+        for table in cur.into_iter().flatten() {
+            let path = self.filename(table.name());
+            drop(table);
+            wrapper::unlink(&path);
+        }
+
+        // Update the stack to point to the new tables.
+        self.merged = new_merged;
+        self.loaded = true;
+        Ok(())
+    }
+
+    /// Loads the tables, retrying while they change concurrently. On success
+    /// returns the open "tables.list", if it exists.
+    fn reload_retrying(&mut self, reuse_open: bool) -> Result<Option<Fd>> {
+        let mut delay: i64 = 0;
+        let mut tries = 0;
+        let deadline = system::time_ms() + 3000;
+
+        loop {
+            let now = system::time_ms();
+
+            // Only look at deadlines after the first few times. This simplifies
+            // debugging in GDB.
+            tries += 1;
+            if tries > 3 && now >= deadline {
+                // Upstream reports success here and keeps the old tables. That
+                // is not possible when there are none yet: it must not look
+                // like an empty stack.
+                return if self.loaded { Ok(None) } else { Err(Error::NotExist) };
+            }
+
+            let fd = Fd::open(&self.list_file);
+            let names = match &fd {
+                Some(fd) => parse_names(&fd.read_all()?)?,
+                None if errno() == libc::ENOENT => Vec::new(),
+                None => return Err(Error::Io),
+            };
+
+            match self.reload_once(&names, reuse_open) {
+                Ok(()) => return Ok(fd),
+                Err(Error::NotExist) => {}
+                Err(e) => return Err(e),
+            }
+
+            // `Error::NotExist` can be caused by a concurrent writer. Check if
+            // there was one by checking if the name list changed.
+            if read_lines(&self.list_file)? == names {
+                return Err(Error::NotExist);
+            }
+            drop(fd);
+
+            delay = delay + (delay * i64::from(system::rand())) / i64::from(u32::MAX) + 1;
+            wrapper::sleep_millisec(delay as i32);
+        }
+    }
+
+    fn reload_maybe_reuse(&mut self, reuse_open: bool) -> Result<()> {
+        let ret = self.reload_retrying(reuse_open);
+
+        // Invalidate the stat cache.
+        self.list_fd = None;
+
+        // Cache stat information in case it provides a useful signal to us.
+        // According to POSIX, "The st_ino and st_dev fields taken together
+        // uniquely identify the file within the system."
+        //
+        // We must keep the file descriptor open. This is to avoid a race
+        // condition where two processes access the reftable stack at the same
+        // point in time:
+        //
+        //   1. A reads the reftable stack and caches its stat info.
+        //
+        //   2. B updates the stack, appending a new table to "tables.list".
+        //      This will both use a new inode and result in a different file
+        //      size, thus invalidating A's cache in theory.
+        //
+        //   3. B decides to auto-compact the stack and merges two tables. The
+        //      file size now matches what A has cached again. Furthermore, the
+        //      filesystem may decide to recycle the inode number of the file we
+        //      have replaced in (2) because it is not in use anymore.
+        //
+        //   4. A reloads the reftable stack. Neither the inode number nor the
+        //      file size changed. If the timestamps did not change either then
+        //      we think the cached copy of our stack is up-to-date.
+        //
+        // By keeping the file descriptor open the inode number cannot be
+        // recycled, mitigating the race.
+        let ret = ret.map(|fd| {
+            self.list_fd = fd.and_then(|fd| fd.file_id().map(|id| (fd, id)));
+        });
+
+        if let Some(on_reload) = &self.opts.on_reload {
+            on_reload();
+        }
+
+        ret
+    }
+
+    /// Checks whether the given stack is up-to-date with what we have in
+    /// memory. If `skip_if_locked` is set, skips stack reloading if the stack is
+    /// currently locked. Stack reloading must _not_ be skipped right after
+    /// obtaining the lock, to check for concurrent updates which may have
+    /// happened.
+    fn uptodate(&self, skip_if_locked: bool) -> Result<bool> {
+        if skip_if_locked && self.list_locked.get() {
+            return Ok(true);
+        }
+
+        // When we have cached stat information available then we use it to
+        // verify whether the file has been rewritten.
+        if let Some((_, id)) = &self.list_fd {
+            let Some(st) = wrapper::stat(&self.list_file) else {
+                // It's fine for "tables.list" to not exist. In that case, we
+                // have to refresh when the loaded stack has any tables.
+                if errno() == libc::ENOENT {
+                    return Ok(self.tables().is_empty());
+                }
+                return Err(Error::Io);
+            };
+
+            // When "tables.list" refers to the same file we can assume that it
+            // didn't change. This is because we always use rename(3P) to update
+            // the file and never write to it directly.
+            if *id == file_id(&st) {
+                return Ok(true);
+            }
+        }
+
+        let names = read_lines(&self.list_file)?;
+        Ok(self.tables().iter().map(|t| t.name()).eq(names.iter().map(|n| &n[..])))
+    }
+
+    /// Reloads the stack if necessary. This is very cheap to run if the stack
+    /// was up to date.
+    pub fn reload(&mut self) -> Result<()> {
+        if self.uptodate(true)? { Ok(()) } else { self.reload_maybe_reuse(true) }
+    }
+
+    /// Adds a new table to the stack. The `write_table` function must call
+    /// `Writer::set_limits`, and add records.
+    pub fn add(&mut self, write_table: impl FnOnce(&mut Writer<'_>) -> Result<()>, opts: &WriteOptions) -> Result<()> {
+        let mut add = self.new_addition(opts)?;
+        add.add(write_table)?;
+        add.commit(self)
+    }
+
+    /// `reftable_stack_addition_new()`: returns a new transaction to add
+    /// reftables to the stack. As a side effect, the ref database is locked,
+    /// and the stack reloaded if it was out of date.
+    pub fn new_addition(&mut self, opts: &WriteOptions) -> Result<Addition> {
+        let list_lock = Flock::acquire(&self.list_file, opts.lock_timeout_ms)?;
+        self.list_locked.set(true);
+        // From here on, errors release the lock by dropping this.
+        let mut add = Addition {
+            list_lock,
+            list_locked: self.list_locked.clone(),
+            reftable_dir: self.reftable_dir.clone(),
+            hash_id: self.opts.hash_id,
+            opts: opts.clone(),
+            new_tables: Vec::new(),
+            next_update_index: 0,
+        };
+
+        if opts.default_permissions != 0 {
+            system::chmod(add.list_lock.path(), opts.default_permissions)?;
+        }
+
+        if !self.uptodate(false)? {
+            self.reload_maybe_reuse(true)?;
+        }
+
+        add.next_update_index = self.next_update_index();
+        Ok(add)
+    }
+
+    /// Returns the update index at which a next table should be written.
+    pub fn next_update_index(&self) -> u64 {
+        self.tables().last().map_or(1, |t| t.max_update_index().wrapping_add(1))
+    }
+
+    fn write_compact(
+        &mut self,
+        wr: &mut Writer<'_>,
+        first: usize,
+        last: usize,
+        config: Option<&LogExpiryConfig>,
+    ) -> Result<()> {
+        let subtabs = self.tables()[first..=last].to_vec();
+        self.stats.bytes += subtabs.iter().map(|t| t.size).sum::<u64>();
+        wr.set_limits(subtabs[0].min_update_index(), subtabs[last - first].max_update_index())?;
+
+        let mt = MergedTable::new(subtabs, self.opts.hash_id)?;
+
+        let mut it = mt.init_ref_iterator()?;
+        it.seek_ref(b"")?;
+        let mut rec = RefRecord::default();
+        while it.next_ref(&mut rec)? {
+            if first == 0 && rec.is_deletion() {
+                continue;
+            }
+            wr.add_ref(&rec)?;
+            self.stats.entries_written += 1;
+        }
+
+        let mut it = mt.init_log_iterator()?;
+        it.seek_log(b"")?;
+        let mut log = LogRecord::default();
+        while it.next_log(&mut log)? {
+            if first == 0 && log.is_deletion() {
+                continue;
+            }
+
+            if let Some(config) = config {
+                if config.min_update_index > 0 && log.update_index < config.min_update_index {
+                    continue;
+                }
+                let time = if let LogValue::Update(u) = &log.value { u.time } else { 0 };
+                if config.time > 0 && time < config.time {
+                    continue;
+                }
+            }
+
+            wr.add_log(&log)?;
+            self.stats.entries_written += 1;
+        }
+
+        Ok(())
+    }
+
+    fn compact_locked(
+        &mut self,
+        first: usize,
+        last: usize,
+        config: Option<&LogExpiryConfig>,
+        opts: &WriteOptions,
+    ) -> Result<TmpFile> {
+        let tables = self.tables();
+        let mut tab_file = new_table_file(
+            &self.reftable_dir,
+            tables[first].min_update_index(),
+            tables[last].max_update_index(),
+            opts,
+        )?;
+
+        let mut out = FdWriter(tab_file.fd());
+        let mut wr = Writer::new(&mut out, self.opts.hash_id, opts)?;
+        self.write_compact(&mut wr, first, last, config)?;
+        wr.close()?;
+
+        tab_file.close()?;
+        Ok(tab_file)
+    }
+
+    /// Compacts all tables in the range `[first, last]` into a single new table.
+    ///
+    /// When the stack or any of the tables in the specified range are already
+    /// locked then this function returns `Error::Lock`. This is a benign error
+    /// that callers can either ignore, or they may choose to retry compaction
+    /// after some amount of time.
+    ///
+    /// If `best_effort` is set and we cannot lock all tables in the specified
+    /// range, we will try to compact the remaining slice.
+    fn compact_range(
+        &mut self,
+        first: usize,
+        last: usize,
+        expiry: Option<&LogExpiryConfig>,
+        opts: &WriteOptions,
+        best_effort: bool,
+    ) -> Result<()> {
+        // Upstream does not check for an empty stack.
+        if first > last || (expiry.is_none() && first == last) || last >= self.tables().len() {
+            return Ok(());
+        }
+
+        self.stats.attempts += 1;
+
+        // On return, the locks are released in this order.
+        let mut tables_list_lock = Flock::default();
+        let mut table_locks = Vec::new();
+        let ret = self.compact_range_1(first, last, expiry, opts, best_effort, &mut tables_list_lock, &mut table_locks);
+        let _ = tables_list_lock.release();
+        for lock in &mut table_locks {
+            let _ = lock.release();
+        }
+
+        if ret == Err(Error::Lock) {
+            self.stats.failures += 1;
+        }
+        ret
+    }
+
+    fn compact_range_1(
+        &mut self,
+        mut first: usize,
+        last: usize,
+        expiry: Option<&LogExpiryConfig>,
+        opts: &WriteOptions,
+        best_effort: bool,
+        tables_list_lock: &mut Flock,
+        table_locks: &mut Vec<Flock>,
+    ) -> Result<()> {
+        // Hold the lock so that we can read "tables.list" and lock all tables
+        // which are part of the user-specified range.
+        *tables_list_lock = Flock::acquire(&self.list_file, opts.lock_timeout_ms)?;
+
+        // Check whether the stack is up-to-date. We unfortunately cannot handle
+        // the situation gracefully in case it's _not_ up-to-date because the
+        // range of tables that the user has requested us to compact may have
+        // been changed. So instead we abort.
+        //
+        // We could in theory improve the situation by having the caller not
+        // pass in a range, but instead the list of tables to compact. If so, we
+        // could check that relevant tables still exist. But for now it's good
+        // enough to just abort.
+        if !self.uptodate(false)? {
+            return Err(Error::Outdated);
+        }
+
+        // Lock all tables in the user-provided range. This is the slice of our
+        // stack which we'll compact.
+        //
+        // Note that we lock tables in reverse order from last to first. The
+        // intent behind this is to allow a newer process to perform best effort
+        // compaction of tables that it has added in the case where an older
+        // process is still busy compacting tables which are preexisting from
+        // the point of view of the newer process.
+        for i in (first..=last).rev() {
+            let table_name = self.filename(self.tables()[i].name());
+            match Flock::acquire(&table_name, 0) {
+                Ok(lock) => table_locks.push(lock),
+                // When the table is locked already we may do a best-effort
+                // compaction and compact only the tables that we have managed
+                // to lock so far. This of course requires that we have been
+                // able to lock at least two tables, otherwise there would be
+                // nothing to compact. In that case, we return a lock error to
+                // our caller.
+                Err(Error::Lock) if last - i >= 2 && best_effort => {
+                    // Only compact up to the table of the preceding iteration.
+                    first = i + 1;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+
+            // We need to close the lockfiles as we might otherwise easily run
+            // into file descriptor exhaustion when we compress a lot of tables.
+            if let Some(lock) = table_locks.last_mut() {
+                lock.close()?;
+            }
+        }
+
+        // We have locked all tables in our range and can thus release the
+        // "tables.list" lock while compacting the locked tables. This allows
+        // concurrent updates to the stack to proceed.
+        tables_list_lock.release()?;
+
+        // Compact the now-locked tables into a new table. Note that compacting
+        // these tables may end up with an empty new table in case tombstones
+        // end up cancelling out all refs in that range.
+        let mut new_table = match self.compact_locked(first, last, expiry, opts) {
+            Ok(t) => Some(t),
+            Err(Error::EmptyTable) => None,
+            Err(e) => return Err(e),
+        };
+
+        // Now that we have written the new, compacted table we need to re-lock
+        // "tables.list". We'll then replace the compacted range of tables with
+        // the new table.
+        *tables_list_lock = Flock::acquire(&self.list_file, opts.lock_timeout_ms)?;
+
+        if opts.default_permissions != 0 {
+            system::chmod(tables_list_lock.path(), opts.default_permissions)?;
+        }
+
+        // As we have unlocked the stack while compacting our slice of tables it
+        // may have happened that a concurrently running process has updated the
+        // stack while we were compacting. In that case, we need to check
+        // whether the tables that we have just compacted still exist in the
+        // stack in the exact same order as we have compacted them.
+        //
+        // If they do exist, then it is fine to continue and replace those
+        // tables with our compacted version. If they don't, then we need to
+        // abort.
+        let (names, first_to_replace, last_to_replace) = if !self.uptodate(false)? {
+            let fd = Fd::open(&self.list_file).ok_or(Error::Io)?;
+            let names = parse_names(&fd.read_all()?)?;
+            drop(fd);
+
+            // Search for the offset of the first table that we have compacted
+            // in the updated "tables.list" file. Then verify that all the
+            // subsequent tables we have compacted still exist in the modified
+            // stack in the exact same order as we have compacted them.
+            //
+            // In theory, neither should ever fail because we have locked the
+            // tables we are compacting.
+            let compacted = &self.tables()[first..=last];
+            let new_offset = names.iter().position(|n| n == compacted[0].name()).ok_or(Error::Outdated)?;
+            let found = &names[new_offset..];
+            if found.len() < compacted.len() || !compacted.iter().zip(found).all(|(t, n)| t.name() == n) {
+                return Err(Error::Outdated);
+            }
+
+            // We have found the new range that we want to replace, so let's
+            // update the range of tables that we want to replace.
+            (names, new_offset, new_offset + (last - first))
+        } else {
+            (self.tables().iter().map(|t| t.name().to_vec()).collect(), first, last)
+        };
+
+        // If the resulting compacted table is not empty, then we need to move it
+        // into place now.
+        let mut new_table_name = None;
+        if let Some(new_table) = &mut new_table {
+            let tables = self.tables();
+            let mut name = format_name(tables[first].min_update_index(), tables[last].max_update_index());
+            name.extend_from_slice(b".ref");
+            new_table.rename(&self.filename(&name))?;
+            new_table_name = Some(name);
+        }
+
+        // Write the new "tables.list" contents with the compacted table we have
+        // just written. In case the compacted table became empty we simply skip
+        // writing it.
+        let tables_list = join_lines(
+            names[..first_to_replace]
+                .iter()
+                .chain(&new_table_name)
+                .chain(&names[last_to_replace + 1..])
+                .map(|n| &n[..]),
+        );
+
+        let published = system::write_data(tables_list_lock.fd(), &tables_list)
+            .and_then(|()| system::fsync(tables_list_lock.fd()))
+            .and_then(|()| tables_list_lock.commit());
+        if published.is_err() {
+            if let Some(name) = &new_table_name {
+                wrapper::unlink(&self.filename(name));
+            }
+            return Err(Error::Io);
+        }
+
+        // Reload the stack before deleting the compacted tables. We can only
+        // delete the files after we closed them on Windows, so this needs to
+        // happen first.
+        self.reload_maybe_reuse(first < last)?;
+
+        // Delete the old tables. They may still be in use by concurrent readers,
+        // so it is expected that unlinking tables may fail.
+        for lock in table_locks {
+            wrapper::unlink(lock.target());
+        }
+
+        Ok(())
+    }
+
+    /// Compacts all reftables into a giant table. Expires reflog entries if
+    /// `config` is given.
+    pub fn compact_all(&mut self, opts: &WriteOptions, config: Option<&LogExpiryConfig>) -> Result<()> {
+        let last = self.tables().len().saturating_sub(1);
+        self.compact_range(0, last, config, opts, false)
+    }
+
+    fn segments_for_compaction(&self, opts: &WriteOptions) -> Segment {
+        let version = if self.opts.hash_id == Hash::Sha1 { 1 } else { 2 };
+        let overhead = header_size(version) as u64 - 1;
+        let sizes: Vec<u64> = self.tables().iter().map(|t| t.size - overhead).collect();
+        suggest_compaction_segment(&sizes, opts.auto_compaction_factor)
+    }
+
+    /// Checks if compaction is required.
+    ///
+    /// When `use_heuristics` is false, checks if all tables can be compacted to
+    /// a single table. If true, uses heuristics to determine if the tables need
+    /// to be compacted to maintain geometric progression.
+    pub fn compaction_required(&self, opts: &WriteOptions, use_heuristics: bool) -> bool {
+        if self.tables().len() < 2 {
+            return false;
+        }
+        !use_heuristics || !self.segments_for_compaction(opts).is_empty()
+    }
+
+    /// Heuristically compacts an unbalanced table stack.
+    pub fn auto_compact(&mut self, opts: &WriteOptions) -> Result<()> {
+        if self.tables().len() < 2 {
+            return Ok(());
+        }
+        let seg = self.segments_for_compaction(opts);
+        if seg.is_empty() {
+            return Ok(());
+        }
+        self.compact_range(seg.start, seg.end - 1, None, opts, true)
+    }
+
+    /// Convenience function to read a single ref. Returns false if not found.
+    pub fn read_ref(&self, refname: &[u8], rec: &mut RefRecord) -> Result<bool> {
+        let mut it = self.init_ref_iterator()?;
+        if !it.seek_ref(refname)? || !it.next_ref(rec)? {
+            return Ok(false);
+        }
+        if rec.refname != refname || rec.is_deletion() {
+            *rec = RefRecord::default();
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Convenience function to read the newest log record of a ref. Returns
+    /// false if not found.
+    pub fn read_log(&self, refname: &[u8], log: &mut LogRecord) -> Result<bool> {
+        let mut it = self.init_log_iterator()?;
+        let ret = match it.seek_log(refname) {
+            Ok(true) => it.next_log(log),
+            ret => ret,
+        };
+        let found = ret == Ok(true) && log.refname == refname && !log.is_deletion();
+        if !found {
+            *log = LogRecord::default();
+        }
+        ret.map(|_| found)
+    }
+
+    fn remove_maybe_stale_table(&self, max: u64, name: &[u8]) {
+        let path = self.filename(name);
+        let Ok(source) = BlockSource::from_file(&path) else { return };
+        let Ok(table) = Table::new(source, name) else { return };
+        let update_idx = table.max_update_index();
+        drop(table);
+
+        if update_idx <= max {
+            wrapper::unlink(&path);
+        }
+    }
+
+    fn clean_locked(&self) -> Result<()> {
+        let max = self.merged.max_update_index();
+        let dir = std::fs::read_dir(std::ffi::OsStr::from_bytes(&self.reftable_dir)).map_err(|_| Error::Io)?;
+        for d in dir.map_while(std::result::Result::ok) {
+            let name = d.file_name().into_vec();
+            if !name.ends_with(b".ref") || self.tables().iter().any(|t| t.name() == name) {
+                continue;
+            }
+            self.remove_maybe_stale_table(max, &name);
+        }
+        Ok(())
+    }
+
+    /// Deletes stale .ref tables.
+    pub fn clean(&mut self) -> Result<()> {
+        let _add = self.new_addition(&WriteOptions::default())?;
+        self.clean_locked()
+    }
+}
+
+/// `reftable_stack_destroy()`.
+impl Drop for Stack {
+    fn drop(&mut self) {
+        // Remove tables that somebody else has compacted away while we were
+        // using them. If the list cannot be read, keep everything.
+        let Ok(names) = read_lines(&self.list_file) else { return };
+        for table in std::mem::take(&mut self.merged).tables {
+            if names.iter().any(|n| n == table.name()) {
+                continue;
+            }
+            let path = self.filename(table.name());
+            drop(table);
+            wrapper::unlink(&path);
+        }
+    }
+}
+
+fn format_name(min: u64, max: u64) -> Vec<u8> {
+    format!("0x{min:012x}-0x{max:012x}-{:08x}", system::rand()).into_bytes()
+}
+
+/// Creates the temporary file for a new table.
+fn new_table_file(dir: &[u8], min: u64, max: u64, opts: &WriteOptions) -> Result<TmpFile> {
+    let mut pattern = stack_filename(dir, &format_name(min, max));
+    pattern.extend_from_slice(b".temp.XXXXXX");
+    let tab_file = TmpFile::from_pattern(&pattern)?;
+    if opts.default_permissions != 0 {
+        system::chmod(tab_file.path(), opts.default_permissions)?;
+    }
+    Ok(tab_file)
+}
+
+/// A transaction to add tables at the top of a stack. Dropping it releases all
+/// non-committed data and the lock.
+pub struct Addition {
+    list_lock: Flock,
+    /// The flag of the stack that is locked.
+    list_locked: Rc<Cell<bool>>,
+    reftable_dir: Vec<u8>,
+    hash_id: Hash,
+    opts: WriteOptions,
+
+    new_tables: Vec<Vec<u8>>,
+    next_update_index: u64,
+}
+
+impl Addition {
+    /// Adds a reftable to the transaction. It is not added if `write_table`
+    /// writes no records.
+    pub fn add(&mut self, write_table: impl FnOnce(&mut Writer<'_>) -> Result<()>) -> Result<()> {
+        let mut tab_file =
+            new_table_file(&self.reftable_dir, self.next_update_index, self.next_update_index, &self.opts)?;
+
+        let mut out = FdWriter(tab_file.fd());
+        let mut wr = Writer::new(&mut out, self.hash_id, &self.opts)?;
+        write_table(&mut wr)?;
+
+        match wr.close() {
+            Err(Error::EmptyTable) => return Ok(()),
+            ret => ret?,
+        }
+
+        tab_file.close()?;
+
+        if wr.min_update_index < self.next_update_index {
+            return Err(Error::Api);
+        }
+
+        let mut next_name = format_name(wr.min_update_index, wr.max_update_index);
+        next_name.extend_from_slice(b".ref");
+
+        // On Windows, this relies on rand() picking a unique destination name.
+        // Maybe we should do retry loop as well?
+        tab_file.rename(&stack_filename(&self.reftable_dir, &next_name))?;
+
+        self.new_tables.push(next_name);
+        Ok(())
+    }
+
+    /// Commits the transaction to the stack it was created from, releasing the
+    /// lock.
+    pub fn commit(mut self, stack: &mut Stack) -> Result<()> {
+        if !Rc::ptr_eq(&self.list_locked, &stack.list_locked) {
+            return Err(Error::Api);
+        }
+        if self.new_tables.is_empty() {
+            return Ok(());
+        }
+
+        let old = stack.tables().iter().map(|t| t.name());
+        let table_list = join_lines(old.chain(self.new_tables.iter().map(|n| &n[..])));
+
+        system::write_data(self.list_lock.fd(), &table_list)?;
+        system::fsync(self.list_lock.fd())?;
+        let committed = self.list_lock.commit();
+        self.list_locked.set(false);
+        committed?;
+
+        // Success, no more state to clean up.
+        self.new_tables.clear();
+
+        stack.reload_maybe_reuse(true)?;
+
+        if !self.opts.disable_auto_compact {
+            // Auto-compact the stack to keep the number of tables in control. It
+            // is possible that a concurrent writer is already trying to compact
+            // parts of the stack, which would lead to an `Error::Lock` because
+            // parts of the stack are locked already. Similarly, the stack may
+            // have been rewritten by a concurrent writer, which causes
+            // `Error::Outdated`. Both of these errors are benign, so we simply
+            // ignore them.
+            match stack.auto_compact(&self.opts) {
+                Err(Error::Lock | Error::Outdated) => {}
+                ret => ret?,
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// `reftable_addition_close()`.
+impl Drop for Addition {
+    fn drop(&mut self) {
+        for name in &self.new_tables {
+            wrapper::unlink(&stack_filename(&self.reftable_dir, name));
+        }
+        if self.list_lock.fd() >= 0 {
+            let _ = self.list_lock.release();
+            self.list_locked.set(false);
+        }
+    }
+}
+
+/// A half-open range of tables.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Segment {
+    pub start: usize,
+    pub end: usize,
+    pub bytes: u64,
+}
+
+impl Segment {
+    pub fn is_empty(&self) -> bool {
+        self.end <= self.start
+    }
+}
+
+pub fn suggest_compaction_segment(sizes: &[u64], factor: u8) -> Segment {
+    let mut seg = Segment::default();
+    let factor = u64::from(if factor == 0 { DEFAULT_GEOMETRIC_FACTOR } else { factor });
+
+    // If there are no tables or only a single one then we don't have to compact
+    // anything. The sequence is geometric by definition already.
+    if sizes.len() <= 1 {
+        return seg;
+    }
+
+    // Find the ending table of the compaction segment needed to restore the
+    // geometric sequence. Note that the segment end is exclusive.
+    //
+    // To do so, we iterate backwards starting from the most recent table until a
+    // valid segment end is found. If the preceding table is smaller than the
+    // current table multiplied by the geometric factor (2), the compaction
+    // segment end has been identified.
+    //
+    // Tables after the ending point are not added to the byte count because they
+    // are already valid members of the geometric sequence. Due to the properties
+    // of a geometric sequence, it is not possible for the sum of these tables to
+    // exceed the value of the ending point table.
+    //
+    // Example table size sequence requiring no compaction:
+    //     64, 32, 16, 8, 4, 2, 1
+    //
+    // Example table size sequence where compaction segment end is set to the
+    // last table. Since the segment end is exclusive, the last table is excluded
+    // during subsequent compaction and the table with size 3 is the final table
+    // included:
+    //     64, 32, 16, 8, 4, 3, 1
+    let mut i = sizes.len() - 1;
+    let mut bytes = 0u64;
+    while i > 0 {
+        if sizes[i - 1] < sizes[i].wrapping_mul(factor) {
+            seg.end = i + 1;
+            bytes = sizes[i];
+            break;
+        }
+        i -= 1;
+    }
+
+    // Find the starting table of the compaction segment by iterating through the
+    // remaining tables and keeping track of the accumulated size of all tables
+    // seen from the segment end table. The previous table is compared to the
+    // accumulated size because the tables from the segment end are merged
+    // backwards recursively.
+    //
+    // Note that we keep iterating even after we have found the first starting
+    // point. This is because there may be tables in the stack preceding that
+    // first starting point which violate the geometric sequence.
+    //
+    // Example compaction segment start set to table with size 32:
+    //     128, 32, 16, 8, 4, 3, 1
+    while i > 0 {
+        let curr = bytes;
+        bytes = bytes.wrapping_add(sizes[i - 1]);
+
+        if sizes[i - 1] < curr.wrapping_mul(factor) {
+            seg.start = i - 1;
+            seg.bytes = bytes;
+        }
+        i -= 1;
+    }
+
+    seg
+}
