@@ -62,6 +62,7 @@ refs/ref-cache.c	gitcore::refs::ref_cache	ported
 refs/debug.c	gitcore::refs::debug	ported
 refs/packed-backend.c	gitcore::refs::packed_backend	ported
 refs/files-backend.c	gitcore::refs::files_backend	ported
+refs/reftable-backend.c	gitcore::refs::reftable_backend	ported
 reflog.c	gitcore::reflog	ported
 refspec.c	gitcore::refspec	ported (apply_negative_refspecs() waits for remote.c)
 pack-refs.c	gitcore::pack_refs	ported

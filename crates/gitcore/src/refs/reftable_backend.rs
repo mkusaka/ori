@@ -1029,6 +1029,8 @@ impl ReftableRefStore {
         let mut iter = self.ref_iterator_for_stack(refs, backend, b"", &[], 0);
         let mut ref_ = RefRecord::default();
         loop {
+            // C does not look at the state, and misses that it cannot read the
+            // first record.
             match iter.state.and_then(|_| iter.iter.next_ref(&mut ref_)) {
                 Ok(true) => {}
                 Ok(false) => return if errors != 0 { -1 } else { 0 },
