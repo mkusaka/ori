@@ -589,4 +589,114 @@ fn simple_ipc() {
     assert_eq!(same(&["is-active"]).code, Some(1));
     pair.file("ipc-test", "a file is in the way", 0o644);
     same(&["is-active"]);
+#[test]
+fn column_filter() {
+    let Some(pair) = Pair::new("column") else { return };
+    let lines: String = (0..30).map(|i| format!("{}\n", "word".repeat(i % 5 + 1))).collect();
+    for (args, options) in [
+        (["16", "0", "", "0"], &["--raw-mode=16", "--padding=1"][..]),
+        (["17", "60", "> ", "2"], &["--raw-mode=17", "--width=60", "--indent=> ", "--padding=2"]),
+        (["144", "50", "", "1"], &["--raw-mode=144", "--width=50", "--padding=1"]),
+    ] {
+        let expected = pair.run("theirs", &[&["git", "column"], options].concat(), &[("COLUMNS", "70")], &lines);
+        let ours = pair.run("ours", &[&["column-filter"][..], &args].concat(), &[("COLUMNS", "70")], &lines);
+        assert_eq!(ours.out, format!("before\n{}after 0 -1 0 -1\n", expected.out));
+    }
+}
+
+fn pkt(line: &str) -> String {
+    format!("{:04x}{line}", line.len() + 4)
+}
+
+#[test]
+fn object_info() {
+    let Some(pair) = Pair::new("object-info") else { return };
+    pair.file("some file", "hello\n", 0o644);
+    for side in ["theirs", "ours"] {
+        for args in [&["init", "-q"][..], &["config", "transfer.advertiseobjectinfo", "true"], &["add", "some file"]] {
+            assert_eq!(pair.run(side, &[&["git"], args].concat(), &[], "").code, Some(0));
+        }
+    }
+    let blob = "oid ce013625030ba8dba906f756967f9e9ca394464a";
+    let missing = "oid ce013625030ba8dba906f756967f9e9ca394464b";
+    for args in [
+        &["size", "type", blob, missing][..],
+        &["type\n", blob],
+        &["size\n", blob, blob],
+        &["size"],
+        &[blob],
+        &[],
+        &["size", "oid ce0136", "bogus", "oid", blob],
+        &["size", &format!("{blob} trailing")],
+        &["size", "EOF"],
+    ] {
+        let lines: String =
+            args.iter().map(|a| if *a == "EOF" { "0001".into() } else { pkt(a) }).collect::<String>() + "0000";
+        let input = [&pkt("command=object-info"), &pkt("object-format=sha1"), "0001", &lines].concat();
+        pair.compare_with(&["serve-v2", "--stateless-rpc"], &["object-info"], &[], &input, scrub_normal);
+    }
+}
+
+#[test]
+fn protocol_version() {
+    let Some(pair) = Pair::new("protocol") else { return };
+    for (value, version) in [("", 0), ("version=1", 1), ("a:version=2:version=1:version=7", 2), ("version=3", 0)] {
+        let ours = pair.run("ours", &["protocol-version"], &[("GIT_PROTOCOL", value)], "");
+        assert_eq!(ours.out, format!("{version}\n"));
+    }
+}
+
+/// rev-list is always upstream's here; `git fetch` shows how it should be run.
+#[test]
+fn check_connected() {
+    let Some(pair) = Pair::new("connected") else { return };
+    let git = |args: &[&str], env: &[(&str, &str)]| {
+        let o = pair.run("ours", &[&["git"], args].concat(), env, "");
+        assert_eq!(o.code, Some(0), "{}", show(&o));
+        o
+    };
+    let ident = [
+        ("GIT_AUTHOR_NAME", "A"),
+        ("GIT_AUTHOR_EMAIL", "a@example.com"),
+        ("GIT_COMMITTER_NAME", "C"),
+        ("GIT_COMMITTER_EMAIL", "c@example.com"),
+    ];
+    git(&["init", "-q", "src"], &[]);
+    git(&["init", "-q", "dst"], &[]);
+    git(&["-C", "src", "commit", "-q", "--allow-empty", "-m", "one"], &ident);
+    let one = git(&["-C", "src", "rev-parse", "HEAD"], &[]).out;
+    let rev_list = |o: &Outcome| -> Vec<String> {
+        let lines = scrub_normal(&o.trace);
+        lines.lines().filter(|l| l.contains("run_command:") && l.contains("rev-list")).map(str::to_owned).collect()
+    };
+
+    let trace = [("GIT_TRACE", "$PWD/trace")];
+    let check = |args: &[&str], names: &str| {
+        let o = pair.run("ours", &[&["-C", "dst", "check-connected"], args].concat(), &trace, names);
+        assert_eq!(o.code, Some(0), "{}", show(&o));
+        let [line] = &rev_list(&o)[..] else { panic!("{}", show(&o)) };
+        (o.out, o.err.lines().filter(|l| !l.starts_with("trace:")).collect::<String>(), line.clone())
+    };
+    let missing = check(&[], &one);
+    assert_eq!(missing.0, "1\n");
+    assert!(missing.1.contains("bad object"), "{}", missing.1);
+    assert_eq!(check(&["--quiet"], &one).1, "");
+    // Nothing to check.
+    assert_eq!(pair.run("ours", &["-C", "dst", "check-connected"], &[], "").out, "0\n");
+
+    for (config, args, options) in [
+        ("full", &[][..], &["--hidden=fetch"][..]),
+        ("AUTO=1k", &[], &["--hidden=fetch"]),
+        ("incremental", &[], &["--hidden=fetch"]),
+        ("nonsense", &[], &["--hidden=fetch"]),
+        ("incremental", &["--depth=1"], &["--deepen"]),
+    ] {
+        git(&["-C", "dst", "config", "transfer.connectivityCheck", config], &[]);
+        let fetch = [&["-C", "dst", "fetch", "-q", "file://$PWD/src"], args].concat();
+        let theirs = rev_list(&git(&fetch, &trace));
+        let ours = check(options, &one);
+        assert_eq!(ours.0, "0\n");
+        let ours = ours.2.split_once("rev-list").unwrap().1.to_owned();
+        assert!(theirs.iter().any(|l| l.ends_with(&ours)), "{config}: {ours}\n{theirs:#?}");
+    }
 }

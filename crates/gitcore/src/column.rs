@@ -1,11 +1,11 @@
 //! Output in columns. Ported from column.c.
-//!
-//! The filter process (`run_column_filter()`) needs run-command, which is not
-//! ported yet; only its command line is provided.
 
+use crate::run_command::{ChildProcess, finish_command, start_command};
 use crate::stdio::stdout;
 use crate::usage::b;
 use crate::utf8::utf8_strnwidth;
+use crate::wrapper::close;
+use std::cell::RefCell;
 
 pub const COL_LAYOUT_MASK: u32 = 0x000F;
 /// always, never or auto
@@ -364,6 +364,50 @@ pub fn column_filter_args(colopts: u32, opts: Option<&ColumnOptions>) -> Vec<Vec
         }
     }
     argv
+}
+
+thread_local! {
+    /// The copy of standard output and the process that filters what is written
+    /// to it meanwhile.
+    static FILTER: RefCell<Option<(i32, ChildProcess)>> = const { RefCell::new(None) };
+}
+
+/// Sends standard output through `git column` until [`stop_column_filter`].
+/// Returns 0 on success.
+pub fn run_column_filter(colopts: u32, opts: Option<&ColumnOptions>) -> i32 {
+    let args = column_filter_args(colopts, opts);
+    if FILTER.with_borrow(Option::is_some) {
+        return -1;
+    }
+    let mut process = ChildProcess { args, in_: -1, git_cmd: true, ..ChildProcess::default() };
+    stdout().flush();
+    // SAFETY: dup only takes descriptors.
+    process.out = unsafe { libc::dup(1) };
+    if start_command(&mut process) != 0 {
+        return -2;
+    }
+    // SAFETY: as above; descriptor 1 is replaced while its buffer is empty.
+    let fd_out = unsafe {
+        let fd_out = libc::dup(1);
+        libc::close(1);
+        libc::dup2(process.in_, 1);
+        libc::close(process.in_);
+        fd_out
+    };
+    FILTER.set(Some((fd_out, process)));
+    0
+}
+
+/// Returns -1 if there is no filter.
+pub fn stop_column_filter() -> i32 {
+    let Some((fd_out, mut process)) = FILTER.take() else { return -1 };
+    stdout().flush();
+    close(1);
+    finish_command(&mut process);
+    // SAFETY: both are descriptors.
+    unsafe { libc::dup2(fd_out, 1) };
+    close(fd_out);
+    0
 }
 
 #[cfg(test)]

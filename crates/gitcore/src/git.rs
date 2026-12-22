@@ -1,7 +1,10 @@
 //! The `git` command: global options, aliases and dispatch. Ported from git.c.
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
-use crate::builtin::{check_ref_format, column, config, get_tar_commit_id, init_db, mailsplit, stripspace, url_parse};
+use crate::builtin::{
+    check_ref_format, column, config, credential, get_tar_commit_id, hook, init_db, interpret_trailers, mailinfo,
+    mailsplit, stripspace, url_parse,
+};
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
 use crate::help::{self, Cmdnames};
@@ -411,7 +414,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("commit-tree", None, RUN_SETUP),
     cmd("config", Some(config::cmd_config), RUN_SETUP_GENTLY | DELAY_PAGER_CONFIG),
     cmd("count-objects", None, RUN_SETUP),
-    cmd("credential", None, RUN_SETUP_GENTLY | NO_PARSEOPT),
+    cmd("credential", Some(credential::cmd_credential), RUN_SETUP_GENTLY | NO_PARSEOPT),
     cmd("credential-cache", None, 0),
     cmd("credential-cache--daemon", None, 0),
     cmd("credential-store", None, 0),
@@ -441,17 +444,17 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("hash-object", None, 0),
     cmd("help", None, 0),
     cmd("history", None, RUN_SETUP),
-    cmd("hook", None, RUN_SETUP_GENTLY),
+    cmd("hook", Some(hook::cmd_hook), RUN_SETUP_GENTLY),
     cmd("index-pack", None, RUN_SETUP_GENTLY | NO_PARSEOPT),
     cmd("init", Some(init_db::cmd_init_db), 0),
     cmd("init-db", Some(init_db::cmd_init_db), 0),
-    cmd("interpret-trailers", None, RUN_SETUP_GENTLY),
+    cmd("interpret-trailers", Some(interpret_trailers::cmd_interpret_trailers), RUN_SETUP_GENTLY),
     cmd("last-modified", None, RUN_SETUP),
     cmd("log", None, RUN_SETUP),
     cmd("ls-files", None, RUN_SETUP),
     cmd("ls-remote", None, RUN_SETUP_GENTLY),
     cmd("ls-tree", None, RUN_SETUP),
-    cmd("mailinfo", None, RUN_SETUP_GENTLY),
+    cmd("mailinfo", Some(mailinfo::cmd_mailinfo), RUN_SETUP_GENTLY),
     cmd("mailsplit", Some(mailsplit::cmd_mailsplit), NO_PARSEOPT),
     cmd("maintenance", None, RUN_SETUP),
     cmd("merge", None, RUN_SETUP | NEED_WORK_TREE),

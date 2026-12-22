@@ -39,11 +39,11 @@ pub fn probe_utf8_pathname_composition() {}
 
 #[cfg(target_os = "macos")]
 pub fn precompose_string_if_needed(name: &[u8]) -> Vec<u8> {
-    let repo = the_repository();
-    let cfg = repo.cfg();
     if name.is_ascii() {
         return name.to_vec();
     }
+    let repo = the_repository();
+    let cfg = repo.cfg();
     if cfg.precomposed_unicode.get().is_none() {
         cfg.precomposed_unicode.set(repo.config_get_bool("core.precomposeunicode"));
     }

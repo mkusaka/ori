@@ -3,6 +3,7 @@
 use crate::abspath::{is_absolute_path, prefix_filename};
 use crate::color::*;
 use crate::config::*;
+use crate::editor::launch_editor;
 use crate::environment::{PAGER_USE_COLOR, git_default_config};
 use crate::git::setup_auto_pager;
 use crate::pager::pager_in_use;
@@ -799,7 +800,7 @@ fn show_editor(location: &Location) -> i32 {
             die_errno!("cannot create configuration file {}", b(&config_file));
         }
     }
-    die!("not ported: launching an editor for '{}'", b(&config_file));
+    if launch_editor(&config_file, None, &[]) != 0 { -1 } else { 0 }
 }
 
 fn cmd_config_list(mut args: Args, prefix: Prefix) -> i32 {
