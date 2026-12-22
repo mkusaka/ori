@@ -188,7 +188,7 @@ preload-index.c	gitcore::preload_index	ported
 sparse-index.c	gitcore::sparse_index	ported (updating the cache tree waits for object transactions)
 fsmonitor.c	gitcore::fsmonitor	ported
 fsmonitor-settings.c	gitcore::fsmonitor_settings	ported
-fsmonitor-ipc.c	gitcore::fsmonitor_ipc	partial (queries pending)
+fsmonitor-ipc.c	gitcore::fsmonitor_ipc	ported
 compat/fsmonitor/fsm-settings-unix.c	gitcore::fsmonitor_settings	ported
 compat/fsmonitor/fsm-ipc-unix.c	gitcore::fsmonitor_ipc	ported
 compat/fsmonitor/fsm-path-utils-darwin.c	gitcore::fsmonitor_path_utils	ported
@@ -197,3 +197,8 @@ attr.c	gitcore::attr	ported
 convert.c	gitcore::convert	ported
 merge-ll.c	gitcore::merge_ll	ported
 userdiff.c	gitcore::userdiff	ported (textconv caching waits for notes-cache.c)
+simple-ipc.h	gitcore::simple_ipc	ported
+compat/simple-ipc/ipc-shared.c	gitcore::simple_ipc	ported
+compat/simple-ipc/ipc-unix-socket.c	gitcore::simple_ipc	ported
+unix-socket.c	gitcore::unix_socket	ported
+unix-stream-server.c	gitcore::unix_stream_server	ported
