@@ -206,6 +206,9 @@ parallel-checkout.c	gitcore::parallel_checkout	ported
 parallel-checkout.h	gitcore::parallel_checkout	ported
 builtin/checkout--worker.c	gitcore::builtin::checkout_worker	ported
 builtin/checkout-index.c	gitcore::builtin::checkout_index	ported
+unpack-trees.c	gitcore::unpack_trees	ported (submodule updates wait for submodule.c)
+unpack-trees.h	gitcore::unpack_trees	ported
+builtin/read-tree.c	gitcore::builtin::read_tree	ported
 unix-socket.c	gitcore::unix_socket	ported
 unix-stream-server.c	gitcore::unix_stream_server	ported
 mailmap.c	gitcore::mailmap	ported

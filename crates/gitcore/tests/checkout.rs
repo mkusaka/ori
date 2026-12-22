@@ -337,3 +337,246 @@ fn parallel_checkout() {
     pair.compare_with(".", &["checkout-index", "-a", "-f", "-u"], &env, "", &remove_files);
     pair.compare_with(".", &["checkout-index", "-a", "-f", "-u"], &[], "", &remove_files);
 }
+
+/// A small generator of pseudo-random numbers.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 20) as usize % n
+    }
+
+    fn pick<'a, T>(&mut self, of: &'a [T]) -> &'a T {
+        &of[self.below(of.len())]
+    }
+}
+
+/// Names of which some contain others, with neighbours in between.
+const NAMES: &[&str] =
+    &["a", "a/b", "a/b/c", "a-", "a/b-", "a0", "a/b0/x", "d/e", "d/f/g", "d/f/h", "d.x", "d", "z/deep/er", "z/y"];
+
+/// `git update-index --index-info` lines of a random tree.
+fn random_entries(random: &mut Random, blobs: &[String], links: bool) -> String {
+    let mut chosen: Vec<&str> = Vec::new();
+    for name in NAMES {
+        let clashes = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'));
+        if random.below(2) == 0 && !chosen.iter().any(|c| clashes(c, name) || clashes(name, c)) {
+            chosen.push(name);
+        }
+    }
+    chosen.iter().fold(String::new(), |mut out, name| {
+        // Mostly the same content, so that there is something to merge.
+        let blob = if random.below(3) == 0 { random.pick(blobs) } else { &blobs[0] };
+        let _ = match random.below(12) {
+            0 => writeln!(out, "100755 {blob}\t{name}"),
+            1 if links => writeln!(out, "120000 {blob}\t{name}"),
+            2 if links => writeln!(out, "160000 {}\t{name}", "1".repeat(blob.len())),
+            _ => writeln!(out, "100644 {blob}\t{name}"),
+        };
+        out
+    })
+}
+
+fn random_tree(repo: &Repo, random: &mut Random, blobs: &[String], links: bool) -> String {
+    let env = [("GIT_INDEX_FILE", ".git/scratch")];
+    let _ = std::fs::remove_file(repo.dir.join(".git/scratch"));
+    repo.git_with(&["update-index", "--index-info"], &env, random_entries(random, blobs, links).as_bytes());
+    let tree = String::from_utf8(repo.git_with(&["write-tree"], &env, b"")).unwrap();
+    tree.trim().to_owned()
+}
+
+fn blobs(repo: &Repo) -> Vec<String> {
+    let write = |content: &str| repo.git_with(&["hash-object", "-w", "--stdin"], &[], content.as_bytes());
+    ["one\n", "two\n", "three\n"].map(|c| String::from_utf8(write(c)).unwrap().trim().to_owned()).to_vec()
+}
+
+fn random_merges(name: &str, format: &str, seed: u64, sparse: &[&str]) {
+    let Some(pair) = Pair::new(name, format) else { return };
+    let repo = &pair.repo;
+    let mut random = Random(seed);
+    let blobs = blobs(repo);
+    if !sparse.is_empty() {
+        repo.git(&["config", "core.sparseCheckout", "true"]);
+        repo.git(&["config", "core.sparseCheckoutCone", if sparse.contains(&"/*") { "true" } else { "false" }]);
+        repo.write(".git/info/sparse-checkout", format!("{}\n", sparse.join("\n")));
+    }
+    repo.write(".git/info/exclude", "*0\n");
+    let mut succeeded = 0;
+    for _ in 0..20 {
+        let trees: Vec<String> = (0..3).map(|_| random_tree(repo, &mut random, &blobs, true)).collect();
+        // The second or third tree is the one that was checked out.
+        let count = 1 + random.below(3);
+        let head = if count == 1 { &trees[2] } else { &trees[count - 2] };
+        let changes: Vec<(usize, &str, usize)> =
+            (0..random.below(3)).map(|_| (random.below(6), *random.pick(NAMES), random.below(3))).collect();
+        let prepare = |repo: &Repo| {
+            repo.run("git", &["read-tree", "-m", "-u", head], &[], b"");
+            for (change, name, content) in &changes {
+                let path = repo.dir.join(name);
+                let content = ["one\n", "two\n", "new\n"][*content];
+                match change {
+                    0 | 1 => {
+                        let _ = std::fs::create_dir_all(path.parent().unwrap());
+                        let _ = std::fs::write(&path, content);
+                    }
+                    2 => _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir_all(&path)),
+                    3 => _ = repo.run("git", &["add", "-A"], &[], b""),
+                    4 => _ = repo.run("git", &["update-index", "--force-remove", name], &[], b""),
+                    _ => {
+                        let line = format!("0 {} 0\t{name}\n", "0".repeat(blobs[0].len()));
+                        let line = format!("{line}100644 {} 2\t{name}\n100644 {} 3\t{name}\n", blobs[0], blobs[1]);
+                        repo.run("git", &["update-index", "--index-info"], &[], line.as_bytes());
+                    }
+                }
+            }
+        };
+        let mode: &[&str] = match random.below(8) {
+            0 => &["-m"],
+            1 => &["-m", "-i"],
+            2 | 3 => &["--reset", "-u"],
+            4 if count == 1 => &["--prefix=d/new", "-u"],
+            5 => &["-m", "-u", "-v", "--aggressive"],
+            6 => &["-m", "--trivial", "-u"],
+            _ => &["-m", "-u"],
+        };
+        let trees: Vec<&str> = trees[..count].iter().map(String::as_str).collect();
+        let args = [&["read-tree"], mode, &trees].concat();
+        eprintln!("head {head}, {changes:?}, {args:?}");
+        succeeded += usize::from(pair.compare(&args, &prepare).printed.starts_with("Some(0)"));
+        if random.below(4) == 0 {
+            pair.compare(&[&["read-tree", "--debug-unpack", "-m"], &trees[..]].concat(), &prepare);
+        }
+    }
+    assert!((3..20).contains(&succeeded), "{succeeded} merges succeeded");
+}
+
+#[test]
+fn random_merges_sha1() {
+    random_merges("read-tree", "sha1", 0x1234_5678_9abc_def1, &[]);
+}
+
+#[test]
+fn random_merges_sha256() {
+    random_merges("read-tree", "sha256", 0xfeed_beef_dead_cafe, &[]);
+}
+
+#[test]
+fn random_merges_with_patterns() {
+    random_merges("read-tree-patterns", "sha1", 0x9e37_79b9_7f4a_7c15, &["a", "/d/*", "!g"]);
+}
+
+#[test]
+fn random_merges_in_cone_mode() {
+    random_merges("read-tree-cone", "sha1", 0x2545_f491_4f6c_dd1d, &["/*", "!/*/", "/a/", "!/a/*/", "/d/f/"]);
+}
+
+#[test]
+fn read_tree() {
+    let Some(pair) = Pair::new("read-tree-cases", "sha1") else { return };
+    let repo = &pair.repo;
+    let nothing = |_: &Repo| ();
+    for i in 0..30 {
+        write_old(repo, &format!("dir{}/sub/file{i}", i % 3), &format!("content {i}\n"));
+    }
+    write_old(repo, "top", "top\n");
+    write_old(repo, "sub/a", "a\n");
+    write_old(repo, "sub/b/c", "c\n");
+    let first = repo.commit("first", 1_700_000_000, 1_700_000_000);
+    write_old(repo, "top", "changed\n");
+    std::fs::remove_dir_all(repo.dir.join("dir1")).unwrap();
+    std::fs::remove_dir_all(repo.dir.join("sub")).unwrap();
+    write_old(repo, "sub", "a file now\n");
+    write_old(repo, "added/file", "added\n");
+    let second = repo.commit("second", 1_700_000_001, 1_700_000_001);
+    let second_tree = format!("{second}^{{tree}}");
+    let (first, second) = (first.as_str(), second.as_str());
+
+    for args in [
+        &["--empty"][..],
+        &[],
+        &["--empty", first],
+        &[first],
+        &["-m", first],
+        &["-m"],
+        &["-m", "--reset", first],
+        &["-u", first],
+        &["-i", first],
+        &["-m", "-u", "-i", first],
+        &["--prefix=/x", first],
+        &["--prefix=x/", first],
+        &["--prefix=x", "-u", first],
+        &["--prefix=top", "-u", first],
+        &["--prefix=added/", first],
+        &["-m", "-u", second, first],
+        &["-m", "-u", "-n", second, first],
+        &["-m", "-u", first, second],
+        &["-m", "-u", "--exclude-per-directory=.gitignore", second, first],
+        &["-m", "--exclude-per-directory=.gitignore", second, first],
+        &["-m", "-u", "--exclude-per-directory=x", second, first],
+        &["--reset", "-u", first],
+        &["--reset", "-u", "--super-prefix=outer/", first],
+        &["-m", "-u", "--super-prefix=outer/", "-q", first],
+        &["-m", first, second, second_tree.as_str()],
+        &["-m", "-u", first, first, second, second],
+        &["-m", "none"],
+        &["-m", "HEAD:top"],
+        &["-m", "--index-output=.git/other", first],
+        &["-h"],
+        &["-m", second, second, second, second, second, second, second, second, second],
+    ] {
+        pair.compare(&[&["read-tree"], args].concat(), &nothing);
+    }
+
+    // What must not be lost.
+    let dirty = |repo: &Repo| {
+        repo.write("top", "local\n");
+        repo.write("dir1/sub/file1", "untracked\n");
+        repo.write("dir0/sub/file0", "local\n");
+        repo.write("added/untracked", "x\n");
+    };
+    let ignored = |repo: &Repo| {
+        repo.write(".git/info/exclude", "file1\nuntracked\n");
+        dirty(repo);
+    };
+    let blocked = |repo: &Repo| {
+        std::fs::remove_dir_all(repo.dir.join("dir0")).unwrap();
+        repo.write("dir0", "a file\n");
+        symlink("dir2", repo.dir.join("dir1")).unwrap();
+        repo.write("x", "a file\n");
+    };
+    let conflicts = |repo: &Repo| {
+        let oid = repo.text(&["rev-parse", "HEAD:top"]);
+        let info =
+            format!("0 {} 0\ttop\n100644 {oid} 1\ttop\n100644 {oid} 3\ttop\n100644 {oid} 2\tdir1\n", "0".repeat(40));
+        repo.git_with(&["update-index", "--index-info"], &[], info.as_bytes());
+    };
+    for prepare in [&dirty as &dyn Fn(&Repo), &ignored, &blocked, &conflicts] {
+        for args in [
+            &["-m", "-u", second, first][..],
+            &["-m", second, first],
+            &["-m", "-i", second, first],
+            &["-m", "-u", first],
+            &["--reset", first],
+            &["--reset", "-u", first],
+            &["--reset", "-u", second],
+            &["-m", "-u", first, second, first],
+            &["-m", "-u", "--aggressive", first, second, first],
+            &["--prefix=x/", "-u", first],
+        ] {
+            pair.compare(&[&["read-tree"], args].concat(), prepare);
+        }
+    }
+
+    // The index keeps its form.
+    for form in [&["--split-index"][..], &["--index-version=4"], &["--index-version", "4", "--split-index"]] {
+        let prepare = |repo: &Repo| drop(repo.git(&[&["update-index"], form].concat()));
+        pair.compare(&["read-tree", "-m", "-u", second, first], &prepare);
+        pair.compare(&["read-tree", "--reset", "-u", first], &prepare);
+    }
+    let env = [("GIT_TEST_CHECKOUT_WORKERS", "3"), ("GIT_PROGRESS_DELAY", "0")];
+    pair.compare_with(".", &["read-tree", "-m", "-u", second, first], &env, "", &nothing);
+    pair.compare_with("dir0", &["read-tree", "-m", "-u", second, first], &[], "", &nothing);
+}
