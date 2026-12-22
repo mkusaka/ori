@@ -6,9 +6,13 @@
 
 use crate::command_list::*;
 use crate::parse_options::utf8_strwidth;
+use crate::parse_options::{opt_bool, parse_options};
+use crate::run_command::git_shell_path;
 use crate::stdio::puts;
 use crate::string_list::StringList;
 use crate::usage::b;
+use crate::version::{GIT_BUILT_FROM_COMMIT, GIT_VERSION};
+use std::cell::Cell;
 
 const COMMON_CATEGORIES: &[(u32, &str)] = &[
     (CAT_INIT, "start a working area (see also: git help tutorial)"),
@@ -196,6 +200,59 @@ impl Cmdnames {
     pub fn contains(&self, name: &[u8]) -> bool {
         self.names.iter().any(|c| c.name == name)
     }
+}
+
+/// `list_all_main_cmds()`
+pub fn list_all_main_cmds(_list: &mut StringList) {
+    die!("not ported: listing the programs in the exec path");
+}
+
+/// `list_all_other_cmds()`
+pub fn list_all_other_cmds(_list: &mut StringList) {
+    die!("not ported: listing the programs in the path");
+}
+
+/// `help_unknown_cmd()`: exits, or returns the command to run instead.
+pub fn help_unknown_cmd(cmd: &[u8]) -> Vec<u8> {
+    die!("not ported: looking for commands similar to '{}'", b(cmd));
+}
+
+/// `get_version_info()`. The format of this string should be kept stable for
+/// compatibility with external projects that rely on the output of "git version".
+pub fn get_version_info(buf: &mut Vec<u8>, show_build_options: bool) {
+    // Always show the version, even if other options are given.
+    addf!(*buf, "git version {}\n", GIT_VERSION);
+    if !show_build_options {
+        return;
+    }
+    let cpu = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { "arm64" } else { std::env::consts::ARCH };
+    addf!(*buf, "cpu: {}\n", cpu);
+    if GIT_BUILT_FROM_COMMIT.is_empty() {
+        addf!(*buf, "no commit associated with this build\n");
+    } else {
+        addf!(*buf, "built from commit: {}\n", GIT_BUILT_FROM_COMMIT);
+    }
+    addf!(*buf, "sizeof-long: {}\n", size_of::<libc::c_long>());
+    addf!(*buf, "sizeof-size_t: {}\n", size_of::<usize>());
+    addf!(*buf, "shell-path: {}\n", b(&git_shell_path()));
+    addf!(*buf, "rust: enabled\n");
+    addf!(*buf, "zlib: {}\n", crate::git_zlib::version());
+    addf!(*buf, "SHA-1: SHA1_DC\nSHA-256: RUST\n");
+    addf!(*buf, "default-ref-storage-format: files\ndefault-hash: sha1\n");
+}
+
+pub fn cmd_version(
+    mut args: Vec<Vec<u8>>,
+    prefix: Option<&'static [u8]>,
+    _repo: Option<&'static crate::repository::Repository>,
+) -> i32 {
+    let build_options = Cell::new(false);
+    let options = [opt_bool(0, "build-options", &build_options, "also print build options")];
+    parse_options(&mut args, prefix, &options, &["git version [--build-options]"], 0);
+    let mut buf = Vec::new();
+    get_version_info(&mut buf, build_options.get());
+    crate::stdio::stdout().write(&buf);
+    0
 }
 
 #[cfg(test)]
