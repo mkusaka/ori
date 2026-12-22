@@ -5,11 +5,12 @@
 //! keeps its window mapped, so that this is safe.
 
 use crate::bswap::{get_be32, get_be64};
+use crate::commit::list_iter;
 use crate::git_zlib::{GitZstream, Z_BUF_ERROR, Z_FINISH, Z_OK, Z_STREAM_END};
 use crate::hash::{HashAlgo, MAX_RAWSZ, ObjectId};
 use crate::hash_lookup::bsearch_hash;
 use crate::mmap::Mmap;
-use crate::object::ObjectType;
+use crate::object::{ObjectType, PARSE_OBJECT_SKIP_HASH_CHECK};
 use crate::object_file::git_open;
 use crate::odb::source_packed::OdbSourcePacked;
 use crate::odb::streaming::{OdbStream, StreamReader};
@@ -23,6 +24,7 @@ use crate::pack_revindex::RevindexEntry;
 use crate::patch_delta::{get_delta_hdr_size, patch_delta};
 use crate::repository::Repository;
 use crate::trace::TraceKey;
+use crate::tree_walk::TreeDesc;
 use crate::usage::{b, errno};
 use crate::wrapper::{access, close, fstat, pread_in_full, read_in_full, s_isreg, stat, unlink};
 use std::cell::{Cell, RefCell};
@@ -1544,9 +1546,36 @@ pub fn is_promisor_object(r: &'static Repository, oid: &ObjectId) -> bool {
     PROMISOR_OBJECTS.with_borrow(|set| set.as_ref().is_some_and(|set| set.contains(oid)))
 }
 
-/// Needs tree-walk.c and the parsers of all objects.
-fn add_promisor_object(_r: &'static Repository, oid: &ObjectId, _set: &mut OidSet) -> i32 {
-    die!("not ported: collecting what the promisor object {} refers to", oid)
+fn add_promisor_object(r: &'static Repository, oid: &ObjectId, set: &mut OidSet) -> i32 {
+    let parsed = r.lookup_object(oid).filter(|obj| obj.parsed());
+    let we_parsed_object = parsed.is_none();
+    let Some(obj) = parsed.or_else(|| r.parse_object_with_flags(oid, PARSE_OBJECT_SKIP_HASH_CHECK)) else { return 1 };
+    set.insert(*oid);
+
+    // If this is a tree, commit, or tag, the objects it refers
+    // to are also promisor objects. (Blobs refer to no objects.)
+    if let Some(tree) = obj.as_tree() {
+        let buffer = tree.buffer().unwrap_or_default();
+        // Error messages are given when packs are
+        // verified, so do not print any here.
+        let Some(mut desc) = TreeDesc::new_gently(oid.algo(), &buffer, 0) else { return 0 };
+        while let Some(entry) = desc.next_entry_gently() {
+            set.insert(entry.oid);
+        }
+        if we_parsed_object {
+            tree.free_buffer();
+        }
+    } else if let Some(commit) = obj.as_commit() {
+        if let Some(tree) = commit.tree_oid(r) {
+            set.insert(tree);
+        }
+        for parent in list_iter(commit.parents()) {
+            set.insert(parent.object.oid);
+        }
+    } else if let Some(tag) = obj.as_tag() {
+        set.insert(tag.tagged_oid());
+    }
+    0
 }
 
 /// `parse_pack_header_option()`: turns the argument of `--pack_header` into the

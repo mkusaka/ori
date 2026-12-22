@@ -4,6 +4,8 @@
 use crate::bswap::{get_be32, get_be64};
 use crate::csum_file::Hashfile;
 use crate::hash::HashAlgo;
+use crate::repository::the_repository;
+use crate::trace2;
 use std::ops::Range;
 
 pub const CHUNK_TOC_ENTRY_SIZE: usize = 4 + 8;
@@ -39,6 +41,8 @@ impl<D> ChunkWriter<D> {
 
     /// `write_chunkfile()`: writes the table of contents and all chunks.
     pub fn write(&self, f: &mut Hashfile, data: &mut D) -> i32 {
+        let r = Some(the_repository());
+        trace2::region_enter("chunkfile", "write", r);
         // Add the table of contents to the current offset
         let mut cur_offset = f.total() + ((self.chunks.len() + 1) * CHUNK_TOC_ENTRY_SIZE) as u64;
         for &(id, size, _) in &self.chunks {
@@ -54,6 +58,7 @@ impl<D> ChunkWriter<D> {
             let start_offset = f.total();
             let result = write(f, data);
             if result != 0 {
+                trace2::region_leave("chunkfile", "write", r);
                 return result;
             }
             let written = f.total() - start_offset;
@@ -61,6 +66,7 @@ impl<D> ChunkWriter<D> {
                 BUG!("expected to write {} bytes to chunk {:x}, but wrote {} instead", size, id, written);
             }
         }
+        trace2::region_leave("chunkfile", "write", r);
         0
     }
 }

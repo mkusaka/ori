@@ -117,7 +117,7 @@ oidtree.c	gitcore::oidtree	ported
 replace-object.c	gitcore::replace_object	ported
 statinfo.c	gitcore::statinfo	ported
 write-or-die.c	gitcore::write_or_die	ported
-packfile.c	gitcore::packfile	partial (promisor object names pending)
+packfile.c	gitcore::packfile	ported
 promisor-remote.c	gitcore::promisor_remote	pending (dies when needed)
 tree-walk.c	gitcore::tree_walk	ported (attribute pathspecs pending)
 shallow.c	gitcore::shallow	partial (shallow file and grafts)
@@ -174,3 +174,5 @@ pack-bitmap.c	gitcore::pack_bitmap	pending (only the checksum verification)
 tmp-objdir.c	gitcore::tmp_objdir	ported
 gpg-interface.c	gitcore::gpg_interface	ported
 commit-reach.c	gitcore::commit_reach	ported
+pack-write.c	gitcore::pack_write	ported
+pack-objects.c	gitcore::pack_objects	ported
