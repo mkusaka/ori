@@ -26,7 +26,7 @@ use gitcore::pack_write::{
     create_tmp_packfile, fixup_pack_header_footer, rename_tmp_packfile_idx, stage_tmp_packfiles, write_idx_file,
     write_rev_file,
 };
-use gitcore::packfile::repo_packs;
+use gitcore::packfile::{is_promisor_object, repo_packs};
 use gitcore::repository::Repository;
 use gitcore::string_list::StringList;
 use std::collections::BTreeMap;
@@ -114,6 +114,7 @@ fn worker() {
             }
             println!("> ok");
         }
+        "promisor" => oids.iter().for_each(|oid| println!("> {oid} {}", is_promisor_object(repo, oid))),
         "abbrev" => {
             for oid in &oids {
                 let len = odb.find_abbrev_len(oid, Some(4)).unwrap();
@@ -469,6 +470,55 @@ fn cruft_pack() {
     });
 }
 
+/// A pack for a fetch lacks bases, which index-pack adds at the end.
+#[test]
+fn thin_pack() {
+    formats(|repo| {
+        for args in [&[][..], &["--delta-base-offset"]] {
+            let args = [&["pack-objects", "--thin", "--stdout", "--revs", "-q"], args].concat();
+            let thin = repo.git_in(&args, b"main\n^main~20\n");
+            let before = repo.packs("pack");
+            repo.git_in(&["index-pack", "--stdin", "--fix-thin"], &thin);
+            assert_eq!(repo.packs("pack").len(), before.len() + 1);
+            compare(repo);
+            for path in ["pack", "idx", "rev"].iter().flat_map(|ext| repo.packs(ext)) {
+                if !before.contains(&path.with_extension("pack")) {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+        }
+    });
+}
+
+/// What the objects of a promisor pack refer to may be missing.
+#[test]
+fn promisor_objects() {
+    formats(|repo| {
+        repo.git(&["repack", "-adq"]);
+        let pack = repo.git_in(&["pack-objects", "--stdout", "--revs", "-q"], b"main~2\n^main~5\n");
+        for path in ["pack", "idx", "rev"].iter().flat_map(|ext| repo.packs(ext)) {
+            std::fs::remove_file(path).unwrap();
+        }
+        let promised = repo.git_in(&["index-pack", "--stdin", "--promisor"], &pack);
+        assert!(!promised.is_empty());
+        repo.git(&["config", "remote.origin.promisor", "true"]);
+        let packed = repo.git(&["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"]);
+        let expect: Vec<_> = packed.lines().map(|oid| format!("{oid} true\n")).collect();
+        assert_eq!(ori(repo, "promisor", packed.as_bytes()), expect.concat());
+        // The parent of the oldest commit is not here.
+        let commits = packed.lines().filter(|oid| repo.git(&["cat-file", "-t", oid]) == "commit\n");
+        let parents = commits.map(|oid| repo.git(&["cat-file", "commit", oid]));
+        let parents: Vec<String> = parents
+            .map(|text| text.lines().find_map(|l| l.strip_prefix("parent ")).unwrap().to_owned())
+            .filter(|oid| !packed.contains(oid))
+            .collect();
+        assert_eq!(parents.len(), 1);
+        let other = "1".repeat(parents[0].len());
+        let list = format!("{}\n{other}\n", parents[0]);
+        assert_eq!(ori(repo, "promisor", list.as_bytes()), format!("{} true\n{other} false\n", parents[0]));
+    });
+}
+
 fn upstream_info(repo: &Repo, list: &[u8]) -> (String, String) {
     let out = repo.try_git(&["cat-file", CHECK], list);
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -670,6 +720,12 @@ fn writes_the_same_multi_pack_index() {
             repo.git(&["repack", "-q"]);
             let some = repo.git(&["rev-parse", "main~5", "main~5^{tree}", branch]);
             repo.git_in(&["pack-objects", "-q", ".git/objects/pack/pack"], some.as_bytes());
+        }
+        // The newest pack that has an object is used: the small ones are not needed.
+        for path in repo.packs("pack") {
+            let file = std::fs::File::open(&path).unwrap();
+            let when = 1_600_000_000 + file.metadata().unwrap().len();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(when)).unwrap();
         }
         let names: Vec<String> =
             repo.packs("idx").iter().map(|p| p.file_name().unwrap().to_str().unwrap().to_owned()).collect();
