@@ -1,5 +1,6 @@
 //! Resolved conflicts that can be recreated. Ported from resolve-undo.c.
 
+use crate::dir::match_pathspec;
 use crate::hash::{HashAlgo, ObjectId};
 use crate::parse::strtoumax;
 use crate::pathspec::Pathspec;
@@ -130,7 +131,7 @@ impl IndexState {
         self.ensure_full_index();
         let mut list = self.resolve_undo.take().unwrap_or_default();
         list.for_each(|item| {
-            if item.util.is_some() && match_pathspec(self, pathspec, &item.string, 0, None, false) {
+            if item.util.is_some() && match_pathspec(Some(self), pathspec, &item.string, 0, None, false) != 0 {
                 if let Some(ru) = item.util.take() {
                     self.unmerge_entry(&item.string, &ru, ce_flags);
                 }

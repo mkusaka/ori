@@ -98,7 +98,6 @@ pub mod parse_options;
 pub mod parse_options_cb;
 pub mod patch_delta;
 pub mod pathspec;
-pub mod pending;
 pub mod pkt_line;
 pub mod precompose_utf8;
 pub mod preload_index;

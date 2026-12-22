@@ -3,7 +3,7 @@
 
 use crate::attr::{AttrValue, StaticAttrCheck};
 use crate::config::{git_config_bool, git_config_string, parse_config_key};
-use crate::pending::IndexState;
+use crate::read_cache::IndexState;
 use crate::regex::{REG_EXTENDED, REG_ICASE, RegMatch, Regex};
 use crate::repository::Repository;
 use std::cell::RefCell;

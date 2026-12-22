@@ -1,11 +1,14 @@
 //! Reading and writing the index file; the second half of read-cache.c.
 
-use super::pending::{read_untracked_extension, write_untracked_extension};
 use super::*;
 use crate::cache_tree::{cache_tree_read, cache_tree_write};
 use crate::csum_file::{CSUM_FSYNC, CSUM_HASH_IN_STREAM, Hashfile};
 use crate::date::approxidate;
 use crate::dir::read_dir;
+use crate::dir::{
+    add_untracked_cache, read_untracked_extension, remove_untracked_cache, untracked_cache_invalidate_stale_dirs,
+    write_untracked_extension,
+};
 use crate::environment::{FSYNC_COMPONENT_INDEX, Text};
 use crate::fsmonitor::{FsmonitorExtension, read_fsmonitor_extension};
 use crate::hash::{HashAlgo, HashCtx};
@@ -588,8 +591,8 @@ impl IndexState {
         let r = the_repository();
         let setting = r.settings().core_untracked_cache;
         match setting {
-            UntrackedCacheSetting::Remove => self.remove_untracked_cache(),
-            UntrackedCacheSetting::Write => self.add_untracked_cache(),
+            UntrackedCacheSetting::Remove => remove_untracked_cache(self),
+            UntrackedCacheSetting::Write => add_untracked_cache(self),
             // Either an explicit "core.untrackedCache=keep", the default if
             // "core.untrackedCache" isn't configured, or a fallback on an
             // unknown "core.untrackedCache" value.
@@ -616,7 +619,9 @@ impl IndexState {
             Extension::Tree(tree) => *self.cache_tree.borrow_mut() = tree,
             Extension::ResolveUndo(list) => *self.resolve_undo.borrow_mut() = list,
             Extension::Link(link) => self.apply_link_extension(link),
-            Extension::Untracked(range) => *self.untracked.borrow_mut() = read_untracked_extension(&map[range]),
+            Extension::Untracked(range) => {
+                *self.untracked.borrow_mut() = read_untracked_extension(&map[range], self.repo.hash_algo()).map(Rc::new)
+            }
             Extension::Fsmonitor(fsmonitor) => self.apply_fsmonitor_extension(fsmonitor),
             Extension::SparseDirectories => self.sparse_index.set(SparseIndexMode::Collapsed),
         }
@@ -1000,12 +1005,12 @@ impl IndexState {
             // commands trust even when this command did not look for untracked
             // files.
             if with_fsmonitor && self.untracked.borrow().as_ref().is_some_and(|u| !u.use_fsmonitor.get()) {
-                let nr = self.untracked_cache_invalidate_stale_dirs();
-                trace2::data_intmax("index", Some(self.repo), "extension/untr/invalidated", nr.into());
+                let nr = untracked_cache_invalidate_stale_dirs(self) as i64;
+                trace2::data_intmax("index", Some(self.repo), "extension/untr/invalidated", nr);
             }
             sb.clear();
             if let Some(untracked) = &*self.untracked.borrow() {
-                write_untracked_extension(&mut sb, untracked);
+                write_untracked_extension(&mut sb, untracked, self.repo.hash_algo());
             }
             write_extension(&mut f, eoie.as_mut(), b"UNTR", &sb);
         }

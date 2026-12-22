@@ -59,7 +59,7 @@ refs.c	gitcore::refs	ported (submodules by name pending)
 odb.c	gitcore::odb	ported
 object-name.c	gitcore::object_name	ported (index entries, upstream branches of remote.c and descriptions of ambiguous commits pending)
 object.c	gitcore::object	ported
-dir.c	gitcore::dir	ported (index lookups wait for read-cache.c; nested submodules in connect_work_tree_and_git_dir() for submodule-config.c)
+dir.c	gitcore::dir	ported (nested submodules in connect_work_tree_and_git_dir() for submodule-config.c)
 reftable/basics.c	gitcore::reftable::basics	ported
 reftable/block.c	gitcore::reftable::block	ported
 reftable/blocksource.c	gitcore::reftable::blocksource	ported
@@ -121,7 +121,7 @@ packfile.c	gitcore::packfile	ported
 promisor-remote.c	gitcore::promisor_remote	pending (dies when needed)
 tree-walk.c	gitcore::tree_walk	ported (attribute pathspecs pending)
 shallow.c	gitcore::shallow	partial (shallow file and grafts)
-pathspec.c	gitcore::pathspec	ported (index lookups wait for read-cache.c)
+pathspec.c	gitcore::pathspec	ported
 alias.c	gitcore::alias	ported
 pager.c	gitcore::pager	ported
 common-init.c	gitcore::common_init	ported
@@ -178,22 +178,22 @@ pack-write.c	gitcore::pack_write	ported
 pack-objects.c	gitcore::pack_objects	ported
 pkt-line.c	gitcore::pkt_line	ported (demultiplex_sideband() dies until sideband.c is ported)
 sub-process.c	gitcore::sub_process	ported
-attr.c	gitcore::attr	ported (index lookups wait for read-cache.c)
-convert.c	gitcore::convert	ported (index lookups wait for read-cache.c)
+attr.c	gitcore::attr	ported
+convert.c	gitcore::convert	ported
 merge-ll.c	gitcore::merge_ll	ported
 userdiff.c	gitcore::userdiff	ported (textconv caching waits for notes-cache.c)
 reflog.c	gitcore::reflog	ported
 refspec.c	gitcore::refspec	ported (apply_negative_refspecs() waits for remote.c)
 pack-refs.c	gitcore::pack_refs	ported
 mailmap.c	gitcore::mailmap	ported
-read-cache.c	gitcore::read_cache, gitcore::read_cache::disk	partial (adding from the working tree waits for index_fd; repo_index_has_changes, overlay_tree_on_index and add_files_to_cache pending)
+read-cache.c	gitcore::read_cache, gitcore::read_cache::disk	partial (repo_index_has_changes, overlay_tree_on_index and add_files_to_cache pending)
 read-cache-ll.h	gitcore::read_cache, gitcore::cache_entry	ported
 cache-tree.c	gitcore::cache_tree	ported (updating waits for object transactions)
 split-index.c	gitcore::split_index	ported
 name-hash.c	gitcore::name_hash	ported
 resolve-undo.c	gitcore::resolve_undo	ported
 preload-index.c	gitcore::preload_index	ported
-sparse-index.c	gitcore::sparse_index	partial (waits for the sparse-checkout patterns of dir.c)
+sparse-index.c	gitcore::sparse_index	ported (updating the cache tree waits for object transactions)
 fsmonitor.c	gitcore::fsmonitor	ported
 fsmonitor-settings.c	gitcore::fsmonitor_settings	ported
 fsmonitor-ipc.c	gitcore::fsmonitor_ipc	partial (queries pending)
