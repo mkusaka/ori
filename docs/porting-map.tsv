@@ -158,3 +158,4 @@ trace2/tr2_tls.c	gitcore::trace2::tr2_tls	ported
 trace2/tr2_tmr.c	gitcore::trace2::tr2_tmr	ported
 compat/darwin/procinfo.c	gitcore::procinfo	ported
 compat/linux/procinfo.c	gitcore::procinfo	ported
+commit-reach.c	gitcore::commit_reach	ported

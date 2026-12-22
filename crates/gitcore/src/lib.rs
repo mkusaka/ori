@@ -31,6 +31,7 @@ pub mod column;
 pub mod command_list;
 pub mod commit;
 pub mod commit_graph;
+pub mod commit_reach;
 pub mod commit_slab;
 pub mod common_init;
 pub mod config;
