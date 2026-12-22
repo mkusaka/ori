@@ -354,6 +354,12 @@ pub fn adler32(adler: u32, data: &[u8]) -> u32 {
     checksum(adler, data, z::adler32)
 }
 
+/// The version of the zlib library.
+pub fn version() -> String {
+    // SAFETY: returns a static NUL-terminated string.
+    unsafe { std::ffi::CStr::from_ptr(libz_sys::zlibVersion()) }.to_string_lossy().into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

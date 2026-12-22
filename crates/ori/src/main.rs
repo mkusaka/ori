@@ -1,3 +1,3 @@
 fn main() {
-    gitcore::die!("no commands have been ported yet");
+    gitcore::common_init::run(gitcore::git::cmd_main);
 }
