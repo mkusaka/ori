@@ -34,7 +34,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("string-list", cmd_string_list),
     ("trace2", trace2::cmd_trace2),
     ("update-ref", refs::cmd_update_ref),
-    ("worktree-list", refs::cmd_worktree_list),
+    ("worktree", refs::cmd_worktree),
 ];
 
 /// t/helper/test-string-list.c

@@ -166,15 +166,20 @@ struct UpdateRef {
 }
 
 fn print_rejected_refs(r: &RejectedUpdate<'_>) {
-    if !r.details.is_empty() {
-        error!("{}", b(r.details));
+    print_rejected(r.refname, (r.new_oid, r.new_target), (r.old_oid, r.old_target), r.err, r.details);
+}
+
+type Value<'a> = (Option<&'a ObjectId>, Option<&'a [u8]>);
+
+fn print_rejected(refname: &[u8], new: Value<'_>, old: Value<'_>, err: RefTransactionError, details: &[u8]) {
+    if !details.is_empty() {
+        error!("{}", b(details));
     }
-    let value = |oid: Option<&ObjectId>, target: Option<&[u8]>| match oid {
+    let value = |(oid, target): Value<'_>| match oid {
         Some(oid) => oid.to_string().into_bytes(),
         None => target.unwrap_or(b"(null)").to_vec(),
     };
-    let (new, old) = (value(r.new_oid, r.new_target), value(r.old_oid, r.old_target));
-    printf!("rejected {} {} {} {}\n", b(r.refname), b(&new), b(&old), r.err.msg());
+    printf!("rejected {} {} {} {}\n", b(refname), b(&value(new)), b(&value(old)), err.msg());
 }
 
 impl UpdateRef {
@@ -226,8 +231,14 @@ impl UpdateRef {
         match ret {
             Ok(()) => {}
             Err(e) if e != RefTransactionError::Generic && self.allow_update_failures => {
-                error!("{}", b(&err));
-                printf!("rejected {} {}\n", b(refname), e.msg());
+                // The builtin passes the values to show the wrong way round.
+                let (new, old) = match command {
+                    "update" => ((Some(new_oid()), None), (old_oid(1), None)),
+                    "create" => ((Some(new_oid()), None), (None, None)),
+                    "symref-update" => ((None, args.get(2).copied()), (None, Some(args[0]))),
+                    _ => ((None, None), (None, Some(args[0]))),
+                };
+                print_rejected(refname, (new.0.as_ref(), new.1), (old.0.as_ref(), old.1), e, &err);
             }
             Err(_) => die!("{}", b(&err)),
         }
@@ -317,7 +328,7 @@ pub fn cmd_update_ref(args: &mut Vec<Vec<u8>>) -> i32 {
 pub fn cmd_pack_refs(args: &mut Vec<Vec<u8>>) -> i32 {
     let prefix = setup::setup_git_directory(the_repository());
     let usage = concat!("git pack-refs ", pack_refs_opts!());
-    pack_refs::pack_refs_core(args[1..].to_vec(), prefix, the_repository(), &[usage])
+    pack_refs::pack_refs_core(std::mem::take(args), prefix, the_repository(), &[usage])
 }
 
 struct Reporter;
@@ -442,7 +453,7 @@ pub fn cmd_reflog(args: &mut Vec<Vec<u8>>) -> i32 {
 }
 
 /// `git worktree list --porcelain`
-pub fn cmd_worktree_list(_: &mut Vec<Vec<u8>>) -> i32 {
+pub fn cmd_worktree(_: &mut Vec<Vec<u8>>) -> i32 {
     let repo = the_repository();
     setup::setup_git_directory(repo);
     for wt in &get_worktrees(repo) {
@@ -470,5 +481,5 @@ pub fn cmd_worktree_list(_: &mut Vec<Vec<u8>>) -> i32 {
 
 /// `git init -b main [args]`
 pub fn cmd_init(args: &mut Vec<Vec<u8>>) -> i32 {
-    gitcore::builtin::init_db::cmd_init_db(args[1..].to_vec(), None, None)
+    gitcore::builtin::init_db::cmd_init_db(std::mem::take(args), None, None)
 }

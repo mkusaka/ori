@@ -1971,6 +1971,9 @@ fn for_each_line_reverse(fd: i32, refname: &[u8], f: &mut dyn FnMut(&[u8]) -> i3
         buf.truncate(end);
         rest = buf;
     }
+    if rest == b"\n" && st.st_size > 1 {
+        BUG!("reverse reflog parser had leftover data");
+    }
     if rest.is_empty() { 0 } else { f(&rest) }
 }
 
