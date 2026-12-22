@@ -563,6 +563,62 @@ pub fn upgrade_repository_format(repo: &'static Repository, target_version: i32)
     1
 }
 
+/// Writes the formats of a new or, with `reinit`, a changed repository to its
+/// configuration. `hash_algo` is `None` if it is not known yet.
+pub fn initialize_repository_version(
+    repo: &'static Repository,
+    hash_algo: Option<HashAlgo>,
+    ref_storage_format: RefStorageFormat,
+    object_storage_format: ObjectStorageFormat,
+    reinit: bool,
+) {
+    use crate::config::{repo_config_set, repo_config_set_gently};
+    let ref_payload = repo.ref_storage_payload.get();
+    let object_payload = repo.object_storage_payload.get();
+    // The version is 1 when the format of the references is unknown. This is on
+    // purpose so that git-clone can add the correct object format. It adjusts
+    // the version once it has learned about the format of the remote.
+    let mut target_version = 0;
+    if hash_algo != Some(HashAlgo::Sha1)
+        || ref_storage_format != RefStorageFormat::Files
+        || ref_payload.is_some()
+        || object_storage_format != ObjectStorageFormat::Files
+        || object_payload.is_some()
+    {
+        target_version = 1;
+    }
+    let set_extension = |key: &str, value: Option<Vec<u8>>| {
+        if let Some(value) = value {
+            repo_config_set(repo, key.as_bytes(), Some(&value));
+        } else if reinit {
+            repo_config_set_gently(repo, key.as_bytes(), None);
+        }
+    };
+    let uri = |name: &str, payload: Option<&[u8]>, default: bool| match payload {
+        Some(payload) => Some(xstrfmt!("{}://{}", name, b(payload))),
+        None => (!default).then(|| name.as_bytes().to_vec()),
+    };
+    let hash_name = hash_algo.filter(|a| *a != HashAlgo::Sha1).map(|a| a.name().as_bytes().to_vec());
+    set_extension("extensions.objectformat", hash_name);
+    let default = ref_storage_format == RefStorageFormat::Files;
+    set_extension("extensions.refstorage", uri(ref_storage_format.name(), ref_payload, default));
+    let default = object_storage_format == ObjectStorageFormat::Files;
+    set_extension("extensions.objectstorage", uri(object_storage_format.name(), object_payload, default));
+    if reinit {
+        let mut format = RepositoryFormat::default();
+        format.read(&crate::path::repo_common_path(repo, "config"));
+        if !format.v1_only_extensions.is_empty() {
+            target_version = 1;
+        }
+    }
+    if repo.config_get_bool("init.defaultsubmodulepathconfig") == Some(true) {
+        // This extension requires at least version 1.
+        target_version = 1;
+        repo_config_set(repo, b"extensions.submodulepathconfig", Some(b"true"));
+    }
+    repo_config_set(repo, b"core.repositoryformatversion", Some(&xstrfmt!("{}", target_version)));
+}
+
 /// `READ_GITFILE_ERR_*`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GitfileError {

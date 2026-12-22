@@ -24,6 +24,7 @@ use crate::object_file::{
 use crate::oidtree::OidTree;
 use crate::path::{adjust_shared_perm, safe_create_dir_in_gitdir};
 use crate::progress::start_progress;
+use crate::repository::Repository;
 use crate::usage::{b, errno};
 use crate::wrapper::{close, fstat, git_mkstemps_mode, lstat, mkdir, unlink_or_warn, write_in_full};
 use crate::write_or_die::{batch_fsync_enabled, fsync_component_or_die, fsync_or_die};
@@ -35,7 +36,7 @@ pub struct OdbSourceLoose {
     base: SourceBase,
     /// The names in the subdirectories that have been read. Inaccurate because of
     /// races, so only for `OBJECT_INFO_QUICK` and unique abbreviations.
-    cache: RefCell<OidTree<()>>,
+    pub(crate) cache: RefCell<OidTree<()>>,
     subdir_seen: RefCell<[bool; 256]>,
     /// Map between object names for loose objects.
     pub map: RefCell<Option<LooseObjectMap>>,
@@ -73,6 +74,14 @@ impl OdbSourceLoose {
         loose.base.track_path();
         loose_object_map_load(loose);
         loose
+    }
+
+    pub fn repo(&self) -> &'static Repository {
+        self.base.odb.repo
+    }
+
+    pub fn path(&self) -> &'static [u8] {
+        self.base.path()
     }
 
     /// `odb_loose_path()`
