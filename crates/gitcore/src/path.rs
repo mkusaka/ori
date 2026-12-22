@@ -568,6 +568,17 @@ fn home_of(username: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// `dirname(3)`
+pub fn dirname(path: &[u8]) -> &[u8] {
+    let path = &path[..path.iter().rposition(|&c| c != b'/').map_or(path.len().min(1), |i| i + 1)];
+    let Some(slash) = path.iter().rposition(|&c| c == b'/') else { return b"." };
+    let dir = &path[..slash];
+    match dir.iter().rposition(|&c| c != b'/') {
+        Some(i) => &dir[..=i],
+        None => b"/",
+    }
+}
+
 /// Expands `~`, `~user` and `%(prefix)/` at the start of a path.
 pub fn interpolate_path(path: &[u8], real_home: bool) -> Option<Vec<u8>> {
     if let Some(rest) = path.strip_prefix(b"%(prefix)/") {
@@ -704,6 +715,13 @@ pub fn safe_create_file_with_leading_directories(repo: &'static Repository, path
 /// `file_exists()` from dir.c.
 pub fn file_exists(path: &[u8]) -> bool {
     lstat(path).is_some()
+}
+
+pub fn repo_file_exists(repo: &'static Repository, path: &[u8]) -> bool {
+    if !repo.is_the_repository() {
+        BUG!("do not know how to check file existence in arbitrary repo");
+    }
+    file_exists(path)
 }
 
 #[cfg(test)]

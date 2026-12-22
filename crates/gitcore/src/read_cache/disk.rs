@@ -1,0 +1,1243 @@
+//! Reading and writing the index file; the second half of read-cache.c.
+
+use super::*;
+use crate::cache_tree::{cache_tree_read, cache_tree_write};
+use crate::csum_file::{CSUM_FSYNC, CSUM_HASH_IN_STREAM, Hashfile};
+use crate::date::approxidate;
+use crate::dir::read_dir;
+use crate::dir::{
+    add_untracked_cache, read_untracked_extension, remove_untracked_cache, untracked_cache_invalidate_stale_dirs,
+    write_untracked_extension,
+};
+use crate::environment::{FSYNC_COMPONENT_INDEX, Text};
+use crate::fsmonitor::{FsmonitorExtension, read_fsmonitor_extension};
+use crate::hash::{HashAlgo, HashCtx};
+use crate::hook::run_hooks_l;
+use crate::mmap::Mmap;
+use crate::object_file::check_and_freshen_file;
+use crate::parse::git_env_bool;
+use crate::path::{adjust_shared_perm, dirname, file_exists, repo_git_path};
+use crate::repository::UntrackedCacheSetting;
+use crate::resolve_undo::{resolve_undo_read, resolve_undo_write};
+use crate::split_index::{LinkExtension, read_link_extension};
+use crate::tempfile::{Tempfile, mks_tempfile_sm};
+use crate::thread_utils::online_cpus;
+use crate::trace::{getnanotime, performance_enter, performance_fl};
+use crate::trace2;
+use crate::varint::{decode_varint, encode_varint};
+use crate::wrapper::{close, fstat, open, pread_in_full, stat, unlink};
+use std::ops::Range;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::thread::{Builder, scope};
+
+/// Mask for the name length in the flags of an entry in the file.
+const CE_NAMEMASK: u32 = 0x0fff;
+
+const CACHE_SIGNATURE: &[u8; 4] = b"DIRC";
+const HEADER_LEN: usize = 12;
+const INDEX_FORMAT_LB: u32 = 2;
+const INDEX_FORMAT_UB: u32 = 4;
+const INDEX_FORMAT_DEFAULT: u32 = 3;
+
+/// Where the object name of an entry in the file starts, after the stat data.
+const ONDISK_DATA: usize = 40;
+
+/// Changes that can be kept in `$GIT_DIR/index` (basically all extensions).
+const EXTMASK: u32 = RESOLVE_UNDO_CHANGED
+    | CACHE_TREE_CHANGED
+    | CE_ENTRY_ADDED
+    | CE_ENTRY_REMOVED
+    | CE_ENTRY_CHANGED
+    | SPLIT_INDEX_ORDERED
+    | UNTRACKED_CHANGED
+    | FSMONITOR_CHANGED;
+
+/// We cap the parallelism to online_cpus() threads, and we want to have at
+/// least 10000 cache entries per thread for it to be worth starting a thread.
+const THREAD_COST: usize = 10000;
+
+const CORRUPT: &str = "index file corrupt";
+
+/// Commit the lock after writing.
+pub const COMMIT_LOCK: u32 = 1 << 0;
+/// Write nothing if the index is unchanged.
+pub const SKIP_IF_UNCHANGED: u32 = 1 << 1;
+
+// enum write_extensions
+const WRITE_NO_EXTENSION: u32 = 0;
+const WRITE_SPLIT_INDEX_EXTENSION: u32 = 1 << 0;
+const WRITE_CACHE_TREE_EXTENSION: u32 = 1 << 1;
+const WRITE_RESOLVE_UNDO_EXTENSION: u32 = 1 << 2;
+const WRITE_UNTRACKED_CACHE_EXTENSION: u32 = 1 << 3;
+const WRITE_FSMONITOR_EXTENSION: u32 = 1 << 4;
+const WRITE_ALL_EXTENSIONS: u32 = !0;
+
+/// Allow fsck to force verification of the index checksum.
+pub static VERIFY_INDEX_CHECKSUM: AtomicBool = AtomicBool::new(false);
+/// Allow fsck to force verification of the cache entry order.
+pub static VERIFY_CE_ORDER: AtomicBool = AtomicBool::new(false);
+
+static ALTERNATE_INDEX_OUTPUT: Text = Text::new();
+
+/// `set_alternate_index_output()`
+pub fn set_alternate_index_output(name: Option<&[u8]>) {
+    ALTERNATE_INDEX_OUTPUT.set(name.map(<[u8]>::to_vec));
+}
+
+/// Reads at an offset that is known to be inside of the file.
+fn be32(map: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes([map[offset], map[offset + 1], map[offset + 2], map[offset + 3]])
+}
+
+fn be16(map: &[u8], offset: usize) -> u32 {
+    u32::from(map[offset]) << 8 | u32::from(map[offset + 1])
+}
+
+fn strtoul_all(s: &[u8]) -> Option<u32> {
+    let (value, used) = crate::parse::strtoumax(s, 10);
+    (used == s.len()).then_some(value as u32)
+}
+
+fn get_index_format_default(r: &'static Repository) -> u32 {
+    let valid = |v: &u32| (INDEX_FORMAT_LB..=INDEX_FORMAT_UB).contains(v);
+    if let Some(env) = crate::wrapper::getenv("GIT_INDEX_VERSION") {
+        return strtoul_all(&env).filter(valid).unwrap_or_else(|| {
+            warning!("GIT_INDEX_VERSION set, but the value is invalid.\nUsing version {}", INDEX_FORMAT_DEFAULT);
+            INDEX_FORMAT_DEFAULT
+        });
+    }
+    let configured = r.settings().index_version;
+    let version = if configured >= 0 { configured as u32 } else { INDEX_FORMAT_DEFAULT };
+    if !valid(&version) {
+        warning!("index.version set, but the value is invalid.\nUsing version {}", INDEX_FORMAT_DEFAULT);
+        return INDEX_FORMAT_DEFAULT;
+    }
+    version
+}
+
+fn verify_hdr(map: &[u8], algo: HashAlgo) -> bool {
+    if &map[..4] != CACHE_SIGNATURE {
+        // As stored, not converted from network byte order
+        error!("bad signature 0x{:08x}", u32::from_ne_bytes([map[0], map[1], map[2], map[3]]));
+        return false;
+    }
+    let version = be32(map, 4);
+    if !(INDEX_FORMAT_LB..=INDEX_FORMAT_UB).contains(&version) {
+        error!("bad index version {}", version as i32);
+        return false;
+    }
+    if !VERIFY_INDEX_CHECKSUM.load(Relaxed) {
+        return true;
+    }
+    let (data, checksum) = map.split_at(map.len() - algo.rawsz());
+    let checksum = ObjectId::from_raw(checksum, algo);
+    if checksum.is_null() {
+        return true;
+    }
+    let mut c = HashCtx::new(algo);
+    c.update(data);
+    if c.finish() != checksum {
+        error!("bad index file sha1 signature");
+        return false;
+    }
+    true
+}
+
+/// A parsed extension. Extensions may be parsed by another thread, but only
+/// change the index on the main thread, in the order of the file.
+enum Extension {
+    Tree(Option<Box<CacheTree>>),
+    ResolveUndo(Option<ResolveUndo>),
+    Link(LinkExtension),
+    Untracked(Range<usize>),
+    Fsmonitor(FsmonitorExtension),
+    SparseDirectories,
+}
+
+/// `read_index_extension()`; `None` on a fatal error.
+fn read_index_extension(
+    map: &[u8],
+    name: &[u8],
+    data: Range<usize>,
+    algo: HashAlgo,
+    out: &mut Vec<Extension>,
+) -> Option<()> {
+    let bytes = &map[data.clone()];
+    out.push(match name {
+        b"TREE" => Extension::Tree(cache_tree_read(bytes, algo)),
+        b"REUC" => Extension::ResolveUndo(resolve_undo_read(bytes, algo)),
+        b"link" => Extension::Link(read_link_extension(bytes, algo)?),
+        b"UNTR" => Extension::Untracked(data),
+        b"FSMN" => Extension::Fsmonitor(read_fsmonitor_extension(bytes)),
+        // already handled in read_file()
+        b"EOIE" | b"IEOT" => return Some(()),
+        // no content, only an indicator
+        b"sdir" => Extension::SparseDirectories,
+        _ => {
+            if !name[0].is_ascii_uppercase() {
+                error!("index uses {} extension, which we do not understand", b(name));
+                return None;
+            }
+            eprintf!("ignoring {} extension\n", b(name));
+            return Some(());
+        }
+    });
+    Some(())
+}
+
+fn load_index_extensions(map: &[u8], algo: HashAlgo, mut offset: usize) -> Option<Vec<Extension>> {
+    let mut out = Vec::new();
+    while offset <= map.len() - algo.rawsz() - 8 {
+        // After an array of active_nr index entries, there can be arbitrary
+        // number of extended sections, each of which is prefixed with extension
+        // name (4-byte) and section length in 4-byte network byte order.
+        let size = be32(map, offset + 4) as usize;
+        let start = offset + 8;
+        // C reads past the end of the mapping when the size is wrong.
+        read_index_extension(map, &map[offset..offset + 4], start..map.len().min(start + size), algo, &mut out)?;
+        offset = start + size;
+    }
+    Some(out)
+}
+
+/// `create_from_disk()`: parses the entry at `start` and returns its size.
+///
+/// Entries that do not lie within the file or whose name is not terminated are
+/// refused, where C has undefined behaviour.
+fn create_from_disk(
+    out: &mut SendEntries,
+    map: &[u8],
+    version: u32,
+    algo: HashAlgo,
+    start: usize,
+    first_in_block: bool,
+) -> Result<usize, String> {
+    let corrupt = || CORRUPT.to_owned();
+    let ondisk = map.get(start..).ok_or_else(corrupt)?;
+    let flagsp = ONDISK_DATA + algo.rawsz();
+    if ondisk.len() < flagsp + 4 {
+        return Err(corrupt());
+    }
+    let mut name = flagsp + 2;
+    // On-disk flags are just 16 bits
+    let mut flags = be16(ondisk, flagsp);
+    let len = (flags & CE_NAMEMASK) as usize;
+    if flags & CE_EXTENDED != 0 {
+        let extended = be16(ondisk, name) << 16;
+        // We do not yet understand any bit out of CE_EXTENDED_FLAGS
+        if extended & !CE_EXTENDED_FLAGS != 0 {
+            return Err(format!("unknown index entry format 0x{extended:08x}"));
+        }
+        flags |= extended;
+        name += 2;
+    }
+
+    // Adjacent cache entries tend to share the leading paths, so it makes sense
+    // to only store the differences in later entries.  In the v4 on-disk format
+    // of the index, each on-disk cache entry stores the number of bytes to be
+    // stripped from the end of the previous name, and the bytes to append to the
+    // result, to come up with its name.
+    let mut copy_len = 0;
+    if version == 4 {
+        let mut rest = &ondisk[name..];
+        let strip_len = decode_varint(&mut rest);
+        name = ondisk.len() - rest.len();
+        // If we're at the beginning of a block, ignore the previous name
+        if let Some(previous) = out.last().filter(|_| !first_in_block) {
+            copy_len = usize::try_from(strip_len)
+                .ok()
+                .and_then(|strip_len| previous.namelen().checked_sub(strip_len))
+                .ok_or_else(|| {
+                    // The message is reported as text by the main thread.
+                    let near = String::from_utf8_lossy(previous.name());
+                    format!("malformed name field in the index, near path '{near}'")
+                })?;
+        }
+    }
+
+    let rest = &ondisk[name..];
+    let suffix_len = if len == CE_NAMEMASK as usize {
+        rest.iter().position(|&c| c == 0).ok_or_else(corrupt)?
+    } else {
+        len.checked_sub(copy_len).filter(|&n| rest.get(n) == Some(&0)).ok_or_else(corrupt)?
+    };
+
+    let ce = out.alloc_after(algo.null_oid(), copy_len, &rest[..suffix_len]);
+    let field = |i: usize| be32(ondisk, 4 * i);
+    ce.stat_data.set(StatData {
+        ctime_sec: field(0),
+        ctime_nsec: field(1),
+        mtime_sec: field(2),
+        mtime_nsec: field(3),
+        dev: field(4),
+        ino: field(5),
+        uid: field(7),
+        gid: field(8),
+        size: field(9),
+    });
+    ce.set_mode(field(6));
+    ce.replace_flags(flags & !CE_NAMEMASK);
+    ce.set_oid(&ObjectId::from_raw(&ondisk[ONDISK_DATA..flagsp], algo));
+
+    // The names of older versions are padded with one to eight NUL bytes.
+    Ok(if version == 4 { name + suffix_len + 1 } else { (name + suffix_len + 8) & !7 })
+}
+
+/// `load_cache_entry_block()`: returns the end of the entries.
+fn load_cache_entry_block(
+    out: &mut SendEntries,
+    map: &[u8],
+    version: u32,
+    algo: HashAlgo,
+    mut offset: usize,
+    nr: usize,
+) -> Result<usize, String> {
+    for i in 0..nr {
+        offset += create_from_disk(out, map, version, algo, offset, i == 0)?;
+    }
+    Ok(offset)
+}
+
+/// The space for `nr` entries, unless the file is too small to hold them.
+fn entries_with_capacity(map: &[u8], algo: HashAlgo, nr: usize) -> SendEntries {
+    SendEntries::with_capacity(nr.min(map.len() / (ONDISK_DATA + algo.rawsz() + 2)))
+}
+
+/// A block of an "IEOT" extension; `struct index_entry_offset`.
+struct IndexEntryOffset {
+    /// Starting byte offset into the index file.
+    offset: u32,
+    /// Count of index entries in this block.
+    nr: u32,
+}
+
+/// `load_cache_entries_threaded()`
+fn load_cache_entries_threaded(
+    map: &[u8],
+    version: u32,
+    algo: HashAlgo,
+    nr_threads: usize,
+    ieot: &[IndexEntryOffset],
+) -> Result<Vec<CeRef>, String> {
+    // ensure we have no more threads than we have blocks to process
+    let nr_threads = nr_threads.min(ieot.len());
+    let load = |blocks: &[IndexEntryOffset]| {
+        let nr = blocks.iter().map(|block| block.nr as usize).sum();
+        let mut out = entries_with_capacity(map, algo, nr);
+        for block in blocks {
+            load_cache_entry_block(&mut out, map, version, algo, block.offset as usize, block.nr as usize)?;
+        }
+        Ok::<_, String>(out)
+    };
+    scope(|s| {
+        let threads: Vec<_> = ieot
+            .chunks(ieot.len().div_ceil(nr_threads))
+            .map(|blocks| {
+                Builder::new()
+                    .spawn_scoped(s, move || load(blocks))
+                    .unwrap_or_else(|e| die!("unable to create load_cache_entries thread: {}", e))
+            })
+            .collect();
+        let mut all = Vec::new();
+        for thread in threads {
+            let part = thread.join().unwrap_or_else(|_| die!("unable to join load_cache_entries thread"))?;
+            let part = part.into_entries();
+            if all.is_empty() {
+                all = part;
+            } else {
+                all.extend(part);
+            }
+        }
+        Ok(all)
+    })
+}
+
+/// The length of the content of an "EOIE" extension: offset and hash. The hash
+/// always has the length of SHA-1 here, as in C; see
+/// [`read_eoie_extension`].
+const EOIE_SIZE: usize = 4 + crate::hash::SHA1_RAWSZ;
+const EOIE_SIZE_WITH_HEADER: usize = 4 + 4 + EOIE_SIZE;
+
+/// The end of index entries (EOIE) extension is guaranteed to be last so that it
+/// can be found by scanning backwards from the EOF.
+///
+/// "EOIE", 4-byte length, 4-byte offset, 20-byte hash
+///
+/// Returns the offset of the first extension. With SHA-256 the extension that
+/// is written is longer than what is looked for here, so it is never found.
+fn read_eoie_extension(map: &[u8], algo: HashAlgo) -> Option<usize> {
+    // ensure we have an index big enough to contain an EOIE extension
+    if map.len() < HEADER_LEN + EOIE_SIZE_WITH_HEADER + algo.rawsz() {
+        return None;
+    }
+    // validate the extension signature and size
+    let eoie = map.len() - EOIE_SIZE_WITH_HEADER - algo.rawsz();
+    if &map[eoie..eoie + 4] != b"EOIE" || be32(map, eoie + 4) as usize != EOIE_SIZE {
+        return None;
+    }
+    // Validate the offset we're going to look for the first extension signature
+    // is after the index header and before the eoie extension.
+    let offset = be32(map, eoie + 8) as usize;
+    if offset < HEADER_LEN || offset >= eoie {
+        return None;
+    }
+
+    // The hash is computed over extension types and their sizes (but not their
+    // contents).  E.g. if we have "TREE" extension that is N-bytes long, "REUC"
+    // extension that is M-bytes long, followed by "EOIE", then the hash would be:
+    //
+    // SHA-1("TREE" + <binary representation of N> +
+    //	 "REUC" + <binary representation of M>)
+    let mut src_offset = offset;
+    let mut c = HashCtx::new(algo);
+    while src_offset < eoie {
+        c.update(&map[src_offset..src_offset + 8]);
+        src_offset += 8 + be32(map, src_offset + 4) as usize;
+    }
+    let hash = c.finish();
+    // The hash of the extension overlaps with the checksum of a SHA-256 index.
+    if hash.raw() != map.get(eoie + 12..eoie + 12 + algo.rawsz())? {
+        return None;
+    }
+    // Validate that the extension offsets returned us back to the eoie extension.
+    (src_offset == eoie).then_some(offset)
+}
+
+const IEOT_VERSION: u32 = 1;
+
+/// `read_ieot_extension()`
+fn read_ieot_extension(map: &[u8], algo: HashAlgo, mut offset: usize) -> Option<Vec<IndexEntryOffset>> {
+    // find the IEOT extension
+    let data = loop {
+        if offset > map.len() - algo.rawsz() - 8 {
+            return None;
+        }
+        let size = be32(map, offset + 4) as usize;
+        let start = offset + 8;
+        if &map[offset..offset + 4] == b"IEOT" {
+            break &map[start..map.len().min(start + size)];
+        }
+        offset = start + size;
+    };
+    // validate the version is IEOT_VERSION
+    let version = data.first_chunk().map_or(0, |v| u32::from_be_bytes(*v));
+    if version != IEOT_VERSION {
+        error!("invalid IEOT version {}", version as i32);
+        return None;
+    }
+    let (entries, _) = data[4..].as_chunks::<8>();
+    if entries.is_empty() {
+        error!("invalid number of IEOT entries {}", 0);
+        return None;
+    }
+    Some(entries.iter().map(|e| IndexEntryOffset { offset: be32(e, 0), nr: be32(e, 4) }).collect())
+}
+
+/// `write_index_ext_header()`
+fn write_index_ext_header(f: &mut Hashfile, eoie: Option<&mut HashCtx>, name: &[u8; 4], sz: usize) {
+    let mut header = [0; 8];
+    header[..4].copy_from_slice(name);
+    header[4..].copy_from_slice(&(sz as u32).to_be_bytes());
+    f.write(&header);
+    if let Some(eoie) = eoie {
+        eoie.update(header);
+    }
+}
+
+fn write_extension(f: &mut Hashfile, eoie: Option<&mut HashCtx>, name: &[u8; 4], data: &[u8]) {
+    write_index_ext_header(f, eoie, name, data.len());
+    f.write(data);
+}
+
+/// `ce_write_entry()`; `previous_name` is given for version 4.
+fn ce_write_entry(f: &mut Hashfile, ce: &CacheEntry, previous_name: Option<&mut Vec<u8>>, ondisk: &mut Vec<u8>) {
+    let name = if ce.has(CE_STRIP_NAME) { b"" } else { ce.name() };
+    let sd = ce.stat_data.get();
+    ondisk.clear();
+    for field in
+        [sd.ctime_sec, sd.ctime_nsec, sd.mtime_sec, sd.mtime_nsec, sd.dev, sd.ino, ce.mode(), sd.uid, sd.gid, sd.size]
+    {
+        ondisk.extend_from_slice(&field.to_be_bytes());
+    }
+    ondisk.extend_from_slice(ce.oid().raw());
+    let flags = (ce.flags() & !CE_NAMEMASK) as u16 | name.len().min(CE_NAMEMASK as usize) as u16;
+    ondisk.extend_from_slice(&flags.to_be_bytes());
+    if ce.has(CE_EXTENDED) {
+        ondisk.extend_from_slice(&(((ce.flags() & CE_EXTENDED_FLAGS) >> 16) as u16).to_be_bytes());
+    }
+
+    match previous_name {
+        None => {
+            ondisk.extend_from_slice(name);
+            ondisk.resize((ondisk.len() + 8) & !7, 0);
+        }
+        Some(previous) => {
+            let common = previous.iter().zip(name).take_while(|(p, n)| p == n && **n != 0).count();
+            encode_varint((previous.len() - common) as u64, Some(ondisk));
+            ondisk.extend_from_slice(&name[common..]);
+            ondisk.push(0);
+            previous.truncate(common);
+            previous.extend_from_slice(&name[common..]);
+        }
+    }
+    f.write(ondisk);
+    ce.clear_flags(CE_STRIP_NAME);
+}
+
+/// Whether the index file is still the one whose stat data was recorded when the
+/// index was read or written. This stands in for the checksum of an index written
+/// without one, so unlike `StatData::compare()` it always compares the inode and
+/// the mtime to the nanosecond, whatever core.checkStat and core.useNanosec say:
+/// a false "unchanged" would discard an update made by another process, while a
+/// false "changed" only skips an opportunistic write. The ctime is left out
+/// because renaming the written lockfile into place changes it.
+fn index_file_unchanged(sd: &StatData, st: &Stat) -> bool {
+    let now = StatData::new(st);
+    *sd == StatData { ctime_sec: sd.ctime_sec, ctime_nsec: sd.ctime_nsec, ..now }
+}
+
+/// `record_eoie()` and `record_ieot()`: as a convenience, the extensions used
+/// for threading are written by default if the user explicitly requested
+/// threaded index reads.
+fn record_for_threads(key: &str) -> bool {
+    let r = the_repository();
+    r.config_get_bool(key).unwrap_or_else(|| r.config_get_index_threads().is_some_and(|n| n != 1))
+}
+
+fn cache_time(st: &Stat) -> CacheTime {
+    CacheTime { sec: st.st_mtime as u32, nsec: st.st_mtime_nsec as u32 }
+}
+
+/// Signal that the shared index is used by updating its mtime.
+///
+/// This way, shared index can be removed if they have not been used for some
+/// time.
+fn freshen_shared_index(shared_index: &[u8], warn: bool) {
+    if !check_and_freshen_file(shared_index, true, None) && warn {
+        warning!("could not freshen shared index '{}'", b(shared_index));
+    }
+}
+
+fn get_shared_index_expire_date() -> u64 {
+    static DATE: OnceLock<u64> = OnceLock::new();
+    *DATE.get_or_init(|| {
+        let configured = the_repository().config_get_expiry("splitindex.sharedindexexpire");
+        approxidate(configured.as_deref().unwrap_or(b"2.weeks.ago"))
+    })
+}
+
+fn should_delete_shared_index(path: &[u8]) -> bool {
+    let expiration = get_shared_index_expire_date();
+    if expiration == 0 {
+        return false;
+    }
+    match stat(path) {
+        Some(st) => st.st_mtime as u64 <= expiration,
+        None => {
+            error_errno!("could not stat '{}'", b(path));
+            false
+        }
+    }
+}
+
+fn clean_shared_index_files(current_hex: &str) {
+    let r = the_repository();
+    let Some(dir) = read_dir(r.git_dir()) else {
+        error_errno!("unable to open git dir: {}", b(r.git_dir()));
+        return;
+    };
+    for entry in dir {
+        if entry.name.strip_prefix(b"sharedindex.").is_none_or(|hex| hex == current_hex.as_bytes()) {
+            continue;
+        }
+        let path = repo_git_path(r, &entry.name);
+        if should_delete_shared_index(&path) && unlink(&path) != 0 {
+            warning_errno!("unable to unlink: {}", b(&path));
+        }
+    }
+}
+
+/// `commit_locked_index()`
+fn commit_locked_index(lock: &mut LockFile) -> bool {
+    match ALTERNATE_INDEX_OUTPUT.get() {
+        Some(name) => lock.commit_to(&name),
+        None => lock.commit(),
+    }
+}
+
+impl IndexState {
+    fn check_ce_order(&self) {
+        if !VERIFY_CE_ORDER.load(Relaxed) {
+            return;
+        }
+        for pair in self.entries().windows(2) {
+            let (ce, next) = (&pair[0], &pair[1]);
+            match ce.name().cmp(next.name()) {
+                Ordering::Greater => die!("unordered stage entries in index"),
+                Ordering::Equal if ce.stage() == 0 => {
+                    die!("multiple stage entries for merged file '{}'", b(ce.name()))
+                }
+                Ordering::Equal if ce.stage() > next.stage() => {
+                    die!("unordered stage entries for '{}'", b(ce.name()))
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn post_read(&self) {
+        self.check_ce_order();
+        let r = the_repository();
+        let setting = r.settings().core_untracked_cache;
+        match setting {
+            UntrackedCacheSetting::Remove => remove_untracked_cache(self),
+            UntrackedCacheSetting::Write => add_untracked_cache(self),
+            // Either an explicit "core.untrackedCache=keep", the default if
+            // "core.untrackedCache" isn't configured, or a fallback on an
+            // unknown "core.untrackedCache" value.
+            UntrackedCacheSetting::Keep => {}
+        }
+        match r.config_get_split_index() {
+            None => {}
+            Some(false) => self.remove_split_index(),
+            Some(true) => self.add_split_index(),
+        }
+        self.tweak_fsmonitor();
+    }
+
+    fn set_new_index_sparsity(&self) {
+        // If the index's repo exists, mark it sparse according to repo settings.
+        let full = self.repo.settings().command_requires_full_index;
+        if !full && self.is_sparse_index_allowed(0) {
+            self.sparse_index.set(SparseIndexMode::Collapsed);
+        }
+    }
+
+    fn apply_extension(&self, map: &[u8], extension: Extension) {
+        match extension {
+            Extension::Tree(tree) => *self.cache_tree.borrow_mut() = tree,
+            Extension::ResolveUndo(list) => *self.resolve_undo.borrow_mut() = list,
+            Extension::Link(link) => self.apply_link_extension(link),
+            Extension::Untracked(range) => {
+                *self.untracked.borrow_mut() = read_untracked_extension(&map[range], self.repo.hash_algo()).map(Rc::new)
+            }
+            Extension::Fsmonitor(fsmonitor) => self.apply_fsmonitor_extension(fsmonitor),
+            Extension::SparseDirectories => self.sparse_index.set(SparseIndexMode::Collapsed),
+        }
+    }
+
+    /// `do_read_index()`: reads a single file and returns the number of entries.
+    /// Remember to discard the index before reading a different one!
+    pub fn read_file(&self, path: &[u8], must_exist: bool) -> usize {
+        if self.initialized.get() {
+            return self.nr();
+        }
+        let algo = the_repository().hash_algo();
+        self.timestamp.set(CacheTime::default());
+        let fd = open(path, libc::O_RDONLY, 0);
+        if fd < 0 {
+            if !must_exist && errno() == libc::ENOENT {
+                self.set_new_index_sparsity();
+                self.initialized.set(true);
+                return 0;
+            }
+            die_errno!("{}: index file open failed", b(path));
+        }
+        let Some(st) = fstat(fd) else { die_errno!("{}: cannot stat the open index", b(path)) };
+        let size = st.st_size as usize;
+        if size < HEADER_LEN + algo.rawsz() {
+            die!("{}: index file smaller than expected", b(path));
+        }
+        let Some(map) = Mmap::map(fd, 0, size) else { die_errno!("{}: unable to map index file", b(path)) };
+        close(fd);
+        let map = &*map;
+
+        if !verify_hdr(map, algo) {
+            die!("{}", CORRUPT);
+        }
+        self.oid.set(ObjectId::from_raw(&map[size - algo.rawsz()..], algo));
+        let version = be32(map, 4);
+        let nr = be32(map, 8) as usize;
+        self.version.set(version);
+        self.initialized.set(true);
+
+        let mut nr_threads = match the_repository().config_get_index_threads() {
+            None => 1,
+            Some(0) => (nr / THREAD_COST).min(online_cpus() as usize),
+            Some(n) => n.max(0) as usize,
+        };
+        let mut extension_offset = None;
+        if nr_threads > 1 {
+            extension_offset = read_eoie_extension(map, algo);
+            if extension_offset.is_some() {
+                nr_threads -= 1;
+            }
+        }
+        // Locate and read the index entry offset table so that we can use it to
+        // multi-thread the reading of the cache entries.
+        let ieot = extension_offset.filter(|_| nr_threads > 1).and_then(|off| read_ieot_extension(map, algo, off));
+
+        let (entries, extensions) = scope(|s| {
+            let extension_thread = extension_offset.map(|offset| {
+                Builder::new()
+                    .spawn_scoped(s, move || load_index_extensions(map, algo, offset))
+                    .unwrap_or_else(|e| die!("unable to create load_index_extensions thread: {}", e))
+            });
+            let loaded = match ieot {
+                Some(ieot) => load_cache_entries_threaded(map, version, algo, nr_threads, &ieot).map(|e| (e, 0)),
+                None => {
+                    let mut out = entries_with_capacity(map, algo, nr);
+                    load_cache_entry_block(&mut out, map, version, algo, HEADER_LEN, nr)
+                        .map(|end| (out.into_entries(), end))
+                }
+            };
+            let (entries, end) = loaded.unwrap_or_else(|msg| die!("{}", msg));
+            // C has undefined behaviour if the table does not match.
+            if entries.len() != nr {
+                die!("{}", CORRUPT);
+            }
+            // if we created a thread, join it otherwise load the extensions on
+            // the primary thread
+            let extensions = match extension_thread {
+                Some(t) => t.join().unwrap_or_else(|_| die!("unable to join load_index_extensions thread")),
+                None => load_index_extensions(map, algo, end),
+            };
+            (entries, extensions.unwrap_or_else(|| die!("{}", CORRUPT)))
+        });
+        if entries.iter().any(|ce| ce.is_sparse_dir()) {
+            self.sparse_index.set(SparseIndexMode::Collapsed);
+        }
+        *self.cache.borrow_mut() = entries;
+        self.timestamp.set(cache_time(&st));
+        self.file_stat.set(StatData::new(&st));
+        for extension in extensions {
+            self.apply_extension(map, extension);
+        }
+
+        trace2::data_intmax("index", Some(self.repo), "read/version", version.into());
+        trace2::data_intmax("index", Some(self.repo), "read/cache_nr", nr as i64);
+
+        // If the command explicitly requires a full index, force it to be full.
+        // Otherwise, correct the sparsity based on repository settings and other
+        // properties of the index (if necessary).
+        let full = self.repo.settings().command_requires_full_index;
+        if full {
+            self.ensure_full_index();
+        } else {
+            self.ensure_correct_sparsity();
+        }
+        self.nr()
+    }
+
+    /// `read_index_from()`: reads the index at `path` with its shared index, if
+    /// any.
+    pub fn read_from(&self, path: &[u8], gitdir: &[u8]) -> usize {
+        // initialized covers both .git/index and .git/sharedindex.xxx
+        if self.initialized.get() {
+            return self.nr();
+        }
+        trace2::region_enter_printf("index", "do_read_index", Some(self.repo), format_args!("{}", b(path)));
+        performance_enter();
+        let mut ret = self.read_file(path, false);
+        trace_performance_leave!("read cache {}", b(path));
+        trace2::region_leave_printf("index", "do_read_index", Some(self.repo), format_args!("{}", b(path)));
+
+        let split_index = self.split_index.borrow().clone();
+        let Some(split_index) = split_index.filter(|si| !si.base_oid.get().is_null()) else {
+            self.post_read();
+            return ret;
+        };
+
+        performance_enter();
+        let base = Rc::new(IndexState::new(self.repo));
+        *split_index.base.borrow_mut() = Some(base.clone());
+
+        let base_oid = split_index.base_oid.get();
+        let base_path = xstrfmt!("{}/sharedindex.{}", b(gitdir), base_oid);
+        let (read_path, must_exist) = if file_exists(&base_path) {
+            (base_path.clone(), false)
+        } else {
+            (xstrfmt!("{}/sharedindex.{}", b(dirname(path)), base_oid), true)
+        };
+        trace2::region_enter_printf(
+            "index",
+            "shared/do_read_index",
+            Some(the_repository()),
+            format_args!("{}", b(&read_path)),
+        );
+        ret = base.read_file(&read_path, must_exist);
+        trace2::region_leave_printf(
+            "index",
+            "shared/do_read_index",
+            Some(the_repository()),
+            format_args!("{}", b(&read_path)),
+        );
+        if base_oid != base.oid.get() {
+            die!("broken index, expect {} in {}, got {}", base_oid, b(&base_path), base.oid.get());
+        }
+
+        freshen_shared_index(&base_path, false);
+        self.merge_base_index();
+        self.post_read();
+        trace_performance_leave!("read cache {}", b(&base_path));
+        ret
+    }
+
+    fn ce_smudge_racily_clean_entry(&self, ce: &CacheEntry) {
+        // The only thing we care about in this function is to smudge the falsely
+        // clean entry due to touch-update-touch race, so we leave everything else
+        // as they are.  We are called for entries whose mtime match the index
+        // file mtime.
+        //
+        // Note that this actually does not do much for gitlinks, for which
+        // ce_match_stat_basic() always goes to the actual contents.  The caller
+        // checks with is_racy_timestamp() which always says "no" for gitlinks, so
+        // we are not called for them ;-)
+        let Some(st) = lstat(ce.name()) else { return };
+        if ce_match_stat_basic(ce, &st) == 0 && self.ce_modified_check_fs(ce, &st) != 0 {
+            // This is "racily clean"; smudge it.  Note that this is a tricky
+            // code.  At first glance, it may appear that it can break with this
+            // sequence:
+            //
+            // $ echo xyzzy >frotz
+            // $ git-update-index --add frotz
+            // $ : >frotz
+            // $ sleep 3
+            // $ echo filfre >nitfol
+            // $ git-update-index --add nitfol
+            //
+            // but it does not.  When the second update-index runs, it notices
+            // that the entry "frotz" has the same timestamp as index, and if we
+            // were to smudge it by resetting its size to zero here, then the
+            // object name recorded in index is the 6-byte file but the cached
+            // stat information becomes zero --- which would then match what we
+            // would obtain from the filesystem next time we stat("frotz").
+            //
+            // However, the second update-index, before calling this function,
+            // notices that the cached size is 6 bytes and what is on the
+            // filesystem is an empty file, and never calls us, so the cached size
+            // information for "frotz" stays 6 which does not match the
+            // filesystem.
+            ce.set_size(0);
+        }
+    }
+
+    /// `verify_index_from()`: whether the index still has the checksum of the
+    /// file, or, when the index was written without a checksum (index.skipHash),
+    /// that the file's stat data has not changed. Any other failure just gives
+    /// false.
+    fn verify_from(&self, path: &[u8]) -> bool {
+        if !self.initialized.get() {
+            return false;
+        }
+        let fd = open(path, libc::O_RDONLY, 0);
+        if fd < 0 {
+            return false;
+        }
+        let oid = self.oid.get();
+        let unchanged = fstat(fd).is_some_and(|st| {
+            if oid.is_null() {
+                return index_file_unchanged(&self.file_stat.get(), &st);
+            }
+            let mut hash = [0; crate::hash::MAX_RAWSZ];
+            let hash = &mut hash[..oid.algo().rawsz()];
+            st.st_size >= (HEADER_LEN + hash.len()) as i64
+                && pread_in_full(fd, hash, st.st_size - hash.len() as i64) == hash.len() as isize
+                && hash == oid.raw()
+        });
+        close(fd);
+        unchanged
+    }
+
+    fn needs_write(&self) -> bool {
+        self.cache_changed.get() != 0 || self.has_racy_timestamp()
+    }
+
+    /// `do_write_index()`: on success, `tempfile` is closed.
+    fn do_write_index(&self, tempfile: &mut Tempfile, write_extensions: u32, flags: u32) -> bool {
+        let start = getnanotime();
+        let r = the_repository();
+        let algo = r.hash_algo();
+        let mut f = Hashfile::new(algo, tempfile.fd(), tempfile.path());
+        f.skip_hash = self.repo.settings().index_skip_hash;
+
+        let (mut removed, mut extended) = (0, false);
+        for ce in self.entries().iter() {
+            if ce.has(CE_REMOVE) {
+                removed += 1;
+            }
+            // reduce extended entries if possible
+            ce.clear_flags(CE_EXTENDED);
+            if ce.has(CE_EXTENDED_FLAGS) {
+                extended = true;
+                ce.set_flags(CE_EXTENDED);
+            }
+        }
+
+        if self.version.get() == 0 {
+            self.version.set(get_index_format_default(self.repo));
+        }
+        // demote version 3 to version 2 when the latter suffices
+        if matches!(self.version.get(), 2 | 3) {
+            self.version.set(if extended { 3 } else { 2 });
+        }
+        let version = self.version.get();
+        let entries = self.nr();
+
+        f.write(CACHE_SIGNATURE);
+        f.write(&version.to_be_bytes());
+        f.write(&((entries - removed) as u32).to_be_bytes());
+
+        let nr_threads = r.config_get_index_threads().unwrap_or(1);
+        let mut ieot: Option<(usize, Vec<IndexEntryOffset>)> = None;
+        if nr_threads != 1 && record_for_threads("index.recordoffsettable") {
+            // ensure default number of ieot blocks maps evenly to the default
+            // number of threads that will process them leaving room for the thread
+            // to load the index extensions.
+            let blocks = if nr_threads == 0 {
+                (entries / THREAD_COST).min(online_cpus() as usize - 1)
+            } else {
+                entries.min(nr_threads.max(0) as usize)
+            };
+            // no reason to write out the IEOT extension if we don't have enough
+            // blocks to utilize multi-threading
+            if blocks > 1 {
+                ieot = Some((entries.div_ceil(blocks), Vec::with_capacity(blocks)));
+            }
+        }
+
+        let mut offset = f.total();
+        let mut nr = 0;
+        let mut drop_cache_tree = self.drop_cache_tree.get();
+        let mut previous_name = (version == 4).then(Vec::new);
+        let mut allow_null = None;
+        let mut ondisk = Vec::new();
+        for i in 0..entries {
+            let ce = self.ce(i);
+            if ce.has(CE_REMOVE) {
+                continue;
+            }
+            if !ce.uptodate() && self.is_racy_timestamp(&ce) {
+                self.ce_smudge_racily_clean_entry(&ce);
+            }
+            if ce.oid().is_null() {
+                if !*allow_null.get_or_insert_with(|| git_env_bool("GIT_ALLOW_NULL_SHA1", false)) {
+                    error!("cache entry has null sha1: {}", b(ce.name()));
+                    return false;
+                }
+                warning!("cache entry has null sha1: {}", b(ce.name()));
+                drop_cache_tree = true;
+            }
+            if let Some((block_len, table)) = &mut ieot
+                && i > 0
+                && i % *block_len == 0
+            {
+                table.push(IndexEntryOffset { offset: offset as u32, nr });
+                // If we have a V4 index, set the first byte to an invalid
+                // character to ensure there is nothing common with the previous
+                // entry
+                if let Some(first) = previous_name.as_mut().and_then(|name| name.first_mut()) {
+                    *first = 0;
+                }
+                nr = 0;
+                offset = f.total();
+            }
+            ce_write_entry(&mut f, &ce, previous_name.as_mut(), &mut ondisk);
+            nr += 1;
+        }
+        if let Some((_, table)) = &mut ieot
+            && nr > 0
+        {
+            table.push(IndexEntryOffset { offset: offset as u32, nr });
+        }
+        offset = f.total();
+
+        // The extension headers must be hashed on their own for the EOIE
+        // extension.
+        let mut eoie = record_for_threads("index.recordendofindexentries").then(|| HashCtx::new(algo));
+
+        // Lets write out CACHE_EXT_INDEXENTRYOFFSETTABLE first so that we can
+        // minimize the number of extensions we have to scan through to find it
+        // during load.  Write it out regardless of the write_extensions parameter
+        // as we need it when loading the shared index.
+        let mut sb = Vec::new();
+        if let Some((_, table)) = &ieot {
+            sb.extend_from_slice(&IEOT_VERSION.to_be_bytes());
+            for block in table {
+                sb.extend_from_slice(&block.offset.to_be_bytes());
+                sb.extend_from_slice(&block.nr.to_be_bytes());
+            }
+            write_extension(&mut f, eoie.as_mut(), b"IEOT", &sb);
+        }
+
+        if write_extensions & WRITE_SPLIT_INDEX_EXTENSION != 0
+            && let Some(si) = &*self.split_index.borrow()
+        {
+            if self.is_sparse() {
+                die!("cannot write split index for a sparse index");
+            }
+            sb.clear();
+            si.write_link_extension(&mut sb);
+            write_extension(&mut f, eoie.as_mut(), b"link", &sb);
+        }
+        if write_extensions & WRITE_CACHE_TREE_EXTENSION != 0
+            && !drop_cache_tree
+            && let Some(tree) = &*self.cache_tree.borrow()
+        {
+            sb.clear();
+            cache_tree_write(self.repo, &mut sb, tree);
+            write_extension(&mut f, eoie.as_mut(), b"TREE", &sb);
+        }
+        if write_extensions & WRITE_RESOLVE_UNDO_EXTENSION != 0
+            && let Some(list) = &*self.resolve_undo.borrow()
+        {
+            sb.clear();
+            resolve_undo_write(&mut sb, list);
+            write_extension(&mut f, eoie.as_mut(), b"REUC", &sb);
+        }
+        let with_fsmonitor =
+            write_extensions & WRITE_FSMONITOR_EXTENSION != 0 && self.fsmonitor_last_update.borrow().is_some();
+        if write_extensions & WRITE_UNTRACKED_CACHE_EXTENSION != 0 && self.untracked.borrow().is_some() {
+            // The monitor could not say what changed (see the trivial response in
+            // refresh_fsmonitor()), so nothing kept the valid bits up to date.
+            // Check them before they are saved next to the new token, which later
+            // commands trust even when this command did not look for untracked
+            // files.
+            if with_fsmonitor && self.untracked.borrow().as_ref().is_some_and(|u| !u.use_fsmonitor.get()) {
+                let nr = untracked_cache_invalidate_stale_dirs(self) as i64;
+                trace2::data_intmax("index", Some(self.repo), "extension/untr/invalidated", nr);
+            }
+            sb.clear();
+            if let Some(untracked) = &*self.untracked.borrow() {
+                write_untracked_extension(&mut sb, untracked, self.repo.hash_algo());
+            }
+            write_extension(&mut f, eoie.as_mut(), b"UNTR", &sb);
+        }
+        if with_fsmonitor {
+            sb.clear();
+            self.write_fsmonitor_extension(&mut sb);
+            write_extension(&mut f, eoie.as_mut(), b"FSMN", &sb);
+        }
+        if self.is_sparse() {
+            write_index_ext_header(&mut f, eoie.as_mut(), b"sdir", 0);
+        }
+
+        // CACHE_EXT_ENDOFINDEXENTRIES must be written as the last entry before
+        // the SHA1 so that it can be found and processed before all the index
+        // entries are read.  Write it out regardless of the write_extensions
+        // parameter as we need it when loading the shared index.
+        if let Some(eoie) = eoie {
+            sb.clear();
+            sb.extend_from_slice(&(offset as u32).to_be_bytes());
+            sb.extend_from_slice(eoie.finish().raw());
+            write_extension(&mut f, None, b"EOIE", &sb);
+        }
+
+        let fsync = ALTERNATE_INDEX_OUTPUT.get().is_none() && flags & COMMIT_LOCK != 0;
+        let csum_fsync = if fsync { CSUM_FSYNC } else { 0 };
+        self.oid.set(f.finalize(FSYNC_COMPONENT_INDEX, CSUM_HASH_IN_STREAM | csum_fsync).0);
+
+        if !tempfile.close() {
+            error!("could not close '{}'", b(tempfile.path()));
+            return false;
+        }
+        let Some(st) = stat(tempfile.path()) else { return false };
+        self.timestamp.set(cache_time(&st));
+        self.file_stat.set(StatData::new(&st));
+        performance_fl(
+            file!(),
+            line!(),
+            getnanotime() - start,
+            Some(format_args!("write index, changed mask = {:x}", self.cache_changed.get())),
+        );
+        trace2::data_intmax("index", Some(self.repo), "write/version", version.into());
+        trace2::data_intmax("index", Some(self.repo), "write/cache_nr", self.nr() as i64);
+        true
+    }
+
+    fn do_write_locked_index(&self, lock: &mut LockFile, flags: u32, write_extensions: u32) -> bool {
+        let was_full = !self.is_sparse();
+        self.convert_to_sparse(0);
+
+        let lock_path = lock.path().to_vec();
+        trace2::region_enter_printf("index", "do_write_index", Some(self.repo), format_args!("{}", b(&lock_path)));
+        let written = self.do_write_index(lock.temp(), write_extensions, flags);
+        trace2::region_leave_printf("index", "do_write_index", Some(self.repo), format_args!("{}", b(&lock_path)));
+
+        if was_full {
+            self.ensure_full_index();
+        }
+        if !written {
+            return false;
+        }
+        let ret = if flags & COMMIT_LOCK != 0 { commit_locked_index(lock) } else { lock.close() };
+
+        let arg = |flag: &Cell<bool>| if flag.replace(false) { "1" } else { "0" };
+        let args = [arg(&self.updated_workdir), arg(&self.updated_skipworktree)];
+        run_hooks_l(Some(the_repository()), "post-index-change", &args);
+        ret
+    }
+
+    fn write_split_index(&self, lock: &mut LockFile, flags: u32) -> bool {
+        self.prepare_to_write_split_index();
+        let ret = self.do_write_locked_index(lock, flags, WRITE_ALL_EXTENSIONS);
+        self.finish_writing_split_index();
+        ret
+    }
+
+    fn write_shared_index(&self, si: &SplitIndex, temp: &mut Tempfile, flags: u32) -> bool {
+        let r = the_repository();
+        let was_full = !self.is_sparse();
+        let base = self.move_cache_to_base_index();
+        self.convert_to_sparse(0);
+
+        let temp_path = temp.path().to_vec();
+        trace2::region_enter_printf("index", "shared/do_write_index", Some(r), format_args!("{}", b(&temp_path)));
+        let written = base.do_write_index(temp, WRITE_NO_EXTENSION, flags);
+        trace2::region_leave_printf("index", "shared/do_write_index", Some(r), format_args!("{}", b(&temp_path)));
+
+        if was_full {
+            self.ensure_full_index();
+        }
+        if !written {
+            return false;
+        }
+        if adjust_shared_perm(r, &temp_path) != 0 {
+            error!("cannot fix permission bits on '{}'", b(&temp_path));
+            return false;
+        }
+
+        let hex = base.oid.get().to_string();
+        if !temp.rename(&repo_git_path(r, format!("sharedindex.{hex}"))) {
+            return false;
+        }
+        si.base_oid.set(base.oid.get());
+        clean_shared_index_files(&hex);
+        true
+    }
+
+    fn too_many_not_shared_entries(&self) -> bool {
+        const DEFAULT_MAX_PERCENT_SPLIT_CHANGE: i64 = 20;
+        let max_split = match the_repository().config_get_max_percent_split_change() {
+            // not or badly configured: use the default value
+            -1 => DEFAULT_MAX_PERCENT_SPLIT_CHANGE,
+            0 => return true,    // 0% means always write a new shared index
+            100 => return false, // 100% means never write a new shared index
+            n => n.into(),
+        };
+        // Count not shared entries
+        let not_shared = self.entries().iter().filter(|ce| ce.index.get() == 0).count();
+        (self.nr() as i64) * max_split < not_shared as i64 * 100
+    }
+
+    /// `write_locked_index()`: writes the index while holding an already-taken
+    /// lock. Closes the lock, and if `COMMIT_LOCK` is given, commits it. Returns
+    /// whether it succeeded.
+    ///
+    /// Unless a split index is in use, writes the index into the lockfile.
+    ///
+    /// With a split index, writes the shared index to a temporary file, adjusts
+    /// its permissions and renames it into place, then writes the split index to
+    /// the lockfile. If the temporary file for the shared index cannot be
+    /// created, falls back to the behavior described in the previous paragraph.
+    ///
+    /// With `COMMIT_LOCK`, the lock is always committed or rolled back. Without
+    /// it, the lock is closed, but neither committed nor rolled back.
+    ///
+    /// If `SKIP_IF_UNCHANGED` is given and the index is unchanged, nothing is
+    /// written (and the lock is rolled back if `COMMIT_LOCK` is given).
+    #[must_use]
+    pub fn write_locked(&self, lock: &mut LockFile, flags: u32) -> bool {
+        if git_env_bool("GIT_TEST_CHECK_CACHE_TREE", false) && !self.cache_tree_verify() {
+            return false;
+        }
+        if flags & SKIP_IF_UNCHANGED != 0 && self.cache_changed.get() == 0 {
+            if flags & COMMIT_LOCK != 0 {
+                lock.rollback();
+            }
+            return true;
+        }
+        if self.fsmonitor_last_update.borrow().is_some() {
+            self.fill_fsmonitor_bitmap();
+        }
+        let ret = self.write_locked_1(lock, flags);
+        if flags & COMMIT_LOCK != 0 {
+            lock.rollback();
+        }
+        ret
+    }
+
+    fn write_locked_1(&self, lock: &mut LockFile, flags: u32) -> bool {
+        let r = the_repository();
+        let test_split_index_env = git_env_bool("GIT_TEST_SPLIT_INDEX", false);
+        let si = self.split_index.borrow().clone();
+        if (si.is_none() && !test_split_index_env)
+            || ALTERNATE_INDEX_OUTPUT.get().is_some()
+            || self.cache_changed.get() & !EXTMASK != 0
+        {
+            return self.do_write_locked_index(lock, flags, !WRITE_SPLIT_INDEX_EXTENSION);
+        }
+
+        let si = match si {
+            Some(si) => {
+                if test_split_index_env && si.base_oid.get().raw()[0] & 15 < 6 {
+                    self.mark_changed(SPLIT_INDEX_ORDERED);
+                }
+                si
+            }
+            None => {
+                self.mark_changed(SPLIT_INDEX_ORDERED);
+                self.init_split_index()
+            }
+        };
+        if self.too_many_not_shared_entries() {
+            self.mark_changed(SPLIT_INDEX_ORDERED);
+        }
+
+        let new_shared_index = self.cache_changed.get() & SPLIT_INDEX_ORDERED != 0;
+        if new_shared_index {
+            // Same initial permissions as the main .git/index file
+            let Some(mut temp) = mks_tempfile_sm(&repo_git_path(r, "sharedindex_XXXXXX"), 0, 0o666) else {
+                return self.do_write_locked_index(lock, flags, !WRITE_SPLIT_INDEX_EXTENSION);
+            };
+            let written = self.write_shared_index(&si, &mut temp, flags);
+            let saved_errno = errno();
+            if temp.is_active() {
+                temp.delete();
+            }
+            crate::usage::set_errno(saved_errno);
+            if !written {
+                return false;
+            }
+        }
+
+        let ret = self.write_split_index(lock, flags);
+        // Freshen the shared index only if the split-index was written
+        if ret && !new_shared_index && !si.base_oid.get().is_null() {
+            freshen_shared_index(&repo_git_path(r, format!("sharedindex.{}", si.base_oid.get())), true);
+        }
+        ret
+    }
+}
+
+impl Repository {
+    /// `repo_update_index_if_able()`: the index is written if it has changed
+    /// since it was read, but the file has not.
+    pub fn update_index_if_able(&'static self, lock: &mut LockFile) {
+        let index = self.index();
+        if index.needs_write() && index.verify_from(self.index_file()) {
+            let _ = index.write_locked(lock, COMMIT_LOCK);
+        } else {
+            lock.rollback();
+        }
+    }
+
+    /// `repo_lock_and_update_index_if_able()`
+    pub fn lock_and_update_index_if_able(&'static self) {
+        let mut lock = LockFile::new();
+        if self.index().needs_write() && self.hold_locked_index(&mut lock, 0) >= 0 {
+            self.update_index_if_able(&mut lock);
+        }
+    }
+}

@@ -1,18 +1,17 @@
 //! Walking trees. Ported from tree-walk.c.
 
+use crate::dir::{git_fnmatch, within_depth};
 use crate::hash::{HashAlgo, ObjectId};
 use crate::json_writer::JsonWriter;
 use crate::object::{ObjectType, S_IFINVALID, canon_mode, parse_mode, s_isdir, s_isgitlink};
 use crate::object_name::GetOidError;
 use crate::pathspec::{
-    PATHSPEC_ALL_MAGIC, PATHSPEC_EXCLUDE, PATHSPEC_GLOB, PATHSPEC_ICASE, PATHSPEC_MAXDEPTH, PATHSPEC_ONESTAR, Pathspec,
-    PathspecItem,
+    PATHSPEC_ALL_MAGIC, PATHSPEC_EXCLUDE, PATHSPEC_ICASE, PATHSPEC_MAXDEPTH, Pathspec, PathspecItem,
+    match_pathspec_attrs,
 };
 use crate::repository::{Repository, the_repository};
 use crate::trace2;
 use crate::tree::name_compare;
-use crate::usage::b;
-use crate::wildmatch::{WM_CASEFOLD, WM_PATHNAME, wildmatch};
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 
@@ -565,36 +564,6 @@ pub enum Interesting {
     AllEntries = 2,
 }
 
-/// `git_fnmatch()` of dir.c, returning whether there is a match.
-fn git_fnmatch(item: &PathspecItem, mut pattern: &[u8], mut string: &[u8], prefix: usize) -> bool {
-    if prefix > 0 {
-        if !item.eq_n(pattern, string, prefix) {
-            return false;
-        }
-        pattern = &pattern[prefix..];
-        string = &string[prefix..];
-    }
-    if item.flags & PATHSPEC_ONESTAR != 0 {
-        pattern = &pattern[1..];
-        return string.len() >= pattern.len() && item.eq(pattern, &string[string.len() - pattern.len()..]);
-    }
-    let casefold = if item.magic & PATHSPEC_ICASE != 0 { WM_CASEFOLD } else { 0 };
-    // wildmatch has not learned no FNM_PATHNAME mode yet
-    let pathname = if item.magic & PATHSPEC_GLOB != 0 { WM_PATHNAME } else { 0 };
-    wildmatch(pattern, string, casefold | pathname)
-}
-
-/// `within_depth()` of dir.c
-fn within_depth(name: &[u8], depth: usize, max_depth: i32) -> bool {
-    let depth = depth + name.iter().filter(|&&c| c == b'/').count();
-    i64::try_from(depth).is_ok_and(|depth| depth <= i64::from(max_depth))
-}
-
-/// `match_pathspec_attrs()` belongs to dir.c.
-fn match_pathspec_attrs(_r: &'static Repository, name: &[u8], _item: &PathspecItem) -> bool {
-    die!("not ported: matching the attributes of '{}' with a pathspec", b(name))
-}
-
 fn match_entry(item: &PathspecItem, entry: &NameEntry<'_>, match_: &[u8], never_interesting: &mut Interesting) -> bool {
     let (path, pathlen) = (entry.path, entry.path.len());
     let mut compared = false;
@@ -718,7 +687,7 @@ fn match_item(
                 };
             }
             let below = base.get(matchlen + 1..).unwrap_or_default();
-            return if within_depth(below, usize::from(isdir), ps.max_depth) {
+            return if within_depth(below, i32::from(isdir), ps.max_depth) {
                 ItemMatch::Yes
             } else {
                 ItemMatch::Return(Interesting::EntryNot)
@@ -791,7 +760,7 @@ fn do_match(
         if !ps.recursive || ps.magic & PATHSPEC_MAXDEPTH == 0 || ps.max_depth == -1 {
             return Interesting::AllEntries;
         }
-        let within = within_depth(base, usize::from(isdir), ps.max_depth);
+        let within = within_depth(base, i32::from(isdir), ps.max_depth);
         return if within { Interesting::Entry } else { Interesting::EntryNot };
     }
     for item in ps.items.iter().rev().filter(|item| (item.magic & PATHSPEC_EXCLUDE != 0) == exclude) {
@@ -818,7 +787,7 @@ fn do_match(
             }
             let baselen = base.len();
             base.extend_from_slice(entry.path);
-            let matched = match_pathspec_attrs(r, base, item);
+            let matched = match_pathspec_attrs(&r.index(), base, item);
             base.truncate(baselen);
             if !matched {
                 continue;
