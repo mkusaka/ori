@@ -1,0 +1,6 @@
+{
+  "sha1-files":      {"GIT_TEST_DEFAULT_HASH": "sha1",   "GIT_TEST_DEFAULT_REF_STORAGE_FORMAT": "files"},
+  "sha256-files":    {"GIT_TEST_DEFAULT_HASH": "sha256", "GIT_TEST_DEFAULT_REF_STORAGE_FORMAT": "files"},
+  "sha1-reftable":   {"GIT_TEST_DEFAULT_HASH": "sha1",   "GIT_TEST_DEFAULT_REF_STORAGE_FORMAT": "reftable"},
+  "sha256-reftable": {"GIT_TEST_DEFAULT_HASH": "sha256", "GIT_TEST_DEFAULT_REF_STORAGE_FORMAT": "reftable"}
+}
