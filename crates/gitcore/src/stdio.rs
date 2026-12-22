@@ -5,7 +5,9 @@
 
 use crate::usage::{errno, set_errno};
 use crate::wrapper::{write_in_full, xread};
+use crate::{trace2, usage};
 use std::fmt;
+use std::panic::Location;
 use std::sync::{Mutex, MutexGuard};
 
 const BUFSZ: usize = 8192;
@@ -240,8 +242,13 @@ pub fn atexit(f: fn()) {
     ATEXIT.lock().unwrap_or_else(|e| e.into_inner()).push(f);
 }
 
-/// Runs exit handlers, flushes standard output and terminates.
+/// Runs exit handlers, flushes standard output and terminates. Starts with
+/// `common_exit()` of common-exit.c.
+#[track_caller]
 pub fn exit(code: i32) -> ! {
+    let code = code & 0xff;
+    usage::check_bug_on_exit();
+    trace2::cmd_exit(Location::caller(), code);
     loop {
         // Release the lock before the call: handlers may register or exit.
         let next = ATEXIT.lock().unwrap_or_else(|e| e.into_inner()).pop();

@@ -3,6 +3,7 @@
 use crate::config::{ConfigSet, git_config_perm};
 use crate::environment::RepoConfigValues;
 use crate::hash::HashAlgo;
+use crate::hook::HookConfig;
 use crate::lockfile::LockFile;
 use crate::object::ParsedObjectPool;
 use crate::odb::Odb;
@@ -12,6 +13,7 @@ use crate::usage::b;
 use crate::wrapper::getenv;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 
 /// Keeps a value for the life of the process. Repository paths are set a
 /// handful of times, and upstream hands out long-lived pointers to them.
@@ -147,7 +149,8 @@ pub struct Repository {
     pub(crate) alternate_shallow_file: PathCell,
     cached_paths: [PathCell; 8],
 
-    pub trace2_repo_id: Cell<i32>,
+    pub trace2_repo_id: AtomicI32,
+    pub(crate) hook_config_cache: RefCell<Option<Rc<HookConfig>>>,
     pub commit_graph_disabled: Cell<bool>,
     pub rerere_cache_enabled: Cell<Option<bool>>,
     /// Whether missing objects may be fetched from promisor remotes.
@@ -205,7 +208,7 @@ impl Repository {
         }
         self.check_deprecated_config.set(true);
         self.fetch_if_missing.set(true);
-        self.trace2_repo_id.set(0);
+        self.trace2_repo_id.store(0, Relaxed);
         if self.is_the_repository() {
             // Undocumented escape hatch for commands run outside a repository.
             if let Some(algo) = getenv("GIT_TEST_DEFAULT_HASH_ALGO").and_then(|n| HashAlgo::by_name(&n)) {
@@ -334,7 +337,8 @@ impl Repository {
         self.object_storage_format.set(ObjectStorageFormat::default());
         self.bare_cfg.set(None);
         self.rerere_cache_enabled.set(None);
-        self.trace2_repo_id.set(0);
+        self.trace2_repo_id.store(0, Relaxed);
+        *self.hook_config_cache.borrow_mut() = None;
         for flag in [
             &self.worktree_initialized,
             &self.worktree_config_is_bogus,

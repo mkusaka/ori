@@ -1,12 +1,13 @@
 //! Child processes and async procedures. Ported from run-command.c.
 
 use crate::exec_cmd::prepare_git_cmd;
+use crate::parse::git_env_bool;
 use crate::quote::{sq_quote_argv_pretty, sq_quote_buf_pretty};
 use crate::repository::Repository;
 use crate::trace::TRACE_DEFAULT;
-use crate::usage::{b, die_message_fmt, errno, set_errno, strerror};
+use crate::usage::{b, die_message_builtin, errno, set_errno, strerror};
 use crate::wrapper::*;
-use crate::{sigchain, stdio, strbuf, trace2, usage};
+use crate::{sigchain, stdio, strbuf, trace, trace2, usage};
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStringExt;
@@ -279,10 +280,7 @@ fn child_die(notifier: i32, err: ChildErr) -> ! {
 }
 
 fn child_err_spew(cmd: &ChildProcess, code: i32, syserr: i32) {
-    fn as_fatal(msg: &[u8]) {
-        die_message_fmt(format_args!("{}", b(msg)));
-    }
-    let old = usage::set_error_routine(Some(as_fatal));
+    let old = usage::set_error_routine(Some(die_message_builtin));
     set_errno(syserr);
     match code {
         c if c == ChildErr::Chdir as i32 => {
@@ -743,6 +741,15 @@ pub fn finish_command(cmd: &mut ChildProcess) -> i32 {
     ret
 }
 
+/// Waits for a child from a signal handler.
+pub fn finish_command_in_signal(cmd: &ChildProcess) -> i32 {
+    let ret = wait_or_whine(cmd.pid, b"", true);
+    if ret != -1 {
+        trace2::child_exit(cmd, ret);
+    }
+    ret
+}
+
 pub fn run_command(cmd: &mut ChildProcess) -> i32 {
     if cmd.out < 0 || cmd.err < 0 {
         BUG!("run_command with a pipe can cause deadlock");
@@ -770,7 +777,7 @@ fn async_exit(code: i32) -> ! {
 }
 
 fn die_async(msg: &[u8]) -> ! {
-    die_message_fmt(format_args!("{}", b(msg)));
+    die_message_builtin(msg);
     if let Some((proc_in, proc_out)) = ASYNC_FDS.get() {
         for fd in [proc_in, proc_out] {
             if fd >= 0 {
@@ -1036,6 +1043,438 @@ pub fn pipe_command(
 /// `capture_command()`.
 pub fn capture_command(cmd: &mut ChildProcess, out: &mut Vec<u8>, hint: usize) -> i32 {
     pipe_command(cmd, None, Some((out, hint)), None)
+}
+
+/// The callbacks of `struct run_process_parallel_opts`, which share `self`
+/// instead of a data pointer. `out` is absent if the output is ungrouped.
+pub trait ParallelTasks {
+    /// State of one child (`pp_task_cb`).
+    type Task;
+
+    /// Fills in the next child to run, or returns `None` when there is none.
+    /// `no_stdin` is preset. Messages must go to `out`, not to stderr.
+    fn get_next_task(&mut self, cp: &mut ChildProcess, out: Option<&mut Vec<u8>>) -> Option<Self::Task>;
+
+    /// Returns 0 to continue; anything else stops starting children, and a
+    /// negative signal number also kills the running ones.
+    fn start_failure(&mut self, _out: Option<&mut Vec<u8>>, _task: &mut Self::Task) -> i32 {
+        0
+    }
+
+    /// Writes to the standard input of a child that asked for a pipe:
+    /// negative on error, 0 if there is more, positive when done. SIGPIPE is
+    /// ignored in the meantime.
+    fn feed_pipe(&mut self, _fd: i32, _task: &mut Self::Task) -> i32 {
+        1
+    }
+
+    /// The result is treated as that of [`Self::start_failure`].
+    fn task_finished(&mut self, _result: i32, _out: Option<&mut Vec<u8>>, _task: &mut Self::Task) -> i32 {
+        0
+    }
+}
+
+pub struct RunProcessParallelOpts<'a> {
+    pub tr2_category: Option<&'a str>,
+    pub tr2_label: Option<&'a str>,
+    pub processes: usize,
+    /// Let the children write to stdout and stderr as they please.
+    pub ungroup: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildState {
+    Free,
+    Working,
+    WaitCleanup,
+}
+
+struct ParallelChild<T> {
+    state: ChildState,
+    process: ChildProcess,
+    err: Vec<u8>,
+    data: Option<T>,
+}
+
+impl<T> ParallelChild<T> {
+    fn is_working(&self) -> bool {
+        self.state == ChildState::Working
+    }
+
+    fn is_receiving_input(&self) -> bool {
+        self.is_working() && self.process.in_ > 0
+    }
+
+    /// Grouped children have their stdout redirected to stderr.
+    fn is_sending_output(&self) -> bool {
+        self.is_working() && self.process.err > 0
+    }
+}
+
+/// Pids of working children for the signal handler, or 0. Leaked, because a
+/// handler on another thread may still look at it.
+static PP_FOR_SIGNAL: AtomicPtr<Vec<AtomicI32>> = AtomicPtr::new(null_mut());
+
+extern "C" fn handle_children_on_signal(sig: i32) {
+    // SAFETY: the pointer is null or a leaked box.
+    if let Some(pids) = unsafe { PP_FOR_SIGNAL.load(SeqCst).as_ref() } {
+        kill_children(pids, sig);
+    }
+    sigchain::pop_and_raise(sig);
+}
+
+fn kill_children(pids: &[AtomicI32], sig: i32) {
+    for pid in pids.iter().map(|p| p.load(SeqCst)).filter(|&p| p != 0) {
+        // SAFETY: plain system call.
+        unsafe { libc::kill(pid, sig) };
+    }
+}
+
+struct ParallelProcesses<'a, P: ParallelTasks> {
+    opts: &'a RunProcessParallelOpts<'a>,
+    tasks: &'a mut P,
+    nr_processes: usize,
+    children: Vec<ParallelChild<P::Task>>,
+    pids: &'static Vec<AtomicI32>,
+    shutdown: bool,
+    output_owner: usize,
+    /// Of finished children.
+    buffered_output: Vec<u8>,
+}
+
+fn write_stderr(buf: &mut Vec<u8>) {
+    let _ = write_in_full(2, buf);
+    buf.clear();
+}
+
+impl<'a, P: ParallelTasks> ParallelProcesses<'a, P> {
+    fn init(opts: &'a RunProcessParallelOpts<'a>, tasks: &'a mut P) -> Self {
+        let n = opts.processes;
+        if n == 0 {
+            BUG!("you must provide a non-zero number of processes!");
+        }
+        trace_printf!("run_processes_parallel: preparing to run up to {} tasks", n);
+        let pids: &'static Vec<AtomicI32> = Box::leak(Box::new((0..n).map(|_| AtomicI32::new(0)).collect()));
+        PP_FOR_SIGNAL.store(std::ptr::from_ref(pids).cast_mut(), SeqCst);
+        sigchain::push_common(handle_children_on_signal);
+        let child =
+            |_| ParallelChild { state: ChildState::Free, process: ChildProcess::new(), err: Vec::new(), data: None };
+        ParallelProcesses {
+            opts,
+            tasks,
+            nr_processes: 0,
+            children: (0..n).map(child).collect(),
+            pids,
+            shutdown: false,
+            output_owner: 0,
+            buffered_output: Vec::new(),
+        }
+    }
+
+    fn cleanup(&mut self) {
+        trace_printf!("run_processes_parallel: done");
+        // Not empty if get_next_task added messages in its last iteration.
+        write_stderr(&mut self.buffered_output);
+        sigchain::pop_common();
+    }
+
+    fn set_state(&mut self, i: usize, state: ChildState) {
+        self.children[i].state = state;
+        let pid = if state == ChildState::Working { self.children[i].process.pid } else { 0 };
+        self.pids[i].store(pid, SeqCst);
+    }
+
+    /// 0 if a task was started, 1 if not (out of work, or an uncritical
+    /// failure), negative to shut down and signal the children.
+    fn start_one(&mut self) -> i32 {
+        let ungroup = self.opts.ungroup;
+        let Some(i) = self.children.iter().position(|c| c.state == ChildState::Free) else {
+            BUG!("bookkeeping is hard");
+        };
+        let child = &mut self.children[i];
+        // Otherwise all children would share our stdin.
+        child.process.no_stdin = true;
+        let Some(mut data) = self.tasks.get_next_task(&mut child.process, (!ungroup).then_some(&mut child.err)) else {
+            self.buffered_output.append(&mut child.err);
+            return 1;
+        };
+        if !ungroup {
+            child.process.err = -1;
+            child.process.stdout_to_stderr = true;
+        }
+        if start_command(&mut child.process) != 0 {
+            let code = self.tasks.start_failure((!ungroup).then_some(&mut child.err), &mut data);
+            self.buffered_output.append(&mut child.err);
+            // C keeps the closed descriptors in the slot, where a later task
+            // could mistake them for its own.
+            child.process = ChildProcess::new();
+            if code != 0 {
+                self.shutdown = true;
+            }
+            return code;
+        }
+        child.data = Some(data);
+        self.nr_processes += 1;
+        self.set_state(i, ChildState::Working);
+        0
+    }
+
+    fn feed(&mut self, i: usize) {
+        let child = &mut self.children[i];
+        let Some(data) = &mut child.data else { return };
+        let ret = self.tasks.feed_pipe(child.process.in_, data);
+        if ret < 0 {
+            die_errno!("feed_pipe");
+        }
+        if ret > 0 {
+            close(child.process.in_);
+            child.process.in_ = 0;
+        }
+    }
+
+    fn buffer_io(&mut self, timeout: i32) {
+        let entry =
+            |wanted: bool, fd: i32, events: i16| libc::pollfd { fd: if wanted { fd } else { -1 }, events, revents: 0 };
+        let mut pfd: Vec<libc::pollfd> = self
+            .children
+            .iter()
+            .flat_map(|c| {
+                [
+                    entry(c.is_sending_output(), c.process.err, libc::POLLIN | libc::POLLHUP),
+                    entry(c.is_receiving_input(), c.process.in_, libc::POLLOUT),
+                ]
+            })
+            .collect();
+        // SAFETY: `pfd` is valid for its own length.
+        while unsafe { libc::poll(pfd.as_mut_ptr(), pfd.len() as libc::nfds_t, timeout) } < 0 {
+            if errno() == libc::EINTR {
+                continue;
+            }
+            let e = errno();
+            self.cleanup();
+            set_errno(e);
+            die_errno!("poll");
+        }
+        for (i, p) in pfd.as_chunks::<2>().0.iter().enumerate() {
+            if p[1].revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR) != 0 {
+                self.feed(i);
+            }
+            let child = &mut self.children[i];
+            if child.is_working() && p[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                let n = strbuf::read_once(&mut child.err, child.process.err, 0);
+                if n == 0 {
+                    close(child.process.err);
+                    self.set_state(i, ChildState::WaitCleanup);
+                } else if n < 0 && errno() != libc::EAGAIN {
+                    die_errno!("read");
+                }
+            }
+        }
+    }
+
+    fn handle_child_io(&mut self, timeout: i32) {
+        if self.opts.ungroup {
+            for i in 0..self.children.len() {
+                if self.children[i].is_receiving_input() {
+                    self.feed(i);
+                }
+            }
+            for i in 0..self.children.len() {
+                if self.children[i].is_working() && self.children[i].process.in_ == 0 {
+                    self.set_state(i, ChildState::WaitCleanup);
+                }
+            }
+        } else {
+            self.buffer_io(timeout);
+            let owner = &mut self.children[self.output_owner];
+            if owner.is_working() {
+                write_stderr(&mut owner.err);
+            }
+        }
+    }
+
+    fn collect_finished(&mut self) -> i32 {
+        let ungroup = self.opts.ungroup;
+        let n = self.children.len();
+        let mut result = 0;
+        while self.nr_processes > 0 {
+            let Some(i) = self.children.iter().position(|c| c.state == ChildState::WaitCleanup) else { break };
+            let child = &mut self.children[i];
+            let code = finish_command(&mut child.process);
+            let code = match &mut child.data {
+                Some(data) => self.tasks.task_finished(code, (!ungroup).then_some(&mut child.err), data),
+                None => BUG!("bookkeeping is hard"),
+            };
+            if code != 0 {
+                result = code;
+            }
+            if code < 0 {
+                break;
+            }
+            self.nr_processes -= 1;
+            child.data = None;
+            child.process = ChildProcess::new();
+            child.state = ChildState::Free;
+            if ungroup {
+                continue;
+            }
+            if i != self.output_owner {
+                self.buffered_output.append(&mut child.err);
+                continue;
+            }
+            write_stderr(&mut child.err);
+            write_stderr(&mut self.buffered_output);
+            // Pick the next process to output live, round robin.
+            let owner = self.output_owner;
+            let next = (0..n).find(|k| self.children[(owner + k) % n].is_working()).unwrap_or(n);
+            self.output_owner = (owner + next) % n;
+        }
+        result
+    }
+}
+
+/// Runs up to `opts.processes` children at the same time. Unless ungrouped,
+/// their stdout and stderr go to stderr without interleaving.
+pub fn run_processes_parallel<P: ParallelTasks>(opts: &RunProcessParallelOpts<'_>, tasks: &mut P) {
+    const TIMEOUT: i32 = 100;
+    const SPAWN_CAP: usize = 4;
+    let tr2 = opts.tr2_category.zip(opts.tr2_label);
+    if let Some((category, label)) = tr2 {
+        trace2::region_enter_printf(category, label, None, format_args!("max:{}", opts.processes));
+    }
+    let mut pp = ParallelProcesses::init(opts, tasks);
+    // Children may stop reading early, which their feeders deal with. This
+    // supersedes the handler that init() installed.
+    sigchain::push_ignore(libc::SIGPIPE);
+    loop {
+        for _ in 0..SPAWN_CAP {
+            if pp.shutdown || pp.nr_processes >= opts.processes {
+                break;
+            }
+            let code = pp.start_one();
+            if code == 0 {
+                continue;
+            }
+            if code < 0 {
+                pp.shutdown = true;
+                kill_children(pp.pids, -code);
+            }
+            break;
+        }
+        if pp.nr_processes == 0 {
+            break;
+        }
+        pp.handle_child_io(TIMEOUT);
+        let code = pp.collect_finished();
+        if code != 0 {
+            pp.shutdown = true;
+            if code < 0 {
+                kill_children(pp.pids, -code);
+            }
+        }
+    }
+    sigchain::pop(libc::SIGPIPE);
+    pp.cleanup();
+    if let Some((category, label)) = tr2 {
+        trace2::region_leave(category, label, None);
+    }
+}
+
+/// Prepares `git maintenance run --auto`; false if it is disabled.
+pub fn prepare_auto_maintenance(r: &'static Repository, quiet: bool, maint: &mut ChildProcess) -> bool {
+    let enabled = r
+        .config_get_bool("maintenance.auto")
+        .unwrap_or_else(|| r.config_get_int("gc.auto").is_none_or(|threshold| threshold > 0));
+    if !enabled {
+        return false;
+    }
+    let auto_detach = r
+        .config_get_bool("maintenance.autodetach")
+        // From when this used to run git-gc(1).
+        .or_else(|| r.config_get_bool("gc.autodetach"))
+        .unwrap_or_else(|| git_env_bool("GIT_TEST_MAINT_AUTO_DETACH", true));
+    maint.git_cmd = true;
+    maint.close_odb = Some(r);
+    maint.args(["maintenance", "run", "--auto"]);
+    maint.arg(if quiet { "--quiet" } else { "--no-quiet" });
+    maint.arg(if auto_detach { "--detach" } else { "--no-detach" });
+    true
+}
+
+pub fn run_auto_maintenance(r: &'static Repository, quiet: bool) -> i32 {
+    let mut maint = ChildProcess::new();
+    if prepare_auto_maintenance(r, quiet, &mut maint) { run_command(&mut maint) } else { 0 }
+}
+
+/// `enum start_bg_result`
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StartBgResult {
+    Ready,
+    /// The child could not be started.
+    Error,
+    /// The callback failed.
+    CbError,
+    Timeout,
+    /// The child ended before it was ready.
+    Died,
+}
+
+/// Starts a child that outlives this process, and waits until `wait_cb` says
+/// that it is ready: 0 for ready, positive for "not yet", negative on error.
+/// Do not call [`finish_command`].
+pub fn start_bg_command(
+    cmd: &mut ChildProcess,
+    wait_cb: &mut dyn FnMut(&ChildProcess) -> i32,
+    timeout_sec: u32,
+) -> StartBgResult {
+    if cmd.clean_on_exit {
+        BUG!("start_bg_command() does not allow non-zero clean_on_exit");
+    }
+    cmd.trace2_child_class.get_or_insert("background");
+    let result =
+        if start_command(cmd) != 0 { StartBgResult::Error } else { wait_until_ready(cmd, wait_cb, timeout_sec) };
+    cmd.clear();
+    crate::symlinks::invalidate_lstat_cache();
+    result
+}
+
+fn wait_until_ready(
+    cmd: &ChildProcess,
+    wait_cb: &mut dyn FnMut(&ChildProcess) -> i32,
+    timeout_sec: u32,
+) -> StartBgResult {
+    let time_limit = trace::gettimeofday().0 + i64::from(timeout_sec);
+    loop {
+        let mut status = 0;
+        // SAFETY: `status` is valid for writes.
+        let pid_seen = unsafe { libc::waitpid(cmd.pid, &mut status, libc::WNOHANG) };
+        if pid_seen == 0 {
+            let (what, result) = match wait_cb(cmd) {
+                0 => ("ready", StartBgResult::Ready),
+                1.. if trace::gettimeofday().0 < time_limit => continue,
+                // It may still get ready later, so leave it alone.
+                1.. => ("timeout", StartBgResult::Timeout),
+                _ => ("error", StartBgResult::CbError),
+            };
+            trace2::child_ready(cmd, what);
+            return result;
+        }
+        if pid_seen == cmd.pid {
+            let code = if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else if libc::WIFSIGNALED(status) {
+                libc::WTERMSIG(status) + 128
+            } else {
+                -1
+            };
+            trace2::child_exit(cmd, code);
+            return StartBgResult::Died;
+        }
+        if errno() != libc::EINTR {
+            trace2::child_exit(cmd, -1);
+            return StartBgResult::Error;
+        }
+    }
 }
 
 /// Unsets the variables that tie a process to the current repository.
