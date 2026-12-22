@@ -25,6 +25,7 @@ use crate::refs::{
     repo_dwim_ref,
 };
 use crate::regex::{REG_EXTENDED, Regex};
+use crate::remote::{BranchRef, branch_get, branch_get_push, branch_get_upstream};
 use crate::repository::{Repository, the_repository};
 use crate::setup::{is_inside_work_tree, prefix_path};
 use crate::strbuf::istarts_with;
@@ -830,31 +831,20 @@ fn branch_interpret_allowed(refname: &[u8], allowed: u32) -> bool {
         || allowed & INTERPRET_BRANCH_REMOTE != 0 && refname.starts_with(b"refs/remotes/")
 }
 
-/// `branch_get()` and `branch_get_upstream()` of remote.c. `None` is the current
-/// branch; the error is a message.
-fn branch_get_upstream(_branch: Option<&[u8]>) -> Result<Vec<u8>, Vec<u8>> {
-    die!("not ported: finding the upstream branch")
-}
-
-/// `branch_get()` and `branch_get_push()` of remote.c.
-fn branch_get_push(_branch: Option<&[u8]>) -> Result<Vec<u8>, Vec<u8>> {
-    die!("not ported: finding the push destination of a branch")
-}
-
 fn interpret_branch_mark(
     r: &'static Repository,
     name: &[u8],
     at: usize,
     buf: &mut Vec<u8>,
     get_mark: fn(&[u8]) -> usize,
-    get_data: fn(Option<&[u8]>) -> Result<Vec<u8>, Vec<u8>>,
+    get_data: fn(Option<BranchRef>) -> Result<Vec<u8>, Vec<u8>>,
     options: &InterpretBranchNameOptions,
 ) -> isize {
     let len = get_mark(&name[at..]);
     if len == 0 || name[..at].contains(&b':') {
         return -1;
     }
-    let value = match get_data((at != 0).then_some(&name[..at])) {
+    let value = match get_data(branch_get((at != 0).then_some(&name[..at]))) {
         Ok(value) => value,
         Err(_) if options.nonfatal_dangling_mark => return -1,
         Err(err) => die!("{}", b(&err)),

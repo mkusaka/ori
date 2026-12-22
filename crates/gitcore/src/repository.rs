@@ -167,6 +167,7 @@ pub struct Repository {
     /// Whether missing objects may be fetched from promisor remotes.
     pub fetch_if_missing: Cell<bool>,
 
+    pub(crate) remote_state: crate::remote::RemoteState,
     pub(crate) promisor_remote_config: crate::promisor_remote::PromisorRemoteConfig,
     pub repository_format_partial_clone: PathCell,
     pub repository_format_worktree_config: Cell<bool>,
@@ -344,6 +345,7 @@ impl Repository {
         self.config_values.reset();
         self.config_clear();
         self.promisor_remote_config.take();
+        self.remote_state.clear();
         self.objects.set(None);
         *self.index.borrow_mut() = None;
         self.hash_algo.set(None);
