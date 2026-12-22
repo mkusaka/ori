@@ -273,6 +273,17 @@ pub fn child_exit(cmd: &ChildProcess, code: i32) {
     }
 }
 
+/// [`child_exit`] in a signal handler, for a child known by its numbers.
+#[track_caller]
+pub fn child_exit_in_signal(pid: i32, child_id: i32, us_start: u64, code: i32) {
+    let at = Location::caller();
+    if is_enabled() {
+        let (us_now, us_abs) = now();
+        let us_child = if us_start != 0 { us_now.wrapping_sub(us_start) } else { 0 };
+        wanted().for_each(|t| t.child_exit(at, us_abs, child_id, pid, code, us_child));
+    }
+}
+
 /// A child that stays in the background is `ready`, or not (yet).
 #[track_caller]
 pub fn child_ready(cmd: &ChildProcess, ready: &str) {
