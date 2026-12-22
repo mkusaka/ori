@@ -15,7 +15,7 @@ use crate::hash::ObjectId;
 use crate::midx::{MidxFill, MultiPackIndex, load_multi_pack_index};
 use crate::object::ObjectType;
 use crate::object_file::set_file_times;
-use crate::oidtree::match_hex_prefix;
+use crate::oidtree::{OidPrefix, match_hex_prefix};
 use crate::packfile::{
     PACKDIR_FILE_GARBAGE, PACKDIR_FILE_IDX, PACKDIR_FILE_PACK, PackEntry, PackedGit, count_open_pack_fd,
     for_each_file_in_pack_dir,
@@ -345,13 +345,15 @@ impl OdbSourcePacked {
     fn for_each_prefixed_object_in_midx(
         &'static self,
         m: &MultiPackIndex,
-        prefix: &ObjectId,
-        opts: &ForEachObjectOptions<'_>,
+        prefix: &OidPrefix,
+        opts: &ForEachObjectOptions,
         request: Option<&ObjectInfo>,
         cb: &mut ForEachObjectCb<'_>,
     ) -> i32 {
         let mut pack_errors = false;
-        let len = opts.prefix_hex_len.min(prefix.algo().hexsz());
+        let algo = self.base.odb.repo.hash_algo();
+        let len = prefix.hexlen.min(algo.hexsz());
+        let prefix = ObjectId::from_raw(&prefix.hash, algo);
         for m in m.layers() {
             if m.num_objects == 0 {
                 continue;
@@ -359,7 +361,7 @@ impl OdbSourcePacked {
             // This is the location of the lowest object with an object name that
             // could match the prefix. See if we have 0, 1 or more objects that
             // actually match(es).
-            let first = m.bsearch_one(prefix).unwrap_or_else(|pos| pos);
+            let first = m.bsearch_one(&prefix).unwrap_or_else(|pos| pos);
             for i in first..m.total_objects() {
                 let Some(oid) = m.nth_midxed_object_oid(i) else { break };
                 if !match_hex_prefix(len, prefix.raw(), oid.raw()) {
@@ -389,8 +391,8 @@ impl OdbSourcePacked {
 
     fn for_each_prefixed_object(
         &'static self,
-        prefix: &ObjectId,
-        opts: &ForEachObjectOptions<'_>,
+        prefix: &OidPrefix,
+        opts: &ForEachObjectOptions,
         request: Option<&ObjectInfo>,
         cb: &mut ForEachObjectCb<'_>,
     ) -> i32 {
@@ -401,7 +403,9 @@ impl OdbSourcePacked {
             }
         }
         let mut pack_errors = false;
-        let len = opts.prefix_hex_len.min(prefix.algo().hexsz());
+        let algo = self.base.odb.repo.hash_algo();
+        let len = prefix.hexlen.min(algo.hexsz());
+        let prefix = ObjectId::from_raw(&prefix.hash, algo);
         for p in self.get_packs() {
             if p.multi_pack_index.get() || should_exclude_pack(p, opts.flags) {
                 continue;
@@ -410,7 +414,7 @@ impl OdbSourcePacked {
                 pack_errors = true;
                 continue;
             }
-            let first = p.bsearch(prefix).unwrap_or_else(|pos| pos);
+            let first = p.bsearch(&prefix).unwrap_or_else(|pos| pos);
             for i in first..p.num_objects.get() {
                 let Some(oid) = p.nth_packed_object_id(i) else { break };
                 if !match_hex_prefix(len, prefix.raw(), oid.raw()) {
@@ -427,7 +431,7 @@ impl OdbSourcePacked {
 
     fn for_each_unprefixed_object(
         &'static self,
-        opts: &ForEachObjectOptions<'_>,
+        opts: &ForEachObjectOptions,
         request: Option<&ObjectInfo>,
         cb: &mut ForEachObjectCb<'_>,
     ) -> i32 {
@@ -605,11 +609,11 @@ impl OdbSource for OdbSourcePacked {
         &'static self,
         request: Option<&ObjectInfo>,
         cb: &mut ForEachObjectCb<'_>,
-        opts: &ForEachObjectOptions<'_>,
+        opts: &ForEachObjectOptions,
     ) -> i32 {
         self.skip_mru_updates.set(true);
         let ret = match opts.prefix {
-            Some(prefix) => self.for_each_prefixed_object(prefix, opts, request, cb),
+            Some(prefix) => self.for_each_prefixed_object(&prefix, opts, request, cb),
             None => self.for_each_unprefixed_object(opts, request, cb),
         };
         self.skip_mru_updates.set(false);

@@ -57,7 +57,7 @@ compat/precompose_utf8.c	gitcore::precompose_utf8	ported
 trace2.c	gitcore::trace2	ported
 refs.c	gitcore::refs	ported (submodules by name pending)
 odb.c	gitcore::odb	ported
-object-name.c	gitcore::object_name	partial (configuration only)
+object-name.c	gitcore::object_name	ported (index entries, upstream branches of remote.c and descriptions of ambiguous commits pending)
 object.c	gitcore::object	ported
 dir.c	gitcore::dir	ported (index lookups wait for read-cache.c; nested submodules in connect_work_tree_and_git_dir() for submodule-config.c)
 reftable/basics.c	gitcore::reftable::basics	ported
@@ -185,3 +185,4 @@ userdiff.c	gitcore::userdiff	ported (textconv caching waits for notes-cache.c)
 reflog.c	gitcore::reflog	ported
 refspec.c	gitcore::refspec	ported (apply_negative_refspecs() waits for remote.c)
 pack-refs.c	gitcore::pack_refs	ported
+mailmap.c	gitcore::mailmap	ported
