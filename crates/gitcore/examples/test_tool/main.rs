@@ -3,6 +3,7 @@
 // Every command has the same signature, whether or not it edits `args`.
 #![allow(clippy::ptr_arg)]
 
+mod connection;
 mod hook;
 mod parse_options;
 mod progress;
@@ -17,14 +18,17 @@ use std::os::unix::ffi::OsStringExt;
 type Cmd = fn(&mut Vec<Vec<u8>>) -> i32;
 
 const CMDS: &[(&str, Cmd)] = &[
+    ("check-connected", connection::cmd_check_connected),
     ("column-filter", cmd_column_filter),
     ("early-scan-options", parse_options::cmd_early_scan_options),
     ("help", cmd_help),
     ("hook", hook::cmd_hook),
+    ("object-info", connection::cmd_object_info),
     ("parse-options", parse_options::cmd_parse_options),
     ("parse-options-flags", parse_options::cmd_parse_options_flags),
     ("parse-subcommand", parse_options::cmd_parse_subcommand),
     ("progress", progress::cmd_progress),
+    ("protocol-version", connection::cmd_protocol_version),
     ("run-command", run_command::cmd_run_command),
     ("string-list", cmd_string_list),
     ("trace2", trace2::cmd_trace2),

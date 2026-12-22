@@ -52,7 +52,10 @@ ident.c	gitcore::ident	ported
 symlinks.c	gitcore::symlinks	ported
 chdir-notify.c	gitcore::chdir_notify	ported
 copy.c	gitcore::copy	ported
-version.c	gitcore::version	partial
+version.c	gitcore::version	ported
+protocol.c	gitcore::protocol	ported
+protocol-caps.c	gitcore::protocol_caps	ported
+connected.c	gitcore::connected	ported (the transport hands over the lock file of a self-contained pack)
 compat/precompose_utf8.c	gitcore::precompose_utf8	ported
 trace2.c	gitcore::trace2	ported
 refs.c	gitcore::refs	ported (reference-transaction hook, submodules by name pending)
