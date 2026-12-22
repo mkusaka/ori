@@ -13,9 +13,9 @@ use crate::dir::{
 use crate::environment::GIT_ATTR_TREE;
 use crate::hash::ObjectId;
 use crate::object::{ObjectType, S_IFGITLINK, canon_mode};
+use crate::object_name::repo_get_oid_treeish;
 use crate::parse::git_env_bool;
 use crate::path::repo_git_path;
-use crate::pending::repo_get_oid_treeish;
 use crate::quote::unquote_c_style;
 use crate::read_cache::IndexState;
 use crate::refs::repo_resolve_gitlink_ref;

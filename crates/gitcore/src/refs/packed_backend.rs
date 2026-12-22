@@ -23,6 +23,7 @@ use crate::mmap::Mmap;
 use crate::repository::Repository;
 use crate::statinfo::StatValidity;
 use crate::tempfile::{Tempfile, create_tempfile};
+use crate::trace2::{self, CounterId};
 use crate::usage::{b, errno, set_errno, strerror};
 use crate::worktree::Worktree;
 use crate::wrapper::*;
@@ -392,6 +393,7 @@ impl PackedRefIterator {
             self.jump_cur += 1;
             if self.pos < end {
                 self.pos = end;
+                trace2::counter_add(CounterId::PackedRefsJumps, 1);
                 break;
             }
         }

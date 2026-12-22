@@ -58,7 +58,7 @@ fn oideq(a: &ObjectId, b: &ObjectId) -> bool {
 pub type NodeId = usize;
 
 /// `struct untracked_cache_dir`
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct UntrackedCacheDir {
     /// Sorted by name.
     pub dirs: Vec<NodeId>,
@@ -723,37 +723,6 @@ pub fn untracked_cache_remove_from_index(istate: &IndexState, path: &[u8]) {
 
 pub fn untracked_cache_add_to_index(istate: &IndexState, path: &[u8]) {
     untracked_cache_invalidate_path(istate, path, true);
-}
-
-/// t/helper/test-dump-untracked-cache.c: prints the contents.
-pub fn dump_untracked_cache(uc: &UntrackedCache) {
-    fn dump(nodes: &[UntrackedCacheDir], dir: NodeId, base: &mut Vec<u8>) {
-        let d = &nodes[dir];
-        let len = base.len();
-        addf!(*base, "{}/", b(&d.name));
-        printf!("{} {}", b(base), d.exclude_oid);
-        for (flag, name) in [(d.recurse, " recurse"), (d.check_only, " check_only"), (d.valid, " valid")] {
-            if flag {
-                printf!("{}", name);
-            }
-        }
-        printf!("\n");
-        let mut untracked: Vec<_> = d.untracked.iter().collect();
-        untracked.sort();
-        untracked.iter().for_each(|name| printf!("{}\n", b(name)));
-        let mut dirs = d.dirs.clone();
-        dirs.sort_by(|&x, &y| nodes[x].name.cmp(&nodes[y].name));
-        dirs.into_iter().for_each(|sub| dump(nodes, sub, base));
-        base.truncate(len);
-    }
-    printf!("info/exclude {}\n", uc.ss_info_exclude.get().oid);
-    printf!("core.excludesfile {}\n", uc.ss_excludes_file.get().oid);
-    printf!("exclude_per_dir {}\n", b(&uc.exclude_per_dir));
-    printf!("flags {:08x}\n", uc.dir_flags);
-    let nodes = uc.nodes.borrow();
-    if !nodes.is_empty() {
-        dump(&nodes, 0, &mut Vec::new());
-    }
 }
 
 #[cfg(test)]
