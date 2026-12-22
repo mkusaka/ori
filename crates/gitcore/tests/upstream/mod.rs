@@ -73,6 +73,26 @@ impl Repo {
         out
     }
 
+    /// Runs the `test_tool` example, in the same environment as upstream.
+    pub fn ours(&self, args: &[&str], env: &[(&str, &str)], input: &[u8]) -> Output {
+        // Below <target>/<profile>; how deep depends on the version of cargo.
+        let exe = std::env::current_exe().unwrap();
+        let tool = exe.ancestors().map(|p| p.join("examples/test_tool")).find(|p| p.is_file());
+        self.run(tool.expect("cargo builds the examples along with the tests").to_str().unwrap(), args, env, input)
+    }
+
+    /// Both commands must have the same output and exit code.
+    pub fn compare(&self, ours: &[&str], theirs: &[&str], env: &[(&str, &str)]) -> String {
+        let (a, b) = (self.ours(ours, env, b""), self.run("git", theirs, env, b""));
+        let text = |out: &Output| {
+            let (out, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            format!("{out}--\n{err}")
+        };
+        let (a, b) = (format!("{:?}\n{}", a.status.code(), text(&a)), format!("{:?}\n{}", b.status.code(), text(&b)));
+        assert_eq!(a, b, "{ours:?} vs {theirs:?}");
+        a
+    }
+
     /// The output of a git command that must succeed.
     pub fn git_with(&self, args: &[&str], env: &[(&str, &str)], input: &[u8]) -> Vec<u8> {
         let out = self.run("git", args, env, input);

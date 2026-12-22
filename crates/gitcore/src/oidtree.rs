@@ -1,7 +1,7 @@
 //! Ordered maps of object names with lookup by prefix. Ported from oidtree.c;
 //! upstream's crit-bit tree also iterates in lexicographic order.
 
-use crate::hash::{MAX_RAWSZ, ObjectId};
+use crate::hash::{HashAlgo, MAX_RAWSZ, ObjectId};
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
@@ -19,6 +19,35 @@ impl<V> Default for OidTree<V> {
 pub fn match_hex_prefix(len: usize, a: &[u8], b: &[u8]) -> bool {
     let n = len / 2;
     a[..n] == b[..n] && (len.is_multiple_of(2) || (a[n] ^ b[n]) & 0xf0 == 0)
+}
+
+/// The first `hexlen` digits of object names.
+#[derive(Clone, Copy, Debug)]
+pub struct OidPrefix {
+    /// The remaining digits are zero.
+    pub hash: [u8; MAX_RAWSZ],
+    pub hexlen: usize,
+    /// `None` finds names of any algorithm.
+    pub algo: Option<HashAlgo>,
+}
+
+impl OidPrefix {
+    pub fn new(oid: &ObjectId, hexlen: usize) -> OidPrefix {
+        let mut hash = *oid.padded();
+        let whole = hexlen.div_ceil(2).min(MAX_RAWSZ);
+        hash[whole..].fill(0);
+        if !hexlen.is_multiple_of(2) && hexlen < 2 * MAX_RAWSZ {
+            hash[whole - 1] &= 0xf0;
+        }
+        OidPrefix { hash, hexlen: hexlen.min(2 * MAX_RAWSZ), algo: Some(oid.algo()) }
+    }
+
+    /// The lowest name that can match.
+    fn first(&self) -> ObjectId {
+        let algo =
+            if self.hash[HashAlgo::Sha1.rawsz()..].iter().all(|&c| c == 0) { HashAlgo::Sha1 } else { HashAlgo::Sha256 };
+        ObjectId::from_raw(&self.hash, algo)
+    }
 }
 
 impl<V> OidTree<V> {
@@ -47,23 +76,13 @@ impl<V> OidTree<V> {
         self.map.is_empty()
     }
 
-    /// `oidtree_each()`: the entries whose name starts with the first `hexlen`
-    /// digits of `prefix`, for the same hash algorithm.
-    pub fn each(&self, prefix: &ObjectId, hexlen: usize) -> impl Iterator<Item = (&ObjectId, &V)> {
-        let algo = prefix.algo();
-        let hexlen = hexlen.min(algo.hexsz());
-        let mut raw = [0; MAX_RAWSZ];
-        raw[..hexlen / 2].copy_from_slice(&prefix.raw()[..hexlen / 2]);
-        if !hexlen.is_multiple_of(2) {
-            raw[hexlen / 2] = prefix.raw()[hexlen / 2] & 0xf0;
-        }
-        let start = ObjectId::from_raw(&raw, algo);
-        // Of two equal hashes the smaller algorithm sorts first, so nothing
-        // that matches precedes `start`.
+    /// `oidtree_each()`: the names that start with `prefix`, in order. Names that
+    /// are shorter than the prefix are taken to be followed by zeros.
+    pub fn each(&self, prefix: OidPrefix) -> impl Iterator<Item = (&ObjectId, &V)> {
         self.map
-            .range((Bound::Included(start), Bound::Unbounded))
-            .take_while(move |(oid, _)| match_hex_prefix(hexlen.min(oid.algo().hexsz()), oid.raw(), start.raw()))
-            .filter(move |(oid, _)| oid.algo() == algo)
+            .range((Bound::Included(prefix.first()), Bound::Unbounded))
+            .take_while(move |(oid, _)| match_hex_prefix(prefix.hexlen, oid.padded(), &prefix.hash))
+            .filter(move |(oid, _)| prefix.algo.is_none_or(|algo| oid.algo() == algo))
     }
 }
 
@@ -79,11 +98,15 @@ mod tests {
             t.insert(ObjectId::from_raw(&[i; 20], HashAlgo::Sha1), ());
         }
         let p = ObjectId::from_raw(&[0xab; 20], HashAlgo::Sha1);
-        let n = |len| t.each(&p, len).map(|(o, _)| o.raw()[0]).collect::<Vec<_>>();
+        let n = |len| t.each(OidPrefix::new(&p, len)).map(|(o, _)| o.raw()[0]).collect::<Vec<_>>();
         assert_eq!(n(0).len(), 256);
         assert_eq!(n(1), (0xa0..=0xaf).collect::<Vec<_>>());
         assert_eq!(n(2), [0xab]);
         assert_eq!(n(40), [0xab]);
-        assert_eq!(t.each(&HashAlgo::Sha256.null_oid(), 0).count(), 0);
+        assert_eq!(t.each(OidPrefix::new(&HashAlgo::Sha256.null_oid(), 0)).count(), 0);
+        assert_eq!(t.each(OidPrefix { algo: None, ..OidPrefix::new(&HashAlgo::Sha256.null_oid(), 0) }).count(), 256);
+        assert_eq!(t.each(OidPrefix { hexlen: 42, ..OidPrefix::new(&p, 40) }).count(), 1);
+        let long = ObjectId::from_raw(&[0xab; 32], HashAlgo::Sha256);
+        assert_eq!(t.each(OidPrefix { algo: None, ..OidPrefix::new(&long, 42) }).count(), 0);
     }
 }

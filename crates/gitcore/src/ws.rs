@@ -5,7 +5,7 @@
 use crate::attr::{AttrValue, StaticAttrCheck};
 use crate::cstdlib::atoi;
 use crate::ctype::isspace;
-use crate::pending::IndexState;
+use crate::read_cache::IndexState;
 use crate::stdio::Stream;
 use crate::usage::b;
 use std::sync::atomic::{AtomicU32, Ordering};

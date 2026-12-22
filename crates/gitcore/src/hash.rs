@@ -126,6 +126,11 @@ impl ObjectId {
         &self.hash[..self.algo.rawsz()]
     }
 
+    /// The name followed by zeros.
+    pub fn padded(&self) -> &[u8; MAX_RAWSZ] {
+        &self.hash
+    }
+
     pub fn is_null(&self) -> bool {
         self.hash == [0; MAX_RAWSZ]
     }
