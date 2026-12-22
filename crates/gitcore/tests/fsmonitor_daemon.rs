@@ -202,19 +202,34 @@ fn start_with_pid(w: &Watched) -> i32 {
 /// Commands use the daemon through the index.
 #[test]
 fn index_uses_the_daemon() {
-    let Some(w) = Watched::new("fsm-index", true, false) else { return };
-    let git = |args: &[&str]| w.repo.text(&[&["-C", "work"], args].concat());
-    w.repo.write("work/a", "a");
-    w.repo.write("work/b", "b");
-    git(&["add", "."]);
-    git(&["commit", "-qm", "x"]);
-    assert!(w.daemon(&["start"]).starts_with("Some(0)"));
-    git(&["config", "core.fsmonitor", "true"]);
-    git(&["update-index", "--fsmonitor"]);
-    assert_eq!(git(&["status", "--porcelain"]), "");
-    w.repo.write("work/a", "changed");
-    w.repo.write("work/new", "new");
-    assert_eq!(git(&["status", "--porcelain"]), " M a\n?? new");
-    let dump = String::from_utf8(w.repo.ours(&["-C", "work", "dump-fsmonitor"], &[], b"").stdout).unwrap();
-    assert!(dump.contains("builtin:") && dump.trim_end().ends_with("-+"), "{dump}");
+    let use_index = |ours: bool| {
+        let w = Watched::new(&format!("fsm-index-{ours}"), ours, false)?;
+        let git = |args: &[&str]| w.repo.text(&[&["-C", "work"], args].concat());
+        // The state of the entries, without the sequence number, which depends on
+        // how the system groups the events.
+        let dump = || {
+            let args = ["-C", "work", "dump-fsmonitor"];
+            let theirs = show(&w.repo.run("t/helper/test-tool", &args, &[], b""));
+            assert_eq!(show(&w.repo.ours(&args, &[], b"")), theirs);
+            assert!(theirs.contains("builtin:test_00000001:"), "{theirs}");
+            theirs.lines().last().unwrap().to_owned()
+        };
+        w.repo.write("work/a", "a");
+        w.repo.write("work/b", "b");
+        git(&["add", "."]);
+        git(&["commit", "-qm", "x"]);
+        assert!(w.daemon(&["start"]).starts_with("Some(0)"));
+        git(&["config", "core.fsmonitor", "true"]);
+        git(&["update-index", "--fsmonitor"]);
+        let mut log = vec![git(&["status", "--porcelain"]), dump()];
+        w.repo.write("work/a", "changed");
+        w.repo.write("work/new", "new");
+        log.extend([git(&["status", "--porcelain"]), dump()]);
+        git(&["add", "a"]);
+        log.extend([git(&["status", "--porcelain"]), dump()]);
+        Some(log)
+    };
+    let (Some(theirs), Some(ours)) = (use_index(false), use_index(true)) else { return };
+    assert_eq!(ours, theirs);
+    assert_eq!([&ours[0], &ours[2], &ours[4]], ["", " M a\n?? new", "M  a\n?? new"]);
 }
