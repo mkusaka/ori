@@ -41,7 +41,7 @@ config.c	gitcore::config	ported (blobs wait for the object database)
 environment.c	gitcore::environment	ported
 repository.c	gitcore::repository	partial (submodule_init, read_index pending)
 repo-settings.c	gitcore::repository	ported
-setup.c	gitcore::setup	partial (creating the reference database, moving linked worktrees pending)
+setup.c	gitcore::setup	ported
 tempfile.c	gitcore::tempfile	ported
 lockfile.c	gitcore::lockfile	ported
 trace.c	gitcore::trace	ported
@@ -55,7 +55,7 @@ copy.c	gitcore::copy	ported
 version.c	gitcore::version	partial
 compat/precompose_utf8.c	gitcore::precompose_utf8	ported
 trace2.c	gitcore::trace2	ported
-refs.c	gitcore::refs	ported (reference-transaction hook, submodules by name pending)
+refs.c	gitcore::refs	ported (submodules by name pending)
 odb.c	gitcore::odb	ported
 object-name.c	gitcore::object_name	partial (configuration only)
 object.c	gitcore::object	ported
@@ -157,7 +157,7 @@ refs/refs-internal.h	gitcore::refs::internal	ported
 refs/iterator.c	gitcore::refs::iterator	ported
 refs/ref-cache.c	gitcore::refs::ref_cache	ported
 refs/debug.c	gitcore::refs::debug	ported
-refs/packed-backend.c	gitcore::refs::packed_backend	ported (trace2 counter of jumps pending)
+refs/packed-backend.c	gitcore::refs::packed_backend	ported
 refs/files-backend.c	gitcore::refs::files_backend	ported
 worktree.c	gitcore::worktree	ported (rebase and bisect state wait for wt-status.c)
 dir-iterator.c	gitcore::dir_iterator	ported
@@ -182,3 +182,6 @@ attr.c	gitcore::attr	ported (index lookups wait for read-cache.c)
 convert.c	gitcore::convert	ported (index lookups wait for read-cache.c)
 merge-ll.c	gitcore::merge_ll	ported
 userdiff.c	gitcore::userdiff	ported (textconv caching waits for notes-cache.c)
+reflog.c	gitcore::reflog	ported
+refspec.c	gitcore::refspec	ported (apply_negative_refspecs() waits for remote.c)
+pack-refs.c	gitcore::pack_refs	ported

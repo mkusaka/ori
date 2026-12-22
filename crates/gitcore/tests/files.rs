@@ -1,6 +1,6 @@
 //! Compares attributes, conversion, ignored and untracked files, pathspecs and
 //! content merges with upstream git, on generated trees. The commands of ours
-//! are those of the `worktree` tool in examples/test_tool.
+//! are those of the `files` tool in examples/test_tool.
 
 mod upstream;
 
@@ -53,11 +53,11 @@ fn same(what: &str, got: &[u8], want: &[u8]) {
 /// No index: ours cannot read one yet.
 const NO_INDEX: (&str, &str) = ("GIT_INDEX_FILE", "none");
 
-/// Runs `git` upstream and `test_tool worktree` in ours, and compares output,
+/// Runs `git` upstream and `test_tool files` in ours, and compares output,
 /// messages and whether they succeed.
 fn compare(repo: &Repo, what: &str, theirs: &[&str], ours: &[&str], env: &[(&str, &str)], input: [&[u8]; 2]) -> Output {
     let want = repo.run("git", theirs, env, input[0]);
-    let ours: Vec<&str> = ["worktree"].iter().chain(ours).copied().collect();
+    let ours: Vec<&str> = ["files"].iter().chain(ours).copied().collect();
     let got = repo.run(&tool(), &ours, env, input[1]);
     let context = format!("{what}: git {theirs:?} and test_tool {ours:?}");
     same(&format!("{context}: {}", text(&got.stderr)), &got.stdout, &want.stdout);
@@ -278,7 +278,7 @@ fn untracked_cache() {
         let what = format!("seed {seed}");
         let tool = tool();
         let run = |args: &[&str]| {
-            let out = repo.run(&tool, &[&["worktree"], args].concat(), &[], b"");
+            let out = repo.run(&tool, &[&["files"], args].concat(), &[], b"");
             assert!(out.status.success(), "{what}: {args:?}: {}", text(&out.stderr));
             text(&out.stdout)
         };
@@ -474,7 +474,7 @@ fn checkout<'a>(repo: &Repo, what: &str, env: &[(&str, &str)], files: impl Itera
     let want = repo.run("git", &args, &with_index, b"");
     let want_log = log("theirs");
     let input: String = files.iter().map(|(oid, path)| format!("{oid} {path}\0")).collect();
-    let got = repo.run(&tool(), &["worktree", "checkout", "ours/"], env, input.as_bytes());
+    let got = repo.run(&tool(), &["files", "checkout", "ours/"], env, input.as_bytes());
     let got_log = log("ours");
     let what = format!("{what}: checkout");
     same(&what, &got.stderr, &want.stderr);
@@ -728,7 +728,7 @@ fn merges() {
         let tree = tree.split("\\0").next().unwrap();
         for (name, v) in &names {
             let want = repo.git(&["cat-file", "blob", &format!("{tree}:{name}")]);
-            let mut args = vec!["worktree", "merge", name, &trees[0][*v], &trees[1][*v], &trees[2][*v]];
+            let mut args = vec!["files", "merge", name, &trees[0][*v], &trees[1][*v], &trees[2][*v]];
             args.extend(renormalize.then_some("renormalize"));
             let got = repo.run(&tool(), &args, &[NO_INDEX], b"");
             let what = format!("{name} {style}: {}{}", text(&out.stderr), text(&got.stderr));

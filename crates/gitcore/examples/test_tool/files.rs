@@ -391,7 +391,7 @@ fn merge(istate: &IndexState, args: &[Vec<u8>]) -> i32 {
     result as i32
 }
 
-pub fn cmd_worktree(args: &mut Vec<Vec<u8>>) -> i32 {
+pub fn cmd_files(args: &mut Vec<Vec<u8>>) -> i32 {
     let repo = the_repository();
     repo.initialize();
     let prefix = setup_git_directory(repo);

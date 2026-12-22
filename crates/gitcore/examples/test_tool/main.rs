@@ -3,13 +3,14 @@
 // Every command has the same signature, whether or not it edits `args`.
 #![allow(clippy::ptr_arg)]
 
+mod files;
 mod hook;
 mod parse_options;
 mod pkt_line;
 mod progress;
+mod refs;
 mod run_command;
 mod trace2;
-mod worktree;
 
 use gitcore::string_list::StringList;
 use gitcore::usage::b;
@@ -20,17 +21,24 @@ type Cmd = fn(&mut Vec<Vec<u8>>) -> i32;
 
 const CMDS: &[(&str, Cmd)] = &[
     ("early-scan-options", parse_options::cmd_early_scan_options),
+    ("files", files::cmd_files),
     ("help", cmd_help),
     ("hook", hook::cmd_hook),
+    ("init", refs::cmd_init),
+    ("pack-refs", refs::cmd_pack_refs),
     ("parse-options", parse_options::cmd_parse_options),
     ("parse-options-flags", parse_options::cmd_parse_options_flags),
     ("parse-subcommand", parse_options::cmd_parse_subcommand),
     ("pkt-line", pkt_line::cmd_pkt_line),
     ("progress", progress::cmd_progress),
+    ("ref-store", refs::cmd_ref_store),
+    ("reflog", refs::cmd_reflog),
+    ("refs", refs::cmd_refs),
     ("run-command", run_command::cmd_run_command),
     ("string-list", cmd_string_list),
     ("trace2", trace2::cmd_trace2),
-    ("worktree", worktree::cmd_worktree),
+    ("update-ref", refs::cmd_update_ref),
+    ("worktree", refs::cmd_worktree),
 ];
 
 /// t/helper/test-string-list.c
