@@ -5,11 +5,15 @@
 
 #[macro_use]
 pub mod usage;
+#[macro_use]
+pub mod strbuf;
+pub mod abspath;
 pub mod ctype;
 pub mod hash;
 pub mod hex;
+#[macro_use]
+pub mod path;
+pub mod quote;
 pub mod sigchain;
 pub mod stdio;
-#[macro_use]
-pub mod strbuf;
 pub mod wrapper;
