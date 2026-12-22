@@ -1058,6 +1058,10 @@ mod tests {
 
     #[test]
     fn exit_codes_and_missing_programs() {
+        // As main() of git does; the Rust runtime ignores the signal, and an
+        // ignored signal is inherited by children.
+        // SAFETY: the default action needs no handler.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
         let mut c = ChildProcess { use_shell: true, ..ChildProcess::default() };
         c.arg("exit 7");
         assert_eq!(run_command(&mut c), 7);

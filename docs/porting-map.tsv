@@ -56,9 +56,9 @@ version.c	gitcore::version	partial
 compat/precompose_utf8.c	gitcore::precompose_utf8	ported
 trace2.c	gitcore::trace2	placeholder (dies if tracing is requested)
 refs.c	gitcore::refs	partial (names and storage formats only)
-odb.c	gitcore::odb	partial (location and storage formats only)
+odb.c	gitcore::odb	ported
 object-name.c	gitcore::object_name	partial (configuration only)
-object.c	gitcore::object	partial (type names only)
+object.c	gitcore::object	ported
 dir.c	gitcore::dir	partial (dir_inside_of only)
 reftable/basics.c	gitcore::reftable::basics	ported
 reftable/block.c	gitcore::reftable::block	ported
@@ -94,3 +94,30 @@ ewah/ewah_rlw.c	gitcore::ewah::ewah_rlw	ported
 kwset.c	gitcore::kwset	ported
 git-zlib.c	gitcore::git_zlib	ported
 diffcore-delta.c	gitcore::diffcore_delta	partial (filespec caching left to the caller)
+alloc.c	gitcore::alloc	ported
+blob.c	gitcore::blob	ported
+tree.c	gitcore::tree	partial (parsing pending)
+tag.c	gitcore::tag	partial (parsing, signature checks pending)
+commit.c	gitcore::commit	partial (lookup, lists, buffers; parsing and the rest pending)
+commit-slab.h	gitcore::commit_slab	ported
+commit-graph.c	gitcore::commit_graph	pending (placeholder: no lookups)
+object-file.c	gitcore::object_file	partial (work tree files, transactions pending)
+object-file-convert.c	gitcore::object_file	pending (dies when needed)
+loose.c	gitcore::loose	pending (dies when needed)
+odb/source.c	gitcore::odb::source	ported
+odb/source-files.c	gitcore::odb::source_files	partial (optimize pending)
+odb/source-loose.c	gitcore::odb::source_loose	ported
+odb/source-inmemory.c	gitcore::odb::source_inmemory	ported
+odb/source-packed.c	gitcore::odb::source_packed	pending (dies when packs exist)
+odb/streaming.c	gitcore::odb::streaming	ported
+odb/transaction.c	gitcore::odb::transaction	ported
+oid-array.c	gitcore::oid_array	ported
+oidset.c	gitcore::oidset	ported
+oidmap.c	gitcore::oidset	ported
+oidtree.c	gitcore::oidtree	ported
+replace-object.c	gitcore::replace_object	ported (reading the references pending)
+statinfo.c	gitcore::statinfo	ported
+write-or-die.c	gitcore::write_or_die	ported
+packfile.c	gitcore::packfile	pending
+promisor-remote.c	gitcore::promisor_remote	pending (dies when needed)
+progress.c	gitcore::progress	pending (dies when needed)

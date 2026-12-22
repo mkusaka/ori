@@ -10,7 +10,7 @@ use crate::dir::{dir_inside_of, is_inside_dir};
 use crate::environment::{Flag, Text, fspatheq, fspathncmp, git_default_core_config};
 use crate::hash::HashAlgo;
 use crate::hex::get_oid_hex_any;
-use crate::odb::odb_new;
+use crate::odb::{ODB_NEW_HONOR_ENV, odb_new};
 use crate::parse::{git_env_bool, strtoumax};
 use crate::path::*;
 use crate::precompose_utf8::precompose_string_if_needed;
@@ -1245,7 +1245,7 @@ pub fn enter_repo(repo: &'static Repository, path: &[u8], flags: u32) -> Option<
     if let Err(err) = apply_repository_format(repo, &format, true) {
         die!("{}", b(&err));
     }
-    repo.set_objects(odb_new(repo, true));
+    repo.set_objects(odb_new(repo, ODB_NEW_HONOR_ENV));
     HAVE_REPOSITORY.set(true);
     Some(validated_path)
 }
@@ -1307,7 +1307,7 @@ pub fn setup_git_directory_gently(repo: &'static Repository, mut nongit_ok: Opti
             if let Err(err) = apply_repository_format(repo, format, true) {
                 die!("{}", b(&err));
             }
-            repo.set_objects(odb_new(repo, true));
+            repo.set_objects(odb_new(repo, ODB_NEW_HONOR_ENV));
         }
     }
     // This looks at the configuration of the repository found above.

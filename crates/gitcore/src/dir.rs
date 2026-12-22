@@ -22,6 +22,52 @@ pub fn dir_inside_of(subdir: &[u8], dir: &[u8]) -> Option<usize> {
     is_dir_sep(next).then_some(n + 1)
 }
 
+/// A directory entry; `d_type` is `libc::DT_UNKNOWN` if the filesystem does not
+/// tell.
+pub struct DirEntry {
+    pub name: Vec<u8>,
+    pub d_type: u8,
+}
+
+/// An open directory; `DIR *`.
+pub struct Dir(std::ptr::NonNull<libc::DIR>);
+
+/// `opendir()`; fails with errno set.
+pub fn read_dir(path: &[u8]) -> Option<Dir> {
+    // SAFETY: the path is NUL-terminated.
+    std::ptr::NonNull::new(unsafe { libc::opendir(crate::wrapper::cstr(path).as_ptr()) }).map(Dir)
+}
+
+/// `readdir_skip_dot_and_dotdot()`
+impl Iterator for Dir {
+    type Item = DirEntry;
+    fn next(&mut self) -> Option<DirEntry> {
+        loop {
+            crate::usage::set_errno(0);
+            // SAFETY: the stream is open; the entry is copied before the next
+            // call, and its name is NUL-terminated.
+            let entry = unsafe {
+                let de = libc::readdir(self.0.as_ptr());
+                if de.is_null() {
+                    return None;
+                }
+                let name = std::ffi::CStr::from_ptr((&raw const (*de).d_name).cast()).to_bytes().to_vec();
+                DirEntry { name, d_type: (*de).d_type }
+            };
+            if entry.name != b"." && entry.name != b".." {
+                return Some(entry);
+            }
+        }
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        // SAFETY: opened by opendir() and closed only here.
+        unsafe { libc::closedir(self.0.as_ptr()) };
+    }
+}
+
 pub fn is_inside_dir(dir: &[u8]) -> bool {
     dir_inside_of(&xgetcwd(), dir).is_some()
 }

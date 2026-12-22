@@ -1,5 +1,6 @@
 //! References. Ported from refs.c; only names and formats so far.
 
+use crate::hash::ObjectId;
 use crate::lockfile::LOCK_SUFFIX;
 use crate::odb::split_uri;
 use crate::repository::{RefStorageFormat, Repository};
@@ -148,6 +149,23 @@ pub fn sanitize_refname_component(refname: &[u8], out: &mut Vec<u8>) {
 /// The branch `HEAD` points at, for `onbranch:` conditions.
 pub fn head_branch_for_config(_repo: &'static Repository) -> Option<Vec<u8>> {
     die!("not ported: reading HEAD for an includeIf \"onbranch:\" condition")
+}
+
+/// `refs_for_each_replace_ref()`: calls `cb` with the original name, its
+/// replacement and the reference name. Until the reference backends are ported,
+/// this only recognizes repositories that cannot have any.
+pub fn for_each_replace_ref(r: &'static Repository, _cb: &mut dyn FnMut(&ObjectId, &ObjectId, &[u8])) {
+    let dir = r.common_dir();
+    let mut packed = Vec::new();
+    let has_packed = crate::strbuf::read_file(&mut packed, &[dir, b"/packed-refs"].concat()) >= 0
+        && packed.windows(14).any(|w| w == b" refs/replace/");
+    if has_packed
+        || crate::abspath::is_directory(&[dir, b"/refs/replace"].concat())
+        || crate::abspath::is_directory(&[dir, b"/reftable"].concat())
+        || crate::wrapper::getenv("GIT_REFERENCE_BACKEND").is_some()
+    {
+        die!("not ported: reading replace references")
+    }
 }
 
 #[cfg(test)]

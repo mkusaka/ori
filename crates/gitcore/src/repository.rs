@@ -4,6 +4,7 @@ use crate::config::{ConfigSet, git_config_perm};
 use crate::environment::RepoConfigValues;
 use crate::hash::HashAlgo;
 use crate::lockfile::LockFile;
+use crate::object::ParsedObjectPool;
 use crate::odb::Odb;
 use crate::parse::{git_env_bool, git_parse_maybe_bool};
 use crate::setup::{self, RepositoryFormat};
@@ -140,6 +141,7 @@ pub struct Repository {
     pub ref_storage_payload: PathCell,
     pub object_storage_format: Cell<ObjectStorageFormat>,
     pub object_storage_payload: PathCell,
+    pub parsed_objects: ParsedObjectPool,
     /// The object database, once the repository has been set up.
     pub(crate) objects: Cell<Option<&'static Odb>>,
     pub(crate) alternate_shallow_file: PathCell,
@@ -298,7 +300,7 @@ impl Repository {
             warning!("{}", b(&err));
             return None;
         }
-        repo.set_objects(crate::odb::odb_new(repo, false));
+        repo.set_objects(crate::odb::odb_new(repo, 0));
         if let Some(worktree) = worktree {
             repo.set_worktree(worktree);
         }

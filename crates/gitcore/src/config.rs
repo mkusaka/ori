@@ -971,7 +971,7 @@ pub fn git_config_from_blob_oid(
     oid: &ObjectId,
     scope: ConfigScope,
 ) -> i32 {
-    let Some((kind, buf)) = crate::odb::read_object(repo, oid) else {
+    let Some((kind, buf)) = repo.objects().read_object(oid) else {
         return error!("unable to load config blob object '{}'", b(name));
     };
     if kind != crate::object::ObjectType::Blob {
