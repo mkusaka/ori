@@ -98,7 +98,7 @@ alloc.c	gitcore::alloc	ported
 blob.c	gitcore::blob	ported
 tree.c	gitcore::tree	ported
 tag.c	gitcore::tag	ported
-commit.c	gitcore::commit	partial (get_fork_point, ignored_log_message_bytes, run_commit_hook pending)
+commit.c	gitcore::commit	partial (ignored_log_message_bytes pending)
 commit-slab.h	gitcore::commit_slab	ported
 commit-graph.c	gitcore::commit_graph	pending (placeholder: no lookups)
 object-file.c	gitcore::object_file	partial (work tree files, transactions pending)
@@ -118,7 +118,7 @@ replace-object.c	gitcore::replace_object	ported
 statinfo.c	gitcore::statinfo	ported
 write-or-die.c	gitcore::write_or_die	ported
 packfile.c	gitcore::packfile	ported
-promisor-remote.c	gitcore::promisor_remote	ported (object filters of list-objects-filter-options.c pending)
+promisor-remote.c	gitcore::promisor_remote	ported
 tree-walk.c	gitcore::tree_walk	ported (attribute pathspecs pending)
 shallow.c	gitcore::shallow	partial (shallow file and grafts)
 pathspec.c	gitcore::pathspec	ported
@@ -206,3 +206,4 @@ mailmap.c	gitcore::mailmap	ported
 reflog.c	gitcore::reflog	ported
 refspec.c	gitcore::refspec	ported (apply_negative_refspecs() waits for remote.c)
 pack-refs.c	gitcore::pack_refs	ported
+list-objects-filter-options.c	gitcore::list_objects_filter_options	ported

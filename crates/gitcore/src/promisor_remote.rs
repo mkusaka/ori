@@ -5,6 +5,7 @@ use crate::config::{config_error_nonbool, git_config_bool, git_config_string, gi
 use crate::config::{repo_config, repo_config_set_gently};
 use crate::ctype::{isalnum, iscntrl};
 use crate::hash::ObjectId;
+use crate::list_objects_filter_options::{ListObjectsFilterChoice, ListObjectsFilterOptions};
 use crate::odb::OBJECT_INFO_SKIP_FETCH_OBJECT;
 use crate::packfile::is_promisor_object;
 use crate::parse::{git_env_bool, git_env_ulong};
@@ -691,25 +692,9 @@ fn store_one_field(
     true
 }
 
-/// `struct list_objects_filter_options`
-#[derive(Default)]
-struct ListObjectsFilterOptions;
-
-impl ListObjectsFilterOptions {
-    /// `gently_parse_list_objects_filter()` of list-objects-filter-options.c
-    fn gently_parse(&mut self, arg: &[u8]) -> Result<(), Vec<u8>> {
-        die!("not ported: parsing the object filter '{}'", b(arg))
-    }
-
-    /// `expand_list_objects_filter_spec()`; `None` without any filter.
-    fn expand_spec(&self) -> Option<Vec<u8>> {
-        None
-    }
-}
-
 /// Check that a filter is valid by parsing it
 fn valid_filter(filter: &[u8], remote_name: &[u8]) -> bool {
-    let res = ListObjectsFilterOptions.gently_parse(filter);
+    let res = ListObjectsFilterOptions::default().gently_parse(filter);
     if let Err(err) = &res {
         warning!("invalid filter '{}' for remote '{}' will not be stored: {}", b(filter), b(remote_name), b(err));
     }
@@ -858,7 +843,7 @@ pub fn mark_promisor_remotes_as_accepted(r: &'static Repository, remotes: &[u8])
 /// Use the filters from the accepted remotes to create a combined
 /// filter (useful in `--filter=auto` mode).
 pub fn promisor_remote_construct_filter(repo: &'static Repository) -> Option<Vec<u8>> {
-    let mut filter_options = ListObjectsFilterOptions;
+    let mut filter_options = ListObjectsFilterOptions::default();
     for r in promisor_remotes(repo).iter().filter(|r| r.accepted.get()) {
         if let Some(filter) = &*r.advertised_filter.borrow()
             && let Err(err) = filter_options.gently_parse(filter)
@@ -866,5 +851,5 @@ pub fn promisor_remote_construct_filter(repo: &'static Repository) -> Option<Vec
             warning!("promisor remote '{}' advertised invalid filter '{}': {}", b(&r.name), b(filter), b(&err));
         }
     }
-    filter_options.expand_spec()
+    (filter_options.choice != ListObjectsFilterChoice::Disabled).then(|| filter_options.expand_spec().to_vec())
 }

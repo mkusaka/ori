@@ -2,7 +2,9 @@
 //! pathspec.c and merge-ll.c do. Each one mirrors a git command, which is named
 //! below; NUL terminates all records.
 
-use gitcore::attr::{AttrCheck, AttrValue, git_all_attrs, git_attr, git_check_attr};
+use gitcore::attr::{
+    AttrCheck, AttrValue, GitAttrDirection, git_all_attrs, git_attr, git_attr_set_direction, git_check_attr,
+};
 use gitcore::config::repo_config;
 use gitcore::convert::{
     CONV_WRITE_OBJECT, CeDelayState, CheckoutMetadata, ConvAttrs, DelayedCheckout, async_convert_to_working_tree_ca,
@@ -17,11 +19,11 @@ use gitcore::merge_ll::{LlMergeFile, LlMergeOptions, ll_merge};
 use gitcore::object::ObjectType;
 use gitcore::pathspec::{
     PATHSPEC_ALL_MAGIC, PATHSPEC_FROMTOP, PATHSPEC_KEEP_ORDER, PATHSPEC_PREFER_CWD, PATHSPEC_SYMLINK_LEADING_PATH,
-    parse_pathspec,
+    PsSkipWorktreeAction, find_pathspecs_matching_against_index, parse_pathspec,
 };
 use gitcore::read_cache::IndexState;
 use gitcore::repository::{Repository, the_repository};
-use gitcore::setup::{prefix_path, setup_git_directory, setup_work_tree};
+use gitcore::setup::{have_repository, prefix_path, setup_git_directory, setup_work_tree};
 use gitcore::string_list::StringList;
 use gitcore::usage::b;
 use gitcore::xdiff::XDF_HISTOGRAM_DIFF;
@@ -42,8 +44,12 @@ fn records(mut f: impl FnMut(&[u8])) {
     }
 }
 
-/// git check-attr --stdin -z (-a | <attr>...)
-fn check_attr(istate: &IndexState, prefix: Prefix, args: &[Vec<u8>]) {
+/// git check-attr [--cached] --stdin -z (-a | <attr>...)
+fn check_attr(istate: &IndexState, prefix: Prefix, mut args: &[Vec<u8>]) {
+    if let Some((_, rest)) = args.split_first().filter(|(arg, _)| *arg == b"--cached") {
+        git_attr_set_direction(GitAttrDirection::Index);
+        args = rest;
+    }
     let mut check = AttrCheck::new();
     let all = args == [b"-a"];
     if !all {
@@ -71,16 +77,20 @@ fn check_attr(istate: &IndexState, prefix: Prefix, args: &[Vec<u8>]) {
     });
 }
 
-/// git check-ignore --no-index -v -n -z --stdin
-fn check_ignore(istate: &IndexState, prefix: Prefix) -> i32 {
+/// git check-ignore [--no-index] -v -n -z --stdin
+fn check_ignore(istate: &IndexState, prefix: Prefix, args: &[Vec<u8>]) -> i32 {
+    let no_index = IndexState::new(istate.repo);
+    let istate = if args.is_empty() { istate } else { &no_index };
     let mut num_ignored = 0;
     let mut dir = DirStruct::new(0);
     dir.setup_standard_excludes();
     records(|path| {
         let flags = PATHSPEC_SYMLINK_LEADING_PATH | PATHSPEC_KEEP_ORDER;
         let pathspec = parse_pathspec(PATHSPEC_ALL_MAGIC & !PATHSPEC_FROMTOP, flags, prefix, &[path]);
-        for item in &pathspec.items {
-            match dir.last_matching_pattern(istate, &item.match_, &mut libc::DT_UNKNOWN.clone()) {
+        let seen = find_pathspecs_matching_against_index(&pathspec, istate, PsSkipWorktreeAction::Heed);
+        for (item, &seen) in pathspec.items.iter().zip(&seen) {
+            let mut pattern = || dir.last_matching_pattern(istate, &item.match_, &mut libc::DT_UNKNOWN.clone());
+            match if seen == 0 { pattern() } else { None } {
                 Some(p) => {
                     num_ignored += 1;
                     printf!(
@@ -153,10 +163,6 @@ fn status(istate: &IndexState, prefix: Prefix, args: &[Vec<u8>]) {
             b"--ignored" => ignored = Some(0),
             b"--ignored=matching" => ignored = Some(DIR_SHOW_IGNORED_TOO_MODE_MATCHING),
             b"--new-cache" => add_untracked_cache(istate),
-            b"--index-cache" => {
-                let uc = read_untracked_extension(&untracked_extension(), istate.repo.hash_algo());
-                *istate.untracked.borrow_mut() = uc.map(Rc::new);
-            }
             b"--write-cache" => {
                 cache = rest.first();
                 rest = &rest[1..];
@@ -398,12 +404,15 @@ pub fn cmd_files(args: &mut Vec<Vec<u8>>) -> i32 {
         setup_work_tree(repo);
     }
     repo_config(Some(repo), &mut |var, value, kvi| git_xmerge_config(var, value, kvi));
-    repo.read_index();
+    if have_repository() {
+        repo.settings_mut().command_requires_full_index = false;
+        repo.read_index();
+    }
     let istate = &*repo.index();
     let rest = args.get(2..).unwrap_or_default();
     match args.get(1).map(Vec::as_slice) {
         Some(b"check-attr") => check_attr(istate, prefix, rest),
-        Some(b"check-ignore") => return check_ignore(istate, prefix),
+        Some(b"check-ignore") => return check_ignore(istate, prefix, rest),
         Some(b"others") => others(istate, prefix, rest),
         Some(b"status") => status(istate, prefix, rest),
         Some(b"dump-untracked-cache") => dump(istate, rest.first()),

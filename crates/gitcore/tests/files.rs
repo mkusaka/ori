@@ -50,8 +50,41 @@ fn same(what: &str, got: &[u8], want: &[u8]) {
     }
 }
 
-/// No index: ours cannot read one yet.
 const NO_INDEX: (&str, &str) = ("GIT_INDEX_FILE", "none");
+
+/// Ours has no status of what is in the index.
+fn untracked_only(mut status: Output) -> Output {
+    let records = status.stdout.split_inclusive(|&c| c == 0);
+    status.stdout = records.filter(|r| r.starts_with(b"??") || r.starts_with(b"!!")).flatten().copied().collect();
+    status
+}
+
+/// Whether the path is that of a nested repository, or in one.
+fn inside(repo: &Repo, path: &str) -> bool {
+    path.match_indices('/').any(|(i, _)| repo.dir.join(&path[..i]).join(".git").exists())
+}
+
+/// Adds about half of the files and all nested repositories to the index, and
+/// marks a few of them with skip-worktree, which are then missing or not.
+fn stage(repo: &Repo, rng: &mut Rng, paths: &[String]) {
+    let mut names: Vec<String> = paths.iter().filter(|p| !inside(repo, p)).cloned().collect();
+    for file in [".gitignore", ".gitattributes"] {
+        let dirs = paths.iter().filter(|p| p.ends_with('/') && !inside(repo, p)).map(|dir| format!("{dir}{file}"));
+        names.extend(dirs.chain([file.into()]).filter(|p| repo.dir.join(p).symlink_metadata().is_ok()));
+    }
+    names.retain(|p| !p.ends_with('/') && repo.dir.join(p).symlink_metadata().is_ok() && rng.chance(55));
+    let gitlinks = paths.iter().filter(|p| repo.dir.join(p).join(".git").is_dir()).map(|p| p.trim_end_matches('/'));
+    for path in gitlinks {
+        repo.git(&["-C", path, "commit", "-q", "--allow-empty", "-m", "x"]);
+        names.push(path.into());
+    }
+    repo.git_with(&["update-index", "--add", "-z", "--stdin"], &[], &records(&names));
+    names.retain(|p| !repo.dir.join(p).is_dir() && rng.chance(25));
+    repo.git_with(&["update-index", "--skip-worktree", "-z", "--stdin"], &[], &records(&names));
+    for name in names.iter().filter(|_| rng.chance(80)) {
+        std::fs::remove_file(repo.dir.join(name)).unwrap();
+    }
+}
 
 /// Runs `git` upstream and `test_tool files` in ours, and compares output,
 /// messages and whether they succeed.
@@ -59,6 +92,7 @@ fn compare(repo: &Repo, what: &str, theirs: &[&str], ours: &[&str], env: &[(&str
     let want = repo.run("git", theirs, env, input[0]);
     let ours: Vec<&str> = ["files"].iter().chain(ours).copied().collect();
     let got = repo.run(&tool(), &ours, env, input[1]);
+    let want = if theirs[0] == "status" { untracked_only(want) } else { want };
     let context = format!("{what}: git {theirs:?} and test_tool {ours:?}");
     same(&format!("{context}: {}", text(&got.stderr)), &got.stdout, &want.stdout);
     same(&context, &got.stderr, &want.stderr);
@@ -106,7 +140,10 @@ fn grow(repo: &Repo, rng: &mut Rng, base: &str, depth: usize, paths: &mut Vec<St
             paths.push(format!("{path}/"));
             match rng.below(12) {
                 0 => {} // empty
-                1 => drop(repo.git(&["init", "-q", &path])),
+                1 => {
+                    let format = repo.text(&["rev-parse", "--show-object-format"]);
+                    repo.git(&["init", "-q", &format!("--object-format={}", format.trim()), &path]);
+                }
                 2 => std::fs::write(full.join(".git"), "gitdir: nowhere\n").unwrap(),
                 _ => grow(repo, rng, &format!("{path}/"), depth - 1, paths),
             }
@@ -204,13 +241,21 @@ fn ignores(format: &str, seeds: std::ops::Range<u64>) {
             symlink(".git/global", repo.dir.join(".gitignore")).unwrap();
         }
         let what = format!("seed {seed}");
-        let env = [NO_INDEX];
+        let env = if seed % 3 == 0 { vec![NO_INDEX] } else { vec![] };
+        if env.is_empty() {
+            stage(&repo, &mut rng, &paths);
+        }
 
         let mut asked = paths.clone();
         asked.extend(paths.iter().filter(|p| p.ends_with('/')).map(|p| format!("{p}missing/foo.o")));
         asked.push(".".into());
         let input = records(&asked);
         let args = ["check-ignore", "--no-index", "-v", "-n", "-z", "--stdin"];
+        compare(&repo, &what, &args, &["check-ignore", "--no-index"], &env, [&input, &input]);
+        // Those in submodules are an error.
+        asked.retain(|p| !inside(&repo, p));
+        let input = records(&asked);
+        let args = ["check-ignore", "-v", "-n", "-z", "--stdin"];
         compare(&repo, &what, &args, &["check-ignore"], &env, [&input, &input]);
 
         let specs = ["*.c", ":!foo*", ":(icase)FOO*", ":(glob)**/foo.?", "dir/", "a", ":/b", ":(top,exclude)a/*"];
@@ -249,6 +294,54 @@ fn ignores(format: &str, seeds: std::ops::Range<u64>) {
             let ours: Vec<&str> = args.iter().copied().filter(|a| *a != "-unormal").collect();
             let theirs = [&["status", "--porcelain", "-z"], args].concat();
             compare(&repo, &what, &theirs, &[&["status"], &ours[..]].concat(), &env, [b"", b""]);
+        }
+    }
+}
+
+/// A sparse index, whose directories are entries of their own.
+#[test]
+#[ignore = "converting to a sparse index needs object transactions"]
+fn sparse_index() {
+    for seed in 0..5 {
+        let Some(repo) = Repo::new(&format!("sparse-index-{seed}"), "sha1") else { return };
+        let mut rng = Rng(seed * 977 + 11);
+        for dir in ["", "a/", "a/b/", "a/b/c/", "dir/", "dir/e/", "f/"] {
+            for name in ["one.c", "two.o", ".gitattributes", ".gitignore"] {
+                let content = match name {
+                    ".gitattributes" => attributes_file(&mut rng),
+                    ".gitignore" => ignore_file(&mut rng),
+                    _ => "x\n".into(),
+                };
+                std::fs::create_dir_all(repo.dir.join(dir)).unwrap();
+                std::fs::write(repo.dir.join(dir).join(name), content).unwrap();
+            }
+        }
+        repo.git(&["add", "-f", "."]);
+        repo.git(&["commit", "-q", "-m", "x"]);
+        repo.git(&["sparse-checkout", "set", "--cone", "--sparse-index", rng.pick(&["a/b", "a", "f", "dir/e"])]);
+        let mut asked = Vec::new();
+        for dir in ["", "a/", "a/b/", "a/b/c/", "dir/", "dir/e/", "f/", "new/"] {
+            std::fs::create_dir_all(repo.dir.join(dir)).unwrap();
+            if rng.chance(60) {
+                std::fs::write(repo.dir.join(dir).join(rng.pick(&["new.c", "new.o", "one.c"])), "").unwrap();
+            }
+            asked.extend(["one.c", "new.o"].map(|name| format!("{dir}{name}")));
+        }
+        let what = format!("seed {seed}");
+        let input = records(&asked);
+        let args = ["check-ignore", "-v", "-n", "-z", "--stdin"];
+        compare(&repo, &what, &args, &["check-ignore"], &[], [&input, &input]);
+        for cached in [&[][..], &["--cached"]] {
+            let theirs = [&["check-attr", "--stdin", "-z"], cached, &["-a"]].concat();
+            compare(&repo, &what, &theirs, &[&["check-attr"], cached, &["-a"]].concat(), &[], [&input, &input]);
+        }
+        for args in [&[][..], &["--directory"], &["--exclude-standard"], &["--", "dir", "*.o"]] {
+            let theirs = [&["ls-files", "-o", "-z"], args].concat();
+            compare(&repo, &what, &theirs, &[&["others"], args].concat(), &[], [b"", b""]);
+        }
+        for args in [&[][..], &["-uall"], &["--ignored"], &["--", "dir/", "a/b"]] {
+            let theirs = [&["status", "--porcelain", "-z"], args].concat();
+            compare(&repo, &what, &theirs, &[&["status"], args].concat(), &[], [b"", b""]);
         }
     }
 }
@@ -292,11 +385,16 @@ fn untracked_cache() {
             }
         };
         age(100);
+        if seed % 2 == 0 {
+            stage(&repo, &mut rng, &paths);
+            age(100);
+        }
         repo.git(&["update-index", "--untracked-cache"]);
-        let status = ["status", "--porcelain", "-z"];
+        let theirs_status =
+            || text(&untracked_only(repo.run("git", &["status", "--porcelain", "-z"], &[], b"")).stdout);
 
         let ours = run(&["status", "--new-cache", "--write-cache", ".git/ours"]);
-        assert_eq!(ours, text(&repo.git(&status)), "{what}");
+        assert_eq!(ours, theirs_status(), "{what}");
         let theirs = || text(&repo.run("t/helper/test-tool", &["dump-untracked-cache"], &[], b"").stdout);
         same(&what, run(&["dump-untracked-cache", ".git/ours"]).as_bytes(), theirs().as_bytes());
         assert_eq!(run(&["dump-untracked-cache"]), theirs(), "{what}");
@@ -313,8 +411,8 @@ fn untracked_cache() {
             }
             age(90 - step * 10);
             // Upstream updates the index, so ours goes first.
-            let ours = run(&["status", "--index-cache", "--write-cache", ".git/ours"]);
-            assert_eq!(ours, text(&repo.git(&status)), "{what} step {step}");
+            let ours = run(&["status", "--write-cache", ".git/ours"]);
+            assert_eq!(ours, theirs_status(), "{what} step {step}");
             let dump = run(&["dump-untracked-cache", ".git/ours"]);
             same(&format!("{what} step {step}"), dump.as_bytes(), theirs().as_bytes());
         }
@@ -404,14 +502,28 @@ fn attributes() {
         }
         paths.extend(["missing".into(), "a/missing/deep".into()]);
         let input = records(&paths);
-        for attrs in [&["-a"][..], &["one", "mac", "text", "diff"], &["three", "binary"]] {
+        let mut env = vec![NO_INDEX];
+        if seed % 2 == 1 {
+            stage(&repo, &mut rng, &paths);
+            repo.git(&["commit", "-q", "-m", "x"]);
+            // The index, the tree and the work tree differ.
+            for path in paths.iter().filter(|p| p.ends_with('/')).take(3) {
+                let _ = std::fs::write(repo.dir.join(path).join(".gitattributes"), attributes_file(&mut rng));
+            }
+            env.clear();
+        }
+        for attrs in [&["-a"][..], &["one", "mac", "text", "diff"], &["three", "binary"], &["--cached", "-a"]] {
             let theirs = [&["check-attr", "--stdin", "-z"], attrs].concat();
             let ours = [&["check-attr"], attrs].concat();
-            compare(&repo, &format!("seed {seed}"), &theirs, &ours, &[NO_INDEX], [&input, &input]);
+            let what = format!("seed {seed}");
+            compare(&repo, &what, &theirs, &ours, &env, [&input, &input]);
+            for source in ["HEAD", "nothing"].into_iter().filter(|_| env.is_empty()) {
+                compare(&repo, &what, &theirs, &ours, &[("GIT_ATTR_SOURCE", source)], [&input, &input]);
+            }
         }
         for spec in [":(attr:one)", ":(attr:-one)", ":(attr:!one)*", ":(attr:three=3 !two)", ":(exclude,attr:mac)"] {
             let theirs = ["ls-files", "-o", "-z", "--", spec];
-            compare(&repo, &format!("seed {seed}"), &theirs, &["others", "--", spec], &[NO_INDEX], [b"", b""]);
+            compare(&repo, &format!("seed {seed}"), &theirs, &["others", "--", spec], &env, [b"", b""]);
         }
     }
 }
