@@ -222,15 +222,9 @@ impl Input {
             c
         });
         let large = ty == OBJ_BLOB && size as u64 > big_file_threshold;
-        let mut buf = Vec::new();
-        if large {
-            buf.resize(8192, 0);
-        } else {
-            if buf.try_reserve_exact(size).is_err() {
-                die!("Out of memory, malloc failed (tried to allocate {} bytes)", size.saturating_add(1));
-            }
-            buf.resize(size.min(EAGER_ALLOC), 0);
-        }
+        let bufsize = if large { 8192 } else { size };
+        let mut buf = xmallocz(bufsize);
+        buf.resize(bufsize.min(EAGER_ALLOC), 0);
 
         let mut stream = GitZstream::inflate_init();
         let mut filled = 0;
@@ -324,7 +318,9 @@ fn unpack_data(pack_fd: i32, obj: &ObjectEntry, end: i64, mut consume: Option<&m
     let mut from = obj.idx.offset + i64::from(obj.hdr_size);
     let mut len = end - from;
     let chunk = |len: i64| len.min(CHUNK as i64) as usize;
-    let mut data = vec![0; if consume.is_some() { CHUNK } else { obj.size }];
+    let size = if consume.is_some() { CHUNK } else { obj.size };
+    let mut data = xmallocz(size);
+    data.resize(size, 0);
     let mut inbuf = vec![0; chunk(len)];
     let mut stream = GitZstream::inflate_init();
     let mut filled = 0;

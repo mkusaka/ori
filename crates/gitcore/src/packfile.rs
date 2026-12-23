@@ -26,7 +26,7 @@ use crate::repository::Repository;
 use crate::trace::TraceKey;
 use crate::tree_walk::TreeDesc;
 use crate::usage::{b, errno};
-use crate::wrapper::{access, close, fstat, pread_in_full, read_in_full, s_isreg, stat, unlink};
+use crate::wrapper::{access, close, fstat, pread_in_full, read_in_full, s_isreg, stat, unlink, xmallocz_gently};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
@@ -1126,15 +1126,8 @@ impl PackedGit {
     /// `unpack_compressed_entry()`: inflates exactly `size` bytes.
     pub fn unpack_compressed_entry(&self, cursor: &mut PackCursor, mut curpos: i64, size: usize) -> Option<Vec<u8>> {
         // One more byte, to notice when the payload is larger than it should be.
-        let Some(total) = size.checked_add(1) else {
-            error!("Data too large to fit into virtual memory space.");
-            return None;
-        };
-        let mut buffer = Vec::new();
-        if buffer.try_reserve_exact(total).is_err() {
-            error!("Out of memory, malloc failed (tried to allocate {} bytes)", total);
-            return None;
-        }
+        let mut buffer = xmallocz_gently(size)?;
+        let total = size + 1;
         buffer.resize(total.min(EAGER_ALLOC), 0);
         let mut stream = GitZstream::inflate_init();
         let mut filled = 0;

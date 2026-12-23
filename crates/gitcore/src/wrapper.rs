@@ -1,9 +1,11 @@
 //! Thin wrappers around system calls. Ported from wrapper.c.
 
+use crate::parse::git_env_ulong;
 use crate::stdio::Stream;
 use crate::trace2;
 use crate::usage::{b, errno, set_errno};
 use std::ffi::CString;
+use std::sync::OnceLock;
 
 pub const MAX_IO_SIZE: usize = 8 * 1024 * 1024;
 
@@ -262,6 +264,37 @@ fn mkdstemps(pattern: &mut Vec<u8>, suffix_len: usize, mut create: impl FnMut(&[
     }
     pattern.clear();
     -1
+}
+
+fn memory_limit_check(size: usize) -> Result<(), String> {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| match git_env_ulong("GIT_ALLOC_LIMIT", 0) {
+        0 => usize::MAX,
+        limit => limit as usize,
+    });
+    if size > limit {
+        return Err(format!("attempting to allocate {size} over limit {limit}"));
+    }
+    Ok(())
+}
+
+fn do_xmallocz(size: usize) -> Result<Vec<u8>, String> {
+    let size = size.checked_add(1).ok_or("Data too large to fit into virtual memory space.")?;
+    memory_limit_check(size)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size)
+        .map_err(|_| format!("Out of memory, malloc failed (tried to allocate {size} bytes)"))?;
+    Ok(buf)
+}
+
+/// An empty buffer with room for the data of an object and one more byte. To be
+/// used where the size comes from outside; the limit is GIT_ALLOC_LIMIT.
+pub fn xmallocz(size: usize) -> Vec<u8> {
+    do_xmallocz(size).unwrap_or_else(|err| die!("{}", err))
+}
+
+pub fn xmallocz_gently(size: usize) -> Option<Vec<u8>> {
+    do_xmallocz(size).map_err(|err| error!("{}", err)).ok()
 }
 
 /// Like [`git_mkstemps_mode`], but dies on failure.
