@@ -162,6 +162,7 @@ pub mod pseudo_merge;
 pub mod quote;
 pub mod range_diff;
 pub mod read_cache;
+pub mod ref_filter;
 pub mod reflog;
 pub mod reflog_walk;
 pub mod refs;

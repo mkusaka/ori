@@ -1,0 +1,53 @@
+cd repo; git branch -h
+cd repo; git branch; git branch -a; git branch -r
+cd repo; git branch -v; git branch -av; git branch -rv
+cd repo; git branch -vv | sed "s|${PWD%/repo}|TOP|"
+cd repo; git branch -v --abbrev=5; git branch -v --no-abbrev; git branch -v --abbrev=0; git -c core.abbrev=9 branch -v
+cd repo; git branch --color; git branch --color -a -v; git branch --color -vv | sed "s|${PWD%/repo}|TOP|"
+cd repo; git -c color.branch=always -c color.branch.current=yellow -c color.branch.remote=bold -c color.branch.foo=red branch -a; git -c color.ui=always branch; git -c color.branch.local=foo branch; git -c color.branch.local branch
+cd repo; git branch --list 'd*'; git branch --list 'dev/*' main; git branch -l 'D*' -i; git branch -r --list 'origin/*'; git branch -a --list '*main'
+cd repo; git branch --sort=-committerdate; git branch --sort=objectname -a; git -c branch.sort=-refname branch; git -c branch.sort=-refname branch --sort=refname; git -c branch.sort branch; git branch --sort=foo
+cd repo; git branch --column; git branch --column=always,dense; git -c column.ui=always branch -a; git -c column.branch=row,always branch; git branch --column=always -v; git -c column.ui=always branch -v
+cd repo; git branch --format='%(refname) %(HEAD) %(upstream:short)'; git branch -a --format='%(refname:short)' --omit-empty; git branch --format='%(foo)'; git branch --format=
+cd repo; git branch --format='%(color:red)%(refname) %(ahead-behind:main) %(is-base:main)' --color
+cd repo; git branch --contains; git branch --contains topic; git branch -a --contains main; git branch --no-contains main; git branch --contains nosuch
+cd repo; git branch --merged; git branch --merged topic; git branch --no-merged; git branch -r --no-merged main; git branch --merged blob
+cd repo; git branch --points-at main; git branch -a --points-at v1.0
+cd repo; git branch --forked origin/main; git branch --forked 'origin/*'; git branch --forked topic; git branch --forked nosuch; git branch --forked light; git branch --forked origin/main --forked topic
+cd repo; git branch --show-current; git checkout -q --detach; git branch --show-current; git branch; git branch -v; git branch -a --column=always; git branch --sort=-refname; git branch 'x*' --list
+cd repo; git update-ref --no-deref HEAD HEAD~1; git branch
+cd repo; git symbolic-ref HEAD refs/other/x; git branch; git branch --show-current
+cd repo; git symbolic-ref HEAD refs/heads/unborn; git branch; git branch --show-current; git branch new; git branch -m renamed; git symbolic-ref HEAD; git branch -c copied; git branch --edit-description
+cd repo; git rebase -q -x false topic; git branch; git branch -m topic t2; git branch -D main
+cd repo; git bisect start -q; git bisect bad; git bisect good HEAD~2; git branch; git branch -m main m2; git branch -D main
+cd repo; git branch new; git branch new; git branch -f new topic; git branch new2 origin/main; git branch new3 v1.0; git branch new4 blob; git branch new5 nosuch; git log -g --format='%gd %gs' new; cat .git/config
+cd repo; git branch -f main topic; git branch -f behind topic; git branch -- -x; git branch HEAD; git branch 'a b'; git branch a..b; git branch main/x; git branch dev; git branch a b c
+cd repo; git -c advice.refSyntax=false branch a..b; git branch -a new; git branch -r new; git branch --set-upstream new origin/main
+cd repo; git branch -t new origin/main; git branch --track=inherit new2 topic; git branch --no-track new3 origin/main; git branch --track=direct new4 main; git branch --track=foo new5; git branch -t new6 v1.0; cat .git/config
+cd repo; git -c branch.autoSetupMerge=always branch new main; git -c branch.autoSetupMerge=simple branch topic2 origin/topic; git -c branch.autoSetupMerge=false branch n3 origin/main; git -c branch.autoSetupMerge=inherit branch n4 topic; git -c branch.autoSetupRebase=always branch n5 origin/main; cat .git/config
+cd repo; git branch -q new origin/main; git branch --create-reflog new2; git -c core.logAllRefUpdates=false branch new3; git -c core.logAllRefUpdates=false branch --create-reflog new4; git log -g --format='%gd %gs' new4
+cd repo; git branch -d same; git branch -d both; git branch -d topic; git branch -d plain; git branch -d nosuch; git branch -d main; git branch -d behind; git branch -d origin/main; git branch; cat .git/config
+cd repo; git -c advice.forceDeleteBranch=false branch -d both; git branch -D both topic; git branch -df stacked; git branch -d -f gone; git branch; cat .git/config
+cd repo; git branch -d sym; git branch -a; git branch -q -d plain; git branch -d; git branch -a -d x; git branch -dr origin/main origin/nosuch; git branch -rd origin/HEAD; git branch -r
+cd repo; git branch -d same @{-1}; git branch -D @{-1}; git branch
+cd repo; git branch new origin/topic; git checkout -q new; git branch -d topic; git branch --unset-upstream topic; git branch -d topic
+cd repo; echo garbage >.git/refs/heads/broken; git branch -d broken; git branch -D broken; git branch
+cd repo; git branch -m plain renamed; git branch -m same main; git branch -M same main; git branch -M same plain; git branch -m nosuch x; git branch -m 'a b' x; git branch; cat .git/config; git log -g --format='%gd %gs' renamed
+cd repo; git branch -m main2; git branch; git log -g --format='%gd %gs' -2 HEAD; git log -g --format='%gd %gs' main2; git symbolic-ref HEAD; git branch -m behind b2; git -C ../wt symbolic-ref HEAD; cat .git/config
+cd repo; git branch -M main main; git branch -m main main; git branch -m dev/two dev; git branch -m dev dev/three; git branch -m; git branch -m a b c; git branch --move --force both same; git branch
+cd repo; git checkout -q --detach; git branch -m x; git branch -c x; git branch --edit-description; git branch -u origin/main; git branch --unset-upstream
+cd repo; git branch -c plain copied; git branch -c topic both; git branch -C topic both; git branch -c copied-main; git branch -c nosuch x; git branch -c; git branch -c a b c; git branch -C main main; git branch; cat .git/config; git log -g --format='%gd %gs' both
+cd repo; git branch -m sym sym2; git branch -c sym sym3; git branch
+cd repo; git branch -u origin/topic; git branch -u origin/main plain; git branch --set-upstream-to=topic plain; git branch -u nosuch; git branch -u origin/main nosuch; git branch -u main main; git branch -u v1.0; cat .git/config
+cd repo; git branch -u origin main; git branch -u origin nosuch; git branch -u origin topic2; git -c advice.setUpstreamFailure=false branch -u origin topic2; git update-ref refs/remotes/origin/topic2 HEAD; git branch -u origin topic2; git branch -u a b c; git branch -q -u origin/main plain
+cd repo; git branch --unset-upstream; git branch --unset-upstream; git branch --unset-upstream topic; git branch --unset-upstream nosuch; git branch --unset-upstream a b; git branch --unset-upstream HEAD; cat .git/config
+cd repo; EDITOR=../edit git branch --edit-description; EDITOR=../edit git branch --edit-description plain; EDITOR=true git branch --edit-description topic; git branch --edit-description nosuch; git branch --edit-description a b; EDITOR=false git branch --edit-description plain; cat .git/config
+cd repo; printf '#!/bin/sh\n: >"$1"\n' >../clear; chmod +x ../clear; EDITOR=../clear git branch --edit-description plain; cat .git/config
+cd repo; git branch --delete-merged origin/main --dry-run; git branch --delete-merged 'origin/*' --dry-run; git branch --delete-merged 'origin/*'; git branch; cat .git/config
+cd repo; git checkout -q -b s1 origin/topic; git branch -t s2 s1; git branch -t s3 s2; git branch n1 origin/main; git branch n2 origin/main; git branch n3 origin/main; git branch o1 origin/topic; git branch o2 origin/topic; git checkout -q main; git branch --delete-merged 'origin/*' --delete-merged 's*'; git branch; cat .git/config
+cd repo; git -c branch.same.deleteMerged=false branch --delete-merged origin/main; git branch --delete-merged origin/main 'x*'; git branch -q --delete-merged origin/main; git branch --delete-merged nosuch; git branch --dry-run; git branch
+cd repo; git config remote.origin.push 'refs/heads/*:refs/heads/main'; git branch --delete-merged 'origin/*'
+cd repo; git branch -d -m x; git branch -d --list; git branch --show-current x; git branch --show-current --list; git branch --unset-upstream -d x
+cd repo; git branch --recurse-submodules new; git -c submodule.propagateBranches=true branch --recurse-submodules --list; git -c submodule.propagateBranches=true branch --recurse-submodules new; git -c submodule.propagateBranches=true -c submodule.recurse=true branch new2; git branch
+cd wt; git branch; git branch -v; git branch -d main; git branch -m wt2; git branch; git -C ../repo branch
+git branch; git init -q empty; cd empty; git branch; git branch x; git branch --list; git branch -m y; git symbolic-ref HEAD; git branch -d y; git branch -u x

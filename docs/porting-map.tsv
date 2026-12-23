@@ -284,12 +284,12 @@ diff-merges.c	gitcore::diff_merges	ported
 patch-ids.c	gitcore::patch_ids	ported
 reflog-walk.c	gitcore::reflog_walk	ported
 bisect.c	gitcore::bisect	partial (only the names of the terms)
-sequencer.c	gitcore::sequencer	partial (only append_signoff)
+sequencer.c	gitcore::sequencer	partial (messages, commit summary, autostash, state files; not the sequencer itself)
 builtin/symbolic-ref.c	gitcore::builtin::symbolic_ref	ported
 builtin/show-ref.c	gitcore::builtin::show_ref	ported
 builtin/update-ref.c	gitcore::builtin::update_ref	ported
 builtin/pack-refs.c	gitcore::builtin::pack_refs	ported
-builtin/refs.c	gitcore::builtin::refs	partial (list waits for ref-filter.c)
+builtin/refs.c	gitcore::builtin::refs	ported
 builtin/reflog.c	gitcore::builtin::reflog	partial (expire --stale-fix for reachable.c)
 remote.c	gitcore::remote	ported (ahead/behind counts come from commit-reach.c)
 branch.c	gitcore::branch	ported (waits for wt-status.c and sequencer.c in worktrees with an operation in progress)
@@ -314,7 +314,7 @@ builtin/name-rev.c	gitcore::builtin::name_rev	partial (format-rev waits for pret
 builtin/patch-id.c	gitcore::builtin::patch_id	ported
 builtin/var.c	gitcore::builtin::var	ported
 builtin/verify-commit.c	gitcore::builtin::verify_commit	ported
-builtin/verify-tag.c	gitcore::builtin::verify_tag	partial (--format waits for ref-filter.c)
+builtin/verify-tag.c	gitcore::builtin::verify_tag	ported
 builtin/replace.c	gitcore::builtin::replace	ported
 builtin/fsck.c	gitcore::builtin::fsck	ported
 server-info.c	gitcore::server_info	ported
@@ -346,3 +346,10 @@ notes-merge.c	gitcore::notes_merge	ported
 builtin/notes.c	gitcore::builtin::notes	partial (merge --commit waits for pretty.c, the editor for git show)
 builtin/update-index.c	gitcore::builtin::update_index	ported
 builtin/ls-files.c	gitcore::builtin::ls_files	ported
+wt-status.c	gitcore::wt_status	ported
+builtin/commit.c	gitcore::builtin::commit	partial (--interactive and --patch need add-interactive.c)
+builtin/rev-parse.c	gitcore::builtin::rev_parse	ported
+ref-filter.c	gitcore::ref_filter	ported
+builtin/for-each-ref.c	gitcore::builtin::for_each_ref	ported
+builtin/tag.c	gitcore::builtin::tag	ported
+builtin/branch.c	gitcore::builtin::branch	ported
