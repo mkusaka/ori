@@ -210,6 +210,7 @@ pub mod reset;
 pub mod resolve_undo;
 pub mod revision;
 pub mod run_command;
+pub mod scalar;
 pub mod send_pack;
 pub mod sequencer;
 pub mod serve;

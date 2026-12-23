@@ -1,0 +1,17 @@
+# The variants. Every pair of values of two dimensions occurs in a line; interop.py checks this.
+# place   normal; bare: a linked worktree of a bare repository; worktree: a linked worktree of a normal one
+# index   the version (3 by an entry with skip-worktree), or a split index
+# graph, midx, bitmap, cruft, rev   which of these files the repository has from the start and gets when repacked
+variant	hash	refs	place	index	graph	midx	bitmap	cruft	rev
+v01	sha256	reftable	normal	2	no	no	no	no	yes
+v02	sha256	reftable	normal	3	yes	yes	no	yes	no
+v03	sha1	files	normal	4	no	yes	no	yes	no
+v04	sha256	files	normal	split	no	no	yes	yes	yes
+v05	sha1	reftable	bare	2	yes	no	yes	yes	no
+v06	sha1	reftable	bare	3	no	yes	yes	yes	yes
+v07	sha256	reftable	bare	4	no	no	no	no	yes
+v08	sha256	files	bare	split	yes	no	yes	no	no
+v09	sha1	files	worktree	2	yes	yes	yes	no	yes
+v10	sha1	files	worktree	3	no	no	no	no	no
+v11	sha256	files	worktree	4	yes	yes	yes	yes	no
+v12	sha1	reftable	worktree	split	yes	yes	no	no	yes

@@ -1,0 +1,10 @@
+# git am, with patches written by one implementation and applied by the other.
+A @base
+A @diverge
+B format: git format-patch -q -o ../patches side~3..side && ls ../patches
+B am =128: git am -3 ../patches/*
+C show: git am --show-current-patch=diff
+C resolve: seq 1 4 >a.txt && printf 'both\n6\n7\n8\n9\n10\n' >>a.txt && git update-index a.txt
+C continue: git am --continue
+C again =128: git am ../patches/0001*
+C abort: git am --abort

@@ -1,0 +1,3 @@
+# Differences that were examined and are none in behavior. class: environment (a defined difference of the
+# environment) or display (only text for humans differs). The variant can be "*".
+# workflow	step	variant	check	class	reason

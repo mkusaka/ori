@@ -85,7 +85,7 @@ cd p; printf 'y\nn\ny\nn\ny\nn\nq\n' | git add -p --inter-hunk-context=20 f g; g
 cd p; printf 'y\nn\ny\nn\ny\nn\nq\n' | git add -p --no-auto-advance f g; git diff --cached; git status --short
 cd p; printf 's\nu\n1\n\nh\nx\np\n1\n\ny\nq\nq\n' | git -c color.ui=always add -i; git diff --cached; git status --short
 cd p; printf 's\nu\n1\n\nh\nx\np\n1\n\ny\nq\nq\n' | git -c interactive.singleKey=true add -i; git diff --cached; git status --short
-cd p; printf 's\nu\n1\n\nh\nx\np\n1\n\ny\nq\nq\n' | git -c interactive.diffFilter=false -c color.ui=always add -i; git diff --cached; git status --short
+cd p; printf 's\nu\n1\n\nh\nx\np\n1\n\ny\nq\nq\n' | git -c interactive.diffFilter='cat >/dev/null; false' -c color.ui=always add -i; git diff --cached; git status --short
 cd p; printf 's\nu\n1\n\nh\nx\np\n1\n\ny\nq\nq\n' | git -c core.splitIndex=true add -i; git diff --cached; git status --short
 cd p; printf 'y\nn\ny\n' | git commit -p -m m f; git log --stat --oneline -2; git status --short; ls .git
 cd p; printf 'n\nn\nn\n' | git commit -p -m m f; git log --stat --oneline -2; git status --short; ls .git

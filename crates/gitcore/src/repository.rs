@@ -459,10 +459,17 @@ impl Repository {
     /// `prepare_repo_settings()`; also gives access to the result.
     pub fn settings(&'static self) -> std::cell::Ref<'static, RepoSettings> {
         if !self.settings.borrow().initialized {
+            // As upstream, this also forgets values that were set before.
+            self.clear_settings();
             let s = self.read_settings();
             *self.settings.borrow_mut() = s;
         }
         self.settings.borrow()
+    }
+
+    /// Whether `prepare_repo_settings()` has run.
+    pub fn settings_prepared(&self) -> bool {
+        self.settings.borrow().initialized
     }
 
     pub fn settings_mut(&'static self) -> std::cell::RefMut<'static, RepoSettings> {
@@ -568,6 +575,7 @@ impl Repository {
     }
 
     pub fn warn_ambiguous_refs(&'static self) -> bool {
+        drop(self.settings());
         if let Some(v) = self.warn_ambiguous_refs.get() {
             return v;
         }

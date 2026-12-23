@@ -1,0 +1,148 @@
+sh ./run git filter-branch
+sh ./run git filter-branch -h
+sh ./run git filter-branch --bogus
+sh ./run git filter-branch HEAD
+env -u FILTER_BRANCH_SQUELCH_WARNING GIT_TEST_X=1 sh -c "git filter-branch --bogus 2>&1 | head -3"
+sh ./run git filter-branch -f --msg-filter "sed s/second/2nd/" HEAD
+sh ./run git filter-branch -f --msg-filter cat -- --all
+sh ./run git filter-branch -f --tree-filter "rm -f secret" HEAD
+sh ./run git filter-branch -f --index-filter "git rm --cached --ignore-unmatch -q secret" HEAD
+sh ./run git filter-branch -f --index-filter "git rm --cached --ignore-unmatch -q secret" --prune-empty HEAD
+sh ./run git filter-branch -f --subdirectory-filter dir HEAD
+sh ./run git filter-branch -f --subdirectory-filter dir --tag-name-filter cat -- --all
+sh ./run git filter-branch -f --subdirectory-filter dir/sub main
+sh ./run git filter-branch -f --subdirectory-filter none HEAD
+sh ./run git filter-branch -f --env-filter 'GIT_AUTHOR_NAME=New; GIT_COMMITTER_EMAIL=x@y; export GIT_AUTHOR_NAME' HEAD
+sh ./run git filter-branch -f --env-filter 'case $GIT_COMMIT in *) GIT_AUTHOR_DATE="@1 +0000";; esac' HEAD~2..HEAD
+sh ./run git filter-branch -f --parent-filter 'sed "s/^$/-p $(git rev-parse side)/"' HEAD
+sh ./run git filter-branch -f --parent-filter cat HEAD
+sh ./run git filter-branch -f --commit-filter 'if test "$GIT_AUTHOR_NAME" = x; then skip_commit "$@"; else git_commit_non_empty_tree "$@"; fi' HEAD
+sh ./run git filter-branch -f --commit-filter 'grep -q second .git/x 2>/dev/null; git commit-tree "$@"' HEAD~3..
+sh ./run git filter-branch -f --tag-name-filter 'sed s/^v/old-/' --msg-filter cat -- --all
+sh ./run git filter-branch -f --tag-name-filter cat --index-filter true light v2
+sh ./run git filter-branch -f -d ../home/work --msg-filter cat HEAD
+sh ./run git filter-branch -f --original refs/backup --msg-filter "sed s/s/S/" HEAD; git for-each-ref
+sh ./run git filter-branch -f --setup "V=1" --msg-filter "echo \$V" HEAD~1..
+sh ./run git filter-branch -f --state-branch state --msg-filter "sed s/s/S/" HEAD; git show state:filter.map
+sh ./run git filter-branch -f --msg-filter "sed s/s/S/" side..main; sh ./run git filter-branch --msg-filter cat HEAD; git show-ref
+sh ./run git filter-branch -f --msg-filter false HEAD
+sh ./run git filter-branch -f --tree-filter "exit 3" HEAD
+sh ./run git filter-branch -f --index-filter "nocommand" HEAD
+sh ./run git filter-branch -f --msg-filter cat HEAD~2
+sh ./run git filter-branch -f --msg-filter cat main..side
+sh ./run git filter-branch -f --msg-filter cat nothing
+echo dirty >>file; sh ./run git filter-branch -f --msg-filter cat HEAD
+cd dir && git filter-branch -f --tree-filter "rm -rf dir" HEAD 2>&1 | ../filter
+sh ./run git filter-branch -f --tree-filter "echo new >x" -- main side
+sh ./run git filter-branch -f --msg-filter "sed s/s/S/" --force HEAD -- file
+git request-pull
+git request-pull -h
+git request-pull v1
+git request-pull v1 pub
+git request-pull v1 ../home/pub.git
+git request-pull v1 ../home/pub.git main
+git request-pull -p v1 ../home/pub.git main
+git request-pull v1 ../home/pub.git for-you
+git request-pull v1 ../home/pub.git v2
+git request-pull v1 ../home/pub.git light
+git request-pull v1 ../home/pub.git side
+git request-pull v1 ../home/pub.git main:other
+git request-pull v1 ../home/pub.git side:main
+git request-pull v1 ../home/pub.git nothing
+git request-pull nothing ../home/pub.git
+git request-pull HEAD ../home/pub.git
+git request-pull main ../home/pub.git side
+git request-pull v1 ../home/none.git
+git commit -q --allow-empty -m new; git request-pull v1 ../home/pub.git
+git config branch.main.description "about main"; git request-pull v1 ../home/pub.git main
+git update-ref refs/heads/x main; git config branch.x.description "local x"; git request-pull v1 ../home/pub.git x:main
+git request-pull --bogus v1 pub
+git quiltimport -h
+git quiltimport
+git quiltimport --patches none
+git read-tree -um HEAD~1 HEAD~1 && git update-ref HEAD HEAD~1 && git quiltimport --patches quilt
+git read-tree -um HEAD~1 HEAD~1 && git update-ref HEAD HEAD~1 && git quiltimport --patches quilt --author "Def Ault <d@example.com>"
+git read-tree -um HEAD~1 HEAD~1 && git update-ref HEAD HEAD~1 && git quiltimport --patches quilt --author "Def Ault <d@example.com>" --dry-run
+git read-tree -um HEAD~1 HEAD~1 && git update-ref HEAD HEAD~1 && git quiltimport --patches quilt --author bogus
+git read-tree -um HEAD~1 HEAD~1 && git update-ref HEAD HEAD~1 && git quiltimport --patches quilt --series quilt/bad-series
+git read-tree -um HEAD~1 HEAD~1 && git update-ref HEAD HEAD~1 && git quiltimport --patches quilt --series none
+git read-tree -um HEAD~1 HEAD~1 && git update-ref HEAD HEAD~1 && git quiltimport --patches quilt --keep-non-patch --author "D <d@e>"
+QUILT_PATCHES=quilt git read-tree -um HEAD~1 HEAD~1 && git update-ref HEAD HEAD~1 && QUILT_PATCHES=quilt QUILT_SERIES=quilt/series git quiltimport --author "D <d@e>"
+git quiltimport --patches quilt --author "D <d@e>"
+git quiltimport --bogus
+sh ./run git instaweb -h
+sh ./run git instaweb --bogus
+sh ./run git instaweb --httpd=none
+sh ./run git instaweb --stop
+git config instaweb.gitwebdir /none; sh ./run git instaweb --httpd=/none/lighttpd; ls .git/gitweb
+sh ./run git instaweb --start
+cd .. && GIT_CEILING_DIRECTORIES=$PWD git instaweb
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches
+sh ./run git send-email --smtp-server=$PWD/sendmail --to="X Y <x@example.com>" --cc=z@example.com --bcc=b@example.com patches/0002*
+sh ./run git send-email --smtp-server=$PWD/sendmail patches/0001* </dev/null
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com cover
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --thread --no-chain-reply-to patches
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --chain-reply-to patches
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --no-thread patches
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --in-reply-to="<abc@example.com>" patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --reply-to=r@example.com patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --suppress-cc=all patches/0002*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --suppress-cc=author patches/0002*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --suppress-cc=body patches/0002*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --suppress-cc=bogus patches/0002*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --suppress-from patches/0002*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --no-signed-off-by-cc patches/0002*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --quiet patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --from="Other <o@example.com>" patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --envelope-sender=e@example.com patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --no-xmailer patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --subject=S --compose patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --annotate patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --validate patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --no-format-patch patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com HEAD~1
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com -2
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --cover-letter -2
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com -v2 -1 --stat
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com none.patch
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --transfer-encoding=base64 patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --transfer-encoding=quoted-printable patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --transfer-encoding=7bit patches/0006*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --transfer-encoding=bogus patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --8bit-encoding=ISO-8859-1 patches/0006*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to-cmd="echo c1@example.com #" patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --cc-cmd="echo c2@example.com #" patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --header-cmd="echo X-Extra: 1 #" patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --confirm=always patches/0001* </dev/null
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --batch-size=1 --relogin-delay=0 patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=bad patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=bob patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --identity=work patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com --force patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --dump-aliases
+sh ./run git send-email --smtp-server=$PWD/sendmail --translate-aliases </dev/null
+sh ./run git send-email --smtp-server=$PWD/sendmail --bogus
+sh ./run git send-email --smtp-server=$PWD/sendmail -h
+sh ./run git send-email --dry-run --to=x@example.com patches/0001*
+sh ./run git send-email --smtp-server=$PWD/sendmail --dry-run --to=x@example.com patches
+printf "#!/bin/sh\necho validate \$#; exit 1\n" >.git/hooks/sendemail-validate; chmod +x .git/hooks/sendemail-validate; sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0001*
+printf "#!/bin/sh\ntest \"\$GIT_SENDEMAIL_FILE_TOTAL\" = 1\n" >.git/hooks/sendemail-validate; chmod +x .git/hooks/sendemail-validate; sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0001*
+git config sendemail.aliasesFile $PWD/aliases; git config sendemail.aliasFileType mutt; sh ./run git send-email --smtp-server=$PWD/sendmail --to=team patches/0001*
+git config sendemail.aliasesFile $PWD/aliases; git config sendemail.aliasFileType mutt; sh ./run git send-email --smtp-server=$PWD/sendmail --to=team --cc=bob patches/0001*
+git config sendemail.aliasesFile $PWD/aliases; git config sendemail.aliasFileType mutt; sh ./run git send-email --smtp-server=$PWD/sendmail --dump-aliases
+git config sendemail.aliasesFile $PWD/aliases; git config sendemail.aliasFileType mutt; printf "bob\nteam\nx\n" | git send-email --translate-aliases
+git config sendemail.to c@example.com; sh ./run git send-email --smtp-server=$PWD/sendmail patches/0002*
+git config sendemail.cc c@example.com; sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0002*
+git config sendemail.work.to w@example.com; sh ./run git send-email --smtp-server=$PWD/sendmail --identity=work patches/0002*
+git config sendemail.smtpServer "$PWD/none"; sh ./run git send-email --to=x@example.com patches/0002*
+git config sendemail.multiEdit false; sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0002*
+git config sendemail.suppressCc self; sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0002*
+git config sendemail.thread false; sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0002*
+git config sendemail.chainReplyTo true; sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0002*
+git config sendemail.validate bogus; sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0002*
+git config sendemail.signedOffByCc; sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0002*
+git config sendemail.sendmailCmd ./sendmail; sh ./run git send-email --to=x@example.com patches/0002*
+git config user.name Else; sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0002*
+cd dir && git send-email --smtp-server=$PWD/../sendmail --to=x@example.com --dry-run ../patches/0001* 2>&1 | ../filter
+sh ./run git send-email --smtp-server=localhost --smtp-server-port=1 --to=x@example.com patches/0001*

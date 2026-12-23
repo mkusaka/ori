@@ -2303,7 +2303,7 @@ fn rename_section_locked(
     match fopen_read(config_filename) {
         None => {
             // No configuration file means there is nothing to rename.
-            if warn_on_fopen_errors(config_filename) {
+            if !warn_on_fopen_errors(config_filename) {
                 return -1;
             }
         }

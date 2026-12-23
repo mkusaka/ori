@@ -1,0 +1,13 @@
+# A sparse checkout, with and without a sparse index.
+A @base
+A @diverge
+A dirs: mkdir -p x/y z && echo x >x/f && echo y >x/y/f && echo z >z/f && git update-index --add x/f x/y/f z/f && git commit -q -m dirs
+B set: git sparse-checkout set --cone dir x/y
+B index: git sparse-checkout reapply --sparse-index
+C status machine: git status --porcelain=v2 && git ls-files -t && git sparse-checkout list
+C commit: echo more >>dir/deep/c.txt && git commit -q -a -m "in the cone"
+C outside =1: mkdir -p z && echo dirty >z/f && git add z/f
+C add: git sparse-checkout add z && git diff
+C switch: git checkout -q -f HEAD && git switch side && git switch main
+C no-cone: git sparse-checkout set --no-cone '/*' '!/x/' && git ls-files -t
+C disable: git sparse-checkout disable && git ls-files -t

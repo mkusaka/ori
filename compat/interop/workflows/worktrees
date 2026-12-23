@@ -1,0 +1,15 @@
+# Worktrees that one implementation adds and the other changes.
+A @base
+B add: git worktree add -b linked ../linked && git worktree add --detach ../detached v1
+B lock: git worktree lock --reason "on a stick" ../detached
+B commit: cd ../linked && echo l >l.txt && git add l.txt && git commit -q -m linked &&
+  if test "$(git --git-dir="$C" config core.bare)" = true; then git config --file "$C/config.worktree" core.bare true && git config --file "$C/config" --unset core.bare; fi &&
+  git config extensions.worktreeConfig true && git config --worktree core.fileMode false
+C list machine: git worktree list --porcelain -z
+C checked-out =128: git worktree add ../twice linked
+C use: cd ../linked && echo more >>l.txt && git commit -q -a -m more && git update-ref refs/worktree/own HEAD && git rev-parse worktrees/detached/HEAD
+C move: git worktree move ../linked ../moved && git worktree unlock ../detached
+C dirty =128: echo dirty >../moved/dirty && git worktree remove ../moved
+C remove: git worktree remove --force ../moved && rm -rf ../detached && git worktree prune -v
+C repair: git worktree add -q ../b && mv ../b ../c && git worktree repair ../c && git -C ../c status --porcelain=v2 --branch
+C orphan: git worktree add --orphan -b empty ../empty
