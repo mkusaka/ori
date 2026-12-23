@@ -1,0 +1,13 @@
+. "$CASES/scalar.setup"
+rm -rf one two flat bare empty
+git init -q --bare -b main empty
+git init -q -b main source
+cd source
+mkdir -p dir/sub
+for i in 1 2 3; do echo $i >file$i; echo $i >dir/sub/$i; git add .; git commit -q -m "commit $i"; done
+git tag -a -m v1 v1 HEAD~1
+git branch side HEAD~1
+git config uploadPack.allowFilter true
+git config uploadPack.allowAnySHA1InWant true
+rm -f .git/hooks/*.sample ../empty/hooks/*.sample
+cd ..
