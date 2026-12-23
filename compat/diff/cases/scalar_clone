@@ -1,0 +1,27 @@
+U=file://$PWD/source; scalar clone $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; scalar clone $U; r=$?; sh ./end; exit $r
+U=file://$PWD/source; scalar clone $U/; r=$?; sh ./end; exit $r
+U=file://$PWD/source; scalar clone --single-branch $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; scalar clone -b side $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; scalar clone --branch=side --single-branch $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; scalar clone --no-tags $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; scalar clone --no-src $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; scalar clone --full-clone $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; scalar clone --no-maintenance $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; scalar clone -b missing $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; scalar clone $U a/b/cl; ls a/b; rm -rf a; r=$?; sh ./end; exit $r
+U=file://$PWD/source; git -C source config uploadPack.allowFilter false; scalar clone $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; git -C source update-ref --no-deref HEAD main; scalar clone $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; git -C source symbolic-ref HEAD refs/heads/none; scalar clone $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; git -C source symbolic-ref HEAD refs/tags/v1; scalar clone $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; scalar clone file://$PWD/empty cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; scalar clone $U cl; scalar clone $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; scalar -c core.autocrlf=true clone $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; git config --global init.defaultBranch trunk; scalar clone $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; scalar clone $U cl; scalar delete cl; ls; cat ../home/.gitconfig; r=$?; sh ./end; exit $r
+U=file://$PWD/source; mkdir cl; scalar clone $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; echo x >cl; scalar clone $U cl; r=$?; sh ./end; exit $r
+U=file://$PWD/source; scalar clone $U cl 2>/dev/null; cd cl/src && git sparse-checkout list && git config --list --local && git status; cd ../..; r=$?; sh ./end; exit $r
+scalar clone file:///nonexistent/x new; ls -a new; r=$?; sh ./end; exit $r
+scalar clone --no-src file:///nonexistent/x new; cat new/.git/config; r=$?; sh ./end; exit $r
+scalar clone -b b --no-tags file:///nonexistent/x new; cat new/src/.git/config; r=$?; sh ./end; exit $r

@@ -448,3 +448,4 @@ builtin/fast-export.c	gitcore::builtin::fast_export	ported
 builtin/fast-import.c	gitcore::builtin::fast_import	ported
 decorate.c	gitcore::decorate	ported
 builtin/am.c	gitcore::builtin::am	ported
+scalar.c	gitcore::scalar	ported (executable scalar in crates/ori)

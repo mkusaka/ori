@@ -21,8 +21,10 @@ pub fn get_path(r: &'static Repository) -> &'static [u8] {
         return path;
     }
     let path = if is_fs_remote(r.git_dir()) != Some(true) {
-        // By default the socket file is created in the .git directory
-        repo_git_path(the_repository(), "fsmonitor--daemon.ipc")
+        // By default the socket file is created in the .git directory of the
+        // running command's repository; `scalar reconfigure --all` has only `r`.
+        let r = if the_repository().has_git_dir() { the_repository() } else { r };
+        repo_git_path(r, "fsmonitor--daemon.ipc")
     } else {
         let mut c = HashCtx::new(HashAlgo::Sha1);
         c.update(r.work_tree().unwrap_or_default());

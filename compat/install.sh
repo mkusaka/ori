@@ -63,11 +63,13 @@ for name in git-merge-octopus git-merge-one-file git-merge-resolve; do
 done
 
 # Programs of their own.
-for name in git-daemon git-http-backend git-http-fetch git-http-push git-imap-send git-remote-http git-sh-i18n--envsubst git-shell; do
+for name in git-daemon git-http-backend git-http-fetch git-http-push git-imap-send git-remote-http git-sh-i18n--envsubst git-shell scalar; do
 	cp "$bin/$name" "$prefix/libexec/git-core/$name.new"
 	mv -f "$prefix/libexec/git-core/$name.new" "$prefix/libexec/git-core/$name"
 done
-ln -f "$prefix/libexec/git-core/git-shell" "$prefix/bin/git-shell"
+for name in git-shell scalar; do
+	ln -f "$prefix/libexec/git-core/$name" "$prefix/bin/$name"
+done
 for name in git-remote-https git-remote-ftp git-remote-ftps; do
 	ln -f "$prefix/libexec/git-core/git-remote-http" "$prefix/libexec/git-core/$name"
 done
