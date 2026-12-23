@@ -304,7 +304,7 @@ fn with<'a>(config: &[&'a str], more: &'a str) -> Vec<&'a str> {
 #[test]
 fn a_tunnel_that_ends_before_a_literal() {
     let Some(test) = Test::new("literal") else { return };
-    let tunnel = [&LOGIN[..], &["tunnel = nc 127.0.0.1 $PORT"]].concat();
+    let tunnel = [&LOGIN[..], &["tunnel = perl tunnel.pl $PORT"]].concat();
     let ours = test.run(
         Path::new(env!("CARGO_BIN_EXE_git-imap-send")),
         &tunnel,
