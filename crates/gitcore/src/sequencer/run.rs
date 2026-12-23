@@ -266,7 +266,7 @@ fn make_patch(r: &'static Repository, commit: CommitRef, opts: &ReplayOpts) -> i
         rev.diffopt.file = DiffFile::Stream(file.clone());
         res |= i32::from(rev.log_tree_commit(commit));
         rev.diffopt.file = DiffFile::Stdout;
-        file.borrow_mut().flush();
+        file.borrow_mut().shut();
     } else {
         res |= error_errno!("could not open '{}'", b(&patch));
     }

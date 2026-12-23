@@ -1502,9 +1502,6 @@ fn hg_patch_to_mail(out: &mut Stream, input: &mut Stream) -> bool {
         if let Some(user) = line.strip_prefix(b"# User ") {
             out.printf(format_args!("From: {}\n", b(user)));
         } else if let Some(date) = line.strip_prefix(b"# Date ") {
-            // show_date() may die, and exit() of the C library writes what is
-            // in the buffers.
-            out.flush();
             match hg_date(date) {
                 Ok(date) => out.printf(format_args!("Date: {}\n", b(&date))),
                 Err(message) => {

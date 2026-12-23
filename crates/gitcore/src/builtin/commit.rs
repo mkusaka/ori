@@ -1103,8 +1103,6 @@ impl State {
         if stream.borrow().error() {
             die_errno!("could not write commit template");
         }
-        // In C, exit() writes the buffered message if the identity is missing.
-        stream.borrow_mut().flush();
 
         if AUTO_COMMENT_LINE_CHAR.get() {
             adjust_comment_line_char(&sb);
@@ -1119,9 +1117,7 @@ impl State {
         };
 
         s.fp = DiffFile::Stdout;
-        drop(fp);
-        stream.borrow_mut().flush();
-        drop(stream);
+        stream.borrow_mut().shut();
 
         let trailer_args = self.trailer_args.borrow();
         if !trailer_args.is_empty() && amend_file_with_trailers(&editmsg, &trailer_args) != 0 {

@@ -268,7 +268,7 @@ impl Tempfile {
         if self.fp.is_some() {
             BUG!("fdopen_tempfile() called for open object");
         }
-        self.fp.insert(Stream::from_fd(node.fd.load(SeqCst)))
+        self.fp.insert(Stream::from_temporary(node.fd.load(SeqCst)))
     }
 
     pub fn fp(&mut self) -> Option<&mut Stream> {
