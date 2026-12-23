@@ -57,6 +57,7 @@ pub mod replace;
 pub mod rev_list;
 pub mod rev_parse;
 pub mod shortlog;
+pub mod show_branch;
 pub mod show_index;
 pub mod show_ref;
 pub mod stripspace;

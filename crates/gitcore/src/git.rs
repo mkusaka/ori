@@ -8,8 +8,9 @@ use crate::builtin::{
     get_tar_commit_id, grep, hash_object, hook, index_pack, init_db, interpret_trailers, log, ls_files, ls_tree,
     mailinfo, mailsplit, merge_base, mktag, mktree, multi_pack_index, name_rev, notes, pack_objects, pack_redundant,
     pack_refs, patch_id, prune, prune_packed, read_tree, receive_pack, reflog, refs, replace, rev_list, rev_parse,
-    shortlog, show_index, show_ref, stripspace, symbolic_ref, tag, unpack_file, unpack_objects, update_index,
-    update_ref, update_server_info, upload_pack, url_parse, var, verify_commit, verify_pack, verify_tag, write_tree,
+    shortlog, show_branch, show_index, show_ref, stripspace, symbolic_ref, tag, unpack_file, unpack_objects,
+    update_index, update_ref, update_server_info, upload_pack, url_parse, var, verify_commit, verify_pack, verify_tag,
+    write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -511,7 +512,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("send-pack", None, RUN_SETUP),
     cmd("shortlog", Some(shortlog::cmd_shortlog), RUN_SETUP_GENTLY | USE_PAGER),
     cmd("show", Some(log::cmd_show), RUN_SETUP),
-    cmd("show-branch", None, RUN_SETUP),
+    cmd("show-branch", Some(show_branch::cmd_show_branch), RUN_SETUP),
     cmd("show-index", Some(show_index::cmd_show_index), RUN_SETUP_GENTLY),
     cmd("show-ref", Some(show_ref::cmd_show_ref), RUN_SETUP),
     cmd("sparse-checkout", None, RUN_SETUP),
