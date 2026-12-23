@@ -32,23 +32,27 @@ class Trash:
 
 
 def big(git, _):
-    """t0021, index entry `big`: only the second of the index that git add wrote counts."""
-    for name, change in [
-        ("index and file in the same second, index later", lambda s, ns: (s, 900_000_000)),
-        ("index and file in the same second, index earlier", lambda s, ns: (s, 0)),
-        ("index in the next second", lambda s, ns: (s + 1, 0)),
+    """t0021, index entries `big` and `30MB`: only the second of the index that git add wrote counts."""
+    for file, size, make, clean in [
+        ("big", 131073, "test-tool genrandom foo 131073", "echo xyzzy"),
+        ("30MB", 31457310, "for i in $(seq 30); do printf '%1048576d\\n' $i; done", "cat >/dev/null"),
     ]:
-        t = Trash(git)
-        t.sh("git init -q; test-tool genrandom foo 131073 >big; echo 'big filter=epipe' >.gitattributes; "
-             "git config filter.epipe.clean 'echo xyzzy'")
-        # In the middle of a second, so that there is a time before and after it.
-        s = int(time.time()) - 5
-        os.utime(t.path / "big", ns=(s * 10 ** 9 + 5 * 10 ** 8,) * 2)
-        t.sh("git add big")
-        second, ns = change(s, 5 * 10 ** 8)
-        os.utime(t.path / ".git/index", ns=(second * 10 ** 9 + ns,) * 2)
-        t.sh("git config --unset filter.epipe.clean; echo x >x; git add x")
-        print(f"  {name}: size {t.size('big')}")
+        for name, change in [
+            ("index and file in the same second, index later", lambda s, ns: (s, 900_000_000)),
+            ("index and file in the same second, index earlier", lambda s, ns: (s, 0)),
+            ("index in the next second", lambda s, ns: (s + 1, 0)),
+        ]:
+            t = Trash(git)
+            t.sh(f"git init -q; ({make}) >{file}; echo '{file} filter=f' >.gitattributes; git config filter.f.clean '{clean}'")
+            assert (t.path / file).stat().st_size == size
+            # In the middle of a second, so that there is a time before and after it.
+            s = int(time.time()) - 5
+            os.utime(t.path / file, ns=(s * 10 ** 9 + 5 * 10 ** 8,) * 2)
+            t.sh(f"git add {file}")
+            second, ns = change(s, 5 * 10 ** 8)
+            os.utime(t.path / ".git/index", ns=(second * 10 ** 9 + ns,) * 2)
+            t.sh("git config --unset filter.f.clean; echo x >x; git add x")
+            print(f"  {file}, {name}: size {t.size(file)}")
 
 
 def rewritten(git, _):

@@ -466,6 +466,20 @@ def classes(directory):
             (run / "log.z").write_bytes(zlib.compress(b""))
             (run / "tap").write_text("")
         return [d[-1] for d in compare.differences(out)]
+    rule = ["*", "state", "file", r".* t\tstat .*", "proven", ""]
+    entry = "1 0 {}\tstat {} size {} valid 0"
+    mark, other = ([entry.format("a", "file", n) for n in (0, 5)], [entry.format("t", "file-ctime-mtime", n) for n in (0, 57)])
+    examined, compare.examined = compare.examined, lambda: [rule]
+    for wanted, runs in [
+        ([""], dict(upstream=mark[0], ori=mark[1])),
+        ([""], dict(upstream=f"{mark[0]}\n{other[0]}", ori=f"{mark[1]}\n{other[1]}")),
+        (["proven"], dict(upstream=other[0], ori=other[1])),
+        (["", "proven"], dict(upstream=[mark[0], f"{mark[0]}\n{other[0]}"], ori=[mark[1], f"{mark[1]}\n{other[1]}"])),
+        (["proven", ""], dict(upstream=[other[0], f"{mark[0]}\n{other[0]}"], ori=[other[1], f"{mark[1]}\n{other[1]}"])),
+    ]:
+        found = classified(**runs)
+        check(f"finds marks beside what a rule explains: {runs}", found == wanted, str(found))
+    compare.examined = examined
     a, b, c = "x 1", "x 2", "y 1 z"
     x, y, z = ({f"objects/{c * 2}/{c * 38}": "commit 10"} for c in "123")
     index = [f"1 0 a\tstat file size {n} valid 0" for n in (0, 5)]
