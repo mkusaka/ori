@@ -143,6 +143,23 @@ def without(lines, value, store):
     return [line for line in text(value, store).splitlines() if not re.fullmatch(lines, line)]
 
 
+EXAMINED = "environment", "display", "implementation", "proven", "finding"
+
+
+def by_rules(rules, a, b):
+    """The lines that rules explain, as an expression, and the class: the last one in EXAMINED
+    of the rules that are needed, or empty if something is left. a and b are lists of lines."""
+    for _, _, _, lines, rule, _ in rules:
+        if lines == "*" or lines == "order" and sorted(a) == sorted(b):
+            return "(?!)", rule
+    rules = [r for r in rules if r[3] not in ("*", "order")]
+    explained = "|".join(r[3] for r in rules) or "(?!)"
+    left = [[line for line in lines if not re.fullmatch(explained, line)] for lines in (a, b)]
+    changed = (collections.Counter(a) - collections.Counter(b)) + (collections.Counter(b) - collections.Counter(a))
+    needed = [r[4] for r in rules if any(re.fullmatch(r[3], line) for line in changed)]
+    return explained, max(needed, key=EXAMINED.index) if needed and left[0] == left[1] else ""
+
+
 PAIRS = "", "-2", "-3"
 CLOCK = "upstream-tick", "upstream-tock"  # see Recorder in run.py
 
@@ -173,9 +190,8 @@ def differences(out):
             if key in known or has_text and text(a, store) == text(b, store):
                 continue
             matching = [r for r in rules if (re.fullmatch(r[1], kind) if r[1] != "*" else has_text) and re.fullmatch(r[2], where, re.S)]
-            lines = "|".join(r[3] for r in matching if r[3] != "*") or "(?!)"
+            lines, rule = by_rules(matching, *(text(v, store).splitlines() if has_text else [] for v in (a, b)))
             rest = without(lines, a, store), without(lines, b, store)
-            rule = next((r[4] for r in matching if r[3] == "*" or rest[0] == rest[1]), "")
 
             def same(runs):
                 return any(key in r and explained(rest[0], without(lines, r[key], store), rest[1]) for r in runs)
@@ -355,7 +371,7 @@ def summary(base, lane):
         found = differences(out)
         print(out.name, len(ori.states), total, "timeout" if ori.result["timeout"] else ori.result["exit"],
               count(found) + (f" NOT RECORDED: {problem}" if problem else ""), sep="\t")
-        unexplained += [(out.name, *d) for d in found if d[-1] in (*UNEXPLAINED, "clock")]
+        unexplained += [(out.name, *d) for d in found if d[-1] in (*UNEXPLAINED, "clock", *EXAMINED[2:])]
     print("# script\ttest\tclass\tkind\twhere\tupstream -> ori")
     for name, kind, test, where, a, b, rule in unexplained:
         shown = fields(a, b, store) if kind in ("state", "stdout", "stderr") else f"{a} -> {b}"

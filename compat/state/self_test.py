@@ -232,6 +232,12 @@ def texts(_):
             z.writestr(zipfile.ZipInfo("name", (2026, 1, when, 0, 0, 0)), contents)
         zips.append(compare.text(b"before" + out.getvalue(), None))
     check("compares the members of zip files", zips[0] == zips[1] != zips[2], str(zips))
+    rules = [["*", "*", ".*", lines, rule, ""] for lines, rule in (("t.*", "environment"), ("p.*", "proven"))]
+    results = [compare.by_rules(rules + more, *lines)[1] for more, lines in [
+        ([], (["t 1", "x"], ["x"])), ([], (["t 1", "p", "x"], ["x"])), ([], (["p", "x"], ["p", "x"])), ([], (["t 1", "x"], ["y"])),
+        ([], (["x", "y"], ["y", "x"])), ([["", "", "", "order", "proven", ""]], (["x", "y"], ["y", "x"])),
+        ([["", "", "", "order", "proven", ""]], (["x", "y"], ["y"]))]]
+    check("applies rules only to what they name", results == ["environment", "proven", "", "", "", "proven", ""], str(results))
     check("explains only lines that come and go in upstream", compare.explained(["a", "b", "c"], ["a"], ["a", "c"])
           and not compare.explained(["a", "b"], ["a"], ["b"]) and not compare.explained(["a", "b"], ["a"], ["a", "b", "b"])
           and not compare.explained(["a", "b"], ["a"], ["a", "b", "d"]))
