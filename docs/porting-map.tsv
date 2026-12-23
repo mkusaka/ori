@@ -264,6 +264,8 @@ repack-geometry.c	gitcore::repack_geometry	ported
 repack-midx.c	gitcore::repack_midx	ported
 repack-promisor.c	gitcore::repack_promisor	ported
 server-info.c	gitcore::server_info	ported
+builtin/index-pack.c	gitcore::builtin::index_pack	ported
+builtin/unpack-objects.c	gitcore::builtin::unpack_objects	ported
 builtin/verify-pack.c	gitcore::builtin::verify_pack	ported
 builtin/multi-pack-index.c	gitcore::builtin::multi_pack_index	ported
 builtin/commit-graph.c	gitcore::builtin::commit_graph	ported
