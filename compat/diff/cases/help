@@ -1,0 +1,124 @@
+git help
+git help -h
+git help --bogus
+git help -g
+git help --guides
+git help -c
+git help --config
+git help --config-for-completion
+git help --config-sections-for-completion
+git help --aliases-for-completion
+git help --user-interfaces
+git help --developer-interfaces
+git help -a --no-external-commands
+git help -a --no-external-commands --no-aliases
+git help --all --no-aliases --no-external-commands -v
+git help -g extra
+git help -a extra
+git help -c extra
+git help --user-interfaces extra
+git help --aliases-for-completion extra
+git help -g -m
+git help -a -w
+git help -c --info
+git help --config-for-completion -m
+git help --config-sections-for-completion -i
+git help --developer-interfaces -w
+git help -a -g
+git help -g -c
+git help --aliases
+git help --no-external-commands log
+git help --no-man
+git help --no-verbose
+git help -v
+git help -a --no-all
+PATH="$PWD/bin:$PATH" git help log
+PATH="$PWD/bin:$PATH" git help git
+PATH="$PWD/bin:$PATH" git help gitglossary
+PATH="$PWD/bin:$PATH" git help glossary
+PATH="$PWD/bin:$PATH" git help gitk
+PATH="$PWD/bin:$PATH" git help git-log
+PATH="$PWD/bin:$PATH" git help nonsense
+PATH="$PWD/bin:$PATH" git help scalar
+PATH="$PWD/bin:$PATH" git help log status
+PATH="$PWD/bin:$PATH" git help -m log
+PATH="$PWD/bin:$PATH" git help -i log
+PATH="$PWD/bin:$PATH" git help -w log 2>&1 | sed "s#'/.*/share/#'PREFIX/share/#"
+PATH="$PWD/bin:$PATH" git help --info glossary
+PATH="$PWD/bin:$PATH" git help --web log 2>&1 | sed "s#'/.*/share/#'PREFIX/share/#"
+PATH="$PWD/bin:$PATH" git help -m -i log
+PATH="$PWD/bin:$PATH" git help -w -m log
+PATH="$PWD/bin:$PATH" git help --no-web log
+PATH="$PWD/bin:$PATH" git help st
+PATH="$PWD/bin:$PATH" git help lg
+PATH="$PWD/bin:$PATH" git help sh
+PATH="$PWD/bin:$PATH" git help bad
+PATH="$PWD/bin:$PATH" git help loop
+PATH="$PWD/bin:$PATH" git help empty
+PATH="$PWD/bin:$PATH" git help 'sub name'
+PATH="$PWD/bin:$PATH" git help external
+PATH="$PWD/bin:$PATH" git help ''
+PATH="$PWD/bin:$PATH" git st --help
+PATH="$PWD/bin:$PATH" git lg --help
+PATH="$PWD/bin:$PATH" git sh --help
+PATH="$PWD/bin:$PATH" git bad --help
+PATH="$PWD/bin:$PATH" git 'sub name' --help
+PATH="$PWD/bin:$PATH" git external --help
+PATH="$PWD/bin:$PATH" git log --help
+PATH="$PWD/bin:$PATH" git nonsense --help
+PATH="$PWD/bin:$PATH" git statsu --help
+PATH="$PWD/bin:$PATH" git help --exclude-guides log
+PATH="$PWD/bin:$PATH" git help --exclude-guides glossary
+PATH="$PWD/bin:$PATH" git help --exclude-guides nonsense
+PATH="$PWD/bin:$PATH" git --help
+PATH="$PWD/bin:$PATH" git --help log
+PATH="$PWD/bin:$PATH" git log --help extra
+PATH="$PWD/bin:$PATH" MANPATH=/old git help log
+PATH="$PWD/bin:$PATH" MANPATH= git help log
+PATH="$PWD/bin:$PATH" git -c help.format=info help log
+PATH="$PWD/bin:$PATH" git -c help.format=html -c help.htmlPath="$HOME/html" -c help.browser=b -c browser.b.cmd='echo browse' help log 2>/dev/null
+PATH="$PWD/bin:$PATH" git -c help.format=web -c help.htmlPath=/nowhere help log
+PATH="$PWD/bin:$PATH" git -c help.format=man help log
+PATH="$PWD/bin:$PATH" git -c help.format=bogus help log
+PATH="$PWD/bin:$PATH" git -c help.format=bogus help -m log
+PATH="$PWD/bin:$PATH" git -c help.format=bogus help -g
+PATH="$PWD/bin:$PATH" git -c help.format help log
+PATH="$PWD/bin:$PATH" git -c help.format=info help -m log
+PATH="$PWD/bin:$PATH" git -c help.htmlPath help log
+PATH="$PWD/bin:$PATH" git -c help.htmlPath=https://example.com/doc -c help.browser=b -c browser.b.cmd='echo browse' help -w glossary 2>/dev/null
+PATH="$PWD/bin:$PATH" git -c help.htmlPath="$HOME/html" -c help.browser=b -c browser.b.cmd='echo browse' help -w glossary 2>/dev/null
+PATH="$PWD/bin:$PATH" git -c help.htmlPath="$HOME/html" -c help.browser=b -c browser.b.cmd='echo browse' help -w commit
+PATH="$PWD/bin:$PATH" git -c man.viewer=woman help log
+PATH="$PWD/bin:$PATH" git -c man.viewer=WOMAN help log
+PATH="$PWD/bin:$PATH" EV=21.0 git -c man.viewer=woman help log
+PATH="$PWD/bin:$PATH" EV=x git -c man.viewer=woman help log
+PATH="$PWD/bin:$PATH" DISPLAY= git -c man.viewer=konqueror help log
+PATH="$PWD/bin:$PATH" DISPLAY=:0 git -c man.viewer=konqueror help log
+PATH="$PWD/bin:$PATH" DISPLAY=:0 git -c man.viewer=konqueror -c man.konqueror.path="$PWD/bin/konqueror" help log
+PATH="$PWD/bin:$PATH" DISPLAY=:0 git -c man.viewer=konqueror -c man.konqueror.path="$PWD/bin/viewer" help log
+PATH="$PWD/bin:$PATH" git -c man.viewer=man -c man.man.path=viewer help log
+PATH="$PWD/bin:$PATH" git -c man.viewer=man -c man.man.path=missing help log
+PATH="$PWD/bin:$PATH" git -c man.man.path=missing help log
+PATH="$PWD/bin:$PATH" git -c man.man.path=noexec help log
+PATH="$PWD/bin:$PATH" git -c man.viewer=mine -c man.mine.cmd='viewer a' help log
+PATH="$PWD/bin:$PATH" git -c man.viewer=Mine -c man.mine.cmd='viewer a' help log
+PATH="$PWD/bin:$PATH" git -c man.viewer=mine -c man.mine.cmd='viewer a' -c man.mine.cmd='viewer b' help log
+PATH="$PWD/bin:$PATH" git -c man.viewer=mine -c man.mine.cmd=false help log
+PATH="$PWD/bin:$PATH" git -c man.viewer=unknown help log
+PATH="$PWD/bin:$PATH" git -c man.viewer=unknown -c man.viewer=mine -c man.mine.cmd='viewer a' help log
+PATH="$PWD/bin:$PATH" git -c man.viewer help log
+PATH="$PWD/bin:$PATH" git -c man.mine.path=viewer help log
+PATH="$PWD/bin:$PATH" git -c man.man.cmd=viewer help log
+PATH="$PWD/bin:$PATH" git -c man.ma.cmd=viewer help log
+PATH="$PWD/bin:$PATH" git -c man.mine.cmd help log
+PATH="$PWD/bin:$PATH" git -c man.mine.path help log
+PATH="$PWD/bin:$PATH" git -c man.mine.other=x help log
+PATH="$PWD/bin:$PATH" git -c man.other=x help log
+PATH="$PWD/bin:$PATH" GIT_MAN_VIEWER=woman git help log
+PATH="$PWD/bin:$PATH" GIT_MAN_VIEWER=unknown git help log
+PATH="$PWD/bin:$PATH" GIT_MAN_VIEWER=mine git -c man.mine.cmd='viewer a' help log
+PATH="$PWD/bin:$PATH" GIT_MAN_VIEWER=woman git -c man.viewer=mine -c man.mine.cmd='viewer a' help log
+PATH="$PWD/bin:$(dirname "$(command -v git)")" git help -a
+PATH="$PWD/bin:$(dirname "$(command -v git)")" git help -a --external-commands --no-aliases
+PATH="$PWD/bin:$PATH" cd bin && git help log
+cd / && PATH="$OLDPWD/bin:$PATH" git help log

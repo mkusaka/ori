@@ -1,0 +1,80 @@
+git diff-pairs -z <plain
+git diff-pairs -z --raw <plain
+git diff-pairs -z --raw --abbrev=7 <renames
+git diff-pairs -z -p <renames
+git diff-pairs -z -p <harder
+git diff-pairs -z --stat <renames
+git diff-pairs -z --numstat <renames
+git diff-pairs -z --shortstat <renames
+git diff-pairs -z --summary <renames
+git diff-pairs -z --name-only <renames
+git diff-pairs -z --name-status <renames
+git diff-pairs -z --patch-with-raw <renames
+git diff-pairs -z --patch-with-stat <harder
+git diff-pairs -z --dirstat <renames
+git diff-pairs -z --check <plain
+git diff-pairs -z -M --raw <plain
+git diff-pairs -z -C -p <plain
+git diff-pairs -z --find-copies-harder --name-status <plain
+git diff-pairs -z --no-renames --raw <renames
+git diff-pairs -z --diff-filter=R --raw <renames
+git diff-pairs -z --diff-filter=ad --name-status <renames
+git diff-pairs -z -R -p <renames
+git diff-pairs -z -Sseven --name-only <plain
+git diff-pairs -z --pickaxe-all -Gseven --name-only <plain
+git diff-pairs -z --orderfile=/dev/null --raw <plain
+git diff-pairs -z --rotate-to=new --name-only <plain
+git diff-pairs -z --skip-to=missing --name-only <plain
+git diff-pairs -z -U0 --word-diff <plain
+git diff-pairs -z --binary <plain
+git diff-pairs -z --full-index --no-prefix <plain
+git diff-pairs -z --color=always <plain
+git diff-pairs -z --exit-code --quiet <plain
+git diff-pairs -z --exit-code --name-only </dev/null
+git diff-pairs -z --output=out --raw <plain
+git diff-pairs -z -s <plain
+git -c diff.renames=copies diff-pairs -z --raw <plain
+git -c diff.noprefix diff-pairs -z <plain
+git -c diff.external=echo diff-pairs -z -p <plain
+git diff-pairs -z --relative=dir --raw <plain
+mkdir -p dir && cd dir && git diff-pairs -z --relative --raw <../plain
+cd dir && git diff-pairs -z --raw <../renames
+{ cat plain; printf '\0'; cat renames; } | git diff-pairs -z --raw
+{ cat plain; printf '\0'; cat renames; } | git diff-pairs -z -p
+printf '\0\0' | git diff-pairs -z --raw
+git diff-pairs -z </dev/null
+git diff-pairs <plain
+git diff-pairs --raw <lines
+git diff-pairs -z <lines
+git diff-pairs -z <trees
+git diff-pairs -z HEAD <plain
+git diff-pairs -z one two <plain
+git diff-pairs -z -- dir <plain
+git diff-pairs -z dir <plain
+git diff-pairs -z -n1 <plain
+git diff-pairs -z --since=yesterday <plain
+git diff-pairs -z --no-such-option <plain
+git diff-pairs -z --stdin <plain
+git diff-pairs -h
+git diff-pairs -z -h
+printf 'garbage\0' | git diff-pairs -z
+printf ':100644\0' | git diff-pairs -z
+printf ':x 100644 \0' | git diff-pairs -z
+printf ':100644 100644 1234 5678 M\0a\0' | git diff-pairs -z
+head -c 110 plain | git diff-pairs -z
+O=$(git rev-parse one:keep) N=$(git rev-parse two:modified); printf ':100644 100644 %s %s M\0' $O $N | git diff-pairs -z
+O=$(git rev-parse one:keep) N=$(git rev-parse two:modified); printf ':100644 100644 %s %s M\0a\0' $O $N | git diff-pairs -z
+O=$(git rev-parse one:keep) N=$(git rev-parse two:modified); printf ':100644 100644 %s %s M\0a' $O $N | git diff-pairs -z
+O=$(git rev-parse one:keep) N=$(git rev-parse two:modified); printf ':100644 100644 %s %s X\0a\0' $O $N | git diff-pairs -z
+O=$(git rev-parse one:keep) N=$(git rev-parse two:modified); printf ':100644 100644 %s %s U\0a\0' $O $N | git diff-pairs -z
+O=$(git rev-parse one:keep) N=$(git rev-parse two:modified); printf ':100644 100644 %s %s R\0a\0b\0' $O $N | git diff-pairs -z
+O=$(git rev-parse one:keep) N=$(git rev-parse two:modified); printf ':100644 100644 %s %s R090\0a\0' $O $N | git diff-pairs -z
+O=$(git rev-parse one:keep) N=$(git rev-parse two:modified); printf ':100644 100644 %s %s R090\0a\0b\0' $O $N | git diff-pairs -z
+O=$(git rev-parse one:keep) N=$(git rev-parse two:modified); printf ':100644 100644 %s %s C250\0a\0b\0' $O $N | git diff-pairs -z --raw
+O=$(git rev-parse one:keep) N=$(git rev-parse two:modified); printf ':100644 100644 %s %s Rx\0a\0b\0' $O $N | git diff-pairs -z --raw
+O=$(git rev-parse one:keep); printf ':100644 100644 %s %s M\0a\0' $O $O | git diff-pairs -z --raw
+O=$(git rev-parse one:keep); printf ':100644 100644 %s %s M\0keep\0' $O $(echo $O | tr 0-9a-f 0) | git diff-pairs -z -p
+O=$(git rev-parse one:keep); printf ':100644 100644 %s %s M\0a\0' $O $(echo $O | tr 0-9a-f 1) | git diff-pairs -z -p
+O=$(git rev-parse one:keep); printf ':100644 160000 %s %s T\0a\0' $O $(git rev-parse one) | git diff-pairs -z -p
+cd .git && git diff-pairs -z --raw <../plain
+cd / && git diff-pairs -z --raw </dev/null

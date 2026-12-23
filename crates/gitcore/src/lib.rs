@@ -47,6 +47,7 @@ pub mod commit_reach;
 pub mod commit_slab;
 pub mod common_init;
 pub mod config;
+pub mod config_list;
 pub mod connect;
 pub mod connected;
 pub mod convert;
@@ -79,6 +80,7 @@ pub mod exec_cmd;
 pub mod fetch_negotiator;
 pub mod fetch_object_info;
 pub mod fetch_pack;
+pub mod fmt_merge_msg;
 pub mod fsck;
 #[cfg_attr(target_os = "macos", path = "fsm_listen_darwin.rs")]
 #[cfg_attr(target_os = "linux", path = "fsm_listen_linux.rs")]
