@@ -157,6 +157,7 @@ enum Extension {
 
 /// `read_index_extension()`; `None` on a fatal error.
 fn read_index_extension(
+    repo: Option<i32>,
     map: &[u8],
     name: &[u8],
     data: Range<usize>,
@@ -165,7 +166,7 @@ fn read_index_extension(
 ) -> Option<()> {
     let bytes = &map[data.clone()];
     out.push(match name {
-        b"TREE" => Extension::Tree(cache_tree_read(bytes, algo)),
+        b"TREE" => Extension::Tree(cache_tree_read(repo, bytes, algo)),
         b"REUC" => Extension::ResolveUndo(resolve_undo_read(bytes, algo)),
         b"link" => Extension::Link(read_link_extension(bytes, algo)?),
         b"UNTR" => Extension::Untracked(data),
@@ -186,7 +187,7 @@ fn read_index_extension(
     Some(())
 }
 
-fn load_index_extensions(map: &[u8], algo: HashAlgo, mut offset: usize) -> Option<Vec<Extension>> {
+fn load_index_extensions(repo: Option<i32>, map: &[u8], algo: HashAlgo, mut offset: usize) -> Option<Vec<Extension>> {
     let mut out = Vec::new();
     while offset <= map.len() - algo.rawsz() - 8 {
         // After an array of active_nr index entries, there can be arbitrary
@@ -195,7 +196,7 @@ fn load_index_extensions(map: &[u8], algo: HashAlgo, mut offset: usize) -> Optio
         let size = be32(map, offset + 4) as usize;
         let start = offset + 8;
         // C reads past the end of the mapping when the size is wrong.
-        read_index_extension(map, &map[offset..offset + 4], start..map.len().min(start + size), algo, &mut out)?;
+        read_index_extension(repo, map, &map[offset..offset + 4], start..map.len().min(start + size), algo, &mut out)?;
         offset = start + size;
     }
     Some(out)
@@ -678,10 +679,11 @@ impl IndexState {
         // multi-thread the reading of the cache entries.
         let ieot = extension_offset.filter(|_| nr_threads > 1).and_then(|off| read_ieot_extension(map, algo, off));
 
+        let repo = Some(self.repo.trace2_repo_id.load(Relaxed));
         let (entries, extensions) = scope(|s| {
             let extension_thread = extension_offset.map(|offset| {
                 Builder::new()
-                    .spawn_scoped(s, move || load_index_extensions(map, algo, offset))
+                    .spawn_scoped(s, move || load_index_extensions(repo, map, algo, offset))
                     .unwrap_or_else(|e| die!("unable to create load_index_extensions thread: {}", e))
             });
             let loaded = match ieot {
@@ -701,7 +703,7 @@ impl IndexState {
             // the primary thread
             let extensions = match extension_thread {
                 Some(t) => t.join().unwrap_or_else(|_| die!("unable to join load_index_extensions thread")),
-                None => load_index_extensions(map, algo, end),
+                None => load_index_extensions(repo, map, algo, end),
             };
             (entries, extensions.unwrap_or_else(|| die!("{}", CORRUPT)))
         });
