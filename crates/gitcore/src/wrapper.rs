@@ -15,9 +15,9 @@ pub fn cstr(path: &[u8]) -> CString {
     CString::new(&path[..end]).expect("NUL bytes were removed")
 }
 
-pub fn getenv(name: &str) -> Option<Vec<u8>> {
-    use std::os::unix::ffi::OsStringExt;
-    std::env::var_os(name).map(OsStringExt::into_vec)
+pub fn getenv(name: impl AsRef<[u8]>) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    std::env::var_os(std::ffi::OsStr::from_bytes(name.as_ref())).map(OsStringExt::into_vec)
 }
 
 /// `setenv()`. Only call while the process is single-threaded.

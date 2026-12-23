@@ -1,0 +1,76 @@
+# C file	C function	use	Rust file (below crates/gitcore/src)	Rust function	result
+add-patch.c	patch_update_file	push and pop SIGPIPE, ignored, around writing to the pager	add_patch.rs	patch_update_file_1	same
+builtin/clone.c	remove_junk_on_signal	sigchain_pop, raise	builtin/clone.rs	junk::remove_on_signal	same
+builtin/clone.c	cmd_clone	atexit, sigchain_push_common	builtin/clone.rs	cmd_clone	same
+builtin/credential-cache--daemon.c	cmd_credential_cache_daemon	signal SIGHUP, ignored	builtin/credential_cache_daemon.rs	cmd_credential_cache_daemon	same
+builtin/fast-import.c	set_checkpoint_signal	sigaction SIGUSR1, SA_RESTART	builtin/fast_import.rs	set_checkpoint_signal	same
+builtin/fetch.c	unlock_pack_on_signal	sigchain_pop, raise	tempfile.rs	remove_tempfiles_on_signal	other place: the .keep files are registered as temporary files, whose handler removes them
+builtin/fetch.c	fetch_one	atexit, sigchain_push_common for unlock_pack	tempfile.rs	activate	other place, as above
+builtin/fetch.c	fetch_one	push and pop SIGPIPE, ignored, around do_fetch()	builtin/fetch.rs	fetch_one	same
+builtin/gc.c	cmd_gc	atexit	builtin/gc.rs	cmd_gc	same
+builtin/merge-index.c	cmd_merge_index	signal SIGCHLD, default	builtin/merge_index.rs	cmd_merge_index	same
+builtin/receive-pack.c	run_receive_report_hook	push and pop SIGPIPE, ignored	builtin/receive_pack.rs	run_receive_report_hook	same
+builtin/receive-pack.c	run_proc_receive_hook	push and pop SIGPIPE, ignored	builtin/receive_pack.rs	run_proc_receive_hook	same
+builtin/receive-pack.c	cmd_receive_pack	push and pop SIGPIPE, ignored, around the report	builtin/receive_pack.rs	receive	same
+builtin/update-index.c	test_if_untracked_cache_is_supported	atexit	builtin/update_index.rs	test_if_untracked_cache_is_supported	same
+builtin/verify-commit.c	cmd_verify_commit	signal SIGPIPE, ignored	builtin/verify_commit.rs	cmd_verify_commit	same
+builtin/worktree.c	remove_junk_on_signal	sigchain_pop, raise	builtin/worktree.rs	remove_junk_on_signal	same since 5a3941a; before, the signal was only noted and the wrong handler popped
+builtin/worktree.c	add_worktree	atexit, sigchain_push_common, never popped	builtin/worktree.rs	add_worktree	same since dcbf93e; before, there was an extra sigchain_pop_common
+common-init.c	restore_sigpipe_to_default	sigprocmask, signal SIGPIPE, default	common_init.rs	restore_sigpipe_to_default	same
+compat/simple-ipc/ipc-unix-socket.c	thread_block_sigpipe	pthread_sigmask SIGPIPE	simple_ipc.rs	thread_block_sigpipe	same
+compat/terminal.c	print_background_resume_msg	sigaction, raise, sigprocmask to stop	terminal.rs	print_background_resume_msg, stop_here	same
+compat/terminal.c	restore_terminal_on_suspend	sigaction, raise, sigprocmask to stop; SIGTTOU while resuming	terminal.rs	restore_terminal_on_suspend, stop_here	same
+compat/terminal.c	reset_job_signals	signal SIGTTIN, SIGTTOU, SIGTSTP, default	terminal.rs	reset_job_signals	same
+compat/terminal.c	restore_term_on_signal	restore_term() pops the handlers, raise	terminal.rs	restore_term_on_signal	same
+compat/terminal.c	restore_term	sigchain_pop_common	terminal.rs	restore_term	same
+compat/terminal.c	save_term	sigchain_push_common; sigaction SIGTSTP, SIGTTIN, SIGTTOU, SA_RESTART, unless SIGTSTP is ignored	terminal.rs	save_term	same
+compat/terminal.c	disable_bits	sigchain_pop_common on failure	terminal.rs	disable_bits	same
+connect.c	git_connect	signal SIGCHLD, default	connect.rs	git_connect	same
+connected.c	check_connected	push and pop SIGPIPE, ignored	connected.rs	check_connected	same
+convert.c	filter_buffer_or_fd	push and pop SIGPIPE, ignored	convert.rs	filter_buffer_or_fd	same
+convert.c	apply_multi_file_filter	push and pop SIGPIPE, ignored	convert.rs	apply_multi_file_filter	same
+convert.c	async_query_available_blobs	push and pop SIGPIPE, ignored	convert.rs	async_query_available_blobs	same
+credential.c	run_credential_helper	push and pop SIGPIPE, ignored	credential.rs	run_helper	same
+daemon.c	run_service	signal SIGTERM, ignored	daemon.rs	run_service	same
+daemon.c	service_loop	sigaction SIGCHLD, SA_NOCLDSTOP	daemon.rs	service_loop	same
+editor.c	launch_specified_editor	push and pop SIGINT and SIGQUIT, ignored; raise if the editor died of one	editor.rs	launch_specified_editor	same
+fetch-pack.c	get_pack	push and pop SIGPIPE, ignored	fetch_pack.rs	get_pack	same
+gpg-interface.c	verify_gpg_signed_buffer, verify_ssh_signed_buffer, sign_buffer_gpg, sign_buffer_ssh	push and pop SIGPIPE, ignored, around pipe_command()	gpg_interface.rs	pipe_ignoring_sigpipe, called at the same four places	same
+http-push.c	remove_locks_on_signal	remove the locks, sigchain_pop, raise	../../githttp/src/http_push.rs	remove_locks_on_signal, Push::check_signal	deliberately different: the handler notes the signal, the locks are removed where the transfers go on, as libcurl must not be called from a handler. Since 5a3941a the signal is then raised again through all handlers; before, the topmost was popped, whichever it was. No test has another handler on top
+http-push.c	cmd_main	sigchain_push_common	../../githttp/src/http_push.rs	cmd_main	same
+pager.c	wait_for_pager	sigchain_pop_common	pager.rs	wait_for_pager	same
+pager.c	wait_for_pager_signal	return if there is no pager, else sigchain_pop, raise	pager.rs	wait_for_pager_signal	same
+pager.c	setup_pager	sigchain_push_common; atexit the first time	pager.rs	setup_pager	same
+parallel-checkout.c	send_batch	push and pop SIGPIPE, ignored	parallel_checkout.rs	send_batch	same
+progress.c	set_progress_signal	sigaction SIGALRM, SA_RESTART	progress.rs	set_progress_signal	same
+progress.c	clear_progress_signal	signal SIGALRM, ignored	progress.rs	clear_progress_signal	same
+revision.c	prepare_to_use_bloom_filter	atexit	revision.rs	prepare_to_use_bloom_filter	same
+revision.c	init_topo_walk	atexit	revision/walk.rs	init_topo_walk	same
+run-command.c	cleanup_children_on_signal	sigchain_pop, raise	run_command.rs	cleanup_children_on_signal	same
+run-command.c	mark_child_for_cleanup	atexit, sigchain_push_common, the first time	run_command.rs	mark_child_for_cleanup	same
+run-command.c	atfork_prepare, atfork_parent	pthread_sigmask: all signals blocked around fork()	run_command.rs	spawn	same; there is no thread cancellation to turn off
+run-command.c	start_command	in the child: handlers reset, ignored signals stay ignored, sigprocmask	run_command.rs	run_child	same
+run-command.c	run_thread	pthread_sigmask SIGPIPE if isolate_sigpipe	run_command.rs	start_async	same
+run-command.c	git_atexit	atexit for builds without threads	stdio.rs	atexit	other mechanism: the list of functions is ori's own in all builds and runs them in reverse order
+run-command.c	check_pipe	signal SIGPIPE, default, raise	run_command.rs	check_pipe	same
+run-command.c	handle_children_on_signal	sigchain_pop, raise	run_command.rs	handle_children_on_signal	same
+run-command.c	pp_init	sigchain_push_common	run_command.rs	ParallelProcesses::init	same
+run-command.c	pp_cleanup	sigchain_pop_common	run_command.rs	ParallelProcesses::cleanup	same
+run-command.c	run_processes_parallel	push and pop SIGPIPE, ignored	run_command.rs	run_processes_parallel	same
+sigchain.c	sigchain_push, sigchain_pop	signal	sigchain.rs	push_raw, pop	same
+sigchain.c	sigchain_push_common, sigchain_pop_common	INT, HUP, TERM, QUIT, PIPE; popped in reverse order	sigchain.rs	push_common, pop_common	same
+sub-process.c	subprocess_exit_handler	push and pop SIGPIPE, ignored	sub_process.rs	subprocess_exit_handler	same
+sub-process.c	subprocess_handshake	push and pop SIGPIPE, ignored	sub_process.rs	subprocess_handshake	same
+tempfile.c	remove_tempfiles_on_signal	sigchain_pop, raise	tempfile.rs	remove_tempfiles_on_signal	same
+tempfile.c	activate_tempfile	atexit, sigchain_push_common, the first time	tempfile.rs	activate	same
+(reftable/system.c)	uses tempfile.c	sigchain_push_common, atexit; sigchain_pop, raise	reftable/system.rs	install_cleanup, remove_on_signal	added: a second list of files with its own handler, of the same form as that of tempfile.rs
+tmp-objdir.c	tmp_objdir_create	atexit	tmp_objdir.rs	create	same
+trace.c	trace_command_performance	atexit	trace.rs	command_performance	same
+trace2.c	tr2main_signal_handler	sigchain_pop, raise	trace2.rs	main_signal_handler	same
+trace2.c	trace2_initialize_fl	atexit, sigchain_push SIGPIPE	trace2.rs	initialize	same
+trace2/tr2_dst.c	tr2_dst_write_line	push and pop SIGPIPE, ignored	trace2/tr2_dst.rs	write_line	same
+transport-helper.c	get_helper	push and pop SIGPIPE, ignored	transport_helper.rs	start_helper	same
+transport-helper.c	disconnect_helper	push and pop SIGPIPE, ignored	transport_helper.rs	disconnect	same
+tree-walk.c	setup_traverse_info	atexit	tree_walk.rs	TraverseInfo::new	same
+upload-pack.c	do_reachable_revlist	push and pop SIGPIPE, ignored; popped on both ways out	upload_pack.rs	do_reachable_revlist	same
+(builtin/fetch.c)	stdio	FETCH_HEAD is flushed by exit()	builtin/fetch.rs	run	added: atexit, as Rust has no stdio that flushes

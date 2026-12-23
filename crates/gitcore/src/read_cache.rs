@@ -18,7 +18,7 @@ pub use disk::{
     set_alternate_index_output,
 };
 
-use self::order::cache_name_stage_compare;
+use self::order::{cache_name_stage_compare, name_stage_search};
 use crate::advice::Advice;
 use crate::alloc::TreeRef;
 use crate::cache_tree::CacheTree;
@@ -790,7 +790,7 @@ impl IndexState {
     pub(crate) fn name_stage_pos(&self, name: &[u8], stage: u32, expand_sparse: bool) -> Result<usize, usize> {
         {
             let cache = self.cache.borrow();
-            let found = cache.binary_search_by(|ce| cache_name_stage_compare(ce.name(), ce.stage(), name, stage));
+            let found = name_stage_search(cache.len(), |i| (cache[i].name(), cache[i].stage()), name, stage);
             let Err(first) = found else { return found };
             // If we are in a sparse-index _and_ the entry before the insertion
             // position is a sparse-directory entry that is an ancestor of

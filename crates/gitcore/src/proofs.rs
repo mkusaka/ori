@@ -1,8 +1,10 @@
 //! Harnesses for Kani. The names start with the ID of the property in
 //! docs/verification.md; `compat/verify/run.py` runs them.
 
-use crate::pack_write::{MAX_PACK_OBJECT_HEADER, encode_in_pack_object_header};
-use crate::packfile::unpack_object_header_buffer;
+use crate::pack_write::{MAX_PACK_OBJECT_HEADER, encode_in_pack_object_header, encode_ofs_delta};
+use crate::packfile::{BadOfsDelta, parse_ofs_delta, unpack_object_header_buffer};
+use crate::pkt_line::{packet_header, packet_length};
+use crate::reftable::record::{get_var_int, put_var_int};
 use crate::varint::{decode_varint, encode_varint};
 use std::fmt;
 
@@ -100,4 +102,81 @@ fn e04_pack_object_header_is_total() {
     }
     kani::cover!((used == 0) & (end > 10), "too large");
     kani::cover!((used == 0) & (end < 9), "truncated");
+}
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn e05_ofs_delta_round_trip() {
+    let delta: i64 = kani::any_where(|&delta| delta > 0);
+    let base: i64 = kani::any_where(|&base| 0 < base && base < delta);
+    let mut buf = [0; MAX_PACK_OBJECT_HEADER];
+    let encoded = encode_ofs_delta(delta - base, &mut buf);
+    let mut used = 0;
+    let got = parse_ofs_delta(delta, || {
+        used += 1;
+        encoded[used - 1]
+    });
+    assert!(got == Ok(base), "base");
+    assert!(used == encoded.len(), "consumed length");
+}
+
+/// There is no 11th byte, so that asking for it would fail.
+#[kani::proof]
+#[kani::unwind(12)]
+fn e06_ofs_delta_is_total() {
+    let delta: i64 = kani::any_where(|&delta| delta >= 0);
+    let buf: [u8; 10] = kani::any();
+    let mut used = 0;
+    let got = parse_ofs_delta(delta, || {
+        used += 1;
+        buf[used - 1]
+    });
+    if let Ok(base) = got {
+        assert!(0 < base && base < delta, "the base precedes the delta");
+    }
+    kani::cover!(got == Err(BadOfsDelta::Overflow), "overflow");
+    kani::cover!(got == Err(BadOfsDelta::OutOfBound), "out of bound");
+    kani::cover!(got.is_ok(), "valid");
+}
+
+#[kani::proof]
+#[kani::unwind(26)]
+fn e07_reftable_varint_round_trip() {
+    let value: u64 = kani::any();
+    let before: [u8; ROOM] = kani::any();
+    let mut buf = before;
+    let room: usize = kani::any_where(|&room| room <= ROOM);
+    match put_var_int(&mut buf[..room], value) {
+        Ok(n) => {
+            let end: usize = kani::any_where(|&end| n <= end && end <= ROOM);
+            assert!(matches!(get_var_int(&buf[..end]), Ok(got) if got == (value, n)), "value and length");
+            assert!(buf[n..] == before[n..], "the bytes behind the integer");
+        }
+        Err(_) => assert!(room < 10 && buf == before, "nothing is written"),
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn e08_reftable_varint_is_total() {
+    let buf: [u8; ROOM] = kani::any();
+    let end: usize = kani::any_where(|&end| end <= ROOM);
+    let got = get_var_int(&buf[..end]);
+    if let Ok((_, n)) = got {
+        assert!(1 <= n && n <= end && n <= 10, "consumed length");
+    }
+    kani::cover!(got.is_err() & (end > 10), "overflow");
+    kani::cover!(got.is_err() & (end == 8), "truncation");
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn e17_packet_length() {
+    let size: usize = kani::any_where(|&size| size <= 0xffff);
+    assert!(packet_length(&packet_header(size)) == Some(size), "round trip");
+
+    let any: [u8; 4] = kani::any();
+    let digits = any.iter().all(u8::is_ascii_hexdigit);
+    assert!(packet_length(&any).is_some() == digits, "accepts hex digits only");
+    assert!(packet_length(&any).is_none_or(|size| size <= 0xffff), "range");
 }

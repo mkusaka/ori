@@ -99,7 +99,8 @@ git fetch --multiple
 git fetch --multiple none
 git fetch both
 git fetch both main
-git fetch -j2 --no-tags --multiple origin second 2>/dev/null; sort -o .git/FETCH_HEAD .git/FETCH_HEAD; git for-each-ref; rm -rf .git/reftable
+# Without tags: which of the two follows one depends on time.
+git fetch -j2 --multiple --no-tags origin second 2>/dev/null; sort -o .git/FETCH_HEAD .git/FETCH_HEAD; git for-each-ref; rm -rf .git/reftable
 git fetch --jobs=1 both
 git -c fetch.all=true fetch
 git -c fetch.all=true fetch --no-all
@@ -236,3 +237,7 @@ mkdir -p .git/hooks; printf '#!/bin/sh\necho "$1"; cat\n' >.git/hooks/reference-
 mkdir -p .git/hooks; printf '#!/bin/sh\nexit 1\n' >.git/hooks/reference-transaction; chmod +x .git/hooks/reference-transaction; git fetch
 rm -rf ../up/.git/objects/pack ../up/.git/objects/??; git fetch 2>err; echo $?; sort err; rm err
 git config remote.origin.uploadpack false; git fetch
+p() { printf '%04x%s\n' $((${#1}+5)) "$1"; }; m=$(git rev-parse main); t=$(git -C ../up rev-parse main); { p 'version 2'; p ls-refs; p fetch; p object-format=$(git rev-parse --show-object-format); printf 0000; p "$t refs/heads/main"; printf 0000; p acknowledgments; p "ACK $m"; p 'ACK 12zz'; p 'ACK '; printf 0000; p acknowledgments; p "ACK ${m}z"; p "ACK $(git rev-parse side | cut -c1-39)"; printf 0000; p acknowledgments; p 'ERR end'; } >reply; GIT_TRACE_PACKET=1 git -c protocol.ext.allow=always fetch 'ext::sh -c cat% reply;cat% >/dev/null' main 2>err; echo $?; sed -n 's/.*fetch[<>] //p' err; grep -v fetch err; rm err
+p() { printf '%04x%s\n' $((${#1}+5)) "$1"; }; m=$(git rev-parse main); { p 'version 2'; p ls-refs; p 'fetch=wait-for-done'; p object-format=$(git rev-parse --show-object-format); printf 0000; p acknowledgments; p "ACK $m"; p 'ACK 12zz'; p 'ACK '; printf 0000; } >reply; git -c protocol.ext.allow=always fetch --negotiate-only --negotiation-tip=main 'ext::sh -c cat% reply;cat% >/dev/null'
+p() { printf '%04x%s\n' $((${#1}+5)) "$1"; }; t=$(git -C ../up rev-parse main); { p 'version 2'; p ls-refs; p fetch; p object-format=$(git rev-parse --show-object-format); printf 0000; p "$t refs/heads/main symref-target:peeled:$t"; p "$t HEAD symref-target:refs/heads/main peeled:$t"; printf 0000; } >reply; git -c protocol.ext.allow=always ls-remote --symref 'ext::sh -c cat% reply;cat% >/dev/null'
+p() { printf '%04x%s\n' $((${#1}+5)) "$1"; }; t=$(git -C ../up rev-parse main); { p 'version 2'; p ls-refs; p object-format=$(git rev-parse --show-object-format); printf 0000; p "$t refs/heads/main symref-target:peeled:x"; printf 0000; } >reply; git -c protocol.ext.allow=always ls-remote --symref 'ext::sh -c cat% reply;cat% >/dev/null'

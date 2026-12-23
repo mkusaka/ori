@@ -130,7 +130,7 @@ cd ../merge; git restore --staged --ours file
 cd ../merge; git switch side
 cd ../merge; git switch -f side
 cd ../merge; git update-index --resolve-undo </dev/null; git add file; git checkout -m file; cat file; git ls-files -u
-cd ../merge; git add file theirs-only ours-gone 2>/dev/null; git restore -m file; git ls-files -u; cat file
+cd ../merge; git add file theirs-only ours-gone; git restore -m file; git ls-files -u; cat file
 echo d >a; rm dir/one; git checkout a dir; git status --short
 echo d >a; git checkout -q a; cat a
 echo d >a; git checkout -- a; cat a
@@ -195,7 +195,7 @@ cd ../cone; git checkout -- .; git ls-files --sparse -t
 cd ../cone; git restore --staged --source=side .; git ls-files --sparse -t
 cd ../cone; git checkout -b fresh; git ls-files --sparse -t
 cd ../cone; echo d >file; git checkout -m side; git ls-files --sparse -t
-cd ../super; git checkout sub1; git status --short; git submodule--helper status 2>/dev/null; cat sub/f
+cd ../super; git checkout sub1; git status --short; git submodule--helper status; cat sub/f
 cd ../super; git checkout --recurse-submodules sub1; git status --short; ls sub; git -C sub rev-parse HEAD
 cd ../super; git checkout --recurse-submodules none; ls; git status --short
 cd ../super; git checkout --recurse-submodules none; git checkout --recurse-submodules sub2; ls sub; git status --short

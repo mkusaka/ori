@@ -113,6 +113,10 @@ fn read_pack_info_file(infofile: &[u8], info: &mut [PackInfo]) -> bool {
     let mut line = Vec::new();
     let mut old_cnt = 0;
     while strbuf::getline(&mut line, &mut fp) {
+        if line.is_empty() {
+            continue;
+        }
+        let line = strbuf::until_nul(&line);
         if let Some(name) = line.strip_prefix(b"P ") {
             // P name
             let Some(i) = info.iter_mut().find(|i| i.p.basename() == name) else {
@@ -125,8 +129,8 @@ fn read_pack_info_file(infofile: &[u8], info: &mut [PackInfo]) -> bool {
             // we used to emit D but that was misguided.
             // we used to emit T but nobody uses it.
             return false;
-        } else if !line.is_empty() {
-            error!("unrecognized: {}", b(&line));
+        } else {
+            error!("unrecognized: {}", b(line));
         }
     }
     true

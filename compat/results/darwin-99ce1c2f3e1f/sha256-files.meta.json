@@ -1,0 +1,20 @@
+{
+ "impl": "ori",
+ "lane": "sha256-files",
+ "os": "Darwin",
+ "release": "27.0.0",
+ "machine": "arm64",
+ "scripts": 1063,
+ "started": "2026-12-23T18:40:44+0900",
+ "binary_sha256": "7dd1eadc56f44f335237bab875fbeb3b040dd528fa2645993690b521a456e49a",
+ "ori_commit": "99ce1c2f3e1f9ea92367f13c776c680f8858b0e5",
+ "ori_dirty": false,
+ "updated": [
+  {
+   "at": "2026-12-23T21:30:31+0900",
+   "scripts": [
+    "t1092-sparse-checkout-compatibility.sh"
+   ]
+  }
+ ]
+}

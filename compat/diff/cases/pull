@@ -88,4 +88,4 @@ git -C ../void pull
 echo x >../void/file; git -C ../void pull origin main
 echo x >../void/x; git -C ../void update-index --add x; git -C ../void pull --rebase origin main
 git config remote.origin.uploadpack false; git pull
-GIT_REFLOG_ACTION=mine git pull; cat .git/logs/HEAD 2>/dev/null
+GIT_REFLOG_ACTION=mine git pull; cat .git/logs/HEAD

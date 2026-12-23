@@ -78,7 +78,7 @@ git cat-file --batch='' <all
 git cat-file --batch-check='%x41%% %n%' <all
 git cat-file --batch='%(objecttype)' <all
 git cat-file --batch-all-objects --batch-check
-git cat-file --batch-all-objects --batch-check --unordered | sort
+git cat-file --batch-all-objects --batch-check --unordered
 git cat-file --batch-all-objects --batch | cksum
 git cat-file --batch-all-objects --batch-check='%(objectname)'
 git cat-file --batch-all-objects --batch-check='%(rest)'

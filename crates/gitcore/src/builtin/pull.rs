@@ -93,14 +93,14 @@ struct Pull {
 
 /// Parses the value of `--rebase`. If value is a invalid value, reports it,
 /// which is up to the caller.
-fn parse_config_rebase(key: &str, value: Option<&[u8]>) -> Result<RebaseType, Vec<u8>> {
+fn parse_config_rebase(key: &[u8], value: Option<&[u8]>) -> Result<RebaseType, Vec<u8>> {
     match rebase_parse_value(value) {
-        RebaseType::Invalid => Err(xstrfmt!("invalid value for '{}': '{}'", key, b(value.unwrap_or(b"(null)")))),
+        RebaseType::Invalid => Err(xstrfmt!("invalid value for '{}': '{}'", b(key), b(value.unwrap_or(b"(null)")))),
         value => Ok(value),
     }
 }
 
-fn parse_config_rebase_or_die(key: &str, value: Option<&[u8]>) -> RebaseType {
+fn parse_config_rebase_or_die(key: &[u8], value: Option<&[u8]>) -> RebaseType {
     parse_config_rebase(key, value).unwrap_or_else(|err| die!("{}", b(&err)))
 }
 
@@ -133,13 +133,13 @@ fn config_get_ff() -> OptString {
 fn config_get_rebase() -> Option<RebaseType> {
     let repo = the_repository();
     if let Some(curr_branch) = branch_get(Some(b"HEAD"))
-        && let Ok(key) = String::from_utf8(xstrfmt!("branch.{}.rebase", b(&curr_branch.name)))
+        && let key = xstrfmt!("branch.{}.rebase", b(&curr_branch.name))
         && let Some(value) = repo.config_get_value(&key)
     {
         return Some(parse_config_rebase_or_die(&key, value.as_deref()));
     }
     let value = repo.config_get_value("pull.rebase")?;
-    Some(parse_config_rebase_or_die("pull.rebase", value.as_deref()))
+    Some(parse_config_rebase_or_die(b"pull.rebase", value.as_deref()))
 }
 
 /// Appends merge candidates from FETCH_HEAD that are not marked not-for-merge.
@@ -570,7 +570,7 @@ impl Pull {
                 "incorporate changes by rebasing rather than merging",
                 |_, arg, unset| {
                     let value = match arg {
-                        Some(arg) => parse_config_rebase("--rebase", Some(arg)),
+                        Some(arg) => parse_config_rebase(b"--rebase", Some(arg)),
                         None => Ok(if unset { RebaseType::False } else { RebaseType::True }),
                     };
                     match value {

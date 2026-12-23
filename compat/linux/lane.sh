@@ -117,9 +117,9 @@ build)
 	send_tree
 	in_container bridge 'cargo fetch --locked'
 	in_container none '
-		export PCRE2_SYS_STATIC=0
+		export PCRE2_SYS_STATIC=0 ORI_BUILT_FROM_COMMIT="$ORI_COMMIT"
 		cargo build --release --offline --locked -j"$JOBS"
-		sh compat/install.sh target/release .work/ori-install .work/upstream
+		PO_DIR=.work/upstream/po sh compat/install.sh target/release .work/ori-install
 		.work/ori-install/bin/git version'
 	;;
 diff)

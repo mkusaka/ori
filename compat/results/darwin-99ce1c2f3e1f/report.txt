@@ -1,0 +1,125 @@
+manifest darwin.tsv sha256 9a14579c10d86d0f6561cab2b06f7b4999935557ac52dda10f800f9c4bc2acc9
+
+== sha1-files: commit 99ce1c2f3e1f9ea92367f13c776c680f8858b0e5 binary 7dd1eadc56f44f33
+group         total        match  environment      display    different  unsupported      not-run   match %  change  broken  fixed  skipped
+t0             4089         4087            0            0            2            0            0     99.95              52      0       62
+t1             4285         4272            0            0            0            0           13     99.70             110      0      175
+t2              962          962            0            0            0            0            0    100.00              13      0        0
+t3             3993         3993            0            0            0            0            0    100.00              77      0       46
+t4             3631         3631            0            0            0            0            0    100.00              48      0       29
+t5             5240         5239            0            0            0            0            1     99.98              15      0       75
+t6             2398         2398            0            0            0            0            0    100.00              33      0       69
+t7             3128         3128            0            0            0            0            0    100.00              25      0      240
+t8              505          505            0            0            0            0            0    100.00               0      0        1
+t9             1015         1015            0            0            0            0            0    100.00               5      0       44
+(setup)        2225         2225            0            0            0            0            0    100.00               0      0       25
+all           31471        31455            0            0            2            0           14     99.95             378      0      766
+different	t0204-gettext-reencode-sanity.sh	7	gettext.c: git init UTF-8 -> UTF-8
+different	t0204-gettext-reencode-sanity.sh	8	gettext.c: git init UTF-8 -> ISO-8859-1
+not-run	t1517-outside-repo.sh	126	'git filter-branch -h' outside a repository
+not-run	t1517-outside-repo.sh	174	'git instaweb -h' outside a repository
+not-run	t1517-outside-repo.sh	175	'git instaweb --help-all' outside a repository
+not-run	t1517-outside-repo.sh	204	'git merge-octopus -h' outside a repository
+not-run	t1517-outside-repo.sh	208	'git merge-one-file -h' outside a repository
+not-run	t1517-outside-repo.sh	220	'git merge-resolve -h' outside a repository
+not-run	t1517-outside-repo.sh	228	'git mergetool -h' outside a repository
+not-run	t1517-outside-repo.sh	266	'git quiltimport -h' outside a repository
+not-run	t1517-outside-repo.sh	267	'git quiltimport --help-all' outside a repository
+not-run	t1517-outside-repo.sh	304	'git request-pull -h' outside a repository
+not-run	t1517-outside-repo.sh	305	'git request-pull --help-all' outside a repository
+not-run	t1517-outside-repo.sh	354	'git submodule -h' outside a repository
+not-run	t1517-outside-repo.sh	396	'git web--browse -h' outside a repository
+not-run	t5584-http-429-retry.sh	9	HTTP 429 with Retry-After: 0 retries immediately
+
+== sha256-files: commit 99ce1c2f3e1f9ea92367f13c776c680f8858b0e5 binary 7dd1eadc56f44f33
+group         total        match  environment      display    different  unsupported      not-run   match %  change  broken  fixed  skipped
+t0             4076         4074            0            0            2            0            0     99.95              52      0       75
+t1             4251         4238            0            0            0            0           13     99.69             107      0      177
+t2              962          962            0            0            0            0            0    100.00              13      0        0
+t3             3992         3992            0            0            0            0            0    100.00              77      0       47
+t4             3631         3631            0            0            0            0            0    100.00              48      0       29
+t5             5236         5235            0            0            0            0            1     99.98              15      0       78
+t6             2398         2398            0            0            0            0            0    100.00              33      0       69
+t7             3128         3128            0            0            0            0            0    100.00              25      0      240
+t8              505          505            0            0            0            0            0    100.00               0      0        1
+t9             1015         1015            0            0            0            0            0    100.00               5      0       44
+(setup)        2225         2225            0            0            0            0            0    100.00               0      0       25
+all           31419        31403            0            0            2            0           14     99.95             375      0      785
+different	t0204-gettext-reencode-sanity.sh	7	gettext.c: git init UTF-8 -> UTF-8
+different	t0204-gettext-reencode-sanity.sh	8	gettext.c: git init UTF-8 -> ISO-8859-1
+not-run	t1517-outside-repo.sh	126	'git filter-branch -h' outside a repository
+not-run	t1517-outside-repo.sh	174	'git instaweb -h' outside a repository
+not-run	t1517-outside-repo.sh	175	'git instaweb --help-all' outside a repository
+not-run	t1517-outside-repo.sh	204	'git merge-octopus -h' outside a repository
+not-run	t1517-outside-repo.sh	208	'git merge-one-file -h' outside a repository
+not-run	t1517-outside-repo.sh	220	'git merge-resolve -h' outside a repository
+not-run	t1517-outside-repo.sh	228	'git mergetool -h' outside a repository
+not-run	t1517-outside-repo.sh	266	'git quiltimport -h' outside a repository
+not-run	t1517-outside-repo.sh	267	'git quiltimport --help-all' outside a repository
+not-run	t1517-outside-repo.sh	304	'git request-pull -h' outside a repository
+not-run	t1517-outside-repo.sh	305	'git request-pull --help-all' outside a repository
+not-run	t1517-outside-repo.sh	354	'git submodule -h' outside a repository
+not-run	t1517-outside-repo.sh	396	'git web--browse -h' outside a repository
+not-run	t5584-http-429-retry.sh	9	HTTP 429 with Retry-After: 0 retries immediately
+
+== sha1-reftable: commit 99ce1c2f3e1f9ea92367f13c776c680f8858b0e5 binary 7dd1eadc56f44f33
+group         total        match  environment      display    different  unsupported      not-run   match %  change  broken  fixed  skipped
+t0             4077         4075            0            0            2            0            0     99.95              52      0       74
+t1             4267         4254            0            0            0            0           13     99.70             110      0      184
+t2              960          960            0            0            0            0            0    100.00              13      0        2
+t3             3990         3990            0            0            0            0            0    100.00              77      0       49
+t4             3631         3631            0            0            0            0            0    100.00              48      0       29
+t5             5154         5153            0            0            0            0            1     99.98              12      0       88
+t6             2396         2396            0            0            0            0            0    100.00              33      0       71
+t7             3128         3128            0            0            0            0            0    100.00              25      0      240
+t8              505          505            0            0            0            0            0    100.00               0      0        1
+t9             1015         1015            0            0            0            0            0    100.00               5      0       44
+(setup)        2218         2218            0            0            0            0            0    100.00               0      0       25
+all           31341        31325            0            0            2            0           14     99.95             375      0      807
+different	t0204-gettext-reencode-sanity.sh	7	gettext.c: git init UTF-8 -> UTF-8
+different	t0204-gettext-reencode-sanity.sh	8	gettext.c: git init UTF-8 -> ISO-8859-1
+not-run	t1517-outside-repo.sh	126	'git filter-branch -h' outside a repository
+not-run	t1517-outside-repo.sh	174	'git instaweb -h' outside a repository
+not-run	t1517-outside-repo.sh	175	'git instaweb --help-all' outside a repository
+not-run	t1517-outside-repo.sh	204	'git merge-octopus -h' outside a repository
+not-run	t1517-outside-repo.sh	208	'git merge-one-file -h' outside a repository
+not-run	t1517-outside-repo.sh	220	'git merge-resolve -h' outside a repository
+not-run	t1517-outside-repo.sh	228	'git mergetool -h' outside a repository
+not-run	t1517-outside-repo.sh	266	'git quiltimport -h' outside a repository
+not-run	t1517-outside-repo.sh	267	'git quiltimport --help-all' outside a repository
+not-run	t1517-outside-repo.sh	304	'git request-pull -h' outside a repository
+not-run	t1517-outside-repo.sh	305	'git request-pull --help-all' outside a repository
+not-run	t1517-outside-repo.sh	354	'git submodule -h' outside a repository
+not-run	t1517-outside-repo.sh	396	'git web--browse -h' outside a repository
+not-run	t5584-http-429-retry.sh	9	HTTP 429 with Retry-After: 0 retries immediately
+
+== sha256-reftable: commit 99ce1c2f3e1f9ea92367f13c776c680f8858b0e5 binary 7dd1eadc56f44f33
+group         total        match  environment      display    different  unsupported      not-run   match %  change  broken  fixed  skipped
+t0             4076         4074            0            0            2            0            0     99.95              52      0       75
+t1             4233         4220            0            0            0            0           13     99.69             107      0      186
+t2              960          960            0            0            0            0            0    100.00              13      0        2
+t3             3990         3990            0            0            0            0            0    100.00              77      0       49
+t4             3631         3631            0            0            0            0            0    100.00              48      0       29
+t5             5150         5149            0            0            0            0            1     99.98              12      0       91
+t6             2396         2396            0            0            0            0            0    100.00              33      0       71
+t7             3128         3128            0            0            0            0            0    100.00              25      0      240
+t8              505          505            0            0            0            0            0    100.00               0      0        1
+t9             1015         1015            0            0            0            0            0    100.00               5      0       44
+(setup)        2218         2218            0            0            0            0            0    100.00               0      0       25
+all           31302        31286            0            0            2            0           14     99.95             372      0      813
+different	t0204-gettext-reencode-sanity.sh	7	gettext.c: git init UTF-8 -> UTF-8
+different	t0204-gettext-reencode-sanity.sh	8	gettext.c: git init UTF-8 -> ISO-8859-1
+not-run	t1517-outside-repo.sh	126	'git filter-branch -h' outside a repository
+not-run	t1517-outside-repo.sh	174	'git instaweb -h' outside a repository
+not-run	t1517-outside-repo.sh	175	'git instaweb --help-all' outside a repository
+not-run	t1517-outside-repo.sh	204	'git merge-octopus -h' outside a repository
+not-run	t1517-outside-repo.sh	208	'git merge-one-file -h' outside a repository
+not-run	t1517-outside-repo.sh	220	'git merge-resolve -h' outside a repository
+not-run	t1517-outside-repo.sh	228	'git mergetool -h' outside a repository
+not-run	t1517-outside-repo.sh	266	'git quiltimport -h' outside a repository
+not-run	t1517-outside-repo.sh	267	'git quiltimport --help-all' outside a repository
+not-run	t1517-outside-repo.sh	304	'git request-pull -h' outside a repository
+not-run	t1517-outside-repo.sh	305	'git request-pull --help-all' outside a repository
+not-run	t1517-outside-repo.sh	354	'git submodule -h' outside a repository
+not-run	t1517-outside-repo.sh	396	'git web--browse -h' outside a repository
+not-run	t5584-http-429-retry.sh	9	HTTP 429 with Retry-After: 0 retries immediately

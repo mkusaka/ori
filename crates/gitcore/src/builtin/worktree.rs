@@ -424,7 +424,6 @@ fn add_worktree(path: &[u8], refname: &[u8], opts: &AddOpts, use_relative_paths:
     if ret == 0 {
         IS_JUNK.store(false, SeqCst);
     }
-    sigchain::pop_common();
 
     if ret != 0 || opts.keep_locked.is_none() {
         unlink_or_warn(&locked);
