@@ -1,7 +1,7 @@
 //! Object replacement. Ported from replace-object.c.
 
 use crate::hash::ObjectId;
-use crate::oidset::OidMap;
+use crate::oidmap::OidMap;
 use crate::repository::Repository;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -27,7 +27,7 @@ pub(crate) fn prepare_replace_object(r: &'static Repository) {
     if map.borrow().is_some() {
         return;
     }
-    let mut found = OidMap::default();
+    let mut found = OidMap::new(0);
     crate::refs::get_main_ref_store(r).for_each_replace_ref(&mut |ref_| {
         // Get the original from the last component of the name.
         let hash = ref_.name.rsplit(|&c| c == b'/').next().unwrap_or_default();
@@ -35,7 +35,7 @@ pub(crate) fn prepare_replace_object(r: &'static Repository) {
             warning!("bad replace ref name: {}", crate::usage::b(ref_.name));
             return 0;
         };
-        if found.insert(original, ref_.oid).is_some() {
+        if found.put(original, ref_.oid).is_some() {
             die!("duplicate replace ref: {}", crate::usage::b(ref_.name));
         }
         0

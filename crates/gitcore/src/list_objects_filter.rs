@@ -7,11 +7,11 @@ use crate::list_objects_filter_options::{ListObjectsFilterChoice, ListObjectsFil
 use crate::object::ObjectType;
 use crate::object_name::{GET_OID_BLOB, repo_get_oid_with_flags};
 use crate::odb::{OBJECT_INFO_SKIP_FETCH_OBJECT, ObjectInfo, WANT_SIZE, WANT_TYPE};
-use crate::oidset::{OidMap, OidSet};
+use crate::oidmap::OidMap;
+use crate::oidset::OidSet;
 use crate::repository::{Repository, the_repository};
 use crate::revision::NOT_USER_GIVEN;
 use crate::usage::b;
-use std::collections::hash_map::Entry;
 
 // During list-object traversal we allow certain objects to be
 // filtered (omitted) from the result.  The active filter uses
@@ -140,9 +140,9 @@ fn filter_sparse_oid(name: &[u8]) -> FilterKind {
 
 impl Filter {
     /// `list_objects_filter__init()`: `None` if nothing is to be filtered.
-    /// `collect_omits` tells whether to list the objects that the filter
-    /// excludes, for [`Filter::finish`].
-    pub fn new(options: &ListObjectsFilterOptions, collect_omits: bool) -> Option<Filter> {
+    /// `omits` receives the objects that the filter excludes, for
+    /// [`Filter::finish`].
+    pub fn new(options: &ListObjectsFilterOptions, omits: Option<OidSet>) -> Option<Filter> {
         let kind = match &options.choice {
             ListObjectsFilterChoice::Disabled => return None,
             ListObjectsFilterChoice::BlobNone => FilterKind::BlobsNone,
@@ -153,14 +153,15 @@ impl Filter {
             ListObjectsFilterChoice::SparseOid(name) => filter_sparse_oid(name),
             ListObjectsFilterChoice::ObjectType(ty) => FilterKind::ObjectType(*ty),
             ListObjectsFilterChoice::Combine(subs) => {
-                let filters = subs.iter().map(|sub| Filter::new(sub, collect_omits).map(Box::new));
+                let filters =
+                    subs.iter().map(|sub| Filter::new(sub, omits.as_ref().map(|_| OidSet::default())).map(Box::new));
                 FilterKind::Combine(filters.map(|filter| Subfilter { filter, ..Default::default() }).collect())
             }
             ListObjectsFilterChoice::Auto => {
                 BUG!("LOFC_AUTO should have been resolved before initializing the filter")
             }
         };
-        Some(Filter { kind, omits: collect_omits.then(OidSet::default) })
+        Some(Filter { kind, omits })
     }
 
     /// `list_objects_filter__free()`: returns the omitted objects.
@@ -171,7 +172,9 @@ impl Filter {
     pub fn finish(self) -> OidSet {
         let mut omits = self.omits.unwrap_or_default();
         if let FilterKind::Combine(subs) = self.kind {
-            omits.extend(subs.into_iter().filter_map(|sub| sub.filter).flat_map(|filter| filter.finish()));
+            for filter in subs.into_iter().filter_map(|sub| sub.filter) {
+                omits.extend(filter.finish().iter().copied());
+            }
         }
         omits
     }
@@ -217,10 +220,11 @@ impl Filter {
             }
             Situation::BeginTree => {
                 *current_depth += 1;
-                match seen_at_depth.entry(obj.oid) {
-                    Entry::Occupied(seen) if depth >= *seen.get() => return LOFR_SKIP_TREE,
-                    seen => seen.insert_entry(depth),
-                };
+                match seen_at_depth.get_mut(&obj.oid) {
+                    Some(seen) if depth >= *seen => return LOFR_SKIP_TREE,
+                    Some(seen) => *seen = depth,
+                    None => _ = seen_at_depth.put(obj.oid, depth),
+                }
                 let been_omitted = update_omits();
                 if include_it {
                     LOFR_DO_SHOW
@@ -440,7 +444,7 @@ pub fn filter_oidset(
     let ListObjectsFilterChoice::BlobLimit(limit) = opts.choice else {
         return error!("filter_oidset: only blob:limit filters are supported");
     };
-    for oid in oids {
+    for oid in oids.iter() {
         // Use OBJECT_INFO_SKIP_FETCH_OBJECT to avoid triggering
         // a lazy fetch while inspecting candidates for removal.
         let mut info = ObjectInfo::new(WANT_TYPE | WANT_SIZE);

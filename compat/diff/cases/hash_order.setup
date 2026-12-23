@@ -1,0 +1,21 @@
+git init -q -b main .
+git config maintenance.auto false; git config gc.auto 0; git config pack.threads 1; git config uploadpack.allowFilter true; git config uploadpack.allowAnySHA1InWant true
+git config transfer.fsckObjects false
+i=0
+while [ $i -lt 30 ]; do
+	i=$((i + 1))
+	mkdir -p d$((i % 7))/e$((i % 5))
+	{ seq 1 60; echo $i; } >d$((i % 7))/e$((i % 5))/f$i; { seq 1 40; echo $((i * 7)); } >g; ln -s t$i d$((i % 7))/l$i
+	git add . && git commit -q -m $i && git update-ref refs/remotes/r$((i % 11))/b$i HEAD && git branch t$i
+done
+git clone -q --no-local --filter=blob:none --no-checkout . ../partial
+git -C ../partial config maintenance.auto false; git -C ../partial config pack.threads 1
+# Local objects that objects of the promisor remote refer to
+git clone -q --no-local --filter=blob:none . ../local
+cd ../local; git config maintenance.auto false; git config pack.threads 1
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; do echo $i >n$i; git add n$i; git commit -q -m n$i; done
+git push -q ../repo HEAD:refs/heads/next
+cd ../repo; git checkout -q next; for i in 1 2 3; do git commit -q --allow-empty -m x$i; git tag x$i next~$i; done; git checkout -q main
+# Two hash algorithms
+git init -q --object-format=sha256 ../compat && cd ../compat && git config extensions.compatObjectFormat sha1 && git config maintenance.auto false
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do echo $i >c$i; git add c$i; git commit -q -m c$i; done

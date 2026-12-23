@@ -3,9 +3,10 @@
 use crate::alloc::CommitRef;
 use crate::diff::{DiffOptions, diff_flush_patch_id, diff_setup_done, diffcore_std};
 use crate::hash::ObjectId;
+use crate::hashmap::HashMap;
+use crate::khash::oidhash;
 use crate::repository::Repository;
 use crate::tree_diff::{diff_root_tree_oid, diff_tree_oid};
-use std::collections::HashMap;
 
 /// Must be 0 or 1 parents.
 fn patch_id_defined(commit: CommitRef) -> bool {
@@ -46,8 +47,8 @@ impl PatchId {
 
 /// `struct patch_ids`: a set of commits.
 pub struct PatchIds {
-    /// Keyed by the patch ID of only the headers.
-    patches: HashMap<ObjectId, Vec<PatchId>>,
+    /// Hashed by the patch ID of only the headers.
+    patches: HashMap<PatchId>,
     pub diffopts: DiffOptions,
 }
 
@@ -58,13 +59,13 @@ impl PatchIds {
         diffopts.detect_rename = 0;
         diffopts.flags.recursive = true;
         diff_setup_done(&mut diffopts);
-        PatchIds { patches: HashMap::new(), diffopts }
+        PatchIds { patches: HashMap::new(256), diffopts }
     }
 
     /// `add_commit_patch_id()`: returns whether the commit was added.
     pub fn add(&mut self, commit: CommitRef) -> bool {
         let Some(header_only) = commit_patch_id(commit, &mut self.diffopts, true) else { return false };
-        self.patches.entry(header_only).or_default().push(PatchId { commit, patch_id: None });
+        self.patches.add(oidhash(&header_only), PatchId { commit, patch_id: None });
         true
     }
 
@@ -86,15 +87,18 @@ impl PatchIds {
     /// the comparison function that always matches in C.
     pub fn header_matches(&mut self, commit: CommitRef) -> Vec<CommitRef> {
         commit_patch_id(commit, &mut self.diffopts, true)
-            .and_then(|header_only| self.patches.get(&header_only))
-            .map_or_else(Vec::new, |ids| ids.iter().map(|id| id.commit).collect())
+            .map_or_else(Vec::new, |header_only| self.patches.with_hash(oidhash(&header_only)))
+            .into_iter()
+            .map(|id| self.patches.get(id).commit)
+            .collect()
     }
 
     fn find(&mut self, commit: CommitRef, first_only: bool) -> Vec<CommitRef> {
         let mut found = Vec::new();
         let Some(header_only) = commit_patch_id(commit, &mut self.diffopts, true) else { return found };
         let mut key = PatchId { commit, patch_id: None };
-        for candidate in self.patches.get_mut(&header_only).into_iter().flatten() {
+        for candidate in self.patches.with_hash(oidhash(&header_only)) {
+            let candidate = self.patches.get_mut(candidate);
             let Some(id) = candidate.full(&mut self.diffopts) else { continue };
             if key.full(&mut self.diffopts) == Some(id) {
                 found.push(candidate.commit);

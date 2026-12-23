@@ -1312,7 +1312,7 @@ impl WriteContext<'_> {
     }
 
     fn fill_oids_from_commits(&mut self, commits: &OidSet) {
-        for oid in commits {
+        for oid in commits.iter() {
             self.oids.append(*oid);
         }
     }

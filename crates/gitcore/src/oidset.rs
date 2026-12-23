@@ -1,77 +1,75 @@
-//! Sets and maps of object names. Ported from oidset.c and oidmap.c.
-//!
-//! Unlike upstream's tables, iteration order is unspecified: sort before
-//! producing output from it, or use [`khash_order`].
+//! Sets of object names. Ported from oidset.c.
 
 use crate::hash::{HashAlgo, ObjectId};
+use crate::khash::Khash;
 use crate::usage::b;
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
 
-/// Object names are uniformly distributed, so their first bytes are the hash.
-#[derive(Default, Clone)]
-pub struct OidHasher(u64);
+/// `kh_oid_map_t` and `kh_oid_pos_t`
+pub type KhOidMap<V> = Khash<ObjectId, V>;
 
-impl Hasher for OidHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
+/// `struct oidset`: iterates in the same order as upstream.
+#[derive(Clone, Debug, Default)]
+pub struct OidSet(Khash<ObjectId, ()>);
 
-    fn write(&mut self, bytes: &[u8]) {
-        // Called with the raw hash; anything else (the length) is ignored.
-        if let Some(first) = bytes.first_chunk::<8>() {
-            self.0 = u64::from_ne_bytes(*first);
+impl OidSet {
+    /// `oidset_init()`
+    pub fn new(initial_size: usize) -> OidSet {
+        let mut set = OidSet::default();
+        if initial_size != 0 {
+            set.0.resize(initial_size);
         }
+        set
     }
 
-    fn write_usize(&mut self, _: usize) {}
-    fn write_u32(&mut self, _: u32) {}
-    fn write_isize(&mut self, _: isize) {}
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains(&self, oid: &ObjectId) -> bool {
+        self.0.contains_key(oid)
+    }
+
+    /// Unlike `oidset_insert()`, returns whether the name is new.
+    pub fn insert(&mut self, oid: ObjectId) -> bool {
+        self.0.insert(oid, ()).is_none()
+    }
+
+    pub fn remove(&mut self, oid: &ObjectId) -> bool {
+        self.0.remove(oid).is_some()
+    }
+
+    /// `oidset_clear()`
+    pub fn clear(&mut self) {
+        *self = OidSet::default();
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ObjectId> {
+        self.0.keys()
+    }
 }
 
-pub type OidMap<V> = HashMap<ObjectId, V, BuildHasherDefault<OidHasher>>;
-pub type OidSet = HashSet<ObjectId, BuildHasherDefault<OidHasher>>;
-
-/// The order in which upstream iterates over a set after inserting `oids` one
-/// after another: that of the slots of khash.h, for output that follows it.
-pub fn khash_order(oids: &[ObjectId]) -> Vec<ObjectId> {
-    let mut slots: Vec<Option<ObjectId>> = Vec::new();
-    let mut size = 0;
-    for &oid in oids {
-        // The table grows when it is 77% full.
-        if size >= (slots.len() as f64 * 0.77 + 0.5) as usize {
-            khash_grow(&mut slots);
-        }
-        let i = khash_slot(&slots, &oid, |slot| slot.is_none_or(|other| other == oid));
-        size += usize::from(slots[i].replace(oid).is_none());
+/// `oidset_equal()`
+impl PartialEq for OidSet {
+    fn eq(&self, other: &OidSet) -> bool {
+        self.len() == other.len() && self.iter().all(|oid| other.contains(oid))
     }
-    slots.into_iter().flatten().collect()
 }
 
-fn khash_slot<T: Copy>(slots: &[T], oid: &ObjectId, found: impl Fn(T) -> bool) -> usize {
-    let hash = oid.raw().first_chunk().map_or(0, |bytes| u32::from_ne_bytes(*bytes));
-    let mask = slots.len() - 1;
-    let mut i = hash as usize & mask;
-    let mut step = 0;
-    while !found(slots[i]) {
-        step += 1;
-        i = (i + step) & mask;
+impl Extend<ObjectId> for OidSet {
+    fn extend<T: IntoIterator<Item = ObjectId>>(&mut self, oids: T) {
+        oids.into_iter().for_each(|oid| _ = self.insert(oid));
     }
-    i
 }
 
-/// `kh_resize_*()`: an entry that is still at its old place is kicked out by the
-/// one that gets the slot, and is the next to be moved.
-fn khash_grow(slots: &mut Vec<Option<ObjectId>>) {
-    let len = (slots.len() * 2).max(4);
-    let mut old = std::mem::replace(slots, vec![None; len]);
-    for j in 0..old.len() {
-        let mut next = old[j].take();
-        while let Some(oid) = next {
-            let i = khash_slot(slots, &oid, |slot| slot.is_none());
-            slots[i] = Some(oid);
-            next = old.get_mut(i).and_then(Option::take);
-        }
+impl FromIterator<ObjectId> for OidSet {
+    fn from_iter<T: IntoIterator<Item = ObjectId>>(oids: T) -> OidSet {
+        let mut set = OidSet::default();
+        set.extend(oids);
+        set
     }
 }
 
@@ -130,8 +128,6 @@ mod tests {
         let mut set = OidSet::default();
         parse_buffer(&mut set, format!("# x\n\n  {t} # y\n{bl}").as_bytes(), algo, |_| true);
         assert!(set.len() == 2 && set.contains(t) && set.contains(bl));
-        let mut map = OidMap::default();
-        map.insert(*t, 1);
-        assert_eq!((map.get(t), map.get(bl)), (Some(&1), None));
+        assert!(set.remove(t) && !set.remove(t) && set.iter().eq([bl]));
     }
 }

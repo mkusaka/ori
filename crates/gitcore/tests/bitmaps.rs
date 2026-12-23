@@ -271,12 +271,7 @@ fn dump(repo: &Repo, args: &str) {
     if ours.status.success() {
         let ours = text.split_once("\nBEGIN\n").unwrap().1.split_once("END\n").unwrap().0;
         let theirs = String::from_utf8(theirs.stdout).unwrap();
-        let sorted = |text: &str| {
-            let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-            lines.sort();
-            lines
-        };
-        assert!(sorted(ours) == sorted(&theirs), "{args}:\n{ours}\n{theirs}");
+        assert!(ours == theirs, "{args}:\n{ours}\n{theirs}");
     }
 }
 

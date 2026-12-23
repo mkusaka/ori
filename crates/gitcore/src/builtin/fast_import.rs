@@ -26,7 +26,8 @@ use crate::lockfile::LockFile;
 use crate::object::{ObjectType, S_IFDIR, S_IFGITLINK, S_IFLNK, S_IFREG, parse_mode, s_isdir, s_isgitlink};
 use crate::object_file::{finalize_object_file, format_object_header};
 use crate::object_name::repo_get_oid;
-use crate::oidset::OidMap;
+use crate::oidmap::OidMap;
+use crate::oidset::KhOidMap;
 use crate::pack_write::{
     PackIdxEntry, PackIdxOption, encode_in_pack_object_header, fixup_pack_header_footer, write_idx_file,
     write_pack_header,
@@ -414,7 +415,7 @@ struct FastImport {
     // Submodule marks
     sub_marks_from: RefCell<StringList<MarkSet<ObjectId>>>,
     sub_marks_to: RefCell<StringList<MarkSet<ObjectId>>>,
-    sub_oid_map: RefCell<OidMap<ObjectId>>,
+    sub_oid_map: RefCell<KhOidMap<ObjectId>>,
 
     /// Where to write output of cat-blob commands
     cat_blob_fd: Cell<i32>,
@@ -720,7 +721,7 @@ impl FastImport {
     fn insert_object(&self, oid: &ObjectId) -> ObjectNr {
         self.find_object(oid).unwrap_or_else(|| {
             let nr = self.new_object(oid);
-            self.object_table.borrow_mut().insert(*oid, nr);
+            self.object_table.borrow_mut().put(*oid, nr);
             nr
         })
     }
@@ -2632,7 +2633,7 @@ impl FastImport {
 
     fn build_mark_map(&self) {
         let to = self.sub_marks_to.borrow();
-        let mut sub_oid_map = OidMap::default();
+        let mut sub_oid_map = KhOidMap::default();
         for fromp in self.sub_marks_from.borrow().iter() {
             let Some(from) = &fromp.util else {
                 die!("missing from marks for submodule '{}'", b(&fromp.string));
@@ -2643,7 +2644,7 @@ impl FastImport {
             from.for_each(0, &mut |mark, fromoid| {
                 let tooid = to.find_or_die(mark);
                 // We may have seen this object already.
-                sub_oid_map.entry(fromoid).or_insert(tooid);
+                sub_oid_map.get_or_insert_with(fromoid, || tooid);
             });
         }
         *self.sub_oid_map.borrow_mut() = sub_oid_map;

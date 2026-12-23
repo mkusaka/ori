@@ -14,6 +14,7 @@ use crate::path::repo_git_path;
 use crate::repository::Repository;
 use crate::run_command::{ChildProcess, ParallelTasks, RunProcessParallelOpts, run_processes_parallel};
 use crate::string_list::StringList;
+use crate::strmap::StrMap;
 use crate::thread_utils::online_cpus;
 use crate::usage::{b, errno};
 use crate::wrapper::{access, xopen};
@@ -161,39 +162,24 @@ struct CacheEntry {
     parallel: bool,
 }
 
-/// A `strmap` that is walked in insertion order. C walks its maps in hash
-/// order, which only shows in the order of warnings about several hooks.
-type Map<T> = Vec<(Vec<u8>, T)>;
-
-fn get<'m, T>(map: &'m Map<T>, key: &[u8]) -> Option<&'m T> {
-    map.iter().find(|(k, _)| k == key).map(|(_, v)| v)
-}
-
-fn put<T>(map: &mut Map<T>, key: &[u8], value: T) {
-    match map.iter_mut().find(|(k, _)| k == key) {
-        Some((_, v)) => *v = value,
-        None => map.push((key.to_vec(), value)),
-    }
-}
-
 /// The complete `hook.*` configuration, cached in the repository.
 pub struct HookConfig {
     /// Hooks by event. Disabled ones are kept for `git hook list`.
-    events: Map<Vec<CacheEntry>>,
+    events: StrMap<Vec<CacheEntry>>,
     disabled_events: Vec<Vec<u8>>,
     jobs: u32,
-    event_jobs: Map<u32>,
+    event_jobs: StrMap<u32>,
 }
 
 #[derive(Default)]
 struct AllConfig {
-    commands: Map<Vec<u8>>,
-    event_hooks: Map<Vec<(Vec<u8>, ConfigScope)>>,
+    commands: StrMap<Vec<u8>>,
+    event_hooks: StrMap<Vec<(Vec<u8>, ConfigScope)>>,
     /// Every name with `hook.<name>.enabled = false`, be it a friendly-name
     /// or an event.
     disabled_hooks: Vec<Vec<u8>>,
-    parallel_hooks: Map<bool>,
-    event_jobs: Map<u32>,
+    parallel_hooks: StrMap<bool>,
+    event_jobs: StrMap<u32>,
     jobs: u32,
 }
 
@@ -220,9 +206,7 @@ impl AllConfig {
         match subkey {
             b"event" if text.is_empty() => {
                 // An empty value resets the previous events of this hook.
-                for (_, hooks) in &mut self.event_hooks {
-                    hooks.retain(|(n, _)| n != name);
-                }
+                self.event_hooks.for_each_mut(|_, hooks| hooks.retain(|(n, _)| n != name));
             }
             b"event" => {
                 if is_known_hook(name) {
@@ -238,16 +222,12 @@ impl AllConfig {
                         b(name)
                     );
                 }
-                if get(&self.event_hooks, text).is_none() {
-                    self.event_hooks.push((text.to_vec(), Vec::new()));
-                }
-                for (_, hooks) in self.event_hooks.iter_mut().filter(|(e, _)| e == text) {
-                    // Re-insert to preserve the last-seen order.
-                    hooks.retain(|(n, _)| n != name);
-                    hooks.push((name.to_vec(), kvi.scope));
-                }
+                let hooks = self.event_hooks.get_or_insert_with(text, Vec::new);
+                // Re-insert to preserve the last-seen order.
+                hooks.retain(|(n, _)| n != name);
+                hooks.push((name.to_vec(), kvi.scope));
             }
-            b"command" => put(&mut self.commands, name, text.to_vec()),
+            b"command" => _ = self.commands.put(name, text.to_vec()),
             b"enabled" => match git_parse_maybe_bool(value) {
                 Some(false) => {
                     if !self.disabled_hooks.iter().any(|n| n == name) {
@@ -258,13 +238,13 @@ impl AllConfig {
                 None => {}
             },
             b"parallel" => match git_parse_maybe_bool(value) {
-                Some(v) => put(&mut self.parallel_hooks, name, v),
+                Some(v) => _ = self.parallel_hooks.put(name, v),
                 None => warning!("hook.{}.parallel must be a boolean, ignoring: '{}'", b(name), shown),
             },
             b"jobs" => match git_parse_int(text) {
                 None => warning!("hook.{}.jobs must be an integer, ignoring: '{}'", b(name), shown),
-                Some(-1) => put(&mut self.event_jobs, name, online_cpus() as u32),
-                Some(v) if v > 0 => put(&mut self.event_jobs, name, v as u32),
+                Some(-1) => _ = self.event_jobs.put(name, online_cpus() as u32),
+                Some(v) if v > 0 => _ = self.event_jobs.put(name, v as u32),
                 Some(_) => {
                     warning!("hook.{}.jobs must be a positive integer or -1, ignoring: '{}'", b(name), shown);
                 }
@@ -275,13 +255,13 @@ impl AllConfig {
     }
 
     fn is_parallel(&self, name: &[u8]) -> bool {
-        get(&self.parallel_hooks, name) == Some(&true)
+        self.parallel_hooks.get(name) == Some(&true)
     }
 
     /// A friendly-name has a command, an event or `parallel` set. `enabled`
     /// does not count, as it is also valid for events.
     fn is_friendly_name(&self, name: &[u8]) -> bool {
-        get(&self.commands, name).is_some()
+        self.commands.get(name).is_some()
             || self.is_parallel(name)
             || self.event_hooks.iter().any(|(_, hooks)| hooks.iter().any(|(n, _)| n == name))
     }
@@ -290,7 +270,7 @@ impl AllConfig {
 fn build_hook_config_map(r: Option<&'static Repository>) -> HookConfig {
     let mut cb = AllConfig::default();
     repo_config(r, &mut |key, value, kvi| cb.lookup_all(key, value, kvi));
-    for (name, _) in &cb.event_jobs {
+    for name in cb.event_jobs.keys() {
         if cb.is_friendly_name(name) {
             let name = b(name);
             warning!(
@@ -302,7 +282,7 @@ fn build_hook_config_map(r: Option<&'static Repository>) -> HookConfig {
     }
     let entry = |hname: &Vec<u8>, scope: ConfigScope| {
         let disabled = cb.disabled_hooks.contains(hname);
-        let command = get(&cb.commands, hname).cloned();
+        let command = cb.commands.get(hname).cloned();
         if command.is_none() {
             let name = b(hname);
             if !disabled {
@@ -312,11 +292,10 @@ fn build_hook_config_map(r: Option<&'static Repository>) -> HookConfig {
         }
         CacheEntry { friendly_name: hname.clone(), command, scope, disabled, parallel: cb.is_parallel(hname) }
     };
-    let events = cb
-        .event_hooks
-        .iter()
-        .map(|(event, hooks)| (event.clone(), hooks.iter().map(|(n, scope)| entry(n, *scope)).collect()))
-        .collect();
+    let mut events = StrMap::new();
+    for (event, hooks) in cb.event_hooks.iter() {
+        events.put(event, hooks.iter().map(|(n, scope)| entry(n, *scope)).collect());
+    }
     // Names that are not friendly-names are switches for a whole event.
     let disabled_events = cb.disabled_hooks.iter().filter(|n| !cb.is_friendly_name(n)).cloned().collect();
     HookConfig { events, disabled_events, jobs: cb.jobs, event_jobs: cb.event_jobs }
@@ -345,7 +324,7 @@ pub fn list_hooks<'a>(
     let event_disabled = r.is_some() && config.disabled_events.iter().any(|e| e == hookname);
     let mut new_feed = || options.as_mut().and_then(|o| o.feed_pipe.as_mut()).map(|new| new());
     let mut list = Vec::new();
-    for entry in get(&config.events, hookname).into_iter().flatten() {
+    for entry in config.events.get(hookname).into_iter().flatten() {
         list.push(Hook {
             feed_pipe: new_feed(),
             kind: HookKind::Configured {
@@ -463,7 +442,7 @@ fn get_hook_jobs(
                 if config.jobs != 0 {
                     options.jobs = config.jobs;
                 }
-                if let Some(&jobs) = get(&config.event_jobs, hook_name) {
+                if let Some(&jobs) = config.event_jobs.get(hook_name) {
                     options.jobs = jobs;
                 }
             }

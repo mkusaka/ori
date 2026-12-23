@@ -1,8 +1,8 @@
-//! Hashing names in the index state. Ported from name-hash.c, with the parts of
-//! hashmap.c that decide which of several matches is found.
+//! Hashing names in the index state. Ported from name-hash.c.
 //!
 //! Copyright (C) 2008 Linus Torvalds
 
+use crate::hashmap::{FNV32_BASE, HashMap, memihash, memihash_cont};
 use crate::object::s_issparsedir;
 use crate::read_cache::*;
 use crate::repository::the_repository;
@@ -11,165 +11,6 @@ use crate::trace::performance_enter;
 use crate::trace2;
 use std::cell::Cell;
 use std::thread::{Builder, scope};
-
-const FNV32_BASE: u32 = 0x811c_9dc5;
-const FNV32_PRIME: u32 = 0x0100_0193;
-
-/// `memihash()`
-pub fn memihash(buf: &[u8]) -> u32 {
-    memihash_cont(FNV32_BASE, buf)
-}
-
-/// `memihash_cont()`: goes on with an earlier hash.
-pub fn memihash_cont(hash_seed: u32, buf: &[u8]) -> u32 {
-    buf.iter().fold(hash_seed, |hash, c| hash.wrapping_mul(FNV32_PRIME) ^ u32::from(c.to_ascii_uppercase()))
-}
-
-const HASHMAP_INITIAL_SIZE: u64 = 64;
-const HASHMAP_RESIZE_BITS: u32 = 2;
-const HASHMAP_LOAD_FACTOR: u64 = 80;
-
-/// The end of a chain.
-const NIL: u32 = u32::MAX;
-
-struct Node<T> {
-    hash: u32,
-    next: u32,
-    item: Option<T>,
-}
-
-/// `struct hashmap`: finds items with the same hash in the order of C. Items are
-/// known by numbers that do not change.
-struct HashMap<T> {
-    table: Vec<u32>,
-    nodes: Vec<Node<T>>,
-    /// The head of the unused nodes.
-    free: u32,
-    size: u32,
-    grow_at: u32,
-    shrink_at: u32,
-}
-
-impl<T> HashMap<T> {
-    fn new(initial_size: usize) -> HashMap<T> {
-        // calculate initial table size and allocate the table
-        let initial_size = (initial_size as u64) * 100 / HASHMAP_LOAD_FACTOR;
-        let mut size = HASHMAP_INITIAL_SIZE;
-        while initial_size > size {
-            size <<= HASHMAP_RESIZE_BITS;
-        }
-        let mut map = HashMap { table: Vec::new(), nodes: Vec::new(), free: NIL, size: 0, grow_at: 0, shrink_at: 0 };
-        map.alloc_table(size as usize);
-        map
-    }
-
-    fn alloc_table(&mut self, size: usize) {
-        self.table = vec![NIL; size];
-        // calculate resize thresholds for new size
-        self.grow_at = (size as u64 * HASHMAP_LOAD_FACTOR / 100) as u32;
-        self.shrink_at = if size as u64 <= HASHMAP_INITIAL_SIZE {
-            0
-        } else {
-            // The shrink-threshold must be slightly smaller than
-            // (grow-threshold / resize-factor) to prevent erratic resizing,
-            // thus we divide by (resize-factor + 1).
-            self.grow_at / ((1 << HASHMAP_RESIZE_BITS) + 1)
-        };
-    }
-
-    fn bucket(&self, hash: u32) -> usize {
-        hash as usize & (self.table.len() - 1)
-    }
-
-    fn rehash(&mut self, new_size: usize) {
-        let old = std::mem::take(&mut self.table);
-        self.alloc_table(new_size);
-        for mut e in old {
-            while e != NIL {
-                let bucket = self.bucket(self.nodes[e as usize].hash);
-                let next = std::mem::replace(&mut self.nodes[e as usize].next, self.table[bucket]);
-                self.table[bucket] = e;
-                e = next;
-            }
-        }
-    }
-
-    fn add(&mut self, hash: u32, item: T) -> u32 {
-        let bucket = self.bucket(hash);
-        let node = Node { hash, next: self.table[bucket], item: Some(item) };
-        let id = if self.free == NIL {
-            self.nodes.push(node);
-            self.nodes.len() as u32 - 1
-        } else {
-            let id = self.free;
-            self.free = std::mem::replace(&mut self.nodes[id as usize], node).next;
-            id
-        };
-        self.table[bucket] = id;
-        self.size += 1;
-        if self.size > self.grow_at {
-            self.rehash(self.table.len() << HASHMAP_RESIZE_BITS);
-        }
-        id
-    }
-
-    fn find(&self, hash: u32, mut matches: impl FnMut(u32, &T) -> bool) -> Option<u32> {
-        let mut id = self.table[self.bucket(hash)];
-        while id != NIL {
-            let node = &self.nodes[id as usize];
-            if node.hash == hash && node.item.as_ref().is_some_and(|item| matches(id, item)) {
-                return Some(id);
-            }
-            id = node.next;
-        }
-        None
-    }
-
-    /// `hashmap_iter_next()`: the hash and the item in the order of the table.
-    fn iter(&self) -> impl Iterator<Item = (u32, &T)> {
-        self.table
-            .iter()
-            .flat_map(|&first| {
-                let node = |id: u32| self.nodes.get(id as usize);
-                std::iter::successors(node(first), move |n| node(n.next))
-            })
-            .filter_map(|n| Some((n.hash, n.item.as_ref()?)))
-    }
-
-    fn get(&self, id: u32) -> &T {
-        match &self.nodes[id as usize].item {
-            Some(item) => item,
-            None => BUG!("use of a removed hash entry"),
-        }
-    }
-
-    fn get_mut(&mut self, id: u32) -> &mut T {
-        match &mut self.nodes[id as usize].item {
-            Some(item) => item,
-            None => BUG!("use of a removed hash entry"),
-        }
-    }
-
-    fn remove(&mut self, id: u32) {
-        let next = self.nodes[id as usize].next;
-        let bucket = self.bucket(self.nodes[id as usize].hash);
-        if self.table[bucket] == id {
-            self.table[bucket] = next;
-        } else {
-            let mut e = self.table[bucket] as usize;
-            while self.nodes[e].next != id {
-                e = self.nodes[e].next as usize;
-            }
-            self.nodes[e].next = next;
-        }
-        self.nodes[id as usize] = Node { hash: 0, next: self.free, item: None };
-        self.free = id;
-        self.size -= 1;
-        if self.size < self.shrink_at {
-            self.rehash(self.table.len() >> HASHMAP_RESIZE_BITS);
-        }
-    }
-}
 
 /// `struct dir_entry`
 struct DirEntry {
@@ -503,13 +344,7 @@ mod tests {
     }
 
     fn dirs(hash: &NameHash) -> Vec<(String, i32)> {
-        let mut all: Vec<_> = hash
-            .dirs
-            .nodes
-            .iter()
-            .flat_map(|n| &n.item)
-            .map(|d| (crate::usage::b(&d.name).to_string(), d.nr))
-            .collect();
+        let mut all: Vec<_> = hash.dirs.iter().map(|(_, d)| (crate::usage::b(&d.name).to_string(), d.nr)).collect();
         all.sort();
         all
     }
@@ -546,8 +381,7 @@ mod tests {
             plain.names.remove(id);
             plain.remove_dir_entry(ce.name());
         }
-        assert_eq!((plain.names.size, plain.dirs.size), (0, 0));
-        assert_eq!(plain.names.table.len(), 64);
+        assert_eq!((plain.names.len(), plain.dirs.len()), (0, 0));
     }
 
     #[test]

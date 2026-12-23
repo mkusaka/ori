@@ -19,7 +19,8 @@ use crate::list_objects_filter_options::{
 };
 use crate::midx::BitmappedPack;
 use crate::object::ObjectType;
-use crate::oidset::{OidMap, OidSet};
+use crate::oidmap::OidMap;
+use crate::oidset::OidSet;
 use crate::pack_bitmap::{BITMAP_OPT_HASH_CACHE, BITMAP_OPT_LOOKUP_TABLE, BitmapIndex};
 use crate::pack_objects::{
     DEFAULT_DELTA_CACHE_SIZE, OE_DEPTH_BITS, OE_Z_DELTA_BITS, ObjectEntry, PackingData, pack_name_hash,
@@ -480,7 +481,7 @@ impl Options {
                 b(v)
             );
         };
-        if self.configured_exclusions.insert(oid, (pack_hash_hex, uri)).is_some() {
+        if self.configured_exclusions.put(oid, (pack_hash_hex, uri)).is_some() {
             die!("object already configured in another uploadpack.blobpackfileuri (got '{}')", b(v));
         }
     }

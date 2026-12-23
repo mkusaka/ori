@@ -5,6 +5,7 @@ use crate::dir::read_dir;
 use crate::fsmonitor::TRACE_FSMONITOR;
 use crate::fsmonitor_daemon::{Batch, DaemonState, PathType};
 use crate::fsmonitor_path_utils::resolve_alias;
+use crate::hashmap::{self, strhash};
 use crate::object::{S_IFDIR, S_IFMT};
 use crate::simple_ipc::IpcServerHandle;
 use crate::trace::gettimeofday;
@@ -69,9 +70,10 @@ pub struct Listener {
     fd_inotify: i32,
     stop: Arc<AtomicBool>,
     watches: HashMap<i32, Arc<[u8]>>,
-    /// The watch descriptors of a directory. There is more than one while the
-    /// removal of a directory that was created again is not handled yet.
-    revwatches: HashMap<Arc<[u8]>, Vec<i32>>,
+    /// The watch descriptors by directory. There is more than one while the
+    /// removal of a directory that was created again is not handled yet; which one
+    /// is found depends on the order of the table.
+    revwatches: hashmap::HashMap<(Arc<[u8]>, i32)>,
     /// Pending renames by the cookie of the event. A rename is not complete until a
     /// matching IN_MOVED_TO event is received for an IN_MOVED_FROM event.
     renames: HashMap<u32, RenameEntry>,
@@ -127,7 +129,7 @@ impl Listener {
             fd_inotify,
             stop: Arc::default(),
             watches: HashMap::new(),
-            revwatches: HashMap::new(),
+            revwatches: hashmap::HashMap::new(0),
             renames: HashMap::new(),
         };
         for path in [Some(&state.path_worktree_watch), state.path_gitdir_watch.as_ref()].into_iter().flatten() {
@@ -157,32 +159,33 @@ impl Listener {
         }
         let dir: Arc<[u8]> = path.into();
         self.watches.insert(wd, dir.clone());
-        self.revwatches.entry(dir).or_default().push(wd);
+        self.revwatches.add(strhash(path), (dir, wd));
         Ok(())
     }
 
     /// Removes the inotify watch, the watch descriptor to path mapping and the
     /// reverse mapping.
-    fn remove_watch(&mut self, wd: i32) {
+    fn remove_watch(&mut self, wd: i32, dir: &[u8]) {
         // SAFETY: no memory is involved. It is no error if the kernel already did
         // it.
         if unsafe { libc::inotify_rm_watch(self.fd_inotify, wd) } != 0 && errno() != libc::EINVAL {
             error_errno!("inotify_rm_watch() failed");
         }
-        let Some(dir) = self.watches.remove(&wd) else { BUG!("double remove of watch {wd}") };
-        let Some(wds) = self.revwatches.get_mut(&dir) else {
-            BUG!("double remove of reverse watch for '{}'", b(&dir));
-        };
-        wds.retain(|&other| other != wd);
-        if wds.is_empty() {
-            self.revwatches.remove(&dir);
+        if self.watches.remove(&wd).is_none() {
+            BUG!("double remove of watch for '{}'", b(dir));
         }
+        let Some(id) = self.find_reverse(dir) else { BUG!("double remove of reverse watch for '{}'", b(dir)) };
+        self.revwatches.remove(id);
+    }
+
+    fn find_reverse(&self, dir: &[u8]) -> Option<u32> {
+        self.revwatches.find(strhash(dir), |_, (other, _)| other[..] == *dir)
     }
 
     /// Tracks a pending rename, by the cookie of the event.
     fn add_dir_rename(&mut self, cookie: u32, path: &[u8]) {
-        match self.revwatches.get_key_value(path) {
-            Some((dir, _)) => _ = self.renames.insert(cookie, RenameEntry { whence: time(), dir: dir.clone() }),
+        match self.find_reverse(path).map(|id| &self.revwatches.get(id).0) {
+            Some(dir) => _ = self.renames.insert(cookie, RenameEntry { whence: time(), dir: dir.clone() }),
             // This can happen in rare cases where the directory was moved before we
             // had a chance to add a watch on it.
             None => trace_printf_key!(&TRACE_FSMONITOR, "no watch found for rename from '{}'", b(path)),
@@ -198,12 +201,12 @@ impl Listener {
             trace_printf_key!(&TRACE_FSMONITOR, "no matching cookie for rename to '{}'", b(path));
             return;
         };
-        let Some(&wd) = self.revwatches.get(&rename.dir).and_then(|wds| wds.last()) else {
+        let Some((_, wd)) = self.find_reverse(&rename.dir).map(|id| self.revwatches.get(id).clone()) else {
             // Directory was moved out of watch tree
             trace_printf_key!(&TRACE_FSMONITOR, "no matching watch for rename to '{}'", b(path));
             return;
         };
-        self.remove_watch(wd);
+        self.remove_watch(wd, &rename.dir);
         if self.add_watch(path).is_err() {
             trace_printf_key!(&TRACE_FSMONITOR, "failed to add watch for renamed dir '{}'", b(path));
         }
@@ -329,7 +332,8 @@ impl Listener {
                 };
                 // directory watch was removed
                 if event.mask & IN_DELETE_SELF != 0 {
-                    self.remove_watch(event.wd);
+                    let dir = dir.clone();
+                    self.remove_watch(event.wd, &dir);
                     continue;
                 }
                 let path = [dir, &b"/"[..], event.name].concat();

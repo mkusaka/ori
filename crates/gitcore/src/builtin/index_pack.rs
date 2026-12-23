@@ -1338,11 +1338,8 @@ fn show_pack_info(work: &Work, nr_deltas: usize, stat_only: bool) {
 }
 
 fn repack_local_links(r: &'static Repository, outgoing_links: &OidSet) {
-    // Upstream follows its hash table.
-    let mut oids: Vec<&ObjectId> = outgoing_links.iter().collect();
-    oids.sort();
     let mut cmd = ChildProcess { git_cmd: true, in_: -1, out: -1, ..ChildProcess::default() };
-    for oid in oids {
+    for oid in outgoing_links.iter() {
         let mut info = ObjectInfo::new(WANT_SOURCE);
         if r.objects().read_object_info(oid, Some(&mut info), 0).is_err() {
             // Missing; assume it is a promisor object

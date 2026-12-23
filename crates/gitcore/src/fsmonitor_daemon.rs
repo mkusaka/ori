@@ -7,12 +7,13 @@ use crate::fsmonitor_path_utils::AliasInfo;
 use crate::parse::{git_env_bool, strtoumax};
 use crate::pkt_line::LARGE_PACKET_DATA_MAX;
 use crate::simple_ipc::{IpcServerReply, SIMPLE_IPC_QUIT};
+use crate::strmap::StrMap;
 use crate::trace::gettimeofday;
 use crate::trace2;
 use crate::trace2::utc_datetime;
 use crate::usage::b;
 use crate::wrapper::{close, open, unlink};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -71,7 +72,7 @@ enum CookieResult {
 struct Shared {
     current_token_data: TokenData,
     cookie_seq: i32,
-    cookies: HashMap<Vec<u8>, CookieResult>,
+    cookies: StrMap<CookieResult>,
     flush_count: u64,
     /// The number of the next token id if `GIT_TEST_FSMONITOR_TOKEN` is set.
     test_token: Option<u32>,
@@ -189,10 +190,10 @@ impl Shared {
     /// worst and abort them rather than letting them starve.
     fn do_force_resync(&mut self, cookies_cond: &Condvar) {
         self.current_token_data = TokenData::new(&mut self.flush_count, &mut self.test_token);
-        for (name, result) in &mut self.cookies {
+        self.cookies.for_each_mut(|name, result| {
             trace_printf_key!(&TRACE_FSMONITOR, "cookie-abort: '{}'", b(name));
             *result = CookieResult::Abort;
-        }
+        });
         cookies_cond.notify_all();
     }
 
@@ -232,7 +233,7 @@ impl DaemonState {
             shared: Mutex::new(Shared {
                 current_token_data,
                 cookie_seq: 0,
-                cookies: HashMap::new(),
+                cookies: StrMap::new(),
                 flush_count,
                 test_token,
             }),
@@ -301,7 +302,7 @@ impl DaemonState {
         let name = format!("{}-{}", std::process::id(), shared.cookie_seq).into_bytes();
         shared.cookie_seq += 1;
         let pathname = [&self.path_cookie_prefix[..], &name].concat();
-        shared.cookies.insert(name.clone(), CookieResult::Init);
+        shared.cookies.put(&name, CookieResult::Init);
         trace_printf_key!(&TRACE_FSMONITOR, "cookie-wait: '{}' '{}'", b(&name), b(&pathname));
 
         // Create the cookie file on disk and then wait for a notification that

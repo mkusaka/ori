@@ -466,8 +466,7 @@ impl Grep<'_> {
         }
 
         // Prefetch the blobs we found
-        let mut to_fetch: Vec<_> = blob_oids.into_iter().collect();
-        to_fetch.sort();
+        let to_fetch: Vec<_> = blob_oids.iter().copied().collect();
         promisor_remote_get_direct(repo, &to_fetch);
     }
 

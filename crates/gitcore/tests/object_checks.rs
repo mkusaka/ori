@@ -255,13 +255,10 @@ fn check(format: &str) {
     up.write("skip", format!("# some\n{}\n  {} # the last\n", oids[3], oids[oids.len() - 1]));
     let problems = |out: &std::process::Output| {
         let text = String::from_utf8_lossy(&out.stderr).into_owned();
-        let mut lines: Vec<String> = text
-            .lines()
+        text.lines()
             .filter(|line| ["error in", "warning in", "fatal"].iter().any(|start| line.starts_with(start)))
             .map(str::to_owned)
-            .collect();
-        lines.sort();
-        lines
+            .collect::<Vec<_>>()
     };
     let mut total = 0;
     for config in [

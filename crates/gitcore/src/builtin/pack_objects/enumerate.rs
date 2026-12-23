@@ -405,9 +405,7 @@ impl Packer {
         if self.opt.rev_list_unpacked {
             self.add_unreachable_loose_objects(Some(&mut ctx));
         }
-        // In C, these are in no particular order.
-        let mut extra_roots: Vec<ObjectId> = ctx.extra_roots.into_iter().collect();
-        extra_roots.sort();
+        let extra_roots = ctx.extra_roots;
 
         walk(&mut revs, &mut PackHint(self));
 
@@ -420,7 +418,7 @@ impl Packer {
         // Tags may introduce more commits in the second walk, so this
         // does not *always* guarantee that trees are always visited
         // with their full paths.
-        for oid in &extra_roots {
+        for oid in extra_roots.iter() {
             if r.lookup_object(oid).is_none_or(|obj| !obj.has(SEEN)) {
                 revs.add_pending_oid(b"", oid, 0);
             }
