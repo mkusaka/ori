@@ -245,7 +245,7 @@ name, time zone, message, a time before the run and a missing or second signatur
 
 Both are closed in b50bd1c, according to its owner. That commit also judges marks of racy entries only in the test where
 they begin to differ. In t0021 and t1701 this drops marks without a report: `fresh()` looks at all lines of the index, also
-at those that a rule explains, finds that not all are marks, and returns nothing. Reported to the owner, not fixed at b50bd1c.
+at those that a rule explains, finds that not all are marks, and returns nothing. Fixed in 9f415ff, of which the audit only read the change; its owner ran the reproduction.
 
 ## Not looked at, or only in part
 
