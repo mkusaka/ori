@@ -272,3 +272,16 @@ builtin/show-index.c	gitcore::builtin::show_index	ported
 builtin/credential-store.c	gitcore::builtin::credential_store	ported
 builtin/credential-cache.c	gitcore::builtin::credential_cache	ported
 builtin/credential-cache--daemon.c	gitcore::builtin::credential_cache_daemon	ported
+revision.c	gitcore::revision	ported
+graph.c	gitcore::graph	ported
+pretty.c	gitcore::pretty	ported
+log-tree.c	gitcore::log_tree	partial (--range-diff waits for range-diff.c, --remerge-diff for merge-ort.c)
+line-range.c	gitcore::line_range	ported
+line-log.c	gitcore::line_log	ported
+diff-lib.c	gitcore::diff_lib	ported
+combine-diff.c	gitcore::combine_diff	ported
+diff-merges.c	gitcore::diff_merges	ported
+patch-ids.c	gitcore::patch_ids	ported
+reflog-walk.c	gitcore::reflog_walk	ported
+bisect.c	gitcore::bisect	partial (only the names of the terms)
+sequencer.c	gitcore::sequencer	partial (only append_signoff)
