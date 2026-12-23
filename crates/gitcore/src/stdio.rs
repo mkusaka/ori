@@ -159,11 +159,16 @@ impl Stream {
 
     /// `fread()`: short only at end of file or on error.
     pub fn read(&mut self, buf: &mut [u8]) -> usize {
+        self.allocate();
+        let size = if self.unbuffered { 1 } else { self.size };
         let mut done = 0;
         while done < buf.len() {
-            // A request that is not smaller than the buffer goes past it.
-            if self.rpos == self.rbuf.len() && !self.eof && self.size != 0 && buf.len() - done >= self.size {
-                match xread(self.fd, &mut buf[done..]) {
+            // A request that is not smaller than the buffer goes past it. GNU keeps
+            // to whole blocks, and here it tries again after the end of the file.
+            let wanted = buf.len() - done;
+            if self.rpos == self.rbuf.len() && wanted >= size && !(BSD && self.eof) {
+                let len = if BSD || size < 128 { wanted } else { wanted - wanted % size };
+                match xread(self.fd, &mut buf[done..done + len]) {
                     0 => self.eof = true,
                     n if n < 0 => self.failed = true,
                     n => {
