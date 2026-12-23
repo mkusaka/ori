@@ -30,6 +30,8 @@ ENV = {
 
 # Tables of reftable get random names.
 TABLE = re.compile(rb"(-0x[0-9a-f]{12}-)[0-9a-f]{8}(\.(?:ref|log))")
+# So do the files that "git unpack-file" makes, which end up in conflict markers.
+UNPACKED = re.compile(rb"(<<<<<<<|\|{7}|>>>>>>>) \.merge_file_[A-Za-z0-9]{6}$", re.M)
 
 
 def index(data):
@@ -85,7 +87,7 @@ def tree(root):
             if stat.S_ISLNK(mode):
                 found[key] = b"link " + os.fsencode(os.readlink(path))
             elif stat.S_ISREG(mode):
-                data = b"%o\n" % stat.S_IMODE(mode) + TABLE.sub(rb"\1X\2", index(path.read_bytes()))
+                data = b"%o\n" % stat.S_IMODE(mode) + UNPACKED.sub(rb"\1 .merge_file_X", TABLE.sub(rb"\1X\2", index(path.read_bytes())))
                 if name.startswith("sharedindex."):
                     # There can be several; whether equal entries get the same name depends on times.
                     data = b"\n\n".join(sorted({data, *found.get(key, data).split(b"\n\n")}))
