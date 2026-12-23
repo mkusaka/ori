@@ -1,0 +1,15 @@
+git init -q -b main r
+cd r
+h() { echo "$1" | git hash-object -w --stdin; }
+b=$(h base) o=$(h ours) t=$(h theirs)
+{
+	printf '100644 %s 1\ta\n100755 %s 2\ta\n100644 %s 3\ta\n' $b $o $t
+	printf '100644 %s 2\td/b\n100644 %s 3\td/b\n' $o $t
+	printf '100644 %s 0\tm\n100644 %s 1\tz\n' $b $b
+} | git update-index --index-info
+cat >show <<'S'
+#!/bin/sh
+echo "$#:$*"
+[ "$4" != "$FAIL" ]
+S
+chmod +x show

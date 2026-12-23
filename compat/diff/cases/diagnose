@@ -1,0 +1,45 @@
+git diagnose -h
+git diagnose --mode=foo
+git diagnose --no-mode
+git diagnose --mode
+git diagnose -s x | ../stdout; ../zip git-diagnostics-x.zip
+git diagnose -s x --mode=stats extra >/dev/null; ../zip git-diagnostics-x.zip
+git diagnose -s x --mode=all >/dev/null; ../zip git-diagnostics-x.zip
+git diagnose -o a/b/c -s 'l%%i' >/dev/null; ../zip a/b/c/git-diagnostics-l%i.zip
+git diagnose -s '' >/dev/null; ../zip git-diagnostics-.zip
+known:git diagnose --no-suffix >/dev/null; rm -f *.zip; ls
+git diagnose -s x/y >/dev/null; ls; ../zip git-diagnostics-x/y.zip
+git diagnose -o f -s x
+: >ro; git diagnose -o ro/x -s x
+mkdir git-diagnostics-x.zip; git diagnose -s x
+cd sub; git diagnose -s x >/dev/null; ../../zip git-diagnostics-x.zip
+cd sub; git diagnose -o .. -s x --mode=all >/dev/null; ../../zip ../git-diagnostics-x.zip
+git --git-dir=$PWD/.git diagnose -s x --mode=all >/dev/null; ../zip git-diagnostics-x.zip
+cd .git; git diagnose -s x | ../../stdout; rm *.zip
+known:cd ..; mkdir n; cd n; git diagnose -s x 2>&1 | grep -Ev '^(gettext|libcurl|SHA-256|built|no commit|Avail)'; rm -f *.zip
+echo $PWD/alt/.git/objects >.git/objects/info/alternates; git diagnose -s x --mode=all >/dev/null; ../zip git-diagnostics-x.zip
+chmod 0 .git/hooks; git diagnose -s x --mode=all >/dev/null; chmod 755 .git/hooks; rm -f *.zip
+rm -r .git/info .git/hooks; git diagnose -s x --mode=all >/dev/null; ../zip git-diagnostics-x.zip
+ln -s nowhere .git/link; mkfifo .git/pipe; git diagnose -s x --mode=all >/dev/null; ../zip git-diagnostics-x.zip
+git diagnose >/dev/null; ls | sed 's/[0-9]/N/g'; rm *.zip
+# bugreport
+git bugreport -h
+git bugreport extra
+git bugreport --false
+git bugreport --diagnose=foo
+SHELL=/bin/foo git bugreport -s x; ../report git-bugreport-x.txt
+env -u SHELL git bugreport -s x; ../report git-bugreport-x.txt
+git bugreport --no-suffix; ../report git-bugreport.txt
+git bugreport -s ''; ../report git-bugreport-.txt
+known:git bugreport --no-suffix --diagnose >/dev/null; rm -f *.zip *.txt; ls
+: >git-bugreport-x.txt; git bugreport -s x
+git bugreport -s x --diagnose >/dev/null; ../report git-bugreport-x.txt >/dev/null; ../zip git-diagnostics-x.zip
+git bugreport -s x --diagnose=all -o out >/dev/null; ../report out/git-bugreport-x.txt; ../zip out/git-diagnostics-x.zip
+git bugreport -s x --diagnose --no-diagnose; ls; rm *.txt
+git bugreport -o f -s x
+cd sub; git bugreport -s x; ../../report git-bugreport-x.txt
+cd sub; git bugreport -o .. -s x; ../../report ../git-bugreport-x.txt
+mkdir ../n; cd ../n; git bugreport -s x; ../report git-bugreport-x.txt
+GIT_EDITOR='echo editing' git bugreport -s x; rm *.txt
+GIT_EDITOR=false git bugreport -s x; echo $?; rm *.txt
+git bugreport 2>&1 | sed 's/[0-9]/N/g'; ls | sed 's/[0-9]/N/g'; rm *.txt

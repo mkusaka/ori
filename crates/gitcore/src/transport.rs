@@ -1,12 +1,12 @@
 //! The transports that move objects between repositories. Ported from
 //! transport.c.
 
-pub(crate) mod pending;
 mod push_status;
 
 pub use push_status::*;
 
 use crate::branch::{BRANCH_CONFIG_VERBOSE, install_branch_config};
+use crate::bundle::{BundleHeader, VERIFY_BUNDLE_FSCK, is_bundle, read_bundle_header, unbundle};
 use crate::bundle_uri::BundleList;
 use crate::config::{config_error_nonbool, repo_config};
 use crate::connect::*;
@@ -40,7 +40,6 @@ use crate::transport_helper::HelperData;
 use crate::url::{is_url, is_urlschemechar, url_is_local_not_ssh};
 use crate::usage::{b, errno};
 use crate::wrapper::{close, getenv, s_isreg, stat, unlink_or_warn, write_in_full};
-use pending::{BundleHeader, VERIFY_BUNDLE_FSCK, is_bundle, read_bundle_header, unbundle};
 use push_status::{push_had_errors, transport_color_config};
 use std::rc::Rc;
 

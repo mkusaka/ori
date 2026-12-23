@@ -3,24 +3,27 @@
 use crate::abspath::{absolute_path, is_dir_sep, is_directory, realpath, realpath_gently};
 use crate::advise;
 use crate::alloc::CommitRef;
+use crate::combine_diff::diff_tree_combined_merge;
 use crate::commit::{clear_commit_marks, lookup_commit_reference};
 use crate::commit_reach::repo_get_merge_bases;
 use crate::config::{git_config_bool, repo_config, repo_config_rename_section_in_file, repo_config_set_in_file_gently};
 use crate::diff::*;
-use crate::diffcore::{DIRTY_SUBMODULE_MODIFIED, DIRTY_SUBMODULE_UNTRACKED};
+use crate::diffcore::{DIRTY_SUBMODULE_MODIFIED, DIRTY_SUBMODULE_UNTRACKED, DiffQueue};
 use crate::dir::{connect_work_tree_and_git_dir, is_empty_dir, match_pathspec, read_dir, relocate_gitdir};
-use crate::environment::DEFAULT_ABBREV;
+use crate::environment::{DEFAULT_ABBREV, get_log_output_encoding};
 use crate::hash::ObjectId;
-use crate::object::ObjectType;
+use crate::object::{ObjectType, S_IFGITLINK, S_IFMT};
 use crate::object_name::{repo_find_unique_abbrev, repo_get_oid};
 use crate::oid_array::OidArray;
 use crate::parse_options::{Opt, PARSE_OPT_OPTARG, opt_callback};
 use crate::path::{file_exists, relative_path, repo_git_path, safe_create_leading_directories};
 use crate::pathspec::{Pathspec, parse_pathspec};
+use crate::pretty::{PrettyPrintContext, repo_format_commit_message};
 use crate::read_cache::{CacheEntry, IndexState};
 use crate::refs::{get_main_ref_store, repo_get_submodule_ref_store};
 use crate::refspec::Refspec;
 use crate::repository::{Repository, the_repository};
+use crate::revision::{RevInfo, SYMMETRIC_LEFT, SetupRevisionOpt, UNINTERESTING, reset_revision_walk, setup_revisions};
 use crate::run_command::*;
 use crate::setup::{GitfileError, is_git_directory, read_gitfile, read_gitfile_error_die, resolve_gitdir_gently};
 use crate::statinfo::DATA_CHANGED;
@@ -312,6 +315,7 @@ struct SubmoduleChange {
     sub: Option<&'static Repository>,
     left: Option<CommitRef>,
     right: Option<CommitRef>,
+    merge_bases: Vec<CommitRef>,
 }
 
 impl SubmoduleChange {
@@ -350,6 +354,7 @@ fn show_submodule_header(
         _ => None,
     };
     let (mut left, mut right) = (None, None);
+    let mut merge_bases = Vec::new();
     let (mut fast_forward, mut fast_backward) = (false, false);
     if let Some(sub) = sub {
         // Attempt to lookup the commit references, and determine if this is
@@ -365,7 +370,8 @@ fn show_submodule_header(
         match (left, right) {
             (Some(left), Some(right)) => match repo_get_merge_bases(sub, left, right) {
                 None => message = Some("(corrupt repository)"),
-                Some(merge_bases) => {
+                Some(bases) => {
+                    merge_bases = bases;
                     fast_forward = merge_bases.first() == Some(&left);
                     fast_backward = !fast_forward && merge_bases.first() == Some(&right);
                 }
@@ -380,7 +386,7 @@ fn show_submodule_header(
             _ => {}
         }
     }
-    let change = SubmoduleChange { sub, left, right };
+    let change = SubmoduleChange { sub, left, right, merge_bases };
     if sub.is_some() && one == two && message != Some("(corrupt repository)") {
         return change;
     }
@@ -397,6 +403,46 @@ fn show_submodule_header(
     change
 }
 
+/// `prepare_submodule_diff_summary()`: the walk is `None` if it failed.
+fn prepare_submodule_diff_summary(
+    r: &'static Repository,
+    path: &[u8],
+    left: CommitRef,
+    right: CommitRef,
+    merge_bases: &[CommitRef],
+) -> Option<RevInfo> {
+    let mut rev = RevInfo::new(r, None);
+    setup_revisions(Vec::new(), &mut rev, None);
+    rev.left_right = true;
+    rev.first_parent_only = true;
+    left.object.set_flags(SYMMETRIC_LEFT);
+    rev.add_pending_object(Some(left.obj()), path);
+    rev.add_pending_object(Some(right.obj()), path);
+    for base in merge_bases {
+        base.object.set_flags(UNINTERESTING);
+        rev.add_pending_object(Some(base.obj()), base.object.oid.to_string().as_bytes());
+    }
+    rev.prepare_walk().then_some(rev)
+}
+
+fn print_submodule_diff_summary(r: &'static Repository, rev: &mut RevInfo, o: &mut DiffOptions) {
+    let ctx = PrettyPrintContext {
+        date_mode: rev.date_mode.clone(),
+        output_encoding: Some(get_log_output_encoding()),
+        ..Default::default()
+    };
+    while let Some(commit) = rev.get_revision() {
+        let mut sb = Vec::new();
+        repo_format_commit_message(r, commit, b"  %m %s", &mut sb, &ctx);
+        sb.push(b'\n');
+        if commit.object.flags() & SYMMETRIC_LEFT != 0 {
+            diff_emit_submodule_del(o, &sb);
+        } else {
+            diff_emit_submodule_add(o, &sb);
+        }
+    }
+}
+
 pub fn show_submodule_diff_summary(
     o: &mut DiffOptions,
     path: &[u8],
@@ -408,8 +454,12 @@ pub fn show_submodule_diff_summary(
     // If we don't have both a left and a right pointer, there is no
     // reason to try and display a summary. The header line should contain
     // all the information the user needs.
-    if change.left.is_some() && change.right.is_some() && change.left != change.right {
-        die!("not ported: listing the commits of a submodule");
+    if let SubmoduleChange { sub: Some(sub), left: Some(left), right: Some(right), ref merge_bases } = change {
+        // Treat revision walker failure the same as missing commits
+        match prepare_submodule_diff_summary(sub, path, left, right, merge_bases) {
+            Some(mut rev) => print_submodule_diff_summary(sub, &mut rev, o),
+            None => diff_emit_submodule_error(o, b"(revision walker failed)\n"),
+        }
     }
     change.release();
 }
@@ -529,14 +579,72 @@ fn oid_args(oids: &mut OidArray) -> Vec<Vec<u8>> {
     oids.unique().map(|oid| oid.to_string().into_bytes()).collect()
 }
 
-/// Collect the paths of submodules which have changed based on
-/// the revisions as specified in 'argv', which starts with those to include.
-fn collect_changed_submodules(_r: &'static Repository, argv: &[Vec<u8>]) -> StringList<ChangedSubmoduleData> {
-    if argv.first().is_none_or(|arg| arg == b"--not") {
-        // There are no commits to walk.
-        return StringList::new();
+/// `collect_changed_submodules_cb()`
+fn collect_changed_submodules_in(
+    r: &'static Repository,
+    commit_oid: &ObjectId,
+    q: &DiffQueue,
+    changed: &mut StringList<ChangedSubmoduleData>,
+) {
+    for p in q {
+        if p.two.mode.get() & S_IFMT != S_IFGITLINK {
+            continue;
+        }
+        let path = &p.two.path.borrow().clone();
+        let name = if let Some(submodule) = submodule_from_path(r, Some(commit_oid), path) {
+            submodule.name.clone()
+        } else if is_submodule_populated_gently(path).is_err() {
+            continue;
+        } else if submodule_from_name(r, Some(commit_oid), path).is_some() {
+            // make sure name does not collide with existing one
+            warning!(
+                "Submodule in commit {} at path: '{}' collides with a submodule named the same. Skipping it.",
+                commit_oid,
+                b(path)
+            );
+            continue;
+        } else {
+            path.to_vec()
+        };
+        let data = changed.insert(name).util.get_or_insert_with(|| ChangedSubmoduleData {
+            super_oid: *commit_oid,
+            path: path.to_vec(),
+            new_commits: OidArray::default(),
+        });
+        data.new_commits.append(p.two.oid.get());
     }
-    die!("not ported: finding the submodules that changed in a range of commits");
+}
+
+/// Collect the paths of submodules which have changed based on
+/// the revisions as specified in 'argv'. Each entry will also
+/// have a corresponding array of object names which lists
+/// what the submodule pointers were updated to during the change.
+fn collect_changed_submodules(r: &'static Repository, argv: &[Vec<u8>]) -> StringList<ChangedSubmoduleData> {
+    let opt = SetupRevisionOpt { assume_dashdash: true, ..Default::default() };
+    let warn = &the_repository().cfg().warn_on_object_refname_ambiguity;
+
+    let save_warning = warn.replace(false);
+    let mut rev = RevInfo::new(r, None);
+    // The first argument will be ignored by setup_revisions
+    let argv = [&[b"collect_changed_submodules".to_vec()][..], argv].concat();
+    setup_revisions(argv, &mut rev, Some(&opt));
+    warn.set(save_warning);
+    if !rev.prepare_walk() {
+        die!("revision walk setup failed");
+    }
+
+    let changed = Rc::new(RefCell::new(StringList::new()));
+    while let Some(commit) = rev.get_revision() {
+        let mut diff_rev = RevInfo::new(r, None);
+        diff_rev.diffopt.output_format |= DIFF_FORMAT_CALLBACK;
+        let sink = changed.clone();
+        diff_rev.diffopt.format_callback =
+            Some(Rc::new(move |q, _| collect_changed_submodules_in(r, &commit.object.oid, q, &mut sink.borrow_mut())));
+        diff_rev.dense_combined_merges = true;
+        diff_tree_combined_merge(commit, &mut diff_rev);
+    }
+    reset_revision_walk();
+    changed.take()
 }
 
 fn validate_submodule_path_or_exit(path: &[u8]) {

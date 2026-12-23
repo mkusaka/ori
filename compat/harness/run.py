@@ -163,7 +163,10 @@ def main():
     meta = {"impl": a.impl, "lane": a.lane, "os": platform.system(), "release": platform.release(),
             "machine": platform.machine(), "scripts": len(scripts), "started": time.strftime("%FT%T%z"),
             "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
-    if impl:
+    if impl and "ORI_COMMIT" in os.environ:
+        # compat/linux/lane.sh: a clean export in a place without Git
+        meta.update(ori_commit=os.environ["ORI_COMMIT"], ori_dirty=False)
+    elif impl:
         meta["ori_commit"] = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
                                             capture_output=True, text=True).stdout.strip()
         meta["ori_dirty"] = bool(subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"],

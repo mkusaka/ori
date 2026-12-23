@@ -23,7 +23,7 @@ use crate::replace_object::disable_replace_refs;
 use crate::repository::{Repository, the_repository};
 use crate::stdio::exit;
 use crate::usage::{b, show_usage_if_asked};
-use crate::wrapper::{write_in_full, xread};
+use crate::wrapper::{write_in_full, xmallocz, xread};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -173,15 +173,9 @@ impl Unpacker {
     /// which goes through a small buffer, and nothing is returned.
     fn get_data(&mut self, size: usize) -> Option<Vec<u8>> {
         const EAGER_ALLOC: usize = 1 << 20;
-        let mut buf = Vec::new();
-        if self.dry_run {
-            buf.resize(size.min(8192), 0);
-        } else {
-            if buf.try_reserve_exact(size).is_err() {
-                die!("Out of memory, malloc failed (tried to allocate {} bytes)", size.saturating_add(1));
-            }
-            buf.resize(size.min(EAGER_ALLOC), 0);
-        }
+        let bufsize = if self.dry_run { size.min(8192) } else { size };
+        let mut buf = xmallocz(bufsize);
+        buf.resize(bufsize.min(EAGER_ALLOC), 0);
 
         let mut stream = GitZstream::inflate_init();
         let mut filled = 0;

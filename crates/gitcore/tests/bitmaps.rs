@@ -415,12 +415,7 @@ fn pseudo_merges() {
             let tips = repo.git(&["for-each-ref", "--format=%(objectname)", "refs/tags/t*"]);
             let theirs = repo.git_in(&["rev-list", "--use-bitmap-index", "--objects", "--stdin"], tips.as_bytes());
             let ours = repo.worker("worker", "walk", tips.as_bytes());
-            let err = String::from_utf8_lossy(&ours.stderr);
-            // A tip without a bitmap needs a walk, which is not ported.
-            assert!(
-                worker_output(&ours) == String::from_utf8(theirs).unwrap() + "0\n" || err.contains("not ported"),
-                "{err}"
-            );
+            assert_eq!(worker_output(&ours), String::from_utf8(theirs).unwrap() + "0\n");
         }
         repo.git(&["config", "bitmapPseudoMerge.all.stableThreshold", "now"]);
         repo.git(&["config", "bitmapPseudoMerge.all.stableSize", "10"]);

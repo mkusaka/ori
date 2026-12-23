@@ -12,6 +12,7 @@ use std::cell::{Cell, RefCell};
 use crate::abspath::{absolute_path, is_absolute_path};
 use crate::advice::{Advice, advice_enabled, detach_advice};
 use crate::branch::install_branch_config;
+use crate::bundle::read_bundle_header;
 use crate::bundle_uri::{fetch_bundle_list, fetch_bundle_uri};
 use crate::commit::lookup_commit_or_die;
 use crate::config::*;
@@ -40,7 +41,6 @@ use crate::setup::*;
 use crate::stdio::{atexit, exit};
 use crate::strbuf;
 use crate::string_list::StringList;
-use crate::transport::pending::read_bundle_header;
 use crate::transport::*;
 use crate::tree::parse_tree_indirect;
 use crate::tree_walk::TreeDesc;
@@ -1154,7 +1154,7 @@ pub fn cmd_clone(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: O
         if fd > 0 {
             close(fd);
         }
-        if header.has_filter {
+        if header.filter.choice != ListObjectsFilterChoice::Disabled {
             die!("cannot clone from filtered bundle");
         }
     }

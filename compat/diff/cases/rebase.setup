@@ -1,0 +1,29 @@
+. "$CASES/picks.setup"
+# A linear branch that rebases cleanly, one with fixups, and a stack of branches.
+git checkout -q -b clean base
+echo 1 >one && c 'add one'
+echo 2 >two && c 'add two'
+echo 3 >three && c 'add three'
+git checkout -q -b fix clean
+echo 1a >>one && git add one && git commit -q --fixup=HEAD~2
+echo 2a >>two && git add two && git commit -q --squash=HEAD~2 -m 'more on two'
+echo 3a >>three && git add three && EDITOR=: git commit -q --fixup=amend:HEAD~2
+git checkout -q -b stack clean~2
+git branch lower
+echo 4 >four && c 'add four'
+git branch middle
+echo 5 >five && c 'add five'
+git checkout -q -b withmerge clean~1
+git merge -q --no-ff -m 'merge the side' side
+echo 6 >six && c 'after the merge'
+git checkout -q main
+cat >todo <<'END'
+#!/bin/sh
+cat "$1"
+END
+cat >set <<'END'
+#!/bin/sh
+printf '%b' "$TODO" >"$1"
+END
+chmod +x todo set
+printf 'todo\nset\n' >>.git/info/exclude

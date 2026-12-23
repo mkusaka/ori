@@ -1,0 +1,136 @@
+# Fewer files to copy for each line.
+export GIT_TEMPLATE_DIR=
+git config --global core.logAllRefUpdates false
+# One root per scenario: <name> is the base, <name>a and <name>b the two sides.
+t=1000000000
+c() { # branch [parent [second parent]]
+	t=$((t + 10))
+	printf 'commit refs/heads/%s\nmark :%s\ncommitter C <c@example.com> %s +0000\ndata %s\n%s\n' "$1" $t $t ${#1} "$1"
+	[ -z "$2" ] || echo "from refs/heads/$2"
+	[ -z "$3" ] || echo "merge refs/heads/$3"
+}
+f() { printf 'M %s inline %s\ndata %s\n%s\n' "${3-100644}" "$1" ${#2} "$2"; }
+d() { printf 'D %s\n' "$@"; }
+r() { printf 'R %s %s\n' "$1" "$2"; }
+n() { # 30 lines, of which those given are changed: line=text...
+	i=0
+	while [ $i -lt 30 ]; do
+		i=$((i + 1)) l="$p line $i"
+		for e; do [ "${e%%=*}" != $i ] || l=${e#*=}; done
+		echo "$l"
+	done
+}
+link() { printf 'M 160000 %.*s %s\n' $1 $2$2$2$2$2$2$2$2 "$3"; }
+stream() { # length of an object name
+	p=x y=$(n) y2=$(n 2=two) y9=$(n 9=nine) y9b=$(n 9=NEUN) y28=$(n 28=end)
+	p=o o=$(n) o3=$(n 3=three)
+	p=q q=$(n) q3=$(n 3=three)
+	c clean; f f "$y"; f g g
+	c cleana clean; f f "$y2"; f new new
+	c cleanb clean; f f "$y28"; f g G; f sub/dir/x x
+	c text; f f "$y"; f d/f "$y"
+	c texta text; f f "$y9"; f d/f "$y9"
+	c textb text; f f "$y9b"; f d/f "$(n 9=NEUN 20=twenty)"
+	c addadd; f k k
+	c addadda addadd; f f "$y9"; f same s; f mode m 100755; f exe "$y9" 100755
+	c addaddb addadd; f f "$y9b"; f same s; f mode m; f exe "$y9b"
+	c moddel; f f "$y"; f g "$o"; f h h
+	c moddela moddel; d f h; f g "$o3"
+	c moddelb moddel; f f "$y9"; d g h
+	c ren; f f "$y"; f g "$o"; f h "$q"
+	c rena ren; r f f2; r g dir/g2; f h "$q3"
+	c renb ren; f f "$y9"; f g "$o3"; r h h2; f h2 "$q3"
+	c ren12; f f "$y"; f z z
+	c ren12a ren12; r f a; f a "$y9"
+	c ren12b ren12; r f b; f b "$y28"
+	c ren21; f a "$y"; f b "$o"
+	c ren21a ren21; r a c; f b "$o3"
+	c ren21b ren21; r b c; f a "$y9"
+	c renadd; f f "$y"; f g "$o"
+	c renadda renadd; r f new
+	c renaddb renadd; f f "$y9"; f new new; f g "$o3"
+	c rendel; f f "$y"; f g "$o"
+	c rendela rendel; r f new; r g new2; f new2 "$o3"
+	c rendelb rendel; d f; d g
+	c chain; f a "$y"; f b "$o"; f c "$q"
+	c chaina chain; r a tmp; r b a; r c b; r tmp c
+	c chainb chain; r c tmp; r b c; r a b; r tmp a
+	c dir; f d/a "$y"; f d/b "$o"; f d/s/c "$q"; f z z
+	c dira dir; r d/a e/a; r d/b e/b; r d/s/c e/s/c
+	c dirb dir; f d/a "$y9"; f d/new new; f d/s/new2 new2; f d/s/t/new3 new3
+	c dirc dir; f d/new new; f e/new other
+	c dird dir; r z d/z
+	c dire dir; r d/a z1/a; r d/b z2/b
+	c dirf dir; r d/a a; r d/b b; r d/s/c s/c
+	c dirg dir; r d/a g/a; r d/b g/b; r d/s/c g/s/c; f g/own own; f d/later later
+	c dirh dir; r d/a e/a; r d/b e/b; r d/s/c e/s/c; f d/a now
+	c diri dir; f e d; f d/new new
+	c dirj dir; d d/a d/b d/s/c
+	c dirk dir; r d/s/c d/c; f d/s/x x
+	c mode; f f "$y"; f g g; f l target 120000
+	c modea mode; f f "$y" 100755; f g g 100755; f l t1 120000
+	c modeb mode; f f "$y9"; f g G; f l t2 120000
+	c type; f a a; f b b; f c c; f d "$y"
+	c typea type; f a target 120000; link $1 11111111 b; d c; f c/x x; r d dd
+	c typeb type; f a A; f b B; f c C; f d dt 120000
+	c typec type; f a target 120000; f b target 120000; d c; link $1 22222222 c; f new/x x
+	c typed type; f new n; link $1 22222222 a; d b; f b/x x; f c/x x
+	c sub; link $1 11111111 s; link $1 11111111 t; link $1 11111111 u; f x x
+	c suba sub; link $1 22222222 s; link $1 22222222 t; d u; link $1 33333333 w
+	c subb sub; link $1 33333333 s; f x X; link $1 22222222 u; link $1 22222222 w
+	c bin; f f "$(printf 'a\1b')"
+	c bina bin; f f "$(printf 'a\1c')"
+	c binb bin; f f "$(printf 'a\1d')"
+	c attr; f .gitattributes "$(printf '%s\n' '*.u merge=union' '*.b -merge' '*.d merge=up' '*.m conflict-marker-size=10' '*.crlf text')"
+	for s in u b d m crlf; do f f.$s "$y"; done
+	c attra attr; for s in u b d m; do f f.$s "$y9"; done; f f.crlf "$(n 1=one | sed 's/$/\r/')"
+	c attrb attr; for s in u b d m; do f f.$s "$y9b"; done; f f.crlf "$y28"
+	c cross; f f "$y"; f g "$o"; f m m
+	c crossa1 cross; f f "$y9"; r g ga
+	c crossb1 cross; f f "$y9b"; r g gb
+	c crossa crossa1 crossb1; f f "$y9"; d ga gb; f ga "$o3"; f a a; f m m 100755
+	c crossb crossb1 crossa1; f f "$y28"; d ga gb; f gb "$o"; f b b
+	c crossc crossb crossa; f f "$(n 9=both)"; f a A
+	c crossd crossa crossb; f f "$(n 9=BOTH)"; f b B
+	c space; f f "$(printf 'a b\nc d\ne f')"
+	c spacea space; f f "$(printf 'a  b\nc d\ne f')"
+	c spaceb space; f f "$(printf 'A b\nc  d\ne f')"
+	c subtree; f sub/f "$y"; f sub/g "$o"; f top top
+	c subtreea subtree; f sub/f "$y2"
+	c subtreeb; f f "$y9"; f g "$o"
+	echo done
+}
+# The names of the submodule commits are padded with an 'x' line in p.
+repo() {
+	git init -q -b main --object-format=$1 "$2"
+	git -C "$2" config merge.up.driver 'cat %A %B | tr a-z A-Z >%P.tmp && mv %P.tmp %A'
+	stream $3 | git -C "$2" fast-import --quiet --done
+	git -C "$2" pack-refs --all
+}
+git init -q -b main outside
+repo sha1 r 40
+repo sha256 s 64
+
+# A checked out submodule: s is at the base, sa and sb follow it and are merged
+# once (one), twice (two) or not at all (none).
+sub() {
+	git init -q -b main --object-format=$1 "$2" && git init -q -b main --object-format=$1 "$2/s"
+	(
+		cd "$2/s"
+		k() { git commit-tree -m "$1" $(shift; for i; do echo -p $i; done) $(git write-tree); }
+		o=$(k base) x=$(k x $o) y=$(k y $o) z=$(k z $o) w=$(k w $o) v=$(k v $w $z)
+		m=$(k 'one merge' $x $y) m1=$(k 'first of two' $x $z) m2=$(k 'second of two' $z $x)
+		git update-ref refs/heads/one $(k later $m) && git update-ref refs/heads/m1 $m1
+		git update-ref refs/heads/m2 $m2 && git update-ref refs/heads/v $v && git update-ref refs/heads/w $w
+		git update-ref HEAD $o
+		cd ..
+		a() { # branch, submodule commit, [parent]
+			git update-index --add --cacheinfo 160000,$2,s
+			git update-ref refs/heads/$1 $(git commit-tree -m $1 ${3:+-p $3} $(git write-tree))
+		}
+		a base $o; a x $x base; a y $y base; a z $z base; a w $w base; a v $v base; a old $w x; a later $m y
+		a gone 1234567812345678123456781234567812345678$4 base
+	)
+}
+sub sha1 rs 40
+sub sha256 ss 64 123456781234567812345678

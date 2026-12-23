@@ -1,0 +1,257 @@
+# every kind of conflict, in both directions and for both hash functions
+git -C r merge-tree cleana cleanb
+git -C r merge-tree -z cleanb cleana
+git -C s merge-tree --messages cleana cleanb
+git -C r merge-tree texta textb
+git -C r merge-tree -z textb texta
+git -C s merge-tree --messages texta textb
+git -C r merge-tree addadda addaddb
+git -C r merge-tree -z addaddb addadda
+git -C s merge-tree --messages addadda addaddb
+git -C r merge-tree moddela moddelb
+git -C r merge-tree -z moddelb moddela
+git -C s merge-tree --messages moddela moddelb
+git -C r merge-tree rena renb
+git -C r merge-tree -z renb rena
+git -C s merge-tree --messages rena renb
+git -C r merge-tree ren12a ren12b
+git -C r merge-tree -z ren12b ren12a
+git -C s merge-tree --messages ren12a ren12b
+git -C r merge-tree ren21a ren21b
+git -C r merge-tree -z ren21b ren21a
+git -C s merge-tree --messages ren21a ren21b
+git -C r merge-tree renadda renaddb
+git -C r merge-tree -z renaddb renadda
+git -C s merge-tree --messages renadda renaddb
+git -C r merge-tree rendela rendelb
+git -C r merge-tree -z rendelb rendela
+git -C s merge-tree --messages rendela rendelb
+git -C r merge-tree chaina chainb
+git -C r merge-tree -z chainb chaina
+git -C s merge-tree --messages chaina chainb
+git -C r merge-tree modea modeb
+git -C r merge-tree -z modeb modea
+git -C s merge-tree --messages modea modeb
+git -C r merge-tree typea typeb
+git -C r merge-tree -z typeb typea
+git -C s merge-tree --messages typea typeb
+git -C r merge-tree suba subb
+git -C r merge-tree -z subb suba
+git -C s merge-tree --messages suba subb
+git -C r merge-tree bina binb
+git -C r merge-tree -z binb bina
+git -C s merge-tree --messages bina binb
+git -C r merge-tree attra attrb
+git -C r merge-tree -z attrb attra
+git -C s merge-tree --messages attra attrb
+git -C r merge-tree crossa crossb
+git -C r merge-tree -z crossb crossa
+git -C s merge-tree --messages crossa crossb
+git -C r merge-tree spacea spaceb
+git -C r merge-tree -z spaceb spacea
+git -C s merge-tree --messages spacea spaceb
+git -C r merge-tree typec typed
+git -C r merge-tree typed typec
+git -C r merge-tree typea typed
+git -C r merge-tree typeb typec
+git -C r merge-tree crossc crossd
+git -C s merge-tree -z crossd crossc
+git -C r merge-tree crossa crossc
+# submodules that are checked out
+git -C rs merge-tree x y
+git -C rs merge-tree y x
+git -C rs merge-tree x z
+git -C rs merge-tree x w
+git -C rs merge-tree w z
+git -C rs merge-tree v z
+git -C rs merge-tree y later
+git -C rs merge-tree x old
+git -C rs merge-tree old v
+git -C rs merge-tree x gone
+git -C rs merge-tree x base
+git -C ss merge-tree x y
+git -C ss merge-tree x z
+git -C ss merge-tree x gone
+git -C rs merge-tree -z x z
+git -C rs merge-tree --merge-base=gone x y
+git -C rs merge-tree x y --name-only
+git -C rs -c advice.submoduleMergeConflict=false merge-tree x z
+# directory renames
+git -C r merge-tree --messages dira dirb
+git -C r merge-tree --messages dira dirc
+git -C r merge-tree --messages dira dird
+git -C r merge-tree --messages dire dirb
+git -C r merge-tree --messages dirf dirb
+git -C r merge-tree --messages dirg dirb
+git -C r merge-tree --messages dirg dira
+git -C r merge-tree --messages dirh dirb
+git -C r merge-tree --messages dira diri
+git -C r merge-tree --messages dira dirj
+git -C r merge-tree --messages dira dirk
+git -C r merge-tree --messages dirb dirk
+git -C r merge-tree --messages dirg dird
+git -C r merge-tree --messages diri dira
+git -C r merge-tree --messages dirb dire
+git -C r -c merge.directoryRenames=true merge-tree --messages dira dirb
+git -C r -c merge.directoryRenames=true merge-tree --messages dira dirc
+git -C r -c merge.directoryRenames=true merge-tree --messages dira dird
+git -C r -c merge.directoryRenames=true merge-tree --messages dire dirb
+git -C r -c merge.directoryRenames=true merge-tree --messages dirf dirb
+git -C r -c merge.directoryRenames=true merge-tree --messages dirg dirb
+git -C r -c merge.directoryRenames=true merge-tree --messages dirg dira
+git -C r -c merge.directoryRenames=true merge-tree --messages dirh dirb
+git -C r -c merge.directoryRenames=true merge-tree --messages dira diri
+git -C r -c merge.directoryRenames=true merge-tree --messages dira dirj
+git -C r -c merge.directoryRenames=true merge-tree --messages dira dirk
+git -C r -c merge.directoryRenames=true merge-tree --messages dirb dirk
+git -C r -c merge.directoryRenames=true merge-tree --messages dirg dird
+git -C r -c merge.directoryRenames=true merge-tree --messages diri dira
+git -C r -c merge.directoryRenames=true merge-tree --messages dirb dire
+git -C r -c merge.directoryRenames=false merge-tree --messages dira dirb
+git -C r -c merge.directoryRenames=false merge-tree --messages dira dirc
+git -C r -c merge.directoryRenames=false merge-tree --messages dira dird
+git -C r -c merge.directoryRenames=false merge-tree --messages dire dirb
+git -C r -c merge.directoryRenames=false merge-tree --messages dirf dirb
+git -C r -c merge.directoryRenames=false merge-tree --messages dirg dirb
+git -C r -c merge.directoryRenames=false merge-tree --messages dirg dira
+git -C r -c merge.directoryRenames=false merge-tree --messages dirh dirb
+git -C r -c merge.directoryRenames=false merge-tree --messages dira diri
+git -C r -c merge.directoryRenames=false merge-tree --messages dira dirj
+git -C r -c merge.directoryRenames=false merge-tree --messages dira dirk
+git -C r -c merge.directoryRenames=false merge-tree --messages dirb dirk
+git -C r -c merge.directoryRenames=false merge-tree --messages dirg dird
+git -C r -c merge.directoryRenames=false merge-tree --messages diri dira
+git -C r -c merge.directoryRenames=false merge-tree --messages dirb dire
+# output
+git -C r ls-tree -r $(git -C r merge-tree crossa crossb | head -1)
+git -C r ls-tree -r $(git -C r merge-tree attra attrb | head -1)
+git -C r merge-tree --name-only texta textb
+git -C r merge-tree --name-only -z texta textb
+git -C r merge-tree --no-messages texta textb
+git -C r merge-tree --messages texta textb
+git -C r merge-tree --no-messages -z texta textb
+git -C r merge-tree --quiet texta textb
+git -C r merge-tree --write-tree texta textb
+git -C r merge-tree --allow-unrelated-histories texta textb
+git -C r merge-tree --quiet cleana cleanb
+git -C r merge-tree --quiet --messages texta textb
+git -C r merge-tree --quiet -z texta textb
+git -C r merge-tree --quiet --stdin
+git -C r merge-tree --quiet --name-only texta textb
+cd r && mkdir d && cd d && git merge-tree texta textb
+git -C r -c merge.verbosity=5 merge-tree crossa crossb
+git -C r -c merge.verbosity=0 merge-tree crossa crossb
+git -C r -c merge.conflictStyle=diff3 merge-tree crossa crossb
+git -C r -c merge.conflictStyle=zdiff3 merge-tree crossc crossd
+git -C r -c merge.renames=false merge-tree rena renb
+git -C r -c merge.renames=copies merge-tree rena renb
+git -C r -c merge.renameLimit=1 merge-tree rena renb
+git -C r -c diff.renameLimit=1 merge-tree rena renb
+git -C r -c merge.renormalize=true merge-tree attra attrb
+# strategy options
+git -C r merge-tree -Xours texta textb
+git -C r merge-tree -Xtheirs texta textb
+git -C r merge-tree -Xpatience texta textb
+git -C r merge-tree -Xhistogram texta textb
+git -C r merge-tree -Xdiff-algorithm=minimal texta textb
+git -C r merge-tree -Xdiff-algorithm=x texta textb
+git -C r merge-tree -Xignore-space-change spacea spaceb
+git -C r merge-tree -Xignore-all-space spacea spaceb
+git -C r merge-tree -Xignore-space-at-eol spacea spaceb
+git -C r merge-tree -Xignore-cr-at-eol texta textb
+git -C r merge-tree -Xrenormalize attra attrb
+git -C r merge-tree -Xno-renormalize attra attrb
+git -C r merge-tree -Xno-renames rena renb
+git -C r merge-tree -Xfind-renames rena renb
+git -C r merge-tree -Xfind-renames=90 rena renb
+git -C r merge-tree -Xrename-threshold=100% rena renb
+git -C r merge-tree --allow-unrelated-histories -Xsubtree subtreea subtreeb
+git -C r merge-tree --allow-unrelated-histories -Xsubtree=sub subtreea subtreeb
+git -C r merge-tree -Xbogus texta textb
+git -C r merge-tree -X ours crossa crossb
+git -C r merge-tree --strategy-option=theirs crossc crossd
+git -C r merge-tree -X theirs ren12a ren12b
+git -C r merge-tree -X ours bina binb
+# the merge base
+git -C r merge-tree --merge-base=text texta textb
+git -C r merge-tree --merge-base=texta text textb
+git -C r merge-tree --merge-base=text^{tree} texta^{tree} textb^{tree}
+git -C r merge-tree --merge-base=ren rena renb
+git -C s merge-tree --merge-base=cleana cleanb crossa
+git -C r merge-tree --merge-base=nope texta textb
+git -C r merge-tree --merge-base=text nope textb
+git -C r merge-tree --merge-base=text texta nope
+git -C r merge-tree --merge-base=text:f texta textb
+git -C r merge-tree texta texta
+git -C r merge-tree text texta
+git -C r merge-tree texta cleanb
+git -C r merge-tree --allow-unrelated-histories texta cleanb
+git -C r merge-tree --allow-unrelated-histories texta renb
+git -C r merge-tree nope textb
+git -C r merge-tree texta nope
+git -C r merge-tree texta^{tree} textb
+# standard input
+printf 'texta textb\ncleana cleanb\nrena renb\n' | git -C r merge-tree --stdin
+printf 'text -- texta textb\nren12a ren12b\n' | git -C r merge-tree --stdin --name-only
+printf 'dira dirb\n' | git -C r merge-tree --stdin --no-messages
+printf 'texta  textb\n' | git -C r merge-tree --stdin
+printf '\n' | git -C r merge-tree --stdin
+printf 'texta\n' | git -C r merge-tree --stdin
+printf ' texta textb cleana\n' | git -C r merge-tree --stdin
+printf 'texta textb cleana\n' | git -C r merge-tree --stdin
+printf 'text -- cleana\n' | git -C r merge-tree --stdin
+printf 'cleana cleanb' | git -C r merge-tree --stdin
+git -C r merge-tree --stdin --merge-base=text
+git -C r merge-tree --stdin --trivial-merge
+# the trivial merge
+git -C r merge-tree clean cleana cleanb
+git -C r merge-tree --trivial-merge clean cleanb cleana
+git -C r merge-tree text texta textb
+git -C r merge-tree --trivial-merge text textb texta
+git -C r merge-tree addadd addadda addaddb
+git -C r merge-tree --trivial-merge addadd addaddb addadda
+git -C r merge-tree moddel moddela moddelb
+git -C r merge-tree --trivial-merge moddel moddelb moddela
+git -C r merge-tree ren rena renb
+git -C r merge-tree --trivial-merge ren renb rena
+git -C r merge-tree ren12 ren12a ren12b
+git -C r merge-tree --trivial-merge ren12 ren12b ren12a
+git -C r merge-tree ren21 ren21a ren21b
+git -C r merge-tree --trivial-merge ren21 ren21b ren21a
+git -C r merge-tree renadd renadda renaddb
+git -C r merge-tree --trivial-merge renadd renaddb renadda
+git -C r merge-tree rendel rendela rendelb
+git -C r merge-tree --trivial-merge rendel rendelb rendela
+git -C r merge-tree chain chaina chainb
+git -C r merge-tree --trivial-merge chain chainb chaina
+git -C r merge-tree mode modea modeb
+git -C r merge-tree --trivial-merge mode modeb modea
+git -C r merge-tree type typea typeb
+git -C r merge-tree --trivial-merge type typeb typea
+git -C r merge-tree sub suba subb
+git -C r merge-tree --trivial-merge sub subb suba
+git -C r merge-tree bin bina binb
+git -C r merge-tree --trivial-merge bin binb bina
+git -C r merge-tree attr attra attrb
+git -C r merge-tree --trivial-merge attr attrb attra
+git -C r merge-tree cross crossa crossb
+git -C r merge-tree --trivial-merge cross crossb crossa
+git -C r merge-tree space spacea spaceb
+git -C r merge-tree --trivial-merge space spaceb spacea
+git -C s merge-tree dir dira dirb
+git -C r merge-tree dir dirb dira
+git -C r merge-tree dir dirj dirk
+git -C r merge-tree dir diri dirg
+git -C r merge-tree type typec typed
+git -C r merge-tree nope texta textb
+git -C r merge-tree text:f texta textb
+git -C r merge-tree --trivial-merge text texta
+git -C r merge-tree --trivial-merge -z text texta textb
+git -C r merge-tree --trivial-merge -Xours text texta textb
+# usage
+git -C r merge-tree
+git merge-tree -h
+git -C r merge-tree a
+git -C r merge-tree a b c d
+git -C r merge-tree --write-tree a b c
+git merge-tree a b

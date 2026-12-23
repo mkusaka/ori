@@ -1,0 +1,6 @@
+. "$CASES/pack_objects.setup"
+git bundle create -q all.bundle --all
+git bundle create -q part.bundle main ^main~3
+git bundle create -q filter.bundle --filter=blob:none --all
+git init -q --bare --template= empty.git
+git clone -q --bare --no-local --template= --single-branch --branch light . old.git

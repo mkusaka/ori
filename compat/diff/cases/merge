@@ -1,0 +1,156 @@
+git merge -h
+git merge
+git merge --bogus
+git merge missing
+git merge topic^{tree}
+git merge clean; echo "= $?"; git log -1 --format=fuller; git status; git reflog -2; ls -A .git; git rev-parse ORIG_HEAD
+git merge -q clean; git log -1; ls -A .git
+git merge -v clean; git log -1 --format=%h
+git merge clean^; git merge clean; git log --graph --format='%h %s'
+git merge main; git merge base; git reflog -1
+git merge -q base; git merge --squash base
+git merge -m 'my subject' -m 'more' clean; git log -1 --format=%B
+git merge -F msg clean; git log -1 --format=%B
+git merge -m 'a line' --file=msg clean; git log -1 --format=%B
+git merge -F missing clean; git merge -F; git merge -m
+cd dir && git merge -F ../msg clean; git log -1 --format=%B
+git merge -m '' clean; git status; ls -A .git
+git merge -m x --no-message clean; git log -1 --format=%B
+git merge --log clean; git log -1 --format=%B
+git merge --log=1 clean other; git log -1 --format=%B
+git merge --no-log clean; git -c merge.log=true merge other; git log -1 --format=%B
+git merge --into-name=elsewhere clean; git log -1 --format=%B
+git merge --edit clean </dev/null; EDITOR=./edit git merge --edit clean; git cat-file -p HEAD
+EDITOR=./edit git merge -e --cleanup=scissors clean; git cat-file -p HEAD
+EDITOR=./edit git -c commit.cleanup=verbatim merge -e clean; git cat-file -p HEAD
+EDITOR=false git merge -e clean; echo "= $?"; git status; cat .git/MERGE_MSG .git/MERGE_HEAD .git/MERGE_MODE; git merge --continue; git log -1 --format=%B
+EDITOR=./edit GIT_MERGE_AUTOEDIT=yes git merge clean; git log -1 --format=%B
+GIT_MERGE_AUTOEDIT=bogus git merge clean
+git merge --cleanup=bogus clean
+git merge --signoff clean; git log -1 --format=%B
+git merge --no-commit clean; echo "= $?"; git status; git diff --cached --stat; cat .git/MERGE_MSG; git merge --continue; git log -1; ls -A .git
+git merge --no-commit clean; git merge other; git -c advice.resolveConflict=false merge other; git merge --quit; git status; ls -A .git
+git merge --no-ff --no-commit clean; cat .git/MERGE_MODE; git commit -q -m done; git log -1 --format='%h %p'
+git merge --squash clean; echo "= $?"; git status; cat .git/SQUASH_MSG; git commit -q -F .git/SQUASH_MSG; git log -1 --format='%h %p%n%B'
+git merge --squash --no-ff clean; git merge --squash --commit clean; git merge --squash topic; git status -s; cat .git/SQUASH_MSG .git/MERGE_MSG; ls -A .git
+git merge topic; echo "= $?"; git status; git diff; git ls-files -s; cat .git/MERGE_MSG .git/MERGE_HEAD; ls -A .git; git rev-parse AUTO_MERGE^{tree}
+git merge topic; git merge clean; git merge --continue; git commit -q; echo x >letters; git add letters; git merge --continue; git log -1; git status -s; ls -A .git
+git merge topic; echo x >letters; git add letters; EDITOR=./edit git commit; git cat-file -p HEAD
+git merge topic; git merge --quit; git status -s; ls -A .git
+git merge --abort; git merge --continue; git merge --quit; git merge --abort clean; git merge --quit clean; git merge --continue clean
+git merge -Xours topic; git log -1 --format=%h; cat letters
+git merge -Xtheirs topic; cat letters
+git merge -Xbogus topic; echo "= $?"; git status -s
+git merge -X diff-algorithm=patience -X ignore-space-change --strategy-option=find-renames=50 topic; git status -s
+git merge -s ours topic; git log -1 --format='%h %p %s'; git status -s
+git merge -s recursive clean; git log -1 --format=%h
+git merge -s subtree clean; git log -1 --format=%h
+git merge -s bogus clean; git merge --strategy clean
+git merge -s ort -s resolve topic; echo "= $?"; git status -s; git diff | sed 's/\.merge_file_[A-Za-z0-9]*/TMP/'; sed 's/\.merge_file_[A-Za-z0-9]*/TMP/' letters; rm letters
+git merge -s resolve -s ort topic; echo "= $?"; git status -s; git diff
+git merge -s resolve -s octopus -s ort clean; git log -1 --format=%h
+git merge -s octopus clean; echo "= $?"; git status -s; ls -A .git
+git merge -s resolve clean; echo "= $?"; git log -1 --format='%h %p %s'; git status -s
+git merge -s resolve topic; echo "= $?"; git status; git diff | sed 's/\.merge_file_[A-Za-z0-9]*/TMP/'; git ls-files -s; rm letters
+git merge -s resolve rename; echo "= $?"; git status -s; git ls-files -s
+git merge -s resolve mode; echo "= $?"; git status -s; git ls-files -s
+git merge -s resolve --allow-unrelated-histories rootless; echo "= $?"; git status -s
+git checkout -q both; git merge -s resolve theirs; echo "= $?"; git status; cat differs
+git checkout -q left; git merge -s resolve right; echo "= $?"; git status; sed 's/\.merge_file_[A-Za-z0-9]*/TMP/' letters; rm letters
+git -c pull.twohead=resolve merge clean; git -c 'pull.twohead=resolve ort' merge topic; git status -s
+git merge rename; git status -s; git log -1 --stat --format='%h'
+git merge mode; git ls-files -s numbers
+git checkout -q left; git merge right; echo "= $?"; git status; git diff; git ls-files -s
+git checkout -q both; git merge theirs; git status; cat differs
+git merge clean other; echo "= $?"; git log -1 --format='%h %p%n%B'; git status -s; git reflog -1
+git merge clean other fork; git log -1 --format='%h %p%n%B' --stat
+git merge clean topic; echo "= $?"; git status; git ls-files -s; cat .git/MERGE_HEAD .git/MERGE_MSG; sed 's/\.merge_file_[A-Za-z0-9]*/TMP/' letters; rm letters
+git merge topic clean; echo "= $?"; git status; ls -A .git
+git merge main base; git merge clean clean; git merge clean clean^; git log -1 --format='%h %p'
+git checkout -q base; git merge clean other; git log -1 --format='%h %p%n%B'
+git merge -s ort clean other; echo "= $?"; git status -s
+git merge -s resolve clean other; echo "= $?"
+git merge --allow-unrelated-histories rootless; git log -1 --format='%h %p'; git status -s
+git merge rootless; echo "= $?"; git status -s
+git checkout -q base; git merge clean; echo "= $?"; git log -1 --format=%h; git reflog -2; git status
+git checkout -q -b ff base; git merge -m unused clean; git merge --no-ff clean; git reflog -3
+git checkout -q -b ff base; git merge --no-ff clean; git log -1 --format='%h %p%n%B'
+git checkout -q -b ff base; git -c merge.ff=false merge clean; git log -1 --format='%h %p'
+git checkout -q -b ff base; git -c merge.ff=only merge clean; git -c merge.ff=only merge other; git merge --ff-only other; git merge --ff other
+git checkout -q -b ff base; git merge --ff-only --squash clean; git status -s; git merge --stat --no-commit clean; git log -1 --format=%h
+git merge --ff-only clean; echo "= $?"; git -c advice.diverging=false merge --ff-only clean
+git checkout -q -b ff base; git merge annotated; git log -1 --format='%h %p%n%B'
+git merge annotated; git cat-file -p HEAD
+git checkout -q -b ff base; git tag -a -m thrown away base^{}; t=$(git rev-parse away); git tag -d away; git merge $t; git tag -a -m gone gone clean; t=$(git rev-parse gone); git tag -d gone; git merge $t; git cat-file -p HEAD
+git merge clean~1; git log -1 --format=%B
+git merge clean^0; git log -1 --format=%B
+git merge clean~0; git log -1 --format=%B
+git merge clean^^{commit}; git log -1 --format=%B
+git merge $(git rev-parse clean); git log -1 --format=%B
+git merge refs/heads/clean; git log -1 --format=%B
+git update-ref refs/remotes/o/clean clean; git merge o/clean; git log -1 --format=%B
+git update-ref refs/remotes/o/gone clean; git merge gone; echo "= $?"
+git checkout -q clean; git checkout -q main; git merge -; git log -1 --format=%B
+git checkout -q --detach; git merge clean; git log -1 --format=%B; git status
+git -c merge.suppressDest=main merge clean; git log -1 --format=%B
+git -c branch.main.mergeOptions=--no-commit merge clean; git status -s; ls -A .git
+git -c branch.main.mergeOptions="--squash 'x" merge clean
+git -c branch.main.mergeOptions merge clean
+git branch -q --set-upstream-to=clean; git merge; git log -1 --format=%B
+git -c merge.defaultToUpstream=false merge
+git checkout -q --detach; git merge
+git config branch.main.remote .; git config branch.main.merge refs/heads/missing; git merge; echo "= $?"
+printf '%s\t\tbranch '"'clean'"' of elsewhere\n%s\tnot-for-merge\tbranch '"'other'"' of elsewhere\n' $(git rev-parse clean other) >.git/FETCH_HEAD; git merge FETCH_HEAD; git log -1 --format='%h %p%n%B'
+printf '%s\t\tbranch '"'clean'"' of elsewhere\n%s\t\tbranch '"'other'"' of elsewhere\n' $(git rev-parse clean other) >.git/FETCH_HEAD; git merge FETCH_HEAD; git log -1 --format='%h %p%n%B'
+echo bogus >.git/FETCH_HEAD; git merge FETCH_HEAD; rm .git/FETCH_HEAD; git merge FETCH_HEAD
+git -c merge.stat=false merge clean
+git -c merge.stat=compact merge clean
+git -c merge.diffstat=bogus merge clean
+git merge --compact-summary clean
+git merge -n clean; git merge --summary other
+git merge --no-stat rename; git merge --stat --compact-summary mode
+echo dirty >>numbers; git merge clean; echo "= $?"; git status -s
+echo dirty >>numbers; git merge topic; echo "= $?"; git status -s; ls -A .git
+echo dirty >>letters; git merge topic; echo "= $?"; git status -s
+echo staged >s; git add s; git merge clean; echo "= $?"; git status -s
+echo staged >s; git add s; git merge -s resolve clean; echo "= $?"; git status -s
+echo staged >s; git add s; git merge clean other; echo "= $?"; git status -s
+echo untracked >one; git merge clean; echo "= $?"; git status -s
+echo untracked >one; git checkout -q base; git merge clean; echo "= $?"; git status -s; git reflog -1
+git checkout -q base; echo one >>.git/info/exclude; echo ignored >one; git merge --no-overwrite-ignore clean; git merge clean; cat one
+git checkout -q base; echo dirty >>letters; git merge --ff clean; git status -s; git merge main; echo "= $?"; git status -s
+echo dirty >>dir/file; git merge --autostash clean; echo "= $?"; git status -s; git stash list; ls -A .git
+echo dirty >>numbers; git merge --autostash topic; echo "= $?"; git status -s; git rev-parse MERGE_AUTOSTASH; echo x >letters; git add letters; git commit -q -m x; git status -s; ls -A .git
+echo dirty >>numbers; git -c merge.autoStash=true merge --no-commit clean; git status -s; git commit -q -m x; git status -s; git stash list
+git checkout -q base; echo dirty >>dir/file; git merge --autostash clean; git status -s; echo dirty >>one; git merge --autostash --squash main; git status -s; git stash list; ls -A .git
+for h in pre-merge-commit prepare-commit-msg commit-msg post-merge pre-commit post-commit post-checkout; do ln -s "$PWD/hook" .git/hooks/$h; done; git merge clean; git merge --squash other
+for h in pre-merge-commit prepare-commit-msg commit-msg post-merge; do ln -s "$PWD/hook" .git/hooks/$h; done; git merge --no-verify clean; git checkout -q base; git merge clean
+ln -s "$PWD/fail" .git/hooks/pre-merge-commit; git merge clean; echo "= $?"; git status; cat .git/MERGE_MSG; git merge --quit; git merge --no-verify clean
+ln -s "$PWD/fail" .git/hooks/commit-msg; git merge clean; echo "= $?"; git status -s; ls -A .git
+ln -s "$PWD/fail" .git/hooks/prepare-commit-msg; git merge clean; echo "= $?"; git status -s
+printf '#!/bin/sh\necho h >hooked; git add hooked\n' >.git/hooks/pre-merge-commit; chmod +x .git/hooks/pre-merge-commit; git merge clean; git show --stat --format=%h
+git config rerere.enabled true; git merge topic; echo x >letters; git add letters; git commit -q -m x; git reset -q --hard HEAD^; git merge topic; git status -s; cat letters
+git config rerere.enabled true; git merge topic; echo x >letters; git add letters; git commit -q -m x; git reset -q --hard HEAD^; git merge --rerere-autoupdate topic; git status -s
+git checkout -q --orphan born; git rm -q -rf .; git merge clean; echo "= $?"; git log -1 --format=%h; git status -s; git reflog
+git checkout -q --orphan born; git rm -q -rf .; git merge --squash clean; git merge --no-ff clean; git merge clean other; echo keep >one; git merge clean; echo "= $?"; git status -s
+git merge --verify-signatures clean; echo "= $?"; git -c merge.verifySignatures=true merge clean; git log -1 --format=%h
+git -c commit.gpgSign=true -c gpg.program=false merge clean; echo "= $?"; git status -s; git merge --quit; git -c commit.gpgSign=true -c gpg.program=false merge --no-gpg-sign clean
+git merge -Snokey clean; echo "= $?"; git status -s
+GIT_REFLOG_ACTION=mine git merge clean; git reflog -1
+GIT_COMMITTER_EMAIL= git merge clean; echo "= $?"; git status -s
+GIT_AUTHOR_EMAIL= git merge clean; echo "= $?"; git status -s
+git cherry-pick topic~3; git cherry-pick t3; git merge clean; git checkout -q --ours letters; git add letters; git merge clean
+touch .git/index.lock; git merge clean; echo "= $?"; rm .git/index.lock; git status -s
+touch .git/index.lock; git checkout -q base; git merge -s ours clean; echo "= $?"
+git -c core.commentChar=';' merge topic; cat .git/MERGE_MSG
+git -c commit.cleanup=scissors merge topic; cat .git/MERGE_MSG
+git merge --progress clean 2>/dev/null; git merge --no-progress other
+git merge --no-rerere-autoupdate empty; git log -1 --format='%h %p'
+git -c merge.conflictStyle=diff3 merge topic; cat letters
+git merge -s resolve empty; git merge -s resolve main; git log -2 --format='%h %p'
+git merge-resolve -h; git merge-octopus -h; git merge-one-file -h; git merge-one-file 1 2
+cd dir; git merge-resolve base -- HEAD clean; echo "= $?"
+git merge-resolve -- HEAD clean; echo "= $?"; git merge-resolve base -- HEAD clean other; echo "= $?"; git merge-octopus base -- HEAD clean; echo "= $?"
+GITHEAD_$(git rev-parse clean)=nice git merge-octopus base -- HEAD $(git rev-parse clean other base); echo "= $?"; git status -s
+o=$(git rev-parse base:numbers) a=$(git rev-parse t1:numbers) b=$(git rev-parse t2~0:numbers) f="git merge-one-file"; for m in "$o||" "|$a|" "||$a" "|$a|$a" "$o|$a|$b" "|$a|$b" "$o|$o|" "$o||$o" "$o|$a|" "||"; do for t in numbers dir/file new/deep/file; do x=${m%%|*} z=${m##*|} y=${m#*|}; y=${y%%|*}; $f "$x" "$y" "$z" $t "${x:+100644}" "${y:+100644}" "${z:+100755}"; echo "= $? $m $t"; $f "$x" "$y" "$z" $t "${x:+100644}" "${y:+100644}" "${z:+100644}"; echo "= $? $m $t"; done; done; for f in .merge_file_*; do git hash-object $f; done | sort | uniq -c; rm -f .merge_file_*; git status -s; ls -R . | head -40
+f="git merge-one-file" a=$(git rev-parse base:numbers) b=$(git rev-parse t1:numbers); $f "" $a $b link "" 120000 100644; $f "" $a $b link "" 100644 160000; $f $a $a "" dir/file 100644 100644 ""; ls -A . ; git status -s

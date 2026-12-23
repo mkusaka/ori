@@ -1,0 +1,36 @@
+. "$CASES/picks.setup"
+git branch -D merged >/dev/null
+# Branches that merge cleanly with main, that conflict, and that criss-cross.
+git checkout -q -b clean base
+echo 1 >one && c 'add one'
+echo 2 >two && c 'add two
+
+With a body.'
+git tag -a -m 'an annotated tag' annotated
+git checkout -q -b other base
+echo 3 >three && c 'add three'
+git checkout -q -b rename base
+git mv numbers renamed && c 'rename the numbers'
+git checkout -q -b mode base
+chmod +x numbers && c 'make it executable'
+git checkout -q -b fork base
+sed 's/^10$/ten/' numbers >t && mv t numbers && c 'spell ten'
+git checkout -q -b left fork
+git merge -q --no-edit clean
+echo l >>letters && c 'left letters'
+git checkout -q -b right clean
+git merge -q --no-edit fork
+echo r >>letters && c 'right letters'
+git checkout -q -b both base
+echo same >both && echo mine >differs && c 'add both'
+git checkout -q -b theirs base
+echo same >both && echo yours >differs && c 'add both as well'
+git checkout -q -b empty base
+git commit -q --allow-empty -m 'nothing'
+git checkout -q main
+cat >msg <<'END'
+subject from a file
+
+and its body
+END
+printf 'msg\n' >>.git/info/exclude

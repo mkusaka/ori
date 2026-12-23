@@ -1,0 +1,202 @@
+# usage
+git bisect
+git bisect -h
+git bisect help
+git bisect nosuch
+git bisect --nosuch
+git bisect start --nosuch
+git bisect start --term-good
+git bisect start --term-bad
+git bisect start --reset-when-found=nosuch
+git bisect start --reset-when-found --no-checkout
+git bisect start nosuch --
+git bisect start --no-checkout nosuch
+git bisect start --no-checkout tree --
+git bisect next extra
+git bisect terms a b
+git bisect reset a b
+git bisect replay
+git bisect replay a b
+git bisect run
+cd dir; git bisect start --no-checkout c12 c1; git bisect log
+cd ..; git bisect start
+# without a session
+git bisect bad
+git bisect good c1
+git bisect new
+git bisect old c1
+git bisect skip
+git bisect next
+git bisect log
+git bisect terms
+git bisect run true
+git bisect visualize
+git bisect reset
+git bisect reset nosuch
+git bisect replay nosuch
+: >empty; git bisect replay empty
+# start
+git bisect start; ../state
+git bisect start --no-checkout; ../state
+git bisect start --no-checkout c12; ../state
+git bisect start --no-checkout c12 c1; ../state
+git bisect start --no-checkout c12 c1 c5 o1; ../state
+git bisect start --no-checkout annotated c1; ../state
+git bisect start --no-checkout c12 c1 -- dir; ../state
+git bisect start --no-checkout c12 c1 -- dir "a 'quoted' path" a; ../state
+git bisect start --no-checkout c12 c1 dir; ../state
+git bisect start --no-checkout c12 c1 dir a; ../state
+git bisect start --no-checkout -- dir; ../state
+git bisect start --no-checkout -- nosuch; git bisect bad c12; git bisect good c1; ../state
+git bisect start --no-checkout --first-parent c12 c1; ../state
+git bisect start --no-checkout c1 c12; ../state
+git bisect start --no-checkout c5 c5; ../state
+git bisect start --no-checkout c12 c11; ../state
+git bisect start --reset-when-found; ../state; git bisect terms
+git bisect start --reset-when-found=found; ../state
+git bisect start --reset-when-found=original --nosuch; ../state
+git bisect start; git bisect start --no-checkout c5 c1; ../state
+git rev-parse c9 >.git/HEAD; git bisect start; cat .git/BISECT_START
+echo ref: refs/heads/unborn >.git/HEAD; git bisect start; git bisect start --no-checkout c12 c1; ../state
+echo ref: refs/tags/c5 >.git/HEAD; git bisect start; cat .git/BISECT_START
+cd ../bare.git; git bisect start c12 c1; git bisect good; git bisect log; cat BISECT_*
+# good and bad
+git bisect start --no-checkout; git bisect bad; git bisect good c1; ../state
+git bisect start --no-checkout; git bisect good c1; git bisect bad c12; ../state
+git bisect start --no-checkout; git bisect good c1 c3 c5; ../state; git bisect bad c12; ../state
+git bisect start --no-checkout; git bisect bad c12 c11
+git bisect start --no-checkout; git bisect bad nosuch; git bisect good c1 nosuch; ../state
+git bisect start --no-checkout; git bisect bad tree; ../state
+git bisect start --no-checkout; git bisect good c12:n
+git bisect start --no-checkout c12; git bisect next; ../state
+git bisect start --no-checkout; git bisect good c1; git bisect next; ../state
+git bisect start --no-checkout; git bisect next
+git bisect start --no-checkout c12 c1; git bisect good; git bisect good; git bisect bad; ../state
+git bisect start --no-checkout c12 c1; git bisect bad; git bisect bad; git bisect bad; git bisect bad; ../state
+git bisect start --no-checkout c12 c1; git bisect good c5; git bisect next; ../state
+git bisect start --no-checkout c12 c1; git bisect good s3; git bisect bad c9; ../state
+git bisect start --no-checkout c12 c1; git bisect bad c11; ../state; git bisect log
+git bisect start --no-checkout --first-parent m c1; git bisect good; git bisect good; git bisect bad; ../state
+git bisect start --no-checkout c12 c1 -- dir; git bisect good; git bisect good; git bisect bad; ../state
+git bisect start --no-checkout c12 c1; git pack-refs --all; git bisect good; git bisect reset; ../state; git show-ref | grep bisect
+git bisect start --no-checkout; git bisect bad c12; rm .git/BISECT_START; git bisect good c1
+git bisect start --no-checkout c12 c1; rm .git/BISECT_LOG; git bisect good; ../state
+# merge bases
+git bisect start --no-checkout c12 o3; ../state
+git bisect start --no-checkout c12 o3; git bisect good; ../state
+git bisect start --no-checkout c12 o3; git bisect bad; echo $?; ../state
+git bisect start --no-checkout c12 o3; git bisect skip; ../state
+git bisect start --no-checkout c12 o3; git bisect skip c5; git bisect next; ../state
+git bisect start --no-checkout c12 o3 o2; git bisect bad c3; ../state
+git bisect start --no-checkout c12 o3 s2; ../state
+git bisect start --no-checkout o3 c12 s3; git bisect good; ../state
+git bisect start --no-checkout --term-new=broken --term-old=fine c12 o3; git bisect broken
+git bisect start --no-checkout --term-new=new --term-old=old c12 o3; git bisect new
+git bisect start --no-checkout s1 c8 c9; echo $?; ../state
+git bisect start --no-checkout c12 o3 --; git bisect good; rm .git/BISECT_ANCESTORS_OK; mkdir .git/BISECT_ANCESTORS_OK; git bisect good
+t=$(git commit-tree -m root c1^{tree}); git bisect start --no-checkout c12 $t; ../state
+# skip
+git bisect start --no-checkout c12 c1; git bisect skip; ../state
+git bisect start --no-checkout c12 c1; git bisect skip; git bisect skip; git bisect skip; ../state
+git bisect start --no-checkout c12 c1; git bisect skip c5 c6 c7; ../state
+git bisect start --no-checkout c12 c1; git bisect skip c4..c8; ../state
+git bisect start --no-checkout c12 c1; git bisect skip c4..c8 c9; git bisect good; ../state
+git bisect start --no-checkout c12 c1; git bisect skip c1..c11; echo $?; ../state
+git bisect start --no-checkout c12 c1; git bisect skip c1..c12; echo $?; ../state
+git bisect start --no-checkout c12 c1; git bisect skip c12; ../state
+git bisect start --no-checkout c12 c1; git bisect skip nosuch; git bisect skip nosuch..c5; git bisect skip c5..; ../state
+git bisect start --no-checkout c12 c1; git bisect skip ..; git bisect skip c5...o2; ../state
+git bisect start --no-checkout c6 c3; git bisect skip; git bisect skip; echo $?; git bisect log
+git bisect start --no-checkout; git bisect skip c5; git bisect bad c12; git bisect good c1; ../state
+git bisect start --no-checkout --first-parent c12 c1; git bisect skip; git bisect skip; ../state
+# terms
+git bisect start --no-checkout; git bisect new c12; git bisect old c1; git bisect terms; ../state
+git bisect start --no-checkout; git bisect new c12; git bisect good c1; git bisect terms
+git bisect start --no-checkout; git bisect bad c12; git bisect old c1
+git bisect start --no-checkout --term-new broken --term-old fine; git bisect terms; git bisect broken c12; git bisect fine c1; git bisect fine; ../state
+git bisect start --no-checkout --term-bad=broken --term-good=fine c12 c1; git bisect bad; git bisect terms --term-good; git bisect terms --term-bad; git bisect terms --term-old; git bisect terms --term-new; git bisect terms nosuch
+git bisect start --no-checkout --term-bad=broken c12 c1; ../state
+git bisect start --no-checkout --term-bad=same --term-good=same; echo $?; ../state
+git bisect start --no-checkout --term-bad=good --term-good=x; ../state
+git bisect start --no-checkout --term-bad=x --term-good=new; ../state
+git bisect start --no-checkout --term-bad=x --term-good=bad
+git bisect start --no-checkout --term-bad=a..b --term-good=x; ../state
+git bisect start --no-checkout --term-bad=skip --term-good=x
+git bisect start --no-checkout --term-bad=x --term-good=reset c12 c1; ../state
+git bisect start --no-checkout --term-bad= --term-good=x
+git bisect start --no-checkout --term-bad=old --term-good=new
+git bisect start --no-checkout --term-bad=x --term-good=y; git bisect z; git bisect start --no-checkout; git bisect terms
+git bisect start --no-checkout c12 c1; echo onlyone >.git/BISECT_TERMS; git bisect good; git bisect next; git bisect terms; git bisect skip; git bisect run true; git bisect view
+git bisect start --no-checkout c12 c1; : >.git/BISECT_TERMS; git bisect good; git bisect terms
+git bisect start --no-checkout --term-bad=x --term-good=y; git bisect y c1; ../state; git bisect x c12
+# reset
+git bisect start --no-checkout c12 c1; git bisect reset; ../state; ls .git
+git bisect start --no-checkout c12 c1; git bisect reset c5; ../state
+git bisect start --no-checkout c12 c1; git bisect reset nosuch; ../state
+# log and replay
+git bisect start --no-checkout c12 c1; git bisect good; git bisect skip; git bisect log >../log; git bisect reset; git bisect replay ../log; ../state
+git bisect start --no-checkout --term-new=x --term-old=y c12 c1; git bisect y; git bisect log >../log; git bisect replay ../log; ../state; git bisect terms
+git bisect start --no-checkout c12 c1 -- dir "it's"; git bisect good; git bisect log | sed 's/$/\r/' >../log; git bisect replay ../log; ../state
+printf 'git bisect start --no-checkout\ngit bisect terms\ngit bisect bad c12\ngit bisect good c1\n' >../log; git bisect replay ../log; ../state
+printf "  git-bisect\tstart  '--no-checkout'\n  git bisect\tbad\tc12\nother line\ngit bisectgood c5\ngit bisect  good  c1\n" >../log; git bisect replay ../log; ../state
+printf "git bisect start '--no-checkout' '--' 'dir'\ngit bisect new c12\ngit bisect terms '--term-new'\ngit bisect old c1" >../log; git bisect replay ../log; ../state
+printf "git bisect start '--no-checkout'\ngit bisect nosuch c12\n" >../log; git bisect replay ../log; echo $?; ../state
+printf "git bisect start '--no-checkout'\ngit bisect bad nosuch\ngit bisect good c1\n" >../log; git bisect replay ../log; echo $?; ../state
+printf "git bisect start '--no-checkout' 'c12' 'c1'\ngit bisect visualize\n" >../log; git bisect replay ../log; ../state
+printf "git bisect start '--no-checkout' 'c5'\ngit bisect\n" >../log; git bisect replay ../log; echo $?; ../state
+printf "nothing\n" >../log; git bisect start --no-checkout c12 c1; git bisect replay ../log; echo $?; ../state
+# run
+git bisect start --no-checkout c12 c1; git bisect run ../below 6; echo $?; ../state
+git bisect start --no-checkout c12 c1; git bisect run ../nobug; echo $?; ../state
+git bisect start --no-checkout --first-parent c12 c1; git bisect run ../nobug; echo $?; ../state
+git bisect start --no-checkout c12 c1 -- dir; git bisect run ../below 7; echo $?; ../state
+git bisect start --no-checkout c12 c1; git bisect run ../skipping 6 5 7; echo $?; ../state
+git bisect start --no-checkout c12 c1; git bisect run ../skipping 9 3 5; echo $?; ../state
+git bisect start --no-checkout c12 o3; git bisect run ../below 6; echo $?; ../state
+git bisect start --no-checkout c12 o3; git bisect run ../below 1; echo $?; ../state
+git bisect start --no-checkout c12 o3 s1; git bisect run ../below 9; echo $?; ../state
+git bisect start --no-checkout --term-new=x --term-old=y c12 c1; git bisect run ../below 9; echo $?; ../state
+git bisect start --no-checkout c12 c1; git bisect run false; echo $?; ../state
+git bisect start --no-checkout c12 c1; git bisect run true; echo $?; ../state
+git bisect start --no-checkout c12 c1; git bisect run sh -c 'exit 125'; echo $?; ../state
+git bisect start --no-checkout c12 c1; git bisect run sh -c 'exit 128'; echo $?; ../state
+git bisect start --no-checkout c12 c1; git bisect run sh -c 'exit 255'; echo $?; ../state
+git bisect start --no-checkout c12 c1; git bisect run ./nosuch 2>/dev/null; echo $?; ../state
+git bisect start --no-checkout c12 c1; echo x >noexec; git bisect run ./noexec 2>/dev/null; echo $?; ../state
+git bisect start --no-checkout c12 c1; git bisect run sh -c 'test $(git show BISECT_HEAD:n) -lt 6 || exit 127'; echo $?; ../state
+git bisect start --no-checkout c12 c1; git bisect run sh -c 'test $(git show BISECT_HEAD:n) = 1 && exit 129; exit 126'; echo $?; ../state
+git bisect start --no-checkout c12 c1; git bisect run sh -c 'echo "a  b"; echo err >&2; test $(git show BISECT_HEAD:n) -lt 6'; echo $?
+git bisect start --no-checkout c12 c1; git bisect run --reset-when-found ../below 6; echo $?; ../state
+git bisect start --no-checkout c12 c1; git bisect run --reset-when-found=nosuch ../below 6; echo $?
+git bisect start --no-checkout c12 c1; git bisect run --reset-when-found; echo $?
+git bisect start --no-checkout c12 c1; mkdir .git/BISECT_RUN; git bisect run ../below 6; echo $?
+git bisect start --no-checkout c12; git bisect run true; echo $?
+# reset when found, with a session that leaves HEAD alone
+git bisect start --no-checkout c3 c1; echo original >.git/BISECT_RESET_WHEN_FOUND; git bisect bad; echo $?; ../state
+git bisect start --no-checkout c3 c1; echo found >.git/BISECT_RESET_WHEN_FOUND; git bisect run ../below 2; echo $?; ../state
+git bisect start --no-checkout c3 c1; echo nosuch >.git/BISECT_RESET_WHEN_FOUND; git bisect bad; echo $?; ../state
+# visualize
+git bisect start --no-checkout c12 c1; git bisect visualize --oneline
+git bisect start --no-checkout c12 c1; git bisect view --stat --format=%s -- dir
+git bisect start --no-checkout c12 c1; git bisect view log --format=%s
+git bisect start --no-checkout c12 c1; git bisect view rev-list
+git bisect start --no-checkout c12 c1; git bisect view git log --format=%s
+git bisect start --no-checkout c12 c1 -- dir; git bisect view --format=%s
+git bisect start --no-checkout c12 c1; env -u DISPLAY -u SECURITYSESSIONID git bisect view
+git bisect start --no-checkout c12; git bisect view; echo $?
+# other commands that know the references
+git bisect start --no-checkout c12 c1; git bisect good; git rev-parse --bisect; git rev-list --bisect-all --bisect
+git bisect start --no-checkout --term-new=x --term-old=y c12 c1; git rev-parse --bisect; git log --bisect --format=%s
+# worktrees
+cd ../wt; git bisect start --no-checkout c12 c1; git bisect good; ls ../repo/.git/worktrees/wt; git bisect log; git bisect reset
+# merge-ours
+git merge-ours -h
+git merge-ours
+git merge-ours c5 -- HEAD other
+echo x >n; git merge-ours c5 -- HEAD other
+echo x >n; git update-index n; git merge-ours c5 -- HEAD other
+cp ../intent .git/index; git merge-ours HEAD
+echo ref: refs/heads/unborn >.git/HEAD; git merge-ours HEAD
+# where upstream crashes or uses memory without a value
+known:printf "git bisect start '--no-checkout'\ngit bisect bad tree\n" >../log; git bisect replay ../log; echo $?
+known:git bisect start --no-checkout; rm .git/BISECT_HEAD; echo ref: refs/heads/unborn >.git/HEAD; git bisect bad; echo $?

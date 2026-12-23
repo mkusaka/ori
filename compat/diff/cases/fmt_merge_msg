@@ -1,0 +1,130 @@
+git fmt-merge-msg <local
+git fmt-merge-msg --log <local
+git fmt-merge-msg <one
+git fmt-merge-msg --log <one
+git fmt-merge-msg <two
+git fmt-merge-msg --log <two
+git fmt-merge-msg <three
+git fmt-merge-msg --log <three
+git fmt-merge-msg <nourl
+git fmt-merge-msg --log <nourl
+git fmt-merge-msg <long
+git fmt-merge-msg --log <long
+git fmt-merge-msg <mine
+git fmt-merge-msg --log <mine
+git fmt-merge-msg <withmerge
+git fmt-merge-msg --log <withmerge
+git fmt-merge-msg <tag
+git fmt-merge-msg --log <tag
+git fmt-merge-msg <tags
+git fmt-merge-msg --log <tags
+git fmt-merge-msg <mixed
+git fmt-merge-msg --log <mixed
+git fmt-merge-msg <badsig
+git fmt-merge-msg --log <badsig
+git fmt-merge-msg <tracking
+git fmt-merge-msg --log <tracking
+git fmt-merge-msg <head
+git fmt-merge-msg --log <head
+git fmt-merge-msg <heads
+git fmt-merge-msg --log <heads
+git fmt-merge-msg <generic
+git fmt-merge-msg --log <generic
+git fmt-merge-msg <none
+git fmt-merge-msg --log <none
+git fmt-merge-msg <uptodate
+git fmt-merge-msg --log <uptodate
+git fmt-merge-msg <twice
+git fmt-merge-msg --log <twice
+git fmt-merge-msg -m 'my message' --log=2 <two
+git fmt-merge-msg -m 'my message' <two
+git fmt-merge-msg -m 'my message' --log=2 <long
+git fmt-merge-msg -m 'my message' <long
+git fmt-merge-msg -m 'my message' --log=2 <tag
+git fmt-merge-msg -m 'my message' <tag
+git fmt-merge-msg -m 'my message' --log=2 <tags
+git fmt-merge-msg -m 'my message' <tags
+git fmt-merge-msg -m 'my message' --log=2 <mixed
+git fmt-merge-msg -m 'my message' <mixed
+git fmt-merge-msg -m 'my message' --log=2 <heads
+git fmt-merge-msg -m 'my message' <heads
+git fmt-merge-msg --log=0 <long
+git fmt-merge-msg --log=1 <long
+git fmt-merge-msg --log=3 <long
+git fmt-merge-msg --log=24 <long
+git fmt-merge-msg --log=25 <long
+git fmt-merge-msg --log=100 <long
+git fmt-merge-msg --log=-1 <long
+git fmt-merge-msg --log=x <long
+git fmt-merge-msg --no-log <long
+git fmt-merge-msg --summary <two
+git fmt-merge-msg --summary=2 <two
+git fmt-merge-msg --no-summary <two
+git fmt-merge-msg -F two
+git fmt-merge-msg --file two --log
+git fmt-merge-msg --file=missing
+cd sub && git fmt-merge-msg -F one --log
+git fmt-merge-msg -F - <one
+git fmt-merge-msg --into-name=elsewhere <one
+git fmt-merge-msg --into-name main <one
+git fmt-merge-msg --into-name= <one
+git fmt-merge-msg --no-into-name <one
+git fmt-merge-msg --message= --log <one
+git fmt-merge-msg -m "$(printf 'two\nlines')" --log <one
+git fmt-merge-msg extra <one
+git fmt-merge-msg --bogus <one
+git fmt-merge-msg -h
+git fmt-merge-msg </dev/null
+git fmt-merge-msg --log </dev/null
+git fmt-merge-msg -m msg </dev/null
+git -c merge.log=true fmt-merge-msg <long
+git -c merge.log=3 fmt-merge-msg <long
+git -c merge.log=0 fmt-merge-msg <long
+git -c merge.log=false fmt-merge-msg <long
+git -c merge.log=-2 fmt-merge-msg <long
+git -c merge.log fmt-merge-msg <long
+git -c merge.log=x fmt-merge-msg <long
+git -c merge.log=3 fmt-merge-msg --no-log <long
+git -c merge.log=3 fmt-merge-msg --log=5 <long
+git -c merge.summary=true fmt-merge-msg <two
+git -c merge.summary=2 -c merge.log=1 fmt-merge-msg <long
+git -c merge.branchdesc=true fmt-merge-msg <local
+git -c merge.branchdesc=true fmt-merge-msg --log <local
+git -c merge.branchdesc=true fmt-merge-msg <one
+git -c merge.branchdesc=true fmt-merge-msg <tag
+git -c merge.branchdesc=x fmt-merge-msg <one
+git -c merge.suppressDest=main fmt-merge-msg <one
+git -c merge.suppressDest= fmt-merge-msg <one
+git -c merge.suppressDest= -c merge.suppressDest=topic fmt-merge-msg <one
+git -c merge.suppressDest='ma*' fmt-merge-msg --into-name=other <one
+git -c merge.suppressDest='ma*' fmt-merge-msg <one
+git -c merge.suppressDest=main -c merge.suppressDest= fmt-merge-msg <one
+git -c merge.suppressDest fmt-merge-msg <one
+git -c merge.suppressDest=o/** fmt-merge-msg --into-name=o/a/b <one
+git -c core.commentChar=x fmt-merge-msg --log <one
+git -c core.commentString=// fmt-merge-msg --log=1 <two
+git -c core.commentChar=auto fmt-merge-msg --log <one
+git update-ref --no-deref HEAD main && git fmt-merge-msg <one
+git update-ref refs/heads/topic/x main && git symbolic-ref HEAD refs/heads/topic/x && git fmt-merge-msg <one
+git symbolic-ref HEAD refs/heads/unborn && git fmt-merge-msg --log <one
+git update-ref refs/heads/master main && git symbolic-ref HEAD refs/heads/master && git fmt-merge-msg <one
+git symbolic-ref HEAD refs/heads/left && git fmt-merge-msg --log <two
+git symbolic-ref HEAD refs/heads/left && git fmt-merge-msg --log <local
+GIT_COMMITTER_NAME='Another Author' GIT_COMMITTER_EMAIL=another@example.com git fmt-merge-msg --log <two
+GIT_COMMITTER_NAME='A U Thor' GIT_COMMITTER_EMAIL=author@example.com git fmt-merge-msg --log <two
+echo garbage | git fmt-merge-msg
+printf 'garbage without newline' | git fmt-merge-msg
+printf '%s\n' "$(git rev-parse left)" | git fmt-merge-msg
+printf '%s\tx\n' "$(git rev-parse left)" | git fmt-merge-msg
+printf '%s\t\t\n' "$(git rev-parse left)" | git fmt-merge-msg
+printf '%s\t\tbranch\n' "$(git rev-parse left)" | git fmt-merge-msg
+printf "%s\t\tbranch 'a'" "$(git rev-parse left)" | git fmt-merge-msg --log
+printf "%s\t\tbranch 'a' of x of y\n" "$(git rev-parse left)" | git fmt-merge-msg
+printf "%s\t\tbranch 'a'\n" "$(git rev-parse left | tr 0-9a-f 1)" | git fmt-merge-msg --log
+printf "%s\t\tbranch 'a'\n" "$(git rev-parse left:l)" | git fmt-merge-msg --log
+printf "%s\t\ttag 'a'\n" "$(git rev-parse left)" | git fmt-merge-msg
+{ cat one; echo garbage; cat two; } | git fmt-merge-msg
+perl -pe 's/\n/\r\n/' one | git fmt-merge-msg
+cd .git && git fmt-merge-msg <../one
+cd / && git fmt-merge-msg </dev/null
+known: { cat one; printf 'a\0b\n'; } >nul; perl -e 'alarm 10; exec @ARGV' git fmt-merge-msg <nul

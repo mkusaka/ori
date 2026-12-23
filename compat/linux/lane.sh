@@ -1,0 +1,124 @@
+#!/bin/sh
+# Builds and tests upstream and ori on Linux, in a container.
+#
+#   lane.sh image                     build the environment (Dockerfile)
+#   lane.sh upstream                  build the pinned upstream commit
+#   lane.sh reference                 run its tests: all lanes, and once traced
+#   lane.sh manifest                  write compat/manifest/linux.tsv from that
+#   lane.sh build                     build and install the commit HEAD of ori
+#   lane.sh diff [<argument>...]      compat/diff/run.py
+#   lane.sh test <lane> [<glob>...]   the official tests with ori
+#   lane.sh copy <directory>          copy the records of all runs out
+#
+# The order matters: the manifest is the denominator for ori, so it must exist
+# before ori runs a test, and is written only once.
+#
+# Sources and results are in volumes, not on the disk of the host, which can have
+# other rules for names and times. The container has no network except for
+# downloading crates, and there is no other Git in it.
+#
+# JOBS (default 3) limits the load. The full lanes do not start while the load of
+# the host is above MAX_LOAD (default 100).
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+. "$here/../upstream/BASE"
+src=${ORI_GIT_SRC:-$HOME/src/github.com/git/git}
+jobs=${JOBS:-3}
+image=ori-linux:$tag
+
+die () { echo >&2 "$*"; exit 1; }
+
+# in_container <network> <script> [<argument>...]
+in_container () {
+	network=$1 script=$2; shift 2
+	docker run --rm -i --init --platform linux/arm64 --network "$network" --cpus "$jobs" \
+		-v ori-linux-tree:/ori -v ori-linux-cargo:/cargo \
+		-e JOBS="$jobs" -e ORI_COMMIT="$(git -C "$root" rev-parse HEAD)" \
+		"$image" sh -euc "$script" sh "$@"
+}
+
+# The commit HEAD, without what was built or recorded. The files get the current
+# time: with that of the commit, cargo could take them for unchanged.
+send_tree () {
+	in_container none 'find . -mindepth 1 -maxdepth 1 ! -name .work ! -name target -exec rm -rf {} +'
+	git -C "$root" archive HEAD | in_container none 'tar -xmf -'
+}
+
+check_load () {
+	load=$(LC_ALL=C uptime | sed 's/.*averages*: *//; s/[., ].*//')
+	test "$load" -le "${MAX_LOAD:-100}" || die "the load of the host is $load; not starting full lanes"
+}
+
+command=${1:-}
+test $# = 0 || shift
+case $command in
+image)
+	docker build --platform linux/arm64 -t "$image" "$here"
+	;;
+upstream)
+	got=$(git -C "$src" rev-parse "$tag^{commit}")
+	test "$got" = "$commit" || die "base mismatch: $got != $commit"
+	in_container none 'test ! -e .work/upstream && mkdir -p .work/upstream' || die "upstream was already built"
+	git -C "$src" archive "$commit" | in_container none 'tar -xf - -C .work/upstream'
+	in_container none '
+		cd .work/upstream
+		: >".exported-$1"
+		cat >config.mak <<-EOF
+		prefix = /ori/.work/upstream-install
+		CFLAGS = -O2 -g -Wall
+		USE_LIBPCRE2 = YesPlease
+		GIT_BUILT_FROM_COMMIT = $1
+		DEFAULT_TEST_TARGET = prove
+		EOF
+		make -j"$JOBS" all
+		make -C t -j"$JOBS" unit-tests
+		./git version --build-options | tee build-options.txt' "$commit"
+	;;
+reference)
+	check_load
+	send_tree
+	in_container none '
+		test ! -e .work/runs/upstream || { echo >&2 "there are results already"; exit 1; }
+		for lane in sha1-files sha256-files sha1-reftable sha256-reftable; do
+			python3 compat/harness/run.py --impl upstream --lane $lane --jobs "$JOBS"
+		done
+		python3 compat/harness/run.py --impl upstream --label subject --trace-subject --jobs "$JOBS"'
+	;;
+manifest)
+	tsv=$root/compat/manifest/linux.tsv
+	test ! -e "$tsv" || die "$tsv exists; it must not be generated again"
+	send_tree
+	in_container none '
+		! grep -l "\"impl\": \"ori\"" .work/runs/*/*/meta.json || { echo >&2 "ori has run already"; exit 1; }
+		python3 compat/manifest/generate.py linux >&2
+		cat compat/manifest/linux.tsv' >"$tsv.new"
+	mv "$tsv.new" "$tsv"
+	;;
+build)
+	send_tree
+	in_container bridge 'cargo fetch --locked'
+	in_container none '
+		export PCRE2_SYS_STATIC=0
+		cargo build --release --offline --locked -j"$JOBS"
+		sh compat/install.sh target/release .work/ori-install .work/upstream
+		.work/ori-install/bin/git version'
+	;;
+diff)
+	in_container none 'python3 compat/diff/run.py --jobs "$JOBS" "$@"' "$@"
+	;;
+test)
+	test -e "$root/compat/manifest/linux.tsv" || die "the manifest has to be generated first"
+	test $# -gt 1 || check_load
+	in_container none '
+		lane=$1; shift
+		python3 compat/harness/run.py --impl ori --lane "$lane" --jobs "$JOBS" "$@"' "$@"
+	;;
+copy)
+	in_container none 'tar -cf - -C .work runs' | tar -xf - -C "$1"
+	;;
+*)
+	sed -n '2,/^set -eu/{/^#/s/^# \{0,1\}//p;}' "$0"
+	exit 129
+	;;
+esac

@@ -1,0 +1,47 @@
+set -e
+git init -q -b main srv
+cd srv
+git config pack.threads 1
+mkdir d && seq 1 200 >big && echo a >d/a && echo top >top && git add . && git commit -q -m c0
+for i in 1 2 3 4 5; do
+	echo $i >>big && echo $i >d/f$i && git add . && GIT_COMMITTER_DATE="$((1112911993 + i * 100000)) +0000" git commit -q -m c$i
+	git tag l$i
+done
+git tag -a -m annotated v1 l3
+git checkout -q -b side l2 && echo side >side && git add side && git commit -q -m side
+git update-ref refs/hidden/h side && git update-ref refs/namespaces/ns/refs/heads/x l1
+git update-ref refs/namespaces/ns/HEAD l2
+git checkout -q --detach && echo gone >gone && git add gone && git commit -q -m unreachable
+git rev-parse HEAD >../oid.gone && git checkout -q main
+echo loose | git hash-object -w --stdin >../oid.loose
+cd ..
+for i in main side v1 l1 l2 l3 l4 l5 main:top main~5; do
+	git -C srv rev-parse $i >oid.$(echo $i | tr -d ':~^{}')
+done
+git clone -q --bare --depth 2 "file://$PWD/srv" shallow
+git -C shallow rev-parse main~1 >oid.edge
+git init -q --bare void
+cat >lib <<'X'
+algo=$(git -C srv rev-parse --show-object-format)
+o () { cat oid.$1; }
+# Prints packets; numbers of up to three zeros stand for themselves.
+p () {
+	for l; do
+		case $l in
+		0000|0001|0002) printf $l ;;
+		*) printf '%04x%s\n' $((${#l} + 5)) "$l" ;;
+		esac
+	done
+}
+# A request of protocol version 2: v2 <repository> <packets>...
+v2 () {
+	r=$1; shift
+	p command=fetch "object-format=$algo" 0001 "$@" 0000 |
+		GIT_PROTOCOL=version=2 git upload-pack --stateless-rpc $r
+}
+# A request of version 0 to a stateless server.
+v0 () { r=$1; shift; p "$@" | git upload-pack --stateless-rpc $r; }
+# The same to a server that keeps the connection, without its advertisement.
+v0c () { r=$1; shift; p "$@" | git upload-pack $r | sed 1,/HEAD/d; }
+X
+rm -f */hooks/*.sample */.git/hooks/*.sample
