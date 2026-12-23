@@ -1,0 +1,32 @@
+cd r && git check-ignore
+cd r && git check-ignore -h
+cd r && git check-ignore a.o keep.o z ign ign/f ign/g d/x d/y.o d/e d/e/k d/e/l '#h' 'q"t' f.info f.g
+cd r && git check-ignore -v a.o keep.o z ign ign/f ign/g d/x d/y.o d/e d/e/k d/e/l '#h' 'q"t' f.info f.g
+cd r && git check-ignore -v -n a.o keep.o z ign d/x
+cd r && git check-ignore -n a.o
+cd r && git check-ignore t.o; git check-ignore --no-index t.o
+cd r && git check-ignore -v --no-index t.o z
+cd r && git check-ignore z
+cd r && git check-ignore -q a.o
+cd r && git check-ignore -q z
+cd r && git check-ignore -q a.o b.o
+cd r && git check-ignore -q -v a.o
+cd r && printf 'a.o\nz\n"q\\"t"\nd/x\n' | git check-ignore --stdin
+cd r && printf 'a.o\nz\n"q\\"t"\nd/x\n' | git check-ignore --stdin -v -n
+cd r && printf 'a.o\0z\0q"t\0' | git check-ignore --stdin -z
+cd r && printf 'a.o\0z\0q"t\0' | git check-ignore --stdin -z -v -n
+cd r && printf '"bad\n' | git check-ignore --stdin
+cd r && git check-ignore --stdin a.o
+cd r && git check-ignore -z a.o
+cd r && git check-ignore '' 
+cd r && git check-ignore . ./a.o d/../a.o
+cd r && git check-ignore ../x
+cd r && git check-ignore ':(icase)a.O'
+cd r && git check-ignore ign/ ign//f d/e/
+cd r && git check-ignore -v ign/
+cd r/d && git check-ignore -v x ../a.o e/l
+cd r && ln -s ign l && git check-ignore l/f
+cd r && git init -q s && touch s/a.o && git check-ignore s s/a.o
+cd r && git init -q s && git -C s -c maintenance.auto=false commit -q --allow-empty -m s && git add s && git check-ignore s/a.o
+cd r/.git && git check-ignore a.o
+cp -R r/.git b.git && git -C b.git config core.bare true && cd b.git && git check-ignore a.o

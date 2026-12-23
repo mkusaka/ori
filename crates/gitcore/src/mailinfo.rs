@@ -60,7 +60,7 @@ pub struct Mailinfo {
     /// Boundaries of the parts we are in, innermost last.
     content: Vec<Vec<u8>>,
     charset: Vec<u8>,
-    format_flowed: bool,
+    pub format_flowed: bool,
     delsp: bool,
     have_quoted_cr: bool,
     message_id: Option<Vec<u8>>,

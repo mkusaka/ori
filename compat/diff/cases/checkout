@@ -1,0 +1,303 @@
+git checkout
+git checkout side; git status --short; git reflog
+git checkout -q side
+git checkout -
+git checkout side; git checkout -; git checkout -; git checkout @{-1}
+git checkout side; git checkout main
+git checkout main
+git checkout side-up
+git checkout HEAD
+git checkout HEAD^
+git checkout HEAD^0; git checkout side^0; git checkout main
+git checkout base; echo x >x; git add x; git commit -q -m lost; git checkout main
+git checkout base; for i in 1 2 3 4 5 6; do git commit -q --allow-empty -m "lost $i"; done; git checkout side
+git checkout --detach
+git checkout --detach side
+git -c advice.detachedHead=false checkout side~0
+git checkout -q anno
+git checkout anno
+git checkout main^{tree}
+git checkout nosuch
+git checkout nosuch --
+git checkout -- nosuch
+git checkout nosuch other
+git checkout only
+git checkout only; git config --get-regexp 'branch.only'
+git checkout --no-guess only
+git -c checkout.guess=false checkout only
+git checkout only --
+git checkout origin/only
+git update-ref refs/remotes/second/only main; git config remote.second.url x; git config remote.second.fetch '+refs/heads/*:refs/remotes/second/*'; git checkout only
+git update-ref refs/remotes/second/only main; git config remote.second.url x; git config remote.second.fetch '+refs/heads/*:refs/remotes/second/*'; git -c checkout.defaultRemote=second checkout only
+echo f >only; git checkout only
+echo f >only; git checkout only --
+echo f >side; git checkout side
+echo f >side; git checkout side --
+echo f >side; git add side; git checkout -- side
+git checkout -b fresh; git reflog show fresh
+git checkout -b fresh side
+git checkout -b fresh main...side
+git checkout -b topic
+git checkout -B topic side
+git checkout -B topic; git reflog show topic
+git checkout -b fresh nosuch
+git checkout -b 'bad..name'
+git checkout -b HEAD
+git checkout -b fresh -t origin/only; git config --get-regexp 'branch.fresh'
+git checkout -b fresh --track=inherit side-up; git config --get-regexp 'branch.fresh'
+git checkout -b fresh --track=direct origin/only; git config --get-regexp 'branch.fresh'
+git checkout -b fresh --track=wrong origin/only
+git checkout -b fresh --no-track origin/only; git config --get-regexp 'branch.fresh'
+git -c branch.autosetuprebase=always checkout -b fresh origin/only; git config --get-regexp 'branch.fresh'
+git -c branch.autosetupmerge=simple checkout -b fresh origin/only; git config --get-regexp 'branch.fresh'
+git checkout -t origin/only; git config --get-regexp 'branch.only'
+git checkout -t side
+git checkout -t refs/heads/side
+git checkout -t origin
+git checkout -l -b fresh; git reflog show fresh
+git -c core.logAllRefUpdates=false checkout -b fresh; git reflog show fresh
+git -c core.logAllRefUpdates=false checkout -l -b fresh; git reflog show fresh
+git checkout --orphan fresh; git status --short; git symbolic-ref HEAD
+git checkout --orphan fresh side; git status --short
+git checkout --orphan topic
+git checkout --orphan fresh -b other
+git checkout --orphan fresh -t origin/only
+git checkout -b x -B y
+git checkout -b x --detach
+git checkout --detach -t origin/only
+git checkout -b x -- a
+git checkout --detach -- a
+git checkout -f -m side
+git checkout alone; ls
+git checkout alone; git checkout side; ls
+echo dirty >a; git checkout side; git status --short
+echo dirty >file; git checkout side
+echo dirty >file; echo d >a; echo n >new; git checkout side
+echo dirty >file; git checkout -f side; git status --short
+echo dirty >a; git add a; git checkout base
+echo dirty >a; git add a; git checkout -f base; git status --short
+echo n >new; git checkout side
+echo n >new; git checkout -f side
+echo n >new; git checkout --no-overwrite-ignore side
+echo new >.git/info/exclude; echo n >new; git checkout side
+echo new >.git/info/exclude; echo n >new; git checkout --no-overwrite-ignore side
+echo o >run.x; rm run; mkdir run; echo u >run/untracked; git checkout side
+sed 's/^20$/twenty/' file >t; mv t file; git checkout -m side; cat file; git ls-files -s
+sed 's/^5$/five local/' file >t; mv t file; git checkout -m side; cat file; git ls-files -s; git status --short
+sed 's/^5$/five local/' file >t; mv t file; git checkout --conflict=diff3 side; cat file
+sed 's/^5$/five local/' file >t; mv t file; git checkout --conflict=zdiff3 side; cat file
+sed 's/^5$/five local/' file >t; mv t file; git -c merge.conflictStyle=diff3 checkout -m side; cat file
+sed 's/^5$/five local/' file >t; mv t file; git checkout --conflict=other side
+echo n >n; git add n; sed 's/^5$/five local/' file >t; mv t file; git checkout -m side; git status --short
+git checkout -m side
+echo dirty >a; git checkout -m side
+rm a; git checkout side; git status --short
+rm file; git checkout side; git status --short
+rm file; git checkout -m side; git status --short
+cd ../merge; git checkout side
+cd ../merge; git checkout -f side; git status --short
+cd ../merge; git checkout -m side
+cd ../merge; git checkout main
+cd ../merge; git checkout -f; git status --short
+cd ../merge; git checkout file
+cd ../merge; git checkout -f file; cat file
+cd ../merge; git checkout --ours file; cat file; git ls-files -u
+cd ../merge; git checkout --theirs file; cat file; git ls-files -u
+cd ../merge; git checkout -2 file; cat file
+cd ../merge; git checkout -m file; cat file; git ls-files -u
+cd ../merge; git checkout --conflict=diff3 file; cat file
+cd ../merge; git checkout --conflict=zdiff3 -- file; cat file
+cd ../merge; git checkout --ours theirs-only
+cd ../merge; git checkout --theirs theirs-only; cat theirs-only
+cd ../merge; git checkout --ours ours-gone file a
+cd ../merge; git checkout -m ours-gone
+cd ../merge; git checkout -m theirs-only
+cd ../merge; git checkout HEAD file; git ls-files -s file
+cd ../merge; git checkout --ours HEAD file
+cd ../merge; git checkout --ours side
+cd ../merge; git checkout -m HEAD -- file
+cd ../merge; git checkout .
+cd ../merge; git restore file
+cd ../merge; git restore --ours file; cat file
+cd ../merge; git restore --theirs .; git status --short
+cd ../merge; git restore -m file; cat file
+cd ../merge; git restore --ignore-unmerged .; git status --short
+cd ../merge; git restore --conflict=diff3 file; cat file
+cd ../merge; git restore --staged file; git ls-files -s; cat file
+cd ../merge; git restore --staged --worktree .; git status --short
+cd ../merge; git restore --source=side --ours file
+cd ../merge; git restore --staged --ours file
+cd ../merge; git switch side
+cd ../merge; git switch -f side
+cd ../merge; git update-index --resolve-undo </dev/null; git add file; git checkout -m file; cat file; git ls-files -u
+cd ../merge; git add file theirs-only ours-gone 2>/dev/null; git restore -m file; git ls-files -u; cat file
+echo d >a; rm dir/one; git checkout a dir; git status --short
+echo d >a; git checkout -q a; cat a
+echo d >a; git checkout -- a; cat a
+echo d >a; git checkout .; git status --short
+git checkout side -- file new; git status --short; git diff --cached --stat
+git checkout side file; git status --short
+git checkout side -- .; git status --short
+git checkout --no-overlay side -- .; git status --short
+git checkout --no-overlay side -- dir; git status --short
+git checkout --overlay side -- dir; git status --short
+git checkout --no-overlay -- dir
+git checkout --no-overlay side
+git checkout -p --no-overlay side
+git checkout side -- nosuch
+git checkout side -- 'd*' 'nosuch*'
+git checkout -- 'f*' ':!file'
+git checkout -- .gitattributes lf.txt crlf.txt x.id; od -c lf.txt; cat x.id
+rm lf.txt x.id; git checkout -- lf.txt x.id; od -c lf.txt; cat x.id
+rm x.id; git checkout side -- x.id; cat x.id
+git checkout side; cat x.id; git checkout side^0; cat x.id
+printf 'a\nfile\n' >../l; echo d >a; echo d >file; git checkout --pathspec-from-file=../l; git status --short
+printf 'a\0file\0' >../l; echo d >a; echo d >file; git checkout --pathspec-from-file=../l --pathspec-file-nul side; git status --short
+printf 'a\n' | git checkout --pathspec-from-file=- side
+git checkout --pathspec-from-file=../l a
+git checkout --pathspec-file-nul a
+git checkout --pathspec-from-file=../l --patch
+git checkout --pathspec-from-file=../l --detach
+git add -N new2 2>&1; echo i >ita; git add -N ita; git checkout -- ita; git checkout side; git ls-files -s ita
+echo i >ita; git add -N ita; git checkout .; git ls-files -s ita; cat ita
+cd dir; git checkout side -- ../file one; git checkout ../file; pwd; git status --short
+cd dir/sub; git checkout alone; pwd; ls
+rm -rf dir; echo f >dir; git checkout -- dir; ls dir
+rm link; git checkout -- link; readlink link; git -c core.symlinks=false checkout side; cat link
+chmod -x run; git checkout -- run; ls -l run | cut -c1-10
+git update-index --skip-worktree a; rm a; git checkout -- a; git checkout side; git ls-files -v
+git update-index --skip-worktree a; rm a; git checkout --ignore-skip-worktree-bits -- a; cat a; git ls-files -v a
+git update-index --assume-unchanged a; echo d >a; git checkout side; git ls-files -v
+echo 'bare = true' >/dev/null; git clone -q --bare . ../b.git; cd ../b.git; git checkout main
+cd ..; git checkout main
+cd ../unborn; git checkout
+cd ../unborn; git checkout -b other; git symbolic-ref HEAD
+cd ../unborn; git checkout -b other main
+cd ../unborn; git checkout --orphan other; git symbolic-ref HEAD
+cd ../unborn; git checkout main
+cd ../unborn; git checkout --detach
+cd ../unborn; echo d >u; git checkout u; cat u
+cd ../unborn; git checkout HEAD -- u
+cd ../unborn; git switch -c other; git symbolic-ref HEAD
+cd ../unborn; git switch --orphan other; git symbolic-ref HEAD; git ls-files
+cd ../unborn; git restore --staged u
+cd ../unborn; git checkout -f
+cd ../sparse; git checkout side; git ls-files -t; ls sparse
+cd ../sparse; git checkout -- .; ls sparse
+cd ../sparse; git checkout -- sparse/out
+cd ../sparse; git checkout --ignore-skip-worktree-bits -- .; ls sparse; git ls-files -t
+cd ../sparse; git checkout side -- sparse/out/f
+cd ../sparse; git checkout alone; git checkout main; git ls-files -t
+cd ../cone; git ls-files --sparse -t; git checkout side; git ls-files --sparse -t; find . -name .git -prune -o -type f -print | sort
+cd ../cone; git checkout alone; git checkout main; git ls-files --sparse -t
+cd ../cone; git checkout side -- dir; git ls-files --sparse -t; git status --short
+cd ../cone; git checkout -- .; git ls-files --sparse -t
+cd ../cone; git restore --staged --source=side .; git ls-files --sparse -t
+cd ../cone; git checkout -b fresh; git ls-files --sparse -t
+cd ../cone; echo d >file; git checkout -m side; git ls-files --sparse -t
+cd ../super; git checkout sub1; git status --short; git submodule--helper status 2>/dev/null; cat sub/f
+cd ../super; git checkout --recurse-submodules sub1; git status --short; ls sub; git -C sub rev-parse HEAD
+cd ../super; git checkout --recurse-submodules none; ls; git status --short
+cd ../super; git checkout --recurse-submodules none; git checkout --recurse-submodules sub2; ls sub; git status --short
+cd ../super; git checkout none; ls; git status --short
+cd ../super; echo d >sub/f; git checkout --recurse-submodules sub1
+cd ../super; echo d >sub/f; git checkout --recurse-submodules -f sub1; ls sub
+cd ../super; git -c submodule.recurse=true checkout sub1; ls sub
+cd ../super; git -c submodule.recurse=true checkout --no-recurse-submodules sub1; ls sub
+cd ../super; git -C sub checkout -q s1; git restore sub; git -C sub rev-parse HEAD
+cd ../super; git -C sub checkout -q s1; git restore --recurse-submodules sub; git -C sub rev-parse HEAD
+cd ../super; git -C sub checkout -q s1; git checkout --recurse-submodules .; ls sub
+cd ../super; git -C sub checkout -q s1; git checkout
+printf '#!/bin/sh\necho hook "$@"\nexit 3\n' >.git/hooks/post-checkout; chmod +x .git/hooks/post-checkout; git checkout side; echo $?; git checkout -- file; echo $?; git checkout -b n; echo $?
+mkdir .git/rebase-merge; git checkout side
+mkdir .git/rebase-merge; git switch side
+mkdir .git/rebase-apply; git switch side
+mkdir .git/rebase-apply; git switch --ignore-other-worktrees side
+git rev-parse side >.git/MERGE_HEAD; git switch side
+git rev-parse side >.git/MERGE_HEAD; git checkout side; ls .git
+git rev-parse side >.git/CHERRY_PICK_HEAD; git checkout side; ls .git
+git rev-parse side >.git/REVERT_HEAD; git switch side
+git rev-parse side >.git/MERGE_HEAD; git switch -c n
+git rev-parse side >.git/MERGE_HEAD; git switch --discard-changes side; ls .git
+echo main >.git/BISECT_START; git switch side
+echo main >.git/BISECT_LOG; git switch side
+echo main >.git/BISECT_LOG; git checkout side
+echo x >.git/MERGE_MSG; echo x >.git/SQUASH_MSG; git checkout -b n; ls .git
+echo x >.git/MERGE_MSG; echo x >.git/SQUASH_MSG; git checkout side; ls .git
+touch .git/index.lock; git checkout side
+touch .git/index.lock; git checkout -- a
+touch .git/index.lock; git checkout -b n
+printf garbage >.git/index; git checkout side
+printf garbage >.git/index; git checkout -f side
+git update-ref refs/heads/HEAD main; git checkout side
+git tag side main; git checkout side
+git tag side main; git checkout heads/side; git symbolic-ref HEAD
+git switch side
+git switch -q side
+git switch -
+git switch
+git switch nosuch
+git switch base
+git switch --detach base
+git switch -d
+git switch HEAD
+git switch origin/only
+git switch only
+git switch --no-guess only
+git switch side a
+git switch side -- a
+git switch -c fresh side
+git switch -c topic
+git switch -C topic side
+git switch --orphan fresh; ls; git status --short
+git switch --orphan fresh side
+echo d >a; git switch --orphan fresh
+echo d >a; git switch --discard-changes --orphan fresh; ls
+echo d >file; git switch side
+echo d >file; git switch -f side
+echo d >file; git switch --discard-changes side
+sed 's/^5$/five local/' file >t; mv t file; git switch -m side; cat file
+sed 's/^5$/five local/' file >t; mv t file; git switch --conflict=zdiff3 side; cat file
+git switch -t origin/only
+git switch -b x
+git switch --bad
+git restore
+git restore nosuch
+git restore .
+git restore --staged
+echo d >a; git restore a; cat a
+echo d >a; git add a; git restore --staged a; git status --short
+echo d >a; git add a; git restore --staged --worktree a; git status --short
+echo d >a; git add a; git restore a; git status --short
+echo d >a; git add a; git restore -SW .; git status --short
+git restore --source=side .; git status --short
+git restore -s side -S .; git status --short
+git restore -s side -S -W .; git status --short
+git restore --overlay -s side -SW .; git status --short
+git restore --no-overlay -s side dir; git status --short
+git restore -s main...side file; git status --short
+git restore -s nosuch file
+git restore -s side
+git restore -s side^{tree} a; git status --short
+git restore --progress a
+git restore --ours --theirs a
+git restore --ours -m a
+git restore -p --ours a
+echo n >n; git add n; git restore --staged n; git status --short
+echo n >n; git add n; git restore --staged --worktree n; git status --short
+rm a; git rm -q --cached file; git restore --staged .; git status --short
+printf 'a\nfile\n' >../l; echo d >a; echo d >file; git restore --pathspec-from-file=../l; git status --short
+git -c core.splitIndex=true checkout side; git checkout main; git status --short
+git -c core.untrackedCache=true checkout side; git checkout main; git status --short
+git -c core.fsmonitor=false checkout side; git status --short
+printf '#!/bin/sh\nprintf "tok\\0/\\0"\n' >.git/hooks/fsm; chmod +x .git/hooks/fsm; git config core.fsmonitor .git/hooks/fsm; git update-index --fsmonitor; git checkout side; git status --short; git checkout main; git status --short; git ls-files -f
+git -c checkout.workers=4 -c checkout.thresholdForParallelism=1 checkout side; git status --short
+git checkout --progress side 2>&1 | tr '\r' '\n' | tail -3
+GIT_TRACE2_EVENT=/dev/null git checkout side
+git checkout -h
+git switch -h
+git restore -h
+git checkout --unified=3 a
+git checkout --inter-hunk-context=3 a
+git checkout -p --unified=-2 a
+git -c core.quotePath=false checkout side 2>&1; git diff --stat main

@@ -1,0 +1,54 @@
+cd r && git clean; ls -R
+cd r && git clean -h
+cd r && git clean -n
+cd r && git clean -f; ls -R
+cd r && git clean -fd; ls -R
+cd r && git clean -ndq
+cd r && git clean -fdq; ls -R
+cd r && git clean -fdx; ls -R
+cd r && git clean -fdX; ls -R
+cd r && git clean -fX; ls -R
+cd r && git clean -ndx
+cd r && git clean -xX
+cd r && git clean -ffd; ls -R
+cd r && git clean -ffdx; ls -R
+cd r && git clean -fd -e u -e '*.o'; ls -R
+cd r && git clean -fdx -e '*.o'; ls -R
+cd r && git clean -f u; ls -R
+cd r && git clean -f n; ls -R
+cd r && git clean -f n/m/f mix; ls -R
+cd r && git clean -f -- '*u'; ls -R
+cd r && git clean -f nope
+cd r && git clean -f t d; ls -R
+cd r/d && git clean -f; ls -R ..
+cd r/d && git clean -nd ..
+cd r/d && git clean -fd ../n; ls -R ..
+cd r && git clean -n ':!u'
+cd r && git clean -nd ':!n'
+cd r && git -c clean.requireForce=false clean; ls -R
+cd r && git -c clean.requireForce=true clean
+cd r && git clean --no-force -n
+cd r && chmod 555 n/m && git clean -fd; ls -R; chmod 755 n/m
+cd r && chmod 555 n && git clean -fd n mix; chmod 755 n
+cd r && git -c color.ui=always clean -nd
+cd r && git -c color.interactive=always clean -id </dev/null; ls -R
+cd r && printf 'c\n' | git clean -id; ls -R
+cd r && printf 'clean\n' | git clean -i; ls -R
+cd r && printf '1\n' | git clean -idx; ls -R
+cd r && printf 'q\n' | git clean -id; ls -R
+cd r && printf 'h\nq\n' | git clean -id
+cd r && printf '?\n5\n' | git clean -id
+cd r && printf 'zzz\n9\nq\n' | git clean -id
+cd r && printf 'f\nu*\n\nc\n' | git clean -id; ls -R
+cd r && printf 'f\n!u n/ foo\n\nq\n' | git clean -id
+cd r && printf 's\n1\n\nc\n' | git clean -id; ls -R
+cd r && printf 's\n1-3 -2\n\nc\n' | git clean -id; ls -R
+cd r && printf 's\n*\n-1,2\n\nc\n' | git clean -id; ls -R
+cd r && printf 's\n?\nu\nzz\n4-\n\nc\n' | git clean -id; ls -R
+cd r && printf 's\n\nc\n' | git clean -id; ls -R
+cd r && printf 'a\ny\nn\nyes\n\n' | git clean -id; ls -R
+cd r && printf 'a\ny' | git clean -id; ls -R
+cd r && git -c column.clean=always clean -id </dev/null
+cd r && git -c column.ui=always,plain clean -id </dev/null
+cd r && git clean -i nope
+cd r && git clean -i u </dev/null

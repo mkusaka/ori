@@ -60,7 +60,8 @@ use message::*;
 use pick::*;
 use todo::*;
 
-pub use commit::read_author_script;
+pub use commit::{AuthorScript, read_author_script};
+pub use message::sequencer_format_revert_message;
 pub use opts::*;
 pub use pick::REBASE_RESOLVEMSG;
 pub use run::{

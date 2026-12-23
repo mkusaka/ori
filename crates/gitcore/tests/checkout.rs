@@ -432,7 +432,14 @@ fn random_merges(name: &str, format: &str, seed: u64, sparse: &[&str], sparse_in
                         }
                     }
                     2 => _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir_all(&path)),
-                    3 => _ = repo.run("git", &["add", "-A"], &[], b""),
+                    3 => {
+                        // Upstream adds a file again, and so invalidates the trees above
+                        // it, if the index is of the same second.
+                        let time = SystemTime::now() + Duration::from_secs(10);
+                        let index = File::options().append(true).open(repo.dir.join(".git/index")).unwrap();
+                        index.set_times(FileTimes::new().set_modified(time)).unwrap();
+                        repo.run("git", &["add", "-A"], &[], b"");
+                    }
                     4 => _ = repo.run("git", &["update-index", "--force-remove", name], &[], b""),
                     _ => {
                         let line = format!("0 {} 0\t{name}\n", "0".repeat(blobs[0].len()));
