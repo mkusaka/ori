@@ -49,7 +49,7 @@ pub(super) fn cstr(s: &[u8]) -> &[u8] {
 /// A zeroed buffer whose size is not trusted.
 pub(super) fn try_zeroed(len: usize) -> Result<Vec<u8>> {
     let mut v = Vec::new();
-    v.try_reserve_exact(len).map_err(|_| Error::OutOfMemory)?;
+    crate::wrapper::may_run_out_of_memory(|| v.try_reserve_exact(len)).map_err(|_| Error::OutOfMemory)?;
     v.resize(len, 0);
     Ok(v)
 }

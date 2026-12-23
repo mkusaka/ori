@@ -2,7 +2,7 @@
 # Some of them have no place of an error or a file operation, and so no line in that table.
 # file	function	status	note
 builtin/commit-graph.c	cmd_commit_graph_verify	fixed	exit status: an incomplete chain is or-ed to the status of the verification
-builtin/gc.c	lock_repo_for_gc	differs	stats gc.pid by path instead of the opened file; the pid must be UTF-8 and fit
+builtin/gc.c	lock_repo_for_gc	fixed	gc.pid was stat by path instead of the opened file; the pid had to be UTF-8 and fit
 builtin/index-pack.c	repack_local_links	fixed	the objects were sent sorted; now in the order of the hash table (6659234)
 builtin/pack-objects.c	add_objects_by_path	fixed	island marks were also propagated from excluded commits
 builtin/pack-objects.c	drop_reused_delta	differs	C treats the index of an external base as an index of an object
@@ -37,7 +37,7 @@ refs/files-backend.c	files_transaction_finish	fixed	the options for writing refe
 refs/files-backend.c	files_transaction_finish_initial	differs	if committing the packed transaction fails, ori unlocks packed-refs at once; C leaves the lock to the exit handler
 refs/packed-backend.c	write_with_updates	differs	C passes the position in the sorted list to ref_transaction_maybe_set_rejected() instead of the index of the update; not reachable, the files backend never gives such updates an old value
 refs/ref-cache.c	cache_ref_iterator_seek	differs	an empty store ends the walk; C reads the entry before the first one
-refs/reftable-backend.c	reftable_be_fsck	differs	C ignores that its iterator could not be set up and reports no error; ori reports "could not read record"
+refs/reftable-backend.c	reftable_be_fsck	fixed	reported a table that C misses: "could not read record"
 refs/reftable-backend.c	reftable_ref_iterator_advance	differs	C keeps the target of a symbolic reference that it skipped and reports it for the next reference; ori clears it
 reftable/block.c	reftable_block_init	differs	an offset behind the end of the file is a format error; C reads through a null pointer
 reftable/record.c	reftable_obj_record_decode	differs	a count larger than the rest of the block is refused before the allocation

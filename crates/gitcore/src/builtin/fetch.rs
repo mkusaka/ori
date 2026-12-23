@@ -1638,7 +1638,7 @@ impl Fetch {
             argv.push(b"--end-of-options".to_vec());
             let opts = RunProcessParallelOpts {
                 tr2_category: Some("fetch"),
-                tr2_label: Some("parallel/fetch"),
+                tr2_label: Some(b"parallel/fetch"),
                 processes: max_children as usize,
                 ungroup: false,
             };

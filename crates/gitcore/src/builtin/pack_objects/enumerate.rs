@@ -319,6 +319,7 @@ impl Packer {
         let mut packs: StrMap<StdinPackInfo> = StrMap::new();
         let mut buf = Vec::new();
         while strbuf::getline(&mut buf, &mut stdin()) {
+            let buf = strbuf::until_nul(&buf);
             let kind = match buf.first() {
                 None => continue,
                 Some(b'^') => STDIN_PACK_EXCLUDE_CLOSED,
@@ -542,12 +543,13 @@ impl Packer {
         let mut twice = Vec::new();
         let mut buf = Vec::new();
         while strbuf::getline(&mut buf, &mut stdin()) {
-            if let Some(name) = buf.strip_prefix(b"-") {
+            let name = strbuf::until_nul(&buf);
+            if let Some(name) = name.strip_prefix(b"-") {
                 if discard_packs.insert(name.to_vec(), None).is_some() {
                     twice.push(name.to_vec());
                 }
-            } else if !buf.is_empty() && fresh_packs.insert(buf.clone(), None).is_some() {
-                twice.push(buf.clone());
+            } else if !buf.is_empty() && fresh_packs.insert(name.to_vec(), None).is_some() {
+                twice.push(name.to_vec());
             }
         }
 

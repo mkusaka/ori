@@ -53,12 +53,17 @@ pub fn checkout_fast_forward(
     if r.hold_locked_index(&mut lock_file, LOCK_REPORT_ON_ERROR) < 0 {
         return -1;
     }
-    let trees = [head, remote].map(|oid| parse_tree_indirect(r, oid).filter(|t| t.parse(r) >= 0)?.buffer());
-    let [Some(head_buf), Some(remote_buf)] = &trees else {
+    let trees = || {
+        let head = parse_tree_indirect(r, head)?;
+        let remote = parse_tree_indirect(r, remote)?;
+        let head = (head.parse(r) >= 0).then(|| head.buffer())??;
+        Some((head, (remote.parse(r) >= 0).then(|| remote.buffer())??))
+    };
+    let Some((head_buf, remote_buf)) = trees() else {
         lock_file.rollback();
         return -1;
     };
-    let t = [TreeDesc::new(r.hash_algo(), head_buf), TreeDesc::new(r.hash_algo(), remote_buf)];
+    let t = [TreeDesc::new(r.hash_algo(), &head_buf), TreeDesc::new(r.hash_algo(), &remote_buf)];
 
     let mut opts = UnpackTreesOptions::new(r.index());
     opts.preserve_ignored = !overwrite_ignore;
@@ -102,5 +107,8 @@ pub fn read_merge_labels(r: &'static Repository) -> Option<[Vec<u8>; 3]> {
     let mut fp = fopen_read(git_path_merge_labels(r))?;
     let mut labels = [const { Vec::new() }; 3];
     // We ignore any trailing lines
-    labels.iter_mut().all(|label| strbuf::getline(label, &mut fp)).then_some(labels)
+    labels
+        .iter_mut()
+        .all(|label| strbuf::getline(label, &mut fp))
+        .then(|| labels.map(|l| strbuf::until_nul(&l).to_vec()))
 }

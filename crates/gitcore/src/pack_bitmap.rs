@@ -503,13 +503,11 @@ impl BitmapIndex {
         let mut stored = self.stored.borrow_mut();
         let at = stored.len();
         stored.push(StoredBitmap { root: Rc::new(root), xor, map_pos });
-        let mut bitmaps = self.bitmaps.borrow_mut();
         // There shouldn't be duplicated commits in the index.
-        if bitmaps.contains_key(oid) {
+        if self.bitmaps.borrow_mut().insert(*oid, at).is_some() {
             error!("duplicate entry in bitmap index: '{}'", oid);
             return None;
         }
-        bitmaps.insert(*oid, at);
         Some(at)
     }
 

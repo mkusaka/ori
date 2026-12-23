@@ -114,7 +114,7 @@ impl IndexState {
                     let progress = pd.as_ref().map(|_| sender.clone());
                     Builder::new()
                         .spawn_scoped(s, move || preload_thread(data, start..nr.min(start + work), progress))
-                        .unwrap_or_else(|e| die!("unable to create threaded lstat: {}", e))
+                        .unwrap_or_else(|e| die!("unable to create threaded lstat: {}", crate::usage::io_strerror(&e)))
                 })
                 .collect();
             drop(sender);

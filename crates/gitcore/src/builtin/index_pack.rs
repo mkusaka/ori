@@ -32,7 +32,7 @@ use crate::stdio::Stream;
 use crate::strbuf::{self, humanise_bytes, skip_to_optional_arg};
 use crate::thread_utils::online_cpus;
 use crate::tree_walk::TreeDesc;
-use crate::usage::{b, errno, show_usage_if_asked, strerror};
+use crate::usage::{b, errno, io_strerror, show_usage_if_asked};
 use crate::wrapper::*;
 use crate::write_or_die::{fsync_component_or_die, write_or_die};
 use std::collections::BTreeMap;
@@ -903,8 +903,8 @@ fn parse_pack_objects<'a>(
     let nr_objects = input.parse_pack_header();
     // This is signed in upstream, so that it runs out of memory.
     let mut objects: Vec<ObjectEntry> = Vec::new();
-    if nr_objects as i32 >= 0 && objects.try_reserve_exact(nr_objects as usize + 1).is_ok() {
-    } else {
+    let reserve = || nr_objects as i32 >= 0 && objects.try_reserve_exact(nr_objects as usize + 1).is_ok();
+    if !may_run_out_of_memory(reserve) {
         die!("Out of memory, calloc failed");
     }
     let (mut ofs_deltas, mut ref_deltas, mut delayed) = (Vec::new(), Vec::new(), Vec::new());
@@ -997,7 +997,7 @@ fn resolve_deltas(r: &'static Repository, resolver: &mut Resolver<'_>, opts: &Op
         std::thread::scope(|s| {
             for _ in 0..opts.nr_threads {
                 if let Err(err) = std::thread::Builder::new().spawn_scoped(s, || resolver.second_pass()) {
-                    die!("unable to create thread: {}", strerror(err.raw_os_error().unwrap_or(libc::EAGAIN)));
+                    die!("unable to create thread: {}", io_strerror(&err));
                 }
             }
         });

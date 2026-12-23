@@ -191,7 +191,7 @@ impl NameHash {
                     let range = start..cache.len().min(start + nr_each);
                     Builder::new()
                         .spawn_scoped(s, move || lazy_dir_thread_proc(names, range))
-                        .unwrap_or_else(|e| die!("unable to create lazy_dir thread: {}", e))
+                        .unwrap_or_else(|e| die!("unable to create lazy_dir thread: {}", crate::usage::io_strerror(&e)))
                 })
                 .collect();
             threads.into_iter().map(|t| t.join().unwrap_or_else(|_| die!("unable to join lazy_dir_thread"))).collect()

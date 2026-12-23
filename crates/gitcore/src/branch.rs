@@ -541,9 +541,9 @@ fn submodule_create_branch(
     let mut out = Vec::new();
     strbuf::add_lines(&mut out, &xstrfmt!("submodule '{}': ", b(submodule_name(submodule))), &child_err);
     if ret != 0 {
-        eprintf!("{}", b(&out));
+        eprintf!("{}", b(strbuf::until_nul(&out)));
     } else {
-        printf!("{}", b(&out));
+        printf!("{}", b(strbuf::until_nul(&out)));
     }
     ret
 }

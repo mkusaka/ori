@@ -31,7 +31,7 @@ use crate::submodule_config::{gitmodules_config_oid, repo_read_gitmodules};
 use crate::tag::deref_tag;
 use crate::thread_utils::online_cpus;
 use crate::tree_walk::{Interesting, TreeDesc, tree_entry_interesting};
-use crate::usage::b;
+use crate::usage::{b, io_strerror};
 use crate::wrapper::{fopen_read, s_isreg};
 use crate::write_or_die::write_or_die;
 use crate::{stdio, strbuf};
@@ -152,10 +152,9 @@ impl Threads {
                 }
                 hit
             };
-            std::thread::Builder::new().spawn(run).unwrap_or_else(|err| {
-                let err = crate::usage::strerror(err.raw_os_error().unwrap_or(0));
-                die!("grep: failed to create thread: {}", err)
-            })
+            std::thread::Builder::new()
+                .spawn(run)
+                .unwrap_or_else(|err| die!("grep: failed to create thread: {}", io_strerror(&err)))
         };
         let handles = (0..num_threads).map(start).collect();
         Threads { shared, handles }

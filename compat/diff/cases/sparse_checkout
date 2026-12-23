@@ -65,3 +65,4 @@ cd r && mkdir -p .git/info && touch .git/info/sparse-checkout.lock && git sparse
 cd unborn && git sparse-checkout init && cat .git/info/sparse-checkout && git config --worktree -l
 cd unborn && git sparse-checkout set a && cat .git/info/sparse-checkout
 cp -R r/.git b.git && git -C b.git config core.bare true && cd b.git && git sparse-checkout list
+cd r && git sparse-checkout set d && echo '* filter=x' >.git/info/attributes && git config filter.x.smudge 'rm -f .git/index.lock; cat' && git sparse-checkout add a; echo $?; git status -s; cat .git/info/sparse-checkout

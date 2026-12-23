@@ -492,7 +492,7 @@ pub fn run_hooks_opt(r: Option<&'static Repository>, hook_name: impl AsRef<[u8]>
     let mut tasks = HookTasks { rc: 0, hook_name, hooks: hook_list.into_iter(), options: &options };
     let opts = RunProcessParallelOpts {
         tr2_category: Some("hook"),
-        tr2_label: Some(&String::from_utf8_lossy(hook_name)),
+        tr2_label: Some(hook_name),
         processes: jobs as usize,
         ungroup: jobs == 1,
     };
