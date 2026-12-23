@@ -47,7 +47,7 @@ make_image () {
 		./rust/install.sh --prefix=/usr/local --components=rustc,cargo,rust-std-aarch64-unknown-linux-gnu
 		rm -rf rust rust.tar.xz
 		EOF
-	} | limactl shell --workdir / "$vm" sudo sh -s
+	} | limactl shell --workdir / "$vm" sudo sh -c 'cat >/root/setup.sh && sh /root/setup.sh </dev/null'
 	in_container none '
 		rustc --version; python3 --version; nproc
 		if command -v git; then echo >&2 "there is another Git"; exit 1; fi'
