@@ -2,7 +2,7 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    add, apply, archive, bisect, blame, branch, bugreport, bundle, cat_file, check_mailmap, check_ref_format,
+    add, apply, archive, backfill, bisect, blame, branch, bugreport, bundle, cat_file, check_mailmap, check_ref_format,
     checkout_index, checkout_worker, clone, column, commit, commit_graph, commit_tree, config, count_objects,
     credential, credential_cache, credential_cache_daemon, credential_store, diagnose, diff, diff_files, diff_index,
     diff_pairs, diff_tree, difftool, fetch, fetch_pack, fmt_merge_msg, for_each_ref, for_each_repo, fsck,
@@ -10,8 +10,8 @@ use crate::builtin::{
     interpret_trailers, last_modified, log, ls_files, ls_remote, ls_tree, mailinfo, mailsplit, merge, merge_base,
     merge_file, merge_index, merge_ours, merge_recursive, merge_tree, mktag, mktree, multi_pack_index, name_rev, notes,
     pack_objects, pack_redundant, pack_refs, patch_id, prune, prune_packed, pull, push, range_diff, read_tree, rebase,
-    receive_pack, reflog, refs, remote, remote_ext, remote_fd, repack, replace, rerere, rev_list, rev_parse, revert,
-    send_pack, shortlog, show_index, show_ref, stripspace, symbolic_ref, tag, unpack_file, unpack_objects,
+    receive_pack, reflog, refs, remote, remote_ext, remote_fd, repack, replace, repo, rerere, rev_list, rev_parse,
+    revert, send_pack, shortlog, show_index, show_ref, stripspace, symbolic_ref, tag, unpack_file, unpack_objects,
     update_index, update_ref, update_server_info, upload_archive, upload_pack, url_parse, var, verify_commit,
     verify_pack, verify_tag, write_tree,
 };
@@ -400,7 +400,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("annotate", Some(blame::cmd_blame), RUN_SETUP),
     cmd("apply", Some(apply::cmd_apply), RUN_SETUP_GENTLY),
     cmd("archive", Some(archive::cmd_archive), RUN_SETUP_GENTLY),
-    cmd("backfill", None, RUN_SETUP),
+    cmd("backfill", Some(backfill::cmd_backfill), RUN_SETUP),
     cmd("bisect", Some(bisect::cmd_bisect), RUN_SETUP),
     cmd("blame", Some(blame::cmd_blame), RUN_SETUP),
     cmd("branch", Some(branch::cmd_branch), RUN_SETUP | DELAY_PAGER_CONFIG),
@@ -504,7 +504,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("repack", Some(repack::cmd_repack), RUN_SETUP),
     cmd("replace", Some(replace::cmd_replace), RUN_SETUP),
     cmd("replay", None, RUN_SETUP),
-    cmd("repo", None, RUN_SETUP),
+    cmd("repo", Some(repo::cmd_repo), RUN_SETUP),
     cmd("rerere", Some(rerere::cmd_rerere), RUN_SETUP),
     cmd("reset", None, RUN_SETUP),
     cmd("restore", None, RUN_SETUP | NEED_WORK_TREE),

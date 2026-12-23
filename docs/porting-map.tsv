@@ -435,3 +435,5 @@ builtin/remote-ext.c	gitcore::builtin::remote_ext	ported
 builtin/remote-fd.c	gitcore::builtin::remote_fd	ported
 rebase.c	gitcore::rebase	ported
 builtin/add.c	gitcore::builtin::add	partial (--interactive and --patch need add-interactive.c)
+builtin/backfill.c	gitcore::builtin::backfill	ported
+builtin/repo.c	gitcore::builtin::repo	ported
