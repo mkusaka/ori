@@ -104,6 +104,9 @@ fn respond(request: &Request, root: &Path, count: usize) -> Vec<u8> {
         "limited-now" if count < 2 => response("429 Slow down", &["Retry-After: 3", "Retry-After: 0 "], b""),
         "limited-date" if count < 2 => response("429 Slow down", &["Retry-After: Fri, 31 Dec 1999 23:59:59 GMT"], b""),
         "limited-default" if count < 1 => response("429 Slow down", &[], b""),
+        "limited-twice" if count < 2 => response("429 Slow down", &[], b""),
+        "limited-zeros" if count < 2 => response("429 Slow down", &["Retry-After: 000"], b""),
+        "limited-invalid" if count < 1 => response("429 Slow down", &["Retry-After: soon"], b""),
         "truncated" => b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort".to_vec(),
         "cookies" => {
             let refs = std::fs::read(root.join(file)).unwrap_or_default();
@@ -432,6 +435,25 @@ fn retries() {
     ] {
         let url = format!("http://127.0.0.1:$PORT/{behavior}");
         test.compare(&case!(url: &url, config: config));
+    }
+    let retries = ("GIT_HTTP_MAX_RETRIES", "3");
+    let one = ("GIT_HTTP_RETRY_AFTER", "1");
+    for (behavior, env) in [
+        ("limited-twice", &[retries, one][..]),
+        ("limited-twice", &[retries, one, ("GIT_HTTP_MAX_RETRY_TIME", "1")]),
+        ("limited-twice", &[retries, ("GIT_HTTP_RETRY_AFTER", "0")]),
+        ("limited-twice", &[retries, ("GIT_HTTP_RETRY_AFTER", "3"), ("GIT_HTTP_MAX_RETRY_TIME", "2")]),
+        ("limited-twice", &[("GIT_HTTP_MAX_RETRIES", "0")]),
+        ("limited-twice", &[("GIT_HTTP_MAX_RETRIES", "-1")]),
+        ("limited-twice", &[("GIT_HTTP_MAX_RETRIES", "x"), one]),
+        ("limited-zeros", &[retries]),
+        ("limited-invalid", &[retries, one]),
+        ("limited-now", &[retries, ("GIT_HTTP_RETRY_STATUS_CODES", "503")]),
+        ("busy", &[("GIT_HTTP_MAX_RETRIES", "2"), ("GIT_HTTP_RETRY_STATUS_CODES", "429, 503")]),
+    ] {
+        let url = format!("http://127.0.0.1:$PORT/{behavior}");
+        let config = &["[http] maxRetries = 1", "[http] retryAfter = 2", "[http] maxRetryTime = 4"];
+        test.compare(&case!(url: &url, config: config, env: env));
     }
     // The environment is stronger, and the events tell what happened.
     let env = &[("GIT_HTTP_MAX_RETRIES", "2"), ("GIT_TRACE2_EVENT", "$ROOT/events"), ("GIT_TRACE2_EVENT_NESTING", "9")];
