@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Interrupts commands of ori and of upstream Git, and makes system calls fail.
 
-usage: run.py [--ori DIR] [--upstream DIR] [--jobs N] [--every N] [--faults LIST] [-v] [scenarios...]
+usage: run.py [--ori DIR] [--upstream DIR] [--jobs N] [--every N] [--faults LIST] [--formats LIST] [--hash ALGORITHM] [-v] [scenarios...]
        run.py --controls
        run.py --parallel [--seconds N]
+       run.py --children [--jobs N] [-v] [cases...]
 
 Every scenario is one command in a prepared repository. interpose.c numbers the
 steps of the command and its children: each creation, renaming, linking,
@@ -27,8 +28,13 @@ truncation, writing, syncing and removal of a file in a directory "*.git".
 --controls runs programs that make a known mistake, which must be found, and a
 correct one. --parallel runs writers at the same time: no successful commit may
 be lost, and nothing may fail for another reason than a lock.
+--children sends SIGTERM, SIGINT and SIGHUP while the command waits for a child
+(a hook, an editor, a pager, ssh, an HTTP server that does not answer), to the
+command alone or to its process group as a terminal does. The exit status,
+whether the command and the child go on, messages, files and references must be
+equal.
 """
-import argparse, collections, concurrent.futures as cf, os, re, shutil, signal, struct, subprocess, sys, tempfile, time
+import argparse, collections, concurrent.futures as cf, os, pty, re, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -84,6 +90,43 @@ SCENARIOS = {
              "push -q origin main side:new v1 :o1", ("other.git",)),
 }
 STDIN = {"update-refs": "create refs/heads/a main\nupdate refs/heads/side main\ndelete refs/heads/gone\ncreate refs/heads/b main\n"}
+HOOK = "mkdir -p .git/hooks; cp child .git/hooks/%s\n"
+SSH = "git config remote.origin.url host:$PWD/other.git\n"
+TOPIC = BASE + "git commit -q -a -m three; git checkout -q side\n"
+PUSH = SCENARIOS["push"][0]
+PACK = {"GIT_TRACE2": "0"}
+# A child that waits: setup, command, environment. "./child" says that it runs.
+CHILDREN = {
+    "alias": (BASE, "-c alias.x=!./child x", {}),
+    "pager": (BASE, "-c core.pager=./child -c pager.log=true -p log", {"GIT_PAGER": "./child"}),
+    "filter": (BASE + "mkdir -p .git/info; echo 'f2 filter=x' >.git/info/attributes; git config filter.x.smudge ./child; git config filter.x.clean cat\n", "checkout -q -f side", {}),
+    "commit-pre-commit": (BASE + HOOK % "pre-commit", "commit -q -a -m three", {}),
+    "commit-editor": (BASE, "commit -q -a", {"GIT_EDITOR": "./child"}),
+    "commit-msg": (BASE + HOOK % "commit-msg", "commit -q -a -m three", {}),
+    "commit-transaction": (BASE + HOOK % "reference-transaction", "commit -q -a -m three", {}),
+    "commit-post-commit": (BASE + HOOK % "post-commit", "commit -q -a -m three", {}),
+    "commit-sign": (BASE, "-c gpg.program=./child commit -q -a -S -m three", {}),
+    "merge-editor": (BASE + "git commit -q -a -m three\n", "merge -q --edit side", {"GIT_EDITOR": "./child"}),
+    "rebase-exec": (TOPIC, "rebase -q -x ./child main", {}),
+    "rebase-sequence": (TOPIC, "rebase -q -i main", {"GIT_SEQUENCE_EDITOR": "./child"}),
+    "rebase-reword": (TOPIC, "rebase -q -i main", {"GIT_SEQUENCE_EDITOR": "sed -i.bak s/^pick/reword/", "GIT_EDITOR": "./child"}),
+    "rebase-pre-rebase": (TOPIC + HOOK % "pre-rebase", "rebase -q main", {}),
+    "rebase-pre-commit": (TOPIC + HOOK % "post-commit", "rebase -q main", {}),
+    "rebase-apply": (TOPIC + HOOK % "applypatch-msg", "rebase -q --apply main", {}),
+    "rebase-post-rewrite": (TOPIC + HOOK % "post-rewrite", "rebase -q main", {}),
+    "fetch-ssh": (OTHER + SSH, "fetch -q", {"GIT_SSH_COMMAND": "./child"}),
+    "fetch-pack": (OTHER, "fetch -q", PACK),
+    "fetch-http": (OTHER, "fetch -q http://HTTP/r main", {}),
+    "fetch-transaction": (OTHER + HOOK % "reference-transaction", "fetch -q", {}),
+    "push-ssh": (PUSH + SSH, "push -q origin main", {"GIT_SSH_COMMAND": "./child"}),
+    "push-pre-push": (PUSH + HOOK % "pre-push", "push -q origin main", {}),
+    "push-pre-receive": (PUSH + "mkdir -p other.git/hooks; cp child other.git/hooks/pre-receive\n", "push -q origin main", {}),
+    "push-http": (PUSH, "push -q http://HTTP/r main", {}),
+    "clone-ssh": (OTHER, "clone -q host:other.git new", {"GIT_SSH_COMMAND": "./child"}),
+    "clone-pack": (OTHER, "clone -q --no-local other.git new", PACK),
+    "clone-http": (OTHER, "clone -q http://HTTP/r new", {}),
+    "clone-checkout": (OTHER + "mkdir hooks; cp child hooks/post-checkout\n", "-c core.hooksPath=$PWD/hooks clone -q other.git new", {}),
+}
 RANDOM = [(re.compile(p), r) for p, r in (
     (r"(tmp_(?:obj|pack|idx|rev|mtimes|bitmap|midx|objdir-[a-z]+)[-_])\w{6}", r"\1X"),
     (r"(info/(?:refs|packs)_)\w{6}$", r"\1X"), (r"(\.tmp-)\d+(-)", r"\1N\2"), (r"(0x[0-9a-f]{12}-0x[0-9a-f]{12}-)[0-9a-f]{8}", r"\1X"),
@@ -106,6 +149,9 @@ class Implementation:
         for program in ("git", "git-receive-pack", "git-upload-pack"):
             (self.dir / program).unlink(missing_ok=True)
         (self.dir / "git").symlink_to(prefix / "git")
+        if name == "upstream":
+            for program in ("git-remote-http", "git-sh-setup"):
+                (self.dir / program).symlink_to(prefix / program)
         for program in ("receive-pack", "upload-pack"):
             wrapper = self.dir / f"git-{program}"
             # The system's shell drops the variable of the library.
@@ -138,7 +184,7 @@ class Harness:
         base = self.tmp / f"base-{name}"
         base.mkdir()
         script = "set -e\n" + setup + CONFIG
-        env = {**self.upstream.env(self.tmp), "GIT_DEFAULT_REF_FORMAT": formats}
+        env = {**self.upstream.env(self.tmp), "GIT_DEFAULT_REF_FORMAT": formats, "GIT_DEFAULT_HASH": self.args.hash}
         p = subprocess.run(["sh", "-c", script, "sh", *others], cwd=base, env=env, capture_output=True, text=True)
         if p.returncode:
             sys.exit(f"{name}: setup failed\n{p.stdout}{p.stderr}")
@@ -206,7 +252,7 @@ class Harness:
             path = repo / name
             fsck = self.git(path, "fsck", "--full", "--no-dangling", "--no-progress")
             if fsck.returncode:
-                lines = [re.sub(r"\b[0-9a-f]{40}\b", "OID", x) for x in (fsck.stdout + fsck.stderr).splitlines()]
+                lines = [re.sub(r"\b[0-9a-f]{40,64}\b", "OID", x) for x in (fsck.stdout + fsck.stderr).splitlines()]
                 wrong.append(f"{name}: fsck: {stable(lines[0]) if lines else fsck.returncode}".replace(str(repo), "."))
             present = self.git(path, "cat-file", "--batch-check", input=old[name][1]).stdout
             missing = [x for x in present.splitlines() if x.endswith(" missing")]
@@ -271,15 +317,24 @@ class Harness:
             for line in list(difflib.unified_diff(*([" ".join(s) for s in order[i]] for i in impls), "upstream", "ori", lineterm="", n=1))[2:]:
                 print(f"    {line}")
 
-        work = []
-        for impl in impls:
-            seen = collections.Counter()
+        # The numbers of a step differ when the numbers of writes do, so what is
+        # selected are the same steps, not the same numbers.
+        work, selected = [], None
+        for impl in reversed(impls):
+            seen, steps = collections.Counter(), []
             for number, step in enumerate(traces[impl], 1):
                 seen[step] += 1
+                steps.append((number, (*step, seen[step])))
+            selected = selected or {key for number, key in steps if number % self.args.every == 0}
+            before = ("",)
+            for number, key in steps:
+                # A signal between emptying and writing a file shows the empty one.
+                emptied = key[0] == "write" and before[:2] == ("truncate", key[1])
+                before = key
                 for fault in faults or self.args.faults.split(","):
                     ops = FAULTS[fault][2]
-                    if (ops is None or step[0] in ops) and number % self.args.every == 0:
-                        work.append((impl, number, (*step, seen[step]), fault))
+                    if (ops is None or key[0] in ops or emptied) and key in selected:
+                        work.append((impl, number, key, fault))
 
         def one(item):
             impl, number, key, fault = item
@@ -300,7 +355,7 @@ class Harness:
         with cf.ThreadPoolExecutor(self.args.jobs) as pool:
             for item, result in zip(work, pool.map(one, work)):
                 results[item[2], item[3]][item[0]] = item[1], result
-        cases = collections.Counter()
+        cases, alone = collections.Counter(), 0
         subject = impls[-1]
         for (key, fault), found in results.items():
             if subject not in found:
@@ -318,7 +373,9 @@ class Harness:
                     problems += [f"not left behind: {x}" for x in reference[2] if x not in left]
                 if after != reference[3]:
                     problems.append(f"afterwards {after}, upstream {reference[3]}")
-            elif re.search(r"=(?!0)", after.replace("status=0", "")):
+            elif len(impls) == 2:
+                alone += 1
+            if reference is None and re.search(r"=(?!0)", after.replace("status=0", "")):
                 problems.append(f"WRONG afterwards {after}")
             if problems or self.args.verbose and wrong:
                 findings += bool(problems)
@@ -329,7 +386,8 @@ class Harness:
                     print("    ori:      " + text.strip().replace("\n", " | ")[:400])
                     if reference:
                         print("    upstream: " + reference[4].strip().replace("\n", " | ")[:400])
-        print(f"{title}: {len(traces[subject])} steps, {sum(cases.values())} faults ({', '.join(f'{v} {k}' for k, v in cases.items())}), {findings} findings", flush=True)
+        print(f"{title}: {len(traces[subject])} steps, {sum(cases.values())} faults ({', '.join(f'{v} {k}' for k, v in cases.items())}), "
+              f"{f'{alone} without a counterpart, ' if alone else ''}{findings} findings", flush=True)
         shutil.rmtree(base)
         return findings
 
@@ -357,6 +415,113 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
                 print(f"control {mode}: {'not found' if expected else 'must have no finding'}")
         return failed
 
+    # Signals while a child runs.
+
+    CHILD = "#!/bin/sh\necho $$ >$MARK.new; mv $MARK.new $MARK; exec sleep 25\n"
+
+    def children(self):
+        names = self.args.scenarios or list(CHILDREN)
+        work = []
+        for name in names:
+            for formats in self.args.formats.split(","):
+                setup, command, env = CHILDREN[name]
+                make = "cat >child <<'E'\n" + self.CHILD + "E\nchmod +x child\n"
+                base = self.prepare(f"{name}-{formats}", make + setup, formats, ())
+                work += [(f"{name}/{formats}: SIG{sig} to the {to}", base, command, env, sig, to == "group")
+                         for sig in ("TERM", "INT", "HUP") for to in ("command", "group")]
+        findings = 0
+        with cf.ThreadPoolExecutor(self.args.jobs) as pool:
+            def compare(item):
+                """What of ori upstream does not do, either: (upstream's, ori's)."""
+                theirs = [self.interrupt(self.upstream, *item[1:])]
+                ours = self.interrupt(self.ori, *item[1:])
+                # What happens first is a matter of luck in some cases.
+                while ours not in theirs and len(theirs) < 5:
+                    theirs.append(self.interrupt(self.upstream, *item[1:]))
+                return theirs, ours
+
+            for (title, *_), (theirs, ours) in zip(work, pool.map(compare, work)):
+                bad = ours not in theirs or "no child" in ours["outcome"]
+                findings += bad
+                if bad or self.args.verbose:
+                    print(f"{title}: {ours['outcome']}")
+                for upstream in theirs if bad else ():
+                    print("\n".join(f"    {k}: upstream {upstream[k]}\n    {k}: ori      {ours[k]}" for k in ours if upstream[k] != ours[k]))
+                sys.stdout.flush()
+        print(f"{len(work)} signals, {findings} findings")
+        return findings
+
+    def interrupt(self, impl, base, command, extra, sig, group):
+        repo = self.copy(base)
+        top, mark = repo.parent, repo.parent / "mark"
+        listener, connections = None, []
+        if "HTTP" in command:
+            # A server that accepts the connection and does not answer.
+            listener = socket.create_server(("127.0.0.1", 0))
+            command = command.replace("HTTP", "127.0.0.1:%d" % listener.getsockname()[1])
+        env = {**impl.env(top, extra), "MARK": str(mark)}
+        if extra is PACK:
+            # Only protected configuration can name this hook.
+            (top / "config").write_text(f"[uploadpack]\n\tpackObjectsHook = {repo}/child\n")
+            env["GIT_CONFIG_GLOBAL"] = str(top / "config")
+        # Only a terminal gets a pager.
+        master, terminal = pty.openpty()
+        with open(top / "out", "wb") as out:
+            p = subprocess.Popen(["git", *command.replace("$PWD", str(repo)).split()], cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=terminal if "GIT_PAGER" in extra else out, stderr=out,
+                                 executable=str(impl.dir / "git"), start_new_session=True)
+        os.close(terminal)
+        child = None
+        try:
+            if listener:
+                listener.settimeout(60)
+                connections.append(listener.accept()[0])
+            else:
+                end = time.time() + 60
+                while not mark.exists() and p.poll() is None and time.time() < end:
+                    time.sleep(0.02)
+                if not mark.exists():
+                    return {"outcome": f"no child: {p.poll()} " + (top / "out").read_text(errors="replace")[:300]}
+                child = int(mark.read_text())
+            time.sleep(0.3)  # Until the command waits for the child.
+            (os.killpg if group else os.kill)(p.pid, getattr(signal, "SIG" + sig))
+            try:
+                outcome = f"status {p.wait(5)}"
+            except subprocess.TimeoutExpired:
+                outcome = "goes on"
+            time.sleep(0.3)
+            if child:
+                try:
+                    os.kill(child, 0)
+                    outcome += ", child goes on"
+                    os.kill(child, signal.SIGKILL)
+                except ProcessLookupError:
+                    outcome += ", child ended"
+            for c in connections:
+                c.close()
+            if connections:
+                time.sleep(1)  # A helper that is left reports the end of the connection.
+            if p.poll() is None:
+                # Later children are not to wait.
+                (repo / "child").write_text("#!/bin/sh\nexit 0\n")
+                try:
+                    outcome += f", then status {p.wait(20)}"
+                except subprocess.TimeoutExpired:
+                    outcome += ", does not end"
+            # In a group, the command can see its child die before its own signal comes.
+            text = (top / "out").read_text(errors="replace").replace(str(repo), ".")
+            files = sorted(stable(str(f.relative_to(repo))) for f in repo.rglob("*") if not f.is_dir() and "maintenance" not in f.name)
+            return {"outcome": outcome, "messages": "" if group else re.sub(r"127\.0\.0\.1:\d+", "HTTP", text), "files": files, "references": self.refs(repo)}
+        finally:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            p.wait()
+            os.close(master)
+            if listener:
+                listener.close()
+            shutil.rmtree(top, ignore_errors=True)
+
     # Writers at the same time.
 
     def parallel(self):
@@ -365,8 +530,7 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
                    for formats in ("files", "reftable") for mix, impls in mixes.items())
 
     def together(self, title, impls, formats, mix):
-        base = self.prepare(f"parallel-{mix}-{formats}", OTHER + "git worktree add -q wt1 -b w1; git worktree add -q wt2 -b w2\n"
-                            "git config gc.auto 0; git config maintenance.auto false; git config core.filesRefLockTimeout 5000; git config core.packedRefsTimeout 5000; git config reftable.lockTimeout 5000\n", formats, ())
+        base = self.prepare(f"parallel-{mix}-{formats}", OTHER + "git config gc.auto 0; git config maintenance.auto false; git config core.filesRefLockTimeout 5000; git config core.packedRefsTimeout 5000; git config reftable.lockTimeout 5000\n", formats, ())
         repo = self.copy(base)
         end = time.time() + self.args.seconds
         made, errors, runs = collections.defaultdict(list), collections.Counter(), collections.Counter()
@@ -394,9 +558,11 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
             number = 0
             while time.time() < end:
                 number += 1
-                old = self.git(repo, "rev-parse", "refs/heads/shared", impl=impl).stdout.strip()
+                old = call(impl, "rev-parse", "--verify", "refs/heads/shared").stdout.strip()
                 message = f"{who} {number}"
-                new = self.git(repo, "commit-tree", "-p", old, "-m", message, "main^{tree}", impl=impl).stdout.strip()
+                new = call(impl, "commit-tree", "-p", old, "-m", message, "main^{tree}").stdout.strip()
+                if not old or not new:
+                    continue
                 p = self.git(repo, "update-ref", "refs/heads/shared", new, old, impl=impl)
                 runs["update-ref"] += 1
                 if p.returncode == 0:
@@ -410,18 +576,24 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
 
         a, b = impls
         self.git(repo, "branch", "shared", "main")
+        # Not before the copy: the links between worktrees are absolute.
+        for n in "12":
+            self.git(repo, "worktree", "add", "-q", f"wt{n}", "-b", f"w{n}")
         jobs = [(commits, a, "wt1"), (commits, b, "wt2"), (shared, a, "a"), (shared, b, "b"), (loop, a, "pack-refs", "--all"),
                 (loop, b, "gc", "-q"), (loop, a, "fetch", "-q", "--prune")]
         with cf.ThreadPoolExecutor(len(jobs)) as pool:
             for job in [pool.submit(*j) for j in jobs]:
                 job.result()
         wrong = []
-        for where, messages in made.items():
+        for where in ("wt1", "wt2", "shared"):
+            messages = made[where]
             branch = {"wt1": "w1", "wt2": "w2"}.get(where, where)
             log = self.git(repo, "log", "--format=%s", branch).stdout.splitlines()
             lost = set(messages) - set(log)
             if lost:
                 wrong.append(f"{branch}: {len(lost)} of {len(messages)} successful commits lost")
+            if not messages:
+                wrong.append(f"{branch}: no commit succeeded")
         fsck = self.git(repo, "fsck", "--full", "--no-dangling", "--no-progress")
         if fsck.returncode:
             wrong.append("fsck: " + (fsck.stdout + fsck.stderr)[:300])
@@ -447,16 +619,23 @@ def main():
     ap.add_argument("--every", type=int, default=1, help="only take each N-th step")
     ap.add_argument("--faults", default="KILL,TERM,INT,EIO,EACCES,ENOSPC")
     ap.add_argument("--formats", default="files,reftable")
+    ap.add_argument("--hash", default="sha1", choices=("sha1", "sha256"))
     ap.add_argument("--controls", action="store_true")
+    ap.add_argument("--children", action="store_true")
     ap.add_argument("--parallel", action="store_true")
     ap.add_argument("--seconds", type=int, default=10)
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("scenarios", nargs="*")
     args = ap.parse_args()
+    # A shell starts jobs in the background with SIGINT ignored, nohup ignores SIGHUP: so would the commands.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
     harness = Harness(args)
     try:
         if args.controls:
             return harness.controls()
+        if args.children:
+            return bool(harness.children())
         if args.parallel:
             return bool(harness.parallel())
         names = args.scenarios or list(SCENARIOS)
