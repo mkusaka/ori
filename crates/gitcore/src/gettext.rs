@@ -29,7 +29,7 @@ use std::fmt;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use gitmacros::message;
+pub use gitmacros::{c_format, message};
 
 /// Stands for an argument in the text of a message.
 pub const ARG: u8 = 1;
@@ -37,6 +37,8 @@ pub const ARG: u8 = 1;
 /// A message as `message!` makes it from a format and its arguments.
 pub struct Msg<'a> {
     pub text: &'static str,
+    /// The format in C, with "%ju" and "%llu" for `PRIuMAX` and `PRIu64`.
+    pub format: &'static str,
     pub args: &'a [fmt::Arguments<'a>],
 }
 
@@ -573,11 +575,6 @@ fn key_of_format(format: &[u8]) -> Vec<u8> {
 }
 
 impl Msg<'_> {
-    /// The C format, with every argument as a string: the types are unknown.
-    fn c_format(&self) -> Vec<u8> {
-        self.text.replace('%', "%%").replace(char::from(ARG), "%s").into_bytes()
-    }
-
     pub(crate) fn untranslated(&self) -> Vec<u8> {
         let mut out = Vec::new();
         for (i, text) in self.text.split(char::from(ARG)).enumerate() {
@@ -609,16 +606,16 @@ impl Msg<'_> {
         Some(out)
     }
 
-    fn lookup(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+    fn lookup(&self) -> Option<Vec<u8>> {
         let (entry, format) = find(self.text.as_bytes(), None)?;
-        Some((self.fill(entry.singular(), &format)?, format.into_owned()))
+        self.fill(entry.singular(), &format)
     }
 
     /// The message and its C format, both translated.
-    pub(crate) fn translate(&self) -> (Vec<u8>, Vec<u8>) {
+    pub(crate) fn translate(&self) -> Vec<u8> {
         // A report of nothing but arguments only passes on other text.
         let words = self.text.bytes().any(|c| c.is_ascii_alphabetic());
-        words.then(|| self.lookup()).flatten().unwrap_or_else(|| (self.untranslated(), self.c_format()))
+        words.then(|| self.lookup()).flatten().unwrap_or_else(|| self.untranslated())
     }
 }
 
@@ -646,10 +643,57 @@ impl AsRef<[u8]> for Translated {
 }
 
 pub fn tr_msg(msg: &Msg<'_>) -> Translated {
-    Translated(msg.lookup().map_or_else(|| msg.untranslated(), |(text, _)| text))
+    Translated(msg.lookup().unwrap_or_else(|| msg.untranslated()))
 }
 
 /// `ngettext()`. Both messages have the same arguments.
+/// The format of a message as the C function gets it, for trace2.
+pub(crate) fn recorded_format(format: &str, translated: bool) -> Vec<u8> {
+    // By its own msgid, as others can have the same key.
+    let found = if translated { find(format.as_bytes(), None) } else { None };
+    of_platform(found.as_ref().map_or(format.as_bytes(), |(_, f)| f))
+}
+
+/// Writes "%ju" and "%llu" as the macros of `<inttypes.h>` do.
+fn of_platform(format: &[u8]) -> Vec<u8> {
+    let long = cfg!(all(target_pointer_width = "64", not(target_vendor = "apple")));
+    let mut out = Vec::with_capacity(format.len());
+    let mut at = 0;
+    while let Some(pos) = format[at..].iter().position(|&c| c == b'%') {
+        let percent = at + pos;
+        out.extend_from_slice(&format[at..=percent]);
+        at = percent + 1;
+        match conversion(&format[at..]) {
+            Some((len, ..)) if long => {
+                let conversion = &format[at..at + len];
+                let size = conversion.iter().position(|c| b"jl".contains(c)).unwrap_or(len);
+                let kind = conversion.iter().rposition(|c| b"jl".contains(c)).map_or(len, |p| p + 1);
+                out.extend_from_slice(&conversion[..size]);
+                out.extend((size < kind).then_some(b'l'));
+                out.extend_from_slice(&conversion[kind..]);
+                at += len;
+            }
+            None if format.get(at) == Some(&b'%') => {
+                out.push(b'%');
+                at += 1;
+            }
+            _ => {}
+        }
+    }
+    out.extend_from_slice(&format[at..]);
+    out
+}
+
+/// `trn_msg()` for a report, with the format for trace2.
+pub(crate) fn plural(n: u64, one: &Msg<'_>, many: &Msg<'_>) -> (Vec<u8>, Vec<u8>) {
+    let text = trn_msg(n, one, many).0;
+    let format = match find(one.text.as_bytes(), Some(n)) {
+        Some((_, format)) => of_platform(&format),
+        None => of_platform(if n == 1 { one.format } else { many.format }.as_bytes()),
+    };
+    (text, format)
+}
+
 pub fn trn_msg(n: u64, one: &Msg<'_>, many: &Msg<'_>) -> Translated {
     if let Some((entry, format)) = find(one.text.as_bytes(), Some(n)) {
         // The plural is the one that has all arguments.
@@ -803,6 +847,19 @@ mod tests {
             assert_eq!(catalogue.entries[&b"%d file"[..]], 1);
             assert!(catalogue.find(b"empty", None).is_none());
         }
+    }
+
+    #[test]
+    fn formats_for_trace2() {
+        assert_eq!(c_format!("100% {{x}} '{}' {name} {:>3}"), "100%% {x} '%s' %s %s");
+        assert_eq!(c_format!("file {} has only {} lines"), "file %s has only %lu lines");
+        // Other files have "%d" and "%.*s".
+        assert_eq!(c_format!("invalid command '{}'"), "invalid command '%s'");
+        let format = |msg: &Msg<'_>| msg.format;
+        assert_eq!(msg!(format, "file {} has only {} lines", 1, 2), "file %s has only %lu lines");
+        let long = cfg!(all(target_pointer_width = "64", not(target_vendor = "apple")));
+        let expected = if long { "%08lx %lu %% %-5s %d" } else { "%08jx %llu %% %-5s %d" };
+        assert_eq!(of_platform(b"%08jx %llu %% %-5s %d"), expected.as_bytes());
     }
 
     #[test]

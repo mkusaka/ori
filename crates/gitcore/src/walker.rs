@@ -152,7 +152,7 @@ impl State<'_> {
         } else if let Some(tag) = obj.as_tag() {
             self.process_tag(tag)
         } else {
-            error!("Unable to determine requirements of type (null) for {}", obj.oid)
+            error!(raw "Unable to determine requirements of type {} for {}", "(null)", obj.oid)
         }
     }
 

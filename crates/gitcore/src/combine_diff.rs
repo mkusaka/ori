@@ -27,7 +27,7 @@ use crate::stdio::stdout;
 use crate::strbuf::readlink;
 use crate::tree::base_name_compare;
 use crate::tree_diff::{diff_tree_oid, diff_tree_paths};
-use crate::usage::b;
+use crate::usage::{b, set_errno};
 use crate::userdiff::{UserdiffDriver, userdiff_find_by_name, userdiff_find_by_path, userdiff_get_textconv};
 use crate::wrapper::lstat;
 use crate::xdiff::{XDF_IGNORE_WHITESPACE, XDF_IGNORE_WHITESPACE_CHANGE, XDF_WHITESPACE_FLAGS, XdEmitConf, XpParam};
@@ -824,10 +824,11 @@ fn read_working_tree_file(
     // The size is that of the file when it was examined, padded with zeroes.
     let len = st.st_size as usize;
     let mut result = Vec::with_capacity(len);
-    if let Err(err) = file.take(len as u64).read_to_end(&mut result) {
-        die!("read error '{}': {}", b(&elem.path), crate::usage::strerror(err.raw_os_error().unwrap_or(0)));
+    let read = file.take(len as u64).read_to_end(&mut result);
+    if read.as_ref().ok() != Some(&len) {
+        set_errno(read.err().map_or(libc::EIO, |err| err.raw_os_error().unwrap_or(0)));
+        die_errno!(raw "read error '{}'", b(&elem.path));
     }
-    result.resize(len, 0);
 
     // If not a fake symlink, apply filters, e.g. autocrlf
     if is_file

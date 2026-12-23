@@ -4,7 +4,7 @@
 use crate::ewah::EwahBitmap;
 use crate::hash::{HashAlgo, ObjectId};
 use crate::read_cache::*;
-use crate::usage::b;
+use crate::usage::{b, set_c_format};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -38,6 +38,7 @@ pub fn read_link_extension(data: &[u8], algo: HashAlgo) -> Option<LinkExtension>
     let mut read = |what: &str| {
         let mut bitmap = EwahBitmap::new();
         let Some(len) = bitmap.read_mmap(data) else {
+            set_c_format(format_args!("corrupt {what} bitmap in link extension"));
             error!("corrupt {} bitmap in link extension", what);
             return None;
         };

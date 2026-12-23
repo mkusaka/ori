@@ -708,7 +708,7 @@ impl OdbSource for OdbSourceFiles {
 
         // The arguments are gone after the command has run.
         if run_command(&mut repack_cmd) != 0 {
-            return error!("failed to run repack");
+            return error!(raw "failed to run {}", "repack");
         }
 
         // Geometric repacking uses cruft packs, so we don't have to prune separately.
@@ -726,7 +726,7 @@ impl OdbSource for OdbSourceFiles {
                 prune_cmd.arg("--exclude-promisor-objects");
             }
             if run_command(&mut prune_cmd) != 0 {
-                return error!("failed to run prune");
+                return error!(raw "failed to run {}", "prune");
             }
         }
 

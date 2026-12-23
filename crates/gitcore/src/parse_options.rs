@@ -11,7 +11,7 @@ use crate::gettext::gettext;
 use crate::parse::{git_env_bool, git_parse_signed, git_parse_unsigned};
 use crate::precompose_utf8::precompose_argv_prefix;
 use crate::stdio;
-use crate::usage::{b, bug_fmt, bug_if_bug, bug_report_fmt, die_message_fmt, errno, set_errno};
+use crate::usage::{b, bug_fmt, bug_if_bug, bug_report_fmt, errno, set_errno};
 use crate::utf8::utf8_strwidth;
 use crate::wrapper::is_missing_file;
 use std::borrow::Cow;
@@ -868,7 +868,7 @@ fn do_get_value(p: &mut ParseOptCtx<'_>, opt: &Opt<'_>, flags: u32, cmd_arg: &mu
             if is_optional && value.is_none() {
                 // Upstream passes NULL to stat(), which fails with EFAULT.
                 set_errno(libc::EFAULT);
-                die_errno!("could not stat (null)");
+                die_errno!("could not stat {}", "(null)");
             }
             if !(is_optional && value.as_deref().is_some_and(is_missing_file)) {
                 v.store(value);
@@ -1999,7 +1999,7 @@ pub fn show_usage_with_options_if_asked(args: &[Vec<u8>], usage: &[impl AsRef<[u
 
 /// `usage_msg_opt()` and `usage_msg_optf()`; call with `tr!()`.
 pub fn usage_msg_opt(msg: impl fmt::Display, usage: &[impl AsRef<[u8]>], options: &[Opt<'_>]) -> ! {
-    die_message_fmt(format_args!("{msg}\n")); // The extra \n is intentional.
+    die_message!("{}\n", msg); // The extra \n is intentional.
     usage_with_options(usage, options)
 }
 

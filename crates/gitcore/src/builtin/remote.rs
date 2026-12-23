@@ -592,7 +592,10 @@ fn handle_push_default(old_name: &[u8], new_name: Option<&[u8]>) {
         ConfigScope::Local | ConfigScope::Worktree => {
             let result = repo_config_set_gently(the_repository(), b"remote.pushDefault", new_name);
             if result != 0 && result != CONFIG_NOTHING_SET {
-                die!("could not {} 'remote.pushDefault'", if new_name.is_some() { "set" } else { "unset" });
+                if new_name.is_some() {
+                    die!("could not set '{}'", "remote.pushDefault");
+                }
+                die!("could not unset '{}'", "remote.pushDefault");
             }
         }
         ConfigScope::System | ConfigScope::Global => {

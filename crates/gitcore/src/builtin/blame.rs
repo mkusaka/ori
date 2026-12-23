@@ -1030,7 +1030,7 @@ fn find_ranges(sb: &BlameScoreboard, mut args: StringList, usage: &str) -> Range
         };
         if lno == 0 && (top != 0 || bottom != 0) || lno < bottom {
             let path = b(&sb.path);
-            die!("{}", trn!(lno as u64, "file {} has only {} line", "file {} has only {} lines", path, lno));
+            die!(Q_(lno as u64, "file {} has only {} line", "file {} has only {} lines"), path, lno);
         }
         let bottom = bottom.max(1);
         let top = if top < 1 || lno < top { lno } else { top };

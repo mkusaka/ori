@@ -406,8 +406,7 @@ impl RepositoryFormat {
 
     fn handle_extension(&mut self, var: &[u8], value: Option<&[u8]>, ext: &[u8]) -> Extension {
         let invalid = |value: &[u8]| {
-            let name = b(ext);
-            error!("invalid value for 'extensions.{}': '{}'", name, b(value));
+            error!("invalid value for '{}': '{}'", b(&[b"extensions.", ext].concat()), b(value));
             Extension::Error
         };
         match ext {
@@ -891,7 +890,7 @@ impl RepoDiscovery {
 
 /// `offset` is printed as blanks before the path, as upstream does.
 fn get_device_or_die(path: &[u8], offset: usize) -> libc::dev_t {
-    stat(path).unwrap_or_else(|| die_errno!("failed to stat '{:offset$}{}'", "", b(path))).st_dev
+    stat(path).unwrap_or_else(|| die_errno!("failed to stat '{:offset$}{}{}'", "", "", b(path))).st_dev
 }
 
 /// The entries of `GIT_CEILING_DIRECTORIES`. An empty entry turns off

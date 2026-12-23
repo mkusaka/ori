@@ -2,7 +2,6 @@
 
 use crate::config::{git_config_bool, git_config_int, git_config_string, repo_config};
 use crate::environment::{fspathcmp, git_default_config};
-use crate::gettext::translated;
 use crate::list_objects_filter_options::{ListObjectsFilterChoice, opt_parse_list_objects_filter};
 use crate::midx::MIDX_WRITE_INCREMENTAL;
 use crate::midx_write::write_midx_file;
@@ -407,7 +406,7 @@ pub fn cmd_repack(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
     let pack_kept_objects = *po_args.pack_kept_objects.get_or_insert(write_bitmaps == Some(true) && !midx);
 
     if write_bitmaps != Some(false) && !all_into_one && !midx {
-        die!("{}", translated(INCREMENTAL_BITMAP_CONFLICT_ERROR));
+        die!(_(INCREMENTAL_BITMAP_CONFLICT_ERROR));
     }
 
     if write_bitmaps != Some(false) && po_args.local && repo.objects().has_alternates() {

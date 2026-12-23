@@ -183,15 +183,14 @@ impl Zip {
         }
         if path.len() as u64 > MAX16 {
             return error!(
-                "{}",
-                trn!(
+                Q_(
                     path.len() as u64,
                     "path too long ({} char, SHA1: {}): {}",
-                    "path too long ({} chars, SHA1: {}): {}",
-                    path.len(),
-                    oid,
-                    b(path)
-                )
+                    "path too long ({} chars, SHA1: {}): {}"
+                ),
+                path.len(),
+                oid,
+                b(path)
             );
         }
 

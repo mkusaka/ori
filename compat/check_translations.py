@@ -43,10 +43,10 @@ C_STRINGS = rf'(?:{STRING}|\bPRI\w+)(?:\s*(?:{STRING}|\bPRI\w+))*'
 CONVERSION = re.compile(r"%%|%(?:\d+\$)?[-+ #0']*(?:\*(?:\d+\$)?|\d*)(?:\.(?:\*(?:\d+\$)?|\d*))?(?:[hljztqL]*[diouxXeEfFgGaAcsp]|<PRI\w+>)")
 # Functions of C that take a message, and their macros here.
 REPORT = r"die|error|warning|die_errno|error_errno|warning_errno|usagef?|advise|advise_if_enabled|die_message|die_message_errno"
-RUST_REPORT = {"die", "error", "warning", "die_errno", "error_errno", "warning_errno", "usagef", "advise", "advise_if_enabled",
+RUST_REPORT = {"die", "report", "error", "warning", "die_errno", "error_errno", "warning_errno", "usagef", "advise", "advise_if_enabled",
                "die_message", "die_message_errno"}
 # The second line has macros that are local to a module.
-RUST_TRANSLATED = RUST_REPORT | {"tr", "trn", "gettext", "_"} \
+RUST_TRANSLATED = RUST_REPORT | {"tr", "trn", "Q_", "gettext", "_"} \
     | {"die_usage", "graph_report", "midx_report", "print_verbose"}
 ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
 
@@ -121,8 +121,8 @@ def rust_messages(path):
         value = body[2 + len(m["h"]):-1 - len(m["h"])] if m["h"] is not None else unescape(body[1:-1])
         # A second literal of trn!() does not count.
         before = plain[max(0, m.start() - 160):m.start()]
-        call = re.search(r"\b(advise_if_enabled|trn|print_verbose)!\([^\"]+,\s*(raw\s+)?$|\b(\w+)!?\(\s*(raw\s+)?$", before)
-        name = (call[1] or call[3]) if call else ""
+        call = re.search(r"\b(advise_if_enabled!|trn!|print_verbose!|Q_)\([^\"]+,\s*(raw\s+)?$|\b(\w+)!?\(\s*(raw\s+)?$", before)
+        name = (call[1] or call[3]).rstrip("!") if call else ""
         how = ("raw" if call[2] or call[4] else "translated") if name in RUST_TRANSLATED else ""
         if any(start < m.start() < end for start, end in lists):
             how = "translated"

@@ -137,7 +137,7 @@ impl Input {
     fn fill(&mut self, min: usize) -> &[u8] {
         if min > self.len {
             if min > self.buffer.len() {
-                die!("{}", trn!(min as u64, "cannot fill {} byte", "cannot fill {} bytes", min));
+                die!(Q_(min as u64, "cannot fill {} byte", "cannot fill {} bytes"), min);
             }
             self.flush();
             while self.len < min {
@@ -320,13 +320,12 @@ fn unpack_data(pack_fd: i32, obj: &ObjectEntry, end: i64, mut consume: Option<&m
         }
         if n == 0 {
             die!(
-                "{}",
-                trn!(
+                Q_(
                     len as u64,
                     "premature end of pack file, {} byte missing",
-                    "premature end of pack file, {} bytes missing",
-                    len
-                )
+                    "premature end of pack file, {} bytes missing"
+                ),
+                len
             );
         }
         from += n as i64;
@@ -1062,7 +1061,7 @@ fn conclude_pack(
     }
     let nr_unresolved = nr_unresolved(resolver);
     if nr_unresolved != 0 {
-        die!("pack has {} unresolved {}", nr_unresolved, if nr_unresolved == 1 { "delta" } else { "deltas" });
+        die!(Q_(nr_unresolved as u64, "pack has {} unresolved delta", "pack has {} unresolved deltas"), nr_unresolved);
     }
 }
 

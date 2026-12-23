@@ -50,14 +50,13 @@ pub fn cmd_merge_recursive(
             bases.push(oid);
         } else {
             warning!(
-                "{}",
-                trn!(
+                Q_(
                     MAX_BASES as u64,
                     "cannot handle more than {} base. Ignoring {}.",
-                    "cannot handle more than {} bases. Ignoring {}.",
-                    MAX_BASES,
-                    b(arg)
-                )
+                    "cannot handle more than {} bases. Ignoring {}."
+                ),
+                MAX_BASES,
+                b(arg)
             );
         }
     }

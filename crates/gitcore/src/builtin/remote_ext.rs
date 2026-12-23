@@ -109,7 +109,7 @@ pub fn cmd_remote_ext(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
     let [_, _, url] = &args[..] else { usagef!("{}", USAGE) };
 
     loop {
-        let Some(line) = read_command("Command input error") else { return 0 };
+        let Some(line) = read_command(|| die!(raw "Command input error")) else { return 0 };
         if line == b"capabilities" {
             reply("*connect\n\n");
         } else if let Some(service) = line.strip_prefix(b"connect ") {

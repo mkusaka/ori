@@ -405,7 +405,7 @@ impl CloneOptions {
             match iter.advance() {
                 IterStatus::Ok => {}
                 IterStatus::Done => break,
-                _ => die!("failed to iterate over '{}/'", b(src)),
+                _ => die!("failed to iterate over '{}'", b(&[src, b"/"].concat())),
             }
             let relative_path = iter.relative_path();
             let src = [src, b"/", relative_path].concat();

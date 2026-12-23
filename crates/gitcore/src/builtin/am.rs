@@ -19,7 +19,6 @@ use crate::diff_lib::{DIFF_INDEX_CACHED, run_diff_index};
 use crate::dir::remove_dir_recursively;
 use crate::editor::launch_editor;
 use crate::environment::{get_commit_output_encoding, git_default_config};
-use crate::gettext::Translated;
 use crate::hash::ObjectId;
 use crate::hex::{get_oid_hex, parse_oid_hex};
 use crate::hook::{RunHooksOpt, run_hooks, run_hooks_opt};
@@ -1454,20 +1453,20 @@ fn stgit_patch_to_mail(out: &mut Stream, input: &mut Stream) -> bool {
 }
 
 /// Converts the date of a mercurial patch.
-fn hg_date(text: &[u8]) -> Result<Vec<u8>, Translated> {
+fn hg_date(text: &[u8]) -> Result<Vec<u8>, &'static str> {
     // Without digits there is either an error or nothing before the space;
     // like strtol() of the C library, which sets errno in the same cases.
     let (timestamp, used) = strtoumax(text);
     if out_of_range(text, used, u64::MAX) {
-        return Err(tr!("invalid timestamp"));
+        return Err("invalid timestamp");
     }
-    let Some(text) = text[used..].strip_prefix(b" ") else { return Err(tr!("invalid Date line")) };
+    let Some(text) = text[used..].strip_prefix(b" ") else { return Err("invalid Date line") };
     let (tz, used) = strtol(text);
     if out_of_range(text, used, if tz < 0 { 1 << 63 } else { i64::MAX as u64 }) {
-        return Err(tr!("invalid timezone offset"));
+        return Err("invalid timezone offset");
     }
     if used != text.len() {
-        return Err(tr!("invalid Date line"));
+        return Err("invalid Date line");
     }
 
     // mercurial's timezone is in seconds west of UTC,
@@ -1505,7 +1504,7 @@ fn hg_patch_to_mail(out: &mut Stream, input: &mut Stream) -> bool {
             match hg_date(date) {
                 Ok(date) => out.printf(format_args!("Date: {}\n", b(&date))),
                 Err(message) => {
-                    error!("{}", message);
+                    error!(_(message));
                     return false;
                 }
             }

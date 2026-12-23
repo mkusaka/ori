@@ -11,7 +11,7 @@ use crate::refs::*;
 use crate::repository::{Repository, the_repository};
 use crate::stdio::{flush_stdout, stdin};
 use crate::strbuf::{getwholeline, until_nul};
-use crate::usage::b;
+use crate::usage::{b, set_c_format};
 use std::cell::{Cell, RefCell};
 
 const USAGE: &[&str] = &[
@@ -133,6 +133,7 @@ impl Input<'_> {
     fn parse_next_oid(&mut self, command: &str, refname: &[u8], old: bool, allow_empty: bool) -> Option<ObjectId> {
         let what = if old { "<old-oid>" } else { "<new-oid>" };
         let eof = || -> ! {
+            set_c_format(format_args!("%s %s: unexpected end of input when reading {what}"));
             die!("{} {}: unexpected end of input when reading {}", command, b(refname), what);
         };
         let null = the_repository().hash_algo().null_oid();
@@ -174,6 +175,7 @@ impl Input<'_> {
         }
         let oid = get_oid(&arg);
         if oid.is_none() {
+            set_c_format(format_args!("%s %s: invalid {what}: %s"));
             die!("{} {}: invalid {}: {}", command, b(refname), what, b(&arg));
         }
         oid
@@ -182,16 +184,23 @@ impl Input<'_> {
     /// Dies unless the command is complete.
     fn finish(&self, command: &str, refname: &[u8]) {
         if self.peek() != self.settings.line_termination {
+            set_c_format(format_args!("{command} %s: extra input: %s"));
             die!("{} {}: extra input: {}", command, b(refname), b(self.rest()));
         }
     }
 
     fn refname(&mut self, command: &str) -> Vec<u8> {
-        self.parse_refname().unwrap_or_else(|| die!("{}: missing <ref>", command))
+        self.parse_refname().unwrap_or_else(|| {
+            set_c_format(format_args!("{command}: missing <ref>"));
+            die!("{}: missing <ref>", command)
+        })
     }
 
     fn new_target(&mut self, command: &str, refname: &[u8]) -> Vec<u8> {
-        self.parse_next_refname().unwrap_or_else(|| die!("{} {}: missing <new-target>", command, b(refname)))
+        self.parse_next_refname().unwrap_or_else(|| {
+            set_c_format(format_args!("{command} %s: missing <new-target>"));
+            die!("{} {}: missing <new-target>", command, b(refname))
+        })
     }
 
     /// The flags of an update that may create a reflog. They only apply to one
@@ -410,6 +419,7 @@ fn parse_cmd_option(_transaction: &mut Option<RefTransaction>, input: &mut Input
 
 fn finish_control(command: &str, input: &Input<'_>) {
     if input.peek() != input.settings.line_termination {
+        set_c_format(format_args!("{command}: extra input: %s"));
         die!("{}: extra input: {}", command, b(input.rest()));
     }
 }
