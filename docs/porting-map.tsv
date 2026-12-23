@@ -373,6 +373,11 @@ merge-ort-wrappers.c	gitcore::merge_ort_wrappers	ported
 builtin/merge-tree.c	gitcore::builtin::merge_tree	ported
 builtin/merge-file.c	gitcore::builtin::merge_file	ported
 builtin/merge-index.c	gitcore::builtin::merge_index	ported
-builtin/merge-recursive.c	gitcore::builtin::merge_recursive	ported (not compared with upstream yet)
-builtin/rerere.c	gitcore::builtin::rerere	ported (not compared with upstream yet)
+builtin/merge-recursive.c	gitcore::builtin::merge_recursive	ported
+builtin/rerere.c	gitcore::builtin::rerere	ported
 builtin/add.c	gitcore::builtin::add	partial (--interactive and --patch need add-interactive.c)
+builtin/rm.c	gitcore::builtin::rm	ported
+builtin/mv.c	gitcore::builtin::mv	ported
+builtin/clean.c	gitcore::builtin::clean	ported
+builtin/check-attr.c	gitcore::builtin::check_attr	ported
+builtin/check-ignore.c	gitcore::builtin::check_ignore	ported
