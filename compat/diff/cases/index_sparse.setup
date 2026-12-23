@@ -1,0 +1,23 @@
+git init -q -b main .
+mkdir -p in/deep out/deep out2 mixed/out
+for f in top in/a in/deep/b out/c out/deep/d out2/e mixed/f mixed/out/g; do echo $f >$f; done
+find . -name .git -prune -o -type f -exec touch -t 200504071513.13 {} +
+git add . && git commit -q -m one
+git checkout -q -b side && echo side >out/c && echo side >in/a && git commit -q -a -m side && git checkout -q main
+git sparse-checkout init --cone --sparse-index && git sparse-checkout set in
+mkdir -p ../hooks
+# version 2 of the protocol: <token> NUL <path> NUL ...
+cat >../hooks/fsmonitor <<'EOF'
+#!/bin/sh
+echo "$1 $2" | sed 's/[0-9]*$/N/' >>../fsmonitor.log
+printf 'token\0'
+cat ../changed 2>/dev/null
+:
+EOF
+printf '#!/bin/sh\nprintf "/"\n' >../hooks/everything
+printf '#!/bin/sh\nexit 1\n' >../hooks/failing
+chmod +x ../hooks/*
+echo "C=$(git rev-parse HEAD:out/c) T=$(git rev-parse HEAD:out)" >../ids
+cat >../dump <<'EOF'
+git ls-files --stage -t --sparse; git ls-files -f | grep '^[a-z]'; git status --short
+EOF
