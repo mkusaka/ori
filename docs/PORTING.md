@@ -129,6 +129,9 @@ failure does not count as passing because of such an error.
 
 * `compat/upstream/build.sh` builds the reference; `compat/harness/run.py`
   runs the unmodified upstream tests against either implementation.
+  With `--tmp /tmp/g`, or a path as short, it also runs those that need GPG:
+  the socket of gpg-agent does not fit into the path of a run below `.work`.
+  They are not in the manifest; compare with a run of upstream.
 * `compat/harness/test_tool_diff.py` compares the `test_tool` example with
   upstream's `test-tool` (`cargo build --examples` first).
 * `cargo test` and `cargo clippy --all-targets` stay clean.
