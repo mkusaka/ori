@@ -317,3 +317,11 @@ builtin/verify-commit.c	gitcore::builtin::verify_commit	ported
 builtin/verify-tag.c	gitcore::builtin::verify_tag	partial (--format waits for ref-filter.c)
 builtin/replace.c	gitcore::builtin::replace	ported
 builtin/fsck.c	gitcore::builtin::fsck	ported
+server-info.c	gitcore::server_info	ported
+builtin/index-pack.c	gitcore::builtin::index_pack	ported
+builtin/unpack-objects.c	gitcore::builtin::unpack_objects	ported
+builtin/verify-pack.c	gitcore::builtin::verify_pack	ported
+builtin/multi-pack-index.c	gitcore::builtin::multi_pack_index	ported
+builtin/commit-graph.c	gitcore::builtin::commit_graph	ported
+builtin/update-server-info.c	gitcore::builtin::update_server_info	ported
+builtin/pack-redundant.c	gitcore::builtin::pack_redundant	ported

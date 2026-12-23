@@ -172,6 +172,7 @@ pub mod resolve_undo;
 pub mod revision;
 pub mod run_command;
 pub mod sequencer;
+pub mod server_info;
 pub mod setup;
 pub mod shallow;
 pub mod shortlog;
