@@ -156,6 +156,9 @@ failure does not count as passing because of such an error.
   `--again 3` tells whether upstream varies by itself: only then may a case be
   changed or filtered. `--record-known` writes the exact results of `known:`
   lines (made on macOS; the text of `errno` and of the build differs elsewhere).
+* `compat/wire/run.py --build` runs ori and upstream at the two ends of all transports, also with
+  conversations that are cut or damaged, and upstream's scripts with such pairs. It records the
+  commit and the hashes of the binaries, and goes on after an interruption.
 * `compat/harness/report.py` ends with 1 if there is anything to look at.
 * `compat/audit/controls/run.py` shows which mistakes the harnesses find; run
   it after a change of a harness. See `docs/harness-audit.md`.
