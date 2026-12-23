@@ -14,6 +14,7 @@ use crate::object::{s_isdir, s_isgitlink};
 use crate::promisor_remote::repo_has_promisor_remote;
 use crate::quote::{quote_c_style, write_name_quoted};
 use crate::repository::the_repository;
+use crate::submodule::set_diffopt_flags_from_submodule_config;
 use crate::usage::b;
 use crate::xdiff::{XDL_EMIT_NO_HUNK_HDR, XdEmitConf, XpParam};
 use crate::xdiff_interface::xdi_diff_outf;
@@ -734,10 +735,11 @@ pub fn diff_can_quit_early(opt: &DiffOptions) -> bool {
 /// Submodule changes can be configured to be ignored separately for each path,
 /// but that configuration can be overridden from the command line.
 fn is_submodule_ignored(path: &[u8], options: &DiffOptions) -> bool {
-    if !options.flags.override_submodule_config {
-        die!("not ported: submodule.<name>.ignore for '{}'", b(path));
+    let mut flags = options.flags;
+    if !flags.override_submodule_config {
+        set_diffopt_flags_from_submodule_config(&mut flags, path);
     }
-    options.flags.ignore_submodules
+    flags.ignore_submodules
 }
 
 /// Computes the statistics of the queue.

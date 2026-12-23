@@ -215,6 +215,11 @@ impl Hashfile {
         (hash, fd)
     }
 
+    /// `close(f->fd); free_hashfile(f)`: gives the file up.
+    pub fn discard(self) {
+        close(self.fd);
+    }
+
     /// `hashfile_checkpoint()`
     pub fn checkpoint(&mut self) -> HashfileCheckpoint {
         self.flush();

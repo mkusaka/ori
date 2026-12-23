@@ -45,9 +45,19 @@ impl Repo {
         Some(repo)
     }
 
+    /// The repository in another directory, which will be removed as well.
+    pub fn at(&self, dir: PathBuf) -> Repo {
+        Repo { upstream: self.upstream.clone(), dir }
+    }
+
     fn command(&self, program: &str) -> Command {
         let mut cmd = Command::new(self.upstream.join(program));
+        // Also what ours runs is upstream's git.
+        let mut path = self.upstream.clone().into_os_string();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
         cmd.current_dir(&self.dir)
+            .env("PATH", path)
             .env("GIT_EXEC_PATH", &self.upstream)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -83,13 +93,17 @@ impl Repo {
 
     /// Both commands must have the same output and exit code.
     pub fn compare(&self, ours: &[&str], theirs: &[&str], env: &[(&str, &str)]) -> String {
-        let (a, b) = (self.ours(ours, env, b""), self.run("git", theirs, env, b""));
+        self.compare_with(ours, theirs, env, b"")
+    }
+
+    pub fn compare_with(&self, ours: &[&str], theirs: &[&str], env: &[(&str, &str)], input: &[u8]) -> String {
+        let (a, b) = (self.ours(ours, env, input), self.run("git", theirs, env, input));
         let text = |out: &Output| {
             let (out, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             format!("{out}--\n{err}")
         };
         let (a, b) = (format!("{:?}\n{}", a.status.code(), text(&a)), format!("{:?}\n{}", b.status.code(), text(&b)));
-        assert_eq!(a, b, "{ours:?} vs {theirs:?}");
+        assert_eq!(a, b, "{ours:?} vs {theirs:?} for {:?}", String::from_utf8_lossy(input));
         a
     }
 

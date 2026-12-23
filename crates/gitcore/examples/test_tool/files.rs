@@ -23,6 +23,7 @@ use gitcore::pathspec::{
 };
 use gitcore::read_cache::IndexState;
 use gitcore::repository::{Repository, the_repository};
+use gitcore::rerere::*;
 use gitcore::setup::{have_repository, prefix_path, setup_git_directory, setup_work_tree};
 use gitcore::string_list::StringList;
 use gitcore::usage::b;
@@ -87,6 +88,7 @@ fn check_ignore(istate: &IndexState, prefix: Prefix, args: &[Vec<u8>]) -> i32 {
     records(|path| {
         let flags = PATHSPEC_SYMLINK_LEADING_PATH | PATHSPEC_KEEP_ORDER;
         let pathspec = parse_pathspec(PATHSPEC_ALL_MAGIC & !PATHSPEC_FROMTOP, flags, prefix, &[path]);
+        gitcore::submodule::die_path_inside_submodule(istate, &pathspec);
         let seen = find_pathspecs_matching_against_index(&pathspec, istate, PsSkipWorktreeAction::Heed);
         for (item, &seen) in pathspec.items.iter().zip(&seen) {
             let mut pattern = || dir.last_matching_pattern(istate, &item.match_, &mut libc::DT_UNKNOWN.clone());
@@ -397,6 +399,29 @@ fn merge(istate: &IndexState, args: &[Vec<u8>]) -> i32 {
     result as i32
 }
 
+/// git rerere [--rerere-autoupdate] [clear | forget <pathspec> | gc | remaining | status]
+fn rerere(repo: &'static Repository, prefix: Prefix, args: &[Vec<u8>]) -> i32 {
+    let auto = args.first().is_some_and(|arg| arg == b"--rerere-autoupdate");
+    let flags = if auto { RERERE_AUTOUPDATE } else { 0 };
+    let args = &args[usize::from(auto)..];
+    let mut merge_rr = MergeRr::new();
+    match args.first().map(Vec::as_slice) {
+        None => return repo_rerere(repo, flags),
+        Some(b"forget") => return rerere_forget(repo, &parse_pathspec(0, PATHSPEC_PREFER_CWD, prefix, &args[1..])),
+        Some(b"clear") => rerere_clear(repo, &mut merge_rr),
+        Some(b"gc") => rerere_gc(repo, &mut merge_rr, 0),
+        Some(b"status") => drop(rerere_cache_setup(repo, &mut merge_rr, flags | RERERE_READONLY)),
+        Some(b"remaining") => rerere_remaining(repo, &mut merge_rr),
+        _ => die!("unknown command"),
+    }
+    if [&b"status"[..], b"remaining"].contains(&args[0].as_slice()) {
+        for item in merge_rr.iter().filter(|item| !matches!(item.util, Some(RerereUtil::Resolved))) {
+            printf!("{}\n", b(&item.string));
+        }
+    }
+    0
+}
+
 pub fn cmd_files(args: &mut Vec<Vec<u8>>) -> i32 {
     let repo = the_repository();
     let prefix = setup_git_directory(repo);
@@ -421,6 +446,7 @@ pub fn cmd_files(args: &mut Vec<Vec<u8>>) -> i32 {
         Some(b"checkout") => return checkout(istate, &rest[0]),
         Some(b"check-rules") => check_rules(istate, rest),
         Some(b"merge") => return merge(istate, rest),
+        Some(b"rerere") => return rerere(repo, prefix, rest),
         _ => die!("unknown command"),
     }
     0

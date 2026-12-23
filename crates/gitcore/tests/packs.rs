@@ -10,6 +10,10 @@ use gitcore::csum_file::CSUM_HASH_IN_STREAM;
 use gitcore::environment::FSYNC_COMPONENT_PACK;
 use gitcore::hash::{HashCtx, ObjectId};
 use gitcore::hex::get_oid_hex;
+use gitcore::midx::{MIDX_WRITE_INCREMENTAL, MIDX_WRITE_NO_CHAIN, MIDX_WRITE_REV_INDEX, verify_midx_file};
+use gitcore::midx_write::{
+    expire_midx_packs, midx_repack, write_midx_file, write_midx_file_compact, write_midx_file_only,
+};
 use gitcore::object::ObjectType;
 use gitcore::odb::{
     ForEachObjectOptions, FsckOptions, OBJECT_INFO_LOOKUP_REPLACE, ODB_FOR_EACH_OBJECT_PACK_ORDER, ODB_FSCK_FULL,
@@ -24,11 +28,13 @@ use gitcore::pack_write::{
 };
 use gitcore::packfile::repo_packs;
 use gitcore::repository::Repository;
+use gitcore::string_list::StringList;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::Read as _;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The object database for the threads that read objects.
 struct Shared(&'static Odb);
@@ -144,6 +150,7 @@ fn worker() {
             println!("> {ret}\n> {nr}");
         }
         "write" => write_again(repo, &std::fs::read_to_string("limit").unwrap_or_default()),
+        job if job.starts_with("midx") => midx_job(repo, &job[4..], &input),
         "name-hash" => {
             for name in input.lines().map(str::as_bytes) {
                 println!(
@@ -156,6 +163,66 @@ fn worker() {
         }
         _ => panic!("unknown job {job}"),
     }
+}
+
+/// Does what git multi-pack-index does with the same arguments, and prints the
+/// result.
+fn midx_job(repo: &'static Repository, job: &str, input: &str) {
+    let source = repo.objects().source().files().primary().packed;
+    let mut flags = 0;
+    let (mut preferred, mut base, mut batch_size) = (None, None, 0);
+    let mut words = Vec::new();
+    for word in job.split_whitespace() {
+        match word.split_once('=') {
+            _ if word == "--rev" => flags |= MIDX_WRITE_REV_INDEX,
+            _ if word == "--incremental" => flags |= MIDX_WRITE_INCREMENTAL,
+            _ if word == "--no-write-chain-file" => flags |= MIDX_WRITE_NO_CHAIN,
+            Some(("--preferred-pack", name)) => preferred = Some(name.as_bytes()),
+            Some(("--base", name)) => base = Some(name.as_bytes()),
+            Some(("--batch-size", size)) => batch_size = size.parse().unwrap(),
+            _ => words.push(word),
+        }
+    }
+    let ret = match words[..] {
+        ["write"] if base.is_none() => write_midx_file(source, preferred, None, flags),
+        ["write"] => write_midx_file_only(source, None, preferred, None, base, flags),
+        ["only"] => {
+            let mut list: StringList = StringList::new();
+            input.lines().for_each(|l| _ = list.insert(l));
+            write_midx_file_only(source, Some(&list), preferred, None, base, flags)
+        }
+        ["compact", from, to] => {
+            let m = source.get_multi_pack_index().unwrap();
+            let find = |hash: &str| {
+                std::iter::successors(Some(m.clone()), |m| m.base_midx.clone())
+                    .find(|m| m.checksum().to_string() == hash)
+                    .unwrap()
+            };
+            write_midx_file_compact(source, &find(from), &find(to), base, flags | MIDX_WRITE_INCREMENTAL)
+        }
+        ["expire"] => expire_midx_packs(source, flags),
+        ["repack"] => midx_repack(source, batch_size, flags),
+        ["verify"] => i32::from(!verify_midx_file(source, flags)),
+        ["show"] => {
+            let m = source.get_multi_pack_index().unwrap();
+            // The test tool of upstream looks for it in the last layer only.
+            if !m.has_chain {
+                println!("> {}", String::from_utf8_lossy(m.pack_name(m.midx_preferred_pack().unwrap())));
+            }
+            for i in 0..m.total_packs() {
+                let p = m.nth_bitmapped_pack(i).unwrap();
+                println!("> {}", String::from_utf8_lossy(p.p.basename()));
+                println!(">   bitmap_pos: {}\n>   bitmap_nr: {}", p.bitmap_pos, p.bitmap_nr);
+            }
+            assert!(m.layers().all(|m| m.load_midx_revindex()));
+            for i in 0..m.total_objects() {
+                assert_eq!(m.midx_to_pack_pos(m.pack_pos_to_midx(i)), Some(i));
+            }
+            0
+        }
+        _ => panic!("unknown job {job}"),
+    };
+    println!("> {ret}");
 }
 
 /// Writes what is next to the only pack again, and the pack with another number
@@ -516,4 +583,204 @@ fn name_hashes() {
     let names = "a\nMakefile\ndir/file.c\nother/file.c\nwith space/and\ttab\n\u{e9}t\u{e9}/x\n/\na//b\n";
     let theirs = repo.test_tool_in(&["name-hash"], names.as_bytes());
     assert_eq!(ori(&repo, "name-hash", names.as_bytes()), String::from_utf8(theirs.stdout).unwrap());
+}
+
+/// The files of the multi-pack index.
+fn midx_files(repo: &Repo) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for dir in ["", "multi-pack-index.d"] {
+        for entry in std::fs::read_dir(repo.pack_dir().join(dir)).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.contains("multi-pack-index") && path.is_file() || name.contains("tmp") {
+                files.insert(format!("{dir}/{name}"), std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+fn restore(repo: &Repo, files: &BTreeMap<String, Vec<u8>>) {
+    for name in midx_files(repo).keys() {
+        std::fs::remove_file(repo.pack_dir().join(name.trim_start_matches('/'))).unwrap();
+    }
+    for (name, data) in files {
+        std::fs::write(repo.pack_dir().join(name.trim_start_matches('/')), data).unwrap();
+    }
+}
+
+/// Runs the same with upstream and ori, starting from the same files.
+fn compare_midx(repo: &Repo, args: &str, input: &str) {
+    let before = midx_files(repo);
+    // The packs must keep their time.
+    let packs: Vec<PathBuf> = ["pack", "idx", "rev"].iter().flat_map(|ext| repo.packs(ext)).collect();
+    let saved = |path: &Path| repo.dir.join(path.file_name().unwrap());
+    packs.iter().for_each(|p| std::fs::hard_link(p, saved(p)).unwrap());
+    let theirs =
+        repo.try_git(&[&["multi-pack-index"], &args.split(' ').collect::<Vec<_>>()[..]].concat(), input.as_bytes());
+    let their_files = midx_files(repo);
+    let their_packs = repo.packs("pack");
+    for path in ["pack", "idx", "rev"].iter().flat_map(|ext| repo.packs(ext)).filter(|path| !packs.contains(path)) {
+        std::fs::remove_file(path).unwrap();
+    }
+    for path in &packs {
+        if !path.exists() {
+            std::fs::hard_link(saved(path), path).unwrap();
+        }
+        std::fs::remove_file(saved(path)).unwrap();
+    }
+    restore(repo, &before);
+    let job = if args.contains("--stdin-packs") {
+        args.replace("--stdin-packs", "").replacen("write", "only", 1)
+    } else {
+        args.to_owned()
+    };
+    let job = job.replace("--bitmap", "--rev");
+    let ours = repo.worker("worker", &format!("midx {job}"), input.as_bytes());
+    let what = format!("{args}: {}", String::from_utf8_lossy(&ours.stderr));
+    let ours_out = worker_output(&ours);
+    assert_eq!(theirs.status.success(), ours_out.ends_with("0\n") && ours.status.success(), "{what}");
+    assert_eq!(
+        messages(repo, &String::from_utf8_lossy(&ours.stderr)),
+        messages(repo, &String::from_utf8_lossy(&theirs.stderr))
+    );
+    let ours = midx_files(repo);
+    assert_eq!(ours.keys().collect::<Vec<_>>(), their_files.keys().collect::<Vec<_>>(), "{what}");
+    assert!(ours == their_files, "{what}");
+    assert_eq!(repo.packs("pack"), their_packs);
+    assert!(repo.try_git(&["multi-pack-index", "verify"], b"").status.success() || !theirs.stderr.is_empty(), "{what}");
+}
+
+fn show(repo: &Repo) {
+    let mut theirs = Vec::new();
+    if repo.pack_dir().join("multi-pack-index").exists() {
+        theirs = repo.test_tool(&["read-midx", "--preferred-pack", ".git/objects"]).stdout;
+    }
+    theirs.extend(repo.test_tool(&["read-midx", "--bitmap", ".git/objects"]).stdout);
+    assert_eq!(ori(repo, "midx show", b""), String::from_utf8(theirs).unwrap() + "0\n");
+}
+
+#[test]
+fn writes_the_same_multi_pack_index() {
+    formats(|repo| {
+        repo.git(&["repack", "-adq"]);
+        for (branch, seed) in [("a", 2), ("b", 3), ("c", 4)] {
+            repo.import(branch, seed, 20);
+            // Objects that are in several packs
+            repo.git(&["repack", "-q"]);
+            let some = repo.git(&["rev-parse", "main~5", "main~5^{tree}", branch]);
+            let before = repo.packs("pack");
+            repo.git_in(&["pack-objects", "-q", ".git/objects/pack/pack"], some.as_bytes());
+            // The newest pack is used for objects in several packs. The small one must be
+            // the older one, for expiring to find it unused however long this takes.
+            for pack in repo.packs("pack").iter().filter(|pack| !before.contains(pack)) {
+                let time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+                std::fs::File::open(pack).unwrap().set_modified(time).unwrap();
+            }
+        }
+        let names: Vec<String> =
+            repo.packs("idx").iter().map(|p| p.file_name().unwrap().to_str().unwrap().to_owned()).collect();
+        compare_midx(repo, "write", "");
+        compare_midx(repo, "write", ""); // nothing to do
+        repo.git(&["config", "midx.version", "2"]);
+        compare_midx(repo, "write", "");
+        repo.git(&["config", "--unset", "midx.version"]);
+        compare_midx(repo, &format!("write --preferred-pack={}", names[2]), "");
+        compare_midx(repo, "write --preferred-pack=nonsense", "");
+        std::fs::remove_file(repo.pack_dir().join("multi-pack-index")).unwrap();
+        compare_midx(repo, "write --stdin-packs", &(names[1..3].join("\n") + "\n"));
+        repo.import("d", 5, 10);
+        compare_midx(repo, "write", "");
+        compare_midx(repo, "expire", "");
+        let nr = repo.packs("pack").len();
+        assert!(nr < 7);
+        compare_midx(repo, "repack --batch-size=100000", "");
+        compare_midx(repo, "repack", "");
+        assert!(repo.packs("pack").len() > nr);
+        compare_midx(repo, "expire", "");
+        assert_eq!(repo.packs("pack").len(), 1);
+    });
+}
+
+/// Only the part of the bitmap that is in the index itself; upstream writes the
+/// bitmap for the other tests.
+#[test]
+fn writes_the_same_reverse_index() {
+    formats(|repo| {
+        repo.git(&["repack", "-adq"]);
+        repo.import("a", 2, 20);
+        let write = |repo: &Repo, git: &[&str], ori_job: &str| {
+            let before = midx_files(repo);
+            repo.git(git);
+            let mut theirs = midx_files(repo);
+            show(repo);
+            restore(repo, &before);
+            assert_eq!(ori(repo, ori_job, b""), "0\n");
+            let ours = midx_files(repo);
+            restore(repo, &theirs);
+            theirs.retain(|name, _| !name.ends_with(".bitmap"));
+            let ours: BTreeMap<_, _> = ours.into_iter().filter(|(name, _)| !name.ends_with(".bitmap")).collect();
+            assert_eq!(ours.keys().collect::<Vec<_>>(), theirs.keys().collect::<Vec<_>>());
+            assert!(ours == theirs);
+        };
+        write(repo, &["multi-pack-index", "write", "--bitmap"], "midx write --rev");
+        for (branch, seed) in [("b", 3), ("c", 4), ("d", 5)] {
+            repo.import(branch, seed, 20);
+            write(repo, &["multi-pack-index", "write", "--bitmap", "--incremental"], "midx write --rev --incremental");
+        }
+        let chain = std::fs::read_to_string(repo.pack_dir().join("multi-pack-index.d/multi-pack-index-chain")).unwrap();
+        let layers: Vec<&str> = chain.lines().collect();
+        assert_eq!(layers.len(), 4);
+        repo.git(&["config", "midx.version", "2"]);
+        write(
+            repo,
+            &["multi-pack-index", "compact", "--bitmap", "--incremental", layers[1], layers[2]],
+            &format!("midx compact --rev {} {}", layers[1], layers[2]),
+        );
+        compare(repo);
+    });
+}
+
+/// Index files with offsets that need 64 bits; there are no packs that large.
+#[test]
+fn midx_with_large_offsets() {
+    formats(|repo| {
+        repo.git(&["repack", "-adq"]);
+        index_pack(repo, "2,0x4000");
+        let idx = &repo.packs("idx")[0];
+        let mut data = std::fs::read(idx).unwrap();
+        let nr = u32::from_be_bytes(data[8 + 4 * 255..][..4].try_into().unwrap()) as usize;
+        let rawsz = if repo.git(&["rev-parse", "HEAD"]).trim_end().len() == 40 { 20 } else { 32 };
+        let table = 8 + 1024 + nr * (rawsz + 8);
+        data[table + 3] = 2; // the first large offset is above 2^33
+        data[table + 8 + 4] = 0x90; // the second one above 2^31
+        overwrite(idx, &data);
+        compare_midx(repo, "write", "");
+    });
+}
+
+#[test]
+fn damaged_midx() {
+    let Some(repo) = Repo::new("sha1") else { return };
+    repo.import("main", 1, 10);
+    repo.git(&["repack", "-adq"]);
+    repo.import("a", 2, 10);
+    repo.git(&["multi-pack-index", "write"]);
+    let path = repo.pack_dir().join("multi-pack-index");
+    let good = std::fs::read(&path).unwrap();
+    let mut rng = Rng(9);
+    let mut at: Vec<usize> = vec![0, 4, 5, 6, 11, 12, 20, 25, 80, good.len() - 1];
+    at.extend((0..15).map(|_| rng.next() as usize % good.len()));
+    for at in at {
+        let mut data = good.clone();
+        data[at] ^= 0x41;
+        overwrite(&path, &data);
+        let theirs = repo.try_git(&["multi-pack-index", "verify"], b"");
+        let ours = repo.worker("worker", "midx verify", b"");
+        let (ours_err, their_err) = (String::from_utf8_lossy(&ours.stderr), String::from_utf8_lossy(&theirs.stderr));
+        // The order in which objects of a pack are checked is up to qsort().
+        let (ours_err, their_err) = (messages(&repo, &ours_err), messages(&repo, &their_err));
+        assert_eq!(sorted(&ours_err), sorted(&their_err), "byte {at}");
+        assert_eq!(worker_output(&ours) == "0\n", theirs.status.success(), "byte {at}");
+    }
 }

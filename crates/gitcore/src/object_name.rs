@@ -18,8 +18,9 @@ use crate::object::{ObjectType, S_IFINVALID};
 use crate::odb::ForEachObjectOptions;
 use crate::oid_array::OidArray;
 use crate::oidtree::OidPrefix;
-use crate::path::file_exists;
+use crate::path::repo_file_exists;
 use crate::prio_queue::PrioQueue;
+use crate::read_cache::IndexState;
 use crate::refs::{
     REFNAME_ALLOW_ONELEVEL, Reference, ReflogCutoff, check_refname_format, get_main_ref_store, repo_dwim_log,
     repo_dwim_ref,
@@ -957,7 +958,7 @@ fn diagnose_invalid_oid_path(
     tree_oid: &ObjectId,
     object_name: &[u8],
 ) {
-    if file_exists(filename) {
+    if repo_file_exists(r, filename) {
         die!("path '{}' exists on disk, but not in '{}'", b(filename), b(object_name));
     }
     if is_missing_file_error(errno()) {
@@ -974,6 +975,43 @@ fn diagnose_invalid_oid_path(
             );
         }
         die!("path '{}' does not exist in '{}'", b(filename), b(object_name));
+    }
+}
+
+/// Must be called only when `:stage:filename` doesn't exist.
+fn diagnose_invalid_index_path(istate: &IndexState, stage: u32, prefix: &[u8], filename: &[u8]) {
+    let find = |name: &[u8]| {
+        let (Ok(pos) | Err(pos)) = istate.name_pos(name);
+        istate.get(pos).filter(|ce| !ce.is_sparse_dir() && ce.name() == name)
+    };
+    // Wrong stage number?
+    if let Some(ce) = find(filename) {
+        die!(
+            "path '{}' is in the index, but not at stage {}\nhint: Did you mean ':{}:{}'?",
+            b(filename),
+            stage,
+            ce.stage(),
+            b(filename)
+        );
+    }
+    // Confusion between relative and absolute filenames?
+    let fullname = [prefix, filename].concat();
+    if let Some(ce) = find(&fullname) {
+        die!(
+            "path '{}' is in the index, but not '{}'\nhint: Did you mean ':{}:{}' aka ':{}:./{}'?",
+            b(&fullname),
+            b(filename),
+            ce.stage(),
+            b(&fullname),
+            ce.stage(),
+            b(filename)
+        );
+    }
+    if repo_file_exists(istate.repo, filename) {
+        die!("path '{}' exists on disk, but not in the index", b(filename));
+    }
+    if is_missing_file_error(errno()) {
+        die!("path '{}' does not exist (neither on disk nor in the index)", b(filename));
     }
 }
 
@@ -1032,12 +1070,32 @@ fn get_oid_with_context_1(
             list.reverse();
             return get_oid_oneline(r, &rest[1..], &list).map(|oid| (oid, oc)).ok_or(GetOidError::MissingObject);
         }
-        let (_stage, path) = match rest {
-            [stage @ b'0'..=b'3', b':', path @ ..] => (stage - b'0', path),
+        let (stage, path) = match rest {
+            [stage @ b'0'..=b'3', b':', path @ ..] => (u32::from(stage - b'0'), path),
             _ => (0, rest),
         };
         let path = resolve_relative_path(r, path).unwrap_or_else(|| path.to_vec());
-        die!("not ported: looking up '{}' in the index", b(&path));
+        if r.index().nr() == 0 {
+            r.read_index();
+        }
+        let index = r.index();
+        let (Ok(pos) | Err(pos)) = index.name_pos(&path);
+        let mut same_name = (pos..).map_while(|pos| index.get(pos)).take_while(|ce| ce.name() == path);
+        if let Some(ce) = same_name.find(|ce| ce.stage() == stage) {
+            if ce.is_sparse_dir() {
+                if only_to_die {
+                    diagnose_invalid_index_path(&index, stage, prefix, &path);
+                }
+                return Err(GetOidError::MissingObject);
+            }
+            oc.mode = ce.mode();
+            oc.path = (flags & GET_OID_RECORD_PATH != 0).then_some(path);
+            return Ok((ce.oid(), oc));
+        }
+        if only_to_die && rest.first().is_some_and(|&c| c != b'/') {
+            diagnose_invalid_index_path(&index, stage, prefix, &path);
+        }
+        return Err(GetOidError::MissingObject);
     }
 
     let mut bracket_depth = 0;

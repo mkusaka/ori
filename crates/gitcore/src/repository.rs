@@ -3,7 +3,7 @@
 use crate::config::{ConfigSet, git_config_perm};
 use crate::environment::RepoConfigValues;
 use crate::fsmonitor_settings::FsmonitorSettings;
-use crate::hash::HashAlgo;
+use crate::hash::{HashAlgo, ObjectId};
 use crate::hook::HookConfig;
 use crate::lockfile::LockFile;
 use crate::object::ParsedObjectPool;
@@ -11,6 +11,8 @@ use crate::odb::Odb;
 use crate::parse::{git_env_bool, git_parse_maybe_bool};
 use crate::read_cache::IndexState;
 use crate::setup::{self, RepositoryFormat};
+use crate::submodule::submodule_name_to_gitdir;
+use crate::submodule_config::{SubmoduleCache, submodule_from_path};
 use crate::usage::b;
 use crate::wrapper::getenv;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -155,6 +157,8 @@ pub struct Repository {
     /// The stores of the current worktree, of submodules and of other
     /// worktrees; see `refs::get_main_ref_store()`.
     pub(crate) refs_private: Cell<Option<crate::refs::Refs>>,
+    /// The submodules of .gitmodules files; see submodule_config.
+    pub(crate) submodule_cache: SubmoduleCache,
     pub(crate) submodule_ref_stores: crate::refs::RefStoreMap,
     pub(crate) worktree_ref_stores: crate::refs::RefStoreMap,
     pub(crate) alternate_shallow_file: PathCell,
@@ -323,6 +327,31 @@ impl Repository {
         Some(repo)
     }
 
+    /// `repo_submodule_init()`: sets up the repository of the submodule at
+    /// `path`, given relative to the root of the superproject, in the named tree
+    /// or, without one, in the work tree.
+    pub fn submodule_init(
+        superproject: &'static Repository,
+        path: &[u8],
+        treeish_name: Option<&ObjectId>,
+    ) -> Option<&'static Repository> {
+        let in_worktree = |rel: &[u8]| crate::path::repo_worktree_path(superproject, rel);
+        let populated = in_worktree(&[path, b"/.git"].concat())
+            .and_then(|gitdir| Repository::open(&gitdir, in_worktree(path).as_deref()));
+        let subrepo = populated.or_else(|| {
+            // If initialization fails then it may be due to the submodule
+            // not being populated in the superproject's worktree.  Instead
+            // we can try to initialize the submodule by finding it's gitdir
+            // in the superproject's 'modules' directory.  In this case the
+            // submodule would not have a worktree.
+            let sub = submodule_from_path(superproject, treeish_name, path)?;
+            Repository::open(&submodule_name_to_gitdir(superproject, &sub.name), None)
+        })?;
+        let prefix = superproject.submodule_prefix.get().unwrap_or_default();
+        subrepo.submodule_prefix.set(Some(leak([prefix, path, b"/"].concat())));
+        Some(subrepo)
+    }
+
     /// `repo_clear()` for a repository that is about to be set up again.
     pub fn clear(&self) {
         crate::refs::repo_release_ref_stores(self);
@@ -344,6 +373,7 @@ impl Repository {
         self.clear_settings();
         self.config_values.reset();
         self.config_clear();
+        self.submodule_cache.clear();
         self.promisor_remote_config.take();
         self.remote_state.clear();
         self.objects.set(None);

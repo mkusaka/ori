@@ -1,7 +1,7 @@
 //! Commands that behave like parts of the git commands of the same name.
 
 use gitcore::commit::{get_fork_point, lookup_commit_reference_by_name};
-use gitcore::ident::split_ident_line;
+use gitcore::ident::{apply_mailmap_to_header, split_ident_line};
 use gitcore::mailmap::Mailmap;
 use gitcore::object_name::{
     GET_OID_QUIETLY, INTERPRET_BRANCH_HEAD, INTERPRET_BRANCH_LOCAL, INTERPRET_BRANCH_REMOTE,
@@ -11,7 +11,7 @@ use gitcore::repository::{Repository, the_repository};
 use gitcore::usage::b;
 use gitcore::{die, environment, printf, promisor_remote, setup};
 
-fn open() -> (&'static Repository, Option<&'static [u8]>) {
+pub fn open() -> (&'static Repository, Option<&'static [u8]>) {
     let r = the_repository();
     if gitcore::parse::git_env_bool("GIT_NO_LAZY_FETCH", false) {
         r.fetch_if_missing.set(false);
@@ -99,6 +99,18 @@ pub fn cmd_check_mailmap(args: &mut Vec<Vec<u8>>) -> i32 {
             printf!("{}{}<{}>\n", b(name), if name.is_empty() { "" } else { " " }, b(mail));
         }
     }
+    0
+}
+
+/// `mapped-object <object>`: like `git cat-file --use-mailmap -p` of a commit or tag
+pub fn cmd_mapped_object(args: &mut Vec<Vec<u8>>) -> i32 {
+    let (r, _) = open();
+    let mut mailmap = Mailmap::default();
+    mailmap.read(r);
+    let oid = repo_get_oid_with_flags(r, &args[1], 0).ok().unwrap();
+    let (_, mut buf) = r.objects().read_object(&oid).unwrap();
+    apply_mailmap_to_header(&mut buf, &[b"author ", b"committer ", b"tagger "], &mailmap);
+    printf!("{}", b(&buf));
     0
 }
 

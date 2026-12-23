@@ -257,6 +257,11 @@ impl ParsedObjectPool {
         None
     }
 
+    /// `alloc_commit_node()`: a commit without a name that is not found by a lookup.
+    pub(crate) fn alloc_commit_node(&self, null: &ObjectId) -> crate::alloc::CommitRef {
+        self.alloc.alloc_commit_node(null)
+    }
+
     /// `get_max_object_index()`: the number of buckets.
     pub fn max_index(&self) -> usize {
         self.obj_hash.borrow().len()

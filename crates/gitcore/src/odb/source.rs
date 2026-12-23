@@ -86,7 +86,7 @@ pub trait OdbSource {
         &'static self,
         request: Option<&ObjectInfo>,
         cb: &mut ForEachObjectCb<'_>,
-        opts: &ForEachObjectOptions,
+        opts: &ForEachObjectOptions<'_>,
     ) -> i32;
 
     /// May count an object more than once.
