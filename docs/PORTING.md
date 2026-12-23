@@ -138,6 +138,9 @@ failure does not count as passing because of such an error.
   turns and compares everything with upstream alone, for the workflows in
   `compat/interop/workflows` and the variants of `compat/interop/matrix.tsv`;
   `compat/interop/self_test.py` tests that harness.
+* [verification.md](verification.md) lists the properties to be proved, and what
+  has been proved. After a change to an `unsafe` block run
+  `compat/verify/unsafe_inventory.py`.
 * Never run a `*.setup` script by hand inside a checkout: it creates commits,
   branches and tags in whatever repository it finds. Use
   `d=$(mktemp -d) && cd "$d" && sh /absolute/path`.
