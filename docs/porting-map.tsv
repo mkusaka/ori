@@ -392,3 +392,5 @@ remote-curl.c	githttp::remote_curl	ported (executable git-remote-http with its a
 http-push.c	githttp::http_push	ported (executable git-http-push in crates/githttp; needs libexpat)
 http-fetch.c	githttp::http_fetch	ported (executable git-http-fetch in crates/githttp)
 imap-send.c	githttp::imap_send	ported (executable git-imap-send in crates/githttp, as built with libcurl and without OpenSSL)
+builtin/backfill.c	gitcore::builtin::backfill	ported
+builtin/repo.c	gitcore::builtin::repo	ported

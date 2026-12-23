@@ -2,6 +2,7 @@
 
 pub mod apply;
 pub mod archive;
+pub mod backfill;
 pub mod branch;
 pub mod bugreport;
 pub mod bundle;
@@ -59,6 +60,7 @@ pub mod reflog;
 pub mod refs;
 pub mod repack;
 pub mod replace;
+pub mod repo;
 pub mod rev_list;
 pub mod rev_parse;
 pub mod shortlog;
