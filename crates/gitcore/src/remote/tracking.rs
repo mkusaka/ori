@@ -5,11 +5,11 @@ use super::{
     remotes_remote_get,
 };
 use crate::advice::{Advice, advice_enabled};
-use crate::commit::lookup_commit_reference;
-use crate::commit_reach::{AheadBehindCount, ahead_behind};
+use crate::commit::{clear_commit_marks, lookup_commit_reference};
 use crate::environment::PushDefault;
 use crate::refs::refname_match;
 use crate::repository::{Repository, the_repository};
+use crate::revision::{ALL_REV_FLAGS, RevInfo, SYMMETRIC_LEFT, setup_revisions};
 use crate::strmap::StrMap;
 use crate::usage::b;
 
@@ -183,11 +183,29 @@ fn stat_branch_pair(branch_name: &[u8], base: &[u8], abf: AheadBehindFlags) -> O
         AheadBehindFlags::Unspecified => BUG!("stat_branch_pair: invalid abf '{}'", abf as i32),
     }
 
-    // Upstream runs "rev-list --left-right ours...theirs" internally, and counts
-    // the commits on each side. This is the same count without that machinery.
-    let mut counts = [AheadBehindCount { tip_index: 0, base_index: 1, ..Default::default() }];
-    ahead_behind(repo, &[ours, theirs], &mut counts);
-    Some(TrackingStat { differs: true, ours: counts[0].ahead, theirs: counts[0].behind })
+    // Run "rev-list --left-right ours...theirs" internally...
+    let range = xstrfmt!("{}...{}", ours.object.oid, theirs.object.oid);
+    let argv = vec![Vec::new(), b"--left-right".to_vec(), range, b"--".to_vec()];
+    let mut revs = RevInfo::new(repo, None);
+    setup_revisions(argv, &mut revs, None);
+    if !revs.prepare_walk() {
+        die!("revision walk setup failed");
+    }
+
+    // ... and count the commits on each side.
+    let mut stat = TrackingStat { differs: true, ..Default::default() };
+    while let Some(c) = revs.get_revision() {
+        if c.object.has(SYMMETRIC_LEFT) {
+            stat.ours += 1;
+        } else {
+            stat.theirs += 1;
+        }
+    }
+
+    // clear object flags smudged by the above traversal
+    clear_commit_marks(ours, ALL_REV_FLAGS);
+    clear_commit_marks(theirs, ALL_REV_FLAGS);
+    Some(stat)
 }
 
 /// Looks up the tracking branch for the given branch and if present, optionally
