@@ -60,6 +60,7 @@ pub mod csum_file;
 pub mod ctype;
 pub mod daemon;
 pub mod date;
+pub mod decorate;
 pub mod delta_islands;
 pub mod diagnose;
 pub mod diff;
