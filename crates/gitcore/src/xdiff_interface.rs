@@ -1,10 +1,11 @@
 //! Git's interface to xdiff. Ported from xdiff-interface.c.
-//!
-//! `read_mmblob()` depends on the object database and is not ported yet.
 
 use crate::config::{KeyValueInfo, config_error_nonbool};
 use crate::ctype::isspace;
 use crate::environment::{Int, git_default_config};
+use crate::hash::ObjectId;
+use crate::object::ObjectType;
+use crate::odb::Odb;
 use crate::regex::Regex;
 use crate::usage::b;
 use crate::wrapper::{fopen_read, stat};
@@ -185,6 +186,17 @@ pub fn read_mmfile(filename: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     Some(buf)
+}
+
+/// `read_mmblob()`: the contents of a blob; empty for the null name.
+pub fn read_mmblob(odb: &'static Odb, oid: &ObjectId) -> Vec<u8> {
+    if oid.is_null() {
+        return Vec::new();
+    }
+    match odb.read_object(oid) {
+        Some((ObjectType::Blob, buf)) => buf,
+        _ => die!("unable to read blob object {}", oid),
+    }
 }
 
 pub fn buffer_is_binary(buf: &[u8]) -> bool {
