@@ -19,7 +19,7 @@ pub fn cmd_prune_packed(
         opt_negbit(b'q', "quiet", &opts, "be quiet", PRUNE_PACKED_VERBOSE),
     ];
     if parse_options(&mut args, prefix, &options, USAGE, 0) > 0 {
-        usage_msg_opt(format_args!("too many arguments"), USAGE, &options);
+        usage_msg_opt(tr!("too many arguments"), USAGE, &options);
     }
     prune_packed_objects(the_repository(), opts.get());
     0

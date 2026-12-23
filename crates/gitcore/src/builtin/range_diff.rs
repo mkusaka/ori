@@ -3,6 +3,7 @@
 use crate::color::GitColorbool;
 use crate::config::repo_config;
 use crate::diff::{DiffOptions, add_diff_options, diff_setup_done, git_diff_ui_config};
+use crate::gettext::Translated;
 use crate::object_name::repo_get_oid_committish;
 use crate::parse::git_parse_unsigned;
 use crate::parse_options::*;
@@ -78,35 +79,30 @@ pub fn cmd_range_diff(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _: 
     let dash_dash = args.iter().position(|arg| arg == b"--");
     let is_revision = |arg: &Vec<u8>| repo_get_oid_committish(r, arg).is_some();
     let is_range = |arg: &Vec<u8>| is_range_diff_range(arg);
-    let check = |args: &[Vec<u8>], is_valid: &dyn Fn(&Vec<u8>) -> bool, what: &str| {
-        if let Some(arg) = args.iter().find(|arg| !is_valid(arg)) {
-            usage_msg_opt(format_args!("not a {what}: '{}'", b(arg)), USAGE, &options);
-        }
-    };
+    let usage = |msg: Translated| -> ! { usage_msg_opt(msg, USAGE, &options) };
     let undecided = dash_dash.is_none();
     let (range1, range2, used);
     if dash_dash == Some(3) || undecided && args.len() > 2 && args[..3].iter().all(is_revision) {
-        if !undecided {
-            check(&args[..3], &is_revision, "revision");
+        if let Some(arg) = args[..3].iter().find(|arg| !undecided && !is_revision(arg)) {
+            usage(tr!("not a revision: '{}'", b(arg)));
         }
         range1 = [&args[0][..], b"..", &args[1]].concat();
         range2 = [&args[0][..], b"..", &args[2]].concat();
         used = 3;
     } else if dash_dash == Some(2) || undecided && args.len() > 1 && args[..2].iter().all(is_range) {
-        if !undecided {
-            check(&args[..2], &is_range, "commit range");
+        if let Some(arg) = args[..2].iter().find(|arg| !undecided && !is_range(arg)) {
+            usage(tr!("not a commit range: '{}'", b(arg)));
         }
         (range1, range2) = (args[0].clone(), args[1].clone());
         used = 2;
     } else if dash_dash == Some(1) || undecided && args.first().is_some_and(|arg| find_three_dots(arg).is_some()) {
-        check(&args[..1], &|arg| find_three_dots(arg).is_some(), "symmetric range");
-        let dots = find_three_dots(&args[0]).expect("checked");
+        let Some(dots) = find_three_dots(&args[0]) else { usage(tr!("not a symmetric range: '{}'", b(&args[0]))) };
         let (old, new) = (or_head(&args[0][..dots]), or_head(&args[0][dots + 3..]));
         range1 = [new, b"..", old].concat();
         range2 = [old, b"..", new].concat();
         used = 1;
     } else {
-        usage_msg_opt(format_args!("need two commit ranges"), USAGE, &options);
+        usage(tr!("need two commit ranges"));
     }
     // The paths follow, with the dashes if there were any.
     log_arg.borrow_mut().extend_from_slice(&args[used..]);

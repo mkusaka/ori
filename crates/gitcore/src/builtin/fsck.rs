@@ -9,6 +9,7 @@ use crate::fsck::{
     FsckMsgId, FsckMsgType, FsckOptions, FsckOptionsType, FsckReport, fsck_finish, fsck_object, fsck_walk,
     git_fsck_config,
 };
+use crate::gettext::Translated;
 use crate::hash::ObjectId;
 use crate::object::{ObjectType, S_IFMT, S_IFREG, s_isgitlink};
 use crate::object_name::repo_get_oid;
@@ -68,11 +69,9 @@ struct Fsck {
 
 type Snapshot = Vec<(Vec<u8>, ObjectId)>;
 
-fn printable_type(repo: &'static Repository, oid: &ObjectId, type_: ObjectType) -> &'static str {
-    match type_ {
-        ObjectType::None => repo.objects().object_type(oid).map_or("unknown", ObjectType::name),
-        type_ => type_.name(),
-    }
+fn printable_type(repo: &'static Repository, oid: &ObjectId, type_: ObjectType) -> Translated {
+    let type_ = if type_ == ObjectType::None { repo.objects().object_type(oid) } else { Some(type_) };
+    type_.map_or_else(|| tr!("unknown"), |type_| Translated(type_.name().into()))
 }
 
 /// The names of `fsck_walk_options` are only given after all objects were
@@ -88,11 +87,11 @@ fn fsck_objects_error_func(
     let type_ = printable_type(o.repo, oid, type_);
     match msg_type {
         FsckMsgType::Warn => {
-            eprintf!("warning in {} {}: {}\n", type_, oid, b(message));
+            eprintf!(_("warning in {} {}: {}\n"), type_, oid, b(message));
             0
         }
         FsckMsgType::Error => {
-            eprintf!("error in {} {}: {}\n", type_, oid, b(message));
+            eprintf!(_("error in {} {}: {}\n"), type_, oid, b(message));
             1
         }
         _ => BUG!("{:?} (FSCK_IGNORE?) should never trigger this callback", msg_type),
@@ -106,10 +105,10 @@ fn mark_used(obj: Option<ObjectRef>) -> i32 {
 }
 
 impl Fsck {
-    fn objerror(&mut self, obj: ObjectRef, err: &str, walk_options: &FsckOptions) -> i32 {
+    fn objerror(&mut self, obj: ObjectRef, err: Translated, walk_options: &FsckOptions) -> i32 {
         self.errors_found |= ERROR_OBJECT;
         let type_ = printable_type(self.repo, &obj.oid, obj.type_());
-        eprintf!("error in {} {}: {}\n", type_, b(&walk_options.describe_object(&obj.oid)), err);
+        eprintf!(_("error in {} {}: {}\n"), type_, b(&walk_options.describe_object(&obj.oid)), err);
         -1
     }
 
@@ -124,15 +123,13 @@ impl Fsck {
         options: &FsckOptions,
     ) -> i32 {
         let repo = self.repo;
-        let describe = |obj: ObjectRef| {
-            let type_ = printable_type(repo, &obj.oid, obj.type_());
-            xstrfmt!("{:>7} {}", type_, b(&options.describe_object(&obj.oid)))
-        };
+        let type_of = |obj: ObjectRef| printable_type(repo, &obj.oid, obj.type_());
         let Some(obj) = obj else {
             let parent = parent.unwrap_or_else(|| BUG!("no object to mark"));
-            printf!("broken link from {}\n", b(&describe(parent)));
-            let type_ = if type_ == ObjectType::Any { "unknown" } else { type_.name() };
-            printf!("broken link from {:>7} unknown\n", type_);
+            printf!(_("broken link from {:>7} {}\n"), type_of(parent), b(&options.describe_object(&parent.oid)));
+            let unknown = tr!("unknown");
+            let type_ = if type_ == ObjectType::Any { &unknown.0 } else { type_.name().as_bytes() };
+            printf!(_("broken link from {:>7} {}\n"), b(type_), unknown);
             self.errors_found |= ERROR_REACHABLE;
             return 1;
         };
@@ -140,7 +137,7 @@ impl Fsck {
             && obj.type_() != type_
             && let Some(parent) = parent
         {
-            self.objerror(parent, "wrong object type in link", options);
+            self.objerror(parent, tr!("wrong object type in link"), options);
         }
         if obj.has(REACHABLE) {
             return 0;
@@ -156,7 +153,13 @@ impl Fsck {
             if let Some(parent) = parent
                 && !repo.objects().has_object(&obj.oid, odb::ODB_HAS_OBJECT_RECHECK_PACKED)
             {
-                printf!("broken link from {}\n              to {}\n", b(&describe(parent)), b(&describe(obj)));
+                printf!(
+                    _("broken link from {:>7} {}\n              to {:>7} {}\n"),
+                    type_of(parent),
+                    b(&options.describe_object(&parent.oid)),
+                    type_of(obj),
+                    b(&options.describe_object(&obj.oid))
+                );
                 self.errors_found |= ERROR_REACHABLE;
             }
             return 1;
@@ -179,7 +182,8 @@ impl Fsck {
     }
 
     fn traverse_reachable(&mut self, walk_options: &mut FsckOptions) {
-        let mut progress = self.show_progress.then(|| start_delayed_progress(self.repo, "Checking connectivity", 0));
+        let mut progress =
+            self.show_progress.then(|| start_delayed_progress(self.repo, tr!("Checking connectivity"), 0));
         let mut nr = 0;
         while let Some(obj) = self.pending.pop() {
             self.traverse_one_object(obj, walk_options);
@@ -223,7 +227,7 @@ impl Fsck {
             return;
         }
         let type_ = printable_type(self.repo, &obj.oid, obj.type_());
-        printf!("missing {} {}\n", type_, b(&walk_options.describe_object(&obj.oid)));
+        printf!("{}\n", tr!("missing {} {}", type_, b(&walk_options.describe_object(&obj.oid))));
         self.errors_found |= ERROR_REACHABLE;
     }
 
@@ -236,14 +240,11 @@ impl Fsck {
             return;
         }
         let repo = self.repo;
-        let show = |what: &str| {
-            let type_ = printable_type(repo, &obj.oid, obj.type_());
-            printf!("{} {} {}\n", what, type_, b(&walk_options.describe_object(&obj.oid)));
-        };
+        let type_ = printable_type(repo, &obj.oid, obj.type_());
         // Unreachable object that exists? Show it if asked to,
         // since this is something that is prunable.
         if self.show_unreachable {
-            show("unreachable");
+            printf!("{}\n", tr!("unreachable {} {}", type_, b(&walk_options.describe_object(&obj.oid))));
             return;
         }
         // "!USED" means that nothing at all points to it, including
@@ -260,7 +261,7 @@ impl Fsck {
             return;
         }
         if self.show_dangling {
-            show("dangling");
+            printf!("{}\n", tr!("dangling {} {}", type_, b(&walk_options.describe_object(&obj.oid))));
         }
         if !self.write_lost_and_found {
             return;
@@ -308,12 +309,13 @@ impl Fsck {
         // Look up all the requirements, warn about missing objects..
         let max = repo.parsed_objects.max_index();
         if self.verbose {
-            eprintf!("Checking connectivity ({} object{})\n", max, if max == 1 { "" } else { "s" });
+            let line = trn!(max as u64, "Checking connectivity ({} object)", "Checking connectivity ({} objects)", max);
+            eprintf!("{}\n", line);
         }
         for i in 0..max {
             let Some(obj) = repo.parsed_objects.indexed(i) else { continue };
             if self.verbose {
-                eprintf!("Checking {}\n", b(&walk_options.describe_object(&obj.oid)));
+                eprintf!("{}\n", tr!("Checking {}", b(&walk_options.describe_object(&obj.oid))));
             }
             if obj.has(REACHABLE) {
                 self.check_reachable_object(obj, walk_options);
@@ -341,22 +343,25 @@ impl Fsck {
         obj.clear_flags(REACHABLE);
         obj.set_flags(HAS_OBJ | SEEN);
         if self.verbose {
-            eprintf!("Checking {} {}\n", printable_type(repo, &obj.oid, obj.type_()), obj.oid);
+            eprintf!("{}\n", tr!("Checking {} {}", printable_type(repo, &obj.oid, obj.type_()), obj.oid));
         }
         if fsck_walk(Some(obj), obj_options, &mut |child, _, _| mark_used(child)) != 0 {
-            self.objerror(obj, "broken links", walk_options);
+            self.objerror(obj, tr!("broken links"), walk_options);
         }
         let err = fsck_object(obj, buffer, obj_options);
         if err == 0 {
             if self.show_root && obj.as_commit().is_some_and(|commit| commit.parents().is_none()) {
-                printf!("root {}\n", obj.oid);
+                printf!("{}\n", tr!("root {}", obj.oid));
             }
             if self.show_tags
                 && let Some(tag) = obj.as_tag()
                 && let Some(tagged) = tag.tagged()
             {
                 let type_ = printable_type(repo, &tagged.oid, tagged.type_());
-                printf!("tagged {} {} ({}) in {}\n", type_, tagged.oid, b(tag.tag().unwrap_or_default()), obj.oid);
+                printf!(
+                    "{}\n",
+                    tr!("tagged {} {} ({}) in {}", type_, tagged.oid, b(tag.tag().unwrap_or_default()), obj.oid)
+                );
             }
         }
         if let Some(tree) = obj.as_tree() {
@@ -394,7 +399,7 @@ impl Fsck {
                 return 0;
             }
             if self.verbose {
-                eprintf!("Checking reflog {}->{}\n", ent.old_oid, ent.new_oid);
+                eprintf!("{}\n", tr!("Checking reflog {}->{}", ent.old_oid, ent.new_oid));
             }
             self.fsck_handle_reflog_oid(ent.refname, &ent.old_oid, 0, walk_options);
             self.fsck_handle_reflog_oid(ent.refname, &ent.new_oid, ent.timestamp, walk_options);
@@ -482,14 +487,14 @@ impl Fsck {
         // So we just print a warning about it, and clear the
         // "show_unreachable" flag.
         if self.default_refs == 0 {
-            eprintf!("notice: No default references\n");
+            eprintf!("{}\n", tr!("notice: No default references"));
             self.show_unreachable = false;
         }
     }
 
     fn fsck_cache_tree(&mut self, it: &CacheTree, index_path: &[u8], walk_options: &mut FsckOptions) {
         if self.verbose {
-            eprintf!("Checking cache tree of {}\n", b(index_path));
+            eprintf!("{}\n", tr!("Checking cache tree of {}", b(index_path)));
         }
         if it.entry_count >= 0 {
             let Some(obj) = self.repo.parse_object(&it.oid) else {
@@ -501,7 +506,7 @@ impl Fsck {
             walk_options.put_object_name(&it.oid, || b":".to_vec());
             self.mark_object_reachable(obj, walk_options);
             if obj.type_() != ObjectType::Tree {
-                self.objerror(obj, "non-tree in cache-tree", walk_options);
+                self.objerror(obj, tr!("non-tree in cache-tree"), walk_options);
             }
         }
         for down in &it.down {
@@ -556,7 +561,7 @@ impl Fsck {
     }
 
     fn fsck_refs(&mut self) {
-        let mut progress = self.show_progress.then(|| start_progress(self.repo, "Checking ref database", 1));
+        let mut progress = self.show_progress.then(|| start_progress(self.repo, tr!("Checking ref database"), 1));
         if self.verbose {
             eprintf!("Checking ref database\n");
         }

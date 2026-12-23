@@ -401,7 +401,7 @@ impl ApplyState {
 
         let loud = self.apply_verbosity > VERBOSITY_SILENT;
         if loud && patch.direct_to_threeway {
-            eprintf!("Performing three-way merge...\n");
+            eprintf!(_("Performing three-way merge...\n"));
         }
 
         // Apply the patch to get the post image
@@ -426,7 +426,7 @@ impl ApplyState {
         let (status, merged) = three_way_merge(self, &new_name, &pre_oid, &our_oid, &post_oid);
         if status == LlMergeResult::Error {
             if loud {
-                eprintf!("Failed to perform three-way merge...\n");
+                eprintf!(_("Failed to perform three-way merge...\n"));
             }
             return None;
         }
@@ -434,13 +434,13 @@ impl ApplyState {
 
         if status == LlMergeResult::Ok {
             if loud {
-                eprintf!("Applied patch to '{}' cleanly.\n", b(&new_name));
+                eprintf!(_("Applied patch to '{}' cleanly.\n"), b(&new_name));
             }
         } else {
             patch.conflicted_threeway = true;
             patch.threeway_stage = [(patch.is_new == 0).then_some(pre_oid), Some(our_oid), Some(post_oid)];
             if loud {
-                eprintf!("Applied patch to '{}' with conflicts.\n", b(&new_name));
+                eprintf!(_("Applied patch to '{}' with conflicts.\n"), b(&new_name));
             }
         }
         Some(())
@@ -451,7 +451,7 @@ impl ApplyState {
 
         if !self.threeway || self.try_threeway(&mut image, done, patch, st, ce).is_none() {
             if self.apply_verbosity > VERBOSITY_SILENT && self.threeway && !patch.direct_to_threeway {
-                eprintf!("Falling back to direct application...\n");
+                eprintf!(_("Falling back to direct application...\n"));
             }
 
             // Note: with --reject, apply_fragments() succeeds
@@ -703,16 +703,18 @@ impl ApplyState {
                     patch.new_mode = patch.old_mode;
                 }
                 if (patch.old_mode ^ patch.new_mode) & S_IFMT != 0 {
-                    let mut msg = xstrfmt!(
-                        "new mode ({:o}) of {} does not match old mode ({:o})",
-                        patch.new_mode,
-                        b(new_name),
-                        patch.old_mode
-                    );
-                    if old_name != new_name {
-                        addf!(msg, " of {}", b(old_name));
-                    }
-                    return Err(error!("{}", b(&msg)));
+                    let (new_mode, old_mode) = (patch.new_mode, patch.old_mode);
+                    return Err(if old_name == new_name {
+                        error!("new mode ({:o}) of {} does not match old mode ({:o})", new_mode, b(new_name), old_mode)
+                    } else {
+                        error!(
+                            "new mode ({:o}) of {} does not match old mode ({:o}) of {}",
+                            new_mode,
+                            b(new_name),
+                            old_mode,
+                            b(old_name)
+                        )
+                    });
                 }
             }
         }
@@ -751,7 +753,7 @@ impl ApplyState {
         for i in 0..patches.len() {
             let (done, rest) = patches.split_at_mut(i);
             if self.apply_verbosity > VERBOSITY_NORMAL {
-                eprintf!("Checking patch {}...\n", b(&rest[0].display_name()));
+                eprintf!("{}\n", tr!("Checking patch {}...", b(&rest[0].display_name())));
             }
             match self.check_patch(done, &mut rest[0]) {
                 Err(-128) => return Err(-128),

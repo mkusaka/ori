@@ -1319,7 +1319,7 @@ impl FilesRefStore {
                 let (name, old_target) = (b(transaction.original_update_refname(idx)), b(old_target));
                 addf!(
                     *err,
-                    "cannot lock ref '{name}': expected symref with target '{old_target}': but is a regular ref"
+                    _("cannot lock ref '{name}': expected symref with target '{old_target}': but is a regular ref")
                 );
                 return Err(RefTransactionError::ExpectedSymref);
             }
@@ -1486,7 +1486,7 @@ impl FilesRefStore {
         if update.flags & REF_LOG_USE_PROVIDED_OIDS != 0 {
             const COMPLETE: u32 = REF_HAVE_OLD | REF_HAVE_NEW | REF_LOG_ONLY;
             if update.flags & COMPLETE != COMPLETE {
-                addf!(*err, "trying to write reflog for '{}' with incomplete values", b(&update.refname));
+                addf!(*err, _("trying to write reflog for '{}' with incomplete values"), b(&update.refname));
                 return Err(RefTransactionError::Generic);
             }
             old_oid = &update.old_oid;

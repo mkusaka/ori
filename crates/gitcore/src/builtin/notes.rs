@@ -10,6 +10,7 @@ use crate::config::{git_die_config, repo_config};
 use crate::editor::launch_editor;
 use crate::environment::{comment_line_str, git_default_config};
 use crate::exec_cmd::execv_git_cmd;
+use crate::gettext::gettext;
 use crate::hash::ObjectId;
 use crate::notes::*;
 use crate::notes_merge::{NOTES_MERGE_WORKTREE, NotesMergeOptions};
@@ -24,7 +25,7 @@ use crate::run_command::{ChildProcess, finish_command, start_command};
 use crate::stdio::{self, puts, stdin};
 use crate::strbuf;
 use crate::string_list::{STRING_LIST_SPLIT_TRIM, StringList, split_in_place_head};
-use crate::usage::{b, die_message_fmt};
+use crate::usage::b;
 use crate::worktree::{find_shared_symref, get_worktrees};
 use crate::wrapper::{close, setenv, unlink_or_warn, xopen};
 use crate::write_or_die::write_or_die;
@@ -60,7 +61,7 @@ const REMOVE_USAGE: &[&str] = &["git notes remove [<object>]"];
 const PRUNE_USAGE: &[&str] = &["git notes prune [<options>]"];
 const GET_REF_USAGE: &[&str] = &["git notes get-ref"];
 
-const NOTE_TEMPLATE: &[u8] = b"Write/edit the notes for the following object:";
+const NOTE_TEMPLATE: &str = "Write/edit the notes for the following object:";
 
 type Args = Vec<Vec<u8>>;
 type Prefix = Option<&'static [u8]>;
@@ -238,7 +239,7 @@ impl NoteData {
 
         let comment = comment_line_str();
         let mut buf = b"\n".to_vec();
-        for lines in [b"\n", NOTE_TEMPLATE, b"\n"] {
+        for lines in [&b"\n"[..], &gettext(NOTE_TEMPLATE.as_bytes()), b"\n"] {
             strbuf::add_commented_lines(&mut buf, lines, &comment);
         }
         write_or_die(fd, &buf);
@@ -258,9 +259,9 @@ impl NoteData {
     /// `write_note_data()`
     fn write(&self) -> ObjectId {
         the_repository().objects().write_object(&self.buf, ObjectType::Blob).unwrap_or_else(|| {
-            let status = die_message_fmt(format_args!("unable to write note object"));
+            let status = die_message!("unable to write note object");
             if let Some(path) = &self.edit_path {
-                die_message_fmt(format_args!("the note contents have been left in {}", b(path)));
+                die_message!("the note contents have been left in {}", b(path));
             }
             stdio::exit(status)
         })
@@ -399,7 +400,7 @@ fn add(mut args: Args, prefix: Prefix) -> i32 {
             args[0] = b"edit".to_vec();
             return append_edit(args, prefix);
         }
-        eprintf!("Overwriting existing notes for object {}\n", object);
+        eprintf!(_("Overwriting existing notes for object {}\n"), object);
     }
 
     d.prepare(&object, note.as_ref());
@@ -409,7 +410,7 @@ fn add(mut args: Args, prefix: Prefix) -> i32 {
         }
         commit_notes(the_repository(), &mut t, b"Notes added by 'git notes add'");
     } else {
-        eprintf!("Removing note for object {}\n", object);
+        eprintf!(_("Removing note for object {}\n"), object);
         t.remove(&object);
         commit_notes(the_repository(), &mut t, b"Notes removed by 'git notes add'");
     }
@@ -453,7 +454,7 @@ fn copy(mut args: Args, prefix: Prefix) -> i32 {
                 object
             );
         }
-        eprintf!("Overwriting existing notes for object {}\n", object);
+        eprintf!(_("Overwriting existing notes for object {}\n"), object);
     }
 
     let Some(from_note) = t.get(&from_obj) else {
@@ -485,10 +486,8 @@ fn append_edit(mut args: Args, prefix: Prefix) -> i32 {
     if d.has_messages() {
         d.concat_messages();
         if edit {
-            eprintf!(
-                "The -m/-F/-c/-C options have been deprecated for the 'edit' subcommand.\n\
-                 Please use 'git notes add -f -m/-F/-c/-C' instead.\n"
-            );
+            eprintf!(_("The -m/-F/-c/-C options have been deprecated for the 'edit' subcommand.\n\
+                 Please use 'git notes add -f -m/-F/-c/-C' instead.\n"));
         }
     }
 
@@ -514,7 +513,7 @@ fn append_edit(mut args: Args, prefix: Prefix) -> i32 {
         }
         "added"
     } else {
-        eprintf!("Removing note for object {}\n", object);
+        eprintf!(_("Removing note for object {}\n"), object);
         t.remove(&object);
         "removed"
     };
@@ -587,9 +586,8 @@ fn config_notes_strategy(key: &[u8]) -> Option<NotesMergeStrategy> {
     let r = the_repository();
     let value = r.config_get_string(key)?;
     Some(
-        NotesMergeStrategy::parse(&value).unwrap_or_else(|| {
-            git_die_config(r, key, Some(format_args!("unknown notes merge strategy {}", b(&value))))
-        }),
+        NotesMergeStrategy::parse(&value)
+            .unwrap_or_else(|| git_die_config(r, key, Some(fmt!(_("unknown notes merge strategy {}"), b(&value))))),
     )
 }
 
@@ -685,8 +683,8 @@ fn merge(mut args: Args, prefix: Prefix) -> i32 {
         die!("failed to store link to current notes ref ({})", b(&notes_ref));
     }
     eprintf!(
-        "Automatic notes merge failed. Fix conflicts in {} and commit the result with 'git notes merge --commit', \
-         or abort the merge with 'git notes merge --abort'.\n",
+        _("Automatic notes merge failed. Fix conflicts in {} and commit the result with 'git notes merge --commit', \
+         or abort the merge with 'git notes merge --abort'.\n"),
         b(&repo_git_path(r, NOTES_MERGE_WORKTREE))
     );
     1 // return non-zero on conflicts
@@ -699,9 +697,9 @@ fn remove_one_note(t: &mut NotesTree, name: &[u8], ignore_missing: bool) -> bool
     };
     let removed = t.remove(&oid);
     if removed {
-        eprintf!("Removing note for object {}\n", b(name));
+        eprintf!(_("Removing note for object {}\n"), b(name));
     } else {
-        eprintf!("Object {} has no note\n", b(name));
+        eprintf!(_("Object {} has no note\n"), b(name));
     }
     removed || ignore_missing
 }

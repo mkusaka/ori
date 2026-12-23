@@ -284,12 +284,12 @@ pub fn eprint_fmt(args: fmt::Arguments<'_>) {
 /// `printf()` to the buffered standard output.
 #[macro_export]
 macro_rules! printf {
-    ($($a:tt)*) => { $crate::stdio::stdout().printf(format_args!($($a)*)) };
+    ($($a:tt)*) => { $crate::stdio::stdout().printf($crate::fmt!($($a)*)) };
 }
 /// `fprintf(stderr, ...)`.
 #[macro_export]
 macro_rules! eprintf {
-    ($($a:tt)*) => { $crate::stdio::eprint_fmt(format_args!($($a)*)) };
+    ($($a:tt)*) => { $crate::stdio::eprint_fmt($crate::fmt!($($a)*)) };
 }
 
 static ATEXIT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());

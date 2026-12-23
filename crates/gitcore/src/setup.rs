@@ -10,6 +10,7 @@ use crate::cstdlib::c_str;
 use crate::ctype::{isalnum, isspace};
 use crate::dir::{Dir, dir_inside_of, is_inside_dir, read_dir};
 use crate::environment::{Flag, Text, fspatheq, fspathncmp, git_default_config, git_default_core_config};
+use crate::gettext::Translated;
 use crate::hash::HashAlgo;
 use crate::hex::get_oid_hex_any;
 use crate::odb::{ODB_NEW_HONOR_ENV, odb_new};
@@ -435,7 +436,7 @@ impl RepositoryFormat {
                 let Some(algo) = HashAlgo::by_name(value) else { return invalid(value) };
                 if self.v1_only_extensions.iter().any(|e| e == ext) {
                     let old = self.compat_hash_algo.map_or("unknown", HashAlgo::name);
-                    error!("'extensions.compatobjectformat' already specified as '{}'", old);
+                    error!("'{}' already specified as '{}'", "extensions.compatobjectformat", old);
                     return Extension::Error;
                 }
                 self.compat_hash_algo = Some(algo);
@@ -493,24 +494,30 @@ impl RepositoryFormat {
     /// `verify_repository_format()`.
     pub fn verify(&self) -> Result<(), Vec<u8>> {
         if self.version > GIT_REPO_VERSION_READ {
-            return Err(xstrfmt!("Expected git repo version <= {}, found {}", GIT_REPO_VERSION_READ, self.version));
+            return Err(xstrfmt!(_("Expected git repo version <= {}, found {}"), GIT_REPO_VERSION_READ, self.version));
         }
-        let list = |one: &str, many: &str, names: &[Vec<u8>]| {
-            let mut err = (if names.len() == 1 { one } else { many }).as_bytes().to_vec();
+        let list = |header: Translated, names: &[Vec<u8>]| {
+            let mut err = header.0;
             names.iter().for_each(|n| addf!(&mut err, "\n\t{}", b(n)));
             err
         };
         if self.version >= 1 && !self.unknown_extensions.is_empty() {
             return Err(list(
-                "unknown repository extension found:",
-                "unknown repository extensions found:",
+                trn!(
+                    self.unknown_extensions.len() as u64,
+                    "unknown repository extension found:",
+                    "unknown repository extensions found:"
+                ),
                 &self.unknown_extensions,
             ));
         }
         if self.version == 0 && !self.v1_only_extensions.is_empty() {
             return Err(list(
-                "repo version is 0, but v1-only extension found:",
-                "repo version is 0, but v1-only extensions found:",
+                trn!(
+                    self.v1_only_extensions.len() as u64,
+                    "repo version is 0, but v1-only extension found:",
+                    "repo version is 0, but v1-only extensions found:"
+                ),
                 &self.v1_only_extensions,
             ));
         }
@@ -714,7 +721,7 @@ impl RepoDiscovery {
     // upstream t1510-repo-setup.sh.
     fn explicit_gitdir(&mut self, gitdirenv: &[u8], cwd: &[u8], nongit_ok: Option<&mut i32>) {
         if libc::PATH_MAX as usize - 40 < gitdirenv.len() {
-            die!("'$GIT_DIR' too big");
+            die!("'${}' too big", "GIT_DIR");
         }
         let gitdirenv = read_gitfile(gitdirenv).unwrap_or_else(|| gitdirenv.to_vec());
         if !is_git_directory(&gitdirenv) {
@@ -877,7 +884,7 @@ impl RepoDiscovery {
                 b(&dir),
                 if bare_repositories_allowed() { "all" } else { "explicit" }
             ),
-            _ => die!("not a git repository (or any of the parent directories): .git"),
+            _ => die!("not a git repository (or any of the parent directories): {}", ".git"),
         }
     }
 }
@@ -1759,8 +1766,8 @@ impl DefaultFormatConfig {
 /// `env`, the existing repository, `default_env`, the configuration, and
 /// finally the files format.
 fn choose_format<F: Copy + PartialEq + Default>(
-    kind: &str,
     by_uri: fn(&[u8]) -> Format<F>,
+    unknown: fn(Option<&str>, &[u8]) -> !,
     option: Option<&[u8]>,
     env: &[&str],
     existing: Option<Format<F>>,
@@ -1768,16 +1775,16 @@ fn choose_format<F: Copy + PartialEq + Default>(
     configured: Option<Format<F>>,
     files: F,
 ) -> Format<F> {
-    let check = |uri: &[u8], place: &str| {
+    let check = |uri: &[u8], env: Option<&str>| {
         let format = by_uri(uri);
         if format.0 == F::default() {
-            die!("unknown {} storage format specified via {}: '{}'", kind, place, b(uri));
+            unknown(env, uri);
         }
         format
     };
-    let from_env = |names: &[&str]| names.iter().find_map(|name| getenv(name).map(|uri| check(&uri, name)));
+    let from_env = |names: &[&str]| names.iter().find_map(|name| getenv(name).map(|uri| check(&uri, Some(name))));
     option
-        .map(|uri| check(uri, "command line"))
+        .map(|uri| check(uri, None))
         .or_else(|| from_env(env))
         .or(existing)
         .or_else(|| from_env(default_env))
@@ -1814,8 +1821,11 @@ fn repository_format_configure(
         .unwrap_or(HashAlgo::Sha1);
 
     let refs = choose_format(
-        "ref",
         RefStorageFormat::by_uri,
+        |env, uri| match env {
+            None => die!("unknown ref storage format specified via command line: '{}'", b(uri)),
+            Some(env) => die!("unknown ref storage format specified via {}: '{}'", env, b(uri)),
+        },
         ref_storage_format_uri,
         &["GIT_REF_STORAGE_FORMAT", "GIT_REFERENCE_BACKEND"],
         exists.then(|| (repo_fmt.ref_storage_format, repo_fmt.ref_storage_payload.clone())),
@@ -1824,8 +1834,11 @@ fn repository_format_configure(
         RefStorageFormat::Files,
     );
     let objects = choose_format(
-        "object",
         ObjectStorageFormat::by_uri,
+        |env, uri| match env {
+            None => die!("unknown object storage format specified via command line: '{}'", b(uri)),
+            Some(env) => die!("unknown object storage format specified via {}: '{}'", env, b(uri)),
+        },
         object_storage_format_uri,
         &["GIT_OBJECT_STORAGE_FORMAT"],
         exists.then(|| (repo_fmt.object_storage_format, repo_fmt.object_storage_payload.clone())),

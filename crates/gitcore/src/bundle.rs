@@ -185,21 +185,21 @@ pub fn verify_bundle(r: &'static Repository, header: &BundleHeader, flags: u32) 
     // TODO: preserve this verbose language.
     if flags & VERIFY_BUNDLE_VERBOSE != 0 {
         match header.references.len() {
-            1 => printf!("The bundle contains this ref:\n"),
+            1 => printf!("{}\n", tr!("The bundle contains this ref:")),
             n => printf!("The bundle contains these {} refs:\n", n),
         }
         list_refs(&header.references, &[]);
 
         match header.prerequisites.len() {
-            0 => printf!("The bundle records a complete history.\n"),
-            1 => printf!("The bundle requires this ref:\n"),
+            0 => printf!("{}\n", tr!("The bundle records a complete history.")),
+            1 => printf!("{}\n", tr!("The bundle requires this ref:")),
             n => printf!("The bundle requires these {} refs:\n", n),
         }
         list_refs(&header.prerequisites, &[]);
 
-        printf!("The bundle uses this hash algorithm: {}\n", header.hash_algo.name());
+        printf!("{}\n", tr!("The bundle uses this hash algorithm: {}", header.hash_algo.name()));
         if header.filter.choice != ListObjectsFilterChoice::Disabled {
-            printf!("The bundle uses this filter: {}\n", b(header.filter.spec()));
+            printf!("{}\n", tr!("The bundle uses this filter: {}", b(header.filter.spec())));
         }
     }
     ret

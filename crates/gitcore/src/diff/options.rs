@@ -67,17 +67,34 @@ pub fn diff_setup_done(options: &mut DiffOptions) {
 
     let exclusive = DIFF_FORMAT_NAME | DIFF_FORMAT_NAME_STATUS | DIFF_FORMAT_CHECKDIFF | DIFF_FORMAT_NO_OUTPUT;
     if has_multi_bits(options.output_format & exclusive) {
-        die!("options '--name-only', '--name-status', '--check', and '-s' cannot be used together");
+        die!(
+            "options '{}', '{}', '{}', and '{}' cannot be used together",
+            "--name-only",
+            "--name-status",
+            "--check",
+            "-s"
+        );
     }
     if has_multi_bits(options.pickaxe_opts & DIFF_PICKAXE_KINDS_MASK) {
-        die!("options '-G', '-S', and '--find-object' cannot be used together");
+        die!("options '{}', '{}', and '{}' cannot be used together", "-G", "-S", "--find-object");
     }
     if has_multi_bits(options.pickaxe_opts & DIFF_PICKAXE_KINDS_G_REGEX_MASK) {
-        die!("options '-G' and '--pickaxe-regex' cannot be used together, use '--pickaxe-regex' with '-S'");
+        die!(
+            "options '{}' and '{}' cannot be used together, use '{}' with '{}'",
+            "-G",
+            "--pickaxe-regex",
+            "--pickaxe-regex",
+            "-S"
+        );
     }
     if has_multi_bits(options.pickaxe_opts & DIFF_PICKAXE_KINDS_ALL_OBJFIND_MASK) {
         die!(
-            "options '--pickaxe-all' and '--find-object' cannot be used together, use '--pickaxe-all' with '-G' and '-S'"
+            "options '{}' and '{}' cannot be used together, use '{}' with '{}' and '{}'",
+            "--pickaxe-all",
+            "--find-object",
+            "--pickaxe-all",
+            "-G",
+            "-S"
         );
     }
 
@@ -404,8 +421,11 @@ fn diff_opt_pickaxe(options: &mut DiffOptions, kind: u32, arg: Option<&[u8]>) ->
     options.pickaxe = arg.map(<[u8]>::to_vec);
     options.pickaxe_opts |= kind;
     if arg.is_some_and(<[u8]>::is_empty) {
-        let name = if kind == DIFF_PICKAXE_KIND_G { "-G" } else { "-S" };
-        return error!("{} requires a non-empty argument", name);
+        return if kind == DIFF_PICKAXE_KIND_G {
+            error!("-G requires a non-empty argument")
+        } else {
+            error!("-S requires a non-empty argument")
+        };
     }
     0
 }
@@ -414,10 +434,10 @@ fn diff_opt_unified(options: &mut DiffOptions, arg: Option<&[u8]>) -> i32 {
     if let Some(arg) = arg {
         let (val, len) = strtol(arg);
         if len != arg.len() {
-            return error!("--unified expects a numerical value");
+            return error!("{} expects a numerical value", "--unified");
         }
         if val < 0 {
-            return error!("--unified expects a non-negative integer");
+            return error!("{} expects a non-negative integer", "--unified");
         }
         options.context = val as u32;
     }

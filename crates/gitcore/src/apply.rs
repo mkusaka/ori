@@ -615,7 +615,7 @@ impl ApplyState {
                 list.push(patch);
             } else {
                 if self.apply_verbosity > VERBOSITY_NORMAL {
-                    eprintf!("Skipped patch '{}'.\n", b(&patch.display_name()));
+                    eprintf!("{}\n", tr!("Skipped patch '{}'.", b(&patch.display_name())));
                 }
                 skipped_patch = true;
             }
@@ -740,21 +740,37 @@ impl ApplyState {
 
         let errors = self.whitespace_error;
         if errors != 0 {
-            let s = |n: i32| if n == 1 { "" } else { "s" };
             let squelched = errors - self.squelch_whitespace_errors;
             if self.squelch_whitespace_errors != 0 && squelched > 0 {
-                warning!("squelched {squelched} whitespace error{}", s(squelched));
+                warning!(
+                    "{}",
+                    trn!(
+                        squelched as u64,
+                        "squelched {} whitespace error",
+                        "squelched {} whitespace errors",
+                        squelched
+                    )
+                );
             }
-            let adds = if errors == 1 { "line adds" } else { "lines add" };
+            let adds =
+                || trn!(errors as u64, "{} line adds whitespace errors.", "{} lines add whitespace errors.", errors);
             let fixed = self.applied_after_fixing_ws;
             if self.ws_error_action == WsErrorAction::Die {
-                error!("{errors} {adds} whitespace errors.");
+                error!("{}", adds());
                 return -128;
             }
             if fixed != 0 && self.apply {
-                warning!("{fixed} line{} applied after fixing whitespace errors.", s(fixed));
+                warning!(
+                    "{}",
+                    trn!(
+                        fixed as u64,
+                        "{} line applied after fixing whitespace errors.",
+                        "{} lines applied after fixing whitespace errors.",
+                        fixed
+                    )
+                );
             } else {
-                warning!("{errors} {adds} whitespace errors.");
+                warning!("{}", adds());
             }
         }
 

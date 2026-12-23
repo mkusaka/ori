@@ -220,7 +220,7 @@ fn cmd_commit_graph_write(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>,
         write_opts.pack_indexes = Some(&pack_indexes);
     } else if stdin_commits {
         let mut progress = (write_opts.flags & COMMIT_GRAPH_WRITE_PROGRESS != 0)
-            .then(|| start_delayed_progress(repo, "Collecting commits from input", 0));
+            .then(|| start_delayed_progress(repo, tr!("Collecting commits from input"), 0));
         let mut ok = true;
         while ok && strbuf::getline(&mut buf, &mut stdin()) {
             ok = read_one_commit(repo, &mut commits, &mut progress, strbuf::until_nul(&buf));

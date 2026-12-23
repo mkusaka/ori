@@ -9,6 +9,7 @@ use crate::commit_reach::repo_get_merge_bases_many;
 use crate::commit_slab::CommitSlab;
 use crate::ctype::isspace;
 use crate::environment::{DEFAULT_ABBREV, GIT_COMMIT_ENCODING, GRAFTS_KEEP_TRUE_PARENTS, comment_line_str};
+use crate::gettext::translated;
 use crate::gpg_interface::{
     PayloadType, SIGN_BUFFER_USE_DEFAULT_KEY, SignatureCheck, TrustLevel, parse_signature, sign_buffer,
 };
@@ -1089,7 +1090,7 @@ pub fn verify_merge_signature(commit: CommitRef, verbosity: i32, check_trust: bo
         _ => die!("Commit {} does not have a GPG signature.", hex),
     }
     if verbosity >= 0 {
-        printf!("Commit {} has a good GPG signature by {}\n", hex, b(signer));
+        printf!(_("Commit {} has a good GPG signature by {}\n"), hex, b(signer));
     }
 }
 
@@ -1256,7 +1257,7 @@ pub fn commit_tree_extended(
     // And check the encoding.
     let warned = encoding_is_utf8 && !ensure_utf8(&mut buffer);
     if warned {
-        eprintf!("{}", COMMIT_UTF8_WARN);
+        eprintf!("{}", translated(COMMIT_UTF8_WARN));
     }
     let sig = sign(&buffer)?;
 
@@ -1270,7 +1271,7 @@ pub fn commit_tree_extended(
     let compat_extra = convert_commit_extra_headers(extra, compat)?;
     let mut compat_buffer = write_commit_tree(msg, &mapped_tree, &mapped_parents, author, committer, &compat_extra);
     if encoding_is_utf8 && !ensure_utf8(&mut compat_buffer) && !warned {
-        eprintf!("{}", COMMIT_UTF8_WARN);
+        eprintf!("{}", translated(COMMIT_UTF8_WARN));
     }
     let compat_sig = sign(&compat_buffer)?;
 

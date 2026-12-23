@@ -11,6 +11,7 @@ use crate::dir::{
 };
 use crate::environment::{FSYNC_COMPONENT_INDEX, Text};
 use crate::fsmonitor::{FsmonitorExtension, read_fsmonitor_extension};
+use crate::gettext::Translated;
 use crate::hash::{HashAlgo, HashCtx};
 use crate::hook::run_hooks_l;
 use crate::mmap::{Mmap, mmap_os_err};
@@ -56,8 +57,6 @@ const EXTMASK: u32 = RESOLVE_UNDO_CHANGED
 /// We cap the parallelism to online_cpus() threads, and we want to have at
 /// least 10000 cache entries per thread for it to be worth starting a thread.
 const THREAD_COST: usize = 10000;
-
-const CORRUPT: &str = "index file corrupt";
 
 /// Commit the lock after writing.
 pub const COMMIT_LOCK: u32 = 1 << 0;
@@ -176,11 +175,13 @@ fn read_index_extension(
         // no content, only an indicator
         b"sdir" => Extension::SparseDirectories,
         _ => {
-            if !name[0].is_ascii_uppercase() {
+            let optional = name[0].is_ascii_uppercase();
+            let name = crate::cstdlib::c_str(name);
+            if !optional {
                 error!("index uses {} extension, which we do not understand", b(name));
                 return None;
             }
-            eprintf!("ignoring {} extension\n", b(name));
+            eprintf!("{}\n", tr!("ignoring {} extension", b(name)));
             return Some(());
         }
     });
@@ -213,8 +214,8 @@ fn create_from_disk(
     algo: HashAlgo,
     start: usize,
     first_in_block: bool,
-) -> Result<usize, Vec<u8>> {
-    let corrupt = || CORRUPT.as_bytes().to_vec();
+) -> Result<usize, Translated> {
+    let corrupt = || tr!("index file corrupt");
     let ondisk = map.get(start..).ok_or_else(corrupt)?;
     let flagsp = ONDISK_DATA + algo.rawsz();
     if ondisk.len() < flagsp + 4 {
@@ -228,7 +229,7 @@ fn create_from_disk(
         let extended = be16(ondisk, name) << 16;
         // We do not yet understand any bit out of CE_EXTENDED_FLAGS
         if extended & !CE_EXTENDED_FLAGS != 0 {
-            return Err(xstrfmt!("unknown index entry format 0x{:08x}", extended));
+            return Err(tr!("unknown index entry format 0x{:08x}", extended));
         }
         flags |= extended;
         name += 2;
@@ -249,7 +250,7 @@ fn create_from_disk(
             copy_len = usize::try_from(strip_len)
                 .ok()
                 .and_then(|strip_len| previous.namelen().checked_sub(strip_len))
-                .ok_or_else(|| xstrfmt!("malformed name field in the index, near path '{}'", b(previous.name())))?;
+                .ok_or_else(|| tr!("malformed name field in the index, near path '{}'", b(previous.name())))?;
         }
     }
 
@@ -289,7 +290,7 @@ fn load_cache_entry_block(
     algo: HashAlgo,
     mut offset: usize,
     nr: usize,
-) -> Result<usize, Vec<u8>> {
+) -> Result<usize, Translated> {
     for i in 0..nr {
         offset += create_from_disk(out, map, version, algo, offset, i == 0)?;
     }
@@ -316,7 +317,7 @@ fn load_cache_entries_threaded(
     algo: HashAlgo,
     nr_threads: usize,
     ieot: &[IndexEntryOffset],
-) -> Result<Vec<CeRef>, Vec<u8>> {
+) -> Result<Vec<CeRef>, Translated> {
     // ensure we have no more threads than we have blocks to process
     let nr_threads = nr_threads.min(ieot.len());
     let load = |blocks: &[IndexEntryOffset]| {
@@ -325,7 +326,7 @@ fn load_cache_entries_threaded(
         for block in blocks {
             load_cache_entry_block(&mut out, map, version, algo, block.offset as usize, block.nr as usize)?;
         }
-        Ok::<_, Vec<u8>>(out)
+        Ok::<_, Translated>(out)
     };
     scope(|s| {
         let threads: Vec<_> = ieot
@@ -653,7 +654,7 @@ impl IndexState {
         let map = &*map;
 
         if !verify_hdr(map, algo) {
-            die!("{}", CORRUPT);
+            die!("index file corrupt");
         }
         self.oid.set(ObjectId::from_raw(&map[size - algo.rawsz()..], algo));
         let version = be32(map, 4);
@@ -692,10 +693,10 @@ impl IndexState {
                         .map(|end| (out.into_entries(), end))
                 }
             };
-            let (entries, end) = loaded.unwrap_or_else(|msg| die!("{}", b(&msg)));
+            let (entries, end) = loaded.unwrap_or_else(|msg| die!("{}", msg));
             // C has undefined behaviour if the table does not match.
             if entries.len() != nr {
-                die!("{}", CORRUPT);
+                die!("index file corrupt");
             }
             // if we created a thread, join it otherwise load the extensions on
             // the primary thread
@@ -703,7 +704,7 @@ impl IndexState {
                 Some(t) => t.join().unwrap_or_else(|_| die!("unable to join load_index_extensions thread")),
                 None => load_index_extensions(repo, map, algo, end),
             };
-            (entries, extensions.unwrap_or_else(|| die!("{}", CORRUPT)))
+            (entries, extensions.unwrap_or_else(|| die!("index file corrupt")))
         });
         if entries.iter().any(|ce| ce.is_sparse_dir()) {
             self.sparse_index.set(SparseIndexMode::Collapsed);

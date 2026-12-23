@@ -44,7 +44,7 @@ use crate::strbuf::{self, read_file, until_nul};
 use crate::string_list::StringList;
 use crate::tempfile::{Tempfile, register_tempfile};
 use crate::trace2;
-use crate::usage::{b, die_message_fmt, errno, set_errno, strerror};
+use crate::usage::{b, errno, set_errno, strerror};
 use crate::worktree::should_prune_worktree;
 use crate::wrapper::{fopen_read, fstat, gethostname, stat, unlink, unlink_or_warn, write_in_full};
 use schedule::{maintenance_start, maintenance_stop};
@@ -72,7 +72,7 @@ fn process_log_file() {
             // this in gc.log along with any existing
             // messages.
             let saved_errno = errno();
-            eprintf!("Failed to fstat {}: {}", b(log_lock.path()), strerror(saved_errno));
+            eprintf!(_("Failed to fstat {}: {}"), b(log_lock.path()), strerror(saved_errno));
             log_lock.commit();
             set_errno(saved_errno);
         }
@@ -340,13 +340,12 @@ fn lock_repo_for_gc(r: &'static Repository, pidfile: &mut Option<Tempfile>, forc
 /// error in the last run, or while reading gc.log.
 fn report_last_gc_error(r: &'static Repository, gc_log_expire_time: u64) -> ControlFlow<i32> {
     let gc_log_path = repo_git_path(r, "gc.log");
-    let fail = |what: &str| {
-        let err = strerror(errno());
-        ControlFlow::Break(die_message_fmt(format_args!("cannot {} '{}': {}", what, b(&gc_log_path), err)))
-    };
-
     let Some(st) = stat(&gc_log_path) else {
-        return if errno() == libc::ENOENT { ControlFlow::Continue(()) } else { fail("stat") };
+        return if errno() == libc::ENOENT {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(die_message_errno!("cannot stat '{}'", b(&gc_log_path)))
+        };
     };
     if (st.st_mtime as u64) < gc_log_expire_time {
         return ControlFlow::Continue(());
@@ -354,7 +353,7 @@ fn report_last_gc_error(r: &'static Repository, gc_log_expire_time: u64) -> Cont
 
     let mut contents = Vec::new();
     if read_file(&mut contents, &gc_log_path) < 0 {
-        return fail("read");
+        return ControlFlow::Break(die_message_errno!("cannot read '{}'", b(&gc_log_path)));
     }
     if contents.is_empty() {
         return ControlFlow::Continue(());
@@ -501,11 +500,11 @@ pub fn cmd_gc(mut args: Args, prefix: Prefix, _repo: Option<&'static Repository>
 
         if !opts.quiet {
             if opts.detach == Some(true) {
-                eprintf!("Auto packing the repository in background for optimum performance.\n");
+                eprintf!(_("Auto packing the repository in background for optimum performance.\n"));
             } else {
-                eprintf!("Auto packing the repository for optimum performance.\n");
+                eprintf!(_("Auto packing the repository for optimum performance.\n"));
             }
-            eprintf!("See \"git help gc\" for manual housekeeping.\n");
+            eprintf!(_("See \"git help gc\" for manual housekeeping.\n"));
         }
     }
 

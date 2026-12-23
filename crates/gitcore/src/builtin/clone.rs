@@ -361,7 +361,7 @@ impl CloneOptions {
                 match compute_alternate_path(reference) {
                     Ok(ref_git) => alternates.push([&ref_git[..], b"/objects"].concat()),
                     Err(err) if required => die!("{}", b(&err)),
-                    Err(err) => eprintf!("info: Could not add alternate for '{}': {}\n", b(reference), b(&err)),
+                    Err(err) => eprintf!(_("info: Could not add alternate for '{}': {}\n"), b(reference), b(&err)),
                 }
             }
         }
@@ -458,7 +458,7 @@ impl CloneOptions {
             self.copy_or_link_directory(&objects(src_repo), &objects(dest_repo), src_repo);
         }
         if self.verbosity.get() >= 0 {
-            eprintf!("done.\n");
+            eprintf!(_("done.\n"));
         }
     }
 
@@ -857,10 +857,10 @@ pub fn cmd_clone(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: O
 
     let argc = parse_options(&mut args, prefix, &options, USAGE, 0);
     if argc > 2 {
-        usage_msg_opt(format_args!("Too many arguments."), USAGE, &options);
+        usage_msg_opt(tr!("Too many arguments."), USAGE, &options);
     }
     if argc == 0 {
-        usage_msg_opt(format_args!("You must specify a repository to clone."), USAGE, &options);
+        usage_msg_opt(tr!("You must specify a repository to clone."), USAGE, &options);
     }
     drop(options);
 
@@ -980,9 +980,9 @@ pub fn cmd_clone(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: O
 
     if opts.verbosity.get() >= 0 {
         if bare {
-            eprintf!("Cloning into bare repository '{}'...\n", b(&dir));
+            eprintf!(_("Cloning into bare repository '{}'...\n"), b(&dir));
         } else {
-            eprintf!("Cloning into '{}'...\n", b(&dir));
+            eprintf!(_("Cloning into '{}'...\n"), b(&dir));
         }
     }
 
@@ -1107,15 +1107,17 @@ pub fn cmd_clone(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: O
     });
     let mut local_path = path.as_deref().filter(|_| opts.local.get() != Some(false) && !is_bundle);
     if let Some(path) = local_path {
-        for (given, option) in [
-            (depth.is_some(), "--depth"),
-            (since.is_some(), "--shallow-since"),
-            (!not.is_empty(), "--shallow-exclude"),
-            (filtered, "--filter"),
-        ] {
-            if given {
-                warning!("{} is ignored in local clones; use file:// instead.", option);
-            }
+        if depth.is_some() {
+            warning!("--depth is ignored in local clones; use file:// instead.");
+        }
+        if since.is_some() {
+            warning!("--shallow-since is ignored in local clones; use file:// instead.");
+        }
+        if !not.is_empty() {
+            warning!("--shallow-exclude is ignored in local clones; use file:// instead.");
+        }
+        if filtered {
+            warning!("--filter is ignored in local clones; use file:// instead.");
         }
         if access(&[path, b"/shallow"].concat(), libc::F_OK) == 0 {
             if reject_shallow {

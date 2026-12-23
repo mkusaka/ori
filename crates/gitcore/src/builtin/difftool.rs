@@ -314,7 +314,7 @@ fn run_dir_diff(
     while strbuf::getdelim(&mut info, &mut fp, 0) {
         if info.starts_with(b"::") {
             die!(
-                "combined diff formats ('-c' and '--cc') are not supported in\n\
+                raw "combined diff formats ('-c' and '--cc') are not supported in\n\
                  directory diff mode ('-d' and '--dir-diff')."
             );
         }

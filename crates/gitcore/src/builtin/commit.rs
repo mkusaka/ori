@@ -35,6 +35,7 @@ use crate::environment::{
     AUTO_COMMENT_LINE_CHAR, WARN_ON_AUTO_COMMENT_CHAR, comment_line_str, get_commit_output_encoding,
     set_comment_line_str, use_optional_locks,
 };
+use crate::gettext::translated;
 use crate::ident::{
     IDENT_STRICT, IdentSplit, WantIdent, committer_ident_sufficiently_given, fmt_ident, git_committer_info, ident_cmp,
     split_ident_line,
@@ -860,7 +861,7 @@ impl State {
             hook_args.push(b"message");
         } else if logfile.as_deref() == Some(b"-") {
             if isatty(0) {
-                eprintf!("(reading log message from standard input)\n");
+                eprintf!(_("(reading log message from standard input)\n"));
             }
             if strbuf::read(&mut sb, 0, 0) < 0 {
                 die_errno!("could not read log from standard input");
@@ -967,34 +968,39 @@ impl State {
             if self.cleanup_mode == CommitMsgCleanupMode::Scissors {
                 s.add_cut_line();
             }
-            let (what, name) = if self.whence == CommitWhence::FromMerge {
-                ("merge", "MERGE_HEAD")
-            } else {
-                ("cherry-pick", "CHERRY_PICK_HEAD")
-            };
-            s.printf_ln(
-                normal,
-                format_args!(
-                    "\nIt looks like you may be committing a {what}.\n\
+            let hint = if self.whence == CommitWhence::FromMerge {
+                tr!("\nIt looks like you may be committing a merge.\n\
                      If this is not correct, please run\n\
-                     \tgit update-ref -d {name}\n\
-                     and try again.\n"
-                ),
-            );
+                     \tgit update-ref -d MERGE_HEAD\n\
+                     and try again.\n")
+            } else {
+                tr!("\nIt looks like you may be committing a cherry-pick.\n\
+                     If this is not correct, please run\n\
+                     \tgit update-ref -d CHERRY_PICK_HEAD\n\
+                     and try again.\n")
+            };
+            s.printf_ln(normal, format_args!("{}", hint));
         }
 
         if let DiffFile::Stream(fp) = fp {
             fp.borrow_mut().write(b"\n");
         }
-        let start = "Please enter the commit message for your changes. Lines starting\nwith '";
         match self.cleanup_mode {
             CommitMsgCleanupMode::All => {
-                let end = if self.allow_empty_message.get() {
-                    "' will be ignored.\n"
+                let hint = if self.allow_empty_message.get() {
+                    tr!(
+                        "Please enter the commit message for your changes. Lines starting\n\
+                         with '{}' will be ignored.\n",
+                        b(&comment)
+                    )
                 } else {
-                    "' will be ignored, and an empty message aborts the commit.\n"
+                    tr!(
+                        "Please enter the commit message for your changes. Lines starting\n\
+                         with '{}' will be ignored, and an empty message aborts the commit.\n",
+                        b(&comment)
+                    )
                 };
-                s.printf(normal, format_args!("{start}{}{end}", b(&comment)));
+                s.printf(normal, format_args!("{}", hint));
             }
             CommitMsgCleanupMode::Scissors => {
                 if self.whence == CommitWhence::FromCommit {
@@ -1003,9 +1009,21 @@ impl State {
             }
             // COMMIT_MSG_CLEANUP_SPACE, that is.
             _ => {
-                let end = if self.allow_empty_message.get() { "" } else { "An empty message aborts the commit.\n" };
-                let middle = "' will be kept; you may remove them yourself if you want to.\n";
-                s.printf(normal, format_args!("{start}{}{middle}{end}", b(&comment)));
+                let hint = if self.allow_empty_message.get() {
+                    tr!(
+                        "Please enter the commit message for your changes. Lines starting\n\
+                         with '{}' will be kept; you may remove them yourself if you want to.\n",
+                        b(&comment)
+                    )
+                } else {
+                    tr!(
+                        "Please enter the commit message for your changes. Lines starting\n\
+                         with '{}' will be kept; you may remove them yourself if you want to.\n\
+                         An empty message aborts the commit.\n",
+                        b(&comment)
+                    )
+                };
+                s.printf(normal, format_args!("{}", hint));
             }
         }
 
@@ -1014,14 +1032,14 @@ impl State {
         let mut ident_shown = false;
         let mut separator = || if std::mem::replace(&mut ident_shown, true) { "" } else { "\n" };
         if ident_cmp(&ai, &ci).is_ne() {
-            s.printf_ln(normal, format_args!("{}Author:    {} <{}>", separator(), b(ai.name), b(ai.mail)));
+            s.printf_ln(normal, fmt!(_("{}Author:    {} <{}>"), separator(), b(ai.name), b(ai.mail)));
         }
         if self.author_date_is_interesting() {
             let date = show_ident_date(&ai, &DateMode::default());
-            s.printf_ln(normal, format_args!("{}Date:      {}", separator(), b(&date)));
+            s.printf_ln(normal, fmt!(_("{}Date:      {}"), separator(), b(&date)));
         }
         if !committer_ident_sufficiently_given() {
-            s.printf_ln(normal, format_args!("{}Committer: {} <{}>", separator(), b(ci.name), b(ci.mail)));
+            s.printf_ln(normal, fmt!(_("{}Committer: {} <{}>"), separator(), b(ci.name), b(ci.mail)));
         }
         s.printf_ln(normal, format_args!("")); // Add new line for clarity
 
@@ -1141,16 +1159,16 @@ impl State {
             s.display_comment_prefix = old_display_comment_prefix;
             self.run_status(r, DiffFile::Stdout, index_file, prefix, false, s);
             if amend {
-                eprintf!("{}", EMPTY_AMEND_ADVICE);
+                eprintf!("{}", translated(EMPTY_AMEND_ADVICE));
             } else if self.whence != CommitWhence::FromCommit {
-                eprintf!("{}", EMPTY_CHERRY_PICK_ADVICE);
+                eprintf!("{}", translated(EMPTY_CHERRY_PICK_ADVICE));
                 eprintf!(
                     "{}",
-                    match self.whence {
+                    translated(match self.whence {
                         CommitWhence::FromCherryPickSingle => EMPTY_CHERRY_PICK_ADVICE_SINGLE,
                         CommitWhence::FromCherryPickMulti => EMPTY_CHERRY_PICK_ADVICE_MULTI,
                         _ => EMPTY_REBASE_PICK_ADVICE,
-                    }
+                    })
                 );
             }
             return None;
@@ -1179,7 +1197,7 @@ impl State {
         if self.use_editor {
             let env = [[b"GIT_INDEX_FILE=", index_file].concat()];
             if launch_editor(&editmsg, None, &env) != 0 {
-                eprintf!("Please supply the message using either -m or -F option.\n");
+                eprintf!(_("Please supply the message using either -m or -F option.\n"));
                 exit(1);
             }
         }
@@ -1795,11 +1813,11 @@ pub fn cmd_commit(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
     if !st.allow_empty_message.get() {
         let is_amend = st.fixup_message.get_mut().is_some() && sb.starts_with(b"amend! ");
         let problem = if message_is_empty(&sb, st.cleanup_mode) {
-            Some("Aborting commit due to empty commit message.\n")
+            Some(tr!("Aborting commit due to empty commit message.\n"))
         } else if template_untouched(&sb, st.template_file.get_mut().as_deref(), st.cleanup_mode) {
-            Some("Aborting commit; you did not edit the message.\n")
+            Some(tr!("Aborting commit; you did not edit the message.\n"))
         } else if is_amend && message_is_empty(amend_body(&sb), st.cleanup_mode) {
-            Some("Aborting commit due to empty commit message body.\n")
+            Some(tr!("Aborting commit due to empty commit message body.\n"))
         } else {
             None
         };

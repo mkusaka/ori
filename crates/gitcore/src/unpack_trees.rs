@@ -16,6 +16,7 @@ use crate::dir::{
 };
 use crate::entry::{Checkout, checkout_entry, enable_delayed_checkout, finish_delayed_checkout, unlink_entry};
 use crate::environment::fspathcmp;
+use crate::gettext::gettext;
 use crate::object::{S_IFDIR, S_IFREG, create_ce_mode, s_isdir};
 use crate::parallel_checkout::{
     get_parallel_checkout_configs, init_parallel_checkout, pc_queue_size, run_parallel_checkout,
@@ -43,7 +44,7 @@ use crate::tree::{df_name_compare, name_compare};
 use crate::tree_walk::{
     NameEntry, TraverseInfo, TreeDesc, fill_tree_descriptor, make_traverse_path, traverse_path_len, traverse_trees,
 };
-use crate::usage::{b, errno, set_errno};
+use crate::usage::{b, errno, error_c, set_errno, warning_c};
 use crate::wrapper::lstat;
 use libc::stat as Stat;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -80,18 +81,18 @@ const NB_WARNING_TYPES: usize = UnpackError::SparseOrphanedNotOverwritten as usi
 /// situation better.  See how "git checkout" and "git merge" replaces them using
 /// setup_unpack_trees_porcelain(), for example.
 const UNPACK_PLUMBING_ERRORS: [&str; NB_WARNING_TYPES] = [
-    "Entry '{}' would be overwritten by merge. Cannot merge.",
-    "Entry '{}' not uptodate. Cannot merge.",
-    "Updating '{}' would lose untracked files in it",
-    "Refusing to remove '{}' since it is the current working directory.",
-    "Untracked working tree file '{}' would be overwritten by merge.",
-    "Untracked working tree file '{}' would be removed by merge.",
-    "Entry '{}' overlaps with '{}'.  Cannot bind.",
-    "Submodule '{}' cannot checkout new HEAD.",
+    "Entry '%s' would be overwritten by merge. Cannot merge.",
+    "Entry '%s' not uptodate. Cannot merge.",
+    "Updating '%s' would lose untracked files in it",
+    "Refusing to remove '%s' since it is the current working directory.",
+    "Untracked working tree file '%s' would be overwritten by merge.",
+    "Untracked working tree file '%s' would be removed by merge.",
+    "Entry '%s' overlaps with '%s'.  Cannot bind.",
+    "Submodule '%s' cannot checkout new HEAD.",
     "",
-    "Path '{}' not uptodate; will not remove from working tree.",
-    "Path '{}' unmerged; will not remove from working tree.",
-    "Path '{}' already present; will not overwrite with sparse update.",
+    "Path '%s' not uptodate; will not remove from working tree.",
+    "Path '%s' unmerged; will not remove from working tree.",
+    "Path '%s' already present; will not overwrite with sparse update.",
 ];
 
 /// `enum unpack_trees_reset_type`
@@ -147,7 +148,7 @@ pub struct UnpackTreesOptions<'a> {
     show_all_errors: Cell<bool>,
     merge_size: Cell<usize>,
     cache_bottom: Cell<usize>,
-    msgs: [Option<String>; NB_WARNING_TYPES],
+    msgs: [Option<Vec<u8>>; NB_WARNING_TYPES],
     /// The paths that each of the messages is about.
     unpack_rejects: RefCell<[Vec<Vec<u8>>; NB_WARNING_TYPES]>,
     result: RefCell<Rc<IndexState>>,
@@ -222,9 +223,9 @@ impl<'a> UnpackTreesOptions<'a> {
         self.result.replace(Rc::new(IndexState::new(self.src_index.repo)))
     }
 
-    /// `ERRORMSG()`
-    fn message(&self, e: UnpackError) -> &str {
-        self.msgs[e as usize].as_deref().unwrap_or(UNPACK_PLUMBING_ERRORS[e as usize])
+    /// `ERRORMSG()`: a format of C, whose arguments are paths.
+    fn message(&self, e: usize) -> &[u8] {
+        self.msgs[e].as_deref().unwrap_or(UNPACK_PLUMBING_ERRORS[e].as_bytes())
     }
 
     /// `unpack_repo()`: all sources of the repository must match.
@@ -242,20 +243,48 @@ impl<'a> UnpackTreesOptions<'a> {
 }
 
 /// Fills paths into a message.
-fn fill(template: &str, args: &[&[u8]]) -> Vec<u8> {
-    let mut args = args.iter();
+fn fill(format: &[u8], args: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
-    for (i, part) in template.split("{}").enumerate() {
-        if i > 0 {
-            out.extend_from_slice(args.next().copied().unwrap_or_default());
+    let mut next = 0;
+    let mut rest = format;
+    while let Some(at) = rest.iter().position(|&c| c == b'%') {
+        out.extend_from_slice(&rest[..at]);
+        rest = &rest[at + 1..];
+        // "%2$s" is what a translation can use to swap the paths.
+        if let [n @ b'1'..=b'9', b'$', b's', after @ ..] = rest {
+            out.extend_from_slice(args.get(usize::from(n - b'1')).copied().unwrap_or_default());
+            rest = after;
+        } else if let [b's', after @ ..] = rest {
+            out.extend_from_slice(args.get(next).copied().unwrap_or_default());
+            next += 1;
+            rest = after;
+        } else {
+            out.push(b'%');
+            rest = rest.strip_prefix(b"%").unwrap_or(rest);
         }
-        out.extend_from_slice(part.as_bytes());
     }
+    out.extend_from_slice(rest);
     out
 }
 
-fn error_with(template: &str, args: &[&[u8]]) -> i32 {
-    crate::usage::error_fl(template, format_args!("{}", b(&fill(template, args))))
+fn error_with(format: &[u8], args: &[&[u8]]) -> i32 {
+    error_c(format, &fill(format, args))
+}
+
+/// The message for the command, with or without the advice at its end. The
+/// format has a place for the paths.
+macro_rules! by_command {
+    ($cmd:expr, $advise:expr, $checkout:literal $checkout_plain:literal $merge:literal $merge_plain:literal
+     $other:literal $other_plain:literal) => {
+        Some(match ($cmd, $advise) {
+            ("checkout", true) => tr!($checkout).0,
+            ("checkout", false) => tr!($checkout_plain).0,
+            ("merge", true) => tr!($merge).0,
+            ("merge", false) => tr!($merge_plain).0,
+            (cmd, true) => tr!($other, cmd, cmd).0,
+            (cmd, false) => tr!($other_plain, cmd).0,
+        })
+    };
 }
 
 /// Sets the list of user-friendly error messages to be used by the command
@@ -263,40 +292,54 @@ fn error_with(template: &str, args: &[&[u8]]) -> i32 {
 pub fn setup_unpack_trees_porcelain(opts: &mut UnpackTreesOptions<'_>, cmd: &str) {
     use UnpackError::*;
     let advise = advice_enabled(Advice::CommitBeforeMerge);
-    let compose = |what: &str, advice: &str| {
-        // What to do before the command can work.
-        let before = match cmd {
-            "checkout" => "switch branches",
-            cmd => cmd,
-        };
-        let advice = if advise { format!("{advice} before you {before}.") } else { String::new() };
-        Some(format!("{what} by {cmd}:\n{{}}{advice}"))
-    };
     let msgs = &mut opts.msgs;
 
-    let msg = compose(
-        "Your local changes to the following files would be overwritten",
-        "Please commit your changes or stash them",
+    let msg = by_command!(
+        cmd,
+        advise,
+        "Your local changes to the following files would be overwritten by checkout:\n%sPlease commit your changes or stash them before you switch branches."
+        "Your local changes to the following files would be overwritten by checkout:\n%s"
+        "Your local changes to the following files would be overwritten by merge:\n%sPlease commit your changes or stash them before you merge."
+        "Your local changes to the following files would be overwritten by merge:\n%s"
+        "Your local changes to the following files would be overwritten by {}:\n%sPlease commit your changes or stash them before you {}."
+        "Your local changes to the following files would be overwritten by {}:\n%s"
     );
     msgs[WouldOverwrite as usize].clone_from(&msg);
     msgs[NotUptodateFile as usize] = msg;
     msgs[NotUptodateDir as usize] =
-        Some("Updating the following directories would lose untracked files in them:\n{}".into());
-    msgs[CwdInTheWay as usize] = Some("Refusing to remove the current working directory:\n{}".into());
-    msgs[WouldLoseUntrackedRemoved as usize] =
-        compose("The following untracked working tree files would be removed", "Please move or remove them");
-    msgs[WouldLoseUntrackedOverwritten as usize] =
-        compose("The following untracked working tree files would be overwritten", "Please move or remove them");
+        Some(gettext(b"Updating the following directories would lose untracked files in them:\n%s").into());
+    msgs[CwdInTheWay as usize] = Some(gettext(b"Refusing to remove the current working directory:\n%s").into());
+    msgs[WouldLoseUntrackedRemoved as usize] = by_command!(
+        cmd,
+        advise,
+        "The following untracked working tree files would be removed by checkout:\n%sPlease move or remove them before you switch branches."
+        "The following untracked working tree files would be removed by checkout:\n%s"
+        "The following untracked working tree files would be removed by merge:\n%sPlease move or remove them before you merge."
+        "The following untracked working tree files would be removed by merge:\n%s"
+        "The following untracked working tree files would be removed by {}:\n%sPlease move or remove them before you {}."
+        "The following untracked working tree files would be removed by {}:\n%s"
+    );
+    msgs[WouldLoseUntrackedOverwritten as usize] = by_command!(
+        cmd,
+        advise,
+        "The following untracked working tree files would be overwritten by checkout:\n%sPlease move or remove them before you switch branches."
+        "The following untracked working tree files would be overwritten by checkout:\n%s"
+        "The following untracked working tree files would be overwritten by merge:\n%sPlease move or remove them before you merge."
+        "The following untracked working tree files would be overwritten by merge:\n%s"
+        "The following untracked working tree files would be overwritten by {}:\n%sPlease move or remove them before you {}."
+        "The following untracked working tree files would be overwritten by {}:\n%s"
+    );
     // Special case: this refers to a pair of paths, we cannot easily display it
     // as a list.
-    msgs[BindOverlap as usize] = Some("Entry '{}' overlaps with '{}'.  Cannot bind.".into());
-    msgs[WouldLoseSubmodule as usize] = Some("Cannot update submodule:\n{}".into());
+    msgs[BindOverlap as usize] = Some(gettext(b"Entry '%s' overlaps with '%s'.  Cannot bind.").into());
+    msgs[WouldLoseSubmodule as usize] = Some(gettext(b"Cannot update submodule:\n%s").into());
     msgs[SparseNotUptodateFile as usize] =
-        Some("The following paths are not up to date and were left despite sparse patterns:\n{}".into());
+        Some(gettext(b"The following paths are not up to date and were left despite sparse patterns:\n%s").into());
     msgs[SparseUnmergedFile as usize] =
-        Some("The following paths are unmerged and were left despite sparse patterns:\n{}".into());
-    msgs[SparseOrphanedNotOverwritten as usize] =
-        Some("The following paths were already present and thus not updated despite sparse patterns:\n{}".into());
+        Some(gettext(b"The following paths are unmerged and were left despite sparse patterns:\n%s").into());
+    msgs[SparseOrphanedNotOverwritten as usize] = Some(
+        gettext(b"The following paths were already present and thus not updated despite sparse patterns:\n%s").into(),
+    );
     opts.show_all_errors.set(true);
 }
 
@@ -325,7 +368,7 @@ fn add_rejected_path(o: &UnpackTreesOptions<'_>, e: UnpackError, path: &[u8]) ->
         return -1;
     }
     if !o.show_all_errors.get() {
-        return error_with(o.message(e), &[&o.super_prefixed(path)]);
+        return error_with(o.message(e as usize), &[&o.super_prefixed(path)]);
     }
     // Otherwise, insert in a list for future display by display_msgs()
     o.unpack_rejects.borrow_mut()[e as usize].push(path.to_vec());
@@ -333,30 +376,29 @@ fn add_rejected_path(o: &UnpackTreesOptions<'_>, e: UnpackError, path: &[u8]) ->
 }
 
 /// Displays the messages of the given types; returns whether there are any.
-fn display_msgs(o: &UnpackTreesOptions<'_>, types: std::ops::Range<usize>, show: &dyn Fn(&str, &[u8])) -> bool {
+fn display_msgs(o: &UnpackTreesOptions<'_>, types: std::ops::Range<usize>, show: &dyn Fn(&[u8], &[u8])) -> bool {
     let rejects: Vec<_> = o.unpack_rejects.borrow_mut()[types.clone()].iter_mut().map(std::mem::take).collect();
     let mut displayed = false;
     for (e, rejects) in types.zip(&rejects).filter(|(_, rejects)| !rejects.is_empty()) {
         displayed = true;
         let path: Vec<u8> = rejects.iter().flat_map(|r| [b"\t", &r[..], b"\n"].concat()).collect();
-        let template = o.msgs[e].as_deref().unwrap_or(UNPACK_PLUMBING_ERRORS[e]);
-        show(template, &fill(template, &[&o.super_prefixed(&path)]));
+        let format = o.message(e);
+        show(format, &fill(format, &[&o.super_prefixed(&path)]));
     }
     displayed
 }
 
 /// Displays all the error messages stored in a nice way.
 fn display_error_msgs(o: &UnpackTreesOptions<'_>) {
-    if display_msgs(o, 0..NB_ERROR_TYPES, &|t, msg| _ = crate::usage::error_fl(t, format_args!("{}", b(msg)))) {
-        eprintf!("Aborting\n");
+    if display_msgs(o, 0..NB_ERROR_TYPES, &|format, msg| _ = error_c(format, msg)) {
+        eprintf!(_("Aborting\n"));
     }
 }
 
 /// Displays all the warning messages stored in a nice way.
 fn display_warning_msgs(o: &UnpackTreesOptions<'_>) {
-    let show = |t: &str, msg: &[u8]| crate::usage::warning_fl(t, format_args!("{}", b(msg)));
-    if display_msgs(o, NB_ERROR_TYPES + 1..NB_WARNING_TYPES, &show) {
-        eprintf!("After fixing the above paths, you may want to run `git sparse-checkout reapply`.\n");
+    if display_msgs(o, NB_ERROR_TYPES + 1..NB_WARNING_TYPES, &warning_c) {
+        eprintf!(_("After fixing the above paths, you may want to run `git sparse-checkout reapply`.\n"));
     }
 }
 
@@ -410,7 +452,7 @@ fn get_progress(o: &UnpackTreesOptions<'_>, istate: &IndexState) -> Option<Progr
         return None;
     }
     let total = istate.entries().iter().filter(|ce| ce.has(CE_UPDATE | CE_WT_REMOVE)).count();
-    Some(start_delayed_progress(o.repo(), "Updating files", total as u64))
+    Some(start_delayed_progress(o.repo(), tr!("Updating files"), total as u64))
 }
 
 fn report_collided_checkout(istate: &IndexState) {
@@ -1362,7 +1404,7 @@ impl ClearCeFlags<'_> {
 fn clear_ce_flags(istate: &IndexState, select_mask: u32, clear_mask: u32, pl: &PatternList, show_progress: bool) {
     let repo = istate.repo;
     let nr = istate.nr();
-    let progress = show_progress.then(|| start_delayed_progress(repo, "Updating index flags", nr as u64));
+    let progress = show_progress.then(|| start_delayed_progress(repo, tr!("Updating index flags"), nr as u64));
     let label = format!("clear_ce_flags(0x{select_mask:08x},0x{clear_mask:08x})");
     trace2::region_enter("unpack_trees", &label, Some(repo));
     let mut state = ClearCeFlags { istate, prefix: Vec::new(), select_mask, clear_mask, pl, progress };
@@ -2295,7 +2337,7 @@ pub fn bind_merge(src: &[Option<CeRef>], o: &UnpackTreesOptions<'_>) -> i32 {
     match (&src[0], &src[1]) {
         (Some(_), Some(_)) if o.quiet => -1,
         (Some(old), Some(a)) => error_with(
-            o.message(UnpackError::BindOverlap),
+            o.message(UnpackError::BindOverlap as usize),
             &[&o.super_prefixed(a.name()), &o.super_prefixed(old.name())],
         ),
         (Some(old), None) => keep_entry(old, o),

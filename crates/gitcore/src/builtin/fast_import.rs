@@ -528,19 +528,23 @@ fn validate_raw_date(src: &[u8], result: &mut Vec<u8>, strict: bool) -> bool {
 }
 
 fn warn_invalid_signature(check: &SignatureCheck, msg: &[u8], mode: SignMode) {
-    let signer = check.signer.as_deref().unwrap_or(b"unknown");
+    let unknown = tr!("unknown");
+    let signer = check.signer.as_deref().unwrap_or(&unknown.0);
     let (subject, subject_len) = find_commit_subject(msg);
-    let action = match mode {
-        SignMode::StripIfInvalid => "stripping",
-        SignMode::SignIfInvalid => "replacing",
+    let (subject, signer) = (b(&subject[..subject_len.min(100)]), b(signer));
+    match mode {
+        SignMode::StripIfInvalid => match subject_len {
+            101.. => warning!("stripping invalid signature for commit '{subject}...'\n  allegedly by {signer}"),
+            1.. => warning!("stripping invalid signature for commit '{subject}'\n  allegedly by {signer}"),
+            0 => warning!("stripping invalid signature for commit\n  allegedly by {signer}"),
+        },
+        SignMode::SignIfInvalid => match subject_len {
+            101.. => warning!("replacing invalid signature for commit '{subject}...'\n  allegedly by {signer}"),
+            1.. => warning!("replacing invalid signature for commit '{subject}'\n  allegedly by {signer}"),
+            0 => warning!("replacing invalid signature for commit\n  allegedly by {signer}"),
+        },
         _ => BUG!("unsupported signing mode"),
-    };
-    let subject = match subject_len {
-        101.. => xstrfmt!(" '{}...'", b(&subject[..100])),
-        1.. => xstrfmt!(" '{}'", b(&subject[..subject_len])),
-        0 => Vec::new(),
-    };
-    warning!("{} invalid signature for commit{}\n  allegedly by {}", action, b(&subject), b(signer));
+    }
 }
 
 fn add_gpgsig_to_commit(commit_data: &mut Vec<u8>, header: &str, sig: Option<&SignatureData>) {
@@ -610,7 +614,7 @@ impl FastImport {
             error_errno!("can't write crash report {}", b(&loc));
             return;
         };
-        eprintf!("fast-import: dumping crash report to {}\n", b(&loc));
+        eprintf!(_("fast-import: dumping crash report to {}\n"), b(&loc));
 
         let date = show_date(time_now() as u64, 0, &DateModeType::Iso8601.into());
         rpt.printf(format_args!("fast-import crash report:\n"));
@@ -2598,10 +2602,10 @@ impl FastImport {
             // cache it!
             self.object(self.insert_existing_object(oid, ty))
         });
-        let (header, what) = match oe.ty {
+        let header = match oe.ty {
             ObjectType::Tree => return Some(oe), // easy case.
-            ObjectType::Commit => ("tree ", "commit"),
-            ObjectType::Tag => ("object ", "tag"),
+            ObjectType::Commit => "tree ",
+            ObjectType::Tag => "object ",
             _ => die!("not a tree-ish: {}", b(&self.text())),
         };
 
@@ -2616,7 +2620,8 @@ impl FastImport {
         // Peel one layer.
         match buf.get(header.len()..).and_then(|hex| get_oid_hex(hex, self.r.hash_algo())) {
             Some(peeled) => *oid = peeled,
-            None => die!("invalid SHA1 in {}: {}", what, b(&self.text())),
+            None if oe.ty == ObjectType::Tag => die!("invalid SHA1 in tag: {}", b(&self.text())),
+            None => die!("invalid SHA1 in commit: {}", b(&self.text())),
         }
         self.find_object(oid).map(|oe| self.object(oe))
     }

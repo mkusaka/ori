@@ -90,11 +90,10 @@ pub fn cmd_show_index(
         }
         oids.push(ObjectId::from_raw(&hash, algo));
     }
-    let numbers = |what: &str| -> Vec<u32> {
-        (0..nr).map(|i| fill_be32().unwrap_or_else(|| die!("unable to read {} {}/{}", what, i, nr))).collect()
-    };
-    let crcs = numbers("crc");
-    let offs = numbers("32b offset");
+    let crcs: Vec<u32> =
+        (0..nr).map(|i| fill_be32().unwrap_or_else(|| die!("unable to read crc {}/{}", i, nr))).collect();
+    let offs: Vec<u32> =
+        (0..nr).map(|i| fill_be32().unwrap_or_else(|| die!("unable to read 32b offset {}/{}", i, nr))).collect();
     let mut off64_nr = 0;
     for ((oid, crc), off) in oids.iter().zip(crcs).zip(offs) {
         let mut offset = u64::from(off);

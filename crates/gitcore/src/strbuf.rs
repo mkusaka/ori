@@ -5,6 +5,7 @@
 
 use crate::ctype::{isalnum, isspace};
 use crate::date::{tm_to_time_t, tz_to_minutes};
+use crate::gettext::Translated;
 use crate::hex::hex2chr;
 use crate::stdio::Stream;
 use crate::usage::{b, errno, push_decoded, set_errno};
@@ -31,14 +32,14 @@ pub fn addf(sb: &mut Vec<u8>, args: fmt::Arguments<'_>) {
 /// `strbuf_addf(&sb, fmt, ...)`.
 #[macro_export]
 macro_rules! addf {
-    ($sb:expr, $($a:tt)*) => { $crate::strbuf::addf(&mut $sb, format_args!($($a)*)) };
+    ($sb:expr, $($a:tt)*) => { $crate::strbuf::addf(&mut $sb, $crate::fmt!($($a)*)) };
 }
 /// `xstrfmt(fmt, ...)`, yielding `Vec<u8>`.
 #[macro_export]
 macro_rules! xstrfmt {
     ($($a:tt)*) => {{
         let mut v: Vec<u8> = Vec::new();
-        $crate::strbuf::addf(&mut v, format_args!($($a)*));
+        $crate::strbuf::addf(&mut v, $crate::fmt!($($a)*));
         v
     }};
 }
@@ -379,13 +380,13 @@ pub fn getwholeline_fd(sb: &mut Vec<u8>, fd: i32, term: u8) -> bool {
 }
 
 /// The number and its unit, if there is one.
-pub fn humanise_count(count: usize) -> (String, &'static str) {
-    let digits = |x: usize, unit: usize| format!("{}.{:02}", (x / unit) as u32, x % unit / (unit / 100));
+pub fn humanise_count(count: usize) -> (Translated, Translated) {
+    let digits = |x: usize, unit: usize| tr!("{}.{:02}", (x / unit) as u32, x % unit / (unit / 100));
     match count {
-        1_000_000_000.. => (digits(count.wrapping_add(5_000_000), 1_000_000_000), "G"),
-        1_000_000.. => (digits(count + 5000, 1_000_000), "M"),
-        1000.. => (digits(count + 5, 1000), "k"),
-        _ => (count.to_string(), ""),
+        1_000_000_000.. => (digits(count.wrapping_add(5_000_000), 1_000_000_000), tr!("G")),
+        1_000_000.. => (digits(count + 5000, 1_000_000), tr!("M")),
+        1000.. => (digits(count + 5, 1000), tr!("k")),
+        _ => (Translated(count.to_string().into_bytes()), Translated(Vec::new())),
     }
 }
 
@@ -394,29 +395,34 @@ pub const HUMANISE_RATE: u32 = 1 << 0;
 /// With "B" instead of "byte" and "bytes".
 pub const HUMANISE_COMPACT: u32 = 1 << 1;
 
-pub fn humanise_bytes(bytes: i64, flags: u32) -> (String, &'static str) {
-    let pick = |plain, per_sec| if flags & HUMANISE_RATE != 0 { per_sec } else { plain };
+pub fn humanise_bytes(bytes: i64, flags: u32) -> (Translated, Translated) {
+    let rate = flags & HUMANISE_RATE != 0;
     if bytes > 1 << 30 {
         let frac = (bytes & ((1 << 30) - 1)) as u32 / 10_737_419;
-        (format!("{}.{:02}", (bytes >> 30) as u32, frac), pick("GiB", "GiB/s"))
+        (tr!("{}.{:02}", (bytes >> 30) as u32, frac), if rate { tr!("GiB/s") } else { tr!("GiB") })
     } else if bytes > 1 << 20 {
         let x = (bytes + 5243) as u32;
-        (format!("{}.{:02}", x >> 20, ((x & ((1 << 20) - 1)) * 100) >> 20), pick("MiB", "MiB/s"))
+        let frac = ((x & ((1 << 20) - 1)) * 100) >> 20;
+        (tr!("{}.{:02}", x >> 20, frac), if rate { tr!("MiB/s") } else { tr!("MiB") })
     } else if bytes > 1 << 10 {
         let x = (bytes + 5) as u32;
-        (format!("{}.{:02}", x >> 10, ((x & ((1 << 10) - 1)) * 100) >> 10), pick("KiB", "KiB/s"))
-    } else if flags & HUMANISE_COMPACT != 0 {
-        ((bytes as u32).to_string(), pick("B", "B/s"))
-    } else if bytes == 1 {
-        ("1".into(), pick("byte", "byte/s"))
+        let frac = ((x & ((1 << 10) - 1)) * 100) >> 10;
+        (tr!("{}.{:02}", x >> 10, frac), if rate { tr!("KiB/s") } else { tr!("KiB") })
     } else {
-        ((bytes as u32).to_string(), pick("bytes", "bytes/s"))
+        let value = Translated((bytes as u32).to_string().into_bytes());
+        let unit = match (flags & HUMANISE_COMPACT != 0, rate) {
+            (true, true) => tr!("B/s"),
+            (true, false) => tr!("B"),
+            (false, true) => trn!(bytes as u64, "byte/s", "bytes/s"),
+            (false, false) => trn!(bytes as u64, "byte", "bytes"),
+        };
+        (value, unit)
     }
 }
 
 pub fn add_humanised_bytes(sb: &mut Vec<u8>, bytes: i64, rate: bool) {
     let (value, unit) = humanise_bytes(bytes, if rate { HUMANISE_RATE } else { 0 });
-    addf(sb, format_args!("{value} {unit}"));
+    addf(sb, format_args!("{}", tr!("{} {}", value, unit)));
 }
 
 /// `strbuf_stripspace()`: trims trailing blanks, squeezes blank lines and

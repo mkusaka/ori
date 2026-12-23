@@ -29,7 +29,7 @@ const UNBUNDLE_USAGE: &str = "git bundle unbundle [--progress] <file> [<refname>
 fn parse_options_cmd_bundle(args: &mut Args, prefix: Prefix, usage: &str, options: &[Opt<'_>]) -> Vec<u8> {
     parse_options(args, None, options, &[usage], PARSE_OPT_STOP_AT_NON_OPTION);
     let Some(file) = args.first() else {
-        usage_msg_opt(format_args!("need a <file> argument"), &[usage], options);
+        usage_msg_opt(tr!("need a <file> argument"), &[usage], options);
     };
     prefix_filename_except_for_dash(prefix, file)
 }
@@ -74,7 +74,7 @@ fn cmd_bundle_verify(mut args: Args, prefix: Prefix) -> i32 {
         return 1;
     }
     let name = if bundle_file == b"-" { &b"<stdin>"[..] } else { &bundle_file };
-    eprintf!("{} is okay\n", b(name));
+    eprintf!(_("{} is okay\n"), b(name));
     0
 }
 
@@ -96,7 +96,8 @@ fn cmd_bundle_unbundle(mut args: Args, prefix: Prefix) -> i32 {
     let Some((bundle_fd, header)) = open_bundle(&bundle_file) else { return 1 };
     let mut extra_index_pack_args: Args = Vec::new();
     if progress.get() {
-        extra_index_pack_args.extend(["-v", "--progress-title", "Unbundling objects"].map(Into::into));
+        extra_index_pack_args.extend(["-v", "--progress-title"].map(Into::into));
+        extra_index_pack_args.push(tr!("Unbundling objects").into());
     }
     if unbundle(the_repository(), &header, bundle_fd, &extra_index_pack_args, 0, b"") != 0 {
         return 1;

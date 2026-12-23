@@ -188,7 +188,7 @@ fn do_packet_write(fd_out: i32, buf: &[u8]) -> Result<(), Vec<u8>> {
     // Write the header and the buffer in 2 parts so that we do
     // not need to allocate a buffer or rely on a static buffer.
     if !write_in_full(fd_out, &packet_header(buf.len() + 4)) || !write_in_full(fd_out, buf) {
-        return Err(xstrfmt!("packet write failed: {}", strerror(errno())));
+        return Err(xstrfmt!(_("packet write failed: {}"), strerror(errno())));
     }
     Ok(())
 }

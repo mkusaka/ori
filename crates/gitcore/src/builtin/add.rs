@@ -97,7 +97,8 @@ impl Add {
         if !self.adviced_on_embedded_repo {
             crate::advise_if_enabled!(
                 Advice::AddEmbeddedRepo,
-                "You've added another git repository inside your current repository.\n\
+                // Upstream does not translate this one, although it is marked by N_().
+                raw "You've added another git repository inside your current repository.\n\
                  Clones of the outer repository will not contain the contents of\n\
                  the embedded repository and will not know how to obtain it.\n\
                  If you meant to add a submodule, use:\n\
@@ -121,7 +122,7 @@ impl Add {
         let index = self.repo.index();
         let mut ok = true;
         if !dir.ignored.is_empty() {
-            eprintf!("The following paths are ignored by one of your .gitignore files:\n");
+            eprintf!(_("The following paths are ignored by one of your .gitignore files:\n"));
             for name in &dir.ignored {
                 eprintf!("{}\n", b(name));
             }
@@ -164,8 +165,8 @@ fn prune_directory(index: &IndexState, dir: &mut DirStruct, pathspec: &Pathspec,
 fn refresh(index: &IndexState, verbose: bool, pathspec: &Pathspec) -> bool {
     let flags = REFRESH_IGNORE_SKIP_WORKTREE | if verbose { REFRESH_IN_PORCELAIN } else { REFRESH_QUIET };
     let mut seen = vec![0; pathspec.nr()];
-    let header_msg = b"Unstaged changes after refreshing the index:";
-    index.refresh(flags, Some(pathspec), Some(&mut seen), Some(header_msg));
+    let header_msg = tr!("Unstaged changes after refreshing the index:");
+    index.refresh(flags, Some(pathspec), Some(&mut seen), Some(&header_msg.0));
 
     let mut skip_worktree_seen = None;
     let mut only_match_skip_worktree = Vec::new();
@@ -420,7 +421,7 @@ pub fn cmd_add(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Opt
     }
 
     if require_pathspec && pathspec.nr() == 0 {
-        eprintf!("Nothing specified, nothing added.\n");
+        eprintf!(_("Nothing specified, nothing added.\n"));
         crate::advise_if_enabled!(Advice::AddEmptyPathspec, "Maybe you wanted to say 'git add .'?");
         lock_file.rollback();
         return 0;

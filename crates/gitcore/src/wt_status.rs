@@ -14,6 +14,7 @@ use crate::diffcore::{DIRTY_SUBMODULE_MODIFIED, DIRTY_SUBMODULE_UNTRACKED, DiffF
 use crate::dir::*;
 use crate::environment::{DEFAULT_ABBREV, comment_line_str};
 use crate::fsmonitor_settings::FsmonitorMode;
+use crate::gettext::Translated;
 use crate::hash::ObjectId;
 use crate::hex::get_oid_hex;
 use crate::lockfile::LockFile;
@@ -268,32 +269,34 @@ pub struct WtStatus {
     pub untracked: StringList,
     pub ignored: StringList,
     pub untracked_in_ms: u64,
+    /// Set for output that scripts read.
+    no_gettext: bool,
 }
 
 /// `status_printf_ln()`
 macro_rules! ln {
-    ($s:expr, $c:expr, $($a:tt)*) => { $s.printf_ln(&$c, format_args!($($a)*)) };
+    ($s:expr, $c:expr, $($a:tt)*) => { $s.printf_ln(&$c, fmt!($($a)*)) };
 }
 
 /// `fprintf(s->fp, ...)`
 macro_rules! put {
-    ($s:expr, $($a:tt)*) => { $s.put(format_args!($($a)*)) };
+    ($s:expr, $($a:tt)*) => { $s.put(fmt!($($a)*)) };
 }
 
 /// `color_fprintf(s->fp, ...)`
 macro_rules! cput {
-    ($s:expr, $c:expr, $($a:tt)*) => { $s.cput(&$c, format_args!($($a)*)) };
+    ($s:expr, $c:expr, $($a:tt)*) => { $s.cput(&$c, fmt!($($a)*)) };
 }
 
-fn unmerged_status_string(stagemask: u32) -> &'static str {
+fn unmerged_status_string(stagemask: u32) -> Translated {
     match stagemask {
-        1 => "both deleted:",
-        2 => "added by us:",
-        3 => "deleted by them:",
-        4 => "added by them:",
-        5 => "deleted by us:",
-        6 => "both added:",
-        7 => "both modified:",
+        1 => tr!("both deleted:"),
+        2 => tr!("added by us:"),
+        3 => tr!("deleted by them:"),
+        4 => tr!("added by them:"),
+        5 => tr!("deleted by us:"),
+        6 => tr!("both added:"),
+        7 => tr!("both modified:"),
         _ => BUG!("unhandled unmerged status {:x}", stagemask),
     }
 }
@@ -311,25 +314,26 @@ fn unmerged_status_key(stagemask: u32) -> Option<&'static str> {
     })
 }
 
-fn diff_status_string(status: u8) -> Option<&'static str> {
+fn diff_status_string(status: u8) -> Option<Translated> {
     Some(match status {
-        DIFF_STATUS_ADDED => "new file:",
-        DIFF_STATUS_COPIED => "copied:",
-        DIFF_STATUS_DELETED => "deleted:",
-        DIFF_STATUS_MODIFIED => "modified:",
-        DIFF_STATUS_RENAMED => "renamed:",
-        DIFF_STATUS_TYPE_CHANGED => "typechange:",
-        DIFF_STATUS_UNKNOWN => "unknown:",
-        DIFF_STATUS_UNMERGED => "unmerged:",
+        DIFF_STATUS_ADDED => tr!("new file:"),
+        DIFF_STATUS_COPIED => tr!("copied:"),
+        DIFF_STATUS_DELETED => tr!("deleted:"),
+        DIFF_STATUS_MODIFIED => tr!("modified:"),
+        DIFF_STATUS_RENAMED => tr!("renamed:"),
+        DIFF_STATUS_TYPE_CHANGED => tr!("typechange:"),
+        DIFF_STATUS_UNKNOWN => tr!("unknown:"),
+        DIFF_STATUS_UNMERGED => tr!("unmerged:"),
         _ => return None,
     })
 }
 
 /// Pads `label` to the width of the widest of `labels` and a space.
-fn pad(label: &str, labels: impl Iterator<Item = &'static str>) -> String {
-    let width = |s: &str| utf8_strwidth(s.as_bytes()) as usize;
-    let widest = labels.map(width).max().unwrap_or(0) + 1;
-    format!("{label}{}", " ".repeat(widest - width(label)))
+fn pad(label: Translated, labels: impl Iterator<Item = Translated>) -> Translated {
+    let width = |s: &Translated| utf8_strwidth(&s.0) as usize;
+    let widest = labels.map(|label| width(&label)).max().unwrap_or(0) + 1;
+    let padding = widest - width(&label);
+    Translated([label.0, vec![b' '; padding]].concat())
 }
 
 /// Collects the pairs which the diff machinery would show.
@@ -383,6 +387,7 @@ impl WtStatus {
             untracked: StringList::default(),
             ignored: StringList::default(),
             untracked_in_ms: 0,
+            no_gettext: false,
         }
     }
 
@@ -484,18 +489,18 @@ impl WtStatus {
         if self.whence != CommitWhence::FromCommit {
             // NEEDSWORK: use "git reset --unresolve"???
         } else if self.is_initial {
-            ln!(self, c, "  (use \"git rm --cached <file>...\" to unstage)");
+            ln!(self, c, _("  (use \"git rm --cached <file>...\" to unstage)"));
         } else if self.reference == b"HEAD" {
-            ln!(self, c, "  (use \"git restore --staged <file>...\" to unstage)");
+            ln!(self, c, _("  (use \"git restore --staged <file>...\" to unstage)"));
         } else {
-            ln!(self, c, "  (use \"git restore --source={} --staged <file>...\" to unstage)", b(&self.reference));
+            ln!(self, c, _("  (use \"git restore --source={} --staged <file>...\" to unstage)"), b(&self.reference));
         }
     }
 
     fn print_unmerged_header(&self) {
         let (mut del_mod_conflict, mut both_deleted, mut not_deleted) = (false, false, false);
         let c = self.color(Slot::Header);
-        ln!(self, c, "Unmerged paths:");
+        ln!(self, c, _("Unmerged paths:"));
         for (_, d) in self.changes() {
             match d.stagemask {
                 0 => {}
@@ -509,17 +514,17 @@ impl WtStatus {
         }
         self.print_unstage_hint(&c);
         if !both_deleted && !del_mod_conflict {
-            ln!(self, c, "  (use \"git add <file>...\" to mark resolution)");
+            ln!(self, c, _("  (use \"git add <file>...\" to mark resolution)"));
         } else if both_deleted && !del_mod_conflict && !not_deleted {
-            ln!(self, c, "  (use \"git rm <file>...\" to mark resolution)");
+            ln!(self, c, _("  (use \"git rm <file>...\" to mark resolution)"));
         } else {
-            ln!(self, c, "  (use \"git add/rm <file>...\" as appropriate to mark resolution)");
+            ln!(self, c, _("  (use \"git add/rm <file>...\" as appropriate to mark resolution)"));
         }
     }
 
     fn print_cached_header(&self) {
         let c = self.color(Slot::Header);
-        ln!(self, c, "Changes to be committed:");
+        ln!(self, c, _("Changes to be committed:"));
         if self.hints {
             self.print_unstage_hint(&c);
         }
@@ -527,23 +532,26 @@ impl WtStatus {
 
     fn print_dirty_header(&self, has_deleted: bool, has_dirty_submodules: bool) {
         let c = self.color(Slot::Header);
-        ln!(self, c, "Changes not staged for commit:");
+        ln!(self, c, _("Changes not staged for commit:"));
         if !self.hints {
             return;
         }
-        let command = if has_deleted { "add/rm" } else { "add" };
-        ln!(self, c, "  (use \"git {} <file>...\" to update what will be committed)", command);
-        ln!(self, c, "  (use \"git restore <file>...\" to discard changes in working directory)");
+        if has_deleted {
+            ln!(self, c, _("  (use \"git add/rm <file>...\" to update what will be committed)"));
+        } else {
+            ln!(self, c, _("  (use \"git add <file>...\" to update what will be committed)"));
+        }
+        ln!(self, c, _("  (use \"git restore <file>...\" to discard changes in working directory)"));
         if has_dirty_submodules {
-            ln!(self, c, "  (commit or discard the untracked or modified content in submodules)");
+            ln!(self, c, _("  (commit or discard the untracked or modified content in submodules)"));
         }
     }
 
-    fn print_other_header(&self, what: &str, how: &str) {
+    fn print_other_header(&self, what: Translated, how: &str) {
         let c = self.color(Slot::Header);
         ln!(self, c, "{}:", what);
         if self.hints {
-            ln!(self, c, "  (use \"git {} <file>...\" to include in what will be committed)", how);
+            ln!(self, c, _("  (use \"git {} <file>...\" to include in what will be committed)"), how);
         }
     }
 
@@ -566,13 +574,13 @@ impl WtStatus {
             Slot::Updated => d.index_status,
             Slot::Changed => {
                 if d.new_submodule_commits {
-                    extra.push("new commits");
+                    extra.extend(tr!("new commits, ").0);
                 }
                 if d.dirty_submodule & DIRTY_SUBMODULE_MODIFIED != 0 {
-                    extra.push("modified content");
+                    extra.extend(tr!("modified content, ").0);
                 }
                 if d.dirty_submodule & DIRTY_SUBMODULE_UNTRACKED != 0 {
-                    extra.push("untracked content");
+                    extra.extend(tr!("untracked content, ").0);
                 }
                 d.worktree_status
             }
@@ -593,7 +601,7 @@ impl WtStatus {
             None => self.printf_more(&c, format_args!("{}{}", what, b(&two))),
         }
         if !extra.is_empty() {
-            self.printf_more(&self.color(Slot::Header), format_args!(" ({})", extra.join(", ")));
+            self.printf_more(&self.color(Slot::Header), format_args!(" ({})", b(&extra[..extra.len() - 2])));
         }
         self.printf_more(GIT_COLOR_NORMAL, format_args!("\n"));
     }
@@ -941,8 +949,17 @@ impl WtStatus {
     fn print_stash_summary(&self) {
         let stash_count = count_stash_entries(self.repo);
         if stash_count > 0 {
-            let entries = if stash_count == 1 { "entry" } else { "entries" };
-            ln!(self, GIT_COLOR_NORMAL, "Your stash currently has {} {}", stash_count, entries);
+            ln!(
+                self,
+                GIT_COLOR_NORMAL,
+                "{}",
+                trn!(
+                    stash_count as u64,
+                    "Your stash currently has {} entry",
+                    "Your stash currently has {} entries",
+                    stash_count
+                )
+            );
         }
     }
 
@@ -964,10 +981,10 @@ impl WtStatus {
         // prepend header, only if there's an actual output
         let mut summary = Vec::new();
         if !cmd_stdout.is_empty() {
-            summary.extend_from_slice(if uncommitted {
-                b"Submodules changed but not updated:".as_slice()
+            summary.extend(if uncommitted {
+                tr!("Submodules changed but not updated:").0
             } else {
-                b"Submodule changes to be committed:"
+                tr!("Submodule changes to be committed:").0
             });
             summary.extend_from_slice(b"\n\n");
         }
@@ -979,7 +996,7 @@ impl WtStatus {
         self.with_fp(|fp| fp.write(&summary));
     }
 
-    fn print_other(&self, l: &StringList, what: &str, how: &str) {
+    fn print_other(&self, l: &StringList, what: Translated, how: &str) {
         if l.is_empty() {
             return;
         }
@@ -1043,14 +1060,14 @@ impl WtStatus {
             if !to_stdout {
                 self.print_trailer();
             }
-            ln!(self, c, "Changes to be committed:");
+            ln!(self, c, _("Changes to be committed:"));
             rev.diffopt.a_prefix = Some(b"c/".to_vec());
             rev.diffopt.b_prefix = Some(b"i/".to_vec());
         } // else use prefix as per user config
         run_diff_index(&mut rev, DIFF_INDEX_CACHED);
         if self.verbose > 1 && self.worktree_changes().next().is_some() {
             ln!(self, c, "--------------------------------------------------");
-            ln!(self, c, "Changes not staged for commit:");
+            ln!(self, c, _("Changes not staged for commit:"));
             setup_work_tree(the_repository());
             rev.diffopt.a_prefix = Some(b"i/".to_vec());
             rev.diffopt.b_prefix = Some(b"w/".to_vec());
@@ -1073,8 +1090,8 @@ impl WtStatus {
             if t_delta_in_ms > AB_DELAY_WARNING_IN_MS {
                 addf!(
                     sb,
-                    "\nIt took {:.2} seconds to compute the branch ahead/behind values.\n\
-                     You can use '--no-ahead-behind' to avoid this.\n",
+                    _("\nIt took {:.2} seconds to compute the branch ahead/behind values.\n\
+                     You can use '--no-ahead-behind' to avoid this.\n"),
                     t_delta_in_ms as f64 / 1000.0
                 );
             }
@@ -1104,34 +1121,34 @@ impl WtStatus {
 
     fn show_merge_in_progress(&self, color: &[u8]) {
         if self.has_unmerged() {
-            ln!(self, color, "You have unmerged paths.");
+            ln!(self, color, _("You have unmerged paths."));
             if self.hints {
-                ln!(self, color, "  (fix conflicts and run \"git merge --continue\")");
-                ln!(self, color, "  (use \"git merge --abort\" to abort the merge)");
+                ln!(self, color, _("  (fix conflicts and run \"git merge --continue\")"));
+                ln!(self, color, _("  (use \"git merge --abort\" to abort the merge)"));
             }
         } else {
-            ln!(self, color, "All conflicts fixed but you are still merging.");
+            ln!(self, color, _("All conflicts fixed but you are still merging."));
             if self.hints {
-                ln!(self, color, "  (use \"git merge --continue\" to conclude the merge)");
+                ln!(self, color, _("  (use \"git merge --continue\" to conclude the merge)"));
             }
         }
         self.print_trailer();
     }
 
     fn show_am_in_progress(&self, color: &[u8]) {
-        ln!(self, color, "You are in the middle of an am session.");
+        ln!(self, color, _("You are in the middle of an am session."));
         if self.state.am_empty_patch {
-            ln!(self, color, "The current patch is empty.");
+            ln!(self, color, _("The current patch is empty."));
         }
         if self.hints {
             if !self.state.am_empty_patch {
-                ln!(self, color, "  (fix conflicts and then run \"git am --continue\")");
+                ln!(self, color, _("  (fix conflicts and then run \"git am --continue\")"));
             }
-            ln!(self, color, "  (use \"git am --skip\" to skip this patch)");
+            ln!(self, color, _("  (use \"git am --skip\" to skip this patch)"));
             if self.state.am_empty_patch {
-                ln!(self, color, "  (use \"git am --allow-empty\" to record this patch as an empty commit)");
+                ln!(self, color, _("  (use \"git am --allow-empty\" to record this patch as an empty commit)"));
             }
-            ln!(self, color, "  (use \"git am --abort\" to restore the original branch)");
+            ln!(self, color, _("  (use \"git am --abort\" to restore the original branch)"));
         }
         self.print_trailer();
     }
@@ -1165,118 +1182,165 @@ impl WtStatus {
         let have_done = read_rebase_todolist(self.repo, "rebase-merge/done").unwrap_or_default();
         let yet_to_do = read_rebase_todolist(self.repo, "rebase-merge/git-rebase-todo");
         if yet_to_do.is_none() {
-            ln!(self, color, "git-rebase-todo is missing.");
+            ln!(self, color, _("git-rebase-todo is missing."));
         }
         let yet_to_do = yet_to_do.unwrap_or_default();
         match have_done.len() {
-            0 => ln!(self, color, "No commands done."),
-            1 => ln!(self, color, "Last command done (1 command done):"),
-            nr => ln!(self, color, "Last commands done ({} commands done):", nr),
+            0 => ln!(self, color, _("No commands done.")),
+            nr => {
+                let header = trn!(
+                    nr as u64,
+                    "Last command done ({} command done):",
+                    "Last commands done ({} commands done):",
+                    nr
+                );
+                ln!(self, color, "{}", header);
+            }
         }
         for line in &have_done[have_done.len().saturating_sub(NR_LINES_TO_SHOW)..] {
             ln!(self, color, "   {}", b(line));
         }
         if have_done.len() > NR_LINES_TO_SHOW && self.hints {
             let path = repo_git_path(self.repo, "rebase-merge/done");
-            ln!(self, color, "  (see more in file {})", b(&path));
+            ln!(self, color, _("  (see more in file {})"), b(&path));
         }
 
         if yet_to_do.is_empty() {
-            ln!(self, color, "No commands remaining.");
+            ln!(self, color, _("No commands remaining."));
             return;
         }
-        match yet_to_do.len() {
-            1 => ln!(self, color, "Next command to do (1 remaining command):"),
-            nr => ln!(self, color, "Next commands to do ({} remaining commands):", nr),
-        }
+        let header = trn!(
+            yet_to_do.len() as u64,
+            "Next command to do ({} remaining command):",
+            "Next commands to do ({} remaining commands):",
+            yet_to_do.len()
+        );
+        ln!(self, color, "{}", header);
         for line in yet_to_do.iter().take(NR_LINES_TO_SHOW) {
             ln!(self, color, "   {}", b(line));
         }
         if self.hints {
-            ln!(self, color, "  (use \"git rebase --edit-todo\" to view and edit)");
+            ln!(self, color, _("  (use \"git rebase --edit-todo\" to view and edit)"));
         }
     }
 
-    /// Prints `what`, and which branch is rebased if that is known.
-    fn print_rebase_state(&self, color: &[u8], what: &str, otherwise: &str) {
-        match &self.state.branch {
+    /// Prints `named` for the branch that is rebased and its new base, or
+    /// `otherwise` if they are not known.
+    fn print_rebase_state(
+        &self,
+        color: &[u8],
+        named: impl FnOnce(fmt::Arguments<'_>, fmt::Arguments<'_>) -> Translated,
+        otherwise: Translated,
+    ) {
+        let what = match &self.state.branch {
             Some(branch) => {
                 let onto = self.state.onto.as_deref().unwrap_or(b"(null)");
-                ln!(self, color, "{} rebasing branch '{}' on '{}'.", what, b(branch), b(onto));
+                named(format_args!("{}", b(branch)), format_args!("{}", b(onto)))
             }
-            None => ln!(self, color, "{}", otherwise),
-        }
+            None => otherwise,
+        };
+        ln!(self, color, "{}", what);
     }
 
     fn show_rebase_in_progress(&self, color: &[u8]) {
         self.show_rebase_information(color);
-        let rebasing = || self.print_rebase_state(color, "You are currently", "You are currently rebasing.");
+        let rebasing = || {
+            self.print_rebase_state(
+                color,
+                |branch, onto| tr!("You are currently rebasing branch '{}' on '{}'.", branch, onto),
+                tr!("You are currently rebasing."),
+            );
+        };
         if self.has_unmerged() {
             rebasing();
             if self.hints {
-                ln!(self, color, "  (fix conflicts and then run \"git rebase --continue\")");
-                ln!(self, color, "  (use \"git rebase --skip\" to skip this patch)");
-                ln!(self, color, "  (use \"git rebase --abort\" to check out the original branch)");
+                ln!(self, color, _("  (fix conflicts and then run \"git rebase --continue\")"));
+                ln!(self, color, _("  (use \"git rebase --skip\" to skip this patch)"));
+                ln!(self, color, _("  (use \"git rebase --abort\" to check out the original branch)"));
             }
         } else if self.state.rebase_in_progress || stat(git_path_merge_msg(self.repo)).is_some() {
             rebasing();
             if self.hints {
-                ln!(self, color, "  (all conflicts fixed: run \"git rebase --continue\")");
+                ln!(self, color, _("  (all conflicts fixed: run \"git rebase --continue\")"));
             }
         } else if self.split_commit_in_progress() {
             self.print_rebase_state(
                 color,
-                "You are currently splitting a commit while",
-                "You are currently splitting a commit during a rebase.",
+                |branch, onto| {
+                    tr!("You are currently splitting a commit while rebasing branch '{}' on '{}'.", branch, onto)
+                },
+                tr!("You are currently splitting a commit during a rebase."),
             );
             if self.hints {
-                ln!(self, color, "  (Once your working directory is clean, run \"git rebase --continue\")");
+                ln!(self, color, _("  (Once your working directory is clean, run \"git rebase --continue\")"));
             }
         } else {
             self.print_rebase_state(
                 color,
-                "You are currently editing a commit while",
-                "You are currently editing a commit during a rebase.",
+                |branch, onto| {
+                    tr!("You are currently editing a commit while rebasing branch '{}' on '{}'.", branch, onto)
+                },
+                tr!("You are currently editing a commit during a rebase."),
             );
             if self.hints && !self.amend {
-                ln!(self, color, "  (use \"git commit --amend\" to amend the current commit)");
-                ln!(self, color, "  (use \"git rebase --continue\" once you are satisfied with your changes)");
+                ln!(self, color, _("  (use \"git commit --amend\" to amend the current commit)"));
+                ln!(self, color, _("  (use \"git rebase --continue\" once you are satisfied with your changes)"));
             }
         }
         self.print_trailer();
     }
 
-    /// For `git cherry-pick` and `git revert`.
-    fn show_pick_in_progress(&self, color: &[u8], oid: Option<&ObjectId>, name: &str, doing: [&str; 3]) {
-        let [noun, verb, operation] = doing;
-        match oid {
-            None => ln!(self, color, "{} currently in progress.", noun),
+    fn show_cherry_pick_in_progress(&self, color: &[u8]) {
+        match &self.state.cherry_pick_head_oid {
+            None => ln!(self, color, _("Cherry-pick currently in progress.")),
             Some(oid) => {
                 let oid = repo_find_unique_abbrev(self.repo, oid, DEFAULT_ABBREV.get());
-                ln!(self, color, "You are currently {} commit {}.", verb, oid);
+                ln!(self, color, _("You are currently cherry-picking commit {}."), oid);
             }
         }
         if self.hints {
             if self.has_unmerged() {
-                ln!(self, color, "  (fix conflicts and run \"git {} --continue\")", name);
-            } else if oid.is_none() {
-                ln!(self, color, "  (run \"git {} --continue\" to continue)", name);
+                ln!(self, color, _("  (fix conflicts and run \"git cherry-pick --continue\")"));
+            } else if self.state.cherry_pick_head_oid.is_none() {
+                ln!(self, color, _("  (run \"git cherry-pick --continue\" to continue)"));
             } else {
-                ln!(self, color, "  (all conflicts fixed: run \"git {} --continue\")", name);
+                ln!(self, color, _("  (all conflicts fixed: run \"git cherry-pick --continue\")"));
             }
-            ln!(self, color, "  (use \"git {} --skip\" to skip this patch)", name);
-            ln!(self, color, "  (use \"git {} --abort\" to cancel the {} operation)", name, operation);
+            ln!(self, color, _("  (use \"git cherry-pick --skip\" to skip this patch)"));
+            ln!(self, color, _("  (use \"git cherry-pick --abort\" to cancel the cherry-pick operation)"));
+        }
+        self.print_trailer();
+    }
+
+    fn show_revert_in_progress(&self, color: &[u8]) {
+        match &self.state.revert_head_oid {
+            None => ln!(self, color, _("Revert currently in progress.")),
+            Some(oid) => {
+                let oid = repo_find_unique_abbrev(self.repo, oid, DEFAULT_ABBREV.get());
+                ln!(self, color, _("You are currently reverting commit {}."), oid);
+            }
+        }
+        if self.hints {
+            if self.has_unmerged() {
+                ln!(self, color, _("  (fix conflicts and run \"git revert --continue\")"));
+            } else if self.state.revert_head_oid.is_none() {
+                ln!(self, color, _("  (run \"git revert --continue\" to continue)"));
+            } else {
+                ln!(self, color, _("  (all conflicts fixed: run \"git revert --continue\")"));
+            }
+            ln!(self, color, _("  (use \"git revert --skip\" to skip this patch)"));
+            ln!(self, color, _("  (use \"git revert --abort\" to cancel the revert operation)"));
         }
         self.print_trailer();
     }
 
     fn show_bisect_in_progress(&self, color: &[u8]) {
         match &self.state.bisecting_from {
-            Some(from) => ln!(self, color, "You are currently bisecting, started from branch '{}'.", b(from)),
-            None => ln!(self, color, "You are currently bisecting."),
+            Some(from) => ln!(self, color, _("You are currently bisecting, started from branch '{}'."), b(from)),
+            None => ln!(self, color, _("You are currently bisecting.")),
         }
         if self.hints {
-            ln!(self, color, "  (use \"git bisect reset\" to get back to the original branch)");
+            ln!(self, color, _("  (use \"git bisect reset\" to get back to the original branch)"));
         }
         self.print_trailer();
     }
@@ -1295,20 +1359,18 @@ impl WtStatus {
         } else if state.rebase_in_progress || state.rebase_interactive_in_progress {
             self.show_rebase_in_progress(color);
         } else if state.cherry_pick_in_progress {
-            let doing = ["Cherry-pick", "cherry-picking", "cherry-pick"];
-            self.show_pick_in_progress(color, state.cherry_pick_head_oid.as_ref(), "cherry-pick", doing);
+            self.show_cherry_pick_in_progress(color);
         } else if state.revert_in_progress {
-            let doing = ["Revert", "reverting", "revert"];
-            self.show_pick_in_progress(color, state.revert_head_oid.as_ref(), "revert", doing);
+            self.show_revert_in_progress(color);
         }
         if state.bisect_in_progress {
             self.show_bisect_in_progress(color);
         }
         match state.sparse_checkout {
             SparseCheckout::Disabled => return,
-            SparseCheckout::SparseIndex => ln!(self, color, "You are in a sparse checkout."),
+            SparseCheckout::SparseIndex => ln!(self, color, _("You are in a sparse checkout.")),
             SparseCheckout::Percentage(percentage) => {
-                ln!(self, color, "You are in a sparse checkout with {}% of tracked files present.", percentage);
+                ln!(self, color, _("You are in a sparse checkout with {}% of tracked files present."), percentage);
             }
         }
         self.print_trailer();
@@ -1316,24 +1378,24 @@ impl WtStatus {
 
     fn print_branch(&self) {
         let Some(branch) = &self.branch else { return };
-        let mut on_what = "On branch ";
+        let mut on_what = tr!("On branch ");
         let mut branch_status_color = self.color(Slot::Header);
         let mut branch_name = branch.strip_prefix(b"refs/heads/").unwrap_or(branch);
         if branch == b"HEAD" {
             branch_status_color = self.color(Slot::NoBranch);
             if self.state.rebase_in_progress || self.state.rebase_interactive_in_progress {
                 on_what = if self.state.rebase_interactive_in_progress {
-                    "interactive rebase in progress; onto "
+                    tr!("interactive rebase in progress; onto ")
                 } else {
-                    "rebase in progress; onto "
+                    tr!("rebase in progress; onto ")
                 };
                 branch_name = self.state.onto.as_deref().unwrap_or(b"(null)");
             } else if let Some(from) = &self.state.detached_from {
                 branch_name = from;
-                on_what = if self.state.detached_at { "HEAD detached at " } else { "HEAD detached from " };
+                on_what = if self.state.detached_at { tr!("HEAD detached at ") } else { tr!("HEAD detached from ") };
             } else {
                 branch_name = b"";
-                on_what = "Not currently on any branch.";
+                on_what = tr!("Not currently on any branch.");
             }
         }
         self.printf(&self.color(Slot::Header), format_args!(""));
@@ -1351,7 +1413,7 @@ impl WtStatus {
         if self.is_initial {
             let c = self.color(Slot::Header);
             ln!(self, c, "");
-            ln!(self, c, "{}", if self.commit_template { "Initial commit" } else { "No commits yet" });
+            ln!(self, c, "{}", if self.commit_template { tr!("Initial commit") } else { tr!("No commits yet") });
             ln!(self, c, "");
         }
 
@@ -1363,9 +1425,9 @@ impl WtStatus {
             self.print_submodule_summary(true); // unstaged
         }
         if self.show_untracked_files != ShowUntrackedFiles::No {
-            self.print_other(&self.untracked, "Untracked files", "add");
+            self.print_other(&self.untracked, tr!("Untracked files"), "add");
             if self.show_ignored_mode != ShowIgnored::No {
-                self.print_other(&self.ignored, "Ignored files", "add -f");
+                self.print_other(&self.ignored, tr!("Ignored files"), "add -f");
             }
             if advice_enabled(Advice::StatusUOption) && self.uf_was_slow() {
                 let seconds = self.untracked_in_ms as f64 / 1000.0;
@@ -1374,20 +1436,20 @@ impl WtStatus {
                     ln!(
                         self,
                         GIT_COLOR_NORMAL,
-                        "It took {:.2} seconds to enumerate untracked files,\n\
-                         but the results were cached, and subsequent runs may be faster.",
+                        _("It took {:.2} seconds to enumerate untracked files,\n\
+                         but the results were cached, and subsequent runs may be faster."),
                         seconds
                     );
                 } else {
-                    ln!(self, GIT_COLOR_NORMAL, "It took {:.2} seconds to enumerate untracked files.", seconds);
+                    ln!(self, GIT_COLOR_NORMAL, _("It took {:.2} seconds to enumerate untracked files."), seconds);
                 }
-                let see = "See 'git help status' for information on how to improve this.";
+                let see = tr!("See 'git help status' for information on how to improve this.");
                 ln!(self, GIT_COLOR_NORMAL, "{}", see);
                 ln!(self, GIT_COLOR_NORMAL, "");
             }
         } else if self.committable {
-            let hint = if self.hints { " (use -u option to show untracked files)" } else { "" };
-            ln!(self, GIT_COLOR_NORMAL, "Untracked files not listed{}", hint);
+            let hint = if self.hints { tr!(" (use -u option to show untracked files)") } else { tr!("") };
+            ln!(self, GIT_COLOR_NORMAL, _("Untracked files not listed{}"), hint);
         }
 
         if self.verbose != 0 {
@@ -1403,23 +1465,37 @@ impl WtStatus {
 
     /// Why there is nothing to commit.
     fn print_no_changes(&self) {
-        let (message, hint) = if self.amend {
-            ln!(self, GIT_COLOR_NORMAL, "No changes");
-            return;
+        if self.amend {
+            ln!(self, GIT_COLOR_NORMAL, _("No changes"));
         } else if self.nowarn {
-            return;
+            // nothing
         } else if self.workdir_dirty {
-            ("no changes added to commit", " (use \"git add\" and/or \"git commit -a\")")
+            if self.hints {
+                put!(self, _("no changes added to commit (use \"git add\" and/or \"git commit -a\")\n"));
+            } else {
+                put!(self, _("no changes added to commit\n"));
+            }
         } else if !self.untracked.is_empty() {
-            ("nothing added to commit but untracked files present", " (use \"git add\" to track)")
+            if self.hints {
+                put!(self, _("nothing added to commit but untracked files present (use \"git add\" to track)\n"));
+            } else {
+                put!(self, _("nothing added to commit but untracked files present\n"));
+            }
         } else if self.is_initial {
-            ("nothing to commit", " (create/copy files and use \"git add\" to track)")
+            if self.hints {
+                put!(self, _("nothing to commit (create/copy files and use \"git add\" to track)\n"));
+            } else {
+                put!(self, _("nothing to commit\n"));
+            }
         } else if self.show_untracked_files == ShowUntrackedFiles::No {
-            ("nothing to commit", " (use -u to show untracked files)")
+            if self.hints {
+                put!(self, _("nothing to commit (use -u to show untracked files)\n"));
+            } else {
+                put!(self, _("nothing to commit\n"));
+            }
         } else {
-            ("nothing to commit, working tree clean", "")
-        };
-        put!(self, "{}{}\n", message, if self.hints { hint } else { "" });
+            put!(self, _("nothing to commit, working tree clean\n"));
+        }
     }
 
     fn short_unmerged(&self, path: &[u8], d: &WtStatusChangeData) {
@@ -1461,13 +1537,16 @@ impl WtStatus {
         let header = self.color(Slot::Header);
         let local = self.color(Slot::LocalBranch);
         let remote = self.color(Slot::RemoteBranch);
+        let label = |translated: Translated, text: &str| {
+            if self.no_gettext { Translated(text.into()) } else { translated }
+        };
         cput!(self, header, "## ");
         let Some(name) = &self.branch else { return };
         if self.is_initial {
-            cput!(self, header, "No commits yet on ");
+            cput!(self, header, "{}", label(tr!("No commits yet on "), "No commits yet on "));
         }
         if name == b"HEAD" {
-            cput!(self, self.color(Slot::NoBranch), "{}", "HEAD (no branch)");
+            cput!(self, self.color(Slot::NoBranch), "{}", label(tr!("HEAD (no branch)"), "HEAD (no branch)"));
             put!(self, "{}", self.eol());
             return;
         }
@@ -1484,17 +1563,19 @@ impl WtStatus {
             if stat.is_none_or(|stat| stat.differs) {
                 cput!(self, header, " [");
                 match stat {
-                    None => cput!(self, header, "gone"),
-                    Some(_) if self.ahead_behind_flags == AheadBehindFlags::Quick => cput!(self, header, "different"),
+                    None => cput!(self, header, "{}", label(tr!("gone"), "gone")),
+                    Some(_) if self.ahead_behind_flags == AheadBehindFlags::Quick => {
+                        cput!(self, header, "{}", label(tr!("different"), "different"))
+                    }
                     Some(stat) => {
                         if stat.ours != 0 {
-                            cput!(self, header, "ahead ");
+                            cput!(self, header, "{}", label(tr!("ahead "), "ahead "));
                             cput!(self, local, "{}", stat.ours);
                         }
                         if stat.ours != 0 && stat.theirs != 0 {
-                            cput!(self, header, ", {}", "behind ");
+                            cput!(self, header, ", {}", label(tr!("behind "), "behind "));
                         } else if stat.ours == 0 {
-                            cput!(self, header, "behind ");
+                            cput!(self, header, "{}", label(tr!("behind "), "behind "));
                         }
                         if stat.theirs != 0 || stat.ours == 0 {
                             cput!(self, remote, "{}", stat.theirs);
@@ -1530,6 +1611,7 @@ impl WtStatus {
         self.use_color = GitColorbool::Never;
         self.relative_paths = false;
         self.prefix = None;
+        self.no_gettext = true;
         self.print_short();
     }
 
@@ -1803,9 +1885,9 @@ pub fn wt_status_locate_end(s: &[u8]) -> usize {
 }
 
 pub fn wt_status_append_cut_line(buf: &mut Vec<u8>) {
-    let explanation = b"Do not modify or remove the line above.\nEverything below it will be ignored.";
+    let explanation = tr!("Do not modify or remove the line above.\nEverything below it will be ignored.");
     commented_addf(buf, &comment_line_str(), format_args!("{}", CUT_LINE));
-    add_commented_lines(buf, explanation, &comment_line_str());
+    add_commented_lines(buf, &explanation.0, &comment_line_str());
 }
 
 fn read_line_from_git_path(r: &'static Repository, filename: &str) -> Option<Vec<u8>> {
@@ -2116,8 +2198,8 @@ pub fn has_uncommitted_changes(r: &'static Repository, ignore_submodules: bool) 
 /// appropriate message; returns true instead if `gently` is set.
 pub fn require_clean_work_tree(
     r: &'static Repository,
-    action: &str,
-    hint: Option<&str>,
+    action: Translated,
+    hint: Option<Translated>,
     ignore_submodules: bool,
     gently: bool,
 ) -> bool {
@@ -2144,7 +2226,7 @@ pub fn require_clean_work_tree(
     }
     if err {
         if let Some(hint) = hint {
-            if hint.is_empty() {
+            if hint.0.is_empty() {
                 BUG!("empty hint passed to require_clean_work_tree(); use NULL instead");
             }
             error!("{}", hint);

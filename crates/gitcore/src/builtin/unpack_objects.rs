@@ -5,6 +5,7 @@ use crate::blob::lookup_blob;
 use crate::config::repo_config;
 use crate::environment::git_default_config;
 use crate::fsck::{FsckOptions, FsckOptionsType, fsck_finish, fsck_object, fsck_walk};
+use crate::gettext::Translated;
 use crate::git_zlib::*;
 use crate::hash::{HashAlgo, HashCtx, ObjectId};
 use crate::object::ObjectType;
@@ -258,7 +259,7 @@ impl Unpacker {
             self.obj_list[nr].oid = oid;
             self.added_object(nr, ty, &buf);
             if self.strict {
-                self.mark_blob(&oid, "invalid blob object");
+                self.mark_blob(&oid, Translated(b"invalid blob object".to_vec()));
             }
             return;
         }
@@ -273,7 +274,7 @@ impl Unpacker {
         self.obj_list[nr].obj = Some(obj);
     }
 
-    fn mark_blob(&self, oid: &ObjectId, message: &str) {
+    fn mark_blob(&self, oid: &ObjectId, message: Translated) {
         match lookup_blob(self.r, oid) {
             Some(blob) => blob.object.set_flags(FLAG_WRITTEN),
             None => die!("{}", message),
@@ -319,7 +320,7 @@ impl Unpacker {
         }
         self.obj_list[nr].oid = oid;
         if self.strict {
-            self.mark_blob(&oid, "invalid blob object from stream");
+            self.mark_blob(&oid, tr!("invalid blob object from stream"));
         }
     }
 
@@ -429,7 +430,7 @@ impl Unpacker {
         input.consume(PACK_HEADER_SIZE);
 
         if !quiet {
-            input.progress = Some(start_progress(self.r, "Unpacking objects", u64::from(nr_objects)));
+            input.progress = Some(start_progress(self.r, tr!("Unpacking objects"), u64::from(nr_objects)));
         }
         drop(input);
         let transaction = self.r.objects().transaction_begin_or_die(0);

@@ -107,10 +107,12 @@ that borrows the lock.
 `die!`, `error!`, `warning!`, `usagef!`, `advise!` and their variants translate
 their format, as `die(_("..."))` does. If upstream has no `_()` there, write
 `die!(raw "...")`. Output is translated where upstream does it, never elsewhere:
-`printf!("{}", tr!("...", args))` for `printf(_("..."), args)`, `trn!` for
-`Q_()`, and `gettext()` for text from tables that are marked with `N_()`. The
-literal has to be upstream's, with `{}` for each conversion: a message that is
-put together from parts has no translation.
+`printf!(_("..."), args)` for `printf(_("..."), args)`, likewise in the other
+macros that take a format; `tr!("...", args)` where a text is needed, `trn!` for
+`Q_()`, and `gettext()` or `translated()` for text from tables that are marked
+with `N_()`. The literal has to be upstream's, with `{}` for each conversion: a
+message that is put together from parts has no translation. `printf_ln(_("x"))`
+adds the end of the line, so it is `printf!("{}\n", tr!("x"))` here.
 `compat/check_translations.py --source <upstream's source>` compares the marks.
 
 ## Shell scripts

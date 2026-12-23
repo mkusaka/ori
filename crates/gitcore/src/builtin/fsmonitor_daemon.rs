@@ -56,10 +56,10 @@ fn do_as_client_send_stop() -> i32 {
 
 fn do_as_client_status() -> i32 {
     if get_state() == IpcActiveState::Listening {
-        printf!("fsmonitor-daemon is watching '{}'\n", b(worktree()));
+        printf!(_("fsmonitor-daemon is watching '{}'\n"), b(worktree()));
         0
     } else {
-        printf!("fsmonitor-daemon is not watching '{}'\n", b(worktree()));
+        printf!(_("fsmonitor-daemon is not watching '{}'\n"), b(worktree()));
         1
     }
 }
@@ -205,7 +205,7 @@ fn die_if_already_running() {
 fn try_to_run_foreground_daemon(detach_console: bool, ipc_threads: i32, announce_startup: bool) -> i32 {
     die_if_already_running();
     if announce_startup {
-        eprintf!("running fsmonitor-daemon in '{}'\n", b(worktree()));
+        eprintf!(_("running fsmonitor-daemon in '{}'\n"), b(worktree()));
     }
     // Create a new session so that the daemon is detached from the parent's process
     // group.  This prevents shells with job control (e.g. bash with "set -m") from
@@ -233,7 +233,7 @@ fn bg_wait_cb(_: &ChildProcess) -> i32 {
 fn try_to_start_background_daemon(ipc_threads: i32, start_timeout_sec: i32, announce_startup: bool) -> i32 {
     die_if_already_running();
     if announce_startup {
-        eprintf!("starting fsmonitor-daemon in '{}'\n", b(worktree()));
+        eprintf!(_("starting fsmonitor-daemon in '{}'\n"), b(worktree()));
     }
     let mut cp = ChildProcess {
         git_cmd: true,

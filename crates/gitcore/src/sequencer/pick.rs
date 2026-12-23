@@ -39,20 +39,29 @@ fn print_advice(r: &'static Repository, show_hint: bool, opts: &ReplayOpts) {
                 "after resolving the conflicts, mark the corrected paths\nwith 'git add <paths>' or 'git rm <paths>'"
             );
         } else {
-            let name = opts.action.name();
-            advise_if_enabled!(
-                Advice::MergeConflict,
-                "After resolving the conflicts, mark them with\n\
-                 \"git add/rm <pathspec>\", then run\n\
-                 \"git {} --continue\".\n\
-                 You can instead skip this commit with \"git {} --skip\".\n\
-                 To abort and get back to the state before \"git {}\",\n\
-                 run \"git {} --abort\".",
-                name,
-                name,
-                name,
-                name
-            );
+            if opts.action == ReplayAction::Pick {
+                advise_if_enabled!(
+                    Advice::MergeConflict,
+                    "After resolving the conflicts, mark them with\n\
+                     \"git add/rm <pathspec>\", then run\n\
+                     \"git cherry-pick --continue\".\n\
+                     You can instead skip this commit with \"git cherry-pick --skip\".\n\
+                     To abort and get back to the state before \"git cherry-pick\",\n\
+                     run \"git cherry-pick --abort\"."
+                );
+            } else if opts.action == ReplayAction::Revert {
+                advise_if_enabled!(
+                    Advice::MergeConflict,
+                    "After resolving the conflicts, mark them with\n\
+                     \"git add/rm <pathspec>\", then run\n\
+                     \"git revert --continue\".\n\
+                     You can instead skip this commit with \"git revert --skip\".\n\
+                     To abort and get back to the state before \"git revert\",\n\
+                     run \"git revert --abort\"."
+                );
+            } else {
+                BUG!("unexpected pick action in print_advice()");
+            }
         }
     }
 }
@@ -544,8 +553,12 @@ fn pick_commit(
         }
 
         if res != 0 {
-            let what = if command == TodoCommand::Revert { "revert" } else { "apply" };
-            error!("could not {} {}... {}", what, short_commit_name(r, commit), b(&msg.subject));
+            let (name, subject) = (short_commit_name(r, commit), b(&msg.subject));
+            if command == TodoCommand::Revert {
+                error!("could not revert {}... {}", name, subject);
+            } else {
+                error!("could not apply {}... {}", name, subject);
+            }
             print_advice(r, res == 1, opts);
             repo_rerere(r, opts.allow_rerere_auto);
             return Ok((res, false));
@@ -558,7 +571,7 @@ fn pick_commit(
                 remove_pseudoref(r, b"CHERRY_PICK_HEAD");
                 unlink(git_path_merge_msg(r));
                 remove_pseudoref(r, b"AUTO_MERGE");
-                eprintf!("dropping {} {} -- patch contents already upstream\n", commit_oid, b(&msg.subject));
+                eprintf!(_("dropping {} {} -- patch contents already upstream\n"), commit_oid, b(&msg.subject));
             }
             allow if allow < 0 => return Ok((allow, false)),
             _ => {} // there's nothing special to do

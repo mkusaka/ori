@@ -814,7 +814,7 @@ pub fn cmd_cat_file(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo
     // Option compatibility
     if force_path.is_some() && !opt_cw {
         usage_msg_opt(
-            format_args!("'{}=<{}>' needs '{}' or '{}'", "--path", "path|tree-ish", "--filters", "--textconv"),
+            tr!("'{}=<{}>' needs '{}' or '{}'", "--path", tr!("path|tree-ish"), "--filters", "--textconv"),
             USAGE,
             &options,
         );
@@ -830,26 +830,24 @@ pub fn cmd_cat_file(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo
             (nul_terminated.get(), "-Z"),
         ];
         if let Some((_, option)) = batch_only.iter().find(|(given, _)| *given) {
-            usage_msg_opt(format_args!("'{}' requires a batch mode", option), USAGE, &options);
+            usage_msg_opt(tr!("'{}' requires a batch mode", option), USAGE, &options);
         }
         r.settings_mut().command_requires_full_index = false;
 
         let (exp_type, obj_name) = if opt != 0 {
             match (&args[..], opt) {
-                ([], b'c') => usage_msg_opt(format_args!("<rev> required with '--textconv'"), USAGE, &options),
-                ([], b'w') => usage_msg_opt(format_args!("<rev> required with '--filters'"), USAGE, &options),
-                ([], _) => {
-                    usage_msg_opt(format_args!("<object> required with '-{}'", char::from(opt)), USAGE, &options)
-                }
+                ([], b'c') => usage_msg_opt(tr!("<rev> required with '{}'", "--textconv"), USAGE, &options),
+                ([], b'w') => usage_msg_opt(tr!("<rev> required with '{}'", "--filters"), USAGE, &options),
+                ([], _) => usage_msg_opt(tr!("<object> required with '-{}'", char::from(opt)), USAGE, &options),
                 ([obj_name], _) => (None, obj_name),
-                _ => usage_msg_opt(format_args!("too many arguments"), USAGE, &options),
+                _ => usage_msg_opt(tr!("too many arguments"), USAGE, &options),
             }
         } else {
             match &args[..] {
                 [] => usage_with_options(USAGE, &options),
                 [exp_type, obj_name] => (Some(exp_type.as_slice()), obj_name),
                 _ => usage_msg_opt(
-                    format_args!("only two arguments allowed in <type> <object> mode, not {}", argc),
+                    tr!("only two arguments allowed in <type> <object> mode, not {}", argc),
                     USAGE,
                     &options,
                 ),
@@ -860,9 +858,9 @@ pub fn cmd_cat_file(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo
 
     r.settings_mut().command_requires_full_index = false;
     if !opt_cw && opt != 0 && !all_objects {
-        usage_msg_opt(format_args!("'-{}' is incompatible with batch mode", char::from(opt)), USAGE, &options);
+        usage_msg_opt(tr!("'-{}' is incompatible with batch mode", char::from(opt)), USAGE, &options);
     } else if !opt_cw && argc != 0 {
-        usage_msg_opt(format_args!("batch modes take no arguments"), USAGE, &options);
+        usage_msg_opt(tr!("batch modes take no arguments"), USAGE, &options);
     }
 
     let format = format.borrow();

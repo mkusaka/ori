@@ -408,13 +408,17 @@ fn parse_fsync_components(var: &[u8], value: &[u8]) -> u32 {
     (current & !negative) | positive
 }
 
-fn compression_level(var: &[u8], value: Option<&[u8]>, kvi: &KeyValueInfo, what: &str) -> i32 {
+fn bad_zlib_level(level: i32) -> ! {
+    die!("bad zlib compression level {}", level)
+}
+
+fn compression_level(var: &[u8], value: Option<&[u8]>, kvi: &KeyValueInfo, bad: fn(i32) -> !) -> i32 {
     let level = git_config_int(var, value, kvi);
     if level == -1 {
         return Z_DEFAULT_COMPRESSION;
     }
     if !(0..=Z_BEST_COMPRESSION).contains(&level) {
-        die!("bad {} compression level {}", what, level);
+        bad(level);
     }
     level
 }
@@ -479,11 +483,11 @@ pub fn git_default_core_config(var: &[u8], value: Option<&[u8]>, kvi: &KeyValueI
         }
         b"core.disambiguate" => return crate::object_name::set_disambiguate_hint_config(var, value),
         b"core.loosecompression" => {
-            cfg.zlib_compression_level.set(compression_level(var, value, kvi, "zlib"));
+            cfg.zlib_compression_level.set(compression_level(var, value, kvi, bad_zlib_level));
             ZLIB_COMPRESSION_SEEN.set(true);
         }
         b"core.compression" => {
-            let level = compression_level(var, value, kvi, "zlib");
+            let level = compression_level(var, value, kvi, bad_zlib_level);
             if !ZLIB_COMPRESSION_SEEN.get() {
                 cfg.zlib_compression_level.set(level);
             }
@@ -640,7 +644,8 @@ pub fn git_default_config(var: &[u8], value: Option<&[u8]>, kvi: &KeyValueInfo) 
         b"pager.color" | b"color.pager" => PAGER_USE_COLOR.set(git_config_bool(var, value)),
         b"pack.packsizelimit" => PACK_SIZE_LIMIT_CFG.set(git_config_ulong(var, value, kvi)),
         b"pack.compression" => {
-            cfg.pack_compression_level.set(compression_level(var, value, kvi, "pack"));
+            cfg.pack_compression_level
+                .set(compression_level(var, value, kvi, |level| die!("bad pack compression level {}", level)));
             PACK_COMPRESSION_SEEN.set(true);
         }
         b"sparse.expectfilesoutsideofpatterns" => {

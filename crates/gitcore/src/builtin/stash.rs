@@ -18,6 +18,7 @@ use crate::diff_lib::{DIFF_INDEX_CACHED, do_diff_cache, run_diff_files, run_diff
 use crate::dir::{DirStruct, fill_directory, remove_path, report_path_error};
 use crate::entry::{Checkout, checkout_entry};
 use crate::environment::DEFAULT_ABBREV;
+use crate::gettext::Translated;
 use crate::hash::ObjectId;
 use crate::ident::{WantIdent, fmt_ident, prepare_fallback_ident, split_ident_line};
 use crate::lockfile::{LOCK_DIE_ON_ERROR, LockFile};
@@ -183,7 +184,7 @@ fn parse_stash_revision(commit: Option<&[u8]>, quiet: bool) -> Option<Vec<u8>> {
         None => {
             if !get_main_ref_store(the_repository()).ref_exists(REF_STASH) {
                 if !quiet {
-                    eprintf!("No stash entries found.\n");
+                    eprintf!("{}\n", tr!("No stash entries found."));
                 }
                 return None;
             }
@@ -201,7 +202,7 @@ fn get_stash_info(args: &[Vec<u8>]) -> Option<StashInfo> {
         for arg in args {
             addf!(refs_msg, " '{}'", b(arg));
         }
-        eprintf!("Too many revisions specified:{}\n", b(&refs_msg));
+        eprintf!("{}\n", tr!("Too many revisions specified:{}", b(&refs_msg)));
         return None;
     }
 
@@ -363,8 +364,8 @@ fn unstage_changes_unless_new(orig_tree: &ObjectId) {
                 }
                 close(fd);
                 printf!(
-                    "WARNING: Untracked file in way of tracked file!  Renaming\n            \
-                     {} -> {}\n         to make room.\n",
+                    _("WARNING: Untracked file in way of tracked file!  Renaming\n            \
+                     {} -> {}\n         to make room.\n"),
                     b(ce.name()),
                     b(&new_path)
                 );
@@ -472,7 +473,7 @@ fn do_apply_stash(prefix: Prefix, info: &StashInfo, index: bool, quiet: bool, la
     }
 
     if o.verbosity >= 3 {
-        printf!("Merging {} with {}\n", b(&o.branch1), b(&o.branch2));
+        printf!("{}\n", tr!("Merging {} with {}", b(&o.branch1), b(&o.branch2)));
     }
 
     let [head, merge, merge_base] = lookup_trees([&c_tree, &info.w_tree, &info.b_tree]);
@@ -496,7 +497,7 @@ fn do_apply_stash(prefix: Prefix, info: &StashInfo, index: bool, quiet: bool, la
         repo_rerere(r, 0);
 
         if index {
-            eprintf!("Index was not unstashed.\n");
+            eprintf!("{}\n", tr!("Index was not unstashed."));
         }
     } else if let Some(index_tree) = index_tree {
         if reset_tree(&index_tree) != 0 {
@@ -554,7 +555,7 @@ fn do_drop_stash(info: &StashInfo, quiet: bool) -> i32 {
         return error!("{}: Could not drop stash entry", b(&info.revision));
     }
     if !quiet {
-        printf!("Dropped {} ({})\n", b(&info.revision), info.w_commit);
+        printf!("{}\n", tr!("Dropped {} ({})", b(&info.revision), info.w_commit));
     }
 
     if reflog_is_empty(REF_STASH) {
@@ -595,7 +596,7 @@ fn pop_stash(mut args: Vec<Vec<u8>>, prefix: Prefix, _repo: Option<&'static Repo
     match do_apply_stash(prefix, &info, index.get(), quiet, Labels::default()) {
         0 => do_drop_stash(&info, quiet),
         ret => {
-            printf!("The stash entry is kept in case you need it again.\n");
+            printf!("{}\n", tr!("The stash entry is kept in case you need it again."));
             ret
         }
     }
@@ -604,7 +605,7 @@ fn pop_stash(mut args: Vec<Vec<u8>>, prefix: Prefix, _repo: Option<&'static Repo
 fn branch_stash(mut args: Vec<Vec<u8>>, prefix: Prefix, _repo: Option<&'static Repository>) -> i32 {
     let argc = parse_options(&mut args, prefix, &[], &[BRANCH_USAGE], 0);
     let [branch, rest @ ..] = &args[..argc] else {
-        eprintf!("No branch name specified\n");
+        eprintf!("{}\n", tr!("No branch name specified"));
         return -1;
     };
 
@@ -754,7 +755,7 @@ fn do_store_stash(w_commit: &ObjectId, stash_msg: Option<&[u8]>, quiet: bool) ->
     let refs = get_main_ref_store(the_repository());
     if refs.update_ref(Some(stash_msg), REF_STASH, w_commit, None, REF_FORCE_CREATE_REFLOG, onerr) != 0 {
         if !quiet {
-            eprintf!("Cannot update {} with {}\n", b(REF_STASH), w_commit);
+            eprintf!("{}\n", tr!("Cannot update {} with {}", b(REF_STASH), w_commit));
         }
         return -1;
     }
@@ -771,7 +772,7 @@ fn store_stash(mut args: Vec<Vec<u8>>, prefix: Prefix, _repo: Option<&'static Re
 
     let [commit] = &args[..argc] else {
         if !quiet {
-            eprintf!("\"git stash store\" requires one <commit> argument\n");
+            eprintf!("{}\n", tr!("\"git stash store\" requires one <commit> argument"));
         }
         return -1;
     };
@@ -779,7 +780,7 @@ fn store_stash(mut args: Vec<Vec<u8>>, prefix: Prefix, _repo: Option<&'static Re
     let flags = if quiet { GET_OID_QUIETLY } else { 0 };
     let Ok(obj) = repo_get_oid_with_flags(the_repository(), commit, flags) else {
         if !quiet {
-            eprintf!("Cannot update {} with {}\n", b(REF_STASH), b(commit));
+            eprintf!("{}\n", tr!("Cannot update {} with {}", b(REF_STASH), b(commit)));
         }
         return -1;
     };
@@ -874,7 +875,7 @@ fn stash_staged(quiet: bool) -> Result<(ObjectId, Vec<u8>), NotCreated> {
 
     if patch.is_empty() {
         if !quiet {
-            eprintf!("No staged changes\n");
+            eprintf!("{}\n", tr!("No staged changes"));
         }
         return Err(NotCreated::Empty);
     }
@@ -924,7 +925,7 @@ fn stash_patch_1(
 
     if patch.is_empty() {
         if !quiet {
-            eprintf!("No changes selected\n");
+            eprintf!("{}\n", tr!("No changes selected"));
         }
         return Err(NotCreated::Empty);
     }
@@ -992,7 +993,7 @@ struct Created {
 
 fn do_create_stash(ps: &Pathspec, stash_msg_buf: &mut Vec<u8>, o: &PushOptions) -> Result<Created, NotCreated> {
     let r = the_repository();
-    let fail = |msg: &str| {
+    let fail = |msg: Translated| {
         if !o.quiet {
             eprintf!("{}\n", msg);
         }
@@ -1006,7 +1007,7 @@ fn do_create_stash(ps: &Pathspec, stash_msg_buf: &mut Vec<u8>, o: &PushOptions) 
         return Err(NotCreated::Error);
     }
 
-    let b_commit = repo_get_oid(r, b"HEAD").ok_or_else(|| fail("You do not have the initial commit yet"))?;
+    let b_commit = repo_get_oid(r, b"HEAD").ok_or_else(|| fail(tr!("You do not have the initial commit yet")))?;
     let head_commit = lookup_commit(r, &b_commit).unwrap_or_else(|| BUG!("{} is not a commit", b_commit));
 
     let has_changes = check_changes_tracked_files(ps);
@@ -1030,23 +1031,23 @@ fn do_create_stash(ps: &Pathspec, stash_msg_buf: &mut Vec<u8>, o: &PushOptions) 
     let i_tree = r.index().write_as_tree(r.index_file(), 0, None).ok();
     let index =
         i_tree.and_then(|i_tree| Some((i_tree, commit_tree(&label, &i_tree, list_from([head_commit]), None, None)?)));
-    let (i_tree, i_commit) = index.ok_or_else(|| fail("Cannot save the current index state"))?;
+    let (i_tree, i_commit) = index.ok_or_else(|| fail(tr!("Cannot save the current index state")))?;
 
     let mut u_commit = None;
     if o.include_untracked != 0 {
         let commit = save_untracked_files(&msg, &untracked_files);
-        u_commit = Some(commit.ok_or_else(|| fail("Cannot save the untracked files"))?);
+        u_commit = Some(commit.ok_or_else(|| fail(tr!("Cannot save the untracked files")))?);
     }
 
     let explain = |why, msg| if why == NotCreated::Error { fail(msg) } else { why };
     let (w_tree, patch) = if o.patch_mode {
         stash_patch(&b_commit, ps, o.quiet, &o.interactive_opts)
-            .map_err(|why| explain(why, "Cannot save the current worktree state"))?
+            .map_err(|why| explain(why, tr!("Cannot save the current worktree state")))?
     } else if o.only_staged {
-        stash_staged(o.quiet).map_err(|why| explain(why, "Cannot save the current staged state"))?
+        stash_staged(o.quiet).map_err(|why| explain(why, tr!("Cannot save the current staged state")))?
     } else {
         let w_tree = stash_working_tree(&b_commit, &i_tree, ps);
-        (w_tree.ok_or_else(|| fail("Cannot save the current worktree state"))?, Vec::new())
+        (w_tree.ok_or_else(|| fail(tr!("Cannot save the current worktree state")))?, Vec::new())
     };
 
     *stash_msg_buf = if stash_msg_buf.is_empty() {
@@ -1058,7 +1059,7 @@ fn do_create_stash(ps: &Pathspec, stash_msg_buf: &mut Vec<u8>, o: &PushOptions) 
     let others = [Some(i_commit), u_commit].into_iter().flatten().filter_map(|oid| lookup_commit(r, &oid));
     let parents = list_from([head_commit].into_iter().chain(others));
     let w_commit = commit_tree(stash_msg_buf, &w_tree, parents, None, None)
-        .ok_or_else(|| fail("Cannot record working tree state"))?;
+        .ok_or_else(|| fail(tr!("Cannot record working tree state")))?;
     Ok(Created { w_commit, i_tree, patch })
 }
 
@@ -1094,7 +1095,7 @@ fn do_push_stash(ps: &Pathspec, stash_msg: Option<&[u8]>, mut o: PushOptions) ->
     }
 
     if o.patch_mode && o.include_untracked != 0 {
-        eprintf!("Can't use --patch and --include-untracked or --all at the same time\n");
+        eprintf!("{}\n", tr!("Can't use --patch and --include-untracked or --all at the same time"));
         return -1;
     }
 
@@ -1104,7 +1105,7 @@ fn do_push_stash(ps: &Pathspec, stash_msg: Option<&[u8]>, mut o: PushOptions) ->
     }
 
     if o.only_staged && o.include_untracked != 0 {
-        eprintf!("Can't use --staged and --include-untracked or --all at the same time\n");
+        eprintf!("{}\n", tr!("Can't use --staged and --include-untracked or --all at the same time"));
         return -1;
     }
 
@@ -1121,14 +1122,14 @@ fn do_push_stash(ps: &Pathspec, stash_msg: Option<&[u8]>, mut o: PushOptions) ->
         }
 
         if report_path_error(&ps_matched, ps) != 0 {
-            eprintf!("Did you forget to 'git add'?\n");
+            eprintf!("{}\n", tr!("Did you forget to 'git add'?"));
             return -1;
         }
     }
 
     if !get_main_ref_store(r).reflog_exists(REF_STASH) && do_clear_stash() != 0 {
         if !quiet {
-            eprintf!("Cannot initialize stash\n");
+            eprintf!("{}\n", tr!("Cannot initialize stash"));
         }
         return -1;
     }
@@ -1138,7 +1139,7 @@ fn do_push_stash(ps: &Pathspec, stash_msg: Option<&[u8]>, mut o: PushOptions) ->
         Ok(created) => created,
         Err(NotCreated::NoChanges) => {
             if !quiet {
-                printf!("No local changes to save\n");
+                printf!("{}\n", tr!("No local changes to save"));
             }
             return 0;
         }
@@ -1147,19 +1148,19 @@ fn do_push_stash(ps: &Pathspec, stash_msg: Option<&[u8]>, mut o: PushOptions) ->
 
     if do_store_stash(&created.w_commit, Some(&stash_msg_buf), true) != 0 {
         if !quiet {
-            eprintf!("Cannot save the current status\n");
+            eprintf!("{}\n", tr!("Cannot save the current status"));
         }
         return -1;
     }
 
     if !quiet {
-        printf!("Saved working directory and index state {}\n", b(&stash_msg_buf));
+        printf!("{}\n", tr!("Saved working directory and index state {}", b(&stash_msg_buf)));
     }
 
     if o.patch_mode || o.only_staged {
         if pipe_command(&mut git_command(&["apply", "-R"]), Some(&created.patch), None, None) != 0 {
             if !quiet {
-                eprintf!("Cannot remove worktree changes\n");
+                eprintf!("{}\n", tr!("Cannot remove worktree changes"));
             }
             return -1;
         }
@@ -1518,7 +1519,7 @@ fn do_import_stash(r: &'static Repository, rev: &[u8]) -> i32 {
 fn import_stash(mut args: Vec<Vec<u8>>, prefix: Prefix, repo: Option<&'static Repository>) -> i32 {
     let argc = parse_options(&mut args, prefix, &[], &[IMPORT_USAGE], PARSE_OPT_KEEP_DASHDASH);
     let [rev] = &args[..argc] else {
-        usage_msg_opt(format_args!("a revision is required"), &[IMPORT_USAGE], &[]);
+        usage_msg_opt("a revision is required", &[IMPORT_USAGE], &[]);
     };
     do_import_stash(repo.unwrap_or_else(the_repository), rev)
 }

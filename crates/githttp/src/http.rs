@@ -1414,7 +1414,7 @@ pub fn http_init(remote: Option<&RemoteProxy<'_>>, url: Option<&[u8]>, proactive
             SslSet::Ok => (),
             SslSet::UnknownBackend(names) => {
                 let mut buf = Vec::new();
-                addf!(buf, "Unsupported SSL backend '{}'. Supported SSL backends:", name);
+                addf!(buf, _("Unsupported SSL backend '{}'. Supported SSL backends:"), name);
                 for n in names {
                     addf!(buf, "\n\t{}", b(&n));
                 }

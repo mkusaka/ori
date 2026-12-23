@@ -1024,7 +1024,7 @@ impl Transport {
                 let flag = if self.verbose < 0 { 0 } else { BRANCH_CONFIG_VERBOSE };
                 install_branch_config(flag, local, Some(origin), &ref_.name);
             } else if self.verbose >= 0 {
-                printf!("Would set upstream of '{}' to '{}' of '{}'\n", b(local), b(remote), b(origin));
+                printf!(_("Would set upstream of '{}' to '{}' of '{}'\n"), b(local), b(remote), b(origin));
             }
         }
     }
@@ -1092,17 +1092,15 @@ fn trace_server_sid(server_sid: Option<Vec<u8>>) {
 }
 
 fn die_with_unpushed_submodules(needs_pushing: &StringList) -> ! {
-    eprintf!("The following submodule paths contain changes that can\nnot be found on any remote:\n");
+    eprintf!(_("The following submodule paths contain changes that can\nnot be found on any remote:\n"));
     for path in needs_pushing.strings() {
         eprintf!("  {}\n", b(path));
     }
-    eprintf!(
-        "\nPlease try\n\n\
+    eprintf!(_("\nPlease try\n\n\
          \tgit push --recurse-submodules=on-demand\n\n\
          or cd to the path and use\n\n\
          \tgit push\n\n\
-         to push them to a remote.\n\n"
-    );
+         to push them to a remote.\n\n"));
     die!("Aborting.");
 }
 

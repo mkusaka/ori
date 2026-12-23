@@ -65,7 +65,7 @@ impl Prune {
             return;
         }
         let mut progress =
-            self.show_progress.then(|| start_delayed_progress(self.revs.repo, "Checking connectivity", 0));
+            self.show_progress.then(|| start_delayed_progress(self.revs.repo, tr!("Checking connectivity"), 0));
         mark_reachable_objects(&mut self.revs, true, self.expire, progress.as_mut());
         if let Some(progress) = progress {
             progress.stop();
