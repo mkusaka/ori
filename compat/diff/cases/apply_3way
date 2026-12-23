@@ -1,0 +1,10 @@
+git apply --3way ../p3; echo "=$?"; for i in 1 2 3; do git checkout-index -a --stage=$i --prefix=../s$i/; done; cat a; git checkout-index -a --prefix=../i1/; git apply --3way ../p3; echo "=$?"
+git apply -3 ../p11; echo "=$?"; cat a; git apply -3 -R ../p11; echo "=$?"; git apply -3 -q ../p3; echo "=$?"; cat a
+git apply -3 ../pnew; echo "=$?"; cat new; git apply -3 ../pnew; echo "=$?"
+git apply -3 --ours ../p3; echo "=$?"; git apply -3 -R --theirs ../p3; echo "=$?"; cat a; git apply -3 --ours ../pnew; echo "=$?"
+git apply -3 --union ../p3; echo "=$?"; cat a; git apply -3 --theirs ../pnew; echo "=$?"; cat new
+git apply -3 --cached ../p3; echo "=$?"; cat a; git apply -3 --cached ../p11; echo "=$?"
+git apply -3 ../pren; echo "=$?"; cat c; ls
+git -c merge.conflictStyle=diff3 apply -3 -v ../p3; echo "=$?"; cat a; echo x >>b; git apply -3 --check ../p11; echo "=$?"
+sed 's/^index [^.]*/index 1234567/' ../p11 | git apply -3; echo "=$?"; sed 's/^index [^.]*/index 1234567/' ../p3 | git apply -3; echo "=$?"; echo y >>a; git apply -3 ../p11; echo "=$?"
+rm a new; git apply -3 ../p3; echo "=$?"; git apply -3 ../pnew; echo "=$?"; ls

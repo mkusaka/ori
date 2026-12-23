@@ -1,0 +1,11 @@
+git grep world; echo "=$?"; git grep --recurse-submodules world; echo "=$?"; git grep --recurse-submodules --cached world; echo "=$?"; git -c submodule.recurse=true grep world; echo "=$?"; git -c submodule.recurse=true grep --no-recurse-submodules world
+git grep --recurse-submodules world HEAD; echo "=$?"; git grep --recurse-submodules world HEAD^ HEAD; echo "=$?"; git grep --recurse-submodules world HEAD:lib HEAD^{tree}; echo "=$?"; git grep --recurse-submodules world HEAD -- lib/sub
+git grep --recurse-submodules world -- lib; echo "=$?"; git grep --recurse-submodules world -- lib/sub/dir; echo "=$?"; git grep --recurse-submodules -i world -- 'lib/sub/in ner'; echo "=$?"; git grep --recurse-submodules world -- '*file'; echo "=$?"; git grep --recurse-submodules world -- ':!lib'; echo "=$?"; git grep --recurse-submodules world -- inactive gone
+cd lib && git grep --recurse-submodules -i world; echo "=$?"; git grep --recurse-submodules --full-name world; echo "=$?"; git grep --recurse-submodules world HEAD; echo "=$?"; git grep --recurse-submodules world -- ../other
+git grep --recurse-submodules -q world; echo "=$?"; git grep --recurse-submodules nothere; echo "=$?"; git grep --recurse-submodules -lz world; echo "=$?"; git grep --recurse-submodules -c -i world; echo "=$?"; git grep --recurse-submodules --threads=1 -n world; echo "=$?"; git grep --recurse-submodules --threads=4 --heading --break -C1 world
+git grep --recurse-submodules --untracked world; echo "=$?"; git grep --recurse-submodules --no-index world; echo "=$?"; git grep --recurse-submodules --max-depth 0 world; echo "=$?"; git grep --recurse-submodules -E 'w(o)rld|deep'; echo "=$?"; git grep --recurse-submodules -Oecho world
+rm .gitmodules && git grep --recurse-submodules world; echo "=$?"; git grep --recurse-submodules --cached world
+rm -rf other && git grep --recurse-submodules world; echo "=$?"; git grep --recurse-submodules --cached world; echo "=$?"; git grep --recurse-submodules world HEAD
+rm -rf .git/modules/lib && git grep --recurse-submodules world
+echo garbage >lib/sub/.git && git grep --recurse-submodules world
+echo '[broken' >.gitmodules && git grep --recurse-submodules world

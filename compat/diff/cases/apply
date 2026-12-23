@@ -1,0 +1,44 @@
+git apply ../mod; echo "=$?"; git apply ../mod; echo "=$?"; git apply -R ../mod; echo "=$?"; git apply <../mod; echo "=$?"; git apply -R - <../mod
+git apply -v ../several; echo "=$?"; git apply -v -R ../several; echo "=$?"
+git apply --stat --numstat --summary ../several ../rename ../copy ../swap ../delete ../bin ../type; echo "=$?"; git apply -R --stat --numstat --summary ../several ../rename ../copy ../delete; git apply --numstat -z ../quoted ../mod
+git apply --stat --apply ../mod; git apply --check ../mod; echo "=$?"; git apply --check ../mode; echo "=$?"; git apply --summary ../nochange; echo "=$?"
+git apply --index -v ../mode ../rename; echo "=$?"; git apply --index -R ../rename; echo "=$?"; git checkout-index -a --prefix=../i1/
+git apply --index ../rename; echo "=$?"; git checkout-index -a --prefix=../i1/; git apply --cached -R ../rename; git checkout-index -a --prefix=../i2/
+git apply ../copy; git apply --index ../swap; echo "=$?"; git checkout-index -a --prefix=../i1/
+git apply --cached ../delete; echo "=$?"; git checkout-index -a --prefix=../i1/; git apply --index ../delete; echo "=$?"
+git apply --index ../new; echo "=$?"; git checkout-index -a --prefix=../i1/; git apply -R --index ../new; echo "=$?"; git apply ../new; git apply ../new; echo "=$?"; git apply --index ../new; echo "=$?"
+git apply -N ../new; echo "=$?"; git apply --intent-to-add --index ../mod; git apply -N ../mod; git checkout-index -a --prefix=../i1/
+git apply ../bin; echo "=$?"; git apply -R ../bin; echo "=$?"; git apply --index ../binnew; git apply --index -R ../binnew; echo "=$?"
+git apply ../binbad; echo "=$?"; git apply -R ../binfwd; echo "=$?"; git apply ../binnoindex; echo "=$?"; git apply ../bintext; echo "=$?"; git apply --stat ../bintext; echo x >>bin; git apply ../bin; echo "=$?"
+git apply ../type; echo "=$?"; git apply -R ../type; echo "=$?"; git apply --index ../type; git checkout-index -a --prefix=../i1/
+git apply ../nonl; echo "=$?"; git apply -R ../nonl; echo "=$?"; printf '1 more\n' >>nonl; git apply -R ../nonl; echo "=$?"
+git apply ../crlf; echo "=$?"; git -c core.autocrlf=true apply -R ../crlf; echo "=$?"; git -c core.whitespace=cr-at-eol apply ../crlf; tr -d '\r' <crlf >t; mv t crlf; git apply -R ../crlf; echo "=$?"
+git apply ../ws; echo "=$?"; git apply -R ../ws; echo "=$?"; git apply --whitespace=error ../ws; echo "=$?"; git apply --whitespace=fix ../ws; echo "=$?"
+git apply --whitespace=nowarn ../ws; git apply -R --whitespace=fix ../ws; echo "=$?"; git -c apply.whitespace=error-all apply ../ws; echo "=$?"; git -c apply.whitespace=bad apply ../ws; echo "=$?"; git apply --whitespace=bad ../ws; git apply --whitespace=warn --check ../ws
+git -c apply.whitespace=fix apply --index -v ../ws; echo "=$?"; git checkout-index -a --prefix=../i1/; git apply -q --whitespace=error ../ws; echo "=$?"
+git -c core.whitespace=-blank-at-eof apply --whitespace=fix ../ws; git apply --whitespace=strip -C1 ../mod; for i in 1 2 3 4 5 6 7 8; do echo "+x "; done | (printf -- '--- /dev/null\n+++ b/many\n@@ -0,0 +1,8 @@\n'; cat) >../many; git apply ../many; echo "=$?"; rm many; git apply --whitespace=error-all ../many
+printf 'a b\n    indented\nend\n' >spaces; git apply ../spaces; echo "=$?"; git apply --ignore-space-change ../spaces; echo "=$?"; cat spaces; git -c apply.ignorewhitespace=change apply -R ../spaces; echo "=$?"; git -c apply.ignorewhitespace=change apply --no-ignore-whitespace ../spaces; git -c apply.ignorewhitespace=x apply ../spaces
+printf 'one \ntwo\t\nthree' >b; git apply --whitespace=fix ../trad2; echo "=$?"; cat b; printf 'one\ntwo\nthree\n\n\n' >b; git apply --whitespace=fix -R ../ws; echo "=$?"
+git apply ../u0; echo "=$?"; git apply --unidiff-zero ../u0; echo "=$?"; git apply --unidiff-zero ../u0del; echo "=$?"; git apply --unidiff-zero -R ../u0del; echo "=$?"
+git apply ../badcount; echo "=$?"; git apply --recount ../badcount; echo "=$?"; git apply --recount --numstat ../short ../noop; echo "=$?"
+git apply ../trad; echo "=$?"; git apply -R -v ../trad; echo "=$?"; git apply -p0 ../trad; echo "=$?"; git apply -p2 ../trad; echo "=$?"
+git apply ../trad2; echo "=$?"; git apply -v -R ../trad2; echo "=$?"; git apply -p x ../mod; echo "=$?"; git apply -p2 ../mod; echo "=$?"; git apply -p0 ../mod; echo "=$?"
+cd dir; git apply ../../mod; echo "=$?"; git apply -v ../../trad; echo "=$?"; git apply --directory=dir ../../trad2; echo "=$?"; git apply --index ../../new
+git apply --directory=dir/sub/../sub2 ../new; echo "=$?"; git apply --directory=../x ../new; echo "=$?"; git apply --directory=/ ../new; echo "=$?"; git apply --directory= --index ../new
+git apply --include='new/*' ../several; git apply -v --exclude='new/*' --exclude=b ../several; echo "=$?"; git apply --exclude=a --include='*' ../several; echo "=$?"; git apply --exclude='*' ../mod; echo "=$?"
+git apply ../partial; echo "=$?"; git apply --reject ../partial; echo "=$?"; git apply --reject -q -R ../partial; echo "=$?"; git apply -v ../partial
+sed 's/line 4$/four/; s/line 17$/17/' a >t; mv t a; git apply --reject --index ../partial; echo "=$?"; git checkout-index -a --prefix=../i1/; git apply -C1 ../mod; git apply -C2 ../mod; echo "=$?"
+sed 's/line 2$/2/; s/line 1$/&\
+0\
+0/' a >t; mv t a; git apply -v ../mod; echo "=$?"; git apply -v -C1 ../mod; echo "=$?"; git apply -v -R -C1 ../mod; echo "=$?"; git apply -C x ../mod
+for f in garbage emptyhdr noname nochange badmode names newdel oldnew headless short noop; do git apply ../$f; echo "$f=$?"; done; git apply --allow-empty ../garbage; echo "=$?"; git apply --allow-empty </dev/null; echo "=$?"; git apply </dev/null
+git apply ../nothere; echo "=$?"; git apply .; echo "=$?"; git apply ../mod ../nothere; echo "=$?"; git apply -h; echo "=$?"; git apply --nothere; git apply --ours ../mod; git apply --3way --reject ../mod; echo "=$?"
+git apply ../outside; echo "=$?"; git apply --unsafe-paths ../outside; echo "=$?"; git apply ../dotgit; echo "=$?"; git apply ../beyond; echo "=$?"; git apply --index ../beyond; echo "=$?"; git apply ../quoted; rm ../x
+ln -s dir l; sed 's/dir/l/g' ../delete | git apply; echo "=$?"; printf 'diff --git a/l b/l\ndeleted file mode 120000\n--- a/l\n+++ /dev/null\n@@ -1 +0,0 @@\n-dir\n\\ No newline at end of file\ndiff --git a/l/f b/l/f\nnew file mode 100644\n--- /dev/null\n+++ b/l/f\n@@ -0,0 +1 @@\n+1\n' >../unlink; git apply ../unlink; echo "=$?"
+echo x >>b; git apply --index ../mode; echo "=$?"; git apply --cached ../mode; echo "=$?"; rm a; git apply ../mod; echo "=$?"; git apply --index ../mod; echo "=$?"; mkdir t; mv b t; mkdir b; git apply ../mode; echo "=$?"
+git apply ../smadd; echo "=$?"; git apply --index ../smadd; echo "=$?"; git checkout-index -a --prefix=../i1/; git apply ../smmod; echo "=$?"; git apply --index ../smmod; echo "=$?"; git checkout-index -a --prefix=../i2/; git apply --index -R ../smmod; git apply --cached -R ../smadd
+git apply --build-fake-ancestor=../fake ../mod ../mode; echo "=$?"; GIT_INDEX_FILE=../fake git checkout-index -a --prefix=../fake.d/; git apply --build-fake-ancestor=../fake2 ../trad; echo "=$?"; git apply --build-fake-ancestor=../fake2 ../new; echo "=$?"; git apply --build-fake-ancestor=../fake3 ../smmod; echo "=$?"
+git apply --allow-overlap ../trad2; echo "=$?"; printf -- '--- a/b\n+++ b/b\n@@ -1,2 +1,2 @@\n one\n-two\n+2\n@@ -2,2 +2,2 @@\n-2\n+3\n three\n' >../over; git apply -R ../trad2; git apply ../over; echo "=$?"; git apply --allow-overlap ../over; echo "=$?"
+printf 'a\na\na\nb\n' >b; git apply --no-add ../trad2; echo "=$?"; printf 'one\ntwo\nthree\n' >b; git apply --no-add ../trad2; echo "=$?"; cat b; git apply --inaccurate-eof ../nonl; echo "=$?"
+echo '*.x filter=f' >.git/info/attributes; echo 'a text eol=crlf' >.gitattributes; git apply ../mod; echo "=$?"; git apply -R ../mod; echo "=$?"; printf 'diff --git a/.gitattributes b/.gitattributes\nnew file mode 100644\n--- /dev/null\n+++ b/.gitattributes\n@@ -0,0 +1 @@\n+b -whitespace\n' >../attr; rm .gitattributes; git apply ../attr ../ws
+mkdir ../plain; cd ../plain; printf 'one\ntwo\nthree\n' >b; git apply ../trad2; echo "=$?"; git apply --index ../trad2; echo "=$?"; git apply --3way ../trad2; echo "=$?"; git apply --cached ../trad2; echo "=$?"; git apply -N -R ../trad2; git apply ../outside; git apply ../new

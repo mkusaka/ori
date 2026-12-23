@@ -355,6 +355,12 @@ pub fn want_color_fd(fd: i32, var: GitColorbool, pager_wants_color: impl FnOnce(
     var == GitColorbool::Always as i32
 }
 
+/// The argument of `OPT__COLOR()`; `None` if it is not valid.
+pub fn parse_color_option(arg: &[u8]) -> Option<GitColorbool> {
+    let color = git_config_colorbool(None, Some(arg), crate::config::git_config_bool);
+    (color != GitColorbool::Unknown).then_some(color)
+}
+
 /// Parse color config. `config_bool` is `git_config_bool()`.
 pub fn git_color_config(
     var: &[u8],

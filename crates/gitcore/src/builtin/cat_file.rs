@@ -10,6 +10,7 @@ use crate::cstdlib::c_str;
 use crate::ctype::isspace;
 use crate::diff::textconv_object;
 use crate::environment::git_default_config;
+use crate::fetch_object_info::FetchObjectInfoResults;
 use crate::hash::{MAX_HEXSZ, ObjectId};
 use crate::hex::get_oid_hex;
 use crate::ident::apply_mailmap_to_header;
@@ -24,10 +25,12 @@ use crate::packfile::PackedGit;
 use crate::parse::{git_env_bool, git_parse_maybe_bool};
 use crate::parse_options::*;
 use crate::promisor_remote::repo_has_promisor_remote;
+use crate::remote::remote_get;
 use crate::replace_object::disable_replace_refs;
 use crate::repository::{Repository, the_repository};
 use crate::stdio::{flush_stdout, stdin, stdout};
 use crate::strbuf;
+use crate::transport::Transport;
 use crate::usage::b;
 use crate::userdiff::userdiff_config;
 use crate::write_or_die::write_or_die;
@@ -235,10 +238,16 @@ struct ExpandData {
     /// Set if the requested batch format and options don't require us to look
     /// up the object, which can then be optimized out.
     skip_object_info: bool,
+    /// Atoms (i.e. "objectsize") that the server supports, while showing an
+    /// object of a remote.
+    remote_allowed_atoms: Option<Vec<&'static [u8]>>,
 }
 
 fn expand_atom(sb: &mut Vec<u8>, atom: &[u8], data: &mut ExpandData) -> bool {
     let mark = data.mark_query;
+    if data.remote_allowed_atoms.as_ref().is_some_and(|allowed| !allowed.contains(&atom)) {
+        return true;
+    }
     match atom {
         b"objectname" if !mark => addf!(*sb, "{}", data.oid),
         b"objectname" => {}
@@ -468,7 +477,32 @@ fn parse_cmd_mailmap(batch: &mut Batch<'_, '_>, line: &[u8]) {
     }
 }
 
-fn parse_cmd_remote_object_info(_batch: &mut Batch<'_, '_>, line: &[u8]) {
+fn get_remote_info(args: &[Vec<u8>], results: &mut FetchObjectInfoResults) -> Option<OidArray> {
+    let hexsz = the_repository().hash_algo().hexsz();
+    let Some(remote) = remote_get(args.first().map(Vec::as_slice)) else {
+        die!("must supply valid remote when using remote-object-info");
+    };
+    let mut object_info_oids = OidArray::default();
+    for arg in args.iter().skip(1) {
+        let Some(oid) = get_oid_hex(arg, the_repository().hash_algo()) else {
+            if (4..hexsz).contains(&arg.len()) && arg.iter().all(u8::is_ascii_hexdigit) {
+                die!("remote-object-info does not support short oids, {} characters required", hexsz);
+            }
+            die!("not a valid object name '{}'", b(arg));
+        };
+        object_info_oids.append(oid);
+    }
+    if object_info_oids.is_empty() {
+        die!("remote-object-info requires objects");
+    }
+
+    let mut gtransport = Transport::new(remote, None);
+    let done = gtransport.smart_options().is_some() && gtransport.fetch_object_info(&object_info_oids, results) == 0;
+    gtransport.disconnect();
+    done.then_some(object_info_oids)
+}
+
+fn parse_cmd_remote_object_info(batch: &mut Batch<'_, '_>, line: &[u8]) {
     if line.len() >= MAX_REMOTE_OBJ_INFO_LINE {
         die!("remote-object-info command too long");
     }
@@ -477,7 +511,41 @@ fn parse_cmd_remote_object_info(_batch: &mut Batch<'_, '_>, line: &[u8]) {
     if args.len() > MAX_ALLOWED_OBJ_LIMIT + 1 {
         die!("remote-object-info supports at most {} objects", MAX_ALLOWED_OBJ_LIMIT);
     }
-    die!("not ported: remote-object-info (transport.c)");
+
+    let data = &mut batch.data;
+    let mut results = FetchObjectInfoResults {
+        wants_size: data.want & WANT_SIZE != 0,
+        wants_type: data.want & WANT_TYPE != 0,
+        ..Default::default()
+    };
+    let Some(object_info_oids) = get_remote_info(&args, &mut results) else {
+        die!("failed to get object info from the remote: {}", b(args.first().map_or(&b"(null)"[..], Vec::as_slice)));
+    };
+    let mut allowed = vec![&b"objectname"[..]];
+    allowed.extend(results.sizes.is_some().then_some(&b"objectsize"[..]));
+    allowed.extend(results.types.is_some().then_some(&b"objecttype"[..]));
+
+    data.skip_object_info = true;
+    for (i, &unrecognized) in results.unrecognized.iter().enumerate() {
+        data.oid = object_info_oids.oid[i];
+        if unrecognized {
+            report_object_status(batch.opt, None, &data.oid, "missing");
+            continue;
+        }
+        // When reaching here, it means remote-object-info can retrieve
+        // information from server without downloading them.
+        if let Some(sizes) = &results.sizes {
+            data.size = sizes[i];
+        }
+        if let Some(types) = &results.types {
+            data.type_ = Some(types[i]);
+        }
+        batch.opt.batch_mode = BatchMode::Info;
+        data.remote_allowed_atoms = Some(allowed.clone());
+        batch_object_write(Some(&args[i + 1]), &mut batch.output, batch.opt, data, batch.use_mailmap, None);
+        data.remote_allowed_atoms = None;
+    }
+    data.skip_object_info = false;
 }
 
 const COMMANDS: &[(&str, Option<ParseCmdFn>)] = &[
@@ -564,6 +632,7 @@ fn batch_objects(opt: &mut BatchOptions<'_>, use_mailmap: &mut UseMailmap) -> i3
         split_on_whitespace: false,
         want: 0,
         skip_object_info: false,
+        remote_allowed_atoms: None,
     };
     // Expand once with our special mark_query flag, which will prime what
     // to request for each object.

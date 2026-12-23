@@ -1,6 +1,8 @@
 //! The commands that are built into `git`, one module per file of builtin/.
 
+pub mod apply;
 pub mod archive;
+pub mod branch;
 pub mod bugreport;
 pub mod cat_file;
 pub mod check_mailmap;
@@ -22,6 +24,7 @@ pub mod diff;
 pub mod diff_files;
 pub mod diff_index;
 pub mod diff_tree;
+pub mod for_each_ref;
 pub mod fsck;
 pub mod fsmonitor_daemon;
 pub mod get_tar_commit_id;
@@ -59,6 +62,7 @@ pub mod show_index;
 pub mod show_ref;
 pub mod stripspace;
 pub mod symbolic_ref;
+pub mod tag;
 pub mod unpack_file;
 pub mod unpack_objects;
 pub mod update_index;

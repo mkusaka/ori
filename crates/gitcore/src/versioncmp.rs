@@ -77,6 +77,19 @@ pub fn select_prereleases<T>(new: Option<T>, old: Option<T>) -> Option<T> {
     new.or(old)
 }
 
+/// [`versioncmp`] with the suffixes of the configuration.
+pub fn versioncmp_configured(s1: &[u8], s2: &[u8]) -> i32 {
+    static PRERELEASES: std::sync::OnceLock<Option<Vec<Vec<u8>>>> = std::sync::OnceLock::new();
+    versioncmp(s1, s2, || {
+        let prereleases = PRERELEASES.get_or_init(|| {
+            let config = crate::repository::the_repository().config();
+            let list = |key| config.get_string_multi(key).ok().flatten();
+            select_prereleases(list("versionsort.suffix"), list("versionsort.prereleasesuffix"))
+        });
+        prereleases.as_deref()
+    })
+}
+
 /// Compares `s1` and `s2` as strings holding indices/version numbers,
 /// returning less than, equal to or greater than zero.
 ///

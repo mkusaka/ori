@@ -79,5 +79,8 @@ cd .. && mkdir n && cd n && echo world >f && git grep --no-index world
 cd .. && mkdir n && cd n && echo world >f && git -c grep.fallbackToNoIndex=true grep -n world
 cd .. && mkdir -p n/s && cd n/s && echo world >f && git grep --no-index world ..
 cd .. && mkdir n && cd n && mkdir a b && echo world >a/f && echo world >b/f && git grep --no-index world b
+cd .. && mkdir n && cd n && mkdir a && echo world >f && echo world >a/g && echo a >.gitignore && : >a/.gitignore && git grep --no-index --exclude-standard world; echo "=$?"; git grep --no-index --no-exclude-standard -e world -e a; echo "=$?"; git -c grep.fallbackToNoIndex=true grep world
+# textconv cache
+git config diff.conv.textconv 'echo run >&2; tr a-z A-Z <'; git config diff.conv.cachetextconv true; for i in 1 2; do git grep --textconv WORLD HEAD -- x.conv; echo "=$?"; git show --format=%s HEAD^ -- x.conv; done; git notes --ref textconv/conv list; git log --format='%T %an %B' refs/notes/textconv/conv; git config diff.conv.textconv 'echo other >&2; tr a-z A-Z <'; git grep --textconv WORLD HEAD -- x.conv; git grep --textconv WORLD HEAD -- x.conv; git log --format='%T %P %s' refs/notes/textconv/conv
 # errors
 git grep; echo "=$?"; git grep -h; echo "=$?"; git grep --help-all; echo "=$?"; git grep --nosuch; echo "=$?"; git grep -Z; echo "=$?"; git grep --no-and; echo "=$?"; git grep --ext-grep world -- src; echo "=$?"; git grep --no-ext-grep world -- src; echo "=$?"; git grep --no-index --help-all | head -5

@@ -1,0 +1,47 @@
+git config --global init.defaultBranch main
+git config --global maintenance.auto false
+git config --global advice.detachedHead false
+c() { d=$((${d:-1112911993} + 60)); GIT_COMMITTER_DATE="$d -0700" GIT_AUTHOR_DATE="$((d - 86400)) +0200" git "$@"; }
+git init -q origin
+(cd origin; for f in a b c; do echo $f >$f; done; git add .; c commit -qm 'initial commit'
+ echo 1 >>a; c commit -qam 'second: a subject
+on two lines
+
+body line 1
+body line 2
+
+Signed-off-by: A U Thor <author@example.com>
+Reviewed-by: Some One <one@example.com>'
+ git branch topic; git branch dev/one; echo 2 >>a; c commit -qam third; c checkout -q topic; echo t >t; git add t; c commit -qm 'topic commit'; git checkout -q main)
+git clone -q origin repo
+cd repo
+git config user.name Me
+c checkout -q -b topic origin/topic; echo t2 >>t; c commit -qam 'local topic'
+git checkout -q -b behind origin/main; git reset -q --hard HEAD~1
+git checkout -q -b both origin/main; git reset -q --hard HEAD~1; echo b >>b; c commit -qam 'both ways' --author='Other Person <other@example.com>'
+git branch -q same origin/main; git branch -q --track stacked topic; git branch -q --no-track plain origin/dev/one
+git branch -q --track gone origin/dev/one; git config branch.gone.merge refs/heads/missing
+git branch -q dev/two; git branch -q Upper; git symbolic-ref refs/heads/sym refs/heads/plain
+git config branch.plain.description 'a description
+on two lines'
+git checkout -q main
+c tag light HEAD~1; c tag v1.0 -m 'version 1.0
+still subject
+
+tag body
+
+Trailer: value'
+c tag v1.10 -m 'version 1.10'; c tag v1.9 HEAD~1 -m 'version 1.9'; c tag v1.10-rc1 -m rc; c tag nested -m 'a tag of a tag' v1.0
+c tag blob HEAD:a; c tag annotated-blob HEAD:b -m blob; c tag tree HEAD^{tree}; c tag V2 HEAD~1; c tag deep/er/tag HEAD
+printf 'object %s\ntype commit\ntag signed\ntagger T A Gger <tagger@example.com> 1112912593 +0530\n\nsigned subject\n\nsigned body\nmore\n-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----\n' $(git rev-parse HEAD) >../signed
+git tag signed $(git hash-object -t tag -w --literally ../signed)
+printf 'object %s\ntype commit\ntag odd\n\nno tagger\r\nsecond\r\n\r\nbody\r\n' $(git rev-parse HEAD) >../odd
+git update-ref refs/odd/tag $(git hash-object -t tag -w --literally ../odd)
+printf 'Mapped Name <mapped@example.com> <other@example.com>\nMapped Committer <mc@example.com> C O Mitter <committer@example.com>\n' >.mailmap
+c worktree add -q ../wt behind
+git update-ref refs/other/x HEAD; git update-ref ORIG_HEAD HEAD~1
+cat >../edit <<'EOS'
+#!/bin/sh
+echo "== editing ${1##*/}"; cat "$1"; { echo 'edited subject'; echo; echo 'edited body'; cat "$1"; } >"$1+"; mv "$1+" "$1"
+EOS
+chmod +x ../edit; printf 'from file  \n\n\n\nbody\n# comment\n' >../msg

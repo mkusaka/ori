@@ -1,0 +1,4 @@
+git apply --index ../all; echo "=$?"; git checkout-index -a --prefix=../i1/; git apply --index -R ../all; echo "=$?"; git apply ../all; echo "=$?"; git apply -R ../all; echo "=$?"
+git apply --index ../sm; echo "=$?"; git apply --index -R ../sm; echo "=$?"; git apply --build-fake-ancestor=../fake ../all; echo "=$?"; git apply -N ../all
+cd ../other; git apply ../all; echo "=$?"; git apply -3 ../all; echo "=$?"
+cd ../other; git apply --cached -3 ../all; echo "=$?"; sed 's/^index [^.]*/index 1/' ../all | git apply; echo "=$?"
