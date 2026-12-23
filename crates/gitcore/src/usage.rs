@@ -68,6 +68,10 @@ impl fmt::Display for B<'_> {
 
 /// Appends formatted text, restoring raw bytes produced by [`B`].
 pub(crate) fn push_decoded(out: &mut Vec<u8>, s: &str) {
+    if s.is_ascii() {
+        out.extend_from_slice(s.as_bytes());
+        return;
+    }
     let mut rest = s;
     while let Some(pos) = rest.find(|c| c as u32 >= RAW_BASE) {
         let (head, tail) = rest.split_at(pos);

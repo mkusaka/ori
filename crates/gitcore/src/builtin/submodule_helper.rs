@@ -137,7 +137,7 @@ fn get_submodule_displaypath(path: &[u8], prefix: Option<&[u8]>, super_prefix: O
         (Some(prefix), Some(super_prefix)) => {
             BUG!("cannot have prefix '{}' and superprefix '{}'", b(prefix), b(super_prefix))
         }
-        (Some(prefix), None) => relative_path(path, Some(prefix)),
+        (Some(prefix), None) => relative_path(path, Some(prefix)).into_owned(),
         (None, Some(super_prefix)) => [super_prefix, path].concat(),
         (None, None) => path.to_vec(),
     }
