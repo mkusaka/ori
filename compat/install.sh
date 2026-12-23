@@ -21,8 +21,11 @@ done
 done
 
 # Programs of their own.
-for name in git-daemon git-http-backend git-http-fetch git-imap-send git-sh-i18n--envsubst git-shell; do
+for name in git-daemon git-http-backend git-http-fetch git-imap-send git-remote-http git-sh-i18n--envsubst git-shell; do
 	cp "$bin/$name" "$prefix/libexec/git-core/$name.new"
 	mv -f "$prefix/libexec/git-core/$name.new" "$prefix/libexec/git-core/$name"
 done
 ln -f "$prefix/libexec/git-core/git-shell" "$prefix/bin/git-shell"
+for name in git-remote-https git-remote-ftp git-remote-ftps; do
+	ln -f "$prefix/libexec/git-core/git-remote-http" "$prefix/libexec/git-core/$name"
+done

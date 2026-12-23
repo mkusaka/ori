@@ -1,62 +1,41 @@
-//! Compares the requests, messages and traces of the `http_tool` example with
-//! those of upstream's git-remote-http. Both talk to a server in this process.
-//! Upstream is a test observer only; see gitcore's tests for how it is found.
+//! Compares the requests, messages and traces of the programs with those of
+//! upstream's. Both talk to a server in this process, which passes requests for
+//! smart HTTP on to upstream's http-backend.
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+mod support;
+
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use support::*;
 
+const REMOTE_HTTP: &str = env!("CARGO_BIN_EXE_git-remote-http");
 const OID: &str = "ce013625030ba8dba906f756967f9e9ca394464a";
 
-fn upstream() -> Option<PathBuf> {
-    let candidates: Vec<PathBuf> = match std::env::var_os("ORI_WORK") {
-        Some(work) => vec![Path::new(&work).join("upstream")],
-        None => Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().map(|p| p.join(".work/upstream")).collect(),
-    };
-    let found = candidates.into_iter().find(|p| p.join("git-remote-http").is_file());
-    if found.is_none() {
-        eprintln!("SKIPPED: no upstream git-remote-http found; set ORI_WORK");
+/// Runs git-http-backend for `/git/<path>`.
+fn backend(request: &Request, root: &Path) -> Vec<u8> {
+    let (path, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
+    let mut cmd = Command::new(upstream().unwrap().join("git-http-backend"));
+    cmd.env_clear().env("PATH", "/usr/bin:/bin").env("GIT_EXEC_PATH", upstream().unwrap());
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1").env("HOME", root).env("GIT_PROJECT_ROOT", root).env("GIT_HTTP_EXPORT_ALL", "1");
+    cmd.env("PATH_INFO", &path[4..]).env("QUERY_STRING", query).env("REQUEST_METHOD", &request.method);
+    cmd.env("REMOTE_USER", "user").env("CONTENT_LENGTH", request.body.len().to_string());
+    for (name, header) in [
+        ("CONTENT_TYPE", "Content-Type"),
+        ("HTTP_CONTENT_ENCODING", "Content-Encoding"),
+        ("GIT_PROTOCOL", "Git-Protocol"),
+    ] {
+        request.header(header).into_iter().for_each(|value| _ = cmd.env(name, value));
     }
-    found
-}
-
-struct Request {
-    /// Without scheme and host, which requests to a proxy have.
-    path: String,
-    headers: Vec<String>,
-    body: Vec<u8>,
-}
-
-impl Request {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find_map(|h| {
-            let (n, v) = h.split_once(':')?;
-            n.eq_ignore_ascii_case(name).then(|| v.trim())
-        })
-    }
-}
-
-#[derive(Default)]
-struct State {
-    /// The requests as they came, and how often each path was asked for.
-    log: String,
-    count: HashMap<String, usize>,
-}
-
-struct Server {
-    port: u16,
-    state: Arc<Mutex<State>>,
-}
-
-fn response(status: &str, headers: &[&str], body: &[u8]) -> Vec<u8> {
-    let mut out = format!("HTTP/1.1 {status}\r\n");
-    headers.iter().for_each(|h| out += &format!("{h}\r\n"));
-    out += &format!("Content-Length: {}\r\n\r\n", body.len());
-    [out.as_bytes(), body].concat()
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let (mut stdin, body) = (child.stdin.take().unwrap(), request.body.clone());
+    let writer = std::thread::spawn(move || _ = stdin.write_all(&body));
+    let out = child.wait_with_output().unwrap().stdout;
+    writer.join().unwrap();
+    let end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let headers = String::from_utf8(out[..end].to_vec()).unwrap();
+    let status = headers.lines().find_map(|l| l.strip_prefix("Status: ")).unwrap_or("200 OK");
+    response(status, &headers.lines().filter(|l| !l.starts_with("Status: ")).collect::<Vec<_>>(), &out[end + 4..])
 }
 
 const TEXT: &str = "Content-Type: text/plain; charset=ISO-8859-1";
@@ -68,7 +47,28 @@ fn respond(request: &Request, root: &Path, count: usize) -> Vec<u8> {
     let auth = request.header("Authorization");
     let unauthorized =
         |headers: &[&str]| response("401 Unauthorized", &[&[TEXT], headers].concat(), b"who \xe4re you?\n");
+    let smart =
+        |name: &str, body: &[u8]| response("200 OK", &[&format!("Content-Type: application/x-git-{name}")], body);
+    let post = request.method == "POST";
     match behavior {
+        "git" => backend(request, root),
+        // Tell the behavior by the service only, so that info/refs works.
+        "git-busy" if post && count < 1 => response("429 Slow down", &["Retry-After: 0"], b""),
+        "git-error" if post => response("500 Oops", &[TEXT], b"not shown\n"),
+        "git-auth" if post && auth != Some("Basic dXNlcjpwYXNz") => {
+            unauthorized(&["WWW-Authenticate: Basic realm=\"r\""])
+        }
+        "git-empty" if post => smart("upload-pack-result", b""),
+        "git-short" if post => smart("upload-pack-result", b"0010abc"),
+        "git-header" if post => smart("upload-pack-result", b"0008NAK\n00"),
+        "git-bad" if post => smart("upload-pack-result", b"zzzz"),
+        "git-end" if post => smart("upload-pack-result", b"0002"),
+        "git-busy" | "git-error" | "git-auth" | "git-empty" | "git-short" | "git-header" | "git-bad" | "git-end" => {
+            let path = format!("/git{}", &request.path[1 + behavior.len()..]);
+            let headers = request.headers.clone();
+            backend(&Request { method: request.method.clone(), path, headers, body: request.body.clone() }, root)
+        }
+        "smart" => smart("upload-pack-advertisement", &std::fs::read(root.join("smart")).unwrap()),
         "basic" if auth != Some("Basic dXNlcjpwYXNz") => unauthorized(&[
             "WWW-Authenticate: FooBar param1=\"value1\"",
             " \t",
@@ -127,222 +127,32 @@ fn respond(request: &Request, root: &Path, count: usize) -> Vec<u8> {
     }
 }
 
-fn read_request(input: &mut BufReader<TcpStream>) -> Option<(String, Request)> {
-    let mut lines: Vec<String> = Vec::new();
-    loop {
-        let mut line = Vec::new();
-        // There is no TLS here, nor is this a SOCKS proxy.
-        if input.fill_buf().ok()?.first().is_none_or(|&c| c < b' ' && c != b'\r') {
-            return None;
-        }
-        input.read_until(b'\n', &mut line).ok()?;
-        let line = String::from_utf8_lossy(&line).trim_end().to_owned();
-        if line.is_empty() {
-            break;
-        }
-        lines.push(line);
-    }
-    let path = lines.first()?.split(' ').nth(1)?;
-    let path = path.split_once("://").map_or(path, |(_, rest)| &rest[rest.find('/').unwrap_or(0)..]).to_owned();
-    let mut request = Request { path, headers: lines[1..].to_vec(), body: Vec::new() };
-    let len = request.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
-    request.body.resize(len, 0);
-    input.read_exact(&mut request.body).ok()?;
-    let mut text = lines.join("\n") + "\n";
-    if len > 0 {
-        text += &format!("{}\n", String::from_utf8_lossy(&request.body));
-    }
-    Some((text + "\n", request))
+fn start(name: &str) -> Option<Test> {
+    let test = Test::with(name, respond)?;
+    let served = |name: &str| test.root.join("served").join(name);
+    std::fs::create_dir_all(served("info")).unwrap();
+    std::fs::write(served("info/refs"), format!("{OID}\trefs/heads/main\n{OID}\trefs/heads/x\n")).unwrap();
+    std::fs::write(served("HEAD"), "ref: refs/heads/main\n").unwrap();
+    Some(test)
 }
 
-impl Server {
-    fn start(root: PathBuf) -> Server {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let state = Arc::new(Mutex::new(State::default()));
-        let shared = state.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let (stream, state, root) = (stream.unwrap(), shared.clone(), root.clone());
-                std::thread::spawn(move || {
-                    let mut input = BufReader::new(stream.try_clone().unwrap());
-                    let mut stream = stream;
-                    while let Some((text, request)) = read_request(&mut input) {
-                        let count = {
-                            let mut state = state.lock().unwrap();
-                            state.log += &text;
-                            let n = state.count.entry(request.path.clone()).or_default();
-                            *n += 1;
-                            *n - 1
-                        };
-                        let response = respond(&request, &root, count);
-                        let truncated = request.path.starts_with("/truncated");
-                        if stream.write_all(&response).is_err() || truncated {
-                            break;
-                        }
-                    }
-                });
-            }
-        });
-        Server { port, state }
-    }
-
-    fn take_log(&self) -> String {
-        std::mem::take(&mut *self.state.lock().unwrap()).log
-    }
+trait Compare {
+    fn compare(&self, case: &Case<'_>) -> Outcome;
+    fn compare_fetch(&self, args: &[&str], env: &[(&str, &str)], input: &str) -> Outcome;
+    fn ours(&self, args: &[&str]) -> Outcome;
 }
 
-struct Test {
-    root: PathBuf,
-    upstream: PathBuf,
-    ours: PathBuf,
-    server: Server,
-}
-
-impl Drop for Test {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
-#[derive(PartialEq)]
-struct Outcome {
-    code: Option<i32>,
-    out: String,
-    err: String,
-    requests: String,
-    files: String,
-}
-
-impl std::fmt::Display for Outcome {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "code {:?}\nstdout:\n{}\nstderr:\n{}\nrequests:\n{}\nfiles:\n{}",
-            self.code, self.out, self.err, self.requests, self.files
-        )
-    }
-}
-
-/// Without what differs between two runs.
-fn scrub(text: &str) -> String {
-    let mut out = String::new();
-    // When libcurl notices this depends on how fast the response comes.
-    for line in text.lines().filter(|l| !l.ends_with("Info: Request completely sent off")) {
-        let mut line = line.to_owned();
-        for key in [
-            " port ",
-            "bundle for host: ",
-            "cnonce=\"",
-            "response=\"",
-            " after ",
-            "expire in ",
-            "bytes sent: ",
-            "uploaded and sent off: ",
-        ] {
-            let mut from = 0;
-            while let Some(i) = line[from..].find(key) {
-                let start = from + i + key.len();
-                let len = line[start..].bytes().take_while(|c| c.is_ascii_alphanumeric() || b"+/=".contains(c)).count();
-                line.replace_range(start..start + len, "_");
-                from = start;
-            }
-        }
-        out += &line;
-        out.push('\n');
-    }
-    out
-}
-
-impl Test {
-    fn new(name: &str) -> Option<Test> {
-        let upstream = upstream()?;
-        let root = std::env::temp_dir().join(format!("githttp-{name}-{}", std::process::id()));
-        for dir in ["served/info", "home", "repo"] {
-            std::fs::create_dir_all(root.join(dir)).unwrap();
-        }
-        let root = root.canonicalize().unwrap();
-        std::fs::write(root.join("served/info/refs"), format!("{OID}\trefs/heads/main\n{OID}\trefs/heads/x\n"))
-            .unwrap();
-        std::fs::write(root.join("served/HEAD"), "ref: refs/heads/main\n").unwrap();
-        let exe = std::env::current_exe().unwrap();
-        let ours = exe.ancestors().map(|p| p.join("examples/http_tool")).find(|p| p.is_file());
-        let server = Server::start(root.join("served"));
-        let ours = ours.expect("cargo builds the examples along with the tests");
-        let test = Test { root, upstream, ours, server };
-        test.script("askpass", "echo \"askpass: $1\" >&2\ncase \"$1\" in *sername*) echo user;; *) echo pass;; esac\n");
-        assert!(test.command(&test.upstream.join("git")).args(["init", "-q", "."]).status().unwrap().success());
-        Some(test)
-    }
-
-    fn script(&self, name: &str, text: &str) {
-        let path = self.root.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{text}")).unwrap();
-        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
-    }
-
-    fn command(&self, program: &Path) -> Command {
-        let mut cmd = Command::new(program);
-        cmd.current_dir(self.root.join("repo")).env_clear();
-        cmd.env("PATH", format!("{}:/usr/bin:/bin", self.upstream.display()));
-        cmd.env("HOME", self.root.join("home")).env("GIT_EXEC_PATH", &self.upstream).env("GIT_CONFIG_NOSYSTEM", "1");
-        cmd.env("LC_ALL", "C").env("GIT_TEMPLATE_DIR", "").env("GIT_TERMINAL_PROMPT", "0");
-        cmd.env("GIT_ASKPASS", self.root.join("askpass"));
-        cmd
-    }
-
-    /// `$PORT` and `$ROOT` are replaced in all strings.
-    fn fill(&self, s: &str) -> String {
-        s.replace("$PORT", &self.server.port.to_string()).replace("$ROOT", self.root.to_str().unwrap())
-    }
-
-    fn run(&self, mut cmd: Command, case: &Case<'_>) -> Outcome {
-        self.server.take_log();
-        for name in ["file", "file.temp", "jar", "trace"] {
-            let _ = std::fs::remove_file(self.root.join(name));
-        }
-        case.files.iter().for_each(|(name, text)| std::fs::write(self.root.join(name), text).unwrap());
-        let config: String = case.config.iter().map(|c| self.fill(c) + "\n").collect();
-        std::fs::write(self.root.join("home/.gitconfig"), config).unwrap();
-        cmd.envs(case.env.iter().map(|(k, v)| (k, self.fill(v))));
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().unwrap();
-        let _ = child.stdin.take().unwrap().write_all(self.fill(&(case.commands.join("\n") + "\n\n")).as_bytes());
-        let out = child.wait_with_output().unwrap();
-        let requests = scrub(&self.server.take_log());
-        let mut files = String::new();
-        for name in ["file", "file.temp", "jar", "trace"] {
-            if let Ok(data) = std::fs::read(self.root.join(name)) {
-                files += &format!("--- {name}\n{}", scrub(&String::from_utf8_lossy(&data)));
-            }
-        }
-        let text = |data: &[u8]| scrub(&String::from_utf8_lossy(data));
-        Outcome { code: out.status.code(), out: text(&out.stdout), err: text(&out.stderr), requests, files }
-    }
-
+impl Compare for Test {
     #[track_caller]
     fn compare(&self, case: &Case<'_>) -> Outcome {
         let url = self.fill(case.url);
         let mut theirs = self.command(&self.upstream.join("git-remote-http"));
         theirs.args(["origin", &url]);
-        let mut ours = self.command(&self.ours);
-        ours.args(["remote", "origin", &url]);
+        let mut ours = self.command(Path::new(REMOTE_HTTP));
+        ours.args(["origin", &url]);
         let (theirs, ours) = (self.run(theirs, case), self.run(ours, case));
         assert!(theirs == ours, "{case:?}\n=== upstream\n{theirs}\n=== ours\n{ours}");
         ours
-    }
-
-    /// Prepares a repository or checks it with upstream's git.
-    fn git(&self, dir: &str, args: &[&str]) -> String {
-        let mut cmd = self.command(&self.upstream.join("git"));
-        cmd.current_dir(self.root.join(dir)).args(args);
-        for role in ["AUTHOR", "COMMITTER"] {
-            cmd.env(format!("GIT_{role}_NAME"), "A").env(format!("GIT_{role}_EMAIL"), "a@example.com");
-            cmd.env(format!("GIT_{role}_DATE"), "1700000000 +0000");
-        }
-        let out = cmd.output().unwrap();
-        assert!(out.status.success(), "{args:?} {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
 
     /// Runs `git http-fetch` of upstream and ours in new repositories, and
@@ -400,24 +210,12 @@ impl Test {
     }
 
     fn ours(&self, args: &[&str]) -> Outcome {
-        let mut cmd = self.command(&self.ours);
+        let exe = std::env::current_exe().unwrap();
+        let http_tool = exe.ancestors().map(|p| p.join("examples/http_tool")).find(|p| p.is_file());
+        let http_tool = http_tool.expect("cargo builds the examples along with the tests");
+        let mut cmd = self.command(&http_tool);
         cmd.args(args.iter().map(|a| self.fill(a)));
         self.run(cmd, &Case::default())
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Case<'a> {
-    url: &'a str,
-    config: &'a [&'a str],
-    env: &'a [(&'a str, &'a str)],
-    commands: &'a [&'a str],
-    files: &'a [(&'a str, &'a str)],
-}
-
-impl Default for Case<'_> {
-    fn default() -> Self {
-        Case { url: "http://127.0.0.1:$PORT/repo", config: &[], env: &[], commands: &["list"], files: &[] }
     }
 }
 
@@ -429,7 +227,7 @@ macro_rules! case {
 
 #[test]
 fn requests() {
-    let Some(test) = Test::new("requests") else { return };
+    let Some(test) = start("requests") else { return };
     let plain = test.compare(&Case::default());
     assert_eq!(plain.code, Some(0));
     assert!(plain.requests.contains("Git-Protocol: version=2"), "{plain}");
@@ -491,7 +289,7 @@ fn requests() {
 
 #[test]
 fn failures_and_redirections() {
-    let Some(test) = Test::new("failures") else { return };
+    let Some(test) = start("failures") else { return };
     for url in [
         "http://127.0.0.1:$PORT/repo/nowhere",
         "http://127.0.0.1:$PORT/repo?x=y",
@@ -526,7 +324,7 @@ fn failures_and_redirections() {
 
 #[test]
 fn authentication() {
-    let Some(test) = Test::new("auth") else { return };
+    let Some(test) = start("auth") else { return };
     const HELPER: &str = "[credential] helper = \"!f() { echo helper $1 >&2; sed 's/:$PORT//;s/^/  /' >&2; test $1 = get && cat $ROOT/answer; }; f\"";
     let logins = ["username=user\npassword=pass\n", "username=user\npassword=wrong\n", ""];
     for behavior in ["basic", "digest", "negotiate", "proxied"] {
@@ -559,7 +357,7 @@ fn authentication() {
 
 #[test]
 fn proxies() {
-    let Some(test) = Test::new("proxies") else { return };
+    let Some(test) = start("proxies") else { return };
     let url = "http://example.invalid/proxied";
     for config in [
         &["[http] proxy = http://puser:ppass@127.0.0.1:$PORT"][..],
@@ -599,7 +397,7 @@ fn proxies() {
 
 #[test]
 fn cookies() {
-    let Some(test) = Test::new("cookies") else { return };
+    let Some(test) = start("cookies") else { return };
     let jar = "127.0.0.1\tFALSE\t/\tFALSE\t0\tsession\tvalue\n127.0.0.1\tFALSE\t/repo\tFALSE\t0\tother\tx=y\n";
     for config in [
         &["[http] cookieFile = $ROOT/jar"][..],
@@ -618,7 +416,7 @@ fn cookies() {
 
 #[test]
 fn retries() {
-    let Some(test) = Test::new("retries") else { return };
+    let Some(test) = start("retries") else { return };
     for (behavior, config) in [
         ("limited", &[][..]),
         ("limited", &["[http] maxRetries = 2", "[http] maxRetryTime = 4"]),
@@ -653,8 +451,8 @@ fn retries() {
     cmd.args(["origin", &url]);
     test.run(cmd, &case);
     let theirs = events();
-    let mut cmd = test.command(&test.ours);
-    cmd.args(["remote", "origin", &url]);
+    let mut cmd = test.command(Path::new(REMOTE_HTTP));
+    cmd.args(["origin", &url]);
     test.run(cmd, &case);
     // Both retried twice, without a wait.
     assert_eq!(events(), theirs);
@@ -662,7 +460,7 @@ fn retries() {
 
 #[test]
 fn traces() {
-    let Some(test) = Test::new("traces") else { return };
+    let Some(test) = start("traces") else { return };
     let trace = ("GIT_TRACE_CURL", "$ROOT/trace");
     let bare = ("GIT_TRACE_BARE", "1");
     for behavior in ["repo", "redirect", "basic", "nowhere"] {
@@ -678,14 +476,11 @@ fn traces() {
             assert!((outcome.files + &outcome.err).contains("=> Send header"));
         }
     }
-    // With the time and place, which differ.
-    let outcome = test.ours(&["remote", "origin", "http://127.0.0.1:$PORT/repo"]);
-    assert_eq!(outcome.err, "");
 }
 
 #[test]
 fn downloads() {
-    let Some(test) = Test::new("downloads") else { return };
+    let Some(test) = start("downloads") else { return };
     std::fs::write(test.root.join("served/data"), "0123456789".repeat(10_000)).unwrap();
     std::fs::write(test.root.join("served/empty"), "").unwrap();
     for (get, files) in [
@@ -708,7 +503,7 @@ fn downloads() {
 
 #[test]
 fn posts() {
-    let Some(test) = Test::new("posts") else { return };
+    let Some(test) = start("posts") else { return };
     for command in ["post", "post-streamed"] {
         for path in ["echo", "redirect-post"] {
             let outcome = test.ours(&[command, &format!("http://127.0.0.1:$PORT/{path}"), "some data"]);
@@ -722,7 +517,7 @@ fn posts() {
 /// is no command to compare this with; upstream checks the result.
 #[test]
 fn objects_and_packs() {
-    let Some(test) = Test::new("objects") else { return };
+    let Some(test) = start("objects") else { return };
     let git = |dir: &str, args: &[&str]| test.git(dir, args);
     git("served", &["init", "-q", "--bare", "."]);
     std::fs::write(test.root.join("big"), (0..5000).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
@@ -790,7 +585,7 @@ fn objects_and_packs() {
 
 #[test]
 fn http_fetch() {
-    let Some(test) = Test::new("fetch") else { return };
+    let Some(test) = start("fetch") else { return };
     let served = |path: &str| test.root.join("served").join(path);
     let commit = |dir: &str, n: usize, parents: &[&str]| {
         for i in 0..4 {
@@ -932,4 +727,360 @@ fn http_fetch() {
         &[],
         "",
     ));
+}
+
+#[test]
+fn remote_helper() {
+    let Some(test) = start("helper") else { return };
+    let url = "http://127.0.0.1:$PORT/repo";
+    test.compare(&case!(commands: &["capabilities", "list", "list for-push", "list x"]));
+    for input in ["", "capabilities\n", "capabilities", "nonsense\n", "option", "fetch", "list", "list\n", "push x:y\n"]
+    {
+        test.compare(&case!(input: Some(input)));
+    }
+    for option in [
+        "verbosity 2",
+        "verbosity 2x",
+        "verbosity",
+        "verbosity ",
+        "v 1",
+        " 1",
+        "progress true",
+        "progress",
+        "progress no",
+        "depth 3",
+        "depth -1",
+        "depth x",
+        "deepen-since yesterday",
+        "deepen-not v1",
+        "deepen-relative true",
+        "deepen-relative 1",
+        "deepen",
+        "followtags false",
+        "followtags 0",
+        "dry-run true",
+        "dry-run x",
+        "check-connectivity true",
+        "check-connectivity x",
+        "cas main:x",
+        "cas \"ma\\tin\"",
+        "cas \"main",
+        "force-if-includes true",
+        "force-if-includes x",
+        "cloning true",
+        "cloning x",
+        "update-shallow true",
+        "update-shallow x",
+        "pushcert true",
+        "pushcert false",
+        "pushcert if-asked",
+        "pushcert x",
+        "atomic true",
+        "atomic x",
+        "thin false",
+        "thin x",
+        "push-option x",
+        "push-option \"x\\ny\"",
+        "push-option \"x",
+        "family ipv4",
+        "family ipv6",
+        "family all",
+        "family ipv5",
+        "from-promisor x",
+        "refetch x",
+        "filter blob:none",
+        "object-format true",
+        "object-format sha256",
+        "unknown x",
+        "verbosityx 1",
+    ] {
+        test.compare(&case!(commands: &[&format!("option {option}")]));
+    }
+    test.compare(&case!(commands: &["option object-format true", "list"]));
+    test.compare(&case!(url: "http://127.0.0.1:$PORT/redirect", commands: &["option verbosity 0", "list"]));
+    test.compare(&case!(commands: &["get nospace"]));
+    test.compare(
+        &case!(commands: &["stateless-connect git-upload-pack", "stateless-connect git-receive-pack", "list"]),
+    );
+    test.compare(&case!(env: &[("GIT_SMART_HTTP", "0")]));
+    test.compare(&case!(url: "http://127.0.0.1:$PORT/repo/?a=b"));
+
+    // Not a list of refs, or another kind of it.
+    let long = "ab".repeat(32);
+    for refs in [
+        String::new(),
+        "\n".into(),
+        "<html>\n".into(),
+        "x\ty\n".into(),
+        format!("{OID}\trefs/heads/main"),
+        format!("{OID}\trefs/heads/main\n{OID}"),
+        format!("{OID}\trefs/heads/main\nx\n"),
+        format!("{OID}\trefs/heads/main\n{long}\trefs/heads/x\n"),
+        format!("{}\trefs/heads/main\n", "x".repeat(40)),
+        format!("{OID}\trefs/heads/a\tb\n"),
+        format!("{OID}\t{OID}\trefs/heads/main\n"),
+        format!("{long}\trefs/heads/main\n"),
+    ] {
+        std::fs::write(test.root.join("served/info/refs"), &refs).unwrap();
+        test.compare(&case!(commands: &["option object-format true", "list"]));
+    }
+    for head in [&format!("{OID}\n")[..], "ref: refs/heads/none\n", "nonsense\n"] {
+        std::fs::write(test.root.join("served/info/refs"), format!("{OID}\trefs/heads/main\n")).unwrap();
+        std::fs::write(test.root.join("served/HEAD"), head).unwrap();
+        test.compare(&Case::default());
+    }
+
+    // The start of smart HTTP.
+    let line = |text: &str| format!("{:04x}{text}", text.len() + 4);
+    let service = line("# service=git-upload-pack\n");
+    let main = line(&format!("{OID} refs/heads/main\0multi_ack symref=HEAD:refs/heads/main agent=x\n"));
+    for start in [
+        String::new(),
+        "0000".into(),
+        "zzzz".into(),
+        "0040x".into(),
+        line("# service=git-receive-pack\n"),
+        line("version 1\n"),
+        line("version 2\n"),
+        line("version 2\n") + &line("ls-refs\n") + "0000",
+        line("ERR no\n"),
+        service.clone(),
+        format!("{service}0000"),
+        format!("{service}00000000"),
+        format!("{service}{}0000{main}0000", line("metadata\n")),
+        format!("{service}{}{main}0000", line("\n")),
+        format!("{service}0000{main}"),
+        format!("{service}0000{}{main}0000", line("version 1\n")),
+        format!("{service}0000{}", line("ERR access denied\n")),
+        format!("{service}0000{}0000", line(&format!("{} capabilities^{{}}\0agent=x", "0".repeat(40)))),
+        format!("{service}0000{main}{}0000", line(&format!("shallow {OID}"))),
+        format!("{service}0000{}0000", line("nonsense")),
+    ] {
+        std::fs::write(test.root.join("served/smart"), &start).unwrap();
+        for env in [&[][..], &[("GIT_CONFIG_PARAMETERS", "'protocol.version=0'")]] {
+            let url = "http://127.0.0.1:$PORT/smart";
+            test.compare(&case!(url: url, env: env, commands: &["list"]));
+            test.compare(&case!(url: url, env: env, input: Some("stateless-connect git-upload-pack\n")));
+        }
+    }
+
+    // Arguments and places.
+    let programs = [test.upstream.join("git-remote-http"), REMOTE_HTTP.into()];
+    let run = |args: &[&str], env: &[(&str, &str)], input: &str, config: &[&str]| {
+        let case = case!(env: env, input: Some(input), config: config);
+        let [theirs, ours] = [0, 1].map(|i| {
+            let mut cmd = test.command(&programs[i]);
+            cmd.args(args.iter().map(|a| test.fill(a)));
+            test.run(cmd, &case)
+        });
+        assert!(theirs == ours, "{args:?} {input:?}\n=== upstream\n{theirs}\n=== ours\n{ours}");
+    };
+    let config = "[remote \"other\"] url = http://127.0.0.1:$PORT/repo";
+    run(&[], &[], "", &[]);
+    run(&["other"], &[], "list\n\n", &[config]);
+    run(&["http://127.0.0.1:$PORT/repo"], &[], "list\n\n", &[]);
+    for commands in ["list\n\n", "fetch x\n\n", "capabilities\n\n"] {
+        run(&["origin", url], &[("GIT_DIR", "$ROOT/none")], commands, &[]);
+    }
+    let zero = "0".repeat(40);
+    for fetch in [
+        "fetch x".to_owned(),
+        format!("fetch {OID}x"),
+        format!("fetch {OID} "),
+        format!("fetch {OID}\nlist"),
+        format!("fetch {OID} refs/heads/main\nfetch {zero} x"),
+    ] {
+        test.compare(&case!(commands: &[&fetch]));
+        test.compare(&case!(commands: &["option depth 1", &fetch]));
+        test.compare(&case!(commands: &["option deepen-since now", &fetch]));
+    }
+}
+
+/// The whole of git with one program or the other, against http-backend.
+struct Smart {
+    test: Test,
+    /// Places for the program before those of upstream: with upstream's, and ours.
+    dirs: [PathBuf; 2],
+}
+
+const SMART_URL: &str = "http://127.0.0.1:$PORT/git/r.git";
+
+impl Smart {
+    fn new(name: &str) -> Option<Smart> {
+        let test = start(name)?;
+        test.git("served", &["init", "-q", "--bare", "-b", "main", "start.git"]);
+        let start = "served/start.git";
+        std::fs::write(
+            test.root.join("big"),
+            (0..90_000).map(|i| format!("{}\n", i * 7919 % 99_991)).collect::<String>(),
+        )
+        .unwrap();
+        let blob = test.git(start, &["hash-object", "-w", "../../big"]);
+        test.git(start, &["update-index", "--add", "--cacheinfo", &format!("100644,{blob},big")]);
+        let tree = test.git(start, &["write-tree"]);
+        let mut commits = vec![test.git(start, &["commit-tree", "-m", "0", &tree])];
+        for n in 1..60 {
+            let parent = commits.last().unwrap().clone();
+            commits.push(test.git(start, &["commit-tree", "-m", &n.to_string(), "-p", &parent, &tree]));
+            // Many refs make for a request that is worth compressing.
+            test.git(start, &["update-ref", &format!("refs/heads/b{n}"), &commits[n]]);
+        }
+        test.git(start, &["update-ref", "refs/heads/main", &commits[59]]);
+        test.git(start, &["-c", "tag.gpgSign=false", "tag", "-a", "-m", "tag", "v1", &commits[30]]);
+        test.git(start, &["config", "http.receivepack", "true"]);
+        test.git(start, &["config", "uploadpack.allowFilter", "true"]);
+        test.git(start, &["config", "receive.advertisePushOptions", "true"]);
+        test.git(start, &["update-server-info"]);
+
+        let dirs =
+            [test.exec_path("exec-theirs", &[]), test.exec_path("exec-ours", &[("git-remote-http", REMOTE_HTTP)])];
+        Some(Smart { test, dirs })
+    }
+
+    fn reset(&self) {
+        let root = &self.test.root;
+        for dir in ["served/r.git", "repo"] {
+            let _ = std::fs::remove_dir_all(root.join(dir));
+        }
+        let mut cp = Command::new("cp");
+        assert!(cp.arg("-R").args(["start.git", "r.git"]).current_dir(root.join("served")).status().unwrap().success());
+        std::fs::create_dir(root.join("repo")).unwrap();
+        self.test.git("repo", &["init", "-q", "-b", "main", "."]);
+    }
+
+    #[track_caller]
+    fn both(&self, script: &str, protocol: &str) -> Outcome {
+        let script = &script.replace("{url}", SMART_URL);
+        let test = &self.test;
+        let [theirs, ours] = [0, 1].map(|i| {
+            self.reset();
+            let mut cmd = test.command(Path::new("/bin/sh"));
+            cmd.args(["-c", &test.fill(script)]).env("GIT_EXEC_PATH", &self.dirs[i]);
+            cmd.env("PATH", format!("{}:/usr/bin:/bin", self.dirs[i].display()));
+            for role in ["AUTHOR", "COMMITTER"] {
+                cmd.env(format!("GIT_{role}_NAME"), "A").env(format!("GIT_{role}_EMAIL"), "a@example.com");
+                cmd.env(format!("GIT_{role}_DATE"), "1700000000 +0000");
+            }
+            let protocol = format!("[protocol] version = {protocol}");
+            let config = [&protocol[..], "[gc] auto = 0", "[commit] gpgSign = false", "[maintenance] auto = false"];
+            let mut outcome = test.run(cmd, &case!(input: Some(""), config: &config));
+            outcome.files = test.git("served/r.git", &["for-each-ref"]) + "\n" + &test.git("repo", &["for-each-ref"]);
+            outcome
+        });
+        assert!(theirs == ours, "{script} {protocol}\n=== upstream\n{theirs}\n=== ours\n{ours}");
+        ours
+    }
+
+    #[track_caller]
+    fn ok(&self, script: &str, protocol: &str) -> Outcome {
+        let outcome = self.both(script, protocol);
+        assert_eq!(outcome.code, Some(0), "{script} {protocol}\n{outcome}");
+        outcome
+    }
+
+    #[track_caller]
+    fn fails(&self, script: &str, protocol: &str) -> Outcome {
+        let outcome = self.both(script, protocol);
+        assert_ne!(outcome.code, Some(0), "{script} {protocol}\n{outcome}");
+        outcome
+    }
+
+    fn fetches(&self, protocol: &str) {
+        let ok = |script: &str| self.ok(script, protocol);
+        let fails = |script: &str| self.fails(script, protocol);
+        let all = "'refs/heads/*:refs/remotes/o/*'";
+        ok("git ls-remote {url} && git ls-remote --symref {url} HEAD");
+        ok(&format!("git fetch -q {{url}} {all} && git fsck"));
+        ok("git fetch -q --depth=2 {url} main && git fetch -q --deepen=3 {url} main && \
+            git fetch -q --unshallow {url} main && git log --format=%s FETCH_HEAD");
+        ok("git fetch -q --filter=blob:none {url} main && \
+            git rev-list --objects --missing=print FETCH_HEAD | tail -1");
+        ok("git fetch -q --shallow-exclude=v1 {url} main && git log --format=%s FETCH_HEAD");
+        // Something in common, in several rounds.
+        let outcome = ok(&format!(
+            "git fetch -q {{url}} {all} && for i in $(seq 90); do printf 'commit refs/heads/l%s\\ncommitter A <a@b> \
+             1700000000 +0000\\ndata 0\\nfrom refs/remotes/o/b%s^0\\n\\n' $i $((i % 59 + 1)); done | \
+             git fast-import --quiet && c=$(git -C ../served/r.git commit-tree -m new -p main main^{{tree}}) && \
+             git -C ../served/r.git update-ref refs/heads/new $c && git fetch -q {{url}} new"
+        ));
+        assert!(outcome.requests.contains("Content-Encoding: gzip"), "{outcome}");
+        fails("git fetch -q {url} none");
+        fails("git ls-remote http://127.0.0.1:$PORT/git/none.git");
+        for behavior in ["busy", "error", "auth", "empty", "bad", "end", "short", "header"] {
+            // The programs of upstream wait for each other for good if the last
+            // packet is not complete, unless the helper looks at it.
+            if ["short", "header"].contains(&behavior) && protocol != "2" {
+                continue;
+            }
+            let fetch = format!("git -c http.maxRetries=1 fetch -q http://127.0.0.1:$PORT/git-{behavior}/r.git main");
+            if ["busy", "auth"].contains(&behavior) {
+                ok(&fetch)
+            } else {
+                fails(&fetch)
+            };
+        }
+    }
+}
+
+#[test]
+fn smart_fetch_v0() {
+    let Some(smart) = Smart::new("smart0") else { return };
+    smart.fetches("0");
+    let shown = smart.ok("git fetch -v -v -v {url} main 2>&1 | grep POST", "0");
+    assert!(shown.out.contains(" bytes)"), "{shown}");
+    smart.fails("git archive --remote={url} main", "0");
+}
+
+#[test]
+fn smart_fetch_v2() {
+    let Some(smart) = Smart::new("smart2") else { return };
+    smart.fetches("2");
+    smart.ok("git fetch -q {url} main && git fsck", "1");
+    // Without the smart protocol, the walker does it.
+    for script in [
+        "git ls-remote {url}",
+        "git fetch -q {url} main && git fsck",
+        "git fetch -q --depth=1 {url} main",
+        "git fetch -q {url} none",
+    ] {
+        // Loose objects are asked for in no particular order.
+        smart.both(&format!("export GIT_SMART_HTTP=0 GIT_HTTP_MAX_REQUESTS=1; {script}"), "2");
+    }
+    smart.ok("git archive --remote={url} main | git get-tar-commit-id", "2");
+    smart.fails("git archive --remote={url} main:none", "2");
+}
+
+#[test]
+fn smart_push() {
+    let Some(smart) = Smart::new("push") else { return };
+    // The body does not fit into the buffer.
+    let commit = "git fetch -q {url} main && c=$(git commit-tree -m new -p FETCH_HEAD FETCH_HEAD^{tree})";
+    let big = format!(
+        "{commit} && b=$( (cat ../big; od -An -tx1 ../big) | git hash-object -w --stdin) && \
+         t=$(printf '100644 blob %s\\tb\\n' $b | git mktree) && c=$(git commit-tree -m big -p $c $t)"
+    );
+    smart.ok(&format!("{commit} && git push -q {{url}} $c:refs/heads/main"), "2");
+    for (place, good) in [("git", true), ("git-auth", true), ("git-error", false)] {
+        let url = format!("http://127.0.0.1:$PORT/{place}/r.git");
+        let outcome =
+            smart.both(&format!("{big} && git -c http.postBuffer=65536 push -q {url} $c:refs/heads/main"), "2");
+        assert_eq!(outcome.code == Some(0), good, "{outcome}");
+        assert!(!good || outcome.requests.contains("Transfer-Encoding: chunked"), "{outcome}");
+    }
+    for arguments in [
+        "--dry-run {url} $c:refs/heads/main",
+        "--porcelain {url} $c:refs/heads/main :refs/heads/b3",
+        "--atomic {url} $c:refs/heads/main FETCH_HEAD^:refs/heads/b4",
+        "--force-with-lease=main:$c {url} $c:refs/heads/main",
+        "--force-with-lease=main:FETCH_HEAD {url} $c:refs/heads/main",
+        "-o one -o 'two \"x' {url} $c:refs/heads/main",
+        "--no-thin -v {url} $c:refs/heads/n1",
+        "--signed=if-asked {url} $c:refs/heads/n1",
+        "{url} FETCH_HEAD^^:refs/heads/main",
+        "{url} $c:refs/heads/main FETCH_HEAD^^:refs/heads/b59",
+        "http://127.0.0.1:$PORT/git-error/r.git $c:refs/heads/main",
+        "http://127.0.0.1:$PORT/git/none.git $c:refs/heads/main",
+    ] {
+        smart.both(&format!("{commit} && git push {arguments}"), "2");
+    }
 }

@@ -2,7 +2,6 @@
 //! as plain files. Ported from http-walker.c.
 
 use crate::http::*;
-use crate::pending::is_transport_allowed;
 use curl_sys::{CURLE_OK, CURLOPT_URL};
 use gitcore::cstdlib::c_str;
 use gitcore::git_zlib::Z_STREAM_END;
@@ -11,6 +10,7 @@ use gitcore::object_file::loose_path;
 use gitcore::odb::{ODB_HAS_OBJECT_FETCH_PROMISOR, ODB_HAS_OBJECT_RECHECK_PACKED};
 use gitcore::packfile_list::{PackfileList, packfile_list_find_oid};
 use gitcore::repository::the_repository;
+use gitcore::transport::is_transport_allowed;
 use gitcore::usage::b;
 use gitcore::walker::{Walker, WalkerOptions, walker_say};
 use gitcore::{eprintf, error, warning, xstrfmt};
@@ -80,7 +80,7 @@ fn is_alternate_allowed(url: &[u8]) -> bool {
         warning!("ignoring alternate with unknown protocol: {}", b(url));
         return false;
     };
-    if !is_transport_allowed(protocol, Some(false)) {
+    if !is_transport_allowed(protocol.as_bytes(), Some(false)) {
         warning!("ignoring alternate with restricted protocol: {}", b(url));
         return false;
     }

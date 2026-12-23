@@ -16,7 +16,6 @@
 
 pub use crate::curl::SList;
 use crate::curl::*;
-use crate::pending::{get_preferred_languages, is_transport_allowed};
 pub use curl_sys;
 use curl_sys::*;
 use gitcore::config::*;
@@ -24,6 +23,7 @@ use gitcore::credential::Credential;
 use gitcore::cstdlib::{atoi, c_str, strtol};
 use gitcore::ctype::{isalnum, isdigit, isspace};
 use gitcore::environment::git_default_config;
+use gitcore::gettext::get_preferred_languages;
 use gitcore::git_zlib::{GitZstream, Z_OK, Z_STREAM_END, Z_SYNC_FLUSH};
 use gitcore::hash::{HashCtx, ObjectId};
 use gitcore::hex::{get_oid_hex, parse_oid_hex};
@@ -38,6 +38,7 @@ use gitcore::stdio::Stream;
 use gitcore::strbuf;
 use gitcore::trace::TraceKey;
 use gitcore::trace2;
+use gitcore::transport::is_transport_allowed;
 use gitcore::url::end_url_with_slash;
 use gitcore::urlmatch::{UrlmatchCallbacks, UrlmatchConfig, url_normalize, urlmatch_config_entry};
 use gitcore::usage::{b, errno, set_errno};
@@ -1145,7 +1146,8 @@ fn get_curl_allowed_protocols(from_user: Option<bool>) -> (c_long, String) {
         ("ftp", CURLPROTO_FTP),
         ("ftps", CURLPROTO_FTPS),
     ];
-    let allowed: Vec<_> = protocols.into_iter().filter(|(name, _)| is_transport_allowed(name, from_user)).collect();
+    let allowed: Vec<_> =
+        protocols.into_iter().filter(|(name, _)| is_transport_allowed(name.as_bytes(), from_user)).collect();
     let names: Vec<&str> = allowed.iter().map(|&(name, _)| name).collect();
     (allowed.iter().fold(0, |bits, (_, bit)| bits | bit), names.join(","))
 }

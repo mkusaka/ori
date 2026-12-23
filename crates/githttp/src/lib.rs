@@ -6,4 +6,4 @@ pub mod http;
 pub mod http_fetch;
 mod http_walker;
 pub mod imap_send;
-mod pending;
+pub mod remote_curl;
