@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Interrupts commands of ori and of upstream Git, and makes system calls fail.
 
-usage: run.py --all PREFIX --results DIR [--share K/N] [--every N] [--seconds N] [--jobs N] [scenarios...]
+usage: run.py --all PREFIX --results DIR [--share K/N] [--hash ALGORITHM] [--every N] [--seconds N] [--jobs N] [scenarios...]
        run.py [--ori DIR] [--upstream DIR] [--jobs N] [--every N] [--faults LIST] [--formats LIST] [--hash ALGORITHM] [--fsync] [-v] [scenarios...]
        run.py --controls
        run.py --parallel [--seconds N]
@@ -49,7 +49,8 @@ run must be equal; how often that was needed is printed.
 and reftable: the controls, SIGKILL at each step, the other faults at each N-th
 step (5), those of --contents at each step, the signals to waiting commands, and parallel writers for N seconds
 (20). Names of scenarios restrict it to those. --share K/N only does the K-th of N
-shares, so that N processes or machines can do it, each with its own DIR.
+shares, so that N processes or machines can do it, each with its own DIR. --hash only does
+the parts with that algorithm; the others can follow in the same DIR.
 
 With --results, DIR/build.json has the SHA-256 of each program, of the harness
 and the options, and DIR/results.jsonl one line for each case, with the SHA-256
@@ -415,7 +416,7 @@ class Harness:
     def open_results(self, directory):
         build = {
             "harness": {f: hashlib.sha256((HERE / f).read_bytes()).hexdigest() for f in ("run.py", "interpose.c", "control.c")},
-            "options": {k: v for k, v in vars(self.args).items() if k not in ("results", "ori", "upstream", "all", "jobs", "verbose")},
+            "options": {k: v for k, v in vars(self.args).items() if k not in ("results", "ori", "upstream", "all", "jobs", "verbose") and not (k == "hash" and self.args.all)},
         }
         for impl in (self.upstream, self.ori):
             version = subprocess.run(["git", "version", "--build-options"], env=impl.env(self.tmp), executable=impl.dir / "git", capture_output=True, text=True)
@@ -456,7 +457,7 @@ class Harness:
         names = [n for n in self.args.scenarios or SCENARIOS if n in SCENARIOS]
         cases = [n for n in self.args.scenarios or CHILDREN if n in CHILDREN]
         parts = [("controls", "sha1", self.controls)]
-        every = self.args.every
+        every, only = self.args.every, self.args.hash
         for algorithm in ("sha1", "sha256"):
             for name in names:
                 for formats in self.args.formats.split(","):
@@ -468,8 +469,9 @@ class Harness:
                 parts.append((f"children {name}", algorithm, lambda n=name: self.children([n])))
             parts.append(("parallel", algorithm, self.parallel))
         share, shares = map(int, (self.args.share or "1/1").split("/"))
-        parts = parts[share - 1::shares]
-        for number, (part, algorithm, run) in enumerate(parts, 1):
+        # They keep their numbers in the whole.
+        selected = [p for p in list(enumerate(parts, 1))[share - 1::shares] if only in (None, p[1][1])]
+        for number, (part, algorithm, run) in selected:
             part = f"{algorithm} {part}"
             if part in self.done:
                 continue
@@ -480,10 +482,12 @@ class Harness:
         records = [json.loads(line) for line in open(self.results.name)]
         findings = {r["part"]: r["findings"] for r in records if r["kind"] == "part" and r["findings"]}
         count = collections.Counter(r["kind"] for r in records)
-        print(f"{count['part']} of {len(parts)} parts: {count['fault']} faults, {count['signal']} signals to waiting commands, "
+        done = {r["part"] for r in records if r["kind"] == "part"}
+        missing = [n for n, (part, algorithm, _) in selected if f"{algorithm} {part}" not in done]
+        print(f"{len(selected) - len(missing)} of the {len(selected)} parts to do; {len(done)} of {len(parts)} parts are in {self.args.results}: {count['fault']} faults, {count['signal']} signals to waiting commands, "
               f"{count['parallel']} runs of parallel writers; {sum(findings.values())} findings {findings or ''}")
         print(f"ori: {self.ori.digests['git']}")
-        return bool(findings) or count["part"] != len(parts)
+        return bool(findings or missing)
 
     def written(self, name, formats):
         """A scenario with --contents."""
@@ -568,7 +572,7 @@ class Harness:
 
     def contents(self, repo, text):
         """The index, the messages and the files of the repository, without its objects."""
-        found = {"messages": re.sub(r"\b[0-9a-f]{7,64}\b", "OID", re.sub(r"(git-interpret-trailers-|_)\w{6}\b", r"\1X", text)), "index": self.git(repo, "ls-files", "--stage").stdout}
+        found = {"messages": re.sub(r"\b[0-9a-f]{7,64}\b", "OID", re.sub(r"(git-interpret-trailers-|_|\.temp\.)\w{6}\b", r"\1X", text)), "index": self.git(repo, "ls-files", "--stage").stdout}
         for file in repo.rglob("*"):
             name = str(file.relative_to(repo))
             if file.is_file() and not re.search(r"\.git/(.*/)?(objects|reftable|refs|logs)/|index|\.git/config$|\.bak$", name):
@@ -1021,7 +1025,7 @@ def main():
     ap.add_argument("--every", type=int, help="only take each N-th step")
     ap.add_argument("--faults", default="KILL,TERM,INT,EIO,EACCES,ENOSPC")
     ap.add_argument("--formats", default="files,reftable")
-    ap.add_argument("--hash", default="sha1", choices=("sha1", "sha256"))
+    ap.add_argument("--hash", choices=("sha1", "sha256"))
     ap.add_argument("--fsync", action="store_true", help="with core.fsync=all")
     ap.add_argument("--contents", action="store_true", help="only let writes to other files than objects and the index fail, and compare what all files contain")
     ap.add_argument("--share", metavar="K/N")
@@ -1041,6 +1045,7 @@ def main():
     if unknown := [n for n in args.scenarios if n not in SCENARIOS and n not in CHILDREN]:
         ap.error(f"no such scenario: {' '.join(unknown)}")
     args.ori = args.all or args.ori
+    args.hash = args.hash or (None if args.all else "sha1")
     args.every = args.every or (5 if args.all else 1)
     args.seconds = args.seconds or (20 if args.all else 10)
     # A shell starts jobs in the background with SIGINT ignored, nohup ignores SIGHUP: so would the commands.
