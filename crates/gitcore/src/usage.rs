@@ -10,7 +10,7 @@ use crate::gettext::{Msg, gettext};
 use crate::wrapper::write_in_full;
 use crate::{stdio, trace2};
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fmt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
@@ -140,21 +140,12 @@ static DYING: AtomicUsize = AtomicUsize::new(0);
 static BUG_CALLED: AtomicBool = AtomicBool::new(false);
 static BUG_EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 
-thread_local! {
-    static THREAD_DIE: Cell<Option<fn(&[u8]) -> !>> = const { Cell::new(None) };
-}
-
 fn get<T: Copy>(slot: &Mutex<Option<T>>) -> Option<T> {
     *slot.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn set_die_routine(f: Option<fn(&[u8]) -> !>) {
     *DIE_ROUTINE.lock().unwrap_or_else(|e| e.into_inner()) = f;
-}
-
-/// Installs a die routine for the current thread only (async procs).
-pub fn set_thread_die_routine(f: Option<fn(&[u8]) -> !>) {
-    THREAD_DIE.with(|c| c.set(f));
 }
 
 pub fn set_die_is_recursing_routine(f: fn() -> bool) {
@@ -305,7 +296,7 @@ pub fn die_fl(fmt: &str, args: fmt::Arguments<'_>) -> ! {
 
 #[track_caller]
 fn die_text(msg: &[u8]) -> ! {
-    if let Some(f) = THREAD_DIE.with(Cell::get).or_else(|| get(&DIE_ROUTINE)) {
+    if let Some(f) = get(&DIE_ROUTINE) {
         f(msg);
     }
     die_message_builtin(msg);
