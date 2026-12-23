@@ -65,6 +65,7 @@ pub mod unpack_objects;
 pub mod update_index;
 pub mod update_ref;
 pub mod update_server_info;
+pub mod upload_pack;
 pub mod url_parse;
 pub mod var;
 pub mod verify_commit;

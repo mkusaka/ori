@@ -9,7 +9,7 @@ use crate::builtin::{
     merge_base, mktag, mktree, multi_pack_index, name_rev, notes, pack_objects, pack_redundant, pack_refs, patch_id,
     prune, prune_packed, read_tree, reflog, refs, replace, rev_list, rev_parse, shortlog, show_index, show_ref,
     stripspace, symbolic_ref, tag, unpack_file, unpack_objects, update_index, update_ref, update_server_info,
-    url_parse, var, verify_commit, verify_pack, verify_tag, write_tree,
+    upload_pack, url_parse, var, verify_commit, verify_pack, verify_tag, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -530,7 +530,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("update-server-info", Some(update_server_info::cmd_update_server_info), RUN_SETUP),
     cmd("upload-archive", None, NO_PARSEOPT),
     cmd("upload-archive--writer", None, NO_PARSEOPT),
-    cmd("upload-pack", None, 0),
+    cmd("upload-pack", Some(upload_pack::cmd_upload_pack), 0),
     cmd("url-parse", Some(url_parse::cmd_url_parse), 0),
     cmd("var", Some(var::cmd_var), RUN_SETUP_GENTLY),
     cmd("verify-commit", Some(verify_commit::cmd_verify_commit), RUN_SETUP),

@@ -222,6 +222,7 @@ mod unicode_width;
 pub mod unix_socket;
 pub mod unix_stream_server;
 pub mod unpack_trees;
+pub mod upload_pack;
 pub mod url;
 pub mod urlmatch;
 pub mod userdiff;

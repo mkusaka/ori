@@ -337,7 +337,7 @@ negotiator/noop.c	gitcore::negotiator::noop	ported
 negotiator/skipping.c	gitcore::negotiator::skipping	ported
 fetch-pack.c	gitcore::fetch_pack	ported
 send-pack.c	gitcore::send_pack	ported
-serve.c	gitcore::serve	ported (fetch waits for upload-pack.c)
+serve.c	gitcore::serve	ported
 ls-refs.c	gitcore::ls_refs	ported
 notes.c	gitcore::notes	ported
 notes-utils.c	gitcore::notes_utils	ported
@@ -365,3 +365,5 @@ path-walk.c	gitcore::path_walk	ported
 reachable.c	gitcore::reachable	ported
 delta-islands.c	gitcore::delta_islands	ported
 builtin/rev-list.c	gitcore::builtin::rev_list	ported
+upload-pack.c	gitcore::upload_pack	ported
+builtin/upload-pack.c	gitcore::builtin::upload_pack	ported
