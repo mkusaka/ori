@@ -8,7 +8,7 @@ use crate::builtin::{
     grep, hash_object, hook, index_pack, init_db, interpret_trailers, log, ls_files, ls_tree, mailinfo, mailsplit,
     merge_base, merge_file, merge_index, merge_recursive, merge_tree, mktag, mktree, multi_pack_index, name_rev, notes,
     pack_objects, pack_redundant, pack_refs, patch_id, prune, prune_packed, read_tree, rebase, reflog, refs, replace,
-    rerere, reset, rev_list, rev_parse, revert, shortlog, show_index, show_ref, stripspace, symbolic_ref, tag,
+    rerere, reset, rev_list, rev_parse, revert, shortlog, show_index, show_ref, stash, stripspace, symbolic_ref, tag,
     unpack_file, unpack_objects, update_index, update_ref, update_server_info, url_parse, var, verify_commit,
     verify_pack, verify_tag, write_tree,
 };
@@ -517,7 +517,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("show-ref", Some(show_ref::cmd_show_ref), RUN_SETUP),
     cmd("sparse-checkout", None, RUN_SETUP),
     cmd("stage", None, RUN_SETUP | NEED_WORK_TREE),
-    cmd("stash", None, RUN_SETUP | NEED_WORK_TREE),
+    cmd("stash", Some(stash::cmd_stash), RUN_SETUP | NEED_WORK_TREE),
     cmd("status", Some(commit::cmd_status), RUN_SETUP | NEED_WORK_TREE),
     cmd("stripspace", Some(stripspace::cmd_stripspace), 0),
     cmd("submodule--helper", None, RUN_SETUP),

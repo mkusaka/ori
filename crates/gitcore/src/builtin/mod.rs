@@ -66,6 +66,7 @@ pub mod revert;
 pub mod shortlog;
 pub mod show_index;
 pub mod show_ref;
+pub mod stash;
 pub mod stripspace;
 pub mod symbolic_ref;
 pub mod tag;
