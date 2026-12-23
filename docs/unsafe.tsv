@@ -145,8 +145,8 @@ crates/gitcore/src/fsm_listen_linux.rs	wait_for_shutdown	block	poll	passes one v
 crates/gitcore/src/fsmonitor_path_utils.rs	statfs	block	zeroed	the structure consists of integers and arrays of them.	U10
 crates/gitcore/src/fsmonitor_path_utils.rs	statfs	block	statfs	the path is NUL-terminated and the structure outlives the call.	U10
 crates/gitcore/src/fsmonitor_path_utils.rs	fsid	block	transmute	the type consists of two integers.	U15
-crates/gitcore/src/gettext.rs	is_utf8_locale	block	from_ptr,nl_langinfo	the result is NUL-terminated, and only setlocale() at startup would change it.	U12
-crates/gitcore/src/gettext.rs	get_preferred_languages	block	from_ptr,setlocale	the strings are NUL-terminated, and the result is copied before the next call. No other thread is using the locale: the programs that use libcurl ask for this before they send the first request.	U12
+crates/gitcore/src/gettext.rs	locale_charset	block	from_ptr,nl_langinfo	the result is NUL-terminated and copied at once, and only setlocale() at startup would change it.	U12
+crates/gitcore/src/gettext.rs	setlocale	block	from_ptr,setlocale	the strings are NUL-terminated, and the result is copied before the next call. No other thread is using the locale: it is only changed at startup, and by programs which ask for the preferred languages before they send the first request.	U12
 crates/gitcore/src/git_zlib.rs	unsafe impl Send for GitZstream	impl	-	a zlib stream owns its state and is not tied to a thread.	U06
 crates/gitcore/src/git_zlib.rs	inflate_init_2	block	inflateInit2_,zlibVersion	`strm` is a zeroed z_stream of the given size, which selects the default allocator.	U06
 crates/gitcore/src/git_zlib.rs	deflate_init_2	block	deflateInit2_,zlibVersion	as in inflate_init_2().	U06
@@ -220,9 +220,6 @@ crates/gitcore/src/reftable/system.rs	read_all	block	lseek	lseek has no memory e
 crates/gitcore/src/reftable/system.rs	read_all	block	lseek	as above: lseek has no memory effects.	U11
 crates/gitcore/src/reftable/system.rs	strtoull_hex	block	strtoull	`c` is NUL-terminated and outlives the call; `end` is valid.	U09
 crates/gitcore/src/reftable/system.rs	strtoull_hex	block	-	strtoull() points `end` into the string it was given.	U09
-crates/gitcore/src/reftable/system.rs	as_slice	block	from_raw_parts	the mapping is `size` bytes long and lives as long as `self`. Tables are never modified once they have their final name, only unlinked, which does not affect the mapping.	U04
-crates/gitcore/src/reftable/system.rs	drop	block	munmap	unmaps exactly what `mmap_file` mapped.	U04
-crates/gitcore/src/reftable/system.rs	mmap_file	block	mmap	a new private read-only mapping of an open descriptor.	U04
 crates/gitcore/src/reftable/system.rs	entries	block	as_ref	entries are leaked allocations and published fully initialised.	U05
 crates/gitcore/src/reftable/system.rs	remove_active	block	getpid	getpid is always safe.	U11
 crates/gitcore/src/reftable/system.rs	remove_active	block	unlink	`Entry::deactivate` does not free a path that a signal handler may have loaded.	U05
@@ -286,7 +283,7 @@ crates/gitcore/src/simple_ipc.rs	accept_connection	block	accept	the address of t
 crates/gitcore/src/simple_ipc.rs	stop_async	block	write	writes one byte from a constant.	U08
 crates/gitcore/src/simple_ipc.rs	thread_block_sigpipe	block	pthread_sigmask,sigaddset,sigemptyset,zeroed	the set is initialized by sigemptyset() before it is used.	U10
 crates/gitcore/src/simple_ipc.rs	init_async	block	socketpair	writes two descriptors.	U10
-crates/gitcore/src/stdio.rs	write	block	isatty	isatty only inspects the descriptor.	U11
+crates/gitcore/src/stdio.rs	is_line_buffered	block	isatty	isatty only inspects the descriptor.	U11
 crates/gitcore/src/stdio.rs	close	block	close	the stream owned this descriptor and forgets it here.	U11
 crates/gitcore/src/stdio.rs	drop	block	close	the stream owns this descriptor.	U11
 crates/gitcore/src/stdio.rs	exit	block	_exit	plain process termination; all Rust-side cleanup is done.	U11
@@ -331,7 +328,7 @@ crates/gitcore/src/unix_socket.rs	unix_stream_listen	block	bind,listen	as in uni
 crates/gitcore/src/upload_pack.rs	reset_timeout	block	alarm	only sets a timer.	U11
 crates/gitcore/src/upload_pack.rs	create_pack_file	block	poll	`pfd` is valid for the call.	U08
 crates/gitcore/src/usage.rs	set_errno	block	__errno_location,__error	the errno location is always valid for the calling thread.	U11
-crates/gitcore/src/usage.rs	strerror	block	from_ptr,strerror	strerror returns a valid NUL-terminated string.	U09
+crates/gitcore/src/usage.rs	strerror	block	from_ptr,strerror	strerror returns a valid NUL-terminated string. The system may translate it, so that it is in the charset of the locale.	U09
 crates/gitcore/src/utf8.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
 crates/gitcore/src/utf8.rs	open	block	iconv_open	both arguments are valid C strings.	U09
 crates/gitcore/src/utf8.rs	drop	block	iconv_close	the descriptor is open and not used afterwards.	U09
@@ -443,7 +440,31 @@ crates/githttp/src/http.rs	new_direct	block	lseek	a plain system call on a descr
 crates/githttp/src/http.rs	finish	block	dup	a plain system call on a descriptor that we own.	U14
 crates/githttp/src/http.rs	finish	block	lseek	as above: a plain system call on a descriptor that we own.	U14
 crates/githttp/src/http.rs	new	block	ftruncate,lseek	plain system calls on a descriptor that we own.	U14
+crates/githttp/src/http_push.rs	check_signal	block	raise	raise() has no preconditions.	U14
+crates/githttp/src/imap_send.rs	imap_open_store	block	dup	only duplicates a descriptor.	U14
 crates/githttp/src/imap_send.rs	unsafe extern fn fread_buffer(ptr: *mut c_char, eltsize: usize, nmemb: usize, buffer: *mut c_void) -> usize	extern	from_raw_parts_mut,read	only called by the library it was registered with.	U14
 crates/githttp/src/imap_send.rs	fread_buffer	block	from_raw_parts_mut	libcurl passes a buffer of this size and CURLOPT_READDATA, which is a RefCell<Buffer> that is only used between the transfers otherwise.	U14
 crates/githttp/src/imap_send.rs	curl_append_msgs_to_imap	block	-	the options take a function of this type and its argument, which lives until the handle has been cleaned up.	U14
+crates/githttp/src/openssl.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
+crates/githttp/src/openssl.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
+crates/githttp/src/openssl.rs	ssl_socket_perror	block	from_ptr	the buffer has the given size, and the text in it is terminated.	U14
+crates/githttp/src/openssl.rs	drop	block	-	the pointer came from SSL_new() and is freed once.	U14
+crates/githttp/src/openssl.rs	new	block	-	the pointers come from OpenSSL and are checked, and the name is NUL-terminated and copied. The context lives as long as the process.	U14
+crates/githttp/src/openssl.rs	connect	block	-	the connection is valid.	U14
+crates/githttp/src/openssl.rs	connect	block	-	the certificate is checked, used only here, and freed once.	U14
+crates/githttp/src/openssl.rs	perror	block	-	the connection is valid.	U14
+crates/githttp/src/openssl.rs	read	block	-	the buffer has the given size.	U14
+crates/githttp/src/openssl.rs	write	block	-	the buffer has the given size.	U14
+crates/githttp/src/openssl.rs	shutdown	block	-	the connection is valid.	U14
+crates/githttp/src/openssl.rs	asn1_bytes	fn	from_raw_parts	`s` must be a valid ASN1_STRING that outlives the result.	U14
+crates/githttp/src/openssl.rs	asn1_bytes	block	from_raw_parts	the caller guarantees a valid string; it can be empty without data.	U14
+crates/githttp/src/openssl.rs	verify_hostname	fn	-	`cert` must be a valid certificate.	U14
+crates/githttp/src/openssl.rs	verify_hostname	block	-	the pointers come from the certificate, which outlives them, and are checked; the list of names is freed once.	U14
+crates/githttp/src/openssl.rs	base64	block	-	the output has room for the encoded text and its NUL.	U14
+crates/githttp/src/openssl.rs	cram	block	-	the decoded data is shorter than the text.	U14
+crates/githttp/src/openssl.rs	cram	block	-	the data have the given sizes, and an MD5 has 16 bytes.	U14
+crates/githttp/src/openssl.rs	connect	block	zeroed	an all-zero structure asks for nothing in particular.	U14
+crates/githttp/src/openssl.rs	connect	block	getaddrinfo	the strings are NUL-terminated and outlive the call.	U14
+crates/githttp/src/openssl.rs	connect	block	from_ptr,gai_strerror	the result is a static string.	U14
+crates/githttp/src/openssl.rs	connect	block	as_ref,connect,freeaddrinfo,from_ptr,getnameinfo,socket	walks the list from getaddrinfo(), which is freed afterwards; the buffer for the address has the given size and is terminated.	U14
 crates/githttp/src/remote_curl.rs	cmd_main	block	isatty	takes no pointers.	U14
