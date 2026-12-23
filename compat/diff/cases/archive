@@ -157,16 +157,17 @@ git archive --remote=../bare.git HEAD:dir | tar tf -
 (git archive --remote=../bare.git HEAD nothing; echo $?) 2>&1 | sort
 (git archive --remote=../bare.git; echo $?) 2>&1 | sort
 (git archive --remote=../none.git HEAD; echo $?) 2>&1 | sort
-git archive --remote=../bare.git --exec=nothing HEAD
-git archive --remote=../bare.git --exec='printf 0008NAK' HEAD
-git archive --remote=../bare.git --exec='printf 000eNACK no way; true' HEAD
-git archive --remote=../bare.git --exec='printf 0008ACK0008ACK; true' HEAD
-git archive --remote=../bare.git --exec='printf 0000; true' HEAD
-git archive --remote=../bare.git --exec='printf "0011ERR go away\n"; true' HEAD
-git archive --remote=../bare.git --exec='printf "0008ACK0000\060\060\060\070\002err0009\001data\060\060\060\060"; true' HEAD
-git archive --remote=../bare.git --exec='printf "0008ACK0000\060\060\060\070\003err"; true' HEAD
-git archive --remote=../bare.git --exec='printf "0008ACK0000\060\060\060\071\001data\060\060\060\060"; exit 3; true' HEAD
-git archive --remote=../bare.git --exec='printf "0008ACK0000\060\060\060\071\001data"; true' HEAD
+# The remote command reads the request (22 bytes) first; otherwise upstream alone sometimes ends by SIGPIPE.
+git archive --remote=../bare.git --exec='head -c 22 >/dev/null; nothing' HEAD
+git archive --remote=../bare.git --exec='head -c 22 >/dev/null; printf 0008NAK' HEAD
+git archive --remote=../bare.git --exec='head -c 22 >/dev/null; printf 000eNACK no way; true' HEAD
+git archive --remote=../bare.git --exec='head -c 22 >/dev/null; printf 0008ACK0008ACK; true' HEAD
+git archive --remote=../bare.git --exec='head -c 22 >/dev/null; printf 0000; true' HEAD
+git archive --remote=../bare.git --exec='head -c 22 >/dev/null; printf "0011ERR go away\n"; true' HEAD
+git archive --remote=../bare.git --exec='head -c 22 >/dev/null; printf "0008ACK0000\060\060\060\070\002err0009\001data\060\060\060\060"; true' HEAD
+git archive --remote=../bare.git --exec='head -c 22 >/dev/null; printf "0008ACK0000\060\060\060\070\003err"; true' HEAD
+git archive --remote=../bare.git --exec='head -c 22 >/dev/null; printf "0008ACK0000\060\060\060\071\001data\060\060\060\060"; exit 3; true' HEAD
+git archive --remote=../bare.git --exec='head -c 22 >/dev/null; printf "0008ACK0000\060\060\060\071\001data"; true' HEAD
 known: git archive --remote=
 (git archive --remote=nowhere HEAD; echo $?) 2>&1 | sort
 git -c remote.up.url=../bare.git archive --remote=up HEAD | git get-tar-commit-id
