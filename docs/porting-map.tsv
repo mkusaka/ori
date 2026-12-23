@@ -249,3 +249,12 @@ builtin/mktag.c	gitcore::builtin::mktag	ported
 builtin/mktree.c	gitcore::builtin::mktree	ported
 builtin/unpack-file.c	gitcore::builtin::unpack_file	ported
 builtin/write-tree.c	gitcore::builtin::write_tree	ported
+builtin/check-mailmap.c	gitcore::builtin::check_mailmap	ported
+builtin/commit-tree.c	gitcore::builtin::commit_tree	ported
+builtin/count-objects.c	gitcore::builtin::count_objects	ported
+builtin/merge-base.c	gitcore::builtin::merge_base	ported
+builtin/name-rev.c	gitcore::builtin::name_rev	partial (format-rev waits for pretty.c)
+builtin/patch-id.c	gitcore::builtin::patch_id	ported
+builtin/var.c	gitcore::builtin::var	ported
+builtin/verify-commit.c	gitcore::builtin::verify_commit	ported
+builtin/verify-tag.c	gitcore::builtin::verify_tag	partial (--format waits for ref-filter.c)

@@ -1,9 +1,12 @@
 //! The commands that are built into `git`, one module per file of builtin/.
 
 pub mod cat_file;
+pub mod check_mailmap;
 pub mod check_ref_format;
 pub mod column;
+pub mod commit_tree;
 pub mod config;
+pub mod count_objects;
 pub mod credential;
 pub mod diff;
 pub mod get_tar_commit_id;
@@ -14,11 +17,17 @@ pub mod interpret_trailers;
 pub mod ls_tree;
 pub mod mailinfo;
 pub mod mailsplit;
+pub mod merge_base;
 pub mod mktag;
 pub mod mktree;
+pub mod name_rev;
+pub mod patch_id;
 pub mod prune_packed;
 pub mod show_index;
 pub mod stripspace;
 pub mod unpack_file;
 pub mod url_parse;
+pub mod var;
+pub mod verify_commit;
+pub mod verify_tag;
 pub mod write_tree;
