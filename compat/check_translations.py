@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares which messages upstream translates with which ones ori translates.
 
-usage: check_translations.py --source DIR [--po DIR] [-v]
+usage: check_translations.py --source DIR [--po DIR]
 
 --source is a checkout of upstream, --po a directory with translations (by
 default po/ of the checkout). Every string of a message is reduced to a key: the
@@ -18,12 +18,16 @@ compared with what the Rust code does:
   untranslated  translated by upstream, but not by ori.
   table      only marked by N_(), so that it is translated where it is printed;
              that place has to be checked by hand.
-  missing    marked by upstream, and in no Rust file. The text is composed in
-             another way, or the code is not ported.
+  missing    marked by upstream, and in no Rust file; or the message of an
+             error, a warning or advice that is not in the Rust files of that C
+             file. The text is composed in another way, or a check of upstream
+             is not ported.
 
-compat/translations.tsv lists explained exceptions: class, C file, key, reason.
-Status 1 if there is a "wrong", "mixed" or "outdated" one which is not listed there, or an
-entry of the list that no longer applies.
+compat/translations.tsv lists explained exceptions: class, C file, key, reason and
+evidence, which is the case of compat/diff that shows the message with upstream and ori,
+or "read" if the reason only comes from reading the source.
+Status 1 if there is one which is not listed there, except for "table", or an entry of the
+list that no longer applies.
 """
 import argparse
 import collections
@@ -98,6 +102,33 @@ def c_messages(path, key=key_of_c):
     for m in re.finditer(rf"\b(?:{REPORT})\(\s*(?:[A-Z_]+,\s*)?({C_STRINGS})\s*[,)]", text):
         plain[key(c_value(m[1]))] += 1
     return marked, tables, plain
+
+
+def c_reports(path):
+    """Keys of all strings in the format of a report, or of a text for `err`."""
+    text = path.read_text(errors="replace")
+    text = re.sub(rf"{STRING}|'(?:[^'\\\n]|\\.)+'|/\*[\s\S]*?\*/|//[^\n]*", blank, text)
+    # A quote in a character is not the start of a string.
+    text = re.sub(rf"{STRING}|'\\?\"'", lambda m: m[0] if m[0][0] == '"' else "' '", text)
+    # The end of a call, or of its format.
+    token = re.compile(rf"(?P<strings>{C_STRINGS})|[(),]")
+    keys = set()
+    for m in re.finditer(rf"\b(?:{REPORT}|usage_msg_optf?|(strbuf_add(?:f|str|_))\(&?\w*err\w*,)\(?", text):
+        if not m[1] and m[0][-1] != "(":
+            continue
+        depth, at = 1, m.end()
+        while depth and (part := token.search(text, at)):
+            at = part.end()
+            if part["strings"]:
+                # The first argument of the two with a file or an advice before the format is no string.
+                if '"' in part["strings"]:
+                    keys.add(key_of_c(c_value(part["strings"])))
+            elif part[0] == ",":
+                if depth == 1 and not m[0].startswith("advise_if"):
+                    break
+            else:
+                depth += 1 if part[0] == "(" else -1
+    return keys
 
 
 RUST_TOKEN = re.compile(rf"""(?P<string>\bb?r(?P<h>\#*)"[\s\S]*?"(?P=h)|\bb?{STRING}|{STRING})
@@ -223,6 +254,12 @@ def compare(source, po):
                 yield "table", c, key, []
             elif not marked[key] and translated and key in known:
                 yield "wrong", c, key, translated
+        here = {key.rstrip("\n") for key in places}
+        for key in sorted(c_reports(path)):
+            if re.search("[A-Za-z]", key) and key.rstrip("\n") not in here:
+                other = [place for end in ("", "\n") for how in everywhere.get(key + end, {}).values() for place in how]
+                if other or not marked[key]:
+                    yield "missing", c, key, other
     if not compared:
         sys.exit(f"no source of upstream in {source}")
     listed = [unescape(m[1:-1]) for m in re.findall(rf"(?<=b){STRING}", OUTDATED.read_text())]
@@ -238,14 +275,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--source", required=True, type=Path)
     ap.add_argument("--po", type=Path)
-    ap.add_argument("-v", action="store_true", help='also list what is "untranslated" and "missing"')
     a = ap.parse_args()
 
     listed = {}
     for line in (ROOT / "compat/translations.tsv").read_text().splitlines():
         if line and not line.startswith("#"):
-            kind, c, key, reason = line.split("\t")
-            listed[kind, c, key] = reason
+            kind, c, key, _, evidence = line.split("\t")
+            listed[kind, c, key] = evidence
+            if evidence != "read" and not (ROOT / "compat/diff/cases" / evidence).is_file():
+                sys.exit(f"no case {evidence}")
     count, explained, failed, seen = collections.Counter(), collections.Counter(), False, set()
     for kind, c, key, places in compare(a.source, a.po or a.source / "po"):
         entry = kind, c, show(key)
@@ -254,9 +292,8 @@ def main():
             seen.add(entry)
             explained[kind] += 1
             continue
-        serious = kind in ("wrong", "mixed", "outdated")
-        failed |= serious
-        if serious or a.v and kind != "table":
+        failed |= kind != "table"
+        if kind != "table":
             where = " ".join(f"{p.relative_to(ROOT)}:{p.read_text().count(chr(10), 0, at) + 1}" for p, at in places)
             print(*entry, where, sep="\t")
     for entry in sorted(listed.keys() - seen):
@@ -264,6 +301,8 @@ def main():
         print("no longer applies", *entry, sep="\t")
     for kind in ("wrong", "mixed", "outdated", "untranslated", "table", "missing"):
         print(f"{kind}: {count[kind]}, explained {explained[kind]}", file=sys.stderr)
+    read = sum(evidence == "read" for evidence in listed.values())
+    print(f"explained by a run: {len(listed) - read}, by reading only: {read}", file=sys.stderr)
     return int(failed)
 
 

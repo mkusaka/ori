@@ -1,0 +1,27 @@
+git init -q -b main
+git config gc.auto 0
+git config maintenance.auto false
+echo a >a
+git add a
+git commit -q -m one
+git branch other
+echo b >a
+git commit -q -a -m two
+echo main >revs
+echo x >marks
+seq 1 2000 >big
+# A pack with one blob, two times, and deltas that refer to its name
+cat >dup.pl <<'X'
+use Compress::Zlib; use Digest::SHA qw(sha1); $n = shift; $b = "0123456789" x 5;
+sub obj { my ($t, $s, $d) = @_; my $c = ($t << 4) | ($s & 15); $s >>= 4; my $h = '';
+  while ($s) { $h .= chr($c | 128); $c = $s & 127; $s >>= 7 } $h . chr($c) . $d }
+$base = obj(3, 50, compress($b)); $id = sha1("blob 50\0$b"); $r = "0123456789" x 5 . "x";
+$delta = "\x32\x33\x90\x32\x01x"; $d = obj(7, length $delta, $id . compress($delta));
+@o = $n == 1 ? ($base, $base, $d) : $n == 2 ? ($base, $d, $d, $base) : ($d, $d);
+$p = "PACK" . pack("NN", 2, scalar @o) . join '', @o; binmode STDOUT; print $p, sha1($p);
+X
+m() { printf 'From: A <a@example.com>\nSubject: x\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary="%s"\n\n' $1; }
+{ m b; printf -- '--b\nContent-Type: text/plain\n\ntext\n--b--\n--b--\nafter\n--b\n'; } >m1
+{ m b; printf -- '--b--\n--b--\nx\n'; } >m2
+{ m b; printf -- '--b\nContent-Type: multipart/mixed; boundary="c"\n\n--c\n\nx\n--b--\n--c--\n--b--\ndiff --git a/a b/a\n'; } >m3
+{ m b; for i in 1 2 3 4 5 6; do printf -- '--b\nContent-Type: multipart/mixed; boundary="b"\n\n'; done; printf -- '--b--\n--b--\n--b--\n--b--\n--b--\n--b--\n--b--\n--b--\n'; } >m4

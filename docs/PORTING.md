@@ -115,7 +115,10 @@ message that is put together from parts has no translation. `printf_ln(_("x"))`
 adds the end of the line, so it is `printf!("{}\n", tr!("x"))` here.
 `die!(Q_(n, "...", "..."), args)` reports one of two messages, and
 `die!(_(TEXT))` one from a constant.
-`compat/check_translations.py --source <upstream's source>` compares the marks.
+`compat/check_translations.py --source <upstream's source>` compares the marks. It
+also fails for every message of an error, a warning or advice that the Rust
+files of a C file do not have: port the check, or explain in
+`compat/translations.tsv` why it is not needed.
 
 trace2 records the C format of every error, "%d" and all. The macros only know
 the text around the arguments, so `gitmacros/src/formats.rs` has the formats
