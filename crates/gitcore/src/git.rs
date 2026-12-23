@@ -2,7 +2,7 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    check_ref_format, checkout_index, checkout_worker, column, config, credential, diff, fsmonitor_daemon,
+    apply, check_ref_format, checkout_index, checkout_worker, column, config, credential, diff, fsmonitor_daemon,
     get_tar_commit_id, grep, hook, init_db, interpret_trailers, mailinfo, mailsplit, notes, read_tree, stripspace,
     url_parse,
 };
@@ -389,7 +389,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("add", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("am", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("annotate", None, RUN_SETUP),
-    cmd("apply", None, RUN_SETUP_GENTLY),
+    cmd("apply", Some(apply::cmd_apply), RUN_SETUP_GENTLY),
     cmd("archive", None, RUN_SETUP_GENTLY),
     cmd("backfill", None, RUN_SETUP),
     cmd("bisect", None, RUN_SETUP),

@@ -134,6 +134,7 @@ builtin/column.c	gitcore::builtin::column	ported
 builtin/config.c	gitcore::builtin::config	ported (edit waits for editor.c, --worktree with linked worktrees for worktree.c)
 builtin/get-tar-commit-id.c	gitcore::builtin::get_tar_commit_id	ported
 builtin/mailsplit.c	gitcore::builtin::mailsplit	ported
+builtin/apply.c	gitcore::builtin::apply	ported
 builtin/stripspace.c	gitcore::builtin::stripspace	ported
 builtin/url-parse.c	gitcore::builtin::url_parse	ported
 progress.c	gitcore::progress	ported
@@ -266,6 +267,7 @@ repack-filtered.c	gitcore::repack_filtered	partial (dropping promisor blobs need
 repack-geometry.c	gitcore::repack_geometry	ported
 repack-midx.c	gitcore::repack_midx	ported
 repack-promisor.c	gitcore::repack_promisor	ported
+apply.c	gitcore::apply	ported
 notes.c	gitcore::notes	ported
 notes-utils.c	gitcore::notes_utils	ported (subjects of commits wait for pretty.c)
 notes-cache.c	gitcore::notes_cache	ported (checking an existing cache waits for pretty.c)
