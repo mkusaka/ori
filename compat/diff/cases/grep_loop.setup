@@ -1,0 +1,5 @@
+git init -q -b main .
+printf 'int f(void)\n{\n\tworld\n}\n  ' >end
+printf 'f world\n ' >only
+printf 'f\n world\n\t' >tab
+printf 'int f(void)\n{\n\tworld\n}\n  \nint g(void)\n{\n}\n' >between
