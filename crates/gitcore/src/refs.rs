@@ -17,7 +17,7 @@ use crate::odb::{ODB_HAS_OBJECT_FETCH_PROMISOR, ODB_HAS_OBJECT_RECHECK_PACKED, s
 use crate::repository::{RefStorageFormat, Repository};
 use crate::stdio::Stream;
 use crate::string_list::StringList;
-use crate::usage::{b, errno, strerror};
+use crate::usage::{b, errno, set_errno, strerror};
 use crate::wildmatch::wildmatch;
 use crate::worktree::{Worktree, get_worktrees};
 use crate::wrapper::{getenv, rename, rmdir, unlink};
@@ -2192,7 +2192,9 @@ fn move_files(from_path: &[u8], to_path: &[u8], errbuf: &mut Vec<u8>) -> i32 {
         path.extend_from_slice(name);
         path
     };
-    for ent in dir.by_ref() {
+    loop {
+        set_errno(0);
+        let Some(ent) = dir.next() else { break };
         let (from, to) = (join(from_path, &ent.name), join(to_path, &ent.name));
         if rename(&from, &to) < 0 {
             addf!(*errbuf, "could not link file '{}' to '{}': {}", b(&from), b(&to), strerror(errno()));
