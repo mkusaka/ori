@@ -1,5 +1,5 @@
 """Copies of an installation whose programs load observe.c."""
-import os, struct, subprocess
+import hashlib, os, shutil, struct, subprocess
 from pathlib import Path
 
 LIBRARY = b"@loader_path/observe.dylib\0"
@@ -25,6 +25,21 @@ def with_library(data, name):
     data[end:end + length] = command.ljust(length, b"\0")
     struct.pack_into("<II", data, 16, count + 1, size + length)
     return data
+
+
+def build(source):
+    """What `git version --build-options` says and the SHA-256 of every program of the prefix."""
+    source, digests, seen = Path(source), {}, {}
+    for part in "bin", "libexec/git-core":
+        for file in sorted((source / part).iterdir()):
+            if file.is_file():
+                status = file.stat()
+                key = status.st_dev, status.st_ino
+                if key not in seen:
+                    seen[key] = hashlib.sha256(file.read_bytes()).hexdigest()
+                digests[f"{part}/{file.name}"] = seen[key]
+    version = subprocess.run([source / "bin/git", "version", "--build-options"], capture_output=True, text=True, check=True)
+    return {"version": version.stdout, "programs": digests}
 
 
 def observed(source, target):
@@ -54,4 +69,4 @@ def observed(source, target):
             copy.chmod(status.st_mode & 0o777)
             if program:
                 subprocess.run(["codesign", "-f", "-s", "-", copy], check=True, stderr=subprocess.DEVNULL)
-    (target / "share").symlink_to(source / "share")
+    shutil.copytree(source / "share", target / "share", symlinks=True)

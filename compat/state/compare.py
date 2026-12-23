@@ -7,7 +7,7 @@ A difference is found once, where it begins: the state of a path is reported
 for the first test after which it differs, and again only if it was equal in
 between.
 """
-import argparse, difflib, fnmatch, io, json, os, re, zipfile, zlib
+import argparse, collections, difflib, fnmatch, io, json, os, re, zipfile, zlib
 from pathlib import Path
 
 import processes, snapshot
@@ -126,10 +126,14 @@ def racy(a, b):
 
 
 def explained(a, again, b):
-    """Whether b differs from a only as the second run of upstream does: it has the same
-    lines, only words differ that differ there, too, or in both only entries of an index are
-    marked as racy (size 0) or not. The arguments are lists of lines."""
-    if sorted(again) == sorted(b) or racy(a, again) and racy(a, b):
+    """Whether b differs from a only as the second run of upstream does: only lines are
+    missing or additional that are so there, too, only words differ that differ there, too, or
+    in both only entries of an index are marked as racy (size 0) or not. The arguments are lists
+    of lines."""
+    x, y, z = map(collections.Counter, (a, again, b))
+    if all(min(x[line], y[line]) <= z[line] <= max(x[line], y[line]) for line in {*a, *again, *b}):
+        return True
+    if racy(a, again) and racy(a, b):
         return True
     words = [re.split(r"(\s+)", "\n".join(v)) for v in (a, again, b)]
     return len(set(map(len, words))) == 1 and all(x != y for x, y, z in zip(*words) if x != z)
@@ -139,35 +143,57 @@ def without(lines, value, store):
     return [line for line in text(value, store).splitlines() if not re.fullmatch(lines, line)]
 
 
+PAIRS = "", "-2", "-3"
+CLOCK = "upstream-tick", "upstream-start"  # see Recorder in run.py
+
+
 def differences(out):
-    """[(kind, test, where, upstream, ori, class)]. The class is "nondeterministic" if
-    another run of upstream differs there in the same way, "unclear" if one differs there
-    in another way, "not repeated" if another run of ori is like upstream, one of
-    differences.tsv, or empty."""
-    runs = {name: [Run(d) for d in sorted(out.glob(name + "*")) if (d / "result.json").exists()]
-            for name in ("upstream", "ori")}
-    (upstream, *more_upstream), (ori, *more_ori) = runs["upstream"], runs["ori"]
+    """[(kind, test, where, upstream, ori, class)] of all pairs of runs, each difference
+    once. The class is one of differences.tsv or
+      nondeterministic  another run of upstream differs there in the same way
+      clock             likewise, but only a run in which the clock was forced
+      unclear           one differs there in another way
+      not repeated      another pair does not have the difference; the cause is not known
+    or empty, if it was in all pairs."""
+    runs = {d.name: Run(d) for d in out.iterdir() if (d / "result.json").exists()}
+    pairs = [(runs["upstream" + n], runs["ori" + n]) for n in PAIRS if "upstream" + n in runs and "ori" + n in runs]
     store = snapshot.Store(out.parents[1] / "contents")
-    itself = [{(kind, str(test), where): v for kind, test, where, _, v in compare_runs(upstream, r)} for r in more_upstream]
-    repeated = [{(kind, str(test), where) for kind, test, where, *_ in compare_runs(upstream, r)} for r in more_ori]
+    compared = [[((kind, str(test), where), a, b) for kind, test, where, a, b in compare_runs(*pair)] for pair in pairs]
     rules = [r for r in examined() if fnmatch.fnmatch(out.name, r[0])]
-    found = []
-    for kind, test, where, a, b in compare_runs(upstream, ori):
-        has_text = kind in ("state", "stdout", "stderr")
-        if has_text and text(a, store) == text(b, store):
-            continue
-        matching = [r for r in rules if (r[1] == kind or r[1] == "*" and has_text) and re.fullmatch(r[2], where, re.S)]
-        lines = "|".join(r[3] for r in matching if r[3] != "*") or "(?!)"
-        rest = without(lines, a, store), without(lines, b, store)
-        rule = next((r[4] for r in matching if r[3] == "*" or rest[0] == rest[1]), "")
-        key = kind, str(test), where
-        if not rule and any(key in other for other in itself):
-            same = any(key in other and explained(rest[0], without(lines, other[key], store), rest[1]) for other in itself)
-            rule = "nondeterministic" if same else "unclear"
-        if not rule and any(key not in other for other in repeated):
-            rule = "not repeated"
-        found.append((kind, test, where, a, b, rule))
+    found, known = [], set()
+    for (upstream, _), these in zip(pairs, compared):
+        def others(names):
+            return [{(kind, str(test), where): v for kind, test, where, _, v in compare_runs(upstream, runs[name])}
+                    for name in names if name in runs and runs[name] is not upstream] if these else []
+        itself = others(["upstream" + n for n in PAIRS])
+        forced = others(CLOCK)
+        for key, a, b in these:
+            kind, test, where = key
+            has_text = kind in ("state", "stdout", "stderr")
+            if key in known or has_text and text(a, store) == text(b, store):
+                continue
+            matching = [r for r in rules if (r[1] == kind or r[1] == "*" and has_text) and re.fullmatch(r[2], where, re.S)]
+            lines = "|".join(r[3] for r in matching if r[3] != "*") or "(?!)"
+            rest = without(lines, a, store), without(lines, b, store)
+            rule = next((r[4] for r in matching if r[3] == "*" or rest[0] == rest[1]), "")
+
+            def same(runs):
+                return any(key in r and explained(rest[0], without(lines, r[key], store), rest[1]) for r in runs)
+            if not rule:
+                if same(itself):
+                    rule = "nondeterministic"
+                elif same(forced):
+                    rule = "clock"
+                elif any(key in r for r in itself):
+                    rule = "unclear"
+                elif any(key not in {k for k, *_ in other} for other in compared):
+                    rule = "not repeated"
+            found.append((kind, test, where, a, b, rule))
+        known |= {key for key, *_ in these}
     return found
+
+
+UNEXPLAINED = "", "unclear", "not repeated"
 
 
 def is_open(found):
@@ -176,7 +202,7 @@ def is_open(found):
 
 def count(found):
     counts = {}
-    for kind, *_, rule in found:
+    for kind, _, _, _, _, rule in found:
         counts[rule or kind] = counts.get(rule or kind, 0) + 1
     return " ".join(f"{k} {n}" for k, n in sorted(counts.items())) or "equal"
 
@@ -290,13 +316,32 @@ def show(difference, store, verbose):
         print("    " + line[:None if verbose else 300])
 
 
+def fields(a, b, store):
+    """What differs, short: the first words of the lines and the words that are not the same."""
+    x, y = (text(v, store).splitlines() for v in (a, b))
+    if len(x) != len(y):
+        return f"{len(x)} lines, {len(y)} lines"
+    shown = []
+    for one, two in zip(x, y):
+        p, q = one.split(), two.split()
+        if p != q:
+            words = [f"{p[i - 1] if i else ''} {v} -> {w}" for i, (v, w) in enumerate(zip(p, q)) if v != w]
+            name = one.split("\t")[0].split(" ")[-1] if "\tstat " in one else ""
+            shown.append(f"{name}: {', '.join(words)}" if len(p) == len(q) else f"{one} -> {two}")
+    more = f"; and {len(shown) - 5} more lines" if len(shown) > 5 else ""
+    return repr("; ".join(shown[:5])[:300])[1:-1] + more
+
+
 def summary(base, lane):
-    meta = json.loads((base / "meta.json").read_text())
-    print(f"# lane {lane}, ori {meta['commit']}{' (modified)' if meta['modified'] else ''}")
-    print(f"# bin/git sha256: upstream {meta['upstream']}, ori {meta['ori']}")
+    build = json.loads((base / "build.json").read_text())
+    for name in "upstream", "ori":
+        version = dict(line.split(": ", 1) for line in build[name]["version"].splitlines() if ": " in line)
+        print(f"# {name}: commit {version.get('built from commit', 'unknown')}, sha256 of git {build[name]['programs']['bin/git']}")
+    print(f"# lane {lane}")
     print("# script\ttests\tprocesses\tstatus of ori\tdifferences")
+    store, unexplained = snapshot.Store(base / "contents"), []
     for out in sorted((base / lane).iterdir()):
-        if not (out / "ori/result.json").exists():
+        if not (out / "done").exists():
             continue
         ori, total = Run(out / "ori"), 0
         todo = list(ori.processes)
@@ -305,8 +350,15 @@ def summary(base, lane):
             total += 1
             todo += process.children
         problem = ori.result["failure"] or Run(out / "upstream").result["failure"]
+        found = differences(out)
         print(out.name, len(ori.states), total, "timeout" if ori.result["timeout"] else ori.result["exit"],
-              count(differences(out)) + (f" NOT RECORDED: {problem}" if problem else ""), sep="\t")
+              count(found) + (f" NOT RECORDED: {problem}" if problem else ""), sep="\t")
+        unexplained += [(out.name, *d) for d in found if d[-1] in (*UNEXPLAINED, "clock")]
+    print("# script\ttest\tclass\tkind\twhere\tupstream -> ori")
+    for name, kind, test, where, a, b, rule in unexplained:
+        shown = fields(a, b, store) if kind in ("state", "stdout", "stderr") else f"{a} -> {b}"
+        print(name, test, rule or "always", kind, repr(where)[1:-1].replace(str(WORK), "<work>")[:300],
+              shown.replace(str(WORK), "<work>"), sep="\t")
 
 
 def main():
@@ -330,7 +382,7 @@ def main():
         found = differences(out)
         print(f"== {out.name}: {count(found)}")
         for d in found:
-            if (a.all or d[-1] in ("", "unclear", "not repeated")) and a.kind in (None, d[0]):
+            if (a.all or d[-1] in UNEXPLAINED) and a.kind in (None, d[0]):
                 show(d, store, a.verbose)
 
 
