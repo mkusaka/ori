@@ -54,7 +54,7 @@ git config pack.depth 2; ./imp delta; git fsck
 ./imp branches --active-branches=0
 ./imp big --big-file-threshold=10; git log --raw --format=%s big; git verify-pack -v .git/objects/pack/pack-*.idx | grep -v '^\.git'
 git config core.bigfilethreshold 10; git config fastimport.unpacklimit 1; ./imp big; git fsck; git show big:y
-known:./imp big --big-file-threshold=37; git show big:y
+./imp big --big-file-threshold=37; git show big:y
 ./imp big --big-file-threshold=x
 ./imp features; git log --format=raw -1 side
 ./imp features --date-format=rfc2822; git log --format=raw -1 side
@@ -121,3 +121,6 @@ git fast-export --all >all; git init -q --bare y; cd y; git fast-import --quiet 
 git fast-export --all --show-original-ids --use-done-feature --mark-tags >all; git init -q --bare y; cd y; git fast-import --quiet --export-marks=m <../all; cat m; git for-each-ref
 git init -q --bare y; cd y; S=../s; export S; ../imp delta; ../imp basic; git for-each-ref
 printf 'reset refs/heads/n\nfrom main\n' >s/r; mkdir -p .git/refs/heads/n/x; ./imp r; git branch n/y; ./imp r
+trap '' XFSZ; ulimit -f 200; ./imp large
+trap '' XFSZ; ulimit -f 200; ./imp large --big-file-threshold=1000
+./imp large --max-pack-size=1m; git fsck
