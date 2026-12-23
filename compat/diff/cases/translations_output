@@ -59,3 +59,4 @@ for c in $(git --list-cmds=builtins | grep "^[r][^e]"); do git $c -h; done
 for c in $(git --list-cmds=builtins | grep "^s[a-t]"); do git $c -h; done
 for c in $(git --list-cmds=builtins | grep "^s[u-z]"); do git $c -h; done
 for c in $(git --list-cmds=builtins | grep "^[t-z]"); do git $c -h; done
+for m in 040000 100644; do printf 'commit x\ncommitter A <a@example.com> 1 +0000\ndata 0\nM %s 1234567890123456789012345678901234567890 d\n' $m | git fast-import 2>&1 | head -1; rm -f .git/fast_import_crash_* .git/objects/pack/tmp_pack_*; done

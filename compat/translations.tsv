@@ -1,2 +1,265 @@
-# Differences in what is translated that check_translations.py accepts
-# class	C file	key	reason
+# Differences of messages that check_translations.py accepts
+# class	C file	key	reason	evidence: the case of compat/diff that shows the message in both, or "read" for a reason from reading the source
+missing	add-interactive.c	could not read index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	apply.c	Cannot prepare timestamp regexp {}	Cannot happen: the pattern is constant and valid; here it is not a regular expression	read
+missing	apply.c	deleted file still has contents	Cannot happen: the two counters are 0 there, after another check	read
+missing	apply.c	new file depends on old contents	Cannot happen: the two counters are 0 there, after another check	read
+missing	apply.c	regexec returned {} for input: {}	Cannot happen: the pattern is constant and valid; here it is not a regular expression	read
+missing	apply.c	unable to read index file	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	apply.c	unable to remove {} from index	Cannot happen: remove_file_from_index() always returns 0	read
+missing	attr.c	unable to add additional attribute	Cannot happen: a check of the hash table itself	read
+missing	bisect.c	unable to read {}	Only with DEBUG_BISECT	read
+missing	blame.c	internal error in blame::find_origin	Cannot happen: a check of its own lists	read
+missing	blame.c	internal error in blame_origin_decref	Cannot happen: a check of its own lists	read
+missing	branch.c	  git branch --set-upstream-to={}{}{}	Put together from its parts, with the same text	message_texts
+missing	builtin/add.c	could not read the index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/add.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/am.c	failed to read the index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/am.c	invalid pattern: {}	Cannot happen: the pattern is constant and valid; here it is not a regular expression	read
+missing	builtin/bisect.c	could not write to file '{}'	The text is short and goes to the buffer; errors come with fclose()	read
+missing	builtin/blame.c	Baa {}!	Only with DEBUG_BLAME	read
+missing	builtin/check-attr.c	invalid cache	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/check-ignore.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/checkout-index.c	invalid cache	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/checkout.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/checkout.c	reference is not a tree: {}	Cannot happen: setup_new_branch_info_and_source_tree() dies itself	read
+missing	builtin/clean.c	Bad type of menu_stuff when parse choice	Cannot happen: only for values that the program does not use itself	read
+missing	builtin/clean.c	Bad type of menu_stuff when print menu	Cannot happen: only for values that the program does not use itself	read
+missing	builtin/clean.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/commit.c	Cannot read index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/commit.c	cannot read the index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/commit.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/credential-cache--daemon.c	client sent bogus action line: {}	Put together from its parts, with the same text	message_texts
+missing	builtin/credential-cache--daemon.c	client sent bogus timeout line: {}	Put together from its parts, with the same text	message_texts
+missing	builtin/credential-cache--daemon.c	credential-cache--daemon unavailable; no unix socket support	Another platform or build option	read
+missing	builtin/credential-cache.c	credential-cache unavailable; no unix socket support	Another platform or build option	read
+missing	builtin/diff-tree.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/difftool.c	expected ' ', got '{}'	Put together from its parts, with the same text	read
+missing	builtin/difftool.c	expected ':', got '{}'	Put together from its parts, with the same text	read
+missing	builtin/fast-import.c	corrupt mark line: {}	Shared: in builtin/fast_export.rs	message_texts
+missing	builtin/fast-import.c	parse_one_signature() returned unknown hash algo	Cannot happen: only for values that the program does not use itself	read
+missing	builtin/fast-import.c	unable to write marks file {}: {}	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
+missing	builtin/fast-import.c	unknown mark: {}	Cannot happen: find_mark() dies itself	read
+missing	builtin/fetch.c	fetching ref {} failed: {}	Cannot happen: a rejected update always has details	read
+missing	builtin/fetch.c	no remote repository specified; please specify either a URL or a\nremote name from which new revisions should be fetched	Cannot happen: cmd_fetch() only comes here with a remote	read
+missing	builtin/fsmonitor--daemon.c	could not initialize health thread	Only on Windows; elsewhere fsm_health__ctor() always returns 0	read
+missing	builtin/fsmonitor--daemon.c	fsmonitor--daemon not supported on this platform	Another platform or build option	read
+missing	builtin/gc.c	failed to create temp xml file	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
+missing	builtin/gc.c	failed to open temporary file	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
+missing	builtin/gc.c	failed to write to '{}'	The text is short and goes to the buffer; errors come with fclose()	read
+missing	builtin/grep.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/grep.c	no threads support, ignoring --threads	Only in builds without threads	read
+missing	builtin/grep.c	no threads support, ignoring {}	Only in builds without threads	read
+missing	builtin/history.c	failed reading temporary index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/history.c	failed to begin ref transaction: {}	Cannot happen: ref_store_transaction_begin() never fails	read
+missing	builtin/history.c	failed to commit ref transaction: {}	Shared: in builtin/replay.rs	message_texts
+missing	builtin/history.c	failed to update ref '{}': {}	Shared: in builtin/replay.rs	read
+missing	builtin/history.c	unable to read index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/index-pack.c	confusion beyond insanity	Cannot happen: every delta is resolved at most once	read
+missing	builtin/index-pack.c	confusion beyond insanity in parse_pack_objects()	Cannot happen: every delta is resolved at most once	read
+missing	builtin/index-pack.c	no threads support, ignoring {}	Only in builds without threads	read
+missing	builtin/log.c	git show {}: bad file	Cannot happen: textconv_object() always returns a buffer	read
+missing	builtin/ls-files.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/merge-tree.c	{} is not a tree	Cannot happen: fill_tree_descriptor() dies itself	read
+missing	builtin/merge.c	could not read index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/mv.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/notes.c	failed to finalize notes merge	Cannot happen: notes_merge_commit() dies or returns 0	read
+missing	builtin/pack-objects.c	no threads support, ignoring --threads	Only in builds without threads	read
+missing	builtin/pack-objects.c	no threads support, ignoring {}	Only in builds without threads	read
+missing	builtin/pack-objects.c	unable to get type of object {}	Cannot happen: entries without a type are left out before	read
+missing	builtin/rebase.c	could not read index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/receive-pack.c	protocol error: got both push certificate and unsigned commands	Cannot happen: the pointer is always that to the end of the list	read
+missing	builtin/reflog.c	cannot start transaction: {}	Cannot happen: ref_store_transaction_begin() never fails	read
+missing	builtin/refs.c	reference does not exist	Shared: in builtin/show_ref.rs	message_texts
+missing	builtin/remote.c	Could not get fetch map for refspec {}	Cannot happen: get_fetch_map() dies or returns 0	read
+missing	builtin/repack.c	could not read the index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/replay.c	failed to begin ref transaction: {}	Cannot happen: ref_store_transaction_begin() never fails	read
+missing	builtin/repo.c	unable to get common directory	Cannot happen: a repository has one	read
+missing	builtin/repo.c	unable to get git directory	Cannot happen: a repository has one	read
+missing	builtin/reset.c	Failed to find tree of HEAD.	Cannot happen: fill_tree_descriptor() dies itself	read
+missing	builtin/reset.c	Failed to find tree of {}.	Cannot happen: fill_tree_descriptor() dies itself	read
+missing	builtin/reset.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/rev-parse.c	Could not read the index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/rm.c	git rm: unable to remove {}	Cannot happen: remove_file_from_index() always returns 0	read
+missing	builtin/rm.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/show-branch.c	cannot handle more than {} rev.	Cannot happen: append_ref() has the same limit	read
+missing	builtin/show-branch.c	cannot handle more than {} revs.	Cannot happen: append_ref() has the same limit	read
+missing	builtin/sparse-checkout.c	failed to open '{}'	Cannot happen: xfopen() dies itself	read
+missing	builtin/sparse-checkout.c	failed to read index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/sparse-checkout.c	unable to fdopen {}	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
+missing	builtin/stash.c	cannot read commit buffer for {}	Cannot happen: repo_get_commit_buffer() dies itself	read
+missing	builtin/submodule--helper.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/update-index.c	cache corrupted	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	builtin/update-index.c	git update-index: unable to remove {}	Cannot happen: remove_file_from_index() always returns 0	read
+missing	builtin/update-index.c	{}: cannot remove from the index	Cannot happen: remove_file_from_index() always returns 0	read
+missing	builtin/update-index.c	{}: not a blob in {} branch.	Cannot happen: the only caller passes no name of a branch	read
+missing	builtin/update-index.c	{}: not in {} branch.	Cannot happen: the only caller passes no name of a branch	read
+missing	builtin/update-ref.c	abort: extra input: {}	Cannot happen: a command without arguments is only found together with the end of the line	read
+missing	builtin/update-ref.c	commit: extra input: {}	Cannot happen: a command without arguments is only found together with the end of the line	read
+missing	builtin/update-ref.c	create {}: extra input: {}	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	create: missing <ref>	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	delete {}: extra input: {}	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	delete: missing <ref>	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	prepare: extra input: {}	Cannot happen: a command without arguments is only found together with the end of the line	read
+missing	builtin/update-ref.c	start: extra input: {}	Cannot happen: a command without arguments is only found together with the end of the line	read
+missing	builtin/update-ref.c	symref-create {}: extra input: {}	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	symref-create {}: missing <new-target>	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	symref-create: missing <ref>	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	symref-delete {}: extra input: {}	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	symref-delete: missing <ref>	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	symref-update {}: extra input: {}	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	symref-update {}: missing <new-target>	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	symref-update: missing <ref>	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	symref-verify {}: extra input: {}	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	symref-verify: missing <ref>	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	update {}: extra input: {}	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	update: missing <ref>	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	verify {}: extra input: {}	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	verify: missing <ref>	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	{} {}: invalid <new-oid>: {}	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	{} {}: invalid <old-oid>: {}	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	{} {}: unexpected end of input when reading <new-oid>	Put together from its parts, with the same text	message_texts
+missing	builtin/update-ref.c	{} {}: unexpected end of input when reading <old-oid>	Put together from its parts, with the same text	message_texts
+missing	builtin/url-parse.c	'{}' is not a URL; if you meant a local repository, use 'file:///{}'	Only for paths of Windows	read
+missing	builtin/write-tree.c	{}: error reading the index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	bundle.c	need a repository to verify a bundle	Cannot happen: every caller has one, and the command has the same check	read
+missing	chunk-format.c	invalid hash version	Cannot happen: only for values that the program does not use itself	read
+missing	commit-graph.c	unable to open commit-graph chain file	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
+missing	compat/fsmonitor/fsm-path-utils-darwin.c	closedir('{}') failed	Cannot happen: closedir() of an open directory	read
+missing	compat/terminal.c	Unexpected 0 read	Only on Windows	read
+missing	config.c	Support for '{}=auto' has been removed in Git 3.0	Another platform or build option	read
+missing	connect.c	unable to look up {} ({})	Another platform or build option	read
+missing	connect.c	unknown port {}	Another platform or build option	read
+missing	convert.c	illegal crlf_action {}	Cannot happen: only for values that the program does not use itself	read
+missing	convert.c	unexpected filter type	Cannot happen: only for values that the program does not use itself	read
+missing	daemon.c	--detach not supported on this platform	Another platform or build option	read
+missing	daemon.c	--user not supported on this platform	Another platform or build option	read
+missing	diffcore-rename.c	skipping rename detection, detected duplicate destination '{}'	Cannot happen: add_rename_dst() always returns 0	read
+missing	dir.c	index file corrupt in repo {}	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	exec-cmd.c	too many args to run {}	Cannot happen: no caller has that many	read
+missing	fetch-pack.c	git fetch-pack: fetch failed.	Cannot happen: get_pack() dies or returns 0	read
+missing	fsmonitor-settings.c	virtual repository '{}' is incompatible with fsmonitor	Only on Windows	read
+missing	git-zlib.c	deflate: out of memory	Without memory; the allocator ends the process	read
+missing	git-zlib.c	deflate: {} ({})	Put together from its parts, with the same text	read
+missing	git-zlib.c	deflateInit2: {} ({})	Put together from its parts, with the same text	read
+missing	git-zlib.c	deflateInit: {} ({})	Put together from its parts, with the same text	read
+missing	git-zlib.c	inflate: out of memory	Without memory; the allocator ends the process	read
+missing	git-zlib.c	inflate: {} ({})	Put together from its parts, with the same text	message_texts
+missing	git-zlib.c	inflateInit2: {} ({})	Put together from its parts, with the same text	read
+missing	git-zlib.c	inflateInit: {} ({})	Put together from its parts, with the same text	read
+missing	grep.c	Couldn't allocate PCRE2 general context	Without memory; the allocator ends the process	read
+missing	grep.c	Unexpected node type (internal error) {}	Cannot happen: only for values that the program does not use itself	read
+missing	grep.c	cannot use Perl-compatible regexes when not compiled with USE_LIBPCRE	Another platform or build option	read
+missing	http.c	Delegation control is not supported with cURL < 7.22.0	Another platform or build option	read
+missing	http.c	fd leakage in start: {}	Cannot happen: the field was set to -1 above	read
+missing	imap-send.c	--curl not supported in this build	Another platform or build option	read
+missing	imap-send.c	EVP_EncodeBlock error	In openssl.rs of githttp	read
+missing	imap-send.c	HMAC error	In openssl.rs of githttp	read
+missing	imap-send.c	IMAP error: sending CRAM-MD5 response failed	Put together from its parts, with the same text	read
+missing	imap-send.c	IMAP error: sending OAUTHBEARER response failed	Put together from its parts, with the same text	read
+missing	imap-send.c	IMAP error: sending PLAIN response failed	Put together from its parts, with the same text	read
+missing	imap-send.c	IMAP error: sending XOAUTH2 response failed	Put together from its parts, with the same text	read
+missing	imap-send.c	OAUTHBEARER: base64 encoding failed	Without memory; the allocator ends the process	read
+missing	imap-send.c	PLAIN: base64 encoding failed	Without memory; the allocator ends the process	read
+missing	imap-send.c	SSL_set_tlsext_host_name({}) failed.	In openssl.rs of githttp	read
+missing	imap-send.c	XOAUTH2: base64 encoding failed	Without memory; the allocator ends the process	read
+missing	imap-send.c	cannot get certificate common name	In openssl.rs of githttp	read
+missing	imap-send.c	cannot get certificate subject	In openssl.rs of githttp	read
+missing	imap-send.c	certificate owner '{}' does not match hostname '{}'	In openssl.rs of githttp	read
+missing	imap-send.c	invalid challenge {}	In openssl.rs of githttp	read
+missing	imap-send.c	unable to get peer certificate.	In openssl.rs of githttp	read
+missing	imap-send.c	unable to verify peer certificate	In openssl.rs of githttp	read
+missing	list-objects.c	bad blob object	Cannot happen: every caller has the object	read
+missing	list-objects.c	bad tree object	Cannot happen: every caller has the object	read
+missing	mailinfo.c	Detected mismatched boundaries, can't recover	Cannot happen, as the comment there says	read
+missing	merge.c	failed to read the cache	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	midx-write.c	unable to open multi-pack-index chain file	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
+missing	midx.c	multi-pack-index stores a 64-bit offset, but off_t is too small	Another platform or build option	read
+missing	name-hash.c	unable to create lazy_name thread: {}	There are only threads of the other kind (lazy_dir)	read
+missing	name-hash.c	unable to join lazy_name thread: {}	There are only threads of the other kind (lazy_dir)	read
+missing	notes-merge.c	Unknown strategy ({}).	Cannot happen: only for values that the program does not use itself	read
+missing	notes.c	Could not read {} for notes-index	Cannot happen: fill_tree_descriptor() dies itself	read
+missing	odb/source-files.c	unable to fdopen alternates lockfile	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
+missing	odb/source-files.c	unknown maintenance strategy '{}'	Cannot happen: only for values that the program does not use itself	read
+missing	packfile.c	empty data	Cannot happen: a file of the least size is mapped	read
+missing	packfile.c	offset before start of pack index for {} (corrupt index?)	Cannot happen: the offset is computed without a sign	read
+missing	packfile.c	pack too large for current definition of off_t in {}	Another platform or build option	read
+missing	pager.c	malformed build-time PAGER_ENV	PAGER_ENV is a constant here	read
+missing	path-walk.c	could not find tree {}	Cannot happen: a parsed commit has a tree object	read
+missing	path-walk.c	failed to find tag {}	Cannot happen: the object is known to be a tag	read
+missing	pseudo-merge.c	extended pseudo-merge lookup out-of-bounds ({} >= {})	Cannot happen: the only caller counts up to the number	read
+missing	read-cache.c	failed to convert to a sparse-index	Cannot happen: convert_to_sparse() always returns 0	read
+missing	read-cache.c	index entry path is too long ({} bytes)	In cache_entry.rs	read
+missing	read-cache.c	unable to join load_cache_entries thread: {}	The threads of Rust have no error code here; see error_formats.tsv	read
+missing	read-cache.c	unable to join load_index_extensions thread: {}	The threads of Rust have no error code here; see error_formats.tsv	read
+missing	refs.c	Using '{}' as the name for the initial branch since Git 3.0.\nIf you expected Git to create 'master', the just-created\nbranch can be renamed via this command:\n\n\tgit branch -m master\n	Another platform or build option	read
+missing	refs.c	could not delete refs directory: {}	Put together from its parts, with the same text	message_texts
+missing	refs.c	could not delete stub HEAD: {}	Put together from its parts, with the same text	read
+missing	refs.c	could not delete stub heads: {}	Put together from its parts, with the same text	message_texts
+missing	refs.c	could not retrieve `{}`	Cannot happen: repo_config_get_string() dies itself	read
+missing	refs/files-backend.c	cannot fdopen {} ({})	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
+missing	refs/files-backend.c	cannot update ref '{}': {}	Put together from its parts, with the same text	read
+missing	refs/files-backend.c	cannot update the ref '{}': {}	Put together from its parts, with the same text	message_texts
+missing	refs/files-backend.c	could not delete logs: {}	Put together from its parts, with the same text	message_texts
+missing	refs/files-backend.c	could not delete refs: {}	Put together from its parts, with the same text	message_texts
+missing	refs/files-backend.c	unable to append to '{}': {}	Put together from its parts, with the same text	message_texts
+missing	refs/files-backend.c	unable to copy logfile logs/{} to logs/	Put together from its parts, with the same text	message_texts
+missing	refs/files-backend.c	unable to create directory for '{}': {}	Put together from its parts, with the same text	message_texts
+missing	refs/files-backend.c	unable to fdopen {}: {}	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
+missing	refs/files-backend.c	unable to move logfile logs/{} to logs/	Put together from its parts, with the same text	message_texts
+missing	refs/files-backend.c	unable to resolve reference '{}': reference broken	Put together from its parts, with the same text	message_texts
+missing	refs/files-backend.c	unable to resolve reference '{}': {}	Put together from its parts, with the same text	message_texts
+missing	refs/files-backend.c	unable to restore logfile {} from logs/	Put together from its parts, with the same text	message_texts
+missing	refs/packed-backend.c	unable to fdopen packed-refs tempfile: {}	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
+missing	refs/reftable-backend.c	could not create iterator for worktree '{}'	Cannot happen: ref_iterator_for_stack() always returns one	read
+missing	refs/reftable-backend.c	reftable lock timeout cannot exceed {}	Only where long has 32 bits	read
+missing	repack-midx.c	could not open tempfile {} for writing	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
+missing	repack-midx.c	unable to open multi-pack-index chain file	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
+missing	repack-promisor.c	repack: Expecting full hex object ID lines only from pack-objects.	In repack.rs	read
+missing	repository.c	compatibility hash algorithm support requires Rust	Another platform or build option	read
+missing	rerere.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	reset.c	failed to find tree of {}	Cannot happen: fill_tree_descriptor() dies itself	read
+missing	revision.c	bad tree compare for commit {}	Cannot happen: only for values that the program does not use itself	read
+missing	scalar.c	not implemented	Only there for the linker	read
+missing	scalar.c	scalar run <task> [<enlistment>]\nTasks:\n	Put together from its parts, with the same text	read
+missing	sequencer.c	cannot get commit message for {}	Cannot happen: repo_get_commit_buffer() dies itself	read
+missing	sequencer.c	could not get commit message of '{}'	Cannot happen: repo_get_commit_buffer() dies itself	read
+missing	sequencer.c	could not read HEAD's commit message	Cannot happen: repo_get_commit_buffer() dies itself	read
+missing	sequencer.c	could not read commit message of {}	Cannot happen: repo_get_commit_buffer() dies itself	read
+missing	sequencer.c	could not read index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	sequencer.c	failed to find tree of {}	Cannot happen: fill_tree_descriptor() dies itself	read
+missing	sequencer.c	git {}: failed to read the index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	sequencer.c	unknown action: {}	Cannot happen: only for values that the program does not use itself	read
+missing	setup.c	problem with core.sharedRepository filemode value (0{}).\nThe owner of files must always have read and write permissions.	In config.rs	message_texts
+missing	shell.c	 should exist and have read and execute access.	Put together from its parts, with the same text	message_texts
+missing	shell.c	Interactive git shell is not enabled.\nhint: ~/	Put together from its parts, with the same text	message_texts
+missing	split-index.c	corrupt delete bitmap in link extension	Put together from its parts, with the same text	message_texts
+missing	split-index.c	corrupt replace bitmap in link extension	Put together from its parts, with the same text	read
+missing	strbuf.c	Out of memory, getdelim failed	Without memory; the allocator ends the process	read
+missing	strbuf.c	`pos + len' is too far after the end of the buffer	Cannot happen: a check of the arguments of strbuf_splice() and strbuf_insert()	read
+missing	strbuf.c	`pos' is too far after the end of the buffer	Cannot happen: a check of the arguments of strbuf_splice() and strbuf_insert()	read
+missing	strbuf.c	unable to format message: {}	Cannot happen: only for values that the program does not use itself	read
+missing	submodule.c	bad --ignore-submodules argument: {}	In diff/config.rs	message_texts
+missing	submodule.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
+missing	transport-helper.c	can't start thread for copying data	Only in builds without threads	read
+missing	transport-helper.c	{} process failed	Only in builds without threads	read
+missing	transport-helper.c	{} process failed to wait	Only in builds without threads	read
+missing	transport-helper.c	{} thread failed to join: {}	Cannot happen: the thread was started and is only joined once	read
+missing	tree-walk.c	too-short tree file	Cannot happen: decode_tree_entry() has checked the length	read
+missing	usage.c	error: unable to format message: {}\n	Cannot happen: only for values that the program does not use itself	read
+missing	worktree.c	Missing linked worktree name	Cannot happen: every caller has a name	read
+missing	wrapper.c	Out of memory, calloc failed	Without memory; the allocator ends the process	read
+missing	wrapper.c	Out of memory, realloc failed	Without memory; the allocator ends the process	read
+missing	wrapper.c	Out of memory, strdup failed	Without memory; the allocator ends the process	read
+missing	wrapper.c	attempting to mmap {} over limit {}	In mmap.rs	message_texts
+missing	wrapper.c	data too large to fit into virtual memory space	Without memory; the allocator ends the process	read
+missing	wrapper.c	unable to format message: {}	Cannot happen: only for values that the program does not use itself	read
+missing	wrapper.c	unable to unlink '{}': {}	In refs/files_backend.rs, its only user	message_texts
+untranslated	builtin/am.c	invalid Date line	Marked where the caller reports it	message_texts
+untranslated	builtin/am.c	invalid timestamp	Marked where the caller reports it	message_texts
+untranslated	builtin/am.c	invalid timezone offset	Marked where the caller reports it	message_texts
+untranslated	builtin/fast-export.c	none	Cannot happen: both files have a path	read
+untranslated	usage.c	error: 	A prefix of messages, see freport()	message_texts
+untranslated	usage.c	fatal: 	A prefix of messages, see freport()	message_texts
+untranslated	usage.c	usage: 	A prefix of messages, see freport()	message_texts
+untranslated	usage.c	warning: 	A prefix of messages, see freport()	message_texts
