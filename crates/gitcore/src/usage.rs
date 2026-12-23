@@ -195,7 +195,7 @@ thread_local! {
 /// format there cannot tell. It has to be untranslated.
 pub fn set_c_format(fmt: impl fmt::Display) {
     if trace2::is_enabled() {
-        NEXT_FMT.set(Some(fmt.to_string().into_bytes()));
+        NEXT_FMT.set(Some(recorded_format(&fmt.to_string(), false)));
     }
 }
 
