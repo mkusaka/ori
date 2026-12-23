@@ -880,7 +880,7 @@ impl FilesRefStore {
         let oldlog = self.reflog_path(refs, oldref);
         let newlog = self.reflog_path(refs, newref);
         let tmp_log = self.reflog_path(refs, TMP_RENAMED_LOG);
-        let (old, new, tmp) = (b(oldref), b(newref), b(TMP_RENAMED_LOG));
+        let (old, new) = (b(oldref), b(newref));
         let loginfo = lstat(&oldlog);
         let log = loginfo.is_some();
         if loginfo.is_some_and(|st| s_islnk(st.st_mode)) {
@@ -891,17 +891,19 @@ impl FilesRefStore {
             return error!(raw "refname {} not found", old);
         };
         if orig.flags & REF_ISSYMREF != 0 {
-            let what = if copy { "copying" } else { "renaming" };
-            return error!("refname {} is a symbolic ref, {} it is not supported", old, what);
+            if copy {
+                return error!(raw "refname {} is a symbolic ref, copying it is not supported", old);
+            }
+            return error!(raw "refname {} is a symbolic ref, renaming it is not supported", old);
         }
         if !refs_rename_ref_available(refs, oldref, newref) {
             return 1;
         }
         if !copy && log && rename(&oldlog, &tmp_log) != 0 {
-            return error!("unable to move logfile logs/{} to logs/{}: {}", old, tmp, strerror(errno()));
+            return error!(raw "unable to move logfile logs/{} to logs/refs/.tmp-renamed-log: {}", old, strerror(errno()));
         }
         if copy && log && !copy_file(refs.repo, &tmp_log, &oldlog, 0o644) {
-            return error!("unable to copy logfile logs/{} to logs/{}: {}", old, tmp, strerror(errno()));
+            return error!(raw "unable to copy logfile logs/{} to logs/refs/.tmp-renamed-log: {}", old, strerror(errno()));
         }
 
         let mut logmoved = false;
@@ -930,8 +932,11 @@ impl FilesRefStore {
             }
             logmoved = log;
             let Some(mut lock) = self.lock_ref_oid_basic(refs, newref, &mut err) else {
-                let what = if copy { "copy" } else { "rename" };
-                error!("unable to {} '{}' to '{}': {}", what, old, new, b(&err));
+                if copy {
+                    error!(raw "unable to copy '{}' to '{}': {}", old, new, b(&err));
+                } else {
+                    error!(raw "unable to rename '{}' to '{}': {}", old, new, b(&err));
+                }
                 return false;
             };
             lock.old_oid = orig.oid;
@@ -959,7 +964,7 @@ impl FilesRefStore {
             error!("unable to restore logfile {} from {}: {}", old, new, strerror(errno()));
         }
         if !logmoved && log && crate::wrapper::rename(&tmp_log, &oldlog) != 0 {
-            error!("unable to restore logfile {} from logs/{}: {}", old, tmp, strerror(errno()));
+            error!(raw "unable to restore logfile {} from logs/refs/.tmp-renamed-log: {}", old, strerror(errno()));
         }
         1
     }
@@ -1319,7 +1324,7 @@ impl FilesRefStore {
                 let (name, old_target) = (b(transaction.original_update_refname(idx)), b(old_target));
                 addf!(
                     *err,
-                    "cannot lock ref '{name}': expected symref with target '{old_target}': but is a regular ref"
+                    _("cannot lock ref '{name}': expected symref with target '{old_target}': but is a regular ref")
                 );
                 return Err(RefTransactionError::ExpectedSymref);
             }
@@ -1486,7 +1491,7 @@ impl FilesRefStore {
         if update.flags & REF_LOG_USE_PROVIDED_OIDS != 0 {
             const COMPLETE: u32 = REF_HAVE_OLD | REF_HAVE_NEW | REF_LOG_ONLY;
             if update.flags & COMPLETE != COMPLETE {
-                addf!(*err, "trying to write reflog for '{}' with incomplete values", b(&update.refname));
+                addf!(*err, _("trying to write reflog for '{}' with incomplete values"), b(&update.refname));
                 return Err(RefTransactionError::Generic);
             }
             old_oid = &update.old_oid;

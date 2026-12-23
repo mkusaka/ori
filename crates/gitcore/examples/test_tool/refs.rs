@@ -119,7 +119,7 @@ pub fn cmd_ref_store(args: &mut Vec<Vec<u8>>) -> i32 {
             if !err.is_empty() {
                 puts(&err);
             }
-            ret.map_or_else(|e| e as i32, |()| 0)
+            ret.map_or_else(|e| e.code(), |()| 0)
         }
         b"for-each-reflog" => refs.for_each_reflog(&mut |name| {
             puts(name);

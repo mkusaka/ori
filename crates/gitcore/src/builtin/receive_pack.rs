@@ -14,6 +14,7 @@ use crate::date::time_now;
 use crate::environment::{DEFAULT_ABBREV, get_git_namespace, git_default_config, strip_namespace};
 use crate::exec_cmd::setup_path;
 use crate::fsck::is_valid_msg_type;
+use crate::gettext::translated;
 use crate::gpg_interface::{SignatureCheck, parse_signed_buffer};
 use crate::hash::{HashAlgo, HashCtx, ObjectId};
 use crate::hex::{get_oid_hex, parse_oid_hex};
@@ -35,9 +36,9 @@ use crate::pkt_line::{
 };
 use crate::protocol::{ProtocolVersion, determine_protocol_version_server};
 use crate::refs::{
-    REF_ISSYMREF, REF_TRANSACTION_ALLOW_FAILURE, REFNAME_ALLOW_ONELEVEL, RefTransaction, RefTransactionError, RefValue,
-    Reference, RefsForEachRefOptions, check_refname_format, get_main_ref_store, hidden_refs_to_excludes,
-    parse_hide_refs_config, ref_is_hidden,
+    REF_ISSYMREF, REF_TRANSACTION_ALLOW_FAILURE, REFNAME_ALLOW_ONELEVEL, RefTransaction, RefValue, Reference,
+    RefsForEachRefOptions, check_refname_format, get_main_ref_store, hidden_refs_to_excludes, parse_hide_refs_config,
+    ref_is_hidden,
 };
 use crate::remote::RefPushReport;
 use crate::repository::{Repository, the_repository};
@@ -1153,7 +1154,7 @@ impl ReceivePack {
                 DenyAction::Refuse | DenyAction::Unconfigured => {
                     self.rp_error(format_args!("refusing to update checked out branch: {}", b(&name)));
                     if self.deny_current_branch == DenyAction::Unconfigured {
-                        self.rp_error(format_args!("{REFUSE_UNCONFIGURED_DENY_MSG}"));
+                        self.rp_error(format_args!("{}", translated(REFUSE_UNCONFIGURED_DENY_MSG)));
                     }
                     return Err("branch is currently checked out");
                 }
@@ -1179,7 +1180,7 @@ impl ReceivePack {
                     DenyAction::Warn => self.rp_warning(format_args!("deleting the current branch")),
                     DenyAction::Refuse | DenyAction::Unconfigured | DenyAction::UpdateInstead => {
                         if self.deny_delete_current == DenyAction::Unconfigured {
-                            self.rp_error(format_args!("{REFUSE_UNCONFIGURED_DENY_DELETE_CURRENT_MSG}"));
+                            self.rp_error(format_args!("{}", translated(REFUSE_UNCONFIGURED_DENY_DELETE_CURRENT_MSG)));
                         }
                         self.rp_error(format_args!("refusing to delete the current branch: {}", b(&name)));
                         return Err("deletion of the current branch prohibited");
@@ -1242,7 +1243,7 @@ impl ReceivePack {
             {
                 self.rp_error(format_args!("{}", b(&err)));
                 return Err(match tx_err {
-                    RefTransactionError::Generic => "failed to update ref",
+                    tx_err if tx_err.is_generic() => "failed to update ref",
                     tx_err => tx_err.msg(),
                 });
             }
@@ -1776,10 +1777,10 @@ pub fn cmd_receive_pack(
 
     parse_options(&mut args, prefix, &options, USAGE, 0);
     if args.len() > 1 {
-        usage_msg_opt(format_args!("too many arguments"), USAGE, &options);
+        usage_msg_opt(tr!("too many arguments"), USAGE, &options);
     }
     let Some(service_dir) = args.pop() else {
-        usage_msg_opt(format_args!("you must specify a directory"), USAGE, &options);
+        usage_msg_opt(tr!("you must specify a directory"), USAGE, &options);
     };
 
     let mut data = ReceivePack {

@@ -216,7 +216,7 @@ pub fn cmd_ls_tree(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo:
 
     let format = format.borrow();
     if format.is_some() && cmdmode != Mode::Default {
-        usage_msg_opt(format_args!("--format can't be combined with other format-altering options"), USAGE, &options);
+        usage_msg_opt(tr!("--format can't be combined with other format-altering options"), USAGE, &options);
     }
     if argc < 1 {
         usage_with_options(USAGE, &options);

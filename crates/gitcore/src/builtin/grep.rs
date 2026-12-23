@@ -2,8 +2,10 @@
 //!
 //! Copyright (c) 2006 Junio C Hamano
 //!
-//! Worker threads search, but only the main thread uses the repository: it reads
-//! objects, attributes and converted text before it hands out a source.
+//! Worker threads read and search files and objects. The main thread looks for
+//! them, and for their attributes; it also converts text. While there are
+//! workers, it takes the lock of the object database for all that uses this
+//! database, unless the function that it calls does so.
 
 use crate::abspath::{is_dir_sep, prefix_filename_except_for_dash};
 use crate::alloc::ObjectRef;
@@ -16,6 +18,7 @@ use crate::grep::*;
 use crate::hash::ObjectId;
 use crate::object::{ObjectArray, ObjectArrayEntry, ObjectType, s_isdir, s_isgitlink};
 use crate::object_name::{GET_OID_RECORD_PATH, get_oid_with_context};
+use crate::odb::{disable_obj_read_lock, enable_obj_read_lock, obj_read_lock, obj_read_unlock};
 use crate::oidset::OidSet;
 use crate::pager::{git_pager, setup_pager};
 use crate::parse_options::*;
@@ -139,6 +142,7 @@ impl Threads {
     fn start(opt: &mut GrepParams, num_threads: i32, skip_first_line: bool) -> Threads {
         let work = Work { todo: VecDeque::new(), started: 0, written: 0, all_work_added: false, skip_first_line };
         let shared = Arc::new(Shared { work: Mutex::new(work), cond_add: Condvar::new(), cond_write: Condvar::new() });
+        enable_obj_read_lock();
         compile_grep_patterns(opt);
         let start = |_| {
             let (shared, mut opt) = (shared.clone(), opt.clone());
@@ -166,7 +170,9 @@ impl Threads {
         // is no more work to do.
         self.shared.cond_add.notify_all();
         let hits = self.handles.into_iter().map(|thread| thread.join().unwrap_or_else(|_| BUG!("thread died")));
-        hits.fold(false, |hit, h| hit | h)
+        let hit = hits.fold(false, |hit, h| hit | h);
+        disable_obj_read_lock();
+        hit
     }
 }
 
@@ -269,13 +275,17 @@ impl Grep<'_> {
         if !is_submodule_active(superproject, path) {
             return false;
         }
-        let Some(subrepo) = Repository::submodule_init(superproject, path, Some(&superproject.null_oid())) else {
-            return false;
-        };
+        // Initializing the repository is not thread-safe either.
+        obj_read_lock();
+        let subrepo = Repository::submodule_init(superproject, path, Some(&superproject.null_oid()));
+        obj_read_unlock();
+        let Some(subrepo) = subrepo else { return false };
 
         // NEEDSWORK: when reading a submodule, the sparsity settings in the
         // superproject are incorrectly forgotten or misused.
+        obj_read_lock();
         repo_read_gitmodules(subrepo, false);
+        obj_read_unlock();
 
         // The copy shares nothing but the place of the output.
         let output = opt.output.take();
@@ -494,7 +504,10 @@ impl Grep<'_> {
 
         let mut hit = false;
         for entry in list {
-            let Some(real_obj) = deref_tag(opt.repo, Some(entry.item), None) else {
+            obj_read_lock();
+            let real_obj = deref_tag(opt.repo, Some(entry.item), None);
+            obj_read_unlock();
+            let Some(real_obj) = real_obj else {
                 match &entry.name {
                     Some(name) => die!("invalid object '{}' given.", b(name)),
                     None => die!("invalid object '{}' given.", entry.item.oid),
@@ -504,7 +517,9 @@ impl Grep<'_> {
             // load the gitmodules file for this rev
             if self.recurse_submodules {
                 opt.repo.submodule_cache.clear();
+                obj_read_lock();
                 gitmodules_config_oid(opt.repo, &real_obj.oid);
+                obj_read_unlock();
             }
             if self.grep_object(opt, real_obj, entry) {
                 hit = true;

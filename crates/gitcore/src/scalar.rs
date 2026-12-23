@@ -334,7 +334,7 @@ fn cmd_clone(mut args: Vec<Vec<u8>>) -> i32 {
             };
             (url, &name[sep + 1..])
         }
-        _ => usage_msg_opt(format_args!("You must specify a repository to clone."), &usage, &options),
+        _ => usage_msg_opt(tr!("You must specify a repository to clone."), &usage, &options),
     };
 
     if is_directory(enlistment) {
@@ -533,7 +533,7 @@ fn cmd_reconfigure(mut args: Vec<Vec<u8>>) -> i32 {
     }
 
     if !args.is_empty() {
-        usage_msg_opt(format_args!("--all or <enlistment>, but not both"), &usage, &options);
+        usage_msg_opt(tr!("--all or <enlistment>, but not both"), &usage, &options);
     }
 
     // Enable maintenance by default.

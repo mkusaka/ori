@@ -94,7 +94,13 @@ done
 # This one is a script in upstream, so it is not in the list of builtins.
 ln -f "$prefix/bin/git" "$prefix/libexec/git-core/git-submodule"
 "$prefix/bin/git" --list-cmds=builtins | while read -r name; do
-	ln -f "$prefix/bin/git" "$core/git-$name"
+	case $name in
+	# Not in BUILT_INS of upstream's Makefile, so only `git <name>` works.
+	merge-recursive-ours | merge-recursive-theirs | pickaxe | upload-archive--writer)
+		rm -f "$core/git-$name" ;;
+	*)
+		ln -f "$prefix/bin/git" "$core/git-$name" ;;
+	esac
 done
 
 # Programs that upstream has as shell scripts.

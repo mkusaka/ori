@@ -107,11 +107,25 @@ that borrows the lock.
 `die!`, `error!`, `warning!`, `usagef!`, `advise!` and their variants translate
 their format, as `die(_("..."))` does. If upstream has no `_()` there, write
 `die!(raw "...")`. Output is translated where upstream does it, never elsewhere:
-`printf!("{}", tr!("...", args))` for `printf(_("..."), args)`, `trn!` for
-`Q_()`, and `gettext()` for text from tables that are marked with `N_()`. The
-literal has to be upstream's, with `{}` for each conversion: a message that is
-put together from parts has no translation.
+`printf!(_("..."), args)` for `printf(_("..."), args)`, likewise in the other
+macros that take a format; `tr!("...", args)` where a text is needed, `trn!` for
+`Q_()`, and `gettext()` or `translated()` for text from tables that are marked
+with `N_()`. The literal has to be upstream's, with `{}` for each conversion: a
+message that is put together from parts has no translation. `printf_ln(_("x"))`
+adds the end of the line, so it is `printf!("{}\n", tr!("x"))` here.
+`die!(Q_(n, "...", "..."), args)` reports one of two messages, and
+`die!(_(TEXT))` one from a constant.
 `compat/check_translations.py --source <upstream's source>` compares the marks.
+
+trace2 records the C format of every error, "%d" and all. The macros only know
+the text around the arguments, so `gitmacros/src/formats.rs` has the formats
+that are not "%s" for each of them; the macros look them up when they are
+expanded. After a change of messages, run
+`compat/check_error_formats.py --source <upstream's source> --write`. It fails
+for messages that upstream does not have, unless `compat/error_formats.tsv`
+tells why. Call `set_c_format()` before the report if C puts the format
+together at run time, and use `report!()` where another function or thread
+reports the message.
 
 ## Shell scripts
 
@@ -180,7 +194,9 @@ failure does not count as passing because of such an error.
 * `compat/state/run.py` runs the unmodified upstream tests with both and
   compares the repositories after each test, all processes, their exit status
   and output; `compat/state/compare.py` shows the differences and
-  `compat/state/self_test.py` tests that each kind is found.
+  `compat/state/self_test.py` tests that each kind is found. git-gui, git-citool
+  and gitk are left out on both sides, because they open windows; the other programs that
+  only one side has are in the summary (see `compat/state/run.py`).
 * Never run a `*.setup` script by hand inside a checkout: it creates commits,
   branches and tags in whatever repository it finds. Use
   `d=$(mktemp -d) && cd "$d" && sh /absolute/path`.

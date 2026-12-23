@@ -11,7 +11,7 @@ use crate::stdio::{Stream, exit, flush_stdout};
 use crate::strbuf;
 use crate::tempfile::register_tempfile;
 use crate::unix_socket::{UnixStreamListenOpts, unix_stream_listen};
-use crate::usage::{b, errno};
+use crate::usage::{b, errno, set_c_format};
 use crate::wrapper::{chdir, close, mkdir, open, stat};
 use std::cell::Cell;
 
@@ -81,6 +81,7 @@ impl Cache {
         let line = self.item.split(|&c| c == 0).next().unwrap_or_default();
         let value = line.strip_prefix(key.as_bytes()).and_then(|rest| rest.strip_prefix(b"="));
         if value.is_none() {
+            set_c_format(format_args!("client sent bogus {key} line: %s"));
             error!("client sent bogus {} line: {}", key, b(line));
         }
         value.map(<[u8]>::to_vec)

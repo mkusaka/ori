@@ -43,26 +43,27 @@ fn add_submodule(add_data: &AddData) {
         if !is_nonbare_repository_dir(sm_path) {
             die!("'{}' already exists and is not a valid git repo", b(sm_path));
         }
-        printf!("Adding existing repo at '{}' to the index\n", b(sm_path));
+        printf!(_("Adding existing repo at '{}' to the index\n"), b(sm_path));
         return;
     }
 
     let submod_gitdir = submodule_name_to_gitdir(the_repository(), &add_data.sm_name);
     if is_directory(&submod_gitdir) {
         if !add_data.force {
-            let mut msg = xstrfmt!("A git directory for '{}' is found locally with remote(s):\n", b(&add_data.sm_name));
+            let mut msg =
+                xstrfmt!(_("A git directory for '{}' is found locally with remote(s):\n"), b(&add_data.sm_name));
             append_fetch_remotes(&mut msg, &submod_gitdir);
             addf!(
                 msg,
-                "If you want to reuse this local git directory instead of cloning again from\n\
+                _("If you want to reuse this local git directory instead of cloning again from\n\
                  \x20 {}\n\
                  use the '--force' option. If the local git directory is not the correct repo\n\
-                 or you are unsure what this means choose another name with the '--name' option.",
+                 or you are unsure what this means choose another name with the '--name' option."),
                 b(&add_data.realrepo)
             );
             die!("{}", b(&msg));
         }
-        printf!("Reactivating local git directory for submodule '{}'\n", b(&add_data.sm_name));
+        printf!(_("Reactivating local git directory for submodule '{}'\n"), b(&add_data.sm_name));
     }
 
     clone_submodule(&mut ModuleCloneData {

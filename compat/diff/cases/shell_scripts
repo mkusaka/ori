@@ -1,0 +1,26 @@
+# Commands that are shell scripts of upstream and programs of ori: what hooks, filters and other commands get from them.
+cd top; git checkout -q x; git merge -s resolve -m r y; echo "=$?"; cat ../../home/seen
+cd top; git checkout -q edit1; git merge -s resolve -m r edit9; echo "=$?"; cat ../../home/seen
+cd top; git checkout -q edit9; git merge -s resolve -m r clash; echo "=$?"; cat ../../home/seen; git status --short; git diff | sed 's/_file_.*/_file_X/'
+cd top; git checkout -q x; git merge -m o y z; echo "=$?"; cat ../../home/seen
+cd top; git checkout -q x; git merge -m o edit9 edit1; echo "=$?"; cat ../../home/seen; git merge -m o clash y; echo "=$?"; git status --short
+cd top/d; git checkout -q x; git -c core.hooksPath=/dev/null merge -s resolve -m r y; echo "=$?"; cat ../../../home/seen
+cd top; git checkout -q edit1; GIT_DIR=.git GIT_WORK_TREE=. git merge -s resolve -m r edit9; echo "=$?"; cat ../../home/seen
+cd top; git submodule foreach '"$HOME/env" x $sm_path $name $displaypath $sha1 $toplevel'; cat ../../home/seen
+cd top/d; git submodule foreach --recursive 'env | grep "^GIT_PREFIX"; "$HOME/env"'; cat ../../../home/seen
+cd top; rm -rf m; git submodule update --checkout; cat ../../home/seen; git submodule status
+cd top; GIT_INDEX_FILE=.git/other git submodule update --init; cat ../../home/seen
+cd top; git clone -q --recurse-submodules . ../c; cat ../../home/seen
+cd top; git submodule--helper update; git submodule update --merge; git submodule update --rebase; git submodule deinit -f m; cat ../../home/seen
+cd top; ln -s "$PWD" ../link; cd ../link; export CDPATH=/; git submodule foreach '"$HOME/env"'; git merge -s resolve -m r edit1; cat ../../home/seen
+cd top; ln -s "$PWD" ../link; cd ../link/d; env -u PWD -u OLDPWD git submodule foreach '"$HOME/env"'; cat ../../../home/seen; git submodule --quiet add ../../sub n; git config -f ../.gitmodules -l; cat ../n/.git
+cd top; ln -s "$PWD" ../link; cd ../link; OLDPWD=/ git submodule update --init; GIT_INTERNAL_GETTEXT_TEST_FALLBACKS=1 git submodule foreach '"$HOME/env"'; cat ../../home/seen
+# Words of arguments that the scripts do not quote.
+cd top; git checkout -q x; b=$(git merge-base x y); git merge-resolve $b -- HEAD y; echo "=$?"; git merge-resolve "$b $b" -- HEAD y; echo "=$?"; git merge-resolve $b -- HEAD "y z"; echo "=$?"; git merge-resolve '' -- HEAD y; echo "=$?"; git merge-resolve -- HEAD y; echo "=$?"
+cd top; git checkout -q x; b=$(git merge-base x y); git merge-octopus $b -- HEAD "y z"; echo "=$?"; git merge-octopus $b -- HEAD y ''; echo "=$?"; git merge-octopus $b -- 'HEAD x' y z; echo "=$?"; git merge-octopus $b -- HEAD y "$(printf 'z\t')"; echo "=$?"
+cd top; git checkout -q x; : >y; b=$(git merge-base x y --); git merge-resolve $b -- HEAD '[y]'; echo "=$?"; git merge-octopus $b -- HEAD '[xy]' z; echo "=$?"; git merge-octopus $b -- HEAD '?' z; echo "=$?"
+cd top; git merge-one-file -h; echo "=$?"; git merge-resolve -h; echo "=$?"; git merge-octopus -h; echo "=$?"; git merge-one-file; echo "=$?"; git merge-one-file 1 2 3 4 5 6 7; echo "=$?"; cd .git; git merge-one-file 1 2 3 4 5 6 7; echo "=$?"; git merge-resolve a -- b c; echo "=$?"
+cd top/d; git merge-resolve main -- HEAD x; echo "=$?"; git merge-octopus main -- HEAD x y; echo "=$?"; cd ../..; git merge-resolve a -- b c; echo "=$?"
+cd top; git checkout -q edit9; echo dirty >>keep; git add keep; git merge-resolve main -- HEAD x; echo "=$?"; git merge-octopus main -- HEAD x y; echo "=$?"
+# A git in PATH that is not ours is not used by them, only by what asks for it.
+cd top; mkdir ../bin; printf '#!/bin/sh\necho fake "$@" >&2\nexit 9\n' >../bin/git; chmod +x ../bin/git; r=$(command -v git); PATH=$PWD/../bin:$PATH; "$r" checkout -q x; "$r" merge -s resolve -m r y; echo "=$?"; "$r" submodule status; "$r" submodule foreach git status; echo "=$?"

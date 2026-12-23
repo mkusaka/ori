@@ -10,7 +10,8 @@ sooner or later. The messages of the server go to $WIRE.err, its status to
 $WIRE.status, which is written last and also says if EDIT did not apply.
 
 EDIT is "UNIT:ACTION". The unit is a pkt-line, by its number from 0 or by the
-/bytes/ that it contains, or a piece of the raw data after them. The actions, where
+/bytes/ that it contains; the first 200 bytes of raw data after them, such as a pack
+without a side-band, are a unit, too. The actions, where
 \\n, \\0 and \\xHH stand for bytes:
 
   cut        ends before the unit          half       ends in the middle of it
@@ -49,7 +50,7 @@ class Edit:
     """Changes one direction of a conversation."""
 
     def __init__(self, text):
-        self.ended, self.raw, self.number, self.rest = False, False, 0, b""
+        self.ended, self.raw, self.begun, self.number, self.rest = False, False, False, 0, b""
         self.stop = text.endswith("!")
         self.unit, _, action = text.rstrip("!").partition(":")
         self.action, _, self.value = action.partition("=")
@@ -61,7 +62,11 @@ class Edit:
         while self.rest:
             if not self.raw and len(self.rest) >= 4 and not HEX.match(self.rest):
                 self.raw = True
+            if self.raw and not self.begun and len(self.rest) < 200 and not last:
+                return
             size = len(self.rest) if self.raw or last else 4
+            if self.raw and not self.begun:
+                self.begun, size = True, min(size, 200)
             if not self.raw and len(self.rest) >= 4:
                 size = min(max(int(self.rest[:4], 16), 4), max(size, 4) if last else 1 << 17)
             if len(self.rest) < size or not self.raw and len(self.rest) < 4 and not last:

@@ -1,16 +1,22 @@
 //! Buffered streams with C stdio semantics, plus `exit()`/`atexit()`.
 //!
 //! Upstream relies on stdio details (full buffering unless a terminal, sticky
-//! error flags, flushing at exit), so they are modelled explicitly here.
+//! error flags, flushing at exit), so they are modelled explicitly here. The
+//! buffers have the size that the C library of the system gives them, and are
+//! written at the same moments: otherwise errors would appear at other places,
+//! where nobody looks for them.
 
-use crate::usage::{errno, set_errno};
-use crate::wrapper::{write_in_full, xread};
+use crate::usage::{errno, push_decoded, set_errno};
+use crate::wrapper::{fstat, write_in_full, xread, xwrite};
 use crate::{trace2, usage};
 use std::fmt;
 use std::panic::Location;
 use std::sync::{Mutex, MutexGuard};
 
-const BUFSZ: usize = 8192;
+/// Whether the C library is that of BSD rather than that of GNU.
+const BSD: bool = cfg!(target_vendor = "apple");
+/// `BUFSIZ`, for descriptors whose status is unknown.
+const BUFSZ: usize = if BSD { 1024 } else { 8192 };
 
 /// The subset of C's `FILE` that Git uses. Closes its descriptor on drop.
 #[derive(Debug)]
@@ -19,10 +25,11 @@ pub struct Stream {
     rbuf: Vec<u8>,
     rpos: usize,
     wbuf: Vec<u8>,
-    line_buffered: Option<bool>,
+    /// The size of the buffers, 0 before the first use.
+    size: usize,
+    line_buffered: bool,
     eof: bool,
-    /// `errno` of the first failure, or 0.
-    err: i32,
+    failed: bool,
     owned: bool,
     unbuffered: bool,
 }
@@ -30,17 +37,9 @@ pub struct Stream {
 impl Stream {
     /// `fdopen()`: takes ownership of `fd`.
     pub const fn from_fd(fd: i32) -> Stream {
-        Stream {
-            fd,
-            rbuf: Vec::new(),
-            rpos: 0,
-            wbuf: Vec::new(),
-            line_buffered: Some(false),
-            eof: false,
-            err: 0,
-            owned: true,
-            unbuffered: false,
-        }
+        let mut stream = Stream::standard(fd);
+        stream.owned = true;
+        stream
     }
 
     const fn standard(fd: i32) -> Stream {
@@ -49,9 +48,10 @@ impl Stream {
             rbuf: Vec::new(),
             rpos: 0,
             wbuf: Vec::new(),
-            line_buffered: None,
+            size: 0,
+            line_buffered: false,
             eof: false,
-            err: 0,
+            failed: false,
             owned: false,
             unbuffered: false,
         }
@@ -75,11 +75,33 @@ impl Stream {
     }
 
     pub fn error(&self) -> bool {
-        self.err != 0
+        self.failed
     }
 
     pub fn eof(&self) -> bool {
         self.eof
+    }
+
+    /// Determines the size of the buffers before the first use, like
+    /// `__smakebuf()` of BSD and `_IO_file_doallocate()` of GNU.
+    fn allocate(&mut self) {
+        if self.size != 0 {
+            return;
+        }
+        let saved = errno();
+        let st = fstat(self.fd);
+        self.size = st.as_ref().map_or(0, |st| st.st_blksize as usize);
+        if self.size == 0 {
+            self.size = BUFSZ;
+        }
+        // SAFETY: isatty only inspects the descriptor.
+        if st.is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFCHR) && unsafe { libc::isatty(self.fd) } == 1 {
+            self.line_buffered = true;
+            if BSD {
+                self.size = 4096;
+            }
+        }
+        set_errno(saved);
     }
 
     fn fill(&mut self) -> bool {
@@ -89,13 +111,14 @@ impl Stream {
         if self.eof {
             return false;
         }
-        self.rbuf.resize(if self.unbuffered { 1 } else { BUFSZ }, 0);
+        self.allocate();
+        self.rbuf.resize(if self.unbuffered { 1 } else { self.size }, 0);
         self.rpos = 0;
         let n = xread(self.fd, &mut self.rbuf);
         self.rbuf.truncate(n.max(0) as usize);
         match n {
             0 => self.eof = true,
-            n if n < 0 => self.err = errno(),
+            n if n < 0 => self.failed = true,
             _ => return true,
         }
         false
@@ -137,7 +160,22 @@ impl Stream {
     /// `fread()`: short only at end of file or on error.
     pub fn read(&mut self, buf: &mut [u8]) -> usize {
         let mut done = 0;
-        while done < buf.len() && self.fill() {
+        while done < buf.len() {
+            // A request that is not smaller than the buffer goes past it.
+            if self.rpos == self.rbuf.len() && !self.eof && self.size != 0 && buf.len() - done >= self.size {
+                match xread(self.fd, &mut buf[done..]) {
+                    0 => self.eof = true,
+                    n if n < 0 => self.failed = true,
+                    n => {
+                        done += n as usize;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if !self.fill() {
+                break;
+            }
             let n = (self.rbuf.len() - self.rpos).min(buf.len() - done);
             buf[done..done + n].copy_from_slice(&self.rbuf[self.rpos..self.rpos + n]);
             self.rpos += n;
@@ -148,87 +186,152 @@ impl Stream {
 
     /// Whether it is a terminal, unless something else was set.
     pub fn is_line_buffered(&mut self) -> bool {
-        let fd = self.fd;
-        *self.line_buffered.get_or_insert_with(|| {
-            let saved = errno();
-            // SAFETY: isatty only inspects the descriptor.
-            let tty = unsafe { libc::isatty(fd) } == 1;
-            set_errno(saved);
-            tty
+        self.allocate();
+        self.line_buffered
+    }
+
+    /// `fwrite()`: false if not everything was written or could be kept in the
+    /// buffer, which also sets the error flag.
+    fn put(&mut self, data: &[u8]) -> bool {
+        // Usually it just fits.
+        if !self.line_buffered && !self.wbuf.is_empty() && data.len() <= self.size - self.wbuf.len() {
+            self.wbuf.extend_from_slice(data);
+            return true;
+        }
+        if BSD { self.write_bsd(data) } else { self.write_gnu(data) }
+    }
+
+    /// `__sfvwrite()`
+    fn write_bsd(&mut self, data: &[u8]) -> bool {
+        self.allocate();
+        if !self.line_buffered {
+            return self.put_bsd(data);
+        }
+        data.split_inclusive(|&c| c == b'\n').all(|line| self.put_bsd(line) && (!line.ends_with(b"\n") || self.flush()))
+    }
+
+    fn put_bsd(&mut self, mut data: &[u8]) -> bool {
+        while !data.is_empty() {
+            let space = self.size - self.wbuf.len();
+            if !self.wbuf.is_empty() && data.len() > space {
+                // Fill the buffer and flush it.
+                let (head, rest) = data.split_at(space);
+                self.wbuf.extend_from_slice(head);
+                if !self.flush() {
+                    return false;
+                }
+                data = rest;
+            } else if data.len() >= self.size {
+                // Whole blocks go out directly.
+                let blocks = if self.line_buffered { 1 } else { data.len() / self.size };
+                let n = xwrite(self.fd, &data[..blocks * self.size]);
+                if n <= 0 {
+                    self.failed = true;
+                    return false;
+                }
+                data = &data[n as usize..];
+            } else {
+                self.wbuf.extend_from_slice(data);
+                break;
+            }
+        }
+        true
+    }
+
+    /// `_IO_new_file_xsputn()`
+    fn write_gnu(&mut self, data: &[u8]) -> bool {
+        // There is no space before the first write.
+        let mut count = self.size - self.wbuf.len();
+        let mut must_flush = false;
+        if self.line_buffered
+            && count >= data.len()
+            && let Some(i) = data.iter().rposition(|&c| c == b'\n')
+        {
+            count = i + 1;
+            must_flush = true;
+        }
+        let (head, rest) = data.split_at(count.min(data.len()));
+        self.wbuf.extend_from_slice(head);
+        if rest.is_empty() && !must_flush {
+            return true;
+        }
+        self.allocate();
+        if !self.flush() {
+            return false;
+        }
+        // Try to maintain alignment: write a whole number of blocks.
+        let (blocks, rest) = rest.split_at(rest.len() / self.size * self.size);
+        if !blocks.is_empty() && !write_in_full(self.fd, blocks) {
+            self.failed = true;
+            return false;
+        }
+        if !self.line_buffered {
+            self.wbuf.extend_from_slice(rest);
+            return true;
+        }
+        rest.split_inclusive(|&c| c == b'\n').all(|line| {
+            self.wbuf.extend_from_slice(line);
+            !line.ends_with(b"\n") || self.flush()
         })
     }
 
-    pub fn write(&mut self, mut data: &[u8]) {
-        if self.is_line_buffered() && data.contains(&b'\n') {
-            self.wbuf.extend_from_slice(data);
-            self.flush();
-            return;
-        }
-        if self.wbuf.len() + data.len() >= BUFSZ {
-            // Only whole blocks go out: writes that end within a page are slow.
-            if !self.wbuf.is_empty() {
-                let (head, rest) = data.split_at(BUFSZ - self.wbuf.len());
-                self.wbuf.extend_from_slice(head);
-                self.flush();
-                data = rest;
-            }
-            let (blocks, rest) = data.split_at(data.len() / BUFSZ * BUFSZ);
-            if !blocks.is_empty() {
-                self.write_out(blocks);
-            }
-            data = rest;
-        }
-        self.wbuf.extend_from_slice(data);
+    /// `fwrite()`; [`Self::error`] tells whether it failed.
+    pub fn write(&mut self, data: &[u8]) {
+        self.put(data);
     }
 
     pub fn putc(&mut self, c: u8) {
-        self.write(&[c]);
+        self.put(&[c]);
     }
 
+    /// `fprintf()`; [`Self::error`] tells whether it failed.
     pub fn printf(&mut self, args: fmt::Arguments<'_>) {
-        let start = self.wbuf.len();
-        crate::strbuf::addf(&mut self.wbuf, args);
-        if self.wbuf.len() >= BUFSZ || self.is_line_buffered() {
-            let new = self.wbuf.split_off(start);
-            self.write(&new);
-        }
+        // Like vfprintf(), writes each piece on its own up to the first failure.
+        let _ = fmt::write(self, args);
     }
 
-    fn write_out(&mut self, data: &[u8]) -> bool {
-        let ok = write_in_full(self.fd, data);
-        if !ok && self.err == 0 {
-            self.err = errno();
-        }
-        ok
-    }
-
-    /// `fflush()`: returns false on error, which also sticks to the stream.
+    /// `fflush()`: false on an error, which also sets the error flag.
     pub fn flush(&mut self) -> bool {
-        if self.wbuf.is_empty() {
-            return true;
+        let mut done = 0;
+        while done < self.wbuf.len() {
+            let n = xwrite(self.fd, &self.wbuf[done..]);
+            if n <= 0 {
+                self.failed = true;
+                // BSD keeps what is left for the next try.
+                self.wbuf.drain(..if BSD { done } else { self.wbuf.len() });
+                return false;
+            }
+            done += n as usize;
         }
-        let mut data = std::mem::take(&mut self.wbuf);
-        let ok = self.write_out(&data);
-        data.clear();
-        self.wbuf = data;
-        ok
+        self.wbuf.clear();
+        true
     }
 
-    /// `fclose()`: false if flushing or closing failed. After a write that failed, macOS keeps
-    /// the data and fails again here, while glibc has dropped it, and only `error()` tells.
+    /// `fclose()`: false if flushing or closing fails. An earlier error only
+    /// shows in [`Self::error`].
     pub fn close(mut self) -> bool {
-        let pending = if cfg!(target_os = "macos") { self.err } else { 0 };
         let flushed = self.flush();
         let saved = errno();
         self.owned = false;
         // SAFETY: the stream owned this descriptor and forgets it here.
         let closed = unsafe { libc::close(self.fd) } == 0;
-        if !flushed {
+        if closed {
             set_errno(saved);
-        } else if closed && pending != 0 {
-            set_errno(pending);
         }
-        flushed && closed && pending == 0
+        flushed && closed
+    }
+}
+
+impl fmt::Write for Stream {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let ok = if s.is_ascii() {
+            self.put(s.as_bytes())
+        } else {
+            let mut raw = Vec::with_capacity(s.len());
+            push_decoded(&mut raw, s);
+            self.put(&raw)
+        };
+        if ok { Ok(()) } else { Err(fmt::Error) }
     }
 }
 
@@ -257,7 +360,7 @@ pub fn stdout() -> MutexGuard<'static, Stream> {
 /// at once.
 pub fn stderr() -> Stream {
     let mut stream = Stream::standard(2);
-    stream.line_buffered = Some(true);
+    stream.line_buffered = true;
     stream
 }
 
@@ -285,12 +388,12 @@ pub fn eprint_fmt(args: fmt::Arguments<'_>) {
 /// `printf()` to the buffered standard output.
 #[macro_export]
 macro_rules! printf {
-    ($($a:tt)*) => { $crate::stdio::stdout().printf(format_args!($($a)*)) };
+    ($($a:tt)*) => { $crate::stdio::stdout().printf($crate::fmt!($($a)*)) };
 }
 /// `fprintf(stderr, ...)`.
 #[macro_export]
 macro_rules! eprintf {
-    ($($a:tt)*) => { $crate::stdio::eprint_fmt(format_args!($($a)*)) };
+    ($($a:tt)*) => { $crate::stdio::eprint_fmt($crate::fmt!($($a)*)) };
 }
 
 static ATEXIT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
@@ -335,7 +438,75 @@ pub fn exit(code: i32) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempfile::mks_tempfile_tsm;
+    use crate::wrapper::{close, open};
 
+    /// The size of the file after each step; `None` flushes.
+    fn sizes(put: fn(&mut Stream, &[u8]) -> bool, line_buffered: bool, steps: &[Option<&[u8]>]) -> Vec<i64> {
+        let temp = mks_tempfile_tsm(b"stdio-XXXXXX", 0, 0o600).unwrap();
+        let mut stream = Stream::standard(temp.fd());
+        (stream.size, stream.line_buffered) = (16, line_buffered);
+        let step = |data: &Option<&[u8]>| -> i64 {
+            assert!(if let Some(data) = data { put(&mut stream, data) } else { stream.flush() });
+            fstat(temp.fd()).unwrap().st_size
+        };
+        steps.iter().map(step).collect()
+    }
+
+    // What programs in C do on macOS with a buffer of 4096 bytes; the values for GNU are from its source.
+    #[test]
+    fn full_buffering() {
+        let data = [b'x'; 100];
+        let n = |n: usize| Some(&data[..n]);
+        assert_eq!(sizes(Stream::put_bsd, false, &[n(15), n(1), n(1), None]), [0, 0, 16, 17]);
+        assert_eq!(sizes(Stream::put_bsd, false, &[n(16), n(1), None]), [16, 16, 17]);
+        assert_eq!(sizes(Stream::put_bsd, false, &[n(3), n(35), n(1), None]), [0, 32, 32, 39]);
+        assert_eq!(sizes(Stream::put_bsd, false, &[n(100), n(12), n(1)]), [96, 96, 112]);
+        assert_eq!(sizes(Stream::write_gnu, false, &[n(15), n(1), n(1), None]), [0, 0, 16, 17]);
+        assert_eq!(sizes(Stream::write_gnu, false, &[n(3), n(35), n(1), None]), [0, 32, 32, 39]);
+    }
+
+    #[test]
+    fn line_buffering() {
+        let steps: [Option<&[u8]>; 4] = [Some(b"abc"), Some(b"de\nfg"), Some(b"h\ni\nj"), Some(b"0123456789abcdefgh")];
+        assert_eq!(sizes(Stream::write_bsd, true, &steps), [0, 6, 12, 28]);
+        assert_eq!(sizes(Stream::write_gnu, true, &steps), [0, 6, 12, 28]);
+    }
+
+    #[test]
+    fn errors() {
+        // Nothing can be written to it.
+        let fd = open(b"/dev/null", libc::O_RDONLY, 0);
+        let mut stream = Stream::from_fd(fd);
+        stream.size = 16;
+        stream.write(b"0123456789");
+        assert!(!stream.error());
+        stream.write(b"0123456789");
+        assert!(stream.error());
+        // BSD tries again, GNU has dropped the data.
+        assert_eq!(stream.close(), !BSD);
+
+        let mut stream = Stream::from_fd(open(b"/dev/null", libc::O_RDONLY, 0));
+        stream.size = 16;
+        stream.write(&[b'x'; 16]);
+        // The earlier error does not show here.
+        assert!(stream.error() && stream.close());
+
+        let fd = open(b"/dev/null", libc::O_RDONLY, 0);
+        let stream = Stream::from_fd(fd);
+        close(fd);
+        assert!(!stream.close());
+    }
+
+    #[test]
+    fn size_of_the_buffer() {
+        let mut stream = Stream::from_fd(open(b"/dev/null", libc::O_WRONLY, 0));
+        assert!(!stream.is_line_buffered());
+        assert_eq!(stream.size as i64, i64::from(fstat(stream.fd).unwrap().st_blksize));
+        let mut stream = Stream::standard(-1);
+        stream.allocate();
+        assert_eq!(stream.size, BUFSZ);
+    }
     #[test]
     fn close_after_a_failed_flush() {
         let mut fds = [0; 2];
@@ -348,7 +519,6 @@ mod tests {
         let mut stream = Stream::from_fd(fds[1]);
         stream.write(b"nobody reads this\n");
         assert!(!stream.flush() && errno() == libc::EPIPE && stream.error());
-        // As a program in C does with the library of the system.
-        assert_eq!(stream.close(), !cfg!(target_os = "macos"));
+        assert_eq!(stream.close(), !BSD);
     }
 }

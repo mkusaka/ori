@@ -33,7 +33,7 @@ use crate::setup::{have_repository, setup_work_tree};
 use crate::stdio::Stream;
 use crate::strbuf;
 use crate::strmap::StrMap;
-use crate::usage::b;
+use crate::usage::{b, set_c_format};
 use crate::wrapper::{
     getenv, git_mkdtemp, lstat, mkdir, open, s_islnk, s_isreg, setenv, stat, symlink, unlink, write_file_buf,
 };
@@ -79,6 +79,7 @@ fn parse_index_info(repo: &'static Repository, line: &[u8]) -> Option<IndexInfo>
         if p.first() == Some(&c) {
             return Some(&p[1..]);
         }
+        set_c_format(format_args!("expected '{}', got '%c'", char::from(c)));
         error!("expected '{}', got '{}'", char::from(c), b(p.get(..1).unwrap_or_default()));
         None
     }
@@ -314,7 +315,7 @@ fn run_dir_diff(
     while strbuf::getdelim(&mut info, &mut fp, 0) {
         if info.starts_with(b"::") {
             die!(
-                "combined diff formats ('-c' and '--cc') are not supported in\n\
+                raw "combined diff formats ('-c' and '--cc') are not supported in\n\
                  directory diff mode ('-d' and '--dir-diff')."
             );
         }

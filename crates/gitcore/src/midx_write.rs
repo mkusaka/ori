@@ -4,6 +4,7 @@ use crate::alloc::CommitRef;
 use crate::chunk_format::{ChunkWriter, oid_version};
 use crate::csum_file::{CSUM_FSYNC, CSUM_HASH_IN_STREAM, Hashfile};
 use crate::environment::FSYNC_COMPONENT_PACK_METADATA;
+use crate::gettext::Translated;
 use crate::hash::{HashAlgo, ObjectId};
 use crate::hash_lookup::oid_pos;
 use crate::hex::parse_oid_hex;
@@ -753,8 +754,8 @@ fn write_midx_with_context<'a>(
 
     let start_pack = ctx.info.len() as u32;
 
-    let mut progress: Option<Progress> =
-        (opts.flags & MIDX_PROGRESS != 0).then(|| start_delayed_progress(r, "Adding packfiles to multi-pack-index", 0));
+    let mut progress: Option<Progress> = (opts.flags & MIDX_PROGRESS != 0)
+        .then(|| start_delayed_progress(r, tr!("Adding packfiles to multi-pack-index"), 0));
     if compact {
         let bitmap_order =
             opts.preferred_pack_name.is_some() || opts.flags & (MIDX_WRITE_REV_INDEX | MIDX_WRITE_BITMAP) != 0;
@@ -1219,9 +1220,11 @@ pub fn expire_midx_packs(source: &'static OdbSourcePacked, flags: u32) -> i32 {
         die!("cannot expire packs from an incremental multi-pack-index");
     }
 
-    let start = |title, total| (flags & MIDX_PROGRESS != 0).then(|| start_delayed_progress(r, title, u64::from(total)));
+    let start = |title: Translated, total| {
+        (flags & MIDX_PROGRESS != 0).then(|| start_delayed_progress(r, title, u64::from(total)))
+    };
     let mut count = vec![0u32; m.num_packs as usize];
-    let mut progress = start("Counting referenced objects", m.num_objects);
+    let mut progress = start(tr!("Counting referenced objects"), m.num_objects);
     for i in 0..m.num_objects {
         count[m.nth_midxed_pack_int_id(i) as usize] += 1;
         if let Some(progress) = &mut progress {
@@ -1233,7 +1236,7 @@ pub fn expire_midx_packs(source: &'static OdbSourcePacked, flags: u32) -> i32 {
     }
 
     let mut packs_to_drop: StringList = StringList::new();
-    let mut progress = start("Finding and deleting unreferenced packfiles", m.num_packs);
+    let mut progress = start(tr!("Finding and deleting unreferenced packfiles"), m.num_packs);
     for i in 0..m.num_packs {
         if let Some(progress) = &mut progress {
             progress.display(u64::from(i) + 1);

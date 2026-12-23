@@ -266,7 +266,8 @@ fn real_merge(
         merge_incore_nonrecursive(&mut opt, base_tree, parent1_tree, parent2_tree, &mut result);
     } else {
         let [parent1, parent2] = [branch1, branch2].map(|name| {
-            get_merge_parent(name).unwrap_or_else(|| help_unknown_ref(name, "merge-tree", "not something we can merge"))
+            get_merge_parent(name)
+                .unwrap_or_else(|| help_unknown_ref(name, "merge-tree", tr!("not something we can merge")))
         });
 
         // Get the merge bases, in reverse order; see comment above

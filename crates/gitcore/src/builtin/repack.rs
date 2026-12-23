@@ -406,7 +406,7 @@ pub fn cmd_repack(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
     let pack_kept_objects = *po_args.pack_kept_objects.get_or_insert(write_bitmaps == Some(true) && !midx);
 
     if write_bitmaps != Some(false) && !all_into_one && !midx {
-        die!("{}", INCREMENTAL_BITMAP_CONFLICT_ERROR);
+        die!(_(INCREMENTAL_BITMAP_CONFLICT_ERROR));
     }
 
     if write_bitmaps != Some(false) && po_args.local && repo.objects().has_alternates() {
@@ -554,7 +554,7 @@ pub fn cmd_repack(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
     let packed = repo.objects().source().files().primary().packed;
     if names.is_empty() {
         if !po_args.quiet {
-            printf!("Nothing new to pack.\n");
+            printf!("{}\n", tr!("Nothing new to pack."));
         }
         // If we didn't write any new packs, the non-cruft packs
         // may refer to once-unreachable objects in the cruft

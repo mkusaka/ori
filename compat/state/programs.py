@@ -4,6 +4,17 @@ from pathlib import Path
 
 LIBRARY = b"@loader_path/observe.dylib\0"
 
+# Never copied, from neither side: `git gui -h` and `git citool -h` of t1517 open a window and wait
+# for its end. Upstream has them only when it is installed. compat/harness runs it in its
+# build directory, where they are not beside the other programs.
+GUI = {"git-gui", "git-gui--askpass", "git-gui--askyesno", "git-citool", "gitk"}
+
+
+def one_sided(build):
+    """The programs that only one side has in a run, from its build.json."""
+    names = {side: set(build[side]["programs"]) for side in ("upstream", "ori")}
+    return {side: sorted(p for p in names[side] - names[other] if Path(p).name not in build.get("left out", ())) for side, other in (("upstream", "ori"), ("ori", "upstream"))}
+
 
 def with_library(data, name):
     """Adds a load command for the library to a Mach-O file."""
@@ -42,8 +53,8 @@ def build(source):
     return {"version": version.stdout, "programs": digests}
 
 
-def observed(source, target):
-    """Copies the programs of the prefix `source`; hard links stay links."""
+def observed(source, target, without=()):
+    """Copies the programs of the prefix `source` except for those in `without`; hard links stay links."""
     source, target = Path(source), Path(target)
     library = target / "observe.dylib"
     target.mkdir(parents=True, exist_ok=True)
@@ -54,6 +65,8 @@ def observed(source, target):
         (target / part).mkdir(parents=True, exist_ok=True)
         os.link(library, target / part / "observe.dylib")
         for file in sorted((source / part).iterdir()):
+            if file.name in without:
+                continue
             copy, status = target / part / file.name, file.stat()
             if file.is_dir():
                 copy.symlink_to(file)

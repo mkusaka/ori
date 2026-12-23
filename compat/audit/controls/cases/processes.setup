@@ -1,0 +1,6 @@
+set -e
+git init -q -b main --template= .
+git config maintenance.auto false
+git config core.fsync all
+for n in a b; do git config hook.$n.command "true $n"; git config hook.$n.event pre-commit; done
+echo 1 >file; git add .; git commit -q --no-verify -m one; git pack-refs --all

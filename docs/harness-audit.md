@@ -33,6 +33,7 @@ upstream compares heap addresses: up/up varies (1 of 12, 3 of 12, 2 of 12 runs).
 | Index: only mode, name, flags, TREE, REUC, sdir were compared | Times and inodes | 399 sampled lines of 14 index-related case files: equal but for the token below | Too wide, narrowed: also size, uid, gid, presence of stat data, all flags, checksum, content of link, UNTR, FSMN, IEOT, EOIE | index: object name, size, owner, extensions, checksum |
 | Index: a size of 0 equals any size | An entry changed in the second of the write gets size 0 | Depends on the clock | Necessary | - |
 | Index: times | Clock | 162 sampled lines equal | Gap closed: each entry is compared with the file in the worktree: fresh, fresh without nanoseconds, old, no times, no file | index: times |
+| Several shared indexes | Their names are hashes over times | Only the first one read was compared strictly, a matter of chance: 14 of 24 repetitions of one line differed | Too wide and unstable, fixed in 18043fc: each strictly, ordered by content; 24 of 24 equal | index: owner in the older, in the newer of two shared indexes |
 | Index: token of a file system monitor in FSMN (process number, time), and then the hash in EOIE | Clock, process | Up/up differs in 3 of 3 runs | Necessary, only the token | - |
 | Damaged index: only its size | Position of the times unknown | - | Kept; rare | - |
 | Names of reftables, `sharedindex.*`, `.merge_file_*` in conflict markers | Random or a hash over times | Up/up varies in every run | Narrow enough. Two tables with the same update range no longer replace each other | - |
@@ -238,6 +239,23 @@ t0090, where every result of ori is also one of upstream. Of 72 swaps of process
 67 overlap in upstream; 5, all in t0410, only in ori. The one looked at (t0410.18) is a pipeline whose short
 processes just missed each other in upstream, so a stricter rule should look at all runs of upstream. Both "observed" mismatches are the merge
 scripts. All 13 silently equal files are tar files, traces and packets with other times or packet ends.
+
+### Again at 11025d1
+
+The owner changed the rules (1b15339) and the recorder (11025d1). The same mistakes in copies of recorded data and in
+files are found now, except modification times and extended attributes, which are listed as not compared; so are
+zeroed names in the index of t1091 and t1701 and changed contents of objects in recordings of the new recorder
+(run 763b4dd). Commits and tags made for the test, whose time is that of the run, are told apart by parent, tree,
+name, time zone, message, a time before the run and a missing or second signature. Not told apart:
+
+| Mistake | Better |
+| --- | --- |
+| Author, committer or tagger time in the future (1 hour), as every time after the start is `<now>` | Only up to the time of the snapshot |
+| An empty signature, one of SSH in place of PGP, and the text of a signature in a message | Keep the kind, and that it is not empty. That a signature is valid is only tested by the scripts |
+
+Both are closed in b50bd1c, according to its owner. That commit also judges marks of racy entries only in the test where
+they begin to differ. In t0021 and t1701 this drops marks without a report: `fresh()` looks at all lines of the index, also
+at those that a rule explains, finds that not all are marks, and returns nothing. Fixed in 9f415ff, of which the audit only read the change; its owner ran the reproduction.
 
 ## Not looked at, or only in part
 

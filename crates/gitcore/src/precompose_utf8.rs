@@ -83,7 +83,9 @@ pub fn precompose_entry_name(name: Vec<u8>) -> Vec<u8> {
     if !name.is_ascii() && the_repository().cfg().precomposed_unicode.get() == Some(true) {
         let Some(mut conv) = Iconv::open(b"UTF-8", b"UTF-8-MAC") else {
             die!(
-                "iconv_open(UTF-8,UTF-8-MAC) failed, but needed:\n    precomposed unicode is not supported.\n    If you want to use decomposed unicode, run\n    \"git config core.precomposeunicode false\"\n"
+                raw "iconv_open({},{}) failed, but needed:\n    precomposed unicode is not supported.\n    If you want to use decomposed unicode, run\n    \"git config core.precomposeunicode false\"\n",
+                "UTF-8",
+                "UTF-8-MAC"
             );
         };
         // Names that cannot be converted are shown as they are.

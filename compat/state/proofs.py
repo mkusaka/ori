@@ -32,23 +32,27 @@ class Trash:
 
 
 def big(git, _):
-    """t0021, index entry `big`: only the second of the index that git add wrote counts."""
-    for name, change in [
-        ("index and file in the same second, index later", lambda s, ns: (s, 900_000_000)),
-        ("index and file in the same second, index earlier", lambda s, ns: (s, 0)),
-        ("index in the next second", lambda s, ns: (s + 1, 0)),
+    """t0021, index entries `big` and `30MB`: only the second of the index that git add wrote counts."""
+    for file, size, make, clean in [
+        ("big", 131073, "test-tool genrandom foo 131073", "echo xyzzy"),
+        ("30MB", 31457310, "for i in $(seq 30); do printf '%1048576d\\n' $i; done", "cat >/dev/null"),
     ]:
-        t = Trash(git)
-        t.sh("git init -q; test-tool genrandom foo 131073 >big; echo 'big filter=epipe' >.gitattributes; "
-             "git config filter.epipe.clean 'echo xyzzy'")
-        # In the middle of a second, so that there is a time before and after it.
-        s = int(time.time()) - 5
-        os.utime(t.path / "big", ns=(s * 10 ** 9 + 5 * 10 ** 8,) * 2)
-        t.sh("git add big")
-        second, ns = change(s, 5 * 10 ** 8)
-        os.utime(t.path / ".git/index", ns=(second * 10 ** 9 + ns,) * 2)
-        t.sh("git config --unset filter.epipe.clean; echo x >x; git add x")
-        print(f"  {name}: size {t.size('big')}")
+        for name, change in [
+            ("index and file in the same second, index later", lambda s, ns: (s, 900_000_000)),
+            ("index and file in the same second, index earlier", lambda s, ns: (s, 0)),
+            ("index in the next second", lambda s, ns: (s + 1, 0)),
+        ]:
+            t = Trash(git)
+            t.sh(f"git init -q; ({make}) >{file}; echo '{file} filter=f' >.gitattributes; git config filter.f.clean '{clean}'")
+            assert (t.path / file).stat().st_size == size
+            # In the middle of a second, so that there is a time before and after it.
+            s = int(time.time()) - 5
+            os.utime(t.path / file, ns=(s * 10 ** 9 + 5 * 10 ** 8,) * 2)
+            t.sh(f"git add {file}")
+            second, ns = change(s, 5 * 10 ** 8)
+            os.utime(t.path / ".git/index", ns=(second * 10 ** 9 + ns,) * 2)
+            t.sh("git config --unset filter.f.clean; echo x >x; git add x")
+            print(f"  {file}, {name}: size {t.size(file)}")
 
 
 def rewritten(git, _):
@@ -80,15 +84,64 @@ def orders(git, times):
         git clone -q --filter=blob:none --no-local --no-checkout tmp evil; rm -rf tmp
         printf '#!/bin/sh\\necho >&2 "fake-upload-pack running"\\nexit 1\\n' >fake-upload-pack; chmod +x fake-upload-pack
         git -C evil config remote.origin.uploadpack "$PWD/fake-upload-pack"; : >evil/.git/shallow""")
+    counted(t, times, "rm -rf lazy-ok; GIT_TEST_PACK_PATH_WALK=0 GIT_NO_LAZY_FETCH=0 git clone evil lazy-ok 2>err", 128)
+
+
+def split(git, _):
+    """t1701, the replaced entries of the split index: the test needs three commands in one second."""
+    for name, first, second in [
+        ("tests 12 to 16", "git update-index --add racy-file", "git update-index --split-index --add other-file"),
+        ("tests 22 to 26", "git update-index --split-index --add racy-file", "git update-index --add other-file"),
+    ]:
+        for pause in 0, 1:
+            for _ in range(100):
+                t = Trash(git)
+                t.sh("git init -q; git config splitIndex.maxPercentChange 100; echo x >other-file; test-tool chmtime =-20 other-file")
+                time.sleep(1 - time.time() % 1)
+                t.sh(f"echo 'cached content' >racy-file; sleep {pause}; {first}")
+                index = (t.path / ".git/index").stat().st_mtime
+                t.sh("cp -p racy-file before; echo 'dirty worktree' >racy-file")
+                times = [int(x) for x in ((t.path / "before").stat().st_mtime, index, (t.path / "racy-file").stat().st_mtime)]
+                if pause and times[0] < times[1] or times[0] == times[2]:
+                    break
+            else:
+                sys.exit("the machine is too slow for one second")
+            t.sh(f"sleep 1; {second}")
+            shown = [line for line in t.sh("test-tool dump-split-index .git/index").splitlines() if not line.startswith(("own", "base"))]
+            print(f"  {name}, {'a new second after the first command' if pause else 'one second'}: {shown}")
+
+
+def filter_program(git, times):
+    """t0021.27, the errors for a filter that does not exist: git writes to its shell while that ends."""
+    t = Trash(git)
+    t.sh("git init -q; echo '*.r filter=protocol' >.gitattributes; echo a >test.r; git config filter.protocol.required true; "
+         "git config filter.protocol.process '/non existent/tool'")
+    counted(t, times, "git add . 2>err", 128)
+
+
+def patterns(git, times):
+    """t1091.48, how often git read-tree warns about the same pattern. The number varies when the
+    commands follow each other at once."""
+    t = Trash(git)
+    t.sh("git init -q; mkdir -p folder1 deep; echo a >a; echo b >folder1/a; echo c >deep/a; git add .; git commit -qm one; "
+         "git config core.sparseCheckout true; git config core.sparseCheckoutCone true")
+    script = """printf '%s\\n' '/*' '!/*/' '/folder1/' >.git/info/sparse-checkout; git -c core.sparseCheckoutCone=false read-tree -mu HEAD
+        printf '%s\\n' '/*' '!/*/' 'something?-else/' >.git/info/sparse-checkout; {} git read-tree -mu HEAD 2>err"""
+    for pause in "", "sleep 1;":
+        print(f"  {'one second later' if pause else 'at once'}:")
+        counted(t, 5 if pause else times // 10, script.format(pause), 0)
+
+
+def counted(t, times, script, status):
     found = collections.Counter()
     for _ in range(times):
-        t.sh("rm -rf lazy-ok; GIT_TEST_PACK_PATH_WALK=0 GIT_NO_LAZY_FETCH=0 git clone evil lazy-ok 2>err", ok=(128,))
+        t.sh(script, ok=(status,))
         found[(t.path / "err").read_text().replace(str(t.path), "<trash>")] += 1
     for text, n in found.most_common():
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, rewritten, orders)}
+PROOFS = {f.__name__: f for f in (big, rewritten, orders, split, filter_program, patterns)}
 
 
 def main():

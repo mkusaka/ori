@@ -224,13 +224,11 @@ fn parse_oid_prefix(name: &[u8], algo: Option<HashAlgo>) -> Option<OidPrefix> {
 }
 
 /// The date and subject shown for an ambiguous commit.
-fn format_date_and_subject(commit: CommitRef) -> Vec<u8> {
+fn format_commit(commit: CommitRef, format: &[u8]) -> Vec<u8> {
     let pp = PrettyPrintContext { date_mode: DateModeType::Short.into(), ..Default::default() };
-    let mut desc = Vec::new();
-    repo_format_commit_message(the_repository(), commit, b"%ad", &mut desc, &pp);
-    desc.extend(b" - ");
-    repo_format_commit_message(the_repository(), commit, b"%s", &mut desc, &pp);
-    desc
+    let mut text = Vec::new();
+    repo_format_commit_message(the_repository(), commit, format, &mut text, &pp);
+    text
 }
 
 /// Appends a line of the list of candidates.
@@ -240,24 +238,24 @@ fn show_ambiguous_object(ds: &DisambiguateState, oid: &ObjectId, advice: &mut Ve
         return;
     }
     let hash = repo_find_unique_abbrev(r, oid, DEFAULT_ABBREV.get());
-    let Some(ty) = r.objects().object_type(oid) else {
-        addf!(*advice, "  {} [bad object]\n", hash);
-        return;
-    };
-    match ty {
-        ObjectType::Commit => {
-            let desc = crate::commit::lookup_commit(r, oid).map_or_else(|| b" - ".to_vec(), format_date_and_subject);
-            addf!(*advice, "  {} commit {}\n", hash, b(&desc));
+    let line = match r.objects().object_type(oid) {
+        None => tr!("{} [bad object]", hash),
+        Some(ObjectType::Commit) => {
+            let commit = crate::commit::lookup_commit(r, oid);
+            let format = |format| commit.map(|commit| format_commit(commit, format)).unwrap_or_default();
+            tr!("{} commit {} - {}", hash, b(&format(b"%ad")), b(&format(b"%s")))
         }
-        ObjectType::Tag => match lookup_tag(r, oid).filter(|tag| tag.parse(r) == 0) {
+        Some(ObjectType::Tag) => match lookup_tag(r, oid).filter(|tag| tag.parse(r) == 0) {
             Some(tag) if tag.tag().is_some() => {
                 let date = show_date(tag.date(), 0, &DateModeType::Short.into());
-                addf!(*advice, "  {} tag {} - {}\n", hash, b(&date), b(tag.tag().unwrap_or_default()));
+                tr!("{} tag {} - {}", hash, b(&date), b(tag.tag().unwrap_or_default()))
             }
-            _ => addf!(*advice, "  {} [bad tag, could not parse it]\n", hash),
+            _ => tr!("{} [bad tag, could not parse it]", hash),
         },
-        _ => addf!(*advice, "  {} {}\n", hash, ty.name()),
-    }
+        Some(ObjectType::Tree) => tr!("{} tree", hash),
+        Some(_) => tr!("{} blob", hash),
+    };
+    addf!(*advice, _("  {}\n"), line);
 }
 
 fn sort_ambiguous_oid_array(r: &'static Repository, a: &mut [ObjectId]) {
@@ -455,7 +453,7 @@ fn get_oid_basic(r: &'static Repository, mut str: &[u8], flags: u32) -> Option<O
             if advice_enabled(Advice::ObjectNameWarning) {
                 eprintf!(
                     "{}\n",
-                    "Git normally never creates a ref that ends with 40 hex characters\n\
+                    tr!("Git normally never creates a ref that ends with 40 hex characters\n\
                      because it will be ignored when you just specify 40-hex. These refs\n\
                      may be created by mistake. For example,\n\
                      \n\
@@ -463,7 +461,7 @@ fn get_oid_basic(r: &'static Repository, mut str: &[u8], flags: u32) -> Option<O
                      \n\
                      where \"$br\" is somehow empty and a 40-hex ref is created. Please\n\
                      examine these refs and maybe delete them. Turn this message off by\n\
-                     running \"git config set advice.objectNameWarning false\""
+                     running \"git config set advice.objectNameWarning false\"")
                 );
             }
         }

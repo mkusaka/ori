@@ -237,12 +237,6 @@ impl Pair {
         if theirs.code.is_none() && ours.code != Some(0) && ours.code.is_some() {
             // Upstream does not survive a stack that cannot be opened.
             theirs = ours.clone();
-        } else if args.contains(&"delete-refs")
-            && [": cannot lock references\n", ": reftable: transaction "].iter().any(|m| theirs.err.contains(m))
-        {
-            // The codes of the reftable library leak from transactions, where
-            // they coincide with unrelated errors.
-            theirs.code = Some(255);
         }
         assert_eq!(theirs, ours, "{args:?} {input} in {}", self.root.display());
         self.assert_same_files(&format!("{args:?} {input}"));

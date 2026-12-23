@@ -33,22 +33,46 @@ pub(crate) const REF_STORE_ALL_CAPS: u32 = REF_STORE_READ | REF_STORE_WRITE | RE
 
 /// `enum ref_transaction_error`
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(i32)]
 pub enum RefTransactionError {
-    Generic = -1,
+    Generic,
     /// Name conflict like A vs A/B.
-    NameConflict = -2,
+    NameConflict,
     /// The reference to be created already exists.
-    CreateExists = -3,
+    CreateExists,
     /// The reference is expected but does not exist.
-    NonexistentRef = -4,
+    NonexistentRef,
     /// The given old value does not match the actual one.
-    IncorrectOldValue = -5,
-    InvalidNewValue = -6,
+    IncorrectOldValue,
+    InvalidNewValue,
     /// Expected a symbolic reference, but it is a regular one.
-    ExpectedSymref = -7,
+    ExpectedSymref,
     /// Cannot be created due to a case-insensitive file system.
-    CaseConflict = -8,
+    CaseConflict,
+    /// An error of the reftables. Upstream returns the number as it is and may
+    /// take it for one of the others, which would hide it in a batch of updates.
+    Reftable(crate::reftable::Error),
+}
+
+impl RefTransactionError {
+    /// The value in upstream, which can become an exit code.
+    pub const fn code(self) -> i32 {
+        match self {
+            RefTransactionError::Generic => -1,
+            RefTransactionError::NameConflict => -2,
+            RefTransactionError::CreateExists => -3,
+            RefTransactionError::NonexistentRef => -4,
+            RefTransactionError::IncorrectOldValue => -5,
+            RefTransactionError::InvalidNewValue => -6,
+            RefTransactionError::ExpectedSymref => -7,
+            RefTransactionError::CaseConflict => -8,
+            RefTransactionError::Reftable(e) => e.code(),
+        }
+    }
+
+    /// Whether it is not related to the input of the user.
+    pub const fn is_generic(self) -> bool {
+        matches!(self, RefTransactionError::Generic | RefTransactionError::Reftable(_))
+    }
 }
 
 pub type RefResult<T = ()> = Result<T, RefTransactionError>;

@@ -27,14 +27,15 @@ fn get_libc_info(info: &mut Vec<u8>) {
 
 fn get_system_info(sys_info: &mut Vec<u8>) {
     // get git version from native cmd
-    sys_info.extend_from_slice(b"git version:\n");
+    sys_info.extend_from_slice(&tr!("git version:\n").0);
     get_version_info(sys_info, true);
     // system call for other version info
     sys_info.extend_from_slice(b"uname: ");
     get_uname_info(sys_info, true);
     // There is no C compiler to name.
-    sys_info.extend_from_slice(b"compiler info: no compiler information available\n");
-    sys_info.extend_from_slice(b"libc info: ");
+    sys_info.extend(tr!("compiler info: ").0);
+    sys_info.extend_from_slice(b"no compiler information available\n");
+    sys_info.extend_from_slice(&tr!("libc info: ").0);
     get_libc_info(sys_info);
     let shell = getenv("SHELL").unwrap_or_else(|| b"<unset>".to_vec());
     addf!(*sys_info, "$SHELL (typically, interactive shell): {}\n", b(&shell));
@@ -42,7 +43,7 @@ fn get_system_info(sys_info: &mut Vec<u8>) {
 
 fn get_populated_hooks(hook_info: &mut Vec<u8>, nongit: bool) {
     if nongit {
-        hook_info.extend_from_slice(b"not run from a git repository - no hooks to show\n");
+        hook_info.extend_from_slice(&tr!("not run from a git repository - no hooks to show\n").0);
         return;
     }
     for hook in HOOK_NAME_LIST {
@@ -123,9 +124,9 @@ pub fn cmd_bugreport(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _rep
 
     // Prepare the report contents
     let mut buffer = TEMPLATE.as_bytes().to_vec();
-    buffer.extend_from_slice(b"\n\n[System Info]\n");
+    addf!(buffer, "\n\n[{}]\n", tr!("System Info"));
     get_system_info(&mut buffer);
-    buffer.extend_from_slice(b"\n\n[Enabled Hooks]\n");
+    addf!(buffer, "\n\n[{}]\n", tr!("Enabled Hooks"));
     get_populated_hooks(&mut buffer, !have_repository());
 
     // fopen doesn't offer us an O_EXCL alternative, except with glibc.
@@ -138,7 +139,7 @@ pub fn cmd_bugreport(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _rep
     // We want to print the path relative to the user, but we still need the
     // path relative to us to give to the editor.
     let user_relative_path = prefix.and_then(|prefix| report_path.strip_prefix(prefix)).unwrap_or(&report_path);
-    eprintf!("Created new report at '{}'.\n", b(user_relative_path));
+    eprintf!(_("Created new report at '{}'.\n"), b(user_relative_path));
 
     i32::from(launch_editor(&report_path, None, &[]) != 0)
 }

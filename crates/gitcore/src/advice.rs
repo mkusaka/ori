@@ -226,16 +226,15 @@ pub fn git_default_advice_config(var: &[u8], value: Option<&[u8]>) -> i32 {
 
 /// `me` is the command that cannot run.
 pub fn error_resolve_conflict(me: &str) -> i32 {
-    let what = match me {
-        "cherry-pick" => "Cherry-picking",
-        "commit" => "Committing",
-        "merge" => "Merging",
-        "pull" => "Pulling",
-        "revert" => "Reverting",
-        "rebase" => "Rebasing",
+    match me {
+        "cherry-pick" => error!("Cherry-picking is not possible because you have unmerged files."),
+        "commit" => error!("Committing is not possible because you have unmerged files."),
+        "merge" => error!("Merging is not possible because you have unmerged files."),
+        "pull" => error!("Pulling is not possible because you have unmerged files."),
+        "revert" => error!("Reverting is not possible because you have unmerged files."),
+        "rebase" => error!("Rebasing is not possible because you have unmerged files."),
         _ => BUG!("Unhandled conflict reason '{}'", me),
     };
-    error!("{} is not possible because you have unmerged files.", what);
     if advice_enabled(Advice::ResolveConflict) {
         advise!(
             "Fix them up in the work tree, and then use 'git add/rm <file>'\nas appropriate to mark resolution and make a commit."
@@ -269,9 +268,9 @@ pub fn advise_on_updating_sparse_paths(paths: &[Vec<u8>]) {
     if paths.is_empty() {
         return;
     }
-    eprintf!(
+    eprintf!(_(
         "The following paths and/or pathspecs matched paths that exist\noutside of your sparse-checkout definition, so will not be\nupdated in the index:\n"
-    );
+    ));
     for p in paths {
         eprintf!("{}\n", b(p));
     }
@@ -283,7 +282,9 @@ pub fn advise_on_updating_sparse_paths(paths: &[Vec<u8>]) {
 
 pub fn detach_advice(new_name: &[u8]) {
     eprintf!(
-        "Note: switching to '{}'.\n\nYou are in 'detached HEAD' state. You can look around, make experimental\nchanges and commit them, and you can discard any commits you make in this\nstate without impacting any branches by switching back to a branch.\n\nIf you want to create a new branch to retain commits you create, you may\ndo so (now or later) by using -c with the switch command. Example:\n\n  git switch -c <new-branch-name>\n\nOr undo this operation with:\n\n  git switch -\n\nTurn off this advice by setting config variable advice.detachedHead to false\n\n",
+        _(
+            "Note: switching to '{}'.\n\nYou are in 'detached HEAD' state. You can look around, make experimental\nchanges and commit them, and you can discard any commits you make in this\nstate without impacting any branches by switching back to a branch.\n\nIf you want to create a new branch to retain commits you create, you may\ndo so (now or later) by using -c with the switch command. Example:\n\n  git switch -c <new-branch-name>\n\nOr undo this operation with:\n\n  git switch -\n\nTurn off this advice by setting config variable advice.detachedHead to false\n\n"
+        ),
         b(new_name)
     );
 }
@@ -292,9 +293,9 @@ pub fn advise_on_moving_dirty_path(paths: &[Vec<u8>]) {
     if paths.is_empty() {
         return;
     }
-    eprintf!(
+    eprintf!(_(
         "The following paths have been moved outside the\nsparse-checkout definition but are not sparse due to local\nmodifications.\n"
-    );
+    ));
     for p in paths {
         eprintf!("{}\n", b(p));
     }

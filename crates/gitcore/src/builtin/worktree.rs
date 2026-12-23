@@ -14,6 +14,7 @@ use crate::copy::copy_file;
 use crate::date::parse_expiry_date;
 use crate::dir::{is_empty_dir, read_dir, remove_dir_recursively};
 use crate::environment::{DEFAULT_ABBREV, fspathcmp, git_default_config};
+use crate::gettext::Translated;
 use crate::hook::{RunHooksOpt, run_hooks_opt};
 use crate::object::s_isgitlink;
 use crate::object_name::repo_find_unique_abbrev;
@@ -102,7 +103,7 @@ fn delete_worktrees_dir_if_empty() {
 
 fn prune_worktree(id: &[u8], reason: &[u8], show_only: bool, verbose: bool) {
     if show_only || verbose {
-        eprintf!("Removing {}/{}: {}\n", "worktrees", b(id), b(reason));
+        eprintf!("{}\n", tr!("Removing {}/{}: {}", "worktrees", b(id), b(reason)));
     }
     if !show_only {
         delete_git_dir(id);
@@ -364,7 +365,7 @@ fn add_worktree(path: &[u8], refname: &[u8], opts: &AddOpts, use_relative_paths:
     // lock the incomplete repo so prune won't delete it, unlock
     // after the preparation is over.
     let locked = [&git_dir[..], b"/locked"].concat();
-    write_line(&locked, opts.keep_locked.as_deref().unwrap_or(b"initializing"));
+    write_line(&locked, opts.keep_locked.as_deref().unwrap_or(&tr!("initializing").0));
 
     let dotgit = [path, b"/.git"].concat();
     if safe_create_leading_directories(Some(repo), &dotgit).is_err() {
@@ -450,26 +451,32 @@ fn print_preparing_worktree_line(detach: bool, branch: &[u8], new_branch: Option
     let repo = the_repository();
     if let Some(new_branch) = new_branch {
         match lookup_commit_reference_by_name(new_branch).filter(|_| force_new_branch) {
-            None => eprintf!("Preparing worktree (new branch '{}')\n", b(new_branch)),
+            None => eprintf!("{}\n", tr!("Preparing worktree (new branch '{}')", b(new_branch))),
             Some(commit) => eprintf!(
-                "Preparing worktree (resetting branch '{}'; was at {})\n",
-                b(new_branch),
-                repo_find_unique_abbrev(repo, &commit.object.oid, DEFAULT_ABBREV.get())
+                "{}\n",
+                tr!(
+                    "Preparing worktree (resetting branch '{}'; was at {})",
+                    b(new_branch),
+                    repo_find_unique_abbrev(repo, &commit.object.oid, DEFAULT_ABBREV.get())
+                )
             ),
         }
         return;
     }
     let mut s = Vec::new();
     if !detach && check_branch_ref(repo, &mut s, branch) && get_main_ref_store(repo).ref_exists(&s) {
-        eprintf!("Preparing worktree (checking out '{}')\n", b(branch));
+        eprintf!("{}\n", tr!("Preparing worktree (checking out '{}')", b(branch)));
         return;
     }
     let Some(commit) = lookup_commit_reference_by_name(branch) else {
         BUG!("unreachable: invalid reference: {}", b(branch));
     };
     eprintf!(
-        "Preparing worktree (detached HEAD {})\n",
-        repo_find_unique_abbrev(repo, &commit.object.oid, DEFAULT_ABBREV.get())
+        "{}\n",
+        tr!(
+            "Preparing worktree (detached HEAD {})",
+            repo_find_unique_abbrev(repo, &commit.object.oid, DEFAULT_ABBREV.get())
+        )
     );
 }
 
@@ -536,7 +543,7 @@ fn dwim_orphan(opts: &AddOpts, opt_track: bool, remote: bool) -> bool {
         return false;
     }
     if opts.quiet.get() == 0 {
-        eprintf!("No possible source branch, inferring '--orphan'\n");
+        eprintf!("{}\n", tr!("No possible source branch, inferring '--orphan'"));
     }
 
     if opt_track {
@@ -646,7 +653,7 @@ fn add(mut args: Args, prefix: Prefix, settings: &Settings) -> i32 {
         usage_with_options(&[ADD_USAGE], &options);
     }
     drop(options);
-    opts.keep_locked = lock_reason.or_else(|| keep_locked.get().then(|| b"added with --lock".to_vec()));
+    opts.keep_locked = lock_reason.or_else(|| keep_locked.get().then(|| tr!("added with --lock").0));
     opts.guess_remote = settings.guess_remote.get();
 
     let repo = the_repository();
@@ -1079,8 +1086,9 @@ fn repair(mut args: Args, prefix: Prefix, settings: &Settings) -> i32 {
     }
 
     let mut rc = 0;
-    let mut report_repair = |iserr: bool, path: &[u8], msg: &str| {
-        eprintf!("{}: {}: {}\n", if iserr { "error" } else { "repair" }, msg, b(path));
+    let mut report_repair = |iserr: bool, path: &[u8], msg: Translated| {
+        let line = if iserr { tr!("error: {}: {}", msg, b(path)) } else { tr!("repair: {}: {}", msg, b(path)) };
+        eprintf!("{}\n", line);
         rc |= i32::from(iserr);
     };
     let use_relative_paths = settings.use_relative_paths.get();

@@ -176,22 +176,21 @@ impl CrlfAction {
 }
 
 fn check_global_conv_flags_eol(path: &[u8], old_stats: &TextStat, new_stats: &TextStat, conv_flags: u32) {
-    let (from, to) = if old_stats.crlf != 0 && new_stats.crlf == 0 {
-        ("CRLF", "LF") // CRLFs would not be restored by checkout
+    let (die, warn) = (conv_flags & CONV_EOL_RNDTRP_DIE != 0, conv_flags & CONV_EOL_RNDTRP_WARN != 0);
+    if old_stats.crlf != 0 && new_stats.crlf == 0 {
+        // CRLFs would not be restored by checkout
+        if die {
+            die!("CRLF would be replaced by LF in {}", b(path));
+        } else if warn {
+            warning!("in the working copy of '{}', CRLF will be replaced by LF the next time Git touches it", b(path));
+        }
     } else if old_stats.lonelf != 0 && new_stats.lonelf == 0 {
-        ("LF", "CRLF") // CRLFs would be added by checkout
-    } else {
-        return;
-    };
-    if conv_flags & CONV_EOL_RNDTRP_DIE != 0 {
-        die!("{} would be replaced by {} in {}", from, to, b(path));
-    } else if conv_flags & CONV_EOL_RNDTRP_WARN != 0 {
-        warning!(
-            "in the working copy of '{}', {} will be replaced by {} the next time Git touches it",
-            b(path),
-            from,
-            to
-        );
+        // CRLFs would be added by checkout
+        if die {
+            die!("LF would be replaced by CRLF in {}", b(path));
+        } else if warn {
+            warning!("in the working copy of '{}', LF will be replaced by CRLF the next time Git touches it", b(path));
+        }
     }
 }
 
@@ -219,7 +218,7 @@ fn validate_encoding(path: &[u8], enc: &[u8], data: &[u8], die_on_error: bool) -
         return true;
     }
     let stripped = enc[3..].strip_prefix(b"-").unwrap_or(&enc[3..]);
-    let problem = if has_prohibited_utf_bom(enc, data) {
+    let msg = if has_prohibited_utf_bom(enc, data) {
         // This advice is shown for UTF-??BE and UTF-??LE encodings. We cut off
         // the last two characters of the encoding name to generate the encoding
         // name suitable for BOMs.
@@ -228,7 +227,7 @@ fn validate_encoding(path: &[u8], enc: &[u8], data: &[u8], die_on_error: bool) -
             b(path),
             b(&stripped[..stripped.len() - 2])
         );
-        "prohibited"
+        report!("BOM is prohibited in '{}' if encoded as {}", b(path), b(enc))
     } else if is_missing_required_utf_bom(enc, data) {
         advise!(
             "The file '{}' is missing a byte order mark (BOM). Please use UTF-{}BE or UTF-{}LE (depending on the byte order) as working-tree-encoding.",
@@ -236,14 +235,14 @@ fn validate_encoding(path: &[u8], enc: &[u8], data: &[u8], die_on_error: bool) -
             b(stripped),
             b(stripped)
         );
-        "required"
+        report!("BOM is required in '{}' if encoded as {}", b(path), b(enc))
     } else {
         return true;
     };
     if die_on_error {
-        die!("BOM is {} in '{}' if encoded as {}", problem, b(path), b(enc));
+        msg.die();
     }
-    error!("BOM is {} in '{}' if encoded as {}", problem, b(path), b(enc));
+    msg.error();
     false
 }
 

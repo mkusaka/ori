@@ -169,8 +169,8 @@ pub fn finish_delayed_checkout(state: &Checkout, show_progress: bool) -> i32 {
     let (mut processed_paths, mut filtered_bytes) = (0u64, 0u64);
     let Some(mut dco) = state.delayed_checkout.take() else { return errs };
     dco.state = CeDelayState::Retry;
-    let mut progress =
-        show_progress.then(|| start_delayed_progress(the_repository(), "Filtering content", dco.paths.len() as u64));
+    let mut progress = show_progress
+        .then(|| start_delayed_progress(the_repository(), tr!("Filtering content"), dco.paths.len() as u64));
     let mut filters: Vec<Option<Vec<u8>>> = dco.filters.items.drain(..).map(|item| Some(item.string)).collect();
     state.delayed_checkout.replace(Some(dco));
     while !filters.is_empty() {

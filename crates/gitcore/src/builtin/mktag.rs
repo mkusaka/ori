@@ -28,14 +28,14 @@ fn mktag_fsck_error_func(
 ) -> i32 {
     match msg_type {
         FsckMsgType::Warn if !OPTION_STRICT.get() => {
-            eprintf!("warning: tag input does not pass fsck: {}\n", b(message));
+            eprintf!("{}\n", tr!("warning: tag input does not pass fsck: {}", b(message)));
             0
         }
         // We treat both warnings and errors as errors, things
         // like missing "tagger" lines are "only" warnings
         // under fsck, we've always considered them an error.
         FsckMsgType::Warn | FsckMsgType::Error => {
-            eprintf!("error: tag input does not pass fsck: {}\n", b(message));
+            eprintf!("{}\n", tr!("error: tag input does not pass fsck: {}", b(message)));
             1
         }
         _ => BUG!("{} (FSCK_IGNORE?) should never trigger this callback", msg_type as i32),

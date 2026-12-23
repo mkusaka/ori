@@ -5,13 +5,14 @@
 
 use crate::abspath::absolute_path;
 use crate::exec_cmd::git_exec_path;
+use crate::merge_programs::{sh_cd, sh_i18n};
 use crate::path::normalize_path;
 use crate::repository::Repository;
 use crate::run_command::{ChildProcess, capture_command, run_command};
 use crate::stdio::exit;
 use crate::strbuf;
 use crate::usage::b;
-use crate::wrapper::{chdir, cstr, getenv, setenv};
+use crate::wrapper::{cstr, getenv, setenv};
 use std::collections::HashMap;
 use std::ffi::CStr;
 
@@ -267,6 +268,7 @@ fn rev_parse(args: &[&str], no_stderr: bool) -> Result<Vec<u8>, i32> {
 
 /// Goes to the top of the work tree and returns the prefix.
 fn sh_setup() -> Vec<u8> {
+    sh_i18n();
     let git_dir = rev_parse(&["--git-dir"], false).unwrap_or_else(|code| exit(code));
     // An exported variable stays exported, and becomes absolute.
     if getenv("GIT_DIR").is_some() {
@@ -277,7 +279,7 @@ fn sh_setup() -> Vec<u8> {
     if rev_parse(&["--is-inside-work-tree"], true).is_ok_and(|out| out == b"true") {
         let wt_prefix = rev_parse(&["--show-prefix"], false).unwrap_or_default();
         // cd_to_toplevel
-        if rev_parse(&["--show-toplevel"], false).is_ok_and(|cdup| chdir(&cdup) == 0) {
+        if rev_parse(&["--show-toplevel"], false).is_ok_and(|cdup| sh_cd(&cdup)) {
             return wt_prefix;
         }
         eprintf!("Cannot chdir to $cdup, the toplevel of the working tree\n");
@@ -307,6 +309,12 @@ fn expand_pathname(word: &[u8]) -> Vec<Vec<u8>> {
     // SAFETY: `found` was initialized above and is not used anymore.
     unsafe { libc::globfree(&mut found) };
     words
+}
+
+/// What a shell makes of a variable without quotes.
+pub fn shell_words(value: &[u8]) -> Vec<Vec<u8>> {
+    let words = value.split(|c| b" \t\n".contains(c)).filter(|word| !word.is_empty());
+    words.flat_map(expand_pathname).collect()
 }
 
 pub fn cmd_submodule(args: Vec<Vec<u8>>, _prefix: Option<&'static [u8]>, _repo: Option<&'static Repository>) -> i32 {
@@ -370,10 +378,8 @@ pub fn cmd_submodule(args: Vec<Vec<u8>>, _prefix: Option<&'static [u8]>, _repo: 
         for var in command.passed {
             let Some(value) = vars.get(var) else { continue };
             if matches!(*var, "jobs" | "filter") {
-                // These are not quoted, so the shell splits and expands them.
-                for word in value.split(|c| b" \t\n".contains(c)).filter(|word| !word.is_empty()) {
-                    cp.args(expand_pathname(word));
-                }
+                // These are not quoted.
+                cp.args(shell_words(value));
             } else {
                 cp.arg(value);
             }

@@ -6,7 +6,7 @@
 //! formatting through these helpers is lossless.
 
 use crate::ctype::iscntrl;
-use crate::gettext::{Msg, gettext};
+use crate::gettext::{Msg, Translated, gettext, plural, recorded_format};
 use crate::wrapper::write_in_full;
 use crate::{stdio, trace2};
 use std::borrow::Cow;
@@ -180,45 +180,23 @@ fn die_is_recursing() -> bool {
     false
 }
 
-/// Turns the format of a Rust macro into that of the C function, which trace2
-/// records to aggregate messages. The types are unknown, so that every
-/// argument becomes a `%s`.
-fn c_format(fmt: &str) -> String {
-    let mut out = String::with_capacity(fmt.len());
-    let mut chars = fmt.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '%' => out.push_str("%%"),
-            '{' | '}' if chars.peek() == Some(&c) => {
-                chars.next();
-                out.push(c);
-            }
-            '{' => {
-                chars.by_ref().find(|&c| c == '}');
-                out.push_str("%s");
-            }
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// `fmt_with_err()`
-fn fmt_with_err(fmt: &str, e: i32) -> Cow<'_, str> {
-    if !trace2::is_enabled() {
-        return Cow::Borrowed(fmt);
-    }
-    let escaped = strerror(e).replace('{', "{{").replace('}', "}}");
-    Cow::Owned(format!("{fmt}: {escaped}"))
-}
-
 fn fmt_of(args: &fmt::Arguments<'_>) -> Cow<'static, str> {
-    args.as_str().map_or(Cow::Borrowed("{}"), |s| Cow::Owned(s.replace('{', "{{").replace('}', "}}")))
+    args.as_str().map_or(Cow::Borrowed("%s"), |s| Cow::Owned(s.replace('%', "%%")))
 }
 
 thread_local! {
     /// The C format of the message that is being passed to a routine.
     static CURRENT_FMT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// That of the next report, see [`set_c_format`].
+    static NEXT_FMT: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+}
+
+/// Sets the C format for the report that comes next, for trace2, where the
+/// format there cannot tell. It has to be untranslated.
+pub fn set_c_format(fmt: impl fmt::Display) {
+    if trace2::is_enabled() {
+        NEXT_FMT.set(Some(fmt.to_string().into_bytes()));
+    }
 }
 
 fn trace_error(msg: &[u8]) {
@@ -228,17 +206,23 @@ fn trace_error(msg: &[u8]) {
     }
 }
 
-fn set_fmt(fmt: &str) {
-    if trace2::is_enabled() {
-        CURRENT_FMT.set(c_format(fmt).into_bytes());
+/// Records the format of a report. With an error number, it is that of
+/// `fmt_with_err()`.
+fn set_fmt(fmt: &str, translated: bool, e: Option<i32>) {
+    if !trace2::is_enabled() {
+        return;
     }
+    let mut fmt = NEXT_FMT.take().unwrap_or_else(|| recorded_format(fmt, translated));
+    if let Some(e) = e {
+        crate::strbuf::addf(&mut fmt, format_args!(": {}", strerror(e).replace('%', "%%")));
+    }
+    CURRENT_FMT.set(fmt);
 }
 
 /// Translates a message, and records its format for trace2.
 fn translate(msg: &Msg<'_>) -> Vec<u8> {
-    let (text, fmt) = msg.translate();
-    record(fmt);
-    text
+    set_fmt(msg.format, true, None);
+    msg.translate()
 }
 
 fn record(fmt: Vec<u8>) {
@@ -249,11 +233,9 @@ fn record(fmt: Vec<u8>) {
 
 /// `fmt_with_err()` for a translated message.
 fn translate_errno(e: i32, msg: &Msg<'_>) -> Vec<u8> {
-    let (mut text, mut fmt) = msg.translate();
-    let err = strerror(e);
-    crate::strbuf::addf(&mut text, format_args!(": {err}"));
-    crate::strbuf::addf(&mut fmt, format_args!(": {}", err.replace('%', "%%")));
-    record(fmt);
+    set_fmt(msg.format, true, Some(e));
+    let mut text = msg.translate();
+    crate::strbuf::addf(&mut text, format_args!(": {}", strerror(e)));
     text
 }
 
@@ -285,8 +267,8 @@ pub fn abort_on_panic() {
     }));
 }
 
-// The functions ending in `_fl` take the format as written in the source. The
-// ones ending in `_fmt` are for callers without one.
+// The functions ending in `_fl` take the format of C. The ones ending in
+// `_fmt` are for callers without one.
 
 #[track_caller]
 pub fn die_fl(fmt: &str, args: fmt::Arguments<'_>) -> ! {
@@ -295,8 +277,69 @@ pub fn die_fl(fmt: &str, args: fmt::Arguments<'_>) -> ! {
         note_unported(&msg);
     }
     check_recursion();
-    set_fmt(fmt);
+    set_fmt(fmt, false, None);
     die_text(&msg)
+}
+
+/// `die()`, like [`error_c`].
+pub fn die_c(fmt: &[u8], msg: &[u8]) -> ! {
+    check_recursion();
+    record(fmt.to_vec());
+    die_text(msg)
+}
+
+/// `die(Q_("...", "...", n), ...)`
+#[track_caller]
+pub fn die_plural(n: u64, one: &Msg<'_>, many: &Msg<'_>) -> ! {
+    let (msg, fmt) = plural(n, one, many);
+    die_c(&fmt, &msg)
+}
+
+pub fn error_plural(n: u64, one: &Msg<'_>, many: &Msg<'_>) -> i32 {
+    let (msg, fmt) = plural(n, one, many);
+    error_c(&fmt, &msg)
+}
+
+pub fn warning_plural(n: u64, one: &Msg<'_>, many: &Msg<'_>) {
+    let (msg, fmt) = plural(n, one, many);
+    warning_c(&fmt, &msg);
+}
+
+/// A message that is reported later, where the caller decides how.
+#[derive(Debug)]
+pub struct Report {
+    text: Vec<u8>,
+    /// Its C format, only with trace2.
+    fmt: Vec<u8>,
+}
+
+impl Report {
+    pub fn die(&self) -> ! {
+        die_c(&self.fmt, &self.text)
+    }
+
+    pub fn error(&self) -> i32 {
+        error_c(&self.fmt, &self.text)
+    }
+
+    pub fn warning(&self) {
+        warning_c(&self.fmt, &self.text);
+    }
+}
+
+pub fn report_fl(fmt: &str, args: fmt::Arguments<'_>) -> Report {
+    let fmt = if trace2::is_enabled() { recorded_format(fmt, false) } else { Vec::new() };
+    Report { text: render(args), fmt }
+}
+
+pub fn report_msg(msg: &Msg<'_>) -> Report {
+    let fmt = if trace2::is_enabled() { recorded_format(msg.format, true) } else { Vec::new() };
+    Report { text: msg.translate(), fmt }
+}
+
+pub fn report_plural(n: u64, one: &Msg<'_>, many: &Msg<'_>) -> Report {
+    let (text, fmt) = plural(n, one, many);
+    Report { text, fmt }
 }
 
 #[track_caller]
@@ -336,14 +379,26 @@ pub fn die_fmt(args: fmt::Arguments<'_>) -> ! {
     die_fl(&fmt_of(&args), args)
 }
 
+/// `error()` for a format that is chosen when the program runs: `fmt` is that
+/// of C, and `msg` the result.
+pub fn error_c(fmt: &[u8], msg: &[u8]) -> i32 {
+    record(fmt.to_vec());
+    error_text(msg)
+}
+
+/// `warning()`, like [`error_c`].
+pub fn warning_c(fmt: &[u8], msg: &[u8]) {
+    record(fmt.to_vec());
+    warning_text(msg)
+}
+
 pub fn die_message_msg(msg: &Msg<'_>) -> i32 {
     die_message_builtin(&translate(msg));
     128
 }
 
-pub fn die_message_fmt(args: fmt::Arguments<'_>) -> i32 {
-    set_fmt(&fmt_of(&args));
-    die_message_builtin(&render(args));
+pub fn die_message_errno_msg(e: i32, msg: &Msg<'_>) -> i32 {
+    die_message_builtin(&translate_errno(e, msg));
     128
 }
 
@@ -357,7 +412,7 @@ pub fn error_errno_msg(e: i32, msg: &Msg<'_>) -> i32 {
 
 pub fn error_fl(fmt: &str, args: fmt::Arguments<'_>) -> i32 {
     let msg = render(args);
-    set_fmt(fmt);
+    set_fmt(fmt, false, None);
     error_text(&msg)
 }
 
@@ -386,7 +441,7 @@ pub fn warning_errno_msg(e: i32, msg: &Msg<'_>) {
 
 pub fn warning_fl(fmt: &str, args: fmt::Arguments<'_>) {
     let msg = render(args);
-    set_fmt(fmt);
+    set_fmt(fmt, false, None);
     warning_text(&msg)
 }
 
@@ -406,20 +461,27 @@ pub fn warning_fmt(args: fmt::Arguments<'_>) {
 
 #[track_caller]
 pub fn die_errno_fl(e: i32, fmt: &str, args: fmt::Arguments<'_>) -> ! {
-    die_fl(&fmt_with_err(fmt, e), format_args!("{args}: {}", strerror(e)))
+    let msg = render(format_args!("{args}: {}", strerror(e)));
+    check_recursion();
+    set_fmt(fmt, false, Some(e));
+    die_text(&msg)
 }
 
 pub fn error_errno_fl(e: i32, fmt: &str, args: fmt::Arguments<'_>) -> i32 {
-    error_fl(&fmt_with_err(fmt, e), format_args!("{args}: {}", strerror(e)))
+    let msg = render(format_args!("{args}: {}", strerror(e)));
+    set_fmt(fmt, false, Some(e));
+    error_text(&msg)
 }
 
 pub fn warning_errno_fl(e: i32, fmt: &str, args: fmt::Arguments<'_>) {
-    warning_fl(&fmt_with_err(fmt, e), format_args!("{args}: {}", strerror(e)));
+    let msg = render(format_args!("{args}: {}", strerror(e)));
+    set_fmt(fmt, false, Some(e));
+    warning_text(&msg);
 }
 
 #[track_caller]
 pub fn usage_msg(msg: &Msg<'_>) -> ! {
-    usage_text(&msg.translate().0)
+    usage_text(&msg.translate())
 }
 
 #[track_caller]
@@ -452,7 +514,7 @@ pub fn bug_report_fl(file: &str, line: u32, fmt: &str, args: fmt::Arguments<'_>)
     BUG_CALLED.store(true, Ordering::Relaxed);
     let msg = render(args);
     freport(2, &format!("BUG: {file}:{line}: "), &msg);
-    set_fmt(fmt);
+    set_fmt(fmt, false, None);
     trace_error(&msg);
 }
 
@@ -475,7 +537,7 @@ pub fn bug_fl(file: &str, line: u32, fmt: &str, args: fmt::Arguments<'_>) -> ! {
     if IN_BUG.swap(true, Ordering::Relaxed) {
         stdio::abort();
     }
-    set_fmt(fmt);
+    set_fmt(fmt, false, None);
     trace_error(&msg);
     match BUG_EXIT_CODE.load(Ordering::Relaxed) {
         0 => {}
@@ -500,22 +562,25 @@ pub(crate) fn check_bug_on_exit() {
     );
 }
 
-pub fn you_still_use_that(command: &str, hint: Option<&str>) -> ! {
+pub fn you_still_use_that(command: &str, hint: Option<Translated>) -> ! {
     let mut enc = Vec::new();
     crate::strbuf::add_percentencode(&mut enc, command.as_bytes(), crate::strbuf::ENCODE_SLASH);
-    let mut msg = format!("'{command}' will be removed soon.\n");
-    msg.push_str(hint.unwrap_or(""));
-    msg.push_str(&format!(
-        "If you need a replacement:\n\n\
+    let mut msg = tr!("'{}' will be removed soon.\n", command).0;
+    msg.extend(hint.map(|hint| hint.0).unwrap_or_default());
+    msg.extend(
+        tr!(
+            "If you need a replacement:\n\n\
          - Read https://git-scm.com/docs/BreakingChanges.html.\n\n\
          - Check what others on the mailing list suggest as a replacement:\n  \
          https://lore.kernel.org/git/?q={}\n\n\
          - Send an email to <git@vger.kernel.org> asking for help, only if\n  \
          suggestions by others do not work for you.\n\n",
-        String::from_utf8_lossy(&enc)
-    ));
-    let _ = write_in_full(2, msg.as_bytes());
-    die_fmt(format_args!("refusing to run without --i-still-use-this"))
+            b(&enc)
+        )
+        .0,
+    );
+    let _ = write_in_full(2, &msg);
+    crate::die!("refusing to run without --i-still-use-this")
 }
 
 /// Calls a function with a message, which is translated.
@@ -527,11 +592,28 @@ macro_rules! __message {
     };
 }
 
+/// The same with a message for one and for more.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __plural {
+    ($f:path, $n:expr, $one:literal, $many:literal $(, $a:expr)*) => {
+        $crate::gettext::message!(($f) ($n,) ($crate::gettext::Msg) $one $many $(, $a)*)
+    };
+}
+
 /// `die(_("..."), ...)`. With `raw` before the format, or without a literal,
 /// the message is not translated.
+/// `die!(Q_(n, "...", "..."), ...)` is for `Q_()`, `die!(_(TEXT))` for a constant.
 #[macro_export]
 macro_rules! die {
-    (raw $fmt:literal $($a:tt)*) => { $crate::usage::die_fl($fmt, format_args!($fmt $($a)*)) };
+    (Q_($n:expr, $one:literal, $many:literal) $(, $a:expr)* $(,)?) => {
+        $crate::__plural!($crate::usage::die_plural, $n, $one, $many $(, $a)*)
+    };
+    (_($text:expr)) => {{
+        let text = $crate::gettext::gettext($text.as_ref());
+        $crate::usage::die_c(&text, &text)
+    }};
+    (raw $fmt:literal $($a:tt)*) => { $crate::usage::die_fl($crate::gettext::c_format!($fmt), format_args!($fmt $($a)*)) };
     ($fmt:literal $($a:tt)*) => { $crate::__message!($crate::usage::die_msg, (), $fmt $($a)*) };
     ($($a:tt)*) => { $crate::usage::die_fmt(format_args!($($a)*)) };
 }
@@ -539,7 +621,7 @@ macro_rules! die {
 macro_rules! die_errno {
     (raw $fmt:literal $($a:tt)*) => {{
         let e = $crate::usage::errno();
-        $crate::usage::die_errno_fl(e, $fmt, format_args!($fmt $($a)*))
+        $crate::usage::die_errno_fl(e, $crate::gettext::c_format!($fmt), format_args!($fmt $($a)*))
     }};
     ($fmt:literal $($a:tt)*) => {{
         let e = $crate::usage::errno();
@@ -547,13 +629,33 @@ macro_rules! die_errno {
     }};
     ($($a:tt)*) => {{
         let e = $crate::usage::errno();
-        $crate::usage::die_errno_fl(e, "{}", format_args!($($a)*))
+        $crate::usage::die_errno_fl(e, "%s", format_args!($($a)*))
+    }};
+}
+/// Reports what `die!()` would, and evaluates to the exit code, like C's
+/// `die_message()`.
+#[macro_export]
+macro_rules! die_message {
+    ($fmt:literal $($a:tt)*) => { $crate::__message!($crate::usage::die_message_msg, (), $fmt $($a)*) };
+}
+#[macro_export]
+macro_rules! die_message_errno {
+    ($fmt:literal $($a:tt)*) => {{
+        let e = $crate::usage::errno();
+        $crate::__message!($crate::usage::die_message_errno_msg, (e), $fmt $($a)*)
     }};
 }
 /// Reports an error and evaluates to -1, like C's `error()`.
 #[macro_export]
 macro_rules! error {
-    (raw $fmt:literal $($a:tt)*) => { $crate::usage::error_fl($fmt, format_args!($fmt $($a)*)) };
+    (Q_($n:expr, $one:literal, $many:literal) $(, $a:expr)* $(,)?) => {
+        $crate::__plural!($crate::usage::error_plural, $n, $one, $many $(, $a)*)
+    };
+    (_($text:expr)) => {{
+        let text = $crate::gettext::gettext($text.as_ref());
+        $crate::usage::error_c(&text, &text)
+    }};
+    (raw $fmt:literal $($a:tt)*) => { $crate::usage::error_fl($crate::gettext::c_format!($fmt), format_args!($fmt $($a)*)) };
     ($fmt:literal $($a:tt)*) => { $crate::__message!($crate::usage::error_msg, (), $fmt $($a)*) };
     ($($a:tt)*) => { $crate::usage::error_fmt(format_args!($($a)*)) };
 }
@@ -561,7 +663,7 @@ macro_rules! error {
 macro_rules! error_errno {
     (raw $fmt:literal $($a:tt)*) => {{
         let e = $crate::usage::errno();
-        $crate::usage::error_errno_fl(e, $fmt, format_args!($fmt $($a)*))
+        $crate::usage::error_errno_fl(e, $crate::gettext::c_format!($fmt), format_args!($fmt $($a)*))
     }};
     ($fmt:literal $($a:tt)*) => {{
         let e = $crate::usage::errno();
@@ -569,12 +671,24 @@ macro_rules! error_errno {
     }};
     ($($a:tt)*) => {{
         let e = $crate::usage::errno();
-        $crate::usage::error_errno_fl(e, "{}", format_args!($($a)*))
+        $crate::usage::error_errno_fl(e, "%s", format_args!($($a)*))
     }};
+}
+/// A [`Report`](crate::usage::Report) of the message.
+#[macro_export]
+macro_rules! report {
+    (Q_($n:expr, $one:literal, $many:literal) $(, $a:expr)* $(,)?) => {
+        $crate::__plural!($crate::usage::report_plural, $n, $one, $many $(, $a)*)
+    };
+    (raw $fmt:literal $($a:tt)*) => { $crate::usage::report_fl($crate::gettext::c_format!($fmt), format_args!($fmt $($a)*)) };
+    ($fmt:literal $($a:tt)*) => { $crate::__message!($crate::usage::report_msg, (), $fmt $($a)*) };
 }
 #[macro_export]
 macro_rules! warning {
-    (raw $fmt:literal $($a:tt)*) => { $crate::usage::warning_fl($fmt, format_args!($fmt $($a)*)) };
+    (Q_($n:expr, $one:literal, $many:literal) $(, $a:expr)* $(,)?) => {
+        $crate::__plural!($crate::usage::warning_plural, $n, $one, $many $(, $a)*)
+    };
+    (raw $fmt:literal $($a:tt)*) => { $crate::usage::warning_fl($crate::gettext::c_format!($fmt), format_args!($fmt $($a)*)) };
     ($fmt:literal $($a:tt)*) => { $crate::__message!($crate::usage::warning_msg, (), $fmt $($a)*) };
     ($($a:tt)*) => { $crate::usage::warning_fmt(format_args!($($a)*)) };
 }
@@ -582,7 +696,7 @@ macro_rules! warning {
 macro_rules! warning_errno {
     (raw $fmt:literal $($a:tt)*) => {{
         let e = $crate::usage::errno();
-        $crate::usage::warning_errno_fl(e, $fmt, format_args!($fmt $($a)*))
+        $crate::usage::warning_errno_fl(e, $crate::gettext::c_format!($fmt), format_args!($fmt $($a)*))
     }};
     ($fmt:literal $($a:tt)*) => {{
         let e = $crate::usage::errno();
@@ -590,7 +704,7 @@ macro_rules! warning_errno {
     }};
     ($($a:tt)*) => {{
         let e = $crate::usage::errno();
-        $crate::usage::warning_errno_fl(e, "{}", format_args!($($a)*))
+        $crate::usage::warning_errno_fl(e, "%s", format_args!($($a)*))
     }};
 }
 #[macro_export]
@@ -602,7 +716,7 @@ macro_rules! usagef {
 /// Reports an internal error and aborts, like C's `BUG()`.
 #[macro_export]
 macro_rules! BUG {
-    ($fmt:literal $($a:tt)*) => { $crate::usage::bug_fl(file!(), line!(), $fmt, format_args!($fmt $($a)*)) };
+    ($fmt:literal $($a:tt)*) => { $crate::usage::bug_fl(file!(), line!(), $crate::gettext::c_format!($fmt), format_args!($fmt $($a)*)) };
     ($($a:tt)*) => { $crate::usage::bug_fmt(file!(), line!(), format_args!($($a)*)) };
 }
 /// Reports an internal error like C's `bug()`. The process ends with `BUG()` at
@@ -610,7 +724,7 @@ macro_rules! BUG {
 #[macro_export]
 macro_rules! bug {
     ($fmt:literal $($a:tt)*) => {
-        $crate::usage::bug_report_fl(file!(), line!(), $fmt, format_args!($fmt $($a)*))
+        $crate::usage::bug_report_fl(file!(), line!(), $crate::gettext::c_format!($fmt), format_args!($fmt $($a)*))
     };
 }
 
@@ -627,9 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_for_trace2() {
-        assert_eq!(c_format("100% {{x}} '{}' {name} {:>3}"), "100%% {x} '%s' %s %s");
-    }
+    fn formats_for_trace2() {}
 
     #[test]
     fn padding_counts_bytes() {

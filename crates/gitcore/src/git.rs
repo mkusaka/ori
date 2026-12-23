@@ -18,6 +18,7 @@ use crate::builtin::{
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
+use crate::gettext::{Translated, translated};
 use crate::help::{self, Cmdnames};
 use crate::pager::{check_pager_config, pager_in_use, setup_pager};
 use crate::precompose_utf8::precompose_argv_prefix;
@@ -148,11 +149,11 @@ fn handle_options(argv: &mut Vec<Vec<u8>>) -> bool {
         trace2::cmd_name("_query_");
         stdio::exit(0)
     };
-    let missing = |what: &str| -> ! {
-        eprintf!("{}\n", what);
+    let missing = |what: Translated| -> ! {
+        eprintf!("{}", what);
         usagef!("{}", GIT_USAGE_STRING)
     };
-    let missing_directory = |option: &str| -> ! { missing(&format!("no directory given for '{option}' option")) };
+    let missing_directory = |option: &str| -> ! { missing(tr!("no directory given for '{}' option\n", option)) };
     while let Some(arg) = args.next_if(|a| {
         // For legacy reasons, the "version" and "help" commands can be written
         // with "--" prepended to make them look like flags.
@@ -187,7 +188,7 @@ fn handle_options(argv: &mut Vec<Vec<u8>>) -> bool {
                 // attr.c reads the variable.
                 b"--attr-source" => export("GIT_ATTR_SOURCE", value),
                 name if name.starts_with(b"--exec-path") => query(&git_exec_path()),
-                _ => missing(&format!("unknown option: {}", b(&arg))),
+                _ => missing(tr!("unknown option: {}\n", b(&arg))),
             }
             continue;
         }
@@ -211,7 +212,7 @@ fn handle_options(argv: &mut Vec<Vec<u8>>) -> bool {
             }
             b"--git-dir" => export("GIT_DIR", &args.next().unwrap_or_else(|| missing_directory("--git-dir"))),
             b"--namespace" => {
-                let namespace = args.next().unwrap_or_else(|| missing("no namespace given for --namespace"));
+                let namespace = args.next().unwrap_or_else(|| missing(tr!("no namespace given for --namespace\n")));
                 export("GIT_NAMESPACE", &namespace);
             }
             b"--work-tree" => {
@@ -226,11 +227,11 @@ fn handle_options(argv: &mut Vec<Vec<u8>>) -> bool {
                 export("GIT_IMPLICIT_WORK_TREE", b"0");
             }
             b"-c" => {
-                let text = args.next().unwrap_or_else(|| missing("-c expects a configuration string"));
+                let text = args.next().unwrap_or_else(|| missing(tr!("-c expects a configuration string\n")));
                 git_config_push_parameter(&text);
             }
             b"--config-env" => {
-                let spec = args.next().unwrap_or_else(|| missing("no config key given for --config-env"));
+                let spec = args.next().unwrap_or_else(|| missing(tr!("no config key given for --config-env\n")));
                 git_config_push_env(&spec);
             }
             b"--literal-pathspecs" => export("GIT_LITERAL_PATHSPECS", b"1"),
@@ -240,7 +241,8 @@ fn handle_options(argv: &mut Vec<Vec<u8>>) -> bool {
             b"--icase-pathspecs" => export("GIT_ICASE_PATHSPECS", b"1"),
             b"--no-optional-locks" => export("GIT_OPTIONAL_LOCKS", b"0"),
             b"--shallow-file" => {
-                let file = args.next().unwrap_or_else(|| missing("no file given for '--shallow-file' option"));
+                let file =
+                    args.next().unwrap_or_else(|| missing(tr!("no file given for '{}' option\n", "--shallow-file")));
                 export("GIT_SHALLOW_FILE", &file);
             }
             b"-C" => {
@@ -253,14 +255,15 @@ fn handle_options(argv: &mut Vec<Vec<u8>>) -> bool {
                 }
             }
             b"--attr-source" => {
-                let source = args.next().unwrap_or_else(|| missing("no attribute source given for --attr-source"));
+                let source =
+                    args.next().unwrap_or_else(|| missing(tr!("no attribute source given for --attr-source\n")));
                 export("GIT_ATTR_SOURCE", &source);
             }
             b"--no-advice" => export("GIT_ADVICE", b"0"),
             _ => match arg.strip_prefix(b"--exec-path") {
                 // Upstream takes anything that starts like this for the query.
                 Some(_) => query(&git_exec_path()),
-                None => missing(&format!("unknown option: {}", b(&arg))),
+                None => missing(tr!("unknown option: {}\n", b(&arg))),
             },
         }
     }
@@ -276,7 +279,7 @@ fn handle_alias(args: &mut Vec<Vec<u8>>, expanded_aliases: &mut Vec<Vec<u8>>) ->
         return false;
     };
     if args.len() == 2 && args[1] == b"-h" {
-        eprintf!("'{}' is aliased to '{}'\n", b(&alias_command), b(&alias_string));
+        eprintf!("{}\n", tr!("'{}' is aliased to '{}'", b(&alias_command), b(&alias_string)));
     }
     if let Some(shell_command) = alias_string.strip_prefix(b"!") {
         // Aliases expect GIT_PREFIX, GIT_DIR etc to be set
@@ -297,8 +300,8 @@ fn handle_alias(args: &mut Vec<Vec<u8>>, expanded_aliases: &mut Vec<Vec<u8>>) ->
         }
         die_errno!("while expanding alias '{}': '{}'", b(&alias_command), b(shell_command));
     }
-    let mut new_argv =
-        split_cmdline(&alias_string).unwrap_or_else(|e| die!("bad alias.{} string: {}", b(&alias_command), e));
+    let mut new_argv = split_cmdline(&alias_string)
+        .unwrap_or_else(|e| die!("bad alias.{} string: {}", b(&alias_command), translated(e)));
     if handle_options(&mut new_argv) {
         die!(
             "alias '{}' changes environment variables.\nYou can use '!git' in the alias to do this",
@@ -697,9 +700,9 @@ pub fn cmd_main(mut argv: Vec<Vec<u8>>) -> i32 {
     if argv.is_empty() {
         // The user didn't specify a command; give them help
         commit_pager_choice();
-        printf!("usage: {}\n\n", GIT_USAGE_STRING);
+        printf!(_("usage: {}\n\n"), GIT_USAGE_STRING);
         help::list_common_cmds_help();
-        printf!("\n{}\n", GIT_MORE_INFO_STRING);
+        printf!("\n{}\n", translated(GIT_MORE_INFO_STRING));
         stdio::exit(1);
     }
 
@@ -723,7 +726,7 @@ pub fn cmd_main(mut argv: Vec<Vec<u8>>) -> i32 {
             break;
         }
         if was_alias {
-            eprintf!("expansion of alias '{}' failed; '{}' is not a git command\n", b(&cmd), b(&argv[0]));
+            eprintf!(_("expansion of alias '{}' failed; '{}' is not a git command\n"), b(&cmd), b(&argv[0]));
             stdio::exit(1);
         }
         if done_help {
@@ -734,6 +737,6 @@ pub fn cmd_main(mut argv: Vec<Vec<u8>>) -> i32 {
         done_help = true;
     }
 
-    eprintf!("failed to run command '{}': {}\n", b(&cmd), strerror(errno()));
+    eprintf!(_("failed to run command '{}': {}\n"), b(&cmd), strerror(errno()));
     1
 }

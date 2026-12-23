@@ -567,7 +567,7 @@ fn update_paths(r: &'static Repository, update: &StringList) {
         if !index.add_file_to_index(&item.string, 0) {
             exit(128);
         }
-        eprintf!("Staged '{}' using previous resolution.\n", b(&item.string));
+        eprintf!("{}\n", tr!("Staged '{}' using previous resolution.", b(&item.string)));
     }
     if !index.write_locked(&mut index_lock, COMMIT_LOCK | SKIP_IF_UNCHANGED) {
         die!("unable to write new index file");
@@ -598,7 +598,7 @@ fn do_rerere_one_path(cache: &RerereCache, rr_item: &mut StringListItem<RerereUt
                 return;
             }
             id.set_status(id.status() | RR_HAS_POSTIMAGE);
-            eprintf!("Recorded resolution for '{}'.\n", b(path));
+            eprintf!("{}\n", tr!("Recorded resolution for '{}'.", b(path)));
             rr_item.util = None;
             return;
         }
@@ -621,7 +621,7 @@ fn do_rerere_one_path(cache: &RerereCache, rr_item: &mut StringListItem<RerereUt
         if cache.autoupdate {
             update.insert(path.as_slice());
         } else {
-            eprintf!("Resolved '{}' using previous resolution.\n", b(path));
+            eprintf!("{}\n", tr!("Resolved '{}' using previous resolution.", b(path)));
         }
         rr_item.util = None;
         return;
@@ -639,7 +639,7 @@ fn do_rerere_one_path(cache: &RerereCache, rr_item: &mut StringListItem<RerereUt
         }
     }
     id.set_status(RR_HAS_PREIMAGE);
-    eprintf!("Recorded preimage for '{}'\n", b(path));
+    eprintf!("{}\n", tr!("Recorded preimage for '{}'", b(path)));
 }
 
 fn do_plain_rerere(cache: &mut RerereCache, rr: &mut MergeRr) -> i32 {
@@ -830,12 +830,12 @@ fn rerere_forget_one_path(cache: &RerereCache, path: &[u8], rr: &mut MergeRr) ->
     // conflict in the working tree, run us again to record
     // the postimage.
     _ = handle_cache(istate, path, Some(&id.path(repo, "preimage")));
-    eprintf!("Updated preimage for '{}'\n", b(path));
+    eprintf!("{}\n", tr!("Updated preimage for '{}'", b(path)));
 
     // And remember that we can record resolution for this
     // conflict when the user is done.
     rr.insert(path).util = Some(RerereUtil::Id(id));
-    eprintf!("Forgot resolution for '{}'\n", b(path));
+    eprintf!(_("Forgot resolution for '{}'\n"), b(path));
     0
 }
 

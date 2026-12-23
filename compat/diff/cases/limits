@@ -1,0 +1,77 @@
+# References
+~/full 0 git update-ref refs/heads/new main; git for-each-ref; ls .git/*.lock .git/refs/heads
+~/full 0 git update-ref -m moved HEAD HEAD~1; git reflog; git rev-parse HEAD
+~/full 0 git update-ref -d refs/heads/side; git for-each-ref
+~/full 0 git branch -m side other; git for-each-ref; git reflog other
+~/full 0 git symbolic-ref HEAD refs/heads/side; git symbolic-ref HEAD
+~/full 0 git pack-refs --all; git for-each-ref; ls .git | grep packed
+git update-ref --stdin <tags; ~/full 0 git pack-refs --all; git for-each-ref | wc -l; ls .git | grep packed
+git update-ref --stdin <tags; ~/full 8 git pack-refs --all; git for-each-ref | wc -l; ls .git | grep packed
+git update-ref --stdin <tags; ~/up pack-refs --all; ~/full 8 git update-ref -d refs/heads/side; git for-each-ref | wc -l; ls .git | grep packed
+git update-ref --stdin <tags; ~/up pack-refs --all; ~/full 0 git update-ref -d refs/heads/side; git for-each-ref | wc -l; ls .git | grep packed
+~/full 0 git reflog expire --expire=all --all; git reflog
+~/full 0 git reflog expire --expire=now --updateref --rewrite main; git reflog; git rev-parse main
+~/full 0 git reflog delete --updateref main@{0}; git reflog main; git rev-parse main
+~/full 0 git -c core.lockfilePid=true update-ref refs/heads/new main; git for-each-ref; find .git -name '*.lock' -o -name '*.pid'
+git update-ref --stdin <tags; ~/full 4 git refs migrate --ref-format=$(case $(git rev-parse --show-ref-format) in files) echo reftable;; *) echo files;; esac); rm -rf .git/ref_migration.*; git for-each-ref | wc -l
+# Files of about one or two buffers of the C library
+for n in 4095 4096 4097; do ~/sized packed $n; ~/full 0 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
+for n in 4095 4096 4097; do ~/sized packed $n; ~/full 7 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
+for n in 4095 4096 4097; do ~/sized packed $n; ~/full 8 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
+for n in 8191 8192 8193; do ~/sized packed $n; ~/full 0 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
+for n in 8191 8192 8193; do ~/sized packed $n; ~/full 8 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
+for n in 8191 8192 8193; do ~/sized packed $n; ~/full 15 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
+for n in 8191 8192 8193; do ~/sized packed $n; ~/full 16 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
+for n in 4095 4096 4097; do ~/sized info $n; ~/full 0 git update-server-info; wc -c .git/info/refs; done
+for n in 4095 4096 4097; do ~/sized info $n; ~/full 7 git update-server-info; wc -c .git/info/refs; done
+for n in 4095 4096 4097; do ~/sized info $n; ~/full 8 git update-server-info; wc -c .git/info/refs; done
+for n in 8191 8192 8193; do ~/sized info $n; ~/full 0 git update-server-info; wc -c .git/info/refs; done
+for n in 8191 8192 8193; do ~/sized info $n; ~/full 8 git update-server-info; wc -c .git/info/refs; done
+for n in 8191 8192 8193; do ~/sized info $n; ~/full 15 git update-server-info; wc -c .git/info/refs; done
+for n in 8191 8192 8193; do ~/sized info $n; ~/full 16 git update-server-info; wc -c .git/info/refs; done
+for n in 4095 4096 4097 8191 8192 8193; do for l in 0 7 8 16; do head -c $n large >blob; o=$(~/up hash-object -w blob); ~/full $l git cat-file blob $o >out; echo $o | ~/full $l git cat-file --batch >out; echo $o | ~/full $l git cat-file --batch --buffer >out; done; done; rm out
+for l in 0 7 8 16 24; do ~/full $l git log --all --format=%s%n%b%w\(0,100\)%B%x00%H%H%H%H%H%H%H%H%H%H%H%H%H%H%H%H%H%H%H%H%H%H >out; wc -c <out; done; rm out
+for l in 0 1 7 8 9 16; do ~/full $l git show-ref --head >out; ~/full $l git ls-files -s >out; ~/full $l git rev-list --objects --all >out; wc -c <out; done; rm out
+git update-ref --stdin <tags; for l in 0 1 7 8 9 16 48; do ~/full $l git for-each-ref >out; wc -c <out; ~/full $l git show-ref >out; wc -c <out; done; rm out
+for l in 0 7 8 16; do ~/full $l git fast-export --export-marks=marks --all >out; wc -c out marks; done; rm out
+for l in 0 1 8 16; do ~/full $l git format-patch -o out --root HEAD; wc -c out/*; ~/full $l git diff --output=o.diff HEAD~1 HEAD; ~/full $l git diff --no-index /dev/null large >o; done; rm -r out o o.diff
+for l in 0 7 8 16; do ~/full $l git merge-file -p large file large >out; cp large l2; ~/full $l git merge-file l2 file large; wc -c out l2; done; rm out l2
+~/up format-patch --stdout --root HEAD >mbox; for l in 0 1 8; do ~/full $l git mailsplit -o. mbox; wc -c 0*; ~/full $l git mailinfo msg patch <mbox >info; wc -c msg patch info; done; rm -f 0* msg patch info mbox
+for l in 0 1; do ~/full $l git bisect start HEAD HEAD~2; cat .git/BISECT_LOG; ~/up bisect reset; done
+~/full 0 git bisect start --term-bad=$(printf %05000d 1) --term-good=x HEAD HEAD~2; wc -c .git/BISECT_TERMS
+~/up init -q --bare new.git; for l in 0 1; do ~/full $l git push new.git main side; ~/full $l git -C new.git fetch .. topic; git -C new.git for-each-ref; cat new.git/FETCH_HEAD; done; rm -rf new.git
+~/up format-patch --stdout --root HEAD | sed 's/^+1$/+one/; s/^-1$/-zero/' >mbox; for l in 0 1; do ~/full $l git apply --reject mbox; cat *.rej; rm -f *.rej; ~/full $l git am mbox; ls .git/rebase-apply; rm -rf .git/rebase-apply; done; rm mbox
+# A transaction that is given up when the new packed-refs file is ready
+~/up pack-refs --all; printf 'start\ndelete refs/heads/side\nprepare\nabort\n' | git update-ref --stdin; git for-each-ref; ls .git | grep packed
+~/up pack-refs --all; printf 'start\ndelete refs/heads/side\nprepare\n' | git update-ref --stdin; git for-each-ref; ls .git | grep packed
+# Empty directories where the new name goes
+~/up pack-refs --all; [ -d .git/reftable ] || mkdir -p .git/refs/heads/topic/x/y; git branch -M side topic; git for-each-ref
+~/up pack-refs --all; [ -d .git/reftable ] || mkdir -p .git/refs/heads/topic/x/y; git branch -C side topic; git for-each-ref
+~/up pack-refs --all; [ -d .git/reftable ] || { mkdir -p .git/refs/heads/topic/x; echo >.git/refs/heads/topic/x/file; }; git branch -M side topic; git for-each-ref
+# Objects
+~/full 0 git hash-object -w tags
+~/full 0 git add large; git ls-files
+~/full 1 git -c core.bigFileThreshold=1k add large; git ls-files
+~/full 1 git -c core.fsync=all -c core.fsyncMethod=batch add large; git ls-files
+~/full 0 git commit --allow-empty -m empty; git log --format=%s; find .git -name '*.lock'
+~/full 0 git unpack-objects <all.pack; git -C small.git count-objects
+~/full 0 git -C small.git unpack-objects <all.pack; git -C small.git count-objects
+~/full 0 git repack -q -a -d; git fsck; git count-objects -v
+~/full 2 git repack -q -a -d -b; git fsck
+~/full 0 git index-pack -o x.idx all.pack; ls x.*
+~/full 0 git update-server-info; find .git/info .git/objects/info -type f
+~/full 0 git commit-graph write --reachable; find .git/objects/info -type f
+~/full 0 git commit-graph write --reachable --split; find .git/objects/info -type f
+~/up repack -q -a -d; ~/full 0 git multi-pack-index write; ls .git/objects/pack | sed 's/-.*\././'
+~/up repack -q -a -d; ~/full 0 git repack -q -a -d --write-midx --write-bitmap-index; ls .git/objects/pack | sed 's/-.*\././'
+git update-ref --stdin <tags; ~/full 8 git pack-refs --all; ~/full 8 git gc -q; git fsck
+# The same objects once more
+git -c core.bigFileThreshold=1k add large; git rm -q --cached large; git -c core.bigFileThreshold=1k add large; git count-objects -v; git ls-files -s
+cp large large2; git -c core.bigFileThreshold=1k add large large2; git count-objects -v; git ls-files -s
+cp large large2; seq 1 4000 >large3; git -c core.bigFileThreshold=1k add large large2 large3; git count-objects -v; git verify-pack .git/objects/pack/*.idx
+git -C small.git unpack-objects <all.pack; git -C small.git unpack-objects <all.pack; git -C small.git count-objects
+~/up repack -q -a -d; GIT_TEST_MIDX_WRITE_REV=1 git multi-pack-index write --bitmap; ls .git/objects/pack | sed 's/-.*\././'; git rev-list --use-bitmap-index --count --all
+~/up repack -q -a -d; GIT_TEST_MIDX_WRITE_REV=1 git multi-pack-index write --bitmap; GIT_TEST_MIDX_WRITE_REV=1 git multi-pack-index write --bitmap; ls .git/objects/pack | sed 's/-.*\././'
+# The mapping between the two hash algorithms
+git init -q compat; cd compat; git config core.repositoryFormatVersion 1; git config extensions.compatObjectFormat $(case $(git rev-parse --show-object-format) in sha1) echo sha256;; *) echo sha1;; esac); echo a >a; git add a; echo junk >.git/objects/loose-object-idx; echo b >b; git -c core.fsync=all -c core.fsyncMethod=batch add b; git ls-files -s; git cat-file -p :a
+git init -q compat; cd compat; git config core.repositoryFormatVersion 1; git config extensions.compatObjectFormat $(case $(git rev-parse --show-object-format) in sha1) echo sha256;; *) echo sha1;; esac); echo a >a; ~/full 0 git add a; ls .git .git/objects

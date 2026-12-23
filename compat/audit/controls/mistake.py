@@ -6,14 +6,29 @@ from pathlib import Path
 name, git, *args = sys.argv[1:]
 if args[0] == "rev-parse" and name != "stdout before stderr":
     os.execv(git, [git, *args])
-done = subprocess.run([git, *args], capture_output=True)
+env = dict(os.environ)
+
+
+def configure(key, value):
+    env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=key, GIT_CONFIG_VALUE_0=value)
+
+
+# These leave the output and the files as they are. The environment is not part of what is compared.
+if name == "processes: another argument" and args[0] == "gc":
+    configure("gc.pruneExpire", "3.weeks.ago")
+elif name == "processes: missing" and args[0] == "gc":
+    configure("gc.worktreePruneExpire", "never")
+elif name == "processes: another order" and args[0] == "commit":
+    configure("hook.a.event", "pre-commit")
+elif name == "processes: no fsync" and args[0] == "update-ref":
+    env["GIT_TEST_FSYNC"] = "0"
+done = subprocess.run([git, *args], capture_output=True, env=env)
 out, err, status = done.stdout, done.stderr, done.returncode
 dot = Path(".git")
 
 
-def edit_index(change, checksum=True):
+def edit_index(change, checksum=True, path=dot / "index"):
     """`change` gets the content without the checksum and the position of the first entry."""
-    path = dot / "index"
     data = bytearray(path.read_bytes()[:-20])
     if not change(data):
         return
@@ -39,6 +54,8 @@ def extension(signature, change):
     return edit
 
 
+# Which name comes first is a matter of chance; the times tell the older one.
+shared = sorted(dot.glob("sharedindex.*"), key=lambda path: path.stat().st_mtime_ns)
 writes, main = args[:1] in (["add"], ["commit"]), args[:1] == ["commit"]
 if name == "exit status" and args[0] == "log":
     status = 1
@@ -72,6 +89,10 @@ elif name == "index: no cache tree" and main:
     edit_index(extension(b"TREE", lambda _: None))
 elif name == "index: split" and args[0] == "update-index":
     edit_index(extension(b"link", lambda data: data[:20]))
+elif name == "index: owner in the older of two shared indexes" and len(shared) == 2:
+    edit_index(put(12 + 28, b"\0\0\0\x63"), path=shared[0])
+elif name == "index: owner in the newer of two shared indexes" and len(shared) == 2:
+    edit_index(put(12 + 28, b"\0\0\0\x63"), path=shared[1])
 elif name == "index: untracked cache" and "status" in args:
     edit_index(extension(b"UNTR", lambda data: data.replace(b"Location", b"location")))
 elif name == "index: times" and writes:

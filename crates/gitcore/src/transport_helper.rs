@@ -932,10 +932,8 @@ impl Transport {
             return self.push_refs(remote_refs, flags);
         }
         if remote_refs.is_empty() {
-            eprintf!(
-                "No refs in common and none specified; doing nothing.\n\
-                 Perhaps you should specify a branch.\n"
-            );
+            eprintf!(_("No refs in common and none specified; doing nothing.\n\
+                 Perhaps you should specify a branch.\n"));
             return 0;
         }
         let data = self.helper();

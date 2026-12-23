@@ -29,7 +29,7 @@ use crate::repository::{Repository, the_repository};
 use crate::run_command::{ChildProcess, finish_command, start_command};
 use crate::setup::have_repository;
 use crate::stdio::Stream;
-use crate::strbuf::{self, humanise_bytes, skip_to_optional_arg};
+use crate::strbuf::{self, add_humanised_bytes, skip_to_optional_arg};
 use crate::thread_utils::online_cpus;
 use crate::tree_walk::TreeDesc;
 use crate::usage::{b, errno, io_strerror, show_usage_if_asked};
@@ -137,7 +137,7 @@ impl Input {
     fn fill(&mut self, min: usize) -> &[u8] {
         if min > self.len {
             if min > self.buffer.len() {
-                die!("cannot fill {} bytes", min);
+                die!(Q_(min as u64, "cannot fill {} byte", "cannot fill {} bytes"), min);
             }
             self.flush();
             while self.len < min {
@@ -171,8 +171,9 @@ impl Input {
         };
         self.consumed_bytes = consumed_bytes;
         if self.max_input_size != 0 && consumed_bytes > self.max_input_size {
-            let (value, unit) = humanise_bytes(self.max_input_size, 0);
-            die!("pack exceeds maximum allowed size ({} {})", value, unit);
+            let mut limit = Vec::new();
+            add_humanised_bytes(&mut limit, self.max_input_size, false);
+            die!("pack exceeds maximum allowed size ({})", b(&limit));
         }
     }
 
@@ -246,7 +247,7 @@ impl Input {
             }
         };
         if stream.total_out() != size || status != Z_STREAM_END {
-            bad_object(offset, format_args!("inflate returned {status}"));
+            bad_object(offset, fmt!(_("inflate returned {status}")));
         }
         stream.inflate_end();
         ((!large).then_some(buf), c.map(HashCtx::finish))
@@ -285,13 +286,11 @@ impl Input {
         let base = match ty {
             OBJ_REF_DELTA => DeltaBase::Name(self.oid(algo)),
             OBJ_OFS_DELTA => DeltaBase::Offset(parse_ofs_delta(offset, || self.byte()).unwrap_or_else(|e| match e {
-                BadOfsDelta::Overflow => {
-                    bad_object(offset, format_args!("offset value overflow for delta base object"))
-                }
-                BadOfsDelta::OutOfBound => bad_object(offset, format_args!("delta base offset is out of bound")),
+                BadOfsDelta::Overflow => bad_object(offset, fmt!(_("offset value overflow for delta base object"))),
+                BadOfsDelta::OutOfBound => bad_object(offset, fmt!(_("delta base offset is out of bound"))),
             })),
             _ if full_object_type(ty).is_some() => DeltaBase::None,
-            _ => bad_object(offset, format_args!("unknown object type {ty}")),
+            _ => bad_object(offset, fmt!(_("unknown object type {ty}"))),
         };
         let hdr_size = (self.consumed_bytes - offset) as u8;
 
@@ -320,7 +319,14 @@ fn unpack_data(pack_fd: i32, obj: &ObjectEntry, end: i64, mut consume: Option<&m
             die_errno!("cannot pread pack file");
         }
         if n == 0 {
-            die!("premature end of pack file, {} {} missing", len, if len == 1 { "byte" } else { "bytes" });
+            die!(
+                Q_(
+                    len as u64,
+                    "premature end of pack file, {} byte missing",
+                    "premature end of pack file, {} bytes missing"
+                ),
+                len
+            );
         }
         from += n as i64;
         len -= n as i64;
@@ -399,7 +405,7 @@ fn check_object(repo: &'static Repository, obj: Option<ObjectRef>) -> bool {
 /// Returns the number of objects that were not in the pack.
 fn check_objects(repo: &'static Repository, verbose: bool) -> usize {
     let max = repo.parsed_objects.max_index();
-    let mut progress = verbose.then(|| start_delayed_progress(repo, "Checking objects", max as u64));
+    let mut progress = verbose.then(|| start_delayed_progress(repo, tr!("Checking objects"), max as u64));
     let mut foreign_nr = 0;
     for i in 0..max {
         foreign_nr += usize::from(check_object(repo, repo.parsed_objects.indexed(i)));
@@ -680,7 +686,7 @@ impl Work {
             let obj = self.base(c).obj;
             let raw = self.get_data_from_pack(pack_fd, obj);
             let Some(result) = patch_delta(&data, &raw) else {
-                bad_object(self.objects[obj].idx.offset, format_args!("failed to apply delta"));
+                bad_object(self.objects[obj].idx.offset, fmt!(_("failed to apply delta")));
             };
             self.set_base_data(c, result, limit);
             data = Arc::clone(self.base(c).data.as_ref().expect("just loaded"));
@@ -733,7 +739,7 @@ impl Resolver<'_> {
     fn resolve_delta(&self, job: &mut Job, base: &[u8]) -> Vec<u8> {
         let delta_data = unpack_data(self.pack_fd, &job.entry, job.end, None);
         let Some(result) = patch_delta(base, &delta_data) else {
-            bad_object(job.entry.idx.offset, format_args!("failed to apply delta"));
+            bad_object(job.entry.idx.offset, fmt!(_("failed to apply delta")));
         };
         let ty = job.entry.object_type();
         job.entry.idx.oid = hash_object_file(self.algo, &result, ty);
@@ -910,9 +916,12 @@ fn parse_pack_objects<'a>(
     let (mut ofs_deltas, mut ref_deltas, mut delayed) = (Vec::new(), Vec::new(), Vec::new());
 
     if opts.verbose {
-        let default = if opts.from_stdin { "Receiving objects" } else { "Indexing objects" };
-        let title = opts.progress_title.as_ref().map_or(default.into(), |title| String::from_utf8_lossy(title));
-        input.progress = Some(start_progress(r, &title, u64::from(nr_objects)));
+        let title = match &opts.progress_title {
+            Some(title) => title.clone(),
+            None if opts.from_stdin => tr!("Receiving objects").0,
+            None => tr!("Indexing objects").0,
+        };
+        input.progress = Some(start_progress(r, b(&title), u64::from(nr_objects)));
     }
     for i in 0..nr_objects as usize {
         let (mut obj, data, base) = input.unpack_raw_entry(algo, big_file_threshold);
@@ -988,7 +997,7 @@ fn resolve_deltas(r: &'static Repository, resolver: &mut Resolver<'_>, opts: &Op
     resolver.ref_deltas.sort_by_key(|delta| delta.0);
 
     if opts.verbose || opts.show_resolving_progress {
-        let progress = start_progress(r, "Resolving deltas", resolver.nr_deltas() as u64);
+        let progress = start_progress(r, tr!("Resolving deltas"), resolver.nr_deltas() as u64);
         resolver.counter.get_mut().unwrap().0 = Some(progress);
     }
 
@@ -1034,8 +1043,12 @@ fn conclude_pack(
         let nr_objects = resolver.work.get_mut().unwrap().nr_objects();
         let nr_added = nr_objects - nr_objects_initial;
         if let Some(progress) = resolver.counter.get_mut().unwrap().0.take() {
-            let noun = if nr_added == 1 { "object" } else { "objects" };
-            progress.stop_msg(&format!("completed with {nr_added} local {noun}"));
+            progress.stop_msg(trn!(
+                nr_added as u64,
+                "completed with {} local object",
+                "completed with {} local objects",
+                nr_added
+            ));
         }
         let (tail_hash, _) = f.finalize(FSYNC_COMPONENT_PACK, 0);
         let partial = (&*pack_hash, input.consumed_bytes - algo.rawsz() as i64);
@@ -1048,7 +1061,7 @@ fn conclude_pack(
     }
     let nr_unresolved = nr_unresolved(resolver);
     if nr_unresolved != 0 {
-        die!("pack has {} unresolved {}", nr_unresolved, if nr_unresolved == 1 { "delta" } else { "deltas" });
+        die!(Q_(nr_unresolved as u64, "pack has {} unresolved delta", "pack has {} unresolved deltas"), nr_unresolved);
     }
 }
 
@@ -1316,13 +1329,12 @@ fn show_pack_info(work: &Work, nr_deltas: usize, stat_only: bool) {
         printf!("\n");
     }
 
-    let plural = |n: u64| if n == 1 { "object" } else { "objects" };
     let baseobjects = (work.nr_objects() - nr_deltas) as u64;
     if baseobjects != 0 {
-        printf!("non delta: {} {}\n", baseobjects, plural(baseobjects));
+        printf!("{}\n", trn!(baseobjects, "non delta: {} object", "non delta: {} objects", baseobjects));
     }
     for (i, &n) in chain_histogram.iter().enumerate().filter(|&(_, &n)| n != 0) {
-        printf!("chain length = {}: {} {}\n", i + 1, n, plural(n));
+        printf!("{}\n", trn!(n, "chain length = {}: {} object", "chain length = {}: {} objects", i + 1, n));
     }
 }
 

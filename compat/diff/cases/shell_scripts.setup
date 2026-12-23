@@ -1,0 +1,24 @@
+set -e
+git init -q -b main --template= sub; (cd sub; git config maintenance.auto false; echo s >s; git add s; git commit -q -m s)
+git init -q -b main --template= top; cd top; git config maintenance.auto false; git config protocol.file.allow always; git config --global protocol.file.allow always
+printf '1\n2\n3\n4\n5\n6\n7\n8\n9\n' >a; mkdir -p d/e; echo x >d/e/f; echo '*  filter=env' >.gitattributes; echo k >keep; git add .; git commit -q -m base
+for n in x y z; do git checkout -q -b $n main; echo $n >new$n; git add .; git commit -q -m $n; done
+git checkout -q -b edit1 main; sed 's/1/one/' a >b; mv b a; git rm -q d/e/f; git commit -q -a -m edit1
+git checkout -q -b edit9 main; sed 's/9/nine/' a >b; mv b a; echo added >both; git add .; git commit -q -a -m edit9
+git checkout -q -b clash main; sed 's/9/NINE/' a >b; mv b a; echo other >both; chmod +x both; git add .; git commit -q -a -m clash
+git checkout -q main; git submodule --quiet add ../sub m; git commit -q -m m
+# What the programs that Git starts see of it, without what differs in every run.
+cat >"$HOME/env" <<'X'
+#!/usr/bin/perl
+# Not a shell, which would change PWD and others.
+open(my $out, ">>", "$ENV{HOME}/seen");
+my %hidden = map { $_ => 1 } qw(_ SHLVL OLDPWD PATH GIT_EXEC_PATH GITPERLLIB GIT_TEMPLATE_DIR MERGE_TOOLS_DIR TEXTDOMAINDIR);
+my $text = join(" ", $0, @ARGV) . "\n" . join("", map { "$_=$ENV{$_}\n" } grep { !$hidden{$_} && !/^GIT_TRACE/ } sort keys %ENV);
+$text =~ s,[^ =\n]*(/repo\b),$1,g;
+print $out $text, defined $ENV{TEXTDOMAINDIR} ? "TEXTDOMAINDIR\n" : "", "\n";
+X
+chmod +x "$HOME/env"
+mkdir -p .git/hooks .git/modules/m/hooks
+# Not post-index-change, whose calls depend on the time between the writes of files and index.
+for h in post-checkout post-merge pre-merge-commit; do cp "$HOME/env" .git/hooks/$h; cp "$HOME/env" .git/modules/m/hooks/$h; done
+git config filter.env.smudge '"$HOME/env" smudge %f; cat'

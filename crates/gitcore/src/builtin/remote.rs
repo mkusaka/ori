@@ -99,7 +99,7 @@ fn fetch_remote(name: &[u8], verbose: bool) -> i32 {
         cmd.args.push(b"-v".to_vec());
     }
     cmd.args.push(name.to_vec());
-    printf!("Updating {}\n", b(name));
+    printf!("{}\n", tr!("Updating {}", b(name)));
     if run_command(&mut cmd) != 0 {
         return error!("Could not fetch {}", b(name));
     }
@@ -400,15 +400,15 @@ fn get_push_ref_states_noquery(states: &mut RefStates) {
     };
     let push = remote.push.borrow();
     if push.items.is_empty() {
-        add(b"(matching)", None, false);
+        add(&tr!("(matching)").0, None, false);
     }
     for spec in &push.items {
         let src = match spec.src.as_deref() {
-            _ if spec.matching => b"(matching)",
-            Some(src) if !src.is_empty() => src,
-            _ => b"(delete)",
+            _ if spec.matching => tr!("(matching)").0,
+            Some(src) if !src.is_empty() => src.to_vec(),
+            _ => tr!("(delete)").0,
         };
-        add(src, spec.dst.as_deref(), spec.force);
+        add(&src, spec.dst.as_deref(), spec.force);
     }
 }
 
@@ -555,7 +555,7 @@ impl RenameInfo<'_> {
 }
 
 fn status(result: RefResult) -> i32 {
-    result.map_or_else(|err| err as i32, |()| 0)
+    result.map_or_else(RefTransactionError::code, |()| 0)
 }
 
 /// Moves the configuration from $GIT_DIR/remotes or $GIT_DIR/branches.
@@ -592,7 +592,10 @@ fn handle_push_default(old_name: &[u8], new_name: Option<&[u8]>) {
         ConfigScope::Local | ConfigScope::Worktree => {
             let result = repo_config_set_gently(the_repository(), b"remote.pushDefault", new_name);
             if result != 0 && result != CONFIG_NOTHING_SET {
-                die!("could not {} 'remote.pushDefault'", if new_name.is_some() { "set" } else { "unset" });
+                if new_name.is_some() {
+                    die!("could not set '{}'", "remote.pushDefault");
+                }
+                die!("could not unset '{}'", "remote.pushDefault");
             }
         }
         ConfigScope::System | ConfigScope::Global => {
@@ -620,7 +623,7 @@ fn prepare_ref_renames<'a>(old_name: &'a [u8], new_name: &'a [u8], show_progress
         old_name,
         new_name,
         transaction: refs.transaction_begin(0),
-        progress: show_progress.then(|| start_delayed_progress(repo, "Renaming remote references", 0)),
+        progress: show_progress.then(|| start_delayed_progress(repo, tr!("Renaming remote references"), 0)),
         progress_nr: 0,
         index: 0,
         err: Vec::new(),
@@ -634,8 +637,9 @@ fn prepare_ref_renames<'a>(old_name: &'a [u8], new_name: &'a [u8], show_progress
     if let Err(result) = rename.transaction.prepare(&mut rename.err) {
         error!("renaming remote references failed: {}", b(&rename.err));
         if result == RefTransactionError::NameConflict {
+            // Upstream does not translate this one, although it is marked by N_().
             advise!(
-                "The remote you are trying to rename has conflicting references in the\n\
+                raw "The remote you are trying to rename has conflicting references in the\n\
                  new target refspec. This is most likely caused by you trying to nest\n\
                  a remote into itself, e.g. by renaming 'parent' into 'parent/child'\n\
                  or by unnesting a remote, e.g. the other way round.\n\
@@ -765,11 +769,11 @@ fn rm(mut args: Vec<Vec<u8>>, prefix: Prefix, _verbose: bool) -> i32 {
     if !skipped.is_empty() {
         eprintf!(
             "{}\n",
-            if skipped.len() == 1 {
-                "Note: A branch outside the refs/remotes/ hierarchy was not removed;\nto delete it, use:"
-            } else {
+            trn!(
+                skipped.len() as u64,
+                "Note: A branch outside the refs/remotes/ hierarchy was not removed;\nto delete it, use:",
                 "Note: Some branches outside the refs/remotes/ hierarchy were not removed;\nto delete them, use:"
-            }
+            )
         );
         for branch in &skipped {
             eprintf!("  git branch -d {}\n", b(branch));
@@ -847,11 +851,8 @@ fn show_remote_branches(states: &RefStates) {
         return;
     }
     let width = names.strings().map(<[u8]>::len).max().unwrap_or(0);
-    printf!(
-        "  Remote branch{}:{}\n",
-        if names.len() == 1 { "" } else { "es" },
-        if states.queried { "" } else { " (status not queried)" }
-    );
+    let not_queried = if states.queried { tr!("") } else { tr!(" (status not queried)") };
+    printf!("{}\n", trn!(names.len() as u64, "  Remote branch:{}", "  Remote branches:{}", not_queried));
     for name in names.strings() {
         if !states.queried {
             printf!("    {}\n", b(name));
@@ -859,16 +860,16 @@ fn show_remote_branches(states: &RefStates) {
         }
         printf!("    {:<width$}", b(name));
         if states.new_refs.has_string(name) {
-            printf!(" new (next fetch will store in remotes/{})\n", b(&states.remote.name));
+            printf!("{}\n", tr!(" new (next fetch will store in remotes/{})", b(&states.remote.name)));
         } else {
             let status = if states.tracked.has_string(name) {
-                " tracked"
+                tr!(" tracked")
             } else if states.skipped.has_string(name) {
-                " skipped"
+                tr!(" skipped")
             } else if states.stale.has_string(name) {
-                " stale (use 'git remote prune' to remove)"
+                tr!(" stale (use 'git remote prune' to remove)")
             } else {
-                " ???"
+                tr!(" ???")
             };
             printf!("{}\n", status);
         }
@@ -887,7 +888,14 @@ fn show_local_branches(remote: &Remote, branch_list: &BranchList) {
     }
     let name_width = local.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
     let any_rebase = local.iter().any(|(_, info)| info.rebase >= RebaseType::True);
-    printf!("  Local branch{} configured for 'git pull':\n", if local.len() == 1 { "" } else { "es" });
+    printf!(
+        "{}\n",
+        trn!(
+            local.len() as u64,
+            "  Local branch configured for 'git pull':",
+            "  Local branches configured for 'git pull':"
+        )
+    );
     for (name, info) in local {
         let mut width = name_width + 4;
         let rebase = info.rebase >= RebaseType::True;
@@ -897,21 +905,23 @@ fn show_local_branches(remote: &Remote, branch_list: &BranchList) {
         }
         printf!("    {:<name_width$} ", b(name));
         if rebase {
+            let onto = b(&info.merge[0]);
             let how = match info.rebase {
-                RebaseType::Interactive => "rebases interactively onto",
-                RebaseType::Merges => "rebases interactively (with merges) onto",
-                _ => "rebases onto",
+                RebaseType::Interactive => tr!("rebases interactively onto remote {}", onto),
+                RebaseType::Merges => tr!("rebases interactively (with merges) onto remote {}", onto),
+                _ => tr!("rebases onto remote {}", onto),
             };
-            printf!("{} remote {}\n", how, b(&info.merge[0]));
+            printf!("{}\n", how);
             continue;
         }
         if any_rebase {
-            printf!(" ");
+            printf!("{}\n", tr!(" merges with remote {}", b(&info.merge[0])));
             width += 1;
+        } else {
+            printf!("{}\n", tr!("merges with remote {}", b(&info.merge[0])));
         }
-        printf!("merges with remote {}\n", b(&info.merge[0]));
         for merge in &info.merge[1..] {
-            printf!("{:<width$}    and with remote {}\n", "", b(merge));
+            printf!(_("{:<width$}    and with remote {}\n"), "", b(merge));
         }
     }
 }
@@ -925,26 +935,34 @@ fn show_push_refs(states: &mut RefStates) {
     }
     let width = push.iter().map(|(src, _)| src.len()).max().unwrap_or(0);
     let width2 = push.iter().map(|(_, info)| info.dest.len()).max().unwrap_or(0);
+    let not_queried = if states.queried { tr!("") } else { tr!(" (status not queried)") };
     printf!(
-        "  Local ref{} configured for 'git push'{}:\n",
-        if push.len() == 1 { "" } else { "s" },
-        if states.queried { "" } else { " (status not queried)" }
+        "{}\n",
+        trn!(
+            push.len() as u64,
+            "  Local ref configured for 'git push'{}:",
+            "  Local refs configured for 'git push'{}:",
+            not_queried
+        )
     );
     for (src, info) in push {
-        let (src, status): (&[u8], _) = match info.status {
-            PushStatus::Create => (src, "create"),
-            PushStatus::Delete => (b"(none)", "delete"),
-            PushStatus::UpToDate => (src, "up to date"),
-            PushStatus::FastForward => (src, "fast-forwardable"),
-            PushStatus::OutOfDate => (src, "local out of date"),
-            PushStatus::NotQueried => (src, ""),
+        let status = match info.status {
+            PushStatus::Create => Some(tr!("create")),
+            PushStatus::Delete => Some(tr!("delete")),
+            PushStatus::UpToDate => Some(tr!("up to date")),
+            PushStatus::FastForward => Some(tr!("fast-forwardable")),
+            PushStatus::OutOfDate => Some(tr!("local out of date")),
+            PushStatus::NotQueried => None,
         };
-        printf!("    {:<width$} {} to ", b(src), if info.forced { "forces" } else { "pushes" });
-        if status.is_empty() {
-            printf!("{}\n", b(&info.dest));
-        } else {
-            printf!("{:<width2$} ({})\n", b(&info.dest), status);
-        }
+        let none = tr!("(none)");
+        let (src, dest) = (b(if info.status == PushStatus::Delete { &none.0 } else { src }), b(&info.dest));
+        let line = match (status, info.forced) {
+            (Some(status), true) => tr!("    {:<width$} forces to {:<width2$} ({})", src, dest, status),
+            (Some(status), false) => tr!("    {:<width$} pushes to {:<width2$} ({})", src, dest, status),
+            (None, true) => tr!("    {:<width$} forces to {}", src, dest),
+            (None, false) => tr!("    {:<width$} pushes to {}", src, dest),
+        };
+        printf!("{}\n", line);
     }
 }
 
@@ -997,23 +1015,23 @@ fn show(mut args: Vec<Vec<u8>>, prefix: Prefix, verbose: bool) -> i32 {
         let remote = states.remote;
         let branch_list = branch_list.get_or_init(read_branches);
 
-        printf!("* remote {}\n", b(name));
-        printf!("  Fetch URL: {}\n", b(&first_url(remote)));
+        printf!("{}\n", tr!("* remote {}", b(name)));
+        printf!("{}\n", tr!("  Fetch URL: {}", b(&first_url(remote))));
         for url in remote.push_urls().iter() {
-            printf!("  Push  URL: {}\n", b(url));
+            printf!("{}\n", tr!("  Push  URL: {}", b(url)));
         }
         if remote.push_urls().is_empty() {
-            printf!("  Push  URL: (no URL)\n");
+            printf!("{}\n", tr!("  Push  URL: {}", tr!("(no URL)")));
         }
         let heads = &states.heads;
         if no_query {
-            printf!("  HEAD branch: (not queried)\n");
+            printf!("{}\n", tr!("  HEAD branch: {}", tr!("(not queried)")));
         } else if heads.is_empty() {
-            printf!("  HEAD branch: (unknown)\n");
+            printf!("{}\n", tr!("  HEAD branch: {}", tr!("(unknown)")));
         } else if heads.len() == 1 {
-            printf!("  HEAD branch: {}\n", b(&heads.items[0].string));
+            printf!("{}\n", tr!("  HEAD branch: {}", b(&heads.items[0].string)));
         } else {
-            printf!("  HEAD branch (remote HEAD is ambiguous, may be one of the following):\n");
+            printf!(_("  HEAD branch (remote HEAD is ambiguous, may be one of the following):\n"));
             for head in heads.strings() {
                 printf!("    {}\n", b(head));
             }
@@ -1022,7 +1040,7 @@ fn show(mut args: Vec<Vec<u8>>, prefix: Prefix, verbose: bool) -> i32 {
         show_remote_branches(&states);
         show_local_branches(remote, branch_list);
         if remote.mirror.get() {
-            printf!("  Local refs will be mirrored by 'git push'\n");
+            printf!("{}\n", tr!("  Local refs will be mirrored by 'git push'"));
         }
         show_push_refs(&mut states);
     }
@@ -1036,17 +1054,17 @@ fn report_set_head_auto(remote: &[u8], head_name: &[u8], local_head: &[u8], was_
     let (remote, head_name) = (b(remote), b(head_name));
     match prev_head {
         Some(_) if unchanged => {
-            printf!("'{}/HEAD' is unchanged and points to '{}'\n", remote, head_name)
+            printf!(_("'{}/HEAD' is unchanged and points to '{}'\n"), remote, head_name)
         }
         Some(prev_head) => {
-            printf!("'{}/HEAD' has changed from '{}' and now points to '{}'\n", remote, b(prev_head), head_name)
+            printf!(_("'{}/HEAD' has changed from '{}' and now points to '{}'\n"), remote, b(prev_head), head_name)
         }
-        None if local_head.is_empty() => printf!("'{}/HEAD' is now created and points to '{}'\n", remote, head_name),
+        None if local_head.is_empty() => printf!(_("'{}/HEAD' is now created and points to '{}'\n"), remote, head_name),
         None if was_detached => {
-            printf!("'{}/HEAD' was detached at '{}' and now points to '{}'\n", remote, b(local_head), head_name)
+            printf!(_("'{}/HEAD' was detached at '{}' and now points to '{}'\n"), remote, b(local_head), head_name)
         }
         None => printf!(
-            "'{}/HEAD' used to point to '{}' (which is not a remote branch), but now points to '{}'\n",
+            _("'{}/HEAD' used to point to '{}' (which is not a remote branch), but now points to '{}'\n"),
             remote,
             b(local_head),
             head_name
@@ -1118,8 +1136,8 @@ fn prune_remote(name: &[u8], dry_run: bool) -> i32 {
     if states.stale.is_empty() {
         return 0;
     }
-    printf!("Pruning {}\n", b(name));
-    printf!("URL: {}\n", b(&first_url(states.remote)));
+    printf!("{}\n", tr!("Pruning {}", b(name)));
+    printf!("{}\n", tr!("URL: {}", b(&first_url(states.remote))));
 
     let stale = || states.stale.iter().filter_map(|item| item.util.as_deref());
     let mut refs_to_prune = StringList::new();
@@ -1131,8 +1149,8 @@ fn prune_remote(name: &[u8], dry_run: bool) -> i32 {
     let refs = get_main_ref_store(the_repository());
     let result = if dry_run { 0 } else { refs.delete_refs(Some(b"remote: prune"), &refs_to_prune, 0) };
     for refname in stale() {
-        let what = if dry_run { "would prune" } else { "pruned" };
-        printf!(" * [{}] {}\n", what, b(abbrev_ref(refname, b"refs/remotes/")));
+        let name = b(abbrev_ref(refname, b"refs/remotes/"));
+        printf!("{}\n", if dry_run { tr!(" * [would prune] {}", name) } else { tr!(" * [pruned] {}", name) });
     }
     refs.warn_dangling_symrefs(&mut stdout(), " ", dry_run, &refs_to_prune);
     result
