@@ -1,0 +1,156 @@
+git show --remerge-diff clean
+git log -2 --oneline --remerge-diff clean
+git show --remerge-diff evil
+git log -2 --oneline --remerge-diff evil
+git show --remerge-diff resolved
+git log -2 --oneline --remerge-diff resolved
+git show --remerge-diff markers
+git log -2 --oneline --remerge-diff markers
+git show --remerge-diff ours
+git log -2 --oneline --remerge-diff ours
+git show --remerge-diff dirfile-merge
+git log -2 --oneline --remerge-diff dirfile-merge
+git show --remerge-diff criss-cross
+git log -2 --oneline --remerge-diff criss-cross
+git show --remerge-diff octopus
+git log -2 --oneline --remerge-diff octopus
+git show --remerge-diff unrelated
+git log -2 --oneline --remerge-diff unrelated
+git show --remerge-diff main
+git log -2 --oneline --remerge-diff main
+git show --remerge-diff side
+git log -2 --oneline --remerge-diff side
+git show --remerge-diff --stat resolved
+git show --remerge-diff --shortstat resolved
+git show --remerge-diff --numstat resolved
+git show --remerge-diff --summary resolved
+git show --remerge-diff --raw resolved
+git show --remerge-diff --name-only resolved
+git show --remerge-diff --name-status resolved
+git show --remerge-diff --patch-with-stat resolved
+git show --remerge-diff --patch-with-raw resolved
+git show --remerge-diff -z resolved
+git show --remerge-diff -z --raw resolved
+git show --remerge-diff -z --name-status resolved
+git show --remerge-diff --no-patch resolved
+git show --remerge-diff -R resolved
+git show --remerge-diff --binary resolved
+git show --remerge-diff --full-index resolved
+git show --remerge-diff -U0 resolved
+git show --remerge-diff --word-diff resolved
+git show --remerge-diff --color resolved
+git show --remerge-diff --color-moved resolved
+git show --remerge-diff -w resolved
+git show --remerge-diff --exit-code resolved
+git show --remerge-diff --quiet resolved
+git show --remerge-diff --check resolved
+git show --remerge-diff --dirstat resolved
+git show --remerge-diff --compact-summary resolved
+git show --remerge-diff --no-renames resolved
+git show --remerge-diff -M10% resolved
+git show --remerge-diff --diff-filter=U resolved
+git show --remerge-diff --diff-filter=A resolved
+git show --remerge-diff --diff-filter=D resolved
+git show --remerge-diff --diff-filter=M resolved
+git show --remerge-diff --diff-filter=R resolved
+git show --remerge-diff --diff-filter=m resolved
+git show --remerge-diff -Sside resolved
+git show --remerge-diff -Gfive resolved
+git show --remerge-diff --pickaxe-all -Sside resolved
+git show --remerge-diff --find-object=resolved:both resolved
+git show --remerge-diff --submodule=log resolved
+git show --remerge-diff --line-prefix=XX resolved
+git show --remerge-diff --output=out resolved
+git show --remerge-diff --no-ext-diff --no-textconv resolved
+git show --remerge-diff --src-prefix=x/ --dst-prefix=y/ resolved
+git show --remerge-diff --no-prefix resolved
+git show --remerge-diff --relative=dir resolved
+git show --remerge-diff --diff-algorithm=patience resolved
+git show --remerge-diff --format=%H resolved
+git show --remerge-diff --format= resolved
+git show --remerge-diff --abbrev=5 resolved
+git show --remerge-diff --no-abbrev resolved
+git show --remerge-diff --output=out resolved; cat out
+git show --remerge-diff resolved -- both
+git log --oneline --remerge-diff resolved -- both
+git show --remerge-diff resolved -- dir
+git log --oneline --remerge-diff resolved -- dir
+git show --remerge-diff resolved -- binary
+git log --oneline --remerge-diff resolved -- binary
+git show --remerge-diff resolved -- gone
+git log --oneline --remerge-diff resolved -- gone
+git show --remerge-diff resolved -- moved
+git log --oneline --remerge-diff resolved -- moved
+git show --remerge-diff resolved -- renamed
+git log --oneline --remerge-diff resolved -- renamed
+git show --remerge-diff resolved -- numbers
+git log --oneline --remerge-diff resolved -- numbers
+git show --remerge-diff resolved -- nothing
+git log --oneline --remerge-diff resolved -- nothing
+git show --remerge-diff resolved -- "*e*"
+git log --oneline --remerge-diff resolved -- "*e*"
+git show --remerge-diff resolved -- ":!both"
+git log --oneline --remerge-diff resolved -- ":!both"
+git show --remerge-diff resolved -- dir/letters both
+git log --oneline --remerge-diff resolved -- dir/letters both
+git log --remerge-diff --all --oneline
+git log --remerge-diff --all --oneline --merges
+git log --remerge-diff --graph --oneline --all
+git log --remerge-diff --graph --stat resolved
+git log --remerge-diff --reverse --oneline criss-cross
+git log --remerge-diff --first-parent --oneline resolved
+git log -p --remerge-diff --oneline evil
+git log --diff-merges=remerge --oneline evil
+git log --diff-merges=r --oneline evil
+git log --remerge-diff --cc --oneline -1 evil
+git log --cc --remerge-diff --oneline -1 evil
+git log --remerge-diff --no-diff-merges --oneline -1 evil
+git -c log.diffMerges=remerge log -m --oneline -1 evil
+git -c log.diffMerges=remerge show evil
+git log --remerge-diff --follow --oneline resolved -- moved
+git log --remerge-diff -L1,3:numbers --oneline evil
+git log --remerge-diff -Sevil --oneline evil
+git log --remerge-diff -Sextra --oneline --all
+git log --remerge-diff --diff-filter=U --oneline --all
+git log --remerge-diff --exit-code --oneline -1 clean
+git log --remerge-diff --exit-code --oneline -1 evil
+git log --remerge-diff --quiet --oneline -1 evil
+git log --remerge-diff -g --oneline conflicts
+git log --remerge-diff --max-count=1 --skip=1 --oneline evil
+git log --remerge-diff --no-walk --oneline evil resolved markers
+git show --remerge-diff evil resolved clean
+git show --remerge-diff --abbrev-commit --decorate evil
+git show --remerge-diff --abbrev=20 resolved
+git -c core.abbrev=12 show --remerge-diff resolved
+git -c merge.conflictStyle=diff3 show --remerge-diff resolved
+git -c merge.conflictStyle=zdiff3 show --remerge-diff resolved
+git -c merge.renames=false show --remerge-diff resolved
+git -c merge.directoryRenames=true show --remerge-diff resolved
+git -c merge.renameLimit=1 show --remerge-diff resolved
+git -c merge.verbosity=5 show --remerge-diff resolved
+git -c diff.renames=copies show --remerge-diff resolved
+git -c diff.noprefix=true show --remerge-diff resolved
+git -c diff.mnemonicPrefix=true show --remerge-diff resolved
+git -c color.ui=always show --remerge-diff resolved
+echo '* merge=union' >.gitattributes && git show --remerge-diff resolved
+echo '* -merge' >.gitattributes && git show --remerge-diff resolved
+echo 'both conflict-marker-size=12' >.gitattributes && git show --remerge-diff resolved
+echo '* -diff' >.gitattributes && git show --remerge-diff resolved
+git config diff.tool.textconv 'tr a-z A-Z <'; echo 'both diff=tool' >.gitattributes; git show --remerge-diff resolved
+cd dir && git show --remerge-diff --relative resolved
+cd dir && git show --remerge-diff resolved -- letters
+git show --remerge-diff evil && find .git/objects -name 'tmp*'
+chmod a-w .git/objects; git show --remerge-diff evil; chmod u+w .git/objects
+git diff-tree -p --remerge-diff resolved
+git diff-tree -p --remerge-diff evil clean
+git rev-list --all --merges | git diff-tree --stdin -p --remerge-diff
+git diff-tree --stdin -r --remerge-diff </dev/null
+git format-patch --stdout --remerge-diff -1 evil
+git rev-list --remerge-diff evil
+git whatchanged --i-still-use-this --remerge-diff --oneline -2 evil
+git replace --graft evil main && git show --remerge-diff evil
+git range-diff --remerge-diff evil~1..evil evil~1..evil
+git reflog show --remerge-diff --oneline conflicts
+git diff --remerge-diff evil resolved
+git diff --remerge-diff evil
+git -c core.notesRef=refs/notes/x notes add -m note evil && git -c core.notesRef=refs/notes/x show --remerge-diff evil

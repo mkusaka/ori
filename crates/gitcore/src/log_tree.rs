@@ -10,6 +10,7 @@ use crate::combine_diff::diff_tree_combined_merge;
 use crate::commit::{
     CommitExtraHeader, for_each_commit_graft, for_each_mergetag, list_iter, lookup_commit, parse_signed_commit,
 };
+use crate::commit_reach::repo_get_merge_bases;
 use crate::commit_slab::CommitSlab;
 use crate::config::config_error_nonbool;
 use crate::diff::{
@@ -17,11 +18,13 @@ use crate::diff::{
     diff_free, diff_get_color, diff_queue_is_empty, diff_setup_done, diffcore_std, want_color,
 };
 use crate::diff_lib::show_interdiff;
-use crate::environment::get_log_output_encoding;
+use crate::dir::match_pathspec;
+use crate::environment::{DEFAULT_ABBREV, get_log_output_encoding};
 use crate::gpg_interface::{PayloadType, SignatureCheck, parse_signature};
 use crate::hash::ObjectId;
 use crate::ident::{WantIdent, fmt_name};
 use crate::line_log::line_log_queue_pairs;
+use crate::merge_ort::{MergeOptions, MergeResult, merge_finalize, merge_incore_recursive};
 use crate::notes::format_display_notes;
 use crate::object::ObjectType;
 use crate::object_file::hash_object_file;
@@ -40,13 +43,17 @@ use crate::replace_object::replace_refs_enabled;
 use crate::repository::the_repository;
 use crate::revision::{DECORATE_SHORT_REFS, RevInfo, put_revision_mark};
 use crate::sequencer::{APPEND_SIGNOFF_DEDUP, append_signoff};
+use crate::stdio;
+use crate::string_list::StringList;
 use crate::tag::lookup_tag;
+use crate::tmp_objdir;
 use crate::tree_diff::{diff_root_tree_oid, diff_tree_oid};
 use crate::usage::b;
 use crate::wildmatch::wildmatch;
 use crate::write_or_die::{flush_or_die, maybe_flush_stdout_or_die};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// `struct log_info`
 #[derive(Clone, Copy)]
@@ -564,7 +571,8 @@ impl RevInfo {
         }
 
         if self.rdiff1.is_some() {
-            die!("not ported: --range-diff");
+            self.putc(b'\n');
+            self.show_range_diff();
         }
     }
 
@@ -808,6 +816,75 @@ impl RevInfo {
         diff_free(&mut diff_opts);
     }
 
+    /// Makes `additional_path_headers` contain the subset of `all_headers` that
+    /// matches the pathspec. If there aren't any that match, it is `None`.
+    fn setup_additional_headers(&mut self, all_headers: Option<Rc<HashMap<Vec<u8>, StringList>>>) {
+        let o = &mut self.diffopt;
+        o.additional_path_headers = all_headers;
+        if o.pathspec.items.is_empty() {
+            return;
+        }
+        let index = &the_repository().index();
+        let matching = |path: &[u8]| match_pathspec(Some(index), &o.pathspec, path, 0, None, false) != 0;
+        let headers: HashMap<_, _> = (o.additional_path_headers.iter().flat_map(|all| all.iter()))
+            .filter(|(path, _)| matching(path))
+            .map(|(path, messages)| (path.clone(), messages.clone()))
+            .collect();
+        o.additional_path_headers = (!headers.is_empty()).then(|| Rc::new(headers));
+    }
+
+    /// Shows what the commit with the tree `oid` changed after an automatic merge
+    /// of its parents. Returns true if we printed any log info messages.
+    fn do_remerge_diff(&mut self, parent1: CommitRef, parent2: CommitRef, oid: Option<&ObjectId>) -> bool {
+        let repo = the_repository();
+
+        // Lazily prepare a temporary object directory and rotate it
+        // into the alternative object store list as the primary.
+        if self.remerge_objdir.is_none() {
+            self.remerge_objdir = tmp_objdir::create(repo, "remerge-diff", true);
+            if self.remerge_objdir.is_none() {
+                error!("unable to create temporary object directory");
+                return true;
+            }
+        }
+
+        // Setup merge options
+        let mut o = MergeOptions::new_ui(repo);
+        o.show_rename_progress = false;
+        o.record_conflict_msgs_as_headers = true;
+        o.msg_header_prefix = Some(b"remerge".to_vec());
+
+        let ctx = PrettyPrintContext { abbrev: DEFAULT_ABBREV.get(), ..Default::default() };
+        repo_format_commit_message(repo, parent1, b"%h (%s)", &mut o.branch1, &ctx);
+        repo_format_commit_message(repo, parent2, b"%h (%s)", &mut o.branch2, &ctx);
+
+        // Parse the relevant commits and get the merge bases
+        parent1.parse_or_die();
+        parent2.parse_or_die();
+        let Some(bases) = repo_get_merge_bases(repo, parent1, parent2) else { stdio::exit(128) };
+
+        // Re-merge the parents
+        let mut res = MergeResult::default();
+        merge_incore_recursive(&mut o, &bases, parent1, parent2, &mut res);
+
+        // Show the diff
+        self.setup_additional_headers(res.path_messages.clone());
+        let Some(tree) = res.tree else { BUG!("no tree after the merge") };
+        diff_tree_oid(Some(&tree.object.oid), oid, b"", &mut self.diffopt);
+        self.log_tree_diff_flush();
+
+        // Cleanup
+        self.diffopt.additional_path_headers = None;
+        merge_finalize(&o, &mut res);
+
+        // Clean up the contents of the temporary object directory
+        if let Some(objdir) = &self.remerge_objdir {
+            objdir.discard_objects();
+        }
+
+        self.loginfo.is_none()
+    }
+
     /// Show the diff of a commit.
     ///
     /// Return true if we printed any log info messages
@@ -851,7 +928,7 @@ impl RevInfo {
                     self.puts(b"diff: warning: Skipping remerge-diff for octopus merges.\n");
                     return true;
                 }
-                die!("not ported: --remerge-diff");
+                return self.do_remerge_diff(parents[0], parents[1], oid.as_ref());
             }
             if self.combine_merges {
                 diff_tree_combined_merge(commit, self);

@@ -1,0 +1,27 @@
+git init -q -b main .
+tick=1112911993
+tick() { tick=$((tick + 60)); export GIT_AUTHOR_DATE="$tick -0700" GIT_COMMITTER_DATE="$tick -0700"; }
+commit() { tick; git add -A; git commit -q -m "$1"; git tag "$1"; }
+echo 1 >file; echo c >constant; commit one
+mkdir -p a/b b; echo 2 >a/file; echo 2 >b/x; commit two
+echo 3 >a/b/file; commit three
+echo 4 >'odd "name"'; commit four
+git checkout -q -b side two
+echo side >b/side; commit side1
+echo 5 >file; commit side2
+git checkout -q main
+tick; git merge -q -m merge side; git tag merge
+echo 6 >>a/b/file; commit five
+git checkout -q -b evil four
+echo e1 >conflict; echo gone >b/gone; commit evil1
+git checkout -q main
+echo e2 >conflict; commit main1
+tick; git merge -q evil >/dev/null || :; echo resolved >conflict; git add -A; git commit -qm evilmerge; git tag evilmerge
+git rm -q b/gone; commit removed
+git rm -q b/x; echo dir-to-file >b/x; commit retyped
+chmod +x constant; commit mode
+git mv a/file a/moved; commit moved
+tick; git tag -a -m annotated annotated two
+git checkout -q --orphan orphan; git rm -rqf .; echo o >orphan-file; echo o >file; commit root
+git checkout -q main; tick; git merge -q --allow-unrelated-histories -m unrelated orphan >/dev/null || { git checkout -q --ours file; git add -A; git commit -qm unrelated; }
+git config maintenance.auto false

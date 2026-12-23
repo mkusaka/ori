@@ -315,22 +315,27 @@ impl Repository {
     /// `repo_init()`: sets up a repository other than the current one.
     pub fn open(gitdir: &[u8], worktree: Option<&[u8]>) -> Option<&'static Repository> {
         let repo = Repository::alloc();
-        repo.initialize();
-        let abspath = crate::abspath::realpath_gently(gitdir)?;
+        repo.init(gitdir, worktree).then_some(repo)
+    }
+
+    /// `repo_init()`: sets up a new or cleared repository.
+    pub fn init(&'static self, gitdir: &[u8], worktree: Option<&[u8]>) -> bool {
+        self.initialize();
+        let Some(abspath) = crate::abspath::realpath_gently(gitdir) else { return false };
         // It must reference the git directory directly.
-        let resolved = setup::resolve_gitdir_gently(&abspath).ok()?;
-        repo.set_gitdir(&resolved, &SetGitdirArgs::default());
+        let Ok(resolved) = setup::resolve_gitdir_gently(&abspath) else { return false };
+        self.set_gitdir(&resolved, &SetGitdirArgs::default());
         let mut format = RepositoryFormat::default();
-        format.read(&xstrfmt!("{}/config", b(repo.common_dir())));
-        if let Err(err) = setup::apply_repository_format(repo, &format, false) {
+        format.read(&xstrfmt!("{}/config", b(self.common_dir())));
+        if let Err(err) = setup::apply_repository_format(self, &format, false) {
             warning!("{}", b(&err));
-            return None;
+            return false;
         }
-        repo.set_objects(crate::odb::odb_new(repo, 0));
+        self.set_objects(crate::odb::odb_new(self, 0));
         if let Some(worktree) = worktree {
-            repo.set_worktree(worktree);
+            self.set_worktree(worktree);
         }
-        Some(repo)
+        true
     }
 
     /// `repo_submodule_init()`: sets up the repository of the submodule at

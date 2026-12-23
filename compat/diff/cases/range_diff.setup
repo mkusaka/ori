@@ -1,0 +1,56 @@
+git init -q -b main .
+tick=1112911993
+tick() { tick=$((tick + 60)); export GIT_AUTHOR_DATE="$tick -0700" GIT_COMMITTER_DATE="$tick -0700"; }
+commit() { tick; git add -A; git commit -q -m "$1"; }
+subst() { sed "$1" "$2" >t; cat t >"$2"; rm t; }
+seq 1 40 >numbers
+printf 'int one(void)\n{\n\treturn 1;\n}\n\nint two(void)\n{\n\treturn 2;\n}\n' >code.c
+echo doomed >doomed
+echo script >script
+commit base
+git tag base
+git checkout -q -b v1
+subst 's/^5$/five/' numbers; commit 'spell five
+
+With a body, and a trailer.
+
+Signed-off-by: A U Thor <author@example.com>'
+subst 's/^20$/twenty/' numbers; commit 'spell twenty'
+subst 's/return 2/return two/' code.c; commit 'change two()'
+git rm -q doomed; commit 'remove a file'
+echo 'content of the new file' >'new file'; commit 'add a file'
+git mv numbers renamed; chmod +x script; commit 'rename and change the mode'
+echo 'dropped later' >dropped; commit 'only in v1'
+git checkout -q -b v2 base
+echo 'only here' >added; commit 'only in v2'
+subst 's/^20$/twenty/' numbers; commit 'spell twenty'
+subst 's/^5$/FIVE/' numbers; commit 'spell five
+
+With a changed body, and a trailer.
+
+Signed-off-by: A U Thor <author@example.com>'
+subst 's/return 2/return two/' code.c; commit 'change the function two()'
+git rm -q doomed; commit 'remove a file'
+printf 'content of the new file\nand more\n' >'new file'; commit 'add a file'
+git mv numbers renamed; chmod +x script; subst 's/^30$/thirty/' renamed; commit 'rename and change the mode'
+git notes add -m 'a note' v1
+git notes add -m 'another note' v2
+git notes --ref=other add -m 'a note elsewhere' v2~1
+git checkout -q -b rebased base
+echo 'something new' >>doomed; commit 'new base'
+git tag base2
+git cherry-pick base..v1 >/dev/null 2>&1 || { git rm -q doomed; git -c core.editor=: cherry-pick --continue >/dev/null; }
+git checkout -q -b side base
+echo side >side; commit 'on the side'
+git checkout -q -b merged1 v1
+git merge -q --no-edit side
+git checkout -q -b merged2 v2
+git merge -q --no-commit side; echo evil >>side; commit 'merge the side'
+git checkout -q -b same base
+for i in 1 2 3; do echo x >x; commit "add x ($i)"; git rm -q x; commit "remove x ($i)"; done
+git checkout -q -b same2 base
+for i in 1 2; do echo x >x; commit "add x (new $i)"; git rm -q x; commit "remove x (new $i)"; done
+git checkout -q --orphan unrelated
+commit unrelated
+git checkout -q v2
+git config maintenance.auto false # not ported yet

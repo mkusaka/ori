@@ -34,10 +34,7 @@ use crate::pretty::{
     repo_format_commit_message,
 };
 use crate::progress::start_delayed_progress;
-use crate::range_diff::{
-    CREATION_FACTOR_FOR_THE_SAME_SERIES, RANGE_DIFF_MAX_MEMORY_DEFAULT, RangeDiffOptions, is_range_diff_range,
-    show_range_diff,
-};
+use crate::range_diff::{CREATION_FACTOR_FOR_THE_SAME_SERIES, is_range_diff_range};
 use crate::refs::{RESOLVE_REF_READING, get_main_ref_store, repo_dwim_ref};
 use crate::remote::{branch_get, branch_get_upstream};
 use crate::repository::{Repository, the_repository};
@@ -555,26 +552,7 @@ fn make_cover_letter(rev: &mut RevInfo, output: &Output, list: &[CommitRef], cfg
         show_interdiff(rev.idiff_oid1.as_ref(), rev.idiff_oid2.as_ref(), 0, &rev.diffopt);
     }
 
-    if let (Some(rdiff1), Some(rdiff2)) = (&rev.rdiff1, &rev.rdiff2) {
-        // Pass minimum required diff-options to range-diff; others
-        // can be added later if deemed desirable.
-        let mut opts = DiffOptions::new(r);
-        opts.file = rev.diffopt.file.clone();
-        opts.use_color = rev.diffopt.use_color;
-        diff_setup_done(&mut opts);
-        let range_diff_opts = RangeDiffOptions {
-            creation_factor: rev.creation_factor,
-            dual_color: true,
-            left_only: false,
-            right_only: false,
-            include_merges: false,
-            max_memory: RANGE_DIFF_MAX_MEMORY_DEFAULT,
-            diffopt: Some(&opts),
-            log_arg: &rev.rdiff_log_arg,
-        };
-        rev.diffopt.out().write(&[rev.rdiff_title.as_deref().unwrap_or_default(), b"\n"].concat());
-        show_range_diff(rdiff1, rdiff2, &range_diff_opts);
-    }
+    rev.show_range_diff();
 }
 
 fn clean_message_id(msg_id: &[u8]) -> Vec<u8> {

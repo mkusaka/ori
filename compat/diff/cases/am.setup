@@ -1,0 +1,75 @@
+git init -q -b main .
+tick=1112911993
+tick() { tick=$((tick + 60)); export GIT_AUTHOR_DATE="$tick -0700" GIT_COMMITTER_DATE="$tick -0700"; }
+commit() { tick; git add -A; git commit -q -m "$1"; }
+seq 1 20 >file; echo other >other; printf 'one\ntwo\n' >ws; commit base; git tag base
+git checkout -q -b topic
+sed 's/^5$/five/' file >t; mv t file; commit 'change five
+
+With a body.
+
+Signed-off-by: A U Thor <author@example.com>'
+sed 's/^15$/fifteen/' file >t; mv t file; commit 'change fifteen'
+echo new >added; git rm -q other; commit 'add and remove'
+printf 'one\ntwo \n\tthree\n        four\n' >ws; commit 'bad white space'
+tick; echo x >>added; git add added; GIT_AUTHOR_NAME='Jürgen "J" Größer' GIT_AUTHOR_EMAIL=j@example.com git commit -q -m 'ünicode subject [tag] kept' 
+tick; git commit -q --allow-empty -m empty
+printf 'a\0b' >binary; commit binary
+git format-patch -q -o p base
+git format-patch -q --stdout base >mbox
+git format-patch -q --stdout --no-binary -1 topic >nobinary
+git format-patch -q --stdout --attach -1 topic~6 >mime
+git format-patch -q --stdout --base=base -2 topic~5 >withbase
+git format-patch -q --stdout --cover-letter -2 topic~5 >cover
+git format-patch -q --stdout --always -1 topic~1 >emptypatch
+perl -pe 's/\n/\r\n/' p/0001* >crlf
+{ sed '/^$/q' p/0001*; echo 'chatter'; echo '-- >8 --'; echo 'From: Real Author <real@example.com>'; echo 'Subject: real subject'; echo; sed '1,/^$/d' p/0001*; } >scissors
+sed 's/^ 4$/ four/' p/0001* >corruptctx
+sed 's/^@@ .*/@@ garbage/' p/0001* >corrupt
+sed '/^From: /d' p/0001* >noauthor
+sed 's/^Date: .*/Date: never/' p/0001* >baddate
+sed '/^Date: /d' p/0001* >nodate
+perl -pe 's/^(Subject: .*\n)/$1Message-ID: <id\@example.com>\n/' p/0001* >msgid
+sed 's/^Subject: .*/Subject: [PATCH] [foo] [bar] tags/' p/0001* >tags
+sed 's/^Subject: .*/Subject: /' p/0001* >nosubject
+sed 's/^index [0-9a-f]*/index 1234567/' p/0001* >noblob
+sed '/^index /d' p/0001* >noindex
+printf 'this is not a patch\n' >garbage
+printf 'From: A <a@example.com>\nSubject: no diff\n\njust text\n' >nodiff
+: >zero
+hg() { printf '# HG changeset patch\n# User Mercurial User <hg@example.com>\n# Date 1112911993 25200\n# Node ID 1234\n# Parent  5678\nhg subject\n\nhg body\n\n'; git diff topic~7 topic~6; }
+hg >hgpatch
+{ printf 'stgit subject\n\nFrom: Stacked User <stgit@example.com>\nDate: 2005-04-07 15:13:13 -0700\n\nstgit body\n---\n\n'; git diff topic~7 topic~6; } >stgit
+mkdir series; cp stgit series/first; printf '# This series applies on GIT commit abc\nfirst\n' >series/series
+mkdir -p maildir/cur maildir/new maildir/tmp; cp p/0001* maildir/cur/1:2,S; cp p/0002* maildir/new/2
+# The patches above must stay untracked.
+commit() { tick; git add -u; git commit -q -m "$1"; }
+git checkout -q -b conflicting base
+sed 's/^5$/FIVE/' file >t; mv t file; commit 'conflicting change'
+git checkout -q -b partial base
+sed 's/^15$/fifteen/' file >t; mv t file; commit 'already there'
+git checkout -q -b crlf-files base
+perl -pe 's/\n/\r\n/' file >t; mv t file; commit crlf
+git checkout -q -b renamed base
+git mv file moved; commit 'rename file'
+git checkout -q -b deleted base
+git rm -q file; commit 'delete file'
+git checkout -q -b added base
+echo different >added; git add added; commit 'add another'
+git checkout -q main
+mkdir hooks sub
+hook() { printf '#!/bin/sh\n%s\n' "$2" >"hooks/$1"; chmod +x "hooks/$1"; }
+hook applypatch-msg 'echo "applypatch-msg: $(basename "$1")"; echo "Hooked: yes" >>"$1"'
+hook pre-applypatch 'echo pre-applypatch; git diff --cached --name-only'
+hook post-applypatch 'echo post-applypatch'
+hook post-rewrite 'echo "post-rewrite $*"; cat'
+mkdir hooks-fail-msg hooks-fail-pre hooks-fail-post
+printf '#!/bin/sh\nexit 1\n' >hooks-fail-msg/applypatch-msg
+printf '#!/bin/sh\nexit 1\n' >hooks-fail-pre/pre-applypatch
+printf '#!/bin/sh\nexit 1\n' >hooks-fail-post/post-applypatch
+chmod +x hooks-fail-*/*
+git config gc.auto 0
+git config maintenance.auto false
+# Fewer files to copy for every case.
+git repack -adkq
+rm .git/hooks/*.sample

@@ -1333,8 +1333,9 @@ impl ConfigSet {
         }
     }
 
-    pub fn get_int(&self, key: &str) -> Option<i32> {
-        self.get_last(key.as_bytes()).map(|v| git_config_int(key.as_bytes(), v.value.as_deref(), &v.kvi))
+    pub fn get_int(&self, key: impl AsRef<[u8]>) -> Option<i32> {
+        let key = key.as_ref();
+        self.get_last(key).map(|v| git_config_int(key, v.value.as_deref(), &v.kvi))
     }
 
     pub fn get_uint(&self, key: &str) -> Option<u32> {
@@ -1544,7 +1545,7 @@ impl Repository {
         self.config_get_string(key)
     }
 
-    pub fn config_get_int(&'static self, key: &str) -> Option<i32> {
+    pub fn config_get_int(&'static self, key: impl AsRef<[u8]>) -> Option<i32> {
         self.config().get_int(key)
     }
 

@@ -1,0 +1,7 @@
+git init -q -b main r
+cd r
+for f in a b c 'q"t' -dash; do echo "$f" >"$f"; done; mkdir -p d/e; echo x >d/x; echo y >d/e/y; ln -s a link
+git add -- .; git commit -qm base
+echo mod >b; echo staged >c; git add c; echo both >c; echo s >n; git add n
+git init -q sub; git -C sub commit -qm s --allow-empty
+git -c protocol.file.allow=always submodule add -q ./sub sub 2>/dev/null || :

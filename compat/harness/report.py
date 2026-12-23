@@ -18,11 +18,11 @@ runs in the lane, whether or not ori ran it. Results come from one run only.
 The known breakages of upstream are counted separately: "broken" if ori fails as
 well, "fixed" if it does not.
 """
-import argparse, hashlib, json, sys
+import argparse, hashlib, json, os, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-RUNS = ROOT / ".work" / "runs"
+RUNS = Path(os.environ.get("ORI_WORK", ROOT / ".work")) / "runs"
 MANIFEST = ROOT / "compat" / "manifest"
 LANES = list(json.loads((Path(__file__).parent / "lanes.json").read_text()))
 CLASSES = ["match", "environment", "display", "different", "unsupported", "not-run"]

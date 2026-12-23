@@ -1,0 +1,238 @@
+# The checks for connectivity and the storing of objects run git rev-list,
+# git unpack-objects and git index-pack.
+git fetch
+git fetch origin
+git fetch -v
+git fetch -v -v
+git fetch -q
+git fetch -n
+git fetch --tags
+git fetch -t -f
+git fetch --no-tags
+git fetch --dry-run
+git fetch --dry-run --tags
+git fetch --porcelain
+git fetch --porcelain --tags -v
+git fetch --porcelain --dry-run --prune
+git fetch --porcelain -4
+git fetch --porcelain --recurse-submodules
+git fetch -p
+git fetch --prune -v
+git update-ref refs/remotes/origin/gone main; git fetch -p
+git update-ref refs/remotes/origin/gone main; git fetch --prune --dry-run
+git update-ref refs/remotes/origin/gone main; git fetch --prune --porcelain
+git update-ref refs/remotes/origin/gone main; git -c fetch.prune=true fetch
+git update-ref refs/remotes/origin/gone main; git -c fetch.prune=true -c remote.origin.prune=false fetch
+git update-ref refs/remotes/origin/gone main; git -c remote.origin.prune=true fetch --no-prune
+git update-ref refs/tags/mine main; git fetch --prune --prune-tags
+git update-ref refs/tags/mine main; git -c fetch.pruneTags=true fetch -p
+git update-ref refs/tags/mine main; git fetch --prune ../up 'refs/tags/*:refs/tags/*'
+git update-ref refs/tags/mine main; git fetch --prune origin 'refs/tags/*:refs/tags/*' -f
+git fetch -k; ls .git/objects/pack
+git fetch --keep origin topic; cat .git/FETCH_HEAD
+git -c fetch.unpackLimit=1 fetch
+git -c transfer.unpackLimit=1 fetch -v; ls .git/objects/pack
+git -c fetch.fsckObjects=true fetch
+git -c transfer.fsckObjects=true -c fetch.unpackLimit=1 fetch
+git fetch origin main
+git fetch origin main topic
+git fetch origin main:side
+git fetch origin main:refs/heads/new topic:refs/remotes/origin/renamed
+git fetch origin topic:side
+git fetch origin +topic:side
+git fetch -f origin topic:side
+git fetch --force --porcelain origin topic:side
+git fetch origin old:side
+git fetch origin main:main
+git fetch origin +main:main
+git fetch --update-head-ok origin main:main
+git fetch -u -f origin main:main
+git fetch origin none
+git fetch origin none:x
+git fetch origin 'refs/heads/none*:refs/none/*'
+git fetch origin ':'
+git fetch origin 'main:a:b'
+git fetch origin 'refs/*:x'
+git fetch origin ^main
+git fetch origin 'refs/heads/*:refs/x/*' '^refs/heads/main'
+git fetch origin 'refs/heads/*' ^refs/heads/main; cat .git/FETCH_HEAD
+git fetch origin refs/hidden/one:refs/hidden/one
+git fetch origin refs/heads/main:refs/heads/a refs/heads/topic:refs/heads/a
+git fetch origin refs/heads/main:refs/heads/a/b refs/heads/topic:refs/heads/a
+git fetch origin tag v2
+git fetch origin tag v1
+git fetch origin tag v1 -f
+git fetch -f origin tag v1
+git fetch origin tag
+git fetch origin tag none
+git fetch origin tag 'v*'
+git fetch origin HEAD
+git fetch origin @
+git fetch origin $(git -C ../up show-ref --hash refs/heads/topic)
+git fetch origin $(git -C ../up show-ref --hash refs/heads/topic):refs/heads/exact
+git fetch origin $(git -C ../up show-ref --hash refs/hidden/one)
+git -c protocol.version=0 fetch origin $(git -C ../up show-ref --hash refs/heads/topic)
+git fetch origin 1111111111111111111111111111111111111111
+git -c protocol.version=0 fetch origin 1111111111111111111111111111111111111111
+git fetch ../up
+git fetch -u "$(git config remote.second.uploadpack)" ../up
+git fetch --upload-pack "$(git config remote.second.uploadpack)" ../up
+git fetch --upload-pack "$(git config remote.second.uploadpack)" ../up main topic; cat .git/FETCH_HEAD
+git fetch --upload-pack "$(git config remote.second.uploadpack)" ../up main:x
+git fetch --upload-pack "$(git config remote.second.uploadpack)" ../up/.git/ main
+git fetch --upload-pack "$(git config remote.second.uploadpack)" . side
+git fetch --upload-pack "$(git config remote.second.uploadpack)" . main:x side:y
+git fetch . main
+git fetch second
+git fetch missing
+git fetch missing main
+git fetch none
+git fetch ''
+git fetch --all
+git fetch --all -v
+git fetch --all -q
+git fetch --all origin
+git fetch --all --prune --tags
+git fetch --multiple origin second
+git fetch --multiple origin missing second
+git fetch --multiple
+git fetch --multiple none
+git fetch both
+git fetch both main
+git fetch -j2 --multiple origin second 2>/dev/null; sort -o .git/FETCH_HEAD .git/FETCH_HEAD; git for-each-ref; rm -rf .git/reftable
+git fetch --jobs=1 both
+git -c fetch.all=true fetch
+git -c fetch.all=true fetch --no-all
+git -c fetch.all=bogus fetch
+git -c remote.second.skipFetchAll=true fetch --all
+git -c remote.second.skipDefaultUpdate=true fetch --all
+git fetch --append origin topic; git fetch -a origin main; cat .git/FETCH_HEAD
+git fetch --no-write-fetch-head origin main; cat .git/FETCH_HEAD
+git fetch --dry-run --write-fetch-head
+git fetch --atomic
+git fetch --atomic origin main:side topic:new
+git fetch --atomic origin main:new topic:side
+git fetch --atomic --prune
+git fetch --atomic origin main:refs/heads/new/x topic:refs/heads/new
+git fetch --set-upstream origin topic; git config --get-regexp 'branch\..*'
+git fetch --set-upstream origin main; git config --get-regexp 'branch\..*'
+git fetch --set-upstream origin main:refs/heads/new topic; git config --get-regexp 'branch\..*'
+git fetch --set-upstream origin; git config --get-regexp 'branch\..*'
+git symbolic-ref HEAD refs/heads/unborn; git fetch --set-upstream origin main; git config --get-regexp 'branch\..*'
+git fetch --refmap='refs/heads/*:refs/remotes/map/*' origin main
+git fetch --refmap= origin main
+git fetch --refmap=x
+git fetch --refmap=x:y
+git fetch --stdin </dev/null
+printf 'main\ntag v2\ntopic:refs/heads/stdin\n' | git fetch --stdin origin
+printf 'main\nbad:bad:bad\n' | git fetch --stdin origin
+printf 'main\n' | git fetch --stdin --all
+git fetch --depth=1
+git fetch --depth=1 origin topic; cat .git/shallow
+git fetch --depth=0
+git fetch --depth=-1
+git fetch --depth=x
+git fetch --deepen=1
+git fetch --deepen=-1
+git fetch --unshallow
+git fetch --depth=1 --unshallow
+git fetch --depth=1 --deepen=1
+git fetch --depth=1; git fetch --deepen=1; cat .git/shallow
+git fetch --depth=1; git fetch --unshallow; cat .git/shallow
+git fetch --depth=1 origin topic main; git fetch --depth=2; cat .git/shallow
+git fetch --shallow-exclude=refs/heads/old; cat .git/shallow
+git fetch --shallow-exclude=v1; cat .git/shallow
+git fetch --shallow-exclude=none
+git fetch --shallow-since=2000-01-01
+git fetch --shallow-since=2100-01-01
+git -c protocol.version=0 fetch --depth=1; cat .git/shallow
+git -c protocol.version=0 fetch --depth=1; git -c protocol.version=0 fetch --unshallow
+git -c protocol.version=0 fetch --shallow-exclude=refs/heads/old; cat .git/shallow
+git -C ../fresh fetch
+git -C ../fresh fetch -v --tags
+git -C ../fresh fetch --depth=1; cat ../fresh/.git/shallow
+git -C ../fresh fetch --depth=2 origin main; cat ../fresh/.git/shallow; git -C ../fresh fetch --unshallow
+git -C ../fresh fetch --depth=2 -v origin topic; git -C ../fresh fetch --deepen=1 origin topic; cat ../fresh/.git/shallow
+git -C ../fresh -c protocol.version=0 fetch
+git -C ../fresh -c protocol.version=1 fetch
+git -C ../fresh -c protocol.version=0 fetch --depth=1; cat ../fresh/.git/shallow
+git -C ../fresh fetch --filter=blob:none; cat ../fresh/.git/config; ls ../fresh/.git/objects/pack
+git -C ../fresh fetch --filter=blob:limit=1k origin main; cat ../fresh/.git/config
+git -C ../fresh fetch --filter=tree:0; git -C ../fresh fetch --refetch --no-filter; ls ../fresh/.git/objects/pack
+git -C ../fresh fetch --filter=blob:none; git -C ../fresh fetch --refetch; ls ../fresh/.git/objects/pack
+git -C ../fresh fetch --filter=bogus
+git -C ../fresh -c protocol.version=0 fetch --filter=blob:none; cat ../fresh/.git/config
+git -C ../up config uploadpack.allowFilter false; git -C ../fresh fetch --filter=blob:none; cat ../fresh/.git/config
+git -C ../fresh fetch; git -C ../fresh fetch -v
+git -C ../fresh fetch; git -C ../fresh fetch --refetch
+git -C ../fresh -c fetch.unpackLimit=1 fetch; ls ../fresh/.git/objects/pack
+git -C ../fresh -c remote.origin.followRemoteHEAD=never fetch
+git -C ../fresh -c remote.origin.followRemoteHEAD=always fetch
+git -C ../fresh -c remote.origin.followRemoteHEAD=bogus fetch
+git -C ../fresh -c fetch.followRemoteHEAD=never fetch
+git -C ../up symbolic-ref HEAD refs/heads/topic; git fetch
+git -C ../up symbolic-ref HEAD refs/heads/topic; git -c remote.origin.followRemoteHEAD=warn fetch
+git -C ../up symbolic-ref HEAD refs/heads/topic; git -c remote.origin.followRemoteHEAD=warn-if-not-main fetch
+git -C ../up symbolic-ref HEAD refs/heads/topic; git -c remote.origin.followRemoteHEAD=warn-if-not-topic fetch
+git -C ../up symbolic-ref HEAD refs/heads/topic; git -c remote.origin.followRemoteHEAD=always fetch
+git -C ../up symbolic-ref HEAD refs/heads/none; git fetch
+git -c fetch.output=compact fetch
+git -c fetch.output=full fetch
+git -c fetch.output=bogus fetch
+git -c fetch.output=compact fetch origin main:x topic:side
+git -c fetch.showForcedUpdates=false fetch
+git fetch --no-show-forced-updates
+git fetch --show-forced-updates
+git -c protocol.version=0 fetch
+git -c protocol.version=1 fetch
+git -c fetch.negotiationAlgorithm=skipping fetch
+git -c fetch.negotiationAlgorithm=noop fetch
+git -c fetch.negotiationAlgorithm=consecutive fetch
+git -c fetch.negotiationAlgorithm=default -c protocol.version=0 fetch
+git -c fetch.negotiationAlgorithm=skipping -c protocol.version=0 fetch
+git -c fetch.negotiationAlgorithm=noop -c protocol.version=0 fetch
+git -c fetch.negotiationAlgorithm=bogus fetch
+git -c feature.experimental=true fetch
+git fetch --negotiation-tip=side
+git fetch --negotiation-tip=refs/heads/s*
+git fetch --negotiation-tip=none
+git fetch --negotiation-restrict=main
+git fetch --negotiation-include=side
+git fetch --negotiation-include=none
+git fetch --negotiate-only origin
+git fetch --negotiate-only --negotiation-tip=main origin
+git fetch --negotiate-only --negotiation-tip=main --negotiation-tip=side origin
+git fetch --negotiate-only --negotiation-tip=side --negotiation-tip=main origin
+git fetch --negotiate-only $(git -C ../up rev-list --all | sed 's/^/--negotiation-tip=/' | while read o; do git cat-file -e ${o#*=} 2>/dev/null && echo $o; done) origin
+for i in 1 2 3 4 5 6 7 8 9; do git commit-tree -m $i -p main main^{tree}; done >c; git push -q origin $(sed 's|.*|&:refs/heads/&|' c); git fetch --negotiate-only $(sed 's|^|--negotiation-tip=|' c) origin
+git -c protocol.version=0 fetch --negotiate-only --negotiation-tip=main origin
+git fetch --negotiate-only --recurse-submodules --negotiation-tip=main origin
+git fetch -o one origin
+git -c protocol.version=0 fetch -o one origin
+git fetch --recurse-submodules=no
+git fetch --recurse-submodules=yes
+git fetch --recurse-submodules=bogus
+git fetch --no-recurse-submodules
+git fetch --submodule-prefix=x/ origin
+git fetch --update-shallow
+git fetch --progress -q
+git fetch --none
+git fetch -h
+git fetch origin main -v
+git -c branch.main.merge=refs/heads/topic fetch; cat .git/FETCH_HEAD
+git -c branch.main.merge=refs/heads/none fetch; cat .git/FETCH_HEAD
+git config --add branch.main.merge refs/heads/topic; git fetch; cat .git/FETCH_HEAD
+git config remote.origin.tagOpt --tags; git fetch
+git config remote.origin.tagOpt --no-tags; git fetch
+git config remote.origin.mirror true; git config remote.origin.fetch '+refs/*:refs/*'; git fetch
+git config remote.origin.fetch refs/heads/main:refs/heads/side; git fetch
+git config --unset-all remote.origin.fetch; git fetch; cat .git/FETCH_HEAD
+git config --add remote.origin.fetch ^refs/heads/main; git fetch
+git config --add remote.origin.fetch bogus:bogus:bogus; git fetch
+git update-ref --no-deref HEAD side; git fetch; cat .git/FETCH_HEAD
+git -C ../up config transfer.hideRefs refs/heads/topic; git fetch
+git -C ../up config uploadpack.advertiseRefInWant true; git -C ../up config uploadpack.allowRefInWant true; git fetch origin main:refs/heads/w
+mkdir -p .git/hooks; printf '#!/bin/sh\necho "$1"; cat\n' >.git/hooks/reference-transaction; chmod +x .git/hooks/reference-transaction; git fetch origin main:side 2>&1
+mkdir -p .git/hooks; printf '#!/bin/sh\nexit 1\n' >.git/hooks/reference-transaction; chmod +x .git/hooks/reference-transaction; git fetch
+rm -rf ../up/.git/objects/pack ../up/.git/objects/??; git fetch
+git config remote.origin.uploadpack false; git fetch

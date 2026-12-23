@@ -1,0 +1,63 @@
+# git fetch-pack
+git fetch-pack
+git fetch-pack -h
+git fetch-pack --none ../up
+git fetch-pack --upload-pack=git-upload-pack ../missing main
+git fetch-pack --diag-url host:path
+git fetch-pack --diag-url ssh://u@host:22/path
+git fetch-pack --diag-url ../up
+git fetch-pack --diag-url git://host/path
+git fetch-pack ../up
+git fetch-pack --all ../up
+git fetch-pack --exec=git-upload-pack ../up refs/heads/main
+git fetch-pack ../up main
+git fetch-pack ../up refs/heads/main refs/heads/none
+git fetch-pack -v ../up refs/heads/topic
+git fetch-pack -q ../up refs/heads/topic refs/tags/v2
+git fetch-pack -k ../up refs/heads/topic; ls .git/objects/pack | sed 's/\..*//'
+git fetch-pack --include-tag ../up refs/heads/main
+git fetch-pack --thin -k ../up refs/heads/main; sed 's/ [0-9].*//' .git/objects/pack/*.keep; rm .git/objects/pack/*.keep
+git fetch-pack --depth=1 ../up refs/heads/main; cat .git/shallow
+git fetch-pack --shallow-since=2100-01-01 ../up refs/heads/main
+git fetch-pack --shallow-exclude=refs/heads/old ../up refs/heads/main; cat .git/shallow
+git fetch-pack --no-progress ../up refs/heads/main
+git fetch-pack ../up $(git -C ../up show-ref --hash refs/heads/topic)
+git fetch-pack ../up "$(git -C ../up show-ref --hash refs/heads/topic) refs/heads/topic"
+git fetch-pack ../up "$(git -C ../up show-ref --hash refs/heads/topic) refs/heads/main"
+printf 'refs/heads/main\nrefs/heads/topic\n' | git fetch-pack --stdin ../up
+git -C ../fresh fetch-pack --all ../up
+git -C ../fresh fetch-pack --filter=blob:none ../up refs/heads/main; ls ../fresh/.git/objects/pack
+git -C ../fresh fetch-pack --filter=blob:none --no-filter ../up refs/heads/main
+git -C ../fresh -c protocol.version=2 fetch-pack --all ../up
+git -c protocol.version=0 fetch-pack --all ../up
+git -c protocol.version=1 fetch-pack -v ../up refs/heads/topic
+git -c protocol.version=0 fetch-pack --depth=2 ../up refs/heads/main; cat .git/shallow
+# git send-pack
+git send-pack
+git send-pack -h
+git send-pack --none ../bare
+git send-pack --receive-pack=git-receive-pack ../missing main
+git send-pack ../bare
+git send-pack ../bare main
+git send-pack --exec=git-receive-pack ../bare main~1:refs/heads/new
+git send-pack -v ../bare main side
+git send-pack -n ../bare main:refs/heads/new
+git send-pack ../bare side:main
+git send-pack --force ../bare side:main
+git send-pack ../bare +side:main
+git send-pack --all ../bare
+git send-pack --all ../bare main
+git send-pack --mirror ../bare
+git send-pack --atomic ../bare main:refs/heads/new side:main
+git send-pack ../bare :old
+git send-pack ../bare none
+git send-pack --thin ../bare main:refs/heads/new
+git send-pack --force-with-lease=main:side ../bare side:main
+git send-pack --force-with-lease=main:main ../bare side:main
+git send-pack --push-option=x ../bare main:refs/heads/new
+git send-pack --signed ../bare main:refs/heads/new
+git send-pack --helper-status ../bare main:refs/heads/new side:main
+git send-pack --remote=origin ../bare main:refs/heads/new
+git send-pack --remote=second ../bare main:refs/heads/new
+git send-pack --progress -q ../bare main:refs/heads/new
+printf 'main:refs/heads/a\nside:refs/heads/b\n' | git send-pack --stdin ../bare

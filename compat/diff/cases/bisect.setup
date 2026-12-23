@@ -1,0 +1,37 @@
+git init -q -b main . 2>/dev/null
+t=1112912000
+commit() { t=$((t+60)); GIT_COMMITTER_DATE="$t -0700" GIT_AUTHOR_DATE="$t -0700" git commit -q -m "$1"; git tag "$1"; }
+step() { echo $1 >n; echo $1 >>$2; git add n $2; commit c$1; }
+mkdir dir; step 1 a; step 2 dir/b; step 3 a; step 4 dir/b
+git checkout -q -b side; for i in 1 2 3; do echo $i >s; if [ $i = 2 ]; then echo x >bug; fi; git add .; commit s$i; done
+git checkout -q main; step 5 a; step 6 dir/b; step 7 a
+t=$((t+60)); GIT_COMMITTER_DATE="$t -0700" git merge -q -m merge side; git tag m
+step 8 dir/b; step 9 a; step 10 dir/b; step 11 a; step 12 dir/b
+git checkout -q -b other c3; for i in 1 2 3; do echo $i >o; git add o; commit o$i; done
+git checkout -q main
+git tag tree c1^{tree}; git tag -a -m annotated annotated c9
+cat >../below <<\EOF
+#!/bin/sh
+# good while the number is below the argument
+test "$(git show BISECT_HEAD:n)" -lt $1
+EOF
+cat >../nobug <<\EOF
+#!/bin/sh
+! git cat-file -e BISECT_HEAD:bug 2>/dev/null
+EOF
+cat >../skipping <<\EOF
+#!/bin/sh
+# cannot test the numbers from $2 to $3
+n=$(git show BISECT_HEAD:n)
+test $n -ge $2 && test $n -le $3 && exit 125
+test $n -lt $1
+EOF
+cat >../state <<\EOF
+#!/bin/sh
+git for-each-ref refs/bisect; git rev-parse --verify BISECT_HEAD BISECT_EXPECTED_REV
+for f in .git/BISECT_*; do echo "$f:"; cat $f; done
+EOF
+chmod +x ../below ../nobug ../skipping ../state
+git worktree add -q ../wt c12 2>/dev/null
+git clone -q --bare . ../bare.git
+echo x >new; git add -N new; cp .git/index ../intent; git reset -q; rm new

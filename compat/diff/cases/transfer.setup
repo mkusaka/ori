@@ -1,0 +1,36 @@
+git init -q -b main ../up
+cd ../up
+for i in 1 2 3; do echo $i >file; git add file; git commit -q -m "c$i"; done
+git branch old HEAD~1
+git tag -m tag v1 HEAD~2
+cd ../repo
+git clone -q ../up ../clone
+rm -rf .git; mv ../clone/.git .; rm -rf ../clone; git reset -q --hard
+git config maintenance.auto false
+git branch side HEAD~1
+echo mine >mine; git add mine; git commit -q -m mine
+cd ../up
+for i in 4 5; do echo $i >file; git add file; git commit -q -m "c$i"; done
+git tag -m tag v2
+git tag light HEAD~1
+git tag -f -m moved v1 HEAD >/dev/null
+git checkout -q -b topic HEAD~2; echo topic >topic; git add topic; git commit -q -m topic
+git tag -m unrelated off
+git reset -q --hard HEAD~1
+git branch -f old HEAD~2
+git checkout -q main
+git branch heads/x
+git update-ref refs/hidden/one main~3
+git config uploadpack.allowFilter true
+cd ../repo
+git init -q -b main ../fresh
+git -C ../fresh config maintenance.auto false
+git -C ../fresh config remote.origin.url ../up
+git -C ../fresh config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+git config remote.second.url ../up
+git config remote.second.fetch '+refs/heads/*:refs/remotes/second/*'
+git config remotes.both 'origin second'
+git config remote.missing.url ../missing
+git clone -q --bare . ../bare
+git -C ../bare config receive.autogc false
+git -C ../bare branch old main~1

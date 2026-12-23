@@ -19,6 +19,7 @@ use crate::odb::ForEachObjectOptions;
 use crate::oid_array::OidArray;
 use crate::oidtree::OidPrefix;
 use crate::path::repo_file_exists;
+use crate::pretty::{PrettyPrintContext, repo_format_commit_message};
 use crate::prio_queue::PrioQueue;
 use crate::read_cache::IndexState;
 use crate::refs::{
@@ -222,10 +223,14 @@ fn parse_oid_prefix(name: &[u8], algo: Option<HashAlgo>) -> Option<OidPrefix> {
     Some(OidPrefix { hash, hexlen: name.len(), algo })
 }
 
-/// `%ad` with short dates and `%s` of `repo_format_commit_message()`, which is
-/// part of pretty.c.
+/// The date and subject shown for an ambiguous commit.
 fn format_date_and_subject(commit: CommitRef) -> Vec<u8> {
-    die!("not ported: formatting the ambiguous commit {}", commit.object.oid)
+    let pp = PrettyPrintContext { date_mode: DateModeType::Short.into(), ..Default::default() };
+    let mut desc = Vec::new();
+    repo_format_commit_message(the_repository(), commit, b"%ad", &mut desc, &pp);
+    desc.extend(b" - ");
+    repo_format_commit_message(the_repository(), commit, b"%s", &mut desc, &pp);
+    desc
 }
 
 /// Appends a line of the list of candidates.

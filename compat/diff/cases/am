@@ -1,0 +1,242 @@
+git am p/*
+git am mbox
+git am <mbox
+git am - <mbox
+git am -q p/*
+git am p/0001* p/0002*
+git am p
+git am maildir
+git am -s p/0001*
+git am -s p/0002*
+git am --signoff --no-signoff p/0002*
+git am -k tags
+git am tags
+git am -b tags
+git am --keep-non-patch tags
+git am -m msgid
+git am --message-id --no-message-id msgid
+git -c am.messageid=true am msgid
+git -c am.messageid=true am --no-message-id msgid
+git am -c scissors
+git am scissors
+git am --scissors --no-scissors scissors
+git -c mailinfo.scissors=true am scissors
+git -c mailinfo.scissors=true am --no-scissors scissors
+git am mime
+git am withbase
+git am cover
+git am emptypatch
+git am --empty=stop emptypatch
+git am --empty=drop emptypatch
+git am --empty=keep emptypatch
+git am --empty=bogus emptypatch
+git am --empty=drop nodiff
+git am --empty=keep nodiff; git log -1 --stat --format='%an, %s%n%b'; for t in $(git log -1 --format='%at %ct'); do test $t -gt 1700000000 && echo now || echo $t; done; rm -r .git
+git am nodiff
+git am nodiff; git am --allow-empty; git log -1 --stat --format='%an, %s%n%b'; for t in $(git log -1 --format='%at %ct'); do test $t -gt 1700000000 && echo now || echo $t; done; rm -r .git
+git am nodiff; git am --skip
+git am nodiff; git am --resolved
+git am --empty=keep p/0006*
+git am crlf
+git am --keep-cr crlf
+git -c am.keepcr=true am crlf
+git -c am.keepcr=true am --no-keep-cr crlf
+git read-tree -um HEAD crlf-files && git update-ref HEAD crlf-files && git am --keep-cr crlf
+git read-tree -um HEAD crlf-files && git update-ref HEAD crlf-files && git am --keep-cr --ignore-whitespace p/0001*
+git am --quoted-cr=strip crlf
+git am --quoted-cr=bogus crlf
+git am hgpatch
+git am --patch-format=hg hgpatch
+git am stgit
+git am --patch-format=stgit stgit
+git am series/series
+git am --patch-format=stgit-series series/series
+git am --patch-format=mbox p/0001*
+git am --patch-format=mboxrd p/0001*
+git am --patch-format=mbox hgpatch
+git am --patch-format=bogus p/0001*
+git am garbage
+git am zero
+git am missing
+git am p/0001* missing
+git am noauthor
+git am baddate
+git am nodate; git log -1 --stat --format='%an, %s%n%b'; for t in $(git log -1 --format='%at %ct'); do test $t -gt 1700000000 && echo now || echo $t; done; rm -r .git
+git am nosubject
+git am -u p/0005*
+git am --no-utf8 p/0005*
+git -c i18n.commitEncoding=ISO-8859-1 am p/0005*
+git am p/0003* p/0004*
+git am --whitespace=fix p/0004*
+git am --whitespace=error p/0004*
+git am --whitespace=nowarn p/0004*
+git am --whitespace=bogus p/0004*
+git am --directory=sub p/0003*
+git am --directory=sub --include='*added' p/0003*
+git am --exclude=other p/0003*
+git am --include=added p/0003*
+git am -p0 p/0001*
+git am -p2 p/0001*
+git am -C1 corruptctx
+git am corruptctx
+git am --reject p/0001* p/0002*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am --reject p/0001*
+git am nobinary
+git am p/0007*
+git am -n p/0001*
+git am --no-verify p/0001*
+git am --committer-date-is-author-date p/0001* p/0002*
+git am --ignore-date p/0001*; git log -1 --stat --format='%an, %s%n%b'; for t in $(git log -1 --format='%at %ct'); do test $t -gt 1700000000 && echo now || echo $t; done; rm -r .git
+git am --ignore-date --committer-date-is-author-date p/0001*; git log -1 --stat --format='%an, %s%n%b'; for t in $(git log -1 --format='%at %ct'); do test $t -gt 1700000000 && echo now || echo $t; done; rm -r .git
+git am --committer-date-is-author-date baddate
+GIT_COMMITTER_NAME= GIT_COMMITTER_EMAIL= git am p/0001*
+git -c user.useConfigOnly=true am p/0001*
+git -c rerere.enabled=true am p/0001* p/0002*
+git am --rerere-autoupdate p/0001*
+git am --no-rerere-autoupdate p/0001*
+git am -i p/0001* </dev/null
+git am --resolvemsg='my message' corrupt
+git am corrupt
+git -c advice.mergeConflict=false am corrupt
+git -c advice.amWorkDir=false am corrupt
+git am corruptctx; git am --show-current-patch
+git am corruptctx; git am --show-current-patch=diff
+git am corruptctx; git am --show-current-patch=raw
+git am corruptctx; git am --show-current-patch=bogus
+git am corruptctx; git am --show-current-patch=diff --show-current-patch=raw
+git am corruptctx; git am --show-current-patch=diff --show-current-patch=diff
+git am corruptctx p/0002*; git am --skip
+git am corruptctx p/0002*; git am --abort
+git am corruptctx p/0002*; git am --quit
+git am corruptctx p/0002*; git am --resolved
+git am corruptctx p/0002*; git am --continue
+git am corruptctx p/0002*; git am -r
+git am corruptctx p/0002*; echo x >>file; git update-index file; git am --resolved
+git am corruptctx p/0002*; echo x >>file; git update-index file; git am -r -s
+git am corruptctx p/0002*; echo x >>file; git am --resolved
+git am corruptctx p/0002*; echo x >>file; git update-index file; git am --skip
+git am corruptctx p/0002*; echo x >>file; git update-index file; git am --abort
+git am corruptctx p/0002*; echo x >>other; git am --abort
+git am corruptctx p/0002*; git am p/0001*
+git am corruptctx p/0002*; git am <p/0001*
+git am corruptctx p/0002*; git am -i --skip </dev/null
+git am -s corruptctx p/0002*; git am --skip
+git am -q corruptctx p/0002*; git am --skip
+git am --whitespace=fix corruptctx p/0004*; git am --skip
+git am corruptctx p/0002*; git am --reject --resolved
+git am p/0001* corruptctx; git am --abort
+git am p/0001* corruptctx; git am --quit
+git am p/0001* corruptctx; git update-ref HEAD base; git am --abort
+git am p/0001* corruptctx; echo '5' >.git/rebase-apply/next; git am --skip
+git am corruptctx; rm .git/rebase-apply/last; git am --skip
+git am corruptctx; rm .git/rebase-apply/author-script; echo x >>file; git update-index file; git am --resolved
+git am corruptctx; echo "GIT_AUTHOR_NAME='x'" >.git/rebase-apply/author-script; echo x >>file; git update-index file; git am --resolved
+git am corruptctx; rm .git/rebase-apply/final-commit; echo x >>file; git update-index file; git am --resolved
+git am corruptctx; rm -r .git/rebase-apply; mkdir .git/rebase-apply; git am --abort
+git am corruptctx; rm -r .git/rebase-apply; mkdir .git/rebase-apply; git am p/0001*
+git am --skip
+git am --abort
+git am --quit
+git am --resolved
+git am --continue
+git am --retry
+git am --allow-empty
+git am --show-current-patch
+git am --skip --abort
+git am --abort p/0001*
+git am -h
+git am --bogus
+git am --binary p/0001*
+echo dirty >>file; git am p/0001*
+echo dirty >>file; git update-index file; git am p/0001*
+echo dirty >>other; git am p/0001*
+echo dirty >>other; git update-index other; git am p/0001*
+git symbolic-ref HEAD refs/heads/unborn; git read-tree --empty; rm file other ws; git am p/0003*
+git symbolic-ref HEAD refs/heads/unborn; git read-tree --empty; rm file other ws; git format-patch --root --stdout base >root; git am root
+git symbolic-ref HEAD refs/heads/unborn; git read-tree --empty; rm file other ws; git am corrupt; git am --abort
+git symbolic-ref HEAD refs/heads/unborn; git read-tree --empty; rm file other ws; git format-patch --root --stdout base >root; git am root corrupt; git am --abort
+git update-ref --no-deref HEAD base; git am p/0001*
+cd sub && git am ../p/0001*
+cd sub && git am ../p/0001* ../corrupt; git am --abort
+git -c core.hooksPath=hooks am p/0001* p/0002*
+git -c core.hooksPath=hooks am --no-verify p/0001*
+git -c core.hooksPath=hooks am corruptctx; echo x >>file; git update-index file; git -c core.hooksPath=hooks am --resolved
+git -c core.hooksPath=hooks-fail-msg am p/0001*
+git -c core.hooksPath=hooks-fail-msg am -n p/0001*
+git -c core.hooksPath=hooks-fail-pre am p/0001*
+git -c core.hooksPath=hooks-fail-pre am -n p/0001*
+git -c core.hooksPath=hooks-fail-post am p/0001* p/0002*
+git am --rebasing mbox
+git -c core.hooksPath=hooks am --rebasing mbox
+git -c core.hooksPath=hooks -c notes.rewriteRef=refs/notes/commits am --rebasing mbox
+git notes add -m note topic~6 && git -c notes.rewriteRef=refs/notes/commits am --rebasing mbox && git notes list
+git notes add -m note topic~6 && git -c notes.rewriteRef=refs/notes/commits am mbox && git notes list
+git -c am.threeWay=true am p/0001*
+git am -3 p/0001*
+git am -3 p/*
+git am --3way --no-3way corruptctx
+git -c am.threeWay=true am --no-3way corruptctx
+git am -3 corruptctx
+git config apply.whitespace fix; git am p/0004*
+git config am.keepcr x; git am p/0001*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am -3 p/0001*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am -3 -q p/0001*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git -c am.threeWay=true am p/0001* p/0002*; git am --skip
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am -3 p/0001* p/0002*; git am --resolved
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am -3 p/0001* p/0002*; git am --abort
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am -3 p/0001* p/0002*; git am --quit
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am -3 p/0001* p/0002*; git show topic~6:file >file; git update-index file; git am --resolved
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am -3 p/0001* p/0002*; git show HEAD:file >file; git update-index file; git am --resolved
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am -3 p/0001*; git am --show-current-patch=diff
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git -c advice.mergeConflict=false am -3 p/0001*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git -c merge.conflictStyle=diff3 am -3 p/0001*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git -c merge.conflictStyle=zdiff3 am -3 p/0001*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git -c rerere.enabled=true am -3 p/0001*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git config rerere.enabled true; git am -3 p/0001*; git show topic~6:file >file; git update-index file; git am --resolved; git read-tree -um HEAD conflicting; git update-ref HEAD conflicting; git am -3 p/0001*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git config rerere.enabled true; git am -3 p/0001*; git show topic~6:file >file; git update-index file; git am --resolved; git read-tree -um HEAD conflicting; git update-ref HEAD conflicting; git am -3 --rerere-autoupdate p/0001*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git config rerere.enabled true; git am -3 p/0001*; git am --skip; ls .git/rr-cache | wc -l
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git -c core.hooksPath=hooks am -3 p/0001* p/0002*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am -3 -C1 corruptctx
+git read-tree -um HEAD partial && git update-ref HEAD partial && git am -3 p/0001* p/0002*
+git read-tree -um HEAD partial && git update-ref HEAD partial && git am -3 -q p/0001* p/0002*
+git read-tree -um HEAD partial && git update-ref HEAD partial && git am -3 p/0002*
+git read-tree -um HEAD partial && git update-ref HEAD partial && git -c core.hooksPath=hooks am -3 p/0001* p/0002* p/0003*
+git read-tree -um HEAD partial && git update-ref HEAD partial && git am -3 mbox
+git read-tree -um HEAD renamed && git update-ref HEAD renamed && git am -3 p/0001* p/0002*
+git read-tree -um HEAD renamed && git update-ref HEAD renamed && git am -3 mbox
+git read-tree -um HEAD renamed && git update-ref HEAD renamed && git -c merge.renames=false am -3 p/0001*
+git read-tree -um HEAD renamed && git update-ref HEAD renamed && git am p/0001*
+git read-tree -um HEAD deleted && git update-ref HEAD deleted && git am -3 p/0001*
+git read-tree -um HEAD deleted && git update-ref HEAD deleted && git am -3 -q p/0001*
+git read-tree -um HEAD added && git update-ref HEAD added && git am -3 p/0003*
+git read-tree -um HEAD added && git update-ref HEAD added && git am -3 p/0003* p/0004*; git am --skip
+git read-tree -um HEAD crlf-files && git update-ref HEAD crlf-files && git am -3 p/0001*
+git read-tree -um HEAD crlf-files && git update-ref HEAD crlf-files && git am -3 --ignore-whitespace p/0001*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am -3 noblob
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am -3 noindex
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am -3 nobinary
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am -3 --directory=sub p/0001*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am -3 --exclude=file p/0001*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am -3 --whitespace=fix p/0001* p/0004*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am -3 --reject p/0001*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && git am --rebasing -3 mbox; cat .git/REBASE_HEAD
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && cd sub && git am -3 ../p/0001*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && echo dirty >>file; git am -3 p/0001*
+git read-tree -um HEAD conflicting && git update-ref HEAD conflicting && echo dirty >>file; git update-index file; git am -3 p/0001*
+git am -3 noblob
+git am -3 nobinary
+git am -3 garbage
+git symbolic-ref HEAD refs/heads/unborn; git read-tree --empty; rm file other ws; git am -3 p/0001*
+sed 's/^# Date.*/# Date 1112911993 0/' hgpatch >h; git am h
+sed 's/^# Date.*/# Date 1112911993 -34200/' hgpatch >h; git am h
+sed 's/^# Date.*/# Date 1112911993 1/' hgpatch >h; git am h
+sed 's/^# Date.*/# Date 1112911993 25200 x/' hgpatch >h; git am h
+sed 's/^# Date.*/# Date 1112911993/' hgpatch >h; git am h
+sed 's/^# Date.*/# Date 1112911993x 0/' hgpatch >h; git am h
+sed 's/^# Date.*/# Date x 0/' hgpatch >h; git am h
+sed 's/^# Date.*/# Date /' hgpatch >h; git am h
+sed 's/^# Date.*/# Date 99999999999999999999999 0/' hgpatch >h; git am h
+sed 's/^# Date.*/# Date 1112911993 99999999999999999999999/' hgpatch >h; git am h
+sed 's/^# Date.*/# Date -5 0/' hgpatch >h; git am h
+sed 's/^# Date.*/# Date 1112911993  25200/' hgpatch >h; git am h
+sed 's/^# Date.*/# Date 18446744073709551615 0/' hgpatch >h; git am h

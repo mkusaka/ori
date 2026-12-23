@@ -1,0 +1,50 @@
+set -e
+git init -q -b main .
+git config diff.renames true
+n=0
+d () { n=$((n + 1)); export GIT_COMMITTER_DATE="$((1112911993 + n * 100)) +0200" GIT_AUTHOR_DATE="$((1112911993 + n * 60)) -0330"; }
+c () { d; git add -A; git commit -q -m "$1"; }
+for i in 1 2 3 4 5 6 7 8 9; do echo "line $i of a longer file"; done >file
+mkdir dir; echo one >dir/one; echo two >'dir/with space'; printf 'q\n' >'dir/quo"te'; printf 't\n' >'tab	name'
+c 'initial'
+cp file copy; echo 1 >>copy; echo changed >>dir/one; c 'copy
+and a body'
+git mv file moved; chmod +x dir/one; ln -s moved link; c rename
+d; git tag -a -m 'annotated tag' v1
+git tag light
+git checkout -q -b side
+rm -r dir; echo now-a-file >dir; c 'directory to file'
+rm dir; mkdir -p dir/deep/er; echo x >dir/deep/er/x; c 'file to directory'
+git checkout -q main
+printf 'bin\0ary' >bin; : >empty; c 'binary and empty'
+d; git merge -q -m 'merge side' side
+d; git tag -s -m no nosig 2>/dev/null || :
+sub=$(git rev-parse HEAD~1)
+git update-index --add --cacheinfo 160000,$sub,sub && git commit -q -m submodule && rm -rf sub && mkdir sub
+printf 'caf\351\n' >msg; d; git -c i18n.commitEncoding=iso-8859-1 commit -q --allow-empty -F msg; rm msg
+d; git commit -q --allow-empty --allow-empty-message -m ''
+git branch other main~2 && git branch same main
+raw=$(git cat-file commit HEAD | sed '/^$/,$d')
+printf '%s\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----\ngpgsig-sha256 -----BEGIN SSH SIGNATURE-----\n BBBB\n -----END SSH SIGNATURE-----\n\nsigned commit\n' "$raw" | git hash-object -t commit -w --stdin >o
+git branch signed $(cat o)
+printf '%s\nencoding nosuch\n\nodd encoding\n' "$raw" | git hash-object -t commit -w --stdin >o
+git branch oddenc $(cat o)
+printf '%s\n\nno newline, \303\251' "$raw" | sed 's/^author .*/author broken line/' | git hash-object --literally -t commit -w --stdin >o
+git branch badident $(cat o)
+t () { printf 'object %s\ntype %s\ntag %s\n%b' "$(git rev-parse $2)" $3 $1 "$4" | git hash-object --literally -t tag -w --stdin >o; git update-ref refs/tags/$1 $(cat o); }
+who='tagger T <t@example.com> 1112912000 +0000\n'
+t stag main commit "$who\nsigned tag\n-----BEGIN PGP SIGNATURE-----\nxx\n-----END PGP SIGNATURE-----\n"
+t notagger main~1 commit '\nno tagger\n'
+t nomsg main~1 commit "$who"
+t treetag 'main^{tree}' tree "$who\nof a tree\n"
+t blobtag main:empty blob "$who\nof a blob\n"
+t outer v1 tag "$who\nouter\n"
+t outest outer tag "$who\noutest\n"
+t treetree treetag tag "$who\nof a tag of a tree\n"
+git tag ablob main:copy; git tag atree 'main^{tree}'
+rm o
+git checkout -q --orphan alone && git rm -q -rf . && echo alone >alone && c alone && git checkout -q -f main
+git notes add -m 'a note' v1^{commit}
+echo ":7 $(git rev-parse main~3)" >m.ok; echo ":9 $(git rev-parse main~3)" >>m.ok; echo ":20 $(git rev-parse main:empty)" >>m.ok; echo ":12 $(git rev-parse side)" >>m.ok
+echo 'x' >m.bad1; echo ":0 $(git rev-parse main)" >m.bad2; echo ":3 $(git rev-parse main | tr 0-9a-f 1)" >m.bad3; printf ':3 12' >m.bad4; echo ':3 zz' >m.bad5; : >m.empty
+rm -f .git/hooks/*.sample

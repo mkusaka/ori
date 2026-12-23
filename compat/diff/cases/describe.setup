@@ -1,0 +1,22 @@
+set -e
+git init -q -b main .
+n=0
+c () { n=$((n + 1)); echo $n >$1; git add $1; GIT_COMMITTER_DATE="$((1112911993 + n * 100)) +0000" git commit -q -m "$1 $n"; }
+t () { n=$((n + 1)); GIT_COMMITTER_DATE="$((1112911993 + n * 100)) +0000" git tag "$@"; }
+mkdir d
+c a && t -a -m R v1.0
+c b && t light && t release/l
+c d/c && t -a -m old old && t -a -m new new && t -a -m older older
+git update-ref refs/heads/topic HEAD~1 && git checkout -q topic
+c e && c f && t -a -m side side && c g && t lside
+git checkout -q main
+c h && c i
+git merge -q -m m1 topic && t -a -m merged merged~x 2>/dev/null || :
+c j && t zlight
+git checkout -q -b long && for i in 1 2 3 4 5 6 7 8 9 10 11 12 13; do c l$i; t -a -m l l$i; done && c last
+git checkout -q main && c k
+git tag blobtag $(git rev-parse HEAD:a) && git tag -a -m blob ablob HEAD:a && git tag tree 'HEAD^{tree}'
+git tag -a -m nested nested v1.0
+git update-ref refs/remotes/origin/r HEAD~1 && git update-ref refs/other/o HEAD
+git checkout -q --orphan alone && git rm -q -r -f . && c alone && git checkout -q main
+rm -f .git/hooks/*.sample

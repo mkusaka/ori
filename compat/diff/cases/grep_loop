@@ -1,0 +1,5 @@
+known:perl -e 'alarm 10; exec @ARGV' git grep --no-index -W world -- end
+known:perl -e 'alarm 10; exec @ARGV' git grep --no-index -W --threads=1 world -- only
+known:perl -e 'alarm 10; exec @ARGV' git grep --no-index -W -n -C1 world -- tab
+perl -e 'alarm 60; exec @ARGV' git grep --no-index -p world -- end only tab
+perl -e 'alarm 60; exec @ARGV' git grep --no-index -W world -- between

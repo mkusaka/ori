@@ -1,0 +1,11 @@
+git init -q -b main .
+echo a >a
+git add a
+git commit -q -m a
+mkdir -p .git/hooks
+h() { printf '#!/bin/sh\n%s\n' "$2" >".git/hooks/$1"; chmod +x ".git/hooks/$1"; }
+h pre-commit 'echo "pre-commit $# $*"; cat; exit 3'
+h own 'echo own "$@"; echo err >&2'
+h "$(printf 'caf\351')" 'echo latin1 "$@"'
+printf 'x\n' >.git/hooks/post-commit
+chmod -x .git/hooks/post-commit

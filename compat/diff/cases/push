@@ -1,0 +1,190 @@
+# The transfer of objects runs git pack-objects and git rev-list.
+git push
+git push -v
+git push -q
+git push origin
+git push origin main
+git push origin main -v
+git push --porcelain origin main
+git push --porcelain -v origin main old other
+git push --porcelain --dry-run origin main other
+git push -n origin main
+git push origin main:main
+git push origin main:new
+git push origin main:refs/heads/new topic
+git push origin main:refs/x/y
+git push origin main:x/y
+git push origin main~1:new
+git push origin main~1:refs/heads/new
+git push origin v1:new
+git push origin main^{tree}:new
+git push origin main:refs/heads/a..b
+git push origin main main:new
+git push origin main:new other:new
+git push origin HEAD
+git push origin @
+git push origin HEAD:other
+git push origin none
+git push origin none:x
+git push origin :none
+git push origin :gone
+git push origin :gone main
+git push -d origin gone
+git push --delete origin gone old none
+git push --delete origin
+git push --delete origin a:b
+git push --delete --all origin
+git push --delete --tags origin
+git push --delete --mirror origin
+git push -v --delete origin gone
+git push origin other
+git push origin +other
+git push -f origin other
+git push --force origin other old
+git push --force-with-lease origin other
+git push --force-with-lease=other origin other
+git push --force-with-lease=other:main~1 origin other
+git push --force-with-lease=other:main~2 origin other
+git push --force-with-lease=new: origin main:new
+git push --force-with-lease=main: origin main
+git push --force-with-lease=none:none origin main
+git push --force-with-lease --no-force-with-lease origin other
+git push --force-with-lease --force-if-includes origin other
+git push --force-if-includes origin other
+git -c push.useForceIfIncludes=true push --force-with-lease origin other
+git update-ref refs/remotes/origin/other main~2; git push --force-with-lease origin other
+git push origin moved
+git push -f origin moved
+git push --tags
+git push --tags origin
+git push --tags -f origin
+git push --follow-tags origin main
+git -c push.followTags=true push origin main
+git push --all
+git push --all origin
+git push --branches origin
+git push --all origin main
+git push --all --tags origin
+git push --all -f origin
+git push --all --prune origin
+git push --mirror
+git push --mirror origin
+git push --mirror --porcelain origin
+git push --mirror --all origin
+git push --mirror --tags origin
+git push --mirror origin main
+git push --prune origin
+git push --prune origin 'refs/heads/*:refs/heads/*'
+git push --prune -n origin 'refs/heads/*'
+git push origin 'refs/heads/*:refs/x/*'
+git push origin :
+git push origin +:
+git push origin '^refs/heads/other' 'refs/heads/*'
+git push origin tag v1
+git push origin tag
+git push origin tag none
+git push origin 'a:b:c'
+git push --atomic origin main other
+git push --atomic origin main topic
+git push --atomic --porcelain origin main other
+git -C ../up config receive.advertiseAtomic false; git push --atomic origin main
+git push -u origin main; git config --get-regexp 'branch.*'
+git push -u origin topic; git config --get-regexp 'branch.*'
+git push -u origin main:new topic; git config --get-regexp 'branch.*'
+git push --set-upstream --all origin; git config --get-regexp 'branch.*'
+git push -u -n origin topic; git config --get-regexp 'branch.*'
+git push --set-upstream origin HEAD:new; git config --get-regexp 'branch.*'
+git push -u origin :gone
+git push -o one origin main
+git push --push-option=one --push-option=two origin main
+git push -o "$(printf 'a\nb')" origin main
+git -c push.pushOption=x push origin main
+git -C ../up config receive.advertisePushOptions false; git push -o one origin main
+git push --no-verify origin main
+git push --thin origin main
+git push --no-thin origin main
+git push --signed origin main
+git push --signed=if-asked origin main
+git push --signed=bogus origin main
+git -c push.gpgSign=if-asked push origin main
+git -c push.gpgSign=bogus push origin main
+git push --recurse-submodules=check origin main
+git push --recurse-submodules=no origin main
+git push --recurse-submodules=bogus origin main
+git push --recurse-submodules=only origin main
+git push --repo=second
+git push --repo=second main
+git push --repo=origin second
+git push second main
+git push both main
+git push both
+git push missing main
+git push none main
+git push ../up main
+git push --receive-pack="$(git config remote.origin.receivepack)" ../up main
+git push --exec="$(git config remote.origin.receivepack)" -v "file://$(cd ..; pwd)/up" main topic
+git push ''
+git push --receive-pack=false origin main
+git push --none
+git push -h
+git push --progress -q origin main 2>&1 >/dev/null | sed "s/| .* .iB.s/|/"
+git push -4 origin main
+git -c push.default=nothing push
+git -c push.default=matching push
+git -c push.default=current push
+git -c push.default=upstream push
+git -c push.default=tracking push
+git -c push.default=simple push
+git -c push.default=bogus push
+git -c push.default=current push second
+git -c push.default=upstream push second
+git -c push.default=simple push second
+git config branch.main.merge refs/heads/new; git push
+git config branch.main.merge refs/heads/new; git -c push.default=upstream push
+git config branch.main.merge refs/heads/new; git -c push.default=current push
+git config --add branch.main.merge refs/heads/new; git push
+git config --unset branch.main.merge; git push
+git config --unset branch.main.merge; git -c push.autoSetupRemote=true push; git config --get-regexp 'branch.*'
+git config --unset branch.main.merge; git -c push.default=upstream push
+git config --unset branch.main.remote; git push
+git config --unset branch.main.remote; git remote remove origin; git config --remove-section remote.missing; git config --remove-section remote.second; git push
+git symbolic-ref HEAD refs/heads/topic; git push
+git symbolic-ref HEAD refs/heads/topic; git push origin
+git symbolic-ref HEAD refs/heads/other; git -c push.default=current push -v
+git update-ref --no-deref HEAD main~1; git push
+git update-ref --no-deref HEAD main~1; git push origin HEAD
+git update-ref --no-deref HEAD main~1; git push origin HEAD:refs/heads/detached
+git config remote.pushDefault second; git push
+git config branch.main.pushRemote second; git push -v
+git config remote.origin.push refs/heads/main:refs/heads/configured; git push
+git config remote.origin.push refs/heads/main:refs/heads/configured; git push origin main
+git config remote.origin.push refs/heads/main:refs/heads/configured; git push origin topic
+git config remote.origin.push HEAD; git push
+git config remote.origin.push 'refs/heads/*:refs/other/*'; git push origin main topic:x
+git config remote.origin.mirror true; git push origin
+git config remote.origin.mirror true; git push origin main
+git config remote.origin.pushurl ../missing; git push origin main
+git config --add remote.origin.pushurl ../up; git config --add remote.origin.pushurl ../missing; git push origin main
+git config url.../up.pushInsteadOf new:; git push --receive-pack="$(git config remote.origin.receivepack)" new: main
+git -c protocol.version=0 push origin main
+git -c protocol.version=1 push origin main
+git -c advice.pushUpdateRejected=false push origin other
+git -c advice.pushNonFFCurrent=false push origin other:main
+git push origin other:main
+git push origin other:main other
+git -C ../up config receive.denyDeletes true; git push origin :gone
+git -C ../up config receive.denyNonFastForwards true; git push -f origin other
+git -C ../up config core.bare false; git push origin main
+git -C ../up config receive.hideRefs refs/heads/other; git push -f origin other
+git -C ../up config receive.fsckObjects true; git push origin main
+git -C ../up config receive.unpackLimit 1; git push origin main; ls ../up/objects/pack
+git push origin main; git push origin main; git push --porcelain origin main
+git push origin main:new; git push origin main~2:refs/heads/new
+mkdir -p .git/hooks; printf '#!/bin/sh\necho "$@"; cat\n' >.git/hooks/pre-push; chmod +x .git/hooks/pre-push; git push origin main other:refs/heads/z :gone
+mkdir -p .git/hooks; printf '#!/bin/sh\nexit 1\n' >.git/hooks/pre-push; chmod +x .git/hooks/pre-push; git push origin main
+mkdir -p .git/hooks; printf '#!/bin/sh\nexit 1\n' >.git/hooks/pre-push; chmod +x .git/hooks/pre-push; git push --no-verify origin main
+printf '#!/bin/sh\necho out; echo err >&2; exit 1\n' >../up/hooks/pre-receive; chmod +x ../up/hooks/pre-receive; git push origin main
+printf '#!/bin/sh\necho "out $1"; test "$1" = refs/heads/main\n' >../up/hooks/update; chmod +x ../up/hooks/update; git push origin main topic
+printf '#!/bin/sh\necho "out $1"; test "$1" = refs/heads/main\n' >../up/hooks/update; chmod +x ../up/hooks/update; git push --porcelain --atomic origin main topic
+printf '#!/bin/sh\necho "$GIT_PUSH_OPTION_COUNT $GIT_PUSH_OPTION_0"; printf "no newline"\n' >../up/hooks/post-receive; chmod +x ../up/hooks/post-receive; git push -o zero origin main
+git -C ../up config receive.procReceiveRefs refs/for; printf '#!/bin/sh\nexit 1\n' >../up/hooks/proc-receive; chmod +x ../up/hooks/proc-receive; git push origin main:refs/for/main topic

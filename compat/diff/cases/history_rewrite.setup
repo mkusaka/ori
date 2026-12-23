@@ -19,6 +19,10 @@ git checkout -q -b amended fixups~3 && echo 9 >f && EDITOR='echo amended >' git 
 echo 8 >f && git commit -q -a --squash=HEAD~1 -m 'squash body'
 git checkout -q -b merges main~3 && c m 1 'before the merge'
 git merge -q --no-ff -m 'merge side' side && c n 1 'after the merge'
+# A commit with several files and hunks, and one after it.
+git checkout -q -b many main~3 && seq 20 >l && git add l && git commit -q -m list
+{ echo 0; seq 9; echo ten; seq 11 20; echo 21; } >l && echo new >p && mkdir -p dir && echo q >dir/q && git rm -q a
+git add . && git commit -q -m 'many changes' && c t 1 'after many'
 git checkout -q main
 cat >.git/see <<'END'
 #!/bin/sh

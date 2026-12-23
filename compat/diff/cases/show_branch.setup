@@ -1,0 +1,19 @@
+set -e
+git init -q -b main .
+n=0
+c () { n=$((n + 1)); echo $n >$1; git add $1; GIT_COMMITTER_DATE="$((1112911993 + n * 100)) +0000" git commit -q -m "$2$1 $n"; }
+m () { n=$((n + 1)); GIT_COMMITTER_DATE="$((1112911993 + n * 100)) +0000" git merge -q -m "$1" $2; }
+c a && c b
+for i in 1 2 3 10; do git checkout -q -b topic$i main && c t$i '[PATCH] ' && c u$i; done
+git checkout -q main && c e && m "merge 1" topic1 && c f
+git checkout -q topic2 && m "merge main" main && c g
+git checkout -q -b hold/x topic3 && c hx && git branch hold/y topic3~1
+git checkout -q main && m "merge two" "topic2 topic3" 2>/dev/null || { git reset -q --hard; git checkout -q main; }
+c h
+git tag -a -m v1 v0.99.9a main~2 && git tag v0.99.9b topic1 && git tag topic1 main~1
+git update-ref refs/remotes/origin/main main~1 && git update-ref refs/remotes/origin/dev topic2
+git update-ref refs/other/o topic10
+git checkout -q --orphan alone && git rm -q -r -f . && c z && git checkout -q main
+git tag tree 'HEAD^{tree}'
+rm -f .git/hooks/*.sample
+git worktree add -q --detach wt main

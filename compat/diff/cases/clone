@@ -1,0 +1,152 @@
+git clone
+git clone -h
+git clone a b c
+git clone --none ../up
+git clone ../missing
+git clone ''
+git clone ../up ../full
+git clone ../up
+git clone -u git-upload-pack ../up x
+git clone ../up x/y/z
+git clone ../up/ ../dir
+git clone ../up/.git x
+git clone -v ../up x
+git clone -q ../up x
+git clone ../bare
+git clone ../bare x; cd x; git status 2>&1
+git clone --upload-pack=git-upload-pack "file://$(cd ../up; pwd)" x
+git clone "file://$(cd ../up; pwd)"
+git clone --no-local ../up x
+git clone -l ../up x
+git clone -l "file://$(cd ../up; pwd)" x
+git clone --no-hardlinks ../up x
+git clone -s ../up x; cat x/.git/objects/info/alternates
+git clone -s ../shared x; cat x/.git/objects/info/alternates
+git clone ../shared x; cat x/.git/objects/info/alternates
+echo ../../../up/.git/objects >../shared/.git/objects/info/alternates; git clone ../shared x; cat x/.git/objects/info/alternates
+git clone ../up x; find ../up/.git/objects -type f -links 2 | wc -l
+git clone --bare ../up
+git clone --bare ../up x.git
+git clone --mirror ../up
+git clone --bare --separate-git-dir=y ../up x
+git clone --naked ../up
+git clone -n ../up x
+git clone -o up ../up x
+git clone -o 'a..b' ../up x
+git clone -o '' ../up x
+git -c clone.defaultRemoteName=conf clone ../up x
+git -c clone.defaultRemoteName clone ../up x
+git clone --template=../template ../up x
+git clone --template= ../up x
+git clone --template=../none ../up x
+git clone -b topic ../up x
+git clone -b v1 ../up x
+git clone -b light ../up x
+git -c advice.detachedHead=false clone -b light ../up x
+git clone -b none ../up x
+git clone -b none ../up ../dir; ls -A ../dir
+git clone --single-branch ../up x
+git clone --single-branch -b topic ../up x
+git clone --single-branch -b v1 ../up x
+git clone --single-branch --bare ../up x
+git clone --single-branch --mirror ../up x
+git clone --single-branch --no-tags ../up x
+git clone --single-branch --no-local ../up x
+git clone --no-tags ../up x
+git clone --revision=refs/heads/topic ../up x
+git clone --revision=refs/hidden/one ../up x
+git clone --revision=v1 ../up x
+git clone --revision=refs/tags/v1 --bare ../up x
+git clone --revision=$(git -C ../up show-ref --hash refs/heads/side) ../up x
+git clone --revision=none ../up x
+git clone --revision=main -b main ../up x
+git clone --revision=main --mirror ../up x
+git clone --revision=refs/heads/main --depth=1 --no-local ../up x
+git clone --depth=1 ../up x
+git clone --depth=1 --no-local ../up x; cat x/.git/shallow
+git clone --depth=1 --no-single-branch --no-local ../up x; cat x/.git/shallow
+git clone --depth=2 -b side --no-local ../up x
+git clone --depth=0 --no-local ../up x
+git clone --depth=x --no-local ../up x
+git clone --shallow-since=2000-01-01 --no-local ../up x
+git clone --shallow-since=2100-01-01 --no-local ../up x
+git clone --shallow-exclude=refs/heads/topic --no-local ../up x; cat x/.git/shallow
+git clone --shallow-exclude=main --shallow-since=2000-01-01 ../up x
+git clone ../shallow x
+git clone -l ../shallow x
+git clone --reject-shallow ../shallow x
+git clone --reject-shallow --no-local ../shallow x
+git -c clone.rejectShallow=true clone ../shallow x
+git -c clone.rejectShallow=true clone --no-reject-shallow ../shallow x
+git clone ../empty x
+git clone --bare ../empty x
+git -c init.defaultBranch=other -c protocol.version=0 clone ../empty x
+git clone -b main ../empty x
+git clone --depth=1 --no-local ../empty x
+git -C ../up symbolic-ref HEAD refs/heads/none; git clone ../up x
+git -C ../up symbolic-ref HEAD refs/heads/none; git -c init.defaultBranch=topic -c protocol.version=0 clone ../up x
+git -C ../up symbolic-ref HEAD refs/heads/none; git clone --single-branch ../up x
+git -C ../up update-ref --no-deref HEAD side~1; git clone ../up x
+git -C ../up update-ref --no-deref HEAD side~1; git clone --bare ../up x
+git -C ../up update-ref --no-deref HEAD side~1; git clone --single-branch ../up x
+git -c protocol.version=0 clone ../up x
+git -c protocol.version=0 clone --no-local ../up x
+git -c protocol.version=1 clone --no-local ../up x
+git clone --reference=../bare ../up x; cat x/.git/objects/info/alternates
+git clone --reference=../bare --no-local ../up x
+git clone --reference=../none ../up x
+git clone --reference-if-able=../none --reference-if-able=../bare ../up x
+git clone --reference=../shallow ../up x
+git clone --reference=../up/.git ../bare x
+git clone --reference=../bare --dissociate -q ../up x; ls x/.git/objects
+git clone --separate-git-dir=y ../up x; cat x/.git
+git clone --separate-git-dir=../dir ../up x; cat x/.git
+git clone --separate-git-dir=../full ../up x
+git clone -c core.x=1 -c user.name=me ../up x
+git clone -c bogus ../up x
+git clone -c core.bool ../up x
+git clone -c 'remote.origin.fetch=+refs/hidden/*:refs/remotes/origin/hidden/*' --no-local ../up x
+git clone -c clone.defaultRemoteName=late ../up x
+git clone -c submodule.recurse=true ../up x
+git clone --ref-storage-format=reftable ../up x
+git clone --ref-format=files ../up x
+git clone --ref-storage-format=bogus ../up x
+git clone --object-storage-format=files ../up x
+git clone --object-storage-format=bogus ../up x
+git clone --filter=blob:none ../up x
+git clone --filter=blob:none -n --no-local ../up x
+git clone --filter=blob:none --bare --no-local ../up x
+git clone --filter=tree:0 --bare --no-local ../up x
+git clone --filter=blob:limit=1k --no-local ../up x
+git clone --filter=auto --bare --no-local ../up x
+git clone --filter=bogus --no-local ../up x
+git clone --also-filter-submodules ../up x
+git clone --also-filter-submodules --filter=blob:none ../up x
+git clone --bundle-uri=../x --depth=1 ../up x
+git clone --bundle-uri=../none --bare ../up x
+git clone --server-option=a ../up x
+git -c protocol.version=0 clone --server-option=a ../up x
+GIT_WORK_TREE=w git clone ../up x
+GIT_WORK_TREE=../dir git clone ../up x
+GIT_DEFAULT_HASH=sha256 git clone ../up x
+GIT_DEFAULT_HASH=sha1 git clone ../up x
+git clone --upload-pack=false ../up x
+git clone --upload-pack=false ../up ../dir; ls -A ../dir
+git clone --upload-pack=false --bare ../up x
+git clone --upload-pack=false --separate-git-dir=y ../up x; ls -A
+echo bad >../up/.git/HEAD; git clone ../up x
+rm -rf ../up/.git/objects/??; git clone --no-local ../up x
+rm -rf ../up/.git/objects/??; git clone ../up x
+ln -s x ../up/.git/objects/link; git clone ../up x
+mv ../up/.git/objects ../objects; ln -s ../../objects ../up/.git/objects; git clone ../up x
+mkdir -p ../t/hooks; printf '#!/bin/sh\necho "$@" $GIT_DIR\n' >../t/hooks/post-checkout; chmod +x ../t/hooks/post-checkout; git clone --template=../t ../up x
+mkdir -p ../t/hooks; printf '#!/bin/sh\nexit 3\n' >../t/hooks/post-checkout; chmod +x ../t/hooks/post-checkout; git clone --template=../t ../up x
+mkdir -p ../t/hooks; printf '#!/bin/sh\nexit 1\n' >../t/hooks/reference-transaction; chmod +x ../t/hooks/reference-transaction; git clone --template=../t ../up x; ls -A
+GIT_SSH_COMMAND='echo >&2' git clone host:path/x.git
+GIT_SSH_COMMAND='echo >&2' git clone --bare ssh://user:pass@host:22/path/x
+git clone bogus::x
+git clone x:
+git clone /
+git -C .. clone -u ./upload up x
+git clone -4 ../up x
+git clone --progress --no-local -q ../up x

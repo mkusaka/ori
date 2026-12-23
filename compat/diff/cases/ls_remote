@@ -1,0 +1,102 @@
+git ls-remote
+git ls-remote -q
+git ls-remote origin
+git ls-remote -h
+git ls-remote -h origin
+git ls-remote -b
+git ls-remote --branches origin
+git ls-remote --heads origin
+git ls-remote -t origin
+git ls-remote --tags --refs origin
+git ls-remote --refs origin
+git ls-remote -b -t origin
+git ls-remote --symref origin
+git ls-remote --symref origin HEAD
+git ls-remote --symref -b origin
+git ls-remote origin main
+git ls-remote origin heads/main
+git ls-remote origin refs/heads/main nested
+git ls-remote origin 'v*'
+git ls-remote origin '*/one' '[mt]*'
+git ls-remote origin none
+git ls-remote --exit-code origin none
+git ls-remote --exit-code origin main
+git ls-remote --exit-code --no-exit-code origin none
+git ls-remote --exit-code empty
+git ls-remote empty
+git ls-remote --show-object-format empty
+git ls-remote --show-object-format origin
+git ls-remote --show-object-format --symref empty HEAD
+git ls-remote --get-url
+git ls-remote --get-url origin
+git ls-remote --get-url short:
+git ls-remote --get-url short:x/y
+git ls-remote --get-url https://example.com/x
+git ls-remote ''
+git ls-remote -- origin main
+git ls-remote origin -t
+git ls-remote --none origin
+git ls-remote --upload-pack
+git ls-remote -o one origin
+git ls-remote --server-option=one --server-option=two origin main
+git -c protocol.version=0 ls-remote -o one origin
+git -c protocol.version=0 ls-remote --symref origin
+git -c protocol.version=1 ls-remote --symref origin
+git -c protocol.version=0 ls-remote -t origin
+git -c protocol.version=0 ls-remote --show-object-format empty
+git -c protocol.version=0 ls-remote empty
+git -c protocol.version=9 ls-remote origin
+git ls ../up
+git ls ../up/.git
+git ls --symref file://$(cd ..; pwd)/up
+git ls ../missing
+git ls short:
+git ls-remote --upload-pack=false ../up
+git ls-remote --exec=false ../up
+git ls-remote --upload-pack=./missing ../up
+git ls-remote --upload-pack='printf 0009ERR x; :' ../up
+git ls-remote --upload-pack='printf 0008ERR ; :' ../up
+git ls-remote --upload-pack='printf 001fERR access denied or no such; :' ../up
+git ls-remote --upload-pack='printf zzzz; :' ../up
+git ls-remote --upload-pack='printf 0004; :' ../up
+git ls-remote --upload-pack='printf 000bgarbag; :' ../up
+git -c protocol.allow=never ls-remote origin
+git -c protocol.file.allow=never ls-remote origin
+git -c protocol.file.allow=user ls-remote origin
+GIT_PROTOCOL_FROM_USER=0 git -c protocol.file.allow=user ls-remote origin
+GIT_ALLOW_PROTOCOL=ssh:http git ls-remote origin
+git -c protocol.file.allow=bogus ls-remote origin
+GIT_SSH_COMMAND='echo ssh >&2; echo' git ls-remote host:path
+GIT_SSH_COMMAND='echo >&2' git ls-remote ssh://user@host:22/path
+GIT_SSH_COMMAND='echo >&2' GIT_SSH_VARIANT=ssh git ls-remote ssh://user@host:22/~path
+GIT_SSH_COMMAND='echo >&2' GIT_SSH_VARIANT=plink git ls-remote ssh://user@host:22/path
+GIT_SSH_COMMAND='echo >&2' GIT_SSH_VARIANT=tortoiseplink git ls-remote ssh://user@host:22/path
+GIT_SSH_COMMAND='echo >&2' GIT_SSH_VARIANT=simple git ls-remote ssh://user@host:22/path
+GIT_SSH_COMMAND='echo >&2' GIT_SSH_VARIANT=simple git ls-remote ssh://user@host/path
+GIT_SSH_COMMAND='echo >&2' git -c protocol.version=0 ls-remote '[::1]:path'
+GIT_SSH_COMMAND='echo >&2' git ls-remote '[host:22]:path'
+git ls-remote ssh://-oProxyCommand=x/path
+git ls-remote host:-path
+git ls-remote bogus::path
+git ls-remote bogus://host/path
+cd ..; git ls-remote --upload-pack="$(git -C repo config remote.origin.uploadpack)" up
+cd ..; git ls-remote
+cd ..; git ls-remote --get-url
+git config transfer.hideRefs refs/heads; git -C ../up config transfer.hideRefs refs/heads; git ls-remote origin
+git -C ../up config uploadpack.hideRefs refs/tags; git ls-remote origin
+git -C ../up symbolic-ref HEAD refs/heads/none; git ls-remote --symref origin
+git -C ../up symbolic-ref HEAD refs/heads/none; git -c protocol.version=0 ls-remote --symref origin
+git -C ../up symbolic-ref refs/heads/sym refs/heads/main; git ls-remote --symref origin
+GIT_TRACE_PACKET=1 git ls-remote origin main 2>&1 | sed -n 's/.*packet: *//p' | grep -v '^upload-pack\|agent=\|git<\|git>.*agent'
+git config branch.main.remote empty; git ls-remote --show-object-format
+git remote remove origin; git ls-remote -q
+git remote remove origin; git remote remove empty; git ls-remote
+git ls-remote --sort=refname origin
+git ls-remote --sort=-refname origin
+git ls-remote --sort=v:refname --sort=-objectname origin
+git ls-remote --sort=objectname --symref origin
+git ls-remote --sort=bogus origin
+git ls-remote --sort= origin
+git ls-remote --sort=-version:refname -t origin
+cd ..; git ls-remote --sort=-refname --upload-pack="$(git -C repo config remote.origin.uploadpack)" up
+cd ..; git ls-remote --sort=objecttype --upload-pack="$(git -C repo config remote.origin.uploadpack)" up

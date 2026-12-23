@@ -352,6 +352,17 @@ pub fn getline(sb: &mut Vec<u8>, fp: &mut Stream) -> bool {
     getdelim_strip_crlf(sb, fp, b'\n')
 }
 
+/// Reads a line and drops only the LF that ends it.
+pub fn getline_lf(sb: &mut Vec<u8>, fp: &mut Stream) -> bool {
+    if !getwholeline(sb, fp, b'\n') {
+        return false;
+    }
+    if sb.last() == Some(&b'\n') {
+        sb.pop();
+    }
+    true
+}
+
 /// Reads one byte at a time so nothing past the line is consumed.
 pub fn getwholeline_fd(sb: &mut Vec<u8>, fd: i32, term: u8) -> bool {
     sb.clear();

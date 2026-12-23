@@ -1,0 +1,122 @@
+git fast-export
+git fast-export -h
+git fast-export --bogus
+git fast-export nothing
+git fast-export HEAD main:copy
+git fast-export main~2
+git fast-export --reencode=yes main
+git fast-export --reencode=no main
+git fast-export --reencode=1 --reencode=off main~3..main
+git fast-export --reencode=abort main
+git fast-export --reencode=what main
+git fast-export --reencode=no --no-reencode main
+git fast-export --reencode=yes oddenc~1..oddenc
+git fast-export --reencode=no oddenc~1..oddenc
+git fast-export --all
+git fast-export --reencode=yes --signed-tags=strip --all
+git fast-export --reencode=yes --signed-tags=warn-strip --signed-commits=warn-strip --branches side v1 light
+git fast-export --reencode=yes --signed-tags=verbatim --tag-of-filtered-object=drop --all
+git fast-export --reencode=yes --signed-tags=warn-verbatim --tag-of-filtered-object=rewrite --all
+git fast-export --reencode=yes --signed-tags=warn --tag-of-filtered-object=rewrite --mark-tags --all
+git fast-export --reencode=yes --signed-tags=strip --mark-tags --tag-of-filtered-object=drop --all
+git fast-export --signed-tags=ignore --signed-tags=what main
+git fast-export --signed-tags=strip-if-invalid main
+git fast-export --signed-commits=sign-if-invalid main
+git fast-export --signed-commits=abort-if-invalid main
+git fast-export --signed-commits=abort signed~1..signed
+git fast-export --signed-commits=verbatim signed~1..signed
+git fast-export --signed-commits=warn-verbatim signed~1..signed
+git fast-export --signed-commits=strip signed~1..signed
+git fast-export --signed-commits=warn-strip signed~1..signed
+git fast-export stag~1..stag
+git fast-export --signed-tags=strip stag~1..stag
+git fast-export --reencode=yes stag
+git fast-export --reencode=yes notagger
+git fast-export --reencode=yes --fake-missing-tagger notagger
+git fast-export --reencode=yes nomsg
+git fast-export treetag
+git fast-export treetree
+git fast-export blobtag
+git fast-export --tag-of-filtered-object=what blobtag
+git fast-export ablob
+git fast-export atree
+git fast-export outer
+git fast-export --mark-tags outest
+git fast-export --tag-of-filtered-object=rewrite outest
+git fast-export --tag-of-filtered-object=rewrite --mark-tags outest
+git fast-export --tag-of-filtered-object=drop --mark-tags outest
+git fast-export badident~1..badident
+git fast-export --anonymize badident~1..badident
+git fast-export side alone light v1
+git fast-export --use-done-feature v1
+git fast-export --progress=3 side v1 light
+git fast-export --progress=1 --no-data side
+git fast-export --no-data v1
+git fast-export --full-tree side
+git fast-export --full-tree --no-data --show-original-ids v1
+git fast-export --show-original-ids side v1
+git fast-export --reference-excluded-parents main~5..side
+git fast-export main~5..side
+git fast-export --reference-excluded-parents ^side side
+git fast-export ^side side
+git fast-export ^side side~1
+git fast-export --reference-excluded-parents main~4..main~2
+git fast-export -M -C --full-history side main~4
+git fast-export -M side main~4
+git fast-export -C --find-copies-harder v1
+git fast-export --no-renames v1
+git fast-export side -- dir
+git fast-export side v1 light -- dir/one
+git fast-export --tag-of-filtered-object=rewrite side v1 light -- bin
+git fast-export --tag-of-filtered-object=rewrite --reencode=yes main v1 light other -- bin
+git fast-export --tag-of-filtered-object=drop side v1 light -- link
+git fast-export --tag-of-filtered-object=rewrite --mark-tags outest side -- file
+git fast-export v1 -- link
+git fast-export side -- nothing
+git fast-export --refspec refs/heads/side:refs/heads/new side
+git fast-export --refspec 'refs/heads/*:refs/x/*' --refspec refs/tags/v1:refs/tags/w1 side light v1
+git fast-export --refspec :refs/heads/gone side~1
+git fast-export --refspec :refs/heads/gone --refspec x:y --no-refspec v1
+git fast-export --refspec 'refs/heads/*:refs/x' side
+git fast-export --anonymize side v1 light
+git fast-export --anonymize --reencode=yes --signed-tags=strip --tag-of-filtered-object=drop --all
+git fast-export --anonymize --anonymize-map=dir:folder --anonymize-map=one --anonymize-map side side v1
+git fast-export --anonymize --anonymize-map=: side
+git fast-export --anonymize --anonymize-map=a: side
+git fast-export --anonymize-map=a:b side
+git fast-export --anonymize --reference-excluded-parents --show-original-ids main~5..side
+git fast-export --anonymize --no-data main~3..main~2
+git fast-export --anonymize HEAD
+git fast-export --export-marks=out side v1; cat out
+git fast-export --mark-tags --export-marks=out side v1 light; cat out
+git fast-export --export-marks=out side >/dev/null; git fast-export --import-marks=out --export-marks=out2 side v1; ls; git fast-export --import-marks=out --export-marks=out2 main~4; cat out2
+git fast-export --export-marks=no/such side
+git fast-export --import-marks=m.ok main~3..other
+git fast-export --import-marks=m.ok --export-marks=m.ok side
+git fast-export --import-marks=m.ok side -- link
+git fast-export --import-marks=m.bad1 side
+git fast-export --import-marks=m.bad2 side
+git fast-export --import-marks=m.bad3 side
+git fast-export --import-marks=m.bad4 side
+git fast-export --import-marks=m.bad5 side
+git fast-export --import-marks=m.empty v1
+git fast-export --import-marks=nothing side
+git fast-export --import-marks=dir side
+git fast-export --import-marks-if-exists=nothing v1
+git fast-export --import-marks-if-exists=m.ok --export-marks=x v1
+git fast-export --import-marks-if-exists=m.ok --import-marks=m.ok v1
+git fast-export refs/notes/commits
+git fast-export HEAD
+git fast-export --reencode=yes HEAD
+git fast-export HEAD~3
+git fast-export --reencode=yes same main signed
+git fast-export --reverse v1
+git fast-export --date-order side
+git fast-export -1 side
+git fast-export --max-count=2 side v1
+git fast-export --stdin side
+git fast-export --first-parent main~3
+echo side | git fast-export --stdin
+cd dir && git fast-export side -- deep
+cd dir && git fast-export --export-marks=here side >/dev/null; cd ..; ls
+git fast-export --reencode=yes main >in; git init -q --bare y; cd y; git fast-import --quiet <../in; git log --oneline main

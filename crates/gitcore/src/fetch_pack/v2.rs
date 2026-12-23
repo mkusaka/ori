@@ -43,10 +43,10 @@ pub(super) fn add_haves(
     negotiator: &mut dyn FetchNegotiator,
     req_buf: &mut Vec<u8>,
     haves_to_send: &mut i32,
-    negotiation_include_oids: &OidSet,
+    negotiation_include_oids: &[ObjectId],
 ) -> i32 {
     // Send unconditional haves from --negotiation-include
-    for oid in negotiation_include_oids {
+    for oid in &khash_order(negotiation_include_oids) {
         if let Some(commit) = lookup_commit(the_repository(), oid) {
             packet_buf_write(req_buf, format_args!("have {oid}\n"));
             negotiator.have_sent(commit);
@@ -211,8 +211,9 @@ fn fetch_packfile_uri(line: &[u8], index_pack_args: &[Vec<u8>], gitmodules_oids:
 /// The progress of the negotiation.
 struct Negotiation {
     negotiator: Box<dyn FetchNegotiator>,
-    common: OidSet,
-    include_oids: OidSet,
+    /// In the order in which the peer acknowledged them.
+    common: Vec<ObjectId>,
+    include_oids: Vec<ObjectId>,
     haves_to_send: i32,
     in_vain: i32,
     seen_ack: bool,
@@ -266,7 +267,7 @@ impl FetchPack {
         add_wants(wants, &mut req_buf);
 
         // Add all of the common commits we've found in previous rounds
-        for oid in &negotiation.common {
+        for oid in khash_order(&negotiation.common) {
             packet_buf_write(&mut req_buf, format_args!("have {oid}\n"));
         }
 
@@ -363,7 +364,7 @@ impl FetchPack {
             while let Some(common_oid) = process_ack(&mut *negotiation.negotiator, reader, &mut received_ready) {
                 negotiation.in_vain = 0;
                 negotiation.seen_ack = true;
-                negotiation.common.insert(common_oid);
+                negotiation.common.push(common_oid);
             }
             leave_round();
             if received_ready {
@@ -401,7 +402,7 @@ impl FetchPack {
         orig_refs: &[RefPtr],
         sought: &mut [RefPtr],
         si: &mut ShallowInfo,
-        mut pack_lockfiles: Option<&mut StringList>,
+        mut pack_lockfiles: Option<&mut StringList<Tempfile>>,
     ) -> RefList {
         let repo = the_repository();
         let mut refs = copy_ref_list(orig_refs);
@@ -431,7 +432,7 @@ impl FetchPack {
         self.filter_refs(args, &mut refs, sought);
         let done = !args.refetch && everything_local(args, &refs);
         mark_tips(&mut *negotiator, args.negotiation_restrict_tips.as_ref());
-        let include_oids = oids_to_set(args.negotiation_include_tips.as_ref());
+        let include_oids = existing_oids(args.negotiation_include_tips.as_ref());
         self.insert_alternates(&mut *negotiator);
 
         let mut packfile_uris = Vec::new();
@@ -439,7 +440,7 @@ impl FetchPack {
         if !done {
             let mut negotiation = Negotiation {
                 negotiator,
-                common: OidSet::default(),
+                common: Vec::new(),
                 include_oids,
                 haves_to_send: INITIAL_FLUSH,
                 in_vain: 0,
@@ -484,7 +485,7 @@ impl FetchPack {
             for line in &packfile_uris {
                 let keep = fetch_packfile_uri(line, &index_pack_args, &mut fsck_options.gitmodules_found);
                 if let (Some(keep), Some(pack_lockfiles)) = (keep, &mut pack_lockfiles) {
-                    pack_lockfiles.append(keep);
+                    super::append_lockfile(pack_lockfiles, keep, args);
                 }
             }
             trace2::region_leave("fetch-pack", "packfile-uris", Some(repo));

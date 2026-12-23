@@ -1,0 +1,18 @@
+git init -q -b main ../up
+cd ../up
+for i in 1 2; do echo $i >file; git add file; git commit -q -m "c$i"; done
+git branch other
+cd ../repo
+git clone -q ../up ../clone
+rm -rf .git; mv ../clone/.git .; rm -rf ../clone; git reset -q --hard
+git config maintenance.auto false
+git branch behind HEAD~1
+git checkout -q -b diverged HEAD~1; echo mine >mine; git add mine; git commit -q -m mine; git checkout -q main
+git config branch.diverged.remote origin; git config branch.diverged.merge refs/heads/main
+cd ../up
+echo 3 >file; git commit -q -a -m c3
+git checkout -q other; echo o >other; git add other; git commit -q -m other; git checkout -q main
+cd ../repo
+git init -q -b main ../void
+git -C ../void config maintenance.auto false
+git -C ../void remote add origin ../up

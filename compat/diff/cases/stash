@@ -1,0 +1,271 @@
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash ; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -m msg; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -mmsg; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash -m msg; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash save; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash save my message here; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash save -q; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -k; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push --keep-index; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push --no-keep-index; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -u; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -a; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push --include-untracked --keep-index; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -S; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push --staged; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -S -m x; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -q; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -- a; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push a; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -- a file; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -k -- file; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -u -- un; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -u -- .; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -- un; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -- nosuch; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -- 'd*' un*; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -S -- file; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -a -- new.o; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -k -u -- a; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -- ':!a'; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash save a b -- c; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash save -k msg; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash save --include-untracked; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -S -u; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -p -u; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -p -a; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash -k -- a; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash -- a; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash a; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash -u; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash -p nosuch; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push --pathspec-file-nul; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push --pathspec-from-file=nosuch; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push --bad; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash save --bad; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash -h; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -h; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash create; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash create some message; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash create -u; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash -U3; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -U3; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash push -p -U-2; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash -q; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo d >a; echo s >file; git add file; echo u >un; echo o >new.o; rm dir/one; git stash store; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+git stash
+git stash push -u
+git stash -q; echo $?
+git stash create
+echo u >un; git stash
+echo u >un; git stash -u; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo u >un; git stash -u -- a
+chmod -x run; git stash; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+rm link; echo l >link; git stash; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+rm a; mkdir a; echo x >a/x; git stash -u; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+rm -r dir; echo f >dir; git stash; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+rm -r dir; echo f >dir; git add -A; git stash; git stash pop --index; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo i >i; git add -N i; git stash; git status --short; git stash list
+echo n >n; git add n; git stash; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo n >n; git add n; git stash -- n; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+echo n >n; git add n; rm n; git stash; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+git rm -q a; git stash; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+git rm -q --cached a; git stash; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+git rm -q a; echo b >a; git stash; git stash pop --index; git status --short; git stash list
+git mv a b; git stash; git stash pop; git status --short; git stash list
+git mv a b; git stash; git stash pop --index; git status --short; git stash list
+echo d >lf.txt; echo d >x.id; git stash; git stash pop; git status --short; git stash list
+printf 'a\nfile\n' >../l; echo d >a; echo d >file; git stash push --pathspec-from-file=../l; git status --short; git stash list
+printf 'a\0' >../l; echo d >a; echo d >file; git stash push --pathspec-from-file=../l --pathspec-file-nul; git status --short; git stash list
+echo d >a; printf 'a\n' | git stash push --pathspec-from-file=-; git status --short; git stash list
+git stash push --pathspec-from-file=../l a
+git stash push --pathspec-from-file=../l -p
+git stash push --pathspec-from-file=../l --staged
+cd dir; echo d >one; echo d >../a; git stash; pwd; git status --short
+cd dir; echo d >one; echo d >../a; git stash push -- one; git status --short; git stash list
+cd dir; echo d >one; git stash; git stash pop; git status --short; git stash list
+mkdir nd; cd nd; echo x >x; git stash -u; pwd; ls -d ../nd
+mkdir nd; cd nd; echo x >x; cd ..; git -C nd stash -u; ls
+cd ../merge; git stash
+cd ../merge; git stash push -- a
+cd ../merge; git stash create
+cd ../unborn; git stash
+cd ../unborn; git stash -u
+cd ../unborn; git stash list
+cd ../unborn; git stash create
+cd .git; git stash
+cd ../sparse; echo d >a; git stash; git ls-files -t; git stash pop; git status --short; git stash list
+cd ../cone; echo d >a; git stash; git ls-files --sparse -t; git stash pop; git ls-files --sparse -t
+cd ../cone; echo d >a; echo u >u; git stash -u; git ls-files --sparse -t; git stash pop; git ls-files --sparse -t
+cd ../cone; echo d >a; git stash; git stash apply --index; git ls-files --sparse -t
+cd ../super; git -C sub checkout -q s1; git stash; git status --short; git -C sub rev-parse HEAD
+cd ../super; echo d >sub/f; git stash
+git checkout -q side^0; echo d >a; git stash; git stash list
+echo d >a; git -c stash.showIncludeUntracked=true -c user.name= stash
+touch .git/index.lock; echo d >a; git stash; cat a
+touch .git/refs/stash.lock; echo d >a; git stash; cat a
+echo d >a; git -c core.logAllRefUpdates=false stash; git status --short; git stash list
+echo d >a; git -c core.splitIndex=true stash; git -c core.splitIndex=true stash pop; git status --short; git stash list
+echo d >a; git -c core.untrackedCache=true stash -u; git status --short; git stash pop; git status --short; git stash list
+printf '#!/bin/sh\nprintf "tok\\0/\\0"\n' >.git/hooks/fsm; chmod +x .git/hooks/fsm; git config core.fsmonitor .git/hooks/fsm; git update-index --fsmonitor; echo d >a; git stash; git status --short; git stash pop; git status --short; git stash list
+cd ../stashed; git stash list; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash list -1; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash list --oneline; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash list -p; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash list --format=%gd; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show -p; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show --stat -p; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show 0; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show 1; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show stash@{1}; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show -u; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show --include-untracked; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show 1 -u; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show 1 -u -p; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show 1 --only-untracked; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show 1 --no-include-untracked; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show --only-untracked; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show 0 1; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show 9; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show nosuch; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show main; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show --name-status 1; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show --bad; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show --quiet; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show --exit-code 1; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash apply; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash apply 1; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash apply 2; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash apply --index; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash apply --index 1; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash apply -q 1; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash apply stash@{1}; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash apply stash@{9}; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash apply 9; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash apply nosuch; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash apply main; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash apply stash^{commit}; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash apply 0 1; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash apply --index 2; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash pop; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash pop 1; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash pop --index; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash pop --index 1; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash pop stash@{2}; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash pop -q; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash pop -q 1; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash pop 9; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash pop main; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash pop $(git rev-parse stash); git status --short; git stash list; git reflog -3
+cd ../stashed; git stash drop; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash drop 1; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash drop -q; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash drop stash@{2}; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash drop 9; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash drop main; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash drop $(git rev-parse stash); git status --short; git stash list; git reflog -3
+cd ../stashed; git stash drop nosuch; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash drop 0 1; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash clear; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash clear x; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash branch; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash branch new; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash branch new 1; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash branch new stash@{2}; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash branch side; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash branch 'bad..name'; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash branch new 9; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash branch new nosuch; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash branch new $(git rev-parse stash@{1}); git status --short; git stash list; git reflog -3
+cd ../stashed; git stash store $(git rev-parse stash@{1}); git status --short; git stash list; git reflog -3
+cd ../stashed; git stash store -m msg $(git rev-parse stash@{1}); git status --short; git stash list; git reflog -3
+cd ../stashed; git stash store -q main; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash store main; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash store nosuch; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash store; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash store -q nosuch; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash store main side; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash nosuch; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash apply -h; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash pop -h; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash drop -h; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash branch -h; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash show -h; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash list -h; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash store -h; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash export --print; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash export; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash export --print 1; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash export --print 0 2; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash export --to-ref refs/x; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash export --to-ref refs/x 9; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash export --print --to-ref refs/x; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash export --print main; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash import; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash import main; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash import nosuch; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash apply --label-ours=x; git status --short; git stash list; git reflog -3
+cd ../stashed; git stash apply --ours; git status --short; git stash list; git reflog -3
+cd ../stashed; echo dirty >a; git stash apply 1; git status --short; git stash list
+cd ../stashed; echo dirty >a; git stash pop 1; git status --short; git stash list
+cd ../stashed; echo dirty >file; git stash pop 1; git status --short; git stash list
+cd ../stashed; echo dirty >file; git stash pop 2; git status --short; git stash list
+cd ../stashed; echo dirty >a; git add a; git stash pop 1; git status --short; git stash list
+cd ../stashed; echo dirty >x; git stash pop; git status --short; git stash list
+cd ../stashed; echo x >un; git stash pop 1; cat un a; git status --short; git stash list
+cd ../stashed; echo x >un; git stash pop --index 1; git status --short; git stash list
+cd ../stashed; sed 's/^10$/zehn/' file >t; mv t file; git commit -q -a -m c; git stash pop 2; cat file; git ls-files -s; git status --short; git stash list
+cd ../stashed; sed 's/^10$/zehn/' file >t; mv t file; git commit -q -a -m c; git stash pop --index 2; cat file; git ls-files -s; git status --short; git stash list
+cd ../stashed; sed 's/^10$/zehn/' file >t; mv t file; git commit -q -a -m c; git stash apply --label-ours=O --label-theirs=T --label-base=B 2; cat file; git status --short; git stash list
+cd ../stashed; sed 's/^10$/zehn/' file >t; mv t file; git commit -q -a -m c; git -c merge.conflictStyle=diff3 stash apply 2; cat file; git status --short; git stash list
+cd ../stashed; sed 's/^10$/zehn/' file >t; mv t file; git commit -q -a -m c; git -c rerere.enabled=true stash apply 2; cat file; git status --short; git stash list
+cd ../stashed; git rm -q a; git commit -q -m c; git stash pop 1; git ls-files -s; git status --short; git stash list
+cd ../stashed; echo z >x; git add x; git commit -q -m c; git stash pop; git ls-files -s; git status --short; git stash list
+cd ../stashed; git checkout -q side; git stash pop; git ls-files -s; git status --short; git stash list
+cd ../stashed; git checkout -q side; git stash pop 2; cat file; git status --short; git stash list
+cd ../stashed; git checkout -q alone; git stash apply; git ls-files -s; git status --short; git stash list
+cd ../stashed; git commit -q --allow-empty -m c; git stash branch nb 1; git log --oneline -2; git status --short; git stash list
+cd ../stashed; echo z >x; git add x; git commit -q -m c; git stash apply --index; git status --short; git stash list
+cd ../stashed; echo changed >a; git add a; git commit -q -m c; git stash apply --index 1; git status --short; git stash list
+cd ../stashed; git -c stash.showPatch=true stash show 1; git status --short; git stash list
+cd ../stashed; git -c stash.showStat=false stash show 1; git status --short; git stash list
+cd ../stashed; git -c stash.showStat=false -c stash.showPatch=true stash show 1; git status --short; git stash list
+cd ../stashed; git -c stash.showIncludeUntracked=true stash show 1; git status --short; git stash list
+cd ../stashed; git -c stash.index=true stash pop 1; git status --short; git stash list
+cd ../stashed; git -c stash.index=true stash pop --no-index 1; git status --short; git stash list
+cd ../stashed; git -c status.showUntrackedFiles=no stash pop 1; git status --short; git stash list
+cd ../stashed; git stash drop; git stash drop; git stash drop; git rev-parse stash; git stash drop; git stash pop; git stash clear; git status --short; git stash list
+cd ../stashed; git stash clear; git stash list; git stash show; git stash apply; git status --short; git stash list
+cd ../stashed; git stash export --to-ref refs/x; git log --format='%H %P %s' refs/x --; git stash clear; git stash import refs/x; git reflog stash; git status --short; git stash list
+cd ../stashed; git stash export --to-ref refs/x 1; git stash import refs/x; git status --short; git stash list
+cd ../stashed; X=$(git stash export --print); git cat-file -p $X; git cat-file -p $X^2; git status --short; git stash list
+cd ../stashed; touch .git/index.lock; git stash pop; git status --short; git stash list
+cd ../stashed; touch .git/refs/stash.lock; git stash drop; git status --short; git stash list
+cd ../stashed; touch .git/refs/stash.lock; git stash clear; git status --short; git stash list
+cd ../stashed; touch .git/refs/stash.lock; git stash pop; git status --short; git stash list
+cd ../stashed; cd dir; git stash pop 1; git status --short; git stash list
+cd ../stashed; cd sub 2>/dev/null; git rev-parse side >.git/MERGE_HEAD; git stash apply 1; git status --short; git stash list
+cd ../stashed; git -c core.logAllRefUpdates=false stash store main; git status --short; git stash list
+cd ../stashed; git update-ref -d refs/stash; git stash list; git stash pop; git status --short; git stash list
+cd ../stashed; git clone -q --bare . ../b.git; cd ../b.git; git stash; git status --short; git stash list
+cd ../stashed; git -c core.splitIndex=true stash pop 1; git status --short; git stash list
+cd ../stashed; git -c core.untrackedCache=true stash pop 1; git status --short; git stash list
+cd ../stashed; GIT_INDEX_FILE=.git/other git stash apply 1; git status --short; git stash list
+cd ../stashed; cp .git/index .git/other; GIT_INDEX_FILE=.git/other git stash pop 1; git status --short; git stash list
+cd ../repo; echo d >a; seq 0 20 >file; echo 21 >>file; git add a; printf 'y\ny\ny\n' | git stash -p; git diff HEAD; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+cd ../repo; echo d >a; seq 0 20 >file; echo 21 >>file; git add a; printf 'n\ny\nn\n' | git stash push -p; git diff HEAD; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+cd ../repo; echo d >a; seq 0 20 >file; echo 21 >>file; git add a; printf 'n\nn\nn\n' | git stash push -p; git diff HEAD; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+cd ../repo; echo d >a; seq 0 20 >file; echo 21 >>file; git add a; printf 'y\nq\n' | git stash push -p -m part; git diff HEAD; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+cd ../repo; echo d >a; seq 0 20 >file; echo 21 >>file; git add a; printf 'y\n' | git stash push -p a; git diff HEAD; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+cd ../repo; echo d >a; seq 0 20 >file; echo 21 >>file; git add a; printf 'y\nn\n' | git stash push -p -- file; git diff HEAD; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+cd ../repo; echo d >a; seq 0 20 >file; echo 21 >>file; git add a; printf 'y\nn\ny\n' | git stash push -p --no-keep-index; git diff HEAD; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+cd ../repo; echo d >a; seq 0 20 >file; echo 21 >>file; git add a; printf 'y\nn\ny\n' | git stash -p -k; git diff HEAD; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+cd ../repo; echo d >a; seq 0 20 >file; echo 21 >>file; git add a; printf 's\n?\nq\n' | git stash -p; git diff HEAD; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+cd ../repo; echo d >a; seq 0 20 >file; echo 21 >>file; git add a; printf 'y\ny\n' | git stash save -p msg; git diff HEAD; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+cd ../repo; echo d >a; seq 0 20 >file; echo 21 >>file; git add a; printf 'y\n' | git stash push -p -q; git diff HEAD; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+cd ../repo; echo d >a; seq 0 20 >file; echo 21 >>file; git add a; printf 'y\ny\ny\n' | git stash -p -U0; git diff HEAD; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+cd ../repo; echo d >a; seq 0 20 >file; echo 21 >>file; git add a; printf 'y\n' | git stash push -p nosuch; git diff HEAD; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+cd ../repo; echo d >a; seq 0 20 >file; echo 21 >>file; git add a; printf 'y\ny\ny\n' | git stash push -p --staged; git diff HEAD; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash
+cd ../repo; echo d >a; seq 0 20 >file; echo 21 >>file; git add a; printf 'y\ny\ny\n' | git stash -p --inter-hunk-context=20; git diff HEAD; git status --short; git stash list; git rev-parse refs/stash refs/stash^ refs/stash^2 refs/stash^3 2>/dev/null; git ls-tree -r refs/stash

@@ -1,0 +1,87 @@
+git init -q -b main .
+tick=1112911993
+commit() {
+	tick=$((tick + ${2:-86400}))
+	GIT_AUTHOR_DATE="$tick -0700" GIT_COMMITTER_DATE="$((tick + 60)) +0200" \
+		git -c core.autocrlf=false commit -q -m "$1"
+}
+lines() { for i; do printf 'line %s of the original text\n' "$i"; done; }
+cat >main.c <<'EOF2'
+#include <stdio.h>
+
+static int helper(int value)
+{
+	int doubled = value * 2;
+	return doubled + 1;
+}
+
+int main(void)
+{
+	int result = helper(20);
+	printf("the result is %d\n", result);
+	return 0;
+}
+EOF2
+lines 1 2 3 4 5 6 7 8 9 10 >text
+mkdir dir "$(printf 'odd\tdir')"
+lines a b c >dir/sub
+lines x y z >"$(printf 'odd\tdir/na"me')"
+: >empty
+printf 'no newline\nat the end' >incomplete
+printf 'a\r\nb\r\n' >crlf
+printf 'bin\0ary\nmore\n' >binary
+git add .
+commit 'initial commit'
+git tag -a -m 'the first' v1
+# Another author, and a line in the middle.
+export GIT_AUTHOR_NAME='Jürgen Größer' GIT_AUTHOR_EMAIL=j@example.com
+sed -e 's/line 3 /LINE 3 /' -e '5a\
+an inserted line about something else
+' text >t && mv t text
+git add text && commit 'change the text
+
+With a body.'
+git tag v2
+# Moves within a file.
+export GIT_AUTHOR_NAME='A Very Long Author Name Indeed' GIT_AUTHOR_EMAIL='long@example.com'
+{ sed -n '9,14p' main.c; echo; sed -n '1,7p' main.c; } >t && mv t main.c
+git add main.c && commit 'move main() before helper()'
+git tag moved
+# Copies to a new file, from an unchanged and from a changed one.
+{ sed -n '1,14p' main.c; echo '/* new */'; lines 7 8 9; } >copy.c
+echo 'and a new line in the end' >>text
+git add copy.c text && commit 'copy some code' 172800
+# A rename with changes.
+git mv dir/sub dir/renamed
+echo 'added after the rename' >>dir/renamed
+git add dir && commit 'rename a file'
+# White space only.
+sed 's/^	/        /' main.c >t && mv t main.c
+git add main.c && commit 'reindent' 40000000
+git tag reindent
+export GIT_AUTHOR_NAME='A U Thor' GIT_AUTHOR_EMAIL=author@example.com
+# A merge where both sides changed the text.
+git checkout -q -b side moved
+sed 's/line 8 /line 8 (side) /' text >t && mv t text
+git add text && commit 'side change'
+git checkout -q main
+sed 's/line 1 /line 1 (main) /' text >t && mv t text
+git add text && commit 'main change'
+{ sed -e 's/line 8 /line 8 (side) /' text; echo 'evil line'; } >t
+git merge -q --no-commit -s ours side >/dev/null
+mv t text && git add text && commit 'merge side'
+git tag merged
+sed -e 's/doubled/twice/g' main.c >t && mv t main.c
+git add main.c && commit 'rename a variable' 600000000
+git tag variable
+printf '%s\n' '# comment' "$(git rev-parse variable)" "$(git rev-parse reindent) # trailing" >ignore
+printf '*.up diff=upper\n' >.gitattributes
+printf 'first\nsecond\n' >conv.up
+git add conv.up .gitattributes && commit 'textconv'
+printf 'first\nSECOND\nthird\n' >conv.up
+git add conv.up && commit 'textconv 2'
+git config diff.upper.textconv "tr 'a-z' 'A-Z' <"
+git config diff.other.textconv "tr 'a-z' 'A-Z' <"
+ln -s text link && git add link && commit 'symbolic link'
+printf 'Mapped Name <mapped@example.com> <long@example.com>\n' >../mailmap
+git config maintenance.auto false # not ported yet
