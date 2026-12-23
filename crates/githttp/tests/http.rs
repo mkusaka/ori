@@ -137,7 +137,7 @@ fn respond(request: &Request, root: &Path, count: usize) -> Vec<u8> {
 /// With a file "pause", the answer to a request for an object takes as many milliseconds as it says.
 /// A client with one request at a time then never finds two of them done in one turn.
 fn object(root: &Path, file: &str) -> std::io::Result<Vec<u8>> {
-    if file.starts_with("objects/") {
+    if file.contains("objects/") {
         let pause = std::fs::read_to_string(root.join("pause")).ok().and_then(|text| text.parse().ok());
         std::thread::sleep(std::time::Duration::from_millis(pause.unwrap_or(0)));
     }
