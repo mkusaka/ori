@@ -32,30 +32,47 @@ impl Hasher for OidHasher {
 pub type OidMap<V> = HashMap<ObjectId, V, BuildHasherDefault<OidHasher>>;
 pub type OidSet = HashSet<ObjectId, BuildHasherDefault<OidHasher>>;
 
-/// The order in which upstream iterates over a set, for output that follows it:
-/// that of the slots of khash.h after inserting the names one after another.
-/// Names that collide may still be the other way round, because that depends on
-/// the order of the insertions.
-pub fn khash_order(set: &OidSet) -> Vec<ObjectId> {
-    // The table grows when it is 77% full.
-    let mut n_buckets = 4;
-    while set.len() > (n_buckets as f64 * 0.77 + 0.5) as usize {
-        n_buckets *= 2;
-    }
-    let mut oids: Vec<ObjectId> = set.iter().copied().collect();
-    oids.sort();
-    let mut slots = vec![None; n_buckets];
-    for oid in oids {
-        let hash = oid.raw().first_chunk().map_or(0, |bytes| u32::from_ne_bytes(*bytes));
-        let mut i = hash as usize & (n_buckets - 1);
-        let mut step = 0;
-        while slots[i].is_some() {
-            step += 1;
-            i = (i + step) & (n_buckets - 1);
+/// The order in which upstream iterates over a set after inserting `oids` one
+/// after another: that of the slots of khash.h, for output that follows it.
+pub fn khash_order(oids: &[ObjectId]) -> Vec<ObjectId> {
+    let mut slots: Vec<Option<ObjectId>> = Vec::new();
+    let mut size = 0;
+    for &oid in oids {
+        // The table grows when it is 77% full.
+        if size >= (slots.len() as f64 * 0.77 + 0.5) as usize {
+            khash_grow(&mut slots);
         }
-        slots[i] = Some(oid);
+        let i = khash_slot(&slots, &oid, |slot| slot.is_none_or(|other| other == oid));
+        size += usize::from(slots[i].replace(oid).is_none());
     }
     slots.into_iter().flatten().collect()
+}
+
+fn khash_slot<T: Copy>(slots: &[T], oid: &ObjectId, found: impl Fn(T) -> bool) -> usize {
+    let hash = oid.raw().first_chunk().map_or(0, |bytes| u32::from_ne_bytes(*bytes));
+    let mask = slots.len() - 1;
+    let mut i = hash as usize & mask;
+    let mut step = 0;
+    while !found(slots[i]) {
+        step += 1;
+        i = (i + step) & mask;
+    }
+    i
+}
+
+/// `kh_resize_*()`: an entry that is still at its old place is kicked out by the
+/// one that gets the slot, and is the next to be moved.
+fn khash_grow(slots: &mut Vec<Option<ObjectId>>) {
+    let len = (slots.len() * 2).max(4);
+    let mut old = std::mem::replace(slots, vec![None; len]);
+    for j in 0..old.len() {
+        let mut next = old[j].take();
+        while let Some(oid) = next {
+            let i = khash_slot(slots, &oid, |slot| slot.is_none());
+            slots[i] = Some(oid);
+            next = old.get_mut(i).and_then(Option::take);
+        }
+    }
 }
 
 /// `oidset_parse_file_carefully()`: reads one name per line, with comments.

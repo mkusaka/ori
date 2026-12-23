@@ -1,0 +1,31 @@
+git backfill
+git backfill -h
+git backfill --help-all
+git backfill --bogus
+git backfill extra-arg
+git backfill --all --bogus --first-parent
+git backfill --min-batch-size=x
+git backfill --min-batch-size=-1
+git backfill --no-min-batch-size
+git backfill --min-batch-size=1 main side
+git backfill --objects --filter=tree:1
+git backfill --objects --filter=blob:limit=10m
+git backfill --objects --filter=blob:limit=0
+git backfill --objects --filter=blob:none
+git backfill --objects --filter=combine:blob:limit=10+object:type=blob
+git backfill -Sx
+git backfill -Gx
+git backfill --diff-filter=A
+git backfill --diff-filter=a
+git backfill --follow -- file
+git backfill -L1,2:new
+git backfill --diff-merges=off
+git backfill --sparse
+echo 'other/' >.git/info/sparse-checkout; git backfill --sparse
+echo 'other/' >.git/info/sparse-checkout; git config core.sparseCheckout true; git backfill --no-sparse v1..main
+git backfill --no-include-edges v1..main
+git backfill nosuch
+git -C garbage.git backfill --all
+git -C shallow.git backfill
+git init -q empty; cd empty; git backfill
+GIT_TRACE_PROMISOR=1 git -C partial.git -c fetch.negotiationAlgorithm=noop backfill

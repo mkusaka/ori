@@ -1,0 +1,52 @@
+git repo
+git repo -h
+git repo bogus
+git repo info
+git repo info -h
+git repo info --all
+git repo info --all -z
+git repo info -z --all
+git repo info --all layout.bare
+git repo info --keys
+git repo info --keys -z
+git repo info --keys --format=nul
+git repo info --keys --format=table
+git repo info --keys --all
+git repo info --keys layout.bare
+git repo info --format=table layout.bare
+git repo info --format=bogus
+git repo info --no-format
+git repo info layout.bare object.format layout.bare
+git repo info nosuch layout.bare layout
+git repo info --format=nul layout.shallow references.storageFormat objects.storageFormat
+git repo info -z nosuch path.prefix
+cd sub; git repo info --all
+cd "caf	x"; git repo info --all
+cd "caf	x"; git repo info -z --all
+cd "caf	x"; git -c core.quotePath=false repo info path.gitdir.absolute path.gitdir.relative
+cd .git; git repo info --all
+cd .git/objects; git repo info --all
+git -C empty.git repo info --all
+git -C shallow.git repo info layout.shallow layout.bare
+GIT_DIR=.git GIT_WORK_TREE=sub git repo info --all
+cd sub; GIT_DIR=../.git git repo info --all
+cd sub; GIT_INDEX_FILE=../x git repo info path.index.absolute path.index.relative
+cd ..; git repo info --all
+cd ..; git repo structure
+cd mod/d; git repo info path.superprojectworkingtree.absolute path.superprojectworkingtree.relative path.workingtree.relative
+git repo structure
+git repo structure --format=table
+git repo structure --format=lines
+git repo structure -z
+git repo structure --format=nul --progress
+git repo structure --format=lines --no-progress extra
+git repo structure -h
+git repo structure --all
+git -C empty.git repo structure
+git -C empty.git repo structure --format=lines
+git -C shallow.git repo structure --format=lines
+git -C partial.git repo structure
+git -C garbage.git repo structure
+GIT_PROGRESS_DELAY=0 git repo structure --progress --format=lines 2>&1 | tr '\r' '\n' | grep done
+rm -f .git/objects/$(git rev-parse HEAD:new | sed 's,^..,&/,'); git repo structure
+h=$(git rev-parse HEAD); for i in $(seq 1100); do echo "create refs/tags/m$i $h"; done | git update-ref --stdin; git repo structure

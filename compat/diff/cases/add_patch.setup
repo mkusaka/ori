@@ -1,0 +1,10 @@
+. "$CASES/checkout.setup"
+cd ../repo
+git init -q p; cd p
+seq 1 40 >f; seq 1 5 >g; printf 'x\ny' >noeol; echo mode >mode; echo gone >gone; echo 'sp ace' >'sp ace'; printf 'a\0b' >bin; printf 'one\r\ntwo\r\nthree\r\n' >crlf
+echo empty-later >e
+git add .; git commit -q -m one
+sed 's/^3$/three/;/^10$/d;s/^12$/12\nnew/;s/^30$/thirty/;s/^31$/31 +/' f >t; mv t f; sed 's/^3$/THREE/' g >t; mv t g
+printf 'x\nY' >noeol; chmod +x mode; rm gone; echo changed >>'sp ace'; printf 'a\0c' >bin; printf 'one\r\nTWO\r\nthree\r\n' >crlf; : >e
+echo new >new; echo ita >ita; git add -N ita
+cd ..

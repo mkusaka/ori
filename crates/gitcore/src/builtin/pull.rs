@@ -13,6 +13,7 @@ use crate::config::{git_config_bool, repo_config};
 use crate::environment::git_default_config;
 use crate::hash::ObjectId;
 use crate::hex::{get_oid_hex, parse_oid_hex};
+use crate::merge::checkout_fast_forward;
 use crate::object_name::repo_get_oid;
 use crate::parse::git_parse_maybe_bool;
 use crate::parse_options::*;
@@ -466,7 +467,7 @@ impl Pull {
         // and try to fast-forward to HEAD. This ensures we will not lose
         // index/worktree changes that the user already made on the unborn
         // branch.
-        if checkout_fast_forward(repo, repo.hash_algo().empty_tree(), merge_head) != 0 {
+        if checkout_fast_forward(repo, repo.hash_algo().empty_tree(), merge_head, false) != 0 {
             return 1;
         }
         let refs = get_main_ref_store(repo);
@@ -763,11 +764,6 @@ impl Pull {
     }
 }
 
-/// `checkout_fast_forward()` of merge.c, which is not there yet.
-fn checkout_fast_forward(_repo: &'static Repository, _head: &ObjectId, _remote: &ObjectId) -> i32 {
-    die!("not ported: checkout_fast_forward() of merge.c")
-}
-
 pub fn cmd_pull(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Option<&'static Repository>) -> i32 {
     let r = the_repository();
     let pull = Pull::default();
@@ -835,7 +831,7 @@ pub fn cmd_pull(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Op
              commit {}.",
             orig_head
         );
-        if checkout_fast_forward(r, orig_head, curr_head) != 0 {
+        if checkout_fast_forward(r, orig_head, curr_head, false) != 0 {
             die!(
                 "Cannot fast-forward your working tree.\n\
                  After making sure that you saved anything precious from\n\

@@ -1,5 +1,3 @@
-# The other side of a connection is always upstream's.
-server=$(dirname "$(command -v git)")
 git init -q -b main ../up
 git -C ../up commit -q --allow-empty -m one
 git -C ../up tag -m tag v1
@@ -11,8 +9,6 @@ git -C ../up update-ref refs/other/one main
 git init -q -b main ../empty
 git init -q -b main .
 git remote add origin ../up
-git config remote.origin.uploadpack "$server/git-upload-pack"
 git remote add empty ../empty
-git config remote.empty.uploadpack "$server/git-upload-pack"
 git config url.../up.insteadOf short:
-git config alias.ls "ls-remote --upload-pack='$server/git-upload-pack'"
+git config alias.ls "ls-remote --upload-pack=git-upload-pack"

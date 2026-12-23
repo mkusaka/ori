@@ -1,5 +1,3 @@
-# The other side of a connection is always upstream's.
-ln -s "$(dirname "$(command -v git)")" ../server
 git init -q -b main ../up
 git -C ../up commit -q --allow-empty -m one
 git init -q -b main .

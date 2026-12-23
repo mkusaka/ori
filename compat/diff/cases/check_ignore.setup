@@ -1,0 +1,10 @@
+git init -q -b main r
+cd r
+mkdir -p d/e ign
+printf '*.o\n!keep.o\n/ign/\n# c\n\\#h\nd/e/*\n!d/e/k\nsp\\ \nq"t\n' >.gitignore
+printf 'x\n!y.o\n' >d/.gitignore
+touch t.o keep.o ign/f d/x d/y.o d/e/k d/e/l z
+git add -f t.o z; git commit -qm base
+echo '*.info' >.git/info/exclude
+echo '*.g' >../g
+git config core.excludesFile "$PWD/../g"

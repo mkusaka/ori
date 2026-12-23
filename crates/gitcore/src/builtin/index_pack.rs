@@ -171,7 +171,7 @@ impl Input {
         };
         self.consumed_bytes = consumed_bytes;
         if self.max_input_size != 0 && consumed_bytes > self.max_input_size {
-            let (value, unit) = humanise_bytes(self.max_input_size, false);
+            let (value, unit) = humanise_bytes(self.max_input_size, 0);
             die!("pack exceeds maximum allowed size ({} {})", value, unit);
         }
     }

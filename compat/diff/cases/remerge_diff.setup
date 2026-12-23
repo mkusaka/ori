@@ -1,0 +1,54 @@
+git init -q -b main .
+tick=1112911993
+tick() { tick=$((tick + 60)); export GIT_AUTHOR_DATE="$tick -0700" GIT_COMMITTER_DATE="$tick -0700"; }
+commit() { tick; git add -A; git commit -q -m "$1"; }
+# Merges $1 into HEAD and commits whatever is in the working tree after the
+# remaining arguments were run.
+merge() { tick; theirs=$1; git merge -q --no-ff --no-commit "$1" >/dev/null 2>&1; shift; "$@"; git add -A; git commit -q -m "merge $theirs"; }
+seq 1 20 >numbers; seq 1 20 | sed 's/^/line /' >renamed; mkdir dir
+seq 1 9 >dir/letters; printf 'a\0b\n' >binary; echo gone >gone; commit base; git tag base
+
+git checkout -q -b side
+sed 's/^10$/ten side/' numbers >t; mv t numbers; commit 'side change'; git tag side1
+git mv renamed moved; commit 'side rename'
+printf 'a\0side\n' >binary; commit 'side binary'
+echo more >>gone; commit 'side changes gone'
+echo side >both; commit 'side adds both'
+sed 's/^5$/five side/' dir/letters >t; mv t dir/letters; commit 'side letters'
+
+git checkout -q main
+sed 's/^1$/one/' numbers >t; mv t numbers; commit 'main change'
+merge side1; git tag clean
+git checkout -q -b evil HEAD~1; evil() { sed 's/^20$/evil/' numbers >t; mv t numbers; echo extra >extra; }; merge side1 evil
+git checkout -q -b conflicts main
+sed 's/^line 1$/line one/' renamed >t; mv t renamed; commit 'main renamed'
+printf 'a\0main\n' >binary; commit 'main binary'
+git rm -q gone; commit 'main removes gone'
+echo main >both; commit 'main adds both'
+sed 's/^5$/five main/' dir/letters >t; mv t dir/letters; commit 'main letters'
+resolve() { sed '/^[<=>|]/d' both >t; mv t both; printf 'a\0both\n' >binary; echo resolved >gone; sed '/^[<=>|]/d; /^five side/d' dir/letters >t; mv t dir/letters; }
+merge side resolve; git tag resolved
+git checkout -q -b unresolved HEAD~1; merge side; git tag markers
+git checkout -q -b ours conflicts~1; tick; git merge -q -s ours -m 'merge with ours' side
+git checkout -q -b dirfile base; git rm -q -r dir; echo file >dir; commit 'dir becomes a file'
+merge side true; git tag dirfile-merge
+
+git checkout -q -b cross1 base; sed 's/^2$/two 1/' numbers >t; mv t numbers; commit 'cross 1'
+git checkout -q -b cross2 base; sed 's/^2$/two 2/' numbers >t; mv t numbers; commit 'cross 2'
+pick() { sed '/^[<=>|]/d; /^two 2/d' numbers >t; mv t numbers; }
+git checkout -q cross1; first=$(git rev-parse HEAD); merge cross2 pick
+git checkout -q cross2; merge $first pick
+git checkout -q -b criss-cross cross1; echo end >>numbers; commit 'after the cross'; merge cross2
+
+git checkout -q -b o1 base; echo 1 >o1; commit o1
+git checkout -q -b o2 base; echo 2 >o2; commit o2
+git checkout -q -b octopus base; echo 3 >o3; commit o3; tick; git merge -q -m octopus o1 o2
+
+git checkout -q --orphan unrelated; git rm -q -rf .; echo unrelated >numbers; commit unrelated
+tick; git merge -q --allow-unrelated-histories -s ours -m 'merge unrelated' main
+git checkout -q -f main
+git config gc.auto 0
+git config maintenance.auto false
+# Fewer files to copy for every case.
+git repack -adkq
+rm .git/hooks/*.sample

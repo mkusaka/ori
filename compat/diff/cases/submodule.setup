@@ -1,0 +1,10 @@
+git config --global protocol.file.allow always
+git init -q -b main lib; git -C lib commit -q --allow-empty -m l1; echo 1 >lib/f; git -C lib add f; git -C lib commit -qm l2; git -C lib branch topic
+git init -q -b main nested; cd nested; echo n >n; git add n; git commit -qm n1; git submodule --quiet add ../lib in; git commit -qm n2; cd ..
+git init -q -b main super; cd super; echo s >s; git add s; git commit -qm s1
+git submodule --quiet add ../lib a; git submodule --quiet add -b topic --name bee ../lib d/b; git submodule --quiet add ../nested c
+git commit -qm s2; git config -f .gitmodules submodule.bee.ignore all; git commit -qam s3
+git submodule --quiet update --init --recursive
+cd ..; git clone -q --no-local super fresh; cp -R super mod
+cd mod; echo 2 >a/f; git -C a commit -qam l3; git -C d/b checkout -q HEAD^; echo x >c/in/new; git config -f .gitmodules submodule.a.url ../nested
+cd ..; find . -name '*.sample' -delete

@@ -1,0 +1,9 @@
+{
+  "ratio": {"wall_p50": 1.10, "wall_p95": 1.20, "cpu": 1.10, "rss": 1.25, "disk": 1.02, "lock": 1.20},
+  "floor": {"wall_p50": 0.002, "wall_p95": 0.005, "cpu": 0.002, "rss": 8388608, "disk": 65536, "lock": 0.001},
+  "warmup": 3,
+  "runs": 30,
+  "cold_runs": 10,
+  "max_load": 3.0,
+  "sessions": 3
+}
