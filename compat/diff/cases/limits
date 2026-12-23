@@ -14,6 +14,33 @@ git update-ref --stdin <tags; ~/up pack-refs --all; ~/full 0 git update-ref -d r
 ~/full 0 git reflog delete --updateref main@{0}; git reflog main; git rev-parse main
 ~/full 0 git -c core.lockfilePid=true update-ref refs/heads/new main; git for-each-ref; find .git -name '*.lock' -o -name '*.pid'
 git update-ref --stdin <tags; ~/full 4 git refs migrate --ref-format=$(case $(git rev-parse --show-ref-format) in files) echo reftable;; *) echo files;; esac); rm -rf .git/ref_migration.*; git for-each-ref | wc -l
+# Files of about one or two buffers of the C library
+for n in 4095 4096 4097; do ~/sized packed $n; ~/full 0 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
+for n in 4095 4096 4097; do ~/sized packed $n; ~/full 7 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
+for n in 4095 4096 4097; do ~/sized packed $n; ~/full 8 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
+for n in 8191 8192 8193; do ~/sized packed $n; ~/full 0 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
+for n in 8191 8192 8193; do ~/sized packed $n; ~/full 8 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
+for n in 8191 8192 8193; do ~/sized packed $n; ~/full 15 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
+for n in 8191 8192 8193; do ~/sized packed $n; ~/full 16 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
+for n in 4095 4096 4097; do ~/sized info $n; ~/full 0 git update-server-info; wc -c .git/info/refs; done
+for n in 4095 4096 4097; do ~/sized info $n; ~/full 7 git update-server-info; wc -c .git/info/refs; done
+for n in 4095 4096 4097; do ~/sized info $n; ~/full 8 git update-server-info; wc -c .git/info/refs; done
+for n in 8191 8192 8193; do ~/sized info $n; ~/full 0 git update-server-info; wc -c .git/info/refs; done
+for n in 8191 8192 8193; do ~/sized info $n; ~/full 8 git update-server-info; wc -c .git/info/refs; done
+for n in 8191 8192 8193; do ~/sized info $n; ~/full 15 git update-server-info; wc -c .git/info/refs; done
+for n in 8191 8192 8193; do ~/sized info $n; ~/full 16 git update-server-info; wc -c .git/info/refs; done
+for n in 4095 4096 4097 8191 8192 8193; do for l in 0 7 8 16; do head -c $n large >blob; o=$(~/up hash-object -w blob); ~/full $l git cat-file blob $o >out; echo $o | ~/full $l git cat-file --batch >out; echo $o | ~/full $l git cat-file --batch --buffer >out; done; done; rm out
+for l in 0 7 8 16 24; do ~/full $l git log --all --format=%s%n%b%w\(0,100\)%B%x00%H%H%H%H%H%H%H%H%H%H%H%H%H%H%H%H%H%H%H%H%H%H >out; wc -c <out; done; rm out
+for l in 0 1 7 8 9 16; do ~/full $l git show-ref --head >out; ~/full $l git ls-files -s >out; ~/full $l git rev-list --objects --all >out; wc -c <out; done; rm out
+git update-ref --stdin <tags; for l in 0 1 7 8 9 16 48; do ~/full $l git for-each-ref >out; wc -c <out; ~/full $l git show-ref >out; wc -c <out; done; rm out
+for l in 0 7 8 16; do ~/full $l git fast-export --export-marks=marks --all >out; wc -c out marks; done; rm out
+for l in 0 1 8 16; do ~/full $l git format-patch -o out --root HEAD; wc -c out/*; ~/full $l git diff --output=o.diff HEAD~1 HEAD; ~/full $l git diff --no-index /dev/null large >o; done; rm -r out o o.diff
+for l in 0 7 8 16; do ~/full $l git merge-file -p large file large >out; cp large l2; ~/full $l git merge-file l2 file large; wc -c out l2; done; rm out l2
+~/up format-patch --stdout --root HEAD >mbox; for l in 0 1 8; do ~/full $l git mailsplit -o. mbox; wc -c 0*; ~/full $l git mailinfo msg patch <mbox >info; wc -c msg patch info; done; rm -f 0* msg patch info mbox
+for l in 0 1; do ~/full $l git bisect start HEAD HEAD~2; cat .git/BISECT_LOG; ~/up bisect reset; done
+~/full 0 git bisect start --term-bad=$(printf %05000d 1) --term-good=x HEAD HEAD~2; wc -c .git/BISECT_TERMS
+~/up init -q --bare new.git; for l in 0 1; do ~/full $l git push new.git main side; ~/full $l git -C new.git fetch .. topic; git -C new.git for-each-ref; cat new.git/FETCH_HEAD; done; rm -rf new.git
+~/up format-patch --stdout --root HEAD | sed 's/^+1$/+one/; s/^-1$/-zero/' >mbox; for l in 0 1; do ~/full $l git apply --reject mbox; cat *.rej; rm -f *.rej; ~/full $l git am mbox; ls .git/rebase-apply; rm -rf .git/rebase-apply; done; rm mbox
 # A transaction that is given up when the new packed-refs file is ready
 ~/up pack-refs --all; printf 'start\ndelete refs/heads/side\nprepare\nabort\n' | git update-ref --stdin; git for-each-ref; ls .git | grep packed
 ~/up pack-refs --all; printf 'start\ndelete refs/heads/side\nprepare\n' | git update-ref --stdin; git for-each-ref; ls .git | grep packed

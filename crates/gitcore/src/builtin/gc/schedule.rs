@@ -480,6 +480,9 @@ fn systemd_write_unit_file(filename: &[u8], unit: &[u8]) -> i32 {
         return -1;
     };
     file.write(unit);
+    if file.error() {
+        return error!("failed to write to '{}'", b(filename));
+    }
     if !file.close() {
         return error_errno!("failed to flush '{}'", b(filename));
     }

@@ -100,6 +100,9 @@ fn write_in_file(path: &[u8], append: bool, args: fmt::Arguments<'_>) -> i32 {
         return error_errno!("cannot open file '{}' in mode '{}'", b(path), if append { "a" } else { "w" });
     };
     fp.printf(args);
+    if fp.error() {
+        return error_errno!("could not write to file '{}'", b(path));
+    }
     if fp.close() { 0 } else { -1 }
 }
 
@@ -413,9 +416,11 @@ fn bisect_append_log_quoted(argv: &[Vec<u8>]) -> i32 {
     let Some(mut fp) = fopen_write(&git_path("BISECT_LOG"), libc::O_APPEND) else { return -1 };
     let mut orig_args = Vec::new();
     sq_quote_argv(&mut orig_args, argv);
-    fp.printf(format_args!("git bisect start{}\n", b(&orig_args)));
+    fp.write(b"git bisect start");
+    fp.printf(format_args!("{}\n", b(&orig_args)));
+    let ret = if fp.error() { -1 } else { 0 };
     fp.close();
-    0
+    ret
 }
 
 /// A walk over the commits that may be the first bad one, or `None` after an
