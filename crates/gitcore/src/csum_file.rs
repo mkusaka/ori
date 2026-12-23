@@ -6,7 +6,7 @@
 
 use crate::git_zlib::crc32;
 use crate::hash::{HashAlgo, HashCtx, ObjectId};
-use crate::usage::{b, errno};
+use crate::usage::{b, errno, set_errno};
 use crate::wrapper::{close, read_in_full, write_in_full, xopen};
 use crate::write_or_die::fsync_component_or_die;
 
@@ -53,6 +53,23 @@ pub struct HashfileCheckpoint {
     ctx: HashCtx,
 }
 
+/// A failure of `flush()`. Upstream's die routine may use the file once more,
+/// which needs the borrow of it to end first.
+pub struct WriteError {
+    name: Vec<u8>,
+    errno: i32,
+}
+
+impl WriteError {
+    pub fn die(&self) -> ! {
+        if self.errno == libc::ENOSPC {
+            die!("sha1 file '{}' write error. Out of diskspace", b(&self.name));
+        }
+        set_errno(self.errno);
+        die_errno!("sha1 file '{}' write error", b(&self.name));
+    }
+}
+
 impl Hashfile {
     /// `hashfd()`
     pub fn new(algo: HashAlgo, fd: i32, name: &[u8]) -> Hashfile {
@@ -95,7 +112,7 @@ impl Hashfile {
     }
 
     /// `flush()`: writes out data that has been hashed.
-    fn write_out(&mut self, buf: &[u8]) {
+    fn write_out(&mut self, buf: &[u8]) -> Result<(), WriteError> {
         if let Some(fd) = self.check_fd
             && !buf.is_empty()
         {
@@ -112,33 +129,43 @@ impl Hashfile {
             }
         }
         if !write_in_full(self.fd, buf) {
-            if errno() == libc::ENOSPC {
-                die!("sha1 file '{}' write error. Out of diskspace", b(&self.name));
-            }
-            die_errno!("sha1 file '{}' write error", b(&self.name));
+            return Err(WriteError { errno: errno(), name: self.name.clone() });
         }
         self.total += buf.len() as u64;
         if let Some(display) = &mut self.throughput {
             display(self.total);
         }
+        Ok(())
     }
 
     /// `hashflush()`
     pub fn flush(&mut self) {
+        self.try_flush().unwrap_or_else(|e| e.die());
+    }
+
+    /// As upstream, the buffer stays filled when it cannot be written.
+    pub fn try_flush(&mut self) -> Result<(), WriteError> {
         if self.buffer.is_empty() {
-            return;
+            return Ok(());
         }
         let mut buffer = std::mem::take(&mut self.buffer);
         if !self.skip_hash {
             self.ctx.update(&buffer);
         }
-        self.write_out(&buffer);
-        buffer.clear();
+        let result = self.write_out(&buffer);
+        if result.is_ok() {
+            buffer.clear();
+        }
         self.buffer = buffer;
+        result
     }
 
     /// `hashwrite()`
-    pub fn write(&mut self, mut buf: &[u8]) {
+    pub fn write(&mut self, buf: &[u8]) {
+        self.try_write(buf).unwrap_or_else(|e| e.die());
+    }
+
+    pub fn try_write(&mut self, mut buf: &[u8]) -> Result<(), WriteError> {
         if let Some(crc) = &mut self.crc32 {
             *crc = crc32(*crc, buf);
         }
@@ -151,15 +178,16 @@ impl Hashfile {
                 if !self.skip_hash {
                     self.ctx.update(now);
                 }
-                self.write_out(now);
+                self.write_out(now)?;
             } else {
                 self.buffer.extend_from_slice(now);
                 if self.buffer.len() == self.buffer_len {
-                    self.flush();
+                    self.try_flush()?;
                 }
             }
             buf = rest;
         }
+        Ok(())
     }
 
     /// `hashwrite_u8()`
@@ -187,7 +215,7 @@ impl Hashfile {
             std::mem::replace(&mut self.ctx, HashCtx::new(self.algo)).finish()
         };
         if flags & CSUM_HASH_IN_STREAM != 0 {
-            self.write_out(hash.raw());
+            self.write_out(hash.raw()).unwrap_or_else(|e| e.die());
         }
         if flags & CSUM_FSYNC != 0 {
             fsync_component_or_die(component, self.fd, &self.name);
