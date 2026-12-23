@@ -534,7 +534,7 @@ mod tests {
 
         let mut stream = Stream::from_fd(open(b"/dev/null", libc::O_RDONLY, 0));
         stream.size = 16;
-        stream.write(&[b'x'; 16]);
+        stream.write(&[b'x'; 32]);
         // The earlier error does not show here.
         assert!(stream.error() && stream.close());
 

@@ -6,7 +6,9 @@ mod upstream;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 use std::process::Output;
 use std::time::{Duration, Instant};
 use upstream::Repo;
