@@ -738,9 +738,8 @@ impl FilesRefStore {
         }
         let mut end = refname.len();
         while flags != 0 {
-            while end > start && refname.get(end) != Some(&b'/') {
-                end -= 1;
-            }
+            // C stops at the slash; here `end` is cut there, so look below it.
+            end = refname[..end].iter().rposition(|&c| c == b'/').map_or(start, |slash| slash.max(start));
             while end > start && refname[end - 1] == b'/' {
                 end -= 1;
             }

@@ -4,10 +4,11 @@
 
 use crate::config::repo_config;
 use crate::environment::git_default_config;
-use crate::gpg_interface::{GPG_VERIFY_RAW, GPG_VERIFY_VERBOSE};
+use crate::gpg_interface::{GPG_VERIFY_OMIT_STATUS, GPG_VERIFY_RAW, GPG_VERIFY_VERBOSE};
 use crate::object_name::repo_get_oid;
 use crate::parse_options::*;
 use crate::parse_options_cb::opt_verbose;
+use crate::ref_filter::{RefFormat, pretty_print_ref, verify_ref_format};
 use crate::repository::{Repository, the_repository};
 use crate::tag::gpg_verify_tag;
 use crate::usage::b;
@@ -37,8 +38,12 @@ pub fn cmd_verify_tag(
     if verbose.get() != 0 {
         flags |= GPG_VERIFY_VERBOSE;
     }
-    if let Some(format) = &*format.borrow() {
-        die!("not ported: showing tags as '{}' (ref-filter.c)", b(format));
+    let mut format = format.take().map(|format| RefFormat { format, ..RefFormat::default() });
+    if let Some(format) = &mut format {
+        if verify_ref_format(format) != 0 {
+            usage_with_options(USAGE, &options);
+        }
+        flags |= GPG_VERIFY_OMIT_STATUS;
     }
 
     let mut had_error = 0;
@@ -50,6 +55,10 @@ pub fn cmd_verify_tag(
         };
         if !gpg_verify_tag(r, &oid, Some(name), flags) {
             had_error = 1;
+            continue;
+        }
+        if let Some(format) = &format {
+            pretty_print_ref(name, oid, None, format);
         }
     }
     had_error

@@ -27,6 +27,3 @@ git init -q -b main bad
 	git add . && git commit -q -m bad
 )
 [ -f index.resolved ] && [ -d wt ]
-# fsck starts commands to verify these, which are compared on their own.
-git config --global core.commitGraph false
-git config --global core.multiPackIndex false

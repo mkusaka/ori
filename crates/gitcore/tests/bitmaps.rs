@@ -12,7 +12,6 @@ use gitcore::midx::{
 };
 use gitcore::midx_write::write_midx_file;
 use gitcore::odb::{ForEachObjectOptions, ODB_FOR_EACH_OBJECT_PACK_ORDER, ObjectInfo, WANT_TYPE};
-use gitcore::pack_bitmap::pending::{RevInfo, UNINTERESTING};
 use gitcore::pack_bitmap::{
     BitmapIndex, prepare_bitmap_walk, test_bitmap_commits, test_bitmap_commits_with_offset, test_bitmap_hashes,
     test_bitmap_pseudo_merge_commits, test_bitmap_pseudo_merge_objects, test_bitmap_pseudo_merges, verify_bitmap_files,
@@ -22,6 +21,7 @@ use gitcore::pack_objects::PackingData;
 use gitcore::packfile::repo_packs;
 use gitcore::pseudo_merge::select_pseudo_merges;
 use gitcore::repository::Repository;
+use gitcore::revision::{RevInfo, UNINTERESTING};
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
@@ -130,7 +130,7 @@ impl LookupCommit for Repository {
 
 /// Lists what is reachable from the commits that are read, without those with `^`.
 fn walk(repo: &'static Repository, options: &[&str], input: &str) -> i32 {
-    let mut revs = RevInfo::new(repo);
+    let mut revs = RevInfo::new(repo, None);
     (revs.tag_objects, revs.tree_objects, revs.blob_objects) = (true, true, true);
     let mut count = false;
     for option in options {
@@ -145,7 +145,7 @@ fn walk(repo: &'static Repository, options: &[&str], input: &str) -> i32 {
         if line.starts_with('^') {
             c.object.set_flags(UNINTERESTING);
         }
-        revs.add_pending_object(c.obj(), line.as_bytes());
+        revs.add_pending_object(Some(c.obj()), line.as_bytes());
     }
     let bitmap: Rc<BitmapIndex> = prepare_bitmap_walk(&mut revs, false).expect("a bitmap");
     if count {
