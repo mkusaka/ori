@@ -1,0 +1,5 @@
+git init -q -b main r
+cd r
+for d in a a/b a/b/c d 'e f' 'g*h'; do mkdir -p "$d"; echo 1 >"$d/f"; echo 2 >"$d/g"; done; echo t >top; echo u >u.c
+git add .; git commit -qm base
+git init -q -b main ../unborn

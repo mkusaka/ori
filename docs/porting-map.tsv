@@ -456,3 +456,7 @@ add-interactive.c	gitcore::add_interactive	ported (not compared with upstream co
 builtin/stash.c	gitcore::builtin::stash	ported (not compared with upstream completely yet)
 replay.c	gitcore::replay	ported
 builtin/replay.c	gitcore::builtin::replay	ported
+builtin/submodule--helper.c	gitcore::builtin::submodule_helper	ported
+git-submodule.sh	gitcore::builtin::submodule	ported (built in; unquoted options are split into words but not globbed)
+builtin/worktree.c	gitcore::builtin::worktree	ported
+builtin/sparse-checkout.c	gitcore::builtin::sparse_checkout	ported
