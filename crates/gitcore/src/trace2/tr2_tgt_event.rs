@@ -136,7 +136,7 @@ impl Target for Event {
         });
     }
 
-    fn error(&self, at: At, fmt: &str, msg: &[u8]) {
+    fn error(&self, at: At, fmt: &[u8], msg: &[u8]) {
         write("error", at, None, |jw| {
             if !fmt.is_empty() {
                 jw.object_string("msg", msg);

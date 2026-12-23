@@ -341,7 +341,7 @@ fn process_ref_v2(
         if let Some(Some(target)) = symref_target(field) {
             *ref_.symref.borrow_mut() = Some(target);
         }
-        // As in C, what follows "symref-target:" is looked at as well.
+        // As upstream, look for the second prefix after the first one.
         let field = field.strip_prefix(b"symref-target:").unwrap_or(field);
         if let Some(peeled) = field.strip_prefix(b"peeled:") {
             let Some(oid) = parse_oid(peeled) else { return false };
@@ -1086,6 +1086,7 @@ mod tests {
         let (one, two) = ("1".repeat(40), "2".repeat(40));
         assert!(process(format!("{one} HEAD symref-target:refs/heads/main")));
         assert!(process(format!("{one} refs/tags/v1 peeled:{two}")));
+        assert!(process(format!("{one} refs/tags/v2 symref-target:peeled:{two}")));
         assert!(process(format!("{one} a..b")));
         assert!(process("unborn HEAD symref-target:refs/heads/x".into()));
         assert!(!process(one.clone()));
@@ -1093,7 +1094,10 @@ mod tests {
         assert!(!process(format!("{one} refs/heads/a peeled:x")));
         assert_eq!(unborn.as_deref(), Some(&b"refs/heads/x"[..]));
         let names: Vec<_> = list.iter().map(|r| String::from_utf8_lossy(&r.name).into_owned()).collect();
-        assert_eq!(names, ["HEAD", "refs/tags/v1", "refs/tags/v1^{}", "refs/heads/a"]);
+        assert_eq!(
+            names,
+            ["HEAD", "refs/tags/v1", "refs/tags/v1^{}", "refs/tags/v2", "refs/tags/v2^{}", "refs/heads/a"]
+        );
         assert_eq!(list[0].symref.borrow().as_deref(), Some(&b"refs/heads/main"[..]));
     }
 }

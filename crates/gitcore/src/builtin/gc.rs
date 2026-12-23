@@ -1086,14 +1086,14 @@ fn initialize_task_config(
             .iter()
             .find(|(task, ..)| *task == i)
             .map_or((false, SchedulePriority::None), |&(_, types, priority)| (types & type_ != 0, priority));
-        if let Some(value) = r.config_get_bool(&format!("maintenance.{}.enabled", task.name)) {
+        if let Some(value) = r.config_get_bool(format!("maintenance.{}.enabled", task.name)) {
             enabled = value;
         }
         if !enabled {
             continue;
         }
         if scheduled {
-            if let Some(value) = r.config_get_string_tmp(&format!("maintenance.{}.schedule", task.name)) {
+            if let Some(value) = r.config_get_string_tmp(format!("maintenance.{}.schedule", task.name)) {
                 priority = parse_schedule(&value);
             }
             if priority < schedule {

@@ -8,4 +8,7 @@ pub mod http_fetch;
 pub mod http_push;
 mod http_walker;
 pub mod imap_send;
+#[cfg_attr(any(target_os = "linux", feature = "openssl"), path = "openssl.rs")]
+#[cfg_attr(not(any(target_os = "linux", feature = "openssl")), path = "no_openssl.rs")]
+mod openssl;
 pub mod remote_curl;

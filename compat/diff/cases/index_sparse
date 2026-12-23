@@ -1,0 +1,82 @@
+git ls-files --sparse --stage; git ls-files --stage
+git ls-files --sparse -t; git ls-files -t; git ls-files -v
+git ls-files --sparse out; git ls-files out; git ls-files --sparse out/c; git ls-files 'out/*'
+git ls-files --sparse --error-unmatch out/c; git ls-files --sparse --error-unmatch out/
+git ls-files --sparse -m -d -o; git ls-files -m -d -o
+git ls-files --sparse --format='%(objectmode) %(objecttype) %(objectname) %(path)'
+git ls-files --sparse --format='%(objectsize:padded) %(path)'
+git ls-files --with-tree=side --sparse; git ls-files --with-tree=side
+mkdir -p out && echo new >out/c && git ls-files --sparse -t -m -o; sh ../dump
+mkdir -p out/new && echo new >out/new/f && git ls-files --sparse -o --directory; git ls-files -o
+echo x >in/a; git update-index in/a; sh ../dump
+echo x >in/new; git update-index --add in/new; sh ../dump
+mkdir -p out && echo x >out/c; git update-index out/c; sh ../dump
+mkdir -p out && echo x >out/new; git update-index --add out/new; sh ../dump
+git update-index --remove out/c; sh ../dump
+git update-index --remove --ignore-skip-worktree-entries out/c; sh ../dump
+git update-index --force-remove out/c; sh ../dump
+git update-index --force-remove out; sh ../dump
+git update-index out; git update-index out/; git update-index --remove out; sh ../dump
+. ../ids; git update-index --cacheinfo 100755,$C,out/c; sh ../dump
+. ../ids; git update-index --add --cacheinfo 100644,$C,out2/new; sh ../dump
+. ../ids; git update-index --add --cacheinfo 100644,$C,elsewhere/new; sh ../dump
+. ../ids; git update-index --add --cacheinfo 100644,$C,out; sh ../dump
+. ../ids; git update-index --add --replace --cacheinfo 100644,$C,out; sh ../dump
+. ../ids; git update-index --add --cacheinfo 040000,$T,out3/; sh ../dump
+. ../ids; printf "040000 $T\tout/\n" | git update-index --index-info; sh ../dump
+. ../ids; printf "100644 $C 1\tout/c\n100644 $C 2\tout/c\n" | git update-index --index-info; git ls-files --sparse --stage; git status --short
+git update-index --chmod=+x out/c; sh ../dump
+git update-index --chmod=+x in/a; sh ../dump
+git update-index --no-skip-worktree out/c; sh ../dump
+git update-index --skip-worktree in/a; sh ../dump
+git update-index --assume-unchanged out/c in/a; sh ../dump
+git update-index --refresh; git update-index --really-refresh; git update-index -g; sh ../dump
+git update-index --index-version 4; sh ../dump; git update-index --show-index-version
+git update-index --split-index; sh ../dump; git update-index --no-split-index; sh ../dump
+git update-index --untracked-cache; git status --short; echo u >in/u; git status --short; sh ../dump
+git -c index.sparse=false update-index --force-write-index; git ls-files --sparse; git -c index.sparse=true update-index --force-write-index; git ls-files --sparse
+git config index.sparse false; git update-index --force-write-index; git ls-files --sparse; git config index.sparse true; echo x >in/a; git add in/a; git ls-files --sparse
+git config core.sparseCheckout false; git ls-files --sparse; git update-index --force-write-index; git ls-files --sparse -t; git status --short
+git config core.sparseCheckoutCone false; git ls-files --sparse; git update-index --force-write-index; git ls-files --sparse -t
+printf '/*\n!/*/\n/in/\n/mixed/\n!/mixed/*/\n' >.git/info/sparse-checkout; git read-tree -mu HEAD; git ls-files --sparse -t; find . -name .git -prune -o -type f -print | sort
+printf 'in\n' >.git/info/sparse-checkout; git read-tree -mu HEAD; git ls-files --sparse -t; find . -name .git -prune -o -type f -print | sort
+rm .git/info/sparse-checkout; git read-tree -mu HEAD; git ls-files --sparse -t; find . -name .git -prune -o -type f -print | sort
+git read-tree HEAD; sh ../dump
+git read-tree -m -u side; sh ../dump; cat in/a
+git read-tree -m -u HEAD side; sh ../dump
+git read-tree -m -u main main side; sh ../dump
+git read-tree --reset -u side; sh ../dump
+git read-tree --prefix=out/sub/ side; sh ../dump
+git read-tree --prefix=out4/ side; sh ../dump
+git read-tree --no-sparse-checkout -m -u HEAD side; sh ../dump; find . -name .git -prune -o -type f -print | sort
+git read-tree --empty; git ls-files --sparse; git read-tree HEAD; sh ../dump
+git write-tree; git write-tree --prefix=out/; git write-tree --prefix=out/deep/; git write-tree --prefix=in/
+git update-index --force-remove out/deep/d; git write-tree; sh ../dump
+git checkout-index -f out/c; ls out; sh ../dump
+git checkout-index --ignore-skip-worktree-bits -f out/c; ls out; sh ../dump
+git checkout-index -a -f; find . -name .git -prune -o -type f -print | sort; sh ../dump
+git checkout-index --ignore-skip-worktree-bits -a -f; find . -name .git -prune -o -type f -print | sort; sh ../dump
+git diff-index HEAD; git diff-index --cached side; git diff-files; git diff-index side -- out
+git diff-index --cached side -- out/c; git diff-index --cached side -- 'out/d*'; git diff --cached --stat side
+git checkout -q side && git ls-files --sparse --stage; git checkout -q main && git ls-files --sparse --stage
+git reset -q --hard side; sh ../dump; git reset -q main; sh ../dump
+git reset -q side -- out; sh ../dump
+echo x >in/a; git stash -q; sh ../dump; git stash pop -q; sh ../dump
+git rm --cached -r out; git rm --sparse --cached -r out; sh ../dump
+git mv in/a out/a; git mv --sparse in/a out/a; sh ../dump
+git grep --cached side; git grep -l . -- ':(glob)**/c'; git blame -s out/c
+cd in; git ls-files --sparse; git ls-files --sparse ..; git ls-files --sparse --full-name ../out; git update-index --refresh
+git -c core.fsmonitor=../hooks/fsmonitor status --short; cat ../fsmonitor.log; git ls-files -f; sh ../dump
+git config core.fsmonitor ../hooks/fsmonitor; git update-index --fsmonitor; git status --short; git ls-files -f; echo x >in/a; git status --short; printf 'in/a\0' >../changed; git status --short; git ls-files -f; cat ../fsmonitor.log
+git config core.fsmonitor ../hooks/fsmonitor; git update-index --fsmonitor; git status -s; echo x >in/deep/b; printf 'in/\0' >../changed; git status -s; git ls-files -f; cat ../fsmonitor.log
+git config core.fsmonitor ../hooks/fsmonitor; git update-index --fsmonitor; git status -s; mkdir -p out; echo x >out/c; printf 'out/\0' >../changed; git status -s; git ls-files --sparse -t; cat ../fsmonitor.log
+git config core.fsmonitor ../hooks/fsmonitor; git update-index --fsmonitor; git status -s; echo x >in/a; printf 'IN/A\0' >../changed; git -c core.ignorecase=true status -s; git ls-files -f; cat ../fsmonitor.log
+git config core.fsmonitor ../hooks/fsmonitor; git update-index --fsmonitor; git status -s; echo x >in/deep/b; printf 'IN/DEEP\0' >../changed; git -c core.ignorecase=true status -s; git ls-files -f
+git config core.fsmonitor ../hooks/fsmonitor; git update-index --fsmonitor --untracked-cache; git status -s; echo u >in/u; git status -s; printf 'in/u\0' >../changed; git status -s; rm in/u; git status -s
+git config core.fsmonitor ../hooks/fsmonitor; git config core.fsmonitorHookVersion 1; git update-index --fsmonitor; git status -s; git ls-files -f; echo x >in/a; git status -s; cat ../fsmonitor.log
+git config core.fsmonitor ../hooks/fsmonitor; git config core.fsmonitorHookVersion 2; git update-index --fsmonitor; git status -s; git ls-files -f; echo x >in/a; git status -s; cat ../fsmonitor.log
+git config core.fsmonitor ../hooks/fsmonitor; git config core.fsmonitorHookVersion 3; git update-index --fsmonitor; git status -s; git ls-files -f
+git config core.fsmonitor ../hooks/everything; git config core.fsmonitorHookVersion 1; git update-index --fsmonitor; git status -s; git ls-files -f; echo x >in/a; git status -s; git ls-files -f
+git config core.fsmonitor ../hooks/failing; git update-index --fsmonitor; git status -s; git ls-files -f; echo x >in/a; git status -s; git ls-files -f
+git config core.fsmonitor ../hooks/fsmonitor; git update-index --fsmonitor; git status -s; git checkout -q side; git ls-files -f; git ls-files --sparse; git status -s
+git config core.fsmonitor ../hooks/fsmonitor; git update-index --fsmonitor; git status -s; git update-index --no-fsmonitor-valid in/a; git ls-files -f; git config --unset core.fsmonitor; git update-index --no-fsmonitor; git ls-files -f

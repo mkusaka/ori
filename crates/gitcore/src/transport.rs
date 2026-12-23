@@ -234,20 +234,20 @@ enum ProtocolAllowConfig {
     Always,
 }
 
-fn parse_protocol_config(key: &str, value: &[u8]) -> ProtocolAllowConfig {
+fn parse_protocol_config(key: &[u8], value: &[u8]) -> ProtocolAllowConfig {
     match value.to_ascii_lowercase().as_slice() {
         b"always" => ProtocolAllowConfig::Always,
         b"never" => ProtocolAllowConfig::Never,
         b"user" => ProtocolAllowConfig::UserOnly,
-        _ => die!("unknown value for config '{}': {}", key, b(value)),
+        _ => die!("unknown value for config '{}': {}", b(key), b(value)),
     }
 }
 
 fn get_protocol_config(type_: &[u8]) -> ProtocolAllowConfig {
     // First check the per-protocol config. If defined, fallback to user-defined
     // default for unknown protocols.
-    let own_key = std::str::from_utf8(type_).map(|type_| format!("protocol.{type_}.allow"));
-    for key in own_key.iter().map(String::as_str).chain(["protocol.allow"]) {
+    let own_key = xstrfmt!("protocol.{}.allow", b(type_));
+    for key in [&own_key[..], b"protocol.allow"] {
         if let Some(value) = the_repository().config_get_string(key) {
             return parse_protocol_config(key, &value);
         }

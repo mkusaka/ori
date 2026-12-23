@@ -888,7 +888,7 @@ impl FilesRefStore {
         }
         let read_flags = RESOLVE_REF_READING | RESOLVE_REF_NO_RECURSE;
         let Ok(orig) = refs.resolve_ref_unsafe(oldref, read_flags) else {
-            return error!("refname {} not found", old);
+            return error!(raw "refname {} not found", old);
         };
         if orig.flags & REF_ISSYMREF != 0 {
             let what = if copy { "copying" } else { "renaming" };
@@ -1728,6 +1728,7 @@ impl RefStorageBe for FilesRefStore {
     }
 
     fn transaction_finish(&self, refs: Refs, transaction: &mut RefTransaction, err: &mut Vec<u8>) -> RefResult {
+        self.write_options(refs);
         if transaction.flags & REF_TRANSACTION_FLAG_INITIAL != 0 {
             let result = self.do_finish_initial(refs, transaction, err);
             transaction.state = RefTransactionState::Closed;

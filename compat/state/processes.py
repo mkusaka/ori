@@ -1,0 +1,113 @@
+"""Reads the log of observe.c into trees of processes."""
+import bisect, struct
+from dataclasses import dataclass, field
+
+HEAD = struct.Struct("<IIiiqqQ")
+
+
+@dataclass
+class Process:
+    pid: int
+    argv: list
+    program: str = ""
+    cwd: str = ""
+    observed: bool = False
+    status: object = None  # exit status, "signal n" or None if it is not known
+    streams: dict = field(default_factory=lambda: {1: [b"", 0, 0], 2: [b"", 0, 0]})
+    signals: list = field(default_factory=list)
+    children: list = field(default_factory=list)
+    test: int = 0
+    script: object = None  # the script that became this program with exec
+
+
+def records(data):
+    position = 0
+    while position < len(data):
+        magic, length, kind, pid, a, b, time = HEAD.unpack_from(data, position)
+        if magic != 0x5342534F:
+            raise ValueError(f"no record at {position}")
+        body = position + HEAD.size
+        yield position, chr(kind), pid, a, b, time, data[body:body + length]
+        position = body + length
+
+
+def strings(payload):
+    return [s.decode("utf-8", "surrogateescape") for s in payload.split(b"\0")[:-1]]
+
+
+def ended(status):
+    signal = status & 127
+    return f"signal {signal}" if signal else status >> 8
+
+
+def end(process, status):
+    while process:
+        if process.status is None or isinstance(status, str):
+            process.status = status
+        process = process.script
+
+
+def read(data, ends):
+    """The processes that were started from outside, in order. `ends` are the
+    sizes of the log at the ends of the tests."""
+    live, top, ancestors = {}, [], {}
+    exits = {}  # by pid: the time at which it called exit()
+    attempts = {}  # by pid: what it was before the last exec
+
+    def add(process, parents, position):
+        process.test = bisect.bisect_right(ends, position) + 1
+        # Nobody records the end of a process that a shell started. A child that starts
+        # one second after its exit() belongs to a shell with the same process id.
+        siblings = next((live[pid].children for pid in parents
+                         if pid in live and time - exits.get(pid, time) < 10 ** 9), top)
+        siblings.append(process)
+        live[process.pid] = process
+        exits.pop(process.pid, None)
+        return process
+
+    for position, kind, pid, a, b, time, payload in records(data):
+        current = live.get(pid)
+        if kind == "A":
+            ancestors[pid] = struct.unpack(f"<{len(payload) // 4}i", payload)
+        elif kind == "S":
+            cwd, *argv = strings(payload)
+            if current is None or current.observed:
+                # Not started by one of the observed programs, or its parent has
+                # not yet recorded it. A process id may be used again.
+                current = add(Process(pid, argv), ancestors.get(pid, ()), position)
+            elif current.argv != argv:
+                current = add(Process(pid, argv, script=current), (pid,), position)
+            current.argv, current.cwd, current.observed = argv, cwd, True
+        elif kind == "X":
+            path, *argv = strings(payload)
+            if current and current.status is not None:
+                current = None
+            attempts[pid] = current
+            add(Process(pid, argv, path), (pid,) if current else (a,), position)
+        elif kind == "x" and current:
+            current.status = f"exec: errno {a}"
+            if attempts.get(pid):
+                live[pid] = attempts[pid]
+            else:
+                del live[pid]
+        elif kind == "P":
+            path, *argv = strings(payload)
+            if b:
+                (current.children if current else top).append(Process(0, argv, path, status=f"spawn: errno {b}"))
+            elif a in live and current and any(live[a] is c for c in current.children):
+                live[a].program = path
+            else:
+                add(Process(a, argv, path), (pid,), position)
+        elif kind == "E" and current:
+            end(current, a)
+            exits[pid] = time
+        elif kind == "K" and current:
+            current.signals.append(f"{a} to another process" if b else a)
+        elif kind == "W" and a in live:
+            end(live.pop(a), ended(b))
+        elif kind in "12" and current:
+            stream = current.streams[int(kind)]
+            stream[0] += payload
+            stream[1] += a
+            stream[2] = b
+    return top

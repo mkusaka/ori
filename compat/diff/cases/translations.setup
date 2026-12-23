@@ -1,0 +1,7 @@
+git init -q
+echo a >a
+git add a
+git commit -q -m one
+git branch other
+echo b >a
+git commit -q -a -m two

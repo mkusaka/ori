@@ -16,8 +16,8 @@ use crate::odb::{OBJECT_INFO_FOR_PREFETCH, ODB_HAS_OBJECT_FETCH_PROMISOR, Object
 use crate::oidset::OidSet;
 use crate::pack_write::*;
 use crate::packfile::{
-    OBJ_BAD, OBJ_BLOB, OBJ_OFS_DELTA, OBJ_REF_DELTA, PACK_SIGNATURE, PackedGit, full_object_type, is_delta,
-    odb_pack_name, pack_version_ok, parse_pack_header_option,
+    BadOfsDelta, OBJ_BAD, OBJ_BLOB, OBJ_OFS_DELTA, OBJ_REF_DELTA, PACK_SIGNATURE, PackedGit, full_object_type,
+    is_delta, odb_pack_name, pack_version_ok, parse_ofs_delta, parse_pack_header_option,
 };
 use crate::parse::{git_env_bool, strtoumax};
 use crate::patch_delta::patch_delta;
@@ -278,29 +278,18 @@ impl Input {
                 die!("object size too large for this platform");
             }
             c = self.byte();
-            size = size.wrapping_add(usize::from(c & 0x7f) << shift);
+            size += usize::from(c & 0x7f) << shift;
             shift += 7;
         }
 
         let base = match ty {
             OBJ_REF_DELTA => DeltaBase::Name(self.oid(algo)),
-            OBJ_OFS_DELTA => {
-                let mut c = self.byte();
-                let mut base_offset = u64::from(c & 127);
-                while c & 128 != 0 {
-                    base_offset += 1;
-                    if base_offset >> 57 != 0 {
-                        bad_object(offset, format_args!("offset value overflow for delta base object"));
-                    }
-                    c = self.byte();
-                    base_offset = (base_offset << 7) + u64::from(c & 127);
+            OBJ_OFS_DELTA => DeltaBase::Offset(parse_ofs_delta(offset, || self.byte()).unwrap_or_else(|e| match e {
+                BadOfsDelta::Overflow => {
+                    bad_object(offset, format_args!("offset value overflow for delta base object"))
                 }
-                let ofs_offset = offset.wrapping_sub(base_offset as i64);
-                if ofs_offset <= 0 || ofs_offset >= offset {
-                    bad_object(offset, format_args!("delta base offset is out of bound"));
-                }
-                DeltaBase::Offset(ofs_offset)
-            }
+                BadOfsDelta::OutOfBound => bad_object(offset, format_args!("delta base offset is out of bound")),
+            })),
             _ if full_object_type(ty).is_some() => DeltaBase::None,
             _ => bad_object(offset, format_args!("unknown object type {ty}")),
         };

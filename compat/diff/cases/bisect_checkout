@@ -8,7 +8,7 @@ git bisect start c12 o3; git bisect good; ../state
 git bisect start c12 c1; git bisect run ../below 6; echo $?; ../state; git status -sb
 git bisect start --first-parent c12 c1; git bisect run ../nobug; echo $?; ../state
 git bisect start c12 c1; git bisect run ../skipping 6 5 7; echo $?; ../state
-git bisect start c12 c1; git bisect run ./nosuch 2>/dev/null; echo $?; ../state
+git bisect start c12 c1; git bisect run ./nosuch; echo $?; ../state
 git bisect start --reset-when-found c12 c1; git bisect run ../below 6; echo $?; ../state; git status -sb
 git bisect start --reset-when-found=found c12 c1; git bisect run ../below 6; echo $?; ../state; git status -sb
 git bisect start c12 c1; git bisect run --reset-when-found=found ../nobug; echo $?; ../state; git status -sb

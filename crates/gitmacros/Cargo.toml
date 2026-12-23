@@ -1,0 +1,13 @@
+[package]
+name = "gitmacros"
+description = "Takes the formats of messages apart, so that they can be translated"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true

@@ -38,8 +38,7 @@ pub struct Mailmap {
 
 /// `strcasecmp()`
 fn namemap_cmp(a: &[u8], b: &[u8]) -> Ordering {
-    let lower = |s: &[u8]| s.iter().map(u8::to_ascii_lowercase).collect::<Vec<_>>();
-    lower(a).cmp(&lower(b))
+    a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase))
 }
 
 /// Splits a line into the name, the email address and the rest.

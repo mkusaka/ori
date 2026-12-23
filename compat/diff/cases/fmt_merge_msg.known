@@ -1,0 +1,22 @@
+{
+ "{ cat one; printf 'a\\0b\\n'; } >nul; perl -e 'alarm 10; exec @ARGV' git fmt-merge-msg <nul GIT_DEFAULT_HASH=sha1": {
+  "differs": [
+   "status",
+   "stderr"
+  ],
+  "upstream status": 142,
+  "status": 128,
+  "stdout": "",
+  "stderr": "fatal: error in line 2: a\n"
+ },
+ "{ cat one; printf 'a\\0b\\n'; } >nul; perl -e 'alarm 10; exec @ARGV' git fmt-merge-msg <nul GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable": {
+  "differs": [
+   "status",
+   "stderr"
+  ],
+  "upstream status": 142,
+  "status": 128,
+  "stdout": "",
+  "stderr": "fatal: error in line 2: a\n"
+ }
+}

@@ -17,6 +17,7 @@ fn upstream() -> Option<PathBuf> {
     };
     let found = candidates.into_iter().find(|p| p.join("git").is_file());
     if found.is_none() {
+        assert!(std::env::var_os("ORI_WORK").is_none(), "ORI_WORK is set, but has no upstream build");
         eprintln!("SKIPPED: no upstream git build found; set ORI_WORK");
     }
     found
@@ -676,6 +677,28 @@ fn hook() {
     }
 }
 
+/// A signal in the middle of `git worktree add`, while the lock of a reference
+/// is held: what was made is removed, and the signal ends the command at once.
+#[test]
+fn interrupted_worktree_add() {
+    use std::os::unix::process::ExitStatusExt;
+    let Some(pair) = Pair::new("worktree-signal") else { return };
+    let identity = ["-c", "user.name=A", "-c", "user.email=a@example.com"];
+    pair.upstream_git(&[&identity[..], &["commit", "-q", "--allow-empty", "-m", "one"]].concat());
+    for (signal, expected) in [("TERM", libc::SIGTERM), ("INT", libc::SIGINT), ("HUP", libc::SIGHUP)] {
+        let hook = format!("#!/bin/sh\ncase $1 in prepared) kill -{signal} $PPID;; esac\n");
+        pair.file(".git/hooks/reference-transaction", hook, 0o755);
+        for side in ["theirs", "ours"] {
+            let out = pair.command(side).args(["worktree", "add", "-q", "--detach", "wt"]).output().unwrap();
+            assert_eq!(out.status.signal(), Some(expected), "{side}: {out:?}");
+            assert_eq!(text(&out.stderr), "", "{side}: goes on after {signal}");
+            let dir = pair.root.join(side).join("dir");
+            assert!(!dir.join("wt").exists(), "{side}: {signal}");
+            assert!(!dir.join(".git/worktrees/wt").exists(), "{side}: {signal}");
+        }
+    }
+}
+
 #[test]
 fn unknown_commands() {
     let Some(pair) = Pair::new("unknown") else { return };
@@ -798,7 +821,10 @@ fn migration_of_broken_references() {
     {
         let outcome = git(args);
         let message = "'refs/heads/broken' has neither a valid OID nor a target";
-        assert!(outcome.status.code() == Some(255) && text(&outcome.stderr).contains(message), "{outcome:?}");
+        assert!(
+            outcome.status.code() == Some(255) && String::from_utf8_lossy(&outcome.stderr).contains(message),
+            "{outcome:?}"
+        );
         let mut after = dir.files();
         after.retain(|name, _| !name.contains("ref_migration."));
         assert_eq!(before, after);

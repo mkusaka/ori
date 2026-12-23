@@ -1,0 +1,449 @@
+file	item	kind	calls	precondition	property
+crates/gitcore/src/alloc.rs	deref	block	as_ref	handles are only made for initialized slab nodes of this type, which are never freed or mutably borrowed.	U03
+crates/gitcore/src/alloc.rs	obj	block	write	`node` is an unused node of this type.	U03
+crates/gitcore/src/alloc.rs	alloc_object_node	block	write	`node` is unused and large enough, and every object type starts with an `Object`.	U03
+crates/gitcore/src/alloc.rs	set_type	block	write	an object without a type is an `AnyObject` node whose body is unused: no handle to its body exists before the type is set.	U03
+crates/gitcore/src/archive/archive_tar.rs	git_tar_config	block	umask	takes no pointers.	U11
+crates/gitcore/src/archive/archive_tar.rs	write_tar_filter_archive	block	dup2	takes no pointers.	U11
+crates/gitcore/src/archive/archive_zip.rs	set_dos_time	block	zeroed	a zeroed `tm` is valid.	U10
+crates/gitcore/src/builtin/archive.rs	create_output_file	block	dup2	takes no pointers.	U11
+crates/gitcore/src/builtin/bisect.rs	bisect_state_to_file	block	dup2	dup2() takes no pointers.	U11
+crates/gitcore/src/builtin/bisect.rs	bisect_state_to_file	block	dup	dup() takes no pointers.	U11
+crates/gitcore/src/builtin/bugreport.rs	get_libc_info	block	from_ptr,gnu_get_libc_version	returns a static string.	U09
+crates/gitcore/src/builtin/credential_cache.rs	send_request	block	shutdown	takes no pointers.	U11
+crates/gitcore/src/builtin/credential_cache_daemon.rs	serve_cache_loop	block	poll	`pfd` is one valid entry. The timeout is truncated as in C.	U08
+crates/gitcore/src/builtin/credential_cache_daemon.rs	serve_cache_loop	block	accept	the address of the peer is not asked for.	U10
+crates/gitcore/src/builtin/credential_cache_daemon.rs	serve_cache_loop	block	dup	takes no pointers.	U11
+crates/gitcore/src/builtin/credential_cache_daemon.rs	serve_cache	block	dup2	takes no pointers.	U11
+crates/gitcore/src/builtin/credential_cache_daemon.rs	cmd_credential_cache_daemon	block	signal	SIG_IGN needs no handler.	U05
+crates/gitcore/src/builtin/credential_store.rs	cmd_credential_store	block	umask	takes no pointers.	U11
+crates/gitcore/src/builtin/diagnose.rs	local_now	block	zeroed	a zeroed `tm` is valid.	U10
+crates/gitcore/src/builtin/fast_import.rs	set_checkpoint_signal	block	sigaction,sigemptyset,zeroed	the zeroed sigaction is completed before use, and the handler only stores to an atomic.	U05
+crates/gitcore/src/builtin/fast_import.rs	write_crash_report	block	getpid,getppid	plain queries.	U11
+crates/gitcore/src/builtin/fast_import.rs	loosen_small_pack	block	lseek	a plain system call.	U11
+crates/gitcore/src/builtin/fsmonitor_daemon.rs	try_to_run_foreground_daemon	block	setsid	no memory is involved.	U11
+crates/gitcore/src/builtin/gc/schedule.rs	launchctl_boot_plist	block	getuid	always succeeds.	U11
+crates/gitcore/src/builtin/gc/schedule.rs	crontab_update_schedule	block	dup	only duplicates a descriptor.	U11
+crates/gitcore/src/builtin/gc/schedule.rs	crontab_update_schedule	block	dup,lseek	only descriptors and offsets are involved.	U11
+crates/gitcore/src/builtin/gc.rs	lock_repo_for_gc	block	kill	signal 0 only checks for the process.	U11
+crates/gitcore/src/builtin/gc.rs	cmd_gc	block	dup2	both descriptors are only numbers here.	U11
+crates/gitcore/src/builtin/help.rs	execlp	block	execvp	NUL-terminated strings in a null-terminated array.	U09
+crates/gitcore/src/builtin/index_pack.rs	unsafe impl Send for Checks	impl	-	this is only shared as `Mutex<Checks>`. The threads use the repository and its objects exclusively while they hold that mutex, and the main thread, which has access without it, waits for them in the meantime.	U15
+crates/gitcore/src/builtin/index_pack.rs	parse_pack_objects	block	lseek	a plain system call.	U11
+crates/gitcore/src/builtin/log/format_patch.rs	gen_message_id	block	time	time() accepts a null pointer.	U11
+crates/gitcore/src/builtin/mailsplit.rs	split_stream	block	isatty	isatty only inspects the descriptor.	U11
+crates/gitcore/src/builtin/merge_file.rs	discard_stderr	block	dup2	a system call on descriptors, without memory involved.	U11
+crates/gitcore/src/builtin/merge_index.rs	cmd_merge_index	block	signal	sets the default action, no handler is involved.	U05
+crates/gitcore/src/builtin/pack_objects/search.rs	unsafe impl Sync for Search<'_>	impl	-	the threads use the repository and its packs, which are behind `to_pack`, only while they hold the lock of the object database (`PackingData::lock()`), and the main thread waits for them in the meantime. Nothing else that is reachable from here can be changed without a mutex.	U15
+crates/gitcore/src/builtin/receive_pack.rs	copy_to_sideband	block	poll	`pfd` is valid for the call.	U08
+crates/gitcore/src/builtin/receive_pack.rs	prepare_sideband_async	block	dup,dup2	only affects descriptors that are owned here.	U11
+crates/gitcore/src/builtin/receive_pack.rs	finish	block	dup2	only affects descriptors that are owned here.	U11
+crates/gitcore/src/builtin/upload_archive.rs	process_input	block	read	the buffer is writable for its whole length.	U08
+crates/gitcore/src/builtin/upload_archive.rs	cmd_upload_archive	block	poll	there are two valid entries.	U08
+crates/gitcore/src/builtin/verify_commit.rs	cmd_verify_commit	block	signal	ignoring a signal installs no handler.	U05
+crates/gitcore/src/bundle.rs	write_pack_data	block	dup	only duplicates a descriptor.	U11
+crates/gitcore/src/cache_entry.rs	release_chunk	fn	dealloc	`ptr` must be derived from the allocation of a live chunk, point to its first `CHUNK` bytes, and stand for a counted reference, which is given up.	U01
+crates/gitcore/src/cache_entry.rs	release_chunk	block	dealloc	the chunk starts at the rounded down address, is alive because the reference is counted, and is freed with the layout it was allocated with.	U01
+crates/gitcore/src/cache_entry.rs	alloc	block	as_ref,write	the chunk has `size` unused bytes at `start`, a multiple of the alignment. The head is valid until the last handle is dropped.	U01
+crates/gitcore/src/cache_entry.rs	new_chunk	block	alloc,write	the layout is not empty, and the head fits into the chunk.	U01
+crates/gitcore/src/cache_entry.rs	close	block	-	the pool gives up its reference.	U01
+crates/gitcore/src/cache_entry.rs	deref	block	-	the handle keeps the chunk alive. The entry was initialized with a name of `namelen` bytes, which is not written to any more, and everything that may change is in a `Cell`.	U01
+crates/gitcore/src/cache_entry.rs	clone	block	-	the chunk starts at the rounded down address and is alive.	U01
+crates/gitcore/src/cache_entry.rs	drop	block	-	the handle gives up its reference.	U01
+crates/gitcore/src/cache_entry.rs	unsafe impl Send for SendEntries	impl	-	`with_capacity` creates the pool and `alloc_after` keeps every handle in `entries`, so that nobody else can use the counts or the cells at the same time.	U01
+crates/gitcore/src/cache_entry.rs	unsafe impl Send for EntryNames<'_>	impl	-	only the immutable name can be reached, and no handle is copied.	U01
+crates/gitcore/src/cache_entry.rs	unsafe impl Sync for EntryNames<'_>	impl	-	as above: only the immutable name can be reached, and no handle is copied.	U01
+crates/gitcore/src/cache_entry.rs	unsafe impl Send for UnchangedEntries<'_>	impl	-	`new` promises that nothing is written, and no handle is copied.	U02
+crates/gitcore/src/cache_entry.rs	unsafe impl Sync for UnchangedEntries<'_>	impl	-	as above: `new` promises that nothing is written, and no handle is copied.	U02
+crates/gitcore/src/cache_entry.rs	new	fn	-	No entry may be changed, by any thread, as long as another thread has the result or one of its copies.	U02
+crates/gitcore/src/color.rs	check_auto_color	block	isatty	isatty only inspects the descriptor.	U11
+crates/gitcore/src/column.rs	finalize_colopts	block	isatty	isatty only inspects the descriptor.	U11
+crates/gitcore/src/column.rs	run_column_filter	block	dup	dup only takes descriptors.	U11
+crates/gitcore/src/column.rs	run_column_filter	block	close,dup,dup2	as above: dup only takes descriptors.	U11
+crates/gitcore/src/column.rs	stop_column_filter	block	dup2	both are descriptors.	U11
+crates/gitcore/src/commit_graph.rs	mark_commit_graphs	block	utime	the path is NUL-terminated and `times` is valid.	U09
+crates/gitcore/src/common_init.rs	restore_sigpipe_to_default	block	sigaddset,sigemptyset,signal,sigprocmask,zeroed	the signal set is initialized before it is used, and the default action needs no handler.	U05
+crates/gitcore/src/common_init.rs	init_git	block	setlocale	no other threads exist yet; the empty name is NUL-terminated.	U12
+crates/gitcore/src/connect.rs	enable_keepalive	block	setsockopt	passes a valid pointer to an int and its size.	U10
+crates/gitcore/src/connect.rs	ai_name	block	from_ptr,getnameinfo	the address comes from getaddrinfo(), and the buffer has the given size; it is NUL-terminated upon success.	U10
+crates/gitcore/src/connect.rs	git_tcp_connect_sock	block	zeroed	all-zero is a valid value of this plain C struct.	U10
+crates/gitcore/src/connect.rs	git_tcp_connect_sock	block	getaddrinfo	the strings are NUL-terminated and outlive the call.	U10
+crates/gitcore/src/connect.rs	git_tcp_connect_sock	block	from_ptr,gai_strerror	gai_strerror returns a static string.	U09
+crates/gitcore/src/connect.rs	git_tcp_connect_sock	block	as_ref,connect,freeaddrinfo,socket	walks the list from getaddrinfo(), which is freed afterwards.	U10
+crates/gitcore/src/connect.rs	git_connect_git	block	dup	duplicates a descriptor that we own.	U11
+crates/gitcore/src/connect.rs	git_connect	block	signal	restores the default disposition.	U05
+crates/gitcore/src/copy.rs	copy_times	block	utime	both arguments are valid for the call.	U09
+crates/gitcore/src/csum_file.rs	truncate	block	ftruncate,lseek	plain system calls.	U11
+crates/gitcore/src/daemon.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
+crates/gitcore/src/daemon.rs	lookup_hostname	block	-	getaddrinfo() returned an address of that family.	U10
+crates/gitcore/src/daemon.rs	lookup_hostname	block	from_ptr	a string that lives as long as the list.	U09
+crates/gitcore/src/daemon.rs	get	block	from_ptr,gai_strerror,getaddrinfo,zeroed	zero is valid for the hints; the strings are NUL-terminated or null, and all pointers are valid during the call.	U10
+crates/gitcore/src/daemon.rs	iter	block	as_ref	the pointers are null or valid until the list is freed, which cannot be while it is borrowed.	U15
+crates/gitcore/src/daemon.rs	iter	block	as_ref	the pointers are null or valid until the list is freed, which cannot be while it is borrowed.	U15
+crates/gitcore/src/daemon.rs	drop	block	freeaddrinfo	the list came from getaddrinfo() and is freed once.	U10
+crates/gitcore/src/daemon.rs	logreport	block	syslog	the format takes one string.	U09
+crates/gitcore/src/daemon.rs	run_service	block	signal	no handler is involved.	U05
+crates/gitcore/src/daemon.rs	execute	block	alarm	takes no pointers.	U11
+crates/gitcore/src/daemon.rs	setup_named_sock	block	socket	takes no pointers.	U11
+crates/gitcore/src/daemon.rs	setup_named_sock	block	bind	the address comes from getaddrinfo() with its length.	U10
+crates/gitcore/src/daemon.rs	setup_named_sock	block	-	as above: the address comes from getaddrinfo() with its length.	U10
+crates/gitcore/src/daemon.rs	setup_named_sock	block	listen	takes no pointers.	U11
+crates/gitcore/src/daemon.rs	setup_named_sock	block	-	as above: takes no pointers.	U15
+crates/gitcore/src/daemon.rs	setsockopt	block	setsockopt	the value is an int of the given size.	U10
+crates/gitcore/src/daemon.rs	ip2str	fn	from_ptr	`sin` must point to a socket address of the given family.	U09
+crates/gitcore/src/daemon.rs	ip2str	block	from_ptr	guaranteed by the caller; the buffer is large enough for both kinds, and it is NUL-terminated even if nothing is written.	U09
+crates/gitcore/src/daemon.rs	new	block	-	the storage is large and aligned enough for every address, and the kernel wrote one of that family.	U15
+crates/gitcore/src/daemon.rs	kill_some_child	block	kill	takes no pointers.	U11
+crates/gitcore/src/daemon.rs	check_dead_children	block	waitpid	the status is writable.	U10
+crates/gitcore/src/daemon.rs	handle	block	sleep	takes no pointers.	U11
+crates/gitcore/src/daemon.rs	handle	block	dup	takes no pointers.	U11
+crates/gitcore/src/daemon.rs	service_loop	block	sigaction,sigemptyset,zeroed	zero is valid for the structure; the handler does nothing.	U05
+crates/gitcore/src/daemon.rs	child_handler	block	poll	the array has the given length.	U08
+crates/gitcore/src/daemon.rs	child_handler	block	sleep	takes no pointers.	U11
+crates/gitcore/src/daemon.rs	accept	block	accept,zeroed	zero is valid for the structure, whose size is passed.	U10
+crates/gitcore/src/daemon.rs	drop_privileges	block	initgroups,setgid,setuid	the name is NUL-terminated.	U09
+crates/gitcore/src/daemon.rs	prepare_credentials	block	as_ref,from_ptr,getgrnam,getpwnam	the names are NUL-terminated, and the static results are copied before the next call.	U10
+crates/gitcore/src/daemon.rs	parse_port	block	strtoul	the string is NUL-terminated, and the end is within it.	U09
+crates/gitcore/src/daemon.rs	cmd_main	block	openlog	the identification is static, as openlog() keeps it.	U09
+crates/gitcore/src/daemon.rs	cmd_main	block	dup2	takes no pointers.	U11
+crates/gitcore/src/date.rs	gmtime	block	gmtime_r	both pointers are valid for the duration of the call.	U10
+crates/gitcore/src/date.rs	localtime	block	localtime_r	both pointers are valid for the duration of the call.	U10
+crates/gitcore/src/date.rs	mktime	block	mktime	the pointer is valid; mktime ignores `tm_zone` on input.	U10
+crates/gitcore/src/date.rs	time_now	block	time	a null argument is allowed.	U11
+crates/gitcore/src/date.rs	parse_date_format	block	isatty	isatty only inspects the descriptor.	U11
+crates/gitcore/src/diagnose.rs	get_disk_info	block	statvfs,zeroed	all zeros is a valid value, which the call fills; the path ends in a NUL.	U10
+crates/gitcore/src/diagnose.rs	create_diagnostics_archive	block	dup2	takes no pointers.	U11
+crates/gitcore/src/diagnose.rs	create_diagnostics_archive	block	dup	takes no pointers.	U11
+crates/gitcore/src/diff/filespec.rs	run_external_diff	block	dup	duplicates an open descriptor.	U09
+crates/gitcore/src/dir/untracked.rs	get_ident_string	block	uname,zeroed	an all-zero utsname is valid and filled by uname(), which terminates its strings.	U10
+crates/gitcore/src/dir.rs	read_dir	block	opendir	the path is NUL-terminated.	U09
+crates/gitcore/src/dir.rs	next	block	from_ptr,readdir	the stream is open; the entry is copied before the next call, and its name is NUL-terminated.	U08
+crates/gitcore/src/dir.rs	drop	block	closedir	opened by opendir() and closed only here.	U09
+crates/gitcore/src/editor.rs	launch_specified_editor	block	isatty	isatty only inspects the descriptor.	U11
+crates/gitcore/src/editor.rs	launch_specified_editor	block	raise	no memory is involved.	U11
+crates/gitcore/src/exec_cmd.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
+crates/gitcore/src/exec_cmd.rs	exec_path_from_os	block	-	`buf` is valid for `size` bytes and is NUL-terminated on success.	U15
+crates/gitcore/src/fsm_listen_darwin.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
+crates/gitcore/src/fsm_listen_darwin.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
+crates/gitcore/src/fsm_listen_darwin.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
+crates/gitcore/src/fsm_listen_darwin.rs	unsafe impl Send for Listener	impl	-	the listener owns its objects, none of which is tied to a thread.	U15
+crates/gitcore/src/fsm_listen_darwin.rs	unsafe extern fn fsevent_callback(	extern	from_ptr,from_raw_parts	only called by the library it was registered with.	U09
+crates/gitcore/src/fsm_listen_darwin.rs	fsevent_callback	block	from_raw_parts	the stream owns a `Context` until it calls `release_context()`, and passes as many C strings and flags as it says.	U15
+crates/gitcore/src/fsm_listen_darwin.rs	fsevent_callback	block	from_ptr	as above: the stream owns a `Context` until it calls `release_context()`, and passes as many C strings and flags as it says.	U09
+crates/gitcore/src/fsm_listen_darwin.rs	unsafe extern fn release_context(context: *const c_void)	extern	from_raw	as above: the stream owns a `Context` until it calls `release_context()`, and passes as many C strings and flags as it says.	U15
+crates/gitcore/src/fsm_listen_darwin.rs	release_context	block	from_raw	gives back what `Listener::new()` handed to the stream.	U15
+crates/gitcore/src/fsm_listen_darwin.rs	unsafe extern fn nothing(_: *mut c_void)	extern	-	gives back what `Listener::new()` handed to the stream.	U15
+crates/gitcore/src/fsm_listen_darwin.rs	new	block	-	the path is NUL-terminated.	U15
+crates/gitcore/src/fsm_listen_darwin.rs	new	block	-	the array does not retain the strings, which the listener keeps until it has released the stream and the array. The stream owns the context, which can be used on any thread.	U15
+crates/gitcore/src/fsm_listen_darwin.rs	run	block	-	the stream is valid, and scheduled and started once.	U15
+crates/gitcore/src/fsm_listen_darwin.rs	drop	block	-	everything is released once, in the order of its use. A callback may be running until the queue has handled what we add to it.	U15
+crates/gitcore/src/fsm_listen_linux.rs	new	block	inotify_init1	no memory is involved.	U11
+crates/gitcore/src/fsm_listen_linux.rs	add_watch	block	inotify_add_watch	the path is NUL-terminated.	U09
+crates/gitcore/src/fsm_listen_linux.rs	remove_watch	block	inotify_rm_watch	no memory is involved. It is no error if the kernel already did it.	U11
+crates/gitcore/src/fsm_listen_linux.rs	handle_events	block	read	reads at most as much as the buffer holds.	U08
+crates/gitcore/src/fsm_listen_linux.rs	wait_for_shutdown	block	poll	passes one valid structure.	U08
+crates/gitcore/src/fsmonitor_path_utils.rs	statfs	block	zeroed	the structure consists of integers and arrays of them.	U10
+crates/gitcore/src/fsmonitor_path_utils.rs	statfs	block	statfs	the path is NUL-terminated and the structure outlives the call.	U10
+crates/gitcore/src/fsmonitor_path_utils.rs	fsid	block	transmute	the type consists of two integers.	U15
+crates/gitcore/src/gettext.rs	is_utf8_locale	block	from_ptr,nl_langinfo	the result is NUL-terminated, and only setlocale() at startup would change it.	U12
+crates/gitcore/src/gettext.rs	get_preferred_languages	block	from_ptr,setlocale	the strings are NUL-terminated, and the result is copied before the next call. No other thread is using the locale: the programs that use libcurl ask for this before they send the first request.	U12
+crates/gitcore/src/git_zlib.rs	unsafe impl Send for GitZstream	impl	-	a zlib stream owns its state and is not tied to a thread.	U06
+crates/gitcore/src/git_zlib.rs	inflate_init_2	block	inflateInit2_,zlibVersion	`strm` is a zeroed z_stream of the given size, which selects the default allocator.	U06
+crates/gitcore/src/git_zlib.rs	deflate_init_2	block	deflateInit2_,zlibVersion	as in inflate_init_2().	U06
+crates/gitcore/src/git_zlib.rs	set_gzip_header_os	block	deflateSetHeader	zero is valid for all fields of a gz_header, it stays alive in `self` as long as the stream, and `strm` is an open stream or has a NULL state, which zlib rejects.	U06
+crates/gitcore/src/git_zlib.rs	msg	block	from_ptr	zlib sets `msg` to NULL or to a NUL-terminated string.	U06
+crates/gitcore/src/git_zlib.rs	run	block	-	`strm` is initialized or has a NULL state, which zlib rejects. zlib does not write to `next_in`, and the lengths are within the slices.	U06
+crates/gitcore/src/git_zlib.rs	deflate_bound	block	deflateBound	`strm` is a compression stream or has a NULL state, for which zlib returns a conservative value.	U06
+crates/gitcore/src/git_zlib.rs	end	block	deflateEnd,inflateEnd	the mode tells which kind of state there is to free.	U06
+crates/gitcore/src/git_zlib.rs	reset	block	deflateReset,inflateReset	the mode tells which kind of state there is to reset.	U06
+crates/gitcore/src/git_zlib.rs	checksum	block	-	the pointer and length describe the readable chunk.	U06
+crates/gitcore/src/git_zlib.rs	version	block	from_ptr,zlibVersion	returns a static NUL-terminated string.	U06
+crates/gitcore/src/grep/pcre2.rs	error_message	block	-	the buffer is writable for the given length.	U07
+crates/gitcore/src/grep/pcre2.rs	unsafe impl Send for Code	impl	-	compiled patterns, their tables and contexts are read-only after creation, and PCRE2 allows any number of threads to use them.	U07
+crates/gitcore/src/grep/pcre2.rs	unsafe impl Sync for Code	impl	-	as above: compiled patterns, their tables and contexts are read-only after creation, and PCRE2 allows any number of threads to use them.	U07
+crates/gitcore/src/grep/pcre2.rs	drop	block	-	each handle was allocated by PCRE2 with its default memory functions or is null, and is freed once.	U07
+crates/gitcore/src/grep/pcre2.rs	unsafe impl Send for MatchData	impl	-	the block has no ties to the thread that allocated it.	U07
+crates/gitcore/src/grep/pcre2.rs	new	block	-	the pattern is compiled.	U07
+crates/gitcore/src/grep/pcre2.rs	drop	block	-	allocated by PCRE2 and freed once.	U07
+crates/gitcore/src/grep/pcre2.rs	jit_functional	block	-	the pattern has the given length, and the result is checked before use and freed once.	U07
+crates/gitcore/src/grep/pcre2.rs	new	block	-	null selects the default memory functions; the tables stay alive as long as the pattern.	U07
+crates/gitcore/src/grep/pcre2.rs	new	block	-	the pattern has the given length; the context is valid or null.	U07
+crates/gitcore/src/grep/pcre2.rs	exec	block	-	the subject has the given length, and the match data was created for this pattern. It is not shared: `Pcre2` is not `Sync`.	U07
+crates/gitcore/src/grep/pcre2.rs	exec	block	-	after a match the vector has at least one pair.	U07
+crates/gitcore/src/grep/pcre2.rs	jit_compile	block	-	PCRE2_CONFIG_JIT stores a uint32_t.	U07
+crates/gitcore/src/grep/pcre2.rs	jit_compile	block	-	the pattern is compiled and not shared yet.	U07
+crates/gitcore/src/grep/pcre2.rs	jit_compile	block	-	PCRE2_INFO_JITSIZE stores a size_t.	U07
+crates/gitcore/src/help.rs	help_unknown_cmd	block	isatty	isatty only inspects the descriptor.	U11
+crates/gitcore/src/ident.rs	xgetpwuid_self	block	from_ptr,getpwuid,getuid,set_errno	getpwuid() returns null or a record with valid C strings, which are copied before any other call.	U10
+crates/gitcore/src/ident.rs	canonical_name	block	freeaddrinfo,from_ptr,getaddrinfo,zeroed	`hints` is a valid zeroed addrinfo; the result list is only read before it is freed.	U08
+crates/gitcore/src/lockfile.rs	unable_to_lock_message	block	kill	signal 0 only checks for the existence of the process.	U11
+crates/gitcore/src/mmap.rs	unsafe impl Send for Mmap	impl	-	the mapping is read-only and not tied to a thread.	U04
+crates/gitcore/src/mmap.rs	unsafe impl Sync for Mmap	impl	-	as above: the mapping is read-only and not tied to a thread.	U04
+crates/gitcore/src/mmap.rs	map	block	mmap	creates a new mapping, which affects no existing memory.	U04
+crates/gitcore/src/mmap.rs	deref	block	from_raw_parts	the mapping is `len` bytes long and lives as long as `self`.	U04
+crates/gitcore/src/mmap.rs	drop	block	munmap	unmaps exactly what was mapped; no slice outlives `self`.	U04
+crates/gitcore/src/object_file.rs	set_file_times	block	utime	the path is NUL-terminated and `times` is NULL or valid.	U09
+crates/gitcore/src/odb/source_files.rs	total_ram	block	sysinfo,zeroed	`si` is plain data that sysinfo() fills in.	U10
+crates/gitcore/src/odb/source_files.rs	total_ram	block	sysctl	`physical_memory` is valid for `len` bytes and `mib` has two entries.	U10
+crates/gitcore/src/odb/streaming.rs	lseek_cur	block	lseek	plain system call.	U11
+crates/gitcore/src/odb.rs	unsafe impl Sync for RecursiveMutex	impl	-	a pthread mutex may be used by all threads.	U15
+crates/gitcore/src/odb.rs	unsafe impl Send for RecursiveMutex	impl	-	it is only moved before its initialization.	U15
+crates/gitcore/src/odb.rs	obj_read_mutex	block	pthread_mutex_init,pthread_mutexattr_init,pthread_mutexattr_settype	the attributes are initialized before they are used, and the mutex has its final address.	U11
+crates/gitcore/src/odb.rs	obj_read_lock	block	pthread_mutex_lock	the mutex is initialized.	U11
+crates/gitcore/src/odb.rs	obj_read_unlock	block	pthread_mutex_unlock	the mutex is initialized and held by this thread.	U11
+crates/gitcore/src/pack_write.rs	rewind	block	lseek	a plain system call.	U11
+crates/gitcore/src/packfile.rs	pack_report	block	sysconf	plain query.	U11
+crates/gitcore/src/packfile.rs	get_max_fd_limit	block	getrlimit	fills the struct.	U10
+crates/gitcore/src/packfile.rs	get_max_fd_limit	block	sysconf	plain query.	U11
+crates/gitcore/src/pager.rs	isatty	block	isatty	isatty only inspects the descriptor.	U11
+crates/gitcore/src/pager.rs	dup	block	dup	plain system call.	U11
+crates/gitcore/src/pager.rs	dup2	block	dup2	the callers replace standard streams on purpose.	U11
+crates/gitcore/src/pager.rs	term_columns	block	zeroed	an all-zero winsize is valid, and the ioctl fills it in.	U10
+crates/gitcore/src/pager.rs	term_columns	block	ioctl	`ws` is valid for writes.	U10
+crates/gitcore/src/parallel_checkout.rs	reset_fd	block	lseek	plain system calls on a descriptor.	U11
+crates/gitcore/src/parallel_checkout.rs	reset_fd	block	ftruncate	as above: plain system calls on a descriptor.	U11
+crates/gitcore/src/parallel_checkout.rs	read_stat	block	zeroed	the structure consists of integers.	U10
+crates/gitcore/src/parallel_checkout.rs	gather_results_from_workers	block	poll	the array has the length that is passed.	U08
+crates/gitcore/src/path.rs	home_of	block	from_ptr,getpwnam	the record returned by getpwnam() is copied right away.	U10
+crates/gitcore/src/preload_index.rs	preload	block	isatty	isatty() only inspects the descriptor.	U11
+crates/gitcore/src/preload_index.rs	preload	block	-	this thread only waits until the others have finished, and they do not change entries.	U02
+crates/gitcore/src/procinfo.rs	get_proc_info	block	sysctl	the buffer is valid for `size` bytes and `mib` has four entries.	U10
+crates/gitcore/src/procinfo.rs	collect_process_info	block	getppid	a plain query.	U11
+crates/gitcore/src/progress.rs	set_timer	block	setitimer	`v` is a valid timer value and the old one is not wanted.	U05
+crates/gitcore/src/progress.rs	set_progress_signal	block	sigaction,sigemptyset,zeroed	the zeroed sigaction is completed before use, and the handler only stores to an atomic.	U05
+crates/gitcore/src/progress.rs	clear_progress_signal	block	signal	ignoring a signal needs no handler.	U05
+crates/gitcore/src/progress.rs	is_foreground_fd	block	getpgid,tcgetpgrp	plain queries.	U05
+crates/gitcore/src/read_cache.rs	fake_lstat	block	zeroed	the structure consists of integers.	U10
+crates/gitcore/src/read_cache.rs	refresh	block	isatty	isatty only inspects the descriptor.	U11
+crates/gitcore/src/refs/reftable_backend.rs	write_options	block	umask	umask() has no preconditions; the mask is restored at once.	U11
+crates/gitcore/src/reftable/system.rs	read_all	block	lseek	lseek has no memory effects.	U11
+crates/gitcore/src/reftable/system.rs	read_all	block	lseek	as above: lseek has no memory effects.	U11
+crates/gitcore/src/reftable/system.rs	strtoull_hex	block	strtoull	`c` is NUL-terminated and outlives the call; `end` is valid.	U09
+crates/gitcore/src/reftable/system.rs	strtoull_hex	block	-	strtoull() points `end` into the string it was given.	U09
+crates/gitcore/src/reftable/system.rs	as_slice	block	from_raw_parts	the mapping is `size` bytes long and lives as long as `self`. Tables are never modified once they have their final name, only unlinked, which does not affect the mapping.	U04
+crates/gitcore/src/reftable/system.rs	drop	block	munmap	unmaps exactly what `mmap_file` mapped.	U04
+crates/gitcore/src/reftable/system.rs	mmap_file	block	mmap	a new private read-only mapping of an open descriptor.	U04
+crates/gitcore/src/reftable/system.rs	entries	block	as_ref	entries are leaked allocations and published fully initialised.	U05
+crates/gitcore/src/reftable/system.rs	remove_active	block	getpid	getpid is always safe.	U11
+crates/gitcore/src/reftable/system.rs	remove_active	block	unlink	`Entry::deactivate` does not free a path that a signal handler may have loaded.	U05
+crates/gitcore/src/reftable/system.rs	remove_active	block	from_ptr	at exit, no other thread deactivates files anymore.	U09
+crates/gitcore/src/reftable/system.rs	activate	block	getpid	getpid is always safe.	U11
+crates/gitcore/src/reftable/system.rs	deactivate	block	from_raw	`path` came from `CString::into_raw` and is unreachable.	U05
+crates/gitcore/src/reftable/system.rs	crc32	block	crc32	the pointer and length describe `data`; callers pass footers.	U06
+crates/gitcore/src/reftable/system.rs	new	block	deflateInit_,zlibVersion	a zeroed stream selects the default allocator, which is what C code passes; the version and size are those of the linked zlib.	U06
+crates/gitcore/src/reftable/system.rs	compress	block	deflate,deflateBound,deflateReset	`s` was initialised by deflateInit_(). The input and output pointers describe `src` and `out`, which outlive the calls.	U06
+crates/gitcore/src/reftable/system.rs	drop	block	deflateEnd	the stream was initialised by deflateInit_().	U06
+crates/gitcore/src/reftable/system.rs	new	block	inflateInit_,zlibVersion	as for `Deflate::new`.	U06
+crates/gitcore/src/reftable/system.rs	inflate	block	inflate,inflateReset	`s` was initialised by inflateInit_(). The input and output pointers describe `src` and `dst`, which outlive the calls.	U06
+crates/gitcore/src/reftable/system.rs	drop	block	inflateEnd	the stream was initialised by inflateInit_().	U06
+crates/gitcore/src/regex.rs	unsafe impl Send for Regex	impl	-	POSIX requires regexec() to be thread-safe for a shared expression, which it does not modify, and nothing ties one to the thread that compiled it.	U07
+crates/gitcore/src/regex.rs	unsafe impl Sync for Regex	impl	-	as above: POSIX requires regexec() to be thread-safe for a shared expression, which it does not modify, and nothing ties one to the thread that compiled it.	U07
+crates/gitcore/src/regex.rs	error_text	block	regerror	`buf` is writable for the given length, and regerror() accepts the structure of a failed regcomp().	U07
+crates/gitcore/src/regex.rs	new	block	regcomp	`preg` is writable and the pattern is NUL-terminated.	U07
+crates/gitcore/src/regex.rs	new	block	assume_init	regcomp() succeeded, so the structure is initialized.	U07
+crates/gitcore/src/regex.rs	try_exec_buf	block	zeroed	regmatch_t consists of integers, for which zero is valid.	U07
+crates/gitcore/src/regex.rs	try_exec_buf	block	regexec	the expression is compiled, REG_STARTEND limits the access to `buf`, and `raw` has room for `pmatch.len()` entries.	U07
+crates/gitcore/src/regex.rs	drop	block	regfree	the structure was initialized by regcomp() and is freed once.	U07
+crates/gitcore/src/repository.rs	read_settings	block	sysconf	plain query.	U11
+crates/gitcore/src/run_command.rs	children	block	as_ref	list nodes are leaked boxes and therefore always valid.	U05
+crates/gitcore/src/run_command.rs	cleanup_children	block	transmute	only `fn(&CleanChild)` pointers are stored here.	U05
+crates/gitcore/src/run_command.rs	cleanup_children	block	kill	plain system call.	U05
+crates/gitcore/src/run_command.rs	cleanup_children	block	waitpid	a null status pointer is allowed.	U10
+crates/gitcore/src/run_command.rs	sane_execvp	block	execvp	NUL-terminated strings in a null-terminated array.	U13
+crates/gitcore/src/run_command.rs	child_die	block	_exit	always allowed in a forked child.	U13
+crates/gitcore/src/run_command.rs	set_cloexec	block	fcntl	plain descriptor flag manipulation.	U11
+crates/gitcore/src/run_command.rs	pipe	block	pipe	`fds` has room for two descriptors.	U10
+crates/gitcore/src/run_command.rs	wait_or_whine	block	waitpid	`status` is valid for writes.	U10
+crates/gitcore/src/run_command.rs	run_child	block	dup2	plain system call.	U13
+crates/gitcore/src/run_command.rs	run_child	block	chdir,execve,signal,sigprocmask	only async-signal-safe calls on memory prepared before fork().	U13
+crates/gitcore/src/run_command.rs	spawn	block	sysconf	a plain query.	U11
+crates/gitcore/src/run_command.rs	spawn	block	zeroed	an all-zero sigset_t is valid and is overwritten below.	U10
+crates/gitcore/src/run_command.rs	spawn	block	fork,pthread_sigmask,sigfillset,zeroed	signals are blocked around fork(), and the child only runs async-signal-safe code before exec() or _exit().	U13
+crates/gitcore/src/run_command.rs	check_pipe	block	raise,signal	restores the default action and delivers the signal.	U05
+crates/gitcore/src/run_command.rs	start_async	block	pthread_sigmask,sigaddset,sigemptyset,zeroed	changes only this thread's signal mask.	U10
+crates/gitcore/src/run_command.rs	pump_io_round	block	poll	`pfd` is valid for its own length.	U08
+crates/gitcore/src/run_command.rs	pump_io_round	block	write	`buf` is valid for `n` bytes.	U08
+crates/gitcore/src/run_command.rs	enable_pipe_nonblock	block	fcntl	plain descriptor flag manipulation.	U11
+crates/gitcore/src/run_command.rs	handle_children_on_signal	block	as_ref	the pointer is null or a leaked box.	U05
+crates/gitcore/src/run_command.rs	kill_children	block	kill	plain system call.	U05
+crates/gitcore/src/run_command.rs	buffer_io	block	poll	`pfd` is valid for its own length.	U08
+crates/gitcore/src/run_command.rs	wait_until_ready	block	waitpid	`status` is valid for writes.	U10
+crates/gitcore/src/send_pack.rs	send_pack	block	shutdown	only takes a descriptor.	U11
+crates/gitcore/src/setup.rs	is_path_owned_by_current_user	block	geteuid	always succeeds.	U11
+crates/gitcore/src/setup.rs	sanitize_stdfds	block	dup	duplicates a descriptor that is open.	U09
+crates/gitcore/src/setup.rs	daemonize	block	fork,getpid	the process has no other threads at this point, so that the child may go on normally.	U12
+crates/gitcore/src/setup.rs	daemonize	block	getpid	always succeeds.	U11
+crates/gitcore/src/setup.rs	daemonize	block	setsid	no memory is involved.	U11
+crates/gitcore/src/shell.rs	execv	block	execv	the array ends in a null pointer, and its strings outlive the call.	U09
+crates/gitcore/src/sideband.rs	decoration	block	isatty	isatty only inspects the descriptor.	U11
+crates/gitcore/src/sigchain.rs	push_raw	block	signal	the handler is SIG_IGN/SIG_DFL or an `extern "C" fn(i32)`.	U05
+crates/gitcore/src/sigchain.rs	pop	block	signal	restores a disposition previously returned by signal().	U05
+crates/gitcore/src/sigchain.rs	pop_and_raise	block	raise	raise() is async-signal-safe.	U05
+crates/gitcore/src/simple_ipc.rs	set_socket_blocking_flag	block	fcntl	takes no pointers.	U11
+crates/gitcore/src/simple_ipc.rs	wait_for_io_start	block	poll	passes one structure.	U08
+crates/gitcore/src/simple_ipc.rs	accept_connection	block	poll	passes two structures.	U08
+crates/gitcore/src/simple_ipc.rs	accept_connection	block	accept	the address of the peer is not asked for.	U10
+crates/gitcore/src/simple_ipc.rs	stop_async	block	write	writes one byte from a constant.	U08
+crates/gitcore/src/simple_ipc.rs	thread_block_sigpipe	block	pthread_sigmask,sigaddset,sigemptyset,zeroed	the set is initialized by sigemptyset() before it is used.	U10
+crates/gitcore/src/simple_ipc.rs	init_async	block	socketpair	writes two descriptors.	U10
+crates/gitcore/src/stdio.rs	write	block	isatty	isatty only inspects the descriptor.	U11
+crates/gitcore/src/stdio.rs	close	block	close	the stream owned this descriptor and forgets it here.	U11
+crates/gitcore/src/stdio.rs	drop	block	close	the stream owns this descriptor.	U11
+crates/gitcore/src/stdio.rs	exit	block	_exit	plain process termination; all Rust-side cleanup is done.	U11
+crates/gitcore/src/strbuf.rs	readlink	block	readlink	valid C string and a buffer of `size` writable bytes.	U08
+crates/gitcore/src/strbuf.rs	addftime	block	strftime	the buffer has `hint` writable bytes after `old`, the format is a C string, and `tm_zone` is null or was set by the C library.	U08
+crates/gitcore/src/sub_process.rs	subprocess_stop	block	kill	plain system call.	U11
+crates/gitcore/src/tempfile.rs	getpid	block	getpid	always succeeds.	U05
+crates/gitcore/src/tempfile.rs	nodes	block	as_ref	list nodes are leaked boxes and therefore always valid.	U05
+crates/gitcore/src/tempfile.rs	remove_tempfiles_in_signal	block	close,rmdir,unlink	only async-signal-safe calls; IN_SIGNAL keeps names alive.	U05
+crates/gitcore/src/tempfile.rs	remove_tempfiles_on_exit	block	from_ptr	names stay valid while the node is active, and only this thread is still running exit handlers.	U05
+crates/gitcore/src/tempfile.rs	release_name	block	from_raw	created by CString::into_raw in activate().	U05
+crates/gitcore/src/terminal.rs	unsafe impl Sync for SavedTerm	impl	-	only `save_term` writes it, on the thread that uses the terminal and before any handler that reads it is installed.	U15
+crates/gitcore/src/terminal.rs	set_term	block	tcsetattr	the callers pass initialised settings.	U10
+crates/gitcore/src/terminal.rs	sigset	block	sigaddset,sigemptyset,zeroed	sigemptyset initialises the set, sigaddset changes it.	U10
+crates/gitcore/src/terminal.rs	action	block	zeroed	all-zero is a valid sigaction.	U05
+crates/gitcore/src/terminal.rs	sigaction	block	sigaction,zeroed	both pointers are valid or null; handlers come from this module or from an earlier sigaction().	U05
+crates/gitcore/src/terminal.rs	sigprocmask	block	sigprocmask	the set is initialised.	U10
+crates/gitcore/src/terminal.rs	stop_here	block	raise	raise is async-signal-safe.	U05
+crates/gitcore/src/terminal.rs	restore_term_on_signal	block	raise	raise is async-signal-safe.	U05
+crates/gitcore/src/terminal.rs	restore_terminal_on_suspend	block	tcgetattr	tcgetattr only writes to `t`.	U10
+crates/gitcore/src/terminal.rs	reset_job_signals	block	signal	restores the default disposition.	U05
+crates/gitcore/src/terminal.rs	save_term	block	open	plain open() of a literal path.	U09
+crates/gitcore/src/terminal.rs	save_term	block	tcgetattr	tcgetattr writes to memory that nobody else accesses now.	U10
+crates/gitcore/src/terminal.rs	disable_bits	block	-	save_term() initialised it.	U15
+crates/gitcore/src/terminal.rs	getchar_with_timeout	block	FD_SET,FD_ZERO,select,zeroed	the sets and the time are local and initialised.	U08
+crates/gitcore/src/terminal.rs	open_tty	block	open	plain open() of a literal path.	U09
+crates/gitcore/src/thread_utils.rs	online_cpus	block	sysctl	`count` is valid for `len` bytes and `mib` has two entries.	U10
+crates/gitcore/src/thread_utils.rs	online_cpus	block	sysconf	a plain query.	U11
+crates/gitcore/src/trace.rs	local_tm	block	localtime_r,zeroed	localtime_r fills the zeroed struct, which is a valid tm.	U10
+crates/gitcore/src/trace.rs	highres_nanos	block	clock_gettime	`ts` is valid for writes.	U10
+crates/gitcore/src/trace2/tr2_dst.rs	write_line	block	write	`line` is valid for its length.	U08
+crates/gitcore/src/trace2/tr2_tbuf.rs	utc	block	gmtime_r,zeroed	gmtime_r fills in the struct, which is valid when zeroed.	U10
+crates/gitcore/src/transport.rs	stderr_is_tty	block	isatty	isatty only inspects the descriptor.	U11
+crates/gitcore/src/transport_helper.rs	xdup	block	dup	duplicates a descriptor.	U11
+crates/gitcore/src/transport_helper.rs	dup_helper_output	block	dup	duplicates a descriptor.	U11
+crates/gitcore/src/transport_helper.rs	get_exporter	block	dup	duplicates a descriptor.	U11
+crates/gitcore/src/transport_helper.rs	close_if_finished	block	shutdown	only takes a descriptor.	U11
+crates/gitcore/src/unix_socket.rs	sockaddr_init	block	zeroed	all zeros is a valid address of an unspecified family.	U10
+crates/gitcore/src/unix_socket.rs	with_socket	block	socket	takes no pointers.	U11
+crates/gitcore/src/unix_socket.rs	unix_stream_connect	block	connect	the address is SOCKADDR_LEN bytes long and lives during the call.	U10
+crates/gitcore/src/unix_socket.rs	unix_stream_listen	block	bind,listen	as in unix_stream_connect().	U10
+crates/gitcore/src/upload_pack.rs	reset_timeout	block	alarm	only sets a timer.	U11
+crates/gitcore/src/upload_pack.rs	create_pack_file	block	poll	`pfd` is valid for the call.	U08
+crates/gitcore/src/usage.rs	set_errno	block	__errno_location,__error	the errno location is always valid for the calling thread.	U11
+crates/gitcore/src/usage.rs	strerror	block	from_ptr,strerror	strerror returns a valid NUL-terminated string.	U09
+crates/gitcore/src/utf8.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
+crates/gitcore/src/utf8.rs	open	block	iconv_open	both arguments are valid C strings.	U09
+crates/gitcore/src/utf8.rs	drop	block	iconv_close	the descriptor is open and not used afterwards.	U09
+crates/gitcore/src/utf8.rs	reencode_string_iconv	block	iconv	the pointers and sizes describe `rest` and `free`; iconv does not write to its input despite the parameter type.	U08
+crates/gitcore/src/utf8.rs	reencode_string_iconv	block	iconv	null buffers reset the descriptor to its initial state.	U15
+crates/gitcore/src/version.rs	get_uname_info	block	zeroed	an all-zero utsname is valid and uname() fills it in.	U10
+crates/gitcore/src/version.rs	get_uname_info	block	uname	`info` is valid for writes.	U10
+crates/gitcore/src/wrapper.rs	setenv	block	setenv	valid C strings; Git changes its environment before threading.	U12
+crates/gitcore/src/wrapper.rs	unsetenv	block	unsetenv	as for `setenv`.	U12
+crates/gitcore/src/wrapper.rs	open	block	open	valid C string; mode is passed with its promoted type.	U09
+crates/gitcore/src/wrapper.rs	close	block	close	closing a descriptor number has no memory effects.	U11
+crates/gitcore/src/wrapper.rs	handle_nonblock	block	poll	one valid pollfd; errors surface in the retried operation.	U08
+crates/gitcore/src/wrapper.rs	xread	block	read	`len` is within `buf`.	U08
+crates/gitcore/src/wrapper.rs	xwrite	block	write	`len` is within `buf`.	U08
+crates/gitcore/src/wrapper.rs	xpread	block	pread	`len` is within `buf`.	U08
+crates/gitcore/src/wrapper.rs	csprng_bytes	block	getentropy	the chunk is valid for writes of its own length.	U08
+crates/gitcore/src/wrapper.rs	mkdir	block	mkdir	valid C string.	U09
+crates/gitcore/src/wrapper.rs	unlink	block	unlink	valid C string.	U09
+crates/gitcore/src/wrapper.rs	rmdir	block	rmdir	valid C string.	U09
+crates/gitcore/src/wrapper.rs	rename	block	rename	valid C strings.	U09
+crates/gitcore/src/wrapper.rs	link	block	link	valid C strings.	U09
+crates/gitcore/src/wrapper.rs	symlink	block	symlink	valid C strings.	U09
+crates/gitcore/src/wrapper.rs	chmod	block	chmod	valid C string.	U09
+crates/gitcore/src/wrapper.rs	chdir	block	chdir	valid C string.	U09
+crates/gitcore/src/wrapper.rs	access	block	access	valid C string.	U09
+crates/gitcore/src/wrapper.rs	stat_with	block	assume_init	a zero return means the kernel initialized the structure.	U10
+crates/gitcore/src/wrapper.rs	stat	block	stat	valid C string and output pointer.	U10
+crates/gitcore/src/wrapper.rs	utime	block	utime	valid C string and times.	U09
+crates/gitcore/src/wrapper.rs	lstat	block	lstat	valid C string and output pointer.	U10
+crates/gitcore/src/wrapper.rs	fstat	block	fstat	valid output pointer.	U10
+crates/gitcore/src/wrapper.rs	gethostname	block	gethostname	the buffer is valid for its size.	U08
+crates/gitcore/src/wrapper.rs	sleep_millisec	block	poll	no descriptors are passed.	U08
+crates/gitcore/src/wrapper.rs	fsync_loop	block	fsync	fsync has no memory effects.	U11
+crates/gitcore/src/wrapper.rs	git_fsync	block	fcntl	F_FULLFSYNC takes no pointer argument.	U11
+crates/gitcore/src/wrapper.rs	git_fsync	block	sync_file_range	sync_file_range has no memory effects.	U11
+crates/gitcore/src/xdiff/xutils.rs	memchr	block	memchr	the pointer and length describe the readable slice `s`.	U15
+crates/githttp/src/curl.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
+crates/githttp/src/curl.rs	lookup	block	dlsym	`name` is NUL-terminated.	U14
+crates/githttp/src/curl.rs	copy	block	from_ptr	libcurl hands out NUL-terminated strings, valid until the next call for the same object.	U14
+crates/githttp/src/curl.rs	version_num	block	-	libcurl returns a pointer to static data.	U14
+crates/githttp/src/curl.rs	easy_strerror	block	-	any code has a static string.	U14
+crates/githttp/src/curl.rs	global_init	block	-	called before anything else uses libcurl.	U14
+crates/githttp/src/curl.rs	global_cleanup	block	-	http_cleanup() has released all handles.	U14
+crates/githttp/src/curl.rs	global_trace	block	transmute	the symbol has this type in every version that has it.	U14
+crates/githttp/src/curl.rs	global_trace	block	-	the string is only read during the call.	U14
+crates/githttp/src/curl.rs	global_sslset	block	-	libcurl reads the name and points to its static list.	U14
+crates/githttp/src/curl.rs	global_sslset	block	as_ref	the list ends with a NULL pointer.	U14
+crates/githttp/src/curl.rs	is_date	block	-	the string is only read, and the second argument is unused.	U14
+crates/githttp/src/curl.rs	strip_url_credential	block	-	the handle is released once, and so is the result, which is copied before.	U14
+crates/githttp/src/curl.rs	append	block	as_ref	libcurl copies the string.	U14
+crates/githttp/src/curl.rs	drop	block	-	we own the list. NULL is an empty one.	U14
+crates/githttp/src/curl.rs	init	block	-	curl_global_init() has been called.	U14
+crates/githttp/src/curl.rs	dup	block	-	the handle is valid.	U14
+crates/githttp/src/curl.rs	cleanup	block	-	http.rs cleans up each handle once and forgets it.	U14
+crates/githttp/src/curl.rs	perform	block	fflush	the handle is valid and not part of a multi handle. Without a CURLOPT_WRITEFUNCTION the output is in the buffer of C's stdout.	U14
+crates/githttp/src/curl.rs	escape	block	-	the string is only read, and the result is released once.	U14
+crates/githttp/src/curl.rs	long	block	-	options of this range take a long.	U14
+crates/githttp/src/curl.rs	off_t	block	-	options of this range take a curl_off_t, which has 64 bits.	U14
+crates/githttp/src/curl.rs	string	block	-	the options above take a string or NULL, and libcurl copies the string.	U14
+crates/githttp/src/curl.rs	slist	fn	-	The option must take a `struct curl_slist *`, and the list must live until the option is set again or the handle is cleaned up.	U14
+crates/githttp/src/curl.rs	slist	block	-	guaranteed by the caller.	U14
+crates/githttp/src/curl.rs	pointer	fn	-	The option must take a pointer of this kind, and what it points to must live until the option is set again or the handle is cleaned up.	U14
+crates/githttp/src/curl.rs	pointer	block	-	guaranteed by the caller.	U14
+crates/githttp/src/curl.rs	getinfo_long	block	-	infos of this type store a long.	U14
+crates/githttp/src/curl.rs	getinfo_retry_after	block	-	this info stores a curl_off_t; older versions refuse it.	U14
+crates/githttp/src/curl.rs	getinfo_string	block	-	infos of this type store a pointer to a string.	U14
+crates/githttp/src/curl.rs	last_header	block	transmute	the symbol has this type in every version that has it.	U14
+crates/githttp/src/curl.rs	last_header	block	-	on success, `hdr` points to a header that is valid until the next call for this handle.	U14
+crates/githttp/src/curl.rs	init	block	-	curl_global_init() has been called.	U14
+crates/githttp/src/curl.rs	cleanup	block	-	http_cleanup() has removed all easy handles.	U14
+crates/githttp/src/curl.rs	add	block	-	both handles are valid.	U14
+crates/githttp/src/curl.rs	remove	block	-	both handles are valid; removing one twice does nothing.	U14
+crates/githttp/src/curl.rs	perform	block	-	the handle is valid, as is all that the callbacks get.	U14
+crates/githttp/src/curl.rs	info_read	block	as_ref	the message is valid until the next call. `data` is a union of a pointer and a CURLcode, which finished transfers use.	U14
+crates/githttp/src/curl.rs	timeout	block	-	the handle is valid.	U14
+crates/githttp/src/curl.rs	select	block	FD_ZERO,select,zeroed	the sets are initialized before they are used, and libcurl only adds descriptors that fit.	U14
+crates/githttp/src/curl.rs	multi_strerror	block	-	any code has a static string.	U14
+crates/githttp/src/expat.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
+crates/githttp/src/expat.rs	tag	fn	from_ptr	`data` must be what `parse()` has set, and `name` NUL-terminated.	U14
+crates/githttp/src/expat.rs	tag	block	from_ptr	the parser calls one handler at a time, and `parse()` does not use the handler while the parser runs.	U14
+crates/githttp/src/expat.rs	start_tag	block	-	libexpat passes the user data and a string.	U14
+crates/githttp/src/expat.rs	end_tag	block	-	as in start_tag().	U14
+crates/githttp/src/expat.rs	cdata	block	from_raw_parts	as in tag(); there are `len` bytes at `s`.	U14
+crates/githttp/src/expat.rs	parse	block	from_ptr	the parser is used and freed here only. The handler and the document outlive it. Error strings are static.	U14
+crates/githttp/src/http.rs	set_headers	block	-	the option takes a list, which the slot keeps until the next one is set or the handle is gone.	U14
+crates/githttp/src/http.rs	set_postfields	block	-	the option takes the data, which the slot keeps until it is reused or the handle is gone. Moving the vector does not move it.	U14
+crates/githttp/src/http.rs	collect_wwwauth	block	-	the option takes a function of this type.	U14
+crates/githttp/src/http.rs	set_errorbuffer	block	-	the option takes a buffer of this size, which the slot keeps until another one is set or the handle is gone.	U14
+crates/githttp/src/http.rs	connect_handle	block	-	the options take functions of these types and a pointer for them. The slot is part of an Rc that stays in the queue until the handle has been cleaned up.	U14
+crates/githttp/src/http.rs	bytes	fn	from_raw_parts	`ptr` must be valid for `size` bytes while the result is in use.	U14
+crates/githttp/src/http.rs	bytes	block	from_raw_parts	guaranteed by the caller.	U14
+crates/githttp/src/http.rs	write_function	block	-	see connect_handle().	U14
+crates/githttp/src/http.rs	write_function	block	-	libcurl passes that much data; `eltsize` is always 1.	U14
+crates/githttp/src/http.rs	read_function	block	-	see connect_handle().	U14
+crates/githttp/src/http.rs	read_function	block	from_raw_parts_mut	libcurl passes an initialized buffer of that size.	U14
+crates/githttp/src/http.rs	seek_function	block	-	see connect_handle().	U14
+crates/githttp/src/http.rs	fwrite_wwwauth	block	-	libcurl passes that much data.	U14
+crates/githttp/src/http.rs	set_proxyauth_name_password	block	-	the option takes a list, which is never released.	U14
+crates/githttp/src/http.rs	curl_trace	block	-	libcurl passes that much data.	U14
+crates/githttp/src/http.rs	setup_curl_trace	block	-	the options take a function of this type and any pointer.	U14
+crates/githttp/src/http.rs	set_long_from_env	block	strtol	`val` is NUL-terminated, and `endp` ends up inside of it. This needs the errno of the real function, which differs between systems.	U14
+crates/githttp/src/http.rs	wipe_password	block	-	a plain write that the compiler may not leave out.	U14
+crates/githttp/src/http.rs	get_active_slot	block	-	the options take lists, which live until http_cleanup() has cleaned up the handle.	U14
+crates/githttp/src/http.rs	get_active_slot	block	-	the option takes a pointer, which may be NULL.	U14
+crates/githttp/src/http.rs	http_request	block	lseek	only asks for the position.	U14
+crates/githttp/src/http.rs	http_request_recoverable	block	ftruncate,lseek	plain system calls on a descriptor that we own.	U14
+crates/githttp/src/http.rs	http_get_file	block	lseek	a plain system call. fopen() with "a" does this as well.	U14
+crates/githttp/src/http.rs	new_direct	block	lseek	a plain system call on a descriptor that we own.	U14
+crates/githttp/src/http.rs	finish	block	dup	a plain system call on a descriptor that we own.	U14
+crates/githttp/src/http.rs	finish	block	lseek	as above: a plain system call on a descriptor that we own.	U14
+crates/githttp/src/http.rs	new	block	ftruncate,lseek	plain system calls on a descriptor that we own.	U14
+crates/githttp/src/imap_send.rs	unsafe extern fn fread_buffer(ptr: *mut c_char, eltsize: usize, nmemb: usize, buffer: *mut c_void) -> usize	extern	from_raw_parts_mut,read	only called by the library it was registered with.	U14
+crates/githttp/src/imap_send.rs	fread_buffer	block	from_raw_parts_mut	libcurl passes a buffer of this size and CURLOPT_READDATA, which is a RefCell<Buffer> that is only used between the transfers otherwise.	U14
+crates/githttp/src/imap_send.rs	curl_append_msgs_to_imap	block	-	the options take a function of this type and its argument, which lives until the handle has been cleaned up.	U14
+crates/githttp/src/remote_curl.rs	cmd_main	block	isatty	takes no pointers.	U14

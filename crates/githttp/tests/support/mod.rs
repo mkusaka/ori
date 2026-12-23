@@ -10,6 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub fn upstream() -> Option<PathBuf> {
     let candidates: Vec<PathBuf> = match std::env::var_os("ORI_WORK") {
@@ -18,6 +19,7 @@ pub fn upstream() -> Option<PathBuf> {
     };
     let found = candidates.into_iter().find(|p| p.join("git-remote-http").is_file());
     if found.is_none() {
+        assert!(std::env::var_os("ORI_WORK").is_none(), "ORI_WORK is set, but has no upstream build");
         eprintln!("SKIPPED: no upstream git-remote-http found; set ORI_WORK");
     }
     found
@@ -45,6 +47,17 @@ pub struct State {
     /// The requests as they came, and how often each path was asked for.
     log: String,
     count: HashMap<String, usize>,
+    /// Connections that have not ended yet.
+    open: usize,
+}
+
+/// Ends a connection, even if `Respond` panics.
+struct Open(Arc<Mutex<State>>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().open -= 1;
+    }
 }
 
 pub type Respond = fn(&Request, &Path, usize) -> Vec<u8>;
@@ -110,7 +123,9 @@ impl Server {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let (stream, state, root) = (stream.unwrap(), shared.clone(), root.clone());
+                state.lock().unwrap().open += 1;
                 std::thread::spawn(move || {
+                    let _open = Open(state.clone());
                     let mut input = BufReader::new(stream.try_clone().unwrap());
                     let mut stream = stream;
                     while let Some((text, request)) = read_request(&mut input) {
@@ -133,8 +148,23 @@ impl Server {
         Server { port, state }
     }
 
+    /// The requests of the programs that ran since the last time. They have ended,
+    /// but the server may not have read all that they sent.
     pub fn take_log(&self) -> String {
-        std::mem::take(&mut *self.state.lock().unwrap()).log
+        // The end of this connection comes after all earlier ones are accepted.
+        let mut last = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        last.write_all(b"\0").unwrap();
+        let _ = last.read(&mut [0]);
+        let start = Instant::now();
+        loop {
+            let mut state = self.state.lock().unwrap();
+            if state.open == 0 {
+                return std::mem::take(&mut *state).log;
+            }
+            drop(state);
+            assert!(start.elapsed() < Duration::from_secs(60), "a connection stays open");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 

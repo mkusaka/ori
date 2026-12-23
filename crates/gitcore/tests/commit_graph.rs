@@ -673,5 +673,6 @@ fn bloom_hashes() {
             assert!(theirs.contains(&hashes), "{theirs} {hashes}");
         }
     }
-    assert_ne!(test_bloom_murmur3_seeded(0, b"\x99\xaa\xbb", 1), test_bloom_murmur3_seeded(0, b"\x99\xaa\xbb", 2));
+    let same = test_bloom_murmur3_seeded(0, b"\x99\xaa\xbb", 1) == test_bloom_murmur3_seeded(0, b"\x99\xaa\xbb", 2);
+    assert_eq!(same, std::ffi::c_char::MIN == 0);
 }

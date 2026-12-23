@@ -390,7 +390,7 @@ pub fn create_bundle(
     // write prerequisites
     revs.boundary = 1;
     if !revs.prepare_walk() {
-        die!("revision walk setup failed");
+        die!(raw "revision walk setup failed");
     }
 
     // Remove any object walking here. We only care about commits and

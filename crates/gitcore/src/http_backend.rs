@@ -185,7 +185,7 @@ fn http_config() -> Config {
         cfg.max_request_buffer = value as usize;
     }
     for svc in &mut cfg.rpc_service {
-        if let Some(value) = r.config_get_bool(&format!("http.{}", svc.config_name)) {
+        if let Some(value) = r.config_get_bool(format!("http.{}", svc.config_name)) {
             svc.enabled = Some(value);
         }
     }
@@ -444,7 +444,7 @@ fn check_content_type(hdr: &mut Vec<u8>, accepted_type: &str) {
             b(&actual_type)
         );
         if msg.len() >= 1024 {
-            die!("protocol error: impossibly long line");
+            die!(raw "protocol error: impossibly long line");
         }
         write_or_die(1, &msg);
         stdio::exit(0);

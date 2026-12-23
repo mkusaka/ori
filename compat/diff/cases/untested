@@ -36,7 +36,7 @@ git -c index.recordOffsetTable=false -c index.recordEndOfIndexEntries=true -c in
 git -c index.recordOffsetTable=x add .
 git -c index.threads=x add .
 git -c index.threads=0 add .; git -c index.threads=true status -s
-git -c gc.aggressiveWindow=2 gc -q --aggressive; git count-objects -v | grep -v size
+git -c gc.aggressiveWindow=2 gc -q --aggressive; git count-objects -v
 git -c gc.aggressiveWindow=x gc -q
 git -c gc.aggressiveDepth=3 gc -q --aggressive
 git -c gc.packRefs=false gc -q; ls .git/packed-refs
@@ -115,7 +115,7 @@ git -c protocol.ext.allow=always ls-remote 'ext::echo %% %G../up'
 git -c protocol.ext.allow=always ls-remote 'ext::sh -c env%_|%_grep%_GIT_EXT_%_>&2;git%_upload-pack%_../up'
 GIT_TRANSPORT_HELPER_DEBUG=1 git -c protocol.ext.allow=always ls-remote 'ext::git %s ../up'
 GIT_TRANSPORT_HELPER_DEBUG=1 git -c protocol.ext.allow=always fetch 'ext::git %s ../up' main
-GIT_TRACE_SHALLOW=1 git fetch --depth=1 ../up main 2>&1 | sed 's/^[0-9:.]* //; s/:[0-9]* */: /'
+GIT_TRACE_SHALLOW=1 git fetch --depth=1 ../up main 2>&1
 GIT_SHALLOW_FILE=.git/other git log --oneline
 git rev-parse HEAD~1 >.git/other; GIT_SHALLOW_FILE=.git/other git log --oneline
 git rev-parse HEAD~1 >.git/other; git --shallow-file .git/other log --oneline
@@ -125,13 +125,13 @@ GIT_FLUSH=0 git rev-list HEAD; GIT_FLUSH=1 git rev-list HEAD
 GIT_FLUSH=x git rev-list HEAD
 GIT_TRACE_PACK_ACCESS=1 git log -1 --format=%s; git repack -q -a -d; GIT_TRACE_PACK_ACCESS=1 git log -1 --format=%s 2>&1 | sed 's/^[0-9:.]* //; s/pack-[0-9a-f]*/pack-X/; s/:[0-9]* */: /'
 GIT_TRACE_PERFORMANCE=1 git version 2>&1 | sed 's/^[0-9:.]* //; s/[0-9]\.[0-9]*/T/; s/:[0-9]* */: /; s,/[^ ]*/git,git,'
-GIT_TRACE_SETUP=1 git version; GIT_TRACE_SETUP=1 git -C d rev-parse 2>&1 | sed 's/^[0-9:.]* //; s/:[0-9]* */: /'
+GIT_TRACE_SETUP=1 git version; GIT_TRACE_SETUP=1 git -C d rev-parse 2>&1
 GIT_TRACE=relative git version
 GIT_TRACE=/nonexistent/x git version
 GIT_TRACE=other git version
-GIT_TRACE_BARE=1 GIT_TRACE=1 git version 2>&1 | sed '/^trace: resolved/d; s,/[^ ]*/git,git,'
-GIT_TRACE_BARE=1 GIT_TRACE_REFS=1 git update-ref refs/heads/x main 2>&1 | sed 's,0x[0-9a-f]*,P,g'
-GIT_TRACE_BARE=1 GIT_TRACE_REFS=1 git rev-parse main 2>&1 | sed 's,0x[0-9a-f]*,P,g'
+GIT_TRACE_BARE=1 GIT_TRACE=1 git version 2>&1 | grep -v '^trace: resolved executable'
+GIT_TRACE_BARE=1 GIT_TRACE_REFS=1 git update-ref refs/heads/x main 2>&1
+GIT_TRACE_BARE=1 GIT_TRACE_REFS=1 git rev-parse main 2>&1
 # Hints
 git -c advice.resetNoRefresh=true reset
 git reset HEAD~1
@@ -241,7 +241,7 @@ git -C ../up config receive.keepAlive 1; git push origin topic; git -C ../up con
 git pack-objects --reuse-delta --reuse-object --all -q ../p </dev/null; git pack-objects --no-reuse-delta --all -q ../p </dev/null; git pack-objects --no-reuse-object --all -q ../p </dev/null; git -c pack.deltaCacheSize=1 -c pack.deltaCacheLimit=1 -c pack.windowMemory=1k pack-objects --all -q ../p </dev/null
 git repack -q -a -d; git verify-pack --stat-only .git/objects/pack/*.idx; git verify-pack -s -v .git/objects/pack/*.idx | sed 's/pack-.*/P/'; git index-pack --show-resolving-progress -o ../i .git/objects/pack/*.pack; GIT_FORCE_THREADS=1 git index-pack --threads=2 -o ../i .git/objects/pack/*.pack
 git fsck --dangling; git fsck --no-dangling; git fsck --reflogs; git fsck --no-reflogs
-git config pack.writeReverseIndex false; git repack -q -a -d; git multi-pack-index write --write-chain-file; git multi-pack-index write --incremental --no-write-chain-file; git multi-pack-index write --incremental --write-chain-file; ls .git/objects/pack | sed 's/-[0-9a-f]*\./-X./'
+git config pack.writeReverseIndex false; git repack -q -a -d; git multi-pack-index write --write-chain-file; git multi-pack-index write --incremental --no-write-chain-file; git multi-pack-index write --incremental --write-chain-file; ls .git/objects/pack
 { git -c gpg.program=../sign commit -S -a -m x; git -c gpg.openpgp.program=../sign commit -S -a -m x; git -c gpg.format=x509 -c gpg.x509.program=../sign commit -S -a -m x; git -c gpg.format=ssh -c gpg.ssh.program=../sign -c user.signingKey=k commit -S -a -m x; } 2>&1 | sed 's/buffer_tmp.*/TMP/'
 { git -c gpg.format=ssh -c gpg.ssh.program=../sign commit -S -a -m x; git -c gpg.format=ssh -c gpg.ssh.defaultKeyCommand='echo key::k' -c gpg.ssh.program=../sign commit -S -a -m x; git -c gpg.format=ssh -c gpg.ssh.defaultKeyCommand='echo other' commit -S -a -m x; git -c gpg.format=ssh -c gpg.ssh.defaultKeyCommand=false commit -S -a -m x; } 2>&1 | sed 's/buffer_tmp.*/TMP/'
 git -c gpg.format=ssh -c gpg.ssh.defaultKeyCommand=/nonexistent commit -S -a -m x; git -c gpg.format=other commit -S -a -m x; git -c gpg.minTrustLevel=x commit -S -a -m x

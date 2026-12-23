@@ -126,7 +126,7 @@ fn cat_one_file(
         get_oid_flags |= GET_OID_REQUIRE_PATH;
     }
     let Ok((oid, obj_context)) = get_oid_with_context(r, obj_name, get_oid_flags) else {
-        die!("Not a valid object name {}", b(obj_name));
+        die!(raw "Not a valid object name {}", b(obj_name));
     };
     let path = force_path.or(obj_context.path.as_deref()).unwrap_or_default();
     let mode = if obj_context.mode == S_IFINVALID { 0o100644 } else { obj_context.mode };
@@ -171,7 +171,7 @@ fn cat_one_file(
                 Some(converted.to_vec())
             } else {
                 match odb.object_type(&oid) {
-                    None => die!("Not a valid object name {}", b(obj_name)),
+                    None => die!(raw "Not a valid object name {}", b(obj_name)),
                     // custom pretty-print here
                     Some(ObjectType::Tree) => {
                         return cmd_ls_tree(vec![b"ls-tree".to_vec(), obj_name.to_vec()], None, Some(r));

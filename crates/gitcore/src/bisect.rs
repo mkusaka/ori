@@ -432,7 +432,7 @@ fn bisect_rev_setup(
 
 fn bisect_common(revs: &mut RevInfo) {
     if !revs.prepare_walk() {
-        die!("revision walk setup failed");
+        die!(raw "revision walk setup failed");
     }
     if revs.tree_objects {
         mark_edges_uninteresting(revs, &mut |_| (), false);

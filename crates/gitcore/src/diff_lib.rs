@@ -482,8 +482,8 @@ fn oneway_diff(src: &[Option<CeRef>], o: &UnpackTreesOptions<'_>, revs: &mut Rev
 fn diff_cache(revs: &mut RevInfo, tree_oid: &ObjectId, tree_name: Option<&[u8]>, cached: bool) -> i32 {
     let Some(tree) = parse_tree_indirect(the_repository(), tree_oid) else {
         return match tree_name {
-            Some(name) => error!("bad tree object {}", b(name)),
-            None => error!("bad tree object {tree_oid}"),
+            Some(name) => error!(raw "bad tree object {}", b(name)),
+            None => error!(raw "bad tree object {tree_oid}"),
         };
     };
     if revs.diffopt.max_depth_valid {

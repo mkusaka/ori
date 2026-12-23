@@ -157,7 +157,7 @@ fn vadvise(args: fmt::Arguments<'_>, instructions_for: Option<&str>) {
     }
     for line in text.split(|&c| c == b'\n') {
         let blank = if line.is_empty() { "" } else { " " };
-        eprintf!("{}hint:{}{}{}\n", b(&hint), blank, b(line), b(&reset));
+        eprintf!("{}", tr!("{}hint:{}{}{}\n", b(&hint), blank, b(line), b(&reset)));
     }
 }
 
@@ -186,10 +186,18 @@ pub fn advise_if_enabled_fmt(kind: Advice, args: fmt::Arguments<'_>) {
 
 #[macro_export]
 macro_rules! advise {
+    (raw $($a:tt)*) => { $crate::advice::advise_fmt(format_args!($($a)*)) };
+    ($fmt:literal $($a:tt)*) => { $crate::advice::advise_fmt(format_args!("{}", $crate::tr!($fmt $($a)*))) };
     ($($a:tt)*) => { $crate::advice::advise_fmt(format_args!($($a)*)) };
 }
 #[macro_export]
 macro_rules! advise_if_enabled {
+    ($kind:expr, raw $($a:tt)*) => {
+        $crate::advice::advise_if_enabled_fmt($kind, format_args!($($a)*))
+    };
+    ($kind:expr, $fmt:literal $($a:tt)*) => {
+        $crate::advice::advise_if_enabled_fmt($kind, format_args!("{}", $crate::tr!($fmt $($a)*)))
+    };
     ($kind:expr, $($a:tt)*) => { $crate::advice::advise_if_enabled_fmt($kind, format_args!($($a)*)) };
 }
 

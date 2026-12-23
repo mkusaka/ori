@@ -85,7 +85,7 @@ cd r && printf '#!/bin/sh\necho hook "$@" $GIT_DIR; pwd; exit 3\n' >.git/hooks/p
 cd r && git sparse-checkout set d && git worktree add ../w && ls ../w && cat .git/worktrees/w/info/sparse-checkout .git/worktrees/w/config.worktree
 cd r && git config extensions.worktreeConfig true && git config --worktree core.bare true && git config --worktree core.worktree x && git config --worktree a.b c && git -C .git worktree add ../../w side; cat .git/worktrees/w/config.worktree
 cd r && git clone -q --bare . ../b.git && cd ../b.git && git worktree list && git worktree add ../w && git worktree list && git worktree list --porcelain
-cd r && git worktree add ../w && cd ../w && git worktree list && git worktree add ../x && git worktree remove ../w; git -C ../r worktree list
+cd r && git worktree add ../w && cd ../w && git worktree list && git worktree add ../x && git worktree remove ../w; cd "$OLDPWD"; git worktree list
 cd r && git init -q s && git -C s commit -q --allow-empty -m s && git add s && git commit -qm s && git worktree add ../w && git worktree move w ../x && git init -q ../x/s && git worktree move w ../y; git worktree remove w; git worktree list
 cd r && git worktree add ../w && git -C ../w checkout -q --detach && git -C ../w update-ref --no-deref HEAD v && git worktree list --porcelain
 cd r && mkdir .git/worktrees && chmod 555 .git/worktrees && git worktree add ../w; chmod 755 .git/worktrees; ls ..

@@ -10,6 +10,8 @@ transitions and ordering of the C code; do not infer behaviour from tests.
   `crates/gitcore/src` (`-` becomes `_`; directories stay directories).
   Commands live in `builtin/<command>.rs` as `cmd_<command>`.
 * `docs/porting-map.tsv` records upstream file, Rust module and status.
+* `docs/signal-handlers.tsv` pairs each use of `sigchain_*()`, `atexit()`,
+  `signal()`, `sigaction()` and signal masks with the one in Rust.
 * `crates/ori` only contains the executables: `git` and the programs that
   upstream does not build into it.
 * No Git implementation may be linked, vendored or executed as a fallback.
@@ -100,6 +102,17 @@ pointer does in C. Every return between taking a lock and committing it needs
 `rollback()`; where C has a `goto cleanup`, put the body into an inner function
 that borrows the lock.
 
+## Messages
+
+`die!`, `error!`, `warning!`, `usagef!`, `advise!` and their variants translate
+their format, as `die(_("..."))` does. If upstream has no `_()` there, write
+`die!(raw "...")`. Output is translated where upstream does it, never elsewhere:
+`printf!("{}", tr!("...", args))` for `printf(_("..."), args)`, `trn!` for
+`Q_()`, and `gettext()` for text from tables that are marked with `N_()`. The
+literal has to be upstream's, with `{}` for each conversion: a message that is
+put together from parts has no translation.
+`compat/check_translations.py --source <upstream's source>` compares the marks.
+
 ## Shell scripts
 
 * Scripts that carry out Git operations themselves are ported to Rust:
@@ -129,15 +142,31 @@ failure does not count as passing because of such an error.
 
 * `compat/upstream/build.sh` builds the reference; `compat/harness/run.py`
   runs the unmodified upstream tests against either implementation.
+  With `--tmp /tmp/g`, or a path as short, it also runs those that need GPG:
+  the socket of gpg-agent does not fit into the path of a run below `.work`.
+  They are not in the manifest; compare with a run of upstream.
 * `compat/harness/test_tool_diff.py` compares the `test_tool` example with
   upstream's `test-tool` (`cargo build --examples` first).
 * `cargo test` and `cargo clippy --all-targets` stay clean.
 * `compat/diff/run.py` compares commands, output and repository files between
   the two implementations for the cases in `compat/diff/cases`.
+  `--again 3` tells whether upstream varies by itself: only then may a case be
+  changed or filtered. `--record-known` writes the exact results of `known:`
+  lines (made on macOS; the text of `errno` and of the build differs elsewhere).
+* `compat/harness/report.py` ends with 1 if there is anything to look at.
+* `compat/audit/controls/run.py` shows which mistakes the harnesses find; run
+  it after a change of a harness. See `docs/harness-audit.md`.
 * `compat/interop/interop.py` changes repositories with both implementations in
   turns and compares everything with upstream alone, for the workflows in
   `compat/interop/workflows` and the variants of `compat/interop/matrix.tsv`;
   `compat/interop/self_test.py` tests that harness.
+* [verification.md](verification.md) lists the properties to be proved, and what
+  has been proved. After a change to an `unsafe` block run
+  `compat/verify/unsafe_inventory.py`.
+* `compat/state/run.py` runs the unmodified upstream tests with both and
+  compares the repositories after each test, all processes, their exit status
+  and output; `compat/state/compare.py` shows the differences and
+  `compat/state/self_test.py` tests that each kind is found.
 * Never run a `*.setup` script by hand inside a checkout: it creates commits,
   branches and tags in whatever repository it finds. Use
   `d=$(mktemp -d) && cd "$d" && sh /absolute/path`.

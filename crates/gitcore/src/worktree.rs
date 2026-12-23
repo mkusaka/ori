@@ -616,7 +616,7 @@ pub fn write_worktree_linking_files(repo: &'static Repository, dotgit: &[u8], gi
         repo.repository_format_relative_worktrees.set(true);
     }
     let link = |target: &[u8], from: &[u8]| {
-        if use_relative_paths { relative_path(target, Some(from)) } else { target.to_vec() }
+        if use_relative_paths { relative_path(target, Some(from)).into_owned() } else { target.to_vec() }
     };
     write_file_buf(gitdir, &xstrfmt!("{}/.git\n", b(&link(&path, &repo_path))));
     write_file_buf(dotgit, &xstrfmt!("gitdir: {}\n", b(&link(&repo_path, &path))));

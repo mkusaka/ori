@@ -7,6 +7,7 @@ use crate::repository::Repository;
 use crate::strbuf;
 use crate::usage::{b, errno, set_errno};
 use crate::wrapper::*;
+use std::borrow::Cow;
 
 /// `cleanup_path()`: drops a leading `./` and the slashes after it.
 pub fn cleanup_path(path: &mut Vec<u8>) {
@@ -36,13 +37,13 @@ fn at(s: &[u8], i: usize) -> u8 {
 }
 
 /// `relative_path()`: gives `path` as relative to `prefix`.
-pub fn relative_path(path: &[u8], prefix: Option<&[u8]>) -> Vec<u8> {
+pub fn relative_path<'a>(path: &'a [u8], prefix: Option<&[u8]>) -> Cow<'a, [u8]> {
     let prefix = prefix.unwrap_or(b"");
     if path.is_empty() {
-        return b"./".to_vec();
+        return Cow::Borrowed(b"./");
     }
     if prefix.is_empty() || is_absolute_path(path) != is_absolute_path(prefix) {
-        return path.to_vec();
+        return Cow::Borrowed(path);
     }
     let sep = |s: &[u8], i: usize| is_dir_sep(at(s, i));
     let (mut i, mut j, mut prefix_off, mut in_off) = (0, 0, 0, 0);
@@ -84,7 +85,7 @@ pub fn relative_path(path: &[u8], prefix: Option<&[u8]>) -> Vec<u8> {
     }
     let rest = &path[in_off..];
     if i >= prefix.len() {
-        return if rest.is_empty() { b"./".to_vec() } else { rest.to_vec() };
+        return Cow::Borrowed(if rest.is_empty() { b"./" } else { rest });
     }
     let mut out = Vec::new();
     while i < prefix.len() {
@@ -101,7 +102,7 @@ pub fn relative_path(path: &[u8], prefix: Option<&[u8]>) -> Vec<u8> {
         out.extend_from_slice(b"../");
     }
     out.extend_from_slice(rest);
-    out
+    Cow::Owned(out)
 }
 
 /// `remove_leading_path()`: a simpler relative path that never goes up.
@@ -385,9 +386,9 @@ pub fn format_path(path: &[u8], prefix: Option<&[u8]>, format: PathFormat) -> Ve
         PathFormat::Relative => {
             let absolute = |p: &[u8]| if is_absolute_path(p) { p.to_vec() } else { realpath_forgiving(p) };
             let prefix = prefix.map_or_else(xgetcwd, <[u8]>::to_vec);
-            relative_path(&absolute(path), Some(&absolute(&prefix)))
+            relative_path(&absolute(path), Some(&absolute(&prefix))).into_owned()
         }
-        PathFormat::RelativeIfShared => relative_path(path, prefix),
+        PathFormat::RelativeIfShared => relative_path(path, prefix).into_owned(),
         PathFormat::Canonical => realpath_forgiving(path),
     }
 }
@@ -850,7 +851,7 @@ mod tests {
             ("", "/foo/a/b", "./"),
         ] {
             let got = relative_path(path.as_bytes(), Some(prefix.as_bytes()));
-            assert_eq!(String::from_utf8(got).unwrap(), want, "{path} from {prefix}");
+            assert_eq!(String::from_utf8(got.into_owned()).unwrap(), want, "{path} from {prefix}");
         }
     }
 

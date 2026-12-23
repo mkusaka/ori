@@ -58,7 +58,7 @@ fn now() -> (u64, u64) {
     (us_now, tr2_tls::absolute_elapsed(us_now))
 }
 
-fn repo_id(repo: Option<&Repository>) -> Option<i32> {
+pub fn repo_id(repo: Option<&Repository>) -> Option<i32> {
     repo.map(|r| r.trace2_repo_id.load(Relaxed))
 }
 
@@ -169,7 +169,7 @@ pub fn cmd_exit(at: At, code: i32) {
 
 /// `trace2_cmd_error_va()`: `fmt` is the printf-style format of `msg`.
 #[track_caller]
-pub fn cmd_error(fmt: &str, msg: &[u8]) {
+pub fn cmd_error(fmt: &[u8], msg: &[u8]) {
     let at = Location::caller();
     if is_enabled() {
         wanted().for_each(|t| t.error(at, fmt, msg));

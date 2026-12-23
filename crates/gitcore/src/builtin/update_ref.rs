@@ -93,7 +93,7 @@ impl Input<'_> {
     fn parse_refname(&mut self) -> Option<Vec<u8>> {
         let ref_ = self.parse_value()?;
         if !check_refname_format(&ref_, REFNAME_ALLOW_ONELEVEL) {
-            die!("invalid ref format: {}", b(&ref_));
+            die!(raw "invalid ref format: {}", b(&ref_));
         }
         Some(ref_)
     }
@@ -501,7 +501,7 @@ fn update_refs_stdin(flags: u32, settings: &Settings<'_>) {
         let first = line.first().copied().unwrap_or(0);
         let text = || line.split(|&c| c == 0).next().unwrap_or_default().to_vec();
         if first == term {
-            die!("empty command in input");
+            die!(raw "empty command in input");
         } else if isspace(first) {
             die!("whitespace before command: {}", b(&text()));
         }
@@ -512,7 +512,7 @@ fn update_refs_stdin(flags: u32, settings: &Settings<'_>) {
             let end = if cmd.args != 0 { b' ' } else { term };
             line.strip_prefix(cmd.prefix.as_bytes()).is_some_and(|rest| rest.first().copied().unwrap_or(0) == end)
         });
-        let Some(cmd) = cmd else { die!("unknown command: {}", b(&text())) };
+        let Some(cmd) = cmd else { die!(raw "unknown command: {}", b(&text())) };
 
         // Read additional arguments if NUL-terminated. Do not raise an error in
         // case there is an early EOF to let the command handle missing

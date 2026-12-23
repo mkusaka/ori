@@ -16,12 +16,11 @@ pub fn hex2chr(s: &[u8]) -> Option<u8> {
     Some(hexval(*s.first()?)? << 4 | hexval(*s.get(1)?)?)
 }
 
-/// Decodes `out.len()` bytes from the start of `hex`; false if malformed.
+/// Decodes `out.len()` bytes from the start of `hex`; false if malformed. As
+/// upstream, `out` then has the bytes before the malformed ones.
 pub fn hex_to_bytes(out: &mut [u8], hex: &[u8]) -> bool {
-    if hex.len() < 2 * out.len() {
-        return false;
-    }
-    out.iter_mut().zip(hex.as_chunks::<2>().0).all(|(o, h)| hex2chr(h).map(|v| *o = v).is_some())
+    let enough = hex.len() >= 2 * out.len();
+    out.iter_mut().zip(hex.as_chunks::<2>().0).all(|(o, h)| hex2chr(h).map(|v| *o = v).is_some()) && enough
 }
 
 /// `get_oid_hex_algop()`: parses a leading object name; trailing data is

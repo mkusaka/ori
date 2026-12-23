@@ -212,7 +212,7 @@ fn open_bitmap_file(name: &[u8]) -> Option<(i32, usize)> {
     let fd = git_open(name);
     if fd < 0 {
         if errno() != libc::ENOENT {
-            warning_errno!("cannot open '{}'", b(name));
+            warning_errno!(raw "cannot open '{}'", b(name));
         }
         return None;
     }
@@ -927,7 +927,7 @@ impl BitmapIndex {
             // between the tips and boundary, and (b) record the boundary.
             trace2::region_enter("pack-bitmap", "boundary-prepare", Some(repo));
             if !revs.prepare_walk() {
-                die!("revision walk setup failed");
+                die!(raw "revision walk setup failed");
             }
             trace2::region_leave("pack-bitmap", "boundary-prepare", Some(repo));
 

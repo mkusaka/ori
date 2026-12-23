@@ -52,6 +52,7 @@ pub fn init_git(argv: &[Vec<u8>]) {
 
     // SAFETY: no other threads exist yet; the empty name is NUL-terminated.
     unsafe { libc::setlocale(libc::LC_CTYPE, c"".as_ptr()) };
+    crate::gettext::git_setup_gettext();
 
     the_repository().initialize();
     setup_environment();

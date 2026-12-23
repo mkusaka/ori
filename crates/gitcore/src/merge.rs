@@ -99,7 +99,7 @@ pub fn write_merge_labels(r: &'static Repository, labels: &[Vec<u8>; 3]) -> i32 
         f.write(label);
         f.putc(b'\n');
     }
-    if f.close() { 0 } else { error_errno!("could not write '{}'", b(path)) }
+    if f.close() { 0 } else { error_errno!(raw "could not write '{}'", b(path)) }
 }
 
 /// The names of the merge base and of the two sides, if known.

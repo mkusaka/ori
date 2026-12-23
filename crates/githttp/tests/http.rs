@@ -104,6 +104,9 @@ fn respond(request: &Request, root: &Path, count: usize) -> Vec<u8> {
         "limited-now" if count < 2 => response("429 Slow down", &["Retry-After: 3", "Retry-After: 0 "], b""),
         "limited-date" if count < 2 => response("429 Slow down", &["Retry-After: Fri, 31 Dec 1999 23:59:59 GMT"], b""),
         "limited-default" if count < 1 => response("429 Slow down", &[], b""),
+        "limited-twice" if count < 2 => response("429 Slow down", &[], b""),
+        "limited-zeros" if count < 2 => response("429 Slow down", &["Retry-After: 000"], b""),
+        "limited-invalid" if count < 1 => response("429 Slow down", &["Retry-After: soon"], b""),
         "truncated" => b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort".to_vec(),
         "cookies" => {
             let refs = std::fs::read(root.join(file)).unwrap_or_default();
@@ -161,9 +164,25 @@ fn objects_last(requests: &str) -> String {
     others.concat() + &objects.concat()
 }
 
+/// The objects that were asked for after the object `bad`, in order.
+fn objects_after(requests: &str, bad: &str) -> Vec<String> {
+    let object = |request: &str| {
+        let path = request.split(' ').nth(1)?.split_once("/objects/")?.1;
+        (!path.starts_with("info/") && !path.starts_with("pack/")).then(|| path.replace('/', ""))
+    };
+    let mut objects = requests.split_inclusive("\n\n").filter_map(object);
+    assert!(objects.any(|oid| oid == bad), "{bad} was not asked for:\n{requests}");
+    objects.filter(|oid| oid != bad).collect()
+}
+
+/// The outcome of a walk, and the objects that it asked for after a missing one.
+type Fetched = (Outcome, Vec<String>);
+
 trait Compare {
     fn compare(&self, case: &Case<'_>) -> Outcome;
     fn compare_fetch(&self, args: &[&str], env: &[(&str, &str)], input: &str) -> Outcome;
+    fn compare_failed_walk(&self, args: &[&str], bad: &str) -> Outcome;
+    fn fetch_with_both(&self, args: &[&str], env: &[(&str, &str)], input: &str, bad: Option<&str>) -> [Fetched; 2];
     fn ours(&self, args: &[&str]) -> Outcome;
 }
 
@@ -188,6 +207,29 @@ impl Compare for Test {
     /// compares what they say, ask for and leave behind.
     #[track_caller]
     fn compare_fetch(&self, args: &[&str], env: &[(&str, &str)], input: &str) -> Outcome {
+        let [(theirs, _), (ours, _)] = self.fetch_with_both(args, env, input, None);
+        assert!(theirs == ours, "{args:?} {env:?}\n=== upstream\n{theirs}\n=== ours\n{ours}");
+        ours
+    }
+
+    /// The same for a walk with one request at a time that fails for want of the
+    /// object `bad`. While the walker waits for an object, it goes on with those
+    /// that it will need later. How many of them come before it looks at `bad` is
+    /// a matter of time, and differs between runs of upstream, too (in 1 of 100
+    /// pairs under load, while the rest was the same): their order is compared.
+    #[track_caller]
+    fn compare_failed_walk(&self, args: &[&str], bad: &str) -> Outcome {
+        let env = [("GIT_HTTP_MAX_REQUESTS", "1")];
+        let [(theirs, their_later), (ours, our_later)] = self.fetch_with_both(args, &env, "", Some(bad));
+        assert!(theirs == ours, "{args:?} without {bad}\n=== upstream\n{theirs}\n=== ours\n{ours}");
+        let common = their_later.len().min(our_later.len());
+        assert_eq!(their_later[..common], our_later[..common], "{args:?} without {bad}");
+        ours
+    }
+
+    /// The results of upstream and ours, and the objects that they asked for after
+    /// `bad`, which the results do not mention.
+    fn fetch_with_both(&self, args: &[&str], env: &[(&str, &str)], input: &str, bad: Option<&str>) -> [Fetched; 2] {
         let sorted = |text: String, end: &str| {
             let mut parts: Vec<&str> = text.split_inclusive(end).collect();
             parts.sort_unstable();
@@ -227,22 +269,33 @@ impl Compare for Test {
             }
             files.sort();
             let mut requests = scrub(&self.server.take_log());
+            let mut err = text(&out.stderr);
+            let mut later = bad.map_or_else(Vec::new, |bad| objects_after(&requests, bad));
+            // The last one may be left before its request is sent.
+            let temps = files.iter().filter_map(|f| f.split_once(".git/objects/")?.1.split_once(".temp "));
+            let unsent = temps.map(|(oid, _)| oid.replace('/', ""));
+            let unsent = unsent.filter(|oid| bad.is_some_and(|bad| oid != bad) && !later.contains(oid));
+            later.extend(unsent.collect::<Vec<_>>());
+            for oid in &later {
+                let path = format!("objects/{}/{}", &oid[..2], &oid[2..]);
+                requests = requests.split_inclusive("\n\n").filter(|r| !r.contains(&path)).collect();
+                err = err.split_inclusive('\n').filter(|line| *line != format!("got {oid}\n")).collect();
+                files.retain(|file| !file.contains(&path));
+            }
             if !env.contains(&("GIT_HTTP_MAX_REQUESTS", "1")) {
                 requests = parallel(&requests).concat();
             }
-            Outcome {
+            let outcome = Outcome {
                 code: out.status.code(),
                 // Requests run at the same time.
                 out: text(&out.stdout),
-                err: sorted(text(&out.stderr), "\n"),
+                err: sorted(err, "\n"),
                 requests: sorted(requests, "\n\n"),
                 files: files.concat(),
-            }
+            };
+            (outcome, later)
         };
-        let theirs = run(&self.upstream.join("git-http-fetch"));
-        let ours = run(Path::new(env!("CARGO_BIN_EXE_git-http-fetch")));
-        assert!(theirs == ours, "{args:?} {env:?}\n=== upstream\n{theirs}\n=== ours\n{ours}");
-        ours
+        [run(&self.upstream.join("git-http-fetch")), run(Path::new(env!("CARGO_BIN_EXE_git-http-fetch")))]
     }
 
     fn ours(&self, args: &[&str]) -> Outcome {
@@ -470,6 +523,25 @@ fn retries() {
         let url = format!("http://127.0.0.1:$PORT/{behavior}");
         test.compare(&case!(url: &url, config: config));
     }
+    let retries = ("GIT_HTTP_MAX_RETRIES", "3");
+    let one = ("GIT_HTTP_RETRY_AFTER", "1");
+    for (behavior, env) in [
+        ("limited-twice", &[retries, one][..]),
+        ("limited-twice", &[retries, one, ("GIT_HTTP_MAX_RETRY_TIME", "1")]),
+        ("limited-twice", &[retries, ("GIT_HTTP_RETRY_AFTER", "0")]),
+        ("limited-twice", &[retries, ("GIT_HTTP_RETRY_AFTER", "3"), ("GIT_HTTP_MAX_RETRY_TIME", "2")]),
+        ("limited-twice", &[("GIT_HTTP_MAX_RETRIES", "0")]),
+        ("limited-twice", &[("GIT_HTTP_MAX_RETRIES", "-1")]),
+        ("limited-twice", &[("GIT_HTTP_MAX_RETRIES", "x"), one]),
+        ("limited-zeros", &[retries]),
+        ("limited-invalid", &[retries, one]),
+        ("limited-now", &[retries, ("GIT_HTTP_RETRY_STATUS_CODES", "503")]),
+        ("busy", &[("GIT_HTTP_MAX_RETRIES", "2"), ("GIT_HTTP_RETRY_STATUS_CODES", "429, 503")]),
+    ] {
+        let url = format!("http://127.0.0.1:$PORT/{behavior}");
+        let config = &["[http] maxRetries = 1", "[http] retryAfter = 2", "[http] maxRetryTime = 4"];
+        test.compare(&case!(url: &url, config: config, env: env));
+    }
     // The environment is stronger, and the events tell what happened.
     let env = &[("GIT_HTTP_MAX_RETRIES", "2"), ("GIT_TRACE2_EVENT", "$ROOT/events"), ("GIT_TRACE2_EVENT_NESTING", "9")];
     let events = || {
@@ -695,12 +767,12 @@ fn http_fetch() {
     for oid in [&blob, &tree, &head] {
         let good = std::fs::read(loose(oid)).unwrap();
         std::fs::remove_file(loose(oid)).unwrap();
-        fails(test.compare_fetch(&["-v", &merge, url], &[("GIT_HTTP_MAX_REQUESTS", "1")], ""));
+        fails(test.compare_failed_walk(&["-v", &merge, url], oid));
         for bad in
             [&b"<html>not found</html>"[..], &good[..good.len() / 2], b"", &std::fs::read(loose(&merge)).unwrap()]
         {
             std::fs::write(loose(oid), bad).unwrap();
-            fails(test.compare_fetch(&["-v", &merge, url], &[("GIT_HTTP_MAX_REQUESTS", "1")], ""));
+            fails(test.compare_failed_walk(&["-v", &merge, url], oid));
         }
         std::fs::write(loose(oid), good).unwrap();
     }

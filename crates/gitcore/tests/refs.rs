@@ -122,11 +122,17 @@ impl Pair {
         fs::create_dir(pair.root.join("theirs")).unwrap();
         let format = format!("--ref-format={format}");
         let git = |args: &[&str]| {
-            let outcome = pair.run_side("theirs", &[&["git"], args].concat(), "", &[]);
+            // No maintenance in the background, whose lock file would come and
+            // go while the repository is copied.
+            let env = [("GIT_CONFIG_PARAMETERS", "'maintenance.auto=false'")];
+            let outcome = pair.run_side("theirs", &[&["git"], args].concat(), "", &env);
             assert_eq!(outcome.code, Some(0), "{args:?} {outcome:?}");
             outcome.out.trim_end().to_owned()
         };
         git(&["init", "-q", "-b", "main", "--object-format", hash, &format, "."]);
+        // Commits would start it in the background, where it changes files while
+        // they are copied and compared.
+        git(&["config", "maintenance.auto", "false"]);
         let mut c = Vec::new();
         for i in 0..4 {
             pair.clock.fetch_add(100, Ordering::Relaxed);

@@ -15,7 +15,14 @@ const FALLBACK_RUNTIME_PREFIX: &str = match option_env!("ORI_PREFIX") {
     Some(p) => p,
     None => "/usr/local",
 };
-const DEFPATH: &[u8] = b"/usr/bin:/bin";
+/// `_PATH_DEFPATH`: upstream takes it from <paths.h> on Linux, but not on macOS.
+const DEFPATH: &[u8] = if cfg!(target_env = "musl") {
+    b"/usr/local/bin:/bin:/usr/bin"
+} else if cfg!(target_os = "linux") {
+    b"/usr/bin:/bin"
+} else {
+    b"/usr/local/bin:/usr/bin:/bin"
+};
 
 static EXECUTABLE_DIRNAME: OnceLock<Vec<u8>> = OnceLock::new();
 static EXEC_PATH_VALUE: Mutex<Option<Vec<u8>>> = Mutex::new(None);

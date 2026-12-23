@@ -629,7 +629,7 @@ impl CommitRef {
     /// `parse_commit_or_die()`
     pub fn parse_or_die(self) {
         if self.parse(the_repository()) != 0 {
-            die!("unable to parse commit {}", self.object.oid);
+            die!(raw "unable to parse commit {}", self.object.oid);
         }
     }
 

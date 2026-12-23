@@ -1,20 +1,29 @@
 //! Compares `git imap-send` with upstream's. Both talk to a server in this
-//! process, through libcurl or a tunnel. Upstream is a test observer only.
+//! process, through libcurl or a tunnel, or directly in programs with OpenSSL.
+//! Upstream is a test observer only.
+//!
+//! On macOS, `--features openssl` needs an upstream that is built with
+//! `NO_APPLE_COMMON_CRYPTO=1` in `.work/upstream-openssl`.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
+/// Whether the programs know TLS themselves.
+const OPENSSL: bool = cfg!(any(target_os = "linux", feature = "openssl"));
+
 fn upstream() -> Option<PathBuf> {
+    let name = if OPENSSL && !cfg!(target_os = "linux") { "upstream-openssl" } else { "upstream" };
     let candidates: Vec<PathBuf> = match std::env::var_os("ORI_WORK") {
-        Some(work) => vec![Path::new(&work).join("upstream")],
-        None => Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().map(|p| p.join(".work/upstream")).collect(),
+        Some(work) => vec![Path::new(&work).join(name)],
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().map(|p| p.join(".work").join(name)).collect(),
     };
     let found = candidates.into_iter().find(|p| p.join("git-imap-send").is_file());
     if found.is_none() {
+        assert!(std::env::var_os("ORI_WORK").is_none(), "ORI_WORK is set, but has no upstream build");
         eprintln!("SKIPPED: no upstream git-imap-send found; set ORI_WORK");
     }
     found
@@ -25,13 +34,53 @@ const GREETING: &str = "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=CRAM-MD5 AUTH
 /// What the server says to commands that start like this, with `$T` for the
 /// tag; an empty name is the greeting. The first answer that fits is taken, and
 /// "close" ends the connection. After "refuse:", the server does not ask for the
-/// literal of the command.
+/// literal of the command. The name "tls" stands for the certificate of a
+/// server that starts with TLS, and one that agrees to STARTTLS needs "cert".
+/// With "rejected", there is no log, because the client may hang up at any time.
 type Answers<'a> = &'a [(&'a str, &'a str)];
 
-fn converse(stream: TcpStream, answers: &[(String, String)]) -> std::io::Result<String> {
-    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-    let mut input = BufReader::new(stream.try_clone()?);
-    let mut stream = stream;
+fn openssl() -> Command {
+    let ours = Path::new("/opt/homebrew/opt/openssl@3/bin/openssl");
+    Command::new(if ours.is_file() { ours } else { Path::new("openssl") })
+}
+
+type Connection = (BufReader<Box<dyn Read>>, Box<dyn Write>, Option<Child>);
+
+/// Puts `openssl s_server` between us and the client.
+fn secure(client: TcpStream, cert: &str) -> std::io::Result<Connection> {
+    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let mut cmd = openssl();
+    cmd.args(["s_server", "-quiet", "-naccept", "1", "-accept", &format!("127.0.0.1:{port}"), "-cert", cert]);
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut tries = 0;
+    let server = loop {
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(server) => break server,
+            Err(e) if tries == 600 => return Err(e),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+        tries += 1;
+    };
+    for (mut from, mut to) in [(client.try_clone()?, server.try_clone()?), (server, client)] {
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut from, &mut to);
+            let _ = to.shutdown(Shutdown::Write);
+        });
+    }
+    let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    Ok((BufReader::new(Box::new(stdout)), Box::new(stdin), Some(child)))
+}
+
+fn converse(client: TcpStream, answers: &[(String, String)]) -> std::io::Result<String> {
+    client.set_read_timeout(Some(Duration::from_secs(60)))?;
+    let file = |name: &str| answers.iter().find(|(key, _)| key == name).map(|(_, file)| file);
+    let plain = |client: &TcpStream| -> std::io::Result<Connection> {
+        Ok((BufReader::new(Box::new(client.try_clone()?)), Box::new(client.try_clone()?), None))
+    };
+    let (mut input, mut stream, mut tls) = match file("tls") {
+        Some(cert) => secure(client.try_clone()?, cert)?,
+        None => plain(&client)?,
+    };
     let mut log = String::new();
     let answer = |command: &str| {
         let found =
@@ -40,6 +89,12 @@ fn converse(stream: TcpStream, answers: &[(String, String)]) -> std::io::Result<
     };
     let greeting = answer("").unwrap_or_else(|| GREETING.to_owned());
     if greeting == "close" {
+        // Newer versions of libcurl tell this from a failure to connect.
+        std::thread::sleep(Duration::from_millis(200));
+        if let Some(mut child) = tls {
+            child.kill()?;
+            child.wait()?;
+        }
         return Ok(log);
     }
     stream.write_all(format!("{greeting}\r\n").as_bytes())?;
@@ -63,6 +118,9 @@ fn converse(stream: TcpStream, answers: &[(String, String)]) -> std::io::Result<
         }
         let answer = answer.unwrap_or_else(|| "$T OK done".to_owned());
         if answer.trim_start_matches("refuse:") == "close" {
+            if let Some(child) = &mut tls {
+                child.kill()?;
+            }
             break;
         }
         let answer = answer.trim_start_matches("refuse:").replace("$T", tag);
@@ -70,6 +128,24 @@ fn converse(stream: TcpStream, answers: &[(String, String)]) -> std::io::Result<
         if command == "LOGOUT" {
             break;
         }
+        if let (Some(cert), "STARTTLS") = (file("cert"), command) {
+            if answer.ends_with("OK go") {
+                (input, stream, tls) = secure(client.try_clone()?, cert)?;
+            }
+        } else if command.starts_with("AUTHENTICATE") && answer.starts_with('+') {
+            // The answer to the last request ends the exchange.
+            for more in answer.split("\r\n") {
+                assert!(more.starts_with('+'), "{more}");
+                input.read_until(b'\n', &mut line)?;
+                log += &String::from_utf8_lossy(&line);
+                line.clear();
+            }
+            stream.write_all(format!("{tag} OK in\r\n").as_bytes())?;
+        }
+    }
+    if let Some(mut child) = tls {
+        // Ends with the connection.
+        child.wait()?;
     }
     Ok(log)
 }
@@ -109,6 +185,7 @@ impl Test {
                     scenario = newer;
                 }
                 let log = converse(stream.unwrap(), &scenario).unwrap_or_else(|e| format!("{:?}\n", e.kind()));
+                let log = if scenario.iter().any(|(name, _)| name == "rejected") { String::new() } else { log };
                 if send.send(log).is_err() {
                     break;
                 }
@@ -126,6 +203,7 @@ impl Test {
         let mut cmd = Command::new(program);
         cmd.current_dir(&self.root).env_clear().env("HOME", &self.root).env("GIT_CONFIG_NOSYSTEM", "1");
         cmd.env("PATH", format!("{}:/usr/bin:/bin", self.upstream.display())).env("GIT_EXEC_PATH", &self.upstream);
+        cmd.env("SSL_CERT_FILE", self.root.join("trusted.pem"));
         cmd.env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0").env("GIT_CEILING_DIRECTORIES", &self.root);
         cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().unwrap();
@@ -227,7 +305,9 @@ fn through_a_tunnel() {
     test.compare(&tunnel, &["-v", "--draft"], &MESSAGE.repeat(3), &[]);
     test.compare(&tunnel, &["-q", "-q"], MESSAGE, &[]);
     test.compare(&with(&tunnel, "preformattedhtml = true"), &["-q"], &MESSAGE.repeat(2), &[]);
-    test.compare(&tunnel, &["-v", "--no-curl"], MESSAGE, &[("", "* OK [CAPABILITY LITERAL+ STARTTLS] x")]);
+    // Programs with OpenSSL would start TLS.
+    let greeting = if OPENSSL { "* OK [CAPABILITY LITERAL+] x" } else { "* OK [CAPABILITY LITERAL+ STARTTLS] x" };
+    test.compare(&tunnel, &["-v", "--no-curl"], MESSAGE, &[("", greeting)]);
     test.compare(&tunnel, &["-v"], MESSAGE, &[("", "* PREAUTH hello")]);
     test.compare(
         &tunnel,
@@ -295,4 +375,109 @@ fn through_a_tunnel() {
     }
     test.compare(&[&LOGIN[..], &["tunnel = exit 3"]].concat(), &[], MESSAGE, &[]);
     test.compare(&[&LOGIN[..], &["host = name", "tunnel = /none/such"]].concat(), &[], MESSAGE, &[]);
+}
+
+/// Directly to the server, which only programs with OpenSSL can.
+#[test]
+fn without_libcurl() {
+    if !OPENSSL {
+        eprintln!("SKIPPED: this build has no OpenSSL");
+        return;
+    }
+    let Some(test) = Test::new("direct") else { return };
+    let host = [&LOGIN[..], &["host = localhost", "port = $PORT"]].concat();
+    let direct = |config: &[&str], args: &[&str], answers: Answers<'_>| {
+        test.compare(config, &[&["--no-curl"], args].concat(), MESSAGE, answers)
+    };
+    let sent = direct(&host, &[], &[]);
+    assert!(sent.contains("code Some(0)") && sent.contains("Resolving localhost... OK"), "{sent}");
+    assert!(sent.contains("Subject: [PATCH]") && sent.contains("sent in the clear"), "{sent}");
+    direct(&host, &["-v"], &[("", "* PREAUTH hello")]);
+    direct(&host, &["--list"], &[("LIST", "* LIST () \"/\" INBOX\r\n$T OK done")]);
+    direct(&host, &[], &[("", "close")]);
+    direct(&[&LOGIN[..], &["host = localhost", "port = 1"]].concat(), &[], &[]);
+    direct(&[&LOGIN[..], &["host = none.invalid"]].concat(), &[], &[]);
+
+    // authentication
+    for method in ["PLAIN", "CRAM-MD5", "XOAUTH2", "OAUTHBEARER", "NONE"] {
+        let method = format!("authMethod = {method}");
+        let config = with(&host, &method);
+        for answer in [
+            "$T NO no",
+            "$T OK at once",
+            "+",
+            "+ PDE4OTYuNjk3MTcwOTUyQHBvc3RvZmZpY2UucmVzdG9uLm1jaS5uZXQ+",
+            "+ YWI=",
+            "+ YQ==",
+            "+ YWJj\r\n+ ZGVm",
+            "+ ?",
+            "+ YWJ",
+        ] {
+            direct(&config, &["-v"], &[("AUTHENTICATE", answer)]);
+        }
+        direct(&config, &[], &[("", "* OK [CAPABILITY X] x")]);
+    }
+
+    if openssl().arg("version").output().is_err() {
+        eprintln!("SKIPPED: TLS needs the program openssl");
+        return;
+    }
+    // certificates: name, common name, alternative names
+    let certs = [
+        ("good", "/CN=other", "DNS:x.example.com,DNS:LocalHost"),
+        ("common", "/CN=localhost", "DNS:other"),
+        ("wildcard", "/CN=*.localhost", "DNS:*.localhost"),
+        ("address", "/CN=other", "IP:127.0.0.1,email:localhost"),
+        ("nameless", "/O=nobody", "DNS:other"),
+    ];
+    let path = |name: &str| test.root.join(format!("{name}.pem")).into_os_string().into_string().unwrap();
+    let mut trusted = Vec::new();
+    for (name, subject, names) in certs {
+        let mut cmd = openssl();
+        cmd.args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", subject, "-addext"]);
+        cmd.args([&format!("subjectAltName={names}"), "-keyout", &path("key"), "-out", &path("cert")]);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let cert = std::fs::read(path("cert")).unwrap();
+        std::fs::write(path(name), [std::fs::read(path("key")).unwrap(), cert.clone()].concat()).unwrap();
+        trusted.extend(cert);
+    }
+    let imaps = [&LOGIN[..], &["host = imaps://localhost", "port = $PORT"]].concat();
+    let starttls = "* OK [CAPABILITY IMAP4rev1 STARTTLS AUTH=CRAM-MD5] hello";
+    let challenge = ("AUTHENTICATE", "+ YWJj");
+    for trust in [false, true] {
+        std::fs::write(path("trusted"), if trust { &trusted[..] } else { b"" }).unwrap();
+        for (name, ..) in certs {
+            let cert = path(name);
+            for verify in ["sslverify = true", "sslverify = false"] {
+                let ok = verify.ends_with("false") || (trust && matches!(name, "good" | "common"));
+                let end = if ok { ("", "") } else { ("rejected", "") };
+                let answers = [("tls", &cert[..]), ("", GREETING), end];
+                let sent = direct(&with(&imaps, verify), &[], &answers);
+                assert_eq!(sent.contains("code Some(0)"), ok, "{sent}");
+                assert!(!sent.contains("sent in the clear"), "{sent}");
+                let answers = [("", starttls), ("STARTTLS", "$T OK go"), ("cert", &cert), challenge, end];
+                let sent = direct(&with(&host, verify), &["-v"], &answers);
+                assert_eq!(sent.contains("code Some(0)"), ok, "{sent}");
+            }
+        }
+    }
+    let good = path("good");
+    let answers = [("", starttls), ("STARTTLS", "$T OK go"), ("cert", &good[..]), challenge];
+    direct(
+        &with(&host, "authmethod = CRAM-MD5"),
+        &["-v"],
+        &[&[("CAPABILITY", "* CAPABILITY AUTH=CRAM-MD5\r\n$T OK")], &answers[..]].concat(),
+    );
+    direct(&host, &[], &[("", starttls), ("STARTTLS", "$T NO never")]);
+    direct(&host, &[], &[("", starttls), ("STARTTLS", "close")]);
+    // no TLS where it is expected
+    direct(&imaps, &[], &[]);
+    for command in ["", "LOGIN", "EXAMINE", "APPEND", "LOGOUT"] {
+        direct(&imaps, &[], &[("tls", &good), (command, "close")]);
+    }
+    // TLS through a tunnel
+    let tunnel = with(&LOGIN, "tunnel = nc 127.0.0.1 $PORT");
+    direct(&with(&tunnel, "host = localhost"), &[], &answers);
+    direct(&tunnel, &[], &answers);
 }

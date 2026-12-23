@@ -212,7 +212,7 @@ impl ArchiverContext<'_, '_> {
             // directory when we are at the root; skip it also when
             // we're in a subdirectory or submodule.  Skip entries
             // higher up as well.
-            if rel == b"./" || rel.starts_with(b"../") {
+            if *rel == *b"./" || rel.starts_with(b"../") {
                 return done(0, mode);
             }
             path = [args.base(), &rel].concat();

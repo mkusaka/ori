@@ -40,7 +40,7 @@ impl PackedGit {
         let algo = r.hash_algo();
         let name = b(&self.pack_name);
         if !self.is_valid() {
-            return error!("packfile {} cannot be accessed", name);
+            return error!(raw "packfile {} cannot be accessed", name);
         }
 
         let mut err = 0;

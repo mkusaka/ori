@@ -494,7 +494,7 @@ impl Daemon {
             return self.daemon_error(dir, b"repository not exported");
         }
         if service.overridable
-            && let Some(value) = the_repository().config_get_bool(&format!("daemon.{}", service.config_name))
+            && let Some(value) = the_repository().config_get_bool(format!("daemon.{}", service.config_name))
         {
             enabled = value;
         }

@@ -166,7 +166,7 @@ pub fn sequencer_get_last_command(_r: &'static Repository) -> Option<ReplayActio
     let mut buf = Vec::new();
     if read_file(&mut buf, &todo_file) < 0 {
         if !matches!(errno(), libc::ENOENT | libc::ENOTDIR) {
-            error_errno!("unable to open '{}'", b(&todo_file));
+            error_errno!(raw "unable to open '{}'", b(&todo_file));
         }
         return None;
     }
@@ -604,7 +604,7 @@ fn have_finished_the_last_pick() -> bool {
     let mut buf = Vec::new();
     if read_file(&mut buf, &todo_path) < 0 {
         if errno() != libc::ENOENT {
-            error_errno!("unable to open '{}'", b(&todo_path));
+            error_errno!(raw "unable to open '{}'", b(&todo_path));
         }
         return false;
     }

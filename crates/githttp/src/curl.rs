@@ -17,7 +17,7 @@ pub const CURLOPT_TCP_KEEPCNT: CURLoption = 326;
 pub const CURLOPT_XOAUTH2_BEARER: CURLoption = 10220;
 pub const CURLOPT_LOGIN_OPTIONS: CURLoption = 10224;
 /// 8.13.0
-pub const CURLOPT_UPLOAD_FLAGS: CURLoption = 323;
+pub const CURLOPT_UPLOAD_FLAGS: CURLoption = 327;
 pub const CURLULFLAG_DRAFT: c_long = 1 << 2;
 pub const CURLINFO_RETRY_AFTER: CURLINFO = 0x60_0000 + 57;
 pub const CURLPROXY_HTTPS: c_long = 2;
@@ -467,4 +467,15 @@ impl Multi {
 pub fn multi_strerror(code: CURLMcode) -> String {
     // SAFETY: any code has a static string.
     b(&copy(unsafe { curl_multi_strerror(code) }).unwrap_or_default()).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    /// `git version --build-options` names the library that is linked here.
+    #[test]
+    fn version_of_build_options() {
+        let version = gitcore::version::LIBCURL_VERSION.expect("curl-config is missing");
+        let num = version.split('.').fold(0, |n, part| n << 8 | part.parse::<u32>().expect("a number"));
+        assert_eq!(num, super::version_num());
+    }
 }

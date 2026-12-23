@@ -146,19 +146,38 @@ impl Stream {
         done
     }
 
-    pub fn write(&mut self, data: &[u8]) {
+    fn is_line_buffered(&mut self) -> bool {
         let fd = self.fd;
-        let lb = *self.line_buffered.get_or_insert_with(|| {
+        *self.line_buffered.get_or_insert_with(|| {
             let saved = errno();
             // SAFETY: isatty only inspects the descriptor.
             let tty = unsafe { libc::isatty(fd) } == 1;
             set_errno(saved);
             tty
-        });
-        self.wbuf.extend_from_slice(data);
-        if self.wbuf.len() >= BUFSZ || (lb && data.contains(&b'\n')) {
+        })
+    }
+
+    pub fn write(&mut self, mut data: &[u8]) {
+        if self.is_line_buffered() && data.contains(&b'\n') {
+            self.wbuf.extend_from_slice(data);
             self.flush();
+            return;
         }
+        if self.wbuf.len() + data.len() >= BUFSZ {
+            // Only whole blocks go out: writes that end within a page are slow.
+            if !self.wbuf.is_empty() {
+                let (head, rest) = data.split_at(BUFSZ - self.wbuf.len());
+                self.wbuf.extend_from_slice(head);
+                self.flush();
+                data = rest;
+            }
+            let (blocks, rest) = data.split_at(data.len() / BUFSZ * BUFSZ);
+            if !blocks.is_empty() {
+                self.write_out(blocks);
+            }
+            data = rest;
+        }
+        self.wbuf.extend_from_slice(data);
     }
 
     pub fn putc(&mut self, c: u8) {
@@ -166,9 +185,20 @@ impl Stream {
     }
 
     pub fn printf(&mut self, args: fmt::Arguments<'_>) {
-        let mut v = Vec::new();
-        crate::strbuf::addf(&mut v, args);
-        self.write(&v);
+        let start = self.wbuf.len();
+        crate::strbuf::addf(&mut self.wbuf, args);
+        if self.wbuf.len() >= BUFSZ || self.is_line_buffered() {
+            let new = self.wbuf.split_off(start);
+            self.write(&new);
+        }
+    }
+
+    fn write_out(&mut self, data: &[u8]) -> bool {
+        let ok = write_in_full(self.fd, data);
+        if !ok && self.err == 0 {
+            self.err = errno();
+        }
+        ok
     }
 
     /// `fflush()`: returns false on error, which also sticks to the stream.
@@ -176,11 +206,10 @@ impl Stream {
         if self.wbuf.is_empty() {
             return true;
         }
-        let ok = write_in_full(self.fd, &self.wbuf);
-        self.wbuf.clear();
-        if !ok && self.err == 0 {
-            self.err = errno();
-        }
+        let mut data = std::mem::take(&mut self.wbuf);
+        let ok = self.write_out(&data);
+        data.clear();
+        self.wbuf = data;
         ok
     }
 

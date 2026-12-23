@@ -583,12 +583,14 @@ fn merge_commit(o: &mut NotesMergeOptions) -> i32 {
     merge_abort(o)
 }
 
-fn config_notes_strategy(key: &str) -> Option<NotesMergeStrategy> {
+fn config_notes_strategy(key: &[u8]) -> Option<NotesMergeStrategy> {
     let r = the_repository();
     let value = r.config_get_string(key)?;
-    Some(NotesMergeStrategy::parse(&value).unwrap_or_else(|| {
-        git_die_config(r, key.as_bytes(), Some(format_args!("unknown notes merge strategy {}", b(&value))))
-    }))
+    Some(
+        NotesMergeStrategy::parse(&value).unwrap_or_else(|| {
+            git_die_config(r, key, Some(format_args!("unknown notes merge strategy {}", b(&value))))
+        }),
+    )
 }
 
 fn merge(mut args: Args, prefix: Prefix) -> i32 {
@@ -654,11 +656,8 @@ fn merge(mut args: Args, prefix: Prefix) -> i32 {
         let Some(short_ref) = notes_ref.strip_prefix(b"refs/notes/") else {
             BUG!("local ref {} is outside of refs/notes/", b(&notes_ref));
         };
-        // Names that are not UTF-8 cannot be configured by a `&str` key.
-        std::str::from_utf8(short_ref)
-            .ok()
-            .and_then(|short_ref| config_notes_strategy(&format!("notes.{short_ref}.mergeStrategy")))
-            .or_else(|| config_notes_strategy("notes.mergeStrategy"))
+        config_notes_strategy(&xstrfmt!("notes.{}.mergeStrategy", b(short_ref)))
+            .or_else(|| config_notes_strategy(b"notes.mergeStrategy"))
             .unwrap_or_default()
     };
 

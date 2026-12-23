@@ -25,6 +25,7 @@ use crate::strbuf::{expand_bad_format, expand_literal, expand_step};
 use crate::submodule::is_submodule_active;
 use crate::usage::{b, errno};
 use crate::wrapper::{is_missing_file_error, lstat, s_isreg};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -130,11 +131,11 @@ impl LsFiles {
 
     /// The tag in lowercase for entries that are assumed unchanged, or known to
     /// be so by fsmonitor.
-    fn get_tag(&self, ce: &CacheEntry, tag: &str) -> String {
+    fn get_tag<'a>(&self, ce: &CacheEntry, tag: &'a str) -> Cow<'a, str> {
         if self.show_valid_bit && ce.has(CE_VALID) || self.show_fsmonitor_bit && ce.has(CE_FSMONITOR_VALID) {
-            tag.to_ascii_lowercase()
+            Cow::Owned(tag.to_ascii_lowercase())
         } else {
-            tag.to_string()
+            Cow::Borrowed(tag)
         }
     }
 

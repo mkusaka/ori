@@ -2,9 +2,7 @@
 
 use crate::advice::{Advice, advice_enabled};
 use crate::commit::lookup_commit_reference;
-use crate::config::{
-    ValuePattern, git_config_string, repo_config, repo_config_set_gently, repo_config_set_multivar_gently,
-};
+use crate::config::{ValuePattern, repo_config_set_gently, repo_config_set_multivar_gently};
 use crate::environment::{BranchTrack, RebaseSetup};
 use crate::hash::ObjectId;
 use crate::object_name::repo_get_oid_mb;
@@ -233,18 +231,7 @@ fn setup_tracking(new_ref: &[u8], orig_ref: &[u8], track: BranchTrack, quiet: bo
 /// `read_branch_desc()`: the configured description of a branch.
 pub fn read_branch_desc(branch_name: &[u8]) -> Option<Vec<u8>> {
     let key = [b"branch.", branch_name, b".description"].concat();
-    if let Ok(key) = std::str::from_utf8(&key) {
-        return the_repository().config_get_string(key);
-    }
-    // The lookup only takes UTF-8, so go through all of it.
-    let mut description = None;
-    repo_config(Some(the_repository()), &mut |var, value, _| {
-        if var == key {
-            return git_config_string(&mut description, var, value);
-        }
-        0
-    });
-    description
+    the_repository().config_get_string(key)
 }
 
 /// Checks if `name` can be a valid name for a branch; dies otherwise. Returns

@@ -222,7 +222,7 @@ pub fn cmd_ls_tree(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo:
         usage_with_options(USAGE, &options);
     }
     let Ok(oid) = repo_get_oid_with_flags(r, &args[0], GET_OID_HASH_ANY) else {
-        die!("Not a valid object name {}", b(&args[0]));
+        die!(raw "Not a valid object name {}", b(&args[0]));
     };
 
     // show_recursive() rolls its own matching code and is

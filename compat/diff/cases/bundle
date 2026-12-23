@@ -64,7 +64,7 @@ git -C empty.git bundle verify ../part.bundle
 git -C empty.git bundle verify -q ../part.bundle
 git -C empty.git bundle verify ../all.bundle
 git -C old.git bundle verify ../part.bundle
-git -C empty.git fetch-pack nosuch 2>/dev/null; cp $(ls -d .git/objects/pack/*) empty.git/objects/pack; git -C empty.git bundle verify ../part.bundle
+git -C empty.git fetch-pack nosuch; cp $(ls -d .git/objects/pack/*) empty.git/objects/pack; git -C empty.git bundle verify ../part.bundle
 cd ..; GIT_DIR=nosuch git bundle verify repo/all.bundle
 cd ..; GIT_DIR=nosuch git bundle list-heads repo/all.bundle
 cd ..; GIT_DIR=nosuch git bundle unbundle repo/all.bundle

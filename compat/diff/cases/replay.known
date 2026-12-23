@@ -1,0 +1,42 @@
+{
+ "chmod -R a-w .git/objects; git replay --advance twin topic1~1..topic1; echo \"= $?\"; chmod -R u+w .git/objects GIT_DEFAULT_REF_FORMAT=files": {
+  "differs": [
+   "stdout",
+   "stderr"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "= 128\n",
+  "stderr": "error: insufficient permission for adding an object to repository database .git/objects\nerror: failed to write commit object\n"
+ },
+ "chmod -R a-w .git/objects; git replay --onto twin --ref refs/heads/new topic1~1..topic1; echo \"= $?\"; chmod -R u+w .git/objects GIT_DEFAULT_REF_FORMAT=files": {
+  "differs": [
+   "stdout",
+   "stderr"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "= 128\n",
+  "stderr": "error: insufficient permission for adding an object to repository database .git/objects\nerror: failed to write commit object\n"
+ },
+ "chmod -R a-w .git/objects; git replay --advance twin topic1~1..topic1; echo \"= $?\"; chmod -R u+w .git/objects GIT_DEFAULT_REF_FORMAT=reftable GIT_DEFAULT_HASH=sha256": {
+  "differs": [
+   "stdout",
+   "stderr"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "= 128\n",
+  "stderr": "error: insufficient permission for adding an object to repository database .git/objects\nerror: failed to write commit object\n"
+ },
+ "chmod -R a-w .git/objects; git replay --onto twin --ref refs/heads/new topic1~1..topic1; echo \"= $?\"; chmod -R u+w .git/objects GIT_DEFAULT_REF_FORMAT=reftable GIT_DEFAULT_HASH=sha256": {
+  "differs": [
+   "stdout",
+   "stderr"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "= 128\n",
+  "stderr": "error: insufficient permission for adding an object to repository database .git/objects\nerror: failed to write commit object\n"
+ }
+}

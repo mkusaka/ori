@@ -232,7 +232,7 @@ fn find_digit_prefix(s: &mut &[u8]) -> i32 {
 
 fn version_cmp(mut a: &[u8], mut b: &[u8]) -> i32 {
     // Digits compare like the end of the string.
-    let next = |s: &[u8]| s.first().filter(|c| !c.is_ascii_digit()).map_or(0, |&c| i32::from(c as i8));
+    let next = |s: &[u8]| s.first().filter(|c| !c.is_ascii_digit()).map_or(0, |&c| i32::from(c as libc::c_char));
     loop {
         let (va, vb) = (find_digit_prefix(&mut a), find_digit_prefix(&mut b));
         if va != vb {

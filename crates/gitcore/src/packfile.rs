@@ -401,6 +401,30 @@ pub fn unpack_object_header_buffer(buf: &[u8]) -> (i32, usize, usize) {
     (ty, size, used)
 }
 
+/// Why `parse_ofs_delta()` refuses an offset.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BadOfsDelta {
+    Overflow,
+    OutOfBound,
+}
+
+/// Decodes the reference of an `OBJ_OFS_DELTA` at `delta_obj_offset`, which is not
+/// negative, to its base. `byte` returns the bytes that follow the header of the
+/// object. C repeats this loop wherever it reads packs.
+///
+/// The distance can have any 64 bits; C relies on signed numbers wrapping.
+pub fn parse_ofs_delta(delta_obj_offset: i64, mut byte: impl FnMut() -> u8) -> Result<i64, BadOfsDelta> {
+    let mut c = byte();
+    let mut distance = u64::from(c & 127);
+    while c & 128 != 0 {
+        distance = distance.checked_add(1).filter(|distance| distance >> 57 == 0).ok_or(BadOfsDelta::Overflow)?;
+        c = byte();
+        distance = (distance << 7) + u64::from(c & 127);
+    }
+    let distance = i64::try_from(distance).map_err(|_| BadOfsDelta::OutOfBound)?;
+    Some(delta_obj_offset - distance).filter(|&base| 0 < base && base < delta_obj_offset).ok_or(BadOfsDelta::OutOfBound)
+}
+
 /// `struct delta_base_cache_entry`
 struct DeltaBaseCacheEntry {
     data: Vec<u8>,
@@ -796,7 +820,7 @@ impl PackedGit {
         // hash, and the covers function above wouldn't match
         // don't allow an offset too close to the end of the file.
         if self.pack_size.get() == 0 && self.pack_fd.get() == -1 && !self.open_packed_git() {
-            die!("packfile {} cannot be accessed", b(&self.pack_name));
+            die!(raw "packfile {} cannot be accessed", b(&self.pack_name));
         }
         if offset > self.pack_size.get() - rawsz {
             die!("offset beyond end of packfile (truncated pack?)");
@@ -823,7 +847,7 @@ impl PackedGit {
         };
         let window_align = (window_size / 2) as i64;
         if self.pack_fd.get() == -1 && !self.open_packed_git() {
-            die!("packfile {} cannot be accessed", b(&self.pack_name));
+            die!(raw "packfile {} cannot be accessed", b(&self.pack_name));
         }
         let win_offset = (offset / window_align) * window_align;
         let len = (self.pack_size.get() - win_offset).min(window_size as i64) as usize;
@@ -931,22 +955,12 @@ impl PackedGit {
         // end of the mapped window. An OFS_DELTA longer than the hash size
         // is stupid, as then a REF_DELTA would be smaller to store.
         if ty == OBJ_OFS_DELTA {
-            let mut used = 1;
-            let mut c = base_info[0];
-            let mut base_offset = i64::from(c & 127);
-            while c & 128 != 0 {
-                base_offset += 1;
-                if base_offset & (!0 << 57) != 0 {
-                    return None; // overflow
-                }
-                c = base_info[used];
+            let mut used = 0;
+            let base_offset = parse_ofs_delta(delta_obj_offset, || {
                 used += 1;
-                base_offset = (base_offset << 7) + i64::from(c & 127);
-            }
-            let base_offset = delta_obj_offset - base_offset;
-            if base_offset <= 0 || base_offset >= delta_obj_offset {
-                return None; // out of bound
-            }
+                base_info[used - 1]
+            })
+            .ok()?;
             *curpos += used as i64;
             Some(base_offset)
         } else if ty == OBJ_REF_DELTA {
@@ -1199,7 +1213,7 @@ impl PackedGit {
                 let index_pos = self.pack_pos_to_index(pack_pos);
                 if !self.check_pack_crc(&mut cursor, obj_offset, len, index_pos) {
                     let oid = self.nth_packed_object_id(index_pos)?;
-                    error!("bad packed object CRC for {}", oid);
+                    error!(raw "bad packed object CRC for {}", oid);
                     self.mark_bad_object(&oid);
                     return None;
                 }
@@ -1279,7 +1293,7 @@ impl PackedGit {
                     // the object.
                     data = patch_delta(&base, &delta_data);
                     if data.is_none() {
-                        error!("failed to apply delta");
+                        error!(raw "failed to apply delta");
                     }
                 }
             }

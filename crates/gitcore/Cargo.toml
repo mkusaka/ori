@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+gitmacros = { path = "../gitmacros" }
 libc = "0.2"
 libz-sys = { version = "1.1", default-features = false, features = ["libc", "stock-zlib"] }
 pcre2-sys = "0.2.10"

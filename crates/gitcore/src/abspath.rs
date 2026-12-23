@@ -46,7 +46,8 @@ fn get_root_part(remaining: &mut Vec<u8>) -> Vec<u8> {
 }
 
 fn realpath_1(path: &[u8], many_missing: bool, die_on_error: bool) -> Option<Vec<u8>> {
-    const MAXSYMLINKS: i32 = 32;
+    // sys/param.h
+    const MAXSYMLINKS: i32 = if cfg!(target_os = "linux") { 20 } else { 32 };
     if path.is_empty() {
         if die_on_error {
             die!("The empty string is not a valid path");
@@ -58,7 +59,7 @@ fn realpath_1(path: &[u8], many_missing: bool, die_on_error: bool) -> Option<Vec
     if resolved.is_empty() {
         match getcwd() {
             Some(cwd) => resolved = cwd,
-            None if die_on_error => die_errno!("unable to get current working directory"),
+            None if die_on_error => die_errno!(raw "unable to get current working directory"),
             None => return None,
         }
     }

@@ -78,7 +78,7 @@ git bisect start --no-checkout c12 c1; git bisect good s3; git bisect bad c9; ..
 git bisect start --no-checkout c12 c1; git bisect bad c11; ../state; git bisect log
 git bisect start --no-checkout --first-parent m c1; git bisect good; git bisect good; git bisect bad; ../state
 git bisect start --no-checkout c12 c1 -- dir; git bisect good; git bisect good; git bisect bad; ../state
-git bisect start --no-checkout c12 c1; git pack-refs --all; git bisect good; git bisect reset; ../state; git show-ref | grep bisect
+git bisect start --no-checkout c12 c1; git pack-refs --all; git bisect good; git bisect reset; ../state; git show-ref
 git bisect start --no-checkout; git bisect bad c12; rm .git/BISECT_START; git bisect good c1
 git bisect start --no-checkout c12 c1; rm .git/BISECT_LOG; git bisect good; ../state
 # merge bases
@@ -161,8 +161,8 @@ git bisect start --no-checkout c12 c1; git bisect run true; echo $?; ../state
 git bisect start --no-checkout c12 c1; git bisect run sh -c 'exit 125'; echo $?; ../state
 git bisect start --no-checkout c12 c1; git bisect run sh -c 'exit 128'; echo $?; ../state
 git bisect start --no-checkout c12 c1; git bisect run sh -c 'exit 255'; echo $?; ../state
-git bisect start --no-checkout c12 c1; git bisect run ./nosuch 2>/dev/null; echo $?; ../state
-git bisect start --no-checkout c12 c1; echo x >noexec; git bisect run ./noexec 2>/dev/null; echo $?; ../state
+git bisect start --no-checkout c12 c1; git bisect run ./nosuch; echo $?; ../state
+git bisect start --no-checkout c12 c1; echo x >noexec; git bisect run ./noexec; echo $?; ../state
 git bisect start --no-checkout c12 c1; git bisect run sh -c 'test $(git show BISECT_HEAD:n) -lt 6 || exit 127'; echo $?; ../state
 git bisect start --no-checkout c12 c1; git bisect run sh -c 'test $(git show BISECT_HEAD:n) = 1 && exit 129; exit 126'; echo $?; ../state
 git bisect start --no-checkout c12 c1; git bisect run sh -c 'echo "a  b"; echo err >&2; test $(git show BISECT_HEAD:n) -lt 6'; echo $?
