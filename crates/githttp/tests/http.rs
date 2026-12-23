@@ -284,6 +284,7 @@ fn requests() {
         &["[http] delegation = policy", "[http] sslTry", "[http] noEPSV", "[http] sslVerify = false"],
         &["[http] sslVerify = nonsense"],
         &["[http] minSessions = 3", "[http] maxRequests = 0", "[http] lowSpeedLimit = 1", "[http] lowSpeedTime = 9"],
+        &["[http] minSessions = 0"],
         &["[http] maxRequests = x"],
         &["[http] postBuffer = -1"],
         &["[http] keepAliveIdle = 5", "[http] keepAliveInterval = 5", "[http] keepAliveCount = 5"],
@@ -1076,6 +1077,8 @@ fn smart_fetch_v2() {
     let Some(smart) = Smart::new("smart2") else { return };
     smart.fetches("2");
     smart.ok("git fetch -q {url} main && git fsck", "1");
+    // The handle of a finished request is cleaned up before it is asked for the type of the answer.
+    smart.both("git -c http.minSessions=0 fetch -q {url} main", "2");
     // Without the smart protocol, the walker does it.
     for script in [
         "git ls-remote {url}",
