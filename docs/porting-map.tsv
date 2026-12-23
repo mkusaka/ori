@@ -82,7 +82,7 @@ xdiff/xmerge.c	gitcore::xdiff::xmerge	ported
 xdiff/xpatience.c	gitcore::xdiff::xpatience	ported
 xdiff/xprepare.c	gitcore::xdiff::xprepare	ported
 xdiff/xutils.c	gitcore::xdiff::xutils	ported
-xdiff-interface.c	gitcore::xdiff_interface	partial (read_mmblob() pending)
+xdiff-interface.c	gitcore::xdiff_interface	ported
 compat/regcomp_enhanced.c	gitcore::regex	ported
 diff-delta.c	gitcore::diff_delta	ported
 patch-delta.c	gitcore::patch_delta	ported
@@ -180,12 +180,12 @@ object-file-convert.c	gitcore::object_file_convert	ported
 tmp-objdir.c	gitcore::tmp_objdir	ported
 gpg-interface.c	gitcore::gpg_interface	ported
 commit-reach.c	gitcore::commit_reach	ported
-pkt-line.c	gitcore::pkt_line	ported (demultiplex_sideband() dies until sideband.c is ported)
+pkt-line.c	gitcore::pkt_line	ported
 sub-process.c	gitcore::sub_process	ported
 attr.c	gitcore::attr	ported
 convert.c	gitcore::convert	ported
 merge-ll.c	gitcore::merge_ll	ported
-userdiff.c	gitcore::userdiff	ported (textconv caching waits for notes-cache.c)
+userdiff.c	gitcore::userdiff	ported
 diff.c	gitcore::diff	partial (--submodule=log with commits to list and notes cache of textconv pending)
 diffcore-break.c	gitcore::diffcore_break	ported
 diffcore-order.c	gitcore::diffcore_order	ported
@@ -309,10 +309,10 @@ builtin/symbolic-ref.c	gitcore::builtin::symbolic_ref	ported
 builtin/show-ref.c	gitcore::builtin::show_ref	ported
 builtin/update-ref.c	gitcore::builtin::update_ref	ported
 builtin/pack-refs.c	gitcore::builtin::pack_refs	ported
-builtin/refs.c	gitcore::builtin::refs	partial (verify waits for fsck.c options, list for ref-filter.c)
+builtin/refs.c	gitcore::builtin::refs	partial (list waits for ref-filter.c)
 builtin/reflog.c	gitcore::builtin::reflog	partial (expire --stale-fix for reachable.c)
 remote.c	gitcore::remote	ported (ahead/behind counts come from commit-reach.c)
-branch.c	gitcore::branch	ported (waits for wt-status.c and sequencer.c in worktrees with an operation in progress, and for submodule-config.c with --recurse-submodules)
+branch.c	gitcore::branch	ported (waits for wt-status.c and sequencer.c in worktrees with an operation in progress)
 builtin/diff-files.c	gitcore::builtin::diff_files	ported
 builtin/diff-index.c	gitcore::builtin::diff_index	ported
 builtin/diff-tree.c	gitcore::builtin::diff_tree	ported
@@ -337,3 +337,30 @@ builtin/verify-commit.c	gitcore::builtin::verify_commit	ported
 builtin/verify-tag.c	gitcore::builtin::verify_tag	partial (--format waits for ref-filter.c)
 builtin/replace.c	gitcore::builtin::replace	ported
 builtin/fsck.c	gitcore::builtin::fsck	ported
+server-info.c	gitcore::server_info	ported
+builtin/index-pack.c	gitcore::builtin::index_pack	ported
+builtin/unpack-objects.c	gitcore::builtin::unpack_objects	ported
+builtin/verify-pack.c	gitcore::builtin::verify_pack	ported
+builtin/multi-pack-index.c	gitcore::builtin::multi_pack_index	ported
+builtin/commit-graph.c	gitcore::builtin::commit_graph	ported
+builtin/update-server-info.c	gitcore::builtin::update_server_info	ported
+builtin/pack-redundant.c	gitcore::builtin::pack_redundant	ported
+sideband.c	gitcore::sideband	ported
+connect.c	gitcore::connect	ported
+transport.c	gitcore::transport, gitcore::transport::push_status	ported (bundles wait for bundle.c)
+transport-helper.c	gitcore::transport_helper	ported
+bundle-uri.c	gitcore::bundle_uri	ported (bundles wait for bundle.c)
+fetch-object-info.c	gitcore::fetch_object_info	ported
+fetch-negotiator.c	gitcore::fetch_negotiator	ported
+negotiator/default.c	gitcore::negotiator::default	ported
+negotiator/noop.c	gitcore::negotiator::noop	ported
+negotiator/skipping.c	gitcore::negotiator::skipping	ported
+fetch-pack.c	gitcore::fetch_pack	ported
+send-pack.c	gitcore::send_pack	ported
+serve.c	gitcore::serve	ported (fetch waits for upload-pack.c)
+ls-refs.c	gitcore::ls_refs	ported
+notes.c	gitcore::notes	ported
+notes-utils.c	gitcore::notes_utils	ported (subjects of commits wait for pretty.c)
+notes-cache.c	gitcore::notes_cache	ported (checking an existing cache waits for pretty.c)
+notes-merge.c	gitcore::notes_merge	ported
+builtin/notes.c	gitcore::builtin::notes	partial (merge --commit waits for pretty.c, the editor for git show)

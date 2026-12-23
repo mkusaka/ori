@@ -528,7 +528,7 @@ pub(crate) fn known_hash_algo() -> HashAlgo {
     the_repository().hash_algo_opt().unwrap_or(HashAlgo::Sha1)
 }
 
-fn have_git_dir() -> bool {
+pub(crate) fn have_git_dir() -> bool {
     crate::setup::have_repository() || the_repository().has_git_dir()
 }
 

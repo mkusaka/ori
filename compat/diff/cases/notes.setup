@@ -1,0 +1,65 @@
+git init -q -b main .
+for i in 1 2 3 4 5; do
+	echo $i >f$i
+	git add f$i
+	git commit -q -m "commit $i"
+	git tag c$i
+done
+git notes add -m 'note 5' c5
+git notes add -m 'note 4
+second line' c4
+# Diverged: a changes, adds and removes notes that b changes in other ways.
+git notes --ref a add -m base1 c1
+git notes --ref a add -m base2 c2
+git notes --ref a add -m base3 c3
+git update-ref refs/notes/base refs/notes/a
+git update-ref refs/notes/b refs/notes/a
+git notes --ref a add -f -m 'a1
+common' c1
+git notes --ref a remove c2 2>/dev/null
+git notes --ref a add -m a4 c4
+git notes --ref b add -f -m 'b1
+common' c1
+git notes --ref b add -f -m b2 c2
+git notes --ref b add -f -m b3 c3
+git notes --ref b add -m b5 c5
+git notes --ref c add -m c2 c2
+# Enough notes for directories; most of the objects do not exist.
+perl -MDigest::SHA=sha1_hex -e 'print "'$(git rev-parse c5)' ", sha1_hex($_), "\n" for 1..350' >../many
+git update-ref refs/notes/many refs/notes/commits
+git notes --ref many copy --stdin <../many
+perl -MDigest::SHA=sha1_hex -e 'print sha1_hex($_), "\n" for 1..340' >../most
+# Entries that are not notes
+git rev-parse c5: >../tree
+for n in many few; do
+	test $n = few && git update-ref refs/notes/few refs/notes/commits
+	GIT_INDEX_FILE=../index.$n git read-tree refs/notes/$n
+	for path in README 00/x 12/34/x zz/$(git rev-parse c1) $(git rev-parse c1).x; do
+		GIT_INDEX_FILE=../index.$n git update-index --add --cacheinfo 100644,$(git rev-parse c5:f5),$path
+	done
+	GIT_INDEX_FILE=../index.$n git update-index --add --cacheinfo 120000,$(git rev-parse c5:f5),$(git rev-parse c2)
+	git update-ref refs/notes/odd$n $(git commit-tree -m odd $(GIT_INDEX_FILE=../index.$n git write-tree))
+done
+printf 'x\0y\n\n' | git hash-object -w --stdin >../nul
+printf 'no newline' >../nonl
+printf '\n\n  lines  \n\n\n\nmore\n\n' >../lines
+git update-ref refs/notes/blob HEAD:f1
+git init -q -b main --object-format=sha256 ../sha256
+(
+	cd ../sha256
+	for i in 1 2 3; do
+		echo $i >f
+		git add f
+		git commit -q -m "commit $i"
+		git tag c$i
+	done
+	git notes add -m n2 c2
+	git notes --ref a add -m base c1
+	git update-ref refs/notes/b refs/notes/a
+	git notes --ref a add -f -m a c1
+	git notes --ref b add -f -m b c1
+	git notes --ref b add -m b c3
+	git notes --ref many add -m x c3
+	perl -MDigest::SHA=sha256_hex -e 'print "'$(git rev-parse c3)' ", sha256_hex($_), "\n" for 1..200' >../many256
+	git notes --ref many copy --stdin <../many256
+)

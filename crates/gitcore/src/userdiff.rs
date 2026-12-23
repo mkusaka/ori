@@ -3,10 +3,11 @@
 
 use crate::attr::{AttrValue, StaticAttrCheck};
 use crate::config::{git_config_bool, git_config_string, parse_config_key};
+use crate::notes_cache::NotesCache;
 use crate::read_cache::IndexState;
 use crate::regex::{REG_EXTENDED, REG_ICASE, RegMatch, Regex};
 use crate::repository::Repository;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -36,6 +37,8 @@ pub struct UserdiffDriver {
     word_regex_multi_byte: Option<Vec<u8>>,
     pub textconv: Option<Vec<u8>>,
     pub textconv_want_cache: bool,
+    /// Set by [`userdiff_get_textconv`].
+    pub textconv_cache: OnceCell<Rc<RefCell<NotesCache>>>,
 }
 
 /// Built-in drivers for various languages, sorted by their names: the patterns
@@ -629,12 +632,13 @@ pub fn userdiff_find_by_path(istate: Option<&IndexState>, path: &[u8]) -> Option
     }
 }
 
-/// Returns the driver if it has textconv enabled at all. Dies if the results are
-/// to be cached, since notes-cache.c is not ported.
+/// Returns the driver if it has textconv enabled at all, and prepares the cache
+/// if the results are to be cached.
 pub fn userdiff_get_textconv(r: &'static Repository, driver: &Rc<UserdiffDriver>) -> Option<Rc<UserdiffDriver>> {
-    driver.textconv.as_ref()?;
-    if driver.textconv_want_cache && r.has_git_dir() {
-        die!("not ported: caching the results of textconv");
+    let textconv = driver.textconv.as_ref()?;
+    if driver.textconv_want_cache && driver.textconv_cache.get().is_none() && r.has_git_dir() {
+        let cache = NotesCache::new(r, &[b"textconv/", driver.name.as_slice()].concat(), textconv);
+        _ = driver.textconv_cache.set(Rc::new(RefCell::new(cache)));
     }
     Some(driver.clone())
 }
