@@ -404,7 +404,7 @@ impl FetchPack {
         orig_refs: &[RefPtr],
         sought: &mut [RefPtr],
         si: &ShallowInfo,
-        pack_lockfiles: Option<&mut StringList>,
+        pack_lockfiles: Option<&mut StringList<Tempfile>>,
     ) -> RefList {
         let repo = the_repository();
         let mut refs = copy_ref_list(orig_refs);

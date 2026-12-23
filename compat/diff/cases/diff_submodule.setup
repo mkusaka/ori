@@ -1,0 +1,32 @@
+# A superproject whose submodule moved forward, backward and sideways.
+git config --global protocol.file.allow always
+git init -q -b main ../sub
+sub() { git -C ../sub "$@"; }
+c() { echo "$1" >>../sub/"$1"; sub add .; sub commit -q -m "$1"; }
+c one
+c two
+sub branch side
+c three
+c four
+sub checkout -q side
+c left
+sub checkout -q -b topic main~1
+c topic
+sub checkout -q main
+sub merge -q --no-ff -m 'merge topic' topic
+c last
+git init -q -b main .
+echo file >file
+git add file
+git commit -q -m base
+git submodule --quiet add "$PWD/../sub" sm
+at() { git -C sm checkout -q "$1"; git add sm; git commit -q -m "$1"; git tag "$2"; }
+at origin/main~3 s1
+at origin/main s2
+at origin/side s3
+at origin/main~2 s4
+git -C sm config user.name x
+git rm -q --cached sm
+git commit -q -m deleted
+git tag s5
+git add sm

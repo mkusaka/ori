@@ -35,6 +35,7 @@ use crate::sideband::sideband_apply_url_config;
 use crate::stdio;
 use crate::string_list::StringList;
 use crate::submodule::{PushRemote, find_unpushed_submodules, push_unpushed_submodules};
+use crate::tempfile::Tempfile;
 use crate::trace2;
 use crate::transport_helper::HelperData;
 use crate::url::{is_url, is_urlschemechar, url_is_local_not_ssh};
@@ -210,7 +211,8 @@ pub struct Transport {
     /// These strings will be passed to the remote side on each command request, if
     /// both sides support the server-option capability.
     pub server_options: Option<StringList>,
-    pub pack_lockfiles: StringList,
+    /// Registered for removal at exit until they are unlocked.
+    pub pack_lockfiles: StringList<Tempfile>,
     pub verbose: i32,
     /// Transports should not set this directly, and should use this value without
     /// having to check isatty(2), -q/--quiet (verbose < 0), etc. - checking has
@@ -744,6 +746,7 @@ impl Transport {
             negotiation_restrict_tips: options.negotiation_restrict_tips.clone(),
             negotiation_include_tips: options.negotiation_include_tips.clone(),
             reject_shallow_remote: options.reject_shallow,
+            unlock_at_exit: true,
             ..Default::default()
         };
         // `fetch_pack()` drops duplicates.
@@ -1043,10 +1046,16 @@ impl Transport {
 
     /// `transport_unlock_pack()`: unlocks all packfiles locked by the transport.
     pub fn unlock_pack(&mut self) {
-        for lockfile in self.pack_lockfiles.strings() {
-            unlink_or_warn(lockfile);
+        for lockfile in std::mem::take(&mut self.pack_lockfiles).items {
+            match lockfile.util {
+                Some(mut registered) => {
+                    registered.delete();
+                }
+                None => {
+                    unlink_or_warn(&lockfile.string);
+                }
+            }
         }
-        self.pack_lockfiles.clear();
     }
 
     /// `transport_disconnect()`

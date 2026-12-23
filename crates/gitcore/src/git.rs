@@ -3,16 +3,17 @@
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
     apply, archive, bisect, blame, branch, bugreport, bundle, cat_file, check_mailmap, check_ref_format,
-    checkout_index, checkout_worker, column, commit, commit_graph, commit_tree, config, count_objects, credential,
-    credential_cache, credential_cache_daemon, credential_store, diagnose, diff, diff_files, diff_index, diff_pairs,
-    diff_tree, difftool, fmt_merge_msg, for_each_ref, for_each_repo, fsck, fsmonitor_daemon, gc, get_tar_commit_id,
-    grep, hash_object, help as help_cmd, hook, index_pack, init_db, interpret_trailers, last_modified, log, ls_files,
-    ls_tree, mailinfo, mailsplit, merge_base, merge_file, merge_index, merge_ours, merge_recursive, merge_tree, mktag,
-    mktree, multi_pack_index, name_rev, notes, pack_objects, pack_redundant, pack_refs, patch_id, prune, prune_packed,
-    range_diff, read_tree, rebase, receive_pack, reflog, refs, repack, replace, rerere, rev_list, rev_parse, revert,
-    shortlog, show_index, show_ref, stripspace, symbolic_ref, tag, unpack_file, unpack_objects, update_index,
-    update_ref, update_server_info, upload_archive, upload_pack, url_parse, var, verify_commit, verify_pack,
-    verify_tag, write_tree,
+    checkout_index, checkout_worker, clone, column, commit, commit_graph, commit_tree, config, count_objects,
+    credential, credential_cache, credential_cache_daemon, credential_store, diagnose, diff, diff_files, diff_index,
+    diff_pairs, diff_tree, difftool, fetch, fetch_pack, fmt_merge_msg, for_each_ref, for_each_repo, fsck,
+    fsmonitor_daemon, gc, get_tar_commit_id, grep, hash_object, help as help_cmd, hook, index_pack, init_db,
+    interpret_trailers, last_modified, log, ls_files, ls_remote, ls_tree, mailinfo, mailsplit, merge, merge_base,
+    merge_file, merge_index, merge_ours, merge_recursive, merge_tree, mktag, mktree, multi_pack_index, name_rev, notes,
+    pack_objects, pack_redundant, pack_refs, patch_id, prune, prune_packed, pull, push, range_diff, read_tree, rebase,
+    receive_pack, reflog, refs, remote, remote_ext, remote_fd, repack, replace, rerere, rev_list, rev_parse, revert,
+    send_pack, shortlog, show_index, show_ref, stripspace, symbolic_ref, tag, unpack_file, unpack_objects,
+    update_index, update_ref, update_server_info, upload_archive, upload_pack, url_parse, var, verify_commit,
+    verify_pack, verify_tag, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -416,7 +417,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("cherry", Some(log::cmd_cherry), RUN_SETUP),
     cmd("cherry-pick", Some(revert::cmd_cherry_pick), RUN_SETUP | NEED_WORK_TREE),
     cmd("clean", None, RUN_SETUP | NEED_WORK_TREE),
-    cmd("clone", None, 0),
+    cmd("clone", Some(clone::cmd_clone), 0),
     cmd("column", Some(column::cmd_column), RUN_SETUP_GENTLY),
     cmd("commit", Some(commit::cmd_commit), RUN_SETUP | NEED_WORK_TREE),
     cmd("commit-graph", Some(commit_graph::cmd_commit_graph), RUN_SETUP),
@@ -437,8 +438,8 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("difftool", Some(difftool::cmd_difftool), RUN_SETUP_GENTLY),
     cmd("fast-export", None, RUN_SETUP),
     cmd("fast-import", None, RUN_SETUP),
-    cmd("fetch", None, RUN_SETUP),
-    cmd("fetch-pack", None, RUN_SETUP | NO_PARSEOPT),
+    cmd("fetch", Some(fetch::cmd_fetch), RUN_SETUP),
+    cmd("fetch-pack", Some(fetch_pack::cmd_fetch_pack), RUN_SETUP | NO_PARSEOPT),
     cmd("fmt-merge-msg", Some(fmt_merge_msg::cmd_fmt_merge_msg), RUN_SETUP),
     cmd("for-each-ref", Some(for_each_ref::cmd_for_each_ref), RUN_SETUP),
     cmd("for-each-repo", Some(for_each_repo::cmd_for_each_repo), RUN_SETUP_GENTLY),
@@ -461,12 +462,12 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("last-modified", Some(last_modified::cmd_last_modified), RUN_SETUP),
     cmd("log", Some(log::cmd_log), RUN_SETUP),
     cmd("ls-files", Some(ls_files::cmd_ls_files), RUN_SETUP),
-    cmd("ls-remote", None, RUN_SETUP_GENTLY),
+    cmd("ls-remote", Some(ls_remote::cmd_ls_remote), RUN_SETUP_GENTLY),
     cmd("ls-tree", Some(ls_tree::cmd_ls_tree), RUN_SETUP),
     cmd("mailinfo", Some(mailinfo::cmd_mailinfo), RUN_SETUP_GENTLY),
     cmd("mailsplit", Some(mailsplit::cmd_mailsplit), NO_PARSEOPT),
     cmd("maintenance", Some(gc::cmd_maintenance), RUN_SETUP),
-    cmd("merge", None, RUN_SETUP | NEED_WORK_TREE),
+    cmd("merge", Some(merge::cmd_merge), RUN_SETUP | NEED_WORK_TREE),
     cmd("merge-base", Some(merge_base::cmd_merge_base), RUN_SETUP),
     cmd("merge-file", Some(merge_file::cmd_merge_file), RUN_SETUP_GENTLY),
     cmd("merge-index", Some(merge_index::cmd_merge_index), RUN_SETUP | NO_PARSEOPT),
@@ -489,17 +490,17 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("pickaxe", Some(blame::cmd_blame), RUN_SETUP),
     cmd("prune", Some(prune::cmd_prune), RUN_SETUP),
     cmd("prune-packed", Some(prune_packed::cmd_prune_packed), RUN_SETUP),
-    cmd("pull", None, RUN_SETUP | NEED_WORK_TREE),
-    cmd("push", None, RUN_SETUP),
+    cmd("pull", Some(pull::cmd_pull), RUN_SETUP | NEED_WORK_TREE),
+    cmd("push", Some(push::cmd_push), RUN_SETUP),
     cmd("range-diff", Some(range_diff::cmd_range_diff), RUN_SETUP | USE_PAGER),
     cmd("read-tree", Some(read_tree::cmd_read_tree), RUN_SETUP),
     cmd("rebase", Some(rebase::cmd_rebase), RUN_SETUP | NEED_WORK_TREE),
     cmd("receive-pack", Some(receive_pack::cmd_receive_pack), 0),
     cmd("reflog", Some(reflog::cmd_reflog), RUN_SETUP),
     cmd("refs", Some(refs::cmd_refs), RUN_SETUP),
-    cmd("remote", None, RUN_SETUP),
-    cmd("remote-ext", None, NO_PARSEOPT),
-    cmd("remote-fd", None, NO_PARSEOPT),
+    cmd("remote", Some(remote::cmd_remote), RUN_SETUP),
+    cmd("remote-ext", Some(remote_ext::cmd_remote_ext), NO_PARSEOPT),
+    cmd("remote-fd", Some(remote_fd::cmd_remote_fd), NO_PARSEOPT),
     cmd("repack", Some(repack::cmd_repack), RUN_SETUP),
     cmd("replace", Some(replace::cmd_replace), RUN_SETUP),
     cmd("replay", None, RUN_SETUP),
@@ -511,7 +512,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("rev-parse", Some(rev_parse::cmd_rev_parse), NO_PARSEOPT),
     cmd("revert", Some(revert::cmd_revert), RUN_SETUP | NEED_WORK_TREE),
     cmd("rm", None, RUN_SETUP),
-    cmd("send-pack", None, RUN_SETUP),
+    cmd("send-pack", Some(send_pack::cmd_send_pack), RUN_SETUP),
     cmd("shortlog", Some(shortlog::cmd_shortlog), RUN_SETUP_GENTLY | USE_PAGER),
     cmd("show", Some(log::cmd_show), RUN_SETUP),
     cmd("show-branch", None, RUN_SETUP),
@@ -547,6 +548,14 @@ static COMMANDS: &[CmdStruct] = &[
 
 fn get_builtin(s: &[u8]) -> Option<&'static CmdStruct> {
     COMMANDS.iter().find(|p| p.cmd.as_bytes() == s)
+}
+
+/// Calls the function of another builtin command.
+pub fn call_builtin(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: &'static Repository) -> i32 {
+    let Some(func) = get_builtin(&args[0]).and_then(|p| p.func) else {
+        die!("not ported: git {}", b(&args[0]));
+    };
+    func(args, prefix, Some(repo))
 }
 
 pub fn is_builtin(s: &[u8]) -> bool {

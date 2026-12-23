@@ -401,7 +401,7 @@ impl FetchPack {
         orig_refs: &[RefPtr],
         sought: &mut [RefPtr],
         si: &mut ShallowInfo,
-        mut pack_lockfiles: Option<&mut StringList>,
+        mut pack_lockfiles: Option<&mut StringList<Tempfile>>,
     ) -> RefList {
         let repo = the_repository();
         let mut refs = copy_ref_list(orig_refs);
@@ -484,7 +484,7 @@ impl FetchPack {
             for line in &packfile_uris {
                 let keep = fetch_packfile_uri(line, &index_pack_args, &mut fsck_options.gitmodules_found);
                 if let (Some(keep), Some(pack_lockfiles)) = (keep, &mut pack_lockfiles) {
-                    pack_lockfiles.append(keep);
+                    super::append_lockfile(pack_lockfiles, keep, args);
                 }
             }
             trace2::region_leave("fetch-pack", "packfile-uris", Some(repo));

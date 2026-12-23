@@ -172,6 +172,28 @@ impl RemoteState {
         self.initialized.set(false);
     }
 
+    /// Leaves an empty state behind.
+    pub fn take(&self) -> RemoteState {
+        let state = RemoteState::default();
+        state.swap(self);
+        state
+    }
+
+    pub fn replace(&self, state: RemoteState) {
+        self.swap(&state);
+    }
+
+    fn swap(&self, other: &RemoteState) {
+        self.remotes.swap(&other.remotes);
+        self.remotes_by_name.swap(&other.remotes_by_name);
+        self.branches.swap(&other.branches);
+        self.current_branch.swap(&other.current_branch);
+        self.pushremote_name.swap(&other.pushremote_name);
+        self.rewrites.swap(&other.rewrites);
+        self.rewrites_push.swap(&other.rewrites_push);
+        self.initialized.swap(&other.initialized);
+    }
+
     fn add_pushurl_alias(&self, remote: &Remote, url: &[u8]) {
         if let Some(alias) = alias_url(url, &self.rewrites_push) {
             add_or_clear(&remote.pushurl, &alias);

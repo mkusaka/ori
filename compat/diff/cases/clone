@@ -1,0 +1,152 @@
+git clone
+git clone -h
+git clone a b c
+git clone --none ../up
+git clone ../missing
+git clone ''
+git clone ../up ../full
+git clone -u ../server/git-upload-pack ../up
+git clone -u ../server/git-upload-pack ../up x
+git clone -u ../server/git-upload-pack ../up x/y/z
+git clone -u ../server/git-upload-pack ../up/ ../dir
+git clone -u ../server/git-upload-pack ../up/.git x
+git clone -v -u ../server/git-upload-pack ../up x
+git clone -q -u ../server/git-upload-pack ../up x
+git clone -u ../server/git-upload-pack ../bare
+git clone -u ../server/git-upload-pack ../bare x; cd x; git status 2>&1
+git clone --upload-pack=../server/git-upload-pack "file://$(cd ../up; pwd)" x
+git clone -u ../server/git-upload-pack "file://$(cd ../up; pwd)"
+git clone --no-local -u ../server/git-upload-pack ../up x
+git clone -l -u ../server/git-upload-pack ../up x
+git clone -l -u ../server/git-upload-pack "file://$(cd ../up; pwd)" x
+git clone --no-hardlinks -u ../server/git-upload-pack ../up x
+git clone -s -u ../server/git-upload-pack ../up x; cat x/.git/objects/info/alternates
+git clone -s -u ../server/git-upload-pack ../shared x; cat x/.git/objects/info/alternates
+git clone -u ../server/git-upload-pack ../shared x; cat x/.git/objects/info/alternates
+echo ../../../up/.git/objects >../shared/.git/objects/info/alternates; git clone -u ../server/git-upload-pack ../shared x; cat x/.git/objects/info/alternates
+git clone -u ../server/git-upload-pack ../up x; find ../up/.git/objects -type f -links 2 | wc -l
+git clone --bare -u ../server/git-upload-pack ../up
+git clone --bare -u ../server/git-upload-pack ../up x.git
+git clone --mirror -u ../server/git-upload-pack ../up
+git clone --bare --separate-git-dir=y ../up x
+git clone --naked -u ../server/git-upload-pack ../up
+git clone -n -u ../server/git-upload-pack ../up x
+git clone -o up -u ../server/git-upload-pack ../up x
+git clone -o 'a..b' -u ../server/git-upload-pack ../up x
+git clone -o '' -u ../server/git-upload-pack ../up x
+git -c clone.defaultRemoteName=conf clone -u ../server/git-upload-pack ../up x
+git -c clone.defaultRemoteName clone -u ../server/git-upload-pack ../up x
+git clone --template=../template -u ../server/git-upload-pack ../up x
+git clone --template= -u ../server/git-upload-pack ../up x
+git clone --template=../none -u ../server/git-upload-pack ../up x
+git clone -b topic -u ../server/git-upload-pack ../up x
+git clone -b v1 -u ../server/git-upload-pack ../up x
+git clone -b light -u ../server/git-upload-pack ../up x
+git -c advice.detachedHead=false clone -b light -u ../server/git-upload-pack ../up x
+git clone -b none -u ../server/git-upload-pack ../up x
+git clone -b none -u ../server/git-upload-pack ../up ../dir; ls -A ../dir
+git clone --single-branch -u ../server/git-upload-pack ../up x
+git clone --single-branch -b topic -u ../server/git-upload-pack ../up x
+git clone --single-branch -b v1 -u ../server/git-upload-pack ../up x
+git clone --single-branch --bare -u ../server/git-upload-pack ../up x
+git clone --single-branch --mirror -u ../server/git-upload-pack ../up x
+git clone --single-branch --no-tags -u ../server/git-upload-pack ../up x
+git clone --single-branch --no-local -u ../server/git-upload-pack ../up x
+git clone --no-tags -u ../server/git-upload-pack ../up x
+git clone --revision=refs/heads/topic -u ../server/git-upload-pack ../up x
+git clone --revision=refs/hidden/one -u ../server/git-upload-pack ../up x
+git clone --revision=v1 -u ../server/git-upload-pack ../up x
+git clone --revision=refs/tags/v1 --bare -u ../server/git-upload-pack ../up x
+git clone --revision=$(git -C ../up show-ref --hash refs/heads/side) -u ../server/git-upload-pack ../up x
+git clone --revision=none -u ../server/git-upload-pack ../up x
+git clone --revision=main -b main -u ../server/git-upload-pack ../up x
+git clone --revision=main --mirror -u ../server/git-upload-pack ../up x
+git clone --revision=refs/heads/main --depth=1 --no-local -u ../server/git-upload-pack ../up x
+git clone --depth=1 -u ../server/git-upload-pack ../up x
+git clone --depth=1 --no-local -u ../server/git-upload-pack ../up x; cat x/.git/shallow
+git clone --depth=1 --no-single-branch --no-local -u ../server/git-upload-pack ../up x; cat x/.git/shallow
+git clone --depth=2 -b side --no-local -u ../server/git-upload-pack ../up x
+git clone --depth=0 --no-local -u ../server/git-upload-pack ../up x
+git clone --depth=x --no-local -u ../server/git-upload-pack ../up x
+git clone --shallow-since=2000-01-01 --no-local -u ../server/git-upload-pack ../up x
+git clone --shallow-since=2100-01-01 --no-local -u ../server/git-upload-pack ../up x
+git clone --shallow-exclude=refs/heads/topic --no-local -u ../server/git-upload-pack ../up x; cat x/.git/shallow
+git clone --shallow-exclude=main --shallow-since=2000-01-01 -u ../server/git-upload-pack ../up x
+git clone -u ../server/git-upload-pack ../shallow x
+git clone -l -u ../server/git-upload-pack ../shallow x
+git clone --reject-shallow -u ../server/git-upload-pack ../shallow x
+git clone --reject-shallow --no-local -u ../server/git-upload-pack ../shallow x
+git -c clone.rejectShallow=true clone -u ../server/git-upload-pack ../shallow x
+git -c clone.rejectShallow=true clone --no-reject-shallow -u ../server/git-upload-pack ../shallow x
+git clone -u ../server/git-upload-pack ../empty x
+git clone --bare -u ../server/git-upload-pack ../empty x
+git -c init.defaultBranch=other -c protocol.version=0 clone -u ../server/git-upload-pack ../empty x
+git clone -b main -u ../server/git-upload-pack ../empty x
+git clone --depth=1 --no-local -u ../server/git-upload-pack ../empty x
+git -C ../up symbolic-ref HEAD refs/heads/none; git clone -u ../server/git-upload-pack ../up x
+git -C ../up symbolic-ref HEAD refs/heads/none; git -c init.defaultBranch=topic -c protocol.version=0 clone -u ../server/git-upload-pack ../up x
+git -C ../up symbolic-ref HEAD refs/heads/none; git clone --single-branch -u ../server/git-upload-pack ../up x
+git -C ../up update-ref --no-deref HEAD side~1; git clone -u ../server/git-upload-pack ../up x
+git -C ../up update-ref --no-deref HEAD side~1; git clone --bare -u ../server/git-upload-pack ../up x
+git -C ../up update-ref --no-deref HEAD side~1; git clone --single-branch -u ../server/git-upload-pack ../up x
+git -c protocol.version=0 clone -u ../server/git-upload-pack ../up x
+git -c protocol.version=0 clone --no-local -u ../server/git-upload-pack ../up x
+git -c protocol.version=1 clone --no-local -u ../server/git-upload-pack ../up x
+git clone --reference=../bare -u ../server/git-upload-pack ../up x; cat x/.git/objects/info/alternates
+git clone --reference=../bare --no-local -u ../server/git-upload-pack ../up x
+git clone --reference=../none -u ../server/git-upload-pack ../up x
+git clone --reference-if-able=../none --reference-if-able=../bare -u ../server/git-upload-pack ../up x
+git clone --reference=../shallow -u ../server/git-upload-pack ../up x
+git clone --reference=../up/.git -u ../server/git-upload-pack ../bare x
+git clone --reference=../bare --dissociate -q -u ../server/git-upload-pack ../up x; ls x/.git/objects
+git clone --separate-git-dir=y -u ../server/git-upload-pack ../up x; cat x/.git
+git clone --separate-git-dir=../dir -u ../server/git-upload-pack ../up x; cat x/.git
+git clone --separate-git-dir=../full -u ../server/git-upload-pack ../up x
+git clone -c core.x=1 -c user.name=me -u ../server/git-upload-pack ../up x
+git clone -c bogus -u ../server/git-upload-pack ../up x
+git clone -c core.bool -u ../server/git-upload-pack ../up x
+git clone -c 'remote.origin.fetch=+refs/hidden/*:refs/remotes/origin/hidden/*' --no-local -u ../server/git-upload-pack ../up x
+git clone -c clone.defaultRemoteName=late -u ../server/git-upload-pack ../up x
+git clone -c submodule.recurse=true -u ../server/git-upload-pack ../up x
+git clone --ref-storage-format=reftable -u ../server/git-upload-pack ../up x
+git clone --ref-format=files -u ../server/git-upload-pack ../up x
+git clone --ref-storage-format=bogus ../up x
+git clone --object-storage-format=files -u ../server/git-upload-pack ../up x
+git clone --object-storage-format=bogus ../up x
+git clone --filter=blob:none -u ../server/git-upload-pack ../up x
+git clone --filter=blob:none -n --no-local -u ../server/git-upload-pack ../up x
+git clone --filter=blob:none --bare --no-local -u ../server/git-upload-pack ../up x
+git clone --filter=tree:0 --bare --no-local -u ../server/git-upload-pack ../up x
+git clone --filter=blob:limit=1k --no-local -u ../server/git-upload-pack ../up x
+git clone --filter=auto --bare --no-local -u ../server/git-upload-pack ../up x
+git clone --filter=bogus --no-local ../up x
+git clone --also-filter-submodules -u ../server/git-upload-pack ../up x
+git clone --also-filter-submodules --filter=blob:none -u ../server/git-upload-pack ../up x
+git clone --bundle-uri=../x --depth=1 ../up x
+git clone --bundle-uri=../none --bare -u ../server/git-upload-pack ../up x
+git clone --server-option=a -u ../server/git-upload-pack ../up x
+git -c protocol.version=0 clone --server-option=a -u ../server/git-upload-pack ../up x
+GIT_WORK_TREE=w git clone -u ../server/git-upload-pack ../up x
+GIT_WORK_TREE=../dir git clone -u ../server/git-upload-pack ../up x
+GIT_DEFAULT_HASH=sha256 git clone -u ../server/git-upload-pack ../up x
+GIT_DEFAULT_HASH=sha1 git clone -u ../server/git-upload-pack ../up x
+git clone --upload-pack=false ../up x
+git clone --upload-pack=false ../up ../dir; ls -A ../dir
+git clone --upload-pack=false --bare ../up x
+git clone --upload-pack=false --separate-git-dir=y ../up x; ls -A
+echo bad >../up/.git/HEAD; git clone -u ../server/git-upload-pack ../up x
+rm -rf ../up/.git/objects/??; git clone --no-local -u ../server/git-upload-pack ../up x
+rm -rf ../up/.git/objects/??; git clone -u ../server/git-upload-pack ../up x
+ln -s x ../up/.git/objects/link; git clone -u ../server/git-upload-pack ../up x
+mv ../up/.git/objects ../objects; ln -s ../../objects ../up/.git/objects; git clone -u ../server/git-upload-pack ../up x
+mkdir -p ../t/hooks; printf '#!/bin/sh\necho "$@" $GIT_DIR\n' >../t/hooks/post-checkout; chmod +x ../t/hooks/post-checkout; git clone --template=../t -u ../server/git-upload-pack ../up x
+mkdir -p ../t/hooks; printf '#!/bin/sh\nexit 3\n' >../t/hooks/post-checkout; chmod +x ../t/hooks/post-checkout; git clone --template=../t -u ../server/git-upload-pack ../up x
+mkdir -p ../t/hooks; printf '#!/bin/sh\nexit 1\n' >../t/hooks/reference-transaction; chmod +x ../t/hooks/reference-transaction; git clone --template=../t -u ../server/git-upload-pack ../up x; ls -A
+GIT_SSH_COMMAND='echo >&2' git clone host:path/x.git
+GIT_SSH_COMMAND='echo >&2' git clone --bare ssh://user:pass@host:22/path/x
+git clone bogus::x
+git clone x:
+git clone /
+git -C .. clone -u server/git-upload-pack up x
+git clone -4 -u ../server/git-upload-pack ../up x
+git clone --progress --no-local -q -u ../server/git-upload-pack ../up x

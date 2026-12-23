@@ -182,6 +182,7 @@ pub mod quote;
 pub mod range_diff;
 pub mod reachable;
 pub mod read_cache;
+pub mod rebase;
 pub mod rebase_interactive;
 pub mod ref_filter;
 pub mod reflog;
