@@ -5,6 +5,7 @@ pub mod column;
 pub mod config;
 pub mod diff;
 pub mod get_tar_commit_id;
+pub mod grep;
 pub mod init_db;
 pub mod mailsplit;
 pub mod stripspace;

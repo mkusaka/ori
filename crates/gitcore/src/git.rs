@@ -2,7 +2,7 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    check_ref_format, column, config, diff, get_tar_commit_id, init_db, mailsplit, stripspace, url_parse,
+    check_ref_format, column, config, diff, get_tar_commit_id, grep, init_db, mailsplit, stripspace, url_parse,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -439,7 +439,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("fsmonitor--daemon", None, RUN_SETUP),
     cmd("gc", None, RUN_SETUP),
     cmd("get-tar-commit-id", Some(get_tar_commit_id::cmd_get_tar_commit_id), NO_PARSEOPT),
-    cmd("grep", None, RUN_SETUP_GENTLY),
+    cmd("grep", Some(grep::cmd_grep), RUN_SETUP_GENTLY),
     cmd("hash-object", None, 0),
     cmd("help", None, 0),
     cmd("history", None, RUN_SETUP),

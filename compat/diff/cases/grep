@@ -1,0 +1,83 @@
+# plain and options of the output
+git grep world; echo "=$?"; git grep -n world; echo "=$?"; git grep -n --column world; echo "=$?"; git grep --column -v world -- src; echo "=$?"; git grep -h world; echo "=$?"; git grep -H world -- file; echo "=$?"; git grep -c world; echo "=$?"; git grep -c -h world; echo "=$?"; git grep -l world; echo "=$?"; git grep --name-only world
+git grep -L world; echo "=$?"; git grep -lz world; echo "=$?"; git grep -z -n world; echo "=$?"; git grep -q world; echo "=$?"; git grep -q nothere; echo "=$?"; git grep nothere; echo "=$?"; git grep -o 'w[a-z]*'; echo "=$?"; git grep -o -n --column 'w[a-z]*'; echo "=$?"; git grep -o -v world; echo "=$?"; git grep -o -b world
+git grep -m 1 -n x; echo "=$?"; git grep -m 0 world; echo "=$?"; git grep -m -1 world; echo "=$?"; git grep -m1 -v -n x -- numbers sub; echo "=$?"; git grep --heading --break -n world; echo "=$?"; git grep --break -A1 world; echo "=$?"; git grep --heading -c world; echo "=$?"; git grep --no-heading --no-break world
+# context
+git grep -n -C1 world; echo "=$?"; git grep -n -1 world; echo "=$?"; git grep -n -A2 -B1 three; echo "=$?"; git grep -n -A2 -e two -e five; echo "=$?"; git grep -n -B3 -A0 -e two -e five -e nine; echo "=$?"; git grep -n -C 100 five -- numbers; echo "=$?"; git grep -n -C five -- numbers; echo "=$?"; git grep -n --context=x five -- numbers; echo "=$?"; git grep -n -C-1 five -- numbers; echo "=$?"; git grep -n -12 five -- numbers
+git grep -n -A1 --max-count=1 e -- numbers; echo "=$?"; git grep -n -A3 -m1 e -- numbers; echo "=$?"; git grep -C1 --no-context five; echo "=$?"; git grep -A-1 five; echo "=$?"; git grep -n -v -A1 -e t -e o -- numbers; echo "=$?"; git grep -p -n world; echo "=$?"; git grep -p -n -C1 return; echo "=$?"; git grep -W -n return; echo "=$?"; git grep -W -n Hello; echo "=$?"; git grep -W -n world -- src
+git grep -W -n -v printf -- src/hello.c; echo "=$?"; git grep -W -p -B2 -n y; echo "=$?"; git grep -W -n world -- a.py; echo "=$?"; git grep -p -n return -- a.py; echo "=$?"; git grep -W -n ' ' -- blank
+# patterns
+git grep -n mmap; echo "=$?"; git grep -n -w mmap; echo "=$?"; git grep -n -w -e 'x*' -- sub; echo "=$?"; git grep -n -w '\(^\|x\)x*' -- sub; echo "=$?"; git grep -w -o -n x; echo "=$?"; git grep -i -n HELLO; echo "=$?"; git grep -i -w -n HELLO; echo "=$?"; git grep -F '(a) [b]'; echo "=$?"; git grep -F -i '(A) [B]'; echo "=$?"; git grep -F 'a.b'
+git grep 'a.b'; echo "=$?"; git grep -F '\d'; echo "=$?"; git grep -F 'a\E.b'; echo "=$?"; git grep -G 'a\|z'; echo "=$?"; git grep -E 'a|z' -- sub; echo "=$?"; git grep -E 'a{2}|(b)' -- sub; echo "=$?"; git grep -E '('; echo "=$?"; git grep -G '\('; echo "=$?"; git grep '\{1'; echo "=$?"; git grep '[' -- sub
+git grep -E '*' -- sub; echo "=$?"; git grep -P '\d'; echo "=$?"; git grep -P '(?<=foo )mmap'; echo "=$?"; git grep -P '(?i)hello'; echo "=$?"; git grep -P '(*NO_JIT)hello|mmap'; echo "=$?"; git grep -P '('; echo "=$?"; git grep -P '[z'; echo "=$?"; git grep -P '^\s*$' -- blank src; echo "=$?"; git grep -P -o '\w+(?=\.)'; echo "=$?"; git grep '(*NO_JIT)mmap'
+git grep -P -n '^$'; echo "=$?"; git grep -n '^$'; echo "=$?"; git grep -c '$'; echo "=$?"; git grep -c ''; echo "=$?"; git grep -n -e ''; echo "=$?"; git grep '^*' -- sub; echo "=$?"; git grep -e world -e mmap
+git grep "$(printf 'world\nmmap')"; echo "=$?"; git grep -n "$(printf 'three\n\nfive')" -- numbers
+git grep -f patterns; echo "=$?"; git grep -n -f patterns -e nine; echo "=$?"; git grep -f nulpattern; echo "=$?"; git grep -P -f nulpattern; echo "=$?"; git grep -f nosuchfile; echo "=$?"; git grep -f ''; echo "=$?"; git grep -f - <patterns
+(cd sub && git grep -f ../patterns)
+git grep -E -G '\(a\|b)'; echo "=$?"; git grep -P -E 'a|b' -- sub; echo "=$?"; git grep -P --no-perl-regexp 'a|b' -- sub
+# expressions
+git grep -n -e world --and -e Hello; echo "=$?"; git grep -n -e world --and --not -e Hello; echo "=$?"; git grep -n --not -e o -- numbers; echo "=$?"; git grep -n -e t --and \( -e w -e h \) -- numbers; echo "=$?"; git grep -n --column -e t --and \( -e w -e h \) -- numbers; echo "=$?"; git grep -n --column --not \( --not -e i --or --not -e e \) -- numbers; echo "=$?"; git grep -n --column --not \( -e i --and -e e \) -- numbers; echo "=$?"; git grep -n --column -v --not -e e -- numbers; echo "=$?"; git grep -n --column -v -e e -- numbers; echo "=$?"; git grep -n -e i --or -e x -- numbers
+git grep --all-match -e world -e mmap; echo "=$?"; git grep --all-match -e world -e mmap -l; echo "=$?"; git grep --all-match -n -e world --or -e mmap --and -e foo; echo "=$?"; git grep --all-match -v -n -e world -e mmap; echo "=$?"; git grep --all-match world; echo "=$?"; git grep -e a --and; echo "=$?"; git grep --and -e a; echo "=$?"; git grep --not; echo "=$?"; git grep --not --and; echo "=$?"; git grep -e a --not
+git grep \( -e a; echo "=$?"; git grep -e a \); echo "=$?"; git grep \( \); echo "=$?"; git grep \( -e a \) \( -e b \) -- numbers; echo "=$?"; git grep --not \) -e a
+# types of files
+git grep mmap -- bin; echo "=$?"; git grep -a mmap -- bin; echo "=$?"; git grep --text -n mmap -- bin; echo "=$?"; git grep -I mmap; echo "=$?"; git grep -I -a mmap; echo "=$?"; git grep -a -I mmap; echo "=$?"; git grep -c mmap -- bin; echo "=$?"; git grep -l mmap -- bin; echo "=$?"; git grep -v -n mmap -- bin; echo "=$?"; git grep --color=always mmap -- bin
+git grep world -- x.conv x.nobin x.isbin; echo "=$?"; git grep -I world -- x.conv x.nobin x.isbin; echo "=$?"; git -c diff.conv.textconv='tr a-z A-Z <' grep --textconv WORLD; echo "=$?"; git -c diff.conv.textconv='tr a-z A-Z <' grep --textconv WORLD HEAD; echo "=$?"; git -c diff.conv.textconv='tr a-z A-Z <' grep --threads=1 --textconv WORLD HEAD; echo "=$?"; git -c diff.conv.textconv='tr a-z A-Z <' grep WORLD; echo "=$?"; git -c diff.conv.textconv='tr a-z A-Z <' grep --textconv --no-textconv WORLD; echo "=$?"; git -c diff.conv.textconv=false grep --textconv --threads=1 WORLD; echo "=$?"; git -c diff.conv.binary=true grep world -- x.conv; echo "=$?"; git -c diff.conv.xfuncname='^conv' grep -p world -- x.conv
+git -c diff.python.xfuncname="$(printf '!^class\n^ *def.*')" grep -p -n return -- a.py
+# locales
+LC_ALL=C git grep -i -f ../u1; echo "=$?"; LC_ALL=en_US.UTF-8 git grep -i -f ../u1; echo "=$?"; LC_ALL=en_US.UTF-8 git grep -o 'caf.'; echo "=$?"; LC_ALL=C git grep -o 'caf.'; echo "=$?"; LC_ALL=en_US.UTF-8 git grep -P -o 'caf.'; echo "=$?"; LC_ALL=en_US.UTF-8 git grep -P 'bad .'; echo "=$?"; LC_ALL=en_US.UTF-8 git grep -n 'e.d\|b[a]d'; echo "=$?"; LC_ALL=en_US.UTF-8 git grep -E -n 'b[y]te|^e'
+LC_ALL=en_US.UTF-8 git grep -v -n '[b]yte' -- utf8; echo "=$?"; LC_ALL=en_US.UTF-8 git grep -P -i -f ../u2; echo "=$?"; LC_ALL=en_US.UTF-8 git grep -F -i -f ../u3; echo "=$?"; LC_ALL=en_US.UTF-8 git grep -P -f ../u4; echo "=$?"; LC_ALL=en_US.ISO8859-1 git grep -i -f ../u5; echo "=$?"; LC_ALL=ja_JP.eucJP git grep -n '[c]af'
+# colors
+git grep --color=always world; echo "=$?"; git grep --color=always -n --column -p -C1 world; echo "=$?"; git grep --color=always -o -n world; echo "=$?"; git grep --color=always -v -n o -- numbers; echo "=$?"; git grep --color=always -c world; echo "=$?"; git grep --color=always -l world; echo "=$?"; git grep --color=always -z -n world; echo "=$?"; git grep --color=always -W -n -e '[x]' -e y -- a.py; echo "=$?"; git grep --color=always --heading --break -A1 world; echo "=$?"; git grep --color=always -e foo -e foo_mmap -- file
+git grep --color=always -e foo --and -e bar -- file; echo "=$?"; git grep --color=always -w x; echo "=$?"; git grep --color=never world; echo "=$?"; git grep --color=bad world; echo "=$?"; git grep --color=always --no-color world; echo "=$?"; git -c color.ui=always grep world; echo "=$?"; git -c color.grep=always grep world; echo "=$?"; git -c color.grep=always -c color.grep.match='blue ul' grep -n world; echo "=$?"; git -c color.grep=always -c color.grep.matchContext=red -c color.grep.matchSelected=green grep -n -C1 world; echo "=$?"; git -c color.grep=always -c color.grep.context=dim -c color.grep.selected=bold -c color.grep.function=yellow -c color.grep.filename= -c color.grep.linenumber=red -c color.grep.column=blue -c color.grep.separator=reset grep -p -C1 -n --column world
+git -c color.grep.nosuch=red grep world; echo "=$?"; git -c color.grep.match=bogus grep world; echo "=$?"; git -c color.grep.match grep world
+# configuration
+git -c grep.linenumber=true grep world; echo "=$?"; git -c grep.column=true grep world; echo "=$?"; git -c grep.fullname=true grep world
+(cd sub && git -c grep.fullname=true grep world)
+git -c grep.extendedregexp=true grep 'a|z' -- sub; echo "=$?"; git -c grep.extendedregexp=true -c grep.patterntype=basic grep 'a|z' -- sub; echo "=$?"; git -c grep.patterntype=basic grep 'a|z' -- sub; echo "=$?"; git -c grep.patterntype=extended grep 'a|z' -- sub; echo "=$?"; git -c grep.patterntype=fixed grep 'a.b' -- sub; echo "=$?"; git -c grep.patterntype=perl grep '\d'; echo "=$?"; git -c grep.patterntype=default -c grep.extendedregexp grep 'a|z' -- sub; echo "=$?"; git -c grep.patterntype=nosuch grep a; echo "=$?"; git -c grep.patterntype grep a; echo "=$?"; git -c grep.threads=2 grep world
+git -c grep.threads=1 grep world; echo "=$?"; git -c grep.threads=-1 grep world; echo "=$?"; git -c grep.threads=x grep world
+# threads
+git grep --threads=1 -n -C1 world; echo "=$?"; git grep --threads=1 --break --heading -n world; echo "=$?"; git grep --threads=1 -p -n world; echo "=$?"; git grep --threads=1 -W -n world; echo "=$?"; git grep --threads=1 --textconv world; echo "=$?"; git grep --threads=1 -c world HEAD; echo "=$?"; git grep --threads=1 -q world; echo "=$?"; git grep --threads=1 --all-match -e world -e mmap; echo "=$?"; git grep --threads=3 -n world; echo "=$?"; git grep --threads=-3 -n world
+git grep --threads=0 -n world
+# paths
+git grep world -- src sub; echo "=$?"; git grep world src sub; echo "=$?"; git grep world -- '*.c'; echo "=$?"; git grep world -- ':!src'; echo "=$?"; git grep world -- ':(exclude,glob)**/*.c' .; echo "=$?"; git grep world nosuch; echo "=$?"; git grep world -- nosuch; echo "=$?"; git grep nosuch world
+(cd sub && git grep world); echo "=$?"; (cd sub && git grep x .); echo "=$?"; (cd sub && git grep world ..); echo "=$?"; (cd sub && git grep --full-name x); echo "=$?"; (cd sub && git grep --full-name world ..); echo "=$?"; (cd 'odd dir' && git grep world); echo "=$?"; (cd 'odd dir' && git grep -z -l world); echo "=$?"; (cd sub && git grep -z -l world ..)
+(cd sub && git grep -z -l world HEAD -- ..); echo "=$?"; (cd src && git grep -n world HEAD:sub/v)
+git grep --max-depth=0 world; echo "=$?"; git grep --max-depth 1 x; echo "=$?"; git grep --max-depth 0 x -- sub; echo "=$?"; git grep --max-depth 0 x -- sub/deep '*'; echo "=$?"; git grep --max-depth=0 -r x; echo "=$?"; git grep --max-depth=0 --recursive x; echo "=$?"; git grep --max-depth=0 x HEAD; echo "=$?"; git grep --max-depth=0 x HEAD -- sub; echo "=$?"; git grep --max-depth
+# revisions
+git grep world HEAD; echo "=$?"; git grep -n world v1; echo "=$?"; git grep world v1 HEAD; echo "=$?"; git grep world HEAD -- src; echo "=$?"; git grep world HEAD src; echo "=$?"; git grep world HEAD:src; echo "=$?"; git grep world HEAD:src/hello.c; echo "=$?"; git grep -W return HEAD:src/hello.c; echo "=$?"; git grep -p return HEAD:a.py; echo "=$?"; git grep world HEAD^{tree} -- sub
+git grep world v1:sub/v; echo "=$?"; git grep world HEAD: -- sub
+git grep world HEAD nosuch; echo "=$?"; git grep world nosuch HEAD; echo "=$?"; git grep world nosuch -- src; echo "=$?"; git grep world HEAD -- nosuch; echo "=$?"; git grep -c world HEAD; echo "=$?"; git grep -L world HEAD; echo "=$?"; git grep -q world HEAD
+git grep -l world $(cat ../oid.head)
+git grep world HEAD x.isbin -- src; echo "=$?"; git grep -e world HEAD; echo "=$?"; git grep -e HEAD; echo "=$?"; git grep HEAD; echo "=$?"; git grep -- world; echo "=$?"; git grep -- HEAD -- src; echo "=$?"; git grep -e world -- HEAD; echo "=$?"; git grep -h world HEAD -- sub
+echo world >HEAD && git grep world HEAD
+echo world >HEAD && git grep world HEAD --
+# the index and other files
+git grep --cached world; echo "=$?"; git grep --cached -n later; echo "=$?"; git grep --cached world HEAD; echo "=$?"; git grep --untracked world; echo "=$?"; git grep --untracked --exclude-standard world; echo "=$?"; git grep --untracked --no-exclude-standard world; echo "=$?"; git grep --untracked world HEAD; echo "=$?"; git grep --untracked world -- HEAD; echo "=$?"; git grep --untracked world HEAD --; echo "=$?"; git grep --exclude-standard world
+git grep --no-exclude-standard world; echo "=$?"; git grep --no-index world; echo "=$?"; git grep --no-index --exclude-standard world; echo "=$?"; git grep --no-index world -- src; echo "=$?"; git grep --no-index world HEAD; echo "=$?"; git grep --no-index --cached world; echo "=$?"; git grep --untracked --cached world; echo "=$?"; git grep --no-index --untracked --cached world; echo "=$?"; git grep --no-index --recurse-submodules world; echo "=$?"; git grep --untracked --recurse-submodules world
+git grep --recurse-submodules world; echo "=$?"; git -c submodule.recurse=true grep world HEAD
+rm file && git grep mmap
+rm file && ln -s src/hello.c file && git grep mmap
+chmod 0 file && git grep mmap; chmod 644 file
+chmod 0 file && git grep --threads=1 mmap; chmod 644 file
+# damaged and missing objects
+rm -f $(cat ../oid.blob) && git grep --cached mmap
+rm -f $(cat ../oid.blob) && git grep --threads=1 mmap HEAD
+rm -f $(cat ../oid.blob) && git grep --cached -a mmap
+rm -f $(cat ../oid.sub) && git grep --threads=1 mmap HEAD
+rm -f $(cat ../oid.root) && git grep mmap HEAD
+# opening in a pager
+git grep -Oecho world; echo "=$?"; git grep -O'printf "%s\n"' world
+GIT_PAGER='echo pager' git grep -O world
+git grep --open-files-in-pager=echo -i world -- src
+cd sub && git grep -Oecho world ..
+cd sub && git grep -O'pwd; echo' world
+git grep -Oecho world HEAD; echo "=$?"; git grep -Oecho --cached world; echo "=$?"; git grep -Oecho -e a -e b; echo "=$?"; git grep -Oecho --threads=5 world -- src; echo "=$?"; git grep -Oecho nothere; echo "=$?"; git grep -Ofalse world; echo "=$?"; git grep -O'exit 3;' world
+mkdir ../b && printf '#!/bin/sh\necho "$0" "$@" | sed "s,.*/,,"\n' >../b/less && cp ../b/less ../b/vi && chmod +x ../b/* && PATH="$PWD/../b:$PATH" && git grep -Oless world && git grep -Oless -i World && git grep -Ovi world && git grep -O"$PWD/../b/less" 'wor.d' && git grep -Oless -e a -e world
+# no repository
+cd .. && mkdir n && cd n && echo world >f && git grep world
+cd .. && mkdir n && cd n && echo world >f && git grep --no-index world
+cd .. && mkdir n && cd n && echo world >f && git -c grep.fallbackToNoIndex=true grep -n world
+cd .. && mkdir -p n/s && cd n/s && echo world >f && git grep --no-index world ..
+cd .. && mkdir n && cd n && mkdir a b && echo world >a/f && echo world >b/f && git grep --no-index world b
+# errors
+git grep; echo "=$?"; git grep -h; echo "=$?"; git grep --help-all; echo "=$?"; git grep --nosuch; echo "=$?"; git grep -Z; echo "=$?"; git grep --no-and; echo "=$?"; git grep --ext-grep world -- src; echo "=$?"; git grep --no-ext-grep world -- src; echo "=$?"; git grep --no-index --help-all | head -5

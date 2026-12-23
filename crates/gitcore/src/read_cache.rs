@@ -464,7 +464,7 @@ impl IndexState {
             updated_skipworktree: Cell::new(false),
             fsmonitor_has_run_once: Cell::new(false),
             sparse_index: Cell::default(),
-            oid: Cell::new(repo.hash_algo().null_oid()),
+            oid: Cell::new(repo.null_oid()),
             file_stat: Cell::default(),
             untracked: RefCell::default(),
             fsmonitor_last_update: RefCell::default(),

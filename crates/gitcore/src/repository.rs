@@ -3,7 +3,7 @@
 use crate::config::{ConfigSet, git_config_perm};
 use crate::environment::RepoConfigValues;
 use crate::fsmonitor_settings::FsmonitorSettings;
-use crate::hash::HashAlgo;
+use crate::hash::{HashAlgo, ObjectId};
 use crate::hook::HookConfig;
 use crate::lockfile::LockFile;
 use crate::object::ParsedObjectPool;
@@ -263,6 +263,12 @@ impl Repository {
 
     pub fn hash_algo_opt(&self) -> Option<HashAlgo> {
         self.hash_algo.get()
+    }
+
+    /// `null_oid(repo->hash_algo)`: also usable outside a repository, where the
+    /// algorithm is unknown.
+    pub fn null_oid(&self) -> ObjectId {
+        self.hash_algo_opt().unwrap_or(HashAlgo::Sha1).null_oid()
     }
 
     pub fn objects(&self) -> &'static Odb {
