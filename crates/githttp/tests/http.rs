@@ -190,6 +190,12 @@ fn difference(theirs: &str, ours: &str) -> String {
     format!("=== upstream, first run\n{}\n=== ours\n{}", sides[0].join("\n"), sides[1].join("\n"))
 }
 
+impl Outcome {
+    fn is_among(&self, seen: &[(Outcome, usize)]) -> bool {
+        seen.iter().any(|(outcome, _)| outcome == self)
+    }
+}
+
 trait Compare {
     fn compare(&self, case: &Case<'_>) -> Outcome;
     fn compare_fetch(&self, args: &[&str], env: &[(&str, &str)], input: &str) -> Outcome;
@@ -198,7 +204,7 @@ trait Compare {
         args: &[&str],
         env: &[(&str, &str)],
         input: &str,
-        ours: Outcome,
+        ours: &dyn Fn() -> Outcome,
         blocks: usize,
     ) -> Result<Outcome, String>;
     fn run_upstream(
@@ -234,9 +240,9 @@ impl Compare for Test {
     /// compares what they say, ask for and leave behind.
     #[track_caller]
     fn compare_fetch(&self, args: &[&str], env: &[(&str, &str)], input: &str) -> Outcome {
-        let ours = self.fetch(Path::new(HTTP_FETCH), args, env, input);
+        let ours = || self.fetch(Path::new(HTTP_FETCH), args, env, input);
         let blocks = if env.contains(&ONE_REQUEST) { BLOCKS } else { 0 };
-        self.judge(args, env, input, ours, blocks).unwrap_or_else(|message| panic!("{message}"))
+        self.judge(args, env, input, &ours, blocks).unwrap_or_else(|message| panic!("{message}"))
     }
 
     /// Whether upstream does exactly what `ours` did. With one request at a time that
@@ -244,15 +250,17 @@ impl Compare for Test {
     /// that it will need later. How many of them come before it says or does something
     /// else is a matter of time, and differs between runs of upstream, too: see
     /// docs/harness-audit.md. So if there is a difference, one of further runs of
-    /// upstream alone has to be exactly like ours.
+    /// upstream alone has to be exactly like ours, or most of further runs of ours like one of those.
     fn judge(
         &self,
         args: &[&str],
         env: &[(&str, &str)],
         input: &str,
-        ours: Outcome,
+        ours: &dyn Fn() -> Outcome,
         blocks: usize,
     ) -> Result<Outcome, String> {
+        let again = ours;
+        let ours = again();
         let mut seen = Vec::new();
         self.run_upstream(args, env, input, 1, &mut seen);
         if seen[0].0 == ours {
@@ -264,6 +272,15 @@ impl Compare for Test {
                 let (runs, counts) = (1 + block * BLOCK, seen.iter().map(|s| s.1).collect::<Vec<_>>());
                 println!("upstream varies: {args:?}: {counts:?} of {runs} runs, {count} like ours");
                 println!("{}", difference(&seen[0].0.to_string(), &ours.to_string()));
+                return Ok(ours);
+            }
+        }
+        // A right run can be one that is not among those of upstream: on a slow machine, one of
+        // eight is seen for the first time. But most runs of a right program are among them.
+        if blocks > 0 {
+            let known = (0..BLOCK).filter(|_| again().is_among(&seen)).count();
+            println!("ours varies: {args:?}: {known} of {BLOCK} further runs are like one of upstream");
+            if known > BLOCK / 2 {
                 return Ok(ours);
             }
         }
@@ -769,14 +786,14 @@ fn failed_walks_are_told_apart() {
         let args = [&["walk", how, &merge, url][..], &objects.lines().collect::<Vec<_>>()].concat();
         test.fetch(&http_tool(), &args, &[ONE_REQUEST], "")
     };
-    let judge = |ours, blocks| test.judge(&["-v", &merge, url], &[ONE_REQUEST], "", ours, blocks);
-    let usual = judge(walk("as-ours"), BLOCKS).unwrap_or_else(|message| panic!("{message}"));
+    let judge = |how, blocks| test.judge(&["-v", &merge, url], &[ONE_REQUEST], "", &|| walk(how), blocks);
+    let usual = judge("as-ours", BLOCKS).unwrap_or_else(|message| panic!("{message}"));
     for how in ["stop-at-once", "fetch-all"] {
         let outcome = walk(how);
         let count = |outcome: &Outcome| outcome.requests.matches("GET ").count();
         assert_eq!(how == "fetch-all", count(&outcome) > count(&usual), "{outcome}");
         assert_eq!((outcome.code, &outcome.out), (usual.code, &usual.out));
-        assert!(judge(outcome, 1).is_err(), "{how} was not noticed");
+        assert!(judge(how, 1).is_err(), "{how} was not noticed");
     }
 }
 

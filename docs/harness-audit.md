@@ -112,6 +112,10 @@ another server had not varied.
   difference, upstream alone is run again, in blocks of 20 up to 300 times, and one of these runs has
   to be exactly like that of ori. "upstream varies", the counts and the difference are printed then,
   also if the test passes (`.config/nextest.toml`).
+* In the virtual machine for Linux upstream varies far more: 301 runs had 69 outcomes, 38 of them
+  once, so that one of eight right runs is like no other. If the first run of ori is not found, 20
+  further ones follow, of which more than half have to be like one of upstream's. A walker that is
+  wrong in most runs still fails, one that is wrong in fewer would pass; the count is printed.
 * What is left: an outcome that ori has always and upstream in 1 of 100 runs would pass, but be
   printed in every run. One that upstream has in 1 of 1000 runs can fail without a fault of ori.
 * Controls, `failed_walks_are_told_apart`: the walker of ori, changed to stop at once or to fetch
