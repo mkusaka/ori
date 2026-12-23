@@ -54,7 +54,7 @@ def diff(args, scratch):
         traced = [m for m in MISTAKES if m.startswith("processes: ")]
         for (mistake, trace), found, text in pool.map(one, [(None, False), (None, True), *((m, m in traced) for m in MISTAKES)]):
             expected = mistake is not None and mistake not in GAPS
-            where = ", ".join(dict.fromkeys("".join(m) for m in re.findall(r"^  (status|stdout|stderr|file .*|sizes in .*|stdout and stderr in one pipe):$|^  (process) [-+] ", text, re.M)))
+            where = ", ".join(dict.fromkeys("".join(m) for m in re.findall(r"^  (status|stdout|stderr|file .*|sizes in .*|stdout and stderr in one pipe|a process left behind):$|^  (process) [-+] ", text, re.M)))
             yield found == expected, f"diff: {mistake or 'no mistake'}{' with --processes' if trace and not mistake else ''}", (
                 f"found in {where or 'the known difference'}" if found else text if found is None else GAPS.get(mistake, "nothing found"))
 
