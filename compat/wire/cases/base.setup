@@ -1,0 +1,67 @@
+set -e
+git config --global pack.threads 1
+git config --global maintenance.auto false
+git config --global receive.autogc false
+git config --global advice.detachedHead false
+git init -q -b main ../srv; cd ../srv
+mkdir d; seq 1 300 >big; echo a >d/a; git add .; git commit -q -m c0
+for i in 1 2 3; do echo $i >>big; echo $i >d/f$i; git add .; git commit -q -m c$i; done
+git branch side HEAD~2; git tag -a -m annotated v1 HEAD~1; git tag light
+git clone -q --no-local . ../clone; rm -rf ../clone/.git/hooks .git/hooks
+rm -rf ../repo; mv ../clone ../repo
+for i in 4 5 6; do echo $i >>big; echo $i >d/f$i; git add .; git commit -q -m c$i; done
+git checkout -q side; echo side >side; git add side; git commit -q -m side; git tag -a -m two v2; git checkout -q main
+git config uploadpack.allowFilter true; git config uploadpack.allowAnySHA1InWant true
+git config receive.denyCurrentBranch ignore; git config receive.advertisePushOptions true
+git clone -q --bare --no-local . ../bare.git; git -C ../bare.git update-server-info
+git -C ../bare.git config http.receivepack true; git -C ../bare.git config uploadpack.allowFilter true
+rm -rf ../bare.git/hooks
+cd ../repo; git config remote.origin.url ../srv
+git config user.name U; git checkout -q -b mine; for i in 1 2; do echo $i >mine$i; git add .; git commit -q -m mine$i; done
+git checkout -q -b edge main; echo edge >edge; git add .; git commit -q -m edge; git checkout -q mine
+cat >../lib <<'X'
+export WIRE="$PWD/../server" SSH_LOG="$PWD/../ssh.log"
+W=$CASES/../wire.py
+# git in the role of the server
+srv () { if command -v srv-git >/dev/null; then srv-git "$@"; else git "$@"; fi; }
+# Waits for the server, and shows what should not be there.
+settle () {
+	i=0; until test -f "$WIRE.status" || test $((i += 1)) -gt 600; do sleep .1; done
+	test -f "$WIRE.status" || echo "the server did not end"
+	cat "$WIRE.status"
+	left
+}
+left () {
+	find ../*/ ../*/.git/ ! -path '*/worktrees/*' \( -name '*.lock' -o -name 'tmp_*' -o -name '.tmp-*' -o -name 'incoming-*' -o -name 'quarantine*' \) -print 2>/dev/null |
+		sed -E 's/(tmp_[a-z]*_|incoming-).*/\1X/' | sort -u | sed 's/^/left: /'
+	find ../*/ -name 'tmp_*' -type f -exec rm -f {} + 2>/dev/null
+}
+ends () { s=$?; echo "status $s"; settle; }
+# <protocol version> in|out <edit> <other arguments>
+f () { v=$1 d=$2 e=$3; shift 3; git -c protocol.version=$v $o fetch --upload-pack="python3 -I '$W' pipe $d '$e' -- git upload-pack" ../srv "$@"; ends; }
+c () { v=$1 d=$2 e=$3; shift 3; git -c protocol.version=$v $o clone --no-local --upload-pack="python3 -I '$W' pipe $d '$e' -- git upload-pack" "$@" ../srv ../new; ends; }
+p () { v=$1 d=$2 e=$3; shift 3; git -c protocol.version=$v $o push --receive-pack="python3 -I '$W' pipe $d '$e' -- git receive-pack" ../srv "$@"; ends; git -C ../srv for-each-ref; }
+l () { v=$1 d=$2 e=$3; shift 3; git -c protocol.version=$v $o ls-remote --upload-pack="python3 -I '$W' pipe $d '$e' -- git upload-pack" ../srv "$@"; ends; }
+a () { d=$1 e=$2; shift 2; git archive --remote=../srv --exec="python3 -I '$W' pipe $d '$e' -- git upload-archive" "$@" >../out.tar; ends; }
+# An HTTP server for the directory above, with its log at the end.
+port=$((20000 + $(pwd | cksum | cut -d' ' -f1) % 12000)) url=http://127.0.0.1:$port
+web () {
+	while :; do
+		python3 -I "$W" serve $port .. "$@" 2>/dev/null & web=$!
+		while kill -0 $web 2>/dev/null; do test -f ../web.ready && return; sleep .1; done
+		wait $web; sleep 1
+	done
+}
+web_ends () { echo "status $?"; kill $web; wait $web 2>/dev/null; rm -f ../web.ready; left; }
+X
+# Runs the command as sshd does; the options and the host are only noted.
+cat >../ssh <<'X'
+#!/bin/sh
+. "$SSH_LIB"
+printf '%s|' ssh "$@" >>"$SSH_LOG"; echo "version=$GIT_PROTOCOL" >>"$SSH_LOG"
+while :; do case $1 in -G) exit 1 ;; -[pPlo]) shift 2 ;; -*) shift ;; *) break ;; esac; done
+shift; eval "set -- $*"
+case $1 in git) shift ;; git-*) c=${1#git-}; shift; set -- "$c" "$@" ;; *) echo "not allowed: $1" >&2; exit 1 ;; esac
+srv "$@" 2>>"$WIRE.err"
+X
+chmod +x ../ssh
