@@ -136,6 +136,31 @@ fn start(name: &str) -> Option<Test> {
     Some(test)
 }
 
+/// The requests of the walker, without what differs between two runs of upstream.
+/// It asks for several objects at the same time. A handle keeps its Accept-Encoding,
+/// so whether requests for objects and alternates have it depends on which handle
+/// is free.
+fn parallel(requests: &str) -> Vec<String> {
+    let kept = |request: &str| {
+        let path = request.split(' ').nth(1).unwrap_or_default();
+        let varies = path.contains("/objects/") && !path.ends_with("/objects/info/packs");
+        let lines = request.split_inclusive('\n').filter(|l| !varies || !l.starts_with("Accept-Encoding: "));
+        lines.collect()
+    };
+    requests.split_inclusive("\n\n").map(kept).collect()
+}
+
+/// Requests for objects, the first of which is missing: the walker asks for alternates
+/// as soon as it knows of one that is. So upstream's requests for objects come at any
+/// place between HEAD and the packs: they are sorted, after all others in order.
+fn objects_last(requests: &str) -> String {
+    let object =
+        |r: &String| r.split(' ').nth(1).is_some_and(|p| p.contains("/objects/") && !p.contains("/objects/info/"));
+    let (mut objects, others): (Vec<_>, Vec<_>) = parallel(requests).into_iter().partition(object);
+    objects.sort_unstable();
+    others.concat() + &objects.concat()
+}
+
 trait Compare {
     fn compare(&self, case: &Case<'_>) -> Outcome;
     fn compare_fetch(&self, args: &[&str], env: &[(&str, &str)], input: &str) -> Outcome;
@@ -150,7 +175,11 @@ impl Compare for Test {
         theirs.args(["origin", &url]);
         let mut ours = self.command(Path::new(REMOTE_HTTP));
         ours.args(["origin", &url]);
-        let (theirs, ours) = (self.run(theirs, case), self.run(ours, case));
+        let (mut theirs, mut ours) = (self.run(theirs, case), self.run(ours, case));
+        if case.commands.iter().any(|c| c.matches("fetch ").count() > 1) {
+            theirs.requests = objects_last(&theirs.requests);
+            ours.requests = objects_last(&ours.requests);
+        }
         assert!(theirs == ours, "{case:?}\n=== upstream\n{theirs}\n=== ours\n{ours}");
         ours
     }
@@ -194,12 +223,16 @@ impl Compare for Test {
                 }
             }
             files.sort();
+            let mut requests = scrub(&self.server.take_log());
+            if !env.contains(&("GIT_HTTP_MAX_REQUESTS", "1")) {
+                requests = parallel(&requests).concat();
+            }
             Outcome {
                 code: out.status.code(),
                 // Requests run at the same time.
                 out: text(&out.stdout),
                 err: sorted(text(&out.stderr), "\n"),
-                requests: sorted(scrub(&self.server.take_log()), "\n\n"),
+                requests: sorted(requests, "\n\n"),
                 files: files.concat(),
             }
         };
