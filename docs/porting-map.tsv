@@ -114,7 +114,7 @@ odb/streaming.c	gitcore::odb::streaming	ported
 odb/transaction.c	gitcore::odb::transaction	ported
 oid-array.c	gitcore::oid_array	ported
 oidset.c	gitcore::oidset	ported
-oidmap.c	gitcore::oidset	ported
+oidmap.c	gitcore::oidmap	ported
 oidtree.c	gitcore::oidtree	ported
 replace-object.c	gitcore::replace_object	ported
 statinfo.c	gitcore::statinfo	ported
@@ -193,7 +193,7 @@ diffcore-order.c	gitcore::diffcore_order	ported
 diffcore-pickaxe.c	gitcore::diffcore_pickaxe	ported
 diffcore-rename.c	gitcore::diffcore_rename	ported
 diffcore-rotate.c	gitcore::diffcore_rotate	ported
-strmap.c	gitcore::strmap	ported (with the iteration order of hashmap.c)
+strmap.c	gitcore::strmap	ported
 tree-diff.c	gitcore::tree_diff	ported
 read-cache.c	gitcore::read_cache, gitcore::read_cache::disk	ported
 read-cache-ll.h	gitcore::read_cache, gitcore::cache_entry	ported
@@ -462,7 +462,8 @@ builtin/worktree.c	gitcore::builtin::worktree	ported
 builtin/sparse-checkout.c	gitcore::builtin::sparse_checkout	ported
 scalar.c	gitcore::scalar	ported (executable scalar in crates/ori)
 strvec.c	std: Vec<Vec<u8>>	replaced
-hashmap.c	gitcore::strmap	ported where the order of iteration matters; HashMap of the standard library replaces it elsewhere
+hashmap.c	gitcore::hashmap	ported; HashMap of the standard library replaces it where nothing depends on the order, see iteration-order.tsv
+khash.h	gitcore::khash	ported
 mem-pool.c	-	replaced by the ownership of Rust
 stable-qsort.c	std: slice::sort_by	replaced (a stable sort)
 cbtree.c	gitcore::oidtree	replaced (oidtree.c is its only user)

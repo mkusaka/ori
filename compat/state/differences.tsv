@@ -11,11 +11,9 @@
 #   finding               a real difference; it stays in the list of the summary
 # What no rule matches is open.
 *	*	.*	(built from commit: [0-9a-f]{40}|compiler info: .*|OpenSSL: .*|SHA-1: .*|SHA-256: .*|no commit associated with this build)	environment	git version --build-options names the libraries of the build, also in reports of git bugreport and git diagnose
-*	*	.*	(gettext: enabled|libcurl: [\d.]+)	finding	missing in builds before f2871ea; to be removed with the next build
 *	stdout	git --exec-path	/.*/(upstream-install|git)/libexec/git-core	environment	upstream has its prefix compiled in; ori finds it from its own place
 *	stdout	git var GIT_(ATTR|CONFIG)_SYSTEM	/.*/(upstream-install|git)/etc/git(attributes|config)	environment	below the prefix of the installation
-*	*	.*	trace: resolved executable (path|dir).*	environment	as upstream built with RUNTIME_PREFIX
-t0014-*	state	actual\.raw|output	trace: resolved executable (path|dir).*|   cvsserver	environment	the traces of the build with RUNTIME_PREFIX; git help -a, see below
+t0014-*	state	actual\.raw|output	   cvsserver	environment	git help -a, see below
 *	stdout	git help -a.*	   cvsserver	environment	not installed with ori, so that the one of another installation in $PATH is listed
 *	stdout	git help -a --no-verbose	words available|git|commands|in|'.*'|archimport|citool|cvsexportcommit|cvsimport|cvsserver|gui|gui--askpass|gui--askyesno|p4|svn|scalar	environment	lists the installed programs; those out of scope (archimport, cvs*, gui, citool, p4, svn) are missing, and nothing else
 *	state	(.*/)?gpghome/.*	*	environment	written by GnuPG, with the times of the import

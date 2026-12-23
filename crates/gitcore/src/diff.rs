@@ -42,8 +42,8 @@ use crate::regex::Regex;
 use crate::repository::Repository;
 use crate::stdio::Stream;
 use crate::string_list::StringList;
+use crate::strmap::StrMap;
 use std::cell::{RefCell, RefMut};
-use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::sync::MutexGuard;
@@ -463,7 +463,7 @@ pub struct DiffOptions {
     pub color_moved_ws_handling: u64,
 
     pub repo: &'static Repository,
-    pub additional_path_headers: Option<Rc<HashMap<Vec<u8>, StringList>>>,
+    pub additional_path_headers: Option<Rc<StrMap<StringList>>>,
 
     pub no_free: bool,
 

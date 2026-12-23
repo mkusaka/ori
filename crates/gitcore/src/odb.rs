@@ -20,7 +20,7 @@ use crate::object::ObjectType;
 use crate::object_file::hash_object_file;
 use crate::object_file_convert::{convert_object_file, repo_oid_to_algop};
 use crate::oid_array::OidArray;
-use crate::oidset::OidMap;
+use crate::oidmap::OidMap;
 use crate::oidtree::OidPrefix;
 use crate::replace_object::lookup_replace_object;
 use crate::repository::{ObjectStorageFormat, Repository, leak};

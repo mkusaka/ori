@@ -146,7 +146,8 @@ impl Stream {
         done
     }
 
-    fn is_line_buffered(&mut self) -> bool {
+    /// Whether it is a terminal, unless something else was set.
+    pub fn is_line_buffered(&mut self) -> bool {
         let fd = self.fd;
         *self.line_buffered.get_or_insert_with(|| {
             let saved = errno();
@@ -296,6 +297,16 @@ static ATEXIT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 /// Registers a handler to run at exit, in reverse order of registration.
 pub fn atexit(f: fn()) {
     ATEXIT.lock().unwrap_or_else(|e| e.into_inner()).push(f);
+}
+
+/// `abort()`. The one of macOS writes out what is buffered.
+pub fn abort() -> ! {
+    if cfg!(target_os = "macos")
+        && let Ok(mut out) = STDOUT.try_lock()
+    {
+        out.flush();
+    }
+    std::process::abort()
 }
 
 /// Runs exit handlers, flushes standard output and terminates. Starts with

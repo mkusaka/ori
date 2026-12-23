@@ -779,6 +779,7 @@ struct AsyncExit(i32);
 
 thread_local! {
     static ASYNC_FDS: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+    static DYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn in_async() -> bool {
@@ -800,6 +801,11 @@ fn die_async(msg: &[u8]) -> ! {
         async_exit(128);
     }
     stdio::exit(128)
+}
+
+/// Threads die on their own: only a second time in the same one is a recursion.
+fn async_die_is_recursing() -> bool {
+    DYING.replace(true)
 }
 
 /// Dies like a process that got SIGPIPE if `err` is EPIPE.
@@ -867,6 +873,11 @@ pub fn start_async(a: &mut Async, proc_: impl FnOnce(i32, i32) -> i32 + Send + '
             set_cloexec(fd);
         }
     }
+    static MAIN_THREAD_SET: std::sync::Once = std::sync::Once::new();
+    MAIN_THREAD_SET.call_once(|| {
+        usage::set_die_routine(Some(die_async));
+        usage::set_die_is_recursing_routine(async_die_is_recursing);
+    });
     let isolate = a.isolate_sigpipe;
     let body = move || {
         if isolate {
@@ -882,7 +893,6 @@ pub fn start_async(a: &mut Async, proc_: impl FnOnce(i32, i32) -> i32 + Send + '
             }
         }
         ASYNC_FDS.set(Some((proc_in, proc_out)));
-        usage::set_thread_die_routine(Some(die_async));
         let run = std::panic::AssertUnwindSafe(move || proc_(proc_in, proc_out));
         match std::panic::catch_unwind(run) {
             Ok(ret) => ret,

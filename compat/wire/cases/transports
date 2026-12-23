@@ -1,0 +1,152 @@
+# ssh
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=0 ls-remote ssh://host$PWD/../srv
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=0 fetch "host:$PWD/../srv" "+refs/*:refs/copy/*"; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=0 clone ssh://me@host:77$PWD/../srv ../new; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=0 push "me@host:$PWD/../srv" mine +edge:side main:main; git -C ../srv for-each-ref; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=0 clone --depth 2 "host:$PWD/../srv" ../new; git -C ../new fetch --unshallow; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=0 clone --filter=blob:none "host:$PWD/../srv" ../new; git -C ../new log -p --format=%s main | cksum; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=1 ls-remote ssh://host$PWD/../srv
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=1 fetch "host:$PWD/../srv" "+refs/*:refs/copy/*"; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=1 clone ssh://me@host:77$PWD/../srv ../new; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=1 push "me@host:$PWD/../srv" mine +edge:side main:main; git -C ../srv for-each-ref; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=1 clone --depth 2 "host:$PWD/../srv" ../new; git -C ../new fetch --unshallow; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=1 clone --filter=blob:none "host:$PWD/../srv" ../new; git -C ../new log -p --format=%s main | cksum; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=2 ls-remote ssh://host$PWD/../srv
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=2 fetch "host:$PWD/../srv" "+refs/*:refs/copy/*"; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=2 clone ssh://me@host:77$PWD/../srv ../new; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=2 push "me@host:$PWD/../srv" mine +edge:side main:main; git -C ../srv for-each-ref; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=2 clone --depth 2 "host:$PWD/../srv" ../new; git -C ../new fetch --unshallow; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=2 clone --filter=blob:none "host:$PWD/../srv" ../new; git -C ../new log -p --format=%s main | cksum; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; GIT_SSH_VARIANT=simple git clone "host:$PWD/../srv" ../new
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; GIT_SSH_VARIANT=plink git fetch ssh://host:77$PWD/../srv side
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; GIT_SSH_VARIANT=tortoiseplink git fetch ssh://host:77$PWD/../srv side
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git fetch -4 "host:$PWD/../srv" side
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; unset GIT_SSH; GIT_SSH_COMMAND="sh $PWD/../ssh -x" git fetch "host:$PWD/../srv" side
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git archive --remote="host:$PWD/../srv" main | cksum
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git archive --remote=ssh://host$PWD/../srv --list; git archive --remote="host:$PWD/../none" main; echo $?
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git push --atomic -o one -o "two words" "host:$PWD/../srv" mine edge:main; git -C ../srv for-each-ref; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git push --force-with-lease=side:mine "host:$PWD/../srv" edge:side; git push --mirror "host:$PWD/../bare.git"; git -C ../bare.git for-each-ref; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git push "host:$PWD/../srv" :side :none; git -C ../srv for-each-ref; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git clone "host:$PWD/../none" ../new; echo $?; ls ..
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git fetch "host:$PWD/../none"; git push "host:$PWD/../none" mine; echo $?
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git fetch -- "-host:$PWD/../srv"; echo $?
+# file:// and paths
+. ../lib; git -c protocol.version=0 clone "file://$PWD/../srv" ../new; left
+. ../lib; git -c protocol.version=0 fetch "file://$PWD/../srv" "+refs/*:refs/copy/*"; left
+. ../lib; git -c protocol.version=0 push "file://$PWD/../srv" mine +edge:side; git -C ../srv for-each-ref; left
+. ../lib; git -c protocol.version=0 clone --depth 1 --no-single-branch "file://$PWD/../srv" ../new; git -C ../new fetch --deepen=1; git -C ../new fetch --shallow-exclude=v1; left
+. ../lib; git -c protocol.version=0 clone --filter=blob:limit=10 --no-checkout "file://$PWD/../srv" ../new; git -C ../new checkout main; left
+. ../lib; git -c protocol.version=0 fetch --negotiate-only --negotiation-tip=mine "file://$PWD/../srv"
+. ../lib; git -c protocol.version=0 -c fetch.negotiationAlgorithm=skipping fetch "file://$PWD/../srv" main side; git -c protocol.version=0 -c fetch.negotiationAlgorithm=noop fetch ../srv v2
+. ../lib; git -c protocol.version=1 clone "file://$PWD/../srv" ../new; left
+. ../lib; git -c protocol.version=1 fetch "file://$PWD/../srv" "+refs/*:refs/copy/*"; left
+. ../lib; git -c protocol.version=1 push "file://$PWD/../srv" mine +edge:side; git -C ../srv for-each-ref; left
+. ../lib; git -c protocol.version=1 clone --depth 1 --no-single-branch "file://$PWD/../srv" ../new; git -C ../new fetch --deepen=1; git -C ../new fetch --shallow-exclude=v1; left
+. ../lib; git -c protocol.version=1 clone --filter=blob:limit=10 --no-checkout "file://$PWD/../srv" ../new; git -C ../new checkout main; left
+. ../lib; git -c protocol.version=1 fetch --negotiate-only --negotiation-tip=mine "file://$PWD/../srv"
+. ../lib; git -c protocol.version=1 -c fetch.negotiationAlgorithm=skipping fetch "file://$PWD/../srv" main side; git -c protocol.version=1 -c fetch.negotiationAlgorithm=noop fetch ../srv v2
+. ../lib; git -c protocol.version=2 clone "file://$PWD/../srv" ../new; left
+. ../lib; git -c protocol.version=2 fetch "file://$PWD/../srv" "+refs/*:refs/copy/*"; left
+. ../lib; git -c protocol.version=2 push "file://$PWD/../srv" mine +edge:side; git -C ../srv for-each-ref; left
+. ../lib; git -c protocol.version=2 clone --depth 1 --no-single-branch "file://$PWD/../srv" ../new; git -C ../new fetch --deepen=1; git -C ../new fetch --shallow-exclude=v1; left
+. ../lib; git -c protocol.version=2 clone --filter=blob:limit=10 --no-checkout "file://$PWD/../srv" ../new; git -C ../new checkout main; left
+. ../lib; git -c protocol.version=2 fetch --negotiate-only --negotiation-tip=mine "file://$PWD/../srv"
+. ../lib; git -c protocol.version=2 -c fetch.negotiationAlgorithm=skipping fetch "file://$PWD/../srv" main side; git -c protocol.version=2 -c fetch.negotiationAlgorithm=noop fetch ../srv v2
+. ../lib; git clone ../srv ../new; left
+. ../lib; git clone --shared ../srv ../new; git clone --bare --reference ../srv ../srv ../new2; left
+. ../lib; git push -o x --atomic ../srv mine main:refs/heads/a/b; left
+. ../lib; git push --porcelain --thin ../srv mine edge:main; git push --signed=if-asked ../srv edge:refs/tags/e; left
+# git://, through a program that is the daemon
+. ../lib; printf '#!/bin/sh\n. "$SSH_LIB"\necho "proxy $*" >>"$SSH_LOG"; srv daemon --inetd --export-all --enable=receive-pack --enable=upload-archive --base-path="$TOP" --log-destination=none' >../proxy; chmod +x ../proxy; export SSH_LIB=$PWD/../lib TOP=$(cd .. && pwd) GIT_PROXY_COMMAND=$PWD/../proxy; git -c protocol.version=0 clone git://host/srv ../new; left
+. ../lib; printf '#!/bin/sh\n. "$SSH_LIB"\necho "proxy $*" >>"$SSH_LOG"; srv daemon --inetd --export-all --enable=receive-pack --enable=upload-archive --base-path="$TOP" --log-destination=none' >../proxy; chmod +x ../proxy; export SSH_LIB=$PWD/../lib TOP=$(cd .. && pwd) GIT_PROXY_COMMAND=$PWD/../proxy; git -c protocol.version=0 fetch git://host:99/srv "+refs/*:refs/copy/*"; left
+. ../lib; printf '#!/bin/sh\n. "$SSH_LIB"\necho "proxy $*" >>"$SSH_LOG"; srv daemon --inetd --export-all --enable=receive-pack --enable=upload-archive --base-path="$TOP" --log-destination=none' >../proxy; chmod +x ../proxy; export SSH_LIB=$PWD/../lib TOP=$(cd .. && pwd) GIT_PROXY_COMMAND=$PWD/../proxy; git -c protocol.version=0 push git://host/srv mine +edge:side; git -C ../srv for-each-ref; left
+. ../lib; printf '#!/bin/sh\n. "$SSH_LIB"\necho "proxy $*" >>"$SSH_LOG"; srv daemon --inetd --export-all --enable=receive-pack --enable=upload-archive --base-path="$TOP" --log-destination=none' >../proxy; chmod +x ../proxy; export SSH_LIB=$PWD/../lib TOP=$(cd .. && pwd) GIT_PROXY_COMMAND=$PWD/../proxy; git -c protocol.version=1 clone git://host/srv ../new; left
+. ../lib; printf '#!/bin/sh\n. "$SSH_LIB"\necho "proxy $*" >>"$SSH_LOG"; srv daemon --inetd --export-all --enable=receive-pack --enable=upload-archive --base-path="$TOP" --log-destination=none' >../proxy; chmod +x ../proxy; export SSH_LIB=$PWD/../lib TOP=$(cd .. && pwd) GIT_PROXY_COMMAND=$PWD/../proxy; git -c protocol.version=1 fetch git://host:99/srv "+refs/*:refs/copy/*"; left
+. ../lib; printf '#!/bin/sh\n. "$SSH_LIB"\necho "proxy $*" >>"$SSH_LOG"; srv daemon --inetd --export-all --enable=receive-pack --enable=upload-archive --base-path="$TOP" --log-destination=none' >../proxy; chmod +x ../proxy; export SSH_LIB=$PWD/../lib TOP=$(cd .. && pwd) GIT_PROXY_COMMAND=$PWD/../proxy; git -c protocol.version=1 push git://host/srv mine +edge:side; git -C ../srv for-each-ref; left
+. ../lib; printf '#!/bin/sh\n. "$SSH_LIB"\necho "proxy $*" >>"$SSH_LOG"; srv daemon --inetd --export-all --enable=receive-pack --enable=upload-archive --base-path="$TOP" --log-destination=none' >../proxy; chmod +x ../proxy; export SSH_LIB=$PWD/../lib TOP=$(cd .. && pwd) GIT_PROXY_COMMAND=$PWD/../proxy; git -c protocol.version=2 clone git://host/srv ../new; left
+. ../lib; printf '#!/bin/sh\n. "$SSH_LIB"\necho "proxy $*" >>"$SSH_LOG"; srv daemon --inetd --export-all --enable=receive-pack --enable=upload-archive --base-path="$TOP" --log-destination=none' >../proxy; chmod +x ../proxy; export SSH_LIB=$PWD/../lib TOP=$(cd .. && pwd) GIT_PROXY_COMMAND=$PWD/../proxy; git -c protocol.version=2 fetch git://host:99/srv "+refs/*:refs/copy/*"; left
+. ../lib; printf '#!/bin/sh\n. "$SSH_LIB"\necho "proxy $*" >>"$SSH_LOG"; srv daemon --inetd --export-all --enable=receive-pack --enable=upload-archive --base-path="$TOP" --log-destination=none' >../proxy; chmod +x ../proxy; export SSH_LIB=$PWD/../lib TOP=$(cd .. && pwd) GIT_PROXY_COMMAND=$PWD/../proxy; git -c protocol.version=2 push git://host/srv mine +edge:side; git -C ../srv for-each-ref; left
+. ../lib; printf '#!/bin/sh\n. "$SSH_LIB"\necho "proxy $*" >>"$SSH_LOG"; srv daemon --inetd --export-all --enable=receive-pack --enable=upload-archive --base-path="$TOP" --log-destination=none' >../proxy; chmod +x ../proxy; export SSH_LIB=$PWD/../lib TOP=$(cd .. && pwd) GIT_PROXY_COMMAND=$PWD/../proxy; git archive --remote=git://host/srv main | cksum; git ls-remote git://host/none; echo $?
+. ../lib; printf '#!/bin/sh\n. "$SSH_LIB"\necho "proxy $*" >>"$SSH_LOG"; srv daemon --inetd --export-all --enable=receive-pack --enable=upload-archive --base-path="$TOP" --log-destination=none' >../proxy; chmod +x ../proxy; export SSH_LIB=$PWD/../lib TOP=$(cd .. && pwd) GIT_PROXY_COMMAND=$PWD/../proxy; unset GIT_PROXY_COMMAND; git -c core.gitProxy="none for other" -c core.gitProxy="$PWD/../proxy for host" ls-remote git://host/srv
+# ext:: and fd::
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=0 -c protocol.ext.allow=always clone "ext::$GIT_SSH host %S% $PWD/../srv" ../new; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=0 -c protocol.ext.allow=always fetch "ext::$GIT_SSH host %S% $PWD/../srv" '+refs/*:refs/copy/*'; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=0 -c protocol.ext.allow=always push "ext::$GIT_SSH host %S% $PWD/../srv" mine +edge:side; git -C ../srv for-each-ref; left
+. ../lib; mkfifo ../i ../o; srv upload-pack ../srv <../i >../o & exec 4<>../i 3<../o; git -c protocol.version=0 -c protocol.ext.allow=always fetch fd::3,4/name main side; exec 3<&- 4>&-; wait; left
+. ../lib; mkfifo ../i ../o; srv receive-pack ../srv <../i >../o & exec 4<>../i 3<../o; git -c protocol.version=0 -c protocol.ext.allow=always push fd::3,4 mine +edge:side; exec 3<&- 4>&-; wait; git -C ../srv for-each-ref; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=1 -c protocol.ext.allow=always clone "ext::$GIT_SSH host %S% $PWD/../srv" ../new; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=1 -c protocol.ext.allow=always fetch "ext::$GIT_SSH host %S% $PWD/../srv" '+refs/*:refs/copy/*'; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=1 -c protocol.ext.allow=always push "ext::$GIT_SSH host %S% $PWD/../srv" mine +edge:side; git -C ../srv for-each-ref; left
+. ../lib; mkfifo ../i ../o; srv upload-pack ../srv <../i >../o & exec 4<>../i 3<../o; git -c protocol.version=1 -c protocol.ext.allow=always fetch fd::3,4/name main side; exec 3<&- 4>&-; wait; left
+. ../lib; mkfifo ../i ../o; srv receive-pack ../srv <../i >../o & exec 4<>../i 3<../o; git -c protocol.version=1 -c protocol.ext.allow=always push fd::3,4 mine +edge:side; exec 3<&- 4>&-; wait; git -C ../srv for-each-ref; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=2 -c protocol.ext.allow=always clone "ext::$GIT_SSH host %S% $PWD/../srv" ../new; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=2 -c protocol.ext.allow=always fetch "ext::$GIT_SSH host %S% $PWD/../srv" '+refs/*:refs/copy/*'; left
+. ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=2 -c protocol.ext.allow=always push "ext::$GIT_SSH host %S% $PWD/../srv" mine +edge:side; git -C ../srv for-each-ref; left
+. ../lib; mkfifo ../i ../o; srv upload-pack ../srv <../i >../o & exec 4<>../i 3<../o; git -c protocol.version=2 -c protocol.ext.allow=always fetch fd::3,4/name main side; exec 3<&- 4>&-; wait; left
+. ../lib; mkfifo ../i ../o; srv receive-pack ../srv <../i >../o & exec 4<>../i 3<../o; git -c protocol.version=2 -c protocol.ext.allow=always push fd::3,4 mine +edge:side; exec 3<&- 4>&-; wait; git -C ../srv for-each-ref; left
+# bundles that the server makes, or that the client makes for it
+. ../lib; srv -C ../srv bundle create ../b --all; git bundle verify ../b; git bundle list-heads ../b; git fetch ../b "+refs/*:refs/copy/*"; git clone ../b ../new; left
+. ../lib; srv -C ../srv bundle create ../b main ^main~2 v1; git bundle verify ../b; git bundle list-heads ../b; git fetch ../b "+refs/*:refs/copy/*"; git clone ../b ../new; left
+. ../lib; srv -C ../srv bundle create ../b -3 main side; git bundle verify ../b; git bundle list-heads ../b; git fetch ../b "+refs/*:refs/copy/*"; git clone ../b ../new; left
+. ../lib; srv -C ../srv bundle create ../b --branches --since=2000-01-01; git bundle verify ../b; git bundle list-heads ../b; git fetch ../b "+refs/*:refs/copy/*"; git clone ../b ../new; left
+. ../lib; git bundle create --version=3 ../b --all; srv bundle verify ../b; srv -C ../srv fetch ../b "+refs/heads/*:refs/new/*"; srv -C ../srv for-each-ref; left
+. ../lib; git bundle create --version=3 ../b --filter=blob:none --all; srv bundle verify ../b; srv -C ../srv fetch ../b "+refs/heads/*:refs/new/*"; srv -C ../srv for-each-ref; left
+. ../lib; git bundle create --version=2 ../b mine ^main; srv bundle verify ../b; srv -C ../srv fetch ../b "+refs/heads/*:refs/new/*"; srv -C ../srv for-each-ref; left
+. ../lib; git bundle create --quiet - mine >../b; srv bundle verify ../b; srv -C ../srv fetch ../b "+refs/heads/*:refs/new/*"; srv -C ../srv for-each-ref; left
+. ../lib; srv -C ../srv bundle create ../b main~1..main; git init -q ../new; git -C ../new bundle verify ../../b; git -C ../new fetch ../b main; echo $?; git -C ../new bundle unbundle ../b; left
+. ../lib; srv -C ../srv bundle create ../b --all; head -c 900 ../b >../cut; git bundle verify ../cut; git fetch ../cut main; echo $?; git clone ../cut ../new; echo $?; left
+. ../lib; srv -C ../srv bundle create ../b --all; cat ../b | git bundle unbundle -; git bundle unbundle --progress ../b main 2>/dev/null; left
+# bundle-uri
+. ../lib; srv -C ../srv bundle create ../b side; git clone --bundle-uri="$PWD/../b" --no-local ../srv ../new; left
+. ../lib; srv -C ../srv bundle create ../b side; web; git clone --bundle-uri=$url/dumb/b $url/smart/srv ../new; web_ends
+. ../lib; srv -C ../srv branch s1 side~1; srv -C ../srv bundle create ../b1 s1; srv -C ../srv bundle create ../b2 s1..side main; printf "[bundle]\n\tversion = 1\n\tmode = all\n[bundle \"one\"]\n\turi = b1\n[bundle \"two\"]\n\turi = b2\n" >../list; web; git clone --bundle-uri=$url/dumb/list $url/smart/srv ../new; web_ends
+. ../lib; srv -C ../srv branch s1 side~1; srv -C ../srv bundle create ../b1 s1; srv -C ../srv bundle create ../b2 s1..side main; printf "[bundle]\n\tversion = 1\n\tmode = all\n\theuristic = creationToken\n[bundle \"one\"]\n\turi = b1\n\tcreationToken = 1\n[bundle \"two\"]\n\turi = b2\n\tcreationToken = 2\n" >../list; web; git clone --bundle-uri=$url/dumb/list $url/smart/srv ../new; git -C ../new fetch; web_ends
+. ../lib; srv -C ../srv bundle create ../b1 side main; git -C ../srv config uploadpack.advertiseBundleURIs true; git -C ../srv config bundle.version 1; git -C ../srv config bundle.mode all; git -C ../srv config bundle.one.uri $url/dumb/b1; web; git -c transfer.bundleURI=true clone $url/smart/srv ../new; web_ends
+. ../lib; echo junk >../b; web; git clone --bundle-uri=$url/dumb/b $url/smart/srv ../new 2>&1 | sed "s/tmp_uri_.*/tmp_uri_X/"; web_ends; web; git clone --bundle-uri=$url/dumb/none $url/smart/srv ../new2; web_ends
+# smart HTTP
+. ../lib; web; git -c protocol.version=0 clone $url/smart/srv ../new; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/smart/srv "+refs/*:refs/copy/*"; web_ends
+. ../lib; web; git -c protocol.version=0 push $url/smart/bare.git mine +edge:side; git -C ../bare.git for-each-ref; web_ends
+. ../lib; web; git -c protocol.version=0 clone --depth 2 $url/smart/srv ../new; git -c protocol.version=0 -C ../new fetch --unshallow; web_ends
+. ../lib; web; git -c protocol.version=0 -c http.postBuffer=100 push $url/smart/bare.git mine +edge:side; web_ends
+. ../lib; web; git -c protocol.version=0 clone --filter=blob:none $url/smart/srv ../new; web_ends
+. ../lib; web; git -c protocol.version=1 clone $url/smart/srv ../new; web_ends
+. ../lib; web; git -c protocol.version=1 fetch $url/smart/srv "+refs/*:refs/copy/*"; web_ends
+. ../lib; web; git -c protocol.version=1 push $url/smart/bare.git mine +edge:side; git -C ../bare.git for-each-ref; web_ends
+. ../lib; web; git -c protocol.version=1 clone --depth 2 $url/smart/srv ../new; git -c protocol.version=1 -C ../new fetch --unshallow; web_ends
+. ../lib; web; git -c protocol.version=1 -c http.postBuffer=100 push $url/smart/bare.git mine +edge:side; web_ends
+. ../lib; web; git -c protocol.version=1 clone --filter=blob:none $url/smart/srv ../new; web_ends
+. ../lib; web; git -c protocol.version=2 clone $url/smart/srv ../new; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/smart/srv "+refs/*:refs/copy/*"; web_ends
+. ../lib; web; git -c protocol.version=2 push $url/smart/bare.git mine +edge:side; git -C ../bare.git for-each-ref; web_ends
+. ../lib; web; git -c protocol.version=2 clone --depth 2 $url/smart/srv ../new; git -c protocol.version=2 -C ../new fetch --unshallow; web_ends
+. ../lib; web; git -c protocol.version=2 -c http.postBuffer=100 push $url/smart/bare.git mine +edge:side; web_ends
+. ../lib; web; git -c protocol.version=2 clone --filter=blob:none $url/smart/srv ../new; web_ends
+. ../lib; web; git push --atomic $url/smart/bare.git mine edge:main; echo $?; git push --atomic $url/smart/bare.git mine main:new; echo $?; git push $url/smart/bare.git :side; git -C ../bare.git for-each-ref; web_ends
+. ../lib; web; git push $url/smart/none mine; echo $?; git fetch $url/smart/none; web_ends
+. ../lib; web; git archive --remote=$url/smart/srv main | cksum; web_ends
+# files over HTTP; several requests run at the same time, so the log is sorted
+. ../lib; srv -C ../bare.git repack -adq; srv -C ../bare.git update-server-info; web; git -c http.maxRequests=1 clone $url/dumb/bare.git ../new 2>../err; s=$?; sort ../web.log >../web.sorted; rm ../web.log; grep -E "^(fatal|error|warning)" ../err; rm ../err; (exit $s); web_ends
+. ../lib; srv -C ../bare.git repack -adq; srv -C ../bare.git update-server-info; web; git ls-remote $url/dumb/bare.git; git -c http.maxRequests=1 fetch $url/dumb/bare.git "+refs/heads/*:refs/copy/*"; s=$?; sort ../web.log >../web.sorted; rm ../web.log; (exit $s); web_ends
+. ../lib; srv -C ../bare.git config x.y z; for i in ../bare.git/objects/pack/*.pack; do mv $i ../x; rm -f ${i%.pack}.*; srv -C ../bare.git unpack-objects -q <../x; done; srv -C ../bare.git update-server-info; web; git -c http.maxRequests=1 clone $url/dumb/bare.git ../new 2>../err; s=$?; sort ../web.log >../web.sorted; rm ../web.log; grep -E "^(fatal|error|warning)" ../err; rm ../err; (exit $s); web_ends
+. ../lib; srv -C ../bare.git config x.y z; for i in ../bare.git/objects/pack/*.pack; do mv $i ../x; rm -f ${i%.pack}.*; srv -C ../bare.git unpack-objects -q <../x; done; srv -C ../bare.git update-server-info; web; git ls-remote $url/dumb/bare.git; git -c http.maxRequests=1 fetch $url/dumb/bare.git "+refs/heads/*:refs/copy/*"; s=$?; sort ../web.log >../web.sorted; rm ../web.log; (exit $s); web_ends
+. ../lib; srv -C ../bare.git pack-refs --all; srv -C ../bare.git update-server-info; web; git -c http.maxRequests=1 clone $url/dumb/bare.git ../new 2>../err; s=$?; sort ../web.log >../web.sorted; rm ../web.log; grep -E "^(fatal|error|warning)" ../err; rm ../err; (exit $s); web_ends
+. ../lib; srv -C ../bare.git pack-refs --all; srv -C ../bare.git update-server-info; web; git ls-remote $url/dumb/bare.git; git -c http.maxRequests=1 fetch $url/dumb/bare.git "+refs/heads/*:refs/copy/*"; s=$?; sort ../web.log >../web.sorted; rm ../web.log; (exit $s); web_ends
+. ../lib; srv -C ../bare.git symbolic-ref HEAD refs/heads/side; srv -C ../bare.git update-server-info; web; git clone $url/dumb/bare.git ../new; s=$?; sort ../web.log >../web.sorted; rm ../web.log; (exit $s); web_ends
+. ../lib; web; rm ../bare.git/info/refs; git clone $url/dumb/bare.git ../new; s=$?; sort ../web.log >../web.sorted; rm ../web.log; (exit $s); web_ends
+. ../lib; web; git push $url/dumb/bare.git mine; s=$?; sort ../web.log >../web.sorted; rm ../web.log; (exit $s); web_ends
+# passwords, cookies and proxies
+. ../lib; web; git ls-remote $url/auth/smart/srv </dev/null; echo $?; GIT_ASKPASS=true git ls-remote $url/auth/smart/srv; web_ends
+. ../lib; web; git clone http://user:pass@127.0.0.1:$port/auth/smart/srv ../new; web_ends
+. ../lib; web; git -c credential.helper= -c credential.helper="!f() { cat >>../cred.\$1; test \$1 = get && echo username=user && echo password=pass; }; f" fetch $url/auth/smart/srv main; web_ends
+. ../lib; web; git -c credential.helper= -c credential.helper="!f() { cat >>../cred.\$1; test \$1 = get && echo username=user && echo password=wrong; }; f" fetch $url/auth/smart/srv main; web_ends
+. ../lib; web; git config credential.helper "store --file=$PWD/../stored"; printf "url=http://user:pass@127.0.0.1:$port\n" | git credential approve; git push $url/auth/smart/bare.git mine; git -C ../bare.git for-each-ref; web_ends; cat ../stored
+. ../lib; web; git config credential.useHttpPath true; git -c credential.username=user -c credential.helper="!f() { cat >>../cred.\$1; test \$1 = get && echo password=pass; }; f" clone $url/auth/smart/srv ../new; web_ends
+. ../lib; web; printf "#!/bin/sh\necho \"\$1\" >>../ask; case \$1 in User*) echo user ;; *) echo pass ;; esac\n" >../askpass; chmod +x ../askpass; GIT_ASKPASS=$PWD/../askpass git push $url/auth/smart/bare.git mine; web_ends
+. ../lib; web; git -c http.cookieFile=../jar -c http.saveCookies=true fetch $url/cookie/smart/srv main; git -c http.cookieFile=../jar fetch $url/cookie/smart/srv side; web_ends; grep -c wire ../jar
+. ../lib; web; git -c http.extraHeader="X-One: 1" -c http.userAgent=me fetch $url/smart/srv main; web_ends
+. ../lib; web; git -c http.proxy=$url clone http://elsewhere.example/smart/srv ../new; web_ends
+. ../lib; web; http_proxy=$url git ls-remote http://elsewhere.example/smart/srv; no_proxy=127.0.0.1 http_proxy=http://127.0.0.1:1 git ls-remote $url/smart/srv main; web_ends
+. ../lib; web --proxy-auth; git -c http.proxy=$url ls-remote http://elsewhere.example/smart/srv; echo $?; git -c http.proxy=http://proxy:secret@127.0.0.1:$port push http://elsewhere.example/smart/bare.git mine; web_ends
+. ../lib; web --proxy-auth; printf "#!/bin/sh\necho \"\$1\" >>../ask; echo secret\n" >../askpass; chmod +x ../askpass; GIT_ASKPASS=$PWD/../askpass git -c http.proxy=http://proxy@127.0.0.1:$port clone http://elsewhere.example/smart/srv ../new; web_ends
+. ../lib; web --proxy-auth; git -c http.proxy=http://proxy:secret@127.0.0.1:$port -c credential.helper="!f() { cat >>../cred.\$1; test \$1 = get && echo username=user && echo password=pass; }; f" clone http://elsewhere.example/auth/smart/srv ../new; web_ends

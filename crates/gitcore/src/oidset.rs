@@ -1,209 +1,58 @@
-//! Sets and maps of object names. Ported from oidset.c and oidmap.c.
-//!
-//! [`OidSet`] and [`KhashMap`] iterate in the order of upstream's khash.h, which
-//! shows in the output of some commands. The order of an [`OidMap`] is
-//! unspecified: sort before producing output from it.
+//! Sets of object names. Ported from oidset.c.
 
 use crate::hash::{HashAlgo, ObjectId};
+use crate::khash::Khash;
 use crate::usage::b;
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 
-/// Object names are uniformly distributed, so their first bytes are the hash.
-#[derive(Default, Clone)]
-pub struct OidHasher(u64);
+/// `kh_oid_map_t` and `kh_oid_pos_t`
+pub type KhOidMap<V> = Khash<ObjectId, V>;
 
-impl Hasher for OidHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        // Called with the raw hash; anything else (the length) is ignored.
-        if let Some(first) = bytes.first_chunk::<8>() {
-            self.0 = u64::from_ne_bytes(*first);
-        }
-    }
-
-    fn write_usize(&mut self, _: usize) {}
-    fn write_u32(&mut self, _: u32) {}
-    fn write_isize(&mut self, _: isize) {}
-}
-
-pub type OidMap<V> = HashMap<ObjectId, V, BuildHasherDefault<OidHasher>>;
-
-#[derive(Clone)]
-enum Slot<V> {
-    Empty,
-    Deleted,
-    Full(ObjectId, V),
-}
-
-impl<V> Slot<V> {
-    fn take(&mut self) -> Option<(ObjectId, V)> {
-        if !matches!(self, Slot::Full(..)) {
-            return None;
-        }
-        match std::mem::replace(self, Slot::Deleted) {
-            Slot::Full(oid, value) => Some((oid, value)),
-            _ => None,
-        }
-    }
-
-    fn get(&self) -> Option<(&ObjectId, &V)> {
-        if let Slot::Full(oid, value) = self { Some((oid, value)) } else { None }
-    }
-}
-
-/// `kh_oid_map_t`: the hash table of khash.h with object names as keys.
-#[derive(Clone)]
-pub struct KhashMap<V> {
-    slots: Vec<Slot<V>>,
-    size: usize,
-    /// Includes deleted entries.
-    occupied: usize,
-}
-
-impl<V> Default for KhashMap<V> {
-    fn default() -> Self {
-        KhashMap { slots: Vec::new(), size: 0, occupied: 0 }
-    }
-}
-
-impl<V> KhashMap<V> {
-    /// `kh_resize_*()`: an entry that is still at its old place is kicked out by
-    /// the one that gets the slot, and is the next to be moved.
-    fn resize(&mut self, len: usize) {
-        let len = len.next_power_of_two().max(4);
-        if self.size >= Self::upper_bound(len) {
-            return;
-        }
-        let mut old = std::mem::replace(&mut self.slots, std::iter::repeat_with(|| Slot::Empty).take(len).collect());
-        for j in 0..old.len() {
-            let mut next = old[j].take();
-            while let Some((oid, value)) = next {
-                let i = self.probe(&oid).find(|&i| matches!(self.slots[i], Slot::Empty)).expect("not full");
-                self.slots[i] = Slot::Full(oid, value);
-                next = old.get_mut(i).and_then(Slot::take);
-            }
-        }
-        self.occupied = self.size;
-    }
-
-    fn upper_bound(len: usize) -> usize {
-        (len as f64 * 0.77 + 0.5) as usize
-    }
-
-    /// The slots in which an entry may be. There is always an empty one.
-    fn probe(&self, oid: &ObjectId) -> impl Iterator<Item = usize> + use<V> {
-        let mask = self.slots.len().wrapping_sub(1);
-        let mut next = oid.bucket_hash() as usize & mask;
-        let mut step = 0;
-        std::iter::from_fn(move || {
-            let i = next;
-            step += 1;
-            next = (i + step) & mask;
-            Some(i)
-        })
-    }
-
-    fn find(&self, oid: &ObjectId) -> Option<usize> {
-        if self.slots.is_empty() {
-            return None;
-        }
-        for i in self.probe(oid) {
-            match &self.slots[i] {
-                Slot::Empty => break,
-                Slot::Full(key, _) if key == oid => return Some(i),
-                _ => {}
-            }
-        }
-        None
-    }
-
-    /// `kh_put_*()`: false, and nothing changes, if the key is present.
-    pub fn insert(&mut self, oid: ObjectId, value: V) -> bool {
-        if self.occupied >= Self::upper_bound(self.slots.len()) {
-            // Drop the deleted entries or expand the table.
-            let len = self.slots.len();
-            self.resize(if len > self.size << 1 { len - 1 } else { len + 1 });
-        }
-        let mut deleted = None;
-        for i in self.probe(&oid) {
-            match &self.slots[i] {
-                Slot::Empty => {
-                    if deleted.is_none() {
-                        self.occupied += 1;
-                    }
-                    self.slots[deleted.unwrap_or(i)] = Slot::Full(oid, value);
-                    self.size += 1;
-                    return true;
-                }
-                Slot::Deleted => deleted = Some(i),
-                Slot::Full(key, _) if *key == oid => break,
-                Slot::Full(..) => {}
-            }
-        }
-        false
-    }
-
-    pub fn remove(&mut self, oid: &ObjectId) -> bool {
-        let found = self.find(oid).and_then(|i| self.slots[i].take()).is_some();
-        self.size -= usize::from(found);
-        found
-    }
-
-    pub fn get(&self, oid: &ObjectId) -> Option<&V> {
-        self.slots[self.find(oid)?].get().map(|(_, value)| value)
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&ObjectId, &V)> {
-        self.slots.iter().filter_map(Slot::get)
-    }
-}
-
-/// `struct oidset`
-#[derive(Default, Clone)]
-pub struct OidSet(KhashMap<()>);
+/// `struct oidset`: iterates in the same order as upstream.
+#[derive(Clone, Debug, Default)]
+pub struct OidSet(Khash<ObjectId, ()>);
 
 impl OidSet {
     /// `oidset_init()`
-    pub fn with_size(initial_size: usize) -> OidSet {
+    pub fn new(initial_size: usize) -> OidSet {
         let mut set = OidSet::default();
-        set.0.resize(initial_size);
+        if initial_size != 0 {
+            set.0.resize(initial_size);
+        }
         set
     }
 
-    /// Returns whether the name is new.
-    pub fn insert(&mut self, oid: ObjectId) -> bool {
-        self.0.insert(oid, ())
-    }
-
-    pub fn remove(&mut self, oid: &ObjectId) -> bool {
-        self.0.remove(oid)
-    }
-
-    pub fn contains(&self, oid: &ObjectId) -> bool {
-        self.0.find(oid).is_some()
-    }
-
     pub fn len(&self) -> usize {
-        self.0.size
+        self.0.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.0.is_empty()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &ObjectId> {
-        self.0.iter().map(|(oid, _)| oid)
+    pub fn contains(&self, oid: &ObjectId) -> bool {
+        self.0.contains_key(oid)
     }
 
+    /// Unlike `oidset_insert()`, returns whether the name is new.
+    pub fn insert(&mut self, oid: ObjectId) -> bool {
+        self.0.insert(oid, ()).is_none()
+    }
+
+    pub fn remove(&mut self, oid: &ObjectId) -> bool {
+        self.0.remove(oid).is_some()
+    }
+
+    /// `oidset_clear()`
     pub fn clear(&mut self) {
         *self = OidSet::default();
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ObjectId> {
+        self.0.keys()
+    }
 }
 
+/// `oidset_equal()`
 impl PartialEq for OidSet {
     fn eq(&self, other: &OidSet) -> bool {
         self.len() == other.len() && self.iter().all(|oid| other.contains(oid))
@@ -279,29 +128,6 @@ mod tests {
         let mut set = OidSet::default();
         parse_buffer(&mut set, format!("# x\n\n  {t} # y\n{bl}").as_bytes(), algo, |_| true);
         assert!(set.len() == 2 && set.contains(t) && set.contains(bl));
-        let mut map = OidMap::default();
-        map.insert(*t, 1);
-        assert_eq!((map.get(t), map.get(bl)), (Some(&1), None));
-    }
-
-    #[test]
-    fn deleted_entries_do_not_fill_the_table() {
-        let algo = HashAlgo::Sha1;
-        let oid = |i: u32| {
-            let mut raw = [0; 20];
-            // Few distinct hashes, to exercise collisions
-            raw[0] = i as u8 & 7;
-            raw[4..8].copy_from_slice(&i.to_be_bytes());
-            ObjectId::from_raw(&raw, algo)
-        };
-        let mut set = OidSet::default();
-        for i in 0..1000 {
-            assert!(set.insert(oid(i)) && !set.insert(oid(i)));
-            assert!(i < 10 || set.remove(&oid(i - 10)) && !set.remove(&oid(i - 10)));
-        }
-        assert_eq!((set.len(), set.0.slots.len()), (10, 32));
-        assert!((0..1000).all(|i| set.contains(&oid(i)) == (i >= 990)));
-        assert_eq!(set.iter().count(), 10);
-        assert!(set.clone() == (990..1000).map(oid).collect());
+        assert!(set.remove(t) && !set.remove(t) && set.iter().eq([bl]));
     }
 }

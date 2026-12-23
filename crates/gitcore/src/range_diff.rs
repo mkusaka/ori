@@ -10,6 +10,7 @@ use crate::diff::{
 use crate::diffcore::{DiffFilespec, FileData, diff_queue};
 use crate::environment::DEFAULT_ABBREV;
 use crate::hash::ObjectId;
+use crate::hashmap::{HashMap, strhash};
 use crate::linear_assignment::{COST_MAX, compute_assignment};
 use crate::object_name::{repo_find_unique_abbrev, repo_get_oid};
 use crate::pager::decimal_width;
@@ -24,7 +25,6 @@ use crate::userdiff::{UserdiffDriver, UserdiffFuncname};
 use crate::wrapper::close;
 use crate::xdiff::{XdEmitConf, XpParam};
 use crate::xdiff_interface::xdi_diff_outf;
-use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 pub const RANGE_DIFF_CREATION_FACTOR_DEFAULT: i32 = 60;
@@ -245,59 +245,18 @@ fn parse_patches(mut contents: &[u8], include_merges: bool) -> Option<Vec<PatchU
     Some(list)
 }
 
-/// The patches with each diff. If several have the same, the one that is found
-/// first depends on the reorganizations of the hash table in upstream, each of
-/// which reverses their order.
-struct DiffMap<'a> {
-    /// The first one is found first.
-    patches: HashMap<&'a [u8], VecDeque<usize>>,
-    len: usize,
-    table_size: usize,
-}
-
-impl<'a> DiffMap<'a> {
-    const INITIAL_SIZE: usize = 64;
-
-    fn grow_at(&self) -> usize {
-        self.table_size * 80 / 100
-    }
-
-    fn rehash(&mut self, table_size: usize) {
-        self.table_size = table_size;
-        for patches in self.patches.values_mut() {
-            patches.make_contiguous().reverse();
-        }
-    }
-
-    fn add(&mut self, diff: &'a [u8], i: usize) {
-        self.patches.entry(diff).or_default().push_front(i);
-        self.len += 1;
-        if self.len > self.grow_at() {
-            self.rehash(self.table_size * 4);
-        }
-    }
-
-    fn remove(&mut self, diff: &[u8]) -> Option<usize> {
-        let i = self.patches.get_mut(diff)?.pop_front()?;
-        self.len -= 1;
-        if self.table_size > Self::INITIAL_SIZE && self.len < self.grow_at() / 5 {
-            self.rehash(self.table_size / 4);
-        }
-        Some(i)
-    }
-}
-
 fn find_exact_matches(a: &mut [PatchUtil], b: &mut [PatchUtil]) {
     // First, add the patches of a to a hash map
-    let mut map = DiffMap { patches: HashMap::new(), len: 0, table_size: DiffMap::INITIAL_SIZE };
+    let mut map = HashMap::new(0);
     for (i, util) in a.iter().enumerate() {
-        map.add(util.diff(), i);
+        map.add(strhash(util.diff()), i);
     }
 
     // Now try to find exact matches in b
     let mut matches = Vec::new();
     for (i, util) in b.iter_mut().enumerate() {
-        if let Some(other) = map.remove(util.diff()) {
+        if let Some(id) = map.find(strhash(util.diff()), |_, &other| a[other].diff() == util.diff()) {
+            let other = map.remove(id);
             util.matching = Some(other);
             matches.push((other, i));
         }

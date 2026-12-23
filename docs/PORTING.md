@@ -132,6 +132,14 @@ base version, run:
 python3 compat/generate_command_list.py <upstream source> crates/gitcore/src/command_list.rs
 ```
 
+## Order
+
+What upstream does in the order of a hash table is done in the same order. Use
+`OidSet`, `OidMap`, `KhOidMap`, `StrMap`, `StrSet`, or `Khash` and `hashmap::HashMap`
+below them, with the same initial size, insertions and removals as in C; do not
+sort, and use the maps of the standard library only for lookups.
+`docs/iteration-order.tsv` lists the places.
+
 ## Unported behaviour
 
 Code paths that are not ported yet must `die!("not ported: ...")`. Never
@@ -156,6 +164,9 @@ failure does not count as passing because of such an error.
   `--again 3` tells whether upstream varies by itself: only then may a case be
   changed or filtered. `--record-known` writes the exact results of `known:`
   lines (made on macOS; the text of `errno` and of the build differs elsewhere).
+* `compat/wire/run.py --build` runs ori and upstream at the two ends of all transports, also with
+  conversations that are cut or damaged, and upstream's scripts with such pairs. It records the
+  commit and the hashes of the binaries, and goes on after an interruption.
 * `compat/harness/report.py` ends with 1 if there is anything to look at.
 * `compat/audit/controls/run.py` shows which mistakes the harnesses find; run
   it after a change of a harness. See `docs/harness-audit.md`.

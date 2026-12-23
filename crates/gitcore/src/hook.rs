@@ -206,9 +206,7 @@ impl AllConfig {
         match subkey {
             b"event" if text.is_empty() => {
                 // An empty value resets the previous events of this hook.
-                for event in self.event_hooks.collect_keys() {
-                    self.event_hooks.get_or_insert_with(&event, Vec::new).retain(|(n, _)| n != name);
-                }
+                self.event_hooks.for_each_mut(|_, hooks| hooks.retain(|(n, _)| n != name));
             }
             b"event" => {
                 if is_known_hook(name) {
@@ -229,7 +227,7 @@ impl AllConfig {
                 hooks.retain(|(n, _)| n != name);
                 hooks.push((name.to_vec(), kvi.scope));
             }
-            b"command" => drop(self.commands.put(name, text.to_vec())),
+            b"command" => _ = self.commands.put(name, text.to_vec()),
             b"enabled" => match git_parse_maybe_bool(value) {
                 Some(false) => {
                     if !self.disabled_hooks.iter().any(|n| n == name) {
@@ -263,7 +261,7 @@ impl AllConfig {
     /// A friendly-name has a command, an event or `parallel` set. `enabled`
     /// does not count, as it is also valid for events.
     fn is_friendly_name(&self, name: &[u8]) -> bool {
-        self.commands.contains(name)
+        self.commands.get(name).is_some()
             || self.is_parallel(name)
             || self.event_hooks.iter().any(|(_, hooks)| hooks.iter().any(|(n, _)| n == name))
     }

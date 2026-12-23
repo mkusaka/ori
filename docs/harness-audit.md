@@ -9,7 +9,9 @@ with the build `ori-cand4`, on macOS. "Up/up" means that upstream was compared w
 ## Differences that had been hidden
 
 As found with `ori-cand4`. The orders and the translations are bugs. "gettext", "libcurl" and the
-commit in the build options are equal since f2871ea and compared; "SHA-256: RUST" stays documented.
+commit in the build options are equal since f2871ea and compared; "SHA-256: RUST" stays documented. The
+orders of hash tables (6659234, `docs/iteration-order.tsv`), the lines of `GIT_TRACE` (844bf88) and the
+three remarks about `--children` and `--parallel` below (0b102d8, c783655) are done.
 
 | Difference | Reproduction | Hidden by |
 | --- | --- | --- |
@@ -182,6 +184,56 @@ Known differences on Linux: `<name>.known` is common and recorded on macOS. `--r
 Linux writes `<name>.linux.known` with only those entries that are different there; they take
 precedence on Linux only. Candidates are `plumbing` (text of `errno`) and `diagnose` (CPU, zlib). Look at
 each before it is committed. The code for extended attributes on Linux has not run yet.
+
+## compat/state (port/wave3-index, 7ab5fbc)
+
+Read completely; own mistakes were put into made-up runs, into copies of the recorded runs
+(`.work/state/316fd2e`, 145 scripts, t0000 to t1460) and into real files. The scripts and a copy of the
+harness are in `.work/runs/state-audit`. "Missed" means: nothing is reported, or the class is
+"nondeterministic", which the summary only counts. Nothing is fixed here; the owner has the list.
+
+| Rule | Mistake that is missed | Better |
+| --- | --- | --- |
+| Order of children: ignored if the moved process overlaps any other, in upstream's run or in ori's | ori starts children at the same time and swapped where upstream runs them one after the other (`self_test.py` even expects this). Commands swapped while a daemon runs | Only pairs that change places, and only if these two overlap in upstream. Report if only one side overlaps |
+| Processes | ori runs a program that is not observed, such as the system's git; another directory of the program; another current directory of a child (recorded, not compared) | Report `observed`, program and `cwd`, with an exception for the scripts that are programs in ori |
+| A path is reported at the first test that differs, and again only after it was equal | Everything after a harmless difference: all object names in the index of t0027 set to zero from test 200 on, in every run of ori (226 places). The same is found in t0020 | Compare again whenever either side changes, and classify each |
+| "Nondeterministic": the same lines as upstream has in either run, as a multiset | Events in another order, in every file that contains times: t0610, second half first. In t0500, without a second run of upstream, it is found | If the normal forms of upstream's runs are equal, ori must be equal; otherwise only orders that upstream has |
+| "Nondeterministic": words that vary in upstream | Any word: `(null)` in place of a hash | The same shape: hexadecimal of the same length, number |
+| Objects with names that vary | A wrong commit of the same type and size, e.g. with another parent. The content is not even stored, so the 12 objects of t1410 cannot be checked later | Store the content, with times as `<now>` and names replaced by those of the normal forms |
+| Marks of racy entries: "proven" or "nondeterministic" for every script | An ori that never sets the size to 0: the clock is forced only for upstream | Run ori with `tick` and `tock` as well and compare with upstream under the same clock |
+| tar | Times, owners, the commit in the header, and tracked files named `._*`: silently equal, also for `git archive -o`. For stdout the bytes are compared | Only for tar files that Git did not write, or if upstream varies |
+| zip | Time, comment with the commit, compression: silently equal, although the text says "that contain the time of the clock" | Only if upstream varies |
+| Packets | One packet `a\nb` for two; the text `0000` for a flush | Mark the start of each packet |
+| Bytes that are not UTF-8 | The byte ff for the text `\xff` | Compare the bytes if nothing was replaced |
+| Reftable: only refs and logs are shown, the raw bytes are not kept | Wrong checksum, positions in the footer all 0 | Check the footer; keep the raw hash as for packs |
+| Loose objects | Another compression level | Keep the raw hash |
+| multi-pack-index, `.mtimes` | Wrong checksum | Check it |
+| Not compared and not in NORMALISED | Modification times, extended attributes; order of stdout against stderr | State it, or compare as `compat/diff` does |
+
+Rules that are right: positive controls for order, stdout, missing events, members of tar files, racy
+marks that upstream always has, and destroyed blocks. A wrong object of another size is only "not
+repeated", which is listed. `proofs.py` gives the claimed results for upstream, and the same ones for ori
+(`ori-fbe6847`; 25 runs instead of 200). But it proves only t0021 and t0411: the class "proven" for the racy
+entry of t0027.45 comes from `racy()` alone. Rules of `differences.tsv` are narrow, except:
+
+* `git help -a --no-verbose`, `--exec-path`, `--man-path`: any output passes, although the reason says "nothing else".
+* `gettext`, `libcurl`, `built from commit` in the build options are equal since f2871ea and can go.
+* `t0204-*` hides the whole script and is obsolete once translations are installed.
+
+What the recorder does not see, tried with a small program: output by `dprintf`, `perror`, `pwrite`, `send` or a copy of the
+descriptor; output, status and existence of a child made by `fork()` without exec, so also what a
+detached process prints; everything while no descriptor is free (the record is dropped without a
+mark); output and end of programs that are not copies (shells, hooks, test-tool). It does see stdio, `write`,
+`writev`, `posix_spawn`, `system` and `popen` as processes, and the status after `return` from `main` if the parent is observed.
+By its construction it does not record input, environment, or data sent to children by pipes. Differences
+between upstream and ori in these calls are reported; what both do not record is not.
+
+Real data: none of the holes hides a real difference in these 145 scripts. Of 145 later differences that were not
+reported, 98 are marks of racy entries and 14 have equal texts; the others are rules, times in `access.log` and in names, and the split index of
+t0090, where every result of ori is also one of upstream. Of 72 swaps of processes,
+67 overlap in upstream; 5, all in t0410, only in ori. The one looked at (t0410.18) is a pipeline whose short
+processes just missed each other in upstream, so a stricter rule should look at all runs of upstream. Both "observed" mismatches are the merge
+scripts. All 13 silently equal files are tar files, traces and packets with other times or packet ends.
 
 ## Not looked at, or only in part
 

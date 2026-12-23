@@ -143,14 +143,13 @@ fn show(o: &Outcome) -> String {
     format!("code {:?}\nstdout:\n{}\nstderr:\n{}\ntrace:\n{}", o.code, o.out, o.err, o.trace)
 }
 
-/// `BUG: file:line: msg`. This port always finds out where it is installed, which
-/// upstream only does when built with RUNTIME_PREFIX.
+/// `BUG: file:line: msg`
 fn scrub_location(s: &str) -> String {
     let line = |l: &str| match l.strip_prefix("BUG: ").and_then(|r| r.split_once(": ")) {
         Some((_, msg)) => format!("BUG: _LOC_: {msg}\n"),
         None => format!("{l}\n"),
     };
-    s.lines().filter(|l| !l.starts_with("trace: resolved executable ")).map(line).collect()
+    s.lines().map(line).collect()
 }
 
 /// Replaces digit runs that follow `key`.

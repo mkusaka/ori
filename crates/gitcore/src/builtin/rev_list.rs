@@ -14,6 +14,7 @@ use crate::list_objects_filter_options::ListObjectsFilterChoice;
 use crate::object::ObjectType;
 use crate::object_name::repo_find_unique_abbrev;
 use crate::odb::{ObjectInfo, WANT_DISK_SIZE};
+use crate::oidmap::OidMap;
 use crate::oidset::OidSet;
 use crate::pack_bitmap::{prepare_bitmap_walk, test_bitmap_walk};
 use crate::packfile::is_promisor_object;
@@ -30,14 +31,12 @@ use crate::revision::{
 };
 use crate::stdio;
 use crate::strbuf::add_humanised_bytes;
-use crate::strmap::StrMap;
 use crate::tree_verify::verify_commits_incremental;
 use crate::usage::{b, show_usage_if_asked};
 use crate::write_or_die::maybe_flush_stdout_or_die;
 use std::cell::Cell;
 use std::sync::atomic::Ordering;
 
-const DEFAULT_OIDSET_SIZE: usize = 16 * 1024;
 const INCREMENTAL_MAX_COMMITS: u64 = 1000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,6 +104,8 @@ const USAGE: &str = "git rev-list [<options>] <commit>... [--] [<path>...]
     --bisect-vars
     --bisect-all";
 
+const DEFAULT_OIDSET_SIZE: usize = 16 * 1024;
+
 /// `struct missing_objects_map_entry`
 struct MissingObject {
     path: Vec<u8>,
@@ -142,7 +143,7 @@ struct RevListInfo {
     progress: Option<Progress>,
     progress_counter: u64,
 
-    missing_objects: StrMap<MissingObject>,
+    missing_objects: OidMap<MissingObject>,
     missing_action: MissingAction,
     missing_only: bool,
 
@@ -184,7 +185,9 @@ impl RevListInfo {
     }
 
     fn add_missing_object_entry(&mut self, oid: &ObjectId, path: &[u8], ty: ObjectType) {
-        self.missing_objects.get_or_insert_with(oid.raw(), || MissingObject { path: path.to_vec(), ty });
+        if self.missing_objects.get(oid).is_none() {
+            self.missing_objects.put(*oid, MissingObject { path: path.to_vec(), ty });
+        }
     }
 
     fn print_missing_object(&self, oid: &ObjectId, entry: &MissingObject) {
@@ -599,7 +602,7 @@ pub fn cmd_rev_list(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Op
         header_prefix: None,
         progress: None,
         progress_counter: 0,
-        missing_objects: StrMap::new_oidmap(DEFAULT_OIDSET_SIZE),
+        missing_objects: OidMap::default(),
         missing_action: MissingAction::Error,
         missing_only: false,
         show_object_names: true,
@@ -828,9 +831,10 @@ pub fn cmd_rev_list(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Op
         list_iter(revs.commits.get()).for_each(|commit| commit.object.set_flags(NOT_USER_GIVEN));
     }
 
-    let mut omitted_objects = OidSet::with_size(DEFAULT_OIDSET_SIZE);
+    let mut omitted_objects = OidSet::new(DEFAULT_OIDSET_SIZE);
     let collect_missing = info.missing_action.should_collect_missing();
     if collect_missing {
+        info.missing_objects = OidMap::new(DEFAULT_OIDSET_SIZE);
         // Add missing tips
         for oid in std::mem::take(&mut revs.missing_commits).iter() {
             info.add_missing_object_entry(oid, b"", ObjectType::None);
@@ -844,7 +848,7 @@ pub fn cmd_rev_list(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Op
     }
     if collect_missing {
         for (oid, entry) in info.missing_objects.iter() {
-            info.print_missing_object(&ObjectId::from_raw(oid, repo.hash_algo()), entry);
+            info.print_missing_object(oid, entry);
         }
     }
 

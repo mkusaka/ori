@@ -68,7 +68,7 @@ git notes --ref a merge; echo "=$?"; git notes --ref a merge b c; echo "=$?"; gi
 git notes --ref many merge -s ours oddmany; git notes --ref oddmany merge -v -v -v -s theirs oddfew
 echo '* binary' >.git/info/attributes; git notes --ref a merge b
 mkdir .git/NOTES_MERGE_WORKTREE; git notes --ref a merge b; echo "=$?"; git notes --ref c merge a
-GIT_TRACE=1 GIT_TRACE_BARE=1 git notes --ref a merge b 2>&1 | grep -v '^trace: resolved executable'
+GIT_TRACE=1 GIT_TRACE_BARE=1 git notes --ref a merge b
 git -c merge.default=union notes --ref a merge b; echo "=$?"; git -c merge.conflictStyle=diff3 notes --ref a merge b
 # SHA-256
 cd ../sha256; git notes; git notes add -m x c1; git notes append -m y c2; git notes copy c2 c3; git notes remove c2; git notes list c1; git notes --ref many remove c3; git notes --ref many prune -v | tail -3
