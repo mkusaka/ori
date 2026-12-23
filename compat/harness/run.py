@@ -53,7 +53,7 @@ def parse_tap(text):
                 skip_all = s.group(1) or "unspecified"
         elif line.startswith("Bail out!"):
             bail = line
-    return tests, plan, skip_all, bail
+    return tests, plan, skip_all, bail, unported
 
 
 def parse_subject(text):
@@ -117,7 +117,7 @@ def run_one(script, impl_dir, lane, out, timeout, verbose, trace=False):
             pass
         p.wait()
     text = tap.read_text(errors="replace")
-    tests, plan, skip_all, bail = parse_tap(text)
+    tests, plan, skip_all, bail, unported = parse_tap(text)
     if verbose:
         for f in (root / "test-results").glob("*.out"):
             shutil.copy(f, out / "tap" / (script[:-3] + ".log"))
@@ -125,7 +125,7 @@ def run_one(script, impl_dir, lane, out, timeout, verbose, trace=False):
     shutil.rmtree(root, ignore_errors=True)
     return {"script": script, "exit": rc, "timeout": timed_out, "plan": plan,
             "skip_all": skip_all, "bail": bail, "seconds": round(time.time() - start, 2),
-            "tests": tests, **({"subject": parse_subject(text)} if trace else {})}
+            "tests": tests, **({"unported": unported} if unported else {}), **({"subject": parse_subject(text)} if trace else {})}
 
 
 def main():

@@ -16,7 +16,15 @@ runs in the lane, whether or not ori ran it. Results come from one run only.
                denominator)
 
 The known breakages of upstream are counted separately: "fixed" if ori passes
-them, "broken" if it fails as well or has no result.
+them, "broken" if it fails as well. Without a result they are problems, see below.
+
+What the classes do not show is listed as "problem": scripts that failed, timed
+out or bailed out although no test says so, something that is not ported after
+the last test, tests that ori fails and upstream skips, and tests that upstream
+does not have. Scripts that ran again with --update are listed as "again".
+
+The exit status is 1 if anything but "match", "environment" and "display" is in
+the denominator, or if there is a problem.
 
 A test is identified by its script, its title and how many tests of that title
 come before it. Its number is not used: t1517 has tests for each command that is
@@ -67,7 +75,9 @@ def load_differences():
 def classify(expected, test, examined):
     # Never in the denominator, so that this is the same for every run.
     if expected == "k":
-        return "fixed" if test and test["status"] == "fixed-breakage" else "broken"
+        if test is None or test["status"] == "skip":
+            return "no-result"
+        return "fixed" if test["status"] == "fixed-breakage" else "broken"
     if test is None or test["status"] == "skip":
         return "not-run"
     if test.get("unported"):
@@ -78,12 +88,23 @@ def classify(expected, test, examined):
 
 
 def evaluate(rows, examined, label, lane):
-    """The class of each test in the lane, or None if the lane was not run."""
+    """The class of each test in the lane and a list of problems, or None if the lane was not run."""
     path = RUNS / label / lane / "results.jsonl"
     if not path.exists():
         return None
-    tests = {}
+    tests, problems, expected_ids = {}, [], set()
+    excluded = {script for script, _, kind, _, _ in rows if kind == "excluded"}
     for record in map(json.loads, path.open()):
+        if record["script"] not in excluded:
+            failed = any(t["status"] == "fail" for t in record["tests"])
+            if record["timeout"]:
+                problems.append(f"{record['script']}: timed out")
+            elif record["exit"] and not failed:
+                problems.append(f"{record['script']}: exit status {record['exit']} without a failed test")
+            if record["bail"]:
+                problems.append(f"{record['script']}: {record['bail']}")
+            if record.get("unported"):
+                problems.append(f"{record['script']}: not ported, after the last test: {'; '.join(record['unported'])}")
         tests.update(zip(numbered(record["script"], map(title, record["tests"])), record["tests"]))
     result = {}
     names = {}
@@ -96,15 +117,23 @@ def evaluate(rows, examined, label, lane):
         if expected == "-":
             continue
         identity = next(identities[script])
+        expected_ids.add(identity)
         # A failure of upstream says nothing.
         if kind in ("excluded", "observer") or expected == "f":
             continue
         key = script, int(n), name
+        test = tests.get(identity)
         if expected == "s":
             result[key] = kind, "skipped"
+            if test and test["status"] == "fail":
+                problems.append(f"{script}: fails, but upstream skips it: {name}")
         else:
-            result[key] = kind, classify(expected, tests.get(identity), examined.get(key[:2]))
-    return result
+            result[key] = kind, classify(expected, test, examined.get(key[:2]))
+            if result[key][1] == "no-result":
+                problems.append(f"{script}: no result for a known breakage: {name}")
+    problems += [f"{script}: {test['status']}, but upstream has no such test: {name}" for (script, name, _), test in tests.items()
+                 if script not in excluded and (script, name, _) not in expected_ids]
+    return result, problems
 
 
 def count(result, select=lambda key, kind: True):
@@ -141,22 +170,28 @@ def main():
     rows, digest = load_manifest(a.os)
     examined = load_differences()
     print(f"manifest {a.os}.tsv sha256 {digest}")
-    binaries = set()
+    binaries, bad = set(), False
     for lane in LANES:
-        result = evaluate(rows, examined, a.label, lane)
-        if result is None:
+        evaluated = evaluate(rows, examined, a.label, lane)
+        if evaluated is None:
             print(f"\n== {lane}: not run")
             continue
+        result, problems = evaluated
         meta = json.loads((RUNS / a.label / lane / "meta.json").read_text())
         binaries.add(meta["binary_sha256"])
         print(f"\n== {lane}: commit {meta.get('ori_commit', '-')}{' (modified)' if meta.get('ori_dirty') else ''}"
               f" binary {meta['binary_sha256'][:16]}")
-        table(result, evaluate(rows, examined, a.previous, lane) if a.previous else None)
+        table(result, (evaluate(rows, examined, a.previous, lane) or [None])[0] if a.previous else None)
+        for update in meta.get("updated", []):
+            print(f"again\t{update['at']}\t{' '.join(update['scripts'])}")
+        print(*(f"problem\t{p}" for p in problems), sep="\n", end="\n" if problems else "")
+        bad |= bool(problems) or any(cls in ("different", "unsupported", "not-run") for _, cls in result.values())
         for (script, n, name), (_, cls) in sorted(result.items()):
             if cls in a.list:
                 print(f"{cls}\t{script}\t{n}\t{name}")
     if len(binaries) > 1:
         sys.exit("the lanes are of different builds: they are no result for one candidate")
+    sys.exit(bad)
 
 
 if __name__ == "__main__":
