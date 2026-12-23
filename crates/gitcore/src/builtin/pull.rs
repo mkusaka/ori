@@ -337,7 +337,7 @@ impl Pull {
     /// 3. We fetched from the branch's or repo's default remote, but:
     ///
     ///    a. We are not on a branch, so there will never be a configured branch to
-    ///   merge with.
+    ///    merge with.
     ///
     ///    b. We are on a branch, but there is no configured branch to merge with.
     ///
