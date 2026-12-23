@@ -20,6 +20,8 @@ pub mod trace;
 pub mod advice;
 
 pub mod abspath;
+pub mod add_interactive;
+pub mod add_patch;
 pub mod alias;
 pub mod alloc;
 pub mod apply;
