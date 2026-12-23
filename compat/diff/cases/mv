@@ -1,0 +1,62 @@
+cd r && git mv
+cd r && git mv a
+cd r && git mv -h
+cd r && git mv a z && git ls-files -s && ls
+cd r && git mv -v a z && git status --porcelain
+cd r && git mv -n a z && git status --porcelain
+cd r && git mv a b; git status --porcelain
+cd r && git mv -f a b; git status --porcelain; cat b
+cd r && git mv -fv a b
+cd r && git mv a d && git status --porcelain
+cd r && git mv a d/ && git status --porcelain
+cd r && git mv a new/ ; git status --porcelain
+cd r && git mv a new/z ; git status --porcelain
+cd r && git mv d new/ && git status --porcelain
+cd r && git mv d o && git status --porcelain && ls o
+cd r && git mv -v d dd && git status --porcelain && ls
+cd r && git mv d d/e
+cd r && git mv d d
+cd r && git mv a a
+cd r && git mv d/ o/ && git status --porcelain
+cd r && git mv a b c o && git status --porcelain
+cd r && git mv a nope o; git status --porcelain
+cd r && git mv -k a nope untracked o; git status --porcelain
+cd r && git mv -k nope o; git status --porcelain
+cd r && git mv a b c
+cd r && git mv a b nope
+cd r && git mv untracked z
+cd r && git mv nope z
+cd r && git mv empty z
+cd r && git mv du z
+cd r && git mv a untracked
+cd r && git mv -f a untracked && git status --porcelain && cat untracked
+cd r && git mv a du && git status --porcelain
+cd r && git mv a d/x
+cd r && git mv -f a d/x && git status --porcelain
+cd r && git mv a o/o d; git status --porcelain
+cd r && mkdir q && echo a >q/a && git add q && git mv a q/a d; git status --porcelain
+cd r && git mv d a
+cd r && git mv -f d a
+cd r && git mv link z && git ls-files -s
+cd r && git mv a link/z
+cd r && ln -s d ld && git mv a ld/z; git mv a ld; git status --porcelain
+cd r && git mv a A && git ls-files -s && ls
+cd r && git mv d D && git ls-files -s && ls
+cd r/d && git mv x ../z && git status --porcelain
+cd r/d && git mv x .. && git status --porcelain
+cd r/d && git mv ../a . && git status --porcelain
+cd r/d && git mv . ../dd; git status --porcelain
+cd r && git mv a /tmp/x
+cd r && printf '100644 %s 2\ta\n100644 %s 3\ta\n' $(git rev-parse HEAD:a HEAD:b) | git update-index --index-info && git mv a z; git ls-files -s
+cd r && touch .git/index.lock && git mv a z; ls
+cd r && rm a && git mv a z; git status --porcelain
+cd r && git update-index --skip-worktree a && rm a && git mv a z; git ls-files -s
+cd r && git update-index --skip-worktree a && rm a && git mv --sparse a z; git ls-files -ts; ls
+cd r && git sparse-checkout set --cone d && git mv d/x o; git ls-files -ts; ls
+cd r && git sparse-checkout set --cone d && git mv --sparse d/x o; git ls-files -ts; ls
+cd r && git sparse-checkout set --cone d && git mv --sparse o d; git ls-files -ts; ls d
+cd r && git sparse-checkout set --cone d && git mv --sparse -v o/o a; git ls-files -ts; ls
+cd r && git sparse-checkout set --cone d && git mv --sparse d o; git ls-files -ts; ls
+cd r && git sparse-checkout set --cone d && echo dirty >d/x && git mv --sparse d/x o; git ls-files -ts; ls
+cd r && git sparse-checkout set --cone d && git mv o z; git ls-files -ts; ls
+cd r && git sparse-checkout set --cone d && git mv -k o d/x z; git ls-files -ts; ls

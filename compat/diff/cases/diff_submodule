@@ -1,0 +1,32 @@
+git diff --submodule=log s1 s2
+git diff --submodule=log s2 s1
+git diff --submodule=log s2 s3
+git diff --submodule=log s3 s2
+git diff --submodule=log -R s3 s2
+git diff --submodule=log s4 s5
+git diff --submodule=log s5 s4
+git diff --submodule=log s4 s4~1
+git diff --submodule s1 s3
+git diff --submodule=short s1 s3
+git diff --submodule=diff s1 s2
+git diff --submodule=diff s2 s3
+git diff --submodule=diff s5 s4
+git diff --submodule=diff -R s1 s2
+git diff --submodule=diff --color=always s1 s2
+git diff --submodule=log --color=always s2 s3
+git diff --submodule=log --line-prefix='| ' s2 s3
+git diff --submodule=log --stat -p s2 s3
+git log -p --submodule --format=%s
+git log -p --submodule=log --format=%s -- sm
+git -c diff.submodule=log show s3
+git -c diff.submodule=log -c i18n.logOutputEncoding=ISO-8859-1 show s3
+git -C sm checkout -q origin/main; echo x >>sm/one; echo y >sm/new; git diff --submodule=log s1
+git -C sm checkout -q origin/main; echo x >>sm/one; echo y >sm/new; git diff --submodule=diff s1
+git -C sm checkout -q origin/main; git diff --submodule=log; git diff --cached --submodule=log s1
+rm -rf sm; git diff --submodule=log s1 s2
+rm -rf sm; git diff --submodule=diff s1 s2
+rm -rf sm .git/modules; git diff --submodule=log s1 s2
+git update-index --cacheinfo 160000,$(git rev-parse HEAD),sm; git diff --cached --submodule=log s1
+git update-index --cacheinfo 160000,$(git rev-parse HEAD),sm; git diff --cached --submodule=diff s1
+git -c submodule.sm.ignore=all diff --submodule=log s1 s2
+git diff --submodule=log --ignore-submodules=all s1 s2

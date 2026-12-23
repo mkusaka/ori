@@ -1,0 +1,138 @@
+git upload-pack
+git upload-pack -h
+git upload-pack --bogus srv
+git upload-pack a b
+git upload-pack missing
+git upload-pack --strict srv
+git upload-pack --strict srv/.git </dev/null
+git upload-pack srv </dev/null
+printf 0000 | git upload-pack srv
+printf 0000 | git upload-pack --timeout=5 srv
+git upload-pack --advertise-refs srv
+git upload-pack --http-backend-info-refs srv
+git upload-pack --advertise-refs void
+git upload-pack --advertise-refs shallow
+GIT_PROTOCOL=version=1 git upload-pack --advertise-refs srv
+printf 0000 | GIT_PROTOCOL=version=1 git upload-pack srv
+printf 0000 | GIT_PROTOCOL=version=1 git upload-pack --stateless-rpc srv
+GIT_PROTOCOL=version=2 git upload-pack --advertise-refs srv
+printf 0000 | GIT_PROTOCOL=version=2 git upload-pack srv
+GIT_NAMESPACE=ns git upload-pack --advertise-refs srv
+git -C srv config transfer.hideRefs refs/hidden; git upload-pack --advertise-refs srv
+git -C srv config uploadpack.hideRefs refs/heads; git -C srv config --add uploadpack.hideRefs '!refs/heads/side'; git upload-pack --advertise-refs srv
+git -C srv config uploadpack.hideRefs refs/; git -C srv config --add uploadpack.hideRefs HEAD; git upload-pack --advertise-refs srv
+git -C srv config uploadpack.allowTipSHA1InWant true; git upload-pack --advertise-refs srv | head -c 700 | tr '\0' ' '
+git -C srv config uploadpack.allowReachableSHA1InWant true; git upload-pack --advertise-refs srv | head -c 700 | tr '\0' ' '
+git -C srv config uploadpack.allowAnySHA1InWant true; git -C srv config uploadpack.allowFilter true; git upload-pack --advertise-refs srv | head -c 700 | tr '\0' ' '
+git -C srv config uploadpack.allowFilter true; git -C srv config uploadpack.allowRefInWant true; git -C srv config uploadpack.allowSidebandAll true; git -C srv config uploadpack.blobPackfileUri 'a b c'; GIT_PROTOCOL=version=2 git upload-pack --advertise-refs srv
+git -C srv config uploadpack.keepAlive x; git upload-pack --advertise-refs srv
+git -C srv config uploadpackfilter.tree.maxDepth x; git upload-pack --advertise-refs srv
+printf '[uploadpackfilter "tree"]\n\tmaxDepth\n' >>srv/.git/config; git upload-pack --advertise-refs srv
+printf '[uploadpack]\n\thideRefs\n' >>srv/.git/config; git upload-pack --advertise-refs srv
+printf '[uploadpack]\n\tpackObjectsHook\n' >>../home/.gitconfig; git upload-pack --advertise-refs srv
+printf '[uploadpack]\n\tlazyFetchTrusted = rel\n\tlazyFetchTrusted = *\n' >>../home/.gitconfig; printf 0000 | git upload-pack srv
+. ./lib; v2 srv "want $(o main)" no-progress done
+. ./lib; v2 srv "want $(o main)" no-progress done >out; sed 1d out | wc -c; tail -c 4 out
+. ./lib; v2 srv "want $(o main)" "want $(o side)" "want $(o main)" ofs-delta thin-pack no-progress "have $(o l3)" done
+. ./lib; v2 srv "want $(o main)" "have $(o l3)" no-progress
+. ./lib; v2 srv "want $(o main)" "have $(o l3)" "have $(o side)" wait-for-done no-progress
+. ./lib; v2 srv "have $(o l3)" wait-for-done
+. ./lib; v2 srv "want $(o main)" "have $(o main)"
+. ./lib; v2 srv "want $(o main)" "have $(o main | tr 0-9a-f 1-9a-f0)"
+. ./lib; v2 srv "want $(o side)" "have $(o l5)"
+. ./lib; v2 srv "want $(o main)" "have $(o loose)" "have $(o v1)" done no-progress
+. ./lib; v2 srv
+. ./lib; v2 srv "have $(o main)"
+. ./lib; v2 srv "want $(o v1)" include-tag no-progress done
+. ./lib; v2 srv "want $(o l4)" include-tag no-progress done
+. ./lib; v2 srv "want $(o gone)" no-progress done
+. ./lib; v2 srv "want $(o loose)" no-progress done
+. ./lib; v2 srv "want $(o main | tr 0-9a-f 1-9a-f0)" done
+. ./lib; v2 srv "want main"
+. ./lib; v2 srv "have main"
+. ./lib; v2 srv "bogus"
+. ./lib; v2 srv "want-ref refs/heads/main"
+. ./lib; git -C srv config uploadpack.allowRefInWant true; v2 srv "want-ref refs/heads/main" "want-ref refs/tags/v1" "want-ref refs/heads/side" no-progress done
+. ./lib; git -C srv config uploadpack.allowRefInWant true; v2 srv "want-ref refs/heads/main" "want-ref refs/heads/main"
+. ./lib; git -C srv config uploadpack.allowRefInWant true; v2 srv "want-ref refs/heads/none"
+. ./lib; git -C srv config uploadpack.allowRefInWant true; git -C srv config transfer.hideRefs refs/hidden; v2 srv "want-ref refs/hidden/h"
+. ./lib; export GIT_NAMESPACE=ns; git -C srv config uploadpack.allowRefInWant true; v2 srv "want-ref refs/heads/x" no-progress done
+. ./lib; v2 srv "want $(o main)" "deepen 1" no-progress done
+. ./lib; v2 srv "want $(o main)" "deepen 2" "have $(o l1)" no-progress done
+. ./lib; v2 srv "want $(o main)" "shallow $(o l5)" "deepen 3" "have $(o l5)" no-progress done
+. ./lib; v2 srv "want $(o main)" "shallow $(o l4)" "deepen 1" deepen-relative "have $(o l5)" no-progress done
+. ./lib; v2 srv "want $(o main)" "shallow $(o l4)" "deepen 2147483647" "have $(o l5)" no-progress done
+. ./lib; v2 srv "want $(o main)" "shallow $(o l4)" "have $(o l5)" no-progress done
+. ./lib; v2 srv "want $(o main)" "shallow $(o main | tr 0-9a-f 1-9a-f0)" no-progress done
+. ./lib; v2 srv "want $(o main)" "shallow $(o v1)" done
+. ./lib; v2 srv "want $(o main)" "shallow x"
+. ./lib; v2 srv "want $(o main)" "deepen 0"
+. ./lib; v2 srv "want $(o main)" "deepen 1x"
+. ./lib; v2 srv "want $(o main)" "deepen 0x2" no-progress done
+. ./lib; v2 srv "want $(o main)" "deepen-since 1113211990" no-progress done
+. ./lib; v2 srv "want $(o main)" "deepen-since 2000000000" no-progress done
+. ./lib; v2 srv "want $(o main)" "deepen-since -1" no-progress done
+. ./lib; v2 srv "want $(o main)" "deepen-since x" no-progress done
+. ./lib; v2 srv "want $(o main)" "deepen-not l3" no-progress done
+. ./lib; v2 srv "want $(o main)" "deepen-not refs/tags/l3" "deepen-not l2" "have $(o l1)" no-progress done
+. ./lib; v2 srv "want $(o main)" "deepen-not none" no-progress done
+. ./lib; git -C srv update-ref refs/heads/l3 side; v2 srv "want $(o main)" "deepen-not l3" no-progress done
+. ./lib; v2 srv "want $(o main)" "deepen 1" "deepen-not l3" no-progress done
+. ./lib; v2 shallow "want $(o main)" no-progress done
+. ./lib; v2 shallow "want $(o main)" "shallow $(o edge)" no-progress done
+. ./lib; v2 shallow "want $(o main)" "deepen 1" no-progress done
+. ./lib; v2 srv "want $(o main)" "filter blob:none" no-progress done
+. ./lib; git -C srv config uploadpack.allowFilter true; v2 srv "want $(o main)" "filter blob:none" no-progress done
+. ./lib; git -C srv config uploadpack.allowFilter true; v2 srv "want $(o main)" "filter blob:limit=1k" no-progress done
+. ./lib; git -C srv config uploadpack.allowFilter true; v2 srv "want $(o main)" "filter tree:1" "filter blob:none" no-progress done
+. ./lib; git -C srv config uploadpack.allowFilter true; v2 srv "want $(o main)" "filter bogus" no-progress done
+. ./lib; git -C srv config uploadpack.allowFilter true; git -C srv config uploadpackfilter.allow false; v2 srv "want $(o main)" "filter blob:none" done
+. ./lib; git -C srv config uploadpack.allowFilter true; git -C srv config uploadpackfilter.blob:none.allow false; v2 srv "want $(o main)" "filter combine:tree:2+blob:none" done
+. ./lib; git -C srv config uploadpack.allowFilter true; git -C srv config uploadpackfilter.tree.maxDepth 2; v2 srv "want $(o main)" "filter tree:3" done
+. ./lib; git -C srv config uploadpack.allowFilter true; git -C srv config uploadpackfilter.allow false; git -C srv config uploadpackfilter.tree.maxDepth 2; v2 srv "want $(o main)" "filter tree:2" no-progress done
+. ./lib; git -C srv config uploadpack.allowSidebandAll true; v2 srv "want $(o main)" "have $(o l3)" sideband-all no-progress
+. ./lib; git -C srv config uploadpack.allowSidebandAll true; v2 srv sideband-all "want $(o main | tr 0-9a-f 1-9a-f0)" done
+. ./lib; git -C srv config uploadpack.allowSidebandAll true; git -C srv config uploadpack.blobPackfileUri "$(o maintop) $(o maintop) https://example.com/x.pack"; v2 srv "want $(o main)" sideband-all "packfile-uris https,http" no-progress done
+. ./lib; git -C srv config uploadpack.allowSidebandAll true; git -C srv config uploadpack.blobPackfileUri "$(o maintop) $(o maintop) https://example.com/x.pack"; v2 srv "want $(o main)" sideband-all "packfile-uris https" "packfile-uris http" no-progress done
+. ./lib; git -C srv config uploadpack.blobPackfileUri "$(o maintop) $(o maintop) https://example.com/x.pack"; v2 srv "want $(o main)" "packfile-uris https" no-progress done
+. ./lib; p command=fetch "object-format=$algo" 0001 "want $(o main)" 0001 | GIT_PROTOCOL=version=2 git upload-pack --stateless-rpc srv
+. ./lib; p command=fetch "object-format=$algo" 0001 "want $(o main)" 0002 | GIT_PROTOCOL=version=2 git upload-pack --stateless-rpc srv
+. ./lib; p command=fetch "object-format=$algo" 0001 "want $(o main)" "have $(o l3)" no-progress 0000 command=fetch "object-format=$algo" 0001 "want $(o l5)" no-progress done 0000 | GIT_PROTOCOL=version=2 git upload-pack srv
+. ./lib; GIT_TRACE2_EVENT="$PWD/ev" v2 srv "want $(o main)" "deepen 2" no-progress done >/dev/null; grep -o '"fetch-info".*' ev; rm ev
+. ./lib; v0 srv 0000
+. ./lib; v0 srv "want $(o main) side-band-64k no-progress" 0000 done
+. ./lib; v0 srv "want $(o main) side-band no-progress ofs-delta thin-pack" 0000 "have $(o l3)" done
+. ./lib; v0 srv "want $(o main) no-progress" 0000 done
+. ./lib; v0 srv "want $(o main) multi_ack_detailed no-done side-band-64k no-progress" 0000 "have $(o l3)" 0000
+. ./lib; v0 srv "want $(o main) multi_ack_detailed side-band-64k no-progress" 0000 "have $(o l3)" "have $(o main | tr 0-9a-f 1-9a-f0)" 0000
+. ./lib; v0 srv "want $(o main) multi_ack side-band-64k no-progress" 0000 "have $(o l3)" "have $(o l2)" "have $(o main | tr 0-9a-f 1-9a-f0)" done
+. ./lib; v0 srv "want $(o main) side-band-64k no-progress" 0000 "have $(o l3)" "have $(o l5)" 0000 done
+. ./lib; v0 srv "want $(o main)" 0000
+. ./lib; v0 srv "want $(o main)" 0000 "have x"
+. ./lib; v0 srv "want $(o main)" 0000 "haves"
+. ./lib; v0 srv "want main" 0000
+. ./lib; v0 srv "bogus" 0000
+. ./lib; v0 srv "want $(o main)" "filter blob:none" 0000
+. ./lib; git -C srv config uploadpack.allowFilter true; v0 srv "want $(o main) filter no-progress" "filter blob:none" 0000 done
+. ./lib; v0 srv "want $(o main) side-band-64k no-progress" "deepen 2" 0000 done
+. ./lib; v0 srv "want $(o main) no-progress deepen-relative" "shallow $(o l4)" "deepen 1" 0000 "have $(o l5)" done
+. ./lib; v0 srv "want $(o main) side-band-64k no-progress" "shallow $(o l4)" 0000 "have $(o l5)" done
+. ./lib; v0 srv "want $(o main) side-band-64k no-progress" "deepen-not l2" 0000 done
+. ./lib; v0 srv "want $(o l2) side-band-64k no-progress" 0000 done
+. ./lib; v0 srv "want $(o gone)" 0000 done
+. ./lib; v0 srv "want $(o loose)" 0000 done
+. ./lib; v0 srv "want $(o main | tr 0-9a-f 1-9a-f0)" 0000 done
+. ./lib; v0c srv "want $(o l2) no-progress" 0000 done
+. ./lib; v0c srv "want $(o main) side-band-64k no-progress include-tag" 0000 "have $(o l2)" 0000 done
+. ./lib; v0c srv "want $(o main5)" 0000 done
+. ./lib; git -C srv config uploadpack.allowReachableSHA1InWant true; v0c srv "want $(o main5) no-progress" 0000 done
+. ./lib; git -C srv config uploadpack.allowReachableSHA1InWant true; v0c srv "want $(o gone) no-progress" 0000 done
+. ./lib; git -C srv config uploadpack.allowAnySHA1InWant true; v0c srv "want $(o gone) no-progress" 0000 done
+. ./lib; git -C srv config transfer.hideRefs refs/hidden; git -C srv update-ref -d refs/heads/side; v0c srv "want $(o side) no-progress" 0000 done
+. ./lib; git -C srv config uploadpack.allowTipSHA1InWant true; git -C srv config transfer.hideRefs refs/hidden; git -C srv update-ref -d refs/heads/side; v0c srv "want $(o side) no-progress" 0000 done
+. ./lib; f=$(o maintop | sed 's,..,&/,'); rm srv/.git/objects/$f; v0 srv "want $(o main) side-band-64k no-progress" 0000 done
+. ./lib; f=$(o maintop | sed 's,..,&/,'); rm srv/.git/objects/$f; v0 srv "want $(o main) no-progress" 0000 done
+printf '#!/bin/sh\necho "$@" >&2; printf "PACKstub"\n' >h; chmod +x h; git config --global uploadpack.packObjectsHook "$PWD/h"; . ./lib; v2 srv "want $(o main)" "have $(o l3)" thin-pack ofs-delta include-tag "deepen 2" done
+printf '#!/bin/sh\nsleep 2; printf PACK; sleep 2; exit 3\n' >h; chmod +x h; git config --global uploadpack.packObjectsHook "$PWD/h"; git config --global uploadpack.keepAlive 1; . ./lib; v2 srv "want $(o main)" done
+printf '#!/bin/sh\ncat >/dev/null; kill -9 $$\n' >h; chmod +x h; git config --global uploadpack.packObjectsHook "$PWD/h"; . ./lib; v2 srv "want $(o main)" done
+printf '#!/bin/sh\necho stub\n' >h; chmod +x h; git -C srv config uploadpack.packObjectsHook "$PWD/h"; . ./lib; v2 srv "want $(o main)" no-progress done

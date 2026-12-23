@@ -20,8 +20,8 @@ fn ours() -> String {
     ours.expect("cargo builds the examples along with the tests").to_str().unwrap().to_owned()
 }
 
-/// Which files make up the index, and their contents.
-type Files = BTreeMap<PathBuf, Vec<u8>>;
+/// Which files make up the index, their contents and when they were written.
+type Files = BTreeMap<PathBuf, (Vec<u8>, SystemTime)>;
 
 fn index_files(repo: &Repo) -> Files {
     let dir = repo.dir.join(".git");
@@ -30,15 +30,20 @@ fn index_files(repo: &Repo) -> Files {
         let name = p.file_name().unwrap().to_str().unwrap();
         name.starts_with("index") || name.starts_with("sharedindex")
     });
-    index.map(|p| (p.clone(), std::fs::read(p).unwrap())).collect()
+    let modified = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
+    index.map(|p| (p.clone(), (std::fs::read(&p).unwrap(), modified(&p)))).collect()
 }
 
+/// The times are part of the input: entries that are not older than the index
+/// file are racily clean, and written with a size of 0. With the time of the
+/// copy, this would depend on the second in which each tool has its turn.
 fn restore(repo: &Repo, files: &Files) {
     for path in index_files(repo).keys() {
         std::fs::remove_file(path).unwrap();
     }
-    for (path, data) in files {
+    for (path, (data, time)) in files {
         std::fs::write(path, data).unwrap();
+        File::open(path).unwrap().set_times(FileTimes::new().set_modified(*time)).unwrap();
     }
 }
 
@@ -80,15 +85,15 @@ fn both(repo: &Repo, args: &[&str], env: &[(&str, &str)]) -> String {
     assert_eq!(ours, theirs, "{args:?} {env:?}");
     let names = |files: &Files| files.keys().cloned().collect::<Vec<_>>();
     assert_eq!(names(&our_files), names(&their_files), "{args:?} {env:?}");
-    for (path, data) in &their_files {
-        let at = data.iter().zip(&our_files[path]).position(|(a, b)| a != b);
-        assert!(*data == our_files[path], "{args:?} {env:?}: {} differs at {at:?}", path.display());
+    for (path, (data, _)) in &their_files {
+        let at = data.iter().zip(&our_files[path].0).position(|(a, b)| a != b);
+        assert!(*data == our_files[path].0, "{args:?} {env:?}: {} differs at {at:?}", path.display());
     }
     theirs
 }
 
 fn has_extension(repo: &Repo, name: &str) -> bool {
-    index_files(repo).values().any(|data| data.windows(4).any(|w| w == name.as_bytes()))
+    index_files(repo).values().any(|(data, _)| data.windows(4).any(|w| w == name.as_bytes()))
 }
 
 /// Observes the index with all commands, and rewrites it in both ways.
@@ -321,7 +326,7 @@ fn corruption() {
     populate(&repo);
     repo.git(&["commit", "-qm", "first"]);
     let good = index_files(&repo);
-    let (path, data) = good.first_key_value().unwrap();
+    let (path, (data, _)) = good.first_key_value().unwrap();
     let nr = u32::from_be_bytes(data[8..12].try_into().unwrap());
     let with = |edit: &dyn Fn(&mut Vec<u8>), env: &[(&str, &str)]| {
         let mut data = data.clone();

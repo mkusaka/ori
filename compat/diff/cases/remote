@@ -1,0 +1,175 @@
+git remote
+git remote -v
+git remote --verbose show
+git remote show
+git remote -h
+git remote unknown
+git remote --bad
+git remote add -h
+git remote rename -h
+git remote rm -h
+git remote remove -h
+git remote set-head -h
+git remote set-branches -h
+git remote get-url -h
+git remote set-url -h
+git remote show -h
+git remote prune -h
+git remote update -h
+# add
+git remote add new ../new
+git remote add
+git remote add new
+git remote add new ../new extra
+git remote add origin ../new
+git remote add 'bad name..' ../new
+git remote add origin/sub ../new
+git remote add nested ../new
+git remote add --tags new ../new
+git remote add --no-tags new ../new
+git remote add -t main -t topic new ../new
+git remote add -t main -m main new ../new
+git remote add -m main new ../new && git symbolic-ref refs/remotes/new/HEAD
+git remote add --mirror new ../new
+git remote add --mirror=fetch new ../new
+git remote add --mirror=push new ../new
+git remote add --mirror=fetch -t heads/main new ../new
+git remote add --mirror=push -t heads/main new ../new
+git remote add --mirror=fetch -m main new ../new
+git remote add --mirror=both new ../new
+git remote add --mirror --no-mirror new ../new
+git -c remote.new.url=elsewhere remote add new ../new
+git remote add legacy ../new
+# rename
+git remote rename
+git remote rename origin
+git remote rename missing new
+git remote rename origin fork
+git remote rename origin 'bad..name'
+git remote rename origin new
+git remote rename --progress origin new
+git remote rename --no-progress fork new
+git remote rename origin origin
+git remote rename legacy legacy
+git remote rename short short
+git remote rename legacy new
+git remote rename mirror new
+git remote rename origin origin/nested
+git remote rename nested/one nested
+git config remote.pushDefault origin && git remote rename origin new
+git config --global remote.pushDefault origin && git remote rename origin new
+git -c remote.pushDefault=origin remote rename origin new
+git config remote.origin.fetch refs/heads/main:refs/heads/up --add; git remote rename origin new
+git update-ref refs/remotes/new/x HEAD; git remote rename origin new
+git update-ref refs/remotes/new/main HEAD; git remote rename origin new
+# remove
+git remote remove
+git remote rm origin
+git remote remove origin
+git remote remove origin fork
+git remote remove missing
+git remote remove mirror
+git remote remove fork
+git remote remove legacy
+git config remote.pushDefault origin && git remote remove origin
+git config --global remote.pushDefault origin && git remote remove origin
+git config remote.origin.fetch refs/heads/main:refs/heads/side --add; git remote rm origin
+git config remote.origin.fetch 'refs/heads/*:refs/heads/*' --add; git remote rm origin
+git config remote.other.url x; git config remote.other.fetch refs/heads/gone:refs/remotes/origin/gone; git remote rm origin
+# set-head
+git remote set-head
+git remote set-head origin
+git remote set-head origin topic
+git remote set-head origin missing
+git remote set-head origin -d
+git remote set-head origin -d topic
+git remote set-head -a -d origin
+git remote set-head fork --delete
+git remote set-head -a origin
+git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/topic; git remote set-head -a origin
+git symbolic-ref refs/remotes/origin/HEAD refs/heads/side; git remote set-head -a origin
+git update-ref --no-deref refs/remotes/origin/HEAD main; git remote set-head -a origin
+git remote set-head -d origin; git remote set-head -a origin
+git config remote.origin.followRemoteHEAD always; git remote set-head origin topic
+git config remote.origin.followRemoteHEAD always; git remote set-head origin -a
+git symbolic-ref -d refs/remotes/origin/HEAD; git remote set-head origin -d
+git symbolic-ref HEAD refs/heads/topic; git -C ../up symbolic-ref HEAD refs/heads/new; git remote set-head origin -a
+git -C ../up symbolic-ref HEAD refs/heads/none; git remote set-head origin -a
+git -c protocol.version=0 -C ../up update-ref --no-deref HEAD main; git -c protocol.version=0 remote set-head origin -a
+git config remote.missing.uploadpack "$(git config remote.origin.uploadpack)"; git remote set-head -a missing
+# set-branches
+git remote set-branches
+git remote set-branches missing main
+git remote set-branches origin
+git remote set-branches origin main topic
+git remote set-branches --add origin main 'x/*'
+git remote set-branches mirror heads/main
+git remote set-branches --add mirror heads/main
+# get-url
+git remote get-url
+git remote get-url origin
+git remote get-url fork
+git remote get-url --all fork
+git remote get-url --push fork
+git remote get-url --push --all fork
+git remote get-url --push origin
+git remote get-url missing
+git remote get-url origin fork
+git config url.https://example.com/.insteadOf ../; git remote get-url origin; git remote -v
+git config url.https://example.com/.pushInsteadOf ../; git remote get-url --push origin; git remote -v
+# set-url
+git remote set-url
+git remote set-url origin
+git remote set-url origin new
+git remote set-url fork new
+git remote set-url fork new second
+git remote set-url fork new '^second'
+git remote set-url fork new 'none'
+git remote set-url fork new '('
+git remote set-url --push fork new
+git remote set-url --push origin new
+git remote set-url --push fork new push
+git remote set-url --push origin new push
+git remote set-url --add fork new
+git remote set-url --add --push fork new
+git remote set-url --add --push origin new
+git remote set-url --delete fork second
+git remote set-url --delete fork git
+git remote set-url --delete fork none
+git remote set-url --delete --push fork push
+git remote set-url --delete --add fork push
+git remote set-url --add fork push extra
+git remote set-url missing new
+# show
+git remote show -n origin
+git remote show -n fork
+git remote show -n mirror
+git remote show -n legacy
+git remote show -n short
+git remote show -n origin fork nested/one
+git remote show -n missing
+git remote show -n ../up
+git remote show origin
+git remote show mirror
+git config remote.origin.push refs/heads/main:refs/heads/topic; git config --add remote.origin.push +refs/heads/side:refs/heads/fresh; git remote show origin
+git config remote.origin.push refs/heads/main:refs/heads/topic; git remote show -n origin
+git config remote.origin.push :refs/heads/topic; git remote show origin
+git config branch.main.rebase interactive; git config branch.topic.rebase merges; git remote show -n origin
+git config branch.main.rebase preserve; git remote show -n origin
+git config branch.main.rebase bogus; git remote show -n origin
+git config branch.side.rebase false; git remote show -n origin
+git -C ../up config transfer.hideRefs refs/heads/topic; git remote show origin
+git -C ../up symbolic-ref HEAD refs/heads/none; git remote show origin
+git -c protocol.version=0 remote show origin
+git -c protocol.version=1 remote show origin
+git remote show fork
+# prune
+git remote prune
+git remote prune origin
+git remote prune -n origin
+git remote prune --dry-run origin
+git -C ../up update-ref -d refs/heads/main; git remote prune origin
+git -C ../up update-ref -d refs/heads/main; git remote prune -n origin
+git -C ../up update-ref -d refs/heads/main; git remote prune origin origin
+git config remote.missing.uploadpack "$(git config remote.origin.uploadpack)"; git remote prune missing
+git config remote.origin.fetch --unset-all; git remote prune origin

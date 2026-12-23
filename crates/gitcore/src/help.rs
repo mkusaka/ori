@@ -452,6 +452,9 @@ pub fn get_version_info(buf: &mut Vec<u8>, show_build_options: bool) {
     addf!(*buf, "sizeof-size_t: {}\n", size_of::<usize>());
     addf!(*buf, "shell-path: {}\n", b(&git_shell_path()));
     addf!(*buf, "rust: enabled\n");
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        addf!(*buf, "feature: fsmonitor--daemon\n");
+    }
     addf!(*buf, "zlib: {}\n", crate::git_zlib::version());
     addf!(*buf, "SHA-1: SHA1_DC\nSHA-256: RUST\n");
     addf!(*buf, "default-ref-storage-format: files\ndefault-hash: sha1\n");

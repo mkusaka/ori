@@ -44,6 +44,8 @@ pub const DIRTY_SUBMODULE_MODIFIED: u32 = 2;
 pub enum FileData {
     Mapped(Mmap),
     Owned(Vec<u8>),
+    /// Kept by `diff_free_filespec_blob()`, because it could not be read again.
+    Lent(Vec<u8>),
     /// A missing or empty file. Unlike the others, `diff_free_filespec_blob()`
     /// keeps it since there is nothing to free.
     Empty,
@@ -54,7 +56,7 @@ impl Deref for FileData {
     fn deref(&self) -> &[u8] {
         match self {
             FileData::Mapped(map) => map,
-            FileData::Owned(buf) => buf,
+            FileData::Owned(buf) | FileData::Lent(buf) => buf,
             FileData::Empty => b"",
         }
     }
@@ -133,7 +135,7 @@ impl DiffFilespec {
     /// `diff_free_filespec_blob()`
     pub fn free_blob(&self) {
         let mut data = self.data.borrow_mut();
-        if data.as_ref().is_some_and(|d| !matches!(**d, FileData::Empty)) {
+        if data.as_ref().is_some_and(|d| !matches!(**d, FileData::Lent(_) | FileData::Empty)) {
             *data = None;
         }
     }

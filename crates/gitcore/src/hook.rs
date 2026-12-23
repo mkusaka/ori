@@ -21,7 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// hook-list.h, which upstream generates from Documentation/githooks.adoc.
-const HOOK_NAME_LIST: &[&str] = &[
+pub(crate) const HOOK_NAME_LIST: &[&str] = &[
     "applypatch-msg",
     "commit-msg",
     "fsmonitor-watchman",
@@ -127,18 +127,19 @@ pub fn is_known_hook(name: &[u8]) -> bool {
 }
 
 /// The path of the hook file, unless it is missing or not executable.
-pub fn find_hook(r: Option<&'static Repository>, name: &str) -> Option<Vec<u8>> {
+pub fn find_hook(r: Option<&'static Repository>, name: impl AsRef<[u8]>) -> Option<Vec<u8>> {
+    let name = name.as_ref();
     thread_local! {
         static ADVISE_GIVEN: RefCell<StringList> = RefCell::new(StringList::new());
     }
     let r = r.filter(|r| r.has_git_dir())?;
-    let path = repo_git_path(r, format!("hooks/{name}"));
+    let path = repo_git_path(r, [b"hooks/", name].concat());
     if access(&path, libc::X_OK) >= 0 {
         return Some(path);
     }
     if errno() == libc::EACCES && advice_enabled(Advice::IgnoredHook) {
         let first = ADVISE_GIVEN.with_borrow_mut(|given| {
-            let first = !given.has_string(name.as_bytes());
+            let first = !given.has_string(name);
             given.insert(name);
             first
         });
@@ -336,14 +337,15 @@ fn get_hook_config_cache(r: Option<&'static Repository>) -> Rc<HookConfig> {
 /// configuration, then the one in the hooks directory.
 pub fn list_hooks<'a>(
     r: Option<&'static Repository>,
-    hookname: &str,
+    hookname: impl AsRef<[u8]>,
     mut options: Option<&mut RunHooksOpt<'a>>,
 ) -> Vec<Hook<'a>> {
+    let hookname = hookname.as_ref();
     let config = get_hook_config_cache(r);
-    let event_disabled = r.is_some() && config.disabled_events.iter().any(|e| e == hookname.as_bytes());
+    let event_disabled = r.is_some() && config.disabled_events.iter().any(|e| e == hookname);
     let mut new_feed = || options.as_mut().and_then(|o| o.feed_pipe.as_mut()).map(|new| new());
     let mut list = Vec::new();
-    for entry in get(&config.events, hookname.as_bytes()).into_iter().flatten() {
+    for entry in get(&config.events, hookname).into_iter().flatten() {
         list.push(Hook {
             feed_pipe: new_feed(),
             kind: HookKind::Configured {
@@ -370,14 +372,14 @@ pub fn list_hooks<'a>(
     list
 }
 
-pub fn hook_exists(r: Option<&'static Repository>, name: &str) -> bool {
+pub fn hook_exists(r: Option<&'static Repository>, name: impl AsRef<[u8]>) -> bool {
     list_hooks(r, name, None).iter().any(|h| !h.is_disabled())
 }
 
 struct HookTasks<'h, 'a> {
     /// The cumulative failure state.
     rc: i32,
-    hook_name: &'h str,
+    hook_name: &'h [u8],
     hooks: std::vec::IntoIter<Hook<'a>>,
     options: &'h RunHooksOpt<'a>,
 }
@@ -436,19 +438,19 @@ fn is_non_parallel(h: &Hook<'_>) -> bool {
     matches!(h.kind, HookKind::Configured { .. }) && !h.parallel
 }
 
-fn resolve_hook_config_jobs(r: &'static Repository, key: &str, jobs: &mut u32) {
+fn resolve_hook_config_jobs(r: &'static Repository, key: &[u8], jobs: &mut u32) {
     match r.config_get_int(key) {
         None => {}
         Some(-1) => *jobs = online_cpus() as u32,
         Some(v) if v > 0 => *jobs = v as u32,
-        Some(v) => warning!("{} must be a positive integer or -1, ignoring: {}", key, v),
+        Some(v) => warning!("{} must be a positive integer or -1, ignoring: {}", b(key), v),
     }
 }
 
 fn get_hook_jobs(
     r: Option<&'static Repository>,
     options: &mut RunHooksOpt<'_>,
-    hook_name: &str,
+    hook_name: &[u8],
     hook_list: &[Hook<'_>],
 ) -> u32 {
     // An explicit count overrides everything: both callers that force serial
@@ -461,13 +463,13 @@ fn get_hook_jobs(
                 if config.jobs != 0 {
                     options.jobs = config.jobs;
                 }
-                if let Some(&jobs) = get(&config.event_jobs, hook_name.as_bytes()) {
+                if let Some(&jobs) = get(&config.event_jobs, hook_name) {
                     options.jobs = jobs;
                 }
             }
             (None, Some(r)) => {
-                resolve_hook_config_jobs(r, "hook.jobs", &mut options.jobs);
-                resolve_hook_config_jobs(r, &format!("hook.{hook_name}.jobs"), &mut options.jobs);
+                resolve_hook_config_jobs(r, b"hook.jobs", &mut options.jobs);
+                resolve_hook_config_jobs(r, &[b"hook.", hook_name, b".jobs"].concat(), &mut options.jobs);
             }
             (None, None) => {}
         }
@@ -495,7 +497,8 @@ fn get_hook_jobs(
 
 /// Runs the hooks for an event. Returns their combined status, or a negative
 /// value on error.
-pub fn run_hooks_opt(r: Option<&'static Repository>, hook_name: &str, mut options: RunHooksOpt<'_>) -> i32 {
+pub fn run_hooks_opt(r: Option<&'static Repository>, hook_name: impl AsRef<[u8]>, mut options: RunHooksOpt<'_>) -> i32 {
+    let hook_name = hook_name.as_ref();
     let hook_list = list_hooks(r, hook_name, Some(&mut options));
     let jobs = get_hook_jobs(r, &mut options, hook_name, &hook_list);
     if options.path_to_stdin.is_some() && options.feed_pipe.is_some() {
@@ -505,12 +508,12 @@ pub fn run_hooks_opt(r: Option<&'static Repository>, hook_name: &str, mut option
         invoked.set(false);
     }
     if hook_list.is_empty() {
-        return if options.error_if_missing { error!("cannot find a hook named {}", hook_name) } else { 0 };
+        return if options.error_if_missing { error!("cannot find a hook named {}", b(hook_name)) } else { 0 };
     }
     let mut tasks = HookTasks { rc: 0, hook_name, hooks: hook_list.into_iter(), options: &options };
     let opts = RunProcessParallelOpts {
         tr2_category: Some("hook"),
-        tr2_label: Some(hook_name),
+        tr2_label: Some(&String::from_utf8_lossy(hook_name)),
         processes: jobs as usize,
         ungroup: jobs == 1,
     };

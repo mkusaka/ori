@@ -1,0 +1,101 @@
+git describe
+git describe -h
+git describe --bogus
+git describe HEAD v1.0 light old new~0 topic side lside main~1 long
+git describe --tags HEAD light topic~1 topic lside main~1 long release/l
+git describe --all HEAD light topic~1 topic lside main~1 long origin/r
+git describe --all --long HEAD v1.0 light topic main~1
+git describe --long HEAD v1.0 side
+git describe --long --tags light
+git describe --abbrev=0 HEAD long
+git describe --abbrev=12 HEAD long
+git describe --abbrev=100 HEAD
+git describe --abbrev=1 HEAD
+git describe --no-abbrev HEAD
+git describe --long --abbrev=0
+git -c core.abbrev=9 describe HEAD
+git describe --debug HEAD long main~1
+git describe --debug --tags HEAD
+git describe --debug --all long
+git describe --debug --candidates=1 HEAD long
+git describe --debug --candidates=3 long~2 HEAD
+git describe --candidates=0 HEAD
+git describe --candidates=0 v1.0
+git describe --candidates=-5 HEAD
+git describe --debug --candidates=100 long HEAD
+git describe --exact-match HEAD
+git describe --exact-match light
+git describe --exact-match --tags light
+git describe --exact-match --always HEAD
+git describe --exact-match --no-exact-match HEAD
+git describe --first-parent HEAD main~1
+git describe --first-parent --debug --tags HEAD
+git describe --match 'v*' HEAD
+git describe --match 'v*' --match 'l*' HEAD long
+git describe --match 'none*' HEAD
+git describe --match 'none*' --always HEAD
+git describe --match 'light' HEAD
+git describe --match 'li*' --tags HEAD
+git describe --match 'release/*' --tags HEAD
+git describe --match 'v*' --exclude 'v1*' HEAD
+git describe --exclude 'l?' --exclude 'l1*' long
+git describe --exclude '*' --always HEAD
+git describe --all --match 'to*' HEAD
+git describe --all --match 'origin/*' HEAD
+git describe --all --exclude 'main' --exclude 'origin/*' HEAD
+git describe --match 'v*' --no-match HEAD
+git describe alone
+git describe --always alone
+git describe --always --abbrev=5 alone
+git describe --always --all alone
+git describe HEAD:a
+git describe HEAD:d/c
+git describe HEAD:j long:l3 HEAD
+git describe --all HEAD:h
+git describe blobtag
+git describe ablob
+git describe tree
+git describe nothing
+git describe HEAD^{tree}
+git describe long:l3
+git describe long:last
+git describe --dirty
+git describe --dirty=.mod
+echo x >>a; git describe --dirty
+echo x >>a; git describe --dirty=.mod --all
+echo x >>a; git describe --dirty --broken=.b
+echo x >>a; git update-index a; git describe --dirty
+rm a; git describe --dirty
+touch new; git describe --dirty
+touch a; git describe --dirty
+git describe --broken
+echo x >>a; git describe --broken
+echo x >.git/index; git describe --broken
+echo x >.git/index; git describe --broken=XX
+echo x >.git/index; git describe --dirty
+git describe --dirty HEAD
+git describe --broken HEAD
+git describe --dirty --no-dirty HEAD
+cd d && echo x >c && git describe --dirty
+git checkout-index -a; git --git-dir=.git --work-tree=d describe --dirty
+git describe --contains HEAD~3
+git describe --contains v1.0 zlight topic~1 HEAD~1
+git describe --contains --all v1.0 zlight topic~1
+git describe --contains --always HEAD
+git describe --contains --match 'v*' v1.0 light
+git describe --contains --exclude 'v*' v1.0
+git describe --contains --all --match 'to*' --exclude 'm*' topic~1 v1.0
+git describe --contains
+git update-ref refs/tags/renamed $(git rev-parse old); git update-ref -d refs/tags/old; git update-ref -d refs/tags/new; git update-ref -d refs/tags/older; git describe main~5 HEAD~4 HEAD
+git update-ref refs/tags/renamed $(git rev-parse v1.0); git update-ref -d refs/tags/v1.0; git update-ref -d refs/tags/nested; git describe renamed; git describe --all renamed
+git for-each-ref --format='delete %(refname)' refs/tags | git update-ref --stdin; git describe
+git for-each-ref --format='delete %(refname)' refs/tags | git update-ref --stdin; git describe --always
+git for-each-ref --format='delete %(refname)' refs/tags | git update-ref --stdin; git describe --all
+git init -q x; cd x; git describe
+git init -q x; cd x; git describe --always
+cp -R .git x; cd x; git config core.bare true; git describe --dirty
+cp -R .git x; cd x; git config core.bare true; git describe; git describe --all
+git log -3 --format='%(describe)' main
+git log -3 --format='%(describe:tags=true,abbrev=4)' main
+git for-each-ref --format='%(refname) %(describe)' refs/heads
+git for-each-ref --format='%(refname) %(describe:tags,match=l*)' refs/heads

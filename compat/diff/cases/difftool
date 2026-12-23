@@ -1,0 +1,70 @@
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool -h
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool --bogus
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool --tool=
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool --extcmd=
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool --gui --tool=x
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool --gui --extcmd=x
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool --tool=x --extcmd=x
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool --gui --tool=x --extcmd=x
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool --dir-diff --no-index a b
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool -y -x cat
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool -y -x show
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool -y -x show HEAD
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool -y -x show --cached
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool -y -x show one two
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool -y -x show -M one two
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool -y -x show one two -- a
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool -y -x show -- b
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool -y -x show one -- a dir
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -y -x 'echo $LOCAL $REMOTE $BASE $MERGED #' one two -- a; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool -y -x fails one two -- a
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool -y --trust-exit-code -x fails one two
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git -c difftool.trustExitCode=true difftool -y -x fails one two
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git -c difftool.trustExitCode=true difftool -y --no-trust-exit-code -x fails one two
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git -c difftool.trustExitCode=x difftool -y -x fails one two
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool -y --no-index -x show a b
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; echo y | git difftool -x show one two -- a
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; echo n | git difftool -x show one two -- a
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; echo y | git difftool --prompt -x show one two -- a
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool --no-prompt -x show one two -- a
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git -c difftool.prompt=false difftool -x show one two -- a
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git -c mergetool.prompt=false difftool -x show one two -- a
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; echo n | git -c difftool.prompt=false difftool --prompt -x show one two -- a
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git -c diff.tool=mine -c difftool.mine.cmd='echo mine $MERGED' difftool -y one two -- a
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git -c difftool.mine.cmd='echo mine $MERGED' difftool -y -t mine one two -- a
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git -c diff.guitool=mine -c difftool.mine.cmd='echo mine $MERGED' difftool -y -g one two -- a
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git -c diff.tool=other -c difftool.other.cmd='echo other' -c diff.guitool=mine -c difftool.mine.cmd='echo mine' difftool -y --no-gui one two -- a
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git -c diff.tool=other -c difftool.other.cmd='echo other' -c diff.guitool=mine -c difftool.mine.cmd='echo mine' -c difftool.guiDefault=true difftool -y one two -- a
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git difftool -y -t missing one two -- a
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; cd dir && git difftool -y -x show one two
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; cd dir && git difftool -y -x show one two -- new
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; cd / && git difftool -y -x show
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; git --bare difftool -y
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d -x dirlist one two; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool --dir-diff -x dirlist; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d -x dirlist HEAD; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d -x dirlist --cached; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d -x dirlist --no-symlinks HEAD; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d -x dirlist --symlinks one; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git -c core.symlinks=false difftool -d -x dirlist one; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d -x dirlist -M one two; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d -x dirlist -C --find-copies-harder one two; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d -x dirlist one two -- link; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d -x dirlist one -- link; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d -x dirlist sub1 sub2; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d -x dirlist two two; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d -x fails one two; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d --trust-exit-code -x fails one two; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d -x edit; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d --no-symlinks -x edit; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d -x replace; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d --no-symlinks -x replace; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d --no-symlinks -x "sh -c 'echo x'"; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git -c difftool.mine.cmd='dirlist "$LOCAL" "$REMOTE"' difftool -d -t mine one two; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { cd dir && git difftool -d -x dirlist one two; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { cd dir && git difftool -d -x dirlist one two -- new; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { git difftool -d -x dirlist --name-only one two; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { echo a >a; git difftool -d -x dirlist one; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { rm b; ln -s a b; git difftool -d -x dirlist; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { TMPDIR=/nonexistent git difftool -d -x dirlist one two; echo "rc $?"; } 2>&1 | norm
+export TMPDIR="$HOME/tmp" PATH="$HOME/bin:$PATH"; { TMPDIR="$HOME/tmp/" git difftool -d -x dirlist one two; echo "rc $?"; } 2>&1 | norm

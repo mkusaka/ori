@@ -1,0 +1,91 @@
+# The last step runs git merge or git rebase.
+git pull -h
+git pull --none
+git pull
+git pull origin
+git pull origin main
+git pull origin other
+git pull origin main other
+git pull origin none
+git pull origin 'refs/none/*:refs/none/*'
+git pull ../up
+git pull -v
+git pull -q
+git pull -q -q --no-stat
+git pull --dry-run
+git pull --ff-only
+git pull --no-ff
+git pull --ff
+git pull --squash
+git pull --no-commit --no-ff
+git pull --all
+git pull --rebase
+git pull --rebase=false
+git pull --rebase=merges
+git pull --rebase=interactive
+git pull --rebase=bogus
+git pull --no-rebase
+git pull -r -v
+git pull --rebase origin main other
+git pull --ff-only origin main other
+git pull --cleanup=bogus
+git pull --autostash
+git pull --tags
+git pull --force --prune -t -k -a
+git pull --set-upstream origin other; git config --get-regexp 'branch.main.*'
+git pull --depth=1
+git pull --recurse-submodules
+git pull --recurse-submodules=no
+git pull --recurse-submodules=on-demand
+git pull --recurse-submodules=bogus
+git pull --show-forced-updates
+git pull --no-show-forced-updates
+git pull --verify-signatures
+git -c pull.ff=only pull
+git -c pull.ff=false pull
+git -c pull.ff=true pull
+git -c pull.ff=bogus pull
+git -c pull.rebase=true pull
+git -c pull.rebase=bogus pull
+git -c pull.rebase pull
+git -c branch.main.rebase=true pull
+git -c branch.main.rebase=bogus pull
+git -c pull.rebase=true -c rebase.autostash=true pull
+git -c pull.autostash=true pull
+git -c submodule.recurse=true pull
+git symbolic-ref HEAD refs/heads/diverged; git read-tree -u --reset HEAD; git pull
+git symbolic-ref HEAD refs/heads/diverged; git read-tree -u --reset HEAD; git pull --ff-only
+git symbolic-ref HEAD refs/heads/diverged; git read-tree -u --reset HEAD; git -c pull.ff=only pull
+git symbolic-ref HEAD refs/heads/diverged; git read-tree -u --reset HEAD; git -c pull.ff=only pull --rebase
+git symbolic-ref HEAD refs/heads/diverged; git read-tree -u --reset HEAD; git pull --rebase
+git symbolic-ref HEAD refs/heads/diverged; git read-tree -u --reset HEAD; git pull --no-rebase
+git symbolic-ref HEAD refs/heads/diverged; git read-tree -u --reset HEAD; git pull --rebase --verify-signatures
+git symbolic-ref HEAD refs/heads/diverged; git read-tree -u --reset HEAD; git -c advice.diverging=false pull --ff-only
+git symbolic-ref HEAD refs/heads/behind; git read-tree -u --reset HEAD; git pull
+git symbolic-ref HEAD refs/heads/behind; git read-tree -u --reset HEAD; git pull --rebase
+git symbolic-ref HEAD refs/heads/behind; git read-tree -u --reset HEAD; git remote add second ../up; git pull
+git symbolic-ref HEAD refs/heads/behind; git read-tree -u --reset HEAD; git pull origin
+git symbolic-ref HEAD refs/heads/behind; git read-tree -u --reset HEAD; git pull . main
+git symbolic-ref HEAD refs/heads/behind; git read-tree -u --reset HEAD; git pull origin main:behind
+git symbolic-ref HEAD refs/heads/diverged; git read-tree -u --reset HEAD; git pull origin main:diverged
+git update-ref --no-deref HEAD main; git pull
+git update-ref --no-deref HEAD main; git pull --rebase
+git update-ref --no-deref HEAD main; git pull origin main
+git config branch.main.merge refs/heads/none; git pull
+git remote add second ../up; git config remote.second.uploadpack "$(git config remote.origin.uploadpack)"; git pull second
+echo dirty >file; git pull
+echo dirty >file; git pull --rebase
+echo dirty >file; git pull --rebase --autostash
+echo new >new; git update-index --add new; git pull --rebase
+cp .git/HEAD .git/MERGE_HEAD; git pull
+git update-ref MERGE_HEAD main; git pull
+o=$(git rev-parse :file); { printf '0 %s\tfile\n' $(git hash-object -t blob --stdin </dev/null | tr '0-9a-f' 0); printf '100644 %s 1\tfile\n100644 %s 2\tfile\n' $o $o; } | git update-index --index-info; git pull
+git -C ../void pull origin main
+git -C ../void pull origin main other
+git -C ../void pull --rebase origin main
+git -C ../void pull --verify-signatures origin main
+git -C ../void pull
+echo x >../void/file; git -C ../void pull origin main
+echo x >../void/x; git -C ../void update-index --add x; git -C ../void pull --rebase origin main
+git config remote.origin.uploadpack false; git pull
+GIT_REFLOG_ACTION=mine git pull; cat .git/logs/HEAD 2>/dev/null

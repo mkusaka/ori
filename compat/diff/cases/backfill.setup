@@ -1,0 +1,3 @@
+. "$CASES/pack_objects.setup"
+git -C partial.git config remote.origin.promisor true
+mkdir -p .git/info

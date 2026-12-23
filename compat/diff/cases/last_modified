@@ -1,0 +1,111 @@
+git last-modified
+git last-modified -r
+git last-modified --recursive
+git last-modified -t
+git last-modified -r -t
+git last-modified --show-trees --recursive
+git last-modified -z
+git last-modified -r -z
+git last-modified --max-depth=0
+git last-modified --max-depth=1
+git last-modified --max-depth=1 -t
+git last-modified --max-depth=2 -t
+git last-modified --max-depth=-1
+git last-modified --max-depth=x
+git last-modified --no-recursive
+git last-modified --no-max-depth
+git last-modified -r --max-depth=0
+git last-modified --max-depth=0 -r
+git last-modified HEAD
+git last-modified one
+git last-modified two
+git last-modified -r three
+git last-modified -r merge
+git last-modified -r side
+git last-modified -r evilmerge
+git last-modified -r removed
+git last-modified -r retyped
+git last-modified -r mode
+git last-modified -r moved
+git last-modified -r orphan
+git last-modified annotated
+git last-modified -r annotated
+git last-modified -r -- a
+git last-modified -- a
+git last-modified a
+git last-modified -- a/
+git last-modified -t -- a
+git last-modified -r -- a/b
+git last-modified -- a/b/file
+git last-modified -- a/b
+git last-modified -r -- 'a/*'
+git last-modified -- 'a/*'
+git last-modified -r -- '*file'
+git last-modified -r -- ':!a'
+git last-modified -r -- ':(icase)A'
+git last-modified -- missing
+git last-modified -r -- file constant
+git last-modified --max-depth=1 -- a
+git last-modified --max-depth=0 -- a
+git last-modified --max-depth=0 -- a b
+git last-modified --max-depth=1 -- 'a/*'
+git last-modified -r -n1
+git last-modified -r -1
+git last-modified -r -3
+git last-modified -r --max-count=0
+git last-modified -r --skip=2
+git last-modified -r four..
+git last-modified -r four..moved
+git last-modified -r ^four moved
+git last-modified -r moved ^four
+git last-modified -r side..main
+git last-modified -r main..side
+git last-modified -r main..main
+git last-modified -r four...side
+git last-modified -r --not four --not moved
+git last-modified -r --boundary four..moved
+git last-modified -r --first-parent
+git last-modified -r --first-parent evilmerge
+git last-modified -r --since=2005-04-07T15:20:00
+git last-modified -r --until=2005-04-07T15:20:00
+git last-modified -r --no-merges
+git last-modified -r --author=nobody
+git last-modified -r --topo-order
+git last-modified -r --reverse
+git last-modified -r --parents
+git last-modified -r --all
+git last-modified one two
+git last-modified HEAD HEAD
+git last-modified missing-rev
+git last-modified HEAD:a
+git last-modified $(git rev-parse HEAD^{tree})
+git last-modified $(git rev-parse HEAD:file)
+git last-modified --foo
+git last-modified --foo HEAD
+git last-modified -h
+git last-modified -r --abbrev=7
+git last-modified -r --oneline
+git last-modified --stdin </dev/null
+git -c core.quotePath=false last-modified
+git -c core.abbrev=5 last-modified
+git -c core.commitGraph=false last-modified -r
+cd a && git last-modified
+cd a && git last-modified -r
+cd a && git last-modified -r -- b
+cd a && git last-modified -- .
+cd a && git last-modified -- file moved
+cd a/b && git last-modified -r -- ../../file
+git commit-graph write --reachable && git last-modified -r
+git commit-graph write --reachable --changed-paths && git last-modified -r
+git commit-graph write --reachable --changed-paths && git last-modified -r -t
+git commit-graph write --reachable --changed-paths && git last-modified
+git commit-graph write --reachable --changed-paths && git last-modified -r four..
+git commit-graph write --reachable --changed-paths && git last-modified -r -- a
+git commit-graph write --reachable --changed-paths && git last-modified -r -3
+git commit-graph write --reachable --changed-paths && git -c commitGraph.changedPathsVersion=0 last-modified -r
+git rev-parse four | git commit-graph write --stdin-commits --changed-paths && git last-modified -r
+git replace four one && git last-modified -r
+git rev-parse four >.git/shallow && git last-modified -r
+cd .git && git last-modified -r
+git init -q empty && cd empty && git last-modified
+cd / && git last-modified

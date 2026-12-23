@@ -1,0 +1,10 @@
+git init -q -b main r
+cd r
+mkdir -p a/b
+printf '* foo\n*.c -text diff=c\n[attr]mac x y=1 -z\nm mac\n"q\\"t" quoted\n!neg bad\n*.u !foo\n' >.gitattributes
+printf 'g foo=sub bar\n' >a/.gitattributes
+printf 'g foo=deep\nx -foo\n' >a/b/.gitattributes
+git add .; git commit -qm base
+printf '* foo=side\n' >.gitattributes; git commit -qam side -q; git tag side; git reset -q --hard HEAD^
+printf '* foo=worktree\n' >a/.gitattributes
+echo '*.i info' >.git/info/attributes

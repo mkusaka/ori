@@ -21,7 +21,8 @@ pub struct Stream {
     wbuf: Vec<u8>,
     line_buffered: Option<bool>,
     eof: bool,
-    err: bool,
+    /// `errno` of the first failure, or 0.
+    err: i32,
     owned: bool,
     unbuffered: bool,
 }
@@ -36,7 +37,7 @@ impl Stream {
             wbuf: Vec::new(),
             line_buffered: Some(false),
             eof: false,
-            err: false,
+            err: 0,
             owned: true,
             unbuffered: false,
         }
@@ -50,7 +51,7 @@ impl Stream {
             wbuf: Vec::new(),
             line_buffered: None,
             eof: false,
-            err: false,
+            err: 0,
             owned: false,
             unbuffered: false,
         }
@@ -66,7 +67,7 @@ impl Stream {
     }
 
     pub fn error(&self) -> bool {
-        self.err
+        self.err != 0
     }
 
     pub fn eof(&self) -> bool {
@@ -86,7 +87,7 @@ impl Stream {
         self.rbuf.truncate(n.max(0) as usize);
         match n {
             0 => self.eof = true,
-            n if n < 0 => self.err = true,
+            n if n < 0 => self.err = errno(),
             _ => return true,
         }
         false
@@ -169,7 +170,9 @@ impl Stream {
         }
         let ok = write_in_full(self.fd, &self.wbuf);
         self.wbuf.clear();
-        self.err |= !ok;
+        if !ok && self.err == 0 {
+            self.err = errno();
+        }
         ok
     }
 
@@ -183,10 +186,10 @@ impl Stream {
         let closed = unsafe { libc::close(self.fd) } == 0;
         if !flushed {
             set_errno(saved);
-        } else if closed && pending {
-            set_errno(libc::EIO);
+        } else if closed && pending != 0 {
+            set_errno(pending);
         }
-        flushed && closed && !pending
+        flushed && closed && pending == 0
     }
 }
 
@@ -209,6 +212,14 @@ pub fn stdin() -> MutexGuard<'static, Stream> {
 
 pub fn stdout() -> MutexGuard<'static, Stream> {
     STDOUT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Standard error for functions that write to a stream; every line is written
+/// at once.
+pub fn stderr() -> Stream {
+    let mut stream = Stream::standard(2);
+    stream.line_buffered = Some(true);
+    stream
 }
 
 pub fn flush_stdout() -> bool {

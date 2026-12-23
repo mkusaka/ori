@@ -1,0 +1,2 @@
+. "$CASES/bisect.setup"
+sed -i.bak 's/BISECT_HEAD/HEAD/' ../below ../nobug ../skipping; rm ../*.bak

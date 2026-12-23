@@ -43,7 +43,7 @@ fn gmtime(time: i64, tm: &mut tm) -> bool {
 }
 
 /// `localtime_r()`: false if the year does not fit.
-fn localtime(time: i64, tm: &mut tm) -> bool {
+pub(crate) fn localtime(time: i64, tm: &mut tm) -> bool {
     // SAFETY: both pointers are valid for the duration of the call.
     !unsafe { libc::localtime_r(&time, tm) }.is_null()
 }

@@ -1,0 +1,47 @@
+git init -q -b main .
+tick=1112911993
+tick() { tick=$((tick + 60)); export GIT_AUTHOR_DATE="$tick -0700" GIT_COMMITTER_DATE="$tick -0700"; }
+c() { tick; echo "$1" >>"$2"; git add "$2"; git commit -q -m "$1"; }
+c base base
+git checkout -q -b left; c 'left one' l; c 'left two' l; c 'left three
+
+with a body' l
+git checkout -q -b right main; c 'right one' r
+tick; GIT_AUTHOR_NAME='Another Author' GIT_AUTHOR_EMAIL=another@example.com git commit -q --allow-empty -m 'by another'
+tick; GIT_AUTHOR_NAME='Another Author' GIT_AUTHOR_EMAIL=another@example.com git commit -q --allow-empty -m 'by another again'
+tick; GIT_AUTHOR_NAME='Third Author' GIT_AUTHOR_EMAIL=third@example.com GIT_COMMITTER_NAME='Other Committer' GIT_COMMITTER_EMAIL=other@example.com git commit -q --allow-empty -m 'by a third'
+git checkout -q -b long main; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do tick; git commit -q --allow-empty -m "long $i"; done
+git checkout -q -b mine main; for i in 1 2; do tick; GIT_AUTHOR_NAME='C O Mitter' GIT_AUTHOR_EMAIL=committer@example.com git commit -q --allow-empty -m "mine $i"; done
+git checkout -q -b withmerge left; tick; git merge -q -m 'merge right' right
+git checkout -q main; c 'main only' m
+tick; git tag -a -m 'tag subject
+
+tag body' annotated left
+tick; git tag -a -m 'other tag' other right
+git tag light left
+git tag -a -m "$(printf 'fake\n-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----')" badsig right
+git config branch.left.description 'what left is about
+in two lines'
+h() { git rev-parse "$1"; }
+r() { printf "%s\t%s\t%s\n" "$(h "$1")" "$2" "$3"; }
+r left '' "branch 'left' of ." >local
+r left '' "branch 'left' of https://example.com/repo" >one
+{ cat one; r right '' "branch 'right' of https://example.com/repo"; } >two
+{ cat two; r long '' "branch 'long' of ../elsewhere"; r mine not-for-merge "branch 'mine' of https://example.com/repo"; } >three
+{ r left '' "branch 'left'"; r right '' "branch 'right'"; r mine '' "branch 'mine'"; } >nourl
+r long '' "branch 'long' of ." >long
+r mine '' "branch 'mine' of ." >mine
+r withmerge '' "branch 'withmerge' of ." >withmerge
+r annotated '' "tag 'annotated' of https://example.com/repo" >tag
+{ r annotated '' "tag 'annotated'"; r other '' "tag 'other'"; } >tags
+{ r light '' "tag 'light'"; r right '' "branch 'right' of x"; } >mixed
+r badsig '' "tag 'badsig'" >badsig
+{ r left '' "remote-tracking branch 'origin/left'"; r right '' "remote-tracking branch 'origin/right'"; } >tracking
+r left '' "https://example.com/repo" >head
+{ r left '' "https://example.com/repo"; r right '' "https://example.com/repo"; } >heads
+r left '' "'generic' of https://example.com/repo" >generic
+r left not-for-merge "branch 'left' of x" >none
+r main '' "branch 'main'" >uptodate
+{ cat one; cat one; } >twice
+mkdir -p sub; cp one sub/
+git config maintenance.auto false

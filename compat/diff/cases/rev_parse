@@ -167,3 +167,5 @@ git rev-parse --parseopt --keep-dashdash -- --foo -- arg --bar=ham <spec
 git rev-parse --parseopt --stop-at-non-option -- --foo arg --bar=ham <spec
 git rev-parse --parseopt --keep-dashdash --stop-at-non-option -- --foo -- arg --bar=ham <spec
 git rev-parse --parseopt -- "it's" 'a b' <spec
+t=$(git hash-object -w -t tree /dev/null); printf 'subject of the commit\n\nbody\n' >m; GIT_AUTHOR_NAME=A GIT_AUTHOR_EMAIL=a@e GIT_AUTHOR_DATE="1112911993 -0700" GIT_COMMITTER_NAME=C GIT_COMMITTER_EMAIL=c@e GIT_COMMITTER_DATE="1112911993 -0700" git commit-tree -F m $t; echo 96610 | git hash-object -w --stdin; git rev-parse e2fa; git rev-parse e2fa^{commit}; git rev-parse e2fa^{blob}; git log --oneline e2fa; git cat-file -t e2fa
+t=$(git hash-object -w -t tree /dev/null); printf 'subject of the commit\n\nbody\n' >m; GIT_AUTHOR_NAME=A GIT_AUTHOR_EMAIL=a@e GIT_AUTHOR_DATE="1112911993 -0700" GIT_COMMITTER_NAME=C GIT_COMMITTER_EMAIL=c@e GIT_COMMITTER_DATE="1112911993 -0700" git commit-tree -F m $t; echo 57129 | git hash-object -w --stdin; git rev-parse a0d2; git rev-parse a0d2^{commit}; git rev-parse a0d2^{blob}; git log --oneline a0d2; git cat-file -t a0d2

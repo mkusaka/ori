@@ -1,0 +1,49 @@
+cd r && git rm
+cd r && git rm -h
+cd r && git rm a && git ls-files -s && ls
+cd r && git rm -q a d/x && git ls-files -s && ls d
+cd r && git rm -n a && git ls-files -s
+cd r && git rm nope
+cd r && git rm --ignore-unmatch nope
+cd r && git rm --ignore-unmatch nope a
+cd r && git rm d
+cd r && git rm -r d && ls
+cd r && git rm -r --cached d && ls && git ls-files -s
+cd r && git rm b
+cd r && git rm c
+cd r && git rm n
+cd r && git rm b c n
+cd r && echo z >a && git add a && git rm a b c n; git ls-files -s
+cd r && git -c advice.rmHints=false rm b c n
+cd r && git rm --cached b n && git ls-files -s
+cd r && git rm --cached c
+cd r && git rm -f b c n && git ls-files -s
+cd r && git rm -rf . ; git ls-files -s; ls -A
+cd r && git rm 'd/*' && git ls-files -s
+cd r && git rm '*x' && git ls-files -s
+cd r && git rm -- -dash link 'q"t'
+cd r/d && git rm x && ls ..
+cd r/d && git rm ../a
+cd r/d && git rm -r . ; ls ..
+cd r && rm a && git rm a && git ls-files -s
+cd r && rm a && mkdir a && echo x >a/f && git rm a; git ls-files -s; ls a
+cd r && rm -r d && echo f >d && git rm d/x; git ls-files -s; cat d
+cd r && rm -r d && ln -s . d && git rm d/x; git ls-files -s
+cd r && printf 'a\nlink\n' | git rm --pathspec-from-file=- && git ls-files -s
+cd r && printf 'a\0link\0' | git rm --pathspec-from-file=- --pathspec-file-nul && git ls-files -s
+cd r && git rm --pathspec-from-file=- a </dev/null
+cd r && git rm --pathspec-from-file=- </dev/null
+cd r && git rm --pathspec-file-nul a
+cd r && printf '100644 %s 1\tu\n100644 %s 2\tu\n100644 %s 3\tu\n' $(git rev-parse HEAD:a HEAD:b HEAD:a) | git update-index --index-info && echo u >u && git rm u && git ls-files -s && ls
+cd r && printf '100644 %s 2\ta\n100644 %s 3\ta\n' $(git rev-parse HEAD:a HEAD:b) | git update-index --index-info && git rm --cached a && git ls-files -s
+cd r && git update-index --skip-worktree a && git rm a; git ls-files -s
+cd r && git update-index --skip-worktree a && git rm --sparse a; git ls-files -s
+cd r && git update-index --skip-worktree a && git rm a link; git ls-files -s
+cd r && git config core.sparseCheckout true && printf '/*\n!/d\n' >.git/info/sparse-checkout && git rm -r d; git ls-files -s
+cd r && git config core.sparseCheckout true && printf '/*\n!/d\n' >.git/info/sparse-checkout && git rm -r a d; git ls-files -s
+cd r && touch .git/index.lock && git rm a
+cd r && chmod 555 d && git rm d/x; ls d; git ls-files -s
+cd r && chmod 555 d && git rm a d/x; ls d; git ls-files -s
+cd r && git ls-files -s sub && git rm sub; git ls-files -s; ls
+cd r && git rm --cached sub; git ls-files -s; ls
+git init -q e && cd e && git rm x

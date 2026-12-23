@@ -10,7 +10,8 @@ transitions and ordering of the C code; do not infer behaviour from tests.
   `crates/gitcore/src` (`-` becomes `_`; directories stay directories).
   Commands live in `builtin/<command>.rs` as `cmd_<command>`.
 * `docs/porting-map.tsv` records upstream file, Rust module and status.
-* `crates/ori` only contains the `git` executable.
+* `crates/ori` only contains the executables: `git` and the programs that
+  upstream does not build into it.
 * No Git implementation may be linked, vendored or executed as a fallback.
 
 ## Mapping C to Rust

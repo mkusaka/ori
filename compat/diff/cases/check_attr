@@ -1,0 +1,37 @@
+cd r && git check-attr
+cd r && git check-attr -h
+cd r && git check-attr foo
+cd r && git check-attr foo -- f
+cd r && git check-attr foo f a/g a/b/g a/b/x z.u
+cd r && git check-attr foo text diff -- f.c a/f.c
+cd r && git check-attr -a f.c m a/b/g
+cd r && git check-attr --all -- m
+cd r && git check-attr -a
+cd r && git check-attr -a foo -- f
+cd r && git check-attr -a -- f foo
+cd r && git check-attr foo f -- g
+cd r && git check-attr -- f
+cd r && git check-attr foo -- 'q"t' "$(printf 'a\tb')"
+cd r && git check-attr quoted 'q"t' x.i
+cd r && git check-attr info x.i
+cd r && git check-attr '' f
+cd r && git check-attr 'a b' -- f
+cd r && git check-attr -foo -- f
+cd r && git check-attr foo=1 -- f
+cd r && printf 'f\na/g\n"q\\"t"\n' | git check-attr --stdin foo quoted
+cd r && printf 'f\na/g\n' | git check-attr --stdin -a
+cd r && printf 'f\0q"t\0' | git check-attr --stdin -z foo
+cd r && printf '"bad\n' | git check-attr --stdin foo
+cd r && git check-attr --stdin foo -- f
+cd r && git check-attr --stdin
+cd r && git check-attr -z foo -- f a/g
+cd r && git check-attr --cached foo -- a/g a/f
+cd r && git check-attr --source=side foo -- a/g a/f f
+cd r && git check-attr --source=nope foo -- f
+cd r && git check-attr --cached --source=side foo -- f
+cd r && git --attr-source=side check-attr foo -- f
+cd r/a && git check-attr foo -- g b/g ../f
+cd r/a && git check-attr foo -- ../../x
+cd r && git check-attr foo -- a/../f ./f
+cd r/.git && git check-attr foo -- f
+cp -R r/.git b.git && git -C b.git config core.bare true && cd b.git && git check-attr foo -- f && git check-attr --source=main foo -- f a/g
