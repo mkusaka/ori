@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Controls of the comparison: every kind of difference must be found, and what
 is normalised must not be. Uses upstream only."""
-import io, json, os, shutil, struct, subprocess, sys, tempfile, time, zipfile, zlib
+import io, json, os, shutil, struct, subprocess, sys, tarfile, tempfile, time, zipfile, zlib
 from pathlib import Path
 
 import compare, processes, programs, snapshot
@@ -188,6 +188,25 @@ def runs(directory):
 
 
 def texts(_):
+    a, b = list("abcabcabc"), list("acbabcabc")
+    check("finds the longest common subsequence", len(compare.longest(a, b)) == 8
+          and all(a[i] == b[j] for i, j in compare.longest(a, b)), str(compare.longest(a, b)))
+
+    def one(name, start, last):
+        return processes.Process(0, ["git", name], start=start, last=last)
+    together, apart = [one("a", 0, 5), one("b", 1, 6)], [one("a", 0, 1), one("b", 2, 3)]
+    kinds = [[kind for kind, *_ in compare.compare_processes(p, q[::-1], "")] for p, q in
+             ((together, together), (apart, together), (apart, apart))]
+    check("ignores the order only of processes that ran at the same time", kinds == [[], [], ["order"]], str(kinds))
+    tars = []
+    for when, mode, contents in (1, 0o644, "a"), (2, 0o644, "a"), (1, 0o755, "a"), (1, 0o644, "b"):
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w", format=tarfile.USTAR_FORMAT) as t:
+            info = tarfile.TarInfo("name")
+            info.size, info.mtime, info.mode = 1, when, mode
+            t.addfile(info, io.BytesIO(contents.encode()))
+        tars.append(compare.archive(out.getvalue()))
+    check("compares the members of tar files", tars[0] == tars[1] and len(set(tars)) == 3, str(tars))
     for name in ".merge_file_{}\t{}\n", "/tmp/git-blob-{}/{}\n":
         a, b, c = (compare.text(name.format(*parts).encode(), None) for parts in
                    [("a1b2c3", "one"), ("d4e5f6", "one"), ("a1b2c3", "two")])
@@ -257,12 +276,23 @@ def classes(directory):
             run = out / name.replace("_", "-")
             run.mkdir(parents=True)
             (run / "result.json").write_text("{}")
-            (run / "states.jsonl").write_text(json.dumps(["1", 0, {"file": value}, []]) + "\n")
+            files = value if isinstance(value, dict) else {"file": value}
+            (run / "states.jsonl").write_text(json.dumps(["1", 0, files, []]) + "\n")
             (run / "log.z").write_bytes(zlib.compress(b""))
             (run / "tap").write_text("")
         return [d[-1] for d in compare.differences(out)]
     a, b, c = "x 1", "x 2", "y 1 z"
+    x, y, z = ({f"objects/{c * 2}/{c * 38}": "commit 10"} for c in "123")
+    other = {f"objects/44/{'4' * 38}": "commit 11"}
+    index = [f"1 0 a\tstat file size {n} valid 0" for n in (0, 5)]
     for wanted, runs in [
+        # Objects that are new in each run
+        (["nondeterministic"] * 3, dict(upstream=x, ori=y, upstream_2=z, ori_2=y)),
+        (["", ""], dict(upstream=x, ori=y, upstream_2=x, ori_2=y)),
+        (["nondeterministic", "", "nondeterministic"], dict(upstream=x, ori=other, upstream_2=z, ori_2=other)),
+        (["nondeterministic", "", "nondeterministic", "not repeated"], dict(upstream=x, ori={**y, **z}, upstream_2=z, ori_2={**y, **x, **other})),
+        (["proven"], dict(upstream=index[0], ori=index[1], upstream_2=index[0], ori_2=index[0])),
+        ([""], dict(upstream=index[0], ori=index[1], upstream_2=index[0], ori_2=index[1])),
         ([], dict(upstream=a, ori=a)),
         ([""], dict(upstream=a, ori=b)),
         ([""], dict(upstream=a, ori=b, upstream_2=a, ori_2=b, upstream_3=a, ori_3=b, upstream_tick=a)),

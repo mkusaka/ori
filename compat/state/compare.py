@@ -7,7 +7,7 @@ A difference is found once, where it begins: the state of a path is reported
 for the first test after which it differs, and again only if it was equal in
 between.
 """
-import argparse, collections, difflib, fnmatch, io, json, os, re, zipfile, zlib
+import argparse, collections, difflib, fnmatch, io, json, os, re, tarfile, zipfile, zlib
 from pathlib import Path
 
 import processes, snapshot
@@ -53,7 +53,7 @@ def compare_states(a, b):
 
 
 TEMPORARY = re.compile(r"(?<=/\.tmp-)\d+(?=-pack)|(?<=^--keep=fetch-pack )\d+(?= on )|(?<=^--keep=receive-pack )\d+(?= on )"
-                       r"|(?<=/bitmap-ref-tips_)\w{6}$")
+                       r"|(?<=/bitmap-ref-tips_)\w{6}$|(?<=^--keep-pack=\.tmp-)\d+(?=-pack)")
 RANDOM = re.compile(r"(?<=\.merge_(?:file|link)_)\w{6}\b|(?<=/git-blob-)\w{6}(?=/)|(?<=sharedindex\.)[0-9a-f]{40,64}\b")
 
 
@@ -77,29 +77,70 @@ def children(process):
             yield child
 
 
+def longest(a, b):
+    """The positions of a longest common subsequence. SequenceMatcher looks for long blocks
+    instead: of two processes that change places in a loop, it moves whole rounds."""
+    start, x, y = 0, len(a), len(b)
+    while start < min(x, y) and a[start] == b[start]:
+        start += 1
+    while min(x, y) > start and a[x - 1] == b[y - 1]:
+        x, y = x - 1, y - 1
+    found = [(i, i) for i in range(start)] + [(x + i, y + i) for i in range(len(a) - x)]
+    if (x - start) * (y - start) > 4_000_000:
+        blocks = difflib.SequenceMatcher(None, a[start:x], b[start:y], autojunk=False).get_matching_blocks()
+        return sorted(found + [(start + m.a + i, start + m.b + i) for m in blocks for i in range(m.size)])
+    # rows[i][j]: the length for a[i:x] and b[j:y]
+    rows = [[0] * (y - start + 1)]
+    for i in range(x - 1, start - 1, -1):
+        row, below = [0] * (y - start + 1), rows[-1]
+        for j in range(y - start - 1, -1, -1):
+            row[j] = below[j + 1] + 1 if a[i] == b[start + j] else max(below[j], row[j + 1])
+        rows.append(row)
+    rows.reverse()
+    i, j = 0, 0
+    while i < x - start and j < y - start:
+        if a[start + i] == b[start + j]:
+            found.append((start + i, start + j))
+            i, j = i + 1, j + 1
+        elif rows[i + 1][j] >= rows[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+    return sorted(found)
+
+
 def compare_processes(a, b, where):
     a, b = list(a), list(b)
-    left, right = [name(p) for p in a], [name(p) for p in b]
-    keys = [["\0".join(n) for n in side] for side in (left, right)]
-    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, *keys, autojunk=False).get_opcodes():
-        if op != "equal":
-            for p in a[i1:i2]:
-                yield "started", p.test, f"{where} > {' '.join(name(p))}", "started", "-"
-            for p in b[j1:j2]:
-                yield "started", p.test, f"{where} > {' '.join(name(p))}", "-", "started"
-            continue
-        for p, q in zip(a[i1:i2], b[j1:j2]):
-            here = f"{where} > {' '.join(name(p))}" if where else " ".join(name(p))
-            if p.status != q.status:
-                yield "status", p.test, here, p.status, q.status
-            if p.signals != q.signals:
-                yield "signals", p.test, here, p.signals, q.signals
-            for stream, kind in (1, "stdout"), (2, "stderr"):
-                if p.observed and q.observed and p.streams[stream][1:] != q.streams[stream][1:]:
-                    yield kind, p.test, here, *(
-                        data if len(data) == size else data + f"\n<cut, {size}, {hashed:x}>\n".encode()
-                        for data, size, hashed in (p.streams[stream], q.streams[stream]))
-            yield from compare_processes(children(p), children(q), here)
+    keys = [["\0".join(name(p)) for p in side] for side in (a, b)]
+    matches = longest(*keys)
+    pairs = [(a[i], b[j]) for i, j in matches]
+    only = [[p for i, p in enumerate(side) if i not in used] for side, used in zip((a, b), map(set, zip(*matches) if matches else ((), ())))]
+    moved = []
+    for p in list(only[0]):
+        q = next((q for q in only[1] if name(q) == name(p)), None)
+        if q:
+            only[0].remove(p)
+            only[1].remove(q)
+            pairs.append((p, q))
+            if not any(r is not x and processes.overlap(r, x) for x, side in ((p, a), (q, b)) for r in side):
+                moved.append(p)
+    if moved:
+        yield "order", moved[0].test, where, *("\n".join(" ".join(name(p)) for p in side) for side in (a, b))
+    for side, values in zip(only, (("started", "-"), ("-", "started"))):
+        for p in side:
+            yield "started", p.test, f"{where} > {' '.join(name(p))}", *values
+    for p, q in pairs:
+        here = f"{where} > {' '.join(name(p))}" if where else " ".join(name(p))
+        if p.status != q.status:
+            yield "status", p.test, here, p.status, q.status
+        if p.signals != q.signals:
+            yield "signals", p.test, here, p.signals, q.signals
+        for stream, kind in (1, "stdout"), (2, "stderr"):
+            if p.observed and q.observed and p.streams[stream][1:] != q.streams[stream][1:]:
+                yield kind, p.test, here, *(
+                    data if len(data) == size else data + f"\n<cut, {size}, {hashed:x}>\n".encode()
+                    for data, size, hashed in (p.streams[stream], q.streams[stream]))
+        yield from compare_processes(children(p), children(q), here)
 
 
 def compare_runs(a, b):
@@ -160,6 +201,29 @@ def by_rules(rules, a, b):
     return explained, max(needed, key=EXAMINED.index) if needed and left[0] == left[1] else ""
 
 
+OBJECT = re.compile(r"((?:.*/)?objects/[0-9a-f]{2}/)(?:[0-9a-f]{38}|[0-9a-f]{62})$")
+
+
+def shape(difference, store):
+    """What only one side has, without object names and numbers, and which side it is. What a test
+    names after an object with the time of the clock or a process id is new in each run."""
+    (kind, test, where), a, b = difference
+    if "-" not in (a, b) or kind not in ("state", "started"):
+        return None
+    what = text(b if a == "-" else a, store) if kind == "state" else ""
+    if OBJECT.match(where):
+        where = "<object>"
+    else:
+        where, what = (re.sub(r"\b[0-9a-f]{40,64}\b|\d+", "<>", v) for v in (where, what))
+    return (kind, test, where, what), a == "-"
+
+
+def shapes(compared, store):
+    """The shapes of which both sides have the same number."""
+    counts = collections.Counter(s for d in compared if (s := shape(d, store)))
+    return {what for what, side in counts if counts[what, True] == counts[what, False]}
+
+
 PAIRS = "", "-2", "-3"
 CLOCK = "upstream-tick", "upstream-tock"  # see Recorder in run.py
 
@@ -170,41 +234,52 @@ def differences(out):
       nondeterministic  another run of upstream differs there in the same way
       clock             likewise, but only a run in which the clock was forced
       unclear           one differs there in another way
+      proven            another pair does not have the difference, which is only the mark of racy
+                        entries of an index: proofs.py shows that it depends on the clock
       not repeated      another pair does not have the difference; the cause is not known
     or empty, if it was in all pairs."""
     runs = {d.name: Run(d) for d in out.iterdir() if (d / "result.json").exists()}
     pairs = [(runs["upstream" + n], runs["ori" + n]) for n in PAIRS if "upstream" + n in runs and "ori" + n in runs]
     store = snapshot.Store(out.parents[1] / "contents")
-    compared = [[((kind, str(test), where), a, b) for kind, test, where, a, b in compare_runs(*pair)] for pair in pairs]
+
+    def compared(a, b):
+        return [((kind, str(test), where), x, y) for kind, test, where, x, y in compare_runs(a, b)]
+    all_pairs = [compared(*pair) for pair in pairs]
     rules = [r for r in examined() if fnmatch.fnmatch(out.name, r[0])]
     found, known = [], set()
-    for (upstream, _), these in zip(pairs, compared):
+    for (upstream, _), these in zip(pairs, all_pairs):
         def others(names):
-            return [{(kind, str(test), where): v for kind, test, where, _, v in compare_runs(upstream, runs[name])}
-                    for name in names if name in runs and runs[name] is not upstream] if these else []
-        itself = others(["upstream" + n for n in PAIRS])
-        forced = others(CLOCK)
+            lists = [compared(upstream, runs[n]) for n in names if n in runs and runs[n] is not upstream] if these else []
+            return [{key: v for key, _, v in found} for found in lists], set().union(*(shapes(found, store) for found in lists))
+        (itself, varying), (forced, varying_forced) = others(["upstream" + n for n in PAIRS]), others(CLOCK)
+        balanced, objects = shapes(these, store), {}
         for key, a, b in these:
             kind, test, where = key
-            has_text = kind in ("state", "stdout", "stderr")
+            has_text = kind in ("state", "stdout", "stderr", "order")
             if key in known or has_text and text(a, store) == text(b, store):
                 continue
             matching = [r for r in rules if (re.fullmatch(r[1], kind) if r[1] != "*" else has_text) and re.fullmatch(r[2], where, re.S)]
             lines, rule = by_rules(matching, *(text(v, store).splitlines() if has_text else [] for v in (a, b)))
             rest = without(lines, a, store), without(lines, b, store)
+            only = shape((key, a, b), store)
 
-            def same(runs):
-                return any(key in r and explained(rest[0], without(lines, r[key], store), rest[1]) for r in runs)
+            def same(runs, shapes):
+                return any(key in r and explained(rest[0], without(lines, r[key], store), rest[1]) for r in runs) \
+                    or only and only[0] in balanced & shapes
             if not rule:
-                if same(itself):
+                if same(itself, varying):
                     rule = "nondeterministic"
-                elif same(forced):
+                elif same(forced, varying_forced):
                     rule = "clock"
                 elif any(key in r for r in itself):
                     rule = "unclear"
-                elif any(key not in {k for k, *_ in other} for other in compared):
-                    rule = "not repeated"
+                elif any(key not in {k for k, *_ in other} for other in all_pairs):
+                    rule = "proven" if kind == "state" and racy(*rest) else "not repeated"
+                if m := OBJECT.match(where):
+                    objects[m[1]] = rule
             found.append((kind, test, where, a, b, rule))
+        # The directories of such objects.
+        found = [(*d[:5], objects.get(d[2], d[5]) if d[5] in UNEXPLAINED else d[5]) for d in found]
         known |= {key for key, *_ in these}
     return found
 
@@ -239,6 +314,9 @@ NORMALISED = {
     "trace2-process": "Events of trace2: the names of sessions and processes contain times and process ids; they are "
                       "numbered. The lines of processes and threads that run at the same time come in any order; they "
                       "are shown one after the other.",
+    "tar": "Tar files in the trash directory are shown as the list of their members; times, owners and the files "
+           "for extended attributes of macOS (._*) are left out.",
+    "order": "Children that ran at the same time may start in any order.",
     "trace2-place": "Names and numbers of source lines there; both programs name their own source.",
     "zip": "Zip files that contain the time of the clock are shown as the list of their members with their contents, "
            "indexes in their normal form.",
@@ -304,6 +382,15 @@ def packets(data):
     return b"\n".join(out)
 
 
+def archive(data):
+    """The members of a tar file, without their times and owners."""
+    with tarfile.open(fileobj=io.BytesIO(data)) as t:
+        parts = [(i, t.extractfile(i).read() if i.isreg() else i.linkname.encode()) for i in t]
+    return "\n".join(f"== {i.name} {i.type.decode()} {i.mode:o}\n"
+                     f"{snapshot.parse_index(d, [], {}) if d[:4] == b'DIRC' else d.decode(errors='backslashreplace')}"
+                     for i, d in parts if not i.name.rpartition("/")[2].startswith("._"))
+
+
 def text(value, store):
     head = ""
     if isinstance(value, str) and (m := re.match(r"(\S+) ([0-9a-f]{40}) (.*)", value)):
@@ -316,6 +403,11 @@ def text(value, store):
         try:
             return head + members(value)
         except (zipfile.BadZipFile, ValueError, OSError):
+            pass
+    if value[257:262] == b"ustar" and head.startswith("file "):
+        try:
+            return head + archive(value)
+        except (tarfile.TarError, EOFError):
             pass
     value = RANDOM.sub("<>", value.decode(errors="backslashreplace"))
     if IS_TRACE.search(value):
@@ -374,7 +466,7 @@ def summary(base, lane):
         unexplained += [(out.name, *d) for d in found if d[-1] in (*UNEXPLAINED, "clock", *EXAMINED[2:])]
     print("# script\ttest\tclass\tkind\twhere\tupstream -> ori")
     for name, kind, test, where, a, b, rule in unexplained:
-        shown = fields(a, b, store) if kind in ("state", "stdout", "stderr") else f"{a} -> {b}"
+        shown = fields(a, b, store) if kind in ("state", "stdout", "stderr", "order") else f"{a} -> {b}"
         print(name, test, rule or "always", kind, repr(where)[1:-1].replace(str(WORK), "<work>")[:300],
               shown.replace(str(WORK), "<work>"), sep="\t")
 
