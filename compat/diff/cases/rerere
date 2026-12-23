@@ -1,0 +1,26 @@
+cd r && git rerere
+cd r && git rerere && git rerere status && git rerere remaining && git rerere diff
+cd r && git rerere status
+cd r && git rerere remaining
+cd r && git rerere diff
+cd r && git rerere clear
+cd r && git rerere gc
+cd r && git rerere gc --skip-locked
+cd r && git rerere status --skip-locked
+cd r && git rerere --skip-locked
+cd r && : >.git/MERGE_RR.lock && git rerere gc --skip-locked
+cd r && : >.git/MERGE_RR.lock && git rerere gc
+cd r && git rerere && git rerere forget f
+cd r && git rerere forget g
+cd r && git rerere forget
+cd r/d && git rerere forget h
+cd r && git rerere && git checkout -m f && git rerere
+cd r && git rerere && git read-tree --reset HEAD && git -c rerere.enabled=false rerere status
+cd r && git rerere --rerere-autoupdate
+cd r && git rerere --no-rerere-autoupdate
+cd r && git -c rerere.enabled=false rerere
+cd r && git -c rerere.enabled=false rerere diff
+cd r && git -c merge.conflictStyle=diff3 rerere
+cd r && git rerere bogus
+cd r && git rerere -h
+git rerere

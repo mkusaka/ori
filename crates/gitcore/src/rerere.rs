@@ -150,6 +150,13 @@ fn is_rr_file(name: &[u8], filename: &[u8]) -> Option<i32> {
     i32::try_from(variant).ok().filter(|&variant| used == suffix.len() && (0..i32::MAX).contains(&variant))
 }
 
+/// `rerere_cache_release()`
+impl Drop for RerereCache {
+    fn drop(&mut self) {
+        self.write_lock.rollback();
+    }
+}
+
 impl RerereCache {
     fn new(repo: &'static Repository) -> RerereCache {
         RerereCache { repo, autoupdate: false, dirs: RefCell::default(), write_lock: LockFile::new() }
