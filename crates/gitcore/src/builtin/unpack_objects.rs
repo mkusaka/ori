@@ -13,7 +13,8 @@ use crate::odb::streaming::{OdbStream, StreamReader};
 use crate::odb::transaction::odb_transaction_commit_and_finalize_or_die;
 use crate::odb::{ODB_HAS_OBJECT_FETCH_PROMISOR, ODB_HAS_OBJECT_RECHECK_PACKED};
 use crate::packfile::{
-    OBJ_BLOB, OBJ_OFS_DELTA, OBJ_REF_DELTA, PACK_SIGNATURE, full_object_type, pack_version_ok, parse_pack_header_option,
+    BadOfsDelta, OBJ_BLOB, OBJ_OFS_DELTA, OBJ_REF_DELTA, PACK_SIGNATURE, full_object_type, pack_version_ok,
+    parse_ofs_delta, parse_pack_header_option,
 };
 use crate::pager::isatty;
 use crate::parse::strtoumax;
@@ -352,22 +353,12 @@ impl Unpacker {
                 return;
             }
         } else {
-            let mut c = input.byte();
-            let mut base_offset = u64::from(c & 127);
-            while c & 128 != 0 {
-                base_offset += 1;
-                if base_offset >> 57 != 0 {
-                    die!("offset value overflow for delta base object");
-                }
-                c = input.byte();
-                base_offset = (base_offset << 7) + u64::from(c & 127);
-            }
+            let base_offset = match parse_ofs_delta(self.obj_list[nr].offset, || input.byte()) {
+                Ok(base_offset) => base_offset,
+                Err(BadOfsDelta::Overflow) => die!("offset value overflow for delta base object"),
+                Err(BadOfsDelta::OutOfBound) => die!("offset value out of bound for delta base object"),
+            };
             drop(input);
-            let offset = self.obj_list[nr].offset;
-            let base_offset = offset.wrapping_sub(base_offset as i64);
-            if base_offset <= 0 || base_offset >= offset {
-                die!("offset value out of bound for delta base object");
-            }
 
             let Some(data) = self.get_data(delta_size) else { return };
             delta_data = data;
@@ -407,7 +398,7 @@ impl Unpacker {
                 die!("object size too large for this platform");
             }
             c = input.byte();
-            size = size.wrapping_add(usize::from(c & 0x7f) << shift);
+            size += usize::from(c & 0x7f) << shift;
             shift += 7;
         }
         drop(input);

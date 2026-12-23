@@ -409,6 +409,21 @@ pub fn encode_in_pack_object_header(hdr: &mut [u8], ty: i32, mut size: u64) -> u
     n
 }
 
+/// Deltas with relative base contain an additional encoding of the relative
+/// offset for the delta base from this object's position in the pack.
+pub fn encode_ofs_delta(mut ofs: i64, buf: &mut [u8; MAX_PACK_OBJECT_HEADER]) -> &[u8] {
+    let mut pos = buf.len() - 1;
+    buf[pos] = (ofs & 127) as u8;
+    ofs >>= 7;
+    while ofs != 0 {
+        ofs -= 1;
+        pos -= 1;
+        buf[pos] = 128 | (ofs & 127) as u8;
+        ofs >>= 7;
+    }
+    &buf[pos..]
+}
+
 /// `create_tmp_packfile()`: returns the file and its name.
 pub fn create_tmp_packfile(r: &'static Repository) -> (Hashfile, Vec<u8>) {
     let (fd, name) = r.objects().mkstemp("pack/tmp_pack_XXXXXX");
