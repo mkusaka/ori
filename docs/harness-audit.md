@@ -39,6 +39,8 @@ upstream compares heap addresses: up/up varies (1 of 12, 3 of 12, 2 of 12 runs).
 | Names of reftables, `sharedindex.*`, `.merge_file_*` in conflict markers | Random or a hash over times | Up/up varies in every run | Narrow enough. Two tables with the same update range no longer replace each other | - |
 | Prefix of the installation | Two directories | - | Necessary | - |
 | Modification times | Clock | As above | Gap closed for files and directories: kept, set by the command, or set to another time (such as that of a commit). The times of two changes in one command are not told apart | other modification time, file written again, temporary file |
+| Time at which the command started | The clock of file systems is a tick or more behind `clock_gettime()` on Linux | In a virtual machine new files seemed to be set to an old time | Fixed: taken from a file made just before | - |
+| Processes left in the background, such as `git maintenance run --auto --detach` | They change the repository while it is read | The runner failed on a lock file that vanished; `maintenance.lock` was a false difference on macOS | Fixed: the runner waits for them, at most 10 s, and says so if one stays | - |
 | Extended attributes | `com.apple.provenance` is the system's | As above | Gap closed, all others are compared | extended attribute |
 | Order of stdout against stderr | - | As above | Gap closed: if both have output and nothing else differs, both run again with one pipe for the two | stdout before stderr |
 | Were not compared, are now: hard links, mode of the top directory, unreadable directories and files | - | Stable | Fixed | another hard link and others |

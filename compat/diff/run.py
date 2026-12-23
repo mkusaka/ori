@@ -37,7 +37,7 @@ affected; those that print the environment or run many processes at once can dif
 Where a shell script of upstream is a program of ori (SCRIPTS), what the script itself traces is left
 out, but not what the commands do that it starts.
 """
-import argparse, collections, concurrent.futures as cf, ctypes, hashlib, json, os, re, shutil, signal, stat, struct, subprocess, sys, tempfile
+import argparse, collections, concurrent.futures as cf, ctypes, hashlib, json, os, re, select, shutil, signal, stat, struct, subprocess, sys, tempfile
 import threading, time
 from pathlib import Path
 
@@ -295,18 +295,28 @@ def wait(process, waits):
 def shell(first, script, root, variables, cases=HERE / "cases", together=False, waits=False):
     path = f"{first}:/usr/bin:/bin:/usr/sbin:/sbin"
     env = {**ENV, **variables, "HOME": str(root / "home"), "PATH": path, "CASES": str(cases)}
-    p = subprocess.Popen(["/bin/sh", "-c", script], cwd=root / "repo", env=env, start_new_session=True,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if together else subprocess.PIPE)
+    # Maintenance goes on in the background, without these outputs. It inherits `alive` as well.
+    ended, alive = os.pipe()
+    try:
+        p = subprocess.Popen(["/bin/sh", "-c", script], cwd=root / "repo", env=env, start_new_session=True, pass_fds=[alive],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if together else subprocess.PIPE)
+    finally:
+        os.close(alive)
     try:
         out, err = wait(p, waits)
+        if not select.select([ended], [], [], BACKGROUND)[0]:
+            print(f"a process still runs after {BACKGROUND} s: {script.strip().splitlines()[-1]}", file=sys.stderr, flush=True)
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, signal.SIGKILL)
         out, err = p.communicate()
         return subprocess.CompletedProcess(script, "timeout", out, err)
+    finally:
+        os.close(ended)
     return subprocess.CompletedProcess(script, p.returncode, out, err)
 
 
 TIMEOUT, WAIT = 600, 30
+BACKGROUND = 10  # seconds for processes that a line leaves behind; a daemon may stay
 
 
 SCRIPTS = re.compile(r"git-(merge-(resolve|octopus|one-file)|submodule)")
@@ -398,8 +408,10 @@ def run_once(bin_dir, line, variables, root, cases, before, together=False, trac
         (trace / "events").mkdir(parents=True)
         variables = {**variables, "GIT_TRACE2_EVENT": str(trace / "events"), "GIT_TRACE2_EVENT_NESTING": "1",
                      "GIT_TRACE": str(trace / "commands"), "GIT_TRACE_BARE": "1"}
-    # The clock of the file system may be behind by a tick.
-    start = time.time_ns() - 10**7
+    # From a file, as the clock of the file system may be behind the other one.
+    clock = root.with_name("clock")
+    clock.touch()
+    start = clock.lstat().st_mtime_ns
     done = shell(bin_dir, line, root, variables, cases, together, waits)
     sizes = {}
     result = {"status": done.returncode, "stdout": done.stdout, "stderr": done.stderr,
