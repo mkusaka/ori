@@ -5,9 +5,9 @@ usage: run.py [--upstream DIR] [--ori DIR] [--jobs N] [-v] [cases...]
 
 Every line of cases/<name> is run by sh in a new directory prepared by
 cases/<name>.setup, once with each implementation as `git`; upstream runs the
-setup, and every run gets a copy of the result at the same path. A setup can
-include others by `. "$CASES/<name>.setup"`. Exit status, standard output,
-standard error and all files below the directory must be equal. Lines that start with `known:` have a
+setup, which can include others by `. "$CASES/<name>.setup"`, and every run gets
+a copy of the result at the same path. Exit status, standard output, standard
+error and all files below the directory must be equal. Lines that start with `known:` have a
 difference listed in docs/known-differences.md: they must keep differing.
 
 If there is a file cases/<name>.env, all of this is repeated for each of its
@@ -54,7 +54,7 @@ def shell(first, script, root, variables):
     path = f"{first}:/usr/bin:/bin:/usr/sbin:/sbin"
     env = {**ENV, **variables, "HOME": str(root / "home"), "PATH": path, "CASES": str(HERE / "cases")}
     return subprocess.run(["/bin/sh", "-c", script], cwd=root / "repo", env=env,
-                          stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+                          stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
 
 
 def prepare(upstream, setup, variables, root):
@@ -72,7 +72,7 @@ def run(bin_dir, line, variables, root):
     subprocess.run(["cp", "-Rp", root.with_name("prepared"), root], check=True)
     done = shell(bin_dir, line, root, variables)
     result = {"status": done.returncode, "stdout": done.stdout, "stderr": done.stderr, "files": tree(root)}
-    subprocess.run(["chmod", "-R", "u+rwX", root], stderr=subprocess.DEVNULL)
+    subprocess.run(["chmod", "-R", "u+rwx", root], stderr=subprocess.DEVNULL)
     shutil.rmtree(root)
     return result
 

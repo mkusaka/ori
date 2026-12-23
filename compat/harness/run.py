@@ -4,6 +4,10 @@
 Every `git` found by the scripts is the selected implementation; the only
 upstream code in an ori run is the C `test-tool` observer. Raw TAP output and
 one JSON record per script are kept under .work/runs/<label>/<lane>/.
+
+ori writes a line "##unported <message>" to the TAP output when it ends because
+something is not ported (or panics). The test it belongs to gets these messages
+in the field "unported", whatever its result: it may have expected a failure.
 """
 import argparse, concurrent.futures as cf, fnmatch, hashlib, json, os, platform
 import re, shutil, signal, subprocess, sys, tempfile, time
@@ -21,6 +25,7 @@ TAP = re.compile(r"^(not ok|ok) (\d+)(?: - (.*?))?(?: # (SKIP|skip|TODO)\b ?(.*)
 
 def parse_tap(text):
     tests, plan, skip_all, bail = [], None, None, None
+    unported = []
     for line in text.splitlines():
         m = TAP.match(line)
         if m:
@@ -36,7 +41,11 @@ def parse_tap(text):
             else:
                 status = "pass" if ok == "ok" else "fail"
             tests.append({"n": int(n), "title": title, "status": status,
-                          **({"reason": reason} if reason else {})})
+                          **({"reason": reason} if reason else {}),
+                          **({"unported": unported} if unported else {})})
+            unported = []
+        elif line.startswith("##unported "):
+            unported.append(line[len("##unported "):])
         elif re.match(r"^1\.\.\d+", line):
             plan = int(line[3:].split()[0])
             s = re.search(r"# SKIP ?(.*)", line)
@@ -91,6 +100,7 @@ def run_one(script, impl_dir, lane, out, timeout, verbose, trace=False):
         env["ORI_TAP"] = str(tap)
     if impl_dir:
         env["GIT_TEST_INSTALLED"] = str(impl_dir)
+        env["ORI_UNPORTED_LOG"] = str(tap)
     args = ["/bin/sh", script] + (["-v"] if trace else ["-v", "--verbose-log"] if verbose else [])
     start = time.time()
     timed_out = False

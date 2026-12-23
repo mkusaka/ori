@@ -85,15 +85,13 @@ fn cmd_refs_verify(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: 
     if !args.is_empty() {
         usagef!("'git refs verify' takes no arguments");
     }
-    drop(options);
-
-    let mut fsck_refs_options = FsckOptions::new(repo, FsckOptionsType::Refs);
-    fsck_refs_options.verbose = verbose.get();
-    fsck_refs_options.strict = strict.get();
-    repo_config(Some(repo), &mut |var, value, kvi| git_fsck_config(&mut fsck_refs_options, var, value, kvi));
-    get_worktrees_without_reading_head(repo)
-        .iter()
-        .fold(0, |ret, wt| ret | get_worktree_ref_store(wt).fsck(&mut fsck_refs_options, wt))
+    let mut fsck_options = FsckOptions::new(repo, FsckOptionsType::Refs);
+    fsck_options.verbose = verbose.get();
+    fsck_options.strict = strict.get();
+    repo_config(Some(repo), &mut |var, value, kvi| git_fsck_config(&mut fsck_options, var, value, kvi));
+    drop(repo.settings());
+    let worktrees = get_worktrees_without_reading_head(repo);
+    worktrees.iter().fold(0, |ret, wt| ret | get_worktree_ref_store(wt).fsck(&mut fsck_options, wt))
 }
 
 /// `for_each_ref_core()` needs ref-filter.c.

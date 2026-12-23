@@ -1,0 +1,247 @@
+# ~/up is upstream, for commands that are not under test.
+# index-pack
+git index-pack
+git index-pack -h
+git index-pack --nope full.pack
+git index-pack a.pack b.pack
+git index-pack full.idx
+git index-pack missing.pack
+rm full.idx full.rev; git index-pack full.pack
+rm full.idx full.rev; git index-pack --threads=1 full.pack
+rm full.idx full.rev; git index-pack --threads=4 full.pack
+rm full.idx full.rev; git -c core.deltaBaseCacheLimit=1 index-pack --threads=3 full.pack
+rm ref.idx ref.rev; git index-pack ref.pack
+rm ref.idx ref.rev; git -c core.deltaBaseCacheLimit=1 index-pack --threads=1 ref.pack
+rm full.idx full.rev; git index-pack --no-rev-index full.pack
+rm full.idx full.rev; git -c pack.writeReverseIndex=false index-pack full.pack
+rm full.idx full.rev; git -c pack.writeReverseIndex=false index-pack --rev-index full.pack
+rm full.idx full.rev; GIT_TEST_NO_WRITE_REV_INDEX=1 git index-pack full.pack
+rm full.idx full.rev; git index-pack -o other.idx full.pack
+rm full.idx full.rev; git index-pack -o other full.pack
+rm full.idx full.rev; git index-pack -o other --no-rev-index full.pack
+git index-pack -o a.idx -o b.idx full.pack
+git index-pack -o
+rm full.idx full.rev; git index-pack --index-version=1 full.pack
+rm full.idx full.rev; git index-pack --index-version=2,100 full.pack
+rm full.idx full.rev; git index-pack --index-version=2,0x200 full.pack; git index-pack --verify full.pack
+git index-pack --index-version=3 full.pack
+git index-pack --index-version=2,z full.pack
+git index-pack --index-version=2,0x80000000 full.pack
+git -c pack.indexVersion=3 index-pack full.pack
+rm full.idx; git -c pack.indexVersion=1 index-pack full.pack
+git -c pack.threads=-1 index-pack full.pack
+git index-pack --threads=x full.pack
+git index-pack --threads= full.pack
+rm full.idx full.rev; git index-pack --threads=0x2 full.pack
+git index-pack --verify full.pack
+git index-pack --verify --threads=1 ref.pack
+git index-pack --verify-stat --threads=1 full.pack
+git index-pack --verify-stat ref.pack
+git index-pack --verify-stat-only full.pack
+git index-pack --verify corrupt.pack
+cp full.idx ref.idx; git index-pack --verify ref.pack
+printf x | dd of=full.idx bs=1 seek=1100 conv=notrunc 2>/dev/null; git index-pack --verify full.pack
+printf x | dd of=full.rev bs=1 seek=20 conv=notrunc 2>/dev/null; git index-pack --verify full.pack
+cd dir && git index-pack ../full.pack
+for p in short header junk version signature corrupt trailer empty; do git index-pack $p.pack; echo $?; done
+rm full.idx; git index-pack --keep full.pack
+rm full.idx; git index-pack --keep=because full.pack
+rm full.idx; touch full.keep; git index-pack --keep=because full.pack
+git index-pack --promisor full.pack
+git index-pack --fix-thin full.pack
+git index-pack --object-format=sha256 full.pack
+git index-pack --object-format=sha1 junk.pack
+git index-pack --object-format=sha3 full.pack
+git index-pack --object-format=sha1 --stdin <full.pack
+cp full.pack ../ && cd .. && git index-pack full.pack
+cp full.pack ../ && cd .. && git index-pack --stdin <full.pack
+cp full.pack ../ && cd .. && git index-pack --object-format=sha1 full.pack
+cp full.pack ../ && cd .. && git index-pack --strict full.pack
+cd bare.git && git index-pack --stdin <../full.pack
+cd bare.git && git index-pack --stdin --threads=1 <../ref.pack
+cd bare.git && git index-pack --stdin -v <../full.pack 2>/dev/null
+cd bare.git && { cat ../full.pack; echo rest; } | git index-pack --stdin
+cd bare.git && git index-pack --stdin new.pack <../full.pack
+cd bare.git && touch new.pack && git index-pack --stdin new.pack <../full.pack
+cd bare.git && git index-pack --stdin --keep=x <../full.pack
+cd bare.git && git index-pack --stdin --keep <../full.pack && git index-pack --stdin --keep <../full.pack
+cd bare.git && git index-pack --stdin <../full.pack && git index-pack --stdin <../full.pack
+cd bare.git && ~/tidy git index-pack --stdin --max-input-size=1000 <../full.pack
+cd bare.git && ~/tidy git index-pack --stdin --max-input-size=5000000 <../full.pack
+for p in short header junk version signature corrupt trailer empty thin; do ~/tidy git -C bare.git index-pack --stdin <$p.pack; echo $?; done
+cd bare.git && ~/tidy git index-pack --stdin --pack_header=2,$(~/up -C .. rev-list --objects --all --count) <../headless
+cd bare.git && ~/tidy git index-pack --stdin --pack_header=2x <../headless
+cd base.git && ~/tidy git index-pack --stdin --fix-thin <../thin.pack
+cd base.git && ~/tidy git index-pack --stdin --fix-thin --threads=1 <../thin.pack && ~/up fsck
+cd base.git && git index-pack --stdin --fix-thin <../part.pack
+cd bare.git && ~/tidy git index-pack --stdin --fix-thin <../thin.pack
+cd bare.git && git index-pack --stdin --strict <../full.pack
+cd bare.git && ~/tidy git index-pack --stdin --strict <../part.pack
+cd base.git && git index-pack --stdin --strict <../part.pack
+cd base.git && git index-pack --stdin --check-self-contained-and-connected <../part.pack
+cd bare.git && git index-pack --stdin --check-self-contained-and-connected <../full.pack
+cd base.git && ~/tidy git index-pack --stdin --fsck-objects --fix-thin <../thin.pack
+cd bare.git && ~/tidy git index-pack --stdin --fsck-objects <../badcommit.pack
+cd bare.git && ~/tidy git index-pack --stdin --fsck-objects=missingAuthor=warn <../badcommit.pack
+cd bare.git && ~/tidy git index-pack --stdin --fsck-objects=missingAuthor=ignore,missingCommitter=ignore <../badcommit.pack
+cd bare.git && ~/tidy git index-pack --stdin --fsck-objects=nonsense=warn <../badcommit.pack
+cd bare.git && ~/tidy git index-pack --stdin <../badcommit.pack
+cd bare.git && ~/tidy git index-pack --stdin --fsck-objects <../gitmodules.pack
+cd bare.git && ~/tidy git index-pack --stdin --fsck-objects <../missingmodules.pack
+cd bare.git && ~/tidy git index-pack --stdin --report-end-of-input <../full.pack
+cd bare.git && git -c core.bigFileThreshold=100 index-pack --stdin <../full.pack
+cd bare.git && git index-pack --stdin <../full.pack && git -c core.bigFileThreshold=100 index-pack --stdin <../ref.pack
+cd bare.git && git -c core.bigFileThreshold=100 index-pack --stdin --strict <../full.pack
+cd bare.git && git config core.fsync none && git index-pack --stdin <../full.pack
+git index-pack --verify-stat full.pack | sort | head -3
+git index-pack -v --progress-title x full.pack 2>/dev/null
+git index-pack --progress-title a --progress-title b full.pack
+# verify-pack
+git verify-pack
+git verify-pack -h
+git verify-pack full.pack
+git verify-pack -v full.pack
+git verify-pack -v full
+git verify-pack -v full.idx ref.idx
+git verify-pack -s full.idx
+git verify-pack -s -v full.idx
+git verify-pack -v corrupt.pack full.pack
+git verify-pack --object-format=sha256 full.pack
+git verify-pack --object-format=sha1 full.pack
+cp full.* ../ && cd .. && git verify-pack -v full.idx
+# unpack-objects
+git unpack-objects -h
+git unpack-objects x
+git unpack-objects --nope
+cd bare.git && git unpack-objects <../full.pack
+cd bare.git && git unpack-objects -q <../ref.pack
+cd bare.git && git unpack-objects -n <../full.pack
+cd bare.git && git unpack-objects --strict <../full.pack
+cd bare.git && git unpack-objects --strict <../ref.pack
+cd bare.git && git unpack-objects --strict=missingAuthor=ignore,missingCommitter=ignore <../badcommit.pack
+cd base.git && git unpack-objects <../thin.pack
+cd base.git && git unpack-objects --strict <../thin.pack
+cd base.git && git unpack-objects --strict <../part.pack
+cd bare.git && { cat ../full.pack; echo rest; } | git unpack-objects
+cd bare.git && git unpack-objects --max-input-size=1000 <../full.pack
+cd bare.git && git unpack-objects --pack_header=2,$(~/up -C .. rev-list --objects --all --count) <../headless
+cd bare.git && git unpack-objects --pack_header=2 <../headless
+cd bare.git && git -c core.bigFileThreshold=100 unpack-objects <../full.pack
+cd bare.git && git -c core.bigFileThreshold=100 unpack-objects --strict <../full.pack
+for p in short header junk version signature corrupt trailer empty thin part badcommit gitmodules missingmodules; do ~/tidy git -C bare.git unpack-objects <$p.pack; echo $?; done
+for p in short header junk version signature corrupt trailer empty thin part badcommit gitmodules missingmodules; do ~/tidy git -C bare.git unpack-objects --strict <$p.pack; echo $?; done
+for p in short corrupt trailer thin; do ~/tidy git -C bare.git unpack-objects -r <$p.pack; echo $?; done
+for p in short corrupt trailer thin; do ~/tidy git -C bare.git unpack-objects -n -r <$p.pack; echo $?; done
+cd bare.git && git -c core.fsync=loose-object -c core.fsyncMethod=batch unpack-objects <../full.pack
+cd .. && git unpack-objects <repo/full.pack
+# update-server-info
+git update-server-info
+git update-server-info -h
+git update-server-info x
+~/up repack -q; git update-server-info; git update-server-info
+~/up repack -q; git update-server-info; ~/up branch new; git update-server-info; cat .git/info/refs
+~/up repack -q; git update-server-info; ~/up branch -D side; git update-server-info; cat .git/info/refs
+~/up repack -q; git update-server-info; printf 'T 1\n' >.git/objects/info/packs; git update-server-info
+~/up repack -q; git update-server-info; printf 'x\n' >.git/objects/info/packs; git update-server-info
+~/up repack -q; git update-server-info; printf 'P gone.pack\n' >.git/objects/info/packs; git update-server-info --force
+touch .git/info/rev-cache; git update-server-info; ls .git/info
+rm -rf .git/info; git update-server-info -f; ls .git/info
+cd bare.git && git update-server-info
+echo 0123456789012345678901234567890123456789 >.git/refs/heads/broken; git update-server-info
+mkdir -p .git/info/refs/x; git update-server-info 2>&1 | sed 's/refs_[^ ]*/refs_X/'
+# multi-pack-index
+git multi-pack-index
+git multi-pack-index -h
+git multi-pack-index write -h
+git multi-pack-index compact -h
+git multi-pack-index repack -h
+git multi-pack-index nope
+git multi-pack-index write x
+git multi-pack-index write
+~/up repack -q; git multi-pack-index write; git multi-pack-index verify; git multi-pack-index write
+~/up repack -q; git multi-pack-index write --bitmap; git multi-pack-index verify
+~/up repack -q; git multi-pack-index --object-dir=.git/objects write
+~/up repack -q; git multi-pack-index write --object-dir=.git/objects
+~/up repack -q; git multi-pack-index --object-dir=nope write
+~/up repack -q; git multi-pack-index write --preferred-pack=nope
+git multi-pack-index write --no-write-chain-file
+git multi-pack-index write --incremental --base=none
+git multi-pack-index write --incremental --no-write-chain-file --base=0123
+~/up repack -q; git multi-pack-index write --incremental; ~/up commit -q --allow-empty -m x; ~/up repack -q; git multi-pack-index write --incremental; cat .git/objects/pack/multi-pack-index.d/*chain
+~/up repack -q; git multi-pack-index write --incremental --no-write-chain-file
+~/up repack -q; ~/up commit -q --allow-empty -m x; ~/up repack -q; ls .git/objects/pack | grep idx | head -1 | git multi-pack-index write --stdin-packs
+git multi-pack-index write --stdin-packs </dev/null
+git multi-pack-index compact a
+git multi-pack-index compact a b
+git multi-pack-index compact --no-write-chain-file a b
+~/up repack -q; git multi-pack-index write --incremental; git multi-pack-index compact $(cat .git/objects/pack/multi-pack-index.d/*chain) $(cat .git/objects/pack/multi-pack-index.d/*chain)
+for i in 1 2 3; do ~/up commit -q --allow-empty -m x$i; ~/up repack -q; git multi-pack-index write --incremental; done; set -- $(cat .git/objects/pack/multi-pack-index.d/*chain); git multi-pack-index compact --incremental $1 $2
+for i in 1 2 3; do ~/up commit -q --allow-empty -m x$i; ~/up repack -q; git multi-pack-index write --incremental; done; set -- $(cat .git/objects/pack/multi-pack-index.d/*chain); git multi-pack-index compact --incremental $3 $2
+for i in 1 2 3; do ~/up commit -q --allow-empty -m x$i; ~/up repack -q; git multi-pack-index write --incremental; done; set -- $(cat .git/objects/pack/multi-pack-index.d/*chain); git multi-pack-index compact $1 $3; git multi-pack-index verify
+~/up repack -q; git multi-pack-index write; printf x | dd of=.git/objects/pack/multi-pack-index bs=1 seek=1500 conv=notrunc 2>/dev/null; git multi-pack-index verify
+~/up repack -q; git multi-pack-index write; printf x | dd of=.git/objects/pack/multi-pack-index bs=1 seek=0 conv=notrunc 2>/dev/null; git multi-pack-index verify
+git multi-pack-index verify
+~/up repack -q; touch -t 202001010000 .git/objects/pack/*; ~/up repack -q -a; git multi-pack-index write; git multi-pack-index expire; ls .git/objects/pack | wc -l
+git multi-pack-index expire
+git multi-pack-index repack
+git multi-pack-index repack --batch-size=x
+~/up repack -q; git multi-pack-index write; git multi-pack-index repack --batch-size=100000
+git -c pack.writeBitmapHashCache=false multi-pack-index write --bitmap
+~/up repack -q; git -c pack.writeBitmapLookupTable=true multi-pack-index write --bitmap
+~/up repack -q; git -c pack.writeBitmapHashCache=false multi-pack-index write --bitmap
+~/up repack -q; ~/up rev-parse HEAD >snap; git multi-pack-index write --bitmap --refs-snapshot=snap
+~/up repack -q; ~/up rev-parse HEAD >snap; cd dir && git multi-pack-index write --bitmap --refs-snapshot=../snap
+# commit-graph
+git commit-graph
+git commit-graph -h
+git commit-graph write -h
+git commit-graph verify -h
+git commit-graph nope
+git commit-graph write x
+git commit-graph write
+~/up repack -q; git commit-graph write
+git commit-graph write --reachable; git commit-graph verify
+git commit-graph write --reachable --changed-paths
+git commit-graph write --reachable --changed-paths; git commit-graph write --reachable --no-changed-paths
+git commit-graph write --reachable --changed-paths --max-new-filters=2
+git commit-graph write --reachable --max-new-filters=2x
+git commit-graph write --reachable --max-new-filters
+git -c commitGraph.changedPaths=true commit-graph write --reachable
+git -c commitGraph.maxNewFilters=1 commit-graph write --reachable --changed-paths
+git commit-graph write --reachable --stdin-commits
+~/up rev-parse HEAD~3 | git commit-graph write --stdin-commits
+~/up rev-parse v1 HEAD^{tree} | git commit-graph write --stdin-commits
+echo zzz | git commit-graph write --stdin-commits
+echo 0123456789012345678901234567890123456789 | git commit-graph write --stdin-commits
+~/up repack -q; ls .git/objects/pack | grep idx | git commit-graph write --stdin-packs
+echo pack-x.idx | git commit-graph write --stdin-packs
+~/up rev-parse HEAD~3 | git commit-graph write --stdin-commits; ~/up rev-parse side | git commit-graph write --stdin-commits --append
+~/up rev-parse HEAD~3 | git commit-graph write --stdin-commits --split; git commit-graph write --reachable --split=no-merge; git commit-graph verify; git commit-graph verify --shallow
+~/up rev-parse HEAD~3 | git commit-graph write --stdin-commits --split; git commit-graph write --reachable --split=replace; git commit-graph verify
+~/up rev-parse HEAD~3 | git commit-graph write --stdin-commits --split; git commit-graph write --reachable --split --size-multiple=1 --max-commits=1 --expire-time=2090-01-01
+git commit-graph write --split=x
+git commit-graph write --no-split
+git commit-graph write --reachable --expire-time=garbage
+git commit-graph write --reachable --object-dir=.git/objects
+git commit-graph write --object-dir=nope
+git commit-graph verify --object-dir=nope
+git commit-graph verify
+git commit-graph write --reachable; chmod u+w .git/objects/info/commit-graph; printf x | dd of=.git/objects/info/commit-graph bs=1 seek=1200 conv=notrunc 2>/dev/null; git commit-graph verify
+git commit-graph write --reachable; chmod u+w .git/objects/info/commit-graph; printf x | dd of=.git/objects/info/commit-graph bs=1 seek=0 conv=notrunc 2>/dev/null; git commit-graph verify
+~/up rev-parse HEAD~3 | git commit-graph write --stdin-commits --split; echo xyz >>.git/objects/info/commit-graphs/commit-graph-chain; git commit-graph verify
+git commit-graph write --reachable --split; ~/up rev-parse HEAD >.git/objects/info/commit-graphs/commit-graph-chain; git commit-graph verify
+# pack-redundant
+git pack-redundant
+git pack-redundant -h
+git pack-redundant --all
+git pack-redundant --nope
+git pack-redundant --i-still-use-this --all </dev/null
+~/up repack -q; git pack-redundant --i-still-use-this --all </dev/null
+~/up repack -q; git index-pack --stdin <part.pack; git pack-redundant --i-still-use-this --all --verbose </dev/null
+~/up repack -q; git index-pack --stdin <part.pack; git index-pack --stdin <full.pack; git pack-redundant --i-still-use-this --all --verbose </dev/null
+~/up repack -q; git index-pack --stdin <part.pack; ~/up rev-list --all | git pack-redundant --i-still-use-this --all --verbose
+git index-pack --stdin <part.pack; echo junk | git pack-redundant --i-still-use-this --all
+git pack-redundant --i-still-use-this short </dev/null
+git pack-redundant --i-still-use-this 0123456789012345678901234567890123456789 </dev/null
+git index-pack --stdin <part.pack; git pack-redundant --i-still-use-this $(basename .git/objects/pack/*.pack) </dev/null
+cd bare.git; echo ../../.git/objects >objects/info/alternates; ~/up -C .. repack -q; git index-pack --stdin <../part.pack; git index-pack --stdin <../full.pack; git pack-redundant --i-still-use-this --all --alt-odb --verbose </dev/null
