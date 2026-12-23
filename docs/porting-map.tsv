@@ -174,7 +174,7 @@ refs/ref-cache.c	gitcore::refs::ref_cache	ported
 refs/debug.c	gitcore::refs::debug	ported
 refs/packed-backend.c	gitcore::refs::packed_backend	ported
 refs/files-backend.c	gitcore::refs::files_backend	ported
-worktree.c	gitcore::worktree	ported (rebase and bisect state wait for wt-status.c)
+worktree.c	gitcore::worktree	ported
 dir-iterator.c	gitcore::dir_iterator	ported
 object-file-convert.c	gitcore::object_file_convert	ported
 tmp-objdir.c	gitcore::tmp_objdir	ported
@@ -265,7 +265,7 @@ repack-midx.c	gitcore::repack_midx	ported
 repack-promisor.c	gitcore::repack_promisor	ported
 grep.c	gitcore::grep	ported
 builtin/grep.c	gitcore::builtin::grep	ported
-gettext.c	gitcore::gettext	partial (only is_utf8_locale(); messages are not translated)
+gettext.c	gitcore::gettext	ported (messages are not translated)
 prune-packed.c	gitcore::prune_packed	ported
 builtin/prune-packed.c	gitcore::builtin::prune_packed	ported
 builtin/show-index.c	gitcore::builtin::show_index	ported
@@ -275,7 +275,7 @@ builtin/credential-cache--daemon.c	gitcore::builtin::credential_cache_daemon	por
 revision.c	gitcore::revision	ported
 graph.c	gitcore::graph	ported
 pretty.c	gitcore::pretty	ported
-log-tree.c	gitcore::log_tree	partial (--range-diff waits for range-diff.c, --remerge-diff for merge-ort.c)
+log-tree.c	gitcore::log_tree	partial (--remerge-diff waits for merge-ort.c)
 line-range.c	gitcore::line_range	ported
 line-log.c	gitcore::line_log	ported
 diff-lib.c	gitcore::diff_lib	ported
@@ -283,8 +283,7 @@ combine-diff.c	gitcore::combine_diff	ported
 diff-merges.c	gitcore::diff_merges	ported
 patch-ids.c	gitcore::patch_ids	ported
 reflog-walk.c	gitcore::reflog_walk	ported
-bisect.c	gitcore::bisect	partial (the names of the terms and finding the commit that halves a list)
-sequencer.c	gitcore::sequencer	partial (messages, commit summary, autostash, state files; not the sequencer itself)
+bisect.c	gitcore::bisect	ported
 builtin/symbolic-ref.c	gitcore::builtin::symbolic_ref	ported
 builtin/show-ref.c	gitcore::builtin::show_ref	ported
 builtin/update-ref.c	gitcore::builtin::update_ref	ported
@@ -298,7 +297,7 @@ builtin/diff-index.c	gitcore::builtin::diff_index	ported
 builtin/diff-tree.c	gitcore::builtin::diff_tree	ported
 builtin/log.c	gitcore::builtin::log	ported
 builtin/shortlog.c	gitcore::shortlog, gitcore::builtin::shortlog	ported
-range-diff.c	gitcore::range_diff	partial (show_range_diff waits for parse_git_diff_header of apply.c)
+range-diff.c	gitcore::range_diff	ported
 builtin/write-tree.c	gitcore::builtin::write_tree	ported
 builtin/cat-file.c	gitcore::builtin::cat_file	ported
 builtin/hash-object.c	gitcore::builtin::hash_object	ported
@@ -327,9 +326,9 @@ builtin/update-server-info.c	gitcore::builtin::update_server_info	ported
 builtin/pack-redundant.c	gitcore::builtin::pack_redundant	ported
 sideband.c	gitcore::sideband	ported
 connect.c	gitcore::connect	ported
-transport.c	gitcore::transport, gitcore::transport::push_status	ported (bundles wait for bundle.c)
+transport.c	gitcore::transport, gitcore::transport::push_status	ported
 transport-helper.c	gitcore::transport_helper	ported
-bundle-uri.c	gitcore::bundle_uri	ported (bundles wait for bundle.c)
+bundle-uri.c	gitcore::bundle_uri	ported
 fetch-object-info.c	gitcore::fetch_object_info	ported
 fetch-negotiator.c	gitcore::fetch_negotiator	ported
 negotiator/default.c	gitcore::negotiator::default	ported
@@ -373,3 +372,78 @@ builtin/show-branch.c	gitcore::builtin::show_branch	ported
 builtin/fast-export.c	gitcore::builtin::fast_export	ported
 builtin/fast-import.c	gitcore::builtin::fast_import	ported
 decorate.c	gitcore::decorate	ported
+builtin/repack.c	gitcore::builtin::repack	ported
+builtin/gc.c	gitcore::builtin::gc, gitcore::builtin::gc::schedule	ported
+builtin/bundle.c	gitcore::builtin::bundle	ported
+bundle.c	gitcore::bundle	ported
+builtin/for-each-repo.c	gitcore::builtin::for_each_repo	ported
+archive.c	gitcore::archive	ported
+archive-tar.c	gitcore::archive::archive_tar	ported
+archive-zip.c	gitcore::archive::archive_zip	ported
+builtin/archive.c	gitcore::builtin::archive	ported
+builtin/upload-archive.c	gitcore::builtin::upload_archive	ported
+diagnose.c	gitcore::diagnose	ported
+diagnose.h	gitcore::diagnose	ported
+compat/disk.h	gitcore::diagnose	ported
+builtin/diagnose.c	gitcore::builtin::diagnose	ported
+builtin/bugreport.c	gitcore::builtin::bugreport	ported
+compat/compiler.h	gitcore::builtin::bugreport	ported (there is no C compiler to describe)
+shell.c	gitcore::shell	ported (executable git-shell in crates/ori)
+sh-i18n--envsubst.c	gitcore::sh_i18n_envsubst	ported (executable git-sh-i18n--envsubst in crates/ori)
+daemon.c	gitcore::daemon	ported (executable git-daemon in crates/ori)
+http-backend.c	gitcore::http_backend	ported (executable git-http-backend in crates/ori)
+walker.c	gitcore::walker	ported
+walker.h	gitcore::walker	ported
+http-walker.c	githttp::http_walker	ported
+remote-curl.c	githttp::remote_curl	ported (executable git-remote-http with its aliases in crates/githttp)
+http-push.c	githttp::http_push	ported (executable git-http-push in crates/githttp; needs libexpat)
+http-fetch.c	githttp::http_fetch	ported (executable git-http-fetch in crates/githttp)
+imap-send.c	githttp::imap_send	ported (executable git-imap-send in crates/githttp, as built with libcurl and without OpenSSL)
+fmt-merge-msg.c	gitcore::fmt_merge_msg	ported
+builtin/fmt-merge-msg.c	gitcore::builtin::fmt_merge_msg	ported
+builtin/diff-pairs.c	gitcore::builtin::diff_pairs	ported
+builtin/last-modified.c	gitcore::builtin::last_modified	ported
+builtin/help.c	gitcore::builtin::help	ported (config-list.h: gitcore::config_list, generated by compat/generate_config_list.py)
+builtin/difftool.c	gitcore::builtin::difftool	ported
+builtin/range-diff.c	gitcore::builtin::range_diff	ported
+blame.c	gitcore::blame, gitcore::blame::fuzzy	ported (without the sanity check for debugging)
+builtin/blame.c	gitcore::builtin::blame	ported
+builtin/annotate.c	gitcore::builtin::blame	ported (cmd_blame looks at the name of the command)
+sequencer.c	gitcore::sequencer (commit, message, opts, pick, run, script, todo)	ported
+rebase-interactive.c	gitcore::rebase_interactive	ported
+reset.c	gitcore::reset	ported
+builtin/revert.c	gitcore::builtin::revert	ported
+builtin/rebase.c	gitcore::builtin::rebase	ported
+git-merge-resolve.sh, git-merge-octopus.sh, git-merge-one-file.sh	gitcore::merge_programs	ported
+match-trees.c	gitcore::match_trees	ported
+merge.c	gitcore::merge	ported
+merge-blobs.c	gitcore::merge_blobs	ported
+merge-ort.c	gitcore::merge_ort	ported
+merge-ort-wrappers.c	gitcore::merge_ort_wrappers	ported
+builtin/merge.c	gitcore::builtin::merge	ported
+builtin/merge-tree.c	gitcore::builtin::merge_tree	ported
+builtin/merge-file.c	gitcore::builtin::merge_file	ported
+builtin/merge-index.c	gitcore::builtin::merge_index	ported
+builtin/merge-recursive.c	gitcore::builtin::merge_recursive	ported
+builtin/rerere.c	gitcore::builtin::rerere	ported
+builtin/bisect.c	gitcore::builtin::bisect	ported
+builtin/merge-ours.c	gitcore::builtin::merge_ours	ported
+builtin/fetch-pack.c	gitcore::builtin::fetch_pack	ported
+builtin/send-pack.c	gitcore::builtin::send_pack	ported
+builtin/push.c	gitcore::builtin::push	ported
+builtin/remote.c	gitcore::builtin::remote	ported
+builtin/fetch.c	gitcore::builtin::fetch	ported (git maintenance is not there yet)
+builtin/ls-remote.c	gitcore::builtin::ls_remote	ported
+builtin/clone.c	gitcore::builtin::clone	ported
+builtin/pull.c	gitcore::builtin::pull	ported (checkout_fast_forward() of merge.c is not there yet)
+builtin/remote-ext.c	gitcore::builtin::remote_ext	ported
+builtin/remote-fd.c	gitcore::builtin::remote_fd	ported
+rebase.c	gitcore::rebase	ported
+builtin/add.c	gitcore::builtin::add	partial (--interactive and --patch need add-interactive.c)
+builtin/backfill.c	gitcore::builtin::backfill	ported
+builtin/repo.c	gitcore::builtin::repo	ported
+builtin/rm.c	gitcore::builtin::rm	ported
+builtin/mv.c	gitcore::builtin::mv	ported
+builtin/clean.c	gitcore::builtin::clean	ported
+builtin/check-attr.c	gitcore::builtin::check_attr	ported
+builtin/check-ignore.c	gitcore::builtin::check_ignore	ported

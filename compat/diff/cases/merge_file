@@ -1,0 +1,47 @@
+cd r && git merge-file a o b
+cd r && git merge-file -p a o b
+cd r && git merge-file --stdout c o d
+cd r && git merge-file c o d
+cd r && git merge-file -p -q a o b
+cd r && git merge-file --quiet bin o b
+cd r && git merge-file -p --diff3 a o b
+cd r && git merge-file -p --zdiff3 a o b
+cd r && git -c merge.conflictStyle=diff3 merge-file -p a o b
+cd r && git -c merge.conflictStyle=zdiff3 merge-file -p --no-zdiff3 a o b
+cd r && git -c merge.conflictStyle=bogus merge-file -p a o b
+cd r && git merge-file -p --ours a o b
+cd r && git merge-file -p --theirs a o b
+cd r && git merge-file -p --union a o b
+cd r && git merge-file -p --marker-size=10 a o b
+cd r && git merge-file -p --marker-size=10 --diff3 a o b
+cd r && git merge-file -p -L one a o b
+cd r && git merge-file -p -L one -L two -L three --diff3 a o b
+cd r && git merge-file -p -L 1 -L 2 -L 3 -L 4 a o b
+cd r && git merge-file -p --diff-algorithm=histogram a o b
+cd r && git merge-file -p --diff-algorithm patience a o b
+cd r && git merge-file -p --diff-algorithm=nope a o b
+cd r && git merge-file bin o b
+cd r && git merge-file a o bin
+cd r && git merge-file a o missing
+cd r && git merge-file missing o b
+cd r && git merge-file -p empty empty a
+cd r && git merge-file -p a empty b
+cd r && git merge-file empty o empty
+cd r && git merge-file -p nonl empty a
+cd r && git merge-file -p crlfa crlf crlfb
+cd r && git merge-file -p ma mo mb
+cd r && git merge-file ma mo mb
+cd r/sub && git merge-file a o b
+cd r/sub && git merge-file -p ../a o b
+cd r && git merge-file --object-id :a :o :b
+cd r && git merge-file --object-id -p :a :o :b
+cd r && git merge-file --object-id -p -L x :c :o :d
+cd r && git merge-file --object-id :empty :e2 :empty
+cd r && git merge-file --object-id :a :nope :b
+cd r && git merge-file --object-id :bin :o :b
+cd plain && git merge-file -p a o b
+cd plain && git merge-file --object-id a o b
+cd r && git merge-file a o
+cd r && git merge-file -h
+cd r && chmod 444 a && git merge-file a o b
+cd r && mkdir x && git merge-file x o b

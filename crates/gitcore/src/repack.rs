@@ -338,7 +338,7 @@ impl GeneratedPack {
     /// `generated_pack_install()`
     pub fn install(&mut self, name: &[u8], packdir: &[u8], packtmp: &[u8]) {
         for (tempfile, (ext, optional)) in self.tempfiles.iter_mut().zip(EXTS) {
-            let fname = [packdir, b"/pack-", name, ext.as_bytes()].concat();
+            let fname = mkpath!("{}/pack-{}{}", b(packdir), b(name), ext);
             if let Some(mut tempfile) = tempfile.take() {
                 if let Some(st) = stat(tempfile.path()) {
                     let mode = st.st_mode & !(libc::S_IWUSR | libc::S_IWGRP | libc::S_IWOTH);

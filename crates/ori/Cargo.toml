@@ -10,8 +10,39 @@ license.workspace = true
 name = "git"
 path = "src/main.rs"
 
+[[bin]]
+name = "git-daemon"
+path = "src/daemon.rs"
+
+[[bin]]
+name = "git-http-backend"
+path = "src/http_backend.rs"
+
+[[bin]]
+name = "git-sh-i18n--envsubst"
+path = "src/sh_i18n_envsubst.rs"
+
+[[bin]]
+name = "git-shell"
+path = "src/shell.rs"
+
+[[bin]]
+name = "git-merge-octopus"
+path = "src/merge_octopus.rs"
+
+[[bin]]
+name = "git-merge-one-file"
+path = "src/merge_one_file.rs"
+
+[[bin]]
+name = "git-merge-resolve"
+path = "src/merge_resolve.rs"
+
 [dependencies]
 gitcore = { path = "../gitcore" }
+
+[dev-dependencies]
+libc = "0.2"
 
 [lints]
 workspace = true

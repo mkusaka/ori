@@ -449,12 +449,9 @@ impl Odb {
             return (fd, path);
         }
         // slow path
-        path = template.clone();
+        path = template;
         let _ = crate::path::safe_create_leading_directories(Some(self.repo), &path);
-        let fd = crate::wrapper::git_mkstemps_mode(&mut path, 0, mode);
-        if fd < 0 {
-            die_errno!("Unable to create temporary file '{}'", b(&template));
-        }
+        let fd = crate::wrapper::xmkstemp_mode(&mut path, mode);
         (fd, path)
     }
 

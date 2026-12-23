@@ -1,0 +1,20 @@
+. "$CASES/pack_objects.setup"
+rm -f random other/copy[2-8]
+# Several packs, a cruft pack, and things of different ages
+git clone -q --bare --no-local --template= . many.git
+git -C many.git config pack.threads 1
+for i in 1 2 3 4; do
+	tick; git -C many.git update-ref refs/heads/main $(git -C many.git commit-tree -p main -m many$i v1^{tree})
+	git -C many.git repack -q -d
+done
+git clone -q --bare --no-local --template= . cruft.git
+git -C cruft.git config pack.threads 1
+for i in 1 2 3; do echo garbage $i | git -C cruft.git hash-object -w --stdin; done >cruft
+find cruft.git/objects -type f -path '*/??/*' -exec touch -t 201001010000 {} +
+git -C cruft.git repack -q --cruft -d
+echo old | git -C cruft.git hash-object -w --stdin >oldobj
+find cruft.git/objects -type f -path '*/??/*' -exec touch -t 201201010000 {} +
+git clone -q --bare --no-local --template= --filter=blob:limit=10k . p2.git
+rm -f p2.git/objects/pack/tmp*
+# The order of several new packs in objects/info/packs is that of their addresses.
+for i in .git many.git cruft.git midx.git shared.git p2.git; do git --git-dir=$i config repack.updateServerInfo false; done

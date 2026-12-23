@@ -352,6 +352,17 @@ pub fn getline(sb: &mut Vec<u8>, fp: &mut Stream) -> bool {
     getdelim_strip_crlf(sb, fp, b'\n')
 }
 
+/// Reads a line and drops only the LF that ends it.
+pub fn getline_lf(sb: &mut Vec<u8>, fp: &mut Stream) -> bool {
+    if !getwholeline(sb, fp, b'\n') {
+        return false;
+    }
+    if sb.last() == Some(&b'\n') {
+        sb.pop();
+    }
+    true
+}
+
 /// Reads one byte at a time so nothing past the line is consumed.
 pub fn getwholeline_fd(sb: &mut Vec<u8>, fd: i32, term: u8) -> bool {
     sb.clear();
@@ -367,8 +378,24 @@ pub fn getwholeline_fd(sb: &mut Vec<u8>, fd: i32, term: u8) -> bool {
     }
 }
 
-pub fn humanise_bytes(bytes: i64, rate: bool) -> (String, &'static str) {
-    let pick = |plain, per_sec| if rate { per_sec } else { plain };
+/// The number and its unit, if there is one.
+pub fn humanise_count(count: usize) -> (String, &'static str) {
+    let digits = |x: usize, unit: usize| format!("{}.{:02}", (x / unit) as u32, x % unit / (unit / 100));
+    match count {
+        1_000_000_000.. => (digits(count.wrapping_add(5_000_000), 1_000_000_000), "G"),
+        1_000_000.. => (digits(count + 5000, 1_000_000), "M"),
+        1000.. => (digits(count + 5, 1000), "k"),
+        _ => (count.to_string(), ""),
+    }
+}
+
+/// Per second.
+pub const HUMANISE_RATE: u32 = 1 << 0;
+/// With "B" instead of "byte" and "bytes".
+pub const HUMANISE_COMPACT: u32 = 1 << 1;
+
+pub fn humanise_bytes(bytes: i64, flags: u32) -> (String, &'static str) {
+    let pick = |plain, per_sec| if flags & HUMANISE_RATE != 0 { per_sec } else { plain };
     if bytes > 1 << 30 {
         let frac = (bytes & ((1 << 30) - 1)) as u32 / 10_737_419;
         (format!("{}.{:02}", (bytes >> 30) as u32, frac), pick("GiB", "GiB/s"))
@@ -378,6 +405,8 @@ pub fn humanise_bytes(bytes: i64, rate: bool) -> (String, &'static str) {
     } else if bytes > 1 << 10 {
         let x = (bytes + 5) as u32;
         (format!("{}.{:02}", x >> 10, ((x & ((1 << 10) - 1)) * 100) >> 10), pick("KiB", "KiB/s"))
+    } else if flags & HUMANISE_COMPACT != 0 {
+        ((bytes as u32).to_string(), pick("B", "B/s"))
     } else if bytes == 1 {
         ("1".into(), pick("byte", "byte/s"))
     } else {
@@ -386,7 +415,7 @@ pub fn humanise_bytes(bytes: i64, rate: bool) -> (String, &'static str) {
 }
 
 pub fn add_humanised_bytes(sb: &mut Vec<u8>, bytes: i64, rate: bool) {
-    let (value, unit) = humanise_bytes(bytes, rate);
+    let (value, unit) = humanise_bytes(bytes, if rate { HUMANISE_RATE } else { 0 });
     addf(sb, format_args!("{value} {unit}"));
 }
 

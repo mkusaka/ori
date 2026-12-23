@@ -1,0 +1,171 @@
+# sh-i18n--envsubst
+echo '$foo ${foo} ${foo $bar $foo_ $1 $ ${ $$foo ${1} $foo$bar "${bar}"' | foo=1 bar='2 $foo' git sh-i18n--envsubst '$foo ${bar}'
+echo '$foo ${foo} ${foo-x} $unset|' | foo=1 git sh-i18n--envsubst '$foo $unset'
+printf '$foo' | foo=1 git sh-i18n--envsubst '$foo'
+printf '${foo' | foo=1 git sh-i18n--envsubst '$foo'
+printf '$' | foo=1 git sh-i18n--envsubst '${foo'
+git sh-i18n--envsubst --variables '$foo and ${bar} $1 ${x $_y1- ${z}} $'
+git sh-i18n--envsubst --other '$foo and $bar'
+git sh-i18n--envsubst --variables ''
+git sh-i18n--envsubst
+git sh-i18n--envsubst a b c
+# shell
+git-shell -c
+git-shell -x foo
+git-shell a b c
+env -u HOME git-shell
+HOME=/nonexistent git-shell
+git-shell </dev/null
+HOME=$PWD/../home git-shell </dev/null
+printf 'hello a "b c"\n\nnosuch x\n./hello\nplain\nhello "a\nhello a\\\r\nhello x\r\nquit\nhello\n' | HOME=$PWD/../home git-shell; echo $?
+printf 'hello last' | HOME=$PWD/../home git-shell
+rm ../home/git-shell-commands/help; printf 'exit\n' | HOME=$PWD/../home git-shell
+cp ../home/git-shell-commands/hello ../home/git-shell-commands/no-interactive-login; HOME=$PWD/../home git-shell; echo $?; rm ../home/git-shell-commands/no-interactive-login
+HOME=$PWD/../home git-shell -c 'hello "a b" c'; echo $?
+HOME=$PWD/../home git-shell -c 'no.dots'
+HOME=$PWD/../home git-shell -c 'nosuch'
+HOME=$PWD/../home git-shell -c 'plain'
+HOME=$PWD/../home git-shell -c "hello 'a"
+HOME=$PWD/../home git-shell -c ''
+HOME=$PWD/../home git-shell 'cvs server'
+git-shell -c 'git-upload-archive'
+git-shell -c "git-upload-archive '-x'"
+git-shell -c 'git-upload-archive x'
+git-shell -c "git-upload-archivex 'x'"
+../ar --format=tar HEAD | git-shell -c "git-upload-archive '.'" | cksum
+../ar --format=tar HEAD | git-shell -c "git upload-archive '.'" | cksum
+git-shell -c "git upload-archive '/nonexistent'"
+git-shell -c "git  upload-archive '.'"
+# daemon: the command line
+git daemon -h
+git daemon --foo
+git daemon --port=x
+git daemon --port=
+git daemon --serve=1
+git daemon --log-destination=foo
+git daemon --timeout=-1
+git daemon --timeout=1x
+git daemon --init-timeout=
+git daemon --init-timeout=99999999999
+git daemon --max-connections=x
+git daemon --enable=foo
+git daemon --allow-override=foo
+git daemon --inetd --detach --log-destination=stderr
+git daemon --inetd --user=x --log-destination=stderr
+git daemon --inetd --port=0x10 --log-destination=stderr
+git daemon --inetd --listen=x --log-destination=stderr
+git daemon --group=x
+git daemon --user=no-such-user-here
+git daemon --strict-paths
+git daemon --strict-paths --
+git daemon --base-path=nonexistent
+git daemon --base-path=nonexistent --syslog; echo $?
+git daemon --listen=192.0.2.1 --reuseaddr --verbose 2>&1 | sed -E 's/^\[[0-9]+\]/[N]/'
+# daemon: requests
+../req 'git-upload-archive /x' | ../inetd; echo $?
+../req 'git-upload-archive /x' | ../inetd --enable=upload-archive --forbid-override=upload-archive --informative-errors
+../req 'git-upload-archive /x' | ../inetd --forbid-override=upload-archive --informative-errors
+../req 'git-upload-archive x' | ../inetd --informative-errors
+../req 'git-upload-archive /x/../y' | ../inetd --informative-errors
+../req 'git-upload-archive ~x/y' | ../inetd --informative-errors
+../req 'git-upload-archive ~x-no-such/y' | ../inetd --informative-errors --user-path=pub
+../req 'git-upload-archive ~x-no-such' | ../inetd --informative-errors --user-path
+../req 'git-upload-archive' | ../inetd
+../req 'upload-archive /x' | ../inetd
+../req 'git-foo /x\n' | ../inetd
+printf 0000 | ../inetd
+printf '' | ../inetd
+printf 'zzzz' | ../inetd
+printf '0010ab' | ../inetd
+../req "git-upload-archive $PWD/priv.git" | ../inetd --informative-errors --no-informative-errors
+../req "git-upload-archive $PWD/priv.git" | ../inetd --informative-errors
+../req "git-upload-archive $PWD/priv.git" | ../inetd --informative-errors --export-all
+{ ../req "git-upload-archive $PWD/pub.git\n"; ../ar HEAD; } | ../inetd --informative-errors
+{ ../req "git-upload-archive $PWD/pub"; ../ar HEAD; } | ../inetd --disable=upload-archive
+{ ../req "git-upload-archive $PWD/pub"; ../ar HEAD; } | ../inetd --strict-paths $PWD
+{ ../req "git-upload-archive $PWD/pub.git"; ../ar HEAD; } | ../inetd --strict-paths $PWD
+{ ../req "git-upload-archive $PWD/pub.git"; ../ar HEAD; } | ../inetd --strict-paths $PWD/other $PWD/pub.git
+{ ../req "git-upload-archive $PWD/pub"; ../ar HEAD; } | ../inetd -- $PWD/other $PWD
+{ ../req "git-upload-archive $PWD/pub"; ../ar HEAD; } | ../inetd $PWD/other $PWD/pu
+{ ../req "git-upload-archive /pub"; ../ar HEAD; } | ../inetd --base-path=$PWD
+{ ../req "git-upload-archive pub"; ../ar HEAD; } | ../inetd --base-path=$PWD
+{ ../req "git-upload-archive $PWD/pub"; ../ar HEAD; } | ../inetd --base-path=$PWD
+{ ../req "git-upload-archive $PWD/pub"; ../ar HEAD; } | ../inetd --base-path=$PWD --base-path-relaxed
+{ ../req "git-upload-archive /none"; ../ar HEAD; } | ../inetd --base-path=$PWD --base-path-relaxed
+{ ../req "git-upload-archive /."; ../ar --format=tar HEAD; } | git daemon --inetd --enable=upload-archive --export-all --log-destination=none --base-path=$PWD/ | cksum
+{ ../req "git-upload-archive /"; ../ar --format=tar --prefix=x/ HEAD; } | git daemon --inetd --enable=upload-archive --export-all --log-destination=none --base-path=$PWD | cksum
+{ ../req "git-upload-archive /pub" "host=LocalHost:12"; ../ar HEAD; } | ../inetd "--interpolated-path=$PWD/%H/%P/%%/%D%x"
+{ ../req "git-upload-archive pub" "host=x"; ../ar HEAD; } | ../inetd "--interpolated-path=$PWD/%D"
+{ ../req "git-upload-archive /pub" "host=127.0.0.1"; ../ar HEAD; } | ../inetd "--interpolated-path=$PWD/%IP/%CH%D"
+{ ../req "git-upload-archive /pub" "host="; ../ar HEAD; } | ../inetd "--interpolated-path=$PWD/%IP/%CH/%H%D"
+{ ../req "git-upload-archive /pub" "host=x"; ../ar HEAD; } | ../inetd "--interpolated-path=$PWD%D"
+{ ../req "git-upload-archive /pub" ""; ../ar HEAD; } | ../inetd "--interpolated-path=$PWD%D"
+{ ../req "git-upload-archive /pub" "HOST=[::1]:5" ""; ../ar HEAD; } | ../inetd "--interpolated-path=$PWD/%H/%P%D"
+{ ../req "git-upload-archive /pub" "host=[::1]x" ""; ../ar HEAD; } | ../inetd "--interpolated-path=$PWD/%H/%P%D"
+{ ../req "git-upload-archive /pub" "host=[::1" ""; ../ar HEAD; } | ../inetd "--interpolated-path=$PWD/%H/%P%D"
+{ ../req "git-upload-archive /pub" "host=[::1]" ""; ../ar HEAD; } | ../inetd "--interpolated-path=$PWD/%H/%P%D"
+{ ../req "git-upload-archive /pub" "host=../../A/..b..:../7" ""; ../ar HEAD; } | ../inetd "--interpolated-path=$PWD/%H/%P%D"
+{ ../req "git-upload-archive /pub" "nohost=x" ""; ../ar HEAD; } | ../inetd
+{ ../req "git-upload-archive $PWD/pub" "host=x" "" "version=2" "foo" "" "bar" ""; ../ar HEAD; } | ../inetd
+{ ../req "git-upload-archive $PWD/pub" "host=x" "foo" ""; ../ar HEAD; } | ../inetd
+{ ../req "git-upload-archive $PWD/pub"; ../ar HEAD; } | REMOTE_ADDR=1.2.3.4 ../inetd
+{ ../req "git-upload-archive $PWD/pub"; ../ar HEAD; } | REMOTE_ADDR=1.2.3.4 REMOTE_PORT=5 ../inetd --timeout=5 --init-timeout=60
+{ ../req "git-upload-archive $PWD/pub" "host=127.0.0.1:12"; ../ar HEAD; } | ../inetd "--access-hook=echo \"\$@\" >../hook; echo"; cat ../hook
+{ ../req "git-upload-archive $PWD/pub"; ../ar HEAD; } | ../inetd --informative-errors '--access-hook=echo >&2 lost; echo; echo "  no  way"; echo more; false'
+{ ../req "git-upload-archive $PWD/pub"; ../ar HEAD; } | ../inetd --informative-errors '--access-hook=false'
+{ ../req "git-upload-archive $PWD/pub"; ../ar HEAD; } | ../inetd --informative-errors '--access-hook=/no/such/hook'
+{ ../req "git-upload-archive $PWD/pub"; ../ar HEAD; } | ../inetd '--access-hook=false'
+# http-backend
+git http-backend
+REQUEST_METHOD=GET git http-backend
+REQUEST_METHOD=GET GIT_PROJECT_ROOT=$PWD git http-backend
+REQUEST_METHOD=GET PATH_TRANSLATED=$PWD/pub.git/HEAD git http-backend
+REQUEST_METHOD=GET PATH_TRANSLATED=$PWD/nothing git http-backend
+../cgi GET /a/../HEAD
+../cgi GET HEAD
+../cgi GET /nothing
+../cgi GET /none/HEAD
+../cgi GET /priv.git/HEAD
+../cgi GET /priv.git/HEAD GIT_HTTP_EXPORT_ALL=
+../cgi GET /pub.git/HEAD
+../cgi HEAD /pub/HEAD
+../cgi POST /pub/HEAD
+../cgi POST /pub/HEAD SERVER_PROTOCOL=HTTP/1.1
+../cgi GET /pub/git-upload-archive SERVER_PROTOCOL=HTTP/1.1
+../cgi GET /.git/HEAD GIT_HTTP_EXPORT_ALL=1
+cp ../head .git/HEAD; ../cgi GET /.git/HEAD GIT_HTTP_EXPORT_ALL=1
+../cgi GET /.git/HEAD GIT_HTTP_EXPORT_ALL=1 GIT_NAMESPACE=n
+../cgi GET /.git/info/refs GIT_HTTP_EXPORT_ALL=1
+../cgi GET /.git/info/refs GIT_HTTP_EXPORT_ALL=1 GIT_NAMESPACE=n
+../cgi GET /.git/info/refs GIT_HTTP_EXPORT_ALL=1 'QUERY_STRING=service=foo'
+../cgi GET /.git/info/refs GIT_HTTP_EXPORT_ALL=1 'QUERY_STRING=service=git-foo'
+../cgi GET /.git/info/refs GIT_HTTP_EXPORT_ALL=1 'QUERY_STRING=service=git-receive-pack'
+../cgi GET /.git/info/refs GIT_HTTP_EXPORT_ALL=1 'QUERY_STRING=service=git-receive-pack' REMOTE_USER=
+../cgi GET /.git/info/refs GIT_HTTP_EXPORT_ALL=1 'QUERY_STRING=a=b&service=git-foo&x&service=git%2Dreceive%2dp%61ck+x'
+../cgi GET /pub.git/info/refs
+../cgi GET /.git/objects/info/packs GIT_HTTP_EXPORT_ALL=1
+../cgi GET /.git/objects/info/alternates GIT_HTTP_EXPORT_ALL=1
+../cgi GET /.git/objects/info/http-alternates GIT_HTTP_EXPORT_ALL=1
+../cgi GET /.git/objects/$(cut -c1-2 ../head)/$(cut -c3- ../head) GIT_HTTP_EXPORT_ALL=1
+../cgi GET /.git/objects/00/00000000000000000000000000000000000000 GIT_HTTP_EXPORT_ALL=1
+../cgi GET /.git/objects/pack/$(cat ../pack).pack GIT_HTTP_EXPORT_ALL=1
+../cgi GET /.git/objects/pack/$(cat ../pack).idx GIT_HTTP_EXPORT_ALL=1
+../cgi GET /.git/objects/pack/$(cat ../pack).rev GIT_HTTP_EXPORT_ALL=1
+git config http.getanyfile false; for f in HEAD info/refs objects/info/packs objects/info/alternates; do ../cgi GET /.git/$f GIT_HTTP_EXPORT_ALL=1; done
+git config http.getanyfile maybe; ../cgi GET /.git/HEAD GIT_HTTP_EXPORT_ALL=1
+../ar HEAD | ../cgi POST /pub/git-upload-archive
+../ar HEAD | ../cgi POST /pub/git-upload-archive CONTENT_TYPE=text/plain
+../ar HEAD | ../cgi POST /pub/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request
+../ar HEAD | ../cgi POST /priv/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request GIT_HTTP_EXPORT_ALL=
+../ar HEAD | ../cgi POST /priv/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request GIT_HTTP_EXPORT_ALL= REMOTE_USER=me
+../ar --format=tar HEAD | ../cgi POST /.git/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request GIT_HTTP_EXPORT_ALL= REMOTE_USER=me | cksum
+../ar --format=tar HEAD >../rq; ../cgi POST /.git/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request GIT_HTTP_EXPORT_ALL= REMOTE_USER=me CONTENT_LENGTH=$(($(wc -c <../rq))) <../rq | cksum
+../ar --format=tar HEAD | gzip -n | ../cgi POST /.git/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request GIT_HTTP_EXPORT_ALL= REMOTE_USER=me HTTP_CONTENT_ENCODING=gzip | cksum
+../ar --format=tar HEAD | gzip -n >../rq; ../cgi POST /.git/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request GIT_HTTP_EXPORT_ALL= REMOTE_USER=me HTTP_CONTENT_ENCODING=x-gzip CONTENT_LENGTH=$(($(wc -c <../rq))) <../rq | cksum
+../ar HEAD | gzip -n | head -c 20 | ../cgi POST /pub/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request HTTP_CONTENT_ENCODING=gzip 2>&1 | grep -v 'hung up'
+../ar HEAD | ../cgi POST /pub/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request HTTP_CONTENT_ENCODING=gzip 2>&1 | grep -v 'hung up'
+../ar HEAD | ../cgi POST /pub/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request CONTENT_LENGTH=x
+../ar HEAD | ../cgi POST /pub/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request CONTENT_LENGTH=
+../ar HEAD | ../cgi POST /pub/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request CONTENT_LENGTH=-5
+../ar HEAD | ../cgi POST /pub/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request CONTENT_LENGTH=9223372036854775808
+../ar HEAD | ../cgi POST /pub/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request GIT_HTTP_MAX_REQUEST_BUFFER=x

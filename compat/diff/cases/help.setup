@@ -1,0 +1,20 @@
+git init -q -b main .
+git config alias.st status
+git config alias.lg 'log --oneline'
+git config alias.sh '!echo shell'
+git config alias.bad 'log "unterminated'
+git config alias.loop loop
+git config 'alias.sub name.command' 'log -1'
+git config alias.empty ''
+mkdir bin html
+mkdir "$HOME/html"; for p in git git-log git-status gitglossary scalar; do echo $p >"$HOME/html/$p.html"; done
+v() { printf '#!/bin/sh\n%s\n' "$2" >"bin/$1"; chmod +x "bin/$1"; }
+v man 'echo "man: $*"; case $MANPATH in */share/man:*) echo "path ok, then ${MANPATH#*:}";; esac'
+v info 'echo "info: $*"; case $INFOPATH in */share/info) echo path ok;; esac'
+v emacsclient 'if test "$1" = --version; then echo "emacsclient ${EV-29.1}" >&2; else echo "emacs: $*"; fi'
+v kfmclient 'echo "kfm: $*"'
+v viewer 'echo "viewer: $*"'
+v git-external 'echo external'
+v browser 'echo "browser: $*"'
+echo x >bin/noexec
+git config maintenance.auto false

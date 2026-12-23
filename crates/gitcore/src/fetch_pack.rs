@@ -46,6 +46,7 @@ use crate::shallow::{
 use crate::sideband::sideband_load_config;
 use crate::sigchain;
 use crate::string_list::StringList;
+use crate::tempfile::{Tempfile, register_tempfile};
 use crate::trace2;
 use crate::usage::b;
 use crate::wrapper::{close, gethostname, read_in_full, unlink_or_warn, write_in_full};
@@ -94,6 +95,8 @@ pub struct FetchPackArgs {
     pub quiet: bool,
     pub keep_pack: bool,
     pub lock_pack: bool,
+    /// Remove the lockfiles of packs when this process ends.
+    pub unlock_at_exit: bool,
     pub use_thin_pack: bool,
     pub fetch_all: bool,
     pub stdin_refs: bool,
@@ -302,6 +305,11 @@ fn everything_local(args: &FetchPackArgs, refs: &RefList) -> bool {
         }
     }
     ret
+}
+
+fn append_lockfile(pack_lockfiles: &mut StringList<Tempfile>, name: Vec<u8>, args: &FetchPackArgs) {
+    let registered = args.unlock_at_exit.then(|| register_tempfile(&name));
+    pack_lockfiles.append(name).util = registered;
 }
 
 fn create_promisor_file(keep_name: &[u8], sought: &[RefPtr]) {
@@ -535,7 +543,7 @@ impl FetchPack {
         &self,
         args: &mut FetchPackArgs,
         xd: &mut [i32; 2],
-        mut pack_lockfiles: Option<&mut StringList>,
+        mut pack_lockfiles: Option<&mut StringList<Tempfile>>,
         index_pack_args: Option<&mut Vec<Vec<u8>>>,
         sought: &[RefPtr],
         gitmodules_oids: &mut OidSet,
@@ -639,7 +647,7 @@ impl FetchPack {
                 die!("fetch-pack: invalid index-pack output");
             };
             if let (Some(pack_lockfiles), Some(pack_lockfile)) = (&mut pack_lockfiles, pack_lockfile) {
-                pack_lockfiles.append(pack_lockfile);
+                append_lockfile(pack_lockfiles, pack_lockfile, args);
             }
             parse_gitmodules_oids(cmd.out, gitmodules_oids);
             close(cmd.out);
@@ -765,7 +773,7 @@ impl FetchPack {
         refs: &[RefPtr],
         sought: &mut Vec<RefPtr>,
         shallow: &OidArray,
-        pack_lockfiles: Option<&mut StringList>,
+        pack_lockfiles: Option<&mut StringList<Tempfile>>,
         version: ProtocolVersion,
     ) -> RefList {
         let repo = the_repository();
@@ -819,7 +827,7 @@ pub fn fetch_pack(
     refs: &[RefPtr],
     sought: &mut Vec<RefPtr>,
     shallow: &mut OidArray,
-    pack_lockfiles: Option<&mut StringList>,
+    pack_lockfiles: Option<&mut StringList<Tempfile>>,
     version: ProtocolVersion,
 ) -> RefList {
     with_state(|state| state.fetch(args, fd, refs, sought, shallow, pack_lockfiles, version))

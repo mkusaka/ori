@@ -10,7 +10,8 @@ transitions and ordering of the C code; do not infer behaviour from tests.
   `crates/gitcore/src` (`-` becomes `_`; directories stay directories).
   Commands live in `builtin/<command>.rs` as `cmd_<command>`.
 * `docs/porting-map.tsv` records upstream file, Rust module and status.
-* `crates/ori` only contains the `git` executable.
+* `crates/ori` only contains the executables: `git` and the programs that
+  upstream does not build into it.
 * No Git implementation may be linked, vendored or executed as a fallback.
 
 ## Mapping C to Rust
@@ -92,6 +93,23 @@ Options apply from left to right and may share a variable. To store into plain
 struct fields, use `Cell::from_mut(&mut opts.field)` and `drop(options)` before
 reading them. Never keep a `RefCell` borrow alive while parsing.
 
+## Locks
+
+Dropping a `LockFile` or `Tempfile` keeps the file until exit, as losing the
+pointer does in C. Every return between taking a lock and committing it needs
+`rollback()`; where C has a `goto cleanup`, put the body into an inner function
+that borrows the lock.
+
+## Shell scripts
+
+* Scripts that carry out Git operations themselves are ported to Rust:
+  `git-merge-resolve`, `git-merge-octopus`, `git-merge-one-file` and
+  `git-submodule`.
+* Files whose interface is to be sourced or evaluated by a shell are shipped
+  as upstream has them and run on this implementation's commands:
+  `git-sh-setup`, `git-sh-i18n`, `git-mergetool--lib` and `mergetools/`,
+  `git-filter-branch` and the like. They are not counted as ported code.
+
 ## Generated tables
 
 `command_list.rs` is the counterpart of command-list.h. After changing the
@@ -114,3 +132,8 @@ failure does not count as passing because of such an error.
 * `compat/harness/test_tool_diff.py` compares the `test_tool` example with
   upstream's `test-tool` (`cargo build --examples` first).
 * `cargo test` and `cargo clippy --all-targets` stay clean.
+* `compat/diff/run.py` compares commands, output and repository files between
+  the two implementations for the cases in `compat/diff/cases`.
+* Never run a `*.setup` script by hand inside a checkout: it creates commits,
+  branches and tags in whatever repository it finds. Use
+  `d=$(mktemp -d) && cd "$d" && sh /absolute/path`.

@@ -1,0 +1,74 @@
+# Histories to pick from: `main` and `topic` have different changes of the same files.
+set -e
+git init -q -b main .
+git config core.abbrev 10
+# Nothing may run on in the background while the files are compared.
+git config maintenance.autoDetach false
+c () { git add -A && git commit -q -m "$1"; }
+seq 1 20 >numbers
+printf 'a\nb\nc\n' >letters
+mkdir dir && echo in >dir/file
+echo gone >gone
+c 'base commit'
+git tag base
+git checkout -q -b topic
+sed 's/^3$/three/' numbers >t && mv t numbers
+c 'spell three
+
+This has a body.
+
+Reviewed-by: R E Viewer <r@example.com>'
+git tag t1
+sed 's/^18$/eighteen/' numbers >t && mv t numbers
+git add -A && GIT_AUTHOR_NAME='An Other' GIT_AUTHOR_EMAIL=an@other GIT_AUTHOR_DATE='1200000000 +0530' git commit -q -m 'spell eighteen'
+git tag t2
+echo topic >letters
+c 'replace the letters'
+git tag t3
+echo new >new && git mv dir moved && echo more >>moved/file
+c 'add and move'
+git tag t4
+git rm -q gone
+c 'remove a file'
+git tag t5
+git commit -q --allow-empty -m 'initially empty'
+git tag t6
+git commit -q --allow-empty --allow-empty-message -m ''
+git tag t7
+git checkout -q -b side base
+echo side >side
+c 'on the side'
+git tag s1
+git checkout -q -b merged topic
+git merge -q --no-edit side
+git tag m1
+git checkout -q --orphan rootless
+git rm -q -rf .
+echo root >root
+c 'another root'
+git tag r1
+git checkout -q main
+printf 'a\nB\nc\n' >letters
+c 'change a letter'
+sed 's/^3$/three/' numbers >t && mv t numbers
+c 'the same three'
+echo main >dir/other
+c 'add in the directory'
+git tag here
+cat >edit <<'END'
+#!/bin/sh
+echo "-- editor"; cat "$1"; echo "-- end"
+echo 'edited subject' >"$1.new"; cat "$1" >>"$1.new"; mv "$1.new" "$1"
+END
+cat >hook <<'END'
+#!/bin/sh
+echo "$(basename "$0"): $*"
+[ ! -t 0 ] && cat >/dev/null
+[ -z "$1" ] || [ ! -f "$1" ] || cat "$1"
+END
+cat >fail <<'END'
+#!/bin/sh
+echo "$(basename "$0") fails"; exit 1
+END
+chmod +x edit hook fail
+printf 'edit\nhook\nfail\n' >.git/info/exclude

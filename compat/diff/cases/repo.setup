@@ -1,0 +1,10 @@
+. "$CASES/pack_objects.setup"
+rm -f random other/copy[2-8]
+git config --unset core.logAllRefUpdates
+mkdir "caf	x" sub
+git -C "caf	x" init -q
+git update-ref refs/remotes/origin/main side
+git update-ref refs/other/x v1
+git init -q --bare empty.git
+git -c protocol.file.allow=always submodule -q add "$PWD/shared.git" mod
+mkdir mod/d

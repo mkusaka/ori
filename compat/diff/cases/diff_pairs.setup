@@ -1,0 +1,15 @@
+git init -q -b main .
+mkdir dir
+seq 1 30 >keep; seq 1 30 >modified; seq 40 80 >moved; seq 100 140 >source; echo gone >gone
+printf 'a\0b' >binary; echo exec >exec; echo t >type; seq 1 9 >dir/file; echo x >'odd "name"'
+git add -A; git commit -qm one; git tag one
+seq 1 30 | sed 's/^7$/seven/' >modified; git mv moved dir/renamed; echo 99 >>dir/renamed
+cp source copied; echo 1 >>source; git rm -q gone; echo new >new; printf 'a\0c' >binary
+chmod +x exec; rm type; ln -s keep type; echo 10 >>dir/file; echo y >'odd "name"'
+git add -A; git commit -qm two; git tag two
+git diff-tree -r -z one two >plain
+git diff-tree -r -z -M -C one two >renames
+git diff-tree -r -z -M -B -C --find-copies-harder one two >harder
+git diff-tree -r -z -t one two >trees
+git diff-tree -r one two >lines
+git config maintenance.auto false

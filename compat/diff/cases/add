@@ -1,0 +1,83 @@
+cd r && git add
+cd r && git add . && git ls-files -s
+cd r && git add -v . && git status --porcelain
+cd r && git add -n . && git ls-files -s
+cd r && git add -n --ignore-missing nope z.o a; git ls-files -s
+cd r && git add --ignore-missing nope
+cd r && git add -A && git ls-files -s
+cd r && git add -A d && git ls-files -s
+cd r && git add -u && git ls-files -s
+cd r && git add -u d nope; git ls-files -s
+cd r && git add -v -u . && git ls-files -s
+cd r && git add --no-all . && git ls-files -s
+cd r && git add --ignore-removal -v . && git ls-files -s
+cd r && git add -A -u
+cd r && git add --resolved -u
+cd r && git add nope
+cd r && git add z nope; git ls-files -s
+cd r && git add z.o; git ls-files -s
+cd r && git add z.o ign/f a; git ls-files -s
+cd r && git add -f z.o ign && git ls-files -s
+cd r && git -c advice.addIgnoredFile=false add ign
+cd r && git -c advice.addEmbeddedRepo=false add sub
+cd r && git add sub/ && git ls-files -s
+cd r && git add sub/x
+cd r && git add ../clone
+cd r && git add -N z d/new && git ls-files -s && git diff
+cd r && git add --chmod=+x a && git ls-files -s
+cd r && git add --chmod=-x run link; git ls-files -s
+cd r && git add -n --chmod=+x a d/x; git ls-files -s
+cd r && git add --chmod=x a
+cd r && git add --refresh a && git ls-files -s
+cd r && git add --refresh nope
+cd r && git add -v --refresh .
+cd r && git add 'd/*' && git ls-files -s
+cd r && git add ':!d' && git ls-files -s
+cd r && git add ':(exclude)d' a d/new; git ls-files -s
+cd r && git add ':(icase)D/NEW' && git ls-files -s
+cd r && git add :/ && git ls-files -s
+cd r/d && git add -v . && git ls-files -s
+cd r/d && git add ../z && git ls-files -s
+cd r/d && git add ':/z' && git ls-files -s
+cd r && printf 'a\nz\n' | git add --pathspec-from-file=- && git ls-files -s
+cd r && printf 'a\0z\0' | git add --pathspec-from-file=- --pathspec-file-nul && git ls-files -s
+cd r && git add --pathspec-from-file=- a </dev/null
+cd r && git add --pathspec-file-nul a
+cd r && git add --pathspec-from-file=nope
+cd r && git add --unified=3 a
+cd r && git add --inter-hunk-context=3 a
+cd r && git add --no-auto-advance a
+cd r && git add -U-2 -p
+cd r && git add -n -p
+cd r && git add --pathspec-from-file=x -i
+cd r && git add --pathspec-from-file=x -e
+cd r && git add -h
+cd r && chmod 000 a && git add a z; git ls-files -s; chmod 644 a
+cd r && chmod 000 a && git add --ignore-errors a z; git ls-files -s; chmod 644 a
+cd r && chmod 000 a && git -c add.ignoreErrors=true add a z; git ls-files -s; chmod 644 a
+cd r && chmod 000 a && git add -u; git ls-files -s; chmod 644 a
+cd r && touch .git/index.lock && git add a
+cd r && printf 'a\r\n' >a && git -c core.autocrlf=input add a; git ls-files -s
+cd r && printf 'a\r\n' >a && git -c core.autocrlf=input -c core.safecrlf=true add a; git ls-files -s
+cd r && printf 'c\r\n' >c && git add c && echo '* text=auto' >.gitattributes && git add --renormalize . && git ls-files -s
+cd r && git -c core.symlinks=false add link && git ls-files -s
+cd r && rm -r d && echo f >d && git add d && git ls-files -s
+cd r && rm a && mkdir a && echo f >a/f && git add a && git ls-files -s
+cd r && GIT_EDITOR='sed -i.bak s/a2/A2/' git add -e && git diff --cached
+cd r && GIT_EDITOR='sed -i.bak d' git add -e; git diff --cached
+cd r && GIT_EDITOR=false git add -e; git diff --cached
+cd r && GIT_EDITOR='echo x >' git add -e; git diff --cached
+cd r && printf '100644 %s 1\tu\n100644 %s 2\tu\n100644 %s 3\tw\n' $(git rev-parse HEAD:a HEAD:b HEAD:a) | git update-index --index-info && git add --resolved; git ls-files -s
+cd r && printf '100644 %s 1\tu\n100644 %s 2\tu\n' $(git rev-parse HEAD:a HEAD:b) | git update-index --index-info && printf '<<<<<<< a\n=======\n>>>>>>> b\n' >u && git add --resolved; git ls-files -s
+cd r && printf '100644 %s 1\tu\n100644 %s 2\tu\n' $(git rev-parse HEAD:a HEAD:b) | git update-index --index-info && echo ok >u && git add --resolved -v; git ls-files -s
+cd r && printf '100644 %s 1\tu\n100644 %s 2\tu\n' $(git rev-parse HEAD:a HEAD:b) | git update-index --index-info && echo ok >u && git add -u && git ls-files -s
+cd r && git update-index --skip-worktree a && git add a; git ls-files -s
+cd r && git update-index --skip-worktree a && git add --sparse a; git ls-files -s
+cd r && git config core.sparseCheckout true && printf '/*\n!/d\n' >.git/info/sparse-checkout && git add d/new z; git ls-files -s
+cd r && git config core.sparseCheckout true && printf '/*\n!/d\n' >.git/info/sparse-checkout && git add --sparse d/new z; git ls-files -s
+cd r && git config core.sparseCheckout true && printf '/*\n!/d\n' >.git/info/sparse-checkout && git add --refresh d/x d
+cd r && git add --literal-pathspecs a
+cd r && git --literal-pathspecs add 'd/*'
+cd r/.git && git add a
+git init -q e && cd e && git add . && git status --porcelain
+git init -q e && cd e && git add '*' ; git add -u; git add -A

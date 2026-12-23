@@ -1,0 +1,35 @@
+git init -q -b main --template= .
+git config core.logAllRefUpdates false
+git config pack.threads 1
+git config maintenance.auto false
+for i in 1 2 3; do seq $i 40 >file; echo $i >s$i; git add .; git commit -q -m $i; git tag v$i; done
+echo lost | git hash-object -w --stdin >lost
+git hash-object -w --stdin </dev/null >lost2
+find .git/objects -type f -exec touch -t 201001010000 {} +
+echo young | git hash-object -w --stdin >young
+touch -t 203001010000 .git/objects/$(cat young | sed 's,^..,&/,')
+git clone -q --bare --no-local --template= . bare.git
+# Many small packs
+git clone -q --bare --no-local --template= . many.git
+for i in 1 2 3 4 5; do
+	git -C many.git update-ref refs/heads/main $(git -C many.git commit-tree -p main -m many$i v1^{tree})
+	git -C many.git repack -q -d
+done
+# A schedule must not reach the real system.
+mkdir bin
+cat >bin/mock <<'X'
+#!/bin/sh
+echo "$@" | sed 's/edit_tmp.*/edit_tmp/' >>"$HOME/calls"
+[ "$MOCK_FAIL" ] && [ "$2" != "" ] && exit 1
+[ "$1" = "-l" ] && { cat "$HOME/crontab" 2>/dev/null; exit; }
+[ "$MOCK_CRON" ] && cp "$1" "$HOME/crontab"
+exit 0
+X
+chmod +x bin/mock
+# Nothing may run after a case; those that detach wait for the end of a pipe.
+for i in .git many.git; do
+	git --git-dir=$i config gc.autoDetach false
+	git --git-dir=$i config maintenance.autoDetach false
+	# The order of several new packs in objects/info/packs is that of their addresses.
+	git --git-dir=$i config repack.updateServerInfo false
+done

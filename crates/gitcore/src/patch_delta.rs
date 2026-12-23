@@ -11,6 +11,8 @@
 
 //! Delta application. Ported from patch-delta.c and delta.h.
 
+use crate::wrapper::xmallocz;
+
 /// the smallest possible delta size is 4 bytes
 pub const DELTA_SIZE_MIN: usize = 4;
 
@@ -53,10 +55,7 @@ pub fn patch_delta(src: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
 
     // now the result size
     let mut size = get_delta_hdr_size(delta, &mut pos);
-    let mut out = Vec::new();
-    if out.try_reserve_exact(size).is_err() {
-        die!("Out of memory, malloc failed (tried to allocate {} bytes)", size.saturating_add(1));
-    }
+    let mut out = xmallocz(size);
 
     let gone_wild = || {
         error!("delta replay has gone wild");
