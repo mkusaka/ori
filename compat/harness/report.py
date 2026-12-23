@@ -15,10 +15,15 @@ runs in the lane, whether or not ori ran it. Results come from one run only.
   skipped      upstream skips it, too, for a missing prerequisite (not in the
                denominator)
 
-The known breakages of upstream are counted separately: "broken" if ori fails as
-well, "fixed" if it does not.
+The known breakages of upstream are counted separately: "fixed" if ori passes
+them, "broken" if it fails as well or has no result.
+
+A test is identified by its script, its title and how many tests of that title
+come before it. Its number is not used: t1517 has tests for each command that is
+installed, so that one command less moves all others. Titles that contain the
+directory of the run are compared without it.
 """
-import argparse, hashlib, json, os, sys
+import argparse, hashlib, json, os, re, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +31,19 @@ RUNS = Path(os.environ.get("ORI_WORK", ROOT / ".work")) / "runs"
 MANIFEST = ROOT / "compat" / "manifest"
 LANES = list(json.loads((Path(__file__).parent / "lanes.json").read_text()))
 CLASSES = ["match", "environment", "display", "different", "unsupported", "not-run"]
+
+
+# The directory that run.py makes for each script.
+RUN_DIRECTORY = re.compile(r"/\S*/tmp/[^/ ]+/(?=trash directory\.)")
+
+
+def numbered(script, titles):
+    """The identities of the tests of a script, in order."""
+    seen = {}
+    for name in titles:
+        name = RUN_DIRECTORY.sub("", name)
+        seen[name] = seen.get(name, 0) + 1
+        yield script, name, seen[name]
 
 
 def title(test):
@@ -47,12 +65,13 @@ def load_differences():
 
 
 def classify(expected, test, examined):
+    # Never in the denominator, so that this is the same for every run.
+    if expected == "k":
+        return "fixed" if test and test["status"] == "fixed-breakage" else "broken"
     if test is None or test["status"] == "skip":
         return "not-run"
     if test.get("unported"):
         return "unsupported"
-    if expected == "k":
-        return "fixed" if test["status"] == "fixed-breakage" else "broken"
     if test["status"] == "pass":
         return "match"
     return examined or "different"
@@ -65,19 +84,26 @@ def evaluate(rows, examined, label, lane):
         return None
     tests = {}
     for record in map(json.loads, path.open()):
-        for test in record["tests"]:
-            tests[record["script"], test["n"], title(test)] = test
+        tests.update(zip(numbered(record["script"], map(title, record["tests"])), record["tests"]))
     result = {}
+    names = {}
+    for script, _, _, results, name in rows:
+        if results[LANES.index(lane)] != "-":
+            names.setdefault(script, []).append(name)
+    identities = {script: numbered(script, titles) for script, titles in names.items()}
     for script, n, kind, results, name in rows:
         expected = results[LANES.index(lane)]
+        if expected == "-":
+            continue
+        identity = next(identities[script])
         # A failure of upstream says nothing.
-        if kind in ("excluded", "observer") or expected in "-f":
+        if kind in ("excluded", "observer") or expected == "f":
             continue
         key = script, int(n), name
         if expected == "s":
             result[key] = kind, "skipped"
         else:
-            result[key] = kind, classify(expected, tests.get(key), examined.get(key[:2]))
+            result[key] = kind, classify(expected, tests.get(identity), examined.get(key[:2]))
     return result
 
 
