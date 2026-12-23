@@ -587,12 +587,16 @@ pub fn update_clone_config_from_gitmodules(repo: &'static Repository, max_jobs: 
     fetch_config_from_gitmodules(repo, Some(max_jobs), None);
 }
 
+/// `repo_config_get_string()` for a key that need not be UTF-8.
+pub(crate) fn config_string(repo: &'static Repository, key: &[u8]) -> Option<Vec<u8>> {
+    let value = repo.config().get_last(key)?.value.clone();
+    Some(value.unwrap_or_else(|| {
+        config_error_nonbool(key);
+        git_die_config(repo, key, None)
+    }))
+}
+
 /// The value of `submodule.<name>.<item>` in the main configuration.
 pub(crate) fn submodule_config_string(repo: &'static Repository, name: &[u8], item: &str) -> Option<Vec<u8>> {
-    let key = xstrfmt!("submodule.{}.{}", b(name), item);
-    let value = repo.config().get_last(&key)?.value.clone();
-    Some(value.unwrap_or_else(|| {
-        config_error_nonbool(&key);
-        git_die_config(repo, &key, None)
-    }))
+    config_string(repo, &xstrfmt!("submodule.{}.{}", b(name), item))
 }

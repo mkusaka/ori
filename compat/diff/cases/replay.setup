@@ -1,0 +1,31 @@
+# Topics that branch off an old main, one with a merge, and one that conflicts.
+git init -q -b main .
+git config maintenance.auto false
+c() { echo "$2" >"$1" && git add "$1" && git commit -q -m "$3"; }
+c a 1 A
+c b 1 B
+git checkout -q -b topic1 && c c 1 C
+git checkout -q -b topic2 && c d 1 D && c e 1 E
+git checkout -q topic1 && c f 1 F
+git checkout -q -b empty && git commit -q --allow-empty -m empty && c g 1 G
+git checkout -q -b conflict main && c c other 'C conflict' && c h 1 H
+git checkout -q -b merged main && c i 1 I
+git merge -q --no-ff -m 'merge topic1' topic1 && c j 1 J
+git checkout -q -b same main && c c 1 'C again' && c k 1 K
+git checkout -q --orphan root && git rm -rfq . && c r 1 R && c s 1 S
+git checkout -q main && c l 1 L && c m 1 M
+printf 'subject\n\nbody\n\nTrailer: x\n' >msg
+echo 2 >m && git commit -q -a -F msg --author='Other <other@example.com>' && rm msg
+git tag -a -m tag annotated topic1
+git update-ref refs/remotes/origin/main main
+# `git checkout` of the branch $1, and of its commit.
+cat >.git/on <<'END'
+#!/bin/sh
+git read-tree -m -u HEAD "$1" && git symbolic-ref HEAD "refs/heads/$1"
+END
+cat >.git/at <<'END'
+#!/bin/sh
+git read-tree -m -u HEAD "$1" && git update-ref --no-deref HEAD "$1"
+END
+chmod +x .git/on .git/at
+git clone -q --bare . .git/x.git

@@ -11,10 +11,10 @@ use crate::builtin::{
     last_modified, log, ls_files, ls_remote, ls_tree, mailinfo, mailsplit, merge, merge_base, merge_file, merge_index,
     merge_ours, merge_recursive, merge_tree, mktag, mktree, multi_pack_index, mv, name_rev, notes, pack_objects,
     pack_redundant, pack_refs, patch_id, prune, prune_packed, pull, push, range_diff, read_tree, rebase, receive_pack,
-    reflog, refs, remote, remote_ext, remote_fd, repack, replace, repo, rerere, reset, rev_list, rev_parse, revert, rm,
-    send_pack, shortlog, show_branch, show_index, show_ref, stash, stripspace, symbolic_ref, tag, unpack_file,
-    unpack_objects, update_index, update_ref, update_server_info, upload_archive, upload_pack, url_parse, var,
-    verify_commit, verify_pack, verify_tag, write_tree,
+    reflog, refs, remote, remote_ext, remote_fd, repack, replace, replay, repo, rerere, reset, rev_list, rev_parse,
+    revert, rm, send_pack, shortlog, show_branch, show_index, show_ref, sparse_checkout, stash, stripspace, submodule,
+    submodule_helper, symbolic_ref, tag, unpack_file, unpack_objects, update_index, update_ref, update_server_info,
+    upload_archive, upload_pack, url_parse, var, verify_commit, verify_pack, verify_tag, worktree, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -44,6 +44,8 @@ const DELAY_PAGER_CONFIG: u32 = 1 << 4;
 /// parse-options is not used
 const NO_PARSEOPT: u32 = 1 << 5;
 const DEPRECATED: u32 = 1 << 6;
+/// a script in C, so it is not listed as a builtin
+const SCRIPT: u32 = 1 << 7;
 
 /// A command: the arguments with the command name first, the prefix, and the
 /// repository if there is one.
@@ -504,7 +506,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("remote-fd", Some(remote_fd::cmd_remote_fd), NO_PARSEOPT),
     cmd("repack", Some(repack::cmd_repack), RUN_SETUP),
     cmd("replace", Some(replace::cmd_replace), RUN_SETUP),
-    cmd("replay", None, RUN_SETUP),
+    cmd("replay", Some(replay::cmd_replay), RUN_SETUP),
     cmd("repo", Some(repo::cmd_repo), RUN_SETUP),
     cmd("rerere", Some(rerere::cmd_rerere), RUN_SETUP),
     cmd("reset", Some(reset::cmd_reset), RUN_SETUP),
@@ -519,13 +521,14 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("show-branch", Some(show_branch::cmd_show_branch), RUN_SETUP),
     cmd("show-index", Some(show_index::cmd_show_index), RUN_SETUP_GENTLY),
     cmd("show-ref", Some(show_ref::cmd_show_ref), RUN_SETUP),
-    cmd("sparse-checkout", None, RUN_SETUP),
+    cmd("sparse-checkout", Some(sparse_checkout::cmd_sparse_checkout), RUN_SETUP),
     cmd("stage", Some(add::cmd_add), RUN_SETUP | NEED_WORK_TREE),
     cmd("stash", Some(stash::cmd_stash), RUN_SETUP | NEED_WORK_TREE),
     cmd("status", Some(commit::cmd_status), RUN_SETUP | NEED_WORK_TREE),
     cmd("stripspace", Some(stripspace::cmd_stripspace), 0),
-    cmd("submodule--helper", None, RUN_SETUP),
+    cmd("submodule--helper", Some(submodule_helper::cmd_submodule_helper), RUN_SETUP),
     cmd("switch", Some(checkout::cmd_switch), RUN_SETUP | NEED_WORK_TREE),
+    cmd("submodule", Some(submodule::cmd_submodule), SCRIPT),
     cmd("symbolic-ref", Some(symbolic_ref::cmd_symbolic_ref), RUN_SETUP),
     cmd("tag", Some(tag::cmd_tag), RUN_SETUP | DELAY_PAGER_CONFIG),
     cmd("unpack-file", Some(unpack_file::cmd_unpack_file), RUN_SETUP | NO_PARSEOPT),
@@ -543,7 +546,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("verify-tag", Some(verify_tag::cmd_verify_tag), RUN_SETUP),
     cmd("version", Some(help::cmd_version), 0),
     cmd("whatchanged", Some(log::cmd_whatchanged), RUN_SETUP | DEPRECATED),
-    cmd("worktree", None, RUN_SETUP),
+    cmd("worktree", Some(worktree::cmd_worktree), RUN_SETUP),
     cmd("write-tree", Some(write_tree::cmd_write_tree), RUN_SETUP),
 ];
 
@@ -559,7 +562,7 @@ fn list_builtins(out: &mut StringList, include_option: u32, exclude_option: u32)
     if include_option != 0 && exclude_option != 0 {
         BUG!("'include_option' and 'exclude_option' are mutually exclusive");
     }
-    for p in COMMANDS {
+    for p in COMMANDS.iter().filter(|p| p.option & SCRIPT == 0) {
         if (include_option == 0 || p.option & include_option != 0) && p.option & exclude_option == 0 {
             out.append(p.cmd);
         }

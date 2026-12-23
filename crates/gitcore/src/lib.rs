@@ -203,6 +203,7 @@ pub mod repack_geometry;
 pub mod repack_midx;
 pub mod repack_promisor;
 pub mod replace_object;
+pub mod replay;
 pub mod repository;
 pub mod rerere;
 pub mod reset;

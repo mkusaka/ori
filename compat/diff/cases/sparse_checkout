@@ -1,0 +1,67 @@
+cd r && git sparse-checkout
+cd r && git sparse-checkout -h
+cd r && git sparse-checkout nope
+cd r && git sparse-checkout list
+cd r && git sparse-checkout add a
+cd r && git sparse-checkout reapply
+cd r && git sparse-checkout init && cat .git/info/sparse-checkout && git config --worktree -l && git ls-files -t && find . -name f
+cd r && git sparse-checkout init --no-cone && cat .git/info/sparse-checkout && git config --worktree -l && git ls-files -t
+cd r && git sparse-checkout init --cone --sparse-index && git config --worktree -l && git ls-files --sparse -s
+cd r && git sparse-checkout set a && cat .git/info/sparse-checkout && git sparse-checkout list && git ls-files -t && find . -name f
+cd r && git sparse-checkout set a/b 'e f' && cat .git/info/sparse-checkout && git sparse-checkout list && git ls-files -t
+cd r && git sparse-checkout set a/b/c a d/ && cat .git/info/sparse-checkout && git sparse-checkout list
+cd r && git sparse-checkout set 'g*h'
+cd r && git sparse-checkout set --skip-checks 'g*h' && cat .git/info/sparse-checkout && git sparse-checkout list && git ls-files -t
+cd r && git sparse-checkout set /a
+cd r && git sparse-checkout set '!a'
+cd r && git sparse-checkout set top
+cd r && git sparse-checkout set --skip-checks top && cat .git/info/sparse-checkout
+cd r && git sparse-checkout set ../x
+cd r && git sparse-checkout set nope && git ls-files -t
+cd r && git sparse-checkout set --no-cone && cat .git/info/sparse-checkout && git ls-files -t
+cd r && git sparse-checkout set --no-cone '*.c' '/a' '!/a/b' && cat .git/info/sparse-checkout && git sparse-checkout list && git ls-files -t && find . -name f
+cd r && git sparse-checkout set --no-cone top && cat .git/info/sparse-checkout && git ls-files -t
+cd r && git sparse-checkout set --no-cone nope; git ls-files -t; ls
+cd r && printf 'a\n"e f"\n\nd/\n' | git sparse-checkout set --stdin && cat .git/info/sparse-checkout && git ls-files -t
+cd r && printf '"bad\n' | git sparse-checkout set --stdin
+cd r && printf '/a/\n!/a/b/\n' | git sparse-checkout set --no-cone --stdin && cat .git/info/sparse-checkout
+cd r/a && git sparse-checkout set b && cat ../.git/info/sparse-checkout
+cd r/a && git sparse-checkout set --no-cone b
+cd r && git sparse-checkout set a && git sparse-checkout add d && cat .git/info/sparse-checkout && git ls-files -t
+cd r && git sparse-checkout set a/b && git sparse-checkout add a && cat .git/info/sparse-checkout && git sparse-checkout list
+cd r && git sparse-checkout set a && git sparse-checkout add a/b && cat .git/info/sparse-checkout && git sparse-checkout list
+cd r && git sparse-checkout set a && printf 'd\n' | git sparse-checkout add --stdin && cat .git/info/sparse-checkout
+cd r && git sparse-checkout set --no-cone /a && git sparse-checkout add /d '!/a/b' && cat .git/info/sparse-checkout && git ls-files -t
+cd r && git sparse-checkout set a && rm .git/info/sparse-checkout && git sparse-checkout list; git sparse-checkout add d
+cd r && git sparse-checkout set a && printf '*.c\n' >.git/info/sparse-checkout && git sparse-checkout list; git sparse-checkout add d
+cd r && git sparse-checkout set a && printf '/*\n!/*/\n/d/\n' >.git/info/sparse-checkout && git sparse-checkout reapply && git ls-files -t
+cd r && git sparse-checkout set a && git sparse-checkout reapply --no-cone && git config --worktree -l && git ls-files -t
+cd r && git sparse-checkout set a && git sparse-checkout reapply --sparse-index && git config --worktree -l && git ls-files --sparse && git sparse-checkout reapply --no-sparse-index && git ls-files --sparse
+cd r && git sparse-checkout set --sparse-index a && git ls-files --sparse && git sparse-checkout set d/ && git ls-files --sparse
+cd r && git sparse-checkout set --sparse-index a && git sparse-checkout set d && git ls-files -t
+cd r && git sparse-checkout set a && git sparse-checkout disable && git ls-files -t && cat .git/info/sparse-checkout && git config --worktree -l && find . -name f
+cd r && git sparse-checkout set --sparse-index a && git sparse-checkout disable && git ls-files --sparse && git config --worktree -l
+cd r && git sparse-checkout disable && git ls-files -t && git config --worktree -l
+cd r && echo dirty >d/f && git sparse-checkout set a; git ls-files -t; ls d
+cd r && echo un >d/un && git sparse-checkout set a; git ls-files -t; ls d
+cd r && printf '*.i\n' >.gitignore && echo un >d/un.i && git sparse-checkout set a; ls d
+cd r && printf '100644 %s 2\td/f\n100644 %s 3\td/f\n' $(git rev-parse HEAD:d/f HEAD:d/g) | git update-index --index-info && git sparse-checkout set a; git ls-files -t; ls d
+cd r && git sparse-checkout set a && git sparse-checkout clean
+cd r && git sparse-checkout set a && mkdir d && echo z >d/z && git sparse-checkout clean -n && ls d
+cd r && git sparse-checkout set a && mkdir d && echo z >d/z && git sparse-checkout clean -nv && ls d
+cd r && git sparse-checkout set a && mkdir d && echo z >d/z && git sparse-checkout clean -f; ls
+cd r && git sparse-checkout set a && mkdir d && echo z >d/z && git -c clean.requireForce=false sparse-checkout clean -v; ls
+cd r && git sparse-checkout clean -f
+cd r && git sparse-checkout set --no-cone /a && git sparse-checkout clean -f
+cd r && git sparse-checkout set a && printf '100644 %s 2\td/f\n100644 %s 3\td/f\n' $(git rev-parse HEAD:a/f HEAD:a/g) | git update-index --index-info && git sparse-checkout clean -f
+cd r && git sparse-checkout set a && printf 'a/f\nd/f\ntop\n"e f/f"\n' | git sparse-checkout check-rules
+cd r && git sparse-checkout set a && printf 'a/f\0d/f\0' | git sparse-checkout check-rules -z
+cd r && git sparse-checkout check-rules </dev/null
+cd r && printf 'd\n' >../rules && printf 'a/f\nd/f\ntop\n' | git sparse-checkout check-rules --rules-file ../rules
+cd r && printf '/d/\n' >../rules && printf 'a/f\nd/f\ntop\n' | git sparse-checkout check-rules --no-cone --rules-file ../rules
+cd r && git sparse-checkout check-rules --rules-file nope
+cd r && touch .git/index.lock && git sparse-checkout set a; cat .git/info/sparse-checkout
+cd r && mkdir -p .git/info && touch .git/info/sparse-checkout.lock && git sparse-checkout set a
+cd unborn && git sparse-checkout init && cat .git/info/sparse-checkout && git config --worktree -l
+cd unborn && git sparse-checkout set a && cat .git/info/sparse-checkout
+cp -R r/.git b.git && git -C b.git config core.bare true && cd b.git && git sparse-checkout list

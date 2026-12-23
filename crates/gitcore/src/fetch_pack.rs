@@ -27,7 +27,7 @@ use crate::odb::{
     ObjectInfo, WANT_TYPE,
 };
 use crate::oid_array::OidArray;
-use crate::oidset::OidSet;
+use crate::oidset::{OidSet, khash_order};
 use crate::pack_write::{index_pack_lockfile, write_promisor_file};
 use crate::pkt_line::{
     PACKET_READ_CHOMP_NEWLINE, PACKET_READ_DIE_ON_ERR_PACKET, PacketReader, packet_buf_flush, packet_buf_write,
@@ -270,15 +270,14 @@ fn send_filter(args: &mut FetchPackArgs, req_buf: &mut Vec<u8>, server_supports_
     }
 }
 
-fn oids_to_set(array: Option<&OidArray>) -> OidSet {
-    let mut set = OidSet::default();
-    for oid in array.iter().flat_map(|array| &array.oid) {
+fn existing_oids(array: Option<&OidArray>) -> Vec<ObjectId> {
+    let oids = array.map_or(Vec::new(), |array| array.oid.clone());
+    for oid in &oids {
         if !the_repository().objects().has_object(oid, 0) {
             die!("the object {} does not exist", oid);
         }
-        set.insert(*oid);
     }
-    set
+    oids
 }
 
 fn is_unmatched_ref(ref_: &Ref) -> bool {
@@ -843,7 +842,7 @@ pub fn negotiate_using_fetch(
     server_options: Option<&StringList>,
     stateless_rpc: bool,
     fd: [i32; 2],
-    acked_commits: &mut OidSet,
+    acked_commits: &mut Vec<ObjectId>,
     negotiation_include_tips: Option<&OidArray>,
 ) {
     let repo = the_repository();
@@ -856,7 +855,7 @@ pub fn negotiate_using_fetch(
 
     let mut negotiator = fetch_negotiator_init(repo);
     mark_tips(&mut *negotiator, negotiation_restrict_tips);
-    let include_oids = oids_to_set(negotiation_include_tips);
+    let include_oids = existing_oids(negotiation_include_tips);
     let mut reader = new_reader(fd[0]);
 
     let mut nt_object_array = ObjectArray::new();
@@ -899,7 +898,7 @@ pub fn negotiate_using_fetch(
             }
             in_vain = 0;
             seen_ack = true;
-            acked_commits.insert(common_oid);
+            acked_commits.push(common_oid);
         }
         if received_ready {
             die!("unexpected 'ready' from remote");
