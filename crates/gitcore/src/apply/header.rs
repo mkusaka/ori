@@ -2,7 +2,7 @@
 //! in the "---" and "+++" lines of traditional patches.
 
 use super::{ApplyState, Patch};
-use crate::cstdlib::{at, c_str, strtoumax};
+use crate::cstdlib::{at, c_str, strtoul_octal, strtoumax};
 use crate::ctype::{isdigit, isspace};
 use crate::date::tz_to_minutes;
 use crate::dir::count_slashes;
@@ -348,20 +348,6 @@ fn gitdiff_oldname(state: &GitdiffData<'_>, line: &[u8], patch: &mut Patch<'_>) 
 
 fn gitdiff_newname(state: &GitdiffData<'_>, line: &[u8], patch: &mut Patch<'_>) -> i32 {
     gitdiff_verify_name(state, line, patch.is_delete != 0, &mut patch.new_name, Side::New)
-}
-
-/// `strtoul(s, &end, 8)`
-fn strtoul_octal(s: &[u8]) -> (u64, usize) {
-    let mut pos = s.iter().take_while(|c| matches!(**c, b' ' | b'\t'..=b'\r')).count();
-    let negative = at(s, pos) == b'-';
-    pos += usize::from(negative || at(s, pos) == b'+');
-    let digits = s[pos..].iter().take_while(|c| (b'0'..=b'7').contains(*c));
-    let (value, len) =
-        digits.fold((0u64, 0), |(v, n), c| (v.saturating_mul(8).saturating_add(u64::from(c - b'0')), n + 1));
-    if len == 0 {
-        return (0, 0);
-    }
-    (if negative { value.wrapping_neg() } else { value }, pos + len)
 }
 
 fn parse_mode_line(state: &GitdiffData<'_>, line: &[u8], mode: &mut u32) -> i32 {

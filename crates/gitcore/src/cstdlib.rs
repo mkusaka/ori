@@ -51,6 +51,20 @@ pub fn strtoumax(s: &[u8]) -> (u64, usize) {
     (value, used)
 }
 
+/// `strtoul(s, &end, 8)`: the value and the number of bytes consumed.
+pub(crate) fn strtoul_octal(s: &[u8]) -> (u64, usize) {
+    let mut pos = s.iter().take_while(|c| matches!(**c, b' ' | b'\t'..=b'\r')).count();
+    let negative = at(s, pos) == b'-';
+    pos += usize::from(negative || at(s, pos) == b'+');
+    let digits = s[pos..].iter().take_while(|c| (b'0'..=b'7').contains(*c));
+    let (value, len) =
+        digits.fold((0u64, 0), |(v, n), c| (v.saturating_mul(8).saturating_add(u64::from(c - b'0')), n + 1));
+    if len == 0 {
+        return (0, 0);
+    }
+    (if negative { value.wrapping_neg() } else { value }, pos + len)
+}
+
 /// `atoi()`, which truncates the result of `strtol()`.
 pub fn atoi(s: &[u8]) -> i32 {
     strtol(s).0 as i32

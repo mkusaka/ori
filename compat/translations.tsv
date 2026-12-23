@@ -33,8 +33,8 @@ missing	builtin/credential-cache--daemon.c	client sent bogus timeout line: {}	Pu
 missing	builtin/credential-cache--daemon.c	credential-cache--daemon unavailable; no unix socket support	Another platform or build option	read
 missing	builtin/credential-cache.c	credential-cache unavailable; no unix socket support	Another platform or build option	read
 missing	builtin/diff-tree.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
-missing	builtin/difftool.c	expected ' ', got '{}'	Put together from its parts, with the same text	read
-missing	builtin/difftool.c	expected ':', got '{}'	Put together from its parts, with the same text	read
+missing	builtin/difftool.c	expected ' ', got '{}'	Put together from its parts, with the same text	message_texts
+missing	builtin/difftool.c	expected ':', got '{}'	Put together from its parts, with the same text	message_texts
 missing	builtin/fast-import.c	corrupt mark line: {}	Shared: in builtin/fast_export.rs	message_texts
 missing	builtin/fast-import.c	parse_one_signature() returned unknown hash algo	Cannot happen: only for values that the program does not use itself	read
 missing	builtin/fast-import.c	unable to write marks file {}: {}	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
@@ -51,7 +51,7 @@ missing	builtin/grep.c	no threads support, ignoring {}	Only in builds without th
 missing	builtin/history.c	failed reading temporary index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
 missing	builtin/history.c	failed to begin ref transaction: {}	Cannot happen: ref_store_transaction_begin() never fails	read
 missing	builtin/history.c	failed to commit ref transaction: {}	Shared: in builtin/replay.rs	message_texts
-missing	builtin/history.c	failed to update ref '{}': {}	Shared: in builtin/replay.rs	read
+missing	builtin/history.c	failed to update ref '{}': {}	Shared: in builtin/replay.rs; only for a name that is no valid ref	read
 missing	builtin/history.c	unable to read index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
 missing	builtin/index-pack.c	confusion beyond insanity	Cannot happen: every delta is resolved at most once	read
 missing	builtin/index-pack.c	confusion beyond insanity in parse_pack_objects()	Cannot happen: every delta is resolved at most once	read
@@ -137,36 +137,36 @@ missing	dir.c	index file corrupt in repo {}	Cannot happen: read_index_from() die
 missing	exec-cmd.c	too many args to run {}	Cannot happen: no caller has that many	read
 missing	fetch-pack.c	git fetch-pack: fetch failed.	Cannot happen: get_pack() dies or returns 0	read
 missing	fsmonitor-settings.c	virtual repository '{}' is incompatible with fsmonitor	Only on Windows	read
-missing	git-zlib.c	deflate: out of memory	Without memory; the allocator ends the process	read
-missing	git-zlib.c	deflate: {} ({})	Put together from its parts, with the same text	read
-missing	git-zlib.c	deflateInit2: {} ({})	Put together from its parts, with the same text	read
-missing	git-zlib.c	deflateInit: {} ({})	Put together from its parts, with the same text	read
-missing	git-zlib.c	inflate: out of memory	Without memory; the allocator ends the process	read
+missing	git-zlib.c	deflate: out of memory	Without memory; the allocator ends the process; needs a failure of zlib itself	read
+missing	git-zlib.c	deflate: {} ({})	Put together from its parts, with the same text; needs a failure of zlib itself	read
+missing	git-zlib.c	deflateInit2: {} ({})	Put together from its parts, with the same text; needs a failure of zlib itself	read
+missing	git-zlib.c	deflateInit: {} ({})	Put together from its parts, with the same text; needs a failure of zlib itself	read
+missing	git-zlib.c	inflate: out of memory	Without memory; the allocator ends the process; needs a failure of zlib itself	read
 missing	git-zlib.c	inflate: {} ({})	Put together from its parts, with the same text	message_texts
-missing	git-zlib.c	inflateInit2: {} ({})	Put together from its parts, with the same text	read
-missing	git-zlib.c	inflateInit: {} ({})	Put together from its parts, with the same text	read
+missing	git-zlib.c	inflateInit2: {} ({})	Put together from its parts, with the same text; needs a failure of zlib itself	read
+missing	git-zlib.c	inflateInit: {} ({})	Put together from its parts, with the same text; needs a failure of zlib itself	read
 missing	grep.c	Couldn't allocate PCRE2 general context	Without memory; the allocator ends the process	read
 missing	grep.c	Unexpected node type (internal error) {}	Cannot happen: only for values that the program does not use itself	read
 missing	grep.c	cannot use Perl-compatible regexes when not compiled with USE_LIBPCRE	Another platform or build option	read
 missing	http.c	Delegation control is not supported with cURL < 7.22.0	Another platform or build option	read
 missing	http.c	fd leakage in start: {}	Cannot happen: the field was set to -1 above	read
 missing	imap-send.c	--curl not supported in this build	Another platform or build option	read
-missing	imap-send.c	EVP_EncodeBlock error	In openssl.rs of githttp	read
-missing	imap-send.c	HMAC error	In openssl.rs of githttp	read
-missing	imap-send.c	IMAP error: sending CRAM-MD5 response failed	Put together from its parts, with the same text	read
-missing	imap-send.c	IMAP error: sending OAUTHBEARER response failed	Put together from its parts, with the same text	read
-missing	imap-send.c	IMAP error: sending PLAIN response failed	Put together from its parts, with the same text	read
-missing	imap-send.c	IMAP error: sending XOAUTH2 response failed	Put together from its parts, with the same text	read
+missing	imap-send.c	EVP_EncodeBlock error	In openssl.rs of githttp; needs a failure of OpenSSL	read
+missing	imap-send.c	HMAC error	In openssl.rs of githttp; needs a failure of OpenSSL	read
+missing	imap-send.c	IMAP error: sending CRAM-MD5 response failed	Put together from its parts, with the same text; needs a failing write	read
+missing	imap-send.c	IMAP error: sending OAUTHBEARER response failed	Put together from its parts, with the same text; needs a failing write	read
+missing	imap-send.c	IMAP error: sending PLAIN response failed	Put together from its parts, with the same text; needs a failing write	read
+missing	imap-send.c	IMAP error: sending XOAUTH2 response failed	Put together from its parts, with the same text; needs a failing write	read
 missing	imap-send.c	OAUTHBEARER: base64 encoding failed	Without memory; the allocator ends the process	read
 missing	imap-send.c	PLAIN: base64 encoding failed	Without memory; the allocator ends the process	read
-missing	imap-send.c	SSL_set_tlsext_host_name({}) failed.	In openssl.rs of githttp	read
+missing	imap-send.c	SSL_set_tlsext_host_name({}) failed.	In openssl.rs of githttp	crates/githttp/tests/imap_send.rs
 missing	imap-send.c	XOAUTH2: base64 encoding failed	Without memory; the allocator ends the process	read
-missing	imap-send.c	cannot get certificate common name	In openssl.rs of githttp	read
-missing	imap-send.c	cannot get certificate subject	In openssl.rs of githttp	read
-missing	imap-send.c	certificate owner '{}' does not match hostname '{}'	In openssl.rs of githttp	read
-missing	imap-send.c	invalid challenge {}	In openssl.rs of githttp	read
-missing	imap-send.c	unable to get peer certificate.	In openssl.rs of githttp	read
-missing	imap-send.c	unable to verify peer certificate	In openssl.rs of githttp	read
+missing	imap-send.c	cannot get certificate common name	In openssl.rs of githttp	crates/githttp/tests/imap_send.rs
+missing	imap-send.c	cannot get certificate subject	In openssl.rs of githttp; every certificate has one	read
+missing	imap-send.c	certificate owner '{}' does not match hostname '{}'	In openssl.rs of githttp	crates/githttp/tests/imap_send.rs
+missing	imap-send.c	invalid challenge {}	In openssl.rs of githttp	crates/githttp/tests/imap_send.rs
+missing	imap-send.c	unable to get peer certificate.	In openssl.rs of githttp; SSL_connect() fails before	read
+missing	imap-send.c	unable to verify peer certificate	In openssl.rs of githttp; SSL_connect() fails before	read
 missing	list-objects.c	bad blob object	Cannot happen: every caller has the object	read
 missing	list-objects.c	bad tree object	Cannot happen: every caller has the object	read
 missing	mailinfo.c	Detected mismatched boundaries, can't recover	Cannot happen, as the comment there says	read
@@ -187,16 +187,16 @@ missing	path-walk.c	could not find tree {}	Cannot happen: a parsed commit has a 
 missing	path-walk.c	failed to find tag {}	Cannot happen: the object is known to be a tag	read
 missing	pseudo-merge.c	extended pseudo-merge lookup out-of-bounds ({} >= {})	Cannot happen: the only caller counts up to the number	read
 missing	read-cache.c	failed to convert to a sparse-index	Cannot happen: convert_to_sparse() always returns 0	read
-missing	read-cache.c	index entry path is too long ({} bytes)	In cache_entry.rs	read
+missing	read-cache.c	index entry path is too long ({} bytes)	In cache_entry.rs; needs a path of more than 2 GiB, which update-index refuses before	read
 missing	read-cache.c	unable to join load_cache_entries thread: {}	The threads of Rust have no error code here; see error_formats.tsv	read
 missing	read-cache.c	unable to join load_index_extensions thread: {}	The threads of Rust have no error code here; see error_formats.tsv	read
 missing	refs.c	Using '{}' as the name for the initial branch since Git 3.0.\nIf you expected Git to create 'master', the just-created\nbranch can be renamed via this command:\n\n\tgit branch -m master\n	Another platform or build option	read
 missing	refs.c	could not delete refs directory: {}	Put together from its parts, with the same text	message_texts
-missing	refs.c	could not delete stub HEAD: {}	Put together from its parts, with the same text	read
+missing	refs.c	could not delete stub HEAD: {}	Put together from its parts, with the same text; needs a failing unlink()	read
 missing	refs.c	could not delete stub heads: {}	Put together from its parts, with the same text	message_texts
 missing	refs.c	could not retrieve `{}`	Cannot happen: repo_config_get_string() dies itself	read
 missing	refs/files-backend.c	cannot fdopen {} ({})	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
-missing	refs/files-backend.c	cannot update ref '{}': {}	Put together from its parts, with the same text	read
+missing	refs/files-backend.c	cannot update ref '{}': {}	Put together from its parts, with the same text; needs a failing write	read
 missing	refs/files-backend.c	cannot update the ref '{}': {}	Put together from its parts, with the same text	message_texts
 missing	refs/files-backend.c	could not delete logs: {}	Put together from its parts, with the same text	message_texts
 missing	refs/files-backend.c	could not delete refs: {}	Put together from its parts, with the same text	message_texts
@@ -213,13 +213,13 @@ missing	refs/reftable-backend.c	could not create iterator for worktree '{}'	Cann
 missing	refs/reftable-backend.c	reftable lock timeout cannot exceed {}	Only where long has 32 bits	read
 missing	repack-midx.c	could not open tempfile {} for writing	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
 missing	repack-midx.c	unable to open multi-pack-index chain file	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
-missing	repack-promisor.c	repack: Expecting full hex object ID lines only from pack-objects.	In repack.rs	read
+missing	repack-promisor.c	repack: Expecting full hex object ID lines only from pack-objects.	In repack.rs; needs other output of pack-objects	read
 missing	repository.c	compatibility hash algorithm support requires Rust	Another platform or build option	read
 missing	rerere.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
 missing	reset.c	failed to find tree of {}	Cannot happen: fill_tree_descriptor() dies itself	read
 missing	revision.c	bad tree compare for commit {}	Cannot happen: only for values that the program does not use itself	read
 missing	scalar.c	not implemented	Only there for the linker	read
-missing	scalar.c	scalar run <task> [<enlistment>]\nTasks:\n	Put together from its parts, with the same text	read
+missing	scalar.c	scalar run <task> [<enlistment>]\nTasks:\n	Put together from its parts, with the same text	message_texts
 missing	sequencer.c	cannot get commit message for {}	Cannot happen: repo_get_commit_buffer() dies itself	read
 missing	sequencer.c	could not get commit message of '{}'	Cannot happen: repo_get_commit_buffer() dies itself	read
 missing	sequencer.c	could not read HEAD's commit message	Cannot happen: repo_get_commit_buffer() dies itself	read
@@ -232,7 +232,7 @@ missing	setup.c	problem with core.sharedRepository filemode value (0{}).\nThe ow
 missing	shell.c	 should exist and have read and execute access.	Put together from its parts, with the same text	message_texts
 missing	shell.c	Interactive git shell is not enabled.\nhint: ~/	Put together from its parts, with the same text	message_texts
 missing	split-index.c	corrupt delete bitmap in link extension	Put together from its parts, with the same text	message_texts
-missing	split-index.c	corrupt replace bitmap in link extension	Put together from its parts, with the same text	read
+missing	split-index.c	corrupt replace bitmap in link extension	Put together from its parts, with the same text	message_texts
 missing	strbuf.c	Out of memory, getdelim failed	Without memory; the allocator ends the process	read
 missing	strbuf.c	`pos + len' is too far after the end of the buffer	Cannot happen: a check of the arguments of strbuf_splice() and strbuf_insert()	read
 missing	strbuf.c	`pos' is too far after the end of the buffer	Cannot happen: a check of the arguments of strbuf_splice() and strbuf_insert()	read

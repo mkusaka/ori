@@ -24,8 +24,8 @@ compared with what the Rust code does:
              is not ported.
 
 compat/translations.tsv lists explained exceptions: class, C file, key, reason and
-evidence, which is the case of compat/diff that shows the message with upstream and ori,
-or "read" if the reason only comes from reading the source.
+evidence, which is the case of compat/diff (or the test, by its path) that shows the
+message with upstream and ori, or "read" if the reason only comes from reading the source.
 Status 1 if there is one which is not listed there, except for "table", or an entry of the
 list that no longer applies.
 """
@@ -282,7 +282,7 @@ def main():
         if line and not line.startswith("#"):
             kind, c, key, _, evidence = line.split("\t")
             listed[kind, c, key] = evidence
-            if evidence != "read" and not (ROOT / "compat/diff/cases" / evidence).is_file():
+            if evidence != "read" and not any((ROOT / d / evidence).is_file() for d in (".", "compat/diff/cases")):
                 sys.exit(f"no case {evidence}")
     count, explained, failed, seen = collections.Counter(), collections.Counter(), False, set()
     for kind, c, key, places in compare(a.source, a.po or a.source / "po"):
