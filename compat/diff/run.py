@@ -21,6 +21,9 @@ A line that starts with `waits:` never ends with either of them, because its pro
 other: after WAIT seconds it is stopped as soon as none of them uses the processor any more. It is
 unexpected if it ends. Lines that reach the general limit with both are not counted as equal either.
 
+Processes that a line leaves in the background may still change files: they are waited for. It is
+unexpected if one is there after BACKGROUND seconds, also with both, and an error in a setup.
+
 With --again, upstream runs each line with an unexpected difference N more times, and the
 report says whether upstream alone varies. It stays an unexpected difference.
 
@@ -37,7 +40,7 @@ affected; those that print the environment or run many processes at once can dif
 Where a shell script of upstream is a program of ori (SCRIPTS), what the script itself traces is left
 out, but not what the commands do that it starts.
 """
-import argparse, collections, concurrent.futures as cf, ctypes, hashlib, json, os, re, select, shutil, signal, stat, struct, subprocess, sys, tempfile
+import argparse, collections, concurrent.futures as cf, ctypes, fcntl, hashlib, json, os, re, select, shutil, signal, stat, struct, subprocess, sys, tempfile
 import threading, time
 from pathlib import Path
 
@@ -296,7 +299,11 @@ def shell(first, script, root, variables, cases=HERE / "cases", together=False, 
     path = f"{first}:/usr/bin:/bin:/usr/sbin:/sbin"
     env = {**ENV, **variables, "HOME": str(root / "home"), "PATH": path, "CASES": str(cases)}
     # Maintenance goes on in the background, without these outputs. It inherits `alive` as well.
-    ended, alive = os.pipe()
+    ended, low = os.pipe()
+    # Not one of the numbers that scripts use, or that they expect to be closed.
+    alive = fcntl.fcntl(low, fcntl.F_DUPFD_CLOEXEC, 100)
+    os.close(low)
+    left = False
     try:
         p = subprocess.Popen(["/bin/sh", "-c", script], cwd=root / "repo", env=env, start_new_session=True, pass_fds=[alive],
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if together else subprocess.PIPE)
@@ -304,19 +311,22 @@ def shell(first, script, root, variables, cases=HERE / "cases", together=False, 
         os.close(alive)
     try:
         out, err = wait(p, waits)
-        if not select.select([ended], [], [], BACKGROUND)[0]:
-            print(f"a process still runs after {BACKGROUND} s: {script.strip().splitlines()[-1]}", file=sys.stderr, flush=True)
+        left = not select.select([ended], [], [], BACKGROUND)[0]
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, signal.SIGKILL)
         out, err = p.communicate()
-        return subprocess.CompletedProcess(script, "timeout", out, err)
+        done = subprocess.CompletedProcess(script, "timeout", out, err)
+        done.left = False
+        return done
     finally:
         os.close(ended)
-    return subprocess.CompletedProcess(script, p.returncode, out, err)
+    done = subprocess.CompletedProcess(script, p.returncode, out, err)
+    done.left = left
+    return done
 
 
 TIMEOUT, WAIT = 600, 30
-BACKGROUND = 10  # seconds for processes that a line leaves behind; a daemon may stay
+BACKGROUND = 60  # more than maintenance needs on a loaded machine
 
 
 SCRIPTS = re.compile(r"git-(merge-(resolve|octopus|one-file)|submodule)")
@@ -377,6 +387,8 @@ def prepare(upstream, setup, variables, root, cases):
         sys.exit(f"setup failed: {prepared.stderr.decode()}")
     if EXHAUSTED in prepared.stdout + prepared.stderr:
         sys.exit(f"no processes left in a setup, run again later: {prepared.stderr.decode()}")
+    if prepared.left:
+        sys.exit(f"a process of a setup still runs after {BACKGROUND} s:\n{setup}")
     before = times(root)
     root.rename(root.with_name("prepared"))
     return before
@@ -414,7 +426,7 @@ def run_once(bin_dir, line, variables, root, cases, before, together=False, trac
     start = clock.lstat().st_mtime_ns
     done = shell(bin_dir, line, root, variables, cases, together, waits)
     sizes = {}
-    result = {"status": done.returncode, "stdout": done.stdout, "stderr": done.stderr,
+    result = {"status": done.returncode, "stdout": done.stdout, "stderr": done.stderr, "left": done.left,
               "files": {} if together else tree(root, sizes, before, start), "sizes": sizes}
     result["processes"] = processes(trace, bin_dir.parent, root) if traced else collections.Counter()
     shutil.rmtree(trace, ignore_errors=True)
@@ -481,6 +493,8 @@ def main():
             a, b = normalize(up[key], WORK / "upstream-install"), normalize(ori[key], args.ori)
             if a != b:
                 found[key] = a, b
+        if up["left"] != ori["left"]:
+            found["a process left behind"] = up["left"], ori["left"]
         # Only if there is nothing else that explains it.
         if not found and "together" in up:
             a, b = (normalize(x["together"], prefix) for x, prefix in ((up, WORK / "upstream-install"), (ori, args.ori)))
@@ -528,6 +542,8 @@ def main():
         if report and record is None and args.again:
             varies = sum(bool(differences(up, observe(upstream_bin, "together" in up))) for _ in range(args.again))
             report.append(f"  upstream differs from itself in {varies} of {args.again} runs")
+        if up["left"] and ori["left"]:
+            report.append(f"  with both a process still runs after {BACKGROUND} s")
         if waits and "timeout" not in (up["status"], ori["status"]):
             report.append("  it ends with both")
         return name, variant, line, report, record, up["status"] == ori["status"] == "timeout"

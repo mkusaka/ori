@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Runs Git, then makes one mistake: mistake.py NAME GIT ARGUMENTS... (started by run.py here)."""
-import hashlib, os, struct, subprocess, sys
+import hashlib, os, struct, subprocess, sys, time
 from pathlib import Path
 
 name, git, *args = sys.argv[1:]
@@ -22,7 +22,13 @@ elif name == "processes: another order" and args[0] == "commit":
     configure("hook.a.event", "pre-commit")
 elif name == "processes: no fsync" and args[0] == "update-ref":
     env["GIT_TEST_FSYNC"] = "0"
-done = subprocess.run([git, *args], capture_output=True, env=env)
+# Without close_fds: what Git leaves in the background shall have the pipe on which compat/diff waits for it.
+done = subprocess.run([git, *args], capture_output=True, env=env, close_fds=False)
+if name == "a process left behind" and args[0] == "commit" and os.fork() == 0:
+    os.setsid()
+    os.closerange(0, 3)
+    time.sleep(90)
+    os._exit(0)
 out, err, status = done.stdout, done.stderr, done.returncode
 dot = Path(".git")
 
