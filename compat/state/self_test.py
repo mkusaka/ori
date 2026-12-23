@@ -203,6 +203,10 @@ def texts(_):
     a, b, c = (compare.text(line.format(*v).encode(), None) for v in
                [("44432", 12, 3456, 131, "x"), ("55555", 7, 5555, 132, "x"), ("44432", 12, 3456, 131, "y")])
     check("ignores times and source lines of trace2, but no labels", a == b != c, a + b + c)
+    brief = "13:31:17.0{} a.c:{}|d0|main|region_leave|r1|0.01{}|0.000{}|index|label:{}\n"
+    a, b, c = (compare.text(brief.format(*v).encode(), None) for v in
+               [("44432", 12, 3456, 131, "x"), ("55555", 7, 5555, 132, "x"), ("44432", 12, 3456, 131, "y")])
+    check("the same for the brief form", a == b != c, a + b + c)
     a, b, c = (compare.text(event.format(*v).encode(), None) for v in
                [("exit", 1, 2, 3), ("exit", 4, 5, 6), ("data", 1, 2, 3)])
     check("the same for its events", a == b != c, a + b + c)

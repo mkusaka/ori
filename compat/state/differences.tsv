@@ -1,6 +1,6 @@
 # Differences between upstream and ori that were examined and are none in behaviour.
 # script	kind	where	lines	class	reason
-# script is a glob, where a regular expression for the whole command or path. lines is
+# script is a glob, kind a regular expression or * for all with text, where a regular expression for the whole command or path. lines is
 # one for whole lines: the rule applies if the rest is equal; "*" applies to everything.
 # class is environment or display. What no rule matches is open or behaviour.
 *	*	.*	(built from commit: |compiler info: |gettext: |libcurl: |OpenSSL: |SHA-1: |SHA-256: |no commit associated ).*	environment	git version --build-options names the libraries of the build, also in reports of git bugreport and git diagnose
@@ -14,3 +14,5 @@ t0014-*	state	actual\.raw|output	trace: resolved executable (path|dir).*|   cvss
 t0092-*	stdout	git diagnose .*	Available space on '.*': [\d.]+ GiB \(mount flags 0x0\)	environment	the free space changes all the time
 *	stdout	.*> git checkout--worker	*	environment	the answers to the same program, in which upstream sends C structures with stat data; the results are in the index
 *	stderr	.*git .*fast-import.*	(Memory total| +pools| +objects): +\d+ KiB	display	the sizes of the allocation pools and structures of upstream, see docs/known-differences.md
+*	stdout	git --(man|html|info)-path	*	environment	below the prefix of the installation
+*	std(out|err)	.*> git credential-cache--daemon .*	warning: not storing ephemeral credential	environment	written to /dev/null, which freopen() of macOS puts on descriptor 1 in upstream and ori on 2 (seen with lsof)

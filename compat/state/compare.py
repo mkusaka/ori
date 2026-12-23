@@ -172,7 +172,7 @@ def differences(out):
             has_text = kind in ("state", "stdout", "stderr")
             if key in known or has_text and text(a, store) == text(b, store):
                 continue
-            matching = [r for r in rules if (r[1] == kind or r[1] == "*" and has_text) and re.fullmatch(r[2], where, re.S)]
+            matching = [r for r in rules if (re.fullmatch(r[1], kind) if r[1] != "*" else has_text) and re.fullmatch(r[2], where, re.S)]
             lines = "|".join(r[3] for r in matching if r[3] != "*") or "(?!)"
             rest = without(lines, a, store), without(lines, b, store)
             rule = next((r[4] for r in matching if r[3] == "*" or rest[0] == rest[1]), "")
@@ -228,6 +228,8 @@ NORMALISED = {
            "indexes in their normal form.",
 }
 TRACE = [
+    (re.compile(r"^\d\d:\d\d:\d\d\.\d{6} [^\s|]+:\d+(?=\|)", re.M), "<time> <place>"),
+    (re.compile(r"(?<=\|)\d+\.\d{6}(?=\|)"), "<time>"),
     (re.compile(r"^\d\d:\d\d:\d\d\.\d{6} \S+:\d+ +(?=\S)", re.M), "<time> <place> "),
     (re.compile(r"(?<=\|) +\d+\.\d{6} (?=\|)"), " <time> "),
     (re.compile(r"(?<= elapsed:)\d+\.\d{6}"), "<time>"),
@@ -237,7 +239,7 @@ TRACE = [
     (re.compile(r'"pid":\d+'), '"pid":"<pid>"'),
     (re.compile(r'"(t_abs|t_rel|t_total|t_min|t_max|ns_total|ns_min|ns_max)":[\d.]+'), r'"\1":"<time>"'),
 ]
-IS_TRACE = re.compile(r'^\d\d:\d\d:\d\d\.\d{6} \S+:\d+ |^\{"event":', re.M)
+IS_TRACE = re.compile(r'^\d\d:\d\d:\d\d\.\d{6} [^\s|]+:\d+[ |]|^\{"event":', re.M)
 
 
 SESSION = re.compile(r"\d{8}T\d{6}\.\d{6}Z-[^-/\"]*-P[0-9a-f]{8}")
