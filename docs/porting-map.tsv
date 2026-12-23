@@ -272,6 +272,8 @@ builtin/multi-pack-index.c	gitcore::builtin::multi_pack_index	ported
 builtin/commit-graph.c	gitcore::builtin::commit_graph	ported
 builtin/update-server-info.c	gitcore::builtin::update_server_info	ported
 builtin/pack-objects.c	gitcore::builtin::pack_objects	ported
+builtin/bundle.c	gitcore::builtin::bundle	ported
+bundle.c	gitcore::bundle	ported
 builtin/prune.c	gitcore::builtin::prune	ported
 builtin/pack-redundant.c	gitcore::builtin::pack_redundant	ported
 grep.c	gitcore::grep	ported (submodules and .gitmodules wait for submodule-config.c)
@@ -330,9 +332,9 @@ builtin/replace.c	gitcore::builtin::replace	ported
 builtin/fsck.c	gitcore::builtin::fsck	ported
 sideband.c	gitcore::sideband	ported
 connect.c	gitcore::connect	ported
-transport.c	gitcore::transport, gitcore::transport::push_status	ported (bundles wait for bundle.c)
+transport.c	gitcore::transport, gitcore::transport::push_status	ported
 transport-helper.c	gitcore::transport_helper	ported
-bundle-uri.c	gitcore::bundle_uri	ported (bundles wait for bundle.c)
+bundle-uri.c	gitcore::bundle_uri	ported
 fetch-object-info.c	gitcore::fetch_object_info	ported
 fetch-negotiator.c	gitcore::fetch_negotiator	ported
 negotiator/default.c	gitcore::negotiator::default	ported

@@ -30,6 +30,7 @@ pub mod bloom;
 pub mod branch;
 pub mod bswap;
 pub mod builtin;
+pub mod bundle;
 pub mod bundle_uri;
 pub mod cache_entry;
 pub mod cache_tree;

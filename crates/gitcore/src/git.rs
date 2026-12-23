@@ -2,7 +2,7 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker, column, commit, commit_graph,
+    bundle, cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker, column, commit, commit_graph,
     commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon, credential_store, diff,
     diff_files, diff_index, diff_tree, fsck, fsmonitor_daemon, get_tar_commit_id, grep, hash_object, hook, index_pack,
     init_db, interpret_trailers, log, ls_files, ls_tree, mailinfo, mailsplit, merge_base, mktag, mktree,
@@ -401,7 +401,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("blame", None, RUN_SETUP),
     cmd("branch", None, RUN_SETUP | DELAY_PAGER_CONFIG),
     cmd("bugreport", None, RUN_SETUP_GENTLY),
-    cmd("bundle", None, RUN_SETUP_GENTLY),
+    cmd("bundle", Some(bundle::cmd_bundle), RUN_SETUP_GENTLY),
     cmd("cat-file", Some(cat_file::cmd_cat_file), RUN_SETUP),
     cmd("check-attr", None, RUN_SETUP),
     cmd("check-ignore", None, RUN_SETUP | NEED_WORK_TREE),
