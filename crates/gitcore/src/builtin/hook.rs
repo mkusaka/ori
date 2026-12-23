@@ -26,13 +26,12 @@ const LIST_USAGE: &[&str] = &[list_usage!()];
 
 type SubcommandFn = fn(Vec<Vec<u8>>, Option<&'static [u8]>, Option<&'static Repository>) -> i32;
 
-fn check_name(name: &[u8], allow_unknown: bool) -> Option<&str> {
+fn check_name(name: &[u8], allow_unknown: bool) -> Option<&[u8]> {
     if !allow_unknown && !is_known_hook(name) {
         error!("unknown hook event '{}';\nuse --allow-unknown-hook-name to allow non-native hook names", b(name));
         return None;
     }
-    let name = std::str::from_utf8(name);
-    Some(name.unwrap_or_else(|_| die!("not ported: hook names that are not UTF-8")))
+    Some(name)
 }
 
 fn list(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: Option<&'static Repository>) -> i32 {
@@ -52,7 +51,7 @@ fn list(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: Option<&'st
     let Some(hookname) = check_name(hookname, allow_unknown.get()) else { return 1 };
     let head = list_hooks(repo, hookname, None);
     if head.is_empty() {
-        warning!("no hooks found for event '{}'", hookname);
+        warning!("no hooks found for event '{}'", b(hookname));
         return 1;
     }
     let end = char::from(line_terminator.get() as u8);

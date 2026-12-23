@@ -33,7 +33,7 @@ pub struct ChildProcess {
     pub trace2_child_id: i32,
     pub trace2_child_us_start: u64,
     pub trace2_child_class: Option<&'static str>,
-    pub trace2_hook_name: Option<String>,
+    pub trace2_hook_name: Option<Vec<u8>>,
     /// 0 inherits, -1 asks for a pipe, other values are descriptors that the
     /// child takes over. After starting, holds our end of the pipe.
     pub in_: i32,

@@ -180,7 +180,7 @@ impl Target for Perf {
 
     fn child_start(&self, at: At, us_abs: u64, cmd: &ChildProcess, argv: &Argv<'_>) {
         let mut payload = match &cmd.trace2_hook_name {
-            Some(hook) => xstrfmt!("[ch{}] class:hook hook:{}", cmd.trace2_child_id, hook),
+            Some(hook) => xstrfmt!("[ch{}] class:hook hook:{}", cmd.trace2_child_id, b(hook)),
             None => xstrfmt!("[ch{}] class:{}", cmd.trace2_child_id, cmd.trace2_child_class.unwrap_or("?")),
         };
         if let Some(dir) = &cmd.dir {

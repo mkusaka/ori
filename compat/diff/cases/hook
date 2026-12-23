@@ -1,0 +1,39 @@
+git hook
+git hook -h
+git hook run
+git hook list
+git hook run nope
+git hook list nope
+git hook run --allow-unknown-hook-name nope
+git hook run --allow-unknown-hook-name --ignore-missing nope
+git hook run pre-commit
+git hook run pre-commit a
+git hook run pre-commit -- a 'b c'
+echo in >in; git hook run --to-stdin=in pre-commit -- a
+git hook run --to-stdin=missing pre-commit
+git hook run --allow-unknown-hook-name own -- 1 2
+git hook run --allow-unknown-hook-name "$(printf 'caf\351')" -- 1
+git hook list --allow-unknown-hook-name "$(printf 'caf\351')"
+git hook list --allow-unknown-hook-name "$(printf 'none\351')"
+git hook run "$(printf 'caf\351')"
+n=$(printf 'caf\351'); git config hook.mine.event "$n"; git config hook.mine.command 'echo configured'; git hook list -z --show-scope --allow-unknown-hook-name "$n"; git hook run --allow-unknown-hook-name "$n"
+n=$(printf 'caf\351'); git config "hook.$n.enabled" false; git hook list --allow-unknown-hook-name "$n"; git hook run --allow-unknown-hook-name "$n"; echo $?
+n=$(printf 'caf\351'); git config "hook.$n.jobs" 2; git hook run --allow-unknown-hook-name "$n"; git config "hook.$n.jobs" x; git hook run --allow-unknown-hook-name "$n"
+git hook run post-commit
+git -c advice.ignoredHook=false hook run post-commit
+git hook list pre-commit
+git hook list -z pre-commit
+git -c hook.a.event=pre-commit -c hook.a.command='echo A' -c hook.b.event=pre-commit -c hook.b.command='echo B; exit 1' hook list --show-scope pre-commit
+git -c hook.a.event=pre-commit -c hook.a.command='echo A' -c hook.b.event=pre-commit -c hook.b.command='echo B; exit 1' hook run pre-commit
+git -c hook.a.event=pre-commit -c hook.a.command='echo A' -c hook.a.enabled=false hook run pre-commit; git -c hook.a.event=pre-commit -c hook.a.command='echo A' -c hook.a.enabled=false hook list pre-commit
+git -c hook.a.event=pre-commit hook run pre-commit
+git -c hook.pre-commit.event=pre-commit -c hook.pre-commit.command=true hook run pre-commit
+git -c hook.a.event=pre-commit -c hook.a.command='echo A' -c hook.a.parallel=true -c hook.jobs=4 hook run pre-commit
+git -c hook.a.event=pre-commit -c hook.a.command='echo A' hook run -j2 pre-commit
+git hook run -j0 pre-commit
+git hook run -j-2 pre-commit
+git -c core.hooksPath=other hook run pre-commit
+mkdir other; cp .git/hooks/own other/pre-commit; git -c core.hooksPath=other hook run pre-commit -- x
+cd ..; git hook run pre-commit
+cd ..; git -c hook.a.event=pre-commit -c hook.a.command='echo A' hook run pre-commit; git -c hook.a.event=pre-commit -c hook.a.command='echo A' hook list pre-commit
+cd ..; git -c hook.a.event=pre-commit -c hook.a.command='echo A' -c hook.pre-commit.jobs=3 -c hook.a.parallel=1 hook run pre-commit
