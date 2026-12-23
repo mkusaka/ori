@@ -427,10 +427,10 @@ builtin/fetch-pack.c	gitcore::builtin::fetch_pack	ported
 builtin/send-pack.c	gitcore::builtin::send_pack	ported
 builtin/push.c	gitcore::builtin::push	ported
 builtin/remote.c	gitcore::builtin::remote	ported
-builtin/fetch.c	gitcore::builtin::fetch	ported (git maintenance is not there yet)
+builtin/fetch.c	gitcore::builtin::fetch	ported
 builtin/ls-remote.c	gitcore::builtin::ls_remote	ported
 builtin/clone.c	gitcore::builtin::clone	ported
-builtin/pull.c	gitcore::builtin::pull	ported (checkout_fast_forward() of merge.c is not there yet)
+builtin/pull.c	gitcore::builtin::pull	ported
 builtin/remote-ext.c	gitcore::builtin::remote_ext	ported
 builtin/remote-fd.c	gitcore::builtin::remote_fd	ported
 rebase.c	gitcore::rebase	ported

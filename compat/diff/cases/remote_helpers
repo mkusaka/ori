@@ -28,9 +28,9 @@ echo capabilities | git remote-fd x 3/any
 echo bogus | git remote-fd x 3,4
 printf 'connect git-upload-pack\n' | git remote-fd x 3,1 3</dev/null
 printf 'connect git-upload-pack\nin\n' | git remote-fd x 3,4 3<../up/.git/HEAD 4>out
-git -c protocol.ext.allow=always ls-remote 'ext::../server/git-%s ../up'
-git ls-remote 'ext::../server/git-%s ../up'
-git -c protocol.ext.allow=always -c protocol.version=0 fetch 'ext::../server/git-%s ../up' main
-git -c protocol.ext.allow=always clone 'ext::../server/git-%s ../up' x
-git -c protocol.ext.allow=always push 'ext::../server/git-%s ../up' main:new
+git -c protocol.ext.allow=always ls-remote 'ext::git-%s ../up'
+git ls-remote 'ext::git-%s ../up'
+git -c protocol.ext.allow=always -c protocol.version=0 fetch 'ext::git-%s ../up' main
+git -c protocol.ext.allow=always clone 'ext::git-%s ../up' x
+git -c protocol.ext.allow=always push 'ext::git-%s ../up' main:new
 git -c protocol.ext.allow=always ls-remote 'ext::false'
