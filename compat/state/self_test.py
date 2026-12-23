@@ -192,12 +192,21 @@ def texts(_):
     check("finds the longest common subsequence", len(compare.longest(a, b)) == 8
           and all(a[i] == b[j] for i, j in compare.longest(a, b)), str(compare.longest(a, b)))
 
-    def one(name, start, last):
-        return processes.Process(0, ["git", name], start=start, last=last)
+    def one(name, start, last, **more):
+        return processes.Process(0, ["git", name], start=start, last=last, **more)
+
+    def compared(p, q):
+        return [kind for kind, *_ in compare.compare_processes(p, q, "")]
     together, apart = [one("a", 0, 5), one("b", 1, 6)], [one("a", 0, 1), one("b", 2, 3)]
-    kinds = [[kind for kind, *_ in compare.compare_processes(p, q[::-1], "")] for p, q in
-             ((together, together), (apart, together), (apart, apart))]
-    check("ignores the order only of processes that ran at the same time", kinds == [[], [], ["order"]], str(kinds))
+    daemon = one("daemon", 0, 9)
+    kinds = [compared(p, q) for p, q in ((together, together[::-1]), (together, apart[::-1]), (apart, together[::-1]),
+                                         (apart, apart[::-1]), ([daemon, *apart], [daemon, *apart[::-1]]))]
+    check("ignores the order only of processes that ran at the same time in upstream",
+          kinds == [[], [], ["order"], ["order"], ["order"]], str(kinds))
+    kinds = [compared([one("x", 0, 1, **p)], [one("x", 0, 1, **q)]) for p, q in
+             ((dict(observed=True), {}), (dict(program="/a/git"), dict(program="/usr/bin/git")),
+              (dict(observed=True, cwd="/a"), dict(observed=True, cwd="/b")))]
+    check("finds another program and another directory", kinds == [["program"], ["program"], ["directory"]], str(kinds))
     tars = []
     for when, mode, contents in (1, 0o644, "a"), (2, 0o644, "a"), (1, 0o755, "a"), (1, 0o644, "b"):
         out = io.BytesIO()
@@ -205,8 +214,10 @@ def texts(_):
             info = tarfile.TarInfo("name")
             info.size, info.mtime, info.mode = 1, when, mode
             t.addfile(info, io.BytesIO(contents.encode()))
-        tars.append(compare.archive(out.getvalue()))
-    check("compares the members of tar files", tars[0] == tars[1] and len(set(tars)) == 3, str(tars))
+        tars.append(compare.archive(out.getvalue()).splitlines())
+    check("compares the members of tar files with their headers", len(set(map(str, tars))) == 4, str(tars))
+    check("explains the time of a member if upstream varies there", compare.explained(tars[0], tars[1], tars[1])
+          and not compare.explained(tars[0], tars[0], tars[1]) and not compare.explained(tars[0], tars[1], tars[2]))
     for name in ".merge_file_{}\t{}\n", "/tmp/git-blob-{}/{}\n":
         a, b, c = (compare.text(name.format(*parts).encode(), None) for parts in
                    [("a1b2c3", "one"), ("d4e5f6", "one"), ("a1b2c3", "two")])
@@ -232,6 +243,8 @@ def texts(_):
     line = lambda *parts: b"".join(b"%04x%s" % (len(p) + 4, p) for p in parts) + b"0000"
     a, b, c, d = (compare.text(v, None) for v in (line(b"x\n", b"\2ab", b"\2c"), line(b"x\n", b"\2a", b"\2bc"),
                                                   line(b"x\n", b"\2a", b"\1bc"), line(b"x\n", b"\2ab", b"\2d")))
+    pairs = [(line(b"a", b"b"), line(b"a\nb")), (line(b"a") + b"0000", line(b"a", b"0000")), (b"\xff", b"\\xff")]
+    check("shows different packets and bytes differently", all(compare.text(x, None) != compare.text(y, None) for x, y in pairs))
     check("ignores where packets of a side band end, but not the band or the data", a == b and a != c and a != d, a + b + c + d)
     event = '{{"event":"{}","sid":"20260101T000000.00000{}Z-Hx-P0000000{}","thread":"main","pid":{}}}\n'
     a, b, c = ("".join(event.format(*v) for v in lines) for lines in
@@ -250,7 +263,7 @@ def texts(_):
         with zipfile.ZipFile(out, "w") as z:
             z.writestr(zipfile.ZipInfo("name", (2026, 1, when, 0, 0, 0)), contents)
         zips.append(compare.text(b"before" + out.getvalue(), None))
-    check("compares the members of zip files", zips[0] == zips[1] != zips[2], str(zips))
+    check("compares the members of zip files with their directory", len(set(zips)) == 3, str(zips))
     rules = [["*", "*", ".*", lines, rule, ""] for lines, rule in (("t.*", "environment"), ("p.*", "proven"))]
     results = [compare.by_rules(rules + more, *lines)[1] for more, lines in [
         ([], (["t 1", "x"], ["x"])), ([], (["t 1", "p", "x"], ["x"])), ([], (["p", "x"], ["p", "x"])), ([], (["t 1", "x"], ["y"])),
@@ -262,10 +275,23 @@ def texts(_):
           and not compare.explained(["a", "b"], ["a"], ["a", "b", "d"]))
     check("explains only words that change in upstream", compare.explained(["a 1 b"], ["a 2 b"], ["a 3 b"])
           and not compare.explained(["a 1 b"], ["a 2 b"], ["a 1 c"]))
+    check("explains only the same kind of word", compare.explained(["a 1234abc"], ["a 77aa66b"], ["a 9876fed"])
+          and not any(compare.explained(["a 1234abc"], ["a 77aa66b"], [x]) for x in ("a (null)", "a 9876fedc", "a")))
+    check("explains no other order than upstream has", compare.explained(list("abcd"), list("acbd"), list("acbd"))
+          and not compare.explained(list("abcd"), list("acbd"), list("bacd"))
+          and not compare.explained(list("abcd"), list("abcd"), list("acbd"))
+          and not compare.explained(["a", "b", "c 1"], ["a", "b", "c 2"], ["b", "a", "c 3"]))
+    check("explains no line that is missing because upstream moves it", not compare.explained(list("abcd"), list("acbd"), list("acd")))
     entry = "100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0 {}\tstat file size {} valid 0"
     index = [[entry.format("a", a), entry.format("b", b)] for a, b in [(1, 2), (0, 2), (1, 0), (1, 3)]]
-    check("explains only marks of racy entries if upstream has them in another place", compare.explained(*index[:3])
-          and not compare.explained(index[0], index[1], index[3]) and not compare.explained(index[0], index[3], index[1]))
+    check("knows the marks of racy entries", compare.racy(*index[:2]) and compare.racy(index[0], index[2])
+          and not compare.racy(index[0], index[3]) and not compare.racy(index[0], index[0]))
+    trace = "packet: {:>12}> {}\n"
+    a, b, c = ("".join(trace.format(*v) for v in lines) for lines in
+               [(("fetch", 1), ("upload-pack", 2), ("fetch", 3)), (("upload-pack", 2), ("fetch", 1), ("fetch", 3)),
+                (("fetch", 3), ("fetch", 1), ("upload-pack", 2))])
+    a, b, c = (compare.text(lines.encode(), None) for lines in (a, b, c))
+    check("ignores the order of packets only between two programs", a == b != c, a + b + c)
 
 
 def classes(directory):
@@ -275,9 +301,9 @@ def classes(directory):
         for name, value in values.items():
             run = out / name.replace("_", "-")
             run.mkdir(parents=True)
-            (run / "result.json").write_text("{}")
-            files = value if isinstance(value, dict) else {"file": value}
-            (run / "states.jsonl").write_text(json.dumps(["1", 0, files, []]) + "\n")
+            (run / "result.json").write_text('{"forced": [1]}' if name.endswith("ck") else "{}")
+            tests = [v if isinstance(v, dict) else {"file": v} for v in (value if isinstance(value, list) else [value])]
+            (run / "states.jsonl").write_text("".join(json.dumps([str(i), 0, v, []]) + "\n" for i, v in enumerate(tests, 1)))
             (run / "log.z").write_bytes(zlib.compress(b""))
             (run / "tap").write_text("")
         return [d[-1] for d in compare.differences(out)]
@@ -291,7 +317,13 @@ def classes(directory):
         (["", ""], dict(upstream=x, ori=y, upstream_2=x, ori_2=y)),
         (["nondeterministic", "", "nondeterministic"], dict(upstream=x, ori=other, upstream_2=z, ori_2=other)),
         (["nondeterministic", "", "nondeterministic", "not repeated"], dict(upstream=x, ori={**y, **z}, upstream_2=z, ori_2={**y, **x, **other})),
-        (["proven"], dict(upstream=index[0], ori=index[1], upstream_2=index[0], ori_2=index[0])),
+        (["not repeated"], dict(upstream=index[0], ori=index[1], upstream_2=index[0], ori_2=index[0])),
+        (["not repeated"], dict(upstream=index[0], ori=index[1], upstream_2=index[1], ori_2=index[0], upstream_tick=index[0])),
+        (["proven"], dict(upstream=index[0], ori=index[1], upstream_tick=index[0], ori_tick=index[0], upstream_tock=index[1], ori_tock=index[1])),
+        ([""], dict(upstream=index[0], ori=index[1], upstream_2=index[1], ori_2=index[1], upstream_tick=index[0], ori_tick=index[1])),
+        (["not repeated"], dict(upstream=index[0], ori=index[1], upstream_tick=index[1], ori_tick=index[1])),
+        ([""], dict(upstream=a, ori=a, upstream_2=a, ori_2=a, upstream_tick=a, ori_tick=b)),
+        (["nondeterministic", "unclear"], dict(upstream=["x 1", "x 1 a"], ori=["x 2", "x 2 b"], upstream_2=["x 3", "x 3 a"], ori_2=["x 4", "x 4 b"])),
         ([""], dict(upstream=index[0], ori=index[1], upstream_2=index[0], ori_2=index[1])),
         ([], dict(upstream=a, ori=a)),
         ([""], dict(upstream=a, ori=b)),

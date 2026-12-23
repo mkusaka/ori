@@ -3,11 +3,11 @@
 
 usage: compare.py [--label LABEL] [--lane LANE] [--summary] [-v] [SCRIPT...]
 
-A difference is found once, where it begins: the state of a path is reported
-for the first test after which it differs, and again only if it was equal in
-between.
+A difference is found where it begins: the state of a path is reported for the
+first test after which it differs, and again after each test in which one side
+changes it.
 """
-import argparse, collections, difflib, fnmatch, io, json, os, re, tarfile, zipfile, zlib
+import argparse, collections, difflib, fnmatch, functools, io, json, os, re, sys, tarfile, zipfile, zlib
 from pathlib import Path
 
 import processes, snapshot
@@ -23,6 +23,31 @@ class Run:
         log = zlib.decompress((directory / "log.z").read_bytes())
         self.processes = processes.read(log, [size for _, size, _, _ in self.states])
         self.tap = (directory / "tap").read_text(errors="surrogateescape").splitlines()
+
+    @functools.cached_property
+    def levels(self):
+        """{(test, where): {numbered name: (position, process)}} for the children of each process."""
+        found = {}
+
+        def walk(level, test, where):
+            level = list(level)
+            if len(level) > 1:
+                found[test, where] = {n: (i, p) for i, (n, p) in enumerate(zip(numbered(level), level))}
+            for n, p in zip(numbered(level), level):
+                if p.children:
+                    walk(children(p), test, f"{where} > {n}" if where else n)
+        for test in {p.test for p in self.processes}:
+            walk([p for p in self.processes if p.test == test], test, "")
+        return found
+
+    def value(self, test, path):
+        """The state of a path after a test."""
+        value = "-"
+        for number, _, changed, removed in self.states:
+            value = changed.get(path, "-" if path in removed else value)
+            if number == test:
+                break
+        return value
 
 
 def split(line):
@@ -44,22 +69,29 @@ def compare_states(a, b):
                 state.pop(path, None)
         for path in sorted({*changed, *removed, *changed_b, *removed_b}):
             x, y = left.get(path, "-"), right.get(path, "-")
-            kind = None if x == y else "layout" if split(x)[0] == split(y)[0] else "state"
-            if kind and different.get(path) != kind:
+            normal = split(x)[0], split(y)[0]
+            kind, values = (None, ()) if x == y else ("layout", (x, y)) if normal[0] == normal[1] else ("state", normal)
+            if kind and different.get(path) != values:
                 yield kind, test, path, x, y
-            different[path] = kind
+            different[path] = values
     if len(a.states) != len(b.states):
         yield "state", "end", "", f"{len(a.states)} tests", f"{len(b.states)} tests"
 
 
 TEMPORARY = re.compile(r"(?<=/\.tmp-)\d+(?=-pack)|(?<=^--keep=fetch-pack )\d+(?= on )|(?<=^--keep=receive-pack )\d+(?= on )"
                        r"|(?<=/bitmap-ref-tips_)\w{6}$|(?<=^--keep-pack=\.tmp-)\d+(?=-pack)")
-RANDOM = re.compile(r"(?<=\.merge_(?:file|link)_)\w{6}\b|(?<=/git-blob-)\w{6}(?=/)|(?<=sharedindex\.)[0-9a-f]{40,64}\b")
+RANDOM = re.compile(r"(?<=\.merge_(?:file|link)_)\w{6}\b|(?<=/git-blob-)\w{6}(?=/)|(?<=sharedindex\.)[0-9a-f]{40,64}\b"
+                    r"|(?<=/ref_migration\.)\w{6}\b|(?<=/\.git_signing_key_tmp)\w{6}\b|(?<=/\.git_signing_buffer_tmp)\w{6}\b"
+                    r"|(?<=/\.git_vtag_tmp)\w{6}\b")
 
 
 def name(process):
     program = process.argv[0] if process.argv else process.program
     return [program.rsplit("/", 1)[-1], *(RANDOM.sub("<>", TEMPORARY.sub("<>", a)) for a in process.argv[1:])]
+
+
+# The programs are installed in the directory git beside that of the test, see run.py.
+EXEC_PATH = re.compile(re.escape(str(WORK / "state/run")) + "/[^/]*/git/libexec/git-core/")
 
 
 # What a script starts to read git-sh-setup.
@@ -75,6 +107,20 @@ def children(process):
             yield from children(child)
         else:
             yield child
+
+
+def numbered(processes):
+    """The names, with a number from the second one with the same name on."""
+    counts, found = collections.Counter(), []
+    for process in processes:
+        shown = " ".join(name(process))
+        counts[shown] += 1
+        found.append(shown + (f" #{counts[shown]}" if counts[shown] > 1 else ""))
+    return found
+
+
+def plain(where):
+    return re.sub(r" #\d+(?= > |$)", "", where)
 
 
 def longest(a, b):
@@ -109,48 +155,70 @@ def longest(a, b):
     return sorted(found)
 
 
-def compare_processes(a, b, where):
+def compare_processes(a, b, where, test=0, runs=()):
+    """a and b are the children of the same process or what the same test starts; `runs` are those
+    of upstream, which show what may run at the same time."""
     a, b = list(a), list(b)
     keys = [["\0".join(name(p)) for p in side] for side in (a, b)]
+    names = [numbered(side) for side in (a, b)]
     matches = longest(*keys)
-    pairs = [(a[i], b[j]) for i, j in matches]
-    only = [[p for i, p in enumerate(side) if i not in used] for side, used in zip((a, b), map(set, zip(*matches) if matches else ((), ())))]
+    used = [set(side) for side in zip(*matches)] or [set(), set()]
+    only = [[i for i in range(len(side)) if i not in u] for side, u in zip((a, b), used)]
     moved = []
-    for p in list(only[0]):
-        q = next((q for q in only[1] if name(q) == name(p)), None)
-        if q:
-            only[0].remove(p)
-            only[1].remove(q)
-            pairs.append((p, q))
-            if not any(r is not x and processes.overlap(r, x) for x, side in ((p, a), (q, b)) for r in side):
-                moved.append(p)
-    if moved:
-        yield "order", moved[0].test, where, *("\n".join(" ".join(name(p)) for p in side) for side in (a, b))
-    for side, values in zip(only, (("started", "-"), ("-", "started"))):
-        for p in side:
-            yield "started", p.test, f"{where} > {' '.join(name(p))}", *values
-    for p, q in pairs:
-        here = f"{where} > {' '.join(name(p))}" if where else " ".join(name(p))
+    for i in list(only[0]):
+        j = next((j for j in only[1] if keys[1][j] == keys[0][i]), None)
+        if j is not None:
+            only[0].remove(i)
+            only[1].remove(j)
+            moved.append((i, j))
+    matches += moved
+    levels = [level for run in runs if (level := run.levels.get((test, where)))]
+
+    def parallel(i, k):
+        """Whether upstream ran both at the same time or, in different runs, in either order."""
+        if processes.overlap(a[i], a[k]):
+            return True
+        for level in levels:
+            p, q = level.get(names[0][i]), level.get(names[0][k])
+            if p and q and (processes.overlap(p[1], q[1]) or (p[0] < q[0]) != (i < k)):
+                return True
+        return False
+    if any((i < k) != (j < m) and not parallel(i, k) for i, j in moved for k, m in matches):
+        yield "order", a[moved[0][0]].test, where, *("\n".join(" ".join(name(p)) for p in side) for side in (a, b))
+    for side, shown, positions, values in zip((a, b), names, only, (("started", "-"), ("-", "started"))):
+        for i in positions:
+            yield "started", side[i].test, f"{where} > {shown[i]}" if where else shown[i], *values
+    for i, j in matches:
+        p, q, here = a[i], b[j], f"{where} > {names[0][i]}" if where else names[0][i]
         if p.status != q.status:
             yield "status", p.test, here, p.status, q.status
         if p.signals != q.signals:
             yield "signals", p.test, here, p.signals, q.signals
+        if p.observed != q.observed:
+            yield "program", p.test, here, *("one of the implementation" if x.observed else "another one" for x in (p, q))
+        else:
+            for x, y in (p.program, q.program), (p.argv[0] if p.argv else "", q.argv[0] if q.argv else ""):
+                x, y = (EXEC_PATH.sub("", v) for v in (x, y))
+                if x and y and x != y:
+                    yield "program", p.test, here, x, y
+        if p.observed and q.observed and p.cwd != q.cwd:
+            yield "directory", p.test, here, p.cwd, q.cwd
         for stream, kind in (1, "stdout"), (2, "stderr"):
             if p.observed and q.observed and p.streams[stream][1:] != q.streams[stream][1:]:
                 yield kind, p.test, here, *(
                     data if len(data) == size else data + f"\n<cut, {size}, {hashed:x}>\n".encode()
                     for data, size, hashed in (p.streams[stream], q.streams[stream]))
-        yield from compare_processes(children(p), children(q), here)
+        yield from compare_processes(children(p), children(q), here, test, runs)
 
 
-def compare_runs(a, b):
+def compare_runs(a, b, runs=()):
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a.tap, b.tap, autojunk=False).get_opcodes():
         if op != "equal":
-            yield "tap", 0, "", "\n".join(a.tap[i1:i2]), "\n".join(b.tap[j1:j2])
+            yield "tap", 0, f"line {i1 + 1}", "\n".join(a.tap[i1:i2]), "\n".join(b.tap[j1:j2])
     yield from compare_states(a, b)
     tests = sorted({p.test for p in a.processes} | {p.test for p in b.processes})
     for test in tests:
-        yield from compare_processes(*([p for p in r.processes if p.test == test] for r in (a, b)), "")
+        yield from compare_processes(*([p for p in r.processes if p.test == test] for r in (a, b)), "", test, runs)
 
 
 def examined():
@@ -158,26 +226,76 @@ def examined():
     return [line.split("\t") for line in lines if line and not line.startswith("#")]
 
 
+RACY = re.compile(r"(?<=\tstat file size )\d+")
+
+
 def racy(a, b):
     """Whether the lines differ only in the size 0 of entries that agree with their file."""
     pairs = [(x, y) for x, y in zip(a, b) if x != y]
-    return len(a) == len(b) and all(
-        re.sub(r"(?<=\tstat file size )\d+", "0", x) == re.sub(r"(?<=\tstat file size )\d+", "0", y)
-        and "\tstat file size 0 " in x + y for x, y in pairs)
+    return bool(pairs) and len(a) == len(b) and all(
+        RACY.sub("0", x) == RACY.sub("0", y) and "\tstat file size 0 " in x + y for x, y in pairs)
+
+
+VARIABLE = re.compile(r"((?<=SHA256:)[A-Za-z0-9+/]{43}|[0-9a-f]{7,64}|\d+)")
+
+
+def similar(x, y, z):
+    """Whether the line z has everything that x and y have in common, and where they do not a number
+    or a string of the same length that is hexadecimal or the fingerprint of an SSH key."""
+    x, y, z = (VARIABLE.split(line) for line in (x, y, z))
+    return len(x) == len(y) == len(z) and all(
+        w == u if u == v else w in (u, v) or i % 2 and any(
+            w.isdigit() and t.isdigit() or len(w) == len(t) >= 7 for t in (u, v))
+        for i, (u, v, w) in enumerate(zip(x, y, z)))
+
+
+def within(short, long):
+    """Whether short is a subsequence."""
+    rest = iter(long)
+    return all(line in rest for line in short)
+
+
+@functools.lru_cache(64)
+def segments(a, b):
+    """[(equal, lines of a, lines of b)]"""
+    found, i, j = [], 0, 0
+    for k, m in [*longest(a, b), (len(a), len(b))]:
+        if (k, m) != (i, j):
+            found.append((False, a[i:k], b[j:m]))
+        if k < len(a):
+            if found and found[-1][0]:
+                found[-1] = True, (*found[-1][1], a[k]), ()
+            else:
+                found.append((True, a[k:k + 1], ()))
+        i, j = k + 1, m + 1
+    return found
 
 
 def explained(a, again, b):
-    """Whether b differs from a only as the second run of upstream does: only lines are
-    missing or additional that are so there, too, only words differ that differ there, too, or
-    in both only entries of an index are marked as racy (size 0) or not. The arguments are lists
-    of lines."""
+    """Whether b differs from a only where the second run of upstream does. What both have in common
+    b has in the same order. In between it has the lines of one of them, some of the additional
+    ones of the longer, or as many that are similar(). No line is missing that both have.
+    The arguments are lists of lines."""
+    a, again, b = map(tuple, (a, again, b))
+    if a == again or b == again:
+        return b == again
     x, y, z = map(collections.Counter, (a, again, b))
-    if all(min(x[line], y[line]) <= z[line] <= max(x[line], y[line]) for line in {*a, *again, *b}):
-        return True
-    if racy(a, again) and racy(a, b):
-        return True
-    words = [re.split(r"(\s+)", "\n".join(v)) for v in (a, again, b)]
-    return len(set(map(len, words))) == 1 and all(x != y for x, y, z in zip(*words) if x != z)
+    if not all(min(x[line], y[line]) <= z[line] <= max(x[line], y[line]) for line in {*a, *again}):
+        return False
+
+    def allowed(x, y, z):
+        short, long = sorted((x, y), key=len)
+        return z in (x, y) or within(short, z) and within(z, long) \
+            or len(x) == len(y) == len(z) and all(map(similar, x, y, z))
+    ends, parts = {0}, segments(a, again)
+    for i, (equal, x, y) in enumerate(parts):
+        if equal:
+            ends = {p + len(x) for p in ends if b[p:p + len(x)] == x}
+        else:
+            following = parts[i + 1][1][0] if i + 1 < len(parts) else None
+            ends = {n for p in ends for n in range(p, min(len(b), p + max(len(x), len(y))) + 1)
+                    if (n == len(b) if following is None else b[n:n + 1] == (following,)) and allowed(x, y, b[p:n])}
+    return len(b) in ends
 
 
 def without(lines, value, store):
@@ -187,17 +305,22 @@ def without(lines, value, store):
 EXAMINED = "environment", "display", "implementation", "proven", "finding"
 
 
+def changes(a, b):
+    a, b = collections.Counter(a), collections.Counter(b)
+    return (a - b) + (b - a)
+
+
 def by_rules(rules, a, b):
     """The lines that rules explain, as an expression, and the class: the last one in EXAMINED
     of the rules that are needed, or empty if something is left. a and b are lists of lines."""
     for _, _, _, lines, rule, _ in rules:
-        if lines == "*" or lines == "order" and sorted(a) == sorted(b):
+        if lines == "*" or lines == "order" and sorted(a) == sorted(b) or lines.startswith("words ") and all(
+                re.fullmatch(lines[6:], word) for word in changes(" ".join(a).split(), " ".join(b).split())):
             return "(?!)", rule
-    rules = [r for r in rules if r[3] not in ("*", "order")]
+    rules = [r for r in rules if r[3] not in ("*", "order") and not r[3].startswith("words ")]
     explained = "|".join(r[3] for r in rules) or "(?!)"
     left = [[line for line in lines if not re.fullmatch(explained, line)] for lines in (a, b)]
-    changed = (collections.Counter(a) - collections.Counter(b)) + (collections.Counter(b) - collections.Counter(a))
-    needed = [r[4] for r in rules if any(re.fullmatch(r[3], line) for line in changed)]
+    needed = [r[4] for r in rules if any(re.fullmatch(r[3], line) for line in changes(a, b))]
     return explained, max(needed, key=EXAMINED.index) if needed and left[0] == left[1] else ""
 
 
@@ -225,66 +348,102 @@ def shapes(compared, store):
 
 
 PAIRS = "", "-2", "-3"
-CLOCK = "upstream-tick", "upstream-tock"  # see Recorder in run.py
+CLOCK = "-tick", "-tock"  # see Recorder in run.py
 
 
 def differences(out):
-    """[(kind, test, where, upstream, ori, class)] of all pairs of runs, each difference
-    once. The class is one of differences.tsv or
+    """[(kind, test, where, upstream, ori, class)] of all pairs of runs, each difference once, with
+    the worst of its classes. The class is one of differences.tsv or
       nondeterministic  another run of upstream differs there in the same way
       clock             likewise, but only a run in which the clock was forced
-      unclear           one differs there in another way
-      proven            another pair does not have the difference, which is only the mark of racy
-                        entries of an index: proofs.py shows that it depends on the clock
-      not repeated      another pair does not have the difference; the cause is not known
-    or empty, if it was in all pairs."""
+      proven            only the marks of racy entries of an index, which depend on the clock: both programs
+                        gave both results in their runs, and the same ones when the clock was forced
+      not repeated      another pair does not have the difference, or it is one in marks of racy entries
+                        without that proof; the cause is not known
+      unclear           another run of upstream differs there in another way
+    or empty, if it was in all pairs or in one with the same forced clock."""
     runs = {d.name: Run(d) for d in out.iterdir() if (d / "result.json").exists()}
-    pairs = [(runs["upstream" + n], runs["ori" + n]) for n in PAIRS if "upstream" + n in runs and "ori" + n in runs]
+    pairs = [(n, runs["upstream" + n], runs["ori" + n]) for n in (*PAIRS, *CLOCK) if "upstream" + n in runs and "ori" + n in runs]
+    upstream_runs = [r for n, r in runs.items() if n.startswith("upstream")]
     store = snapshot.Store(out.parents[1] / "contents")
 
     def compared(a, b):
-        return [((kind, str(test), where), x, y) for kind, test, where, x, y in compare_runs(a, b)]
-    all_pairs = [compared(*pair) for pair in pairs]
+        return [((kind, str(test), where), x, y) for kind, test, where, x, y in compare_runs(a, b, upstream_runs)]
+    all_pairs = {n: compared(a, b) for n, a, b in pairs}
+    keys = {n: {key for key, *_ in these} for n, these in all_pairs.items()}
+    all_shapes = {n: {shape(d, store) for d in these} for n, these in all_pairs.items()}
     rules = [r for r in examined() if fnmatch.fnmatch(out.name, r[0])]
-    found, known = [], set()
-    for (upstream, _), these in zip(pairs, all_pairs):
+    found, done = {}, {}
+
+    def marks(side, test, path, entries):
+        """For each entry whether it was marked as racy in the runs of a side."""
+        seen = {entry: set() for entry in entries}
+        for n, run in runs.items():
+            if n.startswith(side):
+                for line in text(run.value(test, path), store).splitlines():
+                    if (entry := RACY.sub("0", line)) in seen:
+                        seen[entry].add(line == entry)
+        return seen
+
+    for number, upstream, _ in pairs:
+        these = all_pairs[number]
+        forced = set(map(str, upstream.result.get("forced", ())))
+
         def others(names):
             lists = [compared(upstream, runs[n]) for n in names if n in runs and runs[n] is not upstream] if these else []
             return [{key: v for key, _, v in found} for found in lists], set().union(*(shapes(found, store) for found in lists))
-        (itself, varying), (forced, varying_forced) = others(["upstream" + n for n in PAIRS]), others(CLOCK)
+        (itself, varying), (clock, varying_clock) = (others(["upstream" + n for n in names]) for names in (PAIRS, CLOCK))
         balanced, objects = shapes(these, store), {}
         for key, a, b in these:
             kind, test, where = key
-            has_text = kind in ("state", "stdout", "stderr", "order")
-            if key in known or has_text and text(a, store) == text(b, store):
+            if done.get(key) == (a, b):
                 continue
-            matching = [r for r in rules if (re.fullmatch(r[1], kind) if r[1] != "*" else has_text) and re.fullmatch(r[2], where, re.S)]
+            done[key] = a, b
+            has_text = kind in ("state", "stdout", "stderr", "order")
+            if has_text and text(a, store) == text(b, store):
+                continue
+            matching = [r for r in rules if (re.fullmatch(r[1], kind) if r[1] != "*" else has_text)
+                        and re.fullmatch(r[2], plain(where), re.S)]
             lines, rule = by_rules(matching, *(text(v, store).splitlines() if has_text else [] for v in (a, b)))
             rest = without(lines, a, store), without(lines, b, store)
             only = shape((key, a, b), store)
 
             def same(runs, shapes):
-                return any(key in r and explained(rest[0], without(lines, r[key], store), rest[1]) for r in runs) \
+                values = [r[key] for r in runs if key in r]
+                return any(explained(rest[0], without(lines, v, store), rest[1]) if has_text else v == b for v in values) \
                     or only and only[0] in balanced & shapes
             if not rule:
-                if same(itself, varying):
+                repeated = all(key in keys[n] or only and only in all_shapes[n] for n in keys)
+                if kind == "state" and racy(*rest):
+                    entries = [RACY.sub("0", x) for x, y in zip(*rest) if x != y]
+                    seen = list(zip(*(marks(side, test, where, entries).values() for side in ("upstream", "ori"))))
+                    both, never = all(len(x) == len(y) == 2 for x, y in seen), any(x.isdisjoint(y) for x, y in seen)
+                    at_forced = [key in keys[n] for n in CLOCK if n in keys and test in map(str, runs["upstream" + n].result.get("forced", ()))]
+                    rule = "" if any(at_forced) else "proven" if both and at_forced \
+                        else "" if never else "not repeated"
+                elif same(itself, varying):
                     rule = "nondeterministic"
-                elif same(forced, varying_forced):
+                elif test not in forced and same(clock, varying_clock):
                     rule = "clock"
+                elif test in forced:
+                    rule = ""
                 elif any(key in r for r in itself):
                     rule = "unclear"
-                elif any(key not in {k for k, *_ in other} for other in all_pairs):
-                    rule = "proven" if kind == "state" and racy(*rest) else "not repeated"
+                elif not repeated:
+                    rule = "not repeated"
                 if m := OBJECT.match(where):
                     objects[m[1]] = rule
-            found.append((kind, test, where, a, b, rule))
+            if key not in found or CLASSES.index(rule) > CLASSES.index(found[key][-1]):
+                found[key] = kind, test, where, a, b, rule
         # The directories of such objects.
-        found = [(*d[:5], objects.get(d[2], d[5]) if d[5] in UNEXPLAINED else d[5]) for d in found]
-        known |= {key for key, *_ in these}
-    return found
+        for key in keys[number] & found.keys():
+            if found[key][-1] in UNEXPLAINED and key[2] in objects:
+                found[key] = *found[key][:-1], objects[key[2]]
+    return list(found.values())
 
 
 UNEXPLAINED = "", "unclear", "not repeated"
+CLASSES = *EXAMINED, "nondeterministic", "clock", "not repeated", "unclear", ""
 
 
 def is_open(found):
@@ -310,16 +469,20 @@ NORMALISED = {
                       "for the .keep file of git index-pack, and the random part of the name bitmap-ref-tips_XXXXXX. "
                       "Everywhere: that of the names .merge_file_XXXXXX, .merge_link_XXXXXX and git-blob-XXXXXX, and "
                       "the hash in the name of shared indexes, which contain stat data.",
+    "program-path": "A program in the directory of git's own ones is the same with or without the path: upstream's scripts "
+                    "find it with $PATH, ori has no such scripts.",
+    "trace-packet": "Lines of GIT_TRACE_PACKET that follow each other are shown one program after the other: a client and "
+                    "its server write at the same time.",
     "trace2-format": "The conversions in the field fmt of the events of messages: ori has %s for all of them.",
     "trace2-process": "Events of trace2: the names of sessions and processes contain times and process ids; they are "
                       "numbered. The lines of processes and threads that run at the same time come in any order; they "
                       "are shown one after the other.",
-    "tar": "Tar files in the trash directory are shown as the list of their members; times, owners and the files "
-           "for extended attributes of macOS (._*) are left out.",
-    "order": "Children that ran at the same time may start in any order.",
+    "tar": "Tar files in the trash directory are shown as the list of their members with everything in the headers.",
+    "order": "Two children may start in any order if they ran at the same time in a run of upstream, or in both orders "
+             "in different ones.",
     "trace2-place": "Names and numbers of source lines there; both programs name their own source.",
-    "zip": "Zip files that contain the time of the clock are shown as the list of their members with their contents, "
-           "indexes in their normal form.",
+    "zip": "Zip files are shown as the list of their members with everything in the directory and with their "
+           "contents, indexes in their normal form.",
 }
 TRACE = [
     (re.compile(r"^\d\d:\d\d:\d\d\.\d{6} [^\s|]+:\d+(?=\|)", re.M), "<time> <place>"),
@@ -336,6 +499,8 @@ TRACE = [
 IS_TRACE = re.compile(r'^\d\d:\d\d:\d\d\.\d{6} [^\s|]+:\d+[ |]|^\{"event":', re.M)
 
 
+PACKET = re.compile(r"(?:\d\d:\d\d:\d\d\.\d{6} \S+ +)?packet: +(\S+)[<>]")
+PACKETS = re.compile(rf"(?:^{PACKET.pattern.replace('(\\S+)', '\\S+')}.*\n)+", re.M)
 SESSION = re.compile(r"\d{8}T\d{6}\.\d{6}Z-[^-/\"]*-P[0-9a-f]{8}")
 
 
@@ -349,46 +514,77 @@ def by_process(value):
     return "".join(line for lines in groups.values() for line in lines)
 
 
+def decoded(data):
+    """Other bytes than UTF-8 become surrogates, which no text has."""
+    return snapshot.parse_index(data, [], {}) if data[:4] == b"DIRC" else data.decode(errors="surrogateescape")
+
+
 def members(data):
     """The members of the zip file in the data, which may have a text before it."""
     start, out = data.index(b"PK\3\4"), io.BytesIO()
     out.write(data[start:])
     with zipfile.ZipFile(out) as z:
-        parts = [(i, z.read(i)) for i in z.infolist()]
-    shown = [f"== {i.filename} {i.external_attr >> 16:o}\n"
-             f"{snapshot.parse_index(d, [], {}) if d[:4] == b'DIRC' else d.decode(errors='backslashreplace')}" for i, d in parts]
-    return data[:start].decode(errors="backslashreplace") + "\n".join(shown)
+        parts, comment = [(i, z.read(i)) for i in z.infolist()], z.comment
+    shown = [f"== {i.filename} mode {i.external_attr >> 16:o} attributes {i.external_attr & 0xffff:x} {i.internal_attr:x} "
+             f"time {i.date_time} method {i.compress_type} flags {i.flag_bits:x} versions {i.create_system} {i.create_version} "
+             f"{i.extract_version} extra {i.extra.hex()} comment {i.comment!r}\n{decoded(d)}" for i, d in parts]
+    return "\n".join([decoded(data[:start]) + f"zip comment {comment!r}", *shown])
+
+
+def archive(data):
+    """The members of a tar file."""
+    with tarfile.open(fileobj=io.BytesIO(data)) as t:
+        parts = [(i, t.extractfile(i).read() if i.isreg() else b"") for i in t]
+        common = t.pax_headers
+    return "\n".join([f"tar {len(data)} bytes {sorted(common.items())}",
+                      *(f"== {i.name} type {i.type!r} mode {i.mode:o} time {i.mtime} owner {i.uid} {i.gid} {i.uname} {i.gname} "
+                        f"device {i.devmajor} {i.devminor} link {i.linkname} {sorted(i.pax_headers.items())}\n{decoded(d)}"
+                        for i, d in parts)])
 
 
 def packets(data):
-    """The lines of the protocol with successive parts of a side band put together, or None."""
-    out, position, band = [], 0, None
+    """The packets of the protocol, or None. Each begins a line with "= ", the lines that it has after
+    that begin with "+ ", and those without contents are "# 0000" etc. Successive parts of
+    a side band are put together."""
+    out, position = [], 0
     while position < len(data):
         if not re.fullmatch(rb"[0-9a-f]{4}", header := data[position:position + 4]):
             return None
         size = int(header, 16)
         if size < 4:
-            out.append(header)
+            out.append((None, f"# {header.decode()}"))
         elif position + size > len(data):
             return None
         else:
             line = data[position + 4:position + size]
-            if band and line[:1] == band:
-                out[-1] += line[1:]
+            band = line[:1] if len(line) > 1 and line[0] in (1, 2) else b""
+            if band and out and out[-1][0] == band:
+                out[-1] = band, out[-1][1] + line[1:]
             else:
-                out.append(line)
-        band = line[:1] if size > 4 and line[0] in (1, 2) else None
+                out.append((band, line))
         position += max(size, 4)
-    return b"\n".join(out)
+    return "\n".join(shown if band is None else "= " + readable(shown).replace("\n", "\n+ ")
+                     for band, shown in out)
 
 
-def archive(data):
-    """The members of a tar file, without their times and owners."""
-    with tarfile.open(fileobj=io.BytesIO(data)) as t:
-        parts = [(i, t.extractfile(i).read() if i.isreg() else i.linkname.encode()) for i in t]
-    return "\n".join(f"== {i.name} {i.type.decode()} {i.mode:o}\n"
-                     f"{snapshot.parse_index(d, [], {}) if d[:4] == b'DIRC' else d.decode(errors='backslashreplace')}"
-                     for i, d in parts if not i.name.rpartition("/")[2].startswith("._"))
+def readable(value, is_file=False):
+    if b"PK\3\4" in value and b"PK\5\6" in value:
+        try:
+            return members(value)
+        except (zipfile.BadZipFile, ValueError, OSError):
+            pass
+    if value[257:262] == b"ustar" and is_file:
+        try:
+            return archive(value)
+        except (tarfile.TarError, EOFError):
+            pass
+    value = RANDOM.sub("<>", value.decode(errors="surrogateescape"))
+    value = PACKETS.sub(lambda m: "".join(sorted(m[0].splitlines(keepends=True), key=lambda line: PACKET.match(line)[1])), value)
+    if IS_TRACE.search(value):
+        for pattern, replacement in TRACE:
+            value = pattern.sub(replacement, value)
+        value = by_process(value)
+    return value
 
 
 def text(value, store):
@@ -397,24 +593,8 @@ def text(value, store):
         head, value = f"{m[1]} {m[3]}\n", store.get(m[2])
     if not isinstance(value, bytes):
         return str(value)
-    if (found := packets(value)) is not None:
-        value = found
-    if b"PK\3\4" in value and b"PK\5\6" in value:
-        try:
-            return head + members(value)
-        except (zipfile.BadZipFile, ValueError, OSError):
-            pass
-    if value[257:262] == b"ustar" and head.startswith("file "):
-        try:
-            return head + archive(value)
-        except (tarfile.TarError, EOFError):
-            pass
-    value = RANDOM.sub("<>", value.decode(errors="backslashreplace"))
-    if IS_TRACE.search(value):
-        for pattern, replacement in TRACE:
-            value = pattern.sub(replacement, value)
-        value = by_process(value)
-    return head + value
+    found = packets(value) if value else None
+    return head + (readable(value, head.startswith("file ")) if found is None else found)
 
 
 def show(difference, store, verbose):
@@ -481,6 +661,7 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("scripts", nargs="*")
     a = ap.parse_args()
+    sys.stdout.reconfigure(errors="backslashreplace")
     base = WORK / "state" / a.label
     store = snapshot.Store(base / "contents")
     if a.summary:

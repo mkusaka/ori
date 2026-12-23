@@ -162,8 +162,8 @@ def run_script(script, base, lane, timeout):
         if not compare.is_open(compare.differences(out)):
             break
     tests = {int(d[1]) for d in compare.differences(out) if d[-1] in compare.UNEXPLAINED and d[1].isdigit()}
-    for name in compare.CLOCK if tests else ():
-        run_one(script, base / "programs/upstream", lane, directory, out / name, 5 * timeout, name.split("-")[1], tests)
+    for clock in compare.CLOCK if tests else ():
+        run_one(script, base / "programs/upstream", lane, directory, out / ("upstream" + clock), 5 * timeout, clock[1:], tests)
     (out / "done").touch()
     return script, compare.differences(out)
 
