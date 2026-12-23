@@ -2,14 +2,15 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    apply, archive, branch, bugreport, cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker,
-    column, commit, commit_graph, commit_tree, config, count_objects, credential, credential_cache,
+    apply, archive, bisect, branch, bugreport, cat_file, check_mailmap, check_ref_format, checkout_index,
+    checkout_worker, column, commit, commit_graph, commit_tree, config, count_objects, credential, credential_cache,
     credential_cache_daemon, credential_store, diagnose, diff, diff_files, diff_index, diff_tree, for_each_ref, fsck,
     fsmonitor_daemon, get_tar_commit_id, grep, hash_object, hook, index_pack, init_db, interpret_trailers, log,
-    ls_files, ls_tree, mailinfo, mailsplit, merge_base, mktag, mktree, multi_pack_index, name_rev, notes, pack_objects,
-    pack_redundant, pack_refs, patch_id, prune, prune_packed, read_tree, reflog, refs, replace, rev_list, rev_parse,
-    shortlog, show_index, show_ref, stripspace, symbolic_ref, tag, unpack_file, unpack_objects, update_index,
-    update_ref, update_server_info, upload_archive, url_parse, var, verify_commit, verify_pack, verify_tag, write_tree,
+    ls_files, ls_tree, mailinfo, mailsplit, merge_base, merge_ours, mktag, mktree, multi_pack_index, name_rev, notes,
+    pack_objects, pack_redundant, pack_refs, patch_id, prune, prune_packed, read_tree, reflog, refs, replace, rev_list,
+    rev_parse, shortlog, show_index, show_ref, stripspace, symbolic_ref, tag, unpack_file, unpack_objects,
+    update_index, update_ref, update_server_info, upload_archive, url_parse, var, verify_commit, verify_pack,
+    verify_tag, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -397,7 +398,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("apply", Some(apply::cmd_apply), RUN_SETUP_GENTLY),
     cmd("archive", Some(archive::cmd_archive), RUN_SETUP_GENTLY),
     cmd("backfill", None, RUN_SETUP),
-    cmd("bisect", None, RUN_SETUP),
+    cmd("bisect", Some(bisect::cmd_bisect), RUN_SETUP),
     cmd("blame", None, RUN_SETUP),
     cmd("branch", Some(branch::cmd_branch), RUN_SETUP | DELAY_PAGER_CONFIG),
     cmd("bugreport", Some(bugreport::cmd_bugreport), RUN_SETUP_GENTLY),
@@ -467,7 +468,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("merge-base", Some(merge_base::cmd_merge_base), RUN_SETUP),
     cmd("merge-file", None, RUN_SETUP_GENTLY),
     cmd("merge-index", None, RUN_SETUP | NO_PARSEOPT),
-    cmd("merge-ours", None, RUN_SETUP | NO_PARSEOPT),
+    cmd("merge-ours", Some(merge_ours::cmd_merge_ours), RUN_SETUP | NO_PARSEOPT),
     cmd("merge-recursive", None, RUN_SETUP | NEED_WORK_TREE | NO_PARSEOPT),
     cmd("merge-recursive-ours", None, RUN_SETUP | NEED_WORK_TREE | NO_PARSEOPT),
     cmd("merge-recursive-theirs", None, RUN_SETUP | NEED_WORK_TREE | NO_PARSEOPT),

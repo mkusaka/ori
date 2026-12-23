@@ -2,6 +2,7 @@
 
 pub mod apply;
 pub mod archive;
+pub mod bisect;
 pub mod branch;
 pub mod bugreport;
 pub mod cat_file;
@@ -40,6 +41,7 @@ pub mod ls_tree;
 pub mod mailinfo;
 pub mod mailsplit;
 pub mod merge_base;
+pub mod merge_ours;
 pub mod mktag;
 pub mod mktree;
 pub mod multi_pack_index;
