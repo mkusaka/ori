@@ -77,3 +77,6 @@ GIT_COMMITTER_NAME= git replay --onto main main..topic1; echo "= $?"
 echo x >.git/refs/heads/topic1.lock; git replay --onto main main..topic1 2>&1 | sed 's/^/| /'; git log --format=%s topic1
 git config i18n.commitEncoding ISO-8859-1; .git/on topic1; printf 'caf\351\n' >m; git commit -q --allow-empty -F m; git replay --onto main main..topic1; git cat-file commit topic1
 git config i18n.logOutputEncoding ISO-8859-1; git replay --onto main main..topic1; git cat-file commit topic1
+known: chmod -R a-w .git/objects; git replay --advance twin topic1~1..topic1; echo "= $?"; chmod -R u+w .git/objects
+known: chmod -R a-w .git/objects; git replay --onto twin --ref refs/heads/new topic1~1..topic1; echo "= $?"; chmod -R u+w .git/objects
+chmod -R a-w .git/objects; git replay --onto twin topic1~1..topic1; echo "= $?"; chmod -R u+w .git/objects; git for-each-ref

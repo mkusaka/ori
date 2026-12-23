@@ -460,3 +460,4 @@ builtin/submodule--helper.c	gitcore::builtin::submodule_helper	ported
 git-submodule.sh	gitcore::builtin::submodule	ported (built in; unquoted options are split into words but not globbed)
 builtin/worktree.c	gitcore::builtin::worktree	ported
 builtin/sparse-checkout.c	gitcore::builtin::sparse_checkout	ported
+builtin/history.c	gitcore::builtin::history	ported (history split needs add-patch.c, its run_add_p_index() is a placeholder)
