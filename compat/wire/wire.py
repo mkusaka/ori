@@ -189,8 +189,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def handle_one(self):
         body = self.body()
         plain = gzip.decompress(body) if self.headers.get("Content-Encoding") == "gzip" else body
-        wanted = ("Host", "Content-Length")  # the port, and how well the body was compressed
-        headers = "".join(f"  {k}: {v}\n" for k, v in self.headers.items() if k not in wanted)
+        left_out = ["Host", "Content-Length"]  # the port, and how well the body was compressed
+        if "/objects/" in self.path and not self.path.endswith("/info/packs"):
+            # The walker runs several requests at a time, and each handle of curl keeps what it had:
+            # with upstream, too, it differs from run to run which of them have it.
+            left_out.append("Accept-Encoding")
+        headers = "".join(f"  {k}: {v}\n" for k, v in self.headers.items() if k not in left_out)
         with self.server.lock, open(self.server.top + "/web.log", "a") as log:
             log.write(f"{self.command} {re.sub('^http://[^/]*', 'PROXY ', self.path)}\n{headers}")
             if plain:
