@@ -1,0 +1,94 @@
+git fsck --no-references
+git fsck --no-references --unreachable
+git fsck --no-references --no-dangling
+git fsck --no-references --tags
+git fsck --no-references --root
+git fsck --no-references --tags --root --unreachable
+git fsck --no-references --verbose 2>&1 | sort
+git fsck --no-references --strict
+git fsck --no-references --no-full
+git fsck --no-references --connectivity-only
+git fsck --no-references --connectivity-only --unreachable
+git fsck --no-references --connectivity-only --no-dangling
+git fsck --no-references --lost-found && ls -R .git/lost-found && cat .git/lost-found/*/*
+git fsck --no-references --lost-found --no-dangling
+git fsck --no-references --name-objects --unreachable
+git fsck --no-references --no-reflogs
+git fsck --no-references --no-reflogs --unreachable
+git fsck --no-references --progress
+git fsck --no-references --cache HEAD
+git fsck --no-references HEAD~1
+git fsck --no-references --unreachable side
+git fsck --no-references nope
+git fsck --no-references nope HEAD
+git fsck --no-references $(cat blob) $(cat tree)
+git fsck -h
+git fsck --bogus
+git fsck-objects --no-references
+cd d && git fsck --no-references
+cd packed && git fsck --no-references
+cd packed && git fsck --no-references --no-full
+cd packed && git fsck --no-references --connectivity-only --unreachable
+cd packed && git fsck --no-references --progress 2>&1 | tr '\r' '\n' | tail -1
+cd s256 && git fsck --no-references --unreachable --tags --root
+cd s256 && git fsck --no-references --lost-found --strict
+. ./lib; drop $(cat blob); git fsck --no-references
+. ./lib; drop $(cat blob); git fsck --no-references --name-objects
+. ./lib; drop $(cat blob); git fsck --no-references --connectivity-only
+. ./lib; drop $(cat blob); git fsck --no-references --connectivity-only --name-objects
+. ./lib; drop $(cat blob); git fsck --no-references --verbose 2>&1 | sort
+. ./lib; drop $(cat tree); git fsck --no-references --name-objects
+. ./lib; drop $(cat oid.v1); git fsck --no-references --name-objects
+. ./lib; drop $(cat commit); git fsck --no-references
+. ./lib; drop $(cat commit); git fsck --no-references --name-objects --no-reflogs
+. ./lib; drop $(cat tag); git fsck --no-references
+. ./lib; drop $(cat oid.HEADd); git fsck --no-references --lost-found
+. ./lib; spoil $(cat blob); git fsck --no-references
+. ./lib; spoil $(cat tree); git fsck --no-references
+. ./lib; spoil $(cat commit); git fsck --no-references
+. ./lib; swap $(cat blob) $(cat oid.HEADc.up); git fsck --no-references
+. ./lib; swap $(cat blob) $(cat tree); git fsck --no-references
+. ./lib; swap $(cat blob) $(cat oid.HEADc.up); git fsck --no-references --connectivity-only
+. ./lib; echo junk >.git/objects/00garbage; mkdir -p .git/objects/11; echo x >.git/objects/11/junk; git fsck --no-references
+. ./lib; bad_commit | git hash-object -t commit -w --stdin --literally >/dev/null; git fsck --no-references
+. ./lib; bad_commit | git hash-object -t commit -w --stdin --literally >/dev/null; git fsck --no-references --strict
+. ./lib; bad_commit | git hash-object -t commit -w --stdin --literally >/dev/null; git -c fsck.missingEmail=ignore -c fsck.badTimezone=warn fsck --no-references
+. ./lib; o=$(bad_commit | git hash-object -t commit -w --stdin --literally); echo $o >skip; git -c fsck.skipList=skip fsck --no-references
+. ./lib; o=$(bad_tree | git hash-object -t tree -w --stdin --literally); echo $o; git fsck --no-references
+. ./lib; o=$(bad_tree | git hash-object -t tree -w --stdin --literally); echo $o; git fsck --no-references --strict
+. ./lib; o=$(bad_tree | git hash-object -t tree -w --stdin --literally); git update-ref refs/tags/t $o; git fsck --no-references --name-objects
+. ./lib; bad_tag | git hash-object -t tag -w --stdin --literally; git fsck --no-references
+. ./lib; bad_tag | git hash-object -t tag -w --stdin --literally; git fsck --no-references --tags --strict
+. ./lib; wrong_type | git hash-object -t tag -w --stdin --literally >o; echo $(cat o) >.git/refs/tags/wrong; git fsck --no-references
+. ./lib; wrong_type | git hash-object -t tag -w --stdin --literally >o; echo $(cat o) >.git/refs/tags/wrong; git fsck --no-references --connectivity-only
+git -c fsck.bogus=error fsck --no-references
+git -c fsck.missingEmail=bogus fsck --no-references
+git -c fsck.nulInHeader=warn fsck --no-references
+git -c fsck.skipList=missing fsck --no-references
+cat tree >.git/refs/heads/tree; git fsck --no-references
+echo 1234567890123456789012345678901234567890 >.git/refs/heads/gone; git fsck --no-references
+echo garbage >.git/refs/heads/junk; git fsck --no-references
+echo 'ref: refs/heads/none' >.git/HEAD; git fsck --no-references
+echo 'ref: refs/heads/none' >.git/HEAD; rm -r .git/refs/heads/* .git/refs/tags/* .git/packed-refs; git fsck --no-references --unreachable
+cat tree >.git/HEAD; git fsck --no-references
+o=1234567890123456789012345678901234567890; echo "$o $(cat commit) A <a@b> 1112911993 +0000	x" >>.git/logs/HEAD; git fsck --no-references
+o=1234567890123456789012345678901234567890; echo "$o $(cat commit) A <a@b> 99999999999 +0000	x" >>.git/logs/HEAD; git fsck --no-references
+echo junk >.git/index; git fsck --no-references
+printf x >>.git/index; git fsck --no-references
+rm .git/index; git fsck --no-references
+. ./lib; o=$(cat oid.dbin); git update-ref -d refs/heads/other; drop $o; git fsck --no-references --name-objects
+cp index.absent .git/index; git fsck --no-references --name-objects
+cp index.unmerged .git/index; git fsck --no-references --name-objects --unreachable
+cp index.resolved .git/index; git fsck --no-references --name-objects --unreachable
+cd wt && git fsck --no-references --name-objects --unreachable
+. ./lib; echo $(cat oid.side) >.git/worktrees/wt/HEAD; drop $(cat oid.side); git fsck --no-references
+echo 1234567890123456789012345678901234567890 >.git/worktrees/wt/HEAD; git fsck --no-references
+. ./lib; drop $(cat blob); echo ../../s2/.git/objects >.git/objects/info/alternates; git fsck --no-references; git fsck --no-references --no-full
+git config extensions.partialClone origin; git config core.repositoryFormatVersion 1; . ./lib; drop $(cat blob); git fsck --no-references
+git -c core.sparseCheckout=true fsck --no-references
+cd bad && git fsck --no-references
+cd bad && git fsck --no-references --strict
+cd bad && git -c fsck.gitmodulesUrl=warn fsck --no-references
+cd packed && f=$(ls .git/objects/pack/*.pack) && chmod +w $f && printf xxxx | dd of=$f bs=1 seek=100 conv=notrunc 2>/dev/null; git fsck --no-references
+cd packed && f=$(ls .git/objects/pack/*.idx) && chmod +w $f && printf xxxx | dd of=$f bs=1 seek=1100 conv=notrunc 2>/dev/null; git fsck --no-references
+cd packed && rm .git/objects/pack/*.idx; git fsck --no-references

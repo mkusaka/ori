@@ -1,0 +1,35 @@
+git hash-object a.txt b.crlf d/bin link
+git hash-object -w a.txt new && ls .git/objects | wc -l
+echo new >new && git hash-object -w new && git cat-file -p $(git hash-object new)
+echo stdin | git hash-object --stdin
+echo stdin | git hash-object --stdin a.txt
+git hash-object --stdin --stdin <a.txt
+printf 'a.txt\nd/bin\n"d/e/f"\n' | git hash-object --stdin-paths
+printf 'a.txt\nmissing\n' | git hash-object --stdin-paths
+printf '"bad\n' | git hash-object --stdin-paths
+echo a.txt | git hash-object --stdin-paths --stdin
+echo a.txt | git hash-object --stdin-paths b.crlf
+echo a.txt | git hash-object --stdin-paths --path=x
+git hash-object --path=x.crlf --no-filters b.crlf
+printf 'q\r\n' | git hash-object --stdin --path=z.crlf
+printf 'q\r\n' | git hash-object --stdin --path=z.txt
+cd d && printf 'q\r\n' | git hash-object --stdin --path=z.crlf && git hash-object ../b.crlf e/f
+git hash-object --no-filters b.crlf
+git hash-object -t tree /dev/null
+git hash-object -t commit a.txt
+git hash-object -t tag tagtext
+git hash-object -t tag a.txt
+git hash-object -t tree a.txt
+git hash-object -t bogus a.txt
+git hash-object --literally -t bogus a.txt
+git hash-object --literally -t commit a.txt
+git hash-object -w --literally -t commit a.txt
+git hash-object missing
+git hash-object d
+git hash-object
+git hash-object -h
+git hash-object -w c.up s256/a.txt
+cd empty && GIT_CEILING_DIRECTORIES=$PWD/.. git hash-object ../a.txt
+cd / && echo x | git hash-object --stdin && echo x | git hash-object -w --stdin
+cd s256 && git hash-object -w a.txt b.crlf link && git hash-object -t tag tagtext && echo n | git hash-object -w --stdin
+GIT_DEFAULT_HASH=sha256 GIT_DIR=/nonexistent git hash-object a.txt

@@ -300,3 +300,20 @@ builtin/log.c	gitcore::builtin::log	ported
 builtin/shortlog.c	gitcore::shortlog, gitcore::builtin::shortlog	ported
 range-diff.c	gitcore::range_diff	partial (show_range_diff waits for parse_git_diff_header of apply.c)
 builtin/write-tree.c	gitcore::builtin::write_tree	ported
+builtin/cat-file.c	gitcore::builtin::cat_file	partial (remote-object-info waits for transport.c)
+builtin/hash-object.c	gitcore::builtin::hash_object	ported
+builtin/ls-tree.c	gitcore::builtin::ls_tree	ported
+builtin/mktag.c	gitcore::builtin::mktag	ported
+builtin/mktree.c	gitcore::builtin::mktree	ported
+builtin/unpack-file.c	gitcore::builtin::unpack_file	ported
+builtin/check-mailmap.c	gitcore::builtin::check_mailmap	ported
+builtin/commit-tree.c	gitcore::builtin::commit_tree	ported
+builtin/count-objects.c	gitcore::builtin::count_objects	ported
+builtin/merge-base.c	gitcore::builtin::merge_base	ported
+builtin/name-rev.c	gitcore::builtin::name_rev	partial (format-rev waits for pretty.c)
+builtin/patch-id.c	gitcore::builtin::patch_id	ported
+builtin/var.c	gitcore::builtin::var	ported
+builtin/verify-commit.c	gitcore::builtin::verify_commit	ported
+builtin/verify-tag.c	gitcore::builtin::verify_tag	partial (--format waits for ref-filter.c)
+builtin/replace.c	gitcore::builtin::replace	ported
+builtin/fsck.c	gitcore::builtin::fsck	ported

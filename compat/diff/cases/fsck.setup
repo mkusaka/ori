@@ -1,0 +1,32 @@
+. "$CASES/objects.setup"
+echo 'dangling blob' | git hash-object -w --stdin
+git commit-tree -m 'dangling commit' -p HEAD $(git mktree <ls)
+printf '100644 blob %s\tonly\n' $(echo unreachable | git hash-object -w --stdin) | git mktree
+git tag -a -m gone gone HEAD && git tag -d gone
+git checkout -q -b conflict HEAD~1 && echo c >>a.txt && git commit -q -a -m c
+git merge -q main || :
+echo solved >a.txt && git add a.txt && cp .git/index index.resolved
+git reset -q --hard && git checkout -q main && git branch -q -D conflict
+git worktree add -q --detach wt side
+git clone -q -s . s2 && (cd s2 && git repack -q -a -d)
+cat >lib <<'X'
+path () { echo .git/objects/$(echo $1 | cut -c1-2)/$(echo $1 | cut -c3-); }
+drop () { rm -f $(path $1); }
+spoil () { chmod +w $(path $1); echo junk >$(path $1); }
+swap () { chmod +w $(path $1); cp $(path $2) $(path $1); }
+bad_commit () { printf 'tree %s\nauthor A 1 +0000\ncommitter C <c@d> 1 +bad\n\nx\n' $(cat tree); }
+bad_tree () { printf '40000 .git\0'; printf 'aaaaaaaaaaaaaaaaaaaa100644 .git\0'; printf 'bbbbbbbbbbbbbbbbbbbb0100644 a\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0'; }
+bad_tag () { printf 'object %s\ntype commit\ntag a b\ntagger x\n\nm\n' $(cat commit); }
+wrong_type () { printf 'object %s\ntype blob\ntag w\ntagger A <a@b> 1 +0000\n\nm\n' $(cat commit); }
+X
+git init -q -b main bad
+(
+	cd bad
+	printf '[submodule "../x"]\n\tpath = -p\n\turl = -u\n' >.gitmodules
+	printf '%05000d\n' 1 >.gitattributes
+	git add . && git commit -q -m bad
+)
+[ -f index.resolved ] && [ -d wt ]
+# fsck starts commands to verify these, which are compared on their own.
+git config --global core.commitGraph false
+git config --global core.multiPackIndex false

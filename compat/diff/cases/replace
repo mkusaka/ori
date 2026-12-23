@@ -1,0 +1,70 @@
+git replace $(cat oid.side) HEAD && git replace && git replace -l --format=medium && git replace -l --format=long
+git replace HEAD side && git replace HEAD side
+git replace HEAD side && git replace -f HEAD other && git replace --format=long
+git replace HEAD side && git replace -d HEAD && git replace -d HEAD
+git replace HEAD side && git replace -d nope HEAD side
+git replace HEAD $(cat blob)
+git replace -f HEAD $(cat blob) && git replace --format=long
+git replace nope HEAD
+git replace HEAD nope
+git replace HEAD
+git replace a b c
+git replace HEAD side && git replace -l 'nope*' && git replace -l "$(cut -c1-4 commit)*" && git replace '*'
+git replace -l a b
+git replace -l --format=bogus
+git replace --format=short
+git replace --format= -l
+git replace --format=long HEAD side
+git replace -d
+git replace -f -d HEAD
+git replace -f -l
+git replace --raw HEAD side
+git replace -l -d
+git replace -h
+git replace --bogus
+git replace --graft HEAD && git replace --format=long && git cat-file commit HEAD
+git replace --graft HEAD other side && git cat-file commit HEAD
+git replace --graft HEAD HEAD~1 side
+git replace --graft HEAD nope
+git replace --graft HEAD $(cat tree)
+git replace --graft $(cat tree)
+git replace --graft nope
+git replace -g
+git replace --graft HEAD && git replace --graft HEAD other
+git replace --graft HEAD && git replace -f --graft HEAD other && git cat-file commit HEAD
+git replace --graft v1 other && git replace --format=long
+git replace --graft signed && git replace --format=medium
+git replace --graft signed other && git cat-file commit signed
+git replace --graft tagmerge other
+git replace --graft tagmerge other side~1
+git replace --graft tagmerge v1 && git cat-file commit tagmerge
+GIT_EDITOR='sed -i.bak s/side/edited/' git replace --edit side && git cat-file commit side && rm .git/REPLACE_EDITOBJ.bak
+GIT_EDITOR='sed -i.bak s/a.txt/zz.txt/' git replace --edit HEAD^{tree} && git ls-tree HEAD
+GIT_EDITOR='sed -i.bak s/blob/bogus/' git replace --edit HEAD^{tree}
+GIT_EDITOR='sed -i.bak s/one/ONE/' git replace --edit HEAD:a.txt && git cat-file blob HEAD:a.txt
+GIT_EDITOR='sed -i.bak s/annotated/x/' git replace --edit v1 && git cat-file tag v1
+GIT_EDITOR='sed -i.bak s/^author.*//' git replace --edit side
+GIT_EDITOR=: git replace --edit side
+GIT_EDITOR=false git replace --edit side
+GIT_EDITOR='echo x >' git replace --edit side
+GIT_EDITOR=: git replace --edit --raw HEAD^{tree}
+GIT_EDITOR='printf x >>' git replace --edit --raw HEAD^{tree}
+GIT_EDITOR='printf x >>' git replace --edit --raw HEAD:a.txt && git cat-file blob HEAD:a.txt
+GIT_EDITOR='printf x >>' git replace --edit HEAD:a.txt && GIT_EDITOR='printf y >>' git replace --edit HEAD:a.txt
+GIT_EDITOR='printf x >>' git replace --edit HEAD:a.txt && GIT_EDITOR='printf y >>' git replace -f --edit HEAD:a.txt && git cat-file blob HEAD:a.txt
+git replace --edit
+git replace --edit nope
+git replace --edit 1234567890123456789012345678901234567890
+git replace --convert-graft-file
+git replace --convert-graft-file x
+echo "$(cat commit) $(cat oid.other)" >.git/info/grafts && git replace --convert-graft-file && git replace --format=medium && ls .git/info
+{ echo '# comment'; echo; cat commit; } >.git/info/grafts && git replace --convert-graft-file && git replace && git cat-file commit HEAD
+{ cat commit; echo "$(cat oid.side) 1234567890123456789012345678901234567890"; } >.git/info/grafts && git replace --convert-graft-file
+echo "$(cat commit) $(cat oid.HEAD1) $(cat oid.side)" >.git/info/grafts && git replace --convert-graft-file
+echo "$(cat commit)" >.git/info/grafts && git cat-file -t HEAD && git merge-base HEAD side
+echo "$(cat commit)" >.git/info/grafts && git replace HEAD side && git replace --convert-graft-file
+echo "$(cat commit)" >.git/info/grafts && git replace HEAD side && git replace -f --convert-graft-file
+echo "bogus line" >.git/info/grafts && git replace --convert-graft-file
+GIT_REPLACE_REF_BASE=refs/other/ git replace HEAD side && GIT_REPLACE_REF_BASE=refs/other/ git replace && git replace
+cd s256 && git replace HEAD side && git replace --format=long && git replace -d HEAD && git replace --graft HEAD other && git cat-file commit HEAD
+cd s256 && GIT_EDITOR='sed -i.bak s/a.txt/zz.txt/' git replace --edit HEAD^{tree} && git ls-tree HEAD
