@@ -122,7 +122,10 @@ impl Pair {
         fs::create_dir(pair.root.join("theirs")).unwrap();
         let format = format!("--ref-format={format}");
         let git = |args: &[&str]| {
-            let outcome = pair.run_side("theirs", &[&["git"], args].concat(), "", &[]);
+            // No maintenance in the background, whose lock file would come and
+            // go while the repository is copied.
+            let env = [("GIT_CONFIG_PARAMETERS", "'maintenance.auto=false'")];
+            let outcome = pair.run_side("theirs", &[&["git"], args].concat(), "", &env);
             assert_eq!(outcome.code, Some(0), "{args:?} {outcome:?}");
             outcome.out.trim_end().to_owned()
         };
