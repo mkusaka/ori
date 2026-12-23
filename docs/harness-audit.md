@@ -92,6 +92,7 @@ Changes of cases that had shown a difference:
 | --- | --- | --- |
 | `report.py` ended with 0 whatever it found | Fixed: 1 for "different", "unsupported", "not-run" and problems | report: all 14 defects ended with 0 before |
 | Timeouts, bail-outs, scripts that fail without a failed test, known breakages without a result, tests unknown to upstream | Were not shown. Now "problem" lines. In cand3: t1092 timed out in every lane, t1517 has 31 known breakages without a result | report |
+| `t1517`, 13 tests in each lane that do not run with ori | They are second copies. The script makes its tests for each program in the exec path, without the suffix; upstream's build directory has ten scripts twice, as `git-submodule` and `git-submodule.sh`. ori is tested as installed, where each is there once, and passes that one test. They stay in the denominator as "not run" | - |
 | Classes "environment", "display" | Narrow, listed test by test in `differences.tsv` | report |
 | `--update` | Replaces results; now listed as "again" | - |
 | A machine without processes left (24 December, 05:09 to 05:22) | Not noticed: tests that expect a failure pass, two sides fail alike. `compat/exhaustion.py` records the number; scripts that ran at more than 80 % of a limit, or without a record, are now a "problem". Runs made before have no record and so get one, too | report: 7 cases |
