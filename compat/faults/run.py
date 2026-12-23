@@ -124,10 +124,32 @@ SCENARIOS = {
                            "commit-graph write --reachable --split=replace --expire-time=now", ()),
     "server-info": (BASE + "git repack -q -a -d\n", "update-server-info --force", ()),
     "index-pack": (BASE + "git init -q --bare new.git\n", "--git-dir=new.git fetch -q --keep . refs/heads/*:refs/heads/*", ("new.git",)),
+    "push-keep": (OTHER + "git -C other.git config receive.unpackLimit 1; git fetch -q; git rebase -q --autostash origin/main; git commit -q -a -m three\n",
+                  "push -q origin main", ("other.git",)),
+    "fetch-large": (OTHER + "git clone -q other.git w; (cd w && seq 1 3000 >large && git add large && git commit -q -m large && git push -q origin main); rm -rf w\n",
+                    "-c core.bigFileThreshold=1k -c core.fsyncMethod=batch fetch -q", ("other.git",)),
+    "hash-object": (BASE, "-c core.fsync=all -c core.fsyncMethod=batch hash-object -w f3", ()),
+    "fsync-object-files": (BASE + "git config core.createObject rename\n", "-c core.fsyncObjectFiles=true commit -q -a -m three", ()),
+    "symlink-ref": (BASE, "-c core.preferSymlinkRefs=true symbolic-ref -m moved HEAD refs/heads/side", ()),
+    # Empty directories are in the way of the new names.
+    "directories": (BASE + "mkdir -p .git/refs/heads/a/b .git/refs/heads/topic/x .git/logs/refs/heads/a/b .git/logs/refs/heads/topic/x 2>/dev/null || :\n", "update-ref --stdin", ()),
+    "rename-over-directories": (BASE + "mkdir -p .git/refs/heads/topic/x .git/logs/refs/heads/topic/x 2>/dev/null || :\n", "branch -m side topic", ()),
+    "delete-nested": (BASE + "git branch x/y/z; git pack-refs --all; git branch -f x/y/z main~1\n", "branch -q -D x/y/z", ()),
+    "prune-temporary": (BASE + "for r in .git/objects .git/objects/pack; do mkdir -p $r; echo x >$r/tmp_obj_x; done; mkdir .git/objects/tmp_objdir-x; echo x >.git/objects/tmp_objdir-x/y\n"
+                        "find .git/objects -name 'tmp*' -exec touch -t 200001010000 {} +\n", "prune", ()),
+    "stale-table": (BASE + "for t in .git/reftable/*.ref; do cp $t .git/reftable/0x0000000000ff-0x0000000000ff-01234567.ref; break; done 2>/dev/null || :\n", "pack-refs --all", ()),
+    "gc-garbage": (BASE + "git config gc.auto 1; git repack -q -d; for i in 1 2 3; do echo $i | git hash-object -w --stdin; done >/dev/null; "
+               "echo >.git/objects/pack/tmp_pack_x; echo >.git/objects/pack/pack-1.bitmap\n", "gc -q --prune=now", ()),
+    "repack-midx-chain": (BASE + "git repack -q -d; git multi-pack-index write --bitmap; git commit -q -a -m three\n",
+                          "repack -q -d --geometric=2 --write-midx=incremental --write-bitmap-index", ()),
+    "midx-unchain": (BASE + "git repack -q -d; git multi-pack-index write --incremental --bitmap; git commit -q -a -m three; git repack -q -d\n",
+                     "multi-pack-index write --bitmap", ()),
+    "remerge-diff": (BASE + "git commit -q -a -m three; git merge -q -s ours -m merged side\n", "log -p --remerge-diff --all", ()),
     "clone": (BASE, "clone -q --shared --bare . new.git", ()),
     "init": (BASE, "init -q --bare new.git", ()),
 }
-STDIN = {"update-refs": "create refs/heads/a main\nupdate refs/heads/side main\ndelete refs/heads/gone\ncreate refs/heads/b main\n"}
+STDIN = {"update-refs": "create refs/heads/a main\nupdate refs/heads/side main\ndelete refs/heads/gone\ncreate refs/heads/b main\n",
+         "directories": "create refs/heads/a main\ncreate refs/heads/topic main\n"}
 HOOK = "mkdir -p .git/hooks; cp child .git/hooks/%s\n"
 SSH = "git config remote.origin.url host:$PWD/other.git\n"
 TOPIC = BASE + "git commit -q -a -m three; git checkout -q side\n"
@@ -170,7 +192,7 @@ CHILDREN = {
 }
 RANDOM = [(re.compile(p), r) for p, r in (
     (r"(ref_migration\.)\w{6}", r"\1X"),
-    (r"(tmp_(?:obj|pack|idx|rev|mtimes|bitmap|midx|objdir-[a-z]+)[-_]|(?:bulk_fsync|bitmap-ref-tips|tmp_graph)_)\w{6}", r"\1X"),
+    (r"(tmp_(?:obj|pack|idx|rev|mtimes|bitmap|midx|objdir-[a-z-]+)[-_]|(?:bulk_fsync|bitmap-ref-tips|tmp_graph)_)\w{6}", r"\1X"),
     (r"^(new\.git/t)\w{6}$", r"\1X"), (r"(info/(?:refs|packs)_)\w{6}$", r"\1X"), (r"(\.tmp-)\d+(-)", r"\1N\2"), (r"(0x[0-9a-f]{12}-0x[0-9a-f]{12}-)[0-9a-f]{8}", r"\1X"),
     (r"(0x[0-9a-f]{12}-0x[0-9a-f]{12}-[^.]*)\.temp\.\w{6}", r"\1.temp.X"), (r"\.(ref|log)\.temp\.\w{6}", r".\1.temp.X"),
     (r"(\.git/(?:.*/)?[a-z-]*[._](?:tmp|temp)[._-]?)\w{6}$", r"\1X"))]
