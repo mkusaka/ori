@@ -73,6 +73,7 @@ Changes of cases that had shown a difference:
 | c0331e2 `interactive.diffFilter=false` | 3 of 10, 6 of 10 | Justified (SIGPIPE) |
 | b836ff7 OLDPWD | Installed upstream and ori are equal; the shell script around the build's git prints the line, and so does a script around ori's | Justified |
 | b836ff7 `receive.autogc`, autoDetach=false | Without it 0 of 41 pairs at first, then 8 of 50 under more load: `maintenance.lock` of the detached process is still there or not (`harness-audit-raw.txt`) | Justified |
+| None yet: `receive_pack`, `receive.shallowUpdate` with `unpackLimit 1` and progress | 18 of 80 pairs: "Resolving deltas" comes in one packet of the sideband or in two | Not changed: a difference of just this kind is not one of ori |
 | b836ff7 `grep -v ^Died` | 1 of 41: status 2 with "Died", or SIGPIPE (141) without it | Justified, but the filter also hid the status. Ignoring SIGPIPE does not help: then "Died" and "Broken pipe" alternate (37 of 80). New line in `scripts` with a program that reads the message and fails: status and text are compared strictly |
 | b5494e7 `pack.threads=1` in `pack_objects.setup` | Not measured | Not judged |
 | 7e93b26 `known:git mailsplit` became `sed` | errno is not set | Matches the documented difference |
