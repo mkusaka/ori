@@ -2,13 +2,14 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker, column, commit_graph, commit_tree,
-    config, count_objects, credential, credential_cache, credential_cache_daemon, credential_store, diff, diff_files,
-    diff_index, diff_tree, fsck, fsmonitor_daemon, get_tar_commit_id, grep, hash_object, hook, index_pack, init_db,
-    interpret_trailers, log, ls_tree, mailinfo, mailsplit, merge_base, mktag, mktree, multi_pack_index, name_rev,
-    notes, pack_objects, pack_redundant, pack_refs, patch_id, prune, prune_packed, read_tree, reflog, refs, replace,
-    rev_list, rev_parse, shortlog, show_index, show_ref, stripspace, symbolic_ref, unpack_file, unpack_objects,
-    update_ref, update_server_info, url_parse, var, verify_commit, verify_pack, verify_tag, write_tree,
+    cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker, column, commit, commit_graph,
+    commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon, credential_store, diff,
+    diff_files, diff_index, diff_tree, fsck, fsmonitor_daemon, get_tar_commit_id, grep, hash_object, hook, index_pack,
+    init_db, interpret_trailers, log, ls_files, ls_tree, mailinfo, mailsplit, merge_base, mktag, mktree,
+    multi_pack_index, name_rev, notes, pack_objects, pack_redundant, pack_refs, patch_id, prune, prune_packed,
+    read_tree, reflog, refs, replace, rev_list, rev_parse, shortlog, show_index, show_ref, stripspace, symbolic_ref,
+    unpack_file, unpack_objects, update_index, update_ref, update_server_info, url_parse, var, verify_commit,
+    verify_pack, verify_tag, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -414,7 +415,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("clean", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("clone", None, 0),
     cmd("column", Some(column::cmd_column), RUN_SETUP_GENTLY),
-    cmd("commit", None, RUN_SETUP | NEED_WORK_TREE),
+    cmd("commit", Some(commit::cmd_commit), RUN_SETUP | NEED_WORK_TREE),
     cmd("commit-graph", Some(commit_graph::cmd_commit_graph), RUN_SETUP),
     cmd("commit-tree", Some(commit_tree::cmd_commit_tree), RUN_SETUP),
     cmd("config", Some(config::cmd_config), RUN_SETUP_GENTLY | DELAY_PAGER_CONFIG),
@@ -456,7 +457,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("interpret-trailers", Some(interpret_trailers::cmd_interpret_trailers), RUN_SETUP_GENTLY),
     cmd("last-modified", None, RUN_SETUP),
     cmd("log", Some(log::cmd_log), RUN_SETUP),
-    cmd("ls-files", None, RUN_SETUP),
+    cmd("ls-files", Some(ls_files::cmd_ls_files), RUN_SETUP),
     cmd("ls-remote", None, RUN_SETUP_GENTLY),
     cmd("ls-tree", Some(ls_tree::cmd_ls_tree), RUN_SETUP),
     cmd("mailinfo", Some(mailinfo::cmd_mailinfo), RUN_SETUP_GENTLY),
@@ -516,7 +517,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("sparse-checkout", None, RUN_SETUP),
     cmd("stage", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("stash", None, RUN_SETUP | NEED_WORK_TREE),
-    cmd("status", None, RUN_SETUP | NEED_WORK_TREE),
+    cmd("status", Some(commit::cmd_status), RUN_SETUP | NEED_WORK_TREE),
     cmd("stripspace", Some(stripspace::cmd_stripspace), 0),
     cmd("submodule--helper", None, RUN_SETUP),
     cmd("switch", None, RUN_SETUP | NEED_WORK_TREE),
@@ -524,7 +525,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("tag", None, RUN_SETUP | DELAY_PAGER_CONFIG),
     cmd("unpack-file", Some(unpack_file::cmd_unpack_file), RUN_SETUP | NO_PARSEOPT),
     cmd("unpack-objects", Some(unpack_objects::cmd_unpack_objects), RUN_SETUP | NO_PARSEOPT),
-    cmd("update-index", None, RUN_SETUP),
+    cmd("update-index", Some(update_index::cmd_update_index), RUN_SETUP),
     cmd("update-ref", Some(update_ref::cmd_update_ref), RUN_SETUP),
     cmd("update-server-info", Some(update_server_info::cmd_update_server_info), RUN_SETUP),
     cmd("upload-archive", None, NO_PARSEOPT),
