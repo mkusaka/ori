@@ -112,6 +112,8 @@ SCENARIOS = {
     "copy-branch": (BASE, "branch -c side topic/side", ()),
     "symbolic-ref": (BASE, "-c core.fsync=all symbolic-ref -m moved HEAD refs/heads/side", ()),
     "reflog-expire": (BASE, "-c core.fsync=all reflog expire --expire=now --rewrite --updateref --all", ()),
+    "reflog-delete": (BASE + "git commit -q --amend -m again\n", "-c core.fsync=all reflog delete --rewrite --updateref main@{0}", ()),
+    "shared": (BASE + "git config core.sharedRepository group\n", "commit -q -a -m three", ()),
     "migrate-refs": (BASE + "case $GIT_DEFAULT_REF_FORMAT in files) t=reftable;; *) t=files;; esac; git config alias.go \"refs migrate --ref-format=$t\"\n", "go", ()),
     "prune": (BASE + "echo lost | git hash-object -w --stdin; git repack -q -d\n", "prune --expire=now", ()),
     "repack-cruft": (BASE + "git repack -q -a -d; echo lost | git hash-object -w --stdin; git commit -q -a -m three\n", "repack -q -d --cruft", ()),
