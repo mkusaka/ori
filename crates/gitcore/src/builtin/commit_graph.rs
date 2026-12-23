@@ -87,7 +87,7 @@ fn cmd_commit_graph_verify(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>
     let ret = commit_graph_verify(graph.as_ref(), flags.get());
     if incomplete_chain {
         error!("one or more commit-graph chain files could not be loaded");
-        return 1;
+        return ret | 1;
     }
     ret
 }

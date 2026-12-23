@@ -86,17 +86,20 @@ impl ChunkFile {
         toc_length: usize,
         expected_alignment: u64,
     ) -> Option<ChunkFile> {
-        let mut chunks: Vec<(u32, Range<usize>)> = Vec::with_capacity(toc_length);
-        // C reads past the end of the file in this case.
-        if mfile.len() < toc_offset + (toc_length + 1) * CHUNK_TOC_ENTRY_SIZE + algo.rawsz() {
-            error!("chunk table of contents exceeds the file");
-            return None;
-        }
-        let end = (mfile.len() - algo.rawsz()) as u64;
+        let mut chunks: Vec<(u32, Range<usize>)> = Vec::new();
+        let end = mfile.len().saturating_sub(algo.rawsz()) as u64;
+        // C reads past the end of a file that is cut off, which is the rest of
+        // a page of zeroes in most cases.
+        let entry = |toc: usize| {
+            let mut entry = [0; CHUNK_TOC_ENTRY_SIZE];
+            let found = mfile.get(toc..).unwrap_or_default();
+            let len = found.len().min(entry.len());
+            entry[..len].copy_from_slice(&found[..len]);
+            (get_be32(&entry, 0), get_be64(&entry, 4))
+        };
         let mut toc = toc_offset;
         for _ in 0..toc_length {
-            let chunk_id = get_be32(mfile, toc);
-            let chunk_offset = get_be64(mfile, toc + 4);
+            let (chunk_id, chunk_offset) = entry(toc);
             if chunk_id == 0 {
                 error!("terminating chunk id appears earlier than expected");
                 return None;
@@ -106,7 +109,7 @@ impl ChunkFile {
                 return None;
             }
             toc += CHUNK_TOC_ENTRY_SIZE;
-            let next_chunk_offset = get_be64(mfile, toc + 4);
+            let next_chunk_offset = entry(toc).1;
             if next_chunk_offset < chunk_offset || next_chunk_offset > end {
                 error!("improper chunk offset(s) {:x} and {:x}", chunk_offset, next_chunk_offset);
                 return None;
@@ -117,7 +120,7 @@ impl ChunkFile {
             }
             chunks.push((chunk_id, chunk_offset as usize..next_chunk_offset as usize));
         }
-        let chunk_id = get_be32(mfile, toc);
+        let chunk_id = entry(toc).0;
         if chunk_id != 0 {
             error!("final chunk has non-zero id {:x}", chunk_id);
             return None;
