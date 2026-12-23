@@ -92,6 +92,7 @@ fn check(repo: &Repo, what: &str) {
     assert!(both(repo, &["read-cache", "2"], &[]).starts_with("Some(0)"), "{what}");
     both(repo, &["dump-split-index", ".git/index"], &[]);
     both(repo, &["dump-fsmonitor"], &[]);
+    both(repo, &["dump-cache-tree"], &[]);
     let stage = repo.git(&["ls-files", "--stage"]);
     assert!(both(repo, &["write-cache"], &[]).starts_with("Some(0)"), "{what}");
     both(repo, &["write-cache", "2"], &[]);
@@ -134,6 +135,9 @@ fn states(format: &str) {
 
     repo.git(&["commit", "-qm", "first"]);
     assert!(has_extension(&repo, "TREE"));
+    for args in [&["control"][..], &["update"], &["--empty", "update"], &["--invalidate=7", "update"], &["prime"]] {
+        assert!(both(&repo, &[&["cache-tree"], args].concat(), &[]).starts_with("Some(0)"));
+    }
     check(&repo, "a cache tree");
     for version in ["4", "3", "2"] {
         repo.git(&["update-index", "--index-version", version]);

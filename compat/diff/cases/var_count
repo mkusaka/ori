@@ -1,0 +1,89 @@
+# var
+git var GIT_AUTHOR_IDENT
+git var GIT_COMMITTER_IDENT
+git var -l
+git var GIT_EDITOR
+GIT_EDITOR=foo git var GIT_EDITOR
+GIT_EDITOR=foo git var GIT_SEQUENCE_EDITOR
+git -c core.editor=bar var GIT_EDITOR
+git -c core.pager=pp var GIT_PAGER
+git var GIT_PAGER
+GIT_PAGER= git var GIT_PAGER
+git var GIT_DEFAULT_BRANCH
+git -c init.defaultBranch=trunk var GIT_DEFAULT_BRANCH
+git var GIT_SHELL_PATH
+git var GIT_ATTR_SYSTEM
+git var GIT_ATTR_GLOBAL
+git -c core.attributesFile=/x/y var GIT_ATTR_GLOBAL
+git var GIT_CONFIG_SYSTEM
+GIT_CONFIG_NOSYSTEM=1 git var GIT_CONFIG_SYSTEM
+GIT_CONFIG_SYSTEM=/x/../y git var GIT_CONFIG_SYSTEM
+git var GIT_CONFIG_GLOBAL
+GIT_CONFIG_GLOBAL=/x git var GIT_CONFIG_GLOBAL
+git var NOPE
+git var
+git var a b
+git var -h
+GIT_AUTHOR_NAME= git var GIT_AUTHOR_IDENT
+GIT_AUTHOR_DATE=junk git var GIT_AUTHOR_IDENT
+cd empty && GIT_CEILING_DIRECTORIES=$PWD/.. git var -l
+# count-objects
+git count-objects
+git count-objects -v
+git count-objects -v -H
+git count-objects -H
+git count-objects x
+git count-objects -h
+cd packed && git count-objects -v
+touch .git/objects/pack/tmp_pack_x .git/objects/pack/junk .git/objects/pack/pack-1.idx .git/objects/pack/pack-2.pack .git/objects/ab-x && git count-objects -v
+mkdir -p .git/objects/00 && touch .git/objects/00/junk .git/objects/00/tmp_obj_x && git count-objects -v
+echo ../../s256/.git/objects >.git/objects/info/alternates && git count-objects -v
+cd packed && git count-objects -vH
+cd s256 && git count-objects -v
+# unpack-file
+f=$(git unpack-file HEAD:a.txt) && cat $f && expr "$f" : '.merge_file_......$' && ls -l $f | cut -c1-10 && rm $f
+f=$(git unpack-file $(cat blob)) && cmp $f a.txt && rm $f
+git unpack-file HEAD
+git unpack-file nope
+git unpack-file
+git unpack-file a b
+git unpack-file -h
+cd d && f=$(git unpack-file HEAD:d/e/f) && cat ../$f && rm ../$f
+cd s256 && f=$(git unpack-file HEAD:a.txt) && cat $f && rm $f
+# mktag
+git mktag <tagtext
+git mktag --strict <tagtext
+git mktag --no-strict <tagtext
+sed 's/^tagger .*/tagger x/' tagtext | git mktag
+sed 's/^tagger .*/tagger x/' tagtext | git mktag --no-strict
+sed '/^tagger/d' tagtext | git mktag
+sed 's/^type commit/type tree/' tagtext | git mktag
+sed 's/^type commit/type bogus/' tagtext | git mktag
+sed 's/^tag v1/tag v 1/' tagtext | git mktag
+sed 's/^tag v1/tag v 1/' tagtext | git mktag --no-strict
+sed 's/^tag v1/tag v 1/' tagtext | git -c fsck.badTagName=ignore mktag
+sed 's/^object .*/object 1234567890123456789012345678901234567890/' tagtext | git mktag
+sed 's/^tagger.*/&\nextra x/' tagtext | git mktag
+{ cat tagtext; printf '\0'; } | git mktag
+git mktag </dev/null
+git mktag <a.txt
+git mktag x <tagtext
+git mktag -h
+cd s256 && git mktag <tagtext && git mktag <../tagtext
+# verify-tag and verify-commit
+git verify-tag v1
+git verify-tag -v v1
+git verify-tag --raw v1
+git verify-tag light
+git verify-tag nope
+git verify-tag v1 v2 nope
+git verify-tag
+git verify-tag -h
+git verify-commit HEAD
+git verify-commit -v HEAD
+git verify-commit v1
+git verify-commit $(cat blob)
+git verify-commit nope
+git verify-commit
+git verify-commit -h
+cd s256 && git verify-tag v1 && git verify-commit HEAD

@@ -68,6 +68,7 @@ pub fn init_git(argv: &[Vec<u8>]) {
 /// The `main()` of all programs.
 pub fn run(cmd_main: fn(Vec<Vec<u8>>) -> i32) -> ! {
     use std::os::unix::ffi::OsStringExt;
+    crate::usage::abort_on_panic();
     let argv: Vec<Vec<u8>> = std::env::args_os().map(OsStringExt::into_vec).collect();
     init_git(&argv);
     stdio::exit(cmd_main(argv))

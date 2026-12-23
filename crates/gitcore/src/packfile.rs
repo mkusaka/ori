@@ -53,7 +53,7 @@ pub const OBJ_BLOB: i32 = ObjectType::Blob as i32;
 pub const OBJ_OFS_DELTA: i32 = ObjectType::OfsDelta as i32;
 pub const OBJ_REF_DELTA: i32 = ObjectType::RefDelta as i32;
 
-fn is_delta(ty: i32) -> bool {
+pub fn is_delta(ty: i32) -> bool {
     ty == OBJ_OFS_DELTA || ty == OBJ_REF_DELTA
 }
 
@@ -1326,7 +1326,7 @@ impl PackedGit {
     /// `check_pack_index_ptr()`: makes sure that at least 8 bytes can be read at a
     /// position in the variable-length segment of the index (the 64-bit
     /// extended offset table).
-    fn check_pack_index_pos(&self, pos: usize, index_size: usize) {
+    pub fn check_pack_index_pos(&self, pos: usize, index_size: usize) {
         if pos >= index_size - 8 {
             die!("offset beyond end of pack index for {} (truncated index?)", b(&self.pack_name));
         }
@@ -1502,10 +1502,15 @@ pub fn for_each_file_in_pack_subdir(objdir: &[u8], subdir: Option<&str>, cb: &mu
     };
     path.push(b'/');
     let dirnamelen = path.len();
+    let saved_errno = errno();
     for entry in dir {
         path.truncate(dirnamelen);
         path.extend_from_slice(&entry.name);
         cb(&path, &entry.name);
+    }
+    // The iterator clears errno; callers report the failure to find an object.
+    if errno() == 0 {
+        crate::usage::set_errno(saved_errno);
     }
 }
 

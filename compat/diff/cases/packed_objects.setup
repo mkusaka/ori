@@ -1,0 +1,30 @@
+set -e
+# Leaves the objects of the only pack loose, too.
+unpack () {
+	mkdir tmp && mv .git/objects/pack/pack-* tmp
+	cat tmp/*.pack | git unpack-objects -q
+	mv tmp/* .git/objects/pack
+}
+git init -q -b main .
+for i in 1 2 3; do echo $i >f$i; git add f$i; git commit -q -m c$i; done
+git repack -q -d
+pack=$(ls .git/objects/pack/*.idx)
+git index-pack --index-version=1 -o v1.idx ${pack%.idx}.pack >/dev/null
+git index-pack --index-version=2,0x40 -o v2-64.idx ${pack%.idx}.pack >/dev/null
+cp $pack v2.idx
+unpack
+echo loose | git hash-object -w --stdin >loose
+git init -q --object-format=sha256 s256
+(
+	cd s256 && echo 1 >f && git add f && git commit -q -m c && git repack -q -d
+	unpack
+)
+cp s256/.git/objects/pack/*.idx v2-sha256.idx
+head -c 6 v2.idx >short-header
+head -c 500 v2.idx >short-fanout
+head -c 1050 v2.idx >short-oids
+head -c 1240 v2.idx >short-crc
+head -c 1270 v2.idx >short-offsets
+head -c 1040 v1.idx >short-v1
+printf '\377tOc\0\0\0\3' >version3
+{ printf '\377tOc\0\0\0\2\0\0\0\5'; head -c 2000 /dev/zero; } >unordered

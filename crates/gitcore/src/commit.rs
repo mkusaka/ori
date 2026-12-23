@@ -1323,7 +1323,7 @@ pub fn get_merge_parent(name: &[u8]) -> Option<CommitRef> {
 
 /// `get_fork_point()`: the commit at which the history of `commit` forked from
 /// what the reference has been, according to its reflog.
-pub fn get_fork_point(refname: &[u8], commit: CommitRef) -> Option<CommitRef> {
+pub fn get_fork_point(refname: &[u8], commit: Option<CommitRef>) -> Option<CommitRef> {
     /// Of revision.h
     const TMP_MARK: u32 = 1 << 4;
     let r = the_repository();
@@ -1358,7 +1358,9 @@ pub fn get_fork_point(refname: &[u8], commit: CommitRef) -> Option<CommitRef> {
         commit.object.clear_flags(TMP_MARK);
     }
 
-    let Some(bases) = repo_get_merge_bases_many(r, commit, &revs) else { crate::stdio::exit(128) };
+    let Some(bases) = commit.and_then(|commit| repo_get_merge_bases_many(r, commit, &revs)) else {
+        crate::stdio::exit(128)
+    };
     // There should be one and only one merge base, when we found
     // a common ancestor among reflog entries.
     // And the found one must be one of the reflog entries
