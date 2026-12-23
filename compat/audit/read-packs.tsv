@@ -1,0 +1,1684 @@
+# file	function	kind	C text	number	status	note
+builtin/commit-graph.c	cmd_commit_graph_verify	error	usage_with_options(builtin_commit_graph_verify_usage, options)	1	fixed	exit status: an incomplete chain is or-ed to the status of the verification
+builtin/commit-graph.c	cmd_commit_graph_verify	error	die(_("could not find object directory matching %s"), opts.obj_dir)	1	fixed	exit status: an incomplete chain is or-ed to the status of the verification
+builtin/commit-graph.c	cmd_commit_graph_verify	error	die_errno(_("Could not open commit-graph '%s'"), graph_name)	1	fixed	exit status: an incomplete chain is or-ed to the status of the verification
+builtin/commit-graph.c	cmd_commit_graph_verify	error	die_errno(_("could not open commit-graph chain '%s'"), chain_name)	1	fixed	exit status: an incomplete chain is or-ed to the status of the verification
+builtin/commit-graph.c	cmd_commit_graph_verify	error	error("one or more commit-graph chain files could not be loaded")	1	fixed	exit status: an incomplete chain is or-ed to the status of the verification
+builtin/commit-graph.c	write_option_parse_split	error	die(_("unrecognized --split argument, %s"), arg)	1	same	
+builtin/commit-graph.c	read_one_commit	error	error(_("unexpected non-hex object ID: %s"), hash)	1	same	
+builtin/commit-graph.c	read_one_commit	error	error(_("invalid object: %s"), hash)	1	same	
+builtin/commit-graph.c	write_option_max_new_filters	error	error(_("option `%s' expects a numerical value"), "max-new-filters")	1	same	
+builtin/commit-graph.c	cmd_commit_graph_write	error	usage_with_options(builtin_commit_graph_write_usage, options)	1	same	
+builtin/commit-graph.c	cmd_commit_graph_write	error	die(_("use at most one of --reachable, --stdin-commits, or --stdin-packs"))	1	same	
+builtin/commit-graph.c	cmd_commit_graph_write	error	die(_("could not find object directory matching %s"), opts.obj_dir)	1	same	
+builtin/gc.c	clean_pack_garbage	file	unlink_or_warn(pack_garbage.items[i].string)	1	same	
+builtin/gc.c	process_log_file	file	commit_lock_file(&log_lock)	1	same	
+builtin/gc.c	process_log_file	file	commit_lock_file(&log_lock)	2	same	
+builtin/gc.c	process_log_file	file	unlink(path)	1	same	
+builtin/gc.c	process_log_file	file	rollback_lock_file(&log_lock)	1	same	
+builtin/gc.c	gc_config_is_timestamp_never	error	die(_("failed to parse '%s' value '%s'"), var, value)	1	same	
+builtin/gc.c	maintenance_task_pack_refs	start	run_command(&cmd)	1	unread	
+builtin/gc.c	maintenance_task_reflog_expire	start	run_command(&cmd)	1	unread	
+builtin/gc.c	maintenance_task_worktree_prune	start	run_command(&prune_worktrees_cmd)	1	unread	
+builtin/gc.c	maintenance_task_rerere_gc	start	run_command(&rerere_cmd)	1	unread	
+builtin/gc.c	lock_repo_for_gc	file	hold_lock_file_for_update(&lock, pidfile_path, LOCK_DIE_ON_ERROR)	1	differs	stats gc.pid by path instead of the opened file; the pid must be UTF-8 and fit
+builtin/gc.c	lock_repo_for_gc	file	rollback_lock_file(&lock)	1	differs	stats gc.pid by path instead of the opened file; the pid must be UTF-8 and fit
+builtin/gc.c	lock_repo_for_gc	file	commit_lock_file(&lock)	1	differs	stats gc.pid by path instead of the opened file; the pid must be UTF-8 and fit
+builtin/gc.c	lock_repo_for_gc	file	register_tempfile(pidfile_path)	1	differs	stats gc.pid by path instead of the opened file; the pid must be UTF-8 and fit
+builtin/gc.c	report_last_gc_error	error	die_message_errno(_("cannot stat '%s'"), gc_log_path)	1	same	
+builtin/gc.c	report_last_gc_error	error	die_message_errno(_("cannot read '%s'"), gc_log_path)	1	same	
+builtin/gc.c	report_last_gc_error	error	warning(_("The last gc run reported the following. Please correct the root cause\nand remove %s\nAutomatic cleanup will not be performed until the file is removed.\n\n%s"), gc_log_path, sb.buf)	1	same	
+builtin/gc.c	gc_foreground_tasks	error	error(FAILED_RUN, "pack-refs")	1	same	
+builtin/gc.c	gc_foreground_tasks	error	error(FAILED_RUN, "reflog")	1	same	
+builtin/gc.c	cmd_gc	error	die(_("failed to parse gc.logExpiry value %s"), cfg.gc_log_expire)	1	same	
+builtin/gc.c	cmd_gc	error	usage_with_options(builtin_gc_usage, builtin_gc_options)	1	same	
+builtin/gc.c	cmd_gc	error	die(_("failed to parse prune expiry value %s"), cfg.prune_expire)	1	same	
+builtin/gc.c	cmd_gc	start	run_hooks(the_repository, "pre-auto-gc")	1	unread	
+builtin/gc.c	cmd_gc	error	die(NULL)	1	same	
+builtin/gc.c	cmd_gc	file	delete_tempfile(&pidfile)	1	same	
+builtin/gc.c	cmd_gc	start	daemonize()	1	unread	
+builtin/gc.c	cmd_gc	error	die(_("gc is already running on machine '%s' pid %"PRIuMAX" (use --force if not)"), name, (uintmax_t)pid)	1	same	
+builtin/gc.c	cmd_gc	file	hold_lock_file_for_update(&log_lock, path, LOCK_DIE_ON_ERROR)	1	same	
+builtin/gc.c	cmd_gc	error	die(FAILED_RUN, "worktree")	1	same	
+builtin/gc.c	cmd_gc	error	die(FAILED_RUN, "rerere")	1	same	
+builtin/gc.c	cmd_gc	error	die(NULL)	2	same	
+builtin/gc.c	cmd_gc	file	unlink(path)	1	same	
+builtin/gc.c	maintenance_opt_schedule	error	die(_("--no-schedule is not allowed"))	1	same	
+builtin/gc.c	maintenance_opt_schedule	error	die(_("unrecognized --schedule argument '%s'"), arg)	1	same	
+builtin/gc.c	run_write_commit_graph	start	run_command(&child)	1	unread	
+builtin/gc.c	maintenance_task_commit_graph	error	error(_("failed to write commit-graph"))	1	same	
+builtin/gc.c	fetch_remote	start	run_command(&child)	1	unread	
+builtin/gc.c	maintenance_task_prefetch	error	error(_("failed to prefetch remotes"))	1	same	
+builtin/gc.c	maintenance_task_gc_background	start	run_command(&child)	1	unread	
+builtin/gc.c	prune_packed	start	run_command(&child)	1	unread	
+builtin/gc.c	pack_loose	start	start_command(&pack_proc)	1	unread	
+builtin/gc.c	pack_loose	error	error(_("failed to start 'git pack-objects' process"))	1	same	
+builtin/gc.c	pack_loose	start	finish_command(&pack_proc)	1	unread	
+builtin/gc.c	pack_loose	error	error(_("failed to finish 'git pack-objects' process"))	1	same	
+builtin/gc.c	multi_pack_index_write	start	run_command(&child)	1	unread	
+builtin/gc.c	multi_pack_index_write	error	error(_("failed to write multi-pack-index"))	1	same	
+builtin/gc.c	multi_pack_index_expire	start	run_command(&child)	1	unread	
+builtin/gc.c	multi_pack_index_expire	error	error(_("'git multi-pack-index expire' failed"))	1	same	
+builtin/gc.c	multi_pack_index_repack	start	run_command(&child)	1	unread	
+builtin/gc.c	multi_pack_index_repack	error	error(_("'git multi-pack-index repack' failed"))	1	same	
+builtin/gc.c	maintenance_task_incremental_repack	error	warning(_("skipping incremental-repack task because core.multiPackIndex is disabled"))	1	same	
+builtin/gc.c	maybe_run_task	start	run_hooks(repo, "pre-auto-gc")	1	unread	
+builtin/gc.c	maybe_run_task	error	error(_("task '%s' failed"), task->name)	1	same	
+builtin/gc.c	maintenance_run_tasks	file	repo_hold_lock_file_for_update(r, &lk, lock_path, LOCK_NO_DEREF)	1	same	
+builtin/gc.c	maintenance_run_tasks	error	warning(_("lock file '%s' exists, skipping maintenance"), lock_path)	1	same	
+builtin/gc.c	maintenance_run_tasks	start	daemonize()	1	unread	
+builtin/gc.c	maintenance_run_tasks	file	rollback_lock_file(&lk)	1	same	
+builtin/gc.c	parse_maintenance_strategy	error	die(_("unknown maintenance strategy: '%s'"), name)	1	same	
+builtin/gc.c	task_option_parse	error	error(_("'%s' is not a valid task"), arg)	1	same	
+builtin/gc.c	task_option_parse	error	error(_("task '%s' cannot be selected multiple times"), arg)	1	same	
+builtin/gc.c	maintenance_run	error	die_for_incompatible_opt2(opts.auto_flag, "--auto", opts.schedule, "--schedule=")	1	same	
+builtin/gc.c	maintenance_run	error	die_for_incompatible_opt2(selected_tasks.nr, "--task=", opts.schedule, "--schedule=")	1	same	
+builtin/gc.c	maintenance_run	error	usage_with_options(builtin_maintenance_run_usage, builtin_maintenance_run_options)	1	same	
+builtin/gc.c	maintenance_register	error	usage_with_options(builtin_maintenance_register_usage, options)	1	same	
+builtin/gc.c	maintenance_register	error	die(_("$HOME not set"))	1	same	
+builtin/gc.c	maintenance_register	error	die(_("unable to add '%s' value of '%s'"), key, maintpath)	1	same	
+builtin/gc.c	maintenance_unregister	error	usage_with_options(builtin_maintenance_unregister_usage, options)	1	same	
+builtin/gc.c	maintenance_unregister	error	die(_("$HOME not set"))	1	same	
+builtin/gc.c	maintenance_unregister	error	die(_("unable to unset '%s' value of '%s'"), key, maintpath)	1	same	
+builtin/gc.c	maintenance_unregister	error	die(_("repository '%s' is not registered"), maintpath)	1	same	
+builtin/gc.c	get_frequency	error	BUG("invalid schedule %d", schedule)	1	same	
+builtin/gc.c	launchctl_service_filename	error	die(_("failed to expand path '%s'"), filename.buf)	1	same	
+builtin/gc.c	launchctl_boot_plist	start	start_command(&child)	1	unread	
+builtin/gc.c	launchctl_boot_plist	error	die(_("failed to start launchctl"))	1	same	
+builtin/gc.c	launchctl_boot_plist	start	finish_command(&child)	1	unread	
+builtin/gc.c	launchctl_remove_plist	file	unlink(filename)	1	same	
+builtin/gc.c	launchctl_list_contains_plist	start	start_command(&child)	1	unread	
+builtin/gc.c	launchctl_list_contains_plist	error	die(_("failed to start launchctl"))	1	same	
+builtin/gc.c	launchctl_list_contains_plist	start	finish_command(&child)	1	unread	
+builtin/gc.c	launchctl_schedule_plist	file	safe_create_leading_directories(the_repository, filename)	1	same	
+builtin/gc.c	launchctl_schedule_plist	error	die(_("failed to create directories for '%s'"), filename)	1	same	
+builtin/gc.c	launchctl_schedule_plist	file	hold_lock_file_for_update_timeout(&lk, filename, LOCK_DIE_ON_ERROR, lock_file_timeout_ms)	1	same	
+builtin/gc.c	launchctl_schedule_plist	file	rollback_lock_file(&lk)	1	same	
+builtin/gc.c	launchctl_schedule_plist	file	commit_lock_file(&lk)	1	same	
+builtin/gc.c	launchctl_schedule_plist	error	die_errno(_("could not write '%s'"), filename)	1	same	
+builtin/gc.c	launchctl_schedule_plist	error	die(_("failed to bootstrap service %s"), filename)	1	same	
+builtin/gc.c	schtasks_remove_task	start	run_command(&child)	1	unread	
+builtin/gc.c	schtasks_schedule_task	file	xmks_tempfile(tfilename.buf)	1	same	
+builtin/gc.c	schtasks_schedule_task	error	die(_("failed to create temp xml file"))	1	same	
+builtin/gc.c	schtasks_schedule_task	start	start_command(&child)	1	unread	
+builtin/gc.c	schtasks_schedule_task	error	die(_("failed to start schtasks"))	1	same	
+builtin/gc.c	schtasks_schedule_task	start	finish_command(&child)	1	unread	
+builtin/gc.c	schtasks_schedule_task	file	delete_tempfile(&tfile)	1	same	
+builtin/gc.c	check_crontab_process	start	start_command(&child)	1	unread	
+builtin/gc.c	check_crontab_process	start	finish_command(&child)	1	unread	
+builtin/gc.c	crontab_update_schedule	start	start_command(&crontab_list)	1	unread	
+builtin/gc.c	crontab_update_schedule	error	error(_("failed to run 'crontab -l'; your system might not support 'cron'"))	1	same	
+builtin/gc.c	crontab_update_schedule	start	finish_command(&crontab_list)	1	unread	
+builtin/gc.c	crontab_update_schedule	file	mks_tempfile_t(".git_cron_edit_tmpXXXXXX")	1	same	
+builtin/gc.c	crontab_update_schedule	error	error(_("failed to create crontab temporary file"))	1	same	
+builtin/gc.c	crontab_update_schedule	error	error(_("failed to open temporary file"))	1	same	
+builtin/gc.c	crontab_update_schedule	start	start_command(&crontab_edit)	1	unread	
+builtin/gc.c	crontab_update_schedule	error	error(_("failed to run 'crontab'; your system might not support 'cron'"))	1	same	
+builtin/gc.c	crontab_update_schedule	start	finish_command(&crontab_edit)	1	unread	
+builtin/gc.c	crontab_update_schedule	error	error(_("'crontab' died"))	1	same	
+builtin/gc.c	crontab_update_schedule	file	delete_tempfile(&tmpedit)	1	same	
+builtin/gc.c	real_is_systemd_timer_available	start	start_command(&child)	1	unread	
+builtin/gc.c	real_is_systemd_timer_available	start	finish_command(&child)	1	unread	
+builtin/gc.c	systemd_timer_delete_timer_file	file	unlink(filename)	1	same	
+builtin/gc.c	systemd_timer_delete_timer_file	error	error_errno(_("failed to delete '%s'"), filename)	1	same	
+builtin/gc.c	systemd_timer_delete_service_template	file	unlink(filename)	1	same	
+builtin/gc.c	systemd_timer_delete_service_template	error	error_errno(_("failed to delete '%s'"), filename)	1	same	
+builtin/gc.c	systemd_timer_write_timer_file	file	safe_create_leading_directories(the_repository, filename)	1	same	
+builtin/gc.c	systemd_timer_write_timer_file	error	error(_("failed to create directories for '%s'"), filename)	1	same	
+builtin/gc.c	systemd_timer_write_timer_file	error	BUG("Unhandled schedule_priority")	1	same	
+builtin/gc.c	systemd_timer_write_timer_file	error	error(_("failed to write to '%s'"), filename)	1	same	
+builtin/gc.c	systemd_timer_write_timer_file	error	error_errno(_("failed to flush '%s'"), filename)	1	same	
+builtin/gc.c	systemd_timer_write_service_template	file	safe_create_leading_directories(the_repository, filename)	1	same	
+builtin/gc.c	systemd_timer_write_service_template	error	error(_("failed to create directories for '%s'"), filename)	1	same	
+builtin/gc.c	systemd_timer_write_service_template	error	error(_("failed to write to '%s'"), filename)	1	same	
+builtin/gc.c	systemd_timer_write_service_template	error	error_errno(_("failed to flush '%s'"), filename)	1	same	
+builtin/gc.c	systemd_timer_enable_unit	start	start_command(&child)	1	unread	
+builtin/gc.c	systemd_timer_enable_unit	error	error(_("failed to start systemctl"))	1	same	
+builtin/gc.c	systemd_timer_enable_unit	start	finish_command(&child)	1	unread	
+builtin/gc.c	systemd_timer_enable_unit	error	error(_("failed to run systemctl"))	1	same	
+builtin/gc.c	systemd_timer_delete_stale_timer_templates	file	unlink(filename)	1	same	
+builtin/gc.c	systemd_timer_delete_stale_timer_templates	error	warning(_("failed to delete '%s'"), filename)	1	same	
+builtin/gc.c	maintenance_opt_scheduler	error	error(_("unrecognized --scheduler argument '%s'"), arg)	1	same	
+builtin/gc.c	resolve_scheduler	error	die(_("neither systemd timers nor crontab are available"))	1	same	
+builtin/gc.c	validate_scheduler	error	BUG("invalid scheduler")	1	same	
+builtin/gc.c	validate_scheduler	error	BUG("resolve_scheduler should have been called before")	1	same	
+builtin/gc.c	validate_scheduler	error	die(_("%s scheduler is not available"), scheduler_fn[scheduler].name)	1	same	
+builtin/gc.c	update_background_schedule	file	hold_lock_file_for_update(&lk, lock_path, LOCK_NO_DEREF)	1	same	
+builtin/gc.c	update_background_schedule	error	error(_("unable to create '%s.lock': %s.\n\nAnother scheduled git-maintenance(1) process seems to be running in this\nrepository. Please make sure no other maintenance processes are running and\nthen try again. If it still fails, a git-maintenance(1) process may have\ncrashed in this repository earlier: remove the file manually to continue."), absolute_path(lock_path), strerror(errno))	1	same	
+builtin/gc.c	update_background_schedule	error	error_errno(_("cannot acquire lock for scheduled background maintenance"))	1	same	
+builtin/gc.c	update_background_schedule	error	return -1	1	same	
+builtin/gc.c	update_background_schedule	file	rollback_lock_file(&lk)	1	same	
+builtin/gc.c	maintenance_start	error	usage_with_options(builtin_maintenance_start_usage, options)	1	same	
+builtin/gc.c	maintenance_start	error	die(_("failed to set up maintenance schedule"))	1	same	
+builtin/gc.c	maintenance_start	error	warning(_("failed to add repo to global config"))	1	same	
+builtin/gc.c	maintenance_stop	error	usage_with_options(builtin_maintenance_stop_usage, options)	1	same	
+builtin/gc.c	maintenance_is_needed	error	usage_with_options(builtin_maintenance_is_needed_usage, options)	1	same	
+builtin/index-pack.c	mark_link	error	return -1	1	same	
+builtin/index-pack.c	mark_link	error	die(_("object type mismatch at %s"), oid_to_hex(&obj->oid))	1	same	
+builtin/index-pack.c	check_object	error	die(_("did not receive expected object %s"), oid_to_hex(&obj->oid))	1	same	
+builtin/index-pack.c	check_object	error	die(_("object %s: expected type %s, found %s"), oid_to_hex(&obj->oid), type_name(obj->type), type_name(type))	1	same	
+builtin/index-pack.c	fill	error	die(Q_("cannot fill %d byte","cannot fill %d bytes", min), min)	1	same	
+builtin/index-pack.c	fill	error	die(_("early EOF"))	1	same	
+builtin/index-pack.c	fill	error	die_errno(_("read error on input"))	1	same	
+builtin/index-pack.c	use	error	die(_("used more bytes than were available"))	1	same	
+builtin/index-pack.c	use	error	die(_("pack too large for current definition of off_t"))	1	same	
+builtin/index-pack.c	use	error	die(_("pack exceeds maximum allowed size (%s)"), size_limit.buf)	1	same	
+builtin/index-pack.c	parse_pack_header	error	die(_("pack signature mismatch"))	1	same	
+builtin/index-pack.c	parse_pack_header	error	die(_("pack version %"PRIu32" unsupported"), get_be32(hdr))	1	same	
+builtin/index-pack.c	__attribute__	error	die(_("pack has bad object at offset %"PRIuMAX": %s"), (uintmax_t)offset, buf)	1	same	
+builtin/index-pack.c	unpack_raw_entry	error	die(_("object size too large for this platform"))	1	same	
+builtin/index-pack.c	unpack_data	error	die_errno(_("cannot pread pack file"))	1	same	
+builtin/index-pack.c	unpack_data	error	die(Q_("premature end of pack file, %"PRIuMAX" byte missing","premature end of pack file, %"PRIuMAX" bytes missing", len), (uintmax_t)len)	1	same	
+builtin/index-pack.c	unpack_data	error	die(_("serious inflate inconsistency"))	1	same	
+builtin/index-pack.c	find_ofs_delta	error	return -first	1	same	
+builtin/index-pack.c	find_ref_delta	error	return -first	1	same	
+builtin/index-pack.c	compare_objects	error	die(_("SHA1 COLLISION FOUND WITH %s !"), oid_to_hex(&data->entry->idx.oid))	1	same	
+builtin/index-pack.c	compare_objects	error	die(_("unable to read %s"), oid_to_hex(&data->entry->idx.oid))	1	same	
+builtin/index-pack.c	compare_objects	error	die(_("SHA1 COLLISION FOUND WITH %s !"), oid_to_hex(&data->entry->idx.oid))	2	same	
+builtin/index-pack.c	check_collison	error	return -1	1	same	
+builtin/index-pack.c	check_collison	error	return -1	2	same	
+builtin/index-pack.c	check_collison	error	die(_("SHA1 COLLISION FOUND WITH %s !"), oid_to_hex(&entry->idx.oid))	1	same	
+builtin/index-pack.c	sha1_object	error	die(_("cannot read existing object info %s"), oid_to_hex(oid))	1	same	
+builtin/index-pack.c	sha1_object	error	die(_("SHA1 COLLISION FOUND WITH %s !"), oid_to_hex(oid))	1	same	
+builtin/index-pack.c	sha1_object	error	die(_("cannot read existing object %s"), oid_to_hex(oid))	1	same	
+builtin/index-pack.c	sha1_object	error	die(_("SHA1 COLLISION FOUND WITH %s !"), oid_to_hex(oid))	2	same	
+builtin/index-pack.c	sha1_object	error	die(_("invalid blob object %s"), oid_to_hex(oid))	1	same	
+builtin/index-pack.c	sha1_object	error	die(_("fsck error in packed object"))	1	same	
+builtin/index-pack.c	sha1_object	error	die(_("invalid %s"), type_name(type))	1	same	
+builtin/index-pack.c	sha1_object	error	die(_("fsck error in packed object"))	2	same	
+builtin/index-pack.c	sha1_object	error	die(_("Not all child objects of %s are reachable"), oid_to_hex(&obj->oid))	1	same	
+builtin/index-pack.c	sha1_object	error	BUG("parse_object_buffer transmogrified our buffer")	1	same	
+builtin/index-pack.c	parse_pack_objects	error	die(_("pack is corrupted (SHA1 mismatch)"))	1	same	
+builtin/index-pack.c	parse_pack_objects	error	die_errno(_("cannot fstat packfile"))	1	same	
+builtin/index-pack.c	parse_pack_objects	error	die(_("pack has junk at the end"))	1	same	
+builtin/index-pack.c	parse_pack_objects	error	die(_("confusion beyond insanity in parse_pack_objects()"))	1	same	
+builtin/index-pack.c	resolve_deltas	error	die(_("unable to create thread: %s"), strerror(ret))	1	same	
+builtin/index-pack.c	conclude_pack	error	die(_("confusion beyond insanity"))	1	same	
+builtin/index-pack.c	conclude_pack	error	die(_("Unexpected tail checksum for %s (disk corruption?)"), curr_pack)	1	same	
+builtin/index-pack.c	conclude_pack	error	die(Q_("pack has %d unresolved delta","pack has %d unresolved deltas", nr_ofs_deltas+nr_ref_deltas-nr_resolved_deltas), nr_ofs_deltas+nr_ref_deltas-nr_resolved_deltas)	1	same	
+builtin/index-pack.c	write_compressed	error	die(_("unable to deflate appended object (%d)"), status)	1	same	
+builtin/index-pack.c	fix_unresolved_deltas	error	die(_("local object %s is corrupt"), oid_to_hex(&d->oid))	1	same	
+builtin/index-pack.c	derive_filename	error	die(_("packfile name '%s' does not end with '.%s'"), pack_name, strip)	1	same	
+builtin/index-pack.c	write_special_file	file	safe_create_file_with_leading_directories(the_repository, filename)	1	same	
+builtin/index-pack.c	write_special_file	error	die_errno(_("cannot write %s file '%s'"), suffix, filename)	1	same	
+builtin/index-pack.c	write_special_file	error	die_errno(_("cannot close written %s file '%s'"), suffix, filename)	1	same	
+builtin/index-pack.c	rename_tmp_packfile	file	finalize_object_file(the_repository, curr_name, *final_name)	1	same	
+builtin/index-pack.c	rename_tmp_packfile	error	die(_("unable to rename temporary '*.%s' file to '%s'"), ext, *final_name)	1	same	
+builtin/index-pack.c	final	file	fsync_component_or_die(FSYNC_COMPONENT_PACK, output_fd, curr_pack_name)	1	same	
+builtin/index-pack.c	final	error	die_errno(_("error while closing pack file"))	1	same	
+builtin/index-pack.c	git_index_pack_config	error	die(_("bad pack.indexVersion=%"PRIu32), opts->version)	1	same	
+builtin/index-pack.c	git_index_pack_config	error	die(_("invalid number of threads specified (%d)"), nr_threads)	1	same	
+builtin/index-pack.c	git_index_pack_config	error	warning(_("no threads support, ignoring %s"), k)	1	same	
+builtin/index-pack.c	read_idx_option	error	die(_("Cannot open existing pack file '%s'"), pack_name)	1	same	
+builtin/index-pack.c	read_idx_option	error	die(_("Cannot open existing pack idx file for '%s'"), pack_name)	1	same	
+builtin/index-pack.c	repack_local_links	start	start_command(&cmd)	1	unread	
+builtin/index-pack.c	repack_local_links	error	die(_("could not start pack-objects to repack local links"))	1	differs	objects are sent sorted; C sends them in hash-table order
+builtin/index-pack.c	repack_local_links	error	die(_("failed to feed local object to pack-objects"))	1	differs	objects are sent sorted; C sends them in hash-table order
+builtin/index-pack.c	repack_local_links	error	die(_("index-pack: Expecting full hex object ID lines only from pack-objects."))	1	differs	objects are sent sorted; C sends them in hash-table order
+builtin/index-pack.c	repack_local_links	start	finish_command(&cmd)	1	unread	
+builtin/index-pack.c	repack_local_links	error	die(_("could not finish pack-objects to repack local links"))	1	differs	objects are sent sorted; C sends them in hash-table order
+builtin/index-pack.c	cmd_index_pack	error	die(_("Cannot come back to cwd"))	1	same	
+builtin/index-pack.c	cmd_index_pack	error	usage(index_pack_usage)	1	same	
+builtin/index-pack.c	cmd_index_pack	error	warning(_("no threads support, ignoring %s"), arg)	1	same	
+builtin/index-pack.c	cmd_index_pack	error	die(_("bad --pack_header: %s"), arg)	1	same	
+builtin/index-pack.c	cmd_index_pack	error	usage(index_pack_usage)	2	same	
+builtin/index-pack.c	cmd_index_pack	error	usage(index_pack_usage)	3	same	
+builtin/index-pack.c	cmd_index_pack	error	die(_("bad %s"), arg)	1	same	
+builtin/index-pack.c	cmd_index_pack	error	die(_("bad %s"), arg)	2	same	
+builtin/index-pack.c	cmd_index_pack	error	die(_("unknown hash algorithm '%s'"), arg)	1	same	
+builtin/index-pack.c	cmd_index_pack	error	usage(index_pack_usage)	4	same	
+builtin/index-pack.c	cmd_index_pack	error	usage(index_pack_usage)	5	same	
+builtin/index-pack.c	cmd_index_pack	error	usage(index_pack_usage)	6	same	
+builtin/index-pack.c	cmd_index_pack	error	die(_("the option '%s' requires '%s'"), "--fix-thin", "--stdin")	1	same	
+builtin/index-pack.c	cmd_index_pack	error	die(_("--promisor cannot be used with a pack name"))	1	same	
+builtin/index-pack.c	cmd_index_pack	error	die(_("--stdin requires a git repository"))	1	same	
+builtin/index-pack.c	cmd_index_pack	error	die(_("options '%s' and '%s' cannot be used together"), "--object-format", "--stdin")	1	same	
+builtin/index-pack.c	cmd_index_pack	error	die(_("--verify with no packfile name given"))	1	same	
+builtin/index-pack.c	cmd_index_pack	error	die(_("cannot perform queued object checks outside of a repository"))	1	same	
+builtin/index-pack.c	cmd_index_pack	error	die(_("fsck error in pack objects"))	1	same	
+builtin/multi-pack-index.c	handle_object_dir_option	error	die(_("object directory is not an alternate of the current repository: '%s'"), opts.object_dir)	1	same	
+builtin/multi-pack-index.c	cmd_multi_pack_index_write	error	usage_with_options(builtin_multi_pack_index_write_usage, options)	1	same	
+builtin/multi-pack-index.c	cmd_multi_pack_index_write	error	error(_("cannot use %s without %s"), "--no-write-chain-file", "--incremental")	1	same	
+builtin/multi-pack-index.c	cmd_multi_pack_index_write	error	usage_with_options(builtin_multi_pack_index_write_usage, options)	2	same	
+builtin/multi-pack-index.c	cmd_multi_pack_index_write	error	error(_("cannot use --base without --no-write-chain-file"))	1	same	
+builtin/multi-pack-index.c	cmd_multi_pack_index_write	error	usage_with_options(builtin_multi_pack_index_write_usage, options)	3	same	
+builtin/multi-pack-index.c	cmd_multi_pack_index_compact	error	usage_with_options(builtin_multi_pack_index_compact_usage, options)	1	same	
+builtin/multi-pack-index.c	cmd_multi_pack_index_compact	error	error(_("cannot use %s without %s"), "--no-write-chain-file", "--incremental")	1	same	
+builtin/multi-pack-index.c	cmd_multi_pack_index_compact	error	usage_with_options(builtin_multi_pack_index_compact_usage, options)	2	same	
+builtin/multi-pack-index.c	cmd_multi_pack_index_compact	error	die(_("could not find MIDX: %s"), argv[0])	1	same	
+builtin/multi-pack-index.c	cmd_multi_pack_index_compact	error	die(_("could not find MIDX: %s"), argv[1])	1	same	
+builtin/multi-pack-index.c	cmd_multi_pack_index_compact	error	die(_("MIDX compaction endpoints must be unique"))	1	same	
+builtin/multi-pack-index.c	cmd_multi_pack_index_compact	error	die(_("MIDX %s must be an ancestor of %s"), argv[0], argv[1])	1	same	
+builtin/multi-pack-index.c	cmd_multi_pack_index_verify	error	usage_with_options(builtin_multi_pack_index_verify_usage, options)	1	same	
+builtin/multi-pack-index.c	cmd_multi_pack_index_expire	error	usage_with_options(builtin_multi_pack_index_expire_usage, options)	1	same	
+builtin/multi-pack-index.c	cmd_multi_pack_index_repack	error	usage_with_options(builtin_multi_pack_index_repack_usage, options)	1	same	
+builtin/pack-objects.c	oe_set_size	error	BUG("'size' is supposed to be the object size!")	1	same	
+builtin/pack-objects.c	validate_name_hash_version	error	die(_("invalid --name-hash-version option: %d"), name_hash_version)	1	same	
+builtin/pack-objects.c	validate_name_hash_version	error	warning(_("currently, --write-bitmap-index requires --name-hash-version=1"))	1	same	
+builtin/pack-objects.c	pack_name_hash_fn	error	BUG("name hash version changed from %d to %d mid-process", seen_version, name_hash_version)	1	same	
+builtin/pack-objects.c	pack_name_hash_fn	error	BUG("invalid name-hash version: %d", name_hash_version)	1	same	
+builtin/pack-objects.c	get_delta	error	die(_("unable to read %s"), oid_to_hex(&entry->idx.oid))	1	same	
+builtin/pack-objects.c	get_delta	error	die("unable to read %s", oid_to_hex(&DELTA(entry)->idx.oid))	1	same	
+builtin/pack-objects.c	get_delta	error	BUG("delta size changed")	1	same	
+builtin/pack-objects.c	write_large_blob_data	error	die(_("unable to read %s"), oid_to_hex(oid))	1	same	
+builtin/pack-objects.c	write_large_blob_data	error	die(_("deflate error (%d)"), zret)	1	same	
+builtin/pack-objects.c	write_large_blob_data	error	die(_("deflate error (%d)"), zret)	2	same	
+builtin/pack-objects.c	write_no_reuse_object	error	die(_("unable to read %s"), oid_to_hex(&entry->idx.oid))	1	same	
+builtin/pack-objects.c	write_reuse_object	error	die(_("write_reuse_object: unable to parse object header of %s"), oid_to_hex(&entry->idx.oid))	1	same	
+builtin/pack-objects.c	write_reuse_object	error	die(_("write_reuse_object: could not locate %s, expected at offset %"PRIuMAX" in pack %s"), oid_to_hex(&entry->idx.oid), (uintmax_t)offset, p->pack_name)	1	same	
+builtin/pack-objects.c	write_reuse_object	error	error(_("bad packed object CRC for %s"), oid_to_hex(&entry->idx.oid))	1	same	
+builtin/pack-objects.c	write_reuse_object	error	error(_("corrupt packed object for %s"), oid_to_hex(&entry->idx.oid))	1	same	
+builtin/pack-objects.c	write_one	error	warning(_("recursive delta detected for object %s"), oid_to_hex(&e->idx.oid))	1	same	
+builtin/pack-objects.c	write_one	error	die(_("pack too large for current definition of off_t"))	1	same	
+builtin/pack-objects.c	compute_write_order	error	die(_("ordered %u objects, expected %"PRIu32), wo_end, to_pack.nr_objects)	1	same	
+builtin/pack-objects.c	write_reused_pack_one	error	die(_("expected object at offset %"PRIuMAX" in pack %s"), (uintmax_t)base_offset, reuse_packfile->pack_name)	1	differs	an invalid delta base dies with a message; C fails an assertion
+builtin/pack-objects.c	write_reused_pack_verbatim	error	BUG("fewer words than expected in reuse_packfile_bitmap")	1	same	
+builtin/pack-objects.c	write_reused_pack	error	BUG("non-zero bitmap position without MIDX")	1	same	
+builtin/pack-objects.c	write_reused_pack	error	BUG("could not find expected object at offset %"PRIuMAX" in pack %s", (uintmax_t)pack_ofs, pack_basename(reuse_packfile->p))	1	same	
+builtin/pack-objects.c	write_excluded_by_configs	error	BUG("configured exclusion wasn't configured")	1	same	
+builtin/pack-objects.c	write_pack_file	error	warning(_(no_split_warning))	1	same	
+builtin/pack-objects.c	write_pack_file	error	warning_errno(_("failed to stat %s"), pack_tmp_name)	1	same	
+builtin/pack-objects.c	write_pack_file	error	warning_errno(_("failed utime() on %s"), pack_tmp_name)	1	same	
+builtin/pack-objects.c	write_pack_file	error	die(_("failed to write bitmap index"))	1	same	
+builtin/pack-objects.c	write_pack_file	error	die(_("wrote %"PRIu32" objects while expecting %"PRIu32), written, nr_result)	1	same	
+builtin/pack-objects.c	want_cruft_object_mtime	error	return -1	1	same	
+builtin/pack-objects.c	want_found_object	error	return -1	1	same	
+builtin/pack-objects.c	want_found_object	error	return -1	2	same	
+builtin/pack-objects.c	want_object_in_pack_one	error	return -1	1	same	
+builtin/pack-objects.c	want_object_in_pack_one	error	return -1	2	same	
+builtin/pack-objects.c	add_object_entry	error	warning(_(no_closure_warning))	1	same	
+builtin/pack-objects.c	done_pbase_path_pos	error	return -lo	1	same	
+builtin/pack-objects.c	check_object	error	BUG("invalid type %d", type)	1	same	
+builtin/pack-objects.c	check_object	error	error(_("delta base offset overflow in pack for %s"), oid_to_hex(&entry->idx.oid))	1	same	
+builtin/pack-objects.c	check_object	error	error(_("delta base offset out of bound for %s"), oid_to_hex(&entry->idx.oid))	1	same	
+builtin/pack-objects.c	pack_offset_sort	error	return -1	1	same	
+builtin/pack-objects.c	break_delta_chains	error	BUG("confusing delta dfs state in first pass: %d", cur->dfs_state)	1	same	
+builtin/pack-objects.c	break_delta_chains	error	BUG("confusing delta dfs state in second pass: %d", cur->dfs_state)	1	same	
+builtin/pack-objects.c	type_size_sort	error	return -1	1	same	
+builtin/pack-objects.c	type_size_sort	error	return -1	2	same	
+builtin/pack-objects.c	type_size_sort	error	return -1	3	same	
+builtin/pack-objects.c	type_size_sort	error	return -1	4	same	
+builtin/pack-objects.c	oe_get_size_slow	error	die(_("unable to get size of %s"), oid_to_hex(&e->idx.oid))	1	same	
+builtin/pack-objects.c	oe_get_size_slow	error	BUG("when e->type is a delta, it must belong to a pack")	1	same	
+builtin/pack-objects.c	oe_get_size_slow	error	die(_("unable to parse object header of %s"), oid_to_hex(&e->idx.oid))	1	same	
+builtin/pack-objects.c	try_delta	error	return -1	1	same	
+builtin/pack-objects.c	try_delta	error	die(_("object %s cannot be read"), oid_to_hex(&trg_entry->idx.oid))	1	same	
+builtin/pack-objects.c	try_delta	error	die(_("object %s inconsistent object length (%"PRIuMAX" vs %"PRIuMAX")"), oid_to_hex(&trg_entry->idx.oid), (uintmax_t)sz, (uintmax_t)trg_size)	1	same	
+builtin/pack-objects.c	try_delta	error	warning(_("object %s cannot be read"), oid_to_hex(&src_entry->idx.oid))	1	same	
+builtin/pack-objects.c	try_delta	error	die(_("object %s cannot be read"), oid_to_hex(&src_entry->idx.oid))	1	same	
+builtin/pack-objects.c	try_delta	error	die(_("object %s inconsistent object length (%"PRIuMAX" vs %"PRIuMAX")"), oid_to_hex(&src_entry->idx.oid), (uintmax_t)sz, (uintmax_t)src_size)	1	same	
+builtin/pack-objects.c	try_delta	error	warning(_("suboptimal pack - out of memory"))	1	same	
+builtin/pack-objects.c	ll_find_deltas	error	die(_("unable to create thread: %s"), strerror(ret))	1	same	
+builtin/pack-objects.c	add_tag_chain	error	die(_("unable to pack objects reachable from tag %s"), oid_to_hex(oid))	1	same	
+builtin/pack-objects.c	should_attempt_deltas	error	die(_("unable to get type of object %s"), oid_to_hex(&entry->idx.oid))	1	same	
+builtin/pack-objects.c	ll_find_deltas_by_region	error	die(_("unable to create thread: %s"), strerror(ret))	1	same	
+builtin/pack-objects.c	prepare_pack	error	die(_("inconsistency with delta count"))	1	same	
+builtin/pack-objects.c	git_pack_config	error	die(_("invalid pack.allowPackReuse value: '%s'"), v)	1	same	
+builtin/pack-objects.c	git_pack_config	error	die(_("invalid number of threads specified (%d)"), delta_search_threads)	1	same	
+builtin/pack-objects.c	git_pack_config	error	warning(_("no threads support, ignoring %s"), k)	1	same	
+builtin/pack-objects.c	git_pack_config	error	die(_("bad pack.indexVersion=%"PRIu32), pack_idx_opts.version)	1	same	
+builtin/pack-objects.c	git_pack_config	error	die(_("value of uploadpack.blobpackfileuri must be of the form '<object-hash> <pack-hash> <uri>' (got '%s')"), v)	1	same	
+builtin/pack-objects.c	git_pack_config	error	die(_("object already configured in another uploadpack.blobpackfileuri (got '%s')"), v)	1	same	
+builtin/pack-objects.c	add_object_entry_from_pack	error	die(_("could not get type of object %s in pack %s"), oid_to_hex(oid), p->pack_name)	1	same	
+builtin/pack-objects.c	pack_mtime_cmp	error	return -1	1	same	
+builtin/pack-objects.c	stdin_packs_add_pack_entries	error	die(_("could not find pack '%s'"), entry->key)	1	same	
+builtin/pack-objects.c	stdin_packs_read_input	error	die(_("packfile %s is a promisor but --exclude-promisor-objects was given"), p->pack_name)	1	same	
+builtin/pack-objects.c	stdin_packs_read_input	error	die(_("packfile %s cannot be accessed"), p->pack_name)	1	same	
+builtin/pack-objects.c	read_stdin_packs	error	die(_("revision walk setup failed"))	1	same	
+builtin/pack-objects.c	read_stdin_packs	error	die(_("revision walk setup failed"))	2	same	
+builtin/pack-objects.c	mark_pack_kept_in_core	error	die(_("could not find pack '%s'"), item->string)	1	same	
+builtin/pack-objects.c	enumerate_and_traverse_cruft_objects	error	die(_("unable to add cruft objects"))	1	same	
+builtin/pack-objects.c	enumerate_and_traverse_cruft_objects	error	die(_("revision walk setup failed"))	1	same	
+builtin/pack-objects.c	read_object_list_from_stdin	error	BUG("fgets returned NULL, not EOF, not error!")	1	same	
+builtin/pack-objects.c	read_object_list_from_stdin	error	die_errno("fgets")	1	same	
+builtin/pack-objects.c	read_object_list_from_stdin	error	die(_("expected edge object ID, got garbage:\n %s"), line)	1	same	
+builtin/pack-objects.c	read_object_list_from_stdin	error	die(_("expected object ID, got garbage:\n %s"), line)	1	same	
+builtin/pack-objects.c	option_parse_missing_action	error	die(_("invalid value for '%s': '%s'"), "--missing", arg)	1	same	
+builtin/pack-objects.c	add_objects_in_unpacked_packs	error	die(_("cannot open pack index"))	1	same	
+builtin/pack-objects.c	add_loose_object	error	warning(_("loose object at %s could not be examined"), path)	1	same	
+builtin/pack-objects.c	add_loose_object	error	error_errno("unable to stat %s", oid_to_hex(oid))	1	same	
+builtin/pack-objects.c	force_object_loose	error	error(_("cannot read object for %s"), oid_to_hex(oid))	1	same	
+builtin/pack-objects.c	force_object_loose	error	error(_("cannot map object %s to %s"), oid_to_hex(oid), compat->name)	1	same	
+builtin/pack-objects.c	loosen_unused_packed_objects	error	die(_("cannot open pack index"))	1	same	
+builtin/pack-objects.c	loosen_unused_packed_objects	error	die(_("unable to force loose object"))	1	same	
+builtin/pack-objects.c	get_object_list_from_bitmap	error	return -1	1	same	
+builtin/pack-objects.c	get_object_list_from_bitmap	error	BUG("expected non-empty reuse bitmap")	1	same	
+builtin/pack-objects.c	add_objects_by_path	error	die(_("could not find commit %s"), oid_to_hex(oid))	1	fixed	island marks were also propagated from excluded commits
+builtin/pack-objects.c	get_object_list	error	die("not an object name '%s'", line+10)	1	same	
+builtin/pack-objects.c	get_object_list	error	die(_("not a rev '%s'"), line)	1	same	
+builtin/pack-objects.c	get_object_list	error	die(_("bad revision '%s'"), line)	1	same	
+builtin/pack-objects.c	get_object_list	error	warning(_("failed to pack objects via path-walk"))	1	same	
+builtin/pack-objects.c	get_object_list	error	die(_("revision walk setup failed"))	1	same	
+builtin/pack-objects.c	get_object_list	error	die(_("unable to add recent objects"))	1	same	
+builtin/pack-objects.c	get_object_list	error	die(_("revision walk setup failed"))	2	same	
+builtin/pack-objects.c	option_parse_index_version	error	die(_("unsupported index version %s"), val)	1	same	
+builtin/pack-objects.c	option_parse_index_version	error	die(_("bad index version '%s'"), val)	1	same	
+builtin/pack-objects.c	is_not_in_promisor_pack_obj	error	BUG("should_include_obj should only be called on existing objects")	1	same	
+builtin/pack-objects.c	parse_stdin_packs_mode	error	die(_("invalid value for '%s': '%s'"), opt->long_name, arg)	1	same	
+builtin/pack-objects.c	cmd_pack_objects	error	BUG("too many dfs states, increase OE_DFS_STATE_BITS")	1	same	
+builtin/pack-objects.c	cmd_pack_objects	error	usage_with_options(pack_usage, pack_objects_options)	1	same	
+builtin/pack-objects.c	cmd_pack_objects	error	warning(_("delta chain depth %d is too deep, forcing %d"), depth, (1<<OE_DEPTH_BITS)-1)	1	same	
+builtin/pack-objects.c	cmd_pack_objects	error	warning(_("pack.deltaCacheLimit is too high, forcing %d"), (1U<<OE_Z_DELTA_BITS)-1)	1	same	
+builtin/pack-objects.c	cmd_pack_objects	error	warning(_("cannot use %s with %s"), option, "--path-walk")	1	same	
+builtin/pack-objects.c	cmd_pack_objects	error	die_for_incompatible_opt2(exclude_promisor_objects, "--exclude-promisor-objects", exclude_promisor_objects_best_effort, "--exclude-promisor-objects-best-effort")	1	same	
+builtin/pack-objects.c	cmd_pack_objects	error	die(_("bad pack compression level %d"), cfg->pack_compression_level)	1	same	
+builtin/pack-objects.c	cmd_pack_objects	error	warning(_("no threads support, ignoring --threads"))	1	same	
+builtin/pack-objects.c	cmd_pack_objects	error	die(_("--max-pack-size cannot be used to build a pack for transfer"))	1	same	
+builtin/pack-objects.c	cmd_pack_objects	error	warning(_("minimum pack size limit is 1 MiB"))	1	same	
+builtin/pack-objects.c	cmd_pack_objects	error	die(_("--thin cannot be used to build an indexable pack"))	1	same	
+builtin/pack-objects.c	cmd_pack_objects	error	die_for_incompatible_opt2(keep_unreachable, "--keep-unreachable", unpack_unreachable, "--unpack-unreachable")	1	same	
+builtin/pack-objects.c	cmd_pack_objects	error	die_for_incompatible_opt2(stdin_packs, "--stdin-packs", filter_options.choice, "--filter")	1	same	
+builtin/pack-objects.c	cmd_pack_objects	error	die(_("cannot use internal rev list with --stdin-packs"))	1	same	
+builtin/pack-objects.c	cmd_pack_objects	error	die(_("cannot use internal rev list with --cruft"))	1	same	
+builtin/pack-objects.c	cmd_pack_objects	error	die_for_incompatible_opt2(stdin_packs, "--stdin-packs", cruft, "--cruft")	1	same	
+builtin/prune-packed.c	cmd_prune_packed	error	usage_msg_opt(_("too many arguments"), prune_packed_usage, prune_packed_options)	1	same	
+builtin/prune.c	prune_tmp_file	error	error("Could not stat '%s'", fullpath)	1	same	
+builtin/prune.c	prune_tmp_file	file	remove_dir_recursively(&remove_dir_buf, 0)	1	same	
+builtin/prune.c	prune_tmp_file	file	unlink_or_warn(fullpath)	1	same	
+builtin/prune.c	prune_object	error	error("Could not stat '%s'", fullpath)	1	same	
+builtin/prune.c	prune_object	file	unlink_or_warn(fullpath)	1	same	
+builtin/prune.c	prune_subdir	file	rmdir(path)	1	same	
+builtin/prune.c	cmd_prune	error	die(_("cannot prune in a precious-objects repo"))	1	same	
+builtin/prune.c	cmd_prune	error	die("unrecognized argument: %s", name)	1	same	
+builtin/refs.c	cmd_refs_migrate	error	usage(_("too many arguments"))	1	same	
+builtin/refs.c	cmd_refs_migrate	error	usage(_("missing --ref-storage-format=<format>"))	1	same	
+builtin/refs.c	cmd_refs_migrate	error	error(_("unknown ref storage format '%s'"), format_str)	1	same	
+builtin/refs.c	cmd_refs_migrate	error	error(_("repository already uses '%s' format"), ref_storage_format_to_name(format))	1	same	
+builtin/refs.c	cmd_refs_migrate	error	error("%s", errbuf.buf)	1	same	
+builtin/refs.c	cmd_refs_verify	error	usage(_("'git refs verify' takes no arguments"))	1	same	
+builtin/refs.c	cmd_refs_exists	error	die(_("'git refs exists' requires a reference"))	1	same	
+builtin/refs.c	cmd_refs_exists	error	error(_("reference does not exist"))	1	same	
+builtin/refs.c	cmd_refs_exists	error	error_errno(_("failed to look up reference"))	1	same	
+builtin/refs.c	cmd_refs_create	error	usage(_("create requires reference name and an object ID"))	1	same	
+builtin/refs.c	cmd_refs_create	error	die(_("refusing to perform update with empty message"))	1	same	
+builtin/refs.c	cmd_refs_create	error	die(_("invalid object ID: '%s'"), argv[1])	1	same	
+builtin/refs.c	cmd_refs_create	error	die(_("cannot create reference with null new object ID"))	1	same	
+builtin/refs.c	cmd_refs_delete	error	usage(_("delete requires reference name and an optional old object ID"))	1	same	
+builtin/refs.c	cmd_refs_delete	error	die(_("refusing to perform update with empty message"))	1	same	
+builtin/refs.c	cmd_refs_delete	error	die(_("invalid old object ID: '%s'"), argv[1])	1	same	
+builtin/refs.c	cmd_refs_delete	error	die(_("cannot delete reference with null old object ID"))	1	same	
+builtin/refs.c	cmd_refs_update	error	usage(_("update requires reference name, new value and an optional old value"))	1	same	
+builtin/refs.c	cmd_refs_update	error	die(_("refusing to perform update with empty message"))	1	same	
+builtin/refs.c	cmd_refs_update	error	die(_("invalid new object ID: '%s'"), argv[1])	1	same	
+builtin/refs.c	cmd_refs_update	error	die(_("invalid old object ID: '%s'"), argv[2])	1	same	
+builtin/refs.c	cmd_refs_rename	error	usage(_("rename requires old and new reference name"))	1	same	
+builtin/refs.c	cmd_refs_rename	error	die(_("refusing to perform update with empty message"))	1	same	
+builtin/refs.c	cmd_refs_rename	error	die(_("invalid ref format: '%s'"), oldref)	1	same	
+builtin/refs.c	cmd_refs_rename	error	die(_("invalid ref format: '%s'"), newref)	1	same	
+builtin/refs.c	cmd_refs_rename	error	die(_("reference does not exist: '%s'"), oldref)	1	same	
+builtin/refs.c	cmd_refs_rename	error	die(_("reference already exists: '%s'"), newref)	1	same	
+builtin/repack.c	option_parse_write_midx	error	error(_("unknown value for %s: %s"), opt->long_name, arg)	1	same	
+builtin/repack.c	cmd_repack	error	die_for_incompatible_opt2(drop_filtered, "--drop-filtered", !!filter_to, "--filter-to")	1	same	
+builtin/repack.c	cmd_repack	error	die(_("--dry-run only takes effect with --drop-filtered"))	1	same	
+builtin/repack.c	cmd_repack	error	die(_("--drop-filtered requires --filter"))	1	same	
+builtin/repack.c	cmd_repack	error	die(_("--drop-filtered requires -a"))	1	same	
+builtin/repack.c	cmd_repack	error	die(_("--drop-filtered only supports --filter=blob:limit=<n> for now"))	1	same	
+builtin/repack.c	cmd_repack	error	die(_("options '%s' and '%s' cannot be used together"), "--drop-filtered", "--write-bitmap-index")	1	same	
+builtin/repack.c	cmd_repack	error	die(_("--drop-filtered requires a promisor remote"))	1	same	
+builtin/repack.c	cmd_repack	error	die(_("--drop-filtered cannot be used while another operation (merge, rebase, am, cherry-pick, revert, or bisect) is in progress"))	1	same	
+builtin/repack.c	cmd_repack	error	die(_("could not read the index"))	1	same	
+builtin/repack.c	cmd_repack	error	die(_("cannot drop '%s' (%s): it is referenced by the current index"), ce->name, oid_to_hex(&ce->oid))	1	same	
+builtin/repack.c	cmd_repack	error	die(_("cannot delete packs in a precious-objects repo"))	1	same	
+builtin/repack.c	cmd_repack	error	die_for_incompatible_opt3(unpack_unreachable||(pack_everything&LOOSEN_UNREACHABLE), "-A", keep_unreachable, "-k/--keep-unreachable", pack_everything&PACK_CRUFT, "--cruft")	1	same	
+builtin/repack.c	cmd_repack	error	die(_(incremental_bitmap_conflict_error))	1	same	
+builtin/repack.c	cmd_repack	error	warning(_("disabling bitmap writing, as some objects are not being packed"))	1	same	
+builtin/repack.c	cmd_repack	error	die(_("invalid value for %s: %d"), "--midx-split-factor", config_ctx.midx_split_factor)	1	same	
+builtin/repack.c	cmd_repack	error	die(_("invalid value for %s: %d"), "--midx-new-layer-threshold", config_ctx.midx_new_layer_threshold)	1	same	
+builtin/repack.c	cmd_repack	file	xmks_tempfile(path.buf)	1	same	
+builtin/repack.c	cmd_repack	error	die(_("options '%s' and '%s' cannot be used together"), "--geometric", "-A/-a")	1	same	
+builtin/repack.c	cmd_repack	error	die(_("option '%s' can only be used along with '%s'"), "--filter-to", "--filter")	1	same	
+builtin/repack.c	cmd_repack	start	start_command(&cmd)	1	unread	
+builtin/unpack-objects.c	add_object_buffer	error	die("object %s tried to add buffer twice!", oid_to_hex(&object->oid))	1	same	
+builtin/unpack-objects.c	fill	error	die("cannot fill %d bytes", min)	1	same	
+builtin/unpack-objects.c	fill	error	die("early EOF")	1	same	
+builtin/unpack-objects.c	fill	error	die_errno("read error on input")	1	same	
+builtin/unpack-objects.c	use	error	die("used more bytes than were available")	1	same	
+builtin/unpack-objects.c	use	error	die("pack too large for current definition of off_t")	1	same	
+builtin/unpack-objects.c	use	error	die(_("pack exceeds maximum allowed size"))	1	same	
+builtin/unpack-objects.c	get_data	error	error("inflate returned %d", ret)	1	same	
+builtin/unpack-objects.c	get_data	error	exit(1)	1	same	
+builtin/unpack-objects.c	write_cached_object	error	die("failed to write object %s", oid_to_hex(&obj->oid))	1	same	
+builtin/unpack-objects.c	check_object	error	die("object type mismatch")	1	same	
+builtin/unpack-objects.c	check_object	error	die("object of unexpected type")	1	same	
+builtin/unpack-objects.c	check_object	error	die("Whoops! Cannot find object '%s'", oid_to_hex(&obj->oid))	1	same	
+builtin/unpack-objects.c	check_object	error	die("fsck error in packed object")	1	same	
+builtin/unpack-objects.c	check_object	error	die("Error on reachable objects of %s", oid_to_hex(&obj->oid))	1	same	
+builtin/unpack-objects.c	write_object	error	die("failed to write object")	1	same	
+builtin/unpack-objects.c	write_object	error	die("failed to write object")	2	same	
+builtin/unpack-objects.c	write_object	error	die("invalid blob object")	1	same	
+builtin/unpack-objects.c	write_object	error	die("invalid %s", type_name(type))	1	same	
+builtin/unpack-objects.c	resolve_delta	error	die("failed to apply delta")	1	same	
+builtin/unpack-objects.c	stream_blob	error	die(_("failed to write object in stream"))	1	same	
+builtin/unpack-objects.c	stream_blob	error	die(_("inflate returned (%d)"), in_stream.status)	1	same	
+builtin/unpack-objects.c	stream_blob	error	die(_("invalid blob object from stream"))	1	same	
+builtin/unpack-objects.c	unpack_delta_entry	error	die("offset value overflow for delta base object")	1	same	
+builtin/unpack-objects.c	unpack_delta_entry	error	die("offset value out of bound for delta base object")	1	same	
+builtin/unpack-objects.c	unpack_delta_entry	error	error("failed to read delta-pack base object %s", oid_to_hex(&base_oid))	1	same	
+builtin/unpack-objects.c	unpack_delta_entry	error	exit(1)	1	same	
+builtin/unpack-objects.c	unpack_one	error	die(_("object size too large for this platform"))	1	same	
+builtin/unpack-objects.c	unpack_one	error	error("bad object type %d", type)	1	same	
+builtin/unpack-objects.c	unpack_one	error	exit(1)	1	same	
+builtin/unpack-objects.c	unpack_all	error	die("bad pack file")	1	same	
+builtin/unpack-objects.c	unpack_all	error	die("unknown pack file version %"PRIu32, get_be32(hdr))	1	same	
+builtin/unpack-objects.c	unpack_all	error	die("unresolved deltas left after unpacking")	1	same	
+builtin/unpack-objects.c	cmd_unpack_objects	error	die(_("bad --pack_header: %s"), arg)	1	same	
+builtin/unpack-objects.c	cmd_unpack_objects	error	usage(unpack_usage)	1	same	
+builtin/unpack-objects.c	cmd_unpack_objects	error	usage(unpack_usage)	2	same	
+builtin/unpack-objects.c	cmd_unpack_objects	error	die(_("fsck error in pack objects"))	1	same	
+builtin/unpack-objects.c	cmd_unpack_objects	error	die("final sha1 did not match")	1	same	
+builtin/update-ref.c	parse_arg	error	die("badly quoted argument: %s", orig)	1	same	
+builtin/update-ref.c	parse_arg	error	die("unexpected character after quoted argument: %s", orig)	1	same	
+builtin/update-ref.c	parse_refname	error	die("invalid ref format: %s", ref.buf)	1	same	
+builtin/update-ref.c	parse_next_refname	error	die("expected SP but got: %s", *next)	1	same	
+builtin/update-ref.c	parse_next_arg	error	die("expected SP but got: %s", *next)	1	same	
+builtin/update-ref.c	parse_next_oid	error	die("%s %s: expected SP but got: %s", command, refname, *next)	1	same	
+builtin/update-ref.c	parse_next_oid	error	die("%s %s: expected NUL but got: %s", command, refname, *next)	1	same	
+builtin/update-ref.c	parse_next_oid	error	warning("%s %s: missing <new-oid>, treating as zero", command, refname)	1	same	
+builtin/update-ref.c	parse_next_oid	error	die(flags&PARSE_SHA1_OLD?"%s %s: invalid <old-oid>: %s":"%s %s: invalid <new-oid>: %s", command, refname, arg.buf)	1	same	
+builtin/update-ref.c	parse_next_oid	error	die(flags&PARSE_SHA1_OLD?"%s %s: unexpected end of input when reading <old-oid>":"%s %s: unexpected end of input when reading <new-oid>", command, refname)	1	same	
+builtin/update-ref.c	print_rejected_refs	error	error("%s", details)	1	same	
+builtin/update-ref.c	handle_ref_transaction_error	error	die("%s", err->buf)	1	same	
+builtin/update-ref.c	parse_cmd_update	error	die("update: missing <ref>")	1	same	
+builtin/update-ref.c	parse_cmd_update	error	die("update %s: missing <new-oid>", refname)	1	same	
+builtin/update-ref.c	parse_cmd_update	error	die("update %s: extra input: %s", refname, next)	1	same	
+builtin/update-ref.c	parse_cmd_symref_update	error	die("symref-update: missing <ref>")	1	same	
+builtin/update-ref.c	parse_cmd_symref_update	error	die("symref-update %s: missing <new-target>", refname)	1	same	
+builtin/update-ref.c	parse_cmd_symref_update	error	die("symref-update %s: expected old value", refname)	1	same	
+builtin/update-ref.c	parse_cmd_symref_update	error	die("symref-update %s: invalid oid: %s", refname, old_target)	1	same	
+builtin/update-ref.c	parse_cmd_symref_update	error	die("symref-update %s: invalid ref: %s", refname, old_target)	1	same	
+builtin/update-ref.c	parse_cmd_symref_update	error	die("symref-update %s: invalid arg '%s' for old value", refname, old_arg)	1	same	
+builtin/update-ref.c	parse_cmd_symref_update	error	die("symref-update %s: extra input: %s", refname, next)	1	same	
+builtin/update-ref.c	parse_cmd_create	error	die("create: missing <ref>")	1	same	
+builtin/update-ref.c	parse_cmd_create	error	die("create %s: missing <new-oid>", refname)	1	same	
+builtin/update-ref.c	parse_cmd_create	error	die("create %s: zero <new-oid>", refname)	1	same	
+builtin/update-ref.c	parse_cmd_create	error	die("create %s: extra input: %s", refname, next)	1	same	
+builtin/update-ref.c	parse_cmd_symref_create	error	die("symref-create: missing <ref>")	1	same	
+builtin/update-ref.c	parse_cmd_symref_create	error	die("symref-create %s: missing <new-target>", refname)	1	same	
+builtin/update-ref.c	parse_cmd_symref_create	error	die("symref-create %s: extra input: %s", refname, next)	1	same	
+builtin/update-ref.c	parse_cmd_delete	error	die("delete: missing <ref>")	1	same	
+builtin/update-ref.c	parse_cmd_delete	error	die("delete %s: zero <old-oid>", refname)	1	same	
+builtin/update-ref.c	parse_cmd_delete	error	die("delete %s: extra input: %s", refname, next)	1	same	
+builtin/update-ref.c	parse_cmd_delete	error	die("%s", err.buf)	1	same	
+builtin/update-ref.c	parse_cmd_symref_delete	error	die("symref-delete: cannot operate with deref mode")	1	same	
+builtin/update-ref.c	parse_cmd_symref_delete	error	die("symref-delete: missing <ref>")	1	same	
+builtin/update-ref.c	parse_cmd_symref_delete	error	die("symref-delete %s: extra input: %s", refname, next)	1	same	
+builtin/update-ref.c	parse_cmd_symref_delete	error	die("%s", err.buf)	1	same	
+builtin/update-ref.c	parse_cmd_verify	error	die("verify: missing <ref>")	1	same	
+builtin/update-ref.c	parse_cmd_verify	error	die("verify %s: extra input: %s", refname, next)	1	same	
+builtin/update-ref.c	parse_cmd_verify	error	die("%s", err.buf)	1	same	
+builtin/update-ref.c	parse_cmd_symref_verify	error	die("symref-verify: cannot operate with deref mode")	1	same	
+builtin/update-ref.c	parse_cmd_symref_verify	error	die("symref-verify: missing <ref>")	1	same	
+builtin/update-ref.c	parse_cmd_symref_verify	error	die("symref-verify %s: extra input: %s", refname, next)	1	same	
+builtin/update-ref.c	parse_cmd_symref_verify	error	die("%s", err.buf)	1	same	
+builtin/update-ref.c	parse_cmd_option	error	die("option unknown: %s", next)	1	same	
+builtin/update-ref.c	parse_cmd_start	error	die("start: extra input: %s", next)	1	same	
+builtin/update-ref.c	parse_cmd_prepare	error	die("prepare: extra input: %s", next)	1	same	
+builtin/update-ref.c	parse_cmd_prepare	error	die("prepare: %s", error.buf)	1	same	
+builtin/update-ref.c	parse_cmd_abort	error	die("abort: extra input: %s", next)	1	same	
+builtin/update-ref.c	parse_cmd_abort	error	die("abort: %s", error.buf)	1	same	
+builtin/update-ref.c	parse_cmd_commit	error	die("commit: extra input: %s", next)	1	same	
+builtin/update-ref.c	parse_cmd_commit	error	die("commit: %s", error.buf)	1	same	
+builtin/update-ref.c	update_refs_stdin	error	die("%s", err.buf)	1	same	
+builtin/update-ref.c	update_refs_stdin	error	die("empty command in input")	1	same	
+builtin/update-ref.c	update_refs_stdin	error	die("whitespace before command: %s", input.buf)	1	same	
+builtin/update-ref.c	update_refs_stdin	error	die("unknown command: %s", input.buf)	1	same	
+builtin/update-ref.c	update_refs_stdin	error	die("cannot restart ongoing transaction")	1	same	
+builtin/update-ref.c	update_refs_stdin	error	die("prepared transactions can only be closed")	1	same	
+builtin/update-ref.c	update_refs_stdin	error	die("transaction is closed")	1	same	
+builtin/update-ref.c	update_refs_stdin	error	die("%s", err.buf)	2	same	
+builtin/update-ref.c	update_refs_stdin	error	die("%s", err.buf)	3	same	
+builtin/update-ref.c	update_refs_stdin	error	die("%s", err.buf)	4	same	
+builtin/update-ref.c	cmd_update_ref	error	die("Refusing to perform update with empty message.")	1	same	
+builtin/update-ref.c	cmd_update_ref	error	usage_with_options(git_update_ref_usage, options)	1	same	
+builtin/update-ref.c	cmd_update_ref	error	die("--batch-updates can only be used with --stdin")	1	same	
+builtin/update-ref.c	cmd_update_ref	error	usage_with_options(git_update_ref_usage, options)	2	same	
+builtin/update-ref.c	cmd_update_ref	error	usage_with_options(git_update_ref_usage, options)	3	same	
+builtin/update-ref.c	cmd_update_ref	error	usage_with_options(git_update_ref_usage, options)	4	same	
+builtin/update-ref.c	cmd_update_ref	error	die("%s: not a valid SHA1", value)	1	same	
+builtin/update-ref.c	cmd_update_ref	error	die("%s: not a valid old SHA1", oldval)	1	same	
+commit-graph.c	git_test_write_commit_graph_or_die	error	die("failed to write commit-graph under GIT_TEST_COMMIT_GRAPH")	1	same	
+commit-graph.c	commit_gen_cmp	error	return -1	1	same	
+commit-graph.c	commit_gen_cmp	error	return -1	2	same	
+commit-graph.c	load_commit_graph_one_fd_st	error	error(_("commit-graph file is too small"))	1	same	
+commit-graph.c	graph_read_oid_fanout	error	error(_("commit-graph oid fanout chunk is wrong size"))	1	same	
+commit-graph.c	graph_read_oid_fanout	error	error(_("commit-graph fanout values out of order"))	1	same	
+commit-graph.c	graph_read_oid_lookup	error	error(_("commit-graph OID lookup chunk is the wrong size"))	1	same	
+commit-graph.c	graph_read_commit_data	error	error(_("commit-graph commit data chunk is wrong size"))	1	same	
+commit-graph.c	graph_read_generation_data	error	error(_("commit-graph generations chunk is wrong size"))	1	same	
+commit-graph.c	graph_read_bloom_index	error	warning(_("commit-graph changed-path index chunk is too small"))	1	same	
+commit-graph.c	graph_read_bloom_index	error	return -1	1	same	
+commit-graph.c	graph_read_bloom_data	error	warning(_("ignoring too-small changed-path chunk (%"PRIuMAX" < %"PRIuMAX") in commit-graph file"), (uintmax_t)chunk_size, (uintmax_t)BLOOMDATA_CHUNK_HEADER_SIZE)	1	same	
+commit-graph.c	graph_read_bloom_data	error	return -1	1	same	
+commit-graph.c	commit_graph_parse	error	error(_("commit-graph signature %X does not match signature %X"), graph_signature, GRAPH_SIGNATURE)	1	same	
+commit-graph.c	commit_graph_parse	error	error(_("commit-graph version %X does not match version %X"), graph_version, GRAPH_VERSION)	1	same	
+commit-graph.c	commit_graph_parse	error	error(_("commit-graph hash version %X does not match version %X"), hash_version, oid_version(r->hash_algo))	1	same	
+commit-graph.c	commit_graph_parse	error	error(_("commit-graph file is too small to hold %u chunks"), graph->num_chunks)	1	same	
+commit-graph.c	commit_graph_parse	error	error(_("commit-graph required OID fanout chunk missing or corrupted"))	1	same	
+commit-graph.c	commit_graph_parse	error	error(_("commit-graph required OID lookup chunk missing or corrupted"))	1	same	
+commit-graph.c	commit_graph_parse	error	error(_("commit-graph required commit data chunk missing or corrupted"))	1	same	
+commit-graph.c	validate_mixed_bloom_settings	error	warning(_("disabling Bloom filters for commit-graph layer '%s' due to incompatible settings"), oid_to_hex(&g->oid))	1	same	
+commit-graph.c	add_graph_to_chain	error	warning(_("commit-graph has no base graphs chunk"))	1	same	
+commit-graph.c	add_graph_to_chain	error	warning(_("commit-graph base graphs chunk is too small"))	1	same	
+commit-graph.c	add_graph_to_chain	error	warning(_("commit-graph chain does not match"))	1	same	
+commit-graph.c	add_graph_to_chain	error	warning(_("commit count in base graph too high: %"PRIuMAX), (uintmax_t)chain->num_commits_in_base)	1	same	
+commit-graph.c	open_commit_graph_chain	error	warning(_("commit-graph chain file too small"))	1	same	
+commit-graph.c	load_commit_graph_chain_fd_st	error	warning(_("invalid commit-graph chain: line '%s' not a hash"), line.buf)	1	same	
+commit-graph.c	load_commit_graph_chain_fd_st	error	warning(_("unable to find all commit-graph files"))	1	same	
+commit-graph.c	load_oid_from_graph	error	BUG("NULL commit-graph")	1	same	
+commit-graph.c	load_oid_from_graph	error	die(_("invalid commit position. commit-graph is likely corrupt"))	1	same	
+commit-graph.c	insert_parent_or_die	error	die("invalid parent position %"PRIu32, pos)	1	same	
+commit-graph.c	insert_parent_or_die	error	die(_("could not find commit %s"), oid_to_hex(&oid))	1	same	
+commit-graph.c	fill_commit_graph_info	error	die(_("invalid commit position. commit-graph is likely corrupt"))	1	same	
+commit-graph.c	fill_commit_graph_info	error	die(_("commit-graph requires overflow generation data but has none"))	1	same	
+commit-graph.c	fill_commit_graph_info	error	die(_("commit-graph overflow generation data is too small"))	1	same	
+commit-graph.c	fill_commit_in_graph	error	error(_("commit-graph extra-edges pointer out of bounds"))	1	same	
+commit-graph.c	parse_commit_in_graph	error	die("dying as requested by the '%s' variable on commit-graph parse!", GIT_TEST_COMMIT_GRAPH_DIE_ON_PARSE)	1	same	
+commit-graph.c	get_commit_tree_in_graph_one	error	BUG("get_commit_tree_in_graph_one called from non-commit-graph commit")	1	same	
+commit-graph.c	write_graph_chunk_data	error	die(_("unable to parse commit %s"), oid_to_hex(&(*list)->object.oid))	1	same	
+commit-graph.c	write_graph_chunk_data	error	BUG("missing parent %s for commit %s", oid_to_hex(&parent->item->object.oid), oid_to_hex(&(*list)->object.oid))	1	same	
+commit-graph.c	write_graph_chunk_data	error	BUG("missing parent %s for commit %s", oid_to_hex(&parent->item->object.oid), oid_to_hex(&(*list)->object.oid))	2	same	
+commit-graph.c	write_graph_chunk_extra_edges	error	BUG("missing parent %s for commit %s", oid_to_hex(&parent->item->object.oid), oid_to_hex(&(*list)->object.oid))	1	same	
+commit-graph.c	add_packed_commits	error	die(_("unable to get type of object %s"), oid_to_hex(oid))	1	same	
+commit-graph.c	compute_generation_from_max	error	BUG("attempting unimplemented version")	1	same	
+commit-graph.c	fill_oids_from_packs	error	error(_("error adding pack %s"), pack_indexes->items[i].string)	1	same	
+commit-graph.c	fill_oids_from_packs	error	error(_("error opening index for %s"), pack_indexes->items[i].string)	1	same	
+commit-graph.c	write_graph_chunk_base	error	error(_("failed to write correct number of base graph ids"))	1	same	
+commit-graph.c	write_graph_chunk_base	error	return -1	1	same	
+commit-graph.c	write_commit_graph_file	file	safe_create_leading_directories(ctx->r, ctx->graph_name)	1	same	
+commit-graph.c	write_commit_graph_file	error	error(_("unable to create leading directories of %s"), ctx->graph_name)	1	same	
+commit-graph.c	write_commit_graph_file	error	return -1	1	same	
+commit-graph.c	write_commit_graph_file	file	repo_hold_lock_file_for_update_mode(ctx->r, &lk, lock_name, LOCK_DIE_ON_ERROR, 0444)	1	same	
+commit-graph.c	write_commit_graph_file	file	mks_tempfile_m(ctx->graph_name, 0444)	1	same	
+commit-graph.c	write_commit_graph_file	error	error(_("unable to create temporary graph layer"))	1	same	
+commit-graph.c	write_commit_graph_file	error	return -1	2	same	
+commit-graph.c	write_commit_graph_file	file	adjust_shared_perm(ctx->r, get_tempfile_path(graph_layer))	1	same	
+commit-graph.c	write_commit_graph_file	error	error(_("unable to adjust shared permissions for '%s'"), get_tempfile_path(graph_layer))	1	same	
+commit-graph.c	write_commit_graph_file	error	return -1	3	same	
+commit-graph.c	write_commit_graph_file	file	repo_hold_lock_file_for_update_mode(ctx->r, &lk, ctx->graph_name, LOCK_DIE_ON_ERROR, 0444)	1	same	
+commit-graph.c	write_commit_graph_file	error	error(_("unable to open commit-graph chain file"))	1	same	
+commit-graph.c	write_commit_graph_file	error	return -1	4	same	
+commit-graph.c	write_commit_graph_file	file	rename(ctx->base_graph_name, dest)	1	same	
+commit-graph.c	write_commit_graph_file	error	error(_("failed to rename base commit-graph file"))	1	same	
+commit-graph.c	write_commit_graph_file	error	return -1	5	same	
+commit-graph.c	write_commit_graph_file	file	unlink(graph_name)	1	same	
+commit-graph.c	write_commit_graph_file	file	rename_tempfile(&graph_layer, final_graph_name)	1	same	
+commit-graph.c	write_commit_graph_file	error	error(_("failed to rename temporary commit-graph file"))	1	same	
+commit-graph.c	write_commit_graph_file	error	return -1	6	same	
+commit-graph.c	write_commit_graph_file	file	commit_lock_file(&lk)	1	same	
+commit-graph.c	split_graph_merge_strategy	error	die(_("cannot merge graphs with %"PRIuMAX", %"PRIuMAX" commits"), (uintmax_t)num_commits, (uintmax_t)g->num_commits)	1	same	
+commit-graph.c	split_graph_merge_strategy	error	BUG("split_graph_merge_strategy: num_commit_graphs_after should be 1 with --split=replace")	1	same	
+commit-graph.c	merge_commit_graph	error	die(_("cannot merge graph %s, too many commits: %"PRIuMAX), oid_to_hex(&g->oid), (uintmax_t)st_add(ctx->commits.nr, g->num_commits))	1	same	
+commit-graph.c	expire_commit_graphs	file	unlink(chain_file_name)	1	same	
+commit-graph.c	expire_commit_graphs	file	unlink(path.buf)	1	same	
+commit-graph.c	commit_graph_write	error	BUG("attempting to write commit-graph with mutually incompatible options")	1	same	
+commit-graph.c	commit_graph_write	error	warning(_("attempting to write a commit-graph, but 'core.commitGraph' is disabled"))	1	same	
+commit-graph.c	commit_graph_write	error	warning(_("attempting to write a commit-graph, but 'commitGraph.changedPathsVersion' (%d) is not supported"), r->settings.commit_graph_changed_paths_version)	1	same	
+commit-graph.c	commit_graph_write	error	error(_("too many commits to write graph"))	1	same	
+csum-file.c	verify_buffer_or_die	error	die_errno("%s: sha1 file read error", f->name)	1	same	
+csum-file.c	verify_buffer_or_die	error	die("%s: sha1 file truncated", f->name)	1	same	
+csum-file.c	verify_buffer_or_die	error	die("sha1 file '%s' validation error", f->name)	1	same	
+csum-file.c	flush	error	die("sha1 file '%s' write error. Out of diskspace", f->name)	1	same	
+csum-file.c	flush	error	die_errno("sha1 file '%s' write error", f->name)	1	same	
+csum-file.c	finalize_hashfile	file	fsync_component_or_die(component, f->fd, f->name)	1	same	
+csum-file.c	finalize_hashfile	error	die_errno("%s: sha1 file error on close", f->name)	1	same	
+csum-file.c	finalize_hashfile	error	die_errno("%s: error when reading the tail of sha1 file", f->name)	1	same	
+csum-file.c	finalize_hashfile	error	die("%s: sha1 file has trailing garbage", f->name)	1	same	
+csum-file.c	finalize_hashfile	error	die_errno("%s: sha1 file error on close", f->name)	2	same	
+csum-file.c	hashfile_truncate	file	ftruncate(f->fd, offset)	1	same	
+csum-file.c	hashfile_truncate	error	return -1	1	same	
+loose.c	loose_object_map_read	error	return -1	1	same	
+loose.c	repo_read_loose_object_map	error	return -1	1	same	
+loose.c	write_one_object	file	repo_hold_lock_file_for_update_timeout(loose->base.odb->repo, &lock, path.buf, LOCK_DIE_ON_ERROR, LOOSE_OBJECT_IDX_LOCK_TIMEOUT_MS)	1	same	
+loose.c	write_one_object	file	adjust_shared_perm(loose->base.odb->repo, path.buf)	1	same	
+loose.c	write_one_object	file	rollback_lock_file(&lock)	1	same	
+loose.c	write_one_object	error	error_errno(_("failed to write loose object index %s"), path.buf)	1	same	
+loose.c	write_one_object	file	rollback_lock_file(&lock)	2	same	
+loose.c	write_one_object	error	return -1	1	same	
+loose.c	repo_loose_object_map_oid	error	return -1	1	same	
+loose.c	loose_object_idx_merge	error	error(_("unable to read loose object index %s"), src)	1	same	
+loose.c	loose_object_idx_merge	file	repo_hold_lock_file_for_update_timeout(repo, &lock, dst, 0, LOOSE_OBJECT_IDX_LOCK_TIMEOUT_MS)	1	same	
+loose.c	loose_object_idx_merge	error	error_errno(_("unable to lock %s"), dst)	1	same	
+loose.c	loose_object_idx_merge	error	error(_("unable to read loose object index %s"), dst)	1	same	
+loose.c	loose_object_idx_merge	error	error_errno(_("unable to write %s"), get_lock_file_path(&lock))	1	same	
+loose.c	loose_object_idx_merge	file	commit_lock_file(&lock)	1	same	
+loose.c	loose_object_idx_merge	error	error_errno(_("unable to write %s"), dst)	1	same	
+loose.c	loose_object_idx_merge	file	rollback_lock_file(&lock)	1	same	
+midx-write.c	write_midx_header	error	BUG("unexpected MIDX version: %d", version)	1	same	
+midx-write.c	add_pack_to_midx	error	warning(_("failed to add packfile '%s'"), full_path)	1	same	
+midx-write.c	add_pack_to_midx	error	warning(_("failed to open pack-index '%s'"), full_path)	1	same	
+midx-write.c	midx_oid_compare	error	return -1	1	same	
+midx-write.c	midx_oid_compare	error	return -1	2	same	
+midx-write.c	fill_pack_entry	error	die(_("failed to locate object %d in packfile"), cur_object)	1	same	
+midx-write.c	midx_fanout_grow	error	BUG("negative growth in midx_fanout_grow() (%"PRIuMAX" < %"PRIuMAX")", (uintmax_t)nr, (uintmax_t)fanout->nr)	1	same	
+midx-write.c	write_midx_pack_names	error	BUG("incorrect pack-file order: %s before %s", ctx->info[i-1].pack_name, ctx->info[i].pack_name)	1	same	
+midx-write.c	write_midx_bitmapped_packs	error	BUG("pack '%s' has no bitmap position, but has %d bitmapped object(s)", pack->pack_name, pack->bitmap_nr)	1	same	
+midx-write.c	write_midx_oid_lookup	error	BUG("OIDs not in order: %s >= %s", oid_to_hex(&obj->oid), oid_to_hex(&next->oid))	1	same	
+midx-write.c	write_midx_object_offsets	error	BUG("object %s is in an expired pack with int-id %d", oid_to_hex(&obj->oid), obj->pack_int_id)	1	same	
+midx-write.c	write_midx_object_offsets	error	BUG("object %s requires a large offset (%"PRIx64") but the MIDX is not writing large offsets!", oid_to_hex(&obj->oid), obj->offset)	1	same	
+midx-write.c	write_midx_large_offsets	error	BUG("too many large-offset objects")	1	same	
+midx-write.c	midx_pack_order_cmp	error	return -1	1	same	
+midx-write.c	midx_pack_order_cmp	error	return -1	2	same	
+midx-write.c	write_midx_reverse_index	file	finalize_object_file(ctx->repo, tmp_file, buf.buf)	1	same	
+midx-write.c	write_midx_reverse_index	error	die(_("cannot store reverse index file"))	1	same	
+midx-write.c	add_ref_to_pending	error	warning("symbolic ref is dangling: %s", ref->name)	1	same	
+midx-write.c	read_refs_snapshot	error	die(_("could not parse line: %s"), buf.buf)	1	same	
+midx-write.c	read_refs_snapshot	error	die(_("malformed line: %s"), buf.buf)	1	same	
+midx-write.c	find_commits_for_midx_bitmap	error	die(_("revision walk setup failed"))	1	same	
+midx-write.c	fill_pack_from_midx	error	error(_("could not load pack %d"), pack_int_id)	1	same	
+midx-write.c	fill_packs_from_midx	error	return -1	1	same	
+midx-write.c	compactible_packs_between	error	die(_("too many packs, unable to compact"))	1	same	
+midx-write.c	compactible_packs_between	error	BUG("unexpected number of packs in base during compaction: %"PRIu32" < %"PRIu32, nr, from->num_packs_in_base)	1	same	
+midx-write.c	fill_packs_from_midx_range	error	die(_("could not determine preferred pack"))	1	same	
+midx-write.c	fill_packs_from_midx_range	error	return -1	1	same	
+midx-write.c	fill_packs_from_midx_range	error	return -1	2	same	
+midx-write.c	link_midx_to_chain	file	link(from.buf, to.buf)	1	same	
+midx-write.c	link_midx_to_chain	error	error_errno(_("unable to link '%s' to '%s'"), from.buf, to.buf)	1	same	
+midx-write.c	clear_midx_files	file	unlink(buf.buf)	1	same	
+midx-write.c	clear_midx_files	error	die_errno(_("failed to clear multi-pack-index at %s"), buf.buf)	1	same	
+midx-write.c	midx_needs_update	error	BUG("same pack added twice?")	1	same	
+midx-write.c	write_midx_internal	error	die(_("unknown MIDX version: %d"), ctx.version)	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	die(_("cannot perform MIDX compaction with v1 format"))	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	BUG("expected non-NULL 'from' MIDX during compaction")	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	BUG("expected non-NULL 'to' MIDX during compaction")	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	file	safe_create_leading_directories(r, midx_name.buf)	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	die_errno(_("unable to create leading directories of %s"), midx_name.buf)	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	warning(_("ignoring existing multi-pack-index; checksum mismatch"))	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	error(_("could not find base MIDX '%s'"), opts->incremental_base)	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	error(_("could not load reverse index for MIDX %s"), midx_get_checksum_hex(m))	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	warning(_("unknown preferred pack: '%s'"), opts->preferred_pack_name)	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	BUG("cannot write a MIDX bitmap during expiration")	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	die(_("failed to open preferred pack %s"), ctx.info[ctx.preferred_pack_idx].pack_name)	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	error(_("cannot select preferred pack %s with no objects"), preferred->pack_name)	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	BUG("performing MIDX compaction with v1 MIDX")	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	error(_("did not see pack-file %s to drop"), opts->packs_to_drop->items[drop_index].string)	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	warning(_("preferred pack '%s' is expired"), opts->preferred_pack_name)	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	error(_("no pack files to index."))	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	file	repo_hold_lock_file_for_update(r, &lk, lock_name.buf, LOCK_DIE_ON_ERROR)	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	file	mks_tempfile_m(midx_name.buf, 0444)	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	error(_("unable to create temporary MIDX layer"))	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	file	adjust_shared_perm(r, get_tempfile_path(incr))	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	error(_("unable to adjust shared permissions for '%s'"), get_tempfile_path(incr))	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	file	repo_hold_lock_file_for_update(r, &lk, midx_name.buf, LOCK_DIE_ON_ERROR)	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	BUG("cannot write a bitmap without any objects")	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	error(_("could not write multi-pack bitmap"))	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	die(_("too many multi-pack-indexes"))	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	BUG("lockfile held with MIDX_WRITE_NO_CHAIN set?")	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	error_errno(_("unable to open multi-pack-index chain file"))	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	file	rename_tempfile(&incr, final_midx_name.buf)	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	error_errno(_("unable to rename new multi-pack-index layer"))	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	file	commit_lock_file(&lk)	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	write_midx_internal	error	die_errno(_("could not write multi-pack-index"))	1	differs	compaction: C ignores a failure of fill_packs_from_midx_range and goes on with a partly filled list; ori fails
+midx-write.c	expire_midx_packs	error	die(_("cannot expire packs from an incremental multi-pack-index"))	1	same	
+midx-write.c	expire_midx_packs	file	unlink_pack_path(pack_name, 0)	1	same	
+midx-write.c	compare_by_mtime	error	return -1	1	same	
+midx-write.c	midx_repack	error	die(_("cannot repack an incremental multi-pack-index"))	1	same	
+midx-write.c	midx_repack	start	start_command(&cmd)	1	unread	
+midx-write.c	midx_repack	error	error(_("could not start pack-objects"))	1	same	
+midx-write.c	midx_repack	start	finish_command(&cmd)	1	unread	
+midx-write.c	midx_repack	error	error(_("could not finish pack-objects"))	1	same	
+midx.c	midx_read_oid_fanout	error	error(_("multi-pack-index OID fanout is of the wrong size"))	1	same	
+midx.c	midx_read_oid_fanout	error	error(_("oid fanout out of order: fanout[%d] = %"PRIx32" > %"PRIx32" = fanout[%d]"), i, oid_fanout1, oid_fanout2, i+1)	1	same	
+midx.c	midx_read_oid_lookup	error	error(_("multi-pack-index OID lookup chunk is the wrong size"))	1	same	
+midx.c	midx_read_object_offsets	error	error(_("multi-pack-index object offset chunk is the wrong size"))	1	same	
+midx.c	load_multi_pack_index_one	error	error_errno(_("failed to read %s"), midx_name)	1	same	
+midx.c	load_multi_pack_index_one	error	error(_("multi-pack-index file %s is too small"), midx_name)	1	same	
+midx.c	load_multi_pack_index_one	error	die(_("multi-pack-index signature 0x%08x does not match signature 0x%08x"), m->signature, MIDX_SIGNATURE)	1	same	
+midx.c	load_multi_pack_index_one	error	die(_("multi-pack-index version %d not recognized"), m->version)	1	same	
+midx.c	load_multi_pack_index_one	error	error(_("multi-pack-index hash version %u does not match version %u"), hash_version, oid_version(r->hash_algo))	1	same	
+midx.c	load_multi_pack_index_one	error	die(_("multi-pack-index required pack-name chunk missing or corrupted"))	1	same	
+midx.c	load_multi_pack_index_one	error	die(_("multi-pack-index required OID fanout chunk missing or corrupted"))	1	same	
+midx.c	load_multi_pack_index_one	error	die(_("multi-pack-index required OID lookup chunk missing or corrupted"))	1	same	
+midx.c	load_multi_pack_index_one	error	die(_("multi-pack-index required object offsets chunk missing or corrupted"))	1	same	
+midx.c	load_multi_pack_index_one	error	die(_("multi-pack-index pack-name chunk is too short"))	1	same	
+midx.c	load_multi_pack_index_one	error	die(_("multi-pack-index pack names out of order: '%s' before '%s'"), m->pack_names[i-1], m->pack_names[i])	1	same	
+midx.c	open_multi_pack_index_chain	error	warning(_("multi-pack-index chain file too small"))	1	same	
+midx.c	add_midx_to_chain	error	warning(_("pack count in base MIDX too high: %"PRIuMAX), (uintmax_t)midx_chain->num_packs_in_base)	1	same	
+midx.c	add_midx_to_chain	error	warning(_("object count in base MIDX too high: %"PRIuMAX), (uintmax_t)midx_chain->num_objects_in_base)	1	same	
+midx.c	load_midx_chain_fd_st	error	warning(_("invalid multi-pack-index chain: line '%s' not a hash"), buf.buf)	1	same	
+midx.c	load_midx_chain_fd_st	error	warning(_("unable to find all multi-pack index files"))	1	same	
+midx.c	midx_for_object	error	BUG("NULL multi-pack-index for object position: %"PRIu32, pos)	1	same	
+midx.c	midx_for_object	error	die(_("invalid MIDX object position, MIDX is likely corrupt"))	1	same	
+midx.c	midx_for_pack	error	BUG("NULL multi-pack-index for pack ID: %"PRIu32, pack_int_id)	1	same	
+midx.c	midx_for_pack	error	die(_("bad pack-int-id: %u (%u total packs)"), pack_int_id, m->num_packs+m->num_packs_in_base)	1	same	
+midx.c	nth_bitmapped_pack	error	error(_("MIDX does not contain the BTMP chunk"))	1	differs	a BTMP chunk that is too short is an error; C reads behind the chunk
+midx.c	nth_bitmapped_pack	error	error(_("could not load bitmapped pack %"PRIu32), pack_int_id)	1	differs	a BTMP chunk that is too short is an error; C reads behind the chunk
+midx.c	nth_midxed_offset	error	die(_("multi-pack-index stores a 64-bit offset, but off_t is too small"))	1	same	
+midx.c	nth_midxed_offset	error	die(_("multi-pack-index large offset out of bounds"))	1	same	
+midx.c	nth_midxed_pack_int_id	error	die(_("bad pack-int-id: %"PRIu32" (%"PRIu32" total packs)"), pack_int_id, m->num_packs)	1	same	
+midx.c	midx_preferred_pack	error	return -1	1	same	
+midx.c	midx_preferred_pack	error	return -1	2	same	
+midx.c	clear_midx_file_ext	file	unlink(full_path)	1	same	
+midx.c	clear_midx_file_ext	error	die_errno(_("failed to remove %s"), full_path)	1	same	
+midx.c	clear_midx_file	file	remove_path(midx.buf)	1	same	
+midx.c	clear_midx_file	error	die(_("failed to clear multi-pack-index at %s"), midx.buf)	1	same	
+midx.c	clear_incremental_midx_files	file	remove_path(chain.buf)	1	same	
+midx.c	clear_incremental_midx_files	error	die(_("failed to clear multi-pack-index chain at %s"), chain.buf)	1	same	
+midx.c	verify_midx_file	error	error(_("multi-pack-index file exists, but failed to parse"))	1	same	
+object-file.c	format_object_header	error	BUG("could not get a type name for 'enum object_type' value %d", type)	1	same	
+object-file.c	stream_object_signature	error	return -1	1	same	
+object-file.c	map_fd	error	error(_("object file %s is empty"), path)	1	same	
+object-file.c	unpack_loose_rest	error	error(_("corrupt loose object '%s'"), oid_to_hex(oid))	1	same	
+object-file.c	unpack_loose_rest	error	error(_("garbage at end of loose object '%s'"), oid_to_hex(oid))	1	same	
+object-file.c	parse_loose_header	error	return -1	1	fixed	the texts of the errors for a size that overflows
+object-file.c	parse_loose_header	error	return -1	2	fixed	the texts of the errors for a size that overflows
+object-file.c	parse_loose_header	error	return -1	3	fixed	the texts of the errors for a size that overflows
+object-file.c	check_collision	error	error_errno(_("unable to open %s"), source)	1	same	
+object-file.c	check_collision	error	error_errno(_("unable to open %s"), dest)	1	same	
+object-file.c	check_collision	error	error_errno(_("unable to read %s"), source)	1	same	
+object-file.c	check_collision	error	error_errno(_("unable to read %s"), dest)	1	same	
+object-file.c	check_collision	error	error(_("files '%s' and '%s' differ in contents"), source, dest)	1	same	
+object-file.c	finalize_object_file	file	finalize_object_file_flags(repo, tmpfile, filename, 0)	1	same	
+object-file.c	finalize_object_file_flags	file	link(tmpfile, filename)	1	same	
+object-file.c	finalize_object_file_flags	file	unlink_or_warn(tmpfile)	1	same	
+object-file.c	finalize_object_file_flags	file	rename(tmpfile, filename)	1	same	
+object-file.c	finalize_object_file_flags	file	unlink_or_warn(tmpfile)	2	same	
+object-file.c	finalize_object_file_flags	error	error_errno(_("unable to write file %s"), filename)	1	same	
+object-file.c	finalize_object_file_flags	error	error(_("unable to write repeatedly vanishing file %s"), filename)	1	same	
+object-file.c	finalize_object_file_flags	error	return -1	1	same	
+object-file.c	finalize_object_file_flags	file	unlink_or_warn(tmpfile)	3	same	
+object-file.c	finalize_object_file_flags	file	adjust_shared_perm(repo, filename)	1	same	
+object-file.c	finalize_object_file_flags	error	error(_("unable to set permission to '%s'"), filename)	1	same	
+object-file.c	odb_transaction_files_fsync	file	fsync_or_die(fd, filename)	1	same	
+object-file.c	odb_transaction_files_fsync	file	git_fsync(fd, FSYNC_WRITEOUT_ONLY)	1	same	
+object-file.c	odb_transaction_files_fsync	error	warning(_("core.fsyncMethod = batch is unsupported on this platform"))	1	same	
+object-file.c	odb_transaction_files_fsync	file	fsync_or_die(fd, filename)	2	same	
+object-file.c	hash_format_check_report	error	error(_("object fails fsck: %s"), message)	1	same	
+object-file.c	index_mem	error	die(_("refusing to create malformed object"))	1	same	
+object-file.c	index_core	error	error_errno(_("read error while indexing %s"), path?path:"<unknown>")	1	same	
+object-file.c	index_core	error	error(_("short read while indexing %s"), path?path:"<unknown>")	1	same	
+object-file.c	prepare_packfile_transaction	error	die_errno("unable to write pack header")	1	same	
+object-file.c	hash_stream	error	return -1	1	same	
+object-file.c	hash_stream	error	return -1	2	same	
+object-file.c	stream_to_pack	error	die("failed to read object data")	1	same	
+object-file.c	stream_to_pack	error	die("unexpected deflate failure: %d", status)	1	same	
+object-file.c	stream_to_pack	error	die("read %"PRIuMAX" bytes of object data, but expected %"PRIuMAX" bytes", (uintmax_t)bytes_read, (uintmax_t)stream->size)	1	same	
+object-file.c	flush_packfile_transaction	file	unlink_or_warn(state->pack_tmp_name)	1	same	
+object-file.c	index_path	error	error_errno("open("%s")", path)	1	same	
+object-file.c	index_path	error	error(_("%s: failed to insert into database"), path)	1	same	
+object-file.c	index_path	error	error_errno("readlink("%s")", path)	1	same	
+object-file.c	index_path	error	error(_("%s: failed to insert into database"), path)	2	same	
+object-file.c	index_path	error	error(_("'%s' does not have a commit checked out"), path)	1	same	
+object-file.c	index_path	error	error(_("cannot add a submodule of a different hash algorithm"))	1	same	
+object-file.c	index_path	error	error(_("%s: unsupported file type"), path)	1	same	
+object-file.c	for_each_file_in_obj_subdir	error	BUG("invalid loose object subdirectory: %x", subdir_nr)	1	same	
+object-file.c	for_each_file_in_obj_subdir	error	error_errno(_("unable to open %s"), path->buf)	1	same	
+object-file.c	check_stream_oid	error	error(_("corrupt loose object '%s'"), oid_to_hex(expected_oid))	1	same	
+object-file.c	check_stream_oid	error	return -1	1	same	
+object-file.c	check_stream_oid	error	error(_("garbage at end of loose object '%s'"), oid_to_hex(expected_oid))	1	same	
+object-file.c	check_stream_oid	error	return -1	2	same	
+object-file.c	check_stream_oid	error	error(_("hash mismatch for %s (expected %s)"), path, oid_to_hex(expected_oid))	1	same	
+object-file.c	check_stream_oid	error	return -1	3	same	
+object-file.c	read_loose_object	error	error_errno(_("unable to mmap %s"), path)	1	same	
+object-file.c	read_loose_object	error	error(_("unable to unpack header of %s"), path)	1	same	
+object-file.c	read_loose_object	error	error(_("unable to parse header of %s"), path)	1	same	
+object-file.c	read_loose_object	error	error(_("unable to parse type from header '%s' of %s"), hdr, path)	1	same	
+object-file.c	read_loose_object	error	error(_("unable to unpack contents of %s"), path)	1	same	
+object-file.c	write_pack_lockfile	file	safe_create_file_with_leading_directories(source->odb->repo, lock_path.buf)	1	same	
+object-file.c	write_pack_lockfile	error	error_errno(_("unable to create '%s'"), lock_path.buf)	1	same	
+object-file.c	write_pack_lockfile	error	error_errno(_("unable to write '%s'"), lock_path.buf)	1	same	
+object-file.c	write_pack_lockfile	file	unlink_or_warn(lock_path.buf)	1	same	
+object-file.c	write_pack_lockfile	error	error_errno(_("unable to close '%s'"), lock_path.buf)	1	same	
+object-file.c	write_pack_lockfile	file	unlink_or_warn(lock_path.buf)	2	same	
+object-file.c	write_pack_lockfile	file	register_tempfile(lock_path.buf)	1	same	
+object-file.c	flush_batched_fsync	file	xmks_tempfile(temp_path.buf)	1	same	
+object-file.c	flush_batched_fsync	file	fsync_or_die(get_tempfile_fd(temp), get_tempfile_path(temp))	1	same	
+object-file.c	flush_batched_fsync	file	delete_tempfile(&temp)	1	same	
+object-file.c	odb_transaction_files_commit	file	flush_batched_fsync(transaction->base.source->odb->repo)	1	same	
+object-file.c	odb_transaction_files_commit	error	error(_("unable to lock packfiles"))	1	same	
+object-file.c	odb_transaction_files_commit	error	error(_("unable to migrate temporary objects"))	1	same	
+object-file.c	odb_transaction_files_write_pack	error	return -1	1	same	
+object-file.c	odb_transaction_files_write_pack	start	run_command(&child)	1	unread	
+object-file.c	odb_transaction_files_write_pack	error	return -1	2	same	
+object-file.c	odb_transaction_files_write_pack	start	start_command(&child)	1	unread	
+object-file.c	odb_transaction_files_write_pack	error	return -1	3	same	
+object-file.c	odb_transaction_files_write_pack	start	finish_command(&child)	1	unread	
+object-file.c	odb_transaction_files_finalize	file	delete_tempfile(&transaction->pack_lockfiles[i])	1	same	
+object-file.c	odb_transaction_files_begin	error	error_errno(_("unable to create temporary object directory in %s"), source->path)	1	same	
+odb.c	odb_mkstemp	file	safe_create_leading_directories(odb->repo, temp_filename->buf)	1	same	
+odb.c	read_alternate_refs	start	start_command(&cmd)	1	unread	
+odb.c	read_alternate_refs	error	warning(_("invalid line while parsing alternate refs: %s"), line.buf)	1	same	
+odb.c	read_alternate_refs	start	finish_command(&cmd)	1	unread	
+odb.c	do_oid_object_info_extended	error	return -1	1	same	
+odb.c	do_oid_object_info_extended	error	die(_("replacement %s not found for %s"), oid_to_hex(real), oid_to_hex(oid))	1	same	
+odb.c	do_oid_object_info_extended	error	die("%s", corrupt_err.buf)	1	same	
+odb.c	do_oid_object_info_extended	error	die(_("object %s is corrupt"), oid_to_hex(real))	1	same	
+odb.c	oid_object_info_convert	error	die(_("missing mapping of %s to %s"), oid_to_hex(input_oid), r->hash_algo->name)	1	same	
+odb.c	oid_object_info_convert	error	return -1	1	same	
+odb.c	oid_object_info_convert	error	return -1	2	same	
+odb.c	oid_object_info_convert	error	return -1	3	same	
+odb.c	oid_object_info_convert	error	die(_("missing mapping of %s to %s"), oid_to_hex(&delta_base_oid), input_algo->name)	1	same	
+odb.c	oid_object_info_convert	error	return -1	4	same	
+odb.c	odb_read_object_info	error	return -1	1	same	
+odb.c	odb_assert_oid_type	error	die(_("%s is not a valid object"), oid_to_hex(oid))	1	same	
+odb.c	odb_assert_oid_type	error	die(_("%s is not a valid '%s' object"), oid_to_hex(oid), type_name(expect))	1	same	
+odb.c	odb_generate_pack	error	error(_("primary object source does not support generating packfiles"))	1	same	
+odb/source-files.c	odb_source_files_create_on_disk	file	safe_create_leading_directories_no_share(source->path)	1	fixed	the lock of info/alternates was kept until exit after an error
+odb/source-files.c	odb_source_files_create_on_disk	file	safe_create_dir(source->odb->repo, source->path, 1)	1	fixed	the lock of info/alternates was kept until exit after an error
+odb/source-files.c	odb_source_files_create_on_disk	file	safe_create_dir(source->odb->repo, path.buf, 1)	1	fixed	the lock of info/alternates was kept until exit after an error
+odb/source-files.c	odb_source_files_create_on_disk	file	safe_create_dir(source->odb->repo, path.buf, 1)	2	fixed	the lock of info/alternates was kept until exit after an error
+odb/source-files.c	odb_source_files_create_on_disk	file	repo_hold_lock_file_for_update(source->odb->repo, &alternates_lock, path.buf, LOCK_DIE_ON_ERROR)	1	fixed	the lock of info/alternates was kept until exit after an error
+odb/source-files.c	odb_source_files_create_on_disk	error	error_errno(_("unable to fdopen alternates lockfile"))	1	fixed	the lock of info/alternates was kept until exit after an error
+odb/source-files.c	odb_source_files_create_on_disk	error	error_errno(_("unable to read alternates file"))	1	fixed	the lock of info/alternates was kept until exit after an error
+odb/source-files.c	odb_source_files_create_on_disk	error	error_errno(_("unable to read alternates file"))	2	fixed	the lock of info/alternates was kept until exit after an error
+odb/source-files.c	odb_source_files_create_on_disk	error	error_errno(_("unable to write alternates file"))	1	fixed	the lock of info/alternates was kept until exit after an error
+odb/source-files.c	odb_source_files_create_on_disk	file	commit_lock_file(&alternates_lock)	1	fixed	the lock of info/alternates was kept until exit after an error
+odb/source-files.c	odb_source_files_create_on_disk	error	error_errno(_("unable to commit alternates file"))	1	fixed	the lock of info/alternates was kept until exit after an error
+odb/source-files.c	odb_source_files_create_on_disk	file	rollback_lock_file(&alternates_lock)	1	fixed	the lock of info/alternates was kept until exit after an error
+odb/source-files.c	odb_files_dir_is_usable	error	error(_("object directory %s does not exist; check .git/objects/info/alternates"), path)	1	same	
+odb/source-files.c	parse_alternates	error	error(_("unable to normalize alternate object path: %s"), pathbuf.buf)	1	fixed	a quoted path with a NUL ends there
+odb/source-files.c	read_alternates	error	warning_errno(_("unable to read alternates file '%s'"), path)	1	same	
+odb/source-files.c	add_alternate_recursively	error	error(_("%s: ignoring alternate object stores, nesting too deep"), path)	1	same	
+odb/source-files.c	odb_source_files_read_object_stream	error	return -1	1	same	
+odb/source-files.c	odb_source_files_optimize_required	error	BUG("unknown maintenance strategy '%d'", opts->strategy)	1	same	
+odb/source-files.c	odb_source_files_optimize	error	die("unknown maintenance strategy '%d'", opts->strategy)	1	same	
+odb/source-files.c	odb_source_files_optimize	start	run_command(&repack_cmd)	1	unread	
+odb/source-files.c	odb_source_files_optimize	error	error("failed to run %s", repack_cmd.args.v[0])	1	same	
+odb/source-files.c	odb_source_files_optimize	start	run_command(&prune_cmd)	1	unread	
+odb/source-files.c	odb_source_files_optimize	error	error("failed to run %s", prune_cmd.args.v[0])	1	same	
+odb/source-files.c	odb_source_files_optimize	error	warning(_("There are too many unreachable loose objects; run 'git prune' to remove them."))	1	same	
+odb/source-files.c	odb_pack_generator_files_finish	start	finish_command(&generator->cp)	1	unread	
+odb/source-files.c	odb_pack_generator_files_finish	error	return -1	1	same	
+odb/source-files.c	odb_pack_generator_files_finish	error	error(_("pack-objects died of signal %d"), ret-128)	1	same	
+odb/source-files.c	odb_pack_generator_files_finish	error	return -1	2	same	
+odb/source-files.c	odb_source_files_generate_pack	error	BUG("unknown progress option %d", opts->progress)	1	same	
+odb/source-files.c	odb_source_files_generate_pack	start	start_command(cp)	1	unread	
+odb/source-files.c	odb_source_files_generate_pack	error	error(_("could not spawn pack-objects"))	1	same	
+odb/source-files.c	odb_source_files_generate_pack	error	error(_("error writing to pack-objects"))	1	same	
+odb/source-files.c	odb_source_files_generate_pack	start	finish_command(cp)	1	unread	
+odb/source-files.c	odb_source_files_generate_pack	error	return -1	1	same	
+odb/source-files.c	fsck_commit_graph	start	run_command(&commit_graph_verify)	1	unread	
+odb/source-files.c	fsck_commit_graph	error	return -1	1	same	
+odb/source-inmemory.c	odb_source_inmemory_read_object_stream	error	return -1	1	same	
+odb/source-inmemory.c	odb_source_inmemory_write_object_stream	error	error("failed to read object stream")	1	same	
+odb/source-inmemory.c	odb_source_inmemory_write_object_stream	error	error("object stream yielded more bytes than expected")	1	same	
+odb/source-inmemory.c	odb_source_inmemory_write_object_stream	error	error("object stream yielded less bytes than expected")	1	same	
+odb/source-inmemory.c	odb_source_inmemory_begin_transaction	error	error("in-memory source does not support transactions")	1	same	
+odb/source-loose.c	subdir_seen_bitmap	error	BUG("subdir_nr out of range")	1	same	
+odb/source-loose.c	read_object_info_from_path	error	error_errno(_("unable to open loose object %s"), oid_to_hex(oid))	1	same	
+odb/source-loose.c	read_object_info_from_path	error	error(_("object file %s is empty"), path)	1	same	
+odb/source-loose.c	read_object_info_from_path	error	error(_("unable to parse %s header"), oid_to_hex(oid))	1	same	
+odb/source-loose.c	read_object_info_from_path	error	die(_("invalid object type"))	1	same	
+odb/source-loose.c	read_object_info_from_path	error	error(_("unable to unpack %s header"), oid_to_hex(oid))	1	same	
+odb/source-loose.c	read_object_info_from_path	error	error(_("header for %s too long, exceeds %d bytes"), oid_to_hex(oid), MAX_HEADER_LEN)	1	same	
+odb/source-loose.c	open_loose_object	error	return -1	1	same	
+odb/source-loose.c	odb_source_loose_map_object	error	error(_("object file %s is empty"), p)	1	same	
+odb/source-loose.c	read_istream_loose	error	return -1	1	same	
+odb/source-loose.c	read_istream_loose	error	return -1	2	same	
+odb/source-loose.c	odb_source_loose_read_object_stream	error	return -1	1	same	
+odb/source-loose.c	odb_source_loose_read_object_stream	error	return -1	2	same	
+odb/source-loose.c	for_each_object_wrapper_cb	error	return -1	1	same	
+odb/source-loose.c	for_each_prefixed_object_wrapper_cb	error	return -1	1	same	
+odb/source-loose.c	odb_source_loose_count_objects	error	error_errno("cannot open object shard '%s'", path)	1	same	
+odb/source-loose.c	close_loose_object	file	odb_transaction_files_fsync(loose->base.odb->transaction, fd, filename)	1	same	
+odb/source-loose.c	close_loose_object	file	fsync_or_die(fd, filename)	1	same	
+odb/source-loose.c	close_loose_object	file	fsync_component_or_die(FSYNC_COMPONENT_LOOSE_OBJECT, fd, filename)	1	same	
+odb/source-loose.c	close_loose_object	error	die_errno(_("error when closing loose object file"))	1	same	
+odb/source-loose.c	create_tmpfile	file	mkdir(tmp->buf, 0777)	1	same	
+odb/source-loose.c	create_tmpfile	error	return -1	1	same	
+odb/source-loose.c	create_tmpfile	file	adjust_shared_perm(repo, tmp->buf)	1	same	
+odb/source-loose.c	create_tmpfile	error	return -1	2	same	
+odb/source-loose.c	start_loose_object_common	error	return -1	1	same	
+odb/source-loose.c	start_loose_object_common	error	error(_("insufficient permission for adding an object to repository database %s"), loose->base.path)	1	same	
+odb/source-loose.c	start_loose_object_common	error	error_errno(_("unable to create temporary file"))	1	same	
+odb/source-loose.c	write_loose_object_common	error	die_errno(_("unable to write loose object file"))	1	same	
+odb/source-loose.c	write_loose_object	error	return -1	1	same	
+odb/source-loose.c	write_loose_object	error	die(_("unable to deflate new object %s (%d)"), oid_to_hex(oid), ret)	1	same	
+odb/source-loose.c	write_loose_object	error	die(_("deflateEnd on object %s failed (%d)"), oid_to_hex(oid), ret)	1	same	
+odb/source-loose.c	write_loose_object	error	die(_("confused by unstable object source data for %s"), oid_to_hex(oid))	1	same	
+odb/source-loose.c	write_loose_object	error	warning_errno(_("failed utime() on %s"), tmp_file.buf)	1	same	
+odb/source-loose.c	write_loose_object	file	finalize_object_file_flags(loose->base.odb->repo, tmp_file.buf, filename.buf, FOF_SKIP_COLLISION_CHECK)	1	same	
+odb/source-loose.c	odb_source_loose_write_object	error	return -1	1	same	
+odb/source-loose.c	odb_source_loose_write_object_stream	error	die(_("write stream object %"PRIuMAX" != %"PRIuMAX), (uintmax_t)stream.total_in, (uintmax_t)in_stream->size+hdrlen)	1	same	
+odb/source-loose.c	odb_source_loose_write_object_stream	error	die(_("unable to stream deflate new object (%d)"), ret)	1	same	
+odb/source-loose.c	odb_source_loose_write_object_stream	error	die(_("deflateEnd on stream object failed (%d)"), ret)	1	same	
+odb/source-loose.c	odb_source_loose_write_object_stream	file	unlink_or_warn(tmp_file.buf)	1	same	
+odb/source-loose.c	odb_source_loose_write_object_stream	file	safe_create_dir_in_gitdir(loose->base.odb->repo, dir.buf)	1	same	
+odb/source-loose.c	odb_source_loose_write_object_stream	error	error_errno(_("unable to create directory %s"), dir.buf)	1	same	
+odb/source-loose.c	odb_source_loose_write_object_stream	file	finalize_object_file_flags(loose->base.odb->repo, tmp_file.buf, filename.buf, FOF_SKIP_COLLISION_CHECK)	1	same	
+odb/source-loose.c	odb_source_loose_begin_transaction	error	error("loose source does not support transactions")	1	same	
+odb/source-loose.c	fsck_loose	error	error(_("%s: hash-path mismatch, found at: %s"), oid_to_hex(&real_oid), path)	1	same	
+odb/source-loose.c	fsck_loose	error	error(_("%s: object corrupt or missing: %s"), oid_to_hex(oid), path)	1	same	
+odb/source-loose.c	fsck_loose	error	BUG("read_loose_object streamed a non-blob")	1	same	
+odb/source-packed.c	odb_source_packed_read_object_stream	error	return -1	1	same	
+odb/source-packed.c	odb_source_packed_for_each_object_wrapper	error	return -1	1	same	
+odb/source-packed.c	bitmapped_for_each_object	error	return -1	1	same	
+odb/source-packed.c	odb_source_packed_write_object	error	error("packed backend cannot write objects")	1	same	
+odb/source-packed.c	odb_source_packed_write_object_stream	error	error("packed backend cannot write object streams")	1	same	
+odb/source-packed.c	odb_source_packed_begin_transaction	error	error("packed backend cannot begin transactions")	1	same	
+odb/source-packed.c	sort_pack	error	return -st	1	same	
+odb/source-packed.c	sort_pack	error	return -1	1	same	
+odb/source-packed.c	odb_source_packed_close	error	BUG("want to close pack marked 'do-not-close'")	1	same	
+odb/source-packed.c	verify_reverse_indices	error	error(_("unable to load rev-index for pack '%s'"), e->pack->pack_name)	1	same	
+odb/source-packed.c	verify_reverse_indices	error	error(_("invalid rev-index for pack '%s'"), e->pack->pack_name)	1	same	
+odb/source-packed.c	verify_midx	start	run_command(&midx_verify)	1	unread	
+odb/source-packed.c	verify_midx	error	return -1	1	same	
+odb/source.c	odb_source_type_to_name	error	BUG("name missing in `odb_source_names_by_type` for '%d'", type)	1	same	
+odb/source.c	odb_source_new	error	BUG("unknown object storage format")	1	same	
+odb/streaming.c	read_istream_filtered	error	return -1	1	same	
+odb/streaming.c	read_istream_filtered	error	return -1	2	same	
+odb/streaming.c	read_istream_filtered	error	return -1	3	same	
+odb/streaming.c	fd_stream_read	error	return -1	1	same	
+odb/transaction.c	odb_transaction_begin	error	error(_("object database transaction already pending"))	1	same	
+pack-bitmap-write.c	bitmap_writer_init	error	BUG("bitmap writer already initialized")	1	same	
+pack-bitmap-write.c	bitmap_writer_build_type_index	error	die("Missing type information for %s (%d/%d)", oid_to_hex(&entry->idx.oid), real_type, oe_type(entry))	1	same	
+pack-bitmap-write.c	bitmap_writer_push_commit	error	die(_("duplicate entry when writing bitmap index: %s"), oid_to_hex(&commit->object.oid))	1	same	
+pack-bitmap-write.c	find_object_pos	error	warning("Failed to write bitmap index. Packfile doesn't have full closure (object %s is missing)", oid_to_hex(oid))	1	same	
+pack-bitmap-write.c	bitmapped_commit_date_cmp	error	return -1	1	same	
+pack-bitmap-write.c	compute_xor_offsets	error	BUG("selected commit missing from bitmap map: %s", oid_to_hex(&stored->commit->object.oid))	1	same	
+pack-bitmap-write.c	bitmap_builder_init	error	BUG("unexpected pseudo-merge at %"PRIuMAX, (uintmax_t)i)	1	same	
+pack-bitmap-write.c	bitmap_builder_init	error	die("revision walk setup failed")	1	same	
+pack-bitmap-write.c	fill_bitmap_tree	error	die("unable to load tree object %s", oid_to_hex(&tree->object.oid))	1	same	
+pack-bitmap-write.c	fill_bitmap_tree	error	return -1	1	same	
+pack-bitmap-write.c	fill_bitmap_tree	error	return -1	2	same	
+pack-bitmap-write.c	fill_bitmap_tree	error	return -1	3	same	
+pack-bitmap-write.c	fill_bitmap_commit	error	BUG("unexpected pseudo-merge commit in fill_bitmap_commit()")	1	same	
+pack-bitmap-write.c	fill_bitmap_commit	error	return -1	1	same	
+pack-bitmap-write.c	fill_bitmap_commit	error	return -1	2	same	
+pack-bitmap-write.c	fill_bitmap_commit	error	return -1	3	same	
+pack-bitmap-write.c	fill_bitmap_commit	error	return -1	4	same	
+pack-bitmap-write.c	fill_bitmap_commit	error	return -1	5	same	
+pack-bitmap-write.c	fill_bitmap_commit	error	return -1	6	same	
+pack-bitmap-write.c	build_pseudo_merge_bitmaps	error	BUG("found non-pseudo merge commit at %"PRIuMAX, (uintmax_t)i)	1	same	
+pack-bitmap-write.c	store_selected	error	die(_("attempted to store non-selected commit: '%s'"), oid_to_hex(&commit->object.oid))	1	same	
+pack-bitmap-write.c	dump_bitmap	error	die("Failed to write bitmap index")	1	same	
+pack-bitmap-write.c	write_selected_commits_v1	error	BUG("unexpected pseudo-merge among selected: %s", oid_to_hex(&stored->commit->object.oid))	1	same	
+pack-bitmap-write.c	pseudo_merge_commit_pos_cmp	error	return -1	1	same	
+pack-bitmap-write.c	write_pseudo_merges	error	BUG("found non-pseudo merge commit at %"PRIuMAX, (uintmax_t)i)	1	same	
+pack-bitmap-write.c	write_pseudo_merges	error	BUG("missing pseudo-merge bitmap for commit %s", oid_to_hex(&merge->commit->object.oid))	1	same	
+pack-bitmap-write.c	write_pseudo_merges	error	BUG("could not find pseudo-merge commit %s", oid_to_hex(&commits.oid[i]))	1	same	
+pack-bitmap-write.c	write_pseudo_merges	error	die(_("too many pseudo-merges"))	1	same	
+pack-bitmap-write.c	write_pseudo_merges	error	BUG("expected commit '%s' to have at least one pseudo-merge", oid_to_hex(&commits.oid[i]))	1	same	
+pack-bitmap-write.c	write_pseudo_merges	error	BUG("could not find pseudo-merge commit %s", oid_to_hex(&commits.oid[i]))	2	same	
+pack-bitmap-write.c	table_cmp	error	return -1	1	same	
+pack-bitmap-write.c	bitmap_writer_finish	error	BUG("trying to write commit not in index")	1	same	
+pack-bitmap-write.c	bitmap_writer_finish	file	adjust_shared_perm(writer->repo, tmp_file.buf)	1	same	
+pack-bitmap-write.c	bitmap_writer_finish	error	die_errno("unable to make temporary bitmap file readable")	1	same	
+pack-bitmap-write.c	bitmap_writer_finish	file	rename(tmp_file.buf, filename)	1	same	
+pack-bitmap-write.c	bitmap_writer_finish	error	die_errno("unable to rename temporary bitmap file to '%s'", filename)	1	same	
+pack-bitmap.c	read_bitmap	error	error(_("failed to load bitmap index (corrupted?)"))	1	differs	a bitmap with more words than its bit size allows is refused as corrupted
+pack-bitmap.c	bitmap_name_hash	error	BUG("NULL base bitmap for object position: %"PRIu32, pos)	1	same	
+pack-bitmap.c	bitmap_name_hash	error	BUG("out-of-bounds midx bitmap object at %"PRIu32, pos)	1	same	
+pack-bitmap.c	load_bitmap_header	error	error(_("corrupted bitmap index (too small)"))	1	differs	the offset of the pseudo-merge commit table is checked too
+pack-bitmap.c	load_bitmap_header	error	error(_("corrupted bitmap index file (wrong header)"))	1	differs	the offset of the pseudo-merge commit table is checked too
+pack-bitmap.c	load_bitmap_header	error	error(_("unsupported version '%d' for bitmap index file"), index->version)	1	differs	the offset of the pseudo-merge commit table is checked too
+pack-bitmap.c	load_bitmap_header	error	BUG("unsupported options for bitmap index file (Git requires BITMAP_OPT_FULL_DAG)")	1	differs	the offset of the pseudo-merge commit table is checked too
+pack-bitmap.c	load_bitmap_header	error	error(_("corrupted bitmap index file (too short to fit hash cache)"))	1	differs	the offset of the pseudo-merge commit table is checked too
+pack-bitmap.c	load_bitmap_header	error	error(_("corrupted bitmap index file (too short to fit lookup table)"))	1	differs	the offset of the pseudo-merge commit table is checked too
+pack-bitmap.c	load_bitmap_header	error	error(_("corrupted bitmap index file (too short to fit pseudo-merge table header)"))	1	differs	the offset of the pseudo-merge commit table is checked too
+pack-bitmap.c	load_bitmap_header	error	error(_("corrupted bitmap index file (too short to fit pseudo-merge table)"))	1	differs	the offset of the pseudo-merge commit table is checked too
+pack-bitmap.c	load_bitmap_header	error	error(_("corrupted bitmap index file, pseudo-merge table too short"))	1	differs	the offset of the pseudo-merge commit table is checked too
+pack-bitmap.c	store_bitmap	error	error(_("duplicate entry in bitmap index: '%s'"), oid_to_hex(oid))	1	same	
+pack-bitmap.c	load_bitmap_entries_v1	error	error(_("corrupt ewah bitmap: truncated header for entry %d"), i)	1	same	
+pack-bitmap.c	load_bitmap_entries_v1	error	error(_("corrupt ewah bitmap: commit index %u out of range"), (unsigned)commit_idx_pos)	1	same	
+pack-bitmap.c	load_bitmap_entries_v1	error	error(_("corrupted bitmap pack index"))	1	same	
+pack-bitmap.c	load_bitmap_entries_v1	error	error(_("invalid XOR offset in bitmap pack index"))	1	same	
+pack-bitmap.c	load_bitmap_entries_v1	error	return -1	1	same	
+pack-bitmap.c	pack_bitmap_filename	error	BUG("pack_name does not end in .pack")	1	same	
+pack-bitmap.c	open_midx_bitmap	error	warning_errno("cannot open '%s'", bitmap_name)	1	differs	after a failure C keeps the hash cache, lookup table and pseudo-merges of the unmapped file for the next candidate; here every candidate starts empty; the name of an unopenable pack in a lower layer is the right one (C reads behind pack_names)
+pack-bitmap.c	open_midx_bitmap	error	return -1	1	differs	after a failure C keeps the hash cache, lookup table and pseudo-merges of the unmapped file for the next candidate; here every candidate starts empty; the name of an unopenable pack in a lower layer is the right one (C reads behind pack_names)
+pack-bitmap.c	open_midx_bitmap	error	error_errno(_("cannot fstat bitmap file"))	1	differs	after a failure C keeps the hash cache, lookup table and pseudo-merges of the unmapped file for the next candidate; here every candidate starts empty; the name of an unopenable pack in a lower layer is the right one (C reads behind pack_names)
+pack-bitmap.c	open_midx_bitmap	error	return -1	2	differs	after a failure C keeps the hash cache, lookup table and pseudo-merges of the unmapped file for the next candidate; here every candidate starts empty; the name of an unopenable pack in a lower layer is the right one (C reads behind pack_names)
+pack-bitmap.c	open_midx_bitmap	error	return -1	3	differs	after a failure C keeps the hash cache, lookup table and pseudo-merges of the unmapped file for the next candidate; here every candidate starts empty; the name of an unopenable pack in a lower layer is the right one (C reads behind pack_names)
+pack-bitmap.c	open_midx_bitmap	error	error(_("checksum doesn't match in MIDX and bitmap"))	1	differs	after a failure C keeps the hash cache, lookup table and pseudo-merges of the unmapped file for the next candidate; here every candidate starts empty; the name of an unopenable pack in a lower layer is the right one (C reads behind pack_names)
+pack-bitmap.c	open_midx_bitmap	error	warning(_("multi-pack bitmap is missing required reverse index"))	1	differs	after a failure C keeps the hash cache, lookup table and pseudo-merges of the unmapped file for the next candidate; here every candidate starts empty; the name of an unopenable pack in a lower layer is the right one (C reads behind pack_names)
+pack-bitmap.c	open_midx_bitmap	error	warning(_("could not open pack %s"), bitmap_git->midx->pack_names[i])	1	differs	after a failure C keeps the hash cache, lookup table and pseudo-merges of the unmapped file for the next candidate; here every candidate starts empty; the name of an unopenable pack in a lower layer is the right one (C reads behind pack_names)
+pack-bitmap.c	open_midx_bitmap	error	warning(_("could not open bitmap for base MIDX"))	1	differs	after a failure C keeps the hash cache, lookup table and pseudo-merges of the unmapped file for the next candidate; here every candidate starts empty; the name of an unopenable pack in a lower layer is the right one (C reads behind pack_names)
+pack-bitmap.c	open_midx_bitmap	error	return -1	4	differs	after a failure C keeps the hash cache, lookup table and pseudo-merges of the unmapped file for the next candidate; here every candidate starts empty; the name of an unopenable pack in a lower layer is the right one (C reads behind pack_names)
+pack-bitmap.c	open_pack_bitmap	error	warning_errno("cannot open '%s'", bitmap_name)	1	same	
+pack-bitmap.c	open_pack_bitmap	error	return -1	1	same	
+pack-bitmap.c	open_pack_bitmap	error	error_errno(_("cannot fstat bitmap file"))	1	same	
+pack-bitmap.c	open_pack_bitmap	error	return -1	2	same	
+pack-bitmap.c	open_pack_bitmap	error	return -1	3	same	
+pack-bitmap.c	open_pack_bitmap	error	return -1	4	same	
+pack-bitmap.c	open_pack_bitmap	error	return -1	5	same	
+pack-bitmap.c	load_all_type_bitmaps	error	BUG("unexpected number of bitmap layers, expected %"PRIu32, bitmap_git->base_nr+1)	1	same	
+pack-bitmap.c	load_bitmap	error	return -1	1	same	
+pack-bitmap.c	load_bitmap	error	return -1	2	same	
+pack-bitmap.c	load_bitmap	error	return -1	3	same	
+pack-bitmap.c	load_bitmap	error	BUG("non-MIDX bitmap has non-NULL base bitmap index")	1	same	
+pack-bitmap.c	load_bitmap	error	return -1	4	same	
+pack-bitmap.c	bitmap_lookup_table_get_triplet_by_pointer	error	return -1	1	same	
+pack-bitmap.c	bitmap_lookup_table_get_triplet	error	error(_("corrupt bitmap lookup table: triplet position out of index"))	1	same	
+pack-bitmap.c	triplet_cmp	error	return -1	1	same	
+pack-bitmap.c	bitmap_bsearch_triplet_by_pos	error	return -1	1	same	
+pack-bitmap.c	lazy_bitmap_for_commit	error	error(_("corrupt bitmap lookup table: xor chain exceeds entry count"))	1	same	
+pack-bitmap.c	lazy_bitmap_for_commit	error	error(_("corrupt bitmap lookup table: commit index %u out of range"), triplet.commit_pos)	1	same	
+pack-bitmap.c	lazy_bitmap_for_commit	error	error(_("corrupt ewah bitmap: truncated header for bitmap of commit "%s""), oid_to_hex(&xor_item->oid))	1	same	
+pack-bitmap.c	lazy_bitmap_for_commit	error	error(_("corrupt ewah bitmap: truncated header for bitmap of commit "%s""), oid_to_hex(oid))	1	same	
+pack-bitmap.c	bitmap_position_extended	error	return -1	1	same	
+pack-bitmap.c	bitmap_position_packfile	error	return -1	1	same	
+pack-bitmap.c	bitmap_position_packfile	error	return -1	2	same	
+pack-bitmap.c	bitmap_position_midx	error	return -1	1	same	
+pack-bitmap.c	bitmap_position_midx	error	return -1	2	same	
+pack-bitmap.c	fill_in_bitmap	error	die(_("revision walk setup failed"))	1	same	
+pack-bitmap.c	show_boundary_object	error	BUG("should not be called")	1	same	
+pack-bitmap.c	find_boundary_objects	error	die("revision walk setup failed")	1	same	
+pack-bitmap.c	init_type_iterator	error	BUG("object type %d not stored by bitmap type index", type)	1	same	
+pack-bitmap.c	get_size_by_pos	error	die(_("unable to get size of %s"), oid_to_hex(&oid))	1	same	
+pack-bitmap.c	get_size_by_pos	error	die(_("unable to get size of %s"), oid_to_hex(&obj->oid))	1	same	
+pack-bitmap.c	filter_bitmap_tree_depth	error	BUG("filter_bitmap_tree_depth given non-zero limit")	1	same	
+pack-bitmap.c	filter_bitmap_object_type	error	BUG("filter_bitmap_object_type given invalid object")	1	same	
+pack-bitmap.c	filter_bitmap	error	return -1	1	same	
+pack-bitmap.c	filter_bitmap	error	return -1	2	same	
+pack-bitmap.c	prepare_bitmap_walk	error	BUG("failed to perform bitmap walk")	1	same	
+pack-bitmap.c	prepare_bitmap_walk	error	BUG("failed to perform bitmap walk")	2	same	
+pack-bitmap.c	try_partial_reuse	error	return -1	1	same	
+pack-bitmap.c	try_partial_reuse	error	return -1	2	same	
+pack-bitmap.c	reuse_partial_packfile_from_bitmap_1	error	BUG("could not find object in pack %s at offset %"PRIuMAX" in MIDX", pack_basename(pack->p), (uintmax_t)ofs)	1	same	
+pack-bitmap.c	reuse_partial_packfile_from_bitmap_1	error	BUG("advanced beyond the end of pack %s (%"PRIuMAX" > %"PRIu32")", pack_basename(pack->p), (uintmax_t)pack_pos, pack->p->num_objects)	1	same	
+pack-bitmap.c	bitmapped_pack_cmp	error	return -1	1	same	
+pack-bitmap.c	reuse_partial_packfile_from_bitmap	error	warning(_("unable to load pack: '%s', disabling pack-reuse"), bitmap_git->midx->pack_names[i])	1	same	
+pack-bitmap.c	reuse_partial_packfile_from_bitmap	error	warning(_("unable to compute preferred pack, disabling pack-reuse"))	1	same	
+pack-bitmap.c	test_bitmap_type	error	die(_("object '%s' not found in type bitmaps"), oid_to_hex(&obj->oid))	1	same	
+pack-bitmap.c	test_bitmap_type	error	die(_("object '%s' does not have a unique type"), oid_to_hex(&obj->oid))	1	same	
+pack-bitmap.c	test_bitmap_type	error	die(_("object '%s': real type '%s', expected: '%s'"), oid_to_hex(&obj->oid), type_name(obj->type), type_name(bitmap_type))	1	same	
+pack-bitmap.c	test_show_object	error	die(_("object not in bitmap: '%s'"), oid_to_hex(&object->oid))	1	same	
+pack-bitmap.c	test_show_commit	error	die(_("object not in bitmap: '%s'"), oid_to_hex(&commit->object.oid))	1	same	
+pack-bitmap.c	test_bitmap_walk	error	die(_("failed to load bitmap indexes"))	1	same	
+pack-bitmap.c	test_bitmap_walk	error	die(_("you must specify exactly one commit to test"))	1	same	
+pack-bitmap.c	test_bitmap_walk	error	die(_("commit '%s' doesn't have an indexed bitmap"), oid_to_hex(&root->oid))	1	same	
+pack-bitmap.c	test_bitmap_walk	error	die(_("revision walk setup failed"))	1	same	
+pack-bitmap.c	test_bitmap_walk	error	die(_("mismatch in bitmap results"))	1	same	
+pack-bitmap.c	test_bitmap_commits	error	die(_("failed to load bitmap indexes"))	1	differs	sorted by object ID instead of hash table order
+pack-bitmap.c	test_bitmap_commits	error	die(_("failed to load bitmap indexes"))	2	differs	sorted by object ID instead of hash table order
+pack-bitmap.c	test_bitmap_commits_with_offset	error	die(_("failed to load bitmap indexes"))	1	same	
+pack-bitmap.c	test_bitmap_commits_with_offset	error	die(_("failed to load bitmap indexes"))	2	same	
+pack-bitmap.c	test_bitmap_pseudo_merge_commits	error	error(_("pseudo-merge index out of range (%"PRIu32" >= %"PRIuMAX")"), n, (uintmax_t)bitmap_git->pseudo_merges.nr)	1	same	
+pack-bitmap.c	test_bitmap_pseudo_merge_objects	error	error(_("pseudo-merge index out of range (%"PRIu32" >= %"PRIuMAX")"), n, (uintmax_t)bitmap_git->pseudo_merges.nr)	1	same	
+pack-bitmap.c	rebuild_bitmap	error	return -1	1	same	
+pack-bitmap.c	create_bitmap_mapping	error	BUG("rebuild_existing_bitmaps: missing required rev-cache extension")	1	same	
+pack-bitmap.c	get_disk_usage_for_type	error	die(_("could not find '%s' in pack '%s' at offset %"PRIuMAX), oid_to_hex(&oid), pack->pack_name, (uintmax_t)offset)	1	same	
+pack-bitmap.c	get_disk_usage_for_extended	error	die(_("unable to get disk usage of '%s'"), oid_to_hex(&obj->oid))	1	same	
+pack-bitmap.c	verify_bitmap_file	error	error(_("bitmap file '%s' has invalid checksum"), name)	1	same	
+pack-check.c	compare_entries	error	return -1	1	same	
+pack-check.c	verify_packfile	error	error("packfile %s cannot be accessed", p->pack_name)	1	same	
+pack-check.c	verify_packfile	error	error("%s pack checksum mismatch", p->pack_name)	1	same	
+pack-check.c	verify_packfile	error	error("%s pack checksum does not match its index", p->pack_name)	1	same	
+pack-check.c	verify_packfile	error	BUG("unable to get oid of object %lu from %s", (unsigned long)entries[i].nr, p->pack_name)	1	same	
+pack-check.c	verify_packfile	error	error("index CRC mismatch for object %s from %s at offset %"PRIuMAX"", oid_to_hex(&oid), p->pack_name, (uintmax_t)offset)	1	same	
+pack-check.c	verify_packfile	error	error("cannot unpack %s from %s at offset %"PRIuMAX"", oid_to_hex(&oid), p->pack_name, (uintmax_t)entries[i].offset)	1	same	
+pack-check.c	verify_packfile	error	error("packed %s from %s is corrupt", oid_to_hex(&oid), p->pack_name)	1	same	
+pack-check.c	verify_packfile	error	error("packed %s from %s is corrupt", oid_to_hex(&oid), p->pack_name)	2	same	
+pack-check.c	verify_pack_index	error	error("packfile %s index not opened", p->pack_name)	1	same	
+pack-check.c	verify_pack_index	error	error("Packfile index for %s hash mismatch", p->pack_name)	1	same	
+pack-check.c	verify_pack	error	return -1	1	same	
+pack-mtimes.c	pack_mtimes_filename	error	BUG("pack_name does not end in .pack")	1	same	
+pack-mtimes.c	load_pack_mtimes_file	error	error_errno(_("failed to read %s"), mtimes_file)	1	same	
+pack-mtimes.c	load_pack_mtimes_file	error	error(_("mtimes file %s is too small"), mtimes_file)	1	same	
+pack-mtimes.c	load_pack_mtimes_file	error	error(_("mtimes file %s has unknown signature"), mtimes_file)	1	same	
+pack-mtimes.c	load_pack_mtimes_file	error	error(_("mtimes file %s has unsupported version %"PRIu32), mtimes_file, header.version)	1	same	
+pack-mtimes.c	load_pack_mtimes_file	error	error(_("mtimes file %s has unsupported hash id %"PRIu32), mtimes_file, header.hash_id)	1	same	
+pack-mtimes.c	load_pack_mtimes_file	error	error(_("mtimes file %s is corrupt"), mtimes_file)	1	same	
+pack-mtimes.c	nth_packed_mtime	error	BUG("pack .mtimes file not loaded for %s", p->pack_name)	1	same	
+pack-mtimes.c	nth_packed_mtime	error	BUG("pack .mtimes out-of-bounds (%"PRIu32" vs %"PRIu32")", pos, p->num_objects)	1	same	
+pack-objects.c	rehash_objects	error	BUG("Duplicate object in hash")	1	same	
+pack-objects.c	oe_map_new_pack	error	BUG("packing_data has already been converted to pack array")	1	same	
+pack-objects.c	packlist_alloc	error	BUG("duplicate object inserted into hash")	1	same	
+pack-refs.c	pack_refs_core	error	usage_with_options(usage_opts, opts)	1	same	
+pack-revindex.c	create_pack_revindex_in_memory	error	die("dying as requested by '%s'", GIT_TEST_REV_INDEX_DIE_IN_MEMORY)	1	same	
+pack-revindex.c	create_pack_revindex_in_memory	error	return -1	1	same	
+pack-revindex.c	pack_revindex_filename	error	BUG("pack_name does not end in .pack")	1	same	
+pack-revindex.c	load_revindex_from_disk	error	die("dying as requested by '%s'", GIT_TEST_REV_INDEX_DIE_ON_DISK)	1	same	
+pack-revindex.c	load_revindex_from_disk	error	error_errno(_("failed to read %s"), revindex_name)	1	same	
+pack-revindex.c	load_revindex_from_disk	error	error(_("reverse-index file %s is too small"), revindex_name)	1	same	
+pack-revindex.c	load_revindex_from_disk	error	error(_("reverse-index file %s is corrupt"), revindex_name)	1	same	
+pack-revindex.c	load_revindex_from_disk	error	error(_("reverse-index file %s has unknown signature"), revindex_name)	1	same	
+pack-revindex.c	load_revindex_from_disk	error	error(_("reverse-index file %s has unsupported version %"PRIu32), revindex_name, ntohl(hdr->version))	1	same	
+pack-revindex.c	load_revindex_from_disk	error	error(_("reverse-index file %s has unsupported hash id %"PRIu32), revindex_name, ntohl(hdr->hash_id))	1	same	
+pack-revindex.c	load_pack_revindex_from_disk	error	return -1	1	same	
+pack-revindex.c	load_pack_revindex	error	return -1	1	same	
+pack-revindex.c	verify_pack_revindex	error	error(_("invalid checksum"))	1	same	
+pack-revindex.c	verify_pack_revindex	error	error(_("invalid rev-index position at %"PRIu64": %"PRIu32" != %"PRIu32""), (uint64_t)i, nr, rev_val)	1	same	
+pack-revindex.c	can_use_midx_ridx_chunk	error	error(_("multi-pack-index reverse-index chunk is the wrong size"))	1	same	
+pack-revindex.c	offset_to_pack_pos	error	return -1	1	same	
+pack-revindex.c	offset_to_pack_pos	error	error("bad offset for revindex")	1	same	
+pack-revindex.c	offset_to_pack_pos	error	return -1	2	same	
+pack-revindex.c	pack_pos_to_index	error	BUG("pack_pos_to_index: reverse index not yet loaded")	1	same	
+pack-revindex.c	pack_pos_to_index	error	BUG("pack_pos_to_index: out-of-bounds object at %"PRIu32, pos)	1	same	
+pack-revindex.c	pack_pos_to_offset	error	BUG("pack_pos_to_index: reverse index not yet loaded")	1	same	
+pack-revindex.c	pack_pos_to_offset	error	BUG("pack_pos_to_offset: out-of-bounds object at %"PRIu32, pos)	1	same	
+pack-revindex.c	pack_pos_to_midx	error	BUG("NULL multi-pack-index for object position: %"PRIu32, pos)	1	same	
+pack-revindex.c	pack_pos_to_midx	error	BUG("pack_pos_to_midx: reverse index not yet loaded")	1	same	
+pack-revindex.c	pack_pos_to_midx	error	BUG("pack_pos_to_midx: out-of-bounds object at %"PRIu32, pos)	1	same	
+pack-revindex.c	midx_pack_order_cmp	error	return -1	1	same	
+pack-revindex.c	midx_pack_order_cmp	error	return -1	2	same	
+pack-revindex.c	midx_pack_order_cmp	error	return -1	3	same	
+pack-revindex.c	midx_key_to_pack_pos	error	BUG("MIDX pack lookup out of bounds (%"PRIu32" >= %"PRIu32")", key->pack, m->num_packs+m->num_packs_in_base)	1	same	
+pack-revindex.c	midx_key_to_pack_pos	error	error(_("could not determine preferred pack"))	1	same	
+pack-revindex.c	midx_key_to_pack_pos	error	return -1	1	same	
+pack-revindex.c	midx_to_pack_pos	error	BUG("NULL multi-pack-index for object position: %"PRIu32, at)	1	same	
+pack-revindex.c	midx_to_pack_pos	error	BUG("midx_to_pack_pos: reverse index not yet loaded")	1	same	
+pack-revindex.c	midx_to_pack_pos	error	BUG("midx_to_pack_pos: out-of-bounds object at %"PRIu32, at)	1	same	
+pack-write.c	write_idx_file	file	unlink(index_name)	1	same	
+pack-write.c	write_idx_file	error	die("The same object %s appears twice in the pack", oid_to_hex(&obj->oid))	1	same	
+pack-write.c	pack_order_cmp	error	return -1	1	same	
+pack-write.c	write_rev_file_order	error	die(_("cannot both write and verify reverse index"))	1	same	
+pack-write.c	write_rev_file_order	file	unlink(rev_name)	1	same	
+pack-write.c	write_rev_file_order	error	die_errno(_("could not stat: %s"), rev_name)	1	same	
+pack-write.c	write_rev_file_order	file	adjust_shared_perm(repo, path)	1	same	
+pack-write.c	write_rev_file_order	error	die(_("failed to make %s readable"), path)	1	same	
+pack-write.c	write_mtimes_file	error	BUG("cannot call write_mtimes_file with NULL packing_data")	1	same	
+pack-write.c	write_mtimes_file	file	adjust_shared_perm(repo, mtimes_name)	1	same	
+pack-write.c	write_mtimes_file	error	die(_("failed to make %s readable"), mtimes_name)	1	same	
+pack-write.c	fixup_pack_header_footer	error	die_errno("Failed seeking to start of '%s'", pack_name)	1	same	
+pack-write.c	fixup_pack_header_footer	error	die_errno("Unable to reread header of '%s'", pack_name)	1	same	
+pack-write.c	fixup_pack_header_footer	error	die_errno("Unexpected short read for header of '%s'", pack_name)	1	same	
+pack-write.c	fixup_pack_header_footer	error	die_errno("Failed seeking to start of '%s'", pack_name)	2	same	
+pack-write.c	fixup_pack_header_footer	error	die_errno("Failed to checksum '%s'", pack_name)	1	same	
+pack-write.c	fixup_pack_header_footer	error	die("Unexpected checksum for %s (disk corruption?)", pack_name)	1	same	
+pack-write.c	fixup_pack_header_footer	file	fsync_component_or_die(FSYNC_COMPONENT_PACK, pack_fd, pack_name)	1	same	
+pack-write.c	read_index_pack_report	error	return -1	1	same	
+pack-write.c	read_index_pack_report	error	return -1	2	same	
+pack-write.c	encode_in_pack_object_header	error	die("bad type %d", type)	1	same	
+pack-write.c	encode_in_pack_object_header	error	die("object size is too enormous to format")	1	same	
+pack-write.c	rename_tmp_packfile	file	finalize_object_file(repo, source, name_prefix->buf)	1	same	
+pack-write.c	rename_tmp_packfile	error	die("unable to rename temporary file to '%s'", name_prefix->buf)	1	same	
+pack-write.c	stage_tmp_packfiles	file	adjust_shared_perm(repo, pack_tmp_name)	1	same	
+pack-write.c	stage_tmp_packfiles	error	die_errno("unable to make temporary pack file readable")	1	same	
+pack-write.c	stage_tmp_packfiles	file	adjust_shared_perm(repo, *idx_tmp_name)	1	same	
+pack-write.c	stage_tmp_packfiles	error	die_errno("unable to make temporary index file readable")	1	same	
+pack-write.c	write_promisor_file	error	die(_("could not write '%s' promisor file"), promisor_name)	1	same	
+packfile.c	check_packed_git_idx	error	return -1	1	same	
+packfile.c	check_packed_git_idx	error	return -1	2	same	
+packfile.c	check_packed_git_idx	error	error("index file %s is too small", path)	1	same	
+packfile.c	load_idx	error	error("index file %s is too small", path)	1	same	
+packfile.c	load_idx	error	error("empty data")	1	same	
+packfile.c	load_idx	error	error("index file %s is version %"PRIu32" and is not supported by this binary (try upgrading GIT to a newer version)", path, version)	1	same	
+packfile.c	load_idx	error	error("non-monotonic index %s", path)	1	same	
+packfile.c	load_idx	error	error("wrong index v1 file size in %s", path)	1	same	
+packfile.c	load_idx	error	error("wrong index v2 file size in %s", path)	1	same	
+packfile.c	load_idx	error	error("pack too large for current definition of off_t in %s", path)	1	same	
+packfile.c	open_pack_index	error	BUG("pack_name does not end in .pack")	1	same	
+packfile.c	pack_path_from_idx	error	BUG("idx path does not end in .idx: %s", idx_path)	1	same	
+packfile.c	close_pack_windows	error	die("pack '%s' still has open windows to it", p->pack_name)	1	same	
+packfile.c	unlink_pack_path	file	unlink(buf.buf)	1	same	
+packfile.c	open_packed_git_1	error	error("packfile %s index unavailable", p->pack_name)	1	differs	the count of open descriptors is raised before fstat; C lowers it without having raised it when fstat fails
+packfile.c	open_packed_git_1	error	return -1	1	differs	the count of open descriptors is raised before fstat; C lowers it without having raised it when fstat fails
+packfile.c	open_packed_git_1	error	error("packfile %s not a regular file", p->pack_name)	1	differs	the count of open descriptors is raised before fstat; C lowers it without having raised it when fstat fails
+packfile.c	open_packed_git_1	error	error("packfile %s size changed", p->pack_name)	1	differs	the count of open descriptors is raised before fstat; C lowers it without having raised it when fstat fails
+packfile.c	open_packed_git_1	error	error_errno("error reading from %s", p->pack_name)	1	differs	the count of open descriptors is raised before fstat; C lowers it without having raised it when fstat fails
+packfile.c	open_packed_git_1	error	error("file %s is far too short to be a packfile", p->pack_name)	1	differs	the count of open descriptors is raised before fstat; C lowers it without having raised it when fstat fails
+packfile.c	open_packed_git_1	error	error("file %s is not a GIT packfile", p->pack_name)	1	differs	the count of open descriptors is raised before fstat; C lowers it without having raised it when fstat fails
+packfile.c	open_packed_git_1	error	error("packfile %s is version %"PRIu32" and not supported (try upgrading GIT to a newer version)", p->pack_name, ntohl(hdr.hdr_version))	1	differs	the count of open descriptors is raised before fstat; C lowers it without having raised it when fstat fails
+packfile.c	open_packed_git_1	error	error("packfile %s claims to have %"PRIu32" objects while index indicates %"PRIu32" objects", p->pack_name, ntohl(hdr.hdr_entries), p->num_objects)	1	differs	the count of open descriptors is raised before fstat; C lowers it without having raised it when fstat fails
+packfile.c	open_packed_git_1	error	error_errno("error reading from %s", p->pack_name)	2	differs	the count of open descriptors is raised before fstat; C lowers it without having raised it when fstat fails
+packfile.c	open_packed_git_1	error	error("packfile %s signature is unavailable", p->pack_name)	1	differs	the count of open descriptors is raised before fstat; C lowers it without having raised it when fstat fails
+packfile.c	open_packed_git_1	error	error("packfile %s does not match index", p->pack_name)	1	differs	the count of open descriptors is raised before fstat; C lowers it without having raised it when fstat fails
+packfile.c	open_packed_git	error	return -1	1	same	
+packfile.c	use_pack	error	die("packfile %s cannot be accessed", p->pack_name)	1	same	
+packfile.c	use_pack	error	die("offset beyond end of packfile (truncated pack?)")	1	same	
+packfile.c	use_pack	error	die(_("offset before end of packfile (broken .idx?)"))	1	same	
+packfile.c	use_pack	error	die("packfile %s cannot be accessed", p->pack_name)	2	same	
+packfile.c	use_pack	error	die_errno(_("packfile %s cannot be mapped%s"), p->pack_name, mmap_os_err())	1	same	
+packfile.c	for_each_file_in_pack_subdir	error	error_errno("unable to open object pack directory: %s", path.buf)	1	same	
+packfile.c	unpack_object_header_buffer	error	error("bad object header")	1	same	
+packfile.c	get_size_from_delta	error	error("delta data unpack-initial failed")	1	same	
+packfile.c	get_delta_base	error	die("I am totally screwed")	1	same	
+packfile.c	get_delta_base_oid	error	return -1	1	same	
+packfile.c	get_delta_base_oid	error	return -1	2	same	
+packfile.c	get_delta_base_oid	error	return -1	3	same	
+packfile.c	packed_to_object_type	error	error("unknown object type %i at offset %"PRIuMAX" in %s", type, (uintmax_t)obj_offset, p->pack_name)	1	same	
+packfile.c	packed_object_info_with_index_pos	error	error("could not find object at offset %"PRIuMAX" in pack %s", (uintmax_t)obj_offset, p->pack_name)	1	same	
+packfile.c	packed_object_info_with_index_pos	error	die(_("could not load .mtimes for cruft pack '%s'"), pack_basename(p))	1	same	
+packfile.c	packed_object_info_with_index_pos	error	BUG("cannot request source without an owning source")	1	same	
+packfile.c	unpack_entry	error	error("could not find object at offset %"PRIuMAX" in pack %s", (uintmax_t)obj_offset, p->pack_name)	1	same	
+packfile.c	unpack_entry	error	error("bad packed object CRC for %s", oid_to_hex(&oid))	1	same	
+packfile.c	unpack_entry	error	error("failed to validate delta base reference at offset %"PRIuMAX" from %s", (uintmax_t)curpos, p->pack_name)	1	same	
+packfile.c	unpack_entry	error	BUG("unpack_entry: left loop at a valid delta")	1	same	
+packfile.c	unpack_entry	error	error("unknown object type %i at offset %"PRIuMAX" in %s", type, (uintmax_t)obj_offset, p->pack_name)	1	same	
+packfile.c	unpack_entry	error	error("failed to read delta base object %s at offset %"PRIuMAX" from %s", oid_to_hex(&base_oid), (uintmax_t)obj_offset, p->pack_name)	1	same	
+packfile.c	unpack_entry	error	error("failed to unpack compressed delta at offset %"PRIuMAX" from %s", (uintmax_t)curpos, p->pack_name)	1	same	
+packfile.c	unpack_entry	error	error("failed to apply delta")	1	same	
+packfile.c	bsearch_pack	error	BUG("bsearch_pack called without a valid pack-index")	1	same	
+packfile.c	nth_packed_object_id	error	return -1	1	same	
+packfile.c	nth_packed_object_id	error	return -1	2	same	
+packfile.c	check_pack_index_ptr	error	die(_("offset before start of pack index for %s (corrupt index?)"), p->pack_name)	1	same	
+packfile.c	check_pack_index_ptr	error	die(_("offset beyond end of pack index for %s (truncated index?)"), p->pack_name)	1	same	
+packfile.c	for_each_object_in_pack	error	return -1	1	same	
+packfile.c	for_each_object_in_pack	error	error("unable to get sha1 of object %u in %s", index_pos, p->pack_name)	1	same	
+packfile.c	parse_pack_header_option	error	return -1	1	same	
+packfile.c	parse_pack_header_option	error	return -1	2	same	
+packfile.c	read_istream_pack_non_delta	error	return -1	1	same	
+packfile.c	read_istream_pack_non_delta	error	return -1	2	same	
+packfile.c	packfile_read_object_stream	error	return -1	1	same	
+packfile.c	packfile_read_object_stream	error	return -1	2	same	
+packfile.c	packfile_read_object_stream	error	return -1	3	same	
+prune-packed.c	prune_subdir	file	rmdir(path)	1	same	
+prune-packed.c	prune_object	file	unlink_or_warn(path)	1	same	
+refs.c	check_refname_component	error	return -1	1	same	
+refs.c	check_refname_component	error	return -1	2	same	
+refs.c	check_refname_component	error	return -1	3	same	
+refs.c	check_refname_component	error	return -1	4	same	
+refs.c	check_refname_component	error	return -1	5	same	
+refs.c	check_refname_component	error	return -1	6	same	
+refs.c	check_or_sanitize_refname	error	return -1	1	same	
+refs.c	check_or_sanitize_refname	error	return -1	2	same	
+refs.c	check_or_sanitize_refname	error	return -1	3	same	
+refs.c	check_or_sanitize_refname	error	return -1	4	same	
+refs.c	refs_fsck_symref	error	return -1	1	same	
+refs.c	refs_fsck_symref	error	return -1	2	same	
+refs.c	refs_fsck_symref	error	return -1	3	same	
+refs.c	sanitize_refname_component	error	BUG("sanitizing refname '%s' check returned error", refname)	1	same	
+refs.c	ref_resolves_to_object	error	error(_("%s does not point to a valid object!"), refname)	1	same	
+refs.c	refs_read_ref_full	error	return -1	1	same	
+refs.c	for_each_filter_refs	error	BUG("attempt to trim too many characters")	1	same	
+refs.c	normalize_glob_ref	error	BUG("pattern must not start with '/'")	1	same	
+refs.c	match_parse_rule	error	BUG("rev-parse rule did not have percent")	1	same	
+refs.c	repo_default_branch_name	error	die(_("could not retrieve `%s`"), config_display_key)	1	same	
+refs.c	repo_default_branch_name	error	die(_("invalid branch name: %s = %s"), config_display_key, ret)	1	same	
+refs.c	check_branch_ref	error	return -1	1	same	
+refs.c	check_tag_ref	error	return -1	1	same	
+refs.c	expand_ref	error	warning(_("ignoring dangling symref %s"), fullref.buf)	1	same	
+refs.c	expand_ref	error	warning(_("ignoring broken ref %s"), fullref.buf)	1	same	
+refs.c	refs_delete_ref	error	error("%s", err.buf)	1	same	
+refs.c	read_ref_at_ent	error	warning(_("log for ref %s has gap after %s"), refname, show_date(cb->date, cb->tz, DATE_MODE(RFC2822)))	1	same	
+refs.c	read_ref_at_ent	error	warning(_("log for ref %s unexpectedly ended on %s"), refname, show_date(cb->date, cb->tz, DATE_MODE(RFC2822)))	1	same	
+refs.c	read_ref_at	error	exit(128)	1	same	
+refs.c	read_ref_at	error	die(_("log for %s is empty"), refname)	1	same	
+refs.c	ref_transaction_free	error	BUG("free called on a prepared reference transaction")	1	same	
+refs.c	ref_transaction_free	error	BUG("unexpected reference transaction state")	1	same	
+refs.c	ref_transaction_maybe_set_rejected	error	BUG("trying to set rejection on invalid update index")	1	same	
+refs.c	ref_transaction_maybe_set_rejected	error	BUG("transaction not initialized with failure support")	1	same	
+refs.c	ref_transaction_add_update	error	BUG("update called for transaction that is not open")	1	same	
+refs.c	ref_transaction_add_update	error	BUG("only one of old_oid and old_target should be non NULL")	1	same	
+refs.c	ref_transaction_add_update	error	BUG("only one of new_oid and new_target should be non NULL")	1	same	
+refs.c	ref_transaction_update	error	BUG("illegal flags 0x%x passed to ref_transaction_update()", flags)	1	same	
+refs.c	ref_transaction_update_reflog	error	return -1	1	same	
+refs.c	ref_transaction_create	error	BUG("create called with both new_oid and new_target set")	1	same	
+refs.c	ref_transaction_delete	error	BUG("delete called with old_oid set to zeros")	1	same	
+refs.c	ref_transaction_delete	error	BUG("delete called with both old_oid and old_target set")	1	same	
+refs.c	ref_transaction_delete	error	BUG("delete cannot operate on symrefs with deref mode")	1	same	
+refs.c	ref_transaction_verify	error	BUG("verify called with old_oid and old_target set to NULL")	1	same	
+refs.c	ref_transaction_verify	error	BUG("verify called with both old_oid and old_target set")	1	same	
+refs.c	ref_transaction_verify	error	BUG("verify cannot operate on symrefs with deref mode")	1	same	
+refs.c	refs_update_ref	error	error(str, refname, err.buf)	1	same	
+refs.c	refs_update_ref	error	die(str, refname, err.buf)	1	same	
+refs.c	refs_for_each_ref_ext	error	BUG("no ref store passed")	1	same	
+refs.c	refs_for_each_ref_ext	error	BUG("trimming only allowed with a prefix")	1	same	
+refs.c	refs_for_each_ref_ext	error	BUG("ref pattern must end in a trailing slash when trimming")	1	same	
+refs.c	refs_for_each_ref_in_prefixes	error	BUG("refs_for_each_ref_in_prefixes called with specific prefix")	1	same	
+refs.c	refs_create_refdir_stubs	file	write_file(path.buf, "ref: refs/heads/.invalid")	1	same	
+refs.c	refs_create_refdir_stubs	file	adjust_shared_perm(repo, path.buf)	1	same	
+refs.c	refs_create_refdir_stubs	file	safe_create_dir(repo, path.buf, 1)	1	same	
+refs.c	refs_create_refdir_stubs	file	write_file(path.buf, "%s", refs_heads_content)	1	same	
+refs.c	refs_create_refdir_stubs	file	adjust_shared_perm(repo, path.buf)	2	same	
+refs.c	ref_store_remove_on_disk	file	unlink(sb.buf)	1	same	
+refs.c	ref_store_remove_on_disk	file	unlink(sb.buf)	2	same	
+refs.c	ref_store_remove_on_disk	file	rmdir(sb.buf)	1	same	
+refs.c	repo_resolve_gitlink_ref	error	return -1	1	same	
+refs.c	repo_resolve_gitlink_ref	error	return -1	2	same	
+refs.c	ref_store_init	error	BUG("reference backend is unknown")	1	same	
+refs.c	get_main_ref_store	error	BUG("attempting to get main_ref_store outside of repository")	1	same	
+refs.c	get_main_ref_store	error	BUG("initialization of main ref store is recursing")	1	same	
+refs.c	register_ref_store_map	error	BUG("%s ref_store '%s' initialized twice", type, name)	1	same	
+refs.c	refs_update_symref_extended	error	error("%s", err.buf)	1	same	
+refs.c	ref_update_reject_duplicates	error	BUG("ref_update_reject_duplicates() received unsorted list")	1	same	
+refs.c	run_transaction_hook	start	run_hooks_opt(transaction->ref_store->repo, "reference-transaction", &opt)	1	unread	
+refs.c	ref_transaction_prepare	error	BUG("prepare called twice on reference transaction")	1	same	
+refs.c	ref_transaction_prepare	error	BUG("prepare called on a closed reference transaction")	1	same	
+refs.c	ref_transaction_prepare	error	BUG("unexpected reference transaction state")	1	same	
+refs.c	ref_transaction_prepare	error	return -1	1	same	
+refs.c	ref_transaction_prepare	start	run_transaction_hook(transaction, "preparing")	1	unread	
+refs.c	ref_transaction_prepare	error	die(_(abort_by_ref_transaction_hook), "preparing")	1	same	
+refs.c	ref_transaction_prepare	start	run_transaction_hook(transaction, "prepared")	1	unread	
+refs.c	ref_transaction_prepare	error	die(_(abort_by_ref_transaction_hook), "prepared")	1	same	
+refs.c	ref_transaction_abort	error	BUG("abort called on a closed reference transaction")	1	same	
+refs.c	ref_transaction_abort	error	BUG("unexpected reference transaction state")	1	same	
+refs.c	ref_transaction_abort	start	run_transaction_hook(transaction, "aborted")	1	unread	
+refs.c	ref_transaction_commit	error	BUG("commit called on a closed reference transaction")	1	same	
+refs.c	ref_transaction_commit	error	BUG("unexpected reference transaction state")	1	same	
+refs.c	ref_transaction_commit	start	run_transaction_hook(transaction, "committed")	1	unread	
+refs.c	refs_verify_refnames_available	error	BUG("error while iterating over references")	1	same	
+refs.c	refs_delete_refs	error	error("%s", err.buf)	1	same	
+refs.c	refs_delete_refs	error	warning(_("could not delete reference %s: %s"), item->string, err.buf)	1	same	
+refs.c	refs_delete_refs	error	error(_("could not delete reference %s: %s"), refnames->items[0].string, err.buf)	1	same	
+refs.c	refs_delete_refs	error	error(_("could not delete references: %s"), err.buf)	1	same	
+refs.c	ref_update_check_old_target	error	BUG("called without old_target set")	1	same	
+refs.c	migrate_one_reflog_entry	error	return -1	1	same	
+refs.c	move_files	file	rename(from_buf.buf, to_buf.buf)	1	same	
+refs.c	repo_migrate_ref_storage_format	file	rmdir(new_gitdir.buf)	1	differs	a broken reference ends the iteration of C with 1, which it takes for success: it deletes the old store and loses all later references. ori refuses to migrate
+refs.c	repo_migrate_ref_storage_format	error	warning_errno(_("could not remove temporary migration directory '%s'"), new_gitdir.buf)	1	differs	a broken reference ends the iteration of C with 1, which it takes for success: it deletes the old store and loses all later references. ori refuses to migrate
+refs.c	refs_compute_filesystem_location	error	BUG("worktree path does not contain slash")	1	same	
+refs/files-backend.c	files_assert_main_repository	error	BUG("operation %s only allowed for main ref store", caller)	1	same	
+refs/files-backend.c	files_downcast	error	BUG("ref_store is type "%s" not "files" in %s", ref_store->be->name, caller)	1	same	
+refs/files-backend.c	files_downcast	error	BUG("operation %s requires abilities 0x%x, but only have 0x%x", caller, required_flags, refs->store_flags)	1	same	
+refs/files-backend.c	files_reflog_path	error	BUG("unknown ref type %d of ref %s", wt_type, refname)	1	same	
+refs/files-backend.c	files_ref_path	error	BUG("unknown ref type %d of ref %s", wt_type, refname)	1	same	
+refs/files-backend.c	loose_fill_ref_dir_regular_file	error	die("loose refname is dangerous: %s", refname)	1	same	
+refs/files-backend.c	for_each_root_ref	error	return -1	1	same	
+refs/files-backend.c	read_ref_internal	error	BUG("returning non-zero %d, should have set myerr!", ret)	1	same	
+refs/files-backend.c	parse_loose_ref_contents	error	return -1	1	same	
+refs/files-backend.c	unlock_ref	file	rollback_lock_file(&lock->lk)	1	same	
+refs/files-backend.c	lock_raw_ref	file	safe_create_leading_directories(refs->base.repo, ref_file.buf)	1	same	
+refs/files-backend.c	lock_raw_ref	file	repo_hold_lock_file_for_update_timeout(refs->base.repo, &lock->lk, ref_file.buf, LOCK_NO_DEREF, get_files_ref_lock_timeout_ms(transaction->ref_store->repo))	1	same	
+refs/files-backend.c	lock_raw_ref	file	remove_dir_recursively(&ref_file, REMOVE_DIR_EMPTY_ONLY)	1	same	
+refs/files-backend.c	raceproof_create_file	file	remove_dir_recursively(&path_copy, REMOVE_DIR_EMPTY_ONLY)	1	same	
+refs/files-backend.c	raceproof_create_file	file	safe_create_leading_directories(refs->base.repo, path_copy.buf)	1	same	
+refs/files-backend.c	remove_empty_directories	file	remove_dir_recursively(path, REMOVE_DIR_EMPTY_ONLY)	1	same	
+refs/files-backend.c	create_reflock	file	repo_hold_lock_file_for_update_timeout(data->repo, data->lk, path, LOCK_NO_DEREF, get_files_ref_lock_timeout_ms(data->repo))	1	same	
+refs/files-backend.c	lock_ref_oid_basic	file	raceproof_create_file(refs, ref_file.buf, create_reflock, &cb_data)	1	same	
+refs/files-backend.c	try_remove_empty_parents	file	rmdir(sb.buf)	1	same	
+refs/files-backend.c	try_remove_empty_parents	file	rmdir(sb.buf)	2	same	
+refs/files-backend.c	prune_ref	error	error("%s", err.buf)	1	same	
+refs/files-backend.c	should_pack_refs	error	die("cannot determine packed-refs size")	1	same	
+refs/files-backend.c	should_pack_refs	error	die("error while iterating over references")	1	same	
+refs/files-backend.c	files_optimize	error	return -1	1	same	
+refs/files-backend.c	files_optimize	error	die("failure preparing to create packed reference %s: %s", iter->ref.name, err.buf)	1	same	
+refs/files-backend.c	files_optimize	error	die("error while iterating over references")	1	same	
+refs/files-backend.c	files_optimize	error	die("unable to write new packed-refs: %s", err.buf)	1	same	
+refs/files-backend.c	rename_tmp_log_callback	file	rename(cb->tmp_renamed_log, path)	1	same	
+refs/files-backend.c	rename_tmp_log_callback	error	return -1	1	same	
+refs/files-backend.c	rename_tmp_log	file	raceproof_create_file(refs, path.buf, rename_tmp_log_callback, &cb)	1	same	
+refs/files-backend.c	rename_tmp_log	error	error("directory not empty: %s", path.buf)	1	same	
+refs/files-backend.c	rename_tmp_log	error	error("unable to move logfile %s to %s: %s", tmp.buf, path.buf, strerror(cb.true_errno))	1	same	
+refs/files-backend.c	refs_rename_ref_available	error	error("%s", err.buf)	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	error	error("reflog for %s is a symlink", oldrefname)	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	error	error("refname %s not found", oldrefname)	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	error	error("refname %s is a symbolic ref, copying it is not supported", oldrefname)	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	error	error("refname %s is a symbolic ref, renaming it is not supported", oldrefname)	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	file	rename(sb_oldref.buf, tmp_renamed_log.buf)	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	error	error("unable to move logfile logs/%s to logs/"TMP_RENAMED_LOG": %s", oldrefname, strerror(errno))	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	file	copy_file(refs->base.repo, tmp_renamed_log.buf, sb_oldref.buf, 0644)	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	error	error("unable to copy logfile logs/%s to logs/"TMP_RENAMED_LOG": %s", oldrefname, strerror(errno))	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	error	error("unable to delete old %s", oldrefname)	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	error	error("Directory not empty: %s", newrefname)	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	error	error("unable to delete existing %s", newrefname)	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	error	error("unable to copy '%s' to '%s': %s", oldrefname, newrefname, err.buf)	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	error	error("unable to rename '%s' to '%s': %s", oldrefname, newrefname, err.buf)	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	error	error("unable to write current sha1 into %s: %s", newrefname, err.buf)	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	error	error("unable to lock %s for rollback: %s", oldrefname, err.buf)	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	error	error("unable to write current sha1 into %s: %s", oldrefname, err.buf)	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	file	rename(sb_newref.buf, sb_oldref.buf)	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	error	error("unable to restore logfile %s from %s: %s", oldrefname, newrefname, strerror(errno))	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	file	rename(tmp_renamed_log.buf, sb_oldref.buf)	1	same	
+refs/files-backend.c	files_copy_or_rename_ref	error	error("unable to restore logfile %s from logs/"TMP_RENAMED_LOG": %s", oldrefname, strerror(errno))	1	same	
+refs/files-backend.c	close_ref_gently	file	close_lock_file_gently(&lock->lk)	1	same	
+refs/files-backend.c	close_ref_gently	error	return -1	1	same	
+refs/files-backend.c	commit_ref	file	commit_lock_file(&lock->lk)	1	same	
+refs/files-backend.c	commit_ref	error	return -1	1	same	
+refs/files-backend.c	log_ref_setup	file	raceproof_create_file(refs, logfile, open_or_create_logfile, logfd)	1	same	
+refs/files-backend.c	log_ref_setup	file	adjust_shared_perm(refs->base.repo, logfile)	1	same	
+refs/files-backend.c	log_ref_setup	error	return -1	1	same	
+refs/files-backend.c	files_create_reflog	error	return -1	1	same	
+refs/files-backend.c	files_log_ref_write	error	return -1	1	same	
+refs/files-backend.c	files_log_ref_write	error	return -1	2	same	
+refs/files-backend.c	write_ref_to_lockfile	file	fsync_component(FSYNC_COMPONENT_REFERENCE, get_lock_file_fd(&lock->lk))	1	same	
+refs/files-backend.c	commit_ref_update	error	return -1	1	same	
+refs/files-backend.c	commit_ref_update	error	error("%s", log_err.buf)	1	same	
+refs/files-backend.c	commit_ref_update	error	return -1	2	same	
+refs/files-backend.c	create_ref_symlink	file	unlink(ref_path)	1	same	
+refs/files-backend.c	create_ref_symlink	file	symlink(target, ref_path)	1	same	
+refs/files-backend.c	create_ref_symlink	error	warning(_("'core.preferSymlinkRefs=true' is nominated for removal.\nhint: The use of symbolic links for symbolic refs is deprecated\nhint: and will be removed in Git 3.0. The configuration that\nhint: tells Git to use them is thus going away. You can unset\nhint: it with:\nhint:\nhint:\tgit config unset core.preferSymlinkRefs\nhint:\nhint: Git will then use the textual symref format instead."))	1	same	
+refs/files-backend.c	create_symref_lock	error	return -1	1	same	
+refs/files-backend.c	create_symref_lock	error	return -1	2	same	
+refs/files-backend.c	files_delete_reflog	file	remove_path(sb.buf)	1	same	
+refs/files-backend.c	files_for_each_reflog_ent_reverse	error	return -1	1	same	
+refs/files-backend.c	files_for_each_reflog_ent_reverse	error	error("cannot seek back reflog for %s: %s", refname, strerror(errno))	1	same	
+refs/files-backend.c	files_for_each_reflog_ent_reverse	error	error("cannot seek back reflog for %s: %s", refname, strerror(errno))	2	same	
+refs/files-backend.c	files_for_each_reflog_ent_reverse	error	error("cannot read %d bytes from reflog for %s: %s", cnt, refname, strerror(errno))	1	same	
+refs/files-backend.c	files_for_each_reflog_ent_reverse	error	BUG("reverse reflog parser had leftover data")	1	same	
+refs/files-backend.c	files_for_each_reflog_ent	error	return -1	1	same	
+refs/files-backend.c	files_reflog_iterator_seek	error	BUG("ref_iterator_seek() called for reflog_iterator")	1	same	
+refs/files-backend.c	split_head_update	error	BUG("%s unexpectedly not 'HEAD'", new_update->refname)	1	same	
+refs/files-backend.c	lock_ref_for_update	error	BUG("split update without a parent")	1	same	
+refs/files-backend.c	files_transaction_cleanup	error	error("error aborting transaction: %s", err.buf)	1	same	
+refs/files-backend.c	files_transaction_prepare	error	BUG("REF_IS_PRUNING set without REF_NO_DEREF")	1	same	
+refs/files-backend.c	parse_and_write_reflog	error	return -1	1	same	
+refs/files-backend.c	files_transaction_finish_initial	error	BUG("commit called for transaction that is not prepared")	1	differs	if committing the packed transaction fails, ori unlocks packed-refs at once; C leaves the lock to the exit handler
+refs/files-backend.c	files_transaction_finish_initial	error	BUG("initial ref transaction called with existing refs")	1	differs	if committing the packed transaction fails, ori unlocks packed-refs at once; C leaves the lock to the exit handler
+refs/files-backend.c	files_transaction_finish_initial	error	BUG("initial ref transaction with old_sha1 set")	1	differs	if committing the packed transaction fails, ori unlocks packed-refs at once; C leaves the lock to the exit handler
+refs/files-backend.c	files_transaction_finish	file	unlink_or_warn(sb.buf)	1	fixed	the options for writing references were read after the first writes
+refs/files-backend.c	files_transaction_finish	file	unlink_or_msg(sb.buf, err)	1	fixed	the options for writing references were read after the first writes
+refs/files-backend.c	files_reflog_expire	error	error("cannot lock ref '%s': %s", refname, err.buf)	1	same	
+refs/files-backend.c	files_reflog_expire	error	return -1	1	same	
+refs/files-backend.c	files_reflog_expire	file	repo_hold_lock_file_for_update(ref_store->repo, &reflog_lock, log_file, 0)	1	same	
+refs/files-backend.c	files_reflog_expire	error	error("%s", err.buf)	1	same	
+refs/files-backend.c	files_reflog_expire	error	error("cannot fdopen %s (%s)", get_lock_file_path(&reflog_lock), strerror(errno))	1	same	
+refs/files-backend.c	files_reflog_expire	file	close_lock_file_gently(&reflog_lock)	1	same	
+refs/files-backend.c	files_reflog_expire	error	error("couldn't write %s: %s", log_file, strerror(errno))	1	same	
+refs/files-backend.c	files_reflog_expire	file	rollback_lock_file(&reflog_lock)	1	same	
+refs/files-backend.c	files_reflog_expire	error	error("couldn't write %s", get_lock_file_path(&lock->lk))	1	same	
+refs/files-backend.c	files_reflog_expire	file	rollback_lock_file(&reflog_lock)	2	same	
+refs/files-backend.c	files_reflog_expire	file	commit_lock_file(&reflog_lock)	1	same	
+refs/files-backend.c	files_reflog_expire	error	error("unable to write reflog '%s' (%s)", log_file, strerror(errno))	1	same	
+refs/files-backend.c	files_reflog_expire	error	error("couldn't set %s", lock->ref_name)	1	same	
+refs/files-backend.c	files_reflog_expire	file	rollback_lock_file(&reflog_lock)	3	same	
+refs/files-backend.c	files_reflog_expire	error	return -1	2	same	
+refs/files-backend.c	files_ref_store_create_on_disk	file	safe_create_leading_directories_no_share(sb.buf)	1	same	
+refs/files-backend.c	files_ref_store_create_on_disk	file	safe_create_dir(refs->base.repo, sb.buf, 1)	1	same	
+refs/files-backend.c	files_ref_store_create_on_disk	file	adjust_shared_perm(refs->base.repo, sb.buf)	1	same	
+refs/files-backend.c	files_ref_store_create_on_disk	file	safe_create_dir(refs->base.repo, sb.buf, 1)	2	same	
+refs/files-backend.c	files_ref_store_create_on_disk	file	safe_create_dir(refs->base.repo, sb.buf, 1)	3	same	
+refs/files-backend.c	remove_one_root_ref	file	unlink(buf.buf)	1	same	
+refs/files-backend.c	files_ref_store_remove_on_disk	file	remove_dir_recursively(&sb, 0)	1	same	
+refs/files-backend.c	files_ref_store_remove_on_disk	file	remove_dir_recursively(&sb, 0)	2	same	
+refs/files-backend.c	files_fsck_refs_content	error	error_errno(_("cannot read ref file '%s'"), path)	1	same	
+refs/files-backend.c	files_fsck_refs_dir	error	error_errno(_("cannot open directory %s"), sb.buf)	1	same	
+refs/files-backend.c	files_fsck_refs_dir	error	error(_("failed to iterate over '%s'"), sb.buf)	1	same	
+refs/files-backend.c	files_fsck_root_ref	error	error_errno("failed to read ref: '%s'", data->path.buf)	1	same	
+refs/iterator.c	prefix_ref_iterator_advance	error	BUG("attempt to trim too many characters")	1	same	
+refs/packed-backend.c	clear_snapshot_buffer	error	die_errno("error ummapping packed-refs file %s", snapshot->refs->path)	1	same	
+refs/packed-backend.c	packed_downcast	error	BUG("ref_store is type "%s" not "packed" in %s", ref_store->be->name, caller)	1	same	
+refs/packed-backend.c	packed_downcast	error	BUG("unallowed operation (%s), requires %x, has %x\n", caller, required_flags, refs->store_flags)	1	same	
+refs/packed-backend.c	packed_ref_store_release	file	rollback_lock_file(&refs->lock)	1	same	
+refs/packed-backend.c	packed_ref_store_release	file	delete_tempfile(&refs->tempfile)	1	same	
+refs/packed-backend.c	die_unterminated_line	error	die("unterminated line in %s: %.*s", path, (int)len, p)	1	same	
+refs/packed-backend.c	die_unterminated_line	error	die("unterminated line in %s: %.75s...", path, p)	1	same	
+refs/packed-backend.c	die_invalid_line	error	die_unterminated_line(path, p, len)	1	same	
+refs/packed-backend.c	die_invalid_line	error	die("unexpected line in %s: %.*s", path, (int)(eol-p), p)	1	same	
+refs/packed-backend.c	die_invalid_line	error	die("unexpected line in %s: %.75s...", path, p)	1	same	
+refs/packed-backend.c	sort_snapshot	error	BUG("unterminated line found in packed-refs")	1	same	
+refs/packed-backend.c	sort_snapshot	error	die_invalid_line(snapshot->refs->path, pos, eof-pos)	1	same	
+refs/packed-backend.c	sort_snapshot	error	BUG("unterminated peeled line found in packed-refs")	1	same	
+refs/packed-backend.c	verify_buffer_safe	error	die_invalid_line(snapshot->refs->path, last_line, eof-last_line)	1	same	
+refs/packed-backend.c	allocate_snapshot_buffer	error	die_errno("couldn't read %s", snapshot->refs->path)	1	same	
+refs/packed-backend.c	load_contents	error	die_errno("couldn't read %s", snapshot->refs->path)	1	same	
+refs/packed-backend.c	load_contents	error	die_errno("couldn't stat %s", snapshot->refs->path)	1	same	
+refs/packed-backend.c	create_snapshot	error	die_unterminated_line(refs->path, snapshot->buf, snapshot->eof-snapshot->buf)	1	same	
+refs/packed-backend.c	create_snapshot	error	die_invalid_line(refs->path, snapshot->buf, snapshot->eof-snapshot->buf)	1	same	
+refs/packed-backend.c	packed_read_raw_ref	error	return -1	1	same	
+refs/packed-backend.c	packed_read_raw_ref	error	die_invalid_line(refs->path, rec, snapshot->eof-rec)	1	same	
+refs/packed-backend.c	next_record	error	die_invalid_line(iter->snapshot->refs->path, iter->pos, iter->eof-iter->pos)	1	same	
+refs/packed-backend.c	next_record	error	die_unterminated_line(iter->snapshot->refs->path, iter->pos, iter->eof-iter->pos)	1	same	
+refs/packed-backend.c	next_record	error	die("packed refname contains embedded NULL: %s", iter->base.ref.name)	1	same	
+refs/packed-backend.c	next_record	error	die("packed refname is dangerous: %s", iter->base.ref.name)	1	same	
+refs/packed-backend.c	next_record	error	die_invalid_line(iter->snapshot->refs->path, iter->pos, iter->eof-iter->pos)	2	same	
+refs/packed-backend.c	packed_ref_iterator_advance	error	BUG("packed-refs backend yielded reference preceding its prefix")	1	same	
+refs/packed-backend.c	jump_list_entry_cmp	error	return -1	1	same	
+refs/packed-backend.c	write_packed_entry	error	return -1	1	same	
+refs/packed-backend.c	packed_refs_lock	file	repo_hold_lock_file_for_update_timeout(ref_store->repo, &refs->lock, refs->path, flags, refs->timeout_value)	1	same	
+refs/packed-backend.c	packed_refs_lock	error	return -1	1	same	
+refs/packed-backend.c	packed_refs_lock	file	close_lock_file_gently(&refs->lock)	1	same	
+refs/packed-backend.c	packed_refs_lock	file	rollback_lock_file(&refs->lock)	1	same	
+refs/packed-backend.c	packed_refs_lock	error	return -1	2	same	
+refs/packed-backend.c	packed_refs_unlock	error	BUG("packed_refs_unlock() called when not locked")	1	same	
+refs/packed-backend.c	packed_refs_unlock	file	rollback_lock_file(&refs->lock)	1	same	
+refs/packed-backend.c	packed_refs_size	error	return -1	1	same	
+refs/packed-backend.c	packed_ref_store_remove_on_disk	file	remove_path(refs->path)	1	same	
+refs/packed-backend.c	packed_ref_store_remove_on_disk	error	return -1	1	same	
+refs/packed-backend.c	write_with_updates	error	BUG("write_with_updates() called while unlocked")	1	differs	C passes the position in the sorted list to ref_transaction_maybe_set_rejected() instead of the index of the update; not reachable, the files backend never gives such updates an old value
+refs/packed-backend.c	write_with_updates	file	fsync_component(FSYNC_COMPONENT_REFERENCE, get_tempfile_fd(refs->tempfile))	1	differs	C passes the position in the sorted list to ref_transaction_maybe_set_rejected() instead of the index of the update; not reachable, the files backend never gives such updates an old value
+refs/packed-backend.c	write_with_updates	file	delete_tempfile(&refs->tempfile)	1	differs	C passes the position in the sorted list to ref_transaction_maybe_set_rejected() instead of the index of the update; not reachable, the files backend never gives such updates an old value
+refs/packed-backend.c	write_with_updates	file	delete_tempfile(&refs->tempfile)	2	differs	C passes the position in the sorted list to ref_transaction_maybe_set_rejected() instead of the index of the update; not reachable, the files backend never gives such updates an old value
+refs/packed-backend.c	is_packed_transaction_needed	error	BUG("is_packed_transaction_needed() called while unlocked")	1	same	
+refs/packed-backend.c	packed_transaction_cleanup	file	delete_tempfile(&refs->tempfile)	1	same	
+refs/packed-backend.c	packed_transaction_finish	file	rename_tempfile(&refs->tempfile, packed_refs_path)	1	same	
+refs/packed-backend.c	packed_fsck	error	error_errno(_("unable to open '%s'"), refs->path)	1	same	
+refs/packed-backend.c	packed_fsck	error	error_errno(_("unable to stat '%s'"), refs->path)	1	same	
+refs/ref-cache.c	get_ref_dir	error	BUG("incomplete ref_store without fill_ref_dir function")	1	same	
+refs/ref-cache.c	search_ref_dir	error	return -1	1	same	
+refs/ref-cache.c	search_ref_dir	error	return -1	2	same	
+refs/ref-cache.c	is_dup_ref	error	die("Reference directory conflict: %s", ref1->name)	1	same	
+refs/ref-cache.c	is_dup_ref	error	die("Duplicated ref, and SHA1s don't match: %s", ref1->name)	1	same	
+refs/ref-cache.c	is_dup_ref	error	warning("Duplicated ref: %s", ref1->name)	1	same	
+refs/reftable-backend.c	reftable_backend_read_ref	error	BUG("unhandled hash ID %d", reftable_stack_hash_id(be->stack))	1	same	
+refs/reftable-backend.c	reftable_backend_read_ref	error	BUG("unhandled reference value type %d", ref.value_type)	1	same	
+refs/reftable-backend.c	reftable_be_downcast	error	BUG("ref_store is type "%s" not "reftables" in %s", ref_store->be->name, caller)	1	same	
+refs/reftable-backend.c	reftable_be_downcast	error	BUG("operation %s requires abilities 0x%x, but only have 0x%x", caller, required_flags, refs->store_flags)	1	same	
+refs/reftable-backend.c	backend_for	error	BUG("unhandled worktree reference type")	1	same	
+refs/reftable-backend.c	reftable_be_config	error	die("reftable block size cannot exceed 16MB")	1	same	
+refs/reftable-backend.c	reftable_be_config	error	die("reftable block size cannot exceed %u", (unsigned)UINT16_MAX)	1	same	
+refs/reftable-backend.c	reftable_be_config	error	die("reftable geometric factor cannot exceed %u", (unsigned)UINT8_MAX)	1	same	
+refs/reftable-backend.c	reftable_be_config	error	die("reftable lock timeout cannot exceed %"PRIdMAX, (intmax_t)LONG_MAX)	1	same	
+refs/reftable-backend.c	reftable_be_config	error	die("reftable lock timeout does not support negative values other than -1")	1	same	
+refs/reftable-backend.c	reftable_be_init	error	BUG("unknown hash algorithm %d", repo->hash_algo->format_id)	1	same	
+refs/reftable-backend.c	reftable_be_create_on_disk	file	safe_create_leading_directories_no_share(sb.buf)	1	same	
+refs/reftable-backend.c	reftable_be_create_on_disk	file	safe_create_dir(ref_store->repo, sb.buf, 1)	1	same	
+refs/reftable-backend.c	reftable_be_remove_on_disk	file	remove_dir_recursively(&sb, 0)	1	same	
+refs/reftable-backend.c	reftable_ref_iterator_advance	error	BUG("unhandled reference value type %d", iter->ref.value_type)	1	differs	C keeps the target of a symbolic reference that it skipped and reports it for the next reference; ori clears it
+refs/reftable-backend.c	reftable_ref_iterator_advance	error	die(_("refname is dangerous: %s"), iter->ref.refname)	1	differs	C keeps the target of a symbolic reference that it skipped and reports it for the next reference; ori clears it
+refs/reftable-backend.c	reftable_be_read_raw_ref	error	return -1	1	same	
+refs/reftable-backend.c	queue_transaction_update	error	BUG("reference update queued more than once")	1	same	
+refs/reftable-backend.c	should_write_log	error	BUG("unhandled core.logAllRefUpdates value %d", log_refs_cfg)	1	same	
+refs/reftable-backend.c	write_transaction_table	error	BUG("failed splitting committer info")	1	same	
+refs/reftable-backend.c	write_transaction_table	error	BUG("failed splitting committer info")	2	same	
+refs/reftable-backend.c	reftable_be_transaction_finish	error	return -1	1	same	
+refs/reftable-backend.c	reftable_be_optimize	error	error(_("unable to compact stack: %s"), reftable_error_str(ret))	1	same	
+refs/reftable-backend.c	write_copy_table	error	BUG("failed splitting committer info")	1	same	
+refs/reftable-backend.c	write_copy_table	error	error(_("refname %s not found"), arg->oldname)	1	same	
+refs/reftable-backend.c	write_copy_table	error	error(_("refname %s is a symbolic ref, copying it is not supported"), arg->oldname)	1	same	
+refs/reftable-backend.c	write_copy_table	error	error("%s", errbuf.buf)	1	same	
+refs/reftable-backend.c	reftable_reflog_iterator_seek	error	BUG("reftable reflog iterator cannot be seeked")	1	same	
+refs/reftable-backend.c	reftable_reflog_iterator_seek	error	return -1	1	same	
+refs/reftable-backend.c	reftable_fsck_error_handler	error	BUG("unknown fsck error: %d", (int)info->error)	1	same	
+refs/reftable-backend.c	reftable_fsck_error_handler	error	BUG("fsck_msg_id value missing for reftable error: %d", (int)info->error)	1	same	
+refs/reftable-backend.c	reftable_be_fsck	error	error(_("reftable stack for worktree '%s' is broken"), wt->id)	1	differs	C ignores that its iterator could not be set up and reports no error; ori reports "could not read record"
+refs/reftable-backend.c	reftable_be_fsck	error	error(_("could not create iterator for worktree '%s'"), wt->id)	1	differs	C ignores that its iterator could not be set up and reports no error; ori reports "could not read record"
+refs/reftable-backend.c	reftable_be_fsck	error	error(_("could not read record for worktree '%s'"), wt->id)	1	differs	C ignores that its iterator could not be set up and reports no error; ori reports "could not read record"
+refs/reftable-backend.c	reftable_be_fsck	error	BUG("unhandled hash ID %d", reftable_stack_hash_id(backend->stack))	1	differs	C ignores that its iterator could not be set up and reports no error; ori reports "could not read record"
+refs/reftable-backend.c	reftable_be_fsck	error	BUG("unhandled reference value type %d", ref.value_type)	1	differs	C ignores that its iterator could not be set up and reports no error; ori reports "could not read record"
+reftable/basics.c	reftable_buf_setlen	error	return -1	1	same	
+reftable/block.c	restart_needle_less	error	return -1	1	same	
+reftable/block.c	restart_needle_less	error	return -1	2	same	
+reftable/block.c	restart_needle_less	error	return -1	3	same	
+reftable/block.c	block_iter_next	error	return -1	1	same	
+reftable/block.c	block_iter_next	error	return -1	2	same	
+reftable/blocksource.c	reftable_buf_read_data	error	return -1	1	same	
+reftable/pq.c	merged_iter_pqueue_remove	error	return -1	1	same	
+reftable/pq.c	merged_iter_pqueue_remove	error	return -1	2	same	
+reftable/record.c	get_var_int	error	return -1	1	same	
+reftable/record.c	get_var_int	error	return -1	2	same	
+reftable/record.c	get_var_int	error	return -1	3	same	
+reftable/record.c	decode_string	error	return -1	1	same	
+reftable/record.c	decode_string	error	return -1	2	same	
+reftable/record.c	reftable_decode_keylen	error	return -1	1	same	
+reftable/record.c	reftable_decode_keylen	error	return -1	2	same	
+reftable/record.c	reftable_decode_key	error	return -1	1	same	
+reftable/record.c	reftable_decode_key	error	return -1	2	same	
+reftable/record.c	reftable_record_cmp	error	return -1	1	same	
+reftable/record.c	reftable_log_record_compare_key	error	return -1	1	same	
+reftable/stack.c	fd_writer_flush	file	fsync(writer->fd)	1	same	
+reftable/stack.c	reftable_stack_destroy	file	unlink(filename.buf)	1	same	
+reftable/stack.c	reftable_stack_reload_once	file	unlink(table_path.buf)	1	same	
+reftable/stack.c	reftable_addition_close	file	unlink(nm.buf)	1	same	
+reftable/stack.c	reftable_addition_commit	file	fsync(add->stack->list_lock.fd)	1	same	
+reftable/stack.c	stack_compact_range	file	unlink(new_table_path.buf)	1	same	
+reftable/stack.c	stack_compact_range	file	fsync(tables_list_lock.fd)	1	same	
+reftable/stack.c	stack_compact_range	file	unlink(new_table_path.buf)	2	same	
+reftable/stack.c	stack_compact_range	file	unlink(new_table_path.buf)	3	same	
+reftable/stack.c	stack_compact_range	file	unlink(table_name.buf)	1	same	
+reftable/stack.c	remove_maybe_stale_table	file	unlink(table_path.buf)	1	same	
+reftable/system.c	tmpfile_from_pattern	file	mks_tempfile(pattern)	1	same	
+reftable/system.c	tmpfile_delete	file	delete_tempfile(&tempfile)	1	same	
+reftable/system.c	tmpfile_rename	file	rename_tempfile(&tempfile, path)	1	same	
+reftable/system.c	flock_acquire	file	hold_lock_file_for_update_timeout(lockfile, target_path, LOCK_NO_DEREF, timeout_ms)	1	same	
+reftable/system.c	flock_close	file	close_lock_file_gently(lockfile)	1	same	
+reftable/system.c	flock_release	file	rollback_lock_file(lockfile)	1	same	
+reftable/system.c	flock_commit	file	commit_lock_file(lockfile)	1	same	
+reftable/system.c	reftable_fsync	file	fsync_component(FSYNC_COMPONENT_REFERENCE, fd)	1	same	
+reftable/writer.c	padded_write	error	return -1	1	same	
+reftable/writer.c	writer_write_header	error	return -1	1	same	
+repack-cruft.c	write_cruft_pack	start	start_command(&cmd)	1	unread	
+repack-filtered.c	write_filtered_pack	start	start_command(&cmd)	1	unread	
+repack-geometry.c	pack_geometry_weight	error	die(_("cannot open index for %s"), p->pack_name)	1	same	
+repack-geometry.c	pack_geometry_cmp	error	return -1	1	same	
+repack-geometry.c	compute_pack_geometry_split	error	die(_("pack %s too large to consider in geometric progression"), prev->pack_name)	1	fixed	a negative factor was taken for a large one; C dies for every pack that is not empty
+repack-geometry.c	compute_pack_geometry_split	error	die(_("pack %s too large to roll up"), p->pack_name)	1	fixed	a negative factor was taken for a large one; C dies for every pack that is not empty
+repack-geometry.c	compute_pack_geometry_split	error	die(_("pack %s too large to roll up"), ours->pack_name)	1	fixed	a negative factor was taken for a large one; C dies for every pack that is not empty
+repack-geometry.c	compute_pack_geometry_split	error	die(_("pack %s too large to roll up"), ours->pack_name)	2	fixed	a negative factor was taken for a large one; C dies for every pack that is not empty
+repack-midx.c	midx_snapshot_refs	error	die(_("could not open tempfile %s for writing"), get_tempfile_path(f))	1	same	
+repack-midx.c	midx_snapshot_refs	file	delete_tempfile(&f)	1	same	
+repack-midx.c	midx_snapshot_refs	error	die_errno(_("could not close refs snapshot tempfile"))	1	same	
+repack-midx.c	remove_redundant_bitmaps	file	unlink(path.buf)	1	same	
+repack-midx.c	remove_redundant_bitmaps	error	warning_errno(_("could not remove stale bitmap: %s"), path.buf)	1	same	
+repack-midx.c	repack_fill_midx_stdin_packs	start	pipe_command(cmd, in_buf.buf, in_buf.len, out?&out_buf:NULL, 0, NULL, 0)	1	unread	
+repack-midx.c	midx_compaction_step_base	error	BUG("cannot use UNKNOWN step as a base")	1	same	
+repack-midx.c	midx_compaction_step_base	error	BUG("cannot use WRITE step as a base")	1	same	
+repack-midx.c	midx_compaction_step_base	error	BUG("unhandled midx compaction step type %d", step->type)	1	same	
+repack-midx.c	midx_compaction_step_exec_write	error	error(_("no packs to write MIDX during compaction"))	1	same	
+repack-midx.c	midx_compaction_step_exec_write	error	error(_("expected exactly one line during MIDX write, got: %"PRIuMAX), (uintmax_t)hash.nr)	1	same	
+repack-midx.c	midx_compaction_step_exec_compact	start	start_command(&cmd)	1	unread	
+repack-midx.c	midx_compaction_step_exec_compact	error	error(_("unexpected MIDX output: '%s'"), buf.buf)	1	same	
+repack-midx.c	midx_compaction_step_exec_compact	start	finish_command(&cmd)	1	unread	
+repack-midx.c	midx_compaction_step_exec_compact	start	finish_command(&cmd)	2	unread	
+repack-midx.c	midx_compaction_step_exec	error	BUG("cannot execute UNKNOWN midx compaction step")	1	same	
+repack-midx.c	midx_compaction_step_exec	error	BUG("unhandled midx compaction step type %d", step->type)	1	same	
+repack-midx.c	midx_compaction_step_include_packs	error	error(_("cannot open index for %s"), path.buf)	1	same	
+repack-midx.c	midx_compaction_step_include_packs	error	error(_("too many objects in MIDX compaction step"))	1	same	
+repack-midx.c	repack_make_midx_compaction_plan	error	error(_("could not load pack %"PRIu32" from MIDX"), i)	1	same	
+repack-midx.c	repack_make_midx_compaction_plan	error	error(_("too many objects in MIDX compaction step"))	1	same	
+repack-midx.c	repack_make_midx_compaction_plan	error	error(_("too many objects in MIDX compaction step"))	2	same	
+repack-midx.c	repack_make_midx_compaction_plan	error	error(_("could not find preferred pack for MIDX %s"), midx_get_checksum_hex(m))	1	same	
+repack-midx.c	repack_make_midx_compaction_plan	error	error(_("too many objects in MIDX compaction step"))	3	same	
+repack-midx.c	repack_make_midx_compaction_plan	error	error(_("too many objects in MIDX compaction step"))	4	same	
+repack-midx.c	write_midx_incremental	file	safe_create_leading_directories(opts->existing->repo, lock_name.buf)	1	differs	C ignores a failed commit of the chain file and then removes the layers which the old chain names; ori keeps them and fails
+repack-midx.c	write_midx_incremental	error	die_errno(_("unable to create leading directories of %s"), lock_name.buf)	1	differs	C ignores a failed commit of the chain file and then removes the layers which the old chain names; ori keeps them and fails
+repack-midx.c	write_midx_incremental	file	repo_hold_lock_file_for_update(opts->existing->repo, &lf, lock_name.buf, LOCK_DIE_ON_ERROR)	1	differs	C ignores a failed commit of the chain file and then removes the layers which the old chain names; ori keeps them and fails
+repack-midx.c	write_midx_incremental	error	error_errno(_("unable to open multi-pack-index chain file"))	1	differs	C ignores a failed commit of the chain file and then removes the layers which the old chain names; ori keeps them and fails
+repack-midx.c	write_midx_incremental	error	error(_("unable to generate compaction plan"))	1	differs	C ignores a failed commit of the chain file and then removes the layers which the old chain names; ori keeps them and fails
+repack-midx.c	write_midx_incremental	error	error(_("unable to execute compaction step %"PRIuMAX), (uintmax_t)i)	1	differs	C ignores a failed commit of the chain file and then removes the layers which the old chain names; ori keeps them and fails
+repack-midx.c	write_midx_incremental	error	BUG("missing result for compaction step %"PRIuMAX, (uintmax_t)i)	1	differs	C ignores a failed commit of the chain file and then removes the layers which the old chain names; ori keeps them and fails
+repack-midx.c	write_midx_incremental	file	commit_lock_file(&lf)	1	differs	C ignores a failed commit of the chain file and then removes the layers which the old chain names; ori keeps them and fails
+repack-midx.c	repack_write_midx	error	BUG("write_midx mode is NONE?")	1	same	
+repack-midx.c	repack_write_midx	error	BUG("unhandled write_midx mode: %d", opts->mode)	1	same	
+repack-promisor.c	write_oid	start	start_command(cmd)	1	unread	
+repack-promisor.c	write_oid	error	die(_("could not start pack-objects to repack promisor objects"))	1	same	
+repack-promisor.c	write_oid	error	die(_("failed to feed promisor objects to pack-objects"))	1	same	
+repack-promisor.c	finish_repacking_promisor_objects	error	die(_("repack: Expecting full hex object ID lines only from pack-objects."))	1	same	
+repack-promisor.c	finish_repacking_promisor_objects	start	finish_command(cmd)	1	unread	
+repack-promisor.c	finish_repacking_promisor_objects	error	die(_("could not finish pack-objects to repack promisor objects"))	1	same	
+repack-promisor.c	pack_geometry_repack_promisors	start	start_command(&cmd)	1	unread	
+repack-promisor.c	pack_geometry_repack_promisors	error	die(_("could not start pack-objects to repack promisor packs"))	1	same	
+repack.c	repack_remove_redundant_pack	file	unlink_pack_path(buf.buf, 1)	1	same	
+repack.c	write_pack_opts_pack_prefix	error	die(_("pack prefix %s does not begin with objdir %s"), opts->packtmp, opts->packdir)	1	same	
+repack.c	finish_pack_objects_cmd	error	die(_("repack: Expecting full hex object ID lines only from pack-objects."))	1	same	
+repack.c	finish_pack_objects_cmd	start	finish_command(cmd)	1	unread	
+repack.c	existing_packs_retain_cruft	error	BUG("could not find cruft pack '%s'", pack_basename(cruft))	1	same	
+repack.c	generated_pack_populate	file	register_tempfile(path.buf)	1	same	
+repack.c	generated_pack_has_ext	error	BUG("unknown pack extension: '%s'", ext)	1	same	
+repack.c	generated_pack_install	file	rename_tempfile(&pack->tempfiles[ext], fname)	1	same	
+repack.c	generated_pack_install	error	die_errno(_("renaming pack to '%s' failed"), fname)	1	same	
+repack.c	generated_pack_install	error	die(_("pack-objects did not write a '%s' file for pack %s-%s"), exts[ext].name, packtmp, name)	1	same	
+repack.c	generated_pack_install	file	unlink(fname)	1	same	
+repack.c	generated_pack_install	error	die_errno(_("could not unlink: %s"), fname)	1	same	
+server-info.c	update_info_file	file	safe_create_leading_directories(r, path)	1	same	
+server-info.c	update_info_file	file	mks_tempfile_m(tmp, 0666)	1	same	
+server-info.c	update_info_file	file	adjust_shared_perm(r, get_tempfile_path(f))	1	same	
+server-info.c	update_info_file	file	rename_tempfile(&f, path)	1	same	
+server-info.c	update_info_file	file	delete_tempfile(&f)	1	same	
+server-info.c	update_info_file	error	error_errno("unable to update %s", path)	1	same	
+server-info.c	update_info_file	file	delete_tempfile(&f)	2	same	
+server-info.c	add_info_ref	error	return -1	1	same	
+server-info.c	add_info_ref	error	return -1	2	same	
+server-info.c	add_info_ref	error	return -1	3	same	
+server-info.c	read_pack_info_file	error	error("unrecognized: %s", line.buf)	1	fixed	lines with a NUL
+server-info.c	compare_info	error	return -1	1	same	
+server-info.c	compare_info	error	return -1	2	same	
+server-info.c	write_pack_info_file	error	return -1	1	same	
+server-info.c	write_pack_info_file	error	return -1	2	same	
+server-info.c	update_server_info	file	unlink_or_warn(path)	1	same	
+tmp-objdir.c	tmp_objdir_restore_source	error	BUG("expected %s as primary object store; found %s", t->temp_dir->abspath, cur_dir->abspath)	1	same	
+tmp-objdir.c	tmp_objdir_restore_source	error	BUG("we expect the old primary object store to be the first alternate")	1	same	
+tmp-objdir.c	tmp_objdir_destroy	file	remove_dir_recursively(&t->path, 0)	1	same	
+tmp-objdir.c	tmp_objdir_discard_objects	file	remove_dir_recursively(&t->path, REMOVE_DIR_KEEP_TOPLEVEL)	1	same	
+tmp-objdir.c	tmp_objdir_create	error	BUG("only one tmp_objdir can be used at a time")	1	same	
+tmp-objdir.c	tmp_objdir_create	file	mkdir(path, 0777)	1	same	
+tmp-objdir.c	read_dir_paths	error	return -1	1	same	
+tmp-objdir.c	migrate_one	error	return -1	1	same	
+tmp-objdir.c	migrate_one	file	mkdir(dst->buf, 0777)	1	same	
+tmp-objdir.c	migrate_one	file	adjust_shared_perm(t->repo, dst->buf)	1	same	
+tmp-objdir.c	migrate_one	error	return -1	2	same	
+tmp-objdir.c	migrate_one	error	return -1	3	same	
+tmp-objdir.c	migrate_one	file	finalize_object_file_flags(t->repo, src->buf, dst->buf, flags)	1	same	
+tmp-objdir.c	migrate_paths	error	return -1	1	same	
+tmp-objdir.c	tmp_objdir_migrate	error	BUG("migrating an ODB that was marked for destruction")	1	same	

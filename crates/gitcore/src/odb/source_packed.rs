@@ -403,6 +403,7 @@ impl OdbSourcePacked {
         request: Option<&ObjectInfo>,
         cb: &mut ForEachObjectCb<'_>,
     ) -> i32 {
+        self.skip_mru_updates.set(true);
         if let Some(m) = self.get_multi_pack_index() {
             let ret = self.for_each_prefixed_object_in_midx(&m, prefix, opts, request, cb);
             if ret != 0 {
@@ -454,6 +455,7 @@ impl OdbSourcePacked {
             }
         }
 
+        self.skip_mru_updates.set(true);
         let mut pack_errors = false;
         for p in self.get_packs() {
             if should_exclude_pack(p, opts.flags) {
@@ -635,7 +637,6 @@ impl OdbSource for OdbSourcePacked {
         cb: &mut ForEachObjectCb<'_>,
         opts: &ForEachObjectOptions<'_>,
     ) -> i32 {
-        self.skip_mru_updates.set(true);
         let ret = match opts.prefix {
             Some(prefix) => self.for_each_prefixed_object(&prefix, opts, request, cb),
             None => self.for_each_unprefixed_object(opts, request, cb),

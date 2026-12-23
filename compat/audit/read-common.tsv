@@ -1,0 +1,1987 @@
+# file	function	kind	C text	number	status	note
+add-interactive.c	run_update	file	repo_hold_locked_index(s->r, &index_lock, LOCK_REPORT_ON_ERROR)	1	fixed	HEAD is read before the list is shown
+add-interactive.c	run_update	file	write_locked_index(s->r->index, &index_lock, COMMIT_LOCK)	1	fixed	HEAD is read before the list is shown
+add-interactive.c	run_revert	file	repo_hold_locked_index(s->r, &index_lock, LOCK_REPORT_ON_ERROR)	1	fixed	HEAD is read before the list is shown
+add-interactive.c	run_revert	file	write_locked_index(s->r->index, &index_lock, COMMIT_LOCK)	1	fixed	HEAD is read before the list is shown
+add-interactive.c	run_add_untracked	file	repo_hold_locked_index(s->r, &index_lock, LOCK_REPORT_ON_ERROR)	1	fixed	HEAD is read before the list is shown
+add-interactive.c	run_add_untracked	file	write_locked_index(s->r->index, &index_lock, COMMIT_LOCK)	1	fixed	HEAD is read before the list is shown
+add-interactive.c	run_diff	start	run_command(&cmd)	1	fixed	HEAD is read before the list is shown
+add-patch.c	parse_diff	start	capture_command(&cp, plain, 0)	1	same	
+add-patch.c	parse_diff	start	capture_command(&colored_cp, colored, 0)	1	same	
+add-patch.c	parse_diff	start	pipe_command(&filter_cp, colored->buf, colored->len, &s->buf, colored->len, NULL, 0)	1	same	
+add-patch.c	run_apply_check	start	pipe_command(&cp, s->buf.buf, s->buf.len, NULL, 0, NULL, 0)	1	same	
+add-patch.c	apply_for_checkout	start	pipe_command(&check_index, diff->buf, diff->len, NULL, 0, NULL, 0)	1	same	
+add-patch.c	apply_for_checkout	start	pipe_command(&check_worktree, diff->buf, diff->len, NULL, 0, NULL, 0)	1	same	
+add-patch.c	apply_for_checkout	start	pipe_command(&apply_index, diff->buf, diff->len, NULL, 0, NULL, 0)	1	same	
+add-patch.c	apply_for_checkout	start	pipe_command(&apply_worktree, diff->buf, diff->len, NULL, 0, NULL, 0)	1	same	
+add-patch.c	apply_for_checkout	start	pipe_command(&apply_worktree, diff->buf, diff->len, NULL, 0, NULL, 0)	2	same	
+add-patch.c	apply_patch	start	pipe_command(&cp, s->buf.buf, s->buf.len, NULL, 0, NULL, 0)	1	same	
+apply.c	build_fake_ancestor	file	repo_hold_lock_file_for_update(state->repo, &lock, state->fake_ancestor, LOCK_DIE_ON_ERROR)	1	same	
+apply.c	build_fake_ancestor	file	write_locked_index(&result, &lock, COMMIT_LOCK)	1	same	
+apply.c	remove_file	file	remove_path(patch->old_name)	1	same	
+apply.c	try_create_file	file	mkdir(path, 0777)	1	same	
+apply.c	try_create_file	file	symlink(buf, path)	1	same	
+apply.c	create_one_file	file	safe_create_leading_directories_no_share(path)	1	same	
+apply.c	create_one_file	file	rmdir(path)	1	same	
+apply.c	create_one_file	file	rename(newpath, path)	1	same	
+apply.c	create_one_file	file	unlink_or_warn(newpath)	1	same	
+apply.c	write_out_one_reject	file	unlink(namebuf)	1	same	
+apply.c	apply_patch	file	repo_hold_lock_file_for_update(state->repo, &state->lock_file, state->index_file, LOCK_DIE_ON_ERROR)	1	same	
+apply.c	apply_patch	file	repo_hold_locked_index(state->repo, &state->lock_file, LOCK_DIE_ON_ERROR)	1	same	
+apply.c	apply_all_patches	file	write_locked_index(state->repo->index, &state->lock_file, COMMIT_LOCK)	1	same	
+apply.c	apply_all_patches	file	rollback_lock_file(&state->lock_file)	1	same	
+archive-tar.c	write_tar_filter_archive	start	start_command(&filter)	1	same	
+archive-tar.c	write_tar_filter_archive	start	finish_command(&filter)	1	same	
+bisect.c	bisect_checkout	start	run_command(&cmd)	1	same	
+bisect.c	show_commit	start	run_command(&show)	1	same	
+bisect.c	bisect_clean_state	file	unlink_or_warn(git_path_bisect_ancestors_ok())	1	same	
+bisect.c	bisect_clean_state	file	unlink_or_warn(git_path_bisect_log())	1	same	
+bisect.c	bisect_clean_state	file	unlink_or_warn(git_path_bisect_names())	1	same	
+bisect.c	bisect_clean_state	file	unlink_or_warn(git_path_bisect_run())	1	same	
+bisect.c	bisect_clean_state	file	unlink_or_warn(git_path_bisect_terms())	1	same	
+bisect.c	bisect_clean_state	file	unlink_or_warn(git_path_bisect_first_parent())	1	same	
+bisect.c	bisect_clean_state	file	unlink_or_warn(git_path_bisect_reset_when_found())	1	same	
+bisect.c	bisect_clean_state	file	unlink_or_warn(git_path_bisect_start())	1	same	
+branch.c	submodule_create_branch	start	start_command(&child)	1	same	
+branch.c	submodule_create_branch	start	finish_command(&child)	1	same	
+branch.c	do_remove_merge_branch_state	file	unlink(git_path_merge_head(r))	1	same	
+branch.c	do_remove_merge_branch_state	file	unlink(git_path_merge_labels(r))	1	same	
+branch.c	do_remove_merge_branch_state	file	unlink(git_path_merge_rr(r))	1	same	
+branch.c	do_remove_merge_branch_state	file	unlink(git_path_merge_msg(r))	1	same	
+branch.c	do_remove_merge_branch_state	file	unlink(git_path_merge_mode(r))	1	same	
+branch.c	remove_branch_state	file	unlink(git_path_squash_msg(r))	1	same	
+builtin/add.c	edit_patch	file	unlink(file)	1	same	
+builtin/add.c	cmd_add	file	repo_hold_locked_index(repo, &lock_file, LOCK_DIE_ON_ERROR)	1	same	
+builtin/add.c	cmd_add	file	write_locked_index(repo->index, &lock_file, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	same	
+builtin/am.c	write_state_text	file	write_file(am_path(state, name), "%s", string)	1	same	
+builtin/am.c	write_state_count	file	write_file(am_path(state, name), "%d", value)	1	same	
+builtin/am.c	write_commit_msg	file	write_file_buf(filename, state->msg, state->msg_len)	1	same	
+builtin/am.c	am_destroy	file	remove_dir_recursively(&sb, 0)	1	same	
+builtin/am.c	run_applypatch_msg_hook	start	run_hooks_opt(the_repository, "applypatch-msg", &opt)	1	same	
+builtin/am.c	run_post_rewrite_hook	start	run_hooks_opt(the_repository, "post-rewrite", &opt)	1	same	
+builtin/am.c	split_mail_mbox	start	capture_command(&cp, &last, 8)	1	same	
+builtin/am.c	am_setup	file	mkdir(state->dir, 0777)	1	same	
+builtin/am.c	am_next	file	unlink(am_path(state,"author-script"))	1	same	
+builtin/am.c	am_next	file	unlink(am_path(state,"final-commit"))	1	same	
+builtin/am.c	am_next	file	unlink(am_path(state,"original-commit"))	1	same	
+builtin/am.c	build_fake_ancestor	start	run_command(&cp)	1	same	
+builtin/am.c	do_commit	start	run_hooks(the_repository, "pre-applypatch")	1	same	
+builtin/am.c	do_commit	start	run_hooks(the_repository, "post-applypatch")	1	same	
+builtin/am.c	do_interactive	start	run_command(&cp)	1	same	
+builtin/am.c	am_run	file	unlink(am_path(state,"dirtyindex"))	1	same	
+builtin/am.c	am_run	start	run_applypatch_msg_hook(state)	1	same	
+builtin/am.c	am_run	start	run_post_rewrite_hook(state)	1	same	
+builtin/am.c	am_run	start	run_auto_maintenance(the_repository, state->quiet)	1	same	
+builtin/am.c	fast_forward_to	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	same	
+builtin/am.c	fast_forward_to	file	rollback_lock_file(&lock_file)	1	same	
+builtin/am.c	fast_forward_to	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK)	1	same	
+builtin/am.c	merge_tree	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	same	
+builtin/am.c	merge_tree	file	rollback_lock_file(&lock_file)	1	same	
+builtin/am.c	merge_tree	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK)	1	same	
+builtin/am.c	show_patch	start	run_command(&cmd)	1	same	
+builtin/bisect.c	bisect_reset	start	run_command(&cmd)	1	same	
+builtin/bisect.c	bisect_start	start	run_command(&cmd)	1	same	
+builtin/bisect.c	bisect_start	file	write_file(git_path_bisect_start(), "%s\n", start_head.buf)	1	same	
+builtin/bisect.c	bisect_start	file	write_file(git_path_bisect_first_parent(), "\n")	1	same	
+builtin/bisect.c	bisect_start	file	write_file(git_path_bisect_reset_when_found(), "%s\n", reset_when_found_mode_name(reset_when_found))	1	same	
+builtin/bisect.c	bisect_start	file	write_file(git_path_bisect_names(), "%s\n", bisect_names.buf)	1	same	
+builtin/bisect.c	bisect_state	file	unlink_or_warn(git_path_bisect_ancestors_ok())	1	same	
+builtin/bisect.c	bisect_visualize	start	run_command(&cmd)	1	same	
+builtin/bisect.c	do_bisect_run	start	run_command(&cmd)	1	same	
+builtin/bisect.c	bisect_run	file	write_file(git_path_bisect_reset_when_found(), "%s\n", reset_when_found_mode_name(reset_when_found))	1	same	
+builtin/blame.c	found_guilty_entry	file	write_filename_info(suspect)	1	same	
+builtin/blame.c	emit_porcelain_details	file	write_filename_info(suspect)	1	same	
+builtin/branch.c	edit_branch_description	file	write_file_buf(edit_description(), buf.buf, buf.len)	1	same	
+builtin/bugreport.c	cmd_bugreport	file	safe_create_leading_directories(the_repository, report_path.buf)	1	same	
+builtin/checkout-index.c	cmd_checkout_index	file	repo_hold_locked_index(repo, &lock_file, LOCK_DIE_ON_ERROR)	1	same	
+builtin/checkout-index.c	cmd_checkout_index	file	write_locked_index(repo->index, &lock_file, COMMIT_LOCK)	1	same	
+builtin/checkout.c	post_checkout_hook	start	run_hooks_opt(the_repository, "post-checkout", &opt)	1	same	
+builtin/checkout.c	checkout_stage	file	unlink_entry(ce, NULL)	1	same	
+builtin/checkout.c	checkout_paths	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	same	
+builtin/checkout.c	checkout_paths	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK)	1	same	
+builtin/checkout.c	checkout_paths	file	rollback_lock_file(&lock_file)	1	same	
+builtin/checkout.c	merge_working_tree	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	same	
+builtin/checkout.c	merge_working_tree	file	rollback_lock_file(&lock_file)	1	same	
+builtin/checkout.c	merge_working_tree	file	rollback_lock_file(&lock_file)	2	same	
+builtin/checkout.c	merge_working_tree	file	rollback_lock_file(&lock_file)	3	same	
+builtin/checkout.c	merge_working_tree	file	rollback_lock_file(&lock_file)	4	same	
+builtin/checkout.c	merge_working_tree	file	rollback_lock_file(&lock_file)	5	same	
+builtin/checkout.c	merge_working_tree	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK)	1	same	
+builtin/clean.c	remove_dirs	file	rmdir(path->buf)	1	same	
+builtin/clean.c	remove_dirs	file	unlink(path->buf)	1	same	
+builtin/clean.c	remove_dirs	file	rmdir(path->buf)	2	same	
+builtin/clean.c	cmd_clean	file	unlink(abs_path.buf)	1	same	
+builtin/clone.c	mkdir_if_missing	file	mkdir(pathname, mode)	1	same	
+builtin/clone.c	copy_or_link_directory	file	unlink(dest->buf)	1	same	
+builtin/clone.c	copy_or_link_directory	file	link(src->buf, dest->buf)	1	same	
+builtin/clone.c	copy_or_link_directory	file	copy_file_with_time(the_repository, dest->buf, src->buf, 0666)	1	same	
+builtin/clone.c	remove_junk	file	remove_dir_recursively(&sb, junk_git_dir_flags)	1	same	
+builtin/clone.c	remove_junk	file	remove_dir_recursively(&sb, junk_work_tree_flags)	1	same	
+builtin/clone.c	git_sparse_checkout_init	start	run_command(&cmd)	1	same	
+builtin/clone.c	checkout	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	same	
+builtin/clone.c	checkout	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK)	1	same	
+builtin/clone.c	checkout	start	run_hooks_opt(the_repository, "post-checkout", &hook_opt)	1	same	
+builtin/clone.c	checkout	start	run_command(&cmd)	1	same	
+builtin/clone.c	dissociate_from_references	start	run_command(&cmd)	1	same	
+builtin/clone.c	dissociate_from_references	file	unlink(alternates)	1	same	
+builtin/clone.c	cmd_clone	file	safe_create_leading_directories_no_share_const(work_tree)	1	same	
+builtin/clone.c	cmd_clone	file	mkdir(work_tree, 0777)	1	same	
+builtin/clone.c	cmd_clone	file	safe_create_leading_directories_no_share_const(git_dir)	1	same	
+builtin/commit.c	rollback_index_files	file	rollback_lock_file(&index_lock)	1	same	read
+builtin/commit.c	rollback_index_files	file	rollback_lock_file(&index_lock)	2	same	read
+builtin/commit.c	rollback_index_files	file	rollback_lock_file(&false_lock)	1	same	read
+builtin/commit.c	commit_index_files	file	commit_lock_file(&index_lock)	1	same	read
+builtin/commit.c	commit_index_files	file	commit_lock_file(&index_lock)	2	same	read
+builtin/commit.c	commit_index_files	file	rollback_lock_file(&false_lock)	1	same	read
+builtin/commit.c	prepare_index	file	repo_hold_locked_index(the_repository, &index_lock, LOCK_DIE_ON_ERROR)	1	same	read
+builtin/commit.c	prepare_index	file	write_locked_index(the_repository->index, &index_lock, 0)	1	same	read
+builtin/commit.c	prepare_index	file	reopen_lock_file(&index_lock)	1	same	read
+builtin/commit.c	prepare_index	file	write_locked_index(the_repository->index, &index_lock, 0)	2	same	read
+builtin/commit.c	prepare_index	file	repo_hold_locked_index(the_repository, &index_lock, LOCK_DIE_ON_ERROR)	2	same	read
+builtin/commit.c	prepare_index	file	write_locked_index(the_repository->index, &index_lock, 0)	3	same	read
+builtin/commit.c	prepare_index	file	repo_hold_locked_index(the_repository, &index_lock, LOCK_DIE_ON_ERROR)	3	same	read
+builtin/commit.c	prepare_index	file	write_locked_index(the_repository->index, &index_lock, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	same	read
+builtin/commit.c	prepare_index	file	repo_hold_locked_index(the_repository, &index_lock, LOCK_DIE_ON_ERROR)	4	same	read
+builtin/commit.c	prepare_index	file	write_locked_index(the_repository->index, &index_lock, 0)	4	same	read
+builtin/commit.c	prepare_index	file	hold_lock_file_for_update(&false_lock, path, LOCK_DIE_ON_ERROR)	1	same	read
+builtin/commit.c	prepare_index	file	write_locked_index(the_repository->index, &false_lock, 0)	1	same	read
+builtin/commit.c	prepare_to_commit	start	run_commit_hook(use_editor, index_file, &invoked_hook, "pre-commit", NULL)	1	same	read
+builtin/commit.c	prepare_to_commit	start	run_commit_hook(use_editor, index_file, NULL, "prepare-commit-msg", git_path_commit_editmsg(), hook_arg1, hook_arg2, NULL)	1	same	read
+builtin/commit.c	prepare_to_commit	start	run_commit_hook(use_editor, index_file, NULL, "commit-msg", git_path_commit_editmsg(), NULL)	1	same	read
+builtin/commit.c	cmd_commit	file	unlink(git_path_merge_head(the_repository))	1	same	read
+builtin/commit.c	cmd_commit	file	unlink(git_path_merge_labels(the_repository))	1	same	read
+builtin/commit.c	cmd_commit	file	unlink(git_path_merge_msg(the_repository))	1	same	read
+builtin/commit.c	cmd_commit	file	unlink(git_path_merge_mode(the_repository))	1	same	read
+builtin/commit.c	cmd_commit	file	unlink(git_path_squash_msg(the_repository))	1	same	read
+builtin/commit.c	cmd_commit	start	run_auto_maintenance(the_repository, quiet)	1	same	read
+builtin/commit.c	cmd_commit	start	run_commit_hook(use_editor, repo_get_index_file(the_repository), NULL, "post-commit", NULL)	1	same	read
+builtin/credential-cache--daemon.c	init_socket_directory	file	safe_create_leading_directories_const(the_repository, dir)	1	same	
+builtin/credential-cache--daemon.c	init_socket_directory	file	mkdir(dir, 0700)	1	same	
+builtin/credential-cache--daemon.c	cmd_credential_cache_daemon	file	register_tempfile(socket_path)	1	same	
+builtin/credential-cache--daemon.c	cmd_credential_cache_daemon	file	delete_tempfile(&socket_file)	1	same	
+builtin/credential-cache.c	spawn_daemon	start	start_command(&daemon)	1	same	
+builtin/credential-store.c	rewrite_credential_file	file	hold_lock_file_for_update_timeout(&credential_lock, fn, 0, timeout_ms)	1	same	
+builtin/credential-store.c	rewrite_credential_file	file	commit_lock_file(&credential_lock)	1	same	
+builtin/describe.c	cmd_describe	start	run_command(&cp)	1	same	
+builtin/describe.c	cmd_describe	start	run_command(&cp)	2	same	
+builtin/describe.c	cmd_describe	file	repo_hold_locked_index(the_repository, &index_lock, 0)	1	same	
+builtin/diagnose.c	cmd_diagnose	file	safe_create_leading_directories(the_repository, zip_path.buf)	1	same	
+builtin/diff.c	refresh_index_quietly	file	repo_hold_locked_index(the_repository, &lock_file, 0)	1	same	
+builtin/difftool.c	print_tool_help	start	run_command(&cmd)	1	same	
+builtin/difftool.c	changed_files	start	run_command(&update_index)	1	same	
+builtin/difftool.c	changed_files	start	start_command(&diff_files)	1	same	
+builtin/difftool.c	changed_files	start	finish_command(&diff_files)	1	same	
+builtin/difftool.c	ensure_leading_directories	file	safe_create_leading_directories(repo, path)	1	same	
+builtin/difftool.c	write_file_in_directory	file	unlink(dir->buf)	1	same	
+builtin/difftool.c	write_file_in_directory	file	write_file(dir->buf, "%s", content)	1	same	
+builtin/difftool.c	write_standin_files	file	write_file_in_directory(repo, ldir, ldir_len, entry->path, entry->left)	1	same	
+builtin/difftool.c	write_standin_files	file	write_file_in_directory(repo, rdir, rdir_len, entry->path, entry->right)	1	same	
+builtin/difftool.c	run_dir_diff	file	mkdir(ldir.buf, 0700)	1	same	
+builtin/difftool.c	run_dir_diff	file	mkdir(rdir.buf, 0700)	1	same	
+builtin/difftool.c	run_dir_diff	start	start_command(child)	1	same	
+builtin/difftool.c	run_dir_diff	file	symlink(wtdir.buf, rdir.buf)	1	same	
+builtin/difftool.c	run_dir_diff	file	copy_file(repo, rdir.buf, wtdir.buf, st.st_mode)	1	same	
+builtin/difftool.c	run_dir_diff	start	finish_command(child)	1	same	
+builtin/difftool.c	run_dir_diff	start	run_command(&cmd)	1	same	
+builtin/difftool.c	run_dir_diff	file	repo_hold_lock_file_for_update(repo, &lock, buf.buf, 0)	1	same	
+builtin/difftool.c	run_dir_diff	file	write_locked_index(&wtindex, &lock, COMMIT_LOCK)	1	same	
+builtin/difftool.c	run_dir_diff	file	unlink(wtdir.buf)	1	same	
+builtin/difftool.c	run_dir_diff	file	copy_file(repo, wtdir.buf, rdir.buf, st.st_mode)	1	same	
+builtin/difftool.c	run_dir_diff	file	remove_dir_recursively(&tmpdir, 0)	1	same	
+builtin/difftool.c	run_file_diff	start	run_command(child)	1	same	
+builtin/fast-import.c	keep_pack	file	safe_create_file_with_leading_directories(pack_data->repo, name.buf)	1	same	
+builtin/fast-import.c	keep_pack	file	finalize_object_file(pack_data->repo, pack_data->pack_name, name.buf)	1	same	
+builtin/fast-import.c	keep_pack	file	finalize_object_file(pack_data->repo, curr_index_name, name.buf)	1	same	
+builtin/fast-import.c	unkeep_all_packs	file	unlink_or_warn(name.buf)	1	same	
+builtin/fast-import.c	loosen_small_pack	start	run_command(&unpack)	1	same	
+builtin/fast-import.c	end_packfile	file	unlink_or_warn(pack_data->pack_name)	1	same	
+builtin/fast-import.c	dump_marks	file	safe_create_leading_directories_const(the_repository, export_marks_file)	1	same	
+builtin/fast-import.c	dump_marks	file	hold_lock_file_for_update(&mark_lock, export_marks_file, 0)	1	same	
+builtin/fast-import.c	dump_marks	file	rollback_lock_file(&mark_lock)	1	same	
+builtin/fast-import.c	dump_marks	file	commit_lock_file(&mark_lock)	1	same	
+builtin/fetch.c	fetch_multiple	start	run_processes_parallel(&opts)	1	same	
+builtin/fetch.c	fetch_multiple	start	run_command(&cmd)	1	same	
+builtin/fetch.c	cmd_fetch	start	run_auto_maintenance(the_repository, verbosity<0)	1	same	
+builtin/for-each-repo.c	run_command_on_repo	start	run_command(&child)	1	same	
+builtin/for-each-repo.c	cmd_for_each_repo	start	run_command_on_repo(values->items[i].string, argv)	1	same	
+builtin/fsck.c	check_unreachable_object	file	safe_create_leading_directories_const(repo, filename)	1	same	
+builtin/fsck.c	fsck_refs	start	run_command(&refs_verify)	1	same	
+builtin/fsmonitor--daemon.c	with_lock__wait_for_cookie	file	unlink(cookie_pathname.buf)	1	same	
+builtin/fsmonitor--daemon.c	fsmonitor_run_daemon	file	mkdir(state.path_cookie_prefix.buf, 0777)	1	same	
+builtin/fsmonitor--daemon.c	fsmonitor_run_daemon	file	mkdir(state.path_cookie_prefix.buf, 0777)	2	same	
+builtin/grep.c	run_pager	start	run_command(&child)	1	same	
+builtin/help.c	check_emacsclient_version	start	start_command(&ec_process)	1	same	
+builtin/help.c	check_emacsclient_version	start	finish_command(&ec_process)	1	same	
+builtin/history.c	write_ondisk_index	file	repo_hold_lock_file_for_update(repo, &lock, path, 0)	1	fixed	the lock was left when the index cannot be written
+builtin/history.c	write_ondisk_index	file	write_locked_index(&index, &lock, COMMIT_LOCK)	1	fixed	the lock was left when the index cannot be written
+builtin/history.c	write_ondisk_index	file	rollback_lock_file(&lock)	1	fixed	the lock was left when the index cannot be written
+builtin/history.c	split_commit	file	unlink(index_file.buf)	1	fixed	the lock was left when the index cannot be written
+builtin/history.c	split_commit	file	unlink(index_file.buf)	2	fixed	the lock was left when the index cannot be written
+builtin/hook.c	run	start	run_hooks_opt(the_repository, hook_name, &opt)	1	same	
+builtin/init-db.c	cmd_init_db	file	safe_create_leading_directories_no_share_const(argv[0])	1	same	
+builtin/init-db.c	cmd_init_db	file	mkdir(argv[0], 0777)	1	same	
+builtin/interpret-trailers.c	interpret_trailers	file	rename_tempfile(&tempfile, file)	1	same	
+builtin/log.c	cmd_format_patch	file	safe_create_leading_directories_const(the_repository, output_directory)	1	same	
+builtin/log.c	cmd_format_patch	file	mkdir(output_directory, 0777)	1	same	
+builtin/merge-index.c	merge_entry	start	run_command(&cmd)	1	same	
+builtin/merge.c	save_state	file	repo_hold_locked_index(the_repository, &lock_file, 0)	1	same	
+builtin/merge.c	save_state	file	rollback_lock_file(&lock_file)	1	same	
+builtin/merge.c	save_state	start	start_command(&cp)	1	same	
+builtin/merge.c	save_state	start	finish_command(&cp)	1	same	
+builtin/merge.c	read_empty	start	run_command(&cmd)	1	same	
+builtin/merge.c	reset_hard	start	run_command(&cmd)	1	same	
+builtin/merge.c	restore_state	start	run_command(&cmd)	1	same	
+builtin/merge.c	squash_message	file	write_file_buf(git_path_squash_msg(the_repository), out.buf, out.len)	1	same	
+builtin/merge.c	finish	start	run_auto_maintenance(the_repository, verbosity<0)	1	same	
+builtin/merge.c	finish	start	run_hooks_l(the_repository, "post-merge", squash?"1":"0", NULL)	1	same	
+builtin/merge.c	try_merge_strategy	file	repo_hold_locked_index(the_repository, &lock, LOCK_DIE_ON_ERROR)	1	same	
+builtin/merge.c	try_merge_strategy	file	rollback_lock_file(&lock)	1	same	
+builtin/merge.c	try_merge_strategy	file	write_locked_index(the_repository->index, &lock, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	same	
+builtin/merge.c	prepare_to_commit	start	run_commit_hook(0<option_edit, index_file, &invoked_hook, "pre-merge-commit", NULL)	1	same	
+builtin/merge.c	prepare_to_commit	file	write_file_buf(git_path_merge_msg(the_repository), msg.buf, msg.len)	1	same	
+builtin/merge.c	prepare_to_commit	start	run_commit_hook(0<option_edit, repo_get_index_file(the_repository), NULL, "prepare-commit-msg", git_path_merge_msg(the_repository), "merge", NULL)	1	same	
+builtin/merge.c	prepare_to_commit	start	run_commit_hook(0<option_edit, repo_get_index_file(the_repository), NULL, "commit-msg", git_path_merge_msg(the_repository), NULL)	1	same	
+builtin/merge.c	write_merge_heads	file	write_file_buf(git_path_merge_head(the_repository), buf.buf, buf.len)	1	same	
+builtin/merge.c	write_merge_heads	file	write_file_buf(git_path_merge_mode(the_repository), buf.buf, buf.len)	1	same	
+builtin/merge.c	write_merge_state	file	write_file_buf(git_path_merge_msg(the_repository), merge_msg.buf, merge_msg.len)	1	same	
+builtin/mv.c	remove_empty_src_dirs	file	remove_dir_recursively(&a_src_dir, 0)	1	same	
+builtin/mv.c	cmd_mv	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	same	
+builtin/mv.c	cmd_mv	file	rename(src, dst)	1	same	
+builtin/mv.c	cmd_mv	file	unlink_or_warn(src)	1	same	
+builtin/mv.c	cmd_mv	file	safe_create_leading_directories(the_repository, dst_dup)	1	same	
+builtin/mv.c	cmd_mv	file	rename(src, dst)	2	same	
+builtin/mv.c	cmd_mv	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	same	
+builtin/notes.c	free_note_data	file	unlink_or_warn(d->edit_path)	1	same	
+builtin/notes.c	write_commented_object	start	start_command(&show)	1	same	
+builtin/notes.c	write_commented_object	start	finish_command(&show)	1	same	
+builtin/notes.c	show	start	execv_git_cmd(show_args)	1	same	
+builtin/pull.c	run_fetch	start	run_command(&cmd)	1	same	
+builtin/pull.c	rebase_submodules	start	run_command(&cp)	1	same	
+builtin/pull.c	update_submodules	start	run_command(&cp)	1	same	
+builtin/pull.c	run_merge	start	run_command(&cmd)	1	same	
+builtin/pull.c	get_rebase_fork_point	start	capture_command(&cp, &sb, GIT_MAX_HEXSZ)	1	same	
+builtin/pull.c	run_rebase	start	run_command(&cmd)	1	same	
+builtin/push.c	push_multiple	start	run_command(&cmd)	1	same	
+builtin/read-tree.c	cmd_read_tree	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	same	
+builtin/read-tree.c	cmd_read_tree	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK)	1	same	
+builtin/rebase.c	init_basic_state	file	safe_create_dir_in_gitdir(the_repository, merge_dir())	1	same	
+builtin/rebase.c	do_interactive_rebase	file	write_file(path_squash_onto(), "%s\n", oid_to_hex(opts->squash_onto))	1	same	
+builtin/rebase.c	run_sequencer_rebase	start	run_command(&cmd)	1	same	
+builtin/rebase.c	rebase_write_basic_state	file	write_file(state_dir_path("head-name", opts), "%s", opts->head_name?opts->head_name:"detached HEAD")	1	same	
+builtin/rebase.c	rebase_write_basic_state	file	write_file(state_dir_path("onto", opts), "%s", opts->onto?oid_to_hex(&opts->onto->object.oid):"")	1	same	
+builtin/rebase.c	rebase_write_basic_state	file	write_file(state_dir_path("orig-head", opts), "%s", oid_to_hex(&opts->orig_head->object.oid))	1	same	
+builtin/rebase.c	rebase_write_basic_state	file	write_file(state_dir_path("quiet", opts), "%s", "")	1	same	
+builtin/rebase.c	rebase_write_basic_state	file	write_file(state_dir_path("verbose", opts), "%s", "")	1	same	
+builtin/rebase.c	rebase_write_basic_state	file	write_file(state_dir_path("allow_rerere_autoupdate", opts), "-%s-rerere-autoupdate", opts->allow_rerere_autoupdate==RERERE_AUTOUPDATE?"":"-no")	1	same	
+builtin/rebase.c	rebase_write_basic_state	file	write_file(state_dir_path("gpg_sign_opt", opts), "%s", opts->gpg_sign_opt)	1	same	
+builtin/rebase.c	rebase_write_basic_state	file	write_file(state_dir_path("signoff", opts), "--signoff")	1	same	
+builtin/rebase.c	cleanup_autostash	file	remove_dir_recursively(&dir, 0)	1	same	
+builtin/rebase.c	finish_rebase	start	run_auto_maintenance(the_repository, !(opts->flags&(REBASE_NO_QUIET|REBASE_VERBOSE)))	1	same	
+builtin/rebase.c	finish_rebase	file	remove_dir_recursively(&dir, 0)	1	same	
+builtin/rebase.c	run_am	start	run_command(&am)	1	same	
+builtin/rebase.c	run_am	start	run_command(&am)	2	same	
+builtin/rebase.c	run_am	start	run_command(&am)	3	same	
+builtin/rebase.c	run_am	start	run_command(&format_patch)	1	same	
+builtin/rebase.c	run_am	file	unlink(rebased_patches)	1	same	
+builtin/rebase.c	run_am	start	run_command(&am)	4	same	
+builtin/rebase.c	run_am	file	unlink(rebased_patches)	2	same	
+builtin/rebase.c	run_specific_rebase	start	run_auto_maintenance(the_repository, quiet)	1	same	
+builtin/rebase.c	run_specific_rebase	file	remove_dir_recursively(&dir, 0)	1	same	
+builtin/rebase.c	cmd_rebase	file	repo_hold_locked_index(the_repository, &lock_file, 0)	1	same	
+builtin/rebase.c	cmd_rebase	file	rollback_lock_file(&lock_file)	1	same	
+builtin/rebase.c	cmd_rebase	file	remove_dir_recursively(&buf, 0)	1	same	
+builtin/rebase.c	cmd_rebase	start	run_hooks_l(the_repository, "pre-rebase", options.upstream_arg, argc?argv[0]:NULL, NULL)	1	same	
+builtin/receive-pack.c	prepare_sideband_async	start	start_async(sideband_async)	1	same	read
+builtin/receive-pack.c	finish_sideband_async	start	finish_async(sideband_async)	1	same	read
+builtin/receive-pack.c	run_receive_hook	start	run_hooks_opt(the_repository, hook_name, &opt)	1	same	read
+builtin/receive-pack.c	run_update_hook	start	run_hooks_opt(the_repository, hook_name, &opt)	1	same	read
+builtin/receive-pack.c	run_receive_report_hook	start	pipe_command(&proc, report->buf, report->len, &out, report->len, NULL, 0)	1	same	read
+builtin/receive-pack.c	run_proc_receive_hook	start	start_async(&muxer)	1	same	read
+builtin/receive-pack.c	run_proc_receive_hook	start	start_command(&proc)	1	same	read
+builtin/receive-pack.c	run_proc_receive_hook	start	finish_async(&muxer)	1	same	read
+builtin/receive-pack.c	run_proc_receive_hook	start	finish_async(&muxer)	2	same	read
+builtin/receive-pack.c	run_proc_receive_hook	start	finish_command(&proc)	1	same	read
+builtin/receive-pack.c	push_to_deploy	start	run_command(&child)	1	same	read
+builtin/receive-pack.c	push_to_deploy	start	run_command(&child)	2	same	read
+builtin/receive-pack.c	push_to_deploy	start	run_command(&child)	3	same	read
+builtin/receive-pack.c	push_to_deploy	start	run_command(&child)	4	same	read
+builtin/receive-pack.c	push_to_checkout	start	run_hooks_opt(the_repository, push_to_checkout_hook, &opt)	1	same	read
+builtin/receive-pack.c	update	start	run_update_hook(cmd)	1	same	read
+builtin/receive-pack.c	run_update_post_hook	start	run_hooks_opt(the_repository, hook_name, &opt)	1	same	read
+builtin/receive-pack.c	execute_commands	start	start_async(&muxer)	1	same	read
+builtin/receive-pack.c	execute_commands	start	finish_async(&muxer)	1	same	read
+builtin/receive-pack.c	execute_commands	start	run_receive_hook(commands, "pre-receive", 0, transaction, push_options)	1	same	read
+builtin/receive-pack.c	execute_commands	start	run_proc_receive_hook(commands, push_options)	1	same	read
+builtin/receive-pack.c	unpack_with_sideband	start	start_async(&muxer)	1	same	read
+builtin/receive-pack.c	unpack_with_sideband	start	finish_async(&muxer)	1	same	read
+builtin/receive-pack.c	report	start	run_receive_report_hook(&buf)	1	same	read
+builtin/receive-pack.c	cmd_receive_pack	start	run_receive_hook(commands, "post-receive", 1, NULL, &push_options)	1	same	read
+builtin/receive-pack.c	cmd_receive_pack	start	run_update_post_hook(commands)	1	same	read
+builtin/receive-pack.c	cmd_receive_pack	start	start_command(&proc)	1	same	read
+builtin/receive-pack.c	cmd_receive_pack	start	finish_command(&proc)	1	same	read
+builtin/remote-ext.c	run_child	start	start_command(&child)	1	same	
+builtin/remote-ext.c	run_child	start	finish_command(&child)	1	same	
+builtin/remote-ext.c	run_child	start	finish_command(&child)	2	same	
+builtin/remote.c	fetch_remote	start	run_command(&cmd)	1	same	
+builtin/remote.c	migrate_file	file	unlink_or_warn(repo_git_path_replace(the_repository,&buf,"remotes/%s", remote->name))	1	same	
+builtin/remote.c	migrate_file	file	unlink_or_warn(repo_git_path_replace(the_repository,&buf,"branches/%s", remote->name))	1	same	
+builtin/remote.c	update	start	run_command(&cmd)	1	same	
+builtin/replace.c	export_object	start	run_command(&cmd)	1	same	
+builtin/replace.c	import_object	start	start_command(&cmd)	1	same	
+builtin/replace.c	import_object	start	finish_command(&cmd)	1	same	
+builtin/replace.c	convert_graft_file	file	unlink_or_warn(graft_file)	1	same	
+builtin/reset.c	cmd_reset	file	repo_hold_locked_index(the_repository, &lock, LOCK_DIE_ON_ERROR)	1	same	
+builtin/reset.c	cmd_reset	file	write_locked_index(the_repository->index, &lock, COMMIT_LOCK)	1	same	
+builtin/revert.c	run_sequencer	start	run_auto_maintenance(the_repository, opts->quiet)	1	same	
+builtin/rm.c	cmd_rm	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	same	
+builtin/rm.c	cmd_rm	file	remove_dir_recursively(&buf, flag)	1	same	
+builtin/rm.c	cmd_rm	file	remove_path(path)	1	same	
+builtin/rm.c	cmd_rm	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	same	
+builtin/sparse-checkout.c	clean_tracked_sparse_directories	file	remove_dir_recursively(&path, 0)	1	same	
+builtin/sparse-checkout.c	update_working_directory	file	repo_hold_locked_index(r, &lock_file, LOCK_DIE_ON_ERROR)	1	same	
+builtin/sparse-checkout.c	update_working_directory	file	write_locked_index(r->index, &lock_file, COMMIT_LOCK)	1	same	
+builtin/sparse-checkout.c	update_working_directory	file	rollback_lock_file(&lock_file)	1	same	
+builtin/sparse-checkout.c	write_patterns_and_update	file	safe_create_leading_directories(repo, sparse_filename)	1	same	
+builtin/sparse-checkout.c	write_patterns_and_update	file	repo_hold_lock_file_for_update(repo, &lk, sparse_filename, LOCK_DIE_ON_ERROR)	1	same	
+builtin/sparse-checkout.c	write_patterns_and_update	file	rollback_lock_file(&lk)	1	same	
+builtin/sparse-checkout.c	write_patterns_and_update	file	commit_lock_file(&lk)	1	same	
+builtin/sparse-checkout.c	sparse_checkout_init	file	safe_create_leading_directories(repo, sparse_filename)	1	same	
+builtin/sparse-checkout.c	sparse_checkout_clean	file	remove_dir_recursively(&full_path, 0)	1	same	
+builtin/stash.c	reset_tree	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	same	read
+builtin/stash.c	reset_tree	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK)	1	same	read
+builtin/stash.c	create_index_from_tree	file	hold_lock_file_for_update(&lock_file, index_path, LOCK_DIE_ON_ERROR)	1	same	read
+builtin/stash.c	create_index_from_tree	file	write_locked_index(&dst_istate, &lock_file, COMMIT_LOCK)	1	same	read
+builtin/stash.c	create_index_from_tree	file	rollback_lock_file(&lock_file)	1	same	read
+builtin/stash.c	restore_untracked	start	run_command(&cp)	1	same	read
+builtin/stash.c	restore_untracked	file	remove_path(stash_index_path.buf)	1	same	read
+builtin/stash.c	restore_untracked	start	run_command(&cp)	2	same	read
+builtin/stash.c	restore_untracked	file	remove_path(stash_index_path.buf)	2	same	read
+builtin/stash.c	unstage_changes_unless_new	file	rename(ce->name, new_path.buf)	1	same	read
+builtin/stash.c	unstage_changes_unless_new	file	repo_hold_locked_index(the_repository, &lock, LOCK_DIE_ON_ERROR)	1	same	read
+builtin/stash.c	unstage_changes_unless_new	file	write_locked_index(the_repository->index, &lock, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	same	read
+builtin/stash.c	do_apply_stash	file	repo_hold_locked_index(o.repo, &lock, LOCK_DIE_ON_ERROR)	1	same	read
+builtin/stash.c	do_apply_stash	file	rollback_lock_file(&lock)	1	same	read
+builtin/stash.c	do_apply_stash	file	write_locked_index(o.repo->index, &lock, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	same	read
+builtin/stash.c	do_apply_stash	start	run_command(&cp)	1	same	read
+builtin/stash.c	branch_stash	start	run_command(&cp)	1	same	read
+builtin/stash.c	list_stash	start	run_command(&cp)	1	same	read
+builtin/stash.c	save_untracked_files	start	pipe_command(&cp_upd_index, files->buf, files->len, NULL, 0, NULL, 0)	1	same	read
+builtin/stash.c	save_untracked_files	file	remove_path(stash_index_path.buf)	1	same	read
+builtin/stash.c	stash_staged	start	pipe_command(&cp_diff_tree, NULL, 0, out_patch, 0, NULL, 0)	1	same	read
+builtin/stash.c	stash_patch	file	remove_path(stash_index_path.buf)	1	same	read
+builtin/stash.c	stash_patch	start	pipe_command(&cp_diff_tree, NULL, 0, out_patch, 0, NULL, 0)	1	same	read
+builtin/stash.c	stash_patch	file	remove_path(stash_index_path.buf)	2	same	read
+builtin/stash.c	stash_working_tree	start	pipe_command(&cp_upd_index, diff_output.buf, diff_output.len, NULL, 0, NULL, 0)	1	same	read
+builtin/stash.c	stash_working_tree	file	remove_path(stash_index_path.buf)	1	same	read
+builtin/stash.c	do_push_stash	start	run_command(&cp)	1	same	read
+builtin/stash.c	do_push_stash	start	run_command(&cp_add)	1	same	read
+builtin/stash.c	do_push_stash	start	pipe_command(&cp_diff, NULL, 0, &out, 0, NULL, 0)	1	same	read
+builtin/stash.c	do_push_stash	start	pipe_command(&cp_apply, out.buf, out.len, NULL, 0, NULL, 0)	1	same	read
+builtin/stash.c	do_push_stash	start	run_command(&cp)	2	same	read
+builtin/stash.c	do_push_stash	start	run_command(&cp)	3	same	read
+builtin/stash.c	do_push_stash	start	pipe_command(&cp, patch.buf, patch.len, NULL, 0, NULL, 0)	1	same	read
+builtin/stash.c	do_push_stash	start	run_command(&cp)	4	same	read
+builtin/submodule--helper.c	compute_rev_name	start	capture_command(&cp, &sb, 0)	1	same	
+builtin/submodule--helper.c	runcommand_in_submodule_cb	start	run_command(&cp)	1	same	
+builtin/submodule--helper.c	runcommand_in_submodule_cb	start	run_command(&cpr)	1	same	
+builtin/submodule--helper.c	status_submodule	start	run_command(&cpr)	1	same	
+builtin/submodule--helper.c	verify_submodule_committish	start	capture_command(&cp_rev_parse, &result, 0)	1	same	
+builtin/submodule--helper.c	print_submodule_summary	start	run_command(&cp_log)	1	same	
+builtin/submodule--helper.c	generate_submodule_summary	start	capture_command(&cp_rev_list, &sb_rev_list, 0)	1	same	
+builtin/submodule--helper.c	sync_submodule	start	run_command(&cpr)	1	same	
+builtin/submodule--helper.c	deinit_submodule	start	run_command(&cp_rm)	1	same	
+builtin/submodule--helper.c	deinit_submodule	file	remove_dir_recursively(&sb_rm, 0)	1	same	
+builtin/submodule--helper.c	deinit_submodule	file	mkdir(path, 0777)	1	same	
+builtin/submodule--helper.c	deinit_submodule	start	capture_command(&cp_config, &sb_config, 0)	1	same	
+builtin/submodule--helper.c	clone_submodule	file	safe_create_leading_directories_const(the_repository, sm_gitdir)	1	same	
+builtin/submodule--helper.c	clone_submodule	start	run_command(&cp)	1	same	
+builtin/submodule--helper.c	clone_submodule	file	unlink(dot_git)	1	same	
+builtin/submodule--helper.c	clone_submodule	file	safe_create_leading_directories_const(the_repository, clone_data_path)	1	same	
+builtin/submodule--helper.c	clone_submodule	file	unlink_or_warn(path)	1	same	
+builtin/submodule--helper.c	clone_submodule	file	unlink(head)	1	same	
+builtin/submodule--helper.c	is_tip_reachable	start	capture_command(&cp, &rev, GIT_MAX_HEXSZ+1)	1	same	
+builtin/submodule--helper.c	fetch_in_submodule	start	run_command(&cp)	1	same	
+builtin/submodule--helper.c	run_update_command	start	run_command(&cp)	1	same	
+builtin/submodule--helper.c	update_submodule	start	run_command(&cp)	1	same	
+builtin/submodule--helper.c	update_submodules	start	run_processes_parallel(&opts)	1	same	
+builtin/submodule--helper.c	append_fetch_remotes	start	capture_command(&cp_remote, &sb_remote_out, 0)	1	same	
+builtin/submodule--helper.c	add_submodule	start	run_command(&cp)	1	same	
+builtin/submodule--helper.c	configure_added_submodule	start	run_command(&add_submod)	1	same	
+builtin/submodule--helper.c	configure_added_submodule	start	run_command(&add_gitmodules)	1	same	
+builtin/submodule--helper.c	module_add	start	pipe_command(&cp, NULL, 0, NULL, 0, &sb, 0)	1	same	
+builtin/tag.c	cmd_tag	file	unlink_or_warn(path)	1	same	
+builtin/update-index.c	remove_test_directory	file	remove_dir_recursively(&mtime_dir, 0)	1	same	
+builtin/update-index.c	xmkdir	file	mkdir(path, 0700)	1	same	
+builtin/update-index.c	xunlink	file	unlink(path)	1	same	
+builtin/update-index.c	xrmdir	file	rmdir(path)	1	same	
+builtin/update-index.c	test_if_untracked_cache_is_supported	file	rmdir(mtime_dir.buf)	1	same	
+builtin/update-index.c	cmd_update_index	file	repo_hold_locked_index(the_repository, &lock_file, 0)	1	same	
+builtin/update-index.c	cmd_update_index	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK)	1	same	
+builtin/update-index.c	cmd_update_index	file	rollback_lock_file(&lock_file)	1	same	
+builtin/upload-archive.c	cmd_upload_archive	start	start_command(&writer)	1	same	
+builtin/upload-archive.c	cmd_upload_archive	start	finish_command(&writer)	1	same	
+builtin/verify-pack.c	verify_one_pack	start	run_command(&index_pack)	1	same	
+builtin/worktree.c	delete_git_dir	file	remove_dir_recursively(&sb, 0)	1	same	
+builtin/worktree.c	delete_git_dir	file	unlink(sb.buf)	1	same	
+builtin/worktree.c	delete_worktrees_dir_if_empty	file	rmdir(path)	1	same	
+builtin/worktree.c	remove_junk	file	remove_dir_recursively(&sb, 0)	1	same	
+builtin/worktree.c	remove_junk	file	remove_dir_recursively(&sb, 0)	2	same	
+builtin/worktree.c	copy_sparse_checkout	file	safe_create_leading_directories(the_repository, to_file)	1	same	
+builtin/worktree.c	copy_sparse_checkout	file	copy_file(the_repository, to_file, from_file, 0666)	1	same	
+builtin/worktree.c	copy_filtered_worktree_config	file	safe_create_leading_directories(the_repository, to_file)	1	same	
+builtin/worktree.c	copy_filtered_worktree_config	file	copy_file(the_repository, to_file, from_file, 0666)	1	same	
+builtin/worktree.c	checkout_worktree	start	run_command(&cp)	1	same	
+builtin/worktree.c	make_worktree_orphan	start	run_command(&cp)	1	same	
+builtin/worktree.c	setup_alternate_ref_dir	file	safe_create_dir(wt->repo, sb.buf, 1)	1	same	
+builtin/worktree.c	setup_alternate_ref_dir	file	safe_create_dir(wt->repo, sb.buf, 1)	2	same	
+builtin/worktree.c	add_worktree	file	safe_create_leading_directories_const(the_repository, sb_repo.buf)	1	same	
+builtin/worktree.c	add_worktree	file	mkdir(sb_repo.buf, 0777)	1	same	
+builtin/worktree.c	add_worktree	file	write_file(sb.buf, "%s", opts->keep_locked)	1	same	
+builtin/worktree.c	add_worktree	file	write_file(sb.buf, _("initializing"))	1	same	
+builtin/worktree.c	add_worktree	file	safe_create_leading_directories_const(the_repository, sb_git.buf)	1	same	
+builtin/worktree.c	add_worktree	file	write_file(sb.buf, "../..")	1	same	
+builtin/worktree.c	add_worktree	file	unlink_or_warn(sb.buf)	1	same	
+builtin/worktree.c	add_worktree	start	run_hooks_opt(the_repository, "post-checkout", &opt)	1	same	
+builtin/worktree.c	add	start	run_command(&cp)	1	same	
+builtin/worktree.c	lock_worktree	file	write_file(path, "%s", reason)	1	same	
+builtin/worktree.c	unlock_worktree	file	unlink_or_warn(path)	1	same	
+builtin/worktree.c	move_worktree	file	rename(wt->path, dst.buf)	1	same	
+builtin/worktree.c	check_clean_worktree	start	start_command(&cp)	1	same	
+builtin/worktree.c	check_clean_worktree	start	finish_command(&cp)	1	same	
+builtin/worktree.c	delete_git_work_tree	file	remove_dir_recursively(&sb, 0)	1	same	
+bundle-uri.c	find_temp_filename	file	unlink(name.buf)	1	same	
+bundle-uri.c	download_https_uri_to_file	start	start_command(&cp)	1	same	
+bundle-uri.c	download_https_uri_to_file	start	finish_command(&cp)	1	same	
+bundle-uri.c	copy_uri_to_file	file	copy_file(r, filename, uri, 0)	1	same	
+bundle-uri.c	fetch_bundle_uri_internal	file	unlink(bundle->file)	1	same	
+bundle-uri.c	unlink_bundle	file	unlink_or_warn(info->file)	1	same	
+bundle.c	create_bundle	file	repo_hold_lock_file_for_update(r, &lock, path, LOCK_DIE_ON_ERROR)	1	same	
+bundle.c	create_bundle	file	commit_lock_file(&lock)	1	same	
+bundle.c	create_bundle	file	rollback_lock_file(&lock)	1	same	
+bundle.c	unbundle	start	run_command(&ip)	1	same	
+cache-tree.c	write_index_as_tree	file	hold_lock_file_for_update(&lock_file, index_path, 0)	1	same	
+cache-tree.c	write_index_as_tree	file	write_locked_index(index_state, &lock_file, COMMIT_LOCK)	1	same	
+cache-tree.c	write_index_as_tree	file	rollback_lock_file(&lock_file)	1	same	
+column.c	run_column_filter	start	start_command(&column_process)	1	same	
+column.c	stop_column_filter	start	finish_command(&column_process)	1	same	
+commit.c	run_commit_hook	start	run_hooks_opt(the_repository, name, &opt)	1	same	
+compat/precompose_utf8.c	probe_utf8_pathname_composition	file	unlink(path.buf)	1	same	
+compat/terminal.c	restore_term	start	run_command(&cp)	1	same	
+compat/terminal.c	disable_bits	start	run_command(&cp)	1	same	
+compat/terminal.c	is_known_escape_sequence	start	pipe_command(&cp, NULL, 0, &buf, 0, NULL, 0)	1	same	
+config.c	config_buf_ungetc	error	BUG("config_buf can only ungetc the same character")	1	same	
+config.c	handle_path_include	error	error(_("could not expand include path '%s'"), path)	1	same	
+config.c	handle_path_include	error	error(_("relative config includes must come from files"))	1	same	
+config.c	handle_path_include	error	die(_(include_depth_advice), MAX_INCLUDE_DEPTH, path, !kvi?"<unknown>":kvi->filename?kvi->filename:"the command line")	1	same	
+config.c	prepare_include_condition_pattern	error	error(_("relative config include conditionals must come from files"))	1	same	
+config.c	prepare_include_condition_pattern	error	BUG("how is this possible?")	1	same	
+config.c	forbid_remote_url	error	die(_("remote URLs cannot be configured in file directly or indirectly included by includeIf.hasconfig:remote.*.url"))	1	same	
+config.c	git_config_push_env	error	die(_("invalid config format: %s"), spec)	1	same	
+config.c	git_config_push_env	error	die(_("missing environment variable name for configuration '%.*s'"), (int)(env_name-spec-1), spec)	1	same	
+config.c	git_config_push_env	error	die(_("missing environment variable '%s' for configuration '%.*s'"), env_name, (int)(env_name-spec-1), spec)	1	fixed	name of the variable in --config-env as bytes
+config.c	do_parse_config_key	error	error(_("key does not contain a section: %s"), key)	1	same	
+config.c	do_parse_config_key	error	return -CONFIG_NO_SECTION_OR_NAME	1	same	
+config.c	do_parse_config_key	error	error(_("key does not contain variable name: %s"), key)	1	same	
+config.c	do_parse_config_key	error	return -CONFIG_NO_SECTION_OR_NAME	2	same	
+config.c	do_parse_config_key	error	error(_("invalid key: %s"), key)	1	same	
+config.c	do_parse_config_key	error	error(_("invalid key (newline): %s"), key)	1	same	
+config.c	do_parse_config_key	error	return -CONFIG_INVALID_KEY	1	same	
+config.c	config_parse_pair	error	error(_("empty config key"))	1	same	
+config.c	config_parse_pair	error	return -1	1	same	
+config.c	git_config_parse_parameter	error	error(_("bogus config parameter: %s"), text)	1	same	
+config.c	git_config_parse_parameter	error	error(_("bogus config parameter: %s"), text)	2	same	
+config.c	parse_config_env_list	error	error(_("bogus format in %s"), CONFIG_DATA_ENVIRONMENT)	1	same	
+config.c	parse_config_env_list	error	return -1	1	same	
+config.c	parse_config_env_list	error	error(_("bogus format in %s"), CONFIG_DATA_ENVIRONMENT)	2	same	
+config.c	parse_config_env_list	error	error(_("bogus format in %s"), CONFIG_DATA_ENVIRONMENT)	3	same	
+config.c	parse_config_env_list	error	return -1	2	same	
+config.c	parse_config_env_list	error	error(_("bogus format in %s"), CONFIG_DATA_ENVIRONMENT)	4	same	
+config.c	git_config_from_parameters	error	error(_("bogus count in %s"), CONFIG_COUNT_ENVIRONMENT)	1	same	
+config.c	git_config_from_parameters	error	error(_("too many entries in %s"), CONFIG_COUNT_ENVIRONMENT)	1	same	
+config.c	git_config_from_parameters	error	error(_("missing config key %s"), envvar.buf)	1	same	
+config.c	git_config_from_parameters	error	error(_("missing config value %s"), envvar.buf)	1	same	
+config.c	get_value	error	return -1	1	same	
+config.c	get_value	error	return -1	2	same	
+config.c	get_extended_base_var	error	return -1	1	same	
+config.c	get_extended_base_var	error	return -1	2	same	
+config.c	get_extended_base_var	error	return -1	3	same	
+config.c	get_base_var	error	return -1	1	same	
+config.c	get_base_var	error	return -1	2	same	
+config.c	do_event	error	return -1	1	same	
+config.c	git_parse_source	error	return -1	1	same	
+config.c	git_parse_source	error	return -1	2	same	
+config.c	git_parse_source	error	return -1	3	same	
+config.c	git_parse_source	error	return -1	4	same	
+config.c	git_parse_source	error	return -1	5	same	
+config.c	git_parse_source	error	return -1	6	same	
+config.c	git_parse_source	error	return -1	7	same	
+config.c	git_parse_source	error	die("%s", error_msg)	1	same	
+config.c	git_parse_source	error	error("%s", error_msg)	1	same	
+config.c	git_parse_source	error	BUG("config error action unset")	1	same	
+config.c	die_bad_number	error	BUG("kvi should not be NULL")	1	same	
+config.c	die_bad_number	error	die(_(bad_numeric), value, name, _(error_type))	1	same	
+config.c	die_bad_number	error	die(_("bad numeric config value '%s' for '%s' in blob %s: %s"), value, name, kvi->filename, _(error_type))	1	same	
+config.c	die_bad_number	error	die(_("bad numeric config value '%s' for '%s' in file %s: %s"), value, name, kvi->filename, _(error_type))	1	same	
+config.c	die_bad_number	error	die(_("bad numeric config value '%s' for '%s' in standard input: %s"), value, name, _(error_type))	1	same	
+config.c	die_bad_number	error	die(_("bad numeric config value '%s' for '%s' in submodule-blob %s: %s"), value, name, kvi->filename, _(error_type))	1	same	
+config.c	die_bad_number	error	die(_("bad numeric config value '%s' for '%s' in command line %s: %s"), value, name, kvi->filename, _(error_type))	1	same	
+config.c	die_bad_number	error	die(_("bad numeric config value '%s' for '%s' in %s: %s"), value, name, kvi->filename, _(error_type))	1	same	
+config.c	git_config_int	error	die_bad_number(name, value, kvi)	1	same	
+config.c	git_config_uint	error	die_bad_number(name, value, kvi)	1	same	
+config.c	git_config_int64	error	die_bad_number(name, value, kvi)	1	same	
+config.c	git_config_ulong	error	die_bad_number(name, value, kvi)	1	same	
+config.c	git_config_ssize_t	error	die_bad_number(name, value, kvi)	1	same	
+config.c	git_config_size_t	error	die_bad_number(name, value, kvi)	1	same	
+config.c	git_config_double	error	die_bad_number(name, value, kvi)	1	same	
+config.c	git_config_bool	error	die(_("bad boolean config value '%s' for '%s'"), value, name)	1	same	
+config.c	git_config_pathname	error	die(_("failed to expand user dir in: '%s'"), value)	1	same	
+config.c	git_config_expiry_date	error	error(_("'%s' for '%s' is not a valid timestamp"), value, var)	1	same	
+config.c	git_config_color	error	return -1	1	same	
+config.c	do_config_from_file	error	BUG("missing filename for CONFIG_ORIGIN_FILE")	1	same	
+config.c	git_config_from_file_with_options	error	BUG("filename cannot be NULL")	1	same	
+config.c	git_config_from_blob_oid	error	error(_("unable to load config blob object '%s'"), name)	1	same	
+config.c	git_config_from_blob_oid	error	error(_("reference '%s' does not point to a blob"), name)	1	same	
+config.c	git_config_from_blob_ref	error	error(_("unable to resolve config blob '%s'"), name)	1	same	
+config.c	do_git_config_sequence	error	BUG("only one of commondir and git_dir is non-NULL")	1	same	
+config.c	do_git_config_sequence	error	die(_("unable to parse command-line config"))	1	same	
+config.c	git_configset_get_maybe_bool	error	return -1	1	same	
+config.c	comment_key_name	error	BUG("invalid comment key id")	1	same	
+config.c	check_auto_comment_char_config	error	die_message(_("Support for '%s=auto' has been removed in Git 3.0"), comment_key_name(config->last_key_id))	1	same	
+config.c	check_auto_comment_char_config	error	die(NULL)	1	same	
+config.c	check_auto_comment_char_config	error	warning(_("Support for '%s=auto' is deprecated and will be removed in Git 3.0"), comment_key_name(config->last_key_id))	1	same	
+config.c	repo_read_config	error	die(_("unknown error occurred while reading the configuration files"))	1	same	
+config.c	repo_config_get_expiry_in_days	error	return -1	1	same	
+config.c	repo_config_get_split_index	error	return -1	1	same	
+config.c	repo_config_get_max_percent_split_change	error	error(_("splitIndex.maxPercentChange value '%d' should be between 0 and 100"), val)	1	same	
+config.c	repo_config_get_max_percent_split_change	error	return -1	1	same	
+config.c	git_die_config_linenr	error	die(_("unable to parse '%s' from command-line config"), key)	1	same	
+config.c	git_die_config_linenr	error	die(_("bad config variable '%s' in file '%s' at line %d"), key, filename, linenr)	1	same	
+config.c	git_die_config	error	error_fn(err, params)	1	same	
+config.c	git_die_config	error	BUG("for key '%s' we must have a value to report on", key)	1	same	
+config.c	store_aux_event	error	error(_("invalid section name '%s'"), cs->var.buf)	1	same	
+config.c	store_aux	error	warning(_("%s has multiple values"), key)	1	same	
+config.c	write_error	error	error(_("failed to write new configuration file %s"), filename)	1	same	
+config.c	git_config_prepare_comment_string	error	die(_("no multi-line comment allowed: '%s'"), comment)	1	same	
+config.c	validate_comment_string	error	BUG("multi-line comments are not permitted: '%s'", comment)	1	same	
+config.c	validate_comment_string	error	BUG("comment must begin with one or more SP followed by '#': '%s'", comment)	1	same	
+config.c	repo_config_set_multivar_in_file_gently	error	error_errno(_("file %s unwritable"), config_filename)	1	same	
+config.c	repo_config_set_multivar_in_file_gently	file	repo_hold_lock_file_for_update_timeout(r, &lock, config_filename, 0, config_lock_timeout_ms(r))	1	same	
+config.c	repo_config_set_multivar_in_file_gently	error	error_errno(_("could not lock config file %s"), config_filename)	1	same	
+config.c	repo_config_set_multivar_in_file_gently	error	error_errno(_("opening %s"), config_filename)	1	same	
+config.c	repo_config_set_multivar_in_file_gently	error	error(_("invalid pattern: %s"), value_pattern)	1	same	
+config.c	repo_config_set_multivar_in_file_gently	error	error(_("invalid config file %s"), config_filename)	1	same	
+config.c	repo_config_set_multivar_in_file_gently	error	error_errno(_("fstat on %s failed"), config_filename)	1	same	
+config.c	repo_config_set_multivar_in_file_gently	error	error_errno(_("unable to mmap '%s'%s"), config_filename, mmap_os_err())	1	same	
+config.c	repo_config_set_multivar_in_file_gently	error	error_errno(_("chmod on %s failed"), get_lock_file_path(&lock))	1	same	
+config.c	repo_config_set_multivar_in_file_gently	file	commit_lock_file(&lock)	1	same	
+config.c	repo_config_set_multivar_in_file_gently	error	error_errno(_("could not write config file %s"), config_filename)	1	same	
+config.c	repo_config_set_multivar_in_file_gently	file	rollback_lock_file(&lock)	1	same	
+config.c	repo_config_set_multivar_in_file	error	die(_("could not set '%s' to '%s'"), key, value)	1	same	
+config.c	repo_config_set_multivar_in_file	error	die(_("could not unset '%s'"), key)	1	same	
+config.c	repo_config_copy_or_rename_section_in_file	error	error(_("invalid section name: %s"), new_name)	1	same	
+config.c	repo_config_copy_or_rename_section_in_file	file	repo_hold_lock_file_for_update_timeout(r, &lock, config_filename, 0, config_lock_timeout_ms(r))	1	same	
+config.c	repo_config_copy_or_rename_section_in_file	error	error(_("could not lock config file %s"), config_filename)	1	same	
+config.c	repo_config_copy_or_rename_section_in_file	error	error_errno(_("fstat on %s failed"), config_filename)	1	same	
+config.c	repo_config_copy_or_rename_section_in_file	error	error_errno(_("chmod on %s failed"), get_lock_file_path(&lock))	1	same	
+config.c	repo_config_copy_or_rename_section_in_file	error	error(_("refusing to work with overly long line in '%s' on line %"PRIuMAX), config_filename, (uintmax_t)line_nr)	1	same	
+config.c	repo_config_copy_or_rename_section_in_file	file	commit_lock_file(&lock)	1	same	
+config.c	repo_config_copy_or_rename_section_in_file	error	error_errno(_("could not write config file %s"), config_filename)	1	same	
+config.c	repo_config_copy_or_rename_section_in_file	file	rollback_lock_file(&lock)	1	same	
+config.c	config_error_nonbool	error	error(_("missing value for '%s'"), var)	1	same	
+config.c	parse_config_key	error	return -1	1	same	
+config.c	parse_config_key	error	return -1	2	same	
+config.c	config_origin_type_name	error	BUG("unknown config origin type")	1	same	
+config.c	lookup_config	error	return -1	1	same	
+connect.c	die_initial_contact	error	die(_("the remote end hung up upon initial contact"))	1	same	read against connect.rs
+connect.c	die_initial_contact	error	die(_("Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists."))	1	same	read against connect.rs
+connect.c	ensure_server_supports_v2	error	die(_("server doesn't support '%s'"), c)	1	same	read against connect.rs
+connect.c	server_supports_feature	error	die(_("server doesn't support feature '%s'"), feature)	1	same	read against connect.rs
+connect.c	process_capabilities_v2	error	die(_("expected flush after capabilities"))	1	same	read against connect.rs
+connect.c	discover_version	error	die_initial_contact(0)	1	same	read against connect.rs
+connect.c	discover_version	error	BUG("unknown protocol version")	1	same	read against connect.rs
+connect.c	check_no_capabilities	error	warning(_("ignoring capabilities after first line '%s'"), line+strlen(line))	1	same	read against connect.rs
+connect.c	process_ref	error	die(_("protocol error: unexpected capabilities^{}"))	1	same	read against connect.rs
+connect.c	process_shallow	error	die(_("protocol error: expected shallow sha-1, got '%s'"), arg)	1	same	read against connect.rs
+connect.c	process_shallow	error	die(_("repository on the other end cannot be shallow"))	1	same	read against connect.rs
+connect.c	get_remote_heads	error	die_initial_contact(1)	1	same	read against connect.rs
+connect.c	get_remote_heads	error	die(_("invalid packet"))	1	same	read against connect.rs
+connect.c	get_remote_heads	error	die(_("protocol error: unexpected '%s'"), reader->line)	1	same	read against connect.rs
+connect.c	process_ref_v2	error	warning(_("remote advertised invalid symref-target '%s', ignoring"), arg)	1	fixed	peeled: behind symref-target:
+connect.c	process_ref_v2	error	warning(_("remote advertised invalid ref name '%s', ignoring"), line_sections.items[i].string)	1	fixed	peeled: behind symref-target:
+connect.c	process_ref_v2	error	warning(_("remote advertised invalid symref-target '%s', ignoring"), arg)	2	fixed	peeled: behind symref-target:
+connect.c	check_stateless_delimiter	error	die("%s", error)	1	same	read against connect.rs
+connect.c	send_capabilities	error	die(_("unknown object format '%s' specified by server"), hash_name)	1	same	read against connect.rs
+connect.c	get_remote_bundle_uri	error	error(_("error on bundle-uri response line %d: %s"), line_nr, line)	1	same	read against connect.rs
+connect.c	get_remote_bundle_uri	error	error(_("expected flush after bundle-uri listing"))	1	same	read against connect.rs
+connect.c	get_remote_refs	error	die(_("invalid ls-refs response: %s"), reader->line)	1	same	read against connect.rs
+connect.c	get_remote_refs	error	die(_("expected flush after ref listing"))	1	same	read against connect.rs
+connect.c	write_command_and_capabilities	error	die(_("mismatched algorithms: client %s; server %s"), the_hash_algo->name, hash_name)	1	same	read against connect.rs
+connect.c	write_command_and_capabilities	error	die(_("the server does not support algorithm '%s'"), the_hash_algo->name)	1	same	read against connect.rs
+connect.c	enable_keepalive	error	error_errno(_("unable to set SO_KEEPALIVE on socket"))	1	same	read against connect.rs
+connect.c	git_tcp_connect_sock	error	die(_("unable to look up %s (port %s) (%s)"), host, port, gai_strerror(gai))	1	same	read against connect.rs
+connect.c	git_tcp_connect_sock	error	die(_("unable to connect to %s:\n%s"), host, error_message.buf)	1	same	read against connect.rs
+connect.c	git_tcp_connect_sock	error	die(_("unable to look up %s (%s)"), host, hstrerror(h_errno))	1	same	read against connect.rs
+connect.c	git_tcp_connect_sock	error	die(_("unknown port %s"), port)	1	same	read against connect.rs
+connect.c	git_tcp_connect_sock	error	die(_("unable to connect to %s:\n%s"), host, error_message.buf)	2	same	read against connect.rs
+connect.c	git_proxy_connect	error	die(_("strange hostname '%s' blocked"), host)	1	same	read against connect.rs
+connect.c	git_proxy_connect	error	die(_("strange port '%s' blocked"), port)	1	same	read against connect.rs
+connect.c	git_proxy_connect	start	start_command(proxy)	1	same	read against connect.rs
+connect.c	git_proxy_connect	error	die(_("cannot start proxy %s"), git_proxy_command)	1	same	read against connect.rs
+connect.c	parse_connect_url	error	die(_("protocol '%s' is not supported"), url)	1	same	read against connect.rs
+connect.c	parse_connect_url	error	die(_("no path specified; see 'git help pull' for valid url syntax"))	1	same	read against connect.rs
+connect.c	git_connect_git	error	die(_("newline is forbidden in git:// hosts and repo paths"))	1	same	read against connect.rs
+connect.c	push_ssh_options	error	BUG("VARIANT_AUTO passed to push_ssh_options")	1	same	read against connect.rs
+connect.c	push_ssh_options	error	die(_("ssh variant 'simple' does not support -4"))	1	same	read against connect.rs
+connect.c	push_ssh_options	error	BUG("VARIANT_AUTO passed to push_ssh_options")	2	same	read against connect.rs
+connect.c	push_ssh_options	error	die(_("ssh variant 'simple' does not support -6"))	1	same	read against connect.rs
+connect.c	push_ssh_options	error	BUG("VARIANT_AUTO passed to push_ssh_options")	3	same	read against connect.rs
+connect.c	push_ssh_options	error	die(_("ssh variant 'simple' does not support setting port"))	1	same	read against connect.rs
+connect.c	fill_ssh_args	error	die(_("strange hostname '%s' blocked"), ssh_host)	1	same	read against connect.rs
+connect.c	fill_ssh_args	start	run_command(&detect)	1	same	read against connect.rs
+connect.c	git_connect	error	die(_("strange pathname '%s' blocked"), path)	1	same	read against connect.rs
+connect.c	git_connect	start	start_command(conn)	1	same	read against connect.rs
+connect.c	git_connect	error	die(_("unable to fork"))	1	same	read against connect.rs
+connect.c	finish_connect	start	finish_command(conn)	1	same	read against connect.rs
+connected.c	check_connected	start	start_command(&rev_list)	1	same	
+connected.c	check_connected	start	finish_command(&rev_list)	1	same	
+convert.c	filter_buffer_or_fd	start	start_command(&child_process)	1	same	
+convert.c	filter_buffer_or_fd	start	finish_command(&child_process)	1	same	
+convert.c	apply_single_file_filter	start	start_async(&async)	1	same	
+convert.c	apply_single_file_filter	start	finish_async(&async)	1	same	
+copy.c	copy_times	error	return -1	1	same	
+copy.c	copy_times	error	return -1	2	same	
+copy.c	copy_file	error	error_errno("copy-fd: read returned")	1	same	
+copy.c	copy_file	error	error_errno("copy-fd: write returned")	1	same	
+copy.c	copy_file	error	error_errno("%s: close error", dst)	1	same	
+copy.c	copy_file	file	adjust_shared_perm(repo, dst)	1	same	
+copy.c	copy_file	error	return -1	1	same	
+copy.c	copy_file_with_time	file	copy_file(repo, dst, src, mode)	1	same	
+credential.c	run_credential_helper	start	start_command(&helper)	1	same	
+credential.c	run_credential_helper	start	finish_command(&helper)	1	same	
+credential.c	run_credential_helper	start	finish_command(&helper)	2	same	
+daemon.c	run_access_hook	start	start_command(&child)	1	same	
+daemon.c	run_access_hook	start	finish_command(&child)	1	same	
+daemon.c	run_service	start	run_access_hook(service, dir, path, hi)	1	same	
+daemon.c	run_service_command	start	start_command(cld)	1	same	
+daemon.c	run_service_command	start	finish_command(cld)	1	same	
+daemon.c	check_dead_children	start	waitpid(blanket->cld.pid, &status, WNOHANG)	1	same	
+daemon.c	handle	start	start_command(&cld)	1	same	
+daemon.c	cmd_main	start	daemonize()	1	same	
+daemon.c	cmd_main	file	write_file(pid_file, "%"PRIuMAX, (uintmax_t)getpid())	1	same	
+diff.c	remove_tempfile	file	delete_tempfile(&diff_temp[i].tempfile)	1	same	
+diff.c	prep_temp_blob	file	mks_tempfile_dt("git-blob-XXXXXX", base)	1	same	
+diff.c	run_external_diff	start	run_command(&cmd)	1	same	
+diff.c	run_textconv	start	start_command(&child)	1	same	
+diff.c	run_textconv	start	finish_command(&child)	1	same	
+dir.c	remove_dir_recurse	file	rmdir(path->buf)	1	same	
+dir.c	remove_dir_recurse	file	remove_dir_recurse(path, flag, &kept_down)	1	same	
+dir.c	remove_dir_recurse	file	unlink(path->buf)	1	same	
+dir.c	remove_dir_recurse	file	rmdir(path->buf)	2	same	
+dir.c	remove_dir_recursively	file	remove_dir_recurse(path, flag, NULL)	1	same	
+dir.c	remove_path	file	unlink(name)	1	same	
+dir.c	remove_path	file	rmdir(dirs)	1	same	
+dir.c	connect_work_tree_and_git_dir	file	safe_create_leading_directories_const(the_repository, gitfile_sb.buf)	1	same	
+dir.c	connect_work_tree_and_git_dir	file	safe_create_leading_directories_const(the_repository, cfg_sb.buf)	1	same	
+dir.c	connect_work_tree_and_git_dir	file	write_file(gitfile_sb.buf, "gitdir: %s", relative_path(git_dir, work_tree,&rel_path))	1	same	
+dir.c	relocate_gitdir	file	rename(old_git_dir, new_git_dir)	1	same	
+editor.c	launch_specified_editor	start	start_command(&p)	1	same	
+editor.c	launch_specified_editor	start	finish_command(&p)	1	same	
+editor.c	strbuf_edit_interactively	file	unlink(path)	1	same	
+entry.c	create_directories	file	mkdir(buf, 0777)	1	same	
+entry.c	create_directories	file	unlink_or_warn(buf)	1	same	
+entry.c	create_directories	file	mkdir(buf, 0777)	2	same	
+entry.c	create_directories	error	die_errno("cannot create directory at '%s'", buf)	1	same	
+entry.c	remove_subtree	error	die_errno("cannot opendir '%s'", path->buf)	1	same	
+entry.c	remove_subtree	error	die_errno("cannot lstat '%s'", path->buf)	1	same	
+entry.c	remove_subtree	file	unlink(path->buf)	1	same	
+entry.c	remove_subtree	error	die_errno("cannot unlink '%s'", path->buf)	1	same	
+entry.c	remove_subtree	file	rmdir(path->buf)	1	same	
+entry.c	remove_subtree	error	die_errno("cannot rmdir '%s'", path->buf)	1	same	
+entry.c	open_output_fd	file	mkstemp(path)	1	same	
+entry.c	streaming_write_entry	error	return -1	1	same	
+entry.c	streaming_write_entry	file	unlink(path)	1	same	
+entry.c	finish_delayed_checkout	error	error("external filter '%s' signaled that '%s' is now available although it has not been delayed earlier", filter->string, path->string)	1	same	
+entry.c	finish_delayed_checkout	error	error("'%s' was not filtered properly", path->string)	1	same	
+entry.c	write_entry	error	error("unable to read sha1 file of %s (%s)", ce->name, oid_to_hex(&ce->oid))	1	same	
+entry.c	write_entry	file	symlink(new_blob, path)	1	same	
+entry.c	write_entry	error	error_errno("unable to create symlink %s", path)	1	same	
+entry.c	write_entry	error	error("unable to read sha1 file of %s (%s)", ce->name, oid_to_hex(&ce->oid))	2	same	
+entry.c	write_entry	error	error_errno("unable to create file %s", path)	1	same	
+entry.c	write_entry	error	error("unable to write file %s", path)	1	same	
+entry.c	write_entry	error	error("cannot create temporary submodule %s", ce->name)	1	same	
+entry.c	write_entry	file	mkdir(path, 0777)	1	same	
+entry.c	write_entry	error	error("cannot create submodule directory %s", path)	1	same	
+entry.c	write_entry	error	error("unknown file mode for %s in index", ce->name)	1	same	
+entry.c	write_entry	error	error_errno("unable to stat just-written file %s", ce->name)	1	same	
+entry.c	check_path	error	return -1	1	same	
+entry.c	checkout_entry_ca	error	BUG("Can't remove entry to a path")	1	same	
+entry.c	checkout_entry_ca	file	unlink_entry(ce, state->super_prefix)	1	same	
+entry.c	checkout_entry_ca	error	die(_("could not stat file '%s'"), ce->name)	1	same	
+entry.c	checkout_entry_ca	file	unlink_or_warn(ce->name)	1	same	
+entry.c	checkout_entry_ca	error	return -1	1	same	
+entry.c	checkout_entry_ca	file	unlink(path.buf)	1	same	
+entry.c	checkout_entry_ca	error	error_errno("unable to unlink old '%s'", path.buf)	1	same	
+entry.c	remove_or_warn	file	unlink_or_warn(file)	1	same	
+environment.c	get_git_namespace	error	die(_("bad git namespace path "%s""), raw_namespace)	1	same	
+environment.c	parse_fsync_components	error	warning(_("invalid value for variable %s"), var)	1	same	
+environment.c	parse_fsync_components	error	warning(_("ignoring unknown core.fsync component '%s'"), component)	1	same	
+environment.c	git_default_core_config	error	error(_("invalid value for '%s': '%s'"), var, value)	1	same	
+environment.c	git_default_core_config	error	error(_("abbrev length out of range: %d"), abbrev)	1	same	
+environment.c	git_default_core_config	error	die(_("bad zlib compression level %d"), level)	1	same	
+environment.c	git_default_core_config	error	die(_("bad zlib compression level %d"), level)	2	same	
+environment.c	git_default_core_config	error	error(_("%s cannot contain newline"), var)	1	same	
+environment.c	git_default_core_config	error	error(_("%s must have at least one character"), var)	1	same	
+environment.c	git_default_core_config	error	warning(_("ignoring unknown core.fsyncMethod value '%s'"), value)	1	same	
+environment.c	git_default_core_config	error	warning(_("core.fsyncObjectFiles is deprecated; use core.fsync instead"))	1	same	
+environment.c	git_default_core_config	error	die(_("invalid mode for object creation: %s"), value)	1	same	
+environment.c	git_default_branch_config	error	error(_("malformed value for %s"), var)	1	same	
+environment.c	git_default_push_config	error	error(_("malformed value for %s: %s"), var, value)	1	same	
+environment.c	git_default_push_config	error	error(_("must be one of nothing, matching, simple, upstream or current"))	1	same	
+environment.c	git_default_config	error	die(_("bad pack compression level %d"), level)	1	same	
+environment.c	git_default_config	error	error(_("value for '%s' exceeds maximum of %d"), var, INT_MAX)	1	same	
+exec-cmd.c	execl_git_cmd	start	execv_git_cmd(argv)	1	same	
+fetch-pack.c	get_pack	start	start_async(&demux)	1	same	
+fetch-pack.c	get_pack	start	start_command(&cmd)	1	same	
+fetch-pack.c	get_pack	start	finish_command(&cmd)	1	same	
+fetch-pack.c	get_pack	start	finish_async(&demux)	1	same	
+fetch-pack.c	do_fetch_pack_v2	start	start_command(&cmd)	1	same	
+fetch-pack.c	do_fetch_pack_v2	start	finish_command(&cmd)	1	same	
+fetch-pack.c	update_shallow	file	unlink_or_warn(git_path_shallow(the_repository))	1	same	
+fsmonitor-ipc.c	spawn_daemon	start	run_command(&cmd)	1	same	
+fsmonitor.c	query_fsmonitor_hook	start	capture_command(&cp, query_result, 1024)	1	same	
+git.c	handle_alias	start	run_command(&child)	1	same	
+git.c	execv_dashed_external	start	run_command(&cmd)	1	same	
+git.c	run_argv	start	run_command(&cmd)	1	same	
+git.c	run_argv	start	execv_dashed_external(args->v)	1	same	
+gpg-interface.c	verify_gpg_signed_buffer	file	mks_tempfile_t(".git_vtag_tmpXXXXXX")	1	same	
+gpg-interface.c	verify_gpg_signed_buffer	file	delete_tempfile(&temp)	1	same	
+gpg-interface.c	verify_gpg_signed_buffer	start	pipe_command(&gpg, sigc->payload, sigc->payload_len, &gpg_stdout, 0, &gpg_stderr, 0)	1	same	
+gpg-interface.c	verify_gpg_signed_buffer	file	delete_tempfile(&temp)	2	same	
+gpg-interface.c	verify_ssh_signed_buffer	file	mks_tempfile_t(".git_vtag_tmpXXXXXX")	1	same	
+gpg-interface.c	verify_ssh_signed_buffer	file	delete_tempfile(&buffer_file)	1	same	
+gpg-interface.c	verify_ssh_signed_buffer	start	pipe_command(&ssh_keygen, NULL, 0, &ssh_principals_out, 0, &ssh_principals_err, 0)	1	same	
+gpg-interface.c	verify_ssh_signed_buffer	start	pipe_command(&ssh_keygen, sigc->payload, sigc->payload_len, &ssh_keygen_out, 0, &ssh_keygen_err, 0)	1	same	
+gpg-interface.c	verify_ssh_signed_buffer	start	pipe_command(&ssh_keygen, sigc->payload, sigc->payload_len, &ssh_keygen_out, 0, &ssh_keygen_err, 0)	2	same	
+gpg-interface.c	verify_ssh_signed_buffer	file	delete_tempfile(&buffer_file)	2	same	
+gpg-interface.c	get_ssh_key_fingerprint	start	pipe_command(&ssh_keygen, literal_key, strlen(literal_key), &fingerprint_stdout, 0, NULL, 0)	1	same	
+gpg-interface.c	get_ssh_key_fingerprint	start	pipe_command(&ssh_keygen, NULL, 0, &fingerprint_stdout, 0, NULL, 0)	1	same	
+gpg-interface.c	get_default_ssh_signing_key	start	pipe_command(&ssh_default_key, NULL, 0, &key_stdout, 0, &key_stderr, 0)	1	same	
+gpg-interface.c	sign_buffer_gpg	start	pipe_command(&gpg, buffer->buf, buffer->len, signature, 1024, &gpg_status, 0)	1	same	
+gpg-interface.c	sign_buffer_ssh	file	mks_tempfile_t(".git_signing_key_tmpXXXXXX")	1	same	
+gpg-interface.c	sign_buffer_ssh	file	mks_tempfile_t(".git_signing_buffer_tmpXXXXXX")	1	same	
+gpg-interface.c	sign_buffer_ssh	start	pipe_command(&signer, NULL, 0, NULL, 0, &signer_stderr, 0)	1	same	
+gpg-interface.c	sign_buffer_ssh	file	delete_tempfile(&key_file)	1	same	
+gpg-interface.c	sign_buffer_ssh	file	delete_tempfile(&buffer_file)	1	same	
+gpg-interface.c	sign_buffer_ssh	file	unlink_or_warn(ssh_signature_filename.buf)	1	same	
+hook.c	hook_config_lookup_all	error	warning(_("hook.jobs must be an integer, ignoring: '%s'"), value)	1	same	
+hook.c	hook_config_lookup_all	error	warning(_("hook.jobs must be a positive integer or -1, ignoring: '%s'"), value)	1	same	
+hook.c	hook_config_lookup_all	error	die(_("hook friendly-name '%s' collides with a known event name; please choose a different friendly-name"), hook_name)	1	same	
+hook.c	hook_config_lookup_all	error	warning(_("hook friendly-name '%s' is the same as its event; this may cause ambiguity with hook.%s.enabled"), hook_name, hook_name)	1	same	
+hook.c	hook_config_lookup_all	error	BUG("hook config callback called without key-value info")	1	same	
+hook.c	hook_config_lookup_all	error	warning(_("hook.%s.parallel must be a boolean, ignoring: '%s'"), hook_name, value)	1	same	
+hook.c	hook_config_lookup_all	error	warning(_("hook.%s.jobs must be an integer, ignoring: '%s'"), hook_name, value)	1	same	
+hook.c	hook_config_lookup_all	error	warning(_("hook.%s.jobs must be a positive integer or -1, ignoring: '%s'"), hook_name, value)	1	same	
+hook.c	warn_jobs_on_friendly_names	error	warning(_("hook.%s.jobs is set but '%s' looks like a hook friendly-name, not an event name; hook.<event>.jobs uses the event name (e.g. hook.post-receive.jobs), so this setting will be ignored"), e->key, e->key)	1	same	
+hook.c	build_hook_config_map	error	warning(_("disabled hook '%s' has no command configured"), hname)	1	same	
+hook.c	build_hook_config_map	error	die(_("'hook.%s.command' must be configured or 'hook.%s.event' must be removed; aborting."), hname, hname)	1	same	
+hook.c	list_hooks	error	BUG("null hookname was provided to hook_list()!")	1	same	
+hook.c	pick_next_hook	error	BUG("options path_to_stdin and feed_pipe are mutually exclusive")	1	same	
+hook.c	pick_next_hook	error	BUG("non-disabled HOOK_CONFIGURED hook has no command")	1	same	
+hook.c	pick_next_hook	error	BUG("unknown hook kind")	1	same	
+hook.c	pick_next_hook	error	BUG("hook must have at least one command or exec path")	1	same	
+hook.c	warn_non_parallel_hooks_override	error	warning(_("hook '%s' is not marked as parallel=true, running in parallel anyway due to -j%u"), h->u.configured.friendly_name, jobs)	1	same	
+hook.c	resolve_hook_config_jobs	error	warning(_("%s must be a positive integer or -1, ignoring: %d"), key, v)	1	same	
+hook.c	run_hooks_opt	error	BUG("a struct run_hooks_opt must be provided to run_hooks")	1	same	
+hook.c	run_hooks_opt	error	BUG("options path_to_stdin and feed_pipe are mutually exclusive")	1	same	
+hook.c	run_hooks_opt	error	BUG("feed_pipe_cb_data_alloc and feed_pipe_cb_data_free must be set together")	1	same	
+hook.c	run_hooks_opt	error	error("cannot find a hook named %s", hook_name)	1	same	
+hook.c	run_hooks_opt	start	run_processes_parallel(&opts)	1	same	
+hook.c	run_hooks_opt	start	run_hooks_opt_clear(options)	1	same	
+hook.c	run_hooks	start	run_hooks_opt(r, hook_name, &opt)	1	same	
+hook.c	run_hooks_l	start	run_hooks_opt(r, hook_name, &opt)	1	same	
+http-backend.c	run_service	start	start_command(&cld)	1	same	
+http-backend.c	run_service	start	finish_command(&cld)	1	same	
+http.c	http_request_recoverable	file	ftruncate(fileno(f), 0)	1	same	
+http.c	http_get_file	file	finalize_object_file(the_repository, tmpfile.buf, filename)	1	same	
+http.c	fetch_pack_index	file	register_tempfile(tmp)	1	same	
+http.c	finish_http_pack_request	start	run_command(&ip)	1	same	
+http.c	finish_http_pack_request	file	unlink(preq->tmpfile.buf)	1	same	
+http.c	new_http_object_request	file	unlink_or_warn(prevfile.buf)	1	same	
+http.c	new_http_object_request	file	rename(freq->tmpfile.buf, prevfile.buf)	1	same	
+http.c	new_http_object_request	file	unlink_or_warn(freq->tmpfile.buf)	1	same	
+http.c	new_http_object_request	file	mkdir(freq->tmpfile.buf, 0777)	1	same	
+http.c	new_http_object_request	file	unlink_or_warn(prevfile.buf)	2	same	
+http.c	new_http_object_request	file	ftruncate(freq->localfile, 0)	1	same	
+http.c	finish_http_object_request	file	unlink_or_warn(freq->tmpfile.buf)	1	same	
+http.c	finish_http_object_request	file	unlink_or_warn(freq->tmpfile.buf)	2	same	
+http.c	finish_http_object_request	file	unlink_or_warn(freq->tmpfile.buf)	3	same	
+http.c	finish_http_object_request	file	finalize_object_file(the_repository, freq->tmpfile.buf, filename.buf)	1	same	
+http.c	abort_http_object_request	file	unlink_or_warn(freq->tmpfile.buf)	1	same	
+imap-send.c	imap_close_server	start	finish_command(imap->tunnel)	1	same	
+imap-send.c	imap_open_store	start	start_command(imap->tunnel)	1	same	
+lockfile.c	create_lock_pid_file	error	warning_errno(_("could not write lock pid file '%s'"), pid_path)	1	same	
+lockfile.c	create_lock_pid_file	file	unlink(pid_path)	1	same	
+lockfile.c	create_lock_pid_file	file	register_tempfile(pid_path)	1	same	
+lockfile.c	read_lock_pid	error	warning(_("malformed lock pid file '%s'"), pid_path)	1	fixed	accepts what strtoumax() accepts
+lockfile.c	lock_file_timeout	error	return -1	1	same	
+lockfile.c	lock_file_timeout	error	return -1	2	same	
+lockfile.c	unable_to_lock_die	error	die("%s", buf.buf)	1	same	
+lockfile.c	hold_lock_file_for_update_timeout_mode	file	repo_hold_lock_file_for_update_timeout_mode(the_repository, lk, path, flags, timeout_ms, mode)	1	same	
+lockfile.c	repo_hold_lock_file_for_update_timeout_mode	error	error("%s", buf.buf)	1	same	
+lockfile.c	get_locked_file_path	error	BUG("get_locked_file_path() called for malformed lock object")	1	same	
+lockfile.c	commit_lock_file	file	delete_tempfile(&lk->pid_tempfile)	1	same	
+lockfile.c	commit_lock_file	file	commit_lock_file_to(lk, result_path)	1	same	
+lockfile.c	commit_lock_file	error	return -1	1	same	
+lockfile.c	rollback_lock_file	file	delete_tempfile(&lk->pid_tempfile)	1	same	
+lockfile.c	rollback_lock_file	file	delete_tempfile(&lk->tempfile)	1	same	
+merge-ll.c	create_temp	file	xmks_tempfile(".merge_file_XXXXXX")	1	same	read against the Rust
+merge-ll.c	ll_ext_merge	start	run_command(&child)	1	same	read against the Rust
+merge-ll.c	ll_ext_merge	file	delete_tempfile(&tmp_o)	1	same	read against the Rust
+merge-ll.c	ll_ext_merge	file	delete_tempfile(&tmp_a)	1	same	read against the Rust
+merge-ll.c	ll_ext_merge	file	delete_tempfile(&tmp_b)	1	same	read against the Rust
+merge-ort-wrappers.c	unclean	error	error(_("Your local changes to the following files would be overwritten by merge:\n  %s"), sb.buf)	1	same	
+merge-ort-wrappers.c	unclean	error	return -1	1	same	
+merge-ort-wrappers.c	merge_ort_nonrecursive	error	return -1	1	same	
+merge-ort-wrappers.c	merge_ort_recursive	error	return -1	1	same	
+merge-ort-wrappers.c	merge_ort_generic	error	error(_("Could not parse object '%s'"), oid_to_hex(&merge_bases[i]))	1	same	
+merge-ort-wrappers.c	merge_ort_generic	file	repo_hold_locked_index(opt->repo, &lock, LOCK_DIE_ON_ERROR)	1	same	
+merge-ort-wrappers.c	merge_ort_generic	file	rollback_lock_file(&lock)	1	same	
+merge-ort-wrappers.c	merge_ort_generic	file	write_locked_index(opt->repo->index, &lock, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	same	
+merge-ort-wrappers.c	merge_ort_generic	error	error(_("Unable to write index."))	1	same	
+merge-ort.c	traverse_trees_wrapper	error	error(_("tree has duplicate entries for '%s'"), fullpath)	1	same	read against the Rust
+merge-ort.c	collect_merge_info_callback	error	BUG("Called collect_merge_info_callback wrong")	1	same	read against the Rust
+merge-ort.c	collect_merge_info_callback	error	return -1	1	same	read against the Rust
+merge-ort.c	collect_merge_info_callback	error	return -1	2	same	read against the Rust
+merge-ort.c	collect_merge_info_callback	error	return -1	3	same	read against the Rust
+merge-ort.c	collect_merge_info_callback	error	return -1	4	same	read against the Rust
+merge-ort.c	collect_merge_info_callback	error	return -1	5	same	read against the Rust
+merge-ort.c	collect_merge_info_callback	error	return -1	6	same	read against the Rust
+merge-ort.c	collect_merge_info	error	return -1	1	same	read against the Rust
+merge-ort.c	find_first_merges	error	die("revision walk setup failed")	1	same	read against the Rust
+merge-ort.c	merge_submodule	error	BUG("submodule deleted on one side; this should be handled outside of merge_submodule()")	1	same	read against the Rust
+merge-ort.c	handle_content_merge	error	return -1	1	same	read against the Rust
+merge-ort.c	handle_content_merge	error	return -1	2	same	read against the Rust
+merge-ort.c	handle_content_merge	error	BUG("unsupported object type in the tree: %06o for %s", a->mode, path)	1	same	read against the Rust
+merge-ort.c	handle_path_level_conflicts	error	BUG("Failed to apply directory rename!")	1	same	read against the Rust
+merge-ort.c	handle_path_level_conflicts	error	BUG("c_info is NULL")	1	same	read against the Rust
+merge-ort.c	process_renames	error	return -1	1	same	read against the Rust
+merge-ort.c	process_renames	error	return -1	2	same	read against the Rust
+merge-ort.c	read_oid_strbuf	error	return -1	1	same	read against the Rust
+merge-ort.c	read_oid_strbuf	error	return -1	2	same	read against the Rust
+merge-ort.c	process_entry	error	return -1	1	same	read against the Rust
+merge-ort.c	process_entries	error	BUG("dir_metadata accounting completely off; shouldn't happen")	1	same	read against the Rust
+merge-ort.c	checkout	error	return -1	1	same	read against the Rust
+merge-ort.c	checkout	error	return -1	2	same	read against the Rust
+merge-ort.c	record_conflicted_index_entries	error	BUG("Conflicted %s but nothing in basic working tree or index; this shouldn't happen", path)	1	same	read against the Rust
+merge-ort.c	merge_display_update_messages	error	BUG("Either display conflict messages or record them as headers, not both")	1	same	read against the Rust
+merge-ort.c	merge_display_update_messages	error	BUG("Displaying conflict messages incompatible with mergeability-only checks")	1	same	read against the Rust
+merge-ort.c	merge_start	error	BUG("struct merge_result passed to merge_incore_*recursive() must be zeroed or filled with values from a previous run")	1	same	read against the Rust
+merge-ort.c	merge_ort_nonrecursive_internal	error	error(_("collecting merge info failed for trees %s, %s, %s"), oid_to_hex(&merge_base->object.oid), oid_to_hex(&side1->object.oid), oid_to_hex(&side2->object.oid))	1	same	read against the Rust
+merge-ort.c	merge_ort_nonrecursive_internal	error	die(_("unable to read tree (%s)"), oid_to_hex(&working_tree_oid))	1	same	read against the Rust
+merge-ort.c	merge_recursive_config	error	die(_("unknown value for config '%s': %s"), "diff.algorithm", value)	1	same	read against the Rust
+merge-ort.c	parse_merge_opt	error	return -1	1	same	read against the Rust
+merge-ort.c	parse_merge_opt	error	return -1	2	same	read against the Rust
+merge-ort.c	parse_merge_opt	error	return -1	3	same	read against the Rust
+merge-ort.c	parse_merge_opt	error	return -1	4	same	read against the Rust
+merge.c	try_merge_command	start	run_command(&cmd)	1	fixed	order of head/tree parsing
+merge.c	checkout_fast_forward	file	repo_hold_locked_index(r, &lock_file, LOCK_REPORT_ON_ERROR)	1	fixed	order of head/tree parsing
+merge.c	checkout_fast_forward	file	rollback_lock_file(&lock_file)	1	fixed	order of head/tree parsing
+merge.c	checkout_fast_forward	file	rollback_lock_file(&lock_file)	2	fixed	order of head/tree parsing
+merge.c	checkout_fast_forward	file	rollback_lock_file(&lock_file)	3	fixed	order of head/tree parsing
+merge.c	checkout_fast_forward	file	rollback_lock_file(&lock_file)	4	fixed	order of head/tree parsing
+merge.c	checkout_fast_forward	file	write_locked_index(r->index, &lock_file, COMMIT_LOCK)	1	fixed	order of head/tree parsing
+notes-merge.c	check_notes_merge_worktree	file	safe_create_leading_directories_const(the_repository, repo_git_path_replace(the_repository,&buf, NOTES_MERGE_WORKTREE"/.test"))	1	same	
+notes-merge.c	write_buf_to_worktree	file	safe_create_leading_directories_const(the_repository, path)	1	same	
+notes-merge.c	notes_merge_abort	file	remove_dir_recursively(&buf, REMOVE_DIR_KEEP_TOPLEVEL)	1	same	
+pager.c	finish_pager	start	finish_command(&pager_process)	1	same	
+pager.c	wait_for_pager_signal	start	finish_command_in_signal(&pager_process)	1	same	
+pager.c	setup_pager	start	start_command(&pager_process)	1	same	
+parallel-checkout.c	reset_fd	file	ftruncate(fd, 0)	1	same	
+parallel-checkout.c	write_pc_item	file	unlink(path.buf)	1	same	
+parallel-checkout.c	setup_workers	start	start_command(cp)	1	same	
+parallel-checkout.c	finish_workers	start	finish_command(&workers[i].cp)	1	same	
+parse-options-cb.c	parse_opt_abbrev_cb	error	error(_("option `%s' expects a numerical value"), opt->long_name)	1	same	
+parse-options-cb.c	parse_opt_abbrev_cb	error	error(_("option `%s' expects a numerical value"), opt->long_name)	2	same	
+parse-options-cb.c	parse_opt_expiry_date_cb	error	die(_("malformed expiration date '%s'"), arg)	1	same	
+parse-options-cb.c	parse_opt_color_flag_cb	error	error(_("option `%s' expects "always", "auto", or "never""), opt->long_name)	1	same	
+parse-options-cb.c	parse_opt_commits	error	return -1	1	same	
+parse-options-cb.c	parse_opt_commits	error	error("malformed object name %s", arg)	1	same	
+parse-options-cb.c	parse_opt_commits	error	error("no such commit %s", arg)	1	same	
+parse-options-cb.c	parse_opt_commit	error	return -1	1	same	
+parse-options-cb.c	parse_opt_commit	error	error("malformed object name %s", arg)	1	same	
+parse-options-cb.c	parse_opt_commit	error	error("no such commit %s", arg)	1	same	
+parse-options-cb.c	parse_opt_object_name	error	return -1	1	same	
+parse-options-cb.c	parse_opt_object_name	error	error(_("malformed object name '%s'"), arg)	1	same	
+parse-options-cb.c	parse_opt_object_id	error	return -1	1	same	
+parse-options-cb.c	parse_opt_object_id	error	error(_("malformed object name '%s'"), arg)	1	same	
+parse-options-cb.c	parse_opt_string_list	error	return -1	1	same	
+parse-options-cb.c	parse_opt_strvec	error	return -1	1	same	
+parse-options-cb.c	recreate_opt	error	return -1	1	same	
+parse-options-cb.c	parse_opt_passthru	error	return -1	1	same	
+parse-options-cb.c	parse_opt_passthru_argv	error	return -1	1	same	
+parse-options-cb.c	parse_opt_tracking_mode	error	error(_("option `%s' expects "%s" or "%s""), "--track", "direct", "inherit")	1	same	
+parse-options.c	optbug	error	bug("switch '%c' (--%s) %s", opt->short_name, opt->long_name, reason)	1	same	
+parse-options.c	optbug	error	bug("option '%s' %s", opt->long_name, reason)	1	same	
+parse-options.c	optbug	error	bug("switch '%c' %s", opt->short_name, reason)	1	same	
+parse-options.c	optname	error	BUG("optname() got unknown flags %d", flags)	1	same	
+parse-options.c	get_arg	error	error(_("%s requires a value"), optname(opt, flags))	1	same	
+parse-options.c	do_get_int_value	error	return -1	1	same	
+parse-options.c	get_int_value	error	BUG("invalid precision for option %s", optname(opt, flags))	1	same	
+parse-options.c	set_int_value	error	BUG("invalid precision for option %s", optname(opt, flags))	1	same	
+parse-options.c	do_get_value	error	error(_("%s takes no value"), optname(opt, flags))	1	same	
+parse-options.c	do_get_value	error	error(_("%s isn't available"), optname(opt, flags))	1	same	
+parse-options.c	do_get_value	error	error(_("%s takes no value"), optname(opt, flags))	2	same	
+parse-options.c	do_get_value	error	BUG("BITOP can't have unset form")	1	same	
+parse-options.c	do_get_value	error	error(_("value for %s exceeds %"PRIdMAX), optname(opt, flags), upper_bound)	1	same	
+parse-options.c	do_get_value	error	return -1	1	same	
+parse-options.c	do_get_value	error	return -1	2	same	
+parse-options.c	do_get_value	error	error(_("%s expects a numerical value"), optname(opt, flags))	1	same	
+parse-options.c	do_get_value	error	error(_("value %s for %s not in range [%"PRIdMAX",%"PRIdMAX"]"), arg, optname(opt, flags), lower_bound, upper_bound)	1	same	
+parse-options.c	do_get_value	error	error(_("%s expects an integer value with an optional k/m/g suffix"), optname(opt, flags))	1	same	
+parse-options.c	do_get_value	error	error(_("value %s for %s not in range [%"PRIdMAX",%"PRIdMAX"]"), arg, optname(opt, flags), (intmax_t)lower_bound, (intmax_t)upper_bound)	1	same	
+parse-options.c	do_get_value	error	return -1	3	same	
+parse-options.c	do_get_value	error	error(_("%s expects a numerical value"), optname(opt, flags))	2	same	
+parse-options.c	do_get_value	error	error(_("value %s for %s not in range [%"PRIdMAX",%"PRIdMAX"]"), arg, optname(opt, flags), (uintmax_t)0, upper_bound)	1	same	
+parse-options.c	do_get_value	error	error(_("%s expects a non-negative integer value with an optional k/m/g suffix"), optname(opt, flags))	1	same	
+parse-options.c	do_get_value	error	BUG("invalid precision for option %s", optname(opt, flags))	1	same	
+parse-options.c	do_get_value	error	BUG("opt->type %d should not happen", opt->type)	1	same	
+parse-options.c	build_cmdmode_list	error	optbug(opts, "has invalid precision")	1	same	
+parse-options.c	get_value	error	BUG("impossible: invalid precision")	1	same	
+parse-options.c	get_value	error	error(_("options '%s' and '%s' cannot be used together"), opt_name, other_opt_name)	1	same	
+parse-options.c	get_value	error	return -1	1	same	
+parse-options.c	parse_long_opt	error	die("disallowed abbreviated or ambiguous option '%.*s'", (int)(arg_end-arg), arg)	1	same	
+parse-options.c	parse_long_opt	error	error(_("ambiguous option: %s (could be --%s%s or --%s%s)"), arg, (other.flags&OPT_UNSET)?"no-":"", other.option->long_name, (found.flags&OPT_UNSET)?"no-":"", found.option->long_name)	1	same	
+parse-options.c	parse_long_opt	error	BUG("unknown enum long_opt_lookup value '%d'", result)	1	same	
+parse-options.c	check_typos	error	error(_("did you mean `--%s` (with two dashes)?"), arg)	1	same	
+parse-options.c	check_typos	error	exit(129)	1	same	
+parse-options.c	check_typos	error	error(_("did you mean `--%s` (with two dashes)?"), arg)	2	same	
+parse-options.c	check_typos	error	exit(129)	2	same	
+parse-options.c	parse_options_check	error	optbug(opts, "uses incompatible flags LASTARG_DEFAULT and OPTARG")	1	same	
+parse-options.c	parse_options_check	error	optbug(opts, "invalid short name")	1	same	
+parse-options.c	parse_options_check	error	optbug(opts, "short name already used")	1	same	
+parse-options.c	parse_options_check	error	optbug(opts, "duplicate numerical option")	1	same	
+parse-options.c	parse_options_check	error	optbug(opts, "uses feature not supported for dashless options")	1	same	
+parse-options.c	parse_options_check	error	optbug(opts, "uses PARSE_OPT_EARLY, which needs a long name")	1	same	
+parse-options.c	parse_options_check	error	optbug(opts, "OPTION_SET_INT 0 should not be negatable")	1	same	
+parse-options.c	parse_options_check	error	optbug(opts, "has invalid defval")	1	same	
+parse-options.c	parse_options_check	error	optbug(opts, "should not accept an argument")	1	same	
+parse-options.c	parse_options_check	error	optbug(opts, "OPTION_CALLBACK needs one callback")	1	same	
+parse-options.c	parse_options_check	error	optbug(opts, "OPTION_CALLBACK can't have two callbacks")	1	same	
+parse-options.c	parse_options_check	error	optbug(opts, "OPTION_LOWLEVEL_CALLBACK needs a callback")	1	same	
+parse-options.c	parse_options_check	error	optbug(opts, "OPTION_LOWLEVEL_CALLBACK needs no high level callback")	1	same	
+parse-options.c	parse_options_check	error	optbug(opts, "OPT_ALIAS() should not remain at this point. Are you using parse_options_step() directly?\nThat case is not supported yet.")	1	same	
+parse-options.c	parse_options_check	error	optbug(opts, "OPTION_SUBCOMMAND needs a value and a subcommand function")	1	same	
+parse-options.c	parse_options_check	error	optbug(opts, "OPTION_SUBCOMMAND does not support PARSE_OPT_EARLY")	1	same	
+parse-options.c	parse_options_check	error	optbug(opts, "all OPTION_SUBCOMMANDs need the same value")	1	same	
+parse-options.c	parse_options_check	error	optbug(opts, "multi-word argh should use dash to separate words")	1	same	
+parse-options.c	parse_options_check_harder	error	optbug(opts, "long name already used")	1	same	
+parse-options.c	parse_options_start_1	error	BUG("Using PARSE_OPT_SUBCOMMAND_OPTIONAL without subcommands")	1	same	
+parse-options.c	parse_options_start_1	error	BUG("subcommands are incompatible with PARSE_OPT_STOP_AT_NON_OPTION")	1	same	
+parse-options.c	parse_options_start_1	error	BUG("subcommands are incompatible with PARSE_OPT_KEEP_UNKNOWN_OPT unless in combination with PARSE_OPT_SUBCOMMAND_OPTIONAL")	1	same	
+parse-options.c	parse_options_start_1	error	BUG("subcommands are incompatible with PARSE_OPT_KEEP_DASHDASH unless in combination with PARSE_OPT_SUBCOMMAND_OPTIONAL")	1	same	
+parse-options.c	parse_options_start_1	error	BUG("STOP_AT_NON_OPTION and KEEP_UNKNOWN don't go together")	1	same	
+parse-options.c	parse_options_start_1	error	BUG("Can't keep argv0 if you don't have it")	1	same	
+parse-options.c	preprocess_options	error	BUG("An alias must have long option name")	1	same	
+parse-options.c	preprocess_options	error	BUG("No please. Nested aliases are not supported.")	1	same	
+parse-options.c	preprocess_options	error	BUG("could not find source option '%s' of alias '%s'", source, newopt[i].long_name)	1	same	
+parse-options.c	parse_options_step	error	error(_("unknown subcommand: `%s'"), arg)	1	same	
+parse-options.c	parse_options_step	error	usage_with_options(usagestr, options)	1	same	
+parse-options.c	parse_options_step	error	BUG("parse_subcommand() cannot return these")	1	same	
+parse-options.c	parse_options_step	error	BUG("parse_short_opt() cannot return these")	1	same	
+parse-options.c	parse_options_step	error	BUG("parse_short_opt() cannot return these")	2	same	
+parse-options.c	parse_options_step	error	usage_with_options_internal(ctx, usagestr, options, USAGE_FULL, USAGE_TO_STDOUT)	1	same	
+parse-options.c	parse_options_step	error	BUG("parse_long_opt() cannot return these")	1	same	
+parse-options.c	parse_options_step	error	usage_with_options_internal(ctx, usagestr, options, USAGE_NORMAL, USAGE_TO_STDOUT)	1	same	
+parse-options.c	parse_options_step	error	usage_with_options_internal(ctx, usagestr, options, USAGE_NORMAL, USAGE_TO_STDERR)	1	same	
+parse-options.c	parse_options	error	exit(0)	1	same	
+parse-options.c	parse_options	error	exit(129)	1	same	
+parse-options.c	parse_options	error	exit(0)	2	same	
+parse-options.c	parse_options	error	error(_("need a subcommand"))	1	same	
+parse-options.c	parse_options	error	usage_with_options(usagestr, options)	1	same	
+parse-options.c	parse_options	error	error(_("unknown option `%s'"), ctx.argv[0]+2)	1	same	
+parse-options.c	parse_options	error	error(_("unknown switch `%c'"), *ctx.opt)	1	same	
+parse-options.c	parse_options	error	error(_("unknown non-ascii option in string: `%s'"), ctx.argv[0])	1	same	
+parse-options.c	parse_options	error	usage_with_options(usagestr, options)	2	same	
+parse-options.c	find_early_scan_option	error	BUG("unknown enum long_opt_lookup value '%d'", result)	1	same	
+parse-options.c	usage_print_flag	error	usage_argh(opt, outfile)	1	same	
+parse-options.c	usage_print_option	error	usage_indent(outfile)	1	same	
+parse-options.c	usage_print_option	error	usage_print_flag(opt, outfile, &positive_name)	1	same	
+parse-options.c	usage_print_option	error	usage_padding(outfile, pos)	1	same	
+parse-options.c	usage_print_option	error	usage_padding(outfile, pos)	2	same	
+parse-options.c	usage_print_option	error	usage_indent(outfile)	2	same	
+parse-options.c	usage_print_option	error	usage_padding(outfile, pos)	3	same	
+parse-options.c	usage_with_options_internal	error	usage_print_option(opts, all_opts, full, &need_newline, outfile)	1	same	
+parse-options.c	usage_with_options	error	usage_with_options_internal(NULL, usagestr, opts, USAGE_NORMAL, USAGE_TO_STDERR)	1	same	
+parse-options.c	usage_with_options	error	exit(129)	1	same	
+parse-options.c	show_usage_with_options_if_asked	error	usage_with_options_internal(NULL, usagestr, opts, USAGE_NORMAL, USAGE_TO_STDOUT)	1	same	
+parse-options.c	show_usage_with_options_if_asked	error	exit(0)	1	same	
+parse-options.c	show_usage_with_options_if_asked	error	usage_with_options_internal(NULL, usagestr, opts, USAGE_FULL, USAGE_TO_STDOUT)	1	same	
+parse-options.c	show_usage_with_options_if_asked	error	exit(0)	2	same	
+parse-options.c	show_usage_with_options_if_asked	error	exit(0)	3	same	
+parse-options.c	show_usage_with_options_if_asked	error	exit(0)	4	same	
+parse-options.c	usage_msg_opt	error	die_message("%s\n", msg)	1	same	
+parse-options.c	usage_msg_opt	error	usage_with_options(usagestr, options)	1	same	
+parse-options.c	usage_msg_optf	error	usage_msg_opt(msg.buf, usagestr, options)	1	same	
+parse-options.c	die_for_incompatible_opt4	error	die(_("options '%s', '%s', '%s', and '%s' cannot be used together"), opt1_name, opt2_name, opt3_name, opt4_name)	1	same	
+parse-options.c	die_for_incompatible_opt4	error	die(_("options '%s', '%s', and '%s' cannot be used together"), options[0], options[1], options[2])	1	same	
+parse-options.c	die_for_incompatible_opt4	error	die(_("options '%s' and '%s' cannot be used together"), options[0], options[1])	1	same	
+path.c	get_st_mode_bits	error	return -1	1	same	
+path.c	trie_find	error	return -1	1	same	
+path.c	trie_find	error	return -1	2	same	
+path.c	trie_find	error	return -1	3	same	
+path.c	trie_find	error	return -1	4	same	
+path.c	worktree_git_path	error	BUG("%s() called with NULL worktree", __func__)	1	same	
+path.c	adjust_shared_perm	error	return -1	1	same	
+path.c	adjust_shared_perm	error	return -2	1	same	
+path.c	safe_create_dir	file	mkdir(dir, 0777)	1	same	
+path.c	safe_create_dir	error	exit(1)	1	same	
+path.c	safe_create_dir	file	adjust_shared_perm(repo, dir)	1	same	
+path.c	safe_create_dir	error	die(_("Could not make %s writable by group"), dir)	1	same	
+path.c	safe_create_dir_in_gitdir	file	mkdir(path, 0777)	1	same	
+path.c	safe_create_dir_in_gitdir	error	return -1	1	same	
+path.c	safe_create_dir_in_gitdir	file	mkdir(sb.buf, 0777)	1	same	
+path.c	safe_create_dir_in_gitdir	error	return -1	2	same	
+path.c	safe_create_dir_in_gitdir	file	adjust_shared_perm(repo, path)	1	same	
+path.c	safe_create_leading_directories	file	mkdir(path, 0777)	1	same	
+path.c	safe_create_leading_directories	file	adjust_shared_perm(repo, path)	1	same	
+path.c	safe_create_leading_directories_no_share	file	safe_create_leading_directories(NULL, path)	1	same	
+path.c	safe_create_leading_directories_no_share_const	file	safe_create_leading_directories_const(NULL, path)	1	same	
+path.c	safe_create_leading_directories_const	file	safe_create_leading_directories(repo, buf)	1	same	
+path.c	safe_create_file_with_leading_directories	file	safe_create_leading_directories_const(repo, path)	1	same	
+path.c	normalize_path_copy_len	error	return -1	1	same	
+path.c	strbuf_normalize_path	error	return -1	1	same	
+path.c	longest_ancestor_length	error	return -1	1	same	
+path.c	stripped_path_suffix_offset	error	return -1	1	same	
+path.c	stripped_path_suffix_offset	error	return -1	2	same	
+path.c	stripped_path_suffix_offset	error	return -1	3	same	
+path.c	stripped_path_suffix_offset	error	return -1	4	same	
+path.c	daemon_avoid_alias	error	return -1	1	same	
+path.c	daemon_avoid_alias	error	return -1	2	same	
+path.c	daemon_avoid_alias	error	return -1	3	same	
+path.c	format_path	error	BUG("unknown path_format value %d", format)	1	same	
+pkt-line.c	packet_flush	error	die_errno(_("unable to write flush packet"))	1	same	
+pkt-line.c	packet_delim	error	die_errno(_("unable to write delim packet"))	1	same	
+pkt-line.c	packet_response_end	error	die_errno(_("unable to write response end packet"))	1	same	
+pkt-line.c	packet_flush_gently	error	error(_("flush packet write failed"))	1	same	
+pkt-line.c	format_packet	error	die(_("protocol error: impossibly long line"))	1	same	
+pkt-line.c	packet_write_fmt_1	error	die_errno(_("packet write with format failed"))	1	same	
+pkt-line.c	packet_write_fmt_1	error	error(_("packet write with format failed"))	1	same	
+pkt-line.c	do_packet_write	error	return -1	1	same	
+pkt-line.c	do_packet_write	error	return -1	2	same	
+pkt-line.c	packet_write_gently	error	error("%s", err.buf)	1	same	
+pkt-line.c	packet_write_gently	error	return -1	1	same	
+pkt-line.c	packet_write	error	die("%s", err.buf)	1	same	
+pkt-line.c	packet_fwrite	error	die(_("packet write failed - data exceeds max packet size"))	1	same	
+pkt-line.c	get_packet_data	error	BUG("multiple sources given to packet_read")	1	same	
+pkt-line.c	get_packet_data	error	error_errno(_("read error"))	1	same	
+pkt-line.c	get_packet_data	error	die_errno(_("read error"))	1	same	
+pkt-line.c	get_packet_data	error	return -1	1	same	
+pkt-line.c	get_packet_data	error	error(_("the remote end hung up unexpectedly"))	1	same	
+pkt-line.c	get_packet_data	error	die(_("the remote end hung up unexpectedly"))	1	same	
+pkt-line.c	packet_length	error	BUG("buffer too small")	1	same	
+pkt-line.c	packet_read_with_status	error	error(_("protocol error: bad line length character: %.4s"), linelen)	1	same	
+pkt-line.c	packet_read_with_status	error	die(_("protocol error: bad line length character: %.4s"), linelen)	1	same	
+pkt-line.c	packet_read_with_status	error	error(_("protocol error: bad line length %d"), len)	1	same	
+pkt-line.c	packet_read_with_status	error	die(_("protocol error: bad line length %d"), len)	1	same	
+pkt-line.c	packet_read_with_status	error	error(_("protocol error: bad line length %d"), len)	2	same	
+pkt-line.c	packet_read_with_status	error	die(_("protocol error: bad line length %d"), len)	2	same	
+pkt-line.c	packet_read_with_status	error	die(_("remote error: %s"), buffer+4)	1	same	
+pkt-line.c	recv_sideband	error	BUG("unhandled incomplete sideband: '%s'", scratch.buf)	1	same	
+pretty.c	free_decoration_options	start	pipe_command(&cmd, NULL, 0, &out, 0, &err, 0)	1	same	
+promisor-remote.c	fetch_objects	start	start_command(&child)	1	same	
+promisor-remote.c	fetch_objects	start	finish_command(&child)	1	same	
+prompt.c	do_askpass	start	start_command(&pass)	1	same	
+prompt.c	do_askpass	start	finish_command(&pass)	1	same	
+range-diff.c	read_patches	start	start_command(&cp)	1	same	
+range-diff.c	read_patches	start	finish_command(&cp)	1	same	
+range-diff.c	read_patches	start	finish_command(&cp)	2	same	
+reachable.c	run_one_gc_recent_objects_hook	start	start_command(&cmd)	1	fixed	garbage after the hash of an extra tip was accepted
+reachable.c	run_one_gc_recent_objects_hook	start	finish_command(&cmd)	1	fixed	garbage after the hash of an extra tip was accepted
+reachable.c	load_gc_recent_objects	start	run_one_gc_recent_objects_hook(&data->extra_recent_oids, programs->items[i].string)	1	fixed	garbage after the hash of an extra tip was accepted
+read-cache.c	verify_ce_namelen	error	die(_("index entry path is too long (%"PRIuMAX" bytes)"), (uintmax_t)len)	1	same	
+read-cache.c	st_mode_from_ce	error	BUG("unsupported ce_mode: %o", ce->ce_mode)	1	same	
+read-cache.c	ce_compare_link	error	return -1	1	same	
+read-cache.c	ce_match_stat_basic	error	BUG("unsupported ce_mode: %o", ce->ce_mode)	1	same	
+read-cache.c	cache_name_stage_compare	error	return -1	1	same	
+read-cache.c	index_name_stage_pos	error	return -first	1	same	
+read-cache.c	index_name_pos_also_unmerged	error	return -1	1	same	
+read-cache.c	create_alias_ce	error	die(_("will not add file alias '%s' ('%s' already exists in index)"), ce->name, alias->name)	1	same	
+read-cache.c	set_object_name_for_intent_to_add_entry	error	die(_("cannot create an empty blob in the object database"))	1	same	
+read-cache.c	add_to_index	error	error(_("%s: can only add regular files, symbolic links or git-directories"), path)	1	same	
+read-cache.c	add_to_index	error	error(_("unable to index file '%s'"), path)	1	same	
+read-cache.c	add_to_index	error	error(_("unable to add '%s' to index"), path)	1	same	
+read-cache.c	add_file_to_index	error	die_errno(_("unable to stat '%s'"), path)	1	same	
+read-cache.c	make_cache_entry	error	error(_("invalid path '%s'"), path)	1	same	
+read-cache.c	make_transient_cache_entry	error	error(_("invalid path '%s'"), path)	1	same	
+read-cache.c	chmod_index_entry	error	return -1	1	same	
+read-cache.c	chmod_index_entry	error	return -2	1	same	
+read-cache.c	add_index_entry_with_check	error	return -1	1	same	
+read-cache.c	add_index_entry_with_check	error	error(_("invalid path '%s'"), ce->name)	1	same	
+read-cache.c	add_index_entry_with_check	error	error(_("'%s' appears as both a file and as a directory"), ce->name)	1	same	
+read-cache.c	repo_refresh_and_write_index	file	repo_hold_locked_index(repo, &lock_file, gentle?0:LOCK_REPORT_ON_ERROR)	1	same	
+read-cache.c	repo_refresh_and_write_index	error	return -1	1	same	
+read-cache.c	repo_refresh_and_write_index	file	write_locked_index(repo->index, &lock_file, COMMIT_LOCK|write_flags)	1	same	
+read-cache.c	get_index_format_default	error	warning(_("index.version set, but the value is invalid.\nUsing version %i"), INDEX_FORMAT_DEFAULT)	1	same	
+read-cache.c	get_index_format_default	error	warning(_("GIT_INDEX_VERSION set, but the value is invalid.\nUsing version %i"), INDEX_FORMAT_DEFAULT)	1	same	
+read-cache.c	verify_hdr	error	error(_("bad signature 0x%08x"), hdr->hdr_signature)	1	same	
+read-cache.c	verify_hdr	error	error(_("bad index version %d"), hdr_version)	1	same	
+read-cache.c	verify_hdr	error	error(_("bad index file sha1 signature"))	1	same	
+read-cache.c	read_index_extension	error	return -1	1	same	
+read-cache.c	read_index_extension	error	error(_("index uses %.4s extension, which we do not understand"), ext)	1	same	
+read-cache.c	create_from_disk	error	die(_("unknown index entry format 0x%08x"), extended_flags)	1	same	
+read-cache.c	create_from_disk	error	die(_("malformed name field in the index, near path '%s'"), previous_ce->name)	1	same	
+read-cache.c	check_ce_order	error	die(_("unordered stage entries in index"))	1	same	
+read-cache.c	check_ce_order	error	die(_("multiple stage entries for merged file '%s'"), ce->name)	1	same	
+read-cache.c	check_ce_order	error	die(_("unordered stage entries for '%s'"), ce->name)	1	same	
+read-cache.c	load_index_extensions	error	die(_("index file corrupt"))	1	same	
+read-cache.c	load_cache_entries_threaded	error	BUG("the name hash isn't thread safe")	1	same	
+read-cache.c	load_cache_entries_threaded	error	die(_("unable to create load_cache_entries thread: %s"), strerror(err))	1	same	
+read-cache.c	load_cache_entries_threaded	error	die(_("unable to join load_cache_entries thread: %s"), strerror(err))	1	same	
+read-cache.c	do_read_index	error	die_errno(_("%s: index file open failed"), path)	1	same	
+read-cache.c	do_read_index	error	die_errno(_("%s: cannot stat the open index"), path)	1	same	
+read-cache.c	do_read_index	error	die(_("%s: index file smaller than expected"), path)	1	same	
+read-cache.c	do_read_index	error	die_errno(_("%s: unable to map index file%s"), path, mmap_os_err())	1	same	
+read-cache.c	do_read_index	error	die(_("unable to create load_index_extensions thread: %s"), strerror(err))	1	same	
+read-cache.c	do_read_index	error	die(_("unable to join load_index_extensions thread: %s"), strerror(ret))	1	same	
+read-cache.c	do_read_index	error	die(_("index file corrupt"))	1	same	
+read-cache.c	freshen_shared_index	error	warning(_("could not freshen shared index '%s'"), shared_index)	1	same	
+read-cache.c	read_index_from	error	die(_("broken index, expect %s in %s, got %s"), base_oid_hex, base_path, oid_to_hex(&split_index->base->oid))	1	same	
+read-cache.c	validate_cache_entries	error	BUG("cache entry is not allocated from expected memory pool")	1	same	
+read-cache.c	validate_cache_entries	error	BUG("cache entry is not allocated from expected memory pool")	2	same	
+read-cache.c	repo_update_index_if_able	file	write_locked_index(repo->index, lockfile, COMMIT_LOCK)	1	same	
+read-cache.c	repo_update_index_if_able	file	rollback_lock_file(lockfile)	1	same	
+read-cache.c	repo_lock_and_update_index_if_able	file	repo_hold_locked_index(repo, &lock, 0)	1	same	
+read-cache.c	repo_lock_and_update_index_if_able	file	write_locked_index(repo->index, &lock, COMMIT_LOCK)	1	same	
+read-cache.c	repo_lock_and_update_index_if_able	file	rollback_lock_file(&lock)	1	same	
+read-cache.c	do_write_index	error	warning(msg, ce->name)	1	same	
+read-cache.c	do_write_index	error	error(msg, ce->name)	1	same	
+read-cache.c	do_write_index	error	die(_("cannot write split index for a sparse index"))	1	same	
+read-cache.c	do_write_index	error	error(_("could not close '%s'"), get_tempfile_path(tempfile))	1	same	
+read-cache.c	commit_locked_index	file	commit_lock_file_to(lk, alternate_index_output)	1	same	
+read-cache.c	commit_locked_index	file	commit_lock_file(lk)	1	same	
+read-cache.c	do_write_locked_index	error	warning(_("failed to convert to a sparse-index"))	1	same	
+read-cache.c	do_write_locked_index	file	close_lock_file_gently(lock)	1	same	
+read-cache.c	do_write_locked_index	start	run_hooks_l(the_repository, "post-index-change", istate->updated_workdir?"1":"0", istate->updated_skipworktree?"1":"0", NULL)	1	same	
+read-cache.c	should_delete_shared_index	error	error_errno(_("could not stat '%s'"), shared_index_path)	1	same	
+read-cache.c	clean_shared_index_files	error	error_errno(_("unable to open git dir: %s"), repo_get_git_dir(the_repository))	1	same	
+read-cache.c	clean_shared_index_files	file	unlink(shared_index_path)	1	same	
+read-cache.c	clean_shared_index_files	error	warning_errno(_("unable to unlink: %s"), shared_index_path)	1	same	
+read-cache.c	write_shared_index	file	adjust_shared_perm(the_repository, get_tempfile_path(*temp))	1	same	
+read-cache.c	write_shared_index	error	error(_("cannot fix permission bits on '%s'"), get_tempfile_path(*temp))	1	same	
+read-cache.c	write_shared_index	file	rename_tempfile(temp, path)	1	same	
+read-cache.c	write_locked_index	error	return -1	1	same	
+read-cache.c	write_locked_index	file	rollback_lock_file(lock)	1	same	
+read-cache.c	write_locked_index	file	mks_tempfile_sm(path, 0, 0666)	1	same	
+read-cache.c	write_locked_index	file	delete_tempfile(&temp)	1	same	
+read-cache.c	write_locked_index	file	rollback_lock_file(lock)	2	same	
+read-cache.c	index_state_unmerged_to_stage0	error	error(_("%s: cannot drop to stage #0"), new_ce->name)	1	same	
+read-cache.c	read_ieot_extension	error	error("invalid IEOT version %d", ext_version)	1	same	
+read-cache.c	read_ieot_extension	error	error("invalid number of IEOT entries %d", nr)	1	same	
+read-cache.c	overlay_tree_on_index	error	die("tree-ish %s not found.", tree_name)	1	same	
+read-cache.c	overlay_tree_on_index	error	die("bad tree-ish %s", tree_name)	1	same	
+read-cache.c	overlay_tree_on_index	error	die("unable to read tree entries %s", tree_name)	1	same	
+read-cache.c	update_callback	error	die(_("unexpected diff status %c"), p->status)	1	same	
+read-cache.c	update_callback	error	die(_("updating files failed"))	1	same	
+rebase-interactive.c	edit_todo_list	file	write_file(rebase_path_dropped(), "%s", "")	1	same	
+rebase-interactive.c	edit_todo_list	file	unlink(rebase_path_dropped())	1	same	
+rebase-interactive.c	edit_todo_list	file	write_file(rebase_path_dropped(), "%s", "")	2	same	
+ref-filter.c	grab_describe_values	start	pipe_command(&cmd, NULL, 0, &out, 0, &err, 0)	1	same	
+remote-curl.c	rpc_service	start	start_command(&client)	1	same	
+remote-curl.c	rpc_service	start	finish_command(&client)	1	same	
+remote-curl.c	push_dav	start	run_command(&child)	1	same	
+repository.c	repo_hold_locked_index	file	repo_hold_lock_file_for_update(repo, lf, repo->index_file, flags)	1	same	
+rerere.c	rerere_cache_release	file	rollback_lock_file(&cache->write_lock)	1	same	
+rerere.c	write_rr	file	commit_lock_file(&cache->write_lock)	1	same	
+rerere.c	handle_file	file	unlink_or_warn(output)	1	same	
+rerere.c	handle_file	file	unlink_or_warn(output)	2	same	
+rerere.c	update_paths	file	repo_hold_locked_index(r, &index_lock, LOCK_DIE_ON_ERROR)	1	same	
+rerere.c	update_paths	file	write_locked_index(r->index, &index_lock, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	same	
+rerere.c	remove_variant	file	unlink_or_warn(rerere_path(r,&buf, id,"postimage"))	1	same	
+rerere.c	remove_variant	file	unlink_or_warn(rerere_path(r,&buf, id,"preimage"))	1	same	
+rerere.c	do_rerere_one_path	file	copy_file(istate->repo, postimage, path, 0666)	1	same	
+rerere.c	do_rerere_one_path	file	unlink_or_warn(postimage)	1	same	
+rerere.c	do_rerere_one_path	file	unlink(path)	1	same	
+rerere.c	do_plain_rerere	file	safe_create_dir_in_gitdir(r, rerere_path(r,&buf, id, NULL))	1	same	
+rerere.c	is_rerere_enabled	file	safe_create_dir_in_gitdir(r, dir)	1	same	
+rerere.c	rerere_cache_setup	file	repo_hold_lock_file_for_update_timeout(r, &cache->write_lock, git_path_merge_rr(r), lock_flags, lock_timeout_ms)	1	same	
+rerere.c	rerere_forget_one_path	file	unlink(filename)	1	same	
+rerere.c	unlink_rr_item	file	unlink_or_warn(rerere_path(r,&buf, id,"thisimage"))	1	same	
+rerere.c	prune_one	file	unlink_rr_item(r, id)	1	same	
+rerere.c	rerere_gc	file	rmdir(repo_git_path_replace(r,&buf,"rr-cache/%s", to_remove.items[i].string))	1	same	
+rerere.c	rerere_clear	file	unlink_rr_item(r, id)	1	same	
+rerere.c	rerere_clear	file	rmdir(rerere_path(r,&buf, id, NULL))	1	same	
+rerere.c	rerere_clear	file	unlink_or_warn(git_path_merge_rr(r))	1	same	
+reset.c	update_refs	start	run_hooks_l(repo, "post-checkout", oid_to_hex(head?head:null_oid(repo->hash_algo)), oid_to_hex(oid), "1", NULL)	1	same	
+reset.c	reset_working_tree	file	repo_hold_locked_index(r, &lock, LOCK_REPORT_ON_ERROR)	1	same	
+reset.c	reset_working_tree	file	write_locked_index(r->index, &lock, COMMIT_LOCK)	1	same	
+reset.c	reset_working_tree	file	rollback_lock_file(&lock)	1	same	
+revision.c	get_reference	error	die("bad object %s", name)	1	same	read
+revision.c	handle_commit	error	die("bad object %s", oid_to_hex(&tag->tagged->oid))	1	same	read
+revision.c	handle_commit	error	die("unable to parse commit %s", name)	1	same	read
+revision.c	handle_commit	error	die("%s is unknown object", name)	1	same	read
+revision.c	check_maybe_different_in_bloom_filter	error	return -1	1	same	read
+revision.c	check_maybe_different_in_bloom_filter	error	return -1	2	same	read
+revision.c	compact_treesame	error	die("compact_treesame %u", nth_parent)	1	same	read
+revision.c	compact_treesame	error	die("compact_treesame %u", nth_parent)	2	same	read
+revision.c	compact_treesame	error	die("compact_treesame parents mismatch")	1	same	read
+revision.c	update_treesame	error	die("update_treesame %s", oid_to_hex(&commit->object.oid))	1	same	read
+revision.c	try_to_simplify_commit	error	die("cannot simplify commit %s (because of %s)", oid_to_hex(&commit->object.oid), oid_to_hex(&p->object.oid))	1	same	read
+revision.c	try_to_simplify_commit	error	die("cannot simplify commit %s (invalid %s)", oid_to_hex(&commit->object.oid), oid_to_hex(&p->object.oid))	1	same	read
+revision.c	try_to_simplify_commit	error	die("bad tree compare for commit %s", oid_to_hex(&commit->object.oid))	1	same	read
+revision.c	process_parents	error	return -1	1	same	read
+revision.c	limit_list	error	die("--ancestry-path given but there are no bottom commits")	1	same	read
+revision.c	limit_list	error	return -1	1	same	read
+revision.c	exclude_hidden_refs	error	die(_("unsupported section for hidden refs: %s"), section)	1	same	read
+revision.c	exclude_hidden_refs	error	die(_("--exclude-hidden= passed more than once"))	1	same	read
+revision.c	handle_one_reflog_commit	error	warning("reflog of '%s' references pruned commits", cb->name_for_errormsg)	1	same	read
+revision.c	add_resolve_undo_to_pending	error	warning(_("resolve-undo records `%s` which is missing"), oid_to_hex(&ru->oid[i]))	1	same	read
+revision.c	do_add_index_objects_to_pending	error	die("unable to add index blob to traversal")	1	same	read
+revision.c	add_parents_only	error	return -1	1	same	read
+revision.c	lookup_other_head	error	die(_("%s exists but is a symbolic ref"), other_head[i])	1	same	read
+revision.c	lookup_other_head	error	die(_("--merge requires an ongoing merge, cherry-pick, revert or rebase"))	1	same	read
+revision.c	prepare_show_merge	error	die("--merge without HEAD?")	1	same	read
+revision.c	prepare_show_merge	error	exit(128)	1	same	read
+revision.c	dotdot_missing	error	die(symmetric?"Invalid symmetric difference expression %s":"Invalid revision range %s", full_name)	1	same	read
+revision.c	handle_dotdot_1	error	return -1	1	same	read
+revision.c	handle_dotdot_1	error	return -1	2	same	read
+revision.c	handle_dotdot	error	return -1	1	same	read
+revision.c	parse_count	error	die("'%s': not an integer", arg)	1	same	read
+revision.c	parse_age	error	die("'%s': not a number of seconds since epoch", arg)	1	same	read
+revision.c	handle_revision_opt	error	die_for_incompatible_opt2(1, "--max-count", 1, "--max-count-oldest")	1	same	read
+revision.c	handle_revision_opt	error	die_for_incompatible_opt2(1, "--max-count", 1, "--max-count-oldest")	2	same	read
+revision.c	handle_revision_opt	error	die_for_incompatible_opt2(1, "--skip", 1, "--max-count-oldest")	1	same	read
+revision.c	handle_revision_opt	error	die_for_incompatible_opt2(1, "--skip", 1, "--max-count-oldest")	2	same	read
+revision.c	handle_revision_opt	error	error("-n requires an argument")	1	same	read
+revision.c	handle_revision_opt	error	error(msg, optarg)	1	same	read
+revision.c	handle_revision_opt	error	error(msg, optarg)	2	same	read
+revision.c	handle_revision_opt	error	error("bad --default argument")	1	same	read
+revision.c	handle_revision_opt	error	die(_("options '%s' and '%s' cannot be used together"), "--left-only", "--right-only/--cherry")	1	same	read
+revision.c	handle_revision_opt	error	die(_("options '%s' and '%s' cannot be used together"), "--right-only", "--left-only")	1	same	read
+revision.c	handle_revision_opt	error	die(_("options '%s' and '%s' cannot be used together"), "--cherry", "--left-only")	1	same	read
+revision.c	handle_revision_opt	error	die(_("options '%s' and '%s' cannot be used together"), "--cherry-mark", "--cherry-pick")	1	same	read
+revision.c	handle_revision_opt	error	die(_("options '%s' and '%s' cannot be used together"), "--cherry-pick", "--cherry-mark")	1	same	read
+revision.c	handle_revision_opt	error	die(_("--unpacked=<packfile> no longer supported"))	1	same	read
+revision.c	handle_revision_opt	error	die("'%s': not a non-negative integer", arg)	1	same	read
+revision.c	handle_revision_opt	error	BUG("exclude_promisor_objects can only be used when fetch_if_missing is 0")	1	same	read
+revision.c	parse_revision_opt	error	usage_with_options(usagestr, options)	1	same	read
+revision.c	parse_revision_opt	error	error("unknown option `%s'", ctx->out[ctx->cpidx-1])	1	same	read
+revision.c	parse_revision_opt	error	usage_with_options(usagestr, options)	2	same	read
+revision.c	revision_opts_finish	error	die(_("options '%s' and '%s' cannot be used together"), "--show-linear-break", "--graph")	1	same	read
+revision.c	handle_revision_pseudo_opt	error	BUG("--single-worktree cannot be used together with submodule")	1	same	read
+revision.c	handle_revision_pseudo_opt	error	error(_("options '%s' and '%s' cannot be used together"), "--exclude-hidden", "--branches")	1	same	read
+revision.c	handle_revision_pseudo_opt	error	error(_("options '%s' and '%s' cannot be used together"), "--exclude-hidden", "--tags")	1	same	read
+revision.c	handle_revision_pseudo_opt	error	error(_("options '%s' and '%s' cannot be used together"), "--exclude-hidden", "--remotes")	1	same	read
+revision.c	handle_revision_pseudo_opt	error	error(_("options '%s' and '%s' cannot be used together"), "--exclude-hidden", "--branches")	2	same	read
+revision.c	handle_revision_pseudo_opt	error	error(_("options '%s' and '%s' cannot be used together"), "--exclude-hidden", "--tags")	2	same	read
+revision.c	handle_revision_pseudo_opt	error	error(_("options '%s' and '%s' cannot be used together"), "--exclude-hidden", "--remotes")	2	same	read
+revision.c	handle_revision_pseudo_opt	error	error("invalid argument to --no-walk")	1	same	read
+revision.c	read_revisions_from_stdin	error	die(_("invalid option '%s' in --stdin mode"), sb.buf)	1	fixed	a line with a NUL
+revision.c	read_revisions_from_stdin	error	die("bad revision '%s'", sb.buf)	1	fixed	a line with a NUL
+revision.c	diagnose_missing_default	error	die(_("your current branch appears to be broken"))	1	same	read
+revision.c	diagnose_missing_default	error	die(_("your current branch '%s' does not have any commits yet"), refname)	1	same	read
+revision.c	setup_revisions	error	die("--stdin given twice?")	1	same	read
+revision.c	setup_revisions	error	exit(128)	1	same	read
+revision.c	setup_revisions	error	die("bad revision '%s'", arg)	1	same	read
+revision.c	setup_revisions	error	die("cannot combine --walk-reflogs with history-limiting options")	1	same	read
+revision.c	setup_revisions	error	die(_("options '%s' and '%s' cannot be used together"), "--parents", "--children")	1	same	read
+revision.c	setup_revisions	error	die(_("object filtering requires --objects"))	1	same	read
+revision.c	setup_revisions	error	die_for_incompatible_opt3(!!revs->graph, "--graph", !!revs->reverse, "--reverse", !!revs->reflog_info, "--walk-reflogs")	1	same	read
+revision.c	setup_revisions	error	die_for_incompatible_opt2(!!revs->boundary, "--boundary", !!revs->maximal_only, "--maximal-only")	1	same	read
+revision.c	setup_revisions	error	die(_("options '%s' and '%s' cannot be used together"), "--no-walk", "--graph")	1	same	read
+revision.c	setup_revisions	error	die(_("the option '%s' requires '%s'"), "--graph-lane-limit", "--graph")	1	same	read
+revision.c	setup_revisions	error	die(_("the option '%s' requires '%s'"), "--[no-]graph-indent", "--graph")	1	same	read
+revision.c	setup_revisions	error	die(_("the option '%s' requires '%s'"), "--grep-reflog", "--walk-reflogs")	1	same	read
+revision.c	setup_revisions	error	die(_("-L does not yet support the requested diff format"))	1	same	read
+revision.c	mark_redundant_parents	error	die("mark_redundant_parents %d %d %d %d", orig_cnt, cnt, i, marked)	1	same	read
+revision.c	expand_topo_walk	error	die("Failed to traverse parents of commit %s", oid_to_hex(&commit->object.oid))	1	same	read
+revision.c	prepare_revision_walk	error	return -1	1	same	read
+revision.c	rewrite_parents	error	return -1	1	same	read
+revision.c	get_revision_1	error	die("Failed to traverse parents of commit %s", oid_to_hex(&commit->object.oid))	1	same	read
+revision.c	get_revision_1	error	die("Failed to simplify parents of commit %s", oid_to_hex(&commit->object.oid))	1	same	read
+run-command.c	cleanup_children	start	waitpid(p->pid, NULL, 0)	1	same	
+run-command.c	sane_execvp	start	execvp(file, argv)	1	same	
+run-command.c	sane_execvp	error	return -1	1	same	
+run-command.c	prepare_shell_cmd	error	BUG("shell command is empty")	1	same	
+run-command.c	child_die	error	_exit(1)	1	same	
+run-command.c	child_die_fn	error	_exit(2)	1	same	
+run-command.c	child_err_spew	error	error_errno("exec '%s': cd to '%s' failed", cmd->args.v[0], cmd->dir)	1	same	
+run-command.c	child_err_spew	error	error_errno("dup2() in child failed")	1	same	
+run-command.c	child_err_spew	error	error_errno("close() in child failed")	1	same	
+run-command.c	child_err_spew	error	error_errno("sigprocmask failed restoring signals")	1	same	
+run-command.c	child_err_spew	error	error_errno("cannot exec '%s'", cmd->args.v[0])	1	same	
+run-command.c	prepare_cmd	error	BUG("command is empty")	1	same	
+run-command.c	prepare_cmd	error	return -1	1	same	
+run-command.c	prep_childenv	error	BUG("%s: %s", msg, strerror(e))	1	same	
+run-command.c	atfork_prepare	error	die_errno("sigfillset")	1	same	
+run-command.c	atfork_prepare	error	die_errno("sigprocmask")	1	same	
+run-command.c	atfork_parent	error	die_errno("sigprocmask")	1	same	
+run-command.c	wait_or_whine	start	waitpid(pid, &status, 0)	1	same	
+run-command.c	wait_or_whine	error	error_errno("waitpid for %s failed", argv0)	1	same	
+run-command.c	wait_or_whine	error	error("waitpid is confused (%s)", argv0)	1	same	
+run-command.c	wait_or_whine	error	error("%s died of signal %d", argv0, code)	1	same	
+run-command.c	wait_or_whine	error	error("waitpid is confused (%s)", argv0)	2	same	
+run-command.c	start_command	error	error("cannot create %s pipe for %s: %s", str, cmd->args.v[0], strerror(failed_errno))	1	same	
+run-command.c	start_command	error	return -1	1	same	
+run-command.c	start_command	error	error_errno("cannot run %s", cmd->args.v[0])	1	same	
+run-command.c	start_command	start	fork()	1	same	
+run-command.c	start_command	start	execve(argv.v[1], (char*const*)argv.v+1, (char*const*)childenv)	1	same	
+run-command.c	start_command	start	execve(argv.v[0], (char*const*)argv.v, (char*const*)childenv)	1	same	
+run-command.c	start_command	error	error_errno("cannot fork() for %s", cmd->args.v[0])	1	same	
+run-command.c	start_command	error	error_errno("cannot spawn %s", cmd->args.v[0])	1	same	
+run-command.c	start_command	error	return -1	2	same	
+run-command.c	run_command	error	BUG("run_command with a pipe can cause deadlock")	1	same	
+run-command.c	run_command	start	start_command(cmd)	1	same	
+run-command.c	run_command	start	finish_command(cmd)	1	same	
+run-command.c	run_thread	error	error("unable to block SIGPIPE in async thread")	1	same	
+run-command.c	die_async	error	die_message_fn(err, params)	1	same	
+run-command.c	die_async	error	exit(128)	1	same	
+run-command.c	git_atexit	error	return -1	1	same	
+run-command.c	async_exit	error	exit(code)	1	same	
+run-command.c	check_pipe	error	exit(141)	1	same	
+run-command.c	start_async	error	error_errno("cannot create pipe")	1	same	
+run-command.c	start_async	error	error_errno("cannot create pipe")	2	same	
+run-command.c	start_async	start	fork()	1	same	
+run-command.c	start_async	error	error_errno("fork (async) failed")	1	same	
+run-command.c	start_async	error	exit(!!async->proc(proc_in, proc_out, async->data))	1	same	
+run-command.c	start_async	error	error(_("cannot create async thread: %s"), strerror(err))	1	fixed	strerror() instead of the text of Rust
+run-command.c	start_async	error	return -1	1	same	
+run-command.c	finish_async	error	error("pthread_join failed")	1	same	
+run-command.c	pump_io_round	error	die_errno("poll failed")	1	same	
+run-command.c	pump_io	error	return -1	1	same	
+run-command.c	pipe_command	start	start_command(cmd)	1	same	
+run-command.c	pipe_command	error	return -1	1	same	
+run-command.c	pipe_command	error	error_errno("unable to make pipe non-blocking")	1	same	
+run-command.c	pipe_command	error	return -1	2	same	
+run-command.c	pipe_command	start	finish_command(cmd)	1	same	
+run-command.c	pipe_command	error	return -1	3	same	
+run-command.c	pipe_command	start	finish_command(cmd)	2	same	
+run-command.c	pp_init	error	BUG("you must provide a non-zero number of processes!")	1	same	
+run-command.c	pp_init	error	BUG("you need to specify a get_next_task function")	1	same	
+run-command.c	pp_start_one	error	BUG("bookkeeping is hard")	1	same	
+run-command.c	pp_start_one	start	start_command(&pp->children[i].process)	1	same	
+run-command.c	pp_buffer_stdin	error	die_errno("feed_pipe")	1	same	
+run-command.c	pp_buffer_io	error	die_errno("poll")	1	same	
+run-command.c	pp_buffer_io	error	die_errno("feed_pipe")	1	same	
+run-command.c	pp_buffer_io	error	die_errno("read")	1	same	
+run-command.c	pp_collect_finished	start	finish_command(&pp->children[i].process)	1	same	
+run-command.c	run_auto_maintenance	start	run_command(&maint)	1	same	
+run-command.c	start_bg_command	error	BUG("start_bg_command() does not allow non-zero clean_on_exit")	1	same	
+run-command.c	start_bg_command	start	start_command(cmd)	1	same	
+run-command.c	start_bg_command	start	waitpid(cmd->pid, &wait_status, WNOHANG)	1	same	
+scalar.c	run_git	start	run_command(&cmd)	1	same	
+scalar.c	remote_default_branch	start	pipe_command(&cp, NULL, 0, &out, 0, NULL, 0)	1	same	
+scalar.c	remote_default_branch	start	pipe_command(&cp, NULL, 0, &out, 0, NULL, 0)	2	same	
+scalar.c	delete_enlistment	file	remove_dir_recursively(enlistment, 0)	1	same	
+send-pack.c	get_commons_through_negotiation	start	start_command(&child)	1	same	
+send-pack.c	get_commons_through_negotiation	start	finish_command(&child)	1	same	
+send-pack.c	send_pack	start	start_async(&demux)	1	same	
+send-pack.c	send_pack	start	finish_async(&demux)	1	same	
+send-pack.c	send_pack	start	finish_async(&demux)	2	same	
+sequencer.c	sequencer_remove_state	file	remove_dir_recursively(&buf, 0)	1	same	read
+sequencer.c	write_message	file	hold_lock_file_for_update(&msg_file, filename, 0)	1	same	read
+sequencer.c	write_message	file	rollback_lock_file(&msg_file)	1	same	read
+sequencer.c	write_message	file	rollback_lock_file(&msg_file)	2	same	read
+sequencer.c	write_message	file	commit_lock_file(&msg_file)	1	same	read
+sequencer.c	update_abort_safety_file	file	write_file(git_path_abort_safety_file(), "%s", oid_to_hex(&head))	1	same	read
+sequencer.c	do_recursive_merge	file	repo_hold_locked_index(r, &index_lock, LOCK_REPORT_ON_ERROR)	1	same	read
+sequencer.c	do_recursive_merge	file	rollback_lock_file(&index_lock)	1	same	read
+sequencer.c	do_recursive_merge	file	write_locked_index(r->index, &index_lock, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	same	read
+sequencer.c	write_author_script	file	unlink(rebase_path_author_script())	1	same	read
+sequencer.c	run_command_silent_on_success	start	pipe_command(cmd, NULL, 0, NULL, 0, &buf, 0)	1	same	read
+sequencer.c	run_git_commit	start	run_command_silent_on_success(&cmd)	1	same	read
+sequencer.c	run_git_commit	start	run_command(&cmd)	1	same	read
+sequencer.c	run_rewrite_hook	start	run_hooks_opt(the_repository, "post-rewrite", &opt)	1	same	read
+sequencer.c	commit_post_rewrite	start	run_rewrite_hook(&old_head->object.oid, new_head)	1	same	read
+sequencer.c	run_prepare_commit_msg_hook	start	run_commit_hook(0, r->index_file, NULL, "prepare-commit-msg", name, arg1, arg2, NULL)	1	same	read
+sequencer.c	try_to_commit	start	run_prepare_commit_msg_hook(r, msg, hook_commit)	1	same	read
+sequencer.c	try_to_commit	start	run_commit_hook(0, r->index_file, NULL, "post-commit", NULL)	1	same	read
+sequencer.c	do_commit	file	unlink(git_path_merge_msg(r))	1	same	read
+sequencer.c	append_squash_message	file	unlink(rebase_path_fixup_msg())	1	same	read
+sequencer.c	append_squash_message	file	unlink(rebase_path_fixup_msg())	2	same	read
+sequencer.c	flush_rewritten_pending	file	unlink(rebase_path_rewritten_pending())	1	same	read
+sequencer.c	do_pick_commit	file	unlink(dest)	1	same	read
+sequencer.c	do_pick_commit	file	copy_file(r, dest, rebase_path_squash_msg(), 0666)	1	same	read
+sequencer.c	do_pick_commit	file	unlink(git_path_merge_msg(r))	1	same	read
+sequencer.c	do_pick_commit	file	unlink(git_path_merge_msg(r))	2	same	read
+sequencer.c	do_pick_commit	file	unlink(rebase_path_fixup_msg())	1	same	read
+sequencer.c	do_pick_commit	file	unlink(rebase_path_squash_msg())	1	same	read
+sequencer.c	do_pick_commit	file	unlink(rebase_path_current_fixups())	1	same	read
+sequencer.c	read_and_refresh_cache	file	repo_hold_locked_index(r, &index_lock, 0)	1	same	read
+sequencer.c	read_and_refresh_cache	file	rollback_lock_file(&index_lock)	1	same	read
+sequencer.c	read_and_refresh_cache	file	write_locked_index(r->index, &index_lock, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	same	read
+sequencer.c	write_strategy_opts	file	write_file(rebase_path_strategy_opts(), "%s\n", buf.buf)	1	same	read
+sequencer.c	write_basic_state	file	write_file(rebase_path_head_name(), "%s\n", head_name)	1	same	read
+sequencer.c	write_basic_state	file	write_file(rebase_path_onto(), "%s\n", oid_to_hex(&onto->object.oid))	1	same	read
+sequencer.c	write_basic_state	file	write_file(rebase_path_orig_head(), "%s\n", oid_to_hex(orig_head))	1	same	read
+sequencer.c	write_basic_state	file	write_file(rebase_path_quiet(), "%s", "")	1	same	read
+sequencer.c	write_basic_state	file	write_file(rebase_path_verbose(), "%s", "")	1	same	read
+sequencer.c	write_basic_state	file	write_file(rebase_path_strategy(), "%s\n", opts->strategy)	1	same	read
+sequencer.c	write_basic_state	file	write_file(rebase_path_allow_rerere_autoupdate(), "--rerere-autoupdate\n")	1	same	read
+sequencer.c	write_basic_state	file	write_file(rebase_path_allow_rerere_autoupdate(), "--no-rerere-autoupdate\n")	1	same	read
+sequencer.c	write_basic_state	file	write_file(rebase_path_gpg_sign_opt(), "-S%s\n", opts->gpg_sign)	1	same	read
+sequencer.c	write_basic_state	file	write_file(rebase_path_signoff(), "--signoff\n")	1	same	read
+sequencer.c	write_basic_state	file	write_file(rebase_path_drop_redundant_commits(), "%s", "")	1	same	read
+sequencer.c	write_basic_state	file	write_file(rebase_path_keep_redundant_commits(), "%s", "")	1	same	read
+sequencer.c	write_basic_state	file	write_file(rebase_path_cdate_is_adate(), "%s", "")	1	same	read
+sequencer.c	write_basic_state	file	write_file(rebase_path_ignore_date(), "%s", "")	1	same	read
+sequencer.c	write_basic_state	file	write_file(rebase_path_reschedule_failed_exec(), "%s", "")	1	same	read
+sequencer.c	write_basic_state	file	write_file(rebase_path_no_reschedule_failed_exec(), "%s", "")	1	same	read
+sequencer.c	write_basic_state	file	write_file(rebase_path_trailer(), "%s", buf.buf)	1	same	read
+sequencer.c	create_seq_dir	file	mkdir(git_path_seq_dir(), 0777)	1	same	read
+sequencer.c	reset_merge	start	run_command(&cmd)	1	same	read
+sequencer.c	save_todo	file	hold_lock_file_for_update(&todo_lock, todo_path, 0)	1	same	read
+sequencer.c	save_todo	file	commit_lock_file(&todo_lock)	1	same	read
+sequencer.c	error_failed_squash	file	copy_file(r, rebase_path_message(), rebase_path_squash_msg(), 0666)	1	same	read
+sequencer.c	error_failed_squash	file	unlink(git_path_merge_msg(r))	1	same	read
+sequencer.c	error_failed_squash	file	copy_file(r, git_path_merge_msg(r), rebase_path_message(), 0666)	1	same	read
+sequencer.c	do_exec	start	run_command(&cmd)	1	same	read
+sequencer.c	__attribute__	file	hold_lock_file_for_update(&lock, filename, LOCK_REPORT_ON_ERROR)	1	same	read
+sequencer.c	__attribute__	file	rollback_lock_file(&lock)	1	same	read
+sequencer.c	__attribute__	file	rollback_lock_file(&lock)	2	same	read
+sequencer.c	__attribute__	file	commit_lock_file(&lock)	1	same	read
+sequencer.c	do_reset	file	repo_hold_locked_index(r, &lock, LOCK_REPORT_ON_ERROR)	1	same	read
+sequencer.c	do_reset	file	write_locked_index(r->index, &lock, COMMIT_LOCK)	1	same	read
+sequencer.c	do_reset	file	rollback_lock_file(&lock)	1	same	read
+sequencer.c	do_merge	file	repo_hold_locked_index(r, &lock, LOCK_REPORT_ON_ERROR)	1	same	read
+sequencer.c	do_merge	file	rollback_lock_file(&lock)	1	same	read
+sequencer.c	do_merge	file	rollback_lock_file(&lock)	2	same	read
+sequencer.c	do_merge	file	rollback_lock_file(&lock)	3	same	read
+sequencer.c	do_merge	start	run_command(&cmd)	1	same	read
+sequencer.c	do_merge	file	unlink(git_path_merge_msg(r))	1	same	read
+sequencer.c	do_merge	file	write_locked_index(r->index, &lock, COMMIT_LOCK)	1	same	read
+sequencer.c	do_merge	file	rollback_lock_file(&lock)	4	same	read
+sequencer.c	do_merge	file	rollback_lock_file(&lock)	5	same	read
+sequencer.c	write_update_refs_state	file	unlink(path)	1	same	read
+sequencer.c	write_update_refs_state	file	safe_create_leading_directories(the_repository, path)	1	same	read
+sequencer.c	write_update_refs_state	file	hold_lock_file_for_update(&lock, path, 0)	1	same	read
+sequencer.c	write_update_refs_state	file	rollback_lock_file(&lock)	1	same	read
+sequencer.c	write_update_refs_state	file	commit_lock_file(&lock)	1	same	read
+sequencer.c	create_autostash_internal	file	repo_hold_locked_index(r, &lock_file, 0)	1	same	read
+sequencer.c	create_autostash_internal	file	rollback_lock_file(&lock_file)	1	same	read
+sequencer.c	create_autostash_internal	start	capture_command(&stash, &buf, GIT_MAX_HEXSZ)	1	same	read
+sequencer.c	create_autostash_internal	file	safe_create_leading_directories_const(the_repository, path)	1	same	read
+sequencer.c	create_autostash_internal	file	write_file(path, "%s", oid_to_hex(&oid))	1	same	read
+sequencer.c	do_stash_apply	start	run_command(&child)	1	same	read
+sequencer.c	apply_save_autostash_oid	start	run_command(&store)	1	same	read
+sequencer.c	apply_save_autostash	file	unlink(path)	1	same	read
+sequencer.c	pick_commits	file	unlink(rebase_path_message())	1	same	read
+sequencer.c	pick_commits	file	unlink(rebase_path_stopped_sha())	1	same	read
+sequencer.c	pick_commits	file	unlink(rebase_path_amend())	1	same	read
+sequencer.c	pick_commits	file	unlink(rebase_path_patch())	1	same	read
+sequencer.c	pick_commits	file	unlink(git_path_merge_labels(r))	1	same	read
+sequencer.c	pick_commits	file	unlink(rebase_path_author_script())	1	same	read
+sequencer.c	pick_commits	file	unlink(git_path_merge_head(r))	1	same	read
+sequencer.c	pick_commits	start	run_command(&child)	1	same	read
+sequencer.c	pick_commits	start	run_hooks_opt(r, "post-rewrite", &hook_opt)	1	same	read
+sequencer.c	continue_single_pick	start	run_command(&cmd)	1	same	read
+sequencer.c	commit_staged_changes	file	unlink(rebase_path_fixup_msg())	1	same	read
+sequencer.c	commit_staged_changes	file	unlink(rebase_path_squash_msg())	1	same	read
+sequencer.c	commit_staged_changes	file	unlink(rebase_path_current_fixups())	1	same	read
+sequencer.c	commit_staged_changes	file	unlink(git_path_merge_msg(r))	1	same	read
+sequencer.c	commit_staged_changes	file	unlink(rebase_path_amend())	1	same	read
+sequencer.c	commit_staged_changes	file	unlink(git_path_merge_head(r))	1	same	read
+sequencer.c	commit_staged_changes	file	unlink(rebase_path_fixup_msg())	2	same	read
+sequencer.c	commit_staged_changes	file	unlink(rebase_path_squash_msg())	2	same	read
+sequencer.c	commit_staged_changes	file	unlink(rebase_path_current_fixups())	2	same	read
+sequencer.c	sequencer_continue	file	unlink(rebase_path_dropped())	1	same	read
+setup.c	abspath_part_inside_repo	error	return -1	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	abspath_part_inside_repo	error	return -1	2	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	prefix_path	error	die(_("'%s' is outside repository at '%s'"), path, absolute_path(hint_path))	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	check_filename	error	die_errno(_("failed to stat '%s'"), arg)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	die_verify_filename	error	die(_("%s: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally."), arg)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	die_verify_filename	error	die(_("ambiguous argument '%s': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"), arg)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	verify_filename	error	die(_("option '%s' must come before non-option arguments"), arg)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	verify_filename	error	die_verify_filename(repo, prefix, arg, diagnose_misspelt_rev)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	verify_non_filename	error	die(_("ambiguous argument '%s': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"), arg)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	get_common_dir_noenv	error	die_errno(_("failed to read %s"), path.buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	validate_headref	error	return -1	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	validate_headref	error	return -1	2	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	validate_headref	error	return -1	3	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	validate_headref	error	return -1	4	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	validate_headref	error	return -1	5	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	setup_work_tree	error	die(_("unable to set up work tree using invalid config"))	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	setup_work_tree	error	die(_("this operation must be run in a work tree"))	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	handle_extension	error	error(_("invalid value for '%s': '%s'"), "extensions.objectformat", value)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	handle_extension	error	error(_("invalid value for '%s': '%s'"), "extensions.compatobjectformat", value)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	handle_extension	error	error(_("'%s' already specified as '%s'"), "extensions.compatobjectformat", hash_algos[data->compat_hash_algo].name)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	handle_extension	error	error(_("invalid value for '%s': '%s'"), "extensions.refstorage", value)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	handle_extension	error	error(_("invalid value for '%s': '%s'"), "extensions.objectstorage", value)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	check_repo_format	error	return -1	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	check_repo_format	error	return -1	2	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	read_and_verify_repository_format	error	warning("%s", err.buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	read_and_verify_repository_format	error	return -1	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	read_and_verify_repository_format	error	die("%s", err.buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	upgrade_repository_format	error	error("cannot upgrade repository format from %d to %d: %s", repo_fmt.version, target_version, err.buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	upgrade_repository_format	error	error("cannot upgrade repository format: unknown extension %s", repo_fmt.unknown_extensions.items[0].string)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	verify_repository_format	error	return -1	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	verify_repository_format	error	return -1	2	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	verify_repository_format	error	return -1	3	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	read_gitfile_error_die	error	die_errno(_("error opening '%s'"), path)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	read_gitfile_error_die	error	die(_("too large to be a .git file: '%s'"), path)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	read_gitfile_error_die	error	die(_("error reading %s"), path)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	read_gitfile_error_die	error	die(_("invalid gitfile format: %s"), path)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	read_gitfile_error_die	error	die(_("no path in gitfile: %s"), path)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	read_gitfile_error_die	error	die(_("gitfile does not point to a valid repository: %s"), path)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	read_gitfile_error_die	error	BUG("unknown error code")	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover_explicit_gitdir	error	die(_("'$%s' too big"), GIT_DIR_ENVIRONMENT)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover_explicit_gitdir	error	die(_("not a git repository: '%s'"), gitdirenv)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover_explicit_gitdir	error	die_errno(_("cannot chdir to '%s'"), gitdirenv)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover_explicit_gitdir	error	die_errno(_("cannot chdir to '%s'"), discovery->format.work_tree)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover_explicit_gitdir	error	die_errno(_("cannot come back to cwd"))	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover_explicit_gitdir	error	die_errno(_("cannot chdir to '%s'"), discovery->worktree)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover_implicit_gitdir	error	die_errno(_("cannot come back to cwd"))	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover_implicit_gitdir	error	die_errno(_("cannot come back to cwd"))	2	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover_bare_gitdir	error	die_errno(_("cannot come back to cwd"))	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover_bare_gitdir	error	die_errno(_("cannot come back to cwd"))	2	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	get_device_or_die	error	die_errno(_("failed to stat '%*s%s%s'"), prefix_len, prefix?prefix:"", prefix?"/":"", path)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	allow_safe_dir	error	warning(_("%s '%s' not absolute"), cbdata->key, path)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	die_upon_dubious_ownership	error	die(_("detected dubious ownership in repository at '%s'\n%sTo add an exception for this directory, call:\n\n\tgit config --global --add safe.directory %s"), path, report.buf, quoted.buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	allowed_bare_repo_cb	error	return -1	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	allowed_bare_repo_to_string	error	BUG("invalid allowed_bare_repo %d", allowed_bare_repo)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discovery_find_dir	error	die(_("error reading '%s'"), dir->buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discovery_find_dir	error	die(_("not a regular file: '%s'"), dir->buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	discover_git_directory_reason	error	warning("ignoring git dir '%s': %s", gitdir->buf+gitdir_offset, err.buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	apply_repository_format	error	return -1	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	apply_repository_format	error	warning("core.bare and core.worktree do not make sense")	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	enter_repo	error	die_upon_dubious_ownership(gitfile, NULL, used_path.buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	enter_repo	error	die_upon_dubious_ownership(gitfile, NULL, path)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	enter_repo	error	die("%s", err.buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	set_git_work_tree	error	die("internal error: work tree has already been set\nCurrent worktree: %s\nNew worktree: %s", repo->worktree, new_work_tree)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover	error	die_errno(_("Unable to read current working directory"))	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover	error	die(_("cannot change to '%s'"), dir.buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover	error	die(_("cannot change to '%s'"), dir.buf)	2	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover	error	die(_("not a git repository (or any of the parent directories): %s"), DEFAULT_GIT_DIR_ENVIRONMENT)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover	error	die(_("not a git repository (or any parent up to mount point %s)\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set)."), dir.buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover	error	die(_("detected dubious ownership in repository at '%s'\n%sTo add an exception for this directory, call:\n\n\tgit config --global --add safe.directory %s"), dir.buf, report.buf, quoted.buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover	error	die(_("cannot use bare repository '%s' (safe.bareRepository is '%s')"), dir.buf, allowed_bare_repo_to_string(get_allowed_bare_repo()))	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repo_discover	error	BUG("unhandled repo_discovery_find_dir() result")	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	setup_git_directory_gently	error	die(_("unknown ref storage format: '%s'"), ref_backend_uri)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	setup_git_directory_gently	error	die(_("unknown object storage format: '%s'"), object_storage_uri)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	setup_git_directory_gently	error	die("%s", err.buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	git_config_perm	error	die(_("problem with core.sharedRepository filemode value (0%.3o).\nThe owner of files must always have read and write permissions."), i)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	daemonize	error	return -1	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	daemonize	start	fork()	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	daemonize	error	die_errno(_("fork failed"))	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	daemonize	error	exit(0)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	daemonize	error	die_errno(_("setsid failed"))	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	copy_templates_1	file	safe_create_dir(repo, path->buf, 1)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	copy_templates_1	error	die_errno(_("cannot stat '%s'"), path->buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	copy_templates_1	error	die_errno(_("cannot stat template '%s'"), template_path->buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	copy_templates_1	error	die_errno(_("cannot opendir '%s'"), template_path->buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	copy_templates_1	error	die_errno(_("cannot readlink '%s'"), template_path->buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	copy_templates_1	file	symlink(lnk.buf, path->buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	copy_templates_1	error	die_errno(_("cannot symlink '%s' '%s'"), lnk.buf, path->buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	copy_templates_1	file	copy_file(repo, path->buf, template_path->buf, st_template.st_mode)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	copy_templates_1	error	die_errno(_("cannot copy '%s' to '%s'"), template_path->buf, path->buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	copy_templates_1	error	error(_("ignoring template %s"), template_path->buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	copy_templates	error	warning(_("templates not found in %s"), template_dir)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	copy_templates	error	warning(_("not copying templates from '%s': %s"), template_dir, err.buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	create_reference_database	error	die("failed to set up refs db: %s", err.buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	create_reference_database	error	die(_("invalid initial branch name: '%s'"), initial_branch)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	create_reference_database	error	exit(1)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	create_reference_database	error	warning(_("re-init: ignored --initial-branch=%s"), initial_branch)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	create_default_files	file	adjust_shared_perm(repo, repo_get_git_dir(repo))	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	create_default_files	file	unlink(path.buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	create_default_files	file	symlink("testing", path.buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	create_default_files	file	unlink(path.buf)	2	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	create_object_database	file	safe_create_dir(repo, objects_dir.buf, 1)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	create_object_database	error	die(_("failed creating object database"))	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	separate_git_dir	error	die(_("unable to handle file type %d"), (int)st.st_mode)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	separate_git_dir	file	rename(src, git_dir)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	separate_git_dir	error	die_errno(_("unable to move %s to %s"), src, git_dir)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	separate_git_dir	file	write_file(git_link, "gitdir: %s", git_dir)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	read_default_format_config	error	warning(_("unknown hash algorithm '%s'"), str)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	read_default_format_config	error	warning(_("unknown ref storage format '%s'"), str)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	read_default_format_config	error	warning(_("unknown object storage format '%s'"), str)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repository_format_configure	error	die(_("unknown hash algorithm '%s'"), env)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repository_format_configure	error	die(_("unknown ref storage format specified via command line: '%s'"), ref_storage_format_uri)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repository_format_configure	error	die(_("unknown ref storage format specified via %s: '%s'"), GIT_REF_STORAGE_FORMAT_ENVIRONMENT, env)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repository_format_configure	error	die(_("unknown ref storage format specified via %s: '%s'"), GIT_REFERENCE_BACKEND_ENVIRONMENT, env)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repository_format_configure	error	die(_("unknown ref storage format specified via %s: '%s'"), "GIT_DEFAULT_REF_STORAGE_FORMAT", env)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repository_format_configure	error	die(_("unknown ref storage format specified via %s: '%s'"), "GIT_DEFAULT_REF_FORMAT", env)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repository_format_configure	error	die(_("unknown object storage format specified via command line: '%s'"), object_storage_uri)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repository_format_configure	error	die(_("unknown object storage format specified via %s: '%s'"), GIT_OBJECT_STORAGE_FORMAT_ENVIRONMENT, env)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repository_format_configure	error	die(_("unknown object storage format specified via %s: '%s'"), "GIT_DEFAULT_OBJECT_STORAGE_FORMAT", env)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repository_format_configure	error	die(_("attempt to reinitialize repository with different hash"))	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repository_format_configure	error	die(_("attempt to reinitialize repository with different reference storage format"))	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repository_format_configure	error	die(_("attempt to reinitialize repository with different reference storage payload"))	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repository_format_configure	error	die(_("attempt to reinitialize repository with different object storage format"))	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	repository_format_configure	error	die(_("attempt to reinitialize repository with different object storage payload"))	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	create_repository	error	die(_("%s already exists"), git_dir)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	create_repository	error	die(_("%s already exists"), real_git_dir)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	create_repository	error	die("%s", err.buf)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	create_repository	file	safe_create_dir(repo, git_dir, 0)	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+setup.c	create_repository	error	BUG("invalid value for shared_repository")	1	fixed	NUL ends a path and the contents of commondir; order of stat of the ceiling
+shallow.c	commit_shallow_file	file	commit_lock_file(&lk->lock)	1	same	
+shallow.c	rollback_shallow_file	file	rollback_lock_file(&lk->lock)	1	same	
+shallow.c	setup_temporary_shallow	file	xmks_tempfile(path)	1	same	
+shallow.c	setup_alternate_shallow	file	hold_lock_file_for_update(&shallow_lock->lock, git_path_shallow(the_repository), LOCK_DIE_ON_ERROR)	1	same	
+shallow.c	prune_shallow	file	hold_lock_file_for_update(&shallow_lock.lock, git_path_shallow(the_repository), LOCK_DIE_ON_ERROR)	1	same	
+shallow.c	prune_shallow	file	unlink(git_path_shallow(the_repository))	1	same	
+shell.c	do_generic_cmd	start	execv_git_cmd(my_argv)	1	same	
+shell.c	run_shell	start	run_command(&nologin_cmd)	1	same	
+shell.c	run_shell	start	run_command(&help_cmd)	1	same	
+shell.c	run_shell	start	run_command(&cmd)	1	same	
+shell.c	cmd_main	start	execv(cmd, (char*const*)user_argv)	1	same	
+sideband.c	sideband_allow_control_characters_config	error	warning(_("unrecognized value for '%s': '%.*s'"), var, (int)(end-value), value)	1	same	
+sideband.c	sideband_apply_url_config	error	BUG("must not call sideband_apply_url_config(NULL)")	1	same	
+sideband.c	demultiplex_sideband	error	BUG("negative length on non-eof packet read")	1	same	
+sideband.c	demultiplex_sideband	error	die(_("remote error: %s"), buf+1)	1	same	
+sideband.c	demultiplex_sideband	error	die("%s", scratch->buf)	1	same	
+split-index.c	init_split_index	error	die(_("cannot use split index with a sparse index"))	1	same	
+split-index.c	read_link_extension	error	error("corrupt link extension (too short)")	1	same	
+split-index.c	read_link_extension	error	error("corrupt delete bitmap in link extension")	1	same	
+split-index.c	read_link_extension	error	error("corrupt replace bitmap in link extension")	1	same	
+split-index.c	read_link_extension	error	error("garbage at the end of link extension")	1	same	
+split-index.c	mark_entry_for_delete	error	die("position for delete %d exceeds base index size %d", (int)pos, istate->cache_nr)	1	same	
+split-index.c	replace_entry	error	die("position for replacement %d exceeds base index size %d", (int)pos, istate->cache_nr)	1	same	
+split-index.c	replace_entry	error	die("too many replacements (%d vs %d)", si->nr_replacements, si->saved_cache_nr)	1	same	
+split-index.c	replace_entry	error	die("entry %d is marked as both replaced and deleted", (int)pos)	1	same	
+split-index.c	replace_entry	error	die("corrupt link extension, entry %d should have zero length name", (int)pos)	1	same	
+split-index.c	merge_base_index	error	die("corrupt link extension, entry %d should have non-zero length name", i)	1	same	
+split-index.c	prepare_to_write_split_index	error	BUG("ce refers to a shared ce at %d, which is beyond the shared index size %d", ce->index, si->base->cache_nr)	1	same	
+strbuf.c	strbuf_reencode	error	return -1	1	same	
+strbuf.c	strbuf_splice	error	die("you want to use way too much memory")	1	same	
+strbuf.c	strbuf_splice	error	die("`pos' is too far after the end of the buffer")	1	same	
+strbuf.c	strbuf_splice	error	die("`pos + len' is too far after the end of the buffer")	1	same	
+strbuf.c	strbuf_vinsertf	error	die("`pos' is too far after the end of the buffer")	1	same	
+strbuf.c	strbuf_vinsertf	error	die(_("unable to format message: %s"), fmt)	1	same	
+strbuf.c	strbuf_vinsertf	error	die("you want to use way too much memory")	1	same	
+strbuf.c	strbuf_vinsertf	error	BUG("your vsnprintf is broken (returns inconsistent lengths)")	1	same	
+strbuf.c	strbuf_vaddf	error	die(_("unable to format message: %s"), fmt)	1	same	
+strbuf.c	strbuf_vaddf	error	BUG("your vsnprintf is broken (insatiable)")	1	same	
+strbuf.c	strbuf_expand_bad_format	error	die(_("bad %s format: element '%s' does not start with '('"), command, format)	1	same	
+strbuf.c	strbuf_expand_bad_format	error	die(_("bad %s format: element '%s' does not end in ')'"), command, format)	1	same	
+strbuf.c	strbuf_expand_bad_format	error	die(_("bad %s format: %%%.*s"), command, (int)(end-format+1), format)	1	same	
+strbuf.c	strbuf_read	error	return -1	1	same	
+strbuf.c	strbuf_readlink	error	return -1	1	same	
+strbuf.c	strbuf_getcwd	error	return -1	1	same	
+strbuf.c	strbuf_getwholeline	error	die("Out of memory, getdelim failed")	1	same	
+strbuf.c	strbuf_read_file	error	return -1	1	same	
+strbuf.c	strbuf_read_file	error	return -1	2	same	
+strbuf.c	printf_ln	error	return -1	1	same	
+strbuf.c	fprintf_ln	error	return -1	1	same	
+sub-process.c	subprocess_stop	start	finish_command(&entry->process)	1	same	
+sub-process.c	subprocess_exit_handler	start	finish_command(process)	1	same	
+sub-process.c	subprocess_start	start	start_command(process)	1	same	
+submodule.c	show_submodule_inline_diff	start	start_command(&cp)	1	same	
+submodule.c	show_submodule_inline_diff	start	finish_command(&cp)	1	same	
+submodule.c	submodule_has_commits	start	capture_command(&cp, &out, GIT_MAX_HEXSZ+1)	1	same	
+submodule.c	submodule_needs_pushing	start	start_command(&cp)	1	same	
+submodule.c	submodule_needs_pushing	start	finish_command(&cp)	1	same	
+submodule.c	push_submodule	start	run_command(&cp)	1	same	
+submodule.c	submodule_push_check	start	run_command(&cp)	1	same	
+submodule.c	get_next_submodule	start	capture_command(&cp_remote, &remote_name, 0)	1	same	
+submodule.c	fetch_submodules	start	run_processes_parallel(&opts)	1	same	
+submodule.c	is_submodule_modified	start	start_command(&cp)	1	same	
+submodule.c	is_submodule_modified	start	finish_command(&cp)	1	same	
+submodule.c	submodule_uses_gitfile	start	run_command(&cp)	1	same	
+submodule.c	bad_to_remove_submodule	start	start_command(&cp)	1	same	
+submodule.c	bad_to_remove_submodule	start	finish_command(&cp)	1	same	
+submodule.c	submodule_has_dirty_index	start	start_command(&cp)	1	same	
+submodule.c	submodule_has_dirty_index	start	finish_command(&cp)	1	same	
+submodule.c	submodule_reset_index	start	run_command(&cp)	1	same	
+submodule.c	submodule_move_head	start	run_command(&cp)	1	same	
+submodule.c	submodule_move_head	start	run_command(&cp)	2	same	
+submodule.c	submodule_move_head	file	unlink_or_warn(sb.buf)	1	same	
+submodule.c	relocate_single_git_dir_into_superproject	file	safe_create_leading_directories_const(the_repository, new_gitdir.buf)	1	same	
+submodule.c	absorb_git_dir_into_superproject_recurse	start	run_command(&cp)	1	same	
+submodule.c	get_superproject_working_tree	start	start_command(&cp)	1	fixed	a tab in the path of the submodule
+submodule.c	get_superproject_working_tree	start	finish_command(&cp)	1	fixed	a tab in the path of the submodule
+symlinks.c	do_remove_scheduled_dirs	file	rmdir(removal.buf)	1	same	
+symlinks.c	lstat_cache_aware_rmdir	file	rmdir(path)	1	same	
+tempfile.c	remove_template_directory	file	rmdir(tempfile->directory)	1	same	
+tempfile.c	remove_tempfiles	file	unlink(p->filename.buf)	1	same	
+tempfile.c	remove_tempfiles	file	unlink_or_warn(p->filename.buf)	1	same	
+tempfile.c	repo_create_tempfile_mode	file	adjust_shared_perm(r, tempfile->filename.buf)	1	same	
+tempfile.c	repo_create_tempfile_mode	error	error("cannot fix permission bits on %s", tempfile->filename.buf)	1	same	
+tempfile.c	repo_create_tempfile_mode	file	delete_tempfile(&tempfile)	1	same	
+tempfile.c	mks_tempfile_dt	file	rmdir(sb.buf)	1	same	
+tempfile.c	xmks_tempfile_m	file	mks_tempfile_m(full_template.buf, mode)	1	same	
+tempfile.c	xmks_tempfile_m	error	die_errno("Unable to create temporary file '%s'", full_template.buf)	1	same	
+tempfile.c	fdopen_tempfile	error	BUG("fdopen_tempfile() called for inactive object")	1	same	
+tempfile.c	fdopen_tempfile	error	BUG("fdopen_tempfile() called for open object")	1	same	
+tempfile.c	get_tempfile_path	error	BUG("get_tempfile_path() called for inactive object")	1	same	
+tempfile.c	get_tempfile_fd	error	BUG("get_tempfile_fd() called for inactive object")	1	same	
+tempfile.c	get_tempfile_fp	error	BUG("get_tempfile_fp() called for inactive object")	1	same	
+tempfile.c	reopen_tempfile	error	BUG("reopen_tempfile called for an inactive object")	1	same	
+tempfile.c	reopen_tempfile	error	BUG("reopen_tempfile called for an open object")	1	same	
+tempfile.c	rename_tempfile	error	BUG("rename_tempfile called for inactive object")	1	same	
+tempfile.c	rename_tempfile	file	delete_tempfile(tempfile_p)	1	same	
+tempfile.c	rename_tempfile	error	return -1	1	same	
+tempfile.c	rename_tempfile	file	rename(tempfile->filename.buf, path)	1	same	
+tempfile.c	rename_tempfile	file	delete_tempfile(tempfile_p)	2	same	
+tempfile.c	rename_tempfile	error	return -1	2	same	
+tempfile.c	delete_tempfile	file	unlink_or_warn(tempfile->filename.buf)	1	same	
+trailer.c	apply_command	start	capture_command(&cp, &buf, 1024)	1	same	
+trailer.c	trailer_create_in_place_tempfile	file	mks_tempfile_m(filename_template.buf, st.st_mode)	1	same	
+trailer.c	write_file_in_place	file	rename_tempfile(&tempfile, path)	1	same	
+trailer.c	amend_file_with_trailers	file	write_file_in_place(path, &buf)	1	same	
+transport-helper.c	sendline	error	die_errno(_("full write to remote helper failed"))	1	same	read against the Rust
+transport-helper.c	write_constant_gently	error	return -1	1	same	read against the Rust
+transport-helper.c	write_constant	error	die_errno(_("full write to remote helper failed"))	1	same	read against the Rust
+transport-helper.c	get_helper	start	start_command(helper)	1	same	read against the Rust
+transport-helper.c	get_helper	error	die(_("unable to find remote helper for '%s'"), data->name)	1	same	read against the Rust
+transport-helper.c	get_helper	error	exit(code)	1	same	read against the Rust
+transport-helper.c	get_helper	error	die_errno(_("can't dup helper output fd"))	1	same	read against the Rust
+transport-helper.c	get_helper	error	die("remote helper '%s' aborted session", data->name)	1	same	read against the Rust
+transport-helper.c	get_helper	error	die("remote helper '%s' aborted session", data->name)	2	same	read against the Rust
+transport-helper.c	get_helper	error	die(_("unknown mandatory capability %s; this remote helper probably needs newer version of Git"), capname)	1	same	read against the Rust
+transport-helper.c	get_helper	error	warning(_("this remote helper should implement refspec capability"))	1	same	read against the Rust
+transport-helper.c	disconnect_helper	start	finish_command(data->helper)	1	same	read against the Rust
+transport-helper.c	strbuf_set_helper_option	error	exit(128)	1	same	read against the Rust
+transport-helper.c	strbuf_set_helper_option	error	warning(_("%s unexpectedly said: '%s'"), data->name, buf->buf)	1	same	read against the Rust
+transport-helper.c	fetch_with_fetch	error	exit(128)	1	fixed	NUL in a line; partial object name
+transport-helper.c	fetch_with_fetch	error	warning(_("%s also locked %s"), data->name, name)	1	fixed	NUL in a line; partial object name
+transport-helper.c	fetch_with_fetch	error	warning(_("%s unexpectedly said: '%s'"), data->name, buf.buf)	1	fixed	NUL in a line; partial object name
+transport-helper.c	get_importer	start	start_command(fastimport)	1	same	read against the Rust
+transport-helper.c	get_exporter	error	error_errno(_("could not dup helper output fd"))	1	same	read against the Rust
+transport-helper.c	get_exporter	start	start_command(fastexport)	1	same	read against the Rust
+transport-helper.c	fetch_with_import	error	die(_("couldn't run fast-import"))	1	same	read against the Rust
+transport-helper.c	fetch_with_import	start	finish_command(&fastimport)	1	same	read against the Rust
+transport-helper.c	fetch_with_import	error	die(_("error while running fast-import"))	1	same	read against the Rust
+transport-helper.c	fetch_with_import	error	die(_("could not read ref %s"), private)	1	same	read against the Rust
+transport-helper.c	run_connect	error	die_errno(_("can't dup helper output fd"))	1	same	read against the Rust
+transport-helper.c	run_connect	error	exit(128)	1	same	read against the Rust
+transport-helper.c	run_connect	error	die(_("unknown response to connect: %s"), cmdbuf->buf)	1	same	read against the Rust
+transport-helper.c	connect_service_cmd	error	BUG("unknown git_connect_service: %d", service)	1	same	read against the Rust
+transport-helper.c	process_connect_service	error	warning(_("setting remote service path not supported by protocol"))	1	same	read against the Rust
+transport-helper.c	process_connect_service	error	warning(_("invalid remote service path"))	1	same	read against the Rust
+transport-helper.c	connect_helper	error	die(_("can't connect to subservice %s"), connect_service_cmd(service))	1	same	read against the Rust
+transport-helper.c	fetch_refs	error	warning(_("--negotiate-only requires protocol v2"))	1	same	read against the Rust
+transport-helper.c	fetch_refs	error	return -1	1	same	read against the Rust
+transport-helper.c	fetch_refs	error	warning(_("ignoring %s because the protocol does not support it."), "--negotiation-restrict")	1	same	read against the Rust
+transport-helper.c	fetch_refs	error	return -1	2	same	read against the Rust
+transport-helper.c	fetch_object_info_helper	error	die(_("object-info requires protocol v2"))	1	same	read against the Rust
+transport-helper.c	push_update_ref_status	error	die(_("'option' without a matching 'ok/error' directive"))	1	same	read against the Rust
+transport-helper.c	push_update_ref_status	error	die(_("expected ok/error, helper said '%s'"), buf->buf)	1	same	read against the Rust
+transport-helper.c	push_update_ref_status	error	warning(_("helper reported unexpected status of %s"), refname)	1	same	read against the Rust
+transport-helper.c	set_common_push_options	error	die(_("helper %s does not support dry-run"), name)	1	same	read against the Rust
+transport-helper.c	set_common_push_options	error	die(_("helper %s does not support --signed"), name)	1	same	read against the Rust
+transport-helper.c	set_common_push_options	error	die(_("helper %s does not support --signed=if-asked"), name)	1	same	read against the Rust
+transport-helper.c	set_common_push_options	error	die(_("helper %s does not support --atomic"), name)	1	same	read against the Rust
+transport-helper.c	set_common_push_options	error	die(_("helper %s does not support --%s"), name, TRANS_OPT_FORCE_IF_INCLUDES)	1	same	read against the Rust
+transport-helper.c	set_common_push_options	error	die(_("helper %s does not support 'push-option'"), name)	1	same	read against the Rust
+transport-helper.c	push_refs_with_export	error	die(_("remote-helper doesn't support push; refspec needed"))	1	same	read against the Rust
+transport-helper.c	push_refs_with_export	error	warning(_("helper %s does not support '--force'"), data->name)	1	same	read against the Rust
+transport-helper.c	push_refs_with_export	error	die(_("couldn't run fast-export"))	1	same	read against the Rust
+transport-helper.c	push_refs_with_export	start	finish_command(&exporter)	1	same	read against the Rust
+transport-helper.c	push_refs_with_export	error	die(_("error while running fast-export"))	1	same	read against the Rust
+transport-helper.c	push_refs_with_export	file	rename(buf.buf, data->export_marks)	1	same	read against the Rust
+transport-helper.c	push_refs_with_export	error	warning_errno(_("could not rename '%s' to '%s'"), buf.buf, data->export_marks)	1	same	read against the Rust
+transport-helper.c	push_refs	error	return -1	1	same	read against the Rust
+transport-helper.c	get_refs_list_using_list	error	exit(128)	1	fixed	NUL in a line; partial object name
+transport-helper.c	get_refs_list_using_list	error	die(_("unsupported object format '%s'"), value)	1	fixed	NUL in a line; partial object name
+transport-helper.c	get_refs_list_using_list	error	die(_("malformed response in ref list: %s"), buf.buf)	1	fixed	NUL in a line; partial object name
+transport-helper.c	get_refs_list_using_list	error	die(_("could not read ref %s"), (*tail)->name)	1	fixed	NUL in a line; partial object name
+transport-helper.c	get_bundle_uri	error	return -1	1	same	read against the Rust
+transport-helper.c	__attribute__	error	BUG("somebody forgot to check GIT_TRANSLOOP_DEBUG!")	1	same	read against the Rust
+transport-helper.c	udt_do_read	error	error_errno(_("read(%s) failed"), t->src_name)	1	same	read against the Rust
+transport-helper.c	udt_do_read	error	return -1	1	same	read against the Rust
+transport-helper.c	udt_do_write	error	error_errno(_("write(%s) failed"), t->dest_name)	1	same	read against the Rust
+transport-helper.c	udt_do_write	error	return -1	1	same	read against the Rust
+transport-helper.c	tloop_join	error	error(_("%s thread failed"), name)	1	same	read against the Rust
+transport-helper.c	tloop_join	error	error(_("%s thread failed to join: %s"), name, strerror(err))	1	same	read against the Rust
+transport-helper.c	tloop_spawnwait_tasks	error	die(_("can't start thread for copying data: %s"), strerror(err))	1	same	read against the Rust
+transport-helper.c	tloop_spawnwait_tasks	error	die(_("can't start thread for copying data: %s"), strerror(err))	2	same	read against the Rust
+transport-helper.c	tloop_join	start	waitpid(pid, &tret, 0)	1	same	read against the Rust
+transport-helper.c	tloop_join	error	error_errno(_("%s process failed to wait"), name)	1	same	read against the Rust
+transport-helper.c	tloop_join	error	error(_("%s process failed"), name)	1	same	read against the Rust
+transport-helper.c	tloop_spawnwait_tasks	start	fork()	1	same	read against the Rust
+transport-helper.c	tloop_spawnwait_tasks	error	die_errno(_("can't start thread for copying data"))	1	same	read against the Rust
+transport-helper.c	tloop_spawnwait_tasks	error	exit(udt_copy_task_routine(&s->gtp)?0:1)	1	same	read against the Rust
+transport-helper.c	tloop_spawnwait_tasks	start	fork()	2	same	read against the Rust
+transport-helper.c	tloop_spawnwait_tasks	error	die_errno(_("can't start thread for copying data"))	2	same	read against the Rust
+transport-helper.c	tloop_spawnwait_tasks	error	exit(udt_copy_task_routine(&s->ptg)?0:1)	1	same	read against the Rust
+transport.c	transport_color_config	error	return -1	1	same	read against the Rust
+transport.c	get_refs_from_bundle_inner	error	die(_("could not read bundle '%s'"), transport->url)	1	same	read against the Rust
+transport.c	set_git_option	error	die(_("transport: invalid depth option '%s'"), value)	1	same	read against the Rust
+transport.c	die_if_server_options	error	die(_("server options require protocol version 2 or later"))	1	same	read against the Rust
+transport.c	handshake	error	die_if_server_options(transport)	1	same	read against the Rust
+transport.c	handshake	error	BUG("unknown protocol version")	1	same	read against the Rust
+transport.c	handshake	error	BUG("buffer must be empty at the end of handshake()")	1	same	read against the Rust
+transport.c	transport_fetch_object_info	error	die(_("remote does not support object-info"))	1	same	read against the Rust
+transport.c	fetch_refs_via_pack	error	BUG("unknown protocol version")	1	same	read against the Rust
+transport.c	fetch_refs_via_pack	error	die_if_server_options(transport)	1	same	read against the Rust
+transport.c	fetch_refs_via_pack	error	warning(_("--negotiate-only requires protocol v2"))	1	same	read against the Rust
+transport.c	fetch_refs_via_pack	error	warning(_("server does not support wait-for-done"))	1	same	read against the Rust
+transport.c	transport_print_push_status	error	warning(_("could not parse transport.color.* config"))	1	same	read against the Rust
+transport.c	git_transport_push	error	return -1	1	same	read against the Rust
+transport.c	git_transport_push	error	die(_("support for protocol v2 not implemented yet"))	1	same	read against the Rust
+transport.c	git_transport_push	error	BUG("unknown protocol version")	1	same	read against the Rust
+transport.c	transport_take_over	error	BUG("taking over transport requires non-NULL smart_options field.")	1	same	read against the Rust
+transport.c	parse_protocol_config	error	die(_("unknown value for config '%s': %s"), key, value)	1	same	read against the Rust
+transport.c	is_transport_allowed	error	BUG("invalid protocol_allow_config type")	1	same	read against the Rust
+transport.c	transport_check_allowed	error	die(_("transport '%s' not allowed"), type)	1	same	read against the Rust
+transport.c	transport_get	error	BUG("No remote provided to transport_get()")	1	same	read against the Rust
+transport.c	transport_get	error	die(_("git-over-rsync is no longer supported"))	1	same	read against the Rust
+transport.c	transport_set_option	error	return -1	1	same	read against the Rust
+transport.c	die_with_unpushed_submodules	error	die(_("Aborting."))	1	same	read against the Rust
+transport.c	run_pre_push_hook	start	run_hooks_opt(the_repository, "pre-push", &opt)	1	same	read against the Rust
+transport.c	transport_push	start	run_pre_push_hook(transport, remote_refs)	1	same	read against the Rust
+transport.c	transport_push	error	die(_("failed to push all needed submodules"))	1	same	read against the Rust
+transport.c	transport_push	error	die_with_unpushed_submodules(&needs_pushing)	1	same	read against the Rust
+transport.c	transport_get_remote_bundle_uri	error	error(_("bundle-uri operation not supported by protocol"))	1	same	read against the Rust
+transport.c	transport_get_remote_bundle_uri	error	error(_("could not retrieve server-advertised bundle-uri list"))	1	same	read against the Rust
+transport.c	transport_unlock_pack	file	unlink(transport->pack_lockfiles.items[i].string)	1	same	read against the Rust
+transport.c	transport_unlock_pack	file	unlink_or_warn(transport->pack_lockfiles.items[i].string)	1	same	read against the Rust
+transport.c	transport_connect	error	die(_("operation not supported by protocol"))	1	same	read against the Rust
+unix-socket.c	unix_stream_listen	file	unlink(path)	1	same	
+unix-stream-server.c	unix_ss_create	file	hold_lock_file_for_update_timeout(&lock, path, 0, timeout_ms)	1	same	
+unix-stream-server.c	unix_ss_create	file	rollback_lock_file(&lock)	1	same	
+unix-stream-server.c	unix_ss_create	file	rollback_lock_file(&lock)	2	same	
+unix-stream-server.c	unix_ss_create	file	rollback_lock_file(&lock)	3	same	
+unix-stream-server.c	unix_ss_free	file	unlink(server_socket->path_socket)	1	same	
+unpack-trees.c	unpack_repo	error	BUG("istate->repo == NULL")	1	same	read against unpack_trees.rs
+unpack-trees.c	unpack_repo	error	BUG("o->src_index->repo == NULL")	1	same	read against unpack_trees.rs
+unpack-trees.c	unpack_repo	error	BUG("%s != o->src_index->repo", camefrom)	1	same	read against unpack_trees.rs
+unpack-trees.c	unpack_repo	error	BUG("o->dst_index->repo == NULL")	1	same	read against unpack_trees.rs
+unpack-trees.c	unpack_repo	error	BUG("%s != o->dst_index->repo", camefrom)	1	same	read against unpack_trees.rs
+unpack-trees.c	unpack_repo	error	BUG("no repository for unpack_trees()?")	1	same	read against unpack_trees.rs
+unpack-trees.c	add_rejected_path	error	return -1	1	same	read against unpack_trees.rs
+unpack-trees.c	add_rejected_path	error	error(ERRORMSG(o, e), super_prefixed(path, o->super_prefix))	1	same	read against unpack_trees.rs
+unpack-trees.c	add_rejected_path	error	return -1	2	same	read against unpack_trees.rs
+unpack-trees.c	display_error_msgs	error	error(ERRORMSG(o, e), super_prefixed(path.buf, o->super_prefix))	1	same	read against unpack_trees.rs
+unpack-trees.c	display_warning_msgs	error	warning(ERRORMSG(o, e), super_prefixed(path.buf, o->super_prefix))	1	same	read against unpack_trees.rs
+unpack-trees.c	report_collided_checkout	error	warning(_("the following paths have collided (e.g. case-sensitive paths\non a case-insensitive filesystem) and only one from the same\ncolliding group is in the working tree:\n"))	1	same	read against unpack_trees.rs
+unpack-trees.c	check_updates	file	unlink_entry(ce, o->super_prefix)	1	same	read against unpack_trees.rs
+unpack-trees.c	check_updates	error	BUG("both update and delete flags are set on %s", ce->name)	1	same	read against unpack_trees.rs
+unpack-trees.c	apply_sparse_checkout	error	return -1	1	same	read against unpack_trees.rs
+unpack-trees.c	apply_sparse_checkout	error	return -1	2	same	read against unpack_trees.rs
+unpack-trees.c	add_same_unmerged	error	die("programming error in a caller of mark_ce_used_same_name")	1	same	read against unpack_trees.rs
+unpack-trees.c	index_pos_by_traverse_info	error	BUG("This is a directory and should not exist in index")	1	same	read against unpack_trees.rs
+unpack-trees.c	index_pos_by_traverse_info	error	BUG("pos %d doesn't point to the first entry of %s in index", pos, name.buf)	1	same	read against unpack_trees.rs
+unpack-trees.c	traverse_by_cache_tree	error	BUG("We need cache-tree to do this optimization")	1	same	read against unpack_trees.rs
+unpack-trees.c	traverse_by_cache_tree	error	error(_("corrupted cache-tree has entries not present in index"))	1	same	read against unpack_trees.rs
+unpack-trees.c	traverse_trees_recursive	error	BUG("Wrong condition to get here buddy")	1	same	read against unpack_trees.rs
+unpack-trees.c	do_compare_entry_piecewise	error	return -1	1	same	read against unpack_trees.rs
+unpack-trees.c	do_compare_entry	error	return -1	1	same	read against unpack_trees.rs
+unpack-trees.c	unpack_single_entry	error	return -1	1	same	read against unpack_trees.rs
+unpack-trees.c	unpack_failed	error	error("%s", message)	1	same	read against unpack_trees.rs
+unpack-trees.c	unpack_failed	error	return -1	1	same	read against unpack_trees.rs
+unpack-trees.c	unpack_failed	error	return -1	2	same	read against unpack_trees.rs
+unpack-trees.c	find_cache_pos	error	return -1	1	same	read against unpack_trees.rs
+unpack-trees.c	unpack_callback	error	return -1	1	same	read against unpack_trees.rs
+unpack-trees.c	unpack_callback	error	return -1	2	same	read against unpack_trees.rs
+unpack-trees.c	update_sparsity_for_prefix	error	BUG("Invalid prefix passed to update_sparsity_for_prefix")	1	same	read against unpack_trees.rs
+unpack-trees.c	unpack_trees	error	BUG("o->reset had a value of 1; should be UNPACK_TREES_*_UNTRACKED")	1	same	read against unpack_trees.rs
+unpack-trees.c	unpack_trees	error	die("unpack_trees takes at most %d trees", MAX_UNPACK_TREES)	1	same	read against unpack_trees.rs
+unpack-trees.c	unpack_trees	error	BUG("o->internal.dir is for internal use only")	1	same	read against unpack_trees.rs
+unpack-trees.c	unpack_trees	error	BUG("o->internal.pl is for internal use only")	1	same	read against unpack_trees.rs
+unpack-trees.c	unpack_trees	error	BUG("o->df_conflict_entry is an output only field")	1	same	read against unpack_trees.rs
+unpack-trees.c	unpack_trees	error	BUG("UNPACK_RESET_OVERWRITE_UNTRACKED incompatible with preserved ignored files")	1	same	read against unpack_trees.rs
+unpack-trees.c	update_sparsity	error	BUG("update_sparsity() is for reflecting sparsity patterns in working directory")	1	same	read against unpack_trees.rs
+unpack-trees.c	update_sparsity	error	BUG("update_sparsity() called wrong")	1	same	read against unpack_trees.rs
+unpack-trees.c	verify_clean_subdirectory	error	return -1	1	same	read against unpack_trees.rs
+unpack-trees.c	check_ok_to_remove	error	return -1	1	same	read against unpack_trees.rs
+unpack-trees.c	verify_absent_1	error	error_errno("cannot stat '%s'", path)	1	same	read against unpack_trees.rs
+unpack-trees.c	verify_absent_1	error	error_errno("cannot stat '%s'", ce->name)	1	same	read against unpack_trees.rs
+unpack-trees.c	merged_entry	error	return -1	1	same	read against unpack_trees.rs
+unpack-trees.c	merged_entry	error	return -1	2	same	read against unpack_trees.rs
+unpack-trees.c	merged_entry	error	return -1	3	same	read against unpack_trees.rs
+unpack-trees.c	merged_entry	error	return -1	4	same	read against unpack_trees.rs
+unpack-trees.c	deleted_entry	error	return -1	1	same	read against unpack_trees.rs
+unpack-trees.c	deleted_entry	error	return -1	2	same	read against unpack_trees.rs
+unpack-trees.c	deleted_entry	error	return -1	3	same	read against unpack_trees.rs
+unpack-trees.c	threeway_merge	error	return -1	1	same	read against unpack_trees.rs
+unpack-trees.c	threeway_merge	error	return -1	2	same	read against unpack_trees.rs
+unpack-trees.c	twoway_merge	error	error("Cannot do a twoway merge of %d trees", o->internal.merge_size)	1	same	read against unpack_trees.rs
+unpack-trees.c	bind_merge	error	error("Cannot do a bind merge of %d trees", o->internal.merge_size)	1	same	read against unpack_trees.rs
+unpack-trees.c	bind_merge	error	error(ERRORMSG(o, ERROR_BIND_OVERLAP), super_prefixed(a->name, o->super_prefix), super_prefixed(old->name, o->super_prefix))	1	same	read against unpack_trees.rs
+unpack-trees.c	oneway_merge	error	error("Cannot do a oneway merge of %d trees", o->internal.merge_size)	1	same	read against unpack_trees.rs
+unpack-trees.c	stash_worktree_untracked_merge	error	BUG("invalid merge_size: %d", o->internal.merge_size)	1	same	read against unpack_trees.rs
+unpack-trees.c	stash_worktree_untracked_merge	error	error(_("worktree and untracked commit have duplicate entries: %s"), super_prefixed(worktree->name, o->super_prefix))	1	same	read against unpack_trees.rs
+upload-pack.c	do_reachable_revlist	start	start_command(cmd)	1	same	
+upload-pack.c	has_unreachable	start	finish_command(&cmd)	1	same	
+worktree.c	write_worktree_linking_files	file	write_file(gitdir, "%s/.git", relative_path(path.buf, repo_path.buf,&tmp))	1	same	
+worktree.c	write_worktree_linking_files	file	write_file(dotgit, "gitdir: %s", relative_path(repo_path.buf, path.buf,&tmp))	1	same	
+worktree.c	write_worktree_linking_files	file	write_file(gitdir, "%s/.git", path.buf)	1	same	
+worktree.c	write_worktree_linking_files	file	write_file(dotgit, "gitdir: %s", repo_path.buf)	1	same	
+wrapper.c	memory_limit_check	error	error("attempting to allocate %"PRIuMAX" over limit %"PRIuMAX, (uintmax_t)size, (uintmax_t)limit)	1	differs	GIT_ALLOC_LIMIT holds for the data of objects only
+wrapper.c	memory_limit_check	error	return -1	1	differs	GIT_ALLOC_LIMIT holds for the data of objects only
+wrapper.c	memory_limit_check	error	die("attempting to allocate %"PRIuMAX" over limit %"PRIuMAX, (uintmax_t)size, (uintmax_t)limit)	1	differs	GIT_ALLOC_LIMIT holds for the data of objects only
+wrapper.c	xstrdup	error	die("Out of memory, strdup failed")	1	n/a	Rust strings
+wrapper.c	do_xmalloc	error	die("Out of memory, malloc failed (tried to allocate %lu bytes)", (unsigned long)size)	1	fixed	the allocator reports a lack of memory as upstream, and exit handlers run
+wrapper.c	do_xmalloc	error	error("Out of memory, malloc failed (tried to allocate %lu bytes)", (unsigned long)size)	1	fixed	the allocator reports a lack of memory as upstream, and exit handlers run
+wrapper.c	do_xmallocz	error	error("Data too large to fit into virtual memory space.")	1	same	
+wrapper.c	do_xmallocz	error	die("Data too large to fit into virtual memory space.")	1	same	
+wrapper.c	xrealloc	error	die("Out of memory, realloc failed")	1	fixed	the allocator reports a lack of memory as upstream, and exit handlers run
+wrapper.c	xcalloc	error	die("data too large to fit into virtual memory space")	1	same	
+wrapper.c	xcalloc	error	die("Out of memory, calloc failed")	1	fixed	the allocator reports a lack of memory as upstream, and exit handlers run
+wrapper.c	xsetenv	error	die_errno(_("could not setenv '%s'"), name?name:"(null)")	1	same	
+wrapper.c	xopen	error	die_errno(_("unable to create '%s'"), path)	1	same	
+wrapper.c	xopen	error	die_errno(_("could not open '%s' for reading and writing"), path)	1	same	
+wrapper.c	xopen	error	die_errno(_("could not open '%s' for writing"), path)	1	same	
+wrapper.c	xopen	error	die_errno(_("could not open '%s' for reading"), path)	1	same	
+wrapper.c	read_in_full_or_error	error	return -1	1	same	
+wrapper.c	read_in_full_or_error	error	return -1	2	same	
+wrapper.c	read_in_full	error	BUG("read_in_full() cannot return %"PRIuMAX" bytes", (uintmax_t)count)	1	same	
+wrapper.c	read_in_full	error	return -1	1	same	
+wrapper.c	write_in_full	error	return -1	1	same	
+wrapper.c	write_in_full	error	return -1	2	same	
+wrapper.c	writev_in_full	error	return -1	1	same	
+wrapper.c	writev_in_full	error	return -1	2	same	
+wrapper.c	writev_in_full	error	return -1	3	same	
+wrapper.c	pread_in_full	error	return -1	1	same	
+wrapper.c	xdup	error	die_errno("dup failed")	1	same	
+wrapper.c	xfopen	error	die_errno(_("could not open '%s' for reading and writing"), path)	1	same	
+wrapper.c	xfopen	error	die_errno(_("could not open '%s' for writing"), path)	1	same	
+wrapper.c	xfopen	error	die_errno(_("could not open '%s' for reading"), path)	1	same	
+wrapper.c	xfdopen	error	die_errno("Out of memory? fdopen failed")	1	same	
+wrapper.c	fopen_for_writing	file	unlink(path)	1	same	
+wrapper.c	warn_on_inaccessible	error	warning_errno(_("unable to access '%s'"), path)	1	same	
+wrapper.c	warn_on_fopen_errors	error	return -1	1	same	
+wrapper.c	git_mkdstemps_mode	error	return -1	1	same	
+wrapper.c	git_mkdstemps_mode	error	return -1	2	same	
+wrapper.c	git_mkdstemps_mode	error	error_errno("unable to get random bytes for temporary file")	1	same	
+wrapper.c	git_mkdstemps_mode	file	mkdir(pattern, mode)	1	same	
+wrapper.c	git_mkdstemps_mode	error	return -1	3	same	
+wrapper.c	xmkstemp_mode	error	die_errno("Unable to create temporary file '%s'", nonrelative_template)	1	same	
+wrapper.c	fsync_loop	file	fsync(fd)	1	same	
+wrapper.c	git_fsync	file	fsync_loop(fd)	1	same	
+wrapper.c	git_fsync	file	fsync_no_flush(fd)	1	same	
+wrapper.c	git_fsync	error	return -1	1	same	
+wrapper.c	git_fsync	file	fsync_loop(fd)	2	same	
+wrapper.c	git_fsync	error	BUG("unexpected git_fsync(%d) call", action)	1	same	
+wrapper.c	warn_if_unremovable	error	warning_errno("unable to %s '%s'", op, file)	1	same	
+wrapper.c	unlink_or_msg	file	unlink(file)	1	same	
+wrapper.c	unlink_or_msg	error	return -1	1	same	
+wrapper.c	unlink_or_warn	file	unlink(file)	1	same	
+wrapper.c	rmdir_or_warn	file	rmdir(file)	1	same	
+wrapper.c	access_or_die	error	die_errno(_("unable to access '%s'"), path)	1	same	
+wrapper.c	xgetcwd	error	die_errno(_("unable to get current working directory"))	1	same	
+wrapper.c	xsnprintf	error	die(_("unable to format message: %s"), fmt)	1	n/a	Rust strings
+wrapper.c	xsnprintf	error	BUG("attempt to snprintf into too-small buffer")	1	n/a	Rust strings
+wrapper.c	write_file_buf	error	die_errno(_("could not write to '%s'"), path)	1	same	
+wrapper.c	write_file_buf	error	die_errno(_("could not close '%s'"), path)	1	same	
+wrapper.c	write_file	file	write_file_buf(path, sb.buf, sb.len)	1	same	
+wrapper.c	is_missing_file	error	die_errno(_("could not stat %s"), filename)	1	same	
+wrapper.c	is_empty_or_missing_file	error	die_errno(_("could not stat %s"), filename)	1	same	
+wrapper.c	open_nofollow	error	return -1	1	same	
+wrapper.c	open_nofollow	error	return -1	2	same	
+wrapper.c	open_nofollow	error	return -1	3	same	
+wrapper.c	csprng_bytes	error	return -1	1	same	
+wrapper.c	csprng_bytes	error	return -1	2	same	
+wrapper.c	csprng_bytes	error	return -1	3	same	
+wrapper.c	csprng_bytes	error	return -1	4	same	
+wrapper.c	csprng_bytes	error	return -1	5	same	
+wrapper.c	csprng_bytes	error	return -1	6	same	
+wrapper.c	csprng_bytes	error	return -1	7	same	
+wrapper.c	git_rand	error	die(_("unable to get random bytes"))	1	same	
+wrapper.c	mmap_limit_check	error	die(_("attempting to mmap %"PRIuMAX" over limit %"PRIuMAX), (uintmax_t)length, (uintmax_t)limit)	1	same	
+wrapper.c	xmmap	error	die_errno(_("mmap failed%s"), mmap_os_err())	1	same	
+write-or-die.c	maybe_flush_or_die	error	die_errno("write failure on '%s'", desc)	1	same	
+write-or-die.c	fprintf_or_die	error	die_errno("write error")	1	same	
+write-or-die.c	maybe_fsync	file	git_fsync(fd, FSYNC_WRITEOUT_ONLY)	1	same	
+write-or-die.c	maybe_fsync	file	git_fsync(fd, FSYNC_HARDWARE_FLUSH)	1	same	
+write-or-die.c	fsync_or_die	file	maybe_fsync(fd)	1	same	
+write-or-die.c	fsync_or_die	error	die_errno("fsync error on '%s'", msg)	1	same	
+write-or-die.c	fsync_component	file	maybe_fsync(fd)	1	same	
+write-or-die.c	fsync_component_or_die	file	fsync_or_die(fd, msg)	1	same	
+write-or-die.c	write_or_die	error	die_errno("write error")	1	same	
+write-or-die.c	writev_or_die	error	die_errno("writev error")	1	same	
+write-or-die.c	fwrite_or_die	error	die_errno("fwrite error")	1	same	
+write-or-die.c	fflush_or_die	error	die_errno("fflush error")	1	same	
+wt-status.c	wt_longstatus_print_submodule_summary	start	capture_command(&sm_summary, &cmd_stdout, 1024)	1	same	
+wt-status.c	require_clean_work_tree	file	repo_hold_locked_index(r, &lock_file, 0)	1	same	
+wt-status.c	require_clean_work_tree	file	rollback_lock_file(&lock_file)	1	same	

@@ -1728,6 +1728,7 @@ impl RefStorageBe for FilesRefStore {
     }
 
     fn transaction_finish(&self, refs: Refs, transaction: &mut RefTransaction, err: &mut Vec<u8>) -> RefResult {
+        self.write_options(refs);
         if transaction.flags & REF_TRANSACTION_FLAG_INITIAL != 0 {
             let result = self.do_finish_initial(refs, transaction, err);
             transaction.state = RefTransactionState::Closed;
