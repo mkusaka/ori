@@ -912,7 +912,13 @@ impl PackedGit {
         // the result size.
         let mut pos = 0;
         get_delta_hdr_size(&delta_head, &mut pos); // ignore base size
-        Some(get_delta_hdr_size(&delta_head, &mut pos)).filter(|&size| size != 0)
+        let size = get_delta_hdr_size(&delta_head, &mut pos);
+        if pos > filled {
+            // C takes the rest of the header from uninitialised memory.
+            error!("delta data unpack-initial failed");
+            return None;
+        }
+        Some(size).filter(|&size| size != 0)
     }
 
     /// `unpack_object_header()`: the type, which may be invalid, and the size.
@@ -1066,9 +1072,11 @@ impl PackedGit {
                     oi.size = data.len();
                     oi.content = Some(data);
                 }
+                // C only notices this if the type is wanted, and otherwise
+                // returns no content without an error.
                 None => {
-                    ty = OBJ_BAD;
                     oi.content = None;
+                    return false;
                 }
             }
         } else if oi.wants(WANT_SIZE | WANT_TYPE | WANT_DELTA_BASE) {

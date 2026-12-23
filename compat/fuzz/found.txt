@@ -1,0 +1,5 @@
+# Cases that showed something: fuzz.py $(sed '/^#/d; s/ .*//' found.txt)
+delta:sha1:2 a panic when the contents of a damaged blob were compared
+delta:sha1:5 the size of a delta that is cut off, from uninitialised memory in upstream
+rev:sha256:1 a position outside of the pack
+reftable:sha256:5 a first record that cannot be read
