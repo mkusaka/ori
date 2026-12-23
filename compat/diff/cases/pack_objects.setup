@@ -42,12 +42,12 @@ git -C bitmap.git repack -q -a -d -b --threads=1
 git clone -q --mirror --no-local --template= . midx.git
 git -C midx.git -c pack.threads=1 repack -q -a -d
 printf 'new tag\n' | git -C midx.git hash-object -w --stdin >/dev/null
-git -C midx.git update-ref refs/heads/more $(git -C midx.git commit-tree -p main -m more v1^{tree})
+tick; git -C midx.git update-ref refs/heads/more $(git -C midx.git commit-tree -p main -m more v1^{tree})
 git -C midx.git repack -q -d
 git -C midx.git multi-pack-index write --bitmap --preferred-pack=$(ls midx.git/objects/pack | grep 'idx$' | head -1)
 # Borrows its objects
 git clone -q --bare --shared --template= . shared.git
-git -C shared.git update-ref refs/heads/own $(git -C shared.git commit-tree -p main -m own main^{tree})
+tick; git -C shared.git update-ref refs/heads/own $(git -C shared.git commit-tree -p main -m own main^{tree})
 # Has things that nothing refers to, of different ages
 git clone -q --bare --no-local --template= . garbage.git
 for i in 1 2 3; do printf "garbage $i\n" | git -C garbage.git hash-object -w --stdin; done >garbage

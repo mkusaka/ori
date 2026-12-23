@@ -264,6 +264,19 @@ fn mkdstemps(pattern: &mut Vec<u8>, suffix_len: usize, mut create: impl FnMut(&[
     -1
 }
 
+/// Like [`git_mkstemps_mode`], but dies on failure.
+pub fn xmkstemp_mode(template: &mut Vec<u8>, mode: u32) -> i32 {
+    let orig = template.clone();
+    let fd = git_mkstemps_mode(template, 0, mode);
+    if fd < 0 {
+        let saved_errno = errno();
+        let nonrelative = crate::abspath::absolute_path(if template.is_empty() { &orig } else { template });
+        set_errno(saved_errno);
+        die_errno!("Unable to create temporary file '{}'", b(&nonrelative));
+    }
+    fd
+}
+
 /// Creates a unique file from a `...XXXXXX<suffix>` template. On failure the
 /// template is cleared and -1 returned.
 pub fn git_mkstemps_mode(pattern: &mut Vec<u8>, suffix_len: usize, mode: u32) -> i32 {

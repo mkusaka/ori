@@ -46,7 +46,7 @@ fn update_info_file(
     force: bool,
 ) -> bool {
     let _ = safe_create_leading_directories(Some(r), path);
-    let Some(mut f) = mks_tempfile_sm(&[path, b"_XXXXXX"].concat(), 0, 0o666) else {
+    let Some(mut f) = mks_tempfile_sm(&mkpath!("{}_XXXXXX", b(path)), 0, 0o666) else {
         error_errno!("unable to update {}", b(path));
         return false;
     };
@@ -148,7 +148,7 @@ fn init_pack_info(r: &'static Repository, infofile: &[u8], force: bool) -> Vec<P
 }
 
 fn update_info_packs(r: &'static Repository, force: bool) -> bool {
-    let infofile = [r.objects().source_path(), b"/info/packs"].concat();
+    let infofile = mkpath!("{}/info/packs", b(r.objects().source_path()));
     let info = init_pack_info(r, &infofile, force);
     let generate = |uic: &mut UpdateInfoCtx<'_>| {
         info.iter().all(|i| uic.write(&xstrfmt!("P {}\n", b(i.p.basename())))) && uic.write(b"\n")

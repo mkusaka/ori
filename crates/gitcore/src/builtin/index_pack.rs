@@ -1358,7 +1358,7 @@ fn repack_local_links(r: &'static Repository, outgoing_links: &OidSet) {
 
         if cmd.args.is_empty() {
             cmd.arg("pack-objects").arg("--exclude-promisor-objects-best-effort");
-            cmd.arg([r.objects().source_path(), b"/pack/pack"].concat());
+            cmd.arg(mkpath!("{}/pack/pack", b(r.objects().source_path())));
             if start_command(&mut cmd) != 0 {
                 die!("could not start pack-objects to repack local links");
             }
