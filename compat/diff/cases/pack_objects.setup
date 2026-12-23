@@ -63,3 +63,4 @@ git -C partial.git config remote.origin.url /nonexistent
 git clone -q --bare --no-local --template= --depth=2 . shallow.git
 # A blob to be downloaded
 git config uploadpack.blobpackfileuri "$(git rev-parse HEAD:new) $(git rev-parse HEAD) https://example.com/pack"
+for i in *.git; do git -C $i config pack.threads 1; done
