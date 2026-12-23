@@ -16,7 +16,6 @@ missing	builtin/add.c	could not read the index	Cannot happen: read_index_from() 
 missing	builtin/add.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
 missing	builtin/am.c	failed to read the index	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
 missing	builtin/am.c	invalid pattern: {}	Cannot happen: the pattern is constant and valid; here it is not a regular expression	read
-missing	builtin/bisect.c	could not write to file '{}'	The text is short and goes to the buffer; errors come with fclose()	read
 missing	builtin/blame.c	Baa {}!	Only with DEBUG_BLAME	read
 missing	builtin/check-attr.c	invalid cache	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
 missing	builtin/check-ignore.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
@@ -46,7 +45,6 @@ missing	builtin/fsmonitor--daemon.c	could not initialize health thread	Only on W
 missing	builtin/fsmonitor--daemon.c	fsmonitor--daemon not supported on this platform	Another platform or build option	read
 missing	builtin/gc.c	failed to create temp xml file	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
 missing	builtin/gc.c	failed to open temporary file	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
-missing	builtin/gc.c	failed to write to '{}'	The text is short and goes to the buffer; errors come with fclose()	read
 missing	builtin/grep.c	index file corrupt	Cannot happen: read_index_from() dies or returns the number of entries, never less than 0	read
 missing	builtin/grep.c	no threads support, ignoring --threads	Only in builds without threads	read
 missing	builtin/grep.c	no threads support, ignoring {}	Only in builds without threads	read
