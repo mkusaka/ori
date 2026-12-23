@@ -257,7 +257,7 @@ fn init_color(r: &'static Repository, use_color: GitColorbool, section_and_slot:
     if !want_color(use_color) {
         return Vec::new();
     }
-    let value = r.config_get_string_tmp(&format!("color.{section_and_slot}"));
+    let value = r.config_get_string_tmp(format!("color.{section_and_slot}"));
     value.and_then(|value| color_parse(&value)).unwrap_or_else(|| default.to_vec())
 }
 

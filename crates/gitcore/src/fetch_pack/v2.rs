@@ -4,7 +4,7 @@ use super::v0::{receive_unshallow, write_deepen_requests};
 use super::*;
 use crate::connect::{check_stateless_delimiter, server_feature_v2, server_supports_feature, text_line};
 use crate::fsck::{FsckOptions, FsckOptionsType, fsck_finish};
-use crate::hex::get_oid_hex;
+use crate::hex::{get_oid_hex, hex_to_bytes};
 use crate::parse::git_env_bool;
 use crate::pkt_line::{PACKET_READ_REDACT_URI_PATH, PacketReadStatus};
 use crate::promisor_remote::{promisor_remote_construct_filter, promisor_remote_reply};
@@ -97,18 +97,25 @@ fn at_section_end(reader: &PacketReader<'_>) -> bool {
 pub(super) fn process_ack(
     negotiator: &mut dyn FetchNegotiator,
     reader: &mut PacketReader<'_>,
+    common_oid: &mut ObjectId,
     received_ready: &mut bool,
-) -> Option<ObjectId> {
+) -> bool {
     let repo = the_repository();
     while reader.read() == PacketReadStatus::Normal {
         let line = text_line(reader);
         if line == b"NAK" {
             continue;
         }
-        if let Some(oid) = line.strip_prefix(b"ACK ").and_then(|arg| get_oid_hex(arg, repo.hash_algo())) {
-            let Some(commit) = lookup_commit(repo, &oid) else { die!("invalid commit {}", oid) };
-            negotiator.ack(commit);
-            return Some(oid);
+        if let Some(arg) = line.strip_prefix(b"ACK ") {
+            // An invalid object name is accepted.
+            let mut raw = common_oid.raw().to_vec();
+            let valid = hex_to_bytes(&mut raw, arg);
+            *common_oid = ObjectId::from_raw(&raw, repo.hash_algo());
+            if valid {
+                let Some(commit) = lookup_commit(repo, common_oid) else { die!("invalid commit {}", common_oid) };
+                negotiator.ack(commit);
+            }
+            return true;
         }
         if line == b"ready" {
             *received_ready = true;
@@ -130,7 +137,7 @@ pub(super) fn process_ack(
     if !*received_ready && reader.status != PacketReadStatus::Flush {
         die!("expected no other sections to be sent after no '{}'", "ready");
     }
-    None
+    false
 }
 
 /// `sought` is sorted.
@@ -344,6 +351,7 @@ impl FetchPack {
     ) {
         let repo = Some(the_repository());
         let mut negotiation_round = 0;
+        let mut common_oid = the_repository().hash_algo().null_oid();
         trace2::region_enter("fetch-pack", "negotiation_v2", repo);
         loop {
             negotiation_round += 1;
@@ -361,7 +369,7 @@ impl FetchPack {
             // Process ACKs/NAKs
             let mut received_ready = false;
             process_section_header(reader, "acknowledgments");
-            while let Some(common_oid) = process_ack(&mut *negotiation.negotiator, reader, &mut received_ready) {
+            while process_ack(&mut *negotiation.negotiator, reader, &mut common_oid, &mut received_ready) {
                 negotiation.in_vain = 0;
                 negotiation.seen_ack = true;
                 negotiation.common.push(common_oid);

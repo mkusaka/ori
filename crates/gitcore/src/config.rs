@@ -439,8 +439,7 @@ pub fn git_config_push_env(spec: &[u8]) {
     if env_name.is_empty() {
         die!("missing environment variable name for configuration '{}'", b(key));
     }
-    let value = std::str::from_utf8(env_name).ok().and_then(getenv);
-    let Some(value) = value else {
+    let Some(value) = getenv(env_name) else {
         die!("missing environment variable '{}' for configuration '{}'", b(env_name), b(key));
     };
     git_config_push_split_parameter(key, Some(&value));
@@ -1315,22 +1314,24 @@ impl ConfigSet {
         }
     }
 
-    pub fn get_value(&self, key: &str) -> Option<Option<Vec<u8>>> {
-        self.get_last(key.as_bytes()).map(|v| v.value.clone())
+    pub fn get_value(&self, key: impl AsRef<[u8]>) -> Option<Option<Vec<u8>>> {
+        self.get_last(key.as_ref()).map(|v| v.value.clone())
     }
 
     /// `Err` if any value is missing its string.
-    pub fn get_string_multi(&self, key: &str) -> Result<Option<Vec<Vec<u8>>>, i32> {
-        let Some(values) = self.get_multi(key.as_bytes()) else { return Ok(None) };
+    pub fn get_string_multi(&self, key: impl AsRef<[u8]>) -> Result<Option<Vec<Vec<u8>>>, i32> {
+        let key = key.as_ref();
+        let Some(values) = self.get_multi(key) else { return Ok(None) };
         let strings: Option<Vec<_>> = values.iter().map(|v| v.value.clone()).collect();
-        strings.map(Some).ok_or_else(|| config_error_nonbool(key.as_bytes()))
+        strings.map(Some).ok_or_else(|| config_error_nonbool(key))
     }
 
-    pub fn get_string(&self, key: &str) -> Result<Option<Vec<u8>>, i32> {
-        match self.get_last(key.as_bytes()) {
+    pub fn get_string(&self, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>, i32> {
+        let key = key.as_ref();
+        match self.get_last(key) {
             None => Ok(None),
             Some(ConfigValue { value: Some(v), .. }) => Ok(Some(v.clone())),
-            Some(_) => Err(config_error_nonbool(key.as_bytes())),
+            Some(_) => Err(config_error_nonbool(key)),
         }
     }
 
@@ -1339,25 +1340,29 @@ impl ConfigSet {
         self.get_last(key).map(|v| git_config_int(key, v.value.as_deref(), &v.kvi))
     }
 
-    pub fn get_uint(&self, key: &str) -> Option<u32> {
-        self.get_last(key.as_bytes()).map(|v| git_config_uint(key.as_bytes(), v.value.as_deref(), &v.kvi))
+    pub fn get_uint(&self, key: impl AsRef<[u8]>) -> Option<u32> {
+        let key = key.as_ref();
+        self.get_last(key).map(|v| git_config_uint(key, v.value.as_deref(), &v.kvi))
     }
 
-    pub fn get_ulong(&self, key: &str) -> Option<u64> {
-        self.get_last(key.as_bytes()).map(|v| git_config_ulong(key.as_bytes(), v.value.as_deref(), &v.kvi))
+    pub fn get_ulong(&self, key: impl AsRef<[u8]>) -> Option<u64> {
+        let key = key.as_ref();
+        self.get_last(key).map(|v| git_config_ulong(key, v.value.as_deref(), &v.kvi))
     }
 
-    pub fn get_bool(&self, key: &str) -> Option<bool> {
-        self.get_last(key.as_bytes()).map(|v| git_config_bool(key.as_bytes(), v.value.as_deref()))
+    pub fn get_bool(&self, key: impl AsRef<[u8]>) -> Option<bool> {
+        let key = key.as_ref();
+        self.get_last(key).map(|v| git_config_bool(key, v.value.as_deref()))
     }
 
-    pub fn get_bool_or_int(&self, key: &str) -> Option<BoolOrInt> {
-        self.get_last(key.as_bytes()).map(|v| git_config_bool_or_int(key.as_bytes(), v.value.as_deref(), &v.kvi))
+    pub fn get_bool_or_int(&self, key: impl AsRef<[u8]>) -> Option<BoolOrInt> {
+        let key = key.as_ref();
+        self.get_last(key).map(|v| git_config_bool_or_int(key, v.value.as_deref(), &v.kvi))
     }
 
     /// `None` as well if the value is not a boolean.
-    pub fn get_maybe_bool(&self, key: &str) -> Option<bool> {
-        self.get_last(key.as_bytes()).and_then(|v| git_parse_maybe_bool(v.value.as_deref()))
+    pub fn get_maybe_bool(&self, key: impl AsRef<[u8]>) -> Option<bool> {
+        self.get_last(key.as_ref()).and_then(|v| git_parse_maybe_bool(v.value.as_deref()))
     }
 }
 
@@ -1521,28 +1526,29 @@ impl Repository {
         *self.config.borrow_mut() = None;
     }
 
-    pub fn config_has(&'static self, key: &str) -> bool {
-        self.config().get_last(key.as_bytes()).is_some()
+    pub fn config_has(&'static self, key: impl AsRef<[u8]>) -> bool {
+        self.config().get_last(key.as_ref()).is_some()
     }
 
-    pub fn config_get_value(&'static self, key: &str) -> Option<Option<Vec<u8>>> {
+    pub fn config_get_value(&'static self, key: impl AsRef<[u8]>) -> Option<Option<Vec<u8>>> {
         self.config().get_value(key)
     }
 
-    pub fn config_get_value_multi(&'static self, key: &str) -> Option<Vec<Option<Vec<u8>>>> {
-        self.config().get_multi(key.as_bytes()).map(|v| v.iter().map(|v| v.value.clone()).collect())
+    pub fn config_get_value_multi(&'static self, key: impl AsRef<[u8]>) -> Option<Vec<Option<Vec<u8>>>> {
+        self.config().get_multi(key.as_ref()).map(|v| v.iter().map(|v| v.value.clone()).collect())
     }
 
-    pub fn config_get_string_multi(&'static self, key: &str) -> Result<Option<Vec<Vec<u8>>>, i32> {
+    pub fn config_get_string_multi(&'static self, key: impl AsRef<[u8]>) -> Result<Option<Vec<Vec<u8>>>, i32> {
         self.config().get_string_multi(key)
     }
 
     /// Dies if the key has no value.
-    pub fn config_get_string(&'static self, key: &str) -> Option<Vec<u8>> {
-        self.config().get_string(key).unwrap_or_else(|_| git_die_config(self, key.as_bytes(), None))
+    pub fn config_get_string(&'static self, key: impl AsRef<[u8]>) -> Option<Vec<u8>> {
+        let key = key.as_ref();
+        self.config().get_string(key).unwrap_or_else(|_| git_die_config(self, key, None))
     }
 
-    pub fn config_get_string_tmp(&'static self, key: &str) -> Option<Vec<u8>> {
+    pub fn config_get_string_tmp(&'static self, key: impl AsRef<[u8]>) -> Option<Vec<u8>> {
         self.config_get_string(key)
     }
 
@@ -1550,48 +1556,50 @@ impl Repository {
         self.config().get_int(key)
     }
 
-    pub fn config_get_uint(&'static self, key: &str) -> Option<u32> {
+    pub fn config_get_uint(&'static self, key: impl AsRef<[u8]>) -> Option<u32> {
         self.config().get_uint(key)
     }
 
-    pub fn config_get_ulong(&'static self, key: &str) -> Option<u64> {
+    pub fn config_get_ulong(&'static self, key: impl AsRef<[u8]>) -> Option<u64> {
         self.config().get_ulong(key)
     }
 
-    pub fn config_get_bool(&'static self, key: &str) -> Option<bool> {
+    pub fn config_get_bool(&'static self, key: impl AsRef<[u8]>) -> Option<bool> {
         self.config().get_bool(key)
     }
 
-    pub fn config_get_bool_or_int(&'static self, key: &str) -> Option<BoolOrInt> {
+    pub fn config_get_bool_or_int(&'static self, key: impl AsRef<[u8]>) -> Option<BoolOrInt> {
         self.config().get_bool_or_int(key)
     }
 
-    pub fn config_get_maybe_bool(&'static self, key: &str) -> Option<bool> {
+    pub fn config_get_maybe_bool(&'static self, key: impl AsRef<[u8]>) -> Option<bool> {
         self.config().get_maybe_bool(key)
     }
 
-    pub fn config_get_pathname(&'static self, key: &str) -> Option<Vec<u8>> {
+    pub fn config_get_pathname(&'static self, key: impl AsRef<[u8]>) -> Option<Vec<u8>> {
+        let key = key.as_ref();
         let value = self.config_get_value(key)?;
         let mut dest = None;
-        if git_config_pathname(&mut dest, key.as_bytes(), value.as_deref()) < 0 {
-            git_die_config(self, key.as_bytes(), None);
+        if git_config_pathname(&mut dest, key, value.as_deref()) < 0 {
+            git_die_config(self, key, None);
         }
         dest
     }
 
-    pub fn config_get_expiry(&'static self, key: &str) -> Option<Vec<u8>> {
+    pub fn config_get_expiry(&'static self, key: impl AsRef<[u8]>) -> Option<Vec<u8>> {
+        let key = key.as_ref();
         let output = self.config_get_string(key)?;
         if output != b"now" {
             let now = crate::date::approxidate(b"now");
             if crate::date::approxidate(&output) >= now {
-                git_die_config(self, key.as_bytes(), Some(format_args!("Invalid {}: '{}'", key, b(&output))));
+                git_die_config(self, key, Some(format_args!("Invalid {}: '{}'", b(key), b(&output))));
             }
         }
         Some(output)
     }
 
     /// `None` if unset, `Some(None)` if the value cannot be parsed.
-    pub fn config_get_expiry_in_days(&'static self, key: &str, now: u64) -> Option<Option<u64>> {
+    pub fn config_get_expiry_in_days(&'static self, key: impl AsRef<[u8]>, now: u64) -> Option<Option<u64>> {
         let value = self.config_get_string_tmp(key)?;
         if let Some(days) = git_parse_int(&value) {
             return Some(Some(now.wrapping_sub((i64::from(days) * 86400) as u64)));

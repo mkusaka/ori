@@ -84,8 +84,8 @@ exec "{program}" "$@"
     return directory
 
 
-def run_one(script, impl_dir, lane, out, timeout, verbose, trace=False):
-    root = Path(tempfile.mkdtemp(prefix="o", dir=out / "tmp"))
+def run_one(script, impl_dir, lane, out, tmp, ports, timeout, verbose, trace=False):
+    root = Path(tempfile.mkdtemp(prefix="o", dir=tmp))
     keep = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR")
     env = {k: os.environ[k] for k in keep if k in os.environ}
     env.update(LANES[lane], TEST_OUTPUT_DIRECTORY=str(root), LANG="C", LC_ALL="C",
@@ -93,7 +93,7 @@ def run_one(script, impl_dir, lane, out, timeout, verbose, trace=False):
                GIT_TEST_EXT_CHAIN_LINT="0")
     # GIT_TEST_HTTPD and GIT_TEST_GIT_DAEMON stay unset: upstream then runs
     # those tests when a server is available and skips them otherwise.
-    port = 10000 * (1 + list(LANES).index(lane)) + int(re.match(r"t(\d+)", script)[1])
+    port = ports + int(re.match(r"t(\d+)", script)[1])
     env.update({name: str(port) for name in PORTS})
     tap = out / "tap" / (script[:-3] + ".tap")
     if trace:
@@ -136,6 +136,10 @@ def main():
     ap.add_argument("--label")
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--timeout", type=int, default=1800)
+    ap.add_argument("--tmp", type=Path,
+                    help="where the scripts run instead of below .work, such as /tmp/g; the socket of gpg-agent"
+                    " needs a path as short as this, or the GPG tests are skipped")
+    ap.add_argument("--ports", type=int, help="added to the number of a script for the port of its server")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--update", action="store_true",
                     help="keep the records of all other scripts; the binary must be the same")
@@ -151,8 +155,11 @@ def main():
     else:
         shutil.rmtree(out, ignore_errors=True)
     (out / "tap").mkdir(parents=True, exist_ok=True)
-    shutil.rmtree(out / "tmp", ignore_errors=True)
-    (out / "tmp").mkdir()
+    if not a.tmp:
+        shutil.rmtree(out / "tmp", ignore_errors=True)
+    tmp = a.tmp or out / "tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    ports = a.ports if a.ports is not None else 10000 * (1 + list(LANES).index(a.lane))
     impl = Path(a.ori_dir) if a.impl == "ori" else None
     if a.trace_subject:
         impl = make_tracer(UP, out / "tracer")
@@ -186,7 +193,7 @@ def main():
     totals = {}
     timing = {s: r["seconds"] for s, r in records.items()}
     with open(out / "results.jsonl.new", "w") as fh, cf.ThreadPoolExecutor(a.jobs) as ex:
-        futs = [ex.submit(run_one, s, impl, a.lane, out, a.timeout, a.verbose, a.trace_subject) for s in scripts]
+        futs = [ex.submit(run_one, s, impl, a.lane, out, tmp, ports, a.timeout, a.verbose, a.trace_subject) for s in scripts]
         for i, f in enumerate(cf.as_completed(futs), 1):
             r = f.result()
             records.pop(r["script"], None)
@@ -202,7 +209,8 @@ def main():
             fh.write(json.dumps(record, sort_keys=True) + "\n")
     (out / "results.jsonl.new").replace(out / "results.jsonl")
     (out / "timing.json").write_text(json.dumps(timing, sort_keys=True, indent=0))
-    shutil.rmtree(out / "tmp", ignore_errors=True)
+    if not a.tmp:
+        shutil.rmtree(tmp, ignore_errors=True)
     print(json.dumps(totals, sort_keys=True))
 
 

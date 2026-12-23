@@ -954,7 +954,7 @@ fn show_all(verbose: bool) -> i32 {
         let mut info = None;
         if let Some(url) = remote.url.borrow().first() {
             let mut buf = xstrfmt!("{} (fetch)", b(url));
-            let key = format!("remote.{}.partialclonefilter", b(&remote.name));
+            let key = xstrfmt!("remote.{}.partialclonefilter", b(&remote.name));
             if let Some(filter) = the_repository().config_get_string_tmp(&key) {
                 addf!(buf, " [{}]", b(&filter));
             }

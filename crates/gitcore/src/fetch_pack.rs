@@ -852,6 +852,7 @@ pub fn negotiate_using_fetch(
     let mut last_iteration = false;
     let mut negotiation_round = 0;
     let mut min_generation = GENERATION_NUMBER_INFINITY;
+    let mut common_oid = repo.hash_algo().null_oid();
 
     let mut negotiator = fetch_negotiator_init(repo);
     mark_tips(&mut *negotiator, negotiation_restrict_tips);
@@ -890,7 +891,7 @@ pub fn negotiate_using_fetch(
         // Process ACKs/NAKs
         let mut received_ready = false;
         v2::process_section_header(&mut reader, "acknowledgments");
-        while let Some(common_oid) = v2::process_ack(&mut *negotiator, &mut reader, &mut received_ready) {
+        while v2::process_ack(&mut *negotiator, &mut reader, &mut common_oid, &mut received_ready) {
             if let Some(commit) = lookup_commit(repo, &common_oid) {
                 commit.parse_or_die();
                 commit.obj().set_flags(COMMON);
