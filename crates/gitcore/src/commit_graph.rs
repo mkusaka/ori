@@ -41,6 +41,7 @@ use crate::refs::get_main_ref_store;
 use crate::replace_object::{prepare_replace_object, replace_refs_enabled};
 use crate::repository::Repository;
 use crate::shallow::is_repository_shallow;
+use crate::strbuf::until_nul;
 use crate::string_list::StringList;
 use crate::tempfile::mks_tempfile_sm;
 use crate::trace2;
@@ -484,7 +485,7 @@ pub fn load_commit_graph_chain_fd_st(odb: &'static Odb, fd: i32, st: &Stat) -> (
     let mut chain = vec![0; st.st_size as usize];
     let len = read_in_full(fd, &mut chain).max(0) as usize;
     close(fd);
-    let lines = chain[..len].split_inclusive(|&c| c == b'\n').map(|l| l.strip_suffix(b"\n").unwrap_or(l));
+    let lines = chain[..len].split_inclusive(|&c| c == b'\n').map(|l| until_nul(l.strip_suffix(b"\n").unwrap_or(l)));
 
     let mut graph_chain = None;
     let mut oids = Vec::new();
@@ -815,7 +816,7 @@ pub struct CommitGraphWriteOptions<'a> {
     pub size_multiple: i32,
     pub max_commits: i32,
     /// Graph files that are not newer are removed; 0 means now.
-    pub expire_time: i64,
+    pub expire_time: u64,
     pub split_flags: CommitGraphSplit,
     /// Negative for no limit.
     pub max_new_filters: i32,
@@ -1058,7 +1059,8 @@ fn compute_generation_from_max(c: CommitRef, max_gen: u64, generation_version: i
         1 => max_gen.min(GENERATION_NUMBER_V1_MAX - 1) + 1,
         // corrected commit date
         2 if c.date() > max_gen => c.date(),
-        2 => max_gen + 1,
+        // 0 if the date of an ancestor is the largest number
+        2 => max_gen.wrapping_add(1),
         _ => BUG!("attempting unimplemented version"),
     }
 }
@@ -1094,7 +1096,11 @@ fn compute_reachable_generation_numbers(
                 Some(parent) => list.push(parent),
                 None => {
                     list.pop();
-                    set_generation(current, compute_generation_from_max(current, max_gen, generation_version));
+                    let generation = compute_generation_from_max(current, max_gen, generation_version);
+                    set_generation(current, generation);
+                    if generation == GENERATION_NUMBER_ZERO && !list.is_empty() {
+                        die!("generation number overflow at commit {}", current.object.oid);
+                    }
                 }
             }
         }
@@ -1312,7 +1318,7 @@ impl WriteContext<'_> {
     }
 
     fn fill_oids_from_commits(&mut self, commits: &OidSet) {
-        for oid in commits {
+        for oid in commits.iter() {
             self.oids.append(*oid);
         }
     }
@@ -1595,7 +1601,7 @@ impl WriteContext<'_> {
     }
 
     fn expire_commit_graphs(&mut self) {
-        let expire_time = if self.opts.expire_time != 0 { self.opts.expire_time } else { now() };
+        let expire_time = if self.opts.expire_time != 0 { self.opts.expire_time } else { now() as u64 };
         if !self.split() {
             unlink(&get_commit_graph_chain_filename(&self.dir));
             self.commit_graph_filenames_after.clear();
@@ -1603,7 +1609,7 @@ impl WriteContext<'_> {
         let path = [&self.dir[..], b"/info/commit-graphs"].concat();
         for de in read_dir(&path).into_iter().flatten() {
             let path = [&path[..], b"/", &de.name].concat();
-            if stat(&path).is_some_and(|st| st.st_mtime <= expire_time)
+            if stat(&path).is_some_and(|st| st.st_mtime as u64 <= expire_time)
                 && path.ends_with(b".graph")
                 && !self.commit_graph_filenames_after.contains(&path)
             {
@@ -1884,8 +1890,13 @@ fn verify_one_commit_graph(g: &CommitGraph, progress: &mut Option<Progress>, see
             max_generation -= 1;
         }
         let generation = commit_graph_generation(graph_commit);
-        if generation < max_generation + 1 {
-            graph_report!("commit-graph generation for commit {} is {} < {}", cur_oid, generation, max_generation + 1);
+        if generation < max_generation.wrapping_add(1) {
+            graph_report!(
+                "commit-graph generation for commit {} is {} < {}",
+                cur_oid,
+                generation,
+                max_generation.wrapping_add(1)
+            );
         }
         if graph_commit.date() != odb_commit.date() {
             graph_report!(

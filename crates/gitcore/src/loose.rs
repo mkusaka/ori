@@ -5,13 +5,12 @@ use crate::hash::{HashAlgo, ObjectId};
 use crate::hex::parse_oid_hex;
 use crate::lockfile::{LOCK_DIE_ON_ERROR, LockFile};
 use crate::odb::source_loose::OdbSourceLoose;
+use crate::oidset::KhashMap;
 use crate::path::adjust_shared_perm;
 use crate::repository::Repository;
 use crate::strbuf;
 use crate::usage::{b, errno};
 use crate::wrapper::{close, fopen_read, fstat, open, write_in_full};
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 
 const LOOSE_OBJECT_HEADER: &[u8] = b"# loose-object-idx\n";
 const LOOSE_OBJECT_IDX_LOCK_TIMEOUT_MS: i64 = 1000;
@@ -19,8 +18,8 @@ const LOOSE_OBJECT_IDX_LOCK_TIMEOUT_MS: i64 = 1000;
 /// `struct loose_object_map`
 #[derive(Default)]
 pub struct LooseObjectMap {
-    to_compat: HashMap<ObjectId, ObjectId>,
-    to_storage: HashMap<ObjectId, ObjectId>,
+    to_compat: KhashMap<ObjectId>,
+    to_storage: KhashMap<ObjectId>,
 }
 
 fn should_use_loose_object_map(repo: &Repository) -> bool {
@@ -30,14 +29,7 @@ fn should_use_loose_object_map(repo: &Repository) -> bool {
 impl LooseObjectMap {
     /// `insert_loose_map()`: false if both directions were known.
     fn insert(&mut self, oid: &ObjectId, compat_oid: &ObjectId) -> bool {
-        let mut inserted = false;
-        for (map, key, value) in [(&mut self.to_compat, oid, compat_oid), (&mut self.to_storage, compat_oid, oid)] {
-            if let Entry::Vacant(e) = map.entry(*key) {
-                e.insert(*value);
-                inserted = true;
-            }
-        }
-        inserted
+        self.to_compat.insert(*oid, *compat_oid) | self.to_storage.insert(*compat_oid, *oid)
     }
 
     /// `loose_object_map_read()`: calls `f` for each pair of names; false on
@@ -60,15 +52,13 @@ impl LooseObjectMap {
         !fp.error()
     }
 
-    /// `loose_object_map_write()`: sorted, unlike upstream, whose order depends
-    /// on its hash table.
+    /// `loose_object_map_write()`
     fn write(&self, repo: &Repository, fd: i32) -> bool {
         let algo = repo.hash_algo();
-        let mut entries: Vec<_> = self.to_compat.iter().collect();
-        entries.retain(|(oid, _)| *oid != algo.empty_tree() && *oid != algo.empty_blob());
-        entries.sort_unstable();
+        let mut entries =
+            self.to_compat.iter().filter(|(oid, _)| ![algo.empty_tree(), algo.empty_blob()].contains(oid));
         write_in_full(fd, LOOSE_OBJECT_HEADER)
-            && entries.iter().all(|(oid, compat_oid)| write_in_full(fd, &xstrfmt!("{} {}\n", oid, compat_oid)))
+            && entries.all(|(oid, compat_oid)| write_in_full(fd, &xstrfmt!("{} {}\n", oid, compat_oid)))
     }
 }
 

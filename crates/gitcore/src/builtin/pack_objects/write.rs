@@ -528,7 +528,9 @@ impl Packer {
 
         let mut cur = offset;
         let (ty, size) = p.unpack_object_header(cursor, &mut cur);
-        assert!(ty >= 0);
+        if ty == OBJ_BAD {
+            die!("the header of the object at offset {} in pack {} is invalid", offset, b(&p.pack_name));
+        }
 
         if ty == OBJ_OFS_DELTA {
             let Some(base_offset) = p.get_delta_base(cursor, &mut cur, ty, offset) else {
@@ -667,10 +669,7 @@ impl Packer {
     }
 
     pub(super) fn write_excluded_by_configs(&self) {
-        // In C, these are in no particular order.
-        let mut oids: Vec<_> = self.excluded_by_config.iter().collect();
-        oids.sort();
-        for oid in oids {
+        for oid in self.excluded_by_config.iter() {
             let Some((pack_hash_hex, uri)) = self.opt.configured_exclusions.get(oid) else {
                 BUG!("configured exclusion wasn't configured");
             };

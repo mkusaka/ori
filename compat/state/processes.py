@@ -17,6 +17,8 @@ class Process:
     signals: list = field(default_factory=list)
     children: list = field(default_factory=list)
     test: int = 0
+    start: int = 0
+    last: int = 0  # the time of its last record
     script: object = None  # the script that became this program with exec
 
 
@@ -33,6 +35,10 @@ def records(data):
 
 def strings(payload):
     return [s.decode("utf-8", "surrogateescape") for s in payload.split(b"\0")[:-1]]
+
+
+def overlap(p, q):
+    return p.start <= q.last and q.start <= p.last
 
 
 def ended(status):
@@ -56,6 +62,7 @@ def read(data, ends):
 
     def add(process, parents, position):
         process.test = bisect.bisect_right(ends, position) + 1
+        process.start = process.last = time
         # Nobody records the end of a process that a shell started. A child that starts
         # one second after its exit() belongs to a shell with the same process id.
         siblings = next((live[pid].children for pid in parents
@@ -67,6 +74,8 @@ def read(data, ends):
 
     for position, kind, pid, a, b, time, payload in records(data):
         current = live.get(pid)
+        if current and pid not in exits:
+            current.last = time
         if kind == "A":
             ancestors[pid] = struct.unpack(f"<{len(payload) // 4}i", payload)
         elif kind == "S":

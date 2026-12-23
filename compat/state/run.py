@@ -12,7 +12,7 @@ run up to two more times. No later run removes a difference; the differences of 
 pairs are counted, and the later runs only give them a class (differences() in
 compare.py). For those without an explanation upstream runs twice more with the clock
 forced in the tests concerned: once each program starts in a second of its own, once
-the test starts with a second.
+each ends with a second, so that what follows happens in the same one.
 
 Everything is kept below .work/state/<label>/<lane>/<script>/<run>/; compare.py
 evaluates it. <label>/build.json has the version and the SHA-256 of all programs and
@@ -55,7 +55,7 @@ class Recorder(threading.Thread):
         self.pipe, self.log, self.out = pipe, log, out
         self.snapshots = snapshot.Snapshots(trash, store, int(time.time()) - 1)
         self.failure = None
-        self.clock, self.tests, self.tick = clock, tests, Path(f"{log}.tick")
+        self.clock, self.tests, self.tick = clock, tests, Path(f"{log}.{clock}")
         self.before(1)
         os.mkfifo(pipe)
         os.mkfifo(f"{pipe}.reply")
@@ -64,10 +64,10 @@ class Recorder(threading.Thread):
         """Forces the clock for the tests whose differences may depend on it. Git compares times
         in seconds, e.g. that of a file with that of the index."""
         self.tick.unlink(missing_ok=True)
-        if test in self.tests and self.clock == "tick":
+        if self.clock and test in self.tests:
             self.tick.touch()  # observe.c looks for it
-        elif test in self.tests and self.clock == "start":
-            time.sleep(1 - time.time() % 1)
+            if self.clock == "tock":
+                time.sleep(1 - time.time() % 1)
 
     def run(self):
         with open(self.out, "w") as out:
@@ -162,8 +162,8 @@ def run_script(script, base, lane, timeout):
         if not compare.is_open(compare.differences(out)):
             break
     tests = {int(d[1]) for d in compare.differences(out) if d[-1] in compare.UNEXPLAINED and d[1].isdigit()}
-    for name in compare.CLOCK if tests else ():
-        run_one(script, base / "programs/upstream", lane, directory, out / name, 5 * timeout, name.split("-")[1], tests)
+    for clock in compare.CLOCK if tests else ():
+        run_one(script, base / "programs/upstream", lane, directory, out / ("upstream" + clock), 5 * timeout, clock[1:], tests)
     (out / "done").touch()
     return script, compare.differences(out)
 

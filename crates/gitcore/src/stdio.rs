@@ -57,6 +57,14 @@ impl Stream {
         }
     }
 
+    /// `fseek(fp, 0, SEEK_SET)` of a stream that has only been read.
+    pub fn rewind(&mut self) -> bool {
+        self.rbuf.clear();
+        (self.rpos, self.eof) = (0, false);
+        // SAFETY: lseek has no memory effects.
+        unsafe { libc::lseek(self.fd, 0, libc::SEEK_SET) == 0 }
+    }
+
     pub fn fd(&self) -> i32 {
         self.fd
     }

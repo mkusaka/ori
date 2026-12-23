@@ -219,6 +219,7 @@ echo pack-x.idx | git commit-graph write --stdin-packs
 ~/up rev-parse HEAD~3 | git commit-graph write --stdin-commits --split; git commit-graph write --reachable --split=no-merge; git commit-graph verify; git commit-graph verify --shallow
 ~/up rev-parse HEAD~3 | git commit-graph write --stdin-commits --split; git commit-graph write --reachable --split=replace; git commit-graph verify
 ~/up rev-parse HEAD~3 | git commit-graph write --stdin-commits --split; git commit-graph write --reachable --split --size-multiple=1 --max-commits=1 --expire-time=2090-01-01
+git commit-graph write --reachable --split; for t in now all never 1.second.ago; do git commit-graph write --reachable --split=replace --expire-time=$t; ls .git/objects/info/commit-graphs | wc -l; done
 git commit-graph write --split=x
 git commit-graph write --no-split
 git commit-graph write --reachable --expire-time=garbage

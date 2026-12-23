@@ -728,7 +728,7 @@ impl ConfigSource<'_> {
         // C strings end at the first NUL.
         let cut = |v: &[u8]| v.iter().position(|&c| c == 0).unwrap_or(v.len());
         let value = has_value.then(|| &self.value[..cut(&self.value)]);
-        let ret = f(&self.var, value, kvi);
+        let ret = f(&self.var[..cut(&self.var)], value, kvi);
         if ret >= 0 {
             self.linenr += 1;
         }
@@ -1137,8 +1137,9 @@ pub fn git_config_perm(var: &[u8], value: Option<&[u8]>) -> i32 {
 // Reading the usual files.
 
 pub fn git_system_config() -> Vec<u8> {
-    let path = getenv("GIT_CONFIG_SYSTEM").unwrap_or_else(|| system_path(b"etc/gitconfig"));
-    normalize_path(&path).unwrap_or(path)
+    let mut path = getenv("GIT_CONFIG_SYSTEM").unwrap_or_else(|| system_path(b"etc/gitconfig"));
+    normalize_path_in_place(&mut path);
+    path
 }
 
 /// The user's and the XDG configuration file.

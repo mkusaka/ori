@@ -543,7 +543,7 @@ impl DaemonState {
     }
 
     /// The path in the working directory of a path in it; `None` for the working
-    /// directory itself, which clients are not told about.
+    /// directory itself.
     pub fn workdir_path<'a>(&self, path: &'a [u8]) -> Option<&'a [u8]> {
         path.get(self.path_worktree_watch.len() + 1..).filter(|rel| !rel.is_empty())
     }

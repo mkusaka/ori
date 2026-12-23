@@ -96,3 +96,4 @@ cd packed && f=$(ls .git/objects/pack/*.pack) && chmod +w $f && printf xxxx | dd
 cd packed && f=$(ls .git/objects/pack/*.idx) && chmod +w $f && printf xxxx | dd of=$f bs=1 seek=1100 conv=notrunc 2>/dev/null; git fsck --no-references
 cd packed && rm .git/objects/pack/*.idx; git fsck --no-references
 printf garbage >.git/refs/heads/bad; git fsck
+for i in 1 2 3 4 5 6 7 8 9; do printf '[submodule "../%s"]\n\turl = -%s\n' $i $i >.gitmodules; git add .gitmodules; git commit -qm $i; done; git fsck; git rm -q --cached .gitmodules; git commit -qm x; for r in 2 4 6; do o=$(git rev-parse HEAD~$r:.gitmodules); rm -f .git/objects/$(echo $o | cut -c1-2)/$(echo $o | cut -c3-); done; git fsck

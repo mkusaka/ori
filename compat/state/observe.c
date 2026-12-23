@@ -204,8 +204,26 @@ static pid_t my_waitpid(pid_t pid, int *status, int options)
 }
 INTERPOSE(my_waitpid, waitpid)
 
+/* Waits for the next second if the file exists, see Recorder in run.py. */
+static void next_second(const char *suffix)
+{
+	char name[PATH_MAX + 8];
+	struct timespec now;
+	int saved = errno;
+
+	snprintf(name, sizeof(name), "%s%s", logfile, suffix);
+	if (*logfile && !access(name, F_OK)) {
+		clock_gettime(CLOCK_REALTIME, &now);
+		now.tv_sec = 0;
+		now.tv_nsec = 999999999 - now.tv_nsec;
+		nanosleep(&now, NULL);
+	}
+	errno = saved;
+}
+
 __attribute__((noreturn)) static void my_exit(int status)
 {
+	next_second(".tock");
 	record('E', status & 0xff, 0, NULL, 0);
 	exit(status);
 }
@@ -213,6 +231,7 @@ INTERPOSE(my_exit, exit)
 
 __attribute__((noreturn)) static void my__exit(int status)
 {
+	next_second(".tock");
 	record('E', status & 0xff, 1, NULL, 0);
 	_exit(status);
 }
@@ -244,7 +263,7 @@ __attribute__((constructor)) static void start(int argc, char *const *argv, char
 {
 	const char *name = getenv("ORI_OBSERVE");
 	int saved = errno;
-	char cwd[PATH_MAX], tick[PATH_MAX + 5];
+	char cwd[PATH_MAX];
 	int32_t up[24];
 	int n = 0;
 	struct proc_bsdinfo info;
@@ -259,16 +278,7 @@ __attribute__((constructor)) static void start(int argc, char *const *argv, char
 		if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info))
 			break;
 	}
-	/* See run.py: every program starts in a second of its own. */
-	snprintf(tick, sizeof(tick), "%s.tick", name);
-	if (!access(tick, F_OK)) {
-		struct timespec now;
-
-		clock_gettime(CLOCK_REALTIME, &now);
-		now.tv_sec = 0;
-		now.tv_nsec = 999999999 - now.tv_nsec;
-		nanosleep(&now, NULL);
-	}
+	next_second(".tick");
 	record('A', 0, 0, up, n * sizeof(*up));
 	if (!getcwd(cwd, sizeof(cwd)))
 		strcpy(cwd, "?");

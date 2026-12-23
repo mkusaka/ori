@@ -243,8 +243,9 @@ fn log_update(split: &IdentSplit<'_>, message: &[u8], opts: &WriteOptions) -> Lo
     LogUpdate {
         name: split.name.to_vec(),
         email: split.mail.to_vec(),
-        time: strtoumax(date, 10).0,
-        tz_offset: tz_to_minutes(sign * strtoumax(digits, 10).0 as i32) as i16,
+        // atol() and atoi()
+        time: strtoumax(date, 10).0.min(i64::MAX as u64),
+        tz_offset: tz_to_minutes((strtoumax(digits, 10).0 as i32).wrapping_mul(sign)) as i16,
         message: Some(message[..message.len().min(opts.block_size as usize / 2)].to_vec()),
         ..Default::default()
     }
@@ -881,7 +882,10 @@ impl ReftableRefStore {
                 iter.iter = it;
                 iter.seek(prefix, REF_ITERATOR_SEEK_SET_PREFIX);
             }
-            Err(e) => iter.state = Err(e),
+            Err(e) => {
+                iter.iter = RecordIterator::failed(e);
+                iter.state = Err(e);
+            }
         }
         iter
     }
@@ -1036,9 +1040,9 @@ impl ReftableRefStore {
         let mut iter = self.ref_iterator_for_stack(refs, backend, b"", &[], 0);
         let mut ref_ = RefRecord::default();
         loop {
-            // C does not look at the state, and misses that it cannot read the
-            // first record.
-            match iter.state.and_then(|_| iter.iter.next_ref(&mut ref_)) {
+            // This does not look at the state, so it misses the tables from the
+            // one on whose first record cannot be read.
+            match iter.iter.next_ref(&mut ref_) {
                 Ok(true) => {}
                 Ok(false) => return if errors != 0 { -1 } else { 0 },
                 Err(_) => {

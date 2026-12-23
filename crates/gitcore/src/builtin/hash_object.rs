@@ -49,8 +49,8 @@ fn hash_stdin_paths(type_: &[u8], no_filters: bool, flags: u32) {
     while strbuf::getline(&mut buf, &mut stdin()) {
         let line = c_str(&buf);
         let unquoted = line.starts_with(b"\"").then(|| match unquote_c_style(line) {
-            Some((unquoted, b"")) => unquoted,
-            _ => die!("line is badly quoted"),
+            Some((unquoted, _)) => unquoted,
+            None => die!("line is badly quoted"),
         });
         let path = c_str(unquoted.as_deref().unwrap_or(line));
         hash_object(path, type_, (!no_filters).then_some(path), flags);

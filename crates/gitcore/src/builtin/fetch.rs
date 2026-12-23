@@ -22,7 +22,7 @@ use crate::list_objects_filter_options::{
 use crate::object_name::{repo_find_unique_abbrev, repo_get_oid};
 use crate::odb::{ODB_HAS_OBJECT_FETCH_PROMISOR, ODB_HAS_OBJECT_RECHECK_PACKED};
 use crate::oid_array::OidArray;
-use crate::oidset::{OidSet, khash_order};
+use crate::oidset::OidSet;
 use crate::pager::term_columns;
 use crate::parse_options::*;
 use crate::parse_options_cb::{opt_force, opt_ipversion, opt_string_list, opt_verbosity};
@@ -1638,7 +1638,7 @@ impl Fetch {
             argv.push(b"--end-of-options".to_vec());
             let opts = RunProcessParallelOpts {
                 tr2_category: Some("fetch"),
-                tr2_label: Some("parallel/fetch"),
+                tr2_label: Some(b"parallel/fetch"),
                 processes: max_children as usize,
                 ungroup: false,
             };
@@ -1757,7 +1757,7 @@ impl Fetch {
         }
         let result = transport.fetch_refs(&[]);
         let acked_commits = transport.smart_options().and_then(|options| options.acked_commits.take());
-        for oid in khash_order(&acked_commits.unwrap_or_default()) {
+        for oid in acked_commits.unwrap_or_default().iter() {
             printf!("{}\n", oid);
         }
         result

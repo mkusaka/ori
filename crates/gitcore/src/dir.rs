@@ -71,7 +71,6 @@ impl Iterator for Dir {
     type Item = DirEntry;
     fn next(&mut self) -> Option<DirEntry> {
         loop {
-            crate::usage::set_errno(0);
             // SAFETY: the stream is open; the entry is copied before the next
             // call, and its name is NUL-terminated.
             let entry = unsafe {

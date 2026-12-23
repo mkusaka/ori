@@ -1,16 +1,35 @@
-# Differences between upstream and ori that were examined and are none in behaviour.
+# Differences between upstream and ori that were examined.
 # script	kind	where	lines	class	reason
-# script is a glob, where a regular expression for the whole command or path. lines is
-# one for whole lines: the rule applies if the rest is equal; "*" applies to everything.
-# class is environment or display. What no rule matches is open or behaviour.
-*	*	.*	(built from commit: |compiler info: |gettext: |libcurl: |OpenSSL: |SHA-1: |SHA-256: |no commit associated ).*	environment	git version --build-options names the libraries of the build, also in reports of git bugreport and git diagnose
-*	stdout	git --exec-path	*	environment	upstream has its prefix compiled in; ori finds it from its own place
-*	stdout	git var GIT_(ATTR|CONFIG)_SYSTEM	*	environment	below the prefix of the installation
+# script is a glob; kind is a regular expression, or * for all with text; where is a regular
+# expression for the whole command or path. lines is one for whole lines: the rule applies if
+# the rest is equal. "*" applies to everything, "order" if both have the same lines,
+# "words <regular expression>" if only such words are missing or additional, in any place.
+# The classes:
+#   environment, display  no difference in behaviour
+#   implementation        a difference of the port without an effect that anybody sees
+#   proven                upstream alone gives both results, see proofs.py
+#   finding               a real difference; it stays in the list of the summary
+# What no rule matches is open.
+*	*	.*	(built from commit: [0-9a-f]{40}|compiler info: .*|OpenSSL: .*|SHA-1: .*|SHA-256: .*|no commit associated with this build)	environment	git version --build-options names the libraries of the build, also in reports of git bugreport and git diagnose
+*	*	.*	(gettext: enabled|libcurl: [\d.]+)	finding	missing in builds before f2871ea; to be removed with the next build
+*	stdout	git --exec-path	/.*/(upstream-install|git)/libexec/git-core	environment	upstream has its prefix compiled in; ori finds it from its own place
+*	stdout	git var GIT_(ATTR|CONFIG)_SYSTEM	/.*/(upstream-install|git)/etc/git(attributes|config)	environment	below the prefix of the installation
 *	*	.*	trace: resolved executable (path|dir).*	environment	as upstream built with RUNTIME_PREFIX
 t0014-*	state	actual\.raw|output	trace: resolved executable (path|dir).*|   cvsserver	environment	the traces of the build with RUNTIME_PREFIX; git help -a, see below
 *	stdout	git help -a.*	   cvsserver	environment	not installed with ori, so that the one of another installation in $PATH is listed
-*	stdout	git help -a --no-verbose	*	environment	lists the installed programs; those out of scope (archimport, cvs*, gui, citool, p4, svn) are missing, and nothing else
+*	stdout	git help -a --no-verbose	words available|git|commands|in|'.*'|archimport|citool|cvsexportcommit|cvsimport|cvsserver|gui|gui--askpass|gui--askyesno|p4|svn|scalar	environment	lists the installed programs; those out of scope (archimport, cvs*, gui, citool, p4, svn) are missing, and nothing else
 *	state	(.*/)?gpghome/.*	*	environment	written by GnuPG, with the times of the import
 t0092-*	stdout	git diagnose .*	Available space on '.*': [\d.]+ GiB \(mount flags 0x0\)	environment	the free space changes all the time
 *	stdout	.*> git checkout--worker	*	environment	the answers to the same program, in which upstream sends C structures with stat data; the results are in the index
 *	stderr	.*git .*fast-import.*	(Memory total| +pools| +objects): +\d+ KiB	display	the sizes of the allocation pools and structures of upstream, see docs/known-differences.md
+*	stdout	git --(man|html|info)-path	/.*/(upstream-install|git)/share/(man|doc/git-doc|info)	environment	below the prefix of the installation
+*	std(out|err)	.*> git credential-cache--daemon .*	warning: not storing ephemeral credential	implementation	goes to /dev/null, which is on descriptor 1 after freopen() of macOS in upstream, with 2 closed, and on 2 in ori, with 1 closed. Both are off the pipes of the caller, who sees their end while the daemon runs; 0 and 3 are the same (seen with lsof)
+t0204-*	tap|state|stdout	line \d+|actual|git init repo	*	finding	translations are missing in builds before cadb4c5; to be removed with the next build
+t0021-*	state	\.git/index	100644 cf7711b63209d0dbc2d030f7fe3513745a9880e4 0 big\tstat file size (0|131073) valid 0 extended 0 flags 0000 length 3	proven	proofs.py big: size 0 if the index was written in the second of the file
+t0021-*	state	\.git/index	100644 ec932cccb47c0e03981d9c1c58aba68b439a0f10 0 test\.t\tstat file(-ctime-mtime)? size (0|57) valid 0 extended 0 flags 0000 length 6	proven	proofs.py rewritten: size 0 if the file was written again in the second of its checkout
+t0021-*	started	git add expanded-keywords expanded-keywords-crlf > rot13\.sh	*	proven	proofs.py rewritten: the filter runs to find that out
+t0411-*	state	err	order	proven	proofs.py orders: two processes write to it
+*	state	(.*/)?objects/info/packs	order	implementation	new packs are in the order of the addresses of their structures in upstream (compare_info() in server-info.c), in that of the list of packs in ori; readers try each of them
+t0410-*	state	pc-quiet-trace	\{"event":"(child_start|data|child_exit)","sid":"<0>","thread":"(main|th\d+:unknown)",.*(\["git","-c","fetch\.negotiationAlgorithm=noop","fetch","origin",.*|"key":"fetch_count","value":"1"|"child_id":0,"pid":"<pid>","code":0,"t_rel":"<time>")\}?	implementation	git grep reads objects, and so fetches missing ones, in a worker thread in upstream and in the main thread in ori; the fetch is the same
+*	program	(.* > )?git-(difftool--helper|filter-branch|instaweb|merge-octopus|merge-one-file|merge-resolve|mergetool|quiltimport|request-pull|send-email|submodule|web--browse)( .*)?	*	environment	a script in upstream, which cannot be observed itself, and a program in ori
+t0052-*	state	actual	order	proven	seven threads write to it; the order differs between runs of upstream, too
