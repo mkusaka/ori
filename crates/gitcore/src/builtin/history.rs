@@ -1,6 +1,7 @@
 //! `git history`. Ported from builtin/history.c.
 
 use super::replay::apply_ref_updates;
+use crate::add_patch::{ADD_P_DISALLOW_EDIT, InteractiveOptions, run_add_p_index};
 use crate::advice::Advice;
 use crate::alloc::{CommitRef, TreeRef};
 use crate::color::GitColorbool;
@@ -527,11 +528,6 @@ fn write_ondisk_index(repo: &'static Repository, oid: &ObjectId, path: &[u8]) ->
     0
 }
 
-/// `run_add_p_index()` of add-patch.c, which another branch ports.
-fn run_add_p_index(_index: &Rc<IndexState>, _index_file: &[u8], _revision: &[u8], _ps: &Pathspec) -> i32 {
-    die!("not ported: git history split (add-patch.c)")
-}
-
 /// Constructs the tree of the first commit in a temporary index. This is done
 /// by taking the original commit parent's tree and selectively patching changes
 /// from the diff between that parent and its child.
@@ -549,7 +545,9 @@ fn split_tree(
     index.read_from(index_file, repo.git_dir());
 
     let original_commit_oid = original.object.oid.to_string();
-    if run_add_p_index(&index, index_file, original_commit_oid.as_bytes(), pathspec) < 0 {
+    let opts = InteractiveOptions::default();
+    let revision = original_commit_oid.as_bytes();
+    if run_add_p_index(repo, index.clone(), index_file, &opts, revision, pathspec, ADD_P_DISALLOW_EDIT) < 0 {
         return None;
     }
 
