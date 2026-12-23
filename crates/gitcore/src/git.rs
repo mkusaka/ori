@@ -551,14 +551,6 @@ fn get_builtin(s: &[u8]) -> Option<&'static CmdStruct> {
     COMMANDS.iter().find(|p| p.cmd.as_bytes() == s)
 }
 
-/// Calls the function of another builtin command.
-pub fn call_builtin(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: &'static Repository) -> i32 {
-    let Some(func) = get_builtin(&args[0]).and_then(|p| p.func) else {
-        die!("not ported: git {}", b(&args[0]));
-    };
-    func(args, prefix, Some(repo))
-}
-
 pub fn is_builtin(s: &[u8]) -> bool {
     get_builtin(s).is_some()
 }

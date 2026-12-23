@@ -383,9 +383,9 @@ builtin/rerere.c	gitcore::builtin::rerere	ported
 checkout.c	gitcore::checkout	ported
 builtin/checkout.c	gitcore::builtin::checkout	ported
 builtin/reset.c	gitcore::builtin::reset	ported
-add-patch.c	gitcore::add_patch	ported (not compared with upstream completely yet)
-add-interactive.c	gitcore::add_interactive	ported (not compared with upstream completely yet)
-builtin/stash.c	gitcore::builtin::stash	ported (not compared with upstream completely yet)
+add-patch.c	gitcore::add_patch	ported
+add-interactive.c	gitcore::add_interactive	ported
+builtin/stash.c	gitcore::builtin::stash	ported
 builtin/repack.c	gitcore::builtin::repack	ported
 builtin/gc.c	gitcore::builtin::gc, gitcore::builtin::gc::schedule	ported
 builtin/bundle.c	gitcore::builtin::bundle	ported
