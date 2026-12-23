@@ -16,6 +16,8 @@ cp -R "$upstream/templates/blt/." "$prefix/share/git-core/templates/"
 for name in git-upload-pack git-receive-pack git-upload-archive; do
 	ln -f "$prefix/bin/git" "$prefix/bin/$name"
 done
+# This one is a script in upstream, so it is not in the list of builtins.
+ln -f "$prefix/bin/git" "$prefix/libexec/git-core/git-submodule"
 "$prefix/bin/git" --list-cmds=builtins | while read -r name; do
 	ln -f "$prefix/bin/git" "$prefix/libexec/git-core/git-$name"
 done

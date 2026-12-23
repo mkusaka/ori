@@ -9,8 +9,8 @@ use crate::builtin::{
     ls_files, ls_tree, mailinfo, mailsplit, merge_base, merge_file, merge_index, merge_recursive, merge_tree, mktag,
     mktree, multi_pack_index, mv, name_rev, notes, pack_objects, pack_redundant, pack_refs, patch_id, prune,
     prune_packed, read_tree, reflog, refs, replace, rerere, rev_list, rev_parse, rm, shortlog, show_index, show_ref,
-    stripspace, symbolic_ref, tag, unpack_file, unpack_objects, update_index, update_ref, update_server_info,
-    url_parse, var, verify_commit, verify_pack, verify_tag, write_tree,
+    stripspace, submodule, submodule_helper, symbolic_ref, tag, unpack_file, unpack_objects, update_index, update_ref,
+    update_server_info, url_parse, var, verify_commit, verify_pack, verify_tag, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -40,6 +40,8 @@ const DELAY_PAGER_CONFIG: u32 = 1 << 4;
 /// parse-options is not used
 const NO_PARSEOPT: u32 = 1 << 5;
 const DEPRECATED: u32 = 1 << 6;
+/// a script in C, so it is not listed as a builtin
+const SCRIPT: u32 = 1 << 7;
 
 /// A command: the arguments with the command name first, the prefix, and the
 /// repository if there is one.
@@ -520,7 +522,8 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("stash", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("status", Some(commit::cmd_status), RUN_SETUP | NEED_WORK_TREE),
     cmd("stripspace", Some(stripspace::cmd_stripspace), 0),
-    cmd("submodule--helper", None, RUN_SETUP),
+    cmd("submodule", Some(submodule::cmd_submodule), SCRIPT),
+    cmd("submodule--helper", Some(submodule_helper::cmd_submodule_helper), RUN_SETUP),
     cmd("switch", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("symbolic-ref", Some(symbolic_ref::cmd_symbolic_ref), RUN_SETUP),
     cmd("tag", Some(tag::cmd_tag), RUN_SETUP | DELAY_PAGER_CONFIG),
@@ -555,7 +558,7 @@ fn list_builtins(out: &mut StringList, include_option: u32, exclude_option: u32)
     if include_option != 0 && exclude_option != 0 {
         BUG!("'include_option' and 'exclude_option' are mutually exclusive");
     }
-    for p in COMMANDS {
+    for p in COMMANDS.iter().filter(|p| p.option & SCRIPT == 0) {
         if (include_option == 0 || p.option & include_option != 0) && p.option & exclude_option == 0 {
             out.append(p.cmd);
         }

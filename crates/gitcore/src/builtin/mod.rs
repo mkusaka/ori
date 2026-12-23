@@ -69,6 +69,8 @@ pub mod shortlog;
 pub mod show_index;
 pub mod show_ref;
 pub mod stripspace;
+pub mod submodule;
+pub mod submodule_helper;
 pub mod symbolic_ref;
 pub mod tag;
 pub mod unpack_file;

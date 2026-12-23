@@ -381,3 +381,5 @@ builtin/mv.c	gitcore::builtin::mv	ported
 builtin/clean.c	gitcore::builtin::clean	ported
 builtin/check-attr.c	gitcore::builtin::check_attr	ported
 builtin/check-ignore.c	gitcore::builtin::check_ignore	ported
+builtin/submodule--helper.c	gitcore::builtin::submodule_helper	ported
+git-submodule.sh	gitcore::builtin::submodule	ported (built in; unquoted options are split into words but not globbed)
