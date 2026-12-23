@@ -33,6 +33,7 @@ fn dav(request: &Request, root: &Path, _: usize) -> Vec<u8> {
         }
     }
     if setting(root, "slow").is_some() && request.method == "PUT" {
+        std::fs::write(root.join("uploading"), "").unwrap();
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
     let locked = root.join("locks").join(path.replace('/', "_"));
@@ -313,7 +314,10 @@ fn branches_are_deleted() {
     assert!(outcome.code == Some(0) && !old.exists(), "{outcome}");
 }
 
-/// The locks go away when the program is told to stop.
+/// The locks go away when the program is told to stop. It knows of a lock once it
+/// has read the answer to its request, so that a signal which comes as soon as
+/// the server has the lock can leave it behind, also with upstream's. The first
+/// upload comes after all locks.
 #[test]
 fn signals() {
     let Some(dav) = Dav::new("dav-signal") else { return };
@@ -321,12 +325,14 @@ fn signals() {
     std::fs::write(test.root.join("served/dav"), "slow").unwrap();
     std::os::unix::fs::symlink("start.git", test.root.join("served/r.git")).unwrap();
     let script = "git http-push $URL main & pid=$!; \
-        while ! [ -e ../served/locks/_r.git_refs_heads_main ]; do sleep 0.02; done; kill -TERM $pid; wait $pid";
+        while ! [ -e ../served/uploading ] && kill -0 $pid; do sleep 0.02; done; \
+        ls ../served/locks; kill -TERM $pid; wait $pid";
     let mut cmd = test.command(Path::new("/bin/sh"));
     let program = env!("CARGO_BIN_EXE_git-http-push");
     let script = script.replace("git http-push", program).replace("$URL", &test.fill(URL));
     cmd.args(["-c", &script]).current_dir(test.root.join("local")).env("GIT_HTTP_MAX_REQUESTS", "1");
     let outcome = test.run(cmd, &Case { input: Some(""), ..Case::default() });
+    assert!(outcome.out.contains("_r.git_refs_heads_main"), "{outcome}");
     assert_eq!(std::fs::read_dir(test.root.join("served/locks")).unwrap().count(), 0, "{outcome}");
     assert!(outcome.code == Some(128 + 15) && outcome.err.contains("Removing remote locks..."), "{outcome}");
 }
