@@ -517,9 +517,18 @@ def classes(directory):
         check(f"gives {runs} the class {wanted}", found == wanted, str(found))
 
 
+def forks(directory):
+    for name, tap, log in ("a", b"ok 1", b""), ("b", b"sh: fork: Resource temporarily unavailable", b""), ("c", b"", b"x: Resource temporarily unavailable"):
+        run = Path(directory, name)
+        run.mkdir()
+        (run / "tap").write_bytes(tap)
+        (run / "log.z").write_bytes(zlib.compress(log))
+    check("finds runs without processes", compare.failed_forks(Path(directory)) == ["b", "c"])
+
+
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, classes, states, object_names, messages, layouts, reftables, observer, runs:
+        for test in texts, classes, states, object_names, messages, layouts, reftables, observer, runs, forks:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)
