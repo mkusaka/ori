@@ -17,6 +17,10 @@ them, what differs, how upstream ended and exactly what ori did; anything else i
 unexpected. --record-known writes these files: review the change as you would code. They are
 made on macOS; cases/<name>.linux.known has the entries that are others on Linux.
 
+A line that starts with `waits:` never ends with either of them, because its programs wait for each
+other: after WAIT seconds it is stopped as soon as none of them uses the processor any more. It is
+unexpected if it ends. Lines that reach the general limit with both are not counted as equal either.
+
 With --again, upstream runs each line with an unexpected difference N more times, and the
 report says whether upstream alone varies. It stays an unexpected difference.
 
@@ -252,13 +256,34 @@ def same_sizes(a, b):
     return len(a) == len(b) and all(x == y or not x or not y for x, y in zip(a, b))
 
 
-def shell(first, script, root, variables, cases=HERE / "cases", together=False):
+def work(group):
+    """The time that the git programs of a process group have used, or None if one is running."""
+    listing = subprocess.run(["ps", "-axo", "pgid=,pid=,state=,time=,comm="], capture_output=True, text=True).stdout
+    found = [line.split(None, 4) for line in listing.splitlines()]
+    found = [x for x in found if x[0] == str(group) and os.path.basename(x[4]).startswith("git")]
+    return None if any(x[2][0] == "R" for x in found) else [(x[1], x[3]) for x in found]
+
+
+def wait(process, waits):
+    """communicate(), for a line that does not end only until its programs just wait."""
+    start = time.time()
+    while waits and time.time() - start < TIMEOUT:
+        before = work(process.pid)
+        try:
+            return process.communicate(timeout=WAIT if time.time() - start < WAIT else 5)
+        except subprocess.TimeoutExpired:
+            if before and before == work(process.pid) and time.time() - start > WAIT + 4:
+                raise
+    return process.communicate(timeout=0 if waits else TIMEOUT)
+
+
+def shell(first, script, root, variables, cases=HERE / "cases", together=False, waits=False):
     path = f"{first}:/usr/bin:/bin:/usr/sbin:/sbin"
     env = {**ENV, **variables, "HOME": str(root / "home"), "PATH": path, "CASES": str(cases)}
     p = subprocess.Popen(["/bin/sh", "-c", script], cwd=root / "repo", env=env, start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if together else subprocess.PIPE)
     try:
-        out, err = p.communicate(timeout=TIMEOUT)
+        out, err = wait(p, waits)
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, signal.SIGKILL)
         out, err = p.communicate()
@@ -266,7 +291,7 @@ def shell(first, script, root, variables, cases=HERE / "cases", together=False):
     return subprocess.CompletedProcess(script, p.returncode, out, err)
 
 
-TIMEOUT = 600
+TIMEOUT, WAIT = 600, 30
 
 
 def prepare(upstream, setup, variables, root, cases):
@@ -283,12 +308,12 @@ def prepare(upstream, setup, variables, root, cases):
     return before
 
 
-def run(bin_dir, line, variables, root, cases, before, together=False):
+def run(bin_dir, line, variables, root, cases, before, together=False, waits=False):
     """`together`: only the status and the output, through one pipe."""
     subprocess.run(["cp", "-Rp", root.with_name("prepared"), root], check=True)
     # The clock of the file system may be behind by a tick.
     start = time.time_ns() - 10**7
-    done = shell(bin_dir, line, root, variables, cases, together)
+    done = shell(bin_dir, line, root, variables, cases, together, waits)
     sizes = {}
     result = {"status": done.returncode, "stdout": done.stdout, "stderr": done.stderr,
               "files": {} if together else tree(root, sizes, before, start), "sizes": sizes}
@@ -370,7 +395,8 @@ def main():
     def compare(job):
         name, setup, line, variant = job
         variables = dict(word.split("=", 1) for word in variant.split())
-        script = line.removeprefix("known:")
+        waits = line.startswith("waits:")
+        script = line.removeprefix("known:").removeprefix("waits:")
         # Every thread prepares each area once.
         areas = thread.__dict__.setdefault("areas", {})
         root = areas.get((name, variant))
@@ -380,9 +406,9 @@ def main():
         root, before = root
 
         def observe(program, both):
-            result = run(program, script, variables, root, args.dir, before)
+            result = run(program, script, variables, root, args.dir, before, waits=waits)
             if both or both is None and result["stdout"] and result["stderr"]:
-                again = run(program, script, variables, root, args.dir, before, together=True)
+                again = run(program, script, variables, root, args.dir, before, together=True, waits=waits)
                 result["together"] = b"%s\n%s" % (str(again["status"]).encode(), again["stdout"])
             return result
 
@@ -398,7 +424,9 @@ def main():
         if report and record is None and args.again:
             varies = sum(bool(differences(up, observe(upstream_bin, "together" in up))) for _ in range(args.again))
             report.append(f"  upstream differs from itself in {varies} of {args.again} runs")
-        return name, variant, line, report, record
+        if waits and "timeout" not in (up["status"], ori["status"]):
+            report.append("  it ends with both")
+        return name, variant, line, report, record, up["status"] == ori["status"] == "timeout"
 
     done, results = {}, None
     if args.results:
@@ -410,10 +438,13 @@ def main():
         file.write_text(json.dumps(meta, indent=1) + "\n")
         results = (args.results / "results.jsonl").open("a+")
         results.seek(0)
+        current = {(j[0], j[3], j[2]) for j in jobs}
         done = {(x["case"], x["variant"], x["line"]): x for x in map(json.loads, results)}
+        done = {key: x for key, x in done.items() if key in current}
         jobs = [j for j in jobs if (j[0], j[3], j[2]) not in done]
     differ = sum(x["result"] == "unexpected" for x in done.values())
     known = sum(x["result"] == "known" for x in done.values())
+    waiting = sum(x["result"] == "both wait" for x in done.values())
     total = len(done) + len(jobs)
 
     def write(name, variant, line, result, report=()):
@@ -425,7 +456,7 @@ def main():
     thread = threading.local()
     with tempfile.TemporaryDirectory(prefix="ori-diff-") as scratch, cf.ThreadPoolExecutor(args.jobs) as pool:
         scratch = Path(scratch).resolve()
-        for name, variant, line, report, record in pool.map(compare, jobs):
+        for name, variant, line, report, record, both_wait in pool.map(compare, jobs):
             if record:
                 key = " ".join([line.removeprefix("known:").strip(), *variant.split()])
                 if report:
@@ -436,7 +467,8 @@ def main():
                     write(name, variant, line, "known")
                     continue
                 report = [f"  expected: {json.dumps(expected)}", f"  found:    {json.dumps(record)}"]
-            write(name, variant, line, "unexpected" if report else "equal", report)
+            waiting += both_wait and not report
+            write(name, variant, line, "unexpected" if report else "both wait" if both_wait else "equal", report)
             if report:
                 differ += 1
                 print(f"{' '.join([name, *variant.split()])}: {line}", *(report if args.v else []), sep="\n", flush=True)
@@ -452,7 +484,8 @@ def main():
                 path.unlink(missing_ok=True)
             if records:
                 path.write_text(json.dumps(records, indent=1) + "\n")
-    print(f"{total} cases: {total - differ - known} equal, {known} known differences, {differ} unexpected")
+    print(f"{total} cases: {total - differ - known - waiting} equal, {known} known differences, {differ} unexpected"
+          + (f", {waiting} where both wait without end" if waiting else ""))
     sys.exit(differ != 0)
 
 
