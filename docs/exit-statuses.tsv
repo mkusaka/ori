@@ -1,0 +1,598 @@
+# What a command can end with: every command function of C, its subcommands, and the functions whose value they pass on.
+# Compared by reading, after "git add --chmod" had given 1 for the -1 of C (255 for the shell). git.c gives the value to exit(), so only the lowest 8 bits arrive: -1 is 255, -5 is 251.
+# Functions of the library are followed one level only, but sequencer.c, bisect.c and add-patch.c completely.
+# Not listed: 128 of die(), 129 of a wrong usage and 141 or the like of a signal, which nearly every command can end with.
+# "that of f()" is passed on without a change; 0 and 1 are also given for a condition. "in the caller" is a function that is part of its caller in Rust, or has a Result or bool there because all failures of C have one status for the command.
+# The first four columns were collected by a script from the "return" and "exit" lines and assignments to returned variables; the last one is the comparison.
+# C file	C function	statuses in C	Rust file (below crates/gitcore/src) and function	result
+builtin/add.c	cmd_add	0, that of refresh(), 1, that of add_resolved_files(), that of renormalize_tracked_files(), that of add_files_to_cache(), that of add_files(), that of chmod_pathspec(), several joined by |=, exit 128	builtin/add.rs cmd_add	same
+builtin/am.c	cmd_am	0, that of show_patch()	builtin/am.rs cmd_am	same
+builtin/annotate.c	cmd_annotate	that of cmd_blame()	builtin/blame.rs cmd_blame	same
+builtin/apply.c	cmd_apply	that of apply_all_patches(), exit 128	builtin/apply.rs cmd_apply	same
+builtin/archive.c	cmd_archive	that of run_remote_archiver(), that of write_archive()	builtin/archive.rs cmd_archive	same
+builtin/backfill.c	cmd_backfill	that of do_backfill()	builtin/backfill.rs cmd_backfill	same
+builtin/bisect.c	cmd_bisect__reset	-1, that of bisect_reset()	builtin/bisect.rs cmd_bisect_reset	same
+builtin/bisect.c	cmd_bisect__terms	-1, that of bisect_terms()	builtin/bisect.rs cmd_bisect_terms	same
+builtin/bisect.c	cmd_bisect__start	that of bisect_start()	builtin/bisect.rs cmd_bisect_start	same
+builtin/bisect.c	cmd_bisect__next	-1, that of bisect_next()	builtin/bisect.rs cmd_bisect_next	same
+builtin/bisect.c	cmd_bisect__log	that of bisect_log()	builtin/bisect.rs cmd_bisect_log	same
+builtin/bisect.c	cmd_bisect__replay	-1, that of bisect_replay()	builtin/bisect.rs cmd_bisect_replay	same
+builtin/bisect.c	cmd_bisect__skip	-1, that of bisect_skip()	builtin/bisect.rs cmd_bisect_skip	same
+builtin/bisect.c	cmd_bisect__visualize	-1, that of bisect_visualize()	builtin/bisect.rs cmd_bisect_visualize	same
+builtin/bisect.c	cmd_bisect__run	-1, that of bisect_run()	builtin/bisect.rs cmd_bisect_run	same
+builtin/bisect.c	cmd_bisect	-1, 0, -res	builtin/bisect.rs cmd_bisect	same
+builtin/blame.c	cmd_blame	exit 0, exit 129	builtin/blame.rs cmd_blame	same
+builtin/branch.c	cmd_branch	that of delete_branches(), that of delete_merged_branches(), 0, 1	builtin/branch.rs cmd_branch	same
+builtin/bugreport.c	cmd_bugreport	0, 1	builtin/bugreport.rs cmd_bugreport	same
+builtin/bundle.c	cmd_bundle_create	0, 1	builtin/bundle.rs cmd_bundle_create	same
+builtin/bundle.c	cmd_bundle	0, 1	builtin/bundle.rs cmd_bundle	same
+builtin/cat-file.c	cmd_cat_file	that of batch_objects(), that of cat_one_file()	builtin/cat_file.rs cmd_cat_file	same
+builtin/check-attr.c	cmd_check_attr	-1, 0	builtin/check_attr.rs cmd_check_attr	same
+builtin/check-ignore.c	cmd_check_ignore	0, 1, that of check_ignore_stdin_paths(), that of check_ignore()	builtin/check_ignore.rs cmd_check_ignore	same
+builtin/check-mailmap.c	cmd_check_mailmap	0	builtin/check_mailmap.rs cmd_check_mailmap	same
+builtin/check-ref-format.c	cmd_check_ref_format	that of check_ref_format_branch(), 1, 0	builtin/check_ref_format.rs cmd_check_ref_format	same
+builtin/checkout--worker.c	cmd_checkout__worker	0	builtin/checkout_worker.rs cmd_checkout_worker	same
+builtin/checkout-index.c	cmd_checkout_index	0	builtin/checkout_index.rs cmd_checkout_index	same
+builtin/checkout.c	cmd_checkout	that of checkout_main()	builtin/checkout.rs cmd_checkout	same
+builtin/checkout.c	cmd_switch	that of checkout_main()	builtin/checkout.rs cmd_switch	same
+builtin/checkout.c	cmd_restore	that of checkout_main()	builtin/checkout.rs cmd_restore	same
+builtin/clean.c	cmd_clean	0, 1, count errors	builtin/clean.rs cmd_clean	same
+builtin/clone.c	cmd_clone	0, that of checkout()	builtin/clone.rs cmd_clone	same
+builtin/column.c	cmd_column	0	builtin/column.rs cmd_column	same
+builtin/commit-graph.c	cmd_commit_graph_verify	1, that of commit_graph_verify(), several joined by |=	builtin/commit_graph.rs cmd_commit_graph_verify	same
+builtin/commit-graph.c	cmd_commit_graph_write	0, 1	builtin/commit_graph.rs cmd_commit_graph_write	same
+builtin/commit-graph.c	cmd_commit_graph	that of fn()	builtin/commit_graph.rs cmd_commit_graph	same
+builtin/commit-tree.c	cmd_commit_tree	1, 0	builtin/commit_tree.rs cmd_commit_tree	same
+builtin/commit.c	cmd_status	0	builtin/commit.rs cmd_status	same
+builtin/commit.c	cmd_commit	that of dry_run_commit(), 0, 1, exit 1	builtin/commit.rs cmd_commit	same
+builtin/config.c	cmd_config_list	0	builtin/config.rs cmd_config_list	same
+builtin/config.c	cmd_config_get	that of get_urlmatch(), that of get_color(), that of get_value()	builtin/config.rs cmd_config_get	same
+builtin/config.c	cmd_config_set	that of repo_config_set_multivar_in_file_gently(), that of repo_config_set_in_file_gently()	builtin/config.rs cmd_config_set	same
+builtin/config.c	cmd_config_unset	that of repo_config_set_multivar_in_file_gently(), that of repo_config_set_in_file_gently()	builtin/config.rs cmd_config_unset	same
+builtin/config.c	cmd_config_rename_section	that of repo_config_rename_section_in_file(), 0	builtin/config.rs cmd_config_rename_section	same
+builtin/config.c	cmd_config_remove_section	that of repo_config_rename_section_in_file(), 0	builtin/config.rs cmd_config_remove_section	same
+builtin/config.c	cmd_config_edit	that of show_editor()	builtin/config.rs cmd_config_edit	same
+builtin/config.c	cmd_config_actions	0, that of show_editor(), that of repo_config_set_in_file_gently(), that of repo_config_set_multivar_in_file_gently(), that of get_value(), that of get_urlmatch(), that of repo_config_rename_section_in_file(), that of get_color(), that of get_colorbool(), exit 129	builtin/config.rs cmd_config_actions	same
+builtin/config.c	cmd_config	that of subcommand(), that of cmd_config_actions()	builtin/config.rs cmd_config	same
+builtin/count-objects.c	cmd_count_objects	0	builtin/count_objects.rs cmd_count_objects	same
+builtin/credential-cache--daemon.c	cmd_credential_cache_daemon	0	builtin/credential_cache_daemon.rs cmd_credential_cache_daemon	same
+builtin/credential-cache.c	cmd_credential_cache	0	builtin/credential_cache.rs cmd_credential_cache	same
+builtin/credential-store.c	cmd_credential_store	0	builtin/credential_store.rs cmd_credential_store	same
+builtin/credential.c	cmd_credential	0	builtin/credential.rs cmd_credential	same
+builtin/describe.c	cmd_describe	that of cmd_name_rev()	builtin/describe.rs cmd_describe	same
+builtin/diagnose.c	cmd_diagnose	0	builtin/diagnose.rs cmd_diagnose	same
+builtin/diff-files.c	cmd_diff_files	that of diff_result_code()	builtin/diff_files.rs cmd_diff_files	same
+builtin/diff-index.c	cmd_diff_index	-1, that of diff_result_code()	builtin/diff_index.rs cmd_diff_index	same; -1 cannot be reached, a damaged index dies before
+builtin/diff-pairs.c	cmd_diff_pairs	that of diff_result_code()	builtin/diff_pairs.rs cmd_diff_pairs	same
+builtin/diff-tree.c	cmd_diff_tree	that of diff_result_code()	builtin/diff_tree.rs cmd_diff_tree	same
+builtin/diff.c	cmd_diff	that of diff_result_code()	builtin/diff.rs cmd_diff	same
+builtin/difftool.c	cmd_difftool	that of print_tool_help(), that of run_dir_diff(), that of run_file_diff()	builtin/difftool.rs cmd_difftool	same
+builtin/fast-export.c	cmd_fast_export	0	builtin/fast_export.rs cmd_fast_export	same
+builtin/fast-import.c	cmd_fast_import	1, 0	builtin/fast_import.rs cmd_fast_import	same
+builtin/fetch-pack.c	cmd_fetch_pack	0, 1, that of report_unmatched_refs(), several joined by |=	builtin/fetch_pack.rs cmd_fetch_pack	same
+builtin/fetch.c	cmd_fetch	0, 1, that of transport_fetch_refs(), that of fetch_one(), that of fetch_multiple()	builtin/fetch.rs cmd_fetch	same
+builtin/fmt-merge-msg.c	cmd_fmt_merge_msg	0, that of fmt_merge_msg()	builtin/fmt_merge_msg.rs cmd_fmt_merge_msg	same
+builtin/for-each-ref.c	cmd_for_each_ref	that of for_each_ref_core()	builtin/for_each_ref.rs cmd_for_each_ref	same
+builtin/for-each-repo.c	cmd_for_each_repo	that of run_command_on_repo(), 0, 1	builtin/for_each_repo.rs cmd_for_each_repo	same
+builtin/fsck.c	cmd_fsck	1 for an object, 2 for reachability, 8 for refs, and their sums	builtin/fsck.rs cmd_fsck	same
+builtin/fsmonitor--daemon.c	cmd_fsmonitor__daemon	0, 1	builtin/fsmonitor_daemon.rs cmd_fsmonitor_daemon	same
+builtin/gc.c	cmd_gc	0	builtin/gc.rs cmd_gc	same
+builtin/gc.c	maintenance_run	that of maintenance_run_tasks()	builtin/gc.rs maintenance_run	same
+builtin/gc.c	maintenance_register	0	builtin/gc.rs maintenance_register	same
+builtin/gc.c	maintenance_unregister	0	builtin/gc.rs maintenance_unregister	same
+builtin/gc.c	maintenance_start	0	builtin/gc/schedule.rs maintenance_start	same
+builtin/gc.c	maintenance_stop	that of update_background_schedule()	builtin/gc/schedule.rs maintenance_stop	same
+builtin/gc.c	maintenance_is_needed	0, 1	builtin/gc.rs maintenance_is_needed	same
+builtin/gc.c	cmd_maintenance	that of fn()	builtin/gc.rs cmd_maintenance	same
+builtin/get-tar-commit-id.c	cmd_get_tar_commit_id	1, 0	builtin/get_tar_commit_id.rs cmd_get_tar_commit_id	same
+builtin/grep.c	cmd_grep	1, 0	builtin/grep.rs cmd_grep	same
+builtin/hash-object.c	cmd_hash_object	0	builtin/hash_object.rs cmd_hash_object	same
+builtin/help.c	cmd_help	0	builtin/help.rs cmd_help	same
+builtin/history.c	cmd_history_fixup	-1, that of commit_became_empty(), that of setup_revwalk(), that of commit_tree_ext(), that of handle_reference_updates(), 0	builtin/history.rs cmd_history_fixup	same
+builtin/history.c	cmd_history_reword	-1, that of setup_revwalk(), that of commit_tree_with_edited_message(), that of handle_reference_updates(), 0	builtin/history.rs cmd_history_reword	same
+builtin/history.c	cmd_history_split	-1, that of setup_revwalk(), that of split_commit(), that of handle_reference_updates(), 0	builtin/history.rs cmd_history_split	same
+builtin/history.c	cmd_history_squash	-1, that of resolve_squash_range(), that of setup_revwalk(), that of commit_tree_ext(), that of handle_reference_updates(), 0	builtin/history.rs cmd_history_squash	same
+builtin/history.c	cmd_history_drop	-1, that of setup_revwalk(), that of compute_pending_ref_updates(), that of find_head_tree_change(), that of apply_pending_ref_updates(), 0	builtin/history.rs cmd_history_drop	same
+builtin/history.c	cmd_history	that of fn()	builtin/history.rs cmd_history	same
+builtin/hook.c	list	1, 0	builtin/hook.rs list	same
+builtin/hook.c	run	1, that of run_hooks_opt()	builtin/hook.rs run	same
+builtin/hook.c	cmd_hook	that of fn()	builtin/hook.rs cmd_hook	same
+builtin/index-pack.c	cmd_index_pack	1	builtin/index_pack.rs cmd_index_pack	same
+builtin/init-db.c	cmd_init_db	0	builtin/init_db.rs cmd_init_db	same
+builtin/interpret-trailers.c	cmd_interpret_trailers	0	builtin/interpret_trailers.rs cmd_interpret_trailers	same
+builtin/last-modified.c	cmd_last_modified	that of last_modified_init(), that of last_modified_run()	builtin/last_modified.rs cmd_last_modified	same
+builtin/log.c	cmd_log_walk_no_free	that of diff_result_code(), 2	builtin/log.rs cmd_log_walk_no_free	same
+builtin/log.c	cmd_log_walk	that of cmd_log_walk_no_free()	builtin/log.rs cmd_log_walk	same
+builtin/log.c	cmd_whatchanged	that of cmd_log_walk()	builtin/log.rs cmd_whatchanged	same
+builtin/log.c	cmd_show	0, that of cmd_log_walk(), that of show_blob_object(), that of show_tag_object(), -1, that of cmd_log_walk_no_free()	builtin/log.rs cmd_show	same
+builtin/log.c	cmd_log_reflog	that of cmd_log_walk()	builtin/log.rs cmd_log_reflog	same
+builtin/log.c	cmd_log	that of cmd_log_walk()	builtin/log.rs cmd_log	same
+builtin/log.c	cmd_format_patch	0	builtin/log/format_patch.rs cmd_format_patch	same
+builtin/log.c	cmd_cherry	0	builtin/log/cherry.rs cmd_cherry	same
+builtin/ls-files.c	cmd_ls_files	0, 1	builtin/ls_files.rs cmd_ls_files	same
+builtin/ls-remote.c	cmd_ls_remote	1	builtin/ls_remote.rs cmd_ls_remote	same
+builtin/ls-tree.c	cmd_ls_tree	0, 1	builtin/ls_tree.rs cmd_ls_tree	same
+builtin/mailinfo.c	cmd_mailinfo	0, 1	builtin/mailinfo.rs cmd_mailinfo	same
+builtin/mailsplit.c	cmd_mailsplit	1	builtin/mailsplit.rs cmd_mailsplit	same
+builtin/merge-base.c	cmd_merge_base	that of handle_is_ancestor(), that of handle_octopus(), that of handle_independent(), that of handle_fork_point(), that of show_merge_base()	builtin/merge_base.rs cmd_merge_base	same
+builtin/merge-file.c	cmd_merge_file	-1, 0, that of xdl_merge(), 127	builtin/merge_file.rs cmd_merge_file	same
+builtin/merge-index.c	cmd_merge_index	0, 1, count of failed paths capped to 1	builtin/merge_index.rs cmd_merge_index	same
+builtin/merge-ours.c	cmd_merge_ours	2, 0	builtin/merge_ours.rs cmd_merge_ours	same
+builtin/merge-recursive.c	cmd_merge_recursive	128, that of merge_ort_generic()	builtin/merge_recursive.rs cmd_merge_recursive	same
+builtin/merge-tree.c	cmd_merge_tree	0, that of real_merge(), that of trivial_merge()	builtin/merge_tree.rs cmd_merge_tree	same
+builtin/merge.c	cmd_merge	0, that of cmd_reset(), that of cmd_commit(), 2, 1, that of merge_trivial(), that of repo_in_merge_bases(), that of try_merge_strategy(), that of finish_automerge(), that of suggest_conflicts(), exit 128	builtin/merge.rs cmd_merge	same
+builtin/mktag.c	cmd_mktag	0	builtin/mktag.rs cmd_mktag	same
+builtin/mktree.c	cmd_mktree	0	builtin/mktree.rs cmd_mktree	same
+builtin/multi-pack-index.c	cmd_multi_pack_index_write	that of write_midx_file_only(), that of write_midx_file()	builtin/multi_pack_index.rs cmd_multi_pack_index_write	same
+builtin/multi-pack-index.c	cmd_multi_pack_index_compact	that of write_midx_file_compact()	builtin/multi_pack_index.rs cmd_multi_pack_index_compact	same
+builtin/multi-pack-index.c	cmd_multi_pack_index_verify	that of verify_midx_file()	builtin/multi_pack_index.rs cmd_multi_pack_index_verify	same
+builtin/multi-pack-index.c	cmd_multi_pack_index_expire	that of expire_midx_packs()	builtin/multi_pack_index.rs cmd_multi_pack_index_expire	same
+builtin/multi-pack-index.c	cmd_multi_pack_index_repack	that of midx_repack()	builtin/multi_pack_index.rs cmd_multi_pack_index_repack	same
+builtin/multi-pack-index.c	cmd_multi_pack_index	that of fn()	builtin/multi_pack_index.rs cmd_multi_pack_index	same
+builtin/mv.c	cmd_mv	1, 0	builtin/mv.rs cmd_mv	same
+builtin/name-rev.c	cmd_name_rev	0	builtin/name_rev.rs cmd_name_rev	same
+builtin/name-rev.c	cmd_format_rev	0	builtin/name_rev.rs cmd_format_rev	same
+builtin/notes.c	list	-1, 0, that of for_each_note()	builtin/notes.rs list	same
+builtin/notes.c	add	-1, that of append_edit()	notes.rs add	same
+builtin/notes.c	copy	that of notes_copy_from_stdin(), 0, -1	notes.rs copy	same
+builtin/notes.c	append_edit	0	builtin/notes.rs append_edit	same
+builtin/notes.c	show	-1, that of execv_git_cmd()	builtin/notes.rs show	same
+builtin/notes.c	merge	that of merge_abort(), that of merge_commit(), 0, 1, that of notes_merge()	builtin/notes.rs merge	same
+builtin/notes.c	remove_cmd	0, that of remove_one_note(), several joined by |=	notes.rs remove	same
+builtin/notes.c	prune	0	notes.rs prune	same
+builtin/notes.c	get_ref	0	builtin/notes.rs get_ref	same
+builtin/notes.c	cmd_notes	0, 1	builtin/notes.rs cmd_notes	same
+builtin/pack-objects.c	cmd_pack_objects	0	builtin/pack_objects.rs cmd_pack_objects	same
+builtin/pack-refs.c	cmd_pack_refs	that of pack_refs_core()	builtin/pack_refs.rs cmd_pack_refs	same
+builtin/patch-id.c	cmd_patch_id	0	builtin/patch_id.rs cmd_patch_id	same
+builtin/prune-packed.c	cmd_prune_packed	0	builtin/prune_packed.rs cmd_prune_packed	same
+builtin/prune.c	cmd_prune	0	builtin/prune.rs cmd_prune	same
+builtin/pull.c	cmd_pull	1, that of pull_into_void(), that of run_merge(), that of run_rebase(), that of rebase_submodules(), that of update_submodules()	builtin/pull.rs cmd_pull	same
+builtin/push.c	cmd_push	0, that of push_multiple()	builtin/push.rs cmd_push	same
+builtin/range-diff.c	cmd_range_diff	0, that of show_range_diff()	builtin/range_diff.rs cmd_range_diff	same
+builtin/read-tree.c	cmd_read_tree	128	builtin/read_tree.rs cmd_read_tree	same
+builtin/rebase.c	cmd_rebase	0 or 1 (!!), that of finish_rebase(), that of sequencer_remove_state(), that of remove_dir_recursively(), -1, that of checkout_up_to_date(), that of run_specific_rebase(), 0, 1, several joined by |=, exit 1	builtin/rebase.rs cmd_rebase	same
+builtin/receive-pack.c	cmd_receive_pack	0	builtin/receive_pack.rs cmd_receive_pack	same
+builtin/reflog.c	cmd_reflog_show	that of cmd_log_reflog()	builtin/reflog.rs cmd_reflog_show	same
+builtin/reflog.c	cmd_reflog_list	-1, that of refs_for_each_reflog()	builtin/reflog.rs cmd_reflog_list	same
+builtin/reflog.c	cmd_reflog_expire	0, that of refs_reflog_expire(), -1, several joined by |=	builtin/reflog.rs cmd_reflog_expire	same
+builtin/reflog.c	cmd_reflog_delete	-1, 0, that of reflog_delete(), several joined by |=	builtin/reflog.rs cmd_reflog_delete	same
+builtin/reflog.c	cmd_reflog_exists	0, 1	builtin/reflog.rs cmd_reflog_exists	same
+builtin/reflog.c	cmd_reflog_drop	0, that of refs_delete_reflog(), -1, several joined by |=	builtin/reflog.rs cmd_reflog_drop	same
+builtin/reflog.c	cmd_reflog_write	0	builtin/reflog.rs cmd_reflog_write	same
+builtin/reflog.c	cmd_reflog	that of fn(), that of cmd_log_reflog()	builtin/reflog.rs cmd_reflog	same
+builtin/refs.c	cmd_refs_migrate	-1, 0	builtin/refs.rs cmd_refs_migrate	same
+builtin/refs.c	cmd_refs_verify	0, that of refs_fsck(), several joined by |=	builtin/refs.rs cmd_refs_verify	same
+builtin/refs.c	cmd_refs_list	that of for_each_ref_core()	builtin/refs.rs cmd_refs_list	same
+builtin/refs.c	cmd_refs_exists	0, 2, 1	builtin/refs.rs cmd_refs_exists	same
+builtin/refs.c	cmd_refs_optimize	that of pack_refs_core()	builtin/refs.rs cmd_refs_optimize	same
+builtin/refs.c	cmd_refs_create	that of refs_update_ref(), 1	builtin/refs.rs cmd_refs_create	same
+builtin/refs.c	cmd_refs_delete	that of refs_delete_ref(), 1	builtin/refs.rs cmd_refs_delete	same
+builtin/refs.c	cmd_refs_update	that of refs_update_ref(), 1	builtin/refs.rs cmd_refs_update	same
+builtin/refs.c	cmd_refs_rename	that of refs_rename_ref(), 1	builtin/refs.rs cmd_refs_rename	same
+builtin/refs.c	cmd_refs	that of fn()	builtin/refs.rs cmd_refs	same
+builtin/remote-ext.c	cmd_remote_ext	that of command_loop()	builtin/remote_ext.rs cmd_remote_ext	same
+builtin/remote-fd.c	cmd_remote_fd	0	builtin/remote_fd.rs cmd_remote_fd	same
+builtin/remote.c	add	0, 1, -1, exit 3	builtin/remote.rs add	same
+builtin/remote.c	mv	that of migrate_file(), 0, -1, that of refs_for_each_ref_ext(), that of ref_transaction_prepare(), that of ref_transaction_commit(), exit 2, exit 3	builtin/remote.rs mv	same
+builtin/remote.c	rm	that of repo_config_set_gently(), that of refs_for_each_ref(), that of refs_delete_refs(), -1, exit 2	builtin/remote.rs rm	same
+builtin/remote.c	show	that of show_all(), 0	builtin/remote.rs show	same
+builtin/remote.c	set_head	0, -1, several joined by |=	builtin/remote.rs set_head	same
+builtin/remote.c	prune	0, that of prune_remote(), several joined by |=	builtin/remote.rs prune	same
+builtin/remote.c	update	that of run_command()	builtin/remote.rs update	same
+builtin/remote.c	set_branches	that of set_remote_branches()	builtin/remote.rs set_branches	same
+builtin/remote.c	get_url	exit 2	builtin/remote.rs get_url	same
+builtin/remote.c	set_url	exit 2	builtin/remote.rs set_url	same
+builtin/remote.c	cmd_remote	0, 1	builtin/remote.rs cmd_remote	same
+builtin/repack.c	cmd_repack	that of enumerate_promisor_blobs(), 0, that of start_command(), that of finish_pack_objects_cmd(), that of write_cruft_pack(), that of write_filtered_pack(), that of repack_write_midx()	builtin/repack.rs cmd_repack	same
+builtin/replace.c	cmd_replace	that of for_each_replace_name(), that of replace_object(), that of edit_and_replace(), that of create_graft(), 0, 1, that of list_replace_refs()	builtin/replace.rs cmd_replace	same
+builtin/replay.c	cmd_replay	0, -1, that of replay_revisions(), that of handle_ref_update(), exit 128	builtin/replay.rs cmd_replay	same
+builtin/repo.c	cmd_repo_info	that of print_keys(), that of print_all_fields(), that of print_fields()	builtin/repo.rs cmd_repo_info	same
+builtin/repo.c	cmd_repo_structure	0	builtin/repo.rs cmd_repo_structure	same
+builtin/repo.c	cmd_repo	that of fn()	builtin/repo.rs cmd_repo	same
+builtin/rerere.c	cmd_rerere	that of repo_rerere(), that of rerere_forget()	builtin/rerere.rs cmd_rerere	same
+builtin/reset.c	cmd_reset	0, 1, that of reset_refs()	builtin/reset.rs cmd_reset	same
+builtin/rev-list.c	cmd_rev_list	0, that of show_bisect_vars()	builtin/rev_list.rs cmd_rev_list	same
+builtin/rev-parse.c	cmd_parseopt	0	builtin/rev_parse.rs cmd_parseopt	same
+builtin/rev-parse.c	cmd_sq_quote	0	builtin/rev_parse.rs cmd_sq_quote	same
+builtin/rev-parse.c	cmd_rev_parse	that of cmd_parseopt(), that of cmd_sq_quote(), -1	builtin/rev_parse.rs cmd_rev_parse	same
+builtin/revert.c	cmd_revert	that of run_sequencer()	builtin/revert.rs cmd_revert	same
+builtin/revert.c	cmd_cherry_pick	that of run_sequencer()	builtin/revert.rs cmd_cherry_pick	same
+builtin/rm.c	cmd_rm	0, 1, exit 1	builtin/rm.rs cmd_rm	same
+builtin/send-pack.c	cmd_send_pack	-1, that of send_pack(), that of finish_connect(), several joined by |=	builtin/send_pack.rs cmd_send_pack	same
+builtin/shortlog.c	cmd_shortlog	0, exit 0, exit 129	builtin/shortlog.rs cmd_shortlog	same
+builtin/show-branch.c	cmd_show_branch	0, that of show_merge_base(), that of show_independent()	builtin/show_branch.rs cmd_show_branch	same
+builtin/show-index.c	cmd_show_index	0	builtin/show_index.rs cmd_show_index	same
+builtin/show-ref.c	cmd_show_ref__exclude_existing	0	builtin/show_ref.rs exclude_existing	same
+builtin/show-ref.c	cmd_show_ref__verify	1, 0	builtin/show_ref.rs verify	same
+builtin/show-ref.c	cmd_show_ref__patterns	1, 0	builtin/show_ref.rs cmd_show_ref	same
+builtin/show-ref.c	cmd_show_ref__exists	0, 2, 1	builtin/show_ref.rs exists	same
+builtin/show-ref.c	cmd_show_ref	that of cmd_show_ref__exclude_existing(), that of cmd_show_ref__verify(), that of cmd_show_ref__exists(), that of cmd_show_ref__patterns()	builtin/show_ref.rs cmd_show_ref	same
+builtin/sparse-checkout.c	sparse_checkout_list	0	builtin/sparse_checkout.rs list	same
+builtin/sparse-checkout.c	sparse_checkout_init	1, that of update_working_directory(), 0, that of write_patterns_and_update()	builtin/sparse_checkout.rs init	same
+builtin/sparse-checkout.c	sparse_checkout_add	that of modify_pattern_list()	builtin/sparse_checkout.rs add	same
+builtin/sparse-checkout.c	sparse_checkout_set	1, that of modify_pattern_list()	builtin/sparse_checkout.rs set	same
+builtin/sparse-checkout.c	sparse_checkout_reapply	1, that of update_working_directory()	builtin/sparse_checkout.rs reapply	same
+builtin/sparse-checkout.c	sparse_checkout_clean	0	builtin/sparse_checkout.rs clean	same
+builtin/sparse-checkout.c	sparse_checkout_disable	that of set_config()	builtin/sparse_checkout.rs disable	same
+builtin/sparse-checkout.c	sparse_checkout_check_rules	that of check_rules()	builtin/sparse_checkout.rs check_rules	same
+builtin/sparse-checkout.c	cmd_sparse_checkout	that of fn()	builtin/sparse_checkout.rs cmd_sparse_checkout	same
+builtin/stash.c	clear_stash	-1, that of do_clear_stash()	builtin/stash.rs clear_stash	same
+builtin/stash.c	apply_stash	-1, that of do_apply_stash()	builtin/stash.rs apply_stash	same
+builtin/stash.c	drop_stash	-1, that of do_drop_stash()	builtin/stash.rs drop_stash	same
+builtin/stash.c	pop_stash	-1, that of do_apply_stash(), that of do_drop_stash()	builtin/stash.rs pop_stash	same
+builtin/stash.c	branch_stash	-1, that of run_command(), that of do_apply_stash(), that of do_drop_stash()	builtin/stash.rs branch_stash	same
+builtin/stash.c	list_stash	0, that of run_command()	builtin/stash.rs list_stash	same
+builtin/stash.c	show_stash	-1, 0, that of diff_result_code()	builtin/stash.rs show_stash	same
+builtin/stash.c	store_stash	-1, that of do_store_stash()	builtin/stash.rs store_stash	same
+builtin/stash.c	create_stash	-1, 0, that of do_create_stash()	builtin/stash.rs create_stash	same
+builtin/stash.c	push_stash_unassumed	that of push_stash()	builtin/stash.rs push_stash_unassumed	same
+builtin/stash.c	save_stash	0, that of do_push_stash()	builtin/stash.rs save_stash	same
+builtin/stash.c	import_stash	that of do_import_stash()	builtin/stash.rs import_stash	same
+builtin/stash.c	export_stash	-1, that of do_export_stash()	builtin/stash.rs export_stash	same
+builtin/stash.c	cmd_stash	128, 0, 1, that of fn()	builtin/stash.rs cmd_stash	same
+builtin/stripspace.c	cmd_stripspace	0	builtin/stripspace.rs cmd_stripspace	same
+builtin/submodule--helper.c	module_get_default_remote	0, that of get_default_remote_submodule()	builtin/submodule_helper.rs module_get_default_remote	same
+builtin/submodule--helper.c	module_foreach	1, 0	builtin/submodule_helper.rs module_foreach	same
+builtin/submodule--helper.c	module_init	1, 0	builtin/submodule_helper.rs module_init	same
+builtin/submodule--helper.c	module_status	1, 0	builtin/submodule_helper.rs module_status	same
+builtin/submodule--helper.c	module_summary	0, that of compute_summary_module_list()	builtin/submodule_helper.rs module_summary	same
+builtin/submodule--helper.c	module_gitdir	0	builtin/submodule_helper.rs module_gitdir	same
+builtin/submodule--helper.c	module_migrate	0	builtin/submodule_helper.rs module_migrate	same
+builtin/submodule--helper.c	module_sync	1, 0	builtin/submodule_helper.rs module_sync	same
+builtin/submodule--helper.c	module_deinit	1, 0	builtin/submodule_helper.rs module_deinit	same
+builtin/submodule--helper.c	module_clone	0	builtin/submodule_helper.rs module_clone	same
+builtin/submodule--helper.c	module_update	1, that of update_submodules()	builtin/submodule_helper/update.rs module_update	same
+builtin/submodule--helper.c	push_check	0	builtin/submodule_helper.rs push_check	same
+builtin/submodule--helper.c	absorb_git_dirs	1, 0	builtin/submodule_helper.rs absorb_git_dirs	same
+builtin/submodule--helper.c	module_set_url	0 or 1 (!!), that of config_set_in_gitmodules_file_gently()	builtin/submodule_helper.rs module_set_url	same
+builtin/submodule--helper.c	module_set_branch	0 or 1 (!!), that of config_set_in_gitmodules_file_gently()	builtin/submodule_helper.rs module_set_branch	same
+builtin/submodule--helper.c	module_create_branch	0	builtin/submodule_helper.rs module_create_branch	same
+builtin/submodule--helper.c	module_add	1, that of pipe_command(), 0	builtin/submodule_helper/add.rs module_add	same
+builtin/submodule--helper.c	cmd_submodule__helper	that of fn()	builtin/submodule_helper.rs cmd_submodule_helper	same
+builtin/symbolic-ref.c	cmd_symbolic_ref	that of refs_delete_ref(), 0, that of check_symref(), 1	builtin/symbolic_ref.rs cmd_symbolic_ref	same
+builtin/tag.c	cmd_tag	0, that of list_tags(), that of delete_tags(), that of for_each_tag_name()	builtin/tag.rs cmd_tag	same
+builtin/unpack-file.c	cmd_unpack_file	0	builtin/unpack_file.rs cmd_unpack_file	same
+builtin/unpack-objects.c	cmd_unpack_objects	0, 1	builtin/unpack_objects.rs cmd_unpack_objects	same
+builtin/update-index.c	cmd_update_index	1, 0, exit 0, exit 129	builtin/update_index.rs cmd_update_index	same
+builtin/update-ref.c	cmd_update_ref	0, 1 (!!), 128 (delete, create, update die or give 1)	builtin/update_ref.rs cmd_update_ref	same
+builtin/update-server-info.c	cmd_update_server_info	0, 1	builtin/update_server_info.rs cmd_update_server_info	same
+builtin/upload-archive.c	cmd_upload_archive_writer	that of write_archive()	builtin/upload_archive.rs cmd_upload_archive_writer	same
+builtin/upload-archive.c	cmd_upload_archive	0	builtin/upload_archive.rs cmd_upload_archive	same
+builtin/upload-pack.c	cmd_upload_pack	0	builtin/upload_pack.rs cmd_upload_pack	same
+builtin/url-parse.c	cmd_url_parse	0	builtin/url_parse.rs cmd_url_parse	same
+builtin/var.c	cmd_var	1	builtin/var.rs cmd_var	same
+builtin/verify-commit.c	cmd_verify_commit	0, 1	builtin/verify_commit.rs cmd_verify_commit	same
+builtin/verify-pack.c	cmd_verify_pack	0, 1	builtin/verify_pack.rs cmd_verify_pack	same
+builtin/verify-tag.c	cmd_verify_tag	0, 1	builtin/verify_tag.rs cmd_verify_tag	same
+builtin/worktree.c	prune	0	builtin/worktree.rs prune	same
+builtin/worktree.c	add	-1, that of add_worktree()	builtin/worktree.rs add	same
+builtin/worktree.c	list	0	builtin/worktree.rs list	same
+builtin/worktree.c	lock_worktree	0	builtin/worktree.rs lock_worktree	same
+builtin/worktree.c	unlock_worktree	that of unlink_or_warn()	builtin/worktree.rs unlock_worktree	same
+builtin/worktree.c	move_worktree	0	builtin/worktree.rs move_worktree	same
+builtin/worktree.c	remove_worktree	0, that of delete_git_work_tree(), that of delete_git_dir(), several joined by |=	builtin/worktree.rs remove_worktree	same
+builtin/worktree.c	repair	0	builtin/worktree.rs repair	same
+builtin/worktree.c	cmd_worktree	that of fn()	builtin/worktree.rs cmd_worktree	same
+builtin/write-tree.c	cmd_write_tree	that of write_index_as_tree()	builtin/write_tree.rs cmd_write_tree	same
+daemon.c	cmd_main	that of execute(), that of serve()	daemon.rs cmd_main	same
+shell.c	cmd_main	127, that of the command, exit 0	shell.rs cmd_main	same
+scalar.c	cmd_clone	-1, that of run_git(), that of set_config(), that of register_dir()	scalar.rs cmd_clone	same
+scalar.c	cmd_diagnose	0, that of run_git()	scalar.rs cmd_diagnose	same
+scalar.c	cmd_list	-1, 0	scalar.rs cmd_list	same
+scalar.c	cmd_register	that of register_dir()	scalar.rs cmd_register	same
+scalar.c	cmd_reconfigure	that of set_recommended_config(), 0, -1	scalar.rs cmd_reconfigure	same
+scalar.c	cmd_run	that of register_dir(), that of run_git(), -1, 0	scalar.rs cmd_run	same
+scalar.c	cmd_unregister	that of unregister_dir(), -1, 0, 1	scalar.rs cmd_unregister	same
+scalar.c	cmd_delete	0, -1, that of delete_enlistment()	scalar.rs cmd_delete	same
+scalar.c	cmd_help	that of run_git()	scalar.rs cmd_help	same
+scalar.c	cmd_version	0	scalar.rs cmd_version	same
+scalar.c	cmd_main	0, 1	scalar.rs cmd_main	same
+http-backend.c	cmd_main	that of bad_request(), 0	http_backend.rs cmd_main	same
+git.c	cmd_main	1, exit 1	git.rs cmd_main	same
+imap-send.c	cmd_main	1, that of list_imap_folders(), that of curl_list_imap_folders(), that of append_msgs_to_imap(), that of curl_append_msgs_to_imap()	githttp: imap_send.rs cmd_main	same
+http-fetch.c	cmd_main	0, that of fetch_using_walker()	githttp: http_fetch.rs cmd_main	same
+http-push.c	cmd_main	0, 1, -1, -4, -2	githttp: http_push.rs cmd_main	same
+remote-curl.c	cmd_main	1, 0	githttp: remote_curl.rs cmd_main	same
+builtin/add.c	refresh	0, 1	builtin/add.rs refresh	same
+builtin/add.c	add_resolved_files	0, that of failed_to_add()	builtin/add.rs add_resolved_files	same
+builtin/add.c	renormalize_tracked_files	0, that of add_file_to_index(), several joined by |=	builtin/add.rs renormalize_tracked_files	fixed: was 1 for -1
+read-cache.c	add_files_to_cache	0, 1	read_cache.rs add_files_to_cache	same
+builtin/add.c	add_files	0, 1	builtin/add.rs add_files	same
+builtin/add.c	chmod_pathspec	0, -1	builtin/add.rs chmod_pathspec	fixed: was 1 for -1
+builtin/am.c	show_patch	that of run_command(), 0	builtin/am.rs show_patch	same
+apply.c	apply_all_patches	0, 1, 128	apply.rs apply_all_patches	same
+builtin/archive.c	run_remote_archiver	0 or 1 (!!), that of recv_sideband(), that of transport_disconnect(), several joined by |=	builtin/archive.rs run_remote_archiver	same
+archive.c	write_archive	that of the writer of the format	archive.rs write_archive	same
+builtin/backfill.c	do_backfill	-1, that of walk_objects_by_path()	builtin/backfill.rs do_backfill	same
+bisect.c	bisect_clean_state	0, that of refs_delete_refs()	bisect.rs bisect_clean_state	same
+builtin/bisect.c	bisect_terms	-1, 0	builtin/bisect.rs bisect_terms	same
+builtin/bisect.c	bisect_start	-1, BISECT_FAILED, BISECT_OK, that of bisect_append_log_quoted(), that of bisect_auto_next()	builtin/bisect.rs bisect_start	same
+builtin/bisect.c	bisect_next	BISECT_FAILED, res, BISECT_INTERNAL_SUCCESS_1ST_BAD_FOUND, BISECT_ONLY_SKIPPED_LEFT, that of bisect_next_all(), that of bisect_successful(), that of bisect_skipped_commits()	builtin/bisect.rs bisect_next	same
+builtin/bisect.c	bisect_log	-1, BISECT_FAILED, BISECT_OK, that of copy_fd()	builtin/bisect.rs bisect_log	same
+builtin/bisect.c	bisect_replay	-1, BISECT_FAILED, that of bisect_auto_next()	builtin/bisect.rs bisect_replay	same
+builtin/bisect.c	bisect_skip	that of bisect_state()	builtin/bisect.rs bisect_skip	same
+builtin/bisect.c	bisect_visualize	BISECT_FAILED, that of run_command()	builtin/bisect.rs bisect_visualize	same
+builtin/bisect.c	bisect_run	BISECT_FAILED, -1, BISECT_OK, that of do_bisect_run(), that of bisect_state()	builtin/bisect.rs bisect_run	same
+builtin/branch.c	delete_branches	0, 1	builtin/branch.rs delete_branches	same
+builtin/branch.c	delete_merged_branches	0, that of delete_branches()	builtin/branch.rs delete_merged_branches	same
+builtin/cat-file.c	batch_objects	0	builtin/cat_file.rs batch_objects	same
+builtin/cat-file.c	cat_one_file	0, 1, -1, that of cmd_ls_tree(), that of stream_blob()	builtin/cat_file.rs cat_one_file	same
+builtin/check-ignore.c	check_ignore_stdin_paths	0	builtin/check_ignore.rs check_ignore_stdin_paths	same
+builtin/check-ignore.c	check_ignore	number of ignored paths	builtin/check_ignore.rs check_ignore	same
+builtin/check-ref-format.c	check_ref_format_branch	0	builtin/check_ref_format.rs check_ref_format_branch	same
+builtin/checkout.c	checkout_main	that of checkout_paths(), that of checkout_branch()	builtin/checkout.rs checkout_main	same
+builtin/clone.c	checkout	that of run_hooks_opt(), that of run_command(), several joined by |=, exit 128	builtin/clone.rs checkout	same
+commit-graph.c	commit_graph_verify	0, 1	commit_graph.rs commit_graph_verify	same
+builtin/commit.c	dry_run_commit	0, 1, that of run_status()	in the caller	same
+builtin/config.c	get_urlmatch	0, 1	builtin/config.rs get_urlmatch	same
+builtin/config.c	get_color	-1, 0	builtin/config.rs get_color	same
+builtin/config.c	get_value	CONFIG_GENERIC_ERROR, CONFIG_INVALID_PATTERN, CONFIG_INVALID_KEY, 0, 1	config.rs get_value	same
+config.c	repo_config_set_multivar_in_file_gently	CONFIG_NO_WRITE, CONFIG_NO_LOCK, CONFIG_INVALID_FILE, CONFIG_NOTHING_SET, CONFIG_INVALID_PATTERN, 0, that of write_error()	config.rs repo_config_set_multivar_in_file_gently	same
+config.c	repo_config_set_in_file_gently	that of repo_config_set_multivar_in_file_gently()	config.rs repo_config_set_in_file_gently	same
+config.c	repo_config_rename_section_in_file	that of repo_config_copy_or_rename_section_in_file()	config.rs repo_config_rename_section_in_file	same
+builtin/config.c	show_editor	-1, 0	builtin/config.rs show_editor	same
+builtin/config.c	get_colorbool	0, 1, that of want_color()	builtin/config.rs get_colorbool	same
+diff.c	diff_result_code	0, 1, 2, several joined by |=	diff/flush.rs diff_result_code	same
+builtin/difftool.c	print_tool_help	that of run_command()	builtin/difftool.rs print_tool_help	same
+builtin/difftool.c	run_dir_diff	1, ret, 0, -1, that of run_command()	builtin/difftool.rs run_dir_diff	same
+builtin/difftool.c	run_file_diff	that of run_command()	builtin/difftool.rs run_file_diff	same
+fetch-pack.c	report_unmatched_refs	0, 1	fetch_pack.rs report_unmatched_refs	same
+transport.c	transport_fetch_refs	that of the transport	in the caller	same
+builtin/fetch.c	fetch_one	that of do_fetch()	builtin/fetch.rs fetch_one	same
+builtin/fetch.c	fetch_multiple	0, 1 (!!), result of the children	builtin/fetch.rs fetch_multiple	same
+fmt-merge-msg.c	fmt_merge_msg	0	fmt_merge_msg.rs fmt_merge_msg	same
+builtin/for-each-ref.c	for_each_ref_core	0	builtin/for_each_ref.rs for_each_ref_core	same
+builtin/for-each-repo.c	run_command_on_repo	that of run_command()	builtin/for_each_repo.rs run_command_on_repo	same
+builtin/gc.c	maintenance_run_tasks	0, 1	builtin/gc.rs maintenance_run_tasks	same
+builtin/gc.c	update_background_schedule	-1, 0	builtin/gc/schedule.rs update_background_schedule	same
+builtin/history.c	commit_became_empty	-1, that of oideq()	in the caller	same
+builtin/history.c	setup_revwalk	-1, that of repo_is_descendant_of(), that of revwalk_contains_merges(), 0	builtin/history.rs setup_revwalk	same
+builtin/history.c	commit_tree_ext	that of fill_commit_message(), that of commit_tree_extended()	builtin/history.rs commit_tree_ext	same
+builtin/history.c	handle_reference_updates	that of compute_pending_ref_updates(), that of apply_pending_ref_updates()	in the caller	same
+builtin/history.c	commit_tree_with_edited_message	-1, that of commit_tree_ext()	in the caller	same
+builtin/history.c	split_commit	-1, that of write_ondisk_index(), that of read_index_from(), that of run_add_p_index(), that of commit_tree_ext(), 0	builtin/history.rs split_commit	same
+builtin/history.c	resolve_squash_range	that of setup_squash_revisions(), -1, that of build_squash_message(), 0	builtin/history.rs resolve_squash_range	same
+builtin/history.c	compute_pending_ref_updates	that of replay_revisions()	builtin/history.rs compute_pending_ref_updates	same
+builtin/history.c	find_head_tree_change	-1, 0	builtin/history.rs find_head_tree_change	same
+builtin/history.c	apply_pending_ref_updates	-1, that of handle_ref_update(), 0	in the caller	same
+hook.c	run_hooks_opt	0, -1, status of a hook	hook.rs run_hooks_opt	same
+builtin/last-modified.c	last_modified_init	-1, 0, or what is left of the arguments	in the caller	same
+builtin/last-modified.c	last_modified_run	0	in the caller	same
+builtin/log.c	show_blob_object	that of odb_stream_blob_to_fd(), 0	builtin/log.rs show_blob_object	same
+builtin/log.c	show_tag_object	-1, 0	builtin/log.rs show_tag_object	same
+builtin/merge-base.c	handle_is_ancestor	0, 1, exit 128	builtin/merge_base.rs handle_is_ancestor	same
+builtin/merge-base.c	handle_octopus	128, 1, 0	in the caller	same
+builtin/merge-base.c	handle_independent	1, 0	in the caller	same
+builtin/merge-base.c	handle_fork_point	1, 0	builtin/merge_base.rs handle_fork_point	same
+builtin/merge-base.c	show_merge_base	-1, 1	builtin/merge_base.rs show_merge_base	same
+merge-ort-wrappers.c	merge_ort_generic	-1, 0, 1, that of merge_ort_recursive()	merge_ort_wrappers.rs merge_ort_generic	same
+builtin/merge-tree.c	real_merge	0, 1, exit 128	builtin/merge_tree.rs real_merge	same
+builtin/merge-tree.c	trivial_merge	0	builtin/merge_tree.rs trivial_merge	same
+builtin/merge.c	merge_trivial	-1, 0	builtin/merge.rs merge_trivial	same
+commit-reach.c	repo_in_merge_bases	that of repo_is_descendant_of()	commit_reach.rs repo_in_merge_bases	same
+builtin/merge.c	try_merge_strategy	2, 0, 1, that of try_merge_command(), that of merge_ort_recursive()	builtin/merge.rs try_merge_strategy	same
+builtin/merge.c	finish_automerge	0	builtin/merge.rs finish_automerge	same
+builtin/merge.c	suggest_conflicts	1	builtin/merge.rs suggest_conflicts	same
+midx-write.c	write_midx_file_only	that of write_midx_internal()	midx_write.rs write_midx_file_only	same
+midx-write.c	write_midx_file	that of write_midx_internal()	midx_write.rs write_midx_file	same
+midx-write.c	write_midx_file_compact	that of write_midx_internal()	midx_write.rs write_midx_file_compact	same
+midx.c	verify_midx_file	0, 1	midx.rs verify_midx_file	same
+midx-write.c	expire_midx_packs	0, that of write_midx_internal()	midx_write.rs expire_midx_packs	same
+midx-write.c	midx_repack	0, 1, that of write_midx_internal()	midx_write.rs midx_repack	same
+notes.c	for_each_note	that of for_each_note_helper()	in the caller	same
+builtin/notes.c	notes_copy_from_stdin	0, 1	builtin/notes.rs notes_copy_from_stdin	same
+exec-cmd.c	execv_git_cmd	-1	in the caller	same
+builtin/notes.c	merge_abort	0, -1, -2, -3, one for each failure	builtin/notes.rs merge_abort	same
+builtin/notes.c	merge_commit	that of merge_abort()	builtin/notes.rs merge_commit	same
+notes-merge.c	notes_merge	0, that of merge_from_diffs(), exit 128	in the caller	same
+builtin/notes.c	remove_one_note	-1, 0, status	builtin/notes.rs remove_one_note	same
+pack-refs.c	pack_refs_core	that of refs_optimize()	pack_refs.rs pack_refs_core	same
+builtin/pull.c	pull_into_void	1, 0	builtin/pull.rs pull_into_void	same
+builtin/pull.c	run_merge	that of run_command()	builtin/pull.rs run_merge	same
+builtin/pull.c	run_rebase	that of run_command()	builtin/pull.rs run_rebase	same
+builtin/pull.c	rebase_submodules	that of run_command()	in the caller	same
+builtin/pull.c	update_submodules	0, 1, 128, status of a child	builtin/pull.rs update_submodules	same
+builtin/push.c	push_multiple	0, 1	builtin/push.rs push_multiple	same
+range-diff.c	show_range_diff	0, -1	range_diff.rs show_range_diff	same
+builtin/rebase.c	finish_rebase	0, that of sequencer_remove_state(), -1	builtin/rebase.rs finish_rebase	same
+sequencer.c	sequencer_remove_state	0, -1	sequencer.rs sequencer_remove_state	same
+dir.c	remove_dir_recursively	that of remove_dir_recurse()	dir.rs remove_dir_recursively	same
+builtin/rebase.c	checkout_up_to_date	0, -1	builtin/rebase.rs checkout_up_to_date	same
+builtin/rebase.c	run_specific_rebase	-1, 0, that of run_sequencer_rebase(), that of run_am()	builtin/rebase.rs run_specific_rebase	same
+refs.c	refs_for_each_reflog	that of do_for_each_ref_iterator()	refs.rs for_each_reflog	same
+refs.c	refs_reflog_expire	that of refs->be->reflog_expire()	refs.rs reflog_expire	same
+reflog.c	reflog_delete	-1, 0, that of refs_reflog_expire(), several joined by |=	reflog.rs reflog_delete	same
+refs.c	refs_delete_reflog	that of refs->be->delete_reflog()	refs.rs delete_reflog	same
+refs.c	refs_fsck	that of refs->be->fsck()	refs.rs fsck	same
+refs.c	refs_update_ref	1	refs.rs update_ref	same
+refs.c	refs_delete_ref	1, 0	refs.rs delete_ref	same
+refs.c	refs_rename_ref	that of refs->be->rename_ref()	refs.rs rename_ref	same
+builtin/remote-ext.c	command_loop	that of run_child(), 1, exit 0	builtin/remote_fd.rs command_loop	same
+builtin/remote.c	migrate_file	0	builtin/remote.rs migrate_file	same
+refs.c	refs_for_each_ref_ext	that of do_for_each_ref_iterator()	refs.rs for_each_ref_ext	same
+refs.c	ref_transaction_prepare	-1, REF_TRANSACTION_ERROR_GENERIC, 0, that of run_transaction_hook(), that of refs->be->transaction_prepare()	in the caller	same
+refs.c	ref_transaction_commit	that of ref_transaction_prepare(), that of refs->be->transaction_finish()	in the caller	same
+config.c	repo_config_set_gently	that of repo_config_set_multivar_gently()	config.rs repo_config_set_gently	same
+refs.c	refs_for_each_ref	that of refs_for_each_ref_ext()	refs.rs for_each_ref	same
+refs.c	refs_delete_refs	0, -1, that of ref_transaction_delete(), that of ref_transaction_commit()	refs.rs delete_refs	same
+builtin/remote.c	show_all	that of for_each_remote()	builtin/remote.rs show_all	same
+builtin/remote.c	prune_remote	0, that of refs_delete_refs(), several joined by |=	builtin/remote.rs prune_remote	same
+run-command.c	run_command	that of finish_command(), that of start_command()	run_command.rs run_command	same
+builtin/remote.c	set_remote_branches	1, 0, exit 2	in the caller	same
+repack-filtered.c	enumerate_promisor_blobs	0, that of odb_for_each_object(), that of list_objects_filter__filter_oidset()	repack_filtered.rs enumerate_promisor_blobs	same
+run-command.c	start_command	-1	run_command.rs start_command	same
+repack.c	finish_pack_objects_cmd	that of finish_command()	repack.rs finish_pack_objects_cmd	same
+repack-cruft.c	write_cruft_pack	that of finish_pack_objects_cmd(), that of start_command()	repack_cruft.rs write_cruft_pack	same
+repack-filtered.c	write_filtered_pack	that of finish_pack_objects_cmd(), that of start_command()	repack_filtered.rs write_filtered_pack	same
+repack-midx.c	repack_write_midx	that of write_midx_included_packs(), that of write_midx_incremental()	repack_midx.rs repack_write_midx	same
+builtin/replace.c	for_each_replace_name	0, 1	in the caller	same
+builtin/replace.c	replace_object	-1, that of replace_object_oid()	builtin/replace.rs replace_object	same
+builtin/replace.c	edit_and_replace	-1, that of replace_object_oid()	builtin/replace.rs edit_and_replace	same
+builtin/replace.c	create_graft	-1, 0, that of replace_object_oid()	builtin/replace.rs create_graft	same
+builtin/replace.c	list_replace_refs	-1, 0	builtin/replace.rs list_replace_refs	same
+replay.c	replay_revisions	-1, 1, 0	replay.rs replay_revisions	same
+builtin/replay.c	handle_ref_update	0, that of ref_transaction_update()	in the caller	same
+builtin/repo.c	print_keys	0	builtin/repo.rs print_keys	same
+builtin/repo.c	print_all_fields	0	in the caller	same
+builtin/repo.c	print_fields	0, -1	in the caller	same
+rerere.c	repo_rerere	0, that of do_plain_rerere()	rerere.rs repo_rerere	same
+rerere.c	rerere_forget	-1, 0, that of write_rr()	rerere.rs rerere_forget	same; "index file corrupt" cannot be reached
+builtin/reset.c	reset_refs	that of refs_update_ref()	builtin/reset.rs reset_refs	same
+builtin/rev-list.c	show_bisect_vars	1, 0	builtin/rev_list.rs show_bisect_vars	same
+builtin/revert.c	run_sequencer	that of sequencer_rollback(), that of sequencer_remove_state(), that of sequencer_continue(), that of sequencer_skip(), that of sequencer_pick_revisions()	builtin/revert.rs run_sequencer	same
+send-pack.c	send_pack	0, ERROR_SEND_PACK_BAD_REF_STATUS, -1, that of receive_status()	send_pack.rs send_pack	same
+connect.c	finish_connect	0, that of finish_command()	connect.rs finish_connect	same
+builtin/show-branch.c	show_merge_base	1, 0	builtin/show_branch.rs show_merge_base	same
+builtin/show-branch.c	show_independent	0	builtin/show_branch.rs show_independent	same
+builtin/sparse-checkout.c	update_working_directory	UPDATE_SPARSITY_SUCCESS, that of update_sparsity()	builtin/sparse_checkout.rs update_working_directory	same
+builtin/sparse-checkout.c	write_patterns_and_update	that of update_working_directory()	builtin/sparse_checkout.rs write_patterns_and_update	same
+builtin/sparse-checkout.c	modify_pattern_list	that of write_patterns_and_update()	builtin/sparse_checkout.rs modify_pattern_list	same
+builtin/sparse-checkout.c	set_config	1, that of set_sparse_index_config(), 0	builtin/sparse_checkout.rs set_config	same
+builtin/sparse-checkout.c	check_rules	0	builtin/sparse_checkout.rs check_rules	same
+builtin/stash.c	do_clear_stash	0, that of refs_delete_ref()	builtin/stash.rs do_clear_stash	same
+builtin/stash.c	do_apply_stash	-1, 0, 1, that of do_restore_untracked() and of children	builtin/stash.rs do_apply_stash	same
+builtin/stash.c	do_drop_stash	-1, 0	builtin/stash.rs do_drop_stash	same
+builtin/stash.c	do_store_stash	-1, 0	builtin/stash.rs do_store_stash	same
+builtin/stash.c	do_create_stash	CREATE_SUCCESS, -1, CREATE_ERROR, CREATE_NO_CHANGES, that of stash_patch(), that of stash_staged()	builtin/stash.rs do_create_stash	same
+builtin/stash.c	push_stash	that of do_push_stash()	builtin/stash.rs push_stash	same
+builtin/stash.c	do_push_stash	0, -1	builtin/stash.rs do_push_stash	same
+builtin/stash.c	do_import_stash	-1, 0	builtin/stash.rs do_import_stash	same
+builtin/stash.c	do_export_stash	-1, 0, that of write_commit_with_parents()	builtin/stash.rs do_export_stash	same
+builtin/submodule--helper.c	get_default_remote_submodule	0, 128	builtin/submodule_helper.rs get_default_remote_submodule	same
+builtin/submodule--helper.c	update_submodules	0, 1, 128, status of a child	builtin/submodule_helper/update.rs update_submodules	same
+submodule-config.c	config_set_in_gitmodules_file_gently	that of repo_config_set_in_file_gently()	submodule_config.rs config_set_in_gitmodules_file_gently	same
+run-command.c	pipe_command	-1, that of finish_command()	run_command.rs pipe_command	same
+builtin/symbolic-ref.c	check_symref	1, 0	builtin/symbolic_ref.rs check_symref	same
+builtin/tag.c	list_tags	0	builtin/tag.rs list_tags	same
+builtin/tag.c	delete_tags	that of for_each_tag_name(), 1	builtin/tag.rs delete_tags	same
+builtin/tag.c	for_each_tag_name	0, 1	builtin/tag.rs for_each_tag_name	same
+builtin/worktree.c	add_worktree	-1, that of ref_store_create_on_disk(), that of refs_update_ref(), that of refs_update_symref(), that of make_worktree_orphan(), that of checkout_worktree(), that of run_hooks_opt()	builtin/worktree.rs add_worktree	same
+wrapper.c	unlink_or_warn	that of warn_if_unremovable()	wrapper.rs unlink_or_warn	same
+builtin/worktree.c	delete_git_work_tree	0, -1	builtin/worktree.rs delete_git_work_tree	same
+builtin/worktree.c	delete_git_dir	that of remove_dir_recursively(), that of unlink()	builtin/worktree.rs delete_git_dir	same
+cache-tree.c	write_index_as_tree	WRITE_TREE_UNREADABLE_INDEX, that of write_index_as_tree_internal()	builtin/am.rs write_index_as_tree	same
+daemon.c	execute	-1, that of run_service()	daemon.rs execute	same
+daemon.c	serve	that of service_loop()	daemon.rs serve	same
+scalar.c	run_git	that of run_command()	scalar.rs run_git	same
+scalar.c	set_config	that of repo_config_set_gently()	scalar.rs set_config	same
+scalar.c	register_dir	-1, 0	scalar.rs register_dir	same
+scalar.c	set_recommended_config	-1, 0	scalar.rs set_recommended_config	same
+scalar.c	unregister_dir	0, -1	scalar.rs unregister_dir	same
+scalar.c	delete_enlistment	-1, 0	scalar.rs delete_enlistment	same
+http-backend.c	bad_request	0	http_backend.rs bad_request	same
+imap-send.c	list_imap_folders	1, 0	githttp: imap_send.rs list_imap_folders	same
+imap-send.c	curl_list_imap_folders	0, 1	githttp: imap_send.rs curl_list_imap_folders	same
+imap-send.c	append_msgs_to_imap	1	githttp: imap_send.rs append_msgs_to_imap	same
+imap-send.c	curl_append_msgs_to_imap	0, 1	githttp: imap_send.rs curl_append_msgs_to_imap	same
+http-fetch.c	fetch_using_walker	that of walker_fetch()	githttp: http_fetch.rs fetch_using_walker	same
+builtin/add.c	failed_to_add	1	in the caller	same
+read-cache.c	add_file_to_index	that of add_to_index()	read_cache.rs add_file_to_index	same
+pkt-line.c	recv_sideband	the kind of the last packet	pkt_line.rs recv_sideband	same
+transport.c	transport_disconnect	0, that of transport->vtable->disconnect()	in the caller	same
+path-walk.c	walk_objects_by_path	-1, that of setup_pending_objects(), that of info->path_fn(), that of walk_path()	path_walk.rs walk_objects_by_path	same
+builtin/bisect.c	bisect_append_log_quoted	-1, 0	builtin/bisect.rs bisect_append_log_quoted	same
+builtin/bisect.c	bisect_auto_next	BISECT_OK, that of bisect_next()	builtin/bisect.rs bisect_auto_next	same
+bisect.c	bisect_next_all	the codes of enum bisect_error, -10 and -11 for the end that succeeds	bisect.rs bisect_next_all	same
+builtin/bisect.c	bisect_successful	BISECT_FAILED, that of append_to_file()	builtin/bisect.rs bisect_successful	same
+builtin/bisect.c	bisect_skipped_commits	-1, 0, that of prepare_revs()	builtin/bisect.rs bisect_skipped_commits	same
+copy.c	copy_fd	COPY_READ_ERROR, COPY_WRITE_ERROR, 0	copy.rs copy_fd	same
+builtin/bisect.c	bisect_state	-1, BISECT_FAILED, that of bisect_auto_next()	builtin/bisect.rs bisect_state	same
+builtin/bisect.c	do_bisect_run	that of run_command()	builtin/bisect.rs do_bisect_run	same
+builtin/cat-file.c	stream_blob	0	builtin/cat_file.rs stream_blob	same
+builtin/checkout.c	checkout_paths	0, 1, -1, that of check_stage(), that of check_stages(), that of checkout_worktree(), that of post_checkout_hook(), several joined by |=	builtin/checkout.rs checkout_paths	same
+builtin/checkout.c	checkout_branch	that of switch_unborn_to_new_branch(), that of switch_branches()	builtin/checkout.rs checkout_branch	same
+builtin/commit.c	run_status	0, 1	builtin/commit.rs run_status	same
+builtin/fetch.c	do_fetch	0, that of truncate_fetch_head(), that of open_fetch_head(), -1, that of prune_refs(), 1, that of commit_ref_transaction()	builtin/fetch.rs do_fetch	same
+builtin/fetch.c	truncate_fetch_head	-1, 0	builtin/fetch.rs truncate_fetch_head	same
+commit-reach.c	repo_is_descendant_of	1, 0, that of repo_in_merge_bases_many(), that of can_all_from_reach()	commit_reach.rs repo_is_descendant_of	same
+builtin/history.c	revwalk_contains_merges	-1, 0	builtin/history.rs revwalk_contains_merges	same
+builtin/history.c	fill_commit_message	-1, 0	builtin/history.rs fill_commit_message	same
+commit.c	commit_tree_extended	-1, 0, that of odb_write_object_ext()	commit.rs commit_tree_extended	same
+builtin/history.c	write_ondisk_index	-1, 0	builtin/history.rs write_ondisk_index	same
+read-cache.c	read_index_from	-1 is not possible, a damaged index dies	in the caller	same
+add-patch.c	run_add_p_index	-1, that of run_add_p_common(), 0	add_patch.rs run_add_p_index	same
+builtin/history.c	setup_squash_revisions	-1, 0	builtin/history.rs setup_squash_revisions	same
+builtin/history.c	build_squash_message	-1, 0	builtin/history.rs build_squash_message	same
+builtin/history.c	handle_ref_update	0, that of ref_transaction_update()	in the caller	same
+merge.c	try_merge_command	that of run_command()	merge.rs try_merge_command	same
+merge-ort-wrappers.c	merge_ort_recursive	-1, 0, 1	merge_ort_wrappers.rs merge_ort_recursive	same
+builtin/rebase.c	run_sequencer_rebase	0, that of do_interactive_rebase(), that of sequencer_continue(), that of edit_todo_file(), that of run_command()	builtin/rebase.rs run_sequencer_rebase	same
+builtin/rebase.c	run_am	that of move_to_original_branch(), that of run_command(), -1	builtin/rebase.rs run_am	same
+builtin/remote-ext.c	run_child	that of bidirectional_transfer_loop(), that of finish_command()	builtin/remote_ext.rs run_child	same
+remote.c	for_each_remote	that of repo_for_each_remote()	remote.rs for_each_remote	same
+builtin/replace.c	replace_object_oid	-1, 0	builtin/replace.rs replace_object_oid	same
+refs.c	ref_transaction_update	REF_TRANSACTION_ERROR_GENERIC, REF_TRANSACTION_ERROR_INVALID_NEW_VALUE, 0	in the caller	same
+sequencer.c	sequencer_rollback	that of rollback_single_pick(), -1, that of sequencer_remove_state()	sequencer/run.rs sequencer_rollback	same
+sequencer.c	sequencer_continue	-1, that of continue_single_pick(), that of read_populate_todo(), that of todo_list_check_against_backup(), that of error_dirty_index(), that of pick_commits()	sequencer/run.rs sequencer_continue	same
+sequencer.c	sequencer_skip	-1, 0, that of sequencer_continue()	sequencer/run.rs sequencer_skip	same
+sequencer.c	sequencer_pick_revisions	-1, that of single_pick(), that of pick_commits()	sequencer/run.rs sequencer_pick_revisions	same
+unpack-trees.c	update_sparsity	UPDATE_SPARSITY_SUCCESS, UPDATE_SPARSITY_WARNINGS, UPDATE_SPARSITY_WORKTREE_UPDATE_FAILURES	unpack_trees.rs update_sparsity	same
+sparse-index.c	set_sparse_index_config	that of repo_config_set_worktree_gently()	sparse_index.rs set_sparse_index_config	same
+builtin/stash.c	stash_patch	CREATE_SUCCESS, CREATE_ERROR, 0, 1, CREATE_EMPTY	builtin/stash.rs stash_patch	same
+builtin/stash.c	stash_staged	CREATE_SUCCESS, CREATE_ERROR, CREATE_EMPTY	builtin/stash.rs stash_staged	same
+builtin/stash.c	write_commit_with_parents	0, -1	builtin/stash.rs write_commit_with_parents	same
+refs.c	ref_store_create_on_disk	that of refs->be->create_on_disk()	in the caller	same
+refs.c	refs_update_symref	that of refs_update_symref_extended()	refs.rs update_symref	same
+builtin/worktree.c	make_worktree_orphan	that of run_command()	builtin/worktree.rs make_worktree_orphan	same
+builtin/worktree.c	checkout_worktree	that of run_command()	builtin/worktree.rs checkout_worktree	same
+daemon.c	run_service	that of daemon_error(), -1, that of service->fn()	daemon.rs run_service	same
+daemon.c	service_loop	0	daemon.rs service_loop	same
+walker.c	walker_fetch	-1, 0	walker.rs walker_fetch	same
+bisect.c	check_good_are_ancestors_of_bad	-1, BISECT_OK, that of check_merge_bases()	bisect.rs check_good_are_ancestors_of_bad	same
+bisect.c	error_if_skipped_commits	BISECT_OK, BISECT_ONLY_SKIPPED_LEFT	bisect.rs error_if_skipped_commits	same
+bisect.c	bisect_checkout	BISECT_FAILED, BISECT_OK	bisect.rs bisect_checkout	same
+builtin/bisect.c	append_to_file	that of write_in_file()	in the caller	same
+builtin/bisect.c	prepare_revs	0, -1	builtin/bisect.rs prepare_revs	same
+builtin/checkout.c	check_stage	0, -1	builtin/checkout.rs check_stage	same
+builtin/checkout.c	check_stages	-1, 0	builtin/checkout.rs check_stages	same
+builtin/checkout.c	checkout_worktree	0, that of checkout_entry(), that of checkout_stage(), that of checkout_merged(), that of run_parallel_checkout(), that of finish_delayed_checkout(), several joined by |=	builtin/checkout.rs checkout_worktree	same
+builtin/checkout.c	post_checkout_hook	that of run_hooks_opt()	builtin/checkout.rs post_checkout_hook	same
+builtin/checkout.c	switch_unborn_to_new_branch	that of refs_update_symref()	builtin/checkout.rs switch_unborn_to_new_branch	same
+builtin/checkout.c	switch_branches	1, ret, 0, that of merge_working_tree(), that of post_checkout_hook()	builtin/checkout.rs switch_branches	same
+builtin/fetch.c	open_fetch_head	-1, 0	in the caller	same
+builtin/fetch.c	prune_refs	0, that of ref_transaction_delete(), that of refs_delete_refs()	builtin/fetch.rs prune_refs	same
+builtin/fetch.c	commit_ref_transaction	that of ref_transaction_commit()	in the caller	same
+add-patch.c	run_add_p_common	-1, 0	in the caller	same
+builtin/rebase.c	do_interactive_rebase	-1, that of sequencer_make_script(), that of complete_action()	builtin/rebase.rs do_interactive_rebase	same
+builtin/rebase.c	edit_todo_file	-1, 0, that of edit_todo_list()	builtin/rebase.rs edit_todo_file	same
+builtin/rebase.c	move_to_original_branch	0, that of reset_working_tree()	builtin/rebase.rs move_to_original_branch	same
+transport-helper.c	bidirectional_transfer_loop	that of tloop_spawnwait_tasks()	transport_helper.rs bidirectional_transfer_loop	same
+run-command.c	finish_command	that of wait_or_whine()	run_command.rs finish_command	same
+sequencer.c	rollback_single_pick	-1, that of reset_merge()	sequencer/run.rs rollback_single_pick	same
+sequencer.c	continue_single_pick	-1, that of run_command()	sequencer/run.rs continue_single_pick	same
+sequencer.c	read_populate_todo	-1, 0	in the caller	same
+rebase-interactive.c	todo_list_check_against_backup	0, that of todo_list_check()	rebase_interactive.rs todo_list_check_against_backup	same
+sequencer.c	error_dirty_index	that of error_resolve_conflict(), -1	sequencer/pick.rs error_dirty_index	same
+sequencer.c	pick_commits	-1, that of stopped_at_head(), that of error_with_patch(), that of sequencer_remove_state(), 0, that of pick_one_commit(), that of do_exec(), that of do_label(), that of do_reset(), that of do_merge(), that of do_update_ref()	sequencer/run.rs pick_commits	same
+sequencer.c	single_pick	-1, 1, 0	sequencer/run.rs single_pick	same
+daemon.c	daemon_error	-1	daemon.rs daemon_error	same
+bisect.c	check_merge_bases	BISECT_OK, that of handle_bad_merge_base(), that of bisect_checkout(), BISECT_INTERNAL_SUCCESS_MERGE_BASE, exit 128	bisect.rs check_merge_bases	same
+builtin/bisect.c	write_in_file	-1, that of fclose()	builtin/bisect.rs write_in_file	same
+builtin/checkout.c	checkout_stage	that of checkout_entry(), 0, -1	builtin/checkout.rs checkout_stage	same
+builtin/checkout.c	checkout_merged	-1, that of checkout_entry()	builtin/checkout.rs checkout_merged	same
+parallel-checkout.c	run_parallel_checkout	that of handle_results()	parallel_checkout.rs run_parallel_checkout	same
+entry.c	finish_delayed_checkout	0, 1 and that of checkout_entry(), joined by |= with the number of paths without a result	entry.rs finish_delayed_checkout	same
+builtin/checkout.c	merge_working_tree	-1, 1, MERGE_WORKING_TREE_UNPACK_FAILED, 0, that of reset_tree(), that of unpack_trees()	builtin/checkout.rs merge_working_tree	same
+refs.c	ref_transaction_delete	that of ref_transaction_update()	in the caller	same
+sequencer.c	sequencer_make_script	0, -1, that of make_script_with_merges()	sequencer/script.rs sequencer_make_script	same
+sequencer.c	complete_action	-1, that of edit_todo_list(), that of pick_commits()	sequencer/run.rs complete_action	same
+rebase-interactive.c	edit_todo_list	-1, -2, -3, -4	rebase_interactive.rs edit_todo_list	same
+reset.c	reset_working_tree	that of update_refs(), 0, -1	reset.rs reset_working_tree	same
+sequencer.c	reset_merge	that of run_command()	sequencer/run.rs reset_merge	same
+advice.c	error_resolve_conflict	-1	advice.rs error_resolve_conflict	same
+sequencer.c	stopped_at_head	0	sequencer/run.rs stopped_at_head	same
+sequencer.c	error_with_patch	-1, the given exit code	sequencer/run.rs error_with_patch	same
+sequencer.c	pick_one_commit	-1, 1, that of error_with_patch(), that of error_failed_squash()	sequencer/run.rs pick_one_commit	same
+sequencer.c	do_exec	-1, that of run_command(), 1	sequencer/run.rs do_exec	same
+sequencer.c	do_label	-1, 0, that of safe_append()	sequencer/run.rs do_label	same
+sequencer.c	do_reset	-1, 0, that of error_resolve_conflict(), that of refs_update_ref()	sequencer/run.rs do_reset	same
+sequencer.c	do_merge	-1, that of fast_forward_to(), that of run_command(), 0, that of merge_ort_recursive(), 1	sequencer/run.rs do_merge	same
+sequencer.c	do_update_ref	-1, 0	sequencer/run.rs do_update_ref	same
+bisect.c	handle_bad_merge_base	BISECT_MERGE_BASE_CHECK, BISECT_FAILED	bisect.rs handle_bad_merge_base	same
+builtin/checkout.c	reset_tree	128, 0	builtin/checkout.rs reset_tree	same
+unpack-trees.c	unpack_trees	that of traverse_trees(), that of unpack_failed(), 0, 1, -1	unpack_trees.rs unpack_trees	same
+sequencer.c	make_script_with_merges	0	sequencer/script.rs make_script_with_merges	same
+sequencer.c	error_failed_squash	-1, that of error_with_patch()	sequencer/run.rs error_failed_squash	same
+sequencer.c	safe_append	-1, 0	sequencer/run.rs safe_append	same
+sequencer.c	fast_forward_to	-1, 0	sequencer/pick.rs fast_forward_to	same
