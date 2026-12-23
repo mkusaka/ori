@@ -24,6 +24,7 @@ t0092-*	stdout	git diagnose .*	Available space on '.*': [\d.]+ GiB \(mount flags
 *	stdout	git --(man|html|info)-path	/.*/(upstream-install|git)/share/(man|doc/git-doc|info)	environment	below the prefix of the installation
 *	std(out|err)	.*> git credential-cache--daemon .*	warning: not storing ephemeral credential	implementation	goes to /dev/null, which is on descriptor 1 after freopen() of macOS in upstream, with 2 closed, and on 2 in ori, with 1 closed. Both are off the pipes of the caller, who sees their end while the daemon runs; 0 and 3 are the same (seen with lsof)
 t0021-*	state	\.git/index	100644 cf7711b63209d0dbc2d030f7fe3513745a9880e4 0 big\tstat file size (0|131073) valid 0 extended 0 flags 0000 length 3	proven	proofs.py big: size 0 if the index was written in the second of the file
+t0021-*	state	\.git/index	100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0 30MB\tstat file size (0|31457310) valid 0 extended 0 flags 0000 length 4	proven	proofs.py big: size 0 if the index was written in the second of the file
 t0021-*	state	\.git/index	100644 ec932cccb47c0e03981d9c1c58aba68b439a0f10 0 test\.t\tstat file(-ctime-mtime)? size (0|57) valid 0 extended 0 flags 0000 length 6	proven	proofs.py rewritten: size 0 if the file was written again in the second of its checkout
 t0021-*	started	git add expanded-keywords expanded-keywords-crlf > rot13\.sh	*	proven	proofs.py rewritten: the filter runs to find that out
 t0411-*	state	err	order	proven	proofs.py orders: two processes write to it
