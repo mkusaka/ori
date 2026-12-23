@@ -921,7 +921,7 @@ impl RevInfo {
         }
         match arg {
             b"-n" => {
-                let Some(count) = args.get(at + 1) else { return error!("-n requires an argument") };
+                let Some(count) = args.get(at + 1) else { return error!(raw "-n requires an argument") };
                 self.set_max_count(count);
                 return 2;
             }
@@ -955,7 +955,7 @@ impl RevInfo {
         let (args, at, out) = ctx.parts();
         let n = self.handle_revision_opt(args, at, out, None);
         if n == 0 {
-            error!("unknown option `{}'", b(out.last().expect("the option was kept")));
+            error!(raw "unknown option `{}'", b(out.last().expect("the option was kept")));
         }
         let Some(n) = usize::try_from(n).ok().filter(|n| *n != 0) else {
             // The error has been reported.
@@ -1119,7 +1119,7 @@ impl RevInfo {
             }
 
             if !self.handle_revision_arg(&line, flags, REVARG_CANNOT_BE_FILENAME) {
-                die!("bad revision '{}'", b(&line));
+                die!(raw "bad revision '{}'", b(&line));
             }
         }
         if seen_dashdash {
@@ -1330,7 +1330,7 @@ pub fn setup_revisions(mut args: Vec<Vec<u8>>, revs: &mut RevInfo, opt: Option<&
 
         if !revs.handle_revision_arg(&args[i], flags, revarg_opt) {
             if seen_dashdash || args[i].starts_with(b"^") {
-                die!("bad revision '{}'", b(&args[i]));
+                die!(raw "bad revision '{}'", b(&args[i]));
             }
 
             // If we didn't have a "--":

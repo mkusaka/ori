@@ -77,7 +77,7 @@ impl Target for Normal {
         write_fl(Location::caller(), &xstrfmt!("atexit elapsed:{:.6} code:{}", seconds(us_abs), code));
     }
 
-    fn error(&self, at: At, fmt: &str, msg: &[u8]) {
+    fn error(&self, at: At, fmt: &[u8], msg: &[u8]) {
         let sep = if fmt.is_empty() { "" } else { " " };
         write_fl(at, &xstrfmt!("error{}{}", sep, b(msg)));
     }

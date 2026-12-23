@@ -247,7 +247,7 @@ fn handle_options(argv: &mut Vec<Vec<u8>>) -> bool {
                 let dir = args.next().unwrap_or_else(|| missing_directory("-C"));
                 if !dir.is_empty() {
                     if chdir(&dir) != 0 {
-                        die_errno!("cannot change to '{}'", b(&dir));
+                        die_errno!(raw "cannot change to '{}'", b(&dir));
                     }
                     envchanged = true;
                 }

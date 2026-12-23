@@ -96,6 +96,7 @@ mod junk {
     /// Like upstream's, not async-signal-safe: a signal in the middle of an
     /// allocation can block the process.
     pub extern "C" fn remove_on_signal(signo: i32) {
+        crate::gettext::in_signal();
         remove();
         sigchain::pop_and_raise(signo);
     }

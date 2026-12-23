@@ -902,7 +902,7 @@ impl RevInfo {
         // reachability crud.
         if let Some(commit) = object.as_commit() {
             if commit.parse(self.repo) < 0 {
-                die!("unable to parse commit {}", b(name));
+                die!(raw "unable to parse commit {}", b(name));
             }
             if uninteresting {
                 mark_parents_uninteresting(self.exclude_first_parent_only, commit);

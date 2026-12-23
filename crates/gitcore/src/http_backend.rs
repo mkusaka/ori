@@ -444,7 +444,7 @@ fn check_content_type(hdr: &mut Vec<u8>, accepted_type: &str) {
             b(&actual_type)
         );
         if msg.len() >= 1024 {
-            die!("protocol error: impossibly long line");
+            die!(raw "protocol error: impossibly long line");
         }
         write_or_die(1, &msg);
         stdio::exit(0);

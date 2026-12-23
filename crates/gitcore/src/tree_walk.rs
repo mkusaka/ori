@@ -318,7 +318,7 @@ pub fn traverse_trees(
     f: &mut TraverseCallback<'_>,
 ) -> i32 {
     if TRAVERSE_TREES_CUR_DEPTH.load(Relaxed) > i64::from(r.settings().max_allowed_tree_depth) {
-        return error!("exceeded maximum allowed tree depth");
+        return error!(raw "exceeded maximum allowed tree depth");
     }
     TRAVERSE_TREES_COUNT.fetch_add(1, Relaxed);
     let depth = TRAVERSE_TREES_CUR_DEPTH.fetch_add(1, Relaxed) + 1;

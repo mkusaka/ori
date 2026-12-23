@@ -147,7 +147,7 @@ impl Zip {
             loop {
                 let io = zstream.deflate(b"", &mut compressed, Z_FINISH);
                 if io.status != Z_OK && io.status != Z_STREAM_END {
-                    die!("deflate error ({})", io.status);
+                    die!(raw "deflate error ({})", io.status);
                 }
                 if io.produced > 0 {
                     self.write(&compressed[..io.produced]);

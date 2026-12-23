@@ -161,7 +161,7 @@ impl PathWalkContext<'_, '_> {
             return error!("failed to walk children of tree {}: not found", oid);
         };
         if tree.parse_gently(repo, true) != 0 {
-            return error!("bad tree object {}", oid);
+            return error!(raw "bad tree object {}", oid);
         }
 
         let mut path = base_path.to_vec();

@@ -217,7 +217,7 @@ pub fn mark_reachable_objects(
         });
     } else {
         if !revs.prepare_walk() {
-            die!("revision walk setup failed");
+            die!(raw "revision walk setup failed");
         }
         traverse_commit_list(revs, &mut cp);
     }
@@ -228,7 +228,7 @@ pub fn mark_reachable_objects(
             die!("unable to mark recent objects");
         }
         if !revs.prepare_walk() {
-            die!("revision walk setup failed");
+            die!(raw "revision walk setup failed");
         }
         traverse_commit_list(revs, &mut cp);
     }

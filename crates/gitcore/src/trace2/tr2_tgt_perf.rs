@@ -145,7 +145,7 @@ impl Target for Perf {
         write_fl(Location::caller(), "atexit", &Columns::abs(us_abs), &xstrfmt!("code:{}", code));
     }
 
-    fn error(&self, at: At, _fmt: &str, msg: &[u8]) {
+    fn error(&self, at: At, _fmt: &[u8], msg: &[u8]) {
         write_fl(at, "error", &Columns::default(), msg);
     }
 

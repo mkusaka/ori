@@ -281,7 +281,6 @@ builtin/prune.c	gitcore::builtin::prune	ported
 builtin/pack-redundant.c	gitcore::builtin::pack_redundant	ported
 grep.c	gitcore::grep	ported
 builtin/grep.c	gitcore::builtin::grep	ported
-gettext.c	gitcore::gettext	ported (messages are not translated)
 prune-packed.c	gitcore::prune_packed	ported
 builtin/prune-packed.c	gitcore::builtin::prune_packed	ported
 builtin/show-index.c	gitcore::builtin::show_index	ported
@@ -472,3 +471,4 @@ sha1dc/sha1.c	crate sha1-checked	replaced
 sha1dc/ubc_check.c	crate sha1-checked	replaced
 sha256/block/sha256.c	crate sha2	replaced
 compiler-tricks/not-constant.c	-	not needed (hides a constant from warnings of the C compiler)
+gettext.c	gitcore::gettext, gitmacros	ported (ordinary output is not translated yet)

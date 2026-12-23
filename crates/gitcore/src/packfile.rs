@@ -796,7 +796,7 @@ impl PackedGit {
         // hash, and the covers function above wouldn't match
         // don't allow an offset too close to the end of the file.
         if self.pack_size.get() == 0 && self.pack_fd.get() == -1 && !self.open_packed_git() {
-            die!("packfile {} cannot be accessed", b(&self.pack_name));
+            die!(raw "packfile {} cannot be accessed", b(&self.pack_name));
         }
         if offset > self.pack_size.get() - rawsz {
             die!("offset beyond end of packfile (truncated pack?)");
@@ -823,7 +823,7 @@ impl PackedGit {
         };
         let window_align = (window_size / 2) as i64;
         if self.pack_fd.get() == -1 && !self.open_packed_git() {
-            die!("packfile {} cannot be accessed", b(&self.pack_name));
+            die!(raw "packfile {} cannot be accessed", b(&self.pack_name));
         }
         let win_offset = (offset / window_align) * window_align;
         let len = (self.pack_size.get() - win_offset).min(window_size as i64) as usize;
@@ -1199,7 +1199,7 @@ impl PackedGit {
                 let index_pos = self.pack_pos_to_index(pack_pos);
                 if !self.check_pack_crc(&mut cursor, obj_offset, len, index_pos) {
                     let oid = self.nth_packed_object_id(index_pos)?;
-                    error!("bad packed object CRC for {}", oid);
+                    error!(raw "bad packed object CRC for {}", oid);
                     self.mark_bad_object(&oid);
                     return None;
                 }
@@ -1279,7 +1279,7 @@ impl PackedGit {
                     // the object.
                     data = patch_delta(&base, &delta_data);
                     if data.is_none() {
-                        error!("failed to apply delta");
+                        error!(raw "failed to apply delta");
                     }
                 }
             }

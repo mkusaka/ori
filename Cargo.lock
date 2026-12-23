@@ -110,6 +110,7 @@ dependencies = [
 name = "gitcore"
 version = "2.98.0"
 dependencies = [
+ "gitmacros",
  "libc",
  "libz-sys",
  "pcre2-sys",
@@ -125,6 +126,10 @@ dependencies = [
  "gitcore",
  "libc",
 ]
+
+[[package]]
+name = "gitmacros"
+version = "2.98.0"
 
 [[package]]
 name = "jobserver"

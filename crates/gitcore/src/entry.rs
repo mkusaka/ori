@@ -69,7 +69,7 @@ fn create_directories(path: &[u8], state: &Checkout) {
 }
 
 fn remove_subtree(path: &mut Vec<u8>) {
-    let Some(dir) = read_dir(path) else { die_errno!("cannot opendir '{}'", b(path)) };
+    let Some(dir) = read_dir(path) else { die_errno!(raw "cannot opendir '{}'", b(path)) };
     let origlen = path.len();
     for de in dir {
         path.push(b'/');
@@ -78,7 +78,7 @@ fn remove_subtree(path: &mut Vec<u8>) {
         if u32::from(st.st_mode) & S_IFMT == S_IFDIR {
             remove_subtree(path);
         } else if unlink(path) != 0 {
-            die_errno!("cannot unlink '{}'", b(path));
+            die_errno!(raw "cannot unlink '{}'", b(path));
         }
         path.truncate(origlen);
     }
@@ -371,7 +371,7 @@ fn write_entry(
     let st = if output.is_temp() { None } else { fstat_checkout_output(fd, state) };
     close(fd);
     if !wrote {
-        return error!("unable to write file {}", b(output.path()));
+        return error!(raw "unable to write file {}", b(output.path()));
     }
     finish_write(ce, st, state, nr_checkouts)
 }

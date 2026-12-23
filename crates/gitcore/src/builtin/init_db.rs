@@ -191,13 +191,15 @@ pub fn cmd_init_db(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo:
 
     if !quiet.get() {
         let full_git_dir = repo.git_dir();
-        printf!(
-            "{} {}Git repository in {}{}\n",
-            if reinit { "Reinitialized existing" } else { "Initialized empty" },
-            if repo.shared_repository() != 0 { "shared " } else { "" },
-            b(full_git_dir),
-            if full_git_dir.is_empty() || full_git_dir.ends_with(b"/") { "" } else { "/" }
-        );
+        let slash = if full_git_dir.is_empty() || full_git_dir.ends_with(b"/") { "" } else { "/" };
+        let dir = b(full_git_dir);
+        let text = match (reinit, repo.shared_repository() != 0) {
+            (true, true) => tr!("Reinitialized existing shared Git repository in {}{}\n", dir, slash),
+            (true, false) => tr!("Reinitialized existing Git repository in {}{}\n", dir, slash),
+            (false, true) => tr!("Initialized empty shared Git repository in {}{}\n", dir, slash),
+            (false, false) => tr!("Initialized empty Git repository in {}{}\n", dir, slash),
+        };
+        printf!("{}", text);
     }
     0
 }

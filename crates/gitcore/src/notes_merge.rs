@@ -227,7 +227,7 @@ impl NotesMergeOptions {
         }
         let test = repo_git_path(self.repo, format!("{NOTES_MERGE_WORKTREE}/.test"));
         if safe_create_leading_directories(Some(self.repo), &test).is_err() {
-            die_errno!("unable to create directory {}", b(&path));
+            die_errno!(raw "unable to create directory {}", b(&path));
         }
         self.has_worktree = true;
     }
@@ -265,7 +265,7 @@ impl NotesMergeOptions {
             LlMergeResult::BinaryConflict => {
                 warning!("Cannot merge binary files: {} ({} vs. {})", p.obj, b(&self.local_ref), b(&self.remote_ref))
             }
-            LlMergeResult::Error => die!("Failed to execute internal merge"),
+            LlMergeResult::Error => die!(raw "Failed to execute internal merge"),
             LlMergeResult::Ok | LlMergeResult::Conflict => {}
         }
         self.write_buf_to_worktree(&p.obj, &result);
@@ -552,7 +552,7 @@ impl NotesMergeOptions {
             die!("partial notes commit has empty message");
         }
 
-        let Some(dir) = read_dir(&path) else { die_errno!("could not open {}", b(&path)) };
+        let Some(dir) = read_dir(&path) else { die_errno!(raw "could not open {}", b(&path)) };
         path.push(b'/');
         let baselen = path.len();
         for e in dir {

@@ -888,7 +888,7 @@ impl FilesRefStore {
         }
         let read_flags = RESOLVE_REF_READING | RESOLVE_REF_NO_RECURSE;
         let Ok(orig) = refs.resolve_ref_unsafe(oldref, read_flags) else {
-            return error!("refname {} not found", old);
+            return error!(raw "refname {} not found", old);
         };
         if orig.flags & REF_ISSYMREF != 0 {
             let what = if copy { "copying" } else { "renaming" };

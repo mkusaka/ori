@@ -47,7 +47,7 @@ fn update_info_file(
 ) -> bool {
     let _ = safe_create_leading_directories(Some(r), path);
     let Some(mut f) = mks_tempfile_sm(&mkpath!("{}_XXXXXX", b(path)), 0, 0o666) else {
-        error_errno!("unable to update {}", b(path));
+        error_errno!(raw "unable to update {}", b(path));
         return false;
     };
     // no problem on ENOENT and old_fp == None, it's stale, now
@@ -70,7 +70,7 @@ fn update_info_file(
         }
     }
     if !ok {
-        error_errno!("unable to update {}", b(path));
+        error_errno!(raw "unable to update {}", b(path));
         f.delete();
     }
     ok

@@ -6,6 +6,7 @@
 //! formatting through these helpers is lossless.
 
 use crate::ctype::iscntrl;
+use crate::gettext::{Msg, gettext};
 use crate::wrapper::write_in_full;
 use crate::{stdio, trace2};
 use std::borrow::Cow;
@@ -99,7 +100,8 @@ pub fn set_errno(e: i32) {
 
 pub fn strerror(e: i32) -> String {
     // SAFETY: strerror returns a valid NUL-terminated string.
-    unsafe { std::ffi::CStr::from_ptr(libc::strerror(e)) }.to_string_lossy().into_owned()
+    // The system may translate it, so that it is in the charset of the locale.
+    b(unsafe { std::ffi::CStr::from_ptr(libc::strerror(e)) }.to_bytes()).to_string()
 }
 
 fn render(args: fmt::Arguments<'_>) -> Vec<u8> {
@@ -111,10 +113,10 @@ fn render(args: fmt::Arguments<'_>) -> Vec<u8> {
 /// `vfreportf()`: one sanitized, truncated line written with a single write.
 fn freport(fd: i32, prefix: &str, msg: &[u8]) {
     const MAX: usize = 4096;
-    let mut line = prefix.as_bytes().to_vec();
+    let mut line = gettext(prefix.as_bytes()).into_owned();
     let start = line.len();
     let msg = &msg[..msg.iter().position(|&c| c == 0).unwrap_or(msg.len())];
-    line.extend_from_slice(&msg[..msg.len().min(MAX - 1 - start)]);
+    line.extend_from_slice(&msg[..msg.len().min((MAX - 1).saturating_sub(start))]);
     for c in &mut line[start..] {
         if iscntrl(*c) && *c != b'\t' && *c != b'\n' {
             *c = b'?';
@@ -215,21 +217,44 @@ fn fmt_of(args: &fmt::Arguments<'_>) -> Cow<'static, str> {
 }
 
 thread_local! {
-    /// The format of the message that is being passed to a routine.
-    static CURRENT_FMT: RefCell<String> = const { RefCell::new(String::new()) };
+    /// The C format of the message that is being passed to a routine.
+    static CURRENT_FMT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 fn trace_error(msg: &[u8]) {
     if trace2::is_enabled() {
-        let fmt = CURRENT_FMT.with_borrow(String::clone);
+        let fmt = CURRENT_FMT.with_borrow(Vec::clone);
         trace2::cmd_error(&fmt, msg);
     }
 }
 
 fn set_fmt(fmt: &str) {
     if trace2::is_enabled() {
-        CURRENT_FMT.set(c_format(fmt));
+        CURRENT_FMT.set(c_format(fmt).into_bytes());
     }
+}
+
+/// Translates a message, and records its format for trace2.
+fn translate(msg: &Msg<'_>) -> Vec<u8> {
+    let (text, fmt) = msg.translate();
+    record(fmt);
+    text
+}
+
+fn record(fmt: Vec<u8>) {
+    if trace2::is_enabled() {
+        CURRENT_FMT.set(fmt);
+    }
+}
+
+/// `fmt_with_err()` for a translated message.
+fn translate_errno(e: i32, msg: &Msg<'_>) -> Vec<u8> {
+    let (mut text, mut fmt) = msg.translate();
+    let err = strerror(e);
+    crate::strbuf::addf(&mut text, format_args!(": {err}"));
+    crate::strbuf::addf(&mut fmt, format_args!(": {}", err.replace('%', "%%")));
+    record(fmt);
+    text
 }
 
 /// `die_message_builtin()`, for the routines that replace others.
@@ -269,21 +294,51 @@ pub fn die_fl(fmt: &str, args: fmt::Arguments<'_>) -> ! {
     if fmt.starts_with("not ported") {
         note_unported(&msg);
     }
+    check_recursion();
+    set_fmt(fmt);
+    die_text(&msg)
+}
+
+#[track_caller]
+fn die_text(msg: &[u8]) -> ! {
+    if let Some(f) = THREAD_DIE.with(Cell::get).or_else(|| get(&DIE_ROUTINE)) {
+        f(msg);
+    }
+    die_message_builtin(msg);
+    stdio::exit(128)
+}
+
+fn check_recursion() {
     if die_is_recursing() {
         let _ = write_in_full(2, b"fatal: recursion detected in die handler\n");
         stdio::exit(128);
     }
-    set_fmt(fmt);
-    if let Some(f) = THREAD_DIE.with(Cell::get).or_else(|| get(&DIE_ROUTINE)) {
-        f(&msg);
+}
+
+/// `die(_("..."), ...)`
+#[track_caller]
+pub fn die_msg(msg: &Msg<'_>) -> ! {
+    if msg.text.starts_with("not ported") {
+        note_unported(&msg.untranslated());
     }
-    die_message_builtin(&msg);
-    stdio::exit(128)
+    check_recursion();
+    die_text(&translate(msg))
+}
+
+#[track_caller]
+pub fn die_errno_msg(e: i32, msg: &Msg<'_>) -> ! {
+    check_recursion();
+    die_text(&translate_errno(e, msg))
 }
 
 #[track_caller]
 pub fn die_fmt(args: fmt::Arguments<'_>) -> ! {
     die_fl(&fmt_of(&args), args)
+}
+
+pub fn die_message_msg(msg: &Msg<'_>) -> i32 {
+    die_message_builtin(&translate(msg));
+    128
 }
 
 pub fn die_message_fmt(args: fmt::Arguments<'_>) -> i32 {
@@ -292,14 +347,26 @@ pub fn die_message_fmt(args: fmt::Arguments<'_>) -> i32 {
     128
 }
 
+pub fn error_msg(msg: &Msg<'_>) -> i32 {
+    error_text(&translate(msg))
+}
+
+pub fn error_errno_msg(e: i32, msg: &Msg<'_>) -> i32 {
+    error_text(&translate_errno(e, msg))
+}
+
 pub fn error_fl(fmt: &str, args: fmt::Arguments<'_>) -> i32 {
     let msg = render(args);
     set_fmt(fmt);
+    error_text(&msg)
+}
+
+fn error_text(msg: &[u8]) -> i32 {
     match get(&ERROR_ROUTINE) {
-        Some(f) => f(&msg),
+        Some(f) => f(msg),
         None => {
-            trace_error(&msg);
-            freport(2, "error: ", &msg);
+            trace_error(msg);
+            freport(2, "error: ", msg);
         }
     }
     -1
@@ -309,14 +376,26 @@ pub fn error_fmt(args: fmt::Arguments<'_>) -> i32 {
     error_fl(&fmt_of(&args), args)
 }
 
+pub fn warning_msg(msg: &Msg<'_>) {
+    warning_text(&translate(msg))
+}
+
+pub fn warning_errno_msg(e: i32, msg: &Msg<'_>) {
+    warning_text(&translate_errno(e, msg))
+}
+
 pub fn warning_fl(fmt: &str, args: fmt::Arguments<'_>) {
     let msg = render(args);
     set_fmt(fmt);
+    warning_text(&msg)
+}
+
+fn warning_text(msg: &[u8]) {
     match get(&WARN_ROUTINE) {
-        Some(f) => f(&msg),
+        Some(f) => f(msg),
         None => {
-            trace_error(&msg);
-            freport(2, "warning: ", &msg);
+            trace_error(msg);
+            freport(2, "warning: ", msg);
         }
     }
 }
@@ -339,8 +418,18 @@ pub fn warning_errno_fl(e: i32, fmt: &str, args: fmt::Arguments<'_>) {
 }
 
 #[track_caller]
+pub fn usage_msg(msg: &Msg<'_>) -> ! {
+    usage_text(&msg.translate().0)
+}
+
+#[track_caller]
 pub fn usage_fmt(args: fmt::Arguments<'_>) -> ! {
-    freport(2, "usage: ", &render(args));
+    usage_text(&render(args))
+}
+
+#[track_caller]
+fn usage_text(msg: &[u8]) -> ! {
+    freport(2, "usage: ", msg);
     // An error before the command dispatch leaves us without a verb to report.
     trace2::cmd_name("_usage_");
     stdio::exit(129)
@@ -429,16 +518,32 @@ pub fn you_still_use_that(command: &str, hint: Option<&str>) -> ! {
     die_fmt(format_args!("refusing to run without --i-still-use-this"))
 }
 
+/// Calls a function with a message, which is translated.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __message {
+    ($f:path, ($($first:expr),*), $fmt:literal $(, $a:expr)* $(,)?) => {
+        $crate::gettext::message!(($f) ($($first,)*) ($crate::gettext::Msg) $fmt $(, $a)*)
+    };
+}
+
+/// `die(_("..."), ...)`. With `raw` before the format, or without a literal,
+/// the message is not translated.
 #[macro_export]
 macro_rules! die {
-    ($fmt:literal $($a:tt)*) => { $crate::usage::die_fl($fmt, format_args!($fmt $($a)*)) };
+    (raw $fmt:literal $($a:tt)*) => { $crate::usage::die_fl($fmt, format_args!($fmt $($a)*)) };
+    ($fmt:literal $($a:tt)*) => { $crate::__message!($crate::usage::die_msg, (), $fmt $($a)*) };
     ($($a:tt)*) => { $crate::usage::die_fmt(format_args!($($a)*)) };
 }
 #[macro_export]
 macro_rules! die_errno {
-    ($fmt:literal $($a:tt)*) => {{
+    (raw $fmt:literal $($a:tt)*) => {{
         let e = $crate::usage::errno();
         $crate::usage::die_errno_fl(e, $fmt, format_args!($fmt $($a)*))
+    }};
+    ($fmt:literal $($a:tt)*) => {{
+        let e = $crate::usage::errno();
+        $crate::__message!($crate::usage::die_errno_msg, (e), $fmt $($a)*)
     }};
     ($($a:tt)*) => {{
         let e = $crate::usage::errno();
@@ -448,14 +553,19 @@ macro_rules! die_errno {
 /// Reports an error and evaluates to -1, like C's `error()`.
 #[macro_export]
 macro_rules! error {
-    ($fmt:literal $($a:tt)*) => { $crate::usage::error_fl($fmt, format_args!($fmt $($a)*)) };
+    (raw $fmt:literal $($a:tt)*) => { $crate::usage::error_fl($fmt, format_args!($fmt $($a)*)) };
+    ($fmt:literal $($a:tt)*) => { $crate::__message!($crate::usage::error_msg, (), $fmt $($a)*) };
     ($($a:tt)*) => { $crate::usage::error_fmt(format_args!($($a)*)) };
 }
 #[macro_export]
 macro_rules! error_errno {
-    ($fmt:literal $($a:tt)*) => {{
+    (raw $fmt:literal $($a:tt)*) => {{
         let e = $crate::usage::errno();
         $crate::usage::error_errno_fl(e, $fmt, format_args!($fmt $($a)*))
+    }};
+    ($fmt:literal $($a:tt)*) => {{
+        let e = $crate::usage::errno();
+        $crate::__message!($crate::usage::error_errno_msg, (e), $fmt $($a)*)
     }};
     ($($a:tt)*) => {{
         let e = $crate::usage::errno();
@@ -464,14 +574,19 @@ macro_rules! error_errno {
 }
 #[macro_export]
 macro_rules! warning {
-    ($fmt:literal $($a:tt)*) => { $crate::usage::warning_fl($fmt, format_args!($fmt $($a)*)) };
+    (raw $fmt:literal $($a:tt)*) => { $crate::usage::warning_fl($fmt, format_args!($fmt $($a)*)) };
+    ($fmt:literal $($a:tt)*) => { $crate::__message!($crate::usage::warning_msg, (), $fmt $($a)*) };
     ($($a:tt)*) => { $crate::usage::warning_fmt(format_args!($($a)*)) };
 }
 #[macro_export]
 macro_rules! warning_errno {
-    ($fmt:literal $($a:tt)*) => {{
+    (raw $fmt:literal $($a:tt)*) => {{
         let e = $crate::usage::errno();
         $crate::usage::warning_errno_fl(e, $fmt, format_args!($fmt $($a)*))
+    }};
+    ($fmt:literal $($a:tt)*) => {{
+        let e = $crate::usage::errno();
+        $crate::__message!($crate::usage::warning_errno_msg, (e), $fmt $($a)*)
     }};
     ($($a:tt)*) => {{
         let e = $crate::usage::errno();
@@ -480,6 +595,8 @@ macro_rules! warning_errno {
 }
 #[macro_export]
 macro_rules! usagef {
+    (raw $fmt:literal $($a:tt)*) => { $crate::usage::usage_fmt(format_args!($fmt $($a)*)) };
+    ($fmt:literal $($a:tt)*) => { $crate::__message!($crate::usage::usage_msg, (), $fmt $($a)*) };
     ($($a:tt)*) => { $crate::usage::usage_fmt(format_args!($($a)*)) };
 }
 /// Reports an internal error and aborts, like C's `BUG()`.

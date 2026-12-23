@@ -163,7 +163,7 @@ fn parse_command(r: &'static Repository, key: &[u8], command: &mut Option<Capabi
     }
     match found {
         Some((c, None)) if c.is_enabled(r) && c.command().is_some() => *command = Some(c),
-        _ => die!("invalid command '{}'", b(out)),
+        _ => die!(raw "invalid command '{}'", b(out)),
     }
     true
 }
@@ -187,7 +187,7 @@ fn process_request(r: &'static Repository, client_hash_algo: &mut HashAlgo) -> b
             PacketReadStatus::Normal => {
                 let line = text_line(&reader);
                 if !parse_command(r, line, &mut command) && !receive_client_capability(r, line, client_hash_algo) {
-                    die!("unknown capability '{}'", b(line));
+                    die!(raw "unknown capability '{}'", b(line));
                 }
                 seen_capability_or_command = true;
                 // Consume the peeked line

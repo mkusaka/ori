@@ -46,7 +46,7 @@ pub fn cmd_fmt_merge_msg(
     let file = inpath
         .into_inner()
         .filter(|path| path != b"-")
-        .map(|path| fopen_read(&path).unwrap_or_else(|| die_errno!("cannot open '{}'", b(&path))));
+        .map(|path| fopen_read(&path).unwrap_or_else(|| die_errno!(raw "cannot open '{}'", b(&path))));
     if strbuf::read(&mut input, file.as_ref().map_or(0, |file| file.fd()), 0) < 0 {
         die_errno!("could not read input file");
     }

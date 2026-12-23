@@ -261,7 +261,7 @@ fn link_or_copy(repo: &'static Repository, symlinks: bool, from: &[u8], to: &[u8
     }
     let mode = stat(from).map_or(0o644, |st| st.st_mode.into());
     if !copy_file(repo, to, from, mode) {
-        error!("could not copy '{}' to '{}'", b(from), b(to));
+        error!(raw "could not copy '{}' to '{}'", b(from), b(to));
         return false;
     }
     true
@@ -351,7 +351,7 @@ fn run_dir_diff(
         }
 
         if lmode != 0 && status != b'C' && !checkout_path(lmode, &loid, src_path, &lstate) {
-            error!("could not write '{}'", b(src_path));
+            error!(raw "could not write '{}'", b(src_path));
             return 1;
         }
 
@@ -361,7 +361,7 @@ fn run_dir_diff(
         }
         if !use_wt_file(repo, workdir, dst_path, &mut roid) {
             if !checkout_path(rmode, &roid, dst_path, &rstate) {
-                error!("could not write '{}'", b(dst_path));
+                error!(raw "could not write '{}'", b(dst_path));
                 return 1;
             }
         } else if !roid.is_null() {

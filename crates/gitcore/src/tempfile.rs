@@ -100,6 +100,7 @@ fn remove_tempfiles_on_exit() {
 }
 
 extern "C" fn remove_tempfiles_on_signal(signo: i32) {
+    crate::gettext::in_signal();
     remove_tempfiles_in_signal();
     sigchain::pop_and_raise(signo);
 }
