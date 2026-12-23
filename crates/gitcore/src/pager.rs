@@ -29,7 +29,7 @@ static OLD_FD2: AtomicI32 = AtomicI32::new(-1);
 /// Is the value coming back from term_columns() just a guess?
 static TERM_COLUMNS_GUESSED: AtomicBool = AtomicBool::new(false);
 
-fn isatty(fd: i32) -> bool {
+pub fn isatty(fd: i32) -> bool {
     // SAFETY: isatty only inspects the descriptor.
     unsafe { libc::isatty(fd) != 0 }
 }

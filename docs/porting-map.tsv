@@ -239,3 +239,6 @@ prompt.c	gitcore::prompt	ported
 http.c	githttp::http	ported
 git-curl-compat.h	githttp::curl	ported (looks at the libcurl that is running)
 rerere.c	gitcore::rerere	ported
+prune-packed.c	gitcore::prune_packed	ported
+builtin/prune-packed.c	gitcore::builtin::prune_packed	ported
+builtin/show-index.c	gitcore::builtin::show_index	ported

@@ -3,7 +3,7 @@
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
     check_ref_format, column, config, credential, diff, get_tar_commit_id, hook, init_db, interpret_trailers, mailinfo,
-    mailsplit, stripspace, url_parse,
+    mailsplit, prune_packed, show_index, stripspace, url_parse,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -479,7 +479,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("patch-id", None, RUN_SETUP_GENTLY),
     cmd("pickaxe", None, RUN_SETUP),
     cmd("prune", None, RUN_SETUP),
-    cmd("prune-packed", None, RUN_SETUP),
+    cmd("prune-packed", Some(prune_packed::cmd_prune_packed), RUN_SETUP),
     cmd("pull", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("push", None, RUN_SETUP),
     cmd("range-diff", None, RUN_SETUP | USE_PAGER),
@@ -506,7 +506,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("shortlog", None, RUN_SETUP_GENTLY | USE_PAGER),
     cmd("show", None, RUN_SETUP),
     cmd("show-branch", None, RUN_SETUP),
-    cmd("show-index", None, RUN_SETUP_GENTLY),
+    cmd("show-index", Some(show_index::cmd_show_index), RUN_SETUP_GENTLY),
     cmd("show-ref", None, RUN_SETUP),
     cmd("sparse-checkout", None, RUN_SETUP),
     cmd("stage", None, RUN_SETUP | NEED_WORK_TREE),

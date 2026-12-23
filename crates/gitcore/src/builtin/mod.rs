@@ -11,5 +11,7 @@ pub mod init_db;
 pub mod interpret_trailers;
 pub mod mailinfo;
 pub mod mailsplit;
+pub mod prune_packed;
+pub mod show_index;
 pub mod stripspace;
 pub mod url_parse;
