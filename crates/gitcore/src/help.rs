@@ -1,17 +1,25 @@
-//! Command listings. Ported from the parts of help.c that only need
-//! command-list.txt.
-//!
-//! The functions that scan `$PATH`, read the config, or list refs are not
-//! ported; the ones here take such data as arguments.
+//! Command listings and suggestions for unknown names. Ported from help.c.
 
+use crate::column::{COL_ENABLE_MASK, COL_ENABLED, ColumnOptions, git_column_config, print_columns};
 use crate::command_list::*;
-use crate::parse_options::utf8_strwidth;
+use crate::config::{git_config_int, parse_config_key, read_early_config, repo_config};
+use crate::dir::read_dir;
+use crate::exec_cmd::git_exec_path;
+use crate::levenshtein::levenshtein;
+use crate::pager::term_columns;
+use crate::parse::git_parse_maybe_bool_text;
 use crate::parse_options::{opt_bool, parse_options};
+use crate::prompt::{PROMPT_ECHO, git_prompt};
+use crate::refs::get_main_ref_store;
+use crate::repository::the_repository;
 use crate::run_command::git_shell_path;
-use crate::stdio::puts;
+use crate::run_command::is_executable;
+use crate::stdio::{self, puts};
 use crate::string_list::StringList;
 use crate::usage::b;
+use crate::utf8::utf8_strwidth;
 use crate::version::{GIT_BUILT_FROM_COMMIT, GIT_VERSION};
+use crate::wrapper::{getenv, sleep_millisec};
 use std::cell::Cell;
 
 const COMMON_CATEGORIES: &[(u32, &str)] = &[
@@ -57,7 +65,7 @@ pub fn extract_cmds(mask: u32) -> Vec<CmdnameHelp<'static>> {
 
 fn print_command_list(cmds: &[CmdnameHelp<'_>], mask: u32, longest: usize) {
     for cmd in cmds.iter().filter(|cmd| cmd.category & mask != 0) {
-        let pad = longest.saturating_sub(utf8_strwidth(cmd.name));
+        let pad = longest.saturating_sub(utf8_strwidth(cmd.name) as usize);
         printf!("   {}   {:pad$}{}\n", b(cmd.name), "", b(cmd.help));
     }
 }
@@ -121,7 +129,7 @@ pub fn list_all_cmds_help(
         list.sort();
         puts("\nCommand aliases");
         for name in list.strings() {
-            longest = longest.max(utf8_strwidth(name));
+            longest = longest.max(utf8_strwidth(name) as usize);
         }
         let cmds: Vec<CmdnameHelp<'_>> = list
             .iter()
@@ -202,19 +210,227 @@ impl Cmdnames {
     }
 }
 
-/// `list_all_main_cmds()`
-pub fn list_all_main_cmds(_list: &mut StringList) {
-    die!("not ported: listing the programs in the exec path");
+fn pretty_print_cmdnames(cmds: &Cmdnames, colopts: u32) {
+    let list: Vec<&[u8]> = cmds.names.iter().map(|c| &c.name[..]).collect();
+    // always enable column display, we only consult column.* about layout
+    // strategy and stuff
+    let colopts = (colopts & !COL_ENABLE_MASK) | COL_ENABLED;
+    let copts = ColumnOptions { indent: Some(b"  ".to_vec()), padding: 2, ..ColumnOptions::default() };
+    print_columns(&list, colopts, Some(&copts), term_columns);
 }
 
-/// `list_all_other_cmds()`
-pub fn list_all_other_cmds(_list: &mut StringList) {
-    die!("not ported: listing the programs in the path");
+fn list_commands_in_dir(cmds: &mut Cmdnames, path: &[u8], prefix: &[u8]) {
+    for de in read_dir(path).into_iter().flatten() {
+        let Some(ent) = de.name.strip_prefix(prefix) else { continue };
+        if is_executable(&[path, b"/", &de.name].concat()) {
+            cmds.add(ent.strip_suffix(b".exe").unwrap_or(ent));
+        }
+    }
 }
+
+/// `load_command_list()`: returns the commands that are built in or in the exec
+/// path, and the others in `$PATH`.
+pub fn load_command_list(prefix: &[u8]) -> (Cmdnames, Cmdnames) {
+    let (mut main_cmds, mut other_cmds) = (Cmdnames::default(), Cmdnames::default());
+    let exec_path = git_exec_path();
+    crate::git::load_builtin_commands(prefix, &mut main_cmds);
+    list_commands_in_dir(&mut main_cmds, &exec_path, prefix);
+    main_cmds.sort_u();
+    if let Some(env_path) = getenv("PATH") {
+        for path in env_path.split(|&c| c == b':').filter(|path| *path != exec_path) {
+            list_commands_in_dir(&mut other_cmds, path, prefix);
+        }
+        other_cmds.sort_u();
+    }
+    other_cmds.exclude(&main_cmds);
+    (main_cmds, other_cmds)
+}
+
+pub fn list_commands(main_cmds: &Cmdnames, other_cmds: &Cmdnames) {
+    let mut colopts = 0;
+    repo_config(Some(the_repository()), &mut |var, value, _| {
+        git_column_config(var, value, Some(b"help"), &mut colopts)
+    });
+    if !main_cmds.names.is_empty() {
+        printf!("available git commands in '{}'\n\n", b(&git_exec_path()));
+        pretty_print_cmdnames(main_cmds, colopts);
+        puts("");
+    }
+    if !other_cmds.names.is_empty() {
+        puts("git commands available from elsewhere on your $PATH");
+        puts("");
+        pretty_print_cmdnames(other_cmds, colopts);
+        puts("");
+    }
+}
+
+pub fn list_all_main_cmds(list: &mut StringList) {
+    for cmd in load_command_list(b"git-").0.names {
+        list.append(cmd.name);
+    }
+}
+
+pub fn list_all_other_cmds(list: &mut StringList) {
+    for cmd in load_command_list(b"git-").1.names {
+        list.append(cmd.name);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Autocorrect {
+    Show,
+    Prompt,
+    Never,
+    Immediately,
+    /// Tenths of a second to wait.
+    Delay(i32),
+}
+
+fn parse_autocorrect(value: Option<&[u8]>) -> Option<Autocorrect> {
+    match (git_parse_maybe_bool_text(value), value) {
+        (Some(true), _) | (_, Some(b"immediate")) => Some(Autocorrect::Immediately),
+        (Some(false), _) | (_, Some(b"show")) => Some(Autocorrect::Show),
+        (_, Some(b"prompt")) => Some(Autocorrect::Prompt),
+        (_, Some(b"never")) => Some(Autocorrect::Never),
+        _ => None, // other random text
+    }
+}
+
+/// An empirically derived magic number
+const SIMILARITY_FLOOR: usize = 7;
 
 /// `help_unknown_cmd()`: exits, or returns the command to run instead.
 pub fn help_unknown_cmd(cmd: &[u8]) -> Vec<u8> {
-    die!("not ported: looking for commands similar to '{}'", b(cmd));
+    // Without a setting nothing is corrected, but similar commands are shown.
+    let mut autocorrect = Autocorrect::Show;
+    let mut aliases = Cmdnames::default();
+    read_early_config(Some(the_repository()), &mut |var, value, kvi| {
+        if var == b"help.autocorrect" {
+            autocorrect = parse_autocorrect(value).unwrap_or_else(|| match git_config_int(var, value, kvi) {
+                v if v < 0 || v == 1 => Autocorrect::Immediately,
+                0 => Autocorrect::Show,
+                v => Autocorrect::Delay(v),
+            });
+        }
+        // Also use aliases for command lookup
+        match parse_config_key(var, b"alias") {
+            // [alias "name"] command = value
+            Some((Some(subsection), b"command")) => aliases.add(subsection),
+            Some((Some(_), _)) => aliases.add(&var[b"alias.".len()..]),
+            // alias.name = value
+            Some((None, key)) => aliases.add(key),
+            None => {}
+        }
+        0
+    });
+
+    // Disable autocorrection prompt in a non-interactive session
+    // SAFETY: isatty only inspects the descriptor.
+    let interactive = unsafe { libc::isatty(0) != 0 && libc::isatty(2) != 0 };
+    if autocorrect == Autocorrect::Prompt && !interactive {
+        autocorrect = Autocorrect::Never;
+    }
+    let not_a_command = || eprintf!("git: '{}' is not a git command. See 'git --help'.\n", b(cmd));
+    if autocorrect == Autocorrect::Never {
+        not_a_command();
+        stdio::exit(1);
+    }
+
+    let (mut main_cmds, mut other_cmds) = load_command_list(b"git-");
+    main_cmds.names.append(&mut aliases.names);
+    main_cmds.names.append(&mut other_cmds.names);
+    main_cmds.sort_u();
+
+    let common_cmds = extract_cmds(COMMON_MASK);
+    let mut common = common_cmds.iter().peekable();
+    // This abuses `len` for levenshtein distance
+    for candidate in &mut main_cmds.names {
+        let name = &candidate.name[..];
+        // An exact match means we have the command, but for some reason
+        // exec'ing it gave us ENOENT; probably it's a bad interpreter in the
+        // #! line.
+        if name == cmd {
+            die!(
+                "'{}' appears to be a git command, but we were not\nable to execute it. Maybe git-{} is broken?",
+                b(cmd),
+                b(cmd)
+            );
+        }
+        // Does the candidate appear in the list of common commands?
+        while common.next_if(|c| c.name < name).is_some() {}
+        candidate.len = if common.next_if(|c| c.name == name).is_some() && name.starts_with(cmd) {
+            0 // Give prefix match a very good score
+        } else {
+            (levenshtein(cmd, name, 0, 2, 1, 3) + 1) as usize
+        };
+    }
+    let names = &mut main_cmds.names;
+    names.sort_by(|a, b| (a.len, &a.name).cmp(&(b.len, &b.name)));
+    if names.is_empty() {
+        die!("Uh oh. Your system reports no Git commands at all.");
+    }
+
+    // skip and count prefix matches
+    let mut n = names.iter().take_while(|c| c.len == 0).count();
+    let best_similarity = match names.get(n) {
+        // prefix matches with everything? that is too ambiguous
+        None => SIMILARITY_FLOOR + 1,
+        Some(first) => {
+            // count all the most similar ones
+            n += names[n..].iter().take_while(|c| c.len == first.len).count();
+            first.len
+        }
+    };
+    let similar_enough = best_similarity < SIMILARITY_FLOOR;
+    if autocorrect != Autocorrect::Show && n == 1 && similar_enough {
+        let assumed = names.swap_remove(0).name;
+        eprintf!("WARNING: You called a Git command named '{}', which does not exist.\n", b(cmd));
+        match autocorrect {
+            Autocorrect::Prompt => {
+                let answer = git_prompt(&xstrfmt!("Run '{}' instead [y/N]? ", b(&assumed)), PROMPT_ECHO);
+                if !matches!(answer.first(), Some(b'y' | b'Y')) {
+                    stdio::exit(1);
+                }
+            }
+            Autocorrect::Delay(tenths) => {
+                let seconds = f64::from(tenths as f32) / 10.0;
+                eprintf!("Continuing in {:.1} seconds, assuming that you meant '{}'.\n", seconds, b(&assumed));
+                sleep_millisec(tenths.wrapping_mul(100));
+            }
+            _ => eprintf!("Continuing under the assumption that you meant '{}'.\n", b(&assumed)),
+        }
+        return assumed;
+    }
+
+    not_a_command();
+    if similar_enough {
+        eprintf!("\nThe most similar command{}\n", if n == 1 { " is" } else { "s are" });
+        for c in &names[..n] {
+            eprintf!("\t{}\n", b(&c.name));
+        }
+    }
+    stdio::exit(1)
+}
+
+/// `help_unknown_ref()`: reports `error` about a reference, with suggestions.
+pub fn help_unknown_ref(name: &[u8], cmd: &str, error: &str) -> ! {
+    let refs = get_main_ref_store(the_repository());
+    let mut suggested = Vec::new();
+    refs.for_each_ref(&mut |r| {
+        // A remote branch of the same name is deemed similar
+        if r.name.starts_with(b"refs/remotes/") && r.name.rsplit(|&c| c == b'/').next() == Some(name) {
+            suggested.push(refs.shorten_unambiguous_ref(r.name, true));
+        }
+        0
+    });
+    eprintf!("{}: {} - {}\n", cmd, b(name), error);
+    if !suggested.is_empty() {
+        eprintf!("\nDid you mean {}?\n", if suggested.len() == 1 { "this" } else { "one of these" });
+        for s in &suggested {
+            eprintf!("\t{}\n", b(s));
+        }
+    }
+    stdio::exit(1)
 }
 
 /// `get_version_info()`. The format of this string should be kept stable for

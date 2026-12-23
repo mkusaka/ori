@@ -1,10 +1,11 @@
 //! Port of the helpers for the index: t/helper/test-read-cache.c,
 //! test-write-cache.c, test-dump-cache-tree.c, test-dump-split-index.c,
-//! test-dump-fsmonitor.c, test-scrap-cache-tree.c, test-cache-tree.c and
+//! test-dump-fsmonitor.c, test-fsmonitor-client.c, test-scrap-cache-tree.c, test-cache-tree.c and
 //! test-lazy-init-name-hash.c.
 
 use gitcore::cache_tree::{CacheTree, WRITE_TREE_DRY_RUN, WRITE_TREE_REPAIR, WRITE_TREE_SILENT};
 use gitcore::environment::git_default_config;
+use gitcore::fsmonitor_ipc;
 use gitcore::lockfile::{LOCK_DIE_ON_ERROR, LockFile};
 use gitcore::parse::strtoimax;
 use gitcore::parse_options::*;
@@ -14,9 +15,9 @@ use gitcore::setup::setup_git_directory;
 use gitcore::trace::getnanotime;
 use gitcore::tree::parse_tree_indirect;
 use gitcore::usage::b;
-use gitcore::wrapper::write_file_buf;
+use gitcore::wrapper::{write_file_buf, write_in_full};
 use gitcore::{die, printf, xstrfmt};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 fn count(args: &[Vec<u8>]) -> i64 {
     if args.len() == 2 { strtoimax(&args[1], 0).0 } else { 1 }
@@ -306,5 +307,34 @@ pub fn cmd_lazy_init_name_hash(args: &mut Vec<Vec<u8>>) -> i32 {
     if multi {
         time_runs(true, count);
     }
+    0
+}
+
+/// Reads the `.git/index` to get the last token written to the FSMonitor Index
+/// Extension.
+fn token_from_index() -> Vec<u8> {
+    let r = the_repository();
+    r.index().read_file(r.index_file(), false);
+    let last_update = r.index().fsmonitor_last_update.borrow().clone();
+    last_update.unwrap_or_else(|| die!("index file does not have fsmonitor extension"))
+}
+
+pub fn cmd_fsmonitor_client(args: &mut Vec<Vec<u8>>) -> i32 {
+    const USAGE: &[&str] = &["test-tool fsmonitor-client query [<token>]", "test-tool fsmonitor-client flush"];
+    let token: RefCell<OptString> = RefCell::default();
+    let options = [opt_string(0, "token", &token, "token", "command token to send to the server")];
+    parse_options(args, None, &options, USAGE, 0);
+    let [subcmd] = &args[..] else { usage_with_options(USAGE, &options) };
+    drop(options);
+    setup_git_directory(the_repository());
+    let answer = match &subcmd[..] {
+        b"query" => {
+            let token = token.borrow().clone().filter(|token| !token.is_empty()).unwrap_or_else(token_from_index);
+            fsmonitor_ipc::send_query(&token).unwrap_or_else(|| die!("could not query fsmonitor--daemon"))
+        }
+        b"flush" => fsmonitor_ipc::send_command(b"flush"),
+        _ => die!("Unhandled subcommand: '{}'", b(subcmd)),
+    };
+    let _ = write_in_full(1, &answer);
     0
 }

@@ -10,7 +10,6 @@
 //! more than look at entries take one handle at a time with [`IndexState::ce`].
 
 mod disk;
-mod pending;
 
 pub use crate::cache_entry::*;
 pub use disk::{COMMIT_LOCK, SKIP_IF_UNCHANGED, VERIFY_CE_ORDER, VERIFY_INDEX_CHECKSUM, set_alternate_index_output};
@@ -26,6 +25,7 @@ use crate::name_hash::NameHash;
 use crate::object::{
     ObjectType, S_IFDIR, S_IFGITLINK, S_IFLNK, S_IFMT, S_IFREG, create_ce_mode, s_isgitlink, s_issparsedir,
 };
+use crate::object_file::{INDEX_RENORMALIZE, INDEX_WRITE_OBJECT, index_fd, index_path};
 use crate::odb::OBJECT_INFO_FOR_PREFETCH;
 use crate::path::{is_ntfs_dotgit, is_ntfs_dotgitmodules};
 use crate::pathspec::Pathspec;
@@ -43,7 +43,6 @@ use crate::trace2;
 use crate::usage::{b, errno};
 use crate::utf8::{is_hfs_dotgit, is_hfs_dotgitmodules};
 use crate::wrapper::{Stat, lstat};
-pub use pending::*;
 use std::cell::{Cell, Ref, RefCell};
 use std::cmp::Ordering;
 use std::rc::Rc;

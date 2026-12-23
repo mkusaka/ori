@@ -313,6 +313,11 @@ pub fn readlink(path: &[u8]) -> Option<Vec<u8>> {
 
 /// `strbuf_getwholeline()`: replaces `sb`, keeping the terminator.
 pub fn getwholeline(sb: &mut Vec<u8>, fp: &mut Stream, term: u8) -> bool {
+    // The buffer keeps its contents then, which mailinfo depends on.
+    if fp.eof() {
+        return false;
+    }
+    set_errno(0);
     sb.clear();
     fp.read_until(term, sb)
 }

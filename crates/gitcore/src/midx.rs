@@ -526,6 +526,14 @@ impl MultiPackIndex {
         })
     }
 
+    /// The positions of the objects of this layer whose name starts with a byte.
+    pub(crate) fn fanout_range(&self, first: u8) -> Range<u32> {
+        let first = usize::from(first);
+        let fanout = &self.data[self.chunk_oid_fanout.clone()];
+        let start = if first > 0 { get_be32(fanout, 4 * (first - 1)) } else { 0 };
+        self.num_objects_in_base + start..self.num_objects_in_base + get_be32(fanout, 4 * first)
+    }
+
     /// `bsearch_one_midx()`: the position of an object in this layer. `Err` is
     /// where it would be.
     pub fn bsearch_one(&self, oid: &ObjectId) -> Result<u32, u32> {

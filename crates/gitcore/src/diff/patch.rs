@@ -14,6 +14,7 @@ use crate::object_name::repo_find_unique_abbrev;
 use crate::odb::FALLBACK_DEFAULT_ABBREV;
 use crate::quote::{CQUOTE_NODQ, quote_c_style, quote_two_c_style};
 use crate::repository::the_repository;
+use crate::submodule::{show_submodule_diff_summary, show_submodule_inline_diff};
 use crate::usage::b;
 use crate::userdiff::{ExternalDiff, UserdiffDriver, UserdiffFuncname, userdiff_find_by_path};
 use crate::utf8::utf8_width;
@@ -684,7 +685,14 @@ fn builtin_diff(one: &DiffFilespec, two: &DiffFilespec, o: &mut DiffOptions, req
         && is_gitlink_or_absent(two)
         && !diff_filepair_is_phoney(one, two)
     {
-        die!("not ported: --submodule=log and --submodule=diff");
+        let show = match o.submodule_format {
+            DiffSubmoduleFormat::Log => show_submodule_diff_summary,
+            _ => show_submodule_inline_diff,
+        };
+        let path = one.path.borrow().clone();
+        show(o, &path, &one.oid.get(), &two.oid.get(), two.dirty_submodule.get());
+        o.found_changes = true;
+        return;
     }
 
     show_patch(one, two, o, request);

@@ -15,6 +15,7 @@ pub mod transaction;
 use crate::environment::{LOCAL_REPO_ENV, fspatheq};
 use crate::hash::ObjectId;
 use crate::hex::get_oid_hex;
+use crate::list_objects_filter_options::ListObjectsFilterOptions;
 use crate::object::ObjectType;
 use crate::object_file::hash_object_file;
 use crate::object_file_convert::{convert_object_file, repo_oid_to_algop};
@@ -77,6 +78,9 @@ pub struct Odb {
     inmemory_objects: Cell<Option<&'static OdbSourceInmemory>>,
     /// The cached result of [`Odb::count_objects`] and its flags.
     object_count: Cell<Option<(u64, u32)>>,
+    pub(crate) commit_graph: RefCell<Option<Rc<crate::commit_graph::CommitGraph>>>,
+    /// If loading has been attempted.
+    pub(crate) commit_graph_attempted: Cell<bool>,
 }
 
 /// Honor `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
@@ -210,10 +214,18 @@ pub type ForEachObjectCb<'a> = dyn FnMut(&ObjectId, Option<&mut ObjectInfo>) -> 
 
 /// `struct odb_for_each_object_options`
 #[derive(Default, Clone, Copy)]
-pub struct ForEachObjectOptions {
+pub struct ForEachObjectOptions<'a> {
     pub flags: u32,
     /// Only objects whose names match.
     pub prefix: Option<OidPrefix>,
+    /// Optional object filter that allows backends to skip yielding
+    /// objects that are excluded by the filter as an optimization. The
+    /// filter is a best-effort hint: backends may use it to skip
+    /// excluded objects (e.g. by consulting a reachability bitmap), but
+    /// are also free to ignore it entirely and yield every object. As a
+    /// consequence, callers must re-apply the filter on yielded objects
+    /// if they require strict filtering semantics.
+    pub filter: Option<&'a ListObjectsFilterOptions>,
 }
 
 /// Called with the contents of each object, or `None` for a large blob that has
@@ -391,6 +403,8 @@ pub fn odb_new(repo: &'static Repository, flags: u32) -> &'static Odb {
         replace_map: RefCell::new(None),
         inmemory_objects: Cell::new(None),
         object_count: Cell::new(None),
+        commit_graph: RefCell::new(None),
+        commit_graph_attempted: Cell::new(false),
     }));
     odb.source.set(Some(source::odb_source_new(
         odb,
@@ -704,7 +718,7 @@ impl Odb {
     pub fn for_each_object(
         &self,
         request: Option<&ObjectInfo>,
-        opts: &ForEachObjectOptions,
+        opts: &ForEachObjectOptions<'_>,
         cb: &mut ForEachObjectCb<'_>,
     ) -> i32 {
         self.source().for_each_object(request, cb, opts)
@@ -808,7 +822,7 @@ impl Odb {
     /// `odb_close()`: the database can still be used, but reopens its files.
     pub fn close(&self) {
         self.source().close();
-        crate::commit_graph::close_commit_graph(self);
+        crate::commit_graph::commit_graph_close(self);
     }
 
     /// `odb_prepare()`

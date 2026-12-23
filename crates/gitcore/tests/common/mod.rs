@@ -27,6 +27,8 @@ fn upstream() -> Option<PathBuf> {
 pub struct Repo {
     upstream: PathBuf,
     pub dir: PathBuf,
+    /// Whether commands report what they run (`GIT_TRACE`).
+    pub trace: bool,
 }
 
 impl Drop for Repo {
@@ -72,7 +74,7 @@ impl Repo {
         let nr = COUNT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("packs-test-{format}-{}-{nr}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        let repo = Repo { upstream, dir };
+        let repo = Repo { upstream, dir, trace: false };
         repo.git(&["init", "-q", "-b", "main", "--object-format", format, "."]);
         for (name, value) in [("core.logAllRefUpdates", "false"), ("gc.auto", "0"), ("maintenance.auto", "false")] {
             repo.git(&["config", name, value]);
@@ -83,7 +85,11 @@ impl Repo {
     pub fn try_git(&self, args: &[&str], input: &[u8]) -> Output {
         let mut cmd = Command::new(self.upstream.join("git"));
         cmd.arg(format!("--exec-path={}", self.upstream.display())).args(args).current_dir(&self.dir);
-        run(isolate(&mut cmd), input)
+        isolate(&mut cmd);
+        if self.trace {
+            cmd.env("GIT_TRACE", "1");
+        }
+        run(&mut cmd, input)
     }
 
     pub fn git_in(&self, args: &[&str], input: &[u8]) -> Vec<u8> {
@@ -112,6 +118,13 @@ impl Repo {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args([name, "--exact", "--nocapture", "--test-threads=1"]).current_dir(&self.dir);
         isolate(&mut cmd).env("PACKS_TEST_JOB", job).env("GIT_EXEC_PATH", &self.upstream);
+        // Commands that are run must not be those of another version.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::iter::once(self.upstream.clone()).chain(std::env::split_paths(&path));
+        cmd.env("PATH", std::env::join_paths(dirs).unwrap());
+        if self.trace {
+            cmd.env("GIT_TRACE", "1");
+        }
         run(&mut cmd, input)
     }
 

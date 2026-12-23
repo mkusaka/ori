@@ -475,7 +475,7 @@ impl OdbSource for OdbSourceLoose {
         &'static self,
         request: Option<&ObjectInfo>,
         cb: &mut ForEachObjectCb<'_>,
-        opts: &ForEachObjectOptions,
+        opts: &ForEachObjectOptions<'_>,
     ) -> i32 {
         // There are no loose promisor objects, so we can return immediately.
         if opts.flags & ODB_FOR_EACH_OBJECT_PROMISOR_ONLY != 0 {

@@ -1,0 +1,739 @@
+//! Runs the same commands with upstream git and with ours, and compares
+//! output, exit code and the files they leave. Upstream is a test observer
+//! only: tests are skipped with a message when it has not been built. It is
+//! looked for in `$ORI_WORK/upstream`, and otherwise in `.work/upstream` below
+//! any parent directory.
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn upstream() -> Option<PathBuf> {
+    let candidates: Vec<PathBuf> = match std::env::var_os("ORI_WORK") {
+        Some(work) => vec![Path::new(&work).join("upstream")],
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().map(|p| p.join(".work/upstream")).collect(),
+    };
+    let found = candidates.into_iter().find(|p| p.join("git").is_file());
+    if found.is_none() {
+        eprintln!("SKIPPED: no upstream git build found; set ORI_WORK");
+    }
+    found
+}
+
+/// A directory for each side, both seen as `<root>/dir` by the commands.
+struct Pair {
+    root: PathBuf,
+    upstream: PathBuf,
+}
+
+#[derive(PartialEq, Debug)]
+struct Outcome {
+    code: Option<i32>,
+    out: String,
+    err: String,
+    files: BTreeMap<String, String>,
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn text(data: &[u8]) -> String {
+    data.escape_ascii().to_string().replace("\\n", "\n")
+}
+
+fn files(dir: &Path, prefix: &str, out: &mut BTreeMap<String, String>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        let name = format!("{prefix}{}", e.file_name().display());
+        if name == ".git" {
+            continue;
+        } else if e.file_type().unwrap().is_dir() {
+            files(&e.path(), &format!("{name}/"), out);
+        } else {
+            let mode = e.metadata().unwrap().permissions().mode();
+            out.insert(format!("{name} {mode:o}"), text(&std::fs::read(e.path()).unwrap_or_default()));
+        }
+    }
+}
+
+impl Pair {
+    fn new(name: &str) -> Option<Pair> {
+        let upstream = upstream()?;
+        let root = std::env::temp_dir().join(format!("ori-{name}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let pair = Pair { root: root.canonicalize().unwrap(), upstream };
+        for side in ["theirs", "ours"] {
+            std::fs::create_dir_all(pair.root.join(side).join("dir")).unwrap();
+            std::fs::create_dir(pair.root.join(side).join("bin")).unwrap();
+        }
+        symlink(env!("CARGO_BIN_EXE_git"), pair.root.join("ours/bin/git")).unwrap();
+        symlink(pair.upstream.join("git"), pair.root.join("theirs/bin/git")).unwrap();
+        pair.upstream_git(&["init", "-q", "."]);
+        Some(pair)
+    }
+
+    /// Runs upstream git in both directories, to prepare them.
+    fn upstream_git(&self, args: &[&str]) {
+        for side in ["theirs", "ours"] {
+            let mut cmd = self.command("theirs");
+            cmd.args(args).current_dir(self.root.join(side).join("dir"));
+            assert!(cmd.status().unwrap().success(), "{args:?}");
+        }
+    }
+
+    /// Writes a file in both directories.
+    fn file(&self, name: &str, data: impl AsRef<[u8]>, mode: u32) {
+        for side in ["theirs", "ours"] {
+            let path = self.root.join(side).join("dir").join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &data).unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+        }
+    }
+
+    fn command(&self, side: &str) -> Command {
+        let bin = self.root.join(side).join("bin");
+        let dir = self.root.join(side).join("dir");
+        let exec_path = if side == "ours" { &bin } else { &self.upstream };
+        let mut cmd = Command::new(bin.join("git"));
+        cmd.current_dir(&dir).env_clear();
+        cmd.env("PATH", format!("{}:{}:/usr/bin:/bin", bin.display(), dir.display()));
+        cmd.env("HOME", &dir).env("GIT_EXEC_PATH", exec_path).env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd.env("LC_ALL", "C").env("GIT_TEMPLATE_DIR", "").env("GIT_TERMINAL_PROMPT", "0");
+        cmd
+    }
+
+    fn run(&self, side: &str, args: &[&str], env: &[(&str, &str)], input: &[u8]) -> Outcome {
+        let mut cmd = self.command(side);
+        cmd.args(args).envs(env.iter().copied());
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let input = input.to_vec();
+        let writer = std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+        let out = child.wait_with_output().unwrap();
+        writer.join().unwrap();
+        let mut left = BTreeMap::new();
+        files(&self.root.join(side).join("dir"), "", &mut left);
+        let scrub = |data: &[u8]| text(data).replace(&format!("{}/{side}/", self.root.display()), "<root>/");
+        Outcome { code: out.status.code(), out: scrub(&out.stdout), err: scrub(&out.stderr), files: left }
+    }
+
+    /// Returns what both sides printed to stdout.
+    #[track_caller]
+    fn compare_env(&self, args: &[&str], env: &[(&str, &str)], input: impl AsRef<[u8]>) -> String {
+        let mut theirs = self.run("theirs", args, env, input.as_ref());
+        let mut ours = self.run("ours", args, env, input.as_ref());
+        if theirs != ours {
+            // Show only the files that differ.
+            let differing = |a: &BTreeMap<_, _>, b: &BTreeMap<_, _>| {
+                a.iter()
+                    .filter(|(k, v)| b.get(*k) != Some(*v))
+                    .map(|(k, v): (&String, &String)| (k.clone(), v.clone()))
+                    .collect()
+            };
+            (theirs.files, ours.files) = (differing(&theirs.files, &ours.files), differing(&ours.files, &theirs.files));
+            let input = text(input.as_ref());
+            panic!("{args:?} {env:?}\n--- input\n{input}\n--- theirs\n{theirs:#?}\n--- ours\n{ours:#?}");
+        }
+        ours.out
+    }
+
+    #[track_caller]
+    fn compare(&self, args: &[&str], input: impl AsRef<[u8]>) -> String {
+        self.compare_env(args, &[], input)
+    }
+}
+
+/// `-c <config>` for each setting, followed by the arguments.
+fn with_config<'a>(config: &[&'a str], args: &[&'a str]) -> Vec<&'a str> {
+    config.iter().flat_map(|c| ["-c", c]).chain(args.iter().copied()).collect()
+}
+
+/// Reproducible pseudo-random numbers below `n`.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) as usize % n
+    }
+}
+
+/// How many random inputs to try: `$ORI_RANDOM`, or few.
+fn random_rounds() -> usize {
+    std::env::var("ORI_RANDOM").map_or(40, |n| n.parse().unwrap())
+}
+
+/// Upstream's mail samples, one message each.
+fn sample_mails(pair: &Pair) -> Vec<(String, Vec<u8>)> {
+    let data = pair.upstream.join("t/t5100");
+    let mut mails = Vec::new();
+    for mbox in ["sample.mbox", "rfc2047-samples.mbox", "quoted-cr.mbox", "sample.mboxrd"] {
+        let to = pair.root.join(mbox);
+        std::fs::create_dir(&to).unwrap();
+        let out = format!("-o{}", to.display());
+        let mboxrd: &[&str] = if mbox.ends_with("rd") { &["--mboxrd"] } else { &[] };
+        let input = data.join(mbox);
+        let args = [&["mailsplit", &out], mboxrd, &[input.to_str().unwrap()]].concat();
+        assert_eq!(pair.run("theirs", &args, &[], b"").code, Some(0));
+        let mut names: Vec<_> = std::fs::read_dir(&to).unwrap().map(|e| e.unwrap().path()).collect();
+        names.sort();
+        mails.extend(names.iter().map(|p| (p.display().to_string(), std::fs::read(p).unwrap())));
+    }
+    let single = ["nul-plain", "nul-b64.in", "info-from.in", "embed-from.in", "quoted-from.in", "comment.in"];
+    for name in single.iter().chain(&["quoted-string.in"]) {
+        mails.push((name.to_string(), std::fs::read(data.join(name)).unwrap()));
+    }
+    assert!(mails.len() > 35, "{}", mails.len());
+    mails
+}
+
+const FLOWED: &str = "From: A <a@example.com>
+Subject: =?UTF-8?q?flowed=20=C3=A9?=
+ =?ISO-8859-1?B?6Q==?= tail
+Date: Fri, 9 Jun 2006 00:44:16 -0700
+Content-Type: text/plain; charset=ISO-8859-1; format=flowed; delsp=yes
+
+From: B <b@example.com>
+Subject: [PATCH] in body
+  continued
+
+soft \x20
+break\x20
+ stuffed
+\x20
+--\x20
+sig
+---
+ file | 1 +
+
+diff --git a/file b/file
+--- a/file
++++ b/file
+@@ -1 +1,2 @@
+  context\x20
++added
+";
+
+const MULTIPART: &str = "From: \"Doe, John\" <john@example.com> (comment (nested\\)) )
+Subject: Re: re: [PATCH 1/2] [topic] sub:  ject
+Message-ID: <id@example.com>
+Content-Type: multipart/mixed; boundary=\"outer\"
+
+preamble
+--outer
+Content-Type: multipart/alternative; boundary=inner
+
+--inner
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: quoted-printable
+
+log =C3=A9 mess=
+age =3D=
+=ZZ
+-- >8 -- cut here
+Subject: after scissors
+
+real log
+--inner--
+
+--outer
+Content-Transfer-Encoding: base64
+
+LS0tCiBmIHwgMQoKZGlmZiAtLWdpdCBhL2YgYi9mCi0tLSBhL2YKKysrIGIvZgpAQCAtMSArMSBA
+QAotYQ0KK2INCg==
+--outer--
+trailing
+";
+
+#[test]
+fn mailinfo() {
+    let Some(pair) = Pair::new("mailinfo") else { return };
+    let run = |config: &[&str], opts: &[&str], mail: &[u8]| {
+        pair.compare(&with_config(config, &[&["mailinfo"], opts, &["msg", "patch"]].concat()), mail)
+    };
+    let mut mails = sample_mails(&pair);
+    mails.push(("flowed".into(), FLOWED.into()));
+    mails.push(("multipart".into(), MULTIPART.into()));
+    let options: [&[&str]; 7] = [
+        &[],
+        &["-u", "--scissors", "-m"],
+        &["--no-inbody-headers", "-k"],
+        &["-n", "-b", "--quoted-cr=nowarn"],
+        &["--encoding=ISO-8859-1", "--quoted-cr=strip"],
+        &["-b", "--message-id"],
+        &["--scissors", "--no-inbody-headers"],
+    ];
+    for (i, (_, mail)) in mails.iter().enumerate() {
+        run(&[], &[], mail);
+        run(&["i18n.commitencoding=ISO-8859-1"], options[1 + i % (options.len() - 1)], mail);
+    }
+    for (_, mail) in &mails[mails.len() - 2..] {
+        for opts in options {
+            run(&[], opts, mail);
+        }
+    }
+
+    let from = |f: &str| format!("From: {f}\n\nbody\n");
+    for f in [
+        "Real Name <user@example.com>",
+        "user@example.com",
+        "user@example.com (Real Name)",
+        "John (zzz) Doe <john.doe@xz> (Comment)",
+        "bob \"unterminated string smith <bob@example.com>",
+        "bob (unterminated comment smith <bob@example.com>",
+        "\"quoted \\\"pair\\\" , x\" <q@example.com>",
+        "no address",
+        "Bogus <bogus>",
+        "Bogus bogus>",
+        "<a@b> c@d",
+        "very long name very long name very long name very long name very long name <l@example.com>",
+        "@",
+        "=?UTF-8?q?J=C3=B6rg?= =?UTF-8?q?_Doe?= <j@example.com>",
+        "=?UTF-8?x?J?= <j@example.com>",
+        "=?UTF-8?q?ok?= =?UTF-8?q?broken <j@example.com>",
+        "=?NOSUCH?q?ok?= <j@example.com>",
+        "=?UTF-8?q?a=00b?= <j@example.com>",
+        "=??q?a?= <j@example.com>",
+    ] {
+        run(&[], &[], from(f).as_bytes());
+    }
+    for s in [
+        "[PATCH] [other] [PATCH] message",
+        "[other] message",
+        "[PATCH] [other] message",
+        "[other] [PATCH] message",
+        "[PATCH] [PATCH] message",
+        "[unclosed message",
+        "Re: RE: re:x",
+        "reality : check",
+        "  :\t spaces   within  ",
+        "[a]b",
+        "",
+    ] {
+        for opts in [&[][..], &["-k"], &["-b"]] {
+            run(&[], opts, format!("Subject: {s}\n").as_bytes());
+        }
+    }
+    for s in
+        ["-- >8 --", "- - >8 - - cut", "-->8--", "8< 8< 8<", "-- %< -- remove this --", "--------", ">8", "- 8<  -"]
+    {
+        run(&[], &["--scissors"], format!("Subject: x\n\nbefore\nSubject: y\n{s}\nSubject: z\n\nafter\n").as_bytes());
+    }
+    run(&["mailinfo.scissors=true"], &[], MULTIPART.as_bytes());
+    run(&["mailinfo.scissors=true"], &["--no-scissors"], MULTIPART.as_bytes());
+    run(&["mailinfo.quotedcr=strip"], &[], MULTIPART.as_bytes());
+    run(&["mailinfo.quotedcr=bad"], &[], MULTIPART.as_bytes());
+    run(&["mailinfo.quotedcr"], &[], MULTIPART.as_bytes());
+    run(&[], &["--quoted-cr=bad"], MULTIPART.as_bytes());
+    run(&[], &[], b"");
+    run(&[], &[], b" \n\n");
+    run(&[], &["extra"], b"x");
+    run(&[], &["-h"], b"");
+    let missing = pair.run("ours", &["mailinfo", "missing/msg", "patch"], &[], b"x");
+    assert_eq!((missing.code, &*missing.err), (Some(1), "missing/msg: No such file or directory\n"));
+    let nested = "Content-Type: multipart/mixed; boundary=";
+    let nested: String = (0..6).map(|i| format!("{nested}b{i}\n\n--b{i}\n")).collect();
+    run(&[], &[], nested.as_bytes());
+
+    // Damaged mails: lines dropped, repeated or swapped, bytes changed.
+    let mut random = Random(5);
+    let small: Vec<_> = mails.iter().filter(|(_, m)| m.len() < 6000).collect();
+    for _ in 0..random_rounds() {
+        let (_, mail) = small[random.below(small.len())];
+        let mut lines: Vec<Vec<u8>> = mail.split_inclusive(|&c| c == b'\n').map(<[u8]>::to_vec).collect();
+        for _ in 0..1 + random.below(4) {
+            let (i, j) = (random.below(lines.len()), random.below(lines.len()));
+            match random.below(5) {
+                0 if lines.len() > 1 => _ = lines.remove(i),
+                1 => lines.insert(j, lines[i].clone()),
+                2 => lines.swap(i, j),
+                _ => {
+                    let k = random.below(lines[i].len());
+                    lines[i][k] = b"\0\n\r =?_-<>@\"()[]:;8\xe9a\\"[random.below(22)];
+                }
+            }
+        }
+        run(&[], options[random.below(options.len())], &lines.concat());
+    }
+}
+
+#[test]
+fn interpret_trailers() {
+    let Some(pair) = Pair::new("trailers") else { return };
+    pair.file("echoscript", "#!/bin/sh\necho who is \"$1\"\n", 0o755);
+    let patch = "---\n foo | 2 +-\n\ndiff --git a/foo b/foo\n--- a/foo\n+++ b/foo\n@@ -1 +1 @@\n-a\n+b\n-- \n2.98\n";
+    let messages: Vec<String> = [
+        "",
+        "subject",
+        "subject\n\nbody\n",
+        "area: change",
+        "subj: a\nsubj: b\n",
+        "subject\n\nFixes: \nAcked-by= \nReviewed-by: \nSigned-off-by: A <a@example.com>\n",
+        "subject\n\nbody\n\nFixes: x\nAcked-by: Peff\nBug #42\nAcked-by: Junio\n\n\n",
+        "subject\n\nReviewed-by: Johannes\nReviewed-by: Zoe\n   with a long\n\tcontinuation\nSigned-off-by: C\n",
+        "subject\n\nthis is not a trailer\nthis is not a trailer\nI-am-not-configured: x\nReview: y\n",
+        "subject\n\nthis is not a trailer\nSigned-off-by: x\nno\nno: a\n(cherry picked from commit x)\n",
+        "subject\n\n continuation first\nFixes: a\n",
+        "subject\n\nFixes: a\n---\nAcked-by: b\n",
+        "subject\n\nFixes: a\n# comment\n\n# Conflicts:\n#\ta\n",
+        "subject\n\nFixes: a\nConflicts:\n\tone\n\ttwo\n\n",
+        "subject\n\nFixes: a\n# ------------------------ >8 ------------------------\n# x\ndiff\n",
+        "# c\n\n\nsubject\n# c\n\n: no token\nFixes : spaced\nBug#1\nBug : 2\n",
+        "\n\n\n",
+        "subject\n\nnot a trailer: x y\nfixes:lower\nFIXES:upper\n",
+    ]
+    .iter()
+    .flat_map(|m| [m.to_string(), format!("{m}{patch}")])
+    .collect();
+
+    let full: &[&str] = &[
+        "trailer.fix.key=Fixes: ",
+        "trailer.ack.key=Acked-by= ",
+        "trailer.review.key=Reviewed-by",
+        "trailer.bug.key=Bug #",
+        "trailer.sign.key=Signed-off-by: ",
+        "trailer.sign.command=echo \"$GIT_AUTHOR_NAME <x@example.com>\"",
+        "trailer.sign.ifexists=addIfDifferentNeighbor",
+        "trailer.bug.where=before",
+        "trailer.ack.where=after",
+        "trailer.fix.ifmissing=doNothing",
+        "trailer.separators=:=#",
+    ];
+    let configs: Vec<Vec<&str>> = vec![
+        vec![],
+        full.to_vec(),
+        [full, &["trailer.where=start", "trailer.ifexists=replace", "trailer.ifmissing=donothing"]].concat(),
+        vec!["trailer.separators=%:", "trailer.fix.where=before", "core.commentChar=;"],
+        vec!["trailer.bug.cmd=./echoscript", "trailer.bug.ifexists=add", "trailer.x.key=Rep\u{e9}: "],
+        vec!["trailer.fix.command=echo $ARG here; false", "trailer.fix.ifexists=doNothing"],
+        vec!["trailer.where=nowhere", "trailer.fix.ifexists=x", "trailer.fix.ifmissing=y", "trailer.fix.bogus=1"],
+        vec!["trailer.a.key=one", "trailer.a.key=two", "trailer.fix.cmd=a", "trailer.fix.cmd=b"],
+        vec!["trailer.fix.key"],
+        vec!["trailer.separators="],
+    ];
+    let commands: &[&[&str]] = &[
+        &[],
+        &["--trailer", "ack: Peff", "--trailer", "fix=22", "--trailer", "bug: 42", "--trailer", "Reviewed-by:"],
+        &["--trim-empty", "--trailer", "fix", "--trailer", "ack=", "--trailer", "new: value"],
+        &["--parse"],
+        &["--only-trailers", "--trailer", "sign: me", "--trailer", "Fixes: a"],
+        &["--where", "start", "--if-exists", "add", "--trailer", "Fixes: a", "--no-if-exists", "--trailer", "acked: b"],
+        &[
+            "--where=before",
+            "--if-exists=replace",
+            "--if-missing=add",
+            "--trailer=fix:7",
+            "--no-where",
+            "--trailer=a:8",
+        ],
+        &["--if-missing=doNothing", "--trailer", "fix: 1", "--no-if-missing", "--trailer", "zzz: 1"],
+        &["--if-exists=addIfDifferentNeighbor", "--where=after", "--trailer", "Fixes: a", "--trailer", "Fixes: a"],
+        &["--no-divider", "--unfold"],
+        &["--only-input"],
+        &["--trailer", "a:1", "--no-trailer", "--trailer", "b:2"],
+        &["--trailer", ": x", "--trailer", "ok: 1"],
+        &["--trailer", ""],
+    ];
+    for (c, config) in configs.iter().enumerate() {
+        for (i, args) in commands.iter().enumerate() {
+            let args = with_config(config, &[&["interpret-trailers"], *args].concat());
+            // Every message with some of the settings, some with every one.
+            for (_, m) in messages.iter().enumerate().filter(|(j, _)| (c + i + j) % 7 == 0 || (c < 2 && i < 2)) {
+                pair.compare(&args, m);
+            }
+        }
+    }
+
+    pair.file("file", format!("{}{patch}", messages[12]), 0o640);
+    pair.file("other", &messages[5], 0o644);
+    pair.file("readonly", &messages[5], 0o444);
+    std::fs::create_dir(pair.root.join("ours/dir/d")).unwrap();
+    std::fs::create_dir(pair.root.join("theirs/dir/d")).unwrap();
+    let it = |args: &[&str]| pair.compare(&[&["interpret-trailers"], args].concat(), "subject\n");
+    it(&["--trailer", "Fixes: 1", "file", "other"]);
+    it(&["--in-place", "--trailer", "Fixes: 1", "file", "other"]);
+    it(&["--in-place", "missing"]);
+    it(&["--in-place", "readonly"]);
+    it(&["--in-place", "d"]);
+    it(&["--in-place"]);
+    it(&["missing"]);
+    it(&["--parse", "--trailer", "a:b"]);
+    it(&["--where=bad", "--trailer", "a:b"]);
+    it(&["--if-exists=bad"]);
+    it(&["--if-missing=bad"]);
+    it(&["--no-parse"]);
+    it(&["--parse=x"]);
+    it(&["-h"]);
+}
+
+const HELPERS: [(&str, &str); 8] = [
+    ("useless", ""),
+    ("quit", "echo quit=1"),
+    ("verbatim", "test -z \"$1\" || echo username=$1\ntest -z \"$2\" || echo password=$2"),
+    ("expiry", "echo username=$1\necho password=$2\necho password_expiry_utc=$3"),
+    (
+        "cred",
+        "echo 'capability[]=authtype'\necho 'capability[]=state'\necho authtype=$1\necho credential=$2\necho 'state[]=cred:foo'\ntest -z \"$3\" || echo $3",
+    ),
+    ("control", "printf 'username=\\007latrix\\033[31m \\303\\251 Lestrange\\n'"),
+    ("junk", "echo username=x\necho no-separator\necho password=y"),
+    ("fail", "echo username=x\nexit 3"),
+];
+
+#[test]
+fn credential() {
+    let Some(pair) = Pair::new("credential") else { return };
+    for (name, body) in HELPERS {
+        let dump = format!("in=$(cat)\nfor last; do :; done\nprintf '%s\\n' \"{name}: $last\" \"$in\" >&2\n");
+        // The arguments of the helper come before the operation.
+        let script =
+            format!("#!/bin/sh\n{dump}test \"$last\" = get || exit 0\ntest $# -gt 1 || set -- '' ''\n{body}\n");
+        pair.file(&format!("git-credential-{name}"), script, 0o755);
+    }
+    pair.file(
+        "askpass",
+        "#!/bin/sh\necho \"askpass: $*\" >&2\nwhat=$(echo $1 | cut -d' ' -f1)\necho askpass-$what\n",
+        0o755,
+    );
+    pair.file("askempty", "#!/bin/sh\necho\n", 0o755);
+    pair.file("askfail", "#!/bin/sh\nexit 1\n", 0o755);
+    let run_env = |config: &[&str], op: &str, env: &[(&str, &str)], input: &str| {
+        pair.compare_env(&with_config(config, &["credential", op]), env, input)
+    };
+    let run = |config: &[&str], op: &str, input: &str| run_env(config, op, &[("GIT_ASKPASS", "./askpass")], input);
+
+    let http = "protocol=http\nhost=example.com\n";
+    let caps = "capability[]=authtype\ncapability[]=state\n";
+    let inputs = [
+        http.to_owned(),
+        format!("{caps}{http}"),
+        format!("{caps}{http}state[]=a:1\nstate[]=b:2\nwwwauth[]=Basic realm=x\nwwwauth[]=Bearer\n"),
+        format!("{http}username=one\n"),
+        format!("{http}username=one\npassword=two\n"),
+        format!("{http}username=one\npassword=two\npassword_expiry_utc=5\n"),
+        format!("{http}username=one\npassword=two\npassword_expiry_utc=9999999999\noauth_refresh_token=xyz\n"),
+        format!("{caps}{http}authtype=Bearer\ncredential=token\n"),
+        format!("{caps}{http}authtype=Bearer\ncredential=token\nephemeral=1\ncontinue=1\n"),
+        format!("{http}path=foo.git\nunknown=1\n"),
+        "protocol=https\nhost=example.org\npath=foo.git\n\nusername=ignored\n".to_owned(),
+        "protocol=http\n".to_owned(),
+        "host=example.com\n".to_owned(),
+        "url=https://user:pa%40ss@example.com:8080/org/repo.git/\n".to_owned(),
+        "url=cert:///path/to/cert.pem\n".to_owned(),
+        "garbage\n".to_owned(),
+        String::new(),
+        "protocol=http\r\nhost=example.com\r\n".to_owned(),
+    ];
+    let helpers: &[&[&str]] = &[
+        &[],
+        &["useless"],
+        &["verbatim foo bar"],
+        &["verbatim '' three", "verbatim two ''"],
+        &["useless", "verbatim one two", "verbatim three four"],
+        &["quit", "verbatim foo bar"],
+        &["expiry a b 5", "verbatim c d"],
+        &["expiry a b 9999999999"],
+        &["expiry a b junk"],
+        &["cred Bearer token"],
+        &["cred Bearer token ephemeral=1", "useless"],
+        &["cred Multi one continue=1"],
+        &["junk"],
+        &["fail", "missing", "verbatim foo bar"],
+        &["verbatim file file", "", "verbatim cmdline cmdline"],
+        &["!f() { cat >/dev/null; echo username=sh; echo password=$1; }; f"],
+        &["./git-credential-verbatim abs path"],
+    ];
+    for (h, helpers) in helpers.iter().enumerate() {
+        let config: Vec<String> = helpers.iter().map(|h| format!("credential.helper={h}")).collect();
+        let config: Vec<&str> = config.iter().map(|c| c.as_str()).collect();
+        for (i, input) in inputs.iter().enumerate().filter(|(i, _)| h < 2 || (i + h) % 5 == 0) {
+            run(&config, "fill", input);
+            if (i + h) % 3 == 0 {
+                run(&config, "approve", input);
+                run(&config, "reject", input);
+            }
+        }
+    }
+    run(&["credential.helper=control"], "fill", http);
+    run(&["credential.helper=control", "credential.sanitizePrompt=false"], "fill", http);
+
+    // Which configuration applies.
+    let yep = "helper=!echo password=yep; cat >&2;:";
+    let url = "url=https://user@example.com/org/repo.git\n";
+    for partial in [
+        "example.com",
+        "example.com/org/repo.git",
+        "user@example.com",
+        "other@example.com",
+        "https://",
+        "http://",
+        "https://example.com/",
+        "https://example.com/org",
+        "https://example.com/o",
+        "https://example.com/org/repo.git",
+        "https://user@example.com/org/",
+        "https://*.com",
+        "/org/repo.git",
+        "/repo",
+        "dont.use.this",
+        "with%0anewline",
+        "https://example.com:443",
+    ] {
+        run(&[&format!("credential.{partial}.{yep}")], "fill", url);
+        run(
+            &[&format!("credential.{partial}.username=conf"), "credential.helper=useless"],
+            "fill",
+            "url=https://example.com/org/repo.git\n",
+        );
+    }
+    let https = "credential.https://example.com";
+    run(&[&format!("{https}/%2566.git.{yep}")], "fill", "url=https://u@example.com/%2566.git\n");
+    run(
+        &[&format!("{https}/per\u{fa}.git.{yep}"), &format!("{https}.useHttpPath=true")],
+        "fill",
+        "url=https://u@example.com/per%C3%BA.git\n",
+    );
+    run(
+        &[&format!("{https}/path.git.username=bob"), &format!("{https}.username=alice")],
+        "fill",
+        "url=https://example.com/path.git\n",
+    );
+    run(&["credential.https://*.org.useHttpPath", "credential.helper=verbatim a b"], "fill", &inputs[10]);
+    run(&["credential.usehttppath=true"], "fill", "url=https://example.com%23%3f%2f/foo.git\n");
+    run(&["credential.usehttppath=true"], "fill", "url=https://example.com?foo.git\n");
+    run(&["credential.username"], "fill", http);
+    run(&["credential.helper"], "fill", http);
+
+    for url in ["https://one.example.com?%0ahost=two/", "https://example%0d.com/", "no-scheme", "://x", "https://"] {
+        run(&[], "fill", &format!("url={url}\n"));
+        run(&["credential.protectProtocol=false"], "fill", &format!("url={url}\n"));
+    }
+
+    // Where the prompt goes.
+    for env in [
+        &[("GIT_ASKPASS", "./askempty")][..],
+        &[("GIT_ASKPASS", "./askfail")],
+        &[("GIT_ASKPASS", "./no-such-program")],
+        &[("GIT_ASKPASS", ""), ("SSH_ASKPASS", "./askpass")],
+        &[("SSH_ASKPASS", "./askpass")],
+        &[],
+    ] {
+        run_env(&[], "fill", env, http);
+    }
+    run_env(&["core.askpass=./askpass"], "fill", &[("SSH_ASKPASS", "./askfail")], http);
+    run_env(&["credential.interactive=false"], "fill", &[("GIT_ASKPASS", "./askpass")], http);
+    run_env(&["credential.interactive=never", "credential.helper=useless"], "fill", &[], http);
+
+    run(&[], "capability", "");
+    run(&[], "bogus", http);
+    run(&[], "-h", "");
+    pair.compare(&["credential"], "");
+}
+
+#[test]
+fn hook() {
+    let Some(pair) = Pair::new("hook") else { return };
+    pair.file(".git/hooks/pre-commit", "#!/bin/sh\necho hook \"$@\"\ncat\nexit 3\n", 0o755);
+    pair.file("in", "from file\n", 0o644);
+    let config = ["hook.a.command=echo a; cat", "hook.a.event=pre-commit", "hook.b.command=echo b", "hook.b.event=odd"];
+    let run = |args: &[&str]| {
+        pair.compare(&with_config(&config, &[&["hook"], args].concat()), "stdin\n");
+        pair.compare(&[&["hook"], args].concat(), "stdin\n");
+    };
+    for args in [
+        &["run", "pre-commit"][..],
+        &["run", "pre-commit", "--", "x", "y z"],
+        &["run", "pre-commit", "x"],
+        &["run", "--to-stdin=in", "-j1", "pre-commit"],
+        &["run", "-j-2", "pre-commit"],
+        &["run", "odd"],
+        &["run", "--allow-unknown-hook-name", "odd"],
+        &["run", "commit-msg"],
+        &["run", "--ignore-missing", "commit-msg"],
+        &["run"],
+        &["run", "-h"],
+        &["list", "pre-commit"],
+        &["list", "--show-scope", "pre-commit"],
+        &["list", "-z", "--allow-unknown-hook-name", "odd"],
+        &["list", "odd"],
+        &["list", "commit-msg"],
+        &["list"],
+        &["list", "-h"],
+        &[],
+        &["-h"],
+        &["bogus"],
+    ] {
+        run(args);
+    }
+}
+
+#[test]
+fn unknown_commands() {
+    let Some(pair) = Pair::new("unknown") else { return };
+    for name in ["git-frotz", "git-frob.exe", "git-xyzzy"] {
+        pair.file(name, format!("#!/bin/sh\necho {name}\n"), 0o755);
+    }
+    pair.file("git-broken", "#!/no/such/interpreter\n", 0o755);
+    pair.file("git-notexec", "", 0o644);
+    let alias = ["alias.lgf=version", "alias.st.command=version", "alias.odd.other=x"];
+    for cmd in [
+        "xyzzz",
+        "stats",
+        "lgg",
+        "comit",
+        "sta",
+        "zzzzzzzzzzzz",
+        "frotx",
+        "broken",
+        "odd.othr",
+        "vresion",
+        "notexec",
+        "\u{e9}t",
+    ] {
+        pair.compare(&[cmd], "");
+        for value in ["never", "prompt", "show", "0", "1", "-3", "2", "immediate", "yes", "bad"] {
+            if ["xyzzz", "lgg", "vresion", "sta"].contains(&cmd) {
+                let set = format!("help.autocorrect={value}");
+                pair.compare(&with_config(&[&alias[..], &[&set]].concat(), &[cmd]), "");
+            }
+        }
+    }
+    pair.compare(&with_config(&["alias.x=nosuch"], &["x"]), "");
+    // Not compared: git-shell may be installed, and is in upstream's exec path.
+    let ours = pair.run("ours", &["--list-cmds=others"], &[], b"").out;
+    let ours: Vec<_> =
+        ours.lines().filter(|name| ["broken", "frob", "frotz", "notexec", "xyzzy"].contains(name)).collect();
+    assert_eq!(ours, ["broken", "frob", "frotz", "xyzzy"]);
+    pair.compare(&with_config(&["completion.commands=-add foo  -log"], &["--list-cmds=list-mainporcelain,config"]), "");
+}
+
+#[test]
+fn editor() {
+    let Some(pair) = Pair::new("editor") else { return };
+    pair.file("ed", "#!/bin/sh\necho \"args: $#\" >&2\necho '# edited' >>\"$1\"\n", 0o755);
+    pair.file("file", "[a]\n\tb = c\n", 0o644);
+    for env in [
+        &[("GIT_EDITOR", "./ed")][..],
+        &[("GIT_EDITOR", "./ed 'x y'")],
+        &[("GIT_EDITOR", ":")],
+        &[("GIT_EDITOR", "false")],
+        &[("GIT_EDITOR", "./no-such-editor")],
+        &[("GIT_EDITOR", "kill -INT $$;:")],
+        &[("VISUAL", "./ed"), ("EDITOR", "false"), ("TERM", "xterm")],
+        &[("VISUAL", "./ed"), ("EDITOR", "false"), ("TERM", "dumb")],
+        &[("EDITOR", "./ed")],
+        &[],
+    ] {
+        pair.compare_env(&["config", "--file", "file", "--edit"], env, "");
+        pair.compare_env(&with_config(&["core.editor=echo core"], &["config", "edit"]), env, "");
+    }
+}

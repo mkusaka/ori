@@ -173,7 +173,7 @@ pub fn xfopen_read(path: &[u8]) -> Stream {
     fopen_read(path).unwrap_or_else(|| die_errno!("could not open '{}' for reading", b(path)))
 }
 
-fn fopen_write(path: &[u8], extra: i32) -> Option<Stream> {
+pub(crate) fn fopen_write(path: &[u8], extra: i32) -> Option<Stream> {
     let fd = open(path, libc::O_WRONLY | libc::O_CREAT | extra, 0o666);
     (fd >= 0).then(|| Stream::from_fd(fd))
 }

@@ -8,8 +8,10 @@
 
 use crate::abspath::prefix_filename_except_for_dash;
 use crate::parse::{git_env_bool, git_parse_signed, git_parse_unsigned};
+use crate::precompose_utf8::precompose_argv_prefix;
 use crate::stdio;
 use crate::usage::{b, bug_fmt, bug_if_bug, bug_report_fmt, die_message_fmt, errno, set_errno};
+use crate::utf8::utf8_strwidth;
 use crate::wrapper::is_missing_file;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -17,7 +19,6 @@ use std::collections::HashSet;
 use std::fmt;
 use std::panic::Location;
 use std::rc::Rc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use crate::parse_options_cb::*;
@@ -676,30 +677,6 @@ const OPT_SHORT: u32 = 1 << 0;
 const OPT_UNSET: u32 = 1 << 1;
 
 static DISALLOW_ABBREVIATED_OPTIONS: AtomicBool = AtomicBool::new(false);
-static PRECOMPOSE_ARGV: OnceLock<fn(&mut [Vec<u8>])> = OnceLock::new();
-
-/// Installs the macOS `precompose_argv_prefix()`, which needs the config.
-/// Without it, parsing arguments that are not ASCII dies there.
-pub fn set_precompose_argv(f: fn(&mut [Vec<u8>])) {
-    let _ = PRECOMPOSE_ARGV.set(f);
-}
-
-fn precompose_argv(args: &mut [Vec<u8>]) {
-    if cfg!(target_os = "macos") && !args.iter().all(|a| a.is_ascii()) {
-        match PRECOMPOSE_ARGV.get() {
-            Some(f) => f(args),
-            None => die!("not ported: precompose_argv_prefix() for arguments that are not ASCII"),
-        }
-    }
-}
-
-/// `utf8_strwidth()` until utf8.c is ported; exact for ASCII.
-pub(crate) fn utf8_strwidth(s: &[u8]) -> usize {
-    if !s.is_ascii() {
-        die!("not ported: utf8_strwidth() for '{}'", b(s));
-    }
-    s.iter().filter(|c| !c.is_ascii_control()).count()
-}
 
 #[track_caller]
 fn optbug(opt: &Opt<'_>, reason: &str) {
@@ -1712,13 +1689,13 @@ fn parse_options_at(
     }
 
     if flags & PARSE_OPT_ONE_SHOT != 0 {
-        precompose_argv(&mut ctx.argv[at..]);
+        precompose_argv_prefix(&mut ctx.argv[at..], None);
         let consumed = ctx.total - ctx.argc();
         *args = ctx.argv;
         return consumed;
     }
     *args = parse_options_end(ctx);
-    precompose_argv(args);
+    precompose_argv_prefix(args, None);
     args.len()
 }
 
@@ -1807,7 +1784,7 @@ fn usage_argh(opt: &Opt<'_>, out: &mut Vec<u8>) -> usize {
     };
     let text = xstrfmt!("{open}{}{close}", b(opt.argh.unwrap_or(b"...")));
     out.extend_from_slice(&text);
-    utf8_strwidth(&text)
+    utf8_strwidth(&text) as usize
 }
 
 const USAGE_INDENT: &[u8] = b"    ";
