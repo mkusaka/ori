@@ -95,6 +95,7 @@ pub mod remote_ext;
 pub mod remote_fd;
 pub mod repack;
 pub mod replace;
+pub mod replay;
 pub mod repo;
 pub mod rerere;
 pub mod reset;

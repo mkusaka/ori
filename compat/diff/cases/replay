@@ -1,0 +1,79 @@
+git replay -h
+git replay
+git replay main..topic1
+git replay --onto main
+git replay --onto main --advance main topic1..topic2
+git replay --onto main --revert main --advance main topic1..topic2
+git replay --contained --advance main topic1..topic2
+git replay --contained --revert main topic1..topic2
+git replay --contained --onto main --ref refs/heads/x topic1..topic2
+git replay --contained --onto main --linearize topic1..topic2
+git replay --no-onto main topic1..topic2
+git replay --onto missing topic1..topic2
+git replay --onto main^{tree} topic1..topic2
+git replay --onto main missing..topic2
+git replay --onto main topic1..topic2 --bogus
+git replay --onto main ^topic1
+git replay --advance main~1 topic1..topic2
+git replay --advance missing topic1..topic2
+git replay --advance "$(git rev-parse main)" topic1..topic2
+git replay --advance main main..topic1 main..topic2
+git replay --ref-action=bogus --onto main topic1..topic2
+git -c replay.refAction=bogus replay --onto main topic1..topic2
+git -c replay.refAction replay --onto main topic1..topic2
+git -c replay.refAction=print replay --onto main topic1..topic2
+git -c replay.refAction=print replay --ref-action=update --onto main topic1..topic2
+git replay --onto main topic1..topic2; echo "= $?"; git log --graph --format='%h %an %s%n%b' --all; git reflog topic2
+git replay --onto main main..topic1; git log --format=%H topic1; git reflog -1 topic1
+git replay --ref-action=print --onto main main..topic1 | tee upd; git update-ref --stdin <upd
+git replay --onto main main..topic1 main..topic2; git for-each-ref
+git replay --onto main ^main topic1 topic2 empty; git for-each-ref
+git replay --onto main --contained main..topic2; git for-each-ref
+git replay --onto main main..annotated; git for-each-ref
+git replay --onto main topic1~1..topic1~0; git for-each-ref
+git replay --advance main main..topic1; git log --format='%H %s'; git reflog -1 main; git status --short
+git replay --advance main main..empty; git log --format='%H %s'
+git replay --advance main main..same; git log --format='%H %s' main
+git replay --advance topic1 topic1..same; echo "= $?"; git log --format='%H %s' topic1
+git replay --advance heads/topic1 main..same; git log --format='%H %s' topic1
+git replay --advance origin/main main..topic1; git for-each-ref
+git replay --advance main topic1..conflict; echo "= $?"
+git replay --advance topic1 main..conflict; echo "= $?"; git for-each-ref
+git replay --onto topic1 main..conflict; echo "= $?"; git for-each-ref
+git replay --onto main main..merged; echo "= $?"
+git replay --onto main --linearize main..merged; git log --graph --format='%H %s' merged
+git replay --onto main --linearize main..topic1 main..topic2; echo "= $?"
+git replay --advance main --linearize main..merged; git log --graph --format='%H %s' main
+git replay --onto main --ref refs/heads/new main..topic1; git for-each-ref; git reflog refs/heads/new
+git replay --onto main --ref refs/heads/topic2 main..topic1; git for-each-ref
+git replay --onto main --ref new main..topic1; echo "= $?"
+git replay --onto main --ref refs/heads/a..b main..topic1; echo "= $?"
+git replay --onto main --ref refs/heads/new main..topic1 main..topic2; echo "= $?"
+git replay --advance main --ref refs/heads/new main..topic1; git for-each-ref; git reflog new
+git replay --revert main --ref refs/heads/new main~2..main; git log --format='%H %an %s%n%b' new
+git replay --revert main main~1..main; git log --format='%H %an %s%n%b' main; git reflog -1 main
+git replay --revert main main~3..main; git log --format='%H %an %s%n%b' main
+git replay --revert topic1 main~3..main; echo "= $?"; git for-each-ref
+git replay --revert main main; echo "= $?"
+git replay --revert main~1 main~1..main; echo "= $?"
+git replay --revert conflict topic1~1..topic1; echo "= $?"
+git replay --revert main main..merged; echo "= $?"
+git replay --onto main root; git for-each-ref; git log --format='%H %s' root
+git replay --onto root main; echo "= $?"; git log --format='%H %s' main
+git replay --onto main topic1..topic2 --reverse; echo "= $?"
+git replay --onto main topic1..topic2 --date-order; echo "= $?"
+git replay --onto main topic1..topic2 --author-date-order --simplify-merges; echo "= $?"
+git replay --revert main main~2..main --reverse; echo "= $?"
+git replay --onto main main..topic2 --max-count=1; git log --format='%H %s' topic2
+git replay --onto main main..topic2 -- e; git log --format='%H %s' topic2
+git replay --onto main --branches; git for-each-ref
+.git/at topic2; git replay --onto main topic1..HEAD; git for-each-ref; git log -3 --format='%H %s'
+.git/at topic2; git replay --onto main topic1..topic2; git log -3 --format='%H %s'
+.git/on topic2; git replay --onto main topic1..HEAD; git log -3 --format='%H %s'; git status --short
+git branch b1 topic2~1; git branch b2 topic2; git replay --onto main --contained main..topic2; git for-each-ref
+git -C .git/x.git replay --onto main main..topic1; git -C .git/x.git log --format=%H topic1
+mkdir -p sub; cd sub; git replay --onto main main..topic1; git log --format=%H topic1
+GIT_COMMITTER_NAME= git replay --onto main main..topic1; echo "= $?"
+echo x >.git/refs/heads/topic1.lock; git replay --onto main main..topic1 2>&1 | sed 's/^/| /'; git log --format=%s topic1
+git config i18n.commitEncoding ISO-8859-1; .git/on topic1; printf 'caf\351\n' >m; git commit -q --allow-empty -F m; git replay --onto main main..topic1; git cat-file commit topic1
+git config i18n.logOutputEncoding ISO-8859-1; git replay --onto main main..topic1; git cat-file commit topic1

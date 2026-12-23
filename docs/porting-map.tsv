@@ -454,3 +454,5 @@ builtin/reset.c	gitcore::builtin::reset	ported
 add-patch.c	gitcore::add_patch	ported (not compared with upstream completely yet)
 add-interactive.c	gitcore::add_interactive	ported (not compared with upstream completely yet)
 builtin/stash.c	gitcore::builtin::stash	ported (not compared with upstream completely yet)
+replay.c	gitcore::replay	ported
+builtin/replay.c	gitcore::builtin::replay	ported

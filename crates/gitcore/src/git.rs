@@ -11,10 +11,10 @@ use crate::builtin::{
     last_modified, log, ls_files, ls_remote, ls_tree, mailinfo, mailsplit, merge, merge_base, merge_file, merge_index,
     merge_ours, merge_recursive, merge_tree, mktag, mktree, multi_pack_index, mv, name_rev, notes, pack_objects,
     pack_redundant, pack_refs, patch_id, prune, prune_packed, pull, push, range_diff, read_tree, rebase, receive_pack,
-    reflog, refs, remote, remote_ext, remote_fd, repack, replace, repo, rerere, reset, rev_list, rev_parse, revert, rm,
-    send_pack, shortlog, show_branch, show_index, show_ref, stash, stripspace, symbolic_ref, tag, unpack_file,
-    unpack_objects, update_index, update_ref, update_server_info, upload_archive, upload_pack, url_parse, var,
-    verify_commit, verify_pack, verify_tag, write_tree,
+    reflog, refs, remote, remote_ext, remote_fd, repack, replace, replay, repo, rerere, reset, rev_list, rev_parse,
+    revert, rm, send_pack, shortlog, show_branch, show_index, show_ref, stash, stripspace, symbolic_ref, tag,
+    unpack_file, unpack_objects, update_index, update_ref, update_server_info, upload_archive, upload_pack, url_parse,
+    var, verify_commit, verify_pack, verify_tag, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -504,7 +504,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("remote-fd", Some(remote_fd::cmd_remote_fd), NO_PARSEOPT),
     cmd("repack", Some(repack::cmd_repack), RUN_SETUP),
     cmd("replace", Some(replace::cmd_replace), RUN_SETUP),
-    cmd("replay", None, RUN_SETUP),
+    cmd("replay", Some(replay::cmd_replay), RUN_SETUP),
     cmd("repo", Some(repo::cmd_repo), RUN_SETUP),
     cmd("rerere", Some(rerere::cmd_rerere), RUN_SETUP),
     cmd("reset", Some(reset::cmd_reset), RUN_SETUP),
