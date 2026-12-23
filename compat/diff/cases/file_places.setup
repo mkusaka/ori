@@ -1,0 +1,15 @@
+set -e
+git init -q -b main --template= sub; (cd sub; git config maintenance.auto false; echo s >s; git add s; git commit -q -m s; echo t >>s; git commit -q -a -m t)
+git init -q -b main --template= top; cd top; git config maintenance.auto false; git config --global protocol.file.allow always
+printf '1\n2\n3\n4\n5\n6\n7\n8\n9\n' >a; mkdir -p d/e out; echo x >d/e/f; echo o >out/o; echo k >keep; ln -s a link; git add .; git commit -q -m base
+for n in x y; do git checkout -q -b $n main; echo $n >new$n; git add .; git commit -q -m $n; done
+git checkout -q -b one main; sed 's/9/nine/' a >b; cat b >a; rm b; git commit -q -a -m one; echo f1 >>a; git commit -q -a -m 'fixup! base'; echo f2 >>keep; git commit -q -a -m 'squash! one'
+git checkout -q -b clash main; sed 's/9/NINE/' a >b; cat b >a; rm b; echo clash >newx; git add .; git commit -q -m clash
+git checkout -q main; git branch base; git submodule --quiet add ../sub m; git commit -q -m m
+cat >"$HOME/state" <<'X'
+#!/bin/sh
+# The files of a rebase that are there.
+(cd .git && find rebase-merge rebase-apply -type f 2>/dev/null | sort | while read -r f; do echo "$f: $(head -n 3 "$f" | tr '\n' '|')"; done)
+X
+chmod +x "$HOME/state"
+ssh-keygen -q -t ed25519 -N '' -C k -f "$HOME/k"
