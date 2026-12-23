@@ -219,7 +219,10 @@ impl Compare for Test {
                     let name = path.strip_prefix(&self.root).unwrap().display().to_string();
                     let refs = name.contains("/refs/") || name.contains("/logs/");
                     let name = name.find("tmp_pack_").map_or(&name[..], |i| &name[..i + 9]);
-                    files.push(format!("{name} {} {}\n", data.len(), if refs { text(&data) } else { String::new() }));
+                    // An object that is being fetched when the program ends: upstream, too, sometimes
+                    // has got its data by then.
+                    let len = if name.ends_with(".temp") && !name.contains("/pack/") { 0 } else { data.len() };
+                    files.push(format!("{name} {len} {}\n", if refs { text(&data) } else { String::new() }));
                 }
             }
             files.sort();
