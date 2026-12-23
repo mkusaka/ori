@@ -3,7 +3,8 @@
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
     check_ref_format, checkout_index, checkout_worker, column, config, credential, diff, fsmonitor_daemon,
-    get_tar_commit_id, grep, hook, init_db, interpret_trailers, mailinfo, mailsplit, read_tree, stripspace, url_parse,
+    get_tar_commit_id, grep, hook, init_db, interpret_trailers, mailinfo, mailsplit, notes, read_tree, stripspace,
+    url_parse,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -472,7 +473,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("multi-pack-index", None, RUN_SETUP),
     cmd("mv", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("name-rev", None, RUN_SETUP),
-    cmd("notes", None, RUN_SETUP),
+    cmd("notes", Some(notes::cmd_notes), RUN_SETUP),
     cmd("pack-objects", None, RUN_SETUP),
     cmd("pack-redundant", None, RUN_SETUP | NO_PARSEOPT | DEPRECATED),
     cmd("pack-refs", None, RUN_SETUP),
