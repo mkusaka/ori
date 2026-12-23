@@ -91,7 +91,7 @@ impl DiffFilespec {
     /// `alloc_filespec()`
     pub fn new(path: impl Into<Rc<[u8]>>) -> Rc<DiffFilespec> {
         Rc::new(DiffFilespec {
-            oid: Cell::new(crate::repository::the_repository().hash_algo().null_oid()),
+            oid: Cell::new(crate::repository::the_repository().null_oid()),
             path: RefCell::new(path.into()),
             data: RefCell::new(None),
             cnt_data: RefCell::new(None),

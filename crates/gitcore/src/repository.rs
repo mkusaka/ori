@@ -171,6 +171,7 @@ pub struct Repository {
     /// Whether missing objects may be fetched from promisor remotes.
     pub fetch_if_missing: Cell<bool>,
 
+    pub(crate) remote_state: crate::remote::RemoteState,
     pub(crate) promisor_remote_config: crate::promisor_remote::PromisorRemoteConfig,
     pub repository_format_partial_clone: PathCell,
     pub repository_format_worktree_config: Cell<bool>,
@@ -267,6 +268,12 @@ impl Repository {
 
     pub fn hash_algo_opt(&self) -> Option<HashAlgo> {
         self.hash_algo.get()
+    }
+
+    /// `null_oid(repo->hash_algo)`: also usable outside a repository, where the
+    /// algorithm is unknown.
+    pub fn null_oid(&self) -> ObjectId {
+        self.hash_algo_opt().unwrap_or(HashAlgo::Sha1).null_oid()
     }
 
     pub fn objects(&self) -> &'static Odb {
@@ -374,6 +381,7 @@ impl Repository {
         self.config_clear();
         self.submodule_cache.clear();
         self.promisor_remote_config.take();
+        self.remote_state.clear();
         self.objects.set(None);
         *self.index.borrow_mut() = None;
         self.hash_algo.set(None);
