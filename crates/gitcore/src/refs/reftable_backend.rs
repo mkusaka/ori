@@ -420,7 +420,7 @@ impl ReftableRefStore {
         err: &mut Vec<u8>,
     ) -> RefResult {
         let table = self.table_for(refs, tx_data, &transaction.updates[idx].refname, err);
-        let table = table.map_err(RefTransactionError::Reftable)?;
+        let table = table.map_err(|_| RefTransactionError::Generic)?;
         tx_data[table].updates.push((idx, current_oid));
         Ok(())
     }
@@ -442,7 +442,7 @@ impl ReftableRefStore {
         let mut current_oid = refs.repo.hash_algo().null_oid();
         // There is no need to reload the stacks here as this happened when they
         // got locked. So there shouldn't have been any concurrent modification.
-        let (be, rewritten_ref) = self.backend_for(refs, &refname, false).map_err(RefTransactionError::Reftable)?;
+        let (be, rewritten_ref) = self.backend_for(refs, &refname, false).map_err(|_| RefTransactionError::Generic)?;
 
         if flags & REF_LOG_USE_PROVIDED_OIDS != 0 {
             if flags & REF_HAVE_OLD == 0 || flags & REF_HAVE_NEW == 0 || flags & REF_LOG_ONLY == 0 {
@@ -477,7 +477,7 @@ impl ReftableRefStore {
         let mut type_ = transaction.updates[idx].type_;
         let exists = be.read_ref(rewritten_ref, &mut current_oid, referent, &mut type_);
         transaction.updates[idx].type_ = type_;
-        if !exists.map_err(RefTransactionError::Reftable)? {
+        if !exists.map_err(|_| RefTransactionError::Generic)? {
             if transaction.updates[idx].expects_existing_old_ref() {
                 let original = b(transaction.original_update_refname(idx));
                 addf!(*err, _("cannot lock ref '{original}': unable to resolve reference '{name}'"));

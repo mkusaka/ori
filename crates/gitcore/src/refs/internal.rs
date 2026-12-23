@@ -48,8 +48,8 @@ pub enum RefTransactionError {
     ExpectedSymref,
     /// Cannot be created due to a case-insensitive file system.
     CaseConflict,
-    /// An error of the reftables. Upstream returns the number as it is and may
-    /// take it for one of the others, which would hide it in a batch of updates.
+    /// An error of the reftables that belongs to no single update. Upstream returns
+    /// the number as it is, although some of them are also those of the others.
     Reftable(crate::reftable::Error),
 }
 
