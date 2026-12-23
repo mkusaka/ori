@@ -129,6 +129,7 @@ pub type ReportFn = fn(&[u8]);
 static DIE_ROUTINE: Mutex<Option<fn(&[u8]) -> !>> = Mutex::new(None);
 static ERROR_ROUTINE: Mutex<Option<ReportFn>> = Mutex::new(None);
 static WARN_ROUTINE: Mutex<Option<ReportFn>> = Mutex::new(None);
+static DIE_IS_RECURSING: Mutex<Option<fn() -> bool>> = Mutex::new(None);
 static DYING: AtomicUsize = AtomicUsize::new(0);
 static BUG_CALLED: AtomicBool = AtomicBool::new(false);
 static BUG_EXIT_CODE: AtomicI32 = AtomicI32::new(0);
@@ -150,6 +151,10 @@ pub fn set_thread_die_routine(f: Option<fn(&[u8]) -> !>) {
     THREAD_DIE.with(|c| c.set(f));
 }
 
+pub fn set_die_is_recursing_routine(f: fn() -> bool) {
+    *DIE_IS_RECURSING.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+}
+
 pub fn set_error_routine(f: Option<ReportFn>) -> Option<ReportFn> {
     std::mem::replace(&mut *ERROR_ROUTINE.lock().unwrap_or_else(|e| e.into_inner()), f)
 }
@@ -159,6 +164,9 @@ pub fn set_warn_routine(f: Option<ReportFn>) -> Option<ReportFn> {
 }
 
 fn die_is_recursing() -> bool {
+    if let Some(f) = get(&DIE_IS_RECURSING) {
+        return f();
+    }
     const RECURSION_LIMIT: usize = 1024;
     let n = DYING.fetch_add(1, Ordering::Relaxed) + 1;
     if n > RECURSION_LIMIT {
