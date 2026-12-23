@@ -547,8 +547,10 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
                 """What of ori upstream does not do, either: (upstream's, ori's)."""
                 theirs = [self.interrupt(self.upstream, *item[1:])]
                 ours = self.interrupt(self.ori, *item[1:])
-                # What happens first is a matter of luck in some cases.
-                while ours not in theirs and len(theirs) < 5:
+                # What happens first is a matter of luck in some cases: a thread of
+                # upstream reports the end of a filter in about 1 of 5 runs
+                # before the signal ends the command, which 5 runs often miss.
+                while ours not in theirs and len(theirs) < 25:
                     theirs.append(self.interrupt(self.upstream, *item[1:]))
                 return theirs, ours
 
@@ -617,6 +619,15 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
                     os.kill(child, signal.SIGKILL)
                 except ProcessLookupError:
                     outcome += ", child ended"
+            if child and p.poll() is not None:
+                # What the command left behind reports the end of the child.
+                end = time.time() + 20
+                try:
+                    while time.time() < end:
+                        os.killpg(p.pid, 0)
+                        time.sleep(0.02)
+                except (ProcessLookupError, PermissionError):
+                    pass
             for c in connections:
                 c.close()
             if connections:
