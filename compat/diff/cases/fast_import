@@ -1,0 +1,123 @@
+git fast-import -h
+./imp empty extra
+./imp empty --nosuch
+./imp empty --depth=x
+./imp empty --max-pack-size
+./imp empty --cat-blob-fd=-1
+./imp empty --cat-blob-fd=x
+./imp empty --date-format=x
+./imp empty --export-pack-edges=/nonexistent/x
+./imp empty --signed-commits=x
+./imp empty --signed-tags=x
+./imp empty --rewrite-submodules-to=x
+./imp empty --rewrite-submodules-to=n:/nonexistent
+./imp empty --help-me --quiet
+mkdir n; cd n; GIT_DIR=$PWD git fast-import </dev/null
+./imp basic
+./imp basic; git log --format=raw --raw --all; for i in 1 2 3; do git cat-file -p t$i; done
+./imp basic --quiet; git fsck --full; git for-each-ref; git reflog show new
+./imp basic --stats --quiet
+./imp basic --quiet --stats
+git config fastimport.unpacklimit 1; ./imp basic; git verify-pack -v .git/objects/pack/pack-*.idx | grep -v '^\.git'; git log --all --raw --format=%s
+git config fastimport.unpacklimit 1; ./imp basic --depth=0 --export-pack-edges=edges; cat edges
+git config transfer.unpacklimit 1; ./imp basic --quiet; ls .git/objects/pack
+git config fastimport.unpacklimit x; ./imp basic --quiet
+git config pack.compression 0; git config fastimport.unpacklimit 1; ./imp basic --quiet; ls .git/objects/pack
+git config pack.indexversion 1; git config fastimport.unpacklimit 1; ./imp basic --quiet; ls .git/objects/pack
+git config pack.indexversion 9; ./imp basic --quiet
+git config pack.depth 9000; ./imp basic --quiet
+git config pack.packsizelimit 1; ./imp basic
+./imp basic --export-marks=out; cat out
+./imp basic --export-marks=a/b/out; ls a
+./imp basic --relative-marks --export-marks=out; find .git -name out
+./imp basic --export-marks=/nonexistent/out
+./imp basic --quiet; ./imp cycle; git log --oneline new
+./imp basic --quiet; ./imp basic; ./imp basic --force
+./imp merge; git log --graph --raw --format=%s:%P --all; git ls-tree -r m2
+./imp rootcopy; git log --raw --format=%s r
+./imp query
+./imp query2
+./imp query3
+./imp query3 --cat-blob-fd=3 3>three; cat three
+./imp query3 --cat-blob-fd=2 --quiet
+./imp notes; git ls-tree -r refs/notes/x; git notes --ref=x list
+./imp many; git ls-tree -r refs/notes/many | wc -l; git ls-tree refs/notes/many~1 | head -5; git log -3 --notes=many~1 --format=%s:%N many
+./imp many --depth=2; git verify-pack -v .git/objects/pack/pack-*.idx | grep -v '^\.git' | tail -8
+./imp many --active-branches=1 --max-pack-size=1; ls .git/objects/pack
+./imp many --max-pack-size=1m --export-pack-edges=edges; cat edges
+./imp many --max-pack-size=1000
+./imp delta; git verify-pack -v .git/objects/pack/pack-*.idx | grep -v '^\.git'
+./imp delta --depth=3; git verify-pack -v .git/objects/pack/pack-*.idx | grep -v '^\.git'; git fsck
+./imp delta --max-depth=3
+git config pack.depth 2; ./imp delta; git fsck
+./imp branches --active-branches=2; git for-each-ref; git ls-tree -r b1; git ls-tree -r b8
+./imp branches --active-branches=0
+./imp big --big-file-threshold=10; git log --raw --format=%s big; git verify-pack -v .git/objects/pack/pack-*.idx | grep -v '^\.git'
+git config core.bigfilethreshold 10; git config fastimport.unpacklimit 1; ./imp big; git fsck; git show big:y
+known:./imp big --big-file-threshold=37; git show big:y
+./imp big --big-file-threshold=x
+./imp features; git log --format=raw -1 side
+./imp features --date-format=rfc2822; git log --format=raw -1 side
+./imp alias --export-marks=out; cat out; git log --all --graph --format=%s
+./imp usemarks --import-marks=s/marks --export-marks=out; cat out; git log --raw --format=raw -1 um
+./imp usemarks --import-marks=s/marks.eof --export-marks=out; cat out
+./imp usemarks --import-marks=s/marks.none
+./imp usemarks --import-marks=s/marks.bad
+./imp usemarks --import-marks=s/marks.bad2
+./imp usemarks --import-marks=s/marks.bad3
+./imp usemarks --import-marks=s/marks.empty --export-marks=s/marks.empty
+./imp usemarks --import-marks=nothing
+./imp usemarks --import-marks-if-exists=nothing
+./imp usemarks --import-marks=s/marks.none --import-marks=s/marks
+./imp basic --import-marks=s/marks --export-marks=s/marks --quiet; cat s/marks
+mkdir -p .git/info/fast-import; cp s/marks .git/info/fast-import/m; ./imp usemarks --relative-marks --import-marks=m --no-relative-marks --export-marks=m; cat m
+./imp marksfeature; ls
+./imp marksfeature --allow-unsafe-features; cat out
+./imp marksfeature --allow-unsafe-features --import-marks=s/marks.eof --export-marks=mine; cat mine; ls
+./imp marksfeature2 --allow-unsafe-features; cat out2; find .git -name 'out*'
+cd dir; S=../s; export S; ../imp basic --export-marks=here --quiet; ls; ../imp usemarks --import-marks=../s/marks
+for i in 1 2 3 11 12 13; do echo $i; ./imp date$i.raw --quiet; git log -1 --format='%cd %ct' --date=raw date; git update-ref -d refs/heads/date; done
+for i in 4 5 6 7; do echo $i; ./imp date$i.rfc --quiet --date-format=rfc2822; git log -1 --format='%cd %ct' --date=raw date; git update-ref -d refs/heads/date; done
+./imp date9.now --date-format=now
+./imp date10.rawp --date-format=raw-permissive --quiet; git log -1 --format='%cd %ct' --date=raw date
+./imp date8.now --quiet
+for i in 1 2 3 4 5 6 7 8; do echo $i; ./imp who$i --quiet; git log -1 --format=raw who; git update-ref -d refs/heads/who; done
+for i in 1 2 3 4 5; do echo $i; ./imp bad$i --quiet; git log --raw -1 bad; git update-ref -d refs/heads/bad; done
+for i in 6 7 8 9 10; do echo $i; ./imp bad$i --quiet; git log --raw -1 bad; git update-ref -d refs/heads/bad; done
+for i in 11 12 13 14 15; do echo $i; ./imp bad$i --quiet; git log --raw -1 bad; git update-ref -d refs/heads/bad; done
+for i in 16 17 18 19 20; do echo $i; ./imp bad$i --quiet; git log --raw -1 bad; git update-ref -d refs/heads/bad; done
+for i in 21 22 23 24 25; do echo $i; ./imp bad$i --quiet; git log --raw -1 bad; git update-ref -d refs/heads/bad; done
+for i in 26 27 28 29 30; do echo $i; ./imp bad$i --quiet; git log --raw -1 bad; git update-ref -d refs/heads/bad; done
+for i in 31 32 33 34 35; do echo $i; ./imp bad$i --quiet; git log --raw -1 bad; git update-ref -d refs/heads/bad; done
+for i in 36 37 38 39 40; do echo $i; ./imp bad$i --quiet; git log --raw -1 bad; git update-ref -d refs/heads/bad; done
+for i in 1 2 3 4 5 6 7 8; do echo $i; ./imp cmd$i --quiet; done
+for i in 9 10 11 12 13 14 15 16; do echo $i; ./imp cmd$i --quiet; done
+for i in 17 18 19 20 22 23 24; do echo $i; ./imp cmd$i --quiet; git for-each-ref; done
+for i in 25 26 27 28 29 30 31 32; do echo $i; ./imp cmd$i --quiet; done
+for i in 33 34 35 36 37 38 39 40; do echo $i; ./imp cmd$i --quiet; done
+for i in 41 42 43 44 45 46 47 48; do echo $i; ./imp cmd$i --quiet; done
+for i in 49 50 51 52 53 54 55 56; do echo $i; ./imp cmd$i --quiet; done
+for i in 57 58; do echo $i; ./imp cmd$i --quiet; done
+./imp cmd34 --done
+./imp basic --done
+./imp cmd59; git for-each-ref
+./imp cmd59 --force; git for-each-ref
+./imp cmd60; git for-each-ref
+./imp cmd61; git for-each-ref; git symbolic-ref HEAD
+./imp cmd62; git for-each-ref; git symbolic-ref HEAD
+./imp cmd63
+./imp cmd21; git for-each-ref
+for m in verbatim warn-verbatim strip warn-strip abort strip-if-invalid; do echo $m; ./imp sig.own --quiet --signed-commits=$m; git cat-file commit sig; git update-ref -d refs/heads/sig; done
+for m in verbatim warn-verbatim strip warn-strip abort strip-if-invalid; do echo $m; ./imp sig.both --quiet --signed-commits=$m; git cat-file commit sig; git update-ref -d refs/heads/sig; done
+for m in verbatim warn-verbatim strip warn-strip abort strip-if-invalid; do echo $m; ./imp sig.other --quiet --signed-commits=$m; git cat-file commit sig; git update-ref -d refs/heads/sig; done
+for m in verbatim warn-verbatim strip warn-strip abort strip-if-invalid; do echo $m; ./imp sig.tag --quiet --signed-tags=$m; git cat-file tag sig; git update-ref -d refs/tags/sig; done
+for m in sign-if-invalid abort-if-invalid; do echo $m; ./imp sig.own --quiet --signed-commits=$m; ./imp sig.tag --quiet --signed-tags=$m; done
+for m in twice format hash missing unknown; do echo $m; ./imp sig.$m --quiet; git cat-file commit sig; git update-ref -d refs/heads/sig; done
+./imp sub --rewrite-submodules-from=x:s/sub.from --rewrite-submodules-to=x:s/sub.to; git ls-tree sub
+./imp sub --rewrite-submodules-from=x:s/sub.from --rewrite-submodules-to=y:s/sub.to
+./imp sub --rewrite-submodules-from=x:s/sub.other --rewrite-submodules-to=x:s/sub.to; git ls-tree sub
+./imp sub --rewrite-submodules-from=x:s/sub.from
+git fast-export --all >all; git init -q --bare y; cd y; git fast-import --quiet <../all; git for-each-ref; git fsck
+git fast-export --all --show-original-ids --use-done-feature --mark-tags >all; git init -q --bare y; cd y; git fast-import --quiet --export-marks=m <../all; cat m; git for-each-ref
+git init -q --bare y; cd y; S=../s; export S; ../imp delta; ../imp basic; git for-each-ref
+printf 'reset refs/heads/n\nfrom main\n' >s/r; mkdir -p .git/refs/heads/n/x; ./imp r; git branch n/y; ./imp r

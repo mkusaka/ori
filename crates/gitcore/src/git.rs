@@ -4,7 +4,7 @@ use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
     apply, branch, cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker, column, commit,
     commit_graph, commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon,
-    credential_store, describe, diff, diff_files, diff_index, diff_tree, fast_export, for_each_ref, fsck,
+    credential_store, describe, diff, diff_files, diff_index, diff_tree, fast_export, fast_import, for_each_ref, fsck,
     fsmonitor_daemon, get_tar_commit_id, grep, hash_object, hook, index_pack, init_db, interpret_trailers, log,
     ls_files, ls_tree, mailinfo, mailsplit, merge_base, mktag, mktree, multi_pack_index, name_rev, notes, pack_objects,
     pack_redundant, pack_refs, patch_id, prune, prune_packed, read_tree, receive_pack, reflog, refs, replace, rev_list,
@@ -434,7 +434,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("diff-tree", Some(diff_tree::cmd_diff_tree), RUN_SETUP | NO_PARSEOPT),
     cmd("difftool", None, RUN_SETUP_GENTLY),
     cmd("fast-export", Some(fast_export::cmd_fast_export), RUN_SETUP),
-    cmd("fast-import", None, RUN_SETUP),
+    cmd("fast-import", Some(fast_import::cmd_fast_import), RUN_SETUP),
     cmd("fetch", None, RUN_SETUP),
     cmd("fetch-pack", None, RUN_SETUP | NO_PARSEOPT),
     cmd("fmt-merge-msg", None, RUN_SETUP),

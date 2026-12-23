@@ -371,4 +371,5 @@ builtin/receive-pack.c	gitcore::builtin::receive_pack	ported (receive.autogc wai
 builtin/describe.c	gitcore::builtin::describe	ported
 builtin/show-branch.c	gitcore::builtin::show_branch	ported
 builtin/fast-export.c	gitcore::builtin::fast_export	ported
+builtin/fast-import.c	gitcore::builtin::fast_import	ported
 decorate.c	gitcore::decorate	ported
