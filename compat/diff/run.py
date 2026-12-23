@@ -13,7 +13,7 @@ difference listed in docs/known-differences.md: they must keep differing.
 If there is a file cases/<name>.env, all of this is repeated for each of its
 lines, with the variables that the line assigns.
 """
-import argparse, concurrent.futures as cf, os, re, shutil, stat, subprocess, sys, tempfile, threading
+import argparse, concurrent.futures as cf, os, re, shutil, stat, struct, subprocess, sys, tempfile, threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -32,6 +32,47 @@ ENV = {
 TABLE = re.compile(rb"(-0x[0-9a-f]{12}-)[0-9a-f]{8}(\.(?:ref|log))")
 
 
+def index(data):
+    """The content of an index file without inode numbers, times and whatever depends on them."""
+    if data[:4] != b"DIRC":
+        return data
+    version, count = struct.unpack(">II", data[4:12])
+    for rawsz in 20, 32:
+        try:
+            found, pos, name = [b"version %d" % version], 12, b""
+            for _ in range(count):
+                mode, = struct.unpack(">I", data[pos + 24:pos + 28])
+                oid = data[pos + 40:pos + 40 + rawsz].hex().encode()
+                at = pos + 40 + rawsz
+                flags, = struct.unpack(">H", data[at:at + 2])
+                at += 2
+                extended = 0
+                if flags & 0x4000:
+                    extended, = struct.unpack(">H", data[at:at + 2])
+                    at += 2
+                if version == 4:
+                    strip = data[at] & 127
+                    while data[at] & 128:
+                        at += 1
+                        strip = (strip + 1 << 7) + (data[at] & 127)
+                    at += 1
+                end = data.index(b"\0", at)
+                name = name[:len(name) - strip] + data[at:end] if version == 4 else data[at:end]
+                pos = end + 1 if version == 4 else pos + (end - pos + 8 & ~7)
+                found.append(b"%o %s %x %x %s" % (mode, oid, flags & 0xf000, extended, name))
+            while pos < len(data) - rawsz:
+                signature, size = data[pos:pos + 4], int.from_bytes(data[pos + 4:pos + 8], "big")
+                assert signature.isalnum()
+                # The others record times or offsets, or the name of a shared index.
+                found.append(signature + (data[pos + 8:pos + 8 + size] if signature in (b"TREE", b"REUC", b"sdir") else b""))
+                pos += 8 + size
+            assert pos == len(data) - rawsz
+            return b"\n".join(found)
+        except (AssertionError, ValueError, struct.error, IndexError):
+            pass
+    return b"unknown index of %d bytes" % len(data)
+
+
 def tree(root):
     found = {}
     for base, dirs, files in os.walk(root):
@@ -39,12 +80,16 @@ def tree(root):
             path = Path(base, name)
             mode = path.lstat().st_mode
             key = os.fsdecode(TABLE.sub(rb"\1X\2", os.fsencode(path.relative_to(root))))
+            if name.startswith("sharedindex."):
+                key = os.path.join(os.path.dirname(key), "sharedindex.X")  # named by a hash over times
             if stat.S_ISLNK(mode):
                 found[key] = b"link " + os.fsencode(os.readlink(path))
             elif stat.S_ISREG(mode):
-                # The index records inode numbers and times.
-                data = path.read_bytes() if path.name != "index" else b"index"
-                found[key] = b"%o\n" % stat.S_IMODE(mode) + TABLE.sub(rb"\1X\2", data)
+                data = b"%o\n" % stat.S_IMODE(mode) + TABLE.sub(rb"\1X\2", index(path.read_bytes()))
+                if name.startswith("sharedindex."):
+                    # There can be several; whether equal entries get the same name depends on times.
+                    data = b"\n\n".join(sorted({data, *found.get(key, data).split(b"\n\n")}))
+                found[key] = data
             else:
                 found[key] = b"%o" % mode
     return found

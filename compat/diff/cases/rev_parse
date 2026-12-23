@@ -1,0 +1,169 @@
+git rev-parse
+git rev-parse -h
+git rev-parse HEAD
+git rev-parse HEAD v1 side main^2 HEAD~2 HEAD:dir ^side
+git rev-parse HEAD^{tree} v1^{} v1^{commit} HEAD^{/second} ':/side' @ @{0} @{1} main@{2}
+git rev-parse --verify HEAD
+git rev-parse --verify HEAD side
+git rev-parse --verify nothing
+git rev-parse --verify -q nothing
+git rev-parse --verify --quiet main@{99}
+git rev-parse --verify
+git rev-parse --verify --default HEAD
+git rev-parse --verify --default nothing
+git rev-parse --default HEAD
+git rev-parse --default HEAD side
+git rev-parse --default
+git rev-parse --verify ^HEAD
+git rev-parse --verify HEAD --foo
+git rev-parse --short HEAD
+git rev-parse --short=1 HEAD
+git rev-parse --short=12 HEAD
+git rev-parse --short=100 HEAD
+git rev-parse --short=x HEAD
+git rev-parse --short HEAD side
+git -c core.abbrev=9 rev-parse --short HEAD
+git rev-parse main..side
+git rev-parse main...side
+git rev-parse ..side side.. ...side
+git rev-parse ..
+git rev-parse main..nothing
+git rev-parse HEAD^! HEAD^@ HEAD^- HEAD^-2
+git rev-parse --symbolic HEAD^! HEAD^@ HEAD^- HEAD^-2 main..side
+git rev-parse HEAD^-3
+git rev-parse HEAD^-x
+git rev-parse HEAD^-0
+git rev-parse HEAD^!x
+git rev-parse --not HEAD^! main..side ^side
+git rev-parse --symbolic HEAD side v1 main~1 ^side
+git rev-parse --symbolic-full-name HEAD main side v1 light main~1 ^main heads/side tags/side
+git rev-parse --abbrev-ref HEAD main side v1 light main~1 @{u} heads/side tags/side
+git rev-parse --abbrev-ref=strict HEAD heads/side tags/side refs/remotes/origin/main
+git rev-parse --abbrev-ref=loose HEAD heads/side tags/side refs/remotes/origin/main
+git -c core.warnAmbiguousRefs=false rev-parse --abbrev-ref heads/side side
+git rev-parse --abbrev-ref=bogus HEAD
+git rev-parse --symbolic-full-name @{u} @{upstream} @{push}
+git rev-parse --abbrev-ref side@{u}
+git rev-parse --all
+git rev-parse --symbolic --all
+git rev-parse --symbolic-full-name --all
+git rev-parse --branches --tags --remotes
+git rev-parse --symbolic --branches --tags --remotes
+git rev-parse --symbolic --branches=main
+git rev-parse --symbolic --branches='m*' --tags='v*' --remotes=origin --glob=heads --glob='refs/tags/l*'
+git rev-parse --symbolic --exclude=main --branches --all
+git rev-parse --symbolic --exclude='refs/heads/*' --all --exclude='refs/tags/*' --glob=refs
+git rev-parse --symbolic --exclude-hidden=receive --all
+git rev-parse --symbolic --exclude-hidden=uploadpack --all --all
+git rev-parse --exclude-hidden=receive --exclude-hidden=receive
+git rev-parse --exclude-hidden=bogus --all
+git rev-parse --exclude-hidden=fetch --branches
+git rev-parse --exclude-hidden=receive --branches
+git rev-parse --exclude-hidden=receive --tags=x
+git rev-parse --exclude-hidden=receive --remotes
+git rev-parse --bisect
+git rev-parse --symbolic --bisect
+git rev-parse --sq HEAD main..side
+git rev-parse --sq --symbolic "it's"
+git rev-parse --sq --flags --foo "--it's"
+git rev-parse --revs-only HEAD --foo --all numbers --max-count=3 -- numbers
+git rev-parse --no-revs HEAD --foo --max-count=3 -- numbers
+git rev-parse --flags HEAD --foo --max-count=3 -5 -- numbers
+git rev-parse --no-flags HEAD --foo --max-count=3 -- numbers
+git rev-parse --revs-only --flags HEAD -n 3 -n4 --topo-order -p
+git rev-parse --no-revs --no-flags HEAD numbers dir
+git rev-parse --no-revs --flags HEAD numbers -p --pretty --pretty=x --remotes=
+git rev-parse -n
+git rev-parse -n 3 HEAD
+git rev-parse numbers
+git rev-parse HEAD numbers dir
+git rev-parse HEAD numbers nothing
+git rev-parse nothing
+git rev-parse nothing --
+git rev-parse HEAD -- nothing
+git rev-parse numbers HEAD
+git rev-parse HEAD:nothing
+git rev-parse HEAD:numbers :numbers :0:numbers :1:numbers
+git rev-parse --end-of-options HEAD --foo
+git rev-parse --verify --end-of-options HEAD
+git rev-parse --end-of-options --verify
+git rev-parse --git-dir --absolute-git-dir --git-common-dir --show-toplevel --show-prefix --show-cdup
+cd dir/sub && git rev-parse --git-dir --absolute-git-dir --git-common-dir --show-toplevel --show-prefix --show-cdup
+cd dir/sub && git rev-parse --path-format=relative --git-dir --absolute-git-dir --git-common-dir --show-toplevel --git-path objects --git-path HEAD
+cd dir/sub && git rev-parse --path-format=absolute --git-dir --git-common-dir --show-toplevel --git-path objects --git-path index
+cd .git && git rev-parse --git-dir --absolute-git-dir --git-common-dir --show-prefix --show-cdup --is-inside-git-dir --is-inside-work-tree
+cd .git && git rev-parse --show-toplevel
+cd .git/refs && git rev-parse --git-dir --absolute-git-dir --git-path x
+cd nested/bare && git rev-parse --git-dir --absolute-git-dir --is-bare-repository --is-inside-git-dir --is-inside-work-tree --show-prefix --show-cdup
+cd nested/bare && git rev-parse --show-toplevel
+cd nested/bare && git rev-parse HEAD
+GIT_DIR=.git git rev-parse --git-dir --absolute-git-dir --git-common-dir --show-toplevel
+cd dir && GIT_DIR=../.git git rev-parse --git-dir --absolute-git-dir --show-toplevel --show-prefix --show-cdup
+cd dir && GIT_DIR=../.git GIT_WORK_TREE=.. git rev-parse --git-dir --show-toplevel --show-prefix --show-cdup
+GIT_DIR=.git GIT_WORK_TREE=dir git rev-parse --show-toplevel --show-cdup --is-inside-work-tree
+git rev-parse --path-format
+git rev-parse --path-format=bogus
+git rev-parse --git-path
+git rev-parse --git-path hooks --git-path info/grafts --git-path logs/HEAD
+GIT_INDEX_FILE=foo GIT_OBJECT_DIRECTORY=bar GIT_GRAFT_FILE=g git rev-parse --git-path index --git-path objects/x --git-path info/grafts
+git -c core.hooksPath=myhooks rev-parse --git-path hooks/x
+git rev-parse --is-bare-repository --is-inside-work-tree --is-inside-git-dir --is-shallow-repository
+git rev-parse HEAD >.git/shallow && git rev-parse --is-shallow-repository
+git rev-parse --shared-index-path
+cd split && git rev-parse --shared-index-path
+cd split/d && git rev-parse --shared-index-path --path-format=absolute --shared-index-path
+GIT_TEST_DATE_NOW=1112912000 git rev-parse --since=2005-04-07 --after=1112911993 --before=2005-04-08T12:00:00Z --until=@1112911993
+GIT_TEST_DATE_NOW=1112912000 git rev-parse --revs-only --since=2005-04-07
+GIT_TEST_DATE_NOW=1112912000 git rev-parse --no-revs --since=2005-04-07
+git rev-parse --show-object-format --show-object-format=storage --show-object-format=input --show-object-format=output --show-object-format=compat
+git rev-parse --show-object-format=bogus
+git rev-parse --show-ref-format --show-ref-storage-format --show-object-storage-format
+git rev-parse --output-object-format=storage HEAD
+git rev-parse --output-object-format=sha1 HEAD
+git rev-parse --output-object-format=sha256 HEAD
+git rev-parse --output-object-format=md5 HEAD
+git rev-parse --output-object-format HEAD
+git rev-parse --local-env-vars
+git rev-parse --resolve-git-dir .git
+git rev-parse --resolve-git-dir dir/sub/gitfile
+git rev-parse --resolve-git-dir dir/badfile
+git rev-parse --resolve-git-dir dir
+git rev-parse --resolve-git-dir nothing
+git rev-parse --resolve-git-dir
+git rev-parse --show-superproject-working-tree
+git rev-parse --disambiguate=$(git rev-parse HEAD | cut -c1-6)
+git rev-parse --disambiguate=abc
+git rev-parse --prefix dir/ HEAD:./moved -- moved ../numbers
+git rev-parse --prefix dir/ moved
+git rev-parse --prefix dir/ nothing
+git rev-parse --prefix
+git rev-parse --sq-quote
+git rev-parse --sq-quote a "b c" "it's" '!x' ''
+cd / && git rev-parse
+cd / && git rev-parse --git-dir
+cd / && git rev-parse --sq-quote a
+cd / && git rev-parse --local-env-vars HEAD
+GIT_DIR=nothing git rev-parse --git-dir
+git rev-parse --parseopt
+git rev-parse --parseopt -h
+git rev-parse --parseopt -- </dev/null
+echo -- | git rev-parse --parseopt --
+echo usage | git rev-parse --parseopt --
+printf 'u\n--\n=x help\n' | git rev-parse --parseopt --
+git rev-parse --parseopt -- -h <spec
+git rev-parse --parseopt -- --help <spec
+git rev-parse --parseopt -- --help-all <spec
+git rev-parse --parseopt -- --foo --bar=ham -b arg -Cx -C y --data --data=z -B q --pair=k=v <spec
+git rev-parse --parseopt --stuck-long -- --foo --bar=ham -b arg -Cx -C y --data --data=z -B q --no-baz <spec
+git rev-parse --parseopt --stuck-long -- -dz -g -gx --long=a --no-long --aswitch=q <spec
+git rev-parse --parseopt -- --no-foo --no-bar --no-help <spec
+git rev-parse --parseopt -- --bogus <spec
+git rev-parse --parseopt -- -x <spec
+git rev-parse --parseopt -- --bar <spec
+git rev-parse --parseopt -- --foo=1 <spec
+git rev-parse --parseopt -- --ba <spec
+git rev-parse --parseopt -- --foo -- arg --bar=ham <spec
+git rev-parse --parseopt --keep-dashdash -- --foo -- arg --bar=ham <spec
+git rev-parse --parseopt --stop-at-non-option -- --foo arg --bar=ham <spec
+git rev-parse --parseopt --keep-dashdash --stop-at-non-option -- --foo -- arg --bar=ham <spec
+git rev-parse --parseopt -- "it's" 'a b' <spec

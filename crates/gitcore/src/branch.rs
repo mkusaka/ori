@@ -8,7 +8,6 @@ use crate::config::{
 use crate::environment::{BranchTrack, RebaseSetup};
 use crate::hash::ObjectId;
 use crate::object_name::repo_get_oid_mb;
-use crate::path::{file_exists, worktree_git_path};
 use crate::refs::{
     REF_FORCE_CREATE_REFLOG, REF_NO_DEREF, RefValue, check_branch_ref, get_main_ref_store, repo_dwim_ref,
 };
@@ -19,6 +18,7 @@ use crate::repository::{
     git_path_squash_msg, the_repository,
 };
 use crate::run_command::{ChildProcess, finish_command, prepare_other_repo_env, start_command};
+use crate::sequencer::{save_autostash_ref, sequencer_get_update_refs_state, sequencer_post_commit_cleanup};
 use crate::stdio::exit;
 use crate::strbuf;
 use crate::string_list::StringList;
@@ -26,6 +26,7 @@ use crate::submodule_config::{SubmoduleTreeEntry, submodules_of_tree};
 use crate::usage::{b, die_message_fmt};
 use crate::worktree::{Worktree, get_worktrees};
 use crate::wrapper::unlink;
+use crate::wt_status::{WtStatusState, wt_status_check_bisect, wt_status_check_rebase};
 use std::cell::OnceCell;
 
 fn short_name(refname: &[u8]) -> &[u8] {
@@ -272,22 +273,26 @@ struct CheckedOutBranch {
     kind: BranchCheckoutKind,
 }
 
-/// `wt_status_check_rebase()`, `wt_status_check_bisect()` and
-/// `sequencer_get_update_refs_state()`, until wt-status.c and sequencer.c are
-/// ported: without these files there is nothing to report.
+/// What a rebase or a bisection in this worktree uses.
 fn branches_in_progress(wt: &Worktree) -> Vec<(Vec<u8>, BranchCheckoutKind)> {
-    const STATES: [(&str, BranchCheckoutKind); 4] = [
-        ("rebase-apply", BranchCheckoutKind::Rebase),
-        ("rebase-merge", BranchCheckoutKind::Rebase),
-        ("BISECT_LOG", BranchCheckoutKind::Bisect),
-        ("rebase-merge/update-refs", BranchCheckoutKind::UpdateRef),
-    ];
-    for (file, _) in STATES {
-        if file_exists(&worktree_git_path(wt.repo, wt.id.as_deref(), file)) {
-            die!("not ported: finding the branches in use by an operation in progress ({})", file);
-        }
+    let mut found = Vec::new();
+    let full = |name: Vec<u8>| [b"refs/heads/", name.as_slice()].concat();
+    let mut state = WtStatusState::default();
+    if wt_status_check_rebase(wt, &mut state)
+        && (state.rebase_in_progress || state.rebase_interactive_in_progress)
+        && let Some(branch) = state.branch.take()
+    {
+        found.push((full(branch), BranchCheckoutKind::Rebase));
     }
-    Vec::new()
+    if wt_status_check_bisect(wt, &mut state)
+        && let Some(from) = state.bisecting_from.take()
+    {
+        found.push((full(from), BranchCheckoutKind::Bisect));
+    }
+    if let Ok(refs) = sequencer_get_update_refs_state(&wt.git_dir()) {
+        found.extend(refs.strings().map(|name| (name.to_vec(), BranchCheckoutKind::UpdateRef)));
+    }
+    found
 }
 
 fn with_checked_out_branches<T>(f: impl FnOnce(&[CheckedOutBranch]) -> T) -> T {
@@ -632,16 +637,6 @@ pub fn create_branches_recursively(
     create_in_submodules(false);
 }
 
-/// `sequencer_post_commit_cleanup()` and `save_autostash_ref()`, until
-/// sequencer.c is ported: they only act if these refs exist.
-fn require_no_sequencer_refs(r: &'static Repository, names: &[&str]) {
-    for name in names {
-        if get_main_ref_store(r).ref_exists(name.as_bytes()) {
-            die!("not ported: cleaning up the state of the sequencer ({})", name);
-        }
-    }
-}
-
 fn do_remove_merge_branch_state(r: &'static Repository, flags: u32) {
     unlink(git_path_merge_head(r));
     if flags & REMOVE_BRANCH_STATE_PRESERVE_CONFLICT_LABELS == 0 {
@@ -651,12 +646,12 @@ fn do_remove_merge_branch_state(r: &'static Repository, flags: u32) {
     unlink(git_path_merge_msg(r));
     unlink(git_path_merge_mode(r));
     get_main_ref_store(r).delete_ref(Some(b""), b"AUTO_MERGE", None, REF_NO_DEREF);
+    save_autostash_ref(r, b"MERGE_AUTOSTASH");
 }
 
 /// Removes information about the merge state on the current branch. (E.g.,
 /// MERGE_HEAD)
 pub fn remove_merge_branch_state(r: &'static Repository) {
-    require_no_sequencer_refs(r, &["MERGE_AUTOSTASH"]);
     do_remove_merge_branch_state(r, 0);
 }
 
@@ -666,7 +661,7 @@ pub const REMOVE_BRANCH_STATE_PRESERVE_CONFLICT_LABELS: u32 = 1 << 1;
 /// Removes information about the state of working on the current branch. (E.g.,
 /// MERGE_HEAD)
 pub fn remove_branch_state(r: &'static Repository, flags: u32) {
-    require_no_sequencer_refs(r, &["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_AUTOSTASH"]);
+    sequencer_post_commit_cleanup(r, flags & REMOVE_BRANCH_STATE_VERBOSE != 0);
     unlink(git_path_squash_msg(r));
     do_remove_merge_branch_state(r, flags);
 }

@@ -227,5 +227,6 @@ pub mod worktree;
 pub mod wrapper;
 pub mod write_or_die;
 pub mod ws;
+pub mod wt_status;
 pub mod xdiff;
 pub mod xdiff_interface;

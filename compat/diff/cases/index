@@ -1,0 +1,240 @@
+# ls-files
+git ls-files
+git ls-files -s
+git ls-files -t
+git ls-files -v
+git ls-files -f -s
+git ls-files -z
+git ls-files -d
+git ls-files -m
+git ls-files -d -m -t
+git ls-files -m --deduplicate
+git ls-files -c -d -m --deduplicate
+git ls-files -t -d -m --deduplicate
+git ls-files -o
+git ls-files -o -t
+git ls-files -k -t
+git ls-files -t -c -d -m -o -k
+git ls-files -o --directory
+git ls-files -o --directory --no-empty-directory
+git ls-files -o --empty-directory
+git ls-files -o --exclude-standard
+git ls-files -o -i --exclude-standard
+git ls-files -o -i --exclude-standard --directory
+git ls-files -c -i --exclude='dir*'
+git ls-files -c -i -x '*.txt' -x '!lf.txt'
+git ls-files -i
+git ls-files -i -o
+git ls-files -i -c
+git ls-files -o -X nosuch
+git ls-files -o -X .gitignore
+git ls-files -o --exclude-per-directory=.gitignore
+git ls-files -o --exclude-per-directory=.gitignore --no-exclude-per-directory
+git ls-files -u
+git ls-files -u conflict
+git ls-files --resolve-undo
+git ls-files --resolve-undo --abbrev
+git ls-files --resolve-undo -t resolved
+git ls-files --resolve-undo a
+git ls-files --eol
+git ls-files --eol -o
+git ls-files --eol '*.txt' .gitattributes data.bin
+git ls-files --format='%(objectmode) %(objecttype) %(objectname) %(objectsize:padded) %(stage)%x09%(path)'
+git ls-files --format='%(objectsize)|%(eolinfo:index)|%(eolinfo:worktree)|%(eolattr)|%(path)%%%n'
+git ls-files --format='%(objectname)' --abbrev=6
+git ls-files --format='%(path)' -z
+git ls-files --format='%(path)' -m
+git ls-files --format='%(path)' -s
+git ls-files --format='%(nosuch)'
+git ls-files --format='%(path'
+git ls-files --format='%path'
+git ls-files --format=%
+git ls-files --abbrev -s
+git ls-files --abbrev=5 -s
+git ls-files --abbrev=0 -s a
+git ls-files --no-abbrev -s a
+git ls-files --with-tree=one
+git ls-files --with-tree=one gone
+git ls-files --with-tree=HEAD~1 dir
+git ls-files --with-tree=nosuch
+git ls-files --with-tree=HEAD -s
+git ls-files --with-tree=HEAD -u
+git ls-files --error-unmatch a b
+git ls-files --error-unmatch a nosuch 'x*y'
+git ls-files --error-unmatch -o untracked a
+git ls-files --error-unmatch -m modified a
+git ls-files --error-unmatch
+git ls-files dir
+git ls-files dir/
+git ls-files dir/sub dir/one
+git ls-files 'd*'
+git ls-files ':(glob)d*'
+git ls-files ':!dir'
+git ls-files ':(icase)DIR/ONE'
+git ls-files ':(attr:text=auto)'
+git ls-files sub
+git ls-files sub/
+git ls-files sub/x
+git ls-files ''
+git ls-files ../x
+git ls-files --full-name
+git ls-files --recurse-submodules
+git ls-files --recurse-submodules -s
+git ls-files --recurse-submodules -d
+git ls-files --recurse-submodules --error-unmatch a
+git ls-files --sparse
+git ls-files --nosuch
+git ls-files -h
+cd dir && git ls-files
+cd dir && git ls-files --full-name
+cd dir && git ls-files -o
+cd dir && git ls-files -t -o -c ..
+cd dir && git ls-files -s ../a ../sub
+cd dir && git ls-files --format='%(path)' ..
+cd dir && git ls-files --error-unmatch one ../b nosuch
+cd dir/sub && git ls-files --with-tree=one
+cd killed && git ls-files -k ..
+cd .git && git ls-files
+cd .git && git ls-files -o
+cd .git && git ls-files -m
+git --git-dir=.git --work-tree=dir ls-files -o
+git --literal-pathspecs ls-files 'd*'
+rm .git/index* && git ls-files; git ls-files -o
+printf 'DIRC\0\0\0\011\0\0\0\0' >.git/index && git ls-files
+printf 'junk' >.git/index && git ls-files
+# update-index
+git update-index; sh ../dump
+git update-index --refresh; sh ../dump
+git update-index -q --refresh; sh ../dump
+git update-index --unmerged --refresh; sh ../dump
+git update-index -q --unmerged --ignore-missing --refresh; sh ../dump
+git update-index --ignore-submodules --refresh; sh ../dump
+git update-index --really-refresh; sh ../dump
+git update-index a modified; sh ../dump
+git update-index untracked; sh ../dump
+git update-index --add untracked dir/untracked; sh ../dump
+git update-index --add x.o build/b; sh ../dump
+git update-index gone; sh ../dump
+git update-index --remove gone; sh ../dump
+git update-index --remove gone nosuch; sh ../dump
+git update-index --force-remove a; sh ../dump
+git update-index --force-remove nosuch; sh ../dump
+git update-index --force-remove --verbose a gone; sh ../dump
+git update-index --remove a; sh ../dump
+git update-index --remove dir/two; sh ../dump
+git update-index --ignore-skip-worktree-entries --remove dir/two; sh ../dump
+git update-index dir; sh ../dump
+git update-index --add other.d; sh ../dump
+git update-index --add sub unborn; sh ../dump
+git update-index --add unborn; sh ../dump
+git update-index killed; sh ../dump
+git update-index --remove killed; sh ../dump
+git update-index --add killed/k; sh ../dump
+git update-index --add --replace killed/k; sh ../dump
+git update-index --add --replace file-to-dir/x/f; sh ../dump
+git update-index --add link/x; sh ../dump
+git update-index conflict; sh ../dump
+git update-index --add conflict deleted-by-us; sh ../dump
+git update-index --remove conflict deleted-by-us; sh ../dump
+git update-index --unresolve resolved; sh ../dump
+git update-index --unresolve resolved a nosuch; sh ../dump
+git update-index --unresolve; sh ../dump
+git update-index --clear-resolve-undo; sh ../dump
+git update-index --again; sh ../dump
+git update-index --remove --again; sh ../dump
+git update-index -g dir; sh ../dump
+git update-index --remove -g --verbose; sh ../dump
+git update-index --chmod=+x a; sh ../dump
+git update-index --chmod=-x run.sh a; sh ../dump
+git update-index --chmod=+x --verbose a b; sh ../dump
+git update-index --chmod=+x link; sh ../dump
+git update-index --chmod=+y a; sh ../dump
+git update-index --chmod=+x nosuch; sh ../dump
+git update-index --chmod +x; sh ../dump
+git update-index --assume-unchanged a dir/sub/three; sh ../dump
+git update-index --assume-unchanged nosuch; sh ../dump
+git update-index --no-assume-unchanged dir/one; sh ../dump
+git update-index --skip-worktree a gone; sh ../dump
+git update-index --no-skip-worktree dir/two; sh ../dump
+git update-index --fsmonitor-valid a; sh ../dump
+git update-index --no-fsmonitor-valid a; sh ../dump
+git update-index --info-only modified; sh ../dump
+git update-index --info-only --add untracked; sh ../dump
+git -c core.fileMode=false update-index --add run.sh untracked; sh ../dump
+git -c core.symlinks=false update-index link; sh ../dump
+git -c core.ignoreStat=true update-index modified; sh ../dump
+git -c core.autocrlf=true update-index --add crlf.txt mixed.txt untracked; sh ../dump
+git -c core.autocrlf=input -c core.safecrlf=true update-index --add crlf.txt; sh ../dump
+. ../ids; git update-index --cacheinfo 100644 $A new; sh ../dump
+. ../ids; git update-index --add --cacheinfo 100644 $A new; sh ../dump
+. ../ids; git update-index --add --cacheinfo 100755,$A,new; sh ../dump
+. ../ids; git update-index --add --cacheinfo 120000,$A,dir/one/x; sh ../dump
+. ../ids; git update-index --add --replace --cacheinfo 100644,$A,dir/one/x; sh ../dump
+. ../ids; git update-index --add --replace --cacheinfo 100644,$A,dir; sh ../dump
+. ../ids; git update-index --add --cacheinfo 160000,$H,gitlink; sh ../dump
+. ../ids; git update-index --add --cacheinfo 100644,$A,.git/x; sh ../dump
+. ../ids; git update-index --add --cacheinfo 100644,$A,a/../b; sh ../dump
+. ../ids; git update-index --add --cacheinfo 100644 $A; sh ../dump
+. ../ids; git update-index --add --cacheinfo 100648 $A x; sh ../dump
+. ../ids; git update-index --add --cacheinfo -100644 $A x; sh ../dump
+git update-index --add --cacheinfo 100644 1234 x; sh ../dump
+. ../ids; git update-index --cacheinfo=100644 $A new; sh ../dump
+. ../ids; git update-index --verbose --add --cacheinfo 100644,$A,new --chmod=+x a; sh ../dump
+. ../ids; git -c core.ignoreStat=true update-index --add --cacheinfo 100644,$A,new; sh ../dump
+. ../ids; printf "100644 $A\\tx\n100755 blob $B\\ty\n100644 $A 2\\tz\n0 $A\\ta\n" | git update-index --index-info; sh ../dump
+. ../ids; printf "100644 $A\\t\"q\\\\tq\"\n" | git update-index --index-info; sh ../dump
+. ../ids; printf "100644 $A\\t\"q\n" | git update-index --index-info; sh ../dump
+. ../ids; printf "100644 $A\\tx\\nx\\0""100644 $A 1\\t\"y\\0" | git update-index -z --index-info; sh ../dump
+. ../ids; printf "100644 $A 4\\tx\n" | git update-index --index-info; sh ../dump
+. ../ids; printf "100644 $A\\t.git\n100644 $A\\tok\n" | git update-index --index-info; sh ../dump
+printf '100644 123\tx\n' | git update-index --index-info; sh ../dump
+printf '100644\n' | git update-index --index-info; sh ../dump
+printf 'x y\tz\n' | git update-index --index-info; sh ../dump
+printf '7777777777777 y\tz\n' | git update-index --index-info; sh ../dump
+git ls-tree -r one | git update-index --index-info; sh ../dump
+git update-index --index-info a </dev/null; sh ../dump
+git update-index --stdin a </dev/null; sh ../dump
+printf 'modified\nuntracked\n' | git update-index --add --stdin; sh ../dump
+printf 'modified\n"c\\040d"\n' | git update-index --verbose --stdin; sh ../dump
+printf '"bad\n' | git update-index --stdin; sh ../dump
+printf 'modified\0c d\0' | git update-index -z --verbose --stdin; sh ../dump
+printf 'one\n../a\n' | (cd dir && git update-index --chmod=+x --verbose --stdin); sh ../dump
+printf '../../x\n' | (cd dir && git update-index --stdin); sh ../dump
+cd dir && git update-index --add untracked ../untracked; sh ../dump
+cd dir && git update-index ../../x; sh ../dump
+cd .git && git update-index --refresh; sh ../dump
+git update-index --show-index-version; sh ../dump
+git update-index --index-version 4; sh ../dump
+git update-index --index-version 4 --verbose && git update-index --index-version 2 --verbose && git update-index --show-index-version; sh ../dump
+git update-index --index-version 3; sh ../dump
+git update-index --index-version 5; sh ../dump
+git update-index --index-version 1; sh ../dump
+git update-index --split-index; sh ../dump
+git update-index --split-index && git update-index --add untracked && git update-index --remove gone && git update-index --assume-unchanged a; sh ../dump
+git update-index --split-index && git update-index --add untracked && git update-index --no-split-index; sh ../dump
+git -c core.splitIndex=false update-index --split-index; sh ../dump
+git -c core.splitIndex=true update-index --no-split-index; sh ../dump
+git update-index --split-index && git -c splitIndex.maxPercentChange=0 update-index --add untracked; sh ../dump
+git update-index --untracked-cache --verbose; sh ../dump
+git update-index --force-untracked-cache --verbose && git ls-files -o --exclude-standard && git update-index --add untracked && git ls-files -o --exclude-standard; sh ../dump
+git -c core.untrackedCache=false update-index --untracked-cache; sh ../dump
+git -c core.untrackedCache=true update-index --no-untracked-cache --verbose; sh ../dump
+git update-index --force-write-index; sh ../dump
+git update-index --fsmonitor --verbose; sh ../dump
+git update-index --no-fsmonitor --verbose; sh ../dump
+git update-index --fsmonitor && git update-index --fsmonitor-valid a b && git update-index --no-fsmonitor-valid b && git update-index a; sh ../dump
+git -c core.fsmonitor=nosuch-hook update-index --no-fsmonitor; sh ../dump
+git update-index --nosuch; sh ../dump
+git update-index -x; sh ../dump
+git update-index -h
+git update-index --add -- --add; sh ../dump
+git update-index a nosuch b; sh ../dump
+git update-index .git/config; sh ../dump
+git update-index --verbose a ./b dir//one; sh ../dump
+>.git/index.lock; git update-index --add untracked; sh ../dump
+>.git/index.lock; git update-index -q --refresh --add untracked; sh ../dump
+>.git/index.lock; git update-index --show-index-version; sh ../dump
+chmod 0 modified; git update-index modified; chmod 644 modified; sh ../dump
+chmod 0 dir/sub; git update-index dir/sub/three; chmod 700 dir/sub; sh ../dump
+rm .git/index*; git update-index --add a dir/one link sub run.sh; sh ../dump
+GIT_INDEX_FILE=other git update-index --add a && GIT_INDEX_FILE=other git ls-files -s; sh ../dump

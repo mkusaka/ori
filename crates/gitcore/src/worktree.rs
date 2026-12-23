@@ -15,6 +15,7 @@ use crate::setup::{GitfileError, RepositoryFormat, is_git_directory, read_gitfil
 use crate::strbuf::{read_file, rtrim, trim};
 use crate::usage::{b, errno, strerror};
 use crate::wrapper::write_file_buf;
+use crate::wt_status::{WtStatusState, wt_status_check_bisect, wt_status_check_rebase};
 use std::cell::OnceCell;
 
 pub struct Worktree {
@@ -173,22 +174,20 @@ impl Worktree {
 
     /// `is_worktree_being_rebased()`: whether the branch `target` is rebased
     /// here.
-    pub fn is_being_rebased(&self, _target: &[u8]) -> bool {
-        self.has_state(&["rebase-apply", "rebase-merge"], "wt_status_check_rebase()")
+    pub fn is_being_rebased(&self, target: &[u8]) -> bool {
+        let mut state = WtStatusState::default();
+        wt_status_check_rebase(self, &mut state)
+            && (state.rebase_in_progress || state.rebase_interactive_in_progress)
+            && state.branch.is_some()
+            && state.branch.as_deref() == target.strip_prefix(b"refs/heads/")
     }
 
     /// `is_worktree_being_bisected()`
-    pub fn is_being_bisected(&self, _target: &[u8]) -> bool {
-        self.has_state(&["BISECT_LOG"], "wt_status_check_bisect()")
-    }
-
-    /// Placeholder until wt-status.c is ported: nothing is in progress if the
-    /// files do not exist.
-    fn has_state(&self, files: &[&str], function: &str) -> bool {
-        if files.iter().any(|f| file_exists(&worktree_git_path(self.repo, self.id.as_deref(), f))) {
-            die!("not ported: {}", function);
-        }
-        false
+    pub fn is_being_bisected(&self, target: &[u8]) -> bool {
+        let mut state = WtStatusState::default();
+        wt_status_check_bisect(self, &mut state)
+            && state.bisecting_from.is_some()
+            && state.bisecting_from.as_deref() == target.strip_prefix(b"refs/heads/")
     }
 
     /// `is_shared_symref()`: whether `symref` of this worktree points at
