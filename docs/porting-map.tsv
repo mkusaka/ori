@@ -186,7 +186,7 @@ attr.c	gitcore::attr	ported
 convert.c	gitcore::convert	ported
 merge-ll.c	gitcore::merge_ll	ported
 userdiff.c	gitcore::userdiff	ported
-diff.c	gitcore::diff	partial (--submodule=log with commits to list and notes cache of textconv pending)
+diff.c	gitcore::diff	partial (--submodule=log with commits to list pending)
 diffcore-break.c	gitcore::diffcore_break	ported
 diffcore-order.c	gitcore::diffcore_order	ported
 diffcore-pickaxe.c	gitcore::diffcore_pickaxe	ported
@@ -263,8 +263,8 @@ repack-filtered.c	gitcore::repack_filtered	partial (dropping promisor blobs need
 repack-geometry.c	gitcore::repack_geometry	ported
 repack-midx.c	gitcore::repack_midx	ported
 repack-promisor.c	gitcore::repack_promisor	ported
-grep.c	gitcore::grep	ported (submodules and .gitmodules wait for submodule-config.c)
-builtin/grep.c	gitcore::builtin::grep	partial (--recurse-submodules waits for submodule.c)
+grep.c	gitcore::grep	ported
+builtin/grep.c	gitcore::builtin::grep	ported
 gettext.c	gitcore::gettext	partial (only is_utf8_locale(); messages are not translated)
 prune-packed.c	gitcore::prune_packed	ported
 builtin/prune-packed.c	gitcore::builtin::prune_packed	ported
@@ -340,10 +340,10 @@ send-pack.c	gitcore::send_pack	ported
 serve.c	gitcore::serve	ported (fetch waits for upload-pack.c)
 ls-refs.c	gitcore::ls_refs	ported
 notes.c	gitcore::notes	ported
-notes-utils.c	gitcore::notes_utils	ported (subjects of commits wait for pretty.c)
-notes-cache.c	gitcore::notes_cache	ported (checking an existing cache waits for pretty.c)
+notes-utils.c	gitcore::notes_utils	ported
+notes-cache.c	gitcore::notes_cache	ported
 notes-merge.c	gitcore::notes_merge	ported
-builtin/notes.c	gitcore::builtin::notes	partial (merge --commit waits for pretty.c, the editor for git show)
+builtin/notes.c	gitcore::builtin::notes	ported
 builtin/update-index.c	gitcore::builtin::update_index	ported
 builtin/ls-files.c	gitcore::builtin::ls_files	ported
 wt-status.c	gitcore::wt_status	ported
@@ -353,3 +353,5 @@ ref-filter.c	gitcore::ref_filter	ported
 builtin/for-each-ref.c	gitcore::builtin::for_each_ref	ported
 builtin/tag.c	gitcore::builtin::tag	ported
 builtin/branch.c	gitcore::builtin::branch	ported
+builtin/apply.c	gitcore::builtin::apply	ported
+apply.c	gitcore::apply	ported

@@ -1,5 +1,6 @@
 //! The commands that are built into `git`, one module per file of builtin/.
 
+pub mod apply;
 pub mod branch;
 pub mod cat_file;
 pub mod check_mailmap;

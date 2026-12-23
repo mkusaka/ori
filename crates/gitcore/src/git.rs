@@ -2,14 +2,14 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    branch, cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker, column, commit, commit_graph,
-    commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon, credential_store, diff,
-    diff_files, diff_index, diff_tree, for_each_ref, fsck, fsmonitor_daemon, get_tar_commit_id, grep, hash_object,
-    hook, index_pack, init_db, interpret_trailers, log, ls_files, ls_tree, mailinfo, mailsplit, merge_base, mktag,
-    mktree, multi_pack_index, name_rev, notes, pack_redundant, pack_refs, patch_id, prune_packed, read_tree, reflog,
-    refs, replace, rev_parse, shortlog, show_index, show_ref, stripspace, symbolic_ref, tag, unpack_file,
-    unpack_objects, update_index, update_ref, update_server_info, url_parse, var, verify_commit, verify_pack,
-    verify_tag, write_tree,
+    apply, branch, cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker, column, commit,
+    commit_graph, commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon,
+    credential_store, diff, diff_files, diff_index, diff_tree, for_each_ref, fsck, fsmonitor_daemon, get_tar_commit_id,
+    grep, hash_object, hook, index_pack, init_db, interpret_trailers, log, ls_files, ls_tree, mailinfo, mailsplit,
+    merge_base, mktag, mktree, multi_pack_index, name_rev, notes, pack_redundant, pack_refs, patch_id, prune_packed,
+    read_tree, reflog, refs, replace, rev_parse, shortlog, show_index, show_ref, stripspace, symbolic_ref, tag,
+    unpack_file, unpack_objects, update_index, update_ref, update_server_info, url_parse, var, verify_commit,
+    verify_pack, verify_tag, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -394,7 +394,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("add", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("am", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("annotate", None, RUN_SETUP),
-    cmd("apply", None, RUN_SETUP_GENTLY),
+    cmd("apply", Some(apply::cmd_apply), RUN_SETUP_GENTLY),
     cmd("archive", None, RUN_SETUP_GENTLY),
     cmd("backfill", None, RUN_SETUP),
     cmd("bisect", None, RUN_SETUP),
