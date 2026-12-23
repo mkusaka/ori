@@ -11,6 +11,7 @@ use crate::trace::getnanotime;
 use crate::trace2;
 use crate::usage::b;
 use crate::utf8::utf8_strwidth;
+use std::fmt;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed};
@@ -234,7 +235,7 @@ impl Progress {
         self.show(n, None);
     }
 
-    fn force_last_update(&mut self, last_value: u64, msg: &str) {
+    fn force_last_update(&mut self, last_value: u64, msg: &dyn fmt::Display) {
         let now_ns = self.getnanotime();
         if let Some(tp) = &mut self.throughput {
             let misecs = misecs(now_ns.wrapping_sub(self.start_ns));
@@ -246,12 +247,12 @@ impl Progress {
     }
 
     /// `stop_progress_msg()`
-    pub fn stop_msg(mut self, msg: &str) {
+    pub fn stop_msg(mut self, msg: impl fmt::Display) {
         if self.sparse && self.last_value != Some(self.total) {
             self.display(self.total);
         }
         if let Some(last) = self.last_value {
-            self.force_last_update(last, msg);
+            self.force_last_update(last, &msg);
         }
         let id = Some(self.repo_id.load(Relaxed));
         trace2::data_intmax_id("progress", id, "total_objects", self.total as i64);
@@ -264,14 +265,23 @@ impl Progress {
 
     /// `stop_progress()`
     pub fn stop(self) {
-        self.stop_msg("done");
+        self.stop_msg(tr!("done"));
     }
 }
 
-fn start_progress_delay(r: &'static Repository, title: &str, total: u64, delay: u64, sparse: bool) -> Progress {
+fn start_progress_delay(
+    r: &'static Repository,
+    title: &dyn fmt::Display,
+    total: u64,
+    delay: u64,
+    sparse: bool,
+) -> Progress {
+    // Lossless, as it is only formatted again.
+    let title = title.to_string();
+    let title_len = utf8_strwidth(&xstrfmt!("{title}")) as usize;
     let progress = Progress {
         repo_id: &r.trace2_repo_id,
-        title: title.to_owned(),
+        title,
         last_value: None,
         total,
         last_percent: None,
@@ -280,11 +290,11 @@ fn start_progress_delay(r: &'static Repository, title: &str, total: u64, delay: 
         throughput: None,
         start_ns: getnanotime(),
         counters_sb: Vec::new(),
-        title_len: utf8_strwidth(title.as_bytes()) as usize,
+        title_len,
         split: false,
     };
     set_progress_signal();
-    trace2::region_enter("progress", title, Some(r));
+    trace2::region_enter("progress", &progress.title, Some(r));
     progress
 }
 
@@ -294,21 +304,21 @@ fn get_default_delay() -> u64 {
 }
 
 /// Shows nothing until `GIT_PROGRESS_DELAY` seconds have passed.
-pub fn start_delayed_progress(r: &'static Repository, title: &str, total: u64) -> Progress {
-    start_progress_delay(r, title, total, get_default_delay(), false)
+pub fn start_delayed_progress(r: &'static Repository, title: impl fmt::Display, total: u64) -> Progress {
+    start_progress_delay(r, &title, total, get_default_delay(), false)
 }
 
-pub fn start_progress(r: &'static Repository, title: &str, total: u64) -> Progress {
-    start_progress_delay(r, title, total, 0, false)
+pub fn start_progress(r: &'static Repository, title: impl fmt::Display, total: u64) -> Progress {
+    start_progress_delay(r, &title, total, 0, false)
 }
 
 /// "Sparse" means that the caller samples when to call
 /// [`Progress::display`] and might not call it for the last value; stopping
 /// then forces the done message to show 100%.
-pub fn start_sparse_progress(r: &'static Repository, title: &str, total: u64) -> Progress {
-    start_progress_delay(r, title, total, 0, true)
+pub fn start_sparse_progress(r: &'static Repository, title: impl fmt::Display, total: u64) -> Progress {
+    start_progress_delay(r, &title, total, 0, true)
 }
 
-pub fn start_delayed_sparse_progress(r: &'static Repository, title: &str, total: u64) -> Progress {
-    start_progress_delay(r, title, total, get_default_delay(), true)
+pub fn start_delayed_sparse_progress(r: &'static Repository, title: impl fmt::Display, total: u64) -> Progress {
+    start_progress_delay(r, &title, total, get_default_delay(), true)
 }

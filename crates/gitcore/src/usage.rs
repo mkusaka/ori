@@ -6,7 +6,7 @@
 //! formatting through these helpers is lossless.
 
 use crate::ctype::iscntrl;
-use crate::gettext::{Msg, gettext};
+use crate::gettext::{Msg, Translated, gettext};
 use crate::wrapper::write_in_full;
 use crate::{stdio, trace2};
 use std::borrow::Cow;
@@ -336,8 +336,26 @@ pub fn die_fmt(args: fmt::Arguments<'_>) -> ! {
     die_fl(&fmt_of(&args), args)
 }
 
+/// `error()` for a format that is chosen when the program runs: `fmt` is that
+/// of C, and `msg` the result.
+pub fn error_c(fmt: &[u8], msg: &[u8]) -> i32 {
+    record(fmt.to_vec());
+    error_text(msg)
+}
+
+/// `warning()`, like [`error_c`].
+pub fn warning_c(fmt: &[u8], msg: &[u8]) {
+    record(fmt.to_vec());
+    warning_text(msg)
+}
+
 pub fn die_message_msg(msg: &Msg<'_>) -> i32 {
     die_message_builtin(&translate(msg));
+    128
+}
+
+pub fn die_message_errno_msg(e: i32, msg: &Msg<'_>) -> i32 {
+    die_message_builtin(&translate_errno(e, msg));
     128
 }
 
@@ -500,22 +518,25 @@ pub(crate) fn check_bug_on_exit() {
     );
 }
 
-pub fn you_still_use_that(command: &str, hint: Option<&str>) -> ! {
+pub fn you_still_use_that(command: &str, hint: Option<Translated>) -> ! {
     let mut enc = Vec::new();
     crate::strbuf::add_percentencode(&mut enc, command.as_bytes(), crate::strbuf::ENCODE_SLASH);
-    let mut msg = format!("'{command}' will be removed soon.\n");
-    msg.push_str(hint.unwrap_or(""));
-    msg.push_str(&format!(
-        "If you need a replacement:\n\n\
+    let mut msg = tr!("'{}' will be removed soon.\n", command).0;
+    msg.extend(hint.map(|hint| hint.0).unwrap_or_default());
+    msg.extend(
+        tr!(
+            "If you need a replacement:\n\n\
          - Read https://git-scm.com/docs/BreakingChanges.html.\n\n\
          - Check what others on the mailing list suggest as a replacement:\n  \
          https://lore.kernel.org/git/?q={}\n\n\
          - Send an email to <git@vger.kernel.org> asking for help, only if\n  \
          suggestions by others do not work for you.\n\n",
-        String::from_utf8_lossy(&enc)
-    ));
-    let _ = write_in_full(2, msg.as_bytes());
-    die_fmt(format_args!("refusing to run without --i-still-use-this"))
+            b(&enc)
+        )
+        .0,
+    );
+    let _ = write_in_full(2, &msg);
+    crate::die!("refusing to run without --i-still-use-this")
 }
 
 /// Calls a function with a message, which is translated.
@@ -548,6 +569,19 @@ macro_rules! die_errno {
     ($($a:tt)*) => {{
         let e = $crate::usage::errno();
         $crate::usage::die_errno_fl(e, "{}", format_args!($($a)*))
+    }};
+}
+/// Reports what `die!()` would, and evaluates to the exit code, like C's
+/// `die_message()`.
+#[macro_export]
+macro_rules! die_message {
+    ($fmt:literal $($a:tt)*) => { $crate::__message!($crate::usage::die_message_msg, (), $fmt $($a)*) };
+}
+#[macro_export]
+macro_rules! die_message_errno {
+    ($fmt:literal $($a:tt)*) => {{
+        let e = $crate::usage::errno();
+        $crate::__message!($crate::usage::die_message_errno_msg, (e), $fmt $($a)*)
     }};
 }
 /// Reports an error and evaluates to -1, like C's `error()`.

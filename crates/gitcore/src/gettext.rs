@@ -15,8 +15,11 @@
 //! | --- | --- |
 //! | `die(_("..."), ...)`, also `error`, `warning`, `usage`, `advise` | `die!("...", ...)` |
 //! | `die("...", ...)`, if the text is in the catalogues all the same | `die!(raw "...", ...)` |
-//! | `_("...")` with arguments, `Q_()` | [`tr!`](crate::tr), [`trn!`](crate::trn) |
+//! | `printf(_("..."), ...)`, also `strbuf_addf`, `xstrfmt` | `printf!(_("..."), ...)` |
+//! | any other `_("...")`, `Q_()` | [`tr!`](crate::tr), [`trn!`](crate::trn) |
 //! | `_(variable)`, for text marked by `N_()` | [`gettext`] |
+
+mod outdated;
 
 use crate::utf8::{Iconv, is_encoding_utf8, reencode_string_iconv, utf8_strwidth};
 use crate::wrapper::getenv;
@@ -306,7 +309,9 @@ impl Catalogue {
         let mut entries = HashMap::with_capacity(messages.len());
         for (i, entry) in messages.iter().enumerate() {
             let singular = entry.singular();
-            entries.entry(key_of_format(singular)).or_insert(i);
+            if !outdated::OUTDATED.contains(&singular) {
+                entries.entry(key_of_format(singular)).or_insert(i);
+            }
             if singular.contains(&b'%') {
                 entries.entry(singular.to_vec()).or_insert(i);
             }
@@ -373,6 +378,11 @@ fn find(key: &[u8], n: Option<u64>) -> Option<(&'static Entry, Cow<'static, [u8]
 /// Translates a text without arguments.
 pub fn gettext(msgid: &[u8]) -> Cow<'_, [u8]> {
     find(msgid, None).map_or(Cow::Borrowed(msgid), |(_, text)| text)
+}
+
+/// The translation of a text without arguments that `N_()` marks in C.
+pub fn translated(text: &str) -> Translated {
+    Translated(gettext(text.as_bytes()).into_owned())
 }
 
 /// The value of the expression for plurals, which is one of C, for `n`.
@@ -599,27 +609,33 @@ impl Msg<'_> {
         Some(out)
     }
 
+    fn lookup(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        let (entry, format) = find(self.text.as_bytes(), None)?;
+        Some((self.fill(entry.singular(), &format)?, format.into_owned()))
+    }
+
     /// The message and its C format, both translated.
     pub(crate) fn translate(&self) -> (Vec<u8>, Vec<u8>) {
-        // A message of nothing but arguments has no language.
-        if self.text.bytes().any(|c| c.is_ascii_alphabetic()) {
-            if let Some((entry, format)) = find(self.text.as_bytes(), None) {
-                if let Some(text) = self.fill(entry.singular(), &format) {
-                    return (text, format.into_owned());
-                }
-            }
-        }
-        (self.untranslated(), self.c_format())
+        // A report of nothing but arguments only passes on other text.
+        let words = self.text.bytes().any(|c| c.is_ascii_alphabetic());
+        words.then(|| self.lookup()).flatten().unwrap_or_else(|| (self.untranslated(), self.c_format()))
     }
 }
 
 /// Text in the charset of the locale. Formatting it is lossless, see
 /// [`crate::usage::b`].
+#[derive(Debug)]
 pub struct Translated(pub Vec<u8>);
 
 impl fmt::Display for Translated {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         crate::usage::b(&self.0).fmt(f)
+    }
+}
+
+impl From<Translated> for Vec<u8> {
+    fn from(text: Translated) -> Vec<u8> {
+        text.0
     }
 }
 
@@ -630,7 +646,7 @@ impl AsRef<[u8]> for Translated {
 }
 
 pub fn tr_msg(msg: &Msg<'_>) -> Translated {
-    Translated(msg.translate().0)
+    Translated(msg.lookup().map_or_else(|| msg.untranslated(), |(text, _)| text))
 }
 
 /// `ngettext()`. Both messages have the same arguments.
@@ -651,6 +667,15 @@ macro_rules! tr {
     ($fmt:literal $(, $a:expr)* $(,)?) => {
         $crate::gettext::message!(($crate::gettext::tr_msg) () ($crate::gettext::Msg) $fmt $(, $a)*)
     };
+}
+
+/// `format_args!()`, which translates a format that is marked as in C:
+/// `fmt!(_("cannot open {}"), b(path))`. The macros that print or append text
+/// use it, so that `printf!(_("..."), ...)` works as well.
+#[macro_export]
+macro_rules! fmt {
+    (_($fmt:literal) $($a:tt)*) => { format_args!("{}", $crate::tr!($fmt $($a)*)) };
+    ($($a:tt)*) => { format_args!($($a)*) };
 }
 
 /// `Q_("...", "...", n)` for formats with their arguments:
@@ -777,6 +802,16 @@ mod tests {
             assert_eq!(catalogue.entries[&b"\x01 file"[..]], 1);
             assert_eq!(catalogue.entries[&b"%d file"[..]], 1);
             assert!(catalogue.find(b"empty", None).is_none());
+        }
+    }
+
+    #[test]
+    fn outdated_messages_are_not_used() {
+        let old = b"Finding commits for commit graph in %d pack";
+        let now = b"Finding commits for commit graph in %ju pack";
+        for (msgid, found) in [(&old[..], false), (now, true)] {
+            let catalogue = Catalogue::parse(&mo(&[HEADER, (msgid, b"x")], false)).unwrap();
+            assert_eq!(catalogue.find(&key_of_format(msgid), None).is_some(), found);
         }
     }
 

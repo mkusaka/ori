@@ -1,6 +1,7 @@
 //! `git repo`. Ported from builtin/repo.c.
 
 use crate::commit::{list_count, lookup_commit};
+use crate::gettext::Translated;
 use crate::hash::{HashAlgo, ObjectId};
 use crate::object::ObjectType;
 use crate::odb::{
@@ -241,9 +242,9 @@ impl ObjectStats {
 }
 
 struct Row {
-    name: String,
-    value: String,
-    unit: &'static str,
+    name: Vec<u8>,
+    value: Vec<u8>,
+    unit: Vec<u8>,
     /// The number of the annotation, if there is one.
     index: Option<usize>,
 }
@@ -255,97 +256,103 @@ struct StatsTable {
 }
 
 impl StatsTable {
-    fn add(&mut self, name: &str) {
-        self.add_entry(name, (String::new(), ""), None);
+    fn add(&mut self, item: &str, name: Translated) {
+        self.add_entry(item, name, (Translated(Vec::new()), Translated(Vec::new())), None);
     }
 
-    fn count(&mut self, name: &str, value: usize) {
-        self.add_entry(name, humanise_count(value), None);
+    fn count(&mut self, item: &str, name: Translated, value: usize) {
+        self.add_entry(item, name, humanise_count(value), None);
     }
 
-    fn size(&mut self, name: &str, value: usize) {
-        self.add_entry(name, humanise_bytes(value as i64, HUMANISE_COMPACT), None);
+    fn size(&mut self, item: &str, name: Translated, value: usize) {
+        self.add_entry(item, name, humanise_bytes(value as i64, HUMANISE_COMPACT), None);
     }
 
-    fn object_count(&mut self, name: &str, data: &ObjectData) {
-        self.add_entry(name, humanise_count(data.value), Some(&data.oid));
+    fn object_count(&mut self, item: &str, name: Translated, data: &ObjectData) {
+        self.add_entry(item, name, humanise_count(data.value), Some(&data.oid));
     }
 
-    fn object_size(&mut self, name: &str, data: &ObjectData) {
-        self.add_entry(name, humanise_bytes(data.value as i64, HUMANISE_COMPACT), Some(&data.oid));
+    fn object_size(&mut self, item: &str, name: Translated, data: &ObjectData) {
+        self.add_entry(item, name, humanise_bytes(data.value as i64, HUMANISE_COMPACT), Some(&data.oid));
     }
 
-    fn add_entry(&mut self, name: &str, (value, unit): (String, &'static str), oid: Option<&ObjectId>) {
+    fn add_entry(
+        &mut self,
+        item: &str,
+        name: Translated,
+        (value, unit): (Translated, Translated),
+        oid: Option<&ObjectId>,
+    ) {
         // A null name should not have a table annotation.
         let index = oid.filter(|oid| !oid.is_null()).map(|oid| {
             let index = self.annotations.len() + 1;
             self.annotations.push(format!("[{index}] {oid}"));
             index
         });
-        self.rows.push(Row { name: name.into(), value, unit, index });
+        self.rows.push(Row { name: [item.as_bytes(), &name.0].concat(), value: value.0, unit: unit.0, index });
     }
 
     fn setup_structure(&mut self, refs: &RefStats, objects: &ObjectStats) {
-        self.add("* References");
-        self.count("  * Count", refs.total());
-        self.count("    * Branches", refs.branches);
-        self.count("    * Tags", refs.tags);
-        self.count("    * Remotes", refs.remotes);
-        self.count("    * Others", refs.others);
+        self.add("* ", tr!("References"));
+        self.count("  * ", tr!("Count"), refs.total());
+        self.count("    * ", tr!("Branches"), refs.branches);
+        self.count("    * ", tr!("Tags"), refs.tags);
+        self.count("    * ", tr!("Remotes"), refs.remotes);
+        self.count("    * ", tr!("Others"), refs.others);
 
         let values = &objects.type_counts;
-        self.add("");
-        self.add("* Reachable objects");
-        self.count("  * Count", values.total());
-        self.count("    * Commits", values.commits);
-        self.count("    * Trees", values.trees);
-        self.count("    * Blobs", values.blobs);
-        self.count("    * Tags", values.tags);
+        self.add("", Translated(Vec::new()));
+        self.add("* ", tr!("Reachable objects"));
+        self.count("  * ", tr!("Count"), values.total());
+        self.count("    * ", tr!("Commits"), values.commits);
+        self.count("    * ", tr!("Trees"), values.trees);
+        self.count("    * ", tr!("Blobs"), values.blobs);
+        self.count("    * ", tr!("Tags"), values.tags);
 
-        for (title, values) in [("  * Inflated size", &objects.inflated_sizes), ("  * Disk size", &objects.disk_sizes)]
+        for (title, values) in
+            [(tr!("Inflated size"), &objects.inflated_sizes), (tr!("Disk size"), &objects.disk_sizes)]
         {
-            self.size(title, values.total());
-            self.size("    * Commits", values.commits);
-            self.size("    * Trees", values.trees);
-            self.size("    * Blobs", values.blobs);
-            self.size("    * Tags", values.tags);
+            self.size("  * ", title, values.total());
+            self.size("    * ", tr!("Commits"), values.commits);
+            self.size("    * ", tr!("Trees"), values.trees);
+            self.size("    * ", tr!("Blobs"), values.blobs);
+            self.size("    * ", tr!("Tags"), values.tags);
         }
 
         let largest = &objects.largest;
-        self.add("");
-        self.add("* Largest objects");
-        self.add("  * Commits");
-        self.object_size("    * Maximum size", &largest.commit_size);
-        self.object_count("    * Maximum parents", &largest.parent_count);
-        self.add("  * Trees");
-        self.object_size("    * Maximum size", &largest.tree_size);
-        self.object_count("    * Maximum entries", &largest.tree_entries);
-        self.add("  * Blobs");
-        self.object_size("    * Maximum size", &largest.blob_size);
-        self.add("  * Tags");
-        self.object_size("    * Maximum size", &largest.tag_size);
+        self.add("", Translated(Vec::new()));
+        self.add("* ", tr!("Largest objects"));
+        self.add("  * ", tr!("Commits"));
+        self.object_size("    * ", tr!("Maximum size"), &largest.commit_size);
+        self.object_count("    * ", tr!("Maximum parents"), &largest.parent_count);
+        self.add("  * ", tr!("Trees"));
+        self.object_size("    * ", tr!("Maximum size"), &largest.tree_size);
+        self.object_count("    * ", tr!("Maximum entries"), &largest.tree_entries);
+        self.add("  * ", tr!("Blobs"));
+        self.object_size("    * ", tr!("Maximum size"), &largest.blob_size);
+        self.add("  * ", tr!("Tags"));
+        self.object_size("    * ", tr!("Maximum size"), &largest.tag_size);
     }
 
     fn print_structure(&self) {
         const INDEX_WIDTH: usize = 4;
-        const NAME_TITLE: &str = "Repository structure";
-        const VALUE_TITLE: &str = "Value";
-        let width = |s: &str| utf8_strwidth(s.as_bytes()) as usize;
+        let (name_title, value_title) = (tr!("Repository structure").0, tr!("Value").0);
+        let width = |s: &[u8]| utf8_strwidth(s) as usize;
         let max = |of: &dyn Fn(&Row) -> usize| self.rows.iter().map(of).max().unwrap_or(0);
-        let name_width = max(&|row| width(&row.name)).max(width(NAME_TITLE));
-        let unit_width = max(&|row| width(row.unit));
+        let name_width = max(&|row| width(&row.name)).max(width(&name_title));
+        let unit_width = max(&|row| width(&row.unit));
         let mut value_width = max(&|row| width(&row.value));
-        if width(VALUE_TITLE) > value_width + unit_width + 1 {
-            value_width = width(VALUE_TITLE) - unit_width;
+        if width(&value_title) > value_width + unit_width + 1 {
+            value_width = width(&value_title) - unit_width;
         }
 
-        let align = |buf: &mut Vec<u8>, position, width: usize, s: &str| {
-            utf8_align(buf, position, width as u32, s.as_bytes());
+        let align = |buf: &mut Vec<u8>, position, width: usize, s: &[u8]| {
+            utf8_align(buf, position, width as u32, s);
         };
         let mut buf = b"| ".to_vec();
-        align(&mut buf, Align::Left, name_width + INDEX_WIDTH, NAME_TITLE);
+        align(&mut buf, Align::Left, name_width + INDEX_WIDTH, &name_title);
         buf.extend(b" | ");
-        align(&mut buf, Align::Left, value_width + unit_width + 1, VALUE_TITLE);
+        align(&mut buf, Align::Left, value_width + unit_width + 1, &value_title);
         addf!(&mut buf, " |\n| {:-<1$} | ", "", name_width + INDEX_WIDTH);
         addf!(&mut buf, "{:-<1$} |\n", "", value_width + unit_width + 1);
 
@@ -359,7 +366,7 @@ impl StatsTable {
             buf.extend(b" | ");
             align(&mut buf, Align::Right, value_width, &row.value);
             buf.push(b' ');
-            align(&mut buf, Align::Left, unit_width, row.unit);
+            align(&mut buf, Align::Left, unit_width, &row.unit);
             buf.extend(b" |\n");
         }
         if !self.annotations.is_empty() {
@@ -407,7 +414,7 @@ fn structure_keyvalue_print(refs: &RefStats, objects: &ObjectStats, key_delim: c
 
 fn structure_count_references(revs: &mut RevInfo, repo: &'static Repository, show_progress: bool) -> RefStats {
     let mut stats = RefStats::default();
-    let mut progress = show_progress.then(|| start_delayed_progress(repo, "Counting references", 0));
+    let mut progress = show_progress.then(|| start_delayed_progress(repo, tr!("Counting references"), 0));
     get_main_ref_store(repo).for_each_ref(&mut |ref_| {
         match ref_kind_from_refname(ref_.name) {
             FILTER_REFS_BRANCHES => stats.branches += 1,
@@ -473,7 +480,7 @@ fn count_object(repo: &'static Repository, stats: &mut ObjectStats, oid: &Object
 
 fn structure_count_objects(revs: &mut RevInfo, repo: &'static Repository, show_progress: bool) -> ObjectStats {
     let mut stats = ObjectStats::new(repo.hash_algo());
-    let mut progress = show_progress.then(|| start_delayed_progress(repo, "Counting objects", 0));
+    let mut progress = show_progress.then(|| start_delayed_progress(repo, tr!("Counting objects"), 0));
     walk_objects_by_path(&mut PathWalkInfo::new(revs, |_, oids, type_| {
         for oid in oids {
             count_object(repo, &mut stats, oid, type_);

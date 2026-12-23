@@ -775,7 +775,7 @@ pub fn cmd_rev_list(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Op
         revs.limited = true;
     }
 
-    info.progress = show_progress.map(|title| start_delayed_progress(repo, &b(title).to_string(), 0));
+    info.progress = show_progress.map(|title| start_delayed_progress(repo, b(title), 0));
 
     if use_bitmap_index
         && (try_bitmap_count(&mut revs, filter_provided_objects)

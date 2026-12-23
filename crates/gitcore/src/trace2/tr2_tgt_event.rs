@@ -71,7 +71,7 @@ fn add_region(jw: &mut JsonWriter, nesting: i64, category: Option<&str>, label: 
         jw.object_string("category", category);
     }
     if let Some(label) = label {
-        jw.object_string("label", label);
+        jw.object_string("label", xstrfmt!("{label}"));
     }
     if let Some(msg) = msg {
         jw.object_string("msg", msg);

@@ -1026,10 +1026,15 @@ struct ParsedOption<'o, 'a> {
     flags: u32,
 }
 
+impl ParsedOption<'_, '_> {
+    fn no(&self) -> &'static str {
+        if self.flags & OPT_UNSET != 0 { "no-" } else { "" }
+    }
+}
+
 impl fmt::Display for ParsedOption<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let no = if self.flags & OPT_UNSET != 0 { "no-" } else { "" };
-        write!(f, "--{no}{}", b(self.option.long()))
+        write!(f, "--{}{}", self.no(), b(self.option.long()))
     }
 }
 
@@ -1140,7 +1145,14 @@ fn parse_long_opt(p: &mut ParseOptCtx<'_>, arg: &[u8], options: &[Opt<'_>]) -> P
     match result {
         LongOptLookup::Unknown => ParseOptResult::Unknown,
         LongOptLookup::Ambiguous(found, other) => {
-            error!("ambiguous option: {} (could be {} or {})", b(arg), other, found);
+            error!(
+                "ambiguous option: {} (could be --{}{} or --{}{})",
+                b(arg),
+                other.no(),
+                b(other.option.long()),
+                found.no(),
+                b(found.option.long())
+            );
             ParseOptResult::HelpError
         }
         LongOptLookup::Abbrev(found, stuck) | LongOptLookup::Exact(found, stuck) => {
@@ -1451,7 +1463,7 @@ fn preprocess_options<'a>(options: &[Opt<'a>]) -> Option<(Vec<Opt<'a>>, Vec<[&'a
             Opt {
                 short_name: opt.short_name,
                 long_name: Some(long_name),
-                help: Some(Cow::Owned(xstrfmt!("alias of --{}", b(source)))),
+                help: Some(Cow::Owned(xstrfmt!(_("alias of --{}"), b(source)))),
                 flags: orig.flags | opt.flags | PARSE_OPT_FROM_ALIAS,
                 ..orig.clone()
             }
@@ -1985,8 +1997,8 @@ pub fn show_usage_with_options_if_asked(args: &[Vec<u8>], usage: &[impl AsRef<[u
     stdio::exit(0)
 }
 
-/// `usage_msg_opt()` and `usage_msg_optf()`; call with `format_args!()`.
-pub fn usage_msg_opt(msg: fmt::Arguments<'_>, usage: &[impl AsRef<[u8]>], options: &[Opt<'_>]) -> ! {
+/// `usage_msg_opt()` and `usage_msg_optf()`; call with `tr!()`.
+pub fn usage_msg_opt(msg: impl fmt::Display, usage: &[impl AsRef<[u8]>], options: &[Opt<'_>]) -> ! {
     die_message_fmt(format_args!("{msg}\n")); // The extra \n is intentional.
     usage_with_options(usage, options)
 }
