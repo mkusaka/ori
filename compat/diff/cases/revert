@@ -1,0 +1,57 @@
+git revert -h
+git revert
+git revert missing
+git revert --no-edit HEAD; git log -1 --format=fuller; git status -s; git reflog -2
+git revert HEAD; git cat-file -p HEAD
+EDITOR=./edit git revert HEAD; git cat-file -p HEAD
+EDITOR=false git revert HEAD; echo "= $?"; git status
+git revert --no-edit HEAD; git revert --no-edit HEAD; git cat-file -p HEAD; git revert --no-edit HEAD; git cat-file -p HEAD
+git revert --no-edit HEAD; git revert --no-edit --reference HEAD; git cat-file -p HEAD
+git revert --reference HEAD; git cat-file -p HEAD
+EDITOR=./edit git revert --reference HEAD; git cat-file -p HEAD
+git -c revert.reference=true revert --no-edit HEAD; git cat-file -p HEAD
+git revert -s --no-edit HEAD; git log -1
+git revert -n HEAD; git status; cat .git/MERGE_MSG; ls -A .git
+git revert -n HEAD HEAD~1; git status; cat .git/MERGE_MSG; ls -A .git
+git revert -n HEAD; git revert --continue; git log -1; git status
+git revert -n HEAD; git revert --abort; git status
+git revert --no-edit HEAD~3..HEAD; git log --format=%s; git reflog; ls -A .git
+git revert --no-edit HEAD~2; echo "= $?"; git log -1
+git checkout -q topic; git revert --no-edit t1; git show; git revert --no-edit t3; git show
+git revert --no-edit t3; echo "= $?"; git status; git diff; cat .git/MERGE_MSG; git ls-files -s
+git revert --no-edit t3; echo y >letters; git add letters; git revert --continue; git log -1; git status
+git revert --no-edit t3; echo y >letters; git add letters; git commit --no-edit -q; git log -1; ls -A .git
+git revert --no-edit t3; git revert --abort; git status; ls -A .git
+git revert --no-edit t3; git revert --skip; git status; ls -A .git
+git revert --no-edit t3; git revert --quit; git status; ls -A .git
+git revert --no-edit HEAD t3 HEAD~1; git status; cat .git/sequencer/todo .git/sequencer/opts; git revert --skip; git log --format=%s; ls -A .git
+git revert --no-edit HEAD t3 HEAD~1; echo y >letters; git add letters; git revert --continue; git log --format=%s; ls -A .git
+git revert --no-edit HEAD t3 HEAD~1; git revert --abort; git log --format=%s; ls -A .git
+git revert --no-edit HEAD t3 HEAD~1; git cherry-pick --continue; git cherry-pick --skip; git status
+git revert --continue; git revert --abort; git revert --skip; git revert --quit
+git checkout -q merged; git revert --no-edit HEAD; git status -s
+git checkout -q merged; git revert --no-edit -m 1 HEAD; git log -1 --stat
+git checkout -q merged; git revert --no-edit -m 2 HEAD; git log -1 --stat
+git checkout -q merged; git revert --no-edit -m 3 HEAD
+git checkout -q merged; git revert --reference --no-edit -m 1 HEAD; git log -1
+git checkout -q rootless; git revert --no-edit HEAD; git log -1 --stat; git ls-files
+git checkout -q rootless; git revert --strategy=resolve --no-edit HEAD; git log -1 --stat
+git checkout -q --orphan fresh; git revert HEAD; git rm -q -rf .; git revert --no-edit r1; git status
+git checkout -q --orphan fresh; git rm -q -rf .; git revert --no-edit r1 t1
+git revert --no-edit t6; echo "= $?"; git status
+git revert --no-edit --strategy=resolve HEAD; git log -1
+git revert --no-edit -X ours t3; git status
+git revert --no-edit -X theirs t3; git show
+echo dirty >>numbers; git revert --no-edit HEAD~1; git status -s
+echo s >s; git add s; git revert --no-edit HEAD; git status -s
+git revert -x HEAD
+git revert --ff HEAD
+git revert --allow-empty HEAD
+git revert --cleanup=scissors --no-edit t3; cat .git/MERGE_MSG
+git -c merge.conflictStyle=diff3 revert --no-edit t3; cat letters
+for h in pre-commit prepare-commit-msg commit-msg post-commit; do ln -s ../../hook .git/hooks/$h; done; git revert --no-edit HEAD; git log -1 --format=%B
+for h in pre-commit prepare-commit-msg commit-msg post-commit; do ln -s ../../hook .git/hooks/$h; done; EDITOR=./edit git revert HEAD; git log -1 --format=%B
+ln -s ../../fail .git/hooks/pre-commit; git revert HEAD; echo "= $?"; git status
+GIT_REFLOG_ACTION='my action' git revert --no-edit HEAD; git reflog -1
+git checkout -q topic; git revert --no-edit -; git log -1 --format=%s
+git revert --no-edit here..here; echo "= $?"

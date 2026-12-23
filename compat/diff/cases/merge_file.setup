@@ -1,0 +1,18 @@
+git init -q -b main r
+cd r
+n() { i=0; while [ $i -lt 20 ]; do i=$((i + 1)) l="line $i"; for e; do [ "${e%%=*}" != $i ] || l=${e#*=}; done; echo "$l"; done; }
+n >o
+n 3=three 10=ten 18=x >a
+n 5=five 10=TEN 18=x >b
+n 1=one >c
+n 19=end >d
+printf 'a\0b' >bin
+: >empty
+printf 'no newline' >nonl
+printf 'a\r\nb\r\n' >crlf; printf 'A\r\nb\r\n' >crlfa; printf 'a1\r\nb\r\n' >crlfb
+chmod 755 a
+i=0; while [ $i -lt 200 ]; do i=$((i + 1)); echo $i; echo; done >mo
+sed 's/^\(.*[0-9]\)$/a\1/' mo >ma; sed 's/^\(.*[0-9]\)$/b\1/' mo >mb
+mkdir sub; cp a b o sub
+git add . && git update-index --add --cacheinfo 100644,$(printf '' | git hash-object -w --stdin),e2
+mkdir ../plain && cp a b o ../plain
