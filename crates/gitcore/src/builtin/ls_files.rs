@@ -498,7 +498,7 @@ pub fn cmd_ls_files(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo:
             .any(|v| v.get())
     {
         usage_msg_opt(
-            format_args!("--format cannot be used with -s, -o, -k, -t, --resolve-undo, --deduplicate, --eol"),
+            tr!("--format cannot be used with -s, -o, -k, -t, --resolve-undo, --deduplicate, --eol"),
             USAGE,
             &options,
         );

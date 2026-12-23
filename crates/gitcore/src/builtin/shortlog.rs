@@ -205,7 +205,7 @@ pub fn cmd_shortlog(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _: Option
     }
     if rev.pending.is_empty() {
         if isatty(0) {
-            eprintf!("(reading log message from standard input)\n");
+            eprintf!(_("(reading log message from standard input)\n"));
         }
         read_from_stdin(&mut log);
     } else {

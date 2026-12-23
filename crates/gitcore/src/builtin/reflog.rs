@@ -4,6 +4,7 @@ use crate::builtin::log::cmd_log_reflog;
 use crate::commit::SAVE_COMMIT_BUFFER;
 use crate::config::repo_config;
 use crate::date::parse_expiry_date;
+use crate::hash::ObjectId;
 use crate::hex::get_oid_hex;
 use crate::ident::{git_committer_info, git_ident_config};
 use crate::parse_options::*;
@@ -139,7 +140,7 @@ fn cmd_reflog_expire(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo
         revs.ignore_missing = true;
         revs.ignore_missing_links = true;
         if verbose.get() {
-            printf!("Marking reachable objects...");
+            printf!(_("Marking reachable objects..."));
         }
         mark_reachable_objects(&mut revs, false, 0, None);
         if verbose.get() {
@@ -230,15 +231,15 @@ fn cmd_reflog_write(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo:
     if !is_root_ref(ref_) && !check_refname_format(ref_, 0) {
         die!("invalid reference name: {}", b(ref_));
     }
-    let object = |hex: &[u8], what: &str| {
-        let Some(oid) = get_oid_hex(hex, repo.hash_algo()) else { die!("invalid {} object ID: '{}'", what, b(hex)) };
-        if !oid.is_null() && !repo.objects().has_object(&oid, 0) {
-            die!("{} object '{}' does not exist", what, b(hex));
-        }
-        oid
-    };
-    let old_oid = object(old, "old");
-    let new_oid = object(new, "new");
+    let missing = |oid: &ObjectId| !oid.is_null() && !repo.objects().has_object(oid, 0);
+    let Some(old_oid) = get_oid_hex(old, repo.hash_algo()) else { die!("invalid old object ID: '{}'", b(old)) };
+    if missing(&old_oid) {
+        die!("old object '{}' does not exist", b(old));
+    }
+    let Some(new_oid) = get_oid_hex(new, repo.hash_algo()) else { die!("invalid new object ID: '{}'", b(new)) };
+    if missing(&new_oid) {
+        die!("new object '{}' does not exist", b(new));
+    }
 
     let mut err = Vec::new();
     let mut tx = get_main_ref_store(repo).transaction_begin(0);

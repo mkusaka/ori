@@ -1243,13 +1243,13 @@ impl FormatCommitContext<'_> {
         }
 
         if placeholder.starts_with(b"(count)") {
-            let Some(rev) = pretty_ctx.rev else { die!("%(count) is not supported by this command") };
+            let Some(rev) = pretty_ctx.rev else { die!("{} is not supported by this command", "%(count)") };
             addf!(*sb, "{:0width$}", rev.nr, width = decimal_width(rev.total as u64));
             return 7;
         }
 
         if placeholder.starts_with(b"(total)") {
-            let Some(rev) = pretty_ctx.rev else { die!("%(total) is not supported by this command") };
+            let Some(rev) = pretty_ctx.rev else { die!("{} is not supported by this command", "%(total)") };
             addf!(*sb, "{}", rev.total);
             return 7;
         }

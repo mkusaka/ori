@@ -248,7 +248,7 @@ impl Describer {
             die!("no tag exactly matches '{}'", oid);
         }
         if self.debug {
-            eprintf!("No exact match on refs or tags, searching to describe\n");
+            eprintf!(_("No exact match on refs or tags, searching to describe\n"));
         }
 
         let names = &self.names;
@@ -309,7 +309,7 @@ impl Describer {
                     all_matches.iter().filter(|t| Some(t.depth) == best_depth).fold(0, |m, t| m | t.flag_within);
                 if c.object.flags() & best_within == best_within {
                     if self.debug {
-                        eprintf!("finished search at {}\n", c.object.oid);
+                        eprintf!(_("finished search at {}\n"), c.object.oid);
                     }
                     break;
                 }
@@ -352,9 +352,9 @@ impl Describer {
                 let name = &names[t.name];
                 eprintf!(" {:<label_width$} {:8} {}\n", PRIO_NAMES[name.prio], t.depth, b(&name.path));
             }
-            eprintf!("traversed {} commits\n", seen_commits);
+            eprintf!(_("traversed {} commits\n"), seen_commits);
             if let Some(c) = gave_up_on {
-                eprintf!("found {} tags; gave up search at {}\n", max_candidates, c.object.oid);
+                eprintf!(_("found {} tags; gave up search at {}\n"), max_candidates, c.object.oid);
             }
         }
 
@@ -398,7 +398,7 @@ impl Describer {
     fn describe(&mut self, arg: &[u8], last_one: bool) {
         let r = the_repository();
         if self.debug {
-            eprintf!("describe {}\n", b(arg));
+            eprintf!(_("describe {}\n"), b(arg));
         }
         let Some(oid) = repo_get_oid(r, arg) else { die!("Not a valid object name {}", b(arg)) };
         let mut sb = Vec::new();

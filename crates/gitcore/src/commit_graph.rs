@@ -48,6 +48,7 @@ use crate::tree::lookup_tree;
 use crate::usage::{b, set_errno};
 use crate::wrapper::{Stat, close, cstr, fstat, read_in_full, rename, stat, unlink};
 use std::cell::{Cell, RefCell};
+use std::fmt;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -1114,7 +1115,7 @@ fn now() -> i64 {
 }
 
 impl WriteContext<'_> {
-    fn start_progress(&self, title: &str, total: u64) -> Option<Progress> {
+    fn start_progress(&self, title: impl fmt::Display, total: u64) -> Option<Progress> {
         (self.opts.flags & COMMIT_GRAPH_WRITE_PROGRESS != 0).then(|| start_delayed_progress(self.r, title, total))
     }
 
@@ -1154,7 +1155,7 @@ impl WriteContext<'_> {
     fn close_reachable(&mut self) {
         let r = self.r;
         let split_flags = self.opts.split_flags;
-        self.progress = self.start_progress("Loading known commits in commit graph", self.oids.len() as u64);
+        self.progress = self.start_progress(tr!("Loading known commits in commit graph"), self.oids.len() as u64);
         for i in 0..self.oids.len() {
             display(&mut self.progress, i as u64 + 1);
             if let Some(commit) = lookup_commit(r, &self.oids.oid[i]) {
@@ -1165,7 +1166,7 @@ impl WriteContext<'_> {
 
         // As this loop runs, oids may grow, but not more than the number of
         // missing commits in the reachable closure.
-        self.progress = self.start_progress("Expanding reachable commits in commit graph", 0);
+        self.progress = self.start_progress(tr!("Expanding reachable commits in commit graph"), 0);
         let mut i = 0;
         while i < self.oids.len() {
             display(&mut self.progress, i as u64 + 1);
@@ -1187,7 +1188,7 @@ impl WriteContext<'_> {
         }
         stop(&mut self.progress);
 
-        self.progress = self.start_progress("Clearing commit marks in commit graph", self.oids.len() as u64);
+        self.progress = self.start_progress(tr!("Clearing commit marks in commit graph"), self.oids.len() as u64);
         for i in 0..self.oids.len() {
             display(&mut self.progress, i as u64 + 1);
             if let Some(commit) = lookup_commit(r, &self.oids.oid[i]) {
@@ -1198,14 +1199,16 @@ impl WriteContext<'_> {
     }
 
     fn compute_topological_levels(&mut self) {
-        self.progress = self.start_progress("Computing commit graph topological levels", self.commits.len() as u64);
+        self.progress =
+            self.start_progress(tr!("Computing commit graph topological levels"), self.commits.len() as u64);
         let progress = &mut self.progress;
         compute_reachable_generation_numbers(self.r, &self.commits, progress, 1, topo_level, set_topo_level);
         stop(&mut self.progress);
     }
 
     fn compute_generation_numbers(&mut self) {
-        self.progress = self.start_progress("Computing commit graph generation numbers", self.commits.len() as u64);
+        self.progress =
+            self.start_progress(tr!("Computing commit graph generation numbers"), self.commits.len() as u64);
         if !self.trust_generation_numbers {
             for c in &self.commits {
                 c.parse(self.r);
@@ -1222,7 +1225,7 @@ impl WriteContext<'_> {
     fn compute_bloom_filters(&mut self) {
         init_bloom_filters();
         let mut progress =
-            self.start_progress("Computing commit changed paths Bloom filters", self.commits.len() as u64);
+            self.start_progress(tr!("Computing commit changed paths Bloom filters"), self.commits.len() as u64);
         let mut sorted_commits = self.commits.clone();
         if self.order_by_pack {
             // Upstream compares the addresses of the positions, not their values.
@@ -1267,7 +1270,7 @@ impl WriteContext<'_> {
     fn fill_oids_from_reachable(&mut self) {
         let r = self.r;
         let mut commits = OidSet::default();
-        let mut progress = self.start_progress("Collecting referenced commits", 0);
+        let mut progress = self.start_progress(tr!("Collecting referenced commits"), 0);
         get_main_ref_store(r).for_each_ref(&mut |ref_| {
             let oid = ref_.get_peeled_oid(r).unwrap_or(ref_.oid);
             let mut oi = ObjectInfo::new(WANT_TYPE);
@@ -1283,8 +1286,13 @@ impl WriteContext<'_> {
 
     fn fill_oids_from_packs(&mut self, pack_indexes: &StringList) -> i32 {
         let nr = pack_indexes.len();
-        let title = format!("Finding commits for commit graph in {nr} pack{}", if nr == 1 { "" } else { "s" });
-        self.progress = self.start_progress(&title, 0);
+        let title = trn!(
+            nr as u64,
+            "Finding commits for commit graph in {} pack",
+            "Finding commits for commit graph in {} packs",
+            nr
+        );
+        self.progress = self.start_progress(title, 0);
         self.progress_done = 0;
         let mut ret = 0;
         for name in pack_indexes.strings() {
@@ -1319,7 +1327,7 @@ impl WriteContext<'_> {
 
     fn fill_oids_from_all_packs(&mut self) {
         self.progress =
-            self.start_progress("Finding commits for commit graph among packed objects", self.approx_nr_objects);
+            self.start_progress(tr!("Finding commits for commit graph among packed objects"), self.approx_nr_objects);
         let opts = ForEachObjectOptions { flags: ODB_FOR_EACH_OBJECT_PACK_ORDER, ..Default::default() };
         for dir in self.r.objects().source().files().dirs() {
             let mut add = |oid: &ObjectId, oi: Option<&mut ObjectInfo>| {
@@ -1338,7 +1346,7 @@ impl WriteContext<'_> {
         let r = self.r;
         let replace = self.opts.split_flags == CommitGraphSplit::Replace;
         self.num_extra_edges = 0;
-        let mut progress = self.start_progress("Finding extra edges in commit graph", self.oids.len() as u64);
+        let mut progress = self.start_progress(tr!("Finding extra edges in commit graph"), self.oids.len() as u64);
         self.oids.sort();
         let split = self.split();
         let mut i = 0;
@@ -1423,8 +1431,9 @@ impl WriteContext<'_> {
         f.write_u8((self.num_commit_graphs_after - 1) as u8);
 
         let passes = cf.len();
-        let title = format!("Writing out commit graph in {passes} pass{}", if passes == 1 { "" } else { "es" });
-        self.progress = self.start_progress(&title, passes as u64 * nr);
+        let title =
+            trn!(passes as u64, "Writing out commit graph in {} pass", "Writing out commit graph in {} passes", passes);
+        self.progress = self.start_progress(title, passes as u64 * nr);
         cf.write(&mut f, self);
         stop(&mut self.progress);
 
@@ -1541,7 +1550,7 @@ impl WriteContext<'_> {
     }
 
     fn sort_and_scan_merged_commits(&mut self) {
-        self.progress = self.start_progress("Scanning merged commits", self.commits.len() as u64);
+        self.progress = self.start_progress(tr!("Scanning merged commits"), self.commits.len() as u64);
         self.commits.sort_unstable_by_key(|c| c.object.oid);
         self.num_extra_edges = 0;
         let (progress, num_extra_edges) = (&mut self.progress, &mut self.num_extra_edges);
@@ -1570,7 +1579,7 @@ impl WriteContext<'_> {
         let mut g = g;
         while let Some(top) = g.filter(|_| current_graph_number >= self.num_commit_graphs_after) {
             current_graph_number -= 1;
-            self.progress = self.start_progress("Merging commit-graph", 0);
+            self.progress = self.start_progress(tr!("Merging commit-graph"), 0);
             self.merge_commit_graph(top);
             stop(&mut self.progress);
             g = top.base_graph.as_ref();
@@ -1783,7 +1792,7 @@ static VERIFY_COMMIT_GRAPH_ERROR: AtomicU32 = AtomicU32::new(0);
 macro_rules! graph_report {
     ($($arg:tt)*) => {{
         VERIFY_COMMIT_GRAPH_ERROR.store(1, Relaxed);
-        eprintf!("{}\n", format_args!($($arg)*));
+        eprintf!("{}\n", tr!($($arg)*));
     }};
 }
 
@@ -1915,7 +1924,7 @@ pub fn commit_graph_verify(g: Option<&Rc<CommitGraph>>, flags: u32) -> i32 {
     let shallow = flags & COMMIT_GRAPH_VERIFY_SHALLOW != 0;
     let mut progress = (flags & COMMIT_GRAPH_VERIFY_PROGRESS != 0).then(|| {
         let base = if shallow { 0 } else { top.num_commits_in_base };
-        start_progress(top.repo, "Verifying commits in commit graph", u64::from(top.num_commits) + u64::from(base))
+        start_progress(top.repo, tr!("Verifying commits in commit graph"), u64::from(top.num_commits) + u64::from(base))
     });
     let mut seen = 0;
     let layers = layers(g).take(if shallow { 1 } else { usize::MAX });

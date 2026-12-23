@@ -102,17 +102,18 @@ impl TraversalContext<'_> {
                     _ => {}
                 }
             }
-            let wrong_type = |ty: &str| -> ! {
-                die!("entry '{}' in tree {} has {ty} mode, but is not a {ty}", b(entry.path), tree.object.oid)
-            };
             if s_isdir(entry.mode) {
-                let t = lookup_tree(r, &entry.oid).unwrap_or_else(|| wrong_type("tree"));
+                let t = lookup_tree(r, &entry.oid).unwrap_or_else(|| {
+                    die!("entry '{}' in tree {} has tree mode, but is not a tree", b(entry.path), tree.object.oid)
+                });
                 t.object.set_flags(NOT_USER_GIVEN);
                 self.depth += 1;
                 self.process_tree(t, base, entry.path);
                 self.depth -= 1;
             } else if !s_isgitlink(entry.mode) {
-                let blob = lookup_blob(r, &entry.oid).unwrap_or_else(|| wrong_type("blob"));
+                let blob = lookup_blob(r, &entry.oid).unwrap_or_else(|| {
+                    die!("entry '{}' in tree {} has blob mode, but is not a blob", b(entry.path), tree.object.oid)
+                });
                 blob.object.set_flags(NOT_USER_GIVEN);
                 self.process_blob(blob, base, entry.path);
             }

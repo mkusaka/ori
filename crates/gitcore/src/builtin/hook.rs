@@ -46,7 +46,7 @@ fn list(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: Option<&'st
     // The only unnamed argument provided should be the hook-name; if we add
     // arguments later they probably should be caught by parse_options.
     let [hookname] = &args[..] else {
-        usage_msg_opt(format_args!("you must specify a hook event name to list"), LIST_USAGE, &options);
+        usage_msg_opt(tr!("you must specify a hook event name to list"), LIST_USAGE, &options);
     };
     let Some(hookname) = check_name(hookname, allow_unknown.get()) else { return 1 };
     let head = list_hooks(repo, hookname, None);
@@ -58,7 +58,7 @@ fn list(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: Option<&'st
     for h in &head {
         let event_disabled = if h.event_disabled { "event-disabled\t" } else { "" };
         match &h.kind {
-            HookKind::Traditional { .. } => printf!("{}{}{}", event_disabled, "hook from hookdir", end),
+            HookKind::Traditional { .. } => printf!("{}{}{}", event_disabled, tr!("hook from hookdir"), end),
             HookKind::Configured { friendly_name, scope, disabled, .. } => {
                 // Show the most relevant disable reason. Event-level takes
                 // precedence: if the whole event is off, that is what the user

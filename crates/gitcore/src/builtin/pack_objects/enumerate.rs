@@ -496,7 +496,7 @@ impl Packer {
     }
 
     fn enumerate_cruft_objects(&mut self) {
-        self.start_enumeration("Enumerating cruft objects");
+        self.start_enumeration(tr!("Enumerating cruft objects"));
         self.add_objects_in_unpacked_packs();
         self.add_unreachable_loose_objects(None);
         self.stop_progress();
@@ -510,7 +510,7 @@ impl Packer {
         include_unless_kept(&mut revs);
         revs.ignore_missing_links = true;
 
-        self.start_enumeration("Enumerating cruft objects");
+        self.start_enumeration(tr!("Enumerating cruft objects"));
         let expiration = self.opt.cruft_expiration;
         let mut set_cruft_mtime = |obj: ObjectRef, found: Option<(&'static PackedGit, i64)>, mtime: i64| {
             self.add_cruft_object_entry(&obj.oid, obj.type_(), found, None, mtime as u32);
@@ -531,7 +531,7 @@ impl Packer {
         if !revs.prepare_walk() {
             die!("revision walk setup failed");
         }
-        self.start_enumeration("Traversing cruft objects");
+        self.start_enumeration(tr!("Traversing cruft objects"));
         self.nr_seen = 0;
         traverse_commit_list(&mut revs, &mut ShowCruft(self));
         self.stop_progress();

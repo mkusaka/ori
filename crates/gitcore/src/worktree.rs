@@ -5,6 +5,7 @@ use crate::abspath::{
 };
 use crate::config::{ConfigSet, repo_config_set_gently, repo_config_set_in_file_gently};
 use crate::environment::fspatheq;
+use crate::gettext::Translated;
 use crate::hash::{HashAlgo, ObjectId};
 use crate::path::{file_exists, relative_path, repo_common_path, worktree_git_path};
 use crate::refs::{
@@ -38,7 +39,7 @@ pub struct Worktree {
 pub const WT_VALIDATE_WORKTREE_MISSING_OK: u32 = 1 << 0;
 
 /// Receives whether the problem could not be repaired, the path and a message.
-pub type WorktreeRepairFn<'a> = dyn FnMut(bool, &[u8], &str) + 'a;
+pub type WorktreeRepairFn<'a> = dyn FnMut(bool, &[u8], Translated) + 'a;
 
 fn strip_dot_git(path: &mut Vec<u8>) {
     if path.ends_with(b"/.git") {
@@ -135,13 +136,13 @@ impl Worktree {
             if is_directory(&wt_path) {
                 return Ok(());
             }
-            return Err(xstrfmt!("'{}' at main working tree is not the repository directory", b(&wt_path)));
+            return Err(xstrfmt!(_("'{}' at main working tree is not the repository directory"), b(&wt_path)));
         };
         // Make sure "gitdir" file points to a real .git file and that file
         // points back here.
         if !is_absolute_path(&self.path) {
             return Err(xstrfmt!(
-                "'{}' file does not contain absolute path to the working tree location",
+                _("'{}' file does not contain absolute path to the working tree location"),
                 b(&common_worktree_path(self.repo, id, b"/gitdir"))
             ));
         }
@@ -149,13 +150,13 @@ impl Worktree {
             return Ok(());
         }
         if !file_exists(&wt_path) {
-            return Err(xstrfmt!("'{}' does not exist", b(&wt_path)));
+            return Err(xstrfmt!(_("'{}' does not exist"), b(&wt_path)));
         }
         let path = read_gitfile_gently(&wt_path)
-            .map_err(|err| xstrfmt!("'{}' is not a .git file, error code {}", b(&wt_path), err as i32 + 1))?;
+            .map_err(|err| xstrfmt!(_("'{}' is not a .git file, error code {}"), b(&wt_path), err as i32 + 1))?;
         let admin_dir = self.git_dir();
         if !fspatheq(&path, &realpath(&admin_dir)) {
-            return Err(xstrfmt!("'{}' does not point back to '{}'", b(&self.path), b(&admin_dir)));
+            return Err(xstrfmt!(_("'{}' does not point back to '{}'"), b(&self.path), b(&admin_dir)));
         }
         Ok(())
     }
@@ -232,7 +233,7 @@ impl Worktree {
             return;
         }
         if !is_directory(&self.path) {
-            f(true, &self.path, "not a directory");
+            f(true, &self.path, tr!("not a directory"));
             return;
         }
         let repo = realpath(&common_worktree_path(self.repo, id, b""));
@@ -240,10 +241,10 @@ impl Worktree {
         let gitdir = [repo.as_slice(), b"/gitdir"].concat();
         let repair = match read_gitfile_raw(&dotgit) {
             Err(GitfileError::NotAFile | GitfileError::IsADir) => {
-                f(true, &self.path, ".git is not a file");
+                f(true, &self.path, tr!(".git is not a file"));
                 None
             }
-            Err(_) => Some(".git file broken"),
+            Err(_) => Some(tr!(".git file broken")),
             Ok(contents) => {
                 let absolute = is_absolute_path(&contents);
                 let backlink = if absolute {
@@ -253,11 +254,11 @@ impl Worktree {
                     realpath_forgiving_gently(&path).unwrap_or_default()
                 };
                 if !is_git_directory(&backlink) {
-                    Some(".git file broken")
+                    Some(tr!(".git file broken"))
                 } else if !fspatheq(&backlink, &repo) {
-                    Some(".git file incorrect")
+                    Some(tr!(".git file incorrect"))
                 } else if use_relative_paths == absolute {
-                    Some(".git file absolute/relative path mismatch")
+                    Some(tr!(".git file absolute/relative path mismatch"))
                 } else {
                     None
                 }
@@ -458,14 +459,14 @@ pub fn repair_worktree_at_path(
         return;
     }
     let Some(dotgit) = realpath_gently(&[path, b"/.git"].concat()) else {
-        f(true, path, "not a valid path");
+        f(true, path, tr!("not a valid path"));
         return;
     };
     let mut inferred_backlink = infer_backlink(repo, &dotgit).and_then(|p| realpath_forgiving_gently(&p));
     let mut backlink = match read_gitfile_gently(&dotgit) {
         Ok(contents) => contents,
         Err(GitfileError::NotAFile | GitfileError::IsADir) => {
-            f(true, &dotgit, "unable to locate repository; .git is not a file");
+            f(true, &dotgit, tr!("unable to locate repository; .git is not a file"));
             return;
         }
         // The .git file does not point at a repository but we found a
@@ -474,12 +475,12 @@ pub fn repair_worktree_at_path(
         Err(GitfileError::NotARepo) => match inferred_backlink.take() {
             Some(inferred) => inferred,
             None => {
-                f(true, &dotgit, "unable to locate repository; .git file does not reference a repository");
+                f(true, &dotgit, tr!("unable to locate repository; .git file does not reference a repository"));
                 return;
             }
         },
         Err(_) => {
-            f(true, &dotgit, "unable to locate repository; .git file broken");
+            f(true, &dotgit, tr!("unable to locate repository; .git file broken"));
             return;
         }
     };
@@ -495,16 +496,16 @@ pub fn repair_worktree_at_path(
     let gitdir = [backlink.as_slice(), b"/gitdir"].concat();
     let mut olddotgit = Vec::new();
     let repair = if read_file(&mut olddotgit, &gitdir) < 0 {
-        Some("gitdir unreadable")
+        Some(tr!("gitdir unreadable"))
     } else if use_relative_paths == is_absolute_path(&olddotgit) {
-        Some("gitdir absolute/relative path mismatch")
+        Some(tr!("gitdir absolute/relative path mismatch"))
     } else {
         rtrim(&mut olddotgit);
         if !is_absolute_path(&olddotgit) {
             let path = [backlink.as_slice(), b"/", &olddotgit].concat();
             olddotgit = realpath_forgiving_gently(&path).unwrap_or_default();
         }
-        (!fspatheq(&olddotgit, &dotgit)).then_some("gitdir incorrect")
+        (!fspatheq(&olddotgit, &dotgit)).then(|| tr!("gitdir incorrect"))
     };
     if let Some(repair) = repair {
         f(false, &gitdir, repair);
@@ -519,24 +520,24 @@ pub fn should_prune_worktree(repo: &Repository, id: &[u8], expire: u64) -> Resul
     let repo_path = realpath(&common_worktree_path(repo, id, b""));
     let file = |name: &str| xstrfmt!("{}/{}", b(&repo_path), name);
     if !is_directory(&repo_path) {
-        return Err(b"not a valid directory".to_vec());
+        return Err(tr!("not a valid directory").0);
     }
     if file_exists(&file("locked")) {
         return Ok(None);
     }
     let gitdir = file("gitdir");
     if crate::wrapper::stat(&gitdir).is_none() {
-        return Err(b"gitdir file does not exist".to_vec());
+        return Err(tr!("gitdir file does not exist").0);
     }
     let mut path = Vec::new();
     if read_file(&mut path, &gitdir) < 0 {
-        return Err(xstrfmt!("unable to read gitdir file ({})", strerror(errno())));
+        return Err(xstrfmt!(_("unable to read gitdir file ({})"), strerror(errno())));
     }
     while matches!(path.last(), Some(b'\n' | b'\r')) {
         path.pop();
     }
     if path.is_empty() {
-        return Err(b"invalid gitdir file".to_vec());
+        return Err(tr!("invalid gitdir file").0);
     }
     let dotgit = if is_absolute_path(&path) {
         path
@@ -546,7 +547,7 @@ pub fn should_prune_worktree(repo: &Repository, id: &[u8], expire: u64) -> Resul
     if !file_exists(&dotgit)
         && crate::wrapper::stat(&file("index")).is_none_or(|st| u64::try_from(st.st_mtime).unwrap_or(0) <= expire)
     {
-        return Err(b"gitdir file points to non-existent location".to_vec());
+        return Err(tr!("gitdir file points to non-existent location").0);
     }
     Ok(Some(dotgit))
 }

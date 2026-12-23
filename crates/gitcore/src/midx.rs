@@ -215,20 +215,25 @@ fn load_multi_pack_index_one(source: &'static OdbSourcePacked, midx_name: &[u8])
     else {
         die!("multi-pack-index required OID fanout chunk missing or corrupted");
     };
-    let sized = |id, size: usize, what: &str| {
-        let chunk = cf.chunk(id)?;
-        if chunk.len() != size {
-            error!("multi-pack-index {} chunk is the wrong size", what);
-            return None;
-        }
-        Some(chunk)
-    };
     let n = num_objects as usize;
-    let Some(chunk_oid_lookup) = sized(MIDX_CHUNKID_OIDLOOKUP, n * algo.rawsz(), "OID lookup") else {
+    let lookup = cf.chunk(MIDX_CHUNKID_OIDLOOKUP).filter(|chunk| {
+        let sized = chunk.len() == n * algo.rawsz();
+        if !sized {
+            error!("multi-pack-index OID lookup chunk is the wrong size");
+        }
+        sized
+    });
+    let Some(chunk_oid_lookup) = lookup else {
         die!("multi-pack-index required OID lookup chunk missing or corrupted");
     };
-    let Some(chunk_object_offsets) = sized(MIDX_CHUNKID_OBJECTOFFSETS, n * MIDX_CHUNK_OFFSET_WIDTH, "object offset")
-    else {
+    let offsets = cf.chunk(MIDX_CHUNKID_OBJECTOFFSETS).filter(|chunk| {
+        let sized = chunk.len() == n * MIDX_CHUNK_OFFSET_WIDTH;
+        if !sized {
+            error!("multi-pack-index object offset chunk is the wrong size");
+        }
+        sized
+    });
+    let Some(chunk_object_offsets) = offsets else {
         die!("multi-pack-index required object offsets chunk missing or corrupted");
     };
     let chunk_large_offsets = cf.chunk(MIDX_CHUNKID_LARGEOFFSETS);
@@ -768,7 +773,7 @@ pub fn verify_midx_file(source: &'static OdbSourcePacked, flags: u32) -> bool {
     macro_rules! midx_report {
         ($($a:tt)*) => {{
             valid.set(false);
-            eprintf!("{}\n", format_args!($($a)*));
+            eprintf!("{}\n", tr!($($a)*));
         }};
     }
     let show = flags & MIDX_PROGRESS != 0;
@@ -778,7 +783,7 @@ pub fn verify_midx_file(source: &'static OdbSourcePacked, flags: u32) -> bool {
     }
 
     let mut progress =
-        show.then(|| start_delayed_progress(r, "Looking for referenced packfiles", u64::from(m.total_packs())));
+        show.then(|| start_delayed_progress(r, tr!("Looking for referenced packfiles"), u64::from(m.total_packs())));
     for i in 0..m.total_packs() {
         if !m.prepare_midx_pack(i) {
             midx_report!("failed to load pack in position {}", i);
@@ -797,8 +802,9 @@ pub fn verify_midx_file(source: &'static OdbSourcePacked, flags: u32) -> bool {
         return false;
     }
 
-    progress =
-        show.then(|| start_sparse_progress(r, "Verifying OID order in multi-pack-index", u64::from(m.num_objects) - 1));
+    progress = show.then(|| {
+        start_sparse_progress(r, tr!("Verifying OID order in multi-pack-index"), u64::from(m.num_objects) - 1)
+    });
     // As in C, this looks at the last layer once per layer.
     for _ in m.layers() {
         for i in 0..m.num_objects - 1 {
@@ -818,12 +824,12 @@ pub fn verify_midx_file(source: &'static OdbSourcePacked, flags: u32) -> bool {
     // each of the objects and only require 1 packfile to be open at a
     // time.
     let mut pairs: Vec<(u32, u32)> = (0..m.total_objects()).map(|i| (i, m.nth_midxed_pack_int_id(i))).collect();
-    progress = show.then(|| start_sparse_progress(r, "Sorting objects by packfile", u64::from(m.num_objects)));
+    progress = show.then(|| start_sparse_progress(r, tr!("Sorting objects by packfile"), u64::from(m.num_objects)));
     midx_display_sparse_progress(&mut progress, 0);
     pairs[..m.num_objects as usize].sort_by_key(|&(_, pack_int_id)| std::cmp::Reverse(pack_int_id));
     stop_progress(&mut progress);
 
-    progress = show.then(|| start_sparse_progress(r, "Verifying object offsets", u64::from(m.num_objects)));
+    progress = show.then(|| start_sparse_progress(r, tr!("Verifying object offsets"), u64::from(m.num_objects)));
     for (i, &(pos, pack_int_id)) in pairs.iter().enumerate() {
         if i > 0
             && pairs[i - 1].1 != pack_int_id

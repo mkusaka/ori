@@ -761,7 +761,7 @@ impl Packer {
     pub(super) fn get_object_details(&mut self) {
         let nr = self.to_pack.objects.len();
         if self.opt.progress != 0 {
-            self.progress.replace(Some(start_progress(self.r, "Counting objects", nr as u64)));
+            self.progress.replace(Some(start_progress(self.r, tr!("Counting objects"), nr as u64)));
         }
 
         // avoid filesystem trashing with loose objects

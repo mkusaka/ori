@@ -136,7 +136,7 @@ impl OdbSourceLoose {
         if ret == Err(ReadError::Error)
             && let Some(errmsg) = errmsg
         {
-            addf!(*errmsg, "loose object {} (stored in {}) is corrupt", oid, b(path));
+            addf!(*errmsg, _("loose object {} (stored in {}) is corrupt"), oid, b(path));
         }
         if let Some(oi) = oi {
             if oi.wants(WANT_DELTA_BASE) {
@@ -629,10 +629,10 @@ impl OdbSource for OdbSourceLoose {
     fn fsck(&'static self, opts: &mut FsckOptions<'_>) -> i32 {
         let repo = self.base.odb.repo;
         if opts.flags & ODB_FSCK_VERBOSE != 0 {
-            eprintf!("Checking object directory\n");
+            eprintf!("{}\n", tr!("Checking object directory"));
         }
-        let mut progress =
-            (opts.flags & ODB_FSCK_PROGRESS != 0).then(|| start_progress(repo, "Checking object directories", 256));
+        let mut progress = (opts.flags & ODB_FSCK_PROGRESS != 0)
+            .then(|| start_progress(repo, tr!("Checking object directories"), 256));
         let mut error_found = false;
         for_each_loose_file_in_source(
             self,
@@ -657,7 +657,7 @@ impl OdbSource for OdbSourceLoose {
             }),
             Some(&mut |basename, path| {
                 if !basename.starts_with(b"tmp_obj_") {
-                    eprintf!("bad sha1 file: {}\n", b(path));
+                    eprintf!("{}\n", tr!("bad sha1 file: {}", b(path)));
                 }
                 0
             }),

@@ -18,7 +18,7 @@ use crate::regex::REG_EXTENDED;
 use crate::repository::the_repository;
 use crate::revision::{ALL_REV_FLAGS, RevInfo, UNINTERESTING, setup_revisions};
 use crate::run_command::{ChildProcess, finish_command, start_command};
-use crate::strbuf::{self, humanise_bytes};
+use crate::strbuf::{self, add_humanised_bytes};
 use crate::usage::b;
 use crate::userdiff::{UserdiffDriver, UserdiffFuncname};
 use crate::wrapper::close;
@@ -335,11 +335,16 @@ fn get_correspondences(a: &mut [PatchUtil], b: &mut [PatchUtil], creation_factor
     let cost_size = n.checked_mul(n).and_then(|size| Some((size, size.checked_mul(size_of::<i32>())?)));
     let Some((cost_size, cost_bytes)) = cost_size else { die!("size_t overflow: {} * {}", n, n) };
     if cost_bytes >= max_memory {
-        let (cost, cost_unit) = humanise_bytes(cost_bytes as i64, 0);
-        let (max, max_unit) = humanise_bytes(max_memory as i64, 0);
+        let (mut cost, mut max) = (Vec::new(), Vec::new());
+        add_humanised_bytes(&mut cost, cost_bytes as i64, false);
+        add_humanised_bytes(&mut max, max_memory as i64, false);
         die!(
             "range-diff: unable to compute the range-diff, since it exceeds the maximum memory for the cost matrix: \
-             {cost} {cost_unit} ({cost_bytes} bytes) needed, limited to {max} {max_unit} ({max_memory} bytes)"
+             {} ({} bytes) needed, limited to {} ({} bytes)",
+            crate::usage::b(&cost),
+            cost_bytes,
+            crate::usage::b(&max),
+            max_memory
         );
     }
     let mut cost = vec![0; cost_size];

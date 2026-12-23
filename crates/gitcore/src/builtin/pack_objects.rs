@@ -12,6 +12,7 @@ use crate::delta_islands::DeltaIslands;
 use crate::environment::{GRAFTS_KEEP_TRUE_PARENTS, PACK_SIZE_LIMIT_CFG, fspathcmp, git_default_config};
 use crate::environment::{Z_BEST_COMPRESSION, Z_DEFAULT_COMPRESSION};
 use crate::ewah::Bitmap;
+use crate::gettext::Translated;
 use crate::hash::ObjectId;
 use crate::hex::parse_oid_hex;
 use crate::list_objects_filter_options::{
@@ -392,7 +393,7 @@ impl Packer {
         }
     }
 
-    fn start_enumeration(&self, title: &str) {
+    fn start_enumeration(&self, title: Translated) {
         if self.opt.progress != 0 {
             self.progress.replace(Some(start_progress(self.r, title, 0)));
         }
@@ -1013,7 +1014,7 @@ pub fn cmd_pack_objects(
         reused_delta: 0,
     };
     if !p.opt.cruft {
-        p.start_enumeration("Enumerating objects");
+        p.start_enumeration(tr!("Enumerating objects"));
     }
     if p.opt.stdin_packs != StdinPacksMode::None {
         p.read_stdin_packs();
@@ -1052,13 +1053,16 @@ pub fn cmd_pack_objects(
 
     if p.opt.progress != 0 {
         eprintf!(
-            "Total {} (delta {}), reused {} (delta {}), pack-reused {} (from {})\n",
-            p.written,
-            p.written_delta,
-            p.reused,
-            p.reused_delta,
-            p.reuse_packfile_objects,
-            p.reuse_packfiles_used_nr
+            "{}\n",
+            tr!(
+                "Total {} (delta {}), reused {} (delta {}), pack-reused {} (from {})",
+                p.written,
+                p.written_delta,
+                p.reused,
+                p.reused_delta,
+                p.reuse_packfile_objects,
+                p.reuse_packfiles_used_nr
+            )
         );
     }
 

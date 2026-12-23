@@ -187,10 +187,10 @@ pub(super) fn parse_dirstat_params(flags: &mut DiffFlags, permille: &mut i32, pa
                 if end.is_empty() {
                     *permille = value;
                 } else {
-                    addf!(errmsg, "  Failed to parse dirstat cut-off percentage '{}'\n", b(p));
+                    addf!(errmsg, _("  Failed to parse dirstat cut-off percentage '{}'\n"), b(p));
                 }
             }
-            _ => addf!(errmsg, "  Unknown dirstat parameter '{}'\n", b(p)),
+            _ => addf!(errmsg, _("  Unknown dirstat parameter '{}'\n"), b(p)),
         }
     }
     (!errmsg.is_empty()).then_some(errmsg)
