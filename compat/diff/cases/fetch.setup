@@ -1,12 +1,10 @@
-# The other side of a connection is always upstream's.
-server=$(dirname "$(command -v git)")
 git init -q -b main ../up
 cd ../up
 for i in 1 2 3; do echo $i >file; git add file; git commit -q -m "c$i"; done
 git branch old HEAD~1
 git tag -m tag v1 HEAD~2
 cd ../repo
-git clone -q -u "$server/git-upload-pack" ../up ../clone
+git clone -q ../up ../clone
 rm -rf .git; mv ../clone/.git .; rm -rf ../clone; git reset -q --hard
 git config maintenance.auto false
 git branch side HEAD~1
@@ -29,9 +27,7 @@ git init -q -b main ../fresh
 git -C ../fresh config maintenance.auto false
 git -C ../fresh config remote.origin.url ../up
 git -C ../fresh config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
-git -C ../fresh config remote.origin.uploadpack "$server/git-upload-pack"
 git config remote.second.url ../up
 git config remote.second.fetch '+refs/heads/*:refs/remotes/second/*'
-git config remote.second.uploadpack "$server/git-upload-pack"
 git config remotes.both 'origin second'
 git config remote.missing.url ../missing

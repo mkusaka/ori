@@ -459,3 +459,15 @@ sha1dc/sha1.c	crate sha1-checked	replaced
 sha1dc/ubc_check.c	crate sha1-checked	replaced
 sha256/block/sha256.c	crate sha2	replaced
 compiler-tricks/not-constant.c	-	not needed (hides a constant from warnings of the C compiler)
+checkout.c	gitcore::checkout	ported
+builtin/checkout.c	gitcore::builtin::checkout	ported
+builtin/reset.c	gitcore::builtin::reset	ported
+add-patch.c	gitcore::add_patch	ported (not compared with upstream completely yet)
+add-interactive.c	gitcore::add_interactive	ported (not compared with upstream completely yet)
+builtin/stash.c	gitcore::builtin::stash	ported (not compared with upstream completely yet)
+replay.c	gitcore::replay	ported
+builtin/replay.c	gitcore::builtin::replay	ported
+builtin/submodule--helper.c	gitcore::builtin::submodule_helper	ported
+git-submodule.sh	gitcore::builtin::submodule	ported (built in; unquoted options are split into words but not globbed)
+builtin/worktree.c	gitcore::builtin::worktree	ported
+builtin/sparse-checkout.c	gitcore::builtin::sparse_checkout	ported

@@ -1,0 +1,92 @@
+cd r && git worktree
+cd r && git worktree -h
+cd r && git worktree nope
+cd r && git worktree add
+cd r && git worktree add -h
+cd r && git worktree add ../w && git worktree list && cat ../w/.git .git/worktrees/w/gitdir .git/worktrees/w/commondir && git -C ../w status
+cd r && git worktree add ../w side && git -C ../w symbolic-ref HEAD
+cd r && git worktree add ../side && git -C ../side symbolic-ref HEAD
+cd r && git worktree add ../w main
+cd r && git worktree add -f ../w main && git worktree list
+cd r && git worktree add --detach ../w && git worktree list
+cd r && git worktree add ../w v && git worktree list
+cd r && git worktree add ../w nope
+cd r && git worktree add -b new ../w && git worktree list && cat .git/worktrees/w/HEAD
+cd r && git worktree add -b new ../w v && git worktree list
+cd r && git worktree add -b side ../w
+cd r && git worktree add -B side ../w v && git worktree list
+cd r && git worktree add -B new ../w v && git worktree list
+cd r && git worktree add -B main ../w
+cd r && git worktree add -q ../w && ls -A ../w
+cd r && git worktree add --no-checkout ../w && ls -A ../w && git worktree list
+cd r && git worktree add --lock ../w && cat .git/worktrees/w/locked
+cd r && git worktree add --lock --reason why ../w && cat .git/worktrees/w/locked
+cd r && git worktree add --reason why ../w
+cd r && git worktree add --orphan ../w && git worktree list; ls -A ../w
+cd r && git worktree add --orphan -b o ../w && git worktree list --porcelain
+cd r && git worktree add --orphan -b side ../w; ls ..
+cd r && git worktree add --orphan ../w v
+cd r && git worktree add --orphan --detach ../w
+cd r && git worktree add --orphan --no-checkout ../w
+cd r && git worktree add -b x -B y ../w
+cd r && git worktree add --track -b new ../w main; git config -l --local
+cd r && git worktree add --track ../w v
+cd r && git worktree add d
+cd r && git worktree add ../w/ && git worktree add ../x/w && ls .git/worktrees && git worktree list
+cd r && git worktree add '../a b.lock' && ls .git/worktrees; git branch
+cd r && git worktree add --relative-paths ../w && cat ../w/.git .git/worktrees/w/gitdir && git config extensions.relativeWorktrees && git worktree list
+cd r && git -c worktree.useRelativePaths=true worktree add ../w && cat ../w/.git
+cd r/d && git worktree add w && git worktree list
+cd r && git worktree add - ; git worktree list
+cd r && git checkout -q side && git worktree add ../w - && git worktree list
+cd unborn && git worktree add ../w; git worktree list; git -C ../w status
+cd unborn && git worktree add -b new ../w; git worktree list
+cd unborn && git worktree add ../w main
+cd unborn && git worktree add --detach ../w
+cd unborn && git worktree add --no-checkout ../w
+cd unborn && git worktree add -q ../w; git worktree list
+cd unborn && git worktree add -f --track ../w
+cd clone && git worktree add ../side && git worktree list && git config -l --local
+cd clone && git worktree add --guess-remote ../side && git worktree list && git config -l --local
+cd clone && git -c worktree.guessRemote=true worktree add ../main && git worktree list
+cd clone && git worktree add ../w side && git worktree list && git config -l --local
+cd two && git worktree add ../w side
+cd two && git -c checkout.defaultRemote=origin worktree add ../w side && git config -l --local
+cd two && git worktree add --guess-remote ../side
+cd two && git -c advice.checkoutAmbiguousRemoteBranchName=false worktree add --guess-remote ../side
+cd r && git worktree add ../w && rm -rf ../w && git worktree list && git worktree list -v && git worktree list --porcelain && git worktree add ../w main; git worktree add -f ../w side && git worktree list
+cd r && git worktree add --lock ../w && rm -rf ../w && git worktree add ../w side; git worktree add -f ../w side; git worktree add -ff ../w side; git worktree list
+cd r && git worktree add ../w && git worktree lock ../w && git worktree list && git worktree lock w; git worktree unlock w && git worktree unlock w
+cd r && git worktree add ../w && git worktree lock --reason 'a b' ../w && git worktree list -v && git worktree list --porcelain && git worktree lock w
+cd r && git worktree add ../w && git worktree lock --reason "$(printf 'a\nb')" ../w && git worktree list -v && git worktree list --porcelain && git worktree list --porcelain -z
+cd r && git worktree lock .; git worktree unlock .; git worktree lock nope; git worktree lock
+cd r && git worktree list -z; git worktree list -v --porcelain; git worktree list x
+cd r && git worktree add ../w && git worktree move ../w ../x && git worktree list && cat ../x/.git .git/worktrees/w/gitdir
+cd r && git worktree add ../w && git worktree move w ../unborn && git worktree list
+cd r && git worktree add ../w && git worktree move w d/../../clone/side/z; git worktree move . ../z; git worktree move w; git worktree move nope x
+cd r && git worktree add ../w && git worktree move --relative-paths w ../x && cat ../x/.git .git/worktrees/w/gitdir
+cd r && git worktree add --lock ../w && git worktree move w ../x; git worktree move -f w ../x; git worktree move -ff w ../x; git worktree list
+cd r && git worktree add --lock --reason because ../w && git worktree move w ../x; git worktree remove w; git worktree remove -ff w; git worktree list
+cd r && git worktree add ../w && git worktree remove ../w && git worktree list && ls .. .git
+cd r && git worktree add ../w && echo z >../w/un && git worktree remove ../w; git worktree remove -f w; git worktree list
+cd r && git worktree add ../w && echo z >../w/f && git worktree remove ../w; ls ../w
+cd r && git worktree add ../w && rm -rf ../w && git worktree remove w && git worktree list && ls .git
+cd r && git worktree add ../w && rm ../w/.git && git worktree remove w; git worktree move w ../x
+cd r && git worktree remove .; git worktree remove nope; git worktree remove; git worktree add --lock ../w && git worktree remove w
+cd r && git worktree add ../w && rm -rf ../w && git worktree prune -n && git worktree prune -v && git worktree list && ls .git
+cd r && git worktree add ../w && rm -rf ../w && git worktree prune --expire 1.day.ago && git worktree list && git worktree prune x
+cd r && git worktree add ../w && rm .git/worktrees/w/gitdir && mkdir -p .git/worktrees/bad && git worktree prune -v; ls .git
+cd r && git worktree add ../w && cp -R .git/worktrees/w .git/worktrees/w2 && git worktree prune -v; ls .git/worktrees
+cd r && git worktree add ../w && mv ../w ../x && git worktree repair ../x && git worktree list
+cd r && git worktree add ../w && rm ../w/.git && git worktree repair && git worktree list && cat ../w/.git
+cd r && git worktree add ../w && git worktree repair --relative-paths && cat ../w/.git && git worktree repair nope ../clone
+cd r && git worktree add ../w && cd .. && mv r q && cd w && git worktree repair; cd ../q && git worktree repair ../w; git worktree list
+cd r && printf '#!/bin/sh\necho hook "$@" $GIT_DIR; pwd; exit 3\n' >.git/hooks/post-checkout && chmod +x .git/hooks/post-checkout && git worktree add ../w; echo $?; git worktree list
+cd r && git sparse-checkout set d && git worktree add ../w && ls ../w && cat .git/worktrees/w/info/sparse-checkout .git/worktrees/w/config.worktree
+cd r && git config extensions.worktreeConfig true && git config --worktree core.bare true && git config --worktree core.worktree x && git config --worktree a.b c && git -C .git worktree add ../../w side; cat .git/worktrees/w/config.worktree
+cd r && git clone -q --bare . ../b.git && cd ../b.git && git worktree list && git worktree add ../w && git worktree list && git worktree list --porcelain
+cd r && git worktree add ../w && cd ../w && git worktree list && git worktree add ../x && git worktree remove ../w; git -C ../r worktree list
+cd r && git init -q s && git -C s commit -q --allow-empty -m s && git add s && git commit -qm s && git worktree add ../w && git worktree move w ../x && git init -q ../x/s && git worktree move w ../y; git worktree remove w; git worktree list
+cd r && git worktree add ../w && git -C ../w checkout -q --detach && git -C ../w update-ref --no-deref HEAD v && git worktree list --porcelain
+cd r && mkdir .git/worktrees && chmod 555 .git/worktrees && git worktree add ../w; chmod 755 .git/worktrees; ls ..
+git init -q --ref-format=reftable t && cd t && git commit -q --allow-empty -m x && git worktree add ../w && git worktree list && git -C ../w log --oneline --all | wc -l
