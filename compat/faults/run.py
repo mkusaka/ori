@@ -498,6 +498,8 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
                     outcome += ", child ended"
             for c in connections:
                 c.close()
+            if connections:
+                time.sleep(1)  # A helper that is left reports the end of the connection.
             if p.poll() is None:
                 # Later children are not to wait.
                 (repo / "child").write_text("#!/bin/sh\nexit 0\n")
