@@ -6,7 +6,23 @@ from pathlib import Path
 name, git, *args = sys.argv[1:]
 if args[0] == "rev-parse" and name != "stdout before stderr":
     os.execv(git, [git, *args])
-done = subprocess.run([git, *args], capture_output=True)
+env = dict(os.environ)
+
+
+def configure(key, value):
+    env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=key, GIT_CONFIG_VALUE_0=value)
+
+
+# These leave the output and the files as they are. The environment is not part of what is compared.
+if name == "processes: another argument" and args[0] == "gc":
+    configure("gc.pruneExpire", "3.weeks.ago")
+elif name == "processes: missing" and args[0] == "gc":
+    configure("gc.worktreePruneExpire", "never")
+elif name == "processes: another order" and args[0] == "commit":
+    configure("hook.a.event", "pre-commit")
+elif name == "processes: no fsync" and args[0] == "update-ref":
+    env["GIT_TEST_FSYNC"] = "0"
+done = subprocess.run([git, *args], capture_output=True, env=env)
 out, err, status = done.stdout, done.stderr, done.returncode
 dot = Path(".git")
 
