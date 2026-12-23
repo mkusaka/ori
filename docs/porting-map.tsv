@@ -361,7 +361,7 @@ builtin/notes.c	gitcore::builtin::notes	ported
 builtin/update-index.c	gitcore::builtin::update_index	ported
 builtin/ls-files.c	gitcore::builtin::ls_files	ported
 wt-status.c	gitcore::wt_status	ported
-builtin/commit.c	gitcore::builtin::commit	partial (--interactive and --patch need add-interactive.c)
+builtin/commit.c	gitcore::builtin::commit	ported
 builtin/rev-parse.c	gitcore::builtin::rev_parse	ported
 ref-filter.c	gitcore::ref_filter	ported
 builtin/for-each-ref.c	gitcore::builtin::for_each_ref	ported
@@ -434,7 +434,7 @@ builtin/pull.c	gitcore::builtin::pull	ported
 builtin/remote-ext.c	gitcore::builtin::remote_ext	ported
 builtin/remote-fd.c	gitcore::builtin::remote_fd	ported
 rebase.c	gitcore::rebase	ported
-builtin/add.c	gitcore::builtin::add	partial (--interactive and --patch need add-interactive.c)
+builtin/add.c	gitcore::builtin::add	ported
 builtin/backfill.c	gitcore::builtin::backfill	ported
 builtin/repo.c	gitcore::builtin::repo	ported
 builtin/rm.c	gitcore::builtin::rm	ported
@@ -451,9 +451,9 @@ builtin/am.c	gitcore::builtin::am	ported
 checkout.c	gitcore::checkout	ported
 builtin/checkout.c	gitcore::builtin::checkout	ported
 builtin/reset.c	gitcore::builtin::reset	ported
-add-patch.c	gitcore::add_patch	ported (not compared with upstream completely yet)
-add-interactive.c	gitcore::add_interactive	ported (not compared with upstream completely yet)
-builtin/stash.c	gitcore::builtin::stash	ported (not compared with upstream completely yet)
+add-patch.c	gitcore::add_patch	ported
+add-interactive.c	gitcore::add_interactive	ported
+builtin/stash.c	gitcore::builtin::stash	ported
 replay.c	gitcore::replay	ported
 builtin/replay.c	gitcore::builtin::replay	ported
 builtin/submodule--helper.c	gitcore::builtin::submodule_helper	ported

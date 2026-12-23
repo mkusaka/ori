@@ -23,6 +23,7 @@ use crate::stdio::{flush_stdout, stdin, stdout};
 use crate::strbuf::{commented_addf, complete_line, getline, trim, trim_trailing_newline};
 use crate::terminal::read_key_without_echo;
 use crate::usage::b;
+use crate::wrapper::{getenv, setenv, unsetenv};
 use std::fmt;
 use std::rc::Rc;
 
@@ -1606,6 +1607,23 @@ fn current(file_diff: &mut FileDiff, in_head: bool) -> &mut Hunk {
 
 /// Lets the user choose hunks of the difference that the mode is about, and
 /// applies them. Returns -1 on failure.
+/// Runs `f`, in which this and all other processes use the index file `path`.
+pub fn with_index_file<T>(r: &'static Repository, path: &'static [u8], f: impl FnOnce() -> T) -> T {
+    const INDEX_ENVIRONMENT: &str = "GIT_INDEX_FILE";
+    let old_repo_index_file = r.index_file.replace(Some(path));
+    let old_index_env = getenv(INDEX_ENVIRONMENT);
+    setenv(INDEX_ENVIRONMENT, path);
+
+    let ret = f();
+
+    r.index_file.set(old_repo_index_file);
+    match old_index_env {
+        Some(old) if !old.is_empty() => setenv(INDEX_ENVIRONMENT, &old),
+        _ => unsetenv(INDEX_ENVIRONMENT),
+    }
+    ret
+}
+
 pub fn run_add_p(
     r: &'static Repository,
     mode: AddPMode,

@@ -1,0 +1,119 @@
+cd p; printf '' | git add -i; git diff --cached; git status --short
+cd p; printf 'q\n' | git add -i; git diff --cached; git status --short
+cd p; printf 's\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf '1\n7\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'status\nquit\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'h\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf '?\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'x\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf '\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf '9\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf '0\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\n1\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\n1,3\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\n1-3\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\n2-\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\n*\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\n*\n-1\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\n-*\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\n?\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\nf\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\ng\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\nno such\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\n99\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\n1x\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\n1 2 3\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\n*\n\nr\n1\n\ns\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\n*\n\nr\n*\n\ns\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'r\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'a\n1\n\ns\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'a\n*\n\nr\n*\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'a\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'p\n1\n\ny\nn\ny\nq\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'p\n2\n\ny\nd\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf '5\n*\n\na\na\na\na\na\na\na\na\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'p\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'd\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\n*\n\nd\n1\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf '6\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'update\n1\n\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'pa\n1\n\nn\nn\nn\nn\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'di\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'rev\nq\n' | git add -i; git diff --cached; git status --short
+cd p; printf 'u\n1\n\np\n1\n\ny\nq\nq\n' | git add -i f; git diff --cached; git status --short
+cd p; printf 'u\n1\n\np\n1\n\ny\nq\nq\n' | git add -i -- 'g*'; git diff --cached; git status --short
+cd p; printf 'u\n1\n\np\n1\n\ny\nq\nq\n' | git add -i nosuch; git diff --cached; git status --short
+cd p; printf 'u\n1\n\np\n1\n\ny\nq\nq\n' | git add -i --dry-run; git diff --cached; git status --short
+cd p; printf 'u\n1\n\np\n1\n\ny\nq\nq\n' | git add -p --dry-run; git diff --cached; git status --short
+cd p; printf 'u\n1\n\np\n1\n\ny\nq\nq\n' | git add -i --pathspec-from-file=x; git diff --cached; git status --short
+cd p; printf 'u\n1\n\np\n1\n\ny\nq\nq\n' | git add -p nosuch; git diff --cached; git status --short
+cd p; printf 'u\n1\n\np\n1\n\ny\nq\nq\n' | git add -U3 f; git diff --cached; git status --short
+cd p; printf 'u\n1\n\np\n1\n\ny\nq\nq\n' | git add --inter-hunk-context=3 f; git diff --cached; git status --short
+cd p; printf 'u\n1\n\np\n1\n\ny\nq\nq\n' | git add --no-auto-advance f; git diff --cached; git status --short
+cd p; printf 'u\n1\n\np\n1\n\ny\nq\nq\n' | git add -p -U-3; git diff --cached; git status --short
+cd p; printf 'u\n1\n\np\n1\n\ny\nq\nq\n' | git add -i -U1; git diff --cached; git status --short
+cd p; printf 'y\ny\ny\n' | git add -p -- f; git diff --cached; git status --short
+cd p; printf 'n\ny\nn\n' | git add -p -- f; git diff --cached; git status --short
+cd p; printf 's\ny\nn\ny\ny\n' | git add -p -- f; git diff --cached; git status --short
+cd p; printf 'a\n' | git add -p -- f; git diff --cached; git status --short
+cd p; printf 'd\n' | git add -p -- f; git diff --cached; git status --short
+cd p; printf 'q\n' | git add -p -- f; git diff --cached; git status --short
+cd p; printf '?\nq\n' | git add -p -- f; git diff --cached; git status --short
+cd p; printf '' | git add -p -- f; git diff --cached; git status --short
+cd p; printf 'g\n2\ny\nq\n' | git add -p -- f; git diff --cached; git status --short
+cd p; printf '/thirty\ny\nq\n' | git add -p -- f; git diff --cached; git status --short
+cd p; printf 'J\nK\nj\nq\n' | git add -p -- f; git diff --cached; git status --short
+cd p; printf 'y\n' | git add -p -- g; git diff --cached; git status --short
+cd p; printf 'y\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\n' | git add -p; git diff --cached; git status --short
+cd p; printf 'n\nn\nn\nn\nn\nn\nn\nn\nn\nn\nn\nn\n' | git add -p; git diff --cached; git status --short
+cd p; printf 'a\na\na\na\na\na\na\na\na\na\na\na\n' | git add -p; git diff --cached; git status --short
+cd p; printf 'y\n' | git add -p -- mode; git diff --cached; git status --short
+cd p; printf 'n\n' | git add -p -- mode; git diff --cached; git status --short
+cd p; printf 'y\n' | git add -p -- gone; git diff --cached; git status --short
+cd p; printf 'y\n' | git add -p -- noeol; git diff --cached; git status --short
+cd p; printf 'y\n' | git add -p -- bin; git diff --cached; git status --short
+cd p; printf 'y\n' | git add -p -- crlf; git diff --cached; git status --short
+cd p; printf 'y\n' | git add -p -- 'sp ace'; git diff --cached; git status --short
+cd p; printf 'y\n' | git add -p -- ita; git diff --cached; git status --short
+cd p; printf 'n\n' | git add -p -- ita; git diff --cached; git status --short
+cd p; printf 'y\n' | git add -p -- e; git diff --cached; git status --short
+cd p; printf 'y\n' | git add -p -- new; git diff --cached; git status --short
+cd p; printf 'y\nn\ny\nn\ny\nn\nq\n' | git add -p -U0 f g; git diff --cached; git status --short
+cd p; printf 'y\nn\ny\nn\ny\nn\nq\n' | git add -p -U10 f g; git diff --cached; git status --short
+cd p; printf 'y\nn\ny\nn\ny\nn\nq\n' | git add -p --inter-hunk-context=20 f g; git diff --cached; git status --short
+cd p; printf 'y\nn\ny\nn\ny\nn\nq\n' | git add -p --no-auto-advance f g; git diff --cached; git status --short
+cd p; printf 's\nu\n1\n\nh\nx\np\n1\n\ny\nq\nq\n' | git -c color.ui=always add -i; git diff --cached; git status --short
+cd p; printf 's\nu\n1\n\nh\nx\np\n1\n\ny\nq\nq\n' | git -c interactive.singleKey=true add -i; git diff --cached; git status --short
+cd p; printf 's\nu\n1\n\nh\nx\np\n1\n\ny\nq\nq\n' | git -c interactive.diffFilter=false -c color.ui=always add -i; git diff --cached; git status --short
+cd p; printf 's\nu\n1\n\nh\nx\np\n1\n\ny\nq\nq\n' | git -c core.splitIndex=true add -i; git diff --cached; git status --short
+cd p; printf 'y\nn\ny\n' | git commit -p -m m f; git log --stat --oneline -2; git status --short; ls .git
+cd p; printf 'n\nn\nn\n' | git commit -p -m m f; git log --stat --oneline -2; git status --short; ls .git
+cd p; printf '' | git commit -p -m m; git log --stat --oneline -2; git status --short; ls .git
+cd p; printf 'y\nq\n' | git commit -p -m m -- g; git log --stat --oneline -2; git status --short; ls .git
+cd p; printf 'u\n1\n\nq\n' | git commit --interactive -m m; git log --stat --oneline -2; git status --short; ls .git
+cd p; printf 'q\n' | git commit --interactive -m m; git log --stat --oneline -2; git status --short; ls .git
+cd p; printf 'y\n' | git commit -p --dry-run g; git log --stat --oneline -2; git status --short; ls .git
+cd p; printf 'y\n' | git commit -p --amend -m m g; git log --stat --oneline -2; git status --short; ls .git
+cd p; printf 'y\n' | git commit -p -a -m m; git log --stat --oneline -2; git status --short; ls .git
+cd p; printf 'y\n' | git commit -p -o -m m g; git log --stat --oneline -2; git status --short; ls .git
+cd p; printf 'y\n' | git commit -p --pathspec-from-file=x -m m; git log --stat --oneline -2; git status --short; ls .git
+cd p; printf 'y\n' | git commit -U1 -m m; git log --stat --oneline -2; git status --short; ls .git
+cd p; printf 'y\n' | git commit -p -U0 -m m g; git log --stat --oneline -2; git status --short; ls .git
+cd p; printf 'y\n' | git commit -p -m m nosuch; git log --stat --oneline -2; git status --short; ls .git
+cd p; printf 'y\n' | git commit -p --inter-hunk-context=-2 -m m; git log --stat --oneline -2; git status --short; ls .git
+cd p; printf 'a\n' | git commit -p -v -m m g; git log --stat --oneline -2; git status --short; ls .git
+cd p; printf '#!/bin/sh\nexit 1\n' >.git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; printf 'y\n' | git commit -p -m m g; git status --short; ls .git
+cd p; git update-index --add new; printf 'y\n' | git commit -p -m m g; git log --stat --oneline -2; git status --short
+cd ../merge; printf 'u\n\np\n\nq\n' | git add -i
+cd ../merge; printf 'y\n' | git add -p
+cd ../merge; printf 'y\n' | git commit -p -m m
+cd ../unborn; printf 's\nr\n1\n\nd\n1\n\nq\n' | git add -i; git status --short
+cd ../unborn; echo d >u; printf 'y\n' | git add -p; git ls-files -s
+cd ../cone; echo d >a; printf 'y\n' | git add -p; git ls-files --sparse -t
+cd ../super; git -C sub checkout -q s1; printf 'y\n' | git add -p; git status --short
+cd ../super; git -C sub checkout -q s1; printf 'u\n1\n\nq\n' | git add -i; git status --short
+cd p; mkdir d; cd d; printf 'u\n1\n\nq\n' | git add -i ../f; git status --short
+cd p; touch .git/index.lock; printf 'u\n1\n\nq\n' | git add -i; git status --short
+git add -i </dev/null
+git add -p
