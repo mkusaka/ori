@@ -214,6 +214,15 @@ pub fn fopen_or_warn(path: &[u8]) -> Option<Stream> {
     s
 }
 
+/// `fopen_or_warn()` for writing.
+pub fn fopen_write_or_warn(path: &[u8], append: bool) -> Option<Stream> {
+    let s = fopen_write(path, if append { libc::O_APPEND } else { libc::O_TRUNC });
+    if s.is_none() {
+        warn_on_fopen_errors(path);
+    }
+    s
+}
+
 pub fn is_missing_file_error(e: i32) -> bool {
     e == libc::ENOENT || e == libc::ENOTDIR
 }

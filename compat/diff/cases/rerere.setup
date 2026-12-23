@@ -1,0 +1,10 @@
+git init -q -b main r
+cd r
+git config rerere.enabled true
+n() { i=0; while [ $i -lt 9 ]; do i=$((i + 1)); [ $i = 5 ] && echo "$1" || echo "line $i"; done; }
+n base >f; n base >g; mkdir d; n base >d/h; git add .; git commit -qm base
+git checkout -q -b side; n side >f; n side >g; n side >d/h; git commit -qam side
+git checkout -q main; n main >f; n main >g; n main >d/h; git commit -qam main
+git merge side >/dev/null 2>&1
+n both >f
+n other >g; git add g
