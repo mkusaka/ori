@@ -55,7 +55,7 @@ fn mktime(tm: &mut tm) -> i64 {
 }
 
 /// `time(NULL)`
-fn time_now() -> i64 {
+pub fn time_now() -> i64 {
     // SAFETY: a null argument is allowed.
     unsafe { libc::time(std::ptr::null_mut()) }
 }

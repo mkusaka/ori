@@ -238,12 +238,37 @@ pub fn die_message_builtin(msg: &[u8]) {
     freport(2, "fatal: ", msg);
 }
 
+/// Records that the process ends for a reason upstream does not have, in the
+/// file named by `ORI_UNPORTED_LOG`. The test harness needs this: a test which
+/// expects any failure would otherwise pass without the feature.
+fn note_unported(msg: &[u8]) {
+    let Some(path) = std::env::var_os("ORI_UNPORTED_LOG") else { return };
+    let line = [b"\n##unported ".as_slice(), msg, b"\n"].concat();
+    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) {
+        let _ = std::io::Write::write_all(&mut file, &line);
+    }
+}
+
+/// Makes a panic end the process as `BUG()` does. The exit code of a panic
+/// would look like an ordinary failure to a script.
+pub fn abort_on_panic() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default(info);
+        note_unported(format!("panic: {}", info.to_string().replace('\n', " ")).as_bytes());
+        std::process::abort();
+    }));
+}
+
 // The functions ending in `_fl` take the format as written in the source. The
 // ones ending in `_fmt` are for callers without one.
 
 #[track_caller]
 pub fn die_fl(fmt: &str, args: fmt::Arguments<'_>) -> ! {
     let msg = render(args);
+    if fmt.starts_with("not ported") {
+        note_unported(&msg);
+    }
     if die_is_recursing() {
         let _ = write_in_full(2, b"fatal: recursion detected in die handler\n");
         stdio::exit(128);

@@ -32,7 +32,21 @@ unsafe impl Send for Regex {}
 // SAFETY: as above.
 unsafe impl Sync for Regex {}
 
+fn error_text(err: i32, preg: *const libc::regex_t) -> String {
+    let mut buf = [0u8; 1024];
+    // SAFETY: `buf` is writable for the given length, and regerror()
+    // accepts the structure of a failed regcomp().
+    unsafe { libc::regerror(err, preg, buf.as_mut_ptr().cast(), buf.len()) };
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..len]).into_owned()
+}
+
 impl Regex {
+    /// `regerror()` for an error of [`Regex::try_exec_buf`]
+    pub fn error_text(&self, err: i32) -> String {
+        error_text(err, &*self.preg)
+    }
+
     /// `regcomp()`. Like in C, the pattern ends at its first NUL. Errors are
     /// returned as `regerror()` text.
     pub fn new(pattern: &[u8], cflags: i32) -> Result<Regex, String> {
@@ -45,12 +59,7 @@ impl Regex {
         // SAFETY: `preg` is writable and the pattern is NUL-terminated.
         let err = unsafe { libc::regcomp(preg.as_mut_ptr(), pattern.as_ptr(), cflags) };
         if err != 0 {
-            let mut buf = [0u8; 1024];
-            // SAFETY: `buf` is writable for the given length, and regerror()
-            // accepts the structure of a failed regcomp().
-            unsafe { libc::regerror(err, preg.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            return Err(String::from_utf8_lossy(&buf[..len]).into_owned());
+            return Err(error_text(err, preg.as_ptr()));
         }
         // SAFETY: regcomp() succeeded, so the structure is initialized.
         Ok(Regex { preg: unsafe { preg.assume_init() } })

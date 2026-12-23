@@ -1,0 +1,70 @@
+set -e
+fill () {
+	git config core.abbrev 10
+	mkdir -p d/e 'sp ace' sub
+	printf 'one\ntwo\nthree\n' >a.txt
+	printf 'crlf\r\n' >b.crlf
+	printf 'x\0y' >d/bin
+	echo deep >d/e/f
+	echo tab >'sp ace/t	b'
+	ln -s a.txt link
+	ln -s d dirlink
+	ln -s missing dangling
+	ln -s /abs outside
+	ln -s link chain
+	echo '*.crlf text' >.gitattributes
+	echo '*.up diff=up filter=up' >>.gitattributes
+	git config diff.up.textconv 'tr a-z A-Z <'
+	git config filter.up.smudge 'sed s/^/smudged:/'
+	git config filter.up.clean 'sed s/^smudged://'
+	echo upper >c.up
+	git add .
+	git update-index --add --cacheinfo 160000,$(echo sub | git hash-object --stdin),sub
+	git commit -q -m 'first
+ 
+body'
+	git tag -a -m 'annotated' v1
+	echo more >>a.txt
+	git commit -q -a -m second --author='Old Name <old@example.com>'
+	git tag light
+	git -c advice.nestedTag=false tag -a -m 'tag of tag' v2 v1
+	git tag -a -m 'tag of tree' vtree HEAD^{tree}
+	git checkout -q -b side HEAD~1
+	echo s >s && git add s && git commit -q -m side
+	git checkout -q main
+	git merge -q -m merge side
+	git checkout -q --orphan other
+	git commit -q -m unrelated
+	git checkout -q main
+	echo 'New Name <new@example.com> Old Name <old@example.com>' >map
+	git config mailmap.file map
+	git rev-parse HEAD:a.txt >blob; git rev-parse HEAD^{tree} >tree
+	git rev-parse HEAD >commit; git rev-parse v1 >tag
+	for i in side other HEAD~1 HEAD:sub HEAD:c.up HEAD:d v1^{} :d/bin; do
+		git rev-parse $i >oid.$(echo $i | tr -d ':/~^{}')
+	done
+	cat blob tree commit tag >all; echo 'HEAD:a.txt some rest' >rest
+	git ls-tree HEAD >ls; git ls-tree -z HEAD >lsz; git cat-file tag v1 >tagtext
+	git diff-tree -p HEAD~1 HEAD >p1; git log -p >plog
+	git format-patch -q --stdout --root v1 >pformat; git show --no-color HEAD >pshow
+	git log -p -U0 >pcontext0
+	cp .git/index index.saved
+	git update-index --add --cacheinfo 100644,$(git hash-object a.txt | tr 0-9a-f 1-9a-f0),absent
+	cp .git/index index.absent && cp index.saved .git/index
+	printf '100644 %s 1\tzz\n' $(cat blob) | git update-index --index-info
+	cp .git/index index.unmerged && cp index.saved .git/index
+	echo z >z && git update-index --add z
+	cp .git/index index.staged && cp index.saved .git/index
+	rm index.saved z
+	git diff-tree --binary -p --root v1^{} >proot
+}
+git init -q -b main .
+fill
+git init -q -b main --object-format=sha256 s256
+(cd s256 && fill)
+cp -Rp . ../packed
+mv ../packed packed
+(cd packed && git commit-graph write --reachable && git repack -q -a -d && git unpack-objects -q <$(ls .git/objects/pack/*.pack) &&
+	git config mailmap.blob HEAD:map && git add map && git commit -q -m map)
+[ -s p1 ] && [ -s s256/tag ]
+mkdir empty

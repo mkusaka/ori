@@ -52,6 +52,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("lazy-init-name-hash", index::cmd_lazy_init_name_hash),
     ("mktag", checks::cmd_mktag),
     ("object-info", connection::cmd_object_info),
+    ("overlay-tree", index::cmd_overlay_tree),
     ("pack-refs", refs::cmd_pack_refs),
     ("parse-options", parse_options::cmd_parse_options),
     ("parse-options-flags", parse_options::cmd_parse_options_flags),
