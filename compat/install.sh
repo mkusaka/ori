@@ -19,3 +19,9 @@ done
 "$prefix/bin/git" --list-cmds=builtins | while read -r name; do
 	ln -f "$prefix/bin/git" "$prefix/libexec/git-core/git-$name"
 done
+
+# Programs that upstream has as shell scripts.
+for name in git-merge-octopus git-merge-one-file git-merge-resolve; do
+	cp "$bin/$name" "$prefix/libexec/git-core/$name.new"
+	mv -f "$prefix/libexec/git-core/$name.new" "$prefix/libexec/git-core/$name"
+done
