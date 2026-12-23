@@ -34,6 +34,7 @@ pub mod gc;
 pub mod get_tar_commit_id;
 pub mod grep;
 pub mod hash_object;
+pub mod history;
 pub mod hook;
 pub mod index_pack;
 pub mod init_db;

@@ -411,3 +411,4 @@ builtin/merge-recursive.c	gitcore::builtin::merge_recursive	ported (not compared
 builtin/rerere.c	gitcore::builtin::rerere	ported (not compared with upstream yet)
 replay.c	gitcore::replay	ported
 builtin/replay.c	gitcore::builtin::replay	ported
+builtin/history.c	gitcore::builtin::history	ported (history split needs add-patch.c, its run_add_p_index() is a placeholder)

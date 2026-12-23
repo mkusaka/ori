@@ -61,7 +61,10 @@ use pick::*;
 use todo::*;
 
 pub use commit::read_author_script;
-pub use message::sequencer_format_revert_message;
+pub use message::{
+    add_squash_combination_header, add_squash_message_header, sequencer_format_revert_message,
+    squash_subject_comment_len,
+};
 pub use opts::*;
 pub use pick::REBASE_RESOLVEMSG;
 pub use run::{
@@ -69,6 +72,7 @@ pub use run::{
     sequencer_rollback, sequencer_skip,
 };
 pub use script::sequencer_make_script;
+pub(crate) use todo::TODO_REPLACE_FIXUP_MSG;
 pub use todo::{
     TODO_LIST_ABBREVIATE_CMDS, TODO_LIST_APPEND_TODO_HELP, TODO_LIST_KEEP_EMPTY, TODO_LIST_REAPPLY_CHERRY_PICKS,
     TODO_LIST_REBASE_COUSINS, TODO_LIST_REBASE_MERGES, TODO_LIST_ROOT_WITH_ONTO, TODO_LIST_SHORTEN_IDS,
