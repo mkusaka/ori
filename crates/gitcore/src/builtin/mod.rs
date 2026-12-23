@@ -1,5 +1,6 @@
 //! The commands that are built into `git`, one module per file of builtin/.
 
+pub mod add;
 pub mod apply;
 pub mod archive;
 pub mod bisect;
