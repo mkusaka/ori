@@ -1,7 +1,7 @@
 # upstream file	rust module	status
 usage.c	gitcore::usage	ported
-strbuf.c	gitcore::strbuf	partial (path helpers pending; re-encoding lives in gitcore::utf8)
-wrapper.c	gitcore::wrapper	partial (mmap, writev pending)
+strbuf.c	gitcore::strbuf	ported (the functions for paths are in gitcore::abspath and gitcore::wrapper, strbuf_reencode() is in gitcore::utf8, methods of Vec<u8> replace the trivial ones)
+wrapper.c	gitcore::wrapper	ported (xmmap() is in gitcore::mmap; the callers of writev() build one buffer; no wrappers for allocation)
 hash.c	gitcore::hash	ported
 sha1dc_git.c	gitcore::hash	ported via sha1-checked
 hex.c	gitcore::hex	ported
@@ -38,7 +38,7 @@ t/helper/test-path-walk.c	gitcore example test_tool	ported
 t/helper/test-string-list.c	gitcore example test_tool	ported
 t/unit-tests/u-string-list.c	gitcore::string_list tests	ported
 path.c	gitcore::path	ported (submodule paths take the resolved git directory)
-config.c	gitcore::config	ported (blobs wait for the object database)
+config.c	gitcore::config	ported
 environment.c	gitcore::environment	ported
 repository.c	gitcore::repository	ported
 repo-settings.c	gitcore::repository	ported
@@ -58,7 +58,7 @@ compat/precompose_utf8.c	gitcore::precompose_utf8	ported
 trace2.c	gitcore::trace2	ported
 refs.c	gitcore::refs	ported
 odb.c	gitcore::odb	ported
-object-name.c	gitcore::object_name	ported (upstream branches of remote.c and descriptions of ambiguous commits pending)
+object-name.c	gitcore::object_name	ported
 object.c	gitcore::object	ported
 dir.c	gitcore::dir	ported
 reftable/basics.c	gitcore::reftable::basics	ported
@@ -94,12 +94,12 @@ ewah/ewah_io.c	gitcore::ewah::ewah_io	ported
 ewah/ewah_rlw.c	gitcore::ewah::ewah_rlw	ported
 kwset.c	gitcore::kwset	ported
 git-zlib.c	gitcore::git_zlib	ported
-diffcore-delta.c	gitcore::diffcore_delta	partial (filespec caching left to the caller)
+diffcore-delta.c	gitcore::diffcore_delta	ported (diffcore_count_changes() with the cached counts of a filespec is in gitcore::diff::stat)
 alloc.c	gitcore::alloc	ported
 blob.c	gitcore::blob	ported
 tree.c	gitcore::tree	ported
 tag.c	gitcore::tag	ported
-commit.c	gitcore::commit	partial (ignored_log_message_bytes pending)
+commit.c	gitcore::commit	ported
 commit-slab.h	gitcore::commit_slab	ported
 commit-graph.c	gitcore::commit_graph	ported
 bloom.c	gitcore::bloom	ported
@@ -159,12 +159,12 @@ alias.c	gitcore::alias	ported
 pager.c	gitcore::pager	ported
 common-init.c	gitcore::common_init	ported
 common-main.c	gitcore::common_init	ported
-common-exit.c	gitcore::stdio	partial (check of bug() pending)
+common-exit.c	gitcore::stdio	ported (the check of bug() calls is in gitcore::usage)
 git.c	gitcore::git	ported (unported commands die)
 builtin/init-db.c	gitcore::builtin::init_db	ported
-builtin/check-ref-format.c	gitcore::builtin::check_ref_format	ported (--branch waits for object names)
+builtin/check-ref-format.c	gitcore::builtin::check_ref_format	ported
 builtin/column.c	gitcore::builtin::column	ported
-builtin/config.c	gitcore::builtin::config	ported (edit waits for editor.c, --worktree with linked worktrees for worktree.c)
+builtin/config.c	gitcore::builtin::config	ported
 builtin/get-tar-commit-id.c	gitcore::builtin::get_tar_commit_id	ported
 builtin/mailsplit.c	gitcore::builtin::mailsplit	ported
 builtin/stripspace.c	gitcore::builtin::stripspace	ported
@@ -187,7 +187,7 @@ attr.c	gitcore::attr	ported
 convert.c	gitcore::convert	ported
 merge-ll.c	gitcore::merge_ll	ported
 userdiff.c	gitcore::userdiff	ported
-diff.c	gitcore::diff	partial (--submodule=log with commits to list pending)
+diff.c	gitcore::diff	ported
 diffcore-break.c	gitcore::diffcore_break	ported
 diffcore-order.c	gitcore::diffcore_order	ported
 diffcore-pickaxe.c	gitcore::diffcore_pickaxe	ported
@@ -241,7 +241,7 @@ http.c	githttp::http	ported
 git-curl-compat.h	githttp::curl	ported (looks at the libcurl that is running)
 rerere.c	gitcore::rerere	ported
 submodule-config.c	gitcore::submodule_config	ported
-submodule.c	gitcore::submodule	partial (finding the submodules changed in a range of commits and --submodule=log wait for revision.c)
+submodule.c	gitcore::submodule	ported
 fsmonitor--daemon.h	gitcore::fsmonitor_daemon	ported
 builtin/fsmonitor--daemon.c	gitcore::fsmonitor_daemon, gitcore::builtin::fsmonitor_daemon	ported
 compat/fsmonitor/fsm-listen-darwin.c	gitcore::fsm_listen	ported
@@ -307,7 +307,7 @@ builtin/pack-refs.c	gitcore::builtin::pack_refs	ported
 builtin/refs.c	gitcore::builtin::refs	ported
 builtin/reflog.c	gitcore::builtin::reflog	ported
 remote.c	gitcore::remote	ported (ahead/behind counts come from commit-reach.c)
-branch.c	gitcore::branch	ported (waits for wt-status.c and sequencer.c in worktrees with an operation in progress)
+branch.c	gitcore::branch	ported
 builtin/diff-files.c	gitcore::builtin::diff_files	ported
 builtin/diff-index.c	gitcore::builtin::diff_index	ported
 builtin/diff-tree.c	gitcore::builtin::diff_tree	ported
@@ -393,7 +393,7 @@ http-fetch.c	githttp::http_fetch	ported (executable git-http-fetch in crates/git
 imap-send.c	githttp::imap_send	ported (executable git-imap-send in crates/githttp, as built with libcurl and without OpenSSL)
 upload-pack.c	gitcore::upload_pack	ported
 builtin/upload-pack.c	gitcore::builtin::upload_pack	ported
-builtin/receive-pack.c	gitcore::builtin::receive_pack	ported (receive.autogc waits for builtin/gc.c)
+builtin/receive-pack.c	gitcore::builtin::receive_pack	ported
 fmt-merge-msg.c	gitcore::fmt_merge_msg	ported
 builtin/fmt-merge-msg.c	gitcore::builtin::fmt_merge_msg	ported
 builtin/diff-pairs.c	gitcore::builtin::diff_pairs	ported
@@ -427,10 +427,10 @@ builtin/fetch-pack.c	gitcore::builtin::fetch_pack	ported
 builtin/send-pack.c	gitcore::builtin::send_pack	ported
 builtin/push.c	gitcore::builtin::push	ported
 builtin/remote.c	gitcore::builtin::remote	ported
-builtin/fetch.c	gitcore::builtin::fetch	ported (git maintenance is not there yet)
+builtin/fetch.c	gitcore::builtin::fetch	ported
 builtin/ls-remote.c	gitcore::builtin::ls_remote	ported
 builtin/clone.c	gitcore::builtin::clone	ported
-builtin/pull.c	gitcore::builtin::pull	ported (checkout_fast_forward() of merge.c is not there yet)
+builtin/pull.c	gitcore::builtin::pull	ported
 builtin/remote-ext.c	gitcore::builtin::remote_ext	ported
 builtin/remote-fd.c	gitcore::builtin::remote_fd	ported
 rebase.c	gitcore::rebase	ported
@@ -449,3 +449,13 @@ builtin/fast-import.c	gitcore::builtin::fast_import	ported
 decorate.c	gitcore::decorate	ported
 builtin/am.c	gitcore::builtin::am	ported
 scalar.c	gitcore::scalar	ported (executable scalar in crates/ori)
+strvec.c	std: Vec<Vec<u8>>	replaced
+hashmap.c	gitcore::strmap	ported where the order of iteration matters; HashMap of the standard library replaces it elsewhere
+mem-pool.c	-	replaced by the ownership of Rust
+stable-qsort.c	std: slice::sort_by	replaced (a stable sort)
+cbtree.c	gitcore::oidtree	replaced (oidtree.c is its only user)
+block-sha1/sha1.c	crate sha1-checked	replaced
+sha1dc/sha1.c	crate sha1-checked	replaced
+sha1dc/ubc_check.c	crate sha1-checked	replaced
+sha256/block/sha256.c	crate sha2	replaced
+compiler-tricks/not-constant.c	-	not needed (hides a constant from warnings of the C compiler)
