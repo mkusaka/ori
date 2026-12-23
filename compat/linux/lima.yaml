@@ -2,9 +2,9 @@
 # Everything else is installed by "lane.sh image", from the Dockerfile.
 vmType: vz
 arch: aarch64
-cpus: 3
+cpus: 4
 memory: 8GiB
-disk: 60GiB
+disk: 40GiB
 
 # As published in SHA512SUMS next to it. There is no fallback to another image.
 images:

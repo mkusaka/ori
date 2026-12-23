@@ -2,7 +2,7 @@
 //! so that these can be compared with upstream's.
 
 use gitcore::config::repo_config;
-use gitcore::environment::git_default_config;
+use gitcore::environment::{fspathcmp, git_default_config};
 use gitcore::hash::ObjectId;
 use gitcore::hex::get_oid_hex;
 use gitcore::reflog::{ExpireReflogPolicy, REFLOG_EXPIRE_TOTAL, REFLOG_EXPIRE_UNREACH, ReflogExpireOptions};
@@ -463,7 +463,9 @@ pub fn cmd_reflog(args: &mut Vec<Vec<u8>>) -> i32 {
 pub fn cmd_worktree(_: &mut Vec<Vec<u8>>) -> i32 {
     let repo = the_repository();
     setup::setup_git_directory(repo);
-    for wt in &get_worktrees(repo) {
+    let mut worktrees = get_worktrees(repo);
+    worktrees[1..].sort_by(|a, b| fspathcmp(&a.path, &b.path));
+    for wt in &worktrees {
         printf!("worktree {}\n", b(&wt.path));
         if wt.is_bare {
             printf!("bare\n");

@@ -820,7 +820,8 @@ fn http_fetch() {
     ok(test.compare_fetch(&["--stdin", url], &[], &format!("{merge}\theads/a\n{tag}\ttags/b\nrefs/heads/main\n")));
     ok(test.compare_fetch(&["--stdin", url], &[], ""));
     fails(test.compare_fetch(&["--stdin", url], &[], &format!("{merge}\theads/bad..name\n")));
-    fails(test.compare_fetch(&["--stdin", url], &[], &format!("{merge}\theads/a\nnothing\n")));
+    // The bad line comes first: after a good one, a transfer is already going on, and may end or not.
+    fails(test.compare_fetch(&["--stdin", url], &[], &format!("nothing\n{merge}\theads/a\n")));
     fails(test.compare_fetch(&["refs/heads/none", url], &[], ""));
     fails(test.compare_fetch(&["bad name", url], &[], ""));
     fails(test.compare_fetch(&["0123456789012345678901234567890123456789", url], &[], ""));
