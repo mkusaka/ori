@@ -138,6 +138,10 @@ failure does not count as passing because of such an error.
   turns and compares everything with upstream alone, for the workflows in
   `compat/interop/workflows` and the variants of `compat/interop/matrix.tsv`;
   `compat/interop/self_test.py` tests that harness.
+* `compat/state/run.py` runs the unmodified upstream tests with both and
+  compares the repositories after each test, all processes, their exit status
+  and output; `compat/state/compare.py` shows the differences and
+  `compat/state/self_test.py` tests that each kind is found.
 * Never run a `*.setup` script by hand inside a checkout: it creates commits,
   branches and tags in whatever repository it finds. Use
   `d=$(mktemp -d) && cd "$d" && sh /absolute/path`.
