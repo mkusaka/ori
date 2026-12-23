@@ -10,6 +10,7 @@ mod hook;
 mod index;
 mod objects;
 mod parse_options;
+mod path_walk;
 mod pkt_line;
 mod progress;
 mod refs;
@@ -57,6 +58,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("parse-options", parse_options::cmd_parse_options),
     ("parse-options-flags", parse_options::cmd_parse_options_flags),
     ("parse-subcommand", parse_options::cmd_parse_subcommand),
+    ("path-walk", path_walk::cmd_path_walk),
     ("pkt-line", pkt_line::cmd_pkt_line),
     ("progress", progress::cmd_progress),
     ("promisor-remote", objects::cmd_promisor_remote),

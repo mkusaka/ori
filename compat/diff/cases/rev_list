@@ -1,0 +1,223 @@
+# usage
+git rev-list
+git rev-list -h
+git rev-list --nope HEAD
+git rev-list nothing
+git rev-list --default HEAD
+git rev-list --max-count=x HEAD
+# ranges
+git rev-list HEAD
+git rev-list --all
+git rev-list --branches
+git rev-list --tags
+git rev-list --glob=refs/heads/p*
+git rev-list --exclude=refs/heads/side --branches
+git rev-list --exclude-hidden=fetch --all
+git -c transfer.hideRefs=refs/hidden rev-list --exclude-hidden=receive --all
+git rev-list HEAD ^side
+git rev-list side..HEAD
+git rev-list side...pick
+git rev-list --left-right side...pick
+git rev-list --left-only side...pick
+git rev-list --cherry-pick --right-only side...pick
+git rev-list --cherry-mark --left-right main~2...pick
+git rev-list --cherry main~2...pick
+git rev-list --not side --not HEAD
+git rev-list HEAD^!
+git rev-list HEAD^@
+git rev-list HEAD^-
+git rev-list HEAD~3^2
+printf 'HEAD\n^side\n\n' | git rev-list --stdin
+printf 'HEAD\n--not\nside\n--\ndir\n\n' | git rev-list --stdin
+printf 'HEAD\n--nope\n' | git rev-list --stdin
+echo nothing | git rev-list --stdin
+git rev-list --reflog
+git rev-list -g HEAD
+git rev-list -g --all
+git rev-list --walk-reflogs --max-count=2 main
+git rev-list --no-walk HEAD side v1
+git rev-list --no-walk=unsorted side HEAD v1
+git rev-list --do-walk HEAD~3
+git rev-list --ignore-missing 0123456789012345678901234567890123456789 HEAD
+git rev-list 0123456789012345678901234567890123456789
+git rev-list --alternate-refs
+git rev-list --bisect-all --bisect HEAD
+# order
+git rev-list --topo-order --all
+git rev-list --date-order --all
+git rev-list --author-date-order --all
+git rev-list --reverse HEAD
+git rev-list --reverse --max-count=3 HEAD
+git rev-list --topo-order --reverse side pick
+git -C graph.git rev-list --topo-order --all
+git -C graph.git rev-list --date-order HEAD ^side
+git -C graph.git rev-list --topo-order --parents HEAD -- dir
+# limits
+git rev-list -3 HEAD
+git rev-list -n 3 --skip=2 HEAD
+git rev-list --max-count=0 HEAD
+git rev-list --since=1112912400 HEAD
+git rev-list --until=1112912400 HEAD
+git rev-list --max-age=1112912400 HEAD
+git rev-list --min-age=1112912400 --all
+git rev-list --since-as-filter=1112912400 HEAD
+git rev-list --merges HEAD
+git rev-list --no-merges HEAD
+git rev-list --min-parents=2 --max-parents=2 HEAD
+git rev-list --first-parent HEAD
+git rev-list --exclude-first-parent-only HEAD ^main~3
+git rev-list --author=nobody HEAD
+git rev-list --grep=side HEAD
+git rev-list --grep=side --invert-grep HEAD
+git rev-list --grep=side --grep=1 --all-match HEAD
+git rev-list -i --grep=SIDE HEAD
+git rev-list --committer=C --all
+git rev-list --maximal-only --all
+# history simplification
+git rev-list HEAD -- dir
+git rev-list HEAD -- dir/a
+git rev-list HEAD -- top
+git rev-list HEAD -- nothing
+git rev-list HEAD nothing
+git rev-list --full-history HEAD -- top
+git rev-list --full-history --parents HEAD -- top
+git rev-list --parents HEAD -- other
+git rev-list --dense --parents HEAD -- dir/sub
+git rev-list --sparse HEAD -- dir/sub
+git rev-list --simplify-merges HEAD -- top
+git rev-list --simplify-merges --parents HEAD -- top dir/pick
+git rev-list --show-pulls HEAD -- top
+git rev-list --simplify-by-decoration --all
+git rev-list --ancestry-path side~1..HEAD
+git rev-list --ancestry-path=side side~2..HEAD
+git rev-list --remove-empty HEAD -- dir/pick
+git rev-list HEAD -- ':(exclude)dir'
+git rev-list HEAD -- ':(glob)**/s*'
+git -C graph.git rev-list HEAD -- dir/sub/b
+git -C graph.git rev-list HEAD -- dir other/s1
+git -C graph.git rev-list --parents HEAD ^v1 -- top
+# output
+git rev-list --parents HEAD
+git rev-list --children HEAD
+git rev-list --timestamp HEAD
+git rev-list --boundary side..HEAD
+git rev-list --boundary --left-right side...pick
+git rev-list --boundary --max-count=2 HEAD
+git rev-list --count HEAD
+git rev-list --count --left-right side...pick
+git rev-list --count --left-right --cherry-mark main~2...pick
+git rev-list --count --objects HEAD
+git rev-list --count --max-count=4 HEAD
+git rev-list --quiet HEAD
+git rev-list --quiet --objects HEAD
+git rev-list --abbrev-commit HEAD
+git rev-list --abbrev=9 --abbrev-commit --parents HEAD
+git rev-list --abbrev=9 HEAD
+git rev-list --oneline HEAD
+git rev-list --oneline --graph --all
+git rev-list --graph --all
+git rev-list --graph --boundary side..HEAD
+git rev-list --graph --pretty=short HEAD
+git rev-list --header -2 HEAD
+git rev-list --pretty -2 HEAD
+git rev-list --pretty=raw -2 --all
+git rev-list --pretty=fuller --parents -3 HEAD
+git rev-list --format=%H%d HEAD
+git rev-list --format=tformat:%an:%s HEAD
+git rev-list --format=format:%s HEAD
+git rev-list --no-commit-header --format=%s HEAD
+git rev-list --no-commit-header HEAD
+git rev-list --commit-header --format=%s -2 HEAD
+git rev-list --format=%ad --date=iso HEAD
+git rev-list --format=%m%h --left-right side...pick
+git rev-list --encoding=UTF-8 --pretty=email -1 HEAD
+git rev-list --progress=walk HEAD
+git rev-list --show-linear-break HEAD
+git rev-list --decorate -2 --oneline HEAD
+git rev-list --log-size HEAD
+git rev-list -z HEAD
+git rev-list -z --objects HEAD
+git rev-list -z --objects --boundary side..HEAD
+git rev-list -z --parents HEAD
+git rev-list -z --pretty HEAD
+git rev-list -z --graph HEAD
+# objects
+git rev-list --objects HEAD
+git rev-list --objects --all
+git rev-list --objects --no-object-names HEAD
+git rev-list --objects --object-names HEAD
+git rev-list --object-names HEAD
+git rev-list --objects --in-commit-order HEAD
+git rev-list --objects side..HEAD
+git rev-list --objects-edge side..HEAD
+git rev-list --objects-edge-aggressive HEAD ^side
+git rev-list --objects-edge --thin side..HEAD
+git rev-list --objects HEAD -- dir
+git rev-list --objects HEAD:dir
+git rev-list --objects HEAD:dir HEAD:top
+git rev-list --objects HEAD ^HEAD:dir
+git rev-list --objects vtree vblob vtag
+git rev-list --objects --indexed-objects
+git rev-list --objects --unpacked HEAD
+git rev-list --objects --reverse HEAD~8
+git rev-list --objects -3 HEAD
+git rev-list --objects --verify-objects HEAD
+printf 'HEAD\n^side\n' | git rev-list --objects --stdin
+git -c core.maxTreeDepth=1 rev-list --objects HEAD
+git rev-list --trees HEAD
+git rev-list --blobs HEAD
+git rev-list --exclude-promisor-objects --objects HEAD
+# filters
+git rev-list --objects --filter=blob:none HEAD
+git rev-list --objects --filter=blob:none HEAD:top HEAD
+git rev-list --objects --filter=blob:none --filter-provided-objects HEAD:top HEAD
+git rev-list --objects --filter=blob:none --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=blob:limit=1 HEAD
+git rev-list --objects --filter=blob:limit=1k HEAD
+git rev-list --objects --filter=blob:limit=1k --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=tree:0 HEAD
+git rev-list --objects --filter=tree:0 --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=tree:1 HEAD
+git rev-list --objects --filter=tree:2 HEAD
+git rev-list --objects --filter=tree:2 --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=object:type=commit --all
+git rev-list --objects --filter=object:type=tree --all
+git rev-list --objects --filter=object:type=blob --all
+git rev-list --objects --filter=object:type=tag --all
+git rev-list --objects --filter=object:type=blob --filter-provided-objects --all
+git rev-list --objects --filter=sparse:oid=refs/sparse HEAD
+git rev-list --objects --filter=sparse:oid=refs/sparse --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=sparse:oid=nothing HEAD
+git rev-list --objects --filter=sparse:path=x HEAD
+git rev-list --objects --filter=combine:blob:none+tree:2 HEAD
+git rev-list --objects --filter=combine:tree:3+blob:limit=2 --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=blob:none --filter=tree:1 HEAD
+git rev-list --objects --filter=blob:none --no-filter HEAD
+git rev-list --objects --filter=nope HEAD
+git rev-list --objects --filter=auto HEAD
+git rev-list --filter=blob:none HEAD
+git rev-list --objects --in-commit-order --filter=tree:2 HEAD
+git rev-list --test-bitmap HEAD
+git rev-list --use-bitmap-index --objects HEAD
+# bisection
+git rev-list --bisect HEAD
+git rev-list --bisect HEAD ^v1
+git rev-list --bisect-vars HEAD ^v1
+git rev-list --bisect-all HEAD ^v1
+git rev-list --bisect-all --bisect-vars HEAD
+git rev-list --bisect --first-parent HEAD ^v1
+git rev-list --bisect-vars --first-parent HEAD
+git rev-list --bisect HEAD -- dir
+git rev-list --bisect-vars HEAD -- top
+git rev-list --bisect-all HEAD -- top
+git rev-list --bisect-vars HEAD ^HEAD
+git update-ref refs/bisect/bad HEAD; git update-ref refs/bisect/good-1 HEAD~4; git rev-list --bisect
+# connectivity
+echo $(git rev-parse HEAD) | git rev-list --objects --stdin --not --all --quiet --alternate-refs
+git rev-list --maximal-only --objects HEAD
+git rev-list --use-bitmap-index --objects --boundary HEAD ^side
+# test-tool-like options of the walk
+git rev-list --merge
+git rev-list --no-min-parents --max-parents=1 HEAD
+git rev-list --max-count-oldest=2 HEAD
+git rev-list --since=2.weeks.ago HEAD

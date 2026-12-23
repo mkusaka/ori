@@ -6,9 +6,9 @@ use crate::builtin::{
     config, count_objects, credential, credential_cache, credential_cache_daemon, credential_store, diff, diff_files,
     diff_index, diff_tree, fsck, fsmonitor_daemon, get_tar_commit_id, grep, hash_object, hook, index_pack, init_db,
     interpret_trailers, log, ls_tree, mailinfo, mailsplit, merge_base, mktag, mktree, multi_pack_index, name_rev,
-    pack_redundant, pack_refs, patch_id, prune_packed, read_tree, reflog, refs, replace, shortlog, show_index,
-    show_ref, stripspace, symbolic_ref, unpack_file, unpack_objects, update_ref, update_server_info, url_parse, var,
-    verify_commit, verify_pack, verify_tag, write_tree,
+    pack_redundant, pack_refs, patch_id, prune_packed, read_tree, reflog, refs, replace, rev_list, shortlog,
+    show_index, show_ref, stripspace, symbolic_ref, unpack_file, unpack_objects, update_ref, update_server_info,
+    url_parse, var, verify_commit, verify_pack, verify_tag, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -503,7 +503,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("rerere", None, RUN_SETUP),
     cmd("reset", None, RUN_SETUP),
     cmd("restore", None, RUN_SETUP | NEED_WORK_TREE),
-    cmd("rev-list", None, RUN_SETUP | NO_PARSEOPT),
+    cmd("rev-list", Some(rev_list::cmd_rev_list), RUN_SETUP | NO_PARSEOPT),
     cmd("rev-parse", None, NO_PARSEOPT),
     cmd("revert", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("rm", None, RUN_SETUP),
