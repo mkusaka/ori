@@ -345,7 +345,7 @@ negotiator/noop.c	gitcore::negotiator::noop	ported
 negotiator/skipping.c	gitcore::negotiator::skipping	ported
 fetch-pack.c	gitcore::fetch_pack	ported
 send-pack.c	gitcore::send_pack	ported
-serve.c	gitcore::serve	ported (fetch waits for upload-pack.c)
+serve.c	gitcore::serve	ported
 ls-refs.c	gitcore::ls_refs	ported
 list-objects.c	gitcore::list_objects	ported
 list-objects-filter.c	gitcore::list_objects_filter	ported
@@ -392,3 +392,6 @@ remote-curl.c	githttp::remote_curl	ported (executable git-remote-http with its a
 http-push.c	githttp::http_push	ported (executable git-http-push in crates/githttp; needs libexpat)
 http-fetch.c	githttp::http_fetch	ported (executable git-http-fetch in crates/githttp)
 imap-send.c	githttp::imap_send	ported (executable git-imap-send in crates/githttp, as built with libcurl and without OpenSSL)
+upload-pack.c	gitcore::upload_pack	ported
+builtin/upload-pack.c	gitcore::builtin::upload_pack	ported
+builtin/receive-pack.c	gitcore::builtin::receive_pack	ported (receive.autogc waits for builtin/gc.c)

@@ -1,0 +1,115 @@
+set -e
+git config --global pack.threads 1
+git config --global receive.autogc false
+git init -q -b main srv
+cd srv
+mkdir d && seq 1 100 >big && echo a >d/a && echo top >top && git add . && git commit -q -m c0
+for i in 1 2; do
+	echo $i >>big && git add . && git commit -q -m c$i
+done
+git tag -a -m annotated v1 && git branch side main~1 && git branch gone main~1
+git update-ref refs/hidden/h side && git update-ref refs/namespaces/ns/refs/heads/x side
+git symbolic-ref refs/heads/alias refs/heads/side && git symbolic-ref refs/heads/dangling refs/heads/none
+cd ..
+git clone -q srv cli
+cd cli
+echo new >new && git add new && git commit -q -m new && echo 3 >>big && git commit -q -a -m big
+git checkout -q -b fork main~3 && echo fork >fork && git add fork && git commit -q -m fork
+git checkout -q --orphan root && git rm -q -r -f . && echo root >root && git add root && git commit -q -m root
+git tag -a -m new v2 main
+printf 'tree %s\nauthor x\ncommitter C <c@d> 1 +0000\n\nbad\n' $(git rev-parse main^{tree}) | git hash-object --literally -t commit -w --stdin >../oid.bad
+git checkout -q main
+pack () { git pack-objects -q --stdout --revs "$@"; }
+(echo main; echo ^origin/main) | pack >../pack.new
+(echo main; echo ^origin/main) | pack --thin >../pack.thin
+(echo main; echo fork; echo root; echo v2; echo ^origin/main) | pack >../pack.all
+(cat ../oid.bad; echo ^main; echo ^origin/main) | pack >../pack.bad
+git rev-parse main | git pack-objects -q --stdout >../pack.missing
+printf '' | git pack-objects -q --stdout >../pack.empty
+head -c 150 ../pack.new >../pack.cut
+(head -c 100 ../pack.new; echo junk) >../pack.junk
+oid () { git rev-parse $2 >../oid.$1; }
+oid new main && oid mid main~1 && oid fork fork && oid root root && oid v2 v2
+oid main origin/main && oid side origin/side && oid tree 'main^{tree}'
+git -C ../srv rev-parse v1 >../oid.v1
+cd ..
+tr 1-9a-f 0 <oid.main >oid.0
+git clone -q --bare srv bare
+git -C bare update-ref refs/hidden/h side
+git clone -q --bare --depth 1 "file://$PWD/srv" shallow
+git clone -q --depth 1 "file://$PWD/srv" scli
+cd scli
+echo shallow >shallow && git add shallow && git commit -q -m shallow && git rev-parse HEAD >../oid.sh
+git rev-parse HEAD~1 >../oid.edge
+echo HEAD | git pack-objects -q --stdout --revs --shallow >../pack.sh
+cd ..
+git init -q --bare void && git init -q unborn
+ssh-keygen -q -t ed25519 -N '' -C c -f key
+printf 'c@d %s\n' "$(cat key.pub)" >signers
+git clone -q srv wts && git -C wts branch side origin/side && git -C wts worktree add -q ../wt side
+# Joins the messages of the side band: how they are cut depends on the timing.
+cat >join <<'X'
+undef $/; $_ = <>;
+while (/\G([0-9a-f]{4})/gc) {
+	$n = hex $1; $d = substr $_, pos, $n > 4 ? $n - 4 : 0; pos($_) += length $d;
+	if ($d =~ /^\x02/) { $m .= substr $d, 1; next; }
+	print "[$m]" if $m ne ""; $m = ""; print $1, $d;
+}
+print "[$m]" if $m ne ""; print substr $_, pos;
+X
+cat >lib <<'X'
+algo=$(git -C srv rev-parse --show-object-format)
+opt=--stateless-rpc
+o () { cat oid.$1; }
+# Prints packets; numbers of up to three zeros stand for themselves.
+p () {
+	for l; do
+		case $l in
+		0000|0001|0002) printf $l ;;
+		*) printf '%04x%s\n' $((${#l} + 5)) "$l" ;;
+		esac
+	done
+}
+# The first command, with capabilities behind a NUL.
+cap () { printf '%04x%s\0%s' $((${#1} + ${#2} + 5)) "$1" "$2"; }
+# push <repository> <pack> <capabilities> <command>...
+push () {
+	r=$1 k=pack.$2 c="report-status-v2 quiet object-format=$algo $3" f=$4; shift 4
+	{ cap "$f" "$c"; p "$@" 0000; cat $k; } | git receive-pack $opt $r >../out
+	s=$?; perl join ../out; rm ../out; return $s
+}
+# The arguments of commands: up <ref> <old> <new>
+up () { echo "$(o $2) $(o $3) refs/$1"; }
+# hook <repository> <name>: with the script from the standard input
+hook () {
+	case $1 in srv|unborn|wts) h=$1/.git/hooks/$2 ;; *) h=$1/hooks/$2 ;; esac
+	mkdir -p ${h%/*}; { echo '#!/bin/sh'; cat; } >$h; chmod +x $h
+}
+sb=side-band-64k
+# proc <repository> <report>...: a proc-receive hook for refs/for that prints its input
+proc () {
+	git -C $1 config receive.procReceiveRefs refs/for
+	r=$1; shift
+	p "$@" 0000 >$r/report
+	hook $r proc-receive <<'Y'
+exec perl -e '$| = 1; print "001aversion=1\0push-options0000";
+open S, ">seen";
+for ($n = 0; $n < 3;) {
+	read STDIN, $l, 4; print S $l; $l = hex $l;
+	if ($l) { read STDIN, $d, $l - 4; print S $d; } else { $n++; }
+}
+open R, "report"; print <R>'
+Y
+}
+# cert <command>: a signed push of pack.new to `bare`
+cert () {
+	{ printf 'certificate version 0.1\npusher c@d 1112911993 -0700\npushee x\n'
+	test -z "$nonce" || echo "nonce $nonce"; echo; echo "$1"; } >cert
+	ssh-keygen -q -Y sign -n git -f key cert 2>/dev/null
+	{ printf '%04xpush-cert\0report-status-v2 object-format=%s\n' $((46 + ${#algo})) $algo
+	while IFS= read -r l; do p "$l"; done <cert
+	while IFS= read -r l; do p "$l"; done <cert.sig
+	p push-cert-end 0000; cat pack.new; } | git receive-pack $opt bare
+}
+X
+rm -f */hooks/*.sample */.git/hooks/*.sample

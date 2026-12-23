@@ -7,10 +7,10 @@ use crate::builtin::{
     credential_cache_daemon, credential_store, diagnose, diff, diff_files, diff_index, diff_tree, for_each_ref,
     for_each_repo, fsck, fsmonitor_daemon, gc, get_tar_commit_id, grep, hash_object, hook, index_pack, init_db,
     interpret_trailers, log, ls_files, ls_tree, mailinfo, mailsplit, merge_base, mktag, mktree, multi_pack_index,
-    name_rev, notes, pack_objects, pack_redundant, pack_refs, patch_id, prune, prune_packed, read_tree, reflog, refs,
-    repack, replace, rev_list, rev_parse, shortlog, show_index, show_ref, stripspace, symbolic_ref, tag, unpack_file,
-    unpack_objects, update_index, update_ref, update_server_info, upload_archive, url_parse, var, verify_commit,
-    verify_pack, verify_tag, write_tree,
+    name_rev, notes, pack_objects, pack_redundant, pack_refs, patch_id, prune, prune_packed, read_tree, receive_pack,
+    reflog, refs, repack, replace, rev_list, rev_parse, shortlog, show_index, show_ref, stripspace, symbolic_ref, tag,
+    unpack_file, unpack_objects, update_index, update_ref, update_server_info, upload_archive, upload_pack, url_parse,
+    var, verify_commit, verify_pack, verify_tag, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -492,7 +492,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("range-diff", None, RUN_SETUP | USE_PAGER),
     cmd("read-tree", Some(read_tree::cmd_read_tree), RUN_SETUP),
     cmd("rebase", None, RUN_SETUP | NEED_WORK_TREE),
-    cmd("receive-pack", None, 0),
+    cmd("receive-pack", Some(receive_pack::cmd_receive_pack), 0),
     cmd("reflog", Some(reflog::cmd_reflog), RUN_SETUP),
     cmd("refs", Some(refs::cmd_refs), RUN_SETUP),
     cmd("remote", None, RUN_SETUP),
@@ -531,7 +531,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("update-server-info", Some(update_server_info::cmd_update_server_info), RUN_SETUP),
     cmd("upload-archive", Some(upload_archive::cmd_upload_archive), NO_PARSEOPT),
     cmd("upload-archive--writer", Some(upload_archive::cmd_upload_archive_writer), NO_PARSEOPT),
-    cmd("upload-pack", None, 0),
+    cmd("upload-pack", Some(upload_pack::cmd_upload_pack), 0),
     cmd("url-parse", Some(url_parse::cmd_url_parse), 0),
     cmd("var", Some(var::cmd_var), RUN_SETUP_GENTLY),
     cmd("verify-commit", Some(verify_commit::cmd_verify_commit), RUN_SETUP),
