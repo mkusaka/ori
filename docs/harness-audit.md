@@ -249,6 +249,10 @@ name, time zone, message, a time before the run and a missing or second signatur
 | Author, committer or tagger time in the future (1 hour), as every time after the start is `<now>` | Only up to the time of the snapshot |
 | An empty signature, one of SSH in place of PGP, and the text of a signature in a message | Keep the kind, and that it is not empty. That a signature is valid is only tested by the scripts |
 
+Both are closed in b50bd1c, according to its owner. That commit also judges marks of racy entries only in the test where
+they begin to differ. In t0021 and t1701 this drops marks without a report: `fresh()` looks at all lines of the index, also
+at those that a rule explains, finds that not all are marks, and returns nothing. Fixed in 9f415ff, of which the audit only read the change; its owner ran the reproduction.
+
 ## Not looked at, or only in part
 
 * The official suite was not run again with `ori-cand4`; numbers of tests are from cand3.
