@@ -185,6 +185,7 @@ pub mod repack_promisor;
 pub mod replace_object;
 pub mod repository;
 pub mod rerere;
+pub mod reset;
 pub mod resolve_undo;
 pub mod revision;
 pub mod run_command;
