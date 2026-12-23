@@ -8,10 +8,10 @@ use crate::builtin::{
     for_each_repo, fsck, fsmonitor_daemon, gc, get_tar_commit_id, grep, hash_object, hook, index_pack, init_db,
     interpret_trailers, log, ls_files, ls_tree, mailinfo, mailsplit, merge_base, merge_file, merge_index,
     merge_recursive, merge_tree, mktag, mktree, multi_pack_index, name_rev, notes, pack_objects, pack_redundant,
-    pack_refs, patch_id, prune, prune_packed, read_tree, rebase, reflog, refs, repack, replace, repo, rerere, rev_list,
-    rev_parse, revert, shortlog, show_index, show_ref, stripspace, symbolic_ref, tag, unpack_file, unpack_objects,
-    update_index, update_ref, update_server_info, upload_archive, url_parse, var, verify_commit, verify_pack,
-    verify_tag, write_tree,
+    pack_refs, patch_id, prune, prune_packed, read_tree, rebase, reflog, refs, repack, replace, replay, repo, rerere,
+    rev_list, rev_parse, revert, shortlog, show_index, show_ref, stripspace, symbolic_ref, tag, unpack_file,
+    unpack_objects, update_index, update_ref, update_server_info, upload_archive, url_parse, var, verify_commit,
+    verify_pack, verify_tag, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -501,7 +501,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("remote-fd", None, NO_PARSEOPT),
     cmd("repack", Some(repack::cmd_repack), RUN_SETUP),
     cmd("replace", Some(replace::cmd_replace), RUN_SETUP),
-    cmd("replay", None, RUN_SETUP),
+    cmd("replay", Some(replay::cmd_replay), RUN_SETUP),
     cmd("repo", Some(repo::cmd_repo), RUN_SETUP),
     cmd("rerere", Some(rerere::cmd_rerere), RUN_SETUP),
     cmd("reset", None, RUN_SETUP),

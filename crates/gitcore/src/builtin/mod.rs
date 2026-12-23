@@ -65,6 +65,7 @@ pub mod reflog;
 pub mod refs;
 pub mod repack;
 pub mod replace;
+pub mod replay;
 pub mod repo;
 pub mod rerere;
 pub mod rev_list;
