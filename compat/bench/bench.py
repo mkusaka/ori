@@ -274,7 +274,7 @@ def verdict(name, result):
     shown = []
 
     def compare(key, theirs, ours, upper=None):
-        ratio = ours / max(theirs, 1e-9)
+        ratio = ours / theirs if theirs else float(ours > 0) and float("inf")
         shown.append(f"{key} {ratio:.2f}" + (f"(<{upper:.2f})" if upper else ""))
         if (upper or ratio) > CRITERIA["ratio"][key] and ours - theirs > CRITERIA["floor"][key]:
             problems.append(key)
