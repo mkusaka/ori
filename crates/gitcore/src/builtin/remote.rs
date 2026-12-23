@@ -555,7 +555,7 @@ impl RenameInfo<'_> {
 }
 
 fn status(result: RefResult) -> i32 {
-    result.map_or_else(|err| err as i32, |()| 0)
+    result.map_or_else(RefTransactionError::code, |()| 0)
 }
 
 /// Moves the configuration from $GIT_DIR/remotes or $GIT_DIR/branches.

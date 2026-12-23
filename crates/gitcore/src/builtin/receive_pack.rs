@@ -35,9 +35,9 @@ use crate::pkt_line::{
 };
 use crate::protocol::{ProtocolVersion, determine_protocol_version_server};
 use crate::refs::{
-    REF_ISSYMREF, REF_TRANSACTION_ALLOW_FAILURE, REFNAME_ALLOW_ONELEVEL, RefTransaction, RefTransactionError, RefValue,
-    Reference, RefsForEachRefOptions, check_refname_format, get_main_ref_store, hidden_refs_to_excludes,
-    parse_hide_refs_config, ref_is_hidden,
+    REF_ISSYMREF, REF_TRANSACTION_ALLOW_FAILURE, REFNAME_ALLOW_ONELEVEL, RefTransaction, RefValue, Reference,
+    RefsForEachRefOptions, check_refname_format, get_main_ref_store, hidden_refs_to_excludes, parse_hide_refs_config,
+    ref_is_hidden,
 };
 use crate::remote::RefPushReport;
 use crate::repository::{Repository, the_repository};
@@ -1242,7 +1242,7 @@ impl ReceivePack {
             {
                 self.rp_error(format_args!("{}", b(&err)));
                 return Err(match tx_err {
-                    RefTransactionError::Generic => "failed to update ref",
+                    tx_err if tx_err.is_generic() => "failed to update ref",
                     tx_err => tx_err.msg(),
                 });
             }

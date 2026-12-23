@@ -420,7 +420,7 @@ impl ReftableRefStore {
         err: &mut Vec<u8>,
     ) -> RefResult {
         let table = self.table_for(refs, tx_data, &transaction.updates[idx].refname, err);
-        let table = table.map_err(|_| RefTransactionError::Generic)?;
+        let table = table.map_err(RefTransactionError::Reftable)?;
         tx_data[table].updates.push((idx, current_oid));
         Ok(())
     }
@@ -442,7 +442,7 @@ impl ReftableRefStore {
         let mut current_oid = refs.repo.hash_algo().null_oid();
         // There is no need to reload the stacks here as this happened when they
         // got locked. So there shouldn't have been any concurrent modification.
-        let (be, rewritten_ref) = self.backend_for(refs, &refname, false).map_err(|_| RefTransactionError::Generic)?;
+        let (be, rewritten_ref) = self.backend_for(refs, &refname, false).map_err(RefTransactionError::Reftable)?;
 
         if flags & REF_LOG_USE_PROVIDED_OIDS != 0 {
             if flags & REF_HAVE_OLD == 0 || flags & REF_HAVE_NEW == 0 || flags & REF_LOG_ONLY == 0 {
@@ -477,7 +477,7 @@ impl ReftableRefStore {
         let mut type_ = transaction.updates[idx].type_;
         let exists = be.read_ref(rewritten_ref, &mut current_oid, referent, &mut type_);
         transaction.updates[idx].type_ = type_;
-        if !exists.map_err(|_| RefTransactionError::Generic)? {
+        if !exists.map_err(RefTransactionError::Reftable)? {
             if transaction.updates[idx].expects_existing_old_ref() {
                 let original = b(transaction.original_update_refname(idx));
                 addf!(*err, "cannot lock ref '{original}': unable to resolve reference '{name}'");
@@ -599,21 +599,21 @@ impl ReftableRefStore {
         tx_data: &mut TransactionData,
         err: &mut Vec<u8>,
     ) -> Result<(), (RefTransactionError, Error)> {
-        let generic = |e: Error| (RefTransactionError::Generic, e);
-        self.err.get().map_err(generic)?;
+        let failure = |e: Error| (RefTransactionError::Reftable(e), e);
+        self.err.get().map_err(failure)?;
         // Lock all stacks that will be modified during the transaction.
         for u in &transaction.updates {
-            self.table_for(refs, tx_data, &u.refname, err).map_err(generic)?;
+            self.table_for(refs, tx_data, &u.refname, err).map_err(failure)?;
         }
 
         // It's dubious whether we should reload the stack that "HEAD" belongs
         // to. It may happen that we only modify other stacks, so that it may be
         // stale. On the other hand, reloading it without locking it feels wrong,
         // too, as HEAD could be modified concurrently at any point in time.
-        let (be, _) = self.backend_for(refs, b"HEAD", false).map_err(generic)?;
+        let (be, _) = self.backend_for(refs, b"HEAD", false).map_err(failure)?;
         let mut head_oid = refs.repo.hash_algo().null_oid();
         let (mut head_referent, mut head_type) = (Vec::new(), 0);
-        be.read_ref(b"HEAD", &mut head_oid, &mut head_referent, &mut head_type).map_err(generic)?;
+        be.read_ref(b"HEAD", &mut head_oid, &mut head_referent, &mut head_type).map_err(failure)?;
         let head_referent = (head_type == REF_ISSYMREF).then_some(&head_referent[..]);
 
         let mut refnames_to_check = StringList::new();
@@ -635,13 +635,13 @@ impl ReftableRefStore {
             if let Err(e) = ret
                 && !transaction.maybe_set_rejected(idx, e, err)
             {
-                return Err((e, Error::from_code(e as i32)));
+                return Err((e, Error::from_code(e.code())));
             }
             idx += 1;
         }
         let initial = transaction.flags & REF_TRANSACTION_FLAG_INITIAL != 0;
         refs.verify_refnames_available(&refnames_to_check, None, None, Some(transaction), initial, err)
-            .map_err(|e| (e, Error::from_code(e as i32)))
+            .map_err(|e| (e, Error::from_code(e.code())))
     }
 
     fn should_write_log(&self, refs: Refs, refname: &[u8]) -> bool {
@@ -780,7 +780,7 @@ impl ReftableRefStore {
         let mut errbuf = Vec::new();
         if let Err(e) = refs.verify_refname_available(newname, None, Some(&skip), &mut errbuf) {
             error!("{}", b(&errbuf));
-            return Err(Error::from_code(e as i32));
+            return Err(Error::from_code(e.code()));
         }
 
         // When deleting the old reference we have to use two update indices:
