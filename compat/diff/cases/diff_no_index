@@ -98,7 +98,7 @@ git diff --no-index -a a b
 git diff --no-index --text a b
 git diff --no-index --text --stat a b
 git diff --no-index --diff-algorithm=x a b
-git diff --no-index -I ( a b
+git diff --no-index -I '(' a b
 # selection and order
 git diff --no-index -R a b
 git diff --no-index -R --stat a b
@@ -183,7 +183,7 @@ git diff --no-index --word-diff -U0 a b
 git diff --no-index --word-diff --stat a b
 git diff --no-index --color --word-diff a b
 git diff --no-index --word-diff -w a b
-git diff --no-index --word-diff-regex=( a b
+git diff --no-index --word-diff-regex='(' a b
 # configuration
 git -c diff.noprefix diff --no-index a/ws b/ws
 git -c diff.mnemonicprefix diff --no-index a/ws b/ws

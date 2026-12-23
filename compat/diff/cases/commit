@@ -32,8 +32,7 @@ EDITOR=: git commit -t tmpl; git log -1
 EDITOR=./edit git commit -t tmpl; git log -1
 EDITOR=./edit git -c commit.template=tmpl commit; git log -1
 git -c commit.template=missing commit
-git commit -m a -m b -m 'c
-d'; git cat-file -p HEAD
+git commit -m a -m b -m "$(printf 'c\nd')"; git cat-file -p HEAD
 git commit -m a --no-message; git log -1
 git commit -m ''; git log -1
 git commit -m '' --allow-empty-message; git log -1

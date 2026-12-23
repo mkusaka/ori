@@ -328,7 +328,8 @@ def run(bin_dir, line, variables, root, cases, before, together=False, traced=Fa
         variables = {**variables, "GIT_TRACE2_EVENT": str(trace / "events"), "GIT_TRACE2_EVENT_NESTING": "1",
                      "GIT_TRACE": str(trace / "commands"), "GIT_TRACE_BARE": "1"}
     # The clock of the file system may be behind by a tick.
-    start = time.time_ns() - 10**7
+    # Whole seconds: git gives some files the current time without the fraction.
+    start = (time.time_ns() - 10**7) // 10**9 * 10**9
     done = shell(bin_dir, line, root, variables, cases, together)
     sizes = {}
     result = {"status": done.returncode, "stdout": done.stdout, "stderr": done.stderr,
@@ -415,6 +416,8 @@ def main():
         name, setup, line, variant = job
         variables = dict(word.split("=", 1) for word in variant.split())
         script = line.removeprefix("known:")
+        # Such a case is equal for every program.
+        subprocess.run(["/bin/sh", "-n", "-c", script], check=True)
         # Every thread prepares each area once.
         areas = thread.__dict__.setdefault("areas", {})
         root = areas.get((name, variant))
