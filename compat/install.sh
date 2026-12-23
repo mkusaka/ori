@@ -19,3 +19,10 @@ done
 "$prefix/bin/git" --list-cmds=builtins | while read -r name; do
 	ln -f "$prefix/bin/git" "$prefix/libexec/git-core/git-$name"
 done
+
+# Programs of their own.
+for name in git-daemon git-http-backend git-sh-i18n--envsubst git-shell; do
+	cp "$bin/$name" "$prefix/libexec/git-core/$name.new"
+	mv -f "$prefix/libexec/git-core/$name.new" "$prefix/libexec/git-core/$name"
+done
+ln -f "$prefix/libexec/git-core/git-shell" "$prefix/bin/git-shell"

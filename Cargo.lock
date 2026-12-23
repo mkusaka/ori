@@ -159,6 +159,7 @@ name = "ori"
 version = "2.98.0"
 dependencies = [
  "gitcore",
+ "libc",
 ]
 
 [[package]]
