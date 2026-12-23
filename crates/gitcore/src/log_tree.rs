@@ -564,7 +564,8 @@ impl RevInfo {
         }
 
         if self.rdiff1.is_some() {
-            die!("not ported: --range-diff");
+            self.putc(b'\n');
+            self.show_range_diff();
         }
     }
 

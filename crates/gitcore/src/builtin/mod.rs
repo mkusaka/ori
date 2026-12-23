@@ -45,6 +45,7 @@ pub mod pack_redundant;
 pub mod pack_refs;
 pub mod patch_id;
 pub mod prune_packed;
+pub mod range_diff;
 pub mod read_tree;
 pub mod reflog;
 pub mod refs;

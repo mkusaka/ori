@@ -282,7 +282,7 @@ builtin/credential-cache--daemon.c	gitcore::builtin::credential_cache_daemon	por
 revision.c	gitcore::revision	ported
 graph.c	gitcore::graph	ported
 pretty.c	gitcore::pretty	ported
-log-tree.c	gitcore::log_tree	partial (--range-diff waits for range-diff.c, --remerge-diff for merge-ort.c)
+log-tree.c	gitcore::log_tree	partial (--remerge-diff waits for merge-ort.c)
 line-range.c	gitcore::line_range	ported
 line-log.c	gitcore::line_log	ported
 diff-lib.c	gitcore::diff_lib	ported
@@ -305,7 +305,8 @@ builtin/diff-index.c	gitcore::builtin::diff_index	ported
 builtin/diff-tree.c	gitcore::builtin::diff_tree	ported
 builtin/log.c	gitcore::builtin::log	ported
 builtin/shortlog.c	gitcore::shortlog, gitcore::builtin::shortlog	ported
-range-diff.c	gitcore::range_diff	partial (show_range_diff waits for parse_git_diff_header of apply.c)
+range-diff.c	gitcore::range_diff	ported
+builtin/range-diff.c	gitcore::builtin::range_diff	ported
 blame.c	gitcore::blame, gitcore::blame::fuzzy	ported (without the sanity check for debugging)
 builtin/blame.c	gitcore::builtin::blame	ported
 builtin/annotate.c	gitcore::builtin::blame	ported (cmd_blame looks at the name of the command)
