@@ -1,0 +1,16 @@
+# category	name	why it is not in the Rust code
+config	gitcvs.*	git cvsserver is a Perl program, which is not ported
+config	gitweb.*	gitweb is a Perl program, which is not ported
+config	gui.*	git gui is a Tcl program, which is not ported
+config	guitool.*	git gui is a Tcl program, which is not ported
+config	core.hidedotfiles	Windows only
+config	core.unsetenvvars	Windows only
+env	GIT_REDIRECT_*	Windows only
+env	GIT_TEST_VALIDATE_INDEX_CACHE_ENTRIES	checks the memory pools of the index, which do not exist
+config	sendemail.*	upstream's own git-send-email, which is shipped, puts these names together
+config	gpg.*.program	the formats are named one by one: gpg.openpgp.program, gpg.x509.program, gpg.ssh.program
+config	trace2.	only selects the keys that are read early; the Rust code compares the full names
+option	--recover	http-fetch compares what follows the first dash
+trace2	index/clear_skip_worktree_from_present_files_*	sparse_index.rs composes the name for sparse and full
+trace2	index/full_*_count	sparse_index.rs composes the name for sparse and full
+trace2	index/sparse_*_count	sparse_index.rs composes the name for sparse and full

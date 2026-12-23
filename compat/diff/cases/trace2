@@ -1,0 +1,172 @@
+# The events of whole commands: regions, data, counters, children, errors.
+sh ../t version
+sh ../t status --short
+sh ../t status
+sh ../t status --ignored
+sh ../t -c core.untrackedCache=true status; sh ../t -c core.untrackedCache=true status -s
+sh ../t -c status.renames=true status -uno
+git mv dir gone; sh ../t status --porcelain=v2 --branch
+sh ../t -c core.preloadIndex=false status -s
+sh ../t update-index --split-index; sh ../t status -s
+sh ../t update-index --refresh
+sh ../t update-index -q --really-refresh
+sh ../t add .
+sh ../t add nothing
+sh ../t commit -q -m nothing
+sh ../t commit -q -a --allow-empty -m empty
+sh ../t rm -q file
+sh ../t rm -r -q dir
+sh ../t checkout -q moved
+sh ../t checkout -q nowhere
+sh ../t switch -q --detach main~2
+sh ../t restore --source=moved .
+sh ../t reset -q --hard main~1
+sh ../t reset -q main~1
+sh ../t merge -q -m merge moved
+sh ../t merge -q -m merge -X no-renames moved
+sh ../t merge -q -m merge other
+sh ../t merge -q --ff-only main
+sh ../t -c merge.directoryRenames=true merge -q moved
+sh ../t merge-tree --write-tree main moved
+sh ../t merge-tree --write-tree main other topic
+sh ../t rebase -q moved
+sh ../t rebase -q --force-rebase HEAD~2
+sh ../t cherry-pick moved
+sh ../t cherry-pick other
+sh ../t revert --no-edit HEAD
+sh ../t stash push -q -u
+sh ../t stash; sh ../t stash pop -q
+sh ../t diff --stat HEAD~2 HEAD
+sh ../t diff -M main moved --name-status
+sh ../t diff -M -C --find-copies-harder main~1 moved --name-status
+sh ../t diff -M50% --stat main moved
+sh ../t log --oneline --graph --all
+sh ../t log --oneline -- dir
+sh ../t log --format=%h --topo-order main moved
+sh ../t merge-base --all main other
+sh ../t merge-base --is-ancestor old main
+sh ../t rev-list --count main...other
+git commit-graph write --reachable; sh ../t log --oneline --topo-order main other
+git commit-graph write --reachable; sh ../t merge-base main other
+git commit-graph write --reachable --changed-paths; sh ../t log --oneline -- dir/n
+git commit-graph write --reachable --changed-paths; sh ../t blame file
+git commit-graph write --reachable --changed-paths; sh ../t log --format=%h -L1,2:dir/other
+sh ../t commit-graph write --reachable
+sh ../t commit-graph write --reachable --changed-paths
+sh ../t commit-graph write --reachable --split; sh ../t commit-graph verify
+git commit-graph write --reachable; sh ../t for-each-ref --format='%(ahead-behind:main)'
+sh ../t branch --contains old
+sh ../t branch -vv
+sh ../t branch --no-merged other
+sh ../t show-ref
+sh ../t pack-refs --all; sh ../t show-ref
+git pack-refs --all; sh ../t for-each-ref refs/heads/o refs/tags
+git pack-refs --all; sh ../t for-each-ref --exclude=refs/tags
+git pack-refs --all; sh ../t update-ref -d refs/heads/old
+sh ../t repack -q -a -d
+sh ../t repack -q -a -d -b
+git repack -q -a -d -b; sh ../t rev-list --count --objects --use-bitmap-index --all
+git repack -q -a -d -b; sh ../t rev-list --count --objects --use-bitmap-index main ^other
+git repack -q -a -d -b; sh ../t -c pack.useBitmapBoundaryTraversal=true rev-list --count --objects --use-bitmap-index main ^other
+git repack -q -a -d -b; sh ../t rev-list --test-bitmap main
+sh ../t repack -q -a -d -b --write-midx
+git repack -q -a -d -b --write-midx; sh ../t rev-list --count --objects --use-bitmap-index --all
+git repack -q -a -d; sh ../t multi-pack-index write --bitmap
+git repack -q -a -d; git commit -q --allow-empty -m e; git repack -q -d; sh ../t multi-pack-index write --bitmap; sh ../t multi-pack-index verify; sh ../t multi-pack-index repack
+git repack -q -a -d; git commit -q --allow-empty -m e; git repack -q -d; sh ../t repack -q -d --geometric=2
+git repack -q -a -d; git commit -q --allow-empty -m e; git repack -q -d; sh ../t repack -q -d --geometric=2 --write-midx -b
+git repack -q -a -d; git commit -q --allow-empty -m e; git repack -q -d; sh ../t repack -q -d --write-midx=incremental -b --geometric=2
+sh ../t repack -q -a -d --path-walk
+sh ../t repack -q -a -d --cruft
+git tag -d v1; git repack -q -a -d; git update-ref -d refs/heads/other; sh ../t repack -q -A -d --unpack-unreachable
+sh ../t gc -q
+sh ../t gc --auto
+sh ../t maintenance run --quiet
+sh ../t maintenance run --quiet --task=incremental-repack --task=commit-graph --task=loose-objects
+sh ../t -c maintenance.auto=true maintenance run --auto --quiet
+sh ../t fsck
+sh ../t count-objects -v
+sh ../t prune -n
+sh ../t push -q origin main
+sh ../t push -q origin main other
+sh ../t push -q origin +old
+sh ../t push -q origin topic v1 main
+sh ../t -c push.negotiate=true push -q origin main
+sh ../t push -q --atomic origin topic +old
+sh ../t push -q missing main
+sh ../t push -q --recurse-submodules=check origin main
+sh ../t push -q --recurse-submodules=on-demand origin main
+sh ../t ls-remote origin
+sh ../t -c protocol.version=0 ls-remote origin
+sh ../t -c protocol.version=1 ls-remote origin
+sh ../t fetch -q origin
+sh ../t fetch -q origin gone
+sh ../t fetch -q --all
+sh ../t fetch -q --multiple origin second
+sh ../t fetch -q missing
+sh ../t -C ../up fetch -q ../repo 'refs/heads/*:refs/heads/new/*'
+sh ../t -C ../up -c protocol.version=0 fetch -q ../repo 'refs/heads/*:refs/heads/new/*'
+sh ../t -C ../up -c fetch.negotiationAlgorithm=skipping fetch -q ../repo 'refs/heads/*:refs/heads/new/*'
+sh ../t -C ../up -c fetch.negotiationAlgorithm=noop fetch -q ../repo 'refs/heads/*:refs/heads/new/*'
+sh ../t -C ../up fetch -q --depth=1 ../repo 'refs/heads/*:refs/heads/new/*'
+sh ../t -C ../up -c fetch.writeCommitGraph=true fetch -q ../repo 'refs/heads/*:refs/heads/new/*'
+sh ../t fetch -q --negotiate-only --negotiation-tip=main origin
+git -C ../up config --unset maintenance.auto; sh ../t -C ../up -c maintenance.autoDetach=false fetch -q ../repo 'refs/heads/*:refs/heads/new/*'
+sh ../t clone -q ../up ../new
+sh ../t clone -q --no-local ../up ../new
+sh ../t clone -q --no-local --depth=1 ../up ../new
+sh ../t -C ../up config uploadpack.allowFilter true; sh ../t clone -q --no-local --filter=blob:none ../up ../new
+sh ../t bundle create -q ../b --all; sh ../t bundle verify ../b; sh ../t clone -q ../b ../new
+sh ../t bundle create -q ../b --all; sh ../t clone -q --no-local --bundle-uri=../b ../up ../new
+sh ../t sparse-checkout set --cone --sparse-index new; sh ../t status -s; sh ../t ls-files
+sh ../t sparse-checkout set --no-cone '/*' '!dir'; sh ../t sparse-checkout disable
+sh ../t sparse-checkout set --cone --sparse-index new; sh ../t checkout -q moved; sh ../t merge -q main
+sh ../t sparse-checkout set --cone --sparse-index new; sh ../t add dir/x; sh ../t reset -q --hard HEAD~1
+sh ../t sparse-checkout set --cone --sparse-index new; sh ../t ls-files dir/other; sh ../t grep 5 -- dir; mkdir dir; echo a >dir/n; sh ../t status -s
+sh ../t worktree add -q ../wt moved; sh ../t worktree list
+sh ../t archive --format=tar --output=../a.tar HEAD
+sh ../t grep -c 1
+sh ../t grep --cached -c 1
+sh ../t backfill
+sh ../t describe --all
+sh ../t name-rev HEAD
+sh ../t last-modified
+sh ../t rev-list --objects --all --missing=print
+sh ../t cat-file -p HEAD
+sh ../t cat-file --batch-all-objects --batch-check
+sh ../t no-such-command
+git config alias.a 'log -1'; sh ../t a
+git config alias.b '!git log -1'; sh ../t b
+git config alias.loop loop; sh ../t loop
+sh ../t bisect start main main~2
+sh ../t apply missing
+sh ../t -c pager.log=cat -p log -1
+sh ../t --no-pager log -1
+sh ../t read-tree -m HEAD~1 HEAD
+sh ../t read-tree --reset HEAD
+sh ../t write-tree
+GIT_INDEX_VERSION=4 sh ../t read-tree HEAD
+sh ../t interpret-trailers --trailer a=b file
+sh ../t init -q ../another
+sh ../t -C / rev-parse --git-dir
+sh ../t --git-dir=../missing log
+sh ../t -c safe.bareRepository=explicit -C ../up log -1
+sh ../t -c trace2.configParams=user.*,core.bare -c user.x=y config list
+GIT_TRACE2_CONFIG_PARAMS=core.logallrefupdates sh ../t config get core.bare
+GIT_TRACE2_ENV_VARS=GIT_AUTHOR_NAME,LC_ALL,NOPE sh ../t config get core.bare
+GIT_TRACE2_EVENT_NESTING=1 sh ../t status -s
+GIT_TRACE2_EVENT_NESTING=9 sh ../t status -s
+GIT_TRACE2_EVENT_BRIEF=true GIT_TRACE2_EVENT=1 git version 2>&1 >/dev/null | sed -E 's/"(sid|time)":"[^"]*",?//g; s/"t_abs":[0-9.]*//; /"(exe|start)"/d; /ancestry/d'
+GIT_TRACE2_BRIEF=1 GIT_TRACE2=1 git status -s 2>&1 | sed -E 's/elapsed:[0-9.]* //; /^version|^cmd_ancestry|^start|^exit|^atexit/d'
+GIT_TRACE2_PERF_BRIEF=1 GIT_TRACE2_PERF=1 git status -s 2>&1 | sed -E 's/[0-9]+\.[0-9]+/T/g; / (version|cmd_ancestry|start) /d; s/ +/ /g'
+git config --global trace2.eventBrief true; git config --global trace2.eventNesting 1; git config --global trace2.eventTarget "$PWD/../e1"; git status -s; sed -E 's/"(sid|time)":"[^"]*",?//g; s/"(t_abs|t_rel)":[0-9.]*,?//g; /"(exe|start)"/d;/ancestry/d; /def_repo/d' ../e1; rm ../e1
+git config --global trace2.eventTarget /nonexistent/x; git version
+git config --global trace2.destinationDebug true; git config --global trace2.eventTarget /nonexistent/x; git version
+git config --global trace2.destinationDebug 1; git config --global trace2.eventTarget rel; git version
+GIT_TRACE2_DST_DEBUG=1 GIT_TRACE2=af_unix:/nonexistent git version
+GIT_TRACE2_DST_DEBUG=1 GIT_TRACE2=af_unix:stream:rel git version
+GIT_TRACE2_DST_DEBUG=1 GIT_TRACE2=af_unix:$(printf %0200d 1 | sed s/^/./ | sed 's/^\./\//') git version
+GIT_TRACE2_DST_DEBUG=1 GIT_TRACE2=wrong git version
+GIT_TRACE2_DST_DEBUG=1 GIT_TRACE2_PERF=99 git version
+mkdir ../d; GIT_TRACE2_EVENT=$PWD/../d git version; GIT_TRACE2_EVENT=$PWD/../d git version; ls ../d | wc -l; rm -r ../d
+mkdir ../d; git config --global trace2.maxFiles 2; for i in 1 2 3 4; do GIT_TRACE2_EVENT=$PWD/../d git version; done; ls -A ../d | sed 's/.*Z.*/x/'; grep -o '"event":"[a-z_]*"' ../d/git-trace2-discard; rm -r ../d
