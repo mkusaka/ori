@@ -73,7 +73,7 @@ crates/gitcore/src/connect.rs	git_tcp_connect_sock	block	as_ref,connect,freeaddr
 crates/gitcore/src/connect.rs	git_connect_git	block	dup	duplicates a descriptor that we own.	U11
 crates/gitcore/src/connect.rs	git_connect	block	signal	restores the default disposition.	U05
 crates/gitcore/src/copy.rs	copy_times	block	utime	both arguments are valid for the call.	U09
-crates/gitcore/src/csum_file.rs	truncate	block	ftruncate,lseek	plain system calls.	U09
+crates/gitcore/src/csum_file.rs	truncate	block	ftruncate,lseek	plain system calls.	U11
 crates/gitcore/src/daemon.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
 crates/gitcore/src/daemon.rs	lookup_hostname	block	-	getaddrinfo() returned an address of that family.	U10
 crates/gitcore/src/daemon.rs	lookup_hostname	block	from_ptr	a string that lives as long as the list.	U09
@@ -83,7 +83,7 @@ crates/gitcore/src/daemon.rs	iter	block	as_ref	the pointers are null or valid un
 crates/gitcore/src/daemon.rs	drop	block	freeaddrinfo	the list came from getaddrinfo() and is freed once.	U10
 crates/gitcore/src/daemon.rs	logreport	block	syslog	the format takes one string.	U09
 crates/gitcore/src/daemon.rs	run_service	block	signal	no handler is involved.	U05
-crates/gitcore/src/daemon.rs	execute	block	alarm	takes no pointers.	U09
+crates/gitcore/src/daemon.rs	execute	block	alarm	takes no pointers.	U11
 crates/gitcore/src/daemon.rs	setup_named_sock	block	socket	takes no pointers.	U11
 crates/gitcore/src/daemon.rs	setup_named_sock	block	bind	the address comes from getaddrinfo() with its length.	U10
 crates/gitcore/src/daemon.rs	setup_named_sock	block	-	as above: the address comes from getaddrinfo() with its length.	U10
@@ -106,8 +106,8 @@ crates/gitcore/src/daemon.rs	prepare_credentials	block	as_ref,from_ptr,getgrnam,
 crates/gitcore/src/daemon.rs	parse_port	block	strtoul	the string is NUL-terminated, and the end is within it.	U09
 crates/gitcore/src/daemon.rs	cmd_main	block	openlog	the identification is static, as openlog() keeps it.	U09
 crates/gitcore/src/daemon.rs	cmd_main	block	dup2	takes no pointers.	U11
-crates/gitcore/src/date.rs	gmtime	block	gmtime_r	both pointers are valid for the duration of the call.	U12
-crates/gitcore/src/date.rs	localtime	block	localtime_r	both pointers are valid for the duration of the call.	U12
+crates/gitcore/src/date.rs	gmtime	block	gmtime_r	both pointers are valid for the duration of the call.	U10
+crates/gitcore/src/date.rs	localtime	block	localtime_r	both pointers are valid for the duration of the call.	U10
 crates/gitcore/src/date.rs	mktime	block	mktime	the pointer is valid; mktime ignores `tm_zone` on input.	U10
 crates/gitcore/src/date.rs	time_now	block	time	a null argument is allowed.	U11
 crates/gitcore/src/date.rs	parse_date_format	block	isatty	isatty only inspects the descriptor.	U11
@@ -122,7 +122,7 @@ crates/gitcore/src/dir.rs	drop	block	closedir	opened by opendir() and closed onl
 crates/gitcore/src/editor.rs	launch_specified_editor	block	isatty	isatty only inspects the descriptor.	U11
 crates/gitcore/src/editor.rs	launch_specified_editor	block	raise	no memory is involved.	U11
 crates/gitcore/src/exec_cmd.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
-crates/gitcore/src/exec_cmd.rs	exec_path_from_os	block	-	`buf` is valid for `size` bytes and is NUL-terminated on success.	U09
+crates/gitcore/src/exec_cmd.rs	exec_path_from_os	block	-	`buf` is valid for `size` bytes and is NUL-terminated on success.	U15
 crates/gitcore/src/fsm_listen_darwin.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
 crates/gitcore/src/fsm_listen_darwin.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
 crates/gitcore/src/fsm_listen_darwin.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
@@ -245,35 +245,35 @@ crates/gitcore/src/regex.rs	try_exec_buf	block	zeroed	regmatch_t consists of int
 crates/gitcore/src/regex.rs	try_exec_buf	block	regexec	the expression is compiled, REG_STARTEND limits the access to `buf`, and `raw` has room for `pmatch.len()` entries.	U07
 crates/gitcore/src/regex.rs	drop	block	regfree	the structure was initialized by regcomp() and is freed once.	U07
 crates/gitcore/src/repository.rs	read_settings	block	sysconf	plain query.	U11
-crates/gitcore/src/run_command.rs	children	block	as_ref	list nodes are leaked boxes and therefore always valid.	U13
-crates/gitcore/src/run_command.rs	cleanup_children	block	transmute	only `fn(&CleanChild)` pointers are stored here.	U13
-crates/gitcore/src/run_command.rs	cleanup_children	block	kill	plain system call.	U13
-crates/gitcore/src/run_command.rs	cleanup_children	block	waitpid	a null status pointer is allowed.	U13
+crates/gitcore/src/run_command.rs	children	block	as_ref	list nodes are leaked boxes and therefore always valid.	U05
+crates/gitcore/src/run_command.rs	cleanup_children	block	transmute	only `fn(&CleanChild)` pointers are stored here.	U05
+crates/gitcore/src/run_command.rs	cleanup_children	block	kill	plain system call.	U05
+crates/gitcore/src/run_command.rs	cleanup_children	block	waitpid	a null status pointer is allowed.	U10
 crates/gitcore/src/run_command.rs	sane_execvp	block	execvp	NUL-terminated strings in a null-terminated array.	U13
 crates/gitcore/src/run_command.rs	child_die	block	_exit	always allowed in a forked child.	U13
-crates/gitcore/src/run_command.rs	set_cloexec	block	fcntl	plain descriptor flag manipulation.	U13
+crates/gitcore/src/run_command.rs	set_cloexec	block	fcntl	plain descriptor flag manipulation.	U11
 crates/gitcore/src/run_command.rs	pipe	block	pipe	`fds` has room for two descriptors.	U10
 crates/gitcore/src/run_command.rs	wait_or_whine	block	waitpid	`status` is valid for writes.	U10
 crates/gitcore/src/run_command.rs	run_child	block	dup2	plain system call.	U13
-crates/gitcore/src/run_command.rs	run_child	block	chdir,execve,signal,sigprocmask	only async-signal-safe calls on memory prepared before fork().	U05
+crates/gitcore/src/run_command.rs	run_child	block	chdir,execve,signal,sigprocmask	only async-signal-safe calls on memory prepared before fork().	U13
 crates/gitcore/src/run_command.rs	spawn	block	sysconf	a plain query.	U11
 crates/gitcore/src/run_command.rs	spawn	block	zeroed	an all-zero sigset_t is valid and is overwritten below.	U10
-crates/gitcore/src/run_command.rs	spawn	block	fork,pthread_sigmask,sigfillset,zeroed	signals are blocked around fork(), and the child only runs async-signal-safe code before exec() or _exit().	U05
+crates/gitcore/src/run_command.rs	spawn	block	fork,pthread_sigmask,sigfillset,zeroed	signals are blocked around fork(), and the child only runs async-signal-safe code before exec() or _exit().	U13
 crates/gitcore/src/run_command.rs	check_pipe	block	raise,signal	restores the default action and delivers the signal.	U05
 crates/gitcore/src/run_command.rs	start_async	block	pthread_sigmask,sigaddset,sigemptyset,zeroed	changes only this thread's signal mask.	U10
 crates/gitcore/src/run_command.rs	pump_io_round	block	poll	`pfd` is valid for its own length.	U08
 crates/gitcore/src/run_command.rs	pump_io_round	block	write	`buf` is valid for `n` bytes.	U08
 crates/gitcore/src/run_command.rs	enable_pipe_nonblock	block	fcntl	plain descriptor flag manipulation.	U11
-crates/gitcore/src/run_command.rs	handle_children_on_signal	block	as_ref	the pointer is null or a leaked box.	U13
-crates/gitcore/src/run_command.rs	kill_children	block	kill	plain system call.	U13
+crates/gitcore/src/run_command.rs	handle_children_on_signal	block	as_ref	the pointer is null or a leaked box.	U05
+crates/gitcore/src/run_command.rs	kill_children	block	kill	plain system call.	U05
 crates/gitcore/src/run_command.rs	buffer_io	block	poll	`pfd` is valid for its own length.	U08
 crates/gitcore/src/run_command.rs	wait_until_ready	block	waitpid	`status` is valid for writes.	U10
 crates/gitcore/src/send_pack.rs	send_pack	block	shutdown	only takes a descriptor.	U11
 crates/gitcore/src/setup.rs	is_path_owned_by_current_user	block	geteuid	always succeeds.	U11
 crates/gitcore/src/setup.rs	sanitize_stdfds	block	dup	duplicates a descriptor that is open.	U09
 crates/gitcore/src/setup.rs	daemonize	block	fork,getpid	the process has no other threads at this point, so that the child may go on normally.	U12
-crates/gitcore/src/setup.rs	daemonize	block	getpid	always succeeds.	U12
-crates/gitcore/src/setup.rs	daemonize	block	setsid	no memory is involved.	U12
+crates/gitcore/src/setup.rs	daemonize	block	getpid	always succeeds.	U11
+crates/gitcore/src/setup.rs	daemonize	block	setsid	no memory is involved.	U11
 crates/gitcore/src/shell.rs	execv	block	execv	the array ends in a null pointer, and its strings outlive the call.	U09
 crates/gitcore/src/sideband.rs	decoration	block	isatty	isatty only inspects the descriptor.	U11
 crates/gitcore/src/sigchain.rs	push_raw	block	signal	the handler is SIG_IGN/SIG_DFL or an `extern "C" fn(i32)`.	U05
@@ -286,7 +286,7 @@ crates/gitcore/src/simple_ipc.rs	accept_connection	block	accept	the address of t
 crates/gitcore/src/simple_ipc.rs	stop_async	block	write	writes one byte from a constant.	U08
 crates/gitcore/src/simple_ipc.rs	thread_block_sigpipe	block	pthread_sigmask,sigaddset,sigemptyset,zeroed	the set is initialized by sigemptyset() before it is used.	U10
 crates/gitcore/src/simple_ipc.rs	init_async	block	socketpair	writes two descriptors.	U10
-crates/gitcore/src/stdio.rs	write	block	isatty	isatty only inspects the descriptor.	U08
+crates/gitcore/src/stdio.rs	write	block	isatty	isatty only inspects the descriptor.	U11
 crates/gitcore/src/stdio.rs	close	block	close	the stream owned this descriptor and forgets it here.	U11
 crates/gitcore/src/stdio.rs	drop	block	close	the stream owns this descriptor.	U11
 crates/gitcore/src/stdio.rs	exit	block	_exit	plain process termination; all Rust-side cleanup is done.	U11

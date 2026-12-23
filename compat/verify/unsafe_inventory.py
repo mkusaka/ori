@@ -39,11 +39,12 @@ RULES = [
     (r"githttp/", r"", "U14"),
     (r"", r"\b(mmap|munmap|msync|madvise)\b|mapping", "U04"),
     (r"(tempfile|sigchain|progress)\.rs", r"", "U05"),
+    (r"run_command\.rs", r"\b(fork|exec\w*|execv\w*|dup2|_exit)\b", "U13"),
+    (r"run_command\.rs", r"\b(as_ref|transmute|kill)\b", "U05"),
     (r"", r"signal handler|async-signal|sigaction|\bsignal\(|sighandler", "U05"),
     (r"git_zlib\.rs", r"", "U06"),
     (r"", r"\bz::|libz_sys|deflate|inflate|crc32", "U06"),
     (r"(pcre2|regex)\.rs", r"", "U07"),
-    (r"run_command\.rs", r"\bfork\b|exec|child", "U13"),
     (r"reftable/system\.rs", r"leaked allocations|into_raw", "U05"),
     (r"", SINGLE, "U12"),
     (r"", r"impl\b.*\b(Send|Sync)\b|transmute|lifetime|from_raw_fd|BorrowedFd|static_mut", "U15"),
@@ -142,7 +143,7 @@ def entries(path):
             why = why or "the declarations match the C headers."
         elif kind == "extern":
             why = why or "only called by the library it was registered with."
-        prop = next((p for f, t, p in RULES if re.search(f, rel) and re.search(t, text + " " + why + " " + item)), "U15")
+        prop = next((p for f, t, p in RULES if re.search(f, rel) and re.search(t, text + " " + why)), "U15")
         yield rel, item, kind, ",".join(calls) or "-", why or "MISSING", prop
 
 
