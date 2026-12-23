@@ -19,7 +19,6 @@ use crate::hash::{HashAlgo, ObjectId};
 use crate::hook::{FeedPipe, RunHooksOpt, run_hooks_opt};
 use crate::list_objects_filter_options::ListObjectsFilterOptions;
 use crate::oid_array::OidArray;
-use crate::oidset::OidSet;
 use crate::parse::{git_env_bool, strtoimax};
 use crate::pkt_line::{
     PACKET_READ_CHOMP_NEWLINE, PACKET_READ_DIE_ON_ERR_PACKET, PACKET_READ_GENTLE_ON_EOF, PacketReader, packet_flush,
@@ -79,7 +78,7 @@ pub struct GitTransportOptions {
     pub negotiation_include_tips: Option<OidArray>,
     /// If set, whenever [`Transport::fetch_refs`] is called, add known common
     /// commits to this set instead of fetching any packfiles.
-    pub acked_commits: Option<OidSet>,
+    pub acked_commits: Option<Vec<ObjectId>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

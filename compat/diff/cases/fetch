@@ -99,7 +99,7 @@ git fetch --multiple
 git fetch --multiple none
 git fetch both
 git fetch both main
-git fetch -j2 --multiple origin second 2>/dev/null
+git fetch -j2 --multiple origin second 2>/dev/null; sort -o .git/FETCH_HEAD .git/FETCH_HEAD
 git fetch --jobs=1 both
 git -c fetch.all=true fetch
 git -c fetch.all=true fetch --no-all
@@ -202,6 +202,9 @@ git fetch --negotiation-include=none
 git fetch --negotiate-only origin
 git fetch --negotiate-only --negotiation-tip=main origin
 git fetch --negotiate-only --negotiation-tip=main --negotiation-tip=side origin
+git fetch --negotiate-only --negotiation-tip=side --negotiation-tip=main origin
+git fetch --negotiate-only $(git -C ../up rev-list --all | sed 's/^/--negotiation-tip=/' | while read o; do git cat-file -e ${o#*=} 2>/dev/null && echo $o; done) origin
+for i in 1 2 3 4 5 6 7 8 9; do git commit-tree -m $i -p main main^{tree}; done >c; git push -q origin $(sed 's|.*|&:refs/heads/&|' c); git fetch --negotiate-only $(sed 's|^|--negotiation-tip=|' c) origin
 git -c protocol.version=0 fetch --negotiate-only --negotiation-tip=main origin
 git fetch --negotiate-only --recurse-submodules --negotiation-tip=main origin
 git fetch -o one origin

@@ -224,7 +224,7 @@ impl FetchPack {
         let mut got_ready = false;
 
         // Send unconditional haves from --negotiation-include
-        for oid in oids_to_set(args.negotiation_include_tips.as_ref()) {
+        for oid in khash_order(&existing_oids(args.negotiation_include_tips.as_ref())) {
             packet_buf_write(&mut req_buf, format_args!("have {oid}\n"));
             print_verbose!(args, "have {}", oid);
             count += 1;
