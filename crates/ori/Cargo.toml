@@ -10,6 +10,18 @@ license.workspace = true
 name = "git"
 path = "src/main.rs"
 
+[[bin]]
+name = "git-merge-octopus"
+path = "src/merge_octopus.rs"
+
+[[bin]]
+name = "git-merge-one-file"
+path = "src/merge_one_file.rs"
+
+[[bin]]
+name = "git-merge-resolve"
+path = "src/merge_resolve.rs"
+
 [dependencies]
 gitcore = { path = "../gitcore" }
 

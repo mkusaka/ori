@@ -1,0 +1,181 @@
+git rebase -h
+git rebase
+git rebase missing
+git rebase main missing
+git rebase --onto missing main
+git rebase --continue
+git rebase --abort
+git rebase --quit
+git rebase --skip
+git rebase --edit-todo
+git rebase --show-current-patch
+git rebase --bogus
+git rebase --continue --skip
+git rebase --continue main
+git rebase --root --fork-point main
+git rebase --keep-base --onto main main
+git rebase --keep-base --root
+git rebase --whitespace=bogus main
+git rebase --empty=bogus main
+git rebase --rebase-merges=bogus main
+git rebase --strategy=missing main clean
+git rebase -Xbogus main clean
+git rebase --apply -i main
+git rebase --apply --exec true main
+git rebase --exec '' main
+git rebase main clean; echo "= $?"; git log --graph --format='%h %s' --all; git status; git reflog -8; git reflog clean; git rev-parse ORIG_HEAD
+git rebase main clean -q; git log -3 --format=fuller; ls -A .git
+git rebase -v main clean; git log -3 --format=%h
+git rebase --stat main clean
+git rebase -n main clean
+git rebase main; git rebase main main; git rebase base; git reflog -3
+git rebase clean clean; git rebase --no-ff base clean; git log -3 --format=%h
+git rebase --force-rebase base clean; git log -3 --format='%h %s'
+git rebase main clean~0; git status; git log -3 --format='%h %s'; git reflog -6
+git rebase --onto t2 clean~2 clean; git log --format='%h %s' -6
+git rebase --onto main...topic clean~2 clean; git log --format='%h %s'
+git rebase --keep-base main clean; git log --format='%h %s'
+git rebase --keep-base -r main clean; git log --format='%h %s'
+git rebase --root clean; git log --format='%h %s'
+git rebase --root --onto rootless clean; git log --format='%h %s'
+git rebase --root --onto rootless --apply clean; git log --format='%h %s'
+git rebase --root -f clean; git log --format='%h %s'
+git rebase --signoff main clean; git log -3
+git rebase --committer-date-is-author-date main clean; git log -3 --format=fuller
+git rebase --reset-author-date main clean; git log -3 --format='%an %s %ad' | sed "s/$(date +%Y)/this year/; s/ [A-Z][a-z][a-z] [A-Z][a-z][a-z] .* this/ this/"; cd .. && rm -r repo
+git rebase --ignore-date --committer-date-is-author-date main clean; git log -3 --format='%an %s %ad' | sed "s/$(date +%Y)/this year/; s/ [A-Z][a-z][a-z] [A-Z][a-z][a-z] .* this/ this/"; cd .. && rm -r repo
+git rebase --trailer 'Reviewed-by: X' main clean; git log -3
+git rebase main topic; echo "= $?"; git status; git diff; git ls-files -s; ls -A .git .git/rebase-merge; for f in .git/rebase-merge/*; do echo "- $f"; cat "$f"; done
+git rebase main topic; git rebase --show-current-patch; git rebase --abort; git status; git log -1 --format=%h; git reflog -4; ls -A .git
+git rebase main topic; git rebase --quit; git status; ls -A .git; git reflog -3
+git rebase main topic; echo x >letters; git add letters; git rebase --continue; git status; git log --format='%h %s' -8; git reflog -9; git reflog topic
+git rebase main topic; echo x >letters; git add letters; EDITOR=./edit git rebase --continue; git log --format=%B -5
+git rebase main topic; git rebase --skip; git status; git log --format='%h %s' -8
+git rebase main topic; git rebase --continue; git status -s
+git rebase main topic; echo x >letters; git add letters; git commit -q -m 'by hand'; git rebase --continue; git log --format='%h %s' -8
+git rebase main topic; git checkout -q --ours letters; git add letters; git rebase --continue; git log --format='%h %s' -8
+git rebase main topic; git rebase main; git rebase -i main; git status -s
+git rebase main topic; git commit --amend
+git rebase --empty=keep main topic; git checkout -q --theirs letters; git add letters; git rebase --continue; git log --format='%h %s' -8
+git rebase --empty=drop main topic; git checkout -q --theirs letters; git add letters; git rebase --continue; git log --format='%h %s' -8
+git rebase --empty=stop main topic; git status; git rebase --skip; git status
+git rebase --empty=stop --no-keep-empty main topic; git rebase --continue
+git rebase --reapply-cherry-picks main topic; git status
+git rebase --reapply-cherry-picks --empty=keep -Xtheirs main topic; git log --format='%h %s' -8
+git rebase --no-reapply-cherry-picks -Xtheirs main topic; git log --format='%h %s' -8
+git rebase --no-keep-empty -Xtheirs main topic; git log --format='%h %s' -8
+git rebase -Xours main topic; git log --format='%h %s' -8; cat letters
+git rebase -s ours main topic; git log --format='%h %s' -8
+git rebase -s resolve main clean; git log --format='%h %s' -4
+git rebase --apply main clean; echo "= $?"; git log -3 --format=fuller; git reflog -6; git status; ls -A .git
+git rebase --apply -q main clean; git log -3 --format=%h
+git rebase --apply main topic; git status; ls -A .git .git/rebase-apply; git rebase --show-current-patch; git rebase --abort; git status -s; git log -1 --format=%h; git reflog -4
+git rebase --apply main topic; echo x >letters; git add letters; git rebase --continue; git status; git log --format='%h %s' -8
+git rebase --apply main topic; git rebase --skip; git log --format='%h %s' -8
+git rebase --apply main topic; git rebase --quit; git status; ls -A .git
+git rebase --apply main topic; git rebase --edit-todo; git rebase -i main
+git rebase --whitespace=fix main clean; git log --format='%h %s' -4
+git rebase -C1 main clean; git log --format='%h %s' -4
+git rebase --apply --signoff main clean; git log -3
+git rebase --ignore-whitespace main clean; git log --format='%h %s' -4
+git -c rebase.backend=apply rebase main clean; git reflog -4
+git -c rebase.backend=bogus rebase main clean
+git -c rebase.stat=true rebase main clean
+git -c rebase.forkPoint=false rebase main clean
+git checkout -q clean; echo dirty >>letters; git rebase main; git status -s
+git checkout -q clean; echo dirty >>numbers; git add numbers; git rebase main; git status -s
+git checkout -q clean; echo dirty >>dir/file; git rebase --autostash main; echo "= $?"; git status -s; git stash list; ls -A .git
+git checkout -q clean; echo dirty >>dir/file; git -c rebase.autoStash=true rebase --apply main; git status -s; git stash list; ls -A .git
+git checkout -q clean; echo dirty >>letters; git rebase --autostash main; git status; git stash list
+git checkout -q topic; echo dirty >>numbers; git rebase --autostash main; git status -s; cat .git/rebase-merge/autostash; git rebase --abort; git status -s; git stash list
+git checkout -q topic; echo dirty >>numbers; git rebase --autostash main; git rebase --quit; git status -s; git stash list
+git checkout -q clean; echo untracked >numbers2; git rebase main; git status -s
+git checkout -q clean; mkdir -p dir; echo untracked >dir/other; git rebase main; git status
+git checkout -q clean; git branch --set-upstream-to=main; git rebase; git log -4 --format='%h %s'; git rebase --fork-point; git rebase --no-fork-point
+git checkout -q --detach; git rebase
+git rebase -i -h
+GIT_SEQUENCE_EDITOR=./todo git rebase -i base clean; git log -3 --format=%h
+GIT_SEQUENCE_EDITOR=./todo git rebase -i main clean; git log -3 --format=%h
+GIT_SEQUENCE_EDITOR=false git rebase -i main clean; echo "= $?"; git status; ls -A .git
+GIT_SEQUENCE_EDITOR=./set TODO= git rebase -i main clean; echo "= $?"; git status; git reflog -3
+GIT_SEQUENCE_EDITOR=./set TODO='noop\n' git rebase -i main clean; git log -3 --format='%h %s'
+GIT_SEQUENCE_EDITOR=./todo git -c rebase.abbreviateCommands=true rebase -i base clean
+GIT_SEQUENCE_EDITOR=./todo git -c rebase.instructionFormat='%s (%an)' rebase -i base clean
+GIT_SEQUENCE_EDITOR=./todo git -c rebase.missingCommitsCheck=error rebase -i base clean
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean\n' git -c rebase.missingCommitsCheck=error rebase -i base clean; git status; git rebase --edit-todo; git rebase --continue
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean\n' git -c rebase.missingCommitsCheck=warn rebase -i base clean; git log --format='%h %s'
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean\n' git -c rebase.missingCommitsCheck=bogus rebase -i base clean; git log --format='%h %s'
+GIT_SEQUENCE_EDITOR=./set TODO='bogus clean\npick missing\npick\nexec\nfixup clean\n' git rebase -i base clean; echo "= $?"; git status; GIT_SEQUENCE_EDITOR=./todo git rebase --edit-todo; git rebase --continue; git rebase --abort
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nedit clean~1\npick clean\n' git rebase -i base clean; git status; ls -A .git/rebase-merge; echo more >>two; git add two; git rebase --continue; git log --stat --format='%h %s'
+GIT_SEQUENCE_EDITOR=./set TODO='edit clean~2\npick clean\n' git rebase -i base clean; git commit -q --amend -m 'amended'; git rebase --continue; git log --format='%h %s'
+GIT_SEQUENCE_EDITOR=./set TODO='edit clean~2\npick clean\n' git rebase -i base clean; echo more >>one; git rebase --continue; git status -s
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nbreak\npick clean\n' git rebase -i base clean; git status; git rebase --continue; git log --format='%h %s'
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nreword clean~1\nreword clean\n' EDITOR=./edit git rebase -i base clean; git log --format='%h %B'
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nreword clean~1\npick clean\n' EDITOR=false git rebase -i base clean; git status; EDITOR=: git rebase --continue; git log --format='%h %s'
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nsquash clean~1\nsquash clean\n' EDITOR=./edit git rebase -i base clean; git log --format='%h %B'
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nfixup clean~1\nfixup clean\n' EDITOR=./edit git rebase -i base clean; git log --format='%h %B'
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nfixup -C clean~1\nfixup clean\n' EDITOR=./edit git rebase -i base clean; git log --format='%h %B'
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nfixup -c clean~1\nsquash clean\n' EDITOR=./edit git rebase -i base clean; git log --format='%h %B'
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nsquash clean~1\nbreak\nsquash clean\n' EDITOR=./edit git rebase -i base clean; git rebase --continue; git log --format='%h %B'
+GIT_SEQUENCE_EDITOR=./set TODO='squash clean~2\n' git rebase -i base clean; git rebase --abort
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean\ndrop clean~1\npick clean~2\n' git rebase -i base clean; git log --format='%h %s'
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nexec echo run; git log -1 --format=%%s\npick clean\n' git rebase -i base clean; git log --format='%h %s'
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nexec false\npick clean\n' git rebase -i base clean; echo "= $?"; git status; git rebase --continue; git log --format='%h %s'
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nexec echo d >>one; false\npick clean\n' git rebase -i base clean; git status -s; git rebase --abort; git status -s
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nexec echo d >>one\npick clean\n' git rebase -i base clean; git status -s
+GIT_SEQUENCE_EDITOR=./set TODO='label onto\npick clean~2\nlabel a\nreset onto\npick side\nmerge -C withmerge~1 a # x\nmerge a # nothing\n' git rebase -i base clean; git log --graph --format='%h %s%d'; git for-each-ref refs/rewritten
+GIT_SEQUENCE_EDITOR=./set TODO='label onto\npick clean~2\nlabel a\nreset onto\npick side\nmerge -c withmerge~1 a # x\nmerge a side # none\n' EDITOR=./edit git rebase -i base clean; git log --graph --format='%h %s%d'
+GIT_SEQUENCE_EDITOR=./set TODO='reset missing\n' git rebase -i base clean; git status; git rebase --abort
+GIT_SEQUENCE_EDITOR=./set TODO='merge -C withmerge~1 missing\n' git rebase -i base clean; git rebase --abort
+GIT_SEQUENCE_EDITOR=./set TODO='label bad name\nlabel #\nupdate-ref main\n' git rebase -i base clean; git rebase --abort
+GIT_SEQUENCE_EDITOR=./set TODO='pick topic~3\n' git rebase -i main clean; git status; git rebase --abort
+GIT_SEQUENCE_EDITOR=./set TODO='merge -C withmerge~1 topic\n' git rebase -i main clean; git status; echo x >letters; git add letters; git rebase --continue; git log --graph --format='%h %s' -12
+git rebase --autosquash base fix; git log --format='%h %B'
+EDITOR=./edit git rebase --autosquash base fix; git log --format='%h %B'
+GIT_SEQUENCE_EDITOR=./todo EDITOR=./edit git rebase -i --autosquash base fix; git log --format='%h %B'
+GIT_SEQUENCE_EDITOR=./todo EDITOR=./edit git -c rebase.autoSquash=true rebase -i base fix; git log --format='%h %B'
+GIT_SEQUENCE_EDITOR=./todo EDITOR=./edit git -c rebase.autoSquash=true rebase -i --no-autosquash base fix; git log --format='%h %s'
+git rebase --exec 'echo ran' main clean; git log -3 --format=%h
+git rebase -x 'echo a' -x 'echo b' main clean; git log -3 --format=%h
+git rebase -x 'test ! -f two' main clean; git status; git rebase --skip; git status
+git rebase --reschedule-failed-exec -x 'test ! -f two' main clean; git status; cat .git/rebase-merge/git-rebase-todo; git rebase --abort
+git -c rebase.rescheduleFailedExec=true rebase -x false main clean; git status -s; cat .git/rebase-merge/git-rebase-todo
+git rebase --reschedule-failed-exec main clean
+git rebase main withmerge; git log --graph --format='%h %s' -10
+git rebase --rebase-merges main withmerge; git log --graph --format='%h %s' -10; git reflog -12
+git rebase --rebase-merges=rebase-cousins main withmerge; git log --graph --format='%h %s' -10
+GIT_SEQUENCE_EDITOR=./todo git rebase -i -r main withmerge; git log --graph --format='%h %s' -10
+GIT_SEQUENCE_EDITOR=./todo git -c rebase.rebaseMerges=true rebase -i main withmerge; git log --graph --format='%h %s' -10
+GIT_SEQUENCE_EDITOR=./todo git rebase -i -r --root withmerge; git log --graph --format='%h %s' -10
+git rebase -r --no-ff base withmerge; git log --graph --format='%h %s'
+git rebase --update-refs main stack; git log --graph --all --format='%h %s%d'; git reflog lower
+GIT_SEQUENCE_EDITOR=./todo git rebase -i --update-refs main stack; git log -5 --format='%h %s%d'
+GIT_SEQUENCE_EDITOR=./todo git -c rebase.updateRefs=true rebase -i main stack; git log -5 --format='%h %s%d'
+git rebase --update-refs -x false main stack; cat .git/rebase-merge/update-refs; git status; git branch -f lower; git checkout lower; git rebase --abort; git log -5 --format='%h %s%d' stack
+ln -s "$PWD/hook" .git/hooks/pre-rebase; git rebase main clean; git rebase --no-verify base; git log -3 --format=%h
+ln -s "$PWD/fail" .git/hooks/pre-rebase; git rebase main clean; echo "= $?"; git status; git rebase --no-verify main; git log -3 --format=%h
+for h in post-rewrite post-commit post-checkout post-merge prepare-commit-msg commit-msg pre-commit reference-transaction; do ln -s "$PWD/hook" .git/hooks/$h; done; git rebase main clean; git log -3 --format=%h
+for h in post-rewrite post-commit post-checkout prepare-commit-msg commit-msg pre-commit; do ln -s "$PWD/hook" .git/hooks/$h; done; EDITOR=./edit git rebase --autosquash base fix; git log -3 --format=%h
+printf '#!/bin/sh\necho "$0 $*"; cat\n' >.git/hooks/post-rewrite; chmod +x .git/hooks/post-rewrite; git rebase main topic; git rebase --skip; git rebase --apply t1 clean
+git notes add -m note clean; git -c notes.rewriteRef='refs/notes/*' rebase main clean; git log -1; git notes list
+GIT_REFLOG_ACTION=mine git rebase main clean; git reflog -6
+GIT_COMMITTER_EMAIL= git rebase main clean
+git rebase --gpg-sign=nokey main clean; git status -s
+git -c commit.gpgsign=true -c gpg.program=false rebase main clean; git status -s; git rebase --abort
+git -c commit.gpgsign=true -c gpg.program=false rebase --no-gpg-sign main clean; git log -3 --format=%h
+git worktree add -q ../wt clean; git rebase main clean; git -C ../wt rebase main; git -C ../wt log -3 --format=%h; git -C ../wt reflog -5
+git worktree add -q ../wt clean; git -C ../wt rebase -x false main; git status -s; git checkout clean; git branch -f clean main; git -C ../wt rebase --abort
+git worktree add -q ../wt middle; git rebase --update-refs main stack; git log -5 --format='%h %s%d'
+cd dir && git rebase main clean; cd .. ; git status -s; git log -3 --format=%h
+git config core.commentChar ';'; GIT_SEQUENCE_EDITOR=./todo git rebase -i main clean; git log -3 --format=%h
+git -c commit.cleanup=scissors rebase main topic; cat .git/MERGE_MSG; git rebase --abort
+git rebase --allow-empty-message main topic; git rebase --rerere-autoupdate main clean; git rebase --abort
+git config rerere.enabled true; git rebase main topic; echo x >letters; git add letters; git rebase --continue; git rebase -f main t5; git status -s
+GIT_TRACE2_EVENT=/dev/null git rebase main clean; git fsck
+git rebase --no-rebase-merges --no-update-refs --no-autostash --no-signoff --verify main clean; git log -3 --format=%h
+git bisect start -q 2>/dev/null; git rebase main clean; git status
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nmerge -C withmerge~1 base\npick clean\n' git rebase -i base clean; git status; git log --format='%h %s'
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nmerge -C withmerge~1 missing\npick clean\n' git rebase -i base clean; ls .git/*.lock; git rebase --skip; git log --format='%h %s'
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nreset missing\npick clean\n' git rebase -i base clean; ls .git/*.lock; git rebase --skip; git log --format='%h %s'
+echo untracked >numbers3; GIT_SEQUENCE_EDITOR=./set TODO='exec echo x >one\nreset clean\npick side\n' git rebase -i base clean; git status; rm -f one; git rebase --continue; git log --format='%h %s'
+git checkout -q clean; echo x >side; git rebase --onto side clean~1; echo "= $?"; git status; ls .git/*.lock; rm side; git rebase --onto side clean~1; git log --format='%h %s'

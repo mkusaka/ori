@@ -1,0 +1,152 @@
+git cherry-pick -h
+git cherry-pick
+git cherry-pick missing
+git cherry-pick t1^{tree}
+git cherry-pick base:numbers
+git cherry-pick t2; git log -2 --format=fuller; git status -s; git reflog -3
+git cherry-pick -x t2; git log -1
+git cherry-pick -x t1; git status
+git cherry-pick -x --empty=keep t1; git cat-file -p HEAD
+git cherry-pick -s t2; git log -1
+git cherry-pick -x -s t2; git cat-file -p HEAD
+git cherry-pick -s -s t2; git cherry-pick --abort
+git cherry-pick -n t2; git status; git diff --cached; ls -A .git
+git cherry-pick -n t2 t4; git status; git diff --cached --stat; ls -A .git
+echo dirty >>numbers; git cherry-pick t2; git status -s
+echo dirty >>letters; git cherry-pick t2; git status -s; git log -1
+echo staged >s; git add s; git cherry-pick t2; git status -s
+echo staged >s; git add s; git -c advice.commitBeforeMerge=false cherry-pick t2
+echo staged >s; git add s; git cherry-pick -n t2; git status -s
+git cherry-pick t3; echo "= $?"; git status; git diff; git ls-files -s; cat .git/MERGE_MSG; git rev-parse CHERRY_PICK_HEAD
+git cherry-pick t3; echo x >letters; git add letters; git cherry-pick --continue; git log -1 --format=fuller; git status
+git cherry-pick t3; echo x >letters; git add letters; EDITOR=./edit git cherry-pick --continue -e; git cat-file -p HEAD
+git cherry-pick t3; echo x >letters; git add letters; EDITOR=./edit git cherry-pick --edit --continue; git cat-file -p HEAD
+git cherry-pick t3; echo x >letters; git add letters; EDITOR=./edit git commit; git cat-file -p HEAD; git status
+git cherry-pick t3; git cherry-pick --continue; git status -s
+git cherry-pick t3; echo x >letters; git add letters; git commit -q -m 'by hand'; git cherry-pick --continue; git log -1
+git cherry-pick t3; git cherry-pick t2; git status -s
+git -c advice.mergeConflict=false cherry-pick t3
+git -c advice.resolveConflict=false cherry-pick t3; git cherry-pick t2
+GIT_CHERRY_PICK_HELP='do something' git cherry-pick t3; ls -A .git
+git -c merge.conflictStyle=diff3 cherry-pick t3; cat letters
+git -c merge.conflictStyle=zdiff3 cherry-pick t3; cat letters
+git -c commit.cleanup=scissors cherry-pick t3; cat .git/MERGE_MSG
+git cherry-pick --cleanup=scissors t3; cat .git/MERGE_MSG
+git cherry-pick --cleanup=scissors -x t3; echo x >letters; git add letters; git cherry-pick --continue; git cat-file -p HEAD
+git cherry-pick --cleanup=verbatim t2; git cat-file -p HEAD
+git cherry-pick --cleanup=nonsense t2
+git cherry-pick -X theirs t3; git show
+git cherry-pick -X ours t3; git status
+git cherry-pick -X ours --empty=drop t3; git log -1; git status
+git cherry-pick -Xnonsense t2; git log -1
+git cherry-pick --strategy=ort t2; git log -1
+git cherry-pick --strategy=recursive -X theirs t3; git log -1
+git cherry-pick --strategy=resolve t2; git log -1; git status
+git cherry-pick --strategy=resolve t3; git status
+git cherry-pick --strategy=nonsense t2; git status
+git -c pull.twohead=ort cherry-pick t2
+git -c pull.twohead=resolve cherry-pick t2; git log -1
+git cherry-pick t4; git show --stat -M; git ls-files
+git cherry-pick t1; echo "= $?"; git status; git cherry-pick --skip; git status
+git cherry-pick t1; git commit --allow-empty -m kept; git status; git log -1
+git cherry-pick --empty=stop t1; ls -A .git
+git cherry-pick --empty=drop t1; git status; git log -1
+git cherry-pick --empty=keep t1; git log -1
+git cherry-pick --empty=other t1
+git cherry-pick --empty
+git cherry-pick --keep-redundant-commits t1; git log -1
+git cherry-pick t6; echo "= $?"; git status
+git cherry-pick --allow-empty t6; git log -1
+git cherry-pick --empty=drop t6; git status
+git cherry-pick --empty=drop --allow-empty t1 t6; git log --format=%s
+git cherry-pick --allow-empty t7; echo "= $?"; git status
+git cherry-pick --allow-empty --allow-empty-message t7; git cat-file -p HEAD
+git cherry-pick t2 t5; git log --format=%s; git reflog; ls -A .git
+git cherry-pick t1..t3; echo "= $?"; git status; git log --format=%s -3; for f in .git/sequencer/*; do echo "- $f"; cat $f; done
+git cherry-pick t1..t3; echo x >letters; git add letters; git cherry-pick --continue; git log --format=%s -4; ls -A .git
+git cherry-pick t1..t5; echo x >letters; git add letters; git commit -q -m own; git cherry-pick --continue; git log --format=%s; git status; ls -A .git
+git cherry-pick t1..t5; echo x >letters; git add letters; git cherry-pick --continue; git log --stat --format=%s; ls -A .git
+git cherry-pick t1..t5; git cherry-pick --continue; ls .git/sequencer
+git cherry-pick t1..t5; git cherry-pick --quit; git status; ls -A .git
+git cherry-pick t1..t5; git cherry-pick --abort; git status; git log --format=%s -2; ls -A .git; git reflog
+git cherry-pick t1..t5; git cherry-pick --skip; git status; git log --format=%s; ls -A .git
+git cherry-pick t1..t5; git reset -q --hard; git cherry-pick --skip; git log --format=%s
+git cherry-pick t1..t5; echo x >letters; git add letters; git commit -q -m own; git cherry-pick --skip; git cherry-pick --abort; git log --format=%s -3; ls -A .git
+git cherry-pick t1..t5; git cherry-pick t5; ls .git/sequencer; git cherry-pick t4..t5
+git cherry-pick t1..t5; git revert --continue; git revert --abort; git revert --skip
+git cherry-pick t3; git revert --abort; git status -s
+git cherry-pick -x -s --strategy=ort -X patience -X ignore-space-change t1..t4; cat .git/sequencer/opts; echo x >letters; git add letters; git cherry-pick --continue; git cat-file -p HEAD
+git cherry-pick -e --cleanup=whitespace --allow-empty-message t1..t4 </dev/null; cat .git/sequencer/opts
+git cherry-pick t3; git cherry-pick --abort; git status; ls -A .git; git reflog
+git cherry-pick t3; git cherry-pick --skip; git status; ls -A .git
+git cherry-pick t3; git cherry-pick --quit; git status; ls -A .git
+git cherry-pick --continue; git cherry-pick --abort; git cherry-pick --skip; git cherry-pick --quit
+git cherry-pick --continue -x; git cherry-pick --abort -n; git cherry-pick --skip -s; git cherry-pick --quit --ff; git cherry-pick --quit -m 1
+git cherry-pick --quit --strategy=ort; git cherry-pick --quit -Xours; git cherry-pick --quit --rerere-autoupdate; git cherry-pick --quit --no-rerere-autoupdate; git cherry-pick --quit --keep-redundant-commits; git cherry-pick --quit --empty=drop
+git cherry-pick --continue --abort
+git cherry-pick --continue t2
+git cherry-pick --ff -s t2; git cherry-pick --ff -n t2; git cherry-pick --ff -x t2; git cherry-pick --ff -e t2; git cherry-pick --ff --no-edit t2
+git checkout -q base; git cherry-pick --ff t1; git reflog -2; git rev-parse HEAD t1; ls -A .git
+git checkout -q base; git cherry-pick --ff base..t5; git reflog; git rev-parse HEAD t5; git status -s
+git checkout -q base; git cherry-pick t1; git rev-parse HEAD t1
+git checkout -q base; git cherry-pick --ff t2; git log -2 --format=%s
+git checkout -q topic; git cherry-pick --ff -m 1 m1; git rev-parse HEAD m1; git status -s
+git cherry-pick m1; git status
+git cherry-pick -m 1 m1; git log -1 --stat
+git cherry-pick -m 2 m1; git status -s
+git cherry-pick -m 3 m1
+git cherry-pick -m 0 m1; git cherry-pick -m x m1; git cherry-pick -m 1x m1
+git cherry-pick -m 1 t2; git log -1 --format=%s
+git cherry-pick -m 2 t2
+git cherry-pick -m 1 --no-mainline m1
+git cherry-pick r1; git log -1 --stat
+git cherry-pick base; git status
+git cherry-pick --strategy=resolve r1; git log -1 --stat
+git checkout -q --orphan fresh; git rm -q -rf .; git cherry-pick r1; git log --stat; git reflog
+git checkout -q --orphan fresh; git rm -q -rf .; git cherry-pick --ff r1; git rev-parse HEAD r1; git reflog
+git checkout -q --orphan fresh; git rm -q -rf .; git cherry-pick t2; git status
+git checkout -q --orphan fresh; git rm -q -rf .; git cherry-pick r1 t2; git cherry-pick --abort; git status
+git checkout -q --orphan fresh; git cherry-pick t2
+git checkout -q topic; git checkout -q main; git cherry-pick -; git status -s
+git cherry-pick topic~5 topic~2; git log --format=%s -3
+git cherry-pick ..topic; git status -s; cat .git/sequencer/todo
+git cherry-pick main..main; echo "= $?"
+git cherry-pick --reverse t1..t2 t4..t5
+git cherry-pick t5 t2; git log --format=%s -3
+git cherry-pick t2 ^t2; git cherry-pick --author=Other t1..t5; git log -2 --format=%s
+git cherry-pick --grep=eighteen base..topic; git log -1 --format=%s
+echo t2 | git cherry-pick --stdin; git log -1 --format=%s
+git cherry-pick --nonsense t2
+git cherry-pick t2 -- numbers; git log -1 --format=%s
+git cherry-pick t2 -- letters
+for h in pre-commit prepare-commit-msg commit-msg post-commit post-rewrite post-checkout; do ln -s ../../hook .git/hooks/$h; done; git cherry-pick t2; git log -1 --format=%B
+for h in pre-commit prepare-commit-msg commit-msg post-commit post-rewrite; do ln -s ../../hook .git/hooks/$h; done; EDITOR=./edit git cherry-pick -e t2; git log -1 --format=%B
+for h in pre-commit prepare-commit-msg commit-msg post-commit; do ln -s ../../hook .git/hooks/$h; done; git cherry-pick t3; echo x >letters; git add letters; git cherry-pick --continue; git log -1 --format=%B
+ln -s ../../fail .git/hooks/prepare-commit-msg; git cherry-pick t2; echo "= $?"; git status
+ln -s ../../fail .git/hooks/pre-commit; git cherry-pick t2; echo "= $?"; git status -s
+ln -s ../../fail .git/hooks/commit-msg; EDITOR=: git cherry-pick -e t2; echo "= $?"; git status
+EDITOR=false git cherry-pick -e t2; echo "= $?"; git status
+EDITOR=./edit git cherry-pick -e -x t2; git cat-file -p HEAD
+EDITOR=./edit git cherry-pick -e -n t2; git status -s
+git config rerere.enabled true; git cherry-pick t3; echo x >letters; git add letters; git cherry-pick --continue; git reset -q --hard here; git cherry-pick --rerere-autoupdate t3; git status -s; cat letters
+git config rerere.enabled true; git cherry-pick t3; git rerere status; git rerere diff
+git cherry-pick --no-rerere-autoupdate t1..t3; cat .git/sequencer/opts
+git cherry-pick t1..t3; printf 'pick nonsense\n' >.git/sequencer/todo; git cherry-pick --continue; git status
+git cherry-pick t1..t3; printf 'nonsense\n' >.git/sequencer/todo; echo x >letters; git add letters; git cherry-pick --continue; git status
+git cherry-pick t1..t3; echo junk >.git/sequencer/head; git cherry-pick --abort; rm .git/sequencer/head; git cherry-pick --abort; git status -s
+git cherry-pick t1..t3; echo junk >.git/sequencer/abort-safety; git cherry-pick --abort; ls .git/sequencer
+git cherry-pick t1..t3; printf '[options]\n\tnonsense = 1\n' >.git/sequencer/opts; echo x >letters; git add letters; git cherry-pick --continue
+git cherry-pick t1..t3; printf '[options]\n\tsignoff = maybe\n' >.git/sequencer/opts; echo x >letters; git add letters; git cherry-pick --continue
+git -c i18n.commitEncoding=ISO-8859-1 cherry-pick t2; git cat-file -p HEAD
+GIT_REFLOG_ACTION='my action' git cherry-pick t2; git reflog -1
+git cherry-pick t3; GIT_REFLOG_ACTION='my action' git cherry-pick --abort; git reflog -2
+git checkout -q --detach; git cherry-pick t2 t5; git reflog -3; git status
+cd dir; git cherry-pick t2; git cherry-pick t3; git status -s
+git -c user.useConfigOnly=true cherry-pick t2; git log -1 --format=fuller
+git -c commit.gpgSign=true -c gpg.program=false cherry-pick t2; echo "= $?"; git -c commit.gpgSign=true -c gpg.program=false cherry-pick --no-gpg-sign t2; git log -1 --format=%s
+git cherry-pick -S t1..t3 --no-gpg-sign; cat .git/sequencer/opts
+touch .git/index.lock; git cherry-pick t2; git log -1 --format=%s
+touch .git/HEAD.lock; git cherry-pick t2; git status -s
+echo untracked >new; git cherry-pick t4; git status -s; cat new
+echo untracked >new; echo new >>.git/info/exclude; git cherry-pick t4; git status -s; cat new
+git worktree list; git branch -f topic2 t2; git cherry-pick topic2; git log -1 --format=%s
