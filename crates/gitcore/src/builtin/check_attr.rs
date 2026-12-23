@@ -67,11 +67,11 @@ impl CheckAttr {
         while strbuf::getdelim(&mut buf, &mut stdin(), term) {
             if !self.nul_term_line && buf.first() == Some(&b'"') {
                 match unquote_c_style(&buf) {
-                    Some((unquoted, b"")) => buf = unquoted,
-                    _ => die!("line is badly quoted"),
+                    Some((unquoted, _)) => buf = unquoted,
+                    None => die!("line is badly quoted"),
                 }
             }
-            self.check_attr(&buf);
+            self.check_attr(strbuf::until_nul(&buf));
             maybe_flush_stdout_or_die("attribute to stdout");
         }
     }

@@ -479,6 +479,7 @@ impl Remote {
         let mut buf = Vec::new();
         while strbuf::getline(&mut buf, &mut f) {
             strbuf::rtrim(&mut buf);
+            let buf = strbuf::until_nul(&buf);
             if let Some(v) = buf.strip_prefix(b"URL:") {
                 repo.remote_state.add_url_alias(self, skip_spaces(v));
             } else if let Some(v) = buf.strip_prefix(b"Push:") {
@@ -500,13 +501,14 @@ impl Remote {
         }
         self.configured_in_repo.set(true);
         self.origin.set(RemoteOrigin::Branches);
+        let buf = strbuf::until_nul(&buf);
 
         // The branches file would have URL and optionally #branch specified. The
         // default (or specified) branch is fetched and stored in the local
         // branch matching the remote name.
         let (url, frag) = match buf.iter().position(|c| *c == b'#') {
             Some(at) => (&buf[..at], buf[at + 1..].to_vec()),
-            None => (&buf[..], repo_default_branch_name(repo, false)),
+            None => (buf, repo_default_branch_name(repo, false)),
         };
         repo.remote_state.add_url_alias(self, url);
         self.fetch.borrow_mut().append(&xstrfmt!("refs/heads/{}:refs/heads/{}", b(&frag), b(self.name)));

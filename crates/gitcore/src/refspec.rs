@@ -4,6 +4,7 @@ use crate::hash::HashAlgo;
 use crate::hex::get_oid_hex;
 use crate::refs::{REFNAME_ALLOW_ONELEVEL, REFNAME_REFSPEC_PATTERN, check_refname_format, expand_ref_prefix};
 use crate::remote::RefList;
+use crate::strbuf::until_nul;
 use crate::usage::b;
 
 pub const TAG_REFSPEC: &str = "refs/tags/*:refs/tags/*";
@@ -122,6 +123,7 @@ impl Refspec {
     }
 
     pub fn append(&mut self, refspec: &[u8]) {
+        let refspec = until_nul(refspec);
         let Some(item) = RefspecItem::parse(refspec, self.hash_algo, self.fetch) else {
             die!("invalid refspec '{}'", b(refspec));
         };

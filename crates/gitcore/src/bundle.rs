@@ -3,6 +3,7 @@
 use crate::alloc::{CommitRef, ObjectRef};
 use crate::commit::SAVE_COMMIT_BUFFER;
 use crate::connected::{CheckConnectedOptions, check_connected};
+use crate::ctype::isspace;
 use crate::environment::get_log_output_encoding;
 use crate::hash::{HashAlgo, ObjectId};
 use crate::hex::parse_oid_hex;
@@ -17,7 +18,7 @@ use crate::refs::{REF_ISSYMREF, RESOLVE_REF_READING, get_main_ref_store, repo_dw
 use crate::repository::Repository;
 use crate::revision::{BOUNDARY, NO_AGE, RevInfo, SHOWN, UNINTERESTING, setup_revisions};
 use crate::run_command::{ChildProcess, run_command};
-use crate::strbuf::getwholeline_fd;
+use crate::strbuf::{self, getwholeline_fd, until_nul};
 use crate::usage::b;
 use crate::wrapper::{close, open};
 use crate::write_or_die::write_or_die;
@@ -82,7 +83,8 @@ pub fn read_bundle_header_fd(fd: i32, report_path: Option<&[u8]>) -> Option<Bund
 
     // The bundle header ends with an empty line
     while getwholeline_fd(&mut buf, fd, b'\n') && buf[0] != b'\n' {
-        let line = buf.trim_ascii_end();
+        strbuf::rtrim(&mut buf);
+        let line = until_nul(&buf);
         if let Some(capability) = line.strip_prefix(b"@")
             && version == 3
         {
@@ -99,16 +101,16 @@ pub fn read_bundle_header_fd(fd: i32, report_path: Option<&[u8]>) -> Option<Bund
         let prereq = line.strip_prefix(b"-");
         let line = prereq.unwrap_or(line);
         match parse_oid_hex(line, header.hash_algo) {
-            Some((oid, rest)) if prereq.is_some() && rest.first().is_none_or(u8::is_ascii_whitespace) => {
+            Some((oid, rest)) if prereq.is_some() && rest.first().is_none_or(|&c| isspace(c)) => {
                 header.prerequisites.push((Vec::new(), oid));
             }
-            Some((oid, [c, name @ ..])) if prereq.is_none() && c.is_ascii_whitespace() => {
+            Some((oid, [c, name @ ..])) if prereq.is_none() && isspace(*c) => {
                 header.references.push((name.to_vec(), oid));
             }
             _ => {
                 if report_path.is_some() {
                     let sign = if prereq.is_some() { "-" } else { "" };
-                    error!("unrecognized header: {}{} ({})", sign, b(line), line.len());
+                    error!("unrecognized header: {}{} ({})", sign, b(line), buf.len() - sign.len());
                 }
                 close(fd);
                 return None;
@@ -320,7 +322,8 @@ impl ShowObjects for BundlePrerequisites<'_> {
         };
         let mut buf = Vec::new();
         pretty_print_commit(&mut ctx, commit, &mut buf);
-        let subject = buf.trim_ascii();
+        strbuf::trim(&mut buf);
+        let subject = &buf[..];
 
         commit.object.set_flags(UNINTERESTING);
         add_object_array(commit.obj(), Some(subject), self.pending);

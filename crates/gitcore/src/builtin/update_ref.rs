@@ -10,7 +10,7 @@ use crate::quote::unquote_c_style;
 use crate::refs::*;
 use crate::repository::{Repository, the_repository};
 use crate::stdio::{flush_stdout, stdin};
-use crate::strbuf::getwholeline;
+use crate::strbuf::{getwholeline, until_nul};
 use crate::usage::b;
 use std::cell::{Cell, RefCell};
 
@@ -66,7 +66,7 @@ impl Input<'_> {
                 die!("unexpected character after quoted argument: {}", b(self.rest()));
             }
             self.next = next;
-            return arg;
+            return until_nul(&arg).to_vec();
         }
         let len = self.next.iter().position(|&c| c == 0 || isspace(c)).unwrap_or(self.next.len());
         let (arg, next) = self.next.split_at(len);
