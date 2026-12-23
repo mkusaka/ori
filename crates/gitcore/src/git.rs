@@ -7,8 +7,8 @@ use crate::builtin::{
     credential_store, diff, diff_files, diff_index, diff_tree, for_each_ref, fsck, fsmonitor_daemon, get_tar_commit_id,
     grep, hash_object, hook, index_pack, init_db, interpret_trailers, log, ls_files, ls_tree, mailinfo, mailsplit,
     merge_base, mktag, mktree, multi_pack_index, name_rev, notes, pack_objects, pack_redundant, pack_refs, patch_id,
-    prune, prune_packed, read_tree, reflog, refs, replace, rev_list, rev_parse, shortlog, show_index, show_ref,
-    stripspace, symbolic_ref, tag, unpack_file, unpack_objects, update_index, update_ref, update_server_info,
+    prune, prune_packed, read_tree, receive_pack, reflog, refs, replace, rev_list, rev_parse, shortlog, show_index,
+    show_ref, stripspace, symbolic_ref, tag, unpack_file, unpack_objects, update_index, update_ref, update_server_info,
     upload_pack, url_parse, var, verify_commit, verify_pack, verify_tag, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
@@ -491,7 +491,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("range-diff", None, RUN_SETUP | USE_PAGER),
     cmd("read-tree", Some(read_tree::cmd_read_tree), RUN_SETUP),
     cmd("rebase", None, RUN_SETUP | NEED_WORK_TREE),
-    cmd("receive-pack", None, 0),
+    cmd("receive-pack", Some(receive_pack::cmd_receive_pack), 0),
     cmd("reflog", Some(reflog::cmd_reflog), RUN_SETUP),
     cmd("refs", Some(refs::cmd_refs), RUN_SETUP),
     cmd("remote", None, RUN_SETUP),

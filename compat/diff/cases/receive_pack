@@ -1,0 +1,191 @@
+git receive-pack
+git receive-pack -h
+git receive-pack --bogus srv
+git receive-pack a b
+git receive-pack missing
+git receive-pack srv </dev/null
+printf 0000 | git receive-pack srv
+printf 0000 | git receive-pack void
+printf 0000 | git receive-pack shallow
+printf 0000 | git receive-pack --stateless-rpc srv
+git receive-pack --advertise-refs srv
+git receive-pack --http-backend-info-refs srv
+GIT_PROTOCOL=version=1 git receive-pack --advertise-refs srv
+printf 0000 | GIT_PROTOCOL=version=1 git receive-pack srv
+printf 0000 | GIT_PROTOCOL=version=1 git receive-pack --stateless-rpc srv
+GIT_PROTOCOL=version=2 git receive-pack --advertise-refs srv
+GIT_NAMESPACE=ns git receive-pack --advertise-refs srv
+git -C srv config receive.hideRefs refs/hidden; git receive-pack --advertise-refs srv
+git -C srv config transfer.hideRefs refs/heads; git -C srv config --add transfer.hideRefs '!refs/heads/side'; git receive-pack --advertise-refs srv
+git -C srv config receive.advertiseAtomic false; git -C srv config receive.advertisePushOptions true; git -C srv config repack.useDeltaBaseOffset false; git receive-pack --advertise-refs srv
+git -C srv config transfer.advertiseSID true; git receive-pack --advertise-refs srv | tr '\0' ' ' | sed 's/session-id=[^ ]*/sid/'
+git -C srv config receive.certNonceSeed seed; git receive-pack --advertise-refs srv | tr '\0' ' ' | sed 's/push-cert=[^ ]*/cert/'
+echo "$PWD/cli/.git/objects" >srv/.git/objects/info/alternates; git receive-pack --advertise-refs srv
+echo "$PWD/cli/.git/objects" >srv/.git/objects/info/alternates; git -C srv config core.alternateRefsPrefixes refs/tags; git receive-pack --advertise-refs srv
+git -C srv config receive.unpackLimit x; git receive-pack --advertise-refs srv
+git -C srv config receive.denyCurrentBranch x; git receive-pack --advertise-refs srv
+git -C srv config receive.maxInputSize x; git receive-pack --advertise-refs srv
+printf '[receive]\n\tprocReceiveRefs\n' >>srv/.git/config; git receive-pack --advertise-refs srv
+printf '[receive "fsck"]\n\tskipList\n' >>srv/.git/config; git receive-pack --advertise-refs srv
+printf '[receive "fsck"]\n\tmissingEmail\n' >>srv/.git/config; git receive-pack --advertise-refs srv
+. ./lib; push bare new "" "$(up heads/main main new)"
+. ./lib; push bare new "$sb" "$(up heads/main main new)"
+. ./lib; push bare thin "$sb" "$(up heads/main main new)"
+. ./lib; opt=; push bare new "$sb" "$(up heads/main main new)"
+. ./lib; opt=--skip-connectivity-check; push bare new "$sb" "$(up heads/main main new)"
+. ./lib; opt=-q; push bare new "$sb" "$(up heads/main main new)"
+. ./lib; { cap "$(up heads/main main new)" "report-status object-format=$algo"; p 0000; cat pack.new; } | git receive-pack --stateless-rpc bare
+. ./lib; { cap "$(up heads/main main new)" "object-format=$algo"; p 0000; cat pack.new; } | git receive-pack --stateless-rpc bare
+. ./lib; { p "$(up heads/main main new)" 0000; cat pack.new; } | git receive-pack --stateless-rpc bare
+. ./lib; { cap "$(up heads/main main new)" "report-status object-format=sha9"; p 0000; cat pack.new; } | git receive-pack --stateless-rpc bare
+. ./lib; push bare all "$sb" "$(up heads/main main new)" "$(up heads/n 0 fork)" "$(up tags/v2 0 v2)" "$(up heads/gone side 0)"
+. ./lib; push bare all "$sb atomic" "$(up heads/main main new)" "$(up heads/n 0 fork)" "$(up tags/v2 0 v2)" "$(up heads/gone side 0)"
+. ./lib; git -C bare config core.logAllRefUpdates true; push bare all "$sb" "$(up heads/main main new)" "$(up heads/n 0 fork)"; cat bare/logs/refs/heads/main
+. ./lib; git -C bare config receive.unpackLimit 1; push bare new "$sb" "$(up heads/main main new)"
+. ./lib; git -C bare config transfer.unpackLimit 1; push bare thin "$sb" "$(up heads/main main new)"
+. ./lib; git -C bare config receive.autogc true; push bare new "$sb" "$(up heads/main main new)"
+. ./lib; git -C bare config receive.updateServerInfo true; push bare new "$sb" "$(up heads/main main new)"
+. ./lib; GIT_NAMESPACE=ns push bare new "$sb" "$(up heads/main 0 new)"
+. ./lib; push void all "$sb" "$(up heads/main 0 new)"
+. ./lib; p 0000 | git receive-pack --stateless-rpc bare
+. ./lib; push bare empty "$sb" "$(up heads/n 0 main)"
+. ./lib; push bare new "$sb" "$(up heads/main side new)"
+. ./lib; push bare new "$sb atomic" "$(up heads/main side new)" "$(up heads/n 0 new)"
+. ./lib; push bare new "$sb" "$(up heads/main side new)" "$(up heads/n 0 new)"
+. ./lib; push bare new "$sb" "$(up heads/n main new)"
+. ./lib; push bare new "$sb" "$(up heads/main 0 new)"
+. ./lib; push bare new "$sb" "$(up heads/main/x 0 new)" "$(up heads/n 0 new)"
+. ./lib; push bare new "$sb atomic" "$(up heads/main/x 0 new)" "$(up heads/n 0 new)"
+. ./lib; push bare new "$sb" "$(up heads/n 0 new)" "$(up heads/n 0 new)"
+. ./lib; push bare new "$sb atomic" "$(up heads/n 0 new)" "$(up heads/n 0 new)"
+. ./lib; push bare new "$sb" "$(up heads/a..b 0 new)" "$(up heads/n 0 new)"
+. ./lib; push bare new "$sb" "$(o 0) $(o new) funny" "$(o 0) $(o new) HEAD"
+. ./lib; push bare new "$sb" "$(up heads/n 0 tree)"
+. ./lib; push bare new "$sb" "$(up tags/n 0 tree)"
+. ./lib; push bare new "$sb" "$(up heads/n 0 root)" "$(up heads/m 0 new)"
+. ./lib; push bare new "$sb atomic" "$(up heads/n 0 root)" "$(up heads/m 0 new)"
+. ./lib; push bare missing "$sb" "$(up heads/main main new)"
+. ./lib; push bare missing "$sb" "$(up heads/main main new)" "$(up heads/m 0 side)"
+. ./lib; push bare missing "$sb atomic" "$(up heads/main main new)" "$(up heads/m 0 side)"
+. ./lib; opt=--skip-connectivity-check; push bare missing "$sb" "$(up heads/main main new)"
+. ./lib; push bare cut "$sb" "$(up heads/main main new)"
+. ./lib; push bare cut "" "$(up heads/main main new)"
+. ./lib; push bare junk "$sb" "$(up heads/main main new)" "$(up heads/gone side 0)"
+. ./lib; git -C bare config receive.unpackLimit 1; push bare cut "$sb" "$(up heads/main main new)"
+. ./lib; git -C bare config receive.unpackLimit 1; push bare junk "$sb atomic" "$(up heads/main main new)" "$(up heads/gone side 0)"
+. ./lib; echo no >pack.no; push bare no "$sb" "$(up heads/main main new)"
+. ./lib; : >pack.no; push bare no "$sb" "$(up heads/main main new)"
+. ./lib; printf 'PACK\0\0\0\011\0\0\0\001' >pack.no; push bare no "$sb" "$(up heads/main main new)"
+. ./lib; git -C bare config receive.maxInputSize 100; push bare new "$sb" "$(up heads/main main new)"
+. ./lib; git -C bare config receive.maxInputSize 100; git -C bare config receive.unpackLimit 1; push bare new "$sb" "$(up heads/main main new)"
+. ./lib; push bare bad "$sb" "$(up heads/n 0 bad)"
+. ./lib; git -C bare config receive.fsckObjects true; push bare bad "$sb" "$(up heads/n 0 bad)"
+. ./lib; git -C bare config transfer.fsckObjects true; git -C bare config receive.unpackLimit 1; push bare bad "$sb" "$(up heads/n 0 bad)"
+. ./lib; git -C bare config receive.fsckObjects true; git -C bare config receive.fsck.missingEmail ignore; git -C bare config receive.fsck.badDate warn; git -C bare config receive.fsck.missingSpaceBeforeEmail warn; push bare bad "$sb" "$(up heads/n 0 bad)"
+. ./lib; git -C bare config receive.fsckObjects true; git -C bare config receive.fsck.skipList "$PWD/oid.bad"; push bare bad "$sb" "$(up heads/n 0 bad)"
+. ./lib; git -C bare config receive.fsckObjects true; git -C bare config receive.fsck.bogus warn; push bare bad "$sb" "$(up heads/n 0 bad)"
+. ./lib; push bare new "$sb" "$(up heads/gone side 0)"
+. ./lib; p "$(up heads/gone side 0)" 0000 | git receive-pack --stateless-rpc bare
+. ./lib; push bare no "$sb delete-refs" "$(up heads/gone side 0)" "$(up tags/v1 v1 0)" "$(up heads/none side 0)" "$(up heads/none2 0 0)" 2>/dev/null
+. ./lib; push bare no "$sb atomic" "$(up heads/gone side 0)" "$(up heads/none side 0)" 2>/dev/null
+. ./lib; push bare no "$sb atomic" "$(up heads/gone main 0)" "$(up tags/v1 v1 0)" 2>/dev/null
+. ./lib; git -C bare config receive.denyDeletes true; push bare no "$sb" "$(up heads/gone side 0)" "$(up tags/v1 v1 0)" 2>/dev/null
+. ./lib; git -C bare config receive.denyDeletes true; push bare all "$sb atomic" "$(up heads/n 0 fork)" "$(up heads/gone side 0)"
+. ./lib; push bare all "$sb" "$(up heads/main main fork)"
+. ./lib; git -C bare config receive.denyNonFastForwards true; push bare all "$sb" "$(up heads/main main fork)" "$(up heads/gone side new)"
+. ./lib; git -C bare config receive.denyNonFastForwards true; push bare all "$sb atomic" "$(up heads/main main fork)" "$(up heads/gone side new)"
+. ./lib; git -C bare config receive.hideRefs refs/hidden; push bare new "$sb" "$(up hidden/h side new)" "$(up hidden/n 0 new)" "$(up hidden/h side 0)" "$(up heads/n 0 new)"
+. ./lib; push bare new "$sb" "$(up heads/dangling 0 new)" "$(up heads/n 0 new)"
+. ./lib; git -C bare symbolic-ref refs/heads/alias refs/heads/side; push bare new "$sb" "$(up heads/alias side new)" "$(up heads/side side new)"
+. ./lib; git -C bare symbolic-ref refs/heads/alias refs/heads/side; push bare new "$sb" "$(up heads/alias side new)" "$(up heads/side side mid)"
+. ./lib; git -C bare symbolic-ref refs/heads/alias refs/heads/side; push bare new "$sb atomic" "$(up heads/alias side new)" "$(up heads/side side mid)" "$(up heads/n 0 new)"
+. ./lib; git -C bare symbolic-ref refs/heads/alias refs/heads/side; push bare new "$sb" "$(up heads/alias side new)"
+. ./lib; git -C bare symbolic-ref refs/heads/alias refs/other/none; push bare new "$sb" "$(up heads/alias side new)"
+. ./lib; git -C bare symbolic-ref refs/heads/alias refs/heads/side; push bare no "$sb" "$(up heads/alias side 0)" 2>/dev/null
+. ./lib; push srv new "$sb" "$(up heads/main main new)"
+. ./lib; push srv new "" "$(up heads/main main new)" "$(up heads/side side new)"
+. ./lib; push srv new "$sb atomic" "$(up heads/main main new)" "$(up heads/side side new)"
+. ./lib; git -C srv config receive.denyCurrentBranch refuse; push srv new "$sb" "$(up heads/main main new)"
+. ./lib; git -C srv config receive.denyCurrentBranch warn; push srv new "$sb" "$(up heads/main main new)"
+. ./lib; git -C srv config receive.denyCurrentBranch ignore; push srv new "$sb" "$(up heads/main main new)"
+. ./lib; git -C srv config receive.denyCurrentBranch false; push srv new "$sb" "$(up heads/main main new)"
+. ./lib; push srv no "$sb" "$(up heads/main main 0)" 2>/dev/null
+. ./lib; for i in refuse warn ignore; do git -C srv config receive.denyDeleteCurrent $i; push srv no "$sb" "$(up heads/main main 0)" 2>/dev/null; done
+. ./lib; git -C srv config receive.denyCurrentBranch updateInstead; push srv new "$sb" "$(up heads/main main new)"; git -C srv status --short
+. ./lib; git -C srv config receive.denyCurrentBranch updateInstead; echo x >>srv/top; push srv new "$sb" "$(up heads/main main new)"
+. ./lib; git -C srv config receive.denyCurrentBranch updateInstead; echo x >>srv/top; git -C srv update-index top; push srv new "$sb" "$(up heads/main main new)"
+. ./lib; git -C srv config receive.denyCurrentBranch updateInstead; echo x >srv/new; push srv new "$sb" "$(up heads/main main new)"
+. ./lib; git -C srv config receive.denyCurrentBranch updateInstead; touch -t 200001010000 srv/top; push srv new "$sb" "$(up heads/main main new)"
+. ./lib; git -C srv config receive.denyCurrentBranch updateInstead; push srv no "$sb" "$(up heads/main main 0)" 2>/dev/null
+. ./lib; git -C unborn config receive.denyCurrentBranch updateInstead; push unborn all "$sb" "$(up heads/main 0 new)"
+. ./lib; git -C unborn config receive.denyCurrentBranch updateInstead; echo x >unborn/new; push unborn all "$sb" "$(up heads/main 0 new)"
+. ./lib; git -C srv config receive.denyCurrentBranch updateInstead; echo 'echo "$@"; pwd; env | grep ^GIT_ | grep -Ev "QUARANTINE|EXEC|TEMPLATE|TEXTDOMAIN" | sort; git update-index -q --refresh; git read-tree -u -m HEAD "$1"' | hook srv push-to-checkout; push srv new "$sb" "$(up heads/main main new)"
+. ./lib; git -C srv config receive.denyCurrentBranch updateInstead; echo 'echo no; exit 1' | hook srv push-to-checkout; push srv new "$sb" "$(up heads/main main new)" "$(up heads/n 0 new)"
+. ./lib; git -C srv config core.worktree "$PWD/gone"; push srv new "$sb" "$(up heads/main main new)"
+. ./lib; push wts new "$sb" "$(up heads/side side new)"
+. ./lib; git -C wts config receive.denyCurrentBranch updateInstead; push wts new "$sb" "$(up heads/side side new)"
+. ./lib; push wts no "$sb" "$(up heads/side side 0)" 2>/dev/null
+. ./lib; for i in pre-receive update post-receive post-update; do echo "echo $i \"\$@\"; echo err >&2; test $i = update || test $i = post-update || cat" | hook bare $i; done; push bare all "$sb" "$(up heads/main main new)" "$(up heads/n 0 fork)" "$(up heads/gone side 0)"
+. ./lib; for i in pre-receive update post-receive post-update; do echo "echo $i \"\$@\"; echo err >&2; test $i = update || test $i = post-update || cat" | hook bare $i; done; push bare all "" "$(up heads/main main new)" "$(up heads/n 0 fork)" "$(up heads/gone side 0)"
+. ./lib; for i in pre-receive update post-receive post-update; do echo "echo $i \"\$@\"; echo err >&2; test $i = update || test $i = post-update || cat" | hook bare $i; done; push bare all "$sb atomic" "$(up heads/main main new)" "$(up heads/n 0 fork)" "$(up heads/gone main 0)"
+. ./lib; echo 'echo no; exit 1' | hook bare pre-receive; push bare new "$sb" "$(up heads/main main new)" "$(up heads/n 0 new)"
+. ./lib; echo 'echo no; exit 1' | hook bare pre-receive; git -C bare config receive.unpackLimit 1; push bare new "" "$(up heads/main main new)" "$(up heads/n 0 new)"
+. ./lib; echo 'echo no; exit 1' | hook bare pre-receive; push bare new "$sb atomic" "$(up heads/main main new)" "$(up heads/n 0 new)"
+. ./lib; echo 'kill -9 $$' | hook bare pre-receive; push bare new "$sb" "$(up heads/main main new)"
+. ./lib; echo 'exec <&-; sleep 1; exit 0' | hook bare pre-receive; push bare new "$sb" "$(up heads/main main new)"
+. ./lib; echo 'case $1 in */main) echo no; exit 3;; esac' | hook bare update; push bare new "$sb" "$(up heads/main main new)" "$(up heads/n 0 new)"
+. ./lib; echo 'case $1 in */main) echo no; exit 3;; esac' | hook bare update; push bare new "$sb atomic" "$(up heads/n 0 new)" "$(up heads/main main new)" "$(up heads/m 0 new)"
+. ./lib; echo 'case $1 in */main) echo no; exit 3;; esac' | hook bare update; push bare new "" "$(up heads/main main new)"
+. ./lib; echo 'echo no; exit 1' | hook bare post-receive; echo 'echo "$@"; exit 1' | hook bare post-update; push bare new "$sb" "$(up heads/main main new)" "$(up heads/n 0 new)"
+. ./lib; echo 'git update-ref refs/heads/inner HEAD; echo $?' | hook bare pre-receive; push bare new "$sb" "$(up heads/main main new)"
+. ./lib; echo 'read a b c; git cat-file -p $b; test -n "$GIT_QUARANTINE_PATH" && ls "$GIT_QUARANTINE_PATH" | wc -l' | hook bare pre-receive; push bare new "$sb" "$(up heads/main main new)"
+. ./lib; echo 'echo "$1"; cat; test "$1" = prepared && exit 1; exit 0' | hook bare reference-transaction; push bare new "$sb" "$(up heads/main main new)" "$(up heads/n 0 new)"
+. ./lib; echo 'echo "$1"; cat; test "$1" = prepared && exit 1; exit 0' | hook bare reference-transaction; push bare new "$sb atomic" "$(up heads/main main new)" "$(up heads/n 0 new)"
+. ./lib; echo 'echo "$1"; cat' | hook bare reference-transaction; push bare new "$sb" "$(up heads/main main new)" "$(up heads/gone side 0)"
+. ./lib; echo 'echo "$@"; cat' | hook bare receive-report; push bare new "$sb" "$(up heads/main main new)" "$(up heads/n side new)"
+. ./lib; echo 'echo "$@"; cat; exit 1' | hook bare receive-report; push bare new "$sb" "$(up heads/main main new)" "$(up heads/n side new)"
+. ./lib; echo 'echo "$@"; cat; exit 1' | hook bare receive-report; push bare new "" "$(up heads/main main new)"
+. ./lib; echo 'echo "$@"; cat' | hook bare receive-report; push bare cut "$sb" "$(up heads/main main new)"
+. ./lib; git -C bare config receive.advertisePushOptions true; echo 'env | grep ^GIT_PUSH | sort' | hook bare pre-receive; echo 'env | grep ^GIT_PUSH | sort' | hook bare post-receive; { cap "$(up heads/main main new)" "report-status push-options object-format=$algo"; p 0000 a 'b c=d' '' 0000; cat pack.new; } | git receive-pack --stateless-rpc bare
+. ./lib; git -C bare config receive.advertisePushOptions true; echo 'env | grep ^GIT_PUSH | sort' | hook bare pre-receive; { cap "$(up heads/main main new)" "report-status push-options object-format=$algo"; p 0000 0000; cat pack.new; } | git receive-pack --stateless-rpc bare
+. ./lib; { cap "$(up heads/main main new)" "report-status push-options object-format=$algo"; p 0000; cat pack.new; } | git receive-pack --stateless-rpc bare
+. ./lib; git -C bare config receive.procReceiveRefs refs/for; push bare new "$sb" "$(up for/main 0 new)" "$(up heads/n 0 new)"
+. ./lib; git -C bare config receive.procReceiveRefs refs/for; push bare new "$sb atomic" "$(up for/main 0 new)" "$(up heads/n 0 new)"
+. ./lib; proc bare 'ok refs/for/main'; push bare new "$sb" "$(up for/main 0 new)" "$(up heads/n 0 new)"
+. ./lib; proc bare 'ok refs/for/main'; push bare new "$sb atomic" "$(up for/main 0 new)" "$(up heads/n 0 new)"
+. ./lib; proc bare 'ng refs/for/main not today'; push bare new "$sb" "$(up for/main 0 new)" "$(up heads/n 0 new)"
+. ./lib; proc bare 'ng refs/for/main'; push bare new "$sb" "$(up for/main 0 new)"
+. ./lib; proc bare 'ng refs/for/main not today'; push bare new "$sb atomic" "$(up for/main 0 new)" "$(up heads/n 0 new)"
+. ./lib; proc bare 'ok refs/for/main' 'option refname refs/pull/1' "option old-oid $(o main)" "option new-oid $(o mid)" 'option forced-update'; push bare new "$sb" "$(up for/main 0 new)"
+. ./lib; proc bare 'ok refs/for/main' 'option refname refs/pull/1' 'ok refs/for/main' 'option refname refs/pull/2' "option new-oid $(o side)"; echo cat | hook bare post-receive; echo 'echo "$@"' | hook bare post-update; push bare new "$sb" "$(up for/main 0 new)"
+. ./lib; proc bare 'ok refs/for/main' 'option refname refs/pull/1'; { cap "$(up for/main 0 new)" "report-status object-format=$algo"; p 0000; cat pack.new; } | git receive-pack --stateless-rpc bare
+. ./lib; proc bare 'ok refs/for/main' 'option fall-through'; push bare new "$sb" "$(up for/main 0 new)"
+. ./lib; proc bare 'ok refs/for/main' 'option fall-through'; push bare new "$sb atomic" "$(up for/main 0 new)" "$(up heads/n 0 new)"
+. ./lib; proc bare 'ok refs/for/main' 'option bogus x'; push bare new "$sb" "$(up for/main 0 new)"
+. ./lib; proc bare 'option refname x'; push bare new "$sb" "$(up for/main 0 new)"
+. ./lib; proc bare 'xx refs/for/main'; push bare new "$sb" "$(up for/main 0 new)"
+. ./lib; proc bare 'ok'; push bare new "$sb" "$(up for/main 0 new)"
+. ./lib; proc bare 'ok refs/for/other'; push bare new "$sb" "$(up for/main 0 new)"
+. ./lib; proc bare 'ok refs/heads/n'; push bare new "$sb" "$(up for/main 0 new)" "$(up heads/n 0 new)"
+. ./lib; proc bare; push bare new "$sb" "$(up for/main 0 new)" "$(up heads/n 0 new)"
+. ./lib; proc bare 'ok refs/for/a' 'ng refs/for/b no'; push bare new "$sb" "$(up for/a 0 new)" "$(up for/b 0 new)" "$(up heads/n 0 new)"
+. ./lib; proc bare 'ok refs/for/main'; sed 's/^exec //; ' bare/hooks/proc-receive >h; { cat h; echo exit 1; } >bare/hooks/proc-receive; push bare new "$sb" "$(up for/main 0 new)" "$(up heads/n 0 new)"
+. ./lib; git -C bare config receive.procReceiveRefs refs/for; echo 'exit 1' | hook bare proc-receive; push bare new "$sb" "$(up for/main 0 new)" "$(up heads/n 0 new)"
+. ./lib; git -C bare config receive.procReceiveRefs refs/for; echo 'printf 000dversion=9; printf 0000; cat >/dev/null' | hook bare proc-receive; push bare new "$sb" "$(up for/main 0 new)" "$(up heads/n 0 new)"
+. ./lib; for i in ad:refs/heads m:refs/heads '!:refs/heads' d:refs/heads/; do git -C bare config --add receive.procReceiveRefs $i; done; push bare new "$sb" "$(up heads/n 0 new)" "$(up heads/main main new)" "$(up heads/gone side 0)" "$(up tags/t 0 new)"
+. ./lib; git -C bare config receive.procReceiveRefs d:refs/heads; push bare new "$sb" "$(up heads/n 0 new)" "$(up heads/gone side 0)"
+. ./lib; { p "shallow $(o edge)"; cap "$(up heads/sh 0 sh)" "report-status-v2 $sb object-format=$algo"; p 0000; cat pack.sh; } | git receive-pack --stateless-rpc bare
+. ./lib; { p "shallow $(o edge)"; cap "$(up heads/sh 0 sh)" "report-status-v2 $sb object-format=$algo"; p 0000; cat pack.sh; } | git receive-pack --stateless-rpc void
+. ./lib; { p "shallow $(o edge)"; cap "$(up heads/sh 0 sh)" "report-status-v2 $sb atomic object-format=$algo"; p "$(up heads/x 0 edge)" 0000; cat pack.sh; } | git receive-pack --stateless-rpc void
+. ./lib; push shallow new "$sb" "$(up heads/main main new)"
+. ./lib; push shallow all "$sb" "$(up heads/main main fork)"
+. ./lib; { p "shallow zz"; p 0000; } | git receive-pack --stateless-rpc bare
+. ./lib; p 'garbage' 0000 | git receive-pack --stateless-rpc bare
+. ./lib; p "$(o main) $(o new)" 0000 | git receive-pack --stateless-rpc bare
+. ./lib; p "$(o main)  $(o new) refs/heads/x" 0000 | git receive-pack --stateless-rpc bare
+. ./lib; printf 'zzzz' | git receive-pack --stateless-rpc bare
+. ./lib; cap "$(up heads/main main new)" "report-status object-format=$algo" | git receive-pack --stateless-rpc bare
+. ./lib; echo 'env | grep ^GIT_PUSH_CERT | grep -v NONCE= | sort; git cat-file blob $GIT_PUSH_CERT' | hook bare pre-receive; cert "$(up heads/main main new)"; cat bare/out 2>/dev/null
+. ./lib; git -C bare config receive.certNonceSeed seed; git -C bare config gpg.format ssh; git -C bare config gpg.ssh.allowedSignersFile "$PWD/signers"; echo 'env | grep ^GIT_PUSH_CERT | grep -v NONCE= | sort; git cat-file blob $GIT_PUSH_CERT' | hook bare pre-receive; cert "$(up heads/main main new)"
+. ./lib; git -C bare config receive.certNonceSeed seed; git -C bare config receive.certNonceSlop 10; nonce=1-abc cert "$(up heads/main main new)"
+. ./lib; git -C bare config receive.certNonceSeed seed; opt=; cert "$(up heads/main main new)" | tr '\0' ' ' | sed 's/push-cert=[^ ]*/cert/'

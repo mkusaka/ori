@@ -49,6 +49,7 @@ pub mod patch_id;
 pub mod prune;
 pub mod prune_packed;
 pub mod read_tree;
+pub mod receive_pack;
 pub mod reflog;
 pub mod refs;
 pub mod replace;
