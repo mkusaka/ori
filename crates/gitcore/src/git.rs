@@ -2,8 +2,8 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    apply, blame, branch, cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker, column, commit,
-    commit_graph, commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon,
+    am, apply, blame, branch, cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker, column,
+    commit, commit_graph, commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon,
     credential_store, diff, diff_files, diff_index, diff_pairs, diff_tree, difftool, fmt_merge_msg, for_each_ref, fsck,
     fsmonitor_daemon, get_tar_commit_id, grep, hash_object, help as help_cmd, hook, index_pack, init_db,
     interpret_trailers, last_modified, log, ls_files, ls_tree, mailinfo, mailsplit, merge_base, merge_file,
@@ -394,7 +394,7 @@ fn run_builtin(p: &CmdStruct, mut argv: Vec<Vec<u8>>, repo: &'static Repository)
 
 static COMMANDS: &[CmdStruct] = &[
     cmd("add", None, RUN_SETUP | NEED_WORK_TREE),
-    cmd("am", None, RUN_SETUP | NEED_WORK_TREE),
+    cmd("am", Some(am::cmd_am), RUN_SETUP | NEED_WORK_TREE),
     cmd("annotate", Some(blame::cmd_blame), RUN_SETUP),
     cmd("apply", Some(apply::cmd_apply), RUN_SETUP_GENTLY),
     cmd("archive", None, RUN_SETUP_GENTLY),

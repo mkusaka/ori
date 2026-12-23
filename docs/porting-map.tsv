@@ -303,6 +303,7 @@ builtin/diff-files.c	gitcore::builtin::diff_files	ported
 builtin/diff-index.c	gitcore::builtin::diff_index	ported
 builtin/diff-tree.c	gitcore::builtin::diff_tree	ported
 builtin/log.c	gitcore::builtin::log	ported
+builtin/am.c	gitcore::builtin::am	ported
 builtin/shortlog.c	gitcore::shortlog, gitcore::builtin::shortlog	ported
 range-diff.c	gitcore::range_diff	ported
 fmt-merge-msg.c	gitcore::fmt_merge_msg	ported
