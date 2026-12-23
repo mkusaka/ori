@@ -1,5 +1,3 @@
-# The other side of a connection is always upstream's.
-server=$(dirname "$(command -v git)")
 git init -q -b main .
 git commit -q --allow-empty -m one
 git clone -q --bare . ../up
@@ -11,7 +9,6 @@ git commit -q --allow-empty -m two
 git branch topic
 git branch side HEAD~1
 git remote add origin ../up
-git config remote.origin.uploadpack "$server/git-upload-pack"
 git config --add remote.origin.fetch ^refs/heads/skip
 git update-ref refs/remotes/origin/main HEAD~1
 git update-ref refs/remotes/origin/topic HEAD~1 -m "some message"
@@ -52,6 +49,3 @@ EOF
 mkdir -p .git/remotes .git/branches
 printf 'URL: ../legacy\nPull: refs/heads/main:refs/remotes/legacy/main\nPush: refs/heads/main\n' >.git/remotes/legacy
 echo '../branch#dev' >.git/branches/short
-for remote in fork mirror nested/one; do
-	git config "remote.$remote.uploadpack" "$server/git-upload-pack"
-done

@@ -44,7 +44,7 @@ use crate::run_command::{
     ChildProcess, ParallelTasks, RunProcessParallelOpts, run_auto_maintenance, run_command, run_processes_parallel,
 };
 use crate::shallow::is_repository_shallow;
-use crate::stdio::{Stream, exit, stderr, stdin};
+use crate::stdio::{Stream, atexit, exit, stderr, stdin};
 use crate::string_list::StringList;
 use crate::submodule::{FetchSubmodulesOpts, SubmoduleRecurseMode, check_for_new_submodule_commits, fetch_submodules};
 use crate::submodule_config::{
@@ -60,6 +60,7 @@ use crate::wrapper::{fopen_for_writing, fopen_write, getenv};
 use crate::{sigchain, strbuf, trace2};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const FORCED_UPDATES_DELAY_WARNING_IN_MS: u64 = 10 * 1000;
 
@@ -462,16 +463,28 @@ impl UpdateInfo {
 }
 
 /// `struct fetch_head`; does nothing without a file.
-#[derive(Default)]
 struct FetchHead {
-    fp: Option<Stream>,
     buf: Vec<u8>,
     atomic: bool,
 }
 
+/// The open FETCH_HEAD. What was written must also reach it if we die.
+static FETCH_HEAD: Mutex<Option<Stream>> = Mutex::new(None);
+
+fn fetch_head_stream() -> MutexGuard<'static, Option<Stream>> {
+    FETCH_HEAD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn close_fetch_head() {
+    if let Some(fp) = fetch_head_stream().take() {
+        fp.close();
+    }
+}
+
 impl FetchHead {
     fn append(&mut self, oid: &ObjectId, status: FetchHeadStatus, note: &[u8], url: &[u8]) {
-        let Some(fp) = &mut self.fp else { return };
+        let mut stream = fetch_head_stream();
+        let Some(fp) = stream.as_mut() else { return };
         let merge_status_marker = match status {
             FetchHeadStatus::NotForMerge => "not-for-merge",
             FetchHeadStatus::Merge => "",
@@ -498,7 +511,7 @@ impl FetchHead {
     }
 
     fn commit(&mut self) {
-        if let Some(fp) = self.fp.as_mut().filter(|_| self.atomic) {
+        if let Some(fp) = fetch_head_stream().as_mut().filter(|_| self.atomic) {
             fp.write(&self.buf);
         }
     }
@@ -905,7 +918,7 @@ impl Run<'_> {
                 // which we already have. We're not interested in this property
                 // though in case FETCH_HEAD is not to be updated, so we can skip
                 // the classification in that case.
-                if self.fetch_head.fp.is_some() {
+                if fetch_head_stream().is_some() {
                     // References in "refs/tags/" are often going to point to
                     // annotated tags, which are not part of the commit-graph. We
                     // thus only try to look up refs in the graph which are not in
@@ -1101,26 +1114,26 @@ impl Run<'_> {
 
     /// Commits the reference transaction. If it isn't an atomic transaction,
     /// handles rejected updates as part of using batched updates. Returns
-    /// whether anything failed.
-    fn commit(&mut self, remote_name: &[u8]) -> bool {
-        let Some(mut transaction) = self.transaction.take() else { return false };
-        if transaction.commit(&mut self.err).is_err() {
-            return true;
+    /// the exit code.
+    fn commit(&mut self, remote_name: &[u8]) -> i32 {
+        let Some(mut transaction) = self.transaction.take() else { return 0 };
+        if let Err(err) = transaction.commit(&mut self.err) {
+            return err as i32;
         }
-        let mut failed = false;
+        let mut retcode = 0;
         if !self.fetch.atomic.get() {
             let mut reporter = RejectionReporter::default();
             transaction.for_each_rejected_update(|update| {
                 reporter.report(update, remote_name);
                 self.rejected_refs.insert(update.refname.to_vec());
-                failed = true;
+                retcode = 1;
             });
         }
-        failed
+        retcode
     }
 
-    /// Everything up to the cleanup, for which it returns whether to fail.
-    fn run(&mut self, transport: &mut Transport, rs: &mut Refspec, updated_tips: &mut OidSet) -> (bool, usize) {
+    /// Everything up to the cleanup, for which it returns the exit code.
+    fn run(&mut self, transport: &mut Transport, rs: &mut Refspec, updated_tips: &mut OidSet) -> (i32, usize) {
         let repo = the_repository();
         let fetch = self.fetch;
         let remote = transport.remote;
@@ -1138,7 +1151,7 @@ impl Run<'_> {
 
         // If not appending, truncate FETCH_HEAD.
         if !fetch.append.get() && fetch.write_fetch_head.get() && truncate_fetch_head() != 0 {
-            return (true, summary_width);
+            return (-1, summary_width);
         }
 
         let mut follow_remote_head = FollowRemoteHead::Never;
@@ -1187,11 +1200,13 @@ impl Run<'_> {
 
         if fetch.write_fetch_head.get() {
             let filename = git_path_fetch_head(repo);
-            self.fetch_head.fp = fopen_write(filename, libc::O_APPEND);
-            if self.fetch_head.fp.is_none() {
+            let fp = fopen_write(filename, libc::O_APPEND);
+            if fp.is_none() {
                 error_errno!("cannot open '{}'", b(&filename));
-                return (true, summary_width);
+                return (-1, summary_width);
             }
+            *fetch_head_stream() = fp;
+            atexit(close_fetch_head);
         }
         self.display = Some(DisplayState::new(&ref_map, &transport.url, fetch.config.display_format.get(), verbosity));
 
@@ -1219,7 +1234,7 @@ impl Run<'_> {
         self.transaction.get_or_insert_with(|| refs.transaction_begin(REF_TRANSACTION_ALLOW_FAILURE));
 
         if self.fetch_and_consume_refs(transport, &ref_map) {
-            return (true, summary_width);
+            return (1, summary_width);
         }
 
         // If neither --no-tags nor --tags was specified, do automated tag
@@ -1237,28 +1252,28 @@ impl Run<'_> {
             }
         }
         if failed {
-            return (true, summary_width);
+            return (1, summary_width);
         }
 
         if verbosity >= 0 {
             summary_width = transport_summary_width(&ref_map);
         }
-        failed = self.commit(remote.name);
+        let retcode = self.commit(remote.name);
         // With '--atomic', bail out if the transaction fails. Without '--atomic',
         // continue to fetch head and perform other post-fetch operations.
-        if failed && fetch.atomic.get() {
-            return (true, summary_width);
+        if retcode != 0 && fetch.atomic.get() {
+            return (retcode, summary_width);
         }
         self.fetch_head.commit();
         collect_updated_tips(updated_tips, &ref_map);
 
         if fetch.set_upstream.get() && !configure_upstream(&ref_map, remote) {
-            return (failed, summary_width);
+            return (retcode, summary_width);
         }
         if follow_remote_head != FollowRemoteHead::Never {
             set_head(&remote_refs, remote, follow_remote_head, verbosity);
         }
-        (failed, summary_width)
+        (retcode, summary_width)
     }
 }
 
@@ -1527,27 +1542,27 @@ impl Fetch {
             fetch: self,
             display: None,
             transaction: None,
-            fetch_head: FetchHead { atomic: self.atomic.get(), ..Default::default() },
+            fetch_head: FetchHead { atomic: self.atomic.get(), buf: Vec::new() },
             updates: Vec::new(),
             rejected_refs: HashSet::new(),
             err: Vec::new(),
         };
-        let (failed, summary_width) = run.run(transport, rs, updated_tips);
+        let (retcode, summary_width) = run.run(transport, rs, updated_tips);
 
         // When using batched updates, we want to commit the non-rejected updates
         // and also handle the rejections.
-        if failed && !self.atomic.get() {
+        if retcode != 0 && !self.atomic.get() {
             run.commit(transport.remote.name);
         }
 
-        let Run { mut display, transaction, updates, rejected_refs, mut err, fetch_head, .. } = run;
+        let Run { mut display, transaction, updates, rejected_refs, mut err, .. } = run;
         if let Some(display) = &mut display {
             for mut update in updates {
                 update.failed |= rejected_refs.contains(&update.local);
                 update.show(display, summary_width);
             }
         }
-        if failed {
+        if retcode != 0 {
             if !err.is_empty() {
                 error!("{}", b(&err));
                 err.clear();
@@ -1559,10 +1574,8 @@ impl Fetch {
                 error!("{}", b(&err));
             }
         }
-        if let Some(fp) = fetch_head.fp {
-            fp.close();
-        }
-        failed as i32
+        close_fetch_head();
+        retcode
     }
 
     /// `add_options_to_argv()`: what children have to know.
@@ -1737,7 +1750,7 @@ impl Fetch {
         if options.negotiation_restrict_tips.is_none() {
             die!("{} needs one or more {}", "--negotiate-only", "--negotiation-restrict=*");
         }
-        options.acked_commits = Some(OidSet::default());
+        options.acked_commits = Some(Vec::new());
         if !self.server_options.borrow().is_empty() {
             transport.server_options = Some(self.server_options.borrow().clone());
         }

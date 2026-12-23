@@ -1,0 +1,66 @@
+cd super && git submodule -h
+cd super && git submodule; echo $?; git submodule --cached status; git submodule --quiet status --recursive; git submodule status --recursive
+cd super && git submodule nope
+cd super && git submodule --cached add x
+cd super && git submodule status --nope
+cd super && git submodule status -- a nope; git submodule status d
+cd super/d && git submodule status; git submodule status b ../a; git submodule foreach pwd
+cd super/.git && git submodule status 2>&1 | sed 's,/.*/,,'
+git submodule status
+cd fresh && git submodule status; git submodule --cached; git submodule status --recursive
+cd mod && git submodule status; git submodule status --cached; git submodule status --recursive a c
+cd mod && git submodule summary; git submodule summary --cached; git submodule summary --files; git submodule summary -n 1; git submodule summary -n 0; git submodule summary HEAD^ -- a
+cd mod && git submodule summary --cached --files; git submodule summary nope; git submodule summary --for-status; git submodule summary -n
+cd mod && git add a && git submodule summary --cached && git submodule summary --files && git rm -q --cached c && git submodule summary --cached; rm -rf d/b && echo x >d/b && git submodule summary; git add d/b; git submodule summary
+cd fresh && git submodule init; git config --get-regexp submodule; git submodule init; git config -l --local
+cd fresh && git submodule --quiet init a; git config --get-regexp submodule; git submodule init nope
+cd fresh && git config submodule.active d && git submodule init; git submodule update --init; git config --get-regexp submodule; git submodule status
+cd fresh && git submodule update; echo $?; git submodule update a; git submodule status
+cd fresh && git submodule update --init 2>&1 | sort; git submodule status; cat a/.git .git/modules/a/config; ls c/in
+cd fresh && git submodule update --init --recursive -j4 >/dev/null 2>&1; git submodule status --recursive; find .git/modules -name config
+cd fresh && git submodule --quiet update --init --depth 1 a && git -C a log --oneline
+cd fresh && git submodule update --init --filter=blob:none a 2>/dev/null; git submodule status a; git submodule update --filter=blob:none a
+cd fresh && git config submodule.a.update none && git submodule update --init a; git submodule update --checkout a; git submodule status
+cd fresh && git config submodule.a.update bogus && git submodule update --init a; echo $?
+cd fresh && git submodule update --init -q a && git config submodule.a.update '!echo cmd' && git -C a checkout -q HEAD^ && git submodule update a; git config submodule.a.update '!false'; git submodule update a; echo $?
+cd fresh && git config -f .gitmodules submodule.a.update '!evil' && git submodule init a; echo $?
+cd fresh && git config -f .gitmodules submodule.a.update rebase && git submodule init a; git config submodule.a.update; git submodule update a; git submodule status a
+cd fresh && git config -f .gitmodules submodule.a.url ../nowhere && git submodule update --init a; echo $?
+cd fresh && mkdir -p a && echo x >a/x && git submodule update --init --require-init a; echo $?
+cd fresh && git submodule update --init --jobs=-1; git submodule update -j; git submodule update --ref-format=nope; git submodule update --object-storage-format nope
+cd mod && git submodule update a; git submodule status a; git submodule update; git submodule status
+cd mod && git submodule update --rebase a; echo $?; git submodule update --merge d/b; git submodule status
+cd mod && echo dirty >d/b/f && git submodule update d/b; echo $?; git submodule update -f d/b; git submodule status
+cd super && git -C ../lib commit -q --allow-empty -m l4 && git submodule update --remote; git submodule status; git submodule update --remote --no-fetch a
+cd super && git -C ../lib checkout -q topic && git -C ../lib commit -q --allow-empty -m t && git submodule update --remote d/b && git submodule status; git config -f .gitmodules submodule.bee.branch .; git submodule update --remote d/b; git checkout -q --detach; git submodule update --remote d/b; echo $?
+cd super && git submodule foreach 'echo $name $sm_path $displaypath $sha1 $toplevel $path'; git submodule foreach --recursive 'echo $name $displaypath'; git submodule foreach --quiet echo a b
+cd super && git submodule foreach; git submodule foreach false; echo $?; git submodule foreach --recursive 'test $name != in'; git submodule foreach -- pwd; git submodule --quiet foreach git rev-parse HEAD
+cd super && git config -f .gitmodules submodule.a.url ../nested && git submodule sync; git config submodule.a.url; git -C a config remote.origin.url; git submodule sync --recursive -- c; git submodule sync --quiet a; git submodule sync nope
+cd super && git config -f .gitmodules --unset submodule.a.url; git submodule sync a; git config submodule.a.url; cat .git/config
+cd super && git submodule deinit; git submodule deinit a; git submodule deinit --all; git submodule status; cat .git/config; ls -A a c d
+cd super && git submodule deinit --all a; echo dirty >a/f; git submodule deinit a; echo $?; git submodule deinit -f a; ls -A a; git submodule deinit a; git submodule update --init a; ls -A a
+cd super && git submodule add ../lib new; git status --porcelain; cat .gitmodules .git/config new/.git; git submodule add ../lib new
+cd super && git submodule add ../lib; git submodule add -q ../lib x/../y//z/; git diff --cached; git submodule status
+cd super && git submodule add; git submodule add lib q; git submodule add ../lib s; git submodule add -f ../lib s; git submodule add ../lib a; git submodule add --name a ../lib w; git submodule add --force --name a ../lib w; cat .gitmodules
+cd super && git submodule add --name ../e ../lib e; git submodule add -b nope ../lib g; echo $?; git submodule add --reference; git submodule add --depth 1 "file://$PWD/../lib" sh; git -C sh log --oneline; git submodule add ../nowhere h
+cd super && echo ign >.gitignore && git submodule add ../lib ign; echo $?; git submodule add -f ../lib ign; git status --porcelain
+cd super && git init -q own && git submodule add ./own own; git -C own commit -q --allow-empty -m o; git submodule add ./own own; cat .gitmodules; mkdir pl; touch pl/x; git submodule add ../lib pl
+cd super && git rm -qf --cached a && rm -rf a && git config -f .gitmodules --remove-section submodule.a; git add .gitmodules; git submodule add ../lib a; git submodule add --force ../lib a; git submodule status
+cd super && rm .gitmodules && git submodule add ../lib z; git submodule status
+cd super && git config submodule.active 'x*' && git submodule add -q ../lib xy && git submodule add -q ../lib yy && git config --get-regexp submodule
+cd super && git config core.repositoryformatversion 1 && git config extensions.submodulePathConfig true && git submodule add ../lib a/x; git submodule add ../lib A2; git submodule add ../lib p/q; git config --get-regexp gitdir; ls .git/modules; cat p/q/.git
+cd super && git submodule--helper migrate-gitdir-configs; echo $?; cat .git/config; git submodule--helper gitdir bee; git submodule--helper gitdir
+cd super && git submodule set-url a ../nested; git config submodule.a.url; git -C a config remote.origin.url; cat .gitmodules; git submodule set-url -q a ../lib; git submodule set-url nope x; git submodule set-url a
+cd super && git submodule set-branch -b topic a; git submodule set-branch --default d/b; cat .gitmodules; git submodule set-branch a; git submodule set-branch -d -b x a; git submodule set-branch -q -d; git submodule set-branch -d s
+cd super && git init -q -b main emb && git -C emb commit -q --allow-empty -m e && git add emb 2>/dev/null; git submodule absorbgitdirs; git config -f .gitmodules submodule.emb.path emb; git config -f .gitmodules submodule.emb.url ./emb; git submodule absorbgitdirs emb; cat emb/.git; git submodule absorbgitdirs --; git submodule absorbgitdirs --nope
+cd super && git submodule--helper push-check main origin; git remote add o2 ../x; git submodule--helper push-check refs/heads/main o2 main; echo $?; git submodule--helper push-check refs/heads/main o2 nope; git submodule--helper push-check refs/heads/x o2 HEAD:main; git submodule--helper push-check refs/heads/main o2 HEAD:main 'refs/heads/*:refs/heads/*'; echo $?
+cd super && git submodule--helper get-default-remote a; git -C a remote rename origin up; git submodule--helper get-default-remote a; git submodule--helper get-default-remote nope; git submodule--helper get-default-remote; cd d; git submodule--helper get-default-remote b
+cd super && git submodule--helper create-branch new HEAD HEAD; git branch -v; git -C a branch; git -C c/in branch; git submodule--helper create-branch -n n2 HEAD HEAD; git submodule--helper create-branch new HEAD HEAD; git submodule--helper create-branch -f --track=inherit new HEAD main; git submodule--helper create-branch x
+cd super && git submodule--helper; git submodule--helper nope; git submodule--helper clone; git submodule--helper clone --url ../lib --path k --name kk; cat k/.git; git submodule--helper clone -h; git submodule--helper update -h
+cd super && git submodule--helper add -h; git submodule--helper status -h; git submodule--helper summary -h; git submodule--helper foreach -h; git submodule--helper deinit -h; git submodule--helper init -h; git submodule--helper sync -h
+cd super && git submodule--helper absorbgitdirs -h; git submodule--helper set-url -h; git submodule--helper set-branch -h; git submodule--helper create-branch -h
+cd fresh && git config submodule.alternateLocation superproject && git submodule update --init a; echo $?; git config submodule.alternateErrorStrategy info; git submodule update --init a; echo $?; git config submodule.alternateErrorStrategy x; git submodule update --init c
+git clone -q -s super shared && cd shared && git config submodule.alternateLocation superproject && git submodule update --init a; cat .git/modules/a/objects/info/alternates .git/modules/a/config
+cd fresh && ln -s ../lib a2 && rmdir a && ln -s a2 a; git submodule update --init a; echo $?; git submodule status; git submodule deinit -f a; git submodule foreach pwd
+cd super && GIT_DIR=.git git submodule status; cd d && GIT_DIR=../.git GIT_WORK_TREE=.. git submodule status; git submodule deinit -f b; ls -A
+cd super && printf '0 0000000000000000000000000000000000000000\ta\n160000 5fbd20ddccaab2248ef8c94913edff8b47050e54 1\ta\n160000 5fbd20ddccaab2248ef8c94913edff8b47050e54 2\ta\n' | git update-index --index-info; git submodule status; git submodule update; git submodule foreach pwd

@@ -1,0 +1,7 @@
+. "$CASES/checkout.setup"
+cd ../repo
+cp -Rp . ../stashed; cd ../stashed; git update-index -q --refresh
+sed 's/^10$/ten/' file >t; mv t file; git stash push -q -m first
+echo changed >a; git add a; echo later >a; echo un >un; mkdir ud; echo ud >ud/f; echo ig >ig.o; git stash push -q -u -m second
+echo idx >x; git add x; rm dir/one; git stash push -q -m third
+cd ../repo

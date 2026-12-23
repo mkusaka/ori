@@ -275,7 +275,7 @@ builtin/credential-cache--daemon.c	gitcore::builtin::credential_cache_daemon	por
 revision.c	gitcore::revision	ported
 graph.c	gitcore::graph	ported
 pretty.c	gitcore::pretty	ported
-log-tree.c	gitcore::log_tree	partial (--remerge-diff waits for merge-ort.c)
+log-tree.c	gitcore::log_tree	ported
 line-range.c	gitcore::line_range	ported
 line-log.c	gitcore::line_log	ported
 diff-lib.c	gitcore::diff_lib	ported
@@ -432,10 +432,10 @@ builtin/fetch-pack.c	gitcore::builtin::fetch_pack	ported
 builtin/send-pack.c	gitcore::builtin::send_pack	ported
 builtin/push.c	gitcore::builtin::push	ported
 builtin/remote.c	gitcore::builtin::remote	ported
-builtin/fetch.c	gitcore::builtin::fetch	ported (git maintenance is not there yet)
+builtin/fetch.c	gitcore::builtin::fetch	ported
 builtin/ls-remote.c	gitcore::builtin::ls_remote	ported
 builtin/clone.c	gitcore::builtin::clone	ported
-builtin/pull.c	gitcore::builtin::pull	ported (checkout_fast_forward() of merge.c is not there yet)
+builtin/pull.c	gitcore::builtin::pull	ported
 builtin/remote-ext.c	gitcore::builtin::remote_ext	ported
 builtin/remote-fd.c	gitcore::builtin::remote_fd	ported
 rebase.c	gitcore::rebase	ported
@@ -447,3 +447,16 @@ builtin/mv.c	gitcore::builtin::mv	ported
 builtin/clean.c	gitcore::builtin::clean	ported
 builtin/check-attr.c	gitcore::builtin::check_attr	ported
 builtin/check-ignore.c	gitcore::builtin::check_ignore	ported
+builtin/am.c	gitcore::builtin::am	ported
+checkout.c	gitcore::checkout	ported
+builtin/checkout.c	gitcore::builtin::checkout	ported
+builtin/reset.c	gitcore::builtin::reset	ported
+add-patch.c	gitcore::add_patch	ported (not compared with upstream completely yet)
+add-interactive.c	gitcore::add_interactive	ported (not compared with upstream completely yet)
+builtin/stash.c	gitcore::builtin::stash	ported (not compared with upstream completely yet)
+replay.c	gitcore::replay	ported
+builtin/replay.c	gitcore::builtin::replay	ported
+builtin/submodule--helper.c	gitcore::builtin::submodule_helper	ported
+git-submodule.sh	gitcore::builtin::submodule	ported (built in; unquoted options are split into words but not globbed)
+builtin/worktree.c	gitcore::builtin::worktree	ported
+builtin/sparse-checkout.c	gitcore::builtin::sparse_checkout	ported

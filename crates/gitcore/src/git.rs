@@ -2,19 +2,19 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    add, apply, archive, backfill, bisect, blame, branch, bugreport, bundle, cat_file, check_attr, check_ignore,
-    check_mailmap, check_ref_format, checkout_index, checkout_worker, clean, clone, column, commit, commit_graph,
-    commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon, credential_store,
-    describe, diagnose, diff, diff_files, diff_index, diff_pairs, diff_tree, difftool, fast_export, fast_import, fetch,
-    fetch_pack, fmt_merge_msg, for_each_ref, for_each_repo, fsck, fsmonitor_daemon, gc, get_tar_commit_id, grep,
-    hash_object, help as help_cmd, hook, index_pack, init_db, interpret_trailers, last_modified, log, ls_files,
-    ls_remote, ls_tree, mailinfo, mailsplit, merge, merge_base, merge_file, merge_index, merge_ours, merge_recursive,
-    merge_tree, mktag, mktree, multi_pack_index, mv, name_rev, notes, pack_objects, pack_redundant, pack_refs,
-    patch_id, prune, prune_packed, pull, push, range_diff, read_tree, rebase, receive_pack, reflog, refs, remote,
-    remote_ext, remote_fd, repack, replace, repo, rerere, rev_list, rev_parse, revert, rm, send_pack, shortlog,
-    show_branch, show_index, show_ref, stripspace, symbolic_ref, tag, unpack_file, unpack_objects, update_index,
-    update_ref, update_server_info, upload_archive, upload_pack, url_parse, var, verify_commit, verify_pack,
-    verify_tag, write_tree,
+    add, am, apply, archive, backfill, bisect, blame, branch, bugreport, bundle, cat_file, check_attr, check_ignore,
+    check_mailmap, check_ref_format, checkout, checkout_index, checkout_worker, clean, clone, column, commit,
+    commit_graph, commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon,
+    credential_store, describe, diagnose, diff, diff_files, diff_index, diff_pairs, diff_tree, difftool, fast_export,
+    fast_import, fetch, fetch_pack, fmt_merge_msg, for_each_ref, for_each_repo, fsck, fsmonitor_daemon, gc,
+    get_tar_commit_id, grep, hash_object, help as help_cmd, hook, index_pack, init_db, interpret_trailers,
+    last_modified, log, ls_files, ls_remote, ls_tree, mailinfo, mailsplit, merge, merge_base, merge_file, merge_index,
+    merge_ours, merge_recursive, merge_tree, mktag, mktree, multi_pack_index, mv, name_rev, notes, pack_objects,
+    pack_redundant, pack_refs, patch_id, prune, prune_packed, pull, push, range_diff, read_tree, rebase, receive_pack,
+    reflog, refs, remote, remote_ext, remote_fd, repack, replace, replay, repo, rerere, reset, rev_list, rev_parse,
+    revert, rm, send_pack, shortlog, show_branch, show_index, show_ref, sparse_checkout, stash, stripspace, submodule,
+    submodule_helper, symbolic_ref, tag, unpack_file, unpack_objects, update_index, update_ref, update_server_info,
+    upload_archive, upload_pack, url_parse, var, verify_commit, verify_pack, verify_tag, worktree, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -44,6 +44,8 @@ const DELAY_PAGER_CONFIG: u32 = 1 << 4;
 /// parse-options is not used
 const NO_PARSEOPT: u32 = 1 << 5;
 const DEPRECATED: u32 = 1 << 6;
+/// a script in C, so it is not listed as a builtin
+const SCRIPT: u32 = 1 << 7;
 
 /// A command: the arguments with the command name first, the prefix, and the
 /// repository if there is one.
@@ -397,7 +399,7 @@ fn run_builtin(p: &CmdStruct, mut argv: Vec<Vec<u8>>, repo: &'static Repository)
 
 static COMMANDS: &[CmdStruct] = &[
     cmd("add", Some(add::cmd_add), RUN_SETUP | NEED_WORK_TREE),
-    cmd("am", None, RUN_SETUP | NEED_WORK_TREE),
+    cmd("am", Some(am::cmd_am), RUN_SETUP | NEED_WORK_TREE),
     cmd("annotate", Some(blame::cmd_blame), RUN_SETUP),
     cmd("apply", Some(apply::cmd_apply), RUN_SETUP_GENTLY),
     cmd("archive", Some(archive::cmd_archive), RUN_SETUP_GENTLY),
@@ -412,7 +414,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("check-ignore", Some(check_ignore::cmd_check_ignore), RUN_SETUP | NEED_WORK_TREE),
     cmd("check-mailmap", Some(check_mailmap::cmd_check_mailmap), RUN_SETUP),
     cmd("check-ref-format", Some(check_ref_format::cmd_check_ref_format), NO_PARSEOPT),
-    cmd("checkout", None, RUN_SETUP | NEED_WORK_TREE),
+    cmd("checkout", Some(checkout::cmd_checkout), RUN_SETUP | NEED_WORK_TREE),
     cmd("checkout--worker", Some(checkout_worker::cmd_checkout_worker), RUN_SETUP | NEED_WORK_TREE),
     cmd("checkout-index", Some(checkout_index::cmd_checkout_index), RUN_SETUP | NEED_WORK_TREE),
     cmd("cherry", Some(log::cmd_cherry), RUN_SETUP),
@@ -504,11 +506,11 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("remote-fd", Some(remote_fd::cmd_remote_fd), NO_PARSEOPT),
     cmd("repack", Some(repack::cmd_repack), RUN_SETUP),
     cmd("replace", Some(replace::cmd_replace), RUN_SETUP),
-    cmd("replay", None, RUN_SETUP),
+    cmd("replay", Some(replay::cmd_replay), RUN_SETUP),
     cmd("repo", Some(repo::cmd_repo), RUN_SETUP),
     cmd("rerere", Some(rerere::cmd_rerere), RUN_SETUP),
-    cmd("reset", None, RUN_SETUP),
-    cmd("restore", None, RUN_SETUP | NEED_WORK_TREE),
+    cmd("reset", Some(reset::cmd_reset), RUN_SETUP),
+    cmd("restore", Some(checkout::cmd_restore), RUN_SETUP | NEED_WORK_TREE),
     cmd("rev-list", Some(rev_list::cmd_rev_list), RUN_SETUP | NO_PARSEOPT),
     cmd("rev-parse", Some(rev_parse::cmd_rev_parse), NO_PARSEOPT),
     cmd("revert", Some(revert::cmd_revert), RUN_SETUP | NEED_WORK_TREE),
@@ -519,13 +521,14 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("show-branch", Some(show_branch::cmd_show_branch), RUN_SETUP),
     cmd("show-index", Some(show_index::cmd_show_index), RUN_SETUP_GENTLY),
     cmd("show-ref", Some(show_ref::cmd_show_ref), RUN_SETUP),
-    cmd("sparse-checkout", None, RUN_SETUP),
+    cmd("sparse-checkout", Some(sparse_checkout::cmd_sparse_checkout), RUN_SETUP),
     cmd("stage", Some(add::cmd_add), RUN_SETUP | NEED_WORK_TREE),
-    cmd("stash", None, RUN_SETUP | NEED_WORK_TREE),
+    cmd("stash", Some(stash::cmd_stash), RUN_SETUP | NEED_WORK_TREE),
     cmd("status", Some(commit::cmd_status), RUN_SETUP | NEED_WORK_TREE),
     cmd("stripspace", Some(stripspace::cmd_stripspace), 0),
-    cmd("submodule--helper", None, RUN_SETUP),
-    cmd("switch", None, RUN_SETUP | NEED_WORK_TREE),
+    cmd("submodule--helper", Some(submodule_helper::cmd_submodule_helper), RUN_SETUP),
+    cmd("switch", Some(checkout::cmd_switch), RUN_SETUP | NEED_WORK_TREE),
+    cmd("submodule", Some(submodule::cmd_submodule), SCRIPT),
     cmd("symbolic-ref", Some(symbolic_ref::cmd_symbolic_ref), RUN_SETUP),
     cmd("tag", Some(tag::cmd_tag), RUN_SETUP | DELAY_PAGER_CONFIG),
     cmd("unpack-file", Some(unpack_file::cmd_unpack_file), RUN_SETUP | NO_PARSEOPT),
@@ -543,7 +546,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("verify-tag", Some(verify_tag::cmd_verify_tag), RUN_SETUP),
     cmd("version", Some(help::cmd_version), 0),
     cmd("whatchanged", Some(log::cmd_whatchanged), RUN_SETUP | DEPRECATED),
-    cmd("worktree", None, RUN_SETUP),
+    cmd("worktree", Some(worktree::cmd_worktree), RUN_SETUP),
     cmd("write-tree", Some(write_tree::cmd_write_tree), RUN_SETUP),
 ];
 
@@ -567,7 +570,7 @@ fn list_builtins(out: &mut StringList, include_option: u32, exclude_option: u32)
     if include_option != 0 && exclude_option != 0 {
         BUG!("'include_option' and 'exclude_option' are mutually exclusive");
     }
-    for p in COMMANDS {
+    for p in COMMANDS.iter().filter(|p| p.option & SCRIPT == 0) {
         if (include_option == 0 || p.option & include_option != 0) && p.option & exclude_option == 0 {
             out.append(p.cmd);
         }
