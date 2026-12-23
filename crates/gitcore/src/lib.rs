@@ -22,6 +22,7 @@ pub mod advice;
 pub mod abspath;
 pub mod alias;
 pub mod alloc;
+pub mod archive;
 pub mod attr;
 pub mod base85;
 pub mod blob;

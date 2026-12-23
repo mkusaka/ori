@@ -1,5 +1,6 @@
 //! The commands that are built into `git`, one module per file of builtin/.
 
+pub mod archive;
 pub mod check_ref_format;
 pub mod checkout_index;
 pub mod checkout_worker;
@@ -22,4 +23,5 @@ pub mod prune_packed;
 pub mod read_tree;
 pub mod show_index;
 pub mod stripspace;
+pub mod upload_archive;
 pub mod url_parse;

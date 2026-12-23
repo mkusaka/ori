@@ -2,9 +2,10 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    check_ref_format, checkout_index, checkout_worker, column, config, credential, credential_cache,
+    archive, check_ref_format, checkout_index, checkout_worker, column, config, credential, credential_cache,
     credential_cache_daemon, credential_store, diff, fsmonitor_daemon, get_tar_commit_id, grep, hook, init_db,
-    interpret_trailers, mailinfo, mailsplit, prune_packed, read_tree, show_index, stripspace, url_parse,
+    interpret_trailers, mailinfo, mailsplit, prune_packed, read_tree, show_index, stripspace, upload_archive,
+    url_parse,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -390,7 +391,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("am", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("annotate", None, RUN_SETUP),
     cmd("apply", None, RUN_SETUP_GENTLY),
-    cmd("archive", None, RUN_SETUP_GENTLY),
+    cmd("archive", Some(archive::cmd_archive), RUN_SETUP_GENTLY),
     cmd("backfill", None, RUN_SETUP),
     cmd("bisect", None, RUN_SETUP),
     cmd("blame", None, RUN_SETUP),
@@ -523,8 +524,8 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("update-index", None, RUN_SETUP),
     cmd("update-ref", None, RUN_SETUP),
     cmd("update-server-info", None, RUN_SETUP),
-    cmd("upload-archive", None, NO_PARSEOPT),
-    cmd("upload-archive--writer", None, NO_PARSEOPT),
+    cmd("upload-archive", Some(upload_archive::cmd_upload_archive), NO_PARSEOPT),
+    cmd("upload-archive--writer", Some(upload_archive::cmd_upload_archive_writer), NO_PARSEOPT),
     cmd("upload-pack", None, 0),
     cmd("url-parse", Some(url_parse::cmd_url_parse), 0),
     cmd("var", None, RUN_SETUP_GENTLY),

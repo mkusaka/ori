@@ -1,0 +1,138 @@
+# options
+git archive
+git archive -h
+git archive --list
+git archive --list extra
+git -c tar.foo.command=cat -c tar.bar.remote=true archive --list
+git archive nosuch
+git archive HEAD nosuch
+git archive HEAD file nosuch
+git archive --format=foo HEAD
+git archive --format=tar -3 HEAD
+git archive --format=zip -10 HEAD
+git archive --format=tgz -10 HEAD >out
+git archive --exec=x HEAD
+git archive -o
+git archive -o no/such/file HEAD
+git archive HEAD^{blob}
+git archive HEAD:file
+git archive --no-mtime HEAD
+cd ..; git archive HEAD
+cd ..; git archive --list
+# tar
+git archive HEAD
+git archive v1
+git archive v2
+git archive HEAD:dir --mtime=2020-01-01T00:00:00
+git archive HEAD^{tree} --mtime=2020-01-01T00:00:00
+git archive --mtime=@99999999999 HEAD file
+git archive --prefix=pre/ HEAD
+git archive --prefix=pre HEAD
+git archive --prefix=pre/// -v HEAD
+git archive --prefix=/ HEAD file
+git archive -v HEAD dir file
+git archive -v HEAD 'dir/*' ':!dir/text'
+git archive -v HEAD ign
+git archive -v HEAD ign/file
+git archive -v HEAD module
+git archive -v HEAD ''
+git archive -v HEAD empty_after
+git archive -v HEAD "$(printf 'd%.0s' $(seq 60))"
+git -c tar.umask=022 archive HEAD
+git -c tar.umask=0777777 archive HEAD file dir
+git -c tar.umask=junk archive HEAD file
+umask 077; git -c tar.umask=user archive HEAD
+git archive --worktree-attributes HEAD | git get-tar-commit-id
+git archive -v --worktree-attributes HEAD
+git -C dir archive -v HEAD
+git -C dir archive -v HEAD sub
+git -C dir archive -v HEAD ../file
+git -C dir archive -v HEAD :/
+git -C dir archive -v HEAD:dir
+git -C ign archive -v HEAD
+git -c core.bigFileThreshold=100 archive HEAD
+git -c core.bigFileThreshold=1 archive HEAD
+git -c core.autocrlf=true archive HEAD file dir
+git -c filter.up.smudge=false -c filter.up.required=true archive HEAD a.sh
+git --git-dir=../bare.git archive HEAD
+git --git-dir=../bare.git archive --mtime=@1500000000 HEAD:dir
+git archive HEAD | git get-tar-commit-id
+git archive HEAD | tar tvf - >/dev/null
+git archive -o out.tar HEAD
+git archive -o out.unknown HEAD
+# extra files
+git archive -v --add-file=untracked HEAD file
+git archive -v --prefix=a/ --add-file=untracked --prefix=b/ --add-file=u/u2 --prefix= HEAD file
+git archive -v --add-file=untracked --no-add-file HEAD file
+git archive --add-file=nosuch HEAD
+git archive --add-file=u HEAD
+git archive --add-file=link HEAD file
+git archive -v --add-virtual-file=x/y:content HEAD file
+git archive --add-virtual-file='"q\"\t":content' HEAD file
+git archive --add-virtual-file='"":content' HEAD file
+git archive --add-virtual-file=x HEAD file
+git archive --add-virtual-file=:x HEAD file
+git archive --add-virtual-file='"x' HEAD file
+git archive --add-virtual-file='"x"y' HEAD file
+git -C dir archive --add-virtual-file=a:b --add-file=../untracked HEAD
+# filters
+git archive --format=tgz HEAD
+git archive --format=tar.gz -9 HEAD
+git archive -0 --format=tgz HEAD
+git archive -o out.tgz HEAD
+git archive -o out.tar.gz HEAD
+git archive -o .tar.gz HEAD; tar tf .tar.gz >/dev/null
+git -c tar.foo.command='tr a-z A-Z' archive --format=foo HEAD file
+git -c tar.foo.command='cat; echo args' archive --format=foo -5 HEAD file
+git -c tar.foo.command='cat >&2; exit 3' archive --format=foo HEAD file
+git -c tar.foo.command='nosuchcommand' archive --format=foo HEAD file; echo $?
+git -c tar.foo.command archive --format=foo HEAD
+git -c tar.foo.remote=junk archive --format=foo HEAD
+git -c tar.tgz.command='sed s/hello/HELLO/' archive --format=tgz HEAD file
+# zip
+git archive --format=zip HEAD
+git archive --format=zip HEAD^{tree} --mtime=2020-01-01T00:00:00
+git archive --format=zip v2
+git archive -0 --format=zip HEAD
+git archive -9 --format=zip HEAD
+git archive -v --format=zip --prefix=p/ HEAD
+git archive -o x.zip HEAD; unzip -tq x.zip
+git archive --format=zip --mtime=@4000000000 HEAD file
+git archive --format=zip --mtime=1970-01-01T00:00:00 HEAD file
+git -c core.bigFileThreshold=1 archive --format=zip HEAD
+git -c core.bigFileThreshold=1 archive -0 --format=zip HEAD
+git -c core.bigFileThreshold=1 archive -o x.zip HEAD; unzip -tq x.zip
+git -c diff.default.binary=true archive --format=zip HEAD
+git archive --format=zip --add-file=untracked --add-virtual-file=v:w --prefix=q/ --add-virtual-file=v2:w HEAD file dir
+git -C dir archive --format=zip HEAD
+git archive --format=zip HEAD module link
+git archive --format=zip --mtime=2020-01-01T00:00:00 $(cat ../latin)
+# trees that cannot be written
+t=$(cat ../missing); git archive --mtime=2020-01-01T00:00:00 $t; git archive --format=zip --mtime=2020-01-01T00:00:00 $t; git archive --add-virtual-file=a:b --mtime=2020-01-01T00:00:00 $t
+t=$(cat ../dotgit); git archive --mtime=2020-01-01T00:00:00 $t; git archive --worktree-attributes --mtime=2020-01-01T00:00:00 $t
+rm -f $(cat ../bigfile); git archive HEAD
+# upload-archive
+git upload-archive
+git upload-archive -h
+git upload-archive nosuch
+git upload-archive a b
+git upload-archive--writer
+git upload-archive--writer nosuch
+../request . --format=tar v1
+../request ../bare.git --format=zip HEAD dir
+../request . --list
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=tar.tgz.remote GIT_CONFIG_VALUE_0=false ../request . --format=tgz HEAD
+GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=tar.tgz.remote GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=tar.foo.command GIT_CONFIG_VALUE_1=cat ../request . --list
+../request . -v v1 file
+../request . $(cat ../head)
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=uploadArchive.allowUnreachable GIT_CONFIG_VALUE_0=true ../request . $(cat ../head) file
+../request . --mtime=@1500000000 v1:dir
+../request . nosuch:dir
+../request . --add-file=untracked HEAD
+../request . --remote=x HEAD
+../request . --output=x HEAD; ls x
+../request . $(seq 63); ../request . $(seq 64)
+printf '0009hello0000' | git upload-archive .
+printf '0009' | git upload-archive .
+printf zzzz | git upload-archive .
+git upload-archive . </dev/null

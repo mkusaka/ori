@@ -1,0 +1,31 @@
+git init -q . 2>/dev/null
+mkdir -p dir/sub empty_after/x "sp ace"
+printf 'hello\n' >file; printf 'run\n' >exe; chmod +x exe; ln -s file link; : >empty
+printf 'a\r\nb\n' >dir/crlf; printf 'one\ntwo\n' >dir/text; printf 'bin\0ary' >dir/sub/bin
+printf 'id $Id$\n' >ident; printf 'x\n' >ignored; mkdir ign; echo y >ign/file; echo z >empty_after/x/f
+i=0; while [ $i -lt 300 ]; do echo "line $i of a compressible text"; i=$((i+1)); done >big
+printf 'umlaut\n' >"dir/$(printf '\303\244')"; echo s >"sp ace/s p"
+d=$(printf 'd%.0s' $(seq 60)); mkdir -p $d/$d/$d; echo deep >$d/$d/f; echo deeper >$d/$d/$d/g; echo n >$(printf 'n%.0s' $(seq 130))
+ln -s $(printf 't%.0s' $(seq 120)) longlink
+printf 'ignored export-ignore\nign export-ignore\nempty_after/x/f export-ignore\nident ident\ndir/text text eol=crlf\nplain export-subst\n*.sh filter=up\nforced -diff\nforced2 diff\n' >.gitattributes
+echo 'no format here $Forma: $' >plain; echo forced >forced; printf 'f\0' >forced2; echo shell >a.sh
+git config filter.up.smudge 'tr a-z A-Z'
+git add . && git update-index --add --cacheinfo 160000,1234567890123456789012345678901234567890,module && git commit -q -m one && git tag v1 && git tag -a -m t v2
+git clone -q --bare . ../bare.git
+echo worktree >file; echo 'file export-ignore' >>.gitattributes; echo untracked >untracked; mkdir u; echo u2 >u/u2
+git rev-parse HEAD >../head; f=$(git rev-parse HEAD:file)
+printf '100644 blob %s\tl\344tin\n' $f | git mktree >../latin
+printf '100644 blob %s\t.git\n' $f | git mktree >../dotgit
+printf '100644 blob 1234567890123456789012345678901234567890\tmissing\n' | git mktree --missing >../missing
+git rev-parse HEAD:big | sed 's/^\(..\)/.git\/objects\/\1\//' >../bigfile
+cat >../request <<\EOF
+#!/bin/sh
+# usage: request <directory> <argument>...; how the data is split does not matter
+dir=$1; shift
+for a; do printf '%04xargument %s\n' $((${#a}+14)) "$a"; done >in; printf 0000 >>in
+git upload-archive "$dir" <in >out; s=$?; rm in
+perl -e 'binmode STDOUT; local $/; $_ = <STDIN>; while (length) { $n = hex substr $_, 0, 4; $p = substr $_, 0, $n || 4, "";
+if ($seen && $n) { $b = ord substr $p, 4; print "\n[$b]" if $b != $last; $last = $b; print substr $p, 5 } else { print $p; $seen = 1 if !$n } }' <out; rm out
+exit $s
+EOF
+chmod +x ../request
