@@ -82,7 +82,7 @@ xdiff/xmerge.c	gitcore::xdiff::xmerge	ported
 xdiff/xpatience.c	gitcore::xdiff::xpatience	ported
 xdiff/xprepare.c	gitcore::xdiff::xprepare	ported
 xdiff/xutils.c	gitcore::xdiff::xutils	ported
-xdiff-interface.c	gitcore::xdiff_interface	partial (read_mmblob() pending)
+xdiff-interface.c	gitcore::xdiff_interface	ported
 compat/regcomp_enhanced.c	gitcore::regex	ported
 diff-delta.c	gitcore::diff_delta	ported
 patch-delta.c	gitcore::patch_delta	ported
@@ -185,7 +185,7 @@ sub-process.c	gitcore::sub_process	ported
 attr.c	gitcore::attr	ported
 convert.c	gitcore::convert	ported
 merge-ll.c	gitcore::merge_ll	ported
-userdiff.c	gitcore::userdiff	ported (textconv caching waits for notes-cache.c)
+userdiff.c	gitcore::userdiff	ported
 diff.c	gitcore::diff	partial (--submodule=log with commits to list and notes cache of textconv pending)
 diffcore-break.c	gitcore::diffcore_break	ported
 diffcore-order.c	gitcore::diffcore_order	ported
@@ -339,3 +339,8 @@ fetch-pack.c	gitcore::fetch_pack	ported
 send-pack.c	gitcore::send_pack	ported
 serve.c	gitcore::serve	ported (fetch waits for upload-pack.c)
 ls-refs.c	gitcore::ls_refs	ported
+notes.c	gitcore::notes	ported
+notes-utils.c	gitcore::notes_utils	ported (subjects of commits wait for pretty.c)
+notes-cache.c	gitcore::notes_cache	ported (checking an existing cache waits for pretty.c)
+notes-merge.c	gitcore::notes_merge	ported
+builtin/notes.c	gitcore::builtin::notes	partial (merge --commit waits for pretty.c, the editor for git show)

@@ -36,6 +36,7 @@ pub mod mktag;
 pub mod mktree;
 pub mod multi_pack_index;
 pub mod name_rev;
+pub mod notes;
 pub mod pack_redundant;
 pub mod pack_refs;
 pub mod patch_id;
