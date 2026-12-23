@@ -2,8 +2,8 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    apply, branch, cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker, column, commit,
-    commit_graph, commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon,
+    apply, branch, cat_file, check_mailmap, check_ref_format, checkout, checkout_index, checkout_worker, column,
+    commit, commit_graph, commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon,
     credential_store, diff, diff_files, diff_index, diff_tree, for_each_ref, fsck, fsmonitor_daemon, get_tar_commit_id,
     grep, hash_object, hook, index_pack, init_db, interpret_trailers, log, ls_files, ls_tree, mailinfo, mailsplit,
     merge_base, merge_file, merge_index, merge_recursive, merge_tree, mktag, mktree, multi_pack_index, name_rev, notes,
@@ -408,7 +408,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("check-ignore", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("check-mailmap", Some(check_mailmap::cmd_check_mailmap), RUN_SETUP),
     cmd("check-ref-format", Some(check_ref_format::cmd_check_ref_format), NO_PARSEOPT),
-    cmd("checkout", None, RUN_SETUP | NEED_WORK_TREE),
+    cmd("checkout", Some(checkout::cmd_checkout), RUN_SETUP | NEED_WORK_TREE),
     cmd("checkout--worker", Some(checkout_worker::cmd_checkout_worker), RUN_SETUP | NEED_WORK_TREE),
     cmd("checkout-index", Some(checkout_index::cmd_checkout_index), RUN_SETUP | NEED_WORK_TREE),
     cmd("cherry", Some(log::cmd_cherry), RUN_SETUP),
@@ -504,7 +504,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("repo", None, RUN_SETUP),
     cmd("rerere", Some(rerere::cmd_rerere), RUN_SETUP),
     cmd("reset", None, RUN_SETUP),
-    cmd("restore", None, RUN_SETUP | NEED_WORK_TREE),
+    cmd("restore", Some(checkout::cmd_restore), RUN_SETUP | NEED_WORK_TREE),
     cmd("rev-list", Some(rev_list::cmd_rev_list), RUN_SETUP | NO_PARSEOPT),
     cmd("rev-parse", Some(rev_parse::cmd_rev_parse), NO_PARSEOPT),
     cmd("revert", Some(revert::cmd_revert), RUN_SETUP | NEED_WORK_TREE),
@@ -521,7 +521,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("status", Some(commit::cmd_status), RUN_SETUP | NEED_WORK_TREE),
     cmd("stripspace", Some(stripspace::cmd_stripspace), 0),
     cmd("submodule--helper", None, RUN_SETUP),
-    cmd("switch", None, RUN_SETUP | NEED_WORK_TREE),
+    cmd("switch", Some(checkout::cmd_switch), RUN_SETUP | NEED_WORK_TREE),
     cmd("symbolic-ref", Some(symbolic_ref::cmd_symbolic_ref), RUN_SETUP),
     cmd("tag", Some(tag::cmd_tag), RUN_SETUP | DELAY_PAGER_CONFIG),
     cmd("unpack-file", Some(unpack_file::cmd_unpack_file), RUN_SETUP | NO_PARSEOPT),

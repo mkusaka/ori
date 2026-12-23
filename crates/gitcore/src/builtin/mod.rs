@@ -5,6 +5,7 @@ pub mod branch;
 pub mod cat_file;
 pub mod check_mailmap;
 pub mod check_ref_format;
+pub mod checkout;
 pub mod checkout_index;
 pub mod checkout_worker;
 pub mod column;
