@@ -272,7 +272,7 @@ builtin/show-index.c	gitcore::builtin::show_index	ported
 builtin/credential-store.c	gitcore::builtin::credential_store	ported
 builtin/credential-cache.c	gitcore::builtin::credential_cache	ported
 builtin/credential-cache--daemon.c	gitcore::builtin::credential_cache_daemon	ported
-archive.c	gitcore::archive	ported ($Format$ of export-subst needs pretty.c)
+archive.c	gitcore::archive	ported
 archive-tar.c	gitcore::archive::archive_tar	ported
 archive-zip.c	gitcore::archive::archive_zip	ported
 builtin/archive.c	gitcore::builtin::archive	ported (--remote needs transport.c)

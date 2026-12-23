@@ -13,7 +13,7 @@ use crate::credential::now;
 use crate::cstdlib::strtol;
 use crate::date::approxidate;
 use crate::dir::match_pathspec;
-use crate::environment::git_default_config;
+use crate::environment::{DEFAULT_ABBREV, git_default_config};
 use crate::git_zlib::Z_DEFAULT_COMPRESSION;
 use crate::hash::ObjectId;
 use crate::object::{ObjectType, S_IFLNK, S_IFMT, S_IFREG, canon_mode, s_isdir, s_isgitlink};
@@ -22,6 +22,7 @@ use crate::parse_options::*;
 use crate::parse_options_cb::opt_verbose;
 use crate::path::relative_path;
 use crate::pathspec::{PATHSPEC_PREFER_CWD, Pathspec, parse_pathspec};
+use crate::pretty::{PrettyPrintContext, repo_format_commit_message};
 use crate::quote::unquote_c_style;
 use crate::refs::repo_dwim_ref;
 use crate::repository::{Repository, the_repository};
@@ -77,6 +78,8 @@ pub struct ArchiverArgs {
     pub verbose: bool,
     pub compression_level: i32,
     pub extra_files: Vec<ExtraFile>,
+    /// How often `$Format$` may still use %(describe).
+    describe_invocations: Cell<u32>,
 }
 
 impl ArchiverArgs {
@@ -116,20 +119,21 @@ pub fn init_archivers() {
     archive_zip::init_zip_archiver();
 }
 
-/// Placeholder until pretty.c is ported. The context to pass on has DATE_NORMAL
-/// dates, DEFAULT_ABBREV and at most one invocation of describe per archive.
-fn repo_format_commit_message(_commit: CommitRef, _format: &[u8], _sb: &mut Vec<u8>) {
-    die!("not ported: repo_format_commit_message() for export-subst");
-}
-
-fn format_subst(commit: CommitRef, mut src: &[u8]) -> Vec<u8> {
+fn format_subst(commit: CommitRef, mut src: &[u8], describe_invocations: &Cell<u32>) -> Vec<u8> {
     const START: &[u8] = b"$Format:";
+    let ctx = PrettyPrintContext {
+        abbrev: DEFAULT_ABBREV.get(),
+        describe_max_invocations: Some(describe_invocations),
+        ..PrettyPrintContext::default()
+    };
     let mut buf = Vec::new();
     while let Some(start) = src.windows(START.len()).position(|w| w == START) {
         let rest = &src[start + START.len()..];
         let Some(len) = rest.iter().position(|&c| c == b'$') else { break };
         buf.extend_from_slice(&src[..start]);
-        repo_format_commit_message(commit, &rest[..len], &mut buf);
+        // A format ends at a NUL, as in C.
+        let format = rest[..len].split(|&c| c == 0).next().unwrap_or_default();
+        repo_format_commit_message(the_repository(), commit, format, &mut buf, &ctx);
         src = &rest[len + 1..];
     }
     buf.extend_from_slice(src);
@@ -152,7 +156,7 @@ fn object_file_to_archive(
             buffer = converted;
         }
         if let Some(commit) = args.commit.filter(|_| export_subst) {
-            buffer = format_subst(commit, &buffer);
+            buffer = format_subst(commit, &buffer, &args.describe_invocations);
         }
     }
     Some(buffer)
@@ -596,6 +600,7 @@ pub fn write_archive(
         verbose: options.verbose,
         compression_level: options.compression_level,
         extra_files: options.extra_files,
+        describe_invocations: Cell::new(1),
     };
     (ar.write_archive)(&ar, &mut args)
 }

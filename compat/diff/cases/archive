@@ -136,3 +136,9 @@ printf '0009hello0000' | git upload-archive .
 printf '0009' | git upload-archive .
 printf zzzz | git upload-archive .
 git upload-archive . </dev/null
+git archive subst
+git archive subst:
+git archive --format=zip subst >z.zip; unzip -p z.zip; rm z.zip
+git archive subst crlf | tar xOf -
+git -c core.abbrev=12 -c log.date=iso archive subst subst | tar xOf -
+git -c i18n.logOutputEncoding=latin1 archive --prefix=p/ subst subst | tar xOf -

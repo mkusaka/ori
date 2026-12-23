@@ -29,3 +29,8 @@ if ($seen && $n) { $b = ord substr $p, 4; print "\n[$b]" if $b != $last; $last =
 exit $s
 EOF
 chmod +x ../request
+printf 'a $Format:%%H$ $Format:%%h %%an <%%ae> %%ad%%n%%cd %%s$\nb $Format:%%d %%D %%P%%x41$$Format:$\nc $Format:%%q %%$ $Format:%%w(20,1,2)%%b%%w()$ $Format:open\n' >../subst
+printf '$Format:%%s\0%%H$ x\0$Format:%%s$\n' >../substnul; printf '* export-subst\ncrlf text eol=crlf\n' >../substattr
+(export GIT_INDEX_FILE=.git/subst.index; for f in subst substnul crlf .gitattributes; do src=$f; [ $f = crlf ] && src=subst; [ $f = .gitattributes ] && src=substattr
+git update-index --add --cacheinfo 100644,$(git hash-object -w ../$src),$f; done; printf 'subject $Format:%%H$\n\nbody text that is long enough to be wrapped at least once\n' | git commit-tree -p HEAD $(git write-tree) >../substcommit; rm .git/subst.index)
+git tag subst $(cat ../substcommit)
