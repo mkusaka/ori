@@ -269,6 +269,12 @@ impl Repository {
         self.hash_algo.get()
     }
 
+    /// `null_oid(repo->hash_algo)`: also usable outside a repository, where the
+    /// algorithm is unknown.
+    pub fn null_oid(&self) -> ObjectId {
+        self.hash_algo_opt().unwrap_or(HashAlgo::Sha1).null_oid()
+    }
+
     pub fn objects(&self) -> &'static Odb {
         self.objects.get().unwrap_or_else(|| BUG!("repository hasn't been set up"))
     }

@@ -74,6 +74,8 @@ def main():
     ap.add_argument("-v", action="store_true", help="show the values that differ")
     ap.add_argument("cases", nargs="*")
     args = ap.parse_args()
+    # The cases run elsewhere: with relative directories PATH would select the system's Git.
+    args.upstream, args.ori = args.upstream.absolute(), args.ori.absolute()
     upstream_bin, ori_bin = args.upstream / "bin-wrappers", args.ori / "bin"
     # Without this check a missing build would silently select the system's Git.
     for path in (upstream_bin, ori_bin):

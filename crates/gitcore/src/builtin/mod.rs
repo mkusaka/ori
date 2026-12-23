@@ -9,6 +9,7 @@ pub mod credential;
 pub mod diff;
 pub mod fsmonitor_daemon;
 pub mod get_tar_commit_id;
+pub mod grep;
 pub mod hook;
 pub mod init_db;
 pub mod interpret_trailers;
