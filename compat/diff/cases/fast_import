@@ -46,13 +46,13 @@ git config pack.packsizelimit 1; ./imp basic
 ./imp many --active-branches=1 --max-pack-size=1; ls .git/objects/pack
 ./imp many --max-pack-size=1m --export-pack-edges=edges; cat edges
 ./imp many --max-pack-size=1000
-./imp delta; git verify-pack -v .git/objects/pack/pack-*.idx | grep -v '^\.git'
+./imp delta; git verify-pack -v .git/objects/pack/pack-*.idx
 ./imp delta --depth=3; git verify-pack -v .git/objects/pack/pack-*.idx | grep -v '^\.git'; git fsck
 ./imp delta --max-depth=3
 git config pack.depth 2; ./imp delta; git fsck
 ./imp branches --active-branches=2; git for-each-ref; git ls-tree -r b1; git ls-tree -r b8
 ./imp branches --active-branches=0
-./imp big --big-file-threshold=10; git log --raw --format=%s big; git verify-pack -v .git/objects/pack/pack-*.idx | grep -v '^\.git'
+./imp big --big-file-threshold=10; git log --raw --format=%s big; git verify-pack -v .git/objects/pack/pack-*.idx
 git config core.bigfilethreshold 10; git config fastimport.unpacklimit 1; ./imp big; git fsck; git show big:y
 ./imp big --big-file-threshold=37; git show big:y
 ./imp big --big-file-threshold=x

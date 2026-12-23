@@ -171,26 +171,26 @@ git rev-list --exclude-promisor-objects --objects HEAD
 git rev-list --objects --filter=blob:none HEAD
 git rev-list --objects --filter=blob:none HEAD:top HEAD
 git rev-list --objects --filter=blob:none --filter-provided-objects HEAD:top HEAD
-git rev-list --objects --filter=blob:none --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=blob:none --filter-print-omitted HEAD
 git rev-list --objects --filter=blob:limit=1 HEAD
 git rev-list --objects --filter=blob:limit=1k HEAD
-git rev-list --objects --filter=blob:limit=1k --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=blob:limit=1k --filter-print-omitted HEAD
 git rev-list --objects --filter=tree:0 HEAD
-git rev-list --objects --filter=tree:0 --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=tree:0 --filter-print-omitted HEAD
 git rev-list --objects --filter=tree:1 HEAD
 git rev-list --objects --filter=tree:2 HEAD
-git rev-list --objects --filter=tree:2 --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=tree:2 --filter-print-omitted HEAD
 git rev-list --objects --filter=object:type=commit --all
 git rev-list --objects --filter=object:type=tree --all
 git rev-list --objects --filter=object:type=blob --all
 git rev-list --objects --filter=object:type=tag --all
 git rev-list --objects --filter=object:type=blob --filter-provided-objects --all
 git rev-list --objects --filter=sparse:oid=refs/sparse HEAD
-git rev-list --objects --filter=sparse:oid=refs/sparse --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=sparse:oid=refs/sparse --filter-print-omitted HEAD
 git rev-list --objects --filter=sparse:oid=nothing HEAD
 git rev-list --objects --filter=sparse:path=x HEAD
 git rev-list --objects --filter=combine:blob:none+tree:2 HEAD
-git rev-list --objects --filter=combine:tree:3+blob:limit=2 --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=combine:tree:3+blob:limit=2 --filter-print-omitted HEAD
 git rev-list --objects --filter=blob:none --filter=tree:1 HEAD
 git rev-list --objects --filter=blob:none --no-filter HEAD
 git rev-list --objects --filter=nope HEAD

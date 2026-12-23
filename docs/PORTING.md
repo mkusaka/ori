@@ -150,6 +150,12 @@ failure does not count as passing because of such an error.
 * `cargo test` and `cargo clippy --all-targets` stay clean.
 * `compat/diff/run.py` compares commands, output and repository files between
   the two implementations for the cases in `compat/diff/cases`.
+  `--again 3` tells whether upstream varies by itself: only then may a case be
+  changed or filtered. `--record-known` writes the exact results of `known:`
+  lines (made on macOS; the text of `errno` and of the build differs elsewhere).
+* `compat/harness/report.py` ends with 1 if there is anything to look at.
+* `compat/audit/controls/run.py` shows which mistakes the harnesses find; run
+  it after a change of a harness. See `docs/harness-audit.md`.
 * `compat/interop/interop.py` changes repositories with both implementations in
   turns and compares everything with upstream alone, for the workflows in
   `compat/interop/workflows` and the variants of `compat/interop/matrix.tsv`;
