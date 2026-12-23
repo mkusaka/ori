@@ -45,6 +45,7 @@ pub mod read_tree;
 pub mod reflog;
 pub mod refs;
 pub mod replace;
+pub mod rev_parse;
 pub mod shortlog;
 pub mod show_index;
 pub mod show_ref;
