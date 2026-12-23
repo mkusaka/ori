@@ -159,11 +159,16 @@ impl Stream {
 
     /// `fread()`: short only at end of file or on error.
     pub fn read(&mut self, buf: &mut [u8]) -> usize {
+        self.allocate();
+        let size = if self.unbuffered { 1 } else { self.size };
         let mut done = 0;
         while done < buf.len() {
-            // A request that is not smaller than the buffer goes past it.
-            if self.rpos == self.rbuf.len() && !self.eof && self.size != 0 && buf.len() - done >= self.size {
-                match xread(self.fd, &mut buf[done..]) {
+            // A request that is not smaller than the buffer goes past it. GNU keeps
+            // to whole blocks, and here it tries again after the end of the file.
+            let wanted = buf.len() - done;
+            if self.rpos == self.rbuf.len() && wanted >= size && !(BSD && self.eof) {
+                let len = if BSD || size < 128 { wanted } else { wanted - wanted % size };
+                match xread(self.fd, &mut buf[done..done + len]) {
                     0 => self.eof = true,
                     n if n < 0 => self.failed = true,
                     n => {
@@ -506,5 +511,19 @@ mod tests {
         let mut stream = Stream::standard(-1);
         stream.allocate();
         assert_eq!(stream.size, BUFSZ);
+    }
+    #[test]
+    fn close_after_a_failed_flush() {
+        let mut fds = [0; 2];
+        // SAFETY: there is space for two descriptors; the first is closed only here.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            libc::close(fds[0]);
+        }
+        let mut stream = Stream::from_fd(fds[1]);
+        stream.write(b"nobody reads this\n");
+        assert!(!stream.flush() && errno() == libc::EPIPE && stream.error());
+        assert_eq!(stream.close(), !BSD);
     }
 }
