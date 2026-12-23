@@ -13,6 +13,10 @@ The criteria below, `criteria.json` and `workloads.py` were written before the
 first measurement. Workloads may be added; existing ones and the criteria must
 not be changed to fit a result.
 
+Upstream is `make install` of the build of `compat/upstream/build.sh`. Move its
+`share/locale` away afterwards: the binary that the other comparisons use looks for
+translations there.
+
 ## Criteria
 
 A workload is at parity in a session if all of this holds:
