@@ -17,6 +17,8 @@
 # other rules for names and times. The container has no network except for
 # downloading crates, and there is no other Git in it.
 #
+# HEAD is the commit that is sent, or ORI_REV if that is set.
+#
 # With LANE_IN=lima all of this happens in a virtual machine instead, see lima.sh.
 #
 # JOBS (default 3) limits the load. The full lanes do not start while the load of
@@ -28,6 +30,7 @@ root=$(cd "$here/../.." && pwd)
 src=${ORI_GIT_SRC:-$HOME/src/github.com/git/git}
 jobs=${JOBS:-3}
 image=ori-linux:$tag
+rev=$(git -C "$root" rev-parse --verify "${ORI_REV:-HEAD}^{commit}")
 
 die () { echo >&2 "$*"; exit 1; }
 
@@ -36,7 +39,7 @@ in_container () {
 	network=$1 script=$2; shift 2
 	docker run --rm -i --init --platform linux/arm64 --network "$network" --cpus "$jobs" \
 		-v ori-linux-tree:/ori -v ori-linux-cargo:/cargo \
-		-e JOBS="$jobs" -e ORI_COMMIT="$(git -C "$root" rev-parse HEAD)" \
+		-e JOBS="$jobs" -e ORI_COMMIT="$rev" \
 		"$image" sh -euc "$script" sh "$@"
 }
 
@@ -49,11 +52,11 @@ stop () {
 }
 test "${LANE_IN:-docker}" = docker || . "$here/$LANE_IN.sh"
 
-# The commit HEAD, without what was built or recorded. The files get the current
+# The commit, without what was built or recorded. The files get the current
 # time: with that of the commit, cargo could take them for unchanged.
 send_tree () {
 	in_container none 'find . -mindepth 1 -maxdepth 1 ! -name .work ! -name target -exec rm -rf {} +'
-	git -C "$root" archive HEAD | in_container none 'tar -xmf -'
+	git -C "$root" archive "$rev" | in_container none 'tar -xmf -'
 }
 
 check_load () {
@@ -92,12 +95,13 @@ upstream)
 reference)
 	check_load
 	send_tree
+	# A slow machine must not shape the manifest.
 	in_container none '
 		test ! -e .work/runs/upstream || { echo >&2 "there are results already"; exit 1; }
 		for lane in sha1-files sha256-files sha1-reftable sha256-reftable; do
-			python3 compat/harness/run.py --impl upstream --lane $lane --jobs "$JOBS"
+			python3 compat/harness/run.py --impl upstream --lane $lane --jobs "$JOBS" --timeout 7200
 		done
-		python3 compat/harness/run.py --impl upstream --label subject --trace-subject --jobs "$JOBS"'
+		python3 compat/harness/run.py --impl upstream --label subject --trace-subject --jobs "$JOBS" --timeout 7200'
 	;;
 manifest)
 	tsv=$root/compat/manifest/linux.tsv

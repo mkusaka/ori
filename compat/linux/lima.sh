@@ -20,7 +20,7 @@ in_container () {
 	limactl shell --workdir / "$vm" sudo sh -c 'cd /ori && exec '"$isolate"' setpriv --reuid=tester --regid=tester \
 		--init-groups --no-new-privs env -i HOME=/home/tester USER=tester LOGNAME=tester SHELL=/bin/sh LANG=C.UTF-8 \
 		PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin TMPDIR=/var/tmp CARGO_HOME=/cargo ORI_WORK=/ori/.work "$@"' sh \
-		JOBS="$jobs" ORI_COMMIT="$(git -C "$root" rev-parse HEAD)" sh -euc "$script" sh "$@"
+		JOBS="$jobs" ORI_COMMIT="$rev" sh -euc "$script" sh "$@"
 }
 
 # The commands of a RUN in the Dockerfile that begin with "$1".
