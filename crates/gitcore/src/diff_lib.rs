@@ -6,8 +6,8 @@ use crate::commit::lookup_commit_reference;
 use crate::commit_reach::repo_get_merge_bases;
 use crate::diff::{
     CombineDiffParent, CombineDiffPath, DIFF_FORMAT_PATCH, DIFF_STATUS_MODIFIED, DiffAddRemove, DiffChange, DiffFlags,
-    DiffOptions, diff_addremove, diff_can_quit_early, diff_change, diff_flush, diff_same, diff_set_mnemonic_prefix,
-    diff_setup_done, diff_unmerge, diffcore_fix_diff_index, diffcore_std,
+    DiffOptions, diff_addremove, diff_can_quit_early, diff_change, diff_flush, diff_result_code, diff_same,
+    diff_set_mnemonic_prefix, diff_setup_done, diff_unmerge, diffcore_fix_diff_index, diffcore_std,
 };
 use crate::hash::ObjectId;
 use crate::object_name::repo_get_oid;
@@ -31,6 +31,8 @@ use std::rc::Rc;
 
 /// report racily-clean paths as modified
 pub const DIFF_RACY_IS_MODIFIED: u32 = 0o2;
+/// Accepted by `run_diff_files()`, where it no longer has a meaning.
+pub const DIFF_SILENT_ON_REMOVED: u32 = 0o1;
 
 pub const DIFF_INDEX_CACHED: u32 = 0o1;
 pub const DIFF_INDEX_MERGE_BASE: u32 = 0o2;
@@ -606,6 +608,15 @@ pub fn index_differs_from(
     rev.diffopt.ita_invisible_in_index = ita_invisible_in_index;
     run_diff_index(&mut rev, DIFF_INDEX_CACHED);
     rev.diffopt.flags.has_changes
+}
+
+/// `diff_result_code()`: the exit code, after dropping the objects of remerged
+/// commits.
+pub fn rev_result_code(revs: &mut RevInfo) -> i32 {
+    if let Some(objdir) = revs.remerge_objdir.take() {
+        objdir.destroy();
+    }
+    diff_result_code(&revs.diffopt)
 }
 
 /// `show_interdiff()`

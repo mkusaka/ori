@@ -82,6 +82,14 @@ impl PatchIds {
         !self.find(commit, true).is_empty()
     }
 
+    /// The commits in the set whose header-only patch ID is that of `commit`;
+    /// the comparison function that always matches in C.
+    pub fn header_matches(&mut self, commit: CommitRef) -> Vec<CommitRef> {
+        commit_patch_id(commit, &mut self.diffopts, true)
+            .and_then(|header_only| self.patches.get(&header_only))
+            .map_or_else(Vec::new, |ids| ids.iter().map(|id| id.commit).collect())
+    }
+
     fn find(&mut self, commit: CommitRef, first_only: bool) -> Vec<CommitRef> {
         let mut found = Vec::new();
         let Some(header_only) = commit_patch_id(commit, &mut self.diffopts, true) else { return found };

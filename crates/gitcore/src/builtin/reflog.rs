@@ -1,5 +1,6 @@
 //! `git reflog`. Ported from builtin/reflog.c.
 
+use crate::builtin::log::cmd_log_reflog;
 use crate::commit::SAVE_COMMIT_BUFFER;
 use crate::config::repo_config;
 use crate::date::parse_expiry_date;
@@ -45,15 +46,10 @@ fn collect_reflogs(repo: &'static Repository, single_worktree: bool) -> StringLi
     reflogs
 }
 
-/// `cmd_log_reflog()` of builtin/log.c needs revision.c.
-fn cmd_log_reflog(_args: Vec<Vec<u8>>, _prefix: Option<&'static [u8]>, _repo: &'static Repository) -> i32 {
-    die!("not ported: git reflog show");
-}
-
 fn cmd_reflog_show(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: &'static Repository) -> i32 {
     let flags = PARSE_OPT_KEEP_DASHDASH | PARSE_OPT_KEEP_ARGV0 | PARSE_OPT_KEEP_UNKNOWN_OPT;
     parse_options(&mut args, prefix, &[], &[SHOW_USAGE], flags);
-    cmd_log_reflog(args, prefix, repo)
+    cmd_log_reflog(args, prefix, Some(repo))
 }
 
 fn cmd_reflog_list(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: &'static Repository) -> i32 {
@@ -270,6 +266,6 @@ pub fn cmd_reflog(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: O
             args.remove(0);
             func(args, prefix, repo)
         }
-        None => cmd_log_reflog(args, prefix, repo),
+        None => cmd_log_reflog(args, prefix, Some(repo)),
     }
 }

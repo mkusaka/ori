@@ -220,7 +220,7 @@ refspec.c	gitcore::refspec	ported
 pack-refs.c	gitcore::pack_refs	ported
 list-objects-filter-options.c	gitcore::list_objects_filter_options	ported
 diff-no-index.c	gitcore::diff_no_index	ported
-builtin/diff.c	gitcore::builtin::diff	partial (only --no-index)
+builtin/diff.c	gitcore::builtin::diff	ported
 refs/reftable-backend.c	gitcore::refs::reftable_backend	ported
 fsck.c	gitcore::fsck	ported
 protocol.c	gitcore::protocol	ported
@@ -290,6 +290,12 @@ builtin/show-ref.c	gitcore::builtin::show_ref	ported
 builtin/update-ref.c	gitcore::builtin::update_ref	ported
 builtin/pack-refs.c	gitcore::builtin::pack_refs	ported
 builtin/refs.c	gitcore::builtin::refs	partial (verify waits for fsck.c options, list for ref-filter.c)
-builtin/reflog.c	gitcore::builtin::reflog	partial (show waits for builtin/log.c, expire --stale-fix for reachable.c)
+builtin/reflog.c	gitcore::builtin::reflog	partial (expire --stale-fix for reachable.c)
 remote.c	gitcore::remote	ported (ahead/behind counts come from commit-reach.c)
 branch.c	gitcore::branch	ported (waits for wt-status.c and sequencer.c in worktrees with an operation in progress, and for submodule-config.c with --recurse-submodules)
+builtin/diff-files.c	gitcore::builtin::diff_files	ported
+builtin/diff-index.c	gitcore::builtin::diff_index	ported
+builtin/diff-tree.c	gitcore::builtin::diff_tree	ported
+builtin/log.c	gitcore::builtin::log	ported
+builtin/shortlog.c	gitcore::shortlog, gitcore::builtin::shortlog	ported
+range-diff.c	gitcore::range_diff	partial (show_range_diff waits for parse_git_diff_header of apply.c)
