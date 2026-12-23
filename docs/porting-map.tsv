@@ -375,3 +375,4 @@ builtin/merge-file.c	gitcore::builtin::merge_file	ported
 builtin/merge-index.c	gitcore::builtin::merge_index	ported
 builtin/merge-recursive.c	gitcore::builtin::merge_recursive	ported (not compared with upstream yet)
 builtin/rerere.c	gitcore::builtin::rerere	ported (not compared with upstream yet)
+builtin/add.c	gitcore::builtin::add	partial (--interactive and --patch need add-interactive.c)

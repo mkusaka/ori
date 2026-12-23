@@ -1,0 +1,9 @@
+git init -q -b main r
+cd r
+echo a >a; echo b >b; mkdir d; echo x >d/x; echo y >d/y; echo x >run; chmod +x run
+printf '*.o\n/ign/\n' >.gitignore
+git add .; git commit -qm base
+echo a2 >a; rm b; echo n >d/new; echo z >z; echo o >z.o; mkdir ign; echo i >ign/f; ln -s a link
+mkdir 'sp ace'; echo q >'sp ace/q"t'
+git init -q sub; git -C sub commit -qm s --allow-empty
+git clone -q sub ../clone 2>/dev/null

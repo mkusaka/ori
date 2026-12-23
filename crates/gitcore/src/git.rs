@@ -2,7 +2,7 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    apply, branch, cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker, column, commit,
+    add, apply, branch, cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker, column, commit,
     commit_graph, commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon,
     credential_store, diff, diff_files, diff_index, diff_tree, for_each_ref, fsck, fsmonitor_daemon, get_tar_commit_id,
     grep, hash_object, hook, index_pack, init_db, interpret_trailers, log, ls_files, ls_tree, mailinfo, mailsplit,
@@ -391,7 +391,7 @@ fn run_builtin(p: &CmdStruct, mut argv: Vec<Vec<u8>>, repo: &'static Repository)
 }
 
 static COMMANDS: &[CmdStruct] = &[
-    cmd("add", None, RUN_SETUP | NEED_WORK_TREE),
+    cmd("add", Some(add::cmd_add), RUN_SETUP | NEED_WORK_TREE),
     cmd("am", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("annotate", None, RUN_SETUP),
     cmd("apply", Some(apply::cmd_apply), RUN_SETUP_GENTLY),
@@ -515,7 +515,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("show-index", Some(show_index::cmd_show_index), RUN_SETUP_GENTLY),
     cmd("show-ref", Some(show_ref::cmd_show_ref), RUN_SETUP),
     cmd("sparse-checkout", None, RUN_SETUP),
-    cmd("stage", None, RUN_SETUP | NEED_WORK_TREE),
+    cmd("stage", Some(add::cmd_add), RUN_SETUP | NEED_WORK_TREE),
     cmd("stash", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("status", Some(commit::cmd_status), RUN_SETUP | NEED_WORK_TREE),
     cmd("stripspace", Some(stripspace::cmd_stripspace), 0),
