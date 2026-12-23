@@ -212,9 +212,10 @@ fn murmur3_seeded_v2(seed: u32, data: &[u8]) -> u32 {
     murmur3_seeded(seed, data, u32::from)
 }
 
-/// The signed characters of version 1 were not intended.
+/// The characters of version 1 are signed or not, depending on the platform,
+/// which was not intended.
 fn murmur3_seeded_v1(seed: u32, data: &[u8]) -> u32 {
-    murmur3_seeded(seed, data, |c| i32::from(c as i8) as u32)
+    murmur3_seeded(seed, data, |c| i32::from(c as libc::c_char) as u32)
 }
 
 pub fn test_bloom_murmur3_seeded(seed: u32, data: &[u8], version: i32) -> u32 {

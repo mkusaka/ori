@@ -67,10 +67,9 @@ pub struct ListObjectsFilterOptions {
 
 const RESERVED_NON_WS: &[u8] = b"~`!@#$^&*()[]{}\\;'\",<>?";
 
-/// `*c <= ' '` of a char, which is signed for all supported C compilers but
-/// those on ARM Linux.
+/// `*c <= ' '` of a char, which is signed except on ARM Linux
 fn is_reserved(c: u8) -> bool {
-    c as i8 <= b' ' as i8 || RESERVED_NON_WS.contains(&c)
+    c as libc::c_char <= b' ' as libc::c_char || RESERVED_NON_WS.contains(&c)
 }
 
 fn has_reserved_character(sub_spec: &[u8]) -> Result<(), Vec<u8>> {

@@ -270,6 +270,10 @@ pub fn repo_setup(r: &Repository) {
 }
 
 fn highres_nanos() -> u64 {
+    // Upstream uses clock_gettime() only where config.mak.uname knows about it.
+    if cfg!(target_os = "macos") {
+        return 0;
+    }
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: `ts` is valid for writes.
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
