@@ -34,7 +34,7 @@ use crate::wrapper::{close, lstat, rmdir_or_warn, s_islnk, unlink_or_warn};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(i32)]
 pub enum SubmoduleRecurseMode {
     Only = -5,
@@ -43,6 +43,7 @@ pub enum SubmoduleRecurseMode {
     None = -2,
     OnDemand = -1,
     Off = 0,
+    #[default]
     Default = 1,
     On = 2,
 }

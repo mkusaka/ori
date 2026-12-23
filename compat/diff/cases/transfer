@@ -2,7 +2,7 @@
 git fetch-pack
 git fetch-pack -h
 git fetch-pack --none ../up
-git fetch-pack ../missing main
+git fetch-pack --upload-pack="$(git config test.up)" ../missing main
 git fetch-pack --diag-url host:path
 git fetch-pack --diag-url ssh://u@host:22/path
 git fetch-pack --diag-url ../up
@@ -16,7 +16,7 @@ git fetch-pack --upload-pack="$(git config test.up)" -v ../up refs/heads/topic
 git fetch-pack --upload-pack="$(git config test.up)" -q ../up refs/heads/topic refs/tags/v2
 git fetch-pack --upload-pack="$(git config test.up)" -k ../up refs/heads/topic; ls .git/objects/pack | sed 's/\..*//'
 git fetch-pack --upload-pack="$(git config test.up)" --include-tag ../up refs/heads/main
-git fetch-pack --upload-pack="$(git config test.up)" --thin -k ../up refs/heads/main
+git fetch-pack --upload-pack="$(git config test.up)" --thin -k ../up refs/heads/main; sed 's/ [0-9].*//' .git/objects/pack/*.keep; rm .git/objects/pack/*.keep
 git fetch-pack --upload-pack="$(git config test.up)" --depth=1 ../up refs/heads/main; cat .git/shallow
 git fetch-pack --upload-pack="$(git config test.up)" --shallow-since=2100-01-01 ../up refs/heads/main
 git fetch-pack --upload-pack="$(git config test.up)" --shallow-exclude=refs/heads/old ../up refs/heads/main; cat .git/shallow
@@ -36,7 +36,7 @@ git -c protocol.version=0 fetch-pack --upload-pack="$(git config test.up)" --dep
 git send-pack
 git send-pack -h
 git send-pack --none ../bare
-git send-pack ../missing main
+git send-pack --receive-pack="$(git config test.rp)" ../missing main
 git send-pack --receive-pack="$(git config test.rp)" ../bare
 git send-pack --receive-pack="$(git config test.rp)" ../bare main
 git send-pack --exec="$(git config test.rp)" ../bare main~1:refs/heads/new

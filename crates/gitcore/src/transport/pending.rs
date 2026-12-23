@@ -14,6 +14,8 @@ pub(crate) const VERIFY_BUNDLE_FSCK: u32 = 1 << 2;
 pub(crate) struct BundleHeader {
     pub references: Vec<(Vec<u8>, ObjectId)>,
     pub hash_algo: HashAlgo,
+    /// Whether `filter.choice` says anything.
+    pub has_filter: bool,
 }
 
 /// Tells files that cannot be bundles from those that need a look at the header.

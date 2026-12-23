@@ -313,6 +313,10 @@ builtin/push.c	gitcore::builtin::push	ported
 builtin/remote.c	gitcore::builtin::remote	ported
 builtin/fetch.c	gitcore::builtin::fetch	ported (git maintenance is not there yet)
 builtin/ls-remote.c	gitcore::builtin::ls_remote	ported
+builtin/clone.c	gitcore::builtin::clone	ported
+builtin/pull.c	gitcore::builtin::pull	ported (checkout_fast_forward() of merge.c is not there yet)
+builtin/remote-ext.c	gitcore::builtin::remote_ext	ported
+builtin/remote-fd.c	gitcore::builtin::remote_fd	ported
 rebase.c	gitcore::rebase	ported
 builtin/diff-files.c	gitcore::builtin::diff_files	ported
 builtin/diff-index.c	gitcore::builtin::diff_index	ported

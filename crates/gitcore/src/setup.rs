@@ -32,6 +32,11 @@ use crate::wrapper::*;
 pub static FORCE_BARE_REPOSITORY: Flag = Flag::new(false);
 static HAVE_REPOSITORY: Flag = Flag::new(false);
 static ORIGINAL_CWD: Text = Text::new();
+/// For a clone, whose repository was not found but made.
+pub(crate) fn set_have_repository() {
+    HAVE_REPOSITORY.set(true);
+}
+
 /// The directory in which the process was started, until setup is done.
 pub static TMP_ORIGINAL_CWD: Text = Text::new();
 

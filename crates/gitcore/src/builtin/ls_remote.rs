@@ -10,7 +10,8 @@ use crate::parse_options::{
 };
 use crate::parse_options_cb::{opt_quiet, opt_string_list};
 use crate::pkt_line::packet_trace_identity;
-use crate::remote::{RefPtr, remote_get};
+use crate::ref_filter::{RefArray, opt_ref_sort, ref_sorting_options};
+use crate::remote::remote_get;
 use crate::repository::{Repository, the_repository};
 use crate::string_list::StringList;
 use crate::transport::{TRANS_OPT_UPLOADPACK, Transport, TransportLsRefsOptions};
@@ -30,13 +31,6 @@ fn tail_match(patterns: &[Vec<u8>], path: &[u8]) -> bool {
     }
     let path = xstrfmt!("/{}", b(path));
     patterns.iter().any(|pattern| wildmatch(pattern, &path, 0))
-}
-
-/// `ref_array_sort(ref_sorting_options(keys), refs)`: without keys, the order is the server's.
-fn sort_refs(keys: &StringList, _refs: &mut [RefPtr]) {
-    if !keys.is_empty() {
-        die!("not ported: ls-remote --sort (ref-filter.c)");
-    }
 }
 
 pub fn cmd_ls_remote(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Option<&'static Repository>) -> i32 {
@@ -59,7 +53,7 @@ pub fn cmd_ls_remote(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _rep
         opt_bit(b'h', "heads", &flags, "deprecated synonym for --branches", REF_BRANCHES).flags(PARSE_OPT_HIDDEN),
         opt_bit(0, "refs", &flags, "do not show peeled tags", REF_NORMAL),
         opt_bool(0, "get-url", &get_url, "take url.<base>.insteadOf into account"),
-        opt_string_list(0, "sort", &sorting_options, "key", "field name to sort on"),
+        opt_ref_sort(&sorting_options),
         opt_set_int(0, "exit-code", &status, "exit with exit code 2 if no matching refs are found", 2)
             .flags(PARSE_OPT_NOCOMPLETE),
         opt_bool(0, "symref", &show_symref_target, "show underlying ref in addition to the object pointed by it"),
@@ -117,7 +111,7 @@ pub fn cmd_ls_remote(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _rep
         transport.server_options = Some(server_options);
     }
 
-    let mut refs = transport.get_remote_refs(Some(&mut transport_options));
+    let refs = transport.get_remote_refs(Some(&mut transport_options));
     if !refs.is_empty() {
         the_repository().set_hash_algo(transport.hash_algo);
     }
@@ -129,16 +123,22 @@ pub fn cmd_ls_remote(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _rep
         printf!("object-format: {}\n", transport.hash_algo.name());
     }
 
-    refs.retain(|ref_| check_ref_type(ref_, flags) && tail_match(&patterns, &ref_.name));
-    sort_refs(&sorting_options.borrow(), &mut refs);
-
+    let mut ref_array = RefArray::default();
     for ref_ in &refs {
+        if check_ref_type(ref_, flags) && tail_match(&patterns, &ref_.name) {
+            let item = ref_array.push(&ref_.name, ref_.old_oid.get(), None);
+            item.symref.clone_from(&ref_.symref);
+        }
+    }
+    ref_array.sort(&ref_sorting_options(&sorting_options.borrow()));
+
+    for ref_ in &ref_array.items {
         if show_symref_target.get()
             && let Some(symref) = ref_.symref.borrow().as_deref()
         {
-            printf!("ref: {}\t{}\n", b(symref), b(&ref_.name));
+            printf!("ref: {}\t{}\n", b(symref), b(&ref_.refname));
         }
-        printf!("{}\t{}\n", ref_.old_oid.get(), b(&ref_.name));
+        printf!("{}\t{}\n", ref_.objectname, b(&ref_.refname));
         // we found something
         status.set(0);
     }

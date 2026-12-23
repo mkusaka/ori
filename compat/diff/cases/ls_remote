@@ -91,3 +91,12 @@ GIT_TRACE_PACKET=1 git ls-remote origin main 2>&1 | sed -n 's/.*packet: *//p' | 
 git config branch.main.remote empty; git ls-remote --show-object-format
 git remote remove origin; git ls-remote -q
 git remote remove origin; git remote remove empty; git ls-remote
+git ls-remote --sort=refname origin
+git ls-remote --sort=-refname origin
+git ls-remote --sort=v:refname --sort=-objectname origin
+git ls-remote --sort=objectname --symref origin
+git ls-remote --sort=bogus origin
+git ls-remote --sort= origin
+git ls-remote --sort=-version:refname -t origin
+cd ..; git ls-remote --sort=-refname --upload-pack="$(git -C repo config remote.origin.uploadpack)" up
+cd ..; git ls-remote --sort=objecttype --upload-pack="$(git -C repo config remote.origin.uploadpack)" up

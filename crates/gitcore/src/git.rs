@@ -2,14 +2,15 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    apply, branch, cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker, column, commit,
+    apply, branch, cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker, clone, column, commit,
     commit_graph, commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon,
     credential_store, diff, diff_files, diff_index, diff_tree, fetch, fetch_pack, for_each_ref, fsck, fsmonitor_daemon,
     get_tar_commit_id, grep, hash_object, hook, index_pack, init_db, interpret_trailers, log, ls_files, ls_remote,
     ls_tree, mailinfo, mailsplit, merge_base, mktag, mktree, multi_pack_index, name_rev, notes, pack_objects,
-    pack_redundant, pack_refs, patch_id, prune, prune_packed, push, read_tree, reflog, refs, remote, replace, rev_list,
-    rev_parse, send_pack, shortlog, show_index, show_ref, stripspace, symbolic_ref, tag, unpack_file, unpack_objects,
-    update_index, update_ref, update_server_info, url_parse, var, verify_commit, verify_pack, verify_tag, write_tree,
+    pack_redundant, pack_refs, patch_id, prune, prune_packed, pull, push, read_tree, reflog, refs, remote, remote_ext,
+    remote_fd, replace, rev_list, rev_parse, send_pack, shortlog, show_index, show_ref, stripspace, symbolic_ref, tag,
+    unpack_file, unpack_objects, update_index, update_ref, update_server_info, url_parse, var, verify_commit,
+    verify_pack, verify_tag, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -413,7 +414,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("cherry", Some(log::cmd_cherry), RUN_SETUP),
     cmd("cherry-pick", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("clean", None, RUN_SETUP | NEED_WORK_TREE),
-    cmd("clone", None, 0),
+    cmd("clone", Some(clone::cmd_clone), 0),
     cmd("column", Some(column::cmd_column), RUN_SETUP_GENTLY),
     cmd("commit", Some(commit::cmd_commit), RUN_SETUP | NEED_WORK_TREE),
     cmd("commit-graph", Some(commit_graph::cmd_commit_graph), RUN_SETUP),
@@ -486,7 +487,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("pickaxe", None, RUN_SETUP),
     cmd("prune", Some(prune::cmd_prune), RUN_SETUP),
     cmd("prune-packed", Some(prune_packed::cmd_prune_packed), RUN_SETUP),
-    cmd("pull", None, RUN_SETUP | NEED_WORK_TREE),
+    cmd("pull", Some(pull::cmd_pull), RUN_SETUP | NEED_WORK_TREE),
     cmd("push", Some(push::cmd_push), RUN_SETUP),
     cmd("range-diff", None, RUN_SETUP | USE_PAGER),
     cmd("read-tree", Some(read_tree::cmd_read_tree), RUN_SETUP),
@@ -495,8 +496,8 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("reflog", Some(reflog::cmd_reflog), RUN_SETUP),
     cmd("refs", Some(refs::cmd_refs), RUN_SETUP),
     cmd("remote", Some(remote::cmd_remote), RUN_SETUP),
-    cmd("remote-ext", None, NO_PARSEOPT),
-    cmd("remote-fd", None, NO_PARSEOPT),
+    cmd("remote-ext", Some(remote_ext::cmd_remote_ext), NO_PARSEOPT),
+    cmd("remote-fd", Some(remote_fd::cmd_remote_fd), NO_PARSEOPT),
     cmd("repack", None, RUN_SETUP),
     cmd("replace", Some(replace::cmd_replace), RUN_SETUP),
     cmd("replay", None, RUN_SETUP),
