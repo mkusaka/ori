@@ -797,7 +797,7 @@ impl Transport {
         if !self.git().finished_handshake {
             self.handshake(true, None, true);
         }
-        let args = SendPackArgs {
+        let mut args = SendPackArgs {
             url: Some(self.url.clone()),
             send_mirror: flags & TRANSPORT_PUSH_MIRROR != 0,
             force_update: flags & TRANSPORT_PUSH_FORCE != 0,
@@ -825,7 +825,7 @@ impl Transport {
             die!("support for protocol v2 not implemented yet");
         }
         let is_socket = data.conn.as_ref().is_some_and(Connection::is_socket);
-        let mut ret = send_pack(the_repository(), &args, &mut data.fd, is_socket, remote_refs, &data.extra_have);
+        let mut ret = send_pack(the_repository(), &mut args, &mut data.fd, is_socket, remote_refs, &data.extra_have);
         // Ignore the specific error code to maintain consistent behavior with the
         // "push_refs()" function across different transports, such as
         // "push_refs_with_push()" for HTTP protocol.

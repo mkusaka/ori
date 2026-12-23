@@ -277,3 +277,11 @@ transport.c	gitcore::transport, gitcore::transport::push_status	ported (bundles 
 transport-helper.c	gitcore::transport_helper	ported
 bundle-uri.c	gitcore::bundle_uri	ported (bundles wait for bundle.c)
 fetch-object-info.c	gitcore::fetch_object_info	ported
+fetch-negotiator.c	gitcore::fetch_negotiator	ported
+negotiator/default.c	gitcore::negotiator::default	ported
+negotiator/noop.c	gitcore::negotiator::noop	ported
+negotiator/skipping.c	gitcore::negotiator::skipping	ported
+fetch-pack.c	gitcore::fetch_pack	ported
+send-pack.c	gitcore::send_pack	ported
+serve.c	gitcore::serve	ported (fetch waits for upload-pack.c)
+ls-refs.c	gitcore::ls_refs	ported
