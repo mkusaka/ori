@@ -50,6 +50,8 @@ impl Daemon {
             .args(args)
             .current_dir(dir)
             .env("GIT_EXEC_PATH", exec_path)
+            // The daemon looks for "git" only here; the one of the system must not take its place.
+            .env("PATH", format!("{}:/usr/bin:/bin", exec_path.display()))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("HOME", dir)
             .stdin(Stdio::null())

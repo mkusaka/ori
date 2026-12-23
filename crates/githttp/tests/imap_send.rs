@@ -173,6 +173,7 @@ impl Test {
         let upstream = upstream()?;
         let root = std::env::temp_dir().join(format!("imap-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("tunnel.pl"), TUNNEL).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (scenarios, next) = channel::<Scenario>();
@@ -226,6 +227,25 @@ impl Test {
         ours
     }
 }
+
+/// Ends when the server hangs up. Not every `nc` does.
+const TUNNEL: &str = r#"use strict; use IO::Select; use IO::Socket::INET;
+my $server = IO::Socket::INET->new("127.0.0.1:$ARGV[0]") or exit 1;
+my $all = IO::Select->new($server, \*STDIN);
+while (1) {
+	for my $from ($all->can_read) {
+		my $count = sysread $from, my $data, 65536;
+		if ($count) {
+			syswrite $from == $server ? \*STDOUT : $server, $data;
+		} elsif ($from == $server) {
+			exit 0;
+		} else {
+			$all->remove($from);
+			shutdown $server, 1;
+		}
+	}
+}
+"#;
 
 const LOGIN: [&str; 3] = ["folder = Dra ft/s", "user = me", "pass = \"se cret\""];
 
@@ -282,7 +302,7 @@ fn with<'a>(config: &[&'a str], more: &'a str) -> Vec<&'a str> {
 #[test]
 fn through_a_tunnel() {
     let Some(test) = Test::new("tunnel") else { return };
-    let tunnel = [&LOGIN[..], &["tunnel = nc 127.0.0.1 $PORT"]].concat();
+    let tunnel = [&LOGIN[..], &["tunnel = perl tunnel.pl $PORT"]].concat();
     let sent = test.compare(&tunnel, &[], MESSAGE, &[]);
     assert!(sent.contains("code Some(0)") && sent.contains("Subject: [PATCH]"), "{sent}");
     test.compare(&tunnel, &["-v", "--draft"], &MESSAGE.repeat(3), &[]);
@@ -455,12 +475,12 @@ fn without_libcurl() {
     direct(&host, &[], &[("", starttls), ("STARTTLS", "$T NO never")]);
     direct(&host, &[], &[("", starttls), ("STARTTLS", "close")]);
     // no TLS where it is expected
-    direct(&imaps, &[], &[]);
+    direct(&imaps, &[], &[("rejected", "")]);
     for command in ["", "LOGIN", "EXAMINE", "APPEND", "LOGOUT"] {
         direct(&imaps, &[], &[("tls", &good), (command, "close")]);
     }
     // TLS through a tunnel
-    let tunnel = with(&LOGIN, "tunnel = nc 127.0.0.1 $PORT");
+    let tunnel = with(&LOGIN, "tunnel = perl tunnel.pl $PORT");
     direct(&with(&tunnel, "host = localhost"), &[], &answers);
     direct(&tunnel, &[], &answers);
 }

@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 use std::io::Write as _;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -53,7 +53,9 @@ impl Pair {
         let ours = ours.expect("cargo builds the examples along with the tests");
         for (side, tool) in [("theirs", upstream.join("t/helper/test-tool")), ("ours", ours)] {
             std::fs::create_dir_all(root.join(side).join("bin")).unwrap();
-            symlink(tool, root.join(side).join("bin/test-tool")).unwrap();
+            // No symbolic link: on Linux a program finds its installation behind that.
+            let link = root.join(side).join("bin/test-tool");
+            std::fs::hard_link(&tool, &link).or_else(|_| std::fs::copy(&tool, &link).map(drop)).unwrap();
         }
         Some(Pair { root, unordered: false, upstream })
     }
