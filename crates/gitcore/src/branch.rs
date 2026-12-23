@@ -22,6 +22,7 @@ use crate::run_command::{ChildProcess, finish_command, prepare_other_repo_env, s
 use crate::stdio::exit;
 use crate::strbuf;
 use crate::string_list::StringList;
+use crate::submodule_config::{SubmoduleTreeEntry, submodules_of_tree};
 use crate::usage::{b, die_message_fmt};
 use crate::worktree::{Worktree, get_worktrees};
 use crate::wrapper::unlink;
@@ -490,17 +491,9 @@ pub fn dwim_and_setup_tracking(
     setup_tracking(new_ref, &real_orig_ref.unwrap_or_default(), track, quiet)
 }
 
-/// `struct submodule_tree_entry`: a submodule recorded in a tree.
-struct SubmoduleTreeEntry {
-    name: Vec<u8>,
-    oid: ObjectId,
-    /// `None` if it is not there.
-    repo: Option<&'static Repository>,
-}
-
-/// `submodules_of_tree()` of submodule-config.c, which is not ported yet.
-fn submodules_of_tree(_r: &'static Repository, treeish: &ObjectId) -> Vec<SubmoduleTreeEntry> {
-    die!("not ported: finding the active submodules of the tree {}", treeish);
+/// The name of a submodule, for messages. An active one is always configured.
+fn submodule_name(entry: &SubmoduleTreeEntry) -> &[u8] {
+    entry.submodule.as_ref().map_or(&entry.name, |submodule| &submodule.name)
 }
 
 /// Creates a branch in a submodule by calling `create_branches_recursively()` in
@@ -554,7 +547,7 @@ fn submodule_create_branch(
     let mut child_err = Vec::new();
     strbuf::read(&mut child_err, child.err, 0);
     let mut out = Vec::new();
-    strbuf::add_lines(&mut out, &xstrfmt!("submodule '{}': ", b(&submodule.name)), &child_err);
+    strbuf::add_lines(&mut out, &xstrfmt!("submodule '{}': ", b(submodule_name(submodule))), &child_err);
     if ret != 0 {
         eprintf!("{}", b(&out));
     } else {
@@ -603,8 +596,10 @@ pub fn create_branches_recursively(
     let create_in_submodules = |dry_run| {
         for submodule in &submodules {
             let Some(repo) = submodule.repo else {
-                let code =
-                    die_message_fmt(format_args!("submodule '{}': unable to find submodule", b(&submodule.name)));
+                let code = die_message_fmt(format_args!(
+                    "submodule '{}': unable to find submodule",
+                    b(submodule_name(submodule))
+                ));
                 if advice_enabled(Advice::SubmodulesNotUpdated) {
                     advise!(
                         "You may try updating the submodules using 'git checkout --no-recurse-submodules {} && git submodule update --init'",
@@ -614,7 +609,7 @@ pub fn create_branches_recursively(
                 exit(code);
             };
             if submodule_create_branch(repo, submodule, name, tracking_name, &CreateBranch { dry_run, ..*o }) != 0 {
-                die!("submodule '{}': cannot create branch '{}'", b(&submodule.name), b(name));
+                die!("submodule '{}': cannot create branch '{}'", b(submodule_name(submodule)), b(name));
             }
         }
     };

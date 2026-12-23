@@ -176,7 +176,7 @@ gpg-interface.c	gitcore::gpg_interface	ported
 commit-reach.c	gitcore::commit_reach	ported
 pack-write.c	gitcore::pack_write	ported
 pack-objects.c	gitcore::pack_objects	ported
-pkt-line.c	gitcore::pkt_line	ported (demultiplex_sideband() dies until sideband.c is ported)
+pkt-line.c	gitcore::pkt_line	ported
 sub-process.c	gitcore::sub_process	ported
 attr.c	gitcore::attr	ported
 convert.c	gitcore::convert	ported
@@ -222,10 +222,10 @@ builtin/symbolic-ref.c	gitcore::builtin::symbolic_ref	ported
 builtin/show-ref.c	gitcore::builtin::show_ref	ported
 builtin/update-ref.c	gitcore::builtin::update_ref	ported
 builtin/pack-refs.c	gitcore::builtin::pack_refs	ported
-builtin/refs.c	gitcore::builtin::refs	partial (verify waits for fsck.c options, list for ref-filter.c)
+builtin/refs.c	gitcore::builtin::refs	partial (list waits for ref-filter.c)
 builtin/reflog.c	gitcore::builtin::reflog	partial (show waits for builtin/log.c, expire --stale-fix for reachable.c)
 remote.c	gitcore::remote	ported (ahead/behind counts come from commit-reach.c)
-branch.c	gitcore::branch	ported (waits for wt-status.c and sequencer.c in worktrees with an operation in progress, and for submodule-config.c with --recurse-submodules)
+branch.c	gitcore::branch	ported (waits for wt-status.c and sequencer.c in worktrees with an operation in progress)
 bloom.c	gitcore::bloom	ported
 midx-write.c	gitcore::midx_write	partial (bitmaps with promisor packs need revision.c)
 pack-bitmap-write.c	gitcore::pack_bitmap_write	ported
@@ -271,3 +271,9 @@ repack-filtered.c	gitcore::repack_filtered	partial (dropping promisor blobs need
 repack-geometry.c	gitcore::repack_geometry	ported
 repack-midx.c	gitcore::repack_midx	ported
 repack-promisor.c	gitcore::repack_promisor	ported
+sideband.c	gitcore::sideband	ported
+connect.c	gitcore::connect	ported
+transport.c	gitcore::transport, gitcore::transport::push_status	ported (bundles wait for bundle.c)
+transport-helper.c	gitcore::transport_helper	ported
+bundle-uri.c	gitcore::bundle_uri	ported (bundles wait for bundle.c)
+fetch-object-info.c	gitcore::fetch_object_info	ported
