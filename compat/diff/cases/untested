@@ -205,7 +205,7 @@ git notes add -m note; git log -1 --show-notes-by-default; git log -1 --show-not
 git diff --irreversible-delete HEAD~3 HEAD; git rm -q -f file; git diff --cached -D
 git add -N .; echo i >ita; git add -N ita; git diff --ita-visible-in-index --cached --stat; git diff --ita-invisible-in-index --cached --stat; git diff --ita-visible-in-index --stat
 git diff --ext-diff --stat; GIT_EXTERNAL_DIFF='echo ext' git diff --ext-diff | sed 's,[^ ]*git-blob[^ ]*/,,'; GIT_EXTERNAL_DIFF='echo ext' git diff --no-ext-diff
-git mv file moved; : >empty; git add empty; git commit -q -m e; git mv empty e2; git diff --cached --rename-empty -M --stat; git diff --cached --no-rename-empty -M --stat; git diff HEAD~1 -M --rename-empty --stat
+git mv file moved; : >empty; git add empty; git commit -q -m e; git -c core.trustctime=false mv empty e2; git diff --cached --rename-empty -M --stat; git diff --cached --no-rename-empty -M --stat; git diff HEAD~1 -M --rename-empty --stat
 GIT_BASENAME_FACTOR=1.0 git diff -M --stat HEAD~2; GIT_BASENAME_FACTOR=0.1 git diff -M --stat HEAD~2; GIT_BASENAME_FACTOR=x git diff -M --stat HEAD~2
 git grep --files-with-matches a; git grep --files-without-match a; git grep --name-only a; git grep --word-regexp ab; git grep --before-context=1 Foo; git grep --after-context=1 Foo; git grep --context=1 Foo; git grep -1 Foo
 git -c grep.column=true grep -n Foo; git -c grep.lineNumber=true -c grep.column=x grep Foo
