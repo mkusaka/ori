@@ -67,12 +67,12 @@ Changes of cases that had shown a difference:
 | --- | --- | --- |
 | 716c3e1 names of unpacked files | Varies always | Justified |
 | 6188d40 trailing data after a pack | index-pack 2 of 10, then 11 of 60; unpack-objects 6 of 60 | Justified |
-| 6188d40, 92ec6d4 `fetch -j2`: sorted, `--no-tags` | FETCH_HEAD 6 of 10, 4 of 10 | Sorting justified; `--no-tags` not proven separately |
+| 6188d40, 92ec6d4 `fetch -j2`: sorted, `--no-tags` | FETCH_HEAD 6 of 10, 4 of 10. Sorted, without `--no-tags`: 7 of 50 pairs, and 3 results in 45 runs (38, 4, 3): a tag that both remotes have is noted for one or for both. With `--no-tags`: 0 of 50 (`harness-audit-raw.txt`) | Both justified |
 | 92ec6d4 `push --progress` | Only the throughput | Justified |
 | 7726809 `sort err` | Varies | Justified |
 | c0331e2 `interactive.diffFilter=false` | 3 of 10, 6 of 10 | Justified (SIGPIPE) |
 | b836ff7 OLDPWD | Installed upstream and ori are equal; the shell script around the build's git prints the line, and so does a script around ori's | Justified |
-| b836ff7 `receive.autogc`, autoDetach=false | Equal in 41 pairs of the line without it | Not proven for this case. Harmless: what is left out is only whether maintenance has ended, and a lock left by a detached run did appear in the controls |
+| b836ff7 `receive.autogc`, autoDetach=false | Without it 0 of 41 pairs at first, then 8 of 50 under more load: `maintenance.lock` of the detached process is still there or not (`harness-audit-raw.txt`) | Justified |
 | b836ff7 `grep -v ^Died` | 1 of 41: status 2 with "Died", or SIGPIPE (141) without it | Justified, but the filter also hid the status. Ignoring SIGPIPE does not help: then "Died" and "Broken pipe" alternate (37 of 80). New line in `scripts` with a program that reads the message and fails: status and text are compared strictly |
 | b5494e7 `pack.threads=1` in `pack_objects.setup` | Not measured | Not judged |
 | 7e93b26 `known:git mailsplit` became `sed` | errno is not set | Matches the documented difference |
@@ -90,25 +90,29 @@ Changes of cases that had shown a difference:
 | Skipped with upstream too | GPG 321, GPG2 95, GPGSM 33, TTY 132 tests are not evaluated. 86 commands in a terminal by hand: no difference that upstream alone does not show | - |
 | Templates and Perl modules are upstream's in all lanes | ori's own are not tested by the suite; compared by hand: equal but for paths; `Git/SVN` is missing | - |
 
-## crates/githttp/tests/http.rs: `http_fetch` (508d90b, f5dddae)
+## crates/githttp/tests/http.rs: `http_fetch`
 
-The test had compared everything that a failed walk does. Now the requests after the missing
-object, their "got" lines and files are taken out, and only the common beginning of both lists
-is compared.
+First the test compared everything that a failed walk does, and failed now and then. Then
+(508d90b, f5dddae) it left out the requests after the missing object, their "got" lines and
+files, and compared only the common beginning of both lists. That was too wide: an ori that
+stops at once, or that goes on with the whole graph, passed. 860 walks of upstream against
+another server had not varied.
 
-* The claim that upstream varies (1 of 100 pairs) has no script or output with it. Not
-  reproduced: 860 walks of upstream with a missing blob, tree or commit, against a server that
-  answers at once or after random delays, half of them with the client stopped and continued at
-  random, at a load of 200 to 400. Always 2 objects after the missing one; in 200 walks messages
-  and files were compared as well and were the same. ori: the same result as upstream in all
-  walks. The server was another program than that of the test, so this does not refute the claim.
-  `http-walker.c` has room for the race: what is started depends on the turns of `curl_multi_perform()`.
-* The relaxed check can hide a difference: an ori that stops at once, or that goes on with the
-  whole graph, passes, because objects beyond the shorter list are not looked at.
-* Verdict: not proven, and too wide. Better: compare strictly, and if there is a difference, run
-  upstream again (up to 5 times): one of its runs must be equal, as in `compat/faults`; print
-  that it was needed. At least require that both lists are a beginning of upstream's complete
-  walk and that their lengths differ by 1 at most. Not changed here: the test is not on this branch.
+* Upstream does vary with the server of the test: 1000 walks of upstream alone had 5 outcomes
+  (981, 10, 7, 1 and 1 times). In 18 of them only the order of the messages differs ("got" of one
+  object before or after the "walk" of a commit); in one the walk got two more objects. Raw results:
+  `harness-audit-raw.txt`; repeat them with the ignored test `failed_walks_of_upstream`.
+  The cause is in `http-walker.c`: while it waits for one object it goes on with those that are
+  queued, and what is done depends on the turns of `curl_multi_perform()`.
+* Now everything is compared strictly, with one request at a time also the order of messages and
+  requests and the size of unfinished files, which had not been compared before. Only if there is a
+  difference, upstream alone is run again, in blocks of 20 up to 300 times, and one of these runs has
+  to be exactly like that of ori. "upstream varies", the counts and the difference are printed then,
+  also if the test passes (`.config/nextest.toml`).
+* What is left: an outcome that ori has always and upstream in 1 of 100 runs would pass, but be
+  printed in every run. One that upstream has in 1 of 1000 runs can fail without a fault of ori.
+* Controls, `failed_walks_are_told_apart`: the walker of ori, changed to stop at once or to fetch
+  all other objects, is noticed; the same program without the change is not.
 * Waiting for open connections in `take_log()` is justified and hides nothing.
 
 ## Rust tests, compat/interop
@@ -143,4 +147,4 @@ is compared.
   signals to the group were run.
 * `compat/bench`, `compat/linux` and Windows were not looked at. The `.known` files are from macOS;
   on Linux the text of `errno` in `plumbing.known` and the build in `diagnose.known` will differ.
-* `b5494e7` (`pack.threads=1`), and `--no-tags` in `fetch -j2`, were not measured.
+* `b5494e7` (`pack.threads=1`) was not measured.
