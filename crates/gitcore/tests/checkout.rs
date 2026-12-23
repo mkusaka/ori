@@ -129,11 +129,14 @@ impl Pair {
             .collect();
         let more = |args: &[&str]| text(&copy.run("git", args, &[], b"").stdout);
         let index = format!(
-            "{}\n{}{}{}",
+            "{}\n{}{}{}{}{}{}",
             index.join("\n"),
             more(&["ls-files", "-t", "-v"]),
             more(&["diff-files", "--raw"]),
-            more(&["ls-files", "--resolve-undo"])
+            more(&["ls-files", "--resolve-undo"]),
+            more(&["ls-files", "--sparse", "--stage"]),
+            more(&["count-objects"]),
+            text(&copy.run("t/helper/test-tool", &["dump-cache-tree"], &[], b"").stdout)
         );
         Outcome {
             printed: format!("{:?}\n{}--\n{}", out.status.code(), text(&out.stdout), text(&out.stderr)),
@@ -393,7 +396,7 @@ fn blobs(repo: &Repo) -> Vec<String> {
     ["one\n", "two\n", "three\n"].map(|c| String::from_utf8(write(c)).unwrap().trim().to_owned()).to_vec()
 }
 
-fn random_merges(name: &str, format: &str, seed: u64, sparse: &[&str]) {
+fn random_merges(name: &str, format: &str, seed: u64, sparse: &[&str], sparse_index: bool) {
     let Some(pair) = Pair::new(name, format) else { return };
     let repo = &pair.repo;
     let mut random = Random(seed);
@@ -403,8 +406,9 @@ fn random_merges(name: &str, format: &str, seed: u64, sparse: &[&str]) {
         repo.git(&["config", "core.sparseCheckoutCone", if sparse.contains(&"/*") { "true" } else { "false" }]);
         repo.write(".git/info/sparse-checkout", format!("{}\n", sparse.join("\n")));
     }
+    repo.git(&["config", "index.sparse", if sparse_index { "true" } else { "false" }]);
     repo.write(".git/info/exclude", "*0\n");
-    let mut succeeded = 0;
+    let (mut succeeded, mut sparse_dirs) = (0, false);
     for _ in 0..20 {
         let trees: Vec<String> = (0..3).map(|_| random_tree(repo, &mut random, &blobs, true)).collect();
         // The second or third tree is the one that was checked out.
@@ -420,7 +424,12 @@ fn random_merges(name: &str, format: &str, seed: u64, sparse: &[&str]) {
                 match change {
                     0 | 1 => {
                         let _ = std::fs::create_dir_all(path.parent().unwrap());
-                        let _ = std::fs::write(&path, content);
+                        // Always another time than that of the entry, instead of only if
+                        // the second has changed.
+                        if std::fs::write(&path, content).is_ok() {
+                            let time = SystemTime::now() - Duration::from_secs(1000);
+                            File::open(&path).unwrap().set_times(FileTimes::new().set_modified(time)).unwrap();
+                        }
                     }
                     2 => _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir_all(&path)),
                     3 => _ = repo.run("git", &["add", "-A"], &[], b""),
@@ -445,32 +454,40 @@ fn random_merges(name: &str, format: &str, seed: u64, sparse: &[&str]) {
         let trees: Vec<&str> = trees[..count].iter().map(String::as_str).collect();
         let args = [&["read-tree"], mode, &trees].concat();
         eprintln!("head {head}, {changes:?}, {args:?}");
-        succeeded += usize::from(pair.compare(&args, &prepare).printed.starts_with("Some(0)"));
+        let outcome = pair.compare(&args, &prepare);
+        succeeded += usize::from(outcome.printed.starts_with("Some(0)"));
+        sparse_dirs |= outcome.index.contains("\n040000 ");
         if random.below(4) == 0 {
             pair.compare(&[&["read-tree", "--debug-unpack", "-m"], &trees[..]].concat(), &prepare);
         }
     }
     assert!((3..20).contains(&succeeded), "{succeeded} merges succeeded");
+    assert_eq!(sparse_dirs, sparse_index);
 }
 
 #[test]
 fn random_merges_sha1() {
-    random_merges("read-tree", "sha1", 0x1234_5678_9abc_def1, &[]);
+    random_merges("read-tree", "sha1", 0x1234_5678_9abc_def1, &[], false);
 }
 
 #[test]
 fn random_merges_sha256() {
-    random_merges("read-tree", "sha256", 0xfeed_beef_dead_cafe, &[]);
+    random_merges("read-tree", "sha256", 0xfeed_beef_dead_cafe, &[], false);
 }
 
 #[test]
 fn random_merges_with_patterns() {
-    random_merges("read-tree-patterns", "sha1", 0x9e37_79b9_7f4a_7c15, &["a", "/d/*", "!g"]);
+    random_merges("read-tree-patterns", "sha1", 0x9e37_79b9_7f4a_7c15, &["a", "/d/*", "!g"], false);
 }
 
 #[test]
 fn random_merges_in_cone_mode() {
-    random_merges("read-tree-cone", "sha1", 0x2545_f491_4f6c_dd1d, &["/*", "!/*/", "/a/", "!/a/*/", "/d/f/"]);
+    random_merges("read-tree-cone", "sha1", 0x2545_f491_4f6c_dd1d, &["/*", "!/*/", "/a/", "!/a/*/", "/d/f/"], false);
+}
+
+#[test]
+fn random_merges_with_a_sparse_index() {
+    random_merges("read-tree-sparse", "sha1", 0x1357_9bdf_0246_8ace, &["/*", "!/*/", "/z/"], true);
 }
 
 #[test]
@@ -579,4 +596,77 @@ fn read_tree() {
     let env = [("GIT_TEST_CHECKOUT_WORKERS", "3"), ("GIT_PROGRESS_DELAY", "0")];
     pair.compare_with(".", &["read-tree", "-m", "-u", second, first], &env, "", &nothing);
     pair.compare_with("dir0", &["read-tree", "-m", "-u", second, first], &[], "", &nothing);
+}
+
+/// Every index that a merge or a file can leave behind.
+#[test]
+fn write_tree() {
+    for format in ["sha1", "sha256"] {
+        let Some(pair) = Pair::new("write-tree", format) else { return };
+        let repo = &pair.repo;
+        let blobs = blobs(repo);
+        let mut random = Random(0xabcd_ef01_2345_6789);
+        for i in 0..6 {
+            let entries = random_entries(&mut random, &blobs, true);
+            let prepare = |repo: &Repo| {
+                repo.git_with(&["update-index", "--index-info"], &[], entries.as_bytes());
+                match i {
+                    1 => _ = repo.git(&["write-tree"]),
+                    2 => _ = repo.git(&["update-index", "--index-version=4", "--split-index"]),
+                    _ => {}
+                }
+                if i == 3 {
+                    repo.git(&["write-tree"]);
+                    repo.write("d.y/new", "new\n");
+                    repo.git(&["add", "d.y/new"]);
+                }
+            };
+            assert!(pair.compare(&["write-tree"], &prepare).printed.starts_with("Some(0)"));
+            for args in [&["--prefix=a/"][..], &["--prefix=d"], &["--prefix=none/"], &["--ignore-cache-tree"]] {
+                pair.compare(&[&["write-tree"], args].concat(), &prepare);
+            }
+        }
+        let conflict = format!("100644 {} 2\tb\n100644 {} 3\tb\n", blobs[0], blobs[1]);
+        let missing = format!("100644 {}\tgone\n", "2".repeat(blobs[0].len()));
+        let index = |info: String| {
+            move |repo: &Repo| drop(repo.git_with(&["update-index", "--index-info"], &[], info.as_bytes()))
+        };
+        pair.compare(&["write-tree"], &index(conflict));
+        pair.compare(&["write-tree"], &index(missing.clone()));
+        pair.compare(&["write-tree", "--missing-ok"], &index(missing));
+        pair.compare(&["write-tree"], &|repo| repo.write(".git/index", "garbage"));
+        pair.compare(&["write-tree"], &|repo| repo.write(".git/index.lock", ""));
+        pair.compare(&["write-tree"], &|_| ());
+        pair.compare(&["write-tree", "-h"], &|_| ());
+        pair.compare(&["write-tree"], &|repo| {
+            repo.write("later", "x\n");
+            repo.write("now", "x\n");
+            repo.git(&["add", "now"]);
+            repo.git(&["add", "-N", "later"]);
+        });
+    }
+}
+
+/// `ls-files --with-tree` shows what this makes of the index.
+#[test]
+fn overlays_a_tree() {
+    let Some(pair) = Pair::new("overlay", "sha1") else { return };
+    let repo = &pair.repo;
+    let blobs = blobs(repo);
+    let mut random = Random(0x0bad_cafe_1234_5678);
+    for _ in 0..8 {
+        let tree = random_tree(repo, &mut random, &blobs, true);
+        let _ = std::fs::remove_file(repo.dir.join(".git/index"));
+        let mut entries = random_entries(&mut random, &blobs, true);
+        let _ = write!(entries, "100644 {0} 1\tm\n100644 {0} 2\tm\n100644 {0} 3\tn/n\n", blobs[0]);
+        repo.git_with(&["update-index", "--index-info"], &[], entries.as_bytes());
+        std::fs::create_dir_all(repo.dir.join("a")).unwrap();
+        for prefix in ["", "a"] {
+            let dir = format!("./{prefix}");
+            let tree = format!("--with-tree={tree}");
+            let theirs = repo.git(&["-C", &dir, "ls-files", "--full-name", &tree]);
+            let ours = repo.ours(&["-C", &dir, "overlay-tree", &tree["--with-tree=".len()..]], &[], b"");
+            assert_eq!(text(&ours.stdout), text(&theirs), "{entries}");
+        }
+    }
 }

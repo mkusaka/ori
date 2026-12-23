@@ -17,3 +17,4 @@ pub mod mailsplit;
 pub mod read_tree;
 pub mod stripspace;
 pub mod url_parse;
+pub mod write_tree;

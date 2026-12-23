@@ -9,7 +9,8 @@ use gitcore::fsmonitor_ipc;
 use gitcore::lockfile::{LOCK_DIE_ON_ERROR, LockFile};
 use gitcore::parse::strtoimax;
 use gitcore::parse_options::*;
-use gitcore::read_cache::{CE_FSMONITOR_VALID, COMMIT_LOCK, REFRESH_QUIET};
+use gitcore::pathspec::{PATHSPEC_PREFER_CWD, ce_path_match, parse_pathspec};
+use gitcore::read_cache::{CE_FSMONITOR_VALID, CE_UPDATE, COMMIT_LOCK, REFRESH_QUIET};
 use gitcore::repository::the_repository;
 use gitcore::setup::setup_git_directory;
 use gitcore::trace::getnanotime;
@@ -336,5 +337,21 @@ pub fn cmd_fsmonitor_client(args: &mut Vec<Vec<u8>>) -> i32 {
         _ => die!("Unhandled subcommand: '{}'", b(subcmd)),
     };
     let _ = write_in_full(1, &answer);
+    0
+}
+
+/// The names that `ls-files --with-tree=<tree>` shows.
+pub fn cmd_overlay_tree(args: &mut Vec<Vec<u8>>) -> i32 {
+    let r = the_repository();
+    let prefix = setup_git_directory(r);
+    r.read_index();
+    let index = r.index();
+    index.overlay_tree(&args[1], prefix);
+    let pathspec = parse_pathspec::<&[u8]>(0, PATHSPEC_PREFER_CWD, prefix, &[]);
+    for ce in index.entries().iter() {
+        if !ce.has(CE_UPDATE) && ce_path_match(&index, ce, &pathspec, None) != 0 {
+            printf!("{}\n", b(ce.name()));
+        }
+    }
     0
 }

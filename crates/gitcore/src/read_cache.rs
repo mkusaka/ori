@@ -26,10 +26,10 @@ use crate::object::{
     ObjectType, S_IFDIR, S_IFGITLINK, S_IFLNK, S_IFMT, S_IFREG, create_ce_mode, s_isgitlink, s_issparsedir,
 };
 use crate::object_file::{INDEX_RENORMALIZE, INDEX_WRITE_OBJECT, index_fd, index_path};
+use crate::object_name::repo_get_oid;
 use crate::odb::OBJECT_INFO_FOR_PREFETCH;
 use crate::path::{is_ntfs_dotgit, is_ntfs_dotgitmodules};
-use crate::pathspec::Pathspec;
-use crate::pathspec::ce_path_match;
+use crate::pathspec::{PATHSPEC_ALL_MAGIC, PATHSPEC_PREFER_CWD, Pathspec, ce_path_match, parse_pathspec};
 use crate::progress::start_delayed_progress;
 use crate::promisor_remote::promisor_remote_get_direct;
 use crate::refs::repo_resolve_gitlink_ref;
@@ -40,6 +40,7 @@ use crate::statinfo::*;
 use crate::strbuf::istarts_with;
 use crate::symlinks::has_symlink_leading_path;
 use crate::trace2;
+use crate::tree::{ReadTree, parse_tree_indirect, read_tree};
 use crate::usage::{b, errno};
 use crate::utf8::{is_hfs_dotgit, is_hfs_dotgitmodules};
 use crate::wrapper::{Stat, lstat};
@@ -1294,6 +1295,58 @@ impl IndexState {
         self.entry_was_set(&ce);
         self.mark_changed(CE_ENTRY_ADDED);
         true
+    }
+
+    /// `overlay_tree_on_index()`: reads the tree specified with --with-tree option
+    /// (typically, HEAD) into stage #1 and then squashes them down to stage #0.
+    /// This is used for --error-unmatch to list and check the path patterns that
+    /// were given from the command line.  We are not going to write this index out.
+    pub fn overlay_tree(&self, tree_name: &[u8], prefix: Option<&[u8]>) {
+        let r = the_repository();
+        let Some(oid) = repo_get_oid(r, tree_name) else { die!("tree-ish {} not found.", b(tree_name)) };
+        let Some(tree) = parse_tree_indirect(r, &oid) else { die!("bad tree-ish {}", b(tree_name)) };
+
+        // Hoist the unmerged entries up to stage #3 to make room
+        self.ensure_full_index();
+        for ce in self.entries().iter().filter(|ce| ce.stage() != 0) {
+            ce.set_flags(CE_STAGEMASK);
+        }
+        let pathspec = match prefix {
+            Some(_) => parse_pathspec::<&[u8]>(PATHSPEC_ALL_MAGIC, PATHSPEC_PREFER_CWD, prefix, &[]),
+            None => Pathspec::default(),
+        };
+
+        // See if we have cache entry at the stage.  If so, do it the original slow
+        // way, otherwise, append and then sort at the end. As C hoisted all of them
+        // before, there is none.
+        let mut read_one_entry = |oid: &ObjectId, base: &mut Vec<u8>, name: &[u8], mode: u32| {
+            if mode & S_IFMT == S_IFDIR {
+                return ReadTree::Recurse;
+            }
+            let ce = self.make_empty_entry(&[base, name].concat());
+            ce.set_mode(create_ce_mode(mode));
+            ce.set_flags(create_ce_flags(1));
+            ce.set_oid(oid);
+            if self.add_entry(ce, ADD_CACHE_JUST_APPEND) { ReadTree::Continue } else { ReadTree::Stop }
+        };
+        if read_tree(r, tree, &pathspec, &mut read_one_entry) != 0 {
+            die!("unable to read tree entries {}", b(tree_name));
+        }
+
+        // Sort the cache entry -- we need to nuke the cache tree, though.
+        *self.cache_tree.borrow_mut() = None;
+        self.cache.borrow_mut().sort_by(|a, b| cmp_cache_name_compare(a, b));
+
+        // If there is stage #0 entry for this, we do not need to show it.  We use
+        // CE_UPDATE bit to mark such an entry.
+        let mut last_stage0: Option<&CeRef> = None;
+        for ce in self.entries().iter() {
+            match ce.stage() {
+                0 => last_stage0 = Some(ce),
+                1 if last_stage0.is_some_and(|last| last.same_name(ce)) => ce.set_flags(CE_UPDATE),
+                _ => {}
+            }
+        }
     }
 
     /// `index_state_unmerged_to_stage0()`: returns -1 on failure and otherwise
