@@ -175,7 +175,9 @@ fn read_index_extension(
         // no content, only an indicator
         b"sdir" => Extension::SparseDirectories,
         _ => {
-            if !name[0].is_ascii_uppercase() {
+            let optional = name[0].is_ascii_uppercase();
+            let name = crate::cstdlib::c_str(name);
+            if !optional {
                 error!("index uses {} extension, which we do not understand", b(name));
                 return None;
             }
