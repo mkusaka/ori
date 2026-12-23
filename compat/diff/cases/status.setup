@@ -1,0 +1,62 @@
+# Repositories in many states, one directory for each.
+commit() { git commit -q --allow-empty -m "$@"; }
+base() {
+	git init -q "$1" && cd "$1" || exit
+	git config maintenance.auto false
+	mkdir -p dir/sub
+	for f in a b c d dir/e dir/sub/f; do seq 1 20 | sed "s|^|$f |" >$f; done
+	git add . && commit first
+}
+(base clean)
+(base dirty
+	echo more >>a; rm b; git rm -q c; git mv d moved; echo x >>dir/e; git add dir/e; echo y >>dir/e
+	echo new >new; git add new; echo un >'un tracked'; mkdir -p other/deep; echo o >other/deep/o; echo o >other/p
+	printf '*.ign\n/ignored/\n' >.gitignore; echo i >i.ign; mkdir ignored; echo i >ignored/x
+	echo ita >ita; git add -N ita; chmod +x dir/sub/f; echo q >'quote"d'; git add 'quote"d'; printf 'x' >"$(printf 'tab\tname')")
+git init -q unborn
+(cd unborn && echo x >x && git add x && echo y >y)
+git init -q empty
+(base conflict
+	git checkout -q -b side; echo side >a; git rm -q b; echo both >both; echo side >c; git add .; commit side
+	git checkout -q main; echo main >a; echo main >>b; echo other >both; git rm -q c; echo m >m; git add .; commit main
+	git merge side)
+(cp -R conflict resolved && cd resolved && echo r >a && git add a both && git rm -q b c)
+(base merge
+	git checkout -q -b side; echo s >s; git add s; commit side
+	git checkout -q main; echo m >m; git add m; commit main; git merge -q --no-commit side)
+(base pick
+	git checkout -q -b side; echo s >a; git add a; commit side; echo t >b; git add b; commit side2
+	git checkout -q main; echo m >a; git add a; commit main; git cherry-pick side~1 side)
+(base revert
+	echo s >a; git add a; commit second; echo t >a; git add a; commit third; git revert HEAD~1)
+(base rebase
+	git checkout -q -b side; echo s >a; git add a; commit side; echo t >b; git add b; commit side2
+	git checkout -q main; echo m >a; git add a; commit main; git checkout -q side; git rebase main)
+(base rebase-edit
+	echo s >a; git add a; commit second; echo t >b; git add b; commit third
+	GIT_SEQUENCE_EDITOR='sed -i.bak "1s/pick/edit/"' git rebase -q -i HEAD~2)
+(base bisect
+	commit 2; commit 3; commit 4; commit 5; git bisect start -q HEAD HEAD~4)
+(base am
+	echo s >a; git add a; commit second; git format-patch -q -1; git reset -q --hard HEAD~1; echo z >a; git add a; commit z; git am 0001*)
+(base detached; git tag v1; commit 2; git checkout -q v1)
+(base detached-moved; git tag v1; git checkout -q v1; commit moved)
+git clone -q clean tracking
+(cd tracking && git config maintenance.auto false && commit ahead1 && commit ahead2 && git branch behind HEAD~1 && git checkout -q -b diverged --track origin/main &&
+	commit d && git update-ref refs/remotes/origin/main main && git branch gone && git config branch.gone.remote origin && git config branch.gone.merge refs/heads/gone &&
+	git branch same --track origin/main)
+(base stash; echo x >>a; git stash -q; echo y >>b; git stash -q)
+(base renames
+	git mv a a2; git mv b b2; echo x >>b2; git add b2; cp c c2; git add c2; mv d d2; git add -N d2)
+(base typechange; rm a; ln -s b a; rm b; mkdir b; echo x >b/x; git rm -q --cached c)
+git init -q lib; (cd lib && commit lib1)
+(base super
+	git -c protocol.file.allow=always submodule --quiet add ../lib sub; git -c protocol.file.allow=always submodule --quiet add ../lib sub2
+	git -c protocol.file.allow=always submodule --quiet add ../lib sub3; commit subs
+	(cd sub && commit subchange); (cd sub2 && echo u >u); (cd sub3 && echo t >t && git add t && commit t && echo u >>t && git add t && commit t2); git add sub3)
+(base sparse; git sparse-checkout set --no-cone dir)
+(base sparse-index; git sparse-checkout set --cone --sparse-index dir/sub)
+(base worktree; git worktree add -q ../linked -b linked; cd ../linked; echo x >>a; echo y >y)
+(base untracked-cache; git update-index --force-untracked-cache; echo u >u; mkdir v; echo v >v/v; git status >/dev/null)
+(base crlf; git config core.autocrlf true; printf 'x\r\ny\n' >mixed; printf 'x\r\n' >a)
+git init -q --bare bare

@@ -1,0 +1,102 @@
+for d in *; do (cd "$d" && echo "== $d" && git status); done
+for d in *; do (cd "$d" && echo "== $d" && git status -s); done
+for d in *; do (cd "$d" && echo "== $d" && git status -sb); done
+for d in *; do (cd "$d" && echo "== $d" && git status --porcelain); done
+for d in *; do (cd "$d" && echo "== $d" && git status --porcelain -z -b); done
+for d in *; do (cd "$d" && echo "== $d" && git status --porcelain=v2); done
+for d in *; do (cd "$d" && echo "== $d" && git status --porcelain=v2 -b --show-stash --ignored -z); done
+for d in *; do (cd "$d" && echo "== $d" && git status -v); done
+for d in *; do (cd "$d" && echo "== $d" && git status -vv); done
+for d in *; do (cd "$d" && echo "== $d" && git -c advice.statusHints=false status --ignored); done
+for d in *; do (cd "$d" && echo "== $d" && git -c color.status=always -c color.ui=always status -v); done
+for d in *; do (cd "$d" && echo "== $d" && git -c color.status=always status -sb --ignored); done
+for d in *; do (cd "$d" && echo "== $d" && git -c status.displayCommentPrefix=true status); done
+for d in *; do (cd "$d" && echo "== $d" && git commit --dry-run); done
+for d in *; do (cd "$d" && echo "== $d" && git commit --dry-run --amend --porcelain); done
+git status -h
+git status
+git -C bare status
+git -C dirty status -uno
+git -C dirty status -uall
+git -C dirty status -unormal
+git -C dirty status -ufoo
+git -C dirty status -utrue
+git -C dirty -c status.showUntrackedFiles=all status -s
+git -C dirty -c status.showUntrackedFiles=false status -s
+git -C dirty -c status.showUntrackedFiles=foo status -s
+git -C dirty status -s --ignored=matching
+git -C dirty status -s --ignored=matching -uall
+git -C dirty status -s --ignored=matching -uno
+git -C dirty status -s --ignored=traditional -uall
+git -C dirty status -s --ignored=no
+git -C dirty status -s --ignored=x
+git -C dirty status --long -z
+git -C dirty status -s -z
+git -C dirty status -z
+git -C dirty status --porcelain=v3
+git -C dirty status --porcelain=2 --long
+git -C dirty status --porcelain --no-porcelain
+git -C dirty status -s dir
+git -C dirty status dir other
+git -C dirty status -s ':!dir' ':(icase)NEW'
+cd dirty/dir && git status
+cd dirty/dir && git status -s
+cd dirty/dir && git status -s ..
+cd dirty/dir && git status --porcelain
+cd dirty/dir && git status --porcelain=v2
+cd dirty/dir && git -c status.relativePaths=false status -s
+cd dirty/dir && git -c status.relativePaths=false status
+git -C dirty -c core.quotePath=false status -s
+git -C dirty status --column
+git -C dirty -c column.ui=always status
+git -C dirty -c column.status=always,dense status --no-column
+git -C dirty -c status.short=true status
+git -C dirty -c status.short=true status --long
+git -C dirty -c status.short=true status --no-short
+git -C tracking -c status.short=true -c status.branch=true status
+git -C tracking -c status.branch=true status -s --no-branch
+git -C tracking -c status.branch=true status --porcelain
+git -C tracking status --no-ahead-behind
+git -C tracking status -sb --no-ahead-behind
+git -C tracking -c status.aheadBehind=false status
+git -C tracking -c status.aheadBehind=false status --ahead-behind
+git -C tracking -c status.aheadBehind=false status --porcelain=v2 -b
+for b in main behind gone same; do git -C tracking checkout -q $b; git -C tracking symbolic-ref HEAD refs/heads/$b; git -C tracking status; git -C tracking status -sb; git -C tracking status --porcelain=v2 -b; done
+git -C tracking symbolic-ref HEAD refs/heads/behind && git -C tracking -c advice.statusHints=false status -v
+git -C tracking config branch.diverged.pushRemote other; git -C tracking status -sb
+git -C stash status --show-stash
+git -C stash -c status.showStash=true status
+git -C stash -c status.showStash=true status --no-show-stash
+git -C renames status --no-renames
+git -C renames status --renames
+git -C renames status -M100% -s
+git -C renames status --find-renames=10 -s
+git -C renames status --find-renames -s
+git -C renames -c status.renames=copies status -s
+git -C renames -c status.renames=false status -s
+git -C renames -c diff.renames=false status -s
+git -C renames -c diff.renames=false status -s -M
+git -C renames -c status.renameLimit=1 status -s
+git -C super status --ignore-submodules
+git -C super status --ignore-submodules=dirty
+git -C super status --ignore-submodules=untracked
+git -C super status --ignore-submodules=none -s
+git -C super status --ignore-submodules=foo
+git -C super -c status.submoduleSummary=true -c submodule.recurse=true status --porcelain
+git -C super -c diff.ignoreSubmodules=all status
+git -C super -c submodule.sub.ignore=all status -s
+git -C dirty -c color.status.added=blue -c color.status.untracked='bold red' -c color.status=always status -s
+git -C dirty -c color.status.nothing=blue status -s
+git -C dirty -c color.status.added=nocolor status -s
+git -C dirty -c color.status.added status -s
+git -C clean --no-optional-locks status
+GIT_OPTIONAL_LOCKS=0 git -C clean status
+touch clean/a; git -C clean status -s; git -C clean diff-files
+git -C dirty -c core.commentChar=';' -c status.displayCommentPrefix=true status
+git -C dirty -c advice.statusUoption=false status
+git -C conflict -c advice.statusHints=false status
+git -C dirty status --foo
+printf 'garbage' >clean/.git/index; git -C clean status
+rm clean/.git/index; git -C clean status -s
+rm -r clean/.git/refs/heads; git -C clean status
+echo 'ref: refs/heads/none' >clean/.git/HEAD; git -C clean status

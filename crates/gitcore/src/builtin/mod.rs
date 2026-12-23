@@ -6,6 +6,7 @@ pub mod check_ref_format;
 pub mod checkout_index;
 pub mod checkout_worker;
 pub mod column;
+pub mod commit;
 pub mod commit_graph;
 pub mod commit_tree;
 pub mod config;

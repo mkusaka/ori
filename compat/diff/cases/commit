@@ -1,0 +1,158 @@
+git commit -h
+git commit -m msg; git log --stat -3; git status -s; git reflog
+git commit -q -m msg; git log --raw -1
+git commit; git log -1
+EDITOR=./edit git commit; git log -1 --format=fuller
+EDITOR=./edit git commit -v; git log -1 --format=fuller
+EDITOR=./edit git commit -v -v; git log -1 --format=fuller
+EDITOR=./edit git -c commit.verbose=true commit; git log -1
+EDITOR=./edit git -c commit.verbose=2 commit --no-verbose; git log -1
+EDITOR=./edit git commit --no-status; git log -1
+EDITOR=./edit git -c commit.status=false commit; git log -1
+EDITOR=./edit git commit --cleanup=scissors; git log -1
+EDITOR=./edit git commit --cleanup=whitespace; git log -1
+EDITOR=./edit git commit --cleanup=verbatim; git log -1
+EDITOR=./edit git commit --cleanup=strip --allow-empty-message; git log -1
+EDITOR=./edit git -c commit.cleanup=scissors commit; git log -1
+git commit --cleanup=foo -m x
+git commit -F msg --cleanup=verbatim; git log -1
+git commit -F msg --cleanup=scissors; git log -1
+git commit -F msg --cleanup=strip; git log -1
+git commit -F msg; git cat-file -p HEAD
+git commit -F - <msg; git log -1
+git commit -F missing
+git commit -F msg -m x
+git commit -F msg -e; git log -1
+EDITOR=./edit git -c core.commentChar=';' commit; git log -1
+EDITOR=./edit git -c core.commentChar=auto commit -F msg -e; git log -1
+printf '# a\n; b\n' >m2; EDITOR=./edit git -c core.commentChar=auto commit -F m2 -e; git log -1
+EDITOR=./edit git -c core.commentString='//' commit; git log -1
+EDITOR=false git commit
+EDITOR=: git commit -t tmpl; git log -1
+EDITOR=./edit git commit -t tmpl; git log -1
+EDITOR=./edit git -c commit.template=tmpl commit; git log -1
+git -c commit.template=missing commit
+git commit -m a -m b -m 'c
+d'; git cat-file -p HEAD
+git commit -m a --no-message; git log -1
+git commit -m ''; git log -1
+git commit -m '' --allow-empty-message; git log -1
+git commit -s -m x; git commit --amend -s --no-edit; git cat-file -p HEAD
+git commit -s -F msg --trailer 'Acked-by: Me' --trailer foo=bar; git cat-file -p HEAD
+git commit -m x --trailer 'broken'; git log -1
+git commit -a -m all; git log --stat -1; git status -s
+git commit -a -m all c
+git commit -m only c; git log --stat -1; git status -s; git diff --cached
+git commit -m only -- c b; git log --stat -1; git status -s
+git commit -o -m only c; git log --stat -1; git status -s
+git commit -i -m incl c; git log --stat -1; git status -s
+git commit -i -m incl
+git commit -o -m only
+git commit -m x missing; git status -s
+git commit -i -m x missing; git status -s
+git commit -m x un; git status -s
+rm d; git commit -m gone d; git log --stat -1; git status -s
+rm d; git commit -am gone; git log --summary -1; git status -s
+git rm -q --cached d; git commit -m 'uncached' d; git log --stat -1; git status -s
+cd dir && echo x >>e && git commit -m sub e; git log --stat -1
+cd dir && echo x >>e && git commit -m sub .; git log --stat -1
+echo c | git commit -m p --pathspec-from-file=-; git status -s
+printf 'c\0' >p; git commit -m p --pathspec-from-file=p --pathspec-file-nul; git status -s
+git commit -m p --pathspec-from-file=msg c
+git commit -m p --pathspec-file-nul
+git commit -am p --pathspec-from-file=msg
+git commit --amend -m amended; git log --format=fuller -2; git reflog; git notes list
+git commit --amend --no-edit; git log --format=fuller -2; git reflog
+git commit --amend --no-edit -o; git status -s; git log --format=fuller -1
+git commit --amend --reset-author --no-edit; git log --format=fuller -1
+EDITOR=./edit git commit --amend; git log --format=fuller -1
+EDITOR=./edit git commit --amend --author='N M <n@m>'; git log --format=fuller -1
+git -c notes.rewriteRef=refs/notes/commits commit -m x; git notes add -m n; git -c notes.rewriteRef=refs/notes/commits commit --amend -m y; git notes show
+git reset -q --hard; git commit -m nothing
+git reset -q --hard; git commit --allow-empty -m nothing; git log -1
+git reset -q --hard; git commit -am nothing
+git checkout -q HEAD -- .; git reset -q --hard; git checkout -q HEAD~1 -- a; git commit --amend -m empty; git commit --amend --allow-empty -m empty; git log --stat -1
+git checkout -q --detach; git commit -m detached; git log -1
+git commit -C HEAD; git log --format=fuller -1
+git commit -C HEAD --reset-author; git log --format=fuller -1
+EDITOR=./edit git commit -c HEAD~1; git log --format=fuller -1
+git commit -C nothing
+git commit --reset-author -m x
+git commit --reset-author --author='A <a@b>' -m x
+git commit --fixup HEAD~1; git log -1
+git commit --fixup=HEAD -m more; git log -1
+EDITOR=./edit git commit --fixup=amend:HEAD; git log -1
+EDITOR=: git commit --fixup=amend:HEAD~1; git log -1
+EDITOR=./edit git commit --fixup=reword:HEAD; git log --stat -1; git status -s
+git commit --fixup=reword:HEAD c
+git commit --fixup=reword:HEAD -a
+git commit --fixup=foo:HEAD
+git commit --fixup=amend:HEAD -m x
+git commit --fixup=nothing
+git commit --squash=HEAD -m more; git log -1
+EDITOR=./edit git commit --squash=HEAD; git log -1
+git commit --squash=HEAD -C HEAD; git log -1
+git commit --squash=HEAD --fixup=HEAD
+git commit -C HEAD -m x
+git commit -c HEAD -C HEAD
+git commit --author=Other -m x; git log -1
+git commit --author=nobody -m x
+git commit --author='A <a@b>' -m x; git log -1
+git commit --author='<a@b>' -m x; git log -1
+git commit --date='@123 +0100' -m x; git log -1
+git commit --date='yesterday noon' -m x; git log -1 --format=%ae
+git commit --date=garbage -m x
+GIT_AUTHOR_NAME= git commit -m x
+env -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL git -c user.name=U -c user.email=u@x commit -m x; git log -1 --format=fuller
+env -u GIT_COMMITTER_EMAIL -u EMAIL git -c user.useConfigOnly=true commit -m x
+GIT_REFLOG_ACTION=custom git commit -m x; git reflog -1
+for h in pre-commit prepare-commit-msg commit-msg post-commit post-rewrite reference-transaction; do cp hook .git/hooks/$h; done; EDITOR=: git commit -m x; git commit --amend -m y; git commit -am z; git commit --amend --no-post-rewrite -m w; git log --oneline
+for h in pre-commit prepare-commit-msg commit-msg post-commit; do cp hook .git/hooks/$h; done; git commit -n -m x; git log --oneline
+for h in pre-commit prepare-commit-msg; do cp hook .git/hooks/$h; done; EDITOR=./edit git commit -t tmpl; EDITOR=./edit git commit -v --allow-empty -c HEAD; EDITOR=./edit git commit --allow-empty --squash HEAD; git commit -m p c
+printf '#!/bin/sh\nexit 1\n' >.git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; git commit -m x; git commit -m p c; git commit -am x; git status -s; ls .git
+printf '#!/bin/sh\nexit 1\n' >.git/hooks/commit-msg; chmod +x .git/hooks/commit-msg; git commit -m x; git commit -am p; git status -s; ls .git
+printf '#!/bin/sh\necho changed >"$1"\n' >.git/hooks/commit-msg; chmod +x .git/hooks/commit-msg; git commit -m x; git log -1
+git commit --dry-run -m x; git status -s
+git commit --dry-run --short
+git commit --short -a
+git commit --porcelain -z -a
+git commit --long c
+git commit --dry-run --amend -v
+cd new && git commit -m initial; git log; git reflog
+cd new && EDITOR=../edit git commit; git log
+cd new && git commit --amend -m x
+cd new && git rm -q --cached n; git commit -m nothing
+cd new && git commit -m part n; git log --stat
+cd merge && EDITOR=../edit git commit; git log --graph; ls .git; git reflog
+cd merge && git commit -m merged; git log --graph; ls .git
+cd merge && EDITOR=../edit git commit --cleanup=scissors; git log --graph
+cd merge && git commit -m x m
+cd merge && git commit --amend
+cd merge && git commit --fixup=reword:HEAD
+cd merge && EDITOR=: git commit --no-edit; git log --format=raw; echo x >>a; git commit --amend -am merge2; git log --graph
+cd merge && echo garbage >>.git/MERGE_HEAD; git commit -m x
+cd conflict && git commit -m x
+cd conflict && git commit -am x; git log --graph; ls .git
+cd conflict && echo r >a; git add a; EDITOR=../edit git commit; git log --graph; ls .git
+cd conflict && git commit -m x a
+cd pick && EDITOR=../edit git commit; git log --format=fuller -2; git status; ls .git
+cd pick && git commit -m x --reset-author; git log --format=fuller -1; ls .git
+cd pick && git commit -m x a
+cd pick && git commit --amend -m x
+cd pick && git checkout -q HEAD -- a; git commit
+cd squash && EDITOR=../edit git commit; git log -2; ls .git
+echo ü | iconv -f UTF-8 -t ISO-8859-1 >latin; git commit -F latin; git cat-file -p HEAD
+echo ü | iconv -f UTF-8 -t ISO-8859-1 >latin; git -c i18n.commitEncoding=ISO-8859-1 commit -F latin; git cat-file -p HEAD; git log -1
+printf 'a\0b\n' >nul; git commit -F nul
+echo x >.git/index.lock; git commit -m x; git commit -m x c
+echo x >.git/HEAD.lock; git commit -m x; ls .git; git status -s
+git commit -m x --interactive -a
+git commit -m x --unified=3
+git commit -m x --inter-hunk-context=3
+git commit -m x -U-2
+git -c advice.amendWhileEmpty=false commit --amend --unknown
+git -c gc.auto=0 -c commit.gpgSign=true -c gpg.program=false commit -m x; git log -1
+git -c commit.gpgSign=true commit --no-gpg-sign -m x; git log -1
+git -c core.hooksPath=nowhere commit -m x; git log -1
+git config index.sparse true; git commit -m x; git log -1
+GIT_TEST_COMMIT_GRAPH=1 git commit -m x; git commit-graph verify
