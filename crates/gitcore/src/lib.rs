@@ -212,6 +212,7 @@ pub mod utf8;
 pub mod varint;
 pub mod version;
 pub mod versioncmp;
+pub mod walker;
 pub mod wildmatch;
 pub mod worktree;
 pub mod wrapper;

@@ -332,6 +332,73 @@ impl Test {
         ours
     }
 
+    /// Prepares a repository or checks it with upstream's git.
+    fn git(&self, dir: &str, args: &[&str]) -> String {
+        let mut cmd = self.command(&self.upstream.join("git"));
+        cmd.current_dir(self.root.join(dir)).args(args);
+        for role in ["AUTHOR", "COMMITTER"] {
+            cmd.env(format!("GIT_{role}_NAME"), "A").env(format!("GIT_{role}_EMAIL"), "a@example.com");
+            cmd.env(format!("GIT_{role}_DATE"), "1700000000 +0000");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{args:?} {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// Runs `git http-fetch` of upstream and ours in new repositories, and
+    /// compares what they say, ask for and leave behind.
+    #[track_caller]
+    fn compare_fetch(&self, args: &[&str], env: &[(&str, &str)], input: &str) -> Outcome {
+        let sorted = |text: String, end: &str| {
+            let mut parts: Vec<&str> = text.split_inclusive(end).collect();
+            parts.sort_unstable();
+            parts.concat()
+        };
+        let run = |program: &Path| {
+            std::fs::remove_dir_all(self.root.join("repo/.git")).unwrap();
+            self.git("repo", &["init", "-q", "."]);
+            self.server.take_log();
+            let mut cmd = self.command(program);
+            cmd.env("GIT_COMMITTER_NAME", "A").env("GIT_COMMITTER_EMAIL", "a@example.com");
+            cmd.env("GIT_COMMITTER_DATE", "1700000000 +0000");
+            cmd.args(args.iter().map(|a| self.fill(a))).envs(env.iter().map(|(k, v)| (k, self.fill(v))));
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            let _ = child.stdin.take().unwrap().write_all(self.fill(input).as_bytes());
+            let out = child.wait_with_output().unwrap();
+            let text = |data: &[u8]| scrub(&String::from_utf8_lossy(data));
+            let mut files = Vec::new();
+            let mut dirs = vec![self.root.join("repo/.git")];
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                        continue;
+                    }
+                    let data = std::fs::read(&path).unwrap();
+                    let name = path.strip_prefix(&self.root).unwrap().display().to_string();
+                    let refs = name.contains("/refs/") || name.contains("/logs/");
+                    let name = name.find("tmp_pack_").map_or(&name[..], |i| &name[..i + 9]);
+                    files.push(format!("{name} {} {}\n", data.len(), if refs { text(&data) } else { String::new() }));
+                }
+            }
+            files.sort();
+            Outcome {
+                code: out.status.code(),
+                // Requests run at the same time.
+                out: text(&out.stdout),
+                err: sorted(text(&out.stderr), "\n"),
+                requests: sorted(scrub(&self.server.take_log()), "\n\n"),
+                files: files.concat(),
+            }
+        };
+        let theirs = run(&self.upstream.join("git-http-fetch"));
+        let ours = run(Path::new(env!("CARGO_BIN_EXE_git-http-fetch")));
+        assert!(theirs == ours, "{args:?} {env:?}\n=== upstream\n{theirs}\n=== ours\n{ours}");
+        ours
+    }
+
     fn ours(&self, args: &[&str]) -> Outcome {
         let mut cmd = self.command(&self.ours);
         cmd.args(args.iter().map(|a| self.fill(a)));
@@ -656,16 +723,7 @@ fn posts() {
 #[test]
 fn objects_and_packs() {
     let Some(test) = Test::new("objects") else { return };
-    let git = |dir: &str, args: &[&str]| {
-        let mut cmd = test.command(&test.upstream.join("git"));
-        cmd.current_dir(test.root.join(dir)).args(args);
-        for role in ["AUTHOR", "COMMITTER"] {
-            cmd.env(format!("GIT_{role}_NAME"), "A").env(format!("GIT_{role}_EMAIL"), "a@example.com");
-        }
-        let out = cmd.output().unwrap();
-        assert!(out.status.success(), "{args:?} {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    };
+    let git = |dir: &str, args: &[&str]| test.git(dir, args);
     git("served", &["init", "-q", "--bare", "."]);
     std::fs::write(test.root.join("big"), (0..5000).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
     let blob = git("served", &["hash-object", "-w", "../big"]);
@@ -728,4 +786,150 @@ fn objects_and_packs() {
     let outcome = test.ours(&["packs", url]);
     assert!(outcome.err.contains("at byte 99\n") && outcome.requests.contains("Range: bytes=99-"), "{outcome}");
     git("repo", &["fsck", "--strict"]);
+}
+
+#[test]
+fn http_fetch() {
+    let Some(test) = Test::new("fetch") else { return };
+    let served = |path: &str| test.root.join("served").join(path);
+    let commit = |dir: &str, n: usize, parents: &[&str]| {
+        for i in 0..4 {
+            std::fs::create_dir_all(test.root.join("work/dir")).unwrap();
+            std::fs::write(test.root.join(format!("work/dir/f{i}")), format!("{n} {}\n", i % 3)).unwrap();
+        }
+        let work = test.root.join("work");
+        let work = format!("--work-tree={}", work.display());
+        test.git(dir, &["--git-dir=.", &work, "add", "-A"]);
+        let tree = test.git(dir, &["--git-dir=.", "write-tree"]);
+        let mut args = vec!["--git-dir=.", "commit-tree", "-m", "message", &tree];
+        parents.iter().for_each(|p| args.extend(["-p", *p]));
+        test.git(dir, &args)
+    };
+    test.git("served", &["init", "-q", "--bare", "."]);
+    let mut head = commit("served", 0, &[]);
+    for n in 1..4 {
+        head = commit("served", n, &[&head]);
+    }
+    let side = commit("served", 9, &[&head]);
+    let merge = commit("served", 10, &[&head, &side]);
+    test.git("served", &["update-ref", "refs/heads/main", &merge]);
+    test.git("served", &["-c", "tag.gpgSign=false", "tag", "-a", "-m", "tag", "v1", &side]);
+    let tag = test.git("served", &["rev-parse", "v1"]);
+    let url = "http://127.0.0.1:$PORT/repo";
+    let ok = |outcome: Outcome| assert_eq!(outcome.code, Some(0), "{outcome}");
+    let fails = |outcome: Outcome| assert_ne!(outcome.code, Some(0), "{outcome}");
+
+    // Loose objects.
+    let loose = |oid: &str| served("objects").join(&oid[..2]).join(&oid[2..]);
+    ok(test.compare_fetch(&["-a", "-v", &merge, url], &[], ""));
+    test.git("repo", &["fsck", "--strict", &merge]);
+    ok(test.compare_fetch(&["-v", "-w", "heads/new", "refs/heads/main", "http://127.0.0.1:$PORT/repo/"], &[], ""));
+    assert_eq!(test.git("repo", &["rev-parse", "refs/heads/new"]), merge);
+    ok(test.compare_fetch(&["-c", "-t", "--recover", &tag, url], &[], ""));
+    test.git("repo", &["fsck", "--strict", &tag]);
+    ok(test.compare_fetch(&["--stdin", url], &[], &format!("{merge}\theads/a\n{tag}\ttags/b\nrefs/heads/main\n")));
+    ok(test.compare_fetch(&["--stdin", url], &[], ""));
+    fails(test.compare_fetch(&["--stdin", url], &[], &format!("{merge}\theads/bad..name\n")));
+    fails(test.compare_fetch(&["--stdin", url], &[], &format!("{merge}\theads/a\nnothing\n")));
+    fails(test.compare_fetch(&["refs/heads/none", url], &[], ""));
+    fails(test.compare_fetch(&["bad name", url], &[], ""));
+    fails(test.compare_fetch(&["0123456789012345678901234567890123456789", url], &[], ""));
+    fails(test.compare_fetch(&[&merge, "http://127.0.0.1:$PORT/error"], &[], ""));
+    fails(test.compare_fetch(&[&merge, "http://127.0.0.1:1/"], &[], ""));
+    ok(test.compare_fetch(&[&merge, url], &[("GIT_HTTP_MAX_REQUESTS", "1")], ""));
+
+    // Arguments.
+    for args in [
+        &[][..],
+        &[url],
+        &["-h"],
+        &["-w"],
+        &["--stdin"],
+        &["--stdin", &merge, url],
+        &["--packfile=x", url],
+        &["--packfile=0123456789012345678901234567890123456789", url],
+        &["--index-pack-arg=x", &merge, url],
+        &["--unknown", &merge, "http://127.0.0.1:$PORT/none", "more"],
+    ] {
+        fails(test.compare_fetch(args, &[], ""));
+    }
+    for args in [&[&merge[..], url][..], &["--packfile=x", url]] {
+        fails(test.compare_fetch(args, &[("GIT_DIR", "$ROOT/none")], ""));
+    }
+
+    // Objects that are damaged, missing, or something else.
+    let blob = test.git("served", &["rev-parse", &format!("{head}:dir/f1")]);
+    let tree = test.git("served", &["rev-parse", &format!("{head}:dir")]);
+    for oid in [&blob, &tree, &head] {
+        let good = std::fs::read(loose(oid)).unwrap();
+        std::fs::remove_file(loose(oid)).unwrap();
+        fails(test.compare_fetch(&["-v", &merge, url], &[("GIT_HTTP_MAX_REQUESTS", "1")], ""));
+        for bad in
+            [&b"<html>not found</html>"[..], &good[..good.len() / 2], b"", &std::fs::read(loose(&merge)).unwrap()]
+        {
+            std::fs::write(loose(oid), bad).unwrap();
+            fails(test.compare_fetch(&["-v", &merge, url], &[("GIT_HTTP_MAX_REQUESTS", "1")], ""));
+        }
+        std::fs::write(loose(oid), good).unwrap();
+    }
+
+    // An alternate, which is where the packs are.
+    std::fs::create_dir(served("alt.git")).unwrap();
+    test.git("served/alt.git", &["init", "-q", "--bare", "."]);
+    std::fs::write(served("alt.git/objects/info/alternates"), "../../objects\n").unwrap();
+    let top = commit("served/alt.git", 11, &[&merge]);
+    test.git("served", &["repack", "-q", "-a", "-d"]);
+    test.git("served", &["update-server-info"]);
+    ok(test.compare_fetch(&["-v", &merge, url], &[], ""));
+    test.git("repo", &["fsck", "--strict", &merge]);
+    let alt = "http://127.0.0.1:$PORT/repo/alt.git";
+    for (name, text, good) in [
+        ("alternates", "../../objects\n", true),
+        ("alternates", "/repo/objects\n", true),
+        ("alternates", "/repo/objects", false),
+        ("http-alternates", "/repo/objects\n", true),
+        ("http-alternates", "../../objects/\n", false),
+        ("http-alternates", "http://127.0.0.1:$PORT/repo/\n", false),
+        ("http-alternates", "http://127.0.0.1:$PORT/repo/objects\n", true),
+        ("http-alternates", "gopher://127.0.0.1/repo/objects\n", false),
+    ] {
+        for old in ["alternates", "http-alternates"] {
+            let _ = std::fs::remove_file(served("alt.git/objects/info").join(old));
+        }
+        std::fs::write(served("alt.git/objects/info").join(name), test.fill(text)).unwrap();
+        // One request at a time: whether the alternate is known when an object
+        // is asked for depends on the order.
+        let one = ("GIT_HTTP_MAX_REQUESTS", "1");
+        fails(test.compare_fetch(&["-v", &top, alt], &[one], ""));
+        let follow = ("GIT_CONFIG_PARAMETERS", "'http.followredirects=true'");
+        let outcome = test.compare_fetch(&["-v", &top, alt], &[one, follow], "");
+        assert_eq!(outcome.code == Some(0), good, "{outcome}");
+    }
+    std::fs::write(served("alt.git/objects/info/http-alternates"), "/repo/objects/\n").unwrap();
+    test.compare_fetch(
+        &["-v", &top, alt],
+        &[("GIT_ALLOW_PROTOCOL", "https"), ("GIT_CONFIG_PARAMETERS", "'http.followredirects=true'")],
+        "",
+    );
+
+    // Packs by their names.
+    let pack = std::fs::read_dir(served("objects/pack")).unwrap().find_map(|e| {
+        let name = e.unwrap().file_name().into_string().unwrap();
+        Some(name.strip_prefix("pack-")?.strip_suffix(".pack")?.to_owned())
+    });
+    let pack = pack.unwrap();
+    let (option, file) = (format!("--packfile={pack}"), format!("{url}/objects/pack/pack-{pack}.pack"));
+    let index_pack = ["--index-pack-arg=index-pack", "--index-pack-arg=--stdin", "--index-pack-arg=--keep"];
+    ok(test.compare_fetch(&[&[&option[..]], &index_pack[..], &[&file]].concat(), &[], ""));
+    test.git("repo", &["fsck", "--strict", &merge]);
+    let missing = "http://user:secret@127.0.0.1:$PORT/repo/none?token";
+    for redact in ["1", "0"] {
+        let args = [&[&option[..]], &index_pack[..], &[missing]].concat();
+        fails(test.compare_fetch(&args, &[("GIT_TRACE_REDACT", redact)], ""));
+    }
+    fails(test.compare_fetch(
+        &[&[&option[..]], &index_pack[..], &["http://127.0.0.1:$PORT/repo/HEAD"]].concat(),
+        &[],
+        "",
+    ));
 }

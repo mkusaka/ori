@@ -287,6 +287,10 @@ shell.c	gitcore::shell	ported (executable git-shell in crates/ori)
 sh-i18n--envsubst.c	gitcore::sh_i18n_envsubst	ported (executable git-sh-i18n--envsubst in crates/ori)
 daemon.c	gitcore::daemon	ported (executable git-daemon in crates/ori)
 http-backend.c	gitcore::http_backend	ported (executable git-http-backend in crates/ori)
+walker.c	gitcore::walker	ported
+walker.h	gitcore::walker	ported
+http-walker.c	githttp::http_walker	ported
+http-fetch.c	githttp::http_fetch	ported (executable git-http-fetch in crates/githttp)
 revision.c	gitcore::revision	ported
 graph.c	gitcore::graph	ported
 pretty.c	gitcore::pretty	ported

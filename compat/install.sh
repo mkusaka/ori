@@ -21,7 +21,7 @@ done
 done
 
 # Programs of their own.
-for name in git-daemon git-http-backend git-sh-i18n--envsubst git-shell; do
+for name in git-daemon git-http-backend git-http-fetch git-sh-i18n--envsubst git-shell; do
 	cp "$bin/$name" "$prefix/libexec/git-core/$name.new"
 	mv -f "$prefix/libexec/git-core/$name.new" "$prefix/libexec/git-core/$name"
 done

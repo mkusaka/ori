@@ -326,6 +326,10 @@ pub fn curl_errorstr() -> Vec<u8> {
     http().curl_errorstr.get()
 }
 
+pub fn curl_errorstr_buffer() -> Rc<ErrorBuffer> {
+    http().curl_errorstr.clone()
+}
+
 pub fn active_requests() -> i32 {
     http().active_requests.get()
 }
@@ -1635,6 +1639,26 @@ pub fn start_active_slot(slot: &ActiveRequestSlot) -> bool {
     true
 }
 
+/// Lets the callback of a slot use it for another request. The one who waits
+/// for the slot in `run_active_slot()` then waits for that request as well.
+pub fn restart_active_slot(slot: &ActiveRequestSlot) -> bool {
+    let h = http();
+    let set_finished = |value| {
+        if let Some(finished) = &*slot.finished.borrow() {
+            finished.set(value);
+        }
+    };
+    h.active_requests.set(h.active_requests.get() + 1);
+    slot.in_use.set(true);
+    set_finished(false);
+    let started = start_active_slot(slot);
+    if !started {
+        slot.in_use.set(false);
+        set_finished(true);
+    }
+    started
+}
+
 /// `fill` starts a request if there is one to be made, and tells whether it did.
 pub fn add_fill_function(fill: impl Fn() -> bool + 'static) {
     http().fill_cfg.borrow_mut().push(Rc::new(fill));
@@ -2091,7 +2115,10 @@ fn http_request(url: &[u8], target: &Target, options: &mut HttpGetOptions<'_>) -
 
     let results = Rc::new(Cell::new(SlotResults::default()));
     let ret = run_one_slot(&slot, &results);
-    slot.writer.take();
+    // A fill function may have started another request with this slot.
+    if !slot.in_use() {
+        slot.writer.take();
+    }
 
     options.retry_after = results.get().retry_after;
     options.http_code = results.get().http_code;

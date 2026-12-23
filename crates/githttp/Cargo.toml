@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "git-http-fetch"
+path = "src/bin/http_fetch.rs"
+
 [dependencies]
 curl-sys = { version = "0.4", default-features = false }
 gitcore = { path = "../gitcore" }
