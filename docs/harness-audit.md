@@ -9,7 +9,9 @@ with the build `ori-cand4`, on macOS. "Up/up" means that upstream was compared w
 ## Differences that had been hidden
 
 As found with `ori-cand4`. The orders and the translations are bugs. "gettext", "libcurl" and the
-commit in the build options are equal since f2871ea and compared; "SHA-256: RUST" stays documented.
+commit in the build options are equal since f2871ea and compared; "SHA-256: RUST" stays documented. The
+orders of hash tables (6659234, `docs/iteration-order.tsv`), the lines of `GIT_TRACE` (844bf88) and the
+three remarks about `--children` and `--parallel` below (0b102d8, c783655) are done.
 
 | Difference | Reproduction | Hidden by |
 | --- | --- | --- |
