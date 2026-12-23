@@ -39,6 +39,9 @@ ENV = {
 TABLE = re.compile(rb"(-0x[0-9a-f]{12}-)[0-9a-f]{8}(\.(?:ref|log))")
 # So do the files that "git unpack-file" makes, which end up in conflict markers.
 UNPACKED = re.compile(rb"(<<<<<<<|\|{7}|>>>>>>>) \.merge_file_[A-Za-z0-9]{6}$", re.M)
+# The token of the built-in file system monitor (number of flushes, process number, time and number
+# of events), or the time in nanoseconds for a hook of version 1.
+TOKEN = re.compile(rb"(builtin:\d+)\.\d+\.\d{8}T\d{6}\.\d{6}Z(:\d+\0)|^(\x00\x00\x00\x02)\d{19}(?=\0)")
 
 
 def untracked_cache(data):
@@ -102,6 +105,10 @@ def index(data, sizes=None):
                     content = untracked_cache(content)
                 elif signature == b"FSMN" and content[:4] == b"\0\0\0\1":
                     content = content[:4] + content[12:]  # after the time
+                elif signature == b"FSMN":
+                    content = TOKEN.sub(rb"\1\3.X\2", content)
+                elif signature == b"EOIE" and any(e.startswith(b"FSMN") for e in found):
+                    content = content[:4]  # before a hash over sizes, which depend on the process number
                 found.append(signature + content)
                 pos += 8 + size
             assert pos == len(data) - rawsz
