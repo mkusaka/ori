@@ -1,0 +1,114 @@
+# Lines of input with a NUL, which ends a string of C.
+rm d/f; printf 'd/f\0x\n' | git checkout-index --stdin; cat d/f
+rm d/f; printf '"d/f\\000x"\n' | git checkout-index --stdin; cat d/f
+printf 'a\0b\nnew\0c\n' | git update-index --add --stdin; git status -s
+printf '"a\\000b"\n' | git update-index --verbose --stdin; git status -s
+printf "100644 $(git rev-parse HEAD:a)\tx\0y\n" | git update-index --index-info; git ls-files -s
+printf "100644 $(git rev-parse HEAD:a)\t\"x\\\\000y\"\n" | git update-index --index-info; git ls-files -s
+printf 'a\0b\nd/f\0c\n' | git update-index --force-remove --stdin; git ls-files
+printf 'ign\0x\na\0y\n' | git check-ignore --stdin -v -n
+printf '"ign\\000x"\n' | git check-ignore --stdin
+printf 'a\0x\n"a\\000y"\n' | git check-attr --stdin text
+printf 'A <a@b>\0x\n' | git check-mailmap --stdin
+printf "$(git rev-parse HEAD)\0 x $(git rev-parse HEAD)\n" | git name-rev --annotate-stdin | od -c
+printf "100644 blob $(git rev-parse HEAD:a)\tx\0y\n" | git mktree
+printf "100644 blob $(git rev-parse HEAD:a)\t\"x\\\\000y\"\n" | git mktree
+printf 'HEAD\0x\nHEAD:a\0 r\n' | git cat-file --batch
+printf 'HEAD\0x\nHEAD:a\0 r\n' | git cat-file --batch-check='%%(objectname) %%(rest)'
+printf 'HEAD\0 r\n' | git cat-file --batch-check='%(objectname) %(rest)'
+printf 'HEAD x\0y\n' | git cat-file --batch-check='%(objectname) %(rest)' | od -c
+printf 'info HEAD\0x\ncontents HEAD:a\n' | git cat-file --batch-command
+printf 'info\0x HEAD\n' | git cat-file --batch-command
+printf 'HEAD HEAD~\0x\n' | git notes copy --stdin
+printf 'HEAD\0x HEAD~\n' | git notes copy --stdin
+printf 'HEAD HEAD~\0x\n' | git merge-tree --stdin | od -c
+printf 'HEAD\0x\n' | git rev-list --stdin
+printf 'HEAD\n--\nd\0x\n' | git rev-list --stdin
+printf "$(git rev-parse HEAD)\0x\n" | git rev-list --stdin --no-walk
+printf "$(git rev-parse HEAD)\0x\n" | git diff-tree --stdin
+printf "$(git rev-parse HEAD) x\0y\n" | git diff-tree --stdin | od -c
+printf "$(git rev-parse HEAD)\0x\n" | git commit-graph write --stdin-commits; git commit-graph verify
+printf "$(git rev-parse HEAD)\0x\n" | git pack-objects --stdout -q | git index-pack --stdin
+printf "$(git rev-parse HEAD) x\0y\n" | git pack-objects --stdout -q | git index-pack --stdin
+printf "$(git rev-parse HEAD)\0x\n" | git pack-objects --revs --stdout -q | git index-pack --stdin
+printf 'a\0x\n' | git hash-object --stdin-paths
+printf '"a\\000x"\n' | git hash-object --stdin-paths
+printf "update refs/heads/x HEAD\0 y\n" | git update-ref --stdin; git for-each-ref
+printf "create refs/heads/x\0z HEAD\n" | git update-ref --stdin; git for-each-ref
+printf 'update "refs/heads/x\\000y" HEAD\n' | git update-ref --stdin; git for-each-ref
+printf 'refs/heads/main\0x\n' | git for-each-ref --stdin
+printf 'a\0b\n' >../l; git add --pathspec-from-file=../l; git status -s
+printf '"a\\000b"\n' >../l; git add --pathspec-from-file=../l; git status -s
+printf 'd\0b\n' | git sparse-checkout set --stdin; cat .git/info/sparse-checkout
+printf '"d\\000b"\n' | git sparse-checkout set --stdin; cat .git/info/sparse-checkout
+printf '/d/\0b\n' | git sparse-checkout set --no-cone --stdin; cat .git/info/sparse-checkout
+printf 'protocol=https\0x\nhost=h\nusername=u\npassword=p\n\n' | git credential fill
+printf 'protocol=https\nhost=h\0x\nusername=u\npassword=p\0y\n\n' | git credential fill
+printf 'https://u:p@h\0x\n' >../store; printf 'protocol=https\nhost=h\n\n' | git credential-store --file ../store get
+printf 'a\0b\n' | git check-ref-format --branch x; printf 'a\0b\n' | git stripspace -c | od -c
+printf 'one two\0 three\n' | git column --mode=plain | od -c
+printf 'Subject: x\0y\nFrom: A <a@b>\0c\n\nbody\0z\n' | git mailinfo m p | od -c; od -c m; od -c p
+printf 'k: v\0w\n' | git interpret-trailers --parse | od -c
+printf 'x\n\nk: v\0w\n' | git interpret-trailers --trailer 'a: b' | od -c
+printf "0000000000000000000000000000000000000000 $(git rev-parse HEAD) refs/heads/main\0x\n" | git shortlog -s; echo $?
+printf 'k\0l = v\n' >>.git/config; git config --list
+printf '[a "b\0c"]\n\tk = v\n' >>.git/config; git config --list
+printf '[a]\n\tk = v\0w\n\tl = m\n' >>.git/config; git config --list; git config a.k
+printf '.\0x' >.git/commondir; git rev-parse --git-common-dir; git log --oneline
+printf 'ref: refs/heads/main\0x\n' >.git/HEAD; git log --oneline; git symbolic-ref HEAD
+git rev-parse HEAD | tr '\n' '\0' >.git/refs/heads/y; git for-each-ref
+printf 'pick HEAD\0x\n' >../todo; GIT_SEQUENCE_EDITOR='cp ../todo' git -c rebase.missingCommitsCheck=error rebase -i --force-rebase --autostash HEAD~; git log --oneline
+printf "$(git rev-parse HEAD)\0x\n" >.git/shallow; git log --oneline
+printf "$(git rev-parse HEAD~)\0x\n" >.git/info/grafts; git log --oneline
+printf "*.c text\0x\na -text\0\n" >.gitattributes; git check-attr -a a x.c
+printf "ign\0x\nn*\0\n" >.gitignore; git status -s
+printf "a\0b\n" | git -c core.excludesFile=/dev/stdin status -s
+printf 'x\0y <c@d> <a@b>\n' >.mailmap; git check-mailmap 'A <a@b>' | od -c
+printf '"ign"x\n' | git check-ignore --stdin; printf '"a"x\n' | git check-attr --stdin text; printf '"a"x\n' | git hash-object --stdin-paths
+printf "100644 blob $(git rev-parse HEAD:a)\t\"x\"y\n" | git mktree; printf '"a"x\n' | git update-index --stdin; printf '"a"x\n' | git checkout-index -f --stdin; cat a
+printf '"d"x\n' | git sparse-checkout set --stdin; cat .git/info/sparse-checkout; printf '"d/f"x\n"d/f\\000"\nd/f\0y\n' | git sparse-checkout check-rules
+printf '"a\0"\n' | git check-ignore --stdin; printf '"a\0"\n' | git check-attr --stdin text; printf '"a\0"\n' | git sparse-checkout set --stdin
+git notes add -m x; printf 'HEAD\0x\n' | git notes remove --stdin; git notes list
+printf ' HEAD\0x HEAD~\n' | git notes copy --stdin; printf 'HEAD  \n' | git notes copy --stdin; printf 'x y\n' | git notes copy --stdin
+mkdir .git/remotes; printf 'URL: ../u\0x\nPush: a:b\0x\nPull: c:d\0x\n' >.git/remotes/r; git remote -v; git ls-remote --get-url r; git fetch r
+mkdir .git/branches; printf '../u\0x\n' >.git/branches/r; git ls-remote --get-url r; git fetch r; printf '../u#b\0x\n' >.git/branches/r; git fetch r
+git bisect start HEAD v1; printf 'bad\0x\ngood\0y\n' >.git/BISECT_TERMS; git bisect terms; git bisect log; git bisect good
+git bisect start HEAD v1; printf "'a'\\0 x\n" >.git/BISECT_NAMES; git bisect next; printf "x y\\0 x\n" >.git/BISECT_NAMES; git bisect next
+printf "git bisect start 'HEAD' 'v1'\\0 x\ngit bisect\vgood\n" >../l; git bisect replay ../l; git bisect log
+printf 'usage\0x\n--\0y\na,all\0z help\nb,bee*=arg help\0me\n\0\n' | git rev-parse --parseopt -- -h; printf 'u\n--\nb,bee=arg help\0me\n' | git rev-parse --parseopt -- -b x
+git init -q --bare ../r.git; printf 'main\0x\n' | git send-pack --stdin ../r.git; git -C ../r.git for-each-ref; printf 'main:y\0x\n' | git send-pack --stdin ../r.git; git -C ../r.git for-each-ref
+printf 'refs/heads/main:refs/heads/z\0x\n' | git fetch --stdin .; git for-each-ref; printf 'refs/heads/main\0x\n' | git fetch-pack --stdin .; printf "$(git rev-parse HEAD)\0x\n" | git fetch-pack --stdin .
+printf 'Author: A <a@b>\0x\nDate: x\n\n  one\0two\n\nAuthor: A\0 <a@b>\n\n  x\n' | git shortlog; printf '\0Author: A <a@b>\n\n one\n' | git shortlog
+git repack -q -d; p=$(cd .git/objects/pack && ls *.pack); printf "$p\0x\n\0y\n" | git pack-objects --stdin-packs -q ../p | wc -l; printf "^$p\0x\n" | git pack-objects --stdin-packs -q ../p | wc -l
+git repack -q -d; p=$(cd .git/objects/pack && ls *.idx); printf "$p\0x\n" | git commit-graph write --stdin-packs; git commit-graph verify; printf "$p\0x\n" | git multi-pack-index write --stdin-packs; git multi-pack-index verify
+git repack -q -d; p=$(cd .git/objects/pack && ls *.pack); printf "$p\0x\n" | git pack-objects --cruft -q ../p; printf "%s\0x\n" "-$p" | git pack-objects --cruft -q ../p; rm -f ../p-*.mtimes
+printf 'x\0y\n' | git commit-graph write --stdin-commits; printf "$(git rev-parse HEAD^{tree})\0x\n" | git commit-graph write --stdin-commits; echo $?
+git clone -q --bare . ../o.git; printf '../../../../o.git/objects\0x\n' >.git/objects/info/alternates; git clone -q . ../c 2>&1; cat ../c/.git/objects/info/alternates; git count-objects -v
+git bundle create -q ../b main; (printf '# v2 git bundle\n'; printf "$(git rev-parse HEAD) refs/heads/main\0x\n\n") >../c; git bundle list-heads ../c; (printf '# v2 git bundle\n'; printf "$(git rev-parse HEAD)\vrefs/heads/main\n\n") >../c; git bundle list-heads ../c
+(printf '# v3 git bundle\n@object-format=sha1\0x\n'; printf "%s refs/heads/main \f\n\n" $(git rev-parse HEAD)) >../c; git bundle list-heads ../c | od -c; printf '# v2 git bundle\n-x\0y z\n\n' >../c; git bundle list-heads ../c; printf '# v3 git bundle\n@x\0y\n\n' >../c; git bundle list-heads ../c
+echo c >c; git add c; git commit -q -m three; GIT_SEQUENCE_EDITOR='sed -i.bak -e "1s/pick/edit/"' git rebase -q -i HEAD~2; printf "pick $(git rev-parse HEAD) x\0y\n" >.git/rebase-merge/done; printf "exec a\0b\n" >.git/rebase-merge/git-rebase-todo; git status; printf 'refs/heads/q\0r\n' >.git/rebase-merge/head-name; git status | head -3
+git bisect start HEAD v1; printf 'x\0y\n' >.git/BISECT_START; git status | head -4; git bisect reset
+printf 'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\0y\n+z\n' | git patch-id
+printf 'diff --git "a/x\\000y" "b/x\\000z"\nnew file mode 100644\n' | git apply --numstat -; printf 'diff --git a/a "b/a\\000z"\nold mode 100644\nnew mode 100755\n' | git apply --summary -
+for i in "1 h" " 1 h" "x h" "+1 h" "1h" "1" "1 h\377" "1 h\0x"; do printf "$i" >.git/gc.pid; git gc; echo $?; done
+git commit -q --amend -m "$(printf '\f x \v')"; git bundle create -q ../b HEAD^..HEAD; head -2 ../b | od -c
+git commit -q --allow-empty -m "$(printf 'x \f')"; git commit -q --allow-empty -m y; git bundle create -q ../b HEAD^..main; head -2 ../b | od -c
+echo x >b; git add b; git commit -q -m b; git checkout -q -b s v1; echo y >a; git commit -q -a -m s; git merge main; printf "ba\0x\nou\0y\nth\0z\n" >.git/MERGE_LABELS; git checkout --merge a; cat a; git checkout --conflict=diff3 a; cat a
+git worktree add -q ../w; printf 'why\0x\n' >.git/worktrees/w/locked; git worktree list --porcelain | sed 's,/.*/,,'; git worktree remove ../w 2>&1 | sed 's,/.*/,,'
+git worktree add -q ../w; printf "$(cat .git/worktrees/w/gitdir)\0x\n" >.git/worktrees/w/gitdir; git worktree list | sed 's,/.*/,,'; git worktree prune -v; git worktree repair; mv ../w ../v; git worktree repair ../v 2>&1 | sed 's,/.*/,,'
+git branch y v1; printf "$(git rev-parse y)\t\tbranch 'y'\0 of x\n$(git rev-parse HEAD)\t\tz\n" >.git/FETCH_HEAD; git merge --no-ff -m m FETCH_HEAD; printf "x\0y\nz\n" >.git/FETCH_HEAD; git merge -m m FETCH_HEAD
+echo x >b; git add b; git commit -q -m b; git checkout -q -b s v1; git merge -q --no-commit --no-ff main; printf 'no-ff\0x' >.git/MERGE_MODE; git commit -q -m m; git log --format='%s %p'
+echo c >c; git add c; git commit -q -m three; GIT_SEQUENCE_EDITOR='sed -i.bak -e "1s/pick/edit/"' git rebase -q -i HEAD~2; for f in head-name onto orig-head; do printf "$(cat .git/rebase-merge/$f)\0x\n" >.git/rebase-merge/$f; done; git rebase --continue; git reflog; git status -s -b
+printf 'sig\0x\n' >../s; git format-patch -q --stdout --signature-file=../s HEAD~ | tail -2; printf 'one\n\ntwo\0x\nthree\n' >../s; git format-patch --stdout --cover-letter --description-file=../s --cover-from-description=subject HEAD~ | sed -n '4,/^A /p'
+git bisect start HEAD v1 -- a; printf "'a'\0 'b'\n" >.git/BISECT_NAMES; git bisect visualize --oneline; git bisect start --no-checkout HEAD v1; printf 'main\0x\n' >.git/BISECT_START; git bisect start HEAD v1
+git worktree add -q ../w; printf '../..\0x\n' >.git/worktrees/w/commondir; git worktree list | sed 's,/.*/,,'; cd ../w; git log --oneline; git rev-parse --git-common-dir | sed 's,/.*/,,'
+for e in '\0' '\0x' 'x\0'; do git commit-graph write --reachable --split; h=$(cat .git/objects/info/commit-graphs/commit-graph-chain); printf "$h$e\n" >../l; chmod u+w .git/objects/info/commit-graphs/commit-graph-chain; cat ../l >.git/objects/info/commit-graphs/commit-graph-chain; git commit-graph verify; echo $?; git log --oneline; rm -rf .git/objects/info/commit-graphs; done
+# Other findings of the audit: names that are not UTF-8, paths that leave the root, bad data
+X=v git --config-env="$(printf 'a.\377b.c=X')" config --list | od -c
+X=v git --config-env="$(printf 'a.\377b.c=X\377')" config --list
+GIT_CONFIG_SYSTEM=./b/../../x git var GIT_CONFIG_SYSTEM; GIT_CONFIG_SYSTEM=/../x git var GIT_CONFIG_SYSTEM; GIT_CONFIG_GLOBAL=./b/../../x git var GIT_CONFIG_GLOBAL
+git -c protocol.file.allow=always submodule add "$PWD" ./b/../../x; git status -s
+t=$(printf 's\tb'); git -c protocol.file.allow=always submodule --quiet add "$PWD" "$t"; git commit -q -m sub; cd "$t" && git rev-parse --show-superproject-working-tree | sed 's,.*/,,'
+printf "$(printf 'n\377m')" >l; git update-index --index-version 4 --add "$(printf 'd/\303\274')"; git ls-files -s; echo $?
+git rm -q --cached a; git symbolic-ref HEAD refs/heads/none; git rebase --onto main main; git rebase -S HEAD
+git -c gpg.program=false rebase -Skey HEAD~

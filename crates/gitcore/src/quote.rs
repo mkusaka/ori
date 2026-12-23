@@ -211,10 +211,13 @@ pub fn unquote_c_style(quoted: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     let mut rest = quoted.strip_prefix(b"\"")?;
     let mut out = Vec::new();
     loop {
-        let len = rest.iter().position(|&c| c == b'"' || c == b'\\')?;
+        let len = rest.iter().position(|&c| matches!(c, 0 | b'"' | b'\\'))?;
         out.extend_from_slice(&rest[..len]);
         if rest[len] == b'"' {
             return Some((out, &rest[len + 1..]));
+        }
+        if rest[len] == 0 {
+            return None;
         }
         let (&ch, tail) = rest[len + 1..].split_first()?;
         rest = tail;

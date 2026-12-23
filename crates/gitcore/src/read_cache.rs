@@ -57,7 +57,7 @@ use crate::submodule_config::submodule_from_path;
 use crate::symlinks::has_symlink_leading_path;
 use crate::trace2;
 use crate::tree::{ReadTree, parse_tree_indirect, read_tree};
-use crate::usage::{b, errno};
+use crate::usage::{b, errno, io_strerror};
 use crate::utf8::{is_hfs_dotgit, is_hfs_dotgitmodules};
 use crate::wrapper::{Stat, lstat};
 use std::cell::{Cell, Ref, RefCell};

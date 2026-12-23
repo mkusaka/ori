@@ -33,7 +33,8 @@ const GREETING: &str = "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=CRAM-MD5 AUTH
 
 /// What the server says to commands that start like this, with `$T` for the
 /// tag; an empty name is the greeting. The first answer that fits is taken, and
-/// "close" ends the connection. The name "tls" stands for the certificate of a
+/// "close" ends the connection. After "refuse:", the server does not ask for the
+/// literal of the command. The name "tls" stands for the certificate of a
 /// server that starts with TLS, and one that agrees to STARTTLS needs "cert".
 /// With "rejected", there is no log, because the client may hang up at any time.
 type Answers<'a> = &'a [(&'a str, &'a str)];
@@ -116,7 +117,7 @@ fn converse(client: TcpStream, answers: &[(String, String)]) -> std::io::Result<
             }
         }
         let answer = answer.unwrap_or_else(|| "$T OK done".to_owned());
-        if answer == "close" {
+        if answer.trim_start_matches("refuse:") == "close" {
             if let Some(child) = &mut tls {
                 child.kill()?;
             }
@@ -277,6 +278,22 @@ fn through_libcurl() {
 
 fn with<'a>(config: &[&'a str], more: &'a str) -> Vec<&'a str> {
     [config, &[more]].concat()
+}
+
+/// Upstream's `issue_imap_cmd()` then waits without end for the answer.
+#[test]
+fn a_tunnel_that_ends_before_a_literal() {
+    let Some(test) = Test::new("literal") else { return };
+    let tunnel = [&LOGIN[..], &["tunnel = nc 127.0.0.1 $PORT"]].concat();
+    let ours = test.run(
+        Path::new(env!("CARGO_BIN_EXE_git-imap-send")),
+        &tunnel,
+        &[],
+        &MESSAGE.repeat(2),
+        &[("APPEND", "refuse:close")],
+    );
+    // Like upstream after any other failure to send a message.
+    assert!(ours.contains("code Some(0)") && ours.matches("unexpected EOF").count() == 1, "{ours}");
 }
 
 #[test]

@@ -13,7 +13,7 @@ use crate::environment::{FSYNC_COMPONENT_INDEX, Text};
 use crate::fsmonitor::{FsmonitorExtension, read_fsmonitor_extension};
 use crate::hash::{HashAlgo, HashCtx};
 use crate::hook::run_hooks_l;
-use crate::mmap::Mmap;
+use crate::mmap::{Mmap, mmap_os_err};
 use crate::object_file::check_and_freshen_file;
 use crate::parse::git_env_bool;
 use crate::path::{adjust_shared_perm, dirname, file_exists, repo_git_path};
@@ -213,8 +213,8 @@ fn create_from_disk(
     algo: HashAlgo,
     start: usize,
     first_in_block: bool,
-) -> Result<usize, String> {
-    let corrupt = || CORRUPT.to_owned();
+) -> Result<usize, Vec<u8>> {
+    let corrupt = || CORRUPT.as_bytes().to_vec();
     let ondisk = map.get(start..).ok_or_else(corrupt)?;
     let flagsp = ONDISK_DATA + algo.rawsz();
     if ondisk.len() < flagsp + 4 {
@@ -228,7 +228,7 @@ fn create_from_disk(
         let extended = be16(ondisk, name) << 16;
         // We do not yet understand any bit out of CE_EXTENDED_FLAGS
         if extended & !CE_EXTENDED_FLAGS != 0 {
-            return Err(format!("unknown index entry format 0x{extended:08x}"));
+            return Err(xstrfmt!("unknown index entry format 0x{:08x}", extended));
         }
         flags |= extended;
         name += 2;
@@ -249,11 +249,7 @@ fn create_from_disk(
             copy_len = usize::try_from(strip_len)
                 .ok()
                 .and_then(|strip_len| previous.namelen().checked_sub(strip_len))
-                .ok_or_else(|| {
-                    // The message is reported as text by the main thread.
-                    let near = String::from_utf8_lossy(previous.name());
-                    format!("malformed name field in the index, near path '{near}'")
-                })?;
+                .ok_or_else(|| xstrfmt!("malformed name field in the index, near path '{}'", b(previous.name())))?;
         }
     }
 
@@ -293,7 +289,7 @@ fn load_cache_entry_block(
     algo: HashAlgo,
     mut offset: usize,
     nr: usize,
-) -> Result<usize, String> {
+) -> Result<usize, Vec<u8>> {
     for i in 0..nr {
         offset += create_from_disk(out, map, version, algo, offset, i == 0)?;
     }
@@ -320,7 +316,7 @@ fn load_cache_entries_threaded(
     algo: HashAlgo,
     nr_threads: usize,
     ieot: &[IndexEntryOffset],
-) -> Result<Vec<CeRef>, String> {
+) -> Result<Vec<CeRef>, Vec<u8>> {
     // ensure we have no more threads than we have blocks to process
     let nr_threads = nr_threads.min(ieot.len());
     let load = |blocks: &[IndexEntryOffset]| {
@@ -329,7 +325,7 @@ fn load_cache_entries_threaded(
         for block in blocks {
             load_cache_entry_block(&mut out, map, version, algo, block.offset as usize, block.nr as usize)?;
         }
-        Ok::<_, String>(out)
+        Ok::<_, Vec<u8>>(out)
     };
     scope(|s| {
         let threads: Vec<_> = ieot
@@ -337,7 +333,7 @@ fn load_cache_entries_threaded(
             .map(|blocks| {
                 Builder::new()
                     .spawn_scoped(s, move || load(blocks))
-                    .unwrap_or_else(|e| die!("unable to create load_cache_entries thread: {}", e))
+                    .unwrap_or_else(|e| die!("unable to create load_cache_entries thread: {}", io_strerror(&e)))
             })
             .collect();
         let mut all = Vec::new();
@@ -650,7 +646,9 @@ impl IndexState {
         if size < HEADER_LEN + algo.rawsz() {
             die!("{}: index file smaller than expected", b(path));
         }
-        let Some(map) = Mmap::map(fd, 0, size) else { die_errno!("{}: unable to map index file", b(path)) };
+        let Some(map) = Mmap::map(fd, 0, size) else {
+            die_errno!("{}: unable to map index file{}", b(path), mmap_os_err())
+        };
         close(fd);
         let map = &*map;
 
@@ -684,7 +682,7 @@ impl IndexState {
             let extension_thread = extension_offset.map(|offset| {
                 Builder::new()
                     .spawn_scoped(s, move || load_index_extensions(repo, map, algo, offset))
-                    .unwrap_or_else(|e| die!("unable to create load_index_extensions thread: {}", e))
+                    .unwrap_or_else(|e| die!("unable to create load_index_extensions thread: {}", io_strerror(&e)))
             });
             let loaded = match ieot {
                 Some(ieot) => load_cache_entries_threaded(map, version, algo, nr_threads, &ieot).map(|e| (e, 0)),
@@ -694,7 +692,7 @@ impl IndexState {
                         .map(|end| (out.into_entries(), end))
                 }
             };
-            let (entries, end) = loaded.unwrap_or_else(|msg| die!("{}", msg));
+            let (entries, end) = loaded.unwrap_or_else(|msg| die!("{}", b(&msg)));
             // C has undefined behaviour if the table does not match.
             if entries.len() != nr {
                 die!("{}", CORRUPT);

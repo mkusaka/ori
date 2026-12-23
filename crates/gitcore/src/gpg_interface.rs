@@ -239,7 +239,7 @@ fn text(mut buf: Vec<u8>) -> Vec<u8> {
 }
 
 fn contains(haystack: &[u8], needle: &str) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle.as_bytes())
+    crate::cstdlib::c_str(haystack).windows(needle.len()).any(|w| w == needle.as_bytes())
 }
 
 impl SignatureCheck {

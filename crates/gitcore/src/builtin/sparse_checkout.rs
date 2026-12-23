@@ -169,10 +169,7 @@ fn update_working_directory(r: Repo, pl: Option<Rc<PatternList>>) -> UpdateSpars
         result = UpdateSparsityResult::Success;
     }
     if result == UpdateSparsityResult::Success {
-        // Upstream goes on as well, but silently.
-        if !index.write_locked(&mut lock_file, COMMIT_LOCK) {
-            error!("unable to write new index file");
-        }
+        let _ = index.write_locked(&mut lock_file, COMMIT_LOCK);
     } else {
         lock_file.rollback();
     }
@@ -389,7 +386,9 @@ fn strbuf_to_cone_pattern(line: &[u8], pl: &mut PatternList) {
     strbuf::trim(&mut line);
     strbuf::trim_trailing_dir_sep(&mut line);
 
-    let Some(mut path) = normalize_path(&line) else { die!("could not normalize path {}", b(&line)) };
+    let Some(mut path) = normalize_path(strbuf::until_nul(&line)) else {
+        die!("could not normalize path {}", b(strbuf::until_nul(&line)))
+    };
     if path.is_empty() {
         return;
     }
@@ -405,8 +404,8 @@ fn unquote_line(line: &[u8]) -> Vec<u8> {
         return line.to_vec();
     }
     match unquote_c_style(line) {
-        Some((unquoted, [])) => strbuf::until_nul(&unquoted).to_vec(),
-        _ => die!("unable to unquote C-style string '{}'", b(line)),
+        Some((unquoted, _)) => unquoted,
+        None => die!("unable to unquote C-style string '{}'", b(strbuf::until_nul(line))),
     }
 }
 

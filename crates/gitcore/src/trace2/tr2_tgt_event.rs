@@ -65,7 +65,7 @@ fn nesting() -> Option<i64> {
     (n <= MAX_NESTING_LEVELS.load(Relaxed)).then_some(n as i64)
 }
 
-fn add_region(jw: &mut JsonWriter, nesting: i64, category: Option<&str>, label: Option<&str>, msg: Option<&[u8]>) {
+fn add_region(jw: &mut JsonWriter, nesting: i64, category: Option<&str>, label: Option<&[u8]>, msg: Option<&[u8]>) {
     jw.object_intmax("nesting", nesting);
     if let Some(category) = category {
         jw.object_string("category", category);
@@ -260,7 +260,7 @@ impl Target for Event {
         at: At,
         _us_abs: u64,
         category: Option<&str>,
-        label: Option<&str>,
+        label: Option<&[u8]>,
         repo: Option<i32>,
         msg: Option<&[u8]>,
     ) {
@@ -275,7 +275,7 @@ impl Target for Event {
         _us_abs: u64,
         us_region: u64,
         category: Option<&str>,
-        label: Option<&str>,
+        label: Option<&[u8]>,
         repo: Option<i32>,
         msg: Option<&[u8]>,
     ) {

@@ -13,11 +13,10 @@ use crate::ctype::{isalnum, iscntrl, isspace};
 use crate::parse::git_parse_maybe_bool;
 use crate::pkt_line::{PacketReadStatus, packet_header};
 use crate::repository::the_repository;
-use crate::run_command::in_async;
+use crate::run_command::{check_pipe, in_async};
 use crate::urlmatch::{UrlmatchCallbacks, UrlmatchConfig, url_normalize, urlmatch_config_entry};
-use crate::usage::b;
+use crate::usage::{b, errno};
 use crate::wrapper::write_in_full;
-use crate::write_or_die::write_or_die;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// `enum sideband_type`
@@ -219,19 +218,20 @@ fn ansi_sequence_len(src: &[u8], allow: u32) -> Option<usize> {
         b'm' => ALLOW_ANSI_COLOR_SEQUENCES,
         b'A'..=b'H' | b'f' => ALLOW_ANSI_CURSOR_MOVEMENTS,
         b'J' | b'K' | b'M' | b'P' | b'X' => ALLOW_ANSI_ERASE,
+        // strchr() finds the end of its list.
+        0 => ALLOW_ANSI_CURSOR_MOVEMENTS | ALLOW_ANSI_ERASE,
         _ => return None,
     };
     (allow & kind != 0).then_some(2 + len + 1)
 }
 
-fn add_sanitized(dest: &mut Vec<u8>, src: &[u8]) {
+fn add_sanitized(dest: &mut Vec<u8>, mut src: &[u8]) {
     let allow = allowed();
     if allow & ALLOW_ALL_CONTROL_CHARACTERS != 0 {
         dest.extend_from_slice(src);
         return;
     }
-    let mut src = c_str(src);
-    while let Some(&c) = src.first() {
+    while let Some(&c) = src.first().filter(|&&c| c != 0) {
         let mut len = 1;
         if !iscntrl(c) || c == b'\t' || c == b'\n' {
             dest.push(c);
@@ -393,7 +393,10 @@ pub fn send_sideband(fd: i32, band: Option<u8>, data: &[u8], packet_max: usize) 
         let mut packet = packet_header(chunk.len() + 4 + usize::from(band.is_some())).to_vec();
         packet.extend(band);
         packet.extend_from_slice(chunk);
-        write_or_die(fd, &packet);
+        if !write_in_full(fd, &packet) {
+            check_pipe(errno());
+            die_errno!("writev error");
+        }
     }
 }
 
@@ -415,6 +418,8 @@ mod tests {
         assert_eq!(sanitized("false", src), b"a^[[1;31mb^[[2Jc^[[3Ad^G^?\te^[[1");
         assert_eq!(sanitized("cursor,erase", src), b"a^[[1;31mb\x1b[2Jc\x1b[3Ad^G^?\te^[[1");
         assert_eq!(sanitized("true", src), src);
+        assert_eq!(sanitized("cursor", b"a\x1b[\0b\0c"), b"a\x1b[\0b");
+        assert_eq!(sanitized("color", b"a\x1b[\0b\0c"), b"a^[[");
         assert_eq!(sanitized("true,false,", src), sanitized("no", src));
     }
 }

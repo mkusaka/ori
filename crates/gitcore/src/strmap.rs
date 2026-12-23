@@ -52,6 +52,7 @@ pub struct StrMap<V> {
     free: Vec<usize>,
     grow_at: usize,
     shrink_at: usize,
+    hash: fn(&[u8]) -> u32,
 }
 
 impl<V> Default for StrMap<V> {
@@ -62,8 +63,22 @@ impl<V> Default for StrMap<V> {
 
 impl<V> StrMap<V> {
     pub fn new() -> StrMap<V> {
-        let mut map = StrMap { table: Vec::new(), entries: Vec::new(), free: Vec::new(), grow_at: 0, shrink_at: 0 };
-        map.alloc_table(HASHMAP_INITIAL_SIZE);
+        StrMap::with_hash(strhash, 0)
+    }
+
+    /// `oidmap_init()`: a map with the raw object names as keys.
+    pub fn new_oidmap(initial_size: usize) -> StrMap<V> {
+        StrMap::with_hash(|oid| u32::from_ne_bytes(*oid.first_chunk().expect("an object name")), initial_size)
+    }
+
+    fn with_hash(hash: fn(&[u8]) -> u32, initial_size: usize) -> StrMap<V> {
+        let (table, entries, free) = (Vec::new(), Vec::new(), Vec::new());
+        let mut map = StrMap { table, entries, free, grow_at: 0, shrink_at: 0, hash };
+        let mut size = HASHMAP_INITIAL_SIZE;
+        while initial_size * 100 / HASHMAP_LOAD_FACTOR > size {
+            size <<= HASHMAP_RESIZE_BITS;
+        }
+        map.alloc_table(size);
         map
     }
 
@@ -112,7 +127,7 @@ impl<V> StrMap<V> {
 
     /// The position of an entry and of the one before it in the chain.
     fn find(&self, key: &[u8]) -> Option<(usize, usize)> {
-        let hash = strhash(key);
+        let hash = (self.hash)(key);
         let (mut prev, mut at) = (NONE, self.table[self.bucket(hash)]);
         while let Some(e) = self.entry(at) {
             if e.hash == hash && e.key == key {
@@ -157,7 +172,7 @@ impl<V> StrMap<V> {
         if let Some(old) = self.get_mut(key) {
             return Some(std::mem::replace(old, value));
         }
-        let entry = Some(Entry { hash: strhash(key), next: NONE, key: key.to_vec(), value });
+        let entry = Some(Entry { hash: (self.hash)(key), next: NONE, key: key.to_vec(), value });
         let at = self.free.pop().unwrap_or(self.entries.len());
         if at == self.entries.len() {
             self.entries.push(entry);

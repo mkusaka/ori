@@ -520,7 +520,9 @@ fn git_header_name(p_value: i32, line: &[u8], llen: usize) -> Option<Vec<u8>> {
     if let Some(second) = name[..llen].iter().position(|&c| c == b'"') {
         let (sp, _) = unquote_c_style(&name[second..])?;
         let np = &sp[skip_tree_prefix(p_value, &sp)?..];
-        let good = np.len() < second && name.starts_with(np) && isspace(name[np.len()]);
+        let len = c_str(np).len();
+        let same = name.starts_with(&np[..len]) && (len == np.len() || name[len] == 0);
+        let good = np.len() < second && same && isspace(name[np.len()]);
         return good.then(|| c_str(np).to_vec());
     }
 
