@@ -100,6 +100,32 @@ SCENARIOS = {
     "fetch": (OTHER, "fetch -q --prune", ()),
     "push": (OTHER + "git fetch -q; git rebase -q --autostash origin/main; git commit -q -a -m three\n",
              "push -q origin main side:new v1 :o1", ("other.git",)),
+    "fsync": (BASE, "-c core.fsync=all commit -q -a -m three", ()),
+    "fsync-batch": (BASE + "for i in 1 2 3; do echo new $i >new$i; done\n", "-c core.fsync=all -c core.fsyncMethod=batch add .", ()),
+    "add-large": (BASE + "seq 1 3000 >large; seq 1 4000 >large2\n", "-c core.bigFileThreshold=1k add large large2", ()),
+    "compatible": (BASE.replace("mkdir d", "git config core.repositoryFormatVersion 1; git config extensions.compatObjectFormat $OTHER_HASH; mkdir d"), "add f3 .", ()),
+    "rename-branch": (BASE, "branch -m side topic/side", ()),
+    "copy-branch": (BASE, "branch -c side topic/side", ()),
+    "symbolic-ref": (BASE, "-c core.fsync=all symbolic-ref -m moved HEAD refs/heads/side", ()),
+    "reflog-expire": (BASE, "-c core.fsync=all reflog expire --expire=now --rewrite --updateref --all", ()),
+    "migrate-refs": (BASE + "case $GIT_DEFAULT_REF_FORMAT in files) t=reftable;; *) t=files;; esac; git config alias.go \"refs migrate --ref-format=$t\"\n", "go", ()),
+    "prune": (BASE + "echo lost | git hash-object -w --stdin; git repack -q -d\n", "prune --expire=now", ()),
+    "repack-cruft": (BASE + "git repack -q -a -d; echo lost | git hash-object -w --stdin; git commit -q -a -m three\n", "repack -q -d --cruft", ()),
+    "repack-midx": (BASE + "git repack -q -d; git commit -q -a -m three; git repack -q -d; git commit -q --allow-empty -m four\n",
+                    "repack -q -d --geometric=2 --write-midx --write-bitmap-index", ()),
+    "midx": (BASE + "git repack -q -d; git multi-pack-index write --bitmap; git commit -q -a -m three; git repack -q -d\n", "multi-pack-index write --bitmap", ()),
+    "midx-chain": (BASE + "git repack -q -d; git multi-pack-index write --bitmap; git commit -q -a -m three; git repack -q -d\n",
+                   "multi-pack-index write --incremental --bitmap", ()),
+    "midx-expire": (BASE + "git repack -q -d; git commit -q -a -m three; git repack -q -d; git multi-pack-index write; git multi-pack-index repack --batch-size=0\n",
+                    "multi-pack-index expire", ()),
+    "commit-graph": (BASE + "git commit-graph write --reachable\n", "commit-graph write --reachable", ()),
+    "commit-graph-chain": (BASE + "git commit-graph write --reachable; git commit -q -a -m three\n", "commit-graph write --reachable --split", ()),
+    "commit-graph-merge": (BASE + "git commit-graph write --reachable --split; git commit -q -a -m three\n",
+                           "commit-graph write --reachable --split=replace --expire-time=now", ()),
+    "server-info": (BASE + "git repack -q -a -d\n", "update-server-info --force", ()),
+    "index-pack": (BASE + "git init -q --bare new.git\n", "--git-dir=new.git fetch -q --keep . refs/heads/*:refs/heads/*", ("new.git",)),
+    "clone": (BASE, "clone -q --shared --bare . new.git", ()),
+    "init": (BASE, "init -q --bare new.git", ()),
 }
 STDIN = {"update-refs": "create refs/heads/a main\nupdate refs/heads/side main\ndelete refs/heads/gone\ncreate refs/heads/b main\n"}
 HOOK = "mkdir -p .git/hooks; cp child .git/hooks/%s\n"
@@ -143,8 +169,9 @@ CHILDREN = {
     "clone-checkout": (OTHER + "mkdir hooks; cp child hooks/post-checkout\n", "-c core.hooksPath=$PWD/hooks clone -q other.git new", {}),
 }
 RANDOM = [(re.compile(p), r) for p, r in (
-    (r"(tmp_(?:obj|pack|idx|rev|mtimes|bitmap|midx|objdir-[a-z]+)[-_])\w{6}", r"\1X"),
-    (r"(info/(?:refs|packs)_)\w{6}$", r"\1X"), (r"(\.tmp-)\d+(-)", r"\1N\2"), (r"(0x[0-9a-f]{12}-0x[0-9a-f]{12}-)[0-9a-f]{8}", r"\1X"),
+    (r"(ref_migration\.)\w{6}", r"\1X"),
+    (r"(tmp_(?:obj|pack|idx|rev|mtimes|bitmap|midx|objdir-[a-z]+)[-_]|(?:bulk_fsync|bitmap-ref-tips|tmp_graph)_)\w{6}", r"\1X"),
+    (r"^(new\.git/t)\w{6}$", r"\1X"), (r"(info/(?:refs|packs)_)\w{6}$", r"\1X"), (r"(\.tmp-)\d+(-)", r"\1N\2"), (r"(0x[0-9a-f]{12}-0x[0-9a-f]{12}-)[0-9a-f]{8}", r"\1X"),
     (r"(0x[0-9a-f]{12}-0x[0-9a-f]{12}-[^.]*)\.temp\.\w{6}", r"\1.temp.X"), (r"\.(ref|log)\.temp\.\w{6}", r".\1.temp.X"),
     (r"(\.git/(?:.*/)?[a-z-]*[._](?:tmp|temp)[._-]?)\w{6}$", r"\1X"))]
 
@@ -281,7 +308,8 @@ class Harness:
         base = self.tmp / f"base-{self.count}-{name}"
         base.mkdir()
         script = "set -e\n" + setup + CONFIG
-        env = {**self.upstream.env(self.tmp), "GIT_DEFAULT_REF_FORMAT": formats, "GIT_DEFAULT_HASH": self.args.hash}
+        env = {**self.upstream.env(self.tmp), "GIT_DEFAULT_REF_FORMAT": formats, "GIT_DEFAULT_HASH": self.args.hash,
+               "OTHER_HASH": {"sha1": "sha256", "sha256": "sha1"}[self.args.hash]}
         p = subprocess.run(["sh", "-c", script, "sh", *others], cwd=base, env=env, capture_output=True, text=True)
         if p.returncode:
             sys.exit(f"{name}: setup failed\n{p.stdout}{p.stderr}")
