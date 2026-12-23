@@ -1,7 +1,7 @@
 //! Sets and maps of object names. Ported from oidset.c and oidmap.c.
 //!
 //! Unlike upstream's tables, iteration order is unspecified: sort before
-//! producing output from it.
+//! producing output from it, or use [`khash_order`].
 
 use crate::hash::{HashAlgo, ObjectId};
 use crate::usage::b;
@@ -31,6 +31,32 @@ impl Hasher for OidHasher {
 
 pub type OidMap<V> = HashMap<ObjectId, V, BuildHasherDefault<OidHasher>>;
 pub type OidSet = HashSet<ObjectId, BuildHasherDefault<OidHasher>>;
+
+/// The order in which upstream iterates over a set, for output that follows it:
+/// that of the slots of khash.h after inserting the names one after another.
+/// Names that collide may still be the other way round, because that depends on
+/// the order of the insertions.
+pub fn khash_order(set: &OidSet) -> Vec<ObjectId> {
+    // The table grows when it is 77% full.
+    let mut n_buckets = 4;
+    while set.len() > (n_buckets as f64 * 0.77 + 0.5) as usize {
+        n_buckets *= 2;
+    }
+    let mut oids: Vec<ObjectId> = set.iter().copied().collect();
+    oids.sort();
+    let mut slots = vec![None; n_buckets];
+    for oid in oids {
+        let hash = oid.raw().first_chunk().map_or(0, |bytes| u32::from_ne_bytes(*bytes));
+        let mut i = hash as usize & (n_buckets - 1);
+        let mut step = 0;
+        while slots[i].is_some() {
+            step += 1;
+            i = (i + step) & (n_buckets - 1);
+        }
+        slots[i] = Some(oid);
+    }
+    slots.into_iter().flatten().collect()
+}
 
 /// `oidset_parse_file_carefully()`: reads one name per line, with comments.
 /// `tweak` may change a name, or skip it by returning `false`.

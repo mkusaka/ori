@@ -1,0 +1,23 @@
+# The other side of a connection is always upstream's.
+ln -s "$(dirname "$(command -v git)")" ../server
+git init -q -b main ../up
+cd ../up
+for i in 1 2 3; do echo $i >file; mkdir -p d; echo $i >d/f$i; git add .; git commit -q -m "c$i"; done
+git tag -m tag v1 HEAD~1
+git tag light
+git branch topic HEAD~1
+git checkout -q -b side HEAD~2; echo side >side; git add side; git commit -q -m side; git tag -m off off
+git checkout -q main
+git update-ref refs/hidden/one main~1
+git config uploadpack.allowFilter true
+git clone -q --bare -u ../server/git-upload-pack . ../bare
+git -C ../bare repack -q -a -d
+git clone -q --depth=1 -u ../server/git-upload-pack "file://$(cd ../up; pwd)" ../shallow
+git init -q -b trunk ../empty
+git clone -q -s -u ../server/git-upload-pack ../up ../shared
+cd ../repo
+rm -rf .git
+mkdir ../dir ../full ../template
+echo x >../full/x
+echo t >../template/description
+printf '[clone]\n\tdefaultRemoteName = tmpl\n' >../template/config

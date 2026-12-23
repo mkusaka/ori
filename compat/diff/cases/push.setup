@@ -1,0 +1,31 @@
+# The other side of a connection is always upstream's.
+server=$(dirname "$(command -v git)")
+git init -q -b main .
+for i in 1 2 3; do echo $i >file; git add file; git commit -q -m "c$i"; done
+git clone -q -u "$server/git-upload-pack" --bare . ../up
+git remote add origin ../up
+git config remote.origin.receivepack "$server/git-receive-pack"
+git config remote.origin.uploadpack "$server/git-upload-pack"
+git config remote.second.url ../up
+git config remote.second.receivepack "$server/git-receive-pack"
+git config remotes.both 'origin second'
+git -C ../up config receive.autogc false
+git -C ../up config receive.advertisePushOptions true
+git -C ../up branch other
+git -C ../up branch old main~1
+git -C ../up branch gone
+git -C ../up tag moved main~1
+git update-ref refs/remotes/origin/main main
+git update-ref refs/remotes/origin/other main
+git update-ref refs/remotes/origin/old main~1
+git branch old main
+echo 4 >file; git commit -q -a -m c4
+git checkout -q -b other main~2; echo other >other; git add other; git commit -q -m other
+git branch topic main
+git tag -m tag v1 main
+git tag light main~1
+git tag moved main
+git checkout -q main
+git config branch.main.remote origin
+git config branch.main.merge refs/heads/main
+git config remote.missing.url ../missing
