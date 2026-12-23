@@ -1,0 +1,6 @@
+git init -q -b main r
+cd r
+echo 1 >f; mkdir d; echo 2 >d/g; git add .; git commit -qm base; git tag v; git branch side; echo 2 >f; git commit -qam two
+git init -q -b main ../unborn
+git clone -q . ../clone; git -C ../clone checkout -q --detach; git -C ../clone branch -D main -q
+cp -R ../clone ../two; git -C ../two remote add other ../r; git -C ../two fetch -q other

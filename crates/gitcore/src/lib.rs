@@ -35,6 +35,7 @@ pub mod bundle_uri;
 pub mod cache_entry;
 pub mod cache_tree;
 pub mod chdir_notify;
+pub mod checkout;
 pub mod chunk_format;
 pub mod color;
 pub mod column;

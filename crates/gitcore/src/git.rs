@@ -9,8 +9,9 @@ use crate::builtin::{
     ls_files, ls_tree, mailinfo, mailsplit, merge_base, merge_file, merge_index, merge_recursive, merge_tree, mktag,
     mktree, multi_pack_index, mv, name_rev, notes, pack_objects, pack_redundant, pack_refs, patch_id, prune,
     prune_packed, read_tree, reflog, refs, replace, rerere, rev_list, rev_parse, rm, shortlog, show_index, show_ref,
-    stripspace, submodule, submodule_helper, symbolic_ref, tag, unpack_file, unpack_objects, update_index, update_ref,
-    update_server_info, url_parse, var, verify_commit, verify_pack, verify_tag, write_tree,
+    sparse_checkout, stripspace, submodule, submodule_helper, symbolic_ref, tag, unpack_file, unpack_objects,
+    update_index, update_ref, update_server_info, url_parse, var, verify_commit, verify_pack, verify_tag, worktree,
+    write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -517,7 +518,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("show-branch", None, RUN_SETUP),
     cmd("show-index", Some(show_index::cmd_show_index), RUN_SETUP_GENTLY),
     cmd("show-ref", Some(show_ref::cmd_show_ref), RUN_SETUP),
-    cmd("sparse-checkout", None, RUN_SETUP),
+    cmd("sparse-checkout", Some(sparse_checkout::cmd_sparse_checkout), RUN_SETUP),
     cmd("stage", Some(add::cmd_add), RUN_SETUP | NEED_WORK_TREE),
     cmd("stash", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("status", Some(commit::cmd_status), RUN_SETUP | NEED_WORK_TREE),
@@ -542,7 +543,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("verify-tag", Some(verify_tag::cmd_verify_tag), RUN_SETUP),
     cmd("version", Some(help::cmd_version), 0),
     cmd("whatchanged", Some(log::cmd_whatchanged), RUN_SETUP | DEPRECATED),
-    cmd("worktree", None, RUN_SETUP),
+    cmd("worktree", Some(worktree::cmd_worktree), RUN_SETUP),
     cmd("write-tree", Some(write_tree::cmd_write_tree), RUN_SETUP),
 ];
 
