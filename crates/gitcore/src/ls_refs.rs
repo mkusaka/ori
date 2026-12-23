@@ -52,7 +52,7 @@ impl LsRefs {
         self.prefixes.is_empty() || self.prefixes.iter().any(|prefix| refname.starts_with(prefix))
     }
 
-    fn send_ref(&self, ref_: &Reference<'_>) {
+    fn send_ref(&self, ref_: &Reference<'_>, unborn: bool) {
         let refname_nons = strip_namespace(ref_.name);
         if ref_is_hidden(refname_nons, ref_.name, &self.hidden_refs) {
             return;
@@ -62,11 +62,8 @@ impl LsRefs {
             return;
         }
 
-        let oid = Some(ref_.oid).filter(|oid| !oid.is_null());
-        let mut buf = match oid {
-            Some(oid) => xstrfmt!("{} {}", oid, b(refname_nons)),
-            None => xstrfmt!("unborn {}", b(refname_nons)),
-        };
+        let mut buf =
+            if unborn { xstrfmt!("unborn {}", b(refname_nons)) } else { xstrfmt!("{} {}", ref_.oid, b(refname_nons)) };
         if self.symrefs && ref_.flags & REF_ISSYMREF != 0 {
             let Ok(target) = get_main_ref_store(the_repository()).resolve_ref_unsafe(ref_.name, 0) else {
                 die!("'{}' is a symref but it is not?", b(ref_.name));
@@ -74,7 +71,7 @@ impl LsRefs {
             addf!(buf, " symref-target:{}", b(strip_namespace(&target.name).unwrap_or_default()));
         }
         if self.peel
-            && oid.is_some()
+            && !unborn
             && let Some(peeled) = ref_.get_peeled_oid(the_repository())
         {
             addf!(buf, " peeled:{}", peeled);
@@ -91,7 +88,7 @@ impl LsRefs {
         let oid: ObjectId = resolved.oid;
         let flags = resolved.flags;
         if !oid.is_null() || (self.unborn && self.symrefs && flags & REF_ISSYMREF != 0) {
-            self.send_ref(&Reference { name: &namespaced, target: None, oid, peeled_oid: None, flags });
+            self.send_ref(&Reference { name: &namespaced, target: None, oid, peeled_oid: None, flags }, oid.is_null());
         }
     }
 }
@@ -139,7 +136,7 @@ pub fn ls_refs(r: &'static Repository, request: &mut PacketReader<'_>) -> i32 {
         ..Default::default()
     };
     get_main_ref_store(r).for_each_ref_in_prefixes(&data.prefixes, &opts, &mut |ref_| {
-        data.send_ref(ref_);
+        data.send_ref(ref_, false);
         0
     });
     packet_fflush(&mut stdio::stdout());

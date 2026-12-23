@@ -7,7 +7,7 @@ use crate::builtin::{
     commit_graph, commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon,
     credential_store, describe, diagnose, diff, diff_files, diff_index, diff_pairs, diff_tree, difftool, fast_export,
     fast_import, fetch, fetch_pack, fmt_merge_msg, for_each_ref, for_each_repo, fsck, fsmonitor_daemon, gc,
-    get_tar_commit_id, grep, hash_object, help as help_cmd, hook, index_pack, init_db, interpret_trailers,
+    get_tar_commit_id, grep, hash_object, help as help_cmd, history, hook, index_pack, init_db, interpret_trailers,
     last_modified, log, ls_files, ls_remote, ls_tree, mailinfo, mailsplit, merge, merge_base, merge_file, merge_index,
     merge_ours, merge_recursive, merge_tree, mktag, mktree, multi_pack_index, mv, name_rev, notes, pack_objects,
     pack_redundant, pack_refs, patch_id, prune, prune_packed, pull, push, range_diff, read_tree, rebase, receive_pack,
@@ -456,7 +456,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("grep", Some(grep::cmd_grep), RUN_SETUP_GENTLY),
     cmd("hash-object", Some(hash_object::cmd_hash_object), 0),
     cmd("help", Some(help_cmd::cmd_help), 0),
-    cmd("history", None, RUN_SETUP),
+    cmd("history", Some(history::cmd_history), RUN_SETUP),
     cmd("hook", Some(hook::cmd_hook), RUN_SETUP_GENTLY),
     cmd("index-pack", Some(index_pack::cmd_index_pack), RUN_SETUP_GENTLY | NO_PARSEOPT),
     cmd("init", Some(init_db::cmd_init_db), 0),
@@ -552,14 +552,6 @@ static COMMANDS: &[CmdStruct] = &[
 
 fn get_builtin(s: &[u8]) -> Option<&'static CmdStruct> {
     COMMANDS.iter().find(|p| p.cmd.as_bytes() == s)
-}
-
-/// Calls the function of another builtin command.
-pub fn call_builtin(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: &'static Repository) -> i32 {
-    let Some(func) = get_builtin(&args[0]).and_then(|p| p.func) else {
-        die!("not ported: git {}", b(&args[0]));
-    };
-    func(args, prefix, Some(repo))
 }
 
 pub fn is_builtin(s: &[u8]) -> bool {
