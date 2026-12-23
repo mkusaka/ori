@@ -42,6 +42,8 @@ impl Repo {
         std::fs::create_dir(&dir).unwrap();
         let repo = Repo { upstream, dir: dir.canonicalize().unwrap() };
         repo.git(&["init", "-q", "-b", "main", "--object-format", format, "."]);
+        // Maintenance in the background would change the repository while it is copied.
+        repo.git(&["config", "maintenance.auto", "false"]);
         Some(repo)
     }
 
