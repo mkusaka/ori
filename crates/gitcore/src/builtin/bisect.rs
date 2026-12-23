@@ -458,18 +458,19 @@ fn prepare_revs(terms: &BisectTerms) -> Option<RevInfo> {
 fn bisect_skipped_commits(terms: &BisectTerms) -> i32 {
     let Some(mut revs) = prepare_revs(terms) else { return -1 };
     let log = git_path("BISECT_LOG");
-    let Some(mut fp) = fopen_write(&log, libc::O_APPEND) else {
+    let Some(fp) = fopen_write(&log, libc::O_APPEND) else {
         return error_errno!("could not open '{}' for appending", b(&log));
     };
-    fp.write(b"# only skipped commits left to test\n");
+    let fp = fp.shared();
+    fp.borrow_mut().write(b"# only skipped commits left to test\n");
     while let Some(commit) = revs.get_revision() {
         let (oid, name) = (&commit.object.oid, commit_name(commit));
-        fp.printf(format_args!("# possible first '{}' commit: [{}] {}\n", b(terms.bad()), oid, b(&name)));
+        fp.borrow_mut().printf(format_args!("# possible first '{}' commit: [{}] {}\n", b(terms.bad()), oid, b(&name)));
     }
     // Reset the flags used by revision walks in case
     // there is another revision walk after this one.
     reset_revision_walk();
-    fp.close();
+    fp.borrow_mut().close_shared();
     0
 }
 

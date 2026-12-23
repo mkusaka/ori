@@ -226,7 +226,6 @@ pub fn sane_execvp(file: &[u8], argv: &[Vec<u8>]) -> i32 {
     let exec_id = trace2::exec(file, argv);
     let c_file = cstr(file);
     let c_argv = c_array(argv);
-    stdio::flush_stdout();
     // SAFETY: NUL-terminated strings in a null-terminated array.
     unsafe { libc::execvp(c_file.as_ptr(), c_argv.ptrs.as_ptr()) };
     let ec = errno();
@@ -708,7 +707,7 @@ pub fn start_command(cmd: &mut ChildProcess) -> i32 {
 
     trace2::child_start(cmd);
     trace_run_command(cmd);
-    stdio::flush_stdout();
+    stdio::flush_all();
     if let Some(r) = cmd.close_odb {
         r.close_object_files();
     }

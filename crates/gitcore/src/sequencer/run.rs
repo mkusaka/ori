@@ -24,7 +24,6 @@ use crate::unpack_trees::{
     UnpackTreesOptions, clear_unpack_trees_porcelain, oneway_merge, setup_unpack_trees_porcelain, unpack_trees,
 };
 use crate::wrapper::{mkdir, stat};
-use std::cell::RefCell;
 
 fn read_and_refresh_cache(r: &'static Repository, opts: &ReplayOpts) -> i32 {
     let mut index_lock = LockFile::new();
@@ -276,11 +275,11 @@ fn make_patch(r: &'static Repository, commit: CommitRef, opts: &ReplayOpts) -> i
     rev.diffopt.use_color = GitColorbool::Never;
     let patch = rebase_path_patch();
     if let Some(file) = fopen_write(&patch, libc::O_TRUNC) {
-        let file = Rc::new(RefCell::new(file));
+        let file = file.shared();
         rev.diffopt.file = DiffFile::Stream(file.clone());
         res |= i32::from(rev.log_tree_commit(commit));
         rev.diffopt.file = DiffFile::Stdout;
-        file.borrow_mut().flush();
+        file.borrow_mut().close_shared();
     } else {
         res |= error_errno!("could not open '{}'", b(&patch));
     }

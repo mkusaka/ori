@@ -342,13 +342,12 @@ impl Credential {
     }
 
     fn write_item(&self, fp: &mut Stream, key: &str, value: &[u8]) {
-        // C flushes every stream at exit, but the caller may have locked this one.
         if value.contains(&b'\n') {
-            fp.flush();
+            fp.flush_before_exit();
             die!("credential value for {} contains newline", key);
         }
         if self.protect_protocol && value.contains(&b'\r') {
-            fp.flush();
+            fp.flush_before_exit();
             die!(
                 "credential value for {} contains carriage return\nIf this is intended, set `credential.protectProtocol=false`",
                 key

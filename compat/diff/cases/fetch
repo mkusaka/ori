@@ -234,6 +234,7 @@ git update-ref --no-deref HEAD side; git fetch; cat .git/FETCH_HEAD
 git -C ../up config transfer.hideRefs refs/heads/topic; git fetch
 git -C ../up config uploadpack.advertiseRefInWant true; git -C ../up config uploadpack.allowRefInWant true; git fetch origin main:refs/heads/w
 mkdir -p .git/hooks; printf '#!/bin/sh\necho "$1"; cat\n' >.git/hooks/reference-transaction; chmod +x .git/hooks/reference-transaction; git fetch origin main:side 2>&1
+mkdir -p .git/hooks; printf '#!/bin/sh\necho "$1"; cat .git/FETCH_HEAD\n' >.git/hooks/reference-transaction; chmod +x .git/hooks/reference-transaction; git fetch origin main:side 2>&1; git fetch --atomic origin main:other 2>&1
 mkdir -p .git/hooks; printf '#!/bin/sh\nexit 1\n' >.git/hooks/reference-transaction; chmod +x .git/hooks/reference-transaction; git fetch
 rm -rf ../up/.git/objects/pack ../up/.git/objects/??; git fetch 2>err; echo $?; sort err; rm err
 git config remote.origin.uploadpack false; git fetch

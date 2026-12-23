@@ -455,7 +455,7 @@ fn apply_single_file_filter(path: &[u8], src: Source, cmd: &[u8]) -> Option<Vec<
     let mut a = Async::default();
     a.out = -1;
     let (thread_cmd, thread_path) = (cmd.to_vec(), path.to_vec());
-    crate::stdio::flush_stdout();
+    crate::stdio::flush_all();
     if start_async(&mut a, move |_, out| filter_buffer_or_fd(out, &src, &thread_cmd, &thread_path)) != 0 {
         return None; // The error was already reported.
     }
@@ -623,7 +623,7 @@ fn apply_multi_file_filter(
     meta: Option<&CheckoutMetadata>,
     dco: Option<&mut DelayedCheckout>,
 ) -> Option<Vec<u8>> {
-    crate::stdio::flush_stdout();
+    crate::stdio::flush_all();
     let mut map = SUBPROCESS_MAP.take();
     if !map.contains_key(cmd) {
         subprocess_start(&mut map, cmd, 0, |entry| {
