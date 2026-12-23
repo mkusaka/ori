@@ -100,3 +100,5 @@ git ls-remote --sort= origin
 git ls-remote --sort=-version:refname -t origin
 cd ..; git ls-remote --sort=-refname --upload-pack="$(git -C repo config remote.origin.uploadpack)" up
 cd ..; git ls-remote --sort=objecttype --upload-pack="$(git -C repo config remote.origin.uploadpack)" up
+echo bad >../up/.git/refs/heads/bad; git ls-remote ../up; git clone ../up x
+echo bad >../up/.git/refs/heads/bad; git -c protocol.version=0 ls-remote ../up; git -c protocol.version=0 clone ../up x
