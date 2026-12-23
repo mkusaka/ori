@@ -23,6 +23,7 @@ pub mod mktree;
 pub mod name_rev;
 pub mod patch_id;
 pub mod prune_packed;
+pub mod replace;
 pub mod show_index;
 pub mod stripspace;
 pub mod unpack_file;

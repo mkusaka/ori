@@ -258,3 +258,4 @@ builtin/patch-id.c	gitcore::builtin::patch_id	ported
 builtin/var.c	gitcore::builtin::var	ported
 builtin/verify-commit.c	gitcore::builtin::verify_commit	ported
 builtin/verify-tag.c	gitcore::builtin::verify_tag	partial (--format waits for ref-filter.c)
+builtin/replace.c	gitcore::builtin::replace	ported

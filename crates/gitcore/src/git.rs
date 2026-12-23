@@ -4,8 +4,8 @@ use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
     cat_file, check_mailmap, check_ref_format, column, commit_tree, config, count_objects, credential, diff,
     get_tar_commit_id, hash_object, hook, init_db, interpret_trailers, ls_tree, mailinfo, mailsplit, merge_base, mktag,
-    mktree, name_rev, patch_id, prune_packed, show_index, stripspace, unpack_file, url_parse, var, verify_commit,
-    verify_tag, write_tree,
+    mktree, name_rev, patch_id, prune_packed, replace, show_index, stripspace, unpack_file, url_parse, var,
+    verify_commit, verify_tag, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -494,7 +494,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("remote-ext", None, NO_PARSEOPT),
     cmd("remote-fd", None, NO_PARSEOPT),
     cmd("repack", None, RUN_SETUP),
-    cmd("replace", None, RUN_SETUP),
+    cmd("replace", Some(replace::cmd_replace), RUN_SETUP),
     cmd("replay", None, RUN_SETUP),
     cmd("repo", None, RUN_SETUP),
     cmd("rerere", None, RUN_SETUP),

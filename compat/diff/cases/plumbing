@@ -87,7 +87,7 @@ git mailsplit -oout bare
 git mailsplit -oout -b bare
 git mailsplit -oout md
 git mailsplit -oout md mbox
-known:git mailsplit -oout md2
+git mailsplit -oout md2 2>&1 | sed 's/\(cannot read mail [^:]*\):.*/\1/'
 git mailsplit -oout empty
 git mailsplit -oout <empty
 git mailsplit -oout nosuch

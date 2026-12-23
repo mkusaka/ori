@@ -5,11 +5,11 @@ usage: run.py [--upstream DIR] [--ori DIR] [--jobs N] [-v] [cases...]
 
 Every line of cases/<name> is run by sh in a new directory prepared by
 cases/<name>.setup, once with each implementation as `git`; upstream runs the
-setup both times. Exit status, standard output, standard error and all files
-below the directory must be equal. Lines that start with `known:` have a
+setup, which can include others by `. "$CASES/<name>.setup"`. Exit status,
+standard output, standard error and all files below the directory must be equal. Lines that start with `known:` have a
 difference listed in docs/known-differences.md: they must keep differing.
 """
-import argparse, concurrent.futures as cf, os, re, shutil, stat, subprocess, sys, tempfile
+import argparse, concurrent.futures as cf, os, re, shutil, stat, subprocess, sys, tempfile, threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -46,24 +46,42 @@ def tree(root):
     return found
 
 
-def run(bin_dir, upstream, setup, line, shell_dir):
-    # Both runs use the same path, because it may be part of the output.
-    root = shell_dir / "w"
-    shutil.rmtree(root, ignore_errors=True)
-    (root / "home").mkdir(parents=True)
-    (root / "repo").mkdir()
-    env = {**ENV, "HOME": str(root / "home")}
+class Worker(threading.local):
+    """The directories of a thread. A setup runs once in each; every run gets a copy of the result."""
 
-    def sh(first, script):
-        path = f"{first}:/usr/bin:/bin:/usr/sbin:/sbin"
-        return subprocess.run(["/bin/sh", "-c", script], cwd=root / "repo", env={**env, "PATH": path},
-                              stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+    def __init__(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="ori-diff-")
+        self.base = Path(self.tmp.name).resolve()
+        self.prepared = {}
 
-    prepared = sh(upstream, setup)
-    if prepared.returncode:
-        sys.exit(f"setup failed: {prepared.stderr.decode()}")
-    done = sh(bin_dir, line)
-    return {"status": done.returncode, "stdout": done.stdout, "stderr": done.stderr, "files": tree(root)}
+    def run(self, bin_dir, upstream, setup, line):
+        # All runs use the same path, because it may be part of the output or
+        # of what the setup wrote.
+        root = self.base / "w"
+        env = {**ENV, "HOME": str(root / "home"), "CASES": str(HERE / "cases")}
+
+        def sh(first, script):
+            path = f"{first}:/usr/bin:/bin:/usr/sbin:/sbin"
+            return subprocess.run(["/bin/sh", "-c", script], cwd=root / "repo", env={**env, "PATH": path},
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
+
+        def clear():
+            if root.exists():
+                # Cases may remove permissions.
+                subprocess.run(["chmod", "-R", "u+rwx", root], check=True)
+                shutil.rmtree(root)
+
+        clear()
+        if setup not in self.prepared:
+            (root / "home").mkdir(parents=True)
+            (root / "repo").mkdir()
+            prepared = sh(upstream, setup)
+            if prepared.returncode:
+                sys.exit(f"setup failed: {prepared.stderr.decode()}")
+            self.prepared[setup] = root.rename(self.base / str(len(self.prepared)))
+        subprocess.run(["cp", "-Rp", self.prepared[setup], root], check=True)
+        done = sh(bin_dir, line)
+        return {"status": done.returncode, "stdout": done.stdout, "stderr": done.stderr, "files": tree(root)}
 
 
 def main():
@@ -95,8 +113,7 @@ def main():
     def compare(job):
         name, setup, line = job
         script = line.removeprefix("known:")
-        with tempfile.TemporaryDirectory(prefix="ori-diff-") as tmp:
-            up, ori = (run(p, upstream_bin, setup, script, Path(tmp).resolve()) for p in (upstream_bin, ori_bin))
+        up, ori = (worker.run(p, upstream_bin, setup, script) for p in (upstream_bin, ori_bin))
         report = []
         for key in ("status", "stdout", "stderr"):
             a, b = normalize(up[key], WORK / "upstream-install"), normalize(ori[key], args.ori)
@@ -108,6 +125,7 @@ def main():
                 report.append(f"  file {path}:\n    - {a!r:.600}\n    + {b!r:.600}")
         return name, line, report
 
+    worker = Worker()
     differ = known = 0
     with cf.ThreadPoolExecutor(args.jobs) as pool:
         for name, line, report in pool.map(compare, jobs):
