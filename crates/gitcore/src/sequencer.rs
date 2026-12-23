@@ -1,34 +1,78 @@
 //! Sequences of commits to pick, revert or rebase. Ported from sequencer.c.
 
-use crate::advice::{Advice, advice_enabled};
-use crate::alloc::CommitRef;
-use crate::commit::lookup_commit;
+use crate::abspath::is_directory;
+use crate::advice::{Advice, advice_enabled, error_resolve_conflict};
+use crate::alloc::{CommitRef, TreeRef};
+use crate::branch::branch_checked_out;
+use crate::commit::{list_count, list_from, list_iter, lookup_commit, lookup_commit_reference, run_commit_hook};
+use crate::copy::copy_file;
 use crate::ctype::isspace;
 use crate::diff::{DIFF_DETECT_RENAME, DIFF_FORMAT_SHORTSTAT, DIFF_FORMAT_SUMMARY, diff_setup_done};
+use crate::diff_lib::index_differs_from;
 use crate::dir::remove_dir_recursively;
-use crate::environment::comment_line_str;
+use crate::environment::{DEFAULT_ABBREV, comment_line_str, get_log_output_encoding};
 use crate::hash::ObjectId;
-use crate::hex::get_oid_hex;
+use crate::hex::{get_oid_hex, parse_oid_hex};
 use crate::hook::{FeedPipe, RunHooksOpt, run_hooks_opt};
 use crate::ident::{WantIdent, committer_ident_sufficiently_given, fmt_name};
+use crate::lockfile::{LOCK_REPORT_ON_ERROR, LockFile};
 use crate::notes_utils::NotesRewriteCfg;
-use crate::object_name::repo_get_oid;
-use crate::path::{file_exists, interpolate_path, repo_git_path, xdg_config_home};
-use crate::pretty::{PrettyPrintContext, get_commit_format, repo_format_commit_message};
-use crate::read_cache::IndexState;
-use crate::refs::{REF_ISSYMREF, REF_NO_DEREF, RESOLVE_REF_READING, RefValue, get_main_ref_store};
-use crate::repository::{Repository, the_repository};
+use crate::object_name::{repo_find_unique_abbrev, repo_get_oid};
+use crate::pager::isatty;
+use crate::path::{file_exists, interpolate_path, repo_git_path, safe_create_leading_directories, xdg_config_home};
+use crate::pretty::{PrettyPrintContext, get_commit_format, repo_format_commit_message, repo_logmsg_reencode};
+use crate::quote::{sq_dequote, sq_quote_buf};
+use crate::read_cache::{COMMIT_LOCK, IndexState, REFRESH_QUIET, REFRESH_UNMERGED, SKIP_IF_UNCHANGED};
+use crate::refs::{
+    ActionOnErr, REF_ISSYMREF, REF_NO_DEREF, RESOLVE_REF_NO_RECURSE, RESOLVE_REF_READING, RefValue, get_main_ref_store,
+};
+use crate::repository::{
+    Repository, git_path_merge_head, git_path_merge_labels, git_path_merge_mode, git_path_merge_msg,
+    git_path_squash_msg, the_repository,
+};
+use crate::rerere::repo_rerere;
 use crate::revision::{RevInfo, setup_revisions};
 use crate::run_command::{ChildProcess, run_command};
 use crate::strbuf::{
-    addbuf_percentquote, commented_addf, complete_line, getline, read_file, stripspace, trim, until_nul,
+    addbuf_percentquote, commented_addf, complete_line, getdelim, getline, read_file, stripspace, trim, until_nul,
 };
 use crate::string_list::StringList;
 use crate::trailer::TrailerIterator;
-use crate::usage::{b, errno};
-use crate::wrapper::{fopen_read, unlink, write_in_full};
-use crate::wt_status::{CommitWhence, wt_status_append_cut_line, wt_status_locate_end};
+use crate::tree::{lookup_tree, parse_tree_indirect};
+use crate::usage::{b, errno, strerror};
+use crate::wrapper::{close, fopen_read, fopen_write, fopen_write_or_warn, getenv, open, unlink, write_in_full};
+use crate::wt_status::{
+    CommitWhence, has_uncommitted_changes, has_unstaged_changes, require_clean_work_tree, wt_status_append_cut_line,
+    wt_status_locate_end,
+};
 use std::rc::Rc;
+
+mod commit;
+mod message;
+mod opts;
+mod pick;
+mod run;
+mod script;
+mod todo;
+
+use commit::*;
+use message::*;
+use pick::*;
+use todo::*;
+
+pub use commit::read_author_script;
+pub use opts::*;
+pub use pick::REBASE_RESOLVEMSG;
+pub use run::{
+    RebaseOnto, complete_action, create_autostash, create_autostash_ref, sequencer_continue, sequencer_pick_revisions,
+    sequencer_rollback, sequencer_skip,
+};
+pub use script::sequencer_make_script;
+pub use todo::{
+    TODO_LIST_ABBREVIATE_CMDS, TODO_LIST_APPEND_TODO_HELP, TODO_LIST_KEEP_EMPTY, TODO_LIST_REAPPLY_CHERRY_PICKS,
+    TODO_LIST_REBASE_COUSINS, TODO_LIST_REBASE_MERGES, TODO_LIST_ROOT_WITH_ONTO, TODO_LIST_SHORTEN_IDS,
+    TODO_LIST_WARN_SKIPPED_CHERRY_PICKS, TodoItem, TodoList, write_update_refs_state,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ReplayAction {
@@ -61,6 +105,8 @@ pub enum TodoCommand {
     Drop,
     /// comments (not counted for reporting progress)
     Comment,
+    /// a line that is not valid
+    Invalid,
 }
 
 /// `todo_command_info`, without the comment.
@@ -175,12 +221,12 @@ enum Footer {
 }
 
 /// `has_conforming_footer()`: `msg` does not include the ignored part.
-fn has_conforming_footer(msg: &[u8], sob: &[u8]) -> Footer {
+fn has_conforming_footer(msg: &[u8], sob: Option<&[u8]>) -> Footer {
     let mut iter = TrailerIterator::new(msg);
     let mut footer = Footer::None;
     while iter.advance() {
         footer = match footer {
-            _ if iter.raw.starts_with(sob) => Footer::EndsWithSob,
+            _ if sob.is_some_and(|sob| iter.raw.starts_with(sob)) => Footer::EndsWithSob,
             Footer::HasSob | Footer::EndsWithSob => Footer::HasSob,
             Footer::None | Footer::Conforming => Footer::Conforming,
         };
@@ -203,7 +249,7 @@ pub fn append_signoff(msgbuf: &mut Vec<u8>, ignore_footer: usize, flag: u32) {
     // If the whole message buffer is equal to the sob, pretend that we
     // found a conforming footer with a matching sob
     let has_footer =
-        if msgbuf[..len] == sob[..] { Footer::EndsWithSob } else { has_conforming_footer(&msgbuf[..len], &sob) };
+        if msgbuf[..len] == sob[..] { Footer::EndsWithSob } else { has_conforming_footer(&msgbuf[..len], Some(&sob)) };
 
     let mut added = Vec::new();
     if has_footer == Footer::None {
@@ -439,6 +485,11 @@ pub fn commit_post_rewrite(r: &'static Repository, old_head: CommitRef, new_head
         cfg.finish(r, b"Notes added by 'git commit --amend'");
     }
     run_rewrite_hook(&old_head.object.oid, new_head);
+}
+
+/// `refs_delete_ref()` of a ref like `CHERRY_PICK_HEAD`. Returns 0 on success.
+fn remove_pseudoref(r: &'static Repository, name: &[u8]) -> i32 {
+    get_main_ref_store(r).delete_ref(Some(b""), name, None, REF_NO_DEREF)
 }
 
 const IMPLICIT_IDENT_ADVICE_NOCONFIG: &str = "Your name and email address were configured automatically based

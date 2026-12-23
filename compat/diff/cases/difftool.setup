@@ -1,0 +1,25 @@
+git init -q -b main .
+mkdir dir
+seq 1 5 >a; seq 1 5 >b; echo gone >gone; ln -s a link; seq 1 40 >dir/moved; echo same >same; printf 'x y\n' >'sp ace'
+git add -A; git commit -qm one; git tag one
+echo 6 >>a; git mv dir/moved dir/renamed; git rm -q gone; echo new >dir/new; rm link; ln -s b link; echo z >>'sp ace'
+git add -A; git commit -qm two; git tag two
+git init -q sub; git -C sub commit -q --allow-empty -m s1; S1=$(git -C sub rev-parse HEAD)
+git -C sub commit -q --allow-empty -m s2; S2=$(git -C sub rev-parse HEAD)
+git update-index --add --cacheinfo 160000,$S1,sub; git commit -qm sub1; git tag sub1
+git update-index --cacheinfo 160000,$S2,sub; git commit -qm sub2; git tag sub2
+echo wt >>b; echo staged >>same; git update-index same
+mkdir "$HOME/bin" "$HOME/tmp"
+printf '#!/bin/sh\necho "tool: $# $(basename "$1") $(basename "$2")"\n' >"$HOME/bin/show"
+printf '#!/bin/sh\ncd "$1" && find . -type f -o -type l | sort; cd "$2" && find . -type f -o -type l | sort; diff -r "$1" "$2" | sed "s#$1##; s#$2##"\n' >"$HOME/bin/dirlist"
+printf '#!/bin/sh\necho changed >"$2/b"\n' >"$HOME/bin/edit"
+printf '#!/bin/sh\nrm "$2/b"; echo changed >"$2/b"\n' >"$HOME/bin/replace"
+printf '#!/bin/sh\nexit 3\n' >"$HOME/bin/fails"
+cat >"$HOME/bin/norm" <<'N'
+#!/bin/sh
+# Temporary directories have random names.
+sed 's/git-difftool\.[A-Za-z0-9]*/git-difftool.X/g; s/git-blob-[A-Za-z0-9]*/git-blob-X/g'
+for d in "$HOME"/tmp/git-difftool.*; do test ! -d "$d" || mv "$d" "$HOME/tmp/left-over"; done
+N
+chmod +x "$HOME"/bin/*
+git config maintenance.auto false

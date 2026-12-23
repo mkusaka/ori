@@ -1,0 +1,8 @@
+git init -q -b main r
+cd r
+n() { i=0; while [ $i -lt 30 ]; do i=$((i + 1)) l="line $i"; for e; do [ "${e%%=*}" != $i ] || l=${e#*=}; done; echo "$l"; done; }
+n >f; n 1=g >g; echo x >x; mkdir d; n 1=h >d/h; git add .; git commit -qm base; git tag base
+git checkout -q -b side; n 9=side >f; git mv g g2; echo new >new; echo s >d/s; git add .; git commit -qm side
+git checkout -q -b clean base; n 28=clean >f; n 1=g 20=clean >g; rm x; git add -A .; git commit -qm clean
+git checkout -q --orphan sub; git rm -rfq .; n 1=h 15=sub >h; git add h; git commit -qm sub
+git checkout -q main; n 9=main >f; n 1=g 9=main >g; chmod +x x; git mv d e; git commit -qam main

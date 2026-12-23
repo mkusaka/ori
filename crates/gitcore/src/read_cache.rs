@@ -1349,7 +1349,7 @@ impl IndexState {
 
         // Sort the cache entry -- we need to nuke the cache tree, though.
         *self.cache_tree.borrow_mut() = None;
-        self.cache.borrow_mut().sort_by(|a, b| cmp_cache_name_compare(a, b));
+        self.sort_entries();
 
         // If there is stage #0 entry for this, we do not need to show it.  We use
         // CE_UPDATE bit to mark such an entry.
@@ -1361,6 +1361,11 @@ impl IndexState {
                 _ => {}
             }
         }
+    }
+
+    /// Brings entries that were added with `ADD_CACHE_JUST_APPEND` into order.
+    pub fn sort_entries(&self) {
+        self.cache.borrow_mut().sort_by(|a, b| cmp_cache_name_compare(a, b));
     }
 
     /// `index_state_unmerged_to_stage0()`: returns -1 on failure and otherwise

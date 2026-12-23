@@ -124,7 +124,7 @@ If you wish to skip this commit, use:
 ";
 
 /// `color_status_slots`, in the order of [`ColorWtStatus`].
-const COLOR_STATUS_SLOTS: [Option<&str>; 9] = [
+pub const COLOR_STATUS_SLOTS: [Option<&str>; 9] = [
     Some("header"),
     Some("updated"),
     Some("changed"),

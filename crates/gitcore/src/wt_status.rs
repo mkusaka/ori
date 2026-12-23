@@ -1898,7 +1898,12 @@ fn format_todo_line(r: &'static Repository, line: &mut Vec<u8>) -> bool {
         TodoCommand::Reset => {
             abbrev_oid_in_line(r, line, true, p);
         }
-        TodoCommand::Break | TodoCommand::Exec | TodoCommand::Label | TodoCommand::Noop | TodoCommand::UpdateRef => {}
+        TodoCommand::Break
+        | TodoCommand::Exec
+        | TodoCommand::Label
+        | TodoCommand::Noop
+        | TodoCommand::UpdateRef
+        | TodoCommand::Invalid => {}
     }
     true
 }
