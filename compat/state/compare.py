@@ -419,14 +419,16 @@ def differences(out):
     rules = [r for r in examined() if fnmatch.fnmatch(out.name, r[0])]
     found, done = {}, {}
 
-    def fresh(number, test, path):
-        """The entries whose marks begin to differ with this test in a pair of runs."""
+    def fresh(number, test, path, lines):
+        """The entries whose marks begin to differ with this test in a pair of runs, and those that
+        differed before; without the lines that rules explain."""
         def differing(test):
-            sides = [text(runs[side + number].value(test, path), store).splitlines() for side in ("upstream", "ori")] if test else ([], [])
+            sides = [without(lines, runs[side + number].value(test, path), store) for side in ("upstream", "ori")] if test else ([], [])
             return {(x, y) for x, y in zip(*sides) if x != y} if racy(*sides) else set()
         tests = [state[0] for state in runs["upstream" + number].states]
         position = tests.index(test)
-        return {RACY.sub("0", x) for x, _ in differing(test) - differing(tests[position - 1] if position else None)}
+        now, before = differing(test), differing(tests[position - 1] if position else None)
+        return [{RACY.sub("0", x) for x, _ in found} for found in (now - before, now & before)]
 
     def marks(side, test, path, entries):
         """For each entry whether it was marked as racy in the runs of a side."""
@@ -468,11 +470,18 @@ def differences(out):
             if not rule:
                 repeated = all(key in keys[n] or only and only in all_shapes[n] for n in keys)
                 if kind == "state" and racy(*rest):
-                    if not (entries := fresh(number, test, where)):
-                        continue  # reported where they began
+                    entries, carried = fresh(number, test, where, lines)
+                    if not entries and carried:
+                        # They were reported where they began; what rules explain may be new.
+                        sides = [[same if (same := RACY.sub("0", line)) in carried else line for line in text(v, store).splitlines()]
+                                 for v in (a, b)]
+                        if rule := by_rules(matching, *sides)[1]:
+                            found.setdefault(key, (kind, test, where, a, b, rule))
+                        continue
+                    entries = entries or {RACY.sub("0", x) for x, y in zip(*rest) if x != y}
                     seen = list(zip(*(marks(side, test, where, entries).values() for side in ("upstream", "ori"))))
                     both, never = all(len(x) == len(y) == 2 for x, y in seen), any(x.isdisjoint(y) for x, y in seen)
-                    at_forced = [bool(entries & fresh(n, test, where)) for n in CLOCK
+                    at_forced = [bool(entries & fresh(n, test, where, lines)[0]) for n in CLOCK
                                  if n in keys and test in map(str, runs["upstream" + n].result.get("forced", ()))]
                     rule = "" if any(at_forced) else "proven" if both and at_forced \
                         else "" if never else "not repeated"
