@@ -59,6 +59,7 @@ pub mod reflog;
 pub mod refs;
 pub mod replace;
 pub mod rerere;
+pub mod reset;
 pub mod rev_list;
 pub mod rev_parse;
 pub mod revert;

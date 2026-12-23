@@ -1,0 +1,174 @@
+git reset; git reflog
+echo d >a; git reset; git status --short
+echo d >a; git add a; echo n >n; git add n; git reset; git status --short
+echo d >a; git add a; git reset -q; git status --short
+echo d >a; git add a; git -c reset.quiet=true reset
+echo d >a; git add a; git -c reset.refresh=false reset; git diff-files
+echo d >a; git add a; git reset --no-refresh; git diff-files --name-only
+echo d >a; git add a; git reset --refresh; git diff-files --name-only
+git reset --soft HEAD^; git status --short; git reflog; cat .git/ORIG_HEAD
+git reset --mixed HEAD^; git status --short; git reflog
+git reset HEAD^; git status --short
+git reset --hard HEAD^; git status --short; git reflog
+git reset --hard; git reset --hard side; git status --short; ls
+git reset --hard side^0
+git reset --hard anno
+git reset --hard alone; ls -A; git reset --hard ORIG_HEAD; ls -A
+git reset --hard side^{tree}
+git reset --hard nosuch
+git reset nosuch
+git reset --
+git reset nosuch --
+git reset -- nosuch
+git reset side nosuch
+git reset a file
+git reset --soft a
+git reset --hard a
+git reset --hard -- a
+git reset --mixed a
+git reset --mixed -- a
+git reset --merge a
+git reset side a; git status --short; git reflog
+git reset side -- a new link run; git status --short
+git reset side -- .; git status --short
+git reset side -- dir 'r*'; git status --short
+git reset side^{tree} -- file; git status --short
+git reset -N side -- .; git status --short; git ls-files -s
+git reset -N; git status --short
+git reset -N side; git status --short; git ls-files -s
+echo n >n; git add n; git reset -N; git status --short; git ls-files -s n
+echo n >n; git add n; git reset -N n; git status --short; git ls-files -s n
+git reset -N --hard
+git reset -N --soft
+git reset --merge side; git status --short
+git reset --keep side; git status --short; git reflog
+echo d >a; git reset --merge side; git status --short
+echo d >a; git reset --keep side; git status --short
+echo d >x.id; git reset --merge side; git status --short
+echo d >x.id; git reset --keep side; git status --short
+echo d >x.id; git add x.id; git reset --merge side; git status --short
+echo d >x.id; git add x.id; git reset --keep side; git status --short
+echo d >crlf.txt; git add crlf.txt; git reset --merge; git status --short
+echo d >crlf.txt; git add crlf.txt; echo e >crlf.txt; git reset --merge; git status --short
+echo d >crlf.txt; git add crlf.txt; git reset --keep; git status --short
+echo d >crlf.txt; git add crlf.txt; git reset --keep side; git status --short
+echo n >new; git reset --hard side; cat new
+echo n >new; git reset --keep side
+echo n >new; git reset --merge side
+rm run; mkdir run; echo u >run/u; git reset --hard; ls -l run | cut -c1-10
+rm -rf dir; echo f >dir; git reset --hard; ls dir
+rm a lf.txt x.id; git reset; git reset --hard; od -c lf.txt; cat x.id
+cd ../merge; git reset; git status --short
+cd ../merge; git reset --soft
+cd ../merge; git reset --soft side
+cd ../merge; git reset --hard; git status --short
+cd ../merge; git reset --merge; git status --short
+cd ../merge; git reset --keep
+cd ../merge; git reset --keep side
+cd ../merge; git reset --merge side; git status --short
+cd ../merge; git reset file; git ls-files -s
+cd ../merge; git reset -- theirs-only ours-gone; git ls-files -s
+cd ../merge; git reset side -- file; git ls-files -s
+cd ../merge; git reset -N; git ls-files -s; git status --short
+cd ../unborn; git reset; git status --short; git ls-files
+cd ../unborn; git reset -- u; git status --short
+cd ../unborn; git reset --hard; ls -A
+cd ../unborn; git reset --soft
+cd ../unborn; git reset --keep
+cd ../unborn; git reset --merge
+cd ../unborn; git reset HEAD
+cd ../unborn; git reset -N; git ls-files -s
+cd ../unborn; git reset -q -- nosuch
+cd ../sparse; git reset --hard side; git ls-files -t; ls sparse
+cd ../sparse; git reset side; git ls-files -t; ls sparse; git status --short
+cd ../sparse; git reset --soft side; git reset -- sparse; git ls-files -t; ls sparse
+cd ../sparse; git reset side -- .; git ls-files -t; git status --short
+cd ../cone; git reset --hard side; git ls-files --sparse -t
+cd ../cone; git reset --mixed side; git ls-files --sparse -t; git status --short
+cd ../cone; git reset --mixed alone; git ls-files --sparse -t; git status --short
+cd ../cone; git reset --hard alone; git ls-files --sparse -t; git reset --hard main; git ls-files --sparse -t
+cd ../cone; git reset --keep side; git ls-files --sparse -t
+cd ../cone; git reset --merge side; git ls-files --sparse -t
+cd ../cone; git reset side -- dir; git ls-files --sparse -t
+cd ../cone; git reset side -- sparse/out; git ls-files --sparse -t
+cd ../cone; git reset side -- 'sp*'; git ls-files --sparse -t
+cd ../cone; git reset base -- .; git ls-files --sparse -t
+cd ../cone; git reset -N alone; git ls-files --sparse -t
+cd ../super; git reset --hard sub1; ls sub; git status --short
+cd ../super; git reset --hard --recurse-submodules sub1; ls sub; git status --short; git -C sub rev-parse HEAD
+cd ../super; git reset --hard --recurse-submodules none; ls; git status --short
+cd ../super; git -c submodule.recurse=true reset --hard sub1; ls sub
+cd ../super; git -c submodule.recurse=true reset --hard --no-recurse-submodules sub1; ls sub
+cd ../super; git reset --recurse-submodules sub1; git status --short; ls sub
+cd ../super; git reset --keep --recurse-submodules sub1; git status --short; ls sub
+cd ../super; echo d >sub/f; git reset --hard --recurse-submodules; cat sub/f
+cd ../super; git reset none; git status --short
+cd ../super; git reset none -- sub; git status --short
+cd ../super; mkdir -p t; git reset --hard none; ls
+cd dir; git reset --hard side; ls; pwd
+cd dir; git reset side -- .; git status --short
+cd dir; echo d >one; git add one; git reset one; git reset ../a; git status --short
+cd dir; echo d >one; git add one; git reset
+cd dir/sub; git reset --hard alone; pwd; ls
+printf 'a\nfile\n' >../l; git reset --pathspec-from-file=../l side; git status --short
+printf 'a\0file\0' >../l; git reset --pathspec-from-file=../l --pathspec-file-nul side; git status --short
+printf 'a\n' | git reset --pathspec-from-file=- side; git status --short
+git reset --pathspec-from-file=../l a
+git reset --pathspec-from-file=../l -- a
+git reset --pathspec-file-nul
+git reset --pathspec-from-file=../l -p
+git reset --pathspec-from-file=/dev/null --hard
+git reset -p --hard
+git reset -p --soft
+git reset --unified=3
+git reset --inter-hunk-context=2
+git reset -p -U-2
+echo i >i; git add -N i; git reset; git status --short; git ls-files -s i
+echo i >i; git add -N i; git reset --hard; ls i
+echo i >i; git add -N i; git reset -- i; git ls-files -s i
+git update-index --skip-worktree a; rm a; git reset; git ls-files -v; git status --short
+git update-index --skip-worktree a; rm a; git reset side; git ls-files -v; git status --short; ls a
+git update-index --skip-worktree a; rm a; git reset --hard; git ls-files -v; ls a
+git update-index --assume-unchanged a; echo d >a; git reset --hard; cat a; git ls-files -v a
+git clone -q --bare . ../b.git; cd ../b.git; git reset
+git clone -q --bare . ../b.git; cd ../b.git; git reset --mixed HEAD^
+git clone -q --bare . ../b.git; cd ../b.git; git reset --soft HEAD^; git log --oneline
+git clone -q --bare . ../b.git; cd ../b.git; git reset --hard HEAD^
+cd .git; git reset --hard
+cd ..; git reset
+git rev-parse side >.git/MERGE_HEAD; git reset --soft HEAD
+git rev-parse side >.git/MERGE_HEAD; git reset --keep HEAD
+git rev-parse side >.git/MERGE_HEAD; echo m >.git/MERGE_MSG; git reset; ls .git
+git rev-parse side >.git/MERGE_HEAD; echo m >.git/MERGE_MSG; git reset --hard; ls .git
+git rev-parse side >.git/MERGE_HEAD; git reset a; ls .git
+git rev-parse side >.git/CHERRY_PICK_HEAD; echo m >.git/SQUASH_MSG; git reset --merge; ls .git
+touch .git/index.lock; git reset; git reflog
+touch .git/index.lock; git reset --hard side; git reflog
+touch .git/index.lock; git reset --soft HEAD^; git reflog
+touch .git/index.lock; git reset -q; echo $?
+touch .git/index.lock; git reset -- a
+touch .git/HEAD.lock .git/refs/heads/main.lock; git reset --hard side; git status --short
+printf garbage >.git/index; git reset
+printf garbage >.git/index; git reset --hard
+rm .git/index; git reset; git status --short
+rm .git/index; git reset --hard; git status --short
+rm .git/index; git reset -- a; git status --short
+git update-ref refs/heads/a side; git reset a
+git update-ref refs/heads/a side; git reset a --; git status --short
+git update-ref refs/remotes/origin/zzz side; git reset zzz
+GIT_REFLOG_ACTION='my action' git reset --soft side; git reflog -2
+git reset --hard :/base; git log --oneline
+git reset @{0}
+git reset --hard main...side; git log --oneline
+git -c core.splitIndex=true reset --hard side; git -c core.splitIndex=true reset main; git status --short
+git -c core.untrackedCache=true reset --hard side; git status --short; git reset main; git status --short
+printf '#!/bin/sh\nprintf "tok\\0/\\0"\n' >.git/hooks/fsm; chmod +x .git/hooks/fsm; git config core.fsmonitor .git/hooks/fsm; git update-index --fsmonitor; git reset --hard side; git status --short; git reset main; git status --short; git ls-files -f
+git -c core.symlinks=false reset --hard side; cat link
+printf '#!/bin/sh\necho hook "$@"\ncat\nexit 3\n' >.git/hooks/reference-transaction; chmod +x .git/hooks/reference-transaction; git reset --hard side; git status --short
+printf '#!/bin/sh\necho hook "$@"\n' >.git/hooks/post-index-change; chmod +x .git/hooks/post-index-change; git reset --hard side; git reset main; git reset -- a
+git reset -h
+git reset --bad
+git reset --intent-to-add --merge
+git reset --hard --soft side
+git reset --hard HEAD extra
+git reset -q --hard side extra

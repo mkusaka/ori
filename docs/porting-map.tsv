@@ -382,5 +382,6 @@ builtin/merge-recursive.c	gitcore::builtin::merge_recursive	ported (not compared
 builtin/rerere.c	gitcore::builtin::rerere	ported (not compared with upstream yet)
 checkout.c	gitcore::checkout	ported
 builtin/checkout.c	gitcore::builtin::checkout	ported
+builtin/reset.c	gitcore::builtin::reset	ported
 add-patch.c	gitcore::add_patch	ported (not compared with upstream completely yet)
 add-interactive.c	gitcore::add_interactive	ported (not compared with upstream completely yet)
