@@ -1,6 +1,7 @@
 //! Writing packs of the objects that a filter leaves out. Ported from
 //! repack-filtered.c.
 
+use crate::list_objects_filter::filter_oidset;
 use crate::list_objects_filter_options::ListObjectsFilterOptions;
 use crate::object::ObjectType;
 use crate::odb::{
@@ -51,17 +52,6 @@ pub fn write_filtered_pack(
     in_.close();
 
     finish_pack_objects_cmd(existing.repo.hash_algo(), opts, &mut cmd, names)
-}
-
-/// `list_objects_filter__filter_oidset()`, to be ported with
-/// list-objects-filter.c.
-fn filter_oidset(
-    _repo: &'static Repository,
-    _filter: &ListObjectsFilterOptions,
-    _oids: &OidSet,
-    _omitted: &mut OidSet,
-) -> i32 {
-    die!("not ported: filtering a set of objects (list-objects-filter.c)")
 }
 
 pub fn enumerate_promisor_blobs(

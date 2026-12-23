@@ -36,8 +36,8 @@ const CE_NAMEMASK: u32 = 0x0fff;
 
 const CACHE_SIGNATURE: &[u8; 4] = b"DIRC";
 const HEADER_LEN: usize = 12;
-const INDEX_FORMAT_LB: u32 = 2;
-const INDEX_FORMAT_UB: u32 = 4;
+pub const INDEX_FORMAT_LB: u32 = 2;
+pub const INDEX_FORMAT_UB: u32 = 4;
 const INDEX_FORMAT_DEFAULT: u32 = 3;
 
 /// Where the object name of an entry in the file starts, after the stat data.

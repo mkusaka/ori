@@ -1,8 +1,5 @@
 //! Reading reachability bitmaps and answering questions with them. Ported from
-//! pack-bitmap.c. Walks of revisions, which are needed when not all tips have a
-//! bitmap, die in [`pending`] until revision.c is ported.
-
-pub mod pending;
+//! pack-bitmap.c.
 
 use crate::alloc::{CommitRef, ObjectRef};
 use crate::bswap::{get_be16, get_be32, get_be64};
@@ -10,10 +7,11 @@ use crate::commit::list_iter;
 use crate::csum_file::hashfile_checksum_valid;
 use crate::ewah::{BITS_IN_EWORD, Bitmap, EwahBitmap, EwahOrIterator, ewah_xor};
 use crate::hash::{HashAlgo, ObjectId};
+use crate::list_objects::{ShowObjects, traverse_commit_list};
 use crate::list_objects_filter_options::{ListObjectsFilterChoice, ListObjectsFilterOptions};
 use crate::midx::{BitmappedPack, MIDX_EXT_BITMAP, MultiPackIndex, get_midx_filename};
 use crate::mmap::Mmap;
-use crate::object::{ObjectArray, ObjectType, add_object_array};
+use crate::object::ObjectType;
 use crate::object_file::git_open;
 use crate::odb::source::OdbSource;
 use crate::odb::source_packed::OdbSourcePacked;
@@ -22,15 +20,14 @@ use crate::oidset::OidMap;
 use crate::pack_objects::{PackingData, pack_name_hash};
 use crate::packfile::{OBJ_OFS_DELTA, OBJ_REF_DELTA, PackCursor, PackedGit, has_object_pack};
 use crate::parse::git_env_bool;
-use crate::progress::start_progress;
+use crate::progress::{Progress, start_progress};
 use crate::pseudo_merge::PseudoMergeMap;
 use crate::refs::{Reference, RefsForEachRefOptions, get_main_ref_store};
 use crate::repository::Repository;
+use crate::revision::{BOUNDARY, RevInfo, SEEN, UNINTERESTING, reset_revision_walk};
 use crate::trace2;
 use crate::usage::{b, errno};
 use crate::wrapper::{close, fstat};
-pub use pending::RevInfo;
-use pending::{BOUNDARY, SEEN, UNINTERESTING, reset_revision_walk};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -860,17 +857,14 @@ impl BitmapIndex {
         let base = Rc::new(RefCell::new(base.unwrap_or_default()));
         let state = || (Rc::clone(self), Rc::clone(&base), seen.cloned());
         let (index, set, seen_) = state();
-        revs.include_check = Some(Box::new(move |commit| index.should_include(&set, seen_.as_deref(), commit)));
+        revs.include_check = Some(Rc::new(move |commit| index.should_include(&set, seen_.as_deref(), commit)));
         let (index, set, seen_) = state();
-        revs.include_check_obj = Some(Box::new(move |obj| index.should_include_obj(&set, seen_.as_deref(), obj)));
+        revs.include_check_obj = Some(Rc::new(move |obj| index.should_include_obj(&set, seen_.as_deref(), obj)));
 
-        if revs.prepare_walk() != 0 {
+        if !revs.prepare_walk() {
             die!("revision walk setup failed");
         }
-        revs.traverse_commit_list(&mut |_| {}, &mut |object, name| {
-            let pos = self.position_or_add(object, name);
-            base.borrow_mut().set(pos);
-        });
+        traverse_commit_list(revs, &mut FillIn { index: self, base: &base });
 
         revs.include_check = None;
         revs.include_check_obj = None;
@@ -902,7 +896,6 @@ impl BitmapIndex {
 
     fn find_boundary_objects(self: &Rc<Self>, revs: &mut RevInfo, roots: &[ObjectRef]) -> Bitmap {
         let repo = self.repo();
-        let mut boundary: ObjectArray = Vec::new();
         let mut any_missing = false;
         let mut existing_bitmaps = false;
 
@@ -935,26 +928,17 @@ impl BitmapIndex {
             // revision walk to (a) OR in any bitmaps that are UNINTERESTING
             // between the tips and boundary, and (b) record the boundary.
             trace2::region_enter("pack-bitmap", "boundary-prepare", Some(repo));
-            if revs.prepare_walk() != 0 {
+            if !revs.prepare_walk() {
                 die!("revision walk setup failed");
             }
             trace2::region_leave("pack-bitmap", "boundary-prepare", Some(repo));
 
             trace2::region_enter("pack-bitmap", "boundary-traverse", Some(repo));
-            revs.boundary = true;
-            let mut set = Some(base);
-            revs.traverse_commit_list(
-                &mut |commit| {
-                    if commit.object.has(BOUNDARY) {
-                        add_object_array(commit.obj(), Some(b""), &mut boundary);
-                    }
-                    if commit.object.has(UNINTERESTING) && !self.walk_contains(set.as_ref(), &commit.object.oid) {
-                        self.add_commit_to_bitmap(&mut set, commit);
-                    }
-                },
-                &mut |_, _| BUG!("should not be called"),
-            );
-            revs.boundary = false;
+            revs.boundary = 1;
+            let mut walk = BoundaryWalk { index: self, base: Some(base), boundary: Vec::new() };
+            traverse_commit_list(revs, &mut walk);
+            let BoundaryWalk { base: mut set, boundary, .. } = walk;
+            revs.boundary = 0;
             trace2::region_leave("pack-bitmap", "boundary-traverse", Some(repo));
 
             (revs.blob_objects, revs.tree_objects, revs.tag_objects) = tmp_objects;
@@ -964,11 +948,11 @@ impl BitmapIndex {
 
             // Then add the boundary commit(s) as fill-in traversal tips.
             trace2::region_enter("pack-bitmap", "boundary-fill-in", Some(repo));
-            for entry in &boundary {
-                if self.walk_contains(set.as_ref(), &entry.item.oid) {
-                    entry.item.set_flags(SEEN);
+            for commit in &boundary {
+                if self.walk_contains(set.as_ref(), &commit.object.oid) {
+                    commit.object.set_flags(SEEN);
                 } else {
-                    revs.add_pending_object(entry.item, b"");
+                    revs.add_pending_object(Some(commit.obj()), b"");
                 }
             }
             if !revs.pending.is_empty() {
@@ -1055,7 +1039,7 @@ impl BitmapIndex {
                 ROOTS_WITH_BITMAPS_NR.fetch_add(1, Relaxed);
             } else {
                 object.clear_flags(UNINTERESTING);
-                revs.add_pending_object(*object, b"");
+                revs.add_pending_object(Some(*object), b"");
                 needs_walk = true;
                 ROOTS_WITHOUT_BITMAPS_NR.fetch_add(1, Relaxed);
             }
@@ -1743,6 +1727,79 @@ pub fn prepare_bitmap_walk(revs: &mut RevInfo, filter_provided_objects: bool) ->
     Some(bitmap_git)
 }
 
+/// `show_object()`: sets the bits of what is listed.
+struct FillIn<'a> {
+    index: &'a BitmapIndex,
+    base: &'a RefCell<Bitmap>,
+}
+
+impl ShowObjects for FillIn<'_> {
+    fn show_commit(&mut self, _: &mut RevInfo, _: CommitRef) {}
+
+    fn show_object(&mut self, _: &mut RevInfo, object: ObjectRef, name: &[u8]) {
+        let pos = self.index.position_or_add(object, name);
+        self.base.borrow_mut().set(pos);
+    }
+}
+
+/// `show_boundary_commit()`
+struct BoundaryWalk<'a> {
+    index: &'a BitmapIndex,
+    base: Option<Bitmap>,
+    boundary: Vec<CommitRef>,
+}
+
+impl ShowObjects for BoundaryWalk<'_> {
+    fn show_commit(&mut self, _: &mut RevInfo, commit: CommitRef) {
+        if commit.object.has(BOUNDARY) {
+            self.boundary.push(commit);
+        }
+        if commit.object.has(UNINTERESTING) && !self.index.walk_contains(self.base.as_ref(), &commit.object.oid) {
+            self.index.add_commit_to_bitmap(&mut self.base, commit);
+        }
+    }
+
+    fn show_object(&mut self, _: &mut RevInfo, _: ObjectRef, _: &[u8]) {
+        BUG!("should not be called");
+    }
+}
+
+/// `struct bitmap_test_data`
+struct BitmapTest<'a> {
+    bitmap_git: &'a BitmapIndex,
+    base: Bitmap,
+    types: [(ObjectType, Bitmap); 4],
+    prg: Progress,
+    seen: u64,
+}
+
+impl BitmapTest<'_> {
+    fn check(&mut self, obj: ObjectRef) {
+        let Some(pos) = self.bitmap_git.position(&obj.oid) else { die!("object not in bitmap: '{}'", obj.oid) };
+        let mut found = self.types.iter().filter(|(_, bitmap)| bitmap.get(pos)).map(|(ty, _)| *ty);
+        let Some(bitmap_type) = found.next() else { die!("object '{}' not found in type bitmaps", obj.oid) };
+        if found.next().is_some() {
+            die!("object '{}' does not have a unique type", obj.oid);
+        }
+        if bitmap_type != obj.type_() {
+            die!("object '{}': real type '{}', expected: '{}'", obj.oid, obj.type_().name(), bitmap_type.name());
+        }
+        self.base.set(pos);
+        self.seen += 1;
+        self.prg.display(self.seen);
+    }
+}
+
+impl ShowObjects for BitmapTest<'_> {
+    fn show_commit(&mut self, _: &mut RevInfo, commit: CommitRef) {
+        self.check(commit.obj());
+    }
+
+    fn show_object(&mut self, _: &mut RevInfo, object: ObjectRef, _: &[u8]) {
+        self.check(object);
+    }
+}
+
 /// `test_bitmap_walk()`: compares the bitmap of a commit with a walk.
 pub fn test_bitmap_walk(revs: &mut RevInfo) {
     let Some(bitmap_git) = prepare_bitmap_git(revs.repo) else { die!("failed to load bitmap indexes") };
@@ -1772,33 +1829,22 @@ pub fn test_bitmap_walk(revs: &mut RevInfo) {
     revs.tag_objects = true;
     revs.tree_objects = true;
     revs.blob_objects = true;
-    if revs.prepare_walk() != 0 {
+    if !revs.prepare_walk() {
         die!("revision walk setup failed");
     }
 
-    const TYPES: [ObjectType; 4] = [ObjectType::Commit, ObjectType::Tree, ObjectType::Blob, ObjectType::Tag];
-    let base = RefCell::new(Bitmap::new());
-    let prg = RefCell::new(start_progress(revs.repo, "Verifying bitmap entries", result.popcount() as u64));
-    let seen = Cell::new(0);
-    let types = TYPES.map(|ty| Bitmap { words: bitmap_git.type_iterator(ty).collect() });
-    let show = |obj: ObjectRef| {
-        let Some(pos) = bitmap_git.position(&obj.oid) else { die!("object not in bitmap: '{}'", obj.oid) };
-        let mut found = TYPES.into_iter().zip(&types).filter(|(_, bitmap)| bitmap.get(pos)).map(|(ty, _)| ty);
-        let Some(bitmap_type) = found.next() else { die!("object '{}' not found in type bitmaps", obj.oid) };
-        if found.next().is_some() {
-            die!("object '{}' does not have a unique type", obj.oid);
-        }
-        if bitmap_type != obj.type_() {
-            die!("object '{}': real type '{}', expected: '{}'", obj.oid, obj.type_().name(), bitmap_type.name());
-        }
-        base.borrow_mut().set(pos);
-        seen.set(seen.get() + 1);
-        prg.borrow_mut().display(seen.get());
+    let types = [ObjectType::Commit, ObjectType::Tree, ObjectType::Blob, ObjectType::Tag];
+    let mut test = BitmapTest {
+        bitmap_git: &bitmap_git,
+        base: Bitmap::new(),
+        types: types.map(|ty| (ty, Bitmap { words: bitmap_git.type_iterator(ty).collect() })),
+        prg: start_progress(revs.repo, "Verifying bitmap entries", result.popcount() as u64),
+        seen: 0,
     };
-    revs.traverse_commit_list(&mut |commit| show(commit.obj()), &mut |object, _| show(object));
-    prg.into_inner().stop();
+    traverse_commit_list(revs, &mut test);
+    test.prg.stop();
 
-    if !result.equals(&base.borrow()) {
+    if !result.equals(&test.base) {
         die!("mismatch in bitmap results");
     }
     eprintf!("OK!\n");

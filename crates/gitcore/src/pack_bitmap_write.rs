@@ -21,6 +21,7 @@ use crate::prio_queue::PrioQueue;
 use crate::progress::{Progress, start_progress};
 use crate::pseudo_merge::{PseudoMergeGroup, load_pseudo_merges_from_config, select_pseudo_merges};
 use crate::repository::Repository;
+use crate::revision::{RevInfo, reset_revision_walk};
 use crate::string_list::StringList;
 use crate::trace2;
 use crate::tree::lookup_tree;
@@ -97,45 +98,6 @@ struct BitmapBuilder {
 
 /// The existing bitmap and the mapping of its objects to the new pack.
 type OldBitmap = Option<(Rc<BitmapIndex>, Vec<u32>)>;
-
-/// All commits that are reached from the tips along first parents, each one before
-/// its first parent. In C this is a revision walk with `topo_order` and
-/// `first_parent_only`; which of these orders is taken does not affect the bitmaps.
-fn first_parent_walk(r: &'static Repository, tips: impl Iterator<Item = CommitRef>) -> Vec<CommitRef> {
-    let first_parent = |c: CommitRef| c.parents().map(|p| p.item.get());
-    // 1 + the number of commits not yet shown whose first parent this is
-    let mut indegree: CommitSlab<u32> = CommitSlab::new();
-    let mut seen = Vec::new();
-    for tip in tips {
-        let (mut next, mut child) = (Some(tip), 0);
-        while let Some(c) = next {
-            let nr = indegree.at(c);
-            if *nr != 0 {
-                *nr += child;
-                break;
-            }
-            *nr = 1 + child;
-            if c.parse(r) != 0 {
-                die!("revision walk setup failed");
-            }
-            seen.push(c);
-            next = first_parent(c);
-            child = 1;
-        }
-    }
-    let mut ready: Vec<CommitRef> = seen.iter().copied().filter(|c| *indegree.at(*c) == 1).collect();
-    let mut order = Vec::with_capacity(seen.len());
-    while let Some(c) = ready.pop() {
-        order.push(c);
-        if let Some(p) = first_parent(c) {
-            *indegree.at(p) -= 1;
-            if *indegree.at(p) == 1 {
-                ready.push(p);
-            }
-        }
-    }
-    order
-}
 
 impl BitmapWriter {
     /// `bitmap_writer_init()`
@@ -308,6 +270,11 @@ impl BitmapWriter {
         let mut reusable = Vec::new();
         let mut num_maximal = 0;
 
+        reset_revision_walk();
+        let mut revs = RevInfo::new(self.repo, None);
+        revs.topo_order = true;
+        revs.first_parent_only = true;
+
         for (i, bc) in self.selected[..self.nr_selected_commits()].iter().enumerate() {
             if bc.pseudo_merge {
                 BUG!("unexpected pseudo-merge at {}", i);
@@ -316,10 +283,14 @@ impl BitmapWriter {
             ent.idx = Some(i);
             ent.maximal = true;
             ent.commit_mask.insert(Bitmap::new()).set(i);
+            revs.add_pending_object(Some(bc.commit.obj()), b"");
         }
 
-        let tips = self.selected[..self.nr_selected_commits()].iter().map(|bc| bc.commit);
-        for commit in first_parent_walk(self.repo, tips) {
+        if !revs.prepare_walk() {
+            die!("revision walk setup failed");
+        }
+
+        while let Some(commit) = revs.get_revision() {
             let c_ent = bb.data.at(commit);
             // If there is no commit_mask, there is no reason to iterate
             // over this commit; it is not selected (if it were, it would

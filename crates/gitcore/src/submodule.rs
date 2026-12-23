@@ -176,9 +176,9 @@ pub fn git_default_submodule_config(var: &[u8], value: Option<&[u8]>) -> i32 {
 
 /// `--recurse-submodules` with `option_parse_recurse_submodules_worktree_updater()`
 /// as callback.
-pub fn opt_recurse_submodules_worktree_updater(help: &str) -> Opt<'_> {
+pub fn opt_recurse_submodules_worktree_updater<'a>(argh: &'a str, help: &'a str) -> Opt<'a> {
     let name = "recurse-submodules";
-    opt_callback(0, name, "checkout", help, move |_, arg, unset| {
+    opt_callback(0, name, argh, help, move |_, arg, unset| {
         CONFIG_UPDATE_RECURSE_SUBMODULES.set(match arg {
             _ if unset => SubmoduleRecurseMode::Off,
             Some(_) => parse_update_recurse_submodules_arg(name.as_bytes(), arg),

@@ -3,7 +3,6 @@
 
 use crate::cache_entry::CeRef;
 use crate::config::repo_config;
-use crate::entry::pending::{git_default_submodule_config, option_parse_recurse_submodules_worktree_updater};
 use crate::environment::git_default_config;
 use crate::lockfile::{LOCK_DIE_ON_ERROR, LockFile};
 use crate::object_name::repo_get_oid;
@@ -12,6 +11,7 @@ use crate::parse_options_cb::{opt_dry_run, opt_quiet, opt_super_prefix, opt_verb
 use crate::read_cache::{COMMIT_LOCK, set_alternate_index_output};
 use crate::repository::{Repository, the_repository};
 use crate::setup::setup_work_tree;
+use crate::submodule::{git_default_submodule_config, opt_recurse_submodules_worktree_updater};
 use crate::tree::parse_tree_indirect;
 use crate::tree_walk::TreeDesc;
 use crate::unpack_trees::{
@@ -95,14 +95,7 @@ pub fn cmd_read_tree(
         opt_dry_run(&dry_run, "don't update the index or the work tree"),
         opt_bool(0, "no-sparse-checkout", &skip_sparse_checkout, "skip applying sparse checkout filter"),
         opt_bool(0, "debug-unpack", &debug_unpack, "debug unpack-trees"),
-        opt_callback(
-            0,
-            "recurse-submodules",
-            "checkout",
-            "control recursive updating of submodules",
-            |opt, arg, unset| option_parse_recurse_submodules_worktree_updater(opt.long(), arg, unset),
-        )
-        .flags(PARSE_OPT_OPTARG),
+        opt_recurse_submodules_worktree_updater("checkout", "control recursive updating of submodules"),
         opt_quiet(&quiet, "suppress feedback messages"),
     ];
 
