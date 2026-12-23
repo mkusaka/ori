@@ -1,0 +1,5 @@
+git init -q -b main r
+cd r
+echo t >t; mkdir d; echo t >d/t; printf '*.o\nign/\n' >.gitignore; git add .; git commit -qm base
+echo u >u; echo 'v w' >'v w'; echo o >x.o; echo o >d/y.o; echo u >d/u; mkdir -p n/m ign mix empty/e; echo 1 >n/m/f; echo i >ign/f
+echo o >mix/a.o; echo m >mix/m; git init -q nested; echo n >nested/f; printf 'q"' >'q"t'
