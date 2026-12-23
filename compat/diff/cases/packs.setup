@@ -13,7 +13,7 @@ git tag light HEAD~3
 git branch side HEAD~1
 git rev-list --objects --all | git pack-objects -q --threads=1 --delta-base-offset full >/dev/null
 git rev-list --objects --all | git pack-objects -q --threads=1 ref >/dev/null
-printf '%s\n' --objects HEAD ^HEAD~3 | git pack-objects -q --threads=1 --thin --revs --stdout >thin.pack
+printf '%s\n' HEAD ^HEAD~3 | git pack-objects -q --threads=1 --thin --revs --stdout >thin.pack
 git rev-list --objects HEAD ^HEAD~3 | git pack-objects -q --threads=1 --stdout >part.pack
 mv full-*.pack full.pack && mv full-*.idx full.idx && mv full-*.rev full.rev
 mv ref-*.pack ref.pack && mv ref-*.idx ref.idx && mv ref-*.rev ref.rev
