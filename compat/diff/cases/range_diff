@@ -151,16 +151,16 @@ git commit -q --allow-empty -m 'empty commit' && git range-diff v1...v2; git ran
 printf 'x\r\ny \n' >crlf; git update-index --add crlf; git commit -qm crlf; printf 'x\r\nz \n' >crlf; git update-index --add crlf; git commit -q --amend -m crlf2; git range-diff --color v2@{1}^! v2^!
 git range-diff --creation-factor=200 'v1~6^!' 'v2~4^!'
 git format-patch --stdout -1 --range-diff=v1~3 v2~3
-git format-patch --stdout --cover-letter --range-diff=base..v1 base..v2 | sed '/^-- $/,$d'
-git format-patch --stdout --cover-letter --range-diff=v1 base..v2 | sed '/^-- $/,$d'
-git format-patch --stdout --cover-letter --range-diff=v1 --creation-factor=10 base..v2 | sed '/^-- $/,$d'
+git format-patch --stdout --cover-letter --range-diff=base..v1 base..v2
+git format-patch --stdout --cover-letter --range-diff=v1 base..v2
+git format-patch --stdout --cover-letter --range-diff=v1 --creation-factor=10 base..v2
 git format-patch --stdout --cover-letter --range-diff=nothing base..v2
-git format-patch --stdout --cover-letter --range-diff=base..v1 -v2 base..v2 | sed '/^-- $/,$d'
+git format-patch --stdout --cover-letter --range-diff=base..v1 -v2 base..v2
 git format-patch --stdout --range-diff=base..v1 base..v2
 git format-patch --stdout --creation-factor=10 base..v2
-git format-patch --stdout --cover-letter --range-diff=v1 --notes base..v2 | sed '/^-- $/,$d'
-git format-patch --stdout --cover-letter --range-diff=v1 --notes=other base..v2 | sed '/^-- $/,$d'
-git -c format.notes=other format-patch --stdout --cover-letter --range-diff=v1 base..v2 | sed '/^-- $/,$d'
+git format-patch --stdout --cover-letter --range-diff=v1 --notes base..v2
+git format-patch --stdout --cover-letter --range-diff=v1 --notes=other base..v2
+git -c format.notes=other format-patch --stdout --cover-letter --range-diff=v1 base..v2
 git -c color.ui=always format-patch --stdout -1 --range-diff=v1~3 v2~3
 git format-patch -o out -v3 --cover-letter --range-diff=v1 base..v2
 git format-patch -1 --range-diff=v1~3..v1~2 --interdiff=v1~3 --stdout v2~3

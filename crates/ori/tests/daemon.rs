@@ -179,6 +179,7 @@ fn serves_connections() {
         None => Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().map(|p| p.join(".work/upstream")).collect(),
     };
     let Some(upstream) = candidates.into_iter().find(|p| p.join("git-daemon").is_file()) else {
+        assert!(std::env::var_os("ORI_WORK").is_none(), "ORI_WORK is set, but has no upstream build");
         eprintln!("SKIPPED: no upstream git build found; set ORI_WORK");
         return;
     };
