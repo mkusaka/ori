@@ -64,3 +64,5 @@ git clone -q -s super shared && cd shared && git config submodule.alternateLocat
 cd fresh && ln -s ../lib a2 && rmdir a && ln -s a2 a; git submodule update --init a; echo $?; git submodule status; git submodule deinit -f a; git submodule foreach pwd
 cd super && GIT_DIR=.git git submodule status; cd d && GIT_DIR=../.git GIT_WORK_TREE=.. git submodule status; git submodule deinit -f b; ls -A
 cd super && printf '0 0000000000000000000000000000000000000000\ta\n160000 5fbd20ddccaab2248ef8c94913edff8b47050e54 1\ta\n160000 5fbd20ddccaab2248ef8c94913edff8b47050e54 2\ta\n' | git update-index --index-info; git submodule status; git submodule update; git submodule foreach pwd
+# The shell script does not quote these.
+cd fresh && : >'--filter=blob:none' && : >'--filter=tree:0' && : >-j2 && : >-j3 && git submodule update --init '--filter=b*' a; echo $?; git config -f .git/modules/a/config -l | grep filter; git submodule update --init '--filter=*' a; echo $?; git submodule update '-j?' -- a; echo $?; git submodule update '-j[23]x' a; echo $?; cd d && git submodule update --init '--filter=no* ? \*'; echo $?

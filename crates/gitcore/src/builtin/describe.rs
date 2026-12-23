@@ -16,7 +16,8 @@ use crate::list_objects::{ShowObjects, traverse_commit_list};
 use crate::lockfile::LockFile;
 use crate::object::{FLAG_BITS, ObjectType};
 use crate::object_name::{repo_find_unique_abbrev, repo_get_oid};
-use crate::oidset::{OidMap, OidSet};
+use crate::oidmap::OidMap;
+use crate::oidset::OidSet;
 use crate::parse_options::*;
 use crate::parse_options_cb::{opt_abbrev, opt_string_list};
 use crate::prio_queue::PrioQueue;
@@ -48,7 +49,6 @@ const DIFF_INDEX_ARGS: [&str; 4] = ["diff-index", "--quiet", "HEAD", "--"];
 const UPDATE_INDEX_ARGS: [&str; 4] = ["update-index", "--unmerged", "-q", "--refresh"];
 
 struct CommitName {
-    peeled: ObjectId,
     tag: Option<TagRef>,
     /// annotated tag = 2, tag = 1, head = 0
     prio: usize,
@@ -146,11 +146,11 @@ impl Describer {
     fn add_to_known_names(&mut self, path: &[u8], peeled: ObjectId, prio: usize, oid: ObjectId) {
         let e = self.by_peeled.get(&peeled).copied();
         let (true, tag) = self.replace_name(e, prio, &oid) else { return };
-        let name = CommitName { peeled, tag, prio, name_checked: false, misnamed: false, oid, path: path.to_vec() };
+        let name = CommitName { tag, prio, name_checked: false, misnamed: false, oid, path: path.to_vec() };
         match e {
             Some(e) => self.names[e] = name,
             None => {
-                self.by_peeled.insert(peeled, self.names.len());
+                self.by_peeled.put(peeled, self.names.len());
                 self.names.push(name);
             }
         }
@@ -251,11 +251,11 @@ impl Describer {
             eprintf!("No exact match on refs or tags, searching to describe\n");
         }
 
-        let names = &self.names;
+        let (names, by_peeled) = (&self.names, &self.by_peeled);
         let commit_names = self.commit_names.get_or_insert_with(|| {
             let mut slab = CommitSlab::new();
-            for (i, n) in names.iter().enumerate() {
-                if let Some(c) = lookup_commit_reference_gently(r, &n.peeled, true) {
+            for (peeled, &i) in by_peeled.iter() {
+                if let Some(c) = lookup_commit_reference_gently(r, peeled, true) {
                     *slab.at(c) = Some(i);
                 }
             }

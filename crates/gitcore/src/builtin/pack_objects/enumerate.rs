@@ -319,6 +319,7 @@ impl Packer {
         let mut packs: StrMap<StdinPackInfo> = StrMap::new();
         let mut buf = Vec::new();
         while strbuf::getline(&mut buf, &mut stdin()) {
+            let buf = strbuf::until_nul(&buf);
             let kind = match buf.first() {
                 None => continue,
                 Some(b'^') => STDIN_PACK_EXCLUDE_CLOSED,
@@ -405,9 +406,7 @@ impl Packer {
         if self.opt.rev_list_unpacked {
             self.add_unreachable_loose_objects(Some(&mut ctx));
         }
-        // In C, these are in no particular order.
-        let mut extra_roots: Vec<ObjectId> = ctx.extra_roots.into_iter().collect();
-        extra_roots.sort();
+        let extra_roots = ctx.extra_roots;
 
         walk(&mut revs, &mut PackHint(self));
 
@@ -420,7 +419,7 @@ impl Packer {
         // Tags may introduce more commits in the second walk, so this
         // does not *always* guarantee that trees are always visited
         // with their full paths.
-        for oid in &extra_roots {
+        for oid in extra_roots.iter() {
             if r.lookup_object(oid).is_none_or(|obj| !obj.has(SEEN)) {
                 revs.add_pending_oid(b"", oid, 0);
             }
@@ -544,12 +543,13 @@ impl Packer {
         let mut twice = Vec::new();
         let mut buf = Vec::new();
         while strbuf::getline(&mut buf, &mut stdin()) {
-            if let Some(name) = buf.strip_prefix(b"-") {
+            let name = strbuf::until_nul(&buf);
+            if let Some(name) = name.strip_prefix(b"-") {
                 if discard_packs.insert(name.to_vec(), None).is_some() {
                     twice.push(name.to_vec());
                 }
-            } else if !buf.is_empty() && fresh_packs.insert(buf.clone(), None).is_some() {
-                twice.push(buf.clone());
+            } else if !buf.is_empty() && fresh_packs.insert(name.to_vec(), None).is_some() {
+                twice.push(name.to_vec());
             }
         }
 

@@ -1,0 +1,8 @@
+set -e
+git init -q -b main --template= .
+git config maintenance.auto false
+export GIT_COMMITTER_DATE="1112911993 -0700" GIT_AUTHOR_DATE="1112911993 -0700"
+echo 1 >a; mkdir d; echo 2 >d/f; echo 'a text' >.gitattributes; echo ign >.gitignore
+git add .; git commit -q -m one; git tag v1; echo 3 >a; git commit -q -a -m two
+git update-index --refresh -q
+echo 4 >a; echo new >new; echo i >ign

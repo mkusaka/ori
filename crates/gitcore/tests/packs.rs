@@ -269,7 +269,8 @@ fn write_again(repo: &'static Repository, limit: &str) {
     // Verification of what upstream wrote
     let verify = PackIdxOption { flags: WRITE_IDX_VERIFY | WRITE_IDX_STRICT, ..opts.clone() };
     write_idx_file(repo, Some(&base("idx")), &mut list, &verify, &hash);
-    write_rev_file(repo, Some(&base("rev")), &list, &hash, WRITE_REV_VERIFY);
+    // Both flags, as in "git index-pack --verify": the first alone syncs /dev/null, which Linux refuses.
+    write_rev_file(repo, Some(&base("rev")), &list, &hash, WRITE_REV_VERIFY | WRITE_IDX_VERIFY);
 
     let (mut f, tmp) = create_tmp_packfile(repo);
     f.write(&std::fs::read(path(&p.pack_name)).unwrap()[..p.pack_size.get() as usize - algo.rawsz()]);

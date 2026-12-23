@@ -10,7 +10,7 @@ use crate::gettext::{Msg, gettext};
 use crate::wrapper::write_in_full;
 use crate::{stdio, trace2};
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fmt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
@@ -108,6 +108,11 @@ pub fn strerror(e: i32) -> String {
     b(unsafe { std::ffi::CStr::from_ptr(libc::strerror(e)) }.to_bytes()).to_string()
 }
 
+/// `strerror()` for an error of the standard library.
+pub fn io_strerror(e: &std::io::Error) -> String {
+    strerror(e.raw_os_error().unwrap_or(libc::EAGAIN))
+}
+
 fn render(args: fmt::Arguments<'_>) -> Vec<u8> {
     let mut v = Vec::new();
     crate::strbuf::addf(&mut v, args);
@@ -140,21 +145,12 @@ static DYING: AtomicUsize = AtomicUsize::new(0);
 static BUG_CALLED: AtomicBool = AtomicBool::new(false);
 static BUG_EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 
-thread_local! {
-    static THREAD_DIE: Cell<Option<fn(&[u8]) -> !>> = const { Cell::new(None) };
-}
-
 fn get<T: Copy>(slot: &Mutex<Option<T>>) -> Option<T> {
     *slot.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn set_die_routine(f: Option<fn(&[u8]) -> !>) {
     *DIE_ROUTINE.lock().unwrap_or_else(|e| e.into_inner()) = f;
-}
-
-/// Installs a die routine for the current thread only (async procs).
-pub fn set_thread_die_routine(f: Option<fn(&[u8]) -> !>) {
-    THREAD_DIE.with(|c| c.set(f));
 }
 
 pub fn set_die_is_recursing_routine(f: fn() -> bool) {
@@ -285,7 +281,7 @@ pub fn abort_on_panic() {
     std::panic::set_hook(Box::new(move |info| {
         default(info);
         note_unported(format!("panic: {}", info.to_string().replace('\n', " ")).as_bytes());
-        std::process::abort();
+        stdio::abort();
     }));
 }
 
@@ -305,7 +301,7 @@ pub fn die_fl(fmt: &str, args: fmt::Arguments<'_>) -> ! {
 
 #[track_caller]
 fn die_text(msg: &[u8]) -> ! {
-    if let Some(f) = THREAD_DIE.with(Cell::get).or_else(|| get(&DIE_ROUTINE)) {
+    if let Some(f) = get(&DIE_ROUTINE) {
         f(msg);
     }
     die_message_builtin(msg);
@@ -477,7 +473,7 @@ pub fn bug_fl(file: &str, line: u32, fmt: &str, args: fmt::Arguments<'_>) -> ! {
     let msg = render(args);
     freport(2, &format!("BUG: {file}:{line}: "), &msg);
     if IN_BUG.swap(true, Ordering::Relaxed) {
-        std::process::abort();
+        stdio::abort();
     }
     set_fmt(fmt);
     trace_error(&msg);
@@ -485,7 +481,7 @@ pub fn bug_fl(file: &str, line: u32, fmt: &str, args: fmt::Arguments<'_>) -> ! {
         0 => {}
         code => stdio::exit(code),
     }
-    std::process::abort()
+    stdio::abort()
 }
 
 /// `BUG_if_bug()`: abort if [`bug!`] was called since the last check.

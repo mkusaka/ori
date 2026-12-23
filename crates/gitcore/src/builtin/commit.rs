@@ -22,6 +22,7 @@ use crate::config::{
     KeyValueInfo, config_error_nonbool, git_config_bool, git_config_bool_or_int, git_config_int, git_config_pathname,
     git_config_string, lookup_config, repo_config,
 };
+use crate::cstdlib::c_str;
 use crate::date::{DateMode, approxidate_careful, parse_date};
 use crate::diff::{
     DIFF_DETECT_RENAME, DiffFile, DiffFlags, git_config_rename, git_diff_ui_config, init_diff_ui_defaults,
@@ -1099,11 +1100,11 @@ impl State {
         }
 
         stream.borrow_mut().write(&sb);
-        // In C, exit() writes the buffered message if the identity is missing.
-        stream.borrow_mut().flush();
         if stream.borrow().error() {
             die_errno!("could not write commit template");
         }
+        // In C, exit() writes the buffered message if the identity is missing.
+        stream.borrow_mut().flush();
 
         if AUTO_COMMENT_LINE_CHAR.get() {
             adjust_comment_line_char(&sb);
@@ -1441,7 +1442,7 @@ impl State {
             if strbuf::read_file(&mut sb, git_path_merge_mode(r)) < 0 {
                 die_errno!("could not read MERGE_MODE");
             }
-            allow_fast_forward = sb != b"no-ff";
+            allow_fast_forward = c_str(&sb) != b"no-ff";
         }
         if allow_fast_forward {
             parents = reduce_heads(&parents);
@@ -1716,6 +1717,12 @@ fn commit_options<'a>(st: &'a State, cleanup_arg: &'a RefCell<OptString>) -> Vec
     ]
 }
 
+/// The message after the subject, up to a NUL.
+fn amend_body(message: &[u8]) -> &[u8] {
+    let message = c_str(message);
+    &message[commit_subject_length(message)..]
+}
+
 pub fn cmd_commit(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Option<&'static Repository>) -> i32 {
     let mut st = State::default();
     let cleanup_arg = RefCell::new(None);
@@ -1791,7 +1798,7 @@ pub fn cmd_commit(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
             Some("Aborting commit due to empty commit message.\n")
         } else if template_untouched(&sb, st.template_file.get_mut().as_deref(), st.cleanup_mode) {
             Some("Aborting commit; you did not edit the message.\n")
-        } else if is_amend && message_is_empty(&sb[commit_subject_length(&sb)..], st.cleanup_mode) {
+        } else if is_amend && message_is_empty(amend_body(&sb), st.cleanup_mode) {
             Some("Aborting commit due to empty commit message body.\n")
         } else {
             None

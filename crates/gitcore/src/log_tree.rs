@@ -45,6 +45,7 @@ use crate::revision::{DECORATE_SHORT_REFS, RevInfo, put_revision_mark};
 use crate::sequencer::{APPEND_SIGNOFF_DEDUP, append_signoff};
 use crate::stdio;
 use crate::string_list::StringList;
+use crate::strmap::StrMap;
 use crate::tag::lookup_tag;
 use crate::tmp_objdir;
 use crate::tree_diff::{diff_root_tree_oid, diff_tree_oid};
@@ -818,7 +819,7 @@ impl RevInfo {
 
     /// Makes `additional_path_headers` contain the subset of `all_headers` that
     /// matches the pathspec. If there aren't any that match, it is `None`.
-    fn setup_additional_headers(&mut self, all_headers: Option<Rc<HashMap<Vec<u8>, StringList>>>) {
+    fn setup_additional_headers(&mut self, all_headers: Option<Rc<StrMap<StringList>>>) {
         let o = &mut self.diffopt;
         o.additional_path_headers = all_headers;
         if o.pathspec.items.is_empty() {
@@ -826,10 +827,12 @@ impl RevInfo {
         }
         let index = &the_repository().index();
         let matching = |path: &[u8]| match_pathspec(Some(index), &o.pathspec, path, 0, None, false) != 0;
-        let headers: HashMap<_, _> = (o.additional_path_headers.iter().flat_map(|all| all.iter()))
-            .filter(|(path, _)| matching(path))
-            .map(|(path, messages)| (path.clone(), messages.clone()))
-            .collect();
+        let mut headers = StrMap::new();
+        for (path, messages) in o.additional_path_headers.iter().flat_map(|all| all.iter()) {
+            if matching(path) {
+                headers.put(path, messages.clone());
+            }
+        }
         o.additional_path_headers = (!headers.is_empty()).then(|| Rc::new(headers));
     }
 

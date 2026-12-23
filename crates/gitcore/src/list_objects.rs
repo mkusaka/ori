@@ -257,7 +257,7 @@ fn add_edge_parents(commit: CommitRef, revs: &RevInfo, show_edge: &mut ShowEdgeF
 
 pub fn mark_edges_uninteresting(revs: &RevInfo, show_edge: &mut ShowEdgeFn<'_>, sparse: bool) {
     if sparse {
-        let mut set = OidSet::default();
+        let mut set = OidSet::new(16);
         for commit in list_iter(revs.commits.get()) {
             let Some(tree) = commit.tree(the_repository()) else {
                 die!("unable to load root tree for commit {}", commit.object.oid);
@@ -294,12 +294,12 @@ pub fn mark_edges_uninteresting(revs: &RevInfo, show_edge: &mut ShowEdgeFn<'_>, 
 
 /// `traverse_commit_list_filtered()`: `omitted` receives the objects that the
 /// filter of the revisions leaves out.
-pub fn traverse_commit_list_filtered(revs: &mut RevInfo, show: &mut dyn ShowObjects, omitted: Option<&mut OidSet>) {
-    let filter = Filter::new(&revs.filter, omitted.is_some());
+pub fn traverse_commit_list_filtered(revs: &mut RevInfo, show: &mut dyn ShowObjects, mut omitted: Option<&mut OidSet>) {
+    let filter = Filter::new(&revs.filter, omitted.as_deref_mut().map(std::mem::take));
     let mut ctx = TraversalContext { revs, show, filter, depth: 0 };
     ctx.do_traverse();
     if let (Some(filter), Some(omitted)) = (ctx.filter, omitted) {
-        omitted.extend(filter.finish());
+        *omitted = filter.finish();
     }
 }
 

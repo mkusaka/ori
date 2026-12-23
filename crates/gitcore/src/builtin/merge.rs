@@ -59,7 +59,7 @@ use crate::sequencer::{
     cleanup_message, create_autostash_ref, get_cleanup_mode,
 };
 use crate::stdio::{exit, puts};
-use crate::strbuf::{commented_addf, read_file};
+use crate::strbuf::{commented_addf, read_file, until_nul};
 use crate::tree::parse_tree_indirect;
 use crate::tree_diff::diff_tree_oid;
 use crate::tree_walk::TreeDesc;
@@ -1470,8 +1470,14 @@ fn handle_fetch_head(r: &'static Repository, remotes: &mut Vec<CommitRef>) -> Ve
     }
 
     let hexsz = r.hash_algo().hexsz();
-    for line in merge_names.split_inclusive(|&c| c == b'\n') {
-        let name = line.strip_suffix(b"\n").unwrap_or(line);
+    let mut rest = &merge_names[..];
+    while !rest.is_empty() {
+        // A NUL hides the end of its line and all that follows.
+        let text = until_nul(rest);
+        let newline = text.iter().position(|&c| c == b'\n');
+        let (line, tail) = rest.split_at(newline.map_or(rest.len(), |at| at + 1));
+        let name = &text[..newline.unwrap_or(text.len())];
+        rest = tail;
         let mut commit = None;
         if line.len() >= hexsz + 2 && get_oid_hex(line, r.hash_algo()).is_some() {
             if &line[hexsz..hexsz + 2] != b"\t\t" {

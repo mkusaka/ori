@@ -35,6 +35,7 @@ pub struct DirIterator {
 
 /// The next name, or `None` at the end; fails after a warning.
 fn next_directory_entry(dir: &mut Dir, path: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+    set_errno(0);
     match dir.next() {
         Some(de) => Ok(Some(de.name)),
         None if errno() != 0 => {

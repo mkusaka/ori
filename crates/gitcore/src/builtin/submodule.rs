@@ -11,8 +11,9 @@ use crate::run_command::{ChildProcess, capture_command, run_command};
 use crate::stdio::exit;
 use crate::strbuf;
 use crate::usage::b;
-use crate::wrapper::{chdir, getenv, setenv};
+use crate::wrapper::{chdir, cstr, getenv, setenv};
 use std::collections::HashMap;
+use std::ffi::CStr;
 
 const USAGE: &str = "usage: git submodule [--quiet] [--cached]
    or: git submodule [--quiet] add [-b <branch>] [-f|--force] [--name <name>] [--reference <repository>] [--] <repository> [<path>]
@@ -286,6 +287,28 @@ fn sh_setup() -> Vec<u8> {
     exit(1)
 }
 
+/// Pathname expansion of the shell: the names that match, or the word itself.
+fn expand_pathname(word: &[u8]) -> Vec<Vec<u8>> {
+    if !word.iter().any(|c| b"*?[".contains(c)) {
+        return vec![word.to_vec()];
+    }
+    // SAFETY: glob_t is a C structure for which all zeroes is a valid value.
+    let mut found: libc::glob_t = unsafe { std::mem::zeroed() };
+    // SAFETY: the pattern is NUL-terminated and `found` outlives the call.
+    let ret = unsafe { libc::glob(cstr(word).as_ptr(), 0, None, &mut found) };
+    let words = if ret == 0 {
+        // SAFETY: glob() succeeded, so `gl_pathv` has `gl_pathc` strings.
+        (0..found.gl_pathc as usize)
+            .map(|i| unsafe { CStr::from_ptr(*found.gl_pathv.add(i)) }.to_bytes().to_vec())
+            .collect()
+    } else {
+        vec![word.to_vec()]
+    };
+    // SAFETY: `found` was initialized above and is not used anymore.
+    unsafe { libc::globfree(&mut found) };
+    words
+}
+
 pub fn cmd_submodule(args: Vec<Vec<u8>>, _prefix: Option<&'static [u8]>, _repo: Option<&'static Repository>) -> i32 {
     let mut args = &args[1..];
     if args.first().is_some_and(|arg| arg == b"-h") {
@@ -347,8 +370,10 @@ pub fn cmd_submodule(args: Vec<Vec<u8>>, _prefix: Option<&'static [u8]>, _repo: 
         for var in command.passed {
             let Some(value) = vars.get(var) else { continue };
             if matches!(*var, "jobs" | "filter") {
-                // These are not quoted, so the shell splits them.
-                cp.args(value.split(|c| b" \t\n".contains(c)).filter(|word| !word.is_empty()));
+                // These are not quoted, so the shell splits and expands them.
+                for word in value.split(|c| b" \t\n".contains(c)).filter(|word| !word.is_empty()) {
+                    cp.args(expand_pathname(word));
+                }
             } else {
                 cp.arg(value);
             }

@@ -17,7 +17,8 @@ use crate::odb::{ODB_HAS_OBJECT_FETCH_PROMISOR, ODB_HAS_OBJECT_RECHECK_PACKED, s
 use crate::repository::{RefStorageFormat, Repository};
 use crate::stdio::Stream;
 use crate::string_list::StringList;
-use crate::usage::{b, errno, strerror};
+use crate::strmap::StrMap;
+use crate::usage::{b, errno, set_errno, strerror};
 use crate::wildmatch::wildmatch;
 use crate::worktree::{Worktree, get_worktrees};
 use crate::wrapper::{getenv, rename, rmdir, unlink};
@@ -1682,10 +1683,10 @@ pub fn get_main_ref_store(r: &'static Repository) -> Refs {
 }
 
 /// Stores of submodules or worktrees by path or id.
-pub(crate) type RefStoreMap = RefCell<std::collections::HashMap<Vec<u8>, Refs>>;
+pub(crate) type RefStoreMap = RefCell<StrMap<Refs>>;
 
 fn register_ref_store_map(map: &RefStoreMap, type_: &str, refs: Refs, name: &[u8]) {
-    if map.borrow_mut().insert(name.to_vec(), refs).is_some() {
+    if map.borrow_mut().put(name, refs).is_some() {
         BUG!("{} ref_store '{}' initialized twice", type_, b(name));
     }
 }
@@ -1734,7 +1735,7 @@ pub fn get_worktree_ref_store(wt: &Worktree) -> Refs {
 
 /// Releases the stores of a repository that is cleared.
 pub(crate) fn repo_release_ref_stores(repo: &Repository) {
-    let stores = |map: &RefStoreMap| map.borrow_mut().drain().map(|(_, refs)| refs).collect::<Vec<_>>();
+    let stores = |map: &RefStoreMap| map.take().into_values();
     let main = repo.refs_private.take();
     for refs in main.into_iter().chain(stores(&repo.submodule_ref_stores)).chain(stores(&repo.worktree_ref_stores)) {
         refs.release();
@@ -2192,7 +2193,9 @@ fn move_files(from_path: &[u8], to_path: &[u8], errbuf: &mut Vec<u8>) -> i32 {
         path.extend_from_slice(name);
         path
     };
-    for ent in dir.by_ref() {
+    loop {
+        set_errno(0);
+        let Some(ent) = dir.next() else { break };
         let (from, to) = (join(from_path, &ent.name), join(to_path, &ent.name));
         if rename(&from, &to) < 0 {
             addf!(*errbuf, "could not link file '{}' to '{}': {}", b(&from), b(&to), strerror(errno()));

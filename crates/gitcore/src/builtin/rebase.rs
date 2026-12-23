@@ -619,7 +619,7 @@ fn run_specific_rebase(opts: &mut RebaseOptions) -> i32 {
         }
         if let Some(gpg_sign_opt) = &mut opts.gpg_sign_opt {
             // remove the leading "-S"
-            gpg_sign_opt.drain(..2);
+            gpg_sign_opt.drain(..gpg_sign_opt.len().min(2));
         }
         run_sequencer_rebase(opts)
     } else {

@@ -41,7 +41,7 @@ use crate::repository::{Repository, the_repository};
 use crate::revision::*;
 use crate::shortlog::{SHORTLOG_GROUP_AUTHOR, Shortlog};
 use crate::stdio;
-use crate::strbuf::read_file;
+use crate::strbuf::{read_file, until_nul};
 use crate::string_list::StringList;
 use crate::tree_diff::diff_tree_oid;
 use crate::usage::{b, die_message_fmt, errno};
@@ -411,6 +411,7 @@ fn prepare_cover_text(
     let mut body: &[u8] = b"*** BLURB HERE ***";
     let mut subject_sb = Vec::new();
     if !description.is_empty() {
+        description.truncate(until_nul(&description).len());
         if matches!(mode, CoverFromDescription::Subject | CoverFromDescription::Auto) {
             body = format_subject(Some(&mut subject_sb), &description, b" ");
         }
@@ -1276,7 +1277,7 @@ pub fn cmd_format_patch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _
             if read_file(&mut buf, &file) < 0 {
                 die_errno!("unable to read signature file '{}'", b(&file));
             }
-            Some(buf)
+            Some(until_nul(&buf).to_vec())
         } else {
             cfg.signature.take().or_else(|| Some(GIT_VERSION.into()))
         };

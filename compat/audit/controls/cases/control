@@ -3,3 +3,4 @@ git commit -q -a -m two
 git log --format=%s --all --name-only
 git update-index --split-index
 git -c core.untrackedCache=true status --short
+git rev-parse HEAD nosuch

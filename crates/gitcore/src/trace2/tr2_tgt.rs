@@ -52,7 +52,7 @@ pub trait Target: Sync {
         _at: At,
         _us_abs: u64,
         _category: Option<&str>,
-        _label: Option<&str>,
+        _label: Option<&[u8]>,
         _repo: Option<i32>,
         _msg: Option<&[u8]>,
     ) {
@@ -63,7 +63,7 @@ pub trait Target: Sync {
         _us_abs: u64,
         _us_region: u64,
         _category: Option<&str>,
-        _label: Option<&str>,
+        _label: Option<&[u8]>,
         _repo: Option<i32>,
         _msg: Option<&[u8]>,
     ) {

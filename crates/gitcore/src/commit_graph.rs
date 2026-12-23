@@ -41,6 +41,7 @@ use crate::refs::get_main_ref_store;
 use crate::replace_object::{prepare_replace_object, replace_refs_enabled};
 use crate::repository::Repository;
 use crate::shallow::is_repository_shallow;
+use crate::strbuf::until_nul;
 use crate::string_list::StringList;
 use crate::tempfile::mks_tempfile_sm;
 use crate::trace2;
@@ -484,7 +485,7 @@ pub fn load_commit_graph_chain_fd_st(odb: &'static Odb, fd: i32, st: &Stat) -> (
     let mut chain = vec![0; st.st_size as usize];
     let len = read_in_full(fd, &mut chain).max(0) as usize;
     close(fd);
-    let lines = chain[..len].split_inclusive(|&c| c == b'\n').map(|l| l.strip_suffix(b"\n").unwrap_or(l));
+    let lines = chain[..len].split_inclusive(|&c| c == b'\n').map(|l| until_nul(l.strip_suffix(b"\n").unwrap_or(l)));
 
     let mut graph_chain = None;
     let mut oids = Vec::new();
@@ -1317,7 +1318,7 @@ impl WriteContext<'_> {
     }
 
     fn fill_oids_from_commits(&mut self, commits: &OidSet) {
-        for oid in commits {
+        for oid in commits.iter() {
             self.oids.append(*oid);
         }
     }

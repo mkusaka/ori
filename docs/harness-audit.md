@@ -8,8 +8,8 @@ with the build `ori-cand4`, on macOS. "Up/up" means that upstream was compared w
 
 ## Differences that had been hidden
 
-None of these is in `docs/known-differences.md`. Whether they are bugs or are to be listed
-there is not decided here. The first two groups now fail in `compat/diff`.
+As found with `ori-cand4`. The orders and the translations are bugs. "gettext", "libcurl" and the
+commit in the build options are equal since f2871ea and compared; "SHA-256: RUST" stays documented.
 
 | Difference | Reproduction | Hidden by |
 | --- | --- | --- |
@@ -30,12 +30,14 @@ upstream compares heap addresses: up/up varies (1 of 12, 3 of 12, 2 of 12 runs).
 | --- | --- | --- | --- | --- |
 | Index: only mode, name, flags, TREE, REUC, sdir were compared | Times and inodes | 399 sampled lines of 14 index-related case files: equal but for the token below | Too wide, narrowed: also size, uid, gid, presence of stat data, all flags, checksum, content of link, UNTR, FSMN, IEOT, EOIE | index: object name, size, owner, extensions, checksum |
 | Index: a size of 0 equals any size | An entry changed in the second of the write gets size 0 | Depends on the clock | Necessary | - |
-| Index: times | Clock | - | Gap: only presence is compared | "index: times" stays unnoticed |
+| Index: times | Clock | 162 sampled lines equal | Gap closed: each entry is compared with the file in the worktree: fresh, fresh without nanoseconds, old, no times, no file | index: times |
 | Index: token of a file system monitor in FSMN (process number, time), and then the hash in EOIE | Clock, process | Up/up differs in 3 of 3 runs | Necessary, only the token | - |
 | Damaged index: only its size | Position of the times unknown | - | Kept; rare | - |
 | Names of reftables, `sharedindex.*`, `.merge_file_*` in conflict markers | Random or a hash over times | Up/up varies in every run | Narrow enough. Two tables with the same update range no longer replace each other | - |
 | Prefix of the installation | Two directories | - | Necessary | - |
-| Not compared: modification times, extended attributes, order of stdout against stderr | - | - | Gaps, listed in the controls | "other modification time", "extended attribute", "output while running" stay unnoticed |
+| Modification times | Clock | As above | Gap closed for files and directories: kept, set by the command, or set to another time (such as that of a commit). The times of two changes in one command are not told apart | other modification time, file written again, temporary file |
+| Extended attributes | `com.apple.provenance` is the system's | As above | Gap closed, all others are compared | extended attribute |
+| Order of stdout against stderr | - | As above | Gap closed: if both have output and nothing else differs, both run again with one pipe for the two | stdout before stderr |
 | Were not compared, are now: hard links, mode of the top directory, unreadable directories and files | - | Stable | Fixed | another hard link and others |
 | `known:` accepted any difference, even a panic | - | 17 lines, all documented | Too wide, narrowed: `cases/<name>.known` has the exact result | known difference: other message, other status |
 | Failure of a setup was only seen in its last status | - | `packs.setup` had failed half-way | Fixed: "fatal: " on stderr stops the run | - |
@@ -67,12 +69,13 @@ Changes of cases that had shown a difference:
 | --- | --- | --- |
 | 716c3e1 names of unpacked files | Varies always | Justified |
 | 6188d40 trailing data after a pack | index-pack 2 of 10, then 11 of 60; unpack-objects 6 of 60 | Justified |
-| 6188d40, 92ec6d4 `fetch -j2`: sorted, `--no-tags` | FETCH_HEAD 6 of 10, 4 of 10 | Sorting justified; `--no-tags` not proven separately |
+| 6188d40, 92ec6d4 `fetch -j2`: sorted, `--no-tags` | FETCH_HEAD 6 of 10, 4 of 10. Sorted, without `--no-tags`: 7 of 50 pairs, and 3 results in 45 runs (38, 4, 3): a tag that both remotes have is noted for one or for both. With `--no-tags`: 0 of 50 (`harness-audit-raw.txt`) | Both justified |
 | 92ec6d4 `push --progress` | Only the throughput | Justified |
 | 7726809 `sort err` | Varies | Justified |
 | c0331e2 `interactive.diffFilter=false` | 3 of 10, 6 of 10 | Justified (SIGPIPE) |
 | b836ff7 OLDPWD | Installed upstream and ori are equal; the shell script around the build's git prints the line, and so does a script around ori's | Justified |
-| b836ff7 `receive.autogc`, autoDetach=false | Equal in 41 pairs of the line without it | Not proven for this case. Harmless: what is left out is only whether maintenance has ended, and a lock left by a detached run did appear in the controls |
+| b836ff7 `receive.autogc`, autoDetach=false | Without it 0 of 41 pairs at first, then 8 of 50 under more load: `maintenance.lock` of the detached process is still there or not (`harness-audit-raw.txt`) | Justified |
+| None yet: `receive_pack`, `receive.shallowUpdate` with `unpackLimit 1` and progress | 18 of 80 pairs: "Resolving deltas" comes in one packet of the sideband or in two | Not changed: a difference of just this kind is not one of ori |
 | b836ff7 `grep -v ^Died` | 1 of 41: status 2 with "Died", or SIGPIPE (141) without it | Justified, but the filter also hid the status. Ignoring SIGPIPE does not help: then "Died" and "Broken pipe" alternate (37 of 80). New line in `scripts` with a program that reads the message and fails: status and text are compared strictly |
 | b5494e7 `pack.threads=1` in `pack_objects.setup` | Not measured | Not judged |
 | 7e93b26 `known:git mailsplit` became `sed` | errno is not set | Matches the documented difference |
@@ -90,25 +93,29 @@ Changes of cases that had shown a difference:
 | Skipped with upstream too | GPG 321, GPG2 95, GPGSM 33, TTY 132 tests are not evaluated. 86 commands in a terminal by hand: no difference that upstream alone does not show | - |
 | Templates and Perl modules are upstream's in all lanes | ori's own are not tested by the suite; compared by hand: equal but for paths; `Git/SVN` is missing | - |
 
-## crates/githttp/tests/http.rs: `http_fetch` (508d90b, f5dddae)
+## crates/githttp/tests/http.rs: `http_fetch`
 
-The test had compared everything that a failed walk does. Now the requests after the missing
-object, their "got" lines and files are taken out, and only the common beginning of both lists
-is compared.
+First the test compared everything that a failed walk does, and failed now and then. Then
+(508d90b, f5dddae) it left out the requests after the missing object, their "got" lines and
+files, and compared only the common beginning of both lists. That was too wide: an ori that
+stops at once, or that goes on with the whole graph, passed. 860 walks of upstream against
+another server had not varied.
 
-* The claim that upstream varies (1 of 100 pairs) has no script or output with it. Not
-  reproduced: 860 walks of upstream with a missing blob, tree or commit, against a server that
-  answers at once or after random delays, half of them with the client stopped and continued at
-  random, at a load of 200 to 400. Always 2 objects after the missing one; in 200 walks messages
-  and files were compared as well and were the same. ori: the same result as upstream in all
-  walks. The server was another program than that of the test, so this does not refute the claim.
-  `http-walker.c` has room for the race: what is started depends on the turns of `curl_multi_perform()`.
-* The relaxed check can hide a difference: an ori that stops at once, or that goes on with the
-  whole graph, passes, because objects beyond the shorter list are not looked at.
-* Verdict: not proven, and too wide. Better: compare strictly, and if there is a difference, run
-  upstream again (up to 5 times): one of its runs must be equal, as in `compat/faults`; print
-  that it was needed. At least require that both lists are a beginning of upstream's complete
-  walk and that their lengths differ by 1 at most. Not changed here: the test is not on this branch.
+* Upstream does vary with the server of the test: 1000 walks of upstream alone had 5 outcomes
+  (981, 10, 7, 1 and 1 times). In 18 of them only the order of the messages differs ("got" of one
+  object before or after the "walk" of a commit); in one the walk got two more objects. Raw results:
+  `harness-audit-raw.txt`; repeat them with the ignored test `failed_walks_of_upstream`.
+  The cause is in `http-walker.c`: while it waits for one object it goes on with those that are
+  queued, and what is done depends on the turns of `curl_multi_perform()`.
+* Now everything is compared strictly, with one request at a time also the order of messages and
+  requests and the size of unfinished files, which had not been compared before. Only if there is a
+  difference, upstream alone is run again, in blocks of 20 up to 300 times, and one of these runs has
+  to be exactly like that of ori. "upstream varies", the counts and the difference are printed then,
+  also if the test passes (`.config/nextest.toml`).
+* What is left: an outcome that ori has always and upstream in 1 of 100 runs would pass, but be
+  printed in every run. One that upstream has in 1 of 1000 runs can fail without a fault of ori.
+* Controls, `failed_walks_are_told_apart`: the walker of ori, changed to stop at once or to fetch
+  all other objects, is noticed; the same program without the change is not.
 * Waiting for open connections in `take_log()` is justified and hides nothing.
 
 ## Rust tests, compat/interop
@@ -134,6 +141,94 @@ is compared.
 | `--children`, signal to the group: messages are not compared | Too wide, but hid nothing: with the messages, 87 signals (29 children, format files) gave no finding. Upstream varied in 4 of them (filter with TERM and HUP, clone-pack with TERM and INT), which the repeated runs settle. Remove the exception |
 | `--parallel`: "nothing may fail for another reason than a lock" | Not checked: errors are printed, not counted |
 
+## compat/bench
+
+`bench.py` could claim parity wrongly. Fixed, and tried with implementations that fail, do
+nothing, or are upstream itself:
+
+| Item | Now |
+| --- | --- |
+| A script that failed with both implementations in the same way was at parity | Every script and check must end with 0 |
+| The detached `git maintenance run --auto` of commits, merges and fetches was not waited for: it could disturb the next timed run, often that of the other implementation, and its fsyncs were counted or not by chance | Waited for by an inherited pipe; its time is recorded |
+| Only the last 100,000 bytes of a check were compared, so HEAD and the tree were missing if many files differed | Hash of everything |
+| `--resume` with another build put results of two builds into one session | Refused |
+| A session with `--runs 1`, one with `--locks`, and the same label given three times counted | They do not count |
+| The order of the implementations was the same in all sessions | Depends on the label |
+
+The criteria and workloads are unchanged. The counts of fsyncs are what each implementation says
+about itself in trace2; on Linux `strace -c` should confirm them. The upstream build has no
+translations (`share/locale` moved away), which can only make upstream faster. No valid session
+exists yet: the load of the machine is far above the limit.
+
+## compat/linux (port/linux, 1d80eca)
+
+Image, packages, compiler and virtual machine are pinned, nothing of the host is visible, there is
+no network and no other Git. Upstream's reference must exist before ori runs, and
+the manifest cannot be written twice. Skips of upstream there are those of the platform or of the
+scope (Windows, case-insensitive files, SVN, EXPENSIVE, root); GPG, GPGSM and TTY do run, unlike on macOS.
+Packages could still enable HTTP2 (1 test), PERLJSON (1), HIGHLIGHT (3) and AUTOIDENT (1).
+
+| Item | Now |
+| --- | --- |
+| `manifest/generate.py` ignored time-outs, bail-outs and missing results of upstream: these tests would have left the denominator | Refused. For macOS it still writes the same manifest |
+| Failures of upstream leave the denominator as well | Listed: each has to be checked alone before the manifest is committed. On macOS it is only t5324.23 with SHA-256 |
+| `lane.sh build` set neither the commit nor the translations | Set |
+
+Known differences on Linux: `<name>.known` is common and recorded on macOS. `--record-known` on
+Linux writes `<name>.linux.known` with only those entries that are different there; they take
+precedence on Linux only. Candidates are `plumbing` (text of `errno`) and `diagnose` (CPU, zlib). Look at
+each before it is committed. The code for extended attributes on Linux has not run yet.
+
+## compat/state (port/wave3-index, 7ab5fbc)
+
+Read completely; own mistakes were put into made-up runs, into copies of the recorded runs
+(`.work/state/316fd2e`, 145 scripts, t0000 to t1460) and into real files. The scripts and a copy of the
+harness are in `.work/runs/state-audit`. "Missed" means: nothing is reported, or the class is
+"nondeterministic", which the summary only counts. Nothing is fixed here; the owner has the list.
+
+| Rule | Mistake that is missed | Better |
+| --- | --- | --- |
+| Order of children: ignored if the moved process overlaps any other, in upstream's run or in ori's | ori starts children at the same time and swapped where upstream runs them one after the other (`self_test.py` even expects this). Commands swapped while a daemon runs | Only pairs that change places, and only if these two overlap in upstream. Report if only one side overlaps |
+| Processes | ori runs a program that is not observed, such as the system's git; another directory of the program; another current directory of a child (recorded, not compared) | Report `observed`, program and `cwd`, with an exception for the scripts that are programs in ori |
+| A path is reported at the first test that differs, and again only after it was equal | Everything after a harmless difference: all object names in the index of t0027 set to zero from test 200 on, in every run of ori (226 places). The same is found in t0020 | Compare again whenever either side changes, and classify each |
+| "Nondeterministic": the same lines as upstream has in either run, as a multiset | Events in another order, in every file that contains times: t0610, second half first. In t0500, without a second run of upstream, it is found | If the normal forms of upstream's runs are equal, ori must be equal; otherwise only orders that upstream has |
+| "Nondeterministic": words that vary in upstream | Any word: `(null)` in place of a hash | The same shape: hexadecimal of the same length, number |
+| Objects with names that vary | A wrong commit of the same type and size, e.g. with another parent. The content is not even stored, so the 12 objects of t1410 cannot be checked later | Store the content, with times as `<now>` and names replaced by those of the normal forms |
+| Marks of racy entries: "proven" or "nondeterministic" for every script | An ori that never sets the size to 0: the clock is forced only for upstream | Run ori with `tick` and `tock` as well and compare with upstream under the same clock |
+| tar | Times, owners, the commit in the header, and tracked files named `._*`: silently equal, also for `git archive -o`. For stdout the bytes are compared | Only for tar files that Git did not write, or if upstream varies |
+| zip | Time, comment with the commit, compression: silently equal, although the text says "that contain the time of the clock" | Only if upstream varies |
+| Packets | One packet `a\nb` for two; the text `0000` for a flush | Mark the start of each packet |
+| Bytes that are not UTF-8 | The byte ff for the text `\xff` | Compare the bytes if nothing was replaced |
+| Reftable: only refs and logs are shown, the raw bytes are not kept | Wrong checksum, positions in the footer all 0 | Check the footer; keep the raw hash as for packs |
+| Loose objects | Another compression level | Keep the raw hash |
+| multi-pack-index, `.mtimes` | Wrong checksum | Check it |
+| Not compared and not in NORMALISED | Modification times, extended attributes; order of stdout against stderr | State it, or compare as `compat/diff` does |
+
+Rules that are right: positive controls for order, stdout, missing events, members of tar files, racy
+marks that upstream always has, and destroyed blocks. A wrong object of another size is only "not
+repeated", which is listed. `proofs.py` gives the claimed results for upstream, and the same ones for ori
+(`ori-fbe6847`; 25 runs instead of 200). But it proves only t0021 and t0411: the class "proven" for the racy
+entry of t0027.45 comes from `racy()` alone. Rules of `differences.tsv` are narrow, except:
+
+* `git help -a --no-verbose`, `--exec-path`, `--man-path`: any output passes, although the reason says "nothing else".
+* `gettext`, `libcurl`, `built from commit` in the build options are equal since f2871ea and can go.
+* `t0204-*` hides the whole script and is obsolete once translations are installed.
+
+What the recorder does not see, tried with a small program: output by `dprintf`, `perror`, `pwrite`, `send` or a copy of the
+descriptor; output, status and existence of a child made by `fork()` without exec, so also what a
+detached process prints; everything while no descriptor is free (the record is dropped without a
+mark); output and end of programs that are not copies (shells, hooks, test-tool). It does see stdio, `write`,
+`writev`, `posix_spawn`, `system` and `popen` as processes, and the status after `return` from `main` if the parent is observed.
+By its construction it does not record input, environment, or data sent to children by pipes. Differences
+between upstream and ori in these calls are reported; what both do not record is not.
+
+Real data: none of the holes hides a real difference in these 145 scripts. Of 145 later differences that were not
+reported, 98 are marks of racy entries and 14 have equal texts; the others are rules, times in `access.log` and in names, and the split index of
+t0090, where every result of ori is also one of upstream. Of 72 swaps of processes,
+67 overlap in upstream; 5, all in t0410, only in ori. The one looked at (t0410.18) is a pipeline whose short
+processes just missed each other in upstream, so a stricter rule should look at all runs of upstream. Both "observed" mismatches are the merge
+scripts. All 13 silently equal files are tar files, traces and packets with other times or packet ends.
+
 ## Not looked at, or only in part
 
 * The official suite was not run again with `ori-cand4`; numbers of tests are from cand3.
@@ -141,6 +236,5 @@ is compared.
   completely, 399 lines of 14 case files, 169 with mixed servers, and all changed lines.
 * The Rust tests were read and compiled, not run. `compat/faults`: only `--controls` and the
   signals to the group were run.
-* `compat/bench`, `compat/linux` and Windows were not looked at. The `.known` files are from macOS;
-  on Linux the text of `errno` in `plumbing.known` and the build in `diagnose.known` will differ.
-* `b5494e7` (`pack.threads=1`), and `--no-tags` in `fetch -j2`, were not measured.
+* Windows was not looked at.
+* `b5494e7` (`pack.threads=1`) was not measured.

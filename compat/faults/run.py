@@ -22,18 +22,22 @@ truncation, writing, syncing and removal of a file in a directory "*.git".
    - every reference has its old or its new value; the new one everywhere if
      the command reported success;
    - after removing the lock files, the command that follows works.
-   A violation counts unless upstream has the same one at the same step. Where
-   both have the step, the exit status, the lock files and the other files that
-   are left, and the status of what follows must be equal, too.
+   A violation counts unless upstream has the same one at the same step; how
+   many it shares is printed. Where both have the step, the exit status, the
+   names of the lock files and the other files that are left, and the status of
+   what follows must be equal, too. Messages and the content of files are not
+   compared here.
 
 --controls runs programs that make a known mistake, which must be found, and a
 correct one. --parallel runs writers at the same time: no successful commit may
-be lost, and nothing may fail for another reason than a lock.
+be lost, and nothing may fail for another reason than a lock or those of RACES,
+which upstream alone has as well.
 --children sends SIGTERM, SIGINT and SIGHUP while the command waits for a child
 (a hook, an editor, a pager, ssh, an HTTP server that does not answer), to the
 command alone or to its process group as a terminal does. The exit status,
 whether the command and the child go on, messages, files and references must be
-equal.
+equal. If they are not, upstream runs again, up to five times in all, and one
+run must be equal; how often that was needed is printed.
 --all runs everything for the installation in PREFIX, with sha1 and sha256, files
 and reftable: the controls, SIGKILL at each step, the other faults at each N-th
 step (5), the signals to waiting commands, and parallel writers for N seconds
@@ -190,6 +194,10 @@ CHILDREN = {
     "clone-http": (OTHER, "clone -q http://HTTP/r new", {}),
     "clone-checkout": (OTHER + "mkdir hooks; cp child hooks/post-checkout\n", "-c core.hooksPath=$PWD/hooks clone -q other.git new", {}),
 }
+# What fails with several writers: "command: status: message".
+LOCKED = re.compile(r"Unable to create '[^']*\.lock': File exists|unable to lock|cannot lock ref|data is locked|gc is already running")
+# Failures without a lock, seen in runs of upstream alone.
+RACES = re.compile(r"")
 RANDOM = [(re.compile(p), r) for p, r in (
     (r"(ref_migration\.)\w{6}", r"\1X"),
     (r"(tmp_(?:obj|pack|idx|rev|mtimes|bitmap|midx|objdir-[a-z-]+)[-_]|(?:bulk_fsync|bitmap-ref-tips|tmp_graph)_)\w{6}", r"\1X"),
@@ -504,7 +512,7 @@ class Harness:
         with cf.ThreadPoolExecutor(self.args.jobs) as pool:
             for item, result in zip(work, pool.map(one, work)):
                 results[item[2], item[3]][item[0]] = item[1], result
-        cases, alone = collections.Counter(), 0
+        cases, alone, shared = collections.Counter(), 0, 0
         subject = impls[-1]
         for (key, fault), found in results.items():
             if subject not in found:
@@ -515,6 +523,7 @@ class Harness:
             if len(impls) == 2 and impls[0] in found:
                 _, reference = found[impls[0]]
                 problems = [p for p in problems if p[6:] not in reference[1]]
+                shared += len(wrong) - len(problems)
                 if status != reference[0]:
                     problems.append(f"exit status {status}, upstream {reference[0]}")
                 if left != reference[2]:
@@ -540,7 +549,7 @@ class Harness:
                     if reference:
                         print("    upstream: " + reference[4].strip().replace("\n", " | ")[:400])
         print(f"{title}: {len(traces[subject])} steps, {sum(cases.values())} faults ({', '.join(f'{v} {k}' for k, v in cases.items())}), "
-              f"{f'{alone} without a counterpart, ' if alone else ''}{findings} findings", flush=True)
+              f"{f'{alone} without a counterpart, ' if alone else ''}{f'{shared} violations like upstream, ' if shared else ''}{findings} findings", flush=True)
         shutil.rmtree(base)
         return findings
 
@@ -582,7 +591,7 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
                 base = self.prepare(f"child-{name}-{formats}", make + setup, formats, ())
                 work += [(f"{name}/{formats}: SIG{sig} to the {to}", base, command, env, sig, to == "group")
                          for sig in ("TERM", "INT", "HUP") for to in ("command", "group")]
-        findings = 0
+        findings = repeated = 0
         with cf.ThreadPoolExecutor(self.args.jobs) as pool:
             def compare(item):
                 """What of ori upstream does not do, either: (upstream's, ori's)."""
@@ -596,15 +605,16 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
             for (title, *_), (theirs, ours) in zip(work, pool.map(compare, work)):
                 bad = ours not in theirs or "no child" in ours["outcome"]
                 findings += bad
+                repeated += len(theirs) > 1
                 self.record("signal", title=title, finding=bad, upstream=theirs, ori=ours)
-                if bad or self.args.verbose:
-                    print(f"{title}: {ours['outcome']}")
+                if bad or self.args.verbose or len(theirs) > 1:
+                    print(f"{title}: {ours['outcome']}" + (f"; {len(theirs)} runs of upstream" if len(theirs) > 1 else ""))
                 for upstream in theirs if bad else ():
                     print("\n".join(f"    {k}: upstream {upstream[k]}\n    {k}: ori      {ours[k]}" for k in ours if upstream[k] != ours[k]))
                 sys.stdout.flush()
         for base in {str(w[1]) for w in work}:
             shutil.rmtree(base)
-        print(f"{len(work)} signals, {findings} findings", flush=True)
+        print(f"{len(work)} signals, {repeated} with repeated runs of upstream, {findings} findings", flush=True)
         return findings
 
     def interrupt(self, impl, base, command, extra, sig, group):
@@ -666,10 +676,9 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
                     outcome += f", then status {p.wait(20)}"
                 except subprocess.TimeoutExpired:
                     outcome += ", does not end"
-            # In a group, the command can see its child die before its own signal comes.
             text = (top / "out").read_text(errors="replace").replace(str(repo), ".")
             files = sorted(stable(str(f.relative_to(repo))) for f in repo.rglob("*") if not f.is_dir() and "maintenance" not in f.name)
-            return {"outcome": outcome, "messages": "" if group else re.sub(r"127\.0\.0\.1:\d+", "HTTP", text), "files": files, "references": self.refs(repo)}
+            return {"outcome": outcome, "messages": re.sub(r"127\.0\.0\.1:\d+", "HTTP", text), "files": files, "references": self.refs(repo)}
         finally:
             try:
                 os.killpg(p.pid, signal.SIGKILL)
@@ -759,6 +768,7 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
         locks = [str(p.relative_to(repo)) for p in repo.rglob("*.lock") if ".git/" in str(p)]
         if locks:
             wrong.append(f"locks left: {locks}")
+        wrong += [f"{count} x {error}" for error, count in errors.items() if not LOCKED.search(error) and not RACES.search(error)]
         print(f"{title}: {dict(runs)}, {sum(map(len, made.values()))} commits, {len(wrong)} findings")
         for w in wrong:
             print("    WRONG " + w)

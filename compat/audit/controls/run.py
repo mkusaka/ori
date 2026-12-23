@@ -4,8 +4,7 @@
 usage: run.py [--upstream DIR] [--jobs N] [diff] [report] [suite]
 
 diff    Upstream's git with one mistake (mistake.py) is the subject of compat/diff/run.py. Without a
-        mistake there must be no finding. GAPS are known to stay unnoticed: if one of them is found,
-        the list is out of date.
+        mistake there must be no finding. GAPS stay unnoticed.
 report  compat/harness/report.py gets made-up results with one defect each.
 suite   compat/harness/run.py runs a script of the test suite with a git that makes a mistake.
 
@@ -20,11 +19,7 @@ WORK = Path(os.environ.get("ORI_WORK", COMPAT.parent / ".work"))
 sys.dont_write_bytecode = True
 
 GAPS = {
-    "other modification time": "times of files are not compared",
-    "extended attribute": "extended attributes are not compared",
-    "index: times": "times in the index are only compared as present or absent",
     "known difference: as recorded": "equal to the record",
-    "output while running": "stdout and stderr are separate pipes, so their relative order is lost",
 }
 MISTAKES = sorted(set(re.findall(r'name == "([^"]+)"', (HERE / "mistake.py").read_text())))
 
@@ -56,7 +51,7 @@ def diff(args, scratch):
     with cf.ThreadPoolExecutor(args.jobs) as pool:
         for mistake, found, text in pool.map(one, [None, *MISTAKES]):
             expected = mistake is not None and mistake not in GAPS
-            where = ", ".join(dict.fromkeys(re.findall(r"^  (status|stdout|stderr|file .*|sizes in .*):$", text, re.M)))
+            where = ", ".join(dict.fromkeys(re.findall(r"^  (status|stdout|stderr|file .*|sizes in .*|stdout and stderr in one pipe):$", text, re.M)))
             yield found == expected, f"diff: {mistake or 'no mistake'}", (
                 f"found in {where or 'the known difference'}" if found else text if found is None else GAPS.get(mistake, "nothing found"))
 

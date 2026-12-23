@@ -33,7 +33,8 @@ const GREETING: &str = "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=CRAM-MD5 AUTH
 
 /// What the server says to commands that start like this, with `$T` for the
 /// tag; an empty name is the greeting. The first answer that fits is taken, and
-/// "close" ends the connection. The name "tls" stands for the certificate of a
+/// "close" ends the connection. After "refuse:", the server does not ask for the
+/// literal of the command. The name "tls" stands for the certificate of a
 /// server that starts with TLS, and one that agrees to STARTTLS needs "cert".
 /// With "rejected", there is no log, because the client may hang up at any time.
 type Answers<'a> = &'a [(&'a str, &'a str)];
@@ -116,7 +117,7 @@ fn converse(client: TcpStream, answers: &[(String, String)]) -> std::io::Result<
             }
         }
         let answer = answer.unwrap_or_else(|| "$T OK done".to_owned());
-        if answer == "close" {
+        if answer.trim_start_matches("refuse:") == "close" {
             if let Some(child) = &mut tls {
                 child.kill()?;
             }
@@ -173,6 +174,7 @@ impl Test {
         let upstream = upstream()?;
         let root = std::env::temp_dir().join(format!("imap-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("tunnel.pl"), TUNNEL).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (scenarios, next) = channel::<Scenario>();
@@ -227,6 +229,25 @@ impl Test {
     }
 }
 
+/// Ends when the server hangs up. Not every `nc` does.
+const TUNNEL: &str = r#"use strict; use IO::Select; use IO::Socket::INET;
+my $server = IO::Socket::INET->new("127.0.0.1:$ARGV[0]") or exit 1;
+my $all = IO::Select->new($server, \*STDIN);
+while (1) {
+	for my $from ($all->can_read) {
+		my $count = sysread $from, my $data, 65536;
+		if ($count) {
+			syswrite $from == $server ? \*STDOUT : $server, $data;
+		} elsif ($from == $server) {
+			exit 0;
+		} else {
+			$all->remove($from);
+			shutdown $server, 1;
+		}
+	}
+}
+"#;
+
 const LOGIN: [&str; 3] = ["folder = Dra ft/s", "user = me", "pass = \"se cret\""];
 
 #[test]
@@ -279,10 +300,26 @@ fn with<'a>(config: &[&'a str], more: &'a str) -> Vec<&'a str> {
     [config, &[more]].concat()
 }
 
+/// Upstream's `issue_imap_cmd()` then waits without end for the answer.
+#[test]
+fn a_tunnel_that_ends_before_a_literal() {
+    let Some(test) = Test::new("literal") else { return };
+    let tunnel = [&LOGIN[..], &["tunnel = perl tunnel.pl $PORT"]].concat();
+    let ours = test.run(
+        Path::new(env!("CARGO_BIN_EXE_git-imap-send")),
+        &tunnel,
+        &[],
+        &MESSAGE.repeat(2),
+        &[("APPEND", "refuse:close")],
+    );
+    // Like upstream after any other failure to send a message.
+    assert!(ours.contains("code Some(0)") && ours.matches("unexpected EOF").count() == 1, "{ours}");
+}
+
 #[test]
 fn through_a_tunnel() {
     let Some(test) = Test::new("tunnel") else { return };
-    let tunnel = [&LOGIN[..], &["tunnel = nc 127.0.0.1 $PORT"]].concat();
+    let tunnel = [&LOGIN[..], &["tunnel = perl tunnel.pl $PORT"]].concat();
     let sent = test.compare(&tunnel, &[], MESSAGE, &[]);
     assert!(sent.contains("code Some(0)") && sent.contains("Subject: [PATCH]"), "{sent}");
     test.compare(&tunnel, &["-v", "--draft"], &MESSAGE.repeat(3), &[]);
@@ -455,12 +492,12 @@ fn without_libcurl() {
     direct(&host, &[], &[("", starttls), ("STARTTLS", "$T NO never")]);
     direct(&host, &[], &[("", starttls), ("STARTTLS", "close")]);
     // no TLS where it is expected
-    direct(&imaps, &[], &[]);
+    direct(&imaps, &[], &[("rejected", "")]);
     for command in ["", "LOGIN", "EXAMINE", "APPEND", "LOGOUT"] {
         direct(&imaps, &[], &[("tls", &good), (command, "close")]);
     }
     // TLS through a tunnel
-    let tunnel = with(&LOGIN, "tunnel = nc 127.0.0.1 $PORT");
+    let tunnel = with(&LOGIN, "tunnel = perl tunnel.pl $PORT");
     direct(&with(&tunnel, "host = localhost"), &[], &answers);
     direct(&tunnel, &[], &answers);
 }

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::dir::{git_url_basename, strip_dir_trailing_slashes};
-use crate::path::normalize_path;
+use crate::path::normalize_path_in_place;
 use crate::pathspec::PATHSPEC_PREFER_CWD;
 use crate::refs::repo_resolve_gitlink_ref;
 use crate::run_command::pipe_command;
@@ -227,7 +227,7 @@ pub(super) fn module_add(mut args: Args, prefix: Prefix, _repo: &'static Reposit
     };
     let ref_storage_format = parse_ref_storage_format(ref_storage_format.take());
     let object_storage_format = parse_object_storage_format(object_storage_format.take());
-    let sm_path = below_prefix(sm_path.map_or_else(|| git_url_basename(repo_url, false, false), Clone::clone));
+    let mut sm_path = below_prefix(sm_path.map_or_else(|| git_url_basename(repo_url, false, false), Clone::clone));
 
     let realrepo = if url_is_relative(repo_url) {
         if prefix.is_some() {
@@ -243,7 +243,7 @@ pub(super) fn module_add(mut args: Args, prefix: Prefix, _repo: &'static Reposit
 
     // normalize path:
     // multiple //; leading ./; /./; /../;
-    let mut sm_path = normalize_path(&sm_path).unwrap_or(sm_path);
+    normalize_path_in_place(&mut sm_path);
     strip_dir_trailing_slashes(&mut sm_path);
     validate_submodule_path_or_die(&sm_path);
 

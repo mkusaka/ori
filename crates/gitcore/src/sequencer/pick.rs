@@ -263,10 +263,8 @@ pub(super) fn flush_rewritten_pending() {
         && let Some(newoid) = repo_get_oid(the_repository(), b"HEAD")
         && let Some(mut out) = fopen_write_or_warn(&rebase_path_rewritten_list(), true)
     {
-        let lines = until_nul(&buf);
-        let lines = lines.strip_suffix(b"\n").unwrap_or(lines);
-        for line in lines.split(|&c| c == b'\n') {
-            out.printf(format_args!("{} {}\n", b(line), newoid));
+        for line in until_nul(&buf).split_inclusive(|&c| c == b'\n') {
+            out.printf(format_args!("{} {}\n", b(line.strip_suffix(b"\n").unwrap_or(line)), newoid));
         }
         out.close();
         unlink(&pending);

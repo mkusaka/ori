@@ -111,13 +111,13 @@ pub fn cmd_fetch_pack(argv: Vec<Vec<u8>>, _prefix: Option<&'static [u8]>, repo: 
             // in stateless RPC mode we use pkt-line to read from stdin, until we get a
             // flush packet
             while let Some(line) = packet_read_line(0) {
-                sought.push(sought_entry(&line));
+                sought.push(sought_entry(strbuf::until_nul(&line)));
             }
         } else {
             // read from stdin one ref per line, until EOF
             let mut line = Vec::new();
             while strbuf::getline_lf(&mut line, &mut stdin()) {
-                sought.push(sought_entry(&line));
+                sought.push(sought_entry(strbuf::until_nul(&line)));
             }
         }
     }

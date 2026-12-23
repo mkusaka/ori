@@ -12,7 +12,7 @@ use crate::commit::{RevSortOrder, list_insert, list_iter, lookup_commit_or_die, 
 use crate::commit_graph::{disable_commit_graph, generation_numbers_enabled};
 use crate::commit_reach::repo_get_merge_bases;
 use crate::config::repo_config;
-use crate::cstdlib::{strtol_i, strtoumax as strtoul};
+use crate::cstdlib::{c_str, strtol_i, strtoumax as strtoul};
 use crate::date::{DateModeType, Timestamp, approxidate, parse_date_format};
 use crate::diff::{
     DIFF_FORMAT_NAME, DIFF_FORMAT_NAME_STATUS, DIFF_FORMAT_NO_OUTPUT, DIFF_FORMAT_PATCH, DIFF_FORMAT_RAW,
@@ -1100,32 +1100,33 @@ impl RevInfo {
                 break;
             }
 
+            let line = c_str(&line);
             if line == b"--" {
                 seen_dashdash = true;
                 break;
             }
 
-            if !seen_end_of_options && line[0] == b'-' {
+            if !seen_end_of_options && line.starts_with(b"-") {
                 if line == b"--end-of-options" {
                     seen_end_of_options = true;
                     continue;
                 }
 
-                if self.handle_revision_pseudo_opt(std::slice::from_ref(&line), &mut flags) > 0 {
+                if self.handle_revision_pseudo_opt(&[line.to_vec()], &mut flags) > 0 {
                     continue;
                 }
 
-                die!("invalid option '{}' in --stdin mode", b(&line));
+                die!("invalid option '{}' in --stdin mode", b(line));
             }
 
-            if !self.handle_revision_arg(&line, flags, REVARG_CANNOT_BE_FILENAME) {
-                die!(raw "bad revision '{}'", b(&line));
+            if !self.handle_revision_arg(line, flags, REVARG_CANNOT_BE_FILENAME) {
+                die!(raw "bad revision '{}'", b(line));
             }
         }
         if seen_dashdash {
             // `read_pathspec_from_stdin()`
             while getline(&mut line, &mut stdin()) {
-                prune.push(line.clone());
+                prune.push(c_str(&line).to_vec());
             }
         }
 

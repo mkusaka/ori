@@ -882,7 +882,10 @@ impl ReftableRefStore {
                 iter.iter = it;
                 iter.seek(prefix, REF_ITERATOR_SEEK_SET_PREFIX);
             }
-            Err(e) => iter.state = Err(e),
+            Err(e) => {
+                iter.iter = RecordIterator::failed(e);
+                iter.state = Err(e);
+            }
         }
         iter
     }
@@ -1037,9 +1040,9 @@ impl ReftableRefStore {
         let mut iter = self.ref_iterator_for_stack(refs, backend, b"", &[], 0);
         let mut ref_ = RefRecord::default();
         loop {
-            // C does not look at the state, and misses that it cannot read the
-            // first record.
-            match iter.state.and_then(|_| iter.iter.next_ref(&mut ref_)) {
+            // This does not look at the state, so it misses the tables from the
+            // one on whose first record cannot be read.
+            match iter.iter.next_ref(&mut ref_) {
                 Ok(true) => {}
                 Ok(false) => return if errors != 0 { -1 } else { 0 },
                 Err(_) => {
