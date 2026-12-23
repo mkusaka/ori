@@ -8,6 +8,7 @@ while [ $i -lt 30 ]; do
 	{ seq 1 60; echo $i; } >d$((i % 7))/e$((i % 5))/f$i; { seq 1 40; echo $((i * 7)); } >g; ln -s t$i d$((i % 7))/l$i
 	git add . && git commit -q -m $i && git update-ref refs/remotes/r$((i % 11))/b$i HEAD && git branch t$i
 done
+git checkout -q -b side t10; git commit -q --allow-empty -m other; git cherry-pick t11 t12 t13 t14 t15 t16 t17 t18 >/dev/null; git checkout -q main
 git clone -q --no-local --filter=blob:none --no-checkout . ../partial
 git -C ../partial config maintenance.auto false; git -C ../partial config pack.threads 1
 # Local objects that objects of the promisor remote refer to

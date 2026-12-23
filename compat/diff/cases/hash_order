@@ -4,18 +4,17 @@ git -c pack.island='refs/remotes/(r[0-9]+)/' -c pack.islandCore=r3 repack -q -a 
 git -c pack.island='refs/remotes/r([0-9]+)/b' -c pack.island='refs/heads/(t)' -c repack.writeBitmaps=true repack -q -a -d -f --delta-islands
 git -C ../local fetch -q; git -C ../local cat-file --batch-all-objects --batch-check --unordered
 cd ../partial; GIT_TRACE_BARE=1 GIT_TRACE_PACKET=1 git grep -c 7 main 2>&1 | grep -v 'packet: *upload-pack\|agent='
-cd ../partial; GIT_TRACE_BARE=1 GIT_TRACE_PACKET=1 git cherry t2 t29 2>&1 | grep -v 'packet: *upload-pack\|agent='
-cd ../partial; GIT_TRACE_BARE=1 GIT_TRACE_PACKET=1 git -c core.warnAmbiguousRefs=false log --oneline --cherry-pick t2...t5 2>&1 | grep -v 'packet: *upload-pack\|agent='
+cd ../partial; GIT_TRACE_BARE=1 GIT_TRACE_PACKET=1 git cherry origin/side origin/main 2>&1 | grep -v 'packet: *upload-pack\|agent='
+cd ../partial; GIT_TRACE_BARE=1 GIT_TRACE_PACKET=1 git -c core.warnAmbiguousRefs=false log --oneline --cherry-pick origin/side...origin/main 2>&1 | grep -v 'packet: *upload-pack\|agent='
 git -C ../compat gc -q
 git -C ../compat repack -q -a -d; cat ../compat/.git/objects/loose-object-idx
-git -C ../compat prune-packed; echo x >../compat/x; git -C ../compat add x; cat ../compat/.git/objects/loose-object-idx
-git clone -q . ../c; for i in $(seq 1 29); do git update-ref refs/heads/t$i t30; done; cd ../c; git fetch -q --negotiate-only --negotiation-tip='refs/remotes/origin/*'
+cd ../compat; for i in $(seq 1 40); do echo $i >x$i; done; git -c core.fsync=loose-object -c core.fsyncMethod=batch add .; cat .git/objects/loose-object-idx
 git clone -q . ../c; cd ../c; git fetch --negotiate-only --negotiation-tip=refs/remotes/origin/t3 --negotiation-tip=refs/remotes/origin/t9 --negotiation-tip=refs/remotes/origin/t20 --negotiation-tip=refs/remotes/origin/t21
 git rev-list --objects --filter=blob:none --filter-print-omitted main
 git rev-list --objects --filter=tree:2 --filter-print-omitted main ^t5
 git rev-list --objects --filter=combine:blob:none+tree:3 --filter-print-omitted main
-git rev-list --objects --filter=combine:blob:none+combine:tree%253A3%252Bblob:limit=100 --filter-print-omitted main
+git rev-list --objects --filter=combine:blob:none+combine:tree:3%2Bblob:limit=100 --filter-print-omitted main
 printf 'main\n^t20\n' | git pack-objects -q --revs --thin --sparse --stdout | git index-pack --stdin --fix-thin
 printf 'main\n^t20\n^t7\n' | git pack-objects -q --revs --thin --path-walk --stdout | wc -c
-git -c hook.pre-commit.event=pre-commit -c hook.pre-commit.command=true -c hook.pre-commit.jobs=2 -c hook.post-commit.event=pre-commit -c hook.post-commit.command=true -c hook.post-commit.jobs=2 -c hook.pre-push.event=pre-commit -c hook.pre-push.command=true -c hook.pre-push.jobs=2 -c hook.commit-msg.event=pre-commit -c hook.commit-msg.command=true -c hook.commit-msg.jobs=2 -c hook.update.event=pre-commit -c hook.update.command=true -c hook.update.jobs=2 -c hook.post-update.event=pre-commit -c hook.post-update.command=true -c hook.post-update.jobs=2 -c hook.pre-receive.event=pre-commit -c hook.pre-receive.command=true -c hook.pre-receive.jobs=2 -c hook.post-receive.event=pre-commit -c hook.post-receive.command=true -c hook.post-receive.jobs=2 -c hook.reference-transaction.event=pre-commit -c hook.reference-transaction.command=true -c hook.reference-transaction.jobs=2 -c hook.pre-rebase.event=pre-commit -c hook.pre-rebase.command=true -c hook.pre-rebase.jobs=2 -c hook.post-merge.event=pre-commit -c hook.post-merge.command=true -c hook.post-merge.jobs=2 -c hook.post-checkout.event=pre-commit -c hook.post-checkout.command=true -c hook.post-checkout.jobs=2 hook list pre-commit
-git $(for i in $(seq 1 20); do echo "-c hook.h$i.event=e$i"; done) hook list e3
+git $(for i in $(seq 1 20); do echo "-c hook.h$i.event=e$i -c hook.h$i.jobs=2 -c hook.h$i.command=true"; done) hook list --allow-unknown-hook-name e3
+git $(for i in $(seq 1 20); do echo "-c hook.h$i.event=e$i"; done) hook list --allow-unknown-hook-name e3
