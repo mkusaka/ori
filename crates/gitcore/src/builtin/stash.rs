@@ -1,7 +1,7 @@
 //! `git stash`. Ported from builtin/stash.c and stash.h.
 
 use crate::abspath::absolute_path;
-use crate::add_patch::{AddPMode, InteractiveOptions, run_add_p};
+use crate::add_patch::{AddPMode, InteractiveOptions, run_add_p, with_index_file};
 use crate::alloc::CommitRef;
 use crate::cache_entry::CE_SKIP_WORKTREE;
 use crate::commit::{
@@ -58,7 +58,7 @@ use crate::unpack_trees::{
     UnpackReset, UnpackTreesOptions, oneway_merge, stash_worktree_untracked_merge, unpack_trees,
 };
 use crate::usage::b;
-use crate::wrapper::{close, getenv, git_mkstemps_mode, lstat, rename, setenv, unsetenv};
+use crate::wrapper::{close, git_mkstemps_mode, lstat, rename};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -899,7 +899,6 @@ fn stash_patch_1(
     quiet: bool,
     interactive_opts: &InteractiveOptions,
 ) -> Result<(ObjectId, Vec<u8>), NotCreated> {
-    const INDEX_ENVIRONMENT: &str = "GIT_INDEX_FILE";
     let r = the_repository();
     let head_tree = lookup_commit(r, b_commit)
         .filter(|commit| commit.parse(r) == 0)
@@ -911,17 +910,8 @@ fn stash_patch_1(
     }
 
     // Find out what the user wants.
-    let old_repo_index_file = r.index_file.replace(Some(stash_index_path()));
-    let old_index_env = getenv(INDEX_ENVIRONMENT);
-    setenv(INDEX_ENVIRONMENT, stash_index_path());
-
-    let failed = run_add_p(r, AddPMode::Stash, interactive_opts, None, ps, 0) != 0;
-
-    r.index_file.set(old_repo_index_file);
-    match old_index_env {
-        Some(old) if !old.is_empty() => setenv(INDEX_ENVIRONMENT, &old),
-        _ => unsetenv(INDEX_ENVIRONMENT),
-    }
+    let failed =
+        with_index_file(r, stash_index_path(), || run_add_p(r, AddPMode::Stash, interactive_opts, None, ps, 0) != 0);
 
     // State of the working tree.
     let w_tree = write_stash_index_as_tree().ok_or(NotCreated::Error)?;

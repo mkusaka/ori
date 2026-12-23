@@ -1,6 +1,8 @@
 //! `git add`. Ported from builtin/add.c, which carries the notice "Copyright
 //! (C) 2006 Linus Torvalds".
 
+use crate::add_interactive::run_add_i;
+use crate::add_patch::{AddPMode, InteractiveOptions, run_add_p};
 use crate::advice::{Advice, advise_on_updating_sparse_paths};
 use crate::apply::{APPLY_OPT_RECOUNT, ApplyState};
 use crate::color::{GitColorbool, git_color_config};
@@ -182,6 +184,23 @@ fn refresh(index: &IndexState, verbose: bool, pathspec: &Pathspec) -> bool {
     true
 }
 
+pub fn interactive_add(
+    repo: &'static Repository,
+    args: &[Vec<u8>],
+    prefix: Option<&[u8]>,
+    patch: bool,
+    interactive_opts: &InteractiveOptions,
+) -> i32 {
+    let flags = PATHSPEC_PREFER_FULL | PATHSPEC_SYMLINK_LEADING_PATH | PATHSPEC_PREFIX_ORIGIN;
+    let pathspec = parse_pathspec(0, flags, prefix, args);
+    let ret = if patch {
+        run_add_p(repo, AddPMode::Add, interactive_opts, None, &pathspec, 0)
+    } else {
+        run_add_i(repo, &pathspec, interactive_opts)
+    };
+    i32::from(ret != 0)
+}
+
 fn edit_patch(repo: &'static Repository, args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>) -> i32 {
     let file = repo_git_path(repo, "ADD_EDIT.patch");
 
@@ -334,7 +353,12 @@ pub fn cmd_add(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Opt
         if pathspec_from_file.is_some() {
             die!("options '{}' and '{}' cannot be used together", "--pathspec-from-file", "--interactive/--patch");
         }
-        die!("not ported: git add --interactive and --patch");
+        let opts = InteractiveOptions {
+            context: context.get(),
+            interhunkcontext: interhunkcontext.get(),
+            auto_advance: auto_advance.get(),
+        };
+        return interactive_add(repo, &args[1..], prefix, patch_interactive.get(), &opts);
     }
     for (given, name) in [
         (context.get() != -1, "--unified"),
