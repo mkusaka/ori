@@ -1,0 +1,11 @@
+{
+ "git get-tar-commit-id </dev/null": {
+  "differs": [
+   "stderr"
+  ],
+  "upstream status": 128,
+  "status": 128,
+  "stdout": "",
+  "stderr": "fatal: recorded\n"
+ }
+}

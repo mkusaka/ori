@@ -1,0 +1,5 @@
+git init -q -b main .
+git config maintenance.auto false
+echo 1 >file; mkdir dir; echo 2 >dir/two; chmod +x file
+git add -A; git commit -q -m one
+echo 3 >>file; echo new >new
