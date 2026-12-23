@@ -151,7 +151,7 @@ echo "remote-object-info . HEAD" | git cat-file --batch-command
 echo "remote-object-info 'open $(cat blob)" | git cat-file --batch-command
 echo "remote-object-info . $(cat blob) $(printf '%010000d' 1)" | git cat-file --batch-command
 echo "remote-object-info ./missing $(cat blob)" | git cat-file --batch-command
-echo "remote-object-info . $(cat blob)" | git -c protocol.version=0 cat-file --batch-command
+{ echo "remote-object-info . $(cat blob)" | git -c protocol.version=0 cat-file --batch-command; echo $?; } 2>&1 | grep -v 'the remote end hung up'
 echo "remote-object-info . $(cat blob)" | git cat-file --batch-command
 git bundle create -q ../b HEAD && echo "remote-object-info ../b $(cat blob)" | git cat-file --batch-command
 (printf 'remote-object-info .'; yes ' a' | head -10001 | tr -d '\n') | git cat-file --batch-command
