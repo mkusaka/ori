@@ -6,6 +6,7 @@
 #   lane.sh reference                 run its tests: all lanes, and once traced
 #   lane.sh manifest                  write compat/manifest/linux.tsv from that
 #   lane.sh build                     build and install the commit HEAD of ori
+#   lane.sh nextest [<argument>...]   the tests of the crates, after build
 #   lane.sh diff [<argument>...]      compat/diff/run.py
 #   lane.sh test <lane> [<glob>...]   the official tests with ori
 #   lane.sh copy <directory>          copy the records of all runs out
@@ -30,6 +31,8 @@ root=$(cd "$here/../.." && pwd)
 src=${ORI_GIT_SRC:-$HOME/src/github.com/git/git}
 jobs=${JOBS:-3}
 image=ori-linux:$tag
+nextest=https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.101/cargo-nextest-0.9.101-aarch64-unknown-linux-gnu.tar.gz
+nextest_sha256=24ec2bafd6c4da1ce17d9821cca0ddf675eca482f193ec70e3b66eb2311e0c6b
 rev=$(git -C "$root" rev-parse --verify "${ORI_REV:-HEAD}^{commit}")
 
 die () { echo >&2 "$*"; exit 1; }
@@ -121,6 +124,18 @@ build)
 		cargo build --release --offline --locked -j"$JOBS"
 		PO_DIR=.work/upstream/po sh compat/install.sh target/release .work/ori-install
 		.work/ori-install/bin/git version'
+	;;
+nextest)
+	in_container bridge '
+		test ! -x /cargo/bin/cargo-nextest || exit 0
+		mkdir -p /cargo/bin && cd /cargo/bin
+		python3 -c "import sys, urllib.request as u; u.urlretrieve(sys.argv[1], \"nextest.tar.gz\")" "$1"
+		echo "$2  nextest.tar.gz" | sha256sum -c
+		tar -xzf nextest.tar.gz cargo-nextest
+		rm nextest.tar.gz' "$nextest" "$nextest_sha256"
+	in_container none '
+		export PCRE2_SYS_STATIC=0 PATH="/cargo/bin:$PATH"
+		cargo nextest run --workspace --offline --locked --no-fail-fast --build-jobs "$JOBS" --test-threads "$JOBS" "$@"' "$@"
 	;;
 diff)
 	in_container none 'python3 compat/diff/run.py --jobs "$JOBS" "$@"' "$@"
