@@ -58,7 +58,7 @@ fn now() -> (u64, u64) {
     (us_now, tr2_tls::absolute_elapsed(us_now))
 }
 
-fn repo_id(repo: Option<&Repository>) -> Option<i32> {
+pub fn repo_id(repo: Option<&Repository>) -> Option<i32> {
     repo.map(|r| r.trace2_repo_id.load(Relaxed))
 }
 
