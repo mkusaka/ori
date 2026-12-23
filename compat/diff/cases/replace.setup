@@ -1,0 +1,17 @@
+. "$CASES/objects.setup"
+more () {
+	{
+		git cat-file commit HEAD | sed '/^$/,$d'
+		printf 'gpgsig -----BEGIN PGP SIGNATURE-----\n \n fake\n -----END PGP SIGNATURE-----\n\nsigned\n'
+	} >sig
+	git tag signed $(git hash-object -t commit -w sig)
+	{
+		git cat-file commit HEAD | sed '/^$/,$d'
+		echo "mergetag $(sed -n 1p tagtext)"
+		sed -e 1d -e 's/^/ /' tagtext
+		printf '\nmerge of a tag\n'
+	} >mt
+	git tag tagmerge $(git hash-object -t commit -w mt)
+}
+more
+(cd s256 && more)

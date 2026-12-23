@@ -9,6 +9,7 @@ use crate::cstdlib::c_str;
 use crate::hash::HashAlgo;
 use crate::hex::hexval;
 use crate::run_command::{check_pipe, in_async};
+use crate::sideband::{SidebandType, demultiplex_sideband};
 use crate::stdio::Stream;
 use crate::strbuf::addf;
 use crate::trace::TraceKey;
@@ -440,26 +441,6 @@ pub fn read_packetized_to_strbuf(fd_in: i32, sb_out: &mut Vec<u8>, options: u32)
     }
 }
 
-/// `enum sideband_type`
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SidebandType {
-    ProtocolError = -2,
-    RemoteError = -1,
-    Flush = 0,
-    Primary = 1,
-}
-
-/// Placeholder until sideband.c is ported.
-fn demultiplex_sideband(
-    _me: &str,
-    _status: PacketReadStatus,
-    _buf: &[u8],
-    _die_on_error: bool,
-    _scratch: &mut Vec<u8>,
-) -> Option<SidebandType> {
-    die!("not ported: demultiplex_sideband()");
-}
-
 /// Receives a multiplexed stream over the git native protocol, writing the
 /// primary band to `out`.
 pub fn recv_sideband(me: &str, in_stream: i32, out: i32) -> SidebandType {
@@ -548,6 +529,11 @@ impl<'a> PacketReader<'a> {
                 return self.status;
             }
         }
+    }
+
+    /// Whether [`Self::peek`] read a line that was not consumed yet.
+    pub fn line_peeked(&self) -> bool {
+        self.line_peeked
     }
 
     /// `packet_reader_peek()`: the next read returns the same packet.
