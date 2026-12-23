@@ -92,6 +92,7 @@ Changes of cases that had shown a difference:
 | Timeouts, bail-outs, scripts that fail without a failed test, known breakages without a result, tests unknown to upstream | Were not shown. Now "problem" lines. In cand3: t1092 timed out in every lane, t1517 has 31 known breakages without a result | report |
 | Classes "environment", "display" | Narrow, listed test by test in `differences.tsv` | report |
 | `--update` | Replaces results; now listed as "again" | - |
+| A machine without processes left (24 December, 05:09 to 05:22) | Not noticed: tests that expect a failure pass, two sides fail alike. `compat/exhaustion.py` records the number; scripts that ran at more than 80 % of a limit, or without a record, are now a "problem". Runs made before have no record and so get one, too | report: 7 cases |
 | Matching by title and occurrence | Sound | "one of two tests with the same title fails" |
 | Skipped with upstream too | GPG 321, GPG2 95, GPGSM 33, TTY 132 tests are not evaluated. 86 commands in a terminal by hand: no difference that upstream alone does not show | - |
 | Templates and Perl modules are upstream's in all lanes | ori's own are not tested by the suite; compared by hand: equal but for paths; `Git/SVN` is missing | - |
@@ -264,5 +265,7 @@ at those that a rule explains, finds that not all are marks, and returns nothing
   completely, 399 lines of 14 case files, 169 with mixed servers, and all changed lines.
 * The Rust tests were read and compiled, not run. `compat/faults`: only `--controls` and the
   signals to the group were run.
+* `compat/exhaustion.py` was run on macOS only. `compat/state`, `compat/faults` and `compat/interop` do not
+  use it by themselves, and `compat/manifest/generate.py` does not ask for it in the runs of upstream.
 * Windows was not looked at.
 * `b5494e7` (`pack.threads=1`) was not measured.

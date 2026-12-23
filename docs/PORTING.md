@@ -182,6 +182,10 @@ failure does not count as passing because of such an error.
   conversations that are cut or damaged, and upstream's scripts with such pairs. It records the
   commit and the hashes of the binaries, and goes on after an interruption.
 * `compat/harness/report.py` ends with 1 if there is anything to look at.
+* `compat/exhaustion.py FILE -- COMMAND` records whether the machine had processes left while the
+  command ran, and fails if not: two sides that cannot fork are equal. A final run of a comparison or of
+  the Rust tests needs it, such as `compat/exhaustion.py .work/runs/nextest -- cargo nextest run`.
+  `compat/harness/run.py` does the same by itself, and `report.py` lists the scripts concerned.
 * `compat/audit/controls/run.py` shows which mistakes the harnesses find; run
   it after a change of a harness. See `docs/harness-audit.md`.
 * `compat/interop/interop.py` changes repositories with both implementations in
