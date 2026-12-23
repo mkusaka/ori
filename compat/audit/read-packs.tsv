@@ -17,10 +17,10 @@ builtin/gc.c	process_log_file	file	commit_lock_file(&log_lock)	2	unread
 builtin/gc.c	process_log_file	file	unlink(path)	1	unread	
 builtin/gc.c	process_log_file	file	rollback_lock_file(&log_lock)	1	unread	
 builtin/gc.c	gc_config_is_timestamp_never	error	die(_("failed to parse '%s' value '%s'"), var, value)	1	unread	
-builtin/gc.c	maintenance_task_pack_refs	start	run_command(&cmd)	1	unread	
-builtin/gc.c	maintenance_task_reflog_expire	start	run_command(&cmd)	1	unread	
-builtin/gc.c	maintenance_task_worktree_prune	start	run_command(&prune_worktrees_cmd)	1	unread	
-builtin/gc.c	maintenance_task_rerere_gc	start	run_command(&rerere_cmd)	1	unread	
+builtin/gc.c	maintenance_task_pack_refs	start	run_command(&cmd)	1	same	
+builtin/gc.c	maintenance_task_reflog_expire	start	run_command(&cmd)	1	same	
+builtin/gc.c	maintenance_task_worktree_prune	start	run_command(&prune_worktrees_cmd)	1	same	
+builtin/gc.c	maintenance_task_rerere_gc	start	run_command(&rerere_cmd)	1	same	
 builtin/gc.c	lock_repo_for_gc	file	hold_lock_file_for_update(&lock, pidfile_path, LOCK_DIE_ON_ERROR)	1	unread	
 builtin/gc.c	lock_repo_for_gc	file	rollback_lock_file(&lock)	1	unread	
 builtin/gc.c	lock_repo_for_gc	file	commit_lock_file(&lock)	1	unread	
@@ -33,10 +33,10 @@ builtin/gc.c	gc_foreground_tasks	error	error(FAILED_RUN, "reflog")	1	unread
 builtin/gc.c	cmd_gc	error	die(_("failed to parse gc.logExpiry value %s"), cfg.gc_log_expire)	1	unread	
 builtin/gc.c	cmd_gc	error	usage_with_options(builtin_gc_usage, builtin_gc_options)	1	unread	
 builtin/gc.c	cmd_gc	error	die(_("failed to parse prune expiry value %s"), cfg.prune_expire)	1	unread	
-builtin/gc.c	cmd_gc	start	run_hooks(the_repository, "pre-auto-gc")	1	unread	
+builtin/gc.c	cmd_gc	start	run_hooks(the_repository, "pre-auto-gc")	1	same	
 builtin/gc.c	cmd_gc	error	die(NULL)	1	unread	
 builtin/gc.c	cmd_gc	file	delete_tempfile(&pidfile)	1	unread	
-builtin/gc.c	cmd_gc	start	daemonize()	1	unread	
+builtin/gc.c	cmd_gc	start	daemonize()	1	same	
 builtin/gc.c	cmd_gc	error	die(_("gc is already running on machine '%s' pid %"PRIuMAX" (use --force if not)"), name, (uintmax_t)pid)	1	unread	
 builtin/gc.c	cmd_gc	file	hold_lock_file_for_update(&log_lock, path, LOCK_DIE_ON_ERROR)	1	unread	
 builtin/gc.c	cmd_gc	error	die(FAILED_RUN, "worktree")	1	unread	
@@ -45,28 +45,28 @@ builtin/gc.c	cmd_gc	error	die(NULL)	2	unread
 builtin/gc.c	cmd_gc	file	unlink(path)	1	unread	
 builtin/gc.c	maintenance_opt_schedule	error	die(_("--no-schedule is not allowed"))	1	unread	
 builtin/gc.c	maintenance_opt_schedule	error	die(_("unrecognized --schedule argument '%s'"), arg)	1	unread	
-builtin/gc.c	run_write_commit_graph	start	run_command(&child)	1	unread	
+builtin/gc.c	run_write_commit_graph	start	run_command(&child)	1	same	
 builtin/gc.c	maintenance_task_commit_graph	error	error(_("failed to write commit-graph"))	1	unread	
-builtin/gc.c	fetch_remote	start	run_command(&child)	1	unread	
+builtin/gc.c	fetch_remote	start	run_command(&child)	1	same	
 builtin/gc.c	maintenance_task_prefetch	error	error(_("failed to prefetch remotes"))	1	unread	
-builtin/gc.c	maintenance_task_gc_background	start	run_command(&child)	1	unread	
-builtin/gc.c	prune_packed	start	run_command(&child)	1	unread	
-builtin/gc.c	pack_loose	start	start_command(&pack_proc)	1	unread	
+builtin/gc.c	maintenance_task_gc_background	start	run_command(&child)	1	same	
+builtin/gc.c	prune_packed	start	run_command(&child)	1	same	
+builtin/gc.c	pack_loose	start	start_command(&pack_proc)	1	same	
 builtin/gc.c	pack_loose	error	error(_("failed to start 'git pack-objects' process"))	1	unread	
-builtin/gc.c	pack_loose	start	finish_command(&pack_proc)	1	unread	
+builtin/gc.c	pack_loose	start	finish_command(&pack_proc)	1	same	
 builtin/gc.c	pack_loose	error	error(_("failed to finish 'git pack-objects' process"))	1	unread	
-builtin/gc.c	multi_pack_index_write	start	run_command(&child)	1	unread	
+builtin/gc.c	multi_pack_index_write	start	run_command(&child)	1	same	
 builtin/gc.c	multi_pack_index_write	error	error(_("failed to write multi-pack-index"))	1	unread	
-builtin/gc.c	multi_pack_index_expire	start	run_command(&child)	1	unread	
+builtin/gc.c	multi_pack_index_expire	start	run_command(&child)	1	same	
 builtin/gc.c	multi_pack_index_expire	error	error(_("'git multi-pack-index expire' failed"))	1	unread	
-builtin/gc.c	multi_pack_index_repack	start	run_command(&child)	1	unread	
+builtin/gc.c	multi_pack_index_repack	start	run_command(&child)	1	same	
 builtin/gc.c	multi_pack_index_repack	error	error(_("'git multi-pack-index repack' failed"))	1	unread	
 builtin/gc.c	maintenance_task_incremental_repack	error	warning(_("skipping incremental-repack task because core.multiPackIndex is disabled"))	1	unread	
-builtin/gc.c	maybe_run_task	start	run_hooks(repo, "pre-auto-gc")	1	unread	
+builtin/gc.c	maybe_run_task	start	run_hooks(repo, "pre-auto-gc")	1	same	
 builtin/gc.c	maybe_run_task	error	error(_("task '%s' failed"), task->name)	1	unread	
 builtin/gc.c	maintenance_run_tasks	file	repo_hold_lock_file_for_update(r, &lk, lock_path, LOCK_NO_DEREF)	1	unread	
 builtin/gc.c	maintenance_run_tasks	error	warning(_("lock file '%s' exists, skipping maintenance"), lock_path)	1	unread	
-builtin/gc.c	maintenance_run_tasks	start	daemonize()	1	unread	
+builtin/gc.c	maintenance_run_tasks	start	daemonize()	1	same	
 builtin/gc.c	maintenance_run_tasks	file	rollback_lock_file(&lk)	1	unread	
 builtin/gc.c	parse_maintenance_strategy	error	die(_("unknown maintenance strategy: '%s'"), name)	1	unread	
 builtin/gc.c	task_option_parse	error	error(_("'%s' is not a valid task"), arg)	1	unread	
@@ -83,13 +83,13 @@ builtin/gc.c	maintenance_unregister	error	die(_("unable to unset '%s' value of '
 builtin/gc.c	maintenance_unregister	error	die(_("repository '%s' is not registered"), maintpath)	1	unread	
 builtin/gc.c	get_frequency	error	BUG("invalid schedule %d", schedule)	1	unread	
 builtin/gc.c	launchctl_service_filename	error	die(_("failed to expand path '%s'"), filename.buf)	1	unread	
-builtin/gc.c	launchctl_boot_plist	start	start_command(&child)	1	unread	
+builtin/gc.c	launchctl_boot_plist	start	start_command(&child)	1	same	
 builtin/gc.c	launchctl_boot_plist	error	die(_("failed to start launchctl"))	1	unread	
-builtin/gc.c	launchctl_boot_plist	start	finish_command(&child)	1	unread	
+builtin/gc.c	launchctl_boot_plist	start	finish_command(&child)	1	same	
 builtin/gc.c	launchctl_remove_plist	file	unlink(filename)	1	unread	
-builtin/gc.c	launchctl_list_contains_plist	start	start_command(&child)	1	unread	
+builtin/gc.c	launchctl_list_contains_plist	start	start_command(&child)	1	same	
 builtin/gc.c	launchctl_list_contains_plist	error	die(_("failed to start launchctl"))	1	unread	
-builtin/gc.c	launchctl_list_contains_plist	start	finish_command(&child)	1	unread	
+builtin/gc.c	launchctl_list_contains_plist	start	finish_command(&child)	1	same	
 builtin/gc.c	launchctl_schedule_plist	file	safe_create_leading_directories(the_repository, filename)	1	unread	
 builtin/gc.c	launchctl_schedule_plist	error	die(_("failed to create directories for '%s'"), filename)	1	unread	
 builtin/gc.c	launchctl_schedule_plist	file	hold_lock_file_for_update_timeout(&lk, filename, LOCK_DIE_ON_ERROR, lock_file_timeout_ms)	1	unread	
@@ -97,28 +97,28 @@ builtin/gc.c	launchctl_schedule_plist	file	rollback_lock_file(&lk)	1	unread
 builtin/gc.c	launchctl_schedule_plist	file	commit_lock_file(&lk)	1	unread	
 builtin/gc.c	launchctl_schedule_plist	error	die_errno(_("could not write '%s'"), filename)	1	unread	
 builtin/gc.c	launchctl_schedule_plist	error	die(_("failed to bootstrap service %s"), filename)	1	unread	
-builtin/gc.c	schtasks_remove_task	start	run_command(&child)	1	unread	
+builtin/gc.c	schtasks_remove_task	start	run_command(&child)	1	same	
 builtin/gc.c	schtasks_schedule_task	file	xmks_tempfile(tfilename.buf)	1	unread	
 builtin/gc.c	schtasks_schedule_task	error	die(_("failed to create temp xml file"))	1	unread	
-builtin/gc.c	schtasks_schedule_task	start	start_command(&child)	1	unread	
+builtin/gc.c	schtasks_schedule_task	start	start_command(&child)	1	same	
 builtin/gc.c	schtasks_schedule_task	error	die(_("failed to start schtasks"))	1	unread	
-builtin/gc.c	schtasks_schedule_task	start	finish_command(&child)	1	unread	
+builtin/gc.c	schtasks_schedule_task	start	finish_command(&child)	1	same	
 builtin/gc.c	schtasks_schedule_task	file	delete_tempfile(&tfile)	1	unread	
-builtin/gc.c	check_crontab_process	start	start_command(&child)	1	unread	
-builtin/gc.c	check_crontab_process	start	finish_command(&child)	1	unread	
-builtin/gc.c	crontab_update_schedule	start	start_command(&crontab_list)	1	unread	
+builtin/gc.c	check_crontab_process	start	start_command(&child)	1	same	
+builtin/gc.c	check_crontab_process	start	finish_command(&child)	1	same	
+builtin/gc.c	crontab_update_schedule	start	start_command(&crontab_list)	1	fixed	a NUL ends a line of the crontab
 builtin/gc.c	crontab_update_schedule	error	error(_("failed to run 'crontab -l'; your system might not support 'cron'"))	1	unread	
-builtin/gc.c	crontab_update_schedule	start	finish_command(&crontab_list)	1	unread	
+builtin/gc.c	crontab_update_schedule	start	finish_command(&crontab_list)	1	same	
 builtin/gc.c	crontab_update_schedule	file	mks_tempfile_t(".git_cron_edit_tmpXXXXXX")	1	unread	
 builtin/gc.c	crontab_update_schedule	error	error(_("failed to create crontab temporary file"))	1	unread	
 builtin/gc.c	crontab_update_schedule	error	error(_("failed to open temporary file"))	1	unread	
-builtin/gc.c	crontab_update_schedule	start	start_command(&crontab_edit)	1	unread	
+builtin/gc.c	crontab_update_schedule	start	start_command(&crontab_edit)	1	same	
 builtin/gc.c	crontab_update_schedule	error	error(_("failed to run 'crontab'; your system might not support 'cron'"))	1	unread	
-builtin/gc.c	crontab_update_schedule	start	finish_command(&crontab_edit)	1	unread	
+builtin/gc.c	crontab_update_schedule	start	finish_command(&crontab_edit)	1	same	
 builtin/gc.c	crontab_update_schedule	error	error(_("'crontab' died"))	1	unread	
 builtin/gc.c	crontab_update_schedule	file	delete_tempfile(&tmpedit)	1	unread	
-builtin/gc.c	real_is_systemd_timer_available	start	start_command(&child)	1	unread	
-builtin/gc.c	real_is_systemd_timer_available	start	finish_command(&child)	1	unread	
+builtin/gc.c	real_is_systemd_timer_available	start	start_command(&child)	1	same	
+builtin/gc.c	real_is_systemd_timer_available	start	finish_command(&child)	1	same	
 builtin/gc.c	systemd_timer_delete_timer_file	file	unlink(filename)	1	unread	
 builtin/gc.c	systemd_timer_delete_timer_file	error	error_errno(_("failed to delete '%s'"), filename)	1	unread	
 builtin/gc.c	systemd_timer_delete_service_template	file	unlink(filename)	1	unread	
@@ -132,9 +132,9 @@ builtin/gc.c	systemd_timer_write_service_template	file	safe_create_leading_direc
 builtin/gc.c	systemd_timer_write_service_template	error	error(_("failed to create directories for '%s'"), filename)	1	unread	
 builtin/gc.c	systemd_timer_write_service_template	error	error(_("failed to write to '%s'"), filename)	1	unread	
 builtin/gc.c	systemd_timer_write_service_template	error	error_errno(_("failed to flush '%s'"), filename)	1	unread	
-builtin/gc.c	systemd_timer_enable_unit	start	start_command(&child)	1	unread	
+builtin/gc.c	systemd_timer_enable_unit	start	start_command(&child)	1	same	
 builtin/gc.c	systemd_timer_enable_unit	error	error(_("failed to start systemctl"))	1	unread	
-builtin/gc.c	systemd_timer_enable_unit	start	finish_command(&child)	1	unread	
+builtin/gc.c	systemd_timer_enable_unit	start	finish_command(&child)	1	same	
 builtin/gc.c	systemd_timer_enable_unit	error	error(_("failed to run systemctl"))	1	unread	
 builtin/gc.c	systemd_timer_delete_stale_timer_templates	file	unlink(filename)	1	unread	
 builtin/gc.c	systemd_timer_delete_stale_timer_templates	error	warning(_("failed to delete '%s'"), filename)	1	unread	
@@ -211,11 +211,11 @@ builtin/index-pack.c	git_index_pack_config	error	die(_("invalid number of thread
 builtin/index-pack.c	git_index_pack_config	error	warning(_("no threads support, ignoring %s"), k)	1	unread	
 builtin/index-pack.c	read_idx_option	error	die(_("Cannot open existing pack file '%s'"), pack_name)	1	unread	
 builtin/index-pack.c	read_idx_option	error	die(_("Cannot open existing pack idx file for '%s'"), pack_name)	1	unread	
-builtin/index-pack.c	repack_local_links	start	start_command(&cmd)	1	unread	
+builtin/index-pack.c	repack_local_links	start	start_command(&cmd)	1	same	
 builtin/index-pack.c	repack_local_links	error	die(_("could not start pack-objects to repack local links"))	1	unread	
 builtin/index-pack.c	repack_local_links	error	die(_("failed to feed local object to pack-objects"))	1	unread	
 builtin/index-pack.c	repack_local_links	error	die(_("index-pack: Expecting full hex object ID lines only from pack-objects."))	1	unread	
-builtin/index-pack.c	repack_local_links	start	finish_command(&cmd)	1	unread	
+builtin/index-pack.c	repack_local_links	start	finish_command(&cmd)	1	same	
 builtin/index-pack.c	repack_local_links	error	die(_("could not finish pack-objects to repack local links"))	1	unread	
 builtin/index-pack.c	cmd_index_pack	error	die(_("Cannot come back to cwd"))	1	unread	
 builtin/index-pack.c	cmd_index_pack	error	usage(index_pack_usage)	1	unread	
@@ -427,7 +427,7 @@ builtin/repack.c	cmd_repack	error	die(_("invalid value for %s: %d"), "--midx-new
 builtin/repack.c	cmd_repack	file	xmks_tempfile(path.buf)	1	unread	
 builtin/repack.c	cmd_repack	error	die(_("options '%s' and '%s' cannot be used together"), "--geometric", "-A/-a")	1	unread	
 builtin/repack.c	cmd_repack	error	die(_("option '%s' can only be used along with '%s'"), "--filter-to", "--filter")	1	unread	
-builtin/repack.c	cmd_repack	start	start_command(&cmd)	1	unread	
+builtin/repack.c	cmd_repack	start	start_command(&cmd)	1	same	
 builtin/unpack-objects.c	add_object_buffer	error	die("object %s tried to add buffer twice!", oid_to_hex(&object->oid))	1	unread	
 builtin/unpack-objects.c	fill	error	die("cannot fill %d bytes", min)	1	unread	
 builtin/unpack-objects.c	fill	error	die("early EOF")	1	unread	
@@ -712,9 +712,9 @@ midx-write.c	expire_midx_packs	error	die(_("cannot expire packs from an incremen
 midx-write.c	expire_midx_packs	file	unlink_pack_path(pack_name, 0)	1	unread	
 midx-write.c	compare_by_mtime	error	return -1	1	unread	
 midx-write.c	midx_repack	error	die(_("cannot repack an incremental multi-pack-index"))	1	unread	
-midx-write.c	midx_repack	start	start_command(&cmd)	1	unread	
+midx-write.c	midx_repack	start	start_command(&cmd)	1	same	
 midx-write.c	midx_repack	error	error(_("could not start pack-objects"))	1	unread	
-midx-write.c	midx_repack	start	finish_command(&cmd)	1	unread	
+midx-write.c	midx_repack	start	finish_command(&cmd)	1	same	
 midx-write.c	midx_repack	error	error(_("could not finish pack-objects"))	1	unread	
 midx.c	midx_read_oid_fanout	error	error(_("multi-pack-index OID fanout is of the wrong size"))	1	unread	
 midx.c	midx_read_oid_fanout	error	error(_("oid fanout out of order: fanout[%d] = %"PRIx32" > %"PRIx32" = fanout[%d]"), i, oid_fanout1, oid_fanout2, i+1)	1	unread	
@@ -827,17 +827,17 @@ object-file.c	odb_transaction_files_commit	file	flush_batched_fsync(transaction-
 object-file.c	odb_transaction_files_commit	error	error(_("unable to lock packfiles"))	1	unread	
 object-file.c	odb_transaction_files_commit	error	error(_("unable to migrate temporary objects"))	1	unread	
 object-file.c	odb_transaction_files_write_pack	error	return -1	1	unread	
-object-file.c	odb_transaction_files_write_pack	start	run_command(&child)	1	unread	
+object-file.c	odb_transaction_files_write_pack	start	run_command(&child)	1	same	
 object-file.c	odb_transaction_files_write_pack	error	return -1	2	unread	
-object-file.c	odb_transaction_files_write_pack	start	start_command(&child)	1	unread	
+object-file.c	odb_transaction_files_write_pack	start	start_command(&child)	1	same	
 object-file.c	odb_transaction_files_write_pack	error	return -1	3	unread	
-object-file.c	odb_transaction_files_write_pack	start	finish_command(&child)	1	unread	
+object-file.c	odb_transaction_files_write_pack	start	finish_command(&child)	1	same	
 object-file.c	odb_transaction_files_finalize	file	delete_tempfile(&transaction->pack_lockfiles[i])	1	unread	
 object-file.c	odb_transaction_files_begin	error	error_errno(_("unable to create temporary object directory in %s"), source->path)	1	unread	
 odb.c	odb_mkstemp	file	safe_create_leading_directories(odb->repo, temp_filename->buf)	1	unread	
-odb.c	read_alternate_refs	start	start_command(&cmd)	1	unread	
+odb.c	read_alternate_refs	start	start_command(&cmd)	1	same	
 odb.c	read_alternate_refs	error	warning(_("invalid line while parsing alternate refs: %s"), line.buf)	1	unread	
-odb.c	read_alternate_refs	start	finish_command(&cmd)	1	unread	
+odb.c	read_alternate_refs	start	finish_command(&cmd)	1	same	
 odb.c	do_oid_object_info_extended	error	return -1	1	unread	
 odb.c	do_oid_object_info_extended	error	die(_("replacement %s not found for %s"), oid_to_hex(real), oid_to_hex(oid))	1	unread	
 odb.c	do_oid_object_info_extended	error	die("%s", corrupt_err.buf)	1	unread	
@@ -871,22 +871,22 @@ odb/source-files.c	add_alternate_recursively	error	error(_("%s: ignoring alterna
 odb/source-files.c	odb_source_files_read_object_stream	error	return -1	1	unread	
 odb/source-files.c	odb_source_files_optimize_required	error	BUG("unknown maintenance strategy '%d'", opts->strategy)	1	unread	
 odb/source-files.c	odb_source_files_optimize	error	die("unknown maintenance strategy '%d'", opts->strategy)	1	unread	
-odb/source-files.c	odb_source_files_optimize	start	run_command(&repack_cmd)	1	unread	
+odb/source-files.c	odb_source_files_optimize	start	run_command(&repack_cmd)	1	same	
 odb/source-files.c	odb_source_files_optimize	error	error("failed to run %s", repack_cmd.args.v[0])	1	unread	
-odb/source-files.c	odb_source_files_optimize	start	run_command(&prune_cmd)	1	unread	
+odb/source-files.c	odb_source_files_optimize	start	run_command(&prune_cmd)	1	same	
 odb/source-files.c	odb_source_files_optimize	error	error("failed to run %s", prune_cmd.args.v[0])	1	unread	
 odb/source-files.c	odb_source_files_optimize	error	warning(_("There are too many unreachable loose objects; run 'git prune' to remove them."))	1	unread	
-odb/source-files.c	odb_pack_generator_files_finish	start	finish_command(&generator->cp)	1	unread	
+odb/source-files.c	odb_pack_generator_files_finish	start	finish_command(&generator->cp)	1	same	
 odb/source-files.c	odb_pack_generator_files_finish	error	return -1	1	unread	
 odb/source-files.c	odb_pack_generator_files_finish	error	error(_("pack-objects died of signal %d"), ret-128)	1	unread	
 odb/source-files.c	odb_pack_generator_files_finish	error	return -1	2	unread	
 odb/source-files.c	odb_source_files_generate_pack	error	BUG("unknown progress option %d", opts->progress)	1	unread	
-odb/source-files.c	odb_source_files_generate_pack	start	start_command(cp)	1	unread	
+odb/source-files.c	odb_source_files_generate_pack	start	start_command(cp)	1	same	
 odb/source-files.c	odb_source_files_generate_pack	error	error(_("could not spawn pack-objects"))	1	unread	
 odb/source-files.c	odb_source_files_generate_pack	error	error(_("error writing to pack-objects"))	1	unread	
-odb/source-files.c	odb_source_files_generate_pack	start	finish_command(cp)	1	unread	
+odb/source-files.c	odb_source_files_generate_pack	start	finish_command(cp)	1	same	
 odb/source-files.c	odb_source_files_generate_pack	error	return -1	1	unread	
-odb/source-files.c	fsck_commit_graph	start	run_command(&commit_graph_verify)	1	unread	
+odb/source-files.c	fsck_commit_graph	start	run_command(&commit_graph_verify)	1	same	
 odb/source-files.c	fsck_commit_graph	error	return -1	1	unread	
 odb/source-inmemory.c	odb_source_inmemory_read_object_stream	error	return -1	1	unread	
 odb/source-inmemory.c	odb_source_inmemory_write_object_stream	error	error("failed to read object stream")	1	unread	
@@ -950,7 +950,7 @@ odb/source-packed.c	sort_pack	error	return -1	1	unread
 odb/source-packed.c	odb_source_packed_close	error	BUG("want to close pack marked 'do-not-close'")	1	unread	
 odb/source-packed.c	verify_reverse_indices	error	error(_("unable to load rev-index for pack '%s'"), e->pack->pack_name)	1	unread	
 odb/source-packed.c	verify_reverse_indices	error	error(_("invalid rev-index for pack '%s'"), e->pack->pack_name)	1	unread	
-odb/source-packed.c	verify_midx	start	run_command(&midx_verify)	1	unread	
+odb/source-packed.c	verify_midx	start	run_command(&midx_verify)	1	same	
 odb/source-packed.c	verify_midx	error	return -1	1	unread	
 odb/source.c	odb_source_type_to_name	error	BUG("name missing in `odb_source_names_by_type` for '%d'", type)	1	unread	
 odb/source.c	odb_source_new	error	BUG("unknown object storage format")	1	unread	
@@ -1313,21 +1313,21 @@ refs.c	get_main_ref_store	error	BUG("initialization of main ref store is recursi
 refs.c	register_ref_store_map	error	BUG("%s ref_store '%s' initialized twice", type, name)	1	unread	
 refs.c	refs_update_symref_extended	error	error("%s", err.buf)	1	unread	
 refs.c	ref_update_reject_duplicates	error	BUG("ref_update_reject_duplicates() received unsorted list")	1	unread	
-refs.c	run_transaction_hook	start	run_hooks_opt(transaction->ref_store->repo, "reference-transaction", &opt)	1	unread	
+refs.c	run_transaction_hook	start	run_hooks_opt(transaction->ref_store->repo, "reference-transaction", &opt)	1	same	
 refs.c	ref_transaction_prepare	error	BUG("prepare called twice on reference transaction")	1	unread	
 refs.c	ref_transaction_prepare	error	BUG("prepare called on a closed reference transaction")	1	unread	
 refs.c	ref_transaction_prepare	error	BUG("unexpected reference transaction state")	1	unread	
 refs.c	ref_transaction_prepare	error	return -1	1	unread	
-refs.c	ref_transaction_prepare	start	run_transaction_hook(transaction, "preparing")	1	unread	
+refs.c	ref_transaction_prepare	start	run_transaction_hook(transaction, "preparing")	1	same	
 refs.c	ref_transaction_prepare	error	die(_(abort_by_ref_transaction_hook), "preparing")	1	unread	
-refs.c	ref_transaction_prepare	start	run_transaction_hook(transaction, "prepared")	1	unread	
+refs.c	ref_transaction_prepare	start	run_transaction_hook(transaction, "prepared")	1	same	
 refs.c	ref_transaction_prepare	error	die(_(abort_by_ref_transaction_hook), "prepared")	1	unread	
 refs.c	ref_transaction_abort	error	BUG("abort called on a closed reference transaction")	1	unread	
 refs.c	ref_transaction_abort	error	BUG("unexpected reference transaction state")	1	unread	
-refs.c	ref_transaction_abort	start	run_transaction_hook(transaction, "aborted")	1	unread	
+refs.c	ref_transaction_abort	start	run_transaction_hook(transaction, "aborted")	1	same	
 refs.c	ref_transaction_commit	error	BUG("commit called on a closed reference transaction")	1	unread	
 refs.c	ref_transaction_commit	error	BUG("unexpected reference transaction state")	1	unread	
-refs.c	ref_transaction_commit	start	run_transaction_hook(transaction, "committed")	1	unread	
+refs.c	ref_transaction_commit	start	run_transaction_hook(transaction, "committed")	1	same	
 refs.c	refs_verify_refnames_available	error	BUG("error while iterating over references")	1	unread	
 refs.c	refs_delete_refs	error	error("%s", err.buf)	1	unread	
 refs.c	refs_delete_refs	error	warning(_("could not delete reference %s: %s"), item->string, err.buf)	1	unread	
@@ -1588,8 +1588,8 @@ reftable/system.c	flock_commit	file	commit_lock_file(lockfile)	1	unread
 reftable/system.c	reftable_fsync	file	fsync_component(FSYNC_COMPONENT_REFERENCE, fd)	1	unread	
 reftable/writer.c	padded_write	error	return -1	1	unread	
 reftable/writer.c	writer_write_header	error	return -1	1	unread	
-repack-cruft.c	write_cruft_pack	start	start_command(&cmd)	1	unread	
-repack-filtered.c	write_filtered_pack	start	start_command(&cmd)	1	unread	
+repack-cruft.c	write_cruft_pack	start	start_command(&cmd)	1	same	
+repack-filtered.c	write_filtered_pack	start	start_command(&cmd)	1	same	
 repack-geometry.c	pack_geometry_weight	error	die(_("cannot open index for %s"), p->pack_name)	1	unread	
 repack-geometry.c	pack_geometry_cmp	error	return -1	1	unread	
 repack-geometry.c	compute_pack_geometry_split	error	die(_("pack %s too large to consider in geometric progression"), prev->pack_name)	1	unread	
@@ -1601,16 +1601,16 @@ repack-midx.c	midx_snapshot_refs	file	delete_tempfile(&f)	1	unread
 repack-midx.c	midx_snapshot_refs	error	die_errno(_("could not close refs snapshot tempfile"))	1	unread	
 repack-midx.c	remove_redundant_bitmaps	file	unlink(path.buf)	1	unread	
 repack-midx.c	remove_redundant_bitmaps	error	warning_errno(_("could not remove stale bitmap: %s"), path.buf)	1	unread	
-repack-midx.c	repack_fill_midx_stdin_packs	start	pipe_command(cmd, in_buf.buf, in_buf.len, out?&out_buf:NULL, 0, NULL, 0)	1	unread	
+repack-midx.c	repack_fill_midx_stdin_packs	start	pipe_command(cmd, in_buf.buf, in_buf.len, out?&out_buf:NULL, 0, NULL, 0)	1	same	
 repack-midx.c	midx_compaction_step_base	error	BUG("cannot use UNKNOWN step as a base")	1	unread	
 repack-midx.c	midx_compaction_step_base	error	BUG("cannot use WRITE step as a base")	1	unread	
 repack-midx.c	midx_compaction_step_base	error	BUG("unhandled midx compaction step type %d", step->type)	1	unread	
 repack-midx.c	midx_compaction_step_exec_write	error	error(_("no packs to write MIDX during compaction"))	1	unread	
 repack-midx.c	midx_compaction_step_exec_write	error	error(_("expected exactly one line during MIDX write, got: %"PRIuMAX), (uintmax_t)hash.nr)	1	unread	
-repack-midx.c	midx_compaction_step_exec_compact	start	start_command(&cmd)	1	unread	
+repack-midx.c	midx_compaction_step_exec_compact	start	start_command(&cmd)	1	same	
 repack-midx.c	midx_compaction_step_exec_compact	error	error(_("unexpected MIDX output: '%s'"), buf.buf)	1	unread	
-repack-midx.c	midx_compaction_step_exec_compact	start	finish_command(&cmd)	1	unread	
-repack-midx.c	midx_compaction_step_exec_compact	start	finish_command(&cmd)	2	unread	
+repack-midx.c	midx_compaction_step_exec_compact	start	finish_command(&cmd)	1	same	
+repack-midx.c	midx_compaction_step_exec_compact	start	finish_command(&cmd)	2	same	
 repack-midx.c	midx_compaction_step_exec	error	BUG("cannot execute UNKNOWN midx compaction step")	1	unread	
 repack-midx.c	midx_compaction_step_exec	error	BUG("unhandled midx compaction step type %d", step->type)	1	unread	
 repack-midx.c	midx_compaction_step_include_packs	error	error(_("cannot open index for %s"), path.buf)	1	unread	
@@ -1631,18 +1631,18 @@ repack-midx.c	write_midx_incremental	error	BUG("missing result for compaction st
 repack-midx.c	write_midx_incremental	file	commit_lock_file(&lf)	1	unread	
 repack-midx.c	repack_write_midx	error	BUG("write_midx mode is NONE?")	1	unread	
 repack-midx.c	repack_write_midx	error	BUG("unhandled write_midx mode: %d", opts->mode)	1	unread	
-repack-promisor.c	write_oid	start	start_command(cmd)	1	unread	
+repack-promisor.c	write_oid	start	start_command(cmd)	1	same	
 repack-promisor.c	write_oid	error	die(_("could not start pack-objects to repack promisor objects"))	1	unread	
 repack-promisor.c	write_oid	error	die(_("failed to feed promisor objects to pack-objects"))	1	unread	
 repack-promisor.c	finish_repacking_promisor_objects	error	die(_("repack: Expecting full hex object ID lines only from pack-objects."))	1	unread	
-repack-promisor.c	finish_repacking_promisor_objects	start	finish_command(cmd)	1	unread	
+repack-promisor.c	finish_repacking_promisor_objects	start	finish_command(cmd)	1	same	
 repack-promisor.c	finish_repacking_promisor_objects	error	die(_("could not finish pack-objects to repack promisor objects"))	1	unread	
-repack-promisor.c	pack_geometry_repack_promisors	start	start_command(&cmd)	1	unread	
+repack-promisor.c	pack_geometry_repack_promisors	start	start_command(&cmd)	1	same	
 repack-promisor.c	pack_geometry_repack_promisors	error	die(_("could not start pack-objects to repack promisor packs"))	1	unread	
 repack.c	repack_remove_redundant_pack	file	unlink_pack_path(buf.buf, 1)	1	unread	
 repack.c	write_pack_opts_pack_prefix	error	die(_("pack prefix %s does not begin with objdir %s"), opts->packtmp, opts->packdir)	1	unread	
 repack.c	finish_pack_objects_cmd	error	die(_("repack: Expecting full hex object ID lines only from pack-objects."))	1	unread	
-repack.c	finish_pack_objects_cmd	start	finish_command(cmd)	1	unread	
+repack.c	finish_pack_objects_cmd	start	finish_command(cmd)	1	same	
 repack.c	existing_packs_retain_cruft	error	BUG("could not find cruft pack '%s'", pack_basename(cruft))	1	unread	
 repack.c	generated_pack_populate	file	register_tempfile(path.buf)	1	unread	
 repack.c	generated_pack_has_ext	error	BUG("unknown pack extension: '%s'", ext)	1	unread	

@@ -12,8 +12,13 @@ difference listed in docs/known-differences.md: they must keep differing.
 
 If there is a file cases/<name>.env, all of this is repeated for each of its
 lines, with the variables that the line assigns.
+
+With --processes, the commands that git starts are compared as well: their arguments,
+directory, changes to the environment, order and exit status, from GIT_TRACE and
+GIT_TRACE2_EVENT, and the numbers of its fsyncs. Lines that set these themselves are not
+affected; those that print the environment or run many processes at once can differ.
 """
-import argparse, concurrent.futures as cf, os, re, shutil, stat, struct, subprocess, sys, tempfile, threading
+import argparse, collections, concurrent.futures as cf, json, os, re, shutil, stat, struct, subprocess, sys, tempfile, threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -102,6 +107,32 @@ def shell(first, script, root, variables):
                           stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
 
 
+def processes(trace, prefix, root):
+    """What was traced, for each process with the commands that it starts in order."""
+    found = collections.Counter()
+    clean = lambda v: re.sub(r"\b\d{3,}\b", "N", str(v).replace(str(prefix), "<prefix>").replace(str(root), "<root>"))
+    for path in (trace / "events").iterdir():
+        lines, name = [], None
+        for line in path.read_text(errors="replace").splitlines():
+            e = json.loads(line)
+            if e["event"] == "start":
+                name = [os.path.basename(e["argv"][0]), *e["argv"][1:]]
+            elif e["event"] in ("child_start", "exec"):
+                lines.append(clean([e.get(k) for k in ("event", "child_class", "hook_name", "cd", "use_shell", "exe", "argv")]))
+            elif e["event"] == "child_exit":
+                lines.append(f"child_exit {e['code']}")
+            elif e["event"] in ("exit", "signal"):
+                lines.append(f"{e['event']} {e.get('code', e.get('signo'))}")
+            elif e["event"] == "counter" and e["category"] == "fsync":
+                lines.append(f"fsync {e['name']} {e['count']}")
+        found[clean(name) + "".join("\n      " + l for l in lines)] += 1
+    if (trace / "commands").exists():
+        for line in (trace / "commands").read_text(errors="replace").splitlines():
+            if line.startswith("trace: run_command:"):
+                found[clean(line)] += 1
+    return found
+
+
 def prepare(upstream, setup, variables, root):
     """Runs the setup in `root`, which is part of the output of some commands,
     and moves the result away."""
@@ -113,10 +144,17 @@ def prepare(upstream, setup, variables, root):
     root.rename(root.with_name("prepared"))
 
 
-def run(bin_dir, line, variables, root):
+def run(bin_dir, line, variables, root, traced):
     subprocess.run(["cp", "-Rp", root.with_name("prepared"), root], check=True)
+    trace = root.with_name("trace")
+    if traced:
+        (trace / "events").mkdir(parents=True)
+        variables = {**variables, "GIT_TRACE2_EVENT": str(trace / "events"), "GIT_TRACE2_EVENT_NESTING": "1",
+                     "GIT_TRACE": str(trace / "commands"), "GIT_TRACE_BARE": "1"}
     done = shell(bin_dir, line, root, variables)
     result = {"status": done.returncode, "stdout": done.stdout, "stderr": done.stderr, "files": tree(root)}
+    result["processes"] = processes(trace, bin_dir.parent, root) if traced else collections.Counter()
+    shutil.rmtree(trace, ignore_errors=True)
     subprocess.run(["chmod", "-R", "u+rwx", root], stderr=subprocess.DEVNULL)
     shutil.rmtree(root)
     return result
@@ -128,6 +166,7 @@ def main():
     ap.add_argument("--ori", default=WORK / "ori-install", type=Path)
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("-v", action="store_true", help="show the values that differ")
+    ap.add_argument("--processes", action="store_true", help="also compare the commands that git starts")
     ap.add_argument("cases", nargs="*")
     args = ap.parse_args()
     # The cases run elsewhere: with relative directories PATH would select the system's Git.
@@ -162,7 +201,7 @@ def main():
         if root is None:
             root = areas[name, variant] = Path(tempfile.mkdtemp(dir=scratch)) / "w"
             prepare(upstream_bin, setup, variables, root)
-        up, ori = (run(p, script, variables, root) for p in (upstream_bin, ori_bin))
+        up, ori = (run(p, script, variables, root, args.processes) for p in (upstream_bin, ori_bin))
         report = []
         for key in ("status", "stdout", "stderr"):
             a, b = normalize(up[key], WORK / "upstream-install"), normalize(ori[key], args.ori)
@@ -172,6 +211,8 @@ def main():
             a, b = up["files"].get(path), ori["files"].get(path)
             if a != b:
                 report.append(f"  file {path}:\n    - {a!r:.600}\n    + {b!r:.600}")
+        for sign, only in ("-", up["processes"] - ori["processes"]), ("+", ori["processes"] - up["processes"]):
+            report += [f"  process {sign} {p}" for p in only]
         return " ".join([name, *variant.split()]), line, report
 
     differ = known = 0
