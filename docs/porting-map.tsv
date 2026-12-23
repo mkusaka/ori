@@ -457,7 +457,7 @@ add-patch.c	gitcore::add_patch	ported
 add-interactive.c	gitcore::add_interactive	ported
 builtin/stash.c	gitcore::builtin::stash	ported
 builtin/submodule--helper.c	gitcore::builtin::submodule_helper	ported
-git-submodule.sh	gitcore::builtin::submodule	ported (built in; unquoted options are split into words but not globbed)
+git-submodule.sh	gitcore::builtin::submodule	ported (built in; unquoted options are split into words and expanded)
 builtin/worktree.c	gitcore::builtin::worktree	ported
 builtin/sparse-checkout.c	gitcore::builtin::sparse_checkout	ported
 scalar.c	gitcore::scalar	ported (executable scalar in crates/ori)
