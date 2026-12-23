@@ -1,0 +1,8 @@
+# git bisect, begun by one implementation and ended with the other.
+A @base
+A more: for i in 1 2 3 4 5 6; do git commit -q --allow-empty -m "c$i" || exit; done
+B start: git bisect start --no-checkout HEAD v1
+C good: git bisect good BISECT_HEAD
+C skip: git bisect skip BISECT_HEAD
+C log: git bisect log && git bisect visualize --oneline
+C reset: git bisect reset

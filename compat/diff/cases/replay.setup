@@ -29,3 +29,5 @@ git read-tree -m -u HEAD "$1" && git update-ref --no-deref HEAD "$1"
 END
 chmod +x .git/on .git/at
 git clone -q --bare . .git/x.git
+# The tree of topic1~1 with another commit: replaying topic1 needs no new tree.
+git branch twin "$(git commit-tree -p main~2 -m twin topic1~1^{tree})"

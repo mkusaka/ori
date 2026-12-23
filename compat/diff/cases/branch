@@ -34,6 +34,7 @@ cd repo; git branch new origin/topic; git checkout -q new; git branch -d topic; 
 cd repo; echo garbage >.git/refs/heads/broken; git branch -d broken; git branch -D broken; git branch
 cd repo; git branch -m plain renamed; git branch -m same main; git branch -M same main; git branch -M same plain; git branch -m nosuch x; git branch -m 'a b' x; git branch; cat .git/config; git log -g --format='%gd %gs' renamed
 cd repo; git branch -m main2; git branch; git log -g --format='%gd %gs' -2 HEAD; git log -g --format='%gd %gs' main2; git symbolic-ref HEAD; git branch -m behind b2; git -C ../wt symbolic-ref HEAD; cat .git/config
+cd repo; mv .git/config ../saved; git branch -m plain p2; git branch -c p2 p3; ls .git; mv ../saved .git/config; git branch
 cd repo; git branch -M main main; git branch -m main main; git branch -m dev/two dev; git branch -m dev dev/three; git branch -m; git branch -m a b c; git branch --move --force both same; git branch
 cd repo; git checkout -q --detach; git branch -m x; git branch -c x; git branch --edit-description; git branch -u origin/main; git branch --unset-upstream
 cd repo; git branch -c plain copied; git branch -c topic both; git branch -C topic both; git branch -c copied-main; git branch -c nosuch x; git branch -c; git branch -c a b c; git branch -C main main; git branch; cat .git/config; git log -g --format='%gd %gs' both

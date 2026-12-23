@@ -11,7 +11,8 @@ DIFF=${DIFF-diff} PAGER_ENV=${PAGER_ENV-LESS=FRX LV=-c}
 core=$prefix/libexec/git-core templates=$prefix/share/git-core/templates
 umask 022
 mkdir -p "$prefix/bin" "$core/mergetools" "$templates/hooks" "$templates/info"
-localedir=$(cd "$prefix" && pwd)/share/locale
+sharedir=$(cd "$prefix" && pwd)/share
+localedir=$sharedir/locale perllibdir=$sharedir/perl5 gitwebdir=$sharedir/gitweb
 
 # Replace the file instead of writing into it: running processes keep the old one.
 cp "$bin/git" "$prefix/bin/git.new"
@@ -27,6 +28,7 @@ substitute() {
 	    -e "s|@LOCALEDIR@|$localedir|g" \
 	    -e "s/@USE_GETTEXT_SCHEME@//g" \
 	    -e '/^# @BROKEN_PATH_FIX@$/d' \
+	    -e "s|@GITWEBDIR@|$gitwebdir|g" \
 	    -e "s|@PERL_PATH@|$PERL_PATH|g" \
 	    -e "s|@PAGER_ENV@|$PAGER_ENV|g" \
 	    "$1" >"$2.new"
@@ -48,6 +50,34 @@ for file in description info/exclude $(cd "$source/templates" && echo hooks/*.sa
 	substitute "$source/templates/$file" "$templates/$file"
 done
 
+# As tools/generate-perl.sh and the rule for GIT-PERL-HEADER of upstream do.
+version=$("$prefix/bin/git" version)
+header=$perllibdir/header.new
+perl_script() {
+	sed -e '1{' \
+	    -e '	/^#!.*perl/!b' \
+	    -e "	s|#!.*perl|#!$PERL_PATH|" \
+	    -e "	r $header" \
+	    -e '	G' \
+	    -e '}' \
+	    -e "s|@GIT_VERSION@|${version#git version }|g" \
+	    -e "s|@LOCALEDIR@|$localedir|g" \
+	    -e "s|@NO_GETTEXT@||g" \
+	    -e "s|@NO_PERL_CPAN_FALLBACKS@||g" \
+	    "$1" >"$2.new"
+	chmod "$3" "$2.new"
+	mv -f "$2.new" "$2"
+}
+(cd "$source/scripts/perl" && find . -name '*.pm') | while read -r module; do
+	mkdir -p "$(dirname "$perllibdir/$module")"
+	perl_script "$source/scripts/perl/$module" "$perllibdir/$module" 644
+done
+echo "use lib (split(/:/, \$ENV{GITPERLLIB} || '$perllibdir'));" >"$header"
+for script in "$source"/scripts/git-*.perl; do
+	perl_script "$script" "$core/$(basename "$script" .perl)" 755
+done
+rm "$header"
+
 # Programs that others start by their full names.
 for name in git-upload-pack git-receive-pack git-upload-archive; do
 	ln -f "$prefix/bin/git" "$prefix/bin/$name"
@@ -65,11 +95,13 @@ for name in git-merge-octopus git-merge-one-file git-merge-resolve; do
 done
 
 # Programs of their own.
-for name in git-daemon git-http-backend git-http-fetch git-http-push git-imap-send git-remote-http git-sh-i18n--envsubst git-shell; do
+for name in git-daemon git-http-backend git-http-fetch git-http-push git-imap-send git-remote-http git-sh-i18n--envsubst git-shell scalar; do
 	cp "$bin/$name" "$prefix/libexec/git-core/$name.new"
 	mv -f "$prefix/libexec/git-core/$name.new" "$prefix/libexec/git-core/$name"
 done
-ln -f "$prefix/libexec/git-core/git-shell" "$prefix/bin/git-shell"
+for name in git-shell scalar; do
+	ln -f "$prefix/libexec/git-core/$name" "$prefix/bin/$name"
+done
 for name in git-remote-https git-remote-ftp git-remote-ftps; do
 	ln -f "$prefix/libexec/git-core/git-remote-http" "$prefix/libexec/git-core/$name"
 done

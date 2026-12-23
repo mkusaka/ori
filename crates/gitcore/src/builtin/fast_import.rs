@@ -900,9 +900,7 @@ impl FastImport {
             return false;
         }
         pack_data.close_pack_windows();
-        // The pack is borrowed if writing to it is what failed: upstream then
-        // fails to write it once more, and dies.
-        let pack_file = self.pack_file.try_borrow_mut().ok().and_then(|mut f| f.take()).unwrap_or_else(|| exit(128));
+        let Some(pack_file) = self.pack_file.take() else { BUG!("there is no pack file") };
         let (cur_pack_oid, _) = pack_file.finalize(FSYNC_COMPONENT_PACK, 0);
         let (hash, _) = fixup_pack_header_footer(
             self.r.hash_algo(),
@@ -961,8 +959,14 @@ impl FastImport {
 
     /// Writes to the pack and advances its size.
     fn write_pack(&self, data: &[u8]) {
-        self.pack_file().write(data);
+        let result = self.pack_file().try_write(data);
+        result.unwrap_or_else(|e| e.die());
         self.pack_size.set(self.pack_size.get() + data.len() as i64);
+    }
+
+    fn flush_pack(&self) {
+        let result = self.pack_file().try_flush();
+        result.unwrap_or_else(|e| e.die());
     }
 
     /// Whether the pack would become too large. This includes the additional
@@ -1099,6 +1103,7 @@ impl FastImport {
             self.cycle_packfile();
         }
 
+        self.flush_pack();
         let checkpoint = self.pack_file().checkpoint();
         let mut c = HashCtx::new(self.r.hash_algo());
         c.update(format_object_header(ObjectType::Blob, len as usize));
@@ -1113,7 +1118,7 @@ impl FastImport {
             if 0 < len && input.is_empty() {
                 let cnt = len.min(BUF_SZ as u64) as usize;
                 let n = stdin().read(&mut in_buf[..cnt]);
-                if n == 0 {
+                if n == 0 && stdin().eof() {
                     die!("EOF in data ({} bytes remaining)", len);
                 }
                 c.update(&in_buf[..n]);
@@ -1184,7 +1189,7 @@ impl FastImport {
             // and updating the packfile length ensures we can read
             // the newly written data.
             p.close_pack_windows();
-            self.pack_file().flush();
+            self.flush_pack();
 
             // We have to offer rawsz bytes additional on the end of
             // the packfile as the core unpacker code assumes the
@@ -1635,7 +1640,7 @@ impl FastImport {
                 sb.resize(length.min(n + 1024 * 1024), 0);
                 let s = stdin().read(&mut sb[n..]);
                 sb.truncate(n + s);
-                if s == 0 {
+                if s == 0 && stdin().eof() {
                     die!("EOF in data ({} bytes remaining)", length - n);
                 }
             }
@@ -3153,7 +3158,7 @@ pub fn cmd_fast_import(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo:
     let r = the_repository();
     let s: &'static FastImport = Box::leak(Box::new(FastImport {
         r,
-        null_oid: r.hash_algo().null_oid(),
+        null_oid: r.null_oid(),
         max_depth: Cell::new(50),
         max_packsize: Cell::new(0),
         unpack_limit: Cell::new(100),

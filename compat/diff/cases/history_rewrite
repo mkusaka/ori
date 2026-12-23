@@ -1,0 +1,265 @@
+git history -h
+git history
+git history bogus
+git history drop -h
+git history drop
+git history drop main extra
+git history drop missing
+git history drop --update-refs=bogus main
+git history drop --no-update-refs main
+git history drop --bogus main
+git history fixup -h
+git history fixup
+git history fixup main extra
+git history fixup missing
+git history fixup --update-refs=bogus main
+git history fixup --no-update-refs main
+git history fixup --bogus main
+git history reword -h
+git history reword
+git history reword main extra
+git history reword missing
+git history reword --update-refs=bogus main
+git history reword --no-update-refs main
+git history reword --bogus main
+git history split -h
+git history split
+git history split missing
+git history split --update-refs=bogus main
+git history split --no-update-refs main
+git history split --bogus main
+git history squash -h
+git history squash
+git history squash main extra
+git history squash missing
+git history squash --update-refs=bogus main
+git history squash --no-update-refs main
+git history squash --bogus main
+git history drop --empty=bogus main
+git history drop --empty main
+git history fixup --empty=bogus main
+git history fixup --empty main
+MSG='new subject\n\n# comment\n\n\nbody\n' EDITOR="$PWD/.git/say" git history reword main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history reword main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+MSG='root\n' EDITOR="$PWD/.git/say" git history reword main~4; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+MSG='# only\n' EDITOR="$PWD/.git/say" git history reword main~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR=false git history reword main~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+MSG='x\n' EDITOR="$PWD/.git/say" git history reword --dry-run main~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+MSG='x\n' EDITOR="$PWD/.git/say" git history reword --update-refs=head main~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+MSG='x\n' EDITOR="$PWD/.git/say" git history reword --update-refs=head side; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+MSG='x\n' EDITOR="$PWD/.git/say" git history reword --update-refs=branches lower; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+MSG='x\n' EDITOR="$PWD/.git/say" git history reword merges~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+MSG='x\n' EDITOR="$PWD/.git/say" git history reword merges~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+MSG='x\n' EDITOR="$PWD/.git/say" git history reword merges; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+.git/at main; MSG='x\n' EDITOR="$PWD/.git/say" git history reword lower; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+MSG='x\n; no\n' EDITOR="$PWD/.git/say" git -c core.commentChar=';' history reword main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+MSG='x\n' EDITOR="$PWD/.git/say" git history reword main~2; git reflog -2 main; git reflog -2 lower; git reflog -2; cat .git/COMMIT_EDITMSG
+echo x >.git/refs/heads/main.lock; MSG='x\n' EDITOR="$PWD/.git/say" git history reword main~2 2>&1 | sed 's/^/| /'; git log --format=%s main
+echo dirty >a; echo staged >c; git update-index --add c; MSG='x\n' EDITOR="$PWD/.git/say" git history reword main~2; git status --short; git diff HEAD
+printf 'caf\351\n' >.git/m; git -c i18n.commitEncoding=ISO-8859-1 commit -q --allow-empty -F .git/m; git history reword main; git cat-file commit main
+cd .git/x.git; MSG='x\n' EDITOR="$PWD/../say" git history reword main~2; echo "= $?"; git log --format='%H %s' --all
+git commit -q --allow-empty -m empty; EDITOR="$PWD/.git/see" git history reword main; git log -1 --format=%H
+mv b renamed; git update-index --add --remove b renamed; git commit -q -m rename; EDITOR="$PWD/.git/see" git history reword main
+git history fixup main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 2 >c; git update-index --add c; git history fixup lower; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 2 >c; git update-index --add c; git history fixup main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 2 >c; git update-index --add c; git history fixup main~3; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 2 >c; git update-index --add c; git history fixup --dry-run lower; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 2 >c; git update-index --add c; git history fixup --update-refs=head lower; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 2 >c; git update-index --add c; git history fixup --update-refs=head side; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 2 >c; git update-index --add c; MSG='edited\n' EDITOR="$PWD/.git/say" git history fixup --reedit-message lower; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 2 >a; git update-index --add a; git history fixup main~4; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 3 >b; git update-index --add b; git history fixup main~3; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 1 >new; git update-index --add new; git history fixup main~4; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 1 >new; git update-index --add new; git history fixup side; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 1 >new; git update-index --add new; git history fixup merges~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 2 >c; echo 1 >new; git update-index --add c new; echo dirty >>c; git history fixup main~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+rm c; git update-index --remove c; git history fixup lower; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+rm a; git update-index --remove a; git history fixup main~4; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 1 >d; echo x >b; git update-index --add b; git commit -q -m x; echo 2 >b; git update-index --add b; git history fixup main~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 2 >c; git commit -q -a -m c2; echo 1 >c; git update-index --add c; git commit -q -m back; echo 2 >c; git update-index --add c; git history fixup main~3; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+rm c; git update-index --remove c; git history fixup --empty=drop lower; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+rm a; git update-index --remove a; git history fixup --empty=drop main~4; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 1 >d; echo x >b; git update-index --add b; git commit -q -m x; echo 2 >b; git update-index --add b; git history fixup --empty=drop main~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 2 >c; git commit -q -a -m c2; echo 1 >c; git update-index --add c; git commit -q -m back; echo 2 >c; git update-index --add c; git history fixup --empty=drop main~3; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+rm c; git update-index --remove c; git history fixup --empty=keep lower; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+rm a; git update-index --remove a; git history fixup --empty=keep main~4; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 1 >d; echo x >b; git update-index --add b; git commit -q -m x; echo 2 >b; git update-index --add b; git history fixup --empty=keep main~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 2 >c; git commit -q -a -m c2; echo 1 >c; git update-index --add c; git commit -q -m back; echo 2 >c; git update-index --add c; git history fixup --empty=keep main~3; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+rm c; git update-index --remove c; git history fixup --empty=abort lower; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+rm a; git update-index --remove a; git history fixup --empty=abort main~4; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 1 >d; echo x >b; git update-index --add b; git commit -q -m x; echo 2 >b; git update-index --add b; git history fixup --empty=abort main~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 2 >c; git commit -q -a -m c2; echo 1 >c; git update-index --add c; git commit -q -m back; echo 2 >c; git update-index --add c; git history fixup --empty=abort main~3; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+cd .git; git history fixup main; echo "= $?"
+git -C .git/x.git history fixup main; echo "= $?"
+git history drop main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop --update-refs=head main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop --update-refs=head main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop main~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop --update-refs=head main~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop main~3; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop --update-refs=head main~3; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop main~4; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop --update-refs=head main~4; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop side; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop --update-refs=head side; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop lower; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop --update-refs=head lower; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop merges; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop --update-refs=head merges; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop merges~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop --update-refs=head merges~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop merges~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop --update-refs=head merges~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop --dry-run main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+.git/at main; git history drop lower; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+.git/at main; git history drop --update-refs=head lower; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo dirty >a; git history drop main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo dirty >d; git history drop main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo dirty >d; git history drop --dry-run main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo dirty >d; git update-index --add d; git history drop main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo n >n; git update-index --add n; git history drop main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+.git/on side; git history drop lower; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 1 >b; git commit -q -a -m back; git history drop main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 5 >c; git commit -q -a -m c5; rm c; git update-index --remove c; git commit -q -m rm; git history drop main~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 1 >b; git commit -q -a -m back; git history drop --empty=drop main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 5 >c; git commit -q -a -m c5; rm c; git update-index --remove c; git commit -q -m rm; git history drop --empty=drop main~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 1 >b; git commit -q -a -m back; git history drop --empty=keep main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 5 >c; git commit -q -a -m c5; rm c; git update-index --remove c; git commit -q -m rm; git history drop --empty=keep main~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 1 >b; git commit -q -a -m back; git history drop --empty=abort main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+echo 5 >c; git commit -q -a -m c5; rm c; git update-index --remove c; git commit -q -m rm; git history drop --empty=abort main~2; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history drop main~1; git reflog -2; git reflog -2 main; ls
+cd .git/x.git; git history drop main~1; echo "= $?"; git log --format='%H %s' --all
+git history split merges~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+printf 'y\ny\ny\ny\ny\ny\ny\n' | EDITOR="$PWD/.git/see" git history split many~1; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'n\nn\nn\nn\nn\nn\nn\n' | EDITOR="$PWD/.git/see" git history split many~1; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'y\nn\nn\nn\nn\nn\n' | EDITOR="$PWD/.git/see" git history split many~1; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'n\ny\nn\ns\ny\nn\ny\n' | EDITOR="$PWD/.git/see" git history split many~1; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'a\nd\nd\nd\n' | EDITOR="$PWD/.git/see" git history split many~1; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'y\nq\n' | EDITOR="$PWD/.git/see" git history split many~1; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'q\n' | EDITOR="$PWD/.git/see" git history split many~1; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf '' | EDITOR="$PWD/.git/see" git history split many~1; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 's\ne\n?\ny\nq\n' | EDITOR="$PWD/.git/see" git history split many~1; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'n\nn\ns\nn\ny\nn\nn\n' | EDITOR="$PWD/.git/see" git history split many~1; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'y\nn\ny\n' | EDITOR="$PWD/.git/see" git history split many~1 -- l; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'y\n' | EDITOR="$PWD/.git/see" git history split many~1 dir; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'y\n' | EDITOR="$PWD/.git/see" git history split many~1 -- missing; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'y\nn\n' | EDITOR="$PWD/.git/see" git history split many~1 ':(exclude)l'; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'y\n' | EDITOR="$PWD/.git/see" git history split many~1 ':(bogus)l'; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+mkdir -p dir; cd dir; printf 'y\ny\n' | EDITOR=: git history split many~1 q ../p; echo "= $?"; git log --stat --format='%H %s' many
+printf 'y\nn\nn\n' | EDITOR="$PWD/.git/see" git history split --dry-run many~1; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'y\nn\nn\n' | EDITOR="$PWD/.git/see" git history split --update-refs=head many~1; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+.git/on many; printf 'y\nn\nn\nn\n' | EDITOR="$PWD/.git/see" git history split --update-refs=head many~1; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+.git/at many; printf 'y\nn\nn\n' | EDITOR="$PWD/.git/see" git history split many~1; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'y\nn\n' | EDITOR="$PWD/.git/see" git history split main~4; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'y\n' | EDITOR="$PWD/.git/see" git history split main; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'y\n' | EDITOR="$PWD/.git/see" git history split side; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'y\nn\n' | EDITOR="$PWD/.git/see" git history split merges~1; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'y\nn\n' | EDITOR="$PWD/.git/see" git history split merges~2; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+git update-ref refs/heads/many many~1; echo dirty >b; echo staged >c; git update-index c; printf 'y\nn\nn\n' | EDITOR="$PWD/.git/see" git history split many; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'y\nn\nn\nn\n' | MSG='first\n' EDITOR="$PWD/.git/say" git history split many~1; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git; git reflog -1 many
+printf 'y\nn\nn\nn\n' | EDITOR=false git history split many~1; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+printf 'y\nn\nn\nn\n' | MSG='# none\n' EDITOR="$PWD/.git/say" git history split many~1; echo "= $?"; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+echo x >.git/history-split.index.lock; printf 'y\nn\n' | git history split many~1 2>&1 | sed 's/^/| /'; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+echo x >.git/history-split.index; printf 'y\nn\nn\nn\n' | git history split many~1; git for-each-ref; git log --graph --stat --format='%H %an %cn %s%n%b' --all; git status --short; ls .git
+git clone -q --bare . x.git; cd x.git; printf 'y\nn\nn\nn\n' | git history split many~1; echo "= $?"; git log --stat --format='%H %s' many; ls
+printf 'y\nn\nn\nn\n' | git -c color.ui=always -c interactive.singleKey=true history split many~1; echo "= $?"
+printf 'y\nn\nn\nn\n' | git -c interactive.diffFilter='sed s/^/x/' -c color.ui=always history split many~1; echo "= $?"
+EDITOR="$PWD/.git/see" git history squash main~3..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit main~3..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit main~3..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash main~2..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit main~2..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit main~2..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash main~2..main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit main~2..main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit main~2..main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash main~1..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit main~1..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit main~1..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash main..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit main..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit main..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash main~3..main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit main~3..main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit main~3..main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash ^main~3 main side; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit ^main~3 main side; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit ^main~3 main side; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash main~4..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit main~4..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit main~4..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash main~4..merges; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit main~4..merges; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit main~4..merges; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash main~3..merges; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit main~3..merges; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit main~3..merges; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash lower..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit lower..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit lower..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash main~3..side; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit main~3..side; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit main~3..side; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash --reverse main~3..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit --reverse main~3..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit --reverse main~3..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash main~3..main --date-order; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit main~3..main --date-order; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit main~3..main --date-order; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash main~3..main -- b; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit main~3..main -- b; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit main~3..main -- b; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash --bogus main~3..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit --bogus main~3..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit --bogus main~3..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash ^main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit ^main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit ^main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash main~2...side; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit main~2...side; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --update-refs=head --no-edit main~2...side; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash main~2..fixups; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit main~2..fixups; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash fixups~4..fixups; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit fixups~4..fixups; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash fixups~5..fixups; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit fixups~5..fixups; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash fixups~2..fixups; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit fixups~2..fixups; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash amended~2..amended; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit amended~2..amended; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash amended~3..amended; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit amended~3..amended; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash amended~4..amended~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit amended~4..amended~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR="$PWD/.git/see" git history squash amended~1..amended; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit amended~1..amended; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --dry-run --no-edit main~3..main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --dry-run --update-refs=head --no-edit main~3..main~1; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git -c advice.historyUpdateRefs=false history squash --no-edit main~3..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+MSG='' EDITOR="$PWD/.git/say" git history squash main~3..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+EDITOR=false git history squash main~3..main; echo "= $?"; git for-each-ref; git log --graph --format='%H %an %cn %s%n%b' --all; git status --short
+git history squash --no-edit --update-refs=head main~3..main; git reflog -2 main; git status --short
+.git/on fixups; echo 7 >e; H=$(git rev-parse HEAD~4); git commit -q -a -m "fixup! $H"; EDITOR="$PWD/.git/see" git history squash fixups~6..fixups; git log --format='%H %s'
+.git/on fixups; echo 7 >e; git commit -q -a -m 'fixup! ba'; git history squash --no-edit fixups~6..fixups; git log --format='%H %s%n%b'
+.git/on fixups; echo 7 >e; git commit -q -a -m 'fixup! none'; git history squash --no-edit fixups~6..fixups; git log --format='%H %s%n%b'
+.git/on fixups; echo 7 >e; git commit -q -a -m 'fixup! HEAD~5'; git history squash --no-edit fixups~6..fixups; echo "= $?"
+git config gpg.program "$PWD/.git/sign"; printf '#!/bin/sh\ncat >/dev/null\necho "\n[GNUPG:] SIG_CREATED " >&2\necho "-----BEGIN PGP SIGNATURE-----"\necho "$*" | sed s/fd=.*sau/fd/\necho "-----END PGP SIGNATURE-----"\n' >.git/sign; chmod +x .git/sign; MSG='x\n' EDITOR="$PWD/.git/say" git history reword -S main~2; echo "= $?"; git cat-file commit main; git cat-file commit main~1; git cat-file commit main~2
+git config gpg.program "$PWD/.git/sign"; printf '#!/bin/sh\ncat >/dev/null\necho "\n[GNUPG:] SIG_CREATED " >&2\necho "-----BEGIN PGP SIGNATURE-----"\necho "$*" | sed s/fd=.*sau/fd/\necho "-----END PGP SIGNATURE-----"\n' >.git/sign; chmod +x .git/sign; MSG='x\n' EDITOR="$PWD/.git/say" git -c commit.gpgSign=true history reword -S main~2; echo "= $?"; git cat-file commit main; git cat-file commit main~1; git cat-file commit main~2
+git config gpg.program "$PWD/.git/sign"; printf '#!/bin/sh\ncat >/dev/null\necho "\n[GNUPG:] SIG_CREATED " >&2\necho "-----BEGIN PGP SIGNATURE-----"\necho "$*" | sed s/fd=.*sau/fd/\necho "-----END PGP SIGNATURE-----"\n' >.git/sign; chmod +x .git/sign; MSG='x\n' EDITOR="$PWD/.git/say" git history reword -Skey main~2; echo "= $?"; git cat-file commit main; git cat-file commit main~1; git cat-file commit main~2
+git config gpg.program "$PWD/.git/sign"; printf '#!/bin/sh\ncat >/dev/null\necho "\n[GNUPG:] SIG_CREATED " >&2\necho "-----BEGIN PGP SIGNATURE-----"\necho "$*" | sed s/fd=.*sau/fd/\necho "-----END PGP SIGNATURE-----"\n' >.git/sign; chmod +x .git/sign; MSG='x\n' EDITOR="$PWD/.git/say" git -c commit.gpgSign=true history reword -Skey main~2; echo "= $?"; git cat-file commit main; git cat-file commit main~1; git cat-file commit main~2
+git config gpg.program "$PWD/.git/sign"; printf '#!/bin/sh\ncat >/dev/null\necho "\n[GNUPG:] SIG_CREATED " >&2\necho "-----BEGIN PGP SIGNATURE-----"\necho "$*" | sed s/fd=.*sau/fd/\necho "-----END PGP SIGNATURE-----"\n' >.git/sign; chmod +x .git/sign; MSG='x\n' EDITOR="$PWD/.git/say" git history reword --gpg-sign=key main~2; echo "= $?"; git cat-file commit main; git cat-file commit main~1; git cat-file commit main~2
+git config gpg.program "$PWD/.git/sign"; printf '#!/bin/sh\ncat >/dev/null\necho "\n[GNUPG:] SIG_CREATED " >&2\necho "-----BEGIN PGP SIGNATURE-----"\necho "$*" | sed s/fd=.*sau/fd/\necho "-----END PGP SIGNATURE-----"\n' >.git/sign; chmod +x .git/sign; MSG='x\n' EDITOR="$PWD/.git/say" git -c commit.gpgSign=true history reword --gpg-sign=key main~2; echo "= $?"; git cat-file commit main; git cat-file commit main~1; git cat-file commit main~2
+git config gpg.program "$PWD/.git/sign"; printf '#!/bin/sh\ncat >/dev/null\necho "\n[GNUPG:] SIG_CREATED " >&2\necho "-----BEGIN PGP SIGNATURE-----"\necho "$*" | sed s/fd=.*sau/fd/\necho "-----END PGP SIGNATURE-----"\n' >.git/sign; chmod +x .git/sign; MSG='x\n' EDITOR="$PWD/.git/say" git history reword --no-gpg-sign main~2; echo "= $?"; git cat-file commit main; git cat-file commit main~1; git cat-file commit main~2
+git config gpg.program "$PWD/.git/sign"; printf '#!/bin/sh\ncat >/dev/null\necho "\n[GNUPG:] SIG_CREATED " >&2\necho "-----BEGIN PGP SIGNATURE-----"\necho "$*" | sed s/fd=.*sau/fd/\necho "-----END PGP SIGNATURE-----"\n' >.git/sign; chmod +x .git/sign; MSG='x\n' EDITOR="$PWD/.git/say" git -c commit.gpgSign=true history reword --no-gpg-sign main~2; echo "= $?"; git cat-file commit main; git cat-file commit main~1; git cat-file commit main~2
+git config gpg.program "$PWD/.git/sign"; printf '#!/bin/sh\ncat >/dev/null\necho "\n[GNUPG:] SIG_CREATED " >&2\necho "-----BEGIN PGP SIGNATURE-----"\necho "$*" | sed s/fd=.*sau/fd/\necho "-----END PGP SIGNATURE-----"\n' >.git/sign; chmod +x .git/sign; MSG='x\n' EDITOR="$PWD/.git/say" git history reword  main~2; echo "= $?"; git cat-file commit main; git cat-file commit main~1; git cat-file commit main~2
+git config gpg.program "$PWD/.git/sign"; printf '#!/bin/sh\ncat >/dev/null\necho "\n[GNUPG:] SIG_CREATED " >&2\necho "-----BEGIN PGP SIGNATURE-----"\necho "$*" | sed s/fd=.*sau/fd/\necho "-----END PGP SIGNATURE-----"\n' >.git/sign; chmod +x .git/sign; MSG='x\n' EDITOR="$PWD/.git/say" git -c commit.gpgSign=true history reword  main~2; echo "= $?"; git cat-file commit main; git cat-file commit main~1; git cat-file commit main~2
+git config gpg.program "$PWD/.git/sign"; printf '#!/bin/sh\ncat >/dev/null\necho "\n[GNUPG:] SIG_CREATED " >&2\necho "-----BEGIN PGP SIGNATURE-----"\necho "$*" | sed s/fd=.*sau/fd/\necho "-----END PGP SIGNATURE-----"\n' >.git/sign; chmod +x .git/sign; git history drop -S main~2; echo "= $?"; git cat-file commit main; git cat-file commit main~1; git cat-file commit main~2
+git config gpg.program "$PWD/.git/sign"; printf '#!/bin/sh\ncat >/dev/null\necho "\n[GNUPG:] SIG_CREATED " >&2\necho "-----BEGIN PGP SIGNATURE-----"\necho "$*" | sed s/fd=.*sau/fd/\necho "-----END PGP SIGNATURE-----"\n' >.git/sign; chmod +x .git/sign; echo 1 >new; git update-index --add new; git history fixup -S main~2; echo "= $?"; git cat-file commit main; git cat-file commit main~1; git cat-file commit main~2
+git config gpg.program "$PWD/.git/sign"; printf '#!/bin/sh\ncat >/dev/null\necho "\n[GNUPG:] SIG_CREATED " >&2\necho "-----BEGIN PGP SIGNATURE-----"\necho "$*" | sed s/fd=.*sau/fd/\necho "-----END PGP SIGNATURE-----"\n' >.git/sign; chmod +x .git/sign; git history squash --no-edit -S main~3..main~1; echo "= $?"; git cat-file commit main; git cat-file commit main~1; git cat-file commit main~2
+git config gpg.program false; MSG='x\n' EDITOR="$PWD/.git/say" git history reword -S main~2; echo "= $?"; git cat-file commit main; git cat-file commit main~1; git cat-file commit main~2

@@ -189,6 +189,8 @@ git config --rename-section multi m.u.lti
 git config remove-section a
 git config --remove-section 'sec.Sub.Dot x'
 git config --remove-section nosuch
+git config rename-section -f nosuch a b; git config remove-section -f nosuch a; ls
+printf '[a]\n\tb = 1\n' >f; chmod 0 f; git config rename-section -f f a b; git config remove-section -f f a; chmod 600 f; cat f; ls
 # usage
 git config
 git config -h

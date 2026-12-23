@@ -1,0 +1,14 @@
+# A superproject made by one implementation and updated by the other.
+A @base
+A library: git init -q ../lib && cd ../lib && echo l >l.txt && git update-index --add l.txt && git commit -q -m lib1
+B add: git submodule add "file://$R/lib" lib && git commit -q -m "add lib"
+B relative: git config remote.origin.url "file://$R/repo" && git submodule add --name other ../lib libs/two && git commit -q -m "add two"
+C status machine: git submodule status && git ls-files -s && git config -f .gitmodules --list
+C new: cd ../lib && echo l2 >>l.txt && git commit -q -a -m lib2
+C remote: git submodule update --remote lib && git submodule summary && git diff --submodule=log
+C commit: git commit -q -a -m "new lib" && git submodule foreach --quiet 'echo $name $sm_path $sha1'
+C clone: git clone -q --recurse-submodules "file://$C" ../super && git -C ../super submodule status --recursive
+C url: git submodule set-url lib "file://$R/./lib" && git submodule sync && git submodule set-branch -b main lib && git commit -q -a -m "new urls"
+C deinit: git submodule deinit lib && git submodule update --init lib
+C move: git mv lib moved && git submodule status
+C absorb: git init -q own && git -C own commit -q --allow-empty -m own && git submodule add ./own own && git submodule absorbgitdirs own

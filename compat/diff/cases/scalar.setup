@@ -1,0 +1,18 @@
+# end: stops the daemons that scalar started, and removes the property lists,
+# which name the program.
+cat >end <<'X'
+for d in "$HOME"/../repo/*/ "$HOME"/../repo/*/src/; do
+	test ! -d "$d/.git" || git -C "$d" fsmonitor--daemon stop >/dev/null 2>&1
+done
+rm -rf "$HOME/Library"
+X
+git init -q -b main flat
+git init -q -b main one/src
+git init -q -b main two/src
+git init -q --bare -b main bare/src
+mkdir empty one/src/sub
+git -C one/src commit -q --allow-empty -m one
+git -C one/src config gui.gcwarning true
+git -C one/src config index.skipHash false
+git -C one/src config log.excludeDecoration refs/x/*
+rm -f */.git/hooks/*.sample */src/.git/hooks/*.sample */src/hooks/*.sample

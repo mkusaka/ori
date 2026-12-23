@@ -10,6 +10,7 @@ use crate::alias::split_cmdline;
 use crate::alloc::CommitRef;
 use crate::branch::remove_merge_branch_state;
 use crate::builtin::commit::cmd_commit;
+use crate::builtin::reset::cmd_reset;
 use crate::commit::{
     commit_tree, get_merge_parent, ignored_log_message_bytes, list_from, lookup_commit_or_die, merge_remote_util,
     run_commit_hook, verify_merge_signature,
@@ -26,7 +27,6 @@ use crate::diff_merges::diff_merges_suppress;
 use crate::editor::launch_editor;
 use crate::environment::{DEFAULT_ABBREV, WARN_ON_AUTO_COMMENT_CHAR, comment_line_str};
 use crate::fmt_merge_msg::{DEFAULT_MERGE_LOG_LEN, FmtMergeMsgConfig, FmtMergeMsgOpts, fmt_merge_msg};
-use crate::git::call_builtin;
 use crate::hash::ObjectId;
 use crate::help::{Cmdnames, help_unknown_ref, load_command_list};
 use crate::hex::get_oid_hex;
@@ -1000,7 +1000,7 @@ impl Merge {
         }
 
         // Invoke 'git reset --merge'
-        let ret = call_builtin(vec![b"reset".to_vec(), b"--merge".to_vec()], prefix, r);
+        let ret = cmd_reset(vec![b"reset".to_vec(), b"--merge".to_vec()], prefix, Some(r));
 
         if let Some(stash_oid) = &stash_oid {
             apply_autostash_oid(stash_oid.to_string().as_bytes());

@@ -1,0 +1,69 @@
+git init -q -b main .
+tick=1112911993
+tick() { tick=$((tick + 60)); export GIT_AUTHOR_DATE="$tick -0700" GIT_COMMITTER_DATE="$tick -0700"; }
+commit() { tick; git add -A; git commit -q -m "$1"; }
+mkdir -p dir/sub
+seq 1 10 >file; echo a >dir/a; echo b >dir/sub/b; commit initial; git tag -a -m 'version 1' v1
+seq 1 12 >file; commit 'second
+
+Cc: Carol <carol@example.com>
+Reviewed-by: Rev Iewer <rev@example.com>'
+git checkout -q -b side HEAD~1
+echo c >dir/c; commit 'on side'
+git checkout -q main
+tick; git merge -q --no-edit side
+git rm -q -r dir/sub; commit 'remove sub'
+echo secret >secret; commit 'add secret'
+git tag light
+git tag -a -m 'version 2' v2
+echo last >>file; commit 'Größe geändert'
+# remotes for request-pull
+git clone -q --bare . ../home/pub.git
+git -C ../home/pub.git tag -a -m 'pull this' for-you
+git config remote.pub.url ../home/pub.git
+# patches
+git format-patch -q -o patches v1
+git format-patch -q -o cover --cover-letter -2
+sed -e 's/\*\*\* SUBJECT HERE \*\*\*/A series/' -e 's/\*\*\* BLURB HERE \*\*\*/Blurb./' cover/0000* >cover/x && mv cover/x cover/0000-cover-letter.patch
+# a quilt series
+mkdir quilt
+printf 'From: Quilt Author <quilt@example.com>\nSubject: from quilt\n\nbody\n---\n' >quilt/one.patch
+git diff HEAD~1 HEAD -- file >>quilt/one.patch
+printf 'no author here\n\n' >quilt/two.patch
+printf 'diff --git a/new b/new\nnew file mode 100644\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+new\n' >>quilt/two.patch
+printf '# comment\none.patch -p1\n\ntwo.patch\n' >quilt/series
+printf 'one.patch\nmissing.patch\n' >quilt/bad-series
+# what send-email talks to
+cat >sendmail <<'X'
+#!/bin/sh
+echo "args: $*" >>sent
+cat >>sent
+X
+chmod +x sendmail
+printf 'alias bob "Bob" <bob@example.com>\nalias team bob, "Eve" <eve@example.com>\n' >aliases
+# The progress depends on the time; messages name the scripts and temporary
+# files; each letter has a date and an identifier.
+cat >filter <<'X'
+#!/bin/sh
+tr '\r' '\n' | sed -e '/^Rewrite /d' -e 's/^Date: .*/Date: X/' \
+	-e 's/<[0-9]\{14\}\.[0-9]*-/<X-/g' -e 's,/tmp/[A-Za-z0-9_]\{10\},/tmp/X,g' \
+	-e 's,/[^ ]*/\(git-[a-z]*-*[a-z]*: line\),\1,g' -e 's,/[^ ]*/\(git-send-email line\),\1,g'
+X
+# run <command>: its output through the filter, what it sent, and its status
+cat >run <<'X'
+"$@" >out 2>err
+r=$?
+for f in out err sent; do
+	test ! -f $f || { echo "== $f"; ./filter <$f; rm $f; }
+done
+exit $r
+X
+chmod +x filter
+printf '/patches\n/cover\n/quilt\n/sendmail\n/aliases\n/filter\n/run\n/out\n/err\n/sent\n' >.git/info/exclude
+git config sendemail.from 'Me <me@example.com>'
+git config sendemail.confirm never
+git config sendemail.xmailer true
+git config gc.auto 0
+git config maintenance.auto false
+git repack -adkq
+rm -rf .git/hooks/*.sample

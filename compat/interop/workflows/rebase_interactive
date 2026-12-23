@@ -1,0 +1,13 @@
+# A todo list that one implementation writes and stops in, and the other goes on with.
+A @base
+A @diverge
+B edit: printf '#!/bin/sh\nsed -e "1s/pick/edit/" -e "2s/pick/reword/" "$1" >"$1.new" && echo "exec echo ran >ran" >>"$1.new" && mv "$1.new" "$1"\n' >../editor &&
+  chmod +x ../editor && GIT_SEQUENCE_EDITOR=../editor git rebase -i HEAD~1 side
+B amend: echo amended >>two.txt && git update-index two.txt && git commit -q --amend -m "side1 amended"
+C todo: GIT_EDITOR=cat git rebase --edit-todo && git rebase --show-current-patch
+C continue: GIT_EDITOR='sh -c "echo reworded >\"\$1\"" -' git rebase --continue
+C autosquash: echo fix >>side.txt && git update-index side.txt && git commit -q --fixup=HEAD && GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash HEAD~2
+C fails =1: git rebase -x false HEAD~1
+C abort: git rebase --abort
+C fails-again =1: git rebase -x false HEAD~1
+C quit: git rebase --quit

@@ -262,7 +262,9 @@ pub fn cmd_multi_pack_index(
 
     disable_replace_refs();
     repo_config(Some(the_repository()), &mut git_default_config);
-    *opts.object_dir.borrow_mut() = the_repository().objects().source_path().to_vec();
+    if the_repository().has_git_dir() {
+        *opts.object_dir.borrow_mut() = the_repository().objects().source_path().to_vec();
+    }
 
     parse_options(&mut args, prefix, &options, USAGE, 0);
     let Some(func) = func.get() else { BUG!("no subcommand was selected") };

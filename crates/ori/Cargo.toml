@@ -38,6 +38,10 @@ path = "src/merge_one_file.rs"
 name = "git-merge-resolve"
 path = "src/merge_resolve.rs"
 
+[[bin]]
+name = "scalar"
+path = "src/scalar.rs"
+
 [dependencies]
 gitcore = { path = "../gitcore" }
 

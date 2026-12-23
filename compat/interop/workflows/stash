@@ -1,0 +1,13 @@
+# Stashes made by one implementation and used by the other.
+A @base
+A @diverge
+B push: echo work >>two.txt && echo staged >>three.txt && git add three.txt && echo untracked >u.txt && git stash push -u -m "all of it"
+B keep: echo index >>a.txt && git add a.txt && echo tree >>dir/b.txt && git stash push --keep-index
+C list machine: git stash list --format='%gd %H %s' && git stash show --name-status --include-untracked stash@{1}
+C clean: git reset -q --hard
+C apply: git stash apply --index stash@{1}
+C commit: git add -A && git commit -q -m applied && sed 's/^10$/ten/' a.txt >t && mv t a.txt && git commit -q -a -m ten
+C conflict =1: git stash pop
+C drop: git reset -q --hard && git stash drop
+C to-branch: git stash branch stashed
+C by-hand: echo by-hand >>two.txt && git stash store -m by-hand $(git stash create) && git stash list
