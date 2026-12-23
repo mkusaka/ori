@@ -1,0 +1,50 @@
+# References
+~/full 0 git update-ref refs/heads/new main; git for-each-ref; ls .git/*.lock .git/refs/heads
+~/full 0 git update-ref -m moved HEAD HEAD~1; git reflog; git rev-parse HEAD
+~/full 0 git update-ref -d refs/heads/side; git for-each-ref
+~/full 0 git branch -m side other; git for-each-ref; git reflog other
+~/full 0 git symbolic-ref HEAD refs/heads/side; git symbolic-ref HEAD
+~/full 0 git pack-refs --all; git for-each-ref; ls .git | grep packed
+git update-ref --stdin <tags; ~/full 0 git pack-refs --all; git for-each-ref | wc -l; ls .git | grep packed
+git update-ref --stdin <tags; ~/full 8 git pack-refs --all; git for-each-ref | wc -l; ls .git | grep packed
+git update-ref --stdin <tags; ~/up pack-refs --all; ~/full 8 git update-ref -d refs/heads/side; git for-each-ref | wc -l; ls .git | grep packed
+git update-ref --stdin <tags; ~/up pack-refs --all; ~/full 0 git update-ref -d refs/heads/side; git for-each-ref | wc -l; ls .git | grep packed
+~/full 0 git reflog expire --expire=all --all; git reflog
+~/full 0 git reflog expire --expire=now --updateref --rewrite main; git reflog; git rev-parse main
+~/full 0 git reflog delete --updateref main@{0}; git reflog main; git rev-parse main
+~/full 0 git -c core.lockfilePid=true update-ref refs/heads/new main; git for-each-ref; find .git -name '*.lock' -o -name '*.pid'
+git update-ref --stdin <tags; ~/full 4 git refs migrate --ref-format=$(case $(git rev-parse --show-ref-format) in files) echo reftable;; *) echo files;; esac); rm -rf .git/ref_migration.*; git for-each-ref | wc -l
+# A transaction that is given up when the new packed-refs file is ready
+~/up pack-refs --all; printf 'start\ndelete refs/heads/side\nprepare\nabort\n' | git update-ref --stdin; git for-each-ref; ls .git | grep packed
+~/up pack-refs --all; printf 'start\ndelete refs/heads/side\nprepare\n' | git update-ref --stdin; git for-each-ref; ls .git | grep packed
+# Empty directories where the new name goes
+~/up pack-refs --all; [ -d .git/reftable ] || mkdir -p .git/refs/heads/topic/x/y; git branch -M side topic; git for-each-ref
+~/up pack-refs --all; [ -d .git/reftable ] || mkdir -p .git/refs/heads/topic/x/y; git branch -C side topic; git for-each-ref
+~/up pack-refs --all; [ -d .git/reftable ] || { mkdir -p .git/refs/heads/topic/x; echo >.git/refs/heads/topic/x/file; }; git branch -M side topic; git for-each-ref
+# Objects
+~/full 0 git hash-object -w tags
+~/full 0 git add large; git ls-files
+~/full 1 git -c core.bigFileThreshold=1k add large; git ls-files
+~/full 1 git -c core.fsync=all -c core.fsyncMethod=batch add large; git ls-files
+~/full 0 git commit --allow-empty -m empty; git log --format=%s; find .git -name '*.lock'
+~/full 0 git unpack-objects <all.pack; git -C small.git count-objects
+~/full 0 git -C small.git unpack-objects <all.pack; git -C small.git count-objects
+~/full 0 git repack -q -a -d; git fsck; git count-objects -v
+~/full 2 git repack -q -a -d -b; git fsck
+~/full 0 git index-pack -o x.idx all.pack; ls x.*
+~/full 0 git update-server-info; find .git/info .git/objects/info -type f
+~/full 0 git commit-graph write --reachable; find .git/objects/info -type f
+~/full 0 git commit-graph write --reachable --split; find .git/objects/info -type f
+~/up repack -q -a -d; ~/full 0 git multi-pack-index write; ls .git/objects/pack | sed 's/-.*\././'
+~/up repack -q -a -d; ~/full 0 git repack -q -a -d --write-midx --write-bitmap-index; ls .git/objects/pack | sed 's/-.*\././'
+git update-ref --stdin <tags; ~/full 8 git pack-refs --all; ~/full 8 git gc -q; git fsck
+# The same objects once more
+git -c core.bigFileThreshold=1k add large; git rm -q --cached large; git -c core.bigFileThreshold=1k add large; git count-objects -v; git ls-files -s
+cp large large2; git -c core.bigFileThreshold=1k add large large2; git count-objects -v; git ls-files -s
+cp large large2; seq 1 4000 >large3; git -c core.bigFileThreshold=1k add large large2 large3; git count-objects -v; git verify-pack .git/objects/pack/*.idx
+git -C small.git unpack-objects <all.pack; git -C small.git unpack-objects <all.pack; git -C small.git count-objects
+~/up repack -q -a -d; GIT_TEST_MIDX_WRITE_REV=1 git multi-pack-index write --bitmap; ls .git/objects/pack | sed 's/-.*\././'; git rev-list --use-bitmap-index --count --all
+~/up repack -q -a -d; GIT_TEST_MIDX_WRITE_REV=1 git multi-pack-index write --bitmap; GIT_TEST_MIDX_WRITE_REV=1 git multi-pack-index write --bitmap; ls .git/objects/pack | sed 's/-.*\././'
+# The mapping between the two hash algorithms
+git init -q compat; cd compat; git config core.repositoryFormatVersion 1; git config extensions.compatObjectFormat $(case $(git rev-parse --show-object-format) in sha1) echo sha256;; *) echo sha1;; esac); echo a >a; git add a; echo junk >.git/objects/loose-object-idx; echo b >b; git -c core.fsync=all -c core.fsyncMethod=batch add b; git ls-files -s; git cat-file -p :a
+git init -q compat; cd compat; git config core.repositoryFormatVersion 1; git config extensions.compatObjectFormat $(case $(git rev-parse --show-object-format) in sha1) echo sha256;; *) echo sha1;; esac); echo a >a; ~/full 0 git add a; ls .git .git/objects
