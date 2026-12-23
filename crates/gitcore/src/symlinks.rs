@@ -183,21 +183,13 @@ pub fn invalidate_lstat_cache() {
     DEFAULT_CACHE.with_borrow_mut(CacheDef::reset);
 }
 
-pub fn lstat_cache_aware_rmdir(path: &[u8]) -> i32 {
-    let ret = rmdir(path);
-    if ret == 0 {
-        invalidate_lstat_cache();
-    }
-    ret
-}
-
 fn is_original_cwd(path: &[u8]) -> bool {
     crate::setup::original_cwd().is_some_and(|c| c == path)
 }
 
 fn do_remove_scheduled_dirs(removal: &mut Vec<u8>, new_len: usize) {
     while removal.len() > new_len {
-        if is_original_cwd(removal) || lstat_cache_aware_rmdir(removal) != 0 {
+        if is_original_cwd(removal) || rmdir(removal) != 0 {
             break;
         }
         loop {

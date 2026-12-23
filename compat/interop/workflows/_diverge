@@ -1,0 +1,8 @@
+# Two branches with a conflict in a.txt, without commands that switch.
+A side1: git branch side && git symbolic-ref HEAD refs/heads/side &&
+  sed 's/^5$/side/' a.txt >t && mv t a.txt && git update-index a.txt && git commit -q -m side1
+A side2: echo new >side.txt && chmod +x side.txt && git update-index --add side.txt && git commit -q -m side2
+A side3: sed 's/^9$/nine/' a.txt >t && mv t a.txt && git update-index a.txt && git commit -q -m side3
+A back: git read-tree -u -m side main && git symbolic-ref HEAD refs/heads/main
+A main1: sed 's/^5$/main/' a.txt >t && mv t a.txt && echo more >>dir/b.txt && git update-index a.txt dir/b.txt &&
+  git commit -q -m main1

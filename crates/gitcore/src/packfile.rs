@@ -151,9 +151,12 @@ static PACK_MAPPED: AtomicUsize = AtomicUsize::new(0);
 
 /// `pack_report()`
 pub fn pack_report(repo: &'static Repository) {
-    let (window_size, limit) = {
+    // Upstream does not prepare the settings for the report.
+    let (window_size, limit) = if repo.settings_prepared() {
         let s = repo.settings();
         (s.packed_git_window_size, s.packed_git_limit)
+    } else {
+        (0, 0)
     };
     // SAFETY: plain query.
     let pagesize = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };

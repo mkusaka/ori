@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 // Bits for the "flags" member of TodoItem
 pub(super) const TODO_EDIT_MERGE_MSG: u32 = 1 << 0;
-pub(super) const TODO_REPLACE_FIXUP_MSG: u32 = 1 << 1;
+pub(crate) const TODO_REPLACE_FIXUP_MSG: u32 = 1 << 1;
 pub(super) const TODO_EDIT_FIXUP_MSG: u32 = 1 << 2;
 
 pub const TODO_LIST_KEEP_EMPTY: u32 = 1 << 0;
@@ -58,7 +58,7 @@ impl TodoCommand {
 pub struct TodoItem {
     pub command: TodoCommand,
     pub commit: Option<CommitRef>,
-    pub(super) flags: u32,
+    pub(crate) flags: u32,
     pub(super) arg_len: usize,
     /// The offset of the command in the buffer
     pub(super) offset_in_buf: usize,

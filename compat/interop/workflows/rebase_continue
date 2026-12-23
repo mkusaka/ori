@@ -1,0 +1,9 @@
+# git rebase stopped by one implementation and continued with the other.
+A @base
+A @diverge
+B rebase =1: git rebase main side
+C state machine: git ls-files -u -z && git rev-parse REBASE_HEAD && git status --porcelain=v2 --branch
+C unresolved =1: GIT_EDITOR=: git rebase --continue
+C resolve: seq 1 4 >a.txt && printf 'both\n6\n7\n8\n9\n10\n' >>a.txt && git update-index a.txt
+C continue: GIT_EDITOR=: git rebase --continue
+C log machine: git log --format='%H %P %s' --name-status -4

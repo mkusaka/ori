@@ -21,11 +21,11 @@ cat >imp <<'E'
 #!/bin/sh
 f=$1; shift
 git fast-import "$@" <"${S-s}/$f" 2>err; r=$?
-sed -E -e 's/^(Memory total|       pools|     objects): .*/\1:/' -e 's/fast_import_crash_[0-9]+/fast_import_crash_X/' err >&2; rm err
+sed -E -e 's/^(Memory total|       pools|     objects): .*/\1:/' -e 's/fast_import_crash_[0-9]+/fast_import_crash_X/' -e 's/tmp_pack_[^'\'']*/tmp_pack_X/' err >&2; rm err
 d=$(git rev-parse --git-dir)
 rm -f "$d"/objects/pack/tmp_pack_*
 for c in "$d"/fast_import_crash_*; do
-	test -f "$c" && { sed -E -e 's/^( *fast-import process: ).*/\1/' -e 's/^( *parent process *: ).*/\1/' -e 's/^( *at ).*/\1/' "$c"; rm "$c"; }
+	test -f "$c" && { sed -E -e 's/^( *fast-import process: ).*/\1/' -e 's/^( *parent process *: ).*/\1/' -e 's/^( *at ).*/\1/' -e 's/tmp_pack_[^'\'']*/tmp_pack_X/' "$c"; rm "$c"; }
 done
 exit $r
 E
@@ -503,3 +503,14 @@ s
 M 160000 $none sm
 M 160000 $c1 same
 E
+# more than the buffer of the pack, and hardly compressible
+{
+	printf 'blob\nmark :1\ndata 1\nx\n'
+	i=0
+	while test $i -lt 4; do
+		i=$((i + 1))
+		printf 'blob\ndata <<END\n'
+		awk 'BEGIN { srand('$i'); for (i = 0; i < 30000; i++) printf "%d%s", rand() * 1000000000, i % 8 ? "" : "\n"; print "" }'
+		echo END
+	done
+} | s large

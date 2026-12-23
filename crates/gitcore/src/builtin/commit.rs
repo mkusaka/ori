@@ -3,8 +3,10 @@
 //! Copyright (c) 2007 Kristian Høgsberg <krh@redhat.com>
 //! Based on git-commit.sh by Junio C Hamano and Linus Torvalds
 
+use crate::add_patch::{InteractiveOptions, with_index_file};
 use crate::advice::{Advice, advice_enabled, die_resolve_conflict};
 use crate::alloc::CommitRef;
+use crate::builtin::add::interactive_add;
 use crate::cache_entry::CE_UPDATE;
 use crate::cache_tree::WRITE_TREE_SILENT;
 use crate::color::{GIT_COLOR_NORMAL, GitColorbool, color_parse, git_config_colorbool};
@@ -597,7 +599,42 @@ impl State {
         };
 
         if interactive {
-            die!("not ported: git commit --interactive and --patch");
+            r.hold_locked_index(&mut self.index_lock, LOCK_DIE_ON_ERROR);
+
+            refresh_cache_or_die();
+
+            if !index.write_locked(&mut self.index_lock, 0) {
+                die!("unable to create temporary index");
+            }
+
+            let opts = InteractiveOptions {
+                context: self.context.get(),
+                interhunkcontext: self.interhunkcontext.get(),
+                ..InteractiveOptions::default()
+            };
+            let path = self.index_lock.path().to_vec();
+            let failed = with_index_file(r, path.clone().leak(), || {
+                interactive_add(r, args, prefix, self.patch_interactive.get(), &opts) != 0
+            });
+            if failed {
+                die!("interactive add failed");
+            }
+
+            index.discard();
+            index.read_from(&path, r.git_dir());
+            if index.cache_tree_update(WRITE_TREE_SILENT) {
+                if self.index_lock.reopen() < 0 {
+                    die!("unable to write index file");
+                }
+                if !index.write_locked(&mut self.index_lock, 0) {
+                    die!("unable to update temporary index");
+                }
+            } else {
+                warning!("Failed to update main cache tree");
+            }
+
+            self.commit_style = CommitStyle::Normal;
+            return path;
         }
         if self.context.get() != -1 {
             die!("the option '{}' requires '{}'", "--unified", "--interactive/--patch");

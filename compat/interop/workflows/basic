@@ -1,0 +1,17 @@
+# add, commit and switch with everything that changes a worktree.
+A start: cd "$R" && git init -q start && cd start && echo 1 >f && git add f && git commit -q -m start
+A @base
+B add: mkdir new && echo n >new/n.txt && printf 'a\000b' >bin && echo '*.o' >.gitignore && echo o >x.o && git add -A && git add -f x.o
+B commit: git commit -q -m "new files" && echo n2 >>new/n.txt && git commit -q -a --amend -m "amended"
+B switch: git switch -c topic && git mv two.txt moved.txt && git rm -q three.txt && chmod -x run && git add -u && git commit -m topic
+B dirty: echo dirt >>a.txt && echo staged >>dir/b.txt && git add dir/b.txt && echo unstaged >>dir/b.txt && git add -N .gitignore
+B carry: git switch main
+C refuse =1: echo other >moved.txt && git switch topic
+C commit-part: rm moved.txt && git commit -q dir/b.txt -m partial && git commit -q --allow-empty -m empty
+C restore: git restore a.txt && git restore --source=HEAD~1 --staged --worktree dir/b.txt
+C reset-soft: git reset --soft HEAD~1
+C reset-mixed: git reset HEAD~1
+C reset-hard: git reset --hard && git checkout -B again v1 && git checkout --detach topic
+C file: git checkout main -- three.txt && git status --short
+C clean: echo u >untracked && mkdir d && echo u >d/u && git clean -d -f && git clean -X -n
+C branches: git switch main && git branch -D again && git branch -vv && git tag -a -m second v2 && git describe

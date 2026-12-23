@@ -1,0 +1,13 @@
+# git rebase stopped by one implementation; aborted and skipped with the other.
+A @base
+A @diverge
+B rebase =1: git rebase main side
+C abort: git rebase --abort
+C dirty =1: echo dirty >>two.txt && git rebase main
+C autostash =1: git rebase --autostash main
+C abort-stash: git rebase --abort && git diff
+C clean: git checkout-index -f two.txt && git update-index --refresh
+C apply =1: git rebase --apply main
+C abort-apply: git rebase --abort
+C again =1: git rebase --merge main
+C skip: git rebase --skip

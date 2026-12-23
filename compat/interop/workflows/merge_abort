@@ -1,0 +1,12 @@
+# Conflicts that are given up, and merges that do not make a commit.
+A @base
+A @diverge
+B merge =1: echo dirty >>dir/deep/c.txt && git merge side
+C abort: git merge --abort
+C squash =1: git merge --squash side
+C reset: git reset --merge
+C autostash =1: git merge --autostash side
+C abort-stash: git merge --abort && git diff
+C delete: git rm -q a.txt && git commit -q -m "a.txt is gone" -- a.txt
+C modify-delete =1: git merge side
+C quit: git merge --quit && git ls-files -u

@@ -1,0 +1,47 @@
+# A branch with a stack, fixups of its commits, and merges. The editor `see`
+# shows the template, `say` also replaces it by $MSG.
+git init -q -b main .
+git config maintenance.auto false
+c() { echo "$2" >"$1" && git add "$1" && git commit -q -m "$3"; }
+c a 1 one
+c b 1 two
+c c 1 three
+git branch lower
+printf 'four\n\nThe body.\n\nTrailer: x\n' >.git/msg
+echo 1 >d && git add d && git commit -q -F .git/msg --author='Other <other@example.com>'
+git branch side HEAD~2 && git checkout -q side && c s 1 'on the side'
+git checkout -q main && c b 2 five
+git checkout -q -b fixups main~2 && c e 1 base && c f 1 other
+echo 2 >e && git commit -q -a --fixup=HEAD~1
+echo 2 >f && git commit -q -a --squash=HEAD~1 -m 'more on other'
+echo 3 >e && EDITOR=: git commit -q -a --fixup=amend:HEAD~3
+git checkout -q -b amended fixups~3 && echo 9 >f && EDITOR='echo amended >' git commit -q -a --fixup=amend:HEAD
+echo 8 >f && git commit -q -a --squash=HEAD~1 -m 'squash body'
+git checkout -q -b merges main~3 && c m 1 'before the merge'
+git merge -q --no-ff -m 'merge side' side && c n 1 'after the merge'
+# A commit with several files and hunks, and one after it.
+git checkout -q -b many main~3 && seq 20 >l && git add l && git commit -q -m list
+{ echo 0; seq 9; echo ten; seq 11 20; echo 21; } >l && echo new >p && mkdir -p dir && echo q >dir/q && git rm -q a
+git add . && git commit -q -m 'many changes' && c t 1 'after many'
+git checkout -q main
+cat >.git/see <<'END'
+#!/bin/sh
+cat "$1"
+END
+cat >.git/say <<'END'
+#!/bin/sh
+cat "$1"
+printf '%b' "$MSG" >"$1"
+END
+chmod +x .git/see .git/say
+# `git checkout` of the branch $1, and of its commit.
+cat >.git/on <<'END'
+#!/bin/sh
+git read-tree -m -u HEAD "$1" && git symbolic-ref HEAD "refs/heads/$1"
+END
+cat >.git/at <<'END'
+#!/bin/sh
+git read-tree -m -u HEAD "$1" && git update-ref --no-deref HEAD "$1"
+END
+chmod +x .git/on .git/at
+git clone -q --bare . .git/x.git

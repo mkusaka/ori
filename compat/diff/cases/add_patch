@@ -179,8 +179,8 @@ cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c interactive.diffFilter=cat checkou
 cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c interactive.diffFilter=cat checkout -p -- f; git diff --no-color
 cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c interactive.diffFilter='sed 1d' -c color.ui=always checkout -p -- f; git diff --no-color
 cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c interactive.diffFilter='sed 1d' -c color.ui=always checkout -p -- f; git diff --no-color
-cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c interactive.diffFilter=false -c color.ui=always checkout -p -- f; git diff --no-color
-cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c interactive.diffFilter=false -c color.ui=always checkout -p -- f; git diff --no-color
+cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c interactive.diffFilter='cat >/dev/null; false' -c color.ui=always checkout -p -- f; git diff --no-color
+cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c interactive.diffFilter='cat >/dev/null; false' -c color.ui=always checkout -p -- f; git diff --no-color
 cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c interactive.diffFilter='sed s/^/x/' -c color.ui=always checkout -p -- f; git diff --no-color
 cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c interactive.diffFilter='sed s/^/x/' -c color.ui=always checkout -p -- f; git diff --no-color
 cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c diff.context=0 checkout -p -- f; git diff --no-color
