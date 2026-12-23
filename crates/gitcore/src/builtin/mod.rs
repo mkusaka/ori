@@ -6,6 +6,7 @@ pub mod checkout_worker;
 pub mod column;
 pub mod config;
 pub mod credential;
+pub mod diff;
 pub mod fsmonitor_daemon;
 pub mod get_tar_commit_id;
 pub mod hook;

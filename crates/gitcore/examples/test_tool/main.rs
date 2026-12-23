@@ -3,6 +3,7 @@
 // Every command has the same signature, whether or not it edits `args`.
 #![allow(clippy::ptr_arg)]
 
+mod checks;
 mod connection;
 mod files;
 mod hook;
@@ -13,7 +14,9 @@ mod pkt_line;
 mod progress;
 mod refs;
 mod run_command;
+mod shallow;
 mod simple_ipc;
+mod submodule;
 mod trace2;
 
 use gitcore::string_list::StringList;
@@ -24,10 +27,12 @@ use std::os::unix::ffi::OsStringExt;
 type Cmd = fn(&mut Vec<Vec<u8>>) -> i32;
 
 const CMDS: &[(&str, Cmd)] = &[
+    ("add-files", checks::cmd_add_files),
     ("cache-tree", index::cmd_cache_tree),
     ("check-connected", connection::cmd_check_connected),
     ("check-mailmap", objects::cmd_check_mailmap),
     ("column-filter", cmd_column_filter),
+    ("mapped-object", objects::cmd_mapped_object),
     ("dump-cache-tree", index::cmd_dump_cache_tree),
     ("dump-fsmonitor", index::cmd_dump_fsmonitor),
     ("dump-split-index", index::cmd_dump_split_index),
@@ -35,12 +40,17 @@ const CMDS: &[(&str, Cmd)] = &[
     ("files", files::cmd_files),
     ("fsmonitor-client", index::cmd_fsmonitor_client),
     ("fork-point", objects::cmd_fork_point),
+    ("fsck-names", checks::cmd_fsck_names),
+    ("fsck-objects", checks::cmd_fsck_objects),
     ("get-oid-mb", objects::cmd_get_oid_mb),
+    ("hash-object", checks::cmd_hash_object),
     ("help", cmd_help),
     ("hook", hook::cmd_hook),
+    ("ingest-pack", checks::cmd_ingest_pack),
     ("init", refs::cmd_init),
     ("interpret-branch-name", objects::cmd_interpret_branch_name),
     ("lazy-init-name-hash", index::cmd_lazy_init_name_hash),
+    ("mktag", checks::cmd_mktag),
     ("object-info", connection::cmd_object_info),
     ("pack-refs", refs::cmd_pack_refs),
     ("parse-options", parse_options::cmd_parse_options),
@@ -57,8 +67,10 @@ const CMDS: &[(&str, Cmd)] = &[
     ("rev-parse", objects::cmd_rev_parse),
     ("run-command", run_command::cmd_run_command),
     ("scrap-cache-tree", index::cmd_scrap_cache_tree),
+    ("shallow", shallow::cmd_shallow),
     ("simple-ipc", simple_ipc::cmd_simple_ipc),
     ("string-list", cmd_string_list),
+    ("submodule", submodule::cmd_submodule),
     ("trace2", trace2::cmd_trace2),
     ("update-ref", refs::cmd_update_ref),
     ("worktree", refs::cmd_worktree),

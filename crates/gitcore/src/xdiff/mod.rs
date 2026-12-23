@@ -93,7 +93,7 @@ pub struct XdiffError;
 pub struct XpParam<'a> {
     pub flags: u64,
     /// -I<regex>
-    pub ignore_regex: &'a [Regex],
+    pub ignore_regex: &'a [std::rc::Rc<Regex>],
     /// See Documentation/diff-options.adoc.
     pub anchors: &'a [Vec<u8>],
 }

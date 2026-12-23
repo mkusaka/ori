@@ -64,6 +64,7 @@ fn check_connected_promisor(
         let opts = ForEachObjectOptions {
             flags: ODB_FOR_EACH_OBJECT_PROMISOR_ONLY,
             prefix: Some(OidPrefix::new(oid, repo.hash_algo().hexsz())),
+            ..Default::default()
         };
         let err = repo.objects().for_each_object(None, &opts, &mut |_, _| {
             found = true;

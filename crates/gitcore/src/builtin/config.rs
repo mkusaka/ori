@@ -17,6 +17,7 @@ use crate::setup::have_repository;
 use crate::stdio::{self, puts, stdout};
 use crate::urlmatch::{UrlmatchCallbacks, UrlmatchConfig, url_normalize, urlmatch_config_entry};
 use crate::usage::{b, errno};
+use crate::worktree::get_worktrees;
 use crate::wrapper::{close, getenv, open, write_in_full};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -187,10 +188,7 @@ impl LocationArgs {
 }
 
 fn has_linked_worktrees(repo: &'static Repository) -> bool {
-    if crate::path::file_exists(&[repo.common_dir(), b"/worktrees"].concat()) {
-        die!("not ported: listing worktrees");
-    }
-    false
+    get_worktrees(repo).len() > 1
 }
 
 impl Location {

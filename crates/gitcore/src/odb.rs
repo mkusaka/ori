@@ -15,6 +15,7 @@ pub mod transaction;
 use crate::environment::{LOCAL_REPO_ENV, fspatheq};
 use crate::hash::ObjectId;
 use crate::hex::get_oid_hex;
+use crate::list_objects_filter_options::ListObjectsFilterOptions;
 use crate::object::ObjectType;
 use crate::object_file::hash_object_file;
 use crate::object_file_convert::{convert_object_file, repo_oid_to_algop};
@@ -213,10 +214,18 @@ pub type ForEachObjectCb<'a> = dyn FnMut(&ObjectId, Option<&mut ObjectInfo>) -> 
 
 /// `struct odb_for_each_object_options`
 #[derive(Default, Clone, Copy)]
-pub struct ForEachObjectOptions {
+pub struct ForEachObjectOptions<'a> {
     pub flags: u32,
     /// Only objects whose names match.
     pub prefix: Option<OidPrefix>,
+    /// Optional object filter that allows backends to skip yielding
+    /// objects that are excluded by the filter as an optimization. The
+    /// filter is a best-effort hint: backends may use it to skip
+    /// excluded objects (e.g. by consulting a reachability bitmap), but
+    /// are also free to ignore it entirely and yield every object. As a
+    /// consequence, callers must re-apply the filter on yielded objects
+    /// if they require strict filtering semantics.
+    pub filter: Option<&'a ListObjectsFilterOptions>,
 }
 
 /// Called with the contents of each object, or `None` for a large blob that has
@@ -709,7 +718,7 @@ impl Odb {
     pub fn for_each_object(
         &self,
         request: Option<&ObjectInfo>,
-        opts: &ForEachObjectOptions,
+        opts: &ForEachObjectOptions<'_>,
         cb: &mut ForEachObjectCb<'_>,
     ) -> i32 {
         self.source().for_each_object(request, cb, opts)

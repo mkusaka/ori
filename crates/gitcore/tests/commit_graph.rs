@@ -588,9 +588,45 @@ fn changed_path_filters() {
         bloom_filters(repo);
         repo.git(&["config", "commitGraph.changedPathsVersion", "3"]);
         compare(repo, "write --reachable");
-        repo.git(&["config", "--unset", "commitGraph.changedPathsVersion"]);
-        let out = repo.worker("worker", "write --reachable --changed-paths", b"");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("not ported"));
+    });
+}
+
+/// Filters are computed from the changes of commits.
+#[test]
+fn computes_changed_path_filters() {
+    formats(|repo| {
+        import(repo, "a", 40, DATES);
+        import(repo, "b", 9, DATES);
+        let mut stream = String::from("commit refs/heads/c\ncommitter C <c@example.com> 1700000000 +0000\ndata 0\n");
+        let commit = |s: &mut String, n| {
+            *s += &format!("commit refs/heads/c\ncommitter C <c@example.com> {} +0000\ndata 0\n", 1_700_000_001 + n);
+        };
+        // More paths than a filter covers, once only because of the directories
+        (0..600).for_each(|i| stream += &format!("M 100644 inline many/{i}\ndata 2\n{}\n", i % 10));
+        commit(&mut stream, 0);
+        (0..500).for_each(|i| stream += &format!("M 100755 inline d{}/e{i}/f\ndata 1\nx\n", i % 20));
+        commit(&mut stream, 1);
+        (0..511).for_each(|i| stream += &format!("M 100644 inline few/{i}\ndata 1\ny\n"));
+        // No changes, names that are not ASCII, and a removed directory
+        commit(&mut stream, 2);
+        commit(&mut stream, 3);
+        stream += "M 100644 inline \"\\303\\244/\\303\\266\"\ndata 1\nx\n";
+        commit(&mut stream, 4);
+        stream += "D few\nD d1\nR many moved\n";
+        repo.git_in(&["fast-import", "--quiet"], stream.as_bytes());
+        for version in ["1", "2"] {
+            repo.git(&["config", "commitGraph.changedPathsVersion", version]);
+            restore(repo, &BTreeMap::new());
+            compare(repo, "write --reachable --changed-paths");
+            bloom_filters(repo);
+            restore(repo, &BTreeMap::new());
+            compare(repo, "write --reachable --changed-paths --max-new-filters=10");
+            compare(repo, "write --reachable --changed-paths --split --max-new-filters=12");
+        }
+        // Computed again, as the version differs and there are other names
+        repo.git(&["config", "commitGraph.changedPathsVersion", "1"]);
+        compare(repo, "write --reachable --changed-paths");
+        bloom_filters(repo);
     });
 }
 
