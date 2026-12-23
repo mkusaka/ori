@@ -243,8 +243,9 @@ fn log_update(split: &IdentSplit<'_>, message: &[u8], opts: &WriteOptions) -> Lo
     LogUpdate {
         name: split.name.to_vec(),
         email: split.mail.to_vec(),
-        time: strtoumax(date, 10).0,
-        tz_offset: tz_to_minutes(sign * strtoumax(digits, 10).0 as i32) as i16,
+        // atol() and atoi()
+        time: strtoumax(date, 10).0.min(i64::MAX as u64),
+        tz_offset: tz_to_minutes((strtoumax(digits, 10).0 as i32).wrapping_mul(sign)) as i16,
         message: Some(message[..message.len().min(opts.block_size as usize / 2)].to_vec()),
         ..Default::default()
     }
