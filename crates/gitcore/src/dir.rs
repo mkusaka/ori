@@ -21,13 +21,14 @@ use crate::pathspec::{
 };
 use crate::read_cache::IndexState;
 use crate::refs::repo_resolve_gitlink_ref;
-use crate::repository::the_repository;
+use crate::repository::{Repository, the_repository};
 use crate::setup::{have_repository, is_nonbare_repository_dir, original_cwd};
 use crate::statinfo::StatData;
 use crate::strbuf;
 use crate::submodule::{is_submodule_active, submodule_name_to_gitdir};
 use crate::submodule_config::submodule_from_path;
 use crate::symlinks::has_symlink_leading_path;
+use crate::trace2;
 use crate::usage::{b, errno};
 use crate::utf8::skip_utf8_bom;
 use crate::wildmatch::{WM_CASEFOLD, WM_PATHNAME, wildmatch};
@@ -1984,12 +1985,29 @@ fn treat_leading_path(dir: &mut DirStruct, istate: &IndexState, path: &[u8], pat
     state == PathTreatment::Recurse
 }
 
+fn emit_traversal_statistics(dir: &DirStruct, repo: &Repository, path: &[u8]) {
+    if !trace2::is_enabled() {
+        return;
+    }
+    trace2::data_string("read_directory", Some(repo), "path", path);
+    let data = |key, value| trace2::data_intmax("read_directory", Some(repo), key, value);
+    data("directories-visited", dir.visited_directories as i64);
+    data("paths-visited", dir.visited_paths as i64);
+    let Some(uc) = &dir.untracked else { return };
+    data("node-creation", uc.dir_created.get().into());
+    data("gitignore-invalidation", uc.gitignore_invalidated.get().into());
+    data("directory-invalidation", uc.dir_invalidated.get().into());
+    data("opendir", uc.dir_opened.get().into());
+}
+
 /// Fills `dir.entries` and `dir.ignored` with what is below `path`, which is
 /// empty or ends with a slash; returns the number of the former.
 pub fn read_directory(dir: &mut DirStruct, istate: &IndexState, path: &[u8], pathspec: Option<&Pathspec>) -> usize {
+    trace2::region_enter("dir", "read_directory", Some(istate.repo));
     dir.visited_paths = 0;
     dir.visited_directories = 0;
     if has_symlink_leading_path(path) {
+        trace2::region_leave("dir", "read_directory", Some(istate.repo));
         return dir.entries.len();
     }
 
@@ -2004,6 +2022,8 @@ pub fn read_directory(dir: &mut DirStruct, istate: &IndexState, path: &[u8], pat
     }
     dir.entries.sort();
     dir.ignored.sort();
+    emit_traversal_statistics(dir, istate.repo, path);
+    trace2::region_leave("dir", "read_directory", Some(istate.repo));
     finish_untracked_cache(dir, istate);
     dir.entries.len()
 }
