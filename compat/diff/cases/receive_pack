@@ -86,10 +86,10 @@ printf '[receive "fsck"]\n\tmissingEmail\n' >>srv/.git/config; git receive-pack 
 . ./lib; git -C bare config receive.fsckObjects true; git -C bare config receive.fsck.bogus warn; push bare bad "$sb" "$(up heads/n 0 bad)"
 . ./lib; push bare new "$sb" "$(up heads/gone side 0)"
 . ./lib; p "$(up heads/gone side 0)" 0000 | git receive-pack --stateless-rpc bare
-. ./lib; push bare no "$sb delete-refs" "$(up heads/gone side 0)" "$(up tags/v1 v1 0)" "$(up heads/none side 0)" "$(up heads/none2 0 0)" 2>/dev/null
-. ./lib; push bare no "$sb atomic" "$(up heads/gone side 0)" "$(up heads/none side 0)" 2>/dev/null
-. ./lib; push bare no "$sb atomic" "$(up heads/gone main 0)" "$(up tags/v1 v1 0)" 2>/dev/null
-. ./lib; git -C bare config receive.denyDeletes true; push bare no "$sb" "$(up heads/gone side 0)" "$(up tags/v1 v1 0)" 2>/dev/null
+. ./lib; push bare no "$sb delete-refs" "$(up heads/gone side 0)" "$(up tags/v1 v1 0)" "$(up heads/none side 0)" "$(up heads/none2 0 0)"
+. ./lib; push bare no "$sb atomic" "$(up heads/gone side 0)" "$(up heads/none side 0)"
+. ./lib; push bare no "$sb atomic" "$(up heads/gone main 0)" "$(up tags/v1 v1 0)"
+. ./lib; git -C bare config receive.denyDeletes true; push bare no "$sb" "$(up heads/gone side 0)" "$(up tags/v1 v1 0)"
 . ./lib; git -C bare config receive.denyDeletes true; push bare all "$sb atomic" "$(up heads/n 0 fork)" "$(up heads/gone side 0)"
 . ./lib; push bare all "$sb" "$(up heads/main main fork)"
 . ./lib; git -C bare config receive.denyNonFastForwards true; push bare all "$sb" "$(up heads/main main fork)" "$(up heads/gone side new)"
@@ -101,7 +101,7 @@ printf '[receive "fsck"]\n\tmissingEmail\n' >>srv/.git/config; git receive-pack 
 . ./lib; git -C bare symbolic-ref refs/heads/alias refs/heads/side; push bare new "$sb atomic" "$(up heads/alias side new)" "$(up heads/side side mid)" "$(up heads/n 0 new)"
 . ./lib; git -C bare symbolic-ref refs/heads/alias refs/heads/side; push bare new "$sb" "$(up heads/alias side new)"
 . ./lib; git -C bare symbolic-ref refs/heads/alias refs/other/none; push bare new "$sb" "$(up heads/alias side new)"
-. ./lib; git -C bare symbolic-ref refs/heads/alias refs/heads/side; push bare no "$sb" "$(up heads/alias side 0)" 2>/dev/null
+. ./lib; git -C bare symbolic-ref refs/heads/alias refs/heads/side; push bare no "$sb" "$(up heads/alias side 0)"
 . ./lib; push srv new "$sb" "$(up heads/main main new)"
 . ./lib; push srv new "" "$(up heads/main main new)" "$(up heads/side side new)"
 . ./lib; push srv new "$sb atomic" "$(up heads/main main new)" "$(up heads/side side new)"
@@ -109,14 +109,14 @@ printf '[receive "fsck"]\n\tmissingEmail\n' >>srv/.git/config; git receive-pack 
 . ./lib; git -C srv config receive.denyCurrentBranch warn; push srv new "$sb" "$(up heads/main main new)"
 . ./lib; git -C srv config receive.denyCurrentBranch ignore; push srv new "$sb" "$(up heads/main main new)"
 . ./lib; git -C srv config receive.denyCurrentBranch false; push srv new "$sb" "$(up heads/main main new)"
-. ./lib; push srv no "$sb" "$(up heads/main main 0)" 2>/dev/null
-. ./lib; for i in refuse warn ignore; do git -C srv config receive.denyDeleteCurrent $i; push srv no "$sb" "$(up heads/main main 0)" 2>/dev/null; done
+. ./lib; push srv no "$sb" "$(up heads/main main 0)"
+. ./lib; for i in refuse warn ignore; do git -C srv config receive.denyDeleteCurrent $i; push srv no "$sb" "$(up heads/main main 0)"; done
 . ./lib; git -C srv config receive.denyCurrentBranch updateInstead; push srv new "$sb" "$(up heads/main main new)"; git -C srv status --short
 . ./lib; git -C srv config receive.denyCurrentBranch updateInstead; echo x >>srv/top; push srv new "$sb" "$(up heads/main main new)"
 . ./lib; git -C srv config receive.denyCurrentBranch updateInstead; echo x >>srv/top; git -C srv update-index top; push srv new "$sb" "$(up heads/main main new)"
 . ./lib; git -C srv config receive.denyCurrentBranch updateInstead; echo x >srv/new; push srv new "$sb" "$(up heads/main main new)"
 . ./lib; git -C srv config receive.denyCurrentBranch updateInstead; touch -t 200001010000 srv/top; push srv new "$sb" "$(up heads/main main new)"
-. ./lib; git -C srv config receive.denyCurrentBranch updateInstead; push srv no "$sb" "$(up heads/main main 0)" 2>/dev/null
+. ./lib; git -C srv config receive.denyCurrentBranch updateInstead; push srv no "$sb" "$(up heads/main main 0)"
 . ./lib; git -C unborn config receive.denyCurrentBranch updateInstead; push unborn all "$sb" "$(up heads/main 0 new)"
 . ./lib; git -C unborn config receive.denyCurrentBranch updateInstead; echo x >unborn/new; push unborn all "$sb" "$(up heads/main 0 new)"
 . ./lib; git -C srv config receive.denyCurrentBranch updateInstead; echo 'echo "$@"; pwd; env | grep ^GIT_ | grep -Ev "QUARANTINE|EXEC|TEMPLATE|TEXTDOMAIN" | sort; git update-index -q --refresh; git read-tree -u -m HEAD "$1"' | hook srv push-to-checkout; push srv new "$sb" "$(up heads/main main new)"
@@ -124,7 +124,7 @@ printf '[receive "fsck"]\n\tmissingEmail\n' >>srv/.git/config; git receive-pack 
 . ./lib; git -C srv config core.worktree "$PWD/gone"; push srv new "$sb" "$(up heads/main main new)"
 . ./lib; push wts new "$sb" "$(up heads/side side new)"
 . ./lib; git -C wts config receive.denyCurrentBranch updateInstead; push wts new "$sb" "$(up heads/side side new)"
-. ./lib; push wts no "$sb" "$(up heads/side side 0)" 2>/dev/null
+. ./lib; push wts no "$sb" "$(up heads/side side 0)"
 . ./lib; for i in pre-receive update post-receive post-update; do echo "echo $i \"\$@\"; echo err >&2; test $i = update || test $i = post-update || cat" | hook bare $i; done; push bare all "$sb" "$(up heads/main main new)" "$(up heads/n 0 fork)" "$(up heads/gone side 0)"
 . ./lib; for i in pre-receive update post-receive post-update; do echo "echo $i \"\$@\"; echo err >&2; test $i = update || test $i = post-update || cat" | hook bare $i; done; push bare all "" "$(up heads/main main new)" "$(up heads/n 0 fork)" "$(up heads/gone side 0)"
 . ./lib; for i in pre-receive update post-receive post-update; do echo "echo $i \"\$@\"; echo err >&2; test $i = update || test $i = post-update || cat" | hook bare $i; done; push bare all "$sb atomic" "$(up heads/main main new)" "$(up heads/n 0 fork)" "$(up heads/gone main 0)"
@@ -185,7 +185,7 @@ printf '[receive "fsck"]\n\tmissingEmail\n' >>srv/.git/config; git receive-pack 
 . ./lib; p "$(o main)  $(o new) refs/heads/x" 0000 | git receive-pack --stateless-rpc bare
 . ./lib; printf 'zzzz' | git receive-pack --stateless-rpc bare
 . ./lib; cap "$(up heads/main main new)" "report-status object-format=$algo" | git receive-pack --stateless-rpc bare
-. ./lib; echo 'env | grep ^GIT_PUSH_CERT | grep -v NONCE= | sort; git cat-file blob $GIT_PUSH_CERT' | hook bare pre-receive; cert "$(up heads/main main new)"; cat bare/out 2>/dev/null
+. ./lib; echo 'env | grep ^GIT_PUSH_CERT | grep -v NONCE= | sort; git cat-file blob $GIT_PUSH_CERT' | hook bare pre-receive; cert "$(up heads/main main new)"; cat bare/out
 . ./lib; git -C bare config receive.certNonceSeed seed; git -C bare config gpg.format ssh; git -C bare config gpg.ssh.allowedSignersFile "$PWD/signers"; echo 'env | grep ^GIT_PUSH_CERT | grep -v NONCE= | sort; git cat-file blob $GIT_PUSH_CERT' | hook bare pre-receive; cert "$(up heads/main main new)"
 . ./lib; git -C bare config receive.certNonceSeed seed; git -C bare config receive.certNonceSlop 10; nonce=1-abc cert "$(up heads/main main new)"
 . ./lib; git -C bare config receive.certNonceSeed seed; opt=; cert "$(up heads/main main new)" | tr '\0' ' ' | sed 's/push-cert=[^ ]*/cert/'

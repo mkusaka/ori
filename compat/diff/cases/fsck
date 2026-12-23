@@ -4,9 +4,9 @@ git fsck --no-references --no-dangling
 git fsck --no-references --tags
 git fsck --no-references --root
 git fsck --no-references --tags --root --unreachable
-git fsck --no-references --verbose 2>&1 | sort
+git fsck --no-references --verbose 2>&1
 git fsck
-git fsck --verbose 2>&1 | sort
+git fsck --verbose 2>&1
 git fsck --strict --progress 2>&1 | tr "\r" "\n" | tail -1
 git fsck --no-references --strict
 git fsck --no-references --no-full
@@ -39,7 +39,7 @@ cd s256 && git fsck --no-references --lost-found --strict
 . ./lib; drop $(cat blob); git fsck --no-references --name-objects
 . ./lib; drop $(cat blob); git fsck --no-references --connectivity-only
 . ./lib; drop $(cat blob); git fsck --no-references --connectivity-only --name-objects
-. ./lib; drop $(cat blob); git fsck --no-references --verbose 2>&1 | sort
+. ./lib; drop $(cat blob); git fsck --no-references --verbose 2>&1
 . ./lib; drop $(cat tree); git fsck --no-references --name-objects
 . ./lib; drop $(cat oid.v1); git fsck --no-references --name-objects
 . ./lib; drop $(cat commit); git fsck --no-references

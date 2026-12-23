@@ -14,7 +14,7 @@ git fetch-pack ../up main
 git fetch-pack ../up refs/heads/main refs/heads/none
 git fetch-pack -v ../up refs/heads/topic
 git fetch-pack -q ../up refs/heads/topic refs/tags/v2
-git fetch-pack -k ../up refs/heads/topic; ls .git/objects/pack | sed 's/\..*//'
+git fetch-pack -k ../up refs/heads/topic; ls .git/objects/pack
 git fetch-pack --include-tag ../up refs/heads/main
 git fetch-pack --thin -k ../up refs/heads/main; sed 's/ [0-9].*//' .git/objects/pack/*.keep; rm .git/objects/pack/*.keep
 git fetch-pack --depth=1 ../up refs/heads/main; cat .git/shallow

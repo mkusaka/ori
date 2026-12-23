@@ -1,9 +1,9 @@
 cd repo; git branch -h
 cd repo; git branch; git branch -a; git branch -r
 cd repo; git branch -v; git branch -av; git branch -rv
-cd repo; git branch -vv | sed "s|${PWD%/repo}|TOP|"
+cd repo; git branch -vv
 cd repo; git branch -v --abbrev=5; git branch -v --no-abbrev; git branch -v --abbrev=0; git -c core.abbrev=9 branch -v
-cd repo; git branch --color; git branch --color -a -v; git branch --color -vv | sed "s|${PWD%/repo}|TOP|"
+cd repo; git branch --color; git branch --color -a -v; git branch --color -vv
 cd repo; git -c color.branch=always -c color.branch.current=yellow -c color.branch.remote=bold -c color.branch.foo=red branch -a; git -c color.ui=always branch; git -c color.branch.local=foo branch; git -c color.branch.local branch
 cd repo; git branch --list 'd*'; git branch --list 'dev/*' main; git branch -l 'D*' -i; git branch -r --list 'origin/*'; git branch -a --list '*main'
 cd repo; git branch --sort=-committerdate; git branch --sort=objectname -a; git -c branch.sort=-refname branch; git -c branch.sort=-refname branch --sort=refname; git -c branch.sort branch; git branch --sort=foo
