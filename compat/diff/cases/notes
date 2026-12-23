@@ -51,6 +51,15 @@ git notes --ref a merge -s ours b; git notes --ref b merge a; git notes --ref b 
 git notes --ref a merge -v -v -s theirs b; git notes --ref c merge -v -v -v -s union b
 git notes --ref a merge -v -s union b; git notes --ref c merge -s cat_sort_uniq a
 git notes --ref a merge -v -s cat_sort_uniq b
+git notes --ref a merge b; for f in .git/NOTES_MERGE_WORKTREE/*; do echo resolved >"$f"; done; git notes merge --commit; echo "=$?"; git notes --ref a list; git log --format='%H %P%n%B' refs/notes/a; git reflog show refs/notes/a; ls .git
+git notes --ref a merge b; git notes merge --commit -v -v; echo "=$?"; git notes --ref a show; git notes merge --commit; echo "=$?"; git notes merge --commit x
+git notes --ref a merge b; rm .git/NOTES_MERGE_WORKTREE/*; git notes merge --commit; echo "=$?"; git notes --ref a list; git log --format='%H %P %s' refs/notes/a
+git notes --ref a merge b; mkdir -p x && cd x && git notes merge --commit; echo "=$?"; git log --format=%H refs/notes/a
+git notes --ref a merge b; git update-ref refs/notes/a refs/notes/a^; git notes merge --commit; echo "=$?"; git notes merge --abort; echo "=$?"
+# editor
+GIT_EDITOR=cat git notes add -f c3; echo "=$?"; GIT_EDITOR='echo edited >>' git notes edit c3; echo "=$?"; git notes show c3; GIT_EDITOR=cat git notes append c2; echo "=$?"; git notes show c2; GIT_EDITOR=false git notes edit c2
+# shown by other commands
+git log --format=medium --notes; git log --oneline --notes=a --notes=b; git log --no-notes; git log --format='%h %N' ; git -c notes.displayRef='refs/notes/*' log -2; GIT_NOTES_DISPLAY_REF=refs/notes/a git show c1; git show --notes=nothere c1
 git notes --ref a merge -s manual -v -v b; git notes --ref a merge -s bad b; echo "=$?"
 git notes --ref new merge a; git notes --ref a merge nothere; echo "=$?"; git notes --ref new2 merge nothere; echo "=$?"; git notes --ref a merge 'bad..name'; echo "=$?"; git notes --ref a merge HEAD:f1
 git -c notes.mergeStrategy=theirs notes --ref a merge b; echo "=$?"; git -c notes.b.mergeStrategy=ours -c notes.mergeStrategy=bad notes --ref b merge c; echo "=$?"; git -c notes.mergeStrategy=bad notes --ref a merge c

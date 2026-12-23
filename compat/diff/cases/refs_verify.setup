@@ -1,0 +1,3 @@
+. "$CASES/refs.setup"
+git worktree add -q --detach ../wt HEAD
+[ -s .git/packed-refs ] && [ -d ../wt ]

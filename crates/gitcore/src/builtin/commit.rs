@@ -1062,6 +1062,8 @@ impl State {
         }
 
         stream.borrow_mut().write(&sb);
+        // In C, exit() writes the buffered message if the identity is missing.
+        stream.borrow_mut().flush();
         if stream.borrow().error() {
             die_errno!("could not write commit template");
         }
