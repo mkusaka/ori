@@ -1,7 +1,5 @@
 //! Serving requests with protocol version 2. Ported from serve.c.
 
-mod pending;
-
 use crate::bundle_uri::{bundle_uri_advertise, bundle_uri_command};
 use crate::connect::text_line;
 use crate::hash::HashAlgo;
@@ -14,9 +12,9 @@ use crate::promisor_remote::{mark_promisor_remotes_as_accepted, promisor_remote_
 use crate::protocol_caps::cap_object_info;
 use crate::repository::Repository;
 use crate::trace2;
+use crate::upload_pack::{upload_pack_advertise, upload_pack_v2};
 use crate::usage::b;
 use crate::version::git_user_agent_sanitized;
-use pending::{upload_pack_advertise, upload_pack_v2};
 
 /// `struct protocol_capability`
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -1,0 +1,15 @@
+cd r && git merge-index ./show -a
+cd r && git merge-index ./show a z
+cd r && git merge-index ./show m
+cd r && git merge-index ./show nope
+cd r && git merge-index ./show -- -a
+cd r && git merge-index ./show -- a -- z
+cd r && git merge-index ./show -x
+cd r && FAIL=a git merge-index ./show -a
+cd r && FAIL=a git merge-index -o ./show -a
+cd r && FAIL=a git merge-index -o -q ./show -a
+cd r && FAIL=d/b git merge-index -q ./show -a
+cd r && FAIL=d/b git merge-index -o ./show a d/b a z d/b
+cd r && git merge-index ./missing a
+cd r && git merge-index a
+cd r && git merge-index -h

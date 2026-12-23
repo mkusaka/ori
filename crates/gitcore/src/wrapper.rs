@@ -1,9 +1,11 @@
 //! Thin wrappers around system calls. Ported from wrapper.c.
 
+use crate::parse::git_env_ulong;
 use crate::stdio::Stream;
 use crate::trace2;
 use crate::usage::{b, errno, set_errno};
 use std::ffi::CString;
+use std::sync::OnceLock;
 
 pub const MAX_IO_SIZE: usize = 8 * 1024 * 1024;
 
@@ -212,6 +214,15 @@ pub fn fopen_or_warn(path: &[u8]) -> Option<Stream> {
     s
 }
 
+/// `fopen_or_warn()` for writing.
+pub fn fopen_write_or_warn(path: &[u8], append: bool) -> Option<Stream> {
+    let s = fopen_write(path, if append { libc::O_APPEND } else { libc::O_TRUNC });
+    if s.is_none() {
+        warn_on_fopen_errors(path);
+    }
+    s
+}
+
 pub fn is_missing_file_error(e: i32) -> bool {
     e == libc::ENOENT || e == libc::ENOTDIR
 }
@@ -262,6 +273,50 @@ fn mkdstemps(pattern: &mut Vec<u8>, suffix_len: usize, mut create: impl FnMut(&[
     }
     pattern.clear();
     -1
+}
+
+fn memory_limit_check(size: usize) -> Result<(), String> {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| match git_env_ulong("GIT_ALLOC_LIMIT", 0) {
+        0 => usize::MAX,
+        limit => limit as usize,
+    });
+    if size > limit {
+        return Err(format!("attempting to allocate {size} over limit {limit}"));
+    }
+    Ok(())
+}
+
+fn do_xmallocz(size: usize) -> Result<Vec<u8>, String> {
+    let size = size.checked_add(1).ok_or("Data too large to fit into virtual memory space.")?;
+    memory_limit_check(size)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size)
+        .map_err(|_| format!("Out of memory, malloc failed (tried to allocate {size} bytes)"))?;
+    Ok(buf)
+}
+
+/// An empty buffer with room for the data of an object and one more byte. To be
+/// used where the size comes from outside; the limit is GIT_ALLOC_LIMIT.
+pub fn xmallocz(size: usize) -> Vec<u8> {
+    do_xmallocz(size).unwrap_or_else(|err| die!("{}", err))
+}
+
+pub fn xmallocz_gently(size: usize) -> Option<Vec<u8>> {
+    do_xmallocz(size).map_err(|err| error!("{}", err)).ok()
+}
+
+/// Like [`git_mkstemps_mode`], but dies on failure.
+pub fn xmkstemp_mode(template: &mut Vec<u8>, mode: u32) -> i32 {
+    let orig = template.clone();
+    let fd = git_mkstemps_mode(template, 0, mode);
+    if fd < 0 {
+        let saved_errno = errno();
+        let nonrelative = crate::abspath::absolute_path(if template.is_empty() { &orig } else { template });
+        set_errno(saved_errno);
+        die_errno!("Unable to create temporary file '{}'", b(&nonrelative));
+    }
+    fd
 }
 
 /// Creates a unique file from a `...XXXXXX<suffix>` template. On failure the

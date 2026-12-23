@@ -127,6 +127,14 @@ impl<V> StrMap<V> {
         self.entries.len() - self.free.len()
     }
 
+    /// `strmap_partial_clear()`: removes all entries, but keeps the size of the
+    /// table, on which the order of future entries depends.
+    pub fn partial_clear(&mut self) {
+        self.table.fill(NONE);
+        self.entries.clear();
+        self.free.clear();
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

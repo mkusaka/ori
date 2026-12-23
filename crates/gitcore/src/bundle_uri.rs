@@ -1,6 +1,7 @@
 //! Bundles that a server or a URI offers in order to speed up fetches. Ported
 //! from bundle-uri.c.
 
+use crate::bundle::{VERIFY_BUNDLE_FSCK, VERIFY_BUNDLE_QUIET, is_bundle, read_bundle_header, unbundle};
 use crate::config::{
     ConfigErrorAction, ConfigScope, ParseOptions, ValuePattern, config_error_nonbool,
     git_config_from_file_with_options, parse_config_key, repo_config, repo_config_set_multivar_gently,
@@ -18,7 +19,6 @@ use crate::stdio::Stream;
 use crate::strbuf;
 use crate::strmap::StrMap;
 use crate::trace2;
-use crate::transport::pending::{VERIFY_BUNDLE_FSCK, VERIFY_BUNDLE_QUIET, is_bundle, read_bundle_header, unbundle};
 use crate::usage::b;
 use crate::wrapper::{close, unlink, unlink_or_warn};
 use std::cell::{Cell, RefCell};

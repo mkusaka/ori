@@ -1,0 +1,417 @@
+git blame text
+git blame -- text
+git blame HEAD text
+git blame text HEAD
+git blame -- text HEAD
+git blame -- text v1 v2
+git blame v2 -- text
+git blame text v2
+git blame v1..v2 text
+git blame ^v2 text
+git blame ^v1 v2 -- text
+git blame main..side -- text
+git blame v2 -- nothing
+git blame nothing
+git blame -- nothing
+git blame
+git blame --
+git blame v1
+git blame -h
+git annotate -h
+git blame --help-me text
+git blame --no-such text
+git annotate
+git blame v2 v1 -- text
+git blame v2 v1 text
+git blame ^v1 ^v2 text
+git blame HEAD^{tree} text
+git blame v1^{} -- text
+git blame main.c
+git blame -M main.c
+git blame -M1 main.c
+git blame -M100 main.c
+git blame -M0 main.c
+git blame -Mx main.c
+git blame -M --porcelain main.c
+git blame -M --score-debug main.c
+git blame -M5 --score-debug main.c
+git blame copy.c
+git blame -C copy.c
+git blame -C -C copy.c
+git blame -C -C -C copy.c
+git blame -CCC copy.c
+git blame -C1 -C1 -C1 copy.c
+git blame -C200 -C -C copy.c
+git blame -M200 -C10 -C -C --score-debug copy.c
+git blame -M3 -C30 -C -C --score-debug copy.c
+git blame -C -C --show-stats copy.c
+git blame -C -C -C --porcelain copy.c
+git blame -C -C -C --incremental copy.c
+git blame -C -C -C -f -n copy.c
+git blame -C -C -C main.c
+git blame -C -C -C -w main.c
+git blame --find-copies-harder copy.c
+git blame -C -C -C text
+git blame -C -C -C --line-porcelain -s dir/renamed
+git blame --no-follow dir/renamed
+git blame dir/renamed
+git blame --no-follow --porcelain dir/renamed
+git blame --follow dir/renamed
+git blame --porcelain dir/renamed
+git blame --line-porcelain dir/renamed
+git blame --incremental dir/renamed
+git blame -f text
+git blame -n text
+git blame -fn text
+git blame -s text
+git blame -e text
+git blame -sn text
+git blame -l text
+git blame -t text
+git blame -c text
+git blame -ce text
+git blame -ct text
+git blame -cl text
+git blame -b v2 text
+git blame -b text
+git blame -bl ^v2 text
+git blame --root text
+git blame --root --porcelain text
+git blame --abbrev=4 text
+git blame --abbrev=12 text
+git blame --abbrev=1 text
+git blame --abbrev=0 text
+git blame --abbrev=39 text
+git blame --abbrev=40 text
+git blame --abbrev=64 text
+git blame --abbrev=100 text
+git blame --no-abbrev text
+git blame -b --abbrev=40 ^v2 text
+git blame --abbrev=x text
+git -c core.abbrev=9 blame text
+git -c core.abbrev=no blame text
+git blame --abbrev text
+git blame --porcelain text
+git blame -p v2 -- text
+git blame -p ^v2 text
+git blame --line-porcelain text
+git blame --porcelain --no-porcelain text
+git blame --incremental text
+git blame --incremental ^v2 text
+git blame --incremental --porcelain text
+git blame --show-stats text
+git blame --show-stats -M main.c
+git blame --show-stats --no-follow dir/renamed
+git blame --progress --porcelain text
+git blame --progress --incremental text
+git blame --no-progress --porcelain text
+git blame --progress text
+git blame --score-debug text
+git blame -w main.c
+git blame -w -M main.c
+git blame --ignore-space-change main.c
+git blame crlf
+git -c core.autocrlf=true blame crlf
+git -c core.autocrlf=input blame crlf
+git blame empty
+git blame --porcelain empty
+git blame -L1 empty
+git blame -L1,1 empty
+git blame -L0 empty
+git blame -L, empty
+git blame -L:x empty
+git blame incomplete
+git blame --porcelain incomplete
+git blame --line-porcelain incomplete
+git blame -L1 incomplete
+git blame -L1,1 --porcelain incomplete
+git blame binary
+git blame -p binary
+git blame link
+git blame -p link
+git blame dir
+git blame HEAD dir
+git blame odd*/*
+git blame -f -p odd*/*
+git blame --line-porcelain -f odd*/*
+cd dir && git blame renamed
+cd dir && git blame ../text
+cd dir && git blame -f ../text
+cd dir && git blame ../../elsewhere
+cd dir && git blame -C -C -C -- renamed
+cd dir && git blame HEAD -- dir/renamed
+git blame -L3 text
+git blame -L3,5 text
+git blame -L5,3 text
+git blame -L3,+2 text
+git blame -L7,-3 text
+git blame -L,3 text
+git blame -L3, text
+git blame -L/8/ text
+git blame -L/8/,+2 text
+git blame -L/8/,/9/ text
+git blame -L^/8/ text
+git blame -L/nothing/ text
+git blame -L/[/ text
+git blame -L3,3 -L5,6 text
+git blame -L3,6 -L5,8 text
+git blame -L5,6 -L1,2 text
+git blame -L2,3 -L/line/,+1 text
+git blame -L2,3 -L4,5 -p text
+git blame -L1000 text
+git blame -L14 text
+git blame -L13 text
+git blame -L1,1000 text
+git blame -L-3 text
+git blame -L0 text
+git blame -L0,0 text
+git blame -L3,0 text
+git blame -L3,+0 text
+git blame -Lx text
+git blame -L text
+git blame -L3,4x text
+git blame -L2,3 -L --no-L text
+git blame -L:main main.c
+git blame -L:helper main.c
+git blame -L:nothing main.c
+git blame -L:main,3 main.c
+git blame -L:main -L:helper main.c
+git blame -L:main -L^:helper main.c
+git blame --incremental -L5,6 -L1,2 text
+git blame -M -L3,5 --incremental main.c
+git blame --date=iso text
+git blame --date=iso-strict text
+git blame --date=rfc text
+git blame --date=raw text
+git blame --date=unix text
+git blame --date=short text
+git blame --date=default text
+git blame --date=normal text
+git blame --date=local text
+git blame --date=iso-local text
+GIT_TEST_DATE_NOW=2000000000 git blame --date=relative text
+GIT_TEST_DATE_NOW=2000000000 git blame --date=human text
+git blame --date=format:%Y text
+git blame '--date=format:%A in %Y' text
+git blame --date=format: text
+git blame --date=nonsense text
+git blame --date=short -c text
+git annotate --date=short text
+git annotate --date=iso-local text
+git blame --date=short -t text
+git -c blame.date=short blame text
+git -c blame.date=relative blame --date=raw text
+git -c blame.date=short annotate text
+git -c blame.date=iso-local annotate text
+git -c blame.date=nonsense blame text
+git -c log.date=short blame text
+git -c blame.date blame text
+git annotate text
+git annotate -M main.c
+git annotate -p text
+git annotate -e text
+git annotate ^v2 text
+git annotate -b ^v2 text
+git annotate --root text
+git annotate v2 text
+git annotate -L3,4 text
+git pickaxe text
+git pickaxe -h
+git -c blame.showRoot=true blame text
+git -c blame.showRoot=true blame --no-root text
+git -c blame.showRoot=x blame text
+git -c blame.blankBoundary=true blame text
+git -c blame.blankBoundary blame --no-b text
+git -c blame.blankBoundary=true blame -p text
+git -c blame.showEmail=true blame text
+git -c blame.showEmail=true blame --no-show-email text
+git -c blame.showEmail=true -c blame.showEmail=false blame text
+git blame --color-lines text
+git blame --color-by-age text
+git blame --color-lines --color-by-age text
+git blame --color-lines -c text
+git blame --color-lines -p text
+git blame --color-lines -L1,2 -L4,5 -n text
+git blame --color-by-age main.c
+git -c blame.coloring=repeatedLines blame text
+git -c blame.coloring=highlightRecent blame text
+git -c blame.coloring=repeatedLines -c blame.coloring=highlightRecent blame text
+git -c blame.coloring=repeatedLines -c blame.coloring=none blame text
+git -c blame.coloring=highlightRecent blame --color-lines text
+git -c blame.coloring=nonsense blame text
+git -c blame.coloring blame text
+git -c color.blame.repeatedLines='bold red' blame --color-lines text
+git -c color.blame.repeatedLines=nonsense blame --color-lines text
+git -c color.blame.repeatedLines blame --color-lines text
+git -c color.blame.repeatedLines= blame --color-lines text
+git -c color.blame.highlightRecent=red,2005-04-09,green,2010-01-01,blue blame --color-by-age text
+git -c color.blame.highlightRecent=red blame --color-by-age text
+git -c color.blame.highlightRecent=red,2005-04-09 blame text
+git -c color.blame.highlightRecent=nonsense blame text
+git -c color.blame.highlightRecent blame text
+git -c color.blame.highlightRecent= blame --color-by-age text
+git blame --ignore-rev variable main.c
+git blame --ignore-rev variable --ignore-rev reindent main.c
+git blame --ignore-revs-file ignore main.c
+git blame --ignore-revs-file ignore --ignore-revs-file= main.c
+git blame --ignore-revs-file ignore --no-ignore-revs-file main.c
+git blame --ignore-revs-file nothing main.c
+git blame --ignore-rev nothing main.c
+git blame --ignore-rev v1^{tree} main.c
+git blame --ignore-rev v1 main.c
+git blame --ignore-rev v2 text
+git blame --ignore-rev merged text
+git blame --ignore-rev main~4 --ignore-rev v2 -M text
+git blame -p --ignore-revs-file ignore main.c
+git blame --incremental --ignore-revs-file ignore main.c
+git -c blame.markIgnoredLines=true blame --ignore-revs-file ignore main.c
+git -c blame.markIgnoredLines=true -c blame.markUnblamableLines=true blame --ignore-revs-file ignore --ignore-rev moved --ignore-rev v2 main.c
+git -c blame.markIgnoredLines=true -c blame.markUnblamableLines=true blame --ignore-rev merged --ignore-rev v2 text
+git -c blame.markIgnoredLines=true -c blame.markUnblamableLines=true blame -p --ignore-rev merged --ignore-rev v2 text
+git -c blame.markIgnoredLines=true -c blame.markUnblamableLines=true blame --line-porcelain --ignore-rev merged --ignore-rev v2 text
+git -c blame.markIgnoredLines=true -c blame.markUnblamableLines=true blame --abbrev=40 --ignore-rev merged --ignore-rev v2 text
+git -c blame.markIgnoredLines=x blame text
+git -c blame.ignoreRevsFile=ignore blame main.c
+git -c blame.ignoreRevsFile=ignore blame --no-ignore-revs-file main.c
+git -c blame.ignoreRevsFile=ignore -c blame.ignoreRevsFile= blame main.c
+git -c blame.ignoreRevsFile=nothing blame main.c
+git -c blame.ignoreRevsFile=':(optional)nothing' blame main.c
+git -c blame.ignoreRevsFile blame main.c
+echo nonsense >bad; git blame --ignore-revs-file bad main.c
+git rev-parse v1^{tree} v1 reindent >list; git blame --ignore-revs-file list main.c
+printf '%040d\n%064d\n' 1 1 | sed -n "$(test $(git rev-parse --show-object-format) = sha1 && echo 1 || echo 2)p" >list; git blame --ignore-revs-file list main.c
+cp ignore .git-blame-ignore-revs; git blame main.c
+cp ignore .git-blame-ignore-revs; cd dir && git blame ../main.c
+cp ignore .git-blame-ignore-revs; git blame --no-ignore-revs-file main.c
+cp ignore .git-blame-ignore-revs; git -c blame.ignoreRevsFile= blame main.c
+cp ignore .git-blame-ignore-revs; git blame --ignore-revs-file= --ignore-rev variable main.c
+ln -s ignore .git-blame-ignore-revs; git blame main.c
+mkdir .git-blame-ignore-revs; git blame main.c
+echo nonsense >.git-blame-ignore-revs; git blame main.c
+: >.git-blame-ignore-revs; git blame main.c
+cp ignore .git-blame-ignore-revs; git update-index --add .git-blame-ignore-revs; git commit -qm ignore; cp -R .git ../bare; git --git-dir=../bare config core.bare true; git --git-dir=../bare blame main.c
+cp -R .git ../bare; git --git-dir=../bare config core.bare true; cd ../bare && git blame main.c
+cp -R .git ../bare; git --git-dir=../bare config core.bare true; cd ../bare && git blame main
+cp -R .git ../bare; git --git-dir=../bare config core.bare true; cd ../bare && git blame v2 text
+cp -R .git ../bare; git --git-dir=../bare config core.bare true; cd ../bare && git blame -- text
+git init -q --bare ../new; cd ../new && git blame file
+git init -q ../new; cd ../new && echo x >file && git blame file
+git init -q ../new; cd ../new && git blame file
+cd .. && git blame repo/text
+git blame conv.up
+git blame --no-textconv conv.up
+git blame --textconv conv.up
+git blame -p conv.up
+git blame HEAD conv.up
+git blame HEAD~2 conv.up
+git blame HEAD~2 --no-textconv conv.up
+echo extra >>conv.up; git blame conv.up | sed "s/Yet [-0-9]* [0-9:]*/Yet NOW/"
+echo extra >>conv.up; git blame --no-textconv conv.up | sed "s/Yet [-0-9]* [0-9:]*/Yet NOW/"
+git config diff.upper.textconv false; git blame conv.up
+git config diff.upper.cachetextconv true; git blame conv.up; git blame conv.up; git show-ref refs/notes/textconv/upper
+echo '* diff=other' >.gitattributes; git blame link
+echo changed >>text; git blame text | sed "s/Yet  *[-0-9]* [0-9:]*/Yet NOW/"
+echo changed >>text; git blame -p text | sed 's/time .*/time/'
+echo changed >>text; git update-index --add text; git blame -s text
+echo changed >>text; git blame -s HEAD text
+sed 4d text >t; mv t text; git blame -s -n text
+rm text; git blame text
+rm text; mkdir text; git blame text
+rm text; ln -s main.c text; git blame -s text
+rm main.c; git blame HEAD main.c
+rm text; git update-index --remove text; git blame text
+echo new >new; git blame new
+echo new >new; git update-index --add new; git blame -s new
+cp main.c new; git update-index --add new; git blame -s -C -C -C new
+cp main.c new; git update-index --add new; git blame -s -C -C -C --incremental new | grep -v time
+mv main.c moved.c; git update-index --add --remove main.c moved.c; git blame -s moved.c
+mv main.c moved.c; git update-index --add --remove main.c moved.c; git blame -s -f moved.c
+mv main.c moved.c; git update-index --add --remove main.c moved.c; echo x >>moved.c; git blame -s -f -n moved.c
+git blame --contents ignore text | sed 's/(.*)//'
+cp text c; echo more >>c; git blame -s --contents c text
+cp text c; echo more >>c; git blame -s --contents c v2 text
+cp text c; echo more >>c; git blame -s --contents c v2 -- text
+cp text c; echo more >>c; git blame -s --contents c nothing
+cp text c; echo more >>c; rm text; git blame -s --contents c text
+git show v2:text | git blame -s --contents - text
+git show v2:text | git blame -p --contents - text | sed 's/time .*/time/'
+git blame --contents nothing text
+git blame --contents dir text
+git blame --contents text --reverse v1 text
+cd dir && cp renamed c && echo x >>c && git blame -s --contents c renamed
+printf 'first\nx\n' >c; git blame -s --contents c conv.up
+printf 'a\nb\r\n' >crlf; git -c core.autocrlf=true blame -s crlf
+git blame --reverse v1 text
+git blame --reverse v1..v2 text
+git blame --reverse v1..v2 -- text
+git blame --reverse v1..HEAD -- main.c
+git blame --reverse -p v1 text
+git blame --reverse --incremental v1 text
+git blame --reverse -M v1..HEAD main.c
+git blame --reverse -C -C -C v1..HEAD main.c
+git blame --reverse --first-parent v1 text
+git blame --reverse --first-parent v1..side text
+git blame --reverse --first-parent side..HEAD text
+git blame --reverse --first-parent v1..v2 -- text
+git blame --reverse text
+git blame --reverse HEAD text
+git blame --reverse v1 v2 text
+git blame --reverse ^v1 ^v2 HEAD -- text
+git blame --reverse v1..HEAD -- copy.c
+git blame --reverse -s v1..HEAD -- dir/sub
+git blame --children text
+git blame --first-parent text
+git blame --first-parent merged text
+git blame --first-parent -p text
+git blame --since=2005-04-12 text
+git blame --since=2005-04-12 -p text
+git blame --until=2005-04-12 text
+git blame --max-age=1113100000 text
+git blame -3 text
+git blame --all text
+git blame --branches -- text
+git blame --exclude=side --all text
+git blame --not v2 --not HEAD -- text
+git blame --stdin text
+git blame HEAD~2 HEAD~1 text
+git blame side...main text
+git blame --diff-algorithm=patience main.c
+git blame --diff-algorithm=histogram text
+git blame --diff-algorithm=minimal text
+git blame --diff-algorithm=nonsense text
+git blame --diff-algorithm text
+git blame --no-diff-algorithm=myers text
+git blame --minimal main.c
+git blame --no-minimal main.c
+git blame --patience main.c
+git -c diff.algorithm=histogram blame main.c
+git -c diff.algorithm=nonsense blame main.c
+git -c diff.algorithm blame main.c
+git -c diff.indentHeuristic=false blame main.c
+git blame --indent-heuristic main.c
+git blame --no-indent-heuristic main.c
+git rev-parse v2 >g; git blame -S g text
+{ git rev-parse merged v2 | tr '\n' ' '; echo; echo '# c'; } >g; git blame -S g merged text
+echo nonsense >g; git blame -S g text
+git blame -S nothing text
+git -c mailmap.file="$PWD/../mailmap" blame main.c
+git -c mailmap.file="$PWD/../mailmap" blame -e main.c
+git -c mailmap.file="$PWD/../mailmap" blame -p main.c
+git -c mailmap.file="$PWD/../mailmap" annotate main.c
+git -c i18n.logOutputEncoding=ISO-8859-1 blame text
+git -c i18n.logOutputEncoding=ISO-8859-1 blame -p text
+git replace v2 v1^{}; git blame text
+git replace --graft merged v1; git blame text
+git commit-graph write --reachable --changed-paths; git blame text; git blame main.c; git blame dir/renamed; git blame -C -C -C copy.c
+git commit-graph write --reachable --changed-paths; GIT_TRACE2_PERF=1 git blame --show-stats text 2>&1 >/dev/null | grep -o 'bloom.*'
+git commit-graph write --reachable --changed-paths; git blame --show-stats -p main.c
+git update-ref MERGE_HEAD side; git rev-parse side >.git/MERGE_HEAD; echo changed >>text; git blame -s text
+git rev-parse side v1 >.git/MERGE_HEAD; echo changed >>text; git blame -s -p text | grep -v time
+echo nonsense >.git/MERGE_HEAD; git blame text
+printf '%s\n' "$(git rev-parse HEAD^{tree})" >.git/MERGE_HEAD; git blame text
+git -c core.pager='sed s/^/P/' -c pager.blame=true blame -s text
+git -c blame.nonsense=1 blame -s text
+GIT_DIR=/nowhere git blame text
+c=$(printf 'tree %s\nauthor broken\ncommitter broken\n\nm\n' "$(git rev-parse HEAD^{tree})" | git hash-object -t commit -w --stdin --literally); git blame $c text; git blame -p $c text
+c=$(printf 'tree %s\nauthor A <a@b> 123 +0100\ncommitter C <c@d> 456 -0230\n' "$(git rev-parse HEAD^{tree})" | git hash-object -t commit -w --stdin --literally); git blame -p $c text
+c=$(printf 'tree %s\nauthor A <a@b>\ncommitter  <c@d> 456\n\n\n  subject\nrest\n\nbody\n' "$(git rev-parse HEAD^{tree})" | git hash-object -t commit -w --stdin --literally); git blame -p $c text; git blame $c text

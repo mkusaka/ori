@@ -57,7 +57,7 @@ enum ColorBranch {
     Worktree,
 }
 
-const COLOR_BRANCH_SLOTS: [Option<&str>; 7] =
+pub const COLOR_BRANCH_SLOTS: [Option<&str>; 7] =
     [Some("reset"), Some("plain"), Some("remote"), Some("local"), Some("current"), Some("upstream"), Some("worktree")];
 
 struct BranchColors {

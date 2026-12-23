@@ -1,0 +1,104 @@
+git bundle
+git bundle -h
+git bundle bogus
+git bundle create
+git bundle create -h
+git bundle create x
+git bundle create -q x main
+git bundle create -q x HEAD
+git bundle create -q x --all
+git bundle create -q - main >x
+git bundle create -q x main~3..main
+git bundle create -q x main ^v1
+git bundle create -q x v1..main vside
+git bundle create -q x -2 main
+git bundle create -q x -1 --all
+git bundle create -q x --since=1112912300 --all
+git bundle create -q x --until=1112912300 --all
+git bundle create -q x --max-count=0 main
+git bundle create -q x main ^main
+git bundle create -q x main~1
+git bundle create -q x main main refs/heads/main
+git bundle create -q x light v1 vside
+git bundle create -q x $(git rev-parse main)
+git bundle create -q x nosuch
+git bundle create -q x main --bogus
+git bundle create -q x --branches --tags
+git bundle create -q x main:dir
+git tag tree main^{tree}; git tag blob main:new; git bundle create -q x tree blob
+git tag -a -m x tt v1; git bundle create -q x tt
+git symbolic-ref refs/heads/sym refs/heads/side; git bundle create -q x sym side
+git checkout -q --detach; git bundle create -q x HEAD
+git bundle create -q --version=2 x main
+git bundle create -q --version=3 x main
+git bundle create -q --version=1 x main
+git bundle create -q --version=4 x main
+git bundle create -q --version=2 x --filter=blob:none main
+git bundle create -q x --filter=blob:none main
+git bundle create -q x --filter=blob:limit=1k main
+git bundle create -q x --filter=bogus main
+git bundle create -q x --objects main
+git bundle create -q x --boundary main~2..main
+git bundle create -q x --first-parent main
+git bundle create -q --all-progress --no-all-progress --all-progress-implied x main
+git bundle create --progress x main 2>&1 | tr '\r' '\n' | grep -v '[0-9]% ([0-9]*/[0-9]*)$' | sed 's/, [0-9.]* [KM]iB.*done/, done/'
+mkdir d; cd d; git bundle create -q x main; git bundle verify x
+git bundle create -q none/x main
+touch x.lock; git bundle create -q x main
+git -C shallow.git bundle create -q x --all; git -C shallow.git bundle verify x
+git -C shared.git bundle create -q x own
+git -C empty.git bundle create -q x --all
+printf 'main\n^main~2\n' | git bundle create -q x --stdin
+git bundle create -q x --reflog
+git -c i18n.logOutputEncoding=latin1 bundle create -q x main~1..main
+git bundle verify
+git bundle verify all.bundle
+git bundle verify -q all.bundle
+git bundle verify part.bundle
+git bundle verify filter.bundle
+git bundle verify - <part.bundle
+git bundle verify nosuch
+git bundle verify all
+git bundle verify - <all
+git -C empty.git bundle verify ../part.bundle
+git -C empty.git bundle verify -q ../part.bundle
+git -C empty.git bundle verify ../all.bundle
+git -C old.git bundle verify ../part.bundle
+git -C empty.git fetch-pack nosuch 2>/dev/null; cp $(ls -d .git/objects/pack/*) empty.git/objects/pack; git -C empty.git bundle verify ../part.bundle
+cd ..; GIT_DIR=nosuch git bundle verify repo/all.bundle
+cd ..; GIT_DIR=nosuch git bundle list-heads repo/all.bundle
+cd ..; GIT_DIR=nosuch git bundle unbundle repo/all.bundle
+cd ..; GIT_DIR=nosuch git bundle create x main
+git bundle verify -h
+git bundle list-heads
+git bundle list-heads all.bundle
+git bundle list-heads all.bundle refs/heads/main nosuch
+git bundle list-heads - refs/tags/v1 <all.bundle
+git bundle list-heads -h
+git bundle list-heads nosuch
+git -C empty.git bundle unbundle ../all.bundle
+git -C empty.git bundle unbundle ../all.bundle refs/heads/main
+git -C empty.git bundle unbundle --no-progress ../filter.bundle
+git -C empty.git bundle unbundle ../part.bundle
+git -C old.git bundle unbundle ../part.bundle
+git -C empty.git bundle unbundle - <all.bundle
+git bundle unbundle -h
+git bundle unbundle nosuch
+git -C empty.git bundle unbundle --progress ../all.bundle 2>&1 | tr '\r' '\n' | grep -v '[0-9]% ([0-9]*/[0-9]*)$'
+head -c 500 all.bundle >x; git -C empty.git bundle unbundle ../x; rm -f empty.git/objects/pack/tmp_*
+head -c 40 all.bundle >x; git -C empty.git bundle list-heads ../x
+printf '# v2 git bundle\n' >x; git bundle list-heads x; git bundle verify x
+printf '# v2 git bundle\n\n' >x; git bundle verify x; git -C empty.git bundle unbundle ../x; rm -f empty.git/objects/pack/tmp_*
+printf '# v4 git bundle\n\n' >x; git bundle verify x
+printf '# v3 git bundle\n@object-format=md5\n\n' >x; git bundle verify x
+printf '# v3 git bundle\n@bogus\n\n' >x; git bundle verify x
+printf '# v3 git bundle\n@filter=bogus\n\n' >x; git bundle verify x
+printf '# v3 git bundle\n@filter=blob:none\n@filter=tree:1\n\n' >x; git bundle verify x
+printf '# v2 git bundle\n@filter=blob:none\n\n' >x; git bundle verify x
+printf '# v2 git bundle\n0123\n\n' >x; git bundle verify x
+printf '# v3 git bundle\n@object-format=sha256\n-%s\n\n' $(git rev-parse main) >x; git bundle verify x
+printf '# v2 git bundle\n-%s\n%s\n\n' $(git rev-parse main main) >x; git bundle verify x
+printf '# v2 git bundle\n-%sx\n\n' $(git rev-parse main) >x; git bundle verify x
+printf '# v2 git bundle\n-%s subject  \n%s refs/heads/x \n\n' $(git rev-parse main main) >x; git bundle verify x; git bundle list-heads x
+git ls-remote all.bundle
+git ls-remote ./part.bundle refs/heads/main

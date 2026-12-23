@@ -1,0 +1,127 @@
+git repack
+git repack -d
+git repack -a
+git repack -ad
+git repack -adq
+git repack -Ad
+git repack -A -d --unpack-unreachable=now
+git repack -adk
+git repack -adf
+git repack -adF --depth=5 --window=4
+git repack -ad --window=3 --depth=2 --window-memory=1m --threads=1
+git repack -adn
+git repack -adl
+git repack -adb
+git repack -b
+git repack -d -b
+git repack -ad --no-write-bitmap-index
+git repack -adi
+git repack -ad --max-pack-size=1m
+git repack -ad --max-pack-size=1m -b
+git repack -ad --name-hash-version=2
+git repack -ad --name-hash-version=9
+git repack -adf --path-walk
+git repack -m
+git repack --write-midx
+git repack --write-midx=
+git repack --write-midx=incremental
+git repack --write-midx=bogus
+git repack --no-write-midx
+git repack -ad --write-midx -b
+git repack -d --write-midx=incremental -b
+git repack -h
+git repack --bogus
+git repack extra
+git repack -A -k
+git repack --cruft -k
+git repack -A --cruft
+git repack -a --cruft
+git repack -g 2 -a
+git repack -g 1
+git repack --geometric=0 -d
+git repack --filter-to=x -ad
+git repack --filter=blob:none -ad
+git repack --filter=blob:none
+git repack --filter=blob:limit=1000 -ad --filter-to=../x
+git repack --filter=blob:none -adb; rm -f .git/objects/pack/.tmp-* .git/objects/pack/tmp_*
+git repack --filter=bogus -ad
+git repack --drop-filtered
+git repack --drop-filtered --filter=blob:none
+git repack -a --drop-filtered --filter=blob:none
+git repack -a --drop-filtered --filter=blob:limit=10
+git repack --dry-run
+git repack -a --drop-filtered --filter=blob:limit=10 --filter-to=x
+git repack -a --drop-filtered --filter=blob:limit=10 -b
+git -C partial.git repack -ad
+git -C partial.git repack -d -g 2
+git -C partial.git cat-file --batch-all-objects --batch-check --unordered >/dev/null; git -C partial.git repack -a --drop-filtered --filter=blob:limit=10 --dry-run
+git -C p2.git -c pack.threads=1 repack -a --drop-filtered --filter=blob:limit=100 --dry-run | sort
+git -C many.git config extensions.partialClone origin; git -C many.git config core.repositoryformatversion 1; git -C many.git repack -a --drop-filtered --filter=blob:limit=100 --dry-run
+git -C many.git repack -d -g 2
+git -C many.git repack -d -g 2 --write-midx
+git -C many.git repack -d -g 2 -m -b
+git -C many.git repack -d -g 3 --write-midx=incremental
+git -C many.git repack -d -g 2 --write-midx=incremental; git -C many.git repack -d -g 2 --write-midx=incremental
+git -C many.git -c repack.midxSplitFactor=1 repack -d -g 2 --write-midx=incremental
+git -C many.git -c repack.midxNewLayerThreshold=0 repack -d
+git -C many.git -c repack.midxSplitFactor=3 -c repack.midxNewLayerThreshold=1 repack -d -g 2 --write-midx=incremental
+git -C many.git repack -d
+git -C many.git repack
+git -C many.git repack -ad
+git -C many.git repack -adb
+git -C many.git -c repack.writeBitmaps=true repack -ad
+git -C many.git -c repack.writeBitmaps=false repack -ad
+git -C many.git -c repack.useDeltaBaseOffset=false repack -adf
+git -C many.git -c repack.updateServerInfo=true repack -ad
+git -C many.git -c repack.updateServerInfo=true repack -adn
+git -C many.git -c repack.useDeltaIslands=true -c pack.island='refs/heads/(.*)' repack -adf
+p=$(ls many.git/objects/pack/*.pack | head -1); touch ${p%.pack}.keep; git -C many.git repack -ad
+p=$(ls many.git/objects/pack/*.pack | head -1); touch ${p%.pack}.keep; git -C many.git repack -ad --pack-kept-objects
+p=$(ls many.git/objects/pack/*.pack | head -1); touch ${p%.pack}.keep; git -C many.git -c repack.packKeptObjects=true repack -adb
+p=$(ls many.git/objects/pack/*.pack | head -1); touch ${p%.pack}.keep; git -C many.git repack -d -g 2 --write-midx
+p=$(basename $(ls many.git/objects/pack/*.pack | head -1)); git -C many.git repack -ad --keep-pack=$p
+p=$(basename $(ls many.git/objects/pack/*.pack | head -1)); git -C many.git repack -d -g 2 --keep-pack=$p
+git -C many.git -c repack.midxMustContainCruft=false repack -d -g 2 -m
+git -C cruft.git repack -d
+git -C cruft.git repack -ad
+git -C cruft.git repack -Ad
+git -C cruft.git repack --cruft -d
+git -C cruft.git repack --cruft
+git -C cruft.git repack --cruft -d --cruft-expiration=now
+git -C cruft.git repack --cruft -d --cruft-expiration=2011-01-01
+git -C cruft.git repack --cruft -d --cruft-expiration=2011-01-01 --expire-to=../gone
+git -C cruft.git repack --cruft -d --cruft-expiration=now --expire-to=objects/pack/gone 2>&1 | sed 's/tmp-[0-9]*/tmp/'; rm -f cruft.git/objects/pack/.tmp-*
+git -C cruft.git repack --cruft -d --cruft-expiration=never
+git -C cruft.git repack --cruft -d --cruft-expiration=bogus
+git -C cruft.git repack --cruft -d --combine-cruft-below-size=1
+git -C cruft.git repack --cruft -d --combine-cruft-below-size=1m
+git -C cruft.git repack --cruft -d --max-cruft-size=1m
+git -C cruft.git repack --cruft -d --max-cruft-size=1m --max-pack-size=2m
+git -C cruft.git -c repack.cruftWindow=2 -c repack.cruftDepth=2 -c repack.cruftWindowMemory=1m -c repack.cruftThreads=1 repack --cruft -d
+git -C cruft.git repack --cruft -d -m
+git -C cruft.git repack -d -g 2 -m
+git -C cruft.git -c repack.midxMustContainCruft=false repack -d -g 2 -m -b
+git -C cruft.git -c repack.midxMustContainCruft=false repack -d -m
+git -C cruft.git repack -adk
+git -C cruft.git repack -A -d --unpack-unreachable=2011-01-01
+git -C midx.git repack -d
+git -C midx.git repack -ad
+git -C midx.git repack -ad -m -b
+git -C midx.git repack -d -g 2 -m
+git -C midx.git repack -d -g 2
+git -C shared.git repack -ad
+git -C shared.git repack -adl
+git -C shared.git repack -adlb
+git -C shared.git repack -adb
+git -C shared.git repack -Adl
+git -C shallow.git repack -ad
+git -C shallow.git update-ref -d refs/heads/side; git -C shallow.git repack -ad; cat shallow.git/shallow
+git config extensions.preciousObjects true; git config core.repositoryformatversion 1; git repack -ad
+git config extensions.preciousObjects true; git config core.repositoryformatversion 1; git repack -a
+git init -q empty; cd empty; git repack; git repack -ad
+git init -q empty; cd empty; git repack -ad -m; git repack -ad -b
+GIT_TEST_MULTI_PACK_INDEX=1 git repack -ad
+GIT_TEST_MULTI_PACK_INDEX=1 GIT_TEST_MULTI_PACK_INDEX_WRITE_INCREMENTAL=1 git repack -d
+rm -f .git/objects/$(git rev-parse HEAD:new | sed 's,^..,&/,'); git repack -ad; rm -f .git/objects/pack/.tmp-* .git/objects/pack/tmp_*
+chmod a-w .git/objects/pack; git repack -ad 2>&1 | sed 's/[0-9A-Za-z]\{6\}: Perm/XX: Perm/'; chmod u+w .git/objects/pack
+mkdir w; cd w; git --git-dir=../.git repack -ad

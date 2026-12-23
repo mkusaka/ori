@@ -26,6 +26,18 @@ path = "src/sh_i18n_envsubst.rs"
 name = "git-shell"
 path = "src/shell.rs"
 
+[[bin]]
+name = "git-merge-octopus"
+path = "src/merge_octopus.rs"
+
+[[bin]]
+name = "git-merge-one-file"
+path = "src/merge_one_file.rs"
+
+[[bin]]
+name = "git-merge-resolve"
+path = "src/merge_resolve.rs"
+
 [dependencies]
 gitcore = { path = "../gitcore" }
 

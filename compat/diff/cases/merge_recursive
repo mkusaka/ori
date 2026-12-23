@@ -1,0 +1,40 @@
+cd r; git merge-recursive base -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-recursive base -- HEAD clean ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-recursive base -- main side ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-recursive -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-recursive base main -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-recursive --ours base -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-recursive --theirs base -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-recursive --no-renames base -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-recursive --find-renames=100% base -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-recursive base^{tree} -- HEAD^{tree} side^{tree} ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-recursive-ours base -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-recursive-theirs base -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-subtree -- HEAD sub ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-recursive --subtree=e -- HEAD sub ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-subtree base -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-recursive side -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-recursive HEAD -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; s=$(git rev-parse side); eval "GITHEAD_$s=theside git merge-recursive base -- HEAD $s" ; echo $?; git ls-files -s; git status --porcelain
+cd r; GIT_MERGE_VERBOSITY=5 git merge-recursive base -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; GIT_MERGE_VERBOSITY=0 git merge-recursive base -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; echo dirty >x; git merge-recursive base -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; echo dirty >f; git merge-recursive base -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; echo dirty >f; git add f; git merge-recursive base -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; echo dirty >new; git merge-recursive base -- HEAD side ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-recursive base -- HEAD side; git merge-recursive base -- HEAD clean ; echo $?; git ls-files -s; git status --porcelain
+cd r; git merge-recursive base -- HEAD
+cd r; git merge-recursive base -- HEAD side clean
+cd r; git merge-recursive base HEAD side
+cd r; git merge-recursive --bogus base -- HEAD side
+cd r; git merge-recursive nope -- HEAD side
+cd r; git merge-recursive base -- HEAD nope
+cd r; git merge-recursive $(for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22; do echo base; done) -- HEAD side
+cd r; git merge-recursive
+cd r; git merge-recursive -h
+cd r; git merge-subtree -h
+git merge-recursive base -- HEAD side
+cd r; git merge-ours base -- HEAD side
+cd r; echo dirty >x; git merge-ours base -- HEAD side
+cd r; echo dirty >x; git add x; git merge-ours base -- HEAD side
+cd r; git merge-ours -h
