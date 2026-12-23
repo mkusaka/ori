@@ -27,8 +27,13 @@ RUN set -eu; \
 	! command -v git
 
 # Root can read and write everything, which makes upstream skip tests. The
-# directories become volumes, which take over the owner.
+# directories become volumes, which take over the owner. GnuPG puts its sockets
+# into /run/user, as the paths of the tests are too long for a socket. Without it,
+# upstream skips the tests of signatures. In a virtual machine /run is empty after
+# a start, and systemd-tmpfiles makes the directory again.
 RUN useradd --create-home --uid 1000 tester && \
+	install -d /run/user && install -d -m 700 -o tester -g tester /run/user/1000 && \
+	mkdir -p /etc/tmpfiles.d && echo 'd /run/user/1000 0700 tester tester' >/etc/tmpfiles.d/ori.conf && \
 	mkdir -p /ori/.work /cargo && chown -R tester:tester /ori /cargo
 ENV CARGO_HOME=/cargo LANG=C.UTF-8 ORI_WORK=/ori/.work
 USER tester
