@@ -112,6 +112,14 @@ fn update_refs(
 /// Moves the index and the working tree, and with the flags also HEAD, to a
 /// commit. Returns 0 on success.
 pub fn reset_working_tree(r: &'static Repository, opts: &ResetWorkingTreeOptions<'_>) -> i32 {
+    let mut lock = LockFile::new();
+    let ret = reset_working_tree_locked(r, opts, &mut lock);
+    // Dropping the lock would keep it until exit.
+    lock.rollback();
+    ret
+}
+
+fn reset_working_tree_locked(r: &'static Repository, opts: &ResetWorkingTreeOptions<'_>, lock: &mut LockFile) -> i32 {
     let given = |flag: u32| opts.flags & flag != 0;
     let reset_hard = given(RESET_WORKING_TREE_HARD);
     let refs_only = given(RESET_WORKING_TREE_REFS_ONLY);
@@ -137,9 +145,7 @@ pub fn reset_working_tree(r: &'static Repository, opts: &ResetWorkingTreeOptions
         BUG!("cannot update ORIG_HEAD without updating HEAD");
     }
 
-    // It is rolled back when it goes out of scope.
-    let mut lock = LockFile::new();
-    if !refs_only && !dry_run && r.hold_locked_index(&mut lock, LOCK_REPORT_ON_ERROR) < 0 {
+    if !refs_only && !dry_run && r.hold_locked_index(lock, LOCK_REPORT_ON_ERROR) < 0 {
         return -1;
     }
 
@@ -202,7 +208,7 @@ pub fn reset_working_tree(r: &'static Repository, opts: &ResetWorkingTreeOptions
         index.prime_cache_tree(r, tree);
     }
 
-    if !index.write_locked(&mut lock, COMMIT_LOCK) {
+    if !index.write_locked(lock, COMMIT_LOCK) {
         return error!("could not write index");
     }
 
