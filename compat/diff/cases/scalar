@@ -138,6 +138,7 @@ scalar run "" one; r=$?; sh ./end; exit $r
 scalar run config one x; r=$?; sh ./end; exit $r
 scalar run config missing; r=$?; sh ./end; exit $r
 scalar run all one; find one/src/.git -name "*.pack" -o -name "*graph*" | wc -l; rm -rf one; r=$?; sh ./end; exit $r
-GIT_TRACE2_EVENT=$PWD/t scalar register --no-maintenance one; grep -o "\"key\":\"[^}]*" t; rm t; r=$?; sh ./end; exit $r
+# How often the start of the daemon is asked for depends on the time.
+GIT_TRACE2_EVENT=$PWD/t scalar register --no-maintenance one; r=$?; grep -o "\"key\":\"[^}]*" t | grep -v "connect/\|listen-"; rm t; sh ./end; exit $r
 scalar diagnose one >out 2>&1; echo $?; ls one one/.scalarDiagnostics | sed "s/[0-9]*_[0-9]*/X/"; rm -rf one out; r=$?; sh ./end; exit $r
 cd flat && scalar diagnose >/dev/null 2>&1; echo $?; ls .scalarDiagnostics | wc -l; cd ..; rm -rf flat; r=$?; sh ./end; exit $r
