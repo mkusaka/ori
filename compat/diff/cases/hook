@@ -37,3 +37,4 @@ mkdir other; cp .git/hooks/own other/pre-commit; git -c core.hooksPath=other hoo
 cd ..; git hook run pre-commit
 cd ..; git -c hook.a.event=pre-commit -c hook.a.command='echo A' hook run pre-commit; git -c hook.a.event=pre-commit -c hook.a.command='echo A' hook list pre-commit
 cd ..; git -c hook.a.event=pre-commit -c hook.a.command='echo A' -c hook.pre-commit.jobs=3 -c hook.a.parallel=1 hook run pre-commit
+env -u PATH "$(git --exec-path)/git" -c 'alias.path=!echo "$PATH" | /usr/bin/tr : "\n" | /usr/bin/tail -n 3' path

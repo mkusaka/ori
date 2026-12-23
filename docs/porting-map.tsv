@@ -389,7 +389,7 @@ http-walker.c	githttp::http_walker	ported
 remote-curl.c	githttp::remote_curl	ported (executable git-remote-http with its aliases in crates/githttp)
 http-push.c	githttp::http_push	ported (executable git-http-push in crates/githttp; needs libexpat)
 http-fetch.c	githttp::http_fetch	ported (executable git-http-fetch in crates/githttp)
-imap-send.c	githttp::imap_send	ported (executable git-imap-send in crates/githttp, as built with libcurl and without OpenSSL)
+imap-send.c	githttp::imap_send	ported (executable git-imap-send in crates/githttp; with OpenSSL on Linux only, like upstream)
 builtin/backfill.c	gitcore::builtin::backfill	ported
 builtin/repo.c	gitcore::builtin::repo	ported
 sequencer.c	gitcore::sequencer (commit, message, opts, pick, run, script, todo)	ported

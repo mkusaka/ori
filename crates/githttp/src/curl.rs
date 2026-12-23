@@ -17,7 +17,7 @@ pub const CURLOPT_TCP_KEEPCNT: CURLoption = 326;
 pub const CURLOPT_XOAUTH2_BEARER: CURLoption = 10220;
 pub const CURLOPT_LOGIN_OPTIONS: CURLoption = 10224;
 /// 8.13.0
-pub const CURLOPT_UPLOAD_FLAGS: CURLoption = 323;
+pub const CURLOPT_UPLOAD_FLAGS: CURLoption = 327;
 pub const CURLULFLAG_DRAFT: c_long = 1 << 2;
 pub const CURLINFO_RETRY_AFTER: CURLINFO = 0x60_0000 + 57;
 pub const CURLPROXY_HTTPS: c_long = 2;

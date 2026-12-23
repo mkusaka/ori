@@ -465,7 +465,7 @@ fn die_nicely(msg: &[u8]) -> ! {
 }
 
 fn hc_str(s: &[u8]) -> usize {
-    s.iter().fold(0u32, |r, &c| r.wrapping_mul(31).wrapping_add(c as i8 as u32)) as usize
+    s.iter().fold(0u32, |r, &c| r.wrapping_mul(31).wrapping_add(c as libc::c_char as u32)) as usize
 }
 
 /// `strcspn(s, "<>")`
