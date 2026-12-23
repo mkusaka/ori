@@ -2,9 +2,10 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    check_ref_format, checkout_index, checkout_worker, column, config, credential, diff, fsmonitor_daemon,
-    get_tar_commit_id, hook, init_db, interpret_trailers, mailinfo, mailsplit, pack_refs, read_tree, reflog, refs,
-    show_ref, stripspace, symbolic_ref, update_ref, url_parse,
+    check_ref_format, checkout_index, checkout_worker, column, config, credential, credential_cache,
+    credential_cache_daemon, credential_store, diff, fsmonitor_daemon, get_tar_commit_id, grep, hook, init_db,
+    interpret_trailers, mailinfo, mailsplit, pack_refs, prune_packed, read_tree, reflog, refs, show_index, show_ref,
+    stripspace, symbolic_ref, update_ref, url_parse,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -416,9 +417,9 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("config", Some(config::cmd_config), RUN_SETUP_GENTLY | DELAY_PAGER_CONFIG),
     cmd("count-objects", None, RUN_SETUP),
     cmd("credential", Some(credential::cmd_credential), RUN_SETUP_GENTLY | NO_PARSEOPT),
-    cmd("credential-cache", None, 0),
-    cmd("credential-cache--daemon", None, 0),
-    cmd("credential-store", None, 0),
+    cmd("credential-cache", Some(credential_cache::cmd_credential_cache), 0),
+    cmd("credential-cache--daemon", Some(credential_cache_daemon::cmd_credential_cache_daemon), 0),
+    cmd("credential-store", Some(credential_store::cmd_credential_store), 0),
     cmd("describe", None, RUN_SETUP),
     cmd("diagnose", None, RUN_SETUP_GENTLY),
     cmd("diff", Some(diff::cmd_diff), NO_PARSEOPT),
@@ -441,7 +442,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("fsmonitor--daemon", Some(fsmonitor_daemon::cmd_fsmonitor_daemon), RUN_SETUP),
     cmd("gc", None, RUN_SETUP),
     cmd("get-tar-commit-id", Some(get_tar_commit_id::cmd_get_tar_commit_id), NO_PARSEOPT),
-    cmd("grep", None, RUN_SETUP_GENTLY),
+    cmd("grep", Some(grep::cmd_grep), RUN_SETUP_GENTLY),
     cmd("hash-object", None, 0),
     cmd("help", None, 0),
     cmd("history", None, RUN_SETUP),
@@ -480,7 +481,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("patch-id", None, RUN_SETUP_GENTLY),
     cmd("pickaxe", None, RUN_SETUP),
     cmd("prune", None, RUN_SETUP),
-    cmd("prune-packed", None, RUN_SETUP),
+    cmd("prune-packed", Some(prune_packed::cmd_prune_packed), RUN_SETUP),
     cmd("pull", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("push", None, RUN_SETUP),
     cmd("range-diff", None, RUN_SETUP | USE_PAGER),
@@ -507,7 +508,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("shortlog", None, RUN_SETUP_GENTLY | USE_PAGER),
     cmd("show", None, RUN_SETUP),
     cmd("show-branch", None, RUN_SETUP),
-    cmd("show-index", None, RUN_SETUP_GENTLY),
+    cmd("show-index", Some(show_index::cmd_show_index), RUN_SETUP_GENTLY),
     cmd("show-ref", Some(show_ref::cmd_show_ref), RUN_SETUP),
     cmd("sparse-checkout", None, RUN_SETUP),
     cmd("stage", None, RUN_SETUP | NEED_WORK_TREE),

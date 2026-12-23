@@ -1,0 +1,35 @@
+git init -q -b main assume
+cd assume
+mkdir sub other
+echo 'foo mmap' >file
+printf 'mmap\nsub\n' >sub/v
+echo 'other mmap' >other/x
+git add .
+git commit -q -m one
+echo 'modified mmap' >>file
+echo 'untracked mmap' >untracked
+cd ..
+cp -R assume skip
+cp -R assume intent
+cp -R assume stages
+cp -R assume sparse
+git -C assume update-index --assume-unchanged file
+git -C skip update-index --skip-worktree file
+rm skip/file
+git -C intent add -N untracked
+git -C stages rm -q --cached file
+printf '100644 %s 1\tfile\n100644 %s 2\tfile\n' $(git -C stages rev-parse HEAD:file HEAD:sub/v) |
+	git -C stages update-index --index-info
+git -C sparse stash -q
+git -C sparse sparse-checkout set --cone --sparse-index sub 2>/dev/null
+git init -q -b main --object-format=sha256 ../sha256
+(
+	cd ../sha256
+	mkdir d
+	echo 'one world' >d/a
+	printf 'world\0\n' >b
+	git add .
+	git commit -q -m one
+	echo 'other world' >>d/a
+	git tag -a -m t v1
+)

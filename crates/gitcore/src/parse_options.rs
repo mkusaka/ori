@@ -743,6 +743,11 @@ impl ParseOptCtx<'_> {
         self.argv.len() - self.pos
     }
 
+    /// All arguments, the index of the current one, and the arguments kept.
+    pub(crate) fn parts(&mut self) -> (&mut Vec<Vec<u8>>, usize, &mut Vec<Vec<u8>>) {
+        (&mut self.argv, self.pos, &mut self.out)
+    }
+
     /// `ctx->argv += n; ctx->argc -= n`.
     pub fn advance(&mut self, n: usize) {
         self.pos += n;
