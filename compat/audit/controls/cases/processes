@@ -1,3 +1,4 @@
 git gc -q
 git commit -q --allow-empty -m two
 git update-ref refs/heads/x HEAD
+trap '' XFSZ; ulimit -f 0; git hook run pre-commit

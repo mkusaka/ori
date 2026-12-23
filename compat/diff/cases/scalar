@@ -92,17 +92,17 @@ scalar unregister one; r=$?; sh ./end; exit $r
 scalar register one; scalar unregister one; scalar list; r=$?; sh ./end; exit $r
 scalar register one; scalar unregister one/src; scalar unregister one; r=$?; sh ./end; exit $r
 scalar register one; scalar register two; scalar unregister one; scalar list; r=$?; sh ./end; exit $r
-scalar register one; rm -rf one/src/.git; scalar unregister one; scalar list; cat ../home/.gitconfig; r=$?; sh ./end; exit $r
+scalar register one; echo "=$?"; rm -rf one/src/.git; scalar unregister one; echo "=$?"; scalar list; echo "=$?"; cat ../home/.gitconfig; r=$?; sh ./end; exit $r
 scalar register one; sh ./end; rm -rf one; scalar unregister one; scalar list; r=$?; sh ./end; exit $r
 scalar register flat; sh ./end; rm -rf flat; scalar unregister $PWD/flat; scalar list; r=$?; sh ./end; exit $r
 scalar register one; cd one/src/sub && scalar unregister; cd ../../..; r=$?; sh ./end; exit $r
 scalar delete one; r=$?; sh ./end; exit $r
-scalar register one; scalar delete one; scalar list; ls; r=$?; sh ./end; exit $r
-scalar register one; scalar delete one/src; ls one; r=$?; sh ./end; exit $r
-scalar delete flat; ls; r=$?; sh ./end; exit $r
+scalar register one; echo "=$?"; scalar delete one; echo "=$?"; scalar list; echo "=$?"; ls; r=$?; sh ./end; exit $r
+scalar register one; echo "=$?"; scalar delete one/src; echo "=$?"; ls one; r=$?; sh ./end; exit $r
+scalar delete flat; echo "=$?"; ls; r=$?; sh ./end; exit $r
 cd one && scalar delete .; r=$?; sh ./end; exit $r
 cd one/src && scalar delete ..; cd ../..; r=$?; sh ./end; exit $r
-cd two && scalar delete ../one; cd ..; ls; r=$?; sh ./end; exit $r
+cd two && scalar delete ../one; echo "=$?"; cd ..; ls; r=$?; sh ./end; exit $r
 scalar reconfigure; r=$?; sh ./end; exit $r
 scalar reconfigure one; r=$?; sh ./end; exit $r
 scalar register one; git -C one/src config index.skipHash false; git -C one/src config unset gc.auto; scalar reconfigure one; r=$?; sh ./end; exit $r
@@ -111,15 +111,15 @@ scalar reconfigure --all; r=$?; sh ./end; exit $r
 scalar reconfigure -a one; r=$?; sh ./end; exit $r
 scalar reconfigure -a --maintenance=bogus; r=$?; sh ./end; exit $r
 scalar reconfigure --maintenance=bogus one; r=$?; sh ./end; exit $r
-scalar register one; scalar register two; git -C one/src config index.skipHash false; git -C two/src config unset gc.auto; scalar reconfigure -a; cat ../home/.gitconfig; r=$?; sh ./end; exit $r
-scalar register one; scalar register two; git -C one/src config index.skipHash false; git -C two/src config unset gc.auto; scalar reconfigure -a --maintenance=enable; cat ../home/.gitconfig; r=$?; sh ./end; exit $r
-scalar register one; scalar register two; git -C one/src config index.skipHash false; git -C two/src config unset gc.auto; scalar reconfigure -a --maintenance=disable; cat ../home/.gitconfig; r=$?; sh ./end; exit $r
-scalar register one; scalar register two; git -C one/src config index.skipHash false; git -C two/src config unset gc.auto; scalar reconfigure -a --maintenance=keep; cat ../home/.gitconfig; r=$?; sh ./end; exit $r
+scalar register one; echo "=$?"; scalar register two; echo "=$?"; git -C one/src config index.skipHash false; git -C two/src config unset gc.auto; scalar reconfigure -a; echo "=$?"; cat ../home/.gitconfig; r=$?; sh ./end; exit $r
+scalar register one; echo "=$?"; scalar register two; echo "=$?"; git -C one/src config index.skipHash false; git -C two/src config unset gc.auto; scalar reconfigure -a --maintenance=enable; echo "=$?"; cat ../home/.gitconfig; r=$?; sh ./end; exit $r
+scalar register one; echo "=$?"; scalar register two; echo "=$?"; git -C one/src config index.skipHash false; git -C two/src config unset gc.auto; scalar reconfigure -a --maintenance=disable; echo "=$?"; cat ../home/.gitconfig; r=$?; sh ./end; exit $r
+scalar register one; echo "=$?"; scalar register two; echo "=$?"; git -C one/src config index.skipHash false; git -C two/src config unset gc.auto; scalar reconfigure -a --maintenance=keep; echo "=$?"; cat ../home/.gitconfig; r=$?; sh ./end; exit $r
 scalar register one; scalar register two; git -C one/src config index.skipHash false; git -C two/src config unset gc.auto; sh ./end; rm -rf one; scalar reconfigure --all; scalar list; r=$?; sh ./end; exit $r
 scalar register one; scalar register two; git -C one/src config index.skipHash false; git -C two/src config unset gc.auto; chmod a-x one; scalar reconfigure --all; r=$?; chmod u+x one; (exit $r); r=$?; sh ./end; exit $r
 scalar register one; scalar register two; git -C one/src config index.skipHash false; git -C two/src config unset gc.auto; git -C one/src config includeif.onbranch:main.path x; scalar reconfigure --all; r=$?; sh ./end; exit $r
 scalar register one; scalar register two; git -C one/src config index.skipHash false; git -C two/src config unset gc.auto; printf "[core]\n\trepositoryformatversion = 9\n" >one/src/.git/config; scalar reconfigure --all; r=$?; sh ./end; exit $r
-scalar register one; scalar register two; git -C one/src config index.skipHash false; git -C two/src config unset gc.auto; mv one/src/.git g; echo "gitdir: nowhere" >one/src/.git; scalar reconfigure --all; rm -rf g; r=$?; sh ./end; exit $r
+scalar register one; echo "=$?"; scalar register two; echo "=$?"; git -C one/src config index.skipHash false; git -C two/src config unset gc.auto; mv one/src/.git g; echo "gitdir: nowhere" >one/src/.git; scalar reconfigure --all; echo "=$?"; rm -rf g; r=$?; sh ./end; exit $r
 scalar register one; scalar register two; git -C one/src config index.skipHash false; git -C two/src config unset gc.auto; sh ./end; rm -rf one/src/.git; scalar reconfigure --all; r=$?; sh ./end; exit $r
 git config --global --add scalar.repo $PWD/bare/src; scalar reconfigure -a; r=$?; sh ./end; exit $r
 printf "[scalar]\n\trepo\n" >../home/.gitconfig; scalar reconfigure -a; r=$?; sh ./end; exit $r
@@ -137,7 +137,8 @@ cd one && scalar run config; cd ..; r=$?; sh ./end; exit $r
 scalar run "" one; r=$?; sh ./end; exit $r
 scalar run config one x; r=$?; sh ./end; exit $r
 scalar run config missing; r=$?; sh ./end; exit $r
-scalar run all one; find one/src/.git -name "*.pack" -o -name "*graph*" | wc -l; rm -rf one; r=$?; sh ./end; exit $r
-GIT_TRACE2_EVENT=$PWD/t scalar register --no-maintenance one; grep -o "\"key\":\"[^}]*" t; rm t; r=$?; sh ./end; exit $r
+scalar run all one; echo "=$?"; find one/src/.git -name "*.pack" -o -name "*graph*" | wc -l; rm -rf one; r=$?; sh ./end; exit $r
+# How often the start of the daemon is asked for depends on the time.
+GIT_TRACE2_EVENT=$PWD/t scalar register --no-maintenance one; r=$?; grep -o "\"key\":\"[^}]*" t | grep -v "connect/\|listen-"; rm t; sh ./end; exit $r
 scalar diagnose one >out 2>&1; echo $?; ls one one/.scalarDiagnostics | sed "s/[0-9]*_[0-9]*/X/"; rm -rf one out; r=$?; sh ./end; exit $r
 cd flat && scalar diagnose >/dev/null 2>&1; echo $?; ls .scalarDiagnostics | wc -l; cd ..; rm -rf flat; r=$?; sh ./end; exit $r
