@@ -56,6 +56,8 @@ fn text(v: &[u8]) -> String {
 /// them; `--print-and-refresh` changes its file as well.
 fn both(repo: &Repo, args: &[&str], env: &[(&str, &str)]) -> String {
     let before = index_files(repo);
+    // Which entries are racy depends on the time of the index: it must be the same for both.
+    let times: Vec<_> = before.keys().map(|p| std::fs::metadata(p).unwrap().modified().unwrap()).collect();
     let probed = args.iter().find_map(|a| a.strip_prefix("--print-and-refresh=")).map(|name| repo.dir.join(name));
     let probed = probed.and_then(|path| {
         let file = (std::fs::read(&path).ok()?, std::fs::metadata(&path).unwrap().modified().unwrap());
@@ -63,6 +65,9 @@ fn both(repo: &Repo, args: &[&str], env: &[(&str, &str)]) -> String {
     });
     let mut outcome = [ours().as_str(), THEIRS].map(|tool| {
         restore(repo, &before);
+        for (path, time) in before.keys().zip(&times) {
+            File::options().write(true).open(path).unwrap().set_times(FileTimes::new().set_modified(*time)).unwrap();
+        }
         if let Some((path, (content, time))) = &probed {
             std::fs::write(path, content).unwrap();
             File::open(path).unwrap().set_times(FileTimes::new().set_modified(*time)).unwrap();

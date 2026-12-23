@@ -159,6 +159,11 @@ impl OdbSourcePacked {
         self.packs.borrow().as_slice().to_vec()
     }
 
+    /// `packfile_list_prepend()`: lets the pack be the first to be searched.
+    pub(crate) fn prepend_pack(&self, pack: &'static PackedGit) {
+        self.packs.borrow_mut().prepend(pack);
+    }
+
     /// `packfile_store_get_packs()`: all packs, including those that are
     /// referenced by multi-pack indices.
     pub fn get_packs(&'static self) -> Vec<&'static PackedGit> {

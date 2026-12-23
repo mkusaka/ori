@@ -1,0 +1,38 @@
+git config --global init.defaultBranch main
+git config --global maintenance.auto false
+git init -q .
+git config advice.detachedHead false
+for f in a b c d; do seq 1 12 | sed "s|^|$f |" >$f; done
+mkdir dir; echo e >dir/e
+git add .; git commit -q -m 'first
+subject
+
+body of first'
+git notes add -m note
+echo second >>a; git commit -qam 'second' -m 'paragraph' --author='Other <other@example.com>' --date='2010-01-02 03:04:05 +0600'
+git branch side HEAD~1; git tag v1
+# Two changes which are staged, one which is not
+echo x >>a; echo y >>b; git add a b; echo z >>c; echo un >un
+printf '\n# template\nSubject\n\nSigned-off-by: X <x@example.com>\n' >tmpl
+printf 'from file  \n\n\n\nbody\n# comment\n' >msg
+cat >hook <<'EOF'
+#!/bin/sh
+echo "$(basename "$0") args: $*"
+echo "index ${GIT_INDEX_FILE##*/next-index}" | sed 's/-[0-9]*\././'; echo "editor $GIT_EDITOR author $GIT_AUTHOR_NAME $GIT_AUTHOR_DATE"
+case "$(basename "$0")" in post-rewrite) cat;; esac
+EOF
+chmod +x hook
+cat >edit <<'EOF'
+#!/bin/sh
+echo "== editing"; cat "$1"; { echo 'edited subject'; echo; echo 'edited body'; cat "$1"; } >"$1+"; mv "$1+" "$1"
+EOF
+chmod +x edit
+git init -q new; (cd new; echo n >n; git add n)
+git init -q merge
+(cd merge; echo 1 >a; git add a; git commit -qm 1; git checkout -qb s; echo s >s; git add s; git commit -qm s
+ git checkout -q -; echo m >m; git add m; git commit -qm m; git merge -q --no-commit s)
+git init -q conflict
+(cd conflict; echo 1 >a; git add a; git commit -qm 1; git checkout -qb s; echo s >a; git commit -qam s; echo s2 >b; git add b; git commit -qm s2
+ git checkout -q -; echo m >a; git commit -qam m; cp -R . ../pick; git merge -q s)
+(cd pick; git cherry-pick s~1 s; echo r >a; git add a)
+(cp -R conflict squash; cd squash; git reset -q --hard; git merge -q --squash s; echo r >a; git add a)

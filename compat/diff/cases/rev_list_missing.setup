@@ -1,0 +1,18 @@
+. "$CASES/rev_list.setup"
+rm -rf graph.git
+# With missing objects: a tree, a blob and a commit
+for m in blob tree commit; do
+	git clone -q --template= --mirror --no-local . $m.git
+	for p in $m.git/objects/pack/*.pack; do mv $p in; rm -f ${p%.pack}.*; git -C $m.git unpack-objects -q <in; rm -f in; done
+done
+drop() { o=$(git rev-parse $2); rm -f $1.git/objects/${o%${o#??}}/${o#??}; }
+drop blob HEAD:other/c; drop blob HEAD~3:numbers
+drop tree HEAD:dir
+drop commit HEAD~4
+# A partial clone
+git config uploadpack.allowFilter true
+git config uploadpack.allowAnySHA1InWant true
+git clone -q --template= --bare --no-local --filter=blob:none . partial.git
+git -C partial.git config remote.origin.url /nonexistent
+# A shallow one
+git clone -q --template= --bare --no-local --depth=3 . shallow.git

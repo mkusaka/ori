@@ -114,3 +114,19 @@ echo 'Z <old@example.com>' >m2 && git check-mailmap --mailmap-file=m2 'Old Name 
 git check-mailmap --mailmap-file=missing 'O <old@example.com>'
 git check-mailmap --mailmap-blob=HEAD:map 'O <old@example.com>'
 cd packed && git check-mailmap 'O <old@example.com>' && git check-mailmap --mailmap-blob=HEAD:map 'Old Name <old@example.com>'
+for f in oneline short medium full fuller raw email reference '%h %s' 'format:%an%n%B' tformat:%H; do git format-rev --stdin-mode=revs --format="$f" <all; done
+printf 'HEAD\nv1\nnope\n\nHEAD:a.txt\nside\n' | git format-rev --stdin-mode=rev --format='%h %s %d'
+git format-rev --stdin-mode=text --format='<%h %s>' <plog
+git format-rev --stdin-mode=text --format=%s <all
+git format-rev --stdin-mode=text --format=medium <commit
+printf 'HEAD\0side\0' | git format-rev --stdin-mode=revs --format=%s -z
+printf 'HEAD\0side\0' | git format-rev --stdin-mode=revs --format=%s --null-input
+tr '\n' '\0' <all | git format-rev --stdin-mode=text --format=%s -z --no-null-output
+printf 'HEAD\nside\n' | git format-rev --stdin-mode=revs --format=%s --null-output
+echo HEAD | git format-rev --stdin-mode=revs --format='%s%x00gone'
+echo HEAD | git format-rev --stdin-mode=revs --format=bogus
+echo HEAD | git format-rev --stdin-mode=revs --format=
+echo HEAD | git format-rev --stdin-mode=revs --format='%C(auto)%h%C(red)x'
+echo HEAD | git -c log.date=iso format-rev --stdin-mode=revs --format='%ad'
+git format-rev --stdin-mode=revs --format=%s --no-z
+cd s256 && git format-rev --stdin-mode=text --format='%h %an' <all && git format-rev --stdin-mode=revs --format=fuller <commit

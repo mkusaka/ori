@@ -1,0 +1,29 @@
+# A superproject with nested, inactive, unpopulated and bare-only submodules.
+git config --global protocol.file.allow always
+for i in inner sub other; do
+	git init -q -b main ../$i
+	mkdir ../$i/dir
+	echo "$i world" >../$i/file
+	echo "$i deep World" >../$i/dir/deep
+	git -C ../$i add .
+	git -C ../$i commit -q -m $i
+done
+git -C ../sub submodule --quiet add "$PWD/../inner" 'in ner'
+git -C ../sub commit -q -m nested
+git init -q -b main .
+echo 'super world' >file
+git add file
+git commit -q -m one
+git submodule --quiet add "$PWD/../sub" lib/sub
+git submodule --quiet add "$PWD/../other" other
+git submodule --quiet add "$PWD/../other" inactive
+git submodule --quiet add "$PWD/../other" gone
+git submodule --quiet update --init --recursive
+git commit -q -m two
+git config submodule.inactive.active false
+git submodule --quiet deinit -f gone
+git config submodule.gone.active true
+echo 'modified world' >>lib/sub/file
+echo 'staged world' >other/staged
+git -C other add staged
+echo 'untracked world' >other/untracked

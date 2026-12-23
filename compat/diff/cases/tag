@@ -1,0 +1,64 @@
+cd repo; git tag -h
+cd repo; git tag
+cd repo; git tag -l 'v*' deep; git tag --list 'deep/*' v1.0
+cd repo; git tag -n
+cd repo; git tag -n3; git tag -n0; git tag -n1 -l 'v*'
+cd repo; git tag -nx
+cd repo; git tag -i -l 'V*'
+cd repo; git tag --sort=-v:refname; git -c tag.sort=-creatordate tag; git -c tag.sort=-creatordate tag --sort=refname; git -c tag.sort=-creatordate tag --no-sort
+cd repo; git -c tag.sort tag
+cd repo; git -c versionsort.suffix=-rc tag --sort=v:refname
+cd repo; git tag --sort=foo
+cd repo; git tag --format='%(refname) %(refname:short) %(tag)'; git tag --format='%(foo)'
+cd repo; git tag --format='%(if)%(taggername)%(then)%(refname)%(end)' --omit-empty
+cd repo; git tag --color --format='%(color:red)%(refname)'
+cd repo; git tag --contains; git tag --contains HEAD~1; git tag --contains topic
+cd repo; git tag --no-contains HEAD; git tag --with HEAD --without HEAD~1
+cd repo; git tag --merged main~1; git tag --no-merged main~1; git tag --merged
+cd repo; git tag --points-at; git tag --points-at HEAD~1; git tag --points-at v1.0
+cd repo; git tag --points-at --no-points-at new; git tag -l new
+cd repo; git tag --column; git tag --column=always,dense; git -c column.ui=always tag; git -c column.tag=row,always tag; git tag --column=foo
+cd repo; git tag --column=always -n
+cd repo; git tag -d v1.0 light nosuch; git tag
+cd repo; git tag -d; git tag -d -n v1.0; git tag -d --contains HEAD v1.0; git tag -d -f v1.0; git tag -d -m x v1.0
+cd repo; git tag -d v1.0 --no-merged HEAD; git tag -v --points-at HEAD v1.0; git tag -d --merged HEAD v1.0
+cd repo; git tag -v v1.0 light nosuch blob
+cd repo; git tag -v signed 2>/dev/null
+cd repo; git tag -v --format='%(tag)' v1.0; git tag -v --format='%(foo)' v1.0
+cd repo; git tag -l -d; git tag -l -v x; git tag -l -a; git tag -l -f
+cd repo; git tag new; git cat-file -t new; git tag new; git tag -f new HEAD~1; git tag -f new HEAD~1; git tag -f new2
+cd repo; git tag -a new -m msg; git cat-file tag new
+cd repo; git tag new -m one -m 'two
+three' -m ''; git cat-file tag new
+cd repo; git tag new -m ''; git cat-file tag new; git tag -a new2 -m '' --cleanup=verbatim; git cat-file tag new2
+cd repo; git tag new -F ../msg; git cat-file tag new
+cd repo; git tag new -F ../msg --cleanup=whitespace; git cat-file tag new
+cd repo; git tag new -F ../msg --cleanup=verbatim; git cat-file tag new
+cd repo; git tag new -F ../msg --cleanup=foo
+cd repo; git tag new -F - <../msg; git cat-file tag new
+cd repo; git tag new -F missing; git tag new -F ../msg -m x
+cd repo; git tag -a new; git tag -l new; ls .git
+cd repo; EDITOR=../edit git tag -a new; git cat-file tag new
+cd repo; EDITOR=../edit git tag -a new --cleanup=whitespace; git cat-file tag new
+cd repo; EDITOR=../edit git tag -e -m given new; git cat-file tag new
+cd repo; EDITOR=../edit git tag -a -f v1.0; git cat-file tag v1.0
+cd repo; EDITOR=../edit git tag -a -f signed; git cat-file tag signed
+cd repo; EDITOR=../edit git tag -a -f light; git cat-file tag light
+cd repo; EDITOR=false git tag -a new; ls .git
+cd repo; EDITOR=../edit git -c core.commentChar=';' tag -a new; git cat-file tag new
+cd repo; git tag new -m msg --trailer 'Acked-by: X' --trailer key=value; git cat-file tag new
+cd repo; EDITOR=../edit git tag new --trailer 'Acked-by: X'; git cat-file tag new
+cd repo; git tag new v1.0 -m nested; git cat-file tag new; git -c advice.nestedTag=false tag new2 v1.0 -m nested
+cd repo; git tag new HEAD^{tree} -m tree; git tag new2 HEAD:a; git tag new3 HEAD:a -m blob; git cat-file tag new; git cat-file tag new3
+cd repo; git tag new HEAD x; git tag new nosuch; git tag -- -x; git tag HEAD; git tag 'a b'; git tag a..b; git tag ''
+cd repo; git tag light/sub; git tag deep; git tag -d deep/er/tag; git tag deep; git tag
+cd repo; git tag --create-reflog new; cat .git/logs/refs/tags/new; git reflog exists refs/tags/new; git tag --create-reflog -m x new2 HEAD:a; git log -g --format='%gd %gs' refs/tags/new
+cd repo; GIT_REFLOG_ACTION=action git tag --create-reflog new; git log -g --format='%gd %gs' refs/tags/new
+cd repo; git -c core.logAllRefUpdates=always tag new; git -c core.logAllRefUpdates=always tag -f -m x new HEAD~1; git log -g --format='%gd %gs' refs/tags/new
+cd repo; git -c user.useConfigOnly=true tag plain-new; env -u GIT_COMMITTER_EMAIL -u EMAIL git -c user.useConfigOnly=true tag -m x new; ls .git
+cd repo; git -c gpg.program=false tag -s -m x new; git tag -l new; ls .git
+cd repo; git -c gpg.program=false -c tag.gpgSign=true tag -m x new; git -c gpg.program=false -c tag.gpgSign=true tag new; git -c tag.gpgSign=true tag --no-sign new2; git tag -l 'new*'
+cd repo; git -c gpg.program=false -c tag.forceSignAnnotated=true tag -m x new; git -c gpg.program=false -c tag.forceSignAnnotated=true tag -a -m x new2; git tag -l 'new*'
+cd repo; printf '#!/bin/sh\ncat >&2; echo "args $*" >&2; echo "[GNUPG:] SIG_CREATED " >&2; printf -- "-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n"\n' >../gpg; chmod +x ../gpg; git -c gpg.program=../gpg tag -u key -m signed new; git cat-file tag new
+cd wt; git tag new; git tag --points-at HEAD
+git init -q empty; cd empty; git tag; git tag x; git tag -l; git tag -d x

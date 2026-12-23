@@ -6,6 +6,7 @@ use crate::commit::{CommitList, commit_tree, list_from, lookup_commit};
 use crate::config::{config_error_nonbool, git_config_bool, repo_config};
 use crate::hash::ObjectId;
 use crate::notes::*;
+use crate::pretty::{PrettyPrintContext, repo_format_commit_message};
 use crate::refs::{ActionOnErr, get_main_ref_store};
 use crate::repository::{Repository, the_repository};
 use crate::strbuf;
@@ -54,8 +55,11 @@ pub fn commit_notes(r: &'static Repository, t: &mut NotesTree, msg: &[u8]) {
 }
 
 /// `%s` of a commit without surrounding whitespace.
-pub(crate) fn commit_subject(_r: &'static Repository, _commit: CommitRef) -> Vec<u8> {
-    die!("not ported: repo_format_commit_message()");
+pub(crate) fn commit_subject(r: &'static Repository, commit: CommitRef) -> Vec<u8> {
+    let mut msg = Vec::new();
+    repo_format_commit_message(r, commit, b"%s", &mut msg, &PrettyPrintContext::default());
+    strbuf::trim(&mut msg);
+    msg
 }
 
 /// `enum notes_merge_strategy`

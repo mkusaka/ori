@@ -1,0 +1,17 @@
+git init -q -b main .
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo "line $i"; done >a
+echo b >b
+printf 'x\0y\n' >bin
+git add .
+git commit -q -m one
+git tag one
+change() { sed "$1" a >t && mv t a; }
+change 's/line 3$/LINE 3/' && git diff >../p3 && git commit -qam 3 && git tag three
+change 's/line 11$/LINE 11/' && git diff >../p11
+git reset -q --hard one
+echo n >new && printf 'z\0y\n' >bin && git add . && git diff --cached --binary >../pnew
+git reset -q --hard one
+git mv a c && change() { sed "$1" c >t && mv t c; } && change 's/line 3$/LINE 3/' && git add c && git diff --cached -M >../pren
+git reset -q --hard one
+sed 's/line 3$/other 3/' a >t && mv t a && echo m >new && printf 'w\0y\n' >bin && git add . && git commit -q -m other && git tag other
+git config rerere.enabled true

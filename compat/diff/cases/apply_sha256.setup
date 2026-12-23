@@ -1,0 +1,19 @@
+git init -q -b main --object-format=sha256 .
+printf 'one\ntwo\nthree\n' >b
+printf 'x\0y\n%s\n' "$(cat b)" >bin
+git add .
+git commit -q -m one
+git tag one
+printf 'x\0z\n%s\n' "$(cat b)" >bin
+printf 'one\n2\nthree\n' >b
+echo n >new
+git add .
+git diff --cached --binary >../all
+git update-index --add --cacheinfo 160000,$(git rev-parse one),sm
+git diff --cached -- sm >../sm
+git reset -q --hard
+printf 'one\nzwei\nthree\n' >b
+git commit -q -a -m other
+git tag other
+git reset -q --hard one
+git worktree add -q ../other other

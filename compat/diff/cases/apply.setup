@@ -1,0 +1,103 @@
+git init -q -b main .
+git config core.autocrlf false
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do echo "line $i"; done >a
+mkdir -p dir/sub
+printf 'one\ntwo\nthree\n' >b
+printf 'c\n' >dir/sub/c
+printf 'no newline' >nonl
+printf 'x\0y\n%s\n' "$(cat a)" >bin
+printf '#!/bin/sh\necho\n' >exec
+chmod +x exec
+ln -s b link
+: >empty
+printf 'crlf 1\r\ncrlf 2\r\ncrlf 3\r\n' >crlf
+printf 'a  b\n\tindented\nend\n' >spaces
+git add .
+git commit -q -m one
+git tag one
+P=..
+diff() { git diff --binary "$@"; git reset -q --hard; git clean -qfd; }
+sed -e 's/line 3$/LINE 3/' -e '/line 10$/d' -e 's/line 18$/&\
+added/' a >t && mv t a
+diff >$P/mod
+git apply $P/mod && git commit -qam mod && git tag mod && git reset -q --hard one
+chmod +x b && diff >$P/mode
+git mv b dir/b && sed 's/two/2/' dir/b >t && cat t >dir/b && rm t && git add -A && diff --cached -M10 >$P/rename
+cp a a2 && echo more >>a2 && git add a2 && diff --cached -C --find-copies-harder >$P/copy
+git mv a t && git mv b a && git mv t b && diff --cached -M >$P/swap
+git rm -q dir/sub/c empty && diff --cached >$P/delete
+mkdir -p new/deep && echo n >new/deep/n && : >new/e && printf nonl >new/nonl && chmod +x new/nonl && ln -s n new/l && git add new && diff --cached >$P/new
+printf 'x\0z\n%s\n' "$(cat a)" >bin && diff >$P/bin
+printf '\0\1' >bin2 && git add bin2 && diff --cached >$P/binnew
+printf 'x\0z\n' >bin && git diff --full-index >$P/bintext; git reset -q --hard
+rm link && echo file >link && diff >$P/type
+printf '1 more\n' >>nonl && diff >$P/nonl
+printf 'crlf 1\r\nCRLF 2\r\ncrlf 3\r\n' >crlf && diff >$P/crlf
+sed 's/$/ /' b >t && mv t b && printf '\n\n' >>b && diff >$P/ws
+sed 's/end/END/' spaces >t && mv t spaces && diff >$P/spaces
+sed 's/line 3$/LINE 3/' a >t && mv t a && git diff -U0 >$P/u0; sed '1d' a >t && mv t a && diff -U0 >$P/u0del
+git diff --binary one mod -- a | sed 's/^@@ -.* +/@@ -1,99 +/' >$P/badcount
+cat $P/mod $P/mode $P/new >$P/several
+# Traditional patches
+cat >$P/trad <<'T'
+some text
+--- old/b	2010-07-05 19:41:17.620000023 -0500
++++ new/b	2010-07-05 19:41:18 +0200
+@@ -1,3 +1,3 @@ here
+ one
+-two
++TWO
+ three
+--- /dev/null
++++ new/fresh file	2010-07-05 19:41:18
+@@ -0,0 +1 @@
++fresh
+--- old/dir/sub/c	2010-07-05 19:41:17 -0500
++++ new/dir/sub/c	1970-01-01 00:00:00.000000000 +0000
+@@ -1 +0,0 @@
+-c
+T
+cat >$P/trad2 <<'T'
+--- b.orig
++++ b
+@@ -1,3 +1,4 @@
+ one
++one and a half
+ two
+ three
+--- b
++++ b
+@@ -3,2 +3,2 @@
+ two
+-three
++THREE
+T
+printf -- '--- a/b\n+++ b/b\n@@ -1,3 +1,3 @@\n one\n-two\n+two \n three\n@@ -9 +9 @@\n-q\n+r\n' >$P/partial
+printf 'garbage\nmore garbage\n' >$P/garbage
+printf 'diff --git a/x b/x\n' >$P/emptyhdr
+printf 'diff --git a/x b/y\nindex 1..2\n' >$P/noname
+printf 'diff --git a/b b/b\nindex 1..2 100644\n' >$P/nochange
+printf 'diff --git a/b b/b\nold mode 9\nnew mode 100755\n' >$P/badmode
+printf 'diff --git a/b b/b\n--- a/b\n+++ b/a\n@@ -1 +1 @@\n-one\n+1\n' >$P/names
+printf 'diff --git a/b b/b\nnew file mode 100644\ndeleted file mode 100644\n' >$P/newdel
+printf 'diff --git a/b b/b\n--- a/b\nnew file mode 100644\n+++ b/b\n@@ -0,0 +1 @@\n+1\n' >$P/oldnew
+printf '@@ -1 +1 @@\n-one\n+1\n' >$P/headless
+printf -- '--- a/b\n+++ b/b\n@@ -1,3 +1,3 @@\n one\n-two\n+2\n' >$P/short
+printf -- '--- a/b\n+++ b/b\n@@ -1,3 +1,3 @@\n one\n two\n three\n' >$P/noop
+printf 'diff --git a/../x b/../x\nnew file mode 100644\n--- /dev/null\n+++ b/../x\n@@ -0,0 +1 @@\n+1\n' >$P/outside
+printf 'diff --git a/.git/x b/.git/x\nnew file mode 100644\n--- /dev/null\n+++ b/.git/x\n@@ -0,0 +1 @@\n+1\n' >$P/dotgit
+printf 'diff --git a/lnk b/lnk\nnew file mode 120000\n--- /dev/null\n+++ b/lnk\n@@ -0,0 +1 @@\n+dir\n\\ No newline at end of file\ndiff --git a/lnk/f b/lnk/f\nnew file mode 100644\n--- /dev/null\n+++ b/lnk/f\n@@ -0,0 +1 @@\n+1\n' >$P/beyond
+printf 'diff --git "a/q\\tq" "b/q\\tq"\nnew file mode 100644\n--- /dev/null\n+++ "b/q\\tq"\n@@ -0,0 +1 @@\n+1\n' >$P/quoted
+sed 's/^z/!/' $P/bin >$P/binbad
+sed '/^$/q' $P/bin >$P/binfwd
+grep -v '^index' $P/bin >$P/binnoindex
+# Submodules
+sub=$(git rev-parse HEAD)
+git update-index --add --cacheinfo 160000,$sub,sm && git commit -q -m sm && git tag sm
+git diff --submodule=short one sm >$P/smadd
+git update-index --cacheinfo 160000,$(git rev-parse mod),sm && git diff --cached >$P/smmod
+git reset -q --hard one
+git tag -d sm >/dev/null
+# A conflict for --3way
+sed 's/line 3$/other 3/' a >t && mv t a && git commit -qam other && git tag other
+git reset -q --hard one

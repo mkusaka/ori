@@ -1,0 +1,33 @@
+git -C shallow.git rev-list --objects --all
+git -C shallow.git rev-list --parents --boundary HEAD
+git -C blob.git rev-list --objects HEAD
+git -C blob.git rev-list --objects --missing=error HEAD
+git -C blob.git rev-list --objects --missing=allow-any HEAD
+git -C blob.git rev-list --objects --missing=print HEAD | sort
+git -C blob.git rev-list --objects --missing=print-info HEAD | sort
+git -C blob.git rev-list -z --objects --missing=print-info HEAD | tr '\0' '\n' | sort
+git -C blob.git rev-list -z --objects --missing=print HEAD | tr '\0' '\n' | sort
+git -C blob.git rev-list --objects --missing=allow-promisor HEAD
+git -C blob.git rev-list --objects --missing=nope HEAD
+git -C blob.git rev-list --missing=print HEAD | sort
+git -C blob.git rev-list --objects --filter=blob:none HEAD
+git -C tree.git rev-list --objects HEAD
+git -C tree.git rev-list --objects --missing=allow-any HEAD
+git -C tree.git rev-list --objects --missing=print HEAD | sort
+git -C tree.git rev-list --objects --missing=print-info HEAD | sort
+git -C tree.git rev-list --objects --filter=tree:0 HEAD
+git -C commit.git rev-list HEAD
+git -C commit.git rev-list --objects HEAD
+git -C commit.git rev-list --objects --missing=print HEAD
+git -C commit.git rev-list --objects --missing=print-info HEAD
+git -C commit.git rev-list --missing=print HEAD
+git -C commit.git rev-list --missing=allow-any --count HEAD
+git -C commit.git rev-list --missing=print $(git rev-parse HEAD~4)
+git -C commit.git rev-list --verify-objects --objects HEAD
+git -C partial.git rev-list --objects --missing=print HEAD | sort
+git -C partial.git rev-list --objects --missing=allow-promisor HEAD
+git -C partial.git rev-list --objects --exclude-promisor-objects HEAD
+git -C partial.git rev-list --objects --exclude-promisor-objects-best-effort HEAD
+git -C partial.git rev-list --objects --missing=print --exclude-promisor-objects HEAD | sort
+git -C partial.git rev-list --exclude-promisor-objects --all
+git -C commit.git rev-list --ignore-missing HEAD

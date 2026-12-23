@@ -62,6 +62,16 @@ pub fn strtol_i(s: &[u8]) -> Option<i32> {
     if used == 0 || used != s.len() { None } else { i32::try_from(value).ok() }
 }
 
+/// `strtoul_ui(s, 10, ...)` of git-compat-util.h: the whole string as an
+/// `unsigned int`; negative values are not accepted.
+pub fn strtoul_ui(s: &[u8]) -> Option<u32> {
+    if s.contains(&b'-') {
+        return None;
+    }
+    let (value, used) = strtoumax(s);
+    if used == 0 || used != s.len() { None } else { u32::try_from(value).ok() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

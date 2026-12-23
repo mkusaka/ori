@@ -129,8 +129,8 @@ pack-write.c	gitcore::pack_write	ported
 pack-objects.c	gitcore::pack_objects	ported
 chunk-format.c	gitcore::chunk_format	ported
 midx.c	gitcore::midx	ported
-midx-write.c	gitcore::midx_write	partial (bitmaps with promisor packs need revision.c)
-pack-bitmap.c	gitcore::pack_bitmap	partial (walks that fill in missing bitmaps need revision.c)
+midx-write.c	gitcore::midx_write	ported
+pack-bitmap.c	gitcore::pack_bitmap	ported
 pack-bitmap-write.c	gitcore::pack_bitmap_write	ported
 pseudo-merge.c	gitcore::pseudo_merge	ported
 promisor-remote.c	gitcore::promisor_remote	ported
@@ -152,7 +152,7 @@ trace2/tr2_tmr.c	gitcore::trace2::tr2_tmr	ported
 compat/darwin/procinfo.c	gitcore::procinfo	ported
 compat/linux/procinfo.c	gitcore::procinfo	ported
 tree-walk.c	gitcore::tree_walk	ported
-shallow.c	gitcore::shallow	ported (get_shallow_commits_by_rev_list needs revision.c)
+shallow.c	gitcore::shallow	ported
 pathspec.c	gitcore::pathspec	ported
 alias.c	gitcore::alias	ported
 pager.c	gitcore::pager	ported
@@ -186,7 +186,7 @@ attr.c	gitcore::attr	ported
 convert.c	gitcore::convert	ported
 merge-ll.c	gitcore::merge_ll	ported
 userdiff.c	gitcore::userdiff	ported
-diff.c	gitcore::diff	partial (--submodule=log with commits to list and notes cache of textconv pending)
+diff.c	gitcore::diff	partial (--submodule=log with commits to list pending)
 diffcore-break.c	gitcore::diffcore_break	ported
 diffcore-order.c	gitcore::diffcore_order	ported
 diffcore-pickaxe.c	gitcore::diffcore_pickaxe	ported
@@ -259,12 +259,12 @@ unpack-trees.h	gitcore::unpack_trees	ported
 builtin/read-tree.c	gitcore::builtin::read_tree	ported
 repack.c	gitcore::repack	ported
 repack-cruft.c	gitcore::repack_cruft	ported
-repack-filtered.c	gitcore::repack_filtered	partial (dropping promisor blobs needs list-objects-filter.c)
+repack-filtered.c	gitcore::repack_filtered	ported
 repack-geometry.c	gitcore::repack_geometry	ported
 repack-midx.c	gitcore::repack_midx	ported
 repack-promisor.c	gitcore::repack_promisor	ported
-grep.c	gitcore::grep	ported (submodules and .gitmodules wait for submodule-config.c)
-builtin/grep.c	gitcore::builtin::grep	partial (--recurse-submodules waits for submodule.c)
+grep.c	gitcore::grep	ported
+builtin/grep.c	gitcore::builtin::grep	ported
 gettext.c	gitcore::gettext	partial (only is_utf8_locale(); messages are not translated)
 prune-packed.c	gitcore::prune_packed	ported
 builtin/prune-packed.c	gitcore::builtin::prune_packed	ported
@@ -283,14 +283,14 @@ combine-diff.c	gitcore::combine_diff	ported
 diff-merges.c	gitcore::diff_merges	ported
 patch-ids.c	gitcore::patch_ids	ported
 reflog-walk.c	gitcore::reflog_walk	ported
-bisect.c	gitcore::bisect	partial (only the names of the terms)
-sequencer.c	gitcore::sequencer	partial (only append_signoff)
+bisect.c	gitcore::bisect	partial (the names of the terms and finding the commit that halves a list)
+sequencer.c	gitcore::sequencer	partial (messages, commit summary, autostash, state files; not the sequencer itself)
 builtin/symbolic-ref.c	gitcore::builtin::symbolic_ref	ported
 builtin/show-ref.c	gitcore::builtin::show_ref	ported
 builtin/update-ref.c	gitcore::builtin::update_ref	ported
 builtin/pack-refs.c	gitcore::builtin::pack_refs	ported
-builtin/refs.c	gitcore::builtin::refs	partial (list waits for ref-filter.c)
-builtin/reflog.c	gitcore::builtin::reflog	partial (expire --stale-fix for reachable.c)
+builtin/refs.c	gitcore::builtin::refs	ported
+builtin/reflog.c	gitcore::builtin::reflog	ported
 remote.c	gitcore::remote	ported (ahead/behind counts come from commit-reach.c)
 branch.c	gitcore::branch	ported (waits for wt-status.c and sequencer.c in worktrees with an operation in progress)
 builtin/diff-files.c	gitcore::builtin::diff_files	ported
@@ -302,7 +302,7 @@ range-diff.c	gitcore::range_diff	partial (show_range_diff waits for parse_git_di
 builtin/write-tree.c	gitcore::builtin::write_tree	ported
 builtin/update-index.c	gitcore::builtin::update_index	ported
 builtin/ls-files.c	gitcore::builtin::ls_files	ported
-builtin/cat-file.c	gitcore::builtin::cat_file	partial (remote-object-info waits for transport.c)
+builtin/cat-file.c	gitcore::builtin::cat_file	ported
 builtin/hash-object.c	gitcore::builtin::hash_object	ported
 builtin/ls-tree.c	gitcore::builtin::ls_tree	ported
 builtin/mktag.c	gitcore::builtin::mktag	ported
@@ -312,11 +312,11 @@ builtin/check-mailmap.c	gitcore::builtin::check_mailmap	ported
 builtin/commit-tree.c	gitcore::builtin::commit_tree	ported
 builtin/count-objects.c	gitcore::builtin::count_objects	ported
 builtin/merge-base.c	gitcore::builtin::merge_base	ported
-builtin/name-rev.c	gitcore::builtin::name_rev	partial (format-rev waits for pretty.c)
+builtin/name-rev.c	gitcore::builtin::name_rev	ported
 builtin/patch-id.c	gitcore::builtin::patch_id	ported
 builtin/var.c	gitcore::builtin::var	ported
 builtin/verify-commit.c	gitcore::builtin::verify_commit	ported
-builtin/verify-tag.c	gitcore::builtin::verify_tag	partial (--format waits for ref-filter.c)
+builtin/verify-tag.c	gitcore::builtin::verify_tag	ported
 builtin/replace.c	gitcore::builtin::replace	ported
 builtin/fsck.c	gitcore::builtin::fsck	ported
 server-info.c	gitcore::server_info	ported
@@ -342,7 +342,26 @@ send-pack.c	gitcore::send_pack	ported
 serve.c	gitcore::serve	ported (fetch waits for upload-pack.c)
 ls-refs.c	gitcore::ls_refs	ported
 notes.c	gitcore::notes	ported
-notes-utils.c	gitcore::notes_utils	ported (subjects of commits wait for pretty.c)
-notes-cache.c	gitcore::notes_cache	ported (checking an existing cache waits for pretty.c)
+notes-utils.c	gitcore::notes_utils	ported
+notes-cache.c	gitcore::notes_cache	ported
 notes-merge.c	gitcore::notes_merge	ported
-builtin/notes.c	gitcore::builtin::notes	partial (merge --commit waits for pretty.c, the editor for git show)
+builtin/notes.c	gitcore::builtin::notes	ported
+wt-status.c	gitcore::wt_status	ported
+builtin/commit.c	gitcore::builtin::commit	partial (--interactive and --patch need add-interactive.c)
+builtin/rev-parse.c	gitcore::builtin::rev_parse	ported
+ref-filter.c	gitcore::ref_filter	ported
+builtin/for-each-ref.c	gitcore::builtin::for_each_ref	ported
+builtin/tag.c	gitcore::builtin::tag	ported
+builtin/branch.c	gitcore::builtin::branch	ported
+builtin/apply.c	gitcore::builtin::apply	ported
+apply.c	gitcore::apply	ported
+t/helper/test-path-walk.c	gitcore example test_tool	ported
+builtin/pack-objects.c	gitcore::builtin::pack_objects	ported
+builtin/prune.c	gitcore::builtin::prune	ported
+list-objects.c	gitcore::list_objects	ported
+list-objects-filter.c	gitcore::list_objects_filter	ported
+tree-verify.c	gitcore::tree_verify	ported
+path-walk.c	gitcore::path_walk	ported
+reachable.c	gitcore::reachable	ported
+delta-islands.c	gitcore::delta_islands	ported
+builtin/rev-list.c	gitcore::builtin::rev_list	ported

@@ -136,3 +136,23 @@ f=.git/objects/$(cut -c1-2 blob)/$(cut -c3- blob); chmod +w $f && : >$f && git c
 cd s256 && git cat-file --batch <all && git cat-file --batch-all-objects --batch-check
 cd s256 && git cat-file -p HEAD^{tree} && git cat-file --textconv HEAD:c.up && git cat-file --batch-check <../all
 cd empty && GIT_CEILING_DIRECTORIES=$PWD/.. git cat-file -p HEAD
+git config transfer.advertiseObjectInfo true && echo "remote-object-info . $(cat blob) $(cat commit)" | git cat-file --batch-command
+git config transfer.advertiseObjectInfo true && echo "remote-object-info . $(cat blob) $(cat oid.HEADsub) $(cat tag)" | git cat-file --batch-command='%(objectname) %(objectsize)'
+git config transfer.advertiseObjectInfo true && printf "remote-object-info . $(cat blob)\ninfo HEAD\ncontents HEAD:a.txt\n" | git cat-file --batch-command='%(objecttype)|%(objectsize:disk)|%(deltabase)|%(rest)'
+git config transfer.advertiseObjectInfo true && echo "remote-object-info '.' $(cat tree)" | git cat-file --batch-command='%(objectname)'
+git config transfer.advertiseObjectInfo true && printf "remote-object-info . $(cat tree)\0" | git cat-file --batch-command -Z
+git config transfer.advertiseObjectInfo true && printf "remote-object-info . $(cat tree)\nflush\n" | git cat-file --batch-command --buffer
+cd s256 && git config transfer.advertiseObjectInfo true && echo "remote-object-info . $(cat blob)" | git cat-file --batch-command
+echo "remote-object-info" | git cat-file --batch-command
+echo "remote-object-info ." | git cat-file --batch-command
+echo "remote-object-info . $(cut -c1-7 blob)" | git cat-file --batch-command
+echo "remote-object-info . $(cut -c1-3 blob)" | git cat-file --batch-command
+echo "remote-object-info . HEAD" | git cat-file --batch-command
+echo "remote-object-info 'open $(cat blob)" | git cat-file --batch-command
+echo "remote-object-info . $(cat blob) $(printf '%010000d' 1)" | git cat-file --batch-command
+echo "remote-object-info ./missing $(cat blob)" | git cat-file --batch-command
+echo "remote-object-info . $(cat blob)" | git -c protocol.version=0 cat-file --batch-command
+echo "remote-object-info . $(cat blob)" | git cat-file --batch-command
+git bundle create -q ../b HEAD && echo "remote-object-info ../b $(cat blob)" | git cat-file --batch-command
+(printf 'remote-object-info .'; yes ' a' | head -10001 | tr -d '\n') | git cat-file --batch-command
+(printf 'remote-object-info .'; yes ' a' | head -1000000 | tr -d '\n') | git cat-file --batch-command

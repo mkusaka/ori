@@ -1,0 +1,111 @@
+cd repo; git for-each-ref -h
+cd repo; git for-each-ref
+cd repo; git for-each-ref refs/heads
+cd repo; git for-each-ref refs/heads/ 'refs/tags/v*' refs/heads/main
+cd repo; git for-each-ref refs/head
+cd repo; git for-each-ref 'refs/*/main' 'refs/**/main'
+cd repo; git for-each-ref --exclude=refs/tags --exclude='refs/heads/d*'
+cd repo; git for-each-ref --exclude=refs/tags --no-exclude --count=3
+cd repo; git for-each-ref --count=0
+cd repo; git for-each-ref --count=-1
+cd repo; git for-each-ref --shell --python
+cd repo; git for-each-ref --include-root-refs
+cd repo; git for-each-ref --include-root-refs --format='%(refname) %(symref) %(flag)'
+cd repo; git for-each-ref --start-after=refs/heads/main
+cd repo; git for-each-ref --start-after=refs/heads
+cd repo; git for-each-ref --start-after=refs/heads/m refs/tags
+cd repo; git for-each-ref --start-after=refs/heads/m --sort=-refname
+cd repo; printf 'refs/heads\nrefs/tags/v1.0\n' | git for-each-ref --stdin
+cd repo; git for-each-ref --stdin refs/heads </dev/null
+cd repo; git for-each-ref --ignore-case refs/heads/upper 'refs/tags/V*'
+cd repo; git for-each-ref --points-at=HEAD
+cd repo; git for-each-ref --points-at=v1.0 --points-at=blob
+cd repo; git for-each-ref --points-at=nosuch
+cd repo; git for-each-ref --points-at
+cd repo; git for-each-ref --merged
+cd repo; git for-each-ref --merged=topic --no-merged=main~1
+cd repo; git for-each-ref --no-merged=topic
+cd repo; git for-each-ref --merged=blob
+cd repo; git for-each-ref --merged=nosuch
+cd repo; git for-each-ref --contains=topic
+cd repo; git for-each-ref --contains --no-contains topic
+cd repo; git for-each-ref --no-contains=main
+cd repo; git for-each-ref --contains=nosuch
+cd repo; git for-each-ref --contains=tree
+cd repo; git for-each-ref --format='%(refname) %(refname:short) %(refname:strip=1) %(refname:lstrip=2) %(refname:lstrip=-1) %(refname:rstrip=1) %(refname:rstrip=-1) %(refname:rstrip=9)'
+cd repo; for i in foo lstrip= lstrip=x rstrip=x lstrip=1x short,foo; do git for-each-ref --format="%(refname:$i)"; done
+cd repo; git for-each-ref --format='%(objecttype) %(objectsize) %(objectsize:disk) %(deltabase) %(*objecttype) %(*objectsize) %(*objectname) %(*deltabase) %(refname)'
+cd repo; git for-each-ref --format='%(objectname) %(objectname:short) %(objectname:short=5) %(objectname:short=1) %(objectname:short=99)' refs/heads/main refs/tags/v1.0
+cd repo; for i in objectname:foo objectname:short=0 objectname:short=x objecttype:x objectsize:x deltabase:x tree:x parent:short=; do git for-each-ref --format="%($i)"; done
+cd repo; git for-each-ref --format='%(refname) t:%(tree) %(tree:short) p:%(parent) %(parent:short) %(numparent)' refs/heads refs/tags
+cd repo; git for-each-ref --format='%(refname) %(object) %(type) %(tag) %(*tree) %(*parent) %(*numparent) %(*object)' refs/tags refs/odd
+cd repo; git for-each-ref --format='%(refname) a:%(author) %(authorname) %(authoremail) %(authordate) c:%(committer) %(committername) %(committeremail) %(committerdate)'
+cd repo; git for-each-ref --format='%(refname) t:%(tagger) %(taggername) %(taggeremail) %(taggerdate) c:%(creator) %(creatordate) *%(*creator) %(*authorname)'
+cd repo; git for-each-ref --format='%(authoremail:trim) %(authoremail:localpart) %(authoremail:trim,mailmap) %(authorname:mailmap) %(authoremail:mailmap) %(committername:mailmap) %(taggername:mailmap) %(taggeremail:mailmap,localpart)'
+known:cd repo; git for-each-ref --format='%(committername:mailmap) %(creator)' refs/heads
+cd repo; for i in authorname:x authoremail:x authoremail:trim,x authoremail:trimx authoremail: creator:x; do git for-each-ref --format="%($i)" refs/heads/main; done
+cd repo; for i in relative short iso iso-strict rfc local iso-local raw unix human default 'format:%Y %m' format-local:%H; do git for-each-ref --format="%(creatordate:$i) %(authordate:$i)" refs/tags/v1.0 refs/heads/main refs/odd; done
+cd repo; git for-each-ref --format='%(creatordate:foo)'
+cd repo; git for-each-ref --format='%(refname)%0a[%(subject)] [%(subject:sanitize)] [%(body)]'
+cd repo; git for-each-ref --format='%(refname)%0a[%(contents)] [%(contents:subject)] [%(contents:body)] [%(contents:signature)] [%(contents:size)]'
+cd repo; git for-each-ref --format='%(refname)%0a[%(contents:lines=0)] [%(contents:lines=1)] [%(contents:lines=3)] [%(contents:lines=99)]'
+cd repo; git for-each-ref --format='%(refname) [%(trailers)] [%(contents:trailers:key=reviewed-by,valueonly)] [%(trailers:only,separator=%x2C )]'
+cd repo; git for-each-ref --format='%(*subject) %(*contents:size) %(*body) %(*trailers:unfold)' refs/tags
+cd repo; for i in body:x subject:x contents:x contents:lines=x contents:lines=-1 trailers:foo trailers:key contents:trailers:x; do git for-each-ref --format="%($i)"; done
+cd repo; git for-each-ref --format='%(raw)' refs/heads refs/tags
+cd repo; git for-each-ref --format='%(refname) %(raw:size) %(*raw:size)'
+cd repo; git for-each-ref --format='%(*raw)' refs/tags/v1.0 refs/tags/annotated-blob
+cd repo; git for-each-ref --perl --format='%(raw) %(refname)' refs/tags
+cd repo; for i in shell python tcl; do git for-each-ref --$i --format='%(raw)'; git for-each-ref --$i --format='%(raw:size)'; done
+cd repo; git for-each-ref --format='%(raw:x)'
+cd repo; for i in shell perl python tcl; do git for-each-ref --$i --format='r=%(refname) c=%(contents) %(align:30)%(refname)%(end)'; done
+cd repo; git for-each-ref --format='%(refname) %(upstream) %(upstream:short) %(upstream:track) %(upstream:track,nobracket) %(upstream:trackshort) %(upstream:remotename) %(upstream:remoteref) %(upstream:lstrip=2)'
+cd repo; git for-each-ref --format='%(refname) %(push) %(push:short) %(push:track) %(push:trackshort) %(push:remotename) %(push:remoteref) %(push:rstrip=1)' refs/heads
+cd repo; git -c push.default=current -c remote.pushDefault=other -c remote.other.url=x for-each-ref --format='%(refname) %(push) %(push:remotename) %(push:remoteref)' refs/heads
+cd repo; git for-each-ref --format='%(upstream:foo)'
+cd repo; git for-each-ref --format='%(refname) %(symref) %(symref:short) %(symref:lstrip=2) %(flag) [%(HEAD)]'
+cd repo; git pack-refs --all; git for-each-ref --format='%(refname) %(flag)'
+cd repo; git update-ref refs/heads/x/y/z/w HEAD; git pack-refs --all; git update-ref refs/heads/x/y/z/w HEAD~1; git update-ref -d refs/heads/x/y/z/w; git update-ref refs/heads/x HEAD
+cd repo; git for-each-ref --format='%(HEAD:x)'
+cd repo; git for-each-ref --format='%(refname) %(worktreepath)' | sed "s|$PWD|PWD|; s|${PWD%/repo}|TOP|"
+cd repo; git for-each-ref --color --format='%(color:red)%(refname)%(color:reset) %(color:bold blue)x'
+cd repo; git for-each-ref --format='%(color:red)%(refname)'
+cd repo; git for-each-ref --color=always --shell --format='%(color:red)%(refname)'
+cd repo; for i in color color: color:foo; do git for-each-ref --format="%($i)"; done
+cd repo; git for-each-ref --color=foo
+cd repo; git for-each-ref --format='|%(align:40)%(refname)%(end)|%(align:40,right)%(refname)%(end)|%(align:middle,width=40)%(refname)%(end)|%(align:position=right,5)%(refname)%(end)|'
+cd repo; for i in align align:x align:left align:-1 align:position=x align:width=x align:0; do git for-each-ref --format="%($i)a%(end)" refs/heads/main; done
+cd repo; git for-each-ref --format='%(if)%(HEAD)%(then)* %(else)  %(end)%(refname) %(if:equals=commit)%(objecttype)%(then)C%(else)%(objecttype)%(end) %(if:notequals=commit)%(objecttype)%(then)N%(end)'
+cd repo; git for-each-ref --format='%(if)%(tagger)%(then)%(if:equals=v1.0)%(tag)%(then)one%(else)%(align:12)%(tag)%(end)|%(end)%(else)none%(end)' refs/heads refs/tags
+cd repo; for i in '%(if)a' '%(if)%(end)' '%(then)' '%(else)' '%(end)' '%(if)%(else)%(end)' '%(if)%(then)%(then)%(end)' '%(if)%(then)%(else)%(else)%(end)' '%(if)%(then)%(else)%(then)%(end)' '%(align:3)%(then)%(end)' '%(align:3)a' '%(if:x)'; do echo "$i"; git for-each-ref --format="$i" refs/heads/main; done
+cd repo; for i in '%(foo)' '%()' '%(*)' '%(refname' '%(rest)' '%(rest:x)' '%%(refname) %41%zz%4' '%' '%(*refname)' '%(refname:)' '%(*symref)'; do echo "$i"; git for-each-ref --format="$i" refs/heads/sym refs/tags/v1.0; done
+cd repo; git for-each-ref --omit-empty --format='%(if)%(tagger)%(then)%(refname)%(end)'
+cd repo; git for-each-ref --format='%(if)%(tagger)%(then)%(refname)%(end)'
+cd repo; git for-each-ref --format=
+cd repo; git for-each-ref --format='%(refname) %(ahead-behind:main) %(ahead-behind:topic)'
+cd repo; git for-each-ref --sort=ahead-behind:main --format='%(refname) %(ahead-behind:main)' refs/heads
+cd repo; git for-each-ref --format='%(refname) %(is-base:main) %(is-base:topic) %(is-base:both)' refs/heads
+cd repo; for i in ahead-behind ahead-behind:nosuch is-base is-base:nosuch; do git for-each-ref --format="%($i)"; done
+cd repo; git for-each-ref --format='%(refname) %(describe) %(describe:tags) %(describe:abbrev=4) %(describe:match=v1.0,exclude=x)' refs/heads refs/tags
+cd repo; for i in foo abbrev abbrev=x abbrev=-1 match exclude= tags=no tags=x; do echo $i; git for-each-ref --format="%(describe:$i)" refs/heads/main; done
+cd repo; git for-each-ref --format='%(signature:grade)|%(signature:signer)|%(signature:key)|%(signature:trustlevel)|%(signature)' refs/heads refs/tags/v1.0
+cd repo; git for-each-ref --format='%(signature:x)'
+cd repo; for i in refname -refname version:refname -v:refname objectname objecttype objectsize -objectsize authordate -committerdate taggerdate creatordate creatordate:short numparent subject contents:size raw raw:size -raw '*objecttype' upstream:track; do echo "== $i"; git for-each-ref --sort="$i" --format='%(refname)'; done
+cd repo; git for-each-ref --sort=objecttype --sort=-creatordate --format='%(refname)'
+cd repo; git for-each-ref --sort=-refname --no-sort --format='%(refname)'
+cd repo; git for-each-ref --ignore-case --sort=refname --format='%(refname)'
+cd repo; git for-each-ref --ignore-case --sort=subject --format='%(refname) %(subject)'
+cd repo; git -c versionsort.suffix=-rc for-each-ref --sort=version:refname --format='%(refname)' refs/tags
+cd repo; git -c versionsort.suffix=-rc -c versionsort.prereleaseSuffix=-x for-each-ref --sort=version:refname --format='%(refname)' refs/tags
+cd repo; for i in foo - -foo ''; do git for-each-ref --sort="$i"; done
+cd repo; git for-each-ref --sort=creatordate --count=4 --format='%(refname)'
+cd repo; echo garbage >.git/refs/heads/broken; git for-each-ref refs/heads
+cd repo; mkdir -p .git/refs/heads; echo $(git rev-parse HEAD) >'.git/refs/heads/bad..name'; git for-each-ref refs/heads
+cd repo; test -d .git/refs/heads || exit 0; git rev-parse HEAD | tr 0-9a-f 1-9a-f0 >.git/refs/heads/missing; git for-each-ref; git for-each-ref --format='%(refname)'; git for-each-ref --format='%(subject)' refs/heads/missing
+git for-each-ref
+cd repo; git refs list; git refs list -h
+cd repo; git refs list --sort=-creatordate --format='%(refname:short) %(subject)' refs/heads
+cd repo; git verify-tag --format='%(tag) %(refname) %(objecttype)' v1.0
+cd repo; git verify-tag --format='%(tag)' signed 2>/dev/null
+cd repo; git verify-tag --format='%(foo)' v1.0
+cd wt; git for-each-ref --format='%(HEAD)%(refname)' refs/heads
