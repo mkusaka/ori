@@ -1,0 +1,205 @@
+git gc
+git -c repack.updateServerInfo=true gc --prune=now
+git gc -q
+git gc --quiet --no-detach
+git gc --aggressive
+git gc --aggressive -q; git config gc.aggressiveDepth 2; git gc --aggressive -q
+git gc --prune
+git gc --prune=now
+git gc --no-prune
+git gc --prune=never -q
+git gc --prune=bogus
+git gc --prune=2005-01-01
+git -c gc.pruneExpire=now gc -q
+git -c gc.pruneExpire=bogus gc
+git -c gc.pruneExpire=2200-01-01 gc
+git -c gc.logExpiry=bogus gc
+git -c gc.worktreePruneExpire=now gc
+git -c gc.reflogExpire=never -c gc.reflogExpireUnreachable=never gc -q
+git -c gc.reflogExpire=bogus gc
+git gc -h
+git gc extra
+git gc --bogus
+git gc --no-cruft
+git gc --no-cruft --prune=now
+git -c gc.cruftPacks=false gc
+git gc --cruft --max-cruft-size=1m
+git gc --cruft --expire-to=../x --prune=now
+git gc --keep-largest-pack
+git -C many.git gc --keep-largest-pack
+git -C many.git gc --no-keep-largest-pack
+git -C many.git -c gc.bigPackThreshold=1 gc
+git -C many.git gc -q
+git -C many.git gc --auto --no-detach
+git -C many.git -c gc.autoPackLimit=3 gc --auto --no-detach
+git -C many.git -c gc.autoPackLimit=3 gc --auto --no-detach -q
+git -C many.git -c gc.autoPackLimit=3 -c gc.autoDetach=false gc --auto
+git -C many.git -c gc.autoPackLimit=0 gc --auto --no-detach
+git -c gc.auto=0 gc --auto
+(git -c gc.auto=1 -c maintenance.autoDetach=true maintenance run --auto 9>&1) | cat
+(git -c gc.auto=1 -c gc.autoDetach=true gc --auto 9>&1) | cat
+git -c gc.auto=1 gc --auto --no-detach
+git -c gc.auto=1 -c core.hooksPath=/nonexistent gc --auto --no-detach
+mkdir -p .git/hooks; printf '#!/bin/sh\necho hook >&2; exit 1\n' >.git/hooks/pre-auto-gc; chmod +x .git/hooks/pre-auto-gc; git -C many.git gc --auto; git -c gc.auto=1 gc --auto --no-detach
+mkdir -p .git/hooks; printf '#!/bin/sh\necho hook >&2\n' >.git/hooks/pre-auto-gc; chmod +x .git/hooks/pre-auto-gc; git -c gc.auto=1 gc --auto --no-detach
+git -c gc.packRefs=false gc -q
+git -c gc.packRefs=notbare gc -q
+git -C bare.git -c gc.packRefs=notbare gc -q
+git -C bare.git -c gc.packRefs=true gc -q
+git -c gc.writeCommitGraph=false gc -q
+git -c gc.writeCommitGraph=true gc -q
+echo "$$ $(hostname)" >.git/gc.pid; git gc 2>&1 | sed "s/pid $$/pid X/;s/machine '.*'/machine/"; rm .git/gc.pid
+echo "$$ $(hostname)" >.git/gc.pid; git gc --force -q
+echo "$$ $(hostname)" >.git/gc.pid; touch -t 201001010000 .git/gc.pid; git gc -q
+echo "1234 elsewhere" >.git/gc.pid; git gc
+echo "1234 elsewhere" >.git/gc.pid; git -c gc.auto=1 gc --auto --no-detach
+echo "99999999 $(hostname)" >.git/gc.pid; git gc -q
+echo "garbage" >.git/gc.pid; git gc -q
+touch .git/gc.pid.lock; git gc -q
+echo "went wrong" >.git/gc.log; (git gc --detach 9>&1) | cat
+echo "went wrong" >.git/gc.log; git gc
+echo "went wrong" >.git/gc.log; touch -t 201001010000 .git/gc.log; git gc --no-detach
+: >.git/gc.log; (git gc --detach -q 9>&1) | cat
+(git gc --detach -q 9>&1) | cat
+rm -f .git/objects/$(git rev-parse HEAD^{tree} | sed 's,^..,&/,'); git gc -q 2>err; sed "s/(null)/repack/" err; rm err; ls .git/objects/pack | sed 's/tmp-[0-9]*/tmp/'; rm -f .git/objects/pack/.tmp-*
+rm -f .git/objects/$(git rev-parse HEAD^{tree} | sed 's,^..,&/,'); (git gc -q --detach 9>&1) | cat; (git gc -q --detach 9>&1) 2>&1 | sed 's/(null)/repack/'; sed 's/(null)/repack/' .git/gc.log; rm .git/gc.log; rm -f .git/objects/pack/.tmp-*
+touch .git/objects/pack/pack-$(git rev-parse HEAD).idx; git gc -q
+git config extensions.preciousObjects true; git config core.repositoryformatversion 1; git gc
+git -C many.git pack-refs; git -C many.git gc --auto --skip-foreground-tasks --no-detach
+git -C bare.git gc
+git maintenance
+git maintenance -h
+git maintenance bogus
+git maintenance run
+git maintenance run --quiet
+git maintenance run -h
+git maintenance run --no-quiet
+git maintenance run extra
+git maintenance run --auto
+git maintenance run --auto --no-quiet --no-detach
+git maintenance run --task=gc
+git maintenance run --task=gc --no-quiet
+git maintenance run --task=GC --task=gc
+git maintenance run --task=gc --task=gc
+git maintenance run --task=bogus
+git maintenance run --no-task
+git maintenance run --task=commit-graph --no-quiet
+git maintenance run --task=commit-graph; git maintenance run --task=commit-graph --auto
+git -c core.commitGraph=false maintenance run --task=commit-graph
+git maintenance run --task=prefetch
+git maintenance run --task=loose-objects
+git maintenance run --task=loose-objects --no-quiet; git maintenance run --task=loose-objects
+git -c maintenance.loose-objects.batchSize=3 maintenance run --task=loose-objects
+git -c maintenance.loose-objects.batchSize=-1 maintenance run --task=loose-objects
+git -c maintenance.loose-objects.batchSize=0 maintenance run --task=loose-objects
+git -c maintenance.loose-objects.batchSize=1 maintenance run --task=loose-objects
+git -c maintenance.loose-objects.auto=1 maintenance run --task=loose-objects --auto
+git -c maintenance.loose-objects.auto=15 maintenance run --task=loose-objects --auto
+git -c maintenance.loose-objects.auto=0 maintenance run --task=loose-objects --auto
+git -c maintenance.loose-objects.auto=-1 maintenance run --task=loose-objects --auto
+git -C many.git maintenance run --task=incremental-repack
+git -C many.git maintenance run --task=incremental-repack --no-quiet; git -C many.git maintenance run --task=incremental-repack
+git -C many.git -c core.multiPackIndex=false maintenance run --task=incremental-repack
+git -C many.git -c maintenance.incremental-repack.auto=3 maintenance run --task=incremental-repack --auto
+git -C many.git -c maintenance.incremental-repack.auto=30 maintenance run --task=incremental-repack --auto
+git -C many.git -c maintenance.incremental-repack.auto=-1 maintenance run --task=incremental-repack --auto
+git -C many.git maintenance run --task=geometric-repack
+git -C many.git maintenance run --task=geometric-repack --no-quiet
+git -C many.git -c maintenance.geometric-repack.splitFactor=3 maintenance run --task=geometric-repack
+git -C many.git maintenance run --task=geometric-repack --auto
+git -C many.git -c maintenance.geometric-repack.auto=1 maintenance run --task=geometric-repack --auto
+git -C many.git -c maintenance.geometric-repack.auto=0 maintenance run --task=geometric-repack --auto
+git -C many.git -c maintenance.geometric-repack.auto=-1 maintenance run --task=geometric-repack --auto
+git maintenance run --task=pack-refs
+git maintenance run --task=pack-refs --auto
+git maintenance run --task=reflog-expire
+git -c maintenance.reflog-expire.auto=1 maintenance run --task=reflog-expire --auto
+git -c maintenance.reflog-expire.auto=-1 maintenance run --task=reflog-expire --auto
+git maintenance run --task=worktree-prune
+git worktree add -q --no-checkout w v1; rm -r w; git -c gc.worktreePruneExpire=now maintenance run --task=worktree-prune --auto; ls .git/worktrees
+git maintenance run --task=rerere-gc
+git -c maintenance.rerere-gc.auto=-1 maintenance run --task=rerere-gc --auto
+git -c maintenance.rerere-gc.auto=1 maintenance run --task=rerere-gc --auto
+git maintenance run --schedule
+git maintenance run --schedule=bogus
+git maintenance run --no-schedule
+git maintenance run --schedule=daily
+git maintenance run --schedule=daily --auto
+git maintenance run --schedule=daily --task=gc
+git -c maintenance.strategy=gc maintenance run --schedule=daily --no-quiet
+git -c maintenance.strategy=gc maintenance run --schedule=hourly --no-quiet
+git -c maintenance.strategy=gc maintenance run --no-quiet
+git -c maintenance.strategy=INCREMENTAL maintenance run --schedule=weekly
+git -c maintenance.strategy=incremental maintenance run --schedule=hourly
+git -c maintenance.strategy=incremental maintenance run --no-quiet
+git -c maintenance.strategy=geometric maintenance run --schedule=weekly
+git -c maintenance.strategy=bogus maintenance run
+git -c maintenance.strategy maintenance run
+git -c maintenance.gc.enabled=true -c maintenance.gc.schedule=hourly maintenance run --schedule=hourly
+git -c maintenance.commit-graph.enabled=false maintenance run
+git -c maintenance.commit-graph.enabled=true -c maintenance.commit-graph.schedule=weekly maintenance run --schedule=daily
+touch .git/objects/maintenance.lock; git maintenance run --no-quiet
+touch .git/objects/maintenance.lock; git maintenance run --quiet
+touch .git/objects/maintenance.lock; git maintenance run --auto --no-quiet
+(git maintenance run --detach --task=commit-graph 9>&1) | cat
+git maintenance is-needed; echo $?
+git maintenance is-needed --auto
+git maintenance is-needed --auto --task=gc
+git -C many.git -c gc.autoPackLimit=3 maintenance is-needed --auto --task=gc
+git maintenance is-needed --auto --task=commit-graph
+git -c maintenance.commit-graph.auto=1 maintenance is-needed --auto --task=commit-graph
+git -c maintenance.commit-graph.auto=3 maintenance is-needed --auto --task=commit-graph
+git -c maintenance.commit-graph.auto=4 maintenance is-needed --auto --task=commit-graph
+git -c maintenance.commit-graph.auto=-1 maintenance is-needed --auto --task=commit-graph
+git maintenance is-needed --auto --task=pack-refs
+git maintenance is-needed --auto --task=prefetch
+git maintenance is-needed --auto --task=worktree-prune
+git config core.logAllRefUpdates true; GIT_COMMITTER_DATE='1000000000 +0000' git commit -q --allow-empty -m x; git -c maintenance.reflog-expire.auto=1 maintenance is-needed --auto --task=reflog-expire; git -c maintenance.reflog-expire.auto=2 maintenance is-needed --auto --task=reflog-expire
+git maintenance is-needed extra
+git maintenance is-needed -h
+git maintenance register
+git maintenance register; git maintenance register; cat ../home/.gitconfig
+git maintenance register --config-file=x; cat x
+git config maintenance.strategy gc; git maintenance register
+git maintenance register extra
+git maintenance register -h
+git -C bare.git maintenance register
+unset HOME; git maintenance register
+git maintenance unregister
+git maintenance unregister --force
+git maintenance register; git maintenance unregister; git maintenance unregister
+git maintenance register --config-file=x; git maintenance unregister --config-file=x; cat x
+git maintenance unregister --config-file=x
+git config maintenance.repo "$PWD"; git maintenance unregister
+git config maintenance.repo "$PWD"; git maintenance unregister --force
+git config --global --add maintenance.repo; git maintenance register
+GIT_TEST_MAINT_SCHEDULER="launchctl:$PWD/bin/mock" git --exec-path=/e maintenance start; GIT_TEST_MAINT_SCHEDULER="launchctl:$PWD/bin/mock" git --exec-path=/e maintenance start; GIT_TEST_MAINT_SCHEDULER="launchctl:$PWD/bin/mock list" git maintenance stop
+GIT_TEST_MAINT_SCHEDULER="launchctl:$PWD/bin/mock" MOCK_FAIL=1 git --exec-path=/e maintenance start
+GIT_TEST_MAINT_SCHEDULER="crontab:$PWD/bin/mock" MOCK_CRON=1 git --exec-path=/e maintenance start --scheduler=crontab 2>&1; cat ../home/crontab
+printf 'a\n# BEGIN GIT MAINTENANCE SCHEDULE\nold\n# END GIT MAINTENANCE SCHEDULE\nb\n' >../home/crontab; export GIT_TEST_MAINT_SCHEDULER="crontab:$PWD/bin/mock" MOCK_CRON=1; git --exec-path=/e maintenance start --scheduler=cron; cat ../home/crontab; git maintenance stop; rm ../home/calls
+GIT_TEST_MAINT_SCHEDULER="systemctl:$PWD/bin/mock" git --exec-path=/e maintenance start --scheduler=systemd-timer; GIT_TEST_MAINT_SCHEDULER="systemctl:$PWD/bin/mock" git maintenance stop
+GIT_TEST_MAINT_SCHEDULER="systemctl:$PWD/bin/mock" MOCK_FAIL=1 git --exec-path=/e maintenance start --scheduler=systemd
+GIT_TEST_MAINT_SCHEDULER="systemctl:$PWD/bin/mock" git --exec-path=/e maintenance stop
+GIT_TEST_MAINT_SCHEDULER="schtasks:$PWD/bin/mock" git --exec-path=/e maintenance start --scheduler=schtasks; sed 's/_......$/_X/' ../home/calls; rm ../home/calls
+GIT_TEST_MAINT_SCHEDULER="schtasks:cat,launchctl:$PWD/bin/mock,crontab:$PWD/bin/mock,systemctl:$PWD/bin/mock" git --exec-path=/e maintenance start --scheduler=launchctl
+GIT_TEST_MAINT_SCHEDULER="schtasks:$PWD/bin/mock" git maintenance start --scheduler=launchctl
+GIT_TEST_MAINT_SCHEDULER=a:b:c git maintenance start --scheduler=systemctl
+GIT_TEST_MAINT_SCHEDULER=a:b git maintenance start --scheduler=bogus
+GIT_TEST_MAINT_SCHEDULER=a:b git maintenance start extra
+GIT_TEST_MAINT_SCHEDULER=a:b git maintenance stop extra
+GIT_TEST_MAINT_SCHEDULER=a:b git maintenance start -h
+GIT_TEST_MAINT_SCHEDULER=a:b git maintenance stop -h
+GIT_TEST_MAINT_SCHEDULER=a:b git maintenance stop
+touch .git/objects/schedule.lock; GIT_TEST_MAINT_SCHEDULER="launchctl:$PWD/bin/mock" git maintenance start
+touch .git/objects/schedule.lock; GIT_TEST_MAINT_SCHEDULER="launchctl:$PWD/bin/mock" git maintenance stop
+git for-each-repo
+git for-each-repo --config=a.b -- rev-parse
+git config --add a.b .; git config --add a.b bare.git; git for-each-repo --config=a.b -- rev-parse --git-dir
+git config --add a.b none; git config --add a.b bare.git; git for-each-repo --config=a.b rev-parse --git-dir
+git config --add a.b none; git config --add a.b bare.git; git for-each-repo --keep-going --config=a.b rev-parse --git-dir
+git config a.b '~/x'; git init -q --bare ../home/x; git for-each-repo --config=a.b rev-parse --git-dir
+git config a.b '~nosuchuser/x'; git for-each-repo --config=a.b rev-parse --git-dir
+git for-each-repo --config=bad -- rev-parse
+git for-each-repo --config=a..b -- rev-parse
+printf '[a]\n\tb\n' >>.git/config; git for-each-repo --config=a.b -- rev-parse
+git for-each-repo -h
