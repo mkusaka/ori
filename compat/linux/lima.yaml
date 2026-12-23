@@ -1,0 +1,35 @@
+# The virtual machine of the Linux lane, for hosts without Docker; see lima.sh.
+# Everything else is installed by "lane.sh image", from the Dockerfile.
+vmType: vz
+arch: aarch64
+cpus: 3
+memory: 8GiB
+disk: 60GiB
+
+# As published in SHA512SUMS next to it. There is no fallback to another image.
+images:
+- location: https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-genericcloud-arm64-20261130-2678.qcow2
+  arch: aarch64
+  digest: sha512:8254d49dc756d25f7b0f4cf867eeef535882603734e8db258670da42e29cc58dc0c0b72792ae4be26a64aa75d9be80c608cba7e5928822f36394ea2b5ae7a050
+
+# Nothing of the host is visible inside, and no port of the guest on the host:
+# "plain" also turns off the guest agent and port forwarding.
+plain: true
+mounts: []
+containerd: {system: false, user: false}
+ssh: {loadDotSSHPubKeys: false, forwardAgent: false, forwardX11: false}
+# Not the name of the user on the host. The tests run as "tester", as in the container.
+user: {name: lane, comment: lane, home: /home/lane, uid: 1001}
+
+provision:
+# https://github.com/lima-vm/lima/issues/5389: logins wait for a name lookup.
+- mode: system
+  script: |
+    #!/bin/sh
+    set -eu
+    conf=/etc/systemd/resolved.conf.d/10-no-llmnr.conf
+    test -e "$conf" && exit 0
+    mkdir -p "${conf%/*}"
+    printf '[Resolve]\nLLMNR=no\n' >"$conf"
+    systemctl daemon-reload
+    systemctl try-restart systemd-resolved.service
