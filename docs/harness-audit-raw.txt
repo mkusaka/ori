@@ -1,0 +1,346 @@
+Raw results of upstream alone, referred to in harness-audit.md. macOS, 2026-12-24, load averages 430 to 690.
+
+
+1. git http-fetch -v <merge> <url> with one request at a time, against a damaged blob
+
+RUNS=1000 cargo nextest run -p githttp --run-ignored only --no-capture failed_walks_of_upstream
+5 outcomes: 981, 10, 7, 1, 1 of 1000 runs. The first in full, the others as differences from it.
+
+=== 981 of 1000 runs
+code Some(255)
+stdout:
+
+stderr:
+got 02a7918167cb0e0c3218cc83550d3d31788ade55
+walk 02a7918167cb0e0c3218cc83550d3d31788ade55
+got b6fde346baec7929b7b1d46bc3171c27c43d4893
+got 52df71e8fcb23a31f159ce7111f2d2f78d5de45b
+walk 52df71e8fcb23a31f159ce7111f2d2f78d5de45b
+got 349044206485b27659f792326d27441fc9f79e23
+walk 349044206485b27659f792326d27441fc9f79e23
+got 84bed5e883caa40127f9bc40c7f9689efa3201ff
+got be2a4fe8167616df6ab921de80d39f72b1dfb9a2
+got 6b3241b4d7bc3468ac06fc9a3ee8c82dc0febf03
+walk 6b3241b4d7bc3468ac06fc9a3ee8c82dc0febf03
+got 93f14a4b397213c9c81194873441f9444a062e82
+got 58d2fb649914c5494e6eb63f335cccb2606647fe
+got 4cc033e099af2942f9668256bbfc5a649489ec13
+got dd64ae0403c3dcbf893963e75f433dbfad8230bb
+got e95d85d81ce03a8b3a0adf264e4934dc9186d378
+got 139f47b18e272c650c4888735efbdc33c9a6128d
+got 8b438506ccff727064eb861542479f6906f84010
+walk 8b438506ccff727064eb861542479f6906f84010
+got 8ea5905ccbf55f4c9e790010a6b360d5223847d0
+got 5c91fc456a55f62b231b0bb99a48540e5320a73b
+error: inflate: data stream error (incorrect header check)
+error: File 606c19ac81d33c3c51cfca1d25eb19573725db09 (http://127.0.0.1:58364/repo/objects/60/6c19ac81d33c3c51cfca1d25eb19573725db09) corrupt
+Getting pack list for http://127.0.0.1:58364/repo
+got bce438813ac78ccab622a25c584da28e4df80db5
+Getting alternates list for http://127.0.0.1:58364/repo
+got e42f3822cf1b02cf2a09d946049ef98f02c09175
+error: Unable to find 606c19ac81d33c3c51cfca1d25eb19573725db09 under http://127.0.0.1:58364/repo
+Cannot obtain needed blob 606c19ac81d33c3c51cfca1d25eb19573725db09
+while processing commit 8b438506ccff727064eb861542479f6906f84010.
+Some loose object were found to be corrupt, but they might be just
+a false '404 Not Found' error message sent with incorrect HTTP
+status code.  Suggest running 'git fsck'.
+
+requests:
+GET /repo/objects/02/a7918167cb0e0c3218cc83550d3d31788ade55 HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/b6/fde346baec7929b7b1d46bc3171c27c43d4893 HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/52/df71e8fcb23a31f159ce7111f2d2f78d5de45b HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/34/9044206485b27659f792326d27441fc9f79e23 HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/84/bed5e883caa40127f9bc40c7f9689efa3201ff HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/be/2a4fe8167616df6ab921de80d39f72b1dfb9a2 HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/6b/3241b4d7bc3468ac06fc9a3ee8c82dc0febf03 HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/93/f14a4b397213c9c81194873441f9444a062e82 HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/58/d2fb649914c5494e6eb63f335cccb2606647fe HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/4c/c033e099af2942f9668256bbfc5a649489ec13 HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/dd/64ae0403c3dcbf893963e75f433dbfad8230bb HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/e9/5d85d81ce03a8b3a0adf264e4934dc9186d378 HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/13/9f47b18e272c650c4888735efbdc33c9a6128d HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/8b/438506ccff727064eb861542479f6906f84010 HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/8e/a5905ccbf55f4c9e790010a6b360d5223847d0 HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/5c/91fc456a55f62b231b0bb99a48540e5320a73b HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/60/6c19ac81d33c3c51cfca1d25eb19573725db09 HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/bc/e438813ac78ccab622a25c584da28e4df80db5 HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+
+GET /repo/objects/info/packs HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+Accept-Encoding: deflate, gzip
+Pragma: no-cache
+
+GET /repo/objects/e4/2f3822cf1b02cf2a09d946049ef98f02c09175 HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+Accept-Encoding: deflate, gzip
+
+GET /repo/objects/info/http-alternates HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+Accept-Encoding: deflate, gzip
+Pragma: no-cache
+
+GET /repo/objects/info/alternates HTTP/1.1
+Host: 127.0.0.1:58364
+User-Agent: git/2.98.0
+Accept: */*
+Accept-Encoding: deflate, gzip
+Pragma: no-cache
+
+
+files:
+repo/.git/HEAD 23 
+repo/.git/config 137 
+repo/.git/objects/02/a7918167cb0e0c3218cc83550d3d31788ade55 171 
+repo/.git/objects/13/9f47b18e272c650c4888735efbdc33c9a6128d 45 
+repo/.git/objects/34/9044206485b27659f792326d27441fc9f79e23 144 
+repo/.git/objects/4c/c033e099af2942f9668256bbfc5a649489ec13 20 
+repo/.git/objects/52/df71e8fcb23a31f159ce7111f2d2f78d5de45b 144 
+repo/.git/objects/58/d2fb649914c5494e6eb63f335cccb2606647fe 20 
+repo/.git/objects/5c/91fc456a55f62b231b0bb99a48540e5320a73b 19 
+repo/.git/objects/6b/3241b4d7bc3468ac06fc9a3ee8c82dc0febf03 145 
+repo/.git/objects/72/2e1f33360acf68c95815899aabbe49de2e66fa.temp 0 
+repo/.git/objects/84/bed5e883caa40127f9bc40c7f9689efa3201ff 103 
+repo/.git/objects/8b/438506ccff727064eb861542479f6906f84010 144 
+repo/.git/objects/8e/a5905ccbf55f4c9e790010a6b360d5223847d0 103 
+repo/.git/objects/93/f14a4b397213c9c81194873441f9444a062e82 45 
+repo/.git/objects/b6/fde346baec7929b7b1d46bc3171c27c43d4893 46 
+repo/.git/objects/bc/e438813ac78ccab622a25c584da28e4df80db5 19 
+repo/.git/objects/be/2a4fe8167616df6ab921de80d39f72b1dfb9a2 45 
+repo/.git/objects/dd/64ae0403c3dcbf893963e75f433dbfad8230bb 20 
+repo/.git/objects/e4/2f3822cf1b02cf2a09d946049ef98f02c09175 103 
+repo/.git/objects/e9/5d85d81ce03a8b3a0adf264e4934dc9186d378 102
+
+=== 10 of 1000 runs
+--- usual
++++ other
+@@ -22,4 +22,4 @@
+ got 8b438506ccff727064eb861542479f6906f84010
++got 8ea5905ccbf55f4c9e790010a6b360d5223847d0
+ walk 8b438506ccff727064eb861542479f6906f84010
+-got 8ea5905ccbf55f4c9e790010a6b360d5223847d0
+ got 5c91fc456a55f62b231b0bb99a48540e5320a73b
+
+=== 7 of 1000 runs
+--- usual
++++ other
+@@ -10,4 +10,4 @@
+ got 349044206485b27659f792326d27441fc9f79e23
++got 84bed5e883caa40127f9bc40c7f9689efa3201ff
+ walk 349044206485b27659f792326d27441fc9f79e23
+-got 84bed5e883caa40127f9bc40c7f9689efa3201ff
+ got be2a4fe8167616df6ab921de80d39f72b1dfb9a2
+
+=== 1 of 1000 runs
+--- usual
++++ other
+@@ -14,4 +14,4 @@
+ got 6b3241b4d7bc3468ac06fc9a3ee8c82dc0febf03
++got 93f14a4b397213c9c81194873441f9444a062e82
+ walk 6b3241b4d7bc3468ac06fc9a3ee8c82dc0febf03
+-got 93f14a4b397213c9c81194873441f9444a062e82
+ got 58d2fb649914c5494e6eb63f335cccb2606647fe
+
+=== 1 of 1000 runs
+--- usual
++++ other
+@@ -22,11 +22,13 @@
+ got 8b438506ccff727064eb861542479f6906f84010
+-walk 8b438506ccff727064eb861542479f6906f84010
+ got 8ea5905ccbf55f4c9e790010a6b360d5223847d0
+ got 5c91fc456a55f62b231b0bb99a48540e5320a73b
++walk 8b438506ccff727064eb861542479f6906f84010
+ error: inflate: data stream error (incorrect header check)
++got bce438813ac78ccab622a25c584da28e4df80db5
++got e42f3822cf1b02cf2a09d946049ef98f02c09175
+ error: File 606c19ac81d33c3c51cfca1d25eb19573725db09 (http://127.0.0.1:58364/repo/objects/60/6c19ac81d33c3c51cfca1d25eb19573725db09) corrupt
+ Getting pack list for http://127.0.0.1:58364/repo
+-got bce438813ac78ccab622a25c584da28e4df80db5
++got 722e1f33360acf68c95815899aabbe49de2e66fa
+ Getting alternates list for http://127.0.0.1:58364/repo
+-got e42f3822cf1b02cf2a09d946049ef98f02c09175
++got 4e5776bc15ca6c75a2bb8cb1363efd92b00decc7
+ error: Unable to find 606c19ac81d33c3c51cfca1d25eb19573725db09 under http://127.0.0.1:58364/repo
+@@ -129,2 +131,12 @@
+
++GET /repo/objects/e4/2f3822cf1b02cf2a09d946049ef98f02c09175 HTTP/1.1
++Host: 127.0.0.1:58364
++User-Agent: git/2.98.0
++Accept: */*
++
++GET /repo/objects/72/2e1f33360acf68c95815899aabbe49de2e66fa HTTP/1.1
++Host: 127.0.0.1:58364
++User-Agent: git/2.98.0
++Accept: */*
++
+ GET /repo/objects/info/packs HTTP/1.1
+@@ -136,3 +148,3 @@
+
+-GET /repo/objects/e4/2f3822cf1b02cf2a09d946049ef98f02c09175 HTTP/1.1
++GET /repo/objects/4e/5776bc15ca6c75a2bb8cb1363efd92b00decc7 HTTP/1.1
+ Host: 127.0.0.1:58364
+@@ -164,2 +176,3 @@
+ repo/.git/objects/4c/c033e099af2942f9668256bbfc5a649489ec13 20
++repo/.git/objects/4e/5776bc15ca6c75a2bb8cb1363efd92b00decc7 115
+ repo/.git/objects/52/df71e8fcb23a31f159ce7111f2d2f78d5de45b 144
+@@ -168,3 +181,4 @@
+ repo/.git/objects/6b/3241b4d7bc3468ac06fc9a3ee8c82dc0febf03 145
+-repo/.git/objects/72/2e1f33360acf68c95815899aabbe49de2e66fa.temp 0
++repo/.git/objects/72/2e1f33360acf68c95815899aabbe49de2e66fa 45
++repo/.git/objects/80/ccd0f9f9311ddbb57241e4075ed2c72b064d0e.temp 0
+ repo/.git/objects/84/bed5e883caa40127f9bc40c7f9689efa3201ff 103
+
+
+2. receive_pack: receive.autogc=true without autoDetach=false; 25 times the line, upstream against upstream
+
+compat/diff/run.py -v --dir <the line 25 times, with the setup of the area> --ori <layout with the programs of upstream>
+
+receive_pack GIT_DEFAULT_HASH=sha1: . ./lib; git -C bare config receive.autogc true; push bare new "$sb" "$(up heads/main main new)"
+  file repo/bare/objects/maintenance.lock:
+    - None
+    + b'644 links 1\n'
+receive_pack GIT_DEFAULT_HASH=sha1: . ./lib; git -C bare config receive.autogc true; push bare new "$sb" "$(up heads/main main new)"
+  file repo/bare/objects/maintenance.lock:
+    - b'644 links 1\n'
+    + None
+receive_pack GIT_DEFAULT_HASH=sha1: . ./lib; git -C bare config receive.autogc true; push bare new "$sb" "$(up heads/main main new)"
+  file repo/bare/objects/maintenance.lock:
+    - b'644 links 1\n'
+    + None
+receive_pack GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable: . ./lib; git -C bare config receive.autogc true; push bare new "$sb" "$(up heads/main main new)"
+  file repo/bare/objects/maintenance.lock:
+    - b'644 links 1\n'
+    + None
+receive_pack GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable: . ./lib; git -C bare config receive.autogc true; push bare new "$sb" "$(up heads/main main new)"
+  file repo/bare/objects/maintenance.lock:
+    - b'644 links 1\n'
+    + None
+receive_pack GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable: . ./lib; git -C bare config receive.autogc true; push bare new "$sb" "$(up heads/main main new)"
+  file repo/bare/objects/maintenance.lock:
+    - None
+    + b'644 links 1\n'
+receive_pack GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable: . ./lib; git -C bare config receive.autogc true; push bare new "$sb" "$(up heads/main main new)"
+  file repo/bare/objects/maintenance.lock:
+    - None
+    + b'644 links 1\n'
+receive_pack GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable: . ./lib; git -C bare config receive.autogc true; push bare new "$sb" "$(up heads/main main new)"
+  file repo/bare/objects/maintenance.lock:
+    - b'644 links 1\n'
+    + None
+50 cases: 42 equal, 0 known differences, 8 unexpected
+
+3. fetch -j2 --multiple without --no-tags; 25 times the line, upstream against upstream
+
+compat/diff/run.py -v --dir <the line 25 times, with the setup of the area> --ori <layout with the programs of upstream>
+
+fetch GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable: git fetch -j2 --multiple origin second 2>/dev/null; sort -o .git/FETCH_HEAD .git/FETCH_HEAD; git for-each-ref; rm -rf .git/reftable
+  file repo/.git/FETCH_HEAD:
+    - b"600 links 1\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of ../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of ../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of ../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\t\tbranch 'main' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'heads/x' of ../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'hea
+    + b"600 links 1\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of ../up\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of ../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of ../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of ../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\t\tbranch 'main' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'heads/x'
+fetch GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable: git fetch -j2 --multiple origin second 2>/dev/null; sort -o .git/FETCH_HEAD .git/FETCH_HEAD; git for-each-ref; rm -rf .git/reftable
+  file repo/.git/FETCH_HEAD:
+    - b"600 links 1\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of ../up\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of ../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of ../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of ../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\t\tbranch 'main' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'heads/x'
+    + b"600 links 1\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of ../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of ../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of ../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of ../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\t\tbranch 'main' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'heads/x' of ../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'heads/x' of $TMP/ori-diff-thk9ur5u/tmpoa8s49p
+fetch GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable: git fetch -j2 --multiple origin second 2>/dev/null; sort -o .git/FETCH_HEAD .git/FETCH_HEAD; git for-each-ref; rm -rf .git/reftable
+  file repo/.git/FETCH_HEAD:
+    - b"600 links 1\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of ../up\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of ../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of ../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of ../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\t\tbranch 'main' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'heads/x'
+    + b"600 links 1\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of ../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of ../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of ../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\t\tbranch 'main' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'heads/x' of ../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'hea
+fetch GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable: git fetch -j2 --multiple origin second 2>/dev/null; sort -o .git/FETCH_HEAD .git/FETCH_HEAD; git for-each-ref; rm -rf .git/reftable
+  file repo/.git/FETCH_HEAD:
+    - b"600 links 1\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of ../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of ../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of ../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of ../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\t\tbranch 'main' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'heads/x' of ../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'heads/x' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y
+    + b"600 links 1\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of ../up\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of ../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of ../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of ../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\t\tbranch 'main' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'heads/x'
+fetch GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable: git fetch -j2 --multiple origin second 2>/dev/null; sort -o .git/FETCH_HEAD .git/FETCH_HEAD; git for-each-ref; rm -rf .git/reftable
+  file repo/.git/FETCH_HEAD:
+    - b"600 links 1\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of ../up\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of ../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of ../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of ../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\t\tbranch 'main' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'heads/x'
+    + b"600 links 1\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of ../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of ../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of ../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\t\tbranch 'main' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'heads/x' of ../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'hea
+fetch GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable: git fetch -j2 --multiple origin second 2>/dev/null; sort -o .git/FETCH_HEAD .git/FETCH_HEAD; git for-each-ref; rm -rf .git/reftable
+  file repo/.git/FETCH_HEAD:
+    - b"600 links 1\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of ../up\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of ../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of ../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of ../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\t\tbranch 'main' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'heads/x'
+    + b"600 links 1\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of ../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of ../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of ../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\t\tbranch 'main' of $TMP/ori-diff-thk9ur5u/tmpoa8s49po/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'heads/x' of ../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'hea
+fetch GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable: git fetch -j2 --multiple origin second 2>/dev/null; sort -o .git/FETCH_HEAD .git/FETCH_HEAD; git for-each-ref; rm -rf .git/reftable
+  file repo/.git/FETCH_HEAD:
+    - b"600 links 1\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of ../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of ../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of ../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of ../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\t\tbranch 'main' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'heads/x' of ../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'heads/x' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y
+    + b"600 links 1\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of ../up\n2d7c184d5254156c168ae16ee9a049f7855a6f63c8ae85070dd3e22ce7e7e8d9\tnot-for-merge\ttag 'light' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of ../up\n32eb91a7af66448f08a333cdec926540400f4dd3fe5d0b1d3473c2c179c5f147\tnot-for-merge\ttag 'v2' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of ../up\n4d1fc6786912abb7d45297e243e1ce6a52b9337efcf9985e02eb5dac0d384c89\tnot-for-merge\tbranch 'old' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of ../up\n95e563f3ab24e30af9265cb9dade2a33cac7678925e3577a6ea15dc07997b81e\tnot-for-merge\tbranch 'topic' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\t\tbranch 'main' of $TMP/ori-diff-thk9ur5u/tmpjd1il1y4/w/repo/../up\nebe8c766fb3067879667b2059f774a2f3f32de3c67b9322feecef3a0659e7bcd\tnot-for-merge\tbranch 'heads/x'
+50 cases: 43 equal, 0 known differences, 7 unexpected
+
+4. fetch -j2 --multiple --no-tags, the same
+
+compat/diff/run.py -v --dir <the line 25 times, with the setup of the area> --ori <layout with the programs of upstream>
+
+50 cases: 50 equal, 0 known differences, 0 unexpected

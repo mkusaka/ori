@@ -43,6 +43,7 @@ printf '[receive "fsck"]\n\tmissingEmail\n' >>srv/.git/config; git receive-pack 
 . ./lib; git -C bare config core.logAllRefUpdates true; push bare all "$sb" "$(up heads/main main new)" "$(up heads/n 0 fork)"; cat bare/logs/refs/heads/main
 . ./lib; git -C bare config receive.unpackLimit 1; push bare new "$sb" "$(up heads/main main new)"
 . ./lib; git -C bare config transfer.unpackLimit 1; push bare thin "$sb" "$(up heads/main main new)"
+# Not detached: else maintenance.lock may still be there at the end.
 . ./lib; git -C bare config receive.autogc true; git -C bare config maintenance.autoDetach false; git -C bare config gc.autoDetach false; push bare new "$sb" "$(up heads/main main new)"
 . ./lib; git -C bare config receive.updateServerInfo true; push bare new "$sb" "$(up heads/main main new)"
 . ./lib; GIT_NAMESPACE=ns push bare new "$sb" "$(up heads/main 0 new)"
