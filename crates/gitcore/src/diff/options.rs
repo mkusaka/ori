@@ -401,7 +401,7 @@ fn diff_opt_follow(options: &mut DiffOptions, arg: Option<&[u8]>, unset: bool) -
 
 fn diff_opt_output(options: &mut DiffOptions, prefix: Option<&[u8]>, arg: &[u8]) {
     let path = prefix_filename(prefix, arg);
-    options.file = DiffFile::Stream(Rc::new(RefCell::new(xfopen_write(&path, false))));
+    options.file = DiffFile::Stream(xfopen_write(&path, false).shared());
     options.close_file = true;
     if options.use_color != GitColorbool::Always {
         options.use_color = GitColorbool::Never;

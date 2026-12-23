@@ -7,7 +7,7 @@ use crate::cstdlib::atoi;
 use crate::parse_options::*;
 use crate::path::{dirname, safe_create_leading_directories};
 use crate::repository::{Repository, the_repository};
-use crate::stdio::{Stream, exit, flush_stdout};
+use crate::stdio::{Stream, exit, stdout};
 use crate::strbuf;
 use crate::tempfile::register_tempfile;
 use crate::unix_socket::{UnixStreamListenOpts, unix_stream_listen};
@@ -186,8 +186,7 @@ fn serve_cache(socket_path: &[u8], debug: bool) {
         die_errno!("unable to bind to '{}'", b(socket_path));
     }
     printf!("ok\n");
-    flush_stdout();
-    close(1);
+    stdout().close_shared();
     if !debug {
         let null = open(b"/dev/null", libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o666);
         // SAFETY: takes no pointers.

@@ -51,11 +51,10 @@ use crate::tree_walk::TreeDesc;
 use crate::unpack_trees::{UnpackReset, UnpackTreesOptions, oneway_merge, twoway_merge, unpack_trees};
 use crate::usage::{b, errno};
 use crate::wrapper::{
-    fopen_for_writing, fopen_read, getenv, is_empty_or_missing_file, lstat, mkdir, s_isdir, s_isreg, unlink,
-    write_file_buf, write_in_full, xfopen_read, xfopen_write,
+    fopen_read, fopen_write, getenv, is_empty_or_missing_file, lstat, mkdir, s_isdir, s_isreg, unlink, write_file_buf,
+    write_in_full, xfopen_read, xfopen_write,
 };
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 
 const USAGE: &[&str] =
     &["git am [<options>] [(<mbox> | <Maildir>)...]", "git am [<options>] (--continue | --skip | --abort)"];
@@ -443,7 +442,7 @@ impl AmState {
 
     /// Calls `convert` for each file in `paths` to convert the foreign patch to the
     /// RFC2822 mail format suitable for parsing with git-mailinfo.
-    fn split_mail_conv(&mut self, convert: fn(&mut Stream, &mut Stream) -> bool, paths: &[Vec<u8>]) -> bool {
+    fn split_mail_conv(&mut self, convert: fn(&RefCell<Stream>, &mut Stream) -> bool, paths: &[Vec<u8>]) -> bool {
         let stdin_only = [b"-".to_vec()];
         let paths = if paths.is_empty() { &stdin_only } else { paths };
         for (i, path) in paths.iter().enumerate() {
@@ -457,14 +456,16 @@ impl AmState {
                 Some(file)
             };
             let mail = self.path(xstrfmt!("{:0w$}", i + 1, w = self.prec));
-            let Some(mut out) = fopen_for_writing(&mail) else {
+            let Some(out) = fopen_write(&mail, libc::O_TRUNC) else {
                 error_errno!("could not open '{}' for writing", b(&mail));
                 return false;
             };
+            let out = out.shared();
             let ok = match file {
-                Some(mut file) => convert(&mut out, &mut file),
-                None => convert(&mut out, &mut stdin()),
+                Some(mut file) => convert(&out, &mut file),
+                None => convert(&out, &mut stdin()),
             };
+            out.borrow_mut().close_shared();
             if !ok {
                 error!("could not parse patch '{}'", b(path));
                 return false;
@@ -765,7 +766,7 @@ impl AmState {
         rev_info.no_commit_id = true;
         rev_info.diffopt.output_format = DIFF_FORMAT_PATCH;
         rev_info.diffopt.use_color = GitColorbool::Never;
-        rev_info.diffopt.file = DiffFile::Stream(Rc::new(RefCell::new(fp)));
+        rev_info.diffopt.file = DiffFile::Stream(fp.shared());
         rev_info.diffopt.close_file = true;
         rev_info
     }
@@ -1418,33 +1419,33 @@ fn detect_patch_format(paths: &[Vec<u8>]) -> Option<PatchFormat> {
 }
 
 /// Copies the rest of `input`.
-fn copy_rest(out: &mut Stream, input: &mut Stream) {
+fn copy_rest(out: &RefCell<Stream>, input: &mut Stream) {
     let mut buf = [0; 8192];
     loop {
         match input.read(&mut buf) {
             0 => break,
-            n => out.write(&buf[..n]),
+            n => out.borrow_mut().write(&buf[..n]),
         }
     }
 }
 
 /// A `split_mail_conv()` callback that converts an StGit patch to an RFC2822
 /// message suitable for parsing with git-mailinfo.
-fn stgit_patch_to_mail(out: &mut Stream, input: &mut Stream) -> bool {
+fn stgit_patch_to_mail(out: &RefCell<Stream>, input: &mut Stream) -> bool {
     let (mut sb, mut subject_printed) = (Vec::new(), false);
     while getline_lf(&mut sb, input) {
         let line = c_str(&sb);
         if line.iter().all(|&c| isspace(c)) {
             continue;
         } else if let Some(author) = line.strip_prefix(b"Author:") {
-            out.printf(format_args!("From:{}\n", b(author)));
+            out.borrow_mut().printf(format_args!("From:{}\n", b(author)));
         } else if line.starts_with(b"From") || line.starts_with(b"Date") {
-            out.printf(format_args!("{}\n", b(line)));
+            out.borrow_mut().printf(format_args!("{}\n", b(line)));
         } else if !subject_printed {
-            out.printf(format_args!("Subject: {}\n", b(line)));
+            out.borrow_mut().printf(format_args!("Subject: {}\n", b(line)));
             subject_printed = true;
         } else {
-            out.printf(format_args!("\n{}\n", b(line)));
+            out.borrow_mut().printf(format_args!("\n{}\n", b(line)));
             break;
         }
     }
@@ -1491,18 +1492,15 @@ fn out_of_range(text: &[u8], used: usize, max: u64) -> bool {
 
 /// A `split_mail_conv()` callback that converts a mercurial patch to a RFC2822
 /// message suitable for parsing with git-mailinfo.
-fn hg_patch_to_mail(out: &mut Stream, input: &mut Stream) -> bool {
+fn hg_patch_to_mail(out: &RefCell<Stream>, input: &mut Stream) -> bool {
     let mut sb = Vec::new();
     while getline_lf(&mut sb, input) {
         let line = c_str(&sb);
         if let Some(user) = line.strip_prefix(b"# User ") {
-            out.printf(format_args!("From: {}\n", b(user)));
+            out.borrow_mut().printf(format_args!("From: {}\n", b(user)));
         } else if let Some(date) = line.strip_prefix(b"# Date ") {
-            // show_date() may die, and exit() of the C library writes what is
-            // in the buffers.
-            out.flush();
             match hg_date(date) {
-                Ok(date) => out.printf(format_args!("Date: {}\n", b(&date))),
+                Ok(date) => out.borrow_mut().printf(format_args!("Date: {}\n", b(&date))),
                 Err(message) => {
                     error!(_(message));
                     return false;
@@ -1511,7 +1509,7 @@ fn hg_patch_to_mail(out: &mut Stream, input: &mut Stream) -> bool {
         } else if line.starts_with(b"# ") {
             continue;
         } else {
-            out.printf(format_args!("\n{}\n", b(line)));
+            out.borrow_mut().printf(format_args!("\n{}\n", b(line)));
             break;
         }
     }
