@@ -1,0 +1,35 @@
+# Commits and tags with a NUL, up to which most of upstream sees them.
+for c in msg body author encoding; do git log -2 $c; git log -1 --format=raw $c; git log -1 --format=fuller $c; done
+for c in msg body author encoding; do git log -1 --format='%an|%ae|%s|%f|%b|%B|%e|%(trailers)|%GG' $c | od -c; done
+for c in msg body author encoding; do git show --stat $c | od -c; git cat-file commit $c | od -c; done
+for c in msg body author encoding; do git rev-list --header -1 $c | od -c; git rev-list --oneline -1 $c; done
+for c in msg body author encoding; do git log --oneline --graph --grep=ject $c; git log --oneline --grep=dy $c; git log --oneline --author=A $c; done
+for c in msg body author encoding; do git format-patch --stdout -1 $c | od -c; done
+for c in msg body author; do git format-patch -q -1 $c; git reset -q --hard; git checkout -q main; git am 0001*; git log -1 --format=raw | od -c; git am --abort; rm -f 0001*; done
+for c in msg body author encoding; do git checkout -q -B x main; git cherry-pick $c; git cat-file commit HEAD | od -c; git cherry-pick --abort; done
+for c in msg body author; do git checkout -q -B x main; git cherry-pick -x -s $c; git cat-file commit HEAD | od -c; git cherry-pick --abort; done
+for c in msg body author; do git checkout -q -B x $c; git revert --no-edit HEAD; git cat-file commit HEAD | od -c; done
+for c in msg body author encoding; do git checkout -q -B x $c; git commit -q --amend --no-edit; git cat-file commit HEAD | od -c; done
+for c in msg body author; do git checkout -q -B x $c; git commit -q --amend -C $c; git cat-file commit HEAD | od -c; git commit -q --amend --fixup=$c --allow-empty; git log -1 --format=%B; done
+for c in msg body author; do git checkout -q -B x $c; git rebase -f HEAD~; git cat-file commit HEAD | od -c; git rebase --abort; done
+for c in msg body author; do git checkout -q -B x $c; git commit -q --allow-empty -m "fixup! $(git log -1 --format=%s)"; GIT_SEQUENCE_EDITOR=: git rebase -q -i --autosquash HEAD~2; git log --format=raw | od -c; git rebase --abort; done
+for c in msg body author; do git checkout -q -B x $c; git rebase -f --apply HEAD~; git cat-file commit HEAD | od -c; git rebase --abort; done
+git checkout -q -B x main; git merge --no-ff --log -q msg -m "$(git log -1 --format=%s msg)"; git cat-file commit HEAD | od -c; git merge --no-ff --log --no-edit body; git cat-file commit HEAD | od -c
+git cat-file tag tagged | od -c; git tag -l -n9 | od -c; git tag -l -n9 tagged; git show tagged | od -c; git show name; git tag -v tagged; git verify-tag name
+git for-each-ref --format='%(refname) %(contents)|%(subject)|%(body)|%(contents:signature)|%(contents:size)|%(contents:lines=2)|%(authorname)|%(authoremail)|%(trailers)|%(tag)|%(raw:size)' | od -c
+git for-each-ref --format='%(raw)' refs/tags/msg refs/tags/tagged | od -c; git for-each-ref --shell --format='%(raw)' refs/tags/msg | od -c; git for-each-ref --python --format='%(contents)' refs/tags/msg | od -c
+git describe tagged name; git describe --contains main; git name-rev main; git rev-parse name^{commit} tagged^{}
+git fsck; git fsck --strict; git fsck --no-dangling --name-objects
+for c in msg body author encoding tagged name; do git cat-file -p $c | git mktag; git cat-file -p $c | git hash-object -t commit --stdin; done
+git shortlog -s msg author; git shortlog msg body author; git log --format=short msg author | git shortlog; git shortlog -e --group=trailer:signed-off-by msg
+git blame msg -- a; git blame -p author -- a | od -c; git annotate body -- a; git blame --porcelain encoding -- a
+git show-branch msg body author; git whatchanged --i-still-use-this msg -1; git log --notes=n -1 msg | od -c; git notes --ref=n show msg | od -c; git notes --ref=n append -m x msg; git notes --ref=n show msg | od -c
+git fast-export msg | od -c; git fast-export --signed-tags=verbatim tagged | od -c; git fast-export --all | git fast-import --force --quiet; git for-each-ref
+git request-pull main . msg; git range-diff main..msg main..body; git cherry main msg; git log --cherry-mark --oneline msg...body
+git replay --onto main main..msg | od -c; git history reword msg; git stash list; git bisect start msg main; git bisect log
+git commit-tree main^{tree} -F - </dev/null; printf 'a\0b\n' | git commit-tree main^{tree}; printf 'a\0b\n' >m; git commit --allow-empty -F m; git cat-file commit HEAD | od -c; git tag -F m t; git cat-file tag t | od -c
+printf 'a\0b\n' >m; git commit -q --allow-empty -t m; GIT_EDITOR='cp m' git commit -q --allow-empty; git cat-file commit HEAD | od -c; git notes add -F m; git notes show | od -c; git merge --no-ff -F m msg; git cat-file commit HEAD | od -c
+printf 'x\0y diff=z\n' >.gitattributes; printf 'A\0B <c@d> <a@b>\n' >.mailmap; git add .; git commit -q -m x; rm .mailmap .gitattributes; git -c mailmap.blob=HEAD:.mailmap log --use-mailmap --format=%aN; git check-attr --source HEAD diff x
+printf '[submodule "a\0b"]\n\tpath = a\n\turl = b\n' >.gitmodules; git add .gitmodules; git commit -q -m x; git fsck; git submodule status; git config -f .gitmodules -l
+printf 'a\0b\n' >f; printf 'a\0c\n' >g; git diff --no-index f g; git diff --no-index -a f g | od -c; git diff --no-index -a --word-diff f g | od -c; git diff --no-index -a --color-words -w f g | od -c; git diff --no-index --text --check f g
+printf 'f() {\n1\n2\n3\n4\n5\0 a\n}\n' >f; git add f; git commit -q -m f; printf 'f() {\n1\n2\n3\n4\n5\0 b\n}\n' >f; git diff -a | od -c; git diff -a -G'b' | od -c; git diff -a -S'5' --stat; git grep -a '5.*a'; git grep -a -n -W '5'; git blame -s f | od -c; git diff -a >p; git checkout -q f; git apply p; git diff | od -c

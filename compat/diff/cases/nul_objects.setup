@@ -1,0 +1,16 @@
+set -e
+git init -q -b main --template= .
+git config maintenance.auto false
+export GIT_COMMITTER_DATE="1112911993 -0700" GIT_AUTHOR_DATE="1112911993 -0700"
+echo 1 >a; echo 'int main() {}' >b.c; git add .; git commit -q -m one
+echo 2 >a; git add a; t=$(git write-tree); p=$(git rev-parse HEAD)
+w='A <a@b> 1112911993 -0700'
+o() { git hash-object -t $1 -w --stdin --literally; }
+# a NUL in the message, in the name of the author, and in a header
+git tag msg $(printf "tree $t\nparent $p\nauthor $w\ncommitter $w\n\nsub\0ject\n\nbody\0 b\n\nSigned-off-by: x\0y <z>\n" | o commit)
+git tag body $(printf "tree $t\nparent $p\nauthor $w\ncommitter $w\n\nsubject\n\nbo\0dy\nk: v\n" | o commit)
+git tag author $(printf "tree $t\nparent $p\nauthor A\0 <a@b> 1112911993 -0700\ncommitter $w\n\nx\n" | o commit)
+git tag encoding $(printf "tree $t\nparent $p\nauthor $w\ncommitter $w\nencoding ISO\0-8859-1\n\nx\n" | o commit)
+git tag tagged $(printf "object $p\ntype commit\ntag v\ntagger $w\n\nmes\0sage\nl\0ine\n" | o tag)
+git tag name $(printf "object $p\ntype commit\ntag v\0w\ntagger A <a@b> 1112911994 -0700\n\nm\n" | o tag)
+git update-ref refs/notes/n $(git commit-tree $(printf "100644 blob $(printf 'no\0te\n' | o blob)\t$(git rev-parse msg)\n" | git mktree) -m n)
