@@ -70,7 +70,7 @@ fn worker() {
                     continue;
                 }
                 let base = oi.delta_base_oid.unwrap_or_else(|| algo.null_oid());
-                println!("> {oid} {} {} {} {base}", oi.type_.name(), oi.size, oi.disk_size);
+                println!("> {oid} {} {} {} {base}", oi.type_.name(), oi.size, oi.disk_size as u64);
             }
         }
         // Checks the contents
@@ -567,7 +567,7 @@ fn compare_damage(repo: &Repo, path: &Path, good: &[u8], damage: &dyn Fn(&mut Ve
 fn damaged_packs() {
     let Some(repo) = Repo::new("sha1") else { return };
     repo.import("main", 1, 30);
-    repo.git(&["repack", "-adfq"]);
+    repo.git(&["-c", "pack.threads=1", "repack", "-adfq"]);
     let list = repo.git(&["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"]);
     let mut rng = Rng(7);
     for ext in ["pack", "idx", "rev"] {
@@ -575,6 +575,11 @@ fn damaged_packs() {
         let good = std::fs::read(path).unwrap();
         let mut at: Vec<usize> = vec![0, 5, 8, 11, good.len() - 1, good.len() - 21];
         at.extend((0..10).map(|_| rng.next() as usize % good.len()));
+        if ext == "idx" {
+            // The second lowest byte of offsets: they stay inside the pack, but not in order.
+            let nr = list.lines().count();
+            at.extend((0..10).map(|_| 8 + 1024 + 24 * nr + 4 * (rng.next() as usize % nr) + 2));
+        }
         for at in at {
             compare_damage(&repo, path, &good, &|data| data[at] ^= 0x41, list.as_bytes(), &format!("{ext} byte {at}"));
         }
