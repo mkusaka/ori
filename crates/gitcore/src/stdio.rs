@@ -138,7 +138,8 @@ impl Stream {
         done
     }
 
-    fn is_line_buffered(&mut self) -> bool {
+    /// Whether it is a terminal, unless something else was set.
+    pub fn is_line_buffered(&mut self) -> bool {
         let fd = self.fd;
         *self.line_buffered.get_or_insert_with(|| {
             let saved = errno();

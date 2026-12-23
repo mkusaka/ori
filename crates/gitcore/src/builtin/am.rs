@@ -1344,8 +1344,11 @@ impl AmState {
 
 /// `fgets()` of up to 63 bytes from the standard input; the first of them.
 fn read_reply() -> Option<u8> {
-    stdout().flush();
     let mut stdin = stdin();
+    // As the C library does by itself. Otherwise the prompt stays in the buffer.
+    if stdin.is_line_buffered() && stdout().is_line_buffered() {
+        stdout().flush();
+    }
     let first = stdin.getc()?;
     let (mut c, mut n) = (Some(first), 1);
     while n < 63 && c.is_some_and(|c| c != b'\n') {
