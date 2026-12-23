@@ -96,7 +96,7 @@ impl Drop for Dir {
 }
 
 /// The names in the work tree, which are precomposed if so configured.
-fn read_worktree_dir(path: &[u8]) -> Option<impl Iterator<Item = DirEntry> + use<>> {
+pub(crate) fn read_worktree_dir(path: &[u8]) -> Option<impl Iterator<Item = DirEntry> + use<>> {
     let precompose = crate::precompose_utf8::precompose_entry_name;
     Some(read_dir(path)?.map(move |e| DirEntry { name: precompose(e.name), d_type: e.d_type }))
 }

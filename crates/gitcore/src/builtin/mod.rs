@@ -1,7 +1,9 @@
 //! The commands that are built into `git`, one module per file of builtin/.
 
 pub mod apply;
+pub mod archive;
 pub mod branch;
+pub mod bugreport;
 pub mod bundle;
 pub mod cat_file;
 pub mod check_mailmap;
@@ -18,6 +20,7 @@ pub mod credential;
 pub mod credential_cache;
 pub mod credential_cache_daemon;
 pub mod credential_store;
+pub mod diagnose;
 pub mod diff;
 pub mod diff_files;
 pub mod diff_index;
@@ -69,6 +72,7 @@ pub mod unpack_objects;
 pub mod update_index;
 pub mod update_ref;
 pub mod update_server_info;
+pub mod upload_archive;
 pub mod url_parse;
 pub mod var;
 pub mod verify_commit;

@@ -21,7 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// hook-list.h, which upstream generates from Documentation/githooks.adoc.
-const HOOK_NAME_LIST: &[&str] = &[
+pub(crate) const HOOK_NAME_LIST: &[&str] = &[
     "applypatch-msg",
     "commit-msg",
     "fsmonitor-watchman",

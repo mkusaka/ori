@@ -281,7 +281,7 @@ builtin/prune.c	gitcore::builtin::prune	ported
 builtin/pack-redundant.c	gitcore::builtin::pack_redundant	ported
 grep.c	gitcore::grep	ported
 builtin/grep.c	gitcore::builtin::grep	ported
-gettext.c	gitcore::gettext	partial (only is_utf8_locale(); messages are not translated)
+gettext.c	gitcore::gettext	ported (messages are not translated)
 prune-packed.c	gitcore::prune_packed	ported
 builtin/prune-packed.c	gitcore::builtin::prune_packed	ported
 builtin/show-index.c	gitcore::builtin::show_index	ported
@@ -370,3 +370,25 @@ builtin/tag.c	gitcore::builtin::tag	ported
 builtin/branch.c	gitcore::builtin::branch	ported
 builtin/apply.c	gitcore::builtin::apply	ported
 apply.c	gitcore::apply	ported
+archive.c	gitcore::archive	ported
+archive-tar.c	gitcore::archive::archive_tar	ported
+archive-zip.c	gitcore::archive::archive_zip	ported
+builtin/archive.c	gitcore::builtin::archive	ported
+builtin/upload-archive.c	gitcore::builtin::upload_archive	ported
+diagnose.c	gitcore::diagnose	ported
+diagnose.h	gitcore::diagnose	ported
+compat/disk.h	gitcore::diagnose	ported
+builtin/diagnose.c	gitcore::builtin::diagnose	ported
+builtin/bugreport.c	gitcore::builtin::bugreport	ported
+compat/compiler.h	gitcore::builtin::bugreport	ported (there is no C compiler to describe)
+shell.c	gitcore::shell	ported (executable git-shell in crates/ori)
+sh-i18n--envsubst.c	gitcore::sh_i18n_envsubst	ported (executable git-sh-i18n--envsubst in crates/ori)
+daemon.c	gitcore::daemon	ported (executable git-daemon in crates/ori)
+http-backend.c	gitcore::http_backend	ported (executable git-http-backend in crates/ori)
+walker.c	gitcore::walker	ported
+walker.h	gitcore::walker	ported
+http-walker.c	githttp::http_walker	ported
+remote-curl.c	githttp::remote_curl	ported (executable git-remote-http with its aliases in crates/githttp)
+http-push.c	githttp::http_push	ported (executable git-http-push in crates/githttp; needs libexpat)
+http-fetch.c	githttp::http_fetch	ported (executable git-http-fetch in crates/githttp)
+imap-send.c	githttp::imap_send	ported (executable git-imap-send in crates/githttp, as built with libcurl and without OpenSSL)

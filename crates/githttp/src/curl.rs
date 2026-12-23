@@ -14,6 +14,11 @@ use std::ptr::{null, null_mut};
 pub const CURLOPT_PROTOCOLS_STR: CURLoption = 10318;
 pub const CURLOPT_REDIR_PROTOCOLS_STR: CURLoption = 10319;
 pub const CURLOPT_TCP_KEEPCNT: CURLoption = 326;
+pub const CURLOPT_XOAUTH2_BEARER: CURLoption = 10220;
+pub const CURLOPT_LOGIN_OPTIONS: CURLoption = 10224;
+/// 8.13.0
+pub const CURLOPT_UPLOAD_FLAGS: CURLoption = 323;
+pub const CURLULFLAG_DRAFT: c_long = 1 << 2;
 pub const CURLINFO_RETRY_AFTER: CURLINFO = 0x60_0000 + 57;
 pub const CURLPROXY_HTTPS: c_long = 2;
 pub const CURLPROTO_FTP: c_long = 1 << 2;
@@ -214,6 +219,27 @@ impl Easy {
         unsafe { curl_easy_cleanup(self.handle()) }
     }
 
+    pub fn perform(self) -> CURLcode {
+        // SAFETY: the handle is valid and not part of a multi handle. Without a
+        // CURLOPT_WRITEFUNCTION the output is in the buffer of C's stdout.
+        unsafe {
+            let result = curl_easy_perform(self.handle());
+            libc::fflush(null_mut());
+            result
+        }
+    }
+
+    /// `curl_easy_escape()`
+    pub fn escape(self, s: &[u8]) -> Option<Vec<u8>> {
+        // SAFETY: the string is only read, and the result is released once.
+        unsafe {
+            let escaped = curl_easy_escape(self.handle(), cstr(s).as_ptr(), 0);
+            let copied = copy(escaped);
+            curl_free(escaped.cast());
+            copied
+        }
+    }
+
     /// Sets an option that takes a `long`.
     pub fn long(self, option: CURLoption, value: c_long) {
         if option >= CURLOPTTYPE_OBJECTPOINT {
@@ -264,6 +290,8 @@ impl Easy {
             CURLOPT_PROXY_CAINFO,
             CURLOPT_PROTOCOLS_STR,
             CURLOPT_REDIR_PROTOCOLS_STR,
+            CURLOPT_XOAUTH2_BEARER,
+            CURLOPT_LOGIN_OPTIONS,
         ];
         if !STRINGS.contains(&option) {
             BUG!("curl option {} is not known to take a string", option);

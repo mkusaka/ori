@@ -1,0 +1,38 @@
+git init -q . 2>/dev/null
+echo a >f; git add f; git commit -q -m one; git tag -a -m t t; git tag l; git repack -q -d -a; echo b >f; git add f; git commit -q -m two
+git update-ref refs/namespaces/n/refs/heads/x HEAD; git symbolic-ref refs/namespaces/n/HEAD refs/namespaces/n/refs/heads/x
+mkdir sub plain; git init -q --bare priv.git; git init -q --bare pub.git; : >pub.git/git-daemon-export-ok
+git -C pub.git config daemon.uploadarch true; git -C pub.git config http.uploadarchive true
+printf 'alternate\n' >.git/objects/info/alternates; : >.git/objects/info/alternates
+git rev-parse HEAD >../head; ls .git/objects/pack | sed -n 's/\.pack$//p' >../pack
+# An archive request.
+cat >../ar <<\EOF
+#!/bin/sh
+for a in "$@"; do printf '%04xargument %s\n' $((${#a} + 14)) "$a"; done; printf 0000
+EOF
+# A request to the daemon: the command and what follows it.
+cat >../req <<\EOF
+#!/usr/bin/env python3
+import sys
+data = b"\0".join(a.encode().replace(b"\\n", b"\n") for a in sys.argv[1:])
+sys.stdout.buffer.write(b"%04x" % (len(data) + 4) + data)
+EOF
+# Runs the daemon for one request, without the process numbers in its log.
+cat >../inetd <<\EOF
+#!/bin/sh
+git daemon --inetd --log-destination=stderr --verbose "$@" 2>../err | od -c; sed -E 's/^\[[0-9]+\]/[N]/' ../err; rm ../err
+EOF
+# Runs the CGI program: method, path, then variables. Times are left out.
+cat >../cgi <<\EOF
+#!/bin/sh
+m=$1 p=$2; shift 2
+env GIT_PROJECT_ROOT="$PWD" REQUEST_METHOD="$m" PATH_INFO="$p" "$@" git http-backend 2>../err | sed -E 's/^(Date|Expires|Last-Modified): ..., .. ... 20[0-9][0-9] .*/\1: T/' | od -c; echo "$?"; cat ../err; rm ../err
+EOF
+mkdir ../home ../home/git-shell-commands
+cat >../home/git-shell-commands/hello <<\EOF
+#!/bin/sh
+echo "hello $# $1 in $(basename "$PWD")"; exit 3
+EOF
+cp ../home/git-shell-commands/hello ../home/git-shell-commands/no.dots; printf 'echo script\n' >../home/git-shell-commands/plain
+printf '#!/bin/sh\necho helping\n' >../home/git-shell-commands/help
+chmod +x ../ar ../req ../inetd ../cgi ../home/git-shell-commands/*

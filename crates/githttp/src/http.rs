@@ -16,7 +16,6 @@
 
 pub use crate::curl::SList;
 use crate::curl::*;
-use crate::pending::{get_preferred_languages, is_transport_allowed};
 pub use curl_sys;
 use curl_sys::*;
 use gitcore::config::*;
@@ -24,6 +23,7 @@ use gitcore::credential::Credential;
 use gitcore::cstdlib::{atoi, c_str, strtol};
 use gitcore::ctype::{isalnum, isdigit, isspace};
 use gitcore::environment::git_default_config;
+use gitcore::gettext::get_preferred_languages;
 use gitcore::git_zlib::{GitZstream, Z_OK, Z_STREAM_END, Z_SYNC_FLUSH};
 use gitcore::hash::{HashCtx, ObjectId};
 use gitcore::hex::{get_oid_hex, parse_oid_hex};
@@ -38,6 +38,7 @@ use gitcore::stdio::Stream;
 use gitcore::strbuf;
 use gitcore::trace::TraceKey;
 use gitcore::trace2;
+use gitcore::transport::is_transport_allowed;
 use gitcore::url::end_url_with_slash;
 use gitcore::urlmatch::{UrlmatchCallbacks, UrlmatchConfig, url_normalize, urlmatch_config_entry};
 use gitcore::usage::{b, errno, set_errno};
@@ -269,6 +270,7 @@ struct Http {
     proxy_headers: RefCell<Vec<SList>>,
     active_queue: RefCell<Vec<Rc<ActiveRequestSlot>>>,
     fill_cfg: RefCell<Vec<FillFn>>,
+    step: RefCell<Option<Rc<dyn Fn()>>>,
     cached_accept_language: RefCell<Str>,
 }
 
@@ -297,6 +299,7 @@ fn http() -> &'static Http {
             proxy_headers: RefCell::default(),
             active_queue: RefCell::default(),
             fill_cfg: RefCell::default(),
+            step: RefCell::default(),
             cached_accept_language: RefCell::default(),
         }));
     }
@@ -324,6 +327,10 @@ pub fn http_auth<R>(f: impl FnOnce(&mut Credential) -> R) -> R {
 
 pub fn curl_errorstr() -> Vec<u8> {
     http().curl_errorstr.get()
+}
+
+pub fn curl_errorstr_buffer() -> Rc<ErrorBuffer> {
+    http().curl_errorstr.clone()
 }
 
 pub fn active_requests() -> i32 {
@@ -1141,7 +1148,8 @@ fn get_curl_allowed_protocols(from_user: Option<bool>) -> (c_long, String) {
         ("ftp", CURLPROTO_FTP),
         ("ftps", CURLPROTO_FTPS),
     ];
-    let allowed: Vec<_> = protocols.into_iter().filter(|(name, _)| is_transport_allowed(name, from_user)).collect();
+    let allowed: Vec<_> =
+        protocols.into_iter().filter(|(name, _)| is_transport_allowed(name.as_bytes(), from_user)).collect();
     let names: Vec<&str> = allowed.iter().map(|&(name, _)| name).collect();
     (allowed.iter().fold(0, |bits, (_, bit)| bits | bit), names.join(","))
 }
@@ -1635,6 +1643,26 @@ pub fn start_active_slot(slot: &ActiveRequestSlot) -> bool {
     true
 }
 
+/// Lets the callback of a slot use it for another request. The one who waits
+/// for the slot in `run_active_slot()` then waits for that request as well.
+pub fn restart_active_slot(slot: &ActiveRequestSlot) -> bool {
+    let h = http();
+    let set_finished = |value| {
+        if let Some(finished) = &*slot.finished.borrow() {
+            finished.set(value);
+        }
+    };
+    h.active_requests.set(h.active_requests.get() + 1);
+    slot.in_use.set(true);
+    set_finished(false);
+    let started = start_active_slot(slot);
+    if !started {
+        slot.in_use.set(false);
+        set_finished(true);
+    }
+    started
+}
+
 /// `fill` starts a request if there is one to be made, and tells whether it did.
 pub fn add_fill_function(fill: impl Fn() -> bool + 'static) {
     http().fill_cfg.borrow_mut().push(Rc::new(fill));
@@ -1665,7 +1693,17 @@ fn close_session(slot: &ActiveRequestSlot) {
     }
 }
 
+/// `step` is called before each step of the transfers; signals interrupt the
+/// wait for the next one. It may make requests itself.
+pub fn set_step_function(step: impl Fn() + 'static) {
+    http().step.replace(Some(Rc::new(step)));
+}
+
 pub fn step_active_slots() {
+    let step = http().step.borrow().clone();
+    if let Some(step) = step {
+        step();
+    }
     let num_transfers = loop {
         let (curlm_result, num_transfers) = http().curlm.get().perform();
         if curlm_result != CURLM_CALL_MULTI_PERFORM {
@@ -2091,7 +2129,10 @@ fn http_request(url: &[u8], target: &Target, options: &mut HttpGetOptions<'_>) -
 
     let results = Rc::new(Cell::new(SlotResults::default()));
     let ret = run_one_slot(&slot, &results);
-    slot.writer.take();
+    // A fill function may have started another request with this slot.
+    if !slot.in_use() {
+        slot.writer.take();
+    }
 
     options.retry_after = results.get().retry_after;
     options.http_code = results.get().http_code;

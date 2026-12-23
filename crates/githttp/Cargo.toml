@@ -6,6 +6,22 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "git-http-fetch"
+path = "src/bin/http_fetch.rs"
+
+[[bin]]
+name = "git-http-push"
+path = "src/bin/http_push.rs"
+
+[[bin]]
+name = "git-imap-send"
+path = "src/bin/imap_send.rs"
+
+[[bin]]
+name = "git-remote-http"
+path = "src/bin/remote_curl.rs"
+
 [dependencies]
 curl-sys = { version = "0.4", default-features = false }
 gitcore = { path = "../gitcore" }
