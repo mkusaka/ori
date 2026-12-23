@@ -2,17 +2,17 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    apply, archive, blame, branch, bugreport, bundle, cat_file, check_mailmap, check_ref_format, checkout_index,
-    checkout_worker, column, commit, commit_graph, commit_tree, config, count_objects, credential, credential_cache,
-    credential_cache_daemon, credential_store, diagnose, diff, diff_files, diff_index, diff_pairs, diff_tree, difftool,
-    fmt_merge_msg, for_each_ref, for_each_repo, fsck, fsmonitor_daemon, gc, get_tar_commit_id, grep, hash_object,
-    help as help_cmd, hook, index_pack, init_db, interpret_trailers, last_modified, log, ls_files, ls_tree, mailinfo,
-    mailsplit, merge, merge_base, merge_file, merge_index, merge_recursive, merge_tree, mktag, mktree,
-    multi_pack_index, name_rev, notes, pack_objects, pack_redundant, pack_refs, patch_id, prune, prune_packed,
-    range_diff, read_tree, rebase, receive_pack, reflog, refs, repack, replace, rerere, rev_list, rev_parse, revert,
-    shortlog, show_index, show_ref, stripspace, symbolic_ref, tag, unpack_file, unpack_objects, update_index,
-    update_ref, update_server_info, upload_archive, upload_pack, url_parse, var, verify_commit, verify_pack,
-    verify_tag, write_tree,
+    apply, archive, bisect, blame, branch, bugreport, bundle, cat_file, check_mailmap, check_ref_format,
+    checkout_index, checkout_worker, column, commit, commit_graph, commit_tree, config, count_objects, credential,
+    credential_cache, credential_cache_daemon, credential_store, diagnose, diff, diff_files, diff_index, diff_pairs,
+    diff_tree, difftool, fmt_merge_msg, for_each_ref, for_each_repo, fsck, fsmonitor_daemon, gc, get_tar_commit_id,
+    grep, hash_object, help as help_cmd, hook, index_pack, init_db, interpret_trailers, last_modified, log, ls_files,
+    ls_tree, mailinfo, mailsplit, merge, merge_base, merge_file, merge_index, merge_ours, merge_recursive, merge_tree,
+    mktag, mktree, multi_pack_index, name_rev, notes, pack_objects, pack_redundant, pack_refs, patch_id, prune,
+    prune_packed, range_diff, read_tree, rebase, receive_pack, reflog, refs, repack, replace, rerere, rev_list,
+    rev_parse, revert, shortlog, show_index, show_ref, stripspace, symbolic_ref, tag, unpack_file, unpack_objects,
+    update_index, update_ref, update_server_info, upload_archive, upload_pack, url_parse, var, verify_commit,
+    verify_pack, verify_tag, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -400,7 +400,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("apply", Some(apply::cmd_apply), RUN_SETUP_GENTLY),
     cmd("archive", Some(archive::cmd_archive), RUN_SETUP_GENTLY),
     cmd("backfill", None, RUN_SETUP),
-    cmd("bisect", None, RUN_SETUP),
+    cmd("bisect", Some(bisect::cmd_bisect), RUN_SETUP),
     cmd("blame", Some(blame::cmd_blame), RUN_SETUP),
     cmd("branch", Some(branch::cmd_branch), RUN_SETUP | DELAY_PAGER_CONFIG),
     cmd("bugreport", Some(bugreport::cmd_bugreport), RUN_SETUP_GENTLY),
@@ -470,7 +470,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("merge-base", Some(merge_base::cmd_merge_base), RUN_SETUP),
     cmd("merge-file", Some(merge_file::cmd_merge_file), RUN_SETUP_GENTLY),
     cmd("merge-index", Some(merge_index::cmd_merge_index), RUN_SETUP | NO_PARSEOPT),
-    cmd("merge-ours", None, RUN_SETUP | NO_PARSEOPT),
+    cmd("merge-ours", Some(merge_ours::cmd_merge_ours), RUN_SETUP | NO_PARSEOPT),
     cmd("merge-recursive", Some(merge_recursive::cmd_merge_recursive), RUN_SETUP | NEED_WORK_TREE | NO_PARSEOPT),
     cmd("merge-recursive-ours", Some(merge_recursive::cmd_merge_recursive), RUN_SETUP | NEED_WORK_TREE | NO_PARSEOPT),
     cmd("merge-recursive-theirs", Some(merge_recursive::cmd_merge_recursive), RUN_SETUP | NEED_WORK_TREE | NO_PARSEOPT),

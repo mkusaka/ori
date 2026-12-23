@@ -175,7 +175,7 @@ refs/ref-cache.c	gitcore::refs::ref_cache	ported
 refs/debug.c	gitcore::refs::debug	ported
 refs/packed-backend.c	gitcore::refs::packed_backend	ported
 refs/files-backend.c	gitcore::refs::files_backend	ported
-worktree.c	gitcore::worktree	ported (rebase and bisect state wait for wt-status.c)
+worktree.c	gitcore::worktree	ported
 dir-iterator.c	gitcore::dir_iterator	ported
 object-file-convert.c	gitcore::object_file_convert	ported
 tmp-objdir.c	gitcore::tmp_objdir	ported
@@ -299,7 +299,7 @@ combine-diff.c	gitcore::combine_diff	ported
 diff-merges.c	gitcore::diff_merges	ported
 patch-ids.c	gitcore::patch_ids	ported
 reflog-walk.c	gitcore::reflog_walk	ported
-bisect.c	gitcore::bisect	partial (the names of the terms and finding the commit that halves a list)
+bisect.c	gitcore::bisect	ported
 builtin/symbolic-ref.c	gitcore::builtin::symbolic_ref	ported
 builtin/show-ref.c	gitcore::builtin::show_ref	ported
 builtin/update-ref.c	gitcore::builtin::update_ref	ported
@@ -421,3 +421,5 @@ builtin/merge-file.c	gitcore::builtin::merge_file	ported
 builtin/merge-index.c	gitcore::builtin::merge_index	ported
 builtin/merge-recursive.c	gitcore::builtin::merge_recursive	ported (not compared with upstream yet)
 builtin/rerere.c	gitcore::builtin::rerere	ported (not compared with upstream yet)
+builtin/bisect.c	gitcore::builtin::bisect	ported
+builtin/merge-ours.c	gitcore::builtin::merge_ours	ported

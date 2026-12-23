@@ -1,0 +1,19 @@
+# These start `git checkout`.
+git bisect start c12 c1; ../state; git status -sb
+git bisect start c12 c1; git bisect good; git bisect bad; git bisect skip; ../state; git status -sb
+git bisect start c12 c1; git bisect reset; ../state; git status -sb
+git bisect start c12 c1; git bisect reset c5; ../state; git status -sb
+git bisect start c12 c1; git bisect start c9 c2; ../state; git status -sb
+git bisect start c12 o3; git bisect good; ../state
+git bisect start c12 c1; git bisect run ../below 6; echo $?; ../state; git status -sb
+git bisect start --first-parent c12 c1; git bisect run ../nobug; echo $?; ../state
+git bisect start c12 c1; git bisect run ../skipping 6 5 7; echo $?; ../state
+git bisect start c12 c1; git bisect run ./nosuch 2>/dev/null; echo $?; ../state
+git bisect start --reset-when-found c12 c1; git bisect run ../below 6; echo $?; ../state; git status -sb
+git bisect start --reset-when-found=found c12 c1; git bisect run ../below 6; echo $?; ../state; git status -sb
+git bisect start c12 c1; git bisect run --reset-when-found=found ../nobug; echo $?; ../state; git status -sb
+git bisect start c12 c1; echo changed >n; git bisect good; echo $?; ../state
+git bisect start c12 c1; git bisect good; git bisect log >../log; git bisect replay ../log; ../state; git status -sb
+git bisect start nosuch.c c12 c1; git bisect start; git branch -m main gone; git bisect reset; git bisect start
+cd .git; git bisect start c12 c1; git bisect log
+printf '  git-bisect\tstart  --no-checkout\n  git bisect\tbad\tc12\nother line\ngit bisectgood c5\ngit bisect  good  c1\n' >../log; git bisect replay ../log; ../state

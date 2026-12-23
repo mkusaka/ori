@@ -2,6 +2,7 @@
 
 pub mod apply;
 pub mod archive;
+pub mod bisect;
 pub mod blame;
 pub mod branch;
 pub mod bugreport;
@@ -52,6 +53,7 @@ pub mod merge;
 pub mod merge_base;
 pub mod merge_file;
 pub mod merge_index;
+pub mod merge_ours;
 pub mod merge_recursive;
 pub mod merge_tree;
 pub mod mktag;
