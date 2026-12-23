@@ -180,7 +180,7 @@ object-file-convert.c	gitcore::object_file_convert	ported
 tmp-objdir.c	gitcore::tmp_objdir	ported
 gpg-interface.c	gitcore::gpg_interface	ported
 commit-reach.c	gitcore::commit_reach	ported
-pkt-line.c	gitcore::pkt_line	ported (demultiplex_sideband() dies until sideband.c is ported)
+pkt-line.c	gitcore::pkt_line	ported
 sub-process.c	gitcore::sub_process	ported
 attr.c	gitcore::attr	ported
 convert.c	gitcore::convert	ported
@@ -194,14 +194,14 @@ diffcore-rename.c	gitcore::diffcore_rename	ported
 diffcore-rotate.c	gitcore::diffcore_rotate	ported
 strmap.c	gitcore::strmap	ported (with the iteration order of hashmap.c)
 tree-diff.c	gitcore::tree_diff	ported
-read-cache.c	gitcore::read_cache, gitcore::read_cache::disk	partial (repo_index_has_changes, overlay_tree_on_index and add_files_to_cache pending)
+read-cache.c	gitcore::read_cache, gitcore::read_cache::disk	partial (repo_index_has_changes and add_files_to_cache wait for diff-lib.c and submodule.c)
 read-cache-ll.h	gitcore::read_cache, gitcore::cache_entry	ported
-cache-tree.c	gitcore::cache_tree	ported (updating waits for object transactions)
+cache-tree.c	gitcore::cache_tree	ported
 split-index.c	gitcore::split_index	ported
 name-hash.c	gitcore::name_hash	ported
 resolve-undo.c	gitcore::resolve_undo	ported
 preload-index.c	gitcore::preload_index	ported
-sparse-index.c	gitcore::sparse_index	ported (updating the cache tree waits for object transactions)
+sparse-index.c	gitcore::sparse_index	ported
 fsmonitor.c	gitcore::fsmonitor	ported
 fsmonitor-settings.c	gitcore::fsmonitor_settings	ported
 fsmonitor-ipc.c	gitcore::fsmonitor_ipc	ported
@@ -220,7 +220,7 @@ refspec.c	gitcore::refspec	ported
 pack-refs.c	gitcore::pack_refs	ported
 list-objects-filter-options.c	gitcore::list_objects_filter_options	ported
 diff-no-index.c	gitcore::diff_no_index	ported
-builtin/diff.c	gitcore::builtin::diff	partial (only --no-index)
+builtin/diff.c	gitcore::builtin::diff	ported
 refs/reftable-backend.c	gitcore::refs::reftable_backend	ported
 fsck.c	gitcore::fsck	ported
 protocol.c	gitcore::protocol	ported
@@ -297,7 +297,45 @@ builtin/symbolic-ref.c	gitcore::builtin::symbolic_ref	ported
 builtin/show-ref.c	gitcore::builtin::show_ref	ported
 builtin/update-ref.c	gitcore::builtin::update_ref	ported
 builtin/pack-refs.c	gitcore::builtin::pack_refs	ported
-builtin/refs.c	gitcore::builtin::refs	partial (verify waits for fsck.c options, list for ref-filter.c)
-builtin/reflog.c	gitcore::builtin::reflog	partial (show waits for builtin/log.c, expire --stale-fix for reachable.c)
+builtin/refs.c	gitcore::builtin::refs	partial (list waits for ref-filter.c)
+builtin/reflog.c	gitcore::builtin::reflog	partial (expire --stale-fix for reachable.c)
 remote.c	gitcore::remote	ported (ahead/behind counts come from commit-reach.c)
-branch.c	gitcore::branch	ported (waits for wt-status.c and sequencer.c in worktrees with an operation in progress, and for submodule-config.c with --recurse-submodules)
+branch.c	gitcore::branch	ported (waits for wt-status.c and sequencer.c in worktrees with an operation in progress)
+builtin/diff-files.c	gitcore::builtin::diff_files	ported
+builtin/diff-index.c	gitcore::builtin::diff_index	ported
+builtin/diff-tree.c	gitcore::builtin::diff_tree	ported
+builtin/log.c	gitcore::builtin::log	ported
+builtin/shortlog.c	gitcore::shortlog, gitcore::builtin::shortlog	ported
+range-diff.c	gitcore::range_diff	partial (show_range_diff waits for parse_git_diff_header of apply.c)
+builtin/write-tree.c	gitcore::builtin::write_tree	ported
+builtin/cat-file.c	gitcore::builtin::cat_file	partial (remote-object-info waits for transport.c)
+builtin/hash-object.c	gitcore::builtin::hash_object	ported
+builtin/ls-tree.c	gitcore::builtin::ls_tree	ported
+builtin/mktag.c	gitcore::builtin::mktag	ported
+builtin/mktree.c	gitcore::builtin::mktree	ported
+builtin/unpack-file.c	gitcore::builtin::unpack_file	ported
+builtin/check-mailmap.c	gitcore::builtin::check_mailmap	ported
+builtin/commit-tree.c	gitcore::builtin::commit_tree	ported
+builtin/count-objects.c	gitcore::builtin::count_objects	ported
+builtin/merge-base.c	gitcore::builtin::merge_base	ported
+builtin/name-rev.c	gitcore::builtin::name_rev	partial (format-rev waits for pretty.c)
+builtin/patch-id.c	gitcore::builtin::patch_id	ported
+builtin/var.c	gitcore::builtin::var	ported
+builtin/verify-commit.c	gitcore::builtin::verify_commit	ported
+builtin/verify-tag.c	gitcore::builtin::verify_tag	partial (--format waits for ref-filter.c)
+builtin/replace.c	gitcore::builtin::replace	ported
+builtin/fsck.c	gitcore::builtin::fsck	ported
+sideband.c	gitcore::sideband	ported
+connect.c	gitcore::connect	ported
+transport.c	gitcore::transport, gitcore::transport::push_status	ported (bundles wait for bundle.c)
+transport-helper.c	gitcore::transport_helper	ported
+bundle-uri.c	gitcore::bundle_uri	ported (bundles wait for bundle.c)
+fetch-object-info.c	gitcore::fetch_object_info	ported
+fetch-negotiator.c	gitcore::fetch_negotiator	ported
+negotiator/default.c	gitcore::negotiator::default	ported
+negotiator/noop.c	gitcore::negotiator::noop	ported
+negotiator/skipping.c	gitcore::negotiator::skipping	ported
+fetch-pack.c	gitcore::fetch_pack	ported
+send-pack.c	gitcore::send_pack	ported
+serve.c	gitcore::serve	ported (fetch waits for upload-pack.c)
+ls-refs.c	gitcore::ls_refs	ported

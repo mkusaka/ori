@@ -268,7 +268,7 @@ impl Graph {
                 .get_or_insert_with(|| {
                     Rc::new(match opt.repo.config_get_string("log.graphcolors") {
                         // not configured -- use default
-                        None => COLUMN_COLORS_ANSI.iter().map(|color| color.to_vec()).collect(),
+                        None => COLUMN_COLORS_ANSI.into_iter().chain([GIT_COLOR_RESET]).map(<[u8]>::to_vec).collect(),
                         Some(string) => parse_graph_colors_config(&string),
                     })
                 })

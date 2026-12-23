@@ -46,7 +46,10 @@ pub fn cmd_rev_parse(args: &mut Vec<Vec<u8>>) -> i32 {
 /// `merge-base --fork-point <ref> <commit>`
 pub fn cmd_fork_point(args: &mut Vec<Vec<u8>>) -> i32 {
     open();
-    let Some(commit) = lookup_commit_reference_by_name(&args[2]) else { die!("Not a valid object name") };
+    let commit = lookup_commit_reference_by_name(&args[2]);
+    if commit.is_none() {
+        die!("Not a valid object name");
+    }
     match get_fork_point(&args[1], commit) {
         Some(commit) => printf!("{}\n", commit.object.oid),
         None => return 1,

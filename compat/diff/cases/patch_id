@@ -1,0 +1,33 @@
+git patch-id <p1
+git patch-id --stable <p1
+git patch-id --unstable <p1
+git patch-id --verbatim <p1
+git patch-id <plog
+git patch-id --stable <plog
+git patch-id --unstable <plog
+git patch-id --verbatim <plog
+git patch-id --stable <proot
+git patch-id --unstable <proot
+git patch-id --verbatim <proot
+sed 's/more/m o r e/' p1 | git patch-id
+sed 's/more/m o r e/' p1 | git patch-id --verbatim
+sed 's/$/ /' p1 | git patch-id --stable
+sed 's/$/ /' p1 | git patch-id --verbatim
+git -c patchid.stable=true patch-id <plog
+git -c patchid.verbatim=true patch-id <plog
+git -c patchid.stable=false patch-id <plog
+git -c patchid.stable=bogus patch-id <plog
+git patch-id </dev/null
+git patch-id <a.txt
+git patch-id <pformat
+git patch-id --verbatim <pformat
+git patch-id <pshow
+git patch-id --stable <pcontext0
+git patch-id --stable --unstable <p1
+git patch-id x <p1
+git patch-id -h
+cd empty && GIT_CEILING_DIRECTORIES=$PWD/.. git patch-id <../plog
+printf 'diff --git a/x b/x\nold mode 100644\nnew mode 100755\n' | git patch-id --stable
+printf 'diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file\n' | git patch-id --verbatim
+printf 'diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file\n' | git patch-id
+cd s256 && git patch-id <plog && git patch-id --stable <proot && git patch-id --verbatim <plog

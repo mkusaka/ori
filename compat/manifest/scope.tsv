@@ -1,0 +1,10 @@
+# Scripts of upstream's test suite that are out of scope. Everything else is in
+# scope. These criteria were fixed before ori ran any of the tests; they must
+# not be changed to fit results.
+# glob	reason
+t91*	bridge to a foreign version control system (git svn, Perl)
+t92[0]*	bridge to a foreign version control system (git cvsexportcommit, Perl)
+t94*	bridge to a foreign version control system (git cvsserver, Perl)
+t95*	web interface for servers (gitweb, Perl)
+t96*	bridge to a foreign version control system (git cvsimport, Perl)
+t98[0-4]*	bridge to a foreign version control system (git p4, Python)

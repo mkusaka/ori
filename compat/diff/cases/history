@@ -1,0 +1,370 @@
+# plumbing diffs
+git diff-files
+git diff-files -p
+git diff-files --stat --summary
+git diff-files -q
+git diff-files --name-status -- dir
+git diff-files --foo
+git diff-files HEAD
+git diff-index HEAD
+git diff-index --cached HEAD
+git diff-index -p HEAD
+git diff-index -p --cached HEAD
+git diff-index -m --cached HEAD
+git diff-index -m HEAD
+git diff-index --merge-base side
+git diff-index --exit-code HEAD
+git diff-index --quiet --cached HEAD
+git diff-index
+git diff-index HEAD side
+git diff-tree HEAD
+git diff-tree -r HEAD
+git diff-tree -t HEAD
+git diff-tree -r -p HEAD
+git diff-tree --root v1
+git diff-tree --root -r -p v1
+git diff-tree -r side HEAD
+git diff-tree -r side..HEAD
+git diff-tree -r -M side HEAD
+git diff-tree --merge-base -r side~1 HEAD
+git diff-tree HEAD~1
+git diff-tree -m HEAD~1
+git diff-tree -m -r -p HEAD~1
+git diff-tree -c HEAD~1
+git diff-tree --cc HEAD~1
+git diff-tree --cc --raw -p HEAD~1
+git diff-tree -c --combined-all-paths -M HEAD~1
+git diff-tree --cc --stat HEAD~1
+git diff-tree -v -r HEAD
+git diff-tree --pretty=fuller -s HEAD
+git diff-tree --no-commit-id -r HEAD
+git log --all --format=%H | git diff-tree --stdin -r
+printf 'HEAD\nnothing\n\n' | git diff-tree --stdin
+# git diff
+git diff
+git diff --cached
+git diff --staged --stat
+git diff HEAD
+git diff HEAD -- dir
+git diff side
+git diff side HEAD
+git diff side..HEAD
+git diff side...HEAD
+git diff HEAD...side
+git diff --merge-base side
+git diff --merge-base side HEAD
+git diff --merge-base --cached side
+git diff side..HEAD v1
+git diff HEAD:numbers side:numbers
+git diff HEAD:numbers numbers
+git diff HEAD:numbers side:numbers v1:numbers
+git diff HEAD:numbers
+git diff HEAD:dir side:dir
+git diff v1 HEAD side
+git diff HEAD~1 HEAD~1^1 HEAD~1^2
+git diff HEAD~1^!
+git diff HEAD^!
+git diff -M v1 HEAD
+git diff -M --stat v1 HEAD
+git diff --name-status -M v1 HEAD
+git diff --exit-code
+git diff --quiet; echo $?
+git diff --color-words HEAD
+git diff --color HEAD~1^!
+git diff --dirstat v1 HEAD
+git diff --summary v1 HEAD
+git diff -R HEAD
+git diff --relative=dir HEAD
+cd dir && git diff --relative
+cd dir && git diff HEAD
+git diff -S thirty v1 HEAD
+git diff -G return v1 HEAD
+git diff --diff-filter=D v1 HEAD
+git diff --base
+git diff --ours numbers
+git diff --bogus
+git diff nothing
+git diff -- nothing
+git diff --submodule=log
+git diff --ignore-submodules HEAD
+git diff --skip-to=numbers v1 HEAD
+git diff --rotate-to=numbers v1 HEAD
+git diff --rotate-to=nothing v1 HEAD
+# log
+git log
+git log --oneline
+git log --graph
+git log --graph --oneline --all
+git log --graph --oneline --decorate --all
+git log --graph --stat
+git log --graph -p
+git log -p
+git log -p -m
+git log -p --cc
+git log -p -c
+git log --first-parent -p
+git log --diff-merges=1 -p
+git log --diff-merges=on
+git log --diff-merges=bogus
+git log --stat
+git log --raw
+git log --name-only
+git log --name-status -M
+git log --shortstat --oneline
+git log -1
+git log -n 2 --skip=1
+git log -3 --reverse
+git log --max-count-oldest=2
+git log --format=%H%n%an%n%ae%n%ad%n%cn%n%s%n%b
+git log --format='%h %p %t %T %P'
+git log --format='%C(auto)%h%d %s' --color
+git log --format='%(decorate:prefix=<,suffix=>)' --all
+git log --format='%(trailers)'
+git log --format='%(trailers:key=Signed-off-by,valueonly)'
+git log --format='%<(20)%s|%>(20,trunc)%an|'
+git log --format='%w(30,2,4)%B'
+git log --format='tformat:%s' -2
+git log --format='format:%s' -2
+git log --pretty=raw
+git log --pretty=full
+git log --pretty=fuller
+git log --pretty=short
+git log --pretty=email
+git log --pretty=mboxrd
+git log --pretty=reference
+git log --pretty=bogus
+git log --date=iso
+git log --date=iso-strict
+git log --date=short
+git log --date=unix
+git log --date=raw
+git log --date=format:%Y
+git log --date=rfc --all
+git log --abbrev-commit
+git log --abbrev=10 --oneline
+git log --no-abbrev-commit --oneline
+git log --parents --oneline
+git log --children --oneline
+git log --left-right --oneline side...HEAD
+git log --cherry-pick --oneline side...HEAD
+git log --cherry-mark --oneline side...HEAD
+git log --cherry side...HEAD
+git log --left-only --oneline side...HEAD
+git log --boundary --oneline side..HEAD
+git log --merges --oneline
+git log --no-merges --oneline
+git log --min-parents=2 --oneline
+git log --author=Thor --oneline
+git log --author=nicode --format=%an
+git log --committer=Mitter --oneline
+git log --grep=side --oneline
+git log --grep=side --invert-grep --oneline
+git log -i --grep=SIDE --oneline
+git log --grep=side --grep=main --all-match --oneline
+git log -S thirty --oneline
+git log -G return --oneline
+git log -S thirty -p
+git log --pickaxe-all -S thirty -p
+git log --since='2005-04-07 22:20' --oneline
+git log --until=1112912233 --oneline
+git log --oneline -- dir
+git log --oneline --full-history -- dir/sub
+git log --oneline --full-history --parents -- dir/sub
+git log --oneline --simplify-merges -- dir/sub
+git log --oneline --dense -- numbers
+git log --oneline --sparse -- numbers
+git log --oneline --show-pulls -- dir/sub
+git log --oneline --ancestry-path side~1..HEAD
+git log --oneline --simplify-by-decoration
+git log --follow --oneline dir/moved
+git log --follow -p dir/moved
+git log --follow --name-status --format=%s dir/moved
+git log --topo-order --oneline
+git log --date-order --oneline --all
+git log --author-date-order --oneline --all
+git log -L 19,21:numbers
+git log -L 19,21:numbers --oneline -s
+git log -L :main:dir/sub/main.c
+git log -L 1,2:nothing
+git log --decorate=full -1
+git log --decorate=short -1
+git log --decorate=bogus
+git log --decorate-refs=refs/tags/* --decorate --oneline
+git log --decorate-refs-exclude=refs/tags/* --decorate --oneline
+git log --clear-decorations --decorate --oneline
+git log --source --all --oneline
+git log --no-walk --oneline side HEAD
+git log --no-walk=unsorted --oneline side HEAD v1
+git log --branches --oneline
+git log --tags --oneline
+git log --remotes --oneline
+git log --glob=refs/heads/s* --oneline
+git log --exclude=side --branches --oneline
+git log --not side --not HEAD --oneline
+git log -g --oneline
+git log -g
+git log -g --date=iso HEAD
+git log -g HEAD@{1}
+git log --show-linear-break --oneline
+git log --show-linear-break=xx --oneline
+git log --log-size
+git log --exit-code -1 -p
+git log --check
+git log --quiet
+git log --size
+git log nothing
+git log -- nothing
+git log --bogus
+git log HEAD:dir
+git log --stdin --oneline </dev/null
+echo side | git log --stdin --oneline
+echo side | git log --stdin --not --oneline HEAD
+git log ^HEAD
+git log --count
+git log --use-mailmap --format=%aN
+printf 'Someone New <new@example.com> <author@example.com>\n' >.mailmap; git log --format='%aN %aE %an'
+printf 'Someone New <new@example.com> <author@example.com>\n' >.mailmap; git log -2
+printf 'Someone New <new@example.com> <author@example.com>\n' >.mailmap; git log --no-mailmap -2
+git -c log.date=iso log -1
+git -c log.follow=true log --oneline dir/moved
+git -c log.showRoot=false log -p v1
+git -c log.abbrevCommit=true log -1
+git -c log.decorate=full log -1
+git -c log.diffMerges=first-parent log -p -m
+git -c log.excludeDecoration=refs/tags/* log --decorate --oneline
+git -c log.initialDecorationSet=all log --decorate --oneline
+git -c format.pretty=oneline log
+git -c color.ui=always log --graph -p
+git -c color.diff.commit=red -c color.ui=always log -1
+git -c color.decorate.branch=blue -c color.ui=always log --decorate -3
+# show
+git show
+git show -s
+git show --oneline --stat v1
+git show v1
+git show light
+git show HEAD~1
+git show -m HEAD~1
+git show --first-parent HEAD~1
+git show HEAD:dir
+git show HEAD:numbers
+git show HEAD: v1 HEAD:dir/moved
+git show side..HEAD
+git show --format=%s side HEAD
+git show v1^{tree}
+git show nothing
+git show HEAD:nothing
+git show --color v1
+git show --textconv HEAD:numbers
+echo '*.c diff=up' >.gitattributes; git -c diff.up.textconv='tr a-z A-Z <' show --textconv HEAD:dir/sub/main.c
+echo '*.c diff=up' >.gitattributes; git -c diff.up.textconv='tr a-z A-Z <' show HEAD~1 -- dir/sub
+# reflog, whatchanged, cherry
+git reflog
+git reflog show side
+git reflog -2 HEAD
+git reflog HEAD@{2}
+git reflog show --stat
+git whatchanged
+git whatchanged --i-still-use-this
+git whatchanged --i-still-use-this --oneline -M
+git cherry side
+git cherry -v side
+git cherry -v side HEAD v1
+git cherry -v HEAD side
+git cherry --abbrev=8 -v HEAD side
+git cherry nothing
+git cherry
+# shortlog
+git shortlog HEAD
+git shortlog -s HEAD
+git shortlog -sn HEAD
+git shortlog -sne HEAD
+git shortlog -c HEAD
+git shortlog -w HEAD
+git shortlog -w30,2,4 HEAD
+git shortlog -w3,5 HEAD
+git shortlog --group=author --group=committer -s HEAD
+git shortlog --group=trailer:reviewed-by HEAD
+git shortlog --group=trailer:reviewed-by --group=author HEAD
+git shortlog --group=format:%as -s HEAD
+git shortlog --group=%an HEAD
+git shortlog --group=bogus HEAD
+git shortlog --format='%h %s' HEAD
+git shortlog side..HEAD -- dir
+git log | git shortlog
+git log --pretty=fuller | git shortlog -c -s
+git log --pretty=raw | git shortlog -n
+git log | git shortlog --group=trailer:x
+git shortlog --bogus
+# format-patch
+git format-patch -1 && cat 0001-*
+git format-patch --stdout side~1..side
+git format-patch --stdout --root v1
+git format-patch --stdout HEAD~3
+git format-patch --stdout -n -1
+git format-patch --stdout -N side~2..side
+git format-patch --stdout -k side~2..side
+git format-patch --stdout -k -n side~2..side
+git format-patch --stdout -s -1 side
+git format-patch --stdout -p -1 side
+git format-patch --stdout -v2 -1 side
+git format-patch -v2 -o out side~2..side && cat out/*
+git format-patch -o out --numbered-files --start-number=5 side~2..side
+git format-patch --suffix=.txt side~2..side
+git format-patch --filename-max-length=20 side~2..side
+git format-patch --stdout --rfc -1 side
+git format-patch --stdout --rfc=-WIP -1 side
+git format-patch --stdout --subject-prefix=FOO -1 side
+git format-patch --stdout --to=a@b --to=c@d --cc=e@f --add-header='X-Foo: bar' -1 side
+git format-patch --stdout --from -1 side
+git format-patch --stdout --from='Me Myself <me@example.com>' -1 side
+git format-patch --stdout --from='Me Myself <me@example.com>' --force-in-body-from -1 side
+git format-patch --stdout --from='bogus' -1 side
+git format-patch --stdout --in-reply-to='<foo@bar>' side~2..side
+git format-patch --stdout --attach -1 side
+git format-patch --stdout --attach=xyz side~2..side
+git format-patch --stdout --inline=xyz -1 side
+git format-patch --stdout --signature=me -1 side
+git format-patch --stdout --no-signature -1 side
+echo sig >sig; git format-patch --stdout --signature-file=sig -1 side
+git format-patch --stdout --base=v1 side~2..side
+git format-patch --stdout --base=HEAD side~2..side
+git format-patch --stdout --zero-commit -1 side
+git format-patch --stdout --cover-letter side~2..side
+git format-patch --stdout --cover-letter --commit-list-format=modern side~2..side
+git format-patch --stdout --cover-letter --commit-list-format='log:%h %s' side~2..side
+git format-patch --stdout --cover-letter --commit-list-format=bogus side~2..side
+git format-patch --cover-letter -o out side~2..side; cat out/0000*
+printf 'Subject here\n\nThe body\n' >desc; git format-patch --stdout --cover-letter --description-file=desc --cover-from-description=auto side~2..side
+printf 'Subject here\n\nThe body\n' >desc; git format-patch --stdout --cover-letter --description-file=desc --cover-from-description=none side~2..side
+git config branch.main.description 'Of the branch'; git format-patch --stdout --cover-letter HEAD~1
+git format-patch --stdout --ignore-if-in-upstream side..HEAD
+git format-patch --stdout --interdiff=side~2 -1 side
+git format-patch --stdout --interdiff=side~2 -v3 --cover-letter side~2..side
+git format-patch --stdout --name-only -1
+git format-patch --stdout --check -1
+git format-patch --stdout --bogus -1
+git format-patch --stdout -o out -1
+git format-patch --output=file -1; cat file
+git format-patch --stdout -1 -- dir
+git format-patch HEAD..HEAD
+git format-patch -q -1; ls
+cd dir && git format-patch -1 side && ls
+cd dir && git format-patch -o ../o -1 side && ls ../o
+git -c format.headers='Organization: x' -c format.to=a@b -c format.signOff=true format-patch --stdout -1 side
+git -c format.numbered=true format-patch --stdout -1 side
+git -c format.numbered=false format-patch --stdout side~2..side
+git -c format.attach format-patch --stdout -1 side
+git -c format.coverLetter=auto format-patch --stdout side~2..side
+git -c format.useAutoBase=true format-patch --stdout -1 side
+git -c format.useAutoBase=whenAble format-patch --stdout -1 side
+git -c format.outputDirectory=out format-patch -1 side
+git -c format.suffix=.x -c format.subjectPrefix=PRE format-patch -1 side
+git -c format.noprefix=true format-patch --stdout -1 side
+git -c format.noprefix=foo format-patch --stdout -1 side
+git -c diff.noprefix=true format-patch --stdout -1 side
+git -c format.mboxrd=true format-patch --stdout -1 side
+git -c format.encodeEmailHeaders=false format-patch --stdout HEAD~3..HEAD~2
+git -c color.ui=always log --graph --oneline --all
+git -c color.ui=always -c log.graphColors=blue,bogus,red log --graph --all -p --cc
+git log --graph --color -p --color-words --all

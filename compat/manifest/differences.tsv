@@ -1,0 +1,4 @@
+# Tests that fail with ori for a reason that was examined and is no difference
+# in behavior. class: environment (a defined difference of the environment) or
+# display (only text for humans differs). A line applies to all lanes.
+# script	number	class	reason

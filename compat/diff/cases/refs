@@ -340,3 +340,14 @@ git -c gc.reflogExpire=now -c gc.refs/heads/side.reflogExpire=never -c gc.refs/h
 git -c gc.reflogExpire=bogus reflog expire --all
 git reflog -h
 git reflog show -h
+git refs verify
+git refs verify --verbose
+git refs verify --strict
+git refs verify extra
+git update-ref refs/heads/broken HEAD; echo garbage >.git/refs/heads/broken; git refs verify
+git symbolic-ref refs/heads/strange ORIG_HEAD; git refs verify; git refs verify --strict
+. ../ids; test -d .git/reftable || printf '%s' $A >.git/refs/heads/nolf; git refs verify
+. ../ids; test -d .git/reftable || echo "$A trailing" >.git/refs/heads/trailing; git refs verify
+test -d .git/reftable || cp .git/refs/heads/side '.git/refs/heads/bad name'; git refs verify; git -c fsck.badRefName=ignore refs verify
+test -d .git/reftable || ln -s side .git/refs/heads/link; git refs verify; git refs verify --strict
+git -c fsck.badRefContent=warn -c fsck.nosuch=error refs verify

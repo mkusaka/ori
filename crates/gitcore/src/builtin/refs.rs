@@ -3,6 +3,7 @@
 use super::show_ref::ref_exists;
 use crate::config::repo_config;
 use crate::environment::git_default_config;
+use crate::fsck::{FsckOptions, FsckOptionsType, git_fsck_config};
 use crate::hash::ObjectId;
 use crate::object_name::{GET_OID_SKIP_AMBIGUITY_CHECK, repo_get_oid_with_flags};
 use crate::pack_refs::pack_refs_core;
@@ -10,6 +11,7 @@ use crate::parse_options::*;
 use crate::refs::*;
 use crate::repository::{RefStorageFormat, Repository, the_repository};
 use crate::usage::b;
+use crate::worktree::get_worktrees_without_reading_head;
 use std::cell::{Cell, RefCell};
 
 const REFS_MIGRATE_USAGE: &str = "git refs migrate --ref-storage-format=<format> [--no-reflog] [--dry-run]";
@@ -74,11 +76,6 @@ fn cmd_refs_migrate(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo:
     0
 }
 
-/// Needs `fsck_options_init()` and `git_fsck_config()` of fsck.c.
-fn refs_fsck_all(_repo: &'static Repository, _verbose: bool, _strict: bool) -> i32 {
-    die!("not ported: git refs verify");
-}
-
 fn cmd_refs_verify(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: &'static Repository) -> i32 {
     let verbose = Cell::new(false);
     let strict = Cell::new(false);
@@ -88,7 +85,13 @@ fn cmd_refs_verify(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: 
     if !args.is_empty() {
         usagef!("'git refs verify' takes no arguments");
     }
-    refs_fsck_all(repo, verbose.get(), strict.get())
+    let mut fsck_options = FsckOptions::new(repo, FsckOptionsType::Refs);
+    fsck_options.verbose = verbose.get();
+    fsck_options.strict = strict.get();
+    repo_config(Some(repo), &mut |var, value, kvi| git_fsck_config(&mut fsck_options, var, value, kvi));
+    drop(repo.settings());
+    let worktrees = get_worktrees_without_reading_head(repo);
+    worktrees.iter().fold(0, |ret, wt| ret | get_worktree_ref_store(wt).fsck(&mut fsck_options, wt))
 }
 
 /// `for_each_ref_core()` needs ref-filter.c.

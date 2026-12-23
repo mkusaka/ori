@@ -1,0 +1,97 @@
+# mktree
+git mktree <ls
+git mktree -z <lsz
+sort -r ls | git mktree
+git mktree </dev/null
+git mktree </dev/null && git cat-file -t $(git mktree </dev/null)
+sed s/a.txt/d.x/ ls | git mktree
+printf '100644 blob 1234567890123456789012345678901234567890\tx\n' | git mktree
+printf '100644 blob 1234567890123456789012345678901234567890\tx\n' | git mktree --missing
+printf '160000 commit 1234567890123456789012345678901234567890\tx\n' | git mktree
+{ cat ls; echo; git ls-tree HEAD d; } | git mktree --batch
+{ cat ls; echo; } | git mktree
+printf '\n\n' | git mktree --batch
+printf '040000 blob %s\tx\n' $(cat blob) | git mktree
+printf '040000 tree %s\tx\n' $(cat blob) | git mktree
+printf '100644 blob %s\tx/y\n' $(cat blob) | git mktree
+printf '100644 blob %s x\n' $(cat blob) | git mktree
+printf 'zzz blob %s\tx\n' $(cat blob) | git mktree
+printf '100644 blob 12\tx\n' | git mktree
+printf '100644 bogus %s\tx\n' $(cat blob) | git mktree
+printf '100644 blob %s 12\tx\n' $(cat blob) | git mktree
+printf '100644 blob %s\t"q\\tb"\n' $(cat blob) | git mktree
+printf '100644 blob %s\t"q\n' $(cat blob) | git mktree
+git ls-tree -l HEAD | git mktree
+git mktree -h
+cd s256 && git mktree <ls && git mktree -z <lsz && git mktree <../ls
+# write-tree
+git write-tree
+git write-tree --prefix=d
+git write-tree --prefix=d/
+git write-tree --prefix=nope
+git write-tree --prefix d/e/
+git write-tree --missing-ok
+git write-tree extra
+git write-tree -h
+git write-tree --ignore-cache-tree
+cp index.absent .git/index && git write-tree
+cp index.absent .git/index && git write-tree --missing-ok
+cp index.unmerged .git/index && git write-tree
+echo junk >.git/index && git write-tree
+rm .git/index && git write-tree
+touch .git/index.lock && git write-tree
+cd d && git write-tree
+cd s256 && git write-tree && cp index.staged .git/index && git write-tree && git write-tree --prefix=d/
+# ls-tree
+git ls-tree HEAD
+git ls-tree -r HEAD
+git ls-tree -r -t HEAD
+git ls-tree -d HEAD
+git ls-tree -d -r HEAD
+git ls-tree -t HEAD d/e/f
+git ls-tree -z HEAD
+git ls-tree -l HEAD
+git ls-tree -r -l -z HEAD
+git ls-tree --name-only HEAD
+git ls-tree --name-status -r HEAD
+git ls-tree --object-only HEAD
+git ls-tree --name-only --object-only HEAD
+git ls-tree --name-only --long HEAD
+git ls-tree --abbrev HEAD
+git ls-tree --abbrev=5 -l HEAD
+git ls-tree --no-abbrev HEAD
+git ls-tree HEAD d
+git ls-tree HEAD d/
+git ls-tree HEAD d/ d/e a.txt nope
+git ls-tree HEAD 'sp ace/'
+git ls-tree HEAD:d
+git ls-tree v1 && git ls-tree v2 a.txt && git ls-tree vtree
+git ls-tree HEAD:a.txt
+git ls-tree nope
+git ls-tree
+git ls-tree -h
+git ls-tree HEAD '*.txt'
+git ls-tree HEAD ':(glob)a.txt'
+git ls-tree HEAD ':(top)a.txt'
+cd d && git ls-tree HEAD
+cd d && git ls-tree -r HEAD
+cd d && git ls-tree --full-tree HEAD
+cd d && git ls-tree --full-name -r HEAD
+cd d && git ls-tree HEAD ..
+cd d && git ls-tree HEAD ../a.txt e/
+cd d && git ls-tree --full-name HEAD ../a.txt
+cd 'sp ace' && git ls-tree HEAD
+git -c core.quotepath=false ls-tree -r HEAD
+git ls-tree --format='%(objectmode) %(objecttype) %(objectname) %(objectsize) %(objectsize:padded)%x09%(path)%%' HEAD
+git ls-tree -r --format='%(path)' HEAD
+git ls-tree -z --format='%(path)' HEAD
+git ls-tree --format='%(objectmode) %(objecttype) %(objectname)%x09%(path)' HEAD
+git ls-tree --format='%(objectname)' --abbrev HEAD
+git ls-tree --format='%(bogus)' HEAD
+git ls-tree --format='%(path' HEAD
+git ls-tree --format='%x0a%n%z' HEAD
+git ls-tree --format='%(path)' -l HEAD
+git ls-tree --format='%(path)' --name-only HEAD
+rm .git/objects/$(cut -c1-2 blob)/$(cut -c3- blob) && git ls-tree -l HEAD
+rm .git/objects/$(cut -c1-2 tree)/$(cut -c3- tree) && git ls-tree HEAD
+cd s256 && git ls-tree -r -t -l HEAD && git ls-tree --abbrev=7 HEAD d/
