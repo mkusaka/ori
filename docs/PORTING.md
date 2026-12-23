@@ -10,6 +10,8 @@ transitions and ordering of the C code; do not infer behaviour from tests.
   `crates/gitcore/src` (`-` becomes `_`; directories stay directories).
   Commands live in `builtin/<command>.rs` as `cmd_<command>`.
 * `docs/porting-map.tsv` records upstream file, Rust module and status.
+* `docs/signal-handlers.tsv` pairs each use of `sigchain_*()`, `atexit()`,
+  `signal()`, `sigaction()` and signal masks with the one in Rust.
 * `crates/ori` only contains the executables: `git` and the programs that
   upstream does not build into it.
 * No Git implementation may be linked, vendored or executed as a fallback.
