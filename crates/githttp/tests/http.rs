@@ -215,7 +215,8 @@ impl Compare for Test {
     /// The same for a walk with one request at a time that fails for want of the
     /// object `bad`. While the walker waits for an object, it goes on with those
     /// that it will need later. How many of them come before it looks at `bad` is
-    /// a matter of time: they are compared on their own.
+    /// a matter of time, and differs between runs of upstream, too (in 1 of 100
+    /// pairs under load, while the rest was the same): their order is compared.
     #[track_caller]
     fn compare_failed_walk(&self, args: &[&str], bad: &str) -> Outcome {
         let env = [("GIT_HTTP_MAX_REQUESTS", "1")];
