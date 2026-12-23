@@ -10,7 +10,7 @@ changes it.
 import argparse, collections, difflib, fnmatch, functools, io, json, os, re, sys, tarfile, zipfile, zlib
 from pathlib import Path
 
-import processes, snapshot
+import processes, programs, snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
@@ -688,18 +688,21 @@ def summary(base, lane):
         version = dict(line.split(": ", 1) for line in build[name]["version"].splitlines() if ": " in line)
         print(f"# {name}: commit {version.get('built from commit', 'unknown')}, sha256 of git {build[name]['programs']['bin/git']}")
     print(f"# lane {lane}")
+    print(f"# left out on both sides: {' '.join(build.get('left out', [])) or 'nothing'}")
+    for name, found in programs.one_sided(build).items():
+        print(f"# only {name} has: {' '.join(found) or 'nothing'}")
     print("# script\ttests\tprocesses\tstatus of ori\tdifferences")
     store, unexplained = snapshot.Store(base / "contents"), []
     for out in sorted((base / lane).iterdir()):
         if not (out / "done").exists():
             continue
-        ori, total = Run(out / "ori", store), 0
+        upstream, ori, total = Run(out / "upstream", store), Run(out / "ori", store), 0
         todo = list(ori.processes)
         while todo:
             process = todo.pop()
             total += 1
             todo += process.children
-        problem = ori.result["failure"] or Run(out / "upstream", store).result["failure"]
+        problem = ori.result["failure"] or upstream.result["failure"] or upstream.result["timeout"] and "timeout of upstream"
         found = differences(out)
         print(out.name, len(ori.states), total, "timeout" if ori.result["timeout"] else ori.result["exit"],
               count(found) + (f" NOT RECORDED: {problem}" if problem else ""), sep="\t")

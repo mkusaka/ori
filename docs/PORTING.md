@@ -182,7 +182,9 @@ failure does not count as passing because of such an error.
 * `compat/state/run.py` runs the unmodified upstream tests with both and
   compares the repositories after each test, all processes, their exit status
   and output; `compat/state/compare.py` shows the differences and
-  `compat/state/self_test.py` tests that each kind is found.
+  `compat/state/self_test.py` tests that each kind is found. git-gui, git-citool
+  and gitk are left out on both sides, because they open windows; the other programs that
+  only one side has are in the summary (see `compat/state/run.py`).
 * Never run a `*.setup` script by hand inside a checkout: it creates commits,
   branches and tags in whatever repository it finds. Use
   `d=$(mktemp -d) && cd "$d" && sh /absolute/path`.

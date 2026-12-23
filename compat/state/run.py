@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares more than the TAP output of the unmodified official scripts.
 
-usage: run.py [--ori PREFIX] [--upstream PREFIX] [--lane LANE] [--label LABEL] [--jobs N] [GLOB...]
+usage: run.py [--ori PREFIX] [--upstream PREFIX] [--lane LANE] [--label LABEL] [--jobs N] [--without PROGRAMS] [GLOB...]
 
 Each script runs once with upstream and once with ori, one after the other in
 the same directory, so that no path differs. After each test the state of the
@@ -20,6 +20,13 @@ evaluates it. <label>/build.json has the version and the SHA-256 of all programs
 of the parts of this harness that record. The programs are copied first, so that a new
 installation cannot change a run. The same command goes on after a stop with the
 scripts that are not complete, in the order of the arguments; with other programs or another harness it is refused.
+
+programs.GUI is left out of both copies, with --without other programs too. build.json has
+their names. All other programs that only one side has are printed at the start and are
+in the summary. They matter where a script lists the commands: t1517 makes two tests for each
+command, so that the numbers of all tests after the first command of one side only differ. It needs
+  --without git-archimport,git-cvsexportcommit,git-cvsimport,git-cvsserver,git-p4,git-svn
+which ori does not have; compat/manifest/scope.tsv leaves out their scripts.
 """
 import argparse, concurrent.futures as cf, fnmatch, hashlib, json, os, re, shutil, signal, subprocess, sys, threading
 import time, zlib
@@ -184,11 +191,19 @@ def main():
     ap.add_argument("--label", default="state")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--timeout", type=int, default=1800)
+    ap.add_argument("--without", default="", help="programs that neither side shall have, separated by commas")
     ap.add_argument("tests", nargs="*")
     a = ap.parse_args()
     base = WORK / "state" / a.label
     build = {name: programs.build(prefix) for name, prefix in (("upstream", a.upstream), ("ori", a.ori))}
     build["harness"] = {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest() for name in RECORDING}
+    left_out = programs.GUI | set(filter(None, a.without.split(",")))
+    installed = {Path(p).name for name in ("upstream", "ori") for p in build[name]["programs"]}
+    if unknown := left_out - programs.GUI - installed:
+        sys.exit(f"not installed: {', '.join(sorted(unknown))}")
+    build["left out"] = sorted(left_out)
+    for name, found in programs.one_sided(build).items():
+        print(f"only {name} has: {' '.join(found) or 'nothing'}", flush=True)
     if (base / "build.json").exists():
         old = json.loads((base / "build.json").read_text())
         if differing := [k for k in build if old.get(k) != build[k]]:
@@ -198,7 +213,7 @@ def main():
     else:
         shutil.rmtree(base / "programs", ignore_errors=True)
         for name, prefix in ("upstream", a.upstream), ("ori", a.ori):
-            programs.observed(prefix, base / "programs" / name)
+            programs.observed(prefix, base / "programs" / name, left_out)
         (base / "build.json").write_text(json.dumps(build, indent=1) + "\n")
     scripts = sorted(p.name for p in (UP / "t").glob("t[0-9]*.sh"))
     if a.tests:
