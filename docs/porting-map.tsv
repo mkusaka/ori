@@ -370,3 +370,5 @@ builtin/upload-pack.c	gitcore::builtin::upload_pack	ported
 builtin/receive-pack.c	gitcore::builtin::receive_pack	ported (receive.autogc waits for builtin/gc.c)
 builtin/describe.c	gitcore::builtin::describe	ported
 builtin/show-branch.c	gitcore::builtin::show_branch	ported
+builtin/fast-export.c	gitcore::builtin::fast_export	ported
+decorate.c	gitcore::decorate	ported

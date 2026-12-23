@@ -55,6 +55,7 @@ pub mod cstdlib;
 pub mod csum_file;
 pub mod ctype;
 pub mod date;
+pub mod decorate;
 pub mod delta_islands;
 pub mod diff;
 pub mod diff_delta;

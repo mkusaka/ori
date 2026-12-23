@@ -22,6 +22,7 @@ pub mod diff;
 pub mod diff_files;
 pub mod diff_index;
 pub mod diff_tree;
+pub mod fast_export;
 pub mod for_each_ref;
 pub mod fsck;
 pub mod fsmonitor_daemon;
