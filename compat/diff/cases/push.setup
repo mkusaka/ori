@@ -1,13 +1,8 @@
-# The other side of a connection is always upstream's.
-server=$(dirname "$(command -v git)")
 git init -q -b main .
 for i in 1 2 3; do echo $i >file; git add file; git commit -q -m "c$i"; done
-git clone -q -u "$server/git-upload-pack" --bare . ../up
+git clone -q --bare . ../up
 git remote add origin ../up
-git config remote.origin.receivepack "$server/git-receive-pack"
-git config remote.origin.uploadpack "$server/git-upload-pack"
 git config remote.second.url ../up
-git config remote.second.receivepack "$server/git-receive-pack"
 git config remotes.both 'origin second'
 git -C ../up config receive.autogc false
 git -C ../up config receive.advertisePushOptions true

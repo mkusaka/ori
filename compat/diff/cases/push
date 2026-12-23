@@ -127,7 +127,7 @@ git push ''
 git push --receive-pack=false origin main
 git push --none
 git push -h
-git push --progress -q origin main
+git push --progress -q origin main 2>&1 >/dev/null | sed "s/| .* .iB.s/|/"
 git push -4 origin main
 git -c push.default=nothing push
 git -c push.default=matching push
