@@ -209,6 +209,7 @@ def tree(root, sizes=None, before=None, start=0):
     `before` has the times of the files at the time `start`."""
     exact = sizes is not None
     found = {".": b"%o" % root.lstat().st_mode} if exact else {}
+    shared = {}  # by directory and content: the sizes
 
     def changed(path, info):
         old = (before or {}).get(str(path))
@@ -225,8 +226,6 @@ def tree(root, sizes=None, before=None, start=0):
             info = path.lstat()
             mode = info.st_mode
             key = os.fsdecode(TABLE.sub(rb"\1X\2", os.fsencode(path.relative_to(root))))
-            if name.startswith("sharedindex."):
-                key = os.path.join(os.path.dirname(key), "sharedindex.X")  # named by a hash over times
             if stat.S_ISLNK(mode):
                 data = b"link " + os.fsencode(os.readlink(path))
             elif stat.S_ISREG(mode):
@@ -234,21 +233,30 @@ def tree(root, sizes=None, before=None, start=0):
                     path.chmod(stat.S_IMODE(mode) | 0o400)  # `mode` is compared; see also what is in it
                 data = path.read_bytes()
                 if data[:4] == b"DIRC":
-                    seen = sizes.setdefault(key, []) if exact and key not in sizes else None
+                    seen = sizes.setdefault(key, []) if exact else None
                     data = index(data, seen, work_tree(path) if exact else None)
                 data = (b"%o" % stat.S_IMODE(mode) + (b" links %d" % info.st_nlink if exact else b"") + b"\n"
                         + UNPACKED.sub(rb"\1 .merge_file_X", TABLE.sub(rb"\1X\2", data)))
-                if name.startswith("sharedindex."):
-                    # There can be several; whether equal entries get the same name depends on times.
-                    data = b"\n\n".join(sorted({data, *found.get(key, data).split(b"\n\n")}))
             else:
                 data = b"%o" % mode
             if exact:
                 head, newline, rest = data.partition(b"\n")
                 data = head + changed(path, info) + attributes(path) + newline + rest
-            while exact and key in found and not name.startswith("sharedindex."):
+            if name.startswith("sharedindex."):
+                # Named by a hash over times, so that there can be several with the same entries.
+                same = shared.setdefault((os.path.dirname(key), data), [])
+                same.append(sizes.pop(key, []) if exact else [])
+                continue
+            while exact and key in found:
                 key += "'"  # another table of the same updates
             found[key] = data
+    for (directory, data), seen in sorted(shared.items()):
+        key = os.path.join(directory, "sharedindex.X")
+        while key in found:
+            key += "'"
+        found[key] = data
+        if exact:
+            sizes[key] = [max(values) for values in zip(*seen)]  # 0 is equal to every size
     return found
 
 
