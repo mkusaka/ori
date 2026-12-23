@@ -23,7 +23,7 @@ use crate::refs::{
     REFS_FOR_EACH_INCLUDE_BROKEN, RefsForEachRefOptions, get_main_ref_store, get_worktree_ref_store, is_branch,
 };
 use crate::replace_object::disable_replace_refs;
-use crate::repository::Repository;
+use crate::repository::{Repository, the_repository};
 use crate::run_command::{ChildProcess, run_command};
 use crate::usage::b;
 use crate::worktree::{Worktree, get_worktrees, worktree_ref};
@@ -582,7 +582,7 @@ impl Fsck {
 }
 
 pub fn cmd_fsck(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: Option<&'static Repository>) -> i32 {
-    let repo = repo.unwrap_or_else(|| BUG!("fsck needs a repository"));
+    let repo = repo.unwrap_or_else(the_repository);
     let flag = |value| Cell::new(value);
     let (verbose, show_unreachable, show_dangling) = (flag(false), flag(false), flag(true));
     let (show_tags, show_root, keep_cache_objects) = (flag(false), flag(false), flag(false));

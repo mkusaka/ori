@@ -3153,7 +3153,7 @@ pub fn cmd_fast_import(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo:
     let r = the_repository();
     let s: &'static FastImport = Box::leak(Box::new(FastImport {
         r,
-        null_oid: r.hash_algo().null_oid(),
+        null_oid: r.null_oid(),
         max_depth: Cell::new(50),
         max_packsize: Cell::new(0),
         unpack_limit: Cell::new(100),
