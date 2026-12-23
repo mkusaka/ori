@@ -42,7 +42,7 @@ pub fn get_protocol_version_config() -> ProtocolVersion {
     if let Some(git_test_v) = getenv(git_test_k).filter(|v| !v.is_empty()) {
         let env = parse_protocol_version(&git_test_v);
         if env == ProtocolVersion::Unknown {
-            die!("unknown value for {}: {}", git_test_k, b(&git_test_v));
+            die!(raw "unknown value for {}: {}", git_test_k, b(&git_test_v));
         }
         return env;
     }

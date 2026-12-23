@@ -49,8 +49,8 @@ fn show_merge_base(rev: &[CommitRef], show_all: bool) -> i32 {
 
 fn get_commit_reference(arg: &[u8]) -> CommitRef {
     let r = the_repository();
-    let Some(revkey) = repo_get_oid(r, arg) else { die!("Not a valid object name {}", b(arg)) };
-    lookup_commit_reference(r, &revkey).unwrap_or_else(|| die!("Not a valid commit name {}", b(arg)))
+    let Some(revkey) = repo_get_oid(r, arg) else { die!(raw "Not a valid object name {}", b(arg)) };
+    lookup_commit_reference(r, &revkey).unwrap_or_else(|| die!(raw "Not a valid commit name {}", b(arg)))
 }
 
 /// Upstream looks at the last one first.
@@ -72,7 +72,7 @@ fn handle_is_ancestor(args: &[Vec<u8>]) -> i32 {
 fn handle_fork_point(args: &[Vec<u8>]) -> i32 {
     let r = the_repository();
     let commitname = args.get(1).map_or(&b"HEAD"[..], Vec::as_slice);
-    let Some(oid) = repo_get_oid(r, commitname) else { die!("Not a valid object name: '{}'", b(commitname)) };
+    let Some(oid) = repo_get_oid(r, commitname) else { die!(raw "Not a valid object name: '{}'", b(commitname)) };
     let derived = lookup_commit_reference(r, &oid);
     let Some(fork_point) = get_fork_point(&args[0], derived) else { return 1 };
     printf!("{}\n", fork_point.object.oid);

@@ -62,8 +62,8 @@ impl Input {
             }
             while self.len < min {
                 match xread(0, &mut self.buffer[self.len..]) {
-                    0 => die!("early EOF"),
-                    n if n < 0 => die_errno!("read error on input"),
+                    0 => die!(raw "early EOF"),
+                    n if n < 0 => die_errno!(raw "read error on input"),
                     n => self.len += n as usize,
                 }
             }
@@ -74,14 +74,14 @@ impl Input {
     /// `use()`
     fn consume(&mut self, bytes: usize) {
         if bytes > self.len {
-            die!("used more bytes than were available");
+            die!(raw "used more bytes than were available");
         }
         self.len -= bytes;
         self.offset += bytes;
 
         // make sure off_t is sufficiently large not to wrap
         let Some(consumed_bytes) = self.consumed_bytes.checked_add(bytes as i64) else {
-            die!("pack too large for current definition of off_t");
+            die!(raw "pack too large for current definition of off_t");
         };
         self.consumed_bytes = consumed_bytes;
         if self.max_input_size != 0 && consumed_bytes > self.max_input_size {
@@ -199,7 +199,7 @@ impl Unpacker {
                 break;
             }
             if io.status != Z_OK {
-                error!("inflate returned {}", io.status);
+                error!(raw "inflate returned {}", io.status);
                 self.failed();
                 ok = false;
                 break;
@@ -230,7 +230,7 @@ impl Unpacker {
 
         let Some(buffer) = self.obj_buffers.get(&obj) else { die!("Whoops! Cannot find object '{}'", obj.oid) };
         if fsck_object(obj, Some(buffer), options) != 0 {
-            die!("fsck error in packed object");
+            die!(raw "fsck error in packed object");
         }
         if fsck_walk(Some(obj), options, &mut |obj, ty, options| self.check_object(obj, ty, options)) != 0 {
             die!("Error on reachable objects of {}", obj.oid);
@@ -264,7 +264,7 @@ impl Unpacker {
         let oid = hash_object_file(self.algo, &buf, ty);
         self.obj_list[nr].oid = oid;
         self.added_object(nr, ty, &buf);
-        let Some(obj) = self.r.parse_object_buffer(&oid, ty, buf.clone()) else { die!("invalid {}", ty.name()) };
+        let Some(obj) = self.r.parse_object_buffer(&oid, ty, buf.clone()) else { die!(raw "invalid {}", ty.name()) };
         if self.obj_buffers.insert(obj, buf).is_some() {
             die!("object {} tried to add buffer twice!", oid);
         }
@@ -280,7 +280,7 @@ impl Unpacker {
     }
 
     fn resolve_delta(&mut self, nr: usize, ty: ObjectType, base: &[u8], delta: Vec<u8>) {
-        let Some(result) = patch_delta(base, &delta) else { die!("failed to apply delta") };
+        let Some(result) = patch_delta(base, &delta) else { die!(raw "failed to apply delta") };
         drop(delta);
         self.write_object(nr, ty, result);
     }
@@ -357,7 +357,7 @@ impl Unpacker {
             while c & 128 != 0 {
                 base_offset += 1;
                 if base_offset >> 57 != 0 {
-                    die!("offset value overflow for delta base object");
+                    die!(raw "offset value overflow for delta base object");
                 }
                 c = input.byte();
                 base_offset = (base_offset << 7) + u64::from(c & 127);

@@ -290,7 +290,7 @@ fn ll_diff_tree_paths(
 ) {
     let r = opt.repo;
     if depth > r.settings().max_allowed_tree_depth {
-        die!("exceeded maximum allowed tree depth");
+        die!(raw "exceeded maximum allowed tree depth");
     }
 
     // load parents first, as they are probably already cached.

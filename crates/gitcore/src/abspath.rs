@@ -58,7 +58,7 @@ fn realpath_1(path: &[u8], many_missing: bool, die_on_error: bool) -> Option<Vec
     if resolved.is_empty() {
         match getcwd() {
             Some(cwd) => resolved = cwd,
-            None if die_on_error => die_errno!("unable to get current working directory"),
+            None if die_on_error => die_errno!(raw "unable to get current working directory"),
             None => return None,
         }
     }

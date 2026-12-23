@@ -100,6 +100,17 @@ pointer does in C. Every return between taking a lock and committing it needs
 `rollback()`; where C has a `goto cleanup`, put the body into an inner function
 that borrows the lock.
 
+## Messages
+
+`die!`, `error!`, `warning!`, `usagef!`, `advise!` and their variants translate
+their format, as `die(_("..."))` does. If upstream has no `_()` there, write
+`die!(raw "...")`. Output is translated where upstream does it, never elsewhere:
+`printf!("{}", tr!("...", args))` for `printf(_("..."), args)`, `trn!` for
+`Q_()`, and `gettext()` for text from tables that are marked with `N_()`. The
+literal has to be upstream's, with `{}` for each conversion: a message that is
+put together from parts has no translation.
+`compat/check_translations.py --source <upstream's source>` compares the marks.
+
 ## Shell scripts
 
 * Scripts that carry out Git operations themselves are ported to Rust:

@@ -108,7 +108,7 @@ pub fn read_tree_at(
     f: &mut ReadTreeFn<'_>,
 ) -> i32 {
     if depth > r.settings().max_allowed_tree_depth {
-        return error!("exceeded maximum allowed tree depth");
+        return error!(raw "exceeded maximum allowed tree depth");
     }
     if tree.parse(r) != 0 {
         return -1;

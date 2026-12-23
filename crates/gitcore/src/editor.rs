@@ -72,7 +72,7 @@ fn launch_specified_editor(editor: Option<Vec<u8>>, path: &[u8], buffer: Option<
     }
     if let Some(buffer) = buffer {
         if strbuf::read_file(buffer, path) < 0 {
-            return error_errno!("could not read file '{}'", b(path));
+            return error_errno!(raw "could not read file '{}'", b(path));
         }
     }
     0

@@ -1007,7 +1007,7 @@ pub fn cmd_update_index(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo
             unable_to_lock_die(r.index_file(), lock_error);
         }
         if !index.write_locked(&mut lock_file, COMMIT_LOCK) {
-            die!("Unable to write new index file");
+            die!(raw "Unable to write new index file");
         }
     }
     lock_file.rollback();

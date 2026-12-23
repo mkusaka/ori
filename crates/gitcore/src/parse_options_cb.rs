@@ -303,7 +303,7 @@ fn object_name(arg: Option<&[u8]>, complain: impl FnOnce(&[u8]) -> i32) -> Resul
 
 fn commit_name(arg: Option<&[u8]>, unset: bool) -> Result<CommitRef, i32> {
     bug_on_opt_neg(unset);
-    let oid = object_name(arg, |arg| error!("malformed object name {}", b(arg)))?;
+    let oid = object_name(arg, |arg| error!(raw "malformed object name {}", b(arg)))?;
     lookup_commit_reference(the_repository(), &oid)
         .ok_or_else(|| error!("no such commit {}", b(arg.unwrap_or_default())))
 }

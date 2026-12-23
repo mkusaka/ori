@@ -905,7 +905,7 @@ fn process_tree(tree: TreeRef, objects: &mut Vec<ObjectRef>) {
         return;
     }
     if tree.parse(r) < 0 {
-        die!("bad tree object {}", obj.oid);
+        die!(raw "bad tree object {}", obj.oid);
     }
     obj.set_flags(SEEN);
     objects.push(obj);
@@ -916,7 +916,7 @@ fn process_tree(tree: TreeRef, objects: &mut Vec<ObjectRef>) {
         match ObjectType::from_mode(entry.mode) {
             ObjectType::Tree => match lookup_tree(r, &entry.oid) {
                 Some(tree) => process_tree(tree, objects),
-                None => die!("bad tree object {}", entry.oid),
+                None => die!(raw "bad tree object {}", entry.oid),
             },
             ObjectType::Blob => match lookup_blob(r, &entry.oid) {
                 Some(blob) => process_blob(blob, objects),
@@ -1078,7 +1078,7 @@ impl Push {
         match http_get_strbuf(&url, None, &mut HttpGetOptions::default()) {
             HttpResult::MissingTarget => false,
             HttpResult::Error => {
-                error!("unable to access '{}': {}", b(&url), b(&curl_errorstr()));
+                error!(raw "unable to access '{}': {}", b(&url), b(&curl_errorstr()));
                 true
             }
             _ => true,
@@ -1444,7 +1444,7 @@ impl Push {
             // Generate a list of objects that need to be pushed
             self.pushing.set(false);
             if !revs.prepare_walk() {
-                die!("revision walk setup failed");
+                die!(raw "revision walk setup failed");
             }
             mark_edges_uninteresting(&revs, &mut |_| (), false);
             let objects_to_send = self.get_delta(&mut revs, &ref_lock);

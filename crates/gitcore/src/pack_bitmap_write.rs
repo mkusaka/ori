@@ -287,7 +287,7 @@ impl BitmapWriter {
         }
 
         if !revs.prepare_walk() {
-            die!("revision walk setup failed");
+            die!(raw "revision walk setup failed");
         }
 
         while let Some(commit) = revs.get_revision() {

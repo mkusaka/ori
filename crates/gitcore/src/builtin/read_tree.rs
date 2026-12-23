@@ -138,13 +138,13 @@ pub fn cmd_read_tree(
 
     let mut trees = Vec::new();
     for arg in &args[..argc] {
-        let Some(oid) = repo_get_oid(repo, arg) else { die!("Not a valid object name {}", b(arg)) };
+        let Some(oid) = repo_get_oid(repo, arg) else { die!(raw "Not a valid object name {}", b(arg)) };
         if trees.len() >= MAX_UNPACK_TREES {
             die!("I cannot read more than {} trees", MAX_UNPACK_TREES);
         }
         match parse_tree_indirect(repo, &oid) {
             Some(tree) => trees.push(tree),
-            None => die!("failed to unpack tree object {}", b(arg)),
+            None => die!(raw "failed to unpack tree object {}", b(arg)),
         }
     }
     if trees.is_empty() && !read_empty.get() && !merges {
@@ -231,7 +231,7 @@ pub fn cmd_read_tree(
     }
 
     if !index.write_locked(&mut lock_file, COMMIT_LOCK) {
-        die!("unable to write new index file");
+        die!(raw "unable to write new index file");
     }
     0
 }

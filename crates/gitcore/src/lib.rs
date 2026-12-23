@@ -5,6 +5,8 @@
 
 // Modules that define macros come first.
 #[macro_use]
+pub mod gettext;
+#[macro_use]
 pub mod usage;
 #[macro_use]
 pub mod stdio;
@@ -98,7 +100,6 @@ pub mod fsmonitor_daemon;
 pub mod fsmonitor_ipc;
 pub mod fsmonitor_path_utils;
 pub mod fsmonitor_settings;
-pub mod gettext;
 pub mod git;
 pub mod git_zlib;
 pub mod gpg_interface;

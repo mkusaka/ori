@@ -2,6 +2,8 @@
 # Installs a build of ori into a prefix, laid out like an installed Git:
 #   compat/install.sh <directory with the git binary> <prefix>
 # SHELL_PATH, PERL_PATH, DIFF and PAGER_ENV can be set as for upstream's Makefile.
+# PO_DIR is a directory with translations (*.po, as in upstream's po/), which
+# needs perl. Without it no translations are installed.
 set -eu
 
 bin=$1 prefix=$2
@@ -19,8 +21,8 @@ cp "$bin/git" "$prefix/bin/git.new"
 mv -f "$prefix/bin/git.new" "$prefix/bin/git"
 ln -f "$prefix/bin/git" "$core/git"
 
-# As tools/generate-script.sh and templates/Makefile of upstream do. There is no
-# translation, so USE_GETTEXT_SCHEME is empty.
+# As tools/generate-script.sh and templates/Makefile of upstream do. As
+# USE_GETTEXT_SCHEME is empty, git-sh-i18n looks for gettext.sh itself.
 substitute() {
 	sed -e "1s|#!.*/sh|#!$SHELL_PATH|" \
 	    -e "s|@SHELL_PATH@|$SHELL_PATH|" \
@@ -77,6 +79,13 @@ for script in "$source"/scripts/git-*.perl; do
 	perl_script "$script" "$core/$(basename "$script" .perl)" 755
 done
 rm "$header"
+
+for po in ${PO_DIR:+"$PO_DIR"/*.po}; do
+	dir=$localedir/$(basename "$po" .po)/LC_MESSAGES
+	mkdir -p "$dir"
+	"$PERL_PATH" "$source/compat/msgfmt.pl" "$po" "$dir/git.mo.new"
+	mv -f "$dir/git.mo.new" "$dir/git.mo"
+done
 
 # Programs that others start by their full names.
 for name in git-upload-pack git-receive-pack git-upload-archive; do

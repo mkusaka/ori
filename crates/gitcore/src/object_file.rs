@@ -849,7 +849,7 @@ fn stream_to_pack(state: &mut TransactionPackfile, ctx: &mut HashCtx, stream: &m
         match io.status {
             Z_OK | Z_BUF_ERROR => {}
             Z_STREAM_END => break,
-            status => die!("unexpected deflate failure: {}", status),
+            status => die!(raw "unexpected deflate failure: {}", status),
         }
     }
     if bytes_read != stream.size {

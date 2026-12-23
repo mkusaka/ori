@@ -1923,7 +1923,7 @@ fn verify_absent_1(
         LeadingPath::Missing => 0,
         LeadingPath::Other(len) => {
             let path = &ce.name()[..len];
-            let Some(st) = lstat(path) else { return error_errno!("cannot stat '{}'", b(path)) };
+            let Some(st) = lstat(path) else { return error_errno!(raw "cannot stat '{}'", b(path)) };
             if submodule_from_ce(ce).is_some() {
                 return move_head();
             }
@@ -1932,7 +1932,7 @@ fn verify_absent_1(
         LeadingPath::Directory => {
             let Some(st) = lstat(ce.name()) else {
                 if errno() != libc::ENOENT {
-                    return error_errno!("cannot stat '{}'", b(ce.name()));
+                    return error_errno!(raw "cannot stat '{}'", b(ce.name()));
                 }
                 return 0;
             };

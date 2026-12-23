@@ -26,3 +26,4 @@ rustc-ice-*.txt
 # Upstream export, builds and raw run output
 /.work/
 .ruff_cache/
+__pycache__/

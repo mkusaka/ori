@@ -383,7 +383,7 @@ impl Describer {
             BUG!("setup_revisions could not handle all args?");
         }
         if !revs.prepare_walk() {
-            die!("revision walk setup failed");
+            die!(raw "revision walk setup failed");
         }
         traverse_commit_list(
             &mut revs,

@@ -523,7 +523,7 @@ fn imap_open_store<'a>(srvc: &'a ImapServerConf, folder: &[u8]) -> Option<Imap<'
     tunnel.use_shell = true;
     (tunnel.in_, tunnel.out) = (-1, -1);
     if start_command(&mut tunnel) != 0 {
-        die!("cannot start proxy {}", b(command));
+        die!(raw "cannot start proxy {}", b(command));
     }
     let mut ctx = Imap {
         cfg: srvc,

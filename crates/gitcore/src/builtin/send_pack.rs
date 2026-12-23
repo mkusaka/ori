@@ -211,7 +211,7 @@ pub fn cmd_send_pack(mut argv: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo
     let options = PACKET_READ_CHOMP_NEWLINE | PACKET_READ_GENTLE_ON_EOF | PACKET_READ_DIE_ON_ERR_PACKET;
     let mut reader = PacketReader::new(fd[0], None, options);
     if discover_version(&mut reader) == ProtocolVersion::V2 {
-        die!("support for protocol v2 not implemented yet");
+        die!(raw "support for protocol v2 not implemented yet");
     }
     let mut extra_have = OidArray::default();
     let mut shallow = OidArray::default();

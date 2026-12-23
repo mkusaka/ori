@@ -50,7 +50,7 @@ fn score_matches(mode1: u32, mode2: u32) -> i32 {
 /// `fill_tree_desc_strict()`: the contents for a [`TreeDesc`].
 fn read_tree_strict(r: &'static Repository, oid: &ObjectId) -> Vec<u8> {
     match r.objects().read_object(oid) {
-        None => die!("unable to read tree ({})", oid),
+        None => die!(raw "unable to read tree ({})", oid),
         Some((ObjectType::Tree, buf)) => buf,
         Some(_) => die!("{} is not a tree", oid),
     }

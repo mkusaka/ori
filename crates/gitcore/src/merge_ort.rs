@@ -1308,7 +1308,7 @@ fn find_first_merges(repo: &'static Repository, a: CommitRef, b: CommitRef) -> O
 
     // save all revisions from the above list that contain b
     if !revs.prepare_walk() {
-        die!("revision walk setup failed");
+        die!(raw "revision walk setup failed");
     }
     let mut merges = Vec::new();
     while let Some(commit) = revs.get_revision() {

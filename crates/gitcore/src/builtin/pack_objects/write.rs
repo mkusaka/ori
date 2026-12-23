@@ -190,15 +190,16 @@ enum Source {
 impl Packer {
     fn get_delta(&self, e: usize) -> Vec<u8> {
         let to_pack = &self.to_pack;
-        let read = |e: usize| {
+        let read = |e: usize, is_base: bool| {
             let oid = &to_pack.node(e).idx.oid;
             match self.r.objects().read_object(oid) {
                 Some((_, data)) => data,
+                None if is_base => die!(raw "unable to read {}", oid),
                 None => die!("unable to read {}", oid),
             }
         };
-        let buf = read(e);
-        let base_buf = read(to_pack.delta(e).expect("it is a delta"));
+        let buf = read(e, false);
+        let base_buf = read(to_pack.delta(e).expect("it is a delta"), true);
         // We successfully computed this delta once but dropped it for
         // memory reasons. Something is very wrong if this time we
         // recompute and create a different delta.

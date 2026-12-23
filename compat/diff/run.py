@@ -142,6 +142,8 @@ def main():
         version = subprocess.run([path / "git", "version"], capture_output=True, text=True).stdout
         if not version.startswith("git version 2.98.0"):
             sys.exit(f"{path}/git is not a build of 2.98.0: {version!r}")
+    # Both read upstream's translations; they only matter with another locale than C.
+    ENV["GIT_TEXTDOMAINDIR"] = str(args.upstream / "po/build/locale")
     names = args.cases or sorted(p.name for p in (HERE / "cases").iterdir() if not p.suffix)
     jobs = []
     for name in names:

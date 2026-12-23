@@ -786,7 +786,7 @@ pub fn cmd_rev_list(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Op
     }
 
     if !revs.prepare_walk() {
-        die!("revision walk setup failed");
+        die!(raw "revision walk setup failed");
     }
 
     prepare_maximal_independent(&mut revs);

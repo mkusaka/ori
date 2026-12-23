@@ -95,7 +95,7 @@ fn delete_replace_refs(args: &[Vec<u8>]) -> i32 {
     let mut had_error = 0;
     for arg in args {
         let Some(oid) = repo_get_oid(r, arg) else {
-            error!("failed to resolve '{}' as a valid ref", b(arg));
+            error!(raw "failed to resolve '{}' as a valid ref", b(arg));
             had_error = 1;
             continue;
         };

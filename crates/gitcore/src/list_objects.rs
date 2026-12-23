@@ -129,7 +129,7 @@ impl TraversalContext<'_> {
             return;
         }
         if self.depth > self.revs.repo.settings().max_allowed_tree_depth {
-            die!("exceeded maximum allowed tree depth");
+            die!(raw "exceeded maximum allowed tree depth");
         }
 
         let failed_parse = tree.parse_gently(the_repository(), true) != 0;
@@ -143,7 +143,7 @@ impl TraversalContext<'_> {
                 return;
             }
             if !self.revs.do_not_die_on_missing_objects {
-                die!("bad tree object {}", obj.oid);
+                die!(raw "bad tree object {}", obj.oid);
             }
         }
 
