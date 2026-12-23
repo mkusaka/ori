@@ -207,11 +207,13 @@ class Run:
                 done.touch()
         if not done.exists():
             return self.problem(f"{title} {layout}: not complete, see {out}.log")
-        records = [json.loads(line) for line in open(out / "results.jsonl")]
+        lines = {(name, line) for name in names for line in (directory / name).read_text().splitlines()}
+        records = [r for r in map(json.loads, open(out / "results.jsonl")) if (r["case"], r["line"]) in lines]
+        waiting = sum(r["result"] == "both wait" for r in records)
         differ = [r for r in records if r["result"] == "unexpected"]
         varies = [r for r in differ if re.search(r"itself in [1-9]", " ".join(r["report"]))]
         known = sum(r["result"] == "known" for r in records)
-        self.say(f"{title} {layout}: {len(records)} cases, {known} known, {len(differ)} differ, of them {len(varies)} where upstream alone varies")
+        self.say(f"{title} {layout}: {len(records)} cases, {known} known, {waiting} where both wait without end, {len(differ)} differ, of them {len(varies)} where upstream alone varies")
         for r in differ:
             self.problem(f"  {'varies ' if r in varies else 'DIFFERS'} {r['case']} {r['variant']}: {r['line']}\n" + "\n".join(r["report"]))
 

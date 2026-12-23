@@ -75,7 +75,9 @@
 . ../lib; web; git push $url/edit/2:put=ERR%20no%20way%5Cn/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
 . ../lib; web; git push $url/edit/%2Frefs%2Fheads%2Fside%2F:cut/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
 . ../lib; web; git push $url/edit/post%2Funpack%20ok%2F:cut/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
-. ../lib; web; git push $url/edit/post%2Funpack%20ok%2F:half/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+# The server ends within a packet that remote-http passes on: send-pack waits for the rest of it, and
+# remote-http for the next request.
+waits:. ../lib; web; git push $url/edit/post%2Funpack%20ok%2F:half/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
 . ../lib; web; git push $url/edit/post%2Funpack%20ok%2F:drop/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
 . ../lib; web; git push $url/edit/post%2Funpack%20ok%2F:put=%5Cx03stop%5Cn/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
 . ../lib; web; git push $url/edit/post0:len=zzzz/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
