@@ -1920,7 +1920,7 @@ impl FastImport {
         } else if let Some(oid) = dataref {
             let expected = if is_dir { ObjectType::Tree } else { ObjectType::Blob };
             let Some(ty) = oe.map(|oe| oe.ty).or_else(|| self.r.objects().object_type(&oid)) else {
-                die!("{} not found: {}", expected.name(), b(&self.text()));
+                die!("{} not found: {}", if is_dir { tr!("tree") } else { tr!("blob") }, b(&self.text()));
             };
             if ty != expected {
                 die!("not a {} (actually a {}): {}", expected.name(), ty.name(), b(&self.text()));
