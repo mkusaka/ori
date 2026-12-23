@@ -109,19 +109,23 @@ another server had not varied.
   `harness-audit-raw.txt`; repeat them with the ignored test `failed_walks_of_upstream`.
   The cause is in `http-walker.c`: while it waits for one object it goes on with those that are
   queued, and what is done depends on the turns of `curl_multi_perform()`.
-* Now everything is compared strictly, with one request at a time also the order of messages and
-  requests and the size of unfinished files, which had not been compared before. Only if there is a
-  difference, upstream alone is run again, in blocks of 20 up to 300 times, and one of these runs has
-  to be exactly like that of ori. "upstream varies", the counts and the difference are printed then,
-  also if the test passes (`.config/nextest.toml`).
-* In the virtual machine for Linux upstream varies far more: 301 runs had 69 outcomes, 38 of them
-  once, so that one of eight right runs is like no other. If the first run of ori is not found, 20
-  further ones follow, of which more than half have to be like one of upstream's. A walker that is
-  wrong in most runs still fails, one that is wrong in fewer would pass; the count is printed.
-* What is left: an outcome that ori has always and upstream in 1 of 100 runs would pass, but be
-  printed in every run. One that upstream has in 1 of 1000 runs can fail without a fault of ori.
+* So the server of the test takes 10 ms for each object if there is one request at a time: then one
+  transfer ends in a turn. In the virtual machine for Linux, 301 walks of upstream alone had 8
+  outcomes without this pause, 1 with it, and 4 (297, 2, 1 and 1 times) with it and three times as
+  many busy processes as processors. While other tests were running, there had been 69 without it.
+* Everything is compared strictly, also the order of messages and requests, the size of unfinished
+  files and the content of finished objects. Ori runs five times. If one of these runs is not like
+  that of upstream, upstream alone runs again, in blocks of 20 up to 300 times. If there is still none
+  like it, more than half of 25 runs of ori have to be like one of upstream, and all of them, without
+  exception, have to stay within what upstream does: exit code and output, and for each message,
+  request and file the lowest and the highest number in a run of upstream (`outside()`).
+  This rule alone would not do: without the pause, 3 of 301 runs of upstream itself break it.
+* "upstream varies" or "ours varies", the counts and the differences are printed, also if the test
+  passes (`.config/nextest.toml`). What is left: a wrong order in fewer than half of the runs of ori,
+  with the same messages and requests as upstream has, passes if upstream never has it, and is printed.
 * Controls, `failed_walks_are_told_apart`: the walker of ori, changed to stop at once or to fetch
-  all other objects, is noticed; the same program without the change is not.
+  all other objects, is noticed, also if only one of four runs is like that; the same program without
+  the change is not.
 * Waiting for open connections in `take_log()` is justified and hides nothing.
 
 ## Rust tests, compat/interop
