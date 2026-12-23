@@ -13,7 +13,8 @@ git clone -q . ../c; cd ../c; git fetch --negotiate-only --negotiation-tip=refs/
 git rev-list --objects --filter=blob:none --filter-print-omitted main
 git rev-list --objects --filter=tree:2 --filter-print-omitted main ^t5
 git rev-list --objects --filter=combine:blob:none+tree:3 --filter-print-omitted main
-git rev-list --objects --filter=combine:blob:none+combine:tree:3%2Bblob:limit=100 --filter-print-omitted main
+# This is a BUG() in upstream, and stays one
+git rev-list --objects --filter=combine:blob:none+combine:tree:3%2Bblob:limit=100 --filter-print-omitted main 2>../err; echo "=$?"; sed 's/^BUG: [^ ]* /BUG: /' ../err; rm ../err
 printf 'main\n^t20\n' | git pack-objects -q --revs --thin --sparse --stdout | git index-pack --stdin --fix-thin
 printf 'main\n^t20\n^t7\n' | git pack-objects -q --revs --thin --path-walk --stdout | wc -c
 git $(for i in $(seq 1 20); do echo "-c hook.h$i.event=e$i -c hook.h$i.jobs=2 -c hook.h$i.command=true"; done) hook list --allow-unknown-hook-name e3

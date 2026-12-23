@@ -172,8 +172,15 @@ impl Filter {
     pub fn finish(self) -> OidSet {
         let mut omits = self.omits.unwrap_or_default();
         if let FilterKind::Combine(subs) = self.kind {
-            for filter in subs.into_iter().filter_map(|sub| sub.filter) {
-                omits.extend(filter.finish().iter().copied());
+            let mut filters: Vec<_> = subs.into_iter().filter_map(|sub| sub.filter).collect();
+            for sub_omits in filters.iter_mut().filter_map(|filter| filter.omits.as_mut()) {
+                omits.extend(std::mem::take(sub_omits).iter().copied());
+            }
+            for filter in filters {
+                // As in C, only now a combined filter in this one unites its sets.
+                if !filter.finish().is_empty() {
+                    BUG!("expected oidset to be cleared already");
+                }
             }
         }
         omits
