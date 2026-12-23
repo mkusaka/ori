@@ -2,9 +2,16 @@
 //! Copyright (c) 2006 Franck Bui-Huu
 //! Copyright (c) 2006 Rene Scharfe
 
-use crate::archive::{init_archivers, write_archive};
+use crate::archive::{archive_format_from_filename, init_archivers, write_archive};
+use crate::connect::GitConnectService;
+use crate::cstdlib::c_str;
 use crate::parse_options::*;
+use crate::pkt_line::*;
+use crate::remote::remote_get;
 use crate::repository::Repository;
+use crate::sideband::SidebandType;
+use crate::transport::Transport;
+use crate::usage::b;
 use crate::wrapper::{close, xopen};
 use std::cell::RefCell;
 
@@ -19,9 +26,43 @@ fn create_output_file(output_file: &[u8]) {
     }
 }
 
-/// Placeholder until remote.c and transport.c are ported.
-fn run_remote_archiver() -> i32 {
-    die!("not ported: git archive --remote");
+fn run_remote_archiver(args: &[Vec<u8>], remote: &[u8], exec: &[u8], name_hint: Option<&[u8]>) -> i32 {
+    // Upstream crashes without a remote.
+    let Some(remote) = remote_get(Some(remote)) else { die!("no such remote '{}'", b(remote)) };
+    let mut transport = Transport::new(remote, None);
+    let fd = transport.connect(GitConnectService::UploadArchive, exec);
+
+    // Inject a fake --format field at the beginning of the
+    // arguments, with the format inferred from our output
+    // filename. This way explicit --format options can override
+    // it.
+    if let Some(format) = name_hint.and_then(archive_format_from_filename) {
+        packet_write_fmt(fd[1], format_args!("argument --format={}\n", b(&format)));
+    }
+    for arg in args.iter().skip(1) {
+        packet_write_fmt(fd[1], format_args!("argument {}\n", b(arg)));
+    }
+    packet_flush(fd[1]);
+
+    let mut reader = PacketReader::new(fd[0], None, PACKET_READ_CHOMP_NEWLINE | PACKET_READ_DIE_ON_ERR_PACKET);
+    if reader.read() != PacketReadStatus::Normal {
+        die!("git archive: expected ACK/NAK, got a flush packet");
+    }
+    let line = c_str(reader.line().unwrap_or_default());
+    if line != b"ACK" {
+        if let Some(reason) = line.strip_prefix(b"NACK ") {
+            die!("git archive: NACK {}", b(reason));
+        }
+        die!("git archive: protocol error");
+    }
+    if reader.read() != PacketReadStatus::Flush {
+        die!("git archive: expected a flush");
+    }
+
+    // Now, start reading from fd[0] and spit it out to stdout
+    let received = recv_sideband("archive", fd[0], 1);
+    let disconnected = transport.disconnect();
+    i32::from(received != SidebandType::Flush || disconnected != 0)
 }
 
 const PARSE_OPT_KEEP_ALL: u32 =
@@ -44,8 +85,8 @@ pub fn cmd_archive(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: 
     if let Some(output) = &output {
         create_output_file(output);
     }
-    if remote.borrow().is_some() {
-        return run_remote_archiver();
+    if let Some(remote) = remote.take() {
+        return run_remote_archiver(&args, &remote, &exec.take().unwrap_or_default(), output.as_deref());
     }
     write_archive(args, prefix, repo, output.as_deref(), false)
 }

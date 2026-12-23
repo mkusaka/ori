@@ -137,8 +137,38 @@ printf '0009' | git upload-archive .
 printf zzzz | git upload-archive .
 git upload-archive . </dev/null
 git archive subst
-git archive subst:
+git archive --mtime=2020-01-01T00:00:00 subst:
 git archive --format=zip subst >z.zip; unzip -p z.zip; rm z.zip
 git archive subst crlf | tar xOf -
 git -c core.abbrev=12 -c log.date=iso archive subst subst | tar xOf -
 git -c i18n.logOutputEncoding=latin1 archive --prefix=p/ subst subst | tar xOf -
+git archive --remote=../bare.git HEAD | git get-tar-commit-id
+git archive --remote=../bare.git --prefix=p/ HEAD dir | tar tf -
+git archive --remote=../bare.git HEAD | shasum
+git archive --remote=../bare.git -o ../o.zip HEAD && shasum ../o.zip; rm -f ../o.zip
+git archive --remote=../bare.git -o ../o.tgz HEAD && gzip -dc <../o.tgz | shasum; rm -f ../o.tgz
+git archive --remote=../bare.git -o ../o.zip --format=tar HEAD && shasum ../o.zip; rm -f ../o.zip
+git archive --remote=../bare.git --list
+(git archive --remote=../bare.git --format=none HEAD; echo $?) 2>&1 | sort
+git archive --remote=../bare.git -v HEAD dir >/dev/null
+git archive --remote=../bare.git HEAD:dir | tar tf -
+(git archive --remote=../bare.git $(git rev-parse HEAD); echo $?) 2>&1 | sort
+(git archive --remote=../bare.git nothing; echo $?) 2>&1 | sort
+(git archive --remote=../bare.git HEAD nothing; echo $?) 2>&1 | sort
+(git archive --remote=../bare.git; echo $?) 2>&1 | sort
+(git archive --remote=../none.git HEAD; echo $?) 2>&1 | sort
+git archive --remote=../bare.git --exec=nothing HEAD
+git archive --remote=../bare.git --exec='printf 0008NAK' HEAD
+git archive --remote=../bare.git --exec='printf 000eNACK no way; true' HEAD
+git archive --remote=../bare.git --exec='printf 0008ACK0008ACK; true' HEAD
+git archive --remote=../bare.git --exec='printf 0000; true' HEAD
+git archive --remote=../bare.git --exec='printf "0011ERR go away\n"; true' HEAD
+git archive --remote=../bare.git --exec='printf "0008ACK0000\060\060\060\070\002err0009\001data\060\060\060\060"; true' HEAD
+git archive --remote=../bare.git --exec='printf "0008ACK0000\060\060\060\070\003err"; true' HEAD
+git archive --remote=../bare.git --exec='printf "0008ACK0000\060\060\060\071\001data\060\060\060\060"; exit 3; true' HEAD
+git archive --remote=../bare.git --exec='printf "0008ACK0000\060\060\060\071\001data"; true' HEAD
+known: git archive --remote=
+(git archive --remote=nowhere HEAD; echo $?) 2>&1 | sort
+git -c remote.up.url=../bare.git archive --remote=up HEAD | git get-tar-commit-id
+git -c remote.up.url=../bare.git -c remote.up.uploadarchive=nothing archive --remote=up HEAD
+GIT_ALLOW_PROTOCOL=https git archive --remote=../bare.git HEAD

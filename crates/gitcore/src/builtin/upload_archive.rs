@@ -6,8 +6,8 @@ use crate::pkt_line::{LARGE_PACKET_MAX, packet_flush, packet_read_line, packet_w
 use crate::repository::{Repository, the_repository};
 use crate::run_command::{ChildProcess, finish_command, start_command};
 use crate::setup::enter_repo;
+use crate::sideband::send_sideband;
 use crate::usage::{b, errno, show_usage_if_asked, strerror};
-use crate::write_or_die::write_or_die;
 
 const USAGE: &str = "git upload-archive <repository>";
 
@@ -44,18 +44,8 @@ pub fn cmd_upload_archive_writer(
     write_archive(sent_argv, prefix, Some(the_repository()), None, true)
 }
 
-/// `send_sideband()`; private until sideband.c is ported.
-fn send_sideband(fd: i32, band: u8, data: &[u8]) {
-    for chunk in data.chunks(LARGE_PACKET_MAX - 5) {
-        let mut packet = format!("{:04x}", chunk.len() + 5).into_bytes();
-        packet.push(band);
-        packet.extend_from_slice(chunk);
-        write_or_die(fd, &packet);
-    }
-}
-
 fn error_clnt(msg: &str) -> ! {
-    send_sideband(1, 3, msg.as_bytes());
+    send_sideband(1, Some(3), msg.as_bytes(), LARGE_PACKET_MAX);
     die!("sent error to the client: {}", msg);
 }
 
@@ -70,7 +60,7 @@ fn process_input(child_fd: i32, band: u8) -> isize {
         }
         return sz;
     }
-    send_sideband(1, band, &buf[..sz as usize]);
+    send_sideband(1, Some(band), &buf[..sz as usize], LARGE_PACKET_MAX);
     sz
 }
 
