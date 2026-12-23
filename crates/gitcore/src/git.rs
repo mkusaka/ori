@@ -4,12 +4,12 @@ use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
     apply, branch, cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker, column, commit,
     commit_graph, commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon,
-    credential_store, diff, diff_files, diff_index, diff_tree, for_each_ref, fsck, fsmonitor_daemon, get_tar_commit_id,
-    grep, hash_object, hook, index_pack, init_db, interpret_trailers, log, ls_files, ls_tree, mailinfo, mailsplit,
-    merge_base, mktag, mktree, multi_pack_index, name_rev, notes, pack_objects, pack_redundant, pack_refs, patch_id,
-    prune, prune_packed, read_tree, receive_pack, reflog, refs, replace, rev_list, rev_parse, shortlog, show_index,
-    show_ref, stripspace, symbolic_ref, tag, unpack_file, unpack_objects, update_index, update_ref, update_server_info,
-    upload_pack, url_parse, var, verify_commit, verify_pack, verify_tag, write_tree,
+    credential_store, describe, diff, diff_files, diff_index, diff_tree, for_each_ref, fsck, fsmonitor_daemon,
+    get_tar_commit_id, grep, hash_object, hook, index_pack, init_db, interpret_trailers, log, ls_files, ls_tree,
+    mailinfo, mailsplit, merge_base, mktag, mktree, multi_pack_index, name_rev, notes, pack_objects, pack_redundant,
+    pack_refs, patch_id, prune, prune_packed, read_tree, receive_pack, reflog, refs, replace, rev_list, rev_parse,
+    shortlog, show_index, show_ref, stripspace, symbolic_ref, tag, unpack_file, unpack_objects, update_index,
+    update_ref, update_server_info, upload_pack, url_parse, var, verify_commit, verify_pack, verify_tag, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -424,7 +424,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("credential-cache", Some(credential_cache::cmd_credential_cache), 0),
     cmd("credential-cache--daemon", Some(credential_cache_daemon::cmd_credential_cache_daemon), 0),
     cmd("credential-store", Some(credential_store::cmd_credential_store), 0),
-    cmd("describe", None, RUN_SETUP),
+    cmd("describe", Some(describe::cmd_describe), RUN_SETUP),
     cmd("diagnose", None, RUN_SETUP_GENTLY),
     cmd("diff", Some(diff::cmd_diff), NO_PARSEOPT),
     cmd("diff-files", Some(diff_files::cmd_diff_files), RUN_SETUP | NEED_WORK_TREE | NO_PARSEOPT),

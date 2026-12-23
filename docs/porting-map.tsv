@@ -368,3 +368,4 @@ builtin/rev-list.c	gitcore::builtin::rev_list	ported
 upload-pack.c	gitcore::upload_pack	ported
 builtin/upload-pack.c	gitcore::builtin::upload_pack	ported
 builtin/receive-pack.c	gitcore::builtin::receive_pack	ported (receive.autogc waits for builtin/gc.c)
+builtin/describe.c	gitcore::builtin::describe	ported

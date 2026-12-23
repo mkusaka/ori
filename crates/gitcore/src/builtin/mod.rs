@@ -17,6 +17,7 @@ pub mod credential;
 pub mod credential_cache;
 pub mod credential_cache_daemon;
 pub mod credential_store;
+pub mod describe;
 pub mod diff;
 pub mod diff_files;
 pub mod diff_index;
