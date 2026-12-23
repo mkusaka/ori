@@ -246,6 +246,12 @@ def observer(directory):
     (top / "x.c").write_text(PROGRAM)
     subprocess.run(["cc", "-w", "-Wl,-headerpad,0x1000", "-o", top / "s/bin/x", top / "x.c"], check=True)
     programs.observed(top / "s", top / "p")
+    programs.observed(top / "s", top / "q", {"x"})
+    check("leaves programs out", (top / "p/bin/x").exists() and not (top / "q/bin/x").exists())
+    sides = {side: {"programs": dict.fromkeys(f"libexec/git-core/git-{name}" for name in names)}
+             for side, names in (("upstream", "a gui p4 svn"), ("ori", "a pickaxe")) for names in [names.split()]}
+    check("finds programs of one side only", programs.one_sided({**sides, "left out": ["git-gui", "git-svn"]}) ==
+          {"upstream": ["libexec/git-core/git-p4"], "ori": ["libexec/git-core/git-pickaxe"]})
     log = top / "log"
 
     def observe(how, given=b"out\n", **more):
