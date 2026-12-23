@@ -341,6 +341,8 @@ fn process_ref_v2(
         if let Some(Some(target)) = symref_target(field) {
             *ref_.symref.borrow_mut() = Some(target);
         }
+        // As in C, what follows "symref-target:" is looked at as well.
+        let field = field.strip_prefix(b"symref-target:").unwrap_or(field);
         if let Some(peeled) = field.strip_prefix(b"peeled:") {
             let Some(oid) = parse_oid(peeled) else { return false };
             let peeled = alloc_ref([name, b"^{}"].concat());

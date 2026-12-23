@@ -23,7 +23,9 @@ use crate::wrapper::*;
 use crate::{environment, trace2};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fmt;
+use std::os::unix::ffi::OsStrExt;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -439,7 +441,7 @@ pub fn git_config_push_env(spec: &[u8]) {
     if env_name.is_empty() {
         die!("missing environment variable name for configuration '{}'", b(key));
     }
-    let value = std::str::from_utf8(env_name).ok().and_then(getenv);
+    let value = getenv(OsStr::from_bytes(env_name));
     let Some(value) = value else {
         die!("missing environment variable '{}' for configuration '{}'", b(env_name), b(key));
     };
@@ -729,7 +731,7 @@ impl ConfigSource<'_> {
         // C strings end at the first NUL.
         let cut = |v: &[u8]| v.iter().position(|&c| c == 0).unwrap_or(v.len());
         let value = has_value.then(|| &self.value[..cut(&self.value)]);
-        let ret = f(&self.var, value, kvi);
+        let ret = f(&self.var[..cut(&self.var)], value, kvi);
         if ret >= 0 {
             self.linenr += 1;
         }
@@ -1138,8 +1140,9 @@ pub fn git_config_perm(var: &[u8], value: Option<&[u8]>) -> i32 {
 // Reading the usual files.
 
 pub fn git_system_config() -> Vec<u8> {
-    let path = getenv("GIT_CONFIG_SYSTEM").unwrap_or_else(|| system_path(b"etc/gitconfig"));
-    normalize_path(&path).unwrap_or(path)
+    let mut path = getenv("GIT_CONFIG_SYSTEM").unwrap_or_else(|| system_path(b"etc/gitconfig"));
+    normalize_path_in_place(&mut path);
+    path
 }
 
 /// The user's and the XDG configuration file.

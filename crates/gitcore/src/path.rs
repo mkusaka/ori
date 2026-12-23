@@ -135,65 +135,80 @@ pub fn remove_leading_path(path: &[u8], prefix: Option<&[u8]>) -> Vec<u8> {
     if j == path.len() { b".".to_vec() } else { path[j..].to_vec() }
 }
 
-/// `normalize_path_copy_len()`: purely textual normalization. `None` if a
-/// `..` would climb above the start. `prefix_len` shrinks when `..` eats into
-/// the already normalized prefix.
-pub fn normalize_path_len(src: &[u8], mut prefix_len: Option<&mut usize>) -> Option<Vec<u8>> {
-    let root = offset_1st_component(src);
-    let mut dst = src[..root].to_vec();
-    let skip = |mut i: usize| {
-        while is_dir_sep(at(src, i)) {
+/// `normalize_path_copy_len()` with the same source and destination: purely
+/// textual normalization. `false` if a `..` would climb above the start, with
+/// the path as far as it was overwritten. `prefix_len` shrinks when `..` eats
+/// into the already normalized prefix.
+fn normalize_path_copy_len(path: &mut Vec<u8>, mut prefix_len: Option<&mut usize>) -> bool {
+    let skip = |path: &[u8], mut i: usize| {
+        while is_dir_sep(at(path, i)) {
             i += 1;
         }
         i
     };
-    let mut i = skip(root);
+    let root = offset_1st_component(path);
+    // The bytes before `dst` are written; it never passes `i`, where they are read.
+    let mut dst = root;
+    let mut i = skip(path, root);
     loop {
         let mut up_one = false;
-        if at(src, i) == b'.' {
-            if i + 1 >= src.len() {
+        if at(path, i) == b'.' {
+            if i + 1 >= path.len() {
                 i += 1;
-            } else if is_dir_sep(src[i + 1]) {
-                i = skip(i + 2);
+            } else if is_dir_sep(path[i + 1]) {
+                i = skip(path, i + 2);
                 continue;
-            } else if src[i + 1] == b'.' {
-                if i + 2 >= src.len() {
+            } else if path[i + 1] == b'.' {
+                if i + 2 >= path.len() {
                     i += 2;
                     up_one = true;
-                } else if is_dir_sep(src[i + 2]) {
-                    i = skip(i + 3);
+                } else if is_dir_sep(path[i + 2]) {
+                    i = skip(path, i + 3);
                     up_one = true;
                 }
             }
         }
         if !up_one {
-            while i < src.len() && !is_dir_sep(src[i]) {
-                dst.push(src[i]);
+            while i < path.len() && !is_dir_sep(path[i]) {
+                path[dst] = path[i];
+                dst += 1;
                 i += 1;
             }
-            if i >= src.len() {
-                return Some(dst);
+            if i >= path.len() {
+                path.truncate(dst);
+                return true;
             }
-            dst.push(b'/');
-            i = skip(i);
+            path[dst] = b'/';
+            dst += 1;
+            i = skip(path, i);
             continue;
         }
-        // Strip the last component; dst[root..] is empty or ends with '/'.
-        if dst.len() <= root + 1 {
-            return None;
+        // Strip the last component; path[root..dst] is empty or ends with '/'.
+        if dst <= root + 1 {
+            return false;
         }
-        dst.pop();
-        while dst.len() > root && dst.last() != Some(&b'/') {
-            dst.pop();
+        dst -= 1;
+        while dst > root && path[dst - 1] != b'/' {
+            dst -= 1;
         }
         if let Some(p) = prefix_len.as_deref_mut() {
-            *p = (*p).min(dst.len() - root);
+            *p = (*p).min(dst - root);
         }
     }
 }
 
+pub fn normalize_path_len(src: &[u8], prefix_len: Option<&mut usize>) -> Option<Vec<u8>> {
+    let mut path = src.to_vec();
+    normalize_path_copy_len(&mut path, prefix_len).then_some(path)
+}
+
 pub fn normalize_path(src: &[u8]) -> Option<Vec<u8>> {
     normalize_path_len(src, None)
+}
+
+/// For the callers that go on with whatever is in the buffer after a failure.
+pub fn normalize_path_in_place(path: &mut Vec<u8>) {
+    normalize_path_copy_len(path, None);
 }
 
 /// `longest_ancestor_length()`: `None` if no prefix is an ancestor.

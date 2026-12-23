@@ -464,7 +464,8 @@ pub fn checkout_entry_ca(
                 if lstat(ce.name()).is_none() {
                     die!("could not stat file '{}'", b(ce.name()));
                 }
-                if !is_dir {
+                // As upstream, this leaves sockets and block devices alone, too.
+                if u32::from(st.st_mode) & S_IFDIR == 0 {
                     unlink_or_warn(ce.name());
                 }
                 (None, 0)

@@ -39,6 +39,11 @@ impl<'a> RecordIterator<'a> {
         RecordIterator::new(EmptyIterator)
     }
 
+    /// An iterator that could not be initialized.
+    pub fn failed(err: Error) -> RecordIterator<'a> {
+        RecordIterator::new(FailedIterator(err))
+    }
+
     pub fn seek(&mut self, want: &Record) -> Result<bool> {
         self.0.seek(want)
     }
@@ -87,6 +92,18 @@ impl<'a> RecordIterator<'a> {
 }
 
 struct EmptyIterator;
+
+struct FailedIterator(Error);
+
+impl IterOps for FailedIterator {
+    fn seek(&mut self, _want: &Record) -> Result<bool> {
+        Err(self.0)
+    }
+
+    fn next(&mut self, _rec: &mut Record) -> Result<bool> {
+        Err(self.0)
+    }
+}
 
 impl IterOps for EmptyIterator {
     fn seek(&mut self, _want: &Record) -> Result<bool> {
