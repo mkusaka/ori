@@ -1,0 +1,21 @@
+set -e
+. "$CASES/push.setup"
+git config maintenance.auto false
+mkdir -p d; printf 'a b\nFoo\nbar\nab\n' >d/T; echo t >d/t.c; echo 'x	y' >d/tab; git add .; git commit -q -m d
+printf 'aa b\nFoo\nbar 2\nab\n' >d/T; git commit -q -a -m d2 --author='Other <o@example.com>'
+git clone -q ../up ../clone; git -C ../clone config maintenance.auto false
+git -C ../clone commit -q --allow-empty -m theirs; git -C ../clone push -q origin main
+echo wip >>d/T
+cat >../ssh <<'S'
+#!/bin/sh
+echo "ssh: $*" >&2
+while [ $# -gt 1 ]; do shift; done
+exec sh -c "$1"
+S
+cat >../editor <<'S'
+#!/bin/sh
+echo edited >"$1"
+S
+printf '#!/bin/sh\necho "$0 $*" | sed "s,.*/,,;s, /[^ ]*, FILE,g" >&2; cat >/dev/null; exit 1\n' >../sign
+printf '#!/bin/sh\necho "proxy $*" >&2; exec git daemon --inetd --export-all --base-path=..\n' >../proxy
+chmod +x ../ssh ../editor ../sign ../proxy

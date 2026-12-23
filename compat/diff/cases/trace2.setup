@@ -1,0 +1,22 @@
+set -e
+. "$CASES/push.setup"
+git config maintenance.auto false
+git -C ../up config maintenance.auto false
+git config index.threads 1
+git config pack.threads 1
+mkdir -p dir/sub; seq 1 50 >dir/sub/numbers; cp dir/sub/numbers dir/other; echo '*.o' >.gitignore
+git add .; git commit -q -m dirs
+git checkout -q -b moved; git mv dir new; echo 51 >>new/other; git commit -q -a -m move
+git checkout -q main; echo 0 >>dir/sub/numbers; echo n >dir/n; git add .; git commit -q -m change
+echo left >x.o; echo untracked >dir/u
+# Everything but times, places in the source and the names of processes.
+cat >../t <<'S'
+rm -f ../ev
+GIT_TRACE2_EVENT=$PWD/../ev git "$@"
+r=$?
+echo "status $r"
+# One process after the other.
+awk -F'"' '{ print $8 "\t" $0 }' ../ev | sort -s -k1,1 | cut -f2- |
+sed -E 's,"argv":\["[^"]*/git(-sh[^"]*)?","argv":["git\1",; s/"(sid|time|file|parent-sid|client-sid|server-sid|exe)":"[^"]*",?//g; s/"(line|repo|t_abs|t_rel|pid|t_total|t_min|t_max|self|total|min|max)":[0-9.]+,?//g; /"(version|cmd_ancestry|def_repo|exec|exec_result)"/d; /"key":"[a-z]*-sid"/s/"value".*//; s/(tmp-|stash\.)[0-9]+/\1<pid>/g; s/(sharedindex_|ref-tips_|tmp_[a-z]*_)[A-Za-z0-9]{6}/\1<random>/g; s/(--keep=fetch-pack )[^"]*/\1<pid>/g; s/,"fmt":.*/}/'
+rm -f ../ev
+S

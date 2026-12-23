@@ -323,13 +323,16 @@ impl Easy {
         unsafe { curl_easy_setopt(self.handle(), option, p) };
     }
 
+    // libcurl refuses to tell something about NULL, which is what is left of a
+    // slot whose handle was cleaned up because of http.minSessions.
+
     pub fn getinfo_long(self, info: CURLINFO) -> Result<c_long, CURLcode> {
         if info & CURLINFO_TYPEMASK != CURLINFO_LONG {
             BUG!("curl info {} is not a number", info);
         }
         let mut value: c_long = 0;
         // SAFETY: infos of this type store a long.
-        match unsafe { curl_easy_getinfo(self.handle(), info, &mut value as *mut c_long) } {
+        match unsafe { curl_easy_getinfo(self.0, info, &mut value as *mut c_long) } {
             CURLE_OK => Ok(value),
             err => Err(err),
         }
@@ -339,7 +342,7 @@ impl Easy {
     pub fn getinfo_retry_after(self) -> Option<i64> {
         let mut value: i64 = 0;
         // SAFETY: this info stores a curl_off_t; older versions refuse it.
-        let ret = unsafe { curl_easy_getinfo(self.handle(), CURLINFO_RETRY_AFTER, &mut value as *mut i64) };
+        let ret = unsafe { curl_easy_getinfo(self.0, CURLINFO_RETRY_AFTER, &mut value as *mut i64) };
         (ret == CURLE_OK).then_some(value)
     }
 
@@ -349,7 +352,7 @@ impl Easy {
         }
         let mut value: *const c_char = null();
         // SAFETY: infos of this type store a pointer to a string.
-        let ret = unsafe { curl_easy_getinfo(self.handle(), info, &mut value as *mut *const c_char) };
+        let ret = unsafe { curl_easy_getinfo(self.0, info, &mut value as *mut *const c_char) };
         if ret == CURLE_OK { copy(value) } else { None }
     }
 

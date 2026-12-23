@@ -435,22 +435,25 @@ impl Packer {
             self.prepare_deltas();
         }
     }
-
-    fn add_extra_kept_packs(&mut self) {
-        let names = &self.opt.keep_pack_list;
-        if names.is_empty() {
-            return;
-        }
-        for p in repo_packs(self.r) {
-            if p.pack_local.get() && names.iter().any(|name| fspathcmp(p.basename(), &name.string).is_eq()) {
-                p.pack_keep_in_core.set(true);
-                self.ignore_packed_keep_in_core = true;
-            }
-        }
-    }
 }
 
 impl Options {
+    /// Returns `ignore_packed_keep_in_core`.
+    fn add_extra_kept_packs(&self, r: &'static Repository) -> bool {
+        let names = &self.keep_pack_list;
+        let mut found = false;
+        if names.is_empty() {
+            return found;
+        }
+        for p in repo_packs(r) {
+            if p.pack_local.get() && names.iter().any(|name| fspathcmp(p.basename(), &name.string).is_eq()) {
+                p.pack_keep_in_core.set(true);
+                found = true;
+            }
+        }
+        found
+    }
+
     /// Check whether the name_hash_version chosen by user input is appropriate,
     /// and also validate whether it is compatible with other features.
     fn validate_name_hash_version(&mut self) {
@@ -965,7 +968,17 @@ pub fn cmd_pack_objects(
         opt.progress = 2;
     }
 
-    // C prepares this when the region of trace2 has been entered.
+    let ignore_packed_keep_in_core = opt.add_extra_kept_packs(r);
+    if opt.ignore_packed_keep_on_disk {
+        // no keep-able packs found?
+        opt.ignore_packed_keep_on_disk = repo_packs(r).iter().any(|p| p.pack_local.get() && p.pack_keep.get());
+    }
+    // unlike ignore_packed_keep_on_disk above, we do not
+    // want to unset "local" based on looking at packs, as
+    // it also covers non-local objects
+    let have_non_local_packs = opt.local && repo_packs(r).iter().any(|p| !p.pack_local.get());
+
+    trace2::region_enter("pack-objects", "enumerate-objects", Some(r));
     let mut p = Packer {
         r,
         opt,
@@ -973,10 +986,10 @@ pub fn cmd_pack_objects(
         to_pack: PackingData::new(r),
         path_walk,
         use_bitmap_index,
-        ignore_packed_keep_in_core: false,
+        ignore_packed_keep_in_core,
         ignore_packed_keep_in_core_open: false,
         ignore_packed_keep_in_core_has_cruft: false,
-        have_non_local_packs: false,
+        have_non_local_packs,
         progress: Rc::default(),
         nr_result: 0,
         nr_seen: 0,
@@ -999,20 +1012,6 @@ pub fn cmd_pack_objects(
         reused: 0,
         reused_delta: 0,
     };
-
-    p.add_extra_kept_packs();
-    if p.opt.ignore_packed_keep_on_disk {
-        // no keep-able packs found?
-        p.opt.ignore_packed_keep_on_disk = repo_packs(r).iter().any(|p| p.pack_local.get() && p.pack_keep.get());
-    }
-    if p.opt.local {
-        // unlike ignore_packed_keep_on_disk above, we do not
-        // want to unset "local" based on looking at packs, as
-        // it also covers non-local objects
-        p.have_non_local_packs = repo_packs(r).iter().any(|p| !p.pack_local.get());
-    }
-
-    trace2::region_enter("pack-objects", "enumerate-objects", Some(r));
     if !p.opt.cruft {
         p.start_enumeration("Enumerating objects");
     }

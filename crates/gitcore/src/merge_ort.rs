@@ -3093,9 +3093,14 @@ impl Merge<'_> {
             return Some(*repo.hash_algo().empty_tree());
         }
 
+        // Preallocate plist to the desired size
+        trace2::region_enter("merge", "plist grow", Some(repo));
+        let mut plist: Vec<(Vec<u8>, usize)> = Vec::with_capacity(self.p.paths.len());
+        trace2::region_leave("merge", "plist grow", Some(repo));
+
         // Put every entry from paths into plist, then sort
         trace2::region_enter("merge", "plist copy", Some(repo));
-        let mut plist: Vec<(Vec<u8>, usize)> = self.p.paths.iter().map(|(path, &at)| (path.to_vec(), at)).collect();
+        plist.extend(self.p.paths.iter().map(|(path, &at)| (path.to_vec(), at)));
         trace2::region_leave("merge", "plist copy", Some(repo));
 
         trace2::region_enter("merge", "plist special sort", Some(repo));
