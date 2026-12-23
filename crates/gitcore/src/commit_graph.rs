@@ -529,12 +529,12 @@ pub fn read_commit_graph_one(repo: &'static Repository, dir: &[u8]) -> Option<Rc
 /// `prepare_commit_graph()`: on the first invocation, this function attempts to
 /// load the commit graph if the repository is configured to have one.
 pub fn prepare_commit_graph(r: &'static Repository) -> Option<Rc<CommitGraph>> {
+    // Early return if there is no object database or if the commit graph is
+    // disabled.
+    //
     // This must come before the "already attempted?" check below, because
     // we want to disable even an already-loaded graph file.
-    if r.commit_graph_disabled.get() {
-        return None;
-    }
-    let odb = r.objects();
+    let odb = r.objects.get().filter(|_| !r.commit_graph_disabled.get())?;
     if odb.commit_graph_attempted.replace(true) {
         return odb.commit_graph.borrow().clone();
     }

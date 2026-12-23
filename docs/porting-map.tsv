@@ -263,3 +263,9 @@ repack-filtered.c	gitcore::repack_filtered	partial (dropping promisor blobs need
 repack-geometry.c	gitcore::repack_geometry	ported
 repack-midx.c	gitcore::repack_midx	ported
 repack-promisor.c	gitcore::repack_promisor	ported
+server-info.c	gitcore::server_info	ported
+builtin/verify-pack.c	gitcore::builtin::verify_pack	ported
+builtin/multi-pack-index.c	gitcore::builtin::multi_pack_index	ported
+builtin/commit-graph.c	gitcore::builtin::commit_graph	ported
+builtin/update-server-info.c	gitcore::builtin::update_server_info	ported
+builtin/pack-redundant.c	gitcore::builtin::pack_redundant	ported

@@ -152,6 +152,7 @@ pub mod repository;
 pub mod rerere;
 pub mod resolve_undo;
 pub mod run_command;
+pub mod server_info;
 pub mod setup;
 pub mod shallow;
 pub mod sigchain;
