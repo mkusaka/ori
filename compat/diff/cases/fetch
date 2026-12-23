@@ -99,7 +99,8 @@ git fetch --multiple
 git fetch --multiple none
 git fetch both
 git fetch both main
-git fetch -j2 --multiple origin second 2>/dev/null; sort -o .git/FETCH_HEAD .git/FETCH_HEAD; git for-each-ref; rm -rf .git/reftable
+# Without tags: which of the two follows one depends on time.
+git fetch -j2 --multiple --no-tags origin second 2>/dev/null; sort -o .git/FETCH_HEAD .git/FETCH_HEAD; git for-each-ref; rm -rf .git/reftable
 git fetch --jobs=1 both
 git -c fetch.all=true fetch
 git -c fetch.all=true fetch --no-all
