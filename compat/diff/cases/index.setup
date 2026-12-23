@@ -1,0 +1,35 @@
+git init -q -b main .
+mkdir -p dir/sub other.d
+echo a >a; echo b >b; echo 'c d' >'c d'; printf 'caf' >"$(printf 'caf\303\251')"
+echo 1 >dir/one; echo 2 >dir/two; echo 3 >dir/sub/three; echo x >dir-x; echo y >dir0
+echo run >run.sh; chmod +x run.sh
+ln -s dir/one link
+printf 'crlf\r\nlines\r\n' >crlf.txt; printf 'mixed\r\nlines\n' >mixed.txt; printf 'lf\n' >lf.txt
+printf '*.txt text=auto\nlf.txt text eol=crlf\n*.bin -text\n' >.gitattributes
+printf '\0\1' >data.bin
+printf '*.o\n/build/\n' >.gitignore
+echo gone >gone; echo modified >modified; echo killed >killed; echo f >file-to-dir
+git init -q sub && git -C sub commit -q --allow-empty -m sub
+git init -q unborn
+find . -name .git -prune -o -type f -exec touch -t 200504071513.13 {} +
+touch -h -t 200504071513.13 link
+git add . ':!unborn' 2>/dev/null
+git commit -q -m one
+git tag one
+echo B >b; echo two >dir/new; touch -t 200504071514.13 b dir/new; git add b dir/new; git commit -q -m two
+# conflicts
+O=$(echo base | git hash-object -w --stdin) A=$(echo ours | git hash-object -w --stdin) B=$(echo theirs | git hash-object -w --stdin)
+printf '0 %s 0\tconflict\n100644 %s 1\tconflict\n100644 %s 2\tconflict\n100755 %s 3\tconflict\n' $O $O $A $B | git update-index --index-info
+printf '100644 %s 1\tdeleted-by-us\n100644 %s 3\tdeleted-by-us\n' $O $B | git update-index --index-info
+echo resolved >conflict; echo A >resolved
+printf '100644 %s 1\tresolved\n100644 %s 2\tresolved\n100644 %s 3\tresolved\n' $O $A $B | git update-index --index-info
+git update-index --add resolved
+git update-index --skip-worktree dir/two; git update-index --assume-unchanged dir/one
+git add -N lf.txt; echo ita >ita; git add -N ita
+rm gone; echo changed >modified; rm killed; mkdir killed; echo k >killed/k
+rm file-to-dir; mkdir -p file-to-dir/x; echo f >file-to-dir/x/f
+echo o >x.o; mkdir build; echo b >build/b; echo u >untracked; echo u >dir/untracked; mkdir -p empty/dir other.d/deep; echo d >other.d/deep/f
+echo "O=$O A=$A B=$B H=$(git rev-parse HEAD)" >../ids
+cat >../dump <<'EOF'
+git ls-files --stage -t --sparse --resolve-undo; git ls-files -v; git ls-files -f; git ls-files --debug | grep flags
+EOF

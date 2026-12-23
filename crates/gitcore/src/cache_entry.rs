@@ -13,7 +13,7 @@
 //! Handles are not `Send`; see [`SendEntries`] and [`EntryNames`] for threads.
 
 use crate::hash::ObjectId;
-use crate::object::{S_IFMT, S_IFREG, create_ce_mode, s_isgitlink, s_issparsedir};
+use crate::object::{S_IFLNK, S_IFMT, S_IFREG, create_ce_mode, s_isdir, s_isgitlink, s_issparsedir};
 use crate::statinfo::StatData;
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::cell::Cell;
@@ -53,6 +53,15 @@ pub const CE_EXTENDED_FLAGS: u32 = CE_INTENT_TO_ADD | CE_SKIP_WORKTREE;
 /// `create_ce_flags()`
 pub fn create_ce_flags(stage: u32) -> u32 {
     stage << CE_STAGESHIFT
+}
+
+pub fn ce_to_dtype(ce: &CacheEntry) -> u8 {
+    match ce.mode() & S_IFMT {
+        S_IFREG => libc::DT_REG,
+        S_IFLNK => libc::DT_LNK,
+        mode if s_isdir(mode) || s_isgitlink(mode) => libc::DT_DIR,
+        _ => libc::DT_UNKNOWN,
+    }
 }
 
 /// `struct cache_entry`. The name never changes.

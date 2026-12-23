@@ -4,9 +4,9 @@ use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
     check_ref_format, checkout_index, checkout_worker, column, config, credential, credential_cache,
     credential_cache_daemon, credential_store, diff, diff_files, diff_index, diff_tree, fsmonitor_daemon,
-    get_tar_commit_id, grep, hook, init_db, interpret_trailers, log, mailinfo, mailsplit, pack_refs, prune_packed,
-    read_tree, reflog, refs, shortlog, show_index, show_ref, stripspace, symbolic_ref, update_ref, url_parse,
-    write_tree,
+    get_tar_commit_id, grep, hook, init_db, interpret_trailers, log, ls_files, mailinfo, mailsplit, pack_refs,
+    prune_packed, read_tree, reflog, refs, shortlog, show_index, show_ref, stripspace, symbolic_ref, update_index,
+    update_ref, url_parse, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -454,7 +454,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("interpret-trailers", Some(interpret_trailers::cmd_interpret_trailers), RUN_SETUP_GENTLY),
     cmd("last-modified", None, RUN_SETUP),
     cmd("log", Some(log::cmd_log), RUN_SETUP),
-    cmd("ls-files", None, RUN_SETUP),
+    cmd("ls-files", Some(ls_files::cmd_ls_files), RUN_SETUP),
     cmd("ls-remote", None, RUN_SETUP_GENTLY),
     cmd("ls-tree", None, RUN_SETUP),
     cmd("mailinfo", Some(mailinfo::cmd_mailinfo), RUN_SETUP_GENTLY),
@@ -522,7 +522,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("tag", None, RUN_SETUP | DELAY_PAGER_CONFIG),
     cmd("unpack-file", None, RUN_SETUP | NO_PARSEOPT),
     cmd("unpack-objects", None, RUN_SETUP | NO_PARSEOPT),
-    cmd("update-index", None, RUN_SETUP),
+    cmd("update-index", Some(update_index::cmd_update_index), RUN_SETUP),
     cmd("update-ref", Some(update_ref::cmd_update_ref), RUN_SETUP),
     cmd("update-server-info", None, RUN_SETUP),
     cmd("upload-archive", None, NO_PARSEOPT),

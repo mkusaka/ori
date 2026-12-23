@@ -194,7 +194,7 @@ diffcore-rename.c	gitcore::diffcore_rename	ported
 diffcore-rotate.c	gitcore::diffcore_rotate	ported
 strmap.c	gitcore::strmap	ported (with the iteration order of hashmap.c)
 tree-diff.c	gitcore::tree_diff	ported
-read-cache.c	gitcore::read_cache, gitcore::read_cache::disk	partial (repo_index_has_changes and add_files_to_cache wait for diff-lib.c and submodule.c)
+read-cache.c	gitcore::read_cache, gitcore::read_cache::disk	ported
 read-cache-ll.h	gitcore::read_cache, gitcore::cache_entry	ported
 cache-tree.c	gitcore::cache_tree	ported
 split-index.c	gitcore::split_index	ported
@@ -248,13 +248,13 @@ compat/fsmonitor/fsm-darwin-gcc.h	gitcore::fsm_listen	ported
 compat/fsmonitor/fsm-listen-linux.c	gitcore::fsm_listen	ported (only type-checked, not run on Linux yet)
 compat/fsmonitor/fsm-health-darwin.c	gitcore::builtin::fsmonitor_daemon	ported
 compat/fsmonitor/fsm-health-linux.c	gitcore::builtin::fsmonitor_daemon	ported
-entry.c	gitcore::entry	ported (submodule updates wait for submodule.c)
+entry.c	gitcore::entry	ported
 entry.h	gitcore::entry	ported
 parallel-checkout.c	gitcore::parallel_checkout	ported
 parallel-checkout.h	gitcore::parallel_checkout	ported
 builtin/checkout--worker.c	gitcore::builtin::checkout_worker	ported
 builtin/checkout-index.c	gitcore::builtin::checkout_index	ported
-unpack-trees.c	gitcore::unpack_trees	ported (submodule updates wait for submodule.c)
+unpack-trees.c	gitcore::unpack_trees	ported
 unpack-trees.h	gitcore::unpack_trees	ported
 builtin/read-tree.c	gitcore::builtin::read_tree	ported
 repack.c	gitcore::repack	ported
@@ -300,3 +300,5 @@ builtin/log.c	gitcore::builtin::log	ported
 builtin/shortlog.c	gitcore::shortlog, gitcore::builtin::shortlog	ported
 range-diff.c	gitcore::range_diff	partial (show_range_diff waits for parse_git_diff_header of apply.c)
 builtin/write-tree.c	gitcore::builtin::write_tree	ported
+builtin/update-index.c	gitcore::builtin::update_index	ported
+builtin/ls-files.c	gitcore::builtin::ls_files	ported

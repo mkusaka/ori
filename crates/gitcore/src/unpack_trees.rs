@@ -6,7 +6,7 @@ use crate::attr::{GitAttrDirection, git_attr_set_direction};
 use crate::cache_entry::{
     CE_ADDED, CE_CONFLICTED, CE_FSMONITOR_VALID, CE_HASHED, CE_MATCHED, CE_NEW_SKIP_WORKTREE, CE_REMOVE,
     CE_SKIP_WORKTREE, CE_STAGEMASK, CE_UNPACKED, CE_UPDATE, CE_UPDATE_IN_BASE, CE_VALID, CE_WT_REMOVE, CacheEntry,
-    CeRef, create_ce_flags,
+    CeRef, ce_to_dtype, create_ce_flags,
 };
 use crate::cache_tree::{WRITE_TREE_REPAIR, WRITE_TREE_SILENT};
 use crate::convert::CheckoutMetadata;
@@ -14,10 +14,9 @@ use crate::dir::{
     DIR_SHOW_IGNORED, DirStruct, PatternList, PatternMatch, get_sparse_checkout_patterns,
     path_in_cone_mode_sparse_checkout, read_directory, untracked_cache_invalidate_path,
 };
-use crate::entry::pending::*;
 use crate::entry::{Checkout, checkout_entry, enable_delayed_checkout, finish_delayed_checkout, unlink_entry};
 use crate::environment::fspathcmp;
-use crate::object::{S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, create_ce_mode, s_isdir, s_isgitlink};
+use crate::object::{S_IFDIR, S_IFREG, create_ce_mode, s_isdir};
 use crate::parallel_checkout::{
     get_parallel_checkout_configs, init_parallel_checkout, pc_queue_size, run_parallel_checkout,
 };
@@ -32,6 +31,11 @@ use crate::read_cache::{
 use crate::refs::repo_resolve_gitlink_ref;
 use crate::repository::Repository;
 use crate::setup::original_cwd;
+use crate::submodule::{
+    SUBMODULE_MOVE_HEAD_DRY_RUN, SUBMODULE_MOVE_HEAD_FORCE, should_update_submodules, submodule_from_ce,
+    submodule_move_head,
+};
+use crate::submodule_config::repo_read_gitmodules;
 use crate::symlinks::{LeadingPath, check_leading_path, invalidate_lstat_cache, remove_scheduled_dirs};
 use crate::trace::performance_enter;
 use crate::trace2;
@@ -367,7 +371,14 @@ fn check_submodule_move_head(
     }
     let force = if o.reset != UnpackReset::None { SUBMODULE_MOVE_HEAD_FORCE } else { 0 };
     let flags = SUBMODULE_MOVE_HEAD_DRY_RUN | force;
-    if submodule_move_head(ce.name(), o.super_prefix.as_deref(), old_id, new_id, flags) != 0 {
+    if submodule_move_head(
+        ce.name(),
+        o.super_prefix.as_deref(),
+        old_id.map(str::as_bytes),
+        new_id.map(str::as_bytes),
+        flags,
+    ) != 0
+    {
         return add_rejected_path(o, UnpackError::WouldLoseSubmodule, ce.name());
     }
     0
@@ -384,11 +395,11 @@ fn load_gitmodules_file(istate: &IndexState, state: Option<&Checkout>) {
     let Ok(pos) = istate.name_pos(b".gitmodules") else { return };
     let ce = istate.ce(pos);
     match state {
-        None if ce.has(CE_WT_REMOVE) => repo_read_gitmodules(istate.repo),
+        None if ce.has(CE_WT_REMOVE) => repo_read_gitmodules(istate.repo, false),
         Some(state) if ce.has(CE_UPDATE) => {
-            submodule_free(istate.repo);
+            istate.repo.submodule_cache.clear();
             checkout_entry(&ce, state, None, None);
-            repo_read_gitmodules(istate.repo);
+            repo_read_gitmodules(istate.repo, false);
         }
         _ => {}
     }
@@ -1345,15 +1356,6 @@ impl ClearCeFlags<'_> {
         }
         self.display_progress(progress_nr);
         pos - start
-    }
-}
-
-fn ce_to_dtype(ce: &CacheEntry) -> u8 {
-    match ce.mode() & S_IFMT {
-        S_IFREG => libc::DT_REG,
-        S_IFLNK => libc::DT_LNK,
-        mode if s_isdir(mode) || s_isgitlink(mode) => libc::DT_DIR,
-        _ => libc::DT_UNKNOWN,
     }
 }
 
