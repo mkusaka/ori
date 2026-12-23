@@ -22,6 +22,8 @@ git checkout -q -b edge main; echo edge >edge; git add .; git commit -q -m edge;
 cat >../lib <<'X'
 export WIRE="$PWD/../server" SSH_LOG="$PWD/../ssh.log"
 W=$CASES/../wire.py
+# Compared as a file: with output on both, run.py would run everything twice.
+test -n "$IN_CASE" || { export IN_CASE=1; exec >>../stdout; }
 # git in the role of the server
 srv () { if command -v srv-git >/dev/null; then srv-git "$@"; else git "$@"; fi; }
 # Waits for the server, and shows what should not be there.
