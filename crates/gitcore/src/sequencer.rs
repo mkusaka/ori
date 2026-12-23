@@ -11,6 +11,7 @@ use crate::diff::{DIFF_DETECT_RENAME, DIFF_FORMAT_SHORTSTAT, DIFF_FORMAT_SUMMARY
 use crate::diff_lib::index_differs_from;
 use crate::dir::remove_dir_recursively;
 use crate::environment::{DEFAULT_ABBREV, comment_line_str, get_log_output_encoding};
+use crate::gettext::{Translated, translated};
 use crate::hash::ObjectId;
 use crate::hex::{get_oid_hex, parse_oid_hex};
 use crate::hook::{FeedPipe, RunHooksOpt, run_hooks_opt};
@@ -522,12 +523,12 @@ After doing this, you may fix the identity used for this commit with:
     git commit --amend --reset-author
 ";
 
-fn implicit_ident_advice() -> &'static str {
+fn implicit_ident_advice() -> Translated {
     let exists = |path: Option<Vec<u8>>| path.is_some_and(|path| file_exists(&path));
     if exists(interpolate_path(b"~/.gitconfig", false)) || exists(xdg_config_home("config")) {
-        IMPLICIT_IDENT_ADVICE_CONFIG
+        translated(IMPLICIT_IDENT_ADVICE_CONFIG)
     } else {
-        IMPLICIT_IDENT_ADVICE_NOCONFIG
+        translated(IMPLICIT_IDENT_ADVICE_NOCONFIG)
     }
 }
 
@@ -563,7 +564,7 @@ pub fn print_commit_summary(r: &'static Repository, prefix: Option<&[u8]>, oid: 
         addbuf_percentquote(&mut format, &committer_ident);
         if advice_enabled(Advice::ImplicitIdentity) {
             format.push(b'\n');
-            format.extend_from_slice(implicit_ident_advice().as_bytes());
+            format.extend_from_slice(&implicit_ident_advice().0);
         }
     }
 
@@ -584,10 +585,10 @@ pub fn print_commit_summary(r: &'static Repository, prefix: Option<&[u8]>, oid: 
         die!("unable to resolve HEAD after creating commit");
     };
     let head = match head.name.as_slice() {
-        b"HEAD" => b"detached HEAD",
-        name => name.strip_prefix(b"refs/heads/").unwrap_or(name),
+        b"HEAD" => tr!("detached HEAD"),
+        name => Translated(name.strip_prefix(b"refs/heads/").unwrap_or(name).to_vec()),
     };
-    printf!("[{}{} ", b(head), if flags & SUMMARY_INITIAL_COMMIT != 0 { " (root-commit)" } else { "" });
+    printf!("[{}{} ", head, if flags & SUMMARY_INITIAL_COMMIT != 0 { tr!(" (root-commit)") } else { tr!("") });
 
     if !rev.log_tree_commit(commit) {
         rev.always_show_header = true;
@@ -682,7 +683,7 @@ fn apply_save_autostash_oid(
     if attempt_apply {
         ret = do_stash_apply(stash_oid, labels);
         if ret == StashApplyResult::Clean {
-            eprintf!("Applied autostash.\n");
+            eprintf!(_("Applied autostash.\n"));
             return ret;
         }
     }
@@ -693,22 +694,18 @@ fn apply_save_autostash_oid(
         error!("cannot store {}", b(stash_oid));
         ret = StashApplyResult::Error;
     } else if attempt_apply && ret == StashApplyResult::Conflict {
-        eprintf!(
-            "Your local changes are stashed, however applying them\n\
+        eprintf!(_("Your local changes are stashed, however applying them\n\
              resulted in conflicts.  You can either resolve the conflicts\n\
              and then discard the stash with \"git stash drop\", or, if you\n\
              do not want to resolve them now, run \"git reset --hard\" and\n\
-             apply the local changes later by running \"git stash pop\".\n"
-        );
+             apply the local changes later by running \"git stash pop\".\n"));
     } else if attempt_apply {
         error!("could not apply autostash; your changes are safe in the stash");
         ret = StashApplyResult::Error;
     } else {
-        eprintf!(
-            "Autostash exists; creating a new stash entry.\n\
+        eprintf!(_("Autostash exists; creating a new stash entry.\n\
              Your changes are safe in the stash.\n\
-             You can run \"git stash pop\" or \"git stash drop\" at any time.\n"
-        );
+             You can run \"git stash pop\" or \"git stash drop\" at any time.\n"));
     }
     ret
 }

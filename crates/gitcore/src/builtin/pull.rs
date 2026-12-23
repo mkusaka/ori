@@ -348,28 +348,33 @@ impl Pull {
     fn die_no_merge_candidates(&self, repo: Option<&[u8]>, has_refspecs: bool) -> ! {
         let specify_branch = || {
             if self.rebases() {
-                eprintf!("Please specify which branch you want to rebase against.\n");
+                eprintf!("{}\n", tr!("Please specify which branch you want to rebase against."));
             } else {
-                eprintf!("Please specify which branch you want to merge with.\n");
+                eprintf!("{}\n", tr!("Please specify which branch you want to merge with."));
             }
-            eprintf!("See git-pull(1) for details.\n\n    git pull <remote> <branch>\n\n");
+            eprintf!("{}\n", tr!("See git-pull(1) for details."));
+            eprintf!("\n    git pull {} {}\n\n", tr!("<remote>"), tr!("<branch>"));
         };
         let curr_branch = branch_get(Some(b"HEAD"));
 
         if has_refspecs {
             if self.rebases() {
-                eprintf!("There is no candidate for rebasing against among the refs that you just fetched.\n");
+                eprintf!(
+                    "{}\n",
+                    tr!("There is no candidate for rebasing against among the refs that you just fetched.")
+                );
             } else {
-                eprintf!("There are no candidates for merging among the refs that you just fetched.\n");
+                eprintf!("{}\n", tr!("There are no candidates for merging among the refs that you just fetched."));
             }
             eprintf!(
-                "Generally this means that you provided a wildcard refspec which had no\n\
-                 matches on the remote end.\n"
+                "{}\n",
+                tr!("Generally this means that you provided a wildcard refspec which had no\n\
+                 matches on the remote end.")
             );
             exit(1);
         }
         let Some(curr_branch) = curr_branch else {
-            eprintf!("You are not currently on a branch.\n");
+            eprintf!("{}\n", tr!("You are not currently on a branch."));
             specify_branch();
             exit(1);
         };
@@ -377,16 +382,22 @@ impl Pull {
             && curr_branch.remote_name.borrow().as_deref() != Some(repo)
         {
             eprintf!(
-                "You asked to pull from the remote '{}', but did not specify\n\
+                "{}\n",
+                tr!(
+                    "You asked to pull from the remote '{}', but did not specify\n\
                  a branch. Because this is not the default configured remote\n\
-                 for your current branch, you must specify a branch on the command line.\n",
-                b(repo)
+                 for your current branch, you must specify a branch on the command line.",
+                    b(repo)
+                )
             );
         } else if let Some(merge) = curr_branch.merge.borrow().first() {
             eprintf!(
-                "Your configuration specifies to merge with the ref '{}'\n\
-                 from the remote, but no such ref was fetched.\n",
-                b(merge.src.as_deref().unwrap_or_default())
+                "{}\n",
+                tr!(
+                    "Your configuration specifies to merge with the ref '{}'\n\
+                 from the remote, but no such ref was fetched.",
+                    b(merge.src.as_deref().unwrap_or_default())
+                )
             );
         } else {
             // Name the remote if the repository only has one.
@@ -395,14 +406,17 @@ impl Pull {
                 remotes.push(remote.name);
                 0
             });
-            let remote_name = if let [remote] = remotes[..] { remote } else { b"<remote>" };
+            let placeholder = tr!("<remote>");
+            let remote_name = if let [remote] = remotes[..] { remote } else { &placeholder.0 };
 
-            eprintf!("There is no tracking information for the current branch.\n");
+            eprintf!("{}\n", tr!("There is no tracking information for the current branch."));
             specify_branch();
+            let line = tr!("If you wish to set tracking information for this branch you can do so with:");
+            eprintf!("{}\n", line);
             eprintf!(
-                "If you wish to set tracking information for this branch you can do so with:\n\n    \
-                 git branch --set-upstream-to={}/<branch> {}\n\n",
+                "\n    git branch --set-upstream-to={}/{} {}\n\n",
                 b(remote_name),
+                tr!("<branch>"),
                 b(&curr_branch.name)
             );
         }
@@ -804,7 +818,7 @@ pub fn cmd_pull(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Op
             die!("Updating an unborn branch with changes added to the index.");
         }
         if pull.autostash.get() == Some(false) {
-            require_clean_work_tree(r, "pull with rebase", Some("Please commit or stash them."), true, false);
+            require_clean_work_tree(r, tr!("pull with rebase"), Some(tr!("Please commit or stash them.")), true, false);
         }
         rebase_fork_point = get_rebase_fork_point(repo, refspec).filter(|oid| !oid.is_null());
     }

@@ -1,6 +1,7 @@
 //! Walking trees. Ported from tree-walk.c.
 
 use crate::dir::{git_fnmatch, within_depth};
+use crate::gettext::Translated;
 use crate::hash::{HashAlgo, ObjectId};
 use crate::json_writer::JsonWriter;
 use crate::object::{ObjectType, S_IFINVALID, canon_mode, parse_mode, s_isdir, s_isgitlink};
@@ -41,7 +42,7 @@ pub struct TreeDesc<'a> {
 }
 
 impl<'a> TreeDesc<'a> {
-    fn init(algo: HashAlgo, buffer: &'a [u8], flags: u32) -> Result<TreeDesc<'a>, &'static str> {
+    fn init(algo: HashAlgo, buffer: &'a [u8], flags: u32) -> Result<TreeDesc<'a>, Translated> {
         let entry = NameEntry { oid: algo.null_oid(), path: b"", mode: 0 };
         let mut desc = TreeDesc { algo, buffer, entry_size: 0, entry, flags };
         desc.decode()?;
@@ -60,22 +61,22 @@ impl<'a> TreeDesc<'a> {
     }
 
     /// `decode_tree_entry()`
-    fn decode(&mut self) -> Result<(), &'static str> {
+    fn decode(&mut self) -> Result<(), Translated> {
         let (buf, hashsz) = (self.buffer, self.algo.rawsz());
         if buf.is_empty() {
             return Ok(());
         }
         if buf.len() < hashsz + 3 || buf[buf.len() - (hashsz + 1)] != 0 {
-            return Err("too-short tree object");
+            return Err(tr!("too-short tree object"));
         }
-        let (mode, rest) = parse_mode(buf).ok_or("malformed mode in tree entry")?;
+        let (mode, rest) = parse_mode(buf).ok_or_else(|| tr!("malformed mode in tree entry"))?;
         // The check above ensures that there is a NUL which is followed by
         // enough data.
-        let len = rest.iter().position(|&c| c == 0).ok_or("too-short tree object")?;
+        let len = rest.iter().position(|&c| c == 0).ok_or_else(|| tr!("too-short tree object"))?;
         if len == 0 {
-            return Err("empty filename in tree entry");
+            return Err(tr!("empty filename in tree entry"));
         }
-        let raw_oid = rest[len + 1..].get(..hashsz).ok_or("too-short tree object")?;
+        let raw_oid = rest[len + 1..].get(..hashsz).ok_or_else(|| tr!("too-short tree object"))?;
         let mode = u32::from(mode);
         self.entry = NameEntry {
             oid: ObjectId::from_raw(raw_oid, self.algo),
@@ -101,7 +102,7 @@ impl<'a> TreeDesc<'a> {
         self.buffer
     }
 
-    fn advance(&mut self) -> Result<(), &'static str> {
+    fn advance(&mut self) -> Result<(), Translated> {
         self.buffer = &self.buffer[self.entry_size..];
         self.decode()
     }
@@ -113,12 +114,12 @@ impl<'a> TreeDesc<'a> {
 
     /// `update_tree_entry_gently()`: false after an error, which ends the walk.
     pub fn update_gently(&mut self) -> bool {
-        let res = self.advance();
-        if let Err(err) = res {
+        if let Err(err) = self.advance() {
             error!("{}", err);
             self.buffer = &[];
+            return false;
         }
-        res.is_ok()
+        true
     }
 
     /// `tree_entry()`: returns the current entry and walks to the next one.
@@ -886,13 +887,13 @@ mod tests {
         let raw = TreeDesc::new_gently(HashAlgo::Sha1, &data, TREE_DESC_RAW_MODES).unwrap();
         assert_eq!(raw.entry().unwrap().mode, 0o100664);
 
-        let bad = |data: &[u8]| TreeDesc::init(HashAlgo::Sha1, data, 0).err();
-        assert_eq!(bad(b""), None);
-        assert_eq!(bad(&data[..20]), Some("too-short tree object"));
-        assert_eq!(bad(&data[..data.len() - 1]), Some("too-short tree object"));
-        assert_eq!(bad(&data[1..]), None);
-        assert_eq!(bad(&data[6..]), Some("malformed mode in tree entry"));
-        assert_eq!(bad(&tree(&[("", S_IFREG)])), Some("empty filename in tree entry"));
+        let bad = |data: &[u8]| TreeDesc::init(HashAlgo::Sha1, data, 0).map_or_else(|err| err.0, |_| Vec::new());
+        assert_eq!(bad(b""), b"");
+        assert_eq!(bad(&data[..20]), b"too-short tree object");
+        assert_eq!(bad(&data[..data.len() - 1]), b"too-short tree object");
+        assert_eq!(bad(&data[1..]), b"");
+        assert_eq!(bad(&data[6..]), b"malformed mode in tree entry");
+        assert_eq!(bad(&tree(&[("", S_IFREG)])), b"empty filename in tree entry");
         let mut second_is_bad = tree(&[("a", S_IFREG)]);
         second_is_bad.extend_from_slice(b"x");
         assert!(TreeDesc::new_gently(HashAlgo::Sha1, &second_is_bad, 0).is_none());

@@ -477,9 +477,10 @@ pub fn pathspec_magic_names(magic: u32, out: &mut Vec<u8>) {
         if !out.is_empty() {
             out.extend_from_slice(b", ");
         }
-        addf!(*out, "'{}'", b(m.name));
         if m.mnemonic != 0 {
-            addf!(*out, " (mnemonic: '{}')", m.mnemonic as char);
+            addf!(*out, _("'{}' (mnemonic: '{}')"), b(m.name), m.mnemonic as char);
+        } else {
+            addf!(*out, "'{}'", b(m.name));
         }
     }
 }

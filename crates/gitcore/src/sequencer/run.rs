@@ -85,11 +85,22 @@ fn create_seq_dir(r: &'static Repository) -> i32 {
     let advise_skip = refs.ref_exists(b"REVERT_HEAD") || refs.ref_exists(b"CHERRY_PICK_HEAD");
 
     if let Some(action) = sequencer_get_last_command(r) {
-        let name = action.name();
-        error!("{} is already in progress", name);
-        if advice_enabled(Advice::SequencerInUse) {
-            let skip = if advise_skip { "--skip | " } else { "" };
-            advise!("try \"git {} (--continue | {}--abort | --quit)\"", name, skip);
+        let skip = if advise_skip { "--skip | " } else { "" };
+        let advise = advice_enabled(Advice::SequencerInUse);
+        match action {
+            ReplayAction::Revert => {
+                error!("revert is already in progress");
+                if advise {
+                    advise!("try \"git revert (--continue | {}--abort | --quit)\"", skip);
+                }
+            }
+            ReplayAction::Pick => {
+                error!("cherry-pick is already in progress");
+                if advise {
+                    advise!("try \"git cherry-pick (--continue | {}--abort | --quit)\"", skip);
+                }
+            }
+            ReplayAction::InteractiveRebase => BUG!("unexpected action in create_seq_dir"),
         }
         return -1;
     }
@@ -167,7 +178,7 @@ pub fn sequencer_rollback(r: &'static Repository, opts: &ReplayOpts) -> i32 {
     };
     let mut buf = Vec::new();
     if !getdelim(&mut buf, &mut f, b'\n') {
-        let reason = if f.error() { strerror(errno()) } else { "unexpected end of file".into() };
+        let reason = if f.error() { Translated(strerror(errno()).into()) } else { tr!("unexpected end of file") };
         error!("cannot read '{}': {}", b(&path), reason);
         return -1;
     }
@@ -222,7 +233,10 @@ pub fn sequencer_skip(r: &'static Repository, opts: &mut ReplayOpts) -> i32 {
     if !get_main_ref_store(r).ref_exists(head) {
         let name = opts.action.name();
         if action != Some(opts.action) {
-            return error!("no {} in progress", name);
+            return match opts.action {
+                ReplayAction::Revert => error!("no revert in progress"),
+                _ => error!("no cherry-pick in progress"),
+            };
         }
         if !rollback_is_safe() {
             error!("there is nothing to skip");
@@ -314,18 +328,18 @@ fn error_with_patch(
         }
 
         eprintf!(
-            "You can amend the commit now, with\n\
+            _("You can amend the commit now, with\n\
              \n  git commit --amend {}\n\n\
              Once you are satisfied with your changes, run\n\
-             \n  git rebase --continue\n",
+             \n  git rebase --continue\n"),
             b(&opts.gpg_sign_opt_quoted())
         );
     } else if exit_code != 0 {
         match commit {
-            Some(commit) => eprintf!("Could not apply {}... {}\n", short_commit_name(r, commit), b(subject)),
+            Some(commit) => eprintf!("{}\n", tr!("Could not apply {}... {}", short_commit_name(r, commit), b(subject))),
             // We don't have the hash of the parent so
             // just print the line from the todo file.
-            None => eprintf!("Could not merge {}\n", b(subject)),
+            None => eprintf!("{}\n", tr!("Could not merge {}", b(subject))),
         }
     }
 
@@ -347,7 +361,7 @@ fn error_failed_squash(r: &'static Repository, commit: Option<CommitRef>, opts: 
 
 fn do_exec(r: &'static Repository, command_line: &[u8], opts: &mut ReplayOpts) -> i32 {
     if !opts.quiet {
-        eprintf!("Executing: {}\n", b(command_line));
+        eprintf!(_("Executing: {}\n"), b(command_line));
     }
     let mut cmd = ChildProcess { use_shell: true, ..ChildProcess::default() };
     cmd.arg(command_line);
@@ -359,13 +373,13 @@ fn do_exec(r: &'static Repository, command_line: &[u8], opts: &mut ReplayOpts) -
     r.index().discard();
     r.read_index();
 
-    let dirty = require_clean_work_tree(r, "rebase", None, true, true);
+    let dirty = require_clean_work_tree(r, tr!("rebase"), None, true, true);
 
     if status != 0 {
         warning!(
             "execution failed: {}\n{}You can fix the problem, and then run\n\n  git rebase --continue\n\n",
             b(command_line),
-            if dirty { "and made changes to the index and/or the working tree.\n" } else { "" }
+            if dirty { tr!("and made changes to the index and/or the working tree.\n") } else { tr!("") }
         );
         // command not found
         return if status == 127 { 1 } else { status };
@@ -785,9 +799,9 @@ fn do_update_refs(r: &'static Repository, quiet: bool) -> i32 {
     }
 
     if !quiet && !refs_to_oids.is_empty() {
-        eprintf!("Updated the following refs with {}:\n{}", "--update-refs", b(&update_msg));
+        eprintf!(_("Updated the following refs with {}:\n{}"), "--update-refs", b(&update_msg));
         if res != 0 {
-            eprintf!("Failed to update the following refs with {}:\n{}", "--update-refs", b(&error_msg));
+            eprintf!(_("Failed to update the following refs with {}:\n{}"), "--update-refs", b(&error_msg));
         }
     }
     res
@@ -833,7 +847,7 @@ fn create_autostash_internal(
     }
 
     if !silent {
-        printf!("Created autostash: {}\n", abbrev);
+        printf!(_("Created autostash: {}\n"), abbrev);
     }
     let ropts = ResetWorkingTreeOptions {
         flags: RESET_WORKING_TREE_HARD | RESET_WORKING_TREE_UPDATE_HEAD,
@@ -890,8 +904,8 @@ fn checkout_onto(
 fn stopped_at_head(r: &'static Repository) -> i32 {
     let commit = repo_get_oid(r, b"HEAD").and_then(|head| lookup_commit(r, &head));
     match commit.filter(|commit| commit.parse(r) == 0) {
-        Some(commit) => eprintf!("Stopped at {}\n", b(&get_message(commit).label)),
-        None => eprintf!("Stopped at HEAD\n"),
+        Some(commit) => eprintf!(_("Stopped at {}\n"), b(&get_message(commit).label)),
+        None => eprintf!(_("Stopped at HEAD\n")),
     }
     0
 }
@@ -948,7 +962,7 @@ fn pick_one_commit(
             if !opts.verbose {
                 term_clear_line();
             }
-            eprintf!("Stopped at {}...  {}\n", short_commit_name(r, commit), b(arg));
+            eprintf!(_("Stopped at {}...  {}\n"), short_commit_name(r, commit), b(arg));
         }
         return error_with_patch(r, Some(commit), arg, opts, i32::from(conflicts), pick_res == PickResult::Ok);
     }
@@ -1091,7 +1105,7 @@ fn finish_rebase(r: &'static Repository, opts: &mut ReplayOpts) -> i32 {
         if !opts.verbose {
             term_clear_line();
         }
-        eprintf!("Successfully rebased and updated {}.\n", b(&head_ref));
+        eprintf!(_("Successfully rebased and updated {}.\n"), b(&head_ref));
     }
 
     if do_update_refs(r, opts.quiet) != 0 { -1 } else { 0 }
@@ -1137,7 +1151,7 @@ fn pick_commits(r: &'static Repository, todo_list: &mut TodoList, opts: &mut Rep
                 }
                 if !opts.quiet {
                     let end = if opts.verbose { "\n" } else { "\r" };
-                    eprintf!("Rebasing ({}/{}){}", todo_list.done_nr, todo_list.total_nr, end);
+                    eprintf!(_("Rebasing ({}/{}){}"), todo_list.done_nr, todo_list.total_nr, end);
                 }
             }
             unlink(&rebase_path_author_script());
@@ -1574,7 +1588,7 @@ pub fn complete_action(
         return -1;
     }
 
-    if require_clean_work_tree(r, "rebase", None, true, true) {
+    if require_clean_work_tree(r, tr!("rebase"), None, true, true) {
         return -1;
     }
 

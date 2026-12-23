@@ -9,6 +9,7 @@ use crate::dir::{
     remove_path,
 };
 use crate::environment::git_default_config;
+use crate::gettext::Translated;
 use crate::hash::ObjectId;
 use crate::lockfile::{LOCK_DIE_ON_ERROR, LockFile};
 use crate::object::{create_ce_mode, s_isgitlink};
@@ -50,16 +51,16 @@ fn get_entry(repo: &'static Repository, path: &[u8]) -> Option<(CeRef, bool)> {
 }
 
 /// Returns whether there was an error.
-fn print_error_files(files_list: &[&[u8]], main_msg: [&str; 2], hints_msg: &str) -> bool {
+fn print_error_files(files_list: &[&[u8]], main_msg: Translated, hints_msg: Translated) -> bool {
     if files_list.is_empty() {
         return false;
     }
-    let mut err_msg = main_msg[usize::from(files_list.len() > 1)].as_bytes().to_vec();
+    let mut err_msg = main_msg.0;
     for file in files_list {
         addf!(err_msg, "\n    {}", b(file));
     }
     if advice_enabled(Advice::RmHints) {
-        err_msg.extend_from_slice(hints_msg.as_bytes());
+        err_msg.extend(hints_msg.0);
     }
     error!("{}", b(&err_msg));
     true
@@ -155,27 +156,33 @@ fn check_local_mod(repo: &'static Repository, list: &[Entry], head: Option<&Obje
             }
         }
     }
-    let hint = "\n(use --cached to keep the file, or -f to force removal)";
+    let hint = || tr!("\n(use --cached to keep the file, or -f to force removal)");
     let mut errs = print_error_files(
         &files_staged,
-        [
+        trn!(
+            files_staged.len() as u64,
             "the following file has staged content different from both the\nfile and the HEAD:",
-            "the following files have staged content different from both the\nfile and the HEAD:",
-        ],
-        "\n(use -f to force removal)",
+            "the following files have staged content different from both the\nfile and the HEAD:"
+        ),
+        tr!("\n(use -f to force removal)"),
     );
     errs |= print_error_files(
         &files_cached,
-        [
+        trn!(
+            files_cached.len() as u64,
             "the following file has changes staged in the index:",
-            "the following files have changes staged in the index:",
-        ],
-        hint,
+            "the following files have changes staged in the index:"
+        ),
+        hint(),
     );
     errs |= print_error_files(
         &files_local,
-        ["the following file has local modifications:", "the following files have local modifications:"],
-        hint,
+        trn!(
+            files_local.len() as u64,
+            "the following file has local modifications:",
+            "the following files have local modifications:"
+        ),
+        hint(),
     );
     errs
 }

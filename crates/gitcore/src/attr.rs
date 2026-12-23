@@ -117,7 +117,7 @@ fn attr_name_valid(name: &[u8]) -> bool {
 }
 
 fn report_invalid_attr(name: &[u8], src: &[u8], lineno: usize) {
-    eprintf!("{} is not a valid attribute name: {}:{}\n", b(name), b(src), lineno);
+    eprintf!("{}: {}:{}\n", tr!("{} is not a valid attribute name", b(name)), b(src), lineno);
 }
 
 /// The attribute of that name; `None` if the name is not valid.
@@ -217,7 +217,7 @@ pub fn parse_attr_line(line: &[u8], src: &[u8], lineno: usize, flags: u32) -> Op
     let is_macro = ATTRIBUTE_MACRO_PREFIX.len() < namelen && name.starts_with(ATTRIBUTE_MACRO_PREFIX);
     if is_macro {
         if flags & READ_ATTR_MACRO_OK == 0 {
-            eprintf!("{} not allowed: {}:{}\n", b(c_str(name)), b(src), lineno);
+            eprintf!("{}\n", tr!("{} not allowed: {}:{}", b(c_str(name)), b(src), lineno));
             return None;
         }
         name = c_str(&name[ATTRIBUTE_MACRO_PREFIX.len()..]);

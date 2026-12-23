@@ -106,7 +106,7 @@ pub fn cmd_interpret_trailers(
     parse_options(&mut args, prefix, &options, USAGE, 0);
     let (opts, trailers) = (opts.borrow(), trailers.borrow());
     if opts.only_input && !trailers.is_empty() {
-        usage_msg_opt(format_args!("--trailer with --only-input does not make sense"), USAGE, &options);
+        usage_msg_opt(tr!("--trailer with --only-input does not make sense"), USAGE, &options);
     }
     for file in &args {
         interpret_trailers(&opts, &trailers, Some(file));

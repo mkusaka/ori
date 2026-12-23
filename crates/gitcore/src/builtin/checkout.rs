@@ -21,6 +21,7 @@ use crate::entry::{
     Checkout, CheckoutCounter, checkout_entry, enable_delayed_checkout, finish_delayed_checkout, unlink_entry,
 };
 use crate::environment::{BranchTrack, DEFAULT_ABBREV, print_sha1_ellipsis};
+use crate::gettext::Translated;
 use crate::hash::ObjectId;
 use crate::hook::{RunHooksOpt, run_hooks_opt};
 use crate::lockfile::{LOCK_DIE_ON_ERROR, LockFile};
@@ -59,7 +60,7 @@ use crate::unpack_trees::{
     UnpackReset, UnpackTreesOptions, clear_unpack_trees_porcelain, oneway_merge, setup_unpack_trees_porcelain,
     twoway_merge, unpack_trees,
 };
-use crate::usage::{b, die_message_fmt};
+use crate::usage::b;
 use crate::wrapper::getenv;
 use crate::wt_status::wt_status_get_state;
 use crate::xdiff_interface::{conflict_style_name, git_xmerge_config, parse_conflict_style_name, read_mmblob};
@@ -504,15 +505,24 @@ fn checkout_worktree(opts: &CheckoutOpts, info: &BranchInfo) -> i32 {
 
     if opts.count_checkout_paths.get() {
         let (nr_checkouts, nr_unmerged) = (nr_checkouts.get(), nr_unmerged.get());
-        let s = |n| if n == 1 { "" } else { "s" };
         if nr_unmerged != 0 {
-            eprintf!("Recreated {} merge conflict{}\n", nr_unmerged, s(nr_unmerged));
+            let line =
+                trn!(nr_unmerged as u64, "Recreated {} merge conflict", "Recreated {} merge conflicts", nr_unmerged);
+            eprintf!("{}\n", line);
         }
         if let Some(tree) = opts.source_tree.get() {
             let abbrev = repo_find_unique_abbrev(r, &tree.object.oid, DEFAULT_ABBREV.get());
-            eprintf!("Updated {} path{} from {}\n", nr_checkouts, s(nr_checkouts), abbrev);
+            let line =
+                trn!(nr_checkouts as u64, "Updated {} path from {}", "Updated {} paths from {}", nr_checkouts, abbrev);
+            eprintf!("{}\n", line);
         } else if nr_unmerged == 0 || nr_checkouts != 0 {
-            eprintf!("Updated {} path{} from the index\n", nr_checkouts, s(nr_checkouts));
+            let line = trn!(
+                nr_checkouts as u64,
+                "Updated {} path from the index",
+                "Updated {} paths from the index",
+                nr_checkouts
+            );
+            eprintf!("{}\n", line);
         }
     }
 
@@ -704,7 +714,7 @@ fn show_local_changes(head: ObjectRef, flags: &DiffFlags) {
     run_diff_index(&mut rev, 0);
 }
 
-fn describe_detached_head(msg: &str, commit: CommitRef) {
+fn describe_detached_head(msg: Translated, commit: CommitRef) {
     let r = the_repository();
     let mut sb = Vec::new();
     if commit.parse(r) == 0 {
@@ -896,7 +906,7 @@ fn update_refs_for_switch(
             if opts.new_branch_log.get() && !should_autocreate_reflog(log_all_ref_updates, &refname) {
                 let mut err = Vec::new();
                 if refs.create_reflog(&refname, &mut err) != 0 {
-                    eprintf!("Can not do reflog for '{}': {}\n", b(orphan), b(&err));
+                    eprintf!(_("Can not do reflog for '{}': {}\n"), b(orphan), b(&err));
                     return;
                 }
             }
@@ -937,14 +947,19 @@ fn update_refs_for_switch(
                 die!("unable to update HEAD");
             }
             if !quiet {
-                let what = if old_branch_info.path.as_ref() == Some(path) {
-                    if resets { "Reset branch" } else { "Already on" }
+                let name = b(new_name);
+                let line = if old_branch_info.path.as_ref() == Some(path) {
+                    if resets { tr!("Reset branch '{}'\n", name) } else { tr!("Already on '{}'\n", name) }
                 } else if new_branch.is_some() {
-                    if opts.branch_exists.get() { "Switched to and reset branch" } else { "Switched to a new branch" }
+                    if opts.branch_exists.get() {
+                        tr!("Switched to and reset branch '{}'\n", name)
+                    } else {
+                        tr!("Switched to a new branch '{}'\n", name)
+                    }
                 } else {
-                    "Switched to branch"
+                    tr!("Switched to branch '{}'\n", name)
                 };
-                eprintf!("{} '{}'\n", what, b(new_name));
+                eprintf!("{}", line);
             }
             if let Some(old) = old_branch_info.path.as_ref().filter(|_| old_branch_info.name.is_some())
                 && !refs.ref_exists(old)
@@ -961,7 +976,7 @@ fn update_refs_for_switch(
                 if old_branch_info.path.is_some() && advice_enabled(Advice::DetachedHead) && !force_detach {
                     detach_advice(new_name);
                 }
-                describe_detached_head("HEAD is now at", commit);
+                describe_detached_head(tr!("HEAD is now at"), commit);
             }
         }
     }
@@ -1003,22 +1018,31 @@ fn suggest_reattach(commit: CommitRef, revs: &mut RevInfo) {
     match lost.saturating_sub(ORPHAN_CUTOFF) {
         0 => {}
         1 => last.into_iter().for_each(|c| describe_one_orphan(&mut sb, c)),
-        more => addf!(sb, " ... and {} more.\n", more),
+        more => addf!(sb, _(" ... and {} more.\n"), more),
     }
 
     eprintf!(
-        "Warning: you are leaving {} commit{} behind, not connected to\nany of your branches:\n\n{}\n",
-        lost,
-        if lost == 1 { "" } else { "s" },
-        b(&sb)
+        "{}",
+        trn!(
+            lost as u64,
+            "Warning: you are leaving {} commit behind, not connected to\nany of your branches:\n\n{}\n",
+            "Warning: you are leaving {} commits behind, not connected to\nany of your branches:\n\n{}\n",
+            lost,
+            b(&sb)
+        )
     );
 
     if advice_enabled(Advice::DetachedHead) {
         eprintf!(
-            "If you want to keep {} by creating a new branch, this may be a good time\nto do so with:\n\n \
-             git branch <new-branch-name> {}\n\n",
-            if lost == 1 { "it" } else { "them" },
-            repo_find_unique_abbrev(the_repository(), &commit.object.oid, DEFAULT_ABBREV.get())
+            "{}",
+            trn!(
+                lost as u64,
+                "If you want to keep it by creating a new branch, this may be a good time\nto do so with:\n\n \
+                 git branch <new-branch-name> {}\n\n",
+                "If you want to keep them by creating a new branch, this may be a good time\nto do so with:\n\n \
+                 git branch <new-branch-name> {}\n\n",
+                repo_find_unique_abbrev(the_repository(), &commit.object.oid, DEFAULT_ABBREV.get())
+            )
         );
     }
 }
@@ -1049,7 +1073,7 @@ fn orphaned_commit_warning(old_commit: CommitRef, new_commit: Option<CommitRef>)
     if !object.has(UNINTERESTING) {
         suggest_reattach(old_commit, &mut revs);
     } else {
-        describe_detached_head("Previous HEAD position was", old_commit);
+        describe_detached_head(tr!("Previous HEAD position was"), old_commit);
     }
 
     // Clean up objects used, as they will be reused.
@@ -1139,7 +1163,7 @@ fn switch_branches(opts: &CheckoutOpts, new_branch_info: &mut BranchInfo) -> i32
         r.read_index();
 
         if let Some(commit) = new_branch_info.commit.filter(|_| !opts.quiet.get()) {
-            printf!("The following paths have local changes:\n");
+            printf!(_("The following paths have local changes:\n"));
             show_local_changes(commit.obj(), &opts.diff_flags.borrow());
         }
     }
@@ -1383,29 +1407,28 @@ fn switch_unborn_to_new_branch(opts: &CheckoutOpts) -> i32 {
     let branch_ref = [b"refs/heads/", new_branch.as_slice()].concat();
     let status = get_main_ref_store(the_repository()).update_symref(b"HEAD", &branch_ref, Some(b"checkout -b"));
     if !opts.quiet.get() {
-        eprintf!("Switched to a new branch '{}'\n", b(new_branch));
+        eprintf!(_("Switched to a new branch '{}'\n"), b(new_branch));
     }
     status
 }
 
 fn die_expecting_a_branch(branch_info: &BranchInfo) -> ! {
     let name = branch_info.name();
-    let (what, name) = match repo_dwim_ref(the_repository(), name, false) {
+    let code = match repo_dwim_ref(the_repository(), name, false) {
         (1, Some((_, ref_))) => {
             if let Some(ref_) = ref_.strip_prefix(b"refs/tags/") {
-                ("tag ", ref_.to_vec())
+                die_message!("a branch is expected, got tag '{}'", b(ref_))
             } else if let Some(ref_) = ref_.strip_prefix(b"refs/remotes/") {
-                ("remote branch ", ref_.to_vec())
+                die_message!("a branch is expected, got remote branch '{}'", b(ref_))
             } else {
-                ("", ref_)
+                die_message!("a branch is expected, got '{}'", b(&ref_))
             }
         }
-        _ if branch_info.commit.is_some() => ("commit ", name.to_vec()),
+        _ if branch_info.commit.is_some() => die_message!("a branch is expected, got commit '{}'", b(name)),
         // This case should never happen because we already die() on
         // non-commit, but just in case.
-        _ => ("", name.to_vec()),
+        _ => die_message!("a branch is expected, got '{}'", b(name)),
     };
-    let code = die_message_fmt(format_args!("a branch is expected, got {}'{}'", what, b(&name)));
 
     if advice_enabled(Advice::SuggestDetachingHead) {
         advise!("If you want to detach HEAD at the commit, try again with the --detach option.");
@@ -1891,15 +1914,22 @@ pub fn cmd_restore(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Opt
 
 fn die_if_some_operation_in_progress() {
     let state = wt_status_get_state(the_repository(), false);
-    let in_progress = [
-        (state.merge_in_progress, "while merging", "merge"),
-        (state.am_in_progress, "in the middle of an am session", "am"),
-        (state.rebase_interactive_in_progress || state.rebase_in_progress, "while rebasing", "rebase"),
-        (state.cherry_pick_in_progress, "while cherry-picking", "cherry-pick"),
-        (state.revert_in_progress, "while reverting", "revert"),
-    ];
-    if let Some((_, what, command)) = in_progress.iter().find(|(set, ..)| *set) {
-        die!("cannot switch branch {}\nConsider \"git {} --quit\" or \"git worktree add\".", what, command);
+    if state.merge_in_progress {
+        die!("cannot switch branch while merging\nConsider \"git merge --quit\" or \"git worktree add\".");
+    }
+    if state.am_in_progress {
+        die!(
+            "cannot switch branch in the middle of an am session\nConsider \"git am --quit\" or \"git worktree add\"."
+        );
+    }
+    if state.rebase_interactive_in_progress || state.rebase_in_progress {
+        die!("cannot switch branch while rebasing\nConsider \"git rebase --quit\" or \"git worktree add\".");
+    }
+    if state.cherry_pick_in_progress {
+        die!("cannot switch branch while cherry-picking\nConsider \"git cherry-pick --quit\" or \"git worktree add\".");
+    }
+    if state.revert_in_progress {
+        die!("cannot switch branch while reverting\nConsider \"git revert --quit\" or \"git worktree add\".");
     }
     if state.bisect_in_progress {
         warning!("you are switching branch while bisecting");
