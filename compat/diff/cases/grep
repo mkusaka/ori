@@ -79,5 +79,6 @@ cd .. && mkdir n && cd n && echo world >f && git grep --no-index world
 cd .. && mkdir n && cd n && echo world >f && git -c grep.fallbackToNoIndex=true grep -n world
 cd .. && mkdir -p n/s && cd n/s && echo world >f && git grep --no-index world ..
 cd .. && mkdir n && cd n && mkdir a b && echo world >a/f && echo world >b/f && git grep --no-index world b
+cd .. && mkdir n && cd n && mkdir a && echo world >f && echo world >a/g && echo a >.gitignore && : >a/.gitignore && git grep --no-index --exclude-standard world; echo "=$?"; git grep --no-index --no-exclude-standard -e world -e a; echo "=$?"; git -c grep.fallbackToNoIndex=true grep world
 # errors
 git grep; echo "=$?"; git grep -h; echo "=$?"; git grep --help-all; echo "=$?"; git grep --nosuch; echo "=$?"; git grep -Z; echo "=$?"; git grep --no-and; echo "=$?"; git grep --ext-grep world -- src; echo "=$?"; git grep --no-ext-grep world -- src; echo "=$?"; git grep --no-index --help-all | head -5
