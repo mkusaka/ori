@@ -4,6 +4,8 @@ use crate::parse::git_env_ulong;
 use crate::stdio::Stream;
 use crate::trace2;
 use crate::usage::{b, errno, set_errno};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::ffi::CString;
 use std::sync::OnceLock;
 
@@ -15,7 +17,7 @@ pub fn cstr(path: &[u8]) -> CString {
     CString::new(&path[..end]).expect("NUL bytes were removed")
 }
 
-pub fn getenv(name: &str) -> Option<Vec<u8>> {
+pub fn getenv(name: impl AsRef<std::ffi::OsStr>) -> Option<Vec<u8>> {
     use std::os::unix::ffi::OsStringExt;
     std::env::var_os(name).map(OsStringExt::into_vec)
 }
@@ -171,8 +173,17 @@ pub fn fopen_read(path: &[u8]) -> Option<Stream> {
     Some(Stream::from_fd(fd))
 }
 
+fn retry_fopen(fopen: impl Fn() -> Option<Stream>) -> Option<Stream> {
+    loop {
+        let fp = fopen();
+        if fp.is_some() || errno() != libc::EINTR {
+            return fp;
+        }
+    }
+}
+
 pub fn xfopen_read(path: &[u8]) -> Stream {
-    fopen_read(path).unwrap_or_else(|| die_errno!("could not open '{}' for reading", b(path)))
+    retry_fopen(|| fopen_read(path)).unwrap_or_else(|| die_errno!("could not open '{}' for reading", b(path)))
 }
 
 pub(crate) fn fopen_write(path: &[u8], extra: i32) -> Option<Stream> {
@@ -181,7 +192,7 @@ pub(crate) fn fopen_write(path: &[u8], extra: i32) -> Option<Stream> {
 }
 
 pub fn xfopen_write(path: &[u8], append: bool) -> Stream {
-    fopen_write(path, if append { libc::O_APPEND } else { libc::O_TRUNC })
+    retry_fopen(|| fopen_write(path, if append { libc::O_APPEND } else { libc::O_TRUNC }))
         .unwrap_or_else(|| die_errno!("could not open '{}' for writing", b(path)))
 }
 
@@ -275,6 +286,61 @@ fn mkdstemps(pattern: &mut Vec<u8>, suffix_len: usize, mut create: impl FnMut(&[
     -1
 }
 
+thread_local! {
+    static MAY_FAIL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `reserve`, which can cope with a lack of memory.
+pub fn may_run_out_of_memory<T>(reserve: impl FnOnce() -> T) -> T {
+    let old = MAY_FAIL.replace(true);
+    let ret = reserve();
+    MAY_FAIL.set(old);
+    ret
+}
+
+/// Rust aborts the process if there is no memory. As upstream, report it and
+/// clean up instead. Nothing may unwind here, so that this ends the process
+/// also in a thread of `start_async()`.
+struct Xmalloc;
+
+fn check_memory(ret: *mut u8, what: &str, size: usize) -> *mut u8 {
+    if ret.is_null() && !MAY_FAIL.replace(true) {
+        let mut msg = xstrfmt!("Out of memory, {} failed", what);
+        if what == "malloc" {
+            addf!(msg, " (tried to allocate {} bytes)", size);
+        }
+        crate::usage::die_message_builtin(&msg);
+        crate::stdio::exit(128);
+    }
+    ret
+}
+
+// SAFETY: passes everything on to the allocator of the system.
+unsafe impl GlobalAlloc for Xmalloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: as promised by the caller; also below.
+        check_memory(unsafe { System.alloc(layout) }, "malloc", layout.size())
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: see above.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: see above.
+        check_memory(unsafe { System.alloc_zeroed(layout) }, "calloc", layout.size())
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: see above.
+        check_memory(unsafe { System.realloc(ptr, layout, size) }, "realloc", size)
+    }
+}
+
+#[global_allocator]
+static XMALLOC: Xmalloc = Xmalloc;
+
 fn memory_limit_check(size: usize) -> Result<(), String> {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     let limit = *LIMIT.get_or_init(|| match git_env_ulong("GIT_ALLOC_LIMIT", 0) {
@@ -291,7 +357,7 @@ fn do_xmallocz(size: usize) -> Result<Vec<u8>, String> {
     let size = size.checked_add(1).ok_or("Data too large to fit into virtual memory space.")?;
     memory_limit_check(size)?;
     let mut buf = Vec::new();
-    buf.try_reserve_exact(size)
+    may_run_out_of_memory(|| buf.try_reserve_exact(size))
         .map_err(|_| format!("Out of memory, malloc failed (tried to allocate {size} bytes)"))?;
     Ok(buf)
 }

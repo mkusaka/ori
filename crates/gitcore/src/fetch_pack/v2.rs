@@ -43,10 +43,10 @@ pub(super) fn add_haves(
     negotiator: &mut dyn FetchNegotiator,
     req_buf: &mut Vec<u8>,
     haves_to_send: &mut i32,
-    negotiation_include_oids: &[ObjectId],
+    negotiation_include_oids: &OidSet,
 ) -> i32 {
     // Send unconditional haves from --negotiation-include
-    for oid in &khash_order(negotiation_include_oids) {
+    for oid in negotiation_include_oids.iter() {
         if let Some(commit) = lookup_commit(the_repository(), oid) {
             packet_buf_write(req_buf, format_args!("have {oid}\n"));
             negotiator.have_sent(commit);
@@ -212,8 +212,8 @@ fn fetch_packfile_uri(line: &[u8], index_pack_args: &[Vec<u8>], gitmodules_oids:
 struct Negotiation {
     negotiator: Box<dyn FetchNegotiator>,
     /// In the order in which the peer acknowledged them.
-    common: Vec<ObjectId>,
-    include_oids: Vec<ObjectId>,
+    common: OidSet,
+    include_oids: OidSet,
     haves_to_send: i32,
     in_vain: i32,
     seen_ack: bool,
@@ -267,7 +267,7 @@ impl FetchPack {
         add_wants(wants, &mut req_buf);
 
         // Add all of the common commits we've found in previous rounds
-        for oid in khash_order(&negotiation.common) {
+        for oid in negotiation.common.iter() {
             packet_buf_write(&mut req_buf, format_args!("have {oid}\n"));
         }
 
@@ -364,7 +364,7 @@ impl FetchPack {
             while let Some(common_oid) = process_ack(&mut *negotiation.negotiator, reader, &mut received_ready) {
                 negotiation.in_vain = 0;
                 negotiation.seen_ack = true;
-                negotiation.common.push(common_oid);
+                negotiation.common.insert(common_oid);
             }
             leave_round();
             if received_ready {
@@ -440,7 +440,7 @@ impl FetchPack {
         if !done {
             let mut negotiation = Negotiation {
                 negotiator,
-                common: Vec::new(),
+                common: OidSet::default(),
                 include_oids,
                 haves_to_send: INITIAL_FLUSH,
                 in_vain: 0,

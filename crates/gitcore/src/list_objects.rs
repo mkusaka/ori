@@ -295,11 +295,12 @@ pub fn mark_edges_uninteresting(revs: &RevInfo, show_edge: &mut ShowEdgeFn<'_>, 
 /// `traverse_commit_list_filtered()`: `omitted` receives the objects that the
 /// filter of the revisions leaves out.
 pub fn traverse_commit_list_filtered(revs: &mut RevInfo, show: &mut dyn ShowObjects, omitted: Option<&mut OidSet>) {
-    let filter = Filter::new(&revs.filter, omitted.is_some());
+    let mut omitted = omitted;
+    let filter = Filter::new(&revs.filter, omitted.as_deref_mut().map(std::mem::take));
     let mut ctx = TraversalContext { revs, show, filter, depth: 0 };
     ctx.do_traverse();
     if let (Some(filter), Some(omitted)) = (ctx.filter, omitted) {
-        omitted.extend(filter.finish());
+        *omitted = filter.finish();
     }
 }
 

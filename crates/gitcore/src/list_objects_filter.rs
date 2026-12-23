@@ -140,9 +140,9 @@ fn filter_sparse_oid(name: &[u8]) -> FilterKind {
 
 impl Filter {
     /// `list_objects_filter__init()`: `None` if nothing is to be filtered.
-    /// `collect_omits` tells whether to list the objects that the filter
-    /// excludes, for [`Filter::finish`].
-    pub fn new(options: &ListObjectsFilterOptions, collect_omits: bool) -> Option<Filter> {
+    /// `omits` collects the objects that the filter excludes, for
+    /// [`Filter::finish`].
+    pub fn new(options: &ListObjectsFilterOptions, omits: Option<OidSet>) -> Option<Filter> {
         let kind = match &options.choice {
             ListObjectsFilterChoice::Disabled => return None,
             ListObjectsFilterChoice::BlobNone => FilterKind::BlobsNone,
@@ -153,14 +153,15 @@ impl Filter {
             ListObjectsFilterChoice::SparseOid(name) => filter_sparse_oid(name),
             ListObjectsFilterChoice::ObjectType(ty) => FilterKind::ObjectType(*ty),
             ListObjectsFilterChoice::Combine(subs) => {
-                let filters = subs.iter().map(|sub| Filter::new(sub, collect_omits).map(Box::new));
+                let sub_omits = || omits.as_ref().map(|_| OidSet::default());
+                let filters = subs.iter().map(|sub| Filter::new(sub, sub_omits()).map(Box::new));
                 FilterKind::Combine(filters.map(|filter| Subfilter { filter, ..Default::default() }).collect())
             }
             ListObjectsFilterChoice::Auto => {
                 BUG!("LOFC_AUTO should have been resolved before initializing the filter")
             }
         };
-        Some(Filter { kind, omits: collect_omits.then(OidSet::default) })
+        Some(Filter { kind, omits })
     }
 
     /// `list_objects_filter__free()`: returns the omitted objects.
@@ -171,7 +172,9 @@ impl Filter {
     pub fn finish(self) -> OidSet {
         let mut omits = self.omits.unwrap_or_default();
         if let FilterKind::Combine(subs) = self.kind {
-            omits.extend(subs.into_iter().filter_map(|sub| sub.filter).flat_map(|filter| filter.finish()));
+            for filter in subs.into_iter().filter_map(|sub| sub.filter) {
+                omits.extend(filter.finish().iter().copied());
+            }
         }
         omits
     }
@@ -440,7 +443,7 @@ pub fn filter_oidset(
     let ListObjectsFilterChoice::BlobLimit(limit) = opts.choice else {
         return error!("filter_oidset: only blob:limit filters are supported");
     };
-    for oid in oids {
+    for oid in oids.iter() {
         // Use OBJECT_INFO_SKIP_FETCH_OBJECT to avoid triggering
         // a lazy fetch while inspecting candidates for removal.
         let mut info = ObjectInfo::new(WANT_TYPE | WANT_SIZE);

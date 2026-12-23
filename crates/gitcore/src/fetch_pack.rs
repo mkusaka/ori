@@ -27,7 +27,7 @@ use crate::odb::{
     ObjectInfo, WANT_TYPE,
 };
 use crate::oid_array::OidArray;
-use crate::oidset::{OidSet, khash_order};
+use crate::oidset::OidSet;
 use crate::pack_write::{index_pack_lockfile, write_promisor_file};
 use crate::pkt_line::{
     PACKET_READ_CHOMP_NEWLINE, PACKET_READ_DIE_ON_ERR_PACKET, PacketReader, packet_buf_flush, packet_buf_write,
@@ -270,9 +270,9 @@ fn send_filter(args: &mut FetchPackArgs, req_buf: &mut Vec<u8>, server_supports_
     }
 }
 
-fn existing_oids(array: Option<&OidArray>) -> Vec<ObjectId> {
-    let oids = array.map_or(Vec::new(), |array| array.oid.clone());
-    for oid in &oids {
+fn existing_oids(array: Option<&OidArray>) -> OidSet {
+    let oids: OidSet = array.iter().flat_map(|array| array.oid.iter().copied()).collect();
+    for oid in oids.iter() {
         if !the_repository().objects().has_object(oid, 0) {
             die!("the object {} does not exist", oid);
         }

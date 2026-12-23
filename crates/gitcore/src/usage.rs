@@ -102,6 +102,11 @@ pub fn strerror(e: i32) -> String {
     unsafe { std::ffi::CStr::from_ptr(libc::strerror(e)) }.to_string_lossy().into_owned()
 }
 
+/// `strerror()` for an error of the standard library.
+pub fn io_strerror(e: &std::io::Error) -> String {
+    strerror(e.raw_os_error().unwrap_or(libc::EAGAIN))
+}
+
 fn render(args: fmt::Arguments<'_>) -> Vec<u8> {
     let mut v = Vec::new();
     crate::strbuf::addf(&mut v, args);

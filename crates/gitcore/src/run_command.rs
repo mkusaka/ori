@@ -5,12 +5,11 @@ use crate::parse::git_env_bool;
 use crate::quote::{sq_quote_argv_pretty, sq_quote_buf_pretty};
 use crate::repository::Repository;
 use crate::trace::TRACE_DEFAULT;
-use crate::usage::{b, die_message_builtin, errno, set_errno, strerror};
+use crate::usage::{b, die_message_builtin, errno, io_strerror, set_errno, strerror};
 use crate::wrapper::*;
 use crate::{sigchain, stdio, strbuf, trace, trace2, usage};
 use std::collections::BTreeMap;
 use std::ffi::CString;
-use std::os::unix::ffi::OsStringExt;
 use std::ptr::null_mut;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering::SeqCst};
@@ -336,25 +335,40 @@ fn split_env(e: &[u8]) -> (&[u8], Option<&[u8]>) {
     }
 }
 
-/// The current environment with `delta` applied, sorted by name.
-fn prep_childenv(delta: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    let mut env: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    for (k, v) in std::env::vars_os() {
-        let (k, v) = (k.into_vec(), v.into_vec());
-        let line = [&k[..], b"=", &v].concat();
-        env.insert(k, line);
+fn environ() -> Vec<Vec<u8>> {
+    unsafe extern "C" {
+        static environ: *const *const libc::c_char;
     }
-    for e in delta {
-        match split_env(e) {
-            (k, Some(_)) => {
-                env.insert(k.to_vec(), e.clone());
-            }
-            (k, None) => {
-                env.remove(k);
-            }
+    let mut lines = Vec::new();
+    // SAFETY: as in C, nothing changes the environment while a command starts;
+    // the array of strings ends with a null pointer.
+    unsafe {
+        let mut p = environ;
+        while !p.is_null() && !(*p).is_null() {
+            lines.push(std::ffi::CStr::from_ptr(*p).to_bytes().to_vec());
+            p = p.add(1);
         }
     }
-    env.into_values().collect()
+    lines
+}
+
+/// The current environment with `delta` applied, sorted by name. What it has
+/// more than once, or without a value, is passed on as it is.
+fn prep_childenv(delta: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut env = environ();
+    env.sort_by_cached_key(|line| split_env(line).0.to_vec());
+    for e in delta {
+        let (name, value) = split_env(e);
+        match (env.binary_search_by(|line| split_env(line).0.cmp(name)), value) {
+            (Ok(i), Some(_)) => env[i].clone_from(e),
+            (Err(i), Some(_)) => env.insert(i, e.clone()),
+            (Ok(i), None) => {
+                env.remove(i);
+            }
+            (Err(_), None) => {}
+        }
+    }
+    env
 }
 
 pub fn set_cloexec(fd: i32) {
@@ -886,7 +900,7 @@ pub fn start_async(a: &mut Async, proc_: impl FnOnce(i32, i32) -> i32 + Send + '
             0
         }
         Err(e) => {
-            error!("cannot create async thread: {}", e);
+            error!("cannot create async thread: {}", io_strerror(&e));
             for (pair, fd) in [(fdin, a.in_), (fdout, a.out)] {
                 match pair {
                     Some(p) => close_pair(p),
@@ -1076,7 +1090,7 @@ pub trait ParallelTasks {
 
 pub struct RunProcessParallelOpts<'a> {
     pub tr2_category: Option<&'a str>,
-    pub tr2_label: Option<&'a str>,
+    pub tr2_label: Option<&'a [u8]>,
     pub processes: usize,
     /// Let the children write to stdout and stderr as they please.
     pub ungroup: bool,

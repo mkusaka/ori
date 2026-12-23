@@ -171,26 +171,26 @@ git rev-list --exclude-promisor-objects --objects HEAD
 git rev-list --objects --filter=blob:none HEAD
 git rev-list --objects --filter=blob:none HEAD:top HEAD
 git rev-list --objects --filter=blob:none --filter-provided-objects HEAD:top HEAD
-git rev-list --objects --filter=blob:none --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=blob:none --filter-print-omitted HEAD
 git rev-list --objects --filter=blob:limit=1 HEAD
 git rev-list --objects --filter=blob:limit=1k HEAD
-git rev-list --objects --filter=blob:limit=1k --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=blob:limit=1k --filter-print-omitted HEAD
 git rev-list --objects --filter=tree:0 HEAD
-git rev-list --objects --filter=tree:0 --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=tree:0 --filter-print-omitted HEAD
 git rev-list --objects --filter=tree:1 HEAD
 git rev-list --objects --filter=tree:2 HEAD
-git rev-list --objects --filter=tree:2 --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=tree:2 --filter-print-omitted HEAD
 git rev-list --objects --filter=object:type=commit --all
 git rev-list --objects --filter=object:type=tree --all
 git rev-list --objects --filter=object:type=blob --all
 git rev-list --objects --filter=object:type=tag --all
 git rev-list --objects --filter=object:type=blob --filter-provided-objects --all
 git rev-list --objects --filter=sparse:oid=refs/sparse HEAD
-git rev-list --objects --filter=sparse:oid=refs/sparse --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=sparse:oid=refs/sparse --filter-print-omitted HEAD
 git rev-list --objects --filter=sparse:oid=nothing HEAD
 git rev-list --objects --filter=sparse:path=x HEAD
 git rev-list --objects --filter=combine:blob:none+tree:2 HEAD
-git rev-list --objects --filter=combine:tree:3+blob:limit=2 --filter-print-omitted HEAD | sort
+git rev-list --objects --filter=combine:tree:3+blob:limit=2 --filter-print-omitted HEAD
 git rev-list --objects --filter=blob:none --filter=tree:1 HEAD
 git rev-list --objects --filter=blob:none --no-filter HEAD
 git rev-list --objects --filter=nope HEAD
@@ -221,3 +221,4 @@ git rev-list --merge
 git rev-list --no-min-parents --max-parents=1 HEAD
 git rev-list --max-count-oldest=2 HEAD
 git rev-list --since=2.weeks.ago HEAD
+for i in $(seq 200); do echo $i >x$i; done; git add .; git commit -qm many; git rev-list --objects --filter=blob:none --filter-print-omitted HEAD; git rev-list --objects --filter=combine:blob:none+tree:1 --filter-print-omitted HEAD; git ls-tree HEAD | awk '/x/{print $3}' | while read o; do rm -f .git/objects/$(echo $o | cut -c1-2)/$(echo $o | cut -c3-); done; git rev-list --objects --missing=print HEAD

@@ -507,7 +507,7 @@ fn update_submodule(ud: &UpdateData, ucd: &UpdateCloneData) -> Result<(), i32> {
 fn update_submodules(update_data: &UpdateData, list: Vec<CeRef>) -> i32 {
     let opts = RunProcessParallelOpts {
         tr2_category: Some("submodule"),
-        tr2_label: Some("parallel/update"),
+        tr2_label: Some(b"parallel/update"),
         processes: usize::try_from(update_data.max_jobs).unwrap_or(1),
         ungroup: false,
     };

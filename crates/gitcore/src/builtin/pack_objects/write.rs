@@ -681,10 +681,7 @@ impl Packer {
     }
 
     pub(super) fn write_excluded_by_configs(&self) {
-        // In C, these are in no particular order.
-        let mut oids: Vec<_> = self.excluded_by_config.iter().collect();
-        oids.sort();
-        for oid in oids {
+        for oid in self.excluded_by_config.iter() {
             let Some((pack_hash_hex, uri)) = self.opt.configured_exclusions.get(oid) else {
                 BUG!("configured exclusion wasn't configured");
             };
