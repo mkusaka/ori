@@ -50,6 +50,7 @@ pub mod cstdlib;
 pub mod csum_file;
 pub mod ctype;
 pub mod date;
+pub mod diagnose;
 pub mod diff;
 pub mod diff_delta;
 pub mod diff_no_index;

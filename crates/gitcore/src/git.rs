@@ -2,10 +2,10 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    archive, check_ref_format, checkout_index, checkout_worker, column, config, credential, credential_cache,
-    credential_cache_daemon, credential_store, diff, fsmonitor_daemon, get_tar_commit_id, grep, hook, init_db,
-    interpret_trailers, mailinfo, mailsplit, prune_packed, read_tree, show_index, stripspace, upload_archive,
-    url_parse,
+    archive, bugreport, check_ref_format, checkout_index, checkout_worker, column, config, credential,
+    credential_cache, credential_cache_daemon, credential_store, diagnose, diff, fsmonitor_daemon, get_tar_commit_id,
+    grep, hook, init_db, interpret_trailers, mailinfo, mailsplit, prune_packed, read_tree, show_index, stripspace,
+    upload_archive, url_parse,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -396,7 +396,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("bisect", None, RUN_SETUP),
     cmd("blame", None, RUN_SETUP),
     cmd("branch", None, RUN_SETUP | DELAY_PAGER_CONFIG),
-    cmd("bugreport", None, RUN_SETUP_GENTLY),
+    cmd("bugreport", Some(bugreport::cmd_bugreport), RUN_SETUP_GENTLY),
     cmd("bundle", None, RUN_SETUP_GENTLY),
     cmd("cat-file", None, RUN_SETUP),
     cmd("check-attr", None, RUN_SETUP),
@@ -421,7 +421,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("credential-cache--daemon", Some(credential_cache_daemon::cmd_credential_cache_daemon), 0),
     cmd("credential-store", Some(credential_store::cmd_credential_store), 0),
     cmd("describe", None, RUN_SETUP),
-    cmd("diagnose", None, RUN_SETUP_GENTLY),
+    cmd("diagnose", Some(diagnose::cmd_diagnose), RUN_SETUP_GENTLY),
     cmd("diff", Some(diff::cmd_diff), NO_PARSEOPT),
     cmd("diff-files", None, RUN_SETUP | NEED_WORK_TREE | NO_PARSEOPT),
     cmd("diff-index", None, RUN_SETUP | NO_PARSEOPT),

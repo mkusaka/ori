@@ -277,3 +277,9 @@ archive-tar.c	gitcore::archive::archive_tar	ported
 archive-zip.c	gitcore::archive::archive_zip	ported
 builtin/archive.c	gitcore::builtin::archive	ported (--remote needs transport.c)
 builtin/upload-archive.c	gitcore::builtin::upload_archive	ported (send_sideband() is private until sideband.c is ported)
+diagnose.c	gitcore::diagnose	ported
+diagnose.h	gitcore::diagnose	ported
+compat/disk.h	gitcore::diagnose	ported
+builtin/diagnose.c	gitcore::builtin::diagnose	ported
+builtin/bugreport.c	gitcore::builtin::bugreport	ported
+compat/compiler.h	gitcore::builtin::bugreport	ported (there is no C compiler to describe)
