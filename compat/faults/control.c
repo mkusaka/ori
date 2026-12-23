@@ -1,0 +1,79 @@
+/*
+ * Publishes a prepared loose object and a reference to it, or a prepared pack
+ * in place of another one: correctly, or with a mistake that run.py must find.
+ *
+ * usage: control MODE OBJECT OBJECT-PATH REFERENCE-FILE OLD-PACK, in the
+ * repository; the name of the new pack and its files are in "new-pack".
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int ignore_errors;
+
+static void check(int bad, const char *what)
+{
+	if (bad && !ignore_errors) {
+		perror(what);
+		exit(1);
+	}
+}
+
+static void copy(const char *from, const char *to, int flags)
+{
+	static char buf[1 << 20];
+	int in = open(from, O_RDONLY), out = open(to, O_WRONLY | O_CREAT | flags, 0644);
+	ssize_t n;
+
+	check(in < 0 || out < 0, to);
+	while ((n = read(in, buf, sizeof(buf))) > 0)
+		check(write(out, buf, n) != n, to);
+	check(fsync(out) || close(out), to);
+	close(in);
+}
+
+static void publish(const char *from, const char *tmp, const char *to)
+{
+	copy(from, tmp, O_EXCL);
+	check(rename(tmp, to), to);
+}
+
+int main(int argc, char **argv)
+{
+	const char *mode = argv[1], *oid = argv[2], *object = argv[3], *ref = argv[4], *pack = argv[5];
+	char path[4096];
+
+	if (argc != 6)
+		return 129;
+	(void)oid;
+	if (!strcmp(mode, "pack-first") || !strcmp(mode, "pack-last")) {
+		int last = !strcmp(mode, "pack-last");
+		for (int i = 0; i < 2; i++) {
+			if (i == last) {
+				publish("new.pack", ".git/objects/pack/tmp_pack_control", ".git/objects/pack/pack-new.pack");
+				publish("new.idx", ".git/objects/pack/tmp_idx_control", ".git/objects/pack/pack-new.idx");
+			} else {
+				for (int j = 0; j < 3; j++) {
+					snprintf(path, sizeof(path), "%s.%s", pack, j == 0 ? "idx" : j == 1 ? "rev" : "pack");
+					check(unlink(path) && errno != ENOENT, path);
+				}
+			}
+		}
+		return 0;
+	}
+	ignore_errors = !strcmp(mode, "ignore-errors");
+	if (!strcmp(mode, "ref-first")) {
+		publish("new.ref", ".git/refs/heads/main.lock", ref);
+		publish("new.object", ".git/objects/tmp_obj_control", object);
+	} else {
+		publish("new.object", ".git/objects/tmp_obj_control", object);
+		if (!strcmp(mode, "in-place"))
+			copy("new.ref", ref, O_TRUNC);
+		else
+			publish("new.ref", ".git/refs/heads/main.lock", ref);
+	}
+	return 0;
+}
