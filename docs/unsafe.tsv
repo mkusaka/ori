@@ -158,6 +158,7 @@ crates/gitcore/src/git_zlib.rs	end	block	deflateEnd,inflateEnd	the mode tells wh
 crates/gitcore/src/git_zlib.rs	reset	block	deflateReset,inflateReset	the mode tells which kind of state there is to reset.	U06
 crates/gitcore/src/git_zlib.rs	checksum	block	-	the pointer and length describe the readable chunk.	U06
 crates/gitcore/src/git_zlib.rs	version	block	from_ptr,zlibVersion	returns a static NUL-terminated string.	U06
+crates/gitcore/src/grep.rs	unsafe impl Send for WorkerOdb	impl	-	a worker only reads objects with it. While there are workers, `enable_obj_read_lock()` is in force, so that this uses the database only with the global lock held; the main thread takes the same lock for all it does with the database. What else reading looks at, the settings and the replacements, was filled in by `GrepSource::prepare()` before the worker got the source, and sources of repositories that may have to fetch objects do not get here.	U15
 crates/gitcore/src/grep/pcre2.rs	error_message	block	-	the buffer is writable for the given length.	U07
 crates/gitcore/src/grep/pcre2.rs	unsafe impl Send for Code	impl	-	compiled patterns, their tables and contexts are read-only after creation, and PCRE2 allows any number of threads to use them.	U07
 crates/gitcore/src/grep/pcre2.rs	unsafe impl Sync for Code	impl	-	as above: compiled patterns, their tables and contexts are read-only after creation, and PCRE2 allows any number of threads to use them.	U07
