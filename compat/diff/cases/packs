@@ -60,7 +60,7 @@ cp full.pack ../ && cd .. && git index-pack --strict full.pack
 cd bare.git && git index-pack --stdin <../full.pack
 cd bare.git && git index-pack --stdin --threads=1 <../ref.pack
 cd bare.git && git index-pack --stdin -v <../full.pack 2>/dev/null
-cd bare.git && { cat ../full.pack; echo rest; } | git index-pack --stdin
+cd bare.git && { cat ../full.pack; echo rest; } >../rest && cat ../rest | git index-pack --stdin
 cd bare.git && git index-pack --stdin new.pack <../full.pack
 cd bare.git && touch new.pack && git index-pack --stdin new.pack <../full.pack
 cd bare.git && git index-pack --stdin --keep=x <../full.pack
@@ -122,7 +122,7 @@ cd bare.git && git unpack-objects --strict=missingAuthor=ignore,missingCommitter
 cd base.git && git unpack-objects <../thin.pack
 cd base.git && git unpack-objects --strict <../thin.pack
 cd base.git && git unpack-objects --strict <../part.pack
-cd bare.git && { cat ../full.pack; echo rest; } | git unpack-objects
+cd bare.git && { cat ../full.pack; echo rest; } >../rest && cat ../rest | git unpack-objects
 cd bare.git && git unpack-objects --max-input-size=1000 <../full.pack
 cd bare.git && git unpack-objects --pack_header=2,$(~/up -C .. rev-list --objects --all --count) <../headless
 cd bare.git && git unpack-objects --pack_header=2 <../headless
