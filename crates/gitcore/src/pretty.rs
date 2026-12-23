@@ -614,13 +614,23 @@ pub fn repo_logmsg_reencode(
     commit: CommitRef,
     output_encoding: Option<&[u8]>,
 ) -> (Rc<Vec<u8>>, Option<Vec<u8>>) {
-    let mut msg = commit.buffer(r);
+    let (mut msg, encoding) = logmsg_reencode(r, commit, output_encoding);
     let len = cstr(&msg).len();
     if len != msg.len() {
         msg = Rc::new(msg[..len].to_vec());
     }
+    (msg, encoding)
+}
 
-    let encoding = find_commit_header(&msg, "encoding").map(<[u8]>::to_vec);
+/// The same with what may follow the first NUL if the message is not re-encoded.
+fn logmsg_reencode(
+    r: &'static Repository,
+    commit: CommitRef,
+    output_encoding: Option<&[u8]>,
+) -> (Rc<Vec<u8>>, Option<Vec<u8>>) {
+    let mut msg = commit.buffer(r);
+
+    let encoding = find_commit_header(cstr(&msg), "encoding").map(<[u8]>::to_vec);
     let Some(output_encoding) = output_encoding.filter(|encoding| !encoding.is_empty()) else {
         return (msg, encoding);
     };
@@ -635,11 +645,11 @@ pub fn repo_logmsg_reencode(
 
         // Otherwise, we still want to munge the encoding header in the
         // result, which will be done by modifying a copy of the buffer.
-        Some(msg.to_vec())
+        Some(cstr(&msg).to_vec())
     } else {
         // There's actual encoding work to do. Do the reencoding, which
         // still leaves the header to be replaced in the next step.
-        reencode_string(&msg, output_encoding, Some(use_encoding)).map(|out| cstr(&out).to_vec())
+        reencode_string(cstr(&msg), output_encoding, Some(use_encoding)).map(|out| cstr(&out).to_vec())
     };
 
     // If the re-encoding failed, we just return the commit message verbatim.
@@ -1062,8 +1072,9 @@ impl FormatCommitContext<'_> {
     fn parse_commit_header(&mut self) {
         let msg = self.message.clone();
         let mut i = 0;
-        while i < msg.len() {
-            let eol = msg[i..].iter().position(|&c| c == b'\n').map_or(msg.len(), |len| i + len);
+        // A NUL ends a line, but not the header: the loop of upstream steps over it.
+        while i < msg.len() && msg[i] != 0 {
+            let eol = msg[i..].iter().position(|&c| c == b'\n' || c == 0).map_or(msg.len(), |len| i + len);
             let line = &msg[i..eol];
             if line.is_empty() {
                 break;
@@ -1075,6 +1086,10 @@ impl FormatCommitContext<'_> {
             i = eol + 1;
         }
         self.message_off = i.min(msg.len());
+        let end = self.message_off + cstr(&msg[self.message_off..]).len();
+        if end != msg.len() {
+            self.message = Rc::new(msg[..end].to_vec());
+        }
         self.commit_header_parsed = true;
     }
 
@@ -1366,7 +1381,7 @@ impl FormatCommitContext<'_> {
 
         // For the rest we have to parse the commit header.
         if !self.commit_header_parsed {
-            (self.message, self.commit_encoding) = repo_logmsg_reencode(self.repository, commit, Some(b"UTF-8"));
+            (self.message, self.commit_encoding) = logmsg_reencode(self.repository, commit, Some(b"UTF-8"));
             self.parse_commit_header();
         }
 

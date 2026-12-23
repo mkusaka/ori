@@ -30,6 +30,8 @@ With --processes, the commands that git starts are compared as well: their argum
 directory, changes to the environment, order and exit status, from GIT_TRACE and
 GIT_TRACE2_EVENT, and the numbers of its fsyncs. Lines that set these themselves are not
 affected; those that print the environment or run many processes at once can differ.
+Where a shell script of upstream is a program of ori (SCRIPTS), what the script itself traces is left
+out, but not what the commands do that it starts.
 """
 import argparse, collections, concurrent.futures as cf, ctypes, hashlib, json, os, re, shutil, signal, stat, struct, subprocess, sys, tempfile
 import threading, time
@@ -274,6 +276,10 @@ def shell(first, script, root, variables, cases=HERE / "cases", together=False):
 TIMEOUT = 600
 
 
+SCRIPTS = re.compile(r"git-(merge-(resolve|octopus|one-file)|submodule)")
+SETUP = re.compile(r"\['git(-sh-i18n--envsubst'|', '(sh-i18n--envsubst'|--exec-path'\]|rev-parse', '--git-path', 'objects'\]))")
+
+
 def processes(trace, prefix, root):
     """What was traced, for each process with the commands that it starts in order."""
     found = collections.Counter()
@@ -283,6 +289,7 @@ def processes(trace, prefix, root):
         value = re.sub(r"((?:tmp|ref-tips|merge_file|git-blob|git-difftool)[\w.-]*[-_.])[A-Za-z0-9]{6}\b", r"\1XXXXXX", value)
         return re.sub(r"\b\d{3,}\b", "N", value)
 
+    scripted = False
     for path in (trace / "events").iterdir():
         lines, name = [], None
         for line in path.read_text(errors="replace").splitlines():
@@ -290,6 +297,7 @@ def processes(trace, prefix, root):
             if e["event"] == "start":
                 name = [os.path.basename(e["argv"][0]), *e["argv"][1:]]
             elif e["event"] in ("child_start", "exec"):
+                scripted |= any(SCRIPTS.fullmatch(os.path.basename(word)) for word in e["argv"])
                 lines.append(clean([e.get(k) for k in ("event", "child_class", "hook_name", "cd", "use_shell", "exe", "argv")]))
             elif e["event"] == "child_exit":
                 lines.append(f"child_exit {e['code']}")
@@ -297,7 +305,17 @@ def processes(trace, prefix, root):
                 lines.append(f"{e['event']} {e.get('code', e.get('signo'))}")
             elif e["event"] == "counter" and e["category"] == "fsync":
                 lines.append(f"fsync {e['name']} {e['count']}")
-        found[clean(name) + "".join("\n      " + l for l in lines)] += 1
+        words = list(name or [""])
+        command = words.pop(0)
+        while words and words[0].startswith("-"):
+            del words[:2 if words[0] in ("-c", "-C") else 1]
+        if SCRIPTS.fullmatch(command) or words[:1] == ["submodule"]:
+            scripted = True
+        else:
+            found[clean(name) + "".join("\n      " + l for l in lines)] += 1
+    if scripted:
+        # git-sh-setup and git-sh-i18n
+        return collections.Counter({p: n for p, n in found.items() if not SETUP.match(p)})
     if (trace / "commands").exists():
         for line in (trace / "commands").read_text(errors="replace").splitlines():
             if line.startswith("trace: run_command:"):

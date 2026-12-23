@@ -37,22 +37,25 @@ def program(directory, git, mistake):
 def diff(args, scratch):
     git = args.upstream / "bin-wrappers/git"
 
-    def one(mistake):
-        directory = program(scratch / re.sub(r"\W+", "-", mistake or "none"), git, mistake)
+    def one(job):
+        mistake, traced = job
+        directory = program(scratch / (re.sub(r"\W+", "-", mistake or "none") + ("-traced" if traced else "")), git, mistake)
         known = (mistake or "").startswith("known difference")
-        cases = "wrong_known" if known else "control"
+        processes = ["--processes"] if traced else []
+        cases = "wrong_known" if known else "processes" if traced else "control"
         done = subprocess.run([sys.executable, str(COMPAT / "diff/run.py"), "--upstream", args.upstream, "--ori", directory,
-                               "--jobs", "1", "--dir", HERE / "cases", "-v", cases], capture_output=True, text=True,
+                               "--jobs", "1", "--dir", HERE / "cases", "-v", *processes, cases], capture_output=True, text=True,
                               env={**os.environ, "ORI_WORK": str(WORK)})
         if not re.search(r"^\d+ cases: ", done.stdout, re.M):
-            return mistake, None, done.stdout + done.stderr
-        return mistake, done.returncode != 0, done.stdout
+            return job, None, f"no result, exit {done.returncode}: {done.stdout}{done.stderr}"
+        return job, done.returncode != 0, done.stdout
 
     with cf.ThreadPoolExecutor(args.jobs) as pool:
-        for mistake, found, text in pool.map(one, [None, *MISTAKES]):
+        traced = [m for m in MISTAKES if m.startswith("processes: ")]
+        for (mistake, trace), found, text in pool.map(one, [(None, False), (None, True), *((m, m in traced) for m in MISTAKES)]):
             expected = mistake is not None and mistake not in GAPS
-            where = ", ".join(dict.fromkeys(re.findall(r"^  (status|stdout|stderr|file .*|sizes in .*|stdout and stderr in one pipe):$", text, re.M)))
-            yield found == expected, f"diff: {mistake or 'no mistake'}", (
+            where = ", ".join(dict.fromkeys("".join(m) for m in re.findall(r"^  (status|stdout|stderr|file .*|sizes in .*|stdout and stderr in one pipe):$|^  (process) [-+] ", text, re.M)))
+            yield found == expected, f"diff: {mistake or 'no mistake'}{' with --processes' if trace and not mistake else ''}", (
                 f"found in {where or 'the known difference'}" if found else text if found is None else GAPS.get(mistake, "nothing found"))
 
 

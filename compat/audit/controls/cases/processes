@@ -1,0 +1,3 @@
+git gc -q
+git commit -q --allow-empty -m two
+git update-ref refs/heads/x HEAD
