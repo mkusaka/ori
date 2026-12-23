@@ -1,6 +1,7 @@
 //! Shallow repositories. Ported from shallow.c.
 
 use crate::alloc::CommitRef;
+use crate::commit::SAVE_COMMIT_BUFFER;
 use crate::commit::{
     CommitGraft, CommitList, for_each_commit_graft, list_free, list_insert, list_iter, lookup_commit,
     lookup_commit_graft, lookup_commit_reference_gently, pop_commit, register_commit_graft,
@@ -9,6 +10,7 @@ use crate::commit_reach::repo_in_merge_bases_many;
 use crate::commit_slab::CommitSlab;
 use crate::hash::ObjectId;
 use crate::hex::get_oid_hex;
+use crate::list_objects::traverse_commit_list;
 use crate::lockfile::{LOCK_DIE_ON_ERROR, LockFile};
 use crate::object::ObjectArray;
 use crate::odb::{ODB_HAS_OBJECT_FETCH_PROMISOR, ODB_HAS_OBJECT_RECHECK_PACKED};
@@ -17,6 +19,7 @@ use crate::path::repo_git_path;
 use crate::pkt_line::{packet_buf_write, packet_write_fmt};
 use crate::refs::{Reference, get_main_ref_store};
 use crate::repository::{Repository, git_path_shallow, leak, the_repository};
+use crate::revision::{RevInfo, setup_revisions};
 use crate::statinfo::StatValidity;
 use crate::tag::deref_tag;
 use crate::tempfile::xmks_tempfile;
@@ -25,6 +28,7 @@ use crate::usage::b;
 use crate::wrapper::{unlink, write_in_full};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::Ordering::Relaxed;
 
 // Flags of revision.h
 const SEEN: u32 = 1 << 0;
@@ -218,10 +222,60 @@ pub fn get_shallow_commits(
 /// except border ones are marked with not_shallow_flag. Border commits
 /// are marked with shallow_flag. The list of border/shallow commits
 /// are also returned.
-///
-/// Placeholder: needs revision.c.
-pub fn get_shallow_commits_by_rev_list(argv: &[Vec<u8>], _shallow_flag: u32, _not_shallow_flag: u32) -> CommitList {
-    die!("not ported: finding shallow commits with 'rev-list {}'", b(&argv.join(&b' ')))
+pub fn get_shallow_commits_by_rev_list(argv: Vec<Vec<u8>>, shallow_flag: u32, not_shallow_flag: u32) -> CommitList {
+    let r = the_repository();
+    let both_flags = shallow_flag | not_shallow_flag;
+
+    // SHALLOW (excluded) and NOT_SHALLOW (included) should not be
+    // set at this point. But better be safe than sorry.
+    r.parsed_objects.clear_flags(both_flags);
+
+    is_repository_shallow(r); // make sure shallows are read
+
+    let mut revs = RevInfo::new(r, None);
+    SAVE_COMMIT_BUFFER.store(false, Relaxed);
+    setup_revisions(argv, &mut revs, None);
+
+    if !revs.prepare_walk() {
+        die!("revision walk setup failed");
+    }
+    let mut not_shallow_list = Vec::new();
+    traverse_commit_list(&mut revs, &mut not_shallow_list);
+    not_shallow_list.reverse();
+
+    if not_shallow_list.is_empty() {
+        die!("no commits selected for shallow requests");
+    }
+
+    // Mark all reachable commits as NOT_SHALLOW
+    for c in &not_shallow_list {
+        c.object.set_flags(not_shallow_flag);
+    }
+
+    // mark border commits SHALLOW + NOT_SHALLOW.
+    // We cannot clear NOT_SHALLOW right now. Imagine border
+    // commit A is processed first, then commit B, whose parent is
+    // A, later. If NOT_SHALLOW on A is cleared at step 1, B
+    // itself is considered border at step 2, which is incorrect.
+    let result = Cell::new(None);
+    for c in not_shallow_list {
+        if c.parse(r) != 0 {
+            die!("unable to parse commit {}", c.object.oid);
+        }
+        if list_iter(c.parents()).any(|parent| !parent.object.has(not_shallow_flag)) {
+            c.object.set_flags(shallow_flag);
+            list_insert(c, &result);
+        }
+    }
+
+    // Now we can clean up NOT_SHALLOW on border commits. Having
+    // both flags set can confuse the caller.
+    for c in list_iter(result.get()) {
+        if c.object.has(shallow_flag) && c.object.has(not_shallow_flag) {
+            c.object.clear_flags(not_shallow_flag);
+        }
+    }
+    result.get()
 }
 
 fn check_shallow_file_for_update(r: &'static Repository) {

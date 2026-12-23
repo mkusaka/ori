@@ -7,9 +7,11 @@ use crate::date::parse_expiry_date;
 use crate::hex::get_oid_hex;
 use crate::ident::{git_committer_info, git_ident_config};
 use crate::parse_options::*;
+use crate::reachable::mark_reachable_objects;
 use crate::reflog::*;
 use crate::refs::*;
 use crate::repository::{Repository, the_repository};
+use crate::revision::RevInfo;
 use crate::stdio::puts;
 use crate::string_list::StringList;
 use crate::usage::b;
@@ -77,11 +79,6 @@ fn opt_updateref(flags: &Cell<u32>) -> Opt<'_> {
     opt_bit(0, "updateref", flags, help, EXPIRE_REFLOGS_UPDATE_REF)
 }
 
-/// `mark_reachable_objects()` needs revision.c and reachable.c.
-fn mark_reachable_objects(_repo: &'static Repository, _verbose: bool) {
-    die!("not ported: git reflog expire --stale-fix");
-}
-
 fn expiry(opt: &Opt<'_>, arg: Option<&[u8]>, unset: bool) -> u64 {
     bug_on_opt_neg(unset);
     let arg = arg.unwrap_or_default();
@@ -137,7 +134,17 @@ fn cmd_reflog_expire(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo
     // repository. We cannot trust what's reachable from reflog if the
     // repository was pruned with older git.
     if opts.stalefix {
-        mark_reachable_objects(repo, verbose.get());
+        let mut revs = RevInfo::new(repo, prefix);
+        revs.do_not_die_on_missing_objects = true;
+        revs.ignore_missing = true;
+        revs.ignore_missing_links = true;
+        if verbose.get() {
+            printf!("Marking reachable objects...");
+        }
+        mark_reachable_objects(&mut revs, false, 0, None);
+        if verbose.get() {
+            printf!("\n");
+        }
     }
 
     let refs = get_main_ref_store(repo);

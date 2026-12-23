@@ -1,0 +1,35 @@
+git -C bitmap.git rev-list --use-bitmap-index --count main
+git -C bitmap.git rev-list --use-bitmap-index --count --all
+git -C bitmap.git rev-list --use-bitmap-index --count --objects --all
+git -C bitmap.git rev-list --use-bitmap-index --count --objects new ^side
+git -C bitmap.git rev-list --use-bitmap-index --objects main
+git -C bitmap.git rev-list --use-bitmap-index --objects new
+git -C bitmap.git rev-list --use-bitmap-index --objects new ^main~3
+git -C bitmap.git rev-list --use-bitmap-index --objects --filter=blob:none new
+git -C bitmap.git rev-list --use-bitmap-index --objects --filter=tree:0 new
+git -C bitmap.git rev-list --use-bitmap-index --objects --filter=tree:1 new
+git -C bitmap.git rev-list --use-bitmap-index --objects --filter=blob:limit=100 new
+git -C bitmap.git rev-list --use-bitmap-index --objects --filter=object:type=tag --all
+git -C bitmap.git rev-list --use-bitmap-index --objects --unpacked new
+git -C bitmap.git rev-list --use-bitmap-index --count --left-right side...pick
+git -C bitmap.git rev-list --use-bitmap-index --count --max-count=2 main
+git -C bitmap.git rev-list --use-bitmap-index main -- dir
+git -C bitmap.git rev-list --use-bitmap-index -z --objects main
+git -C bitmap.git rev-list --use-bitmap-index new
+git -C bitmap.git rev-list --use-bitmap-index --boundary new ^side
+git -C bitmap.git -c pack.useBitmapBoundaryTraversal=true rev-list --use-bitmap-index --objects new ^main~2
+git -C bitmap.git -c pack.useBitmapBoundaryTraversal=true rev-list --use-bitmap-index --count --objects new ^side ^pick
+git -C bitmap.git rev-list --test-bitmap main
+git -C bitmap.git rev-list --test-bitmap new
+git -C bitmap.git rev-list --test-bitmap
+git -C midx.git rev-list --use-bitmap-index --objects --all
+git -C midx.git rev-list --use-bitmap-index --objects new2 ^new
+git -C midx.git rev-list --use-bitmap-index --count --objects --all
+git -C midx.git rev-list --test-bitmap main
+git -C bitmap.git rev-list --disk-usage --all
+git -C bitmap.git rev-list --disk-usage --objects --all
+git -C bitmap.git rev-list --disk-usage=human --objects --all
+git -C bitmap.git rev-list --disk-usage=nope --objects --all
+git -C bitmap.git rev-list --use-bitmap-index --disk-usage --objects main
+git -C bitmap.git rev-list --use-bitmap-index --disk-usage --objects new ^side
+git -C midx.git rev-list --use-bitmap-index --disk-usage=human --objects --all

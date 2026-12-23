@@ -13,8 +13,8 @@ import argparse, json, os, random, re, shlex, subprocess, sys, tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPTS = ["t0040-parse-options.sh"]
-PORTED = ["early-scan-options", "parse-options", "parse-options-flags", "parse-subcommand", "string-list"]
+SCRIPTS = ["t0040-parse-options.sh", "t6601-path-walk.sh"]
+PORTED = ["early-scan-options", "parse-options", "parse-options-flags", "parse-subcommand", "path-walk", "string-list"]
 ABBREV = "GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS"
 SHIM = """#!/usr/bin/env python3
 import json, os, sys

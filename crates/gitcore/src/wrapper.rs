@@ -342,6 +342,12 @@ pub fn stat(path: &[u8]) -> Option<Stat> {
     stat_with(|st| unsafe { libc::stat(p.as_ptr(), st) })
 }
 
+pub fn utime(path: &[u8], atime: i64, mtime: i64) -> bool {
+    let times = libc::utimbuf { actime: atime, modtime: mtime };
+    // SAFETY: valid C string and times.
+    unsafe { libc::utime(cstr(path).as_ptr(), &times) == 0 }
+}
+
 pub fn lstat(path: &[u8]) -> Option<Stat> {
     let p = cstr(path);
     // SAFETY: valid C string and output pointer.

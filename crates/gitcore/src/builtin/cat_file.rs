@@ -256,7 +256,8 @@ fn expand_atom(sb: &mut Vec<u8>, atom: &[u8], data: &mut ExpandData) -> bool {
         b"objectsize" if mark => data.want |= WANT_SIZE,
         b"objectsize" => addf!(*sb, "{}", data.size),
         b"objectsize:disk" if mark => data.want |= WANT_DISK_SIZE,
-        b"objectsize:disk" => addf!(*sb, "{}", data.disk_size),
+        // Negative if an index is damaged
+        b"objectsize:disk" => addf!(*sb, "{}", data.disk_size as u64),
         b"rest" if mark => data.split_on_whitespace = true,
         b"rest" => sb.extend_from_slice(data.rest.as_deref().unwrap_or_default()),
         b"deltabase" if mark => data.want |= WANT_DELTA_BASE,
