@@ -41,8 +41,8 @@ use crate::worktree::*;
 use crate::wrapper::{close, mkdir, rename, rmdir, unlink, unlink_or_warn, write_file_buf, xread};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 
 type Args = Vec<Vec<u8>>;
 type Prefix = Option<&'static [u8]>;
@@ -163,38 +163,27 @@ fn prune(mut args: Args, prefix: Prefix, _settings: &Settings) -> i32 {
     0
 }
 
-/// The directories that a failure removes.
-struct Junk {
-    git_dir: Vec<u8>,
-    work_tree: Option<Vec<u8>>,
-    pid: u32,
-}
-
-static JUNK: Mutex<Option<Junk>> = Mutex::new(None);
-static JUNK_SIGNAL: AtomicI32 = AtomicI32::new(0);
+/// The directories that a failure removes. Set once each, as signal handlers
+/// need them.
+static JUNK_GIT_DIR: OnceLock<Vec<u8>> = OnceLock::new();
+static JUNK_WORK_TREE: OnceLock<Vec<u8>> = OnceLock::new();
+static IS_JUNK: AtomicBool = AtomicBool::new(false);
+static JUNK_PID: AtomicU32 = AtomicU32::new(0);
 
 fn remove_junk() {
-    let junk = JUNK.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(junk) = junk.filter(|junk| junk.pid == std::process::id()) {
-        remove_dir_recursively(&junk.git_dir, 0);
-        if let Some(work_tree) = &junk.work_tree {
-            remove_dir_recursively(work_tree, 0);
-        }
+    if !IS_JUNK.load(SeqCst) || std::process::id() != JUNK_PID.load(SeqCst) {
+        return;
+    }
+    for path in [&JUNK_GIT_DIR, &JUNK_WORK_TREE].into_iter().filter_map(OnceLock::get) {
+        remove_dir_recursively(path, 0);
     }
 }
 
-/// C removes the directories in the handler, which is not async-signal-safe.
-/// This leaves it to [`handle_junk_signal`].
+/// Like upstream's, not async-signal-safe: a signal in the middle of an
+/// allocation can block the process.
 extern "C" fn remove_junk_on_signal(signo: i32) {
-    JUNK_SIGNAL.store(signo, SeqCst);
-}
-
-fn handle_junk_signal() {
-    let signo = JUNK_SIGNAL.load(SeqCst);
-    if signo != 0 {
-        remove_junk();
-        sigchain::pop_and_raise(signo);
-    }
+    remove_junk();
+    sigchain::pop_and_raise(signo);
 }
 
 fn worktree_basename(path: &[u8]) -> &[u8] {
@@ -366,14 +355,11 @@ fn add_worktree(path: &[u8], refname: &[u8], opts: &AddOpts, use_relative_paths:
     }
     let id = worktree_basename(&git_dir).to_vec();
 
+    JUNK_PID.store(std::process::id(), SeqCst);
     atexit(remove_junk);
     sigchain::push_common(remove_junk_on_signal);
-    let set_junk = |work_tree: Option<Vec<u8>>| {
-        let junk = Junk { git_dir: git_dir.clone(), work_tree, pid: std::process::id() };
-        *JUNK.lock().unwrap_or_else(|e| e.into_inner()) = Some(junk);
-        handle_junk_signal();
-    };
-    set_junk(None);
+    JUNK_GIT_DIR.set(git_dir.clone()).expect("one worktree is added");
+    IS_JUNK.store(true, SeqCst);
 
     // lock the incomplete repo so prune won't delete it, unlock
     // after the preparation is over.
@@ -384,7 +370,7 @@ fn add_worktree(path: &[u8], refname: &[u8], opts: &AddOpts, use_relative_paths:
     if safe_create_leading_directories(Some(repo), &dotgit).is_err() {
         die_errno!("could not create leading directories of '{}'", b(&dotgit));
     }
-    set_junk(Some(path.to_vec()));
+    JUNK_WORK_TREE.set(path.to_vec()).expect("one worktree is added");
 
     write_worktree_linking_files(repo, &dotgit, &[&git_dir[..], b"/gitdir"].concat(), use_relative_paths);
     write_line(&[&git_dir[..], b"/commondir"].concat(), b"../..");
@@ -435,9 +421,8 @@ fn add_worktree(path: &[u8], refname: &[u8], opts: &AddOpts, use_relative_paths:
         if opts.checkout.get() { checkout_worktree(opts, &child_env) } else { 0 }
     };
     let ret = fill();
-    handle_junk_signal();
     if ret == 0 {
-        JUNK.lock().unwrap_or_else(|e| e.into_inner()).take();
+        IS_JUNK.store(false, SeqCst);
     }
     sigchain::pop_common();
 

@@ -34,7 +34,7 @@ use gitcore::usage::b;
 use gitcore::{addf, die, eprintf, error, printf, sigchain, xstrfmt};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HTTP_PUSH_USAGE: &str = "git http-push [--all] [--dry-run] [--force] [--verbose] <remote> [<head>...]\n";
@@ -723,15 +723,24 @@ impl Push {
         let signo = SIGNAL.swap(0, SeqCst);
         if signo != 0 {
             self.remove_locks();
-            sigchain::pop_and_raise(signo);
+            // Once more through all handlers, as others may have been added
+            // after this one.
+            LOCKS_REMOVED.store(true, SeqCst);
+            // SAFETY: raise() has no preconditions.
+            unsafe { libc::raise(signo) };
         }
     }
 }
 
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
+static LOCKS_REMOVED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn remove_locks_on_signal(signo: i32) {
-    SIGNAL.store(signo, SeqCst);
+    if LOCKS_REMOVED.load(SeqCst) {
+        sigchain::pop_and_raise(signo);
+    } else {
+        SIGNAL.store(signo, SeqCst);
+    }
 }
 
 /// extract hex from sharded "xx/x{38}" filename

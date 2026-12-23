@@ -676,6 +676,28 @@ fn hook() {
     }
 }
 
+/// A signal in the middle of `git worktree add`, while the lock of a reference
+/// is held: what was made is removed, and the signal ends the command at once.
+#[test]
+fn interrupted_worktree_add() {
+    use std::os::unix::process::ExitStatusExt;
+    let Some(pair) = Pair::new("worktree-signal") else { return };
+    let identity = ["-c", "user.name=A", "-c", "user.email=a@example.com"];
+    pair.upstream_git(&[&identity[..], &["commit", "-q", "--allow-empty", "-m", "one"]].concat());
+    for (signal, expected) in [("TERM", libc::SIGTERM), ("INT", libc::SIGINT), ("HUP", libc::SIGHUP)] {
+        let hook = format!("#!/bin/sh\ncase $1 in prepared) kill -{signal} $PPID;; esac\n");
+        pair.file(".git/hooks/reference-transaction", hook, 0o755);
+        for side in ["theirs", "ours"] {
+            let out = pair.command(side).args(["worktree", "add", "-q", "--detach", "wt"]).output().unwrap();
+            assert_eq!(out.status.signal(), Some(expected), "{side}: {out:?}");
+            assert_eq!(text(&out.stderr), "", "{side}: goes on after {signal}");
+            let dir = pair.root.join(side).join("dir");
+            assert!(!dir.join("wt").exists(), "{side}: {signal}");
+            assert!(!dir.join(".git/worktrees/wt").exists(), "{side}: {signal}");
+        }
+    }
+}
+
 #[test]
 fn unknown_commands() {
     let Some(pair) = Pair::new("unknown") else { return };
