@@ -2,8 +2,9 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    check_ref_format, column, config, credential, diff, get_tar_commit_id, hook, init_db, interpret_trailers, mailinfo,
-    mailsplit, prune_packed, show_index, stripspace, url_parse,
+    cat_file, check_ref_format, column, config, credential, diff, get_tar_commit_id, hash_object, hook, init_db,
+    interpret_trailers, ls_tree, mailinfo, mailsplit, mktag, mktree, prune_packed, show_index, stripspace, unpack_file,
+    url_parse, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -396,7 +397,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("branch", None, RUN_SETUP | DELAY_PAGER_CONFIG),
     cmd("bugreport", None, RUN_SETUP_GENTLY),
     cmd("bundle", None, RUN_SETUP_GENTLY),
-    cmd("cat-file", None, RUN_SETUP),
+    cmd("cat-file", Some(cat_file::cmd_cat_file), RUN_SETUP),
     cmd("check-attr", None, RUN_SETUP),
     cmd("check-ignore", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("check-mailmap", None, RUN_SETUP),
@@ -441,7 +442,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("gc", None, RUN_SETUP),
     cmd("get-tar-commit-id", Some(get_tar_commit_id::cmd_get_tar_commit_id), NO_PARSEOPT),
     cmd("grep", None, RUN_SETUP_GENTLY),
-    cmd("hash-object", None, 0),
+    cmd("hash-object", Some(hash_object::cmd_hash_object), 0),
     cmd("help", None, 0),
     cmd("history", None, RUN_SETUP),
     cmd("hook", Some(hook::cmd_hook), RUN_SETUP_GENTLY),
@@ -453,7 +454,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("log", None, RUN_SETUP),
     cmd("ls-files", None, RUN_SETUP),
     cmd("ls-remote", None, RUN_SETUP_GENTLY),
-    cmd("ls-tree", None, RUN_SETUP),
+    cmd("ls-tree", Some(ls_tree::cmd_ls_tree), RUN_SETUP),
     cmd("mailinfo", Some(mailinfo::cmd_mailinfo), RUN_SETUP_GENTLY),
     cmd("mailsplit", Some(mailsplit::cmd_mailsplit), NO_PARSEOPT),
     cmd("maintenance", None, RUN_SETUP),
@@ -467,8 +468,8 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("merge-recursive-theirs", None, RUN_SETUP | NEED_WORK_TREE | NO_PARSEOPT),
     cmd("merge-subtree", None, RUN_SETUP | NEED_WORK_TREE | NO_PARSEOPT),
     cmd("merge-tree", None, RUN_SETUP),
-    cmd("mktag", None, RUN_SETUP),
-    cmd("mktree", None, RUN_SETUP),
+    cmd("mktag", Some(mktag::cmd_mktag), RUN_SETUP),
+    cmd("mktree", Some(mktree::cmd_mktree), RUN_SETUP),
     cmd("multi-pack-index", None, RUN_SETUP),
     cmd("mv", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("name-rev", None, RUN_SETUP),
@@ -517,7 +518,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("switch", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("symbolic-ref", None, RUN_SETUP),
     cmd("tag", None, RUN_SETUP | DELAY_PAGER_CONFIG),
-    cmd("unpack-file", None, RUN_SETUP | NO_PARSEOPT),
+    cmd("unpack-file", Some(unpack_file::cmd_unpack_file), RUN_SETUP | NO_PARSEOPT),
     cmd("unpack-objects", None, RUN_SETUP | NO_PARSEOPT),
     cmd("update-index", None, RUN_SETUP),
     cmd("update-ref", None, RUN_SETUP),
@@ -533,7 +534,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("version", Some(help::cmd_version), 0),
     cmd("whatchanged", None, RUN_SETUP | DEPRECATED),
     cmd("worktree", None, RUN_SETUP),
-    cmd("write-tree", None, RUN_SETUP),
+    cmd("write-tree", Some(write_tree::cmd_write_tree), RUN_SETUP),
 ];
 
 fn get_builtin(s: &[u8]) -> Option<&'static CmdStruct> {

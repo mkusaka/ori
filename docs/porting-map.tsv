@@ -242,3 +242,10 @@ rerere.c	gitcore::rerere	ported
 prune-packed.c	gitcore::prune_packed	ported
 builtin/prune-packed.c	gitcore::builtin::prune_packed	ported
 builtin/show-index.c	gitcore::builtin::show_index	ported
+builtin/cat-file.c	gitcore::builtin::cat_file	partial (remote-object-info waits for transport.c)
+builtin/hash-object.c	gitcore::builtin::hash_object	ported
+builtin/ls-tree.c	gitcore::builtin::ls_tree	ported
+builtin/mktag.c	gitcore::builtin::mktag	ported
+builtin/mktree.c	gitcore::builtin::mktree	ported
+builtin/unpack-file.c	gitcore::builtin::unpack_file	ported
+builtin/write-tree.c	gitcore::builtin::write_tree	ported
