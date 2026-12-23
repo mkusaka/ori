@@ -7,7 +7,8 @@
 //! Sources of table data. Ported from blocksource.c and reftable-blocksource.h.
 
 use super::error::{Error, Result};
-use super::system::{self, Mmap};
+use super::system;
+use crate::mmap::Mmap;
 use std::rc::Rc;
 
 enum Inner {
@@ -58,7 +59,7 @@ impl BlockSource {
     fn bytes(&self) -> &[u8] {
         match &*self.0 {
             Inner::Buf(v) => v,
-            Inner::File(m) => m.as_slice(),
+            Inner::File(m) => m,
         }
     }
 

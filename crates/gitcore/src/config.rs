@@ -8,6 +8,7 @@ use crate::ctype::{isalnum, isalpha, isspace};
 use crate::exec_cmd::system_path;
 use crate::hash::ObjectId;
 use crate::lockfile::LockFile;
+use crate::mmap::{Mmap, mmap_os_err};
 use crate::parse::*;
 use crate::path::*;
 use crate::quote::{sq_dequote_step, sq_quote_buf, sq_quote_buf_pretty};
@@ -2061,14 +2062,13 @@ fn rewrite_config<'a>(
         error_errno!("fstat on {} failed", b(config_filename));
         return CONFIG_INVALID_FILE;
     };
-    let mut contents = vec![0; st.st_size as usize];
-    if s_isdir(st.st_mode) || pread_in_full(in_fd, &mut contents, 0) != contents.len() as isize {
-        if s_isdir(st.st_mode) {
+    let Some(contents) = Mmap::map(in_fd, 0, st.st_size as usize) else {
+        if errno() == libc::ENODEV && s_isdir(st.st_mode) {
             set_errno(libc::EISDIR);
         }
-        error_errno!("unable to mmap '{}'", b(config_filename));
+        error_errno!("unable to mmap '{}'{}", b(config_filename), mmap_os_err());
         return CONFIG_INVALID_FILE;
-    }
+    };
     if chmod(lock.path(), u32::from(st.st_mode) & 0o7777) < 0 {
         error_errno!("chmod on {} failed", b(lock.path()));
         return CONFIG_NO_WRITE;
