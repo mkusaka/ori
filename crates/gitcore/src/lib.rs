@@ -135,6 +135,7 @@ pub mod promisor_remote;
 pub mod prompt;
 pub mod protocol;
 pub mod protocol_caps;
+pub mod prune_packed;
 pub mod pseudo_merge;
 pub mod quote;
 pub mod read_cache;

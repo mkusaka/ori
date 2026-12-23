@@ -266,3 +266,6 @@ repack-promisor.c	gitcore::repack_promisor	ported
 grep.c	gitcore::grep	ported (submodules and .gitmodules wait for submodule-config.c)
 builtin/grep.c	gitcore::builtin::grep	partial (--recurse-submodules waits for submodule.c)
 gettext.c	gitcore::gettext	partial (only is_utf8_locale(); messages are not translated)
+prune-packed.c	gitcore::prune_packed	ported
+builtin/prune-packed.c	gitcore::builtin::prune_packed	ported
+builtin/show-index.c	gitcore::builtin::show_index	ported

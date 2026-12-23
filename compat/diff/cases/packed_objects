@@ -1,0 +1,28 @@
+# show-index
+git show-index <v2.idx
+git show-index <v1.idx
+git show-index <v2-64.idx
+git show-index --object-format=sha1 <v2.idx
+git show-index --object-format=sha256 <v2-sha256.idx
+cd s256 && git show-index <../v2-sha256.idx
+cd s256 && git show-index <../v2.idx
+cd s256 && git show-index --object-format=sha1 <../v2.idx
+cd .. && git show-index <repo/v2.idx
+cd .. && git show-index --object-format=sha256 <repo/v2-sha256.idx
+git show-index --object-format=md5 <v2.idx
+for f in short-header short-fanout short-oids short-crc short-offsets short-v1 version3 unordered /dev/null; do git show-index <$f; echo $?; done
+git show-index -h
+git show-index --bogus
+# prune-packed
+git prune-packed
+git prune-packed -n
+git prune-packed --dry-run
+git prune-packed -q
+git prune-packed -n -q
+git prune-packed --no-quiet
+git prune-packed --no-dry-run
+git prune-packed x
+git prune-packed -h
+cd s256 && git prune-packed -n && git prune-packed
+rm .git/objects/pack/*.idx && git prune-packed
+git prune-packed && git prune-packed && git count-objects -v
