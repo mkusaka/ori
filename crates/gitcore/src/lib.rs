@@ -158,6 +158,7 @@ pub mod prune_packed;
 pub mod pseudo_merge;
 pub mod quote;
 pub mod read_cache;
+pub mod rebase;
 pub mod reflog;
 pub mod reflog_walk;
 pub mod refs;

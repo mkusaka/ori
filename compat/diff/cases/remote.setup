@@ -1,0 +1,57 @@
+# The other side of a connection is always upstream's.
+server=$(dirname "$(command -v git)")
+git init -q -b main .
+git commit -q --allow-empty -m one
+git clone -q --bare . ../up
+git -C ../up update-ref refs/heads/topic main
+git -C ../up update-ref refs/heads/new main
+git -C ../up update-ref refs/heads/skip main
+git -C ../up tag -m tag v1 main
+git commit -q --allow-empty -m two
+git branch topic
+git branch side HEAD~1
+git remote add origin ../up
+git config remote.origin.uploadpack "$server/git-upload-pack"
+git config --add remote.origin.fetch ^refs/heads/skip
+git update-ref refs/remotes/origin/main HEAD~1
+git update-ref refs/remotes/origin/topic HEAD~1 -m "some message"
+git update-ref refs/remotes/origin/gone HEAD~1
+git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main -m "clone: from there"
+git symbolic-ref refs/remotes/origin/dangling refs/remotes/origin/none
+cat >>.git/config <<EOF
+[remote "fork"]
+	url = ../fork.git
+	url = ../second.git
+	pushurl = ../push.git
+	fetch = +refs/heads/*:refs/remotes/fork/*
+	push = refs/heads/*:refs/heads/me/*
+	push = +refs/heads/side
+	push = :refs/heads/old
+	push = :
+	partialCloneFilter = blob:none
+[remote "mirror"]
+	url = ../up
+	fetch = +refs/*:refs/*
+	mirror = true
+[remote "nested/one"]
+	url = nested
+	fetch = +refs/heads/*:refs/remotes/nested/one/*
+[branch "main"]
+	remote = origin
+	merge = refs/heads/main
+[branch "topic"]
+	remote = origin
+	merge = refs/heads/topic
+	merge = refs/heads/main refs/heads/more
+	pushRemote = fork
+[branch "side"]
+	remote = origin
+	merge = refs/heads/side
+	rebase = true
+EOF
+mkdir -p .git/remotes .git/branches
+printf 'URL: ../legacy\nPull: refs/heads/main:refs/remotes/legacy/main\nPush: refs/heads/main\n' >.git/remotes/legacy
+echo '../branch#dev' >.git/branches/short
+for remote in fork mirror nested/one; do
+	git config "remote.$remote.uploadpack" "$server/git-upload-pack"
+done

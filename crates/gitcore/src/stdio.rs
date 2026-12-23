@@ -211,6 +211,14 @@ pub fn stdout() -> MutexGuard<'static, Stream> {
     STDOUT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Standard error for functions that write to a stream; every line is written
+/// at once.
+pub fn stderr() -> Stream {
+    let mut stream = Stream::standard(2);
+    stream.line_buffered = Some(true);
+    stream
+}
+
 pub fn flush_stdout() -> bool {
     stdout().flush()
 }

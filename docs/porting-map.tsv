@@ -307,3 +307,10 @@ patch-ids.c	gitcore::patch_ids	ported
 reflog-walk.c	gitcore::reflog_walk	ported
 bisect.c	gitcore::bisect	partial (only the names of the terms)
 sequencer.c	gitcore::sequencer	partial (only append_signoff)
+builtin/fetch-pack.c	gitcore::builtin::fetch_pack	ported
+builtin/send-pack.c	gitcore::builtin::send_pack	ported
+builtin/push.c	gitcore::builtin::push	ported
+builtin/remote.c	gitcore::builtin::remote	ported
+builtin/fetch.c	gitcore::builtin::fetch	ported (git maintenance is not there yet)
+builtin/ls-remote.c	gitcore::builtin::ls_remote	ported
+rebase.c	gitcore::rebase	ported

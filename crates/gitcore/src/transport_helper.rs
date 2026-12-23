@@ -22,6 +22,7 @@ use crate::sigchain;
 use crate::stdio::{Stream, exit};
 use crate::strbuf;
 use crate::string_list::StringList;
+use crate::tempfile::register_tempfile;
 use crate::transport::*;
 use crate::usage::{b, errno, strerror};
 use crate::wrapper::{close, getenv, rename, write_in_full, xread, xwrite};
@@ -516,7 +517,8 @@ impl Transport {
             }
         }
         for name in lockfiles {
-            self.pack_lockfiles.append(name);
+            let registered = register_tempfile(&name);
+            self.pack_lockfiles.append(name).util = Some(registered);
         }
         the_repository().objects().reprepare();
         0
