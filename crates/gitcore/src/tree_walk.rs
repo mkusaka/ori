@@ -12,6 +12,7 @@ use crate::pathspec::{
 use crate::repository::{Repository, the_repository};
 use crate::trace2;
 use crate::tree::name_compare;
+use crate::xdiff::xutils::memchr;
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 
@@ -71,7 +72,7 @@ impl<'a> TreeDesc<'a> {
         let (mode, rest) = parse_mode(buf).ok_or("malformed mode in tree entry")?;
         // The check above ensures that there is a NUL which is followed by
         // enough data.
-        let len = rest.iter().position(|&c| c == 0).ok_or("too-short tree object")?;
+        let len = memchr(0, rest).ok_or("too-short tree object")?;
         if len == 0 {
             return Err("empty filename in tree entry");
         }

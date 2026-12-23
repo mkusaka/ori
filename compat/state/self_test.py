@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Controls of the comparison: every kind of difference must be found, and what
+is normalised must not be. Uses upstream only."""
+import io, os, shutil, struct, subprocess, sys, tempfile, time, zipfile
+from pathlib import Path
+
+import compare, processes, programs, snapshot
+
+WORK = Path(os.environ.get("ORI_WORK", Path(__file__).resolve().parents[2] / ".work"))
+failures = 0
+
+
+def check(name, good, shown=""):
+    global failures
+    failures += not good
+    print("ok" if good else "NOT OK", name, "" if good else shown)
+
+
+class Repository:
+    def __init__(self, directory):
+        self.top = Path(directory)
+        self.trash = self.top / "trash"
+        self.trash.mkdir()
+        self.env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(self.top),
+                    "GIT_CONFIG_NOSYSTEM": "1", **{f"GIT_{who}_{key}": value for who in ("AUTHOR", "COMMITTER")
+                    for key, value in (("NAME", "A"), ("EMAIL", "a@example.com"), ("DATE", "1112354055 +0200"))}}
+        self.sh("""git init -q . && mkdir d && echo a >a && echo b >d/b && ln -s a l && git add . && git commit -qm one &&
+                echo c >>a && git commit -qam two && git branch side && git tag -am tag v1 && git gc -q &&
+                echo d >>a && git commit -qam three && git update-index --untracked-cache && git status >/dev/null &&
+                git worktree add -q ../trash/w side 2>/dev/null; git repack -dq --write-midx""")
+        self.snapshots = snapshot.Snapshots(self.trash, snapshot.Store(self.top / "store"), int(time.time()) + 3600)
+        self.snapshots.take()
+
+    def sh(self, script):
+        subprocess.run(["sh", "-c", script], cwd=self.trash, env=self.env, check=True)
+
+    def changes(self, script):
+        self.sh(script)
+        changed, removed = self.snapshots.take()
+        return changed, removed
+
+
+def flip(file, offset, value=None):
+    """Changes one bit."""
+    return (f"chmod u+w {file} && python3 -I -c 'import sys; f = open(sys.argv[1], \"r+b\"); d = bytearray(f.read()); "
+            f"d[{offset}] ^= {value or 1}; f.seek(0); f.write(d)' {file}")
+
+
+def states(directory):
+    repo = Repository(directory)
+    loose = "$(find .git/objects/?? -type f | sort | head -1)"
+    for name, script, path in [
+        ("a bit of an object name in the index", flip(".git/index", 12 + 40), ".git/index"),
+        ("the mode in the index", "git update-index --chmod=+x a", ".git/index"),
+        ("the stage in the index", "git update-index --force-remove a && printf '100644 %s 2\\ta\\n' "
+         "$(git rev-parse HEAD:a) | git update-index --index-info", ".git/index"),
+        ("assume-unchanged in the index", "git reset -q && git update-index --assume-unchanged a", ".git/index"),
+        ("skip-worktree in the index", "git update-index --skip-worktree a", ".git/index"),
+        ("the version of the index", "git update-index --index-version 4", ".git/index"),
+        ("a missing cache tree", "git read-tree HEAD && git update-index --refresh -q; echo n >n && git add n", ".git/index"),
+        ("the size in the index", "git reset -q && echo long >>a", "a"),
+        ("the untracked cache", "echo u >u && git update-index --untracked-cache && git status >/dev/null", ".git/index"),
+        ("a split index", "git update-index --split-index", ".git/index"),
+        ("a ref", "git update-ref refs/heads/side HEAD~2", ".git/refs/heads/side"),
+        ("a symbolic ref", "git symbolic-ref refs/x refs/heads/side", ".git/refs/x"),
+        ("a packed ref", "sed -i '' 's/v1$/v2/' .git/packed-refs", ".git/packed-refs"),
+        ("the message of a reflog", "sed -i '' '1s/$/x/' .git/logs/HEAD", ".git/logs/HEAD"),
+        ("the time of a reflog", "sed -i '' '1s/1112354055/1112354056/' .git/logs/HEAD", ".git/logs/HEAD"),
+        ("a loose object", "echo loose | git hash-object -w --stdin >/dev/null", ".git/objects/"),
+        ("the contents of a loose object", flip(loose, 9), ".git/objects/"),
+        ("a pack with other objects", "git repack -adq", ".git/objects/pack/pack-{"),
+        ("the configuration", "git config a.b c", ".git/config"),
+        ("a state file", "git rev-parse HEAD >.git/MERGE_HEAD", ".git/MERGE_HEAD"),
+        ("a lock that is left", ": >.git/index.lock", ".git/index.lock"),
+        ("the mode of a file", "chmod +x a", "a"),
+        ("the mode of a directory", "chmod 700 d", "d/"),
+        ("the target of a link", "ln -sf d l", "l"),
+        ("an empty directory", "mkdir empty", "empty/"),
+        ("a hard link", "ln a hard", "a"),
+        ("the end of a large file", "dd if=/dev/zero of=large bs=1m count=2 2>/dev/null; echo 1 >>large", "large"),
+        ("a second temporary file with the same contents", "echo x >.merge_file_aaaaaa && echo x >.merge_file_bbbbbb", ".merge_file_{6fcf9dfbd479ed82} 1"),
+    ]:
+        changed, removed = repo.changes(script)
+        check(f"finds {name}", any(c.startswith(path) for c in [*changed, *removed]), str(changed)[:300])
+    names = f"{'1' * 40} {'2' * 64}\\n", f"{'3' * 40} {'4' * 64}\\n"
+    maps = [state_text(repo, ".git/objects/loose-object-idx", f"printf '# loose-object-idx\\n{''.join(lines)}' >.git/objects/loose-object-idx")
+            for lines in (names, names[::-1], (names[0], names[1].replace("4", "5", 1)))]
+    check("ignores the order of loose-object-idx, but no line", maps[0] == maps[1] != maps[2], str(maps))
+    repo.sh("rm -f .git/index.lock .git/MERGE_HEAD .git/objects/loose-object-idx")
+    repo.snapshots.take()
+    changed, _ = repo.changes("git update-index --no-split-index --no-skip-worktree a; git reset -q --hard; sleep 1; "
+                              "git update-index --really-refresh")
+    before = repo.snapshots.state[".git/index"]
+    repo.changes("sleep 1; cp a a.new && mv a.new a && git update-index --refresh")
+    check("ignores the times and inodes in the index", repo.snapshots.state[".git/index"] == before)
+    repo.changes("touch a")
+    check("a difference between index and file is found when the index is written",
+          "stat file-ctime-mtime " in state_text(repo, ".git/index", "sleep 1; touch a; git update-index --assume-unchanged d/b"))
+    now = snapshot.Snapshots(repo.trash, snapshot.Store(repo.top / "store"), int(time.time()) - 5)
+    now.take()
+    one = subprocess.run(["sh", "-c", "GIT_COMMITTER_DATE= git reset -q HEAD~1 && sleep 2"], cwd=repo.trash, env=repo.env)
+    text = now.store.get(now.take()[0][".git/logs/HEAD"].split()[1]).decode()
+    check("shows times of the run as <now>", one.returncode == 0 and "> <now> " in text and "1112354055" in text, text)
+
+
+def state_text(repo, path, script):
+    repo.changes(script)
+    return repo.snapshots.store.get(repo.snapshots.state[path].split()[1]).decode()
+
+
+def reftables(directory):
+    trash = Path(directory) / "r"
+    env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_COMMITTER_NAME": "A", "GIT_COMMITTER_EMAIL": "a@example.com", "GIT_COMMITTER_DATE": "1112354055 +0200",
+           "GIT_AUTHOR_NAME": "A", "GIT_AUTHOR_EMAIL": "a@example.com", "GIT_AUTHOR_DATE": "1112354055 +0200"}
+
+    def sh(script):
+        subprocess.run(["sh", "-c", script], cwd=trash.parent, env=env, check=True)
+    results = []
+    for extra in "", "", "git -C r update-ref refs/heads/f199 HEAD~1", "git -C r update-ref -m other refs/heads/f7 HEAD~1":
+        sh("rm -rf r; git init -q --ref-format=reftable r; cd r; git commit -q --allow-empty -m one; "
+           "git commit -q --allow-empty -m two; git tag -am x v1; "
+           "for i in $(seq 200); do echo create refs/heads/f$i HEAD; done | git update-ref --create-reflog --stdin;"
+           "git pack-refs; git symbolic-ref refs/x refs/heads/f1")
+        sh(extra or ":")
+        s = snapshot.Snapshots(trash, snapshot.Store(Path(directory) / "store"), int(time.time()) + 3600)
+        s.take()
+        results.append({k: v for k, v in s.state.items() if "/reftable/" in k})
+        text = "\n".join(s.store.get(v.split()[1]).decode() for k, v in s.state.items() if k.endswith(".ref"))
+    check("reads all refs and logs of a reftable", text.count("ref refs/heads/f") == 201 and
+          text.count("log refs/heads/f") == 201, str(text.count("log refs/heads/f")))
+    check("ignores the random part of the names of reftables", results[0] == results[1])
+    check("finds a ref in a reftable", results[0] != results[2])
+    check("finds a log in a reftable", results[2] != results[3])
+
+
+def runs(directory):
+    top = Path(directory)
+    programs.observed(WORK / "upstream-install", top / "p")
+    log = top / "log"
+    env = {"PATH": f"{top}/p/bin:/usr/bin:/bin", "HOME": str(top), "GIT_CONFIG_NOSYSTEM": "1", "ORI_OBSERVE": str(log),
+           "GIT_EXEC_PATH": f"{top}/p/libexec/git-core"}
+
+    def observe(script):
+        log.write_bytes(b"")
+        subprocess.run(["sh", "-c", script], cwd=top, env=env, capture_output=True)
+        return processes.read(log.read_bytes(), [])
+
+    def found(a, b):
+        return {kind for kind, *_ in compare.compare_processes(observe(a), observe(b), "")}
+    observe("git init -q r")
+    base = "cd r; git rev-parse --git-dir; git -c alias.x='!git rev-parse --is-bare-repository; exit $(cat code)' x"
+    (top / "r/code").write_text("3")
+    tree = observe(base)
+    check("reads the tree of processes", [len(tree), tree[1].status, tree[0].streams[1][0]] == [2, 3, b".git\n"]
+          and any(compare.name(g)[0] == "git" for c in tree[1].children for g in c.children), str(tree))
+    check("two equal runs are equal", found(base, base) == set(), str(found(base, base)))
+    check("finds an argument", "started" in found(base, base.replace("--git-dir", "--git-common-dir")))
+    check("finds a missing child", "started" in found(base, base.replace("git rev-parse --is-bare-repository;", ":;")))
+    for name, one, two in [
+        ("status", "echo 3 >r/code", "echo 4 >r/code"),
+        ("stdout", "git -C r config core.bare true", "git -C r config core.bare false"),
+        ("stderr", "echo a >r/other", "rm -f r/other"),
+    ]:
+        def after(change):
+            observe(change)
+            return observe(f"{base}; GIT_DIR=$(cat other) git rev-parse")
+        kinds = {kind for kind, *_ in compare.compare_processes(after(one), after(two), "")}
+        check(f"finds the {name}", name in kinds, str(kinds))
+    long = [observe(f"cd r; (dd if=/dev/zero bs=1m count=2; echo {end}) 2>/dev/null >l; "
+                    "git update-ref refs/l $(git hash-object -w l); git cat-file blob refs/l")
+            for end in "12"]
+    ends = [[compare.text(v, None) for v in (x, y)] for kind, *_, x, y in compare.compare_processes(*long, "") if kind == "stdout"]
+    check("finds a difference at the end of a long output", len(ends) == 2 and all(x != y for x, y in ends), str(len(ends)))
+    first, second = (b"".join(processes.HEAD.pack(0x5342534F, len(p), ord(k), pid, a, 0, time) + p for k, pid, a, time, p in [
+        ("S", 7, 0, 0, b"/\0git\0one\0"), ("E", 7, 0, 5, b""),
+        ("A", 8, 0, later, struct.pack("<i", 7)), ("S", 8, 0, later, b"/\0git\0two\0")]) for later in (6, 6 + 10 ** 9))
+    check("knows a process id that is used again", [len(processes.read(log, [])) for log in (first, second)] == [1, 2])
+    child = observe("cd r; git -c alias.x='!kill -9 $$' x")[0].children[0]
+    check("sees the signal that ended a child", child.status == "signal 9", str(child))
+
+
+def texts(_):
+    for name in ".merge_file_{}\t{}\n", "/tmp/git-blob-{}/{}\n":
+        a, b, c = (compare.text(name.format(*parts).encode(), None) for parts in
+                   [("a1b2c3", "one"), ("d4e5f6", "one"), ("a1b2c3", "two")])
+        check(f"ignores the random part of {name.strip()}", a == b != c, a + b + c)
+    for first, same, other in [("/x/.tmp-12-pack", "/x/.tmp-13-pack", "/y/.tmp-12-pack"),
+                               ("--keep=fetch-pack 1 on a", "--keep=fetch-pack 2 on a", "--keep=receive-pack 1 on a"),
+                               ("--refs-snapshot=/o/bitmap-ref-tips_abcdef", "--refs-snapshot=/o/bitmap-ref-tips_ghijkl",
+                                "--refs-snapshot=/p/bitmap-ref-tips_abcdef")]:
+        a, b, c = (compare.TEMPORARY.sub("<>", argument) for argument in (first, same, other))
+        check(f"ignores only the temporary part of {first}", a == b != c, a + b + c)
+    line = "13:31:17.0{} a.c:{}  | d0 | main  | region_leave | r1  |  0.01{} |  0.000{} | index  | label:{}\n"
+    event = '{{"event":"{}","sid":"x","time":"2026-01-01T0{}:00:00.0Z","file":"a.c","line":{},"t_abs":0.0{}}}\n'
+    a, b, c = (compare.text(line.format(*v).encode(), None) for v in
+               [("44432", 12, 3456, 131, "x"), ("55555", 7, 5555, 132, "x"), ("44432", 12, 3456, 131, "y")])
+    check("ignores times and source lines of trace2, but no labels", a == b != c, a + b + c)
+    a, b, c = (compare.text(event.format(*v).encode(), None) for v in
+               [("exit", 1, 2, 3), ("exit", 4, 5, 6), ("data", 1, 2, 3)])
+    check("the same for its events", a == b != c, a + b + c)
+    line = lambda *parts: b"".join(b"%04x%s" % (len(p) + 4, p) for p in parts) + b"0000"
+    a, b, c, d = (compare.text(v, None) for v in (line(b"x\n", b"\2ab", b"\2c"), line(b"x\n", b"\2a", b"\2bc"),
+                                                  line(b"x\n", b"\2a", b"\1bc"), line(b"x\n", b"\2ab", b"\2d")))
+    check("ignores where packets of a side band end, but not the band or the data", a == b and a != c and a != d, a + b + c + d)
+    event = '{{"event":"{}","sid":"20260101T000000.00000{}Z-Hx-P0000000{}","thread":"main","pid":{}}}\n'
+    a, b, c = ("".join(event.format(*v) for v in lines) for lines in
+               [(("x", 1, 1, 1), ("y", 2, 2, 2), ("z", 1, 1, 3)), (("x", 3, 3, 4), ("z", 3, 3, 5), ("y", 4, 4, 6)),
+                (("x", 3, 3, 4), ("y", 4, 4, 6), ("z", 4, 4, 5))])
+    a, b, c = (compare.text(lines.encode(), None) for lines in (a, b, c))
+    check("ignores the order of parallel processes in events, but not which has an event", a == b != c, a + b + c)
+    a, b, c = (compare.text(b'{"event":"error","msg":"%d","fmt":"' + v + b'"}\n', None) for v in
+               (rb'in \"%-*.5d\" %5llu%%', rb'in \"%s\" %s%%', rb'at \"%s\" %s%%'))
+    check("ignores only the kind of conversion in formats", a == b != c and '"msg":"%d"' in a, a + b + c)
+    same = b"13:31 a.c:7 | 0.012345 |"
+    check("leaves other files with times as they are", compare.text(same, None) == same.decode())
+    zips = []
+    for when, contents in (1, "a"), (2, "a"), (1, "b"):
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as z:
+            z.writestr(zipfile.ZipInfo("name", (2026, 1, when, 0, 0, 0)), contents)
+        zips.append(compare.text(b"before" + out.getvalue(), None))
+    check("compares the members of zip files", zips[0] == zips[1] != zips[2], str(zips))
+    check("explains only words that change in upstream", compare.explained(["a 1 b"], ["a 2 b"], ["a 3 b"])
+          and not compare.explained(["a 1 b"], ["a 2 b"], ["a 1 c"]))
+    entry = "100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0 {}\tstat file size {} valid 0"
+    index = [[entry.format("a", a), entry.format("b", b)] for a, b in [(1, 2), (0, 2), (1, 0), (1, 3)]]
+    check("explains only marks of racy entries if upstream has them in another place", compare.explained(*index[:3])
+          and not compare.explained(index[0], index[1], index[3]) and not compare.explained(index[0], index[3], index[1]))
+
+
+def main():
+    with tempfile.TemporaryDirectory() as directory:
+        for test in texts, states, reftables, runs:
+            sub = Path(directory, test.__name__)
+            sub.mkdir()
+            test(sub)
+            subprocess.run(["chmod", "-R", "u+rwx", sub])
+            shutil.rmtree(sub, ignore_errors=True)
+    sys.exit(bool(failures))
+
+
+if __name__ == "__main__":
+    main()

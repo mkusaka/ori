@@ -157,6 +157,10 @@ failure does not count as passing because of such an error.
 * [verification.md](verification.md) lists the properties to be proved, and what
   has been proved. After a change to an `unsafe` block run
   `compat/verify/unsafe_inventory.py`.
+* `compat/state/run.py` runs the unmodified upstream tests with both and
+  compares the repositories after each test, all processes, their exit status
+  and output; `compat/state/compare.py` shows the differences and
+  `compat/state/self_test.py` tests that each kind is found.
 * Never run a `*.setup` script by hand inside a checkout: it creates commits,
   branches and tags in whatever repository it finds. Use
   `d=$(mktemp -d) && cd "$d" && sh /absolute/path`.
