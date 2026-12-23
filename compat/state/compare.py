@@ -682,6 +682,12 @@ def fields(a, b, store):
     return repr("; ".join(shown[:5])[:300])[1:-1] + more
 
 
+def failed_forks(out):
+    """The runs in which something could not start a process: that can hit both sides in the same way."""
+    return [run.name for run in sorted(out.iterdir()) if run.is_dir()
+            and b"Resource temporarily unavailable" in (run / "tap").read_bytes() + zlib.decompress((run / "log.z").read_bytes())]
+
+
 def summary(base, lane):
     build = json.loads((base / "build.json").read_text())
     for name in "upstream", "ori":
@@ -703,6 +709,8 @@ def summary(base, lane):
             total += 1
             todo += process.children
         problem = ori.result["failure"] or upstream.result["failure"] or upstream.result["timeout"] and "timeout of upstream"
+        if forks := failed_forks(out):
+            problem = f"no process could be started in {' '.join(forks)}"
         found = differences(out)
         print(out.name, len(ori.states), total, "timeout" if ori.result["timeout"] else ori.result["exit"],
               count(found) + (f" NOT RECORDED: {problem}" if problem else ""), sep="\t")
