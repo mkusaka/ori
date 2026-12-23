@@ -105,14 +105,16 @@ fn fill_commit_message(
         ),
     );
     stream.borrow_mut().write(out);
+    if stream.borrow().error() {
+        die_errno!("could not write to '{}'", b(&path));
+    }
 
     s.collect_changes_trees(old_tree, new_tree);
     s.print();
     s.fp = DiffFile::Stdout;
-    if !stream.borrow_mut().flush() {
+    if !Rc::into_inner(stream).is_some_and(|stream| stream.into_inner().close()) {
         die_errno!("could not write to '{}'", b(&path));
     }
-    drop(stream);
 
     out.clear();
     if launch_editor(&path, Some(out), &[]) != 0 {

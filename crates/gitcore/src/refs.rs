@@ -1627,7 +1627,7 @@ impl RefStore {
             } else {
                 error!("could not delete references: {}", b(&err));
             }
-            return ret as i32;
+            return ret.code();
         }
         -i32::from(failures)
     }
@@ -1758,7 +1758,7 @@ impl RefTransaction {
         details: &mut Vec<u8>,
     ) -> bool {
         // Generic errors are not related to user input.
-        if self.flags & REF_TRANSACTION_ALLOW_FAILURE == 0 || err == RefTransactionError::Generic {
+        if self.flags & REF_TRANSACTION_ALLOW_FAILURE == 0 || err.is_generic() {
             return false;
         }
         let update = &mut self.updates[update_idx];
@@ -2146,14 +2146,14 @@ impl RefTransactionError {
             RefTransactionError::InvalidNewValue => "invalid new value provided",
             RefTransactionError::ExpectedSymref => "expected symref but found regular ref",
             RefTransactionError::CaseConflict => "reference conflict due to case-insensitive filesystem",
-            RefTransactionError::Generic => "unknown failure",
+            RefTransactionError::Generic | RefTransactionError::Reftable(_) => "unknown failure",
         }
     }
 }
 
 /// Callback of an iteration; 0 to continue.
 fn ret_of(result: RefResult) -> i32 {
-    result.map_or_else(|e| e as i32, |()| 0)
+    result.map_or_else(RefTransactionError::code, |()| 0)
 }
 
 fn migrate_one_ref(old_refs: Refs, transaction: &mut RefTransaction, ref_: &Reference<'_>, err: &mut Vec<u8>) -> i32 {

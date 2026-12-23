@@ -12,6 +12,19 @@ git rev-list --objects --all | git pack-objects -q --stdout >all.pack
 git init -q --bare small.git
 git -C small.git config core.bigFileThreshold 1
 for i in $(seq 1 400); do echo "create refs/tags/a-rather-long-name-of-a-tag-$i main"; done >tags
+# ~/sized FILE SIZE: references so that packed-refs (with its header) or info/refs gets this size
+cat >../home/sized <<'X'
+#!/bin/sh
+git for-each-ref --format='delete %(refname)' refs/heads/side refs/heads/topic | git update-ref --stdin
+line=$(($(git rev-parse HEAD | wc -c) + 1))
+left=$(($2 - line - 15))
+[ $1 = info ] || left=$((left - 46))
+i=100
+while [ $left -gt $((line + 211)) ]; do
+	i=$((i + 1)); echo "create $(printf 'refs/tags/%0*d' $((190 - line)) $i) HEAD"; left=$((left - 200))
+done | git update-ref --stdin
+echo "create $(printf 'refs/tags/%0*d' $((left - line - 10)) 1) HEAD" | git update-ref --stdin
+X
 printf '#!/bin/sh\nexec %s "$@"\n' "$(command -v git)" >../home/up
 # ~/full BLOCKS COMMAND: the command cannot write files beyond this size. Then lists the temporary
 # files that it left, whose names are random, and removes them.

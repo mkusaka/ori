@@ -1121,7 +1121,7 @@ impl Run<'_> {
     fn commit(&mut self, remote_name: &[u8]) -> i32 {
         let Some(mut transaction) = self.transaction.take() else { return 0 };
         if let Err(err) = transaction.commit(&mut self.err) {
-            return err as i32;
+            return err.code();
         }
         let mut retcode = 0;
         if !self.fetch.atomic.get() {

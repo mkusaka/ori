@@ -442,8 +442,9 @@ impl Output {
                 out.extend_from_slice(GIT_COLOR_RESET);
             }
             out.extend_from_slice(line(sb, ent.lno + cnt));
+            stdio::stdout().write(&out);
+            out.clear();
         }
-        stdio::stdout().write(&out);
         end_last_line(sb, ent);
     }
 

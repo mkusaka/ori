@@ -238,7 +238,7 @@ fn handle_ref_transaction_error(
     details: &[u8],
 ) {
     let Err(err) = result else { return };
-    if err == RefTransactionError::Generic || !settings.allow_update_failures {
+    if err.is_generic() || !settings.allow_update_failures {
         die!("{}", b(details));
     }
     print_rejected_ref(&RejectedUpdate {

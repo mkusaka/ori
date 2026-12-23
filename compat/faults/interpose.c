@@ -167,7 +167,7 @@ static int my_open(const char *path, int flags, ...)
 }
 INTERPOSE(open)
 
-/* What stdio does inside of the C library cannot be seen, except for this. */
+/* The C library opens the files of stdio in a way that cannot be seen. */
 static FILE *my_fopen(const char *path, const char *mode)
 {
 	return *mode != 'r' && step_at(*mode == 'w' ? "truncate" : "append", AT_FDCWD, path) ? NULL : fopen(path, mode);
@@ -206,6 +206,9 @@ AT(mkdir, "mkdir", (const char *a, mode_t m), AT_FDCWD, a, (a, m))
 AT(mkdirat, "mkdir", (int f, const char *a, mode_t m), f, a, (f, a, m))
 AT(rmdir, "rmdir", (const char *a), AT_FDCWD, a, (a))
 FD(ssize_t, write, "write", (int fd, const void *b, size_t n), fd, (fd, b, n))
+/* What stdio calls */
+extern ssize_t write_nocancel(int, const void *, size_t) __asm("_write$NOCANCEL");
+FD(ssize_t, write_nocancel, "write", (int fd, const void *b, size_t n), fd, (fd, b, n))
 FD(ssize_t, pwrite, "write", (int fd, const void *b, size_t n, off_t o), fd, (fd, b, n, o))
 FD(ssize_t, writev, "write", (int fd, const struct iovec *v, int n), fd, (fd, v, n))
 FD(int, ftruncate, "ftruncate", (int fd, off_t o), fd, (fd, o))
