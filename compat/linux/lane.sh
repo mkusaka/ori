@@ -17,6 +17,8 @@
 # other rules for names and times. The container has no network except for
 # downloading crates, and there is no other Git in it.
 #
+# With LANE_IN=lima all of this happens in a virtual machine instead, see lima.sh.
+#
 # JOBS (default 3) limits the load. The full lanes do not start while the load of
 # the host is above MAX_LOAD (default 100).
 set -eu
@@ -38,6 +40,15 @@ in_container () {
 		"$image" sh -euc "$script" sh "$@"
 }
 
+# Another place for the same steps.
+make_image () {
+	docker build --platform linux/arm64 -t "$image" "$here"
+}
+stop () {
+	die "every step has a container of its own"
+}
+test "${LANE_IN:-docker}" = docker || . "$here/$LANE_IN.sh"
+
 # The commit HEAD, without what was built or recorded. The files get the current
 # time: with that of the commit, cargo could take them for unchanged.
 send_tree () {
@@ -54,7 +65,10 @@ command=${1:-}
 test $# = 0 || shift
 case $command in
 image)
-	docker build --platform linux/arm64 -t "$image" "$here"
+	make_image
+	;;
+stop)
+	stop
 	;;
 upstream)
 	got=$(git -C "$src" rev-parse "$tag^{commit}")

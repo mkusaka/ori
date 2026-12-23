@@ -1,0 +1,13 @@
+# cherry-pick and revert, stopped by one implementation; continued, skipped and aborted with the other.
+A @base
+A @diverge
+B pick =1: git cherry-pick -x main..side
+C state machine: git rev-parse CHERRY_PICK_HEAD && git ls-files -u -z && git status --porcelain=v2
+C resolve: seq 1 4 >a.txt && printf 'both\n6\n7\n8\n9\n10\n' >>a.txt && git update-index a.txt
+C continue: GIT_EDITOR=: git cherry-pick --continue
+C revert =1: git revert --no-edit HEAD~3 HEAD
+C skip: git revert --skip
+C pick-again =1: git cherry-pick side~2 side~1
+C abort: git cherry-pick --abort
+C no-commit: git cherry-pick -n side~1 && git status --porcelain
+C quit: git cherry-pick --quit

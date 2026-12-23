@@ -1,0 +1,17 @@
+# clone, fetch, pull and push between a repository, a bare one and a clone.
+A @base
+A push: git init -q --bare ../origin.git && git remote add origin "file://$R/origin.git" && git push -q -u origin main v1
+B clone: git clone "file://$R/origin.git" ../clone
+B commit: cd ../clone && echo clone >clone.txt && git add clone.txt && git commit -q -m clone && git push origin HEAD HEAD:refs/heads/topic
+C fetch: git fetch origin && git branch -vv
+C refs machine: git ls-remote origin && git for-each-ref refs/remotes
+C pull: git pull --ff-only
+C diverge: echo here >here.txt && git add here.txt && git commit -q -m here && cd ../clone && echo there >there.txt && git add there.txt &&
+  git commit -q -m there && git push -q
+C rejected =1: git push
+C pull-merge: git pull --no-rebase --no-edit && git push
+C pull-rebase: cd ../clone && echo local >local.txt && git add local.txt && git commit -q -m local && git pull --rebase
+C force: cd ../clone && git commit -q --amend -m "local amended" && git push --force-with-lease && git push --atomic origin :topic v1:refs/tags/v1b
+C prune: git fetch --prune --tags origin && git remote -v && git remote show -n origin
+C mirror: git clone -q --mirror "$C" ../mirror.git && git -C ../mirror.git remote update
+C shallow: git clone -q --depth 1 "file://$R/origin.git" ../shallow && git -C ../shallow fetch -q --unshallow

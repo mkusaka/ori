@@ -1,0 +1,11 @@
+# A conflict made by one implementation and resolved with the other.
+A @base
+A @diverge
+B merge =1: git merge side
+B again =128: git merge side
+C unmerged machine: git ls-files -u -z && git rev-parse MERGE_HEAD ORIG_HEAD && git status --porcelain=v2
+C resolve: seq 1 4 >a.txt && echo both >>a.txt && printf '6\n7\n8\nnine\n10\n' >>a.txt && git add a.txt
+C continue: GIT_EDITOR=: git merge --continue
+C undo: git reset --hard ORIG_HEAD
+C theirs: git merge -X theirs --no-edit side
+C log machine: git log --format='%H %P %s' --name-status -4
