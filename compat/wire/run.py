@@ -26,8 +26,8 @@ The parts:
             with protocol versions 0 and 1 by default, for client and server
   gpg       the scripts that need GnuPG, gpgsm or ssh-keygen, with ori alone, in a short directory
 
-Upstream's suite is compared test by test with upstream itself, run in the same way
-(kept in .work/wire/upstream-SHA256). All raw results are in OUT, by default
+Upstream's suite is compared test by test with upstream itself: the recorded run
+in .work/runs/upstream, or one in the same way, kept in .work/wire/upstream-SHA256. All raw results are in OUT, by default
 .work/wire/COMMIT-SHA256. What is complete there is not run again, so that an interrupted
 run can go on; other programs get another directory. OUT/meta.json has the
 commit and the hashes of the binaries, OUT/report.txt what differs. The
@@ -93,7 +93,7 @@ def dispatcher(server, other, used):
 for a; do
 	if test -n "$skip"; then skip=; continue; fi
 	case $a in
-	-C|-c|--git-dir|--work-tree|--namespace|--exec-path) skip=1 ;;
+	-C|-c|--git-dir|--work-tree|--namespace|--shallow-file|--attr-source|--config-env) skip=1 ;;
 	-*) ;;
 	*) c=$a; break ;;
 	esac
@@ -229,12 +229,23 @@ class Run:
     def suite(self, title, layouts, lane, directory, tests, ports, tmp=None):
         """`directory`: bin or bin-v0 or bin-v1 of the layouts."""
         reference = self.reference / title
-        self.harness(reference, lane, self.layouts and self.layouts["upstream"] / directory, tests, ports, tmp=tmp)
+        recorded = WORK / "runs/upstream" / lane
+        try:
+            same = json.loads((recorded / "meta.json").read_text())["binary_sha256"] == self.binaries["upstream"]
+        except OSError:
+            same = False
+        if title == "suite" and same:
+            reference = recorded.parent
+        else:
+            self.harness(reference, lane, self.layouts and self.layouts["upstream"] / directory, tests, ports, tmp=tmp)
         theirs = load(reference / lane)
         for layout in layouts:
             out = self.out / title / layout
             self.harness(out, lane, self.layouts and self.layouts[layout] / directory, tests, ports, tmp=tmp)
-            self.compare(f"{title} {layout} {lane}", load(out / lane), theirs, out / lane)
+            ours = load(out / lane)
+            # The reference may have all scripts.
+            self.compare(f"{title} {layout} {lane}", ours,
+                         theirs and {n: r for n, r in theirs.items() if any(n.startswith(t) for t in tests)}, out / lane)
 
     def compare(self, title, ours, theirs, out):
         if not ours or not theirs:
