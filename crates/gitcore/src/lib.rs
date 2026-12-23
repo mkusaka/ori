@@ -26,6 +26,7 @@ pub mod apply;
 pub mod attr;
 pub mod base85;
 pub mod bisect;
+pub mod blame;
 pub mod blob;
 pub mod bloom;
 pub mod branch;

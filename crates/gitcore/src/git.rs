@@ -2,13 +2,14 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    apply, cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker, column, commit, commit_graph,
-    commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon, credential_store, diff,
-    diff_files, diff_index, diff_tree, fsck, fsmonitor_daemon, get_tar_commit_id, grep, hash_object, hook, index_pack,
-    init_db, interpret_trailers, log, ls_files, ls_tree, mailinfo, mailsplit, merge_base, mktag, mktree,
-    multi_pack_index, name_rev, notes, pack_redundant, pack_refs, patch_id, prune_packed, read_tree, reflog, refs,
-    replace, rev_parse, shortlog, show_index, show_ref, stripspace, symbolic_ref, unpack_file, unpack_objects,
-    update_index, update_ref, update_server_info, url_parse, var, verify_commit, verify_pack, verify_tag, write_tree,
+    apply, blame, cat_file, check_mailmap, check_ref_format, checkout_index, checkout_worker, column, commit,
+    commit_graph, commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon,
+    credential_store, diff, diff_files, diff_index, diff_tree, fsck, fsmonitor_daemon, get_tar_commit_id, grep,
+    hash_object, hook, index_pack, init_db, interpret_trailers, log, ls_files, ls_tree, mailinfo, mailsplit,
+    merge_base, mktag, mktree, multi_pack_index, name_rev, notes, pack_redundant, pack_refs, patch_id, prune_packed,
+    read_tree, reflog, refs, replace, rev_parse, shortlog, show_index, show_ref, stripspace, symbolic_ref, unpack_file,
+    unpack_objects, update_index, update_ref, update_server_info, url_parse, var, verify_commit, verify_pack,
+    verify_tag, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -392,12 +393,12 @@ fn run_builtin(p: &CmdStruct, mut argv: Vec<Vec<u8>>, repo: &'static Repository)
 static COMMANDS: &[CmdStruct] = &[
     cmd("add", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("am", None, RUN_SETUP | NEED_WORK_TREE),
-    cmd("annotate", None, RUN_SETUP),
+    cmd("annotate", Some(blame::cmd_blame), RUN_SETUP),
     cmd("apply", Some(apply::cmd_apply), RUN_SETUP_GENTLY),
     cmd("archive", None, RUN_SETUP_GENTLY),
     cmd("backfill", None, RUN_SETUP),
     cmd("bisect", None, RUN_SETUP),
-    cmd("blame", None, RUN_SETUP),
+    cmd("blame", Some(blame::cmd_blame), RUN_SETUP),
     cmd("branch", None, RUN_SETUP | DELAY_PAGER_CONFIG),
     cmd("bugreport", None, RUN_SETUP_GENTLY),
     cmd("bundle", None, RUN_SETUP_GENTLY),
@@ -482,7 +483,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("pack-redundant", Some(pack_redundant::cmd_pack_redundant), RUN_SETUP | NO_PARSEOPT | DEPRECATED),
     cmd("pack-refs", Some(pack_refs::cmd_pack_refs), RUN_SETUP),
     cmd("patch-id", Some(patch_id::cmd_patch_id), RUN_SETUP_GENTLY),
-    cmd("pickaxe", None, RUN_SETUP),
+    cmd("pickaxe", Some(blame::cmd_blame), RUN_SETUP),
     cmd("prune", None, RUN_SETUP),
     cmd("prune-packed", Some(prune_packed::cmd_prune_packed), RUN_SETUP),
     cmd("pull", None, RUN_SETUP | NEED_WORK_TREE),

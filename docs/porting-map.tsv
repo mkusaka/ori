@@ -306,6 +306,9 @@ builtin/diff-tree.c	gitcore::builtin::diff_tree	ported
 builtin/log.c	gitcore::builtin::log	ported
 builtin/shortlog.c	gitcore::shortlog, gitcore::builtin::shortlog	ported
 range-diff.c	gitcore::range_diff	partial (show_range_diff waits for parse_git_diff_header of apply.c)
+blame.c	gitcore::blame, gitcore::blame::fuzzy	ported (without the sanity check for debugging)
+builtin/blame.c	gitcore::builtin::blame	ported
+builtin/annotate.c	gitcore::builtin::blame	ported (cmd_blame looks at the name of the command)
 builtin/write-tree.c	gitcore::builtin::write_tree	ported
 builtin/cat-file.c	gitcore::builtin::cat_file	partial (remote-object-info waits for transport.c)
 builtin/hash-object.c	gitcore::builtin::hash_object	ported
