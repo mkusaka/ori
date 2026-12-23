@@ -419,6 +419,15 @@ def differences(out):
     rules = [r for r in examined() if fnmatch.fnmatch(out.name, r[0])]
     found, done = {}, {}
 
+    def fresh(number, test, path):
+        """The entries whose marks begin to differ with this test in a pair of runs."""
+        def differing(test):
+            sides = [text(runs[side + number].value(test, path), store).splitlines() for side in ("upstream", "ori")] if test else ([], [])
+            return {(x, y) for x, y in zip(*sides) if x != y} if racy(*sides) else set()
+        tests = [state[0] for state in runs["upstream" + number].states]
+        position = tests.index(test)
+        return {RACY.sub("0", x) for x, _ in differing(test) - differing(tests[position - 1] if position else None)}
+
     def marks(side, test, path, entries):
         """For each entry whether it was marked as racy in the runs of a side."""
         seen = {entry: set() for entry in entries}
@@ -459,10 +468,12 @@ def differences(out):
             if not rule:
                 repeated = all(key in keys[n] or only and only in all_shapes[n] for n in keys)
                 if kind == "state" and racy(*rest):
-                    entries = [RACY.sub("0", x) for x, y in zip(*rest) if x != y]
+                    if not (entries := fresh(number, test, where)):
+                        continue  # reported where they began
                     seen = list(zip(*(marks(side, test, where, entries).values() for side in ("upstream", "ori"))))
                     both, never = all(len(x) == len(y) == 2 for x, y in seen), any(x.isdisjoint(y) for x, y in seen)
-                    at_forced = [key in keys[n] for n in CLOCK if n in keys and test in map(str, runs["upstream" + n].result.get("forced", ()))]
+                    at_forced = [bool(entries & fresh(n, test, where)) for n in CLOCK
+                                 if n in keys and test in map(str, runs["upstream" + n].result.get("forced", ()))]
                     rule = "" if any(at_forced) else "proven" if both and at_forced \
                         else "" if never else "not repeated"
                 elif same(itself, varying):

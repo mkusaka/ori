@@ -6,7 +6,7 @@ of both implementations, and brought into a text form, so that a difference can
 be read. What a normal form leaves out is listed in NORMALISED; everything that
 is not mentioned there is compared byte for byte.
 """
-import bisect, hashlib, os, re, stat, struct, subprocess, tempfile, zlib
+import bisect, hashlib, os, re, stat, struct, subprocess, tempfile, time, zlib
 from pathlib import Path
 
 NORMALISED = {
@@ -26,7 +26,7 @@ NORMALISED = {
     "reflog-now": "Reflog entries that were made with the time of the clock are shown as <now>.",
     "object-name": "Commits and tags with the time of the clock or a signature, and what contains the name of such an "
                    "object, have other names in each run. They are shown under the hash of their contents with <now> "
-                   "and <signature> there and with such names for the others, everywhere where at least 7 digits "
+                   "and <PGP SIGNATURE> or the like there and with such names for the others, everywhere where at least 7 digits "
                    "of the name appear. Those that agree in all this are shown once: whether there are two "
                    "depends on whether they were made in the same second.",
     "pack-stream": "Packs with such objects in the input and output of programs are shown as the list of their "
@@ -491,10 +491,14 @@ class Store:
         return zlib.decompress((self.directory / name[:2] / name[2:]).read_bytes())
 
 
-SIGNATURE = re.compile(rb"-----BEGIN (PGP SIGNATURE|PGP MESSAGE|SSH SIGNATURE|SIGNED MESSAGE)-----\n.*?-----END \1-----", re.S)
+SIGNATURE = re.compile(rb"-----BEGIN (PGP SIGNATURE|PGP MESSAGE|SSH SIGNATURE|SIGNED MESSAGE)-----\n(.*?)-----END \1-----", re.S)
 DATE = re.compile(rb"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ \d]\d "
                   rb"\d\d:\d\d:\d\d \w+ \d{4}\n")
-AUTHOR = re.compile(rb"^((?:author|committer|tagger) .*> )(\d+)(?= [+-]\d{4}$)", re.M)
+def signature(m):
+    return b"<%s%s>" % (b"" if m[2].strip() else b"empty ", m[1])
+
+
+AUTHOR = re.compile(rb"^( ?(?:author|committer|tagger) .*> )(\d+)(?= [+-]\d{4}$)", re.M)
 
 
 class Snapshots:
@@ -599,7 +603,12 @@ class Snapshots:
         if DATE.fullmatch(data):
             return b"<date>\n"
         head, separator, message = data.partition(b"\n\n")
-        return SIGNATURE.sub(b"<signature>", AUTHOR.sub(lambda m: m[1] + self.now(int(m[2])).encode(), head) + separator + message)
+        head = SIGNATURE.sub(signature, AUTHOR.sub(lambda m: m[1] + self.now(int(m[2])).encode(), head))
+        # That of a tag is the end of the message.
+        if head.startswith(b"object ") and (all_of_them := list(SIGNATURE.finditer(message))) and not message[all_of_them[-1].end():].strip():
+            last = all_of_them[-1]
+            message = message[:last.start()] + signature(last) + message[last.end():]
+        return head + separator + message
 
     def tree(self, data, rawsz):
         r, out = Reader(data), []
@@ -608,7 +617,7 @@ class Snapshots:
         return b"".join(out)
 
     def now(self, seconds):
-        return "<now>" if self.since <= seconds else str(seconds)
+        return "<now>" if self.since <= seconds <= self.until else str(seconds)
 
     def walk(self):
         """All paths with their status; directories that cannot be read are marked."""
@@ -722,6 +731,7 @@ class Snapshots:
 
     def take(self):
         """The changes since the last call: (new lines by path, removed paths, new names of objects)."""
+        self.until = int(time.time()) + 1
         found = self.walk()
         names = self.name_objects(found)
         names |= self.name_files(found)

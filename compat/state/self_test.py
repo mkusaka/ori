@@ -145,6 +145,30 @@ def object_names(directory):
         + [subprocess.run([GIT, "-C", Path(directory) / "o", "rev-parse", "--short", "v1"], capture_output=True, text=True).stdout.strip()])
 
 
+def messages(directory):
+    """What is replaced in commits and tags, and what is not."""
+    s = snapshot.Snapshots(directory, snapshot.Store(Path(directory) / "store"), int(time.time()) - 9, GIT)
+    s.take()
+    now = int(time.time())
+    commit = "tree 1\nauthor A <a@b> {} +0000\ncommitter A <a@b> {} +0000\n{}\nmessage\n{}"
+    armour = "-----BEGIN {0} SIGNATURE-----\n{1}-----END {0} SIGNATURE-----\n"
+    header = "gpgsig " + armour.replace("\n{1}", "\n {1} ")
+
+    def shown(*parts, text=commit):
+        return s.message(text.format(*parts).encode())
+    plain = shown(now, now, "", "")
+    check("replaces the time of the run", plain == shown(now - 1, now, "", "") and plain.count(b"<now>") == 2, str(plain))
+    check("replaces no time before or after it", len({plain, *(shown(now + n, now, "", "") for n in (3600, -3600))}) == 3)
+    signed = [shown(now, now, header.format(kind, body), "") for kind, body in
+              (("PGP", "\n a\n"), ("PGP", "\n b\n"), ("PGP", "\n"), ("SSH", "\n a\n"))]
+    check("replaces a signature, but not its kind or an empty one", signed[0] == signed[1] and len({plain, *signed}) == 4, str(signed))
+    check("replaces no signature in the message of a commit", shown(now, now, "", armour.format("PGP", "a\n")) !=
+          shown(now, now, "", armour.format("PGP", "b\n")))
+    tag = "object 1\ntype commit\ntag v\ntagger A <a@b> {} +0000\n\nmessage\n{}{}"
+    a, b, c, d = (shown(now, armour.format("PGP", body), after, text=tag) for body, after in (("a\n", ""), ("b\n", ""), ("a\n", "x"), ("b\n", "x")))
+    check("replaces the signature at the end of a tag, but not text before the end", a == b != c != d, str((a, b, c, d)))
+
+
 def layouts(directory):
     """Damage in files that a parser could overlook."""
     trash = Path(directory) / "r"
@@ -455,6 +479,8 @@ def classes(directory):
         ([""], dict(upstream=index[0], ori=index[1], upstream_2=index[1], ori_2=index[1], upstream_tick=index[0], ori_tick=index[1])),
         (["not repeated"], dict(upstream=index[0], ori=index[1], upstream_tick=index[1], ori_tick=index[1])),
         ([""], dict(upstream=a, ori=a, upstream_2=a, ori_2=a, upstream_tick=a, ori_tick=b)),
+        # A mark counts where it begins, not when something else in the index changes later.
+        (["not repeated"], dict(upstream=[index[0], index[0] + "\nx"], ori=[index[1], index[1] + "\nx"], upstream_2=index[0], ori_2=index[0])),
         (["nondeterministic", "unclear"], dict(upstream=["x 1", "x 1 a"], ori=["x 2", "x 2 b"], upstream_2=["x 3", "x 3 a"], ori_2=["x 4", "x 4 b"])),
         ([""], dict(upstream=index[0], ori=index[1], upstream_2=index[0], ori_2=index[1])),
         ([], dict(upstream=a, ori=a)),
@@ -473,7 +499,7 @@ def classes(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, classes, states, object_names, layouts, reftables, observer, runs:
+        for test in texts, classes, states, object_names, messages, layouts, reftables, observer, runs:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)
