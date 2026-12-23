@@ -111,7 +111,7 @@ impl Prune {
             return;
         };
         for de in dir.filter(|de| de.name.starts_with(b"tmp_")) {
-            self.prune_tmp_file(&[path, b"/", &de.name].concat());
+            self.prune_tmp_file(&mkpath!("{}/{}", b(path), b(&de.name)));
         }
     }
 }
@@ -189,7 +189,7 @@ pub fn cmd_prune(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: O
     prune_packed_objects(repo, if show_only { PRUNE_PACKED_DRY_RUN } else { 0 });
     let objects = repo.objects().source().base().path().to_vec();
     state.remove_temporary_files(&objects);
-    state.remove_temporary_files(&[&objects[..], b"/pack"].concat());
+    state.remove_temporary_files(&mkpath!("{}/pack", b(&objects)));
 
     if is_repository_shallow(repo) {
         state.perform_reachability_traversal();

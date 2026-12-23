@@ -42,7 +42,7 @@ use crate::tmp_objdir::{self, TmpObjdir};
 use crate::usage::{b, errno, set_errno};
 use crate::wrapper::{
     FsyncAction, Stat, access, close, cstr, fstat, gethostname, git_fsync, link, open, read_in_full, rename, stat,
-    unlink_or_warn, write_in_full,
+    unlink_or_warn, write_in_full, xmallocz,
 };
 use crate::write_or_die::{batch_fsync_enabled, fsync_or_die};
 use std::cell::RefCell;
@@ -197,7 +197,8 @@ pub fn parse_loose_header(hdr: &[u8]) -> Option<(Option<ObjectType>, usize)> {
 
 /// `unpack_loose_rest()`: the contents of a loose object of the given size.
 pub fn unpack_loose_rest(header: &mut LooseHeader, map: &[u8], size: usize, oid: &ObjectId) -> Option<Vec<u8>> {
-    let mut buf = vec![0; size];
+    let mut buf = xmallocz(size);
+    buf.resize(size, 0);
     let mut filled = header.take_body(&mut buf);
     // Even though we expect no more output once `buf` is full, the input zlib
     // stream may have bytes that express "this concludes the stream", and we

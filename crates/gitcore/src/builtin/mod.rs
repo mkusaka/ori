@@ -2,6 +2,7 @@
 
 pub mod apply;
 pub mod branch;
+pub mod bundle;
 pub mod cat_file;
 pub mod check_mailmap;
 pub mod check_ref_format;
@@ -22,8 +23,10 @@ pub mod diff_files;
 pub mod diff_index;
 pub mod diff_tree;
 pub mod for_each_ref;
+pub mod for_each_repo;
 pub mod fsck;
 pub mod fsmonitor_daemon;
+pub mod gc;
 pub mod get_tar_commit_id;
 pub mod grep;
 pub mod hash_object;
@@ -51,6 +54,7 @@ pub mod prune_packed;
 pub mod read_tree;
 pub mod reflog;
 pub mod refs;
+pub mod repack;
 pub mod replace;
 pub mod rev_list;
 pub mod rev_parse;

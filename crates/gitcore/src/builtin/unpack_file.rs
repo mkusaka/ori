@@ -8,7 +8,7 @@ use crate::object_name::repo_get_oid;
 use crate::repository::{Repository, the_repository};
 use crate::stdio::puts;
 use crate::usage::{b, show_usage_if_asked};
-use crate::wrapper::{close, git_mkstemps_mode, write_in_full};
+use crate::wrapper::{close, write_in_full, xmkstemp_mode};
 
 const USAGE: &str = "git unpack-file <blob>";
 
@@ -17,10 +17,7 @@ fn create_temp_file(oid: &ObjectId) -> Vec<u8> {
         die!("unable to read blob object {}", oid);
     };
     let mut path = b".merge_file_XXXXXX".to_vec();
-    let fd = git_mkstemps_mode(&mut path, 0, 0o600);
-    if fd < 0 {
-        die_errno!("Unable to create temporary file '{}'", b(&path));
-    }
+    let fd = xmkstemp_mode(&mut path, 0o600);
     if !write_in_full(fd, &buf) {
         die_errno!("unable to write temp-file");
     }

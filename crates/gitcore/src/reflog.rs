@@ -296,7 +296,7 @@ impl ExpireReflogPolicy {
     }
 
     /// `should_expire_reflog_ent()`
-    fn should_expire(&mut self, ent: &ReflogEnt<'_>) -> bool {
+    pub fn should_expire(&mut self, ent: &ReflogEnt<'_>) -> bool {
         if ent.timestamp < self.opts.expire_total {
             return true;
         }
