@@ -1,0 +1,7 @@
+# The conflict of a revert or cherry-pick, aborted by the other implementation.
+A @base
+A @diverge
+B revert =1: git commit -q --allow-empty -m empty && git revert --no-edit HEAD~1 HEAD~4..HEAD~3 side~2
+C abort: git revert --abort
+C pick =1: git cherry-pick side~1 side~2 side
+C quit: git cherry-pick --quit && git ls-files -u -z

@@ -1,0 +1,12 @@
+# A partial clone whose missing objects the other implementation gets.
+A @base
+A @diverge
+A origin: git clone -q --bare "$C" ../origin.git && git -C ../origin.git config uploadpack.allowFilter true &&
+  git -C ../origin.git config uploadpack.allowAnySHA1InWant true
+B clone: git clone --no-checkout --filter=blob:none "file://$R/origin.git" ../part
+B missing machine: cd ../part && git rev-list --objects --all --missing=print | sort
+C checkout: cd ../part && git checkout main
+C log: cd ../part && git log -p --format=%s origin/side | cat
+C commit: cd ../part && echo p >>two.txt && git commit -q -a -m partial && git push origin HEAD:refs/heads/part
+C gc: cd ../part && git -c repack.writeBitmaps=false gc --quiet && git rev-list --objects --all --missing=print | sort
+C tree: git clone -q --filter=tree:0 --sparse "file://$R/origin.git" ../treeless && git -C ../treeless log --stat --format=%s

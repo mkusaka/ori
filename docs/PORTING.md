@@ -134,6 +134,10 @@ failure does not count as passing because of such an error.
 * `cargo test` and `cargo clippy --all-targets` stay clean.
 * `compat/diff/run.py` compares commands, output and repository files between
   the two implementations for the cases in `compat/diff/cases`.
+* `compat/interop/interop.py` changes repositories with both implementations in
+  turns and compares everything with upstream alone, for the workflows in
+  `compat/interop/workflows` and the variants of `compat/interop/matrix.tsv`;
+  `compat/interop/self_test.py` tests that harness.
 * Never run a `*.setup` script by hand inside a checkout: it creates commits,
   branches and tags in whatever repository it finds. Use
   `d=$(mktemp -d) && cd "$d" && sh /absolute/path`.

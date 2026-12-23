@@ -133,4 +133,5 @@ def main():
         sys.exit("the lanes are of different builds: they are no result for one candidate")
 
 
-main()
+if __name__ == "__main__":
+    main()

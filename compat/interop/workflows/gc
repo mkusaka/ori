@@ -1,0 +1,12 @@
+# Repositories packed by one implementation and used by the other.
+A @base
+A @diverge
+B garbage: git update-ref -d refs/heads/side && echo gone | git hash-object -w --stdin
+B gc: git gc --quiet
+C use: git log --format='%H %s' --stat -3 && echo use >>two.txt && git update-index two.txt && git commit -q -m use
+C repack: git repack -q -a -d -f && git count-objects -v
+C geometric: git repack -q -d --geometric=2 --write-midx && git update-index --refresh
+C maintenance: git maintenance run --quiet --task=commit-graph --task=loose-objects --task=incremental-repack --task=pack-refs
+C commit: echo last >>two.txt && git update-index two.txt && git commit -q -m last && git branch side HEAD~2
+C prune: git reflog expire --expire=now --all && git gc --quiet --prune=now
+C verify: git commit-graph verify --no-progress; git multi-pack-index verify --no-progress; git rev-list --objects --all --use-bitmap-index --count

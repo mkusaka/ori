@@ -1,0 +1,20 @@
+# Commands that other programs use, and refs, tags, notes and reflogs.
+A @base
+B tree: echo x >x.txt && git update-index --add x.txt && t=$(git write-tree) &&
+  c=$(echo plumbed | git commit-tree $t -p HEAD) && git update-ref -m "my reason" refs/heads/plumbed $c && echo $c
+B transaction: printf 'start\ncreate refs/heads/one HEAD\ncreate refs/x/two HEAD\nprepare\ncommit\n' | git update-ref --stdin
+B transaction-fails =128: printf 'create refs/heads/three HEAD\nverify refs/heads/one %s\n' $(git rev-parse HEAD~1) | git update-ref --stdin
+B tags: git tag light && git tag -a -m annotated full HEAD~1 && git tag -d light
+B notes: git notes add -m "a note" HEAD && git notes append -m "more" HEAD
+B symref: git symbolic-ref -m reason refs/heads/alias refs/heads/plumbed && git update-ref -m through refs/heads/alias HEAD~1
+B pack-refs: git pack-refs --all --prune && git branch -m one renamed
+B flags: git update-index --assume-unchanged two.txt && git update-index --chmod=+x three.txt
+C commit: git commit -q -m "after plumbing" && git branch -c renamed copied && git branch -D plumbed
+C conflicted: b=$(git rev-parse HEAD:a.txt) && o=$(git rev-parse HEAD:two.txt) &&
+  printf '0 %s\ta.txt\n100644 %s 1\ta.txt\n100644 %s 2\ta.txt\n100755 %s 3\ta.txt\n' $(echo $b | tr 0-9a-f 0) $b $b $o | git update-index --index-info
+C unmerged machine: git ls-files -u -z && git diff-files --raw --abbrev=40
+C resolved: git update-index a.txt && git checkout-index -f -a && git update-index --refresh
+C reflog: git reflog delete main@{1} && git reflog expire --expire=now refs/heads/copied && git reflog exists refs/heads/main
+C read machine: git for-each-ref --format='%(refname) %(objectname) %(upstream) %(contents:subject)' && git ls-tree -r -z HEAD &&
+  git rev-list --objects --all | sort && git log --format='%H %N' -3
+C common machine: git --git-dir="$C" update-ref refs/heads/server HEAD && git --git-dir="$C" rev-parse --is-bare-repository server
