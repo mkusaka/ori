@@ -252,11 +252,13 @@ fn ignores(format: &str, seeds: std::ops::Range<u64>) {
         let input = records(&asked);
         let args = ["check-ignore", "--no-index", "-v", "-n", "-z", "--stdin"];
         compare(&repo, &what, &args, &["check-ignore", "--no-index"], &env, [&input, &input]);
-        // Those in submodules are an error.
-        asked.retain(|p| !inside(&repo, p));
-        let input = records(&asked);
+        // One in a submodule is an error.
         let args = ["check-ignore", "-v", "-n", "-z", "--stdin"];
-        compare(&repo, &what, &args, &["check-ignore"], &env, [&input, &input]);
+        let nested = asked.iter().find(|p| inside(&repo, p)).map(|p| records(std::slice::from_ref(p)));
+        asked.retain(|p| !inside(&repo, p));
+        for input in nested.into_iter().chain([records(&asked)]) {
+            compare(&repo, &what, &args, &["check-ignore"], &env, [&input, &input]);
+        }
 
         let specs = ["*.c", ":!foo*", ":(icase)FOO*", ":(glob)**/foo.?", "dir/", "a", ":/b", ":(top,exclude)a/*"];
         for i in 0..14 {
@@ -300,7 +302,6 @@ fn ignores(format: &str, seeds: std::ops::Range<u64>) {
 
 /// A sparse index, whose directories are entries of their own.
 #[test]
-#[ignore = "converting to a sparse index needs object transactions"]
 fn sparse_index() {
     for seed in 0..5 {
         let Some(repo) = Repo::new(&format!("sparse-index-{seed}"), "sha1") else { return };
@@ -339,9 +340,12 @@ fn sparse_index() {
             let theirs = [&["ls-files", "-o", "-z"], args].concat();
             compare(&repo, &what, &theirs, &[&["others"], args].concat(), &[], [b"", b""]);
         }
+        // Upstream complains about attributes when it compares tracked files.
+        let empty = repo.text(&["hash-object", "-w", "-t", "tree", "/dev/null"]);
+        let env = [("GIT_ATTR_SOURCE", empty.as_str())];
         for args in [&[][..], &["-uall"], &["--ignored"], &["--", "dir/", "a/b"]] {
             let theirs = [&["status", "--porcelain", "-z"], args].concat();
-            compare(&repo, &what, &theirs, &[&["status"], args].concat(), &[], [b"", b""]);
+            compare(&repo, &what, &theirs, &[&["status"], args].concat(), &env, [b"", b""]);
         }
     }
 }

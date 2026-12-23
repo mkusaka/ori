@@ -1,0 +1,18 @@
+cd assume && git grep mmap
+cd assume && git grep --cached mmap
+cd skip && git grep mmap
+cd skip && git grep --cached mmap
+cd intent && git grep mmap
+cd intent && git grep --cached mmap
+cd intent && git grep --untracked mmap
+cd stages && git grep -n mmap
+cd stages && git grep -c m
+cd stages && git grep --cached -n mmap
+cd stages && git grep --threads=1 --cached -q foo
+cd sparse && git grep mmap
+cd sparse && git grep --cached mmap
+cd sparse && git grep --cached -n mmap -- other
+cd sparse && git grep mmap HEAD
+cd sparse/sub && git grep --cached mmap ..
+# SHA-256
+cd ../sha256 && git grep -n world; git grep --cached world; git grep -c world HEAD; git grep world v1 HEAD:d; git grep world 1234; git grep --untracked -L other

@@ -5,6 +5,9 @@ git fsck --no-references --tags
 git fsck --no-references --root
 git fsck --no-references --tags --root --unreachable
 git fsck --no-references --verbose 2>&1 | sort
+git fsck
+git fsck --verbose 2>&1 | sort
+git fsck --strict --progress 2>&1 | tr "\r" "\n" | tail -1
 git fsck --no-references --strict
 git fsck --no-references --no-full
 git fsck --no-references --connectivity-only
@@ -92,3 +95,4 @@ cd bad && git -c fsck.gitmodulesUrl=warn fsck --no-references
 cd packed && f=$(ls .git/objects/pack/*.pack) && chmod +w $f && printf xxxx | dd of=$f bs=1 seek=100 conv=notrunc 2>/dev/null; git fsck --no-references
 cd packed && f=$(ls .git/objects/pack/*.idx) && chmod +w $f && printf xxxx | dd of=$f bs=1 seek=1100 conv=notrunc 2>/dev/null; git fsck --no-references
 cd packed && rm .git/objects/pack/*.idx; git fsck --no-references
+printf garbage >.git/refs/heads/bad; git fsck

@@ -26,7 +26,27 @@ pub struct Regex {
     preg: Box<libc::regex_t>,
 }
 
+// SAFETY: POSIX requires regexec() to be thread-safe for a shared expression,
+// which it does not modify, and nothing ties one to the thread that compiled it.
+unsafe impl Send for Regex {}
+// SAFETY: as above.
+unsafe impl Sync for Regex {}
+
+fn error_text(err: i32, preg: *const libc::regex_t) -> String {
+    let mut buf = [0u8; 1024];
+    // SAFETY: `buf` is writable for the given length, and regerror()
+    // accepts the structure of a failed regcomp().
+    unsafe { libc::regerror(err, preg, buf.as_mut_ptr().cast(), buf.len()) };
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..len]).into_owned()
+}
+
 impl Regex {
+    /// `regerror()` for an error of [`Regex::try_exec_buf`]
+    pub fn error_text(&self, err: i32) -> String {
+        error_text(err, &*self.preg)
+    }
+
     /// `regcomp()`. Like in C, the pattern ends at its first NUL. Errors are
     /// returned as `regerror()` text.
     pub fn new(pattern: &[u8], cflags: i32) -> Result<Regex, String> {
@@ -39,12 +59,7 @@ impl Regex {
         // SAFETY: `preg` is writable and the pattern is NUL-terminated.
         let err = unsafe { libc::regcomp(preg.as_mut_ptr(), pattern.as_ptr(), cflags) };
         if err != 0 {
-            let mut buf = [0u8; 1024];
-            // SAFETY: `buf` is writable for the given length, and regerror()
-            // accepts the structure of a failed regcomp().
-            unsafe { libc::regerror(err, preg.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            return Err(String::from_utf8_lossy(&buf[..len]).into_owned());
+            return Err(error_text(err, preg.as_ptr()));
         }
         // SAFETY: regcomp() succeeded, so the structure is initialized.
         Ok(Regex { preg: unsafe { preg.assume_init() } })
@@ -53,6 +68,12 @@ impl Regex {
     /// `regexec_buf()`. Fills `pmatch`, which must not be empty, with the
     /// match and its groups, and returns whether there was a match.
     pub fn exec_buf(&self, buf: &[u8], pmatch: &mut [Option<RegMatch>], eflags: i32) -> bool {
+        self.try_exec_buf(buf, pmatch, eflags) == Ok(true)
+    }
+
+    /// Like [`Regex::exec_buf`], but tells errors, such as text that is not
+    /// valid in the locale, from missing matches.
+    pub fn try_exec_buf(&self, buf: &[u8], pmatch: &mut [Option<RegMatch>], eflags: i32) -> Result<bool, i32> {
         const MAX_GROUPS: usize = 32;
         assert!(!pmatch.is_empty() && pmatch.len() <= MAX_GROUPS);
         // SAFETY: regmatch_t consists of integers, for which zero is valid.
@@ -63,13 +84,15 @@ impl Regex {
         let ret = unsafe {
             libc::regexec(&*self.preg, buf.as_ptr().cast(), pmatch.len(), raw.as_mut_ptr(), eflags | REG_STARTEND)
         };
-        if ret != 0 {
-            return false;
+        match ret {
+            0 => {}
+            libc::REG_NOMATCH => return Ok(false),
+            err => return Err(err),
         }
         for (dst, src) in pmatch.iter_mut().zip(&raw) {
             *dst = (src.rm_so >= 0).then_some(RegMatch { start: src.rm_so as usize, end: src.rm_eo as usize });
         }
-        true
+        Ok(true)
     }
 
     pub fn is_match(&self, buf: &[u8]) -> bool {

@@ -1,0 +1,72 @@
+git init -q -b main .
+git config core.attributesFile "$PWD/../attributes"
+mkdir -p src sub/deep 'odd dir'
+cat >src/hello.c <<'EOF'
+#include <stdio.h>
+
+/* The first comment
+ * mentions world */
+int first(void)
+{
+	int world = 1;
+
+	return world;
+}
+
+
+/*
+ * Comment of main
+ */
+int main(int argc, const char **argv)
+{
+	printf("Hello world.\n");
+
+	if (argc)
+		puts("mmap, foo_mmap foo mmap bar");
+	return 0;
+	/* char ?? */
+}
+
+static void last(void)
+{
+	puts("world world");
+
+
+	puts("Hello");
+}
+EOF
+printf 'foo mmap bar\nfoo_mmap bar\nfoo_mmap bar mmap\nfoo mmap bar_mmap\nfoo_mmap bar mmap baz\n' >file
+printf 'vvv\nab AB aB\n\n(a) [b] {c} \\d a.b a*b\nzzz' >sub/v
+printf 'x x xx x\ny yy\nx=y\n' >sub/deep/x
+printf 'caf\303\251 CAF\303\211\nnaive \357\254\201\nbad \377 byte \303\251t\303\251\nend\n' >utf8
+printf 'world\0binary\nmmap\n' >bin
+printf 'text world\nmmap\n' >'odd dir/a"b	c'
+printf 'one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n' >numbers
+printf '  \n\n' >blank
+: >empty
+printf 'ignored world\n' >ignored
+echo ignored >.gitignore
+printf 'conv world\n' >x.conv
+printf 'as binary world\n' >x.nobin
+printf 'has \0 but text world\n' >x.isbin
+printf '*.conv diff=conv\n*.nobin -diff\n*.isbin diff\n*.py diff=python\n' >../attributes
+printf 'class A:\n    x = 1\n\n    def world(self):\n        y = 1\n\n        return world\n\nz = 2\n' >a.py
+printf 'world\nmmap\n\nHello\n' >patterns
+printf 'a\0b\n' >nulpattern
+git add .
+git commit -q -m one
+git tag -a -m tag v1
+echo 'later world' >>sub/v
+git commit -q -a -m two
+echo 'modified world' >>file
+echo 'untracked world' >untracked
+git rev-parse HEAD >../oid.head
+for i in blob=HEAD:file sub=HEAD:sub root=HEAD^{tree}; do
+	git rev-parse "${i#*=}" | sed 's,^..,.git/objects/&/,' >../oid.${i%%=*}
+done
+# Patterns that are not ASCII: arguments of that kind are changed on macOS.
+printf '%s\n' 'CAFÉ' >../u1
+printf '%s\n' 'éTÉ' >../u2
+printf '%s\n' 'ÉT' >../u3
+printf '%s\n' '\w+é' >../u4
+printf '%s\n' 'É' >../u5

@@ -1,0 +1,18 @@
+git init -q -b main .
+git commit -q --allow-empty -m one
+git tag light
+git tag -m annotated v1
+git tag -m nested v2 v1
+git commit -q --allow-empty -m two
+git branch side
+git branch dir/a HEAD^
+git branch dir/b
+git pack-refs --all
+git update-ref refs/heads/side HEAD^ -m "moved side"
+git update-ref refs/remotes/o/main HEAD
+git symbolic-ref refs/remotes/o/HEAD refs/remotes/o/main
+git symbolic-ref refs/heads/sym refs/heads/side
+git symbolic-ref refs/heads/dangling refs/heads/nosuch
+git update-ref refs/tags/blob $(echo hi | git hash-object -w --stdin)
+A=$(git rev-parse HEAD) B=$(git rev-parse HEAD^) Z=$(git rev-parse HEAD | tr 0-9a-f 0)
+echo "A=$A B=$B Z=$Z" >../ids

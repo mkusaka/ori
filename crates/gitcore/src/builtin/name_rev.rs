@@ -1,27 +1,34 @@
 //! `git name-rev` and `git format-rev`. Ported from builtin/name-rev.c.
 
 use crate::alloc::{CommitRef, ObjectRef};
+use crate::color::GitColorbool;
 use crate::commit::{GENERATION_NUMBER_INFINITY, list_iter};
 use crate::commit_graph::commit_graph_generation;
 use crate::commit_slab::CommitSlab;
 use crate::config::repo_config;
 use crate::credential::TIME_MAX;
 use crate::cstdlib::c_str;
-use crate::environment::{DEFAULT_ABBREV, git_default_config};
+use crate::environment::{DEFAULT_ABBREV, get_log_output_encoding, git_default_config};
 use crate::hash::ObjectId;
 use crate::hash_lookup::oid_pos;
+use crate::notes::{DisplayNotesOpt, format_display_notes, load_display_notes};
 use crate::object::{ObjectArray, ObjectType, add_object_array};
 use crate::object_name::{repo_find_unique_abbrev, repo_get_oid};
 use crate::parse_options::*;
 use crate::parse_options_cb::opt_string_list;
+use crate::pretty::{
+    CmitFmt, PrettyPrintContext, UserformatWant, get_commit_format, pretty_print_commit, userformat_find_requirements,
+};
 use crate::refs::{Reference, get_main_ref_store};
 use crate::repository::{Repository, the_repository};
+use crate::revision::RevInfo;
 use crate::stdio;
 use crate::strbuf;
 use crate::string_list::StringList;
 use crate::tag::deref_tag;
 use crate::usage::b;
 use crate::wildmatch::wildmatch;
+use crate::write_or_die::maybe_flush_stdout_or_die;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -316,37 +323,75 @@ impl Names {
             die!("cannot describe '{}'", obj.oid);
         }
     }
+}
 
-    /// Only the part for name-rev.
-    fn name_rev_line(&mut self, line: &[u8], name_only: bool) {
-        let r = the_repository();
-        let line = c_str(line);
-        let hexsz = r.hash_algo().hexsz();
-        let is_hex = |c: &u8| matches!(c, b'0'..=b'9' | b'a'..=b'f');
-        let (mut counter, mut start) = (0, 0);
-        for (i, c) in line.iter().enumerate() {
-            if !is_hex(c) {
-                counter = 0;
-                continue;
-            }
-            counter += 1;
-            if counter != hexsz || line.get(i + 1).is_some_and(is_hex) {
-                continue;
-            }
-            counter = 0;
-            let hex = &line[i + 1 - hexsz..=i];
-            let object = repo_get_oid(r, hex).and_then(|oid| r.lookup_object(&oid));
-            let Some(name) = object.and_then(|o| self.get_rev_name(o)) else { continue };
-            if name_only {
-                printf!("{}{}", b(&line[start..i + 1 - hexsz]), b(&name));
-            } else {
-                printf!("{} ({})", b(&line[start..=i]), b(&name));
-            }
-            start = i + 1;
+/// The union in `struct command`
+enum Command<'a> {
+    NameRev { names: Names, name_only: bool },
+    FormatRev(PrettyFormat<'a>),
+}
+
+struct PrettyFormat<'a> {
+    ctx: PrettyPrintContext<'a>,
+    want: UserformatWant,
+}
+
+impl PrettyFormat<'_> {
+    /// `get_format_rev()`: what is printed as a C string.
+    fn get(&mut self, c: CommitRef) -> Vec<u8> {
+        if self.want.notes {
+            let mut notes = Vec::new();
+            let raw = self.ctx.fmt == CmitFmt::Userformat;
+            format_display_notes(&c.object.oid, &mut notes, &get_log_output_encoding(), raw);
+            self.ctx.notes_message = Some(notes);
         }
-        // flush
-        stdio::stdout().write(&line[start..]);
+        let mut buf = Vec::new();
+        pretty_print_commit(&mut self.ctx, c, &mut buf);
+        self.ctx.notes_message = None;
+        buf.truncate(c_str(&buf).len());
+        buf
     }
+}
+
+/// Prints `line` up to its first NUL with names for the objects in it.
+fn name_rev_line(line: &[u8], cmd: &mut Command<'_>) {
+    let r = the_repository();
+    let line = c_str(line);
+    let hexsz = r.hash_algo().hexsz();
+    let is_hex = |c: &u8| matches!(c, b'0'..=b'9' | b'a'..=b'f');
+    let (mut counter, mut start) = (0, 0);
+    for (i, c) in line.iter().enumerate() {
+        if !is_hex(c) {
+            counter = 0;
+            continue;
+        }
+        counter += 1;
+        if counter != hexsz || line.get(i + 1).is_some_and(is_hex) {
+            continue;
+        }
+        counter = 0;
+        let hex = i + 1 - hexsz;
+        let oid = repo_get_oid(r, &line[hex..=i]);
+        let (name, name_only) = match cmd {
+            Command::NameRev { names, name_only } => {
+                let object = oid.and_then(|oid| r.lookup_object(&oid));
+                (object.and_then(|o| names.get_rev_name(o)), *name_only)
+            }
+            Command::FormatRev(format) => {
+                let commit = oid.and_then(|oid| r.parse_object(&oid)).and_then(ObjectRef::as_commit);
+                (commit.map(|c| format.get(c)), true)
+            }
+        };
+        let Some(name) = name else { continue };
+        if name_only {
+            printf!("{}{}", b(&line[start..hex]), b(&name));
+        } else {
+            printf!("{} ({})", b(&line[start..=i]), b(&name));
+        }
+        start = i + 1;
+    }
+    // flush
+    stdio::stdout().write(&line[start..]);
 }
 
 const NAME_REV_USAGE: &[&str] = &[
@@ -437,10 +482,11 @@ pub fn cmd_name_rev(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo
 
     let (always, allow_undefined) = (always.get(), allow_undefined.get());
     if annotate_stdin {
+        let mut cmd = Command::NameRev { names, name_only: data.name_only };
         let mut sb = Vec::new();
         while strbuf::getline(&mut sb, &mut stdio::stdin()) {
             sb.push(b'\n');
-            names.name_rev_line(&sb, data.name_only);
+            name_rev_line(&sb, &mut cmd);
         }
     } else if all {
         for i in 0..r.parsed_objects.max_index() {
@@ -485,12 +531,72 @@ pub fn cmd_format_rev(
         error!("too many arguments");
         usage_with_options(FORMAT_REV_USAGE, &opts);
     }
-    if format.borrow().is_none() {
-        die!("'{}' is required", "--format");
+    drop(opts);
+    let Some(format) = format.into_inner() else { die!("'{}' is required", "--format") };
+    let Some(stdin_mode) = stdin_mode.into_inner() else { die!("'{}' is required", "--stdin-mode") };
+    let input_terminator = if nul_input.get() { 0 } else { b'\n' };
+    let output_terminator = if nul_output.get() { 0 } else { b'\n' };
+    let revs = match &stdin_mode[..] {
+        b"text" => false,
+        b"revs" | b"rev" => true,
+        _ => die!("'{}' needs to be either text, revs, or rev", "--stdin-mode"),
+    };
+
+    let r = the_repository();
+    let mut format_rev = RevInfo::new(r, None);
+    get_commit_format(Some(&format), &mut format_rev);
+    let mut format_pp = PrettyFormat {
+        ctx: PrettyPrintContext {
+            rev: Some(&format_rev),
+            fmt: format_rev.commit_format,
+            abbrev: format_rev.abbrev,
+            date_mode_explicit: format_rev.date_mode_explicit,
+            date_mode: format_rev.date_mode.clone(),
+            color: GitColorbool::Auto,
+            ..Default::default()
+        },
+        want: UserformatWant::default(),
+    };
+    userformat_find_requirements(Some(&format), &mut format_pp.want);
+    if format_pp.want.notes {
+        let mut format_notes_opt = DisplayNotesOpt::new();
+        for ref_ in notes.borrow().strings() {
+            format_notes_opt.enable_ref(&mut false, ref_);
+        }
+        load_display_notes(Some(&format_notes_opt));
     }
-    let Some(stdin_mode) = stdin_mode.take() else { die!("'{}' is required", "--stdin-mode") };
-    if !matches!(&stdin_mode[..], b"text" | b"revs" | b"rev") {
-        die!("'{}' needs to be either text, revs, or rev", "--stdin-mode");
+
+    let mut buf = Vec::new();
+    let print_terminator = || {
+        stdio::stdout().putc(output_terminator);
+        maybe_flush_stdout_or_die("stdout");
+    };
+    if !revs {
+        let mut cmd = Command::FormatRev(format_pp);
+        while strbuf::getdelim(&mut buf, &mut stdio::stdin(), input_terminator) {
+            // We do not pass on the terminator to name_rev_line,
+            // unlike name-rev.
+            name_rev_line(&buf, &mut cmd);
+            print_terminator();
+        }
+        return 0;
     }
-    die!("not ported: formatting commits (pretty.c)");
+    while strbuf::getdelim(&mut buf, &mut stdio::stdin(), input_terminator) {
+        let name = c_str(&buf);
+        let Some(oid) = repo_get_oid(r, name) else {
+            eprintf!("Could not get object name for {}. Skipping.\n", b(name));
+            continue;
+        };
+        let Some(object) = r.parse_object(&oid) else {
+            eprintf!("Could not get object for {}. Skipping.\n", b(name));
+            continue;
+        };
+        let Some(commit) = deref_tag(r, Some(object), Some(name)).and_then(ObjectRef::as_commit) else {
+            eprintf!("Could not get commit for {}. Skipping.\n", b(name));
+            continue;
+        };
+        stdio::stdout().write(&format_pp.get(commit));
+        print_terminator();
+    }
+    0
 }

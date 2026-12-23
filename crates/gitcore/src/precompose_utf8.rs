@@ -50,9 +50,13 @@ pub fn precompose_string_if_needed(name: &[u8]) -> Vec<u8> {
     if cfg.precomposed_unicode.get() != Some(true) {
         return name.to_vec();
     }
-    Iconv::open(b"UTF-8", b"UTF-8-MAC")
-        .and_then(|mut conv| reencode_string_iconv(name, &mut conv, 0))
-        .unwrap_or_else(|| name.to_vec())
+    precompose_string(name).unwrap_or_else(|| name.to_vec())
+}
+
+/// The composed form of `name`, whatever the configuration says.
+#[cfg(target_os = "macos")]
+pub fn precompose_string(name: &[u8]) -> Option<Vec<u8>> {
+    reencode_string_iconv(name, &mut Iconv::open(b"UTF-8", b"UTF-8-MAC")?, 0)
 }
 
 #[cfg(not(target_os = "macos"))]

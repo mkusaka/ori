@@ -23,9 +23,9 @@ use crate::path::{
 use crate::refs::{FsckRefReporter, check_refname_format};
 use crate::repository::Repository;
 use crate::string_list::StringList;
+use crate::submodule::{SubmoduleUpdateStrategy, parse_submodule_update_strategy};
+use crate::submodule_config::{check_submodule_name, check_submodule_url};
 use crate::tree_walk::{TREE_DESC_RAW_MODES, TreeDesc};
-use crate::url::url_decode;
-use crate::urlmatch::url_normalize;
 use crate::usage::b;
 use crate::utf8::{
     is_hfs_dotgit, is_hfs_dotgitattributes, is_hfs_dotgitignore, is_hfs_dotgitmodules, is_hfs_dotmailmap,
@@ -860,93 +860,21 @@ pub fn fsck_tag_standalone(oid: Option<&ObjectId>, buffer: &[u8], options: &Fsck
     (ret, tagged)
 }
 
-// The following belong to submodule-config.c and submodule.c.
-
-fn is_xplatform_dir_sep(c: u8) -> bool {
-    c == b'/' || c == b'\\'
-}
-
-/// `check_submodule_name()`
-fn is_valid_submodule_name(name: &[u8]) -> bool {
-    // Disallow empty names, and '..' as a path component. We want the name rules
-    // to be consistent across platforms.
-    !name.is_empty() && !name.split(|&c| is_xplatform_dir_sep(c)).any(|part| part == b"..")
-}
-
-/// `count_leading_dotdots()`: also returns what follows them.
-fn count_leading_dotdots(mut url: &[u8]) -> (usize, &[u8]) {
-    let mut result = 0;
-    loop {
-        match url {
-            [b'.', b'.', c, rest @ ..] if is_xplatform_dir_sep(*c) => {
-                result += 1;
-                url = rest;
-            }
-            [b'.', c, rest @ ..] if is_xplatform_dir_sep(*c) => url = rest,
-            _ => return (result, url),
-        }
-    }
-}
-
-/// `url_to_curl_url()`: the URL that a transport helper would pass to curl.
-fn url_to_curl_url(url: &[u8]) -> Option<&[u8]> {
-    // We don't need to check for case-aliases, "http.exe", and so
-    // on because in the default configuration, is_transport_allowed
-    // prevents URLs with those schemes from being cloned
-    // automatically.
-    [&b"http"[..], b"https", b"ftp", b"ftps"].into_iter().find_map(|scheme| {
-        let rest = url.strip_prefix(scheme)?;
-        rest.strip_prefix(b"::").or_else(|| rest.starts_with(b"://").then_some(url))
-    })
-}
-
-/// `check_submodule_url()`
-fn is_valid_submodule_url(url: &[u8]) -> bool {
-    if looks_like_command_line_option(url) {
-        return false;
-    }
-    let has_nl = |url: &[u8]| url_decode(url).iter().take_while(|&&c| c != 0).any(|&c| c == b'\n');
-    let is_relative = matches!(url, [b'.', c, ..] | [b'.', b'.', c, ..] if is_xplatform_dir_sep(*c));
-    if is_relative || url.starts_with(b"git://") {
-        // This could be appended to an http URL and url-decoded;
-        // check for malicious characters.
-        if has_nl(url) {
-            return false;
-        }
-        // URLs which escape their root via "../" can overwrite
-        // the host field and previous components, resolving to
-        // URLs like https::example.com/submodule.git and
-        // https:///example.com/submodule.git that were
-        // susceptible to CVE-2020-11008.
-        let (count, next) = count_leading_dotdots(url);
-        count == 0 || !matches!(next.first(), Some(b':' | b'/'))
-    } else if let Some(curl_url) = url_to_curl_url(url) {
-        url_normalize(curl_url).is_ok_and(|normalized| !has_nl(&normalized.url))
-    } else {
-        true
-    }
-}
-
-/// Whether `parse_submodule_update_type()` returns `SM_UPDATE_COMMAND`.
-fn is_submodule_update_command(value: &[u8]) -> bool {
-    value.starts_with(b"!")
-}
-
 fn fsck_gitmodules(subject: &Subject<'_>, var: &[u8], value: Option<&[u8]>) -> i32 {
     let Some((Some(name), key)) = parse_config_key(var, b"submodule") else { return 0 };
     let mut ret = 0;
-    if !is_valid_submodule_name(name) {
+    if !check_submodule_name(name) {
         ret |= subject.report(Msg::GitmodulesName, xstrfmt!("disallowed submodule name: {}", b(name)));
     }
     let Some(value) = value else { return ret };
     ret | match key {
-        b"url" if !is_valid_submodule_url(value) => {
+        b"url" if !check_submodule_url(value) => {
             subject.report(Msg::GitmodulesUrl, xstrfmt!("disallowed submodule url: {}", b(value)))
         }
         b"path" if looks_like_command_line_option(value) => {
             subject.report(Msg::GitmodulesPath, xstrfmt!("disallowed submodule path: {}", b(value)))
         }
-        b"update" if is_submodule_update_command(value) => {
+        b"update" if matches!(parse_submodule_update_strategy(value), SubmoduleUpdateStrategy::Command(_)) => {
             subject.report(Msg::GitmodulesUpdate, xstrfmt!("disallowed submodule update setting: {}", b(value)))
         }
         _ => 0,

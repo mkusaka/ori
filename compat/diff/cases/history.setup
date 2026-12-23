@@ -1,0 +1,69 @@
+git init -q -b main .
+git config core.logAllRefUpdates true
+tick() {
+	t=$((${t:-1112911993} + 60))
+	GIT_COMMITTER_DATE="$t -0700" GIT_AUTHOR_DATE="$t -0700"
+	export GIT_COMMITTER_DATE GIT_AUTHOR_DATE
+}
+commit() {
+	tick
+	tree=$(git write-tree)
+	msg=$1; shift
+	parents=
+	for p; do parents="$parents -p $p"; done
+	printf '%b\n' "$msg" | git commit-tree $tree $parents
+}
+put() { git update-index --add --cacheinfo "100644,$(printf "$2" | git hash-object -w --stdin),$1"; }
+seq 1 40 >numbers
+mkdir -p dir/sub
+printf 'a\nb\nc\n' >dir/abc
+printf 'int main(void)\n{\n\treturn 0;\n}\n' >dir/sub/main.c
+printf '\0\1\2binary' >bin
+ln -s dir/abc link
+git add .
+A=$(commit 'first\n\nBody of the first.\n\nSigned-off-by: A U Thor <author@example.com>')
+git update-ref -m 'commit (initial): first' HEAD $A
+git tag -a -m 'tag one' v1 $A
+sed -e 's/^20$/twenty/' numbers >n && mv n numbers
+printf 'a\nB\nc\nd\n' >dir/abc
+git add -u
+B=$(commit 'second change\n\nCc: Someone Else <else@example.org>\nReviewed-by: C O Mitter <committer@example.com>' $A)
+git update-ref -m 'commit: second' HEAD $B
+git mv dir/abc dir/moved 2>/dev/null || { git update-index --force-remove dir/abc; mv dir/abc dir/moved; git add dir/moved; }
+printf 'new\n' >added
+chmod +x numbers
+git add added numbers
+C=$(GIT_AUTHOR_NAME='Å Ünicode' commit '[PATCH 1/2] rename, add and chmod\nwrapped subject line that is quite long, to see how the output wraps' $B)
+git update-ref -m 'commit: third' HEAD $C
+git branch side $B
+git read-tree -m -u $B
+sed -e 's/^30$/thirty/' numbers >n && mv n numbers
+sed -e 's/return 0/return 1/' dir/sub/main.c >n && mv n dir/sub/main.c
+git add -u
+D=$(commit 'side: change main' $B)
+git update-ref refs/heads/side $D
+sed -e 's/^35$/thirty-five/' numbers >n && mv n numbers
+git add -u
+E=$(commit 'side: again\n\nHelped-by: A U Thor <author@example.com>' $D)
+git update-ref refs/heads/side $E
+git read-tree -m -u $C
+sed -e 's/^30$/THIRTY/; s/^35$/thirty-five/' numbers >n && mv n numbers
+sed -e 's/return 0/return 2/' dir/sub/main.c >n && mv n dir/sub/main.c
+git add -u
+chmod +x numbers; git add numbers
+M=$(commit "Merge branch 'side'" $C $E)
+git update-ref -m 'merge side: Merge made' HEAD $M
+git update-ref refs/remotes/origin/main $C
+git tag light $D
+git update-index --force-remove bin; rm bin
+rm link
+echo more >>added
+git add -u
+F=$(commit 'last\n\nno trailer here\n\n    indented' $M)
+git update-ref -m 'commit: last' HEAD $F
+rm added
+echo untracked >untracked
+echo change >>numbers
+echo staged >>dir/moved
+git add dir/moved
+echo unstaged >>dir/moved

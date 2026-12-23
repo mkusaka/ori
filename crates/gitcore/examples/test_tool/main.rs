@@ -16,6 +16,7 @@ mod refs;
 mod run_command;
 mod shallow;
 mod simple_ipc;
+mod submodule;
 mod trace2;
 
 use gitcore::string_list::StringList;
@@ -37,6 +38,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("dump-split-index", index::cmd_dump_split_index),
     ("early-scan-options", parse_options::cmd_early_scan_options),
     ("files", files::cmd_files),
+    ("fsmonitor-client", index::cmd_fsmonitor_client),
     ("fork-point", objects::cmd_fork_point),
     ("fsck-names", checks::cmd_fsck_names),
     ("fsck-objects", checks::cmd_fsck_objects),
@@ -50,6 +52,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("lazy-init-name-hash", index::cmd_lazy_init_name_hash),
     ("mktag", checks::cmd_mktag),
     ("object-info", connection::cmd_object_info),
+    ("overlay-tree", index::cmd_overlay_tree),
     ("pack-refs", refs::cmd_pack_refs),
     ("parse-options", parse_options::cmd_parse_options),
     ("parse-options-flags", parse_options::cmd_parse_options_flags),
@@ -68,6 +71,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("shallow", shallow::cmd_shallow),
     ("simple-ipc", simple_ipc::cmd_simple_ipc),
     ("string-list", cmd_string_list),
+    ("submodule", submodule::cmd_submodule),
     ("trace2", trace2::cmd_trace2),
     ("update-ref", refs::cmd_update_ref),
     ("worktree", refs::cmd_worktree),
