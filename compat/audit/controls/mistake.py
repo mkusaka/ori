@@ -65,6 +65,9 @@ def extension(signature, change):
 # Which name comes first is a matter of chance; the times tell the older one.
 shared = sorted(dot.glob("sharedindex.*"), key=lambda path: path.stat().st_mtime_ns)
 writes, main = args[:1] in (["add"], ["commit"]), args[:1] == ["commit"]
+if name == "hidden exit status" and args[0] == "add":
+    # In the control this is followed by other commands.
+    status = 3
 if name == "exit status" and args[0] == "log":
     status = 1
 elif name == "signal" and args[0] == "log":
