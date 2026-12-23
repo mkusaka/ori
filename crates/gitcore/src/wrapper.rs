@@ -341,10 +341,16 @@ pub fn unlink(path: &[u8]) -> i32 {
     unsafe { libc::unlink(p.as_ptr()) }
 }
 
+/// `lstat_cache_aware_rmdir()`, which upstream uses for every `rmdir()`: a
+/// symbolic link may replace the directory.
 pub fn rmdir(path: &[u8]) -> i32 {
     let p = cstr(path);
     // SAFETY: valid C string.
-    unsafe { libc::rmdir(p.as_ptr()) }
+    let ret = unsafe { libc::rmdir(p.as_ptr()) };
+    if ret == 0 {
+        crate::symlinks::invalidate_lstat_cache();
+    }
+    ret
 }
 
 pub fn rename(from: &[u8], to: &[u8]) -> i32 {
