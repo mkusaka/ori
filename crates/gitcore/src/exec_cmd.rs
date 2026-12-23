@@ -1,10 +1,11 @@
 //! Location of the installed programs. Ported from exec-cmd.c, always built
-//! with upstream's `RUNTIME_PREFIX` behaviour.
+//! with upstream's `RUNTIME_PREFIX` behaviour, but without the traces of it,
+//! which regular builds do not have.
 
 use crate::abspath::{absolute_path, is_absolute_path};
 use crate::path::{normalize_path, strip_path_suffix};
 use crate::run_command::sane_execvp;
-use crate::usage::{b, errno, strerror};
+use crate::usage::{errno, strerror};
 use crate::wrapper::{getenv, setenv};
 use std::sync::{Mutex, OnceLock};
 
@@ -36,10 +37,6 @@ fn system_prefix() -> &'static [u8] {
                 return p.to_vec();
             }
         }
-        trace_printf!(
-            "RUNTIME_PREFIX requested, but prefix computation failed.  Using static fallback '{}'.\n",
-            FALLBACK_RUNTIME_PREFIX
-        );
         FALLBACK_RUNTIME_PREFIX.as_bytes().to_vec()
     })
 }
@@ -56,37 +53,23 @@ fn exec_path_from_os() -> Option<Vec<u8>> {
         return None;
     }
     buf.truncate(buf.iter().position(|&c| c == 0)?);
-    trace_printf!("trace: resolved executable path from Darwin stack: {}\n", b(&buf));
     Some(buf)
 }
 
 #[cfg(not(target_os = "macos"))]
 fn exec_path_from_os() -> Option<Vec<u8>> {
-    let buf = crate::abspath::realpath_gently(b"/proc/self/exe")?;
-    trace_printf!("trace: resolved executable path from procfs: {}\n", b(&buf));
-    Some(buf)
+    crate::abspath::realpath_gently(b"/proc/self/exe")
 }
 
 pub fn git_resolve_executable_dir(argv0: &[u8]) {
-    let from_argv0 = || {
-        argv0.contains(&b'/').then(|| {
-            trace_printf!("trace: resolved executable path from argv0: {}\n", b(argv0));
-            absolute_path(argv0)
-        })
-    };
-    let Some(path) = exec_path_from_os().or_else(from_argv0) else {
-        trace_printf!("trace: could not determine executable path from: {}\n", b(argv0));
-        return;
-    };
-    let Some(mut path) = normalize_path(&path) else {
-        trace_printf!("trace: could not normalize path: {}\n", b(&path));
-        return;
-    };
-    if let Some(slash) = path.iter().rposition(|&c| c == b'/') {
-        path.truncate(slash);
+    let from_argv0 = || argv0.contains(&b'/').then(|| absolute_path(argv0));
+    let path = exec_path_from_os().or_else(from_argv0).and_then(|path| normalize_path(&path));
+    if let Some(mut path) = path {
+        if let Some(slash) = path.iter().rposition(|&c| c == b'/') {
+            path.truncate(slash);
+        }
+        let _ = EXECUTABLE_DIRNAME.set(path);
     }
-    trace_printf!("trace: resolved executable dir: {}\n", b(&path));
-    let _ = EXECUTABLE_DIRNAME.set(path);
 }
 
 /// Resolves an installation-relative path.

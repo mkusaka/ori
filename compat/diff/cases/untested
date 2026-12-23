@@ -129,7 +129,7 @@ GIT_TRACE_SETUP=1 git version; GIT_TRACE_SETUP=1 git -C d rev-parse 2>&1
 GIT_TRACE=relative git version
 GIT_TRACE=/nonexistent/x git version
 GIT_TRACE=other git version
-GIT_TRACE_BARE=1 GIT_TRACE=1 git version 2>&1 | grep -v '^trace: resolved executable'
+GIT_TRACE_BARE=1 GIT_TRACE=1 git version
 GIT_TRACE_BARE=1 GIT_TRACE_REFS=1 git update-ref refs/heads/x main 2>&1
 GIT_TRACE_BARE=1 GIT_TRACE_REFS=1 git rev-parse main 2>&1
 # Hints
