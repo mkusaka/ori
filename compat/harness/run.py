@@ -147,6 +147,12 @@ def main():
                     help="record which tests start the implementation (for upstream)")
     ap.add_argument("tests", nargs="*", help="globs such as 't00*'; default: all")
     a = ap.parse_args()
+    scripts = sorted(p.name for p in (UP / "t").glob("t[0-9]*.sh"))
+    if a.tests:
+        scripts = [s for s in scripts if any(fnmatch.fnmatch(s, g.rstrip("*") + "*") for g in a.tests)]
+    if not scripts:
+        # before anything is removed: a run of nothing must not look like one without failures
+        sys.exit(f"no test scripts to run in {UP / 't'}; is ORI_WORK right?")
     out = WORK / "runs" / (a.label or a.impl) / a.lane
     old_meta, records = {}, {}
     if a.update:
@@ -163,9 +169,6 @@ def main():
     impl = Path(a.ori_dir) if a.impl == "ori" else None
     if a.trace_subject:
         impl = make_tracer(UP, out / "tracer")
-    scripts = sorted(p.name for p in (UP / "t").glob("t[0-9]*.sh"))
-    if a.tests:
-        scripts = [s for s in scripts if any(fnmatch.fnmatch(s, g.rstrip("*") + "*") for g in a.tests)]
     binary = (impl or UP) / "git"
     meta = {"impl": a.impl, "lane": a.lane, "os": platform.system(), "release": platform.release(),
             "machine": platform.machine(), "scripts": len(scripts), "started": time.strftime("%FT%T%z"),
