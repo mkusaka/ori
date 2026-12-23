@@ -127,6 +127,9 @@ impl Pair {
             outcome.out.trim_end().to_owned()
         };
         git(&["init", "-q", "-b", "main", "--object-format", hash, &format, "."]);
+        // Commits would start it in the background, where it changes files while
+        // they are copied and compared.
+        git(&["config", "maintenance.auto", "false"]);
         let mut c = Vec::new();
         for i in 0..4 {
             pair.clock.fetch_add(100, Ordering::Relaxed);
