@@ -20,6 +20,8 @@ elif name == "processes: missing" and args[0] == "gc":
     configure("gc.worktreePruneExpire", "never")
 elif name == "processes: another order" and args[0] == "commit":
     configure("hook.a.event", "pre-commit")
+elif name == "processes: another order with a limit for files" and args[0] == "hook":
+    configure("hook.a.event", "pre-commit")
 elif name == "processes: no fsync" and args[0] == "update-ref":
     env["GIT_TEST_FSYNC"] = "0"
 # Without close_fds: what Git leaves in the background shall have the pipe on which compat/diff waits for it.
@@ -148,6 +150,9 @@ elif name == "temporary file" and args[0] == "log":
     (dot / "tmp").unlink()
 elif name == "stdout before stderr" and args[0] == "rev-parse":
     pass  # as below; upstream writes stdout when it ends
+elif args[0] == "update-ref" and (name == "processes: trace cut in a line" or name == "processes: trace without content"):
+    path = next(p for p in Path(env["GIT_TRACE2_EVENT"]).iterdir() if b'"update-ref"' in p.read_bytes())
+    path.write_bytes(b"" if name == "processes: trace without content" else path.read_bytes()[:-5])
 
 os.write(1, out)
 os.write(2, err)
