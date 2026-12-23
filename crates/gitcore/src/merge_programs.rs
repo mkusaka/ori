@@ -144,7 +144,7 @@ pub fn merge_resolve(args: Vec<Vec<u8>>) -> i32 {
 
 /// What the user called a head.
 fn pretty_name(sha1: &[u8]) -> Vec<u8> {
-    let name = |sha1: &[u8]| getenv(&format!("GITHEAD_{}", b(sha1))).filter(|name| !name.is_empty());
+    let name = |sha1: &[u8]| getenv(xstrfmt!("GITHEAD_{}", b(sha1))).filter(|name| !name.is_empty());
     name(sha1).filter(|name| name != sha1).or_else(|| name(&sha1.to_ascii_uppercase())).unwrap_or_else(|| sha1.to_vec())
 }
 

@@ -15,7 +15,7 @@ fn better_branch_name(repo: &'static Repository, branch: &[u8]) -> Vec<u8> {
     if branch.len() != repo.hash_algo().hexsz() {
         return branch.to_vec();
     }
-    getenv(&format!("GITHEAD_{}", b(branch))).unwrap_or_else(|| branch.to_vec())
+    getenv(xstrfmt!("GITHEAD_{}", b(branch))).unwrap_or_else(|| branch.to_vec())
 }
 
 pub fn cmd_merge_recursive(

@@ -416,9 +416,8 @@ fn wait_or_whine(pid: i32, argv0: &[u8], in_signal: bool) -> i32 {
 fn trace_add_env(dst: &mut Vec<u8>, delta: &[Vec<u8>]) {
     // The last assignment wins, as in prep_childenv().
     let envs: BTreeMap<&[u8], Option<&[u8]>> = delta.iter().map(|e| split_env(e)).collect();
-    let current = |k: &[u8]| std::str::from_utf8(k).ok().and_then(getenv);
     let mut printed_unset = false;
-    for (k, _) in envs.iter().filter(|(k, v)| v.is_none() && current(k).is_some()) {
+    for (k, _) in envs.iter().filter(|(k, v)| v.is_none() && getenv(k).is_some()) {
         if !printed_unset {
             dst.extend_from_slice(b" unset");
             printed_unset = true;
@@ -430,7 +429,7 @@ fn trace_add_env(dst: &mut Vec<u8>, delta: &[Vec<u8>]) {
     }
     for (k, v) in &envs {
         let Some(v) = v else { continue };
-        if current(k).as_deref() == Some(v) {
+        if getenv(k).as_deref() == Some(v) {
             continue;
         }
         addf!(*dst, " {}=", b(k));
