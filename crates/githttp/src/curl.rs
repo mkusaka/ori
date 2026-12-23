@@ -468,3 +468,14 @@ pub fn multi_strerror(code: CURLMcode) -> String {
     // SAFETY: any code has a static string.
     b(&copy(unsafe { curl_multi_strerror(code) }).unwrap_or_default()).to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    /// `git version --build-options` names the library that is linked here.
+    #[test]
+    fn version_of_build_options() {
+        let version = gitcore::version::LIBCURL_VERSION.expect("curl-config is missing");
+        let num = version.split('.').fold(0, |n, part| n << 8 | part.parse::<u32>().expect("a number"));
+        assert_eq!(num, super::version_num());
+    }
+}
