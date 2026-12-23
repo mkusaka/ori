@@ -471,4 +471,4 @@ sha1dc/sha1.c	crate sha1-checked	replaced
 sha1dc/ubc_check.c	crate sha1-checked	replaced
 sha256/block/sha256.c	crate sha2	replaced
 compiler-tricks/not-constant.c	-	not needed (hides a constant from warnings of the C compiler)
-gettext.c	gitcore::gettext, gitmacros	ported (ordinary output is not translated yet)
+gettext.c	gitcore::gettext, gitmacros	ported
