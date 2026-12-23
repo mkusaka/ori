@@ -88,7 +88,31 @@ def orders(git, times):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, rewritten, orders)}
+def split(git, _):
+    """t1701, the replaced entries of the split index: the test needs three commands in one second."""
+    for name, first, second in [
+        ("tests 12 to 16", "git update-index --add racy-file", "git update-index --split-index --add other-file"),
+        ("tests 22 to 26", "git update-index --split-index --add racy-file", "git update-index --add other-file"),
+    ]:
+        for pause in 0, 1:
+            for _ in range(100):
+                t = Trash(git)
+                t.sh("git init -q; git config splitIndex.maxPercentChange 100; echo x >other-file; test-tool chmtime =-20 other-file")
+                time.sleep(1 - time.time() % 1)
+                t.sh(f"echo 'cached content' >racy-file; sleep {pause}; {first}")
+                index = (t.path / ".git/index").stat().st_mtime
+                t.sh("cp -p racy-file before; echo 'dirty worktree' >racy-file")
+                times = [int(x) for x in ((t.path / "before").stat().st_mtime, index, (t.path / "racy-file").stat().st_mtime)]
+                if pause and times[0] < times[1] or times[0] == times[2]:
+                    break
+            else:
+                sys.exit("the machine is too slow for one second")
+            t.sh(f"sleep 1; {second}")
+            shown = [line for line in t.sh("test-tool dump-split-index .git/index").splitlines() if not line.startswith(("own", "base"))]
+            print(f"  {name}, {'a new second after the first command' if pause else 'one second'}: {shown}")
+
+
+PROOFS = {f.__name__: f for f in (big, rewritten, orders, split)}
 
 
 def main():

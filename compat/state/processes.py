@@ -13,12 +13,14 @@ class Process:
     cwd: str = ""
     observed: bool = False
     status: object = None  # exit status, "signal n" or None if it is not known
-    streams: dict = field(default_factory=lambda: {1: [b"", 0, 0], 2: [b"", 0, 0]})
+    streams: dict = field(default_factory=lambda: {n: [b"", 0, 0] for n in range(3)})
     signals: list = field(default_factory=list)
     children: list = field(default_factory=list)
     test: int = 0
     start: int = 0
     last: int = 0  # the time of its last record
+    variables: list = field(default_factory=list)  # GIT_* of its environment
+    lost: int = 0  # records
     script: object = None  # the script that became this program with exec
 
 
@@ -59,6 +61,7 @@ def read(data, ends):
     live, top, ancestors = {}, [], {}
     exits = {}  # by pid: the time at which it called exit()
     attempts = {}  # by pid: what it was before the last exec
+    forks = {}  # by pid: the parent of what a fork made, until it executes a program
 
     def add(process, parents, position):
         process.test = bisect.bisect_right(ends, position) + 1
@@ -76,9 +79,18 @@ def read(data, ends):
         current = live.get(pid)
         if current and pid not in exits:
             current.last = time
+        if kind in "12EK" and pid in forks and (current is None or pid in exits):
+            current = add(Process(pid, ["(fork)"], observed=True), (forks.pop(pid),), position)
         if kind == "A":
             ancestors[pid] = struct.unpack(f"<{len(payload) // 4}i", payload)
+        elif kind == "F":
+            forks[pid] = a
+        elif kind == "G" and current:
+            current.variables = payload and strings(payload)[1:]
+        elif kind == "L" and current:
+            current.lost += a
         elif kind == "S":
+            forks.pop(pid, None)
             cwd, *argv = strings(payload)
             if current is None or current.observed:
                 # Not started by one of the observed programs, or its parent has
@@ -89,6 +101,7 @@ def read(data, ends):
             current.argv, current.cwd, current.observed = argv, cwd, True
         elif kind == "X":
             path, *argv = strings(payload)
+            forks.pop(pid, None)
             if current and current.status is not None:
                 current = None
             attempts[pid] = current
@@ -114,7 +127,7 @@ def read(data, ends):
             current.signals.append(f"{a} to another process" if b else a)
         elif kind == "W" and a in live:
             end(live.pop(a), ended(b))
-        elif kind in "12" and current:
+        elif kind in "012" and current:
             stream = current.streams[int(kind)]
             stream[0] += payload
             stream[1] += a

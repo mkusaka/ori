@@ -7,6 +7,7 @@ from pathlib import Path
 import compare, processes, programs, snapshot
 
 WORK = Path(os.environ.get("ORI_WORK", Path(__file__).resolve().parents[2] / ".work"))
+GIT = WORK / "upstream-install/bin/git"
 failures = 0
 
 
@@ -28,7 +29,7 @@ class Repository:
                 echo c >>a && git commit -qam two && git branch side && git tag -am tag v1 && git gc -q &&
                 echo d >>a && git commit -qam three && git update-index --untracked-cache && git status >/dev/null &&
                 git worktree add -q ../trash/w side 2>/dev/null; git repack -dq --write-midx""")
-        self.snapshots = snapshot.Snapshots(self.trash, snapshot.Store(self.top / "store"), int(time.time()) + 3600)
+        self.snapshots = snapshot.Snapshots(self.trash, snapshot.Store(self.top / "store"), int(time.time()) + 3600, GIT)
         self.snapshots.take()
 
     def sh(self, script):
@@ -36,7 +37,7 @@ class Repository:
 
     def changes(self, script):
         self.sh(script)
-        changed, removed = self.snapshots.take()
+        changed, removed, _ = self.snapshots.take()
         return changed, removed
 
 
@@ -96,7 +97,7 @@ def states(directory):
     repo.changes("touch a")
     check("a difference between index and file is found when the index is written",
           "stat file-ctime-mtime " in state_text(repo, ".git/index", "sleep 1; touch a; git update-index --assume-unchanged d/b"))
-    now = snapshot.Snapshots(repo.trash, snapshot.Store(repo.top / "store"), int(time.time()) - 5)
+    now = snapshot.Snapshots(repo.trash, snapshot.Store(repo.top / "store"), int(time.time()) - 5, GIT)
     now.take()
     one = subprocess.run(["sh", "-c", "GIT_COMMITTER_DATE= git reset -q HEAD~1 && sleep 2"], cwd=repo.trash, env=repo.env)
     text = now.store.get(now.take()[0][".git/logs/HEAD"].split()[1]).decode()
@@ -106,6 +107,140 @@ def states(directory):
 def state_text(repo, path, script):
     repo.changes(script)
     return repo.snapshots.store.get(repo.snapshots.state[path].split()[1]).decode()
+
+
+def object_names(directory):
+    """Two repositories whose commits have the times of different seconds."""
+    def shown(message, blob="b", now=True, script="", before="0"):
+        trash = Path(directory) / "o"
+        shutil.rmtree(trash, ignore_errors=True)
+        trash.mkdir()
+        env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), "GIT_CONFIG_NOSYSTEM": "1",
+               **{f"GIT_{who}_{key}": value for who in ("AUTHOR", "COMMITTER") for key, value in (("NAME", "A"), ("EMAIL", "a@b"))},
+               **({} if now else {"GIT_AUTHOR_DATE": "1112354055 +0200", "GIT_COMMITTER_DATE": "1112354055 +0200"})}
+        s = snapshot.Snapshots(trash, snapshot.Store(Path(directory) / "w/store"), int(time.time()) - 1, GIT)
+        subprocess.run(["sh", "-c", f"""sleep {before}; git init -q -b main . && echo {blob} >a && git add a && git commit -qm one &&
+            git tag -am tag v1 && git commit -q --allow-empty -m '{message}' && git rev-parse HEAD >id && git rev-parse --short v1 >>id &&
+            git add id && git commit -qm three && git update-index --add --cacheinfo 160000,$(git rev-parse HEAD~1),link &&
+            git commit -qm link; {script}"""], cwd=trash, env=env, check=True)
+        out = Path(tempfile.mkdtemp(dir=Path(directory) / "w")) / "run"
+        out.mkdir()
+        (out / "states.jsonl").write_text(json.dumps(["1", 0, *s.take()]) + "\n")
+        (out / "result.json").write_text("{}")
+        (out / "tap").write_text("")
+        (out / "log.z").write_bytes(zlib.compress(b""))
+        run = compare.Run(out, s.store)
+        return {k: compare.text(v.split(" | ")[0], s.store) for k, v in run.states[0][2].items() if "/pack-" not in k or "idx" in k}
+    first = shown("two")
+    for name, same, other in [("loose", {}, {}), ("packed", *[{"script": "git gc -q; git commit-graph write; git multi-pack-index write"}] * 2)]:
+        one = first if not same else shown("two", **same)
+        two, message, blob = shown("two", before="1.1", **same), shown("TWO", **other), shown("two", blob="c", **other)
+        check(f"ignores the time in {name} objects and in the names of all that depend on it", one == two,
+              str([(k, one.get(k), two.get(k)) for k in {*one, *two} if one.get(k) != two.get(k)])[:900])
+        check(f"finds another message in {name} objects", one != message and one[".git/refs/heads/main" if not same else ".git/packed-refs"]
+              != message[".git/refs/heads/main" if not same else ".git/packed-refs"])
+        check(f"finds another file in {name} objects", one != blob)
+    check("keeps the names of objects with fixed times", shown("two", now=False)["id"].split()[-2:] == subprocess.run(
+        [GIT, "-C", Path(directory) / "o", "rev-parse", "HEAD~2", "v1"], capture_output=True, text=True).stdout.replace("\n", " ").split()[:1]
+        + [subprocess.run([GIT, "-C", Path(directory) / "o", "rev-parse", "--short", "v1"], capture_output=True, text=True).stdout.strip()])
+
+
+def layouts(directory):
+    """Damage in files that a parser could overlook."""
+    trash = Path(directory) / "r"
+    env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), "GIT_CONFIG_NOSYSTEM": "1"}
+    for who in "AUTHOR", "COMMITTER":
+        env |= {f"GIT_{who}_NAME": "A", f"GIT_{who}_EMAIL": "a@b", f"GIT_{who}_DATE": "1112354055 +0200"}
+    commit = "git init -q r; cd r; git commit -q --allow-empty -m one; "
+    table = "git init -q --ref-format=reftable r; cd r; git commit -q --allow-empty -m one; " \
+            "for i in $(seq 900); do echo create refs/heads/f$i HEAD; done | git update-ref --stdin; git pack-refs"
+
+    def flip(at):
+        def change(data):
+            data[at] ^= 1
+        return change
+
+    def store(data):
+        data[:] = zlib.compress(zlib.decompress(data), 0)
+    for name, script, file, change in [
+        ("the checksum of a reftable", table, ".git/reftable/*.ref", flip(-1)),
+        ("a position in the footer of a reftable", table, ".git/reftable/*.ref", flip(-20)),
+        ("a loose object that is not compressed", commit, ".git/objects/??/*", store),
+        ("the checksum of .mtimes", commit + "echo x | git hash-object -w --stdin >/dev/null; git repack -q --cruft -d -a",
+         ".git/objects/pack/*.mtimes", flip(-1)),
+        ("a time in a commit-graph", commit + "git commit-graph write --reachable", ".git/objects/info/commit-graph", flip(-21)),
+        ("the checksum of a multi-pack-index", commit + "git repack -dq --write-midx", ".git/objects/pack/multi-pack-index", flip(-1)),
+    ]:
+        shutil.rmtree(trash, ignore_errors=True)
+        subprocess.run(["sh", "-c", script], cwd=directory, env=env, check=True, stderr=subprocess.DEVNULL)
+        s = snapshot.Snapshots(trash, snapshot.Store(Path(directory) / "store"), int(time.time()) + 3600, GIT)
+        s.take()
+        path = next(trash.glob(file))
+        mode, data = path.stat().st_mode, bytearray(path.read_bytes())
+        path.chmod(0o644)
+        change(data)
+        path.write_bytes(data)
+        path.chmod(mode)
+        changed, *_ = s.take()
+        check(f"finds {name}", changed)
+
+
+PROGRAM = r"""
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(int argc, char **argv)
+{
+	const char *how = argv[1];
+	char data[4];
+	int status;
+	if (!strcmp(how, "write")) write(1, "out\n", 4);
+	if (!strcmp(how, "printf")) printf("out\n");
+	if (!strcmp(how, "dprintf")) dprintf(1, "%s\n", "out");
+	if (!strcmp(how, "perror")) { errno = 0; perror("out"); }
+	if (!strcmp(how, "pwrite")) pwrite(1, "out\n", 4, 0);
+	if (!strcmp(how, "dup")) write(dup(1), "out\n", 4);
+	if (!strcmp(how, "fcntl")) write(fcntl(1, F_DUPFD_CLOEXEC, 9), "out\n", 4);
+	if (!strcmp(how, "files")) { while (open("/dev/null", 0) >= 0); write(1, "out\n", 4); }
+	if (!strcmp(how, "read")) write(1, data, read(0, data, 4));
+	if (!strcmp(how, "getchar")) { putchar(getchar()); puts("ut"); }
+	if (!strcmp(how, "fork")) { if (!fork()) { write(1, "out\n", 4); _exit(3); } waitpid(-1, &status, 0); }
+	exit(5);
+}
+"""
+
+
+def observer(directory):
+    top = Path(directory)
+    (top / "s/bin").mkdir(parents=True)
+    (top / "s/libexec/git-core").mkdir(parents=True)
+    (top / "s/share").mkdir()
+    (top / "x.c").write_text(PROGRAM)
+    subprocess.run(["cc", "-w", "-Wl,-headerpad,0x1000", "-o", top / "s/bin/x", top / "x.c"], check=True)
+    programs.observed(top / "s", top / "p")
+    log = top / "log"
+
+    def observe(how, given=b"out\n", **more):
+        log.write_bytes(b"")
+        with open(top / "output", "wb") as out:
+            subprocess.run(["/bin/sh", "-c", 'ulimit -S -n 100; exec "$0" "$@"', top / "p/bin/x", how], input=given, stdout=out, stderr=out,
+                           env={"ORI_OBSERVE": str(log), "PATH": "/bin", **more})
+        return processes.read(log.read_bytes(), [])
+    for how in "write", "printf", "dprintf", "perror", "pwrite", "dup", "fcntl", "files", "read", "getchar":
+        p, = observe(how)
+        data = (top / "output").read_bytes()
+        check(f"sees what a program writes with {how}", data[:3] == b"out" and data == p.streams[2 if how == "perror" else 1][0]
+              and (p.status, p.lost, p.children) == (5, 0, []), f"{data} {p}")
+    p, = observe("fork")
+    check("sees a process without a program of its own", p.streams[1][1] == 0 and [(c.argv, c.status, c.streams[1][0]) for c in p.children]
+          == [(["(fork)"], 3, b"out\n")], str(p))
+    kinds = [[kind for kind, *_ in compare.compare_processes(observe("read"), other, "")] for other in
+             (observe("read"), observe("read", b"oot\n"), observe("read", GIT_X="1"))]
+    check("finds other input and other variables", kinds == [[], ["stdin", "stdout"], ["variables"]], str(kinds))
 
 
 def reftables(directory):
@@ -123,7 +258,7 @@ def reftables(directory):
            "for i in $(seq 200); do echo create refs/heads/f$i HEAD; done | git update-ref --create-reflog --stdin;"
            "git pack-refs; git symbolic-ref refs/x refs/heads/f1")
         sh(extra or ":")
-        s = snapshot.Snapshots(trash, snapshot.Store(Path(directory) / "store"), int(time.time()) + 3600)
+        s = snapshot.Snapshots(trash, snapshot.Store(Path(directory) / "store"), int(time.time()) + 3600, GIT)
         s.take()
         results.append({k: v for k, v in s.state.items() if "/reftable/" in k})
         text = "\n".join(s.store.get(v.split()[1]).decode() for k, v in s.state.items() if k.endswith(".ref"))
@@ -301,22 +436,19 @@ def classes(directory):
         for name, value in values.items():
             run = out / name.replace("_", "-")
             run.mkdir(parents=True)
-            (run / "result.json").write_text('{"forced": [1]}' if name.endswith("ck") else "{}")
+            (run / "result.json").write_text('{"forced": [1]}' if "ck" in name else "{}")
             tests = [v if isinstance(v, dict) else {"file": v} for v in (value if isinstance(value, list) else [value])]
-            (run / "states.jsonl").write_text("".join(json.dumps([str(i), 0, v, []]) + "\n" for i, v in enumerate(tests, 1)))
+            (run / "states.jsonl").write_text("".join(json.dumps([str(i), 0, v, [], {}]) + "\n" for i, v in enumerate(tests, 1)))
             (run / "log.z").write_bytes(zlib.compress(b""))
             (run / "tap").write_text("")
         return [d[-1] for d in compare.differences(out)]
     a, b, c = "x 1", "x 2", "y 1 z"
     x, y, z = ({f"objects/{c * 2}/{c * 38}": "commit 10"} for c in "123")
-    other = {f"objects/44/{'4' * 38}": "commit 11"}
     index = [f"1 0 a\tstat file size {n} valid 0" for n in (0, 5)]
     for wanted, runs in [
-        # Objects that are new in each run
-        (["nondeterministic"] * 3, dict(upstream=x, ori=y, upstream_2=z, ori_2=y)),
+        # Another object, also where upstream has one that varies
+        (["nondeterministic", "", "nondeterministic"], dict(upstream=x, ori=y, upstream_2=z, ori_2=y)),
         (["", ""], dict(upstream=x, ori=y, upstream_2=x, ori_2=y)),
-        (["nondeterministic", "", "nondeterministic"], dict(upstream=x, ori=other, upstream_2=z, ori_2=other)),
-        (["nondeterministic", "", "nondeterministic", "not repeated"], dict(upstream=x, ori={**y, **z}, upstream_2=z, ori_2={**y, **x, **other})),
         (["not repeated"], dict(upstream=index[0], ori=index[1], upstream_2=index[0], ori_2=index[0])),
         (["not repeated"], dict(upstream=index[0], ori=index[1], upstream_2=index[1], ori_2=index[0], upstream_tick=index[0])),
         (["proven"], dict(upstream=index[0], ori=index[1], upstream_tick=index[0], ori_tick=index[0], upstream_tock=index[1], ori_tock=index[1])),
@@ -341,7 +473,7 @@ def classes(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, classes, states, reftables, runs:
+        for test in texts, classes, states, object_names, layouts, reftables, observer, runs:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)

@@ -10,15 +10,16 @@ of the implementation records its arguments, output, exit status and children
 (observe.c, processes.py). If something differs that differences.tsv does not explain, both
 run up to two more times. No later run removes a difference; the differences of all
 pairs are counted, and the later runs only give them a class (differences() in
-compare.py). For those without an explanation upstream runs twice more with the clock
-forced in the tests concerned: once each program starts in a second of its own, once
-each ends with a second, so that what follows happens in the same one.
+compare.py). For those without an explanation both run twice more with the clock forced in the tests
+concerned: once each program starts in a second of its own, once each ends with a
+second, so that what follows happens in the same one. This is repeated once if these
+runs show differences in other tests.
 
 Everything is kept below .work/state/<label>/<lane>/<script>/<run>/; compare.py
 evaluates it. <label>/build.json has the version and the SHA-256 of all programs and
 of the parts of this harness that record. The programs are copied first, so that a new
 installation cannot change a run. The same command goes on after a stop with the
-scripts that are not complete; with other programs or another harness it is refused.
+scripts that are not complete, in the order of the arguments; with other programs or another harness it is refused.
 """
 import argparse, concurrent.futures as cf, fnmatch, hashlib, json, os, re, shutil, signal, subprocess, sys, threading
 import time, zlib
@@ -50,10 +51,10 @@ def end_with_parent():
 
 class Recorder(threading.Thread):
     """Answers hook.sh: records the state after each test."""
-    def __init__(self, pipe, log, trash, store, out, clock="", tests=()):
+    def __init__(self, pipe, log, trash, store, out, git, clock="", tests=()):
         super().__init__(daemon=True)
         self.pipe, self.log, self.out = pipe, log, out
-        self.snapshots = snapshot.Snapshots(trash, store, int(time.time()) - 1)
+        self.snapshots = snapshot.Snapshots(trash, store, int(time.time()) - 1, git)
         self.failure = None
         self.clock, self.tests, self.tick = clock, tests, Path(f"{log}.{clock}")
         self.before(1)
@@ -77,11 +78,11 @@ class Recorder(threading.Thread):
                 if test == "quit":
                     return
                 try:
-                    changed, removed = self.snapshots.take()
+                    changed, removed, names = self.snapshots.take()
                 except Exception as e:  # reported by run_one
                     self.failure = self.failure or f"after test {test}: {e!r}"
-                    changed, removed = {}, []
-                out.write(json.dumps([test, os.path.getsize(self.log), changed, removed]) + "\n")
+                    changed, removed, names = {}, [], {}
+                out.write(json.dumps([test, os.path.getsize(self.log), changed, removed, names]) + "\n")
                 if test.isdigit():
                     self.before(int(test) + 1)
                 with open(f"{self.pipe}.reply", "w") as reply:
@@ -105,7 +106,8 @@ def run_one(script, prefix, lane, directory, out, timeout, clock="", tests=()):
                BASH_ENV=str(Path(__file__).with_name("hook.sh")), ORI_STATE_SCRIPT=script, ORI_STATE_PIPE=str(pipe))
     env.update(dict.fromkeys(PORTS, str(50000 + int(re.match(r"t(\d+)", script)[1]))))
     store = snapshot.Store(out.parents[2] / "contents")
-    recorder = Recorder(pipe, log, directory / f"trash directory.{script[:-3]}", store, out / "states.jsonl", clock, tests)
+    recorder = Recorder(pipe, log, directory / f"trash directory.{script[:-3]}", store, out / "states.jsonl",
+                        UP.with_name("upstream-install") / "bin/git", clock, tests)
     recorder.start()
     start, timed_out = time.time(), False
     with open(out / "tap", "wb") as tap:
@@ -136,10 +138,11 @@ def run_one(script, prefix, lane, directory, out, timeout, clock="", tests=()):
     (out / "log.z").write_bytes(zlib.compress(log.read_bytes(), 1))
     remove(directory)
     states = (out / "states.jsonl").read_text().splitlines()
-    tests = len(re.findall(r"^(?:not )?ok \d+", (out / "tap").read_text(errors="replace"), re.M))
-    if not recorder.failure and not timed_out and tests and len(states) != tests + 1:
-        recorder.failure = f"{len(states)} states of {tests} tests"
-    result = {"exit": status, "timeout": timed_out, "seconds": round(time.time() - start, 1), "failure": recorder.failure}
+    number = len(re.findall(r"^(?:not )?ok \d+", (out / "tap").read_text(errors="replace"), re.M))
+    if not recorder.failure and not timed_out and number and len(states) != number + 1:
+        recorder.failure = f"{len(states)} states of {number} tests"
+    result = {"exit": status, "timeout": timed_out, "seconds": round(time.time() - start, 1), "failure": recorder.failure,
+              "forced": sorted(tests)}
     (out / "result.json").write_text(json.dumps(result))
     return result
 
@@ -161,9 +164,14 @@ def run_script(script, base, lane, timeout):
                 run_one(script, base / "programs" / prefix, lane, directory, out / (prefix + number), timeout)
         if not compare.is_open(compare.differences(out)):
             break
-    tests = {int(d[1]) for d in compare.differences(out) if d[-1] in compare.UNEXPLAINED and d[1].isdigit()}
-    for clock in compare.CLOCK if tests else ():
-        run_one(script, base / "programs/upstream", lane, directory, out / ("upstream" + clock), 5 * timeout, clock[1:], tests)
+    known = set()
+    for clocks in compare.CLOCK[:2], compare.CLOCK[2:]:
+        # These runs are also further ones for the tests in which the clock is not forced.
+        tests = {int(d[1]) for d in compare.differences(out) if d[-1] in compare.UNEXPLAINED and d[1].isdigit()} - known
+        for clock in clocks if tests else ():
+            for prefix in "upstream", "ori":
+                run_one(script, base / "programs" / prefix, lane, directory, out / (prefix + clock), 5 * timeout, clock[1:5], tests)
+        known |= tests
     (out / "done").touch()
     return script, compare.differences(out)
 
@@ -194,7 +202,8 @@ def main():
         (base / "build.json").write_text(json.dumps(build, indent=1) + "\n")
     scripts = sorted(p.name for p in (UP / "t").glob("t[0-9]*.sh"))
     if a.tests:
-        scripts = [s for s in scripts if any(fnmatch.fnmatch(s, g.rstrip("*") + "*") for g in a.tests)]
+        first = {s: i for i, g in reversed(list(enumerate(a.tests))) for s in fnmatch.filter(scripts, g.rstrip("*") + "*")}
+        scripts = sorted(first, key=lambda s: (first[s], s))
     scripts = [s for s in scripts if not (base / a.lane / s[:-3] / "done").exists()]
     with cf.ProcessPoolExecutor(a.jobs, initializer=end_with_parent) as pool:
         futures = [pool.submit(run_script, s, base, a.lane, a.timeout) for s in scripts]

@@ -17,12 +17,47 @@ WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
 
 
 class Run:
-    def __init__(self, directory):
+    def __init__(self, directory, store):
         self.result = json.loads((directory / "result.json").read_text())
         self.states = [json.loads(line) for line in open(directory / "states.jsonl")]
         log = zlib.decompress((directory / "log.z").read_bytes())
-        self.processes = processes.read(log, [size for _, size, _, _ in self.states])
+        self.processes = processes.read(log, [size for _, size, *_ in self.states])
         self.tap = (directory / "tap").read_text(errors="surrogateescape").splitlines()
+        self.names = snapshot.Names()
+        for _, _, _, _, names in self.states:
+            self.names.add(names)
+        if self.names.shown:
+            self.rename(store)
+
+    def rename(self, store):
+        """Shows objects whose names differ between runs under those that snapshot.py found."""
+        def shown(text):
+            return self.names.replace(text.encode(errors="surrogateescape")).decode(errors="surrogateescape")
+
+        @functools.cache
+        def value(line):
+            if m := re.match(r"(\S+) ([0-9a-f]{40})( .*)", line, re.S):
+                return f"{m[1]} {store.replaced(m[2], self.names)}{m[3]}"
+            return shown(line)
+        for state in self.states:
+            state[2] = {shown(path): value(line) for path, line in state[2].items()}
+            state[3] = [shown(path) for path in state[3]]
+        self.tap = [shown(line) for line in self.tap]
+        todo = list(self.processes)
+        while todo:
+            p = todo.pop()
+            todo += p.children
+            p.argv, p.variables, p.cwd = [shown(a) for a in p.argv], [shown(v) for v in p.variables], shown(p.cwd)
+            for stream in p.streams.values():
+                data = self.names.replace(stream[0])
+                if data[:4] == b"PACK":
+                    try:
+                        data = (snapshot.parse_pack(stream[0], self.names) or "").encode() or data
+                    except (snapshot.Corrupt, zlib.error):
+                        pass
+                if data != stream[0]:
+                    whole = len(stream[0]) == stream[1]
+                    stream[:] = (data, len(data), zlib.crc32(data)) if whole else (data, *stream[1:])
 
     @functools.cached_property
     def levels(self):
@@ -43,7 +78,7 @@ class Run:
     def value(self, test, path):
         """The state of a path after a test."""
         value = "-"
-        for number, _, changed, removed in self.states:
+        for number, _, changed, removed, _ in self.states:
             value = changed.get(path, "-" if path in removed else value)
             if number == test:
                 break
@@ -59,7 +94,7 @@ def split(line):
 def compare_states(a, b):
     """(kind, test, path, value of a, value of b)"""
     left, right, different = {}, {}, {}
-    for (test, _, changed, removed), (test_b, _, changed_b, removed_b) in zip(a.states, b.states):
+    for (test, _, changed, removed, _), (test_b, _, changed_b, removed_b, _) in zip(a.states, b.states):
         if test != test_b:
             yield "state", test, "", test, test_b
             return
@@ -201,8 +236,18 @@ def compare_processes(a, b, where, test=0, runs=()):
                 x, y = (EXEC_PATH.sub("", v) for v in (x, y))
                 if x and y and x != y:
                     yield "program", p.test, here, x, y
-        if p.observed and q.observed and p.cwd != q.cwd:
-            yield "directory", p.test, here, p.cwd, q.cwd
+        if p.observed and q.observed:
+            if p.cwd != q.cwd:
+                yield "directory", p.test, here, p.cwd, q.cwd
+            variables = ["\n".join(SESSION.sub("<session>", v) for v in x.variables) for x in (p, q)]
+            if variables[0] != variables[1]:
+                yield "variables", p.test, here, *variables
+            # How much of it a program reads before it ends depends on its buffers.
+            read = [x.streams[0][0] for x in (p, q)]
+            if len({r[:min(map(len, read))] for r in read}) > 1:
+                yield "stdin", p.test, here, *read
+            if p.lost or q.lost:
+                yield "lost", p.test, here, p.lost, q.lost
         for stream, kind in (1, "stdout"), (2, "stderr"):
             if p.observed and q.observed and p.streams[stream][1:] != q.streams[stream][1:]:
                 yield kind, p.test, here, *(
@@ -236,12 +281,13 @@ def racy(a, b):
         RACY.sub("0", x) == RACY.sub("0", y) and "\tstat file size 0 " in x + y for x, y in pairs)
 
 
-VARIABLE = re.compile(r"((?<=SHA256:)[A-Za-z0-9+/]{43}|[0-9a-f]{7,64}|\d+)")
+VARIABLE = re.compile(r"((?<=SHA256:)[A-Za-z0-9+/]{43}|[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d(?: [A-Z]+)? \d{4}"
+                      r"|(?:\d{4}-\d\d-\d\d[ T])?\d\d:\d\d:\d\d|[0-9a-f]{7,64}|\d+)")
 
 
 def similar(x, y, z):
     """Whether the line z has everything that x and y have in common, and where they do not a number
-    or a string of the same length that is hexadecimal or the fingerprint of an SSH key."""
+    or something else in the same place that VARIABLE names, with the same length."""
     x, y, z = (VARIABLE.split(line) for line in (x, y, z))
     return len(x) == len(y) == len(z) and all(
         w == u if u == v else w in (u, v) or i % 2 and any(
@@ -324,20 +370,17 @@ def by_rules(rules, a, b):
     return explained, max(needed, key=EXAMINED.index) if needed and left[0] == left[1] else ""
 
 
-OBJECT = re.compile(r"((?:.*/)?objects/[0-9a-f]{2}/)(?:[0-9a-f]{38}|[0-9a-f]{62})$")
+OBJECT = re.compile(r"(?:.*/)?objects/[0-9a-f]{2}/(?:[0-9a-f]{38}|[0-9a-f]{62})?$")
 
 
 def shape(difference, store):
-    """What only one side has, without object names and numbers, and which side it is. What a test
-    names after an object with the time of the clock or a process id is new in each run."""
+    """What only one side has, without object names and numbers, and which side it is: a test may
+    name something after a process id. Objects have the same names in all runs, see snapshot.py."""
     (kind, test, where), a, b = difference
-    if "-" not in (a, b) or kind not in ("state", "started"):
+    if "-" not in (a, b) or kind not in ("state", "started") or OBJECT.match(where):
         return None
     what = text(b if a == "-" else a, store) if kind == "state" else ""
-    if OBJECT.match(where):
-        where = "<object>"
-    else:
-        where, what = (re.sub(r"\b[0-9a-f]{40,64}\b|\d+", "<>", v) for v in (where, what))
+    where, what = (re.sub(r"\b[0-9a-f]{40,64}\b|\d+", "<>", v) for v in (where, what))
     return (kind, test, where, what), a == "-"
 
 
@@ -348,7 +391,8 @@ def shapes(compared, store):
 
 
 PAIRS = "", "-2", "-3"
-CLOCK = "-tick", "-tock"  # see Recorder in run.py
+WITH_TEXT = "state", "stdin", "stdout", "stderr", "order", "variables"
+CLOCK = "-tick", "-tock", "-tick2", "-tock2"  # see Recorder in run.py
 
 
 def differences(out):
@@ -362,10 +406,10 @@ def differences(out):
                         without that proof; the cause is not known
       unclear           another run of upstream differs there in another way
     or empty, if it was in all pairs or in one with the same forced clock."""
-    runs = {d.name: Run(d) for d in out.iterdir() if (d / "result.json").exists()}
+    store = snapshot.Store(out.parents[1] / "contents")
+    runs = {d.name: Run(d, store) for d in out.iterdir() if (d / "result.json").exists()}
     pairs = [(n, runs["upstream" + n], runs["ori" + n]) for n in (*PAIRS, *CLOCK) if "upstream" + n in runs and "ori" + n in runs]
     upstream_runs = [r for n, r in runs.items() if n.startswith("upstream")]
-    store = snapshot.Store(out.parents[1] / "contents")
 
     def compared(a, b):
         return [((kind, str(test), where), x, y) for kind, test, where, x, y in compare_runs(a, b, upstream_runs)]
@@ -393,13 +437,13 @@ def differences(out):
             lists = [compared(upstream, runs[n]) for n in names if n in runs and runs[n] is not upstream] if these else []
             return [{key: v for key, _, v in found} for found in lists], set().union(*(shapes(found, store) for found in lists))
         (itself, varying), (clock, varying_clock) = (others(["upstream" + n for n in names]) for names in (PAIRS, CLOCK))
-        balanced, objects = shapes(these, store), {}
+        balanced = shapes(these, store)
         for key, a, b in these:
             kind, test, where = key
             if done.get(key) == (a, b):
                 continue
             done[key] = a, b
-            has_text = kind in ("state", "stdout", "stderr", "order")
+            has_text = kind in WITH_TEXT
             if has_text and text(a, store) == text(b, store):
                 continue
             matching = [r for r in rules if (re.fullmatch(r[1], kind) if r[1] != "*" else has_text)
@@ -431,14 +475,8 @@ def differences(out):
                     rule = "unclear"
                 elif not repeated:
                     rule = "not repeated"
-                if m := OBJECT.match(where):
-                    objects[m[1]] = rule
             if key not in found or CLASSES.index(rule) > CLASSES.index(found[key][-1]):
                 found[key] = kind, test, where, a, b, rule
-        # The directories of such objects.
-        for key in keys[number] & found.keys():
-            if found[key][-1] in UNEXPLAINED and key[2] in objects:
-                found[key] = *found[key][:-1], objects[key[2]]
     return list(found.values())
 
 
@@ -478,6 +516,8 @@ NORMALISED = {
                       "numbered. The lines of processes and threads that run at the same time come in any order; they "
                       "are shown one after the other.",
     "tar": "Tar files in the trash directory are shown as the list of their members with everything in the headers.",
+    "stdin": "Of what a program reads from its standard input only the part is compared that both have read; "
+             "without a difference in buffers that is everything.",
     "order": "Two children may start in any order if they ran at the same time in a run of upstream, or in both orders "
              "in different ones.",
     "trace2-place": "Names and numbers of source lines there; both programs name their own source.",
@@ -633,20 +673,20 @@ def summary(base, lane):
     for out in sorted((base / lane).iterdir()):
         if not (out / "done").exists():
             continue
-        ori, total = Run(out / "ori"), 0
+        ori, total = Run(out / "ori", store), 0
         todo = list(ori.processes)
         while todo:
             process = todo.pop()
             total += 1
             todo += process.children
-        problem = ori.result["failure"] or Run(out / "upstream").result["failure"]
+        problem = ori.result["failure"] or Run(out / "upstream", store).result["failure"]
         found = differences(out)
         print(out.name, len(ori.states), total, "timeout" if ori.result["timeout"] else ori.result["exit"],
               count(found) + (f" NOT RECORDED: {problem}" if problem else ""), sep="\t")
         unexplained += [(out.name, *d) for d in found if d[-1] in (*UNEXPLAINED, "clock", *EXAMINED[2:])]
     print("# script\ttest\tclass\tkind\twhere\tupstream -> ori")
     for name, kind, test, where, a, b, rule in unexplained:
-        shown = fields(a, b, store) if kind in ("state", "stdout", "stderr", "order") else f"{a} -> {b}"
+        shown = fields(a, b, store) if kind in WITH_TEXT else f"{a} -> {b}"
         print(name, test, rule or "always", kind, repr(where)[1:-1].replace(str(WORK), "<work>")[:300],
               shown.replace(str(WORK), "<work>"), sep="\t")
 

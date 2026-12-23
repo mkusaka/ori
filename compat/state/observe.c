@@ -8,15 +8,19 @@
  *
  *   A  the pids of the ancestors at the start
  *   S  start: the current directory, argv
+ *   G  the variables GIT_* of the environment, sorted
+ *   F  the process was made by a fork: the pid of the parent
  *   X  an exec is attempted: path, argv, the pid of the parent
  *   x  the exec before failed: errno
  *   P  posix_spawn: the pid of the child or an error, path, argv
  *   E  exit status
  *   K  a signal is raised: its number
  *   W  a child has ended: its pid and status
- *   1  bytes written to standard output, 2 to standard error; `a` is the
- *      number of bytes, of which at most CAP per stream are in the log, and
- *      `b` the hash of the stream so far
+ *   1  bytes written to standard output, 2 to standard error, also with a
+ *      duplicate of the descriptor, 0 bytes read from standard input; `a` is
+ *      the number of bytes, of which at most CAP per stream are in the log,
+ *      and `b` the hash of the stream so far
+ *   L  the number of records that were lost before
  *
  * The log is opened for each record, so that the program finds the same file
  * descriptors as without the library.
@@ -33,6 +37,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -48,19 +54,37 @@ struct head {
 };
 
 static char logfile[PATH_MAX];
+static _Atomic int64_t lost;
 
 static void record(int type, int64_t a, int64_t b, const void *data, size_t len)
 {
 	struct head h = { 0x5342534f, (uint32_t)len, type, getpid(), a, b, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) };
 	struct iovec v[2] = { { &h, sizeof(h) }, { (void *)data, len } };
 	int fd, saved = errno;
+	int64_t missing;
+	struct rlimit limit, more;
 
 	if (!*logfile)
 		return;
 	fd = open(logfile, O_WRONLY | O_APPEND | O_CLOEXEC);
+	if (fd < 0 && errno == EMFILE && !getrlimit(RLIMIT_NOFILE, &limit)) {
+		/* The program uses all it may have. */
+		more = limit;
+		more.rlim_cur += 1;
+		setrlimit(RLIMIT_NOFILE, &more);
+		fd = open(logfile, O_WRONLY | O_APPEND | O_CLOEXEC);
+		setrlimit(RLIMIT_NOFILE, &limit);
+	}
 	if (fd >= 0) {
-		writev(fd, v, len ? 2 : 1);
+		if ((missing = atomic_exchange(&lost, 0))) {
+			struct head l = { h.magic, 0, 'L', h.pid, missing, 0, h.time };
+			write(fd, &l, sizeof(l));
+		}
+		if (writev(fd, v, len ? 2 : 1) != (ssize_t)(sizeof(h) + len))
+			atomic_fetch_add(&lost, 1);
 		close(fd);
+	} else {
+		atomic_fetch_add(&lost, 1);
 	}
 	errno = saved;
 }
@@ -85,23 +109,38 @@ static void record_strings(int type, int64_t a, int64_t b, const char *first, ch
 	record(type, a, b, buf, p - buf);
 }
 
-static _Atomic uint64_t stream_hash[3] = { 0, 0xcbf29ce484222325, 0xcbf29ce484222325 };
+static _Atomic uint64_t stream_hash[3] = { 0xcbf29ce484222325, 0xcbf29ce484222325, 0xcbf29ce484222325 };
 static _Atomic int64_t stream_len[3];
+/* For each descriptor above 2 the one of 1 and 2 of which it is a duplicate. */
+static _Atomic unsigned char duplicate[1024];
 
-static void output(int fd, const void *data, ssize_t len)
+static void stream(int which, const void *data, ssize_t len)
 {
 	const unsigned char *p = data;
 	uint64_t h;
 	int64_t before;
 
-	if ((fd != 1 && fd != 2) || len <= 0 || !*logfile)
+	if (len <= 0 || !*logfile)
 		return;
-	h = stream_hash[fd];
+	h = stream_hash[which];
 	for (ssize_t i = 0; i < len; i++)
 		h = (h ^ p[i]) * 0x100000001b3;
-	stream_hash[fd] = h;
-	before = atomic_fetch_add(&stream_len[fd], len);
-	record('0' + fd, len, (int64_t)h, data, before + len <= CAP ? (size_t)len : before < CAP ? (size_t)(CAP - before) : 0);
+	stream_hash[which] = h;
+	before = atomic_fetch_add(&stream_len[which], len);
+	record('0' + which, len, (int64_t)h, data, before + len <= CAP ? (size_t)len : before < CAP ? (size_t)(CAP - before) : 0);
+}
+
+static int stream_of(int fd)
+{
+	return fd == 1 || fd == 2 ? fd : fd > 2 && fd < 1024 ? duplicate[fd] : 0;
+}
+
+static void output(int fd, const void *data, ssize_t len)
+{
+	int which = stream_of(fd);
+
+	if (which)
+		stream(which, data, len);
 }
 
 #define INTERPOSE(mine, theirs) \
@@ -116,6 +155,22 @@ static ssize_t my_write(int fd, const void *data, size_t len)
 }
 INTERPOSE(my_write, write)
 
+static ssize_t my_pwrite(int fd, const void *data, size_t len, off_t offset)
+{
+	ssize_t ret = pwrite(fd, data, len, offset);
+	output(fd, data, ret);
+	return ret;
+}
+INTERPOSE(my_pwrite, pwrite)
+
+static ssize_t my_send(int fd, const void *data, size_t len, int flags)
+{
+	ssize_t ret = send(fd, data, len, flags);
+	output(fd, data, ret);
+	return ret;
+}
+INTERPOSE(my_send, send)
+
 static ssize_t my_writev(int fd, const struct iovec *v, int n)
 {
 	ssize_t ret = writev(fd, v, n), left = ret;
@@ -128,8 +183,99 @@ static ssize_t my_writev(int fd, const struct iovec *v, int n)
 }
 INTERPOSE(my_writev, writev)
 
-/* The C library does not call write() through the table that is replaced. */
+/* These write to the descriptor within the C library. */
+static int my_vdprintf(int fd, const char *format, va_list args)
+{
+	char *text;
+	int len = vasprintf(&text, format, args);
+	if (len >= 0) {
+		if (my_write(fd, text, len) != len)
+			len = -1;
+		free(text);
+	}
+	return len;
+}
+INTERPOSE(my_vdprintf, vdprintf)
+
+static int my_dprintf(int fd, const char *format, ...)
+{
+	va_list args;
+	int ret;
+	va_start(args, format);
+	ret = my_vdprintf(fd, format, args);
+	va_end(args);
+	return ret;
+}
+INTERPOSE(my_dprintf, dprintf)
+
+static void my_perror(const char *s)
+{
+	const char *error = strerror(errno);
+	if (s && *s)
+		my_dprintf(2, "%s: %s\n", s, error);
+	else
+		my_dprintf(2, "%s\n", error);
+}
+INTERPOSE(my_perror, perror)
+
+static ssize_t my_read(int fd, void *data, size_t len)
+{
+	ssize_t ret = read(fd, data, len);
+	if (!fd)
+		stream(0, data, ret);
+	return ret;
+}
+INTERPOSE(my_read, read)
+
+static void duplicated(int from, int to)
+{
+	if (to > 2 && to < 1024)
+		duplicate[to] = stream_of(from);
+}
+
+static int my_dup(int fd)
+{
+	int ret = dup(fd);
+	duplicated(fd, ret);
+	return ret;
+}
+INTERPOSE(my_dup, dup)
+
+static int my_dup2(int fd, int to)
+{
+	int ret = dup2(fd, to);
+	if (fd != to)
+		duplicated(fd, ret);
+	return ret;
+}
+INTERPOSE(my_dup2, dup2)
+
+static int my_fcntl(int fd, int command, ...)
+{
+	va_list args;
+	void *argument;
+	int ret;
+	va_start(args, command);
+	argument = va_arg(args, void *);
+	va_end(args);
+	ret = fcntl(fd, command, argument);
+	if (command == F_DUPFD || command == F_DUPFD_CLOEXEC)
+		duplicated(fd, ret);
+	return ret;
+}
+INTERPOSE(my_fcntl, fcntl)
+
+static int my_close(int fd)
+{
+	if (fd > 2 && fd < 1024)
+		duplicate[fd] = 0;
+	return close(fd);
+}
+INTERPOSE(my_close, close)
+
+/* The C library does not call write() and read() through the table that is replaced. */
 static int (*stdio_write)(void *, const char *, int);
+static int (*stdio_read)(void *, char *, int);
 
 static int my_stdio_write(void *cookie, const char *data, int len)
 {
@@ -137,6 +283,28 @@ static int my_stdio_write(void *cookie, const char *data, int len)
 	output(fileno((FILE *)cookie), data, ret);
 	return ret;
 }
+
+static int my_stdio_read(void *cookie, char *data, int len)
+{
+	int ret = stdio_read(cookie, data, len);
+	if (!fileno((FILE *)cookie))
+		stream(0, data, ret);
+	return ret;
+}
+
+static pid_t my_fork(void)
+{
+	pid_t ret = fork();
+	if (!ret) {
+		for (int i = 0; i < 3; i++) {
+			stream_hash[i] = 0xcbf29ce484222325;
+			stream_len[i] = 0;
+		}
+		record('F', getppid(), 0, NULL, 0);
+	}
+	return ret;
+}
+INTERPOSE(my_fork, fork)
 
 static int my_execve(const char *path, char *const *argv, char *const *envp)
 {
@@ -259,17 +427,22 @@ __attribute__((noreturn)) static void my_abort(void)
 }
 INTERPOSE(my_abort, abort)
 
+static int compare_strings(const void *a, const void *b)
+{
+	return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
 __attribute__((constructor)) static void start(int argc, char *const *argv, char *const *envp)
 {
 	const char *name = getenv("ORI_OBSERVE");
 	int saved = errno;
 	char cwd[PATH_MAX];
 	int32_t up[24];
-	int n = 0;
+	int n = 0, variables = 0;
+	char *variable[256] = { NULL };
 	struct proc_bsdinfo info;
 
 	(void)argc;
-	(void)envp;
 	if (!name || strlen(name) >= sizeof(logfile))
 		return;
 	strcpy(logfile, name);
@@ -283,8 +456,15 @@ __attribute__((constructor)) static void start(int argc, char *const *argv, char
 	if (!getcwd(cwd, sizeof(cwd)))
 		strcpy(cwd, "?");
 	record_strings('S', 0, 0, cwd, argv);
+	for (int i = 0; envp[i]; i++)
+		if (!strncmp(envp[i], "GIT_", 4) && variables < 255)
+			variable[variables++] = envp[i];
+	qsort(variable, variables, sizeof(*variable), compare_strings);
+	record_strings('G', 0, 0, "", variable);
 	stdio_write = stdout->_write;
 	stdout->_write = my_stdio_write;
 	stderr->_write = my_stdio_write;
+	stdio_read = stdin->_read;
+	stdin->_read = my_stdio_read;
 	errno = saved;
 }

@@ -6,7 +6,7 @@ of both implementations, and brought into a text form, so that a difference can
 be read. What a normal form leaves out is listed in NORMALISED; everything that
 is not mentioned there is compared byte for byte.
 """
-import hashlib, os, re, stat, struct, zlib
+import bisect, hashlib, os, re, stat, struct, subprocess, tempfile, zlib
 from pathlib import Path
 
 NORMALISED = {
@@ -24,6 +24,15 @@ NORMALISED = {
     "midx-name": "Contains the names of packs, therefore likewise.",
     "pack-mtimes": "Modification times of objects that were made during the run are shown as <now>.",
     "reflog-now": "Reflog entries that were made with the time of the clock are shown as <now>.",
+    "object-name": "Commits and tags with the time of the clock or a signature, and what contains the name of such an "
+                   "object, have other names in each run. They are shown under the hash of their contents with <now> "
+                   "and <signature> there and with such names for the others, everywhere where at least 7 digits "
+                   "of the name appear. Those that agree in all this are shown once: whether there are two "
+                   "depends on whether they were made in the same second.",
+    "pack-stream": "Packs with such objects in the input and output of programs are shown as the list of their "
+                   "objects; for the others there with the hash of the compressed bytes.",
+    "date": "Likewise blobs with nothing but the output of the program date, as <date>.",
+    "not compared": "Modification times and extended attributes of files.",
     "loose-map": "The lines of loose-object-idx after the first one are sorted: upstream writes them in the order of "
                  "its hash table, ori sorted, and readers put them into a table.",
     "checkout-temporary": "The random part of the names .merge_file_XXXXXX and .merge_link_XXXXXX is replaced by the "
@@ -39,6 +48,42 @@ class Corrupt(Exception):
 
 def digest(data):
     return hashlib.sha1(data).hexdigest()
+
+
+HEX_NAME = re.compile(rb"(?<![0-9a-f])(?:[0-9a-f]{2}/(?:[0-9a-f]{62}|[0-9a-f]{38})|[0-9a-f]{7,64})(?![0-9a-f])")
+
+
+class Names:
+    """The names of objects that differ between runs, and those that are shown instead."""
+    def __init__(self):
+        self.shown, self.sorted = {}, []
+
+    def add(self, names):
+        for name in names:
+            if name not in self.shown:
+                bisect.insort(self.sorted, name)
+        self.shown.update(names)
+
+    def full(self, name):
+        """What the name or unambiguous abbreviation stands for, or None."""
+        i = bisect.bisect_left(self.sorted, name)
+        if i == len(self.sorted) or not self.sorted[i].startswith(name) or \
+                name != self.sorted[i] and i + 1 < len(self.sorted) and self.sorted[i + 1].startswith(name):
+            return None
+        return self.sorted[i]
+
+    def get(self, name):
+        """For an abbreviation the same number of digits."""
+        full = self.full(name)
+        return self.shown[full][:len(name)] if full else name
+
+    def replace(self, data):
+        def shown(m):
+            if m[0][2:3] == b"/":
+                name = self.get((m[0][:2] + m[0][3:]).decode()).encode()
+                return name[:2] + b"/" + name[2:]
+            return self.get(m[0].decode()).encode()
+        return HEX_NAME.sub(shown, data) if self.shown else data
 
 
 def algorithm(size):
@@ -245,19 +290,102 @@ def index_of_pack(data):
     raise Corrupt("pack index")
 
 
-def parse_midx(data, packs):
+def parse_midx(data, packs, names):
     r = Reader(data, 4)
     version, oid_version, chunks, bases, npacks = r.number(1), r.number(1), r.number(1), r.number(1), r.number(4)
     table = [(r.take(4), r.number(8)) for _ in range(chunks + 1)]
     rawsz = 20 if oid_version == 1 else 32
     chunk = {k: data[a:b] for (k, a), (_, b) in zip(table, table[1:])}
-    names = [show(name).replace(".idx", "") for name in chunk[b"PNAM"].split(b"\0") if name]
-    names = [packs.get(name, name) for name in names]
+    pack = [show(name).replace(".idx", "") for name in chunk[b"PNAM"].split(b"\0") if name]
+    pack = [packs.get(name, name) for name in pack]
     oids = [chunk[b"OIDL"][i:i + rawsz].hex() for i in range(0, len(chunk[b"OIDL"]), rawsz)]
     where = [struct.unpack_from(">I", chunk[b"OOFF"], 8 * i)[0] for i in range(len(oids))]
     return "\n".join([f"midx version {version} hash {oid_version} bases {bases} packs {npacks}",
-                      "chunks " + " ".join(sorted(show(k) for k in chunk)), *sorted(names),
-                      *(f"{oid} {names[w]}" for oid, w in zip(oids, where))])
+                      "chunks " + " ".join(sorted(show(k) for k in chunk)), checksum(data, rawsz), *sorted(pack),
+                      *sorted(f"{names.get(oid)} {pack[w]}" for oid, w in zip(oids, where))])
+
+
+def parse_pack(data, names):
+    """The objects of a pack, or None if it is not a whole one."""
+    rawsz = next((n for n in (20, 32) if algorithm(n)(data[:-n]).digest() == data[-n:]), None)
+    if data[:4] != b"PACK" or not rawsz:
+        return None
+    r, out, shown = Reader(data[:-rawsz], 8), [], {}
+    count = r.number(4)
+    for _ in range(count):
+        start = r.position
+        c = r.number(1)
+        kind, size, shift = c >> 4 & 7, c & 15, 4
+        while c & 128:
+            c = r.number(1)
+            size, shift = size | (c & 127) << shift, shift + 7
+        base = f" of {names.get(r.take(rawsz).hex())}" if kind == 7 else \
+            f" of {shown.get(start - r.offset_varint(), 'an unknown one')}" if kind == 6 else ""
+        inflate = zlib.decompressobj()
+        content = inflate.decompress(r.rest())
+        packed = r.rest()[:len(r.rest()) - len(inflate.unused_data)]
+        r.position += len(packed)
+        if base:
+            shown[start] = name = f"delta {digest(content)}"
+        else:
+            kind = b"commit", b"tree", b"blob", b"tag"
+            real = algorithm(rawsz)(b"%s %d\0" % (kind[(data[start] >> 4 & 7) - 1], size) + content).hexdigest()
+            shown[start] = name = names.get(real)
+            if name != real:
+                out.append(f"{name}")
+                continue
+        out.append(f"{name}{base} size {size} compressed {digest(packed)}")
+    return "\n".join([f"pack of {count} objects", *out]) + "\n"
+
+
+def checksum(data, rawsz):
+    return "checksum " + ("valid" if algorithm(rawsz)(data[:-rawsz]).digest() == data[-rawsz:] else "WRONG")
+
+
+def parse_graph(data, names, now):
+    """A commit-graph. The positions of parents become names, except in a lower layer."""
+    version, hash_version, chunks, bases = data[4:8]
+    rawsz = 20 if hash_version == 1 else 32
+    table = [(data[i:i + 4], int.from_bytes(data[i + 4:i + 12], "big")) for i in range(8, 8 + 12 * (chunks + 1), 12)]
+    chunk = {k: data[a:b] for (k, a), (_, b) in zip(table, table[1:])}
+    oids = [chunk[b"OIDL"][i:i + rawsz].hex() for i in range(0, len(chunk[b"OIDL"]), rawsz)]
+    below = [chunk.get(b"BASE", b"")[i:i + rawsz].hex() for i in range(0, len(chunk.get(b"BASE", b"")), rawsz)]
+
+    def numbers(name, size=4):
+        return [int.from_bytes(chunk[name][i:i + size], "big") for i in range(0, len(chunk.get(name, b"")), size)]
+    edges, offsets, blooms = numbers(b"EDGE"), numbers(b"GDA2"), numbers(b"BIDX")
+    # With lower layers the positions begin after their commits, whose number is not in this file.
+    positions = [struct.unpack_from(">II", chunk[b"CDAT"], i * (rawsz + 16) + rawsz) for i in range(len(oids))]
+
+    def parent(p):
+        return "-" if p == 0x70000000 else f"position {p}" if below else names.get(oids[p])
+    lines, large = [], numbers(b"GDO2", 8)
+    times = [int.from_bytes(chunk[b"CDAT"][i:i + 8], "big") & 0x3ffffffff for i in range(rawsz + 8, len(chunk[b"CDAT"]), rawsz + 16)]
+    offsets = [large[o & 0x7fffffff] if o & 0x80000000 else o for o in offsets]
+    for i, oid in enumerate(oids):
+        start, (one, two) = i * (rawsz + 16), positions[i]
+        parents = [one]
+        if two & 0x80000000:
+            for edge in edges[two & 0x7fffffff:]:
+                parents.append(edge & 0x7fffffff)
+                if edge & 0x80000000:
+                    break
+        else:
+            parents.append(two)
+        high = int.from_bytes(chunk[b"CDAT"][start + rawsz + 8:start + rawsz + 12], "big")
+        line = f"{names.get(oid)} tree {names.get(chunk[b'CDAT'][start:start + rawsz].hex())} " \
+               f"parents {' '.join(map(parent, parents))} generation {high >> 2} time {now(times[i])}"
+        if offsets:
+            # A commit made in the second of its parent has a later date in this sense.
+            above = [times[p] + offsets[p] + 1 - times[i] for p in parents if p != 0x70000000 and not below]
+            line += " offset " + (f"{offsets[i]}" if now(times[i]) != "<now>" or below else
+                                  "as it must be" if offsets[i] == max([0, *above]) else "WRONG")
+        if blooms:
+            line += " paths " + chunk[b"BDAT"][12 + (blooms[i - 1] if i else 0):12 + blooms[i]].hex()
+        lines.append(line)
+    return "\n".join([f"commit-graph version {version} hash {hash_version} bases {bases} {below}", checksum(data, rawsz),
+                      "chunks " + " ".join(f"{show(k)}" for k in chunk), "paths " + chunk.get(b"BDAT", b"")[:12].hex(),
+                      *sorted(lines)])
 
 
 # Reftables
@@ -312,6 +440,11 @@ def parse_reftable(data, now):
                     line += " deleted"
             out.append(line)
         position = following
+    tail = data[end:]
+    refs, *others = struct.unpack_from(">5Q", tail, header)
+    out.append(f"footer {'as' if tail[:header] == data[:header] else 'NOT AS'} the header, checksum "
+               f"{'valid' if zlib.crc32(tail[:-4]) == int.from_bytes(tail[-4:], 'big') else 'WRONG'}")
+    out.append(f"blocks at {refs} {others}, objects abbreviated to {others[0] & 31}")
     return "\n".join(out)
 
 
@@ -329,7 +462,7 @@ class Store:
     def __init__(self, directory):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.known = set()
+        self.known, self.temporary = set(), {}
 
     def put(self, data):
         name = digest(data)
@@ -344,14 +477,135 @@ class Store:
                 temporary.rename(path)
         return name
 
+    def replaced(self, name, names):
+        """The contents with other names of objects; not written to the disk."""
+        data = self.get(name)
+        if (shown := names.replace(data)) == data:
+            return name
+        self.temporary[digest(shown)] = shown
+        return digest(shown)
+
     def get(self, name):
+        if name in self.temporary:
+            return self.temporary[name]
         return zlib.decompress((self.directory / name[:2] / name[2:]).read_bytes())
 
 
+SIGNATURE = re.compile(rb"-----BEGIN (PGP SIGNATURE|PGP MESSAGE|SSH SIGNATURE|SIGNED MESSAGE)-----\n.*?-----END \1-----", re.S)
+DATE = re.compile(rb"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ \d]\d "
+                  rb"\d\d:\d\d:\d\d \w+ \d{4}\n")
+AUTHOR = re.compile(rb"^((?:author|committer|tagger) .*> )(\d+)(?= [+-]\d{4}$)", re.M)
+
+
 class Snapshots:
-    def __init__(self, root, store, since):
-        self.root, self.store, self.since = str(root), store, since
+    """`git` reads the objects in packs; it is not one of the programs under test."""
+    def __init__(self, root, store, since, git):
+        self.root, self.store, self.since, self.git = str(root), store, since, git
         self.cache, self.state = {}, {}
+        self.names, self.seen, self.normal, self.directories = Names(), set(), {}, {}
+
+    def loose_object(self, path):
+        """(name, kind, contents) or None"""
+        m = LOOSE.search(path)
+        try:
+            whole = zlib.decompress(Path(self.root, path).read_bytes())
+        except (OSError, zlib.error):
+            return None
+        name, header = "".join(m.groups()), whole.partition(b"\0")[0]
+        if algorithm(len(name) // 2)(whole).hexdigest() != name:
+            return None
+        return name, header.split()[0], whole[len(header) + 1:]
+
+    def packed_objects(self, path, oids):
+        """The same for a pack, but no blobs above 1 MB."""
+        rawsz = len(oids[0]) // 2
+        with tempfile.TemporaryDirectory() as d:
+            env = {"PATH": "/usr/bin:/bin", "HOME": d, "GIT_CONFIG_NOSYSTEM": "1"}
+
+            def git(*arguments, lines=()):
+                return subprocess.run([self.git, "--git-dir", d + "/g", *arguments], input="\n".join(lines).encode(), env=env,
+                                      capture_output=True).stdout
+            git("init", "-q", "--bare", "--ref-format=files", f"--object-format={'sha1' if rawsz == 20 else 'sha256'}")
+            os.makedirs(d + "/g/objects/pack", exist_ok=True)
+            for suffix in "pack", "idx":
+                os.symlink(os.path.join(self.root, path[:-3] + suffix), f"{d}/g/objects/pack/pack-{'1' * 40}.{suffix}")
+            sizes = [line.split() for line in git("cat-file", "--batch-check", "--buffer", lines=oids).splitlines()]
+            data = git("cat-file", "--batch", "--buffer",
+                       lines=[s[0].decode() for s in sizes if len(s) == 3 and (s[1] != b"blob" or int(s[2]) <= 1 << 20)])
+        position = 0
+        while position < len(data):
+            end = data.index(b"\n", position)
+            name, kind, *size = data[position:end].split()
+            if not size:
+                return
+            position = end + 1 + int(size[0])
+            yield name.decode(), kind, data[end + 1:position]
+            position += 1
+
+    def name_objects(self, found):
+        """Finds the names that new objects are shown with."""
+        new = {}
+        for path, st in found.items():
+            if isinstance(st, str) or not stat.S_ISREG(st.st_mode):
+                continue
+            if m := LOOSE.search(path):
+                if "".join(m.groups()) not in self.seen and (o := self.loose_object(path)):
+                    new[o[0]] = o[1:]
+            elif (m := PACK.match(path.rsplit("/", 1)[-1])) and m[2] == "idx" and (key := (path, st.st_ino, st.st_mtime_ns)) not in self.seen:
+                self.seen.add(key)
+                try:
+                    oids = index_of_pack(Path(self.root, path).read_bytes())
+                except (Corrupt, OSError, struct.error):
+                    continue
+                if oids := [oid for oid in oids if oid not in self.seen]:
+                    new.update((o[0], o[1:]) for o in self.packed_objects(path, oids))
+        self.seen.update(new)
+        if not self.names.shown and all(kind == b"tree" or kind == b"blob" and len(data) != 29 or self.message(data) == data
+                                        for kind, data in new.values()):
+            return {}
+        shown, done, todo = {}, set(), list(new)
+        full = Names()  # finds the names for abbreviations
+        full.add({name: name for name in new})
+        while todo:
+            name = todo[-1]
+            kind, data = new[name]
+            if name not in done:
+                # First the objects whose names it contains.
+                done.add(name)
+                below = re.findall(rb"(?<!^)\0(.{%d})" % (len(name) // 2), data, re.S) if kind == b"tree" else HEX_NAME.findall(data)
+                for n in below:
+                    n = full.full(n.hex() if kind == b"tree" else n.replace(b"/", b"").decode())
+                    if n in new and n not in done:
+                        todo.append(n)
+                if todo[-1] != name:
+                    continue
+            todo.pop()
+            if name in shown:
+                continue
+            try:
+                value = self.tree(data, len(name) // 2) if kind == b"tree" else \
+                    self.names.replace(data if kind == b"blob" and len(data) != 29 else self.message(data))
+            except (Corrupt, ValueError):
+                continue
+            if value != data:
+                self.normal[name] = whole = b"%s %d\0" % (kind, len(value)) + value
+                shown[name] = algorithm(len(name) // 2)(whole).hexdigest()
+                self.names.add({name: shown[name]})
+        return shown
+
+    def message(self, data):
+        """A commit or tag without the time of the clock and signatures, or a blob with the output of
+        the program date."""
+        if DATE.fullmatch(data):
+            return b"<date>\n"
+        head, separator, message = data.partition(b"\n\n")
+        return SIGNATURE.sub(b"<signature>", AUTHOR.sub(lambda m: m[1] + self.now(int(m[2])).encode(), head) + separator + message)
+
+    def tree(self, data, rawsz):
+        r, out = Reader(data), []
+        while r:
+            out += [r.until(b"\0"), b"\0", bytes.fromhex(self.names.get(r.take(rawsz).hex()))]
+        return b"".join(out)
 
     def now(self, seconds):
         return "<now>" if self.since <= seconds else str(seconds)
@@ -390,18 +644,21 @@ class Snapshots:
                 whole = zlib.decompress(data)
                 name = "".join(loose.groups())
                 if algorithm(len(name) // 2)(whole).hexdigest() == name:
-                    return "object", whole[:whole.index(b"\0")], data
+                    return "object", self.normal.get(name, whole[:whole.index(b"\0")]), data
             elif data[:4] == b"DIRC" and len(data) >= 32:
                 return "index", parse_index(data, self.worktrees(path), self.shared).encode(), data
             elif data[:4] == b"REFT":
                 return "reftable", parse_reftable(data, self.now).encode(), data
             elif data[:4] == b"MIDX":
-                return "midx", parse_midx(data, self.packs).encode(), data
+                return "midx", parse_midx(data, self.packs, self.names).encode(), data
+            elif data[:4] == b"CGPH":
+                return "commit-graph", parse_graph(data, self.names, self.now).encode(), data
             elif data[:4] == b"MTME":
                 times = struct.unpack_from(f">{(len(data) - 12) // 4}I", data, 12)
                 rawsz = 20 if data[8:12] == b"\0\0\0\1" else 32
                 times = times[:len(times) - 2 * rawsz // 4]
-                return "mtimes", " ".join(map(self.now, times)).encode(), data
+                text = f"{' '.join(map(self.now, times))}\npack {data[-2 * rawsz:-rawsz].hex()}\n{checksum(data, rawsz)}"
+                return "mtimes", text.encode(), data
             elif path.endswith("objects/loose-object-idx"):
                 first, *rest = data.splitlines(keepends=True)
                 return "loose-map", b"".join([first, *sorted(rest)]), data
@@ -426,9 +683,10 @@ class Snapshots:
                 found.insert(0, gitdir / m[1])
         return [*found, Path(self.root)]
 
-    def names(self, found):
-        """Normal names of packs and shared indexes, by their real names."""
-        self.packs, self.shared = {}, {}
+    def name_files(self, found):
+        """Normal names of packs and shared indexes, by their real names. Returns names for packs
+        that differ because those of their objects do."""
+        self.packs, self.shared, shown = {}, {}, {}
         for path, st in found.items():
             base = path.rsplit("/", 1)[-1]
             if isinstance(st, str) or not stat.S_ISREG(st.st_mode):
@@ -438,8 +696,10 @@ class Snapshots:
                 if key not in self.cache:
                     try:
                         oids = index_of_pack(Path(self.root, path).read_bytes())
-                        text = "\n".join(oids).encode()
+                        text = "\n".join(sorted(map(self.names.get, oids))).encode()
                         self.cache[key] = "pack-{" + digest(text)[:16] + "}", text
+                        if any(oid in self.names.shown for oid in oids):
+                            shown[m[1][5:]] = digest(text).ljust(len(m[1]) - 5, "0")
                     except (Corrupt, OSError, struct.error):
                         self.cache[key] = m[1], b""
                 self.packs[m[1]] = self.cache[key][0]
@@ -447,11 +707,24 @@ class Snapshots:
                 if key not in self.cache:
                     self.cache[key] = digest(self.contents(path, st)[1] or b"")
                 self.shared[m[1]] = "{" + self.cache[key][:16] + "}"
+        self.names.add(shown)
+        return shown
+
+    def fanout(self, path, found):
+        """The names that a directory is shown with. An empty one keeps those that it had."""
+        if not re.search(r"(^|/)objects/[0-9a-f]{2}$", path) or not self.names.shown:
+            return [path]
+        names = {self.names.replace(other[-n:].encode()).decode()[:2] for other in found if other.startswith(path + "/")
+                 and (n := 65 if len(other) - len(path) == 63 else 41)}
+        if names:
+            self.directories[path] = [path[:-2] + name for name in sorted(names)]
+        return self.directories.get(path, [path])
 
     def take(self):
-        """The changes since the last call: (new lines by path, removed paths)."""
+        """The changes since the last call: (new lines by path, removed paths, new names of objects)."""
         found = self.walk()
-        self.names(found)
+        names = self.name_objects(found)
+        names |= self.name_files(found)
         new = {}
         for path, st in found.items():
             if isinstance(st, str):
@@ -459,7 +732,9 @@ class Snapshots:
                 continue
             mode, kind = stat.S_IMODE(st.st_mode), stat.S_IFMT(st.st_mode)
             if kind == stat.S_IFDIR:
-                new[path + "/"] = f"dir {mode:o}"
+                # Those of loose objects have the first digits of their shown names.
+                for shown in self.fanout(path, found):
+                    new[shown + "/"] = f"dir {mode:o}"
             elif kind == stat.S_IFLNK:
                 new[path] = "link " + os.readlink(os.path.join(self.root, path))
             elif kind != stat.S_IFREG:
@@ -476,7 +751,7 @@ class Snapshots:
         changed = {p: line for p, line in new.items() if self.state.get(p) != line}
         removed = [p for p in self.state if p not in new]
         self.state = new
-        return changed, removed
+        return changed, removed, names
 
     def file(self, path, st):
         """Normal name, contents, and the hash of the bytes if they are not the same."""
@@ -510,4 +785,10 @@ class Snapshots:
             normal = "\n".join(names).encode()
         elif base == "multi-pack-index-chain":
             normal, raw = str(data.count(b"\n")).encode(), digest(data)
+        elif m := LOOSE.search(path):
+            directory, base = path[:m.start()], self.names.replace(m[0].encode()).decode()
+        if kind == "object" and directory + base == path or kind in ("reftable", "mtimes", "commit-graph") \
+                and b"<now>" not in normal and self.names.replace(normal) == normal:
+            # Nothing in it depends on the run.
+            raw = digest(data)
         return directory + base, f"{kind} {self.store.put(data if normal is None else normal)}", raw
