@@ -144,7 +144,7 @@ def without(lines, value, store):
 
 
 PAIRS = "", "-2", "-3"
-CLOCK = "upstream-tick", "upstream-start"  # see Recorder in run.py
+CLOCK = "upstream-tick", "upstream-tock"  # see Recorder in run.py
 
 
 def differences(out):

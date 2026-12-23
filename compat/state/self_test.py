@@ -176,12 +176,13 @@ def runs(directory):
         ("S", 7, 0, 0, b"/\0git\0one\0"), ("E", 7, 0, 5, b""),
         ("A", 8, 0, later, struct.pack("<i", 7)), ("S", 8, 0, later, b"/\0git\0two\0")]) for later in (6, 6 + 10 ** 9))
     check("knows a process id that is used again", [len(processes.read(log, [])) for log in (first, second)] == [1, 2])
-    Path(f"{log}.tick").touch()
-    observe("cd r; git rev-parse; git rev-parse")
-    Path(f"{log}.tick").unlink()
-    # The clock of the records is not that of the seconds, but as fast.
-    times = [time for _, kind, *_, time, _ in processes.records(log.read_bytes()) if kind == "S"]
-    check("starts programs in seconds of their own", len(times) == 2 and times[1] - times[0] > 5 * 10 ** 8, str(times))
+    for clock in "tick", "tock":
+        Path(f"{log}.{clock}").touch()
+        observe("cd r; git rev-parse; git rev-parse; git rev-parse")
+        Path(f"{log}.{clock}").unlink()
+        # The clock of the records is not that of the seconds, but as fast.
+        times = [time for _, kind, *_, time, _ in processes.records(log.read_bytes()) if kind == "S"]
+        check(f"forces the clock ({clock})", len(times) == 3 and times[2] - times[1] > 5 * 10 ** 8, str(times))
     child = observe("cd r; git -c alias.x='!kill -9 $$' x")[0].children[0]
     check("sees the signal that ended a child", child.status == "signal 9", str(child))
 
@@ -258,7 +259,7 @@ def classes(directory):
         (["not repeated"], dict(upstream=a, ori=b, upstream_2=a, ori_2=a)),
         (["not repeated"], dict(upstream=a, ori=a, upstream_2=a, ori_2=b)),
         (["not repeated"], dict(upstream=a, ori=b, upstream_2=a, ori_2=a, upstream_tick=c)),
-        (["clock"], dict(upstream=a, ori=b, upstream_2=a, ori_2=a, upstream_tick=a, upstream_start=b)),
+        (["clock"], dict(upstream=a, ori=b, upstream_2=a, ori_2=a, upstream_tick=a, upstream_tock=b)),
         (["nondeterministic"], dict(upstream=a, ori=b, upstream_2=b, ori_2=a, upstream_tick=b)),
         (["unclear"], dict(upstream=a, ori=b, upstream_2=c, ori_2=b)),
     ]:
