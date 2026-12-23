@@ -13,6 +13,9 @@ use crate::progress::start_delayed_progress;
 use crate::read_cache::{CE_ENTRY_CHANGED, CE_MATCH_IGNORE_SKIP_WORKTREE, CE_MATCH_IGNORE_VALID, IndexState};
 use crate::repository::the_repository;
 use crate::string_list::StringList;
+use crate::submodule::{
+    SUBMODULE_MOVE_HEAD_FORCE, is_submodule_populated_gently, submodule_from_ce, submodule_move_head,
+};
 use crate::symlinks::{LeadingPath, check_leading_path, has_dirs_only_path, schedule_dir_for_removal};
 use crate::usage::{b, errno, set_errno};
 use crate::wrapper::{
@@ -22,9 +25,6 @@ use crate::wrapper::{
 use libc::stat as Stat;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-
-pub(crate) mod pending;
-use pending::*;
 
 /// Counts the entries that were checked out. Delayed entries are counted later.
 pub type CheckoutCounter = Rc<Cell<i32>>;
@@ -354,7 +354,7 @@ fn write_entry(
                     ce.name(),
                     state.super_prefix.as_deref(),
                     None,
-                    Some(&ce.oid().to_string()),
+                    Some(ce.oid().to_string().as_bytes()),
                     if state.force { SUBMODULE_MOVE_HEAD_FORCE } else { 0 },
                 );
             }
@@ -460,7 +460,7 @@ pub fn checkout_entry_ca(
         // empty directory was not changed
         if submodule_from_ce(ce).is_some() {
             let new_head = ce.oid().to_string();
-            let (old_head, flags) = if !is_submodule_populated_gently(ce.name()) {
+            let (old_head, flags) = if is_submodule_populated_gently(ce.name()).is_err() {
                 if lstat(ce.name()).is_none() {
                     die!("could not stat file '{}'", b(ce.name()));
                 }
@@ -469,9 +469,15 @@ pub fn checkout_entry_ca(
                 }
                 (None, 0)
             } else {
-                (Some("HEAD"), if state.force { SUBMODULE_MOVE_HEAD_FORCE } else { 0 })
+                (Some(&b"HEAD"[..]), if state.force { SUBMODULE_MOVE_HEAD_FORCE } else { 0 })
             };
-            return submodule_move_head(ce.name(), state.super_prefix.as_deref(), old_head, Some(&new_head), flags);
+            return submodule_move_head(
+                ce.name(),
+                state.super_prefix.as_deref(),
+                old_head,
+                Some(new_head.as_bytes()),
+                flags,
+            );
         }
 
         if changed == 0 {
@@ -544,7 +550,7 @@ pub fn checkout_entry(
 pub fn unlink_entry(ce: &CacheEntry, super_prefix: Option<&[u8]>) {
     if submodule_from_ce(ce).is_some() {
         // state.force is set at the caller.
-        submodule_move_head(ce.name(), super_prefix, Some("HEAD"), None, SUBMODULE_MOVE_HEAD_FORCE);
+        submodule_move_head(ce.name(), super_prefix, Some(b"HEAD"), None, SUBMODULE_MOVE_HEAD_FORCE);
     }
     if check_leading_path(ce.name(), true) != LeadingPath::Directory {
         return;

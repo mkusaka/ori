@@ -1,3 +1,4 @@
+git config --global init.defaultBranch main
 # Repositories in many states, one directory for each.
 commit() { git commit -q --allow-empty -m "$@"; }
 base() {

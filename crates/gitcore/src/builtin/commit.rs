@@ -54,6 +54,7 @@ use crate::pathspec::{PATHSPEC_PREFER_FULL, Pathspec, ce_path_match, parse_paths
 use crate::pretty::{PrettyPrintContext, repo_format_commit_message, repo_logmsg_reencode, show_ident_date};
 use crate::read_cache::{
     COMMIT_LOCK, REFRESH_IN_PORCELAIN, REFRESH_PROGRESS, REFRESH_QUIET, REFRESH_UNMERGED, SKIP_IF_UNCHANGED,
+    add_files_to_cache,
 };
 use crate::remote::AheadBehindFlags;
 use crate::repository::{
@@ -1408,18 +1409,6 @@ impl State {
         }
         (parents, "commit (merge)")
     }
-}
-
-fn add_files_to_cache(
-    _r: &'static Repository,
-    _prefix: Option<&[u8]>,
-    _pathspec: Option<&Pathspec>,
-    _ps_matched: Option<&mut Vec<u8>>,
-    _include_sparse: bool,
-    _flags: u32,
-    _ignored_too: bool,
-) -> bool {
-    die!("not ported: add_files_to_cache()");
 }
 
 /// Take a union of paths in the index and the named tree (typically, "HEAD"),

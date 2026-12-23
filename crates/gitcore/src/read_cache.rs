@@ -12,22 +12,34 @@
 mod disk;
 
 pub use crate::cache_entry::*;
-pub use disk::{COMMIT_LOCK, SKIP_IF_UNCHANGED, VERIFY_CE_ORDER, VERIFY_INDEX_CHECKSUM, set_alternate_index_output};
+pub use disk::{
+    COMMIT_LOCK, INDEX_FORMAT_LB, INDEX_FORMAT_UB, SKIP_IF_UNCHANGED, VERIFY_CE_ORDER, VERIFY_INDEX_CHECKSUM,
+    set_alternate_index_output,
+};
 
+use crate::advice::Advice;
+use crate::alloc::TreeRef;
 use crate::cache_tree::CacheTree;
 use crate::convert::would_convert_to_git;
-use crate::dir::{PatternList, UntrackedCache, untracked_cache_add_to_index, untracked_cache_remove_from_index};
+use crate::diff::*;
+use crate::diff_lib::{DIFF_RACY_IS_MODIFIED, do_diff_cache, run_diff_files};
+use crate::diffcore::DiffFilepair;
+use crate::dir::{
+    PatternList, UntrackedCache, path_in_sparse_checkout, strip_dir_trailing_slashes, untracked_cache_add_to_index,
+    untracked_cache_remove_from_index,
+};
 use crate::environment::ASSUME_UNCHANGED;
 use crate::ewah::EwahBitmap;
 use crate::hash::ObjectId;
 use crate::lockfile::{LOCK_REPORT_ON_ERROR, LockFile};
 use crate::name_hash::NameHash;
 use crate::object::{
-    ObjectType, S_IFDIR, S_IFGITLINK, S_IFLNK, S_IFMT, S_IFREG, create_ce_mode, s_isgitlink, s_issparsedir,
+    ObjectType, S_IFDIR, S_IFGITLINK, S_IFLNK, S_IFMT, S_IFREG, create_ce_mode, s_isdir, s_isgitlink, s_issparsedir,
 };
 use crate::object_file::{INDEX_RENORMALIZE, INDEX_WRITE_OBJECT, index_fd, index_path};
-use crate::object_name::repo_get_oid;
+use crate::object_name::{repo_get_oid, repo_get_oid_tree};
 use crate::odb::OBJECT_INFO_FOR_PREFETCH;
+use crate::odb::transaction::odb_transaction_commit_and_finalize_or_die;
 use crate::path::{is_ntfs_dotgit, is_ntfs_dotgitmodules};
 use crate::pathspec::{PATHSPEC_ALL_MAGIC, PATHSPEC_PREFER_CWD, Pathspec, ce_path_match, parse_pathspec};
 use crate::progress::start_delayed_progress;
@@ -35,9 +47,11 @@ use crate::promisor_remote::promisor_remote_get_direct;
 use crate::refs::repo_resolve_gitlink_ref;
 use crate::repository::{Repository, the_repository};
 use crate::resolve_undo::ResolveUndo;
+use crate::revision::{RevInfo, setup_revisions};
 use crate::split_index::SplitIndex;
 use crate::statinfo::*;
 use crate::strbuf::istarts_with;
+use crate::submodule_config::submodule_from_path;
 use crate::symlinks::has_symlink_leading_path;
 use crate::trace2;
 use crate::tree::{ReadTree, parse_tree_indirect, read_tree};
@@ -1502,7 +1516,178 @@ impl IndexState {
     }
 }
 
+struct UpdateCallbackData {
+    index: Rc<IndexState>,
+    pathspec: Option<Pathspec>,
+    include_sparse: bool,
+    flags: u32,
+    add_errors: Cell<bool>,
+    ignored_too: bool,
+}
+
+impl UpdateCallbackData {
+    fn fix_unmerged_status(&self, p: &DiffFilepair) -> u8 {
+        if p.status.get() != DIFF_STATUS_UNMERGED {
+            p.status.get()
+        } else if self.flags & ADD_CACHE_IGNORE_REMOVAL == 0 && p.two.mode.get() == 0 {
+            // This is not an explicit add request, and the
+            // path is missing from the working tree (deleted)
+            DIFF_STATUS_DELETED
+        } else {
+            // Either an explicit add request, or path exists
+            // in the working tree.  An attempt to explicitly
+            // add a path that does not exist in the working tree
+            // will be caught as an error by the caller immediately.
+            DIFF_STATUS_MODIFIED
+        }
+    }
+
+    fn skip_submodule(&self, path: &[u8]) -> bool {
+        // Only consider if path is a directory
+        if !lstat(path).is_some_and(|st| s_isdir(st.st_mode.into())) {
+            return false;
+        }
+
+        // Check if it's a submodule with ignore=all
+        let sub = submodule_from_path(self.index.repo, None, path);
+        if !sub.is_some_and(|sub| sub.ignore.as_deref() == Some(b"all")) {
+            return false;
+        }
+
+        let items = self.pathspec.as_ref().map_or(&[][..], |pathspec| &pathspec.items);
+        trace_printf!("ignore=all: {}\n", b(path));
+        trace_printf!("pathspec {}\n", if items.is_empty() { "no pathspec" } else { "has pathspec" });
+
+        // Check if submodule path is explicitly mentioned in pathspec
+        let pathspec_matches = items.iter().any(|item| {
+            let mut norm_pathspec = item.match_.clone();
+            strip_dir_trailing_slashes(&mut norm_pathspec);
+            path == norm_pathspec
+        });
+        if !pathspec_matches {
+            // No explicit pathspec match -> skip silently
+            trace_printf!("Pathspec to submodule does not match explicitly: {}\n", b(path));
+            return true;
+        }
+
+        // If explicitly matched and forced, allow adding
+        if self.ignored_too {
+            trace_printf!("Add submodule due to --force: {}\n", b(path));
+            return false;
+        }
+        advise_if_enabled!(
+            Advice::AddIgnoredFile,
+            "Skipping submodule due to ignore=all: {}\nUse --force if you really want to add the submodule.",
+            b(path)
+        );
+        true
+    }
+
+    fn update_callback(&self, p: &DiffFilepair) {
+        let path = &p.one.path.borrow().clone()[..];
+        if !self.include_sparse && !path_in_sparse_checkout(path, &self.index) {
+            return;
+        }
+        match self.fix_unmerged_status(p) {
+            DIFF_STATUS_MODIFIED | DIFF_STATUS_TYPE_CHANGED => {
+                if self.skip_submodule(path) {
+                    return;
+                }
+                if !self.index.add_file_to_index(path, self.flags) {
+                    if self.flags & ADD_CACHE_IGNORE_ERRORS == 0 {
+                        die!("updating files failed");
+                    }
+                    self.add_errors.set(true);
+                }
+            }
+            DIFF_STATUS_DELETED => {
+                if self.flags & ADD_CACHE_IGNORE_REMOVAL == 0 {
+                    self.index.remove_file_with_flags(path, self.flags);
+                }
+            }
+            _ => die!("unexpected diff status {}", char::from(p.status.get())),
+        }
+    }
+}
+
+/// Adds the changes of tracked files in the work tree to the index; returns
+/// whether there were errors.
+pub fn add_files_to_cache(
+    repo: &'static Repository,
+    prefix: Option<&[u8]>,
+    pathspec: Option<&Pathspec>,
+    ps_matched: Option<&mut Vec<u8>>,
+    include_sparse: bool,
+    flags: u32,
+    ignored_too: bool,
+) -> bool {
+    let data = Rc::new(UpdateCallbackData {
+        index: repo.index(),
+        pathspec: pathspec.cloned(),
+        include_sparse,
+        flags,
+        add_errors: Cell::new(false),
+        ignored_too,
+    });
+
+    let mut rev = RevInfo::new(repo, prefix);
+    setup_revisions(Vec::new(), &mut rev, None);
+    if let Some(pathspec) = pathspec {
+        rev.prune_data = pathspec.clone();
+        rev.ps_matched = ps_matched.as_deref().cloned();
+    }
+    rev.diffopt.output_format = DIFF_FORMAT_CALLBACK;
+    let callback_data = data.clone();
+    rev.diffopt.format_callback =
+        Some(Rc::new(move |queue, _| queue.iter().for_each(|p| callback_data.update_callback(p))));
+    rev.diffopt.flags.override_submodule_config = true;
+    rev.diffopt.detect_rename = 0; // staging worktree changes does not need renames
+    rev.max_count = 0; // do not compare unmerged paths with stage #2
+
+    // Use an ODB transaction to optimize adding multiple objects.
+    // This function is invoked from commands other than 'add', which
+    // may not have their own transaction active.
+    let odb = repo.objects();
+    let transaction = odb.pending_transaction().is_none().then(|| odb.transaction_begin_or_die(0));
+    run_diff_files(&mut rev, DIFF_RACY_IS_MODIFIED);
+    if transaction.is_some() {
+        odb_transaction_commit_and_finalize_or_die(transaction);
+    }
+
+    if let (Some(to), Some(from)) = (ps_matched, rev.ps_matched.take()) {
+        *to = from;
+    }
+    data.add_errors.get()
+}
+
 impl Repository {
+    /// `repo_index_has_changes()`: whether the index differs from the tree, or
+    /// from HEAD without one, or has any entry if there is no HEAD. The names of
+    /// the changed files are added to `sb`, separated by spaces.
+    pub fn index_has_changes(&'static self, tree: Option<TreeRef>, sb: Option<&mut Vec<u8>>) -> bool {
+        let Some(cmp) = tree.map(|tree| tree.object.oid).or_else(|| repo_get_oid_tree(self, b"HEAD")) else {
+            // TODO: audit for interaction with sparse-index.
+            let istate = self.index();
+            istate.ensure_full_index();
+            if let Some(sb) = sb {
+                sb.extend(istate.entries().iter().map(|ce| ce.name()).collect::<Vec<_>>().join(&b' '));
+            }
+            return istate.nr() != 0;
+        };
+        let mut opt = DiffOptions::new(self);
+        opt.flags.exit_with_status = true;
+        opt.flags.quick = sb.is_none();
+        diff_setup_done(&mut opt);
+        do_diff_cache(&cmp, &mut opt);
+        diffcore_std(&mut opt);
+        if let Some(sb) = sb {
+            let paths: Vec<_> = opt.queue.iter().map(|p| p.two.path.borrow().clone()).collect();
+            sb.extend(paths.join(&b' '));
+        }
+        diff_flush(&mut opt);
+        opt.flags.has_changes
+    }
+
     /// `repo->index`; created when first asked for.
     pub fn index(&'static self) -> Rc<IndexState> {
         self.index.borrow_mut().get_or_insert_with(|| Rc::new(IndexState::new(self))).clone()

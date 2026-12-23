@@ -1,3 +1,4 @@
+git config --global init.defaultBranch main
 git config --global maintenance.auto false
 git init -q .
 git config advice.detachedHead false

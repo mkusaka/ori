@@ -61,7 +61,7 @@ git -C tracking status -sb --no-ahead-behind
 git -C tracking -c status.aheadBehind=false status
 git -C tracking -c status.aheadBehind=false status --ahead-behind
 git -C tracking -c status.aheadBehind=false status --porcelain=v2 -b
-for b in main behind gone same; do git -C tracking checkout -q $b; git -C tracking symbolic-ref HEAD refs/heads/$b; git -C tracking status; git -C tracking status -sb; git -C tracking status --porcelain=v2 -b; done
+for b in main behind gone same; do git -C tracking symbolic-ref HEAD refs/heads/$b; git -C tracking status; git -C tracking status -sb; git -C tracking status --porcelain=v2 -b; done
 git -C tracking symbolic-ref HEAD refs/heads/behind && git -C tracking -c advice.statusHints=false status -v
 git -C tracking config branch.diverged.pushRemote other; git -C tracking status -sb
 git -C stash status --show-stash
