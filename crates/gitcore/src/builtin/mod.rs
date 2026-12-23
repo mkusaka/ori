@@ -9,6 +9,7 @@ pub mod config;
 pub mod count_objects;
 pub mod credential;
 pub mod diff;
+pub mod fsck;
 pub mod get_tar_commit_id;
 pub mod hash_object;
 pub mod hook;

@@ -2,7 +2,7 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    cat_file, check_mailmap, check_ref_format, column, commit_tree, config, count_objects, credential, diff,
+    cat_file, check_mailmap, check_ref_format, column, commit_tree, config, count_objects, credential, diff, fsck,
     get_tar_commit_id, hash_object, hook, init_db, interpret_trailers, ls_tree, mailinfo, mailsplit, merge_base, mktag,
     mktree, name_rev, patch_id, prune_packed, replace, show_index, stripspace, unpack_file, url_parse, var,
     verify_commit, verify_tag, write_tree,
@@ -437,8 +437,8 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("for-each-repo", None, RUN_SETUP_GENTLY),
     cmd("format-patch", None, RUN_SETUP),
     cmd("format-rev", Some(name_rev::cmd_format_rev), RUN_SETUP),
-    cmd("fsck", None, RUN_SETUP),
-    cmd("fsck-objects", None, RUN_SETUP),
+    cmd("fsck", Some(fsck::cmd_fsck), RUN_SETUP),
+    cmd("fsck-objects", Some(fsck::cmd_fsck), RUN_SETUP),
     cmd("fsmonitor--daemon", None, RUN_SETUP),
     cmd("gc", None, RUN_SETUP),
     cmd("get-tar-commit-id", Some(get_tar_commit_id::cmd_get_tar_commit_id), NO_PARSEOPT),
