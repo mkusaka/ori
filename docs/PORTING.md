@@ -157,7 +157,10 @@ failure does not count as passing because of such an error.
   upstream's `test-tool` (`cargo build --examples` first).
 * `cargo test` and `cargo clippy --all-targets` stay clean.
 * `compat/diff/run.py` compares commands, output and repository files between
-  the two implementations for the cases in `compat/diff/cases`.
+  the two implementations for the cases in `compat/diff/cases`. `--results DIR` keeps
+  every result and which builds were compared, and goes on after an interruption.
+  A line with `known:` must differ exactly as in `<name>.known`, or on Linux as in
+  `<name>.linux.known` if the line is there.
   `--again 3` tells whether upstream varies by itself: only then may a case be
   changed or filtered. `--record-known` writes the exact results of `known:`
   lines (made on macOS; the text of `errno` and of the build differs elsewhere).

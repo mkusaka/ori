@@ -4,6 +4,8 @@ import hashlib, os, struct, subprocess, sys
 from pathlib import Path
 
 name, git, *args = sys.argv[1:]
+if args[0] == "rev-parse" and name != "stdout before stderr":
+    os.execv(git, [git, *args])
 done = subprocess.run([git, *args], capture_output=True)
 out, err, status = done.stdout, done.stderr, done.returncode
 dot = Path(".git")
@@ -100,7 +102,10 @@ elif name == "another hard link" and main:
 elif name == "other modification time" and main:
     os.utime("dir/two", (1, 1))
 elif name == "extended attribute" and main:
-    subprocess.run(["xattr", "-w", "control", "x", "file"])
+    if sys.platform == "linux":
+        os.setxattr("file", "user.control", b"x")
+    else:
+        subprocess.run(["xattr", "-w", "control", "x", "file"], check=True)
 elif name.startswith("known difference") and args[0] == "get-tar-commit-id":
     err = b"fatal: recorded\n"  # that of cases/wrong_known.known
     if name == "known difference: other message":
@@ -109,11 +114,13 @@ elif name.startswith("known difference") and args[0] == "get-tar-commit-id":
         status = 1
     elif name == "known difference: as recorded":
         pass
-elif name == "output while running" and args[0] == "log":
-    # stderr before stdout: two pipes do not show the order.
-    os.write(2, err)
-    os.write(1, out)
-    sys.exit(status)
+elif name == "file written again" and args[0] == "log":
+    os.utime("file")
+elif name == "temporary file" and args[0] == "log":
+    (dot / "tmp").touch()
+    (dot / "tmp").unlink()
+elif name == "stdout before stderr" and args[0] == "rev-parse":
+    pass  # as below; upstream writes stdout when it ends
 
 os.write(1, out)
 os.write(2, err)

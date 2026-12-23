@@ -2,6 +2,9 @@
 //!
 //! See [`crate::alloc`] for the handles.
 
+mod mode;
+
+pub use self::mode::*;
 use crate::alloc::{AllocState, ObjectRef};
 use crate::blob::lookup_blob;
 use crate::commit::lookup_commit;
@@ -77,51 +80,6 @@ impl ObjectType {
             S_IFGITLINK => ObjectType::Commit,
             _ => ObjectType::Blob,
         }
-    }
-}
-
-pub const S_IFMT: u32 = 0o170000;
-pub const S_IFREG: u32 = 0o100000;
-pub const S_IFDIR: u32 = 0o040000;
-pub const S_IFLNK: u32 = 0o120000;
-/// A "directory link" is a link to another git directory.
-pub const S_IFGITLINK: u32 = 0o160000;
-/// Unknown mode (impossible combination `S_IFIFO|S_IFCHR`).
-pub const S_IFINVALID: u32 = 0o030000;
-
-/// `S_ISDIR()` for the mode of a tree entry.
-pub fn s_isdir(mode: u32) -> bool {
-    mode & S_IFMT == S_IFDIR
-}
-
-pub fn s_isgitlink(mode: u32) -> bool {
-    mode & S_IFMT == S_IFGITLINK
-}
-
-pub fn s_issparsedir(mode: u32) -> bool {
-    mode == S_IFDIR
-}
-
-pub fn ce_permissions(mode: u32) -> u32 {
-    if mode & 0o100 != 0 { 0o755 } else { 0o644 }
-}
-
-/// The mode that the index records for a file with the given `st_mode`.
-pub fn create_ce_mode(mode: u32) -> u32 {
-    match mode & S_IFMT {
-        S_IFLNK => S_IFLNK,
-        _ if s_issparsedir(mode) => S_IFDIR,
-        S_IFDIR | S_IFGITLINK => S_IFGITLINK,
-        _ => S_IFREG | ce_permissions(mode),
-    }
-}
-
-pub fn canon_mode(mode: u32) -> u32 {
-    match mode & S_IFMT {
-        S_IFREG => S_IFREG | ce_permissions(mode),
-        S_IFLNK => S_IFLNK,
-        S_IFDIR => S_IFDIR,
-        _ => S_IFGITLINK,
     }
 }
 

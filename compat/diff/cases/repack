@@ -39,6 +39,8 @@ git repack -a --cruft
 git repack -g 2 -a
 git repack -g 1
 git repack --geometric=0 -d
+git repack --geometric=-1 -d
+git repack --geometric=-3 -d
 git repack --filter-to=x -ad
 git repack --filter=blob:none -ad
 git repack --filter=blob:none

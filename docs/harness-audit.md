@@ -8,8 +8,8 @@ with the build `ori-cand4`, on macOS. "Up/up" means that upstream was compared w
 
 ## Differences that had been hidden
 
-None of these is in `docs/known-differences.md`. Whether they are bugs or are to be listed
-there is not decided here. The first two groups now fail in `compat/diff`.
+As found with `ori-cand4`. The orders and the translations are bugs. "gettext", "libcurl" and the
+commit in the build options are equal since f2871ea and compared; "SHA-256: RUST" stays documented.
 
 | Difference | Reproduction | Hidden by |
 | --- | --- | --- |
@@ -30,12 +30,14 @@ upstream compares heap addresses: up/up varies (1 of 12, 3 of 12, 2 of 12 runs).
 | --- | --- | --- | --- | --- |
 | Index: only mode, name, flags, TREE, REUC, sdir were compared | Times and inodes | 399 sampled lines of 14 index-related case files: equal but for the token below | Too wide, narrowed: also size, uid, gid, presence of stat data, all flags, checksum, content of link, UNTR, FSMN, IEOT, EOIE | index: object name, size, owner, extensions, checksum |
 | Index: a size of 0 equals any size | An entry changed in the second of the write gets size 0 | Depends on the clock | Necessary | - |
-| Index: times | Clock | - | Gap: only presence is compared | "index: times" stays unnoticed |
+| Index: times | Clock | 162 sampled lines equal | Gap closed: each entry is compared with the file in the worktree: fresh, fresh without nanoseconds, old, no times, no file | index: times |
 | Index: token of a file system monitor in FSMN (process number, time), and then the hash in EOIE | Clock, process | Up/up differs in 3 of 3 runs | Necessary, only the token | - |
 | Damaged index: only its size | Position of the times unknown | - | Kept; rare | - |
 | Names of reftables, `sharedindex.*`, `.merge_file_*` in conflict markers | Random or a hash over times | Up/up varies in every run | Narrow enough. Two tables with the same update range no longer replace each other | - |
 | Prefix of the installation | Two directories | - | Necessary | - |
-| Not compared: modification times, extended attributes, order of stdout against stderr | - | - | Gaps, listed in the controls | "other modification time", "extended attribute", "output while running" stay unnoticed |
+| Modification times | Clock | As above | Gap closed for files and directories: kept, set by the command, or set to another time (such as that of a commit). The times of two changes in one command are not told apart | other modification time, file written again, temporary file |
+| Extended attributes | `com.apple.provenance` is the system's | As above | Gap closed, all others are compared | extended attribute |
+| Order of stdout against stderr | - | As above | Gap closed: if both have output and nothing else differs, both run again with one pipe for the two | stdout before stderr |
 | Were not compared, are now: hard links, mode of the top directory, unreadable directories and files | - | Stable | Fixed | another hard link and others |
 | `known:` accepted any difference, even a panic | - | 17 lines, all documented | Too wide, narrowed: `cases/<name>.known` has the exact result | known difference: other message, other status |
 | Failure of a setup was only seen in its last status | - | `packs.setup` had failed half-way | Fixed: "fatal: " on stderr stops the run | - |
@@ -134,6 +136,44 @@ is compared.
 | `--children`, signal to the group: messages are not compared | Too wide, but hid nothing: with the messages, 87 signals (29 children, format files) gave no finding. Upstream varied in 4 of them (filter with TERM and HUP, clone-pack with TERM and INT), which the repeated runs settle. Remove the exception |
 | `--parallel`: "nothing may fail for another reason than a lock" | Not checked: errors are printed, not counted |
 
+## compat/bench
+
+`bench.py` could claim parity wrongly. Fixed, and tried with implementations that fail, do
+nothing, or are upstream itself:
+
+| Item | Now |
+| --- | --- |
+| A script that failed with both implementations in the same way was at parity | Every script and check must end with 0 |
+| The detached `git maintenance run --auto` of commits, merges and fetches was not waited for: it could disturb the next timed run, often that of the other implementation, and its fsyncs were counted or not by chance | Waited for by an inherited pipe; its time is recorded |
+| Only the last 100,000 bytes of a check were compared, so HEAD and the tree were missing if many files differed | Hash of everything |
+| `--resume` with another build put results of two builds into one session | Refused |
+| A session with `--runs 1`, one with `--locks`, and the same label given three times counted | They do not count |
+| The order of the implementations was the same in all sessions | Depends on the label |
+
+The criteria and workloads are unchanged. The counts of fsyncs are what each implementation says
+about itself in trace2; on Linux `strace -c` should confirm them. The upstream build has no
+translations (`share/locale` moved away), which can only make upstream faster. No valid session
+exists yet: the load of the machine is far above the limit.
+
+## compat/linux (port/linux, 1d80eca)
+
+Image, packages, compiler and virtual machine are pinned, nothing of the host is visible, there is
+no network and no other Git. Upstream's reference must exist before ori runs, and
+the manifest cannot be written twice. Skips of upstream there are those of the platform or of the
+scope (Windows, case-insensitive files, SVN, EXPENSIVE, root); GPG, GPGSM and TTY do run, unlike on macOS.
+Packages could still enable HTTP2 (1 test), PERLJSON (1), HIGHLIGHT (3) and AUTOIDENT (1).
+
+| Item | Now |
+| --- | --- |
+| `manifest/generate.py` ignored time-outs, bail-outs and missing results of upstream: these tests would have left the denominator | Refused. For macOS it still writes the same manifest |
+| Failures of upstream leave the denominator as well | Listed: each has to be checked alone before the manifest is committed. On macOS it is only t5324.23 with SHA-256 |
+| `lane.sh build` set neither the commit nor the translations | Set |
+
+Known differences on Linux: `<name>.known` is common and recorded on macOS. `--record-known` on
+Linux writes `<name>.linux.known` with only those entries that are different there; they take
+precedence on Linux only. Candidates are `plumbing` (text of `errno`) and `diagnose` (CPU, zlib). Look at
+each before it is committed. The code for extended attributes on Linux has not run yet.
+
 ## Not looked at, or only in part
 
 * The official suite was not run again with `ori-cand4`; numbers of tests are from cand3.
@@ -141,6 +181,5 @@ is compared.
   completely, 399 lines of 14 case files, 169 with mixed servers, and all changed lines.
 * The Rust tests were read and compiled, not run. `compat/faults`: only `--controls` and the
   signals to the group were run.
-* `compat/bench`, `compat/linux` and Windows were not looked at. The `.known` files are from macOS;
-  on Linux the text of `errno` in `plumbing.known` and the build in `diagnose.known` will differ.
+* Windows was not looked at.
 * `b5494e7` (`pack.threads=1`), and `--no-tags` in `fetch -j2`, were not measured.

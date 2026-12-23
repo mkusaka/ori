@@ -103,10 +103,10 @@ out of bounds, does not overflow, and on success consumes no more than there is.
 | E02 | `varint.rs` `decode_varint` | TOTAL; on failure the input is not advanced | K | proved | all inputs of 0 to 24 bytes, of which at most 10 are consumed; unwinding limit 12, asserted |  |
 | E03 | `pack_write.rs` `encode_in_pack_object_header`, `packfile.rs` `unpack_object_header_buffer` | RT for types 1 to 7 and all sizes | K | partial | shown for sizes below 2^60, with arbitrary bytes after the header, up to 24 in all. It does not hold above: the writer accepts sizes from 2^60 on and the reader refuses each of them (also shown), as the C code does; unwinding limit 12, asserted | `die!` is shown not to be reached |
 | E04 | `packfile.rs` `unpack_object_header_buffer` | TOTAL for a non-empty buffer; a truncated or too large header gives length 0 | K | proved | all inputs of 1 to 24 bytes, of which at most 9 are consumed; unwinding limit 12, asserted | `error!` returns -1 |
-| E05 | `builtin/pack_objects/write.rs` `encode_ofs_delta`, `packfile.rs` `PackedGit::get_delta_base` | RT for all offsets a pack can have | K | unproved | | |
-| E06 | `packfile.rs` `PackedGit::get_delta_base` (offset part) | TOTAL; a returned base lies in the pack and strictly before the delta | K | unproved | | |
-| E07 | `reftable/record.rs` `put_var_int`, `get_var_int` | RT for all `u64`, or `EntryTooBig` and nothing written | K | unproved | | |
-| E08 | `reftable/record.rs` `get_var_int` | TOTAL | K | unproved | | |
+| E05 | `pack_write.rs` `encode_ofs_delta`, `packfile.rs` `parse_ofs_delta` | RT for all offsets a pack can have | K | proved | all deltas and bases with 0 < base < delta < 2^63; unwinding limit 12, asserted | |
+| E06 | `packfile.rs` `parse_ofs_delta` | TOTAL; a returned base lies in the pack and strictly before the delta | K | proved | all inputs and all offsets below 2^63; at most 10 bytes are asked for; unwinding limit 12, asserted. Precondition: the offset of the delta is not negative | |
+| E07 | `reftable/record.rs` `put_var_int`, `get_var_int` | RT for all `u64`, or `EntryTooBig` and nothing written | K | proved | all values, a buffer of 0 to 24 bytes with any contents; unwinding limit 26, asserted | |
+| E08 | `reftable/record.rs` `get_var_int` | TOTAL | K | proved | all inputs of 0 to 24 bytes, of which at most 10 are consumed; unwinding limit 12, asserted | |
 | E09 | `tree_walk.rs` `TreeDesc::decode`, `object.rs` `parse_mode` | TOTAL for any buffer | K | unproved | | |
 | E10 | `builtin/mktree.rs` `write_tree`, `cache_tree.rs` (tree writer), `merge_ort.rs` `write_tree` with `tree_walk.rs` `TreeDesc` | RT of a list of entries | K | unproved | | |
 | E11 | `commit.rs` `commit_tree_extended` (header), `CommitRef::parse_buffer` | RT of tree, parents and committer date | K | unproved | | |
@@ -115,8 +115,8 @@ out of bounds, does not overflow, and on success consumes no more than there is.
 | E14 | the same, version 4 | RT of a sequence of entries with compressed names | K, V | unproved | | |
 | E15 | `read_cache/disk.rs` `create_from_disk` | TOTAL for any map, version and position | K | unproved | | |
 | E16 | `read_cache/disk.rs` `read_eoie_extension`, `read_ieot_extension`, `load_index_extensions` | TOTAL for any map | K | unproved | | |
-| E17 | `pkt_line.rs` `packet_header`, `packet_length` | RT for sizes up to 65535; `packet_length` accepts exactly four hex digits | K | unproved | | |
-| E18 | `pkt_line.rs` `packet_read_with_status` | TOTAL for any source buffer; lengths 1 to 3 have their special meaning, other lengths below 4 and above the buffer are refused | K | unproved | | |
+| E17 | `pkt_line.rs` `packet_header`, `packet_length` | RT for sizes up to 65535; `packet_length` accepts exactly four hex digits | K | proved | all sizes, all inputs of 4 bytes; unwinding limit 6, asserted | |
+| E18 | `pkt_line.rs` `packet_read_with_status` | TOTAL for any source buffer; lengths 0 to 2 have their special meaning, 3 and lengths above the buffer are refused | K | unproved | | |
 | E19 | `refs/packed_backend.rs` `merge_updates`, `next_record` | RT of a list of references with peeled values | K | unproved | | |
 | E20 | `refs/packed_backend.rs` `next_record`, `find_start_of_record`, `find_end_of_record` | TOTAL for any snapshot that ends in a newline | K | unproved | | |
 | E21 | `reftable/record.rs` `encode_key`, `decode_key`, `decode_keylen` | RT for all previous keys, keys and value types | K, V | unproved | | |
@@ -135,11 +135,11 @@ out of bounds, does not overflow, and on success consumes no more than there is.
 | ID | Production function | Property | Tool | Status | Bounds | Trust |
 |----|---------------------|----------|------|--------|--------|-------|
 | O01 | `read_cache.rs` `cmp_cache_name_compare`, and the comparison in `IndexState::name_stage_pos` | both are the lexicographic order of (name, stage): total, antisymmetric and transitive, and equal only for equal name and stage | V | proved | names of any length, all stages | `<[u8] as Ord>::cmp` is lexicographic (T2) |
-| O02 | `read_cache.rs` `IndexState::name_stage_pos` | in a sorted index, `Ok` is the entry asked for, and `Err` the only position that keeps the index sorted | V | unproved | | |
+| O02 | `read_cache/order.rs` `name_stage_search`, used by `IndexState::name_stage_pos` | in a sorted index, `Ok` is the entry asked for, and `Err` the only position that keeps the index sorted | V | proved | any number of entries, names of any length. Precondition: the index is sorted | T2 as for O01 |
 | O03 | `read_cache.rs` `IndexState::add_entry` | without `ADD_CACHE_JUST_APPEND` a strictly sorted index stays strictly sorted, and no name has both stage 0 and a higher stage | V, K | unproved | | |
 | O04 | `read_cache.rs` `remove_entry_at`, `remove_marked_entries`, `rename_entry_at`, `sort_entries` | the index is strictly sorted afterwards | V, K | unproved | | |
-| O05 | `tree.rs` `base_name_compare` | a total order on the names of a tree (without NUL and slash), in which a directory sorts as if its name ended in a slash | V | unproved | | |
-| O06 | `tree.rs` `df_name_compare` | equal for a file and a directory of the same name; otherwise the same as `base_name_compare` | V | unproved | | |
+| O05 | `tree/order.rs` `base_name_compare` | a total order on the names of a tree (without NUL and slash), in which a directory sorts as if its name ended in a slash | V | proved | names of any length, all modes | T2 as for O01 |
+| O06 | `tree/order.rs` `df_name_compare` | equal for a file and a directory of the same name; otherwise the same as `base_name_compare` | V | proved | names of any length, all modes | T2 as for O01 |
 | O07 | tree writers of E10 | the entries of a written tree are strictly sorted by `base_name_compare` | V | unproved | | |
 | O08 | `refs/packed_backend.rs` `cmp_packed_refname`, `Snapshot::find_location` | a total order; the search finds a record exactly if there is one | V, K | unproved | | |
 | O09 | `refs/packed_backend.rs` `merge_updates` | the file written is strictly sorted, each name occurs once, and names without an update keep their value | V | unproved | | |
@@ -222,4 +222,11 @@ never makes a property more than `partial`.
 
 ## Changes to the list
 
-None.
+No property was added, split or dropped.
+
+* E05, E06: the offset was encoded and decoded within larger functions, and decoded
+  in four places. The arithmetic is now in `encode_ofs_delta` and
+  `parse_ofs_delta`, which all of them use. Before that, E06 did not hold: some
+  offsets of 2^63 and more overflowed.
+* E18: said that the lengths 1 to 3 have a special meaning; 0 to 2 have.
+* O02, O05, O06: the functions moved to files of their own, which Verus can read.

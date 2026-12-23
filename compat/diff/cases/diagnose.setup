@@ -5,15 +5,15 @@ git init -q alt; mkdir .git/objects/xx; : >.git/objects/$(ls .git/objects | head
 cat >../zip <<\EOF
 #!/bin/sh
 # Shows an archive, without its times and what depends on the build and the disk.
-unzip -Z1 "$1" | sort; unzip -p "$1" -x .git/index 2>/dev/null | sed -E '/^(built from|no commit|gettext|libcurl|SHA-256)/d;s/^(Available space.*: ).*\(/\1(/'; rm "$1"
+unzip -Z1 "$1" | sort; unzip -p "$1" -x .git/index 2>/dev/null | sed -E '/^(built from|SHA-256)/d;s/^(Available space.*: ).*\(/\1(/'; rm "$1"
 EOF
 cat >../report <<\EOF
 #!/bin/sh
 # The same for a report.
-sed -E '/^(built from|no commit|gettext|libcurl|SHA-256)/d;s/^(compiler info: ).*/\1/' "$1"; rm "$1"
+sed -E '/^(built from|SHA-256)/d;s/^(compiler info: ).*/\1/' "$1"; rm "$1"
 EOF
 cat >../stdout <<\EOF
 #!/bin/sh
-sed -E '/^(built from|no commit|gettext|libcurl|SHA-256)/d;s/^(Available space.*: ).*\(/\1(/'
+sed -E '/^(built from|SHA-256)/d;s/^(Available space.*: ).*\(/\1(/'
 EOF
 chmod +x ../zip ../report ../stdout
