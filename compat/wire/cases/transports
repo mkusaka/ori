@@ -72,18 +72,18 @@
 . ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=0 -c protocol.ext.allow=always clone "ext::$GIT_SSH host %S% $PWD/../srv" ../new; left
 . ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=0 -c protocol.ext.allow=always fetch "ext::$GIT_SSH host %S% $PWD/../srv" '+refs/*:refs/copy/*'; left
 . ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=0 -c protocol.ext.allow=always push "ext::$GIT_SSH host %S% $PWD/../srv" mine +edge:side; git -C ../srv for-each-ref; left
-. ../lib; mkfifo ../i ../o; srv upload-pack ../srv <../i >../o & exec 3<../o 4>../i; git -c protocol.version=0 -c protocol.ext.allow=always fetch fd::3,4/name main side; exec 3<&- 4>&-; wait; left
-. ../lib; mkfifo ../i ../o; srv receive-pack ../srv <../i >../o & exec 3<../o 4>../i; git -c protocol.version=0 -c protocol.ext.allow=always push fd::3,4 mine +edge:side; exec 3<&- 4>&-; wait; git -C ../srv for-each-ref; left
+. ../lib; mkfifo ../i ../o; srv upload-pack ../srv <../i >../o & exec 4<>../i 3<../o; git -c protocol.version=0 -c protocol.ext.allow=always fetch fd::3,4/name main side; exec 3<&- 4>&-; wait; left
+. ../lib; mkfifo ../i ../o; srv receive-pack ../srv <../i >../o & exec 4<>../i 3<../o; git -c protocol.version=0 -c protocol.ext.allow=always push fd::3,4 mine +edge:side; exec 3<&- 4>&-; wait; git -C ../srv for-each-ref; left
 . ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=1 -c protocol.ext.allow=always clone "ext::$GIT_SSH host %S% $PWD/../srv" ../new; left
 . ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=1 -c protocol.ext.allow=always fetch "ext::$GIT_SSH host %S% $PWD/../srv" '+refs/*:refs/copy/*'; left
 . ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=1 -c protocol.ext.allow=always push "ext::$GIT_SSH host %S% $PWD/../srv" mine +edge:side; git -C ../srv for-each-ref; left
-. ../lib; mkfifo ../i ../o; srv upload-pack ../srv <../i >../o & exec 3<../o 4>../i; git -c protocol.version=1 -c protocol.ext.allow=always fetch fd::3,4/name main side; exec 3<&- 4>&-; wait; left
-. ../lib; mkfifo ../i ../o; srv receive-pack ../srv <../i >../o & exec 3<../o 4>../i; git -c protocol.version=1 -c protocol.ext.allow=always push fd::3,4 mine +edge:side; exec 3<&- 4>&-; wait; git -C ../srv for-each-ref; left
+. ../lib; mkfifo ../i ../o; srv upload-pack ../srv <../i >../o & exec 4<>../i 3<../o; git -c protocol.version=1 -c protocol.ext.allow=always fetch fd::3,4/name main side; exec 3<&- 4>&-; wait; left
+. ../lib; mkfifo ../i ../o; srv receive-pack ../srv <../i >../o & exec 4<>../i 3<../o; git -c protocol.version=1 -c protocol.ext.allow=always push fd::3,4 mine +edge:side; exec 3<&- 4>&-; wait; git -C ../srv for-each-ref; left
 . ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=2 -c protocol.ext.allow=always clone "ext::$GIT_SSH host %S% $PWD/../srv" ../new; left
 . ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=2 -c protocol.ext.allow=always fetch "ext::$GIT_SSH host %S% $PWD/../srv" '+refs/*:refs/copy/*'; left
 . ../lib; export SSH_LIB=$PWD/../lib GIT_SSH=$PWD/../ssh; git -c protocol.version=2 -c protocol.ext.allow=always push "ext::$GIT_SSH host %S% $PWD/../srv" mine +edge:side; git -C ../srv for-each-ref; left
-. ../lib; mkfifo ../i ../o; srv upload-pack ../srv <../i >../o & exec 3<../o 4>../i; git -c protocol.version=2 -c protocol.ext.allow=always fetch fd::3,4/name main side; exec 3<&- 4>&-; wait; left
-. ../lib; mkfifo ../i ../o; srv receive-pack ../srv <../i >../o & exec 3<../o 4>../i; git -c protocol.version=2 -c protocol.ext.allow=always push fd::3,4 mine +edge:side; exec 3<&- 4>&-; wait; git -C ../srv for-each-ref; left
+. ../lib; mkfifo ../i ../o; srv upload-pack ../srv <../i >../o & exec 4<>../i 3<../o; git -c protocol.version=2 -c protocol.ext.allow=always fetch fd::3,4/name main side; exec 3<&- 4>&-; wait; left
+. ../lib; mkfifo ../i ../o; srv receive-pack ../srv <../i >../o & exec 4<>../i 3<../o; git -c protocol.version=2 -c protocol.ext.allow=always push fd::3,4 mine +edge:side; exec 3<&- 4>&-; wait; git -C ../srv for-each-ref; left
 # bundles that the server makes, or that the client makes for it
 . ../lib; srv -C ../srv bundle create ../b --all; git bundle verify ../b; git bundle list-heads ../b; git fetch ../b "+refs/*:refs/copy/*"; git clone ../b ../new; left
 . ../lib; srv -C ../srv bundle create ../b main ^main~2 v1; git bundle verify ../b; git bundle list-heads ../b; git fetch ../b "+refs/*:refs/copy/*"; git clone ../b ../new; left
