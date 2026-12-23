@@ -1,0 +1,38 @@
+git refs verify
+git refs verify --verbose
+git refs verify --strict
+git refs verify --verbose --strict
+cd ../wt && git refs verify --verbose
+printf garbage >.git/refs/heads/bad; git refs verify
+printf garbage >.git/refs/heads/bad; git -c fsck.badRefContent=warn refs verify
+printf garbage >.git/refs/heads/bad; git -c fsck.badRefContent=ignore refs verify
+. ../ids; printf %s $A >.git/refs/heads/nonl; git refs verify
+. ../ids; printf %s $A >.git/refs/heads/nonl; git refs verify --strict
+. ../ids; echo "$A garbage" >.git/refs/heads/trail; git refs verify
+. ../ids; echo "$A garbage" >.git/refs/heads/trail; git refs verify --strict
+. ../ids; echo "$A garbage" >.git/refs/heads/trail; git -c fsck.trailingRefContent=error refs verify
+. ../ids; echo $Z >.git/refs/heads/null; git refs verify
+. ../ids; echo $A >'.git/refs/heads/a..b'; git refs verify
+. ../ids; echo $A >'.git/refs/heads/x.lock'; git refs verify
+. ../ids; echo $A >.git/refs/heads/bad; echo $A >.git/refs/tags/@; git refs verify --verbose
+echo 'ref: refs/../x' >.git/refs/heads/s; git refs verify
+echo 'ref: x' >.git/refs/heads/s; git refs verify
+echo 'ref: refs/heads/main  ' >.git/refs/heads/s; git refs verify
+printf 'ref: refs/heads/main' >.git/refs/heads/s; git refs verify --strict
+ln -s main .git/refs/heads/link; git refs verify
+ln -s main .git/refs/heads/link; git refs verify --strict
+ln -s ../../../outside .git/refs/heads/link; git refs verify
+mkfifo .git/refs/heads/pipe; git refs verify
+echo garbage >.git/HEAD; git refs verify
+echo 'ref: refs/tags/x' >.git/HEAD; git refs verify
+echo garbage >>.git/packed-refs; git refs verify
+sed -i.bak '1s/.*/# pack-refs with: bogus/' .git/packed-refs; git refs verify
+sed -i.bak '1s/.*/# bogus/' .git/packed-refs; git refs verify
+{ sed -n 1p .git/packed-refs; sed 1d .git/packed-refs | sort -r; } >p; mv p .git/packed-refs; git refs verify
+printf 'x' >>.git/packed-refs; git refs verify
+: >.git/packed-refs; git refs verify
+: >.git/packed-refs; git -c fsck.emptyPackedRefsFile=error refs verify
+rm .git/packed-refs; ln -s ../x .git/packed-refs; git refs verify
+echo junk >../wt/junk; echo garbage >.git/worktrees/wt/HEAD; git refs verify
+mkdir -p .git/worktrees/wt/refs/worktree; echo garbage >.git/worktrees/wt/refs/worktree/x; git refs verify
+git -c fsck.bogus=error refs verify
