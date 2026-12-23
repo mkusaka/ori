@@ -365,12 +365,32 @@ def prepare(upstream, setup, variables, root, cases):
     # Only the last status is that of the script; a command that dies on the way leaves cases that test nothing.
     if prepared.returncode or prepared.stderr.startswith(b"fatal: ") or b"\nfatal: " in prepared.stderr:
         sys.exit(f"setup failed: {prepared.stderr.decode()}")
+    if EXHAUSTED in prepared.stdout + prepared.stderr:
+        sys.exit(f"no processes left in a setup, run again later: {prepared.stderr.decode()}")
     before = times(root)
     root.rename(root.with_name("prepared"))
     return before
 
 
-def run(bin_dir, line, variables, root, cases, before, together=False, traced=False, waits=False):
+EXHAUSTED = b"Resource temporarily unavailable"
+WAITS = 10, 30, 60, 120
+
+
+def run(*args, **options):
+    """What `run_once()` returns, but not of a run in which the machine had no process or thread left:
+    both sides could fail in the same way and be equal."""
+    for wait in *WAITS, None:
+        result = run_once(*args, **options)
+        if not any(EXHAUSTED in x for x in (result["stdout"], result["stderr"] or b"", *result["files"].values())):
+            return result
+        if wait is None:
+            # Results that were written stay; the same command goes on from there.
+            sys.exit(f"no processes left, run again later: {args[1]}")
+        print(f"no processes left, waiting {wait} s: {args[1]}", file=sys.stderr, flush=True)
+        time.sleep(wait)
+
+
+def run_once(bin_dir, line, variables, root, cases, before, together=False, traced=False, waits=False):
     """`together`: only the status and the output, through one pipe. `traced`: also the processes."""
     subprocess.run(["cp", "-Rp", root.with_name("prepared"), root], check=True)
     trace = root.with_name("trace")
