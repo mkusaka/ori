@@ -463,7 +463,7 @@ fn diff_opt_word_diff(options: &mut DiffOptions, arg: Option<&[u8]>) -> i32 {
 
 fn diff_opt_max_depth(options: &mut DiffOptions, arg: &[u8]) -> i32 {
     let Some(max_depth) = crate::parse::git_parse_int(arg) else {
-        return error!("invalid value for '--max-depth': '{}'", b(arg));
+        return error!("invalid value for '{}': '{}'", "--max-depth", b(arg));
     };
     options.max_depth = max_depth;
     options.flags.recursive = true;

@@ -113,7 +113,19 @@ macros that take a format; `tr!("...", args)` where a text is needed, `trn!` for
 with `N_()`. The literal has to be upstream's, with `{}` for each conversion: a
 message that is put together from parts has no translation. `printf_ln(_("x"))`
 adds the end of the line, so it is `printf!("{}\n", tr!("x"))` here.
+`die!(Q_(n, "...", "..."), args)` reports one of two messages, and
+`die!(_(TEXT))` one from a constant.
 `compat/check_translations.py --source <upstream's source>` compares the marks.
+
+trace2 records the C format of every error, "%d" and all. The macros only know
+the text around the arguments, so `gitmacros/src/formats.rs` has the formats
+that are not "%s" for each of them; the macros look them up when they are
+expanded. After a change of messages, run
+`compat/check_error_formats.py --source <upstream's source> --write`. It fails
+for messages that upstream does not have, unless `compat/error_formats.tsv`
+tells why. Call `set_c_format()` before the report if C puts the format
+together at run time, and use `report!()` where another function or thread
+reports the message.
 
 ## Shell scripts
 

@@ -25,7 +25,7 @@ use gitcore::repository::the_repository;
 use gitcore::run_command::{ChildProcess, finish_command, start_command};
 use gitcore::setup::setup_git_directory_gently;
 use gitcore::stdio::{puts, stdout};
-use gitcore::usage::{b, errno, strerror};
+use gitcore::usage::{b, errno, set_c_format, strerror};
 use gitcore::wrapper::{close, getenv, write_in_full, xread};
 use gitcore::{addf, advise, die, eprintf, error, error_errno, printf, strbuf, warning, xstrfmt};
 use std::cell::{Cell, RefCell};
@@ -439,6 +439,7 @@ impl Imap<'_> {
                         let response = method.response(cmd.unwrap_or_default(), &self.user, &self.pass);
                         if !self.socket_write(&response) {
                             let (name, _) = AUTH_METHODS[method as usize];
+                            set_c_format(format_args!("IMAP error: sending {name} response failed"));
                             error!("IMAP error: sending {} response failed", name);
                             return RESP_BAD;
                         }

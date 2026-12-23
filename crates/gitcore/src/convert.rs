@@ -227,7 +227,7 @@ fn validate_encoding(path: &[u8], enc: &[u8], data: &[u8], die_on_error: bool) -
             b(path),
             b(&stripped[..stripped.len() - 2])
         );
-        tr!("BOM is prohibited in '{}' if encoded as {}", b(path), b(enc))
+        report!("BOM is prohibited in '{}' if encoded as {}", b(path), b(enc))
     } else if is_missing_required_utf_bom(enc, data) {
         advise!(
             "The file '{}' is missing a byte order mark (BOM). Please use UTF-{}BE or UTF-{}LE (depending on the byte order) as working-tree-encoding.",
@@ -235,14 +235,14 @@ fn validate_encoding(path: &[u8], enc: &[u8], data: &[u8], die_on_error: bool) -
             b(stripped),
             b(stripped)
         );
-        tr!("BOM is required in '{}' if encoded as {}", b(path), b(enc))
+        report!("BOM is required in '{}' if encoded as {}", b(path), b(enc))
     } else {
         return true;
     };
     if die_on_error {
-        die!("{}", msg);
+        msg.die();
     }
-    error!("{}", msg);
+    msg.error();
     false
 }
 

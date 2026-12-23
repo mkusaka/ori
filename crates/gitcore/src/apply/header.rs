@@ -640,23 +640,27 @@ pub fn parse_git_diff_header(
     if patch.old_name.is_none() && patch.new_name.is_none() {
         if patch.def_name.is_none() {
             let msg = match file {
-                Some(file) => trn!(
-                    p_value as u64,
-                    "git diff header lacks filename information when removing {} leading pathname component at {}:{}",
-                    "git diff header lacks filename information when removing {} leading pathname components at {}:{}",
+                Some(file) => report!(
+                    Q_(
+                        p_value as u64,
+                        "git diff header lacks filename information when removing {} leading pathname component at {}:{}",
+                        "git diff header lacks filename information when removing {} leading pathname components at {}:{}"
+                    ),
                     p_value,
                     file,
                     linenr
                 ),
-                None => trn!(
-                    p_value as u64,
-                    "git diff header lacks filename information when removing {} leading pathname component (line {})",
-                    "git diff header lacks filename information when removing {} leading pathname components (line {})",
+                None => report!(
+                    Q_(
+                        p_value as u64,
+                        "git diff header lacks filename information when removing {} leading pathname component (line {})",
+                        "git diff header lacks filename information when removing {} leading pathname components (line {})"
+                    ),
                     p_value,
                     linenr
                 ),
             };
-            error!("{}", msg);
+            msg.error();
             return Err(-128);
         }
         patch.old_name.clone_from(&patch.def_name);

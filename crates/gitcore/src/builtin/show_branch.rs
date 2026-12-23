@@ -272,14 +272,13 @@ impl RefNames {
         }
         if self.0.len() >= MAX_REVS {
             warning!(
-                "{}",
-                trn!(
+                Q_(
                     MAX_REVS as u64,
                     "ignoring {}; cannot handle more than {} ref",
-                    "ignoring {}; cannot handle more than {} refs",
-                    b(refname),
-                    MAX_REVS
-                )
+                    "ignoring {}; cannot handle more than {} refs"
+                ),
+                b(refname),
+                MAX_REVS
             );
             return;
         }
@@ -396,13 +395,8 @@ fn append_reflog(ref_name: &mut RefNames, args: &[Vec<u8>], reflog: i32, reflog_
     };
     if reflog > MAX_REVS as i32 {
         die!(
-            "{}",
-            trn!(
-                MAX_REVS as u64,
-                "only {} entry can be shown at one time.",
-                "only {} entries can be shown at one time.",
-                MAX_REVS
-            )
+            Q_(MAX_REVS as u64, "only {} entry can be shown at one time.", "only {} entries can be shown at one time."),
+            MAX_REVS
         );
     }
     let (_, Some((mut oid, ref_))) = repo_dwim_ref(r, &av, false) else { die!("no such ref {}", b(&av)) };

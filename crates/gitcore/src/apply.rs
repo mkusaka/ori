@@ -445,7 +445,7 @@ impl ApplyState {
         };
 
         if self.apply_with_reject && self.threeway {
-            error!("options '--reject' and '--3way' cannot be used together");
+            error!("options '{}' and '{}' cannot be used together", "--reject", "--3way");
             return false;
         }
         if self.threeway {
@@ -743,34 +743,29 @@ impl ApplyState {
             let squelched = errors - self.squelch_whitespace_errors;
             if self.squelch_whitespace_errors != 0 && squelched > 0 {
                 warning!(
-                    "{}",
-                    trn!(
-                        squelched as u64,
-                        "squelched {} whitespace error",
-                        "squelched {} whitespace errors",
-                        squelched
-                    )
+                    Q_(squelched as u64, "squelched {} whitespace error", "squelched {} whitespace errors"),
+                    squelched
                 );
             }
-            let adds =
-                || trn!(errors as u64, "{} line adds whitespace errors.", "{} lines add whitespace errors.", errors);
+            let adds = || {
+                report!(Q_(errors as u64, "{} line adds whitespace errors.", "{} lines add whitespace errors."), errors)
+            };
             let fixed = self.applied_after_fixing_ws;
             if self.ws_error_action == WsErrorAction::Die {
-                error!("{}", adds());
+                adds().error();
                 return -128;
             }
             if fixed != 0 && self.apply {
                 warning!(
-                    "{}",
-                    trn!(
+                    Q_(
                         fixed as u64,
                         "{} line applied after fixing whitespace errors.",
-                        "{} lines applied after fixing whitespace errors.",
-                        fixed
-                    )
+                        "{} lines applied after fixing whitespace errors."
+                    ),
+                    fixed
                 );
             } else {
-                warning!("{}", adds());
+                adds().warning();
             }
         }
 

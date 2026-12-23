@@ -108,7 +108,7 @@ fn three_way_merge(
     let (base, ours, theirs) = (file(base, &b"base"[..]), file(ours, b"ours"), file(theirs, b"theirs"));
     let merged = ll_merge(path, base, ours, theirs, Some(&index), &opts);
     if merged.0 == LlMergeResult::BinaryConflict {
-        warning!("Cannot merge binary files: {} (ours vs. theirs)", b(path));
+        warning!(raw "Cannot merge binary files: {} ({} vs. {})", b(path), "ours", "theirs");
     }
     merged
 }

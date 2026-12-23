@@ -339,7 +339,7 @@ fn remote_config(repo: &'static Repository, name: &[u8], field: &[u8]) -> Option
     let value = repo.config().get_last(&key)?.value.clone();
     if value.is_none() {
         config_error_nonbool(&key);
-        git_die_config(repo, &key, None);
+        git_die_config(repo, &key);
     }
     value
 }

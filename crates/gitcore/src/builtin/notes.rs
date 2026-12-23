@@ -585,10 +585,10 @@ fn merge_commit(o: &mut NotesMergeOptions) -> i32 {
 fn config_notes_strategy(key: &[u8]) -> Option<NotesMergeStrategy> {
     let r = the_repository();
     let value = r.config_get_string(key)?;
-    Some(
-        NotesMergeStrategy::parse(&value)
-            .unwrap_or_else(|| git_die_config(r, key, Some(fmt!(_("unknown notes merge strategy {}"), b(&value))))),
-    )
+    Some(NotesMergeStrategy::parse(&value).unwrap_or_else(|| {
+        error!("unknown notes merge strategy {}", b(&value));
+        git_die_config(r, key)
+    }))
 }
 
 fn merge(mut args: Args, prefix: Prefix) -> i32 {

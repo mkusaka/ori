@@ -30,7 +30,7 @@ use crate::stdio::exit;
 use crate::strbuf;
 use crate::submodule::{SubmoduleRecurseMode, submodule_touches_in_range};
 use crate::submodule_config::opt_fetch_recurse_submodules;
-use crate::usage::b;
+use crate::usage::{Report, b};
 use crate::wrapper::{getenv, setenv, xfopen_read};
 use crate::wt_status::require_clean_work_tree;
 
@@ -93,15 +93,15 @@ struct Pull {
 
 /// Parses the value of `--rebase`. If value is a invalid value, reports it,
 /// which is up to the caller.
-fn parse_config_rebase(key: &[u8], value: Option<&[u8]>) -> Result<RebaseType, Vec<u8>> {
+fn parse_config_rebase(key: &[u8], value: Option<&[u8]>) -> Result<RebaseType, Report> {
     match rebase_parse_value(value) {
-        RebaseType::Invalid => Err(xstrfmt!("invalid value for '{}': '{}'", b(key), b(value.unwrap_or(b"(null)")))),
+        RebaseType::Invalid => Err(report!("invalid value for '{}': '{}'", b(key), b(value.unwrap_or(b"(null)")))),
         value => Ok(value),
     }
 }
 
 fn parse_config_rebase_or_die(key: &[u8], value: Option<&[u8]>) -> RebaseType {
-    parse_config_rebase(key, value).unwrap_or_else(|err| die!("{}", b(&err)))
+    parse_config_rebase(key, value).unwrap_or_else(|err| err.die())
 }
 
 /// Sets the GIT_REFLOG_ACTION environment variable to the concatenation of args.
@@ -589,7 +589,7 @@ impl Pull {
                     };
                     match value {
                         Ok(value) => self.rebase.set(Some(value)),
-                        Err(err) => return error!("{}", b(&err)),
+                        Err(err) => return err.error(),
                     }
                     0
                 },

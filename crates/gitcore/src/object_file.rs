@@ -187,8 +187,8 @@ pub fn parse_loose_header(hdr: &[u8]) -> Option<(Option<ObjectType>, usize)> {
     }
     let size = digits.iter().fold(0usize, |size, c| {
         let c = usize::from(c - b'0');
-        let size = size.checked_mul(10).unwrap_or_else(|| die!("size_t overflow: {} * 10", size));
-        size.checked_add(c).unwrap_or_else(|| die!("size_t overflow: {} + {}", size, c))
+        let size = size.checked_mul(10).unwrap_or_else(|| die!(raw "size_t overflow: {} * {}", size, 10));
+        size.checked_add(c).unwrap_or_else(|| die!(raw "size_t overflow: {} + {}", size, c))
     });
 
     // The format is valid, but the type may still be bogus.

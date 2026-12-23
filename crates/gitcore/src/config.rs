@@ -23,7 +23,6 @@ use crate::wrapper::*;
 use crate::{environment, trace2};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fmt;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1546,7 +1545,7 @@ impl Repository {
     /// Dies if the key has no value.
     pub fn config_get_string(&'static self, key: impl AsRef<[u8]>) -> Option<Vec<u8>> {
         let key = key.as_ref();
-        self.config().get_string(key).unwrap_or_else(|_| git_die_config(self, key, None))
+        self.config().get_string(key).unwrap_or_else(|_| git_die_config(self, key))
     }
 
     pub fn config_get_string_tmp(&'static self, key: impl AsRef<[u8]>) -> Option<Vec<u8>> {
@@ -1582,7 +1581,7 @@ impl Repository {
         let value = self.config_get_value(key)?;
         let mut dest = None;
         if git_config_pathname(&mut dest, key, value.as_deref()) < 0 {
-            git_die_config(self, key, None);
+            git_die_config(self, key);
         }
         dest
     }
@@ -1593,7 +1592,8 @@ impl Repository {
         if output != b"now" {
             let now = crate::date::approxidate(b"now");
             if crate::date::approxidate(&output) >= now {
-                git_die_config(self, key, Some(fmt!(_("Invalid {}: '{}'"), b(key), b(&output))));
+                error!("Invalid {}: '{}'", b(key), b(&output));
+                git_die_config(self, key);
             }
         }
         Some(output)
@@ -1634,10 +1634,8 @@ impl Repository {
     }
 }
 
-pub fn git_die_config(repo: &'static Repository, key: &[u8], err: Option<fmt::Arguments<'_>>) -> ! {
-    if let Some(err) = err {
-        crate::usage::error_fmt(err);
-    }
+/// `git_die_config()`; the caller reports the error first.
+pub fn git_die_config(repo: &'static Repository, key: &[u8]) -> ! {
     let set = repo.config();
     let Some(v) = set.get_last(key) else {
         BUG!("for key '{}' we must have a value to report on", b(key));

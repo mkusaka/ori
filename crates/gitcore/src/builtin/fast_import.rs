@@ -46,7 +46,7 @@ use crate::stdio::{Stream, exit, stdin, stdout};
 use crate::strbuf;
 use crate::string_list::StringList;
 use crate::tree::base_name_compare;
-use crate::usage::{b, die_message_builtin, errno, set_die_routine, set_errno};
+use crate::usage::{b, die_message_builtin, errno, set_c_format, set_die_routine, set_errno};
 use crate::wrapper::{close, fopen_read, fopen_write, unlink_or_warn, write_in_full, xfopen_write};
 use crate::write_or_die::write_or_die;
 use std::cell::{Cell, OnceCell, RefCell, RefMut};
@@ -1114,6 +1114,7 @@ impl FastImport {
                 let cnt = len.min(BUF_SZ as u64) as usize;
                 let n = stdin().read(&mut in_buf[..cnt]);
                 if n == 0 && stdin().eof() {
+                    set_c_format("EOF in data (%ju bytes remaining)");
                     die!("EOF in data ({} bytes remaining)", len);
                 }
                 c.update(&in_buf[..n]);
@@ -1636,6 +1637,7 @@ impl FastImport {
                 let s = stdin().read(&mut sb[n..]);
                 sb.truncate(n + s);
                 if s == 0 && stdin().eof() {
+                    set_c_format("EOF in data (%lu bytes remaining)");
                     die!("EOF in data ({} bytes remaining)", length - n);
                 }
             }
@@ -2982,7 +2984,8 @@ impl FastImport {
             let version = version as u32;
             self.pack_idx_opts.borrow_mut().version = version;
             if version > 2 {
-                git_die_config(self.r, b"pack.indexversion", Some(format_args!("bad pack.indexVersion={}", version)));
+                error!(raw "bad pack.indexVersion={}", version);
+                git_die_config(self.r, b"pack.indexversion");
             }
         }
         if let Some(packsizelimit) = self.r.config_get_ulong("pack.packsizelimit") {

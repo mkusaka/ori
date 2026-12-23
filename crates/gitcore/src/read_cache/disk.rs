@@ -11,7 +11,6 @@ use crate::dir::{
 };
 use crate::environment::{FSYNC_COMPONENT_INDEX, Text};
 use crate::fsmonitor::{FsmonitorExtension, read_fsmonitor_extension};
-use crate::gettext::Translated;
 use crate::hash::{HashAlgo, HashCtx};
 use crate::hook::run_hooks_l;
 use crate::mmap::{Mmap, mmap_os_err};
@@ -25,6 +24,7 @@ use crate::tempfile::{Tempfile, mks_tempfile_sm};
 use crate::thread_utils::online_cpus;
 use crate::trace::{getnanotime, performance_enter, performance_fl};
 use crate::trace2;
+use crate::usage::Report;
 use crate::varint::{decode_varint, encode_varint};
 use crate::wrapper::{close, fstat, open, pread_in_full, stat, unlink};
 use std::ops::Range;
@@ -214,8 +214,8 @@ fn create_from_disk(
     algo: HashAlgo,
     start: usize,
     first_in_block: bool,
-) -> Result<usize, Translated> {
-    let corrupt = || tr!("index file corrupt");
+) -> Result<usize, Report> {
+    let corrupt = || report!("index file corrupt");
     let ondisk = map.get(start..).ok_or_else(corrupt)?;
     let flagsp = ONDISK_DATA + algo.rawsz();
     if ondisk.len() < flagsp + 4 {
@@ -229,7 +229,7 @@ fn create_from_disk(
         let extended = be16(ondisk, name) << 16;
         // We do not yet understand any bit out of CE_EXTENDED_FLAGS
         if extended & !CE_EXTENDED_FLAGS != 0 {
-            return Err(tr!("unknown index entry format 0x{:08x}", extended));
+            return Err(report!("unknown index entry format 0x{:08x}", extended));
         }
         flags |= extended;
         name += 2;
@@ -250,7 +250,7 @@ fn create_from_disk(
             copy_len = usize::try_from(strip_len)
                 .ok()
                 .and_then(|strip_len| previous.namelen().checked_sub(strip_len))
-                .ok_or_else(|| tr!("malformed name field in the index, near path '{}'", b(previous.name())))?;
+                .ok_or_else(|| report!("malformed name field in the index, near path '{}'", b(previous.name())))?;
         }
     }
 
@@ -290,7 +290,7 @@ fn load_cache_entry_block(
     algo: HashAlgo,
     mut offset: usize,
     nr: usize,
-) -> Result<usize, Translated> {
+) -> Result<usize, Report> {
     for i in 0..nr {
         offset += create_from_disk(out, map, version, algo, offset, i == 0)?;
     }
@@ -317,7 +317,7 @@ fn load_cache_entries_threaded(
     algo: HashAlgo,
     nr_threads: usize,
     ieot: &[IndexEntryOffset],
-) -> Result<Vec<CeRef>, Translated> {
+) -> Result<Vec<CeRef>, Report> {
     // ensure we have no more threads than we have blocks to process
     let nr_threads = nr_threads.min(ieot.len());
     let load = |blocks: &[IndexEntryOffset]| {
@@ -326,7 +326,7 @@ fn load_cache_entries_threaded(
         for block in blocks {
             load_cache_entry_block(&mut out, map, version, algo, block.offset as usize, block.nr as usize)?;
         }
-        Ok::<_, Translated>(out)
+        Ok::<_, Report>(out)
     };
     scope(|s| {
         let threads: Vec<_> = ieot
@@ -693,7 +693,7 @@ impl IndexState {
                         .map(|end| (out.into_entries(), end))
                 }
             };
-            let (entries, end) = loaded.unwrap_or_else(|msg| die!("{}", msg));
+            let (entries, end) = loaded.unwrap_or_else(|err| err.die());
             // C has undefined behaviour if the table does not match.
             if entries.len() != nr {
                 die!("index file corrupt");
