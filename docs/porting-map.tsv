@@ -300,7 +300,7 @@ builtin/log.c	gitcore::builtin::log	ported
 builtin/shortlog.c	gitcore::shortlog, gitcore::builtin::shortlog	ported
 range-diff.c	gitcore::range_diff	partial (show_range_diff waits for parse_git_diff_header of apply.c)
 builtin/write-tree.c	gitcore::builtin::write_tree	ported
-builtin/cat-file.c	gitcore::builtin::cat_file	partial (remote-object-info waits for transport.c)
+builtin/cat-file.c	gitcore::builtin::cat_file	ported
 builtin/hash-object.c	gitcore::builtin::hash_object	ported
 builtin/ls-tree.c	gitcore::builtin::ls_tree	ported
 builtin/mktag.c	gitcore::builtin::mktag	ported
