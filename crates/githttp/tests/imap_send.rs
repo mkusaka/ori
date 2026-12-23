@@ -15,6 +15,7 @@ fn upstream() -> Option<PathBuf> {
     };
     let found = candidates.into_iter().find(|p| p.join("git-imap-send").is_file());
     if found.is_none() {
+        assert!(std::env::var_os("ORI_WORK").is_none(), "ORI_WORK is set, but has no upstream build");
         eprintln!("SKIPPED: no upstream git-imap-send found; set ORI_WORK");
     }
     found
