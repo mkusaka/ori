@@ -10,6 +10,7 @@
 //! more than look at entries take one handle at a time with [`IndexState::ce`].
 
 mod disk;
+mod order;
 
 pub use crate::cache_entry::*;
 pub use disk::{
@@ -17,6 +18,7 @@ pub use disk::{
     set_alternate_index_output,
 };
 
+use self::order::cache_name_stage_compare;
 use crate::advice::Advice;
 use crate::alloc::TreeRef;
 use crate::cache_tree::CacheTree;
@@ -323,7 +325,7 @@ pub fn ce_mode_from_stat(repo: &Repository, ce: Option<&CacheEntry>, mode: u32) 
 
 /// `cmp_cache_name_compare()`
 pub fn cmp_cache_name_compare(a: &CacheEntry, b: &CacheEntry) -> Ordering {
-    a.name().cmp(b.name()).then_with(|| a.stage().cmp(&b.stage()))
+    cache_name_stage_compare(a.name(), a.stage(), b.name(), b.stage())
 }
 
 /// `set_object_name_for_intent_to_add_entry()`
@@ -788,7 +790,7 @@ impl IndexState {
     pub(crate) fn name_stage_pos(&self, name: &[u8], stage: u32, expand_sparse: bool) -> Result<usize, usize> {
         {
             let cache = self.cache.borrow();
-            let found = cache.binary_search_by(|ce| ce.name().cmp(name).then_with(|| ce.stage().cmp(&stage)));
+            let found = cache.binary_search_by(|ce| cache_name_stage_compare(ce.name(), ce.stage(), name, stage));
             let Err(first) = found else { return found };
             // If we are in a sparse-index _and_ the entry before the insertion
             // position is a sparse-directory entry that is an ancestor of

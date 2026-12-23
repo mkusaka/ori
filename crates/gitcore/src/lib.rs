@@ -178,6 +178,8 @@ pub mod procinfo;
 pub mod progress;
 pub mod promisor_remote;
 pub mod prompt;
+#[cfg(kani)]
+mod proofs;
 pub mod protocol;
 pub mod protocol_caps;
 pub mod prune_packed;

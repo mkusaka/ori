@@ -32,6 +32,44 @@ Miri (undefined behaviour in the executions of a test), F = fault injection
 (the process is stopped, or a system call fails, at every step in turn, and the
 repository is then examined).
 
+## Tools
+
+`compat/verify/run.py` runs the proofs, each followed by its negative controls.
+Everything is installed below `$ORI_WORK/tools`, and nothing outside of it is
+used or changed, except for the `rustup` command itself.
+
+| Tool | Version | Compiler | File of the release | SHA-256 |
+|------|---------|----------|---------------------|---------|
+| Kani | 0.69.0 (CBMC 6.11.0) | 1.102.0-beta.1 (`beta-2026-12-22`) | `kani-0.69.0-aarch64-apple-darwin.tar.gz` | `88de8afd40f652852bf5062621d5f0d71a9f2bac3fc70e40a2372ac96ad3eaeb` |
+| `cargo kani` | 0.69.0 | the same | `kani-verifier` on crates.io | `29fd63cf2359e36fcc7ec9fa0c9ff882feb07b8e2b51464df678ff4533fcef1c` |
+| Verus | 0.2026.12.20.7c69201 (Z3 4.16.0) | 1.100.1 | `verus-0.2026.12.20.7c69201-arm64-macos.zip` | `2b4d17369c8e8e19d20455cda8ac057685c0f0735483ea964f99f4c7ba56627c` |
+
+The releases are those of `model-checking/kani` and `verus-lang/verus` on
+GitHub. After the checksums were compared:
+
+```sh
+cd "$ORI_WORK/tools"
+export RUSTUP_HOME=$PWD/rustup CARGO_HOME=$PWD/cargo KANI_HOME=$PWD/kani-home
+mkdir -p kani-home verus
+tar xzf kani-0.69.0-*.tar.gz -C kani-home
+unzip -q verus-*.zip -d verus
+rustup toolchain install --no-self-update --profile minimal \
+    -c rust-src,rustc-dev,llvm-tools beta-2026-12-22
+rustup toolchain install --no-self-update --profile minimal 1.100.1
+cargo +beta-2026-12-22 install --locked --version =0.69.0 kani-verifier
+ln -s "$RUSTUP_HOME"/toolchains/beta-2026-12-22-* kani-home/kani-0.69.0/toolchain
+```
+
+Kani compiles the whole of `gitcore` with `cfg(kani)`; the harnesses are in
+`crates/gitcore/src/proofs.rs`. The functions that report an error or die are
+replaced there: the first by one that returns -1 as documented, the second by a
+panic, so that reaching it fails the proof. Kani turns off the checks of CBMC
+for the arithmetic of C, and checks the operations of Rust itself.
+
+For Verus a function has to be in a source file that does not need the rest of
+the crate. The files in `compat/verify` include it with `#[path]`, and its
+contract is an attribute in the production file that only Verus sees.
+
 ## Trust boundary
 
 These are assumed by every proof and are not repeated in the tables.
@@ -61,10 +99,10 @@ out of bounds, does not overflow, and on success consumes no more than there is.
 
 | ID | Production function | Property | Tool | Status | Bounds | Trust |
 |----|---------------------|----------|------|--------|--------|-------|
-| E01 | `varint.rs` `encode_varint`, `decode_varint` | RT for all `u64`; the returned length is the number of bytes appended | K | unproved | | |
-| E02 | `varint.rs` `decode_varint` | TOTAL; on failure the input is not advanced | K | unproved | | |
-| E03 | `pack_write.rs` `encode_in_pack_object_header`, `packfile.rs` `unpack_object_header_buffer` | RT for types 1 to 7 and all sizes | K | unproved | | |
-| E04 | `packfile.rs` `unpack_object_header_buffer` | TOTAL for a non-empty buffer; a truncated or too large header gives length 0 | K | unproved | | |
+| E01 | `varint.rs` `encode_varint`, `decode_varint` | RT for all `u64`; the returned length is the number of bytes appended | K | proved | all values, with arbitrary bytes after the integer, up to 24 in all; unwinding limit 12, asserted |  |
+| E02 | `varint.rs` `decode_varint` | TOTAL; on failure the input is not advanced | K | proved | all inputs of 0 to 24 bytes, of which at most 10 are consumed; unwinding limit 12, asserted |  |
+| E03 | `pack_write.rs` `encode_in_pack_object_header`, `packfile.rs` `unpack_object_header_buffer` | RT for types 1 to 7 and all sizes | K | partial | shown for sizes below 2^60, with arbitrary bytes after the header, up to 24 in all. It does not hold above: the writer accepts sizes from 2^60 on and the reader refuses each of them (also shown), as the C code does; unwinding limit 12, asserted | `die!` is shown not to be reached |
+| E04 | `packfile.rs` `unpack_object_header_buffer` | TOTAL for a non-empty buffer; a truncated or too large header gives length 0 | K | proved | all inputs of 1 to 24 bytes, of which at most 9 are consumed; unwinding limit 12, asserted | `error!` returns -1 |
 | E05 | `builtin/pack_objects/write.rs` `encode_ofs_delta`, `packfile.rs` `PackedGit::get_delta_base` | RT for all offsets a pack can have | K | unproved | | |
 | E06 | `packfile.rs` `PackedGit::get_delta_base` (offset part) | TOTAL; a returned base lies in the pack and strictly before the delta | K | unproved | | |
 | E07 | `reftable/record.rs` `put_var_int`, `get_var_int` | RT for all `u64`, or `EntryTooBig` and nothing written | K | unproved | | |
@@ -96,7 +134,7 @@ out of bounds, does not overflow, and on success consumes no more than there is.
 
 | ID | Production function | Property | Tool | Status | Bounds | Trust |
 |----|---------------------|----------|------|--------|--------|-------|
-| O01 | `read_cache.rs` `cmp_cache_name_compare`, and the comparison in `IndexState::name_stage_pos` | both are the lexicographic order of (name, stage): total, antisymmetric and transitive, and equal only for equal name and stage | V | unproved | | |
+| O01 | `read_cache.rs` `cmp_cache_name_compare`, and the comparison in `IndexState::name_stage_pos` | both are the lexicographic order of (name, stage): total, antisymmetric and transitive, and equal only for equal name and stage | V | proved | names of any length, all stages | `<[u8] as Ord>::cmp` is lexicographic (T2) |
 | O02 | `read_cache.rs` `IndexState::name_stage_pos` | in a sorted index, `Ok` is the entry asked for, and `Err` the only position that keeps the index sorted | V | unproved | | |
 | O03 | `read_cache.rs` `IndexState::add_entry` | without `ADD_CACHE_JUST_APPEND` a strictly sorted index stays strictly sorted, and no name has both stage 0 and a higher stage | V, K | unproved | | |
 | O04 | `read_cache.rs` `remove_entry_at`, `remove_marked_entries`, `rename_entry_at`, `sort_entries` | the index is strictly sorted afterwards | V, K | unproved | | |
