@@ -448,3 +448,9 @@ builtin/fast-export.c	gitcore::builtin::fast_export	ported
 builtin/fast-import.c	gitcore::builtin::fast_import	ported
 decorate.c	gitcore::decorate	ported
 builtin/am.c	gitcore::builtin::am	ported
+checkout.c	gitcore::checkout	ported
+builtin/checkout.c	gitcore::builtin::checkout	ported
+builtin/reset.c	gitcore::builtin::reset	ported
+add-patch.c	gitcore::add_patch	ported (not compared with upstream completely yet)
+add-interactive.c	gitcore::add_interactive	ported (not compared with upstream completely yet)
+builtin/stash.c	gitcore::builtin::stash	ported (not compared with upstream completely yet)

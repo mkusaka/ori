@@ -20,6 +20,8 @@ pub mod trace;
 pub mod advice;
 
 pub mod abspath;
+pub mod add_interactive;
+pub mod add_patch;
 pub mod alias;
 pub mod alloc;
 pub mod apply;
@@ -38,6 +40,7 @@ pub mod bundle_uri;
 pub mod cache_entry;
 pub mod cache_tree;
 pub mod chdir_notify;
+pub mod checkout;
 pub mod chunk_format;
 pub mod color;
 pub mod column;

@@ -1,0 +1,227 @@
+cd p; printf 'y\ny\ny\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'n\ny\nn\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'a\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'd\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'q\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'y\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'y\na\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'n\nd\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 's\ny\nn\ny\ny\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'j\nj\nk\ny\nJ\nK\ny\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'J\nJ\nJ\nJ\ny\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'g\n2\ny\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'g3\ny\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'g9\ng0\ng\n\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'gx\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf '/thirty\ny\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf '/\nthirty\nn\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf '/nosuch\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf '/[\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf '?\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'p\ny\nP\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'x\n\nyy\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf '' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'u\nn\nu\ny\nu\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'k\nK\ny\nk\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 's\ns\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'Y\nN\nQ\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'm\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'r\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf '>\n<\nq\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'e\ny\nn\n' | git checkout -p -- f; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p -- g; git diff --cached; git diff; git status --short
+cd p; printf 'n\n' | git checkout -p -- g; git diff --cached; git diff; git status --short
+cd p; printf 's\nq\n' | git checkout -p -- g; git diff --cached; git diff; git status --short
+cd p; printf 'j\nk\n/x\ng\nq\n' | git checkout -p -- g; git diff --cached; git diff; git status --short
+cd p; printf 'e\nq\n' | git checkout -p -- g; git diff --cached; git diff; git status --short
+cd p; printf 'y\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\n' | git checkout -p; git diff --cached; git diff; git status --short
+cd p; printf 'n\nn\nn\nn\nn\nn\nn\nn\nn\nn\nn\nn\n' | git checkout -p; git diff --cached; git diff; git status --short
+cd p; printf 'a\na\na\na\na\na\na\na\na\na\na\na\n' | git checkout -p; git diff --cached; git diff; git status --short
+cd p; printf 'd\nd\nd\nd\nd\nd\nd\nd\nd\nd\nd\nd\n' | git checkout -p; git diff --cached; git diff; git status --short
+cd p; printf 'n\nn\nq\n' | git checkout -p; git diff --cached; git diff; git status --short
+cd p; printf 'y\nn\ny\nn\ny\nn\ny\nn\ny\nn\ny\nn\n' | git checkout -p; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p -- mode; git diff --cached; git diff; git status --short
+cd p; printf 'n\n' | git checkout -p -- mode; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p -- gone; git diff --cached; git diff; git status --short
+cd p; printf 'n\n' | git checkout -p -- gone; git diff --cached; git diff; git status --short
+cd p; printf '?\nq\n' | git checkout -p -- gone; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p -- noeol; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p -- bin; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p -- crlf; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p -- 'sp ace'; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p -- ita; git diff --cached; git diff; git status --short
+cd p; printf 'n\n' | git checkout -p -- ita; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p -- e; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p -- nosuch; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p -- new; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\ny\ny\n' | git reset -p -- f; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'n\ny\nn\n' | git reset -p -- f; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'a\n' | git reset -p -- f; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'd\n' | git reset -p -- f; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'q\n' | git reset -p -- f; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\nq\n' | git reset -p -- f; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\na\n' | git reset -p -- f; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'n\nd\n' | git reset -p -- f; git diff --cached; git diff; git status --short
+cd p; git add .; printf 's\ny\nn\ny\ny\n' | git reset -p -- f; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'u\nn\nu\ny\nu\nq\n' | git reset -p -- f; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\n' | git reset -p -- g; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'n\n' | git reset -p -- g; git diff --cached; git diff; git status --short
+cd p; git add .; printf 's\nq\n' | git reset -p -- g; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'j\nk\n/x\ng\nq\n' | git reset -p -- g; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'e\nq\n' | git reset -p -- g; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\n' | git reset -p; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'n\nn\nn\nn\nn\nn\nn\nn\nn\nn\nn\nn\n' | git reset -p; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'a\na\na\na\na\na\na\na\na\na\na\na\n' | git reset -p; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'd\nd\nd\nd\nd\nd\nd\nd\nd\nd\nd\nd\n' | git reset -p; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'n\nn\nq\n' | git reset -p; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\nn\ny\nn\ny\nn\ny\nn\ny\nn\ny\nn\n' | git reset -p; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\n' | git reset -p -- mode; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'n\n' | git reset -p -- mode; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\n' | git reset -p -- gone; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'n\n' | git reset -p -- gone; git diff --cached; git diff; git status --short
+cd p; git add .; printf '?\nq\n' | git reset -p -- gone; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\n' | git reset -p -- noeol; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\n' | git reset -p -- bin; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\n' | git reset -p -- crlf; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\n' | git reset -p -- 'sp ace'; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\n' | git reset -p -- ita; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'n\n' | git reset -p -- ita; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\n' | git reset -p -- e; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\n' | git reset -p -- nosuch; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\n' | git reset -p -- new; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'y\ny\ny\n' | git checkout -p HEAD -- f; git diff --cached; git diff; git status --short
+cd p; printf 'y\ny\ny\n' | git checkout -p HEAD -- f; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'n\ny\nn\n' | git checkout -p HEAD -- f; git diff --cached; git diff; git status --short
+cd p; printf 'n\ny\nn\n' | git checkout -p HEAD -- f; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'a\n' | git checkout -p HEAD -- f; git diff --cached; git diff; git status --short
+cd p; printf 'a\n' | git checkout -p HEAD -- f; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'd\n' | git checkout -p HEAD -- f; git diff --cached; git diff; git status --short
+cd p; printf 'd\n' | git checkout -p HEAD -- f; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 's\ny\nn\ny\ny\n' | git checkout -p HEAD -- f; git diff --cached; git diff; git status --short
+cd p; printf 's\ny\nn\ny\ny\n' | git checkout -p HEAD -- f; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'y\n' | git checkout -p HEAD -- g; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p HEAD -- g; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'n\n' | git checkout -p HEAD -- g; git diff --cached; git diff; git status --short
+cd p; printf 'n\n' | git checkout -p HEAD -- g; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'y\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\n' | git checkout -p HEAD; git diff --cached; git diff; git status --short
+cd p; printf 'y\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\n' | git checkout -p HEAD; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'n\nn\nn\nn\nn\nn\nn\nn\nn\nn\nn\nn\n' | git checkout -p HEAD; git diff --cached; git diff; git status --short
+cd p; printf 'n\nn\nn\nn\nn\nn\nn\nn\nn\nn\nn\nn\n' | git checkout -p HEAD; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'y\n' | git checkout -p HEAD -- mode; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p HEAD -- mode; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'n\n' | git checkout -p HEAD -- mode; git diff --cached; git diff; git status --short
+cd p; printf 'n\n' | git checkout -p HEAD -- mode; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'y\n' | git checkout -p HEAD -- gone; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p HEAD -- gone; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'n\n' | git checkout -p HEAD -- gone; git diff --cached; git diff; git status --short
+cd p; printf 'n\n' | git checkout -p HEAD -- gone; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'y\n' | git checkout -p HEAD -- noeol; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p HEAD -- noeol; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'y\n' | git checkout -p HEAD -- bin; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p HEAD -- bin; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'y\n' | git checkout -p HEAD -- crlf; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p HEAD -- crlf; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'y\n' | git checkout -p HEAD -- 'sp ace'; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p HEAD -- 'sp ace'; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'y\n' | git checkout -p HEAD -- ita; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p HEAD -- ita; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'n\n' | git checkout -p HEAD -- ita; git diff --cached; git diff; git status --short
+cd p; printf 'n\n' | git checkout -p HEAD -- ita; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'y\n' | git checkout -p HEAD -- e; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p HEAD -- e; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'y\n' | git checkout -p HEAD -- nosuch; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p HEAD -- nosuch; git diff --cached; git diff; git status --short
+cd p; git add f g gone; printf 'y\n' | git checkout -p HEAD -- new; git diff --cached; git diff; git status --short
+cd p; printf 'y\n' | git checkout -p HEAD -- new; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; seq 2 41 >f; printf 'y\nn\ny\n' | git checkout -p @ -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p --staged -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p -SW -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p -s HEAD -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; seq 2 41 >f; printf 'y\nn\ny\n' | git checkout -p one -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; seq 2 41 >f; printf 'y\nn\ny\n' | git reset -p one -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; seq 2 41 >f; printf 'y\nn\ny\n' | git reset -p HEAD^{tree} -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p -s one --staged -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; seq 2 41 >f; printf 'y\nn\ny\n' | git checkout -p one^{tree} -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; seq 2 41 >f; printf 'y\nn\ny\n' | git checkout -p nosuch -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; seq 2 41 >f; printf 'y\nn\ny\n' | git reset -p nosuch -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p -s nosuch -- f; git diff --cached; git diff; git status --short
+cd p; printf 'y\nn\ny\nn\ny\nn\n' | git checkout -p -U0 -- f g; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\nn\ny\nn\ny\nn\n' | git reset -p -U0 -- f g; git diff --cached; git diff; git status --short
+cd p; printf 'y\nn\ny\nn\ny\nn\n' | git restore -p -U0 -- f g; git diff --cached; git diff; git status --short
+cd p; printf 'y\nn\ny\nn\ny\nn\n' | git checkout -p -U1 -- f g; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\nn\ny\nn\ny\nn\n' | git reset -p -U1 -- f g; git diff --cached; git diff; git status --short
+cd p; printf 'y\nn\ny\nn\ny\nn\n' | git restore -p -U1 -- f g; git diff --cached; git diff; git status --short
+cd p; printf 'y\nn\ny\nn\ny\nn\n' | git checkout -p -U10 -- f g; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\nn\ny\nn\ny\nn\n' | git reset -p -U10 -- f g; git diff --cached; git diff; git status --short
+cd p; printf 'y\nn\ny\nn\ny\nn\n' | git restore -p -U10 -- f g; git diff --cached; git diff; git status --short
+cd p; printf 'y\nn\ny\nn\ny\nn\n' | git checkout -p --inter-hunk-context=20 -- f g; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\nn\ny\nn\ny\nn\n' | git reset -p --inter-hunk-context=20 -- f g; git diff --cached; git diff; git status --short
+cd p; printf 'y\nn\ny\nn\ny\nn\n' | git restore -p --inter-hunk-context=20 -- f g; git diff --cached; git diff; git status --short
+cd p; printf 'y\nn\ny\nn\ny\nn\n' | git checkout -p -U0 --inter-hunk-context=3 -- f g; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\nn\ny\nn\ny\nn\n' | git reset -p -U0 --inter-hunk-context=3 -- f g; git diff --cached; git diff; git status --short
+cd p; printf 'y\nn\ny\nn\ny\nn\n' | git restore -p -U0 --inter-hunk-context=3 -- f g; git diff --cached; git diff; git status --short
+cd p; printf 'y\nn\ny\nn\ny\nn\n' | git checkout -p --no-auto-advance -- f g; git diff --cached; git diff; git status --short
+cd p; git add .; printf 'y\nn\ny\nn\ny\nn\n' | git reset -p --no-auto-advance -- f g; git diff --cached; git diff; git status --short
+cd p; printf 'y\nn\ny\nn\ny\nn\n' | git restore -p --no-auto-advance -- f g; git diff --cached; git diff; git status --short
+cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c color.ui=always checkout -p -- f; git diff --no-color
+cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c color.ui=always checkout -p -- f; git diff --no-color
+cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c color.interactive=always checkout -p -- f; git diff --no-color
+cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c color.interactive=always checkout -p -- f; git diff --no-color
+cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c color.interactive=always -c color.interactive.prompt=red -c color.interactive.help=blue -c color.interactive.error=yellow -c color.diff.frag=green -c color.diff=always checkout -p -- f; git diff --no-color
+cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c color.interactive=always -c color.interactive.prompt=red -c color.interactive.help=blue -c color.interactive.error=yellow -c color.diff.frag=green -c color.diff=always checkout -p -- f; git diff --no-color
+cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c color.diff=always checkout -p -- f; git diff --no-color
+cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c color.diff=always checkout -p -- f; git diff --no-color
+cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c interactive.singleKey=true checkout -p -- f; git diff --no-color
+cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c interactive.singleKey=true checkout -p -- f; git diff --no-color
+cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c interactive.diffFilter=cat checkout -p -- f; git diff --no-color
+cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c interactive.diffFilter=cat checkout -p -- f; git diff --no-color
+cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c interactive.diffFilter='sed 1d' -c color.ui=always checkout -p -- f; git diff --no-color
+cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c interactive.diffFilter='sed 1d' -c color.ui=always checkout -p -- f; git diff --no-color
+cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c interactive.diffFilter=false -c color.ui=always checkout -p -- f; git diff --no-color
+cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c interactive.diffFilter=false -c color.ui=always checkout -p -- f; git diff --no-color
+cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c interactive.diffFilter='sed s/^/x/' -c color.ui=always checkout -p -- f; git diff --no-color
+cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c interactive.diffFilter='sed s/^/x/' -c color.ui=always checkout -p -- f; git diff --no-color
+cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c diff.context=0 checkout -p -- f; git diff --no-color
+cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c diff.context=0 checkout -p -- f; git diff --no-color
+cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c diff.interHunkContext=30 checkout -p -- f; git diff --no-color
+cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c diff.interHunkContext=30 checkout -p -- f; git diff --no-color
+cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c diff.context=-1 checkout -p -- f; git diff --no-color
+cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c diff.context=-1 checkout -p -- f; git diff --no-color
+cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c diff.algorithm=patience checkout -p -- f; git diff --no-color
+cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c diff.algorithm=patience checkout -p -- f; git diff --no-color
+cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c diff.noprefix=true checkout -p -- f; git diff --no-color
+cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c diff.noprefix=true checkout -p -- f; git diff --no-color
+cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c diff.mnemonicPrefix=true checkout -p -- f; git diff --no-color
+cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c diff.mnemonicPrefix=true checkout -p -- f; git diff --no-color
+cd p; printf 's\ny\nn\n?\np\ny\ny\n' | git -c core.commentChar=% checkout -p -- f; git diff --no-color
+cd p; printf '/x\nz\ng5\ng2\ny\nq\n' | git -c core.commentChar=% checkout -p -- f; git diff --no-color
+cd p; printf '#!/bin/sh\n' >../ed; echo 'cat "$1"' >>../ed; chmod +x ../ed; printf 'e\nn\nq\n' | GIT_EDITOR=../ed git checkout -p -- f; git diff --cached; git diff
+cd p; printf '#!/bin/sh\n' >../ed; echo 'sed -i.bak "s/^+three/+drei/" "$1"' >>../ed; chmod +x ../ed; printf 'e\nq\n' | GIT_EDITOR=../ed git checkout -p -- f; git diff --cached; git diff
+cd p; git add .; printf '#!/bin/sh\n' >../ed; echo 'sed -i.bak "s/^+/+x/" "$1"' >>../ed; chmod +x ../ed; printf 'e\nq\n' | GIT_EDITOR=../ed git reset -p -- g; git diff --cached; git diff
+cd p; printf '#!/bin/sh\n' >../ed; echo 'sed -i.bak "s/^-3/ 3/" "$1"' >>../ed; chmod +x ../ed; printf 'e\nn\nq\n' | GIT_EDITOR=../ed git checkout -p -- g; git diff --cached; git diff
+cd p; printf '#!/bin/sh\n' >../ed; echo 'sed -i.bak "s/^ /-/" "$1"' >>../ed; chmod +x ../ed; printf 'e\nq\n' | GIT_EDITOR=../ed git checkout -p -- g; git diff --cached; git diff
+cd p; printf '#!/bin/sh\n' >../ed; echo 'sed -i.bak "s/^ /-b/" "$1"' >>../ed; chmod +x ../ed; printf 'e\ny\nq\nn\n' | GIT_EDITOR=../ed git checkout -p -- g; git diff --cached; git diff
+cd p; printf '#!/bin/sh\n' >../ed; echo 'sed -i.bak "s/^ /-b/" "$1"' >>../ed; chmod +x ../ed; printf 'e\nn\nq\n' | GIT_EDITOR=../ed git checkout -p -- g; git diff --cached; git diff
+cd p; printf '#!/bin/sh\n' >../ed; echo ': >"$1"' >>../ed; chmod +x ../ed; printf 'e\nq\n' | GIT_EDITOR=../ed git checkout -p -- g; git diff --cached; git diff
+cd p; printf '#!/bin/sh\n' >../ed; echo 'exit 1' >>../ed; chmod +x ../ed; printf 'e\nq\n' | GIT_EDITOR=../ed git checkout -p -- g; git diff --cached; git diff
+cd p; printf '#!/bin/sh\n' >../ed; echo 'sed -i.bak "/^@@/d" "$1"' >>../ed; chmod +x ../ed; printf 'e\nq\n' | GIT_EDITOR=../ed git checkout -p -- f; git diff --cached; git diff
+cd ../merge; git checkout -p
+cd ../merge; git reset -p
+cd ../merge; printf 'y\ny\n' | git checkout -p HEAD; git status --short
+cd ../unborn; printf 'y\n' | git reset -p; git ls-files -s
+cd ../unborn; echo d >u; printf 'y\n' | git checkout -p; git status --short
+git checkout -p
+git reset -p
+git checkout -p side a file </dev/null
+printf 'y\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\n' | git checkout -p side; git status --short
+printf 'y\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\n' | git reset -p side; git status --short
+printf 'y\ny\n' | git checkout -p main...side -- file; git status --short
+cd ../cone; echo d >a; printf 'y\n' | git checkout -p; git ls-files --sparse -t
+cd ../cone; echo d >a; git add a; printf 'y\n' | git reset -p; git ls-files --sparse -t
+cd ../super; printf 'y\n' | git checkout -p sub1; git status --short
+cd ../super; git -C sub checkout -q s1; printf 'y\n' | git checkout -p; git status --short
+cd p; mkdir d; cd d; printf 'y\nn\n' | git checkout -p -- ../f; git diff
+cd p; touch .git/index.lock; printf 'y\n' | git checkout -p -- g; git diff g
+cd p; git add g; touch .git/index.lock; printf 'y\n' | git reset -p -- g

@@ -1,0 +1,37 @@
+export GIT_AUTHOR_DATE='1112911993 +0000' GIT_COMMITTER_DATE='1112911993 +0000'
+# Few files: every run copies all of this.
+mkdir -p ../tpl/hooks ../tpl/info; export GIT_TEMPLATE_DIR="$PWD/../tpl"
+git init -q -b main .
+mkdir -p dir/sub sparse/in sparse/out
+seq 1 20 >file; echo a >a; echo 1 >dir/one; echo 2 >dir/sub/two; echo i >sparse/in/f; echo o >sparse/out/f
+printf 'crlf\r\n' >crlf.txt; printf 'lf\n' >lf.txt; printf 'lf.txt text eol=crlf\ncrlf.txt -text\n*.id ident\n' >.gitattributes; echo '$Id$' >x.id
+ln -s a link; echo run >run; chmod +x run; echo df >df; echo '*.o' >.gitignore; echo o >o.o
+git add .; git commit -q -m base; git tag base
+sed 's/^5$/five ours/' file >t; mv t file; echo M >a; git add -A; git commit -q -m 'main change'
+git checkout -q -b side base
+sed 's/^5$/five theirs/;s/^15$/fifteen/' file >t; mv t file; echo new >new; git rm -q -f dir/one link run; ln -s dir link; mkdir run; echo r >run/r
+rm df; mkdir df; echo f >df/f; echo '$Id$ side' >x.id; git add -A; git commit -q -m 'side change'
+git checkout -q --orphan alone; git rm -rfq . ; echo alone >alone; git add alone; git commit -q -m alone
+git checkout -q main
+git branch topic; git tag -a -m annotated anno side
+git config remote.origin.url ../nowhere; git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+git update-ref refs/remotes/origin/only side; git update-ref refs/remotes/origin/main main; git update-ref refs/remotes/origin/topic side
+git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+git branch side-up; git config branch.side-up.remote origin; git config branch.side-up.merge refs/heads/only
+git repack -adq
+# conflicts in the index only
+cp -Rp . ../merge
+cd ../merge; git update-index -q --refresh
+O=$(git rev-parse base:file) A=$(git rev-parse main:file) B=$(git rev-parse side:file) T=$(git rev-parse side:new)
+printf '0 %s 0\tfile\n100644 %s 1\tfile\n100644 %s 2\tfile\n100644 %s 3\tfile\n' $O $O $A $B | git update-index --index-info
+printf '100644 %s 3\ttheirs-only\n' $T | git update-index --index-info
+printf '100644 %s 1\tours-gone\n100644 %s 3\tours-gone\n' $T $T | git update-index --index-info
+echo mess >file
+cd ..
+git init -q -b main unborn; cd unborn; echo u >u; git add u; cd ..
+cp -Rp repo sparse; cd sparse; git update-index -q --refresh; git sparse-checkout set --no-cone '/*' '!/sparse/out/' 2>/dev/null; cd ..
+cp -Rp repo cone; cd cone; git update-index -q --refresh; git sparse-checkout set --cone --sparse-index sparse/in 2>/dev/null; cd ..
+git init -q sub; git -C sub commit -q --allow-empty -m s1; git -C sub tag s1; echo 2 >sub/f; git -C sub add f; git -C sub commit -q -m s2
+git init -q -b main super; cd super; echo s >s; git add s; git commit -q -m none; git tag none
+git -c protocol.file.allow=always submodule --quiet add ../sub sub 2>/dev/null; git -C sub checkout -q s1; git add sub; git commit -q -m sub1; git tag sub1
+git -C sub checkout -q main 2>/dev/null || git -C sub checkout -q master 2>/dev/null; git add sub; git commit -q -m sub2; git tag sub2
