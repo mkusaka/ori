@@ -281,7 +281,7 @@ pub fn abort_on_panic() {
     std::panic::set_hook(Box::new(move |info| {
         default(info);
         note_unported(format!("panic: {}", info.to_string().replace('\n', " ")).as_bytes());
-        std::process::abort();
+        stdio::abort();
     }));
 }
 
@@ -473,7 +473,7 @@ pub fn bug_fl(file: &str, line: u32, fmt: &str, args: fmt::Arguments<'_>) -> ! {
     let msg = render(args);
     freport(2, &format!("BUG: {file}:{line}: "), &msg);
     if IN_BUG.swap(true, Ordering::Relaxed) {
-        std::process::abort();
+        stdio::abort();
     }
     set_fmt(fmt);
     trace_error(&msg);
@@ -481,7 +481,7 @@ pub fn bug_fl(file: &str, line: u32, fmt: &str, args: fmt::Arguments<'_>) -> ! {
         0 => {}
         code => stdio::exit(code),
     }
-    std::process::abort()
+    stdio::abort()
 }
 
 /// `BUG_if_bug()`: abort if [`bug!`] was called since the last check.

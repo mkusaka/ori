@@ -13,7 +13,7 @@ use crate::environment::git_default_config;
 use crate::hash::ObjectId;
 use crate::hex::parse_oid_hex;
 use crate::object::{ObjectType, S_IFDIR, S_IFGITLINK, S_IFLNK, S_IFMT, S_IFREG, s_isdir, s_isgitlink};
-use crate::oidset::{self, OidMap, OidSet};
+use crate::oidset::{self, KhOidMap, OidSet};
 use crate::packfile::is_promisor_object;
 use crate::parse::git_parse_size_t;
 use crate::path::{
@@ -157,7 +157,7 @@ pub struct FsckOptions {
     pub gitattributes_found: OidSet,
     pub gitattributes_done: OidSet,
     /// Human-readable names for each object, if enabled.
-    object_names: Option<OidMap<Vec<u8>>>,
+    object_names: Option<KhOidMap<Vec<u8>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -280,7 +280,7 @@ impl FsckOptions {
     /// are extended while walking trees etc. The first name is kept.
     pub fn put_object_name(&mut self, oid: &ObjectId, name: impl FnOnce() -> Vec<u8>) {
         if let Some(names) = &mut self.object_names {
-            names.entry(*oid).or_insert_with(name);
+            names.get_or_insert_with(*oid, name);
         }
     }
 

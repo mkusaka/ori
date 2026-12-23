@@ -5,8 +5,9 @@ use crate::alloc::{CommitRef, ObjectRef};
 use crate::commit::list_iter;
 use crate::config::{config_error_nonbool, git_config_string, repo_config};
 use crate::hash::ObjectId;
+use crate::khash::Khash;
 use crate::object::{ObjectType, s_isgitlink};
-use crate::oidset::OidMap;
+use crate::oidset::KhOidMap;
 use crate::pack_bitmap::NEEDS_BITMAP;
 use crate::pack_objects::PackingData;
 use crate::progress::start_progress;
@@ -17,7 +18,6 @@ use crate::tree::lookup_tree;
 use crate::tree_walk::TreeDesc;
 use crate::usage::b;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// `struct island_bitmap`; copied when a shared one is changed.
@@ -30,7 +30,7 @@ fn island_bitmap_is_subset(this: &IslandBitmap, superset: &IslandBitmap) -> bool
 /// Without this, everything goes together. The threads that search for deltas
 /// share it.
 pub struct DeltaIslands {
-    marks: OidMap<IslandBitmap>,
+    marks: KhOidMap<IslandBitmap>,
     bitmap_size: usize,
     counter: usize,
     counter_core: usize,
@@ -74,15 +74,15 @@ impl DeltaIslands {
     }
 
     fn mark_object(&mut self, obj: ObjectRef) {
-        let marks = self.marks.entry(obj.oid).or_insert_with(|| Arc::new(vec![0; self.bitmap_size]));
+        let marks = self.marks.get_or_insert_with(obj.oid, || Arc::new(vec![0; self.bitmap_size]));
         Arc::make_mut(marks)[self.counter / 32] |= 1 << (self.counter % 32);
     }
 
     fn set_island_marks(&mut self, obj: ObjectRef, marks: &IslandBitmap) {
-        self.marks
-            .entry(obj.oid)
-            .and_modify(|b| Arc::make_mut(b).iter_mut().zip(marks.iter()).for_each(|(b, marks)| *b |= marks))
-            .or_insert_with(|| marks.clone());
+        match self.marks.get_mut(&obj.oid) {
+            Some(b) => Arc::make_mut(b).iter_mut().zip(marks.iter()).for_each(|(b, marks)| *b |= marks),
+            None => _ = self.marks.insert(obj.oid, marks.clone()),
+        }
     }
 
     fn mark_remote_island_1(&mut self, r: &'static Repository, rl: &RemoteIsland, is_core_island: bool) {
@@ -147,7 +147,7 @@ impl DeltaIslands {
 
     fn deduplicate_islands(
         &mut self,
-        islands: &BTreeMap<Vec<u8>, RemoteIsland>,
+        islands: &Khash<Vec<u8>, RemoteIsland>,
         core: Option<&[u8]>,
         r: &'static Repository,
     ) {
@@ -183,14 +183,14 @@ impl DeltaIslands {
             _ => 0,
         });
 
-        let mut remote_islands = BTreeMap::new();
+        let mut remote_islands = Khash::new();
         get_main_ref_store(r).for_each_ref(&mut |reference| {
             find_island_for_ref(&rx, reference, &mut remote_islands);
             0
         });
 
         let mut islands = DeltaIslands {
-            marks: OidMap::default(),
+            marks: KhOidMap::default(),
             bitmap_size: 0,
             counter: 0,
             counter_core: 0,
@@ -230,7 +230,7 @@ impl DeltaIslands {
     }
 }
 
-fn find_island_for_ref(rx: &[Regex], reference: &Reference<'_>, remote_islands: &mut BTreeMap<Vec<u8>, RemoteIsland>) {
+fn find_island_for_ref(rx: &[Regex], reference: &Reference<'_>, remote_islands: &mut Khash<Vec<u8>, RemoteIsland>) {
     // We should advertise 'matches.len() - 2' as the max,
     // so we can diagnose below a config with more capture groups
     // than we support.
@@ -251,7 +251,7 @@ fn find_island_for_ref(rx: &[Regex], reference: &Reference<'_>, remote_islands: 
         island_name.extend_from_slice(&reference.name[m.start..m.end]);
     }
 
-    let rl = remote_islands.entry(island_name).or_default();
+    let rl = remote_islands.get_or_insert_with(island_name, RemoteIsland::default);
     rl.oids.push(reference.oid);
     let sha_core = u64::from_ne_bytes(reference.oid.raw()[..8].try_into().expect("a name has more than eight bytes"));
     rl.hash = rl.hash.wrapping_add(sha_core);

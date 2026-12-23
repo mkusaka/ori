@@ -1751,7 +1751,7 @@ impl Fetch {
         if options.negotiation_restrict_tips.is_none() {
             die!("{} needs one or more {}", "--negotiate-only", "--negotiation-restrict=*");
         }
-        options.acked_commits = Some(Vec::new());
+        options.acked_commits = Some(OidSet::default());
         if !self.server_options.borrow().is_empty() {
             transport.server_options = Some(self.server_options.borrow().clone());
         }

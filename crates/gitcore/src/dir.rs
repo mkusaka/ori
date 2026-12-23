@@ -13,6 +13,7 @@ use crate::cstdlib::{at, c_str};
 use crate::ctype::{is_glob_special, isdigit, isspace};
 use crate::environment::{fspathcmp, fspatheq, fspathncmp};
 use crate::hash::ObjectId;
+use crate::hashmap::{HashMap, memihash, strhash};
 use crate::object::ObjectType;
 use crate::path::{relative_path, repo_git_path, safe_create_leading_directories};
 use crate::pathspec::{
@@ -33,7 +34,6 @@ use crate::usage::{b, errno};
 use crate::utf8::skip_utf8_bom;
 use crate::wildmatch::{WM_CASEFOLD, WM_PATHNAME, wildmatch};
 use crate::wrapper::*;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 /// The maximum size of a pattern/exclude file. If the file exceeds this size
@@ -554,30 +554,32 @@ pub struct PathPattern {
 /// A set of directories of cone mode patterns, as "/dir/subdir". The same one
 /// can be added multiple times.
 #[derive(Default, Debug)]
-pub struct ConeSet(HashMap<Vec<u8>, Vec<Vec<u8>>>);
+pub struct ConeSet(HashMap<Vec<u8>>);
 
 impl ConeSet {
-    fn key(path: &[u8]) -> Vec<u8> {
-        if the_repository().ignore_case() { path.to_ascii_lowercase() } else { path.to_vec() }
+    /// `fspathhash()`
+    fn hash(path: &[u8]) -> u32 {
+        if the_repository().ignore_case() { memihash(path) } else { strhash(path) }
+    }
+
+    fn find(&self, path: &[u8]) -> Option<u32> {
+        let icase = the_repository().ignore_case();
+        self.0.find(ConeSet::hash(path), |_, p| if icase { p.eq_ignore_ascii_case(path) } else { p == path })
     }
 
     pub fn add(&mut self, path: Vec<u8>) {
-        self.0.entry(ConeSet::key(&path)).or_default().push(path);
+        self.0.add(ConeSet::hash(&path), path);
     }
 
     fn remove(&mut self, path: &[u8]) {
-        let key = ConeSet::key(path);
-        if let Some(paths) = self.0.get_mut(&key) {
-            paths.pop();
-            if paths.is_empty() {
-                self.0.remove(&key);
-            }
+        if let Some(id) = self.find(path) {
+            self.0.remove(id);
         }
     }
 
     /// `hashmap_contains_path()`
     pub fn contains(&self, path: &[u8]) -> bool {
-        self.0.contains_key(&ConeSet::key(path))
+        self.find(path).is_some()
     }
 
     /// `hashmap_contains_parent()`: whether it has a directory that leads to
@@ -598,7 +600,7 @@ impl ConeSet {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
-        self.0.values().flatten().map(Vec::as_slice)
+        self.0.iter().map(|(_, path)| &path[..])
     }
 
     pub fn is_empty(&self) -> bool {

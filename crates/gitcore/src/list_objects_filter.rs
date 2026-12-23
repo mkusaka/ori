@@ -7,11 +7,11 @@ use crate::list_objects_filter_options::{ListObjectsFilterChoice, ListObjectsFil
 use crate::object::ObjectType;
 use crate::object_name::{GET_OID_BLOB, repo_get_oid_with_flags};
 use crate::odb::{OBJECT_INFO_SKIP_FETCH_OBJECT, ObjectInfo, WANT_SIZE, WANT_TYPE};
-use crate::oidset::{OidMap, OidSet};
+use crate::oidmap::OidMap;
+use crate::oidset::OidSet;
 use crate::repository::{Repository, the_repository};
 use crate::revision::NOT_USER_GIVEN;
 use crate::usage::b;
-use std::collections::hash_map::Entry;
 
 // During list-object traversal we allow certain objects to be
 // filtered (omitted) from the result.  The active filter uses
@@ -140,7 +140,7 @@ fn filter_sparse_oid(name: &[u8]) -> FilterKind {
 
 impl Filter {
     /// `list_objects_filter__init()`: `None` if nothing is to be filtered.
-    /// `omits` collects the objects that the filter excludes, for
+    /// `omits` receives the objects that the filter excludes, for
     /// [`Filter::finish`].
     pub fn new(options: &ListObjectsFilterOptions, omits: Option<OidSet>) -> Option<Filter> {
         let kind = match &options.choice {
@@ -153,8 +153,8 @@ impl Filter {
             ListObjectsFilterChoice::SparseOid(name) => filter_sparse_oid(name),
             ListObjectsFilterChoice::ObjectType(ty) => FilterKind::ObjectType(*ty),
             ListObjectsFilterChoice::Combine(subs) => {
-                let sub_omits = || omits.as_ref().map(|_| OidSet::default());
-                let filters = subs.iter().map(|sub| Filter::new(sub, sub_omits()).map(Box::new));
+                let filters =
+                    subs.iter().map(|sub| Filter::new(sub, omits.as_ref().map(|_| OidSet::default())).map(Box::new));
                 FilterKind::Combine(filters.map(|filter| Subfilter { filter, ..Default::default() }).collect())
             }
             ListObjectsFilterChoice::Auto => {
@@ -172,8 +172,15 @@ impl Filter {
     pub fn finish(self) -> OidSet {
         let mut omits = self.omits.unwrap_or_default();
         if let FilterKind::Combine(subs) = self.kind {
-            for filter in subs.into_iter().filter_map(|sub| sub.filter) {
-                omits.extend(filter.finish().iter().copied());
+            let mut filters: Vec<_> = subs.into_iter().filter_map(|sub| sub.filter).collect();
+            for sub_omits in filters.iter_mut().filter_map(|filter| filter.omits.as_mut()) {
+                omits.extend(std::mem::take(sub_omits).iter().copied());
+            }
+            for filter in filters {
+                // As in C, only now a combined filter in this one unites its sets.
+                if !filter.finish().is_empty() {
+                    BUG!("expected oidset to be cleared already");
+                }
             }
         }
         omits
@@ -220,10 +227,11 @@ impl Filter {
             }
             Situation::BeginTree => {
                 *current_depth += 1;
-                match seen_at_depth.entry(obj.oid) {
-                    Entry::Occupied(seen) if depth >= *seen.get() => return LOFR_SKIP_TREE,
-                    seen => seen.insert_entry(depth),
-                };
+                match seen_at_depth.get_mut(&obj.oid) {
+                    Some(seen) if depth >= *seen => return LOFR_SKIP_TREE,
+                    Some(seen) => *seen = depth,
+                    None => _ = seen_at_depth.put(obj.oid, depth),
+                }
                 let been_omitted = update_omits();
                 if include_it {
                     LOFR_DO_SHOW

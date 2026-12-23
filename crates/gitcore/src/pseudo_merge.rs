@@ -18,6 +18,7 @@ use crate::refs::get_main_ref_store;
 use crate::regex::Regex;
 use crate::repository::Repository;
 use crate::string_list::StringList;
+use crate::strmap::StrMap;
 use crate::usage::b;
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
@@ -34,62 +35,14 @@ struct PseudoMergeMatches {
     unstable: Vec<CommitRef>,
 }
 
-/// The `struct strmap` from the captured text to its matches. The order of the
-/// pseudo-merges in the file is the one in which C walks this table.
-struct MatchesMap {
-    /// The first entry of the chain in C is the last one here.
-    buckets: Vec<Vec<(Vec<u8>, PseudoMergeMatches)>>,
-    nr: usize,
-}
-
-/// hashmap.c: `strhash()`
-fn strhash(s: &[u8]) -> u32 {
-    s.iter().fold(0x811c_9dc5, |hash, &c| hash.wrapping_mul(0x0100_0193) ^ u32::from(c))
-}
-
-impl MatchesMap {
-    fn new() -> MatchesMap {
-        MatchesMap { buckets: std::iter::repeat_with(Vec::new).take(64).collect(), nr: 0 }
-    }
-
-    fn bucket(&self, name: &[u8]) -> usize {
-        strhash(name) as usize & (self.buckets.len() - 1)
-    }
-
-    fn get_or_insert(&mut self, name: Vec<u8>) -> &mut PseudoMergeMatches {
-        let mut bucket = self.bucket(&name);
-        let at = match self.buckets[bucket].iter().position(|(n, _)| *n == name) {
-            Some(at) => at,
-            None => {
-                self.buckets[bucket].push((name.clone(), PseudoMergeMatches::default()));
-                self.nr += 1;
-                if self.nr > self.buckets.len() * 80 / 100 {
-                    let size = self.buckets.len() * 4;
-                    let old =
-                        std::mem::replace(&mut self.buckets, std::iter::repeat_with(Vec::new).take(size).collect());
-                    for entry in old.into_iter().flat_map(|chain| chain.into_iter().rev()) {
-                        let to = self.bucket(&entry.0);
-                        self.buckets[to].push(entry);
-                    }
-                    bucket = self.bucket(&name);
-                }
-                self.buckets[bucket].iter().position(|(n, _)| *n == name).expect("the entry has been added")
-            }
-        };
-        &mut self.buckets[bucket][at].1
-    }
-
-    fn into_values(self) -> impl Iterator<Item = PseudoMergeMatches> {
-        self.buckets.into_iter().flat_map(|chain| chain.into_iter().rev()).map(|(_, matches)| matches)
-    }
-}
-
 /// `struct pseudo_merge_group`; see git-config(1) for the parameters.
 pub struct PseudoMergeGroup {
     pattern: Option<Regex>,
     /// Whether the pattern has groups (`re_nsub`).
     captures: bool,
-    matches: MatchesMap,
+    /// By the captured text. The order of the pseudo-merges in the file is the one
+    /// in which C walks this table.
+    matches: StrMap<PseudoMergeMatches>,
     decay: f64,
     max_merges: i32,
     sample_rate: f64,
@@ -104,7 +57,7 @@ impl Default for PseudoMergeGroup {
         PseudoMergeGroup {
             pattern: None,
             captures: false,
-            matches: MatchesMap::new(),
+            matches: StrMap::new(),
             decay: DEFAULT_PSEUDO_MERGE_DECAY,
             max_merges: DEFAULT_PSEUDO_MERGE_MAX_MERGES,
             sample_rate: DEFAULT_PSEUDO_MERGE_SAMPLE_RATE,
@@ -309,7 +262,7 @@ fn find_pseudo_merge_group_for_ref(
             }
             group_name.extend_from_slice(&name[m.start..m.end]);
         }
-        let matches = group.matches.get_or_insert(group_name);
+        let matches = group.matches.get_or_insert_with(&group_name, PseudoMergeMatches::default);
         if c.date() <= group.stable_threshold {
             matches.stable.push(c);
         } else if c.date() <= group.threshold && !has_bitmap {
@@ -329,7 +282,7 @@ fn select_pseudo_merges_1(writer: &mut BitmapWriter, group: &PseudoMergeGroup, m
         merge.object.set_flags(BITMAP_PSEUDO_MERGE);
         let mut p = merge.parents_cell();
         for c in commits {
-            writer.pseudo_merge_commits.entry(c.object.oid).or_default().push(writer.pseudo_merges_nr);
+            writer.pseudo_merge_commits.get_or_insert_with(c.object.oid, Vec::new).push(writer.pseudo_merges_nr);
             p = list_append(c, p);
         }
         if merge.parents().is_some() {
@@ -382,7 +335,7 @@ pub fn select_pseudo_merges(writer: &mut BitmapWriter, to_pack: &PackingData) {
 
     for (i, item) in (1..).zip(&mut groups.items) {
         let group = item.util.as_mut().expect("each item has a group");
-        for mut matches in std::mem::replace(&mut group.matches, MatchesMap::new()).into_values() {
+        for mut matches in std::mem::take(&mut group.matches).into_values() {
             matches.stable.sort_by_key(|c| c.date());
             matches.unstable.sort_by_key(|c| c.date());
             select_pseudo_merges_1(writer, group, &matches);

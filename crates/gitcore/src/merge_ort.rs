@@ -51,7 +51,7 @@ use crate::refs::{ActionOnErr, REF_NO_DEREF, get_main_ref_store};
 use crate::repository::Repository;
 use crate::revision::{RevInfo, reset_revision_walk, setup_revisions};
 use crate::string_list::StringList;
-use crate::strmap::StrMap;
+use crate::strmap::{StrMap, StrSet};
 use crate::trace2;
 use crate::tree::{base_name_compare, lookup_tree, parse_tree_indirect};
 use crate::tree_walk::{TraverseInfo, TreeDesc, fill_tree_descriptor, make_traverse_path, traverse_trees};
@@ -94,7 +94,7 @@ pub struct MergeResult {
     /// This is a map of pathnames to a string_list. It contains various
     /// warning/conflict/notice messages (possibly multiple per path)
     /// that callers may want to use.
-    pub path_messages: Option<Rc<HashMap<Vec<u8>, StringList>>>,
+    pub path_messages: Option<Rc<StrMap<StringList>>>,
 
     /// Additional metadata used by [`merge_switch_to_result`] or future calls
     /// to `merge_incore_*`.  Includes data needed to update the index (if
@@ -304,7 +304,7 @@ struct RenameInfo {
     /// for subsequent commits, though we will have to do some extra
     /// checking to see whether such paths become relevant for rename
     /// detection when cherry-picking/rebasing subsequent commits.
-    cached_irrelevant: [HashSet<Vec<u8>>; 3],
+    cached_irrelevant: [StrSet; 3],
 
     /// optimization flag for "restarting" the merge
     ///
@@ -383,7 +383,7 @@ struct Internal {
     /// Note that for each path,
     /// it only stores the logical conflicts for which that path is the
     /// primary path; the path might be part of additional conflicts.
-    conflicts: Rc<HashMap<Vec<u8>, StringList>>,
+    conflicts: Rc<StrMap<StringList>>,
     /// What each of the messages in `conflicts` is about.
     logical_conflicts: HashMap<Vec<u8>, Vec<LogicalConflictInfo>>,
 
@@ -610,7 +610,7 @@ fn reinit_internal_opts(opti: &mut Internal) {
         {
             renames.cached_target_names[i].clear();
             renames.cached_pairs[i].partial_clear();
-            renames.cached_irrelevant[i].clear();
+            renames.cached_irrelevant[i].partial_clear();
             renames.dir_rename_count[i].partial_clear();
         }
         let deferred = &mut renames.deferred[i];
@@ -678,7 +678,7 @@ impl Merge<'_> {
             buf = header;
         }
         let info = LogicalConflictInfo { type_, paths: paths.iter().map(|p| p.to_vec()).collect() };
-        Rc::make_mut(&mut self.p.conflicts).entry(paths[0].to_vec()).or_default().append(buf);
+        Rc::make_mut(&mut self.p.conflicts).get_or_insert_with(paths[0], StringList::default).append(buf);
         self.p.logical_conflicts.entry(paths[0].to_vec()).or_default().push(info);
     }
 
@@ -2470,7 +2470,7 @@ impl RenameInfo {
             self.relevant_sources[side].remove(path);
         }
         // Remove from relevant_sources all entries in cached_irrelevant[side]
-        for path in &self.cached_irrelevant[side] {
+        for path in self.cached_irrelevant[side].keys() {
             self.relevant_sources[side].remove(path);
         }
     }
@@ -2487,7 +2487,7 @@ impl RenameInfo {
             match self.relevant_sources[side].get(&old_path) {
                 Some(FileRenameRelevance::NoMore) => {
                     assert!(p.status.get() == DIFF_STATUS_DELETED);
-                    self.cached_irrelevant[side].insert(old_path.to_vec());
+                    self.cached_irrelevant[side].add(&old_path);
                     return;
                 }
                 None => return,
@@ -3331,7 +3331,8 @@ pub fn merge_display_update_messages(opt: &MergeOptions, detailed: bool, result:
     // Iterate over the items, printing them
     let mut out = Vec::new();
     for path in paths {
-        for (msg, info) in opti.conflicts[path].iter().zip(&opti.logical_conflicts[path]) {
+        let messages = opti.conflicts.get(path).into_iter().flat_map(StringList::iter);
+        for (msg, info) in messages.zip(&opti.logical_conflicts[path]) {
             // On failure, ignore regular conflict types
             if result.clean < 0 && !info.type_.is_error() {
                 continue;

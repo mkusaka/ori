@@ -298,6 +298,16 @@ pub fn atexit(f: fn()) {
     ATEXIT.lock().unwrap_or_else(|e| e.into_inner()).push(f);
 }
 
+/// `abort()`. The one of macOS writes out what is buffered.
+pub fn abort() -> ! {
+    if cfg!(target_os = "macos")
+        && let Ok(mut out) = STDOUT.try_lock()
+    {
+        out.flush();
+    }
+    std::process::abort()
+}
+
 /// Runs exit handlers, flushes standard output and terminates. Starts with
 /// `common_exit()` of common-exit.c.
 #[track_caller]

@@ -270,14 +270,16 @@ fn send_filter(args: &mut FetchPackArgs, req_buf: &mut Vec<u8>, server_supports_
     }
 }
 
+/// `add_oids_to_set()`
 fn existing_oids(array: Option<&OidArray>) -> OidSet {
-    let oids: OidSet = array.iter().flat_map(|array| array.oid.iter().copied()).collect();
-    for oid in oids.iter() {
+    let mut set = OidSet::default();
+    for oid in array.iter().flat_map(|array| &array.oid) {
         if !the_repository().objects().has_object(oid, 0) {
             die!("the object {} does not exist", oid);
         }
+        set.insert(*oid);
     }
-    oids
+    set
 }
 
 fn is_unmatched_ref(ref_: &Ref) -> bool {
@@ -842,7 +844,7 @@ pub fn negotiate_using_fetch(
     server_options: Option<&StringList>,
     stateless_rpc: bool,
     fd: [i32; 2],
-    acked_commits: &mut Vec<ObjectId>,
+    acked_commits: &mut OidSet,
     negotiation_include_tips: Option<&OidArray>,
 ) {
     let repo = the_repository();
@@ -899,7 +901,7 @@ pub fn negotiate_using_fetch(
             }
             in_vain = 0;
             seen_ack = true;
-            acked_commits.push(common_oid);
+            acked_commits.insert(common_oid);
         }
         if received_ready {
             die!("unexpected 'ready' from remote");

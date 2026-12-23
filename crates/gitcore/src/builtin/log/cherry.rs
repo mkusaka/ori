@@ -4,9 +4,9 @@ use crate::alloc::CommitRef;
 use crate::commit::lookup_commit_reference;
 use crate::diff::{DiffOptions, diffcore_std};
 use crate::environment::DEFAULT_ABBREV;
-use crate::hash::ObjectId;
 use crate::object_name::{repo_find_unique_abbrev, repo_get_oid};
 use crate::odb::OBJECT_INFO_FOR_PREFETCH;
+use crate::oidset::OidSet;
 use crate::parse_options::*;
 use crate::parse_options_cb::{opt_abbrev, opt_verbose};
 use crate::patch_ids::PatchIds;
@@ -19,7 +19,6 @@ use crate::tree_diff::{diff_root_tree_oid, diff_tree_oid};
 use crate::usage::b;
 use crate::userdiff::userdiff_find_by_path;
 use std::cell::Cell;
-use std::collections::BTreeSet;
 
 const CHERRY_USAGE: [&str; 1] = ["git cherry [-v] [<upstream> [<head> [<limit>]]]"];
 
@@ -87,7 +86,7 @@ fn print_commit(sign: char, commit: CommitRef, verbose: bool, abbrev: i32, revs:
 /// Skips files whose userdiff driver explicitly declares binary status,
 /// since patch-ID uses the object names for those and
 /// never reads blob content.
-fn collect_diff_blob_oids(commit: CommitRef, opts: &mut DiffOptions, blobs: &mut BTreeSet<ObjectId>) {
+fn collect_diff_blob_oids(commit: CommitRef, opts: &mut DiffOptions, blobs: &mut OidSet) {
     // Merge commits are filtered out by patch_id_defined() in patch_ids.rs,
     // so we'll never be called with one.
     match commit.parents() {
@@ -125,7 +124,7 @@ fn prefetch_cherry_blobs(repo: &'static Repository, list: &[CommitRef], ids: &mu
     }
 
     // Find header-only collisions, gather blobs from those commits
-    let mut blobs = BTreeSet::new();
+    let mut blobs = OidSet::default();
     for &c in list {
         let candidates = ids.header_matches(c);
         for &other in &candidates {
@@ -138,7 +137,7 @@ fn prefetch_cherry_blobs(repo: &'static Repository, list: &[CommitRef], ids: &mu
 
     // If we have any blobs to fetch, fetch them
     if !blobs.is_empty() {
-        promisor_remote_get_direct(repo, &blobs.into_iter().collect::<Vec<_>>());
+        promisor_remote_get_direct(repo, &blobs.iter().copied().collect::<Vec<_>>());
     }
 }
 

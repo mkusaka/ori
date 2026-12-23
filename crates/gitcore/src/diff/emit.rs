@@ -8,6 +8,7 @@ use crate::ctype::{isalnum, isspace};
 use crate::ws::{WS_INCOMPLETE_LINE, WS_RULE_MASK, WS_TAB_WIDTH_MASK, ws_check_emit};
 use crate::xdiff::XDF_WHITESPACE_FLAGS;
 use crate::xdiff_interface::{xdiff_compare_lines, xdiff_hash_string};
+use std::collections::HashMap;
 
 /// Each piece is written as it is; `set` follows the first character, which is in
 /// `set_sign`.

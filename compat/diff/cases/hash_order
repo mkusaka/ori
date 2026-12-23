@@ -1,0 +1,21 @@
+# Whatever upstream does in the order of a hash table: the choice of islands, objects for another command, requests
+git -c pack.island='refs/remotes/(r[0-9]+)/' repack -q -a -d -f --delta-islands
+git -c pack.island='refs/remotes/(r[0-9]+)/' -c pack.islandCore=r3 repack -q -a -d -f --delta-islands
+git -c pack.island='refs/remotes/r([0-9]+)/b' -c pack.island='refs/heads/(t)' -c repack.writeBitmaps=true repack -q -a -d -f --delta-islands
+git -C ../local fetch -q; git -C ../local cat-file --batch-all-objects --batch-check --unordered
+cd ../partial; GIT_TRACE_BARE=1 GIT_TRACE_PACKET=1 git grep -c 7 main 2>&1 | grep -v 'packet: *upload-pack\|agent='
+cd ../partial; GIT_TRACE_BARE=1 GIT_TRACE_PACKET=1 git cherry origin/side origin/main 2>&1 | grep -v 'packet: *upload-pack\|agent='
+cd ../partial; GIT_TRACE_BARE=1 GIT_TRACE_PACKET=1 git -c core.warnAmbiguousRefs=false log --oneline --cherry-pick origin/side...origin/main 2>&1 | grep -v 'packet: *upload-pack\|agent='
+git -C ../compat gc -q
+git -C ../compat repack -q -a -d; cat ../compat/.git/objects/loose-object-idx
+cd ../compat; for i in $(seq 1 40); do echo $i >x$i; done; git -c core.fsync=loose-object -c core.fsyncMethod=batch add .; cat .git/objects/loose-object-idx
+git clone -q . ../c; cd ../c; git fetch --negotiate-only --negotiation-tip=refs/remotes/origin/t3 --negotiation-tip=refs/remotes/origin/t9 --negotiation-tip=refs/remotes/origin/t20 --negotiation-tip=refs/remotes/origin/t21
+git rev-list --objects --filter=blob:none --filter-print-omitted main
+git rev-list --objects --filter=tree:2 --filter-print-omitted main ^t5
+git rev-list --objects --filter=combine:blob:none+tree:3 --filter-print-omitted main
+# This is a BUG() in upstream, and stays one
+git rev-list --objects --filter=combine:blob:none+combine:tree:3%2Bblob:limit=100 --filter-print-omitted main 2>../err; echo "=$?"; sed 's/^BUG: [^ ]* /BUG: /' ../err; rm ../err
+printf 'main\n^t20\n' | git pack-objects -q --revs --thin --sparse --stdout | git index-pack --stdin --fix-thin
+printf 'main\n^t20\n^t7\n' | git pack-objects -q --revs --thin --path-walk --stdout | wc -c
+git $(for i in $(seq 1 20); do echo "-c hook.h$i.event=e$i -c hook.h$i.jobs=2 -c hook.h$i.command=true"; done) hook list --allow-unknown-hook-name e3
+git $(for i in $(seq 1 20); do echo "-c hook.h$i.event=e$i"; done) hook list --allow-unknown-hook-name e3

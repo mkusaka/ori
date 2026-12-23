@@ -132,6 +132,14 @@ base version, run:
 python3 compat/generate_command_list.py <upstream source> crates/gitcore/src/command_list.rs
 ```
 
+## Order
+
+What upstream does in the order of a hash table is done in the same order. Use
+`OidSet`, `OidMap`, `KhOidMap`, `StrMap`, `StrSet`, or `Khash` and `hashmap::HashMap`
+below them, with the same initial size, insertions and removals as in C; do not
+sort, and use the maps of the standard library only for lookups.
+`docs/iteration-order.tsv` lists the places.
+
 ## Unported behaviour
 
 Code paths that are not ported yet must `die!("not ported: ...")`. Never

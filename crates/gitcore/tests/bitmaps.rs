@@ -270,7 +270,8 @@ fn dump(repo: &Repo, args: &str) {
     assert_eq!(worker_output(&ours) == "0\n", theirs.status.success(), "{args}: {err}");
     if ours.status.success() {
         let ours = text.split_once("\nBEGIN\n").unwrap().1.split_once("END\n").unwrap().0;
-        assert_eq!(ours, String::from_utf8(theirs.stdout).unwrap(), "{args}");
+        let theirs = String::from_utf8(theirs.stdout).unwrap();
+        assert!(ours == theirs, "{args}:\n{ours}\n{theirs}");
     }
 }
 

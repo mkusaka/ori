@@ -436,8 +436,8 @@ fn create_filepairs_for_header_only_notifications(o: &mut DiffOptions) {
 
     // Loop over paths in additional_path_headers; for each NOT already
     // in the queue, create a synthetic filepair and insert that.
-    for path in headers.keys().filter(|path| !present.contains(&path[..])) {
-        let p = diff_queue(&mut o.queue, DiffFilespec::new(path.clone()), DiffFilespec::new(path.clone()));
+    for path in headers.keys().filter(|&path| !present.contains(path)) {
+        let p = diff_queue(&mut o.queue, DiffFilespec::new(path.to_vec()), DiffFilespec::new(path.to_vec()));
         p.status.set(DIFF_STATUS_MODIFIED);
     }
 

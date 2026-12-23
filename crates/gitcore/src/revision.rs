@@ -718,7 +718,7 @@ fn add_children_by_path(r: &'static Repository, tree: Option<TreeRef>, map: &mut
     while let Some(entry) = desc.next_entry() {
         match ObjectType::from_mode(entry.mode) {
             ObjectType::Tree => {
-                map.get_or_insert_with(entry.path, || OidSet::with_size(16)).insert(entry.oid);
+                map.get_or_insert_with(entry.path, || OidSet::new(16)).insert(entry.oid);
                 if uninteresting && let Some(child) = lookup_tree(r, &entry.oid) {
                     child.object.set_flags(UNINTERESTING);
                 }

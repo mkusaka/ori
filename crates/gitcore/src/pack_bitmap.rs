@@ -16,7 +16,7 @@ use crate::object_file::git_open;
 use crate::odb::source::OdbSource;
 use crate::odb::source_packed::OdbSourcePacked;
 use crate::odb::{ObjectInfo, WANT_DISK_SIZE, WANT_SIZE};
-use crate::oidset::{KhashMap, OidMap};
+use crate::oidset::KhOidMap;
 use crate::pack_objects::{PackingData, pack_name_hash};
 use crate::packfile::{OBJ_OFS_DELTA, OBJ_REF_DELTA, PackCursor, PackedGit, has_object_pack};
 use crate::parse::git_env_bool;
@@ -76,7 +76,7 @@ struct StoredBitmap {
 struct Eindex {
     objects: Vec<ObjectRef>,
     hashes: Vec<u32>,
-    positions: OidMap<usize>,
+    positions: KhOidMap<usize>,
 }
 
 /// The pack or multi-pack index (MIDX) that a bitmap index belongs to; this
@@ -123,7 +123,7 @@ pub struct BitmapIndex {
     types: OnceCell<[EwahBitmap; 4]>,
     stored: RefCell<Vec<StoredBitmap>>,
     /// Map from object ID -> position in `stored` for all the bitmapped commits
-    bitmaps: RefCell<KhashMap<usize>>,
+    bitmaps: RefCell<KhOidMap<usize>>,
     /// Number of bitmapped commits
     entry_count: u32,
     /// Where the name-hash cache is in the file.
@@ -504,7 +504,7 @@ impl BitmapIndex {
         let at = stored.len();
         stored.push(StoredBitmap { root: Rc::new(root), xor, map_pos });
         // There shouldn't be duplicated commits in the index.
-        if !self.bitmaps.borrow_mut().insert(*oid, at) {
+        if self.bitmaps.borrow_mut().insert(*oid, at).is_some() {
             error!("duplicate entry in bitmap index: '{}'", oid);
             return None;
         }
@@ -778,7 +778,7 @@ impl BitmapIndex {
     fn ext_index_add_object(&self, object: ObjectRef, name: &[u8]) -> usize {
         let mut eindex = self.ext_index.borrow_mut();
         let eindex = &mut *eindex;
-        let pos = *eindex.positions.entry(object.oid).or_insert_with(|| {
+        let pos = *eindex.positions.get_or_insert_with(object.oid, || {
             eindex.objects.push(object);
             eindex.hashes.push(pack_name_hash(name));
             eindex.objects.len() - 1
@@ -1846,7 +1846,7 @@ pub fn test_bitmap_walk(revs: &mut RevInfo) {
     eprintf!("OK!\n");
 }
 
-/// `test_bitmap_commits()`
+/// `test_bitmap_commits()`.
 pub fn test_bitmap_commits(r: &'static Repository) -> i32 {
     let Some(bitmap_git) = prepare_bitmap_git(r) else { die!("failed to load bitmap indexes") };
     for (oid, _) in bitmap_git.all_bitmapped_commits() {
@@ -1855,7 +1855,7 @@ pub fn test_bitmap_commits(r: &'static Repository) -> i32 {
     0
 }
 
-/// `test_bitmap_commits_with_offset()`
+/// `test_bitmap_commits_with_offset()`.
 pub fn test_bitmap_commits_with_offset(r: &'static Repository) -> i32 {
     let Some(bitmap_git) = prepare_bitmap_git(r) else { die!("failed to load bitmap indexes") };
     for (oid, map_pos) in bitmap_git.all_bitmapped_commits() {

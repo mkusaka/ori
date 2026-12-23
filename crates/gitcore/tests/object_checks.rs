@@ -260,6 +260,7 @@ fn check(format: &str) {
             .filter(|line| ["error in", "warning in", "fatal"].iter().any(|start| line.starts_with(start)))
             .map(str::to_owned)
             .collect();
+        // git fsck reads the objects in the order of the directories, ours in that of `all`.
         lines.sort();
         lines
     };
