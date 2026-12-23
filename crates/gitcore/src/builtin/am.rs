@@ -1355,9 +1355,12 @@ fn read_reply() -> Option<u8> {
 /// Determines if the file looks like a piece of RFC2822 mail by grabbing all
 /// non-indented lines and checking if they look like they begin with valid
 /// header field names.
-fn is_mail(path: &[u8]) -> bool {
-    let (mut fp, mut sb) = (xfopen_read(path), Vec::new());
-    while strbuf::getline(&mut sb, &mut fp) {
+fn is_mail(fp: &mut Stream) -> bool {
+    if !fp.rewind() {
+        die_errno!("fseek failed");
+    }
+    let mut sb = Vec::new();
+    while strbuf::getline(&mut sb, fp) {
         match sb.first() {
             None => break, // End of header
             // Ignore indented folded lines
@@ -1409,7 +1412,7 @@ fn detect_patch_format(paths: &[Vec<u8>]) -> Option<PatchFormat> {
     if l2.is_empty() && [&b"From:"[..], b"Author:", b"Date:"].iter().any(|prefix| l3.starts_with(prefix)) {
         return Some(PatchFormat::Stgit);
     }
-    is_mail(path).then_some(PatchFormat::Mbox)
+    is_mail(&mut fp).then_some(PatchFormat::Mbox)
 }
 
 /// Copies the rest of `input`.

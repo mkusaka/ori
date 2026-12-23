@@ -247,7 +247,7 @@ pub fn read_bisect_terms() -> (Vec<u8>, Vec<u8>) {
         let mut term = Vec::new();
         getwholeline(&mut term, &mut fp, b'\n').then(|| {
             term.pop_if(|c| *c == b'\n');
-            term
+            strbuf::until_nul(&term).to_vec()
         })
     };
     let bad = line().unwrap_or_else(|| die!("could not read bad term from file '{}'", b(&filename)));
@@ -318,8 +318,9 @@ fn read_bisect_paths(array: &mut Vec<Vec<u8>>) {
     let mut str = Vec::new();
     while getwholeline(&mut str, &mut fp, b'\n') {
         strbuf::trim(&mut str);
-        if !sq_dequote_to_vec(&str, array) {
-            die!("Badly quoted content in file '{}': {}", b(&filename), b(&str));
+        let str = strbuf::until_nul(&str);
+        if !sq_dequote_to_vec(str, array) {
+            die!("Badly quoted content in file '{}': {}", b(&filename), b(str));
         }
     }
 }

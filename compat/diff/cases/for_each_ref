@@ -67,7 +67,7 @@ cd repo; git for-each-ref --format='%(refname) %(symref) %(symref:short) %(symre
 cd repo; git pack-refs --all; git for-each-ref --format='%(refname) %(flag)'
 cd repo; git update-ref refs/heads/x/y/z/w HEAD; git pack-refs --all; git update-ref refs/heads/x/y/z/w HEAD~1; git update-ref -d refs/heads/x/y/z/w; git update-ref refs/heads/x HEAD
 cd repo; git for-each-ref --format='%(HEAD:x)'
-cd repo; git for-each-ref --format='%(refname) %(worktreepath)' | sed "s|$PWD|PWD|; s|${PWD%/repo}|TOP|"
+cd repo; git for-each-ref --format='%(refname) %(worktreepath)'
 cd repo; git for-each-ref --color --format='%(color:red)%(refname)%(color:reset) %(color:bold blue)x'
 cd repo; git for-each-ref --format='%(color:red)%(refname)'
 cd repo; git for-each-ref --color=always --shell --format='%(color:red)%(refname)'
@@ -106,6 +106,6 @@ git for-each-ref
 cd repo; git refs list; git refs list -h
 cd repo; git refs list --sort=-creatordate --format='%(refname:short) %(subject)' refs/heads
 cd repo; git verify-tag --format='%(tag) %(refname) %(objecttype)' v1.0
-cd repo; git verify-tag --format='%(tag)' signed 2>/dev/null
+cd repo; git verify-tag --format='%(tag)' signed
 cd repo; git verify-tag --format='%(foo)' v1.0
 cd wt; git for-each-ref --format='%(HEAD)%(refname)' refs/heads

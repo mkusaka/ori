@@ -28,8 +28,8 @@ use crate::object_file::{finalize_object_file, format_object_header};
 use crate::object_name::repo_get_oid;
 use crate::oidset::OidMap;
 use crate::pack_write::{
-    PackIdxEntry, PackIdxOption, encode_in_pack_object_header, fixup_pack_header_footer, write_idx_file,
-    write_pack_header,
+    MAX_PACK_OBJECT_HEADER, PackIdxEntry, PackIdxOption, encode_in_pack_object_header, encode_ofs_delta,
+    fixup_pack_header_footer, write_idx_file, write_pack_header,
 };
 use crate::packfile::{PackedGit, clear_delta_base_cache, odb_pack_name, pack_report, repo_packs};
 use crate::packfile_list::packfile_list_find_oid;
@@ -1048,26 +1048,16 @@ impl FastImport {
 
         self.pack_file().crc32_begin();
 
-        let mut hdr = [0; 96];
+        let mut hdr = [0; MAX_PACK_OBJECT_HEADER];
         let mut depth = 0;
         if let (Some(delta), Some(last)) = (&delta, last) {
-            let mut ofs = offset - last.offset.get();
             count(&self.delta_count_by_type, ty);
             depth = last.depth.get() + 1;
 
             let hdrlen = encode_in_pack_object_header(&mut hdr, ObjectType::OfsDelta as i32, delta.len() as u64);
             self.write_pack(&hdr[..hdrlen]);
 
-            let mut pos = hdr.len() - 1;
-            hdr[pos] = (ofs & 127) as u8;
-            ofs >>= 7;
-            while ofs != 0 {
-                ofs -= 1;
-                pos -= 1;
-                hdr[pos] = 128 | (ofs & 127) as u8;
-                ofs >>= 7;
-            }
-            self.write_pack(&hdr[pos..]);
+            self.write_pack(encode_ofs_delta(offset - last.offset.get(), &mut hdr));
         } else {
             let hdrlen = encode_in_pack_object_header(&mut hdr, ty as i32, dat.len() as u64);
             self.write_pack(&hdr[..hdrlen]);

@@ -10,6 +10,8 @@ transitions and ordering of the C code; do not infer behaviour from tests.
   `crates/gitcore/src` (`-` becomes `_`; directories stay directories).
   Commands live in `builtin/<command>.rs` as `cmd_<command>`.
 * `docs/porting-map.tsv` records upstream file, Rust module and status.
+* `docs/signal-handlers.tsv` pairs each use of `sigchain_*()`, `atexit()`,
+  `signal()`, `sigaction()` and signal masks with the one in Rust.
 * `crates/ori` only contains the executables: `git` and the programs that
   upstream does not build into it.
 * No Git implementation may be linked, vendored or executed as a fallback.
@@ -149,7 +151,16 @@ failure does not count as passing because of such an error.
   upstream's `test-tool` (`cargo build --examples` first).
 * `cargo test` and `cargo clippy --all-targets` stay clean.
 * `compat/diff/run.py` compares commands, output and repository files between
-  the two implementations for the cases in `compat/diff/cases`.
+  the two implementations for the cases in `compat/diff/cases`. `--results DIR` keeps
+  every result and which builds were compared, and goes on after an interruption.
+  A line with `known:` must differ exactly as in `<name>.known`, or on Linux as in
+  `<name>.linux.known` if the line is there.
+  `--again 3` tells whether upstream varies by itself: only then may a case be
+  changed or filtered. `--record-known` writes the exact results of `known:`
+  lines (made on macOS; the text of `errno` and of the build differs elsewhere).
+* `compat/harness/report.py` ends with 1 if there is anything to look at.
+* `compat/audit/controls/run.py` shows which mistakes the harnesses find; run
+  it after a change of a harness. See `docs/harness-audit.md`.
 * `compat/interop/interop.py` changes repositories with both implementations in
   turns and compares everything with upstream alone, for the workflows in
   `compat/interop/workflows` and the variants of `compat/interop/matrix.tsv`;
@@ -157,6 +168,10 @@ failure does not count as passing because of such an error.
 * [verification.md](verification.md) lists the properties to be proved, and what
   has been proved. After a change to an `unsafe` block run
   `compat/verify/unsafe_inventory.py`.
+* `compat/state/run.py` runs the unmodified upstream tests with both and
+  compares the repositories after each test, all processes, their exit status
+  and output; `compat/state/compare.py` shows the differences and
+  `compat/state/self_test.py` tests that each kind is found.
 * Never run a `*.setup` script by hand inside a checkout: it creates commits,
   branches and tags in whatever repository it finds. Use
   `d=$(mktemp -d) && cd "$d" && sh /absolute/path`.

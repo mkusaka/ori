@@ -1894,7 +1894,7 @@ fn read_line_from_git_path(r: &'static Repository, filename: &str) -> Option<Vec
     let mut fp = fopen_or_warn(&repo_git_path(r, filename))?;
     let mut buf = Vec::new();
     getdelim(&mut buf, &mut fp, b'\n');
-    fp.close().then_some(buf)
+    fp.close().then(|| strbuf::until_nul(&buf).to_vec())
 }
 
 /// If the whitespace-delimited token starting at or just after `p`
@@ -2003,7 +2003,7 @@ fn read_rebase_todolist(r: &'static Repository, fname: &str) -> Option<Vec<Vec<u
     while getdelim(&mut buf, &mut f, b'\n') {
         trim(&mut buf);
         if format_todo_line(r, &mut buf) {
-            lines.push(buf.clone());
+            lines.push(strbuf::until_nul(&buf).to_vec());
         }
     }
     Some(lines)
@@ -2025,6 +2025,7 @@ fn get_branch(wt: &Worktree, path: &str) -> Option<Vec<u8>> {
     if sb.is_empty() {
         return None;
     }
+    sb.truncate(strbuf::until_nul(&sb).len());
     if let Some(branch_name) = sb.strip_prefix(b"refs/heads/") {
         Some(branch_name.to_vec())
     } else if sb.starts_with(b"refs/") {

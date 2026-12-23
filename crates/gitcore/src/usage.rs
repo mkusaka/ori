@@ -69,6 +69,10 @@ impl fmt::Display for B<'_> {
 
 /// Appends formatted text, restoring raw bytes produced by [`B`].
 pub(crate) fn push_decoded(out: &mut Vec<u8>, s: &str) {
+    if s.is_ascii() {
+        out.extend_from_slice(s.as_bytes());
+        return;
+    }
     let mut rest = s;
     while let Some(pos) = rest.find(|c| c as u32 >= RAW_BASE) {
         let (head, tail) = rest.split_at(pos);
@@ -102,6 +106,11 @@ pub fn strerror(e: i32) -> String {
     // SAFETY: strerror returns a valid NUL-terminated string.
     // The system may translate it, so that it is in the charset of the locale.
     b(unsafe { std::ffi::CStr::from_ptr(libc::strerror(e)) }.to_bytes()).to_string()
+}
+
+/// `strerror()` for an error of the standard library.
+pub fn io_strerror(e: &std::io::Error) -> String {
+    strerror(e.raw_os_error().unwrap_or(libc::EAGAIN))
 }
 
 fn render(args: fmt::Arguments<'_>) -> Vec<u8> {

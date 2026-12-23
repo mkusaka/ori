@@ -133,21 +133,29 @@ fn cq_lookup(c: u8) -> i32 {
     }
 }
 
+fn must_quote(c: u8, fully: bool) -> bool {
+    cq_lookup(c) + i32::from(fully) > 0
+}
+
+fn needs_quotes(name: &[u8]) -> bool {
+    let fully = QUOTE_PATH_FULLY.load(Ordering::Relaxed);
+    name.iter().any(|&c| must_quote(c, fully))
+}
+
 /// `quote_c_style()` with a buffer: appends `name`, quoted if necessary.
 /// Returns whether quoting was necessary.
 pub fn quote_c_style(name: &[u8], out: &mut Vec<u8>, flags: u32) -> bool {
-    let fully = i32::from(QUOTE_PATH_FULLY.load(Ordering::Relaxed));
-    let must_quote = |c: u8| cq_lookup(c) + fully > 0;
-    if !name.iter().any(|&c| must_quote(c)) {
+    if !needs_quotes(name) {
         out.extend_from_slice(name);
         return false;
     }
+    let fully = QUOTE_PATH_FULLY.load(Ordering::Relaxed);
     let dq = flags & CQUOTE_NODQ == 0;
     if dq {
         out.push(b'"');
     }
     for &c in name {
-        if !must_quote(c) {
+        if !must_quote(c, fully) {
             out.push(c);
             continue;
         }
@@ -168,7 +176,7 @@ pub fn quote_two_c_style(out: &mut Vec<u8>, prefix: &[u8], path: &[u8], flags: u
 }
 
 pub fn write_name_quoted(name: &[u8], fp: &mut Stream, terminator: u8) {
-    if terminator != 0 {
+    if terminator != 0 && needs_quotes(name) {
         let mut out = Vec::new();
         quote_c_style(name, &mut out, 0);
         fp.write(&out);
@@ -203,10 +211,13 @@ pub fn unquote_c_style(quoted: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     let mut rest = quoted.strip_prefix(b"\"")?;
     let mut out = Vec::new();
     loop {
-        let len = rest.iter().position(|&c| c == b'"' || c == b'\\')?;
+        let len = rest.iter().position(|&c| matches!(c, 0 | b'"' | b'\\'))?;
         out.extend_from_slice(&rest[..len]);
         if rest[len] == b'"' {
             return Some((out, &rest[len + 1..]));
+        }
+        if rest[len] == 0 {
+            return None;
         }
         let (&ch, tail) = rest[len + 1..].split_first()?;
         rest = tail;

@@ -153,13 +153,14 @@ fn read_alternates(alternates: &mut Vec<Vec<u8>>, src_repo: &[u8]) {
         if line.is_empty() || line[0] == b'#' {
             continue;
         }
-        if is_absolute_path(&line) {
-            alternates.push(line.clone());
+        let line = strbuf::until_nul(&line);
+        if is_absolute_path(line) {
+            alternates.push(line.to_vec());
             continue;
         }
-        match normalize_path(&xstrfmt!("{}/objects/{}", b(src_repo), b(&line))) {
+        match normalize_path(&xstrfmt!("{}/objects/{}", b(src_repo), b(line))) {
             Some(abs_path) => alternates.push(abs_path),
-            None => warning!("skipping invalid relative alternate: {}/{}", b(src_repo), b(&line)),
+            None => warning!("skipping invalid relative alternate: {}/{}", b(src_repo), b(line)),
         }
     }
 }

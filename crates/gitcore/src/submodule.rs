@@ -1163,7 +1163,7 @@ pub fn fetch_submodules(r: &'static Repository, o: &FetchSubmodulesOpts<'_>) -> 
     };
     let opts = RunProcessParallelOpts {
         tr2_category: Some("submodule"),
-        tr2_label: Some("parallel/fetch"),
+        tr2_label: Some(b"parallel/fetch"),
         processes: o.max_parallel_jobs,
         ungroup: false,
     };
@@ -1624,7 +1624,7 @@ pub fn get_superproject_working_tree(r: &'static Repository) -> Option<Vec<u8>> 
         // There is a superproject having this repo as a submodule.
         // The format is <mode> SP <hash> SP <stage> TAB <full name> \0,
         // We're only interested in the name after the tab.
-        let name = sb.split(|&c| c == b'\t').nth(1).unwrap_or_default();
+        let name = sb.splitn(2, |&c| c == b'\t').nth(1).unwrap_or_default();
         let super_sub = crate::cstdlib::c_str(name);
         let Some(super_wt) = target_wt.strip_suffix(super_sub) else {
             BUG!("returned path string doesn't match worktree?");

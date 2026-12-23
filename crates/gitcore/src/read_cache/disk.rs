@@ -14,7 +14,7 @@ use crate::fsmonitor::{FsmonitorExtension, read_fsmonitor_extension};
 use crate::gettext::Translated;
 use crate::hash::{HashAlgo, HashCtx};
 use crate::hook::run_hooks_l;
-use crate::mmap::Mmap;
+use crate::mmap::{Mmap, mmap_os_err};
 use crate::object_file::check_and_freshen_file;
 use crate::parse::git_env_bool;
 use crate::path::{adjust_shared_perm, dirname, file_exists, repo_git_path};
@@ -332,7 +332,7 @@ fn load_cache_entries_threaded(
             .map(|blocks| {
                 Builder::new()
                     .spawn_scoped(s, move || load(blocks))
-                    .unwrap_or_else(|e| die!("unable to create load_cache_entries thread: {}", e))
+                    .unwrap_or_else(|e| die!("unable to create load_cache_entries thread: {}", io_strerror(&e)))
             })
             .collect();
         let mut all = Vec::new();
@@ -645,7 +645,9 @@ impl IndexState {
         if size < HEADER_LEN + algo.rawsz() {
             die!("{}: index file smaller than expected", b(path));
         }
-        let Some(map) = Mmap::map(fd, 0, size) else { die_errno!("{}: unable to map index file", b(path)) };
+        let Some(map) = Mmap::map(fd, 0, size) else {
+            die_errno!("{}: unable to map index file{}", b(path), mmap_os_err())
+        };
         close(fd);
         let map = &*map;
 
@@ -679,7 +681,7 @@ impl IndexState {
             let extension_thread = extension_offset.map(|offset| {
                 Builder::new()
                     .spawn_scoped(s, move || load_index_extensions(repo, map, algo, offset))
-                    .unwrap_or_else(|e| die!("unable to create load_index_extensions thread: {}", e))
+                    .unwrap_or_else(|e| die!("unable to create load_index_extensions thread: {}", io_strerror(&e)))
             });
             let loaded = match ieot {
                 Some(ieot) => load_cache_entries_threaded(map, version, algo, nr_threads, &ieot).map(|e| (e, 0)),

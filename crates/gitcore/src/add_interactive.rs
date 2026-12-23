@@ -502,9 +502,7 @@ fn revert_from_diff(index: &IndexState, options: &DiffOptions) {
     }
 }
 
-fn revert_selected(s: &AddIState, files: &Files, count: usize) -> i32 {
-    let r = s.r;
-    let head = resolve_head(r);
+fn revert_selected(r: &'static Repository, head: Option<ObjectId>, files: &Files, count: usize) -> i32 {
     let Some(mut index_lock) = lock_index(r) else { return -1 };
 
     let oid = match head {
@@ -541,12 +539,13 @@ fn revert_selected(s: &AddIState, files: &Files, count: usize) -> i32 {
 }
 
 fn run_revert(s: &AddIState, ps: &Pathspec, opts: &FileOptions<'_>) -> i32 {
+    let head = resolve_head(s.r);
     let (mut files, ..) = get_modified_files(s.r, Filter::IndexOnly, ps);
     let mut res = 0;
     if !files.items.is_empty() {
         let count = files.list_and_choose(s, opts, "Revert", false).count();
         if count != 0 {
-            res = revert_selected(s, &files, count);
+            res = revert_selected(s.r, head, &files, count);
         }
     }
     printf!("\n");

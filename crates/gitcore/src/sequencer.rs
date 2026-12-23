@@ -206,7 +206,7 @@ pub fn sequencer_get_update_refs_state(
             warning!("update-refs file at '{}' is invalid", b(&path));
             return Err(refs);
         };
-        refs.insert(name.clone()).util = Some(UpdateRefRecord { before, after });
+        refs.insert(until_nul(&name).to_vec()).util = Some(UpdateRefRecord { before, after });
     }
     Ok(refs)
 }
@@ -326,7 +326,8 @@ pub const READ_ONELINER_SKIP_IF_EMPTY: u32 = 1 << 0;
 pub const READ_ONELINER_WARN_MISSING: u32 = 1 << 1;
 
 /// Reads a file that contains a single line, without the end of the line, and
-/// appends it to `buf`. Returns whether it was read.
+/// appends it to `buf`. Returns whether it was read. The callers take the
+/// text for a string of C, so that a NUL ends it.
 pub fn read_oneliner(buf: &mut Vec<u8>, path: &[u8], flags: u32) -> bool {
     let orig_len = buf.len();
     if read_file(buf, path) < 0 {
@@ -341,7 +342,9 @@ pub fn read_oneliner(buf: &mut Vec<u8>, path: &[u8], flags: u32) -> bool {
             buf.pop();
         }
     }
-    flags & READ_ONELINER_SKIP_IF_EMPTY == 0 || buf.len() != orig_len
+    let found = flags & READ_ONELINER_SKIP_IF_EMPTY == 0 || buf.len() != orig_len;
+    buf.truncate(until_nul(buf).len());
+    found
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

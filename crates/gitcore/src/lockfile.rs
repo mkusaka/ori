@@ -80,11 +80,11 @@ fn read_lock_pid(pid_path: &[u8]) -> Option<u64> {
         return None;
     }
     strbuf::rtrim(&mut content);
-    let pid = content
-        .strip_prefix(b"pid ")
-        .and_then(|v| std::str::from_utf8(v).ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&v| v > 0);
+    let pid = content.strip_prefix(b"pid ").and_then(|val| {
+        let val = crate::cstdlib::c_str(val);
+        let (pid, len) = crate::parse::strtoumax(val, 10);
+        (pid > 0 && len == val.len()).then_some(pid)
+    });
     if pid.is_none() {
         warning!("malformed lock pid file '{}'", b(pid_path));
     }

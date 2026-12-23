@@ -24,7 +24,7 @@ use crate::repository::{Repository, the_repository};
 use crate::run_command::{ChildProcess, finish_command, start_command};
 use crate::stdio::{self, puts, stdin};
 use crate::strbuf;
-use crate::string_list::{STRING_LIST_SPLIT_TRIM, StringList};
+use crate::string_list::{STRING_LIST_SPLIT_TRIM, StringList, split_in_place_head};
 use crate::usage::b;
 use crate::worktree::{find_shared_symref, get_worktrees};
 use crate::wrapper::{close, setenv, unlink_or_warn, xopen};
@@ -300,10 +300,11 @@ fn notes_copy_from_stdin(force: bool, rewrite_cmd: Option<&[u8]>) -> i32 {
     let mut buf = Vec::new();
     while strbuf::getdelim(&mut buf, &mut stdin(), b'\n') {
         let mut split = StringList::<()>::new();
-        split.split_f(&buf, b" ", None, STRING_LIST_SPLIT_TRIM);
+        let line = strbuf::until_nul(&buf);
+        split.split_f(line, b" ", None, STRING_LIST_SPLIT_TRIM);
         let mut names = split.strings();
         let (Some(from), Some(dest)) = (names.next(), names.next()) else {
-            die!("malformed input line: '{}'.", b(&buf));
+            die!("malformed input line: '{}'.", b(split_in_place_head(line, &split)));
         };
         let (from_obj, to_obj) = (get_oid_or_die(from), get_oid_or_die(dest));
         let ok = match &mut to {
@@ -723,7 +724,7 @@ fn remove(mut args: Args, prefix: Prefix) -> i32 {
         let mut line = Vec::new();
         while strbuf::getwholeline(&mut line, &mut stdin(), b'\n') {
             strbuf::rtrim(&mut line);
-            ok &= remove_one_note(&mut t, &line, ignore_missing.get());
+            ok &= remove_one_note(&mut t, strbuf::until_nul(&line), ignore_missing.get());
         }
     }
     if ok {

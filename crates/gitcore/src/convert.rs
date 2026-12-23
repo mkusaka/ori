@@ -671,7 +671,7 @@ pub fn async_query_available_blobs(cmd: &[u8], available_paths: &mut StringList)
         check(packet_flush_gently(in_))?;
         while let Some(line) = packet_read_line(out) {
             // Unknown keys are ignored.
-            if let Some(path) = line.strip_prefix(b"pathname=") {
+            if let Some(path) = strbuf::until_nul(&line).strip_prefix(b"pathname=") {
                 available_paths.insert(path);
             }
         }

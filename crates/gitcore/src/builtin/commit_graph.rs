@@ -87,7 +87,7 @@ fn cmd_commit_graph_verify(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>
     let ret = commit_graph_verify(graph.as_ref(), flags.get());
     if incomplete_chain {
         error!("one or more commit-graph chain files could not be loaded");
-        return 1;
+        return ret | 1;
     }
     ret
 }
@@ -215,7 +215,7 @@ fn cmd_commit_graph_write(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>,
     let mut buf = Vec::new();
     if stdin_packs {
         while strbuf::getline(&mut buf, &mut stdin()) {
-            pack_indexes.append([dir.abspath(), b"/pack/", &buf].concat());
+            pack_indexes.append([dir.abspath(), b"/pack/", strbuf::until_nul(&buf)].concat());
         }
         write_opts.pack_indexes = Some(&pack_indexes);
     } else if stdin_commits {
@@ -223,7 +223,7 @@ fn cmd_commit_graph_write(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>,
             .then(|| start_delayed_progress(repo, tr!("Collecting commits from input"), 0));
         let mut ok = true;
         while ok && strbuf::getline(&mut buf, &mut stdin()) {
-            ok = read_one_commit(repo, &mut commits, &mut progress, &buf);
+            ok = read_one_commit(repo, &mut commits, &mut progress, strbuf::until_nul(&buf));
         }
         if let Some(progress) = progress {
             progress.stop();

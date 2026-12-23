@@ -4,9 +4,9 @@ git fsck --no-references --no-dangling
 git fsck --no-references --tags
 git fsck --no-references --root
 git fsck --no-references --tags --root --unreachable
-git fsck --no-references --verbose 2>&1 | sort
+git fsck --no-references --verbose 2>&1
 git fsck
-git fsck --verbose 2>&1 | sort
+git fsck --verbose 2>&1
 git fsck --strict --progress 2>&1 | tr "\r" "\n" | tail -1
 git fsck --no-references --strict
 git fsck --no-references --no-full
@@ -39,7 +39,7 @@ cd s256 && git fsck --no-references --lost-found --strict
 . ./lib; drop $(cat blob); git fsck --no-references --name-objects
 . ./lib; drop $(cat blob); git fsck --no-references --connectivity-only
 . ./lib; drop $(cat blob); git fsck --no-references --connectivity-only --name-objects
-. ./lib; drop $(cat blob); git fsck --no-references --verbose 2>&1 | sort
+. ./lib; drop $(cat blob); git fsck --no-references --verbose 2>&1
 . ./lib; drop $(cat tree); git fsck --no-references --name-objects
 . ./lib; drop $(cat oid.v1); git fsck --no-references --name-objects
 . ./lib; drop $(cat commit); git fsck --no-references
@@ -96,3 +96,4 @@ cd packed && f=$(ls .git/objects/pack/*.pack) && chmod +w $f && printf xxxx | dd
 cd packed && f=$(ls .git/objects/pack/*.idx) && chmod +w $f && printf xxxx | dd of=$f bs=1 seek=1100 conv=notrunc 2>/dev/null; git fsck --no-references
 cd packed && rm .git/objects/pack/*.idx; git fsck --no-references
 printf garbage >.git/refs/heads/bad; git fsck
+for i in 1 2 3 4 5 6 7 8 9; do printf '[submodule "../%s"]\n\turl = -%s\n' $i $i >.gitmodules; git add .gitmodules; git commit -qm $i; done; git fsck; git rm -q --cached .gitmodules; git commit -qm x; for r in 2 4 6; do o=$(git rev-parse HEAD~$r:.gitmodules); rm -f .git/objects/$(echo $o | cut -c1-2)/$(echo $o | cut -c3-); done; git fsck

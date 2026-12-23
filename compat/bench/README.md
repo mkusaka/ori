@@ -21,7 +21,7 @@ translations there.
 
 A workload is at parity in a session if all of this holds:
 
-- Both implementations exit with the same status, write the same standard output
+- Both implementations succeed in every run, write the same standard output
   and leave the same state, as printed by the workload's check, which upstream runs.
 - Both ask for the same number of fsyncs of each kind (from trace2, in a run that
   is not timed). A faster result with fewer fsyncs is a failure.
@@ -37,7 +37,12 @@ lists every workload, those that were not run included.
 
 A session is valid only if the load of the machine was below the limit when every
 workload started. `--dev` measures anyway; the report marks such a session as
-invalid.
+invalid. So it does with sessions of fewer runs than `criteria.json` says, with
+`--locks` (the sampling takes CPU time), or with other criteria. A workload does
+not count if its definition was another one.
+
+What a command leaves running, such as a detached `git maintenance run --auto`, is
+waited for before the next run. Its time is recorded (`detached`), but not judged.
 
 ## States of the cache
 

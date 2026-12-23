@@ -19,7 +19,7 @@ use crate::stdio::{self, puts};
 use crate::string_list::StringList;
 use crate::usage::b;
 use crate::utf8::utf8_strwidth;
-use crate::version::{GIT_BUILT_FROM_COMMIT, GIT_VERSION};
+use crate::version::{GIT_BUILT_FROM_COMMIT, GIT_VERSION, LIBCURL_VERSION};
 use crate::wrapper::{getenv, sleep_millisec};
 use std::cell::Cell;
 
@@ -460,6 +460,10 @@ pub fn get_version_info(buf: &mut Vec<u8>, show_build_options: bool) {
     addf!(*buf, "rust: enabled\n");
     if cfg!(any(target_os = "macos", target_os = "linux")) {
         addf!(*buf, "feature: fsmonitor--daemon\n");
+    }
+    addf!(*buf, "gettext: enabled\n");
+    if let Some(version) = LIBCURL_VERSION {
+        addf!(*buf, "libcurl: {}\n", version);
     }
     addf!(*buf, "zlib: {}\n", crate::git_zlib::version());
     addf!(*buf, "SHA-1: SHA1_DC\nSHA-256: RUST\n");

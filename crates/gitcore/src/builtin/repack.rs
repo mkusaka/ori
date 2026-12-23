@@ -376,9 +376,7 @@ pub fn cmd_repack(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
 
         if dry_run.get() {
             // Only list the candidates to be dropped; skip
-            // the actual repack. Unlike in C, they are sorted.
-            let mut oids: Vec<_> = oids.iter().collect();
-            oids.sort();
+            // the actual repack.
             oids.iter().for_each(|oid| printf!("{}\n", oid));
             return 0;
         }

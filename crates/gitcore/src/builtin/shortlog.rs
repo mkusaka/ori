@@ -12,6 +12,7 @@ use crate::revision::{RevInfo, setup_revisions};
 use crate::setup::have_repository;
 use crate::shortlog::*;
 use crate::stdio;
+use crate::strbuf::until_nul;
 use crate::usage::b;
 use std::cell::{Cell, RefCell};
 
@@ -43,14 +44,14 @@ fn read_from_stdin(log: &mut Shortlog) {
     };
     let (mut ident, mut oneline) = (Vec::new(), Vec::new());
     while getline(&mut ident) {
-        let Some(v) = matches.iter().find_map(|m| ident.strip_prefix(*m)) else { continue };
+        let Some(v) = matches.iter().find_map(|m| until_nul(&ident).strip_prefix(*m)) else { continue };
         // discard headers
         while getline(&mut oneline) && !oneline.is_empty() {}
         // discard blanks
         while getline(&mut oneline) && oneline.is_empty() {}
 
         if let Some(mapped_ident) = log.parse_ident(v) {
-            log.insert_one_record(&mapped_ident, &oneline);
+            log.insert_one_record(&mapped_ident, until_nul(&oneline));
         }
     }
 }

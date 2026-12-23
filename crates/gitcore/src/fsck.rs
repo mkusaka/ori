@@ -996,8 +996,6 @@ pub fn fsck_objects_error_cb_print_missing_gitmodules(
     fsck_objects_error_function(o, report, msg_type, msg_id, message)
 }
 
-/// Unlike upstream, which follows its hash table, checks the blobs in the order
-/// of their names.
 fn fsck_blobs(
     options: &mut FsckOptions,
     sets: fn(&mut FsckOptions) -> (&mut OidSet, &mut OidSet),
@@ -1007,8 +1005,7 @@ fn fsck_blobs(
 ) -> i32 {
     let mut ret = 0;
     let (found, done) = sets(options);
-    let mut oids: Vec<ObjectId> = found.difference(done).copied().collect();
-    oids.sort();
+    let oids: Vec<ObjectId> = found.iter().filter(|oid| !done.contains(oid)).copied().collect();
     for oid in &oids {
         ret |= match options.repo.objects().read_object(oid) {
             None if is_promisor_object(options.repo, oid) => 0,

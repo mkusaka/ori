@@ -4,8 +4,8 @@
 use crate::connect::GitConnectService;
 use crate::cstdlib::c_str;
 use crate::fetch_object_info::FetchObjectInfoResults;
-use crate::hash::HashAlgo;
-use crate::hex::{get_oid_hex, parse_oid_hex};
+use crate::hash::{HashAlgo, ObjectId};
+use crate::hex::{hex2chr, parse_oid_hex};
 use crate::list_objects_filter_options::ListObjectsFilterChoice;
 use crate::object_name::repo_get_oid;
 use crate::oid_array::OidArray;
@@ -24,7 +24,7 @@ use crate::strbuf;
 use crate::string_list::StringList;
 use crate::tempfile::register_tempfile;
 use crate::transport::*;
-use crate::usage::{b, errno, strerror};
+use crate::usage::{b, errno, io_strerror};
 use crate::wrapper::{close, getenv, rename, write_in_full, xread, xwrite};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -127,6 +127,11 @@ impl HelperData {
         self.recvline().unwrap_or_else(|| exit(128))
     }
 
+    /// A line that is read as a string, which ends at a NUL.
+    fn recv_string(&mut self) -> Option<Vec<u8>> {
+        self.recvline().map(|line| c_str(&line).to_vec())
+    }
+
     fn take_capability(&mut self, line: &[u8]) {
         let capname = line.strip_prefix(b"*").unwrap_or(line);
         debug!("Debug: Got cap {}\n", b(capname));
@@ -166,7 +171,7 @@ impl HelperData {
     /// if it is not supported.
     fn send_option(&mut self, line: &[u8]) -> i32 {
         self.sendline(line);
-        let reply = self.recvline_or_exit();
+        let reply = self.recv_string().unwrap_or_else(|| exit(128));
         match reply.as_slice() {
             b"ok" => 0,
             _ if reply.starts_with(b"error") => -1,
@@ -211,7 +216,7 @@ impl HelperData {
     }
 }
 
-/// A line without its end, which C reads as a string.
+/// A line without its end.
 fn recvline_fh(helper: &mut Stream) -> Option<Vec<u8>> {
     debug!("Debug: Remote helper: Waiting...\n");
     let mut line = Vec::new();
@@ -219,8 +224,7 @@ fn recvline_fh(helper: &mut Stream) -> Option<Vec<u8>> {
         debug!("Debug: Remote helper quit.\n");
         return None;
     }
-    line.truncate(c_str(&line).len());
-    debug!("Debug: Remote helper: <- {}\n", b(&line));
+    debug!("Debug: Remote helper: <- {}\n", b(c_str(&line)));
     Some(line)
 }
 
@@ -268,7 +272,7 @@ fn wanted_name(ref_: &Ref) -> Vec<u8> {
     ref_.symref.borrow().clone().unwrap_or_else(|| ref_.name.clone())
 }
 
-fn read_ref(refname: &[u8]) -> crate::hash::ObjectId {
+fn read_ref(refname: &[u8]) -> ObjectId {
     get_main_ref_store(the_repository()).read_ref(refname).unwrap_or_else(|| die!("could not read ref {}", b(refname)))
 }
 
@@ -323,7 +327,7 @@ fn push_update_ref_status(buf: &[u8], state: &mut PushUpdateRefState, remote_ref
     let (refname, mut msg) = match rest.iter().position(|c| *c == b' ') {
         Some(space) => {
             let msg = &rest[space + 1..];
-            (&rest[..space], Some(unquote_c_style(msg).map_or_else(|| msg.to_vec(), |(msg, _)| msg)))
+            (&rest[..space], Some(unquote_c_style(msg).map_or_else(|| msg.to_vec(), |(msg, _)| c_str(&msg).to_vec())))
         }
         None => (rest, None),
     };
@@ -416,7 +420,7 @@ impl Transport {
         }
         sigchain::pop(libc::SIGPIPE);
         loop {
-            let Some(line) = data.recvline() else { aborted(data) };
+            let Some(line) = data.recv_string() else { aborted(data) };
             if line.is_empty() {
                 break;
             }
@@ -497,27 +501,27 @@ impl Transport {
         let locked = !self.pack_lockfiles.is_empty();
         let data = self.helper();
         loop {
-            let line = data.recvline_or_exit();
+            let received = data.recvline_or_exit();
+            let line = c_str(&received);
             let options = &mut data.transport_options;
             if let Some(name) = line.strip_prefix(b"lock ") {
                 if locked || !lockfiles.is_empty() {
                     warning!("{} also locked {}", b(&data.name), b(name));
                 } else {
-                    lockfiles.push(name.to_vec());
+                    lockfiles.push((name.to_vec(), register_tempfile(name)));
                 }
             } else if data.check_connectivity
                 && options.check_self_contained_and_connected
                 && line == b"connectivity-ok"
             {
                 options.self_contained_and_connected = true;
-            } else if line.is_empty() {
+            } else if received.is_empty() {
                 break;
             } else {
-                warning!("{} unexpectedly said: '{}'", b(&data.name), b(&line));
+                warning!("{} unexpectedly said: '{}'", b(&data.name), b(line));
             }
         }
-        for name in lockfiles {
-            let registered = register_tempfile(&name);
+        for (name, registered) in lockfiles {
             self.pack_lockfiles.append(name).util = Some(registered);
         }
         the_repository().objects().reprepare();
@@ -607,7 +611,7 @@ impl Transport {
 
         data.sendline(command.as_bytes());
         let reply = recvline_fh(&mut input).unwrap_or_else(|| exit(128));
-        let connected = match reply.as_slice() {
+        let connected = match c_str(&reply) {
             b"" => {
                 data.no_disconnect_req = true;
                 debug!("Debug: Smart transport connection ready.\n");
@@ -617,7 +621,7 @@ impl Transport {
                 debug!("Debug: Falling back to dumb transport.\n");
                 false
             }
-            _ => die!("unknown response to connect: {}", b(&reply)),
+            _ => die!("unknown response to connect: {}", b(c_str(&reply))),
         };
         input.close();
         connected
@@ -748,7 +752,7 @@ impl Transport {
             if line.is_empty() {
                 break;
             }
-            push_update_ref_status(&line, &mut state, remote_refs);
+            push_update_ref_status(c_str(&line), &mut state, remote_refs);
         }
         if flags & TRANSPORT_PUSH_DRY_RUN != 0 || data.rs.items.is_empty() || data.no_private_update {
             return true;
@@ -966,7 +970,7 @@ impl Transport {
         let mut hash_algo = self.hash_algo;
         let data = self.helper();
         loop {
-            let line = data.recvline_or_exit();
+            let line = data.recv_string().unwrap_or_else(|| exit(128));
             if line.is_empty() {
                 break;
             }
@@ -984,10 +988,14 @@ impl Transport {
             let ref_ = alloc_ref(name);
             if let Some(target) = value.strip_prefix(b"@") {
                 *ref_.symref.borrow_mut() = Some(target.to_vec());
-            } else if !value.starts_with(b"?")
-                && let Some(oid) = get_oid_hex(value, hash_algo)
-            {
-                ref_.old_oid.set(oid);
+            } else if !value.starts_with(b"?") {
+                // As in C, what precedes an invalid digit counts.
+                let mut raw = vec![0; hash_algo.rawsz()];
+                for (byte, digits) in raw.iter_mut().zip(value.chunks(2)) {
+                    let Some(decoded) = hex2chr(digits) else { break };
+                    *byte = decoded;
+                }
+                ref_.old_oid.set(ObjectId::from_raw(&raw, hash_algo));
             }
             if fields.next().is_some_and(|attrs| attrs.split(|c| *c == b' ').any(|attr| attr == b"unchanged")) {
                 ref_.status.set(RefStatus::UpToDate);
@@ -1130,9 +1138,9 @@ pub fn bidirectional_transfer_loop(input: i32, output: i32) -> i32 {
     let ptg = UnidirectionalTransfer::new(input, 1, false, "remote input", "stdout");
     let gtp = UnidirectionalTransfer::new(0, output, input == output, "stdin", "remote output");
     let spawn = |transfer: UnidirectionalTransfer| {
-        std::thread::Builder::new().spawn(move || transfer.copy()).unwrap_or_else(|err| {
-            die!("can't start thread for copying data: {}", strerror(err.raw_os_error().unwrap_or(0)))
-        })
+        std::thread::Builder::new()
+            .spawn(move || transfer.copy())
+            .unwrap_or_else(|err| die!("can't start thread for copying data: {}", io_strerror(&err)))
     };
     // Spawn the transfer tasks and then wait for them.
     let threads = [("Git to program copy", spawn(gtp)), ("Program to git copy", spawn(ptg))];

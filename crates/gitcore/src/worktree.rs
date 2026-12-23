@@ -13,7 +13,7 @@ use crate::refs::{
 };
 use crate::repository::Repository;
 use crate::setup::{GitfileError, RepositoryFormat, is_git_directory, read_gitfile_gently, read_gitfile_raw};
-use crate::strbuf::{read_file, rtrim, trim};
+use crate::strbuf::{read_file, rtrim, trim, until_nul};
 use crate::usage::{b, errno, strerror};
 use crate::wrapper::write_file_buf;
 use crate::wt_status::{WtStatusState, wt_status_check_bisect, wt_status_check_rebase};
@@ -114,7 +114,7 @@ impl Worktree {
                 die_errno!("failed to read '{}'", b(&path));
             }
             trim(&mut reason);
-            Some(reason)
+            Some(until_nul(&reason).to_vec())
         };
         self.lock_reason.get_or_init(read).as_deref()
     }
@@ -215,6 +215,7 @@ impl Worktree {
             return;
         }
         rtrim(&mut dotgit);
+        dotgit.truncate(until_nul(&dotgit).len());
         let is_relative_path = !is_absolute_path(&dotgit);
         if is_relative_path {
             let path = xstrfmt!("{}/worktrees/{}/{}", b(old_path), b(id), b(&dotgit));
@@ -315,6 +316,7 @@ pub fn get_linked_worktree(repo: &'static Repository, id: &[u8], skip_reading_he
     }
     rtrim(&mut path);
     strip_dot_git(&mut path);
+    path.truncate(until_nul(&path).len());
     if !is_absolute_path(&path) {
         path = realpath_forgiving_gently(&[dir, path].concat()).unwrap_or_default();
     }
@@ -443,7 +445,7 @@ fn infer_backlink(repo: &Repository, gitfile: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     trim(&mut actual);
-    let id = basename(&actual).filter(|id| !id.is_empty())?;
+    let id = basename(until_nul(&actual)).filter(|id| !id.is_empty())?;
     Some(common_worktree_path(repo, id, b"")).filter(|p| is_directory(p))
 }
 
@@ -501,6 +503,7 @@ pub fn repair_worktree_at_path(
         Some(tr!("gitdir absolute/relative path mismatch"))
     } else {
         rtrim(&mut olddotgit);
+        olddotgit.truncate(until_nul(&olddotgit).len());
         if !is_absolute_path(&olddotgit) {
             let path = [backlink.as_slice(), b"/", &olddotgit].concat();
             olddotgit = realpath_forgiving_gently(&path).unwrap_or_default();
@@ -539,6 +542,7 @@ pub fn should_prune_worktree(repo: &Repository, id: &[u8], expire: u64) -> Resul
     if path.is_empty() {
         return Err(tr!("invalid gitdir file").0);
     }
+    path.truncate(until_nul(&path).len());
     let dotgit = if is_absolute_path(&path) {
         path
     } else {
@@ -613,7 +617,7 @@ pub fn write_worktree_linking_files(repo: &'static Repository, dotgit: &[u8], gi
         repo.repository_format_relative_worktrees.set(true);
     }
     let link = |target: &[u8], from: &[u8]| {
-        if use_relative_paths { relative_path(target, Some(from)) } else { target.to_vec() }
+        if use_relative_paths { relative_path(target, Some(from)).into_owned() } else { target.to_vec() }
     };
     write_file_buf(gitdir, &xstrfmt!("{}/.git\n", b(&link(&path, &repo_path))));
     write_file_buf(dotgit, &xstrfmt!("gitdir: {}\n", b(&link(&repo_path, &path))));

@@ -28,7 +28,7 @@ use crate::setup::{
 };
 use crate::shallow::is_repository_shallow;
 use crate::stdio::{self, puts, stdin, stdout};
-use crate::strbuf::getline;
+use crate::strbuf::{getline, until_nul};
 use crate::submodule::get_superproject_working_tree;
 use crate::usage::{b, show_usage_if_asked};
 use crate::wrapper::{getenv, xgetcwd};
@@ -421,6 +421,7 @@ fn cmd_parseopt(mut args: Vec<Vec<u8>>, prefix: Option<&[u8]>) -> i32 {
         if !getline(&mut sb, &mut stdin()) {
             die!("premature end of input");
         }
+        sb.truncate(until_nul(&sb).len());
         if sb == b"--" {
             if usage.is_empty() {
                 die!("no usage string given before the `--' separator");
@@ -433,7 +434,7 @@ fn cmd_parseopt(mut args: Vec<Vec<u8>>, prefix: Option<&[u8]>) -> i32 {
     let mut specs = Vec::new();
     while getline(&mut sb, &mut stdin()) {
         if !sb.is_empty() {
-            specs.push(parse_opt_spec(&sb));
+            specs.push(parse_opt_spec(until_nul(&sb)));
         }
     }
     let parsed = RefCell::new(b"set --".to_vec());

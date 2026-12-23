@@ -70,7 +70,7 @@ struct ShowPacked<'a>(&'a mut Packer);
 impl ShowObjects for ShowPacked<'_> {
     fn show_commit(&mut self, _: &mut RevInfo, commit: CommitRef) {
         self.0.add_object_entry(&commit.object.oid, ObjectType::Commit, None, false);
-        self.0.note_commit(commit);
+        self.0.note_commit(commit, false);
     }
 
     fn show_object(&mut self, _: &mut RevInfo, obj: ObjectRef, name: &[u8]) {
@@ -239,11 +239,11 @@ impl StdinPacksContext<'_> {
 
 impl Packer {
     /// What is done for commits that are packed.
-    fn note_commit(&mut self, commit: CommitRef) {
+    fn note_commit(&mut self, commit: CommitRef, exclude: bool) {
         if self.opt.write_bitmap_index != 0 {
             self.indexed_commits.push(commit);
         }
-        if let Some(islands) = &mut self.islands {
+        if let Some(islands) = self.islands.as_mut().filter(|_| !exclude) {
             islands.propagate_island_marks(self.r, commit);
         }
     }
@@ -319,6 +319,7 @@ impl Packer {
         let mut packs: StrMap<StdinPackInfo> = StrMap::new();
         let mut buf = Vec::new();
         while strbuf::getline(&mut buf, &mut stdin()) {
+            let buf = strbuf::until_nul(&buf);
             let kind = match buf.first() {
                 None => continue,
                 Some(b'^') => STDIN_PACK_EXCLUDE_CLOSED,
@@ -405,9 +406,7 @@ impl Packer {
         if self.opt.rev_list_unpacked {
             self.add_unreachable_loose_objects(Some(&mut ctx));
         }
-        // In C, these are in no particular order.
-        let mut extra_roots: Vec<ObjectId> = ctx.extra_roots.into_iter().collect();
-        extra_roots.sort();
+        let extra_roots = ctx.extra_roots;
 
         walk(&mut revs, &mut PackHint(self));
 
@@ -420,7 +419,7 @@ impl Packer {
         // Tags may introduce more commits in the second walk, so this
         // does not *always* guarantee that trees are always visited
         // with their full paths.
-        for oid in &extra_roots {
+        for oid in extra_roots.iter() {
             if r.lookup_object(oid).is_none_or(|obj| !obj.has(SEEN)) {
                 revs.add_pending_oid(b"", oid, 0);
             }
@@ -541,19 +540,24 @@ impl Packer {
         let (mut discard_packs, mut fresh_packs) = (BTreeMap::new(), BTreeMap::new());
         self.ignore_packed_keep_in_core = true;
 
+        let mut twice = Vec::new();
         let mut buf = Vec::new();
         while strbuf::getline(&mut buf, &mut stdin()) {
-            if let Some(name) = buf.strip_prefix(b"-") {
-                discard_packs.insert(name.to_vec(), None);
-            } else if !buf.is_empty() {
-                fresh_packs.insert(buf.clone(), None);
+            let name = strbuf::until_nul(&buf);
+            if let Some(name) = name.strip_prefix(b"-") {
+                if discard_packs.insert(name.to_vec(), None).is_some() {
+                    twice.push(name.to_vec());
+                }
+            } else if !buf.is_empty() && fresh_packs.insert(name.to_vec(), None).is_some() {
+                twice.push(name.to_vec());
             }
         }
 
         for p in repo_packs(self.r) {
             let name = p.basename();
             match fresh_packs.get_mut(name).or_else(|| discard_packs.get_mut(name)) {
-                Some(item) => *item = Some(p),
+                // Only one of two equal names finds the pack.
+                Some(item) => *item = (!twice.iter().any(|t| t == name)).then_some(p),
                 // This pack wasn't mentioned in either the "fresh" or
                 // "discard" list, so the caller didn't know about it.
                 //
@@ -792,9 +796,9 @@ impl Packer {
                     continue;
                 }
                 let Some(commit) = lookup_commit(r, oid) else { die!("could not find commit {}", oid) };
-                // Skipping island propagation for boundary commits would be a
-                // no-op, as they are not in the marks.
-                self.note_commit(commit);
+                // Skip island propagation for boundary commits, as the regular
+                // traversal does.
+                self.note_commit(commit, exclude);
             } else if ty == ObjectType::Tree && self.opt.use_delta_islands {
                 self.record_tree_depth(oid, path);
             }

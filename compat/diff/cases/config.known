@@ -1,0 +1,12 @@
+{
+ "git config --get-color a.yes": {
+  "differs": [
+   "status",
+   "stderr"
+  ],
+  "upstream status": -11,
+  "status": 128,
+  "stdout": "",
+  "stderr": "error: missing value for 'a.yes'\nfatal: bad config line 11 in file .git/config\n"
+ }
+}

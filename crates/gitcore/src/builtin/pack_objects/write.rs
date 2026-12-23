@@ -12,8 +12,8 @@ use crate::odb::streaming::OdbStream;
 use crate::pack_bitmap_write::BitmapWriter;
 use crate::pack_objects::{ObjectEntry, PackingData};
 use crate::pack_write::{
-    MAX_PACK_OBJECT_HEADER, WRITE_MTIMES, create_tmp_packfile, encode_in_pack_object_header, fixup_pack_header_footer,
-    rename_tmp_packfile_idx, stage_tmp_packfiles, write_pack_header,
+    MAX_PACK_OBJECT_HEADER, WRITE_MTIMES, create_tmp_packfile, encode_in_pack_object_header, encode_ofs_delta,
+    fixup_pack_header_footer, rename_tmp_packfile_idx, stage_tmp_packfiles, write_pack_header,
 };
 use crate::packfile::{OBJ_BAD, OBJ_OFS_DELTA, OBJ_REF_DELTA, PACK_HEADER_SIZE, PackCursor, PackedGit};
 use crate::pkt_line::LARGE_PACKET_DATA_MAX;
@@ -49,21 +49,6 @@ fn copy_pack_data(f: &mut Hashfile, p: &PackedGit, cursor: &mut PackCursor, mut 
         offset += avail as i64;
         len -= avail as i64;
     }
-}
-
-/// Deltas with relative base contain an additional encoding of the relative
-/// offset for the delta base from this object's position in the pack.
-fn encode_ofs_delta(mut ofs: i64, buf: &mut [u8; MAX_PACK_OBJECT_HEADER]) -> &[u8] {
-    let mut pos = buf.len() - 1;
-    buf[pos] = (ofs & 127) as u8;
-    ofs >>= 7;
-    while ofs != 0 {
-        ofs -= 1;
-        pos -= 1;
-        buf[pos] = 128 | (ofs & 127) as u8;
-        ofs >>= 7;
-    }
-    &buf[pos..]
 }
 
 /// `compute_write_order()` and its helpers
@@ -682,10 +667,7 @@ impl Packer {
     }
 
     pub(super) fn write_excluded_by_configs(&self) {
-        // In C, these are in no particular order.
-        let mut oids: Vec<_> = self.excluded_by_config.iter().collect();
-        oids.sort();
-        for oid in oids {
+        for oid in self.excluded_by_config.iter() {
             let Some((pack_hash_hex, uri)) = self.opt.configured_exclusions.get(oid) else {
                 BUG!("configured exclusion wasn't configured");
             };

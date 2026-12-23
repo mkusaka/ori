@@ -259,7 +259,7 @@ impl Progress {
         if let Some(tp) = &self.throughput {
             trace2::data_intmax_id("progress", id, "total_bytes", tp.curr_total as i64);
         }
-        trace2::region_leave_id("progress", &self.title, id);
+        trace2::region_leave_id("progress", xstrfmt!("{}", self.title), id);
         clear_progress_signal();
     }
 
@@ -294,7 +294,7 @@ fn start_progress_delay(
         split: false,
     };
     set_progress_signal();
-    trace2::region_enter("progress", &progress.title, Some(r));
+    trace2::region_enter("progress", xstrfmt!("{}", progress.title), Some(r));
     progress
 }
 

@@ -521,8 +521,8 @@ fn write_ondisk_index(repo: &'static Repository, oid: &ObjectId, path: &[u8]) ->
     if lock.hold(repo, path, 0) < 0 {
         return error_errno!("unable to acquire index lock");
     }
-    // Commits the lock or rolls it back.
     if !index.write_locked(&mut lock, COMMIT_LOCK) {
+        lock.rollback();
         return error!("unable to write new index file");
     }
     0

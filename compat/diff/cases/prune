@@ -38,3 +38,6 @@ git -C shallow.git prune -n; cat shallow.git/shallow
 mkdir w; cd w; git --git-dir=../.git prune -v
 mkdir empty; cd empty; git init -q; git prune -v
 mkdir none; cd none; GIT_CEILING_DIRECTORIES=$PWD/.. git prune
+git -c gc.recentObjectsHook="sed 's/\$/x/' $PWD/lost" prune -v --expire=2006-01-01
+git -c gc.recentObjectsHook="sed 's/\$/ x/' $PWD/lost" prune -v --expire=2006-01-01
+git -c gc.recentObjectsHook="tr '\\n' '\\0' <$PWD/lost; cat" prune -v --expire=2006-01-01

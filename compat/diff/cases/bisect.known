@@ -1,0 +1,21 @@
+{
+ "printf \"git bisect start '--no-checkout'\\ngit bisect bad tree\\n\" >../log; git bisect replay ../log; echo $?": {
+  "differs": [
+   "stdout",
+   "stderr"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "status: waiting for both 'good' and 'bad' commits\n128\n",
+  "stderr": "error: object cad7a3ed5e49202e4e5c825de528d5fed768e417 is a tree, not a commit\nfatal: Not a valid commit name cad7a3ed5e49202e4e5c825de528d5fed768e417\n"
+ },
+ "git bisect start --no-checkout; rm .git/BISECT_HEAD; echo ref: refs/heads/unborn >.git/HEAD; git bisect bad; echo $?": {
+  "differs": [
+   "stderr"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "status: waiting for both 'good' and 'bad' commits\n1\n",
+  "stderr": "error: Bad rev input: HEAD\n"
+ }
+}

@@ -114,7 +114,11 @@ impl ObjectId {
     /// `oidread()`: takes the first `rawsz` bytes of `raw`.
     pub fn from_raw(raw: &[u8], algo: HashAlgo) -> ObjectId {
         let mut hash = [0; MAX_RAWSZ];
-        hash[..algo.rawsz()].copy_from_slice(&raw[..algo.rawsz()]);
+        // The sizes are constants in each arm, which makes the copies cheap.
+        match algo {
+            HashAlgo::Sha1 => hash[..SHA1_RAWSZ].copy_from_slice(&raw[..SHA1_RAWSZ]),
+            HashAlgo::Sha256 => hash.copy_from_slice(&raw[..MAX_RAWSZ]),
+        }
         ObjectId { hash, algo }
     }
 

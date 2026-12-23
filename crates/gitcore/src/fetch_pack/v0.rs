@@ -224,11 +224,11 @@ impl FetchPack {
         let mut got_ready = false;
 
         // Send unconditional haves from --negotiation-include
-        for oid in khash_order(&existing_oids(args.negotiation_include_tips.as_ref())) {
+        for oid in existing_oids(args.negotiation_include_tips.as_ref()).iter() {
             packet_buf_write(&mut req_buf, format_args!("have {oid}\n"));
             print_verbose!(args, "have {}", oid);
             count += 1;
-            if let Some(commit) = lookup_commit(repo, &oid) {
+            if let Some(commit) = lookup_commit(repo, oid) {
                 negotiator.have_sent(commit);
             }
         }

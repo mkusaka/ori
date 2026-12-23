@@ -7,6 +7,7 @@
 use crate::bswap::{get_be32, get_be64};
 use crate::chunk_format::{ChunkFile, oid_version};
 use crate::csum_file::hashfile_checksum_valid;
+use crate::dir::remove_path;
 use crate::hash::{HashAlgo, ObjectId};
 use crate::hash_lookup::bsearch_hash;
 use crate::hex::get_oid_hex;
@@ -21,8 +22,8 @@ use crate::progress::{start_delayed_progress, start_sparse_progress};
 use crate::repository::Repository;
 use crate::stdio::Stream;
 use crate::trace2;
-use crate::usage::{b, errno, set_errno};
-use crate::wrapper::{close, fstat, is_missing_file_error, rmdir, stat, unlink};
+use crate::usage::{b, set_errno};
+use crate::wrapper::{close, fstat, stat, unlink};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -692,22 +693,6 @@ pub(crate) fn clear_incremental_midx_files_ext(source: &OdbSourcePacked, ext: &s
     });
 }
 
-/// `remove_path()` of dir.c: removes the file and the directories that become
-/// empty.
-fn remove_path(name: &[u8]) -> bool {
-    if unlink(name) != 0 && !is_missing_file_error(errno()) {
-        return false;
-    }
-    let mut dirs = name;
-    while let Some(slash) = dirs.iter().rposition(|&c| c == b'/') {
-        dirs = &dirs[..slash];
-        if crate::setup::original_cwd().is_some_and(|cwd| cwd == dirs) || rmdir(dirs) != 0 {
-            break;
-        }
-    }
-    true
-}
-
 fn close_all_midx(r: &Repository) -> &'static OdbSourcePacked {
     let files = r.objects().source().files();
     for dir in files.dirs() {
@@ -721,7 +706,7 @@ fn close_all_midx(r: &Repository) -> &'static OdbSourcePacked {
 pub fn clear_midx_file(r: &Repository) {
     let packed = close_all_midx(r);
     let midx = get_midx_filename(packed);
-    if !remove_path(&midx) {
+    if remove_path(&midx) != 0 {
         die!("failed to clear multi-pack-index at {}", b(&midx));
     }
     clear_midx_files_ext(packed, MIDX_EXT_BITMAP, None);
@@ -733,7 +718,7 @@ pub fn clear_midx_file(r: &Repository) {
 pub fn clear_incremental_midx_files(r: &Repository, keep_hashes: Option<&[Vec<u8>]>) {
     let packed = close_all_midx(r);
     let chain = get_midx_chain_filename(packed);
-    if keep_hashes.is_none() && !remove_path(&chain) {
+    if keep_hashes.is_none() && remove_path(&chain) != 0 {
         die!("failed to clear multi-pack-index chain at {}", b(&chain));
     }
     for ext in [MIDX_EXT_BITMAP, MIDX_EXT_REV, MIDX_EXT_MIDX] {

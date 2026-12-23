@@ -6,6 +6,7 @@ use crate::abspath::{
 use crate::chdir_notify::{self, chdir_notify, reparent_relative_path};
 use crate::config::*;
 use crate::copy::copy_file;
+use crate::cstdlib::c_str;
 use crate::ctype::{isalnum, isspace};
 use crate::dir::{Dir, dir_inside_of, is_inside_dir, read_dir};
 use crate::environment::{Flag, Text, fspatheq, fspathncmp, git_default_config, git_default_core_config};
@@ -23,7 +24,7 @@ use crate::repository::{
     SetGitdirArgs, leak,
 };
 use crate::stdio::exit;
-use crate::strbuf;
+use crate::strbuf::{self, until_nul};
 use crate::trace::TRACE_SETUP;
 use crate::usage::{b, errno, strerror};
 use crate::worktree::repair_worktrees_after_gitdir_move;
@@ -87,6 +88,7 @@ pub fn prefix_path_gently(
     mut remaining_prefix: Option<&mut usize>,
     path: &[u8],
 ) -> Option<Vec<u8>> {
+    let path = until_nul(path);
     if is_absolute_path(path) {
         if let Some(r) = remaining_prefix.as_deref_mut() {
             *r = 0;
@@ -102,6 +104,7 @@ pub fn prefix_path_gently(
 }
 
 pub fn prefix_path(repo: &'static Repository, prefix: Option<&[u8]>, path: &[u8]) -> Vec<u8> {
+    let path = until_nul(path);
     prefix_path_gently(repo, prefix, None, path).unwrap_or_else(|| {
         let hint_path = repo.work_tree().unwrap_or_else(|| repo.git_dir());
         die!("'{}' is outside repository at '{}'", b(path), b(&absolute_path(hint_path)))
@@ -218,7 +221,8 @@ pub fn get_common_dir_noenv(gitdir: &[u8]) -> (Vec<u8>, bool) {
     while matches!(data.last(), Some(b'\n' | b'\r')) {
         data.pop();
     }
-    let dir = if is_absolute_path(&data) { data } else { xstrfmt!("{}/{}", b(gitdir), b(&data)) };
+    let data = c_str(&data);
+    let dir = if is_absolute_path(data) { data.to_vec() } else { xstrfmt!("{}/{}", b(gitdir), b(data)) };
     (realpath(&dir), true)
 }
 
@@ -885,8 +889,9 @@ impl RepoDiscovery {
     }
 }
 
-fn get_device_or_die(path: &[u8]) -> libc::dev_t {
-    stat(path).unwrap_or_else(|| die_errno!("failed to stat '{}'", b(path))).st_dev
+/// `offset` is printed as blanks before the path, as upstream does.
+fn get_device_or_die(path: &[u8], offset: usize) -> libc::dev_t {
+    stat(path).unwrap_or_else(|| die_errno!("failed to stat '{:offset$}{}'", "", b(path))).st_dev
 }
 
 /// The entries of `GIT_CEILING_DIRECTORIES`. An empty entry turns off
@@ -1094,7 +1099,7 @@ fn repo_discovery_find_dir(
     // as a directory, the directory itself (bare), then the same for the
     // parent directory, and so on.
     let one_filesystem = !git_env_bool("GIT_DISCOVERY_ACROSS_FILESYSTEM", false);
-    let current_device = if one_filesystem { get_device_or_die(dir) } else { 0 };
+    let current_device = if one_filesystem { get_device_or_die(dir, 0) } else { 0 };
     loop {
         let offset = dir.len();
         if offset > min_offset {
@@ -1146,7 +1151,7 @@ fn repo_discovery_find_dir(
             return DiscoveryResult::HitCeiling;
         }
         dir.truncate((offset as usize).max(min_offset));
-        if one_filesystem && current_device != get_device_or_die(dir) {
+        if one_filesystem && current_device != get_device_or_die(dir, offset as usize) {
             return DiscoveryResult::HitMountPoint;
         }
     }

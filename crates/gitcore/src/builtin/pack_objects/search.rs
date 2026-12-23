@@ -8,7 +8,7 @@ use crate::object::ObjectType;
 use crate::odb::{disable_obj_read_lock, enable_obj_read_lock};
 use crate::pack_objects::{OE_Z_DELTA_BITS, PackingData};
 use crate::progress::{Progress, start_progress};
-use crate::usage::strerror;
+use crate::usage::io_strerror;
 use std::cmp::Ordering;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -396,7 +396,7 @@ impl Search<'_> {
                 match std::thread::Builder::new().spawn_scoped(s, move || worker(i)) {
                     Ok(handle) => handles.push(handle),
                     Err(err) => {
-                        die!("unable to create thread: {}", strerror(err.raw_os_error().unwrap_or(libc::EAGAIN)))
+                        die!("unable to create thread: {}", io_strerror(&err))
                     }
                 }
             }

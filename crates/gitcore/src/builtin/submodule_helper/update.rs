@@ -309,7 +309,8 @@ fn ensure_core_worktree(path: &[u8]) -> Result<(), i32> {
     };
     if subrepo.config_get_string("core.worktree").is_some() {
         let cfg_file = repo_git_path(subrepo, "config");
-        let rel_path = relative_path(&absolute_path(path), Some(subrepo.git_dir()));
+        let work_tree = absolute_path(path);
+        let rel_path = relative_path(&work_tree, Some(subrepo.git_dir()));
         repo_config_set_in_file(the_repository(), &cfg_file, b"core.worktree", Some(&rel_path));
     }
     Ok(())
@@ -507,7 +508,7 @@ fn update_submodule(ud: &UpdateData, ucd: &UpdateCloneData) -> Result<(), i32> {
 fn update_submodules(update_data: &UpdateData, list: Vec<CeRef>) -> i32 {
     let opts = RunProcessParallelOpts {
         tr2_category: Some("submodule"),
-        tr2_label: Some("parallel/update"),
+        tr2_label: Some(b"parallel/update"),
         processes: usize::try_from(update_data.max_jobs).unwrap_or(1),
         ungroup: false,
     };

@@ -56,7 +56,7 @@ pub fn cmd_column(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
     let mut list = Vec::new();
     let mut line = Vec::new();
     while strbuf::getline(&mut line, &mut stdin()) {
-        list.push(line.clone());
+        list.push(strbuf::until_nul(&line).to_vec());
     }
 
     let copts =

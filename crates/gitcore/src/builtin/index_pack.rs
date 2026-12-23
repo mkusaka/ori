@@ -16,8 +16,8 @@ use crate::odb::{OBJECT_INFO_FOR_PREFETCH, ODB_HAS_OBJECT_FETCH_PROMISOR, Object
 use crate::oidset::OidSet;
 use crate::pack_write::*;
 use crate::packfile::{
-    OBJ_BAD, OBJ_BLOB, OBJ_OFS_DELTA, OBJ_REF_DELTA, PACK_SIGNATURE, PackedGit, full_object_type, is_delta,
-    odb_pack_name, pack_version_ok, parse_pack_header_option,
+    BadOfsDelta, OBJ_BAD, OBJ_BLOB, OBJ_OFS_DELTA, OBJ_REF_DELTA, PACK_SIGNATURE, PackedGit, full_object_type,
+    is_delta, odb_pack_name, pack_version_ok, parse_ofs_delta, parse_pack_header_option,
 };
 use crate::parse::{git_env_bool, strtoumax};
 use crate::patch_delta::patch_delta;
@@ -32,7 +32,7 @@ use crate::stdio::Stream;
 use crate::strbuf::{self, add_humanised_bytes, skip_to_optional_arg};
 use crate::thread_utils::online_cpus;
 use crate::tree_walk::TreeDesc;
-use crate::usage::{b, errno, show_usage_if_asked, strerror};
+use crate::usage::{b, errno, io_strerror, show_usage_if_asked};
 use crate::wrapper::*;
 use crate::write_or_die::{fsync_component_or_die, write_or_die};
 use std::collections::BTreeMap;
@@ -279,29 +279,16 @@ impl Input {
                 die!("object size too large for this platform");
             }
             c = self.byte();
-            size = size.wrapping_add(usize::from(c & 0x7f) << shift);
+            size += usize::from(c & 0x7f) << shift;
             shift += 7;
         }
 
         let base = match ty {
             OBJ_REF_DELTA => DeltaBase::Name(self.oid(algo)),
-            OBJ_OFS_DELTA => {
-                let mut c = self.byte();
-                let mut base_offset = u64::from(c & 127);
-                while c & 128 != 0 {
-                    base_offset += 1;
-                    if base_offset >> 57 != 0 {
-                        bad_object(offset, fmt!(_("offset value overflow for delta base object")));
-                    }
-                    c = self.byte();
-                    base_offset = (base_offset << 7) + u64::from(c & 127);
-                }
-                let ofs_offset = offset.wrapping_sub(base_offset as i64);
-                if ofs_offset <= 0 || ofs_offset >= offset {
-                    bad_object(offset, fmt!(_("delta base offset is out of bound")));
-                }
-                DeltaBase::Offset(ofs_offset)
-            }
+            OBJ_OFS_DELTA => DeltaBase::Offset(parse_ofs_delta(offset, || self.byte()).unwrap_or_else(|e| match e {
+                BadOfsDelta::Overflow => bad_object(offset, fmt!(_("offset value overflow for delta base object"))),
+                BadOfsDelta::OutOfBound => bad_object(offset, fmt!(_("delta base offset is out of bound"))),
+            })),
             _ if full_object_type(ty).is_some() => DeltaBase::None,
             _ => bad_object(offset, fmt!(_("unknown object type {ty}"))),
         };
@@ -923,8 +910,8 @@ fn parse_pack_objects<'a>(
     let nr_objects = input.parse_pack_header();
     // This is signed in upstream, so that it runs out of memory.
     let mut objects: Vec<ObjectEntry> = Vec::new();
-    if nr_objects as i32 >= 0 && objects.try_reserve_exact(nr_objects as usize + 1).is_ok() {
-    } else {
+    let reserve = || nr_objects as i32 >= 0 && objects.try_reserve_exact(nr_objects as usize + 1).is_ok();
+    if !may_run_out_of_memory(reserve) {
         die!("Out of memory, calloc failed");
     }
     let (mut ofs_deltas, mut ref_deltas, mut delayed) = (Vec::new(), Vec::new(), Vec::new());
@@ -1020,7 +1007,7 @@ fn resolve_deltas(r: &'static Repository, resolver: &mut Resolver<'_>, opts: &Op
         std::thread::scope(|s| {
             for _ in 0..opts.nr_threads {
                 if let Err(err) = std::thread::Builder::new().spawn_scoped(s, || resolver.second_pass()) {
-                    die!("unable to create thread: {}", strerror(err.raw_os_error().unwrap_or(libc::EAGAIN)));
+                    die!("unable to create thread: {}", io_strerror(&err));
                 }
             }
         });
@@ -1353,11 +1340,8 @@ fn show_pack_info(work: &Work, nr_deltas: usize, stat_only: bool) {
 }
 
 fn repack_local_links(r: &'static Repository, outgoing_links: &OidSet) {
-    // Upstream follows its hash table.
-    let mut oids: Vec<&ObjectId> = outgoing_links.iter().collect();
-    oids.sort();
     let mut cmd = ChildProcess { git_cmd: true, in_: -1, out: -1, ..ChildProcess::default() };
-    for oid in oids {
+    for oid in outgoing_links.iter() {
         let mut info = ObjectInfo::new(WANT_SOURCE);
         if r.objects().read_object_info(oid, Some(&mut info), 0).is_err() {
             // Missing; assume it is a promisor object
