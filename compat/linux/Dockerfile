@@ -20,7 +20,7 @@ RUN set -eu; \
 		libcurl4-openssl-dev libexpat1-dev libpcre2-dev libssl-dev zlib1g-dev \
 		perl liberror-perl libcgi-pm-perl libio-pty-perl libauthen-sasl-perl libemail-valid-perl \
 		libio-socket-ssl-perl libnet-smtp-ssl-perl \
-		python3 apache2 gnupg openssh-client less locales procps unzip zip; \
+		python3 apache2 gnupg openssl openssh-client less locales procps unzip zip; \
 	printf 'en_US.UTF-8 UTF-8\nis_IS.UTF-8 UTF-8\nis_IS ISO-8859-1\n' >/etc/locale.gen; locale-gen; \
 	rm -rf /var/lib/apt/lists/*; \
 	! command -v git
