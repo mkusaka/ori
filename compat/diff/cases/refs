@@ -1,0 +1,342 @@
+# symbolic-ref
+git symbolic-ref HEAD
+git symbolic-ref --short HEAD
+git symbolic-ref -q refs/heads/main
+git symbolic-ref refs/heads/main
+git symbolic-ref refs/heads/nosuch
+git symbolic-ref a..b
+git symbolic-ref --no-recurse refs/heads/sym
+git symbolic-ref --short refs/remotes/o/HEAD
+git symbolic-ref HEAD refs/heads/side && git symbolic-ref HEAD && tail -1 .git/logs/HEAD
+git symbolic-ref -m why HEAD refs/heads/side && git reflog show -1 HEAD >/dev/null 2>&1; cat .git/logs/HEAD
+git symbolic-ref -m '' HEAD refs/heads/side
+git symbolic-ref HEAD main
+git symbolic-ref refs/heads/x 'a..b'
+git symbolic-ref refs/heads/x y
+git symbolic-ref refs/heads/x refs/heads/sym && git symbolic-ref refs/heads/x && git symbolic-ref --no-recurse refs/heads/x
+git symbolic-ref -d refs/heads/sym && git symbolic-ref refs/heads/sym
+git symbolic-ref -d HEAD
+git symbolic-ref -d refs/heads/main
+git symbolic-ref -d refs/heads/nosuch
+git symbolic-ref -d
+git symbolic-ref
+git symbolic-ref a b c
+git symbolic-ref -h
+git update-ref --no-deref HEAD HEAD && git symbolic-ref HEAD
+git update-ref --no-deref HEAD HEAD && git symbolic-ref -q HEAD
+# show-ref
+git show-ref
+git show-ref --head
+git show-ref -d
+git show-ref --head --dereference main
+git show-ref -s
+git show-ref --hash=6 v1
+git show-ref --hash=2 v1
+git show-ref --hash=x v1
+git show-ref --no-hash v1
+git show-ref --abbrev
+git show-ref --abbrev=8 -d v2
+git show-ref --abbrev -s v2
+git show-ref --branches
+git show-ref --heads
+git show-ref --tags
+git show-ref --tags --branches
+git show-ref --tags --branches --head main
+git show-ref side
+git show-ref ide
+git show-ref a dir/b
+git show-ref nosuch
+git show-ref ''
+git show-ref -q main
+git show-ref -q nosuch
+git show-ref --verify refs/heads/main refs/tags/v1
+git show-ref --verify -d refs/tags/v1
+git show-ref --verify HEAD
+git show-ref --verify main
+git show-ref --verify -q main
+git show-ref --verify -q refs/heads/main
+git show-ref --verify refs/heads/dangling
+git show-ref --verify
+git show-ref --verify refs/heads/../x
+git show-ref --exists refs/heads/main
+git show-ref --exists refs/heads/dangling
+git show-ref --exists refs/heads/nosuch
+git show-ref --exists refs/heads/dir
+git show-ref --exists refs/heads/main/x
+git show-ref --exists HEAD
+git show-ref --exists
+git show-ref --exists a b
+git show-ref --exists --verify a
+git show-ref --exists --verify --exclude-existing a
+printf 'refs/heads/main\n1 refs/heads/new\nx refs/tags/v9^{}\na..b\nrefs/tags/z' | git show-ref --exclude-existing
+printf '1 refs/heads/new\nx refs/tags/v9^{}\nrefs/tags/z' | git show-ref --exclude-existing=refs/tags/
+{ printf 'refs/x/%01100d\n' 0; echo refs/y/z; } | git show-ref --exclude-existing
+git show-ref --no-exclude-existing
+git show-ref -h
+# update-ref
+git update-ref refs/heads/new HEAD && git show-ref new
+git update-ref -m msg refs/heads/main HEAD^
+git update-ref -m '' refs/heads/main HEAD^
+git update-ref refs/heads/main HEAD^ HEAD
+git update-ref refs/heads/main HEAD HEAD^
+git update-ref refs/heads/main HEAD ''
+git update-ref refs/heads/new HEAD ''
+. ../ids; git update-ref refs/heads/new $A $Z
+. ../ids; git update-ref refs/heads/main $B $Z
+. ../ids; git update-ref refs/heads/main $Z
+git update-ref refs/heads/main nosuch
+git update-ref refs/heads/main HEAD nosuch
+git update-ref refs/heads/main HEAD:nosuch
+git update-ref refs/heads/main v1
+git update-ref refs/heads/main/x HEAD
+git update-ref refs/heads/dir HEAD
+git update-ref 'refs/heads/a..b' HEAD
+git update-ref FETCH_HEAD HEAD
+git update-ref FOO HEAD
+git update-ref foo HEAD
+git update-ref HEAD HEAD^
+git update-ref --no-deref HEAD HEAD^
+git update-ref --no-deref refs/heads/sym HEAD
+git update-ref refs/heads/sym HEAD
+git update-ref refs/heads/dangling HEAD
+git update-ref --create-reflog refs/x/y HEAD
+git update-ref -d refs/heads/side
+git update-ref -d refs/heads/side HEAD
+git update-ref -d refs/heads/side HEAD^
+. ../ids; git update-ref -d refs/heads/side $Z
+git update-ref -d refs/heads/nosuch
+git update-ref -d refs/heads/nosuch HEAD
+git update-ref -d refs/heads/sym
+git update-ref -d --no-deref refs/heads/sym
+git update-ref -d HEAD
+git update-ref -d
+git update-ref -d a b c
+git update-ref
+git update-ref a
+git update-ref a b c d
+git update-ref -z a b
+git update-ref --batch-updates a b
+git update-ref -h
+git update-ref --stdin a </dev/null
+git update-ref -d --stdin </dev/null
+git update-ref --stdin </dev/null
+echo | git update-ref --stdin
+echo ' create a b' | git update-ref --stdin
+echo 'nope a b' | git update-ref --stdin
+echo 'create' | git update-ref --stdin
+echo 'create ' | git update-ref --stdin
+echo 'create refs/heads/x' | git update-ref --stdin
+echo 'create refs/heads/x ' | git update-ref --stdin
+echo 'create refs/heads/x HEAD' | git update-ref --stdin
+echo 'create refs/heads/x HEAD HEAD' | git update-ref --stdin
+echo 'create refs/heads/x	HEAD' | git update-ref --stdin
+echo 'create "refs/heads/\170" "HEAD"' | git update-ref --stdin
+echo 'create "refs/heads/x HEAD' | git update-ref --stdin
+echo 'create "refs/heads/x"x HEAD' | git update-ref --stdin
+echo 'create a..b HEAD' | git update-ref --stdin
+echo 'create refs/heads/x nosuch' | git update-ref --stdin
+echo 'create refs/heads/main HEAD' | git update-ref --stdin
+printf 'create refs/heads/x HEAD' | git update-ref --stdin
+. ../ids; echo "create refs/heads/x $Z" | git update-ref --stdin
+printf 'create refs/heads/x HEAD\ncreate refs/heads/x HEAD\n' | git update-ref --stdin
+printf 'create refs/heads/x HEAD\ncreate refs/heads/x/y HEAD\n' | git update-ref --stdin
+echo 'update' | git update-ref --stdin
+echo 'update refs/heads/main' | git update-ref --stdin
+echo 'update refs/heads/main HEAD^' | git update-ref --stdin
+echo 'update refs/heads/main HEAD^ HEAD' | git update-ref --stdin -m batch
+echo 'update refs/heads/main HEAD HEAD^' | git update-ref --stdin
+echo 'update refs/heads/main HEAD^ ' | git update-ref --stdin
+echo 'update refs/heads/main HEAD HEAD x' | git update-ref --stdin
+echo 'update refs/heads/main HEAD nosuch' | git update-ref --stdin
+echo 'delete refs/heads/main' | git update-ref --stdin
+echo 'delete refs/heads/side HEAD' | git update-ref --stdin
+. ../ids; echo "delete refs/heads/side $Z" | git update-ref --stdin
+echo 'delete' | git update-ref --stdin
+echo 'verify refs/heads/main HEAD' | git update-ref --stdin
+echo 'verify refs/heads/main HEAD^' | git update-ref --stdin
+echo 'verify refs/heads/main' | git update-ref --stdin
+echo 'verify refs/heads/nosuch' | git update-ref --stdin
+echo 'verify' | git update-ref --stdin
+printf 'option no-deref\nupdate HEAD HEAD^\nupdate refs/heads/side HEAD\n' | git update-ref --stdin
+echo 'option nope' | git update-ref --stdin
+echo 'option no-deref x' | git update-ref --stdin
+echo 'symref-create refs/heads/s refs/heads/main' | git update-ref --stdin
+echo 'symref-create refs/heads/s' | git update-ref --stdin
+echo 'symref-create refs/heads/s a..b' | git update-ref --stdin
+echo 'symref-create refs/heads/sym refs/heads/main' | git update-ref --stdin
+echo 'symref-create refs/heads/s a b' | git update-ref --stdin
+echo 'symref-update refs/heads/sym refs/heads/main' | git update-ref --stdin --no-deref
+echo 'symref-update refs/heads/sym refs/heads/main' | git update-ref --stdin
+echo 'symref-update refs/heads/sym refs/heads/main ref refs/heads/side' | git update-ref --stdin --no-deref
+echo 'symref-update refs/heads/sym refs/heads/main ref refs/heads/other' | git update-ref --stdin --no-deref
+echo 'symref-update refs/heads/side refs/heads/main oid HEAD^' | git update-ref --stdin --no-deref
+echo 'symref-update refs/heads/side refs/heads/main oid nosuch' | git update-ref --stdin --no-deref
+echo 'symref-update refs/heads/side refs/heads/main ref a..b' | git update-ref --stdin --no-deref
+echo 'symref-update refs/heads/side refs/heads/main bad x' | git update-ref --stdin --no-deref
+echo 'symref-update refs/heads/side refs/heads/main oid' | git update-ref --stdin --no-deref
+echo 'symref-delete refs/heads/sym' | git update-ref --stdin
+echo 'symref-delete refs/heads/sym' | git update-ref --stdin --no-deref
+echo 'symref-delete refs/heads/sym refs/heads/side' | git update-ref --stdin --no-deref
+echo 'symref-delete refs/heads/sym refs/heads/x' | git update-ref --stdin --no-deref
+echo 'symref-delete refs/heads/main refs/heads/x' | git update-ref --stdin --no-deref
+echo 'symref-verify refs/heads/sym' | git update-ref --stdin
+echo 'symref-verify refs/heads/sym refs/heads/side' | git update-ref --stdin --no-deref
+echo 'symref-verify refs/heads/sym refs/heads/x' | git update-ref --stdin --no-deref
+echo 'symref-verify refs/heads/sym' | git update-ref --stdin --no-deref
+echo 'symref-verify refs/heads/nosuch' | git update-ref --stdin --no-deref
+printf 'start\nupdate refs/heads/x HEAD\nprepare\ncommit\n' | git update-ref --stdin
+printf 'start\nupdate refs/heads/x HEAD\nabort\n' | git update-ref --stdin
+printf 'start\nupdate refs/heads/x HEAD\nprepare\nabort\n' | git update-ref --stdin
+printf 'start\nupdate refs/heads/x HEAD\n' | git update-ref --stdin
+printf 'start\nupdate refs/heads/x HEAD\nprepare\n' | git update-ref --stdin
+printf 'start\nstart\n' | git update-ref --stdin
+printf 'update refs/heads/x HEAD\nstart\ncommit\n' | git update-ref --stdin
+printf 'start\nprepare\nupdate refs/heads/x HEAD\n' | git update-ref --stdin
+printf 'start\ncommit\nupdate refs/heads/x HEAD\n' | git update-ref --stdin
+printf 'start\nupdate refs/heads/x HEAD\ncommit\nstart\nupdate refs/heads/y HEAD\ncommit\n' | git update-ref --stdin
+printf 'start\nupdate refs/heads/main HEAD HEAD^\nprepare\n' | git update-ref --stdin
+printf 'start\nupdate refs/heads/main HEAD HEAD^\ncommit\n' | git update-ref --stdin
+printf 'start x\n' | git update-ref --stdin
+printf 'start\ncommit x\n' | git update-ref --stdin
+printf 'update refs/heads/main HEAD HEAD^\nupdate refs/heads/x HEAD\n' | git update-ref --stdin --batch-updates
+printf 'update refs/heads/main HEAD HEAD^\nupdate refs/heads/x nosuch\n' | git update-ref --stdin --batch-updates
+printf 'create refs/heads/main/x HEAD\ncreate refs/heads/side HEAD\ncreate refs/heads/ok HEAD\ncreate refs/heads/tag v1\nverify refs/heads/ok2 HEAD\nverify refs/heads/main HEAD^\n' | git update-ref --stdin --batch-updates
+printf 'symref-update refs/heads/sym refs/heads/main ref refs/heads/x\nsymref-create refs/heads/sym refs/heads/x\n' | git update-ref --stdin -0 --no-deref
+printf 'start\nupdate refs/heads/main HEAD HEAD^\nupdate refs/heads/x HEAD\ncommit\n' | git update-ref --stdin --batch-updates
+printf 'create refs/heads/x\0HEAD\0update refs/heads/main\0HEAD^\0HEAD\0' | git update-ref --stdin -z
+printf 'update refs/heads/main\0HEAD^\0\0' | git update-ref --stdin -z
+printf 'update refs/heads/main\0\0\0' | git update-ref --stdin -z
+printf 'update refs/heads/main\0HEAD\0' | git update-ref --stdin -z
+printf 'update refs/heads/main\0' | git update-ref --stdin -z
+printf 'update refs/heads/main' | git update-ref --stdin -z
+printf 'update refs/heads/main\0nosuch\0\0' | git update-ref --stdin -z
+printf 'create refs/heads/x\0\0' | git update-ref --stdin -z
+printf 'create refs/heads/x HEAD\0' | git update-ref --stdin -z
+printf 'delete refs/heads/main\0\0' | git update-ref --stdin -z
+printf 'verify refs/heads/main\0HEAD\0' | git update-ref --stdin -z
+printf 'verify refs/heads/main\0\0' | git update-ref --stdin -z
+printf 'symref-update refs/heads/sym\0refs/heads/main\0ref\0refs/heads/side\0' | git update-ref --stdin -z --no-deref
+printf 'symref-update refs/heads/sym\0refs/heads/main\0\0\0' | git update-ref --stdin -z --no-deref
+printf 'start\0option no-deref\0update HEAD\0HEAD^\0\0prepare\0commit\0' | git update-ref --stdin -z
+printf '\0' | git update-ref --stdin -z
+mkdir -p .git/hooks && printf '#!/bin/sh\necho "$1"\ncat\n' >.git/hooks/reference-transaction && chmod +x .git/hooks/reference-transaction && printf 'update refs/heads/x HEAD\nsymref-create refs/heads/y refs/heads/x\n' | git update-ref --stdin
+# pack-refs
+git pack-refs
+git pack-refs --all
+git pack-refs --all --no-prune
+git pack-refs --auto
+git pack-refs --include 'refs/heads/*' --exclude 'refs/heads/dir/*'
+git pack-refs --include 'refs/heads/*' --no-include
+git pack-refs x
+git pack-refs -h
+# refs
+git refs
+git refs -h
+git refs nope
+git refs optimize --all
+git refs optimize -h
+git refs exists refs/heads/main
+git refs exists refs/heads/nosuch
+git refs exists refs/heads/dir
+git refs exists
+git refs exists a b
+git refs exists -h
+git refs create refs/heads/x HEAD
+git refs create --message=why --create-reflog refs/x/y HEAD
+git refs create --message= refs/x/y HEAD
+git refs create refs/heads/main HEAD
+git refs create refs/heads/x nosuch
+. ../ids; git refs create refs/heads/x $Z
+git refs create refs/heads/x
+git refs create refs/heads/sym HEAD
+git refs create --no-deref refs/heads/sym HEAD
+git refs create -h
+git refs delete refs/heads/side
+git refs delete refs/heads/side HEAD
+git refs delete refs/heads/side HEAD^
+. ../ids; git refs delete refs/heads/side $Z
+git refs delete --no-deref refs/heads/sym
+git refs delete refs/heads/side nosuch
+git refs delete
+git refs delete -h
+git refs update refs/heads/main HEAD^
+git refs update --message=m refs/heads/main HEAD^ HEAD
+git refs update refs/heads/main HEAD^ HEAD^
+git refs update refs/heads/main nosuch
+git refs update refs/heads/main HEAD nosuch
+git refs update a
+git refs update -h
+git refs rename refs/heads/side refs/heads/other
+git refs rename --message=r refs/heads/main refs/heads/other
+git refs rename refs/heads/side refs/heads/main
+git refs rename refs/heads/nosuch refs/heads/x
+git refs rename refs/heads/a..b refs/heads/x
+git refs rename refs/heads/side side
+git refs rename x
+git refs rename -h
+git refs migrate
+git refs migrate x
+git refs migrate --ref-format=nope
+git refs migrate --ref-format=files --dry-run | sed 's|ref_migration.*||'; rm -rf .git/ref_migration.*
+git refs migrate --ref-format=files
+git refs migrate --ref-format=reftable
+git refs migrate --ref-format=reftable --no-reflog
+git refs migrate --no-ref-format
+git refs migrate -h
+git refs verify -h
+git refs verify x
+# reflog
+git reflog list
+git reflog list x
+git reflog list -h
+git reflog exists refs/heads/main
+git reflog exists refs/heads/nosuch
+git reflog exists a..b
+git reflog exists
+git reflog exists -h
+git reflog delete
+git reflog delete main
+git reflog delete nosuch@{0}
+git reflog delete main@{0}
+git reflog delete main@{1}
+git reflog delete -n --verbose main@{0} side@{0}
+git reflog delete --rewrite --updateref main@{0}
+git reflog delete --rewrite main@{1}
+git reflog delete -h
+git reflog drop
+git reflog drop main side
+git reflog drop nosuch
+git reflog drop --all
+git reflog drop --all --single-worktree
+git reflog drop --all x
+git reflog drop -h
+. ../ids; git reflog write refs/heads/main $A $B msg
+. ../ids; git reflog write HEAD $Z $B msg
+. ../ids; git reflog write refs/heads/new $Z $B 'a new entry'
+. ../ids; git reflog write refs/heads/new $Z $B "$(printf 'two\nlines')"
+. ../ids; git reflog write main $A $B msg
+. ../ids; git reflog write refs/heads/main $A x msg
+. ../ids; git reflog write refs/heads/main x $A msg
+. ../ids; git reflog write refs/heads/main $A $(echo $A | tr 0-9 1) msg
+. ../ids; git reflog write refs/heads/main $(echo $A | tr 0-9 1) $A msg
+git reflog write refs/heads/main
+git reflog write -h
+git reflog expire
+git reflog expire --all
+git reflog expire --expire=now --all
+git reflog expire --expire=now --verbose --all
+git reflog expire --expire=now -n --verbose --all
+git reflog expire --expire=never --expire-unreachable=now --verbose --all
+git reflog expire --expire=never --expire-unreachable=now --verbose --all --single-worktree
+git reflog expire --expire=never --expire-unreachable=now side main
+git reflog expire --expire=never --expire-unreachable=never --verbose main
+git reflog expire --expire=now --updateref --rewrite main
+git reflog expire --expire=bogus main
+git reflog expire --no-expire main
+git reflog expire nosuch
+git reflog expire -h
+git -c gc.reflogExpire=never -c gc.reflogExpireUnreachable=never reflog expire --all --verbose
+git -c gc.reflogExpire=now -c gc.refs/heads/side.reflogExpire=never -c gc.refs/heads/side.reflogExpireUnreachable=never reflog expire --all --verbose
+git -c gc.reflogExpire=bogus reflog expire --all
+git reflog -h
+git reflog show -h

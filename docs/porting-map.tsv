@@ -216,7 +216,7 @@ unix-socket.c	gitcore::unix_socket	ported
 unix-stream-server.c	gitcore::unix_stream_server	ported
 mailmap.c	gitcore::mailmap	ported
 reflog.c	gitcore::reflog	ported
-refspec.c	gitcore::refspec	ported (apply_negative_refspecs() waits for remote.c)
+refspec.c	gitcore::refspec	ported
 pack-refs.c	gitcore::pack_refs	ported
 list-objects-filter-options.c	gitcore::list_objects_filter_options	ported
 diff-no-index.c	gitcore::diff_no_index	ported
@@ -285,3 +285,11 @@ patch-ids.c	gitcore::patch_ids	ported
 reflog-walk.c	gitcore::reflog_walk	ported
 bisect.c	gitcore::bisect	partial (only the names of the terms)
 sequencer.c	gitcore::sequencer	partial (only append_signoff)
+builtin/symbolic-ref.c	gitcore::builtin::symbolic_ref	ported
+builtin/show-ref.c	gitcore::builtin::show_ref	ported
+builtin/update-ref.c	gitcore::builtin::update_ref	ported
+builtin/pack-refs.c	gitcore::builtin::pack_refs	ported
+builtin/refs.c	gitcore::builtin::refs	partial (verify waits for fsck.c options, list for ref-filter.c)
+builtin/reflog.c	gitcore::builtin::reflog	partial (show waits for builtin/log.c, expire --stale-fix for reachable.c)
+remote.c	gitcore::remote	ported (ahead/behind counts come from commit-reach.c)
+branch.c	gitcore::branch	ported (waits for wt-status.c and sequencer.c in worktrees with an operation in progress, and for submodule-config.c with --recurse-submodules)

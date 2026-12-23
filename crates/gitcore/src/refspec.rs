@@ -3,6 +3,7 @@
 use crate::hash::HashAlgo;
 use crate::hex::get_oid_hex;
 use crate::refs::{REFNAME_ALLOW_ONELEVEL, REFNAME_REFSPEC_PATTERN, check_refname_format, expand_ref_prefix};
+use crate::remote::RefList;
 use crate::usage::b;
 
 pub const TAG_REFSPEC: &str = "refs/tags/*:refs/tags/*";
@@ -154,8 +155,7 @@ impl Refspec {
         }
     }
 
-    /// `refname_matches_negative_refspec_item()`: also what
-    /// `apply_negative_refspecs()` removes from a list of refs.
+    /// `refname_matches_negative_refspec_item()`
     pub fn matches_negative_item(&self, refname: &[u8]) -> bool {
         self.items.iter().any(|item| item.negative && item.matches(refname))
     }
@@ -236,6 +236,11 @@ fn query_needle<'a>(query: &'a RefspecItem, caller: &str) -> (&'a [u8], bool) {
         (None, Some(dst)) => (dst, true),
         (None, None) => BUG!("{}: need either src or dst", caller),
     }
+}
+
+/// Removes the refs that a negative refspec matches.
+pub fn apply_negative_refspecs(ref_map: &mut RefList, rs: &Refspec) {
+    ref_map.retain(|ref_| !rs.matches_negative_item(&ref_.name));
 }
 
 pub fn valid_fetch_refspec(refspec: &[u8], algo: HashAlgo) -> bool {
