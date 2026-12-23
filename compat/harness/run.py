@@ -14,6 +14,9 @@ import re, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "compat"))
+sys.dont_write_bytecode = True
+from exhaustion import Recorder
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
 UP = WORK / "upstream"
 LANES = json.loads((Path(__file__).parent / "lanes.json").read_text())
@@ -124,7 +127,7 @@ def run_one(script, impl_dir, lane, out, tmp, ports, timeout, verbose, trace=Fal
     subprocess.run(["chmod", "-R", "u+rwx", str(root)], stderr=subprocess.DEVNULL)
     shutil.rmtree(root, ignore_errors=True)
     return {"script": script, "exit": rc, "timeout": timed_out, "plan": plan,
-            "skip_all": skip_all, "bail": bail, "seconds": round(time.time() - start, 2),
+            "skip_all": skip_all, "bail": bail, "started": round(start, 1), "seconds": round(time.time() - start, 2),
             "tests": tests, **({"unported": unported} if unported else {}), **({"subject": parse_subject(text)} if trace else {})}
 
 
@@ -195,7 +198,7 @@ def main():
         scripts.sort(key=lambda s: -t.get(s, 0))
     totals = {}
     timing = {s: r["seconds"] for s, r in records.items()}
-    with open(out / "results.jsonl.new", "w") as fh, cf.ThreadPoolExecutor(a.jobs) as ex:
+    with Recorder(out / "processes"), open(out / "results.jsonl.new", "w") as fh, cf.ThreadPoolExecutor(a.jobs) as ex:
         futs = [ex.submit(run_one, s, impl, a.lane, out, tmp, ports, a.timeout, a.verbose, a.trace_subject) for s in scripts]
         for i, f in enumerate(cf.as_completed(futs), 1):
             r = f.result()
