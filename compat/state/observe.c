@@ -244,7 +244,7 @@ __attribute__((constructor)) static void start(int argc, char *const *argv, char
 {
 	const char *name = getenv("ORI_OBSERVE");
 	int saved = errno;
-	char cwd[PATH_MAX];
+	char cwd[PATH_MAX], tick[PATH_MAX + 5];
 	int32_t up[24];
 	int n = 0;
 	struct proc_bsdinfo info;
@@ -258,6 +258,16 @@ __attribute__((constructor)) static void start(int argc, char *const *argv, char
 		up[n++] = pid;
 		if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info))
 			break;
+	}
+	/* See run.py: every program starts in a second of its own. */
+	snprintf(tick, sizeof(tick), "%s.tick", name);
+	if (!access(tick, F_OK)) {
+		struct timespec now;
+
+		clock_gettime(CLOCK_REALTIME, &now);
+		now.tv_sec = 0;
+		now.tv_nsec = 999999999 - now.tv_nsec;
+		nanosleep(&now, NULL);
 	}
 	record('A', 0, 0, up, n * sizeof(*up));
 	if (!getcwd(cwd, sizeof(cwd)))

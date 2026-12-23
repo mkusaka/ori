@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Controls of the comparison: every kind of difference must be found, and what
 is normalised must not be. Uses upstream only."""
-import io, os, shutil, struct, subprocess, sys, tempfile, time, zipfile
+import io, json, os, shutil, struct, subprocess, sys, tempfile, time, zipfile, zlib
 from pathlib import Path
 
 import compare, processes, programs, snapshot
@@ -176,6 +176,12 @@ def runs(directory):
         ("S", 7, 0, 0, b"/\0git\0one\0"), ("E", 7, 0, 5, b""),
         ("A", 8, 0, later, struct.pack("<i", 7)), ("S", 8, 0, later, b"/\0git\0two\0")]) for later in (6, 6 + 10 ** 9))
     check("knows a process id that is used again", [len(processes.read(log, [])) for log in (first, second)] == [1, 2])
+    Path(f"{log}.tick").touch()
+    observe("cd r; git rev-parse; git rev-parse")
+    Path(f"{log}.tick").unlink()
+    # The clock of the records is not that of the seconds, but as fast.
+    times = [time for _, kind, *_, time, _ in processes.records(log.read_bytes()) if kind == "S"]
+    check("starts programs in seconds of their own", len(times) == 2 and times[1] - times[0] > 5 * 10 ** 8, str(times))
     child = observe("cd r; git -c alias.x='!kill -9 $$' x")[0].children[0]
     check("sees the signal that ended a child", child.status == "signal 9", str(child))
 
@@ -221,6 +227,9 @@ def texts(_):
             z.writestr(zipfile.ZipInfo("name", (2026, 1, when, 0, 0, 0)), contents)
         zips.append(compare.text(b"before" + out.getvalue(), None))
     check("compares the members of zip files", zips[0] == zips[1] != zips[2], str(zips))
+    check("explains only lines that come and go in upstream", compare.explained(["a", "b", "c"], ["a"], ["a", "c"])
+          and not compare.explained(["a", "b"], ["a"], ["b"]) and not compare.explained(["a", "b"], ["a"], ["a", "b", "b"])
+          and not compare.explained(["a", "b"], ["a"], ["a", "b", "d"]))
     check("explains only words that change in upstream", compare.explained(["a 1 b"], ["a 2 b"], ["a 3 b"])
           and not compare.explained(["a 1 b"], ["a 2 b"], ["a 1 c"]))
     entry = "100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0 {}\tstat file size {} valid 0"
@@ -229,9 +238,37 @@ def texts(_):
           and not compare.explained(index[0], index[1], index[3]) and not compare.explained(index[0], index[3], index[1]))
 
 
+def classes(directory):
+    """The class of a difference, from made-up runs in which one file has one line."""
+    def classified(**values):
+        out = Path(tempfile.mkdtemp(dir=directory)) / "lane/script"
+        for name, value in values.items():
+            run = out / name.replace("_", "-")
+            run.mkdir(parents=True)
+            (run / "result.json").write_text("{}")
+            (run / "states.jsonl").write_text(json.dumps(["1", 0, {"file": value}, []]) + "\n")
+            (run / "log.z").write_bytes(zlib.compress(b""))
+            (run / "tap").write_text("")
+        return [d[-1] for d in compare.differences(out)]
+    a, b, c = "x 1", "x 2", "y 1 z"
+    for wanted, runs in [
+        ([], dict(upstream=a, ori=a)),
+        ([""], dict(upstream=a, ori=b)),
+        ([""], dict(upstream=a, ori=b, upstream_2=a, ori_2=b, upstream_3=a, ori_3=b, upstream_tick=a)),
+        (["not repeated"], dict(upstream=a, ori=b, upstream_2=a, ori_2=a)),
+        (["not repeated"], dict(upstream=a, ori=a, upstream_2=a, ori_2=b)),
+        (["not repeated"], dict(upstream=a, ori=b, upstream_2=a, ori_2=a, upstream_tick=c)),
+        (["clock"], dict(upstream=a, ori=b, upstream_2=a, ori_2=a, upstream_tick=a, upstream_start=b)),
+        (["nondeterministic"], dict(upstream=a, ori=b, upstream_2=b, ori_2=a, upstream_tick=b)),
+        (["unclear"], dict(upstream=a, ori=b, upstream_2=c, ori_2=b)),
+    ]:
+        found = classified(**runs)
+        check(f"gives {runs} the class {wanted}", found == wanted, str(found))
+
+
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, states, reftables, runs:
+        for test in texts, classes, states, reftables, runs:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)

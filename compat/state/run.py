@@ -8,11 +8,17 @@ the same directory, so that no path differs. After each test the state of the
 trash directory is recorded (hook.sh, snapshot.py); all the time each program
 of the implementation records its arguments, output, exit status and children
 (observe.c, processes.py). If something differs that differences.tsv does not explain, both
-run up to two more times: a difference is open only if it is always there and
-upstream never differs there from itself.
+run up to two more times. No later run removes a difference; the differences of all
+pairs are counted, and the later runs only give them a class (differences() in
+compare.py). For those without an explanation upstream runs twice more with the clock
+forced in the tests concerned: once each program starts in a second of its own, once
+the test starts with a second.
 
 Everything is kept below .work/state/<label>/<lane>/<script>/<run>/; compare.py
-evaluates it.
+evaluates it. <label>/build.json has the version and the SHA-256 of all programs and
+of the parts of this harness that record. The programs are copied first, so that a new
+installation cannot change a run. The same command goes on after a stop with the
+scripts that are not complete; with other programs or another harness it is refused.
 """
 import argparse, concurrent.futures as cf, fnmatch, hashlib, json, os, re, shutil, signal, subprocess, sys, threading
 import time, zlib
@@ -24,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
 UP = WORK / "upstream"
 LANES = json.loads((ROOT / "compat/harness/lanes.json").read_text())
+RECORDING = "run.py", "hook.sh", "observe.c", "snapshot.py", "programs.py"
 PORTS = ("LIB_HTTPD_PORT", "LIB_GIT_DAEMON_PORT", "LIB_GIT_SVN_PORT", "SVNSERVE_PORT", "P4DPORT")
 
 
@@ -43,13 +50,24 @@ def end_with_parent():
 
 class Recorder(threading.Thread):
     """Answers hook.sh: records the state after each test."""
-    def __init__(self, pipe, log, trash, store, out):
+    def __init__(self, pipe, log, trash, store, out, clock="", tests=()):
         super().__init__(daemon=True)
         self.pipe, self.log, self.out = pipe, log, out
         self.snapshots = snapshot.Snapshots(trash, store, int(time.time()) - 1)
         self.failure = None
+        self.clock, self.tests, self.tick = clock, tests, Path(f"{log}.tick")
+        self.before(1)
         os.mkfifo(pipe)
         os.mkfifo(f"{pipe}.reply")
+
+    def before(self, test):
+        """Forces the clock for the tests whose differences may depend on it. Git compares times
+        in seconds, e.g. that of a file with that of the index."""
+        self.tick.unlink(missing_ok=True)
+        if test in self.tests and self.clock == "tick":
+            self.tick.touch()  # observe.c looks for it
+        elif test in self.tests and self.clock == "start":
+            time.sleep(1 - time.time() % 1)
 
     def run(self):
         with open(self.out, "w") as out:
@@ -64,11 +82,13 @@ class Recorder(threading.Thread):
                     self.failure = self.failure or f"after test {test}: {e!r}"
                     changed, removed = {}, []
                 out.write(json.dumps([test, os.path.getsize(self.log), changed, removed]) + "\n")
+                if test.isdigit():
+                    self.before(int(test) + 1)
                 with open(f"{self.pipe}.reply", "w") as reply:
                     reply.write("done\n")
 
 
-def run_one(script, prefix, lane, directory, out, timeout):
+def run_one(script, prefix, lane, directory, out, timeout, clock="", tests=()):
     global script_group
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
@@ -85,7 +105,7 @@ def run_one(script, prefix, lane, directory, out, timeout):
                BASH_ENV=str(Path(__file__).with_name("hook.sh")), ORI_STATE_SCRIPT=script, ORI_STATE_PIPE=str(pipe))
     env.update(dict.fromkeys(PORTS, str(50000 + int(re.match(r"t(\d+)", script)[1]))))
     store = snapshot.Store(out.parents[2] / "contents")
-    recorder = Recorder(pipe, log, directory / f"trash directory.{script[:-3]}", store, out / "states.jsonl")
+    recorder = Recorder(pipe, log, directory / f"trash directory.{script[:-3]}", store, out / "states.jsonl", clock, tests)
     recorder.start()
     start, timed_out = time.time(), False
     with open(out / "tap", "wb") as tap:
@@ -133,7 +153,7 @@ def remove(directory):
 def run_script(script, base, lane, timeout):
     directory, out = WORK / "state/run" / f"{lane}-{script[:-3]}", base / lane / script[:-3]
     shutil.rmtree(out, ignore_errors=True)
-    for number in "", "-2", "-3":
+    for number in compare.PAIRS:
         # First ori: usually nothing is left after that.
         order = ("upstream", "ori") if not number else ("ori", "upstream")
         for prefix in order:
@@ -141,6 +161,9 @@ def run_script(script, base, lane, timeout):
                 run_one(script, base / "programs" / prefix, lane, directory, out / (prefix + number), timeout)
         if not compare.is_open(compare.differences(out)):
             break
+    tests = {int(d[1]) for d in compare.differences(out) if d[-1] in compare.UNEXPLAINED and d[1].isdigit()}
+    for name in compare.CLOCK if tests else ():
+        run_one(script, base / "programs/upstream", lane, directory, out / name, 5 * timeout, name.split("-")[1], tests)
     (out / "done").touch()
     return script, compare.differences(out)
 
@@ -153,29 +176,26 @@ def main():
     ap.add_argument("--label", default="state")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--timeout", type=int, default=1800)
-    ap.add_argument("--resume", action="store_true", help="only scripts without a result")
     ap.add_argument("tests", nargs="*")
     a = ap.parse_args()
     base = WORK / "state" / a.label
-    meta = {name: hashlib.sha256(Path(prefix, "bin/git").read_bytes()).hexdigest()
-            for name, prefix in (("upstream", a.upstream), ("ori", a.ori))}
-    # The results of one label are those of one pair of binaries.
-    if (base / "meta.json").exists():
-        old = json.loads((base / "meta.json").read_text())
-        if any(old[k] != meta[k] for k in meta):
-            sys.exit(f"{base} has results of other binaries")
+    build = {name: programs.build(prefix) for name, prefix in (("upstream", a.upstream), ("ori", a.ori))}
+    build["harness"] = {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest() for name in RECORDING}
+    if (base / "build.json").exists():
+        old = json.loads((base / "build.json").read_text())
+        if differing := [k for k in build if old.get(k) != build[k]]:
+            sys.exit(f"{base} has the results of another run: other {', '.join(differing)}")
+    elif any(base.glob("*/*/done")):
+        sys.exit(f"{base} has results without build.json")
     else:
+        shutil.rmtree(base / "programs", ignore_errors=True)
         for name, prefix in ("upstream", a.upstream), ("ori", a.ori):
             programs.observed(prefix, base / "programs" / name)
-        git = ["git", "-C", str(ROOT)]
-        meta["commit"] = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-        meta["modified"] = subprocess.run([*git, "status", "--porcelain"], capture_output=True, text=True).stdout
-        (base / "meta.json").write_text(json.dumps(meta, indent=1))
+        (base / "build.json").write_text(json.dumps(build, indent=1) + "\n")
     scripts = sorted(p.name for p in (UP / "t").glob("t[0-9]*.sh"))
     if a.tests:
         scripts = [s for s in scripts if any(fnmatch.fnmatch(s, g.rstrip("*") + "*") for g in a.tests)]
-    if a.resume:
-        scripts = [s for s in scripts if not (base / a.lane / s[:-3] / "done").exists()]
+    scripts = [s for s in scripts if not (base / a.lane / s[:-3] / "done").exists()]
     with cf.ProcessPoolExecutor(a.jobs, initializer=end_with_parent) as pool:
         futures = [pool.submit(run_script, s, base, a.lane, a.timeout) for s in scripts]
         for i, future in enumerate(cf.as_completed(futures), 1):
