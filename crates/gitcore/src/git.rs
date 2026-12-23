@@ -2,7 +2,7 @@
 
 use crate::alias::{alias_lookup, list_aliases, split_cmdline};
 use crate::builtin::{
-    add, apply, archive, backfill, bisect, blame, branch, bugreport, bundle, cat_file, check_attr, check_ignore,
+    add, am, apply, archive, backfill, bisect, blame, branch, bugreport, bundle, cat_file, check_attr, check_ignore,
     check_mailmap, check_ref_format, checkout_index, checkout_worker, clean, clone, column, commit, commit_graph,
     commit_tree, config, count_objects, credential, credential_cache, credential_cache_daemon, credential_store,
     describe, diagnose, diff, diff_files, diff_index, diff_pairs, diff_tree, difftool, fast_export, fast_import, fetch,
@@ -397,7 +397,7 @@ fn run_builtin(p: &CmdStruct, mut argv: Vec<Vec<u8>>, repo: &'static Repository)
 
 static COMMANDS: &[CmdStruct] = &[
     cmd("add", Some(add::cmd_add), RUN_SETUP | NEED_WORK_TREE),
-    cmd("am", None, RUN_SETUP | NEED_WORK_TREE),
+    cmd("am", Some(am::cmd_am), RUN_SETUP | NEED_WORK_TREE),
     cmd("annotate", Some(blame::cmd_blame), RUN_SETUP),
     cmd("apply", Some(apply::cmd_apply), RUN_SETUP_GENTLY),
     cmd("archive", Some(archive::cmd_archive), RUN_SETUP_GENTLY),

@@ -291,7 +291,7 @@ builtin/credential-cache--daemon.c	gitcore::builtin::credential_cache_daemon	por
 revision.c	gitcore::revision	ported
 graph.c	gitcore::graph	ported
 pretty.c	gitcore::pretty	ported
-log-tree.c	gitcore::log_tree	partial (--remerge-diff waits for merge-ort.c)
+log-tree.c	gitcore::log_tree	ported
 line-range.c	gitcore::line_range	ported
 line-log.c	gitcore::line_log	ported
 diff-lib.c	gitcore::diff_lib	ported
@@ -447,3 +447,4 @@ builtin/show-branch.c	gitcore::builtin::show_branch	ported
 builtin/fast-export.c	gitcore::builtin::fast_export	ported
 builtin/fast-import.c	gitcore::builtin::fast_import	ported
 decorate.c	gitcore::decorate	ported
+builtin/am.c	gitcore::builtin::am	ported
