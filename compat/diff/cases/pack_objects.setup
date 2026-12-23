@@ -1,0 +1,65 @@
+git init -q -b main --template= .
+git config core.logAllRefUpdates false
+git config maintenance.auto false
+git config pack.threads 1
+tick() {
+	t=$((${t:-1112911993} + 60))
+	GIT_COMMITTER_DATE="$t -0700" GIT_AUTHOR_DATE="$t -0700"
+	export GIT_COMMITTER_DATE GIT_AUTHOR_DATE
+}
+commit() { tick; git add -A && git commit -q --allow-empty -m "$1"; }
+mkdir -p dir/sub other
+seq 1 2000 >numbers
+seq 1 300 | sed 's/$/ line of text/' >dir/text
+echo a >dir/sub/a
+commit first
+git tag -a -m 'tag one' v1
+for i in 1 2 3 4 5 6 7 8; do
+	sed "${i}3s/\$/ changed $i/" numbers >n && mv n numbers
+	sed "${i}0s/line/LINE $i/" dir/text >n && mv n dir/text
+	cp numbers other/copy$i; echo $i >>dir/sub/a
+	commit "main $i"
+done
+git tag light HEAD~1
+git checkout -q -b side HEAD~4
+for i in 1 2 3; do sed "$((i * 100))d" numbers >n && mv n numbers; echo $i >dir/s$i; commit "side $i"; done
+git tag -a -m 'tag of side' vside
+git checkout -q main
+tick; git merge -q -s ours -m 'merge side' side
+echo 'numbers -delta' >.gitattributes; mv .gitattributes .git/info/attributes 2>/dev/null || { mkdir -p .git/info; mv .gitattributes .git/info/attributes; }
+awk 'BEGIN { srand(1); for (i = 0; i < 30000; i++) printf "%c", 65 + int(rand() * 26) }' >random
+commit 'random data'
+rm .git/info/attributes
+git repack -q -a -d --threads=1
+echo new >new; commit 'new, loose'
+echo newer >new; commit 'newer, loose'
+git rev-list --objects --all >all
+git rev-list --objects --all --no-object-names >names
+git cat-file --batch-all-objects --batch-check='%(objectname)' >oids
+# Copies: packed with a bitmap; in several packs with a multi-pack-index
+git clone -q --mirror --no-local --template= . bitmap.git
+git -C bitmap.git repack -q -a -d -b --threads=1
+git clone -q --mirror --no-local --template= . midx.git
+git -C midx.git -c pack.threads=1 repack -q -a -d
+printf 'new tag\n' | git -C midx.git hash-object -w --stdin >/dev/null
+git -C midx.git update-ref refs/heads/more $(git -C midx.git commit-tree -p main -m more v1^{tree})
+git -C midx.git repack -q -d
+git -C midx.git multi-pack-index write --bitmap --preferred-pack=$(ls midx.git/objects/pack | grep 'idx$' | head -1)
+# Borrows its objects
+git clone -q --bare --shared --template= . shared.git
+git -C shared.git update-ref refs/heads/own $(git -C shared.git commit-tree -p main -m own main^{tree})
+# Has things that nothing refers to, of different ages
+git clone -q --bare --no-local --template= . garbage.git
+for i in 1 2 3; do printf "garbage $i\n" | git -C garbage.git hash-object -w --stdin; done >garbage
+old=$(head -1 garbage); touch -t 200501010000 garbage.git/objects/$(echo $old | cut -c1-2)/$(echo $old | cut -c3-)
+hook=$(tail -1 garbage); touch -t 203001010000 garbage.git/objects/$(echo $hook | cut -c1-2)/$(echo $hook | cut -c3-)
+gone=$(git -C garbage.git commit-tree -p main -m gone v1^{tree})
+echo $gone | git -C garbage.git pack-objects -q --revs garbage.git/objects/pack/pack >/dev/null 2>&1 || echo $gone | git -C garbage.git pack-objects -q --revs objects/pack/pack >/dev/null
+# A partial clone
+git config uploadpack.allowFilter true
+git config uploadpack.allowAnySHA1InWant true
+git clone -q --bare --no-local --template= --filter=blob:none . partial.git
+git -C partial.git config remote.origin.url /nonexistent
+git clone -q --bare --no-local --template= --depth=2 . shallow.git
+# A blob to be downloaded
+git config uploadpack.blobpackfileuri "$(git rev-parse HEAD:new) $(git rev-parse HEAD) https://example.com/pack"

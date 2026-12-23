@@ -6,9 +6,9 @@ use crate::builtin::{
     config, count_objects, credential, credential_cache, credential_cache_daemon, credential_store, diff, diff_files,
     diff_index, diff_tree, fsck, fsmonitor_daemon, get_tar_commit_id, grep, hash_object, hook, index_pack, init_db,
     interpret_trailers, log, ls_tree, mailinfo, mailsplit, merge_base, mktag, mktree, multi_pack_index, name_rev,
-    notes, pack_redundant, pack_refs, patch_id, prune_packed, read_tree, reflog, refs, replace, rev_list, rev_parse,
-    shortlog, show_index, show_ref, stripspace, symbolic_ref, unpack_file, unpack_objects, update_ref,
-    update_server_info, url_parse, var, verify_commit, verify_pack, verify_tag, write_tree,
+    notes, pack_objects, pack_redundant, pack_refs, patch_id, prune, prune_packed, read_tree, reflog, refs, replace,
+    rev_list, rev_parse, shortlog, show_index, show_ref, stripspace, symbolic_ref, unpack_file, unpack_objects,
+    update_ref, update_server_info, url_parse, var, verify_commit, verify_pack, verify_tag, write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -478,12 +478,12 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("mv", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("name-rev", Some(name_rev::cmd_name_rev), RUN_SETUP),
     cmd("notes", Some(notes::cmd_notes), RUN_SETUP),
-    cmd("pack-objects", None, RUN_SETUP),
+    cmd("pack-objects", Some(pack_objects::cmd_pack_objects), RUN_SETUP),
     cmd("pack-redundant", Some(pack_redundant::cmd_pack_redundant), RUN_SETUP | NO_PARSEOPT | DEPRECATED),
     cmd("pack-refs", Some(pack_refs::cmd_pack_refs), RUN_SETUP),
     cmd("patch-id", Some(patch_id::cmd_patch_id), RUN_SETUP_GENTLY),
     cmd("pickaxe", None, RUN_SETUP),
-    cmd("prune", None, RUN_SETUP),
+    cmd("prune", Some(prune::cmd_prune), RUN_SETUP),
     cmd("prune-packed", Some(prune_packed::cmd_prune_packed), RUN_SETUP),
     cmd("pull", None, RUN_SETUP | NEED_WORK_TREE),
     cmd("push", None, RUN_SETUP),

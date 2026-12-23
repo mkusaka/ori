@@ -271,6 +271,8 @@ builtin/verify-pack.c	gitcore::builtin::verify_pack	ported
 builtin/multi-pack-index.c	gitcore::builtin::multi_pack_index	ported
 builtin/commit-graph.c	gitcore::builtin::commit_graph	ported
 builtin/update-server-info.c	gitcore::builtin::update_server_info	ported
+builtin/pack-objects.c	gitcore::builtin::pack_objects	ported
+builtin/prune.c	gitcore::builtin::prune	ported
 builtin/pack-redundant.c	gitcore::builtin::pack_redundant	ported
 grep.c	gitcore::grep	ported (submodules and .gitmodules wait for submodule-config.c)
 builtin/grep.c	gitcore::builtin::grep	partial (--recurse-submodules waits for submodule.c)

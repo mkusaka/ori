@@ -148,7 +148,7 @@ pub fn add_unseen_recent_objects_to_traversal(
         if ignore_in_core_kept_packs && has_object_kept_pack(repo, oid, KEPT_PACK_IN_CORE) {
             return 0;
         }
-        let is_recent = oi.mtime > timestamp as i64
+        let is_recent = oi.mtime as u64 > timestamp
             || extra_recent_oids.get_or_insert_with(|| load_gc_recent_objects(r)).contains(oid);
         if !is_recent {
             return 0;
