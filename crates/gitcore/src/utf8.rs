@@ -390,7 +390,7 @@ impl Iconv {
         let (to, from) = (cstr(out_encoding), cstr(in_encoding));
         // SAFETY: both arguments are valid C strings.
         let cd = unsafe { ffi::iconv_open(to.as_ptr(), from.as_ptr()) };
-        (cd as isize != -1).then_some(Iconv(cd))
+        (cd as isize != -1).then(|| Iconv(cd))
     }
 }
 

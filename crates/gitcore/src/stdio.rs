@@ -214,9 +214,10 @@ impl Stream {
         ok
     }
 
-    /// `fclose()`: false if flushing or closing failed, or an error is pending.
+    /// `fclose()`: false if flushing or closing failed. After a write that failed, macOS keeps
+    /// the data and fails again here, while glibc has dropped it, and only `error()` tells.
     pub fn close(mut self) -> bool {
-        let pending = self.err;
+        let pending = if cfg!(target_os = "macos") { self.err } else { 0 };
         let flushed = self.flush();
         let saved = errno();
         self.owned = false;
@@ -329,4 +330,25 @@ pub fn exit(code: i32) -> ! {
     }
     // SAFETY: plain process termination; all Rust-side cleanup is done.
     unsafe { libc::_exit(code) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_after_a_failed_flush() {
+        let mut fds = [0; 2];
+        // SAFETY: there is space for two descriptors; the first is closed only here.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            libc::close(fds[0]);
+        }
+        let mut stream = Stream::from_fd(fds[1]);
+        stream.write(b"nobody reads this\n");
+        assert!(!stream.flush() && errno() == libc::EPIPE && stream.error());
+        // As a program in C does with the library of the system.
+        assert_eq!(stream.close(), !cfg!(target_os = "macos"));
+    }
 }
