@@ -365,3 +365,13 @@ path-walk.c	gitcore::path_walk	ported
 reachable.c	gitcore::reachable	ported
 delta-islands.c	gitcore::delta_islands	ported
 builtin/rev-list.c	gitcore::builtin::rev_list	ported
+match-trees.c	gitcore::match_trees	ported
+merge.c	gitcore::merge	ported
+merge-blobs.c	gitcore::merge_blobs	ported
+merge-ort.c	gitcore::merge_ort	ported
+merge-ort-wrappers.c	gitcore::merge_ort_wrappers	ported
+builtin/merge-tree.c	gitcore::builtin::merge_tree	ported
+builtin/merge-file.c	gitcore::builtin::merge_file	ported
+builtin/merge-index.c	gitcore::builtin::merge_index	ported
+builtin/merge-recursive.c	gitcore::builtin::merge_recursive	ported (not compared with upstream yet)
+builtin/rerere.c	gitcore::builtin::rerere	ported (not compared with upstream yet)

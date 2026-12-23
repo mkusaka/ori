@@ -225,6 +225,13 @@ impl<T> StringList<T> {
     }
 }
 
+/// What upstream sees of a string after splitting it in place and trimming the
+/// items: it ends after the first one.
+pub fn split_in_place_head<'a, T>(string: &'a [u8], items: &StringList<T>) -> &'a [u8] {
+    let start = string.iter().take_while(|&&c| isspace(c)).count();
+    &string[..start + items.iter().next().map_or(0, |item| item.string.len())]
+}
+
 impl<'a, T> IntoIterator for &'a StringList<T> {
     type Item = &'a StringListItem<T>;
     type IntoIter = std::slice::Iter<'a, StringListItem<T>>;
