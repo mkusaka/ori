@@ -18,12 +18,12 @@ echo staged >s; git add s; git cherry-pick t2; git status -s
 echo staged >s; git add s; git -c advice.commitBeforeMerge=false cherry-pick t2
 echo staged >s; git add s; git cherry-pick -n t2; git status -s
 git cherry-pick t3; echo "= $?"; git status; git diff; git ls-files -s; cat .git/MERGE_MSG; git rev-parse CHERRY_PICK_HEAD
-git cherry-pick t3; echo x >letters; git add letters; git cherry-pick --continue; git log -1 --format=fuller; git status
-git cherry-pick t3; echo x >letters; git add letters; EDITOR=./edit git cherry-pick --continue -e; git cat-file -p HEAD
-git cherry-pick t3; echo x >letters; git add letters; EDITOR=./edit git cherry-pick --edit --continue; git cat-file -p HEAD
-git cherry-pick t3; echo x >letters; git add letters; EDITOR=./edit git commit; git cat-file -p HEAD; git status
+git cherry-pick t3; sleep 0.1; echo x >letters; git add letters; git cherry-pick --continue; git log -1 --format=fuller; git status
+git cherry-pick t3; sleep 0.1; echo x >letters; git add letters; EDITOR=./edit git cherry-pick --continue -e; git cat-file -p HEAD
+git cherry-pick t3; sleep 0.1; echo x >letters; git add letters; EDITOR=./edit git cherry-pick --edit --continue; git cat-file -p HEAD
+git cherry-pick t3; sleep 0.1; echo x >letters; git add letters; EDITOR=./edit git commit; git cat-file -p HEAD; git status
 git cherry-pick t3; git cherry-pick --continue; git status -s
-git cherry-pick t3; echo x >letters; git add letters; git commit -q -m 'by hand'; git cherry-pick --continue; git log -1
+git cherry-pick t3; sleep 0.1; echo x >letters; git add letters; git commit -q -m 'by hand'; git cherry-pick --continue; git log -1
 git cherry-pick t3; git cherry-pick t2; git status -s
 git -c advice.mergeConflict=false cherry-pick t3
 git -c advice.resolveConflict=false cherry-pick t3; git cherry-pick t2
@@ -32,7 +32,7 @@ git -c merge.conflictStyle=diff3 cherry-pick t3; cat letters
 git -c merge.conflictStyle=zdiff3 cherry-pick t3; cat letters
 git -c commit.cleanup=scissors cherry-pick t3; cat .git/MERGE_MSG
 git cherry-pick --cleanup=scissors t3; cat .git/MERGE_MSG
-git cherry-pick --cleanup=scissors -x t3; echo x >letters; git add letters; git cherry-pick --continue; git cat-file -p HEAD
+git cherry-pick --cleanup=scissors -x t3; sleep 0.1; echo x >letters; git add letters; git cherry-pick --continue; git cat-file -p HEAD
 git cherry-pick --cleanup=verbatim t2; git cat-file -p HEAD
 git cherry-pick --cleanup=nonsense t2
 git cherry-pick -X theirs t3; git show
@@ -63,15 +63,15 @@ git cherry-pick --allow-empty t7; echo "= $?"; git status
 git cherry-pick --allow-empty --allow-empty-message t7; git cat-file -p HEAD
 git cherry-pick t2 t5; git log --format=%s; git reflog; ls -A .git
 git cherry-pick t1..t3; echo "= $?"; git status; git log --format=%s -3; for f in .git/sequencer/*; do echo "- $f"; cat $f; done
-git cherry-pick t1..t3; echo x >letters; git add letters; git cherry-pick --continue; git log --format=%s -4; ls -A .git
-git cherry-pick t1..t5; echo x >letters; git add letters; git commit -q -m own; git cherry-pick --continue; git log --format=%s; git status; ls -A .git
-git cherry-pick t1..t5; echo x >letters; git add letters; git cherry-pick --continue; git log --stat --format=%s; ls -A .git
+git cherry-pick t1..t3; sleep 0.1; echo x >letters; git add letters; git cherry-pick --continue; git log --format=%s -4; ls -A .git
+git cherry-pick t1..t5; sleep 0.1; echo x >letters; git add letters; git commit -q -m own; git cherry-pick --continue; git log --format=%s; git status; ls -A .git
+git cherry-pick t1..t5; sleep 0.1; echo x >letters; git add letters; git cherry-pick --continue; git log --stat --format=%s; ls -A .git
 git cherry-pick t1..t5; git cherry-pick --continue; ls .git/sequencer
 git cherry-pick t1..t5; git cherry-pick --quit; git status; ls -A .git
 git cherry-pick t1..t5; git cherry-pick --abort; git status; git log --format=%s -2; ls -A .git; git reflog
 git cherry-pick t1..t5; git cherry-pick --skip; git status; git log --format=%s; ls -A .git
 git cherry-pick t1..t5; git reset -q --hard; git cherry-pick --skip; git log --format=%s
-git cherry-pick t1..t5; echo x >letters; git add letters; git commit -q -m own; git cherry-pick --skip; git cherry-pick --abort; git log --format=%s -3; ls -A .git
+git cherry-pick t1..t5; sleep 0.1; echo x >letters; git add letters; git commit -q -m own; git cherry-pick --skip; git cherry-pick --abort; git log --format=%s -3; ls -A .git
 git cherry-pick t1..t5; git cherry-pick t5; ls .git/sequencer; git cherry-pick t4..t5
 git cherry-pick t1..t5; git revert --continue; git revert --abort; git revert --skip
 git cherry-pick t3; git revert --abort; git status -s
@@ -121,14 +121,14 @@ git cherry-pick t2 -- numbers; git log -1 --format=%s
 git cherry-pick t2 -- letters
 for h in pre-commit prepare-commit-msg commit-msg post-commit post-rewrite post-checkout; do ln -s ../../hook .git/hooks/$h; done; git cherry-pick t2; git log -1 --format=%B
 for h in pre-commit prepare-commit-msg commit-msg post-commit post-rewrite; do ln -s ../../hook .git/hooks/$h; done; EDITOR=./edit git cherry-pick -e t2; git log -1 --format=%B
-for h in pre-commit prepare-commit-msg commit-msg post-commit; do ln -s ../../hook .git/hooks/$h; done; git cherry-pick t3; echo x >letters; git add letters; git cherry-pick --continue; git log -1 --format=%B
+for h in pre-commit prepare-commit-msg commit-msg post-commit; do ln -s ../../hook .git/hooks/$h; done; git cherry-pick t3; sleep 0.1; echo x >letters; git add letters; git cherry-pick --continue; git log -1 --format=%B
 ln -s ../../fail .git/hooks/prepare-commit-msg; git cherry-pick t2; echo "= $?"; git status
 ln -s ../../fail .git/hooks/pre-commit; git cherry-pick t2; echo "= $?"; git status -s
 ln -s ../../fail .git/hooks/commit-msg; EDITOR=: git cherry-pick -e t2; echo "= $?"; git status
 EDITOR=false git cherry-pick -e t2; echo "= $?"; git status
 EDITOR=./edit git cherry-pick -e -x t2; git cat-file -p HEAD
 EDITOR=./edit git cherry-pick -e -n t2; git status -s
-git config rerere.enabled true; git cherry-pick t3; echo x >letters; git add letters; git cherry-pick --continue; git reset -q --hard here; git cherry-pick --rerere-autoupdate t3; git status -s; cat letters
+git config rerere.enabled true; git cherry-pick t3; sleep 0.1; echo x >letters; git add letters; git cherry-pick --continue; git reset -q --hard here; git cherry-pick --rerere-autoupdate t3; git status -s; cat letters
 git config rerere.enabled true; git cherry-pick t3; git rerere status; git rerere diff
 git cherry-pick --no-rerere-autoupdate t1..t3; cat .git/sequencer/opts
 git cherry-pick t1..t3; printf 'pick nonsense\n' >.git/sequencer/todo; git cherry-pick --continue; git status

@@ -21,7 +21,7 @@ cd top; git checkout -q x; b=$(git merge-base x y); git merge-octopus $b -- HEAD
 cd top; git checkout -q x; : >y; b=$(git merge-base x y --); git merge-resolve $b -- HEAD '[y]'; echo "=$?"; git merge-octopus $b -- HEAD '[xy]' z; echo "=$?"; git merge-octopus $b -- HEAD '?' z; echo "=$?"
 cd top; git merge-one-file -h; echo "=$?"; git merge-resolve -h; echo "=$?"; git merge-octopus -h; echo "=$?"; git merge-one-file; echo "=$?"; git merge-one-file 1 2 3 4 5 6 7; echo "=$?"; cd .git; git merge-one-file 1 2 3 4 5 6 7; echo "=$?"; git merge-resolve a -- b c; echo "=$?"
 cd top/d; git merge-resolve main -- HEAD x; echo "=$?"; git merge-octopus main -- HEAD x y; echo "=$?"; cd ../..; git merge-resolve a -- b c; echo "=$?"
-cd top; git checkout -q edit9; echo dirty >>keep; git add keep; git merge-resolve main -- HEAD x; echo "=$?"; git merge-octopus main -- HEAD x y; echo "=$?"
+cd top; git checkout -q edit9; sleep 0.1; echo dirty >>keep; git add keep; git merge-resolve main -- HEAD x; echo "=$?"; git merge-octopus main -- HEAD x y; echo "=$?"
 # A git in PATH that is not ours is not used by them, only by what asks for it.
 cd top; mkdir ../bin; printf '#!/bin/sh\necho fake "$@" >&2\nexit 9\n' >../bin/git; chmod +x ../bin/git; r=$(command -v git); PATH=$PWD/../bin:$PATH; "$r" checkout -q x; "$r" merge -s resolve -m r y; echo "=$?"; "$r" submodule status; "$r" submodule foreach git status; echo "=$?"
 # Their messages are written at once, in order with those to standard error.

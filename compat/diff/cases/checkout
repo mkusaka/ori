@@ -9,7 +9,7 @@ git checkout side-up
 git checkout HEAD
 git checkout HEAD^
 git checkout HEAD^0; git checkout side^0; git checkout main
-git checkout base; echo x >x; git add x; git commit -q -m lost; git checkout main
+git checkout base; sleep 0.1; echo x >x; git add x; git commit -q -m lost; git checkout main
 git checkout base; for i in 1 2 3 4 5 6; do git commit -q --allow-empty -m "lost $i"; done; git checkout side
 git checkout --detach
 git checkout --detach side
@@ -167,7 +167,7 @@ rm link; git checkout -- link; readlink link; git -c core.symlinks=false checkou
 chmod -x run; git checkout -- run; ls -l run | cut -c1-10
 git update-index --skip-worktree a; rm a; git checkout -- a; git checkout side; git ls-files -v
 git update-index --skip-worktree a; rm a; git checkout --ignore-skip-worktree-bits -- a; cat a; git ls-files -v a
-git update-index --assume-unchanged a; echo d >a; git checkout side; git ls-files -v
+git update-index --assume-unchanged a; sleep 0.1; echo d >a; git checkout side; git ls-files -v
 echo 'bare = true' >/dev/null; git clone -q --bare . ../b.git; cd ../b.git; git checkout main
 cd ..; git checkout main
 cd ../unborn; git checkout

@@ -9,7 +9,7 @@
   "stdout": "alt\nf\nsub\n",
   "stderr": "\nDiagnostics complete.\nAll of the gathered info is captured in 'git-diagnostics-.zip'\n"
  },
- "cd ..; mkdir n; cd n; git diagnose -s x 2>&1 | grep -Ev '^(SHA-256|built|Avail)'; rm -f *.zip": {
+ "cd ..; mkdir n; cd n; git diagnose -s x 2>&1 | grep -Ev '^(SHA-256|OpenSSL|built|Avail)'; rm -f *.zip": {
   "differs": [
    "stdout"
   ],

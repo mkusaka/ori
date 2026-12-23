@@ -1,0 +1,17 @@
+for c in $(git --list-cmds=builtins); do echo "* $c"; ~/full git $c -h; done
+for c in $(git --list-cmds=builtins); do echo "* $c"; ~/full git $c --git-completion-helper; done 2>&1 | grep -v '^   \|^$'
+for c in $(git --list-cmds=parseopt); do echo "* $c"; ~/full git $c --git-completion-helper-all; ~/full git $c --help-all; done
+printf 'q\n' | ~/full git add -i; printf 'q\n' | ~/full git add -p; printf 'q\n' | ~/full git checkout -p; printf 'q\n' | ~/full git reset -p; printf 'q\n' | ~/full git restore -p; printf 'q\n' | ~/full git stash -p; printf 'q\n' | ~/full git commit -p
+~/full git diff --no-index a b; ~/full git diff --no-index a a; ~/full git diff; ~/full git diff --exit-code; ~/full git diff --quiet; ~/full git diff --stat
+~/full git grep a; ~/full git grep nosuch; ~/full git grep -q a; ~/full git grep -O a; ~/full git grep -c a
+~/full git blame a; ~/full git blame --porcelain a; ~/full git blame --incremental a; ~/full git annotate a
+~/full git log; ~/full git log -1 --format=%s; ~/full git show; ~/full git shortlog HEAD; ~/full git shortlog -s HEAD; git log | ~/full git shortlog
+~/full git archive -l; ~/full git archive HEAD; ~/full git archive --remote=. HEAD
+~/full git help -a; ~/full git help -g; ~/full git help -c; ~/full git help v; ~/full git help
+~/full git; ~/full git --version; ~/full git -v; ~/full git -h; ~/full git --help; ~/full git --exec-path; ~/full git --html-path; ~/full git --man-path; ~/full git --info-path; ~/full git --list-cmds=builtins; ~/full git --list-cmds=alias
+~/full git v; ~/full git s; ~/full git version --build-options
+~/full git branch; ~/full git branch --show-current; ~/full git tag; ~/full git for-each-ref; ~/full git ls-files; ~/full git ls-tree HEAD; ~/full git ls-remote .; ~/full git remote -v; ~/full git config -l; ~/full git config get alias.v
+~/full git rev-parse HEAD; ~/full git rev-list HEAD; ~/full git cat-file -p HEAD; echo HEAD | ~/full git cat-file --batch; ~/full git hash-object a; ~/full git name-rev HEAD; ~/full git describe; ~/full git merge-base HEAD side; ~/full git show-ref; ~/full git show-branch
+~/full git status; ~/full git status --short; ~/full git status --porcelain=v2; ~/full git diff-index HEAD; ~/full git diff-files; ~/full git diff-tree HEAD
+~/full git notes; ~/full git notes show; ~/full git notes list HEAD; ~/full git reflog; ~/full git stash list; ~/full git worktree list; ~/full git var -l; ~/full git check-ref-format --branch main; ~/full git bisect log; ~/full git bundle create - HEAD; ~/full git count-objects -v; ~/full git fsck; ~/full git verify-pack -v nosuch
+~/full git remote-ext origin 'x y' </dev/null; echo capabilities | ~/full git remote-ext origin 'x y'; ~/full git submodule status; ~/full git submodule--helper status; ~/full git rerere status; ~/full git column --mode=column <a; ~/full git stripspace <a; ~/full git mailinfo m p <a; ~/full git interpret-trailers a; ~/full git fmt-merge-msg <a

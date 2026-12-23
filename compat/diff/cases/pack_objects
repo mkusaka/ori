@@ -37,7 +37,7 @@ git pack-objects --no-reuse-delta --window=1 a <all
 git pack-objects --no-reuse-delta --window=3 a <all
 git pack-objects --no-reuse-delta --window=250 a <all
 git pack-objects --no-reuse-delta --window=-1 a <all
-git pack-objects --no-reuse-delta --window=1000000000 a <all
+git pack-objects --no-reuse-delta --window=50000000 a <all
 git pack-objects --no-reuse-delta --depth=1 a <all
 git pack-objects --no-reuse-delta --depth=2 --window=20 a <all
 git pack-objects --depth=0 a <all

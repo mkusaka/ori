@@ -1,0 +1,67 @@
+# upload-pack
+echo main | ~/writes git pack-objects --revs --stdout --progress
+echo main | ~/writes git pack-objects --revs --stdout --all-progress --delta-base-offset --thin
+echo main | ~/writes git pack-objects --revs --stdout --progress --path-walk
+echo main | ~/writes git -c pack.threads=3 pack-objects --revs --stdout --progress
+echo main | ~/writes git pack-objects --revs --stdout --progress --no-reuse-delta --window=0
+echo | ~/writes git pack-objects --revs --stdout --progress
+echo main | ~/writes git pack-objects --revs --progress ../x
+echo nosuch | ~/writes git pack-objects --revs --stdout --progress
+git repack -adq --write-bitmap-index; echo main | ~/writes git pack-objects --revs --stdout --progress --use-bitmap-index
+git rev-parse main:f | ~/writes git pack-objects --stdout --progress
+rm -f .git/objects/$(git rev-parse HEAD^{tree} | sed 's,..,&/,'); echo main | ~/writes git pack-objects --revs --stdout --progress
+printf 'want nosuch\n' | ~/writes git upload-pack .
+~/writes git upload-pack nosuch
+# receive-pack: the pack
+cd ../bare.git; ~/writes git index-pack --stdin -v <../all.pack
+cd ../bare.git; ~/writes git index-pack --stdin --fix-thin --show-resolving-progress --report-end-of-input -v <../all.pack
+cd ../bare.git; ~/writes git index-pack --stdin --strict -v <../bad.pack
+cd ../bare.git; ~/writes git index-pack --stdin --strict -v <../warn.pack
+cd ../bare.git; ~/writes git index-pack --stdin --strict=missingSpaceBeforeEmail=warn <../bad.pack
+cd ../bare.git; ~/writes git index-pack --stdin --fsck-objects <../warn.pack
+cd ../bare.git; ~/writes git index-pack --stdin -v <../short.pack
+cd ../bare.git; ~/writes git index-pack --stdin --max-input-size=100 -v <../all.pack
+~/writes git index-pack --verify-stat ../nosuch.pack
+cd ../bare.git; ~/writes git unpack-objects <../all.pack
+cd ../bare.git; ~/writes git unpack-objects -q <../all.pack
+cd ../bare.git; ~/writes git unpack-objects --strict <../bad.pack
+cd ../bare.git; ~/writes git unpack-objects --strict <../warn.pack
+cd ../bare.git; ~/writes git unpack-objects --strict=missingSpaceBeforeEmail=warn <../bad.pack
+cd ../bare.git; ~/writes git unpack-objects <../short.pack
+cd ../bare.git; ~/writes git unpack-objects -r <../short.pack
+cd ../bare.git; ~/writes git unpack-objects --max-input-size=100 <../all.pack
+# receive-pack: is everything there?
+git rev-parse main | ~/writes git rev-list --objects --stdin --not --all --quiet --alternate-refs --progress='Checking connectivity'
+git rev-parse main | ~/writes git rev-list --objects --stdin --quiet --progress='Checking connectivity'
+rm -f .git/objects/$(git rev-parse HEAD^{tree} | sed 's,..,&/,'); git rev-parse main | ~/writes git rev-list --objects --stdin --quiet --progress='Checking connectivity'
+rm -f .git/objects/$(git rev-parse HEAD:f | sed 's,..,&/,'); git rev-parse main | ~/writes git rev-list --objects --stdin --quiet
+# receive-pack: afterwards
+git config gc.auto 1; ~/writes git maintenance run --auto --no-quiet --no-detach
+git config gc.auto 1; ~/writes git maintenance run --auto --quiet --no-detach
+git config gc.auto 1; ~/writes git gc --auto --no-detach
+git config gc.auto 1; echo oops >.git/gc.log; ~/writes git gc --auto --no-detach
+~/writes git gc
+~/writes git gc --prune=now
+~/writes git repack -a -d
+~/writes git repack -a -d --write-bitmap-index --cruft
+~/writes git prune --progress --expire=now
+~/writes git prune-packed
+~/writes git commit-graph write --reachable --progress
+git repack -adq; ~/writes git multi-pack-index write --bitmap --progress
+~/writes git update-server-info
+mkdir .git/info/refs; ~/writes git update-server-info
+~/writes git reflog expire --all --verbose
+~/writes git worktree prune -v
+~/writes git rerere gc
+~/writes git pack-refs --all
+# upload-archive
+~/writes git archive -v main
+~/writes git archive -v --format=zip main
+~/writes git archive nosuch
+~/writes git archive --format=nosuch main
+~/writes git archive main nosuch
+printf '0012argument main\n0000' | ~/writes git upload-archive .
+# receive-pack itself
+printf 0000 | ~/writes git receive-pack .
+~/writes git receive-pack nosuch
+~/writes git receive-pack --nosuch

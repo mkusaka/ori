@@ -16,15 +16,15 @@ git comit
 git bisect good
 git blame -L 5,6 a
 # Plural forms, and texts that others are inserted into.
-git checkout -q -b topic other; echo c >c; git add c; git commit -q -m three; git branch -q -u master; git status; git status -sb; git branch -vv
-git checkout --detach; echo c >c; git add c; git commit -q -m three; git checkout other
+git checkout -q -b topic other; sleep 0.1; echo c >c; git add c; git commit -q -m three; git branch -q -u master; git status; git status -sb; git branch -vv
+git checkout --detach; sleep 0.1; echo c >c; git add c; git commit -q -m three; git checkout other
 git checkout --detach; for i in 1 2 3; do git commit -q --allow-empty -m $i; done; git checkout other
-echo c >c; git add c; echo d >a; echo d >d; git status; git commit -m three; git status --short; git status --porcelain
+echo c >c; git add c; sleep 0.1; echo d >a; echo d >d; git status; git commit -m three; git status --short; git status --porcelain
 git rm --cached a; echo x >>.git/info/exclude; echo x >x; git status --ignored
-git checkout -q other; echo c >a; git commit -q -a -m three; git merge -; git status; git commit; git merge --abort; git status
-git checkout -q other; echo c >a; git commit -q -a -m three; git rebase -; git status; git rebase --abort
-git checkout -q other; echo c >a; git commit -q -a -m three; git cherry-pick -; git status; git cherry-pick --abort
-git checkout -q other; echo c >a; git commit -q -a -m three; git revert HEAD^; git status; git revert --skip
+git checkout -q other; sleep 0.1; echo c >a; git commit -q -a -m three; git merge -; git status; git commit; git merge --abort; git status
+git checkout -q other; sleep 0.1; echo c >a; git commit -q -a -m three; git rebase -; git status; git rebase --abort
+git checkout -q other; sleep 0.1; echo c >a; git commit -q -a -m three; git cherry-pick -; git status; git cherry-pick --abort
+git checkout -q other; sleep 0.1; echo c >a; git commit -q -a -m three; git revert HEAD^; git status; git revert --skip
 echo c >a; git stash; git stash list; git stash pop; git stash drop
 git bisect start; git bisect bad; git bisect good other; git bisect log; git bisect reset
 git clone . ../new; cd ../new; git commit --allow-empty -m x; git push; git fetch -v; git pull; git remote show origin

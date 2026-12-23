@@ -16,7 +16,7 @@ cd sub; git diagnose -s x >/dev/null; ../../zip git-diagnostics-x.zip
 cd sub; git diagnose -o .. -s x --mode=all >/dev/null; ../../zip ../git-diagnostics-x.zip
 git --git-dir=$PWD/.git diagnose -s x --mode=all >/dev/null; ../zip git-diagnostics-x.zip
 cd .git; git diagnose -s x | ../../stdout; rm *.zip
-known:cd ..; mkdir n; cd n; git diagnose -s x 2>&1 | grep -Ev '^(SHA-256|built|Avail)'; rm -f *.zip
+known:cd ..; mkdir n; cd n; git diagnose -s x 2>&1 | grep -Ev '^(SHA-256|OpenSSL|built|Avail)'; rm -f *.zip
 echo $PWD/alt/.git/objects >.git/objects/info/alternates; git diagnose -s x --mode=all >/dev/null; ../zip git-diagnostics-x.zip
 chmod 0 .git/hooks; git diagnose -s x --mode=all >/dev/null; chmod 755 .git/hooks; rm -f *.zip
 rm -r .git/info .git/hooks; git diagnose -s x --mode=all >/dev/null; ../zip git-diagnostics-x.zip

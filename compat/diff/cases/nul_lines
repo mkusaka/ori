@@ -93,7 +93,7 @@ printf 'diff --git "a/x\\000y" "b/x\\000z"\nnew file mode 100644\n' | git apply 
 for i in "1 h" " 1 h" "x h" "+1 h" "1h" "1" "1 h\377" "1 h\0x"; do printf "$i" >.git/gc.pid; git gc; echo $?; done
 git commit -q --amend -m "$(printf '\f x \v')"; git bundle create -q ../b HEAD^..HEAD; head -2 ../b | od -c
 git commit -q --allow-empty -m "$(printf 'x \f')"; git commit -q --allow-empty -m y; git bundle create -q ../b HEAD^..main; head -2 ../b | od -c
-echo x >b; git add b; git commit -q -m b; git checkout -q -b s v1; echo y >a; git commit -q -a -m s; git merge main; printf "ba\0x\nou\0y\nth\0z\n" >.git/MERGE_LABELS; git checkout --merge a; cat a; git checkout --conflict=diff3 a; cat a
+echo x >b; git add b; git commit -q -m b; git checkout -q -b s v1; sleep 0.1; echo y >a; git commit -q -a -m s; git merge main; printf "ba\0x\nou\0y\nth\0z\n" >.git/MERGE_LABELS; git checkout --merge a; cat a; git checkout --conflict=diff3 a; cat a
 git worktree add -q ../w; printf 'why\0x\n' >.git/worktrees/w/locked; git worktree list --porcelain | sed 's,/.*/,,'; git worktree remove ../w 2>&1 | sed 's,/.*/,,'
 git worktree add -q ../w; printf "$(cat .git/worktrees/w/gitdir)\0x\n" >.git/worktrees/w/gitdir; git worktree list | sed 's,/.*/,,'; git worktree prune -v; git worktree repair; mv ../w ../v; git worktree repair ../v 2>&1 | sed 's,/.*/,,'
 git branch y v1; printf "$(git rev-parse y)\t\tbranch 'y'\0 of x\n$(git rev-parse HEAD)\t\tz\n" >.git/FETCH_HEAD; git merge --no-ff -m m FETCH_HEAD; printf "x\0y\nz\n" >.git/FETCH_HEAD; git merge -m m FETCH_HEAD

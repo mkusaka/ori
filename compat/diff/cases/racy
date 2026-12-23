@@ -1,0 +1,196 @@
+# racy STATE; command; show. See racy.setup
+# index equal
+~/racy equal; git status --short; ~/show
+~/racy equal; git diff-files; ~/show
+~/racy equal; git diff-files -p; ~/show
+~/racy equal; git diff --stat; ~/show
+~/racy equal; git diff HEAD --name-only; ~/show
+~/racy equal; git diff-index --name-only HEAD; ~/show
+~/racy equal; git diff-index --cached --name-only HEAD; ~/show
+~/racy equal; git update-index --refresh; ~/show
+~/racy equal; git update-index --really-refresh; ~/show
+~/racy equal; git update-index -q --refresh; git diff-files; ~/show
+~/racy equal; echo n >new; git update-index --add new; ~/show
+~/racy equal; echo n >new; git add new; ~/show
+~/racy equal; echo n >new; git update-index --add new; ~/age newer; git status --short; git update-index --refresh; ~/show
+~/racy equal; echo 7 >b; ~/age equal; git update-index b; ~/age newer; git diff-files; ~/show
+~/racy equal; git add a; ~/show
+~/racy equal; git add -u; ~/show
+~/racy equal; git add --refresh .; ~/show
+~/racy equal; git commit -q -m x; git show --stat --format=%s; ~/show
+~/racy equal; git commit -q -a -m x; git show --stat --format=%s; ~/show
+~/racy equal; git commit -q -m x a; git show --stat --format=%s; ~/show
+~/racy equal; git checkout -q -- a; ~/show
+~/racy equal; git checkout -q .; ~/show
+~/racy equal; git checkout other; ~/show
+~/racy equal; git checkout -f other; ~/show
+~/racy equal; git restore a dir; ~/show
+~/racy equal; git switch --discard-changes other; ~/show
+~/racy equal; git reset; ~/show
+~/racy equal; git reset --hard; ~/show
+~/racy equal; git reset --merge one; ~/show
+~/racy equal; git reset --keep one; ~/show
+~/racy equal; git read-tree HEAD; ~/show
+~/racy equal; git read-tree -m -u HEAD other; ~/show
+~/racy equal; git read-tree --reset -u other; ~/show
+~/racy equal; git checkout-index -a; ~/show
+~/racy equal; git checkout-index -f -u -a; ~/show
+~/racy equal; git merge other; ~/show
+~/racy equal; git cherry-pick other; ~/show
+~/racy equal; git rebase one; ~/show
+~/racy equal; git stash; git stash list; git stash show -p; ~/show
+~/racy equal; git stash push -- a; git stash pop; ~/show
+~/racy equal; git stash create | wc -c; ~/show
+~/racy equal; git rm a; ~/show
+~/racy equal; git rm --cached a; ~/show
+~/racy equal; git mv a z; ~/show
+printf -- "--- a/b\n+++ b/b\n@@ -1 +1 @@\n-1\n+5\n" >p; ~/racy equal; git apply --index p; ~/show
+printf -- "--- a/b\n+++ b/b\n@@ -1 +1 @@\n-1\n+5\n" >p; ~/racy equal; git apply --cached p; ~/show
+~/racy equal; git diff >q; git checkout -q .; git apply q; ~/show
+~/racy equal; git ls-files -m; ~/show
+~/racy equal; git ls-files -s -d -m -t; ~/show
+~/racy equal; git describe --dirty --always | sed 's/^[0-9a-f]*//'; ~/show
+~/racy equal; git update-index --split-index; git update-index --no-split-index; ~/show
+~/racy equal; git update-index --split-index; echo n >new; git update-index --add new; ~/show
+~/racy equal; git update-index --index-version 4; ~/show
+~/racy equal; git update-index --assume-unchanged a; git status --short; git update-index --no-assume-unchanged a; ~/show
+~/racy equal; git update-index --chmod=+x a; ~/show
+~/racy equal; git -c core.untrackedCache=true status --short; ~/show
+~/racy equal; git -c core.trustctime=false -c core.checkStat=default status --short; ~/show
+~/racy equal; git grep -l 9; ~/show
+~/racy equal; git blame a | sed 's/^[0-9a-f]* //;s/(.*)//'; ~/show
+~/racy equal ../tree; git worktree remove ../tree; ls ..; git -C ../tree status --short
+~/racy equal ../tree; git worktree move ../tree ../moved; git -C ../moved status --short
+~/racy equal ../tree; cd ../tree; git checkout -q other; ~/show
+~/age equal; git update-index --refresh; echo n >new; git update-index --add new; ~/show
+~/age equal; git status --short; git commit -q --allow-empty -m x; ~/show
+# index newer
+~/racy newer; git status --short; ~/show
+~/racy newer; git diff-files; ~/show
+~/racy newer; git diff-files -p; ~/show
+~/racy newer; git diff --stat; ~/show
+~/racy newer; git diff HEAD --name-only; ~/show
+~/racy newer; git diff-index --name-only HEAD; ~/show
+~/racy newer; git diff-index --cached --name-only HEAD; ~/show
+~/racy newer; git update-index --refresh; ~/show
+~/racy newer; git update-index --really-refresh; ~/show
+~/racy newer; git update-index -q --refresh; git diff-files; ~/show
+~/racy newer; echo n >new; git update-index --add new; ~/show
+~/racy newer; echo n >new; git add new; ~/show
+~/racy newer; echo n >new; git update-index --add new; ~/age newer; git status --short; git update-index --refresh; ~/show
+~/racy newer; echo 7 >b; ~/age newer; git update-index b; ~/age newer; git diff-files; ~/show
+~/racy newer; git add a; ~/show
+~/racy newer; git add -u; ~/show
+~/racy newer; git add --refresh .; ~/show
+~/racy newer; git commit -q -m x; git show --stat --format=%s; ~/show
+~/racy newer; git commit -q -a -m x; git show --stat --format=%s; ~/show
+~/racy newer; git commit -q -m x a; git show --stat --format=%s; ~/show
+~/racy newer; git checkout -q -- a; ~/show
+~/racy newer; git checkout -q .; ~/show
+~/racy newer; git checkout other; ~/show
+~/racy newer; git checkout -f other; ~/show
+~/racy newer; git restore a dir; ~/show
+~/racy newer; git switch --discard-changes other; ~/show
+~/racy newer; git reset; ~/show
+~/racy newer; git reset --hard; ~/show
+~/racy newer; git reset --merge one; ~/show
+~/racy newer; git reset --keep one; ~/show
+~/racy newer; git read-tree HEAD; ~/show
+~/racy newer; git read-tree -m -u HEAD other; ~/show
+~/racy newer; git read-tree --reset -u other; ~/show
+~/racy newer; git checkout-index -a; ~/show
+~/racy newer; git checkout-index -f -u -a; ~/show
+~/racy newer; git merge other; ~/show
+~/racy newer; git cherry-pick other; ~/show
+~/racy newer; git rebase one; ~/show
+~/racy newer; git stash; git stash list; git stash show -p; ~/show
+~/racy newer; git stash push -- a; git stash pop; ~/show
+~/racy newer; git stash create | wc -c; ~/show
+~/racy newer; git rm a; ~/show
+~/racy newer; git rm --cached a; ~/show
+~/racy newer; git mv a z; ~/show
+printf -- "--- a/b\n+++ b/b\n@@ -1 +1 @@\n-1\n+5\n" >p; ~/racy newer; git apply --index p; ~/show
+printf -- "--- a/b\n+++ b/b\n@@ -1 +1 @@\n-1\n+5\n" >p; ~/racy newer; git apply --cached p; ~/show
+~/racy newer; git diff >q; git checkout -q .; git apply q; ~/show
+~/racy newer; git ls-files -m; ~/show
+~/racy newer; git ls-files -s -d -m -t; ~/show
+~/racy newer; git describe --dirty --always | sed 's/^[0-9a-f]*//'; ~/show
+~/racy newer; git update-index --split-index; git update-index --no-split-index; ~/show
+~/racy newer; git update-index --split-index; echo n >new; git update-index --add new; ~/show
+~/racy newer; git update-index --index-version 4; ~/show
+~/racy newer; git update-index --assume-unchanged a; git status --short; git update-index --no-assume-unchanged a; ~/show
+~/racy newer; git update-index --chmod=+x a; ~/show
+~/racy newer; git -c core.untrackedCache=true status --short; ~/show
+~/racy newer; git -c core.trustctime=false -c core.checkStat=default status --short; ~/show
+~/racy newer; git grep -l 9; ~/show
+~/racy newer; git blame a | sed 's/^[0-9a-f]* //;s/(.*)//'; ~/show
+~/racy newer ../tree; git worktree remove ../tree; ls ..; git -C ../tree status --short
+~/racy newer ../tree; git worktree move ../tree ../moved; git -C ../moved status --short
+~/racy newer ../tree; cd ../tree; git checkout -q other; ~/show
+~/age newer; git update-index --refresh; echo n >new; git update-index --add new; ~/show
+~/age newer; git status --short; git commit -q --allow-empty -m x; ~/show
+# index older
+~/racy older; git status --short; ~/show
+~/racy older; git diff-files; ~/show
+~/racy older; git diff-files -p; ~/show
+~/racy older; git diff --stat; ~/show
+~/racy older; git diff HEAD --name-only; ~/show
+~/racy older; git diff-index --name-only HEAD; ~/show
+~/racy older; git diff-index --cached --name-only HEAD; ~/show
+~/racy older; git update-index --refresh; ~/show
+~/racy older; git update-index --really-refresh; ~/show
+~/racy older; git update-index -q --refresh; git diff-files; ~/show
+~/racy older; echo n >new; git update-index --add new; ~/show
+~/racy older; echo n >new; git add new; ~/show
+~/racy older; echo n >new; git update-index --add new; ~/age newer; git status --short; git update-index --refresh; ~/show
+~/racy older; echo 7 >b; ~/age older; git update-index b; ~/age newer; git diff-files; ~/show
+~/racy older; git add a; ~/show
+~/racy older; git add -u; ~/show
+~/racy older; git add --refresh .; ~/show
+~/racy older; git commit -q -m x; git show --stat --format=%s; ~/show
+~/racy older; git commit -q -a -m x; git show --stat --format=%s; ~/show
+~/racy older; git commit -q -m x a; git show --stat --format=%s; ~/show
+~/racy older; git checkout -q -- a; ~/show
+~/racy older; git checkout -q .; ~/show
+~/racy older; git checkout other; ~/show
+~/racy older; git checkout -f other; ~/show
+~/racy older; git restore a dir; ~/show
+~/racy older; git switch --discard-changes other; ~/show
+~/racy older; git reset; ~/show
+~/racy older; git reset --hard; ~/show
+~/racy older; git reset --merge one; ~/show
+~/racy older; git reset --keep one; ~/show
+~/racy older; git read-tree HEAD; ~/show
+~/racy older; git read-tree -m -u HEAD other; ~/show
+~/racy older; git read-tree --reset -u other; ~/show
+~/racy older; git checkout-index -a; ~/show
+~/racy older; git checkout-index -f -u -a; ~/show
+~/racy older; git merge other; ~/show
+~/racy older; git cherry-pick other; ~/show
+~/racy older; git rebase one; ~/show
+~/racy older; git stash; git stash list; git stash show -p; ~/show
+~/racy older; git stash push -- a; git stash pop; ~/show
+~/racy older; git stash create | wc -c; ~/show
+~/racy older; git rm a; ~/show
+~/racy older; git rm --cached a; ~/show
+~/racy older; git mv a z; ~/show
+printf -- "--- a/b\n+++ b/b\n@@ -1 +1 @@\n-1\n+5\n" >p; ~/racy older; git apply --index p; ~/show
+printf -- "--- a/b\n+++ b/b\n@@ -1 +1 @@\n-1\n+5\n" >p; ~/racy older; git apply --cached p; ~/show
+~/racy older; git diff >q; git checkout -q .; git apply q; ~/show
+~/racy older; git ls-files -m; ~/show
+~/racy older; git ls-files -s -d -m -t; ~/show
+~/racy older; git describe --dirty --always | sed 's/^[0-9a-f]*//'; ~/show
+~/racy older; git update-index --split-index; git update-index --no-split-index; ~/show
+~/racy older; git update-index --split-index; echo n >new; git update-index --add new; ~/show
+~/racy older; git update-index --index-version 4; ~/show
+~/racy older; git update-index --assume-unchanged a; git status --short; git update-index --no-assume-unchanged a; ~/show
+~/racy older; git update-index --chmod=+x a; ~/show
+~/racy older; git -c core.untrackedCache=true status --short; ~/show
+~/racy older; git -c core.trustctime=false -c core.checkStat=default status --short; ~/show
+~/racy older; git grep -l 9; ~/show
+~/racy older; git blame a | sed 's/^[0-9a-f]* //;s/(.*)//'; ~/show
+~/racy older ../tree; git worktree remove ../tree; ls ..; git -C ../tree status --short
+~/racy older ../tree; git worktree move ../tree ../moved; git -C ../moved status --short
+~/racy older ../tree; cd ../tree; git checkout -q other; ~/show
+~/age older; git update-index --refresh; echo n >new; git update-index --add new; ~/show
+~/age older; git status --short; git commit -q --allow-empty -m x; ~/show

@@ -68,9 +68,9 @@ cd r && GIT_EDITOR='sed -i.bak d' git add -e; git diff --cached
 cd r && GIT_EDITOR=false git add -e; git diff --cached
 cd r && GIT_EDITOR='echo x >' git add -e; git diff --cached
 cd r && printf '100644 %s 1\tu\n100644 %s 2\tu\n100644 %s 3\tw\n' $(git rev-parse HEAD:a HEAD:b HEAD:a) | git update-index --index-info && git add --resolved; git ls-files -s
-cd r && printf '100644 %s 1\tu\n100644 %s 2\tu\n' $(git rev-parse HEAD:a HEAD:b) | git update-index --index-info && printf '<<<<<<< a\n=======\n>>>>>>> b\n' >u && git add --resolved; git ls-files -s
-cd r && printf '100644 %s 1\tu\n100644 %s 2\tu\n' $(git rev-parse HEAD:a HEAD:b) | git update-index --index-info && echo ok >u && git add --resolved -v; git ls-files -s
-cd r && printf '100644 %s 1\tu\n100644 %s 2\tu\n' $(git rev-parse HEAD:a HEAD:b) | git update-index --index-info && echo ok >u && git add -u && git ls-files -s
+cd r && printf '100644 %s 1\tu\n100644 %s 2\tu\n' $(git rev-parse HEAD:a HEAD:b) | git update-index --index-info && sleep 0.1 && printf '<<<<<<< a\n=======\n>>>>>>> b\n' >u && git add --resolved; git ls-files -s
+cd r && printf '100644 %s 1\tu\n100644 %s 2\tu\n' $(git rev-parse HEAD:a HEAD:b) | git update-index --index-info && sleep 0.1 && echo ok >u && git add --resolved -v; git ls-files -s
+cd r && printf '100644 %s 1\tu\n100644 %s 2\tu\n' $(git rev-parse HEAD:a HEAD:b) | git update-index --index-info && sleep 0.1 && echo ok >u && git add -u && git ls-files -s
 cd r && git update-index --skip-worktree a && git add a; git ls-files -s
 cd r && git update-index --skip-worktree a && git add --sparse a; git ls-files -s
 cd r && git config core.sparseCheckout true && printf '/*\n!/d\n' >.git/info/sparse-checkout && git add d/new z; git ls-files -s
