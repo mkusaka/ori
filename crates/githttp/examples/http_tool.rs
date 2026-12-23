@@ -1,12 +1,16 @@
 //! Exercises the parts of http.rs that no program shows on their own.
 
+use gitcore::hash::ObjectId;
 use gitcore::packfile_list::PackfileList;
 use gitcore::repository::the_repository;
 use gitcore::setup::setup_git_directory_gently;
+use gitcore::url::str_end_url_with_slash;
 use gitcore::usage::b;
+use gitcore::walker::{Target, Walker, WalkerOptions, walker_fetch};
 use gitcore::{die, hex, printf};
 use githttp::http::curl_sys::*;
 use githttp::http::*;
+use githttp::http_walker::{HttpWalker, get_http_walker};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -84,6 +88,61 @@ fn cmd_post(url: &[u8], data: &[u8], streamed: bool) {
     http_cleanup();
 }
 
+/// A walker that goes on for too short or too long when an object is missing.
+struct OddWalker {
+    inner: HttpWalker,
+    stop_at_once: bool,
+    /// What is fetched after the first failure.
+    others: RefCell<Vec<ObjectId>>,
+}
+
+impl Walker for OddWalker {
+    fn options(&self) -> WalkerOptions {
+        self.inner.options()
+    }
+
+    fn fetch_ref(&self, name: &[u8]) -> Option<ObjectId> {
+        self.inner.fetch_ref(name)
+    }
+
+    fn prefetch(&self, oid: &ObjectId) {
+        if !self.stop_at_once {
+            self.inner.prefetch(oid);
+        }
+    }
+
+    fn fetch(&self, oid: &ObjectId) -> i32 {
+        if self.stop_at_once {
+            self.inner.prefetch(oid);
+        }
+        let ret = self.inner.fetch(oid);
+        if ret != 0 {
+            for other in self.others.take().iter().filter(|other| *other != oid) {
+                self.inner.prefetch(other);
+                self.inner.fetch(other);
+            }
+        }
+        ret
+    }
+}
+
+/// `git http-fetch -v <commit> <url>` with an odd walker.
+fn cmd_walk(how: &[u8], commit: &[u8], raw_url: &[u8], objects: &[Vec<u8>]) -> i32 {
+    let url = str_end_url_with_slash(raw_url);
+    http_init(None, Some(&url), false);
+    let others = if how == b"fetch-all" { objects } else { &[] };
+    let oid = |name: &Vec<u8>| hex::get_oid_hex(name, the_repository().hash_algo()).unwrap_or_else(|| die!("bad name"));
+    let walker = OddWalker {
+        inner: get_http_walker(&url, WalkerOptions { get_verbosely: true, ..Default::default() }),
+        stop_at_once: how == b"stop-at-once",
+        others: RefCell::new(others.iter().map(oid).collect()),
+    };
+    let target = Target { name: commit.to_vec(), write_ref: None };
+    let ret = walker_fetch(&walker, &[target], false, Some(&url));
+    http_cleanup();
+    ret
+}
+
 fn main() {
     gitcore::common_init::run(|argv| {
         setup_git_directory_gently(the_repository(), Some(&mut 0));
@@ -91,6 +150,7 @@ fn main() {
         match args[1..] {
             [b"objects", url, ..] => cmd_objects(url, &argv[3..]),
             [b"packs", url] => cmd_packs(url),
+            [b"walk", how, commit, url, ..] => return cmd_walk(how, commit, url, &argv[5..]),
             [b"post", url, data] => cmd_post(url, data, false),
             [b"post-streamed", url, data] => cmd_post(url, data, true),
             _ => die!("unknown command"),

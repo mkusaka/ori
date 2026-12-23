@@ -1,0 +1,4 @@
+# "upstream varies" has to be seen even if the test passes.
+[[profile.default.overrides]]
+filter = "package(githttp) and binary(http) and (test(=http_fetch) or test(=failed_walks_are_told_apart))"
+success-output = "immediate"
