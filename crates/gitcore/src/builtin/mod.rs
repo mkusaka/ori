@@ -34,3 +34,4 @@ pub mod stripspace;
 pub mod symbolic_ref;
 pub mod update_ref;
 pub mod url_parse;
+pub mod write_tree;

@@ -6,6 +6,7 @@ use crate::builtin::{
     credential_cache_daemon, credential_store, diff, diff_files, diff_index, diff_tree, fsmonitor_daemon,
     get_tar_commit_id, grep, hook, init_db, interpret_trailers, log, mailinfo, mailsplit, pack_refs, prune_packed,
     read_tree, reflog, refs, shortlog, show_index, show_ref, stripspace, symbolic_ref, update_ref, url_parse,
+    write_tree,
 };
 use crate::config::{git_config_push_env, git_config_push_parameter};
 use crate::exec_cmd::{git_exec_path, git_set_exec_path, setup_path, system_path};
@@ -535,7 +536,7 @@ static COMMANDS: &[CmdStruct] = &[
     cmd("version", Some(help::cmd_version), 0),
     cmd("whatchanged", Some(log::cmd_whatchanged), RUN_SETUP | DEPRECATED),
     cmd("worktree", None, RUN_SETUP),
-    cmd("write-tree", None, RUN_SETUP),
+    cmd("write-tree", Some(write_tree::cmd_write_tree), RUN_SETUP),
 ];
 
 fn get_builtin(s: &[u8]) -> Option<&'static CmdStruct> {
