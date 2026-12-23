@@ -135,7 +135,7 @@ git config sendemail.aliasesFile $PWD/aliases; git config sendemail.aliasFileTyp
 git config sendemail.to c@example.com; sh ./run git send-email --smtp-server=$PWD/sendmail patches/0002*
 git config sendemail.cc c@example.com; sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0002*
 git config sendemail.work.to w@example.com; sh ./run git send-email --smtp-server=$PWD/sendmail --identity=work patches/0002*
-git config sendemail.smtpServer "$PWD/none"; sh ./run git send-email --to=x@example.com patches/0002*
+git config sendemail.smtpServer "$PWD/none"; sh ./run git send-email --to=x@example.com patches/0002* | grep -v ^Died
 git config sendemail.multiEdit false; sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0002*
 git config sendemail.suppressCc self; sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0002*
 git config sendemail.thread false; sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0002*

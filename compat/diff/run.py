@@ -25,6 +25,8 @@ ENV = {
     "GIT_AUTHOR_DATE": "1112911993 -0700",
     "GIT_COMMITTER_NAME": "C O Mitter", "GIT_COMMITTER_EMAIL": "committer@example.com",
     "GIT_COMMITTER_DATE": "1112911993 -0700",
+    # Progress that is only shown when something takes long depends on the load.
+    "GIT_PROGRESS_DELAY": "1000",
 }
 
 
