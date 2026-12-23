@@ -15,7 +15,7 @@ use crate::config::{
 use crate::connected::{CheckConnectedOptions, check_connected};
 use crate::cstdlib::atoi;
 use crate::environment::{DEFAULT_ABBREV, git_default_config};
-use crate::hash::ObjectId;
+use crate::hash::{HashAlgo, ObjectId};
 use crate::list_objects_filter_options::{
     ListObjectsFilterChoice, ListObjectsFilterOptions, opt_parse_list_objects_filter, partial_clone_register,
 };
@@ -1311,7 +1311,8 @@ impl Fetch {
             upload_pack: RefCell::default(),
             deepen_not: RefCell::default(),
             default_rla,
-            refmap: RefCell::new(Refspec::new_fetch(the_repository().hash_algo())),
+            // Without a repository there is only the help.
+            refmap: RefCell::new(Refspec::new_fetch(the_repository().hash_algo_opt().unwrap_or(HashAlgo::Sha1))),
             server_options: RefCell::default(),
             negotiation_restrict: RefCell::default(),
             negotiation_include: RefCell::default(),
@@ -1944,7 +1945,9 @@ pub fn cmd_fetch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: O
 
     packet_trace_identity(b"fetch");
     repo_config(Some(repo), &mut |k, v, kvi| config.read(k, v, kvi));
-    repo.settings_mut().command_requires_full_index = false;
+    if repo.has_git_dir() {
+        repo.settings_mut().command_requires_full_index = false;
+    }
     parse_options(&mut args, prefix, &options, USAGE, 0);
 
     let recurse_cli = recurse_submodules_cli.get();

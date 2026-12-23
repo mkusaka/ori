@@ -659,7 +659,6 @@ fn branch_of_args(args: &[Vec<u8>], too_many: &str) -> Option<BranchRef> {
 
 pub fn cmd_branch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Option<&'static Repository>) -> i32 {
     let r = the_repository();
-    let refs = get_main_ref_store(r);
     // possible actions
     let (delete, rename, copy) = (Cell::new(0i32), Cell::new(0i32), Cell::new(0i32));
     let (list, unset_upstream) = (Cell::new(false), Cell::new(false));
@@ -767,6 +766,7 @@ pub fn cmd_branch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
     ];
 
     show_usage_with_options_if_asked(&args, BUILTIN_BRANCH_USAGE, &options);
+    let refs = get_main_ref_store(r);
 
     // Try to set sort keys from config. If config does not set any,
     // fall back on default (refname) sorting.
