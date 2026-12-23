@@ -964,6 +964,10 @@ impl Smart {
             let protocol = format!("[protocol] version = {protocol}");
             let config = [&protocol[..], "[gc] auto = 0", "[commit] gpgSign = false", "[maintenance] auto = false"];
             let mut outcome = test.run(cmd, &case!(input: Some(""), config: &config));
+            // The helper, git and what they run write at the same time.
+            let mut err: Vec<&str> = outcome.err.split_inclusive('\n').collect();
+            err.sort_unstable();
+            outcome.err = err.concat();
             outcome.files = test.git("served/r.git", &["for-each-ref"]) + "\n" + &test.git("repo", &["for-each-ref"]);
             outcome
         });

@@ -270,6 +270,7 @@ struct Http {
     proxy_headers: RefCell<Vec<SList>>,
     active_queue: RefCell<Vec<Rc<ActiveRequestSlot>>>,
     fill_cfg: RefCell<Vec<FillFn>>,
+    step: RefCell<Option<Rc<dyn Fn()>>>,
     cached_accept_language: RefCell<Str>,
 }
 
@@ -298,6 +299,7 @@ fn http() -> &'static Http {
             proxy_headers: RefCell::default(),
             active_queue: RefCell::default(),
             fill_cfg: RefCell::default(),
+            step: RefCell::default(),
             cached_accept_language: RefCell::default(),
         }));
     }
@@ -1691,7 +1693,17 @@ fn close_session(slot: &ActiveRequestSlot) {
     }
 }
 
+/// `step` is called before each step of the transfers; signals interrupt the
+/// wait for the next one. It may make requests itself.
+pub fn set_step_function(step: impl Fn() + 'static) {
+    http().step.replace(Some(Rc::new(step)));
+}
+
 pub fn step_active_slots() {
+    let step = http().step.borrow().clone();
+    if let Some(step) = step {
+        step();
+    }
     let num_transfers = loop {
         let (curlm_result, num_transfers) = http().curlm.get().perform();
         if curlm_result != CURLM_CALL_MULTI_PERFORM {

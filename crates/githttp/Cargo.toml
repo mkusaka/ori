@@ -11,6 +11,10 @@ name = "git-http-fetch"
 path = "src/bin/http_fetch.rs"
 
 [[bin]]
+name = "git-http-push"
+path = "src/bin/http_push.rs"
+
+[[bin]]
 name = "git-imap-send"
 path = "src/bin/imap_send.rs"
 
