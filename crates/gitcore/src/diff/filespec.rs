@@ -470,9 +470,23 @@ pub fn fill_textconv(r: &'static Repository, driver: Option<&UserdiffDriver>, df
     let Some(textconv) = &driver.textconv else {
         BUG!("fill_textconv called with non-textconv driver");
     };
+    let cache = driver.textconv_cache.get().filter(|_| df.oid_valid.get());
+    if let Some(cached) = cache.and_then(|cache| cache.borrow_mut().get(&df.oid.get())) {
+        return Rc::new(FileData::Owned(cached));
+    }
     let Some(out) = run_textconv(r, textconv, df) else {
         die!("unable to read files to diff");
     };
+    if let Some(cache) = cache {
+        let mut cache = cache.borrow_mut();
+        // ignore errors, as we might be in a readonly repository
+        cache.put(&df.oid.get(), &out);
+        // we could save up changes and flush them all at the end,
+        // but we would need an extra call after all diffing is done.
+        // Since generating a cache entry is the slow path anyway,
+        // this extra overhead probably isn't a big deal.
+        cache.write();
+    }
     Rc::new(FileData::Owned(out))
 }
 

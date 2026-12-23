@@ -1,0 +1,53 @@
+git init -q -b main .
+git config core.logAllRefUpdates false
+git config maintenance.auto false
+seq 1 400 >numbers
+mkdir -p dir/sub
+for i in 1 2 3 4 5 6; do
+	seq $i 60 >dir/sub/$i
+	sed "${i}00s/\$/ changed $i/" numbers >n && mv n numbers
+	git add -A && git commit -q -m "commit $i"
+done
+git tag -a -m annotated v1 HEAD~2
+git tag light HEAD~3
+git branch side HEAD~1
+git rev-list --objects --all | git pack-objects -q --threads=1 --delta-base-offset full >/dev/null
+git rev-list --objects --all | git pack-objects -q --threads=1 ref >/dev/null
+printf '%s\n' --objects HEAD ^HEAD~3 | git pack-objects -q --threads=1 --thin --revs --stdout >thin.pack
+git rev-list --objects HEAD ^HEAD~3 | git pack-objects -q --threads=1 --stdout >part.pack
+mv full-*.pack full.pack && mv full-*.idx full.idx && mv full-*.rev full.rev
+mv ref-*.pack ref.pack && mv ref-*.idx ref.idx && mv ref-*.rev ref.rev
+chmod u+w *.pack *.idx *.rev
+git init -q bare.git --bare
+git init -q base.git --bare
+git push -q base.git HEAD~3:refs/heads/main
+size=$(wc -c <full.pack)
+head -c $((size - 30)) full.pack >short.pack
+head -c 5 full.pack >header.pack
+{ cat full.pack; printf junk; } >junk.pack
+{ printf 'PACK\0\0\0\4'; tail -c +9 full.pack; } >version.pack
+{ printf 'JUNK'; tail -c +5 full.pack; } >signature.pack
+{ head -c 300 full.pack; printf 'XXXX'; tail -c +305 full.pack; } >corrupt.pack
+{ head -c $((size - 20)) full.pack; printf '01234567890123456789'; } >trailer.pack
+{ tail -c +13 full.pack; } >headless
+printf 'PACK\0\0\0\2\0\0\0\0' >empty.body
+{ cat empty.body; openssl sha1 -binary empty.body; } >empty.pack
+# A commit without author, and a tree with a duplicate entry
+bad=$(printf 'tree %s\n\nx\n' $(git rev-parse HEAD^{tree}) | git hash-object -t commit --stdin -w --literally)
+echo $bad | git pack-objects -q --threads=1 --stdout >badcommit.pack
+printf '[submodule "a"]\n\tpath = a\n\turl = -evil\n' >modules
+blob=$(git hash-object -w modules)
+tree=$(printf '100644 blob %s\t.gitmodules\n' $blob | git mktree)
+printf '%s\n' $tree $blob | git pack-objects -q --threads=1 --stdout >gitmodules.pack
+echo $tree | git pack-objects -q --threads=1 --stdout >missingmodules.pack
+# Runs a command and then hides the random names of temporary files.
+cat >../home/tidy <<'EOF'
+"$@"
+status=$?
+find . -name 'tmp_*' | sed 's/\(tmp_[a-z]*_\).*/\1X/' | sort
+find . -name 'tmp_*' -exec rm -f {} +
+exit $status
+EOF
+chmod +x ../home/tidy
+printf '#!/bin/sh\nexec %s "$@"\n' "$(command -v git)" >../home/up
+chmod +x ../home/up

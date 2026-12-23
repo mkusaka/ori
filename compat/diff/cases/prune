@@ -1,0 +1,40 @@
+git prune
+git prune -n
+git prune -v
+git prune --dry-run --verbose
+git prune --expire=now
+git prune --expire=never
+git prune --expire=2.weeks.ago -v
+git prune --expire=1990-01-01 -v
+git prune --expire=2035-01-01 -v
+git prune --expire=bogus
+git prune --no-expire -v
+git prune --progress
+git prune -v -- $(cat lost)
+git prune -v v1 $(cat blob)
+git prune -v $(cat tag)
+git prune nosuch
+git prune -v -- nosuch
+git prune -n v3 nosuch
+git prune -h
+git prune --bogus
+git prune --exclude-promisor-objects -v
+git config core.repositoryformatversion 1; git config extensions.preciousObjects true; git prune -v
+git config core.repositoryformatversion 1; git config extensions.preciousObjects true; git prune -n
+git repack -adq; git prune -v --expire=now
+git update-ref -d refs/tags/v3; git update-ref refs/heads/main v1; git prune -v
+git update-ref refs/heads/other $(cat lost); git prune -v
+git update-ref --create-reflog -m x refs/heads/log $(cat lost); git update-ref refs/heads/log v1; git prune -v
+git update-ref --no-deref HEAD $(cat lost); git update-ref refs/heads/main v1; git prune -v
+rm -f .git/objects/$(git rev-parse v2 | sed 's/^../&\//'); git prune -v
+rm -f .git/objects/$(git rev-parse v2^{tree} | sed 's/^../&\//'); git prune -v
+rm -f .git/objects/$(git rev-parse v2:file | sed 's/^../&\//'); git prune -v
+git -c gc.recentObjectsHook="cat $PWD/lost" prune -v
+git -c gc.recentObjectsHook="cat $PWD/lost" prune -v --expire=2006-01-01
+git -c gc.recentObjectsHook=false prune -v --expire=2006-01-01
+git -C shallow.git update-ref -d refs/tags/v2; git -C shallow.git update-ref -d refs/tags/v3; git -C shallow.git update-ref -d refs/heads/main; git -C shallow.git prune -v; cat shallow.git/shallow
+git -C shallow.git prune -v; cat shallow.git/shallow
+git -C shallow.git prune -n; cat shallow.git/shallow
+mkdir w; cd w; git --git-dir=../.git prune -v
+mkdir empty; cd empty; git init -q; git prune -v
+mkdir none; cd none; GIT_CEILING_DIRECTORIES=$PWD/.. git prune

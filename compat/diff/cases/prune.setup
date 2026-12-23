@@ -1,0 +1,22 @@
+git init -q -b main --template= .
+git config core.logAllRefUpdates false
+git config maintenance.auto false
+export GIT_COMMITTER_DATE="1112911993 -0700" GIT_AUTHOR_DATE="1112911993 -0700"
+for i in 1 2 3; do echo $i >file; git add file; git commit -q -m $i; git tag v$i; done
+# Unreachable: a commit with its tree and blob, a blob, and a tag
+echo lost >file; git add file; git commit -q -m lost
+lost=$(git rev-parse HEAD); echo $lost >lost
+git update-ref refs/heads/main v3; git read-tree v3; echo 3 >file; git update-index -q --refresh
+echo blob | git hash-object -w --stdin >blob
+printf "object $lost\ntype commit\ntag t\ntagger T <t@example.com> 1112911993 -0700\n\ntag\n" | git hash-object -t tag -w --stdin >tag
+find .git/objects -type f -exec touch -t 200501010000 {} +
+path() { echo .git/objects/$(echo $1 | cut -c1-2)/$(echo $1 | cut -c3-); }
+echo young | git hash-object -w --stdin >young
+touch -t 203001010000 $(path $(cat young))
+echo staged >staged; git add staged; touch -t 200501010000 $(path $(git rev-parse :staged))
+# Leftovers
+mkdir -p .git/objects/pack .git/objects/00
+for f in tmp_obj_old 00/tmp_obj_old pack/tmp_pack_old pack/pack-tmp; do echo x >.git/objects/$f; touch -t 200501010000 .git/objects/$f; done
+echo x >.git/objects/00/garbage; touch -t 200501010000 .git/objects/00/garbage
+echo x >.git/objects/pack/tmp_pack_young; touch -t 203001010000 .git/objects/pack/tmp_pack_young
+git clone -q --bare --no-local --template= --depth 2 "file://$PWD" shallow.git

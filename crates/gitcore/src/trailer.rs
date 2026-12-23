@@ -5,12 +5,13 @@
 //! The linked lists of C are vectors here. The configuration is read once, by
 //! whichever function needs it first.
 
+use crate::commit::ignored_log_message_bytes;
 use crate::config::{config_error_nonbool, repo_config};
 use crate::ctype::{isalnum, isspace};
 use crate::environment::{LOCAL_REPO_ENV, comment_line_str};
 use crate::repository::the_repository;
 use crate::run_command::{ChildProcess, capture_command};
-use crate::strbuf;
+use crate::strbuf::{self, until_nul};
 use crate::tempfile::{Tempfile, mks_tempfile_sm};
 use crate::usage::b;
 use crate::wrapper::{stat, write_in_full};
@@ -116,11 +117,6 @@ struct TrailerConfig {
 const TRAILER_ARG_STRING: &[u8] = b"$ARG";
 const GIT_GENERATED_PREFIXES: [&[u8]; 2] = [b"Signed-off-by: ", b"(cherry picked from commit "];
 
-/// The text up to the first NUL.
-fn cstr(s: &[u8]) -> &[u8] {
-    &s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]
-}
-
 fn after_or_end(where_: TrailerWhere) -> bool {
     matches!(where_, TrailerWhere::After | TrailerWhere::End)
 }
@@ -184,7 +180,7 @@ fn apply_command(conf: &ConfInfo, arg: &[u8]) -> Vec<u8> {
         return Vec::new();
     }
     strbuf::trim(&mut buf);
-    cstr(&buf).to_vec()
+    until_nul(&buf).to_vec()
 }
 
 fn apply_item_command(in_tok: Option<&TrailerItem>, arg: &mut ArgItem) {
@@ -497,46 +493,6 @@ fn last_line(buf: &[u8], len: usize) -> Option<usize> {
     Some(buf[..end].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1))
 }
 
-/// `wt_status_locate_end()` of wt-status.c, until that is ported.
-fn locate_end(s: &[u8], len: usize) -> usize {
-    let mut pattern = xstrfmt!("\n{} ", b(&comment_line_str()));
-    pattern.extend_from_slice(b"------------------------ >8 ------------------------\n");
-    if s.starts_with(&pattern[1..]) {
-        return 0;
-    }
-    s.windows(pattern.len()).position(|w| w == pattern).map_or(len, |p| len.min(p + 1))
-}
-
-/// `ignored_log_message_bytes()` of commit.c, until that is ported.
-fn ignored_bytes(buf: &[u8], len: usize) -> usize {
-    let comment = comment_line_str();
-    let mut boc = 0;
-    let mut bol = 0;
-    let mut in_old_conflicts_block = false;
-    let cutoff = locate_end(buf, len);
-    while bol < cutoff {
-        if buf[bol..cutoff].starts_with(&comment) || buf[bol] == b'\n' {
-            // is this the first of the run of comments?
-            if boc == 0 {
-                boc = bol;
-            }
-        } else if buf[bol..].starts_with(b"Conflicts:\n") {
-            in_old_conflicts_block = true;
-            if boc == 0 {
-                boc = bol;
-            }
-        } else if in_old_conflicts_block && buf[bol] == b'\t' {
-            // a pathname in the conflicts block
-        } else if boc != 0 {
-            // the previous was not trailing comment
-            boc = 0;
-            in_old_conflicts_block = false;
-        }
-        bol = next_line(&buf[..len], bol);
-    }
-    if boc != 0 { len - boc } else { len - cutoff }
-}
-
 /// Find the end of the log message as an offset from the start of the input
 /// (where callers of this function are interested in looking for a trailers
 /// block in the same input). We have to consider two categories of content
@@ -563,7 +519,7 @@ fn find_end_of_log_message(input: &[u8], no_divider: bool) -> usize {
         }
     }
     // Skip over other ignorable bits.
-    end - ignored_bytes(input, end)
+    end - ignored_log_message_bytes(&input[..end])
 }
 
 /// Return the position of the first trailer line or len if there are no
@@ -681,7 +637,7 @@ fn trailer_block_get(opts: &ProcessTrailerOptions<'_>, text: &[u8]) -> TrailerBl
 
 /// Finds the trailers of `text`, and parses them into the returned list.
 pub fn parse_trailers(opts: &ProcessTrailerOptions<'_>, text: &[u8]) -> (TrailerBlock, Vec<TrailerItem>) {
-    let text = cstr(text);
+    let text = until_nul(text);
     let config = config();
     let comment = comment_line_str();
     let block = trailer_block_get(opts, text);
@@ -786,7 +742,7 @@ pub struct TrailerIterator {
 impl TrailerIterator {
     pub fn new(msg: &[u8]) -> TrailerIterator {
         let opts = ProcessTrailerOptions { no_divider: true, ..ProcessTrailerOptions::default() };
-        let rest = trailer_block_get(&opts, cstr(msg)).trailers.into_iter();
+        let rest = trailer_block_get(&opts, until_nul(msg)).trailers.into_iter();
         TrailerIterator { raw: Vec::new(), key: Vec::new(), val: Vec::new(), rest }
     }
 

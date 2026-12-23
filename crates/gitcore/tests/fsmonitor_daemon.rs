@@ -53,8 +53,21 @@ impl Watched {
 
     fn daemon(&self, args: &[&str]) -> String {
         let args = [&["-C", "work", "fsmonitor--daemon"], args].concat();
-        let env = [("GIT_EXEC_PATH", self.git.1.as_str()), ("GIT_TEST_FSMONITOR_TOKEN", "true")];
+        let trace = self.repo.dir.join("trace");
+        let env = [
+            ("GIT_EXEC_PATH", self.git.1.as_str()),
+            ("GIT_TEST_FSMONITOR_TOKEN", "true"),
+            ("GIT_TRACE_FSMONITOR", trace.to_str().unwrap()),
+        ];
         show(&self.repo.run(&self.git.0, &args, &env, b"")).replace(self.repo.dir.to_str().unwrap(), "<dir>")
+    }
+
+    /// Whether the system told the daemon that it lost events, which happens on a
+    /// busy machine. The daemon has to forget its history then.
+    fn lost_events(&self) -> bool {
+        let trace = fs::read(self.repo.dir.join("trace")).unwrap_or_default();
+        let trace = String::from_utf8_lossy(&trace);
+        ["MustScanSubDirs", "UserDropped", "KernelDropped", "IN_Q_OVERFLOW"].iter().any(|flag| trace.contains(flag))
     }
 
     /// What the daemon answers to both clients: the token and the paths.
@@ -68,7 +81,8 @@ impl Watched {
         };
         let theirs = parse(self.repo.run("t/helper/test-tool", &args, &[], b""));
         let ours = parse(self.repo.ours(&args, &[], b""));
-        assert_eq!(theirs, ours, "{token}");
+        // The daemon may have lost events between the two.
+        assert!(theirs == ours || self.lost_events(), "{token}: {theirs:?} and {ours:?}");
         ours
     }
 }
@@ -81,8 +95,9 @@ impl Drop for Watched {
     }
 }
 
-/// Everything that is done to the work tree, and what the daemon says about it.
-fn scenario(w: &Watched) -> Vec<String> {
+/// Everything that is done to the work tree, and what the daemon says about it;
+/// nothing if the system lost events.
+fn scenario(w: &Watched) -> Option<Vec<String>> {
     let mut log = Vec::new();
     let work = w.repo.dir.join("work");
     for i in 0..3 {
@@ -130,7 +145,11 @@ fn scenario(w: &Watched) -> Vec<String> {
         log.push(format!("{what}: {paths:?}"));
     }
     // From the start at once.
-    assert_eq!(w.query(&start).1, all);
+    let at_once = w.query(&start).1;
+    if w.lost_events() {
+        return None;
+    }
+    assert_eq!(at_once, all);
 
     let args = ["-C", "work", "fsmonitor-client", "flush"];
     for out in [w.repo.run("t/helper/test-tool", &args, &[], b""), w.repo.ours(&args, &[], b"")] {
@@ -143,18 +162,29 @@ fn scenario(w: &Watched) -> Vec<String> {
     for args in [&["run", "--ipc-threads=0"][..], &["x"], &[], &["-h"], &["start", "stop"]] {
         log.push(w.daemon(args));
     }
-    log
+    (!w.lost_events()).then_some(log)
 }
 
 fn compare(name: &str, separate_git_dir: bool) {
-    let sides = [false, true].map(|ours| Watched::new(&format!("{name}-{ours}"), ours, separate_git_dir));
-    let [Some(theirs), Some(ours)] = sides else { return };
-    let [theirs, ours] =
-        std::thread::scope(|s| [&theirs, &ours].map(|w| s.spawn(|| scenario(w))).map(|thread| thread.join().unwrap()));
-    for (theirs, ours) in theirs.iter().zip(&ours) {
-        assert_eq!(ours, theirs);
+    // Without all events there is nothing to compare. A daemon that forgets its
+    // history for any other reason fails.
+    for attempt in 0..10 {
+        let watched = |ours| Watched::new(&format!("{name}-{attempt}-{ours}"), ours, separate_git_dir);
+        let [Some(theirs), Some(ours)] = [false, true].map(watched) else { return };
+        let logs = std::thread::scope(|s| {
+            [&theirs, &ours].map(|w| s.spawn(|| scenario(w))).map(|thread| thread.join().unwrap())
+        });
+        let [Some(theirs), Some(ours)] = logs else {
+            eprintln!("attempt {attempt}: lost events: upstream {}, ours {}", logs[0].is_none(), logs[1].is_none());
+            continue;
+        };
+        for (theirs, ours) in theirs.iter().zip(&ours) {
+            assert_eq!(ours, theirs);
+        }
+        assert!(ours.iter().any(|l| l.starts_with("create: {\"new\"")), "no events: {ours:#?}");
+        return;
     }
-    assert!(ours.iter().any(|l| l.starts_with("create: {\"new\"")), "no events: {ours:#?}");
+    panic!("the system loses events every time");
 }
 
 #[test]
@@ -202,19 +232,34 @@ fn start_with_pid(w: &Watched) -> i32 {
 /// Commands use the daemon through the index.
 #[test]
 fn index_uses_the_daemon() {
-    let Some(w) = Watched::new("fsm-index", true, false) else { return };
-    let git = |args: &[&str]| w.repo.text(&[&["-C", "work"], args].concat());
-    w.repo.write("work/a", "a");
-    w.repo.write("work/b", "b");
-    git(&["add", "."]);
-    git(&["commit", "-qm", "x"]);
-    assert!(w.daemon(&["start"]).starts_with("Some(0)"));
-    git(&["config", "core.fsmonitor", "true"]);
-    git(&["update-index", "--fsmonitor"]);
-    assert_eq!(git(&["status", "--porcelain"]), "");
-    w.repo.write("work/a", "changed");
-    w.repo.write("work/new", "new");
-    assert_eq!(git(&["status", "--porcelain"]), " M a\n?? new");
-    let dump = String::from_utf8(w.repo.ours(&["-C", "work", "dump-fsmonitor"], &[], b"").stdout).unwrap();
-    assert!(dump.contains("builtin:") && dump.trim_end().ends_with("-+"), "{dump}");
+    let use_index = |ours: bool| {
+        let w = Watched::new(&format!("fsm-index-{ours}"), ours, false)?;
+        let git = |args: &[&str]| w.repo.text(&[&["-C", "work"], args].concat());
+        // The state of the entries, without the sequence number, which depends on
+        // how the system groups the events.
+        let dump = || {
+            let args = ["-C", "work", "dump-fsmonitor"];
+            let theirs = show(&w.repo.run("t/helper/test-tool", &args, &[], b""));
+            assert_eq!(show(&w.repo.ours(&args, &[], b"")), theirs);
+            assert!(theirs.contains("builtin:test_00000001:"), "{theirs}");
+            theirs.lines().last().unwrap().to_owned()
+        };
+        w.repo.write("work/a", "a");
+        w.repo.write("work/b", "b");
+        git(&["add", "."]);
+        git(&["commit", "-qm", "x"]);
+        assert!(w.daemon(&["start"]).starts_with("Some(0)"));
+        git(&["config", "core.fsmonitor", "true"]);
+        git(&["update-index", "--fsmonitor"]);
+        let mut log = vec![git(&["status", "--porcelain"]), dump()];
+        w.repo.write("work/a", "changed");
+        w.repo.write("work/new", "new");
+        log.extend([git(&["status", "--porcelain"]), dump()]);
+        git(&["add", "a"]);
+        log.extend([git(&["status", "--porcelain"]), dump()]);
+        Some(log)
+    };
+    let (Some(theirs), Some(ours)) = (use_index(false), use_index(true)) else { return };
+    assert_eq!(ours, theirs);
+    assert_eq!([&ours[0], &ours[2], &ours[4]], ["", " M a\n?? new", "M  a\n?? new"]);
 }

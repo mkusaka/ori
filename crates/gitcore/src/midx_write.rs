@@ -1,13 +1,13 @@
 //! Writing, expiring and repacking multi-pack indices. Ported from midx-write.c.
 
-use crate::alloc::{CommitRef, ObjectRef};
+use crate::alloc::CommitRef;
 use crate::chunk_format::{ChunkWriter, oid_version};
-use crate::commit::{compare_commits_by_commit_date, list_iter};
 use crate::csum_file::{CSUM_FSYNC, CSUM_HASH_IN_STREAM, Hashfile};
 use crate::environment::FSYNC_COMPONENT_PACK_METADATA;
 use crate::hash::{HashAlgo, ObjectId};
 use crate::hash_lookup::oid_pos;
 use crate::hex::parse_oid_hex;
+use crate::list_objects::traverse_commit_list;
 use crate::lockfile::{LOCK_DIE_ON_ERROR, LockFile};
 use crate::midx::{
     MIDX_CHUNK_ALIGNMENT, MIDX_CHUNK_BITMAPPED_PACKS_WIDTH, MIDX_CHUNK_OFFSET_WIDTH, MIDX_CHUNKID_BITMAPPEDPACKS,
@@ -22,20 +22,19 @@ use crate::midx::{
 use crate::object_file::finalize_object_file;
 use crate::odb::source::OdbSource;
 use crate::odb::source_packed::OdbSourcePacked;
-use crate::oidset::OidSet;
 use crate::pack_bitmap::{
     BITMAP_OPT_HASH_CACHE, BITMAP_OPT_LOOKUP_TABLE, NEEDS_BITMAP, bitmap_is_preferred_refname, prepare_midx_bitmap_git,
 };
 use crate::pack_bitmap_write::BitmapWriter;
 use crate::pack_objects::PackingData;
 use crate::pack_write::{WRITE_REV, write_rev_file_order};
-use crate::packfile::{PackedGit, for_each_file_in_pack_dir, repo_packs, unlink_pack_path};
+use crate::packfile::{PackedGit, for_each_file_in_pack_dir, unlink_pack_path};
 use crate::parse::git_env_bool;
 use crate::path::{adjust_shared_perm, safe_create_leading_directories};
-use crate::prio_queue::PrioQueue;
 use crate::progress::{Progress, start_delayed_progress};
-use crate::refs::{REF_ISBROKEN, REF_ISSYMREF, get_main_ref_store};
+use crate::refs::{REF_ISBROKEN, REF_ISSYMREF, Reference, get_main_ref_store};
 use crate::repository::Repository;
+use crate::revision::{RevInfo, setup_revisions};
 use crate::run_command::{ChildProcess, finish_command, start_command};
 use crate::stdio::Stream;
 use crate::strbuf;
@@ -1034,91 +1033,78 @@ fn write_midx_with_context<'a>(
     Some(())
 }
 
-/// The tips to select commits from, with those of `pack.preferBitmapTips` marked.
-fn bitmap_tips(r: &'static Repository, refs_snapshot: Option<&[u8]>) -> Vec<CommitRef> {
-    let mut tips = Vec::new();
-    let mut add = |object: ObjectRef, preferred: bool| {
+fn add_ref_to_pending(revs: &mut RevInfo, ref_: &Reference<'_>) {
+    let r = revs.repo;
+    if ref_.flags & REF_ISSYMREF != 0 && ref_.flags & REF_ISBROKEN != 0 {
+        warning!("symbolic ref is dangling: {}", b(ref_.name));
+        return;
+    }
+    let oid = ref_.get_peeled_oid(r).unwrap_or(ref_.oid);
+    let object = r.parse_object_or_die(&oid, Some(ref_.name));
+    if object.as_commit().is_none() {
+        return;
+    }
+    revs.add_pending_object(Some(object), b"");
+    if bitmap_is_preferred_refname(r, ref_.name) {
+        object.set_flags(NEEDS_BITMAP);
+    }
+}
+
+fn read_refs_snapshot(refs_snapshot: &[u8], revs: &mut RevInfo) {
+    let r = revs.repo;
+    let mut f = xfopen_read(refs_snapshot);
+    let mut line = Vec::new();
+    while strbuf::getline(&mut line, &mut f) {
+        let preferred = line.starts_with(b"+");
+        let Some((oid, end)) = parse_oid_hex(&line[usize::from(preferred)..], r.hash_algo()) else {
+            die!("could not parse line: {}", b(&line));
+        };
+        if !end.is_empty() {
+            die!("malformed line: {}", b(&line));
+        }
+        let object = r.parse_object_or_die(&oid, None);
         if preferred {
             object.set_flags(NEEDS_BITMAP);
         }
-        // handle_commit()
-        let mut object = object;
-        while let Some(tag) = object.as_tag() {
-            let (oid, needs_bitmap) = (tag.tagged_oid(), object.has(NEEDS_BITMAP));
-            object = r.parse_object(&oid).unwrap_or_else(|| die!("bad object {}", oid));
-            if needs_bitmap {
-                object.set_flags(NEEDS_BITMAP);
-            }
-        }
-        tips.extend(object.as_commit());
-    };
-    if let Some(refs_snapshot) = refs_snapshot {
-        // read_refs_snapshot()
-        let mut f = xfopen_read(refs_snapshot);
-        let mut line = Vec::new();
-        while strbuf::getline(&mut line, &mut f) {
-            let preferred = line.starts_with(b"+");
-            let Some((oid, end)) = parse_oid_hex(&line[usize::from(preferred)..], r.hash_algo()) else {
-                die!("could not parse line: {}", b(&line));
-            };
-            if !end.is_empty() {
-                die!("malformed line: {}", b(&line));
-            }
-            add(r.parse_object_or_die(&oid, None), preferred);
-        }
-        f.close();
-    } else {
-        // add_ref_to_pending()
-        get_main_ref_store(r).for_each_ref(&mut |ref_| {
-            if ref_.flags & REF_ISSYMREF != 0 && ref_.flags & REF_ISBROKEN != 0 {
-                warning!("symbolic ref is dangling: {}", b(ref_.name));
-                return 0;
-            }
-            let oid = ref_.get_peeled_oid(r).unwrap_or(ref_.oid);
-            let object = r.parse_object_or_die(&oid, Some(ref_.name));
-            if object.as_commit().is_some() {
-                add(object, bitmap_is_preferred_refname(r, ref_.name));
-            }
-            0
-        });
+        revs.add_pending_object(Some(object), b"");
     }
-    tips
+    f.close();
 }
 
-/// `find_commits_for_midx_bitmap()`. In C, this is a revision walk that excludes
-/// promisor objects; it is done here without revision.c for repositories that
-/// have none.
 fn find_commits_for_midx_bitmap(ctx: &WriteMidxContext<'_>, refs_snapshot: Option<&[u8]>) -> Vec<CommitRef> {
     let r = ctx.repo;
     trace2::region_enter("midx", "find_commits_for_midx_bitmap", Some(r));
-    if repo_packs(r).iter().any(|p| p.pack_promisor.get()) {
-        die!("not ported: excluding promisor objects from a walk (revision.c)");
+    let mut revs = RevInfo::new(r, None);
+    if let Some(refs_snapshot) = refs_snapshot {
+        read_refs_snapshot(refs_snapshot, &mut revs);
+    } else {
+        setup_revisions(Vec::new(), &mut revs, None);
+        get_main_ref_store(r).for_each_ref(&mut |ref_| {
+            add_ref_to_pending(&mut revs, ref_);
+            0
+        });
     }
-    let tips = bitmap_tips(r, refs_snapshot);
+
+    // Skipping promisor objects here is intentional, since it only excludes
+    // them from the list of reachable commits that we want to select from
+    // when computing the selection of MIDX'd commits to receive bitmaps.
+    //
+    // Reachability bitmaps do require that their objects be closed under
+    // reachability, but fetching any objects missing from promisors at this
+    // point is too late. But, if one of those objects can be reached from
+    // an another object that is included in the bitmap, then we will
+    // complain later that we don't have reachability closure (and fail
+    // appropriately).
     r.fetch_if_missing.set(false);
+    revs.exclude_promisor_objects = true;
+
+    if !revs.prepare_walk() {
+        die!("revision walk setup failed");
+    }
     let mut commits = Vec::new();
-    let mut seen = OidSet::default();
-    let mut queue = PrioQueue::new(|a: &CommitRef, b: &CommitRef| compare_commits_by_commit_date(*a, *b));
-    let mut put = |queue: &mut PrioQueue<'_, CommitRef>, c: CommitRef| {
-        if seen.insert(c.object.oid) {
-            queue.put(c);
-        }
-    };
-    for tip in tips {
-        put(&mut queue, tip);
-    }
-    while let Some(c) = queue.get() {
-        for p in list_iter(c.parents()) {
-            if p.parse(r) != 0 {
-                die!("Failed to traverse parents of commit {}", c.object.oid);
-            }
-            put(&mut queue, p);
-        }
-        // bitmap_show_commit()
-        if oid_pos(&c.object.oid, ctx.entries.len(), |i| ctx.entries[i].oid).is_ok() {
-            commits.push(c);
-        }
-    }
+    traverse_commit_list(&mut revs, &mut commits);
+    // bitmap_show_commit()
+    commits.retain(|c: &CommitRef| oid_pos(&c.object.oid, ctx.entries.len(), |i| ctx.entries[i].oid).is_ok());
     trace2::region_leave("midx", "find_commits_for_midx_bitmap", Some(r));
     commits
 }

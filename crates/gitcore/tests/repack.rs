@@ -24,6 +24,7 @@ use gitcore::string_list::StringList;
 use gitcore::tempfile::xmks_tempfile;
 use std::collections::BTreeMap;
 use std::process::{Command, Output};
+use std::time::Duration;
 
 /// Not a test of its own: does what the `PACKS_TEST_JOB` says.
 #[test]
@@ -289,8 +290,21 @@ fn messages(out: &Output) -> Vec<String> {
     err.lines().filter(wanted).map(str::to_owned).collect()
 }
 
+/// Makes the packs older, in the same order, so that none has the time of one that
+/// a command writes next.
+fn age_packs(repo: &Repo) {
+    let hour = Duration::from_secs(3600);
+    for path in repo.packs("pack") {
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        if modified.elapsed().is_ok_and(|age| age < hour / 2) {
+            std::fs::File::open(&path).and_then(|file| file.set_modified(modified - hour)).unwrap();
+        }
+    }
+}
+
 /// Repacks with upstream and with ori, starting from the same state.
 fn compare(repo: &Repo, options: &str) {
+    age_packs(repo);
     copy(repo, ".git/objects", "saved");
     let mut args = vec!["repack", "-q", "-n"];
     args.extend(options.split_whitespace());

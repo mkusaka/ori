@@ -13,6 +13,8 @@
 
 //! Delta generation. Ported from diff-delta.c and delta.h.
 
+use std::ops::Deref;
+
 /// maximum hash entry list for the same hash bucket
 const HASH_LIMIT: u32 = 64;
 
@@ -129,9 +131,9 @@ struct UnpackedIndexEntry {
 const NONE: u32 = u32::MAX;
 
 /// `struct delta_index`: the blocks of a source buffer by hash.
-pub struct DeltaIndex<'a> {
+pub struct DeltaIndex<B> {
     memsize: usize,
-    src_buf: &'a [u8],
+    src_buf: B,
     hash_mask: u32,
     /// Start of each bucket in `entries`, plus the end of the last one.
     hash: Vec<u32>,
@@ -142,9 +144,10 @@ fn rabin(val: u32, c: u8) -> u32 {
     ((val << 8) | u32::from(c)) ^ T[(val >> RABIN_SHIFT) as usize]
 }
 
-impl<'a> DeltaIndex<'a> {
+impl<B: Deref<Target: AsRef<[u8]>>> DeltaIndex<B> {
     /// `create_delta_index()`; an empty buffer has no index.
-    pub fn new(buf: &'a [u8]) -> Option<DeltaIndex<'a>> {
+    pub fn new(src_buf: B) -> Option<DeltaIndex<B>> {
+        let buf = src_buf.as_ref();
         if buf.is_empty() {
             return None;
         }
@@ -259,7 +262,7 @@ impl<'a> DeltaIndex<'a> {
         // window by this size, so it influences which deltas are found.
         let memsize = 32 + 8 * (hsize + 1) + 16 * entries;
 
-        Some(DeltaIndex { memsize, src_buf: buf, hash_mask: hmask, hash: packed_hash, entries: packed })
+        Some(DeltaIndex { memsize, src_buf, hash_mask: hmask, hash: packed_hash, entries: packed })
     }
 
     /// `sizeof_delta_index()`: the memory C uses for this index.
@@ -280,7 +283,7 @@ impl<'a> DeltaIndex<'a> {
             return None;
         }
 
-        let src = self.src_buf;
+        let src = self.src_buf.as_ref();
         let mut out = Vec::with_capacity(if max_size != 0 { max_size.min(8192) } else { 8192 });
 
         // store reference and target buffer size

@@ -1,5 +1,6 @@
 //! `git refs`. Ported from builtin/refs.c.
 
+use super::for_each_ref::for_each_ref_core;
 use super::show_ref::ref_exists;
 use crate::config::repo_config;
 use crate::environment::git_default_config;
@@ -23,14 +24,7 @@ const REFS_DELETE_USAGE: &str = "git refs delete [--message=<reason>] [--no-dere
 const REFS_UPDATE_USAGE: &str =
     "git refs update [--message=<reason>] [--no-deref] [--create-reflog] <ref> <new-value> [<old-value>]";
 const REFS_RENAME_USAGE: &str = "git refs rename [--message=<reason>] <old-ref> <new-ref>";
-/// With `COMMON_USAGE_FOR_EACH_REF` of for-each-ref.h.
-const REFS_LIST_USAGE: &str = "git refs list [--count=<count>] [--shell|--perl|--python|--tcl]
-                         [(--sort=<key>)...] [--format=<format>]
-                         [--include-root-refs] [--points-at=<object>]
-                         [--merged[=<object>]] [--no-merged[=<object>]]
-                         [--contains[=<object>]] [--no-contains[=<object>]]
-                         [(--exclude=<pattern>)...] [--start-after=<marker>]
-                         [ --stdin | (<pattern>...)]";
+const REFS_LIST_USAGE: &str = concat!("git refs list ", crate::common_usage_for_each_ref!());
 
 type SubcommandFn = fn(Vec<Vec<u8>>, Option<&'static [u8]>, &'static Repository) -> i32;
 
@@ -94,9 +88,8 @@ fn cmd_refs_verify(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: 
     worktrees.iter().fold(0, |ret, wt| ret | get_worktree_ref_store(wt).fsck(&mut fsck_options, wt))
 }
 
-/// `for_each_ref_core()` needs ref-filter.c.
-fn cmd_refs_list(_args: Vec<Vec<u8>>, _prefix: Option<&'static [u8]>, _repo: &'static Repository) -> i32 {
-    die!("not ported: git refs list");
+fn cmd_refs_list(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: &'static Repository) -> i32 {
+    for_each_ref_core(args, prefix, repo, &[REFS_LIST_USAGE])
 }
 
 fn cmd_refs_exists(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: &'static Repository) -> i32 {

@@ -1,0 +1,11 @@
+. "$CASES/rev_list.setup"
+rm -rf graph.git
+# A copy with bitmaps, packed but for the last commits
+git clone -q --template= --mirror --no-local . bitmap.git
+git -C bitmap.git repack -q -a -d -b --threads=1
+git -C bitmap.git update-ref refs/heads/new $(git -C bitmap.git commit-tree -p main -m new main^{tree})
+git clone -q --template= --mirror --no-local bitmap.git midx.git
+git -C midx.git repack -q -a -d --threads=1
+git -C midx.git update-ref refs/heads/new2 $(git -C midx.git commit-tree -p main -m new2 v1^{tree})
+git -C midx.git repack -q -d --threads=1
+git -C midx.git multi-pack-index write --bitmap

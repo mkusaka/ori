@@ -1,0 +1,238 @@
+# usage
+git pack-objects </dev/null
+git pack-objects -h
+git pack-objects a b </dev/null
+git pack-objects --stdout a </dev/null
+git pack-objects --nope a </dev/null
+git pack-objects empty </dev/null
+git pack-objects --non-empty empty </dev/null
+git pack-objects --stdout </dev/null
+echo nothing | git pack-objects a
+echo 0123456789012345678901234567890123456789 | git pack-objects a; rm .git/objects/pack/tmp_*
+echo 0123456789012345678901234567890123456789012345678901234567890123 | git pack-objects a; rm .git/objects/pack/tmp_*
+echo -0123 | git pack-objects a
+echo -- | git pack-objects a
+head -1 names | tr -d '\n' | git pack-objects a
+git pack-objects -q missing/dir <names; cat .git/objects/pack/tmp_* bitmap.git/objects/pack/tmp_* >left; rm -f .git/objects/pack/tmp_* bitmap.git/objects/pack/tmp_*
+# lists of objects
+git pack-objects a <all
+git pack-objects a <names
+git pack-objects -q a <all
+git pack-objects --progress a <all
+git pack-objects --all-progress a <all
+git pack-objects --all-progress-implied a <all
+git pack-objects --all-progress-implied --progress --stdout <all 2>&1 >out | tr '\r' '\n' | grep -v '^[A-Z][a-z ]*: *[0-9]*% ([0-9]*/[0-9]*)$' | sed 's/, [0-9.]* [KM]iB.*done/, done/'
+git pack-objects --stdout <all
+git pack-objects --stdout <names
+git pack-objects -q --stdout <oids
+cat all all | git pack-objects a
+git pack-objects --delta-base-offset a <all
+git pack-objects --delta-base-offset --stdout <all
+git pack-objects --no-reuse-delta a <all
+git pack-objects --no-reuse-delta --delta-base-offset a <all
+git pack-objects --no-reuse-object a <all
+git pack-objects --no-reuse-object --stdout <all
+git pack-objects --no-reuse-delta --window=0 a <all
+git pack-objects --no-reuse-delta --window=1 a <all
+git pack-objects --no-reuse-delta --window=3 a <all
+git pack-objects --no-reuse-delta --window=250 a <all
+git pack-objects --no-reuse-delta --window=-1 a <all
+git pack-objects --no-reuse-delta --window=1000000000 a <all
+git pack-objects --no-reuse-delta --depth=1 a <all
+git pack-objects --no-reuse-delta --depth=2 --window=20 a <all
+git pack-objects --depth=0 a <all
+git pack-objects --depth=-1 a <all
+git pack-objects --depth=5000 a <all
+git pack-objects --depth=2 a <all
+git pack-objects --no-reuse-delta --window-memory=50k a <all
+git pack-objects --no-reuse-delta --window-memory=1 a <all
+git -c pack.window=2 -c pack.depth=3 pack-objects --no-reuse-delta a <all
+git -c pack.windowMemory=30k pack-objects --no-reuse-delta a <all
+git -c pack.deltaCacheSize=100 pack-objects --no-reuse-delta a <all
+git -c pack.deltaCacheSize=0 -c pack.deltaCacheLimit=0 pack-objects --no-reuse-delta a <all
+git -c pack.deltaCacheLimit=99999999 pack-objects --no-reuse-delta a <all
+git -c core.bigFileThreshold=5k pack-objects --no-reuse-delta a <all
+git -c core.bigFileThreshold=5k pack-objects --no-reuse-object a <all
+git -c core.bigFileThreshold=5k pack-objects --no-reuse-object --no-reuse-delta --stdout <all
+GIT_TEST_OE_SIZE=2000 GIT_TEST_OE_DELTA_SIZE=20 git pack-objects --no-reuse-delta a <all
+GIT_TEST_FULL_IN_PACK_ARRAY=1 git pack-objects a <all
+git pack-objects --compression=0 --no-reuse-object a <all
+git pack-objects --compression=9 --no-reuse-delta a <all
+git pack-objects --compression=10 a <all
+git -c pack.compression=1 pack-objects --no-reuse-object a <all
+git -c core.compression=2 pack-objects --no-reuse-object a <all
+git pack-objects --index-version=1 a <all
+git pack-objects --index-version=2,1000 a <all
+git pack-objects --index-version=3 a <all
+git pack-objects --index-version=2,z a <all
+git -c pack.indexVersion=1 pack-objects a <all
+git -c pack.indexVersion=3 pack-objects a <all
+git -c pack.writeReverseIndex=false pack-objects a <all
+git -c pack.threads=-1 pack-objects a <all
+git pack-objects --threads=x a <all
+git pack-objects --threads=-1 a <all
+git pack-objects --max-pack-size=1m a <all
+git pack-objects --max-pack-size=1 a <all
+git pack-objects --max-pack-size=1m --stdout <all
+git pack-objects --thin a <all
+printf 'numbers -delta\n' >.gitattributes; git pack-objects --no-reuse-delta a <all
+# preferred bases
+{ echo -$(git rev-parse HEAD~3); git rev-list --objects HEAD~3..HEAD; } | git pack-objects a
+{ echo -$(git rev-parse HEAD~3); git rev-list --objects HEAD~3..HEAD; } | git pack-objects --no-reuse-delta --stdout
+git rev-list --objects-edge HEAD~3..HEAD | git pack-objects --stdout --delta-base-offset
+# name hashes
+git pack-objects --no-reuse-delta --name-hash-version=1 a <all
+git pack-objects --no-reuse-delta --name-hash-version=2 a <all
+git pack-objects --name-hash-version=3 a <all
+git pack-objects --name-hash-version=0 a <all
+GIT_TEST_NAME_HASH_VERSION=2 git pack-objects --no-reuse-delta a <all
+# revisions
+echo HEAD | git pack-objects --revs a
+echo HEAD | git pack-objects --revs --stdout
+printf '%s\n' HEAD ^HEAD~4 | git pack-objects --revs a
+printf '%s\n' HEAD ^HEAD~4 | git pack-objects --revs --stdout
+printf '%s\n' HEAD ^HEAD~4 | git pack-objects --revs --thin --stdout
+printf '%s\n' HEAD ^HEAD~4 | git pack-objects --revs --thin --stdout --delta-base-offset --no-reuse-delta
+printf '%s\n' HEAD ^HEAD~4 | git pack-objects --revs --thin --shallow --stdout
+printf '%s\n' HEAD ^side | git pack-objects --revs --thin --no-sparse --stdout
+printf '%s\n' HEAD ^side | git pack-objects --revs --thin --sparse --stdout
+printf '%s\n' HEAD ^side | git -c pack.useSparse=false pack-objects --revs --thin --stdout
+printf '%s\n' HEAD --not HEAD~4 | git pack-objects --revs --stdout
+printf '%s\n' HEAD --nope | git pack-objects --revs --stdout
+printf '%s\n' nothing | git pack-objects --revs --stdout
+printf '%s\n' HEAD "--shallow $(git rev-parse HEAD~2)" | git pack-objects --revs --stdout
+printf '%s\n' HEAD '--shallow x' | git pack-objects --revs --stdout
+printf '%s\n' HEAD~3 | git pack-objects --revs --include-tag --stdout
+printf '%s\n' v1^0 | git pack-objects --revs --include-tag a
+git pack-objects --all a </dev/null
+git pack-objects --all --stdout </dev/null
+git pack-objects --all --delta-base-offset --no-reuse-delta a </dev/null
+git pack-objects --all --unpacked a </dev/null
+git pack-objects --all --unpacked --incremental a </dev/null
+git pack-objects --all --incremental a </dev/null
+git pack-objects --all --reflog --indexed-objects a </dev/null
+git pack-objects --indexed-objects a </dev/null
+git pack-objects --all --local a </dev/null
+git pack-objects --incremental a <all
+git pack-objects --all --no-reuse-delta --topo a </dev/null
+git -C shared.git pack-objects --all a </dev/null
+git -C shared.git pack-objects --all --local a </dev/null
+git -C shared.git pack-objects --all --local --stdout </dev/null
+git -C shallow.git pack-objects --all a </dev/null
+git -C shallow.git pack-objects --all --stdout </dev/null
+# keep
+git pack-objects --all --keep-pack=$(ls .git/objects/pack | grep 'pack$') a </dev/null
+git pack-objects --all --keep-pack=nothing a </dev/null
+touch .git/objects/pack/$(ls .git/objects/pack | grep 'pack$' | sed 's/pack$/keep/'); git pack-objects --all --honor-pack-keep a </dev/null
+git pack-objects --all --honor-pack-keep a </dev/null
+# unreachable
+git -C garbage.git pack-objects --all a </dev/null
+git -C garbage.git pack-objects --all --reflog --indexed-objects --keep-unreachable a </dev/null
+git -C garbage.git pack-objects --all --pack-loose-unreachable a </dev/null
+git -C garbage.git pack-objects --all --reflog --indexed-objects --unpack-unreachable a </dev/null
+git -C garbage.git pack-objects --all --reflog --indexed-objects --unpack-unreachable=2006-01-01 a </dev/null
+git -C garbage.git pack-objects --all --reflog --indexed-objects --unpack-unreachable=now a </dev/null
+git -C garbage.git pack-objects --all --unpack-unreachable=nope a </dev/null
+git -C garbage.git pack-objects --keep-unreachable --unpack-unreachable a </dev/null
+# cruft
+git -C garbage.git pack-objects --cruft a </dev/null
+{ cd garbage.git/objects/pack; ls *.pack | sed 1d; } | git -C garbage.git pack-objects --cruft a
+{ cd garbage.git/objects/pack; ls *.pack | sed '1d;s/^/-/'; } | git -C garbage.git pack-objects --cruft a
+{ cd garbage.git/objects/pack; ls *.pack | sed 's/^/-/'; } | git -C garbage.git pack-objects --cruft --cruft-expiration=2006-01-01 a
+{ cd garbage.git/objects/pack; ls *.pack | sed 's/^/-/'; } | git -C garbage.git pack-objects --cruft --cruft-expiration=now a
+echo nothing.pack | git -C garbage.git pack-objects --cruft a
+git -C garbage.git pack-objects --cruft --stdin-packs a </dev/null
+git -C garbage.git pack-objects --cruft --all a </dev/null
+git -C garbage.git pack-objects --cruft --stdout </dev/null
+git -C garbage.git -c gc.recentObjectsHook="tail -1 $PWD/garbage; true" pack-objects --cruft --cruft-expiration=now a </dev/null
+git -C garbage.git -c gc.recentObjectsHook=false pack-objects --cruft --cruft-expiration=now a </dev/null
+# stdin packs
+{ cd midx.git/objects/pack; ls *.pack; } | git -C midx.git pack-objects --stdin-packs a
+{ cd midx.git/objects/pack; ls *.pack | sed '1s/^/^/'; } | git -C midx.git pack-objects --stdin-packs a
+{ cd midx.git/objects/pack; ls *.pack | sed '2s/^/^/'; } | git -C midx.git pack-objects --stdin-packs a
+{ cd midx.git/objects/pack; ls *.pack | sed '1s/^/^/'; } | git -C midx.git pack-objects --stdin-packs=follow a
+{ cd midx.git/objects/pack; ls *.pack | sed '1s/^/!/'; } | git -C midx.git pack-objects --stdin-packs=follow a
+{ cd midx.git/objects/pack; ls *.pack | sed '1s/^/^/'; } | git -C midx.git pack-objects --stdin-packs --unpacked a
+{ cd midx.git/objects/pack; ls *.pack | sed '1s/^/^/'; } | git -C midx.git pack-objects --stdin-packs --stdout
+echo nothing.pack | git -C midx.git pack-objects --stdin-packs a
+echo ^nothing.pack | git -C midx.git pack-objects --stdin-packs a
+git pack-objects --stdin-packs --filter=blob:none a </dev/null
+git pack-objects --stdin-packs --all a </dev/null
+git pack-objects --stdin-packs=nope a </dev/null
+git pack-objects --stdin-packs --unpacked a </dev/null
+# filters
+git pack-objects --all --stdout --filter=blob:none </dev/null
+git pack-objects --all --filter=blob:none a </dev/null
+git pack-objects --all --stdout --filter=blob:limit=100 </dev/null
+git pack-objects --all --stdout --filter=tree:1 </dev/null
+git pack-objects --all --stdout --filter=object:type=blob </dev/null
+git pack-objects --all --stdout --filter=nope </dev/null
+git pack-objects --stdout --filter=blob:none <all
+# partial clones and missing objects
+git -C partial.git pack-objects --all a </dev/null
+git -C partial.git pack-objects --all --exclude-promisor-objects a </dev/null
+git -C partial.git pack-objects --all --missing=allow-any a </dev/null
+git -C partial.git pack-objects --all --missing=allow-promisor a </dev/null
+git -C partial.git pack-objects --all --missing=error a </dev/null
+git -C partial.git pack-objects --all --missing=nope a </dev/null
+git -C partial.git pack-objects --all --exclude-promisor-objects-best-effort a </dev/null
+git -C partial.git pack-objects --all --exclude-promisor-objects-best-effort --exclude-promisor-objects a </dev/null
+# bitmaps
+git -C bitmap.git pack-objects --all --stdout </dev/null
+git -C bitmap.git pack-objects --all --stdout --delta-base-offset </dev/null
+git -C bitmap.git pack-objects --all --stdout --no-use-bitmap-index </dev/null
+git -C bitmap.git -c pack.useBitmaps=false pack-objects --all --stdout </dev/null
+git -C bitmap.git -c pack.allowPackReuse=false pack-objects --all --stdout </dev/null
+git -C bitmap.git -c pack.allowPackReuse=multi pack-objects --all --stdout --delta-base-offset </dev/null
+git -C bitmap.git -c pack.allowPackReuse=nope pack-objects --all --stdout </dev/null
+git -C bitmap.git pack-objects --all --use-bitmap-index a </dev/null
+printf '%s\n' main ^side | git -C bitmap.git pack-objects --revs --stdout --delta-base-offset
+printf '%s\n' main ^side | git -C bitmap.git pack-objects --revs --thin --stdout --delta-base-offset
+printf '%s\n' main~2 ^main~5 | git -C bitmap.git pack-objects --revs --thin --stdout
+printf '%s\n' main~2 ^main~5 | git -C bitmap.git pack-objects --revs --thin --stdout --delta-base-offset --include-tag
+printf '%s\n' main | git -C bitmap.git pack-objects --revs --stdout --filter=blob:none
+printf '%s\n' main | git -C bitmap.git pack-objects --revs --stdout --filter=tree:0
+git -C bitmap.git pack-objects --all --write-bitmap-index a </dev/null
+git -C bitmap.git pack-objects --all --write-bitmap-index --no-reuse-delta a </dev/null
+git -C bitmap.git -c pack.writeBitmapLookupTable=true pack-objects --all --write-bitmap-index a </dev/null
+git -C bitmap.git -c pack.writeBitmapHashCache=false pack-objects --all --write-bitmap-index-quiet a </dev/null
+git -C bitmap.git pack-objects --all --write-bitmap-index --name-hash-version=2 a </dev/null
+git -C bitmap.git pack-objects --all --write-bitmap-index --filter=blob:none a </dev/null; cat .git/objects/pack/tmp_* bitmap.git/objects/pack/tmp_* >left; rm -f .git/objects/pack/tmp_* bitmap.git/objects/pack/tmp_*
+echo main | git -C bitmap.git pack-objects --revs --write-bitmap-index a
+git -C shared.git pack-objects --all --local --write-bitmap-index a </dev/null
+git -C midx.git pack-objects --all --stdout --delta-base-offset </dev/null
+git -C midx.git -c pack.allowPackReuse=multi pack-objects --all --stdout --delta-base-offset </dev/null
+git -C midx.git -c pack.allowPackReuse=multi pack-objects --all --stdout </dev/null
+printf '%s\n' more ^side | git -C midx.git -c pack.allowPackReuse=multi pack-objects --revs --stdout --delta-base-offset
+printf '%s\n' more ^main | git -C midx.git -c pack.allowPackReuse=multi pack-objects --revs --thin --stdout --delta-base-offset
+# path walk
+git pack-objects --all --path-walk a </dev/null
+git pack-objects --all --path-walk --no-reuse-delta a </dev/null
+git pack-objects --all --path-walk --no-reuse-delta --stdout --progress </dev/null
+printf '%s\n' HEAD ^HEAD~4 | git pack-objects --revs --path-walk --thin --stdout --no-reuse-delta
+printf '%s\n' HEAD ^HEAD~4 | git pack-objects --revs --path-walk --thin --shallow --stdout
+git -c pack.usePathWalk=true pack-objects --all --no-reuse-delta a </dev/null
+GIT_TEST_PACK_PATH_WALK=1 git pack-objects --all --no-reuse-delta a </dev/null
+git pack-objects --all --path-walk --filter=blob:none --stdout </dev/null
+git pack-objects --all --path-walk --filter=tree:2 --stdout </dev/null
+git pack-objects --all --path-walk --reflog --indexed-objects a </dev/null
+git pack-objects --path-walk a <all
+git -C bitmap.git pack-objects --all --path-walk --use-bitmap-index --stdout </dev/null
+# islands
+git -c pack.island='refs/heads/(.*)' pack-objects --all --delta-islands --no-reuse-delta a </dev/null
+git -c pack.island='refs/heads/(.*)' pack-objects --all --delta-islands a </dev/null
+git -c pack.island='refs/(heads)/(side)' -c pack.island='refs/tags/' -c pack.islandCore=heads-side pack-objects --all --delta-islands --no-reuse-delta a </dev/null
+git -c pack.island='(' pack-objects --all --delta-islands a </dev/null
+git -c pack.island='refs/heads/(.*)' pack-objects --all --delta-islands --no-reuse-delta --progress a </dev/null
+git -c pack.island='refs/heads/(.*)' pack-objects --all --delta-islands --no-reuse-delta --path-walk a </dev/null
+git pack-objects --all --delta-islands --no-reuse-delta a </dev/null
+# excluded by configuration
+echo HEAD | git pack-objects --revs --stdout --uri-protocol=https
+echo HEAD | git pack-objects --revs --stdout --uri-protocol=http --uri-protocol=ftp
+git -c uploadpack.blobpackfileuri=nope pack-objects --all --stdout </dev/null
+git -c uploadpack.blobpackfileuri="$(git config uploadpack.blobpackfileuri)" pack-objects --all --stdout </dev/null
+# damage
+p=$(ls .git/objects/pack/*.pack); chmod u+w $p; printf XXXX | dd of=$p bs=1 seek=700 conv=notrunc 2>/dev/null; git pack-objects a <all
+p=$(ls .git/objects/pack/*.pack); chmod u+w $p; printf XXXX | dd of=$p bs=1 seek=700 conv=notrunc 2>/dev/null; git pack-objects --stdout <all
+p=$(ls .git/objects/pack/*.pack); chmod u+w $p; printf XXXX | dd of=$p bs=1 seek=700 conv=notrunc 2>/dev/null; git pack-objects --no-reuse-object a <all
+p=$(ls .git/objects/pack/*.pack); chmod u+w $p; head -c 3000 $p >x; cat x >$p; git pack-objects a <all; rm .git/objects/pack/tmp_*

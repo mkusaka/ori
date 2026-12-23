@@ -788,11 +788,11 @@ impl PatternList {
         let st = if fd < 0 { None } else { fstat(fd) };
         let buf = if let Some(st) = st {
             let size = st.st_size as usize;
-            let algo = the_repository().hash_algo();
             if size == 0 {
                 close(fd);
                 if let Some(oid_stat) = oid_stat {
-                    *oid_stat = OidStat { stat: StatData::new(&st), oid: *algo.empty_blob(), valid: true };
+                    let oid = *the_repository().hash_algo().empty_blob();
+                    *oid_stat = OidStat { stat: StatData::new(&st), oid, valid: true };
                 }
                 return true;
             }
@@ -813,8 +813,9 @@ impl PatternList {
                             && !crate::convert::would_convert_to_git(Some(istate), fname);
                         same.then(|| ce.oid())
                     });
-                    oid_stat.oid =
-                        indexed.unwrap_or_else(|| crate::object_file::hash_object_file(algo, &buf, ObjectType::Blob));
+                    oid_stat.oid = indexed.unwrap_or_else(|| {
+                        crate::object_file::hash_object_file(the_repository().hash_algo(), &buf, ObjectType::Blob)
+                    });
                 }
                 oid_stat.stat = StatData::new(&st);
                 oid_stat.valid = true;

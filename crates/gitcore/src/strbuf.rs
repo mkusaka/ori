@@ -199,6 +199,11 @@ pub fn expand_bad_format(format: &[u8], command: &str) -> ! {
     }
 }
 
+/// The part before the first NUL, which is what C sees as a string.
+pub fn until_nul(s: &[u8]) -> &[u8] {
+    s.iter().position(|&c| c == 0).map_or(s, |end| &s[..end])
+}
+
 pub fn addbuf_percentquote(dst: &mut Vec<u8>, src: &[u8]) {
     for &c in src {
         if c == b'%' {

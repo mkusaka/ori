@@ -1,0 +1,158 @@
+git cat-file -t HEAD && git cat-file -s HEAD && git cat-file -e HEAD && git cat-file -p HEAD
+git cat-file -p HEAD^{tree} && git cat-file -p v1 && git cat-file -p HEAD:a.txt && git cat-file -s v1
+for t in blob tree commit tag; do git cat-file $t $(cat $t) | od -c | head -30; done
+git cat-file commit v1
+git cat-file tree v1 | wc -c
+git cat-file blob v1
+git cat-file blob HEAD
+git cat-file tag HEAD
+git cat-file tree $(cat blob)
+git cat-file bogus HEAD
+git cat-file -e nope
+git cat-file -e 1234567890123456789012345678901234567890
+git cat-file -t 1234567890123456789012345678901234567890
+git cat-file -s 1234567890123456789012345678901234567890
+git cat-file -p 1234567890123456789012345678901234567890
+git cat-file blob 1234567890123456789012345678901234567890
+git cat-file -p nope
+git cat-file -p HEAD:nope
+git cat-file -t
+git cat-file
+git cat-file -h
+git cat-file -t -s HEAD
+git cat-file -t HEAD x
+git cat-file -p -e HEAD
+git cat-file x
+git cat-file blob
+git cat-file -t --batch
+git cat-file --batch HEAD </dev/null
+git cat-file --batch --batch-check </dev/null
+git cat-file --buffer HEAD
+git cat-file --batch-all-objects
+git cat-file --follow-symlinks HEAD
+git cat-file --textconv --batch-all-objects HEAD:c.up
+git cat-file --path=x HEAD
+git cat-file --path=x -p HEAD
+git cat-file -z -p HEAD
+git cat-file --unordered -p HEAD
+git cat-file --filter=blob:none -p HEAD
+git cat-file --allow-unknown-type -t HEAD
+git cat-file --textconv HEAD:c.up
+git cat-file --textconv HEAD:a.txt
+git cat-file --textconv --path=c.up HEAD:a.txt
+git cat-file --textconv $(cat blob)
+git cat-file --textconv HEAD
+git cat-file --textconv nope
+git cat-file --filters HEAD:c.up
+git cat-file --filters HEAD:b.crlf
+git -c core.autocrlf=true cat-file --filters HEAD:a.txt
+git cat-file --filters --path=c.up HEAD:a.txt
+git cat-file --filters --path=c.up $(cat blob)
+git cat-file --filters $(cat blob)
+git cat-file --filters HEAD:d
+git cat-file --filters HEAD:link
+git cat-file --textconv HEAD:link
+git cat-file --batch <all
+git cat-file --batch-check <all
+git cat-file --batch --buffer <all
+git cat-file -Z --batch-check <all
+git cat-file -z --batch-check <all
+tr '\n' '\0' <all | git cat-file -z --batch-check
+tr '\n' '\0' <all | git cat-file -Z --batch
+printf 'HEAD\0nope\0a\nb\0' | git cat-file -z --batch-check
+printf 'HEAD\0nope\0a\nb\0' | git cat-file -Z --batch-check
+printf 'HEAD\r\nHEAD:a.txt\r\n' | git cat-file --batch-check
+printf 'nope\n\nHEAD:nope\nHEAD:sub\n1234567890123456789012345678901234567890\nHEAD:d/e\n:a.txt\n' | git cat-file --batch-check
+cat oid.HEADsub | git cat-file --batch
+printf 'nope\nHEAD:a.txt\n' | git cat-file --batch
+git cat-file --batch-check='%(objectname) %(objecttype) %(objectsize) %(objectsize:disk) %(deltabase) %(objectmode)' <all
+git cat-file --batch-check='%(rest)|%(objectname)' <rest
+git cat-file --batch='%(rest)|%(objectname)' <rest
+git cat-file --batch-check='%(rest)' <rest
+git cat-file --batch-check='%(objectmode)|%(rest)' <rest
+printf 'HEAD:a.txt\nHEAD:link\nHEAD:d\nHEAD\n' | git cat-file --batch-check='%(objectmode) %(objecttype)'
+git cat-file --batch-check='%(bogus)' <all
+git cat-file --batch-check='%(objectname' <all
+git cat-file --batch-check='' <all
+git cat-file --batch='' <all
+git cat-file --batch-check='%x41%% %n%' <all
+git cat-file --batch='%(objecttype)' <all
+git cat-file --batch-all-objects --batch-check
+git cat-file --batch-all-objects --batch-check --unordered | sort
+git cat-file --batch-all-objects --batch | cksum
+git cat-file --batch-all-objects --batch-check='%(objectname)'
+git cat-file --batch-all-objects --batch-check='%(rest)'
+git cat-file --batch-all-objects --batch-check='%(objectmode)|%(objectsize)'
+git cat-file --batch-all-objects --batch-check --buffer
+git cat-file --batch-all-objects --batch-check --filter=blob:none
+git cat-file --batch-all-objects --batch-check --filter=blob:limit=8
+git cat-file --batch-all-objects --batch-check --filter=object:type=tag
+git cat-file --batch-all-objects --batch-check --filter=tree:1
+git cat-file --batch-all-objects --batch-check --filter=sparse:oid=x
+git cat-file --batch-all-objects --batch-check --filter=combine:blob:none+tree:0
+git cat-file --batch-all-objects --batch-check --filter=bogus
+git cat-file --batch-all-objects --batch-check --no-filter
+git cat-file --batch-check --filter=blob:none <all
+git cat-file --batch --filter=blob:limit=5 <all
+git cat-file --batch-check --filter=object:type=commit <all
+printf 'HEAD:link\nHEAD:chain\nHEAD:dirlink/bin\nHEAD:dirlink\nHEAD:dangling\nHEAD:outside\nHEAD:a.txt\nHEAD:d/e/f\nHEAD:nope\nHEAD:a.txt/x\nHEAD:d/../a.txt\nHEAD:../x\nHEAD\n' | git cat-file --batch-check --follow-symlinks
+printf 'HEAD:link\nHEAD:dangling\nHEAD:outside\nHEAD:a.txt/x\n' | git cat-file --batch --follow-symlinks
+printf 'HEAD:c.up\nHEAD:a.txt\n' | git cat-file --batch --textconv
+printf 'HEAD:c.up\nHEAD:b.crlf\n' | git cat-file --batch --filters
+printf '%s c.up\n' $(cat blob) | git cat-file --batch --filters
+printf '%s c.up\n%s\n' $(cat blob) $(cat blob) | git cat-file --batch --textconv
+printf '%s\n' $(cat blob) | git cat-file --batch --filters
+printf 'HEAD:c.up\n' | git cat-file --batch-check --textconv
+printf 'contents HEAD:a.txt\ninfo HEAD\ninfo nope\nflush\n' | git cat-file --batch-command
+printf 'contents HEAD:a.txt\ninfo HEAD\nflush\ninfo v1\n' | git cat-file --batch-command --buffer
+printf 'info HEAD\nflush x\n' | git cat-file --batch-command --buffer
+printf 'info HEAD\nflush\n' | git cat-file --batch-command='%(objecttype)'
+printf 'bogus HEAD\n' | git cat-file --batch-command
+printf '\n' | git cat-file --batch-command
+printf 'info\n' | git cat-file --batch-command
+printf ' info HEAD\n' | git cat-file --batch-command
+printf 'info  HEAD\n' | git cat-file --batch-command
+printf 'mailmap true\ninfo HEAD~1\ncontents HEAD~1\n' | git cat-file --batch-command
+printf 'mailmap yes\ncontents HEAD~1\nmailmap no\ncontents HEAD~1\n' | git cat-file --batch-command
+printf 'mailmap bogus\n' | git cat-file --batch-command
+printf 'info HEAD\0contents HEAD:a.txt\0' | git cat-file --batch-command -Z
+git cat-file --mailmap commit HEAD~1
+git cat-file --use-mailmap -s HEAD~1 && git cat-file -s HEAD~1
+git cat-file --mailmap -p HEAD~1
+echo HEAD~1 | git cat-file --batch --mailmap
+echo HEAD~1 | git cat-file --batch-check --mailmap
+cd d && git cat-file -p HEAD:./e/f && git cat-file --textconv HEAD:../c.up
+cd d && git cat-file --filters --path=../c.up $(cat ../blob)
+cd packed && git cat-file --batch-all-objects --batch-check='%(objectname) %(objectsize:disk) %(deltabase)'
+cd packed && git cat-file --batch-all-objects --batch-check --unordered
+cd packed && git cat-file --batch-all-objects --batch --unordered | cksum
+cd packed && git cat-file --batch-all-objects --batch-check --filter=object:type=blob
+cd packed && git cat-file --batch <all | cksum
+git replace $(cat oid.side) $(cat commit) && git cat-file -p side && git --no-replace-objects cat-file -p side && echo side | git cat-file --batch
+f=.git/objects/$(cut -c1-2 blob)/$(cut -c3- blob); chmod +w $f && echo junk >$f && git cat-file -p $(cat blob)
+f=.git/objects/$(cut -c1-2 blob)/$(cut -c3- blob); chmod +w $f && echo junk >$f && git cat-file --batch-check <all
+f=.git/objects/$(cut -c1-2 blob)/$(cut -c3- blob); chmod +w $f && echo junk >$f && git cat-file --batch <all
+f=.git/objects/$(cut -c1-2 blob)/$(cut -c3- blob); chmod +w $f && : >$f && git cat-file -t $(cat blob)
+cd s256 && git cat-file --batch <all && git cat-file --batch-all-objects --batch-check
+cd s256 && git cat-file -p HEAD^{tree} && git cat-file --textconv HEAD:c.up && git cat-file --batch-check <../all
+cd empty && GIT_CEILING_DIRECTORIES=$PWD/.. git cat-file -p HEAD
+git config transfer.advertiseObjectInfo true && echo "remote-object-info . $(cat blob) $(cat commit)" | git cat-file --batch-command
+git config transfer.advertiseObjectInfo true && echo "remote-object-info . $(cat blob) $(cat oid.HEADsub) $(cat tag)" | git cat-file --batch-command='%(objectname) %(objectsize)'
+git config transfer.advertiseObjectInfo true && printf "remote-object-info . $(cat blob)\ninfo HEAD\ncontents HEAD:a.txt\n" | git cat-file --batch-command='%(objecttype)|%(objectsize:disk)|%(deltabase)|%(rest)'
+git config transfer.advertiseObjectInfo true && echo "remote-object-info '.' $(cat tree)" | git cat-file --batch-command='%(objectname)'
+git config transfer.advertiseObjectInfo true && printf "remote-object-info . $(cat tree)\0" | git cat-file --batch-command -Z
+git config transfer.advertiseObjectInfo true && printf "remote-object-info . $(cat tree)\nflush\n" | git cat-file --batch-command --buffer
+cd s256 && git config transfer.advertiseObjectInfo true && echo "remote-object-info . $(cat blob)" | git cat-file --batch-command
+echo "remote-object-info" | git cat-file --batch-command
+echo "remote-object-info ." | git cat-file --batch-command
+echo "remote-object-info . $(cut -c1-7 blob)" | git cat-file --batch-command
+echo "remote-object-info . $(cut -c1-3 blob)" | git cat-file --batch-command
+echo "remote-object-info . HEAD" | git cat-file --batch-command
+echo "remote-object-info 'open $(cat blob)" | git cat-file --batch-command
+echo "remote-object-info . $(cat blob) $(printf '%010000d' 1)" | git cat-file --batch-command
+echo "remote-object-info ./missing $(cat blob)" | git cat-file --batch-command
+echo "remote-object-info . $(cat blob)" | git -c protocol.version=0 cat-file --batch-command
+echo "remote-object-info . $(cat blob)" | git cat-file --batch-command
+git bundle create -q ../b HEAD && echo "remote-object-info ../b $(cat blob)" | git cat-file --batch-command
+(printf 'remote-object-info .'; yes ' a' | head -10001 | tr -d '\n') | git cat-file --batch-command
+(printf 'remote-object-info .'; yes ' a' | head -1000000 | tr -d '\n') | git cat-file --batch-command

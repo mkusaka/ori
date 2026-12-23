@@ -8,7 +8,7 @@ use crate::commit_graph::{
 use crate::commit_reach::repo_get_merge_bases_many;
 use crate::commit_slab::CommitSlab;
 use crate::ctype::isspace;
-use crate::environment::{DEFAULT_ABBREV, GIT_COMMIT_ENCODING, GRAFTS_KEEP_TRUE_PARENTS};
+use crate::environment::{DEFAULT_ABBREV, GIT_COMMIT_ENCODING, GRAFTS_KEEP_TRUE_PARENTS, comment_line_str};
 use crate::gpg_interface::{
     PayloadType, SIGN_BUFFER_USE_DEFAULT_KEY, SignatureCheck, TrustLevel, parse_signature, sign_buffer,
 };
@@ -32,6 +32,7 @@ use crate::strbuf;
 use crate::tree::lookup_tree;
 use crate::usage::b;
 use crate::utf8::is_encoding_utf8;
+use crate::wt_status::wt_status_locate_end;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::rc::Rc;
@@ -1323,7 +1324,7 @@ pub fn get_merge_parent(name: &[u8]) -> Option<CommitRef> {
 
 /// `get_fork_point()`: the commit at which the history of `commit` forked from
 /// what the reference has been, according to its reflog.
-pub fn get_fork_point(refname: &[u8], commit: CommitRef) -> Option<CommitRef> {
+pub fn get_fork_point(refname: &[u8], commit: Option<CommitRef>) -> Option<CommitRef> {
     /// Of revision.h
     const TMP_MARK: u32 = 1 << 4;
     let r = the_repository();
@@ -1358,7 +1359,9 @@ pub fn get_fork_point(refname: &[u8], commit: CommitRef) -> Option<CommitRef> {
         commit.object.clear_flags(TMP_MARK);
     }
 
-    let Some(bases) = repo_get_merge_bases_many(r, commit, &revs) else { crate::stdio::exit(128) };
+    let Some(bases) = commit.and_then(|commit| repo_get_merge_bases_many(r, commit, &revs)) else {
+        crate::stdio::exit(128)
+    };
     // There should be one and only one merge base, when we found
     // a common ancestor among reflog entries.
     // And the found one must be one of the reflog entries
@@ -1366,6 +1369,42 @@ pub fn get_fork_point(refname: &[u8], commit: CommitRef) -> Option<CommitRef> {
         [base] if revs.contains(base) => Some(*base),
         _ => None,
     }
+}
+
+/// Inspect the given commit message buffer to determine the number of bytes at
+/// its end that are not part of the message proper: blank lines, comments, an
+/// old-style "Conflicts:" block, and anything below a cut line.
+pub fn ignored_log_message_bytes(buf: &[u8]) -> usize {
+    let len = buf.len();
+    let comment = comment_line_str();
+    let mut boc = 0;
+    let mut bol = 0;
+    let mut in_old_conflicts_block = false;
+    let cutoff = wt_status_locate_end(buf);
+
+    while bol < cutoff {
+        let next_line = buf[bol..].iter().position(|&c| c == b'\n').map_or(len, |eol| bol + eol + 1);
+        if buf[bol..cutoff].starts_with(&comment) || buf[bol] == b'\n' {
+            // is this the first of the run of comments?
+            if boc == 0 {
+                boc = bol;
+            }
+            // otherwise, it is just continuing
+        } else if buf[bol..].starts_with(b"Conflicts:\n") {
+            in_old_conflicts_block = true;
+            if boc == 0 {
+                boc = bol;
+            }
+        } else if in_old_conflicts_block && buf[bol] == b'\t' {
+            // a pathname in the conflicts block
+        } else if boc != 0 {
+            // the previous was not trailing comment
+            boc = 0;
+            in_old_conflicts_block = false;
+        }
+        bol = next_line;
+    }
+    if boc != 0 { len - boc } else { len - cutoff }
 }
 
 /// `run_commit_hook()`; `invoked_hook` tells whether there was a hook.

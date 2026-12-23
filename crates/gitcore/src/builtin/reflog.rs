@@ -1,14 +1,17 @@
 //! `git reflog`. Ported from builtin/reflog.c.
 
+use crate::builtin::log::cmd_log_reflog;
 use crate::commit::SAVE_COMMIT_BUFFER;
 use crate::config::repo_config;
 use crate::date::parse_expiry_date;
 use crate::hex::get_oid_hex;
 use crate::ident::{git_committer_info, git_ident_config};
 use crate::parse_options::*;
+use crate::reachable::mark_reachable_objects;
 use crate::reflog::*;
 use crate::refs::*;
 use crate::repository::{Repository, the_repository};
+use crate::revision::RevInfo;
 use crate::stdio::puts;
 use crate::string_list::StringList;
 use crate::usage::b;
@@ -45,15 +48,10 @@ fn collect_reflogs(repo: &'static Repository, single_worktree: bool) -> StringLi
     reflogs
 }
 
-/// `cmd_log_reflog()` of builtin/log.c needs revision.c.
-fn cmd_log_reflog(_args: Vec<Vec<u8>>, _prefix: Option<&'static [u8]>, _repo: &'static Repository) -> i32 {
-    die!("not ported: git reflog show");
-}
-
 fn cmd_reflog_show(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: &'static Repository) -> i32 {
     let flags = PARSE_OPT_KEEP_DASHDASH | PARSE_OPT_KEEP_ARGV0 | PARSE_OPT_KEEP_UNKNOWN_OPT;
     parse_options(&mut args, prefix, &[], &[SHOW_USAGE], flags);
-    cmd_log_reflog(args, prefix, repo)
+    cmd_log_reflog(args, prefix, Some(repo))
 }
 
 fn cmd_reflog_list(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: &'static Repository) -> i32 {
@@ -79,11 +77,6 @@ fn opt_rewrite(flags: &Cell<u32>) -> Opt<'_> {
 fn opt_updateref(flags: &Cell<u32>) -> Opt<'_> {
     let help = "update the reference to the value of the top reflog entry";
     opt_bit(0, "updateref", flags, help, EXPIRE_REFLOGS_UPDATE_REF)
-}
-
-/// `mark_reachable_objects()` needs revision.c and reachable.c.
-fn mark_reachable_objects(_repo: &'static Repository, _verbose: bool) {
-    die!("not ported: git reflog expire --stale-fix");
 }
 
 fn expiry(opt: &Opt<'_>, arg: Option<&[u8]>, unset: bool) -> u64 {
@@ -141,7 +134,17 @@ fn cmd_reflog_expire(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo
     // repository. We cannot trust what's reachable from reflog if the
     // repository was pruned with older git.
     if opts.stalefix {
-        mark_reachable_objects(repo, verbose.get());
+        let mut revs = RevInfo::new(repo, prefix);
+        revs.do_not_die_on_missing_objects = true;
+        revs.ignore_missing = true;
+        revs.ignore_missing_links = true;
+        if verbose.get() {
+            printf!("Marking reachable objects...");
+        }
+        mark_reachable_objects(&mut revs, false, 0, None);
+        if verbose.get() {
+            printf!("\n");
+        }
     }
 
     let refs = get_main_ref_store(repo);
@@ -270,6 +273,6 @@ pub fn cmd_reflog(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: O
             args.remove(0);
             func(args, prefix, repo)
         }
-        None => cmd_log_reflog(args, prefix, repo),
+        None => cmd_log_reflog(args, prefix, Some(repo)),
     }
 }

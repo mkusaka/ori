@@ -26,9 +26,11 @@ use crate::quote::{quote_c_style, quote_path};
 use crate::repository::{Repository, the_repository};
 use crate::run_command::{ChildProcess, run_command};
 use crate::setup::{have_repository, setup_git_directory, setup_work_tree, verify_filename, verify_non_filename};
+use crate::submodule::is_submodule_active;
+use crate::submodule_config::{gitmodules_config_oid, repo_read_gitmodules};
 use crate::tag::deref_tag;
 use crate::thread_utils::online_cpus;
-use crate::tree_walk::{Interesting, TreeDesc, get_tree_entry, tree_entry_interesting};
+use crate::tree_walk::{Interesting, TreeDesc, tree_entry_interesting};
 use crate::usage::b;
 use crate::wrapper::{fopen_read, s_isreg};
 use crate::write_or_die::write_or_die;
@@ -205,24 +207,6 @@ fn grep_cmd_config(
     st
 }
 
-/// Submodules are not ported.
-fn grep_submodule(path: &[u8]) -> bool {
-    die!("not ported: searching in the submodule '{}'", b(path));
-}
-
-/// `repo_read_gitmodules()` and `gitmodules_config_oid()`: nothing to do without
-/// a configuration.
-fn read_gitmodules(r: &'static Repository, tree: Option<&ObjectId>) {
-    const GITMODULES: &[u8] = b".gitmodules";
-    let exists = match tree {
-        Some(tree) => get_tree_entry(r, tree, GITMODULES).is_some(),
-        None => crate::path::repo_worktree_path(r, GITMODULES).is_some_and(|path| crate::path::file_exists(&path)),
-    };
-    if exists {
-        die!("not ported: reading .gitmodules");
-    }
-}
-
 fn read_tree(r: &'static Repository, oid: &ObjectId) -> Option<Vec<u8>> {
     r.objects().read_object(oid).map(|(_, data)| data)
 }
@@ -272,6 +256,48 @@ impl Grep<'_> {
         self.grep(opt, GrepSource::file(&name, filename))
     }
 
+    /// Searches a submodule in the tree of its commit `oid`, or without one in
+    /// its index or work tree.
+    fn grep_submodule(
+        &self,
+        opt: &mut GrepOpt,
+        oid: Option<&ObjectId>,
+        filename: &[u8],
+        path: &[u8],
+        cached: bool,
+    ) -> bool {
+        let superproject = opt.repo;
+        if !is_submodule_active(superproject, path) {
+            return false;
+        }
+        let Some(subrepo) = Repository::submodule_init(superproject, path, Some(&superproject.null_oid())) else {
+            return false;
+        };
+
+        // NEEDSWORK: when reading a submodule, the sparsity settings in the
+        // superproject are incorrectly forgotten or misused.
+        repo_read_gitmodules(subrepo, false);
+
+        // The copy shares nothing but the place of the output.
+        let output = opt.output.take();
+        let mut subopt = GrepOpt { repo: subrepo, params: opt.params.clone() };
+        subopt.output = output;
+        let hit = if let Some(oid) = oid {
+            let object_type = subrepo.objects().object_type(oid);
+            let Some((_, data)) = subrepo.objects().read_object_peeled(oid, ObjectType::Tree) else {
+                die!("unable to read tree ({})", oid);
+            };
+            let mut base = [filename, b"/"].concat();
+            let tn_len = base.len();
+            let tree = TreeDesc::new(oid.algo(), &data);
+            self.grep_tree(&mut subopt, tree, &mut base, tn_len, object_type == Some(ObjectType::Commit))
+        } else {
+            self.grep_cache(&mut subopt, cached)
+        };
+        opt.output = subopt.output.take();
+        hit
+    }
+
     fn grep_cache(&self, opt: &mut GrepOpt, cached: bool) -> bool {
         let repo = opt.repo;
         let mut hit = false;
@@ -314,7 +340,7 @@ impl Grep<'_> {
                 && ce.is_gitlink()
                 && submodule_path_match(&index, &self.pathspec, &name, None) != 0
             {
-                hit |= grep_submodule(ce.name());
+                hit |= self.grep_submodule(opt, None, ce.name(), ce.name(), cached);
             } else {
                 continue;
             }
@@ -370,7 +396,7 @@ impl Grep<'_> {
                 base.push(b'/');
                 hit |= self.grep_tree(opt, TreeDesc::new(entry.oid.algo(), &data), base, tn_len, check_attr);
             } else if self.recurse_submodules && s_isgitlink(entry.mode) {
-                hit |= grep_submodule(&base[tn_len..]);
+                hit |= self.grep_submodule(opt, Some(&entry.oid), base, &base[tn_len..], true);
             }
 
             base.truncate(old_baselen);
@@ -478,10 +504,9 @@ impl Grep<'_> {
             };
 
             // load the gitmodules file for this rev
-            if self.recurse_submodules
-                && let Some((tree, _)) = opt.repo.objects().read_object_peeled(&real_obj.oid, ObjectType::Tree)
-            {
-                read_gitmodules(opt.repo, Some(&tree));
+            if self.recurse_submodules {
+                opt.repo.submodule_cache.clear();
+                gitmodules_config_oid(opt.repo, &real_obj.oid);
             }
             if self.grep_object(opt, real_obj, entry) {
                 hit = true;
@@ -859,7 +884,7 @@ pub fn cmd_grep(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Op
 
         // Pre-read gitmodules (if not read already).
         if recurse_submodules {
-            read_gitmodules(r, None);
+            repo_read_gitmodules(r, true);
         }
         grep.threads = Some(Threads::start(&mut opt, num_threads, skip_first_line));
     } else {

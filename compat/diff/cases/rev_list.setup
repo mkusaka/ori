@@ -1,0 +1,46 @@
+git init -q -b main --template= .
+git config core.logAllRefUpdates true
+git config maintenance.auto false
+tick() {
+	t=$((${t:-1112911993} + 60))
+	GIT_COMMITTER_DATE="$t -0700" GIT_AUTHOR_DATE="$t -0700"
+	export GIT_COMMITTER_DATE GIT_AUTHOR_DATE
+}
+commit() { tick; git add -A && git commit -q --allow-empty -m "$1"; }
+seq 1 200 >numbers
+mkdir -p dir/sub other
+echo a >dir/a; echo b >dir/sub/b; echo c >other/c; echo top >top
+commit first
+git tag -a -m 'tag one' v1
+for i in 1 2 3 4; do
+	echo $i >>dir/a; sed "${i}0s/\$/ changed/" numbers >n && mv n numbers
+	commit "main $i"
+done
+git tag light HEAD~1
+git checkout -q -b side HEAD~3
+for i in 1 2 3; do echo $i >>dir/sub/b; echo $i >other/s$i; commit "side $i"; done
+git tag -a -m 'tag of side' vside
+git checkout -q main
+tick; git merge -q -m 'merge side' side
+echo more >>top; commit 'after merge'
+# The same change on two branches
+git checkout -q -b pick HEAD~1
+echo more >>top; commit 'picked'
+echo pick >dir/pick; commit 'pick only'
+git checkout -q main
+tick; git merge -q -s ours -m 'merge pick' pick
+echo end >end; commit 'end'
+git tag -a -m 'tag of a blob' vblob HEAD:top
+git tag -a -m 'tag of a tree' vtree HEAD:dir
+git tag -a -m 'tag of a tag' vtag v1
+# One path that is hard to print
+mkdir 'sp ace'; printf x >'sp ace/new
+line'; printf y >'sp ace/"q'; commit 'odd names'
+printf 'dir/\n' >sparse; git update-ref refs/sparse $(git hash-object -w sparse)
+head -c 3000 /dev/zero >big; commit 'big'
+git update-ref refs/hidden/x HEAD~2
+git reset -q --hard HEAD~1; git reset -q --hard HEAD@{1}
+
+# With a commit graph with changed paths
+git clone -q --template= --mirror --no-local . graph.git
+git -C graph.git commit-graph write --reachable --changed-paths
