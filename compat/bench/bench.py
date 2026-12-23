@@ -62,40 +62,49 @@ def fast_import(files, commits, per_commit, branches=()):
 
 
 def build_repos(upstream):
-    if REPOS.exists():
-        sys.exit(f"{REPOS} exists already")
-    tmp = REPOS.with_name("repos.tmp")
-    tmp.mkdir(parents=True)
-    env = environment(upstream, tmp)
+    """Builds what is missing. A repository appears under its name only when it is complete."""
+    REPOS.mkdir(parents=True, exist_ok=True)
+    env = environment(upstream, REPOS)
 
-    def make(name, stream, init="git init -q -b main"):
-        repo = tmp / name
-        must(f"{init} {name}", env, tmp)
-        importer = subprocess.Popen(["git", "fast-import", "--quiet"], cwd=repo, env=env, stdin=subprocess.PIPE, text=True)
-        importer.stdin.writelines(stream)
-        importer.stdin.close()
-        if importer.wait():
-            sys.exit(f"fast-import failed for {name}")
-        must("git reset -q --hard main", env, repo)
+    def make(name, script, stream=()):
+        """The script creates the repository `new`; the stream goes to fast-import."""
+        if (REPOS / name).exists():
+            return
+        new = REPOS / "new"
+        if new.exists():
+            shutil.rmtree(new)
+        create, _, finish = script.partition("|||")
+        must(create, env, REPOS)
+        if stream:
+            importer = subprocess.Popen(["git", "fast-import", "--quiet"], cwd=new, env=env, stdin=subprocess.PIPE, text=True)
+            importer.stdin.writelines(stream)
+            importer.stdin.close()
+            if importer.wait():
+                sys.exit(f"fast-import failed for {name}")
+            must("git reset -q --hard main", env, new)
+        if finish:
+            must(finish, env, new)
+        new.rename(REPOS / name)
 
     source = os.environ.get("ORI_GIT_SRC", Path.home() / "src/github.com/git/git")
-    must(f"git clone -q --no-local -b v2.98.0 '{source}' git && cd git && git remote remove origin && git checkout -q --detach"
-         " && git repack -adq && git pack-refs --all", env, tmp)
-    make("small", fast_import(100, 100, 2))
-    make("many", fast_import(100000, 1000, 5, [
-        ("near", lambda rnd, n: [n + 1]), ("side", lambda rnd, n: [50000 + n]), ("clash", lambda rnd, n: [70000 + n])]))
-    # Both sides change the same files, so merging this branch stops.
-    must("git checkout -q main && for i in 1 2 3; do echo main >>d701/f$i; done && git commit -qam clash && git repack -adq", env, tmp / "many")
-    make("loose", fast_import(2000, 1500, 3))
-    must("mv .git/objects/pack/*.pack p.pack && rm -f .git/objects/pack/* && git unpack-objects -q <p.pack && rm p.pack", env, tmp / "loose")
-    must("git clone -q many sparse && cd sparse && git remote remove origin && git sparse-checkout set d1 d2 d3", env, tmp)
-    must(f"git init -q -b main fetch && cd fetch && git remote add origin {REPOS}/git"
-         f" && git fetch -q ../git v2.40.0:refs/heads/main --no-tags && git config remote.origin.tagOpt --no-tags && git checkout -q main", env, tmp)
+    init = "git init -q -b main new"
+    make("git", f"git clone -q --no-local -b v2.98.0 '{source}' new|||git remote remove origin && git checkout -q --detach"
+         " && git repack -adq && git pack-refs --all")
+    make("small", init, fast_import(100, 100, 2))
+    # Both sides change the same files, so merging the branch clash stops.
+    make("many", init + "|||for i in 1 2 3; do echo main >>d701/f$i; done && git commit -qam clash && git repack -adq",
+         fast_import(100000, 1000, 5, [
+             ("near", lambda rnd, n: [n + 1]), ("side", lambda rnd, n: [50000 + n]), ("clash", lambda rnd, n: [70000 + n])]))
+    make("loose", init + "|||mv .git/objects/pack/*.pack p.pack && rm -f .git/objects/pack/* && git unpack-objects -q <p.pack && rm p.pack",
+         fast_import(2000, 1500, 3))
+    make("sparse", "git clone -q many new|||git remote remove origin && git sparse-checkout set d1 d2 d3")
+    make("fetch", f"{init}|||git remote add origin {REPOS}/git && git config remote.origin.tagOpt --no-tags"
+         " && git fetch -q --no-tags origin v2.40.0 && git reset -q --hard FETCH_HEAD")
     for fmt in "files", "reftable":
-        make(f"refs-{fmt}", fast_import(10, 10, 1), f"git init -q -b main --ref-format={fmt}")
-        must("for i in $(seq 50000); do echo create refs/tags/t$i HEAD; done | git update-ref --stdin && git pack-refs --all", env, tmp / f"refs-{fmt}")
-    (tmp / "empty").mkdir()
-    tmp.rename(REPOS)
+        make(f"refs-{fmt}", f"git init -q -b main --ref-format={fmt} new"
+             "|||for i in $(seq 50000); do echo create refs/tags/t$i HEAD; done | git update-ref --stdin && git pack-refs --all",
+             fast_import(10, 10, 1))
+    make("empty", "mkdir new")
 
 
 class LockSampler(threading.Thread):
