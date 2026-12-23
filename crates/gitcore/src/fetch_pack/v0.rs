@@ -339,7 +339,7 @@ impl FetchPack {
         let supports = |feature: &str| {
             let ret = server_supports(feature);
             if ret && args.verbose {
-                eprintf!("Server supports {}\n", feature);
+                eprintf!("{}\n", tr!("Server supports {}", feature));
             }
             ret
         };

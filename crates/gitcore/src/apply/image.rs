@@ -566,14 +566,21 @@ impl ApplyState {
         let offset = (applied_pos as i32).wrapping_sub(pos);
         if self.apply_verbosity > VERBOSITY_NORMAL && offset != 0 {
             let offset = if self.apply_in_reverse { -offset } else { offset };
-            let s = if offset == 1 { "" } else { "s" };
-            eprintf!("Hunk #{nth_fragment} succeeded at {} (offset {offset} line{s}).\n", applied_pos + 1);
+            let line = trn!(
+                offset as u64,
+                "Hunk #{} succeeded at {} (offset {} line).",
+                "Hunk #{} succeeded at {} (offset {} lines).",
+                nth_fragment,
+                applied_pos + 1,
+                offset
+            );
+            eprintf!("{}\n", line);
         }
 
         // Warn if it was necessary to reduce the number
         // of context lines.
         if (leading, trailing) != (frag.leading, frag.trailing) && self.apply_verbosity > VERBOSITY_SILENT {
-            eprintf!("Context reduced to ({leading}/{trailing}) to apply fragment at {}\n", applied_pos + 1);
+            eprintf!("{}\n", tr!("Context reduced to ({leading}/{trailing}) to apply fragment at {}", applied_pos + 1));
         }
         self.update_image(img, applied_pos, &preimage, &postimage);
         true

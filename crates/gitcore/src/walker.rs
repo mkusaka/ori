@@ -202,7 +202,7 @@ impl State<'_> {
     /// `loop()`
     fn work(&mut self) -> i32 {
         let get_progress = self.walker.options().get_progress;
-        let mut progress = get_progress.then(|| start_delayed_progress(self.r, "Fetching objects", 0));
+        let mut progress = get_progress.then(|| start_delayed_progress(self.r, tr!("Fetching objects"), 0));
         let result = self.process_all(progress.as_mut());
         if let Some(progress) = progress {
             progress.stop();

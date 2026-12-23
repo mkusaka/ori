@@ -5,6 +5,7 @@ use crate::connect::{
     check_stateless_delimiter, server_supports_feature, server_supports_v2, write_command_and_capabilities,
 };
 use crate::cstdlib::{c_str, strtoumax};
+use crate::gettext::Translated;
 use crate::hash::ObjectId;
 use crate::object::ObjectType;
 use crate::pkt_line::{PacketReadStatus, PacketReader, packet_buf_flush, packet_buf_write};
@@ -86,7 +87,7 @@ pub fn fetch_object_info(
     let (mut size_index, mut type_index) = (0, 0);
     for i in 1..=wanted {
         if reader.read() != PacketReadStatus::Normal {
-            check_stateless_delimiter(stateless_rpc, reader, "stateless delimiter expected");
+            check_stateless_delimiter(stateless_rpc, reader, Translated(b"stateless delimiter expected".to_vec()));
             die!("object-info: expected {} attributes, got {}", wanted, i - 1);
         }
         match c_str(reader.line().unwrap_or_default()) {
@@ -146,5 +147,5 @@ pub fn fetch_object_info(
     if reader.read() != PacketReadStatus::Flush {
         die!("object-info: expected flush after {} objects", oids.len());
     }
-    check_stateless_delimiter(stateless_rpc, reader, "stateless delimiter expected");
+    check_stateless_delimiter(stateless_rpc, reader, Translated(b"stateless delimiter expected".to_vec()));
 }

@@ -178,7 +178,7 @@ fn receive_packfile_uris(reader: &mut PacketReader<'_>) -> Vec<Vec<u8>> {
 }
 
 pub(super) fn do_check_stateless_delimiter(stateless_rpc: bool, reader: &mut PacketReader<'_>) {
-    check_stateless_delimiter(stateless_rpc, reader, "git fetch-pack: expected response end packet");
+    check_stateless_delimiter(stateless_rpc, reader, tr!("git fetch-pack: expected response end packet"));
 }
 
 /// Downloads a pack, and returns its .keep file if there is one.

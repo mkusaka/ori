@@ -71,7 +71,7 @@ const LARGE_FLUSH: i32 = 16384;
 macro_rules! print_verbose {
     ($args:expr, $($arg:tt)*) => {
         if $args.verbose {
-            eprintf!("{}\n", format_args!($($arg)*));
+            eprintf!("{}\n", tr!($($arg)*));
         }
     };
 }
@@ -260,7 +260,7 @@ fn send_filter(args: &mut FetchPackArgs, req_buf: &mut Vec<u8>, server_supports_
     let spec = args.filter_options.expand_spec();
     if server_supports_filter {
         if verbose {
-            eprintf!("Server supports filter\n");
+            eprintf!("{}\n", tr!("Server supports filter"));
         }
         packet_buf_write(req_buf, format_args!("filter {}", b(spec)));
         trace2::data_string("fetch", repo, "filter/effective", spec);
