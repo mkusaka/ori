@@ -22,7 +22,7 @@ Classes:
 Results: p pass, k known breakage (upstream expects the failure), f failure,
 s skipped for a missing prerequisite, - no such test in this lane.
 """
-import argparse, fnmatch, hashlib, json, re
+import argparse, fnmatch, hashlib, json, re, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -35,7 +35,15 @@ SETUP = re.compile(r"^(?:\W*)(?:initial |basic |further |more |common |test |ano
 
 def load(label, lane):
     path = RUNS / label / lane / "results.jsonl"
-    return {r["script"]: r for r in map(json.loads, path.open())}
+    records = {r["script"]: r for r in map(json.loads, path.open())}
+    # The tests that did not run would be missing in the denominator. (The trace
+    # hides some results behind output without a newline; those tests count.)
+    for r in records.values():
+        failed = any(test["status"] == "fail" for test in r["tests"])
+        lost = r["plan"] != len(r["tests"]) and not r["skip_all"]
+        if r["timeout"] or r["bail"] or r["exit"] and not failed or lost and label == "upstream":
+            sys.exit(f"{label}, {lane}: {r['script']} did not end: run it again first")
+    return records
 
 
 def title(test):
@@ -103,6 +111,10 @@ def main():
             if results[i] != "-":
                 count[kind, results[i]] = count.get((kind, results[i]), 0) + 1
         print(lane, " ".join(f"{k}:{r}={n}" for (k, r), n in sorted(count.items())))
+    # They do not count for ori, so each must be a failure of upstream and not of the machine.
+    for line in lines:
+        if "f" in line.split("\t", 4)[3]:
+            print("upstream fails; check by running it alone:", line)
 
 
 main()

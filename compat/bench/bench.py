@@ -123,15 +123,21 @@ class LockSampler(threading.Thread):
 
 
 def timed(script, env, cwd, out):
+    # Every descendant inherits the pipe; it ends when the last one does, such as a detached `git maintenance run --auto`.
+    alive, inherited = os.pipe()
     with open(out, "wb") as stdout:
         start = time.perf_counter()
-        child = subprocess.Popen(["/bin/sh", "-c", script], env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.PIPE)
+        child = subprocess.Popen(["/bin/sh", "-c", script], env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.PIPE, pass_fds=[inherited])
+        os.close(inherited)
         err = child.stderr.read()
         _, status, usage = os.wait4(child.pid, 0)
         wall = time.perf_counter() - start
+    os.read(alive, 1)
+    os.close(alive)
+    detached = time.perf_counter() - start - wall
     child.returncode = os.waitstatus_to_exitcode(status)
     unit = 1 if sys.platform == "darwin" else 1024
-    return {"wall": wall, "cpu": usage.ru_utime + usage.ru_stime, "rss": usage.ru_maxrss * unit, "code": child.returncode,
+    return {"wall": wall, "detached": detached, "cpu": usage.ru_utime + usage.ru_stime, "rss": usage.ru_maxrss * unit, "code": child.returncode,
             "in": usage.ru_inblock, "out": usage.ru_oublock, "stdout": hashlib.sha256(Path(out).read_bytes()).hexdigest(),
             "err": err.decode(errors="replace")[-2000:]}
 
@@ -169,7 +175,7 @@ def fsyncs(w, env, cwd, upstream_env, home):
     trace = home / "trace"
     trace.unlink(missing_ok=True)
     must(w.prepare, {**upstream_env, "N": "0"}, cwd)
-    shell(w.script, {**env, "N": "0", "GIT_TRACE2_EVENT": str(trace)}, cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    timed(w.script, {**env, "N": "0", "GIT_TRACE2_EVENT": str(trace)}, cwd, home / "stdout")
     counts = collections.Counter()
     for line in trace.read_text(errors="replace").splitlines() if trace.exists() else ():
         event = json.loads(line)
@@ -178,7 +184,7 @@ def fsyncs(w, env, cwd, upstream_env, home):
     return dict(counts)
 
 
-def measure(w, impls, base, runs, warmup, image, locks):
+def measure(w, impls, base, runs, warmup, image, locks, seed):
     """Runs of all implementations, one after the other in a random order. Each has its own copy of the repository."""
     home = base / "home"
     home.mkdir(exist_ok=True)
@@ -190,8 +196,8 @@ def measure(w, impls, base, runs, warmup, image, locks):
         dirs[name].parent.mkdir(parents=True)
         subprocess.run(["cp", "-cRp" if sys.platform == "darwin" and not image else "-Rp", REPOS / w.repo, dirs[name]], check=True)
         must("test ! -e .git || git status >/dev/null", envs["upstream"], dirs[name])
-    result = {"load": os.getloadavg()[0], "runs": {name: [] for name in impls}, "check": {}, "fsync": {}, "disk": {}}
-    order = random.Random(w.name)
+    result = {"workload": list(w), "load": os.getloadavg()[0], "runs": {name: [] for name in impls}, "check": {}, "fsync": {}, "disk": {}}
+    order = random.Random(f"{seed} {w.name}")
     for n in range(-warmup, runs):
         for name in order.sample(list(impls), len(impls)):
             cwd, number = dirs[name], {"N": str(n + warmup)}
@@ -209,7 +215,9 @@ def measure(w, impls, base, runs, warmup, image, locks):
             if n >= 0:
                 result["runs"][name].append(run)
     for name in impls:
-        result["check"][name] = shell(w.check, {**envs["upstream"], "N": "0"}, dirs[name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.decode(errors="replace")[-100000:]
+        state = shell(w.check, {**envs["upstream"], "N": "0"}, dirs[name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        result["check"][name] = {"code": state.returncode, "sha256": hashlib.sha256(state.stdout).hexdigest(),
+                                 "end": state.stdout.decode(errors="replace")[-2000:]}
         result["disk"][name] = disk(dirs[name].parent)
         result["fsync"][name] = fsyncs(w, envs[name], dirs[name], envs["upstream"], home)
     shutil.rmtree(top / w.name)
@@ -222,11 +230,14 @@ def run(args):
     impls = {"upstream": Path(args.upstream).resolve(), "ori": Path(args.ori).resolve()}
     digest = lambda p: hashlib.sha256((p / "git").read_bytes()).hexdigest()
     info = {"dev": args.dev, "cold": args.cold, "locks": args.locks, "machine": platform.platform(), "cpus": os.cpu_count(),
-            "criteria": CRITERIA, "workloads": hashlib.sha256((HERE / "workloads.py").read_bytes()).hexdigest(),
+            "criteria": CRITERIA,
             "builds": {name: {"path": str(p), "sha256": digest(p), "options": subprocess.run([p / "git", "version", "--build-options"], capture_output=True, text=True).stdout}
                        for name, p in impls.items()}}
-    (target / "session.json").write_text(json.dumps(info, indent=1))
     runs, warmup = (args.runs or CRITERIA["cold_runs"], 0) if args.cold else (args.runs or CRITERIA["runs"], CRITERIA["warmup"])
+    info["runs"] = runs
+    if (target / "session.json").exists() and json.loads((target / "session.json").read_text()) != info:
+        sys.exit(f"{args.label} was measured with other builds or options")
+    (target / "session.json").write_text(json.dumps(info, indent=1))
     with tempfile.TemporaryDirectory(dir=WORK / "bench") as tmp:
         base = Path(tmp).resolve()
         image = Image(base) if args.cold else None
@@ -236,7 +247,7 @@ def run(args):
                     continue
                 if not args.dev and os.getloadavg()[0] > CRITERIA["max_load"]:
                     sys.exit(f"the load is {os.getloadavg()[0]:.1f}; continue later with --resume")
-                result = measure(w, impls, base, runs, warmup, image, args.locks)
+                result = measure(w, impls, base, runs, warmup, image, args.locks, args.label)
                 (target / f"{w.name}.json").write_text(json.dumps(result))
                 print(verdict(w.name, result), flush=True)
         finally:
@@ -262,9 +273,12 @@ def verdict(name, result):
     """A line for the report; the second word says whether the workload is at parity."""
     a, b_ = result["runs"]["upstream"], result["runs"]["ori"]
     problems = []
-    if any(r["code"] != a[0]["code"] for r in a + b_):
-        codes = {r["code"] for r in b_}
-        problems.append(f"exit {a[0]['code']} != {codes}: {b_[0]['err'].strip().splitlines()[-1:]}")
+    # Every script and check ends with 0; a failure of both implementations is no parity.
+    failed = next((r for r in b_ + a if r["code"]), None)
+    if failed:
+        problems.append(f"exit upstream {sorted({r['code'] for r in a})}, ori {sorted({r['code'] for r in b_})}: {failed['err'].strip().splitlines()[-1:]}")
+    if any(state["code"] for state in result["check"].values()):
+        problems.append(f"the check fails: {[state['end'].strip().splitlines()[-1:] for state in result['check'].values()]}")
     if [r["stdout"] for r in a] != [r["stdout"] for r in b_]:
         problems.append("standard output differs")
     if result["check"]["upstream"] != result["check"]["ori"]:
@@ -292,23 +306,33 @@ def verdict(name, result):
     return f"{name:28} {'no' if problems else 'yes':3} {median(wall[0]) * 1000:9.1f} ms  {' '.join(shown)}  {'; '.join(map(str, problems))}"
 
 
+def invalid(info):
+    """Why the session does not count."""
+    enough = info["criteria"]["cold_runs" if info["cold"] else "runs"]
+    return [why for why, true in (
+        ("measured with --dev", info["dev"]), ("measured with --locks", info["locks"]), (f"{info['runs']} runs", info["runs"] < enough),
+        ("other criteria", info["criteria"] != CRITERIA)) if true]
+
+
 def report(args):
     parity = collections.Counter()
     builds = set()
-    for label in args.labels:
+    for label in dict.fromkeys(args.labels):
         info = json.loads((RESULTS / label / "session.json").read_text())
         builds.add(json.dumps([info["builds"], info["cold"]], sort_keys=True))
-        valid = not info["dev"]
-        if hashlib.sha256((HERE / "workloads.py").read_bytes()).hexdigest() != info["workloads"]:
-            print("note: workloads.py has changed since this session")
-        print(f"== {label}: {'cold' if info['cold'] else 'warm'}{'' if valid else ', INVALID: measured with --dev'}")
+        why = invalid(info)
+        print(f"== {label}: {'cold' if info['cold'] else 'warm'}{', INVALID: ' + ', '.join(why) if why else ''}")
         for w in W:
             path = RESULTS / label / f"{w.name}.json"
             if not path.exists():
                 print(f"{w.name:28} not run")
                 continue
-            line = verdict(w.name, json.loads(path.read_text()))
-            parity[w.name] += valid and line.split()[1] == "yes"
+            result = json.loads(path.read_text())
+            if result["workload"] != list(w):
+                print(f"{w.name:28} INVALID: the workload was another one")
+                continue
+            line = verdict(w.name, result)
+            parity[w.name] += not why and line.split()[1] == "yes"
             print(line)
     if len(builds) > 1:
         print("the sessions have different builds or states of the cache: no parity can be claimed")
