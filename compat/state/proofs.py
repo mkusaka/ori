@@ -6,7 +6,7 @@ usage: proofs.py [--git PROGRAM] [--times N] [PROOF...]
 
 PROGRAM is upstream's installed git; --git can be ori, to see that it does the same.
 """
-import argparse, collections, os, re, subprocess, sys, tempfile, time
+import argparse, collections, hashlib, os, re, struct, subprocess, sys, tempfile, time, zlib
 from pathlib import Path
 
 WORK = Path(os.environ.get("ORI_WORK", Path(__file__).resolve().parents[2] / ".work"))
@@ -132,6 +132,20 @@ def patterns(git, times):
         counted(t, 5 if pause else times // 10, script.format(pause), 0)
 
 
+def duplicates(git, _):
+    """t5308.3, the order of equal objects in the index of a pack: write_idx_file() sorts by the name only, with
+    qsort(). That of macOS keeps the order of up to 7 elements, glibc, ori and upstream built with
+    INTERNAL_QSORT=1 (--git, as all that git index-pack needs is in that program) that of any number."""
+    for copies in 1, 2, 3, 4, 5, 50, 100:
+        t = Trash(git)
+        pack = b"PACK" + struct.pack(">II", 2, 2 * copies) + (b"\x32" + zlib.compress(b"\7\x4c") + b"\x30" + zlib.compress(b"")) * copies
+        (t.path / "p.pack").write_bytes(pack + hashlib.sha1(pack).digest())
+        t.sh("git index-pack p.pack")
+        offsets = struct.unpack_from(f">{2 * copies}I", (t.path / "p.idx").read_bytes(), 8 + 1024 + 2 * copies * 24)
+        halves = offsets[:copies], offsets[copies:]
+        print(f"  {2 * copies} objects: {'as in the pack' if all(sorted(h) == list(h) for h in halves) else 'in another order'}")
+
+
 def counted(t, times, script, status):
     found = collections.Counter()
     for _ in range(times):
@@ -141,7 +155,7 @@ def counted(t, times, script, status):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, rewritten, orders, split, filter_program, patterns)}
+PROOFS = {f.__name__: f for f in (big, rewritten, orders, split, filter_program, patterns, duplicates)}
 
 
 def main():
