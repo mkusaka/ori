@@ -66,7 +66,7 @@ pub fn repack_promisor_objects(
         if cmd.in_ == -1 && start_command(&mut cmd) != 0 {
             die!("could not start pack-objects to repack promisor objects");
         }
-        if !write_in_full(cmd.in_, format!("{oid}\n").as_bytes()) {
+        if !write_in_full(cmd.in_, oid.to_string().as_bytes()) || !write_in_full(cmd.in_, b"\n") {
             die!("failed to feed promisor objects to pack-objects");
         }
         0

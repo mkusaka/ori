@@ -1,7 +1,7 @@
 # upstream file	rust module	status
 usage.c	gitcore::usage	ported
 strbuf.c	gitcore::strbuf	ported (the functions for paths are in gitcore::abspath and gitcore::wrapper, strbuf_reencode() is in gitcore::utf8, methods of Vec<u8> replace the trivial ones)
-wrapper.c	gitcore::wrapper	ported (xmmap() is in gitcore::mmap; the callers of writev() build one buffer; no wrappers for allocation)
+wrapper.c	gitcore::wrapper	ported (xmmap() is in gitcore::mmap; no wrappers for allocation)
 hash.c	gitcore::hash	ported
 sha1dc_git.c	gitcore::hash	ported via sha1-checked
 hex.c	gitcore::hex	ported

@@ -523,7 +523,6 @@ fn bisect_start(terms: &mut BisectTerms, argv: &[Vec<u8>]) -> i32 {
 /// Everything but the first step.
 fn bisect_start_1(terms: &mut BisectTerms, argv: &[Vec<u8>]) -> i32 {
     let r = the_repository();
-    let refs = get_main_ref_store(r);
     let mut no_checkout = r.is_bare();
     let (mut first_parent_only, mut must_write_terms) = (false, false);
     let mut reset_when_found = ResetWhenFound::None;
@@ -583,6 +582,7 @@ fn bisect_start_1(terms: &mut BisectTerms, argv: &[Vec<u8>]) -> i32 {
     must_write_terms |= !revs.is_empty();
 
     // Verify HEAD
+    let refs = get_main_ref_store(r);
     let head = match refs.resolve_ref_unsafe(b"HEAD", 0) {
         Ok(head) => head.name,
         Err(_) if repo_get_oid(r, b"HEAD").is_none() => return error!("bad HEAD - I need a HEAD"),
@@ -607,10 +607,13 @@ fn bisect_start_1(terms: &mut BisectTerms, argv: &[Vec<u8>]) -> i32 {
         }
     } else {
         // Get the rev from where we start.
-        let Some(head_oid) = repo_get_oid(r, &head) else { return error!("bad HEAD - strange symbolic ref") };
-        start_head = match head.strip_prefix(b"refs/heads/") {
-            Some(branch) => branch.to_vec(),
-            None => head_oid.to_string().into_bytes(),
+        let branch = head.strip_prefix(b"refs/heads/");
+        start_head = match (repo_get_oid(r, &head), branch) {
+            (Some(head_oid), None) => head_oid.to_string().into_bytes(),
+            _ => match (repo_get_oid(r, &head), branch) {
+                (Some(_), Some(branch)) => branch.to_vec(),
+                _ => return error!("bad HEAD - strange symbolic ref"),
+            },
         };
     }
 
@@ -670,7 +673,6 @@ fn bisect_autostart(terms: &mut BisectTerms) -> i32 {
 
 fn bisect_state(terms: &mut BisectTerms, argv: &[Vec<u8>]) -> i32 {
     let r = the_repository();
-    let refs = get_main_ref_store(r);
     let Some((state, argv)) = argv.split_first() else {
         return error!("Please call `--bisect-state` with at least one argument");
     };
@@ -707,6 +709,7 @@ fn bisect_state(terms: &mut BisectTerms, argv: &[Vec<u8>]) -> i32 {
     }
 
     // Ignore invalid file contents
+    let refs = get_main_ref_store(r);
     let mut expected = refs.read_ref(b"BISECT_EXPECTED_REV");
     for rev in &revs {
         if bisect_write(state, rev.to_string().as_bytes(), terms, false) != 0 {
@@ -790,6 +793,7 @@ fn bisect_replay(terms: &mut BisectTerms, filename: &[u8]) -> i32 {
             return BISECT_FAILED;
         }
     }
+    drop(fp);
     bisect_auto_next(terms, None)
 }
 

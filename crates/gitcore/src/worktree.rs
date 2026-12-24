@@ -15,7 +15,7 @@ use crate::repository::Repository;
 use crate::setup::{GitfileError, RepositoryFormat, is_git_directory, read_gitfile_gently, read_gitfile_raw};
 use crate::strbuf::{read_file, rtrim, trim, until_nul};
 use crate::usage::{b, errno, strerror};
-use crate::wrapper::write_file_buf;
+use crate::wrapper::{close, open, read_in_full_or_error, stat, write_file_buf};
 use crate::wt_status::{WtStatusState, wt_status_check_bisect, wt_status_check_rebase};
 use std::cell::OnceCell;
 
@@ -529,12 +529,19 @@ pub fn should_prune_worktree(repo: &Repository, id: &[u8], expire: u64) -> Resul
         return Ok(None);
     }
     let gitdir = file("gitdir");
-    if crate::wrapper::stat(&gitdir).is_none() {
+    let Some(st) = stat(&gitdir) else {
         return Err(tr!("gitdir file does not exist").0);
+    };
+    let unreadable = || xstrfmt!(_("unable to read gitdir file ({})"), strerror(errno()));
+    let fd = open(&gitdir, libc::O_RDONLY, 0);
+    if fd < 0 {
+        return Err(unreadable());
     }
-    let mut path = Vec::new();
-    if read_file(&mut path, &gitdir) < 0 {
-        return Err(xstrfmt!(_("unable to read gitdir file ({})"), strerror(errno())));
+    let mut path = vec![0; st.st_size as usize];
+    let ok = read_in_full_or_error(fd, &mut path);
+    close(fd);
+    if !ok {
+        return Err(unreadable());
     }
     while matches!(path.last(), Some(b'\n' | b'\r')) {
         path.pop();
@@ -548,8 +555,7 @@ pub fn should_prune_worktree(repo: &Repository, id: &[u8], expire: u64) -> Resul
     } else {
         realpath_forgiving_gently(&[repo_path.as_slice(), b"/", &path].concat()).unwrap_or_default()
     };
-    if !file_exists(&dotgit)
-        && crate::wrapper::stat(&file("index")).is_none_or(|st| u64::try_from(st.st_mtime).unwrap_or(0) <= expire)
+    if !file_exists(&dotgit) && stat(&file("index")).is_none_or(|st| u64::try_from(st.st_mtime).unwrap_or(0) <= expire)
     {
         return Err(tr!("gitdir file points to non-existent location").0);
     }

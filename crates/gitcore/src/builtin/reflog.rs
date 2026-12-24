@@ -148,12 +148,15 @@ fn cmd_reflog_expire(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo
         }
     }
 
-    let refs = get_main_ref_store(repo);
     let expire = |refname: &[u8]| {
         let mut opts = opts.clone();
         opts.set_refname(refname);
         let dry_run = flags.get() & EXPIRE_REFLOGS_DRY_RUN != 0;
-        refs.reflog_expire(refname, flags.get(), &mut ExpireReflogPolicy::new(repo, opts, dry_run, verbose.get()))
+        get_main_ref_store(repo).reflog_expire(
+            refname,
+            flags.get(),
+            &mut ExpireReflogPolicy::new(repo, opts, dry_run, verbose.get()),
+        )
     };
     let mut status = 0;
     if do_all.get() {
@@ -207,17 +210,16 @@ fn cmd_reflog_drop(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: 
         usagef!("references specified along with --all");
     }
 
-    let refs = get_main_ref_store(repo);
     let mut ret = 0;
     if do_all.get() {
         for refname in collect_reflogs(repo, single_worktree.get()).strings() {
-            ret |= refs.delete_reflog(refname);
+            ret |= get_main_ref_store(repo).delete_reflog(refname);
         }
         return ret;
     }
     for arg in &args {
         ret |= match repo_dwim_log(repo, arg) {
-            (_, Some((_, ref_))) => refs.delete_reflog(&ref_),
+            (_, Some((_, ref_))) => get_main_ref_store(repo).delete_reflog(&ref_),
             _ => error!("reflog could not be found: '{}'", b(arg)),
         };
     }

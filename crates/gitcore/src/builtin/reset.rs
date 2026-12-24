@@ -26,7 +26,6 @@ use crate::parse_options::*;
 use crate::parse_options_cb::{
     opt_diff_interhunk_context, opt_diff_unified, opt_pathspec_file_nul, opt_pathspec_from_file, opt_quiet,
 };
-use crate::path::file_exists;
 use crate::pathspec::{
     PATHSPEC_PREFER_FULL, PATHSPEC_PREFIX_ORIGIN, Pathspec, parse_pathspec, parse_pathspec_file,
     pathspec_needs_expanded_index,
@@ -46,7 +45,7 @@ use crate::tree::parse_tree_indirect;
 use crate::tree_walk::{TreeDesc, fill_tree_descriptor};
 use crate::unpack_trees::{UnpackReset, UnpackTreesOptions, oneway_merge, twoway_merge, unpack_trees};
 use crate::usage::b;
-use crate::wrapper::getenv;
+use crate::wrapper::{access, getenv};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -83,7 +82,7 @@ impl ResetType {
 }
 
 fn is_merge() -> bool {
-    file_exists(git_path_merge_head(the_repository()))
+    access(git_path_merge_head(the_repository()), libc::F_OK) == 0
 }
 
 fn reset_index(ref_: Option<&[u8]>, oid: &ObjectId, reset_type: ResetType, quiet: bool) -> i32 {

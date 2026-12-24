@@ -3,7 +3,7 @@
 use crate::commit::SAVE_COMMIT_BUFFER;
 use crate::exec_cmd::setup_path;
 use crate::parse_options::{opt_alias, opt_bool, opt_hidden_bool, opt_integer, parse_options, usage_with_options};
-use crate::pkt_line::{packet_trace_identity, packet_write};
+use crate::pkt_line::{packet_trace_identity, packet_write_fmt};
 use crate::protocol::{ProtocolVersion, determine_protocol_version_server};
 use crate::replace_object::disable_replace_refs;
 use crate::repository::{Repository, the_repository};
@@ -71,7 +71,7 @@ pub fn cmd_upload_pack(
         _ => {
             // v1 is just the original protocol with a version string.
             if version == ProtocolVersion::V1 && (advertise_refs.get() || !stateless_rpc.get()) {
-                packet_write(1, b"version 1\n");
+                packet_write_fmt(1, format_args!("version 1\n"));
             }
             upload_pack(advertise_refs.get(), stateless_rpc.get(), timeout.get());
         }

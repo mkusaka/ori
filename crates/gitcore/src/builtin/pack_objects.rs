@@ -949,10 +949,9 @@ pub fn cmd_pack_objects(
     let default = opt.use_bitmap_index_default && opt.pack_to_stdout;
 
     // "hard" reasons not to use bitmaps; these just won't work at all
-    let use_bitmap_index = opt.use_bitmap_index.unwrap_or(default)
-        && opt.use_internal_rev_list
-        && (opt.pack_to_stdout || opt.write_bitmap_index == 0)
-        && !is_repository_shallow(r);
+    let unusable =
+        !opt.use_internal_rev_list || (!opt.pack_to_stdout && opt.write_bitmap_index != 0) || is_repository_shallow(r);
+    let use_bitmap_index = !unusable && opt.use_bitmap_index.unwrap_or(default);
 
     if opt.pack_to_stdout || !opt.rev_list_all {
         opt.write_bitmap_index = 0;

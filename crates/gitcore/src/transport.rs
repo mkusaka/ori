@@ -36,14 +36,15 @@ use crate::sideband::sideband_apply_url_config;
 use crate::stdio;
 use crate::string_list::StringList;
 use crate::submodule::{PushRemote, find_unpushed_submodules, push_unpushed_submodules};
-use crate::tempfile::Tempfile;
 use crate::trace2;
 use crate::transport_helper::HelperData;
 use crate::url::{is_url, is_urlschemechar, url_is_local_not_ssh};
 use crate::usage::{b, errno};
-use crate::wrapper::{close, getenv, s_isreg, stat, unlink_or_warn, write_in_full};
+use crate::wrapper::{close, cstr, getenv, s_isreg, stat, unlink_or_warn, write_in_full};
 use push_status::{push_had_errors, transport_color_config};
+use std::ffi::{CStr, CString};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering::SeqCst};
 
 /// `struct git_transport_options`
 #[derive(Clone, Default)]
@@ -212,8 +213,7 @@ pub struct Transport {
     /// These strings will be passed to the remote side on each command request, if
     /// both sides support the server-option capability.
     pub server_options: Option<StringList>,
-    /// Registered for removal at exit until they are unlocked.
-    pub pack_lockfiles: StringList<Tempfile>,
+    pub pack_lockfiles: PackLockfiles,
     pub verbose: i32,
     /// Transports should not set this directly, and should use this value without
     /// having to check isatty(2), -q/--quiet (verbose < 0), etc. - checking has
@@ -354,6 +354,72 @@ fn set_git_option(opts: &mut GitTransportOptions, name: &str, value: Option<&[u8
     true
 }
 
+/// A `.keep` file in a list that a signal handler can walk at any time, as
+/// entries are never freed.
+struct PackLockfile {
+    next: AtomicPtr<PackLockfile>,
+    name: CString,
+    held: AtomicBool,
+}
+
+static PACK_LOCKFILES: AtomicPtr<PackLockfile> = AtomicPtr::new(std::ptr::null_mut());
+
+/// The `.keep` files that protect the received packs until the references are
+/// updated, by the names that index-pack or the helper gave.
+#[derive(Default)]
+pub struct PackLockfiles(Vec<&'static PackLockfile>);
+
+impl PackLockfiles {
+    pub fn append(&mut self, name: &[u8]) {
+        let next = AtomicPtr::default();
+        let lockfile = Box::leak(Box::new(PackLockfile { next, name: cstr(name), held: AtomicBool::new(true) }));
+        let mut last = &PACK_LOCKFILES;
+        while let Err(other) = last.compare_exchange(std::ptr::null_mut(), lockfile, SeqCst, SeqCst) {
+            // SAFETY: entries are leaked boxes, and shared once they are here.
+            last = unsafe { &(*other).next };
+        }
+        self.0.push(lockfile);
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &[u8]> {
+        self.0.iter().map(|lockfile| lockfile.name.to_bytes())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// The transport is gone, and with it the interest in the files.
+impl Drop for PackLockfiles {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|lockfile| lockfile.held.store(false, SeqCst));
+    }
+}
+
+fn held_pack_lockfiles() -> impl Iterator<Item = &'static CStr> {
+    let mut next = &PACK_LOCKFILES;
+    std::iter::from_fn(move || {
+        // SAFETY: entries are leaked boxes.
+        let lockfile = unsafe { next.load(SeqCst).as_ref() }?;
+        next = &lockfile.next;
+        Some(lockfile)
+    })
+    .filter(|lockfile| lockfile.held.load(SeqCst))
+    .map(|lockfile| lockfile.name.as_c_str())
+}
+
+/// [`Transport::unlock_pack`] of all transports, for the end of the process.
+pub fn unlock_packs_at_exit() {
+    held_pack_lockfiles().for_each(|name| _ = unlink_or_warn(name.to_bytes()));
+}
+
+/// Async-signal-safe.
+pub fn unlock_packs_in_signal_handler() {
+    // SAFETY: unlink() is async-signal-safe, and the names are never freed.
+    held_pack_lockfiles().for_each(|name| _ = unsafe { libc::unlink(name.as_ptr()) });
+}
+
 impl Transport {
     /// `transport_get()`: a transport suitable for the URL, by default the first
     /// one of the remote.
@@ -396,7 +462,7 @@ impl Transport {
             stateless_rpc: false,
             push_options: None,
             server_options: None,
-            pack_lockfiles: StringList::new(),
+            pack_lockfiles: PackLockfiles::default(),
             verbose: 0,
             progress,
             family: TransportFamily::All,
@@ -748,7 +814,6 @@ impl Transport {
             negotiation_restrict_tips: options.negotiation_restrict_tips.clone(),
             negotiation_include_tips: options.negotiation_include_tips.clone(),
             reject_shallow_remote: options.reject_shallow,
-            unlock_at_exit: true,
             ..Default::default()
         };
         // `fetch_pack()` drops duplicates.
@@ -1048,16 +1113,8 @@ impl Transport {
 
     /// `transport_unlock_pack()`: unlocks all packfiles locked by the transport.
     pub fn unlock_pack(&mut self) {
-        for lockfile in std::mem::take(&mut self.pack_lockfiles).items {
-            match lockfile.util {
-                Some(mut registered) => {
-                    registered.delete();
-                }
-                None => {
-                    unlink_or_warn(&lockfile.string);
-                }
-            }
-        }
+        self.pack_lockfiles.names().for_each(|name| _ = unlink_or_warn(name));
+        self.pack_lockfiles = PackLockfiles::default();
     }
 
     /// `transport_disconnect()`

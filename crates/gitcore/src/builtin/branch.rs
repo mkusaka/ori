@@ -414,8 +414,8 @@ fn replace_each_worktree_head_symref(worktrees: &[Worktree], oldref: &[u8], newr
 
 fn copy_or_rename_branch(oldname: &[u8], newname: &[u8], copy: bool, force: bool) {
     let r = the_repository();
-    let refs = get_main_ref_store(r);
     let worktrees = get_worktrees(r);
+    let refs = get_main_ref_store(r);
     let (mut oldref, mut newref) = (Vec::new(), Vec::new());
     let mut recovery = false;
 
@@ -537,7 +537,6 @@ fn branch_pushes_to_upstream(branch: BranchRef, upstream: &[u8]) -> bool {
 
 fn delete_merged_branches(upstreams: &[Vec<u8>], args: Vec<Vec<u8>>, flags: u32, head_oid: &ObjectId) -> i32 {
     let r = the_repository();
-    let refs = get_main_ref_store(r);
     let mut filter = RefFilter::default();
     for upstream in upstreams {
         if !filter.forked_add(upstream) {
@@ -550,6 +549,7 @@ fn delete_merged_branches(upstreams: &[Vec<u8>], args: Vec<Vec<u8>>, flags: u32,
     let mut candidates = RefArray::default();
     filter_refs(&mut candidates, &mut filter, FILTER_REFS_BRANCHES);
 
+    let refs = get_main_ref_store(r);
     let mut deletable = StrMap::new();
     for candidate in &candidates.items {
         let Some(branch_name) = candidate.refname.strip_prefix(b"refs/heads/") else {
@@ -773,7 +773,6 @@ pub fn cmd_branch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
     setup_ref_filter_porcelain_msg();
 
     show_usage_with_options_if_asked(&args, BUILTIN_BRANCH_USAGE, &options);
-    let refs = get_main_ref_store(r);
 
     // Try to set sort keys from config. If config does not set any,
     // fall back on default (refname) sorting.
@@ -828,6 +827,7 @@ pub fn cmd_branch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
 
     track.set(r.cfg().branch_track.get());
 
+    let refs = get_main_ref_store(r);
     let Ok(resolved_head) = refs.resolve_ref_unsafe(b"HEAD", 0) else {
         die!("failed to resolve HEAD as a valid ref");
     };

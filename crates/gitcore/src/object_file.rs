@@ -41,7 +41,7 @@ use crate::tempfile::{Tempfile, register_tempfile, xmks_tempfile};
 use crate::tmp_objdir::{self, TmpObjdir};
 use crate::usage::{b, errno, set_errno};
 use crate::wrapper::{
-    FsyncAction, Stat, access, close, cstr, fstat, gethostname, git_fsync, link, open, read_in_full, rename, stat,
+    Fd, FsyncAction, Stat, access, close, cstr, fstat, gethostname, git_fsync, link, open, read_in_full, rename, stat,
     unlink_or_warn, write_in_full, xmallocz,
 };
 use crate::write_or_die::{batch_fsync_enabled, fsync_or_die};
@@ -340,14 +340,6 @@ enum Collision {
 }
 
 fn check_collision(source: &[u8], dest: &[u8]) -> Collision {
-    struct Fd(i32);
-    impl Drop for Fd {
-        fn drop(&mut self) {
-            if self.0 >= 0 {
-                close(self.0);
-            }
-        }
-    }
     let fd_source = Fd(open(source, libc::O_RDONLY, 0));
     if fd_source.0 < 0 {
         error_errno!("unable to open {}", b(source));

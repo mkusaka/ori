@@ -134,10 +134,10 @@ impl RemoveDirs<'_> {
         path.truncate(original_len);
 
         if dir_gone {
-            // path is absolute then; for comparison, we would
-            // like to transform the original working directory to an absolute
-            // path too.
-            if original_cwd().is_some_and(|cwd| realpath(path) == realpath(&cwd)) {
+            // The real path is absolute; for comparison, we would like to
+            // transform the original working directory to an absolute path too.
+            let real_path = realpath(path);
+            if original_cwd().is_some_and(|cwd| real_path == realpath(&cwd)) {
                 if dry_run {
                     printf!(_("Would refuse to remove current working directory\n"));
                 } else {

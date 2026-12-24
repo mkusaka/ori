@@ -112,12 +112,14 @@ impl Stream {
         }
     }
 
-    /// `fseek(fp, 0, SEEK_SET)` of a stream that has only been read.
-    pub fn rewind(&mut self) -> bool {
+    /// `fseek()` of a stream that has only been read. Returns the position from the
+    /// start.
+    pub fn seek(&mut self, offset: i64, whence: i32) -> Option<i64> {
         self.rbuf.clear();
         (self.rpos, self.eof) = (0, false);
         // SAFETY: lseek has no memory effects.
-        unsafe { libc::lseek(self.fd, 0, libc::SEEK_SET) == 0 }
+        let pos = unsafe { libc::lseek(self.fd, offset, whence) };
+        (pos >= 0).then_some(pos)
     }
 
     pub fn fd(&self) -> i32 {

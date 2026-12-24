@@ -1,0 +1,7 @@
+git config --global maintenance.auto false
+git init -q -b main .
+c() { d=$((${d:-1112911993} + 60)); GIT_COMMITTER_DATE="$d -0700" GIT_AUTHOR_DATE="$d -0700" git commit -q -m "$1"; git tag "$1"; }
+for i in 1 2 3 4 5 6; do seq $i 300 >f; echo $i >g; git add .; c c$i; done
+git branch side c5
+git rev-list --objects --all | git pack-objects -q --threads=1 full >/dev/null
+mv full-*.pack ../full.pack; rm full-*
