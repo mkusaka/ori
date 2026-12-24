@@ -11,8 +11,8 @@
 #   finding               a real difference; it stays in the list of the summary
 # What no rule matches is open.
 *	*	.*	(built from commit: [0-9a-f]{40}|compiler info: .*|OpenSSL: .*|SHA-1: .*|SHA-256: .*|no commit associated with this build)	environment	git version --build-options names the libraries of the build, also in reports of git bugreport and git diagnose
-*	stdout	git --exec-path	/.*/(upstream-install|git)/libexec/git-core	environment	upstream has its prefix compiled in; ori finds it from its own place
-*	stdout	git var GIT_(ATTR|CONFIG)_SYSTEM	/.*/(upstream-install|git)/etc/git(attributes|config)	environment	below the prefix of the installation
+*	stdout	git --exec-path	/.*/(upstream-install|git|programs/ori)/libexec/git-core	environment	upstream has its prefix compiled in; ori finds it from its own place, on Linux without the symbolic links in the path
+*	stdout	git var GIT_(ATTR|CONFIG)_SYSTEM	/.*/(upstream-install|git|programs/ori)/etc/git(attributes|config)	environment	below the prefix of the installation
 t0014-*	state	actual\.raw|output	   cvsserver	environment	git help -a, see below
 *	stdout	git help -a.*	   cvsserver	environment	not installed with ori, so that the one of another installation in $PATH is listed
 *	stdout	git help -a --no-verbose	words available|git|commands|in|'.*'|archimport|citool|cvsexportcommit|cvsimport|cvsserver|gui|gui--askpass|gui--askyesno|p4|svn|scalar	environment	lists the installed programs; those out of scope (archimport, cvs*, gui, citool, p4, svn) are missing, and nothing else
@@ -20,7 +20,7 @@ t0014-*	state	actual\.raw|output	   cvsserver	environment	git help -a, see below
 t0092-*	stdout	git diagnose .*	Available space on '.*': [\d.]+ GiB \(mount flags 0x0\)	environment	the free space changes all the time
 *	stdout	.*> git checkout--worker	*	environment	the answers to the same program, in which upstream sends C structures with stat data; the results are in the index
 *	stderr	.*git .*fast-import.*	(Memory total| +pools| +objects): +\d+ KiB	display	the sizes of the allocation pools and structures of upstream, see docs/known-differences.md
-*	stdout	git --(man|html|info)-path	/.*/(upstream-install|git)/share/(man|doc/git-doc|info)	environment	below the prefix of the installation
+*	stdout	git --(man|html|info)-path	/.*/(upstream-install|git|programs/ori)/share/(man|doc/git-doc|info)	environment	below the prefix of the installation
 *	std(out|err)	.*> git credential-cache--daemon .*	warning: not storing ephemeral credential	implementation	goes to /dev/null, which is on descriptor 1 after freopen() of macOS in upstream, with 2 closed, and on 2 in ori, with 1 closed. Both are off the pipes of the caller, who sees their end while the daemon runs; 0 and 3 are the same (seen with lsof)
 t0021-*	state	\.git/index	100644 cf7711b63209d0dbc2d030f7fe3513745a9880e4 0 big\tstat file size (0|131073) valid 0 extended 0 flags 0000 length 3	proven	proofs.py big: size 0 if the index was written in the second of the file
 t0021-*	state	\.git/index	100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0 30MB\tstat file size (0|31457310) valid 0 extended 0 flags 0000 length 4	proven	proofs.py big: size 0 if the index was written in the second of the file
