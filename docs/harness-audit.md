@@ -175,6 +175,15 @@ another server had not varied.
 | `--parallel`: "nothing may fail for another reason than a lock" | Not checked: errors are printed, not counted |
 | `--parallel` from 0b102d8 to fd0eeaf | Counted, but one pattern of the accepted races was empty and accepted every message. Fixed in fd0eeaf. An accepting pattern that matches the empty string now stops each tool at its start (`compat/patterns.py`), and `--controls` has a writer that fails with an unknown message |
 
+| Time limits and steps that were not reached again, up to 26116f6 | A command under a fault that met the limit on both sides was "like upstream", without a finding and with exit status 0; a fault whose step was not reached in five tries was only counted in the text; a limit of a command that follows ended the tool, and the pair had no record; "goes on" after a signal could be slowness; the wait for processes left behind ended in silence. Now each of them is "not compared", with side, command and duration in the record, the other steps go on, and the exit status is not 0. `--controls` has each case on one side and on both |
+| Attempts before an equal one | Were not recorded. Now they are |
+| Random names, up to a06c5b6 | The name of GNU sed's temporary file within a message, and the process number in `fast_import_crash_<PID>`, were compared: 22 findings on Linux that were none. The text of that report was not compared at all, and two files whose names differ only in what is random counted as one. Now both names are left out in this form only, the report is compared but for process numbers, time and pack name, and the files are counted |
+| Steps that depend on the second, up to 6f1a7a2 | Whether an index with racy entries is written again depends on the second. The first recording was made in the second in which the setup ended, or a second began during it, and then its steps were not reached again: on Linux 691 of 989 faults of `pull-rebase` with files and 1281 of 1567 with reftable were "not compared" (never equal). A step at the same number and with the same name counted as reached although other steps at the index were before it. Now nothing starts in the second of the setup; what is faulted are the steps that most recordings of both programs have; they are looked for ten times instead of five, from the same part of a second; the steps at the index before them must be the same; sequences that only show when a second begins during the run are looked for, and faulted if both programs have them, "not compared" if one has them alone; another exit status then is a finding. `--controls` has programs for each of these |
+| Sequences that show only when a second begins during the run, e1de7c8 | Were looked for by eight starts at different parts of a second. For `merge-autostash` the start must hit about 0.04 of a second, which is not the same for both programs: of two complete runs on Linux one found the second sequence, with 130 of its faults "not compared", and the other found none and ended with status 0. Now the observer holds the command at one step until the next second has begun, once for each step at the index, and faults in such a sequence are made with the same hold. The number of sequences found and faulted is always printed; `--sequences NAME=N` makes fewer than N "not compared". `--only` runs named faults, those that were not compared in a run, or one sequence, and says how many of how many. `--controls` has programs for each |
+| Names in messages, up to 6f1a7a2 | `info/refs_XXXXXX` and `objects/info/packs_XXXXXX` were compared within messages: findings that were none |
+| Controls and starts that depended on chance, up to 6f1a7a2 | The writers of "limit of a parallel writer" and "unexpected" failed at some calls only, so that a run could pass without one; now it is the first call. The time of the writers began before their worktrees were made. The script that ignores SIGINT was written while other threads started processes, which Linux can refuse with "Text file busy" |
+| Failures of the parallel writers | Were counted for both programs together, and "File exists" of `update-ref` not at all. Now all are counted for each side |
+
 The runs of `--parallel` made with the empty pattern:
 
 - Five logs of 23 and 24 December (macOS) were read again with the patterns of fd0eeaf: 28 blocks. A
@@ -357,6 +366,17 @@ t5326 apply.
 The marks of racy entries (size 0) of t0027 are only explained if, in the recording, an index had been written in the second of the file and was
 written again later, and the file has a CRLF, without which `git add` cannot convert it to anything else. Whether it did convert to
 something else at that moment is not recorded.
+
+A run that reaches the time limit, ends without the plan of its tests or is not recorded completely, on one side or on both, was
+recorded as such, but until this was corrected the class of the script could be "equal": the summary only named it beside the class, and only for the first
+pair. Now it is "not run (cut short)", which is open, and later runs that were cut short explain nothing. All 1,928 other runs of the recordings of
+316fd2e, 763b4dd and 0f6c64b that were looked at came to their end; the one that did not is t1517 of 316fd2e, whose verdict comes from a later recording.
+
+Exit statuses and signals are compared as they are: 141, 143, 129 and an end by a signal are never taken for another one. Two rules name some, each for the
+command that was proven: `git remote-http` below `git archive --remote` (t5003.83; upstream alone 0, 141 and signal 13), and the signal to the filter in
+t0021.28 to .30, whose rule had also applied to .31 and .32. The end of a program that a shell started is only known if it called `exit()`. If a
+signal ended it on both sides, which signal is not recorded; the summary lists these. In the first runs of 184 scripts of 763b4dd (without logs above 3 MB) these were `git rm -n` of t3600 only (.35, .36),
+where the test closes the pipe.
 
 Not compared: modification times, as they are those of the run, except by the index; extended attributes, access lists and file flags, which Git does
 not set and macOS adds by itself; the number of links of a directory. Of contents above 4 MiB the first 64 KiB are kept and

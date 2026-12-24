@@ -4,6 +4,7 @@
 use crate::alloc::CommitRef;
 use crate::commit::{CommitList, commit_tree, list_from, lookup_commit};
 use crate::config::{config_error_nonbool, git_config_bool, repo_config};
+use crate::cstdlib::StrCase;
 use crate::hash::ObjectId;
 use crate::notes::*;
 use crate::pretty::{PrettyPrintContext, repo_format_commit_message};
@@ -88,11 +89,11 @@ impl NotesMergeStrategy {
 }
 
 fn parse_combine_notes_fn(v: &[u8]) -> Option<CombineNotesFn> {
-    Some(match v.to_ascii_lowercase().as_slice() {
-        b"overwrite" => combine_notes_overwrite,
-        b"ignore" => combine_notes_ignore,
-        b"concatenate" => combine_notes_concatenate,
-        b"cat_sort_uniq" => combine_notes_cat_sort_uniq,
+    Some(match v {
+        v if v.strcaseeq(b"overwrite") => combine_notes_overwrite,
+        v if v.strcaseeq(b"ignore") => combine_notes_ignore,
+        v if v.strcaseeq(b"concatenate") => combine_notes_concatenate,
+        v if v.strcaseeq(b"cat_sort_uniq") => combine_notes_cat_sort_uniq,
         _ => return None,
     })
 }

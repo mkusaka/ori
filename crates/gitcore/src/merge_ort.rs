@@ -23,6 +23,7 @@ use crate::commit::{list_from, lookup_commit_reference, merge_remote_util, set_m
 use crate::commit_reach::{repo_get_merge_bases, repo_in_merge_bases};
 use crate::config::repo_config;
 use crate::convert::{get_stream_filter, renormalize_buffer};
+use crate::cstdlib::StrCase;
 use crate::diff::{
     DIFF_DETECT_COPY, DIFF_DETECT_RENAME, DIFF_FORMAT_NO_OUTPUT, DIFF_STATUS_ADDED, DIFF_STATUS_DELETED,
     DIFF_STATUS_RENAMED, DiffOptions, diff_flush, diff_setup_done, diff_warn_rename_limit, git_config_rename,
@@ -3820,7 +3821,7 @@ impl MergeOptions {
             match git_parse_maybe_bool(v.as_deref()) {
                 Some(true) => self.detect_directory_renames = MergeDirectoryRenames::True,
                 Some(false) => self.detect_directory_renames = MergeDirectoryRenames::None,
-                None if v.is_some_and(|v| v.eq_ignore_ascii_case(b"conflict")) => {
+                None if v.is_some_and(|v| v.strcaseeq(b"conflict")) => {
                     self.detect_directory_renames = MergeDirectoryRenames::Conflict;
                 }
                 None => {} // avoid erroring on values from future versions of git

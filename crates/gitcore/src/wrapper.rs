@@ -38,8 +38,19 @@ pub fn unsetenv(name: &str) {
     unsafe { libc::unsetenv(n.as_ptr()) };
 }
 
-/// `open()`, returning -1 and setting errno on failure.
+/// `open()`, returning -1 and setting errno on failure. OPEN_RETURNS_EINTR,
+/// which the build sets on macOS only, makes it go on after a signal.
 pub fn open(path: &[u8], flags: i32, mode: u32) -> i32 {
+    loop {
+        let fd = open_once(path, flags, mode);
+        if fd >= 0 || cfg!(not(target_os = "macos")) || errno() != libc::EINTR {
+            return fd;
+        }
+    }
+}
+
+/// The `open()` of the system, as `fopen()` calls it.
+pub fn open_once(path: &[u8], flags: i32, mode: u32) -> i32 {
     let p = cstr(path);
     // SAFETY: valid C string; mode is passed with its promoted type.
     unsafe { libc::open(p.as_ptr(), flags, mode as libc::c_uint) }
@@ -160,7 +171,7 @@ pub fn write_in_full(fd: i32, mut buf: &[u8]) -> bool {
 
 /// `fopen(path, "r")`.
 pub fn fopen_read(path: &[u8]) -> Option<Stream> {
-    let fd = open(path, libc::O_RDONLY, 0);
+    let fd = open_once(path, libc::O_RDONLY, 0);
     if fd < 0 {
         return None;
     }
@@ -187,7 +198,7 @@ pub fn xfopen_read(path: &[u8]) -> Stream {
 }
 
 pub(crate) fn fopen_write(path: &[u8], extra: i32) -> Option<Stream> {
-    let fd = open(path, libc::O_WRONLY | libc::O_CREAT | extra, 0o666);
+    let fd = open_once(path, libc::O_WRONLY | libc::O_CREAT | extra, 0o666);
     (fd >= 0).then(|| Stream::from_fd(fd))
 }
 
@@ -647,5 +658,60 @@ pub fn git_fsync(fd: i32, action: FsyncAction) -> i32 {
             )
         },
         FsyncAction::HardwareFlush => fsync_loop(fd),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use std::time::Duration;
+
+    /// The result of `f`, which opens a FIFO for reading, and errno, when
+    /// signals arrive before somebody else opens it for writing.
+    fn interrupted(name: &str, f: impl FnOnce(&[u8]) -> bool + Send) -> (bool, i32) {
+        extern "C" fn nothing(_: i32) {}
+        let path = std::env::temp_dir().join(format!("ori-fifo-{name}-{}", std::process::id()));
+        let fifo = path.as_os_str().as_bytes();
+        // SAFETY: the handler does nothing, and all pointers are valid.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = nothing as extern "C" fn(i32) as usize;
+            assert_eq!(libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()), 0);
+            assert_eq!(libc::mkfifo(cstr(fifo).as_ptr(), 0o600), 0);
+        }
+        let thread = AtomicU64::new(0);
+        let result = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                // SAFETY: takes no pointers.
+                thread.store(unsafe { libc::pthread_self() } as u64, SeqCst);
+                let ok = f(fifo);
+                (ok, errno())
+            });
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(100));
+                if !reader.is_finished() {
+                    // SAFETY: the thread has not been joined.
+                    unsafe { libc::pthread_kill(thread.load(SeqCst) as libc::pthread_t, libc::SIGUSR2) };
+                }
+            }
+            let writer = open(fifo, libc::O_RDWR | libc::O_NONBLOCK, 0);
+            let result = reader.join().unwrap();
+            close(writer);
+            result
+        });
+        unlink(fifo);
+        result
+    }
+
+    /// OPEN_RETURNS_EINTR, which only macOS sets, replaces open() but not the
+    /// open() within fopen().
+    #[test]
+    fn signals_during_open() {
+        let (ok, e) = interrupted("open", |path| open(path, libc::O_RDONLY, 0) >= 0);
+        assert!(if cfg!(target_os = "macos") { ok } else { !ok && e == libc::EINTR }, "{ok} {e}");
+        let (ok, e) = interrupted("fopen", |path| fopen_read(path).is_some());
+        assert!(!ok && e == libc::EINTR, "{ok} {e}");
     }
 }

@@ -1,6 +1,7 @@
 //! Process-wide configuration values. Ported from environment.c.
 
 use crate::config::*;
+use crate::cstdlib::{StrCase, strcasecmp};
 use crate::parse::{git_env_bool, git_parse_maybe_bool_text};
 use crate::repository::{Repository, the_repository};
 use crate::usage::b;
@@ -291,15 +292,11 @@ impl Repository {
 
 /// `fspathcmp()` and friends honour `core.ignoreCase`. Ported from dir.c.
 pub fn fspatheq(a: &[u8], b: &[u8]) -> bool {
-    if the_repository().ignore_case() { a.eq_ignore_ascii_case(b) } else { a == b }
+    if the_repository().ignore_case() { a.strcaseeq(b) } else { a == b }
 }
 
 pub fn fspathcmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-    if the_repository().ignore_case() {
-        a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase))
-    } else {
-        a.cmp(b)
-    }
+    if the_repository().ignore_case() { strcasecmp(a, b) } else { a.cmp(b) }
 }
 
 pub fn fspathncmp(a: &[u8], b: &[u8], count: usize) -> std::cmp::Ordering {
@@ -353,7 +350,7 @@ pub fn use_optional_locks() -> bool {
 
 pub fn print_sha1_ellipsis() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| getenv("GIT_PRINT_SHA1_ELLIPSIS").is_some_and(|v| v.eq_ignore_ascii_case(b"yes")))
+    *CACHED.get_or_init(|| getenv("GIT_PRINT_SHA1_ELLIPSIS").is_some_and(|v| v.strcaseeq(b"yes")))
 }
 
 fn parse_fsync_components(var: &[u8], value: &[u8]) -> u32 {
@@ -453,9 +450,9 @@ pub fn git_default_core_config(var: &[u8], value: Option<&[u8]>, kvi: &KeyValueI
         b"core.trustctime" => cfg.trust_ctime.set(flag()),
         b"core.checkstat" => {
             let Some(v) = value else { return config_error_nonbool(var) };
-            if v.eq_ignore_ascii_case(b"default") {
+            if v.strcaseeq(b"default") {
                 cfg.check_stat.set(true);
-            } else if v.eq_ignore_ascii_case(b"minimal") {
+            } else if v.strcaseeq(b"minimal") {
                 cfg.check_stat.set(false);
             } else {
                 return error!("invalid value for '{}': '{}'", b(var), b(v));
@@ -469,7 +466,7 @@ pub fn git_default_core_config(var: &[u8], value: Option<&[u8]>, kvi: &KeyValueI
         b"core.ignorestat" => ASSUME_UNCHANGED.set(flag()),
         b"core.abbrev" => {
             let Some(v) = value else { return config_error_nonbool(var) };
-            if v.eq_ignore_ascii_case(b"auto") {
+            if v.strcaseeq(b"auto") {
                 DEFAULT_ABBREV.set(-1);
             } else if git_parse_maybe_bool_text(value) == Some(false) {
                 DEFAULT_ABBREV.set(crate::hash::MAX_HEXSZ as i32);
@@ -496,14 +493,14 @@ pub fn git_default_core_config(var: &[u8], value: Option<&[u8]>, kvi: &KeyValueI
             }
         }
         b"core.autocrlf" => {
-            if value.is_some_and(|v| v.eq_ignore_ascii_case(b"input")) {
+            if value.is_some_and(|v| v.strcaseeq(b"input")) {
                 AUTO_CRLF.set(AUTO_CRLF_INPUT);
             } else {
                 AUTO_CRLF.set(if flag() { AUTO_CRLF_TRUE } else { AUTO_CRLF_FALSE });
             }
         }
         b"core.safecrlf" => {
-            GLOBAL_CONV_FLAGS_EOL.set(if value.is_some_and(|v| v.eq_ignore_ascii_case(b"warn")) {
+            GLOBAL_CONV_FLAGS_EOL.set(if value.is_some_and(|v| v.strcaseeq(b"warn")) {
                 CONV_EOL_RNDTRP_WARN
             } else if flag() {
                 CONV_EOL_RNDTRP_DIE
@@ -511,17 +508,17 @@ pub fn git_default_core_config(var: &[u8], value: Option<&[u8]>, kvi: &KeyValueI
                 0
             });
         }
-        b"core.eol" => CORE_EOL.set(match value.map(<[u8]>::to_ascii_lowercase).as_deref() {
-            Some(b"lf") => EOL_LF,
-            Some(b"crlf") => EOL_CRLF,
-            Some(b"native") => EOL_NATIVE,
+        b"core.eol" => CORE_EOL.set(match value {
+            Some(v) if v.strcaseeq(b"lf") => EOL_LF,
+            Some(v) if v.strcaseeq(b"crlf") => EOL_CRLF,
+            Some(v) if v.strcaseeq(b"native") => EOL_NATIVE,
             _ => EOL_UNSET,
         }),
         b"core.checkroundtripencoding" => return set_text(&CHECK_ROUNDTRIP_ENCODING, var, value),
         b"core.editor" => return set_string(&cfg.editor_program, var, value),
         b"core.commentchar" | b"core.commentstring" => {
             let Some(v) = value else { return config_error_nonbool(var) };
-            if v.eq_ignore_ascii_case(b"auto") {
+            if v.strcaseeq(b"auto") {
                 AUTO_COMMENT_LINE_CHAR.set(true);
                 set_comment_line_str(None);
             } else if v.is_empty() {

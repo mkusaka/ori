@@ -10,6 +10,7 @@
 use crate::cstdlib::{at, atoi, strtol, strtoumax};
 use crate::ctype::{isalnum, isalpha, isdigit};
 use crate::strbuf::{addftime, rtrim};
+use crate::trace::gettimeofday;
 use crate::usage::b;
 use crate::wrapper::getenv;
 use libc::tm;
@@ -54,10 +55,10 @@ fn mktime(tm: &mut tm) -> i64 {
     unsafe { libc::mktime(tm) }
 }
 
-/// `time(NULL)`
+/// `time(NULL)`, which is `git_time()`: `time()` may lag behind
+/// `gettimeofday()` and the times of files.
 pub fn time_now() -> i64 {
-    // SAFETY: a null argument is allowed.
-    unsafe { libc::time(std::ptr::null_mut()) }
+    gettimeofday().0
 }
 
 /// This is like mktime, but without normalization of tm_wday and tm_yday.
@@ -1258,6 +1259,17 @@ pub fn date_overflows(t: Timestamp) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `time()` of glibc reads a clock that lags behind by up to a tick.
+    #[test]
+    fn time_is_that_of_gettimeofday() {
+        let start = crate::trace::gettimeofday().0;
+        while crate::trace::gettimeofday().0 < start + 2 {
+            let before = crate::trace::gettimeofday().0;
+            let now = time_now();
+            assert!(before <= now, "{before} {now}");
+        }
+    }
 
     // Everything that depends on the environment is in tests/date.rs.
 

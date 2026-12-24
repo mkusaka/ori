@@ -20,7 +20,7 @@ pub use curl_sys;
 use curl_sys::*;
 use gitcore::config::*;
 use gitcore::credential::Credential;
-use gitcore::cstdlib::{atoi, c_str, strtol};
+use gitcore::cstdlib::{StrCase, atoi, c_str, strtol};
 use gitcore::ctype::{isalnum, isdigit, isspace};
 use gitcore::environment::git_default_config;
 use gitcore::gettext::get_preferred_languages;
@@ -1220,7 +1220,7 @@ fn set_proxy(result: Easy) {
         if protocol.is_none_or(|p| find(SOCKS_PROXY_TYPES, &p).is_none()) {
             die!("Invalid proxy URL '{}': only SOCKS proxies support paths", shown);
         }
-        if !host.eq_ignore_ascii_case(b"localhost") {
+        if !host.strcaseeq(b"localhost") {
             die!("Invalid proxy URL '{}': host must be localhost if a path is present", shown);
         }
         proxy.push(b'/');
@@ -1933,7 +1933,8 @@ pub fn http_copy_default_headers() -> SList {
 /// Checks for and extracts a content-type parameter. "raw" should be positioned
 /// at the start of the potential parameter, with any whitespace already removed.
 fn extract_param<'a>(raw: &'a [u8], name: &str) -> Option<&'a [u8]> {
-    let value = skip_iprefix(raw, name.as_bytes())?.strip_prefix(b"=")?;
+    let value =
+        raw.get(..name.len()).filter(|raw| raw.strcaseeq(name.as_bytes())).and(raw[name.len()..].strip_prefix(b"="))?;
     let len = value.iter().take_while(|&&c| !isspace(c) && c != b';').count();
     Some(&value[..len])
 }
@@ -2345,7 +2346,7 @@ pub fn http_get_strbuf(url: &[u8], result: Option<&mut Vec<u8>>, options: &mut H
 /// file is still around) the download is resumed.
 pub fn http_get_file(url: &[u8], filename: &[u8], options: &mut HttpGetOptions<'_>) -> HttpResult {
     let tmpfile = [filename, b".temp"].concat();
-    let fd = open(&tmpfile, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o666);
+    let fd = open_once(&tmpfile, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o666);
     if fd < 0 {
         error!("Unable to open local file {}", b(&tmpfile));
         return HttpResult::Error;

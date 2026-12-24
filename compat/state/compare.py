@@ -7,29 +7,47 @@ A difference is found where it begins: the state of a path is reported for the
 first test after which it differs, and again after each test in which one side
 changes it.
 """
-import argparse, base64, collections, difflib, fnmatch, functools, hashlib, io, json, os, re, sys, tarfile, zipfile, zlib
+import argparse, base64, collections, concurrent.futures as cf, contextlib, difflib, fnmatch, functools, hashlib, io, itertools, json, os, re, struct, sys, tarfile, zipfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(1, str(ROOT / "compat"))
-import events, processes, programs, snapshot
+import events, parts, processes, programs, snapshot
 from patterns import accepting
 
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
 
 
+def cut_short(result, states, tap, log):
+    """Why a run did not come to its end or was not recorded completely, or "". Both sides can stop at the same place, and
+    what is there is equal then."""
+    number, plan = len(re.findall(r"^(?:not )?ok \d+", tap, re.M)), re.findall(r"^1\.\.(\d+)(?=$| # SKIP)", tap, re.M)
+    if result.get("timeout"):
+        return f"cut off after {result.get('limit', 'an unknown number of')} seconds, in the test after {states[-1] if states else 0}"
+    if result.get("failure"):
+        return result["failure"]
+    if b"Resource temporarily unavailable" in log or "Resource temporarily unavailable" in tap:
+        return "no process could be started"
+    if states[-1:] != ["done"] or plan[-1:] != [str(number)] or len(states) != number + 1:
+        return f"ended early, exit status {result.get('exit')}: {number} tests, planned {plan[-1] if plan else 'unknown'}, last state {states[-1] if states else 'none'}"
+    return ""
+
+
 class Run:
     def __init__(self, directory, store):
+        self.store = store
         self.result = json.loads((directory / "result.json").read_text())
         self.states = [json.loads(line) for line in open(directory / "states.jsonl")]
         log = zlib.decompress((directory / "log.z").read_bytes())
         self.processes = processes.read(log, [size for _, size, *_ in self.states])
         self.tap = (directory / "tap").read_text(errors="surrogateescape").splitlines()
+        self.cut = cut_short(self.result, [state[0] for state in self.states], "\n".join(self.tap), log)
         self.names = snapshot.Names()
         for _, _, _, _, names, *_ in self.states:
             self.names.add(names)
         if self.names.shown:
             self.rename(store)
+        self.states[:] = bundles(self.states)
 
     def rename(self, store):
         """Shows objects whose names differ between runs under those that snapshot.py found."""
@@ -109,6 +127,30 @@ class Run:
         return value
 
 
+BUNDLE = re.compile(r"(?<=/objects/bundles/tmp_uri_)\w{6}(?=(?:\.temp)?$)"  # .temp: http_get_file() writes there first
+                    r"|(?<=\.git/\.gitsendemail\.msg\.)\w{6}$")
+
+
+def bundles(states):
+    """States in which what git clone --bundle-uri leaves in objects/bundles has names made from the contents, with a number
+    for the second file with the same ones."""
+    live = {}
+    for number, size, changed, removed, *more in states:
+        gone = {live.pop(path, path) for path in removed}
+        shown = {path: line for path, line in changed.items() if not BUNDLE.search(path)}
+        for path, line in changed.items():
+            if path in shown:
+                continue
+            if path in live:
+                gone.add(live.pop(path))
+            digest, count = hashlib.sha1(line.encode(errors="surrogateescape")).hexdigest()[:16], 1
+            while (name := BUNDLE.sub(f"{{{digest}}} {count}", path)) in live.values():
+                count += 1
+            live[path] = name
+            shown[name] = line
+        yield [number, size, shown, sorted(gone - shown.keys()), *more]
+
+
 def split(line):
     """The normal form of a state and the hash of the bytes behind it."""
     normal, _, raw = line.partition(" | ")
@@ -143,6 +185,8 @@ def compare_states(a, b):
             yield "left", "end", command, x, y
     if len(a.states) != len(b.states):
         yield "state", "end", "", f"{len(a.states)} tests", f"{len(b.states)} tests"
+    if a.result.get("exit") != b.result.get("exit"):
+        yield "exit", "end", "", a.result.get("exit"), b.result.get("exit")
 
 
 TEMPORARY = re.compile(r"(?<=/\.tmp-)\d+(?=-pack)|(?<=^--keep=fetch-pack )\d+(?= on )|(?<=^--keep=receive-pack )\d+(?= on )"
@@ -150,16 +194,44 @@ TEMPORARY = re.compile(r"(?<=/\.tmp-)\d+(?=-pack)|(?<=^--keep=fetch-pack )\d+(?=
 RANDOM = re.compile(r"(?m)(?<=\.merge_(?:file|link)_)\w{6}\b|(?<=/git-blob-)\w{6}(?=/)|(?<=sharedindex\.)[0-9a-f]{40,64}\b"
                     r"|(?<=/ref_migration\.)\w{6}\b|(?<=/\.git_signing_key_tmp)\w{6}\b|(?<=/\.git_signing_buffer_tmp)\w{6}\b"
                     r"|(?<=/\.git_vtag_tmp)\w{6}\b|(?<=/tmp_objdir-incoming-)\w{6}\b"
-                    r"|(?<=/shallow_)\w{6}(?=$|[\" ])")
+                    r"|(?<=/objects/bundles/tmp_uri_)\w{6}\b|(?<=/shallow_)\w{6}(?=$|[\" ])"
+                    # git maintenance start: the file for crontab
+                    r"|(?<=/\.git_cron_edit_tmp)\w{6}(?=$|\")"
+                    r"|(?<=\bgit-difftool\.)\w{6}(?=/|$)"
+                    # git send-email: File::Temp with the directory of the system or a template
+                    r"|(?:(?<=^/var/folders/\w\w/\w{30}/T/)|(?<=^/private/var/folders/\w\w/\w{30}/T/)|(?<=^/tmp/))\w{10}(?=$|/)|(?<=/\.gitsendemail\.msg\.)\w{6}$|(?<=/\.gitsendemail\.header\.)\w{6}$")
 
+# A public key as ssh-keygen makes it for a test, after the type and what every key of that type begins with
+SSH_KEY = re.compile(r"(?<=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI)[A-Za-z0-9+/]{43}(?= |$)"
+                     r"|(?<=ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABB)[A-Za-z0-9+/]{87}=(?= |$)")
 
-def name(process):
-    program = process.argv[0] if process.argv else process.program
-    return [program.rsplit("/", 1)[-1], *(RANDOM.sub("<>", TEMPORARY.sub("<>", a)) for a in process.argv[1:])]
+# test-tool dump-split-index: the hash of the shared index, which has times
+SPLIT_BASE = re.compile(r"(?m)(?<=^base )[0-9a-f]{40}(?=\n(?:\d{6} [0-9a-f]{40} \d\t.*\n)*replacements:)")
 
 
 # The programs are installed in the directory git beside that of the test, see run.py.
 EXEC_PATH = re.compile(re.escape(str(WORK / "state/run")) + "/[^/]*/git/libexec/git-core/")
+
+
+# The same arguments and variables come again and again in the pairs of a script.
+@functools.lru_cache(1 << 17)
+def argument(a):
+    return SSH_KEY.sub("<>", RANDOM.sub("<>", TEMPORARY.sub("<>", a)))
+
+
+@functools.lru_cache(1 << 17)
+def variable(v):
+    return RANDOM.sub("<>", SESSION.sub("<session>", v))
+
+
+@functools.lru_cache(1 << 10)
+def program(path):
+    return EXEC_PATH.sub("", path)
+
+
+def name(process):
+    first = process.argv[0] if process.argv else process.program
+    return [first.rsplit("/", 1)[-1], *map(argument, process.argv[1:])]
 
 
 # What a script starts to read git-sh-setup.
@@ -223,6 +295,40 @@ def longest(a, b):
     return sorted(found)
 
 
+def worker_items(data):
+    """What git checkout sends to git checkout--worker: packets with the fields of an item, which upstream
+    copies as a C structure and ori without its gaps. None if they are something else."""
+    out, position = [], 0
+    while position < len(data):
+        if not re.fullmatch(rb"[0-9a-f]{4}", data[position:position + 4]):
+            return None
+        size = int(data[position:position + 4], 16)
+        item = data[position + 4:position + size]
+        if size == 0:
+            out.append("flush")
+        elif size < 4 or position + size > len(data):
+            return None
+        else:
+            for layout in "=Q32sIIIiQQ", "=QB32sIBBI":
+                if len(item) < (length := struct.calcsize(layout)):
+                    continue
+                number, *rest = struct.unpack_from(layout, item)
+                if layout.count("Q") == 3:
+                    oid, algorithm, mode, crlf, ident, encoding, path = rest
+                    if len(item) != length + encoding + path:
+                        continue
+                else:
+                    algorithm, oid, mode, crlf, ident, encoding = rest
+                if algorithm in (1, 2) and mode in (0o100644, 0o100755, 0o120000) and length + encoding < len(item):
+                    out.append(f"{number} {algorithm} {oid.hex()} {mode:o} crlf {crlf} ident {ident} "
+                               f"{item[length:length + encoding]} {item[length + encoding:]}")
+                    break
+            else:
+                return None
+        position += max(size, 4)
+    return "\n".join(out)
+
+
 def compare_processes(a, b, where, test=0, runs=()):
     """a and b are the children of the same process or what the same test starts; `runs` are those
     of upstream, which show what may run at the same time."""
@@ -266,17 +372,19 @@ def compare_processes(a, b, where, test=0, runs=()):
             yield "program", p.test, here, *("one of the implementation" if x.observed else "another one" for x in (p, q))
         else:
             for x, y in (p.program, q.program), (p.argv[0] if p.argv else "", q.argv[0] if q.argv else ""):
-                x, y = (EXEC_PATH.sub("", v) for v in (x, y))
+                x, y = program(x), program(y)
                 if x and y and x != y:
                     yield "program", p.test, here, x, y
         if p.observed and q.observed:
-            if p.cwd != q.cwd:
+            if argument(p.cwd) != argument(q.cwd):
                 yield "directory", p.test, here, p.cwd, q.cwd
-            variables = ["\n".join(RANDOM.sub("<>", SESSION.sub("<session>", v)) for v in x.variables) for x in (p, q)]
+            variables = ["\n".join(map(variable, x.variables)) for x in (p, q)]
             if variables[0] != variables[1]:
                 yield "variables", p.test, here, *variables
             # How much of it a program reads before it ends depends on its buffers.
             read = [x.streams[0][0] for x in (p, q)]
+            if p.argv[1:] and p.argv[1] == "checkout--worker" and None not in (items := [worker_items(r) for r in read]):
+                read = [item.encode() for item in items]
             if len({r[:min(map(len, read))] for r in read}) > 1:
                 yield "stdin", p.test, here, *read
             if p.lost or q.lost:
@@ -289,13 +397,15 @@ def compare_processes(a, b, where, test=0, runs=()):
         yield from compare_processes(children(p), children(q), here, test, runs)
 
 
-def compare_runs(a, b, runs=()):
+def compare_runs(a, b, runs=(), only=()):
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a.tap, b.tap, autojunk=False).get_opcodes():
         if op != "equal":
             yield "tap", 0, f"line {i1 + 1}", "\n".join(a.tap[i1:i2]), "\n".join(b.tap[j1:j2])
     yield from compare_states(a, b)
     tests = sorted({p.test for p in a.processes} | {p.test for p in b.processes})
     for test in tests:
+        if only and str(test) not in only:
+            continue
         yield from compare_processes(*([p for p in r.processes if p.test == test] for r in (a, b)), "", test, runs)
 
 
@@ -304,12 +414,21 @@ DIFFERENCES = Path(__file__).with_name("differences.tsv")
 SYSTEMS = {"darwin": ("darwin",), "linux": ("linux",), "both": ("darwin", "linux")}
 
 
+WRITTEN = "written for "
+# What proofs.py indexes prints: by the index, what is made from it.
+TABLE = {name: dict(zip(columns[0], columns[n])) for columns in [list(zip(*(line.split("\t") for line in
+         Path(__file__).with_name("bitmaps.tsv").read_text().splitlines() if not line.startswith("#"))))]
+         for n, name in enumerate(("index", "bitmap", "rev", "list", "objects", "tagged", "more-list", "more-objects", "more-tagged"))}
 WAYS = "each ", "block ", "order of ", "order but ", "order in ", "distinct but ", "words "
 
 
 def patterns(lines):
     """The regular expressions in a field "lines"."""
     if lines in ("*", "order", "marks", *FORMS):
+        return []
+    if lines.startswith(WRITTEN):
+        if not re.fullmatch(rf"\S+( ({'|'.join(TABLE)})|( [0-9a-f]{{12}}=[0-9a-f]{{12}}/[0-9a-f]{{12}})+)", lines[len(WRITTEN):]):
+            raise SystemExit(f"{DIFFERENCES.name}: {lines}: not a file and its results")
         return []
     return [next((lines[len(way):] for way in WAYS if lines.startswith(way)), lines)]
 
@@ -424,15 +543,32 @@ def changes(a, b):
     return (a - b) + (b - a)
 
 
-def about(rules, kind, where):
-    return [r for r in rules if (re.fullmatch(r[1], kind) if r[1] != "*" else kind in WITH_TEXT) and re.fullmatch(r[2], plain(where), re.S)]
+def about(rules, kind, where, test=""):
+    return [r for r in rules if (":" not in r[0] or test in r[0].partition(":")[2].split(",")) and (re.fullmatch(r[1], kind) if r[1] != "*" else kind in WITH_TEXT) and re.fullmatch(r[2], plain(where), re.S)]
 
 
-def by_rules(rules, a, b, raced=None):
+def bytes_of(lines):
+    """Everything but the bytes, for a file of which the state has what is in it, and the start of the hash of the bytes."""
+    if len(lines) == 1 and " | " in lines[0]:
+        shown, _, digest = lines[0].rpartition(" | ")
+        return shown, digest[:12]
+    head = lines[:1] if lines and re.fullmatch(r"file \d+ links \d+", lines[0]) else []
+    return head, hashlib.sha1("".join(f"{line}\n" for line in lines[len(head):]).encode("utf-8", "surrogateescape")).hexdigest()[:12]
+
+
+def written(lines, a, b, beside):
+    """Whether each side has the bytes that a proof shows for those of the file from which they were made."""
+    path, *known = lines[len(WRITTEN):].split(" ")
+    results = {k: (v, v) for k, v in TABLE[known[0]].items()} if known[0] in TABLE else {k[:12]: k[13:].split("/") for k in known}
+    (x, own), (y, theirs) = bytes_of(a), bytes_of(b)
+    return x == y and all(results.get(bytes_of([beside(side, path)])[1], ("", ""))[side] == value for side, value in enumerate((own, theirs)))
+
+
+def by_rules(rules, a, b, raced=None, beside=None):
     """The lines that rules explain, as an expression, and the class: the last one in EXAMINED
     of the rules that are needed, or empty if something is left. a and b are lists of lines. `raced` says of a side, 0 or 1, and an
-    entry of an index whether it could be marked."""
-    simple = [r for r in rules if r[3] not in ("*", "order", "marks", *FORMS) and not r[3].startswith(WAYS)]
+    entry of an index whether it could be marked, `beside` the value of another path in the same state."""
+    simple = [r for r in rules if r[3] not in ("*", "order", "marks", *FORMS) and not r[3].startswith((*WAYS, WRITTEN))]
     explained = "|".join(r[3] for r in simple) or "(?!)"
     left = [[line for line in lines if not re.fullmatch(explained, line)] for lines in (a, b)]
     needed = [r[4] for r in simple if any(re.fullmatch(r[3], line) for line in changes(a, b))]
@@ -442,6 +578,10 @@ def by_rules(rules, a, b, raced=None):
                     raced(side, re.sub(r"^\d+ [0-9a-f]+ \d ", "", lines[side].partition("\tstat ")[0]))
                     for lines in zip(*left) if lines[0] != lines[1] for side in (0, 1) if "\tstat file size 0 " in lines[side]):
                 return "(?!)", max(needed + [rule], key=EXAMINED.index)
+            continue
+        if lines.startswith(WRITTEN):
+            if beside and written(lines, a, b, beside):
+                return "(?!)", rule
             continue
         if lines in FORMS:
             shown = [FORMS[lines](side) for side in (a, b)]
@@ -473,6 +613,7 @@ def by_rules(rules, a, b, raced=None):
     return explained, max(needed, key=EXAMINED.index) if needed and left[0] == left[1] else ""
 
 
+SSH_ARMOUR = "-----BEGIN SSH SIGNATURE-----", "-----END SSH SIGNATURE-----"
 ARMOUR = "-----BEGIN PGP SIGNATURE-----", "-----END PGP SIGNATURE-----"
 
 
@@ -524,10 +665,48 @@ def signature_packet(data):
     return "; ".join([*shown, f"{numbers} numbers"])
 
 
+def ssh_signature(data):
+    """A signature of ssh-keygen (PROTOCOL.sshsig) without the numbers of the key and of the signature itself."""
+    def string(data):
+        size = int.from_bytes(data[:4])
+        if len(data) < 4 + size:
+            raise ValueError("wrong length")
+        return data[4:4 + size], data[4 + size:]
+    if data[:10] != b"SSHSIG\0\0\0\1":
+        raise ValueError("no signature of version 1")
+    fields, data = [], data[10:]
+    for _ in range(5):
+        field, data = string(data)
+        fields.append(field)
+    key, namespace, reserved, algorithm, signature = fields
+    shown = [f"namespace {namespace.decode()}", f"reserved {reserved.hex()}", f"hash {algorithm.decode()}"]
+    for name, part in ("key", key), ("signature", signature):
+        kind, part = string(part)
+        shown.append(f"{name} {kind.decode()} {len(part)} bytes")
+    if data:
+        raise ValueError("wrong length")
+    return "; ".join(shown)
+
+
 def signatures(lines):
-    """Lines with each complete signature of GnuPG as what signature_packet() says; anything else stays as it is."""
-    out, i = [], 0
+    """Lines with each complete signature of GnuPG as what signature_packet() says, or of ssh-keygen as ssh_signature() does;
+    anything else stays as it is."""
+    out, i, lines = [], 0, [*lines]
     while i < len(lines):
+        prefix, begin, rest = lines[i].partition(SSH_ARMOUR[0])
+        prefix = re.sub("^gpgsig(-sha256)? $", " ", prefix)
+        end = next((k for k in range(i + 1, len(lines)) if lines[k] == prefix + SSH_ARMOUR[1]), 0) if begin and not rest else 0
+        block = [line[len(prefix):] for line in lines[i + 1:end] if line.startswith(prefix)]
+        if end and len(block) == end - i - 1:
+            # Lines of 70 characters, as ssh-keygen writes them
+            with contextlib.suppress(ValueError):
+                shown = ssh_signature(base64.b64decode("".join(block), validate=True))
+                if all(len(line) == 70 for line in block[:-1]):
+                    out += [lines[i], f"{prefix}<{shown}>", lines[end]]
+                    i = end + 1
+                    if i < len(lines):  # what ssh-keygen says of it
+                        lines[i] = re.sub(r"(?<= key SHA256:)[A-Za-z0-9+/]{43}$", "<>", lines[i])
+                    continue
         prefix, begin, rest = lines[i].partition(ARMOUR[0])
         end = next((k for k in range(i + 1, len(lines)) if lines[k] == prefix + ARMOUR[1]), 0) if begin and not rest else 0
         block = [line[len(prefix):] for line in lines[i + 1:end] if line.startswith(prefix)]
@@ -604,8 +783,15 @@ def listed(lines):
     return sorted(out)
 
 
+def by_client(lines):
+    """What test-tool simple-ipc multiple wrote, by thread: the lines of each have its letter and count up. The last line has the sums."""
+    names = [m[1] if (m := re.fullmatch(r"sent:([A-Z]\d{8}) rcvd:\1", line)) else "" for line in lines[1:-1]]
+    own = {name[:1]: [n for n in names if n[:1] == name[:1]] for name in names}
+    return [lines[0], *sorted(own.items()), lines[-1]] if all(names) and all(n == sorted(n) for n in own.values()) and lines else lines
+
+
 # Rules whose third field is one of these names apply if both sides are the same in that form.
-FORMS = {"signatures": signatures, "bodies": bodies, "listed": listed}
+FORMS = {"signatures": signatures, "bodies": bodies, "listed": listed, "by client": by_client}
 RULES = read_rules(DIFFERENCES.read_text(), sys.platform)
 
 
@@ -613,20 +799,40 @@ OBJECT = re.compile(r"(?:.*/)?objects/[0-9a-f]{2}/(?:[0-9a-f]{38}|[0-9a-f]{62})?
 
 
 def shape(difference, store):
-    """What only one side has, without object names and numbers, and which side it is: a test may
+    """What only one side has, without object names, random names and numbers, and which side it is: a test may
     name something after a process id. Objects have the same names in all runs, see snapshot.py."""
     (kind, test, where), a, b = difference
     if "-" not in (a, b) or kind not in ("state", "started") or OBJECT.match(where):
         return None
     what = text(b if a == "-" else a, store) if kind == "state" else ""
-    where, what = (re.sub(r"\b[0-9a-f]{40,64}\b|\d+", "<>", v) for v in (where, what))
-    return (kind, test, where, what), a == "-"
+    mode = re.match(r"(?:[a-z]+ [0-7]{3}\b)?", what)[0]
+    where, what = (re.sub(r"\b[0-9a-f]{40,64}\b|\d+", "<>", RANDOM.sub("<>", v)) for v in (where, what[len(mode):]))
+    return (kind, test, where, mode, what), a == "-"
 
 
 def shapes(compared, store):
     """The shapes of which both sides have the same number."""
     counts = collections.Counter(s for d in compared if (s := shape(d, store)))
     return {what for what, side in counts if counts[what, True] == counts[what, False]}
+
+
+def replaced(compared, store):
+    """The objects that only one side has, as test, directory, type and size, of which both sides have the same number: their
+    names depend on random numbers or times. That is for a rule whose proof compares the contents. A directory of objects that only one side has goes with them."""
+    found = {}
+    for (kind, test, where), a, b in compared:
+        if kind == "state" and "-" in (a, b) and (m := OBJECT.fullmatch(where)):
+            if not where.endswith("/"):
+                what = re.sub(r"(?<= \| )[0-9a-f]{40}$", "<>", text(b if a == "-" else a, store), flags=re.M)
+                found[kind, test, where] = (test, where[:m.end() - len(re.search(r"[0-9a-f]{2}/[0-9a-f]+$", where)[0])], what), a == "-"
+    counts = collections.Counter(found.values())
+    out = {key: what for key, (what, _) in found.items() if counts[what, True] == counts[what, False]}
+    for (kind, test, where), a, b in compared:
+        if kind == "state" and "-" in (a, b) and where.endswith("/") and OBJECT.fullmatch(where):
+            inside = [out.get(key) for key in found if key[1] == test and key[2].startswith(where)]
+            if inside and all(inside):
+                out[kind, test, where] = inside[0]
+    return out
 
 
 def renamed(difference, these, store):
@@ -659,7 +865,28 @@ def stable(out):
             return beside / out.relative_to(base)
 
 
-def differences(out):
+class Both(snapshot.Store):
+    """The contents of a store, or else of another one."""
+    def __init__(self, directory, other):
+        super().__init__(directory)
+        self.other = other
+
+    def get(self, name):
+        return super().get(name) if (self.directory / name[:2] / name[2:]).exists() else self.other.get(name)
+
+
+def upstream_more(out):
+    """Where more.py keeps further runs of upstream alone of a script. They count for all labels with this upstream."""
+    directory = out.parents[2] / "upstream-more" / out.parent.name / out.name
+    builds = [json.loads(path.read_text()) if (path := base / "build.json").exists() else {} for base in (out.parents[1], directory.parents[1])]
+    return directory if builds[0].get("upstream") == builds[1].get("upstream") else directory / "of another upstream"
+
+
+def contents(out):
+    return snapshot.Store(out.parents[1] / "contents")
+
+
+def differences(out, store=None):
     """[(kind, test, where, upstream, ori, class)] of all pairs of runs, each difference once, with
     the worst of its classes. The class is one of differences.tsv or
       stable sort       it is in all pairs, but none has it beside an upstream with a stable sort: upstream leaves
@@ -670,15 +897,22 @@ def differences(out):
                         and one processor, and there the test has the same result
       proven            only the marks of racy entries of an index, which depend on the clock: both programs
                         gave both results in their runs, and the same ones when the clock was forced
+      seen              one of the further runs of upstream alone, see more.py, has all differences of the test that nothing else
+                        explains, together and with the same contents
       not repeated      another pair does not have the difference, or it is one in marks of racy entries
                         without that proof; the cause is not known
       unclear           another run of upstream differs there in another way
-      not run (...)     the last of the repeated runs of a script in ../events.tsv met a new start of fseventsd, too
+      not run (...)     the last of the repeated runs of a script in ../events.tsv met a new start of fseventsd, too, or
+                        a run of either side was cut short, see cut_short(); later ones of these say nothing about others
     or empty, if it was in all pairs or in one with the same forced clock. An object counts as the same under another
     name if only times and object names in it differ.
-    What differs only in these is judged by them alone."""
-    store = snapshot.Store(out.parents[1] / "contents")
+    What differs only in these is judged by them alone.
+    The store has the contents with other names of objects afterwards, which are not on the disk: whoever shows a difference needs it."""
+    store = store or contents(out)
     runs = {d.name: Run(d, store) for d in out.iterdir() if (d / "result.json").exists()}
+    cut = [("run", "end", n, run.cut, "-", CUT) for n, run in sorted(runs.items()) if run.cut]
+    runs = {n: run for n, run in runs.items() if not run.cut or n in ("upstream", "ori")}
+    further = [run for d in sorted(upstream_more(out).glob("*/result.json")) if not (run := Run(d.parent, Both(upstream_more(out).parents[1] / "contents", store))).cut]
     pairs = [(n, runs["upstream" + n], runs["ori" + n]) for n in (*PAIRS, *CLOCK, *SAME) if "upstream" + n in runs and "ori" + n in runs]
     upstream_runs = [r for n, r in runs.items() if n.startswith("upstream")]
 
@@ -688,9 +922,20 @@ def differences(out):
     keys = {n: {key for key, *_ in these} for n, these in all_pairs.items()}
     all_shapes = {n: {shape(d, store) for d in these} for n, these in all_pairs.items()}
     all_renamed = {n: {renamed(d, these, store) for d in these} for n, these in all_pairs.items()}
-    rules = [r for r in examined() if fnmatch.fnmatch(out.name, r[0])]
+    rules = [r for r in examined() if fnmatch.fnmatch(out.name, r[0].partition(":")[0])]
     threads = [[*r[:4], r[4].removesuffix(" threads"), r[5]] for r in rules if r[4].endswith(" threads")]
     rules = [r for r in rules if not r[4].endswith(" threads")]
+
+    def given(upstream, run, test, these, itself):
+        """Whether another run of upstream has all that is not explained in a test, together, as ori has it. What else it has of its own
+        there must differ between the other runs of upstream, too."""
+        if run.outcome(test) != upstream.outcome(test):
+            return False
+        there = {(kind, test, where): y for kind, n, where, x, y in compare_runs(upstream, run, upstream_runs, (test,))
+                 if str(n) == test and not (kind in WITH_TEXT and text(x, store) == text(y, run.store))}
+        open_ = {key: b for key, (_, b, rule) in these.items() if key[1] == test and rule in UNEXPLAINED}
+        return all(key in there and (there[key] == b or key[0] in WITH_TEXT and text(there[key], run.store) == text(b, store)) for key, b in open_.items()) \
+            and all(key in these or any(key in r for r in itself) for key in there)
     judged = {False: ({}, {}), True: ({}, {})}  # by whether the pair is one of SAME
     (found, _), (pinned, _) = judged[False], judged[True]
     twins = [run for n, run in runs.items() if n.endswith(SAME)]
@@ -732,7 +977,8 @@ def differences(out):
             lists = [compared(upstream, runs[n]) for n in names if n in runs and runs[n] is not upstream] if these else []
             return [{key: v for key, _, v in found} for found in lists], set().union(*(shapes(found, store) for found in lists))
         (itself, varying), (clock, varying_clock) = (others(["upstream" + n for n in names]) for names in ((SAME, ()) if number in SAME else (PAIRS, CLOCK)))
-        balanced = shapes(these, store)
+        balanced, in_place = shapes(these, store), replaced(these, store)
+        judged_here = {}
         for key, a, b in these:
             kind, test, where = key
             if done.get(key) == (a, b):
@@ -743,11 +989,15 @@ def differences(out):
                 continue
             # Pairs with one processor have only one thread, and must be equal.
             more = threads if number not in SAME and len(twins) == 4 and gone(key, a, b) else []
-            matching = about((*rules, *more), kind, where)
+            matching = [[*r[:3], "*", *r[4:]] if r[3] == "replaced" else r for r in about((*rules, *more), kind, where, test)
+                        if r[3] != "replaced" or key in in_place]
 
             def raced(side, entry):
                 return runs[("upstream", "ori")[side] + number].raced(test, where, entry)
-            lines, rule = by_rules(matching, *(text(v, store).splitlines() if has_text else [str(v)] for v in (a, b)), raced)
+
+            def beside(side, path):
+                return runs[("upstream", "ori")[side] + number].value(test, path)
+            lines, rule = by_rules(matching, *(text(v, store).splitlines() if has_text else [str(v)] for v in (a, b)), raced, beside)
             rest = without(lines, a, store), without(lines, b, store)
             only = shape((key, a, b), store)
 
@@ -765,7 +1015,8 @@ def differences(out):
                         sides = [[same if (same := RACY.sub("0", line)) in carried else line for line in text(v, store).splitlines()]
                                  for v in (a, b)]
                         if rule := by_rules(matching, *sides, raced)[1]:
-                            judgement.setdefault(key, (kind, test, where, a, b, rule))
+                            if key not in judgement:
+                                judged_here[key] = a, b, rule
                         continue
                     entries = entries or {RACY.sub("0", x) for x, y in zip(*rest) if x != y}
                     seen = list(zip(*(marks(side, test, where, entries).values() for side in ("upstream", "ori"))))
@@ -784,8 +1035,13 @@ def differences(out):
                     rule = "unclear"
                 elif not repeated:
                     rule = "not repeated"
+            judged_here[key] = a, b, rule
+        for test in {key[1] for key, d in judged_here.items() if d[-1] in UNEXPLAINED} if further else ():
+            if any(given(upstream, run, test, judged_here, itself) for run in further):
+                judged_here.update({key: (a, b, SEEN) for key, (a, b, rule) in judged_here.items() if key[1] == test and rule in UNEXPLAINED})
+        for key, (a, b, rule) in judged_here.items():
             if key not in judgement or CLASSES.index(rule) > CLASSES.index(judgement[key][-1]):
-                judgement[key] = kind, test, where, a, b, rule
+                judgement[key] = *key, a, b, rule
     if len(twins) > 1:
         for key, (*difference, a, b, rule) in list(found.items()):
             marks = key[0] == "state" and racy(text(a, store).splitlines(), text(b, store).splitlines())
@@ -795,13 +1051,15 @@ def differences(out):
                 elif key in pinned:  # what is left, without the times
                     found[key] = *difference, *pinned[key][3:5], rule
     result = {**pinned, **found}
-    if any(d[-1] == "" for d in result.values()) and (beside := stable(out)) and not lost(beside):
-        still = {d[:3] for d in differences(beside) if d[-1] in UNEXPLAINED}
+    if any(d[-1] == "" for d in result.values()) and (beside := stable(out)):
+        there = differences(beside)
+        still = {d[:3] for d in there if d[-1] in UNEXPLAINED}
+        usable = not {CUT, events.LOST} & {d[-1] for d in there}
         for key, (*difference, rule) in result.items():
-            if rule == "" and key[0] != "left" and key not in still and all(
+            if usable and rule == "" and key[0] != "left" and key not in still and all(
                     Run(run, store).outcome(key[1]) == runs["upstream"].outcome(key[1]) for run in beside.iterdir() if run.is_dir()):
                 result[key] = *difference, "stable sort"
-    return [*result.values(), *lost(out)]
+    return [*result.values(), *cut, *lost(out)]
 
 
 def lost(out):
@@ -812,8 +1070,10 @@ def lost(out):
     return []
 
 
-UNEXPLAINED = "", "unclear", "not repeated", events.LOST
-CLASSES = *EXAMINED, "nondeterministic", "clock", "timing", *UNEXPLAINED[::-1]
+CUT = "not run (cut short)"
+SEEN = "seen"
+UNEXPLAINED = "", "unclear", "not repeated", events.LOST, CUT
+CLASSES = *EXAMINED, "nondeterministic", SEEN, "clock", "timing", *UNEXPLAINED[::-1]
 
 
 def is_open(found):
@@ -840,14 +1100,15 @@ NORMALISED = {
              "that Apache makes for the lock.",
     "curl": "In GIT_CURL_VERBOSE and GIT_TRACE_CURL: the date of an answer, the time of a file in the ETag of Apache and the address of a structure of libcurl. Data "
             "that arrives is shown in the pieces in which it could be read, which depends on the time; successive ones are "
-            "put together, with their size. What is sent stays as it is.",
+            "put together, with their size. What is sent stays as it is. "
+            "Of the records of TLS only the sizes, and not the dates of the certificate that the test makes.",
     "progress": "The rate in the progress of transfers, which is an amount for a time.",
     "scripts": "Shell scripts of upstream are programs in ori. They need no git to find git-sh-setup, and their own "
                "output is only known in ori; that of the programs they start is compared.",
     "temporary-name": "In arguments: the process id in the name of the temporary packs of git repack and in the reason "
                       "for the .keep file of git index-pack, and the random part of the name bitmap-ref-tips_XXXXXX. "
-                      "Everywhere: that of the names .merge_file_XXXXXX, .merge_link_XXXXXX, git-blob-XXXXXX, shallow_XXXXXX and tmp_objdir-incoming-XXXXXX, and "
-                      "the hash in the name of shared indexes, which contain stat data.",
+                      "Everywhere: that of the names .merge_file_XXXXXX, .merge_link_XXXXXX, git-blob-XXXXXX, shallow_XXXXXX, tmp_objdir-incoming-XXXXXX and objects/bundles/tmp_uri_XXXXXX (also with .temp), .gitsendemail.msg.XXXXXX, .gitsendemail.header.XXXXXX, the directory XXXXXXXXXX of git send-email, and "
+                      "the hash in the name of shared indexes, which contain stat data, also in what test-tool dump-split-index shows.",
     "program-path": "A program in the directory of git's own ones is the same with or without the path: upstream's scripts "
                     "find it with $PATH, ori has no such scripts.",
     "trace-packet": "Lines of GIT_TRACE_PACKET that follow each other are shown one program after the other: a client and "
@@ -855,10 +1116,23 @@ NORMALISED = {
     "trace2-format": "The conversions in the field fmt of the events of messages: ori has %s for all of them.",
     "trace2-process": "Events of trace2: the names of sessions and processes contain times and process ids; they are "
                       "numbered, in an order that depends on their events only. The lines of processes and threads that run at the same time come in any order; they "
-                      "are shown one after the other.",
+                      "are shown one after the other. In the format of GIT_TRACE2_PERF, which has no names of sessions, the "
+                      "lines are grouped by their depth and thread. Threads get "
+                      "their numbers in the order in which they come to start; they are shown without them, sorted by "
+                      "their events. The clients of the simple-ipc server are sorted too: any of its workers takes the next one.",
+    "trace2-ancestry": "In the list of parents of a process: what started the script of the test.",
+    "trace2-fsmonitor": "Tokens of the fsmonitor in events and in GIT_TRACE_FSMONITOR, and the names of its cookies there: the time, also where it stands alone, and the process id in them; the numbers of the "
+                        "session and of the event are compared.",
+    "ssh-key": "In arguments: the public keys that the test has made with ssh-keygen. The type and the comment stay; two keys "
+               "of the same type and comment look the same. Which key signed is in the results of the tests.",
+    "ssh-signature": "A file that is one whole binary signature of ssh-keygen: the numbers of the key and of the signature. Its "
+                     "namespace, hash, kinds and lengths are compared.",
+    "cron": "The name of the temporary file that git maintenance gives to crontab ends in random characters.",
     "tar": "Tar files in the trash directory are shown as the list of their members with everything in the headers.",
     "stdin": "Of what a program reads from its standard input only the part is compared that both have read; "
              "without a difference in buffers that is everything.",
+    "worker": "What git checkout sends to its git checkout--worker is shown field by field: upstream sends a C structure, ori "
+              "the same fields without the gaps. All fields are compared.",
     "order": "Two children may start in any order if they ran at the same time in a run of upstream, or in both orders "
              "in different ones.",
     "trace2-place": "Names and numbers of source lines there; both programs name their own source.",
@@ -875,6 +1149,10 @@ TRACE = [
     (re.compile(r'"file":"[^"]*","line":\d+'), '"file":"<place>"'),
     (re.compile(r'(?<="fmt":")(?:[^"\\]|\\.)*'), lambda m: re.sub(r"%[-+ 0#]*[\d*]*(?:\.[\d*]*)?(?:hh?|ll?|[jzt])?[a-zA-Z]", "%s", m[0])),
     (re.compile(r'"pid":\d+'), '"pid":"<pid>"'),
+    (re.compile(r"(?m)^(<time> <place> \| d\d+ \|.*\| \[ch\d+\] pid:)\d+(?= (?:code:-?\d+|ready:\w+)$)"), r"\1<pid>"),
+    # The time when the index was read or the daemon started, and its process
+    (re.compile(r'("category":"(?:fsm_client","key":"query/command|fsmonitor","key":"request)","value":")\d{19}(?="\}$)', re.M), r"\1<time>"),
+    (re.compile(r'(?<=:"builtin:)(\d+)\.\d+\.\d{8}T\d{6}\.\d{6}Z(?=:\d+"\}$)', re.M), r"\1.<pid>.<time>"),
     (re.compile(r'(?<="--keep=)((?:fetch|receive)-pack )\d+(?= on )'), r"\1<pid>"),
     (re.compile(r'"(t_abs|t_rel|t_total|t_min|t_max|ns_total|ns_min|ns_max)":[\d.]+'), r'"\1":"<time>"'),
 ]
@@ -883,11 +1161,24 @@ HTTPD = re.compile(r"(?m)(?<=^127\.0\.0\.1 - )(\S+ )\[\d\d/[A-Z][a-z]{2}/\d{4}:\
                    r"|((?:PUT|MOVE) /\S+/objects/[0-9a-f]{2}/[0-9a-f]{38}_)[0-9a-f]{40}(?= )"
                    r"|^\[[A-Z][a-z]{2} [A-Z][a-z]{2} \d\d \d\d:\d\d:\d\d\.\d{6} \d{4}\](?= \[\w+:\w+\])"
                    r"|(?<=:(?:warn|info)\] )\[pid \d+\]|(?<=:notice\] )\[pid \d+\]|(?<=:error\] )\[pid \d+\]|(?<=\[client 127\.0\.0\.1:)\d+(?=\])")
-CURL = re.compile(r"(?m)(?<=<= Recv header: Date: )[A-Z][a-z]{2}, \d\d [A-Z][a-z]{2} \d{4} \d\d:\d\d:\d\d(?= GMT$)"
+CURL = re.compile(r"(?m)(?<=<= Recv header: [Dd]ate: )[A-Z][a-z]{2}, \d\d [A-Z][a-z]{2} \d{4} \d\d:\d\d:\d\d(?= GMT$)"
                   r"|(<= Recv header: ETag: (?:W/)?\"[0-9a-f]+-)[0-9a-f]+(?=\"$)"
                   r"|(?<=== Info: Found bundle for host: )0x[0-9a-f]+(?= )"
+                  # The certificate of the test's server and the records of TLS, which depend on random numbers; not their sizes
+                  r"|(?:(?<=^== Info:  start date: )|(?<=^== Info:  expire date: ))[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \d{4} GMT$"
+                  r"|(?:(?<=^=> Send SSL data: )|(?<=^<= Recv SSL data: )).+$"
                   r"|(?<=(?:iB|es) \| )(?:\d+\.\d\d [KMGT]iB|\d+ bytes?)(?=/s)")
 RECEIVED = re.compile(r"(?:^((?:\d\d:\d\d:\d\d\.\d{6} \S+ +)?)<= Recv data, \d+ bytes \(0x[0-9a-f]+\)\n(?:^(?:\d\d:\d\d:\d\d\.\d{6} \S+ +)?<= Recv data: .*\n)+)+", re.M)
+# What started the script of the test, that is run.py and what it runs below
+STARTED = re.compile(r"""(?m)(?:(?<="ancestry":\[)|(?<=\| ancestry:\[))((?:.*[, ])?"?bash"?[, ])"?[Pp]ython[^\]]*""")
+# GIT_TRACE2_PERF: depth and thread
+PERF = re.compile(r"<time> <place> \| (d\d+) \| (\S+) +\|")
+PERFS = re.compile(r"(?:^<time> <place> \| d\d+ \| \S+ +\|.*\n)+", re.M)
+# GIT_TRACE_FSMONITOR: the process id in the names of its cookies and tokens, and times that stand for a token
+FSMONITOR = re.compile(r"(?m)(?:(?<=^cookie-wait: ')|(?<=^cookie-seen: ')|(?<=/\.git/fsmonitor--daemon/cookies/))\d+(?=-\d+')"
+                       r"|(?:(?<=^requested token: )|(?<=^fsmonitor: unsupported V1 protocol '))\d{19}(?='?$)"
+                       r"|(?:(?<=^requested token: builtin:\d)|(?<=^response token: builtin:\d))\.\d+\.\d{8}T\d{6}\.\d{6}Z(?=:\d+$)"
+                       r"|(?<=^Truncate: mark \(\d,)\d{10}(?=\)$)")
 IS_TRACE = re.compile(r'^\d\d:\d\d:\d\d\.\d{6} [^\s|]+:\d+[ |]|^\{"event":', re.M)
 
 
@@ -896,9 +1187,32 @@ PACKETS = re.compile(rf"(?:^{PACKET.pattern.replace('(\\S+)', '\\S+')}.*\n)+", r
 SESSION = re.compile(r"\d{8}T\d{6}\.\d{6}Z-[^-/\"]*-P[0-9a-f]{8}")
 
 
+def unnumbered(thread, lines):
+    """The lines of a thread that got its number when it started, which varies; those of a worker of the
+    simple-ipc server in pieces, one for each client."""
+    if not (m := re.match(r"th\d+:(.*)", thread or "")):
+        return None
+    lines = [line.replace(thread, f"th<>:{m[1]}", 1) for line in lines]
+    starts = [0, *(i for i, line in enumerate(lines) if i and m[1] == "ipc-worker" and re.match(
+        r'\{"event":"region_enter".*"label":"handle_client"\}$|.*\| region_enter \|.*\| label:handle_client$', line)), len(lines)]
+    return ["".join(lines[i:j]) for i, j in itertools.pairwise(starts)]
+
+
+def by_depth(value):
+    """The lines of GIT_TRACE2_PERF by depth and thread."""
+    groups, out = {}, []
+    for line in value.splitlines(keepends=True):
+        groups.setdefault(PERF.match(line).groups(), []).append(re.sub(r"(\| d\d+ \| th\d+:\S+) +", r"\1 ", line))
+    for (depth, thread), lines in groups.items():
+        pieces = unnumbered(thread, lines)
+        out += [(depth, 0, "".join(lines))] if pieces is None else [(depth, 1, piece) for piece in pieces]
+    return "".join(piece for *_, piece in sorted(out))
+
+
 def by_process(value):
     """Numbers instead of the names of the sessions in events, and the lines of each together: those of a
-    process, then its children, sorted by their events."""
+    process, then its children, sorted by their events. Threads get their numbers when they start and
+    are sorted likewise; the workers of the simple-ipc server share the clients."""
     groups, below, numbers = {}, {}, {}
     for line in value.splitlines(keepends=True):
         m = re.match(r'\{"event":"[^"]*","sid":"([^"]*)","thread":"([^"]*)"', line)
@@ -908,9 +1222,18 @@ def by_process(value):
             if session[:n + 1] not in below.setdefault(session[:n], []):
                 below[session[:n]].append(session[:n + 1])
 
+    def by_thread(session):
+        parts = []
+        for thread, lines in groups.get(session, {}).items():
+            if (pieces := unnumbered(thread, lines)) is None:
+                yield from lines
+            else:
+                parts += pieces
+        yield from sorted(parts, key=lambda part: SESSION.sub("<>", part))
+
     @functools.cache
     def events(session):
-        own = "".join(line for lines in groups.get(session, {}).values() for line in lines)
+        own = "".join(by_thread(session))
         return SESSION.sub("<>", own), tuple(sorted(map(events, below.get(session, ())))), own
 
     def shown(session):
@@ -926,6 +1249,11 @@ def decoded(data):
     return snapshot.parse_index(data, [], {}) if data[:4] == b"DIRC" else data.decode(errors="surrogateescape")
 
 
+def extra_time(m):
+    """The field "extended timestamp" of a member with the time as a number, as numbers count as such."""
+    return f"{m[1]} <{int.from_bytes(bytes.fromhex(m[2]), 'little')}>"
+
+
 def members(data):
     """The members of the zip file in the data, which may have a text before it."""
     start, out = data.index(b"PK\3\4"), io.BytesIO()
@@ -934,7 +1262,7 @@ def members(data):
         parts, comment = [(i, z.read(i)) for i in z.infolist()], z.comment
     shown = [f"== {i.filename} mode {i.external_attr >> 16:o} attributes {i.external_attr & 0xffff:x} {i.internal_attr:x} "
              f"time {i.date_time} method {i.compress_type} flags {i.flag_bits:x} versions {i.create_system} {i.create_version} "
-             f"{i.extract_version} extra {i.extra.hex()} comment {i.comment!r}\n{decoded(d)}" for i, d in parts]
+             f"{i.extract_version} extra {re.sub('^(555405000[1-7])([0-9a-f]{8})$', extra_time, i.extra.hex())} comment {i.comment!r}\n{decoded(d)}" for i, d in parts]
     return "\n".join([decoded(data[:start]) + f"zip comment {comment!r}", *shown])
 
 
@@ -952,8 +1280,9 @@ def archive(data):
 def packets(data):
     """The packets of the protocol, or None. Each begins a line with "= ", the lines that it has after
     that begin with "+ ", and those without contents are "# 0000" etc. Successive parts of
-    a side band are put together."""
-    out, position = [], 0
+    a side band are put together, and all of one while a pack is sent: what git pack-objects writes to its two
+    pipes comes in any order."""
+    out, position, pack = [], 0, {}
     while position < len(data):
         if not re.fullmatch(rb"[0-9a-f]{4}", header := data[position:position + 4]):
             if not out or out[-1][1] != "# 0000":
@@ -964,6 +1293,7 @@ def packets(data):
         size = int(header, 16)
         if size < 4:
             out.append((None, f"# {header.decode()}"))
+            pack = {}
         elif position + size > len(data):
             return None
         else:
@@ -973,7 +1303,13 @@ def packets(data):
                 band, line = b"PACK", b" " + line
             if band and out and out[-1][0] == band:
                 out[-1] = band, out[-1][1] + line[1:]
+            elif pack and band in pack:
+                out[pack[band]] = band, out[pack[band]][1] + line[1:]
             else:
+                if band and not pack and line[1:5] == b"PACK" and out and out[-1][0] == b"\2":
+                    pack[b"\2"] = len(out) - 1
+                if band and (pack or line[1:5] == b"PACK"):
+                    pack[band] = len(out)
                 out.append((band, line))
         position += max(size, 4)
     return "\n".join(shown if band is None else "= " + readable(shown[1:] if band == b"PACK" else shown).replace("\n", "\n+ ")
@@ -998,18 +1334,31 @@ def readable(value, is_file=False):
             return archive(value)
         except (tarfile.TarError, EOFError):
             pass
-    value = RANDOM.sub("<>", value.decode(errors="surrogateescape"))
+    if value.startswith(b"SSHSIG") and is_file:
+        try:
+            return f"binary SSH signature: {ssh_signature(value)}\n"
+        except ValueError:
+            pass
+    value = SPLIT_BASE.sub("<>", RANDOM.sub("<>", value.decode(errors="surrogateescape")))
+    value = FSMONITOR.sub("<>", value)
     value = HTTPD.sub(r"\g<1>\g<2>\g<3><>", value)
     value = RECEIVED.sub(received, CURL.sub(r"\g<1><>", value))
     value = PACKETS.sub(lambda m: "".join(sorted(m[0].splitlines(keepends=True), key=lambda line: PACKET.match(line)[1])), value)
     if IS_TRACE.search(value):
         for pattern, replacement in TRACE:
             value = pattern.sub(replacement, value)
+        value = STARTED.sub(r"\1<run.py>", value)
+        value = PERFS.sub(lambda m: by_depth(m[0]), value)
         value = by_process(value)
     return value
 
 
 def text(value, store):
+    return shown_text(value, store) if isinstance(value, (str, bytes)) else str(value)
+
+
+@functools.lru_cache(1 << 9)
+def shown_text(value, store):
     head = ""
     if isinstance(value, str) and (m := re.match(r"(\S+) ([0-9a-f]{40}) (.*)", value)):
         head, value = f"{m[1]} {m[3]}\n", store.get(m[2])
@@ -1046,87 +1395,177 @@ def fields(a, b, store):
     return repr("; ".join(shown[:5])[:300])[1:-1] + more
 
 
-def failed_forks(out):
-    """The runs in which something could not start a process: that can hit both sides in the same way."""
-    return [run.name for run in sorted(out.iterdir()) if run.is_dir()
-            and b"Resource temporarily unavailable" in (run / "tap").read_bytes() + zlib.decompress((run / "log.z").read_bytes())]
+def recorded(label, lane):
+    """The directories of a label, that is of its parts (parts.py), if they belong together, and what is wrong otherwise."""
+    state, problems, seen = label.parent, [], {}
+    bases = [base for base in [label, *sorted(state.glob(f"{label.name}.*"))] if (base / "build.json").exists() and (base is label or not base.name.endswith("-qsort"))]
+    builds = {base: json.loads((base / "build.json").read_text()) for base in bases}
+    for base in bases:
+        beside = base.with_name(f"{base.name}-qsort")
+        for other, keys in (base, ("upstream", "ori", "harness")), (beside, ("ori", "harness")):
+            if (other / "build.json").exists():
+                build = json.loads((other / "build.json").read_text())
+                if differing := [key for key in keys if build.get(key) != builds[bases[0]].get(key)]:
+                    problems.append(f"{other.name} has other {', '.join(differing)} than {bases[0].name}")
+        if builds[base].get("left out") != builds[bases[0]].get("left out") and not base.name.endswith(".t1517"):
+            problems.append(f"{base.name} left out other programs than {bases[0].name}")
+        for done in (base / lane).glob("*/done"):
+            if (first := seen.setdefault(done.parent.name, base)) is not base:
+                problems.append(f"{done.parent.name} is in {first.name} and {base.name}")
+    return bases, problems
 
 
-def summary(base, lane):
-    build = json.loads((base / "build.json").read_text())
+def many(function, outs, jobs):
+    """map(function, outs), with this number of processes."""
+    if jobs == 1:
+        return map(function, outs)
+    with cf.ProcessPoolExecutor(jobs) as pool:
+        return list(pool.map(function, outs))
+
+
+def listing(out, found, store, everything=False, kind=None, verbose=True):
+    """What is not explained in a script, or everything."""
+    with contextlib.redirect_stdout(io.StringIO()) as shown:
+        print(f"== {out.name}: {count(found)}{'' if (out / 'done').exists() else ', NOT COMPLETE'}")
+        for d in found:
+            if (everything or d[-1] in UNEXPLAINED) and kind in (None, d[0]):
+                show(d, store, verbose)
+    return shown.getvalue()
+
+
+def evaluated(out):
+    """The line of a script in the summary, its listing(), and for the end of the summary the lines of its differences,
+    what it left running and the programs whose end is not known."""
+    store = contents(out)
+    upstream, ori, total, servers, unknown = Run(out / "upstream", store), Run(out / "ori", store), 0, set(), {}
+    todo = list(ori.processes)
+    while todo:
+        process = todo.pop()
+        total += 1
+        todo += process.children
+        if process.observed and process.status is None:
+            unknown.setdefault((out.name, process.test, " ".join(process.argv)[:200]), None)
+    for side in "upstream", "ori":
+        servers.update((out.name, side, command) for run in out.glob(f"{side}*/result.json")
+                       for command in json.loads(run.read_text()).get("left", ()))
+    found, lines = differences(out, store), []
+    for kind, test, where, a, b, rule in found:
+        if rule in (*UNEXPLAINED, SEEN, "clock", "timing", *EXAMINED[2:]):
+            shown = fields(a, b, store) if kind in WITH_TEXT else f"{a} -> {b}"
+            lines.append("\t".join((out.name, str(test), rule or "always", kind, repr(where)[1:-1].replace(str(WORK), "<work>")[:300],
+                                    shown.replace(str(WORK), "<work>"))))
+    row = "\t".join(map(str, (out.name, len(ori.states), total, "timeout" if ori.result["timeout"] else ori.result["exit"], count(found))))
+    return row, listing(out, found, store), lines, servers, unknown
+
+
+@functools.cache
+def rules_and_programs():
+    """The sum of all that the evaluation consists of."""
+    here = Path(__file__).parent
+    return hashlib.sha256("".join(f"{path.name} {hashlib.sha256(path.read_bytes()).hexdigest()}\n" for directory in (here, here.parent)
+                                  for path in sorted(directory.glob("*.[pt][ys]*"))).encode()).hexdigest()
+
+
+def saved(out):
+    """evaluated(), which is kept for a script that is complete, until a program, a table or a recording changes."""
+    base = out.parents[1]
+    beside = base.with_name(f"{base.name}-qsort")
+    key = [rules_and_programs(), sys.platform, str(WORK), str(out), *((b / "build.json").read_text() for b in (base, beside) if (b / "build.json").exists())]
+    for directory in out, beside / out.relative_to(base), upstream_more(out):
+        key += sorted(f"{path.relative_to(directory)} {(st := path.stat()).st_size} {st.st_mtime_ns}" for path in directory.rglob("*") if path.is_file()), "|"
+    key = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+    path = base / "evaluated" / out.parent.name / out.name
+    if path.exists() and (kept := json.loads(path.read_text()))[0] == key:
+        row, listed, lines, servers, unknown = kept[1]
+        return row, listed, lines, set(map(tuple, servers)), dict.fromkeys(map(tuple, unknown))
+    row, listed, lines, servers, unknown = result = evaluated(out)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.{os.getpid()}")
+    temporary.write_text(json.dumps([key, [row, listed, lines, sorted(servers), list(unknown)]]))
+    temporary.rename(path)
+    return result
+
+
+def described(out, everything=False, kind=None, verbose=True):
+    if (out / "done").exists() and (everything, kind, verbose) == (False, None, True):
+        return saved(out)[1]
+    store = contents(out)
+    return listing(out, differences(out, store), store, everything, kind, verbose)
+
+
+def summary(bases, lane, jobs=1, texts=None):
+    base, build = bases[0], json.loads((bases[0] / "build.json").read_text())
     for name in "upstream", "ori":
         version = dict(line.split(": ", 1) for line in build[name]["version"].splitlines() if ": " in line)
         print(f"# {name}: commit {version.get('built from commit', 'unknown')}, sha256 of git {build[name]['programs']['bin/git']}")
     print(f"# lane {lane}")
     # The same recordings have other classes with other rules, and beside those of an upstream with a stable sort.
-    evaluation = ("compare.py", "processes.py", "snapshot.py", "packs.py", "differences.tsv")
+    evaluation = ("compare.py", "processes.py", "snapshot.py", "packs.py", "differences.tsv", "bitmaps.tsv")
     print(f"# evaluated with {' '.join(f'{name} {hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()[:16]}' for name in evaluation)}")
-    beside = sorted(p.parent.name for p in base.with_name(f"{base.name}-qsort").glob(f"{lane}/*/done"))
+    print(f"# parts: {' '.join(b.name for b in bases)}")
+    beside = sorted(p.parent.name for b in bases for p in b.with_name(f"{b.name}-qsort").glob(f"{lane}/*/done"))
+    done = {p.parent.name for b in bases for p in b.glob(f"{lane}/*/done")}
+    missing = [name[:-3] for name in parts.in_scope(WORK / "upstream/t") if name[:-3] not in done]
+    print(f"# in scope and NOT RECORDED: {len(missing)} {' '.join(missing)}" if missing else "# all scripts in scope are recorded")
     print(f"# also recorded beside an upstream with a stable sort: {' '.join(beside) or 'nothing'}")
-    print(f"# left out on both sides: {' '.join(build.get('left out', [])) or 'nothing'}")
+    for b in bases:
+        if b is base or b.name.endswith(".t1517"):
+            print(f"# left out on both sides in {b.name}: {' '.join(json.loads((b / 'build.json').read_text()).get('left out', [])) or 'nothing'}")
     for name, found in programs.one_sided(build).items():
         print(f"# only {name} has: {' '.join(found) or 'nothing'}")
     print("# script\ttests\tprocesses\tstatus of ori\tdifferences")
-    store, unexplained, servers = snapshot.Store(base / "contents"), [], set()
-    for out in sorted((base / lane).iterdir()):
-        if not (out / "done").exists():
-            continue
-        upstream, ori, total = Run(out / "upstream", store), Run(out / "ori", store), 0
-        todo = list(ori.processes)
-        while todo:
-            process = todo.pop()
-            total += 1
-            todo += process.children
-        problem = ori.result["failure"] or upstream.result["failure"] or upstream.result["timeout"] and "timeout of upstream"
-        for side in "upstream", "ori":
-            servers.update((out.name, side, command) for run in out.glob(f"{side}*/result.json")
-                           for command in json.loads(run.read_text()).get("left", ()))
-        if forks := failed_forks(out):
-            problem = f"no process could be started in {' '.join(forks)}"
-        found = differences(out)
-        print(out.name, len(ori.states), total, "timeout" if ori.result["timeout"] else ori.result["exit"],
-              count(found) + (f" NOT RECORDED: {problem}" if problem else ""), sep="\t")
-        unexplained += [(out.name, *d) for d in found if d[-1] in (*UNEXPLAINED, "clock", "timing", *EXAMINED[2:])]
+    unexplained, servers, unknown = [], set(), {}
+    for row, listed, *more in many(saved, sorted((p.parent for b in bases for p in b.glob(f"{lane}/*/done")), key=lambda out: out.name), jobs):
+        print(row, flush=True)
+        if texts:
+            print(listed, end="", file=texts)
+        unexplained += more[0]
+        servers |= more[1]
+        unknown.update(more[2])
     print("# script\truns before the last one, repeated since fseventsd started again meanwhile, see events.py")
-    for out in sorted((base / "repeated" / lane).glob("*")):
+    for out in sorted((p for b in bases for p in b.glob(f"repeated/{lane}/*")), key=lambda out: out.name):
         print(out.name.replace(".", "\t"), count(differences(out)), sep="\t")
+    print("# script\truns before the last one, repeated with --again since they were cut short")
+    for out in sorted((p for b in bases for p in b.glob(f"cut/{lane}/*")), key=lambda out: out.name):
+        print(out.name.replace(".", "\t"), count(differences(out)), "; ".join(f"{d[2]}: {d[3]}" for d in differences(out) if d[-1] == CUT), sep="\t")
     print("# script\tprogram that a run of this side left running, also if both did")
     for name, side, command in sorted(servers):
         print(name, side, command[:300].replace(str(WORK), "<work>"), sep="\t")
+    print("# script\ttest\tprogram of ori started by a shell that did not call exit(): a signal, or it was still running. If upstream's did, that is a difference")
+    for place in unknown:
+        print(*(str(v).replace(str(WORK), "<work>") for v in place), sep="\t")
     print("# script\ttest\tclass\tkind\twhere\tupstream -> ori")
-    for name, kind, test, where, a, b, rule in unexplained:
-        shown = fields(a, b, store) if kind in WITH_TEXT else f"{a} -> {b}"
-        print(name, test, rule or "always", kind, repr(where)[1:-1].replace(str(WORK), "<work>")[:300],
-              shown.replace(str(WORK), "<work>"), sep="\t")
+    for line in unexplained:
+        print(line)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--label", default="state")
+    ap.add_argument("--label", default="state", help="with all its parts, LABEL.*")
     ap.add_argument("--lane", default="sha1-files")
     ap.add_argument("--kind")
     ap.add_argument("--summary", action="store_true", help="one line for each script, to be committed")
+    ap.add_argument("--text", help="with --summary: a file for what -v prints, of the scripts that are complete")
+    ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--all", action="store_true", help="also what is classified")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("scripts", nargs="*")
     a = ap.parse_args()
     sys.stdout.reconfigure(errors="backslashreplace")
-    base = WORK / "state" / a.label
-    store = snapshot.Store(base / "contents")
+    bases, problems = recorded(WORK / "state" / a.label, a.lane)
+    if problems or not bases:
+        sys.exit("\n".join(problems) or f"nothing is recorded as {a.label}")
     if a.summary:
-        summary(base, a.lane)
+        with open(a.text, "w", errors="backslashreplace") if a.text else contextlib.nullcontext() as texts:
+            summary(bases, a.lane, a.jobs, texts)
         return
-    for out in sorted((base / a.lane).iterdir()):
-        if a.scripts and not any(out.name.startswith(s) for s in a.scripts) or not (out / "ori/result.json").exists():
-            continue
-        found = differences(out)
-        print(f"== {out.name}: {count(found)}")
-        for d in found:
-            if (a.all or d[-1] in UNEXPLAINED) and a.kind in (None, d[0]):
-                show(d, store, a.verbose)
+    outs = sorted((out for b in bases for out in b.glob(f"{a.lane}/*") if (out / "ori/result.json").exists() and
+                   (not a.scripts or any(out.name.startswith(s) for s in a.scripts))), key=lambda out: out.name)
+    for listed in many(functools.partial(described, everything=a.all, kind=a.kind, verbose=a.verbose), outs, a.jobs):
+        print(listed, end="", flush=True)
 
 
-for pattern in TEMPORARY, RANDOM, EXEC_PATH, HTTPD, CURL, SESSION, *(p for p, _ in TRACE):
+for pattern in TEMPORARY, RANDOM, SSH_KEY, EXEC_PATH, HTTPD, CURL, SESSION, *(p for p, _ in TRACE):
     accepting(pattern.pattern, pattern.flags, "compare.py")
 
 

@@ -5,7 +5,7 @@ use crate::gettext::Translated;
 use crate::run_command::{ChildProcess, pipe_command};
 use crate::stdio::Stream;
 use crate::usage::{errno, set_errno};
-use crate::wrapper::{close, write_in_full};
+use crate::wrapper::{close, open, open_once, write_in_full};
 use crate::{sigchain, stdio, strbuf};
 use std::cell::UnsafeCell;
 use std::collections::HashSet;
@@ -183,8 +183,7 @@ pub fn save_term(flags: u32) -> bool {
     let stdin = flags & SAVE_TERM_STDIN != 0;
     let mut fd = TERM_FD.load(SeqCst);
     if fd < 0 {
-        // SAFETY: plain open() of a literal path.
-        fd = if stdin { 0 } else { unsafe { libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR) } };
+        fd = if stdin { 0 } else { open(b"/dev/tty", libc::O_RDWR, 0) };
     }
     if fd < 0 {
         return false;
@@ -264,8 +263,7 @@ fn getchar_with_timeout(timeout_ms: i32) -> Option<u8> {
 }
 
 fn open_tty(flags: i32) -> Option<Stream> {
-    // SAFETY: plain open() of a literal path.
-    let fd = unsafe { libc::open(c"/dev/tty".as_ptr(), flags) };
+    let fd = open_once(b"/dev/tty", flags, 0);
     (fd >= 0).then(|| Stream::from_fd(fd))
 }
 

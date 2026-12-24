@@ -7,6 +7,7 @@
 
 use crate::commit::ignored_log_message_bytes;
 use crate::config::{config_error_nonbool, repo_config};
+use crate::cstdlib::StrCase;
 use crate::ctype::{isalnum, isspace};
 use crate::environment::{LOCAL_REPO_ENV, comment_line_str};
 use crate::repository::the_repository;
@@ -131,11 +132,11 @@ fn token_len_without_separator(token: &[u8]) -> usize {
 fn same_token(a: &TrailerItem, arg: &ArgItem) -> bool {
     let Some(token) = &a.token else { return false };
     let min_len = token_len_without_separator(token).min(token_len_without_separator(&arg.token));
-    token[..min_len].eq_ignore_ascii_case(&arg.token[..min_len])
+    token[..min_len].strcaseeq(&arg.token[..min_len])
 }
 
 fn same_trailer(a: &TrailerItem, arg: &ArgItem) -> bool {
-    same_token(a, arg) && a.value.eq_ignore_ascii_case(&arg.value)
+    same_token(a, arg) && a.value.strcaseeq(&arg.value)
 }
 
 /// Whether the first line of `s` is blank.
@@ -248,12 +249,12 @@ fn process_trailers_lists(list: &mut Vec<TrailerItem>, args: Vec<ArgItem>) {
 
 /// Returns false for unknown values; `None` resets.
 pub fn trailer_set_where(item: &mut TrailerWhere, value: Option<&[u8]>) -> bool {
-    *item = match value.map(<[u8]>::to_ascii_lowercase).as_deref() {
+    *item = match value {
         None => TrailerWhere::Default,
-        Some(b"after") => TrailerWhere::After,
-        Some(b"before") => TrailerWhere::Before,
-        Some(b"end") => TrailerWhere::End,
-        Some(b"start") => TrailerWhere::Start,
+        Some(v) if v.strcaseeq(b"after") => TrailerWhere::After,
+        Some(v) if v.strcaseeq(b"before") => TrailerWhere::Before,
+        Some(v) if v.strcaseeq(b"end") => TrailerWhere::End,
+        Some(v) if v.strcaseeq(b"start") => TrailerWhere::Start,
         _ => return false,
     };
     true
@@ -261,13 +262,13 @@ pub fn trailer_set_where(item: &mut TrailerWhere, value: Option<&[u8]>) -> bool 
 
 /// See [`trailer_set_where`].
 pub fn trailer_set_if_exists(item: &mut TrailerIfExists, value: Option<&[u8]>) -> bool {
-    *item = match value.map(<[u8]>::to_ascii_lowercase).as_deref() {
+    *item = match value {
         None => TrailerIfExists::Default,
-        Some(b"addifdifferent") => TrailerIfExists::AddIfDifferent,
-        Some(b"addifdifferentneighbor") => TrailerIfExists::AddIfDifferentNeighbor,
-        Some(b"add") => TrailerIfExists::Add,
-        Some(b"replace") => TrailerIfExists::Replace,
-        Some(b"donothing") => TrailerIfExists::DoNothing,
+        Some(v) if v.strcaseeq(b"addifdifferent") => TrailerIfExists::AddIfDifferent,
+        Some(v) if v.strcaseeq(b"addifdifferentneighbor") => TrailerIfExists::AddIfDifferentNeighbor,
+        Some(v) if v.strcaseeq(b"add") => TrailerIfExists::Add,
+        Some(v) if v.strcaseeq(b"replace") => TrailerIfExists::Replace,
+        Some(v) if v.strcaseeq(b"donothing") => TrailerIfExists::DoNothing,
         _ => return false,
     };
     true
@@ -275,10 +276,10 @@ pub fn trailer_set_if_exists(item: &mut TrailerIfExists, value: Option<&[u8]>) -
 
 /// See [`trailer_set_where`].
 pub fn trailer_set_if_missing(item: &mut TrailerIfMissing, value: Option<&[u8]>) -> bool {
-    *item = match value.map(<[u8]>::to_ascii_lowercase).as_deref() {
+    *item = match value {
         None => TrailerIfMissing::Default,
-        Some(b"donothing") => TrailerIfMissing::DoNothing,
-        Some(b"add") => TrailerIfMissing::Add,
+        Some(v) if v.strcaseeq(b"donothing") => TrailerIfMissing::DoNothing,
+        Some(v) if v.strcaseeq(b"add") => TrailerIfMissing::Add,
         _ => return false,
     };
     true
@@ -317,7 +318,7 @@ impl TrailerConfig {
         if ![&b"key"[..], b"command", b"cmd", b"where", b"ifexists", b"ifmissing"].contains(&key) {
             return 0;
         }
-        let i = self.items.iter().position(|c| c.name.eq_ignore_ascii_case(name)).unwrap_or_else(|| {
+        let i = self.items.iter().position(|c| c.name.strcaseeq(name)).unwrap_or_else(|| {
             self.items.push(ConfInfo { name: name.to_vec(), ..self.default.clone() });
             self.items.len() - 1
         });
@@ -342,7 +343,7 @@ impl TrailerConfig {
     /// abbreviated.
     fn matching(&self, tok: &[u8], tok_len: usize) -> Option<&ConfInfo> {
         let tok = &tok[..tok_len];
-        let is = |s: &[u8]| s.get(..tok_len).is_some_and(|s| s.eq_ignore_ascii_case(tok));
+        let is = |s: &[u8]| s.get(..tok_len).is_some_and(|s| s.strcaseeq(tok));
         self.items.iter().find(|item| is(&item.name) || item.key.as_deref().is_some_and(is))
     }
 

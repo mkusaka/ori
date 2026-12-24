@@ -189,6 +189,8 @@ fn read_from_tree(pathspec: &Pathspec, tree_oid: &ObjectId, intent_to_add: bool)
     let r = the_repository();
     let index = r.index();
     let mut opt = DiffOptions::new(r);
+    // C starts with zeros here instead of repo_diff_setup(): pairs are broken, which may fetch their blobs
+    opt.break_opt = 0;
     opt.pathspec = pathspec.clone();
     opt.output_format = DIFF_FORMAT_CALLBACK;
     let callback_index = index.clone();

@@ -3,15 +3,12 @@
 use super::tr2_sid;
 use super::tr2_sysenv::{self, Var};
 use crate::abspath::{is_absolute_path, is_dir_sep, is_directory};
-use crate::cstdlib::atoi;
+use crate::cstdlib::{StrCase, atoi};
 use crate::usage::{b, errno, set_c_format, set_errno, strerror};
 use crate::wrapper::{close, open, stat};
 use crate::{sigchain, strbuf};
 use std::ffi::OsStr;
-use std::io;
-use std::os::fd::IntoRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -69,6 +66,30 @@ fn too_many_files(dir: &[u8]) -> TooMany {
         return TooMany::No;
     }
     TooMany::Created(open(&sentinel_path, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o666))
+}
+
+/// Returns the descriptor, or -1 with errno set. Children inherit it. The path
+/// is shorter than SUN_PATH_LEN.
+fn try_uds_connect(path: &[u8], sock_type: i32) -> i32 {
+    // SAFETY: all zeros is a valid address of an unspecified family.
+    let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    sa.sun_family = libc::AF_UNIX as _;
+    for (to, &c) in sa.sun_path.iter_mut().zip(path) {
+        *to = c as _;
+    }
+    // SAFETY: takes no pointers.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, sock_type, 0) };
+    if fd == -1 {
+        return -1;
+    }
+    // SAFETY: the address has the given length and lives during the call.
+    if unsafe { libc::connect(fd, (&raw const sa).cast(), size_of_val(&sa) as libc::socklen_t) } == -1 {
+        let saved_errno = errno();
+        close(fd);
+        set_errno(saved_errno);
+        return -1;
+    }
+    fd
 }
 
 impl Dst {
@@ -187,29 +208,26 @@ impl Dst {
             self.disable();
             return 0;
         }
-        let os_path = OsStr::from_bytes(path);
-        let mut result: io::Result<i32> = Err(io::Error::from_raw_os_error(libc::EPROTOTYPE));
+        let mut fd = -1;
         if stream {
-            result = UnixStream::connect(os_path).map(IntoRawFd::into_raw_fd);
+            fd = try_uds_connect(path, libc::SOCK_STREAM);
         }
-        if dgram && result.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::EPROTOTYPE)) {
-            result = UnixDatagram::unbound().and_then(|s| s.connect(os_path).map(|()| s.into_raw_fd()));
+        if dgram && (!stream || fd < 0 && errno() == libc::EPROTOTYPE) {
+            fd = try_uds_connect(path, libc::SOCK_DGRAM);
         }
-        match result {
-            Ok(fd) => self.set_opened(fd),
-            Err(e) => {
-                if want_warning() {
-                    warning!(
-                        "trace2: could not connect to socket '{}' for '{}' tracing: {}",
-                        b(path),
-                        self.name(),
-                        strerror(e.raw_os_error().unwrap_or(0))
-                    );
-                }
-                self.disable();
-                0
-            }
+        if fd >= 0 {
+            return self.set_opened(fd);
         }
+        if want_warning() {
+            warning!(
+                "trace2: could not connect to socket '{}' for '{}' tracing: {}",
+                b(path),
+                self.name(),
+                strerror(errno())
+            );
+        }
+        self.disable();
+        0
     }
 
     fn get_trace_fd(&self) -> i32 {
@@ -219,9 +237,9 @@ impl Dst {
         let value = tr2_sysenv::get(self.sysenv_var).unwrap_or_default();
         let fd = match value.as_slice() {
             b"" | b"0" => 0,
-            v if v.eq_ignore_ascii_case(b"false") => 0,
+            v if v.strcaseeq(b"false") => 0,
             b"1" => 2,
-            v if v.eq_ignore_ascii_case(b"true") => 2,
+            v if v.strcaseeq(b"true") => 2,
             [c @ b'0'..=b'9'] => i32::from(c - b'0'),
             v if is_absolute_path(v) => {
                 return if is_directory(v) { self.try_auto_path(v) } else { self.try_path(v) };

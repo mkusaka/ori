@@ -2,6 +2,7 @@
 
 use super::{Args, Prefix, SchedulePriority, maintenance_register};
 use crate::abspath::absolute_path;
+use crate::cstdlib::StrCase;
 use crate::ctype::isspace;
 use crate::exec_cmd::git_exec_path;
 use crate::lockfile::{LOCK_DIE_ON_ERROR, LOCK_NO_DEREF, LockFile};
@@ -649,12 +650,12 @@ const SCHEDULER_FN: [SchedulerFn; 4] = [
 
 /// `parse_scheduler()`: `Some(None)` is "auto".
 fn parse_scheduler(value: &[u8]) -> Option<Option<Scheduler>> {
-    Some(match value.to_ascii_lowercase().as_slice() {
-        b"auto" => None,
-        b"cron" | b"crontab" => Some(Scheduler::Cron),
-        b"systemd" | b"systemd-timer" => Some(Scheduler::Systemd),
-        b"launchctl" => Some(Scheduler::Launchctl),
-        b"schtasks" => Some(Scheduler::Schtasks),
+    Some(match value {
+        v if v.strcaseeq(b"auto") => None,
+        v if v.strcaseeq(b"cron") || v.strcaseeq(b"crontab") => Some(Scheduler::Cron),
+        v if v.strcaseeq(b"systemd") || v.strcaseeq(b"systemd-timer") => Some(Scheduler::Systemd),
+        v if v.strcaseeq(b"launchctl") => Some(Scheduler::Launchctl),
+        v if v.strcaseeq(b"schtasks") => Some(Scheduler::Schtasks),
         _ => return None,
     })
 }

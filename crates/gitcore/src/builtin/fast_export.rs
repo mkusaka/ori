@@ -7,7 +7,7 @@ use crate::blob::lookup_blob;
 use crate::commit::{find_commit_header, list_count, list_iter, lookup_commit};
 use crate::commit_slab::CommitSlab;
 use crate::config::repo_config;
-use crate::cstdlib::{c_str, strtoumax};
+use crate::cstdlib::{StrCase, c_str, strtoumax};
 use crate::decorate::Decoration;
 use crate::diff::*;
 use crate::diffcore::DiffQueue;
@@ -126,7 +126,7 @@ fn parse_opt_reencode_mode(val: &Cell<ReencodeMode>, arg: Option<&[u8]>, unset: 
         arg => match git_parse_maybe_bool(Some(arg)) {
             Some(false) => ReencodeMode::No,
             Some(true) => ReencodeMode::Yes,
-            None if arg.eq_ignore_ascii_case(b"abort") => ReencodeMode::Abort,
+            None if arg.strcaseeq(b"abort") => ReencodeMode::Abort,
             None => return error!("unknown reencoding mode: {}", b(arg)),
         },
     });

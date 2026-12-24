@@ -5,7 +5,7 @@
  *
  * FAULT_ROOT   only paths below this directory count, and of these only the ones
  *              in a directory whose name ends with ".git"
- * FAULT_STATE  a file of 16 bytes, shared by all processes: struct state
+ * FAULT_STATE  a file of 20 bytes, shared by all processes: struct state
  * FAULT_LOG    gets a line "NUMBER PID OPERATION PATH [PATH]" for each step
  */
 #include <errno.h>
@@ -21,6 +21,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 struct state {
@@ -28,6 +29,7 @@ struct state {
 	unsigned target; /* the number of the step, from 1; 0 for none */
 	int action; /* a signal to send instead of the step, or -errno */
 	unsigned sticky; /* also fail all later steps */
+	unsigned hold; /* the number of a step that waits until the next second has begun, or 0 */
 };
 
 static struct state *state;
@@ -78,6 +80,23 @@ static int counts(const char *path)
 	return strstr(path + len, ".git/") != NULL;
 }
 
+/* Into the next second, for what a program does depending on the second. */
+static void hold(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_REALTIME, &now);
+	for (time_t second = now.tv_sec; now.tv_sec == second; clock_gettime(CLOCK_REALTIME, &now)) {
+		struct timespec rest = { 0, 1000000000L - now.tv_nsec };
+
+		if (rest.tv_nsec == 1000000000L)
+			rest = (struct timespec){ 1, 0 };
+		nanosleep(&rest, NULL);
+	}
+	/* The clock of a file system can be some milliseconds behind. */
+	usleep(20000);
+}
+
 /* Whether the operation must fail; errno is set. */
 static int step(const char *op, const char *path, const char *other)
 {
@@ -92,6 +111,8 @@ static int step(const char *op, const char *path, const char *other)
 	n = atomic_fetch_add(&state->next, 1) + 1;
 	len = snprintf(line, sizeof(line), "%u\t%d\t%s\t%s\t%s\n", n, getpid(), op, path, other ? other : "");
 	write(log_fd, line, len);
+	if (n == state->hold)
+		hold();
 	errno = saved;
 	if (!state->target || (state->sticky ? n < state->target : n != state->target))
 		return 0;

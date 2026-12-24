@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares more than the TAP output of the unmodified official scripts.
 
-usage: run.py [--ori PREFIX] [--upstream PREFIX] [--lane LANE] [--label LABEL] [--jobs N] [--without PROGRAMS] [GLOB...]
+usage: run.py [--ori PREFIX] [--upstream PREFIX] [--lane LANE] [--label LABEL] [--jobs N] [--without PROGRAMS] [--part PART | GLOB...]
 
 Each script runs once with upstream and once with ori, one after the other in
 the same directory, so that no path differs. After each test the state of the
@@ -20,6 +20,10 @@ runs show differences in other tests.
 Programs that a script leaves running are recorded by side and then ended: those that work in the
 directory of the run or have its name in their arguments.
 
+A run that reaches the limit of --timeout, ends without the plan of its tests or is not recorded completely, on one side or
+on both, makes the script "not run (cut short)", and nothing more is run for it. With --again such scripts are recorded once
+more; what was there is kept below <label>/cut, and is in the summary.
+
 A script of ../events.tsv in whose runs fseventsd started again is repeated by the rule in ../events.py, both sides with
 all their runs, if something is not explained or it failed. The start times are in events.json.
 
@@ -29,6 +33,9 @@ of the parts of this harness that record. The programs are copied first, so that
 installation cannot change a run. The same command goes on after a stop with the
 scripts that are not complete, in the order of the arguments; with other programs or another harness it is refused.
 
+With --part the scripts are those of a part of parts.py, and the label is LABEL.PART. Parts can run at the same time: a script
+has its own directory and port, and one that is in two of them (or in another run) waits until the other has ended.
+
 programs.GUI is left out of both copies, with --without other programs too. build.json has
 their names. All other programs that only one side has are printed at the start and are
 in the summary. They matter where a script lists the commands: t1517 makes two tests for each
@@ -36,11 +43,11 @@ command, so that the numbers of all tests after the first command of one side on
   --without git-archimport,git-cvsexportcommit,git-cvsimport,git-cvsserver,git-p4,git-svn
 which ori does not have; compat/manifest/scope.tsv leaves out their scripts.
 """
-import argparse, concurrent.futures as cf, fnmatch, hashlib, json, os, re, shutil, signal, subprocess, sys, threading
+import argparse, concurrent.futures as cf, contextlib, fcntl, fnmatch, hashlib, json, os, re, shutil, signal, subprocess, sys, threading
 import time, zlib
 from pathlib import Path
 
-import compare, programs, snapshot
+import compare, parts, programs, snapshot
 from compare import events
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -218,7 +225,7 @@ def run_one(script, prefix, lane, directory, out, timeout, clock="", tests=(), b
     number = len(re.findall(r"^(?:not )?ok \d+", (out / "tap").read_text(errors="replace"), re.M))
     if not recorder.failure and not timed_out and number and len(states) != number + 1:
         recorder.failure = f"{len(states)} states of {number} tests"
-    result = {"exit": status, "timeout": timed_out, "seconds": round(time.time() - start, 1), "failure": recorder.failure,
+    result = {"exit": status, "timeout": timed_out, "limit": timeout, "seconds": round(time.time() - start, 1), "failure": recorder.failure,
               "forced": sorted(tests), "left": left, "fseventsd": [watcher, events.started()]}
     (out / "result.json").write_text(json.dumps(result))
     return result
@@ -230,7 +237,31 @@ def remove(directory):
         shutil.rmtree(directory, ignore_errors=True)
 
 
+@contextlib.contextmanager
+def alone(lane, script):
+    """The directory of a script, for one run at a time. All labels have the same: differences() looks for those of one label in
+    another by names that can contain the path."""
+    directory = WORK / "state/run" / f"{lane}-{script[:-3]}"
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    with open(f"{directory}.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield directory
+
+
+def keep(out, kept):
+    """Moves the runs of a script below another directory of the label."""
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    if not (contents := kept.parents[1] / "contents").is_symlink():
+        contents.symlink_to("../contents")
+    out.rename(kept)
+
+
 def run_script(script, base, lane, timeout):
+    with alone(lane, script) as directory:
+        return run_attempts(script, base, lane, directory, timeout)
+
+
+def run_attempts(script, base, lane, directory, timeout):
     """All runs of a script, again by the rule of events.py. The earlier ones are kept below <label>/repeated."""
     out, repeated, number = base / lane / script[:-3], base / "repeated" / lane, 0
     for old in out, *repeated.glob(f"{script[:-3]}.*"):
@@ -239,30 +270,33 @@ def run_script(script, base, lane, timeout):
     def once():
         nonlocal number
         if number:
-            repeated.mkdir(parents=True, exist_ok=True)
-            if not (contents := repeated.parent / "contents").is_symlink():
-                contents.symlink_to("../contents")
-            out.rename(repeated / f"{out.name}.{number}")
+            keep(out, repeated / f"{out.name}.{number}")
         number += 1
-        found = pairs(script, base, lane, timeout)
+        found = pairs(script, base, lane, directory, timeout)
         results = [json.loads(result.read_text()) for result in out.glob("*/result.json")]
         return found, any(d[-1] in compare.UNEXPLAINED for d in found) or any(r["exit"] or r["failure"] for r in results)
     runs, lost = events.attempts(once, script in events.watching("script"), lambda result: result[1], script)
     (out / "events.json").write_text(json.dumps({"fseventsd": [times for _, times in runs], "lost": lost}))
+    found = compare.differences(out) if lost else runs[-1][0][0]
+    if any(d[-1] == compare.CUT for d in found):
+        (out / "cut").touch()
     (out / "done").touch()
     failures, events.failures[:] = events.failures[:], []
-    return script, compare.differences(out) if lost else runs[-1][0][0], failures
+    return script, found, failures
 
 
-def pairs(script, base, lane, timeout):
-    directory, out = WORK / "state/run" / f"{lane}-{script[:-3]}", base / lane / script[:-3]
+def pairs(script, base, lane, directory, timeout):
+    out = base / lane / script[:-3]
     for number in compare.PAIRS:
         # First ori: usually nothing is left after that.
         order = ("upstream", "ori") if not number else ("ori", "upstream")
         for prefix in order:
             if not number or compare.is_open(compare.differences(out)):
                 run_one(script, base / "programs" / prefix, lane, directory, out / (prefix + number), timeout)
-        if not compare.is_open(compare.differences(out)):
+        found = compare.differences(out)
+        if any(d[-1] == compare.CUT for d in found):
+            return found
+        if not compare.is_open(found):
             break
     # Later than all files of these runs: git gc removes what is older than now.
     begin = int(time.time()) + 5 * timeout
@@ -290,8 +324,19 @@ def main():
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--without", default="", help="programs that neither side shall have, separated by commas")
+    ap.add_argument("--again", action="store_true", help="also scripts that were cut short")
+    ap.add_argument("--part", help="see parts.py")
     ap.add_argument("tests", nargs="*")
     a = ap.parse_args()
+    scripts = sorted(p.name for p in (UP / "t").glob("t[0-9]*.sh"))
+    if a.part:
+        plan = parts.plan(parts.in_scope(UP / "t"), parts.number_of(a.part))
+        if a.tests or a.part not in plan:
+            ap.error(f"the parts are {', '.join(plan)}, without other scripts")
+        if (a.part == "packs-qsort") == (Path(a.upstream).resolve() == (WORK / "upstream-install").resolve()):
+            ap.error("packs-qsort, and only that, needs another --upstream, built with INTERNAL_QSORT=1")
+        scripts, a.label = plan[a.part], f"{a.label}.{a.part}"
+        a.without = a.without or (parts.WITHOUT if a.part == "t1517" else "")
     base = WORK / "state" / a.label
     build = {name: programs.build(prefix) for name, prefix in (("upstream", a.upstream), ("ori", a.ori))}
     build["harness"] = {name: hashlib.sha256((Path(__file__).parent / name).read_bytes()).hexdigest() for name in RECORDING}
@@ -313,10 +358,13 @@ def main():
         for name, prefix in ("upstream", a.upstream), ("ori", a.ori):
             programs.observed(prefix, base / "programs" / name, left_out)
         (base / "build.json").write_text(json.dumps(build, indent=1) + "\n")
-    scripts = sorted(p.name for p in (UP / "t").glob("t[0-9]*.sh"))
     if a.tests:
         first = {s: i for i, g in reversed(list(enumerate(a.tests))) for s in fnmatch.filter(scripts, g.rstrip("*") + "*")}
         scripts = sorted(first, key=lambda s: (first[s], s))
+    for out in [base / a.lane / s[:-3] for s in scripts] if a.again else ():
+        if (out / "cut").exists():
+            earlier = len(list((base / "cut" / a.lane).glob(f"{out.name}.*")))
+            keep(out, base / "cut" / a.lane / f"{out.name}.{earlier + 1}")
     scripts = [s for s in scripts if not (base / a.lane / s[:-3] / "done").exists()]
     with cf.ProcessPoolExecutor(a.jobs, initializer=end_with_parent) as pool:
         futures = [pool.submit(run_script, s, base, a.lane, a.timeout) for s in scripts]

@@ -1,0 +1,10 @@
+git init -q -b main --template= server
+git -C server config maintenance.auto false
+git -C server config uploadpack.allowFilter true
+git -C server config uploadpack.allowAnySHA1InWant true
+export GIT_AUTHOR_DATE='1112911993 -0700' GIT_COMMITTER_DATE='1112911993 -0700'
+mkdir server/bar
+echo xyz >server/foo; seq 1 200 >server/bar/baz; git -C server add -A; git -C server commit -q -m one
+echo xyzz >server/foo; seq 150 400 >server/bar/baz; git -C server add -A; git -C server commit -q -m two
+git clone -q --template= --filter=blob:limit=0 "file://$PWD/server" client
+git -C client config maintenance.auto false

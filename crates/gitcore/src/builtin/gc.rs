@@ -14,7 +14,7 @@ use crate::config::{
     CONFIG_NOTHING_SET, ConfigSet, ValuePattern, git_config_bool, git_global_config, repo_config, repo_config_set,
     repo_config_set_multivar_in_file_gently,
 };
-use crate::cstdlib::strtoumax;
+use crate::cstdlib::{StrCase, strtoumax};
 use crate::date::{parse_expiry_date, time_now};
 use crate::dir::read_dir;
 use crate::environment::git_default_config;
@@ -184,10 +184,10 @@ enum SchedulePriority {
 }
 
 fn parse_schedule(value: &[u8]) -> SchedulePriority {
-    match value.to_ascii_lowercase().as_slice() {
-        b"hourly" => SchedulePriority::Hourly,
-        b"daily" => SchedulePriority::Daily,
-        b"weekly" => SchedulePriority::Weekly,
+    match value {
+        v if v.strcaseeq(b"hourly") => SchedulePriority::Hourly,
+        v if v.strcaseeq(b"daily") => SchedulePriority::Daily,
+        v if v.strcaseeq(b"weekly") => SchedulePriority::Weekly,
         _ => SchedulePriority::None,
     }
 }
@@ -289,12 +289,17 @@ fn rerere_gc_condition(r: &'static Repository, _cfg: &GcConfig) -> bool {
     }
 }
 
-/// `fscanf(fp, "%ju %256s", ...)`: reads a process id and a host name.
+/// macOS does not define HOST_NAME_MAX, which leaves the default of
+/// git-compat-util.h.
+const HOST_NAME_MAX: usize = if cfg!(target_os = "linux") { 64 } else { 256 };
+
+/// `fscanf(fp, "%ju %<HOST_NAME_MAX>s", ...)`: reads a process id and a host
+/// name.
 fn scan_pidfile(contents: &[u8]) -> Option<(u64, Vec<u8>)> {
     let (pid, len) = strtoumax(contents);
     let is_space = |c: &u8| matches!(c, b' ' | b'\t'..=b'\r');
     let host = contents[len..].split(is_space).find(|word| !word.is_empty())?;
-    (len != 0).then(|| (pid, until_nul(&host[..host.len().min(256)]).to_vec()))
+    (len != 0).then(|| (pid, until_nul(&host[..host.len().min(HOST_NAME_MAX)]).to_vec()))
 }
 
 /// Returns the host name and process that are running the gc if it is locked.
@@ -1037,10 +1042,10 @@ const GEOMETRIC_STRATEGY: MaintenanceStrategy = &[
 ];
 
 fn parse_maintenance_strategy(name: &[u8]) -> MaintenanceStrategy {
-    match name.to_ascii_lowercase().as_slice() {
-        b"incremental" => INCREMENTAL_STRATEGY,
-        b"gc" => GC_STRATEGY,
-        b"geometric" => GEOMETRIC_STRATEGY,
+    match name {
+        v if v.strcaseeq(b"incremental") => INCREMENTAL_STRATEGY,
+        v if v.strcaseeq(b"gc") => GC_STRATEGY,
+        v if v.strcaseeq(b"geometric") => GEOMETRIC_STRATEGY,
         _ => die!("unknown maintenance strategy: '{}'", b(name)),
     }
 }
@@ -1107,7 +1112,7 @@ fn initialize_task_config(
 fn opt_task<'a>(selected_tasks: &'a RefCell<Vec<(Vec<u8>, &'static MaintenanceTask)>>, help: &'a str) -> Opt<'a> {
     opt_callback(0, "task", "task", help, |_, arg, _| {
         let arg = arg.unwrap_or_default();
-        let Some(task) = TASKS.iter().find(|task| task.name.as_bytes().eq_ignore_ascii_case(arg)) else {
+        let Some(task) = TASKS.iter().find(|task| task.name.as_bytes().strcaseeq(arg)) else {
             error!("'{}' is not a valid task", b(arg));
             return 1;
         };
@@ -1291,4 +1296,18 @@ pub fn cmd_maintenance(mut args: Args, prefix: Prefix, _repo: Option<&'static Re
     parse_options(&mut args, prefix, &options, &["git maintenance <subcommand> [<options>]"], 0);
     let subcommand = subcommand.get().unwrap_or_else(|| BUG!("parse_options() needs a subcommand"));
     subcommand(args, prefix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The width is HOST_NAME_MAX, which the C library may not define.
+    #[test]
+    fn long_host_names_in_gc_pid() {
+        let host = "h".repeat(300);
+        let width = if cfg!(target_os = "linux") { 64 } else { 256 };
+        assert_eq!(scan_pidfile(format!("12 {host}").as_bytes()), Some((12, host.as_bytes()[..width].to_vec())));
+        assert_eq!(scan_pidfile(b"12 a b"), Some((12, b"a".to_vec())));
+    }
 }
