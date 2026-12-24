@@ -744,6 +744,7 @@ def rules(_):
     checked = lambda *sizes: [entry(oid, path, "file", size) for (oid, path, _), size in zip(marked, sizes)]
     bug = ["START", "init handshake complete", "IN: clean a 57 [OK] -- OUT: 57 . [OK]", "STOP"]
     delay = "test-tool rot13-filter --log=bug.log clean smudge delay"
+    packed = [f"{H} commit 200 130 12", f"{G} blob   7 16 142", "non delta: 2 objects", "x.pack: ok"]
     deepest = "tree /deep/deeper1/deepest "
     parts = ("region_enter", "", 1, "index", '"label":"do_write_index","msg":"/t/sparse-index/.git/index.lock"'), ("region_enter", "", 2, "cache_tree", '"label":"write"'), \
         ("region_leave", '"t_rel":"<time>",', 2, "cache_tree", '"label":"write"'), ("data", '"t_abs":"<time>","t_rel":"<time>",', 2, "index", '"key":"write/version","value":"3"'), \
@@ -770,6 +771,18 @@ def rules(_):
                                         ("t0001-x", "git --man-path", "share/man"))),
         ("t0021-x", "stdout", "git commit -m one", [" 9 files changed, 8 insertions(+)"], [" 9 files changed, 9 insertions(+)"],
          [([" 9 files changed, 7 insertions(+)"],), ([],), ([" 8 files changed, 9 insertions(+)"],), ([" 9 files changed, 9 insertions(+)", "x"],), ("where", "git commit -m two"), ("t0022-x",)]),
+        *((t, *rest) for t in ("t5326-x", "t5327-x") for rest in [
+            ("layout", ".git/objects/pack/multi-pack-index-{}.bitmap", ["1"], ["2"], [("t5310-x",), ("where", ".git/objects/pack/pack-{}.bitmap")]),
+            ("layout", "partial-clone.git/objects/pack/pack-{}.pack", ["1"], ["2"], [("where", ".git/objects/pack/pack-{}.pack")]),
+            ("state", "partial-clone.git/have", packed, [packed[3], f"{G} blob   7 21 90 1 {H}", packed[0], "non delta: 1 object", "chain length = 1: 1 object"],
+             [([packed[0], *packed[2:]],), ([packed[0], packed[1].replace("blob", "tree"), *packed[2:]],), ([packed[0], packed[1].replace(" 7 ", " 8 "), *packed[2:]],),
+              ([*packed, "error: x"],), ([*packed[:3], "x.pack: bad"],), ("where", "have")]),
+            ("stdout", "git clone --no-local --bare . clone.git > sh -c git-upload-pack x", ["1"], ["2"], [("where", "git fetch . > sh -c git-upload-pack x")]),
+            ("stdin", "git clone --no-local --bare . clone.git > git index-pack --stdin x", ["1"], ["2"], [("where", "git fetch . > git index-pack --stdin x")]),
+            ("started", f"git verify-pack -v objects/pack/pack-{H}.pack", ["-"], ["started"], [("where", "git verify-pack -v x")])]),
+        ("t5326-x", "state", "actual", ["a", "b"], ["b", "a"], [(["a"],), (["b", "a", "a"],), (["b", "c"],), ("where", "expect")]),
+        ("t5326-x", "stdout", "git rev-list --objects --use-bitmap-index second", ["a", "b"], ["b", "a"], [(["a"],), (["b", "c"],), ("where", "git rev-list --objects second")]),
+        ("t5326-x", "state", f".git/objects/pack/pack-{H}.bitmap.bak", ["-"], ["x"], [("where", f".git/objects/pack/pack-{H}.bitmap"), ("t5310-x",)]),
         # Two rules for lines of one file
         ("t0021-x", "state", ".git/index", [*checked(46, 0), written(57)], [*checked(0, 100), written(0)],
          [([*checked(0, 100), written(5)],), ([*checked(5, 100), written(0)],), ([checked(0)[0], written(0)],), ([*checked(0, 100), written(0), "x"],)]),

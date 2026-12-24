@@ -547,8 +547,19 @@ def bodies(lines):
     return out
 
 
+def listed(lines):
+    """The output of git verify-pack -v without order, deltas, places and packed sizes: objects with type and size."""
+    out = []
+    for line in lines:
+        if m := re.match(r"([0-9a-f]{40,64} (?:commit|tree|blob|tag) +\d+) \d+ \d+(?: \d+ [0-9a-f]{40,64})?$", line):
+            out.append(m[1])
+        elif not re.fullmatch(r"(non delta|chain length = \d+): \d+ objects?", line):
+            out.append(line)
+    return sorted(out)
+
+
 # Rules whose third field is one of these names apply if both sides are the same in that form.
-FORMS = {"signatures": signatures, "bodies": bodies}
+FORMS = {"signatures": signatures, "bodies": bodies, "listed": listed}
 
 
 OBJECT = re.compile(r"(?:.*/)?objects/[0-9a-f]{2}/(?:[0-9a-f]{38}|[0-9a-f]{62})?$")
