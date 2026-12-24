@@ -1,0 +1,66 @@
+# Every loop over a directory in C, compared with ori: whether the work is done inside the loop or afterwards, when the
+# loop ends early, when the directory is closed, what happens to errno, and entries that come and go meanwhile.
+# Loops that go through a helper with a callback are listed in addition to the helper.
+# In ori the loops use crate::dir::read_dir(), an iterator over readdir() that closes the directory when it is dropped.
+# C file	C function	what is done in the loop	Rust file (below crates/gitcore/src) and function	result
+builtin/clean.c	remove_dirs	removal of each entry, recursion	builtin/clean.rs remove	same
+builtin/clone.c	copy_or_link_directory	dir_iterator; link or copy of each entry	builtin/clone.rs copy_or_link_directory	same
+builtin/count-objects.c	cmd_count_objects	for_each_loose_file_in_source; lstat of each file	builtin/count_objects.rs cmd_count_objects	same
+builtin/gc.c	worktree_prune_condition	ends at the limit	builtin/gc.rs worktree_prune_condition	same
+builtin/gc.c	loose_object_auto_condition	for_each_loose_file_in_source; ends at the limit	builtin/gc.rs loose_object_auto_condition	same
+builtin/gc.c	pack_loose (twice)	for_each_loose_file_in_source; ends at the first object, and at the limit; written to a pipe at once	builtin/gc.rs pack_loose	same
+builtin/mailsplit.c	populate_maildir_list	collected and sorted in C too	builtin/mailsplit.rs maildir_list	same
+builtin/pack-objects.c	add_unreachable_loose_objects	for_each_loose_file_in_source; objects are read at once	builtin/pack_objects/enumerate.rs add_unreachable_loose_objects	same
+builtin/prune.c	remove_temporary_files	removal of each entry	builtin/prune.rs remove_temporary_files	same
+builtin/prune.c	cmd_prune	for_each_loose_file_in_source; removal of each file	builtin/prune.rs cmd_prune	same
+builtin/sparse-checkout.c	list_every_file_in_dir	for_each_file_in_dir; output	builtin/sparse_checkout.rs clean	same
+builtin/submodule--helper.c	module_migrate	configuration and rename for each entry	builtin/submodule_helper.rs module_migrate	same
+builtin/submodule--helper.c	dir_contains_only_dotgit	ends at the second entry	builtin/submodule_helper.rs dir_contains_only_dotgit	same
+builtin/worktree.c	prune_worktrees	removal of each entry; those kept are collected in C too	builtin/worktree.rs prune_worktrees	same
+commit-graph.c	expire_commit_graphs	stat and removal of each file	commit_graph.rs expire_commit_graphs	same
+compat/fsmonitor/fsm-listen-linux.c	register_inotify	a watch for each directory, recursion	fsm_listen_linux.rs register_inotify	same
+compat/fsmonitor/fsm-path-utils-darwin.c	fsmonitor__get_alias	ends at the first match	fsmonitor_path_utils.rs get_alias	same
+compat/precompose_utf8.c	precompose_utf8_readdir	on macOS readdir() itself is this function: names of every directory are precomposed; errno is kept	dir.rs Dir::next	fixed: was done only in diagnose.rs, for_each_file_in_dir, CachedDir and remove_dir_recurse
+contrib/*, t/*		the loops there are not part of the port		not ported
+diagnose.c	dir_file_stats	for_each_file_in_pack_dir; stat of each file	diagnose.rs dir_file_stats	same
+diagnose.c	count_files		diagnose.rs count_files	same
+diagnose.c	loose_objs_stats	the path for lstat() of an entry without a type is that of the last directory counted	diagnose.rs loose_objs_stats	fixed: was the right path
+diagnose.c	add_directory_to_archiver	ends at the first error, recursion	diagnose.rs add_directory_to_archiver	same
+diff-no-index.c	read_directory_contents	collected and sorted in C too	diff_no_index.rs read_directory_contents	same
+dir-iterator.c	next_directory_entry	one entry for each call; the directory stays open	dir_iterator.rs advance	same
+dir-iterator.c	next_directory_entry, DIR_ITERATOR_SORTED	collected and sorted in C too	dir_iterator.rs push_level	same
+dir.c	for_each_file_in_dir	ends at the first nonzero result, recursion	dir.rs for_each_file_in_dir	same
+dir.c	open_cached_dir, read_cached_dir	one entry for each call; the directory stays open	dir.rs CachedDir	same
+dir.c	is_empty_dir	ends at the first entry	dir.rs is_empty_dir	same
+dir.c	remove_dir_recurse	lstat and removal of each entry, recursion	dir.rs remove_dir_recurse	same
+entry.c	remove_subtree	lstat and removal of each entry, recursion	entry.rs remove_subtree	same
+help.c	list_commands_in_dir	a check of each file	help.rs list_commands_in_dir	same
+midx-write.c	write_midx_internal	for_each_file_in_pack_dir; packs are opened at once	midx_write.rs write_midx_with_context	same
+midx.c	clear_midx_files_ext	for_each_file_in_pack_dir; removal of each file	midx.rs clear_midx_files_ext	same
+midx.c	clear_incremental_midx_files_ext	for_each_file_in_pack_subdir; removal of each file	midx.rs clear_incremental_midx_files_ext	same
+notes-merge.c	notes_merge_commit	objects are written at once; closed after the commit was created	notes_merge.rs commit	fixed: was closed before the commit
+object-file.c	for_each_file_in_obj_subdir	ends at the first nonzero result; closed before the callback for the directory	object_file.rs for_each_file_in_obj_subdir	same
+object-file.c	for_each_loose_file_in_source	256 of the above; ends at the first nonzero result	object_file.rs for_each_loose_file_in_source	same
+odb/source-loose.c	odb_source_loose_cache	for_each_file_in_obj_subdir; fills a table	odb/source_loose.rs load_cache	same
+odb/source-loose.c	odb_source_loose_for_each_object	for_each_loose_file_in_source	odb/source_loose.rs for_each_object	same
+odb/source-loose.c	odb_source_loose_count_objects	counts	odb/source_loose.rs count_objects	same
+odb/source-loose.c	odb_source_loose_fsck	for_each_loose_file_in_source; objects are read at once	odb/source_loose.rs fsck	same
+odb/source-packed.c	prepare_packed_git_one	for_each_file_in_pack_dir; packs are added at once, garbage is collected in C too	odb/source_packed.rs prepare_packed_git_one	same
+packfile.c	for_each_file_in_pack_subdir		packfile.rs for_each_file_in_pack_subdir	fixed: restored errno if it was 0 afterwards
+prune-packed.c	prune_packed_objects	for_each_loose_file_in_source; removal of each file	prune_packed.rs prune_packed_objects	same
+read-cache.c	clean_shared_index_files	stat and removal of each file	read_cache/disk.rs clean_shared_index_files	same
+refs.c	move_files	rename of each entry; ends at the first error; errno of readdir()	refs.rs move_files	same
+refs/files-backend.c	loose_fill_ref_dir	each reference is read at once; closed before the per-worktree entries are added	refs/files_backend.rs fill_ref_dir	fixed: was collected first
+refs/files-backend.c	for_each_root_ref	ends at the first nonzero result of the callback, which reads or removes the file	refs/files_backend.rs for_each_root_ref	fixed: was collected first
+refs/files-backend.c	files_reflog_iterator_advance	dir_iterator, sorted	refs/files_backend.rs FilesReflogIterator	same
+refs/files-backend.c	files_fsck_refs_dir	dir_iterator	refs/files_backend.rs fsck_refs_dir	same
+reftable/stack.c	reftable_stack_clean_locked	removal of each stale table	reftable/stack.rs clean_locked	fixed: was std::fs::read_dir, without precomposed names
+rerere.c	scan_rerere_dir		rerere.rs scan_rerere_dir	same
+rerere.c	rerere_gc_needed	ends at the first match	rerere.rs rerere_gc_needed	same
+rerere.c	rerere_gc	files are removed at once, the directories are collected in C too	rerere.rs rerere_gc	same
+setup.c	copy_templates_1, copy_templates	copy of each entry, recursion	setup.rs copy_templates_1, copy_templates	same
+submodule.c	check_casefolding_conflict	ends at the first match	submodule.rs check_casefolding_conflict	same
+tmp-objdir.c	read_dir_paths	collected and sorted in C too	tmp_objdir.rs migrate_paths	same
+trace2/tr2_dst.c	tr2_dst_too_many_files	ends at the limit; counts "." and ".."	trace2/tr2_dst.rs too_many_files (std::fs::read_dir)	same
+worktree.c	get_worktrees_internal	the files of each entry are read at once	worktree.rs get_worktrees_internal	same
+worktree.c	submodule_uses_worktrees	ends at the first entry	worktree.rs submodule_uses_worktrees	same
