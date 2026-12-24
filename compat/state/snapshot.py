@@ -650,6 +650,9 @@ class Snapshots:
             try:
                 with os.scandir(os.path.join(self.root, directory)) as entries:
                     names = [e.name for e in entries]
+            except FileNotFoundError:
+                found.pop(directory, None)
+                continue
             except OSError as e:
                 found[directory + "/?"] = e.strerror
                 continue
@@ -665,9 +668,11 @@ class Snapshots:
         return found
 
     def contents(self, path, st):
-        """(kind, normal form or None, bytes)"""
+        """(kind, normal form or None, bytes); FileNotFoundError if a process in the background has removed it."""
         try:
             data = Path(self.root, path).read_bytes()
+        except FileNotFoundError:
+            raise
         except OSError as e:
             return "unreadable", None, e.strerror.encode()
         loose = LOOSE.search(path)
@@ -737,7 +742,10 @@ class Snapshots:
                 self.packs[m[1]] = self.cache[key][0]
             elif m := SHARED.match(base):
                 if key not in self.cache:
-                    self.cache[key] = digest(self.contents(path, st)[1] or b"")
+                    try:
+                        self.cache[key] = digest(self.contents(path, st)[1] or b"")
+                    except FileNotFoundError:
+                        continue
                 self.shared[m[1]] = "{" + self.cache[key][:16] + "}"
         self.names.add(shown)
         return shown
@@ -778,13 +786,19 @@ class Snapshots:
                 for shown in self.fanout(path, found):
                     new[shown + "/"] = f"dir {mode:o}"
             elif kind == stat.S_IFLNK:
-                new[path] = "link " + os.readlink(os.path.join(self.root, path))
+                try:
+                    new[path] = "link " + os.readlink(os.path.join(self.root, path))
+                except FileNotFoundError:
+                    continue
             elif kind != stat.S_IFREG:
                 new[path] = f"special {kind:o} {mode:o}"
             else:
                 key = path, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
                 if key not in self.cache:
-                    self.cache[key] = self.file(path, st)
+                    try:
+                        self.cache[key] = self.file(path, st)
+                    except FileNotFoundError:
+                        continue
                 name, line, raw = self.cache[key]
                 if TEMPORARY.match(path):
                     name = f"{path[:-6]}{{{line.split()[1][:16]}}}"
@@ -823,7 +837,7 @@ class Snapshots:
                     part, text, whole = self.contents(directory + name, None)
                     names.append(TABLE.sub(lambda m: m[1] + "{" + digest(text or whole)[:16] + "}.ref", name))
                 except OSError:
-                    names.append(name)
+                    names.append(TABLE.sub(r"\1{missing}.ref", name))
             normal = "\n".join(names).encode()
         elif base == "multi-pack-index-chain":
             normal, raw = str(data.count(b"\n")).encode(), digest(data)
