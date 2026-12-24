@@ -974,6 +974,7 @@ def rules(_):
     marked = [("1b76360d2432b69f970d2ce5cd6f0772e85f8f22", "name  with 'sq' and $x", 46), ("351f4ba825db77a6a48f03bd3652b8660539c8d9", "test.i", 100)]
     checked = lambda *sizes: [entry(oid, path, "file", size) for (oid, path, _), size in zip(marked, sizes)]
     bug = ["START", "init handshake complete", "IN: clean a 57 [OK] -- OUT: 57 . [OK]", "STOP"]
+    ed = "0b968294884af115eb5a1b941b3dabd48470c3bb"
     packed3 = [[f"{oid} commit 217", f"{oid} tree 69", f"{oid} blob 6"] for oid in (H, G)]
     delay = "test-tool rot13-filter --log=bug.log clean smudge delay"
     packed = [f"{H} commit 200 130 12", f"{G} blob   7 16 142", "non delta: 2 objects", "x.pack: ok", f"objects/pack/pack-{H}.pack: ok"]
@@ -1035,6 +1036,9 @@ def rules(_):
         ("t5319-x", "started", f"git repack -d > git multi-pack-index write --preferred-pack=pack-{H}.pack x", ["-"], ["started"],
          [("t5310-x",), ("where", "git repack -d > git multi-pack-index write x")]),
         ("t5319-x", "stderr", "git rev-list --test-bitmap HEAD", ["a", f"Located via pack '{H}'."], ["a", f"Located via pack '{G}'."], [(["b", f"Located via pack '{G}'."],), (["a"],)]),
+        ("t5319-x", "state", ".git/index", [entry(ed, "file_101", "file", 8196), "x"], [entry(ed, "file_101", "file-ctime-mtime", 8196), "x"], [
+            ([entry(ed, "file_102", "file-ctime-mtime", 8196), "x"],), ([entry(ed, "file_101", "file-ctime-mtime", 8197), "x"],), ([entry(ed, "file_101", "file-ctime-mtime-ino", 8196), "x"],),
+            ([entry(H, "file_101", "file-ctime-mtime", 8196), "x"],), ([entry(ed, "file_101", "file-ctime-mtime", 8196), "y"],), ("t5318-x",), ("where", "x/.git/index")]),
         ("t5319-x", "state", "actual", ["a", f"test-64-{H}.idx"], ["a", f"test-64-{G}.idx"], [(["a", f"test-65-{G}.idx"],), (["a"],)]),
         ("t5319-x", "state", f"objects64/pack/test-64-{H}.idx", ["-"], ["x"], [("where", f"objects64/pack/test-65-{H}.idx")]),
         ("t5319-x", "state", "objects64/pack/multi-pack-index", [f"{I} test-64-{H}"], [f"{I} test-64-{G}"], [([f"{I} test-65-{G}"],), (["checksum WRONG", f"{I} test-64-{G}"],)]),
