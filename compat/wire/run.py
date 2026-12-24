@@ -143,6 +143,8 @@ def make_layout(name, top, ori, up):
     # not a builtin (daemon, http-backend) is started from the exec path, and would be the wrapper again.
     for copy in real, d / "ori-server":
         subprocess.run(["cp", "-Rpc" if sys.platform == "darwin" else "-Rp", str(ori), str(copy)], check=True)
+        # An install may be protected against changes; the wrappers only go to the copy.
+        subprocess.run(["chmod", "-R", "u+w", str(copy)], check=True)
     upstream = f'exec "{up}/bin-wrappers/git"'
     # The client's environment must not reach the servers of the other side.
     own = f'unset GIT_EXEC_PATH; exec "{d}/ori-server/bin/git"'
