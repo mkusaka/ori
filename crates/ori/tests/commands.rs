@@ -1019,3 +1019,29 @@ fn case_in_locales() {
         }
     }
 }
+
+/// "revert" of the interactive mode does not detect renames, although git commit turns that on for other diffs: the new
+/// file with the former content of a rewritten one is removed from the index and does not get into the commit.
+#[test]
+fn interactive_revert_does_not_detect_renames() {
+    let Some(pair) = Pair::new("interactive-revert") else { return };
+    let env = [
+        ("GIT_AUTHOR_NAME", "A"),
+        ("GIT_AUTHOR_EMAIL", "a@example.com"),
+        ("GIT_AUTHOR_DATE", "1112911993 -0700"),
+        ("GIT_COMMITTER_NAME", "C"),
+        ("GIT_COMMITTER_EMAIL", "c@example.com"),
+        ("GIT_COMMITTER_DATE", "1112911993 -0700"),
+    ];
+    let lines = |range: std::ops::Range<u32>| range.map(|n| format!("{n}\n")).collect::<String>();
+    pair.file("old", lines(1..300), 0o644);
+    pair.upstream_git(&["add", "old"]);
+    pair.compare_env(&["commit", "-q", "-m", "one"], &env, "");
+
+    pair.file("old", lines(1000..1400), 0o644);
+    pair.file("new", lines(1..300), 0o644);
+    pair.upstream_git(&["add", "old", "new"]);
+    let args = ["commit", "-q", "--interactive", "--allow-empty", "-m", "two"];
+    pair.compare_env(&args, &env, "revert\n*\n\nquit\n");
+    assert_eq!(pair.compare(&["ls-tree", "--name-only", "HEAD"], ""), "old\n");
+}
