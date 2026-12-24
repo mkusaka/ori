@@ -246,6 +246,13 @@ def signals(args, scratch):
         a, b = {f"{a}: git x": 1}, {f"{b}: git x": 1}
         found = module.without_mark(a, False) == module.without_mark(b, False), module.without_mark(a) != module.without_mark(b)
         yield found == (equal, apart), f"signals: {title}", f"no difference: {found[0]}, statuses differ: {found[1]}"
+    # The place that a program was built for, in what it says about its processes.
+    built, installed = module.WORK / "upstream", module.WORK / "ori-install"
+    for title, text, prefix, equal in (
+            ("the place of upstream", f"{built}-install/etc/gitconfig", built, True), ("the place of upstream from ori", f"{built}-install/etc/gitconfig", installed, False),
+            ("another place beside upstream", f"{built}-other/etc/gitconfig", built, False)):
+        found = module.clean(text, prefix, Path("/nowhere")) == module.clean(f"{installed}/etc/gitconfig", installed, Path("/nowhere"))
+        yield found == equal, f"signals: processes: {title}", f"no difference: {found}"
     cases = {
         "SIGPIPE without a pipe": ("git version --build-options; echo end", 13, "unexpected", ""),
         "SIGPIPE before a pipe of another command": ("git version --build-options; echo end | cat", 13, "unexpected", ""),

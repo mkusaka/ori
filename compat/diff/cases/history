@@ -294,7 +294,7 @@ git shortlog side..HEAD -- dir
 git log | git shortlog
 git log --pretty=fuller | git shortlog -c -s
 git log --pretty=raw | git shortlog -n
-git log | git shortlog --group=trailer:x
+git log | { git shortlog --group=trailer:x; s=$?; cat >/dev/null; exit $s; }
 git shortlog --bogus
 # format-patch
 git format-patch -1 && cat 0001-*

@@ -122,7 +122,7 @@ GIT_SEQUENCE_EDITOR=./set TODO='pick clean\ndrop clean~1\npick clean~2\n' git re
 GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nexec echo run; git log -1 --format=%%s\npick clean\n' git rebase -i base clean; git log --format='%h %s'
 GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nexec false\npick clean\n' git rebase -i base clean; echo "= $?"; git status; git rebase --continue; git log --format='%h %s'
 GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nexec echo d >>one; false\npick clean\n' git rebase -i base clean; git status -s; git rebase --abort; git status -s
-GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nexec echo d >>one\npick clean\n' git rebase -i base clean; git status -s
+GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nexec sleep 0.1; echo d >>one\npick clean\n' git rebase -i base clean; git status -s
 GIT_SEQUENCE_EDITOR=./set TODO='label onto\npick clean~2\nlabel a\nreset onto\npick side\nmerge -C withmerge~1 a # x\nmerge a # nothing\n' git rebase -i base clean; git log --graph --format='%h %s%d'; git for-each-ref refs/rewritten
 GIT_SEQUENCE_EDITOR=./set TODO='label onto\npick clean~2\nlabel a\nreset onto\npick side\nmerge -c withmerge~1 a # x\nmerge a side # none\n' EDITOR=./edit git rebase -i base clean; git log --graph --format='%h %s%d'
 GIT_SEQUENCE_EDITOR=./set TODO='reset missing\n' git rebase -i base clean; git status; git rebase --abort

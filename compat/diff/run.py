@@ -468,14 +468,18 @@ def nonces(line, directories):
 
 
 # Those of mkstemps() and of File::Temp in git-send-email, with the text before them.
-RANDOM = accepting(r"(\.git_(?:signing_buffer|signing_key|vtag|cron_edit)_tmp|/schedule_[a-z]+_|/sharedindex_)([A-Za-z0-9]{6})\b"
+RANDOM = accepting(r"(\.git_(?:signing_buffer|signing_key|vtag|cron_edit)_tmp|/schedule_[a-z]+_|/sharedindex_|/ref_migration\.)([A-Za-z0-9]{6})\b"
                    r"|(\.gitsendemail\.header\.)(\w{6})\b|((?<='format-patch', '-o', ')[^']*/)(\w{10})(?=')", re.A)
 
 
 def clean(value, prefix, root, names=None):
     """Without what is another name or number in every run. `names` gets the random names."""
     # Upstream runs in its build directory, where the programs are not in a directory of their own.
-    value = str(value).replace(f"{prefix}/libexec/git-core/", "<prefix>/").replace(str(prefix), "<prefix>").replace(str(root), "<root>")
+    value = str(value)
+    if prefix == WORK / "upstream":
+        # It runs where it was built, but was built for this place.
+        value = value.replace(f"{WORK / 'upstream-install'}/", f"{prefix}/")
+    value = value.replace(f"{prefix}/libexec/git-core/", "<prefix>/").replace(str(prefix), "<prefix>").replace(str(root), "<root>")
     if names is not None:
         names.update(name[name.lastindex] for name in RANDOM.finditer(value))
     value = RANDOM.sub(lambda name: name[name.lastindex - 1] + "X" * len(name[name.lastindex]), value)
@@ -604,13 +608,15 @@ def processes(trace, prefix, root):
             scripted = True
         else:
             found[cleaned(name) + "".join("\n      " + l for l in lines)] += 1
+    commands = (trace / "commands").read_text(errors="replace").splitlines() if (trace / "commands").exists() else []
+    # Also where the line sends the events somewhere else.
+    scripted |= any(SCRIPTS.fullmatch(word[1]) for word in map(re.compile(r"trace: run_command: (\S+)").match, commands) if word)
     if scripted:
         # git-sh-setup and git-sh-i18n
         return collections.Counter({p: n for p, n in found.items() if not SETUP.match(p)}), sids
-    if (trace / "commands").exists():
-        for line in (trace / "commands").read_text(errors="replace").splitlines():
-            if line.startswith("trace: run_command:"):
-                found[cleaned(nonces(line, directories))] += 1
+    for line in commands:
+        if line.startswith("trace: run_command:"):
+            found[cleaned(nonces(line, directories))] += 1
     for name in names:
         # The same in all places, and another one where it was.
         places = sorted(clean(text, prefix, root) for text in raw if name in text)

@@ -245,4 +245,4 @@ git index-pack --stdin <part.pack; echo junk | git pack-redundant --i-still-use-
 git pack-redundant --i-still-use-this short </dev/null
 git pack-redundant --i-still-use-this 0123456789012345678901234567890123456789 </dev/null
 git index-pack --stdin <part.pack; git pack-redundant --i-still-use-this $(basename .git/objects/pack/*.pack) </dev/null
-cd bare.git; echo ../../.git/objects >objects/info/alternates; ~/up -C .. repack -q; git index-pack --stdin <../part.pack; git index-pack --stdin <../full.pack; git pack-redundant --i-still-use-this --all --alt-odb --verbose </dev/null
+cd bare.git; echo ../../.git/objects >objects/info/alternates; ~/up -C .. repack -q; git index-pack --stdin <../part.pack; touch -t 200001010000 objects/pack/*; git index-pack --stdin <../full.pack; git pack-redundant --i-still-use-this --all --alt-odb --verbose </dev/null
