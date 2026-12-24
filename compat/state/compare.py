@@ -492,7 +492,7 @@ def differences(out):
             more = threads if number not in SAME and len(twins) == 4 and gone(key, a, b) else []
             matching = [r for r in (*rules, *more) if (re.fullmatch(r[1], kind) if r[1] != "*" else has_text)
                         and re.fullmatch(r[2], plain(where), re.S)]
-            lines, rule = by_rules(matching, *(text(v, store).splitlines() if has_text else [] for v in (a, b)))
+            lines, rule = by_rules(matching, *(text(v, store).splitlines() if has_text else [str(v)] for v in (a, b)))
             rest = without(lines, a, store), without(lines, b, store)
             only = shape((key, a, b), store)
 
@@ -744,8 +744,10 @@ def text(value, store):
         head, value = f"{m[1]} {m[3]}\n", store.get(m[2])
     if not isinstance(value, bytes):
         return str(value)
-    found = packets(value) if value else None
-    return head + (readable(value, head.startswith("file ")) if found is None else found)
+    # What git remote-http answers before it hands the connection over
+    helper = re.match(rb"stateless-connect\n(?:[a-z-]*\n)+(?=[0-9a-f]{4})|", value)[0]
+    found = packets(value[len(helper):]) if value else None
+    return head + (readable(value, head.startswith("file ")) if found is None else helper.decode() + found)
 
 
 def show(difference, store, verbose):

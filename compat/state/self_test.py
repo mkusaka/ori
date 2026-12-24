@@ -516,6 +516,8 @@ def texts(_):
         ([["", "", "", "order", "proven", ""]], (["x", "y"], ["y"])),
         *(([["", "", "", r"order but q \d", "proven", ""]], (["x", "q 1", "y"], right)) for right in (["y", "x", "q 2", "q 3"], ["y", "q 1"], ["x", "y", "q"]))]]
     check("applies rules only to what they name", results == ["environment", "proven", "", "", "", "proven", "", "proven", "", ""], str(results))
+    codes = [compare.by_rules([["", "", "", "0|141", "proven", ""]], [x], [y])[1] for x, y in (("0", "141"), ("0", "128"), ("signal 13", "0"))]
+    check("explains only the statuses that a rule names", codes == ["proven", "", ""], str(codes))
     check("explains only lines that come and go in upstream", compare.explained(["a", "b", "c"], ["a"], ["a", "c"])
           and not compare.explained(["a", "b"], ["a"], ["b"]) and not compare.explained(["a", "b"], ["a"], ["a", "b", "b"])
           and not compare.explained(["a", "b"], ["a"], ["a", "b", "d"]))
@@ -538,6 +540,10 @@ def texts(_):
                 (("fetch", 3), ("fetch", 1), ("upload-pack", 2))])
     a, b, c = (compare.text(lines.encode(), None) for lines in (a, b, c))
     check("ignores the order of packets only between two programs", a == b != c, a + b + c)
+    a, b, c, d = (compare.text(b"stateless-connect\n" + v, None) for v in (
+        b"push\n\nok\n\n0008ACK\n00000008\x01abc0000", b"push\n\nok\n\n0008ACK\n00000006\x01a0007\x01bc0000",
+        b"push\n\nok\n\n0008ACK\n00000008\x01abd0000", b"fetch\n\nok\n\n0008ACK\n00000008\x01abc0000"))
+    check("shows packets after the answers of a remote helper, and these", a == b and a not in (c, d), a + b + c + d)
     head, piece = "<= Recv header: Date: Thu, 24 Dec 2026 04:{}:58 GMT\n== Info: Found bundle for host: 0x{} [serially]\n", "{} data, {:010} bytes (0x{:08x})\n{}"
     data = lambda *parts, way="<= Recv", at="": "".join(at + line + "\n" for part in parts for line in piece.format(
         way, len(part), len(part), "\n".join(f"{way} data: {part[i:i + 60]}" for i in range(0, len(part), 60))).splitlines())
