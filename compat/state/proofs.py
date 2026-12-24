@@ -247,7 +247,7 @@ def preferred(git, _):
     """t5326, bitmaps of a multi-pack-index: git multi-pack-index write prefers the pack with the oldest time in seconds,
     and of several the first in the order of the directory. The bitmap has the objects of that pack first."""
     t = Trash(git)
-    t.sh("git init -q; git config maintenance.auto false; for i in 1 2 3; do echo $i >f; git add f; git commit -q -m $i; git repack -q; done")
+    t.sh("export GIT_AUTHOR_DATE=@1112354055 GIT_COMMITTER_DATE=@1112354055; git init -q; git config maintenance.auto false; for i in 1 2 3; do echo $i >f; git add f; git commit -q -m $i; git repack -q; done")
     directory, now = t.path / ".git/objects/pack", int(time.time()) - 9
     packs = sorted(directory.glob("*.pack"))
     for name, oldest in ("all in the same second", None), *((f"pack {n} one second older", pack) for n, pack in enumerate(packs, 1)):
