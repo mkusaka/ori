@@ -385,8 +385,10 @@ def shell(first, script, root, variables, cases=HERE / "cases", together=False, 
 TIMEOUT, WAIT = 600, 30
 ALARM = -signal.SIGALRM, 128 + signal.SIGALRM
 ALARM_TRACED = accepting(rf"\n +(signal {signal.SIGALRM:d}|child_exit {ALARM[1]})$", re.M)
-SIGPIPE = "0|", f"{128 + signal.SIGPIPE}|"
+SIGPIPE = f"{128 + signal.SIGPIPE}|"
 APART = "equal apart from SIGPIPE in a pipe"
+# How long curl tried, in the messages of git-remote-http.
+CONNECTING = accepting(r"(Failed to connect to \S+ port \d+ after )\d+(?= ms: )")
 LIMIT_MET = "not run (time limit)"
 BACKGROUND = 60  # more than maintenance needs on a loaded machine
 
@@ -535,12 +537,13 @@ def statuses(bin_dir, line, variables, root, cases, before, limit=None):
     return found, done["seconds"]
 
 
-def without_sigpipe(statuses):
-    """With SIGPIPE and 0 as one status for the commands that write to a pipe."""
+def without_mark(statuses, sigpipe=True):
+    """The statuses without the mark of a pipe, which `test -p` sometimes misses: it alone is no difference.
+    Without `sigpipe`, that of a command that writes to a pipe counts as 0."""
     found = collections.Counter()
     for entry, count in statuses.items():
         status, _, command = entry.partition(": ")
-        found[f"0 or SIGPIPE: {command}" if status in SIGPIPE else entry] += count
+        found["0" if status == SIGPIPE and not sigpipe else status.removesuffix("|"), command] += count
     return found
 
 
@@ -579,7 +582,7 @@ def processes(trace, prefix, root):
                 lines.append(cleaned([e.get(k) for k in ("event", "child_class", "hook_name", "cd", "use_shell", "exe", "argv")]))
             elif e["event"] == "error":
                 # Nobody sees those of a daemon.
-                lines.append(f"error {cleaned(e.get('msg'))}")
+                lines.append(f"error {cleaned(CONNECTING.sub(r'\1<time>', str(e.get('msg'))))}")
             elif e["event"] == "child_exit":
                 lines.append(f"child_exit {e['code']}")
             elif e["event"] in ("exit", "signal"):
@@ -799,7 +802,7 @@ def main():
             elif not same_sizes(up["sizes"].get(path, []), ori["sizes"].get(path, [])):
                 found[f"sizes in {path}"] = up["sizes"].get(path), ori["sizes"].get(path)
         a, b = up.get("statuses", collections.Counter()), ori.get("statuses", collections.Counter())
-        if without_sigpipe(a) != without_sigpipe(b):
+        if without_mark(a, False) != without_mark(b, False):
             found["status of a command"] = sorted((a - b).elements()), sorted((b - a).elements())
         return found
 
@@ -893,7 +896,7 @@ def main():
             return name, variant, line, [f"  time limit: {x}" for x in met] + report, None, LIMIT_MET, measured
         return name, variant, line, report, record, (
             "both wait" if up["status"] == ori["status"] == "timeout" else
-            APART if up.get("statuses") != ori.get("statuses") else "equal"), measured
+            APART if without_mark(up.get("statuses", {})) != without_mark(ori.get("statuses", {})) else "equal"), measured
 
     done, results = {}, None
     if args.results:

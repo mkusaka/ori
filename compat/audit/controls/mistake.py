@@ -208,6 +208,8 @@ TRACE = {
     "processes: another name of a header in one place": (b"email.header.", rb"(run_command:.*email.header.)\w{6}", rb"\1aaaaaa", 1),
     "processes: short name of a header": (b"email.header.", rb"(email.header.\w{5})\w", rb"\1", 0),
     "processes: short name of a shared index": (b"/sharedindex_", rb"(/sharedindex_\w{5})\w", rb"\1", 0),
+    "processes: another time to connect": (b"Failed to connect", rb"(after )\d+( ms: )", rb"\g<1>4321\2", 0),
+    "processes: another port in an error": (b"Failed to connect", rb"(port )\d+( after )", rb"\g<1>2\2", 0),
     "processes: short name of a directory": (b'"format-patch","-o"', rb'("-o","../\w{9})\w', rb"\1", 0),
 }
 # The runner reads it through a pipe where files cannot be written.
