@@ -77,6 +77,17 @@ def rewritten(git, _):
         print(f"  {name}: size {t.size('test.t')}, rot13.sh started {len(started.read_text().split()) if started.exists() else 0} times")
 
 
+def between(git, _):
+    """t0021.5, the size of `name  with 'sq' and $x`: git checkout writes two files with a filter. The size is 0 for those
+    that differ from the object and were written in the second of the index."""
+    for name, start in ("both in one second", 0), ("the second changes between them", 0.6):
+        t = Trash(git)
+        t.sh("git init -q; echo x >a; echo x >b; git add a b; git commit -q -m x; echo '? filter=f' >.gitattributes")
+        time.sleep(1 + start - time.time() % 1)
+        t.sh("rm a b; git -c filter.f.smudge='echo y; cat; sleep .2' checkout -- a b; echo x >xx; git add xx")
+        print(f"  {name}: sizes {t.size('a')} and {t.size('b')}")
+
+
 def refreshed(git, _):
     """t3600.63: git rm runs git status in the submodule, which writes its index again only if a file in it has
     the second of the index."""
@@ -255,7 +266,7 @@ def counted(t, times, script, status):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, rewritten, refreshed, copied, orders, not_our_ref, split, filter_program, patterns, duplicates, delta_threads, helper_end, push_options)}
+PROOFS = {f.__name__: f for f in (big, rewritten, between, refreshed, copied, orders, not_our_ref, split, filter_program, patterns, duplicates, delta_threads, helper_end, push_options)}
 
 
 def main():
