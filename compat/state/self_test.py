@@ -422,6 +422,22 @@ def observer(directory):
     check("finds other input and other variables", kinds == [[], ["stdin", "stdout"], ["variables"]], str(kinds))
 
 
+def damaged(directory):
+    """Trees that end before the name of an entry does, as t5413 writes them, loose and in a pack."""
+    env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), **QUIET}
+    for packed in "", "echo $o | git pack-objects -q .git/objects/pack/pack && git prune-packed":
+        seen = []
+        for number, content in enumerate(("abc", "abd", "100644 broken", "abc")):
+            trash = Path(directory, f"{number}{bool(packed)}")
+            trash.mkdir()
+            subprocess.run(["sh", "-ec", f"git init -q . && o=$(echo '{content}' | git hash-object --literally -t tree -w --stdin); {packed}"],
+                           cwd=trash, env=env, check=True, stdout=subprocess.DEVNULL)
+            changed, *_ = snapshot.Snapshots(trash, snapshot.Store(Path(directory, "store")), int(time.time()) - 1, GIT).take()
+            seen.append(sorted((path, line) for path, line in changed.items() if "/objects/" in path))
+        check(f"records damaged trees, {'packed' if packed else 'loose'}, and sees that they differ",
+              seen[0] == seen[3] and seen[0] != seen[1] and seen[0] != seen[2], str(seen))
+
+
 def bitmaps(directory):
     """No bit of a bitmap, a reverse index or a multi-pack-index can change, with a correct trailer, without a difference in
     the normal form; the order of the objects in packs can."""
@@ -1366,7 +1382,7 @@ def servers(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, bitmaps, formats, restarts, refused, results, marks, reftables, observer, runs, split, cut, servers:
+        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, damaged, bitmaps, formats, restarts, refused, results, marks, reftables, observer, runs, split, cut, servers:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)

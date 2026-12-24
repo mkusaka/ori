@@ -47,7 +47,9 @@ class Objects:
         elif kind == b"tree":
             position = 0
             while position < len(data):
-                end = data.index(b"\0", position)
+                end = data.find(b"\0", position)
+                if end < 0:  # a damaged tree
+                    break
                 if not data.startswith(b"160000 ", position):
                     below.append(data[end + 1:end + 1 + rawsz])
                 position = end + 1 + rawsz
