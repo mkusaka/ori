@@ -197,6 +197,8 @@ RANDOM = re.compile(r"(?m)(?<=\.merge_(?:file|link)_)\w{6}\b|(?<=/git-blob-)\w{6
                     r"|(?<=/objects/bundles/tmp_uri_)\w{6}\b|(?<=/shallow_)\w{6}(?=$|[\" ])"
                     # git maintenance start: the file for crontab
                     r"|(?<=/\.git_cron_edit_tmp)\w{6}(?=$|\")"
+                    # and for schtasks, and the copy that the test makes
+                    r"|(?:(?<=/schedule_hourly_)|(?<=/schedule_daily_)|(?<=/schedule_weekly_))\w{6}(?=(?:\.xml)?(?:$|[\" ]))"
                     r"|(?<=\bgit-difftool\.)\w{6}(?=/|$)"
                     # git send-email: File::Temp with the directory of the system or a template
                     r"|(?:(?<=^/var/folders/\w\w/\w{30}/T/)|(?<=^/private/var/folders/\w\w/\w{30}/T/)|(?<=^/tmp/))\w{10}(?=$|/)|(?<=/\.gitsendemail\.msg\.)\w{6}$|(?<=/\.gitsendemail\.header\.)\w{6}$")

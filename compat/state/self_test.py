@@ -1066,9 +1066,10 @@ def texts(_):
     check("puts the parts of each side band together while a pack is sent, and changes no byte", a == b and a not in others, a + str(others))
     a, b = (compare.text(side(*v), None) for v in ((b"\1x", b"\2y", b"\1z"), (b"\1xz", b"\2y")))
     check("not where no pack is sent", a != b)
-    for path, good in ("/v/T//.git_cron_edit_tmp{}", True), ("/v/T/git-difftool.{}/left/", True), ("/v/T/git-difftoolx.{}/left/", False), ("/v/T/git-difftool.{}x/left", False), ("/v/T//.git_cron_edit_x{}", False), ("/v/T//.git_cron_edit_tmp{}x", False):
+    for path, good in ("/v/T//.git_cron_edit_tmp{}", True), ("/v/T/git-difftool.{}/left/", True), ("/v/T/git-difftoolx.{}/left/", False), ("/v/T/git-difftool.{}x/left", False), ("/v/T//.git_cron_edit_x{}", False), ("/v/T//.git_cron_edit_tmp{}x", False), \
+            ("/r/.git/schedule_daily_{}.xml", True), ("/r/.git/schedule_daily_{}", True), ("/r/.git/schedule_x_{}.xml", False), ("/r/.git/schedule_daily_{}.xmlx", False):
         kinds = [compare.name(processes.Process(0, ["crontab", path.format(v)], start=0, last=1)) for v in ("dTu1N5", "SIzNkp")]
-        check(f"the random name of a file for crontab or a directory of git difftool: {path}", (kinds[0] == kinds[1]) == good, str(kinds))
+        check(f"the random name of a file for crontab or schtasks or a directory of git difftool: {path}", (kinds[0] == kinds[1]) == good, str(kinds))
     objects = lambda *these: [(("state", "3", f".git/objects/{o * 2}/{o * 38}"), *(("-", v) if new else (v, "-"))) for o, new, v in these]
     x, small, big = "object 444 links 1 | " + "1" * 40 + "\ntree 5", "object 444 links 1 | " + "2" * 40 + "\ntree 5", "object 444 links 1 | " + "2" * 40 + "\ntree 6"
     folder = (("state", "3", ".git/objects/22/"), "-", "dir 755")
@@ -1182,6 +1183,7 @@ def rules(_):
     count, always = "echo . >>count; sed s/^/clean:/", 'test-tool rot13-filter --always-delay --log="/r/trash directory.t2082-x/delayed.log" clean smudge delay'
     cleaned = ["START", "init handshake complete", *(f"IN: clean {name}.d 5 [OK] -- OUT: 5 . [OK]" for name in "WX"), "STOP"]
     hello = "100644 ce013625030ba8dba906f756967f9e9ca394464a 0 hello\tstat {} size 6 valid 0 extended 0 flags 0000 length 5".format
+    schedule = "error: unable to create '/r/trash directory/repo/.git/objects/schedule.lock': {}.".format
     marked_root = "untracked dir '' valid {} check_only False exclude 23dda0c04bfe9f71e3477f4d9f66afc14ad1fad1 []".format
     place = "/r/trash directory.t6500-x/expired/pack"
     expired = f"git -C cruft--max-size gc --cruft --expire-to={place} > git repack -d --expire-to={place} > git pack-objects --local {place} --cruft --non-empty"
@@ -1292,8 +1294,11 @@ def rules(_):
           for script, kind, where, prefix, first, other in (
               ("t6200-x:8", "state", "actual", "# ", "# ", ("t6200-x:7",)), ("t6200-x:9", "stdout", "git fmt-merge-msg", "# ", "# ", ("t6200-x:30",)), ("t9305-x", "state", "output", "", "", ("t9306-x",)),
               ("t9305-x", "stdin", "git -C new fast-import --quiet --signed-commits=strip", "", "", ("t9306-x",)), ("t9350-x:37", "stdout", "git -C new cat-file commit refs/heads/ssh-signing", " ", "gpgsig ", ("t9350-x:36",)),
+              ("t9306-x:8", "state", "output", "", "", ("t9306-x:7",)), ("t9306-x:20", "stdout", "git -C import cat-file tag ssh-signed", "", "", ("where", "git -C import cat-file tag gpg-signed")),
               ("t7528-x:16", "state", "forged1", " ", "gpgsig ", ("t7528-x:18",)))),
         ("t6423-x:71", "state", "12n2/.git/index", [hello("file")], [hello("file-ctime")], [([hello("file-mtime")],), ([hello("file-ctime").replace("size 6", "size 0")],), ("t6423-x:70",), ("where", "12n1/.git/index")]),
+        ("t7900-x:82", "stderr", "git -C repo maintenance start --scheduler=systemd", [schedule("Result too large"), "fatal: x"], [schedule("File exists"), "fatal: x"],
+         [([schedule("Permission denied"), "fatal: x"],), ([schedule("File exists"), "fatal: y"],), ([schedule("File exists")],), ("t7900-x:81",), ("where", "git maintenance start --scheduler=systemd")]),
         ("t7508-x:130", "state", "slowstatus/.git/index", ["a", marked_root("None")], ["a", marked_root("file size 192")],
          [(["a", marked_root("file size 224")],), (["a", marked_root("file size 192").replace("False", "True")],), (["a", marked_root("file size 192").replace("23dd", "33dd")],), (["b", marked_root("file size 192")],),
           ("t7508-x:129",), ("where", ".git/index")]),
