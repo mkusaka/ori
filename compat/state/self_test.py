@@ -513,8 +513,9 @@ def texts(_):
     results = [compare.by_rules(rules + more, *lines)[1] for more, lines in [
         ([], (["t 1", "x"], ["x"])), ([], (["t 1", "p", "x"], ["x"])), ([], (["p", "x"], ["p", "x"])), ([], (["t 1", "x"], ["y"])),
         ([], (["x", "y"], ["y", "x"])), ([["", "", "", "order", "proven", ""]], (["x", "y"], ["y", "x"])),
-        ([["", "", "", "order", "proven", ""]], (["x", "y"], ["y"]))]]
-    check("applies rules only to what they name", results == ["environment", "proven", "", "", "", "proven", ""], str(results))
+        ([["", "", "", "order", "proven", ""]], (["x", "y"], ["y"])),
+        *(([["", "", "", r"order but q \d", "proven", ""]], (["x", "q 1", "y"], right)) for right in (["y", "x", "q 2", "q 3"], ["y", "q 1"], ["x", "y", "q"]))]]
+    check("applies rules only to what they name", results == ["environment", "proven", "", "", "", "proven", "", "proven", "", ""], str(results))
     check("explains only lines that come and go in upstream", compare.explained(["a", "b", "c"], ["a"], ["a", "c"])
           and not compare.explained(["a", "b"], ["a"], ["b"]) and not compare.explained(["a", "b"], ["a"], ["a", "b", "b"])
           and not compare.explained(["a", "b"], ["a"], ["a", "b", "d"]))
@@ -537,6 +538,23 @@ def texts(_):
                 (("fetch", 3), ("fetch", 1), ("upload-pack", 2))])
     a, b, c = (compare.text(lines.encode(), None) for lines in (a, b, c))
     check("ignores the order of packets only between two programs", a == b != c, a + b + c)
+    head, piece = "<= Recv header: Date: Thu, 24 Dec 2026 04:{}:58 GMT\n== Info: Found bundle for host: 0x{} [serially]\n", "{} data, {:010} bytes (0x{:08x})\n{}"
+    data = lambda *parts, way="<= Recv", at="": "".join(at + line + "\n" for part in parts for line in piece.format(
+        way, len(part), len(part), "\n".join(f"{way} data: {part[i:i + 60]}" for i in range(0, len(part), 60))).splitlines())
+    long, at = "x" * 100, "04:19:58.123456 http.c:1020              "
+    a, b, *others = (compare.text(v.encode(), None) for v in (
+        head.format(19, "7f0") + data(long, "0..") + "end\n", head.format(20, "6a10") + data(long[:70], long[70:] + "0..") + "end\n",
+        head.format(19, "7f0") + data(long, "0.") + "end\n", head.format(19, "7f0") + data(long, "1..") + "end\n",
+        head.format(19, "7f0") + data(long) + "end\n" + data("0.."), head.format(19, "7f0").replace("Date", "Expires") + data(long, "0..") + "end\n"))
+    check("ignores in which pieces curl got the data, but no byte, no place and no other header", a == b and a not in others, a + b + str(others))
+    a, b, c, d = (compare.text(data(*v, way=way, at=at).encode(), None) for *v, way in
+                  (("ab", "cd", "<= Recv"), ("abcd", "<= Recv"), ("ab", "cd", "=> Send"), ("abcd", "=> Send")))
+    check("the same in GIT_TRACE_CURL, but not for what is sent", a == b and c != d, a + b + c + d)
+    a, b, *others = (compare.text(f'<= Recv header: ETag: {v}\n'.encode(), None) for v in ('W/"39-663"', 'W/"39-77a"', 'W/"3a-663"', '"39-663"'))
+    check("ignores the time in an ETag, but not the size", a == b and a not in others, a + b + str(others))
+    rate = "Writing objects: 100% ({}/12), {} KiB | {}/s, done."
+    a, b, *others = (compare.text(rate.format(*v).encode(), None) for v in ((12, "1.02", "349.00 KiB"), (12, "1.02", "1.02 MiB"), (12, "1.03", "1.02 MiB"), (11, "1.02", "1.02 MiB")))
+    check("ignores the rate of a transfer, but not what is transferred", a == b and a not in others, a + b + str(others))
 
 
 def classes(directory):

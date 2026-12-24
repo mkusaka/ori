@@ -373,10 +373,12 @@ def by_rules(rules, a, b):
     """The lines that rules explain, as an expression, and the class: the last one in EXAMINED
     of the rules that are needed, or empty if something is left. a and b are lists of lines."""
     for _, _, _, lines, rule, _ in rules:
-        if lines == "*" or lines == "order" and sorted(a) == sorted(b) or lines.startswith("words ") and all(
+        besides = {"order": "(?!)"}.get(lines) or lines.startswith("order but ") and lines[10:]
+        if lines == "*" or besides and collections.Counter(x for x in a if not re.fullmatch(besides, x)) == collections.Counter(
+                x for x in b if not re.fullmatch(besides, x)) or lines.startswith("words ") and all(
                 re.fullmatch(lines[6:], word) for word in changes(" ".join(a).split(), " ".join(b).split())):
             return "(?!)", rule
-    rules = [r for r in rules if r[3] not in ("*", "order") and not r[3].startswith("words ")]
+    rules = [r for r in rules if r[3] not in ("*", "order") and not r[3].startswith(("words ", "order but "))]
     explained = "|".join(r[3] for r in rules) or "(?!)"
     left = [[line for line in lines if not re.fullmatch(explained, line)] for lines in (a, b)]
     needed = [r[4] for r in rules if any(re.fullmatch(r[3], line) for line in changes(a, b))]
@@ -565,6 +567,10 @@ NORMALISED = {
              "git receive-pack, which depends on the number of packets, see side-band, and of those to PROPFIND, which "
              "have inode numbers and times; the temporary names of git http-push, which have the hash of the token "
              "that Apache makes for the lock.",
+    "curl": "In GIT_CURL_VERBOSE and GIT_TRACE_CURL: the date of an answer, the time of a file in the ETag of Apache and the address of a structure of libcurl. Data "
+            "that arrives is shown in the pieces in which it could be read, which depends on the time; successive ones are "
+            "put together, with their size. What is sent stays as it is.",
+    "progress": "The rate in the progress of transfers, which is an amount for a time.",
     "scripts": "Shell scripts of upstream are programs in ori. They need no git to find git-sh-setup, and their own "
                "output is only known in ori; that of the programs they start is compared.",
     "temporary-name": "In arguments: the process id in the name of the temporary packs of git repack and in the reason "
@@ -606,6 +612,11 @@ HTTPD = re.compile(r"(?m)(?<=^127\.0\.0\.1 - )(\S+ )\[\d\d/[A-Z][a-z]{2}/\d{4}:\
                    r"|((?:PUT|MOVE) /\S+/objects/[0-9a-f]{2}/[0-9a-f]{38}_)[0-9a-f]{40}(?= )"
                    r"|^\[[A-Z][a-z]{2} [A-Z][a-z]{2} \d\d \d\d:\d\d:\d\d\.\d{6} \d{4}\](?= \[\w+:\w+\])"
                    r"|(?<=:(?:warn|info)\] )\[pid \d+\]|(?<=:notice\] )\[pid \d+\]|(?<=:error\] )\[pid \d+\]|(?<=\[client 127\.0\.0\.1:)\d+(?=\])")
+CURL = re.compile(r"(?m)(?<=<= Recv header: Date: )[A-Z][a-z]{2}, \d\d [A-Z][a-z]{2} \d{4} \d\d:\d\d:\d\d(?= GMT$)"
+                  r"|(<= Recv header: ETag: (?:W/)?\"[0-9a-f]+-)[0-9a-f]+(?=\"$)"
+                  r"|(?<=== Info: Found bundle for host: )0x[0-9a-f]+(?= )"
+                  r"|(?<=iB \| )\d+\.\d\d [KMGT]iB(?=/s)|(?<=iB \| )\d+ bytes(?=/s)")
+RECEIVED = re.compile(r"(?:^((?:\d\d:\d\d:\d\d\.\d{6} \S+ +)?)<= Recv data, \d+ bytes \(0x[0-9a-f]+\)\n(?:^(?:\d\d:\d\d:\d\d\.\d{6} \S+ +)?<= Recv data: .*\n)+)+", re.M)
 IS_TRACE = re.compile(r'^\d\d:\d\d:\d\d\.\d{6} [^\s|]+:\d+[ |]|^\{"event":', re.M)
 
 
@@ -698,6 +709,13 @@ def packets(data):
                      for band, shown in out)
 
 
+def received(m):
+    """One piece of data with the total of the sizes."""
+    lines = [line.partition("<= Recv data")[2] for line in m[0].splitlines()]
+    size = sum(int(line.split()[1]) for line in lines if line.startswith(", "))
+    return f"{m[1]}<= Recv data, {size} bytes: {''.join(line[2:] for line in lines if line.startswith(': '))}\n"
+
+
 def readable(value, is_file=False):
     if b"PK\3\4" in value and b"PK\5\6" in value:
         try:
@@ -711,6 +729,7 @@ def readable(value, is_file=False):
             pass
     value = RANDOM.sub("<>", value.decode(errors="surrogateescape"))
     value = HTTPD.sub(r"\g<1>\g<2>\g<3><>", value)
+    value = RECEIVED.sub(received, CURL.sub(r"\g<1><>", value))
     value = PACKETS.sub(lambda m: "".join(sorted(m[0].splitlines(keepends=True), key=lambda line: PACKET.match(line)[1])), value)
     if IS_TRACE.search(value):
         for pattern, replacement in TRACE:
