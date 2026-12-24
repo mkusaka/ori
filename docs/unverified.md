@@ -6,7 +6,7 @@ harnesses in [harness-audit.md](harness-audit.md).
 
 | Point | What is known | What is missing |
 |---|---|---|
-| `git fsmonitor--daemon` when `fseventsd` of macOS restarts | Six daemons, three of each program, answered for three hours without such a restart | A restart while the daemons of the candidate run. `fseventsd` is never restarted for a test |
+| `git fsmonitor--daemon` when `fseventsd` of macOS restarts | One restart was seen (Dec 25 2026, 03:20:34) with three daemons of each program. All six went on, and `git status` was right in every comparison up to 300 s after it. One daemon of ori got no events any more: each request waited for the limit of 1 s and then looked at all files. The system log shows why: the library of macOS failed to register this process with the new `fseventsd` (`re-registering with server failed`, port 0). Two programs of macOS, `filecoordinationd` and `syspolicyd`, failed in the same way at the same restart. Upstream makes the same calls and has no way to notice this either | The same failure with a daemon of upstream: it was not hit in this one restart. `fseventsd` is never restarted for a test |
 | `git merge-one-file` on a file system that takes a part of a `write()` | Full volumes with APFS and HFS+ are compared | Such a file system |
 | `compat/diff` on macOS: the mark "writes to a pipe" is missing for a command now and then, with either program | Four lines of 24,381, with equal statuses, output and files | The cause |
 | The pack that `git repack` of t5319 made in one run of ori, bitmap of test 97 | Upstream makes the same pack | The bitmap for this pack was not compared directly |
