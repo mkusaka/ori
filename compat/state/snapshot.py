@@ -663,7 +663,7 @@ class Snapshots:
                 path = os.path.join(directory, name)
                 try:
                     st = os.lstat(os.path.join(self.root, path))
-                except FileNotFoundError:
+                except GONE:
                     continue
                 except OSError as e:
                     found[path] = e.strerror

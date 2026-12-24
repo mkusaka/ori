@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Controls of the comparison: every kind of difference must be found, and what
 is normalised must not be. Uses upstream only."""
-import argparse, base64, fnmatch, hashlib, io, json, os, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
+import argparse, base64, errno, fnmatch, hashlib, io, json, os, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
 from pathlib import Path
 
 import compare, processes, programs, run, snapshot
@@ -127,6 +127,18 @@ def vanishing(directory):
     s.walk = walk_and_remove
     lines = s.take()[0]
     check("leaves out what vanishes before it is read", set(lines) == {"kept", "secret", "closed/", "closed/file"} and lines["kept"].startswith("file "), str(lines))
+    read = Path.read_bytes
+
+    def lost(path):
+        if path.name == "kept":
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory")
+        return read(path)
+    try:
+        Path.read_bytes = lost
+        kept = snapshot.Snapshots(directory, snapshot.Store(Path(directory).with_name("store")), 0, GIT).take()[0].get("kept", "")
+    finally:
+        Path.read_bytes = read
+    check("shows a file that cannot be found but is there", kept.startswith("unreadable "), kept)
     if os.geteuid():
         check("shows what cannot be read", lines["secret"].startswith("unreadable ") and lines["closed/file"] == "Permission denied", str(lines))
     else:
