@@ -63,13 +63,13 @@ def diff(args, scratch):
         return job, done.returncode != 0, done.stdout
 
     with cf.ThreadPoolExecutor(args.jobs) as pool:
-        traced = [m for m in MISTAKES if m.startswith("processes: ")]
-        for (mistake, trace), found, text in pool.map(one, [(None, False), (None, True), *((m, m in traced) for m in MISTAKES)]):
+        traced = [m for m in MISTAKES if m.startswith("processes: ") or m.endswith(" in the trace")]
+        for (mistake, trace), found, text in pool.map(one, [(None, False), (None, True), ("known difference: as recorded", True), *((m, m in traced) for m in MISTAKES)]):
             expected = mistake is not None and mistake not in GAPS
             where = ", ".join(dict.fromkeys("".join(m) for m in re.findall(r"^  (status|stdout|stderr|file .*|sizes in .*|stdout and stderr in one pipe|a process left behind|status of a command):$|^  (process|trace) [-+] |^  (files that change while the runner reads)", text, re.M)))
             # What only the trace says must be found there.
             right = found == expected and (mistake not in TRACE or where == "process")
-            yield right, f"diff: {mistake or 'no mistake'}{' with --processes' if trace and not mistake else ''}", (
+            yield right, f"diff: {mistake or 'no mistake'}{' with --processes' if trace and mistake not in traced else ''}", (
                 f"found in {where or 'the known difference'}" if found else text if found is None else GAPS.get(mistake, "nothing found"))
     # The shell would report the same error with both programs.
     done = subprocess.run([sys.executable, str(COMPAT / "diff/run.py"), "--upstream", args.upstream, "--ori", program(scratch / "unreadable", git, None),

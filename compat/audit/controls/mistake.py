@@ -178,6 +178,9 @@ elif name.startswith("known difference") and args[0] == "get-tar-commit-id":
         status = 1
     elif name == "known difference: as recorded":
         pass
+    elif name == "known difference: as recorded, another error in the trace" and "GIT_TRACE2_EVENT" in env:
+        path = next(Path(env["GIT_TRACE2_EVENT"]).iterdir())
+        path.write_text(path.read_text() + '{"event":"error","sid":"x","msg":"other"}\n')
 elif name == "file written again" and args[0] == "log":
     os.utime("file")
 elif name == "temporary file" and args[0] == "log":

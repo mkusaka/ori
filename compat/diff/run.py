@@ -60,7 +60,8 @@ affected; those that print the environment or run many processes at once can dif
 Where a shell script of upstream is a program of ori (SCRIPTS), what the script itself traces is left
 out, but not what the commands do that it starts. If the line or the setup limits the size of files
 (ulimit -f), which holds for traces, too, these are written to pipes. A trace that cannot be
-read is unexpected, also for a known difference.
+read is unexpected, also for a known difference, and so are other processes than upstream's
+in a line whose known difference is as recorded.
 """
 import argparse, collections, concurrent.futures as cf, contextlib, ctypes, errno, fcntl, hashlib, hmac, json, os, re, select, shlex, shutil, signal, stat, struct, subprocess, sys, tempfile
 import threading, time
@@ -863,8 +864,11 @@ def main():
                     for key in ("stdout", "stderr")}
             record = {"differs": list(found), "upstream status": up["status"], "status": ori["status"], **text}
         report = [f"  {key}:\n    - {a!r:.1500}\n    + {b!r:.1500}" for key, (a, b) in found.items()]
+        others = len(report)
         for sign, only in ("-", up["processes"] - ori["processes"]), ("+", ori["processes"] - up["processes"]):
             report += [f"  process {sign} {p}" for p in only]
+        if record and report[others:]:
+            record["processes"] = report[others:]
         for sign, side in ("-", up), ("+", ori):
             if side["trace"]:
                 report.append(f"  trace {sign} cannot be read: {side['trace']}")
@@ -939,14 +943,22 @@ def main():
                 continue
             if record:
                 key = " ".join([line.removeprefix("known:").strip(), *variant.split()])
+                # The .known files are of runs without --processes.
+                traced = record.pop("processes", [])
                 if report:
                     recorded.setdefault(name, {})[key] = record
                 expected = known_differences(args.dir, name)[0].get(key)
+                if traced and record == expected:
+                    differ += 1
+                    traced = ["  known difference as recorded, but the processes differ as well", *traced]
+                    write(name, variant, line, "unexpected", times, repeated, measured, traced)
+                    print(title, *(traced if args.v else traced[:1]), sep="\n", flush=True)
+                    continue
                 if report and (args.record_known or record == expected):
                     known += 1
                     write(name, variant, line, "known", times, repeated, measured)
                     continue
-                report = [f"  expected: {json.dumps(expected)}", f"  found:    {json.dumps(record)}"]
+                report = [f"  expected: {json.dumps(expected)}", f"  found:    {json.dumps(record)}", *traced]
             waiting += result == "both wait" and not report
             apart += result == APART and not report
             write(name, variant, line, "unexpected" if report else result, times, repeated, measured, report)
