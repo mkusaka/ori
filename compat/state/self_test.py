@@ -726,6 +726,7 @@ def results(_):
                 and ruled("t5326-x", "layout", where, test, ([f"bitmap 1 | {own}"], [f"bitmap 1 | {table[n - 1][2]}"]), (x[0], table[n - 1][0]))
                 and not ruled("t5326-x", "layout", where, test, ([f"bitmap 1 | {own}"], [f"bitmap 2 | {theirs}"]), (x[0], x[0]))
                 for n, x in enumerate(table) for own, theirs in [x[1:]]]
+        check(f"t5326.{test}: calls it proven, not equal", rule[4] == "proven", rule[4])
         check(f"t5326.{test}: takes the bitmap of the stable sort for the pack that ori has, and no other", len(good) > 3 and all(good), str(good))
     rows = list(zip(*(compare.TABLE[name].items() for name in compare.TABLE)))
     for script, test, kind, where, column in (("t5326-x", "222", "layout", f"{midx}-{{}}.bitmap", "bitmap"), ("t5327-x", "205", "layout", f"{midx}-{{}}.rev", "rev"),
