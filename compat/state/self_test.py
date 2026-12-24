@@ -372,6 +372,11 @@ def texts(_):
              ((dict(observed=True), {}), (dict(program="/a/git"), dict(program="/usr/bin/git")),
               (dict(observed=True, cwd="/a"), dict(observed=True, cwd="/b")))]
     check("finds another program and another directory", kinds == [["program"], ["program"], ["directory"]], str(kinds))
+    kinds = [compared([one("x", 0, 1, observed=True, variables=[f"GIT_QUARANTINE_PATH=/{a}"])],
+                      [one("x", 0, 1, observed=True, variables=[f"GIT_QUARANTINE_PATH=/{b}"])]) for a, b in
+             (("o/tmp_objdir-incoming-a1b2c3", "o/tmp_objdir-incoming-d4e5f6"), ("o/tmp_objdir-incoming-a1b2c3", "p/tmp_objdir-incoming-a1b2c3"),
+              ("o/tmp_objdir-incoming-a1b2c3", "o/tmp_objdir-incoming-a1b2"), ("o/tmp_objdir-other-a1b2c3", "o/tmp_objdir-other-d4e5f6"))]
+    check("ignores only the random part of the quarantine in variables", kinds == [[], *[["variables"]] * 3], str(kinds))
     tars = []
     for when, mode, contents in (1, 0o644, "a"), (2, 0o644, "a"), (1, 0o755, "a"), (1, 0o644, "b"):
         out = io.BytesIO()
