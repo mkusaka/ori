@@ -231,6 +231,21 @@ def duplicates(git, _):
         print(f"  {2 * copies} objects: {'as in the pack' if all(sorted(h) == list(h) for h in halves) else 'in another order'}")
 
 
+def preferred(git, _):
+    """t5326, bitmaps of a multi-pack-index: git multi-pack-index write prefers the pack with the oldest time in seconds,
+    and of several the first in the order of the directory. The bitmap has the objects of that pack first."""
+    t = Trash(git)
+    t.sh("git init -q; git config maintenance.auto false; for i in 1 2 3; do echo $i >f; git add f; git commit -q -m $i; git repack -q; done")
+    directory, now = t.path / ".git/objects/pack", int(time.time()) - 9
+    packs = sorted(directory.glob("*.pack"))
+    for name, oldest in ("all in the same second", None), *((f"pack {n} one second older", pack) for n, pack in enumerate(packs, 1)):
+        for pack in packs:
+            os.utime(pack, (now - (pack == oldest),) * 2)
+        t.sh("rm -f .git/objects/pack/multi-pack-index*; git multi-pack-index write --bitmap 2>/dev/null")
+        bitmap, = directory.glob("multi-pack-index-*.bitmap")
+        print(f"  {name}: {hashlib.sha1(bitmap.read_bytes()).hexdigest()}")
+
+
 def delta_threads(git, times):
     """t5319.57: the names of the packs that git repack -adf makes from the same objects, first with one thread."""
     with tempfile.TemporaryDirectory() as directory:
@@ -280,7 +295,7 @@ def counted(t, times, script, status):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, rewritten, between, reused, refreshed, copied, orders, not_our_ref, split, filter_program, patterns, duplicates, delta_threads, helper_end, push_options)}
+PROOFS = {f.__name__: f for f in (big, rewritten, between, reused, refreshed, copied, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, delta_threads, helper_end, push_options)}
 
 
 def main():
