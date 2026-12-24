@@ -849,6 +849,7 @@ def texts(_):
         a, b, c = (compare.text(name.format(*parts).encode(), None) for parts in
                    [("a1b2c3", "one"), ("d4e5f6", "one"), ("a1b2c3", "two")])
         check(f"ignores the random part of {name.strip()}", a == b != c, a + b + c)
+    check("shows values that are not text, too", [compare.text(value, None) for value in (["15 to 2"], None, 1, True)] == ["['15 to 2']", "None", "1", "True"])
     a, b, *others = (compare.text(name.encode(), None) for name in ("/objects/bundles/tmp_uri_abcdef", "/objects/bundles/tmp_uri_ghijkl",
                      "/objects/bundles/tmp_url_ghijkl", "/objects/bundle/tmp_uri_ghijkl", "/objects/bundles/tmp_uri_ghijklm"))
     check("takes only tmp_uri_XXXXXX in objects/bundles for random", a == b and a not in others and len(set(others)) == 3, str((a, b, others)))
@@ -1381,6 +1382,37 @@ def cut(directory):
         found, right = compare.differences(out), wanted in ("all is there", "skipped")
         check(f"both sides: {wanted}", found == ([] if right else [("run", "end", side, wanted, "-", compare.CUT) for side in ("ori", "upstream")])
               and any(d[-1] in compare.UNEXPLAINED for d in found) != right and (compare.count(found) == "equal") == right, str(found))
+    outs = [directory / "many/lane" / name for name in "cab"]
+    for out, value in zip(outs, "xyz"):
+        write(out / "upstream", whole)
+        write(out / "ori", whole, value)
+    one, two = (list(compare.many(compare.evaluated, outs, jobs)) for jobs in (1, 2))
+    check("evaluates several scripts at once with the same result, in the given order", one == two and [row.split("\t")[0] for row, *_ in one] == [*"cab"]
+          and [len(lines) for _, _, lines, *_ in one] == [0, 1, 1] and "NOT COMPLETE" in one[0][1], str((one, two)))
+    out, base, own, tools = outs[0], directory / "many", compare.evaluated, compare.rules_and_programs
+    (base / "build.json").write_text("{}")
+    (out / "done").touch()
+    calls = []
+    compare.evaluated = lambda out: calls.append(out) or own(out)
+
+    def counted(what, change, wanted):
+        """Whether the script is evaluated once more after a change, and that the result is the one without what is kept."""
+        change()
+        calls.clear()
+        found = compare.saved(out)
+        check(f"evaluates {'again' if wanted else 'nothing again'} {what}", bool(calls) == wanted and found == own(out), str((calls, found)))
+
+    def other(tools):
+        compare.rules_and_programs = lambda: tools
+    beside = directory / "many-qsort"
+    try:
+        for change in [("at first", lambda: None, True), ("without a change", lambda: None, False), ("with another recording", lambda: write(out / "ori-2", whole, "z") or write(out / "upstream-2", whole), True),
+                       ("after that", lambda: None, False), ("with a longer log", lambda: (out / "ori/log.z").write_bytes(zlib.compress(b"") + b" "), True), ("with other rules", lambda: other("x"), True),
+                       ("with other programs", lambda: (base / "build.json").write_text('{"ori": 1}'), True), ("beside a stable sort", lambda: write(beside / "lane/c/ori", whole), True),
+                       ("in the end", lambda: None, False)]:
+            counted(*change)
+    finally:
+        compare.evaluated, compare.rules_and_programs = own, tools
     check("finds in the output of a program that it could start no process", compare.cut_short(**{**whole, "log": b"x: Resource temporarily unavailable"}) == "no process could be started")
     short = {**whole, **ends["cut off after 9 seconds, in the test after 0"]}
     for side in "upstream", "ori":

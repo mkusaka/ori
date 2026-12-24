@@ -7,7 +7,7 @@ A difference is found where it begins: the state of a path is reported for the
 first test after which it differs, and again after each test in which one side
 changes it.
 """
-import argparse, base64, collections, difflib, fnmatch, functools, hashlib, io, json, os, re, sys, tarfile, zipfile, zlib
+import argparse, base64, collections, concurrent.futures as cf, contextlib, difflib, fnmatch, functools, hashlib, io, json, os, re, sys, tarfile, zipfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -195,13 +195,29 @@ RANDOM = re.compile(r"(?m)(?<=\.merge_(?:file|link)_)\w{6}\b|(?<=/git-blob-)\w{6
                     r"|(?<=/objects/bundles/tmp_uri_)\w{6}\b|(?<=/shallow_)\w{6}(?=$|[\" ])")
 
 
-def name(process):
-    program = process.argv[0] if process.argv else process.program
-    return [program.rsplit("/", 1)[-1], *(RANDOM.sub("<>", TEMPORARY.sub("<>", a)) for a in process.argv[1:])]
-
-
 # The programs are installed in the directory git beside that of the test, see run.py.
 EXEC_PATH = re.compile(re.escape(str(WORK / "state/run")) + "/[^/]*/git/libexec/git-core/")
+
+
+# The same arguments and variables come again and again in the pairs of a script.
+@functools.lru_cache(1 << 17)
+def argument(a):
+    return RANDOM.sub("<>", TEMPORARY.sub("<>", a))
+
+
+@functools.lru_cache(1 << 17)
+def variable(v):
+    return RANDOM.sub("<>", SESSION.sub("<session>", v))
+
+
+@functools.lru_cache(1 << 10)
+def program(path):
+    return EXEC_PATH.sub("", path)
+
+
+def name(process):
+    first = process.argv[0] if process.argv else process.program
+    return [first.rsplit("/", 1)[-1], *map(argument, process.argv[1:])]
 
 
 # What a script starts to read git-sh-setup.
@@ -308,13 +324,13 @@ def compare_processes(a, b, where, test=0, runs=()):
             yield "program", p.test, here, *("one of the implementation" if x.observed else "another one" for x in (p, q))
         else:
             for x, y in (p.program, q.program), (p.argv[0] if p.argv else "", q.argv[0] if q.argv else ""):
-                x, y = (EXEC_PATH.sub("", v) for v in (x, y))
+                x, y = program(x), program(y)
                 if x and y and x != y:
                     yield "program", p.test, here, x, y
         if p.observed and q.observed:
             if p.cwd != q.cwd:
                 yield "directory", p.test, here, p.cwd, q.cwd
-            variables = ["\n".join(RANDOM.sub("<>", SESSION.sub("<session>", v)) for v in x.variables) for x in (p, q)]
+            variables = ["\n".join(map(variable, x.variables)) for x in (p, q)]
             if variables[0] != variables[1]:
                 yield "variables", p.test, here, *variables
             # How much of it a program reads before it ends depends on its buffers.
@@ -1091,6 +1107,11 @@ def readable(value, is_file=False):
 
 
 def text(value, store):
+    return shown_text(value, store) if isinstance(value, (str, bytes)) else str(value)
+
+
+@functools.lru_cache(1 << 9)
+def shown_text(value, store):
     head = ""
     if isinstance(value, str) and (m := re.match(r"(\S+) ([0-9a-f]{40}) (.*)", value)):
         head, value = f"{m[1]} {m[3]}\n", store.get(m[2])
@@ -1147,14 +1168,90 @@ def recorded(label, lane):
     return bases, problems
 
 
-def summary(bases, lane):
+def many(function, outs, jobs):
+    """map(function, outs), with this number of processes."""
+    if jobs == 1:
+        return map(function, outs)
+    with cf.ProcessPoolExecutor(jobs) as pool:
+        return list(pool.map(function, outs))
+
+
+def listing(out, found, everything=False, kind=None, verbose=True):
+    """What is not explained in a script, or everything."""
+    store = snapshot.Store(out.parents[1] / "contents")
+    with contextlib.redirect_stdout(io.StringIO()) as shown:
+        print(f"== {out.name}: {count(found)}{'' if (out / 'done').exists() else ', NOT COMPLETE'}")
+        for d in found:
+            if (everything or d[-1] in UNEXPLAINED) and kind in (None, d[0]):
+                show(d, store, verbose)
+    return shown.getvalue()
+
+
+def evaluated(out):
+    """The line of a script in the summary, its listing(), and for the end of the summary the lines of its differences,
+    what it left running and the programs whose end is not known."""
+    store = snapshot.Store(out.parents[1] / "contents")
+    upstream, ori, total, servers, unknown = Run(out / "upstream", store), Run(out / "ori", store), 0, set(), {}
+    todo = list(ori.processes)
+    while todo:
+        process = todo.pop()
+        total += 1
+        todo += process.children
+        if process.observed and process.status is None:
+            unknown.setdefault((out.name, process.test, " ".join(process.argv)[:200]), None)
+    for side in "upstream", "ori":
+        servers.update((out.name, side, command) for run in out.glob(f"{side}*/result.json")
+                       for command in json.loads(run.read_text()).get("left", ()))
+    found, lines = differences(out), []
+    for kind, test, where, a, b, rule in found:
+        if rule in (*UNEXPLAINED, "clock", "timing", *EXAMINED[2:]):
+            shown = fields(a, b, store) if kind in WITH_TEXT else f"{a} -> {b}"
+            lines.append("\t".join((out.name, str(test), rule or "always", kind, repr(where)[1:-1].replace(str(WORK), "<work>")[:300],
+                                    shown.replace(str(WORK), "<work>"))))
+    row = "\t".join(map(str, (out.name, len(ori.states), total, "timeout" if ori.result["timeout"] else ori.result["exit"], count(found))))
+    return row, listing(out, found), lines, servers, unknown
+
+
+@functools.cache
+def rules_and_programs():
+    """The sum of all that the evaluation consists of."""
+    here = Path(__file__).parent
+    return hashlib.sha256("".join(f"{path.name} {hashlib.sha256(path.read_bytes()).hexdigest()}\n" for directory in (here, here.parent)
+                                  for path in sorted(directory.glob("*.[pt][ys]*"))).encode()).hexdigest()
+
+
+def saved(out):
+    """evaluated(), which is kept for a script that is complete, until a program, a table or a recording changes."""
+    base = out.parents[1]
+    beside = base.with_name(f"{base.name}-qsort")
+    key = [rules_and_programs(), sys.platform, str(WORK), str(out), *((b / "build.json").read_text() for b in (base, beside) if (b / "build.json").exists())]
+    for directory in out, beside / out.relative_to(base):
+        key += sorted(f"{path.relative_to(directory)} {(st := path.stat()).st_size} {st.st_mtime_ns}" for path in directory.rglob("*") if path.is_file()), "|"
+    key = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+    path = base / "evaluated" / out.parent.name / out.name
+    if path.exists() and (kept := json.loads(path.read_text()))[0] == key:
+        row, listed, lines, servers, unknown = kept[1]
+        return row, listed, lines, set(map(tuple, servers)), dict.fromkeys(map(tuple, unknown))
+    row, listed, lines, servers, unknown = result = evaluated(out)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.{os.getpid()}")
+    temporary.write_text(json.dumps([key, [row, listed, lines, sorted(servers), list(unknown)]]))
+    temporary.rename(path)
+    return result
+
+
+def described(out):
+    return saved(out)[1] if (out / "done").exists() else listing(out, differences(out))
+
+
+def summary(bases, lane, jobs=1, texts=None):
     base, build = bases[0], json.loads((bases[0] / "build.json").read_text())
     for name in "upstream", "ori":
         version = dict(line.split(": ", 1) for line in build[name]["version"].splitlines() if ": " in line)
         print(f"# {name}: commit {version.get('built from commit', 'unknown')}, sha256 of git {build[name]['programs']['bin/git']}")
     print(f"# lane {lane}")
     # The same recordings have other classes with other rules, and beside those of an upstream with a stable sort.
-    evaluation = ("compare.py", "processes.py", "snapshot.py", "packs.py", "differences.tsv")
+    evaluation = ("compare.py", "processes.py", "snapshot.py", "packs.py", "differences.tsv", "bitmaps.tsv")
     print(f"# evaluated with {' '.join(f'{name} {hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()[:16]}' for name in evaluation)}")
     print(f"# parts: {' '.join(b.name for b in bases)}")
     beside = sorted(p.parent.name for b in bases for p in b.with_name(f"{b.name}-qsort").glob(f"{lane}/*/done"))
@@ -1169,23 +1266,13 @@ def summary(bases, lane):
         print(f"# only {name} has: {' '.join(found) or 'nothing'}")
     print("# script\ttests\tprocesses\tstatus of ori\tdifferences")
     unexplained, servers, unknown = [], set(), {}
-    for out in sorted((p.parent for b in bases for p in b.glob(f"{lane}/*/done")), key=lambda out: out.name):
-        store = snapshot.Store(out.parents[1] / "contents")
-        upstream, ori, total = Run(out / "upstream", store), Run(out / "ori", store), 0
-        todo = list(ori.processes)
-        while todo:
-            process = todo.pop()
-            total += 1
-            todo += process.children
-            if process.observed and process.status is None:
-                unknown.setdefault((out.name, process.test, " ".join(process.argv)[:200]), None)
-        for side in "upstream", "ori":
-            servers.update((out.name, side, command) for run in out.glob(f"{side}*/result.json")
-                           for command in json.loads(run.read_text()).get("left", ()))
-        found = differences(out)
-        print(out.name, len(ori.states), total, "timeout" if ori.result["timeout"] else ori.result["exit"],
-              count(found), sep="\t")
-        unexplained += [(store, out.name, *d) for d in found if d[-1] in (*UNEXPLAINED, "clock", "timing", *EXAMINED[2:])]
+    for row, listed, *more in many(saved, sorted((p.parent for b in bases for p in b.glob(f"{lane}/*/done")), key=lambda out: out.name), jobs):
+        print(row, flush=True)
+        if texts:
+            print(listed, end="", file=texts)
+        unexplained += more[0]
+        servers |= more[1]
+        unknown.update(more[2])
     print("# script\truns before the last one, repeated since fseventsd started again meanwhile, see events.py")
     for out in sorted((p for b in bases for p in b.glob(f"repeated/{lane}/*")), key=lambda out: out.name):
         print(out.name.replace(".", "\t"), count(differences(out)), sep="\t")
@@ -1199,10 +1286,8 @@ def summary(bases, lane):
     for place in unknown:
         print(*(str(v).replace(str(WORK), "<work>") for v in place), sep="\t")
     print("# script\ttest\tclass\tkind\twhere\tupstream -> ori")
-    for store, name, kind, test, where, a, b, rule in unexplained:
-        shown = fields(a, b, store) if kind in WITH_TEXT else f"{a} -> {b}"
-        print(name, test, rule or "always", kind, repr(where)[1:-1].replace(str(WORK), "<work>")[:300],
-              shown.replace(str(WORK), "<work>"), sep="\t")
+    for line in unexplained:
+        print(line)
 
 
 def main():
@@ -1211,6 +1296,8 @@ def main():
     ap.add_argument("--lane", default="sha1-files")
     ap.add_argument("--kind")
     ap.add_argument("--summary", action="store_true", help="one line for each script, to be committed")
+    ap.add_argument("--text", help="with --summary: a file for what -v prints, of the scripts that are complete")
+    ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--all", action="store_true", help="also what is classified")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("scripts", nargs="*")
@@ -1220,17 +1307,17 @@ def main():
     if problems or not bases:
         sys.exit("\n".join(problems) or f"nothing is recorded as {a.label}")
     if a.summary:
-        summary(bases, a.lane)
+        with open(a.text, "w", errors="backslashreplace") if a.text else contextlib.nullcontext() as texts:
+            summary(bases, a.lane, a.jobs, texts)
         return
-    for out in sorted((out for b in bases for out in b.glob(f"{a.lane}/*")), key=lambda out: out.name):
-        store = snapshot.Store(out.parents[1] / "contents")
-        if a.scripts and not any(out.name.startswith(s) for s in a.scripts) or not (out / "ori/result.json").exists():
-            continue
-        found = differences(out)
-        print(f"== {out.name}: {count(found)}{'' if (out / 'done').exists() else ', NOT COMPLETE'}")
-        for d in found:
-            if (a.all or d[-1] in UNEXPLAINED) and a.kind in (None, d[0]):
-                show(d, store, a.verbose)
+    outs = sorted((out for b in bases for out in b.glob(f"{a.lane}/*") if (out / "ori/result.json").exists() and
+                   (not a.scripts or any(out.name.startswith(s) for s in a.scripts))), key=lambda out: out.name)
+    if a.verbose and not a.all and not a.kind:
+        for listed in many(described, outs, a.jobs):
+            print(listed, end="", flush=True)
+        return
+    for out, found in zip(outs, many(differences, outs, a.jobs)):
+        print(listing(out, found, a.all, a.kind, a.verbose), end="", flush=True)
 
 
 for pattern in TEMPORARY, RANDOM, EXEC_PATH, HTTPD, CURL, SESSION, *(p for p, _ in TRACE):
