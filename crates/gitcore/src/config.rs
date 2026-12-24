@@ -4,6 +4,7 @@
 // Copyright (C) Johannes Schindelin, 2005
 
 use crate::abspath::{absolute_path, is_absolute_path, is_dir_sep, realpath};
+use crate::cstdlib::StrCase;
 use crate::ctype::{isalnum, isalpha, isspace};
 use crate::exec_cmd::system_path;
 use crate::hash::ObjectId;
@@ -274,7 +275,7 @@ fn include_by_path(kvi: &KeyValueInfo, path: Option<&[u8]>, cond: &[u8], icase: 
                 return None;
             }
             let (p, t) = (&pattern[..prefix], &text[..prefix]);
-            if if icase { !p.eq_ignore_ascii_case(t) } else { p != t } {
+            if if icase { !p.strcaseeq(t) } else { p != t } {
                 return None;
             }
         }
@@ -1758,7 +1759,7 @@ impl StoreData<'_> {
                 return error!("invalid section name '{}'", b(var));
             }
             let (name, want) = (&var[..var.len() - 1], &self.key[..self.baselen]);
-            is_keys_section = if cs.subsection_case_sensitive { name.eq_ignore_ascii_case(want) } else { name == want };
+            is_keys_section = if cs.subsection_case_sensitive { name.strcaseeq(want) } else { name == want };
             self.is_keys_section = is_keys_section;
             if is_keys_section {
                 self.section_seen = true;
@@ -2000,8 +2001,7 @@ fn set_multivar_locked(
             return write_error(lock.path());
         }
     } else {
-        let ret = rewrite_config(lock, fd, in_fd, config_filename, &mut store, key, value, pattern, comment);
-        close(in_fd);
+        let ret = rewrite_config(lock, fd, Fd(in_fd), config_filename, &mut store, key, value, pattern, comment);
         if ret != 0 {
             return ret;
         }
@@ -2018,7 +2018,7 @@ fn set_multivar_locked(
 fn rewrite_config<'a>(
     lock: &LockFile,
     fd: i32,
-    in_fd: i32,
+    in_fd: Fd,
     config_filename: &[u8],
     store: &mut StoreData<'a>,
     key: &[u8],
@@ -2065,17 +2065,18 @@ fn rewrite_config<'a>(
     if (store.seen_nr == 0 && value.is_none()) || (store.seen_nr > 1 && !store.multi_replace) {
         return CONFIG_NOTHING_SET;
     }
-    let Some(st) = fstat(in_fd) else {
+    let Some(st) = fstat(in_fd.0) else {
         error_errno!("fstat on {} failed", b(config_filename));
         return CONFIG_INVALID_FILE;
     };
-    let Some(contents) = Mmap::map(in_fd, 0, st.st_size as usize) else {
+    let Some(contents) = Mmap::map(in_fd.0, 0, st.st_size as usize) else {
         if errno() == libc::ENODEV && s_isdir(st.st_mode) {
             set_errno(libc::EISDIR);
         }
         error_errno!("unable to mmap '{}'{}", b(config_filename), mmap_os_err());
         return CONFIG_INVALID_FILE;
     };
+    drop(in_fd);
     if chmod(lock.path(), u32::from(st.st_mode) & 0o7777) < 0 {
         error_errno!("chmod on {} failed", b(lock.path()));
         return CONFIG_NO_WRITE;
@@ -2420,5 +2421,5 @@ pub fn parse_config_key<'a>(var: &'a [u8], section: &[u8]) -> Option<(Option<&'a
 }
 
 pub fn lookup_config(mapping: &[Option<&str>], var: &[u8]) -> Option<usize> {
-    mapping.iter().position(|n| n.is_some_and(|n| n.as_bytes().eq_ignore_ascii_case(var)))
+    mapping.iter().position(|n| n.is_some_and(|n| n.as_bytes().strcaseeq(var)))
 }

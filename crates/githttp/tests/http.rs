@@ -1236,7 +1236,7 @@ impl Smart {
             self.reset();
             let mut cmd = test.command(Path::new("/bin/sh"));
             cmd.args(["-c", &test.fill(script)]).env("GIT_EXEC_PATH", &self.dirs[i]);
-            cmd.env("PATH", format!("{}:/usr/bin:/bin", self.dirs[i].display()));
+            cmd.env("PATH", test.path(&self.dirs[i]));
             for role in ["AUTHOR", "COMMITTER"] {
                 cmd.env(format!("GIT_{role}_NAME"), "A").env(format!("GIT_{role}_EMAIL"), "a@example.com");
                 cmd.env(format!("GIT_{role}_DATE"), "1700000000 +0000");

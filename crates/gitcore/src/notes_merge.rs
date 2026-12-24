@@ -552,10 +552,10 @@ impl NotesMergeOptions {
             die!("partial notes commit has empty message");
         }
 
-        let Some(dir) = read_dir(&path) else { die_errno!(raw "could not open {}", b(&path)) };
+        let Some(mut dir) = read_dir(&path) else { die_errno!(raw "could not open {}", b(&path)) };
         path.push(b'/');
         let baselen = path.len();
-        for e in dir {
+        for e in dir.by_ref() {
             let Some(obj_oid) = get_oid_hex(&e.name, r.hash_algo()) else {
                 if self.verbosity >= 3 {
                     printf!("Skipping non-SHA1 entry '{}{}'\n", b(&path), b(&e.name));
@@ -581,6 +581,7 @@ impl NotesMergeOptions {
         if self.verbosity >= 4 {
             printf!("Finalized notes merge commit: {}\n", oid);
         }
+        drop(dir);
         oid
     }
 

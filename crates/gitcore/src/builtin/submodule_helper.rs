@@ -33,6 +33,7 @@ use crate::parse_options::*;
 use crate::parse_options_cb::*;
 use crate::path::{file_exists, relative_path, repo_git_path, safe_create_leading_directories, submodule_git_path};
 use crate::pathspec::{PATHSPEC_PREFER_FULL, Pathspec, parse_pathspec};
+use crate::precompose_utf8::precompose_argv_prefix;
 use crate::quote::sq_quote_buf;
 use crate::read_cache::CeRef;
 use crate::refs::{get_main_ref_store, repo_get_submodule_ref_store};
@@ -740,6 +741,7 @@ fn compute_summary_module_list(head_oid: Option<&ObjectId>, info: &SummaryCb) {
     repo_config(Some(repo), &mut git_diff_basic_config);
     let mut rev = RevInfo::new(repo, info.prefix);
     rev.abbrev = 0;
+    precompose_argv_prefix(&mut diff_args, None);
     setup_revisions(diff_args, &mut rev, None);
     let list: Rc<RefCell<Vec<ModuleCb>>> = Rc::default();
     let sink = list.clone();

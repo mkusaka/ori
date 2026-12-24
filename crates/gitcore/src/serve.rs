@@ -6,7 +6,7 @@ use crate::hash::HashAlgo;
 use crate::ls_refs::{ls_refs, ls_refs_advertise};
 use crate::pkt_line::{
     PACKET_READ_CHOMP_NEWLINE, PACKET_READ_DIE_ON_ERR_PACKET, PACKET_READ_GENTLE_ON_EOF, PacketReadStatus,
-    PacketReader, packet_flush, packet_write,
+    PacketReader, packet_flush, packet_write, packet_write_fmt,
 };
 use crate::promisor_remote::{mark_promisor_remotes_as_accepted, promisor_remote_info};
 use crate::protocol_caps::cap_object_info;
@@ -138,7 +138,7 @@ impl Capability {
 
 pub fn protocol_v2_advertise_capabilities(r: &'static Repository) {
     // serve by default supports v2
-    packet_write(1, b"version 2\n");
+    packet_write_fmt(1, format_args!("version 2\n"));
     for c in CAPABILITIES {
         let Some(value) = c.advertise(r) else { continue };
         let separator = if value.is_empty() { "" } else { "=" };

@@ -7,6 +7,7 @@ use crate::combine_diff::diff_tree_combined_merge;
 use crate::commit::{clear_commit_marks, lookup_commit_reference};
 use crate::commit_reach::repo_get_merge_bases;
 use crate::config::{git_config_bool, repo_config, repo_config_rename_section_in_file, repo_config_set_in_file_gently};
+use crate::cstdlib::StrCase;
 use crate::diff::*;
 use crate::diffcore::{DIRTY_SUBMODULE_MODIFIED, DIRTY_SUBMODULE_UNTRACKED, DiffQueue};
 use crate::dir::{connect_work_tree_and_git_dir, is_empty_dir, match_pathspec, read_dir, relocate_gitdir};
@@ -1426,9 +1427,7 @@ fn check_casefolding_conflict(git_dir: &[u8], submodule_name: &[u8], suffixes_ma
     }
     let Some(mut dir) = read_dir(modules_dir) else { return false };
     !dir.any(|de| {
-        (suffixes_match || is_git_directory(git_dir))
-            && de.name.eq_ignore_ascii_case(submodule_name)
-            && de.name != submodule_name
+        (suffixes_match || is_git_directory(git_dir)) && de.name.strcaseeq(submodule_name) && de.name != submodule_name
     })
 }
 

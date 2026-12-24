@@ -2,6 +2,9 @@
 //! `strtol()` family, which upstream uses to scan text: leading white space
 //! and a sign are accepted, and overflow saturates.
 
+use crate::wrapper::cstr;
+use std::cmp::Ordering;
+
 /// `*(s + i)` for a NUL-terminated string: the terminator past the end.
 pub(crate) fn at(s: &[u8], i: usize) -> u8 {
     s.get(i).copied().unwrap_or(0)
@@ -10,6 +13,47 @@ pub(crate) fn at(s: &[u8], i: usize) -> u8 {
 /// The C string at the start of `s`: what precedes the first NUL.
 pub fn c_str(s: &[u8]) -> &[u8] {
     &s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]
+}
+
+/// `strcasecmp()`. It is that of the system, unlike `istarts_with()` and the
+/// functions of ctype.rs, and depends on the locale: with UTF-8 on macOS, and
+/// with the locales of one byte per character everywhere, bytes above 0x7f
+/// have two cases as well.
+pub fn strcasecmp(a: &[u8], b: &[u8]) -> Ordering {
+    let len = a.len().min(b.len());
+    // SAFETY: strncasecmp() reads up to `len` bytes of both.
+    match unsafe { libc::strncasecmp(a.as_ptr().cast(), b.as_ptr().cast(), len) } {
+        // The strings end here, or before with a NUL in both.
+        0 if a[..len].contains(&0) => Ordering::Equal,
+        0 => at(a, len).cmp(&at(b, len)),
+        n => n.cmp(&0),
+    }
+}
+
+/// `strncasecmp()`, see [`strcasecmp`].
+pub fn strncasecmp(a: &[u8], b: &[u8], n: usize) -> Ordering {
+    strcasecmp(&a[..a.len().min(n)], &b[..b.len().min(n)])
+}
+
+/// `strcasestr()`: the position, see [`strcasecmp`].
+pub fn strcasestr(s: &[u8], needle: &[u8]) -> Option<usize> {
+    let (s, needle) = (cstr(s), cstr(needle));
+    // SAFETY: both are NUL-terminated, and the result points into the first.
+    unsafe {
+        let found = libc::strcasestr(s.as_ptr(), needle.as_ptr());
+        (!found.is_null()).then(|| found.offset_from(s.as_ptr()) as usize)
+    }
+}
+
+pub trait StrCase {
+    /// `!strcasecmp()`, see [`strcasecmp`].
+    fn strcaseeq(&self, other: &[u8]) -> bool;
+}
+
+impl StrCase for [u8] {
+    fn strcaseeq(&self, other: &[u8]) -> bool {
+        strcasecmp(self, other).is_eq()
+    }
 }
 
 /// Returns the sign, the magnitude (`None` on overflow) and the number of

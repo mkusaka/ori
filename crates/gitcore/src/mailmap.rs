@@ -1,5 +1,6 @@
 //! Canonical names and email addresses of people. Ported from mailmap.c.
 
+use crate::cstdlib::strcasecmp;
 use crate::ctype::isspace;
 use crate::object::ObjectType;
 use crate::object_name::repo_get_oid;
@@ -10,7 +11,6 @@ use crate::strbuf;
 use crate::string_list::StringList;
 use crate::usage::{b, errno};
 use crate::wrapper::{open, open_nofollow};
-use std::cmp::Ordering;
 
 /// `struct mailmap_info`: what replaces a name and an email address.
 #[derive(Clone, Debug, Default)]
@@ -36,11 +36,6 @@ pub struct Mailmap {
     map: StringList<MailmapEntry>,
 }
 
-/// `strcasecmp()`
-fn namemap_cmp(a: &[u8], b: &[u8]) -> Ordering {
-    a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase))
-}
-
 /// Splits a line into the name, the email address and the rest.
 #[allow(clippy::type_complexity)]
 fn parse_name_and_email(buffer: &[u8], allow_empty_email: bool) -> Option<(Option<&[u8]>, &[u8], &[u8])> {
@@ -58,7 +53,7 @@ fn parse_name_and_email(buffer: &[u8], allow_empty_email: bool) -> Option<(Optio
 
 impl Default for Mailmap {
     fn default() -> Self {
-        Mailmap { map: StringList::with_cmp(namemap_cmp) }
+        Mailmap { map: StringList::with_cmp(strcasecmp) }
     }
 }
 
@@ -75,7 +70,7 @@ impl Mailmap {
         let item = self.map.insert(old_email);
         let me = item.util.get_or_insert_with(|| MailmapEntry {
             simple: MailmapInfo::default(),
-            namemap: StringList::with_cmp(namemap_cmp),
+            namemap: StringList::with_cmp(strcasecmp),
         });
         match old_name {
             None => {

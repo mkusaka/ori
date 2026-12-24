@@ -4,10 +4,10 @@ use crate::connect::{
     CONNECT_DIAG_URL, CONNECT_VERBOSE, GitConnectService, discover_version, finish_connect, get_remote_heads,
     get_remote_refs, git_connect,
 };
-use crate::cstdlib::strtol;
 use crate::fetch_pack::{FetchPackArgs, fetch_pack, report_unmatched_refs};
 use crate::hex::parse_oid_hex;
 use crate::oid_array::OidArray;
+use crate::parse::strtoimax;
 use crate::pkt_line::{
     PACKET_READ_CHOMP_NEWLINE, PACKET_READ_DIE_ON_ERR_PACKET, PACKET_READ_GENTLE_ON_EOF, PacketReader,
     packet_read_line, packet_trace_identity,
@@ -17,7 +17,7 @@ use crate::remote::{RefPtr, alloc_ref};
 use crate::repository::{Repository, the_repository};
 use crate::stdio::{flush_stdout, stdin};
 use crate::strbuf;
-use crate::string_list::StringList;
+use crate::transport::PackLockfiles;
 use crate::usage::{b, show_usage_if_asked};
 use crate::wrapper::close;
 
@@ -73,7 +73,7 @@ fn parse_option(arg: &[u8], args: &mut FetchPackArgs, uses_pack_lockfiles: &mut 
             if let Some(value) = value("--upload-pack=").or_else(|| value("--exec=")) {
                 args.uploadpack = value.to_vec();
             } else if let Some(value) = value("--depth=") {
-                args.depth = strtol(value).0 as i32;
+                args.depth = strtoimax(value, 0).0 as i32;
             } else if let Some(value) = value("--shallow-since=") {
                 args.deepen_since = Some(value.to_vec());
             } else if let Some(value) = value("--shallow-exclude=") {
@@ -145,11 +145,11 @@ pub fn cmd_fetch_pack(argv: Vec<Vec<u8>>, _prefix: Option<&'static [u8]>, repo: 
         _ => get_remote_heads(&mut reader, 0, None, Some(&mut shallow)),
     };
 
-    let mut pack_lockfiles = StringList::default();
+    let mut pack_lockfiles = PackLockfiles::default();
     let lockfiles = uses_pack_lockfiles.then_some(&mut pack_lockfiles);
     let fetched_refs = fetch_pack(&mut args, &mut fd, &remote_refs, &mut sought, &mut shallow, lockfiles, version);
 
-    let mut lockfiles = pack_lockfiles.strings();
+    let mut lockfiles = pack_lockfiles.names();
     if let Some(lockfile) = lockfiles.next() {
         printf!("lock {}\n", b(lockfile));
         flush_stdout();

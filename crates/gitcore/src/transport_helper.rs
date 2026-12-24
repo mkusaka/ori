@@ -22,7 +22,6 @@ use crate::sigchain;
 use crate::stdio::{Stream, exit};
 use crate::strbuf;
 use crate::string_list::StringList;
-use crate::tempfile::register_tempfile;
 use crate::transport::*;
 use crate::usage::{b, errno, io_strerror};
 use crate::wrapper::{close, getenv, rename, write_in_full, xread, xwrite};
@@ -497,18 +496,17 @@ impl Transport {
         let data = self.helper();
         data.sendline(&buf);
 
-        let mut lockfiles = Vec::new();
-        let locked = !self.pack_lockfiles.is_empty();
+        let mut pack_lockfiles = std::mem::take(&mut self.pack_lockfiles);
         let data = self.helper();
         loop {
             let received = data.recvline_or_exit();
             let line = c_str(&received);
             let options = &mut data.transport_options;
             if let Some(name) = line.strip_prefix(b"lock ") {
-                if locked || !lockfiles.is_empty() {
+                if !pack_lockfiles.is_empty() {
                     warning!("{} also locked {}", b(&data.name), b(name));
                 } else {
-                    lockfiles.push((name.to_vec(), register_tempfile(name)));
+                    pack_lockfiles.append(name);
                 }
             } else if data.check_connectivity
                 && options.check_self_contained_and_connected
@@ -521,9 +519,7 @@ impl Transport {
                 warning!("{} unexpectedly said: '{}'", b(&data.name), b(line));
             }
         }
-        for (name, registered) in lockfiles {
-            self.pack_lockfiles.append(name).util = Some(registered);
-        }
+        self.pack_lockfiles = pack_lockfiles;
         the_repository().objects().reprepare();
         0
     }

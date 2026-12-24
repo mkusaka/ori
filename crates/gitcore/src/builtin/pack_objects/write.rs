@@ -673,7 +673,9 @@ impl Packer {
             let Some((pack_hash_hex, uri)) = self.opt.configured_exclusions.get(oid) else {
                 BUG!("configured exclusion wasn't configured");
             };
-            let _ = write_in_full(1, &[pack_hash_hex, b" ".as_slice(), uri, b"\n"].concat());
+            for part in [pack_hash_hex, b" ".as_slice(), uri, b"\n"] {
+                let _ = write_in_full(1, part);
+            }
         }
     }
 

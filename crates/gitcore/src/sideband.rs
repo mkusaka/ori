@@ -8,15 +8,16 @@ use crate::color::{
     color_parse, git_config_colorbool, is_terminal_dumb, want_color_fd,
 };
 use crate::config::{KeyValueInfo, config_error_nonbool, git_config_bool, git_die_config_linenr, repo_config};
-use crate::cstdlib::c_str;
+use crate::cstdlib::{StrCase, c_str};
 use crate::ctype::{isalnum, iscntrl, isspace};
 use crate::parse::git_parse_maybe_bool;
 use crate::pkt_line::{PacketReadStatus, packet_header};
 use crate::repository::the_repository;
-use crate::run_command::{check_pipe, in_async};
+use crate::run_command::in_async;
 use crate::urlmatch::{UrlmatchCallbacks, UrlmatchConfig, url_normalize, urlmatch_config_entry};
-use crate::usage::{b, errno};
+use crate::usage::b;
 use crate::wrapper::write_in_full;
+use crate::write_or_die::writev_or_die;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// `enum sideband_type`
@@ -265,7 +266,7 @@ fn maybe_colorize_sideband(dest: &mut Vec<u8>, src: &[u8]) {
         // Match case insensitively, so we colorize output from existing servers
         // regardless of the case that they use for their messages. We only
         // highlight the word precisely, so "successful" stays uncolored.
-        if src.get(..len).is_some_and(|word| word.eq_ignore_ascii_case(keyword.as_bytes()))
+        if src.get(..len).is_some_and(|word| word.strcaseeq(keyword.as_bytes()))
             && !src.get(len).is_some_and(|c| isalnum(*c))
         {
             dest.extend_from_slice(color);
@@ -394,14 +395,9 @@ pub fn demultiplex_sideband(
 /// multiplexed packet stream. Without a band, sends plain packets.
 pub fn send_sideband(fd: i32, band: Option<u8>, data: &[u8], packet_max: usize) {
     for chunk in data.chunks(packet_max - 5) {
-        // In one piece, as upstream does with writev().
-        let mut packet = packet_header(chunk.len() + 4 + usize::from(band.is_some())).to_vec();
-        packet.extend(band);
-        packet.extend_from_slice(chunk);
-        if !write_in_full(fd, &packet) {
-            check_pipe(errno());
-            die_errno!("writev error");
-        }
+        let mut hdr = packet_header(chunk.len() + 4 + usize::from(band.is_some())).to_vec();
+        hdr.extend(band);
+        writev_or_die(fd, &mut [&hdr, chunk]);
     }
 }
 

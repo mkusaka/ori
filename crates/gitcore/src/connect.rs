@@ -4,7 +4,7 @@
 use crate::alias::split_cmdline;
 use crate::bundle_uri::{BundleList, bundle_uri_parse_line};
 use crate::config::{config_error_nonbool, repo_config};
-use crate::cstdlib::{c_str, strtol};
+use crate::cstdlib::{StrCase, c_str, strtol};
 use crate::ctype::isspace;
 use crate::environment::{LOCAL_REPO_ENV, git_default_config};
 use crate::gettext::Translated;
@@ -836,11 +836,11 @@ fn determine_ssh_variant(ssh_command: &[u8], is_cmdline: bool) -> Option<SshVari
         return Some(variant);
     }
     let program = if is_cmdline { split_cmdline(ssh_command).ok()?.into_iter().next()? } else { ssh_command.to_vec() };
-    let name = program.rsplit(|c| *c == b'/').find(|name| !name.is_empty()).unwrap_or_default().to_ascii_lowercase();
-    match name.strip_suffix(b".exe").unwrap_or(&name) {
-        b"ssh" => Some(SshVariant::Ssh),
-        b"plink" => Some(SshVariant::Plink),
-        b"tortoiseplink" => Some(SshVariant::TortoisePlink),
+    let name = program.rsplit(|c| *c == b'/').find(|name| !name.is_empty()).unwrap_or_default();
+    match name {
+        v if v.strcaseeq(b"ssh") || v.strcaseeq(b"ssh.exe") => Some(SshVariant::Ssh),
+        v if v.strcaseeq(b"plink") || v.strcaseeq(b"plink.exe") => Some(SshVariant::Plink),
+        v if v.strcaseeq(b"tortoiseplink") || v.strcaseeq(b"tortoiseplink.exe") => Some(SshVariant::TortoisePlink),
         _ => None,
     }
 }

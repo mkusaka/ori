@@ -1,6 +1,7 @@
 //! Per-repository state. Ported from repository.c and repo-settings.c.
 
 use crate::config::{ConfigSet, git_config_perm};
+use crate::cstdlib::StrCase;
 use crate::environment::RepoConfigValues;
 use crate::fsmonitor_settings::FsmonitorSettings;
 use crate::hash::{HashAlgo, ObjectId};
@@ -539,11 +540,11 @@ impl Repository {
             }
         }
         if let Some(v) = self.config_get_string_tmp("fetch.negotiationalgorithm") {
-            s.fetch_negotiation_algorithm = match v.to_ascii_lowercase().as_slice() {
-                b"skipping" => FetchNegotiation::Skipping,
-                b"noop" => FetchNegotiation::Noop,
-                b"consecutive" => FetchNegotiation::Consecutive,
-                b"default" => s.fetch_negotiation_algorithm,
+            s.fetch_negotiation_algorithm = match &v[..] {
+                v if v.strcaseeq(b"skipping") => FetchNegotiation::Skipping,
+                v if v.strcaseeq(b"noop") => FetchNegotiation::Noop,
+                v if v.strcaseeq(b"consecutive") => FetchNegotiation::Consecutive,
+                v if v.strcaseeq(b"default") => s.fetch_negotiation_algorithm,
                 _ => die!("unknown fetch negotiation algorithm '{}'", b(&v)),
             };
         }

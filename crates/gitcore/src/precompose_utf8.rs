@@ -7,7 +7,7 @@ use crate::repository::the_repository;
 use crate::{
     config::repo_config_set,
     path::repo_git_path,
-    usage::b,
+    usage::{b, errno, set_errno},
     utf8::{Iconv, reencode_string_iconv},
     wrapper::{access, close, open, unlink},
 };
@@ -77,10 +77,11 @@ pub fn precompose_argv_prefix(argv: &mut [Vec<u8>], prefix: Option<&'static [u8]
 }
 
 /// Converts a directory entry. Unlike in the functions above, a missing
-/// setting means no conversion.
+/// setting means no conversion. Keeps errno.
 pub fn precompose_entry_name(name: Vec<u8>) -> Vec<u8> {
     #[cfg(target_os = "macos")]
     if !name.is_ascii() && the_repository().cfg().precomposed_unicode.get() == Some(true) {
+        let saved_errno = errno();
         let Some(mut conv) = Iconv::open(b"UTF-8", b"UTF-8-MAC") else {
             die!(
                 raw "iconv_open({},{}) failed, but needed:\n    precomposed unicode is not supported.\n    If you want to use decomposed unicode, run\n    \"git config core.precomposeunicode false\"\n",
@@ -89,7 +90,9 @@ pub fn precompose_entry_name(name: Vec<u8>) -> Vec<u8> {
             );
         };
         // Names that cannot be converted are shown as they are.
-        return reencode_string_iconv(&name, &mut conv, 0).unwrap_or(name);
+        let name = reencode_string_iconv(&name, &mut conv, 0).unwrap_or(name);
+        set_errno(saved_errno);
+        return name;
     }
     name
 }

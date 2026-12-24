@@ -295,7 +295,10 @@ fn write_bundle_refs(bundle_fd: i32, revs: &RevInfo, pending: &ObjectArray) -> u
             continue;
         }
 
-        write_or_die(bundle_fd, &xstrfmt!("{} {}\n", entry.item.oid, b(&display_ref)));
+        write_or_die(bundle_fd, entry.item.oid.to_string().as_bytes());
+        write_or_die(bundle_fd, b" ");
+        write_or_die(bundle_fd, &display_ref);
+        write_or_die(bundle_fd, b"\n");
         objects.insert(display_ref);
     }
 
@@ -315,6 +318,8 @@ impl ShowObjects for BundlePrerequisites<'_> {
         if !commit.object.has(BOUNDARY) {
             return;
         }
+        write_or_die(self.fd, &xstrfmt!("-{} ", commit.object.oid));
+
         let mut ctx = PrettyPrintContext {
             fmt: CmitFmt::Oneline,
             output_encoding: Some(get_log_output_encoding()),
@@ -323,11 +328,11 @@ impl ShowObjects for BundlePrerequisites<'_> {
         let mut buf = Vec::new();
         pretty_print_commit(&mut ctx, commit, &mut buf);
         strbuf::trim(&mut buf);
-        let subject = &buf[..];
 
         commit.object.set_flags(UNINTERESTING);
-        add_object_array(commit.obj(), Some(subject), self.pending);
-        write_or_die(self.fd, &xstrfmt!("-{} {}\n", commit.object.oid, b(subject)));
+        add_object_array(commit.obj(), Some(&buf), self.pending);
+        buf.push(b'\n');
+        write_or_die(self.fd, &buf);
     }
 
     fn show_object(&mut self, _: &mut RevInfo, _: ObjectRef, _: &[u8]) {}
@@ -378,9 +383,13 @@ pub fn create_bundle(
         write_or_die(bundle_fd, V2_BUNDLE_SIGNATURE);
     } else {
         write_or_die(bundle_fd, V3_BUNDLE_SIGNATURE);
-        write_or_die(bundle_fd, &xstrfmt!("@object-format={}\n", r.hash_algo().name()));
+        for part in ["@object-format=", r.hash_algo().name(), "\n"] {
+            write_or_die(bundle_fd, part.as_bytes());
+        }
         if has_filter {
-            write_or_die(bundle_fd, &[b"@filter=", revs.filter.expand_spec(), b"\n"].concat());
+            for part in [b"@filter=", revs.filter.expand_spec(), b"\n"] {
+                write_or_die(bundle_fd, part);
+            }
         }
     }
 

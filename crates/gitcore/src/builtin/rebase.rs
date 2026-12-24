@@ -10,6 +10,7 @@ use crate::commit::{
 };
 use crate::commit_reach::repo_get_merge_bases;
 use crate::config::{git_config_bool, git_config_string, repo_config};
+use crate::cstdlib::StrCase;
 use crate::ctype::isspace;
 use crate::diff::{
     DIFF_DETECT_RENAME, DIFF_FORMAT_DIFFSTAT, DIFF_FORMAT_SUMMARY, DiffOptions, diff_flush, diff_setup_done,
@@ -760,11 +761,11 @@ fn can_fast_forward(options: &RebaseOptions, branch_base: Option<&ObjectId>) -> 
 }
 
 fn parse_empty_value(value: &[u8]) -> Empty {
-    match value.to_ascii_lowercase().as_slice() {
-        b"drop" => Empty::Drop,
-        b"keep" => Empty::Keep,
-        b"stop" => Empty::Stop,
-        b"ask" => {
+    match value {
+        v if v.strcaseeq(b"drop") => Empty::Drop,
+        v if v.strcaseeq(b"keep") => Empty::Keep,
+        v if v.strcaseeq(b"stop") => Empty::Stop,
+        v if v.strcaseeq(b"ask") => {
             warning!("--empty=ask is deprecated; use '--empty=stop' instead.");
             Empty::Stop
         }

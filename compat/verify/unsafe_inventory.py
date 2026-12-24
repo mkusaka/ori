@@ -42,6 +42,7 @@ RULES = [
     (r"run_command\.rs", r"\b(fork|exec\w*|execv\w*|dup2|_exit)\b", "U13"),
     (r"run_command\.rs", r"\b(as_ref|transmute|kill)\b", "U05"),
     (r"", r"signal handler|async-signal|sigaction|\bsignal\(|sighandler", "U05"),
+    (r"gitcore/src/transport\.rs", r"leaked boxes", "U05"),
     (r"git_zlib\.rs", r"", "U06"),
     (r"", r"\bz::|libz_sys|deflate|inflate|crc32", "U06"),
     (r"(pcre2|regex)\.rs", r"", "U07"),

@@ -87,7 +87,7 @@ impl Pair {
         let git = exe.ancestors().map(|p| p.join("git")).find(|p| p.is_file()).expect("the workspace has been built");
         let bin = PathBuf::from(format!("{}-bin", repo.dir.display()));
         std::fs::create_dir(&bin).unwrap();
-        symlink(git, bin.join("git")).unwrap();
+        upstream::programs::install(&git, &bin);
         Some(Pair { repo, bin })
     }
 

@@ -3,6 +3,7 @@
 use super::*;
 use crate::color::*;
 use crate::config::*;
+use crate::cstdlib::StrCase;
 use crate::ctype::isdigit;
 use crate::environment::{Flag, Int, Text, git_default_config};
 use crate::parse::git_parse_maybe_bool;
@@ -151,7 +152,7 @@ pub(super) fn diff_color(ix: ColorDiff) -> &'static [u8] {
 }
 
 fn parse_diff_color_slot(var: &[u8]) -> Option<usize> {
-    if var.eq_ignore_ascii_case(b"plain") {
+    if var.strcaseeq(b"plain") {
         return Some(ColorDiff::Context as usize);
     }
     lookup_config(&COLOR_DIFF_SLOTS, var)
@@ -226,7 +227,7 @@ pub fn handle_ignore_submodules_arg(flags: &mut DiffFlags, arg: &[u8]) {
 pub fn git_config_rename(var: &[u8], value: Option<&[u8]>) -> i32 {
     match value {
         None => DIFF_DETECT_RENAME,
-        Some(v) if v.eq_ignore_ascii_case(b"copies") || v.eq_ignore_ascii_case(b"copy") => DIFF_DETECT_COPY,
+        Some(v) if v.strcaseeq(b"copies") || v.strcaseeq(b"copy") => DIFF_DETECT_COPY,
         Some(_) if git_config_bool(var, value) => DIFF_DETECT_RENAME,
         Some(_) => 0,
     }
@@ -234,7 +235,7 @@ pub fn git_config_rename(var: &[u8], value: Option<&[u8]>) -> i32 {
 
 /// The `XDF_*` flags for the algorithm, or `None` if it is unknown.
 pub fn parse_algorithm_value(value: &[u8]) -> Option<u64> {
-    let is = |name: &str| value.eq_ignore_ascii_case(name.as_bytes());
+    let is = |name: &str| value.strcaseeq(name.as_bytes());
     match () {
         () if is("myers") || is("default") => Some(0),
         () if is("minimal") => Some(XDF_NEED_MINIMAL),
@@ -618,5 +619,32 @@ impl DiffOptions {
             diff_set_default_prefix(&mut options);
         }
         options
+    }
+
+    /// `struct diff_options opts = { 0 }` without `repo_diff_setup()`: the configuration does not apply, files are
+    /// broken into pairs and renames are not detected.
+    pub fn zeroed(r: &'static Repository) -> DiffOptions {
+        DiffOptions {
+            orderfile: None,
+            a_prefix: None,
+            b_prefix: None,
+            flags: DiffFlags::default(),
+            use_color: GitColorbool::Never,
+            context: 0,
+            interhunkcontext: 0,
+            break_opt: 0,
+            detect_rename: 0,
+            line_termination: 0,
+            rename_limit: 0,
+            dirstat_permille: 0,
+            abbrev: 0,
+            ws_error_highlight: 0,
+            xdl_opts: 0,
+            submodule_format: DiffSubmoduleFormat::default(),
+            output_indicators: [0; 3],
+            color_moved: ColorMoved::No,
+            color_moved_ws_handling: 0,
+            ..DiffOptions::new(r)
+        }
     }
 }

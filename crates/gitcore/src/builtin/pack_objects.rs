@@ -7,6 +7,7 @@ mod write;
 
 use crate::alloc::CommitRef;
 use crate::config::{config_error_nonbool, git_config_bool, git_config_int, git_config_ulong, repo_config};
+use crate::cstdlib::StrCase;
 use crate::date::approxidate;
 use crate::delta_islands::DeltaIslands;
 use crate::environment::{GRAFTS_KEEP_TRUE_PARENTS, PACK_SIZE_LIMIT_CFG, fspathcmp, git_default_config};
@@ -512,8 +513,8 @@ impl Options {
                     self.allow_pack_reuse = match (git_parse_maybe_bool_text(v), v.unwrap_or_default()) {
                         (Some(true), _) => PackReuse::Single,
                         (Some(false), _) => PackReuse::No,
-                        (None, v) if v.eq_ignore_ascii_case(b"single") => PackReuse::Single,
-                        (None, v) if v.eq_ignore_ascii_case(b"multi") => PackReuse::Multi,
+                        (None, v) if v.strcaseeq(b"single") => PackReuse::Single,
+                        (None, v) if v.strcaseeq(b"multi") => PackReuse::Multi,
                         (None, v) => die!("invalid pack.allowPackReuse value: '{}'", b(v)),
                     }
                 }
@@ -948,10 +949,9 @@ pub fn cmd_pack_objects(
     let default = opt.use_bitmap_index_default && opt.pack_to_stdout;
 
     // "hard" reasons not to use bitmaps; these just won't work at all
-    let use_bitmap_index = opt.use_bitmap_index.unwrap_or(default)
-        && opt.use_internal_rev_list
-        && (opt.pack_to_stdout || opt.write_bitmap_index == 0)
-        && !is_repository_shallow(r);
+    let unusable =
+        !opt.use_internal_rev_list || (!opt.pack_to_stdout && opt.write_bitmap_index != 0) || is_repository_shallow(r);
+    let use_bitmap_index = !unusable && opt.use_bitmap_index.unwrap_or(default);
 
     if opt.pack_to_stdout || !opt.rev_list_all {
         opt.write_bitmap_index = 0;

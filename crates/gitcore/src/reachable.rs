@@ -185,7 +185,6 @@ pub fn mark_reachable_objects(
     progress: Option<&mut Progress>,
 ) {
     let r = the_repository();
-    let refs = get_main_ref_store(r);
 
     // Set up revision parsing, and mark us as being interested
     // in all object types, not just commits.
@@ -197,6 +196,7 @@ pub fn mark_reachable_objects(
     revs.add_index_objects_to_pending(0);
 
     // Add all external refs
+    let refs = get_main_ref_store(r);
     refs.for_each_ref(&mut |reference| add_one_ref(reference, revs));
 
     // detached HEAD is not included in the list above

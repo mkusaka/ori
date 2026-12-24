@@ -3,7 +3,7 @@
 
 use crate::abspath::{absolute_path, realpath};
 use crate::archive::{archive_zip::init_zip_archiver, write_archive};
-use crate::dir::{get_dtype, read_worktree_dir};
+use crate::dir::{get_dtype, read_dir};
 use crate::help::get_version_info;
 use crate::hex::hex_to_bytes;
 use crate::odb::source_files::OdbFilesDir;
@@ -66,19 +66,24 @@ fn dir_file_stats(source: &OdbFilesDir, buf: &mut Vec<u8>) {
 }
 
 fn count_files(path: &[u8]) -> i32 {
-    let Some(dir) = read_worktree_dir(path) else { return 0 };
+    let Some(dir) = read_dir(path) else { return 0 };
     dir.filter(|e| get_dtype(e, path, false) == libc::DT_REG).count() as i32
 }
 
 fn loose_objs_stats(buf: &mut Vec<u8>, path: &[u8]) {
-    let Some(dir) = read_worktree_dir(path) else { return };
+    let Some(dir) = read_dir(path) else { return };
     let mut path = absolute_path(path);
     addf!(*buf, "Object directory stats for {}:\n", b(&path));
     path.push(b'/');
+    let base_path_len = path.len();
     let mut total = 0;
     for e in dir {
-        if e.name.len() == 2 && get_dtype(&e, &path, false) == libc::DT_DIR && hex_to_bytes(&mut [0], &e.name) {
-            let count = count_files(&[&path[..], &e.name, b"/"].concat());
+        // As in C, the path is reset only after the entry was looked at.
+        if get_dtype(&e, &path, false) == libc::DT_DIR && e.name.len() == 2 && hex_to_bytes(&mut [0], &e.name) {
+            path.truncate(base_path_len);
+            path.extend_from_slice(&e.name);
+            path.push(b'/');
+            let count = count_files(&path);
             total += count;
             addf!(*buf, "{} : {:7} files\n", b(&e.name), count);
         }
@@ -90,7 +95,7 @@ fn loose_objs_stats(buf: &mut Vec<u8>, path: &[u8]) {
 fn add_directory_to_archiver(archiver_args: &mut Vec<Vec<u8>>, path: &[u8], recurse: bool) -> bool {
     let at_root = path.is_empty();
     let dir_path: &[u8] = if at_root { b"." } else { path };
-    let Some(dir) = read_worktree_dir(dir_path) else {
+    let Some(dir) = read_dir(dir_path) else {
         if errno() == libc::ENOENT {
             warning!("could not archive missing directory '{}'", b(path));
             return true;

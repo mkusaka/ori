@@ -7,6 +7,7 @@ use crate::usage::{Report, b, errno, set_errno};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ffi::CString;
+use std::io::IoSlice;
 use std::sync::OnceLock;
 
 pub const MAX_IO_SIZE: usize = 8 * 1024 * 1024;
@@ -38,8 +39,19 @@ pub fn unsetenv(name: &str) {
     unsafe { libc::unsetenv(n.as_ptr()) };
 }
 
-/// `open()`, returning -1 and setting errno on failure.
+/// `open()`, returning -1 and setting errno on failure. OPEN_RETURNS_EINTR,
+/// which the build sets on macOS only, makes it go on after a signal.
 pub fn open(path: &[u8], flags: i32, mode: u32) -> i32 {
+    loop {
+        let fd = open_once(path, flags, mode);
+        if fd >= 0 || cfg!(not(target_os = "macos")) || errno() != libc::EINTR {
+            return fd;
+        }
+    }
+}
+
+/// The `open()` of the system, as `fopen()` calls it.
+pub fn open_once(path: &[u8], flags: i32, mode: u32) -> i32 {
     let p = cstr(path);
     // SAFETY: valid C string; mode is passed with its promoted type.
     unsafe { libc::open(p.as_ptr(), flags, mode as libc::c_uint) }
@@ -48,6 +60,17 @@ pub fn open(path: &[u8], flags: i32, mode: u32) -> i32 {
 pub fn close(fd: i32) -> i32 {
     // SAFETY: closing a descriptor number has no memory effects.
     unsafe { libc::close(fd) }
+}
+
+/// A descriptor that is closed at the end of its scope, unless negative.
+pub struct Fd(pub i32);
+
+impl Drop for Fd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            close(self.0);
+        }
+    }
 }
 
 pub fn xopen(path: &[u8], flags: i32, mode: u32) -> i32 {
@@ -130,6 +153,18 @@ pub fn read_in_full(fd: i32, buf: &mut [u8]) -> isize {
     done as isize
 }
 
+/// Like [`read_in_full`], but a file that ends early is an error as well (EIO).
+pub fn read_in_full_or_error(fd: i32, buf: &mut [u8]) -> bool {
+    match read_in_full(fd, buf) {
+        n if n < 0 => false,
+        n if n as usize != buf.len() => {
+            set_errno(libc::EIO);
+            false
+        }
+        _ => true,
+    }
+}
+
 pub fn pread_in_full(fd: i32, buf: &mut [u8], offset: i64) -> isize {
     let mut done = 0;
     while done < buf.len() {
@@ -158,9 +193,57 @@ pub fn write_in_full(fd: i32, mut buf: &[u8]) -> bool {
     true
 }
 
+/// `writev()` with the first `iov` of a call within the limit of the system.
+fn xwritev(fd: i32, iov: &[&[u8]]) -> isize {
+    let mut allowed = MAX_IO_SIZE;
+    let fits = |buf: &&&[u8]| {
+        let fits = buf.len() <= allowed;
+        allowed -= buf.len().min(allowed);
+        fits
+    };
+    let vec: Vec<_> = iov.iter().take_while(fits).map(|buf| IoSlice::new(buf)).collect();
+    // xwrite() deals with a first buffer that is too large.
+    if let ([], Some(first)) = (&vec[..], iov.first()) {
+        return xwrite(fd, first);
+    }
+    loop {
+        // SAFETY: an IoSlice is an iovec on Unix, and the buffers outlive the call.
+        let n = unsafe { libc::writev(fd, vec.as_ptr().cast(), vec.len() as i32) };
+        if n < 0 && (errno() == libc::EINTR || handle_nonblock(fd, libc::POLLOUT)) {
+            continue;
+        }
+        return n;
+    }
+}
+
+/// Like [`write_in_full`], with one call for several buffers.
+#[must_use]
+pub fn writev_in_full(fd: i32, iov: &mut [&[u8]]) -> bool {
+    let mut iov = iov;
+    while !iov.is_empty() {
+        let mut n = match xwritev(fd, iov) {
+            0 => {
+                set_errno(libc::ENOSPC);
+                return false;
+            }
+            n if n < 0 => return false,
+            n => n as usize,
+        };
+        while let Some(first) = iov.first_mut() {
+            if n < first.len() {
+                *first = &first[n..];
+                break;
+            }
+            n -= first.len();
+            iov = &mut iov[1..];
+        }
+    }
+    true
+}
+
 /// `fopen(path, "r")`.
 pub fn fopen_read(path: &[u8]) -> Option<Stream> {
-    let fd = open(path, libc::O_RDONLY, 0);
+    let fd = open_once(path, libc::O_RDONLY, 0);
     if fd < 0 {
         return None;
     }
@@ -187,7 +270,7 @@ pub fn xfopen_read(path: &[u8]) -> Stream {
 }
 
 pub(crate) fn fopen_write(path: &[u8], extra: i32) -> Option<Stream> {
-    let fd = open(path, libc::O_WRONLY | libc::O_CREAT | extra, 0o666);
+    let fd = open_once(path, libc::O_WRONLY | libc::O_CREAT | extra, 0o666);
     (fd >= 0).then(|| Stream::from_fd(fd))
 }
 
@@ -647,5 +730,82 @@ pub fn git_fsync(fd: i32, action: FsyncAction) -> i32 {
             )
         },
         FsyncAction::HardwareFlush => fsync_loop(fd),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use std::time::Duration;
+
+    /// As [`write_in_full`]: also what a call leaves out because a pipe is full,
+    /// or because it is more than MAX_IO_SIZE.
+    #[test]
+    fn writev_writes_everything() {
+        let buf = |len: usize, seed: usize| (0..len).map(|i| (i * 7 + seed) as u8).collect::<Vec<_>>();
+        for lens in [vec![], vec![5, 70_000, 1], vec![3, MAX_IO_SIZE, 2], vec![MAX_IO_SIZE + 9, 4, 0, 5]] {
+            let bufs: Vec<_> = lens.iter().enumerate().map(|(i, &len)| buf(len, i)).collect();
+            let (mut r, w) = std::io::pipe().unwrap();
+            let read = std::thread::spawn(move || {
+                let mut out = Vec::new();
+                std::io::Read::read_to_end(&mut r, &mut out).unwrap();
+                out
+            });
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&w);
+            assert!(writev_in_full(fd, &mut bufs.iter().map(|b| &b[..]).collect::<Vec<_>>()));
+            drop(w);
+            assert!(read.join().unwrap() == bufs.concat());
+        }
+        assert!(!writev_in_full(-1, &mut [b"x", b"y"]));
+        assert_eq!(errno(), libc::EBADF);
+    }
+
+    /// The result of `f`, which opens a FIFO for reading, and errno, when
+    /// signals arrive before somebody else opens it for writing.
+    fn interrupted(name: &str, f: impl FnOnce(&[u8]) -> bool + Send) -> (bool, i32) {
+        extern "C" fn nothing(_: i32) {}
+        let path = std::env::temp_dir().join(format!("ori-fifo-{name}-{}", std::process::id()));
+        let fifo = path.as_os_str().as_bytes();
+        // SAFETY: the handler does nothing, and all pointers are valid.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = nothing as extern "C" fn(i32) as usize;
+            assert_eq!(libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()), 0);
+            assert_eq!(libc::mkfifo(cstr(fifo).as_ptr(), 0o600), 0);
+        }
+        let thread = AtomicU64::new(0);
+        let result = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                // SAFETY: takes no pointers.
+                thread.store(unsafe { libc::pthread_self() } as u64, SeqCst);
+                let ok = f(fifo);
+                (ok, errno())
+            });
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(100));
+                if !reader.is_finished() {
+                    // SAFETY: the thread has not been joined.
+                    unsafe { libc::pthread_kill(thread.load(SeqCst) as libc::pthread_t, libc::SIGUSR2) };
+                }
+            }
+            let writer = open(fifo, libc::O_RDWR | libc::O_NONBLOCK, 0);
+            let result = reader.join().unwrap();
+            close(writer);
+            result
+        });
+        unlink(fifo);
+        result
+    }
+
+    /// OPEN_RETURNS_EINTR, which only macOS sets, replaces open() but not the
+    /// open() within fopen().
+    #[test]
+    fn signals_during_open() {
+        let (ok, e) = interrupted("open", |path| open(path, libc::O_RDONLY, 0) >= 0);
+        assert!(if cfg!(target_os = "macos") { ok } else { !ok && e == libc::EINTR }, "{ok} {e}");
+        let (ok, e) = interrupted("fopen", |path| fopen_read(path).is_some());
+        assert!(!ok && e == libc::EINTR, "{ok} {e}");
     }
 }

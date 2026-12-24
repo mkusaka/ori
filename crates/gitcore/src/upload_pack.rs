@@ -25,7 +25,7 @@ use crate::parse::{git_env_bool, strtoimax, strtoumax};
 use crate::pkt_line::{
     DEFAULT_PACKET_MAX, LARGE_PACKET_DATA_MAX, LARGE_PACKET_MAX, PACKET_READ_CHOMP_NEWLINE,
     PACKET_READ_DIE_ON_ERR_PACKET, PACKET_READ_GENTLE_ON_EOF, PacketReadStatus, PacketReader, PacketWriter,
-    packet_delim, packet_flush, packet_fwrite, packet_fwrite_fmt, packet_write, packet_write_fmt,
+    packet_delim, packet_flush, packet_fwrite, packet_fwrite_fmt, packet_write_fmt,
 };
 use crate::promisor_remote::repo_has_accepted_promisor_remote;
 use crate::refs::{
@@ -205,7 +205,7 @@ impl OutputState {
                     if self.packfile_uris_started {
                         packet_delim(1);
                     }
-                    packet_write(1, b"\x01packfile\n");
+                    packet_write_fmt(1, format_args!("\x01packfile\n"));
                     did_send_data = true;
                 }
                 break;
@@ -219,7 +219,7 @@ impl OutputState {
                 if !write_packfile_line {
                     BUG!("packfile_uris requires sideband-all");
                 }
-                packet_write(1, b"\x01packfile-uris\n");
+                packet_write_fmt(1, format_args!("\x01packfile-uris\n"));
             }
             packet_write_fmt(1, format_args!("\x01{}\n", b(&self.buffer[..p])));
             did_send_data = true;
@@ -574,7 +574,7 @@ impl UploadPack {
                     packet_write_fmt(1, format_args!("ACK {last_oid} ready\n"));
                 }
                 if self.have_obj.is_empty() || self.multi_ack != MultiAck::No {
-                    packet_write(1, b"NAK\n");
+                    packet_write_fmt(1, format_args!("NAK\n"));
                 }
                 if self.no_done && sent_ready {
                     packet_write_fmt(1, format_args!("ACK {last_oid}\n"));
@@ -615,7 +615,7 @@ impl UploadPack {
             }
             if line == b"done" {
                 if self.have_obj.is_empty() {
-                    packet_write(1, b"NAK\n");
+                    packet_write_fmt(1, format_args!("NAK\n"));
                 } else if self.multi_ack != MultiAck::No {
                     packet_write_fmt(1, format_args!("ACK {last_oid}\n"));
                 }
@@ -1249,7 +1249,6 @@ pub fn upload_pack_lazy_fetch_trusted(r: &'static Repository) -> bool {
 }
 
 pub fn upload_pack(advertise_refs: bool, stateless_rpc: bool, timeout: i32) {
-    let refs = get_main_ref_store(the_repository());
     let mut data = UploadPack::new();
     data.read_config(the_repository());
 
@@ -1258,7 +1257,7 @@ pub fn upload_pack(advertise_refs: bool, stateless_rpc: bool, timeout: i32) {
     data.daemon_mode = timeout != 0;
 
     let head_ref = |data: &mut UploadPack, f: fn(&mut UploadPack, &Reference<'_>)| {
-        refs.head_ref_namespaced(&mut |ref_| {
+        get_main_ref_store(the_repository()).head_ref_namespaced(&mut |ref_| {
             f(data, ref_);
             0
         });

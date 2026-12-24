@@ -492,7 +492,8 @@ fn emit_diff_symbol_from_struct(o: &DiffOptions, s: DiffSymbol, line: &[u8], mut
     if !o.has_file() {
         return;
     }
-    let reset = o.color(C::Reset);
+    // As the other colors, only asked for where it is needed.
+    let reset = || o.color(C::Reset);
     let moved = flags & (DIFF_SYMBOL_MOVED_LINE | DIFF_SYMBOL_MOVED_LINE_ALT | DIFF_SYMBOL_MOVED_LINE_UNINTERESTING);
     /// Picks one of the colors for moved, alternative and uninteresting lines.
     fn moved_color(moved: u32, [plain, line, alt, dim, alt_dim]: [C; 5]) -> C {
@@ -526,9 +527,9 @@ fn emit_diff_symbol_from_struct(o: &DiffOptions, s: DiffSymbol, line: &[u8], mut
         | DiffSymbol::ContextFraginfo => emit_line(o, b"", b"", line),
         DiffSymbol::ContextIncomplete => {
             let error = flags & WS_INCOMPLETE_LINE != 0 && flags & o.ws_error_highlight != 0;
-            emit_line(o, o.color(if error { C::Whitespace } else { C::Context }), reset, line);
+            emit_line(o, o.color(if error { C::Whitespace } else { C::Context }), reset(), line);
         }
-        DiffSymbol::ContextMarker => emit_line(o, o.color(C::Context), reset, line),
+        DiffSymbol::ContextMarker => emit_line(o, o.color(C::Context), reset(), line),
         DiffSymbol::Separator => {
             let prefix = o.prefix();
             let mut file = o.out();
@@ -543,7 +544,7 @@ fn emit_diff_symbol_from_struct(o: &DiffOptions, s: DiffSymbol, line: &[u8], mut
                 _ => C::Context,
             };
             let ws = flags & DIFF_SYMBOL_CONTENT_WS_MASK;
-            emit_line_ws_markup(o, None, o.color(set), reset, OUTPUT_INDICATOR_CONTEXT, line, ws, false);
+            emit_line_ws_markup(o, None, o.color(set), reset(), OUTPUT_INDICATOR_CONTEXT, line, ws, false);
         }
         DiffSymbol::Plus => {
             let colors = [C::FileNew, C::FileNewMoved, C::FileNewMovedAlt, C::FileNewMovedDim, C::FileNewMovedAltDim];
@@ -561,7 +562,7 @@ fn emit_diff_symbol_from_struct(o: &DiffOptions, s: DiffSymbol, line: &[u8], mut
             }
             let ws = flags & DIFF_SYMBOL_CONTENT_WS_MASK;
             let eof = flags & DIFF_SYMBOL_CONTENT_BLANK_LINE_EOF != 0;
-            emit_line_ws_markup(o, set_sign, set, reset, OUTPUT_INDICATOR_NEW, line, ws, eof);
+            emit_line_ws_markup(o, set_sign, set, reset(), OUTPUT_INDICATOR_NEW, line, ws, eof);
         }
         DiffSymbol::Minus => {
             let colors = [C::FileOld, C::FileOldMoved, C::FileOldMovedAlt, C::FileOldMovedDim, C::FileOldMovedAltDim];
@@ -577,19 +578,19 @@ fn emit_diff_symbol_from_struct(o: &DiffOptions, s: DiffSymbol, line: &[u8], mut
                 });
             }
             let ws = flags & DIFF_SYMBOL_CONTENT_WS_MASK;
-            emit_line_ws_markup(o, set_sign, set, reset, OUTPUT_INDICATOR_OLD, line, ws, false);
+            emit_line_ws_markup(o, set_sign, set, reset(), OUTPUT_INDICATOR_OLD, line, ws, false);
         }
         DiffSymbol::WordsPorcelain => {
-            emit_line(o, o.color(C::Context), reset, line);
+            emit_line(o, o.color(C::Context), reset(), line);
             o.out().write(b"~\n");
         }
         // Skip the prefix character
-        DiffSymbol::Words => emit_line(o, o.color(C::Context), reset, &line[1..]),
+        DiffSymbol::Words => emit_line(o, o.color(C::Context), reset(), &line[1..]),
         DiffSymbol::FilepairPlus | DiffSymbol::FilepairMinus => {
             let line = c_str(line);
             let marker: &[u8] = if s == DiffSymbol::FilepairPlus { b"+++ " } else { b"--- " };
             let tab: &[u8] = if line.contains(&b' ') { b"\t" } else { b"" };
-            let text = [&o.prefix(), o.color(C::Metainfo), marker, line, reset, tab, b"\n"].concat();
+            let text = [&o.prefix(), o.color(C::Metainfo), marker, line, reset(), tab, b"\n"].concat();
             o.out().write(&text);
         }
         DiffSymbol::BinaryFiles | DiffSymbol::Header => o.out().write(c_str(line)),
@@ -597,9 +598,9 @@ fn emit_diff_symbol_from_struct(o: &DiffOptions, s: DiffSymbol, line: &[u8], mut
         DiffSymbol::BinaryDiffHeaderDelta => with_prefix("delta ", "\n"),
         DiffSymbol::BinaryDiffHeaderLiteral => with_prefix("literal ", "\n"),
         DiffSymbol::BinaryDiffFooter => with_prefix("", "\n"),
-        DiffSymbol::RewriteDiff => emit_line(o, o.color(C::Fraginfo), reset, line),
-        DiffSymbol::SubmoduleAdd => emit_line(o, o.color(C::FileNew), reset, line),
-        DiffSymbol::SubmoduleDel => emit_line(o, o.color(C::FileOld), reset, line),
+        DiffSymbol::RewriteDiff => emit_line(o, o.color(C::Fraginfo), reset(), line),
+        DiffSymbol::SubmoduleAdd => emit_line(o, o.color(C::FileNew), reset(), line),
+        DiffSymbol::SubmoduleDel => emit_line(o, o.color(C::FileOld), reset(), line),
         DiffSymbol::SubmoduleUntracked => with_prefix("Submodule ", " contains untracked content\n"),
         DiffSymbol::SubmoduleModified => with_prefix("Submodule ", " contains modified content\n"),
         DiffSymbol::StatsSummaryNoFiles => emit_line(o, b"", b"", b" 0 files changed\n"),

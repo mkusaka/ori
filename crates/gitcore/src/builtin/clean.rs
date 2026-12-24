@@ -5,7 +5,7 @@ use crate::abspath::realpath;
 use crate::color::*;
 use crate::column::{COL_ENABLE_MASK, COL_ENABLED, COL_ROW, ColumnOptions, git_column_config, print_columns};
 use crate::config::{config_error_nonbool, git_config_bool, repo_config};
-use crate::cstdlib::{atoi, c_str};
+use crate::cstdlib::{StrCase, atoi, c_str};
 use crate::diff::want_color;
 use crate::dir::*;
 use crate::environment::git_default_config;
@@ -134,10 +134,10 @@ impl RemoveDirs<'_> {
         path.truncate(original_len);
 
         if dir_gone {
-            // path is absolute then; for comparison, we would
-            // like to transform the original working directory to an absolute
-            // path too.
-            if original_cwd().is_some_and(|cwd| realpath(path) == realpath(&cwd)) {
+            // The real path is absolute; for comparison, we would like to
+            // transform the original working directory to an absolute path too.
+            let real_path = realpath(path);
+            if original_cwd().is_some_and(|cwd| real_path == realpath(&cwd)) {
                 if dry_run {
                     printf!(_("Would refuse to remove current working directory\n"));
                 } else {
@@ -175,7 +175,7 @@ impl MenuStuff<'_> {
 
     /// The number of the item, starting from 1, or something below it.
     fn find_unique(&self, choice: &[u8]) -> i32 {
-        let matches = |title: &[u8]| title.get(..choice.len()).is_some_and(|t| t.eq_ignore_ascii_case(choice));
+        let matches = |title: &[u8]| title.get(..choice.len()).is_some_and(|t| t.strcaseeq(choice));
         let mut found = 0;
         match self {
             MenuStuff::MenuItem(menu) => {
@@ -226,7 +226,7 @@ impl Clean {
             return Some(0);
         }
         if let Some(slot_name) = var.strip_prefix(b"color.interactive.") {
-            let Some(slot) = COLOR_SLOTS.iter().position(|slot| slot.as_bytes().eq_ignore_ascii_case(slot_name)) else {
+            let Some(slot) = COLOR_SLOTS.iter().position(|slot| slot.as_bytes().strcaseeq(slot_name)) else {
                 return Some(0);
             };
             let Some(value) = value else { return Some(config_error_nonbool(var)) };
@@ -466,7 +466,7 @@ impl Clean {
                     eof = true;
                 }
             }
-            !confirm.is_empty() && b"yes".get(..confirm.len()).is_some_and(|yes| yes.eq_ignore_ascii_case(&confirm))
+            !confirm.is_empty() && b"yes".get(..confirm.len()).is_some_and(|yes| yes.strcaseeq(&confirm))
         });
     }
 

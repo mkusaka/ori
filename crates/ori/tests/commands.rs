@@ -4,6 +4,8 @@
 //! looked for in `$ORI_WORK/upstream`, and otherwise in `.work/upstream` below
 //! any parent directory.
 
+mod programs;
+
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -39,6 +41,7 @@ struct Outcome {
 
 impl Drop for Pair {
     fn drop(&mut self) {
+        programs::check_others(&self.root.join("another-git"));
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -72,7 +75,7 @@ impl Pair {
             std::fs::create_dir_all(pair.root.join(side).join("dir")).unwrap();
             std::fs::create_dir(pair.root.join(side).join("bin")).unwrap();
         }
-        symlink(env!("CARGO_BIN_EXE_git"), pair.root.join("ours/bin/git")).unwrap();
+        programs::install(Path::new(env!("CARGO_BIN_EXE_git")), &pair.root.join("ours/bin"));
         symlink(pair.upstream.join("git"), pair.root.join("theirs/bin/git")).unwrap();
         pair.upstream_git(&["init", "-q", "."]);
         Some(pair)
@@ -103,7 +106,9 @@ impl Pair {
         let exec_path = if side == "ours" { &bin } else { &self.upstream };
         let mut cmd = Command::new(bin.join("git"));
         cmd.current_dir(&dir).env_clear();
-        cmd.env("PATH", format!("{}:{}:/usr/bin:/bin", bin.display(), dir.display()));
+        let others = self.root.join("another-git");
+        let others = programs::refuse_others(&others);
+        cmd.env("PATH", format!("{}:{}:{}:/usr/bin:/bin", bin.display(), dir.display(), others.display()));
         cmd.env("HOME", &dir).env("GIT_EXEC_PATH", exec_path).env("GIT_CONFIG_NOSYSTEM", "1");
         cmd.env("LC_ALL", "C").env("GIT_TEMPLATE_DIR", "").env("GIT_TERMINAL_PROMPT", "0");
         cmd
@@ -766,6 +771,8 @@ struct Alone(PathBuf);
 
 impl Drop for Alone {
     fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0.with_extension("bin"));
+        programs::check_others(&self.0.with_extension("another-git"));
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -774,13 +781,18 @@ impl Alone {
     fn new(name: &str) -> Alone {
         let root = std::env::temp_dir().join(format!("ori-{name}-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.with_extension("bin")).unwrap();
+        programs::install(Path::new(env!("CARGO_BIN_EXE_git")), &root.with_extension("bin"));
         Alone(root)
     }
 
     fn git(&self, args: &[&str], env: &[(&str, &str)], input: &str) -> std::process::Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_git"));
         cmd.current_dir(&self.0).args(args).env("HOME", &self.0).env("GIT_CONFIG_NOSYSTEM", "1").env("LC_ALL", "C");
-        cmd.env("GIT_EXEC_PATH", Path::new(env!("CARGO_BIN_EXE_git")).parent().unwrap());
+        let bin = self.0.with_extension("bin");
+        let others = self.0.with_extension("another-git");
+        cmd.env("PATH", format!("{}:{}:/usr/bin:/bin", bin.display(), programs::refuse_others(&others).display()));
+        cmd.env("GIT_EXEC_PATH", bin);
         for who in ["AUTHOR", "COMMITTER"] {
             cmd.env(format!("GIT_{who}_NAME"), "A").env(format!("GIT_{who}_EMAIL"), "a@b");
         }
@@ -795,6 +807,26 @@ impl Alone {
         files(&self.0, "", &mut found);
         found
     }
+}
+
+/// The programs of the system are not taken for ours: they are found only where
+/// ours are missing, and then they fail.
+#[test]
+fn programs_of_another_git() {
+    let alone = Alone::new("another");
+    let others = alone.0.join("another-git");
+    let run = |path: &Path, script: &str| {
+        let path = format!("{}:{}:/usr/bin:/bin", path.display(), programs::refuse_others(&others).display());
+        let out = Command::new("/bin/sh").args(["-c", script]).env("PATH", path).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    let bin = alone.0.with_extension("bin");
+    for name in ["git", "git-upload-pack", "git-receive-pack", "git-upload-archive", "git-shell"] {
+        assert_eq!(run(&bin, &format!("command -v {name}")), (Some(0), format!("{}/{name}\n", bin.display())));
+    }
+    programs::check_others(&others);
+    assert_eq!(run(&alone.0, "git-upload-pack .").0, Some(99));
+    assert!(std::panic::catch_unwind(|| programs::check_others(&others)).is_err());
 }
 
 /// Upstream stops at a reference that it cannot migrate, removes the old
@@ -830,4 +862,212 @@ fn migration_of_broken_references() {
         assert_eq!(before, after);
         assert_eq!(refs, git(&["for-each-ref"]));
     }
+}
+
+/// strtol() with base 0 takes the base from the number. In glibc, that
+/// includes binary numbers.
+#[test]
+fn numbers_of_any_base() {
+    let Some(pair) = Pair::new("bases") else { return };
+    for value in ["0b11", "0B11", "0b1k", "0b", "0b2", "-0b11", "0x1f", "017", "08", "0x"] {
+        for kind in ["--type=int", "--type=bool-or-int"] {
+            pair.compare(&["-c", &format!("a.b={value}"), "config", kind, "a.b"], "");
+        }
+    }
+    let author = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+    for i in 0..12 {
+        let mut commit = author.to_vec();
+        let date = format!("--date={} +0000", 1_700_000_000 + i);
+        commit.extend(["commit", "-q", "--allow-empty", "-m", "x", &date]);
+        for side in ["theirs", "ours"] {
+            let env = [("GIT_COMMITTER_DATE", "1700000000 +0000")];
+            assert_eq!(pair.run(side, &commit, &env, b"").code, Some(0));
+        }
+    }
+    let head = pair.compare(&["rev-parse", "HEAD"], "");
+    for (depth, commits) in [("0x2", 2), ("010", 8), ("3", 3)] {
+        pair.compare(&["init", "-q", depth], "");
+        pair.compare(
+            &["-C", depth, "fetch-pack", "-q", "--no-progress", &format!("--depth={depth}"), "..", "HEAD"],
+            "",
+        );
+        let log = pair.compare(&["-C", depth, "rev-list", head.trim()], "");
+        assert_eq!(log.lines().count(), commits, "{depth}");
+    }
+}
+
+/// A child process keeps the connection open, as socket() does not set
+/// FD_CLOEXEC.
+#[test]
+fn trace_socket_of_children() {
+    let Some(pair) = Pair::new("t2") else { return };
+    let path = pair.root.join("s");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    std::thread::spawn(move || {
+        for mut connection in listener.incoming().flatten() {
+            std::io::copy(&mut connection, &mut std::io::sink()).unwrap();
+        }
+    });
+    let count =
+        |env: &[(&str, &str)]| pair.compare_env(&["-c", "alias.fds=!ls /dev/fd", "fds"], env, "").lines().count();
+    let without = count(&[]);
+    let with = count(&[("GIT_TRACE2_EVENT", &format!("af_unix:stream:{}", path.display()))]);
+    assert_eq!(with, without + 1);
+}
+
+/// The merge scripts make $GIT_DIR absolute with cd and pwd, which keep the
+/// symbolic links and use $PWD.
+#[test]
+fn git_dir_of_merge_programs() {
+    let Some(pair) = Pair::new("merge-dir") else { return };
+    let user = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+    let git = |args: &[&str]| pair.upstream_git(&[&user[..], args].concat());
+    pair.file("a", "1\n2\n3\n4\n5\n6\n7\n", 0o644);
+    git(&["add", "a"]);
+    git(&["commit", "-qm", "base"]);
+    git(&["tag", "base"]);
+    pair.file("a", "1\n2\n3\n4\n5\n6\ntheirs\n", 0o644);
+    git(&["commit", "-qam", "theirs"]);
+    git(&["tag", "theirs"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "more"]);
+    git(&["tag", "more"]);
+    git(&["reset", "-q", "--hard", "base"]);
+    pair.file("a", "ours\n2\n3\n4\n5\n6\n7\n", 0o644);
+    git(&["commit", "-qam", "ours"]);
+    pair.file(".git/info/attributes", "a filter=show\n", 0o644);
+    git(&["config", "filter.show.smudge", "echo \"$GIT_DIR\" >>dirs; cat"]);
+    for side in ["theirs", "ours"] {
+        symlink("dir", pair.root.join(side).join("link")).unwrap();
+    }
+    for (program, remotes) in [("resolve", &["theirs"][..]), ("octopus", &["theirs", "more"])] {
+        for (git_dir, pwd) in [
+            (".git", ""),
+            (".git", "link"),
+            ("../link/.git", ""),
+            ("../link/.git", "link"),
+            ("./../dir/.git/", "link"),
+            ("$ROOT/link/.git", ""),
+            ("$ROOT/link/../dir//.git", "dir"),
+            ("", ""),
+        ] {
+            // The scripts are slow, and share this code.
+            if program == "octopus" && git_dir != "../link/.git" {
+                continue;
+            }
+            let [theirs, ours] = ["theirs", "ours"].map(|side| {
+                let root = pair.root.join(side);
+                let root = root.to_str().unwrap();
+                pair.run(side, &["reset", "-q", "--hard"], &[], b"");
+                let _ = std::fs::remove_file(format!("{root}/dir/dirs"));
+                let git_dir = git_dir.replace("$ROOT", root);
+                let pwd = format!("{root}/{pwd}");
+                let mut env = vec![("PWD", &*pwd)];
+                if !git_dir.is_empty() {
+                    env.push(("GIT_DIR", &git_dir));
+                }
+                let program = format!("merge-{program}");
+                let args = [&[&*program, "base", "--", "HEAD"], remotes].concat();
+                let mut o = pair.run(side, &args, &env, b"");
+                o.files.values_mut().for_each(|data| *data = data.replace(root, "<root>"));
+                o
+            });
+            assert_eq!(theirs, ours, "{program} {git_dir} {pwd}");
+            assert_eq!(ours.code, Some(0), "{ours:?}");
+            assert!(ours.files.keys().any(|name| name.starts_with("dirs ")), "{ours:?}");
+        }
+    }
+}
+
+/// strcasecmp() is that of the system and depends on the locale: 0xc3 equals
+/// 0xe3 with UTF-8 on macOS and in locales of one byte per character, where i
+/// is not the small letter of I in Turkish.
+#[test]
+fn case_in_locales() {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(pair) = Pair::new("locales") else { return };
+    let index = b"100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\t";
+    let object = pair.compare(&["hash-object", "-w", "--stdin"], "");
+    assert!(index[7..].starts_with(object.trim().as_bytes()));
+    pair.file(".mailmap", b"Mapped <new@x> <\xc3@x>\n", 0o644);
+    pair.file(".gitattributes", b"\xc3 one\nx\xc3* two\nWIN three\n", 0o644);
+    pair.file(".gitignore", b"\xc3\n*\xc3\nIGN\n", 0o644);
+    pair.compare(&["-c", "user.name=a", "-c", "user.email=a@x", "commit", "-q", "--allow-empty", "-m", "x"], "");
+    let mut locales = Vec::new();
+    for locale in ["C", "en_US.UTF-8", "en_US.ISO8859-1", "de_DE.ISO-8859-1", "tr_TR.ISO8859-9"] {
+        // Only upstream may have been installed with translations.
+        let env = [("LC_ALL", locale), ("LANGUAGE", "en")];
+        let ignore_case = ["-c", "core.ignorecase=true"];
+        for config in [&[][..], &ignore_case] {
+            let run = |args: &[&str], input: &[u8]| pair.compare_env(&[config, args].concat(), &env, input);
+            let paths = b"\xc3\0\xe3\0x\xe3y\0win\0a\xe3\0ign\0";
+            run(&["check-attr", "-z", "--stdin", "-a"], paths);
+            run(&["check-ignore", "-v", "-n", "-z", "--stdin"], paths);
+            run(&["update-index", "--index-info"], &[&index[..], b"\xc3\n", index, b"\xe3\n", index, b"I\n"].concat());
+            run(&["ls-files", "-s"], b"");
+            for path in [&b"\xe3\n"[..], b"i\n"] {
+                let icase = [&b":(icase)"[..], path].concat();
+                run(&["rm", "-q", "--cached", "--ignore-unmatch", "--pathspec-from-file=-"], &icase);
+                run(&["ls-files", "-s"], b"");
+            }
+            run(&["read-tree", "--empty"], b"");
+            for color in ["WHITE", "BRIGHTwhite", "Italic", "reset MAGENTA"] {
+                run(&["-c", &format!("a.b={color}"), "config", "--type=color", "a.b"], b"");
+            }
+        }
+        let mapped = pair.compare_env(&["check-mailmap", "--stdin"], &env, b"A <\xe3@x>\nB <\xc3@x>\n");
+        if mapped.lines().next().is_some_and(|line| line.contains("Mapped")) {
+            locales.push(locale);
+        }
+        // An argument that is not UTF-8.
+        let [theirs, ours] = ["theirs", "ours"].map(|side| {
+            let mut cmd = pair.command(side);
+            cmd.envs(env).args(["interpret-trailers", "--if-exists=addIfDifferent", "--trailer"]);
+            cmd.arg(std::ffi::OsStr::from_bytes(b"Key: \xe3")).arg(pair.root.join(side).join("message"));
+            std::fs::write(pair.root.join(side).join("message"), b"x\n\nKey: \xc3\n").unwrap();
+            let out = cmd.output().unwrap();
+            (out.status.code(), text(&out.stdout), text(&out.stderr))
+        });
+        assert_eq!(theirs, ours, "{locale}");
+    }
+    if cfg!(target_os = "macos") {
+        assert_eq!(locales, ["en_US.UTF-8", "en_US.ISO8859-1", "tr_TR.ISO8859-9"]);
+    }
+
+    // Characters whose first bytes differ in "case" only.
+    for branch in ["\u{e9}", "\u{30ac}", "\u{c8}", "Z", "a"] {
+        pair.compare(&["branch", branch], "");
+    }
+    for locale in ["C", "en_US.UTF-8", "en_US.ISO8859-1"] {
+        let env = [("LC_ALL", locale), ("LANGUAGE", "en")];
+        for sort in ["--sort=refname", "--sort=-refname", "--sort=contents:subject"] {
+            pair.compare_env(&["for-each-ref", "--ignore-case", sort], &env, "");
+            pair.compare_env(&["branch", "--ignore-case", sort], &env, "");
+        }
+    }
+}
+
+/// "revert" of the interactive mode does not detect renames, although git commit turns that on for other diffs: the new
+/// file with the former content of a rewritten one is removed from the index and does not get into the commit.
+#[test]
+fn interactive_revert_does_not_detect_renames() {
+    let Some(pair) = Pair::new("interactive-revert") else { return };
+    let env = [
+        ("GIT_AUTHOR_NAME", "A"),
+        ("GIT_AUTHOR_EMAIL", "a@example.com"),
+        ("GIT_AUTHOR_DATE", "1112911993 -0700"),
+        ("GIT_COMMITTER_NAME", "C"),
+        ("GIT_COMMITTER_EMAIL", "c@example.com"),
+        ("GIT_COMMITTER_DATE", "1112911993 -0700"),
+    ];
+    let lines = |range: std::ops::Range<u32>| range.map(|n| format!("{n}\n")).collect::<String>();
+    pair.file("old", lines(1..300), 0o644);
+    pair.upstream_git(&["add", "old"]);
+    pair.compare_env(&["commit", "-q", "-m", "one"], &env, "");
+
+    pair.file("old", lines(1000..1400), 0o644);
+    pair.file("new", lines(1..300), 0o644);
+    pair.upstream_git(&["add", "old", "new"]);
+    let args = ["commit", "-q", "--interactive", "--allow-empty", "-m", "two"];
+    pair.compare_env(&args, &env, "revert\n*\n\nquit\n");
+    assert_eq!(pair.compare(&["ls-tree", "--name-only", "HEAD"], ""), "old\n");
 }

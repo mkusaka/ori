@@ -4,8 +4,10 @@
 use crate::abspath::{is_dir_sep, is_directory};
 use crate::advice::{advise_on_moving_dirty_path, advise_on_updating_sparse_paths};
 use crate::config::repo_config;
+use crate::cstdlib::StrCase;
 use crate::dir::{
-    connect_work_tree_and_git_dir, path_in_cone_mode_sparse_checkout, path_in_sparse_checkout, remove_dir_recursively,
+    ConeSet, connect_work_tree_and_git_dir, path_in_cone_mode_sparse_checkout, path_in_sparse_checkout,
+    remove_dir_recursively,
 };
 use crate::entry::{Checkout, checkout_entry};
 use crate::environment::git_default_config;
@@ -153,7 +155,7 @@ struct Mv {
     moves: Vec<Move>,
     src_dir: Vec<Vec<u8>>,
     src_for_dst: HashSet<Vec<u8>>,
-    moved_dirs: HashSet<Vec<u8>>,
+    moved_dirs: ConeSet,
     only_match_skip_worktree: Vec<Vec<u8>>,
     /// The mode of the last file that was there: for sources that are missing
     /// directories, upstream looks at what lstat() left behind.
@@ -161,11 +163,6 @@ struct Mv {
 }
 
 impl Mv {
-    /// The key of `moved_dirs`; `fspathhash()`.
-    fn key(&self, path: &[u8]) -> Vec<u8> {
-        if self.repo.ignore_case() { path.to_ascii_lowercase() } else { path.to_vec() }
-    }
-
     fn check(&mut self, i: usize) -> Check {
         let index = self.repo.index();
         let (src, dst) = (self.moves[i].src.clone(), self.moves[i].dst.clone());
@@ -214,7 +211,7 @@ impl Mv {
             if range.is_empty() {
                 return Check::Bad(tr!("source directory is empty"));
             }
-            self.moved_dirs.insert(self.key(src));
+            self.moved_dirs.add(src.to_vec());
             self.moves[i].mode |= WORKING_DIRECTORY;
             self.src_dir.push(src.to_vec());
 
@@ -235,7 +232,7 @@ impl Mv {
         }
         if let Some(st) = lstat(dst) {
             self.st_mode = st.st_mode;
-            if !self.repo.ignore_case() || !src.eq_ignore_ascii_case(dst) {
+            if !self.repo.ignore_case() || !src.strcaseeq(dst) {
                 if !self.force {
                     return Check::Bad(tr!("destination exists"));
                 }
@@ -306,7 +303,7 @@ impl Mv {
             let mut path = &src[..];
             while let Some(slash_pos @ 1..) = path.iter().rposition(|&c| c == b'/') {
                 path = &path[..slash_pos];
-                if self.moved_dirs.contains(&self.key(path)) {
+                if self.moved_dirs.contains(path) {
                     die!("cannot move both '{}' and its parent directory '{}'", b(src), b(path));
                 }
             }
@@ -418,7 +415,7 @@ pub fn cmd_mv(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Opti
         moves: moves.map(|(src, dst)| Move { src, dst, mode: 0, submodule_gitfile: None }).collect(),
         src_dir: Vec::new(),
         src_for_dst: HashSet::new(),
-        moved_dirs: HashSet::new(),
+        moved_dirs: ConeSet::default(),
         only_match_skip_worktree: Vec::new(),
         st_mode: dest_st.map_or(libc::S_IFDIR, |st| st.st_mode),
     };

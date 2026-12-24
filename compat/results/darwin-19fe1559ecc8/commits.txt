@@ -1,0 +1,3 @@
+binary  19fe1559ecc8c5a4238a524418cec6fad2f31e32 (release build, rustc 1.100.1 stable)
+harness 0d77fc60d28042874c670409037f2420d826b681
+lanes   two beside each other, 3 jobs each, --timeout 7200

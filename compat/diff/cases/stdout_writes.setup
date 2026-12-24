@@ -1,0 +1,29 @@
+# How many writes make up what a program sends: a reader at the other end of a pipe or a connection can see
+# only a part of it. With a socket for datagrams as standard output, each write is a message of its own.
+cat >../home/writes <<'X'
+#!/usr/bin/perl
+# writes COMMAND: runs it, then prints the size and the first bytes of each write to its standard output
+use Socket;
+socketpair(my $r, my $w, AF_UNIX, SOCK_DGRAM, 0) or die;
+setsockopt($w, SOL_SOCKET, SO_SNDBUF, 200000); setsockopt($r, SOL_SOCKET, SO_RCVBUF, 800000);
+my $pid = fork;
+if (!$pid) { close $r; open STDOUT, ">&", $w; close $w; exec @ARGV; exit 127 }
+close $w;
+my ($ended, @lines) = 0;
+while (1) {
+	my $in = ''; vec($in, fileno $r, 1) = 1;
+	if (select($in, undef, undef, 0.3)) {
+		last if !defined recv($r, my $m, 200000, 0) or $m eq '' && $ended;
+		my $n = length $m; $m = substr $m, 0, 70; $m =~ s/([^ -~])/sprintf "\\%o", ord $1/ge;
+		push @lines, "$n [$m]\n" if $n;
+	} elsif ($ended) { last }
+	else { require POSIX; ($ended, $status) = (1, $?) if waitpid($pid, &POSIX::WNOHANG) == $pid }
+}
+waitpid($pid, 0), $status = $? if !$ended;
+print @lines, "= ", $status >> 8, "\n";
+X
+chmod +x ../home/writes
+. "$CASES/call_order.setup"
+git config uploadpack.allowFilter true
+# more than a packet
+perl -e 'srand 1; print chr rand 256 for 1..100000' >big; git add big; git commit -q -m big

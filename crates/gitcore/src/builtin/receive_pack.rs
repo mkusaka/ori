@@ -9,7 +9,7 @@ use crate::config::{
 };
 use crate::connect::{parse_feature_request, parse_feature_value, text_line};
 use crate::connected::{CheckConnectedOptions, check_connected};
-use crate::cstdlib::{atoi, c_str};
+use crate::cstdlib::{StrCase, atoi, c_str};
 use crate::date::time_now;
 use crate::environment::{DEFAULT_ABBREV, get_git_namespace, git_default_config, strip_namespace};
 use crate::exec_cmd::setup_path;
@@ -32,7 +32,7 @@ use crate::parse_options::{opt_alias, opt_hidden_bool, opt_quiet, parse_options,
 use crate::pkt_line::{
     LARGE_PACKET_MAX, PACKET_READ_CHOMP_NEWLINE, PACKET_READ_DIE_ON_ERR_PACKET, PACKET_READ_GENTLE_ON_EOF,
     PacketReadStatus, PacketReader, packet_buf_flush, packet_buf_write, packet_flush, packet_flush_gently,
-    packet_trace_identity, packet_write, packet_write_fmt, packet_write_fmt_gently,
+    packet_trace_identity, packet_write_fmt, packet_write_fmt_gently,
 };
 use crate::protocol::{ProtocolVersion, determine_protocol_version_server};
 use crate::refs::{
@@ -213,7 +213,7 @@ fn parse_deny_action(var: &[u8], value: Option<&[u8]>) -> DenyAction {
         ("refuse", DenyAction::Refuse),
         ("updateinstead", DenyAction::UpdateInstead),
     ] {
-        if value.is_some_and(|value| value.eq_ignore_ascii_case(name.as_bytes())) {
+        if value.is_some_and(|value| value.strcaseeq(name.as_bytes())) {
             return action;
         }
     }
@@ -1841,7 +1841,7 @@ pub fn cmd_receive_pack(
     // protocol with a version string.
     let advertise = advertise_refs.get() || !data.stateless_rpc;
     if determine_protocol_version_server() == ProtocolVersion::V1 && advertise {
-        packet_write(1, b"version 1\n");
+        packet_write_fmt(1, format_args!("version 1\n"));
     }
     if advertise {
         data.write_head_info();

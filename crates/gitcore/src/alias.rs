@@ -1,6 +1,7 @@
 //! Aliases of commands and splitting of command lines. Ported from alias.c.
 
 use crate::config::{config_error_nonbool, git_config_string, parse_config_key, read_early_config};
+use crate::cstdlib::StrCase;
 use crate::ctype::isspace;
 use crate::repository::the_repository;
 use crate::string_list::StringList;
@@ -28,7 +29,7 @@ pub fn alias_lookup(alias: &[u8]) -> Option<Vec<u8>> {
     read_early_config(Some(the_repository()), &mut |var, value, _| {
         match alias_name(var) {
             Some((name, true)) if name == alias => {}
-            Some((name, false)) if name.eq_ignore_ascii_case(alias) => {}
+            Some((name, false)) if name.strcaseeq(alias) => {}
             _ => return 0,
         }
         v = None;

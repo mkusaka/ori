@@ -494,7 +494,7 @@ impl CloneOptions {
     ) {
         if check_connectivity {
             let self_contained = transport.smart_options().is_some_and(|options| options.self_contained_and_connected);
-            let mut lockfiles = transport.pack_lockfiles.strings();
+            let mut lockfiles = transport.pack_lockfiles.names();
             let lockfile = match (self_contained, lockfiles.next(), lockfiles.next()) {
                 (true, Some(lockfile), None) => Some(lockfile),
                 _ => None,
