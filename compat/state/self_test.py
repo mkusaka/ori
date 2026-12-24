@@ -565,8 +565,8 @@ def texts(_):
 
 def classes(directory):
     """The class of a difference, from made-up runs in which one file has one line."""
-    def classified(**values):
-        out = Path(tempfile.mkdtemp(dir=directory)) / "lane/script"
+    def classified(out=None, **values):
+        out = out or Path(tempfile.mkdtemp(dir=directory)) / "lane/script"
         for name, value in values.items():
             run = out / name.replace("_", "-")
             run.mkdir(parents=True)
@@ -648,6 +648,18 @@ def classes(directory):
     ]:
         found = classified(**runs)
         check(f"gives {runs} the class {wanted}", found == wanted, str(found))
+    # Beside another upstream: only with the same ori, and only what is not open there.
+    for wanted, ori, other, beside in [("stable sort", "o", "s", (b, b)), ("", "o", "s", (a, b)), ("", "p", "s", (b, b)), ("", "o", "u", (b, b)),
+                                       ("not repeated", "o", "s", (b, b))]:
+        out = Path(tempfile.mkdtemp(dir=directory)) / "lane/script"
+        base = out.parents[1]
+        twin = base.with_name(base.name + "-qsort")
+        classified(twin / "lane/script", upstream=beside[0], ori=beside[1])
+        for where, build in (base, ("u", "o")), (twin, (other, ori)):
+            (where / "build.json").write_text(json.dumps({side: {"programs": p} for side, p in zip(("upstream", "ori"), build)}))
+        (twin / "lane/script/done").touch()
+        found = classified(out, upstream=a, ori=b, **(dict(upstream_2=a, ori_2=a) if wanted == "not repeated" else {}))
+        check(f"beside a stable sort: gives {ori, other, beside} the class {wanted!r}", found == [wanted], str(found))
 
 
 def forks(directory):

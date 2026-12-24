@@ -280,9 +280,13 @@ def compare_runs(a, b, runs=()):
         yield from compare_processes(*([p for p in r.processes if p.test == test] for r in (a, b)), "", test, runs)
 
 
+# Read once: a run that takes hours must not get rules that its code does not know.
+RULES = [line.split("\t") for line in Path(__file__).with_name("differences.tsv").read_text().splitlines()
+         if line and not line.startswith("#")]
+
+
 def examined():
-    lines = Path(__file__).with_name("differences.tsv").read_text().splitlines()
-    return [line.split("\t") for line in lines if line and not line.startswith("#")]
+    return RULES
 
 
 RACY = re.compile(r"(?<=\tstat file size )\d+")
@@ -362,7 +366,7 @@ def without(lines, value, store):
     return [line for line in text(value, store).splitlines() if not re.fullmatch(lines, line)]
 
 
-EXAMINED = "environment", "display", "implementation", "proven", "finding"
+EXAMINED = "environment", "display", "implementation", "stable sort", "proven", "finding"
 
 
 def changes(a, b):
@@ -412,9 +416,22 @@ CLOCK = "-tick", "-tock", "-tick2", "-tock2"  # see Recorder in run.py
 SAME = "-same", "-same2"
 
 
+def stable(out):
+    """The runs of the same ori beside an upstream that was built with INTERNAL_QSORT=1, if there are any; their
+    label is that of `out` with -qsort."""
+    base = out.parents[1]
+    beside = base.with_name(base.name + "-qsort")
+    if (beside / out.relative_to(base) / "done").exists():
+        ori, upstream = ([json.loads((b / "build.json").read_text())[side]["programs"] for b in (base, beside)] for side in ("ori", "upstream"))
+        if ori[0] == ori[1] and upstream[0] != upstream[1]:
+            return beside / out.relative_to(base)
+
+
 def differences(out):
     """[(kind, test, where, upstream, ori, class)] of all pairs of runs, each difference once, with
     the worst of its classes. The class is one of differences.tsv or
+      stable sort       it is in all pairs, but none has it beside an upstream with a stable sort: upstream leaves
+                        equal elements in the order that qsort() of macOS gives them
       nondeterministic  another run of upstream differs there in the same way
       clock             likewise, but only a run in which the clock was forced
       timing            it is in all pairs, but gone or explained in those in which both sides have the same clock
@@ -539,7 +556,14 @@ def differences(out):
                     found[key] = *difference, a, b, "timing"
                 elif key in pinned:  # what is left, without the times
                     found[key] = *difference, *pinned[key][3:5], rule
-    return list({**pinned, **found}.values())
+    result = {**pinned, **found}
+    if any(d[-1] == "" for d in result.values()) and (beside := stable(out)):
+        still = {d[:3] for d in differences(beside) if d[-1] in UNEXPLAINED}
+        for key, (*difference, rule) in result.items():
+            if rule == "" and key[0] != "left" and key not in still and all(
+                    Run(run, store).outcome(key[1]) == runs["upstream"].outcome(key[1]) for run in beside.iterdir() if run.is_dir()):
+                result[key] = *difference, "stable sort"
+    return list(result.values())
 
 
 UNEXPLAINED = "", "unclear", "not repeated"
