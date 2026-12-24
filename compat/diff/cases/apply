@@ -9,7 +9,7 @@ git apply --cached ../delete; echo "=$?"; git checkout-index -a --prefix=../i1/;
 git apply --index ../new; echo "=$?"; git checkout-index -a --prefix=../i1/; git apply -R --index ../new; echo "=$?"; git apply ../new; git apply ../new; echo "=$?"; git apply --index ../new; echo "=$?"
 git apply -N ../new; echo "=$?"; git apply --intent-to-add --index ../mod; git apply -N ../mod; git checkout-index -a --prefix=../i1/
 git apply ../bin; echo "=$?"; git apply -R ../bin; echo "=$?"; git apply --index ../binnew; git apply --index -R ../binnew; echo "=$?"
-git apply ../binbad; echo "=$?"; git apply -R ../binfwd; echo "=$?"; git apply ../binnoindex; echo "=$?"; git apply ../bintext; echo "=$?"; git apply --stat ../bintext; echo x >>bin; git apply ../bin; echo "=$?"
+git apply ../binbad; echo "=$?"; git apply -R ../binfwd; echo "=$?"; git apply ../binnoindex; echo "=$?"; git apply ../bintext; echo "=$?"; git apply --stat ../bintext; sleep 0.1; echo x >>bin; git apply ../bin; echo "=$?"
 git apply ../type; echo "=$?"; git apply -R ../type; echo "=$?"; git apply --index ../type; git checkout-index -a --prefix=../i1/
 git apply ../nonl; echo "=$?"; git apply -R ../nonl; echo "=$?"; printf '1 more\n' >>nonl; git apply -R ../nonl; echo "=$?"
 git apply ../crlf; echo "=$?"; git -c core.autocrlf=true apply -R ../crlf; echo "=$?"; git -c core.whitespace=cr-at-eol apply ../crlf; tr -d '\r' <crlf >t; mv t crlf; git apply -R ../crlf; echo "=$?"

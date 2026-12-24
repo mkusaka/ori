@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "std::process::exit", reason = "exit() of C runs what atexit() registered and writes the streams: use stdio::exit()" },
+]

@@ -68,8 +68,8 @@ cd r && git worktree add ../w && git worktree move --relative-paths w ../x && ca
 cd r && git worktree add --lock ../w && git worktree move w ../x; git worktree move -f w ../x; git worktree move -ff w ../x; git worktree list
 cd r && git worktree add --lock --reason because ../w && git worktree move w ../x; git worktree remove w; git worktree remove -ff w; git worktree list
 cd r && git worktree add ../w && git worktree remove ../w && git worktree list && ls .. .git
-cd r && git worktree add ../w && echo z >../w/un && git worktree remove ../w; git worktree remove -f w; git worktree list
-cd r && git worktree add ../w && echo z >../w/f && git worktree remove ../w; ls ../w
+cd r && git worktree add ../w && sleep 0.1 && echo z >../w/un && git worktree remove ../w; git worktree remove -f w; git worktree list
+cd r && git worktree add ../w && sleep 0.1 && echo z >../w/f && git worktree remove ../w; ls ../w
 cd r && git worktree add ../w && rm -rf ../w && git worktree remove w && git worktree list && ls .git
 cd r && git worktree add ../w && rm ../w/.git && git worktree remove w; git worktree move w ../x
 cd r && git worktree remove .; git worktree remove nope; git worktree remove; git worktree add --lock ../w && git worktree remove w
@@ -86,7 +86,7 @@ cd r && git sparse-checkout set d && git worktree add ../w && ls ../w && cat .gi
 cd r && git config extensions.worktreeConfig true && git config --worktree core.bare true && git config --worktree core.worktree x && git config --worktree a.b c && git -C .git worktree add ../../w side; cat .git/worktrees/w/config.worktree
 cd r && git clone -q --bare . ../b.git && cd ../b.git && git worktree list && git worktree add ../w && git worktree list && git worktree list --porcelain
 cd r && git worktree add ../w && cd ../w && git worktree list && git worktree add ../x && git worktree remove ../w; cd "$OLDPWD"; git worktree list
-cd r && git init -q s && git -C s commit -q --allow-empty -m s && git add s && git commit -qm s && git worktree add ../w && git worktree move w ../x && git init -q ../x/s && git worktree move w ../y; git worktree remove w; git worktree list
+cd r && git init -q s && git -C s commit -q --allow-empty -m s && git add s && git commit -qm s && git worktree add ../w && git worktree move w ../x && sleep 0.1 && git init -q ../x/s && git worktree move w ../y; git worktree remove w; git worktree list
 cd r && git worktree add ../w && git -C ../w checkout -q --detach && git -C ../w update-ref --no-deref HEAD v && git worktree list --porcelain
 cd r && mkdir .git/worktrees && chmod 555 .git/worktrees && git worktree add ../w; chmod 755 .git/worktrees; ls ..
 git init -q --ref-format=reftable t && cd t && git commit -q --allow-empty -m x && git worktree add ../w && git worktree list && git -C ../w log --oneline --all | wc -l

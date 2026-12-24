@@ -34,8 +34,8 @@ git merge --no-ff --no-commit clean; cat .git/MERGE_MODE; git commit -q -m done;
 git merge --squash clean; echo "= $?"; git status; cat .git/SQUASH_MSG; git commit -q -F .git/SQUASH_MSG; git log -1 --format='%h %p%n%B'
 git merge --squash --no-ff clean; git merge --squash --commit clean; git merge --squash topic; git status -s; cat .git/SQUASH_MSG .git/MERGE_MSG; ls -A .git
 git merge topic; echo "= $?"; git status; git diff; git ls-files -s; cat .git/MERGE_MSG .git/MERGE_HEAD; ls -A .git; git rev-parse AUTO_MERGE^{tree}
-git merge topic; git merge clean; git merge --continue; git commit -q; echo x >letters; git add letters; git merge --continue; git log -1; git status -s; ls -A .git
-git merge topic; echo x >letters; git add letters; EDITOR=./edit git commit; git cat-file -p HEAD
+git merge topic; git merge clean; git merge --continue; git commit -q; sleep 0.1; echo x >letters; git add letters; git merge --continue; git log -1; git status -s; ls -A .git
+git merge topic; sleep 0.1; echo x >letters; git add letters; EDITOR=./edit git commit; git cat-file -p HEAD
 git merge topic; git merge --quit; git status -s; ls -A .git
 git merge --abort; git merge --continue; git merge --quit; git merge --abort clean; git merge --quit clean; git merge --continue clean
 git merge -Xours topic; git log -1 --format=%h; cat letters
@@ -118,21 +118,21 @@ echo staged >s; git add s; git merge clean other; echo "= $?"; git status -s
 echo untracked >one; git merge clean; echo "= $?"; git status -s
 echo untracked >one; git checkout -q base; git merge clean; echo "= $?"; git status -s; git reflog -1
 git checkout -q base; echo one >>.git/info/exclude; echo ignored >one; git merge --no-overwrite-ignore clean; git merge clean; cat one
-git checkout -q base; echo dirty >>letters; git merge --ff clean; git status -s; git merge main; echo "= $?"; git status -s
+git checkout -q base; sleep 0.1; echo dirty >>letters; git merge --ff clean; git status -s; git merge main; echo "= $?"; git status -s
 echo dirty >>dir/file; git merge --autostash clean; echo "= $?"; git status -s; git stash list; ls -A .git
 echo dirty >>numbers; git merge --autostash topic; echo "= $?"; git status -s; git rev-parse MERGE_AUTOSTASH; echo x >letters; git add letters; git commit -q -m x; git status -s; ls -A .git
 echo dirty >>numbers; git -c merge.autoStash=true merge --no-commit clean; git status -s; git commit -q -m x; git status -s; git stash list
-git checkout -q base; echo dirty >>dir/file; git merge --autostash clean; git status -s; echo dirty >>one; git merge --autostash --squash main; git status -s; git stash list; ls -A .git
+git checkout -q base; sleep 0.1; echo dirty >>dir/file; git merge --autostash clean; git status -s; echo dirty >>one; git merge --autostash --squash main; git status -s; git stash list; ls -A .git
 for h in pre-merge-commit prepare-commit-msg commit-msg post-merge pre-commit post-commit post-checkout; do ln -s "$PWD/hook" .git/hooks/$h; done; git merge clean; git merge --squash other
 for h in pre-merge-commit prepare-commit-msg commit-msg post-merge; do ln -s "$PWD/hook" .git/hooks/$h; done; git merge --no-verify clean; git checkout -q base; git merge clean
 ln -s "$PWD/fail" .git/hooks/pre-merge-commit; git merge clean; echo "= $?"; git status; cat .git/MERGE_MSG; git merge --quit; git merge --no-verify clean
 ln -s "$PWD/fail" .git/hooks/commit-msg; git merge clean; echo "= $?"; git status -s; ls -A .git
 ln -s "$PWD/fail" .git/hooks/prepare-commit-msg; git merge clean; echo "= $?"; git status -s
 printf '#!/bin/sh\necho h >hooked; git add hooked\n' >.git/hooks/pre-merge-commit; chmod +x .git/hooks/pre-merge-commit; git merge clean; git show --stat --format=%h
-git config rerere.enabled true; git merge topic; echo x >letters; git add letters; git commit -q -m x; git reset -q --hard HEAD^; git merge topic; git status -s; cat letters
-git config rerere.enabled true; git merge topic; echo x >letters; git add letters; git commit -q -m x; git reset -q --hard HEAD^; git merge --rerere-autoupdate topic; git status -s
+git config rerere.enabled true; git merge topic; sleep 0.1; echo x >letters; git add letters; git commit -q -m x; git reset -q --hard HEAD^; git merge topic; git status -s; cat letters
+git config rerere.enabled true; git merge topic; sleep 0.1; echo x >letters; git add letters; git commit -q -m x; git reset -q --hard HEAD^; git merge --rerere-autoupdate topic; git status -s
 git checkout -q --orphan born; git rm -q -rf .; git merge clean; echo "= $?"; git log -1 --format=%h; git status -s; git reflog
-git checkout -q --orphan born; git rm -q -rf .; git merge --squash clean; git merge --no-ff clean; git merge clean other; echo keep >one; git merge clean; echo "= $?"; git status -s
+git checkout -q --orphan born; git rm -q -rf .; git merge --squash clean; git merge --no-ff clean; git merge clean other; sleep 0.1; echo keep >one; git merge clean; echo "= $?"; git status -s
 git merge --verify-signatures clean; echo "= $?"; git -c merge.verifySignatures=true merge clean; git log -1 --format=%h
 git -c commit.gpgSign=true -c gpg.program=false merge clean; echo "= $?"; git status -s; git merge --quit; git -c commit.gpgSign=true -c gpg.program=false merge --no-gpg-sign clean
 git merge -Snokey clean; echo "= $?"; git status -s

@@ -2,8 +2,7 @@
  "{ cat one; printf 'a\\0b\\n'; } >nul; perl -e 'alarm 10; exec @ARGV' git fmt-merge-msg <nul GIT_DEFAULT_HASH=sha1": {
   "differs": [
    "status",
-   "stderr",
-   "status of a command"
+   "stderr"
   ],
   "upstream status": 142,
   "status": 128,
@@ -13,8 +12,7 @@
  "{ cat one; printf 'a\\0b\\n'; } >nul; perl -e 'alarm 10; exec @ARGV' git fmt-merge-msg <nul GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable": {
   "differs": [
    "status",
-   "stderr",
-   "status of a command"
+   "stderr"
   ],
   "upstream status": 142,
   "status": 128,

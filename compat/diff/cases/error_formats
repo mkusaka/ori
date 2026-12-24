@@ -56,6 +56,6 @@ o=$(git rev-parse HEAD); chmod u+w .git/objects/$(echo $o | sed 's/../&\//'); ec
 o=$(git hash-object -w a); rm .git/objects/$(echo $o | sed 's/../&\//'); sh ../e checkout-index -f a; sh ../e diff --cached; sh ../e fsck; sh ../e repack -a -d -q; rm -f .git/objects/pack/tmp_pack_*
 GIT_TRACE2=$PWD/a/x sh ../e version; GIT_TRACE2_DEBUG=1 GIT_TRACE2=$PWD/a/x sh ../e version
 sh ../e commit -F nothing; sh ../e commit -m x -F a; sh ../e commit; sh ../e tag -a; sh ../e tag x y z; sh ../e tag a..b
-sh ../e mv a b c; sh ../e mv a a; sh ../e rm nothing; sh ../e add nothing; echo x >.gitignore; echo x >x; sh ../e add x; echo y >a; git add a; echo z >a; sh ../e rm a
+sh ../e mv a b c; sh ../e mv a a; sh ../e rm nothing; sh ../e add nothing; echo x >.gitignore; echo x >x; sh ../e add x; echo y >a; git add a; sleep 0.1; echo z >a; sh ../e rm a
 git gc -q; git multi-pack-index write; printf 'MIDX\001\001\011' >x; dd if=x of=.git/objects/pack/multi-pack-index conv=notrunc 2>/dev/null; sh ../e multi-pack-index verify; sh ../e log -1 --format=%s
 git commit-graph write --reachable; for at in 4 5 6 7 20 40; do cp .git/objects/info/commit-graph x; chmod u+w x; printf '\177' | dd of=x bs=1 seek=$at conv=notrunc 2>/dev/null; mv x .git/objects/info/commit-graph; sh ../e commit-graph verify; git commit-graph write --reachable; done

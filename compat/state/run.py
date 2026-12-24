@@ -10,10 +10,15 @@ of the implementation records its arguments, output, exit status and children
 (observe.c, processes.py). If something differs that differences.tsv does not explain, both
 run up to two more times. No later run removes a difference; the differences of all
 pairs are counted, and the later runs only give them a class (differences() in
-compare.py). For those without an explanation both run twice more with the clock forced in the tests
+compare.py). If some are in all of them, both run again with one clock for the two sides: in each test all
+programs start at the same time, which depends only on the number of the test, and see one processor.
+What is left then comes neither from the clock nor from threads; if anything is, this is repeated once. For those without an explanation both run twice more with the clock forced in the tests
 concerned: once each program starts in a second of its own, once each ends with a
 second, so that what follows happens in the same one. This is repeated once if these
 runs show differences in other tests.
+
+Programs that a script leaves running are recorded by side and then ended: those that work in the
+directory of the run or have its name in their arguments.
 
 Everything is kept below .work/state/<label>/<lane>/<script>/<run>/; compare.py
 evaluates it. <label>/build.json has the version and the SHA-256 of all programs and
@@ -38,32 +43,85 @@ ROOT = Path(__file__).resolve().parents[2]
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
 UP = WORK / "upstream"
 LANES = json.loads((ROOT / "compat/harness/lanes.json").read_text())
-RECORDING = "run.py", "hook.sh", "observe.c", "snapshot.py", "programs.py"
+RECORDING = ("run.py", "hook.sh", "observe.c", "snapshot.py", "programs.py",
+             *(("observe_macos.h", "macho.py") if sys.platform == "darwin" else ("observe_linux.h", "elf.py")))
 PORTS = ("LIB_HTTPD_PORT", "LIB_GIT_DAEMON_PORT", "LIB_GIT_SVN_PORT", "SVNSERVE_PORT", "P4DPORT")
 
 
-script_group = None
+script_group = script_directory = None
+
+
+def left_running(directory):
+    """{process id: command} of all processes that work in the directory or have its name in their arguments."""
+    if sys.platform == "linux":
+        return left_running_linux(directory)
+    listed = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True).stdout.decode(errors="replace")
+    commands = {int(pid): command for line in listed.splitlines() for pid, _, command in [line.strip().partition(" ")]}
+    files = subprocess.run(["lsof", "-w", "-d", "cwd", "-Fpn"], capture_output=True, env={**os.environ, "LC_ALL": "C"}).stdout
+    inside, pid = set(), 0
+    for line in files.decode(errors="replace").splitlines():
+        if line[0] == "p":
+            pid = int(line[1:])
+        elif line[0] == "n" and f"{line[1:]}/".startswith(f"{directory}/"):
+            inside.add(pid)
+    return {pid: command for pid, command in commands.items()
+            if pid != os.getpid() and (pid in inside or f"{directory}/" in command)}
+
+
+def left_running_linux(directory):
+    found = {}
+    for process in Path("/proc").glob("[0-9]*"):
+        try:
+            command = (process / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").rstrip()
+            state = (process / "stat").read_text(errors="replace").rpartition(")")[2].split()[0]
+            place = os.readlink(process / "cwd") if os.stat(process).st_uid == os.getuid() else ""
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue  # It has ended, or is not ours.
+        place = place.removesuffix(" (deleted)")
+        if int(process.name) != os.getpid() and state != "Z" and (f"{place}/".startswith(f"{directory}/") or f"{directory}/" in command):
+            found[int(process.name)] = command
+    return found
+
+
+def end_all(directory):
+    """Ends what a script left running, usually a server; returns the commands. A program that is
+    about to end by itself has three seconds."""
+    for _ in range(4):
+        if not (left := left_running(directory)):
+            return []
+        time.sleep(1)
+    for number in signal.SIGTERM, signal.SIGKILL:
+        for pid in left_running(directory):
+            try:
+                os.kill(pid, number)
+            except ProcessLookupError:
+                pass
+        time.sleep(1)
+    # Only once each: servers have several processes.
+    return sorted({command.replace(str(directory), "<directory>") for command in left.values()})
 
 
 def end_with_parent():
-    """Lets a worker and its script end when run.py is killed."""
+    """Lets a worker, its script and the servers of that end when run.py is killed."""
     def wait(parent=os.getppid()):
         while os.getppid() == parent:
             time.sleep(1)
         if script_group:
             os.killpg(script_group, signal.SIGKILL)
+        if script_directory:
+            end_all(script_directory)
         os._exit(1)
     threading.Thread(target=wait, daemon=True).start()
 
 
 class Recorder(threading.Thread):
     """Answers hook.sh: records the state after each test."""
-    def __init__(self, pipe, log, trash, store, out, git, clock="", tests=()):
+    def __init__(self, pipe, log, trash, store, out, git, clock="", tests=(), begin=0):
         super().__init__(daemon=True)
         self.pipe, self.log, self.out = pipe, log, out
         self.snapshots = snapshot.Snapshots(trash, store, int(time.time()) - 1, git)
         self.failure = None
-        self.clock, self.tests, self.tick = clock, tests, Path(f"{log}.{clock}")
+        self.clock, self.tests, self.tick, self.begin = clock, tests, Path(f"{log}.{clock}"), begin
         self.before(1)
         os.mkfifo(pipe)
         os.mkfifo(f"{pipe}.reply")
@@ -71,6 +129,11 @@ class Recorder(threading.Thread):
     def before(self, test):
         """Forces the clock for the tests whose differences may depend on it. Git compares times
         in seconds, e.g. that of a file with that of the index."""
+        if self.clock == "same":
+            new = self.tick.with_suffix(".new")
+            new.write_text(str(self.begin + 2 * test))
+            new.replace(self.tick)
+            return
         self.tick.unlink(missing_ok=True)
         if self.clock and test in self.tests:
             self.tick.touch()  # observe.c looks for it
@@ -96,10 +159,12 @@ class Recorder(threading.Thread):
                     reply.write("done\n")
 
 
-def run_one(script, prefix, lane, directory, out, timeout, clock="", tests=()):
-    global script_group
+def run_one(script, prefix, lane, directory, out, timeout, clock="", tests=(), begin=0):
+    global script_group, script_directory
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
+    script_directory = directory
+    end_all(directory)
     remove(directory)
     directory.mkdir(parents=True)
     (directory / "git").symlink_to(prefix)
@@ -114,7 +179,7 @@ def run_one(script, prefix, lane, directory, out, timeout, clock="", tests=()):
     env.update(dict.fromkeys(PORTS, str(50000 + int(re.match(r"t(\d+)", script)[1]))))
     store = snapshot.Store(out.parents[2] / "contents")
     recorder = Recorder(pipe, log, directory / f"trash directory.{script[:-3]}", store, out / "states.jsonl",
-                        UP.with_name("upstream-install") / "bin/git", clock, tests)
+                        UP.with_name("upstream-install") / "bin/git", clock, tests, begin)
     recorder.start()
     start, timed_out = time.time(), False
     with open(out / "tap", "wb") as tap:
@@ -142,6 +207,7 @@ def run_one(script, prefix, lane, directory, out, timeout, clock="", tests=()):
                 os.write(fd, b"quit")
             os.close(fd)
         recorder.join(0.05)
+    left = end_all(directory)
     (out / "log.z").write_bytes(zlib.compress(log.read_bytes(), 1))
     remove(directory)
     states = (out / "states.jsonl").read_text().splitlines()
@@ -149,7 +215,7 @@ def run_one(script, prefix, lane, directory, out, timeout, clock="", tests=()):
     if not recorder.failure and not timed_out and number and len(states) != number + 1:
         recorder.failure = f"{len(states)} states of {number} tests"
     result = {"exit": status, "timeout": timed_out, "seconds": round(time.time() - start, 1), "failure": recorder.failure,
-              "forced": sorted(tests)}
+              "forced": sorted(tests), "left": left}
     (out / "result.json").write_text(json.dumps(result))
     return result
 
@@ -169,6 +235,13 @@ def run_script(script, base, lane, timeout):
         for prefix in order:
             if not number or compare.is_open(compare.differences(out)):
                 run_one(script, base / "programs" / prefix, lane, directory, out / (prefix + number), timeout)
+        if not compare.is_open(compare.differences(out)):
+            break
+    # Later than all files of these runs: git gc removes what is older than now.
+    begin = int(time.time()) + 5 * timeout
+    for clock in compare.SAME if compare.is_open(compare.differences(out)) else ():
+        for prefix in "upstream", "ori":
+            run_one(script, base / "programs" / prefix, lane, directory, out / (prefix + clock), timeout, "same", begin=begin)
         if not compare.is_open(compare.differences(out)):
             break
     known = set()

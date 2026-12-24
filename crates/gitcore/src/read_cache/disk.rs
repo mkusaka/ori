@@ -181,7 +181,7 @@ fn read_index_extension(
                 error!("index uses {} extension, which we do not understand", b(name));
                 return None;
             }
-            eprintf!("{}\n", tr!("ignoring {} extension", b(name)));
+            eprintf_ln!("{}", tr!("ignoring {} extension", b(name)));
             return Some(());
         }
     });

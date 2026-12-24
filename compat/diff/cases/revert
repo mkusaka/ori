@@ -19,13 +19,13 @@ git revert --no-edit HEAD~3..HEAD; git log --format=%s; git reflog; ls -A .git
 git revert --no-edit HEAD~2; echo "= $?"; git log -1
 git checkout -q topic; git revert --no-edit t1; git show; git revert --no-edit t3; git show
 git revert --no-edit t3; echo "= $?"; git status; git diff; cat .git/MERGE_MSG; git ls-files -s
-git revert --no-edit t3; echo y >letters; git add letters; git revert --continue; git log -1; git status
-git revert --no-edit t3; echo y >letters; git add letters; git commit --no-edit -q; git log -1; ls -A .git
+git revert --no-edit t3; sleep 0.1; echo y >letters; git add letters; git revert --continue; git log -1; git status
+git revert --no-edit t3; sleep 0.1; echo y >letters; git add letters; git commit --no-edit -q; git log -1; ls -A .git
 git revert --no-edit t3; git revert --abort; git status; ls -A .git
 git revert --no-edit t3; git revert --skip; git status; ls -A .git
 git revert --no-edit t3; git revert --quit; git status; ls -A .git
 git revert --no-edit HEAD t3 HEAD~1; git status; cat .git/sequencer/todo .git/sequencer/opts; git revert --skip; git log --format=%s; ls -A .git
-git revert --no-edit HEAD t3 HEAD~1; echo y >letters; git add letters; git revert --continue; git log --format=%s; ls -A .git
+git revert --no-edit HEAD t3 HEAD~1; sleep 0.1; echo y >letters; git add letters; git revert --continue; git log --format=%s; ls -A .git
 git revert --no-edit HEAD t3 HEAD~1; git revert --abort; git log --format=%s; ls -A .git
 git revert --no-edit HEAD t3 HEAD~1; git cherry-pick --continue; git cherry-pick --skip; git status
 git revert --continue; git revert --abort; git revert --skip; git revert --quit

@@ -20,6 +20,7 @@ sys.dont_write_bytecode = True
 
 GAPS = {
     "known difference: as recorded": "equal to the record",
+    "keybox: other times": "times of the clock, which GnuPG writes",
 }
 MISTAKES = sorted(set(re.findall(r'name == "([^"]+)"', (HERE / "mistake.py").read_text())))
 
@@ -54,7 +55,7 @@ def diff(args, scratch):
         traced = [m for m in MISTAKES if m.startswith("processes: ")]
         for (mistake, trace), found, text in pool.map(one, [(None, False), (None, True), *((m, m in traced) for m in MISTAKES)]):
             expected = mistake is not None and mistake not in GAPS
-            where = ", ".join(dict.fromkeys("".join(m) for m in re.findall(r"^  (status|stdout|stderr|file .*|sizes in .*|stdout and stderr in one pipe|a process left behind|status of a command):$|^  (process|trace) [-+] ", text, re.M)))
+            where = ", ".join(dict.fromkeys("".join(m) for m in re.findall(r"^  (status|stdout|stderr|file .*|sizes in .*|stdout and stderr in one pipe|a process left behind|status of a command):$|^  (process|trace) [-+] |^  (files that change while the runner reads)", text, re.M)))
             yield found == expected, f"diff: {mistake or 'no mistake'}{' with --processes' if trace and not mistake else ''}", (
                 f"found in {where or 'the known difference'}" if found else text if found is None else GAPS.get(mistake, "nothing found"))
     # The shell would report the same error with both programs.

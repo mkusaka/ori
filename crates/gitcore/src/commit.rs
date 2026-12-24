@@ -169,6 +169,13 @@ pub fn list_append(item: CommitRef, next: &Cell<CommitList>) -> &'static Cell<Co
     &n.next
 }
 
+/// `&commit_list_insert(item, next)->next`: keeps what follows `next`; returns the place after `item`.
+pub fn list_insert_at(item: CommitRef, next: &Cell<CommitList>) -> &'static Cell<CommitList> {
+    let n = node(item, next.get());
+    next.set(Some(n));
+    &n.next
+}
+
 pub fn list_contains(item: CommitRef, list: CommitList) -> bool {
     list_iter(list).any(|c| c == item)
 }

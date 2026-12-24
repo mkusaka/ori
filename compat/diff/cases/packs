@@ -93,7 +93,7 @@ cd bare.git && git -c core.bigFileThreshold=100 index-pack --stdin <../full.pack
 cd bare.git && git index-pack --stdin <../full.pack && git -c core.bigFileThreshold=100 index-pack --stdin <../ref.pack
 cd bare.git && git -c core.bigFileThreshold=100 index-pack --stdin --strict <../full.pack
 cd bare.git && git config core.fsync none && git index-pack --stdin <../full.pack
-git index-pack --verify-stat full.pack | head -3
+git index-pack --verify-stat full.pack | sed -n 1,3p
 git index-pack -v --progress-title x full.pack 2>/dev/null
 git index-pack --progress-title a --progress-title b full.pack
 # verify-pack

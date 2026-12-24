@@ -566,7 +566,7 @@ impl Packer {
     fn ll_find_deltas(&mut self, list: &[usize], window: usize, progress: Option<Progress>) -> u32 {
         let (depth, threads) = (self.opt.depth, self.opt.threads.max(1) as usize);
         if threads > 1 && self.opt.progress > i32::from(self.opt.pack_to_stdout) {
-            eprintf!("{}\n", tr!("Delta compression using up to {} threads", threads));
+            eprintf_ln!("{}", tr!("Delta compression using up to {} threads", threads));
         }
         let hashes: Vec<u32> = list.iter().map(|&e| self.to_pack.objects[e].hash).collect();
         let same_path = |i: usize| hashes[i] != 0 && hashes[i] == hashes[i - 1];
@@ -612,7 +612,7 @@ impl Packer {
                 "Path-based delta compression using up to {} threads",
                 threads
             );
-            eprintf!("{}\n", line);
+            eprintf_ln!("{}", line);
         }
         let progress =
             (self.opt.progress != 0).then(|| start_progress(self.r, tr!("Compressing objects by path"), progress_nr));

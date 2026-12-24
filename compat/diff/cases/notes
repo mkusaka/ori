@@ -39,7 +39,7 @@ git notes --ref many remove --stdin <../most
 git notes --ref oddmany add -m x c1; git notes --ref oddmany add -m x c3; git notes --ref oddfew add -m x c1; git notes --ref oddfew add -m x c2; git notes --ref oddfew remove c5
 git notes --ref oddmany remove --stdin <../most; git notes --ref oddfew copy --stdin <../many
 # prune
-git notes prune; git notes --ref many prune -n | head -20; git notes --ref many prune -v | tail -20; git notes prune x
+git notes prune; git notes --ref many prune -n | sed -n 1,20p; git notes --ref many prune -v | tail -20; git notes prune x
 git notes --ref oddmany prune; git notes --ref oddfew prune -v -n
 # merge
 git notes --ref a merge b; echo "=$?"; git notes --ref a merge b; echo "=$?"; git notes merge --abort; git notes merge --abort

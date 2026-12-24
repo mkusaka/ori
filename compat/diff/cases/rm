@@ -34,7 +34,7 @@ cd r && printf 'a\0link\0' | git rm --pathspec-from-file=- --pathspec-file-nul &
 cd r && git rm --pathspec-from-file=- a </dev/null
 cd r && git rm --pathspec-from-file=- </dev/null
 cd r && git rm --pathspec-file-nul a
-cd r && printf '100644 %s 1\tu\n100644 %s 2\tu\n100644 %s 3\tu\n' $(git rev-parse HEAD:a HEAD:b HEAD:a) | git update-index --index-info && echo u >u && git rm u && git ls-files -s && ls
+cd r && printf '100644 %s 1\tu\n100644 %s 2\tu\n100644 %s 3\tu\n' $(git rev-parse HEAD:a HEAD:b HEAD:a) | git update-index --index-info && sleep 0.1 && echo u >u && git rm u && git ls-files -s && ls
 cd r && printf '100644 %s 2\ta\n100644 %s 3\ta\n' $(git rev-parse HEAD:a HEAD:b) | git update-index --index-info && git rm --cached a && git ls-files -s
 cd r && git update-index --skip-worktree a && git rm a; git ls-files -s
 cd r && git update-index --skip-worktree a && git rm --sparse a; git ls-files -s

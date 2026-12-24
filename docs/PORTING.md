@@ -206,6 +206,10 @@ failure does not count as passing because of such an error.
   `compat/state/self_test.py` tests that each kind is found. git-gui, git-citool
   and gitk are left out on both sides, because they open windows; the other programs that
   only one side has are in the summary (see `compat/state/run.py`).
+* `compat/state` and `compat/faults` run on macOS and on Linux. What sees the programs
+  differs: on Linux `compat/state` puts its library first into the ELF files and replaces
+  `write()` and `read()` within glibc, since stdio does not call them through a table;
+  `compat/faults` gets the system calls from the kernel (seccomp, Linux 5.19 or later).
 * Never run a `*.setup` script by hand inside a checkout: it creates commits,
   branches and tags in whatever repository it finds. Use
   `d=$(mktemp -d) && cd "$d" && sh /absolute/path`.
