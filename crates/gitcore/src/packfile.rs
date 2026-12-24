@@ -822,7 +822,7 @@ impl PackedGit {
         if self.pack_size.get() == 0 && self.pack_fd.get() == -1 && !self.open_packed_git() {
             die!(raw "packfile {} cannot be accessed", b(&self.pack_name));
         }
-        if offset > self.pack_size.get() - rawsz {
+        if offset as u64 > (self.pack_size.get() - rawsz) as u64 {
             die!("offset beyond end of packfile (truncated pack?)");
         }
         if offset < 0 {

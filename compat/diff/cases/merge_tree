@@ -123,8 +123,8 @@ git -C r -c merge.directoryRenames=false merge-tree --messages dirg dird
 git -C r -c merge.directoryRenames=false merge-tree --messages diri dira
 git -C r -c merge.directoryRenames=false merge-tree --messages dirb dire
 # output
-git -C r ls-tree -r $(git -C r merge-tree crossa crossb | head -1)
-git -C r ls-tree -r $(git -C r merge-tree attra attrb | head -1)
+git -C r ls-tree -r $(git -C r merge-tree crossa crossb | sed -n 1,1p)
+git -C r ls-tree -r $(git -C r merge-tree attra attrb | sed -n 1,1p)
 git -C r merge-tree --name-only texta textb
 git -C r merge-tree --name-only -z texta textb
 git -C r merge-tree --no-messages texta textb

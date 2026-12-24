@@ -66,6 +66,7 @@ sub-process.c	subprocess_find_entry	hashmap	lookups only; the processes end in t
 upload-pack.c	send_shallow_list	oidset	arguments of the revision walk, errors	upload_pack.rs	fixed: was sorted
 upload-pack.c	send_wanted_ref_info	strmap	"wanted-refs" section of the answer	upload_pack.rs	same
 builtin/fast-export.c, builtin/submodule--helper.c, builtin/receive-pack.c, notes.c, urlmatch.c, reflog-walk.c	-	string_list, lookups	sorted in C as well, or never iterated	-	same
+pack-write.c	write_idx_file, sha1_compare	array, QSORT() by name	an object that is several times in a pack, which only damaged packs or those of tests have: order in the .idx, and so in the .rev; which copy is found	pack_write.rs	depends on qsort(); ori keeps the order of the pack: shown with upstream built with INTERNAL_QSORT=1, whose files are the same
 midx.c	verify_midx_file	array, QSORT() by pack	order of the messages about objects of the same pack	midx.rs	depends on qsort(); ori keeps the order of the names
 fmt-merge-msg.c	add_people_info	string_list, QSORT() by number	order of people with the same number of commits	fmt_merge_msg.rs	depends on qsort(); ori keeps the order by name
 builtin/pack-objects.c	stdin_packs_add_pack_entries, pack_mtime_cmp	array, QSORT() by time	packs with the same modification time	builtin/pack_objects/enumerate.rs	depends on qsort(); ori keeps the order of the table

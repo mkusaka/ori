@@ -3,7 +3,8 @@
   "differs": [
    "status",
    "stdout",
-   "stderr"
+   "stderr",
+   "status of a command"
   ],
   "upstream status": 0,
   "status": 128,
@@ -23,7 +24,8 @@
  "~/each pack.git/objects/pack/*.rev 'git -C pack.git cat-file --batch-all-objects \"--batch-check=%(objectname) %(objectsize:disk)\"' -- '\\377' 12 15 GIT_DEFAULT_HASH=sha1": {
   "differs": [
    "stdout",
-   "stderr"
+   "stderr",
+   "status of a command"
   ],
   "upstream status": 0,
   "status": 0,
@@ -33,7 +35,8 @@
  "~/each midx.git/objects/pack/multi-pack-index-*.bitmap 'git -C midx.git rev-list --use-bitmap-index --count --objects --all' -- '\\377' 7 GIT_DEFAULT_HASH=sha1": {
   "differs": [
    "stdout",
-   "stderr"
+   "stderr",
+   "status of a command"
   ],
   "upstream status": 0,
   "status": 0,
@@ -61,7 +64,8 @@
    "file repo/.git/refs/tags/v1",
    "file repo/.git/reftable",
    "file repo/.git/reftable/0x000000000001-0x00000000000d-X.ref",
-   "file repo/.git/reftable/tables.list"
+   "file repo/.git/reftable/tables.list",
+   "status of a command"
   ],
   "upstream status": 0,
   "status": 0,
@@ -72,7 +76,8 @@
   "differs": [
    "status",
    "stdout",
-   "stderr"
+   "stderr",
+   "status of a command"
   ],
   "upstream status": 0,
   "status": 128,
@@ -92,7 +97,8 @@
  "~/each pack.git/objects/pack/*.rev 'git -C pack.git cat-file --batch-all-objects \"--batch-check=%(objectname) %(objectsize:disk)\"' -- '\\377' 12 15 GIT_DEFAULT_HASH=sha256": {
   "differs": [
    "stdout",
-   "stderr"
+   "stderr",
+   "status of a command"
   ],
   "upstream status": 0,
   "status": 0,
@@ -102,7 +108,8 @@
  "~/each midx.git/objects/pack/multi-pack-index-*.bitmap 'git -C midx.git rev-list --use-bitmap-index --count --objects --all' -- '\\377' 7 GIT_DEFAULT_HASH=sha256": {
   "differs": [
    "stdout",
-   "stderr"
+   "stderr",
+   "status of a command"
   ],
   "upstream status": 0,
   "status": 0,
@@ -130,7 +137,8 @@
    "file repo/.git/refs/tags/v1",
    "file repo/.git/reftable",
    "file repo/.git/reftable/0x000000000001-0x00000000000d-X.ref",
-   "file repo/.git/reftable/tables.list"
+   "file repo/.git/reftable/tables.list",
+   "status of a command"
   ],
   "upstream status": 0,
   "status": 0,

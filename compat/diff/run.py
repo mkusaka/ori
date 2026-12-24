@@ -46,7 +46,7 @@ out, but not what the commands do that it starts. If the line or the setup limit
 (ulimit -f), which holds for traces, too, these are written to pipes. A trace that cannot be
 read is unexpected, also for a known difference.
 """
-import argparse, collections, concurrent.futures as cf, ctypes, fcntl, hashlib, json, os, re, select, shlex, shutil, signal, stat, struct, subprocess, sys, tempfile
+import argparse, collections, concurrent.futures as cf, contextlib, ctypes, errno, fcntl, hashlib, json, os, re, select, shlex, shutil, signal, stat, struct, subprocess, sys, tempfile
 import threading, time
 from pathlib import Path
 
@@ -68,6 +68,8 @@ ENV = {
 TABLE = re.compile(rb"(-0x[0-9a-f]{12}-)[0-9a-f]{8}(\.(?:ref|log))")
 # So do the files that "git unpack-file" makes, which end up in conflict markers.
 UNPACKED = re.compile(rb"(<<<<<<<|\|{7}|>>>>>>>) \.merge_file_[A-Za-z0-9]{6}$", re.M)
+# The keybox of GnuPG has the times at which it was made and last maintained at the start of its header.
+KEYBOX = re.compile(rb"(\x00\x00\x00\x20\x01.{3}KBXf.{4}).{8}", re.S)
 # The token of the built-in file system monitor (number of flushes, process number, time and number
 # of events), or the time in nanoseconds for a hook of version 1.
 TOKEN = re.compile(rb"(builtin:\d+)\.\d+\.\d{8}T\d{6}\.\d{6}Z(:\d+\0)|^(\x00\x00\x00\x02)\d{19}(?=\0)")
@@ -230,7 +232,9 @@ def tree(root, sizes=None, before=None, start=0):
         old = (before or {}).get(str(path))
         if info.st_mtime_ns == old:
             return b" kept"
-        return b" set" if info.st_mtime_ns >= start else b" set to %d" % (info.st_mtime_ns // 10**9)
+        second, rest = divmod(info.st_mtime_ns, 10**9)
+        # utime() with time(NULL), as in commit-graph.c, sets the start of the second in which the command runs.
+        return b" set" if info.st_mtime_ns >= start or not rest and second >= start // 10**9 else b" set to %d" % second
 
     def unreadable(error):
         found[os.path.relpath(error.filename, root)] += f" unreadable: {error.strerror}".encode()
@@ -250,6 +254,8 @@ def tree(root, sizes=None, before=None, start=0):
                 if data[:4] == b"DIRC":
                     seen = sizes.setdefault(key, []) if exact else None
                     data = index(data, seen, work_tree(path) if exact else None)
+                elif name == "pubring.kbx" and (header := KEYBOX.match(data)):
+                    data = header[1] + b"<times> " + data[header.end():]
                 data = (b"%o" % stat.S_IMODE(mode) + (b" links %d" % info.st_nlink if exact else b"") + b"\n"
                         + UNPACKED.sub(rb"\1 .merge_file_X", TABLE.sub(rb"\1X\2", data)))
             else:
@@ -286,6 +292,19 @@ def work(group):
     found = [line.split(None, 4) for line in listing.splitlines()]
     found = [x for x in found if x[0] == str(group) and os.path.basename(x[4]).startswith("git")]
     return None if any(x[2][0] == "R" for x in found) else [(x[1], x[3]) for x in found]
+
+
+def end_group(group):
+    """Ends what a line leaves behind in the process group that shell() made for it."""
+    listing = subprocess.run(["ps", "-axo", "pgid=,pid="], capture_output=True, text=True).stdout
+    members = [int(pid) for pgid, pid in map(str.split, listing.splitlines()) if int(pgid) == group]
+    if group in members:
+        return  # the shell of the line is gone, so that this is another group with the same number
+    for pid in members:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def wait(process, waits):
@@ -326,6 +345,8 @@ def shell(first, script, root, variables, cases=HERE / "cases", together=False, 
         return done
     finally:
         os.close(ended)
+    if left:
+        end_group(p.pid)
     done = subprocess.CompletedProcess(script, p.returncode, out, err)
     done.left = left
     return done
@@ -402,21 +423,31 @@ def clean(value, prefix, root):
 SEVERAL = re.compile(r"[;|&`\n]|\$\(|^(?!\s*(\w+=\S*\s+)*(git|scalar)\b)")
 
 
+def observable(line):
+    """Whether statuses() can run the line. The observers would be in the way of one that asks for the number of a
+    process, and of alarm(): they would get the signal, and a program without end would go on until TIMEOUT."""
+    return bool(SEVERAL.search(line.removeprefix("known:"))) and not line.startswith("waits:") and not re.search(r"\$!|\balarm\b", line)
+
+
 def observers(directory, bin_dir, pipe):
     """Programs that start those of `bin_dir` and write how they ended to `pipe`, but not
     for what these start: whether they find that in PATH is their own matter."""
     directory.mkdir()
+    # Another process writes them: a process that a thread starts meanwhile has the open file for a moment,
+    # and Linux does not run a program that is open for writing ("Text file busy").
+    write = ""
     for program in bin_dir.iterdir():
         if re.match(r"git\b|scalar$", program.name):
-            observer = directory / program.name
-            observer.write_text(f"""#!/bin/sh
+            text = f"""#!/bin/sh
 test -z "$ORI_OBSERVED" || exec {shlex.quote(str(program))} "$@"
 ORI_OBSERVED=1 {shlex.quote(str(program))} "$@"
 s=$?
 printf '%s %s\\0' "$s" "{program.name} $*" >{shlex.quote(str(pipe))}
 exit $s
-""")
-            observer.chmod(0o755)
+"""
+            observer = shlex.quote(str(directory / program.name))
+            write += f"cat >{observer} <<'END OF OBSERVER'\n{text}END OF OBSERVER\nchmod 755 {observer}\n"
+    subprocess.run(["/bin/sh", "-e"], input=write.encode(), check=True)
     return directory
 
 
@@ -497,6 +528,8 @@ def prepare(upstream, setup, variables, root, cases):
         sys.exit(f"a process of a setup still runs after {BACKGROUND} s:\n{setup}")
     before = times(root)
     root.rename(root.with_name("prepared"))
+    # An index written in the second of the files has suspect entries: not only for the first command, which is upstream's.
+    time.sleep(1.02 - time.time() % 1)
     return before
 
 
@@ -571,6 +604,24 @@ def identity(program):
     return {"sha256": hashlib.sha256(Path(program).read_bytes()).hexdigest(), "commit": commit and commit[1]}
 
 
+@contextlib.contextmanager
+def scratch_directory():
+    """A temporary directory, also for programs that still write to it at the end of the run."""
+    path = tempfile.mkdtemp(prefix="ori-diff-")
+    try:
+        yield path
+    finally:
+        end = time.monotonic() + 60
+        while os.path.lexists(path):
+            try:
+                shutil.rmtree(path)
+            except OSError as e:
+                if e.errno not in (errno.ENOENT, errno.ENOTEMPTY) or time.monotonic() > end:
+                    print(f"cannot remove {path}: {e}", file=sys.stderr)
+                    break
+                time.sleep(0.5)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--upstream", default=WORK / "upstream", type=Path, help="build directory")
@@ -586,7 +637,8 @@ def main():
     ap.add_argument("cases", nargs="*")
     args = ap.parse_args()
     # The cases run elsewhere: with relative directories PATH would select the system's Git.
-    args.upstream, args.ori, args.dir = args.upstream.absolute(), args.ori.absolute(), args.dir.absolute()
+    # Upstream without symlinks, as its bin-wrappers name it: hooks print GIT_TEXTDOMAINDIR.
+    args.upstream, args.ori, args.dir = args.upstream.resolve(), args.ori.absolute(), args.dir.absolute()
     upstream_bin, ori_bin = args.upstream / "bin-wrappers", args.ori / "bin"
     # Without this check a missing build would silently select the system's Git.
     for path in (upstream_bin, ori_bin):
@@ -606,7 +658,7 @@ def main():
         jobs += [(name, setup, line, variant) for variant in variants for line in lines
                  if line and not line.startswith("#")]
     if args.only_statuses:
-        jobs = [j for j in jobs if SEVERAL.search(re.sub("^known:", "", j[2])) and not j[2].startswith("waits:") and "$!" not in j[2]]
+        jobs = [j for j in jobs if observable(j[2])]
 
     def normalize(value, prefix):
         return value.replace(os.fsencode(prefix), b"<prefix>") if isinstance(value, bytes) else value
@@ -636,12 +688,22 @@ def main():
         return found
 
     def compare(job):
+        try:
+            return compare_line(job)
+        except OSError as e:
+            if e.errno not in (errno.ENOENT, errno.ENOTEMPTY):
+                raise
+            # Something changes the files that nobody waits for. It is a result of this line, not the end of the
+            # run; and the next line does not go on with what may be left of the area.
+            thread.areas.pop((job[0], job[3]), None)
+            return job[0], job[3], job[2], [f"  files that change while the runner reads: {e}"], None, False
+
+    def compare_line(job):
         name, setup, line, variant = job
         variables = dict(word.split("=", 1) for word in variant.split())
         waits, limited = line.startswith("waits:"), bool(LIMIT.search(line) or LIMIT.search(setup))
         script = line.removeprefix("known:").removeprefix("waits:")
-        # The observers would also be in the way of a line that asks for the number of a process.
-        several = bool(SEVERAL.search(script)) and not waits and "$!" not in script
+        several = observable(line)
         # Every thread prepares each area once.
         areas = thread.__dict__.setdefault("areas", {})
         root = areas.get((name, variant))
@@ -712,7 +774,7 @@ def main():
 
     recorded = {}
     thread = threading.local()
-    with tempfile.TemporaryDirectory(prefix="ori-diff-") as scratch, cf.ThreadPoolExecutor(args.jobs) as pool:
+    with scratch_directory() as scratch, cf.ThreadPoolExecutor(args.jobs) as pool:
         scratch = Path(scratch).resolve()
         for name, variant, line, report, record, both_wait in pool.map(compare, jobs):
             if record:

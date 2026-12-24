@@ -1,0 +1,48 @@
+# What a server sends its client as "remote: " comes from the standard error of programs that it starts, in
+# packets of what it reads at a time. So the sizes of the writes are visible in the protocol. With a socket for
+# datagrams as standard error, each write is a message of its own, whatever the timing.
+cat >../home/writes <<'X'
+#!/usr/bin/perl
+# writes COMMAND: runs it, then prints its standard output and each write to its standard error in a line
+use Socket;
+socketpair(my $r, my $w, AF_UNIX, SOCK_DGRAM, 0) or die;
+setsockopt($w, SOL_SOCKET, SO_SNDBUF, 65536); setsockopt($r, SOL_SOCKET, SO_RCVBUF, 200000);
+my $pid = fork;
+if (!$pid) {
+	close $r; open STDERR, ">&", $w; open STDOUT, ">", "$ENV{HOME}/out"; close $w;
+	exec @ARGV; exit 127;
+}
+close $w;
+my @lines;
+# Also what is left in the background: until nothing has come for a while after the end.
+my $ended = 0;
+while (1) {
+	my $in = ''; vec($in, fileno $r, 1) = 1;
+	if (select($in, undef, undef, 0.3)) {
+		last if !defined recv($r, my $m, 65536, 0) or $m eq '' && $ended;
+		$m =~ s/\\/\\\\/g; $m =~ s/\n/\\n/g; $m =~ s/\r/\\r/g; $m =~ s/\e/\\e/g;
+		$m =~ s/[0-9.]+ [KMG]?i?B(ytes)?( \| [0-9.]+ [KMG]?i?B\/s)?/<throughput>/g;
+		push @lines, "[$m]\n" if $m ne '';
+	} elsif ($ended) { last }
+	else { require POSIX; $ended = 1, $status = $? if waitpid($pid, &POSIX::WNOHANG) == $pid }
+}
+waitpid($pid, 0), $status = $? if !$ended;
+unlink glob 'objects/pack/tmp_*';
+print @lines, "= ", $status >> 8, "\n";
+X
+chmod +x ../home/writes
+git init -q -b main .
+git config maintenance.auto false; git config pack.threads 1; git config index.threads 1
+git config repack.updateServerInfo false
+for i in 1 2 3; do seq 1 $((i * 100)) >f; echo $i >g$i; git add .; git commit -q -m $i; done
+git tag -a -m tag v1
+git pack-objects -q --all --stdout </dev/null >../all.pack
+git rev-parse HEAD^{tree} >../tree
+# objects that fsck has something to say about
+bad=$(printf 'tree %s\nauthor A <a@b> 1 +0000\ncommitter A a@b> 1 +0000\n\nm\n' $(cat ../tree) | git hash-object --literally -w -t commit --stdin)
+warn=$(printf 'tree %s\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nm\0x\n' $(cat ../tree) | git hash-object --literally -w -t commit --stdin)
+echo $bad | git pack-objects -q --stdout >../bad.pack
+echo $warn | git pack-objects -q --stdout >../warn.pack
+echo $bad >../bad; echo $warn >../warn
+git init -q --bare ../bare.git; git -C ../bare.git config maintenance.auto false
+head -c 300 ../all.pack >../short.pack

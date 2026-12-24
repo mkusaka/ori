@@ -434,6 +434,8 @@ fn find_merge_parents(r: &'static Repository, input: &[u8], head: &ObjectId) -> 
         }
     }
     parents.extend(lookup_commit(r, head));
+    // Each has been put in front of the others.
+    parents.reverse();
     let used = reduce_heads(&parents);
     result.retain(|item| used.iter().any(|commit| commit.object.oid == item.commit));
     result

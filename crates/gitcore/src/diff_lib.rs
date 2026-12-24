@@ -535,7 +535,7 @@ pub fn diff_get_merge_base(revs: &RevInfo) -> ObjectId {
         _ => Some(Vec::new()),
     };
     match merge_bases.as_deref() {
-        None => std::process::exit(128),
+        None => crate::stdio::exit(128),
         Some([]) => die!("no merge base found"),
         Some([base]) => base.object.oid,
         Some(_) => die!("multiple merge bases found"),
@@ -564,7 +564,7 @@ pub fn run_diff_index(revs: &mut RevInfo, option: u32) {
     };
 
     if diff_cache(revs, &oid, name.as_deref(), cached) != 0 {
-        std::process::exit(128);
+        crate::stdio::exit(128);
     }
 
     diff_set_mnemonic_prefix(&mut revs.diffopt, b"c/", if cached { b"i/" } else { b"w/" });
@@ -580,7 +580,7 @@ pub fn do_diff_cache(tree_oid: &ObjectId, opt: &mut DiffOptions) {
     revs.prune_data = opt.pathspec.clone();
     std::mem::swap(&mut revs.diffopt, opt);
     if diff_cache(&mut revs, tree_oid, None, true) != 0 {
-        std::process::exit(128);
+        crate::stdio::exit(128);
     }
     std::mem::swap(&mut revs.diffopt, opt);
 }

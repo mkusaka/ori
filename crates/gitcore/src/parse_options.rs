@@ -1789,7 +1789,32 @@ pub fn early_scan_options(
     i
 }
 
-fn usage_argh(opt: &Opt<'_>, out: &mut Vec<u8>) -> usize {
+/// The text of a message, and where each call of stdio in C ends: on standard error, which has no
+/// buffer, each of them is a write of its own.
+#[derive(Default)]
+struct Writes {
+    text: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl Writes {
+    fn add(&mut self, piece: impl AsRef<[u8]>) {
+        self.text.extend_from_slice(piece.as_ref());
+        self.ends.push(self.text.len());
+    }
+
+    fn to_stderr(&self) {
+        let mut start = 0;
+        for &end in &self.ends {
+            if start < end {
+                eprintf!("{}", b(&self.text[start..end]));
+            }
+            start = end;
+        }
+    }
+}
+
+fn usage_argh(opt: &Opt<'_>, out: &mut Writes) -> usize {
     let literal =
         opt.has(PARSE_OPT_LITERAL_ARGHELP) || opt.argh.is_none_or(|a| a.iter().any(|c| b"()<>[]|".contains(c)));
     let argh = gettext(opt.argh.unwrap_or(b"..."));
@@ -1802,46 +1827,43 @@ fn usage_argh(opt: &Opt<'_>, out: &mut Vec<u8>) -> usize {
         (false, _, true) => xstrfmt!(" {argh}"),
         (false, _, false) => tr!(" <{argh}>").0,
     };
-    out.extend_from_slice(&text);
+    out.add(&text);
     utf8_strwidth(&text) as usize
 }
 
 const USAGE_INDENT: &[u8] = b"    ";
 const USAGE_OPTS_WIDTH: usize = 26;
 
-fn usage_padding(out: &mut Vec<u8>, pos: usize) {
+fn usage_padding(out: &mut Writes, pos: usize) {
     if pos < USAGE_OPTS_WIDTH {
-        addf!(*out, "{:1$}", "", USAGE_OPTS_WIDTH - pos);
+        out.add(xstrfmt!("{:1$}", "", USAGE_OPTS_WIDTH - pos));
     } else {
-        addf!(*out, "\n{:1$}", "", USAGE_OPTS_WIDTH);
+        out.add(xstrfmt!("\n{:1$}", "", USAGE_OPTS_WIDTH));
     }
 }
 
 /// Returns the width printed and the positive form of a `no-` option.
-fn usage_print_flag<'a>(opt: &Opt<'a>, out: &mut Vec<u8>) -> (usize, Option<&'a [u8]>) {
-    let start = out.len();
+fn usage_print_flag<'a>(opt: &Opt<'a>, out: &mut Writes) -> (usize, Option<&'a [u8]>) {
+    let start = out.text.len();
     let mut positive_name = None;
     if opt.short_name != 0 {
-        if !opt.has(PARSE_OPT_NODASH) {
-            out.push(b'-');
-        }
-        out.push(opt.short_name);
+        let short = [b'-', opt.short_name];
+        out.add(&short[usize::from(opt.has(PARSE_OPT_NODASH))..]);
     }
     if let Some(long_name) = opt.long_name {
         if opt.short_name != 0 {
-            out.extend_from_slice(b", ");
+            out.add(b", ");
         }
         if !opt.has(PARSE_OPT_NONEG) {
             positive_name = long_name.strip_prefix(b"no-");
         }
         let plain = opt.has(PARSE_OPT_NONEG) || positive_name.is_some();
-        out.extend_from_slice(if plain { b"--" } else { b"--[no-]" });
-        out.extend_from_slice(long_name);
+        out.add([if plain { &b"--"[..] } else { b"--[no-]" }, long_name].concat());
     }
-    let mut width = out.len() - start;
+    let mut width = out.text.len() - start;
     if matches!(opt.kind, Kind::Number(_)) {
         let text = gettext(b"-NUM");
-        out.extend_from_slice(&text);
+        out.add(&text);
         width += utf8_strwidth(&text) as usize;
     }
     if opt.has(PARSE_OPT_LITERAL_ARGHELP) || !opt.has(PARSE_OPT_NOARG) {
@@ -1850,29 +1872,28 @@ fn usage_print_flag<'a>(opt: &Opt<'a>, out: &mut Vec<u8>) -> (usize, Option<&'a 
     (width, positive_name)
 }
 
-fn usage_print_option(opt: &Opt<'_>, all_opts: &[Opt<'_>], full: bool, need_newline: &mut bool, out: &mut Vec<u8>) {
+fn usage_print_option(opt: &Opt<'_>, all_opts: &[Opt<'_>], full: bool, need_newline: &mut bool, out: &mut Writes) {
     let is_subcommand = matches!(opt.kind, Kind::Subcommand { .. });
     if is_subcommand && opt.help.is_none() || !full && opt.has(PARSE_OPT_HIDDEN) {
         return;
     }
     if matches!(opt.kind, Kind::Group) {
-        out.push(b'\n');
+        out.add(b"\n");
         *need_newline = false;
         if !opt.help_text().is_empty() {
-            out.extend_from_slice(&gettext(opt.help_text()));
-            out.push(b'\n');
+            out.add(xstrfmt!("{}\n", b(&gettext(opt.help_text()))));
         }
         return;
     }
     if std::mem::take(need_newline) {
-        out.push(b'\n');
+        out.add(b"\n");
     }
 
-    out.extend_from_slice(USAGE_INDENT);
+    out.add(USAGE_INDENT);
     let mut pos = USAGE_INDENT.len();
     let mut positive_name = None;
     if is_subcommand {
-        out.extend_from_slice(opt.long());
+        out.add(opt.long());
         pos += opt.long().len();
     } else {
         let (width, positive) = usage_print_flag(opt, out);
@@ -1882,32 +1903,34 @@ fn usage_print_option(opt: &Opt<'_>, all_opts: &[Opt<'_>], full: bool, need_newl
 
     if let Kind::Alias(source) = opt.kind {
         usage_padding(out, pos);
-        addf!(*out, "{}\n", tr!("alias of --{}", b(source)));
+        out.add(tr!("alias of --{}", b(source)).0);
+        out.add(b"\n");
         return;
     }
 
     for line in gettext(opt.help_text()).split_inclusive(|&c| c == b'\n') {
         usage_padding(out, pos);
-        out.extend_from_slice(line);
+        out.add(line);
         pos = 0;
     }
-    out.push(b'\n');
+    out.add(b"\n");
 
     if let Some(name) = positive_name {
         if all_opts.iter().any(|o| o.long_name == Some(name)) {
             return;
         }
-        out.extend_from_slice(USAGE_INDENT);
-        addf!(*out, "--{}", b(name));
+        out.add(USAGE_INDENT);
+        out.add(xstrfmt!("--{}", b(name)));
         usage_padding(out, USAGE_INDENT.len() + 2 + name.len());
-        addf!(*out, "{}\n", tr!("opposite of --no-{}", b(name)));
+        out.add(tr!("opposite of --no-{}", b(name)).0);
+        out.add(b"\n");
     }
 }
 
-fn format_usage(usage: &[&[u8]], opts: &[Opt<'_>], full: bool, shell_eval: bool) -> Vec<u8> {
-    let mut out = Vec::new();
+fn format_usage(usage: &[&[u8]], opts: &[Opt<'_>], full: bool, shell_eval: bool) -> Writes {
+    let mut out = Writes::default();
     if shell_eval {
-        out.extend_from_slice(b"cat <<\\EOF\n");
+        out.add(b"cat <<\\EOF\n");
     }
     // Assuming that the translation has "%s" once, its length is that of the
     // "usage: " part.
@@ -1920,17 +1943,17 @@ fn format_usage(usage: &[&[u8]], opts: &[Opt<'_>], full: bool, shell_eval: bool)
         for (j, line) in str.split(|&c| c == b'\n').enumerate() {
             if saw_empty_line {
                 if !line.is_empty() {
-                    addf!(out, "{}", tr!("    {}", b(line)));
+                    out.add(tr!("    {}", b(line)).0);
                 }
             } else if j > 0 {
-                addf!(out, "{}", tr!("{:2$}{}", "", b(line), usage_len));
+                out.add(tr!("{:2$}{}", "", b(line), usage_len).0);
             } else if first {
-                addf!(out, "{}", tr!("usage: {}", b(line)));
+                out.add(tr!("usage: {}", b(line)).0);
             } else {
                 // The colon should align with the one of "usage: ".
-                addf!(out, "{}", tr!("   or: {}", b(line)));
+                out.add(tr!("   or: {}", b(line)).0);
             }
-            out.push(b'\n');
+            out.add(b"\n");
         }
         first = false;
     }
@@ -1938,9 +1961,9 @@ fn format_usage(usage: &[&[u8]], opts: &[Opt<'_>], full: bool, shell_eval: bool)
     for opt in opts {
         usage_print_option(opt, opts, full, &mut need_newline, &mut out);
     }
-    out.push(b'\n');
+    out.add(b"\n");
     if shell_eval {
-        out.extend_from_slice(b"EOF\nexit 0\n");
+        out.add(b"EOF\nexit 0\n");
     }
     out
 }
@@ -1958,9 +1981,9 @@ fn usage_with_options_internal(
         let shell_eval = !err && ctx_flags.unwrap_or(0) & PARSE_OPT_SHELL_EVAL != 0;
         let text = format_usage(usage, opts, full, shell_eval);
         if err {
-            eprintf!("{}", b(&text));
+            text.to_stderr();
         } else {
-            stdio::stdout().write(&text);
+            stdio::stdout().write(&text.text);
         }
     }
     if err { ParseOptResult::HelpError } else { ParseOptResult::Help }
@@ -2038,7 +2061,7 @@ mod tests {
     }
 
     fn usage(options: &[Opt<'_>], full: bool, shell_eval: bool) -> String {
-        String::from_utf8(format_usage(&[b"a [b]\n  [c]", b"d", b"", b"text\n\nmore"], options, full, shell_eval))
+        String::from_utf8(format_usage(&[b"a [b]\n  [c]", b"d", b"", b"text\n\nmore"], options, full, shell_eval).text)
             .unwrap()
     }
 

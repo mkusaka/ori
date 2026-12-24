@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Controls of the comparison: every kind of difference must be found, and what
 is normalised must not be. Uses upstream only."""
-import io, json, os, shutil, struct, subprocess, sys, tarfile, tempfile, time, zipfile, zlib
+import argparse, io, json, os, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
 from pathlib import Path
 
-import compare, processes, programs, snapshot
+import compare, processes, programs, run, snapshot
 
 WORK = Path(os.environ.get("ORI_WORK", Path(__file__).resolve().parents[2] / ".work"))
 GIT = WORK / "upstream-install/bin/git"
@@ -64,9 +64,9 @@ def states(directory):
         ("a split index", "git update-index --split-index", ".git/index"),
         ("a ref", "git update-ref refs/heads/side HEAD~2", ".git/refs/heads/side"),
         ("a symbolic ref", "git symbolic-ref refs/x refs/heads/side", ".git/refs/x"),
-        ("a packed ref", "sed -i '' 's/v1$/v2/' .git/packed-refs", ".git/packed-refs"),
-        ("the message of a reflog", "sed -i '' '1s/$/x/' .git/logs/HEAD", ".git/logs/HEAD"),
-        ("the time of a reflog", "sed -i '' '1s/1112354055/1112354056/' .git/logs/HEAD", ".git/logs/HEAD"),
+        ("a packed ref", "sed 's/v1$/v2/' .git/packed-refs >sed.new && cat sed.new >.git/packed-refs && rm sed.new", ".git/packed-refs"),
+        ("the message of a reflog", "sed '1s/$/x/' .git/logs/HEAD >sed.new && cat sed.new >.git/logs/HEAD && rm sed.new", ".git/logs/HEAD"),
+        ("the time of a reflog", "sed '1s/1112354055/1112354056/' .git/logs/HEAD >sed.new && cat sed.new >.git/logs/HEAD && rm sed.new", ".git/logs/HEAD"),
         ("a loose object", "echo loose | git hash-object -w --stdin >/dev/null", ".git/objects/"),
         ("the contents of a loose object", flip(loose, 9), ".git/objects/"),
         ("a pack with other objects", "git repack -adq", ".git/objects/pack/pack-{"),
@@ -78,7 +78,7 @@ def states(directory):
         ("the target of a link", "ln -sf d l", "l"),
         ("an empty directory", "mkdir empty", "empty/"),
         ("a hard link", "ln a hard", "a"),
-        ("the end of a large file", "dd if=/dev/zero of=large bs=1m count=2 2>/dev/null; echo 1 >>large", "large"),
+        ("the end of a large file", "dd if=/dev/zero of=large bs=1048576 count=2 2>/dev/null; echo 1 >>large", "large"),
         ("a second temporary file with the same contents", "echo x >.merge_file_aaaaaa && echo x >.merge_file_bbbbbb", ".merge_file_{6fcf9dfbd479ed82} 1"),
     ]:
         changed, removed = repo.changes(script)
@@ -140,6 +140,26 @@ def object_names(directory):
         check(f"finds another message in {name} objects", one != message and one[".git/refs/heads/main" if not same else ".git/packed-refs"]
               != message[".git/refs/heads/main" if not same else ".git/packed-refs"])
         check(f"finds another file in {name} objects", one != blob)
+    trace = "\"$(printf 'trace: built-in: git x\\n{}trace: exec: y')\""
+    three = [shown("two", now=False, blob=trace.format(more)) for more in
+             ("", "trace: resolved executable dir: /x/bin\\n", "trace: resolved executable\\n")]
+    ids = [run["id"] for run in three]
+    runs = [argparse.Namespace(result={}, states=[["1", 0, {f"objects/{'1' * 2}/{'1' * 38}": v}, [], {}]]) for v in
+            ("object a 444 links 1 | x", "object b 444 links 1", "object b 644 links 1", "object a 444 links 1 | y")]
+    kinds = [[kind for kind, *_ in compare.compare_states(runs[0], run)] for run in runs]
+    check("compares objects by the names of their normal form, but also the modes and bytes", kinds == [[], [], ["state"], ["layout"]], str(kinds))
+    check("ignores what only a relocatable build traces, also in the names of objects, and no other line",
+          ids[0] == ids[1] != ids[2] and three[0]["a"] != three[1]["a"], str(ids))
+    s = snapshot.Snapshots(directory, snapshot.Store(Path(directory) / "w/store"), 1000, GIT)
+    s.until = 2000
+
+    def certificate(key="A", time=1500, nonce="1500-" + "0" * 40, to="dst", signed="x"):
+        return s.blob(f"certificate version 0.1\npusher SHA256:{key * 43} {time} +0000\npushee {to}\nnonce {nonce}\n\nline\n"
+                      f"-----BEGIN SSH SIGNATURE-----\n{signed}\n-----END SSH SIGNATURE-----\n".encode())
+    others = [certificate(**c) for c in (dict(key="B", time=1501, signed="y"), dict(time=500), dict(nonce="1500-" + "1" * 40),
+                                         dict(to="x"), dict(signed=""))]
+    check("ignores the key, time and signature of a push certificate, but not the nonce or anything else",
+          [o == certificate() for o in others] == [True] + 4 * [False], str(others))
     check("keeps the names of objects with fixed times", shown("two", now=False)["id"].split()[-2:] == subprocess.run(
         [GIT, "-C", Path(directory) / "o", "rev-parse", "HEAD~2", "v1"], capture_output=True, text=True).stdout.replace("\n", " ").split()[:1]
         + [subprocess.run([GIT, "-C", Path(directory) / "o", "rev-parse", "--short", "v1"], capture_output=True, text=True).stdout.strip()])
@@ -215,7 +235,13 @@ PROGRAM = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+#include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 int main(int argc, char **argv)
 {
@@ -233,6 +259,26 @@ int main(int argc, char **argv)
 	if (!strcmp(how, "read")) write(1, data, read(0, data, 4));
 	if (!strcmp(how, "getchar")) { putchar(getchar()); puts("ut"); }
 	if (!strcmp(how, "fork")) { if (!fork()) { write(1, "out\n", 4); _exit(3); } waitpid(-1, &status, 0); }
+	if (!strcmp(how, "clock")) {
+		pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+		pthread_cond_t c = PTHREAD_COND_INITIALIZER;
+		struct timespec t; struct timeval v;
+		time_t seconds = time(NULL);
+#ifdef __APPLE__
+		int cpus = 0, mib[2] = { CTL_HW, HW_AVAILCPU };
+		size_t len = sizeof(cpus);
+		sysctl(mib, 2, &cpus, &len, NULL, 0);
+#else
+		int cpus = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+		gettimeofday(&v, NULL);
+		clock_gettime(CLOCK_REALTIME, &t);
+		printf("%ld %ld %ld", (long)seconds, (long)v.tv_sec, (long)t.tv_sec);
+		t.tv_sec += 1;
+		pthread_mutex_lock(&m);
+		status = pthread_cond_timedwait(&c, &m, &t);
+		printf(" %d %ld %d", status == ETIMEDOUT, (long)time(NULL), cpus);
+	}
 	exit(5);
 }
 """
@@ -244,7 +290,7 @@ def observer(directory):
     (top / "s/libexec/git-core").mkdir(parents=True)
     (top / "s/share").mkdir()
     (top / "x.c").write_text(PROGRAM)
-    subprocess.run(["cc", "-w", "-Wl,-headerpad,0x1000", "-o", top / "s/bin/x", top / "x.c"], check=True)
+    subprocess.run(["cc", "-w", *(["-Wl,-headerpad,0x1000"] if sys.platform == "darwin" else ["-pthread"]), "-o", top / "s/bin/x", top / "x.c"], check=True)
     programs.observed(top / "s", top / "p")
     programs.observed(top / "s", top / "q", {"x"})
     check("leaves programs out", (top / "p/bin/x").exists() and not (top / "q/bin/x").exists())
@@ -268,6 +314,18 @@ def observer(directory):
     p, = observe("fork")
     check("sees a process without a program of its own", p.streams[1][1] == 0 and [(c.argv, c.status, c.streams[1][0]) for c in p.children]
           == [(["(fork)"], 3, b"out\n")], str(p))
+    for start in 0, 1700000000, int(time.time()) + 9000:
+        Path(f"{log}.same").write_text(str(start or ""))
+        if not start:
+            Path(f"{log}.same").unlink()
+        begin, now = time.monotonic(), int(time.time() - .01)  # time() is a little behind on Linux.
+        observe("clock")
+        *shown, cpus = [int(n) for n in (top / "output").read_text().split()]
+        check("shows it one processor" if start else "shows it all processors", (cpus == 1) == (start > 0), str(cpus))
+        start = start or now
+        check(f"lets a program begin at {start}", len(shown) == 5 and shown.pop(3) == 1 and .9 < time.monotonic() - begin < 9
+              and all(0 <= n - start <= 1 for n in shown[:3]) and 1 <= shown[3] - start <= 3, str(shown))
+    Path(f"{log}.same").unlink()
     kinds = [[kind for kind, *_ in compare.compare_processes(observe("read"), other, "")] for other in
              (observe("read"), observe("read", b"oot\n"), observe("read", GIT_X="1"))]
     check("finds other input and other variables", kinds == [[], ["stdin", "stdout"], ["variables"]], str(kinds))
@@ -332,7 +390,7 @@ def runs(directory):
             return observe(f"{base}; GIT_DIR=$(cat other) git rev-parse")
         kinds = {kind for kind, *_ in compare.compare_processes(after(one), after(two), "")}
         check(f"finds the {name}", name in kinds, str(kinds))
-    long = [observe(f"cd r; (dd if=/dev/zero bs=1m count=2; echo {end}) 2>/dev/null >l; "
+    long = [observe(f"cd r; (dd if=/dev/zero bs=1048576 count=2; echo {end}) 2>/dev/null >l; "
                     "git update-ref refs/l $(git hash-object -w l); git cat-file blob refs/l")
             for end in "12"]
     ends = [[compare.text(v, None) for v in (x, y)] for kind, *_, x, y in compare.compare_processes(*long, "") if kind == "stdout"]
@@ -372,6 +430,11 @@ def texts(_):
              ((dict(observed=True), {}), (dict(program="/a/git"), dict(program="/usr/bin/git")),
               (dict(observed=True, cwd="/a"), dict(observed=True, cwd="/b")))]
     check("finds another program and another directory", kinds == [["program"], ["program"], ["directory"]], str(kinds))
+    kinds = [compared([one("x", 0, 1, observed=True, variables=[f"GIT_QUARANTINE_PATH=/{a}"])],
+                      [one("x", 0, 1, observed=True, variables=[f"GIT_QUARANTINE_PATH=/{b}"])]) for a, b in
+             (("o/tmp_objdir-incoming-a1b2c3", "o/tmp_objdir-incoming-d4e5f6"), ("o/tmp_objdir-incoming-a1b2c3", "p/tmp_objdir-incoming-a1b2c3"),
+              ("o/tmp_objdir-incoming-a1b2c3", "o/tmp_objdir-incoming-a1b2"), ("o/tmp_objdir-other-a1b2c3", "o/tmp_objdir-other-d4e5f6"))]
+    check("ignores only the random part of the quarantine in variables", kinds == [[], *[["variables"]] * 3], str(kinds))
     tars = []
     for when, mode, contents in (1, 0o644, "a"), (2, 0o644, "a"), (1, 0o755, "a"), (1, 0o644, "b"):
         out = io.BytesIO()
@@ -411,12 +474,35 @@ def texts(_):
     pairs = [(line(b"a", b"b"), line(b"a\nb")), (line(b"a") + b"0000", line(b"a", b"0000")), (b"\xff", b"\\xff")]
     check("shows different packets and bytes differently", all(compare.text(x, None) != compare.text(y, None) for x, y in pairs))
     check("ignores where packets of a side band end, but not the band or the data", a == b and a != c and a != d, a + b + c + d)
+    a, b, *others = (compare.text(v, None) for v in (line(b"x", b"PACKab", b"\2c") + b"ok a\n", line(b"x", b"PACKa", b"b\2c") + b"ok a\n",
+                                                     line(b"x", b"PACKa", b"bc") + b"ok b\n",
+                                                     line(b"x", b"PACKabc") + line(b"y"), line(b"xPACKab", b"c"), line(b"xPACKa", b"bc")))
+    check("ignores where packets of a pack end, and only of a pack", a == b and a not in others and others[2] != others[3], a + b + str(others))
+    a, b, *others = (compare.text(f'127.0.0.1 - - [24/Dec/2026:01:28:22 +0000] "{v}\n'.encode(), None) for v in (
+        'POST /a/git-receive-pack HTTP/1.1" 200 578', 'POST /a/git-receive-pack HTTP/1.1" 200 583', 'POST /a/git-receive-pack HTTP/1.1" 401 578',
+        'POST /a/git-upload-pack HTTP/1.1" 200 578', 'POST /a/git-upload-pack HTTP/1.1" 200 583'))
+    check("ignores the size only of the answers of git receive-pack", a == b and a not in others and others[1] != others[2], a + b)
+    name = 'PUT /a/objects/50/{}_{} HTTP/1.1" 201 323'
+    a, b, c = (compare.text(f'127.0.0.1 - - [24/Dec/2026:01:28:22 +0000] "{name.format(x * 38, y * 40)}\n'.encode(), None) for x, y in ("aa", "ab", "ba"))
+    check("ignores only the token in a temporary name of git http-push", a == b != c, a + b + c)
+    logs = ['127.0.0.1 - {} [24/Dec/2026:01:28:2{} +0000] "GET /{} HTTP/1.1" 200 57\n',
+            "[Wed Dec 23 23:04:23.50906{1} 2026] [cgi:error] [pid 7{1}] [client 127.0.0.1:5{1}] {0} AH01215: {2}\n"]
+    for log in logs:
+        a, b, *others = (compare.text(log.format(*v).encode(), None) for v in (("-", 1, "x"), ("-", 2, "x"), ("u", 1, "x"), ("-", 1, "y"), ("u", 2, "x")))
+        check("ignores times, processes and ports in the logs of the server, but no user or request", a == b and a not in others and others[0] == others[2], a + b)
     event = '{{"event":"{}","sid":"20260101T000000.00000{}Z-Hx-P0000000{}","thread":"main","pid":{}}}\n'
     a, b, c = ("".join(event.format(*v) for v in lines) for lines in
                [(("x", 1, 1, 1), ("y", 2, 2, 2), ("z", 1, 1, 3)), (("x", 3, 3, 4), ("z", 3, 3, 5), ("y", 4, 4, 6)),
                 (("x", 3, 3, 4), ("y", 4, 4, 6), ("z", 4, 4, 5))])
     a, b, c = (compare.text(lines.encode(), None) for lines in (a, b, c))
     check("ignores the order of parallel processes in events, but not which has an event", a == b != c, a + b + c)
+    one, two = "20260101T000000.000001Z-Hx-P00000001", "20260101T000000.000001Z-Hx-P0000000{}"
+    event = '{{"event":"{}","sid":"{}/{}","thread":"main","argv":["git","--keep={}-pack {} on x"]}}\n'
+    a, b, *others = (compare.text("".join(event.format(name, one, two.format(n), what, pid) for name, n, what, pid in lines).encode(), None)
+                     for lines in [(("a", 2, "fetch", 5), ("b", 3, "fetch", 6)), (("b", 2, "fetch", 7), ("a", 3, "fetch", 8)),
+                                   (("a", 2, "fetch", 5), ("b", 2, "fetch", 6)), (("a", 2, "receive", 5), ("b", 3, "fetch", 6)),
+                                   (("a", 2, "fetch", 5), ("a", 3, "fetch", 6))])
+    check("ignores which of two parallel processes writes first, and their ids in arguments", a == b and a not in others, a + b)
     a, b, c = (compare.text(b'{"event":"error","msg":"%d","fmt":"' + v + b'"}\n', None) for v in
                (rb'in \"%-*.5d\" %5llu%%', rb'in \"%s\" %s%%', rb'at \"%s\" %s%%'))
     check("ignores only the kind of conversion in formats", a == b != c and '"msg":"%d"' in a, a + b + c)
@@ -470,7 +556,7 @@ def classes(directory):
             tests = [v if isinstance(v, dict) else {"file": v} for v in (value if isinstance(value, list) else [value])]
             (run / "states.jsonl").write_text("".join(json.dumps([str(i), 0, v, [], {}]) + "\n" for i, v in enumerate(tests, 1)))
             (run / "log.z").write_bytes(zlib.compress(b""))
-            (run / "tap").write_text("")
+            (run / "tap").write_text("".join(f"ok {i}\n" for i, _ in enumerate(tests, 1)))
         return [d[-1] for d in compare.differences(out)]
     rule = ["*", "state", "file", r".* t\tstat .*", "proven", ""]
     entry = "1 0 {}\tstat {} size {} valid 0"
@@ -512,6 +598,22 @@ def classes(directory):
         (["clock"], dict(upstream=a, ori=b, upstream_2=a, ori_2=a, upstream_tick=a, upstream_tock=b)),
         (["nondeterministic"], dict(upstream=a, ori=b, upstream_2=b, ori_2=a, upstream_tick=b)),
         (["unclear"], dict(upstream=a, ori=b, upstream_2=c, ori_2=b)),
+        (["timing"], dict(upstream=a, ori=b, upstream_2=c, ori_2=b, upstream_same=a, ori_same=a)),
+        (["timing"], dict(upstream=x, ori=dict(x, new="l"), upstream_same=x, ori_same=x)),
+        # It is still there, also in another way, under another name or only in the second pair.
+        ([""], dict(upstream=a, ori=b, upstream_same=a, ori_same=b)),
+        ([""], dict(upstream=a, ori=b, upstream_same=b, ori_same=a)),
+        ([""], dict(upstream=a, ori=b, upstream_same=a, ori_same=a, upstream_same2=a, ori_same2=b)),
+        (["", ""], dict(upstream=a, ori=a, upstream_same=x, ori_same=y)),
+        (["", "", ""], dict(upstream=dict(file=a), ori=dict(file=a, p="l"), upstream_same=x, ori_same=y)),
+        # The other clock changes what happens, one side is missing, or it was not always there.
+        ([""], dict(upstream=a, ori=b, upstream_same=[], ori_same=[])),
+        ([""], dict(upstream=a, ori=b, upstream_same=a)),
+        (["not repeated"], dict(upstream=a, ori=b, upstream_2=a, ori_2=a, upstream_same=a, ori_same=a)),
+        ([""], dict(upstream=a, ori=a, upstream_same=a, ori_same=b)),
+        # Upstream varies there with the same clock, too; with other clocks that says nothing.
+        (["nondeterministic"], dict(upstream=a, ori=a, upstream_same=a, ori_same=b, upstream_same2=b, ori_same2=a)),
+        (["not repeated"], dict(upstream=a, ori=a, upstream_2=b, ori_2=b, upstream_same=a, ori_same=b, upstream_same2=a, ori_same2=a)),
     ]:
         found = classified(**runs)
         check(f"gives {runs} the class {wanted}", found == wanted, str(found))
@@ -526,9 +628,27 @@ def forks(directory):
     check("finds runs without processes", compare.failed_forks(Path(directory)) == ["b", "c"])
 
 
+def servers(directory):
+    here, name = Path(directory).resolve() / "here", Path(directory).resolve() / "here2"
+    here.mkdir()
+    name.mkdir()
+    started = [subprocess.Popen(["sleep", "60"], cwd=here, start_new_session=True),
+               subprocess.Popen(["sh", "-c", "sleep 60; :", f"{here}/x"], cwd="/", start_new_session=True),
+               subprocess.Popen(["sleep", "2"], cwd=here), subprocess.Popen(["sleep", "60"], cwd=name)]
+    threading.Thread(target=lambda: [p.wait() for p in started], daemon=True).start()
+    found = run.end_all(here)
+    check("finds and ends what still runs in the directory of a script, and nothing else",
+          found == ["sh -c sleep 60; : <directory>/x", "sleep 60"] and [p.poll() is None for p in started] == [False] * 3 + [True], str(found))
+    started[3].kill()
+    check("has ended all", run.end_all(here) == [])
+    sides = [argparse.Namespace(result={"left": left}, states=[]) for left in (["httpd"], ["httpd"], [])]
+    kinds = [list(compare.compare_states(sides[0], side)) for side in sides]
+    check("finds a program that only one side left", kinds == [[], [], [("left", "end", "httpd", "still running", "-")]], str(kinds))
+
+
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, classes, states, object_names, messages, layouts, reftables, observer, runs, forks:
+        for test in texts, classes, states, object_names, messages, layouts, reftables, observer, runs, forks, servers:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)

@@ -134,19 +134,19 @@ cd p; git add f g gone; printf 'y\n' | git checkout -p HEAD -- nosuch; git diff 
 cd p; printf 'y\n' | git checkout -p HEAD -- nosuch; git diff --cached; git diff; git status --short
 cd p; git add f g gone; printf 'y\n' | git checkout -p HEAD -- new; git diff --cached; git diff; git status --short
 cd p; printf 'y\n' | git checkout -p HEAD -- new; git diff --cached; git diff; git status --short
-cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git checkout -p @ -- f; git diff --cached; git diff; git status --short
-cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p -- f; git diff --cached; git diff; git status --short
-cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p --staged -- f; git diff --cached; git diff; git status --short
-cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p -SW -- f; git diff --cached; git diff; git status --short
-cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p -s HEAD -- f; git diff --cached; git diff; git status --short
-cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git checkout -p one -- f; git diff --cached; git diff; git status --short
-cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git reset -p one -- f; git diff --cached; git diff; git status --short
-cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git reset -p HEAD^{tree} -- f; git diff --cached; git diff; git status --short
-cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p -s one --staged -- f; git diff --cached; git diff; git status --short
-cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git checkout -p one^{tree} -- f; git diff --cached; git diff; git status --short
-cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git checkout -p nosuch -- f; git diff --cached; git diff; git status --short
-cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git reset -p nosuch -- f; git diff --cached; git diff; git status --short
-cd p; git tag one; git commit -q -a -m two; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p -s nosuch -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; sleep 0.1; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git checkout -p @ -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; sleep 0.1; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; sleep 0.1; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p --staged -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; sleep 0.1; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p -SW -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; sleep 0.1; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p -s HEAD -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; sleep 0.1; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git checkout -p one -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; sleep 0.1; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git reset -p one -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; sleep 0.1; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git reset -p HEAD^{tree} -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; sleep 0.1; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p -s one --staged -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; sleep 0.1; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git checkout -p one^{tree} -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; sleep 0.1; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git checkout -p nosuch -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; sleep 0.1; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git reset -p nosuch -- f; git diff --cached; git diff; git status --short
+cd p; git tag one; git commit -q -a -m two; sleep 0.1; seq 1 40 >f; git add f; sleep 0.1; seq 2 41 >f; printf 'y\nn\ny\n' | git restore -p -s nosuch -- f; git diff --cached; git diff; git status --short
 cd p; printf 'y\nn\ny\nn\ny\nn\n' | git checkout -p -U0 -- f g; git diff --cached; git diff; git status --short
 cd p; git add .; printf 'y\nn\ny\nn\ny\nn\n' | git reset -p -U0 -- f g; git diff --cached; git diff; git status --short
 cd p; printf 'y\nn\ny\nn\ny\nn\n' | git restore -p -U0 -- f g; git diff --cached; git diff; git status --short

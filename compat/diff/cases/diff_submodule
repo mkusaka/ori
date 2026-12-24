@@ -20,8 +20,8 @@ git log -p --submodule --format=%s
 git log -p --submodule=log --format=%s -- sm
 git -c diff.submodule=log show s3
 git -c diff.submodule=log -c i18n.logOutputEncoding=ISO-8859-1 show s3
-git -C sm checkout -q origin/main; echo x >>sm/one; echo y >sm/new; git diff --submodule=log s1
-git -C sm checkout -q origin/main; echo x >>sm/one; echo y >sm/new; git diff --submodule=diff s1
+git -C sm checkout -q origin/main; sleep 0.1; echo x >>sm/one; echo y >sm/new; git diff --submodule=log s1
+git -C sm checkout -q origin/main; sleep 0.1; echo x >>sm/one; echo y >sm/new; git diff --submodule=diff s1
 git -C sm checkout -q origin/main; git diff --submodule=log; git diff --cached --submodule=log s1
 rm -rf sm; git diff --submodule=log s1 s2
 rm -rf sm; git diff --submodule=diff s1 s2

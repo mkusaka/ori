@@ -410,7 +410,34 @@ pub fn puts(line: impl AsRef<[u8]>) {
 pub fn eprint_fmt(args: fmt::Arguments<'_>) {
     let mut v = Vec::new();
     crate::strbuf::addf(&mut v, args);
-    let _ = write_in_full(2, &v);
+    eprint_bytes(&v);
+}
+
+fn eprint_bytes(text: &[u8]) {
+    if let Some(stream) = &mut *stderr_buffer() {
+        stream.write(text);
+    } else {
+        let _ = write_in_full(2, text);
+    }
+}
+
+static STDERR_BUFFER: Mutex<Option<Stream>> = Mutex::new(None);
+
+fn stderr_buffer() -> MutexGuard<'static, Option<Stream>> {
+    STDERR_BUFFER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `setvbuf(stderr, NULL, _IOLBF, BUFSIZ)`: from now on, what [`eprintf`](crate::eprintf) and
+/// [`eprintf_ln`](crate::eprintf_ln) print is written by lines. Messages of errors go past the buffer, as in C.
+pub fn buffer_lines_of_stderr() {
+    *stderr_buffer() = Some(stderr());
+}
+
+/// `fprintf_ln(stderr, ...)`: standard error has no buffer, so the end of the line is a write of its
+/// own. A server passes on what it reads at a time, which makes that visible to its client.
+pub fn eprint_fmt_ln(args: fmt::Arguments<'_>) {
+    eprint_fmt(args);
+    eprint_bytes(b"\n");
 }
 
 /// `printf()` to the buffered standard output.
@@ -423,6 +450,11 @@ macro_rules! printf {
 macro_rules! eprintf {
     ($($a:tt)*) => { $crate::stdio::eprint_fmt($crate::fmt!($($a)*)) };
 }
+/// `fprintf_ln(stderr, ...)`, see [`eprint_fmt_ln`](crate::stdio::eprint_fmt_ln).
+#[macro_export]
+macro_rules! eprintf_ln {
+    ($($a:tt)*) => { $crate::stdio::eprint_fmt_ln($crate::fmt!($($a)*)) };
+}
 
 static ATEXIT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 
@@ -432,9 +464,14 @@ thread_local! {
     static OPEN: RefCell<Vec<Weak<RefCell<Stream>>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// `fflush(NULL)`: only of standard output and of the streams from
+/// `fflush(NULL)`: only of the standard streams and of the streams from
 /// [`Stream::shared`] of this thread. Used by [`exit`], too.
 pub fn flush_all() {
+    if let Ok(mut err) = STDERR_BUFFER.try_lock()
+        && let Some(stream) = &mut *err
+    {
+        stream.flush();
+    }
     if let Ok(mut out) = STDOUT.try_lock() {
         out.flush();
     }

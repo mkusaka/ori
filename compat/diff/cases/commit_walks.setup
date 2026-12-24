@@ -1,0 +1,32 @@
+set -e
+# Commits of the same second: their order in a walk is that in which they were given.
+GIT_COMMITTER_DATE='1112911993 +0000'; export GIT_COMMITTER_DATE
+git init -q -b base repo && cd repo
+echo 1 >a && git add a && git commit -q -m base
+git checkout -q -b right && echo 2 >a && git commit -q -a -m right
+git checkout -q -b third base && echo 3 >b && git add b && git commit -q -m third
+git checkout -q -b fourth base && echo 4 >c && git add c && git commit -q -m fourth
+git checkout -q base
+# The number of commits that each search for merge bases takes.
+cat >../steps <<'X'
+t=$PWD/../trace; rm -f "$t"
+GIT_TRACE2_EVENT=$t "$@"; echo "= $?"
+sed -n 's/.*"category":"paint_down_to_common","key":"steps","value":"\([0-9]*\)".*/steps \1/p' "$t"
+# Without the exits of what the command starts: git-merge-octopus is a script in C and starts more.
+grep -v '"sid":"[^"]*/' "$t" | sed -n 's/.*"event":"exit".*"code":\([0-9]*\).*/exit \1/p;s/.*"event":"atexit".*"code":\([0-9]*\).*/atexit \1/p'
+rm "$t"
+X
+cd ..
+# A history with merges and a commit-graph, whose clones are shallow.
+git init -q -b main srv && cd srv
+for i in 1 2 3 4; do echo $i >f && git add f && git commit -q -m $i; done
+git checkout -q -b s HEAD~2 && echo s >s && git add s && git commit -q -m s
+git checkout -q -b t HEAD~1 && echo t >t && git add t && git commit -q -m t
+git checkout -q main && git merge -q -m two s && git merge -q -m octopus --no-ff s t 
+echo 5 >f && git commit -q -a -m 5
+git commit-graph write --reachable
+cat >../hook <<'X'
+#!/bin/sh
+tee "${0%/*}/stdin.pack" | "$@"
+X
+chmod +x ../hook

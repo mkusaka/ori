@@ -111,12 +111,12 @@ git am corruptctx p/0002*; git am --quit
 git am corruptctx p/0002*; git am --resolved
 git am corruptctx p/0002*; git am --continue
 git am corruptctx p/0002*; git am -r
-git am corruptctx p/0002*; echo x >>file; git update-index file; git am --resolved
-git am corruptctx p/0002*; echo x >>file; git update-index file; git am -r -s
-git am corruptctx p/0002*; echo x >>file; git am --resolved
-git am corruptctx p/0002*; echo x >>file; git update-index file; git am --skip
-git am corruptctx p/0002*; echo x >>file; git update-index file; git am --abort
-git am corruptctx p/0002*; echo x >>other; git am --abort
+git am corruptctx p/0002*; sleep 0.1; echo x >>file; git update-index file; git am --resolved
+git am corruptctx p/0002*; sleep 0.1; echo x >>file; git update-index file; git am -r -s
+git am corruptctx p/0002*; sleep 0.1; echo x >>file; git am --resolved
+git am corruptctx p/0002*; sleep 0.1; echo x >>file; git update-index file; git am --skip
+git am corruptctx p/0002*; sleep 0.1; echo x >>file; git update-index file; git am --abort
+git am corruptctx p/0002*; sleep 0.1; echo x >>other; git am --abort
 git am corruptctx p/0002*; git am p/0001*
 git am corruptctx p/0002*; git am <p/0001*
 git am corruptctx p/0002*; git am -i --skip </dev/null
@@ -160,7 +160,7 @@ cd sub && git am ../p/0001*
 cd sub && git am ../p/0001* ../corrupt; git am --abort
 git -c core.hooksPath=hooks am p/0001* p/0002*
 git -c core.hooksPath=hooks am --no-verify p/0001*
-git -c core.hooksPath=hooks am corruptctx; echo x >>file; git update-index file; git -c core.hooksPath=hooks am --resolved
+git -c core.hooksPath=hooks am corruptctx; sleep 0.1; echo x >>file; git update-index file; git -c core.hooksPath=hooks am --resolved
 git -c core.hooksPath=hooks-fail-msg am p/0001*
 git -c core.hooksPath=hooks-fail-msg am -n p/0001*
 git -c core.hooksPath=hooks-fail-pre am p/0001*

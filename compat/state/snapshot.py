@@ -498,6 +498,10 @@ def signature(m):
     return b"<%s%s>" % (b"" if m[2].strip() else b"empty ", m[1])
 
 
+# Upstream writes them only if it is built with RUNTIME_PREFIX; t3701 commits the file.
+EXECUTABLE = re.compile(rb"^trace: resolved executable (?:path from Darwin stack|dir): /.*\n", re.M)
+# The test makes the key. The nonce is not left out: with the same clock it is the same.
+PUSHER = re.compile(rb"^(pusher )SHA256:[A-Za-z0-9+/]{43}(?= )", re.M)
 AUTHOR = re.compile(rb"^( ?(?:author|committer|tagger) .*> )(\d+)(?= [+-]\d{4}$)", re.M)
 
 
@@ -507,6 +511,7 @@ class Snapshots:
         self.root, self.store, self.since, self.git = str(root), store, since, git
         self.cache, self.state = {}, {}
         self.names, self.seen, self.normal, self.directories = Names(), set(), {}, {}
+        self.racy = []
 
     def loose_object(self, path):
         """(name, kind, contents) or None"""
@@ -564,7 +569,7 @@ class Snapshots:
                 if oids := [oid for oid in oids if oid not in self.seen]:
                     new.update((o[0], o[1:]) for o in self.packed_objects(path, oids))
         self.seen.update(new)
-        if not self.names.shown and all(kind == b"tree" or kind == b"blob" and len(data) != 29 or self.message(data) == data
+        if not self.names.shown and all(kind == b"tree" or kind == b"blob" and self.blob(data) == data or kind not in (b"tree", b"blob") and self.message(data) == data
                                         for kind, data in new.values()):
             return {}
         shown, done, todo = {}, set(), list(new)
@@ -588,7 +593,7 @@ class Snapshots:
                 continue
             try:
                 value = self.tree(data, len(name) // 2) if kind == b"tree" else \
-                    self.names.replace(data if kind == b"blob" and len(data) != 29 else self.message(data))
+                    self.names.replace(self.blob(data) if kind == b"blob" else self.message(data))
             except (Corrupt, ValueError):
                 continue
             if value != data:
@@ -597,11 +602,17 @@ class Snapshots:
                 self.names.add({name: shown[name]})
         return shown
 
+    def blob(self, data):
+        """The output of the program date, a push certificate as message() does it, or a trace without what
+        depends on the build."""
+        if data.startswith(b"certificate version "):
+            head, separator, rest = data.partition(b"\n\n")
+            head = re.sub(rb"(?m)^(pusher .* )(\d+)(?= [+-]\d{4}$)", lambda m: m[1] + self.now(int(m[2])).encode(), head)
+            return PUSHER.sub(rb"\1<>", head) + separator + SIGNATURE.sub(signature, rest)
+        return b"<date>\n" if len(data) == 29 and DATE.fullmatch(data) else EXECUTABLE.sub(b"", data) if data[:6] == b"trace:" else data
+
     def message(self, data):
-        """A commit or tag without the time of the clock and signatures, or a blob with the output of
-        the program date."""
-        if DATE.fullmatch(data):
-            return b"<date>\n"
+        """A commit or tag without the time of the clock and signatures."""
         head, separator, message = data.partition(b"\n\n")
         head = SIGNATURE.sub(signature, AUTHOR.sub(lambda m: m[1] + self.now(int(m[2])).encode(), head))
         # That of a tag is the end of the message.
@@ -732,7 +743,16 @@ class Snapshots:
     def take(self):
         """The changes since the last call: (new lines by path, removed paths, new names of objects)."""
         self.until = int(time.time()) + 1
+        # A file that changed shortly before it was read can change again without another time: those of Linux
+        # go on in steps of up to 10 ms. It is read again.
+        for key in self.racy:
+            self.cache.pop(key, None)
+            self.seen.discard(key)
+        safe = time.time_ns() - 50_000_000
         found = self.walk()
+        self.racy = [key[:n] + more for path, st in found.items() if not isinstance(st, str) and st.st_ctime_ns >= safe
+                     for key in [(path, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)]
+                     for n, more in ((5, ()), (3, ()), (3, key[4:]))]
         names = self.name_objects(found)
         names |= self.name_files(found)
         new = {}
