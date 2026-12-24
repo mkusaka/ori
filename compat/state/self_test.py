@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Controls of the comparison: every kind of difference must be found, and what
 is normalised must not be. Uses upstream only."""
-import argparse, io, json, os, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
+import argparse, fnmatch, io, json, os, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
 from pathlib import Path
 
 import compare, processes, programs, run, snapshot
@@ -569,6 +569,56 @@ def texts(_):
     check("ignores the rate of a transfer, but not what is transferred", a == b and a not in others, a + b + str(others))
 
 
+def rules(_):
+    """What each rule explains, and real differences beside that, which it must leave."""
+    H, G, I = "1" * 40, "2" * 40, "f2377b316d0d92e3c29a2d6dba598ca02fb80e9c"
+    entry = lambda oid, path, stat, size: f"100644 {oid} 0 {path}\tstat {stat} size {size} valid 0 extended 0 flags 0000 length {len(path)}"
+    log = '127.0.0.1 - {} <> "{} {}/x HTTP/1.1" {}'.format
+    asked, put, move = log("-", "PUT", "/auth/dumb", "401 421"), log("u", "PUT", "/auth/dumb", "201 9"), log("u", "MOVE", "/auth/dumb", "201 9")
+    push = "git push http://127.0.0.1:55540/auth/dumb/test_repo.git HEAD > git remote-http x"
+    sent, got, token = "=> Send header: ", "<= Recv header: ", "<opaquelocktoken:" + "0" * 36 + ">"
+    old, new = (f"{got}Last-Modified: Thu, 24 Dec 2026 04:38:{n} GMT" for n in (41, 47))
+    archive = "git archive --remote=http://h/auth/smart/bare.git HEAD > git remote-http x"
+    ours, theirs = (f"fatal: {who}: not our ref b67c31d27ec6d7218077d10c29bda2862c072fc8" for who in ("git upload-pack", "remote error: upload-pack"))
+    sub = [("2edac7811406b9e43f9a35ae5ec4737a14123c98", ".gitmodules", 48), ("cb86f59c3a97156b1a8c87577a2f4c0c1afbd887", "frotz/nitfol", 6)]
+    index = [[entry(oid, path, stat, size) for oid, path, size in sub] for stat in ("file", "file-ctime-mtime-ino")]
+    a = "78981922613b2afb6025042ff6bd878ac1994e85"
+    connectivity = " > git --shallow-file /t d/.git/shallow.lock rev-list --objects --stdin --not --all --alternate-refs --quiet --connectivity-check=full"
+    offset = "incorrect object offset for oid[{}] = {}: 70{} != {}".format
+    for script, kind, where, x, y, others in [
+        ("t5319-x", "layout", ".git/objects/pack/pack-{12}.pack", ["1"], ["2"], [("t5310-x",), ("where", ".git/objects/pack/multi-pack-index-{}.bitmap")]),
+        ("t5319-x", "state", ".git/objects/info/packs", [f"P pack-{H}.pack"], [f"P pack-{G}.pack"], [("t5310-x",), ([f"P pack-{G}.pack", "P x.pack"],), ([],)]),
+        ("t5319-x", "stdout", "git repack -d > git pack-objects x", [H], [G], [("t5310-x",), ([],), (["x"],)]),
+        ("t5319-x", "stdout", "git cat-file --batch-check --unordered", [H, G], [G, H], [("t5310-x",), ([G],), ([G, G],), ("where", "git cat-file --batch-check")]),
+        ("t5319-x", "started", f"git repack -d > git multi-pack-index write --preferred-pack=pack-{H}.pack x", ["-"], ["started"],
+         [("t5310-x",), ("where", "git repack -d > git multi-pack-index write x")]),
+        ("t5319-x", "stderr", "git rev-list --test-bitmap HEAD", ["a", f"Located via pack '{H}'."], ["a", f"Located via pack '{G}'."], [(["b", f"Located via pack '{G}'."],), (["a"],)]),
+        ("t5319-x", "state", "actual", ["a", f"test-64-{H}.idx"], ["a", f"test-64-{G}.idx"], [(["a", f"test-65-{G}.idx"],), (["a"],)]),
+        ("t5319-x", "state", f"objects64/pack/test-64-{H}.idx", ["-"], ["x"], [("where", f"objects64/pack/test-65-{H}.idx")]),
+        ("t5319-x", "state", "objects64/pack/multi-pack-index", [f"{I} test-64-{H}"], [f"{I} test-64-{G}"], [([f"{I} test-65-{G}"],), (["checksum WRONG", f"{I} test-64-{G}"],)]),
+        ("t5319-x", "state", "err", [offset(61, I, "be4", "be4")], [offset(61, I, "c91", "c91")], [([offset(61, I, "c91", "c92")],), ([offset(60, I, "c91", "c91")],), ([offset(61, H, "c91", "c91")],)]),
+        ("t5540-x", "state", "httpd/access.log", [asked, put, move], [move, put], [([asked, move],), ([asked, put, move, put],), ([put, move, log("-", "MKCOL", "/auth/dumb", "401 421")],), ([put, move, log("-", "PUT", "/dumb", "401 421")],)]),
+        ("t5540-x", "stderr", push, ["== Info: Request completely sent off", "a", old], ["a", "== Info: Request completely sent off", new], [(["b", new],), (["a", new, "error: x"],), (["a", new, sent + "Accept: x"],)]),
+        ("t5540-x", "stderr", push + " > git-http-push --helper-status x", [sent + "PUT /x", sent + f"If: ({token})", got + "HTTP/1.1 401 x", got + "Content-Length: 1"],
+         [got + "HTTP/1.1 401 x", sent + "PUT /x", sent + "PUT /x", "== Info: Connection #1 to host x left intact"],
+         [([sent + "PUT /x"],), ([got + "HTTP/1.1 401 x", sent + "PUT /y"],), ([got + "HTTP/1.1 401 x", sent + "PUT /x", "error: x"],), ([got + "HTTP/1.1 401 x", sent + "PUT /x", sent + "If: (x)"],)]),
+        ("t3600-x", "state", ".git/modules/sub/index", *index, [([index[1][0].replace("size 48", "size 0"), index[1][1]],), (index[1][:1],), ([index[1][0].replace("2edac", "3edac"), index[1][1]],), ("where", ".git/index")]),
+        ("t1092-x", "state", "full-checkout/.git/index", [entry(a, "folder1/a", "file", 2)], [entry(a, "folder1/a", "file-ctime-mtime", 2)],
+         [([entry(a, "folder1/a", "file", 0)],), ([entry(a, "folder1/b", "file", 2)],), ([entry(a, "folder1/a", "zero", 2)],), ("where", "sparse-checkout/.git/index")]),
+        ("t5003-x", "status", archive, ["0"], ["141"], [(["128"],), ("where", "git archive HEAD")]),
+        ("t5003-x", "stdout", archive, ["= x", "# 0002"], ["= x"], [(["= y"],), (["= x", "# 0000"],), (["= x", "# 0002", "= z"],)]),
+        ("t5526-x", "stderr", "git fetch --recurse-submodules same-name-2", ["From x", ours, theirs, "Errors"], ["From x", theirs, ours, "Errors"], [(["From x", ours, "Errors"],), (["Errors", theirs, ours, "From x"],)]),
+    ]:
+        def explained(script, where, y):
+            known = [r for r in compare.examined() if fnmatch.fnmatch(script, r[0]) and not r[1].startswith("*")]
+            known = [[*r[:4], r[4].removesuffix(" threads"), r[5]] for r in known]
+            return compare.by_rules(compare.about(known, kind, where), x, y)[1]
+        found = [explained(script, where, y)] + [
+            explained(script, other[1], y) if other[0] == "where" else explained(script, where, *other) if isinstance(other[0], list) else explained(*other, where, y)
+            for other in others]
+        check(f"rule for {script} {kind} {where[:60]}: explains what is proven and nothing beside it", found[0] and not any(found[1:]), str(found))
+
+
 def classes(directory):
     """The class of a difference, from made-up runs in which one file has one line."""
     def classified(out=None, **values):
@@ -697,7 +747,7 @@ def servers(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, classes, states, object_names, messages, layouts, reftables, observer, runs, forks, servers:
+        for test in texts, rules, classes, states, object_names, messages, layouts, reftables, observer, runs, forks, servers:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)

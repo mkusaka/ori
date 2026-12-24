@@ -374,16 +374,23 @@ def changes(a, b):
     return (a - b) + (b - a)
 
 
+def about(rules, kind, where):
+    return [r for r in rules if (re.fullmatch(r[1], kind) if r[1] != "*" else kind in WITH_TEXT) and re.fullmatch(r[2], plain(where), re.S)]
+
+
 def by_rules(rules, a, b):
     """The lines that rules explain, as an expression, and the class: the last one in EXAMINED
     of the rules that are needed, or empty if something is left. a and b are lists of lines."""
     for _, _, _, lines, rule, _ in rules:
-        besides = {"order": "(?!)"}.get(lines) or lines.startswith("order but ") and lines[10:]
-        if lines == "*" or besides and collections.Counter(x for x in a if not re.fullmatch(besides, x)) == collections.Counter(
-                x for x in b if not re.fullmatch(besides, x)) or lines.startswith("words ") and all(
+        way, _, besides = lines.partition(" but ") if lines.startswith(("order but ", "distinct but ")) else (lines, "", "(?!)")
+        rest = [[x for x in side if not re.fullmatch(besides, x)] for side in (a, b)]
+        some = way.startswith("order of ") and [[x for x in side if not re.fullmatch(way[9:], x)] for side in (a, b)]
+        each = way.startswith("each ") and [[re.fullmatch(way[5:], x) is not None or x for x in side] for side in (a, b)]
+        if lines == "*" or each and each[0] == each[1] or way == "order" and sorted(rest[0]) == sorted(rest[1]) or way == "distinct" and set(rest[0]) == set(rest[1]) or (
+                some and some[0] == some[1] and sorted(a) == sorted(b)) or lines.startswith("words ") and all(
                 re.fullmatch(lines[6:], word) for word in changes(" ".join(a).split(), " ".join(b).split())):
             return "(?!)", rule
-    rules = [r for r in rules if r[3] not in ("*", "order") and not r[3].startswith(("words ", "order but "))]
+    rules = [r for r in rules if r[3] not in ("*", "order") and not r[3].startswith(("words ", "order ", "distinct ", "each "))]
     explained = "|".join(r[3] for r in rules) or "(?!)"
     left = [[line for line in lines if not re.fullmatch(explained, line)] for lines in (a, b)]
     needed = [r[4] for r in rules if any(re.fullmatch(r[3], line) for line in changes(a, b))]
@@ -508,8 +515,7 @@ def differences(out):
                 continue
             # Pairs with one processor have only one thread, and must be equal.
             more = threads if number not in SAME and len(twins) == 4 and gone(key, a, b) else []
-            matching = [r for r in (*rules, *more) if (re.fullmatch(r[1], kind) if r[1] != "*" else has_text)
-                        and re.fullmatch(r[2], plain(where), re.S)]
+            matching = about((*rules, *more), kind, where)
             lines, rule = by_rules(matching, *(text(v, store).splitlines() if has_text else [str(v)] for v in (a, b)))
             rest = without(lines, a, store), without(lines, b, store)
             only = shape((key, a, b), store)
