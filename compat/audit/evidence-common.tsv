@@ -1,0 +1,585 @@
+# file	function	kind	C text	number	cases	faults	tests	note
+add-interactive.c	run_update	file	repo_hold_locked_index(s->r, &index_lock, LOCK_REPORT_ON_ERROR)	1	1: add_interactive	-	-	
+add-interactive.c	run_update	file	write_locked_index(s->r->index, &index_lock, COMMIT_LOCK)	1	1: add_interactive	-	-	
+add-interactive.c	run_revert	file	repo_hold_locked_index(s->r, &index_lock, LOCK_REPORT_ON_ERROR)	1	1: add_interactive	-	-	
+add-interactive.c	run_revert	file	write_locked_index(s->r->index, &index_lock, COMMIT_LOCK)	1	1: add_interactive	-	-	
+add-interactive.c	run_add_untracked	file	repo_hold_locked_index(s->r, &index_lock, LOCK_REPORT_ON_ERROR)	1	1: add_interactive	-	-	
+add-interactive.c	run_add_untracked	file	write_locked_index(s->r->index, &index_lock, COMMIT_LOCK)	1	1: add_interactive	-	-	
+apply.c	build_fake_ancestor	file	repo_hold_lock_file_for_update(state->repo, &lock, state->fake_ancestor, LOCK_DIE_ON_ERROR)	1	5: am apply apply_sha256	2: am-3way-conflict rebase-apply	-	
+apply.c	build_fake_ancestor	file	write_locked_index(&result, &lock, COMMIT_LOCK)	1	5: am apply apply_sha256	2: am-3way-conflict rebase-apply	-	
+apply.c	remove_file	file	remove_path(patch->old_name)	1	7: add_patch am apply	-	1: t3903	
+apply.c	try_create_file	file	mkdir(path, 0777)	1	2: apply apply_sha256	-	-	
+apply.c	try_create_file	file	symlink(buf, path)	1	2: add_patch apply	-	-	
+apply.c	create_one_file	file	safe_create_leading_directories_no_share(path)	1	3: add_patch apply rebase	-	-	
+apply.c	create_one_file	file	rmdir(path)	1	2: apply file_places	-	-	
+apply.c	create_one_file	file	rename(newpath, path)	1	2: apply file_places	-	-	
+apply.c	create_one_file	file	unlink_or_warn(newpath)	1	-	-	-	needs a fault: rename() of the new file to a path that was just freed must fail; no scenario of compat/faults has an empty directory in the way
+apply.c	write_out_one_reject	file	unlink(namebuf)	1	1: apply	-	-	
+apply.c	apply_patch	file	repo_hold_lock_file_for_update(state->repo, &state->lock_file, state->index_file, LOCK_DIE_ON_ERROR)	1	3: am file_places rebase	2: am-3way-conflict rebase-apply	-	
+apply.c	apply_patch	file	repo_hold_locked_index(state->repo, &state->lock_file, LOCK_DIE_ON_ERROR)	1	11: add add_interactive add_patch	8: am-3way-conflict am-hg am-interactive-signoff	2: t3903 t7400	
+apply.c	apply_all_patches	file	write_locked_index(state->repo->index, &state->lock_file, COMMIT_LOCK)	1	11: add add_interactive add_patch	7: am-3way-conflict am-hg am-interactive-signoff	2: t3903 t7400	
+apply.c	apply_all_patches	file	rollback_lock_file(&state->lock_file)	1	12: add add_interactive add_patch	8: am-3way-conflict am-hg am-interactive-signoff	2: t3903 t7400	
+bisect.c	bisect_clean_state	file	unlink_or_warn(git_path_bisect_ancestors_ok())	1	5: bisect bisect_checkout file_places	3: bisect-log bisect-reset bisect	-	
+bisect.c	bisect_clean_state	file	unlink_or_warn(git_path_bisect_log())	1	5: bisect bisect_checkout file_places	3: bisect-log bisect-reset bisect	-	
+bisect.c	bisect_clean_state	file	unlink_or_warn(git_path_bisect_names())	1	5: bisect bisect_checkout file_places	3: bisect-log bisect-reset bisect	-	
+bisect.c	bisect_clean_state	file	unlink_or_warn(git_path_bisect_run())	1	5: bisect bisect_checkout file_places	3: bisect-log bisect-reset bisect	-	
+bisect.c	bisect_clean_state	file	unlink_or_warn(git_path_bisect_terms())	1	5: bisect bisect_checkout file_places	3: bisect-log bisect-reset bisect	-	
+bisect.c	bisect_clean_state	file	unlink_or_warn(git_path_bisect_first_parent())	1	5: bisect bisect_checkout file_places	3: bisect-log bisect-reset bisect	-	
+bisect.c	bisect_clean_state	file	unlink_or_warn(git_path_bisect_reset_when_found())	1	5: bisect bisect_checkout file_places	3: bisect-log bisect-reset bisect	-	
+bisect.c	bisect_clean_state	file	unlink_or_warn(git_path_bisect_start())	1	5: bisect bisect_checkout file_places	3: bisect-log bisect-reset bisect	-	
+branch.c	do_remove_merge_branch_state	file	unlink(git_path_merge_head(r))	1	20: add_interactive add_patch am	20: am-abort bisect-log bisect-reset	5: t3903 t5801 t7063	
+branch.c	do_remove_merge_branch_state	file	unlink(git_path_merge_labels(r))	1	20: add_interactive add_patch am	20: am-abort bisect-log bisect-reset	5: t3903 t5801 t7063	
+branch.c	do_remove_merge_branch_state	file	unlink(git_path_merge_rr(r))	1	20: add_interactive add_patch am	20: am-abort bisect-log bisect-reset	5: t3903 t5801 t7063	
+branch.c	do_remove_merge_branch_state	file	unlink(git_path_merge_msg(r))	1	20: add_interactive add_patch am	20: am-abort bisect-log bisect-reset	5: t3903 t5801 t7063	
+branch.c	do_remove_merge_branch_state	file	unlink(git_path_merge_mode(r))	1	20: add_interactive add_patch am	20: am-abort bisect-log bisect-reset	5: t3903 t5801 t7063	
+branch.c	remove_branch_state	file	unlink(git_path_squash_msg(r))	1	19: add_interactive add_patch am	15: am-abort bisect-log bisect-reset	5: t3903 t5801 t7063	
+builtin/add.c	edit_patch	file	unlink(file)	1	2: add file_places	-	-	
+builtin/add.c	cmd_add	file	repo_hold_locked_index(repo, &lock_file, LOCK_DIE_ON_ERROR)	1	16: add add_patch checkout	6: add-large add-split add	6: t3903 t5801 t7063	
+builtin/add.c	cmd_add	file	write_locked_index(repo->index, &lock_file, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	16: add add_patch checkout	6: add-large add-split add	6: t3903 t5801 t7063	
+builtin/am.c	write_state_text	file	write_file(am_path(state, name), "%s", string)	1	3: am file_places rebase	7: am-3way-conflict am-hg am-interactive-signoff	-	
+builtin/am.c	write_state_count	file	write_file(am_path(state, name), "%d", value)	1	3: am file_places rebase	7: am-3way-conflict am-hg am-interactive-signoff	-	
+builtin/am.c	write_commit_msg	file	write_file_buf(filename, state->msg, state->msg_len)	1	3: am file_places rebase	7: am-3way-conflict am-hg am-interactive-signoff	-	
+builtin/am.c	am_destroy	file	remove_dir_recursively(&sb, 0)	1	2: am file_places	8: am-3way-conflict am-abort am-hg	-	
+builtin/am.c	am_setup	file	mkdir(state->dir, 0777)	1	4: am file_places rebase	7: am-3way-conflict am-hg am-interactive-signoff	-	
+builtin/am.c	am_next	file	unlink(am_path(state,"author-script"))	1	3: am file_places rebase	5: am-hg am-interactive-signoff am-stgit	-	
+builtin/am.c	am_next	file	unlink(am_path(state,"final-commit"))	1	3: am file_places rebase	5: am-hg am-interactive-signoff am-stgit	-	
+builtin/am.c	am_next	file	unlink(am_path(state,"original-commit"))	1	3: am file_places rebase	5: am-hg am-interactive-signoff am-stgit	-	
+builtin/am.c	am_run	file	unlink(am_path(state,"dirtyindex"))	1	3: am file_places rebase	7: am-3way-conflict am-hg am-interactive-signoff	-	
+builtin/am.c	fast_forward_to	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	3: am file_places rebase	1: am-abort	-	
+builtin/am.c	fast_forward_to	file	rollback_lock_file(&lock_file)	1	1: file_places	-	-	
+builtin/am.c	fast_forward_to	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK)	1	3: am file_places rebase	1: am-abort	-	
+builtin/am.c	merge_tree	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	3: am file_places rebase	1: am-abort	-	
+builtin/am.c	merge_tree	file	rollback_lock_file(&lock_file)	1	-	-	-	not reachable: a one-way merge of the tree that fast_forward_to() has just checked out
+builtin/am.c	merge_tree	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK)	1	3: am file_places rebase	1: am-abort	-	
+builtin/bisect.c	bisect_start	file	write_file(git_path_bisect_start(), "%s\n", start_head.buf)	1	5: bisect bisect_checkout file_places	2: bisect-log bisect	-	
+builtin/bisect.c	bisect_start	file	write_file(git_path_bisect_first_parent(), "\n")	1	2: bisect bisect_checkout	-	-	
+builtin/bisect.c	bisect_start	file	write_file(git_path_bisect_reset_when_found(), "%s\n", reset_when_found_mode_name(reset_when_found))	1	2: bisect bisect_checkout	-	-	
+builtin/bisect.c	bisect_start	file	write_file(git_path_bisect_names(), "%s\n", bisect_names.buf)	1	5: bisect bisect_checkout file_places	2: bisect-log bisect	-	
+builtin/bisect.c	bisect_state	file	unlink_or_warn(git_path_bisect_ancestors_ok())	1	1: bisect	-	-	
+builtin/bisect.c	bisect_run	file	write_file(git_path_bisect_reset_when_found(), "%s\n", reset_when_found_mode_name(reset_when_found))	1	2: bisect_checkout file_places	-	-	
+builtin/blame.c	found_guilty_entry	file	write_filename_info(suspect)	1	1: file_places	-	-	
+builtin/blame.c	emit_porcelain_details	file	write_filename_info(suspect)	1	1: file_places	-	-	
+builtin/branch.c	edit_branch_description	file	write_file_buf(edit_description(), buf.buf, buf.len)	1	1: file_places	1: branch-description	-	
+builtin/bugreport.c	cmd_bugreport	file	safe_create_leading_directories(the_repository, report_path.buf)	1	1: diagnose	-	-	
+builtin/checkout-index.c	cmd_checkout_index	file	repo_hold_locked_index(repo, &lock_file, LOCK_DIE_ON_ERROR)	1	1: merge	-	-	
+builtin/checkout-index.c	cmd_checkout_index	file	write_locked_index(repo->index, &lock_file, COMMIT_LOCK)	1	8: apply apply_3way apply_sha256	1: stash-pop	1: t3903	
+builtin/checkout.c	checkout_stage	file	unlink_entry(ce, NULL)	1	1: file_places	-	-	
+builtin/checkout.c	checkout_paths	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	8: checkout commit file_places	1: restore	1: t3903	
+builtin/checkout.c	checkout_paths	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK)	1	8: checkout commit file_places	1: restore	1: t3903	
+builtin/checkout.c	checkout_paths	file	rollback_lock_file(&lock_file)	1	2: checkout file_places	1: restore	-	
+builtin/checkout.c	merge_working_tree	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	17: add_interactive add_patch bisect_checkout	7: bisect-log bisect-reset bisect	5: t3903 t5801 t7063	
+builtin/checkout.c	merge_working_tree	file	rollback_lock_file(&lock_file)	1	-	-	-	not reachable: reading a damaged index ends with die(), never with a negative value
+builtin/checkout.c	merge_working_tree	file	rollback_lock_file(&lock_file)	2	-	-	-	not reachable: a commit without a tree fails when it is parsed, before this
+builtin/checkout.c	merge_working_tree	file	rollback_lock_file(&lock_file)	3	1: file_places	-	-	
+builtin/checkout.c	merge_working_tree	file	rollback_lock_file(&lock_file)	4	1: checkout	-	-	
+builtin/checkout.c	merge_working_tree	file	rollback_lock_file(&lock_file)	5	6: bisect_checkout checkout file_places	-	-	
+builtin/checkout.c	merge_working_tree	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK)	1	17: add_interactive add_patch bisect_checkout	7: bisect-log bisect-reset bisect	5: t3903 t5801 t7063	
+builtin/clean.c	remove_dirs	file	rmdir(path->buf)	1	1: file_places	-	-	
+builtin/clean.c	remove_dirs	file	unlink(path->buf)	1	2: file_places stash	-	1: t3903	
+builtin/clean.c	remove_dirs	file	rmdir(path->buf)	2	2: file_places stash	-	1: t3903	
+builtin/clean.c	cmd_clean	file	unlink(abs_path.buf)	1	2: file_places stash	1: stash	1: t3903	
+builtin/clone.c	mkdir_if_missing	file	mkdir(pathname, mode)	1	10: checkout clone file_places	3: clone-local submodule-add submodule-update	3: t3903 t7400 t7450	
+builtin/clone.c	copy_or_link_directory	file	unlink(dest->buf)	1	10: checkout clone file_places	3: clone-local submodule-add submodule-update	3: t3903 t7400 t7450	
+builtin/clone.c	copy_or_link_directory	file	link(src->buf, dest->buf)	1	10: checkout clone file_places	3: clone-local submodule-add submodule-update	3: t3903 t7400 t7450	
+builtin/clone.c	copy_or_link_directory	file	copy_file_with_time(the_repository, dest->buf, src->buf, 0666)	1	1: clone	3: clone-local submodule-add submodule-update	-	
+builtin/clone.c	remove_junk	file	remove_dir_recursively(&sb, junk_git_dir_flags)	1	2: clone untested	6: alternates clone-local clone-worktree	2: t5801 t7450	
+builtin/clone.c	remove_junk	file	remove_dir_recursively(&sb, junk_work_tree_flags)	1	2: clone untested	4: clone-local clone-worktree submodule-add	2: t5801 t7450	
+builtin/clone.c	checkout	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	6: clone file_places nul_lines	2: clone-local clone-worktree	3: t5801 t7400 t7450	
+builtin/clone.c	checkout	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK)	1	6: clone file_places nul_lines	2: clone-local clone-worktree	3: t5801 t7400 t7450	
+builtin/clone.c	dissociate_from_references	file	unlink(alternates)	1	2: clone file_places	-	-	
+builtin/clone.c	cmd_clone	file	safe_create_leading_directories_no_share_const(work_tree)	1	6: clone file_places nul_lines	4: clone-local clone-worktree submodule-add	4: t3903 t5801 t7400	
+builtin/clone.c	cmd_clone	file	mkdir(work_tree, 0777)	1	6: clone file_places nul_lines	3: clone-local clone-worktree submodule-add	4: t3903 t5801 t7400	
+builtin/clone.c	cmd_clone	file	safe_create_leading_directories_no_share_const(git_dir)	1	11: checkout clone file_places	6: alternates clone-local clone-worktree	4: t3903 t5801 t7400	
+builtin/commit.c	rollback_index_files	file	rollback_lock_file(&index_lock)	1	5: add_interactive commit file_places	8: commit-amend commit-large-editor commit-large	-	
+builtin/commit.c	rollback_index_files	file	rollback_lock_file(&index_lock)	2	1: commit	1: commit-path	-	
+builtin/commit.c	rollback_index_files	file	rollback_lock_file(&false_lock)	1	1: commit	1: commit-path	-	
+builtin/commit.c	commit_index_files	file	commit_lock_file(&index_lock)	1	8: add_interactive add_patch commit	8: commit-amend commit-large-editor commit-large	2: t5801 t7450	
+builtin/commit.c	commit_index_files	file	commit_lock_file(&index_lock)	2	1: commit	1: commit-path	2: t3903 t7400	
+builtin/commit.c	commit_index_files	file	rollback_lock_file(&false_lock)	1	1: commit	1: commit-path	2: t3903 t7400	
+builtin/commit.c	prepare_index	file	repo_hold_locked_index(the_repository, &index_lock, LOCK_DIE_ON_ERROR)	1	2: add_interactive file_places	-	-	
+builtin/commit.c	prepare_index	file	write_locked_index(the_repository->index, &index_lock, 0)	1	2: add_interactive file_places	-	-	
+builtin/commit.c	prepare_index	file	reopen_lock_file(&index_lock)	1	2: add_interactive file_places	-	-	
+builtin/commit.c	prepare_index	file	write_locked_index(the_repository->index, &index_lock, 0)	2	2: add_interactive file_places	-	-	
+builtin/commit.c	prepare_index	file	repo_hold_locked_index(the_repository, &index_lock, LOCK_DIE_ON_ERROR)	2	7: add_patch commit file_places	8: commit-amend commit-large-editor commit-large	2: t5801 t7450	
+builtin/commit.c	prepare_index	file	write_locked_index(the_repository->index, &index_lock, 0)	3	7: add_patch commit file_places	8: commit-amend commit-large-editor commit-large	2: t5801 t7450	
+builtin/commit.c	prepare_index	file	repo_hold_locked_index(the_repository, &index_lock, LOCK_DIE_ON_ERROR)	3	16: checkout cherry_pick commit	150: add-large add-split add	6: t3903 t5801 t7063	
+builtin/commit.c	prepare_index	file	write_locked_index(the_repository->index, &index_lock, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	16: checkout cherry_pick commit	150: add-large add-split add	6: t3903 t5801 t7063	
+builtin/commit.c	prepare_index	file	repo_hold_locked_index(the_repository, &index_lock, LOCK_DIE_ON_ERROR)	4	1: commit	1: commit-path	2: t3903 t7400	
+builtin/commit.c	prepare_index	file	write_locked_index(the_repository->index, &index_lock, 0)	4	1: commit	1: commit-path	2: t3903 t7400	
+builtin/commit.c	prepare_index	file	hold_lock_file_for_update(&false_lock, path, LOCK_DIE_ON_ERROR)	1	1: commit	1: commit-path	2: t3903 t7400	
+builtin/commit.c	prepare_index	file	write_locked_index(the_repository->index, &false_lock, 0)	1	1: commit	1: commit-path	2: t3903 t7400	
+builtin/commit.c	cmd_commit	file	unlink(git_path_merge_head(the_repository))	1	18: add_interactive add_patch checkout	150: add-large add-split add	6: t3903 t5801 t7063	
+builtin/commit.c	cmd_commit	file	unlink(git_path_merge_labels(the_repository))	1	18: add_interactive add_patch checkout	150: add-large add-split add	6: t3903 t5801 t7063	
+builtin/commit.c	cmd_commit	file	unlink(git_path_merge_msg(the_repository))	1	18: add_interactive add_patch checkout	150: add-large add-split add	6: t3903 t5801 t7063	
+builtin/commit.c	cmd_commit	file	unlink(git_path_merge_mode(the_repository))	1	18: add_interactive add_patch checkout	150: add-large add-split add	6: t3903 t5801 t7063	
+builtin/commit.c	cmd_commit	file	unlink(git_path_squash_msg(the_repository))	1	18: add_interactive add_patch checkout	150: add-large add-split add	6: t3903 t5801 t7063	
+builtin/credential-cache--daemon.c	init_socket_directory	file	safe_create_leading_directories_const(the_repository, dir)	1	1: credential_helpers	-	-	
+builtin/credential-cache--daemon.c	init_socket_directory	file	mkdir(dir, 0700)	1	1: credential_helpers	-	-	
+builtin/credential-cache--daemon.c	cmd_credential_cache_daemon	file	register_tempfile(socket_path)	1	1: credential_helpers	-	-	
+builtin/credential-cache--daemon.c	cmd_credential_cache_daemon	file	delete_tempfile(&socket_file)	1	1: credential_helpers	-	-	
+builtin/credential-store.c	rewrite_credential_file	file	hold_lock_file_for_update_timeout(&credential_lock, fn, 0, timeout_ms)	1	1: credential_helpers	-	-	
+builtin/credential-store.c	rewrite_credential_file	file	commit_lock_file(&credential_lock)	1	1: credential_helpers	-	-	
+builtin/describe.c	cmd_describe	file	repo_hold_locked_index(the_repository, &index_lock, 0)	1	1: file_places	-	-	
+builtin/diagnose.c	cmd_diagnose	file	safe_create_leading_directories(the_repository, zip_path.buf)	1	2: diagnose scalar	-	-	
+builtin/diff.c	refresh_index_quietly	file	repo_hold_locked_index(the_repository, &lock_file, 0)	1	6: add add_patch difftool	2: diff-output-large diff-output	-	
+builtin/difftool.c	ensure_leading_directories	file	safe_create_leading_directories(repo, path)	1	3: difftool file_places untested	-	-	
+builtin/difftool.c	write_file_in_directory	file	unlink(dir->buf)	1	2: difftool file_places	-	-	
+builtin/difftool.c	write_file_in_directory	file	write_file(dir->buf, "%s", content)	1	2: difftool file_places	-	-	
+builtin/difftool.c	write_standin_files	file	write_file_in_directory(repo, ldir, ldir_len, entry->path, entry->left)	1	2: difftool file_places	-	-	
+builtin/difftool.c	write_standin_files	file	write_file_in_directory(repo, rdir, rdir_len, entry->path, entry->right)	1	2: difftool file_places	-	-	
+builtin/difftool.c	run_dir_diff	file	mkdir(ldir.buf, 0700)	1	3: difftool file_places untested	-	-	
+builtin/difftool.c	run_dir_diff	file	mkdir(rdir.buf, 0700)	1	3: difftool file_places untested	-	-	
+builtin/difftool.c	run_dir_diff	file	symlink(wtdir.buf, rdir.buf)	1	3: difftool file_places untested	-	-	
+builtin/difftool.c	run_dir_diff	file	copy_file(repo, rdir.buf, wtdir.buf, st.st_mode)	1	2: difftool file_places	-	-	
+builtin/difftool.c	run_dir_diff	file	repo_hold_lock_file_for_update(repo, &lock, buf.buf, 0)	1	2: difftool file_places	-	-	
+builtin/difftool.c	run_dir_diff	file	write_locked_index(&wtindex, &lock, COMMIT_LOCK)	1	2: difftool file_places	-	-	
+builtin/difftool.c	run_dir_diff	file	unlink(wtdir.buf)	1	2: difftool file_places	-	-	
+builtin/difftool.c	run_dir_diff	file	copy_file(repo, wtdir.buf, rdir.buf, st.st_mode)	1	2: difftool file_places	-	-	
+builtin/difftool.c	run_dir_diff	file	remove_dir_recursively(&tmpdir, 0)	1	3: difftool file_places untested	-	-	
+builtin/fast-import.c	keep_pack	file	safe_create_file_with_leading_directories(pack_data->repo, name.buf)	1	2: fast_import file_places	1: fast-import	-	
+builtin/fast-import.c	keep_pack	file	finalize_object_file(pack_data->repo, pack_data->pack_name, name.buf)	1	2: fast_import file_places	1: fast-import	-	
+builtin/fast-import.c	keep_pack	file	finalize_object_file(pack_data->repo, curr_index_name, name.buf)	1	2: fast_import file_places	1: fast-import	-	
+builtin/fast-import.c	unkeep_all_packs	file	unlink_or_warn(name.buf)	1	2: fast_import file_places	1: fast-import	-	
+builtin/fast-import.c	end_packfile	file	unlink_or_warn(pack_data->pack_name)	1	2: fast_import file_places	1: fast-import	2: t5801 githttp	
+builtin/fast-import.c	dump_marks	file	safe_create_leading_directories_const(the_repository, export_marks_file)	1	2: fast_import file_places	1: fast-import	1: t5801	
+builtin/fast-import.c	dump_marks	file	hold_lock_file_for_update(&mark_lock, export_marks_file, 0)	1	2: fast_import file_places	1: fast-import	1: t5801	
+builtin/fast-import.c	dump_marks	file	rollback_lock_file(&mark_lock)	1	-	-	-	needs a fault: fdopen() of an open file must fail (no memory); compat/faults has no such fault
+builtin/fast-import.c	dump_marks	file	commit_lock_file(&mark_lock)	1	2: fast_import file_places	1: fast-import	1: t5801	
+builtin/fsck.c	check_unreachable_object	file	safe_create_leading_directories_const(repo, filename)	1	1: file_places	-	-	
+builtin/fsmonitor--daemon.c	with_lock__wait_for_cookie	file	unlink(cookie_pathname.buf)	1	1: scalar_clone	-	-	
+builtin/fsmonitor--daemon.c	fsmonitor_run_daemon	file	mkdir(state.path_cookie_prefix.buf, 0777)	1	3: file_places scalar scalar_clone	-	-	
+builtin/fsmonitor--daemon.c	fsmonitor_run_daemon	file	mkdir(state.path_cookie_prefix.buf, 0777)	2	3: file_places scalar scalar_clone	-	-	
+builtin/history.c	write_ondisk_index	file	repo_hold_lock_file_for_update(repo, &lock, path, 0)	1	1: history_rewrite	-	-	
+builtin/history.c	write_ondisk_index	file	write_locked_index(&index, &lock, COMMIT_LOCK)	1	1: history_rewrite	-	-	
+builtin/history.c	write_ondisk_index	file	rollback_lock_file(&lock)	1	1: history_rewrite	-	-	
+builtin/history.c	split_commit	file	unlink(index_file.buf)	1	1: history_rewrite	-	-	
+builtin/history.c	split_commit	file	unlink(index_file.buf)	2	1: history_rewrite	-	-	
+builtin/init-db.c	cmd_init_db	file	safe_create_leading_directories_no_share_const(argv[0])	1	11: add backfill fast_import	2: init-worktree init	6: t3903 t5801 t7063	
+builtin/init-db.c	cmd_init_db	file	mkdir(argv[0], 0777)	1	11: add backfill fast_import	2: init-worktree init	6: t3903 t5801 t7063	
+builtin/interpret-trailers.c	interpret_trailers	file	rename_tempfile(&tempfile, file)	1	1: file_places	-	-	
+builtin/log.c	cmd_format_patch	file	safe_create_leading_directories_const(the_repository, output_directory)	1	2: history untested	2: format-patch-attach format-patch	-	
+builtin/log.c	cmd_format_patch	file	mkdir(output_directory, 0777)	1	2: history untested	2: format-patch-attach format-patch	-	
+builtin/merge.c	save_state	file	repo_hold_locked_index(the_repository, &lock_file, 0)	1	4: file_places merge pull	7: merge-autostash merge-conflict merge-edit	-	
+builtin/merge.c	save_state	file	rollback_lock_file(&lock_file)	1	4: file_places merge pull	7: merge-autostash merge-conflict merge-edit	-	
+builtin/merge.c	squash_message	file	write_file_buf(git_path_squash_msg(the_repository), out.buf, out.len)	1	2: merge pull	1: merge-squash	-	
+builtin/merge.c	try_merge_strategy	file	repo_hold_locked_index(the_repository, &lock, LOCK_DIE_ON_ERROR)	1	4: file_places merge pull	6: merge-autostash merge-conflict merge-edit	-	
+builtin/merge.c	try_merge_strategy	file	rollback_lock_file(&lock)	1	2: file_places merge	6: merge-autostash merge-conflict merge-edit	-	
+builtin/merge.c	try_merge_strategy	file	write_locked_index(the_repository->index, &lock, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	4: file_places merge pull	6: merge-autostash merge-conflict merge-edit	-	
+builtin/merge.c	prepare_to_commit	file	write_file_buf(git_path_merge_msg(the_repository), msg.buf, msg.len)	1	4: file_places merge pull	4: merge-autostash merge-edit merge-octopus	-	
+builtin/merge.c	write_merge_heads	file	write_file_buf(git_path_merge_head(the_repository), buf.buf, buf.len)	1	4: file_places merge pull	6: merge-autostash merge-conflict merge-edit	-	
+builtin/merge.c	write_merge_heads	file	write_file_buf(git_path_merge_mode(the_repository), buf.buf, buf.len)	1	4: file_places merge pull	6: merge-autostash merge-conflict merge-edit	-	
+builtin/merge.c	write_merge_state	file	write_file_buf(git_path_merge_msg(the_repository), merge_msg.buf, merge_msg.len)	1	3: file_places merge pull	2: merge-conflict merge-no-commit	-	
+builtin/mv.c	remove_empty_src_dirs	file	remove_dir_recursively(&a_src_dir, 0)	1	1: file_places	-	-	
+builtin/mv.c	cmd_mv	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	3: file_places stash untested	1: mv	2: t7400 t7450	
+builtin/mv.c	cmd_mv	file	rename(src, dst)	1	3: file_places stash untested	1: mv	2: t7400 t7450	
+builtin/mv.c	cmd_mv	file	unlink_or_warn(src)	1	1: file_places	-	-	
+builtin/mv.c	cmd_mv	file	safe_create_leading_directories(the_repository, dst_dup)	1	1: file_places	-	-	
+builtin/mv.c	cmd_mv	file	rename(src, dst)	2	1: file_places	-	-	
+builtin/mv.c	cmd_mv	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	3: file_places stash untested	1: mv	2: t7400 t7450	
+builtin/notes.c	free_note_data	file	unlink_or_warn(d->edit_path)	1	1: notes	2: notes-edit notes-editor	-	
+builtin/read-tree.c	cmd_read_tree	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	13: am checkout cherry_pick	8: merge-autostash merge-conflict merge-edit	2: t3903 t7450	
+builtin/read-tree.c	cmd_read_tree	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK)	1	12: am checkout cherry_pick	8: merge-autostash merge-conflict merge-edit	2: t3903 t7450	
+builtin/rebase.c	init_basic_state	file	safe_create_dir_in_gitdir(the_repository, merge_dir())	1	5: file_places nul_lines pull	10: pull-rebase rebase-autostash rebase-conflict	-	
+builtin/rebase.c	do_interactive_rebase	file	write_file(path_squash_onto(), "%s\n", oid_to_hex(opts->squash_onto))	1	2: file_places rebase	-	-	
+builtin/rebase.c	rebase_write_basic_state	file	write_file(state_dir_path("head-name", opts), "%s", opts->head_name?opts->head_name:"detached HEAD")	1	2: file_places rebase	1: rebase-apply	-	
+builtin/rebase.c	rebase_write_basic_state	file	write_file(state_dir_path("onto", opts), "%s", opts->onto?oid_to_hex(&opts->onto->object.oid):"")	1	2: file_places rebase	1: rebase-apply	-	
+builtin/rebase.c	rebase_write_basic_state	file	write_file(state_dir_path("orig-head", opts), "%s", oid_to_hex(&opts->orig_head->object.oid))	1	2: file_places rebase	1: rebase-apply	-	
+builtin/rebase.c	rebase_write_basic_state	file	write_file(state_dir_path("quiet", opts), "%s", "")	1	1: file_places	1: rebase-apply	-	
+builtin/rebase.c	rebase_write_basic_state	file	write_file(state_dir_path("verbose", opts), "%s", "")	1	1: file_places	-	-	
+builtin/rebase.c	rebase_write_basic_state	file	write_file(state_dir_path("allow_rerere_autoupdate", opts), "-%s-rerere-autoupdate", opts->allow_rerere_autoupdate==RERERE_AUTOUPDATE?"":"-no")	1	1: file_places	-	-	
+builtin/rebase.c	rebase_write_basic_state	file	write_file(state_dir_path("gpg_sign_opt", opts), "%s", opts->gpg_sign_opt)	1	1: file_places	-	-	
+builtin/rebase.c	rebase_write_basic_state	file	write_file(state_dir_path("signoff", opts), "--signoff")	1	1: file_places	-	-	
+builtin/rebase.c	cleanup_autostash	file	remove_dir_recursively(&dir, 0)	1	1: file_places	-	-	
+builtin/rebase.c	finish_rebase	file	remove_dir_recursively(&dir, 0)	1	2: file_places rebase	1: rebase-apply	-	
+builtin/rebase.c	run_am	file	unlink(rebased_patches)	1	1: file_places	1: rebase-apply	-	
+builtin/rebase.c	run_am	file	unlink(rebased_patches)	2	2: file_places rebase	1: rebase-apply	-	
+builtin/rebase.c	run_specific_rebase	file	remove_dir_recursively(&dir, 0)	1	-	-	-	not reachable: neither git am nor git format-patch ends with 2
+builtin/rebase.c	cmd_rebase	file	repo_hold_locked_index(the_repository, &lock_file, 0)	1	2: file_places rebase	1: rebase-continue	-	
+builtin/rebase.c	cmd_rebase	file	rollback_lock_file(&lock_file)	1	2: file_places rebase	1: rebase-continue	-	
+builtin/rebase.c	cmd_rebase	file	remove_dir_recursively(&buf, 0)	1	2: file_places rebase	-	-	
+builtin/remote.c	migrate_file	file	unlink_or_warn(repo_git_path_replace(the_repository,&buf,"remotes/%s", remote->name))	1	2: file_places remote	-	-	
+builtin/remote.c	migrate_file	file	unlink_or_warn(repo_git_path_replace(the_repository,&buf,"branches/%s", remote->name))	1	2: file_places remote	-	-	
+builtin/replace.c	convert_graft_file	file	unlink_or_warn(graft_file)	1	1: file_places	-	-	
+builtin/reset.c	cmd_reset	file	repo_hold_locked_index(the_repository, &lock, LOCK_DIE_ON_ERROR)	1	11: cherry_pick commit file_places	6: cherry-pick-abort merge-abort reset-mixed	3: t3903 t5801 t7400	
+builtin/reset.c	cmd_reset	file	write_locked_index(the_repository->index, &lock, COMMIT_LOCK)	1	11: cherry_pick commit file_places	6: cherry-pick-abort merge-abort reset-mixed	3: t3903 t5801 t7400	
+builtin/rm.c	cmd_rm	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	11: checkout cherry_pick commit	1: rm	4: t3903 t7063 t7400	
+builtin/rm.c	cmd_rm	file	remove_dir_recursively(&buf, flag)	1	1: file_places	-	1: t7400	
+builtin/rm.c	cmd_rm	file	remove_path(path)	1	6: cherry_pick file_places merge	1: rm	3: t3903 t7063 t7400	
+builtin/rm.c	cmd_rm	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	11: checkout cherry_pick commit	1: rm	4: t3903 t7063 t7400	
+builtin/sparse-checkout.c	clean_tracked_sparse_directories	file	remove_dir_recursively(&path, 0)	1	1: file_places	-	-	
+builtin/sparse-checkout.c	update_working_directory	file	repo_hold_locked_index(r, &lock_file, LOCK_DIE_ON_ERROR)	1	4: file_places nul_lines sparse_checkout	3: sparse-disable sparse-init sparse	-	
+builtin/sparse-checkout.c	update_working_directory	file	write_locked_index(r->index, &lock_file, COMMIT_LOCK)	1	4: file_places nul_lines sparse_checkout	3: sparse-disable sparse-init sparse	-	
+builtin/sparse-checkout.c	update_working_directory	file	rollback_lock_file(&lock_file)	1	2: file_places sparse_checkout	3: sparse-disable sparse-init sparse	-	
+builtin/sparse-checkout.c	write_patterns_and_update	file	safe_create_leading_directories(repo, sparse_filename)	1	4: file_places nul_lines sparse_checkout	2: sparse-init sparse	-	
+builtin/sparse-checkout.c	write_patterns_and_update	file	repo_hold_lock_file_for_update(repo, &lk, sparse_filename, LOCK_DIE_ON_ERROR)	1	4: file_places nul_lines sparse_checkout	2: sparse-init sparse	-	
+builtin/sparse-checkout.c	write_patterns_and_update	file	rollback_lock_file(&lk)	1	1: file_places	-	-	
+builtin/sparse-checkout.c	write_patterns_and_update	file	commit_lock_file(&lk)	1	4: file_places nul_lines sparse_checkout	2: sparse-init sparse	-	
+builtin/sparse-checkout.c	sparse_checkout_init	file	safe_create_leading_directories(repo, sparse_filename)	1	2: scalar_clone sparse_checkout	-	-	
+builtin/sparse-checkout.c	sparse_checkout_clean	file	remove_dir_recursively(&full_path, 0)	1	1: file_places	-	-	
+builtin/stash.c	reset_tree	file	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR)	1	3: file_places merge stash	1: stash-pop	1: t3903	
+builtin/stash.c	reset_tree	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK)	1	3: file_places merge stash	1: stash-pop	1: t3903	
+builtin/stash.c	create_index_from_tree	file	hold_lock_file_for_update(&lock_file, index_path, LOCK_DIE_ON_ERROR)	1	8: checkout file_places merge	3: merge-autostash rebase-autostash stash	1: t3903	
+builtin/stash.c	create_index_from_tree	file	write_locked_index(&dst_istate, &lock_file, COMMIT_LOCK)	1	8: checkout file_places merge	3: merge-autostash rebase-autostash stash	1: t3903	
+builtin/stash.c	create_index_from_tree	file	rollback_lock_file(&lock_file)	1	1: stash	3: merge-autostash rebase-autostash stash	1: t3903	
+builtin/stash.c	restore_untracked	file	remove_path(stash_index_path.buf)	1	1: file_places	1: stash-pop	-	
+builtin/stash.c	restore_untracked	file	remove_path(stash_index_path.buf)	2	2: file_places stash	1: stash-pop	1: t3903	
+builtin/stash.c	unstage_changes_unless_new	file	rename(ce->name, new_path.buf)	1	1: file_places	-	-	
+builtin/stash.c	unstage_changes_unless_new	file	repo_hold_locked_index(the_repository, &lock, LOCK_DIE_ON_ERROR)	1	7: checkout file_places merge	2: merge-autostash rebase-autostash	1: t3903	
+builtin/stash.c	unstage_changes_unless_new	file	write_locked_index(the_repository->index, &lock, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	7: checkout file_places merge	2: merge-autostash rebase-autostash	1: t3903	
+builtin/stash.c	do_apply_stash	file	repo_hold_locked_index(o.repo, &lock, LOCK_DIE_ON_ERROR)	1	8: checkout file_places merge	3: merge-autostash rebase-autostash stash-pop	1: t3903	
+builtin/stash.c	do_apply_stash	file	rollback_lock_file(&lock)	1	2: file_places stash	3: merge-autostash rebase-autostash stash-pop	1: t3903	
+builtin/stash.c	do_apply_stash	file	write_locked_index(o.repo->index, &lock, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	8: checkout file_places merge	3: merge-autostash rebase-autostash stash-pop	1: t3903	
+builtin/stash.c	save_untracked_files	file	remove_path(stash_index_path.buf)	1	2: file_places stash	1: stash	1: t3903	
+builtin/stash.c	stash_patch	file	remove_path(stash_index_path.buf)	1	1: stash	-	1: t3903	
+builtin/stash.c	stash_patch	file	remove_path(stash_index_path.buf)	2	1: stash	-	1: t3903	
+builtin/stash.c	stash_working_tree	file	remove_path(stash_index_path.buf)	1	8: checkout file_places merge	3: merge-autostash rebase-autostash stash	1: t3903	
+builtin/submodule--helper.c	deinit_submodule	file	remove_dir_recursively(&sb_rm, 0)	1	3: file_places submodule untested	1: submodule-deinit	1: t7400	
+builtin/submodule--helper.c	deinit_submodule	file	mkdir(path, 0777)	1	3: file_places submodule untested	1: submodule-deinit	1: t7400	
+builtin/submodule--helper.c	clone_submodule	file	safe_create_leading_directories_const(the_repository, sm_gitdir)	1	4: file_places nul_lines submodule	2: submodule-add submodule-update	3: t3903 t7400 t7450	
+builtin/submodule--helper.c	clone_submodule	file	unlink(dot_git)	1	1: file_places	-	-	
+builtin/submodule--helper.c	clone_submodule	file	safe_create_leading_directories_const(the_repository, clone_data_path)	1	2: file_places submodule	-	2: t7400 t7450	
+builtin/submodule--helper.c	clone_submodule	file	unlink_or_warn(path)	1	2: file_places submodule	-	2: t7400 t7450	
+builtin/submodule--helper.c	clone_submodule	file	unlink(head)	1	1: file_places	-	-	
+builtin/tag.c	cmd_tag	file	unlink_or_warn(path)	1	5: bundle file_places merge	3: tag-edit tag-editor tag	3: t5801 t7400 githttp	
+builtin/update-index.c	remove_test_directory	file	remove_dir_recursively(&mtime_dir, 0)	1	1: file_places	-	-	
+builtin/update-index.c	xmkdir	file	mkdir(path, 0700)	1	1: file_places	-	1: t7063	
+builtin/update-index.c	xunlink	file	unlink(path)	1	1: file_places	-	1: t7063	
+builtin/update-index.c	xrmdir	file	rmdir(path)	1	1: file_places	-	1: t7063	
+builtin/update-index.c	test_if_untracked_cache_is_supported	file	rmdir(mtime_dir.buf)	1	1: file_places	-	1: t7063	
+builtin/update-index.c	cmd_update_index	file	repo_hold_locked_index(the_repository, &lock_file, 0)	1	20: add add_interactive am	4: merge-autostash rebase-autostash stash	4: t3903 t7063 t7400	
+builtin/update-index.c	cmd_update_index	file	write_locked_index(the_repository->index, &lock_file, COMMIT_LOCK)	1	19: add add_interactive am	4: merge-autostash rebase-autostash stash	4: t3903 t7063 t7400	
+builtin/update-index.c	cmd_update_index	file	rollback_lock_file(&lock_file)	1	20: add add_interactive am	4: merge-autostash rebase-autostash stash	4: t3903 t7063 t7400	
+builtin/worktree.c	delete_git_dir	file	remove_dir_recursively(&sb, 0)	1	3: file_places gc worktree	4: worktree-move worktree-prune worktree-remove	-	
+builtin/worktree.c	delete_git_dir	file	unlink(sb.buf)	1	1: file_places	-	-	
+builtin/worktree.c	delete_worktrees_dir_if_empty	file	rmdir(path)	1	4: file_places gc nul_lines	4: worktree-move worktree-prune worktree-remove	-	
+builtin/worktree.c	remove_junk	file	remove_dir_recursively(&sb, 0)	1	2: file_places worktree	1: worktree	-	
+builtin/worktree.c	remove_junk	file	remove_dir_recursively(&sb, 0)	2	2: file_places worktree	1: worktree	-	
+builtin/worktree.c	copy_sparse_checkout	file	safe_create_leading_directories(the_repository, to_file)	1	1: worktree	-	-	
+builtin/worktree.c	copy_sparse_checkout	file	copy_file(the_repository, to_file, from_file, 0666)	1	1: worktree	-	-	
+builtin/worktree.c	copy_filtered_worktree_config	file	safe_create_leading_directories(the_repository, to_file)	1	1: worktree	-	-	
+builtin/worktree.c	copy_filtered_worktree_config	file	copy_file(the_repository, to_file, from_file, 0666)	1	1: worktree	-	-	
+builtin/worktree.c	setup_alternate_ref_dir	file	safe_create_dir(wt->repo, sb.buf, 1)	1	1: file_places	-	-	
+builtin/worktree.c	setup_alternate_ref_dir	file	safe_create_dir(wt->repo, sb.buf, 1)	2	1: file_places	-	-	
+builtin/worktree.c	add_worktree	file	safe_create_leading_directories_const(the_repository, sb_repo.buf)	1	6: file_places gc nul_lines	1: worktree	-	
+builtin/worktree.c	add_worktree	file	mkdir(sb_repo.buf, 0777)	1	6: file_places gc nul_lines	1: worktree	-	
+builtin/worktree.c	add_worktree	file	write_file(sb.buf, "%s", opts->keep_locked)	1	1: worktree	-	-	
+builtin/worktree.c	add_worktree	file	write_file(sb.buf, _("initializing"))	1	6: file_places gc nul_lines	1: worktree	-	
+builtin/worktree.c	add_worktree	file	safe_create_leading_directories_const(the_repository, sb_git.buf)	1	6: file_places gc nul_lines	1: worktree	-	
+builtin/worktree.c	add_worktree	file	write_file(sb.buf, "../..")	1	6: file_places gc nul_lines	1: worktree	-	
+builtin/worktree.c	add_worktree	file	unlink_or_warn(sb.buf)	1	6: file_places gc nul_lines	1: worktree	-	
+builtin/worktree.c	lock_worktree	file	write_file(path, "%s", reason)	1	1: worktree	1: worktree-lock	-	
+builtin/worktree.c	unlock_worktree	file	unlink_or_warn(path)	1	1: worktree	-	-	
+builtin/worktree.c	move_worktree	file	rename(wt->path, dst.buf)	1	1: worktree	1: worktree-move	-	
+builtin/worktree.c	delete_git_work_tree	file	remove_dir_recursively(&sb, 0)	1	2: file_places worktree	1: worktree-remove	-	
+bundle-uri.c	find_temp_filename	file	unlink(name.buf)	1	2: clone file_places	-	-	
+bundle-uri.c	copy_uri_to_file	file	copy_file(r, filename, uri, 0)	1	2: clone file_places	-	-	
+bundle-uri.c	fetch_bundle_uri_internal	file	unlink(bundle->file)	1	2: clone file_places	-	-	
+bundle-uri.c	unlink_bundle	file	unlink_or_warn(info->file)	1	1: file_places	-	-	
+bundle.c	create_bundle	file	repo_hold_lock_file_for_update(r, &lock, path, LOCK_DIE_ON_ERROR)	1	3: bundle file_places nul_lines	-	-	
+bundle.c	create_bundle	file	commit_lock_file(&lock)	1	3: bundle file_places nul_lines	-	-	
+bundle.c	create_bundle	file	rollback_lock_file(&lock)	1	3: bundle file_places nul_lines	-	-	
+cache-tree.c	write_index_as_tree	file	hold_lock_file_for_update(&lock_file, index_path, 0)	1	11: am checkout cherry_pick	24: am-3way-conflict am-abort am-hg	3: t3903 t7063 githttp	
+cache-tree.c	write_index_as_tree	file	write_locked_index(index_state, &lock_file, COMMIT_LOCK)	1	10: am checkout cherry_pick	10: am-3way-conflict am-hg am-interactive-signoff	3: t3903 t7063 githttp	
+cache-tree.c	write_index_as_tree	file	rollback_lock_file(&lock_file)	1	11: am checkout cherry_pick	24: am-3way-conflict am-abort am-hg	3: t3903 t7063 githttp	
+compat/precompose_utf8.c	probe_utf8_pathname_composition	file	unlink(path.buf)	1	17: add backfill checkout	8: alternates clone-local clone-worktree	6: t3903 t5801 t7063	
+config.c	repo_config_set_multivar_in_file_gently	file	repo_hold_lock_file_for_update_timeout(r, &lock, config_filename, 0, config_lock_timeout_ms(r))	1	39: add am backfill	19: alternates branch-description branch-track	6: t3903 t5801 t7063	
+config.c	repo_config_set_multivar_in_file_gently	file	commit_lock_file(&lock)	1	39: add am backfill	19: alternates branch-description branch-track	6: t3903 t5801 t7063	
+config.c	repo_config_set_multivar_in_file_gently	file	rollback_lock_file(&lock)	1	39: add am backfill	19: alternates branch-description branch-track	6: t3903 t5801 t7063	
+config.c	repo_config_copy_or_rename_section_in_file	file	repo_hold_lock_file_for_update_timeout(r, &lock, config_filename, 0, config_lock_timeout_ms(r))	1	8: bisect_checkout config file_places	11: branch-copy branch-move config-section	3: t3903 t7400 t7450	
+config.c	repo_config_copy_or_rename_section_in_file	file	commit_lock_file(&lock)	1	8: bisect_checkout config file_places	11: branch-copy branch-move config-section	3: t3903 t7400 t7450	
+config.c	repo_config_copy_or_rename_section_in_file	file	rollback_lock_file(&lock)	1	8: bisect_checkout config file_places	11: branch-copy branch-move config-section	3: t3903 t7400 t7450	
+copy.c	copy_file	file	adjust_shared_perm(repo, dst)	1	23: add backfill checkout	13: branch-copy cherry-pick-abort cherry-pick-continue	5: t3903 t5801 t7063	
+copy.c	copy_file_with_time	file	copy_file(repo, dst, src, mode)	1	1: clone	3: clone-local submodule-add submodule-update	-	
+daemon.c	cmd_main	file	write_file(pid_file, "%"PRIuMAX, (uintmax_t)getpid())	1	-	-	-	reached, but the profile is only written at a normal end: case in file_places, which reads the file (git daemon ends with SIGTERM)
+diff.c	remove_tempfile	file	delete_tempfile(&diff_temp[i].tempfile)	1	3: difftool history untested	-	-	
+diff.c	prep_temp_blob	file	mks_tempfile_dt("git-blob-XXXXXX", base)	1	4: difftool file_places history	-	-	
+dir.c	remove_dir_recurse	file	rmdir(path->buf)	1	1: file_places	-	-	
+dir.c	remove_dir_recurse	file	remove_dir_recurse(path, flag, &kept_down)	1	40: add add_interactive add_patch	148: add-large add-split add	6: t3903 t5801 t7063	
+dir.c	remove_dir_recurse	file	unlink(path->buf)	1	25: add am cherry_pick	62: add-split add alternates	3: t5801 t7400 t7450	
+dir.c	remove_dir_recurse	file	rmdir(path->buf)	2	39: add add_interactive add_patch	148: add-large add-split add	6: t3903 t5801 t7063	
+dir.c	remove_dir_recursively	file	remove_dir_recurse(path, flag, NULL)	1	41: add add_interactive add_patch	148: add-large add-split add	6: t3903 t5801 t7063	
+dir.c	remove_path	file	unlink(name)	1	15: add_patch am apply	22: merge-autostash midx-chain midx-expire	3: t3903 t7063 t7400	
+dir.c	remove_path	file	rmdir(dirs)	1	13: add_patch apply checkout	22: merge-autostash midx-chain midx-expire	2: t3903 t7063	
+dir.c	connect_work_tree_and_git_dir	file	safe_create_leading_directories_const(the_repository, gitfile_sb.buf)	1	6: checkout file_places nul_lines	2: submodule-add submodule-update	3: t3903 t7400 t7450	
+dir.c	connect_work_tree_and_git_dir	file	safe_create_leading_directories_const(the_repository, cfg_sb.buf)	1	6: checkout file_places nul_lines	2: submodule-add submodule-update	3: t3903 t7400 t7450	
+dir.c	connect_work_tree_and_git_dir	file	write_file(gitfile_sb.buf, "gitdir: %s", relative_path(git_dir, work_tree,&rel_path))	1	6: checkout file_places nul_lines	2: submodule-add submodule-update	3: t3903 t7400 t7450	
+dir.c	relocate_gitdir	file	rename(old_git_dir, new_git_dir)	1	1: submodule	-	1: t7400	
+editor.c	strbuf_edit_interactively	file	unlink(path)	1	2: add_patch file_places	-	-	
+entry.c	create_directories	file	mkdir(buf, 0777)	1	19: apply apply_3way apply_sha256	5: clone-local clone-worktree submodule-add	4: t3903 t7063 t7400	
+entry.c	create_directories	file	unlink_or_warn(buf)	1	3: checkout reset stash	-	1: t3903	
+entry.c	create_directories	file	mkdir(buf, 0777)	2	3: checkout reset stash	-	1: t3903	
+entry.c	remove_subtree	file	unlink(path->buf)	1	2: reset stash	-	1: t3903	
+entry.c	remove_subtree	file	rmdir(path->buf)	1	2: reset stash	-	1: t3903	
+entry.c	open_output_fd	file	mkstemp(path)	1	1: file_places	-	-	
+entry.c	streaming_write_entry	file	unlink(path)	1	1: file_places	-	-	
+entry.c	write_entry	file	symlink(new_blob, path)	1	6: apply checkout difftool	-	3: t3903 t7063 t7450	
+entry.c	write_entry	file	mkdir(path, 0777)	1	4: apply file_places submodule	-	2: t7400 t7450	
+entry.c	checkout_entry_ca	file	unlink_entry(ce, state->super_prefix)	1	1: checkout	-	1: t3903	
+entry.c	checkout_entry_ca	file	unlink_or_warn(ce->name)	1	1: file_places	-	-	
+entry.c	checkout_entry_ca	file	unlink(path.buf)	1	19: am bisect_checkout checkout	35: am-3way-conflict am-abort bisect-log	3: t3903 t5801 t7400	
+entry.c	remove_or_warn	file	unlink_or_warn(file)	1	18: add_interactive add_patch am	9: am-interactive-signoff am cherry-pick-abort	3: t3903 t7063 t7400	
+fetch-pack.c	update_shallow	file	unlink_or_warn(git_path_shallow(the_repository))	1	3: clone fetch file_places	-	1: githttp	
+gpg-interface.c	verify_gpg_signed_buffer	file	mks_tempfile_t(".git_vtag_tmpXXXXXX")	1	3: fast_import file_places tag	-	-	
+gpg-interface.c	verify_gpg_signed_buffer	file	delete_tempfile(&temp)	1	-	-	-	reached, but no profile can be written with that limit for files: case in file_places, message "failed writing detached signature"
+gpg-interface.c	verify_gpg_signed_buffer	file	delete_tempfile(&temp)	2	3: fast_import file_places tag	-	-	
+gpg-interface.c	verify_ssh_signed_buffer	file	mks_tempfile_t(".git_vtag_tmpXXXXXX")	1	2: file_places receive_pack	-	-	
+gpg-interface.c	verify_ssh_signed_buffer	file	delete_tempfile(&buffer_file)	1	-	-	-	reached, but no profile can be written with that limit for files: case in file_places, message "failed writing detached signature"
+gpg-interface.c	verify_ssh_signed_buffer	file	delete_tempfile(&buffer_file)	2	2: file_places receive_pack	-	-	
+gpg-interface.c	sign_buffer_ssh	file	mks_tempfile_t(".git_signing_key_tmpXXXXXX")	1	1: untested	-	-	
+gpg-interface.c	sign_buffer_ssh	file	mks_tempfile_t(".git_signing_buffer_tmpXXXXXX")	1	2: file_places untested	-	-	
+gpg-interface.c	sign_buffer_ssh	file	delete_tempfile(&key_file)	1	1: untested	-	-	
+gpg-interface.c	sign_buffer_ssh	file	delete_tempfile(&buffer_file)	1	2: file_places untested	-	-	
+gpg-interface.c	sign_buffer_ssh	file	unlink_or_warn(ssh_signature_filename.buf)	1	1: file_places	-	-	
+http.c	http_request_recoverable	file	ftruncate(fileno(f), 0)	1	-	-	1: githttp	
+http.c	http_get_file	file	finalize_object_file(the_repository, tmpfile.buf, filename)	1	-	-	1: githttp	
+http.c	fetch_pack_index	file	register_tempfile(tmp)	1	-	-	1: githttp	
+http.c	finish_http_pack_request	file	unlink(preq->tmpfile.buf)	1	-	-	1: githttp	
+http.c	new_http_object_request	file	unlink_or_warn(prevfile.buf)	1	1: file_places	-	1: githttp	
+http.c	new_http_object_request	file	rename(freq->tmpfile.buf, prevfile.buf)	1	1: file_places	-	1: githttp	
+http.c	new_http_object_request	file	unlink_or_warn(freq->tmpfile.buf)	1	1: file_places	-	1: githttp	
+http.c	new_http_object_request	file	mkdir(freq->tmpfile.buf, 0777)	1	1: file_places	-	1: githttp	
+http.c	new_http_object_request	file	unlink_or_warn(prevfile.buf)	2	1: file_places	-	1: githttp	
+http.c	new_http_object_request	file	ftruncate(freq->localfile, 0)	1	-	-	-	reached, but no profile can be written with that limit for files: case in file_places with a file .prev longer than the limit; no message shows it, the object is right afterwards
+http.c	finish_http_object_request	file	unlink_or_warn(freq->tmpfile.buf)	1	-	-	1: githttp	
+http.c	finish_http_object_request	file	unlink_or_warn(freq->tmpfile.buf)	2	-	-	1: githttp	
+http.c	finish_http_object_request	file	unlink_or_warn(freq->tmpfile.buf)	3	-	-	1: githttp	
+http.c	finish_http_object_request	file	finalize_object_file(the_repository, freq->tmpfile.buf, filename.buf)	1	1: file_places	-	1: githttp	
+http.c	abort_http_object_request	file	unlink_or_warn(freq->tmpfile.buf)	1	1: file_places	-	1: githttp	
+lockfile.c	create_lock_pid_file	file	unlink(pid_path)	1	-	-	-	reached, but no profile can be written with that limit for files: case in file_places, message "could not write lock pid file"
+lockfile.c	create_lock_pid_file	file	register_tempfile(pid_path)	1	2: file_places untested	-	-	
+lockfile.c	hold_lock_file_for_update_timeout_mode	file	repo_hold_lock_file_for_update_timeout_mode(the_repository, lk, path, flags, timeout_ms, mode)	1	38: add_interactive add_patch am	33: am-3way-conflict am-abort am-hg	5: t3903 t5801 t7063	
+lockfile.c	commit_lock_file	file	delete_tempfile(&lk->pid_tempfile)	1	55: add add_interactive add_patch	150: add-large add-split add	6: t3903 t5801 t7063	
+lockfile.c	commit_lock_file	file	commit_lock_file_to(lk, result_path)	1	55: add add_interactive add_patch	150: add-large add-split add	6: t3903 t5801 t7063	
+lockfile.c	rollback_lock_file	file	delete_tempfile(&lk->pid_tempfile)	1	54: add add_interactive add_patch	150: add-large add-split add	6: t3903 t5801 t7063	
+lockfile.c	rollback_lock_file	file	delete_tempfile(&lk->tempfile)	1	54: add add_interactive add_patch	150: add-large add-split add	6: t3903 t5801 t7063	
+merge-ll.c	create_temp	file	xmks_tempfile(".merge_file_XXXXXX")	1	1: file_places	-	-	
+merge-ll.c	ll_ext_merge	file	delete_tempfile(&tmp_o)	1	1: file_places	-	-	
+merge-ll.c	ll_ext_merge	file	delete_tempfile(&tmp_a)	1	1: file_places	-	-	
+merge-ll.c	ll_ext_merge	file	delete_tempfile(&tmp_b)	1	1: file_places	-	-	
+merge-ort-wrappers.c	merge_ort_generic	file	repo_hold_locked_index(opt->repo, &lock, LOCK_DIE_ON_ERROR)	1	3: am file_places rebase	2: am-3way-conflict rebase-apply	-	
+merge-ort-wrappers.c	merge_ort_generic	file	rollback_lock_file(&lock)	1	1: file_places	2: am-3way-conflict rebase-apply	-	
+merge-ort-wrappers.c	merge_ort_generic	file	write_locked_index(opt->repo->index, &lock, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	3: am file_places rebase	1: am-3way-conflict	-	
+merge.c	checkout_fast_forward	file	repo_hold_locked_index(r, &lock_file, LOCK_REPORT_ON_ERROR)	1	6: cherry_pick file_places merge	2: fast-forward rebase-i-reword	2: t5801 t7400	
+merge.c	checkout_fast_forward	file	rollback_lock_file(&lock_file)	1	1: file_places	-	-	
+merge.c	checkout_fast_forward	file	rollback_lock_file(&lock_file)	2	1: file_places	-	-	
+merge.c	checkout_fast_forward	file	rollback_lock_file(&lock_file)	3	-	-	-	not reachable: the trees were parsed a few lines above
+merge.c	checkout_fast_forward	file	rollback_lock_file(&lock_file)	4	3: file_places merge pull	-	-	
+merge.c	checkout_fast_forward	file	write_locked_index(r->index, &lock_file, COMMIT_LOCK)	1	6: cherry_pick file_places merge	2: fast-forward rebase-i-reword	2: t5801 t7400	
+notes-merge.c	check_notes_merge_worktree	file	safe_create_leading_directories_const(the_repository, repo_git_path_replace(the_repository,&buf, NOTES_MERGE_WORKTREE"/.test"))	1	1: notes	1: notes-merge	-	
+notes-merge.c	write_buf_to_worktree	file	safe_create_leading_directories_const(the_repository, path)	1	1: notes	1: notes-merge	-	
+notes-merge.c	notes_merge_abort	file	remove_dir_recursively(&buf, REMOVE_DIR_KEEP_TOPLEVEL)	1	1: notes	-	-	
+parallel-checkout.c	reset_fd	file	ftruncate(fd, 0)	1	1: file_places	-	-	
+parallel-checkout.c	write_pc_item	file	unlink(path.buf)	1	-	-	-	reached, but no profile can be written with that limit for files: case in file_places, message "unable to write file"
+path.c	safe_create_dir	file	mkdir(dir, 0777)	1	19: add backfill checkout	10: alternates clone-local clone-worktree	6: t3903 t5801 t7063	
+path.c	safe_create_dir	file	adjust_shared_perm(repo, dir)	1	19: add backfill checkout	10: alternates clone-local clone-worktree	6: t3903 t5801 t7063	
+path.c	safe_create_dir_in_gitdir	file	mkdir(path, 0777)	1	11: apply_3way cherry_pick file_places	14: am-3way-conflict am-stops cherry-pick-conflict	-	
+path.c	safe_create_dir_in_gitdir	file	mkdir(sb.buf, 0777)	1	5: cherry_pick file_places merge	-	-	
+path.c	safe_create_dir_in_gitdir	file	adjust_shared_perm(repo, path)	1	10: apply_3way cherry_pick file_places	14: am-3way-conflict am-stops cherry-pick-conflict	-	
+path.c	safe_create_leading_directories	file	mkdir(path, 0777)	1	49: add add_interactive add_patch	150: add-large add-split add	6: t3903 t5801 t7063	
+path.c	safe_create_leading_directories	file	adjust_shared_perm(repo, path)	1	33: add_patch am apply	140: add-large add-split add	6: t3903 t5801 t7063	
+path.c	safe_create_leading_directories_no_share	file	safe_create_leading_directories(NULL, path)	1	21: add add_patch apply	10: alternates clone-local clone-worktree	6: t3903 t5801 t7063	
+path.c	safe_create_leading_directories_no_share_const	file	safe_create_leading_directories_const(NULL, path)	1	17: add backfill checkout	8: alternates clone-local clone-worktree	6: t3903 t5801 t7063	
+path.c	safe_create_leading_directories_const	file	safe_create_leading_directories(repo, buf)	1	22: add backfill checkout	16: alternates clone-local clone-worktree	6: t3903 t5801 t7063	
+path.c	safe_create_file_with_leading_directories	file	safe_create_leading_directories_const(repo, path)	1	1: packs	3: clone-worktree index-pack push-keep	-	
+read-cache.c	repo_refresh_and_write_index	file	repo_hold_locked_index(repo, &lock_file, gentle?0:LOCK_REPORT_ON_ERROR)	1	11: add_interactive add_patch am	17: am-3way-conflict am-hg am-interactive-signoff	1: t3903	
+read-cache.c	repo_refresh_and_write_index	file	write_locked_index(repo->index, &lock_file, COMMIT_LOCK|write_flags)	1	11: add_interactive add_patch am	17: am-3way-conflict am-hg am-interactive-signoff	1: t3903	
+read-cache.c	repo_update_index_if_able	file	write_locked_index(repo->index, lockfile, COMMIT_LOCK)	1	12: add checkout difftool	21: diff-output-large diff-output merge-autostash	-	
+read-cache.c	repo_update_index_if_able	file	rollback_lock_file(lockfile)	1	7: file_places merge nul_lines	1: pull-rebase	-	
+read-cache.c	repo_lock_and_update_index_if_able	file	repo_hold_locked_index(repo, &lock, 0)	1	26: add add_interactive add_patch	150: add-large add-split add	4: t3903 t7063 t7400	
+read-cache.c	repo_lock_and_update_index_if_able	file	write_locked_index(repo->index, &lock, COMMIT_LOCK)	1	23: add_interactive add_patch bisect_checkout	150: add-large add-split add	4: t3903 t7063 t7400	
+read-cache.c	repo_lock_and_update_index_if_able	file	rollback_lock_file(&lock)	1	1: file_places	-	-	
+read-cache.c	commit_locked_index	file	commit_lock_file_to(lk, alternate_index_output)	1	1: file_places	-	-	
+read-cache.c	commit_locked_index	file	commit_lock_file(lk)	1	38: add add_interactive add_patch	150: add-large add-split add	6: t3903 t5801 t7063	
+read-cache.c	do_write_locked_index	file	close_lock_file_gently(lock)	1	8: add_interactive add_patch commit	75: add-large add-split add	4: t3903 t5801 t7400	
+read-cache.c	clean_shared_index_files	file	unlink(shared_index_path)	1	3: checkout index stash	-	-	
+read-cache.c	write_shared_index	file	adjust_shared_perm(the_repository, get_tempfile_path(*temp))	1	6: add_interactive checkout file_places	1: update-index-split	-	
+read-cache.c	write_shared_index	file	rename_tempfile(temp, path)	1	6: add_interactive checkout file_places	1: update-index-split	-	
+read-cache.c	write_locked_index	file	rollback_lock_file(lock)	1	13: add checkout cherry_pick	147: add-large add-split add	3: t3903 t7400 t7450	
+read-cache.c	write_locked_index	file	mks_tempfile_sm(path, 0, 0666)	1	6: add_interactive checkout file_places	1: update-index-split	-	
+read-cache.c	write_locked_index	file	delete_tempfile(&temp)	1	1: file_places	-	-	
+read-cache.c	write_locked_index	file	rollback_lock_file(lock)	2	38: add add_interactive add_patch	150: add-large add-split add	6: t3903 t5801 t7063	
+rebase-interactive.c	edit_todo_list	file	write_file(rebase_path_dropped(), "%s", "")	1	1: file_places	-	-	
+rebase-interactive.c	edit_todo_list	file	unlink(rebase_path_dropped())	1	2: file_places rebase	-	-	
+rebase-interactive.c	edit_todo_list	file	write_file(rebase_path_dropped(), "%s", "")	2	2: file_places rebase	-	-	
+repository.c	repo_hold_locked_index	file	repo_hold_lock_file_for_update(repo, lf, repo->index_file, flags)	1	38: add add_interactive add_patch	150: add-large add-split add	6: t3903 t5801 t7063	
+rerere.c	rerere_cache_release	file	rollback_lock_file(&cache->write_lock)	1	19: add_interactive add_patch apply_3way	149: add-large add-split add	6: t3903 t5801 t7063	
+rerere.c	write_rr	file	commit_lock_file(&cache->write_lock)	1	7: apply_3way cherry_pick file_places	15: am-3way-conflict am-abort am-stops	-	
+rerere.c	handle_file	file	unlink_or_warn(output)	1	-	-	-	not reachable: both callers have read the same file without output just before; only if it changes in between
+rerere.c	handle_file	file	unlink_or_warn(output)	2	-	5: am-3way-conflict cherry-pick-conflict merge-conflict	-	
+rerere.c	update_paths	file	repo_hold_locked_index(r, &index_lock, LOCK_DIE_ON_ERROR)	1	2: cherry_pick merge	-	-	
+rerere.c	update_paths	file	write_locked_index(r->index, &index_lock, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	2: cherry_pick merge	-	-	
+rerere.c	remove_variant	file	unlink_or_warn(rerere_path(r,&buf, id,"postimage"))	1	2: file_places rerere	2: am-abort rebase-abort	-	
+rerere.c	remove_variant	file	unlink_or_warn(rerere_path(r,&buf, id,"preimage"))	1	2: file_places rerere	2: am-abort rebase-abort	-	
+rerere.c	do_rerere_one_path	file	copy_file(istate->repo, postimage, path, 0666)	1	5: cherry_pick file_places merge	6: cherry-pick-abort cherry-pick-continue merge-abort	-	
+rerere.c	do_rerere_one_path	file	unlink_or_warn(postimage)	1	1: file_places	4: cherry-pick-continue merge-continue rebase-continue	-	
+rerere.c	do_rerere_one_path	file	unlink(path)	1	1: file_places	-	-	
+rerere.c	do_plain_rerere	file	safe_create_dir_in_gitdir(r, rerere_path(r,&buf, id, NULL))	1	7: apply_3way cherry_pick file_places	5: am-3way-conflict cherry-pick-conflict merge-conflict	-	
+rerere.c	is_rerere_enabled	file	safe_create_dir_in_gitdir(r, dir)	1	7: apply_3way cherry_pick file_places	15: am-3way-conflict am-abort am-stops	-	
+rerere.c	rerere_cache_setup	file	repo_hold_lock_file_for_update_timeout(r, &cache->write_lock, git_path_merge_rr(r), lock_flags, lock_timeout_ms)	1	7: apply_3way cherry_pick file_places	15: am-3way-conflict am-abort am-stops	-	
+rerere.c	rerere_forget_one_path	file	unlink(filename)	1	1: rerere	-	-	
+rerere.c	unlink_rr_item	file	unlink_or_warn(rerere_path(r,&buf, id,"thisimage"))	1	2: file_places rerere	2: am-abort rebase-abort	-	
+rerere.c	prune_one	file	unlink_rr_item(r, id)	1	1: file_places	-	-	
+rerere.c	rerere_gc	file	rmdir(repo_git_path_replace(r,&buf,"rr-cache/%s", to_remove.items[i].string))	1	1: file_places	-	-	
+rerere.c	rerere_clear	file	unlink_rr_item(r, id)	1	1: rerere	2: am-abort rebase-abort	-	
+rerere.c	rerere_clear	file	rmdir(rerere_path(r,&buf, id, NULL))	1	1: rerere	2: am-abort rebase-abort	-	
+rerere.c	rerere_clear	file	unlink_or_warn(git_path_merge_rr(r))	1	1: rerere	2: am-abort rebase-abort	-	
+reset.c	reset_working_tree	file	repo_hold_locked_index(r, &lock, LOCK_REPORT_ON_ERROR)	1	8: checkout file_places history_rewrite	13: merge-autostash pull-rebase rebase-abort	-	
+reset.c	reset_working_tree	file	write_locked_index(r->index, &lock, COMMIT_LOCK)	1	8: checkout file_places history_rewrite	13: merge-autostash pull-rebase rebase-abort	-	
+reset.c	reset_working_tree	file	rollback_lock_file(&lock)	1	8: checkout file_places history_rewrite	13: merge-autostash pull-rebase rebase-abort	-	
+scalar.c	delete_enlistment	file	remove_dir_recursively(enlistment, 0)	1	2: scalar scalar_clone	-	-	
+sequencer.c	sequencer_remove_state	file	remove_dir_recursively(&buf, 0)	1	8: cherry_pick file_places nul_lines	16: cherry-pick-abort cherry-pick-continue cherry-pick	-	
+sequencer.c	write_message	file	hold_lock_file_for_update(&msg_file, filename, 0)	1	8: cherry_pick file_places merge	15: cherry-pick-conflict cherry-pick-continue cherry-pick	-	
+sequencer.c	write_message	file	rollback_lock_file(&msg_file)	1	-	15: cherry-pick-conflict cherry-pick-continue cherry-pick	-	
+sequencer.c	write_message	file	rollback_lock_file(&msg_file)	2	-	13: cherry-pick-conflict cherry-pick pull-rebase	-	
+sequencer.c	write_message	file	commit_lock_file(&msg_file)	1	8: cherry_pick file_places merge	15: cherry-pick-conflict cherry-pick-continue cherry-pick	-	
+sequencer.c	update_abort_safety_file	file	write_file(git_path_abort_safety_file(), "%s", oid_to_hex(&head))	1	3: cherry_pick revert untested	4: cherry-pick-conflict cherry-pick-continue cherry-pick	-	
+sequencer.c	do_recursive_merge	file	repo_hold_locked_index(r, &index_lock, LOCK_REPORT_ON_ERROR)	1	8: cherry_pick file_places merge	14: cherry-pick-conflict cherry-pick-continue cherry-pick	-	
+sequencer.c	do_recursive_merge	file	rollback_lock_file(&index_lock)	1	3: cherry_pick file_places revert	14: cherry-pick-conflict cherry-pick-continue cherry-pick	-	
+sequencer.c	do_recursive_merge	file	write_locked_index(r->index, &index_lock, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	8: cherry_pick file_places merge	14: cherry-pick-conflict cherry-pick-continue cherry-pick	-	
+sequencer.c	write_author_script	file	unlink(rebase_path_author_script())	1	1: file_places	-	-	
+sequencer.c	do_commit	file	unlink(git_path_merge_msg(r))	1	8: cherry_pick file_places merge	11: cherry-pick-continue cherry-pick pull-rebase	-	
+sequencer.c	append_squash_message	file	unlink(rebase_path_fixup_msg())	1	1: rebase	-	-	
+sequencer.c	append_squash_message	file	unlink(rebase_path_fixup_msg())	2	2: file_places rebase	1: rebase-i-squash	-	
+sequencer.c	flush_rewritten_pending	file	unlink(rebase_path_rewritten_pending())	1	5: file_places nul_lines pull	8: pull-rebase rebase-autostash rebase-continue	-	
+sequencer.c	do_pick_commit	file	unlink(dest)	1	2: file_places rebase	1: rebase-i-squash	-	
+sequencer.c	do_pick_commit	file	copy_file(r, dest, rebase_path_squash_msg(), 0666)	1	2: file_places rebase	1: rebase-i-squash	-	
+sequencer.c	do_pick_commit	file	unlink(git_path_merge_msg(r))	1	2: file_places rebase	1: rebase-i-squash	-	
+sequencer.c	do_pick_commit	file	unlink(git_path_merge_msg(r))	2	3: cherry_pick rebase untested	-	-	
+sequencer.c	do_pick_commit	file	unlink(rebase_path_fixup_msg())	1	1: rebase	2: rebase-i-squash rebase-i	-	
+sequencer.c	do_pick_commit	file	unlink(rebase_path_squash_msg())	1	1: rebase	2: rebase-i-squash rebase-i	-	
+sequencer.c	do_pick_commit	file	unlink(rebase_path_current_fixups())	1	1: rebase	2: rebase-i-squash rebase-i	-	
+sequencer.c	read_and_refresh_cache	file	repo_hold_locked_index(r, &index_lock, 0)	1	8: cherry_pick file_places merge	15: cherry-pick-conflict cherry-pick-continue cherry-pick	-	
+sequencer.c	read_and_refresh_cache	file	rollback_lock_file(&index_lock)	1	-	-	-	not reachable: reading a damaged index ends with die(), never with a negative value
+sequencer.c	read_and_refresh_cache	file	write_locked_index(r->index, &index_lock, COMMIT_LOCK|SKIP_IF_UNCHANGED)	1	8: cherry_pick file_places merge	15: cherry-pick-conflict cherry-pick-continue cherry-pick	-	
+sequencer.c	write_strategy_opts	file	write_file(rebase_path_strategy_opts(), "%s\n", buf.buf)	1	1: rebase	-	-	
+sequencer.c	write_basic_state	file	write_file(rebase_path_head_name(), "%s\n", head_name)	1	5: file_places nul_lines pull	10: pull-rebase rebase-autostash rebase-conflict	-	
+sequencer.c	write_basic_state	file	write_file(rebase_path_onto(), "%s\n", oid_to_hex(&onto->object.oid))	1	5: file_places nul_lines pull	10: pull-rebase rebase-autostash rebase-conflict	-	
+sequencer.c	write_basic_state	file	write_file(rebase_path_orig_head(), "%s\n", oid_to_hex(orig_head))	1	5: file_places nul_lines pull	10: pull-rebase rebase-autostash rebase-conflict	-	
+sequencer.c	write_basic_state	file	write_file(rebase_path_quiet(), "%s", "")	1	2: file_places rebase	10: pull-rebase rebase-autostash rebase-conflict	-	
+sequencer.c	write_basic_state	file	write_file(rebase_path_verbose(), "%s", "")	1	2: file_places rebase	-	-	
+sequencer.c	write_basic_state	file	write_file(rebase_path_strategy(), "%s\n", opts->strategy)	1	1: rebase	-	-	
+sequencer.c	write_basic_state	file	write_file(rebase_path_allow_rerere_autoupdate(), "--rerere-autoupdate\n")	1	1: file_places	-	-	
+sequencer.c	write_basic_state	file	write_file(rebase_path_allow_rerere_autoupdate(), "--no-rerere-autoupdate\n")	1	1: file_places	-	-	
+sequencer.c	write_basic_state	file	write_file(rebase_path_gpg_sign_opt(), "-S%s\n", opts->gpg_sign)	1	2: file_places rebase	-	-	
+sequencer.c	write_basic_state	file	write_file(rebase_path_signoff(), "--signoff\n")	1	2: file_places rebase	-	-	
+sequencer.c	write_basic_state	file	write_file(rebase_path_drop_redundant_commits(), "%s", "")	1	4: file_places pull rebase	5: pull-rebase rebase-autostash rebase-conflict	-	
+sequencer.c	write_basic_state	file	write_file(rebase_path_keep_redundant_commits(), "%s", "")	1	1: rebase	-	-	
+sequencer.c	write_basic_state	file	write_file(rebase_path_cdate_is_adate(), "%s", "")	1	1: rebase	-	-	
+sequencer.c	write_basic_state	file	write_file(rebase_path_ignore_date(), "%s", "")	1	1: rebase	-	-	
+sequencer.c	write_basic_state	file	write_file(rebase_path_reschedule_failed_exec(), "%s", "")	1	1: rebase	1: rebase-i-conflict	-	
+sequencer.c	write_basic_state	file	write_file(rebase_path_no_reschedule_failed_exec(), "%s", "")	1	5: file_places nul_lines pull	10: pull-rebase rebase-autostash rebase-conflict	-	
+sequencer.c	write_basic_state	file	write_file(rebase_path_trailer(), "%s", buf.buf)	1	1: rebase	-	-	
+sequencer.c	create_seq_dir	file	mkdir(git_path_seq_dir(), 0777)	1	3: cherry_pick revert untested	3: cherry-pick-conflict cherry-pick revert	-	
+sequencer.c	save_todo	file	hold_lock_file_for_update(&todo_lock, todo_path, 0)	1	7: cherry_pick file_places nul_lines	14: cherry-pick-conflict cherry-pick-continue cherry-pick	-	
+sequencer.c	save_todo	file	commit_lock_file(&todo_lock)	1	7: cherry_pick file_places nul_lines	14: cherry-pick-conflict cherry-pick-continue cherry-pick	-	
+sequencer.c	error_failed_squash	file	copy_file(r, rebase_path_message(), rebase_path_squash_msg(), 0666)	1	1: file_places	2: rebase-i-squash rebase-i	-	
+sequencer.c	error_failed_squash	file	unlink(git_path_merge_msg(r))	1	1: file_places	2: rebase-i-squash rebase-i	-	
+sequencer.c	error_failed_squash	file	copy_file(r, git_path_merge_msg(r), rebase_path_message(), 0666)	1	1: file_places	2: rebase-i-squash rebase-i	-	
+sequencer.c	__attribute__	file	hold_lock_file_for_update(&lock, filename, LOCK_REPORT_ON_ERROR)	1	2: file_places rebase	1: rebase-merges	-	
+sequencer.c	__attribute__	file	rollback_lock_file(&lock)	1	1: file_places	-	-	
+sequencer.c	__attribute__	file	rollback_lock_file(&lock)	2	-	1: rebase-merges	-	
+sequencer.c	__attribute__	file	commit_lock_file(&lock)	1	2: file_places rebase	1: rebase-merges	-	
+sequencer.c	do_reset	file	repo_hold_locked_index(r, &lock, LOCK_REPORT_ON_ERROR)	1	2: file_places rebase	1: rebase-merges	-	
+sequencer.c	do_reset	file	write_locked_index(r->index, &lock, COMMIT_LOCK)	1	2: file_places rebase	1: rebase-merges	-	
+sequencer.c	do_reset	file	rollback_lock_file(&lock)	1	1: rebase	1: rebase-merges	-	
+sequencer.c	do_merge	file	repo_hold_locked_index(r, &lock, LOCK_REPORT_ON_ERROR)	1	2: file_places rebase	1: rebase-merges	-	
+sequencer.c	do_merge	file	rollback_lock_file(&lock)	1	1: file_places	-	-	
+sequencer.c	do_merge	file	rollback_lock_file(&lock)	2	1: rebase	-	-	
+sequencer.c	do_merge	file	rollback_lock_file(&lock)	3	1: rebase	-	-	
+sequencer.c	do_merge	file	unlink(git_path_merge_msg(r))	1	1: file_places	1: rebase-merges	-	
+sequencer.c	do_merge	file	write_locked_index(r->index, &lock, COMMIT_LOCK)	1	2: file_places rebase	1: rebase-merges	-	
+sequencer.c	do_merge	file	rollback_lock_file(&lock)	4	2: file_places rebase	1: rebase-merges	-	
+sequencer.c	do_merge	file	rollback_lock_file(&lock)	5	2: file_places rebase	1: rebase-merges	-	
+sequencer.c	write_update_refs_state	file	unlink(path)	1	1: file_places	2: rebase-i-conflict rebase-i	-	
+sequencer.c	write_update_refs_state	file	safe_create_leading_directories(the_repository, path)	1	2: file_places rebase	-	-	
+sequencer.c	write_update_refs_state	file	hold_lock_file_for_update(&lock, path, 0)	1	2: file_places rebase	-	-	
+sequencer.c	write_update_refs_state	file	rollback_lock_file(&lock)	1	-	-	-	needs a fault: fdopen() of an open file must fail (no memory); compat/faults has no such fault
+sequencer.c	write_update_refs_state	file	commit_lock_file(&lock)	1	2: file_places rebase	-	-	
+sequencer.c	create_autostash_internal	file	repo_hold_locked_index(r, &lock_file, 0)	1	7: checkout file_places merge	2: merge-autostash rebase-autostash	-	
+sequencer.c	create_autostash_internal	file	rollback_lock_file(&lock_file)	1	7: checkout file_places merge	2: merge-autostash rebase-autostash	-	
+sequencer.c	create_autostash_internal	file	safe_create_leading_directories_const(the_repository, path)	1	4: file_places nul_lines rebase	1: rebase-autostash	-	
+sequencer.c	create_autostash_internal	file	write_file(path, "%s", oid_to_hex(&oid))	1	4: file_places nul_lines rebase	1: rebase-autostash	-	
+sequencer.c	apply_save_autostash	file	unlink(path)	1	4: file_places nul_lines rebase	1: rebase-autostash	-	
+sequencer.c	pick_commits	file	unlink(rebase_path_message())	1	7: cherry_pick file_places nul_lines	15: cherry-pick-conflict cherry-pick-continue cherry-pick	-	
+sequencer.c	pick_commits	file	unlink(rebase_path_stopped_sha())	1	7: cherry_pick file_places nul_lines	15: cherry-pick-conflict cherry-pick-continue cherry-pick	-	
+sequencer.c	pick_commits	file	unlink(rebase_path_amend())	1	7: cherry_pick file_places nul_lines	15: cherry-pick-conflict cherry-pick-continue cherry-pick	-	
+sequencer.c	pick_commits	file	unlink(rebase_path_patch())	1	7: cherry_pick file_places nul_lines	15: cherry-pick-conflict cherry-pick-continue cherry-pick	-	
+sequencer.c	pick_commits	file	unlink(git_path_merge_labels(r))	1	7: cherry_pick file_places nul_lines	15: cherry-pick-conflict cherry-pick-continue cherry-pick	-	
+sequencer.c	pick_commits	file	unlink(rebase_path_author_script())	1	5: file_places nul_lines pull	10: pull-rebase rebase-autostash rebase-conflict	-	
+sequencer.c	pick_commits	file	unlink(git_path_merge_head(r))	1	5: file_places nul_lines pull	10: pull-rebase rebase-autostash rebase-conflict	-	
+sequencer.c	commit_staged_changes	file	unlink(rebase_path_fixup_msg())	1	1: file_places	-	-	
+sequencer.c	commit_staged_changes	file	unlink(rebase_path_squash_msg())	1	1: file_places	-	-	
+sequencer.c	commit_staged_changes	file	unlink(rebase_path_current_fixups())	1	1: file_places	-	-	
+sequencer.c	commit_staged_changes	file	unlink(git_path_merge_msg(r))	1	2: file_places rebase	-	-	
+sequencer.c	commit_staged_changes	file	unlink(rebase_path_amend())	1	2: file_places rebase	1: rebase-continue	-	
+sequencer.c	commit_staged_changes	file	unlink(git_path_merge_head(r))	1	2: file_places rebase	1: rebase-continue	-	
+sequencer.c	commit_staged_changes	file	unlink(rebase_path_fixup_msg())	2	1: file_places	-	-	
+sequencer.c	commit_staged_changes	file	unlink(rebase_path_squash_msg())	2	1: file_places	-	-	
+sequencer.c	commit_staged_changes	file	unlink(rebase_path_current_fixups())	2	1: file_places	-	-	
+sequencer.c	sequencer_continue	file	unlink(rebase_path_dropped())	1	1: file_places	-	-	
+setup.c	copy_templates_1	file	safe_create_dir(repo, path->buf, 1)	1	17: add backfill checkout	-	5: t3903 t5801 t7063	
+setup.c	copy_templates_1	file	symlink(lnk.buf, path->buf)	1	1: file_places	-	-	
+setup.c	copy_templates_1	file	copy_file(repo, path->buf, template_path->buf, st_template.st_mode)	1	17: add backfill checkout	-	5: t3903 t5801 t7063	
+setup.c	create_default_files	file	adjust_shared_perm(repo, repo_get_git_dir(repo))	1	1: file_places	-	-	
+setup.c	create_default_files	file	unlink(path.buf)	1	17: add backfill checkout	8: alternates clone-local clone-worktree	6: t3903 t5801 t7063	
+setup.c	create_default_files	file	symlink("testing", path.buf)	1	17: add backfill checkout	8: alternates clone-local clone-worktree	6: t3903 t5801 t7063	
+setup.c	create_default_files	file	unlink(path.buf)	2	17: add backfill checkout	8: alternates clone-local clone-worktree	6: t3903 t5801 t7063	
+setup.c	create_object_database	file	safe_create_dir(repo, objects_dir.buf, 1)	1	17: add backfill checkout	8: alternates clone-local clone-worktree	6: t3903 t5801 t7063	
+setup.c	separate_git_dir	file	rename(src, git_dir)	1	1: file_places	-	-	
+setup.c	separate_git_dir	file	write_file(git_link, "gitdir: %s", git_dir)	1	5: clone file_places nul_lines	2: submodule-add submodule-update	3: t3903 t7400 t7450	
+setup.c	create_repository	file	safe_create_dir(repo, git_dir, 0)	1	17: add backfill checkout	8: alternates clone-local clone-worktree	6: t3903 t5801 t7063	
+shallow.c	commit_shallow_file	file	commit_lock_file(&lk->lock)	1	9: clone fetch file_places	-	2: t7400 githttp	
+shallow.c	rollback_shallow_file	file	rollback_lock_file(&lk->lock)	1	4: clone fetch file_places	-	1: githttp	
+shallow.c	setup_temporary_shallow	file	xmks_tempfile(path)	1	4: clone file_places receive_pack	-	-	
+shallow.c	setup_alternate_shallow	file	hold_lock_file_for_update(&shallow_lock->lock, git_path_shallow(the_repository), LOCK_DIE_ON_ERROR)	1	9: clone fetch file_places	-	2: t7400 githttp	
+shallow.c	prune_shallow	file	hold_lock_file_for_update(&shallow_lock.lock, git_path_shallow(the_repository), LOCK_DIE_ON_ERROR)	1	1: file_places	-	-	
+shallow.c	prune_shallow	file	unlink(git_path_shallow(the_repository))	1	1: file_places	-	-	
+submodule.c	submodule_move_head	file	unlink_or_warn(sb.buf)	1	2: file_places reset	-	-	
+submodule.c	relocate_single_git_dir_into_superproject	file	safe_create_leading_directories_const(the_repository, new_gitdir.buf)	1	1: submodule	-	1: t7400	
+symlinks.c	do_remove_scheduled_dirs	file	rmdir(removal.buf)	1	10: bisect_checkout checkout cherry_pick	-	2: t3903 t7063	
+symlinks.c	lstat_cache_aware_rmdir	file	rmdir(path)	1	46: add add_interactive add_patch	150: add-large add-split add	6: t3903 t5801 t7063	
+tempfile.c	remove_template_directory	file	rmdir(tempfile->directory)	1	-	-	-	reached, but the profile is only written at a normal end: case in file_places, the directory is gone after SIGTERM
+tempfile.c	remove_tempfiles	file	unlink(p->filename.buf)	1	1: credential_helpers	-	-	
+tempfile.c	remove_tempfiles	file	unlink_or_warn(p->filename.buf)	1	25: add add_interactive am	96: add-large add-split add	4: t7063 t7400 t7450	
+tempfile.c	repo_create_tempfile_mode	file	adjust_shared_perm(r, tempfile->filename.buf)	1	55: add add_interactive add_patch	150: add-large add-split add	6: t3903 t5801 t7063	
+tempfile.c	repo_create_tempfile_mode	file	delete_tempfile(&tempfile)	1	-	-	-	needs a fault: chmod() of a file that the process has just created must fail; compat/faults has no such fault
+tempfile.c	mks_tempfile_dt	file	rmdir(sb.buf)	1	1: file_places	-	-	
+tempfile.c	xmks_tempfile_m	file	mks_tempfile_m(full_template.buf, mode)	1	6: clone file_places gc	4: fsync-batch repack-cruft repack-midx-chain	1: t3903	
+tempfile.c	rename_tempfile	file	delete_tempfile(tempfile_p)	1	-	15: alternates clone commit-graph-chain	-	
+tempfile.c	rename_tempfile	file	rename(tempfile->filename.buf, path)	1	55: add add_interactive add_patch	150: add-large add-split add	6: t3903 t5801 t7063	
+tempfile.c	rename_tempfile	file	delete_tempfile(tempfile_p)	2	2: file_places packs	134: add-large add-split add	-	
+tempfile.c	delete_tempfile	file	unlink_or_warn(tempfile->filename.buf)	1	51: add add_interactive add_patch	150: add-large add-split add	6: t3903 t5801 t7063	
+trailer.c	trailer_create_in_place_tempfile	file	mks_tempfile_m(filename_template.buf, st.st_mode)	1	3: commit file_places tag	1: commit-signoff	-	
+trailer.c	write_file_in_place	file	rename_tempfile(&tempfile, path)	1	2: commit tag	1: commit-signoff	-	
+trailer.c	amend_file_with_trailers	file	write_file_in_place(path, &buf)	1	2: commit tag	1: commit-signoff	-	
+transport-helper.c	push_refs_with_export	file	rename(buf.buf, data->export_marks)	1	-	-	1: t5801	
+transport.c	transport_unlock_pack	file	unlink(transport->pack_lockfiles.items[i].string)	1	-	-	-	reached, but the profile is only written at a normal end: case in file_places, the .keep file is there before SIGTERM and gone after it
+transport.c	transport_unlock_pack	file	unlink_or_warn(transport->pack_lockfiles.items[i].string)	1	7: clone fetch file_places	2: clone-worktree index-pack	1: t7400	
+unix-socket.c	unix_stream_listen	file	unlink(path)	1	4: credential_helpers file_places scalar	-	-	
+unix-stream-server.c	unix_ss_create	file	hold_lock_file_for_update_timeout(&lock, path, 0, timeout_ms)	1	3: file_places scalar scalar_clone	-	-	
+unix-stream-server.c	unix_ss_create	file	rollback_lock_file(&lock)	1	-	-	-	no case: another server must start between the check of fsmonitor--daemon and this one
+unix-stream-server.c	unix_ss_create	file	rollback_lock_file(&lock)	2	1: file_places	-	-	
+unix-stream-server.c	unix_ss_create	file	rollback_lock_file(&lock)	3	2: scalar scalar_clone	-	-	
+unix-stream-server.c	unix_ss_free	file	unlink(server_socket->path_socket)	1	2: scalar scalar_clone	-	-	
+unpack-trees.c	check_updates	file	unlink_entry(ce, o->super_prefix)	1	15: add_interactive add_patch am	7: cherry-pick-abort merge-octopus rebase-apply	3: t3903 t7063 t7400	
+worktree.c	write_worktree_linking_files	file	write_file(gitdir, "%s/.git", relative_path(path.buf, repo_path.buf,&tmp))	1	1: worktree	-	-	
+worktree.c	write_worktree_linking_files	file	write_file(dotgit, "gitdir: %s", relative_path(repo_path.buf, path.buf,&tmp))	1	1: worktree	-	-	
+worktree.c	write_worktree_linking_files	file	write_file(gitdir, "%s/.git", path.buf)	1	6: file_places gc nul_lines	3: worktree-move worktree-repair worktree	-	
+worktree.c	write_worktree_linking_files	file	write_file(dotgit, "gitdir: %s", repo_path.buf)	1	6: file_places gc nul_lines	3: worktree-move worktree-repair worktree	-	
+wrapper.c	fopen_for_writing	file	unlink(path)	1	1: file_places	-	-	
+wrapper.c	git_mkdstemps_mode	file	mkdir(pattern, mode)	1	-	-	-	not on this system: only for one without mkdtemp()
+wrapper.c	fsync_loop	file	fsync(fd)	1	19: bundle clone commit	150: add-large add-split add	2: t3903 githttp	
+wrapper.c	git_fsync	file	fsync_loop(fd)	1	19: bundle clone commit	150: add-large add-split add	2: t3903 githttp	
+wrapper.c	git_fsync	file	fsync_no_flush(fd)	1	-	-	-	not on this system: not compiled on macOS; not measured on Linux
+wrapper.c	git_fsync	file	fsync_loop(fd)	2	-	-	-	not on this system: not compiled on macOS, which calls fcntl(F_FULLFSYNC); not measured on Linux
+wrapper.c	unlink_or_msg	file	unlink(file)	1	34: add_interactive add_patch am	150: add-large add-split add	6: t3903 t5801 t7063	
+wrapper.c	unlink_or_warn	file	unlink(file)	1	52: add add_interactive add_patch	150: add-large add-split add	6: t3903 t5801 t7063	
+wrapper.c	rmdir_or_warn	file	rmdir(file)	1	9: add_patch apply apply_sha256	-	1: t7400	
+wrapper.c	write_file	file	write_file_buf(path, sb.buf, sb.len)	1	25: am backfill bisect	34: alternates am-3way-conflict am-hg	4: t3903 t5801 t7400	
+write-or-die.c	maybe_fsync	file	git_fsync(fd, FSYNC_WRITEOUT_ONLY)	1	19: bundle clone commit	150: add-large add-split add	2: t3903 githttp	
+write-or-die.c	maybe_fsync	file	git_fsync(fd, FSYNC_HARDWARE_FLUSH)	1	1: packs	22: add-large clone-worktree commit-graph-chain	1: t3903	
+write-or-die.c	fsync_or_die	file	maybe_fsync(fd)	1	19: bundle clone commit	150: add-large add-split add	5: t3903 t5801 t7400	
+write-or-die.c	fsync_component	file	maybe_fsync(fd)	1	-	1: fsync	-	
+write-or-die.c	fsync_component_or_die	file	fsync_or_die(fd, msg)	1	19: bundle clone commit	150: add-large add-split add	4: t5801 t7400 t7450	
+wt-status.c	require_clean_work_tree	file	repo_hold_locked_index(r, &lock_file, 0)	1	6: file_places nul_lines pull	11: pull-rebase rebase-apply rebase-autostash	-	
+wt-status.c	require_clean_work_tree	file	rollback_lock_file(&lock_file)	1	6: file_places nul_lines pull	11: pull-rebase rebase-apply rebase-autostash	-	

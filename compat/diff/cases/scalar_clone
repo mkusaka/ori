@@ -25,3 +25,5 @@ U=file://$PWD/source; scalar clone $U cl 2>/dev/null; cd cl/src && git sparse-ch
 scalar clone file:///nonexistent/x new; ls -a new; r=$?; sh ./end; exit $r
 scalar clone --no-src file:///nonexistent/x new; cat new/.git/config; r=$?; sh ./end; exit $r
 scalar clone -b b --no-tags file:///nonexistent/x new; cat new/src/.git/config; r=$?; sh ./end; exit $r
+# With the daemon.
+git config --global --unset-all hook.listen.event; sh ./daemon cl/src clone file://$PWD/source cl

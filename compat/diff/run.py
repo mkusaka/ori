@@ -25,6 +25,12 @@ A line with several commands runs once more to see the status of each program un
 is in the line; its own status is only that of the last one. The status of a program that is ended by
 SIGPIPE counts as 0, because that depends on the time. --only-statuses compares nothing else.
 
+A line that prints NO_EVENTS had a daemon that macOS gave no events. That is unexpected, also with both. Only the
+lines that ../events.tsv lists run again, alone, if they differ and fseventsd started meanwhile: ../events.py has the
+rule. If that happens each time they are counted as not run. DIR/results.jsonl has the start times of fseventsd
+before and after each line, and what differed in the runs that were repeated; DIR/events.jsonl has what the log
+of the system says about the time of each failure of a listed line.
+
 Processes that a line leaves in the background may still change files: they are waited for. It is
 unexpected if one is there after BACKGROUND seconds, also with both, and an error in a setup.
 
@@ -46,14 +52,16 @@ out, but not what the commands do that it starts. If the line or the setup limit
 (ulimit -f), which holds for traces, too, these are written to pipes. A trace that cannot be
 read is unexpected, also for a known difference.
 """
-import argparse, collections, concurrent.futures as cf, contextlib, ctypes, errno, fcntl, hashlib, json, os, re, select, shlex, shutil, signal, stat, struct, subprocess, sys, tempfile
+import argparse, collections, concurrent.futures as cf, contextlib, ctypes, errno, fcntl, hashlib, hmac, json, os, re, select, shlex, shutil, signal, stat, struct, subprocess, sys, tempfile
 import threading, time
 from pathlib import Path
 
-sys.path.append(str(Path(__file__).resolve().parents[1]))
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.dont_write_bytecode = True
+import events
 from patterns import accepting
 
-HERE = Path(__file__).resolve().parent
 WORK = Path(os.environ.get("ORI_WORK", HERE.parents[1] / ".work"))
 # The same dates everywhere: objects and reflogs must be identical.
 ENV = {
@@ -414,10 +422,37 @@ def separate(events, directory):
         (directory / str(number)).write_bytes(text)
 
 
-def clean(value, prefix, root):
-    """Without what is another name or number in every run."""
-    value = str(value).replace(str(prefix), "<prefix>").replace(str(root), "<root>")
-    value = re.sub(r"(\.git_(?:signing_buffer|vtag|cron_edit)_tmp|/schedule_[a-z]+_)[A-Za-z0-9]{6}\b", r"\1XXXXXX", value)
+SID = r"\d{8}T\d{6}\.\d{6}Z-(H[0-9a-f]{8}|Localhost)-P[0-9a-f]{8}"
+NONCE = accepting(r"(?<=\bGIT_PUSH_CERT_NONCE=)(\d+)-([0-9a-f]{40}|[0-9a-f]{64})\b")
+
+
+def nonces(line, directories):
+    """The line of a trace without the time of a nonce, if that has the hash that the time demands:
+    HMAC of the seed, with "<directory>:<time>" as the key."""
+    def check(nonce):
+        repo = re.search(r"\bGIT_QUARANTINE_PATH=(\S+?)/objects/", line)
+        config = Path(repo[1], "config").read_text() if repo else ""
+        seeds = re.findall(r"^\s*certNonceSeed = (\S+)$", config, re.M | re.I)
+        algo = "sha1" if len(nonce[2]) == 40 else "sha256"
+        for directory in directories:
+            if seeds and hmac.new(f"{directory}:{nonce[1]}".encode(), seeds[-1].encode(), algo).hexdigest() == nonce[2]:
+                return f"<time>-<{algo} for {directory}>"
+        return f"<time>-{nonce[2]} (wrong)"
+    return NONCE.sub(check, line)
+
+
+# Those of mkstemps() and of File::Temp in git-send-email, with the text before them.
+RANDOM = accepting(r"(\.git_(?:signing_buffer|signing_key|vtag|cron_edit)_tmp|/schedule_[a-z]+_|/sharedindex_)([A-Za-z0-9]{6})\b"
+                   r"|(\.gitsendemail\.header\.)(\w{6})\b|((?<='format-patch', '-o', ')[^']*/)(\w{10})(?=')", re.A)
+
+
+def clean(value, prefix, root, names=None):
+    """Without what is another name or number in every run. `names` gets the random names."""
+    # Upstream runs in its build directory, where the programs are not in a directory of their own.
+    value = str(value).replace(f"{prefix}/libexec/git-core/", "<prefix>/").replace(str(prefix), "<prefix>").replace(str(root), "<root>")
+    if names is not None:
+        names.update(name[name.lastindex] for name in RANDOM.finditer(value))
+    value = RANDOM.sub(lambda name: name[name.lastindex - 1] + "X" * len(name[name.lastindex]), value)
     value = re.sub(r"((?:tmp|ref-tips|merge_file|shallow|git-blob|git-difftool)[\w.-]*[-_.])[A-Za-z0-9]{6}\b", r"\1XXXXXX", value)
     return re.sub(r"\b\d{3,}\b", "N", value)
 
@@ -476,9 +511,14 @@ def statuses(bin_dir, line, variables, root, cases, before):
 
 
 def processes(trace, prefix, root):
-    """What was traced, for each process with the commands that it starts in order.
-    Raises ValueError if that cannot be read."""
-    found = collections.Counter()
+    """What was traced, for each process with the commands that it starts in order, and
+    what stands for the session IDs. Raises ValueError if that cannot be read."""
+    found, sids, names, directories = collections.Counter(), {}, set(), set()
+    raw = []
+
+    def cleaned(value):
+        raw.append(str(value))
+        return clean(value, prefix, root, names)
 
     scripted = False
     for path in (trace / "events").iterdir():
@@ -489,7 +529,10 @@ def processes(trace, prefix, root):
                 name = [os.path.basename(e["argv"][0]), *e["argv"][1:]]
             elif e["event"] in ("child_start", "exec"):
                 scripted |= any(SCRIPTS.fullmatch(os.path.basename(word)) for word in e["argv"])
-                lines.append(clean([e.get(k) for k in ("event", "child_class", "hook_name", "cd", "use_shell", "exe", "argv")], prefix, root))
+                lines.append(cleaned([e.get(k) for k in ("event", "child_class", "hook_name", "cd", "use_shell", "exe", "argv")]))
+            elif e["event"] == "error":
+                # Nobody sees those of a daemon.
+                lines.append(f"error {cleaned(e.get('msg'))}")
             elif e["event"] == "child_exit":
                 lines.append(f"child_exit {e['code']}")
             elif e["event"] in ("exit", "signal"):
@@ -498,6 +541,11 @@ def processes(trace, prefix, root):
                 lines.append(f"fsync {e['name']} {e['count']}")
         if name is None:
             raise ValueError(f"no start of a process in a trace of {path.stat().st_size} bytes")
+        if re.fullmatch(f"{SID}(/{SID})*", e["sid"]):
+            hosts = "/".join(host[1] for host in re.finditer(SID, e["sid"]))
+            sids[e["sid"]] = f"<sid {hosts} of {clean(name, prefix, root)}>"
+        if "receive-pack" in name:
+            directories.add(name[-1])
         words = list(name)
         command = words.pop(0)
         while words and words[0].startswith("-"):
@@ -505,15 +553,19 @@ def processes(trace, prefix, root):
         if SCRIPTS.fullmatch(command) or words[:1] == ["submodule"]:
             scripted = True
         else:
-            found[clean(name, prefix, root) + "".join("\n      " + l for l in lines)] += 1
+            found[cleaned(name) + "".join("\n      " + l for l in lines)] += 1
     if scripted:
         # git-sh-setup and git-sh-i18n
-        return collections.Counter({p: n for p, n in found.items() if not SETUP.match(p)})
+        return collections.Counter({p: n for p, n in found.items() if not SETUP.match(p)}), sids
     if (trace / "commands").exists():
         for line in (trace / "commands").read_text(errors="replace").splitlines():
             if line.startswith("trace: run_command:"):
-                found[clean(line, prefix, root)] += 1
-    return found
+                found[cleaned(nonces(line, directories))] += 1
+    for name in names:
+        # The same in all places, and another one where it was.
+        places = sorted(clean(text, prefix, root) for text in raw if name in text)
+        found["a random name in" + "".join("\n      " + place for place in places)] += 1
+    return found, sids
 
 
 def prepare(upstream, setup, variables, root, cases):
@@ -536,6 +588,7 @@ def prepare(upstream, setup, variables, root, cases):
     return before
 
 
+NO_EVENTS = b"=no file events\n"
 EXHAUSTED = b"Resource temporarily unavailable"
 WAITS = 10, 30, 60, 120
 
@@ -567,7 +620,9 @@ def run_once(bin_dir, line, variables, root, cases, before, together=False, trac
         else:
             (trace / "events").mkdir()
         variables = {**variables, "GIT_TRACE2_EVENT": str(trace / "events"), "GIT_TRACE2_EVENT_NESTING": "1",
-                     "GIT_TRACE": str(trace / "commands"), "GIT_TRACE_BARE": "1"}
+                     "GIT_TRACE": str(trace / "commands"), "GIT_TRACE_BARE": "1",
+                     # bin-wrappers/git sets it, which saves git-mergetool--lib a process.
+                     "MERGE_TOOLS_DIR": str(bin_dir.parent / "libexec/git-core/mergetools")}
     # From a file, as the clock of the file system may be behind the other one.
     clock = root.with_name("clock")
     clock.touch()
@@ -584,7 +639,11 @@ def run_once(bin_dir, line, variables, root, cases, before, together=False, trac
         (trace / "commands").write_bytes(commands)
     if traced:
         try:
-            result["processes"] = processes(trace, bin_dir.parent, root)
+            result["processes"], sids = processes(trace, bin_dir.parent, root)
+            # GIT_TRACE2_PARENT_SID, for hooks that print their environment. The longest first, as they start with those of their parents.
+            for sid in sorted(sids, key=len, reverse=True):
+                for name in ("stdout", "stderr"):
+                    result[name] = result[name] and result[name].replace(sid.encode(), sids[sid].encode())
         except ValueError as e:
             result["trace"] = str(e)
     shutil.rmtree(trace, ignore_errors=True)
@@ -651,6 +710,7 @@ def main():
             sys.exit(f"{path}/git is not a build of 2.98.0: {version!r}")
     # Both read upstream's translations; they only matter with another locale than C.
     ENV["GIT_TEXTDOMAINDIR"] = str(args.upstream / "po/build/locale")
+    watching = {tuple(x.split("\t", 1)) for x in events.watching("case")}
     names = args.cases or sorted(p.name for p in args.dir.iterdir() if not p.suffix)
     jobs = []
     for name in names:
@@ -661,6 +721,8 @@ def main():
         lines = (args.dir / name).read_text().splitlines()
         jobs += [(name, setup, line, variant) for variant in variants for line in lines
                  if line and not line.startswith("#")]
+        if stale := {x for x in watching if x[0] == name} - {(name, line) for line in lines}:
+            sys.exit(f"{events.LIST} has a line that is not in {args.dir / name}: {stale.pop()[1]}")
     if args.only_statuses:
         jobs = [j for j in jobs if observable(j[2])]
 
@@ -692,6 +754,13 @@ def main():
         return found
 
     def compare(job):
+        """The result of the last run, what differed in those before it, and all start times of fseventsd."""
+        runs, lost = events.attempts(lambda: compare_once(job), (job[0], job[2]) in watching, lambda result: bool(result[3]),
+                                     f"{job[0]} {job[3]}: {job[2]}")
+        *same, result = runs[-1][0]
+        return *same, events.LOST if lost else result, [run[3] for run, _ in runs[:-1]], [times for _, times in runs]
+
+    def compare_once(job):
         try:
             return compare_line(job)
         except OSError as e:
@@ -746,6 +815,9 @@ def main():
             if side["trace"]:
                 report.append(f"  trace {sign} cannot be read: {side['trace']}")
                 record = None
+        if silent := [side for side, x in (("upstream", up), ("ori", ori)) if NO_EVENTS in x["stdout"]]:
+            report.append(f"  macOS gave no events to the daemon of {' and '.join(silent)}")
+            record = None
         if report and record is None and args.again:
             varies = sum(bool(differences(up, observe(upstream_bin, "together" in up))) for _ in range(args.again))
             report.append(f"  upstream differs from itself in {varies} of {args.again} runs")
@@ -753,7 +825,8 @@ def main():
             report.append(f"  with both a process still runs after {BACKGROUND} s")
         if waits and "timeout" not in (up["status"], ori["status"]):
             report.append("  it ends with both")
-        return name, variant, line, report, record, up["status"] == ori["status"] == "timeout"
+        return name, variant, line, report, record, (
+            "both wait" if up["status"] == ori["status"] == "timeout" else "equal")
 
     done, results = {}, None
     if args.results:
@@ -772,18 +845,28 @@ def main():
     differ = sum(x["result"] == "unexpected" for x in done.values())
     known = sum(x["result"] == "known" for x in done.values())
     waiting = sum(x["result"] == "both wait" for x in done.values())
+    lost = sum(x["result"] == events.LOST for x in done.values())
     total = len(done) + len(jobs)
 
-    def write(name, variant, line, result, report=()):
+    def write(name, variant, line, result, times, repeated, report=()):
         if results:
-            results.write(json.dumps({"case": name, "variant": variant, "line": line, "result": result, "report": list(report)}) + "\n")
+            results.write(json.dumps({"case": name, "variant": variant, "line": line, "result": result, "report": list(report),
+                                      "fseventsd": times, **({"repeated": repeated} if repeated else {})}) + "\n")
             results.flush()
 
     recorded = {}
     thread = threading.local()
     with scratch_directory() as scratch, cf.ThreadPoolExecutor(args.jobs) as pool:
         scratch = Path(scratch).resolve()
-        for name, variant, line, report, record, both_wait in pool.map(compare, jobs):
+        for name, variant, line, report, record, result, repeated, times in pool.map(compare, jobs):
+            title = f"{' '.join([name, *variant.split()])}: {line}"
+            if repeated:
+                print(title, *(f"  run {n}: fseventsd started {before or '-'}, then {after or '-'}" for n, (before, after) in enumerate(times, 1)),
+                      f"  {events.LOST if result == events.LOST else f'run again {len(repeated)} times'}", sep="\n", flush=True)
+            if result == events.LOST:
+                lost += 1
+                write(name, variant, line, result, times, repeated, report)
+                continue
             if record:
                 key = " ".join([line.removeprefix("known:").strip(), *variant.split()])
                 if report:
@@ -791,16 +874,17 @@ def main():
                 expected = known_differences(args.dir, name)[0].get(key)
                 if report and (args.record_known or record == expected):
                     known += 1
-                    write(name, variant, line, "known")
+                    write(name, variant, line, "known", times, repeated)
                     continue
                 report = [f"  expected: {json.dumps(expected)}", f"  found:    {json.dumps(record)}"]
-            waiting += both_wait and not report
-            write(name, variant, line, "unexpected" if report else "both wait" if both_wait else "equal", report)
+            waiting += result == "both wait" and not report
+            write(name, variant, line, "unexpected" if report else result, times, repeated, report)
             if report:
                 differ += 1
-                print(f"{' '.join([name, *variant.split()])}: {line}", *(report if args.v else []), sep="\n", flush=True)
+                print(title, *(report if args.v else []), sep="\n", flush=True)
                 if record:
                     print("  not the difference in the .known file")
+    events.write(args.results and args.results / "events.jsonl")
     if args.record_known:
         for name, records in recorded.items():
             path = args.dir / f"{name}.known"
@@ -811,9 +895,10 @@ def main():
                 path.unlink(missing_ok=True)
             if records:
                 path.write_text(json.dumps(records, indent=1) + "\n")
-    print(f"{total} cases: {total - differ - known - waiting} equal, {known} known differences, {differ} unexpected"
-          + (f", {waiting} where both wait without end" if waiting else ""))
-    sys.exit(differ != 0)
+    print(f"{total} cases: {total - differ - known - waiting - lost} equal, {known} known differences, {differ} unexpected"
+          + (f", {waiting} where both wait without end" if waiting else "")
+          + (f", {lost} {events.LOST}" if lost else ""))
+    sys.exit(differ != 0 or lost != 0)
 
 
 if __name__ == "__main__":

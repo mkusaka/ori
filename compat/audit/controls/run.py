@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Negative controls: shows which mistakes of an implementation the harnesses find.
 
-usage: run.py [--upstream DIR] [--jobs N] [diff] [report] [suite]
+usage: run.py [--upstream DIR] [--jobs N] [diff] [report] [suite] [events]
 
 diff    Upstream's git with one mistake (mistake.py) is the subject of compat/diff/run.py. Without a
         mistake there must be no finding. GAPS stay unnoticed.
 report  compat/harness/report.py gets made-up results with one defect each.
 suite   compat/harness/run.py runs a script of the test suite with a git that makes a mistake.
+events  compat/diff/run.py and compat/harness/run.py get made-up start times of fseventsd, and tests that fail a number
+        of times: which run again, and what the result is.
 
 compat/interop/self_test.py --controls and compat/faults/run.py --controls do the same for those.
 """
-import argparse, concurrent.futures as cf, contextlib, io, json, os, re, shlex, subprocess, sys, tempfile
+import argparse, concurrent.futures as cf, contextlib, importlib.util, io, json, os, re, shlex, subprocess, sys, tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -22,13 +24,15 @@ GAPS = {
     "known difference: as recorded": "equal to the record",
     "keybox: other times": "times of the clock, which GnuPG writes",
 }
-MISTAKES = sorted(set(re.findall(r'name == "([^"]+)"', (HERE / "mistake.py").read_text())))
+TEXT = (HERE / "mistake.py").read_text()
+TRACE = set(re.findall(r'^    "([^"]+)": \(', TEXT, re.M))  # what is changed in the trace alone
+MISTAKES = sorted(set(re.findall(r'name == "([^"]+)"', TEXT))) + sorted(TRACE)
 
 
 def program(directory, git, mistake):
     """A directory like that of an installation, whose git makes a mistake."""
     (directory / "bin").mkdir(parents=True)
-    run = [sys.executable, "-I", str(HERE / "mistake.py"), mistake, str(git)] if mistake else [str(git)]
+    run = [sys.executable, "-I", str(HERE / "mistake.py"), mistake, str(directory / "failed"), str(git)] if mistake else [str(git)]
     wrapper = directory / "bin/git"
     wrapper.write_text(f'#!/bin/sh\nexec {shlex.join(run)} "$@"\n')
     wrapper.chmod(0o755)
@@ -49,6 +53,8 @@ def diff(args, scratch):
                               env={**os.environ, "ORI_WORK": str(WORK)})
         if not re.search(r"^\d+ cases: ", done.stdout, re.M):
             return job, None, f"no result, exit {done.returncode}: {done.stdout}{done.stderr}"
+        if (failed := directory / "failed").exists():
+            return job, None, f"mistake.py failed: {failed.read_text()}"
         return job, done.returncode != 0, done.stdout
 
     with cf.ThreadPoolExecutor(args.jobs) as pool:
@@ -56,7 +62,9 @@ def diff(args, scratch):
         for (mistake, trace), found, text in pool.map(one, [(None, False), (None, True), *((m, m in traced) for m in MISTAKES)]):
             expected = mistake is not None and mistake not in GAPS
             where = ", ".join(dict.fromkeys("".join(m) for m in re.findall(r"^  (status|stdout|stderr|file .*|sizes in .*|stdout and stderr in one pipe|a process left behind|status of a command):$|^  (process|trace) [-+] |^  (files that change while the runner reads)", text, re.M)))
-            yield found == expected, f"diff: {mistake or 'no mistake'}{' with --processes' if trace and not mistake else ''}", (
+            # What only the trace says must be found there.
+            right = found == expected and (mistake not in TRACE or where == "process")
+            yield right, f"diff: {mistake or 'no mistake'}{' with --processes' if trace and not mistake else ''}", (
                 f"found in {where or 'the known difference'}" if found else text if found is None else GAPS.get(mistake, "nothing found"))
     # The shell would report the same error with both programs.
     done = subprocess.run([sys.executable, str(COMPAT / "diff/run.py"), "--upstream", args.upstream, "--ori", program(scratch / "unreadable", git, None),
@@ -101,6 +109,7 @@ def report(args, scratch):
         "a test that upstream skips fails": ({**record, "tests": tests("pass", "pass", "pass", "known-breakage", "fail")}, True),
         "something is not ported": ({**record, "tests": unported}, True),
         "not ported after the last test": ({**record, "unported": ["x"]}, True),
+        "a new start of fseventsd in each run": ({**record, "events_lost": True}, True),
         "a test that upstream does not have": ({**record, "tests": [*right, {"n": 6, "title": "new", "status": "fail"}]}, True),
     }
     recorded = {
@@ -149,6 +158,76 @@ def suite(args, scratch):
             done.stdout.strip().splitlines() or [done.stderr])[-1]
 
 
+def events(args, scratch):
+    def load(name, path):
+        spec = importlib.util.spec_from_file_location(name, COMPAT / path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    runners = {"diff": load("diff_run", "diff/run.py"), "suite": load("harness_run", "harness/run.py")}
+    shared = runners["diff"].events
+    assert shared is runners["suite"].events
+
+    def main_of(module, *argv):
+        sys.argv, text = ["run.py", *map(str, argv)], io.StringIO()
+        with contextlib.redirect_stdout(text):
+            try:
+                module.main()
+            except SystemExit as e:
+                return e.code or 0, text.getvalue()
+        return 0, text.getvalue()
+
+    # Whether the test is in the list, how often it fails, in which of its runs fseventsd starts, and then:
+    # the result and the number of runs.
+    cases = {
+        "fails with a new start, then passes": (True, 1, [True, False], "good", 2),
+        "fails with a new start, then without one": (True, 9, [True, False], "bad", 2),
+        "fails without a new start": (True, 1, [False], "bad", 1),
+        "not in the list, fails with a new start": (False, 1, [True], "bad", 1),
+        "passes with a new start": (True, 0, [True], "good", 1),
+        "fails with a new start four times": (True, 9, [True] * 4, "lost", 4),
+    }
+    for number, (title, (listed, fails, starts, expected, runs)) in enumerate(cases.items()):
+        for kind, module in runners.items():
+            place = scratch / f"events{number}{kind}"
+            (place / "cases").mkdir(parents=True)
+            line, counter, git = "git hash-object -t blob /dev/null", place / "count", args.upstream / "bin-wrappers/git"
+            count = f'n=$(($(cat {shlex.quote(str(counter))} 2>/dev/null || echo 0) + 1)); echo $n >{shlex.quote(str(counter))}\n'
+            shared.LIST = place / "list"
+            shared.LIST.write_text(f"case\twatch\t{line}\nscript\tt0001-watch.sh\n" if listed else "")
+            calls = iter([x for n, start in enumerate(starts) for x in (f"{n}", f"{n + start}")])
+            shared.started = lambda: next(calls)
+            shared.log = lambda begin, end: [(begin, "git[1]", "ERROR"), (end, "launchd[1]", "Successfully spawned fseventsd[2]")]
+            explained = place / ("results" if kind == "diff" else "runs/upstream/sha1-files") / "events.jsonl"
+            if kind == "diff":
+                (place / "cases/watch").write_text(f"{line}\n")
+                wrapper = program(place / "ori", git, None) / "bin/git"
+                wrapper.write_text(f'#!/bin/sh\nif test "$1" = hash-object; then {count}test $n -gt {fails} || {{ echo wrong; exit; }}; fi\n'
+                                   f'exec {shlex.quote(str(git))} "$@"\n')
+                status, text = main_of(module, "--upstream", args.upstream, "--ori", place / "ori", "--dir", place / "cases",
+                                       "--jobs", 1, "--results", place / "results")
+                record = json.loads((place / "results/results.jsonl").read_text())
+                found = {"equal": "good", "unexpected": "bad", shared.LOST: "lost"}[record["result"]]
+                times, right = record["fseventsd"], len(record.get("repeated", [])) == runs - 1
+            else:
+                module.WORK, module.UP = place, place / "upstream"
+                (place / "upstream/t").mkdir(parents=True)
+                (place / "upstream/git").touch()
+                (place / "upstream/t/t0001-watch.sh").write_text(
+                    f'{count}test $n -gt {fails} || {{ echo "not ok 1 - x"; echo 1..1; exit 1; }}\necho "ok 1 - x"; echo 1..1\n')
+                status, text = main_of(module, "--impl", "upstream", "--jobs", 1)
+                record = json.loads((place / "runs/upstream/sha1-files/results.jsonl").read_text())
+                found = "lost" if record.get("events_lost") else "bad" if module.failed(record) else "good"
+                times = [x["fseventsd"] for x in [*record.get("repeated", []), record]]
+                right = len(list((place / "runs/upstream/sha1-files/tap").iterdir())) == runs
+            right = right and next(calls, None) is None and int(counter.read_text()) == len(times) == runs
+            right = right and [before != after for before, after in times] == starts and (kind != "diff" or bool(status) == (expected != "good"))
+            count = len(explained.read_text().splitlines()) if explained.exists() else 0
+            right = right and count == (min(fails, runs) if listed else 0)
+            yield found == expected and right, f"events: {kind}: {title}", f"{found} after {len(times)} runs, exit {status}"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--upstream", default=WORK / "upstream", type=Path)
@@ -157,9 +236,9 @@ def main():
     args = ap.parse_args()
     args.upstream = args.upstream.resolve()
     bad = 0
-    for name in args.parts or ["diff", "report", "suite"]:
+    for name in args.parts or ["diff", "report", "suite", "events"]:
         with tempfile.TemporaryDirectory(prefix="ori-controls-") as scratch:
-            for good, title, detail in {"diff": diff, "report": report, "suite": suite}[name](args, Path(scratch).resolve()):
+            for good, title, detail in {"diff": diff, "report": report, "suite": suite, "events": events}[name](args, Path(scratch).resolve()):
                 bad += not good
                 print(f"{'ok' if good else 'WRONG'}\t{title}\t{detail}", flush=True)
     print(f"{bad} wrong" if bad else "all as expected")
