@@ -221,8 +221,10 @@ def parse_index(data, worktrees, shared):
     r = Reader(data[:-rawsz], 4)
     version, count = r.number(4), r.number(4)
     out, name = [f"index version {version} entries {count} hash {end}"], b""
+    starts = []
     for _ in range(count):
         start = r.position
+        starts.append(start)
         fields = struct.unpack(">10I", r.take(40))
         ctime, ctime_ns, mtime, mtime_ns, dev, ino, mode, uid, gid, size = fields
         oid, flags = r.take(rawsz).hex(), r.number(2)
@@ -244,8 +246,14 @@ def parse_index(data, worktrees, shared):
             break
         out.append(f"{mode:06o} {oid} {flags >> 12 & 3} {show(name)}\tstat {state} size {size} "
                    f"valid {flags >> 15} extended {flags >> 14 & 1} flags {extended:04x} length {flags & 0xfff}")
+    entries_end, headers = r.position, b""
     while r:
         kind, body = r.take(4), Reader(r.take(r.number(4)))
+        if kind == b"EOIE":
+            offset, checksum = body.number(4), body.rest()
+            out.append(f"EOIE offset {'valid' if offset == entries_end else 'WRONG'} "
+                       f"hash {'valid' if checksum == algorithm(rawsz)(headers).digest() else 'WRONG'}")
+        headers += kind + len(body.data).to_bytes(4, "big")
         if kind == b"TREE":
             body, lines, node = index_tree(body.data)
             node.rawsz = rawsz
@@ -268,9 +276,13 @@ def parse_index(data, worktrees, shared):
             body.number(4)
             shown = "<time>" if v == 1 else "<token>" if token else ""
             out.append(f"fsmonitor version {v} token {shown} dirty {sorted(ewah(body))}")
-        elif kind in (b"EOIE", b"IEOT"):
-            out.append(kind.decode())
-        else:
+        elif kind == b"IEOT":
+            ieot, blocks = body.number(4), []
+            while body:
+                offset, number = body.number(4), body.number(4)
+                blocks.append(f"{number} at {starts.index(offset) if offset in starts else 'WRONG'}")
+            out.append(f"IEOT version {ieot} entries {', '.join(blocks)}")
+        elif kind != b"EOIE":
             out.append(f"{show(kind)} {body.rest().hex()}")
     return "\n".join(out)
 

@@ -239,11 +239,10 @@ def run_script(script, base, lane, timeout):
             break
     # Later than all files of these runs: git gc removes what is older than now.
     begin = int(time.time()) + 5 * timeout
-    for clock in compare.SAME if compare.is_open(compare.differences(out)) else ():
+    # Both pairs also for what is only not repeated: rules for threads need them.
+    for clock in compare.SAME if any(d[-1] in compare.UNEXPLAINED for d in compare.differences(out)) else ():
         for prefix in "upstream", "ori":
             run_one(script, base / "programs" / prefix, lane, directory, out / (prefix + clock), timeout, "same", begin=begin)
-        if not compare.is_open(compare.differences(out)):
-            break
     known = set()
     for clocks in compare.CLOCK[:2], compare.CLOCK[2:]:
         # These runs are also further ones for the tests in which the clock is not forced.
