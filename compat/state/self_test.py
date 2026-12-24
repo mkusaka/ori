@@ -1179,6 +1179,11 @@ def rules(_):
     bug = ["START", "init handshake complete", "IN: clean a 57 [OK] -- OUT: 57 . [OK]", "STOP"]
     ed = "0b968294884af115eb5a1b941b3dabd48470c3bb"
     packed3 = [[f"{oid} commit 217", f"{oid} tree 69", f"{oid} blob 6"] for oid in (H, G)]
+    count, always = "echo . >>count; sed s/^/clean:/", 'test-tool rot13-filter --always-delay --log="/r/trash directory.t2082-x/delayed.log" clean smudge delay'
+    cleaned = ["START", "init handshake complete", *(f"IN: clean {name}.d 5 [OK] -- OUT: 5 . [OK]" for name in "WX"), "STOP"]
+    hello = "100644 ce013625030ba8dba906f756967f9e9ca394464a 0 hello\tstat {} size 6 valid 0 extended 0 flags 0000 length 5".format
+    place = "/r/trash directory.t6500-x/expired/pack"
+    expired = f"git -C cruft--max-size gc --cruft --expire-to={place} > git repack -d --expire-to={place} > git pack-objects --local {place} --cruft --non-empty"
     delay = "test-tool rot13-filter --log=bug.log clean smudge delay"
     packed = [f"{H} commit 200 130 12", f"{G} blob   7 16 142", "non delta: 2 objects", "x.pack: ok", f"objects/pack/pack-{H}.pack: ok"]
     deepest = "tree /deep/deeper1/deepest "
@@ -1207,6 +1212,15 @@ def rules(_):
                                         ("t0001-x", "git --man-path", "share/man"))),
         ("t0021-x", "stdout", "git commit -m one", [" 9 files changed, 8 insertions(+)"], [" 9 files changed, 9 insertions(+)"],
          [([" 9 files changed, 7 insertions(+)"],), ([],), ([" 8 files changed, 9 insertions(+)"],), ([" 9 files changed, 9 insertions(+)", "x"],), ("where", "git commit -m two"), ("t0022-x",)]),
+        ("t0021-x:16", "stdout", "git commit -m one", [" 9 files changed, 39 insertions(+)"], [" 9 files changed, 9 insertions(+)"],
+         [([" 9 files changed, 11 insertions(+)"],), ([" 9 files changed, 37 insertions(+)"],), ([" 9 files changed, 9 insertions(+)", "x"],), ("t0021-x:17",), ("where", "git commit -m two")]),
+        ("t0021-x:16", "started", f"git commit -m two > sh -c {' '.join([count] * 2)}", ["started"], ["-"],
+         [("t0021-x:15",), ("where", f"git add -- file > sh -c {' '.join([count] * 2)}"), ("where", f"git commit -m two > sh -c {count}")]),
+        ("t2082-x:5", "started", f"git commit -m delayed > sh -c {' '.join([always] * 2)}", ["started"], ["-"],
+         [("t2082-x:4",), ("where", f"git add -A > sh -c {' '.join([always] * 2)}"), ("where", f"git commit -m delayed > sh -c {always}")]),
+        ("t2082-x:5", "signals", "git commit -m delayed", ["['15 to another process']"], ["[]"], [("t2082-x:4",), (["['9 to another process']"],), ("where", "git add -A")]),
+        ("t2082-x:5", "state", "delayed.log", ["file 644 links 1", *cleaned, *cleaned, "START"], ["file 644 links 1", *cleaned, "START"],
+         [(["file 644 links 1", *cleaned],), (["file 644 links 1", *cleaned[:-1], "START"],), (["file 644 links 1", *cleaned, *cleaned[:3], "START"],), ("t2082-x:4",), ("where", "x.log")]),
         *((t, *rest) for t in ("t5326-x", "t5327-x") for rest in [
             ("layout", ".git/objects/pack/multi-pack-index-{}.bitmap", ["1"], ["2"], [("t5310-x",), ("where", ".git/objects/pack/pack-{}.bitmap")]),
             ("layout", ".git/objects/pack/multi-pack-index", ["1"], ["2"], [("t5310-x",), ("where", ".git/objects/pack/multi-pack-index-chain")]),
@@ -1278,6 +1292,10 @@ def rules(_):
               ("t6200-x:8", "state", "actual", "# ", "# ", ("t6200-x:7",)), ("t6200-x:9", "stdout", "git fmt-merge-msg", "# ", "# ", ("t6200-x:30",)), ("t9305-x", "state", "output", "", "", ("t9306-x",)),
               ("t9305-x", "stdin", "git -C new fast-import --quiet --signed-commits=strip", "", "", ("t9306-x",)), ("t9350-x:37", "stdout", "git -C new cat-file commit refs/heads/ssh-signing", " ", "gpgsig ", ("t9350-x:36",)),
               ("t7528-x:16", "state", "forged1", " ", "gpgsig ", ("t7528-x:18",)))),
+        ("t6423-x:71", "state", "12n2/.git/index", [hello("file")], [hello("file-ctime")], [([hello("file-mtime")],), ([hello("file-ctime").replace("size 6", "size 0")],), ("t6423-x:70",), ("where", "12n1/.git/index")]),
+        ("t6500-x:28", "state", "expired/pack-{d5848feb86a612c1}.pack", ["-"], ["pack 444 links 1 | 7fa6f4e502a1eec253038a309fb4c44f96f4ac5d", "right"],
+         [(["pack 444 links 1 | " + H, "right"],), (["pack 444 links 1 | 7fa6f4e502a1eec253038a309fb4c44f96f4ac5d", "x"],), ("t6500-x:29",), ("where", "expired/pack-{d5848feb86a612c2}.pack")]),
+        ("t6500-x:28", "stdout", expired, [], ["e3d12029aaf1970626ea6fb8fcf7468e37b137e9"], [([H],), ("t6500-x:27",), ("where", expired.replace(" --cruft --non", " --non"))]),
         ("t6200-x:30", "stdout", "git fetch origin > sh -c x > git-upload-pack /t/.", ["1"], ["2"], [("t6200-x:29",), ("where", "git fetch origin"), ("where", "git fetch other > git-upload-pack /t/.")]),
         ("t6200-x:30", "stdin", "git fetch origin > git index-pack --stdin --fix-thin", ["1"], ["2"], [("t6200-x:29",), ("where", "git fetch origin > git unpack-objects")]),
         ("t6200-x:30", "layout", "remote/.git/objects/pack/pack-{b1a76387e0918d2a}.idx", ["idx b1a76387e0918d2a0df4c3142ccf4a7952b0005c 444 links 1 | " + H], ["idx b1a76387e0918d2a0df4c3142ccf4a7952b0005c 444 links 1 | " + G],
