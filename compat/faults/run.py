@@ -336,8 +336,9 @@ CHILDREN = {
 }
 # What fails with several writers: "command: status: message".
 LOCKED = re.compile(r"Unable to create '[^']*\.lock': File exists|unable to lock|cannot lock ref|data is locked|gc is already running")
-# Failures without a lock, seen in runs of upstream alone.
-RACES = re.compile(r"")
+# Failures without a lock, seen in runs of upstream alone: git gc removes a directory of loose objects when another
+# process is about to write to it (macOS may say EINVAL then), and two processes compact the tables of references.
+RACES = re.compile(r"unable to (?:write file \S*/objects/\w\w/(?:OID)+|create temporary file): (?:No such file or directory" + ("|Invalid argument" if MACOS else "") + r")|unable to compact stack: data concurrently modified|^pack-refs: 251: $")
 # Of upstream; programs of ori.
 SCRIPTS = ("git-submodule", "git-merge-octopus", "git-merge-resolve", "git-merge-one-file")
 RANDOM = [(re.compile(p), r) for p, r in (
@@ -346,7 +347,7 @@ RANDOM = [(re.compile(p), r) for p, r in (
     (r"^(new\.git/t)\w{6}$", r"\1X"), (r"(info/(?:refs|packs)_)\w{6}$", r"\1X"), (r"(\.tmp-)\d+(-)", r"\1N\2"), (r"(0x[0-9a-f]{12}-0x[0-9a-f]{12}-)[0-9a-f]{8}", r"\1X"),
     (r"(0x[0-9a-f]{12}-0x[0-9a-f]{12}-[^.]*)\.temp\.\w{6}", r"\1.temp.X"), (r"\.(ref|log)\.temp\.\w{6}", r".\1.temp.X"),
     (r"(\.git/(?:.*/)?[a-z-]*[._](?:tmp|temp)[._-]?)\w{6}$", r"\1X"),
-    (r"(\.git/(?:modules/\w+/)?)t\w{6}$", r"\1tX"), (r"(git-interpret-trailers-)\w{6}$", r"\1X"), (r"(/sharedindex_)\w{6}$", r"\1X"), (r"(/(?:next-index-|index\.stash\.))\d+", r"\1N"))]
+    (r"(\.git/(?:modules/\w+/)?)t\w{6}$", r"\1tX"), (r"((?:^|/)sed)\w{6}$", r"\1X"), (r"(git-interpret-trailers-)\w{6}$", r"\1X"), (r"(/sharedindex_)\w{6}$", r"\1X"), (r"(/(?:next-index-|index\.stash\.))\d+", r"\1N"))]
 
 
 def numbered(steps):
@@ -410,6 +411,10 @@ class Harness:
         self.tmp = Path(tempfile.mkdtemp(prefix="ori-faults-")).resolve()
         # On Linux a program that starts the command.
         self.library, self.control = self.tmp / "observer", self.tmp / "control"
+        # Where the parallel writers work. A process takes the packed-refs it has read for the current one if inode, size
+        # and second are the same. ext4 gives a new file the inode of one just deleted, so that upstream alone loses
+        # about one of 1000 updates of a reference there; tmpfs does not, and so each lost one is a finding.
+        self.shared = self.tmp if MACOS else Path(tempfile.mkdtemp(prefix="ori-faults-", dir="/dev/shm"))
         subprocess.run(["cc", "-O1", "-Wall", *(["-dynamiclib"] if MACOS else []), "-o", self.library, HERE / OBSERVER], check=True)
         subprocess.run(["cc", "-O1", "-Wall", "-o", self.control, HERE / "control.c"], check=True)
         if not MACOS:
@@ -420,6 +425,10 @@ class Harness:
         self.count, self.results, self.done, self.editor = 0, None, set(), {}
         if args.results:
             self.open_results(Path(args.results))
+
+    def remove(self):
+        for directory in {self.tmp, self.shared}:
+            shutil.rmtree(directory, ignore_errors=True)
 
     def open_results(self, directory):
         build = {
@@ -435,10 +444,10 @@ class Harness:
             before = json.loads(file.read_text())
             differing = [k for k in build if before.get(k) != build[k]]
             if differing:
-                shutil.rmtree(self.tmp)
+                self.remove()
                 sys.exit(f"{directory} has the results of another run: other {', '.join(differing)}")
         elif results.exists():
-            shutil.rmtree(self.tmp)
+            self.remove()
             sys.exit(f"{results} exists without {file}")
         else:
             file.write_text(json.dumps(build, indent=1) + "\n")
@@ -522,9 +531,9 @@ class Harness:
             sys.exit(f"{name}: setup failed\n{p.stdout}{p.stderr}")
         return base
 
-    def copy(self, base):
+    def copy(self, base, below=None):
         self.count += 1
-        top = self.tmp / f"case-{self.count}"
+        top = (below or self.tmp) / f"case-{self.count}"
         top.mkdir()
         subprocess.run([*CLONE_TREE, base, top / "repo"], check=True)
         places = ("*.git/config", ".git", "gitdir", "modules/**/config")
@@ -984,7 +993,7 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
 
     def together(self, title, impls, formats, mix):
         base = self.prepare(f"parallel-{mix}-{formats}", OTHER + "git config gc.auto 0; git config maintenance.auto false; git config core.filesRefLockTimeout 5000; git config core.packedRefsTimeout 5000; git config reftable.lockTimeout 5000\n", formats, ())
-        repo = self.copy(base)
+        repo = self.copy(base, self.shared)
         end = time.time() + self.args.seconds
         made, errors, runs = collections.defaultdict(list), collections.Counter(), collections.Counter()
 
@@ -1115,7 +1124,7 @@ def main():
         names = args.scenarios or list(WRITES if args.contents else SCENARIOS)
         return bool(sum(harness.scenario(name, formats) for name in names for formats in args.formats.split(",")))
     finally:
-        shutil.rmtree(harness.tmp, ignore_errors=True)
+        harness.remove()
 
 
 if __name__ == "__main__":
