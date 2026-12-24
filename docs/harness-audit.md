@@ -173,6 +173,10 @@ another server had not varied.
 | `--parallel`: "nothing may fail for another reason than a lock" | Not checked: errors are printed, not counted |
 | `--parallel` from 0b102d8 to fd0eeaf | Counted, but one pattern of the accepted races was empty and accepted every message. Fixed in fd0eeaf. An accepting pattern that matches the empty string now stops each tool at its start (`compat/patterns.py`), and `--controls` has a writer that fails with an unknown message |
 
+| Time limits and steps that were not reached again, up to 26116f6 | A command under a fault that met the limit on both sides was "like upstream", without a finding and with exit status 0; a fault whose step was not reached in five tries was only counted in the text; a limit of a command that follows ended the tool, and the pair had no record; "goes on" after a signal could be slowness; the wait for processes left behind ended in silence. Now each of them is "not compared", with side, command and duration in the record, the other steps go on, and the exit status is not 0. `--controls` has each case on one side and on both |
+| Attempts before an equal one | Were not recorded. Now they are |
+| Failures of the parallel writers | Were counted for both programs together, and "File exists" of `update-ref` not at all. Now all are counted for each side |
+
 The runs of `--parallel` made with the empty pattern:
 
 - Five logs of 23 and 24 December (macOS) were read again with the patterns of fd0eeaf: 28 blocks. A

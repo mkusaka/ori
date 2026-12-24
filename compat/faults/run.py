@@ -36,22 +36,32 @@ compares messages, the entries of the index and the content of the files in .git
 synced (core.fsync=all), so that the order of that is compared, too.
 
 --controls runs programs that make a known mistake, which must be found, and a
-correct one. --parallel runs writers at the same time: no successful commit may
-be lost, and nothing may fail for another reason than a lock or those of RACES,
-which upstream alone has as well. On Linux it also counts the updates that a race of
+correct one, and with short limits programs that sleep, on one side and on both.
+--parallel runs writers at the same time: no successful commit may be lost, and
+nothing may fail for another reason than a lock or those of RACES, which upstream
+alone has as well. On Linux it also counts the updates that a race of
 upstream loses, on the file system of $TMPDIR; those are neither equal nor passed.
 --children sends SIGTERM, SIGINT and SIGHUP while the command waits for a child
 (a hook, an editor, a pager, ssh, an HTTP server that does not answer), to the
 command alone or to its process group as a terminal does. The exit status,
 whether the command and the child go on, messages, files and references must be
-equal. If they are not, upstream runs again, up to five times in all, and one
-run must be equal; how often that was needed is printed.
+equal. If they are not, upstream runs again, up to 25 times in all, and one
+run must be equal; how often that was needed is printed. A command that has not ended
+after 15 seconds "goes on" only if all its processes sleep and use no CPU; how long it
+took and what its processes did is recorded.
 --all runs everything for the installation in PREFIX, with sha1 and sha256, files
 and reftable: the controls, SIGKILL at each step, the other faults at each N-th
 step (5), those of --contents at each step, the signals to waiting commands, and parallel writers for N seconds
 (20). Names of scenarios restrict it to those. --share K/N only does the K-th of N
 shares, so that N processes or machines can do it, each with its own DIR. --hash only does
 the parts with that algorithm; the others can follow in the same DIR.
+
+A command that meets a time limit (LIMITS), on either side or on both, also one that
+follows or one of the parallel writers, is "not compared", and so is a fault whose step is
+not reached again in five tries. That is neither equal nor a finding: it is printed and
+recorded with the side, the command and the seconds, or with what the tries met, the
+others go on, and the exit status is not 0. Where a command had to be repeated until
+both sides were equal, all attempts are recorded.
 
 With --results, DIR/build.json has the SHA-256 of each program, of the harness
 and the options, and DIR/results.jsonl one line for each case, with the SHA-256
@@ -363,6 +373,10 @@ RANDOM = [(accepting(p), r) for p, r in (
     (r"(\.git/(?:modules/\w+/)?)t\w{6}$", r"\1tX"), (r"((?:^|/)sed)\w{6}$", r"\1X"), (r"(git-interpret-trailers-)\w{6}$", r"\1X"), (r"(/sharedindex_)\w{6}$", r"\1X"), (r"(/(?:next-index-|index\.stash\.))\d+", r"\1N"))]
 
 
+# Of a result, which has the messages and the content of files as well.
+FIELDS = "status", "wrong", "left", "after"
+
+
 def numbered(steps):
     """Each step with the count of the same ones before, that of a write since the last other step of the file."""
     count, others, found = collections.Counter(), collections.Counter(), []
@@ -409,6 +423,69 @@ def lost_updates(updates, kept, versions):
         else:
             unexplained.append(update)
     return lost, unexplained
+
+
+# Seconds: for the command under a fault, for each other one (what follows, the writers), for the preparation; until a child
+# runs; until a command that got a signal has ended, and until it at least rests; until all it started have ended.
+LIMITS = {"command": 180, "other": 300, "setup": 900, "child": 180, "signal": 15, "rest": 40, "end": 20}
+
+
+class Limit(Exception):
+    """A time limit was met. What was going to be compared then is "not compared", whatever the other side does."""
+    def __init__(self, program, command, seconds, limit, state=""):
+        super().__init__()
+        self.side = self.program = program
+        self.what = {"reason": "limit", "program": program, "command": command, "seconds": round(seconds, 1), "limit": limit, "state": state}
+
+    def reason(self, side=None):
+        return {"side": side or self.side, **self.what}
+
+
+def told(reason):
+    if reason["reason"] == "limit":
+        return (f"{reason['side']}: {reason['command']} (of {reason['program']}) met the limit of {reason['limit']} s after {reason['seconds']} s"
+                + (f", {reason['state']}" if reason["state"] else ""))
+    return f"{reason['side']}: {reason['reason']}: " + "; ".join(reason["tries"])
+
+
+def finish(p, data, limit, program, command):
+    """Output and messages of a process that leads its own group; all of the group end with it if it meets the limit."""
+    begin = time.monotonic()
+    try:
+        return p.communicate(data, limit)
+    except subprocess.TimeoutExpired:
+        ended = p.poll()
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            # A process that left the group has them.
+            for pipe in filter(None, (p.stdin, p.stdout, p.stderr)):
+                pipe.close()
+        raise Limit(program, command, time.monotonic() - begin, limit, "" if ended is None else f"ended with {ended}, but its output is open") from None
+
+
+def processes(group):
+    """State and seconds of CPU of each process of a group."""
+    found = {}
+    if MACOS:
+        for line in subprocess.run(["ps", "-axo", "pid=,pgid=,state=,time="], capture_output=True, text=True).stdout.splitlines():
+            pid, of, state, spent = line.split()
+            if int(of) == group:
+                minutes, seconds = spent.rsplit(":", 1)
+                found[int(pid)] = state[0], sum(int(x) * 60 ** (i + 1) for i, x in enumerate(reversed(minutes.split(":")))) + float(seconds)
+    else:
+        for file in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                fields = file.read_text().rpartition(")")[2].split()
+            except OSError:
+                continue
+            if int(fields[2]) == group:
+                found[int(file.parent.name)] = fields[0], (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    return {pid: x for pid, x in found.items() if x[0] != "Z"}
 
 
 class Implementation:
@@ -467,6 +544,7 @@ class Harness:
         self.upstream = Implementation("upstream", upstream, upstream, self.tmp, self.library)
         self.ori = Implementation("ori", ori / "bin", ori / "libexec/git-core", self.tmp, self.library)
         self.count, self.results, self.done, self.editor = 0, None, set(), {}
+        self.limits, self.uncompared = dict(LIMITS), 0
         if args.results:
             self.open_results(Path(args.results))
 
@@ -512,8 +590,25 @@ class Harness:
             self.results.write(json.dumps({"kind": kind, "hash": self.args.hash, **what, **binaries}) + "\n")
             self.results.flush()
 
+    def not_compared(self, kind, title, reasons, **what):
+        """Neither equal nor a finding, but the exit status is not 0."""
+        self.uncompared += 1
+        self.record(kind, title=title, finding=[], not_compared=reasons, **what)
+        for reason in reasons:
+            print(f"    NOT COMPARED {told(reason)}")
+        sys.stdout.flush()
+
+    def guarded(self, kind, title, run):
+        """The findings of run(). If a limit is met where nothing can be said without the command, all of it is not compared."""
+        try:
+            return run()
+        except Limit as limit:
+            print(f"{title}:")
+            self.not_compared(kind, title, [limit.reason()])
+            return 0
+
     def all(self):
-        """Every part once; the number of findings of all."""
+        """Every part once; whether there are findings, or parts missing or not compared."""
         faults = ",".join(f for f in FAULTS if f != "KILL")
         names = [n for n in self.args.scenarios or SCENARIOS if n in SCENARIOS]
         cases = [n for n in self.args.scenarios or CHILDREN if n in CHILDREN]
@@ -540,17 +635,19 @@ class Harness:
                 continue
             print(f"[{number}/{len(parts)}] {part}", flush=True)
             self.args.hash = algorithm
-            self.record("part", part=part, findings=int(run()))
+            before, findings = self.uncompared, int(run())
+            self.record("part", part=part, findings=findings, not_compared=self.uncompared - before)
         self.results.close()
         records = [json.loads(line) for line in open(self.results.name)]
         findings = {r["part"]: r["findings"] for r in records if r["kind"] == "part" and r["findings"]}
+        uncompared = {r["part"]: r["not_compared"] for r in records if r["kind"] == "part" and r["not_compared"]}
         count = collections.Counter(r["kind"] for r in records)
         done = {r["part"] for r in records if r["kind"] == "part"}
         missing = [n for n, (part, algorithm, _) in selected if f"{algorithm} {part}" not in done]
         print(f"{len(selected) - len(missing)} of the {len(selected)} parts to do; {len(done)} of {len(parts)} parts are in {self.args.results}: {count['fault']} faults, {count['signal']} signals to waiting commands, "
-              f"{count['parallel']} runs of parallel writers; {sum(findings.values())} findings {findings or ''}")
+              f"{count['parallel']} runs of parallel writers; {sum(uncompared.values())} not compared {uncompared or ''}; {sum(findings.values())} findings {findings or ''}")
         print(f"ori: {self.ori.digests['git']}")
-        return bool(findings or missing)
+        return bool(findings or missing or uncompared)
 
     def written(self, name, formats):
         """A scenario with --contents."""
@@ -560,9 +657,12 @@ class Harness:
         finally:
             self.args.contents = False
 
-    def git(self, repo, *args, impl=None, **kw):
-        return subprocess.run(["git", *args], cwd=repo, env=(impl or self.upstream).env(repo.parent), stdin=kw.pop("stdin", subprocess.DEVNULL) if "input" not in kw else None,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", timeout=300, **kw)
+    def git(self, repo, *args, impl=None, input=None):
+        impl = impl or self.upstream
+        p = subprocess.Popen(["git", *args], cwd=repo, env=impl.env(repo.parent), stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+        out, err = finish(p, input, self.limits["other"], impl.name, " ".join(["git", *args]))
+        return subprocess.CompletedProcess(args, p.returncode, out, err)
 
     def prepare(self, name, setup, formats, others):
         """The repository before the command: always at the same path when it is used."""
@@ -572,9 +672,10 @@ class Harness:
         script = "set -e\n" + setup + CONFIG
         env = {**self.upstream.env(self.tmp), "GIT_DEFAULT_REF_FORMAT": formats, "GIT_DEFAULT_HASH": self.args.hash,
                "OTHER_HASH": {"sha1": "sha256", "sha256": "sha1"}[self.args.hash]}
-        p = subprocess.run(["sh", "-c", script, "sh", *others], cwd=base, env=env, capture_output=True, text=True)
+        p = subprocess.Popen(["sh", "-c", script, "sh", *others], cwd=base, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        out, err = finish(p, None, self.limits["setup"], self.upstream.name, f"setup of {name}")
         if p.returncode:
-            sys.exit(f"{name}: setup failed\n{p.stdout}{p.stderr}")
+            sys.exit(f"{name}: setup failed\n{out}{err}")
         return base
 
     def copy(self, base, below=None):
@@ -604,13 +705,7 @@ class Harness:
         env = {k: str(v) for k, v in env.items()}
         p = subprocess.Popen(command, cwd=repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              executable=str(program), start_new_session=True)
-        try:
-            out, err = p.communicate(stdin.encode(), 180)
-            status = p.returncode
-        except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)
-            out, err = p.communicate()
-            status = "timeout"
+        out, err = finish(p, stdin.encode(), self.limits["command"], impl.name, " ".join(command))
         steps = []
         for line in log.read_text().splitlines():
             number, _, op, *paths = line.split("\t")
@@ -618,7 +713,7 @@ class Harness:
                 sys.exit(f"{command}: the steps cannot be observed: {line}")
             steps.append((int(number), op, *(stable(os.path.relpath(p, repo)) if p else "" for p in paths)))
         steps.sort()
-        return status, (out + err).decode(errors="replace").replace(str(repo), "."), [s[1:] for s in steps]
+        return p.returncode, (out + err).decode(errors="replace").replace(str(repo), "."), [s[1:] for s in steps]
 
     def refs(self, repo):
         found = {}
@@ -686,8 +781,8 @@ class Harness:
         setup, command, others = SCENARIOS[name]
         command, stdin = ["git", *command.split()], STDIN.get(name, "")
         self.editor = {"GIT_EDITOR": EDITOR[name]} if name in EDITOR else {}
-        return self.examine(f"{name}/{formats}", self.prepare(f"{name}-{formats}", setup, formats, others), command, stdin, [".", *others],
-                            [self.upstream, self.ori], faults, every)
+        return self.guarded("start", f"{name}/{formats}", lambda: self.examine(
+            f"{name}/{formats}", self.prepare(f"{name}-{formats}", setup, formats, others), command, stdin, [".", *others], [self.upstream, self.ori], faults, every))
 
     def examine(self, title, base, command, stdin, repos, impls, faults=None, every=None):
         faults, every = faults or self.args.faults.split(","), every or self.args.every
@@ -701,39 +796,57 @@ class Harness:
         traces, new, extra, usual = {}, {}, {}, {}
         for impl in impls:
             repo = self.copy(base)
-            status, text, steps = self.run(repo, impl, command, stdin)
-            if status != STATUS.get(title.split("/")[0], 0):
-                print(f"{title}: {impl.name} fails without a fault: {status} {text}")
-                return 1
-            traces[impl] = steps
-            new[impl] = {r: self.refs(repo / r) for r in repos}
-            # Values on the way, such as the commits of a rebase.
-            log = self.git(repo, "log", "--all", "--reflog", "--format=%H").stdout
-            extra[impl] = {"HEAD", *log.split()}
-            usual[impl] = self.follow(repo, repos)
-            shutil.rmtree(repo.parent)
+            try:
+                status, text, steps = self.run(repo, impl, command, stdin)
+                if status != STATUS.get(title.split("/")[0], 0):
+                    print(f"{title}: {impl.name} fails without a fault: {status} {text}")
+                    self.record("start", title=title, finding=[f"{impl.name}: status {status}"], messages=text)
+                    return 1
+                traces[impl] = steps
+                new[impl] = {r: self.refs(repo / r) for r in repos}
+                # Values on the way, such as the commits of a rebase.
+                log = self.git(repo, "log", "--all", "--reflog", "--format=%H").stdout
+                extra[impl] = {"HEAD", *log.split()}
+                usual[impl] = self.follow(repo, repos)
+            except Limit as limit:
+                limit.side = impl.name
+                raise
+            finally:
+                shutil.rmtree(repo.parent, ignore_errors=True)
 
-        findings = 0
+        findings, uncompared = 0, self.uncompared
         # The number of writes does not matter.
         visible = lambda steps: [step for step in steps if step[0] != "write"]
         order = {impl: visible(steps) for impl, steps in traces.items()}
         # Whether a refreshed index is written depends on the second in which its files changed:
         # repeated, both must have the same steps once.
         seen = {impl: [order[impl]] for impl in impls}
+        slow = None
         while differs := len(impls) == 2 and not any(steps in seen[impls[0]] for steps in seen[impls[1]]):
             if len(seen[impls[0]]) == 5:
                 break
-            for impl in impls:
-                repo = self.copy(base)
-                seen[impl].append(visible(self.run(repo, impl, command, stdin)[2]))
-                shutil.rmtree(repo.parent)
-        if differs:
+            try:
+                for impl in impls:
+                    repo = self.copy(base)
+                    seen[impl].append(visible(self.run(repo, impl, command, stdin)[2]))
+                    shutil.rmtree(repo.parent)
+            except Limit as limit:
+                shutil.rmtree(repo.parent, ignore_errors=True)
+                slow = limit.reason()
+                break
+        if slow:
+            print(f"{title}: the steps differ at first, and could not be repeated")
+            self.not_compared("order", title, [slow], **{i.name: order[i] for i in impls})
+        elif differs:
             findings += 1
             print(f"{title}: the steps differ")
-            self.record("order", title=title, **{i.name: order[i] for i in impls})
+            self.record("order", title=title, finding=["the steps differ"], **{i.name: order[i] for i in impls})
             import difflib
             for line in list(difflib.unified_diff(*([" ".join(s) for s in order[i]] for i in impls), "upstream", "ori", lineterm="", n=1))[2:]:
                 print(f"    {line}")
+
+        elif len(seen[impls[0]]) > 1:
+            self.record("order", title=title, finding=[], attempts={i.name: seen[i] for i in impls})
 
         # The number of a step depends on that of the writes, so what is selected are the
         # same steps, not the same numbers.
@@ -754,59 +867,77 @@ class Harness:
                         work.append((impl, number, key, fault))
 
         def one(item):
+            """The result, or None and why there is none; and what the tries before it met instead of the step."""
             impl, number, key, fault = item
             action, sticky, _ = FAULTS[fault]
-            repo = self.copy(base)
+            repo, tries = self.copy(base), []
             try:
-                for _ in range(5):
+                while True:
                     status, text, steps = self.run(repo, impl, command, stdin, number, action, sticky)
-                    if numbered(steps)[number - 1:number] == [key]:
+                    met = numbered(steps)[number - 1:number]
+                    if met == [key]:
                         break
                     # Another step got the number, since an index was written or not (see above).
+                    tries.append(f"status {status}, " + (f"the step was {' '.join(met[0][:2])}" if met else f"only {len(steps)} steps"))
+                    if len(tries) == 5:
+                        return None, {"side": impl.name, "reason": "not reached again", "tries": tries}, tries
                     shutil.rmtree(repo.parent)
                     repo = self.copy(base)
-                else:
-                    return None
                 wrong = self.judge(repo, repos, old, new[impl], extra[impl], status)
                 left, content = self.leftovers(repo), self.contents(repo, text) if self.args.contents else {}
-                after = self.follow(repo, repos)
-                if status == "timeout":
-                    wrong.append("does not end")
-                return status, wrong, left, after, text, content
+                return (status, wrong, left, self.follow(repo, repos), text, content), None, tries
+            except Limit as limit:
+                return None, limit.reason(impl.name), tries
             finally:
                 shutil.rmtree(repo.parent, ignore_errors=True)
 
-        results, missed = collections.defaultdict(dict), 0
+        results, attempts, why = collections.defaultdict(dict), collections.defaultdict(lambda: collections.defaultdict(list)), collections.defaultdict(list)
+
+        def attempt(impl, number, key, fault, made):
+            result, reason, tries = made
+            attempts[key, fault][impl.name].append({**(dict(zip(FIELDS, result[:4])) if result else {"reason": reason}), **({"tries": tries} if tries else {})})
+            return result
+
         with cf.ThreadPoolExecutor(self.args.jobs) as pool:
-            for item, result in zip(work, pool.map(one, work)):
-                if result:
-                    results[item[2], item[3]][item[0]] = item[1], result
-                else:
-                    missed += 1
+            for (impl, number, key, fault), made in zip(work, pool.map(one, work)):
+                results[key, fault][impl] = number, attempt(impl, number, key, fault, made)
+                if made[1]:
+                    why[key, fault].append(made[1])
         # A process whose child dies gets SIGPIPE or not, depending on the time: an outcome that differs
         # is tried again, and both must have the same one once. A wrong state stays a finding.
         outcome = lambda result: result[:1] + result[2:4] + result[5:]
         for (key, fault), found in results.items():
+            if why[key, fault]:
+                continue
             seen = {impl: [found[impl][1]] for impl in found}
             while len(seen) == 2 and not (same := [(a, b) for a in seen[impls[0]] for b in seen[impls[1]] if outcome(a) == outcome(b)]):
-                if len(seen[impls[0]]) == 5:
+                if why[key, fault] or max(len(x) for x in attempts[key, fault].values()) == 5:
                     break
                 for impl in impls:
-                    if result := one((impl, found[impl][0], key, fault)):
+                    made = one((impl, found[impl][0], key, fault))
+                    if result := attempt(impl, found[impl][0], key, fault, made):
                         seen[impl].append(result)
-                    else:
-                        seen[impl].append(seen[impl][-1])
+                    elif made[1]["reason"] == "limit":
+                        why[key, fault].append(made[1])
             if len(seen) == 2 and same:
-                wrong = [next((r for r in seen[impl] if r[1]), pair) for impl, pair in zip(impls, same[0])]
-                for impl, pair, bad in zip(impls, same[0], wrong):
-                    found[impl] = found[impl][0], (pair[0], bad[1], *pair[2:])
+                for impl, pair in zip(impls, same[0]):
+                    found[impl] = found[impl][0], (pair[0], list(dict.fromkeys(w for r in seen[impl] for w in r[1])), *pair[2:])
         cases, alone, shared, known = collections.Counter(), 0, 0, 0
         subject = impls[-1]
         for (key, fault), found in results.items():
             if subject not in found:
                 continue
             cases[fault] += 1
-            number, (status, wrong, left, after, text, content) = found[subject]
+            number, result = found[subject]
+            made = attempts[key, fault]
+            # The result is that of the last ones; those before it are kept as well.
+            several = {"attempts": made} if any(len(x) > 1 or "tries" in x[0] for x in made.values()) else {}
+            what = {i.name: dict(zip((*FIELDS, "messages"), found[i][1])) for i in impls if i in found and found[i][1]}
+            if why[key, fault]:
+                print(f"{title}: {fault} at step {number}: {' '.join(map(str, key[:-2]))}")
+                self.not_compared("fault" if len(impls) == 2 else "control", title, why[key, fault], fault=fault, step=number, operation=key, **several, **what)
+                continue
+            status, wrong, left, after, text, content = result
             problems, reference = [f"WRONG {w}" for w in wrong], None
             if len(impls) == 2 and impls[0] in found:
                 _, reference = found[impls[0]]
@@ -829,8 +960,7 @@ class Harness:
             accepted = problems if reference and documented(title, key, found[subject][1], reference, problems) else []
             if accepted:
                 known, problems = known + 1, []
-            what = {i.name: dict(zip(("status", "wrong", "left", "after", "messages"), found[i][1])) for i in impls if i in found}
-            self.record("fault" if len(impls) == 2 else "control", title=title, fault=fault, step=number, operation=key, finding=problems, **({"known": accepted} if accepted else {}), **what)
+            self.record("fault" if len(impls) == 2 else "control", title=title, fault=fault, step=number, operation=key, finding=problems, **({"known": accepted} if accepted else {}), **several, **what)
             if problems or self.args.verbose and wrong:
                 findings += bool(problems)
                 if len(impls) == 1 and not self.args.verbose:
@@ -844,7 +974,7 @@ class Harness:
                         print("    upstream: " + reference[4].strip().replace("\n", " | ")[:400])
         print(f"{title}: {len(traces[subject])} steps, {sum(cases.values())} faults ({', '.join(f'{v} {k}' for k, v in cases.items())}), "
               f"{f'{alone} without a counterpart, ' if alone else ''}{f'{shared} violations like upstream, ' if shared else ''}"
-              f"{f'{missed} not reached again, ' if missed else ''}{f'{known} known differences, ' if known else ''}{findings} findings", flush=True)
+              f"{f'{self.uncompared - uncompared} not compared, ' if self.uncompared > uncompared else ''}{f'{known} known differences, ' if known else ''}{findings} findings", flush=True)
         shutil.rmtree(base)
         return findings
 
@@ -870,7 +1000,7 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
             if bool(found) != bool(expected):
                 failed = 1
                 print(f"control {mode}: {'not found' if expected else 'must have no finding'}")
-        return failed + self.observed() + self.documented_only() + self.unexpected() + (0 if MACOS else self.stale_controls())
+        return failed + self.observed() + self.documented_only() + self.unexpected() + self.limited() + (0 if MACOS else self.stale_controls())
 
     def documented_only(self):
         """The documented end of --remerge-diff is accepted, and nothing that differs from it in one point."""
@@ -894,7 +1024,7 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
     def unexpected(self):
         """A writer that fails now and then with a message that nobody has seen before is a finding."""
         broken = copy.copy(self.upstream)
-        broken.dir = self.tmp / "bin-unexpected"
+        broken.name, broken.dir = "broken", self.tmp / "bin-unexpected"
         broken.dir.mkdir()
         (broken.dir / "git").write_text(f'''#!/bin/sh
 case "$1 $(($$ % 7))" in "commit-tree 0") echo "fatal: a failure that nobody knows" >&2; exit 1;; esac
@@ -909,12 +1039,105 @@ exec "{self.upstream.dir}/git" "$@"
             print(f"control unexpected: {found} findings instead of 1")
         return found != 1
 
+    def limited(self):
+        """A limit, or a step that is not reached again, is neither equal nor a finding, on whichever side; it is recorded
+        with its side, and the rest goes on. So are the attempts before one that is equal."""
+        kept, results, state = [], self.record, (self.args.jobs, self.limits, self.uncompared, self.upstream)
+        self.record = lambda kind, **what: kept.append((kind, what))
+        failed = 0
+
+        def program(name, script, base=self.upstream):
+            """One that does something else after its first run with a step to watch, which is that without a fault."""
+            made = copy.copy(base)
+            made.name, made.dir = name, self.tmp / f"bin-limited-{self.count}-{name}"
+            self.count += 1
+            made.dir.mkdir()
+            load = "export DYLD_INSERT_LIBRARIES=$FAULT_LIBRARY\n" if MACOS else ""
+            (made.dir / "git").write_text(f"""#!/bin/sh
+real() {{ PATH="{base.dir}:$PATH" GIT_EXEC_PATH="{base.dir}" exec "{base.dir}/git" "$@"; }}
+count={made.dir}/count; n=$(cat $count 2>/dev/null || echo 0); echo $((n + 1)) >$count
+{load}{script}
+""")
+            (made.dir / "git").chmod(0o755)
+            return made
+
+        def expect(title, sides, good=lambda what: True, findings=0, reason="limit", call=None, last=1):
+            """What is recorded last must be not compared because of these sides; without sides, compared."""
+            nonlocal failed
+            kept.clear()
+            self.uncompared = 0
+            found = call()
+            records = [what for _, what in kept]
+            reasons = [r for what in records for r in what.get("not_compared", ())]
+            right = (found == findings and {r["side"] for r in reasons} == set(sides) and all(r["reason"] == reason for r in reasons) and bool(self.uncompared) == bool(sides)
+                     and len(records) == last and good(records[-1]))
+            print(f"control {title}: {'as expected' if right else f'FAILED: {found} findings, {self.uncompared} not compared, {records}'}", flush=True)
+            failed |= not right
+
+        base = self.prepare("control-limited", self.CONTROL, "files", ())
+        read = lambda name: (base / name).read_text().strip()
+        words = [read("new.ref"), read("object-path"), ".git/refs/heads/main", read("old-pack")]
+        run = f"exec {self.control} correct {' '.join(words)}"
+        shutil.rmtree(base)
+
+        def faults(title, sides, upstream, ori, **kw):
+            impls = [program("upstream", upstream), program("ori", ori)]
+            base = self.prepare("control-limited", self.CONTROL, "files", ())
+            # The control has 14 steps; EIO at the seventh and the last, so that there is one after the first limit.
+            expect(title, sides, last=kw.pop("last", 2), **kw,
+                   call=lambda: self.guarded("start", f"control {title}", lambda: self.examine(f"control {title}", base, ["git"], "", ["."], impls, ["EIO"], 7)))
+
+        self.args.jobs, self.limits = 1, {**LIMITS, "command": 8, "signal": 1, "rest": 8, "end": 5}
+        sleeps = f'[ $n = 0 ] || exec sleep 60\n{run}'
+        timed = lambda what: all(r["limit"] == 8 and r["seconds"] >= 8 and r["command"] == "git" for r in what["not_compared"])
+        faults("limit of ori", ["ori"], run, sleeps, good=timed)
+        faults("limit of upstream", ["upstream"], sleeps, run, good=timed)
+        faults("limit of both", ["ori", "upstream"], sleeps, sleeps, good=lambda what: timed(what) and len(what["not_compared"]) == 2)
+        faults("limit without a fault", ["ori"], run, "exec sleep 60", good=timed, last=1)
+        # The others must not meet one because of the load of the machine.
+        self.limits["command"] = LIMITS["command"]
+        gone = f"[ $n = 0 ] || exit 3\n{run}"
+        faults("not reached again by both", ["ori", "upstream"], gone, gone, reason="not reached again",
+               good=lambda what: all(r["tries"] == ["status 3, only 0 steps"] * 5 for r in what["not_compared"]))
+        faults("not reached again by ori", ["ori"], run, gone, reason="not reached again")
+        # The first of the two faults meets another status, which is not there when it is repeated.
+        faults("first attempts", [], run, f"[ $n = 1 ] || {run}\n{run.removeprefix('exec ')}; exit 9",
+               good=lambda what: "attempts" not in what and [x["status"] for x in kept[0][1]["attempts"]["ori"]] == [9, 1] and len(kept[0][1]["attempts"]["upstream"]) == 2)
+        # The programs that judge are of upstream; the side is that whose repository it is.
+        self.limits["other"], self.upstream = 10, program("upstream", '[ "$1" != pack-refs ] || [ ! -e slow ] || exec sleep 60\nreal "$@"')
+        marks = f"[ $n = 0 ] || : >slow\n{run}"
+        faults("limit of what follows", ["ori"], run, marks, good=lambda what: all(r["command"] == "git pack-refs --all" and r["program"] == "upstream" for r in what["not_compared"]))
+        self.limits["other"], self.upstream = LIMITS["other"], state[3]
+
+        def signals(title, sides, upstream, ori, **kw):
+            impls = [program(name, script) for name, script in (("upstream", upstream), ("ori", ori))]
+            work = self.signals(f"control {title}", BASE, "x", {}, "files", ("TERM",), ("command",))
+            expect(title, sides, call=lambda: self.interrupted(work, *impls), **kw)
+            shutil.rmtree(work[0][1])
+
+        ends, ignores, busy = "exec ./child", "exec 2>/dev/null\ntrap '' TERM\n./child\nexit 5", "trap '' TERM\n./child &\nwhile :; do :; done"
+        signals("signal that is ignored", [], ignores, ignores, good=lambda what: what["finding"] is False and what["ori"][0]["outcome"].startswith("goes on")
+                and all(state == "S" for state, _ in what["ori"][0]["how"]["processes"]))
+        signals("signal and slow ori", ["ori"], ignores, busy, good=lambda what: "R" in what["not_compared"][0]["state"])
+        signals("signal and both slow", ["ori", "upstream"], busy, busy)
+        signals("signal and a process left", ["ori", "upstream"], *["(trap '' TERM; exec sleep 60) &\nexec ./child"] * 2, good=lambda what: "has not ended" in what["not_compared"][0]["command"])
+        signals("signal and equal ends", [], ends, ends, good=lambda what: what["finding"] is False)
+
+        self.args.seconds, seconds, self.limits["other"] = 5, self.args.seconds, 20
+        slow = program("broken", f'case "$1 $n" in "commit-tree "*[05]) {{ PATH=/bin:/usr/bin; exec sleep 60; }};; esac\nreal "$@"')
+        expect("limit of a parallel writer", ["broken"], call=lambda: self.together("control parallel limit", (slow, self.upstream), "files", "limited"),
+               good=lambda what: set(what["errors"]) == set(what["runs"]) == {"broken", "upstream"} and all(r["command"].startswith("git commit-tree") for r in what["not_compared"]))
+        self.args.seconds = seconds
+        self.record = results
+        self.args.jobs, self.limits, self.uncompared, self.upstream = state
+        return int(failed)
+
     def stale(self):
         """How often updates of a reference get lost, one process packing the references and two adding to one, on the
         file system of the temporary directory. That is a race of upstream (docs/known-differences.md), so that this
         is no comparison: it counts them. A lost one is a finding if its cause was another one."""
         mixes = {"upstream": (self.upstream, self.upstream), "ori": (self.ori, self.ori), "mixed": (self.upstream, self.ori)}
-        return sum(self.stale_updates(mix, impls) for mix, impls in mixes.items())
+        return sum(self.guarded("stale", f"stale packed-refs {mix}", lambda: self.stale_updates(mix, impls)) for mix, impls in mixes.items())
 
     def stale_updates(self, mix, impls):
         base = self.prepare(f"stale-{mix}", OTHER + "git config gc.auto 0; git config maintenance.auto false; git config core.filesRefLockTimeout 5000; git config core.packedRefsTimeout 5000\n", "files", ())
@@ -1021,37 +1244,77 @@ exec "{self.upstream.dir}/git" "$@"
         for name in names:
             for formats in self.args.formats.split(","):
                 setup, command, env = CHILDREN[name]
-                make = "cat >child <<'E'\n" + self.CHILD + "E\nchmod +x child\n"
-                base = self.prepare(f"child-{name}-{formats}", make + setup, formats, ())
-                work += [(f"{name}/{formats}: SIG{sig} to the {to}", base, command, env, sig, to == "group")
-                         for sig in ("TERM", "INT", "HUP") for to in ("command", "group")]
+                work += self.guarded("signal", f"{name}/{formats}", lambda: self.signals(f"{name}/{formats}", setup, command, env, formats)) or []
+        findings = self.interrupted(work, self.upstream, self.ori)
+        for base in {w[1] for w in work}:
+            shutil.rmtree(base)
+        return findings
+
+    def signals(self, title, setup, command, env, formats, signals=("TERM", "INT", "HUP"), to=("command", "group")):
+        make = "cat >child <<'E'\n" + self.CHILD + "E\nchmod +x child\n"
+        base = self.prepare(f"child-{title.replace('/', '-')}", make + setup, formats, ())
+        return [(f"{title}: SIG{sig} to the {whom}", base, command, env, sig, whom == "group") for sig in signals for whom in to]
+
+    def interrupted(self, work, upstream, ori):
         findings = repeated = 0
+        before = self.uncompared
         with cf.ThreadPoolExecutor(self.args.jobs) as pool:
             def compare(item):
-                """What of ori upstream does not do, either: (upstream's, ori's)."""
-                theirs = [self.interrupt(self.upstream, *item[1:])]
-                ours = self.interrupt(self.ori, *item[1:])
+                """What of ori upstream does not do, either: (upstream's, ori's), and the limits that were met. Each
+                has what is compared, and how long the command took and what it did meanwhile."""
+                theirs, ours, limits = [], [], []
+
+                def add(found, impl):
+                    try:
+                        found.append(self.interrupt(impl, *item[1:]))
+                    except Limit as limit:
+                        limits.append(limit.reason(impl.name))
+
+                add(theirs, upstream)
+                add(ours, ori)
                 # What happens first is a matter of luck in some cases: a thread of
                 # upstream reports the end of a filter in about 1 of 5 runs
                 # before the signal ends the command, which 5 runs often miss.
-                while ours not in theirs and len(theirs) < 25:
-                    theirs.append(self.interrupt(self.upstream, *item[1:]))
-                return theirs, ours
+                while not limits and ours[0][0] not in [x[0] for x in theirs] and len(theirs) < 25:
+                    add(theirs, upstream)
+                return theirs, ours, limits
 
-            for (title, *_), (theirs, ours) in zip(work, pool.map(compare, work)):
+            for (title, *_), (theirs, ours, limits) in zip(work, pool.map(compare, work)):
+                how = {"upstream": [{**x, "how": h} for x, h in theirs], "ori": [{**x, "how": h} for x, h in ours]}
+                if limits:
+                    print(f"{title}:")
+                    self.not_compared("signal", title, limits, **how)
+                    continue
+                theirs, ours = [x[0] for x in theirs], ours[0][0]
                 bad = ours not in theirs or "no child" in ours["outcome"]
                 findings += bad
                 repeated += len(theirs) > 1
-                self.record("signal", title=title, finding=bad, upstream=theirs, ori=ours)
+                self.record("signal", title=title, finding=bad, **how)
                 if bad or self.args.verbose or len(theirs) > 1:
                     print(f"{title}: {ours['outcome']}" + (f"; {len(theirs)} runs of upstream" if len(theirs) > 1 else ""))
                 for upstream in theirs if bad else ():
                     print("\n".join(f"    {k}: upstream {upstream[k]}\n    {k}: ori      {ours[k]}" for k in ours if upstream[k] != ours[k]))
                 sys.stdout.flush()
-        for base in {str(w[1]) for w in work}:
-            shutil.rmtree(base)
-        print(f"{len(work)} signals, {repeated} with repeated runs of upstream, {findings} findings", flush=True)
+        print(f"{len(work)} signals, {repeated} with repeated runs of upstream, {f'{self.uncompared - before} not compared, ' if self.uncompared > before else ''}{findings} findings", flush=True)
         return findings
+
+    def rests(self, p, begin):
+        """The status of a command that got a signal, or None if it goes on: that is not said of one that only is
+        slow, but when all processes of its group sleep and use no CPU for a second and a half."""
+        try:
+            return p.wait(self.limits["signal"])
+        except subprocess.TimeoutExpired:
+            pass
+        seen = []
+        while p.poll() is None:
+            if len(seen) > 3 and all(x == seen[-1] for x in seen[-4:]) and all(state == "S" for state, _ in seen[-1].values()):
+                return None
+            if time.monotonic() - begin > self.limits["rest"]:
+                raise Limit("", "neither ends nor rests after the signal", time.monotonic() - begin, self.limits["rest"], f"processes (state, CPU): {[*processes(p.pid).values()]}")
+            time.sleep(0.5)
+            # Only whether it sleeps: how is a matter of time (macOS).
+            seen.append({pid: ("S" if state == "I" else state, spent) for pid, (state, spent) in processes(p.pid).items()})
+        return p.wait()
 
     def interrupt(self, impl, base, command, extra, sig, group):
         repo = self.copy(base)
@@ -1079,22 +1342,35 @@ exec "{self.upstream.dir}/git" "$@"
         os.close(terminal)
         child = None
         try:
+            begin, limit = time.monotonic(), self.limits["child"]
+            slow = lambda what, begin, limit, state="": Limit(impl.name, f"git {command}: {what}", time.monotonic() - begin, limit, state)
             if listener:
-                listener.settimeout(180)
-                connections.append(listener.accept()[0])
+                listener.settimeout(limit)
+                try:
+                    connections.append(listener.accept()[0])
+                except TimeoutError:
+                    raise slow("no connection", begin, limit) from None
             else:
-                end = time.time() + 180
-                while not mark.exists() and p.poll() is None and time.time() < end:
+                while not mark.exists() and p.poll() is None and time.monotonic() - begin < limit:
                     time.sleep(0.02)
                 if not mark.exists():
-                    return {"outcome": f"no child: {p.poll()} " + (top / "out").read_text(errors="replace")[:300]}
+                    if p.poll() is None:
+                        raise slow("no child runs", begin, limit)
+                    return {"outcome": f"no child: {p.poll()} " + (top / "out").read_text(errors="replace")[:300]}, {}
                 child = int(mark.read_text())
             time.sleep(0.3)  # Until the command waits for the child.
+            spent, begin = processes(p.pid), time.monotonic()
             (os.killpg if group else os.kill)(p.pid, getattr(signal, "SIG" + sig))
             try:
-                outcome = f"status {p.wait(15)}"
-            except subprocess.TimeoutExpired:
-                outcome = "goes on"
+                status = self.rests(p, begin)
+            except Limit as limit:
+                limit.program = limit.what["program"] = impl.name
+                limit.what["command"] = f"git {command}: {limit.what['command']}"
+                raise
+            outcome = "goes on" if status is None else f"status {status}"
+            how = {"seconds": round(time.monotonic() - begin, 1)}
+            if status is None:
+                how["processes"] = [(state, round(cpu - spent.get(pid, (0, 0))[1], 2)) for pid, (state, cpu) in processes(p.pid).items()]
             time.sleep(0.3)
             if child:
                 try:
@@ -1105,25 +1381,27 @@ exec "{self.upstream.dir}/git" "$@"
                     outcome += ", child ended"
             if child and p.poll() is not None:
                 # What the command left behind reports the end of the child.
-                end = time.time() + 20
+                begin, limit = time.monotonic(), self.limits["end"]
                 try:
-                    while time.time() < end:
+                    while time.monotonic() - begin < limit:
                         os.killpg(p.pid, 0)
                         time.sleep(0.02)
+                    raise slow("what it started has not ended", begin, limit, f"processes (state, CPU): {[*processes(p.pid).values()]}")
                 except (ProcessLookupError, PermissionError):
-                    pass
+                    how["left"] = round(time.monotonic() - begin, 1)
             for c in connections:
                 c.close()
             if connections:
                 time.sleep(1)  # A helper that is left reports the end of the connection.
             if p.poll() is None:
+                begin, limit = time.monotonic(), self.limits["end"]
                 try:
-                    outcome += f", then status {p.wait(20)}"
+                    outcome += f", then status {p.wait(limit)}"
                 except subprocess.TimeoutExpired:
-                    outcome += ", does not end"
+                    raise slow("does not end after its child", begin, limit, f"processes (state, CPU): {[*processes(p.pid).values()]}") from None
             text = (top / "out").read_text(errors="replace").replace(str(repo), ".")
             files = sorted(stable(str(f.relative_to(repo))) for f in repo.rglob("*") if not f.is_dir() and "maintenance" not in f.name)
-            return {"outcome": outcome, "messages": re.sub(r"127\.0\.0\.1:\d+", "HTTP", text), "files": files, "references": self.refs(repo)}
+            return {"outcome": outcome, "messages": re.sub(r"127\.0\.0\.1:\d+", "HTTP", text), "files": files, "references": self.refs(repo)}, how
         finally:
             try:
                 os.killpg(p.pid, signal.SIGKILL)
@@ -1139,21 +1417,26 @@ exec "{self.upstream.dir}/git" "$@"
 
     def parallel(self):
         mixes = {"upstream": (self.upstream, self.upstream), "ori": (self.ori, self.ori), "mixed": (self.upstream, self.ori)}
-        return sum(self.together(f"parallel {mix}/{formats}", impls, formats, mix)
+        return sum(self.guarded("parallel", f"parallel {mix}/{formats}", lambda: self.together(f"parallel {mix}/{formats}", impls, formats, mix))
                    for formats in self.args.formats.split(",") for mix, impls in mixes.items())
 
     def together(self, title, impls, formats, mix):
         base = self.prepare(f"parallel-{mix}-{formats}", OTHER + "git config gc.auto 0; git config maintenance.auto false; git config core.filesRefLockTimeout 5000; git config core.packedRefsTimeout 5000; git config reftable.lockTimeout 5000\n", formats, ())
         repo = self.copy(base, self.shared)
         end = time.time() + self.args.seconds
-        made, errors, runs = collections.defaultdict(list), collections.Counter(), collections.Counter()
+        made, runs, limits = collections.defaultdict(list), {i.name: collections.Counter() for i in impls}, []
+        errors = {i.name: collections.Counter() for i in impls}
 
         def call(impl, *args, cwd=repo):
-            p = self.git(cwd, *args, impl=impl)
-            runs[args[0]] += 1
+            runs[impl.name][args[0]] += 1
+            try:
+                p = self.git(cwd, *args, impl=impl)
+            except Limit as limit:
+                limits.append(limit.reason())
+                return subprocess.CompletedProcess(args, 1, "", "")
             if p.returncode:
                 text = re.sub(r"[0-9a-f]{40}|[0-9a-f]{7,}", "OID", stable((p.stderr.strip() or p.stdout.strip()).replace(str(repo), ".")))
-                errors[f"{args[0]}: {p.returncode}: " + " | ".join(text.splitlines()[:2])] += 1
+                errors[impl.name][f"{args[0]}: {p.returncode}: " + " | ".join(text.splitlines()[:2])] += 1
             return p
 
         def commits(impl, tree):
@@ -1176,12 +1459,8 @@ exec "{self.upstream.dir}/git" "$@"
                 new = call(impl, "commit-tree", "-p", old, "-m", message, "main^{tree}").stdout.strip()
                 if not old or not new:
                     continue
-                p = self.git(repo, "update-ref", "refs/heads/shared", new, old, impl=impl)
-                runs["update-ref"] += 1
-                if p.returncode == 0:
+                if call(impl, "update-ref", "refs/heads/shared", new, old).returncode == 0:
                     made["shared"].append(message)
-                elif "but expected" not in p.stderr and "File exists" not in p.stderr:
-                    errors[f"update-ref: {p.stderr.strip()[:200]}"] += 1
 
         def loop(impl, *args):
             while time.time() < end:
@@ -1205,22 +1484,29 @@ exec "{self.upstream.dir}/git" "$@"
             lost = set(messages) - set(log)
             if lost:
                 wrong.append(f"{branch}: {len(lost)} of {len(messages)} successful commits lost")
-            if not messages:
+            if not messages and not limits:
                 wrong.append(f"{branch}: no commit succeeded")
         fsck = self.git(repo, "fsck", "--full", "--no-dangling", "--no-progress")
         if fsck.returncode:
             wrong.append("fsck: " + (fsck.stdout + fsck.stderr)[:300])
         locks = [str(p.relative_to(repo)) for p in repo.rglob("*.lock") if ".git/" in str(p)]
-        if locks:
+        # A process that was ended because of a limit leaves them.
+        if locks and not limits:
             wrong.append(f"locks left: {locks}")
-        wrong += [f"{count} x {error}" for error, count in errors.items() if not LOCKED.search(error) and not RACES.search(error)]
-        print(f"{title}: {dict(runs)}, {sum(map(len, made.values()))} commits, {len(wrong)} findings")
+        every = [(count, f"{side}: {error}", error) for side in errors for error, count in errors[side].most_common()]
+        wrong += [f"{count} x {name}" for count, name, error in every if not LOCKED.search(error) and not RACES.search(error)]
+        print(f"{title}: {', '.join(f'{side}: {dict(x)}' for side, x in runs.items())}, {sum(map(len, made.values()))} commits, "
+              f"{'not compared, ' if limits else ''}{len(wrong)} findings")
         for w in wrong:
             print("    WRONG " + w)
-        for error, count in errors.most_common():
-            print(f"    {count} x {error}")
+        for count, name, _ in every:
+            print(f"    {count} x {name}")
+        if limits:
+            self.uncompared += 1
+            for limit in limits:
+                print(f"    NOT COMPARED {told(limit)}")
         sys.stdout.flush()
-        self.record("parallel", title=title, runs=runs, commits=made, errors=errors, finding=wrong)
+        self.record("parallel", title=title, runs=runs, commits=made, errors=errors, finding=wrong, **({"not_compared": limits} if limits else {}))
         shutil.rmtree(repo.parent, ignore_errors=True)
         shutil.rmtree(base)
         return len(wrong)
@@ -1267,13 +1553,14 @@ def main():
         if args.all:
             return harness.all()
         if args.controls:
-            return harness.controls()
+            return bool(harness.controls() or harness.uncompared)
         if args.children:
-            return bool(harness.children(args.scenarios or list(CHILDREN)))
+            return bool(harness.children(args.scenarios or list(CHILDREN)) or harness.uncompared)
         if args.parallel:
-            return bool(harness.parallel() + (0 if MACOS else harness.stale()))
+            return bool(harness.parallel() + (0 if MACOS else harness.stale()) or harness.uncompared)
         names = args.scenarios or list(WRITES if args.contents else SCENARIOS)
-        return bool(sum(harness.scenario(name, formats) for name in names for formats in args.formats.split(",")))
+        findings = sum(harness.scenario(name, formats) for name in names for formats in args.formats.split(","))
+        return bool(findings or harness.uncompared)
     finally:
         harness.remove()
 
