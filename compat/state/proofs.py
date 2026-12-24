@@ -9,6 +9,8 @@ PROGRAM is upstream's installed git; --git can be ori, to see that it does the s
 import argparse, collections, hashlib, os, re, shutil, struct, subprocess, sys, tempfile, time, zlib
 from pathlib import Path
 
+import snapshot
+
 WORK = Path(os.environ.get("ORI_WORK", Path(__file__).resolve().parents[2] / ".work"))
 HELPERS = WORK / "upstream/t/helper"
 
@@ -142,6 +144,30 @@ def copied(git, _):
         recorded = re.search(r"mtime: (\d+):(\d+)", t.sh("git ls-files --debug x"))
         same = int(recorded[1]) * 10 ** 9 + int(recorded[2]) == (t.path / "x").stat().st_mtime_ns
         print(f"  {name}: the times {'of the copy' if same else 'before the copy'}")
+
+
+def status_writes(git, _):
+    """t1092.65 and .79, the unmodified tests at different moments of a second: git status, also that of git stash pop,
+    writes the index again if a file has the second of the index; whether the tree of a directory is valid after
+    git status depends on the moment, too."""
+    script = "t1092-sparse-checkout-compatibility"
+    for test in 65, 79:
+        found = collections.Counter()
+        for i in range(12):
+            with tempfile.TemporaryDirectory() as directory:
+                env = {"PATH": "/usr/bin:/bin:/usr/sbin", "HOME": directory, "TEST_DIRECTORY": str(WORK / "upstream/t"), "TEST_OUTPUT_DIRECTORY": directory,
+                       "GIT_TEST_INSTALLED": str(git.parent), "GIT_TEST_EXEC_PATH": str(git.parents[1] / "libexec/git-core")}
+                time.sleep((1 + i / 12 - time.time() % 1) % 1)
+                subprocess.run(["sh", f"./{script}.sh", "--debug", f"--run=1,2,{test}"], cwd=WORK / "upstream/t", env=env, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, check=True)
+                trash = Path(directory, f"trash directory.{script}")
+                if test == 65:
+                    trace = (trash / "trace2.txt").read_text()
+                    found[f"git stash pop and git status write the index {len(re.findall('region_enter.*do_write_index', trace))} times"] += 1
+                else:
+                    lines = snapshot.parse_index((trash / "sparse-checkout/.git/index").read_bytes(), [], {}).splitlines()
+                    found[next(line for line in lines if line.startswith("tree /deep/deeper1/deepest "))] += 1
+        print("\n".join(f"  .{test}, {n} times: {what}" for what, n in found.most_common()))
 
 
 def orders(git, times):
@@ -307,7 +333,7 @@ def counted(t, times, script, status):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, rewritten, between, reused, filtered, refreshed, copied, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, delta_threads, helper_end, push_options)}
+PROOFS = {f.__name__: f for f in (big, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, delta_threads, helper_end, push_options)}
 
 
 def main():

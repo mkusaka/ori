@@ -733,6 +733,13 @@ def rules(_):
     checked = lambda *sizes: [entry(oid, path, "file", size) for (oid, path, _), size in zip(marked, sizes)]
     bug = ["START", "init handshake complete", "IN: clean a 57 [OK] -- OUT: 57 . [OK]", "STOP"]
     delay = "test-tool rot13-filter --log=bug.log clean smudge delay"
+    deepest = "tree /deep/deeper1/deepest "
+    parts = ("region_enter", "", 1, "index", '"label":"do_write_index","msg":"/t/sparse-index/.git/index.lock"'), ("region_enter", "", 2, "cache_tree", '"label":"write"'), \
+        ("region_leave", '"t_rel":"<time>",', 2, "cache_tree", '"label":"write"'), ("data", '"t_abs":"<time>","t_rel":"<time>",', 2, "index", '"key":"write/version","value":"3"'), \
+        ("data", '"t_abs":"<time>","t_rel":"<time>",', 2, "index", '"key":"write/cache_nr","value":"27"'), \
+        ("region_leave", '"t_rel":"<time>",', 1, "index", '"label":"do_write_index","msg":"/t/sparse-index/.git/index.lock"')
+    event = [f'{{"event":"{what}","sid":"<0>/<1>","thread":"main","time":"<time>","file":"<place>","repo":1,{times}"nesting":{n},"category":"{kind}",{rest}}}'
+             for what, times, n, kind, rest in parts]
     written = lambda size: entry("ec932cccb47c0e03981d9c1c58aba68b439a0f10", "test.t", "file-ctime-mtime", size)
     for script, kind, where, x, y, others in [
         ("t0021-x", "state", "repo/bug.log", bug * 2, bug, [([*bug, "IN: clean b 57 [OK] -- OUT: 57 . [OK]"],), (bug[:-1],), ([*bug, "x"],), ("where", "repo-cloned/bug.log"), ("t0022-x",)]),
@@ -741,6 +748,11 @@ def rules(_):
         ("t0021-x", "signals", "git commit -m test commit", ["['15 to another process']"], ["[]"], [(["['9 to another process']"],), (["['11']"],), ("where", "git commit -m x")]),
         ("t0021-x", "state", ".git/index", [entry("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "empty-in-repo", "file", 18)], [entry("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "empty-in-repo", "file", 0)],
          [([entry("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "empty-in-repo", "file", 17)],), ([entry("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "empty-in-worktree", "file", 18)],)]),
+        ("t1092-x", "state", "trace2.txt", ["{}", *event, "{}"], ["{}", "{}"],
+         [(["{}", *event[:-1], "{}"],), (["{}", *event[1:], "{}"],), (["{}"],), (["{}", *event[:4], event[4].replace("27", "28"), event[5], "{}"],),
+          ([*(line.replace("<0>/<1>", "<0>") for line in event), "{}", "{}"],), ("where", "trace"), ("t1091-x",)]),
+        ("t1092-x", "state", "sparse-checkout/.git/index", ["tree . -1 -", deepest + "-1 -"], ["tree . -1 -", f"{deepest}1 aaff74984cccd156a469afa7d9ab10e4777beb24"],
+         [([f"{deepest}-1 -"],), (["tree . -1 -", f"{deepest}1 {H}"],), (["tree . -1 -"],), (["tree . 1 " + H, deepest + "-1 -"],), ("where", "full-checkout/.git/index")]),
         # Two rules for lines of one file
         ("t0021-x", "state", ".git/index", [*checked(46, 0), written(57)], [*checked(0, 100), written(0)],
          [([*checked(0, 100), written(5)],), ([*checked(5, 100), written(0)],), ([checked(0)[0], written(0)],), ([*checked(0, 100), written(0), "x"],)]),

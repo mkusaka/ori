@@ -398,7 +398,7 @@ def about(rules, kind, where):
 def by_rules(rules, a, b):
     """The lines that rules explain, as an expression, and the class: the last one in EXAMINED
     of the rules that are needed, or empty if something is left. a and b are lists of lines."""
-    simple = [r for r in rules if r[3] not in ("*", "order", *FORMS) and not r[3].startswith(("words ", "order ", "distinct ", "each "))]
+    simple = [r for r in rules if r[3] not in ("*", "order", *FORMS) and not r[3].startswith(("words ", "order ", "distinct ", "each ", "block "))]
     explained = "|".join(r[3] for r in simple) or "(?!)"
     left = [[line for line in lines if not re.fullmatch(explained, line)] for lines in (a, b)]
     needed = [r[4] for r in simple if any(re.fullmatch(r[3], line) for line in changes(a, b))]
@@ -415,6 +415,11 @@ def by_rules(rules, a, b):
             each = [[re.fullmatch(way[5:], x) is not None or x for x in side] for side in left]
             if left[0] != left[1] and each[0] == each[1]:
                 return "(?!)", max(needed + [rule], key=EXAMINED.index)
+            continue
+        if way.startswith("block "):  # some lines that only occur together
+            whole = [re.sub(rf"(?m)^(?:{way[6:]})\n", "", "\n".join([*side, ""])) for side in (a, b)]
+            if whole[0] == whole[1]:
+                return "(?!)", rule
             continue
         if lines == "*" or way == "order" and sorted(rest[0]) == sorted(rest[1]) or way == "distinct" and set(rest[0]) == set(rest[1]) or (
                 some and some[0] == some[1] and sorted(a) == sorted(b)) or lines.startswith("words ") and all(
