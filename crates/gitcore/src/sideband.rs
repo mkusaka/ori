@@ -8,7 +8,7 @@ use crate::color::{
     color_parse, git_config_colorbool, is_terminal_dumb, want_color_fd,
 };
 use crate::config::{KeyValueInfo, config_error_nonbool, git_config_bool, git_die_config_linenr, repo_config};
-use crate::cstdlib::c_str;
+use crate::cstdlib::{StrCase, c_str};
 use crate::ctype::{isalnum, iscntrl, isspace};
 use crate::parse::git_parse_maybe_bool;
 use crate::pkt_line::{PacketReadStatus, packet_header};
@@ -265,7 +265,7 @@ fn maybe_colorize_sideband(dest: &mut Vec<u8>, src: &[u8]) {
         // Match case insensitively, so we colorize output from existing servers
         // regardless of the case that they use for their messages. We only
         // highlight the word precisely, so "successful" stays uncolored.
-        if src.get(..len).is_some_and(|word| word.eq_ignore_ascii_case(keyword.as_bytes()))
+        if src.get(..len).is_some_and(|word| word.strcaseeq(keyword.as_bytes()))
             && !src.get(len).is_some_and(|c| isalnum(*c))
         {
             dest.extend_from_slice(color);

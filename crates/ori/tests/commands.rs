@@ -952,3 +952,70 @@ fn git_dir_of_merge_programs() {
         }
     }
 }
+
+/// strcasecmp() is that of the system and depends on the locale: 0xc3 equals
+/// 0xe3 with UTF-8 on macOS and in locales of one byte per character, where i
+/// is not the small letter of I in Turkish.
+#[test]
+fn case_in_locales() {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(pair) = Pair::new("locales") else { return };
+    let index = b"100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\t";
+    let object = pair.compare(&["hash-object", "-w", "--stdin"], "");
+    assert!(index[7..].starts_with(object.trim().as_bytes()));
+    pair.file(".mailmap", b"Mapped <new@x> <\xc3@x>\n", 0o644);
+    pair.file(".gitattributes", b"\xc3 one\nx\xc3* two\nWIN three\n", 0o644);
+    pair.file(".gitignore", b"\xc3\n*\xc3\nIGN\n", 0o644);
+    pair.compare(&["-c", "user.name=a", "-c", "user.email=a@x", "commit", "-q", "--allow-empty", "-m", "x"], "");
+    let mut locales = Vec::new();
+    for locale in ["C", "en_US.UTF-8", "en_US.ISO8859-1", "de_DE.ISO-8859-1", "tr_TR.ISO8859-9"] {
+        let env = [("LC_ALL", locale)];
+        let ignore_case = ["-c", "core.ignorecase=true"];
+        for config in [&[][..], &ignore_case] {
+            let run = |args: &[&str], input: &[u8]| pair.compare_env(&[config, args].concat(), &env, input);
+            let paths = b"\xc3\0\xe3\0x\xe3y\0win\0a\xe3\0ign\0";
+            run(&["check-attr", "-z", "--stdin", "-a"], paths);
+            run(&["check-ignore", "-v", "-n", "-z", "--stdin"], paths);
+            run(&["update-index", "--index-info"], &[&index[..], b"\xc3\n", index, b"\xe3\n", index, b"I\n"].concat());
+            run(&["ls-files", "-s"], b"");
+            for path in [&b"\xe3\n"[..], b"i\n"] {
+                let icase = [&b":(icase)"[..], path].concat();
+                run(&["rm", "-q", "--cached", "--ignore-unmatch", "--pathspec-from-file=-"], &icase);
+                run(&["ls-files", "-s"], b"");
+            }
+            run(&["read-tree", "--empty"], b"");
+            for color in ["WHITE", "BRIGHTwhite", "Italic", "reset MAGENTA"] {
+                run(&["-c", &format!("a.b={color}"), "config", "--type=color", "a.b"], b"");
+            }
+        }
+        let mapped = pair.compare_env(&["check-mailmap", "--stdin"], &env, b"A <\xe3@x>\nB <\xc3@x>\n");
+        if mapped.lines().next().is_some_and(|line| line.contains("Mapped")) {
+            locales.push(locale);
+        }
+        // An argument that is not UTF-8.
+        let [theirs, ours] = ["theirs", "ours"].map(|side| {
+            let mut cmd = pair.command(side);
+            cmd.env("LC_ALL", locale).args(["interpret-trailers", "--if-exists=addIfDifferent", "--trailer"]);
+            cmd.arg(std::ffi::OsStr::from_bytes(b"Key: \xe3")).arg(pair.root.join(side).join("message"));
+            std::fs::write(pair.root.join(side).join("message"), b"x\n\nKey: \xc3\n").unwrap();
+            let out = cmd.output().unwrap();
+            (out.status.code(), text(&out.stdout), text(&out.stderr))
+        });
+        assert_eq!(theirs, ours, "{locale}");
+    }
+    if cfg!(target_os = "macos") {
+        assert_eq!(locales, ["en_US.UTF-8", "en_US.ISO8859-1", "tr_TR.ISO8859-9"]);
+    }
+
+    // Characters whose first bytes differ in "case" only.
+    for branch in ["\u{e9}", "\u{30ac}", "\u{c8}", "Z", "a"] {
+        pair.compare(&["branch", branch], "");
+    }
+    for locale in ["C", "en_US.UTF-8", "en_US.ISO8859-1"] {
+        let env = [("LC_ALL", locale)];
+        for sort in ["--sort=refname", "--sort=-refname", "--sort=contents:subject"] {
+            pair.compare_env(&["for-each-ref", "--ignore-case", sort], &env, "");
+            pair.compare_env(&["branch", "--ignore-case", sort], &env, "");
+        }
+    }
+}

@@ -5,6 +5,7 @@
 //! whether index-pack has found the new pack self-contained; the caller hands
 //! over the lock file of that pack instead.
 
+use crate::cstdlib::StrCase;
 use crate::hash::ObjectId;
 use crate::odb::{ForEachObjectOptions, ODB_FOR_EACH_OBJECT_PROMISOR_ONLY};
 use crate::oidtree::OidPrefix;
@@ -94,7 +95,7 @@ fn connectivity_check_mode(repo: &'static Repository, opt: &CheckConnectedOption
     }
     let algorithm = repo.config_get_string_tmp("transfer.connectivitycheck").unwrap_or_else(|| b"full".to_vec());
     for mode in ["full", "incremental", "auto"] {
-        if algorithm.eq_ignore_ascii_case(mode.as_bytes()) {
+        if algorithm.strcaseeq(mode.as_bytes()) {
             return mode.into();
         }
     }

@@ -12,7 +12,7 @@ use crate::commit::{
 use crate::commit_reach::{
     AheadBehindCount, ContainsCache, ahead_behind, commit_contains, get_branch_base_for_tip, tips_reachable_from_bases,
 };
-use crate::cstdlib::{strtol, strtol_checked, strtol_i, strtoul_ui, strtoumax};
+use crate::cstdlib::{strcasecmp, strtol, strtol_checked, strtol_i, strtoul_ui, strtoumax};
 use crate::ctype::isspace;
 use crate::date::{parse_date_format, show_date};
 use crate::diff::want_color;
@@ -2230,10 +2230,6 @@ fn compare_detached_head(a: &RefArrayItem, b: &RefArrayItem) -> Ordering {
     is_head(b).cmp(&is_head(a))
 }
 
-fn casecmp(a: &[u8], b: &[u8]) -> Ordering {
-    a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase))
-}
-
 fn cmp_ref_sorting(s: &RefSorting, atom: &UsedAtom, a: &RefArrayItem, b: &RefArrayItem) -> Ordering {
     let value = |item: &'_ RefArrayItem| match item.values() {
         Ok(_) => {}
@@ -2250,7 +2246,7 @@ fn cmp_ref_sorting(s: &RefSorting, atom: &UsedAtom, a: &RefArrayItem, b: &RefArr
     let cmp = if s.sort_flags & REF_SORTING_VERSION != 0 {
         versioncmp_configured(until_nul(va.s()), until_nul(vb.s())).cmp(&0)
     } else if atom.cmp_type.get() == CmpType::Str {
-        if s.sort_flags & REF_SORTING_ICASE != 0 { casecmp(va.s(), vb.s()) } else { va.s().cmp(vb.s()) }
+        if s.sort_flags & REF_SORTING_ICASE != 0 { strcasecmp(va.s(), vb.s()) } else { va.s().cmp(vb.s()) }
     } else {
         va.value.cmp(&vb.value)
     };
@@ -2376,7 +2372,7 @@ impl RefArray {
             let cmp = sorting.iter().map(|s| cmp_ref_sorting(s, &atoms[s.atom], a, b)).find(|cmp| cmp.is_ne());
             cmp.unwrap_or_else(|| {
                 if first.sort_flags & REF_SORTING_ICASE != 0 {
-                    casecmp(&a.refname, &b.refname)
+                    strcasecmp(&a.refname, &b.refname)
                 } else {
                     a.refname.cmp(&b.refname)
                 }

@@ -6,7 +6,7 @@ use crate::builtin::branch::COLOR_BRANCH_SLOTS;
 use crate::builtin::commit::COLOR_STATUS_SLOTS;
 use crate::config::{KeyValueInfo, config_error_nonbool, parse_config_key, repo_config};
 use crate::config_list::CONFIG_NAME_LIST;
-use crate::cstdlib::atoi;
+use crate::cstdlib::{StrCase, atoi, strncasecmp};
 use crate::diff::COLOR_DIFF_SLOTS;
 use crate::environment::git_default_config;
 use crate::exec_cmd::{execv_git_cmd, system_path};
@@ -215,9 +215,7 @@ fn exec_man_cmd(cmd: &[u8], page: &[u8]) {
 /// As upstream compares no more than the length of the name, a prefix of a
 /// supported viewer counts as well.
 fn supported_man_viewer(name: &[u8]) -> bool {
-    ["man", "woman", "konqueror"]
-        .iter()
-        .any(|v| v.as_bytes().get(..name.len()).is_some_and(|v| v.eq_ignore_ascii_case(name)))
+    ["man", "woman", "konqueror"].iter().any(|v| strncasecmp(v.as_bytes(), name, name.len()).is_eq())
 }
 
 struct HelpConfig {
@@ -268,12 +266,12 @@ impl HelpConfig {
     }
 
     fn exec_viewer(&self, name: &[u8], page: &[u8]) {
-        let info = self.man_viewer_info.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name));
+        let info = self.man_viewer_info.iter().rev().find(|(n, _)| n.strcaseeq(name));
         let info = info.map(|(_, info)| &info[..]);
-        match (&name.to_ascii_lowercase()[..], info) {
-            (b"man", _) => exec_man_man(info, page),
-            (b"woman", _) => exec_woman_emacs(info, page),
-            (b"konqueror", _) => exec_man_konqueror(info, page),
+        match (name, info) {
+            (v, _) if v.strcaseeq(b"man") => exec_man_man(info, page),
+            (v, _) if v.strcaseeq(b"woman") => exec_woman_emacs(info, page),
+            (v, _) if v.strcaseeq(b"konqueror") => exec_man_konqueror(info, page),
             (_, Some(cmd)) => exec_man_cmd(cmd, page),
             (_, None) => warning!("'{}': unknown man viewer.", b(name)),
         }

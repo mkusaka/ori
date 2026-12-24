@@ -8,6 +8,7 @@
 // Licensed under the GPL, version 2 or later.
 
 use crate::abspath::is_absolute_path;
+use crate::cstdlib::StrCase;
 use crate::quote::sq_quote_argv_pretty;
 use crate::repository::Repository;
 use crate::usage::{b, errno, strerror};
@@ -42,9 +43,9 @@ impl TraceKey {
                 &env
             }
         };
-        if trace.is_empty() || trace == b"0" || trace.eq_ignore_ascii_case(b"false") {
+        if trace.is_empty() || trace == b"0" || trace.strcaseeq(b"false") {
             self.fd.store(0, Relaxed);
-        } else if trace == b"1" || trace.eq_ignore_ascii_case(b"true") {
+        } else if trace == b"1" || trace.strcaseeq(b"true") {
             self.fd.store(2, Relaxed);
         } else if trace.len() == 1 && trace[0].is_ascii_digit() {
             self.fd.store(i32::from(trace[0] - b'0'), Relaxed);

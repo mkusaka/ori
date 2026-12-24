@@ -4,6 +4,7 @@
 // Copyright (C) Johannes Schindelin, 2005
 
 use crate::abspath::{absolute_path, is_absolute_path, is_dir_sep, realpath};
+use crate::cstdlib::StrCase;
 use crate::ctype::{isalnum, isalpha, isspace};
 use crate::exec_cmd::system_path;
 use crate::hash::ObjectId;
@@ -274,7 +275,7 @@ fn include_by_path(kvi: &KeyValueInfo, path: Option<&[u8]>, cond: &[u8], icase: 
                 return None;
             }
             let (p, t) = (&pattern[..prefix], &text[..prefix]);
-            if if icase { !p.eq_ignore_ascii_case(t) } else { p != t } {
+            if if icase { !p.strcaseeq(t) } else { p != t } {
                 return None;
             }
         }
@@ -1758,7 +1759,7 @@ impl StoreData<'_> {
                 return error!("invalid section name '{}'", b(var));
             }
             let (name, want) = (&var[..var.len() - 1], &self.key[..self.baselen]);
-            is_keys_section = if cs.subsection_case_sensitive { name.eq_ignore_ascii_case(want) } else { name == want };
+            is_keys_section = if cs.subsection_case_sensitive { name.strcaseeq(want) } else { name == want };
             self.is_keys_section = is_keys_section;
             if is_keys_section {
                 self.section_seen = true;
@@ -2420,5 +2421,5 @@ pub fn parse_config_key<'a>(var: &'a [u8], section: &[u8]) -> Option<(Option<&'a
 }
 
 pub fn lookup_config(mapping: &[Option<&str>], var: &[u8]) -> Option<usize> {
-    mapping.iter().position(|n| n.is_some_and(|n| n.as_bytes().eq_ignore_ascii_case(var)))
+    mapping.iter().position(|n| n.is_some_and(|n| n.as_bytes().strcaseeq(var)))
 }

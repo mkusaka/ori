@@ -4,7 +4,7 @@ use crate::alloc::CommitRef;
 use crate::color::{GIT_COLOR_BLUE, GIT_COLOR_GREEN, GIT_COLOR_RED, GIT_COLOR_RESET, GitColorbool, color_parse};
 use crate::commit::{check_commit_signature, find_commit_header, list_iter};
 use crate::config::{git_config_string, repo_config};
-use crate::cstdlib::{strtol, strtoumax};
+use crate::cstdlib::{StrCase, strtol, strtoumax};
 use crate::ctype::{isalnum, isprint, isspace};
 use crate::date::{DateMode, DateModeType, Timestamp, date_overflows, show_date};
 use crate::diff::{ColorDiff, diff_get_color, want_color};
@@ -1012,7 +1012,7 @@ impl TrailerFormat {
 
     /// `format_trailers_from_commit()`
     pub fn format(&self, msg: &[u8], out: &mut Vec<u8>) {
-        let filter = |key: &[u8]| self.keys.iter().any(|item| item.eq_ignore_ascii_case(key));
+        let filter = |key: &[u8]| self.keys.iter().any(|item| item.strcaseeq(key));
         let opts = ProcessTrailerOptions {
             filter: if self.keys.is_empty() { None } else { Some(&filter) },
             separator: self.opts.separator.clone(),

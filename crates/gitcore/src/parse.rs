@@ -3,6 +3,7 @@
 //! Failures return `None` and leave the reason in `errno` (`EINVAL` or
 //! `ERANGE`), as the C functions do.
 
+use crate::cstdlib::StrCase;
 use crate::usage::{b, set_errno};
 use crate::wrapper::getenv;
 
@@ -83,9 +84,9 @@ pub fn strtoumax(s: &[u8], base: u32) -> (u64, usize) {
 fn get_unit_factor(end: &[u8]) -> Option<u64> {
     match end {
         b"" => Some(1),
-        b"k" | b"K" => Some(1024),
-        b"m" | b"M" => Some(1024 * 1024),
-        b"g" | b"G" => Some(1024 * 1024 * 1024),
+        v if v.strcaseeq(b"k") => Some(1024),
+        v if v.strcaseeq(b"m") => Some(1024 * 1024),
+        v if v.strcaseeq(b"g") => Some(1024 * 1024 * 1024),
         _ => None,
     }
 }
@@ -295,7 +296,7 @@ pub fn git_parse_maybe_bool_text(value: Option<&[u8]>) -> Option<bool> {
     let Some(value) = value else {
         return Some(true);
     };
-    let is = |words: [&[u8]; 3]| words.iter().any(|w| value.eq_ignore_ascii_case(w));
+    let is = |words: [&[u8]; 3]| words.iter().any(|w| value.strcaseeq(w));
     if value.is_empty() || is([b"false", b"no", b"off"]) {
         Some(false)
     } else if is([b"true", b"yes", b"on"]) {

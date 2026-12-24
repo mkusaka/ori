@@ -1,6 +1,7 @@
 //! Taking e-mails apart. Ported from mailinfo.c.
 
 use crate::config::{config_error_nonbool, git_config_bool, repo_config};
+use crate::cstdlib::{StrCase, strcasestr};
 use crate::ctype::isspace;
 use crate::environment::git_default_config;
 use crate::hex::hex2chr;
@@ -86,10 +87,6 @@ fn find(s: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn find_byte(s: &[u8], c: u8) -> Option<usize> {
     s.iter().position(|&x| x == c)
-}
-
-fn strcasestr(s: &[u8], needle: &[u8]) -> Option<usize> {
-    cstr(s).windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle))
 }
 
 /// The byte at `i`, or the terminating NUL.
@@ -196,7 +193,7 @@ fn slurp_attr(line: &[u8], name: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn has_attr_value(line: &[u8], name: &[u8], value: &[u8]) -> bool {
-    slurp_attr(line, name).is_some_and(|v| v.eq_ignore_ascii_case(value))
+    slurp_attr(line, name).is_some_and(|v| v.strcaseeq(value))
 }
 
 fn skip_header<'a>(line: &'a [u8], hdr: &str) -> Option<&'a [u8]> {

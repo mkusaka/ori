@@ -2,6 +2,7 @@
 
 use crate::color::{GitColorbool, color_parse, git_config_colorbool, want_color_fd};
 use crate::config::{config_error_nonbool, git_config_bool};
+use crate::cstdlib::StrCase;
 use crate::parse::git_env_bool;
 use crate::strbuf;
 use crate::usage::b;
@@ -208,8 +209,8 @@ pub fn git_default_advice_config(var: &[u8], value: Option<&[u8]>) -> i32 {
         return 0;
     }
     if let Some(slot) = var.strip_prefix(b"color.advice.") {
-        let is_reset = slot.eq_ignore_ascii_case(b"reset");
-        if !is_reset && !slot.eq_ignore_ascii_case(b"hint") {
+        let is_reset = slot.strcaseeq(b"reset");
+        if !is_reset && !slot.strcaseeq(b"hint") {
             return 0;
         }
         let Some(value) = value else { return config_error_nonbool(var) };
@@ -218,7 +219,7 @@ pub fn git_default_advice_config(var: &[u8], value: Option<&[u8]>) -> i32 {
         return 0;
     }
     let Some(key) = var.strip_prefix(b"advice.") else { return 0 };
-    if let Some(i) = KEYS.iter().position(|k| k.as_bytes().eq_ignore_ascii_case(key)) {
+    if let Some(i) = KEYS.iter().position(|k| k.as_bytes().strcaseeq(key)) {
         LEVELS[i].store(if git_config_bool(var, value) { LEVEL_ENABLED } else { LEVEL_DISABLED }, Relaxed);
     }
     0

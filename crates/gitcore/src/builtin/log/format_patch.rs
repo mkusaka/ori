@@ -11,7 +11,7 @@ use crate::commit_reach::{repo_get_merge_bases, repo_get_merge_bases_many, repo_
 use crate::config::{
     KeyValueInfo, config_error_nonbool, git_config_bool, git_config_pathname, git_config_string, repo_config,
 };
-use crate::cstdlib::strtol_i;
+use crate::cstdlib::{StrCase, strtol_i};
 use crate::ctype::isspace;
 use crate::date::{DateModeType, time_now};
 use crate::diff::*;
@@ -155,7 +155,7 @@ impl FormatConfig {
     fn add_header(&mut self, value: &[u8]) {
         let len = value.iter().rposition(|&c| c != b'\n').map_or(0, |i| i + 1);
         let value = &value[..len];
-        let has_prefix = |prefix: &[u8]| value.len() >= 4 && value[..4].eq_ignore_ascii_case(prefix);
+        let has_prefix = |prefix: &[u8]| value.len() >= 4 && value[..4].strcaseeq(prefix);
         if has_prefix(b"to: ") {
             self.extra_to.push(value[4..].to_vec());
         } else if has_prefix(b"cc: ") {
@@ -177,7 +177,7 @@ fn parse_cover_from_description(arg: Option<&[u8]>) -> CoverFromDescription {
 }
 
 fn git_format_config(var: &[u8], value: Option<&[u8]>, kvi: &KeyValueInfo, cfg: &mut FormatConfig) -> i32 {
-    let is = |s: &[u8]| value.is_some_and(|value| value.eq_ignore_ascii_case(s));
+    let is = |s: &[u8]| value.is_some_and(|value| value.strcaseeq(s));
     match var {
         b"format.headers" => match value {
             None => die!("format.headers without value"),

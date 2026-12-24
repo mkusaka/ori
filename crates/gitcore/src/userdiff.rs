@@ -3,6 +3,7 @@
 
 use crate::attr::{AttrValue, StaticAttrCheck};
 use crate::config::{git_config_bool, git_config_string, parse_config_key};
+use crate::cstdlib::StrCase;
 use crate::notes_cache::NotesCache;
 use crate::read_cache::IndexState;
 use crate::regex::{REG_EXTENDED, REG_ICASE, RegMatch, Regex};
@@ -587,7 +588,7 @@ pub fn userdiff_config(k: &[u8], v: Option<&[u8]>) -> i32 {
                 }
                 return ret;
             }
-            b"binary" if v.is_some_and(|v| v.eq_ignore_ascii_case(b"auto")) => drv.binary = -1,
+            b"binary" if v.is_some_and(|v| v.strcaseeq(b"auto")) => drv.binary = -1,
             b"binary" => drv.binary = i32::from(git_config_bool(k, v)),
             b"command" => return string(&mut drv.external.cmd, k, v),
             b"trustexitcode" => drv.external.trust_exit_code = git_config_bool(k, v),

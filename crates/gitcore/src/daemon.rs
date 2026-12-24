@@ -1,7 +1,7 @@
 //! `git daemon`, a server for the Git protocol. Ported from daemon.c.
 
 use crate::abspath::{is_dir_sep, is_directory};
-use crate::cstdlib::{c_str, strtol_i, strtoumax};
+use crate::cstdlib::{StrCase, c_str, strtol_i, strtoumax};
 use crate::path::daemon_path_is_unaliased;
 use crate::pkt_line::{LARGE_PACKET_MAX, packet_read, packet_write_fmt};
 use crate::repository::the_repository;
@@ -131,7 +131,7 @@ impl HostInfo {
         let given = |args: &[u8]| args.first().is_some_and(|&c| c != 0);
         if given(extra_args) {
             self.saw_extended_args = true;
-            if extra_args.len() >= 5 && extra_args[..5].eq_ignore_ascii_case(b"host=") {
+            if extra_args.len() >= 5 && extra_args[..5].strcaseeq(b"host=") {
                 let val = c_str(&extra_args[5..]);
                 loginfo(format_args!("Extended attribute \"host\": {}", b(val)));
                 if !val.is_empty() {

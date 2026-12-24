@@ -1,7 +1,7 @@
 //! `git shortlog`. Ported from builtin/shortlog.c.
 
 use crate::config::repo_config;
-use crate::cstdlib::strtoumax;
+use crate::cstdlib::{StrCase, strtoumax};
 use crate::environment::git_default_config;
 use crate::hash::HashAlgo;
 use crate::pager::isatty;
@@ -103,9 +103,9 @@ fn parse_group_option(log: &mut Shortlog, arg: Option<&[u8]>, unset: bool) -> i3
         log.groups = 0;
         log.trailers.clear();
         log.format.clear();
-    } else if arg.eq_ignore_ascii_case(b"author") {
+    } else if arg.strcaseeq(b"author") {
         log.groups |= SHORTLOG_GROUP_AUTHOR;
-    } else if arg.eq_ignore_ascii_case(b"committer") {
+    } else if arg.strcaseeq(b"committer") {
         log.groups |= SHORTLOG_GROUP_COMMITTER;
     } else if let Some(field) = arg.strip_prefix(b"trailer:") {
         log.groups |= SHORTLOG_GROUP_TRAILER;
