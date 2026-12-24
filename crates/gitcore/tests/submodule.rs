@@ -264,7 +264,7 @@ fn work_trees() {
         let ours = std::process::Command::new(repo_tool())
             .args(["submodule", "superproject"])
             .env("GIT_EXEC_PATH", repo.text(&["--exec-path"]))
-            .env("PATH", format!("{}:/usr/bin:/bin", repo.text(&["--exec-path"])))
+            .env("PATH", repo.path())
             .current_dir(repo.dir.join(dir))
             .output()
             .unwrap();

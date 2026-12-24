@@ -37,7 +37,7 @@ impl Watched {
         let repo = Repo::new(name, "sha1")?;
         let bin = repo.dir.join("bin");
         fs::create_dir(&bin).unwrap();
-        symlink(our_git(), bin.join("git")).unwrap();
+        upstream::programs::install(our_git().as_ref(), &bin);
         let bin = bin.to_str().unwrap().to_owned();
         if separate_git_dir {
             repo.git(&["init", "-q", "--separate-git-dir=real.git", "work"]);

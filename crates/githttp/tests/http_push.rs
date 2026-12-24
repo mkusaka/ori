@@ -164,7 +164,7 @@ impl Dav {
         let shell = |program: &str, dir: &str, exec: &Path| {
             let mut cmd = test.command(Path::new("/bin/sh"));
             cmd.args(["-c", &test.fill(program)]).current_dir(test.root.join(dir)).env("GIT_EXEC_PATH", exec);
-            cmd.env("PATH", format!("{}:/usr/bin:/bin", exec.display())).env("EMAIL", "a&b@example.com");
+            cmd.env("PATH", test.path(exec)).env("EMAIL", "a&b@example.com");
             cmd.env("URL", test.fill(URL)).env("GIT_HTTP_MAX_REQUESTS", "1");
             for role in ["AUTHOR", "COMMITTER"] {
                 cmd.env(format!("GIT_{role}_NAME"), "A").env(format!("GIT_{role}_EMAIL"), "a@example.com");

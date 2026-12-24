@@ -3,6 +3,9 @@
 //! exit code and every file of the repositories. Upstream is a test observer
 //! only; see loose_objects.rs for how it is found.
 
+#[path = "../../ori/tests/programs/mod.rs"]
+mod programs;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
@@ -40,6 +43,7 @@ struct Pair {
 impl Drop for Pair {
     fn drop(&mut self) {
         if !std::thread::panicking() {
+            programs::check_others(&self.root.join("another-git"));
             let _ = fs::remove_dir_all(&self.root);
         }
     }
@@ -160,11 +164,13 @@ impl Pair {
             [] => unreachable!(),
         };
         let clock = format!("{} +0100", self.clock.load(Ordering::Relaxed));
+        let others = self.root.join("another-git");
+        let others = programs::refuse_others(&others).display();
         let mut cmd = Command::new(program);
         cmd.args(args.iter().map(|a| a.replace("$PWD", dir.to_str().unwrap())))
             .current_dir(&dir)
             .env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin", self.upstream.display()))
+            .env("PATH", format!("{}:{others}:/usr/bin:/bin", self.upstream.display()))
             .env("HOME", &dir)
             .env("LC_ALL", "C")
             .env("TZ", "UTC")

@@ -5,8 +5,12 @@
 //! message when it has not been built.
 #![allow(dead_code)] // each test crate uses a part
 
+#[path = "../../../ori/tests/programs/mod.rs"]
+mod programs;
+
 use gitcore::repository::{Repository, the_repository};
 use gitcore::setup::setup_git_directory;
+use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -35,6 +39,7 @@ pub struct Repo {
 impl Drop for Repo {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+        programs::check_others(&self.others());
     }
 }
 
@@ -83,6 +88,19 @@ impl Repo {
         Some(repo)
     }
 
+    /// Beside the repository, where it does not show up as untracked.
+    fn others(&self) -> PathBuf {
+        PathBuf::from(format!("{}-another-git", self.dir.display()))
+    }
+
+    /// Commands that are run must not be those of another version.
+    fn path(&self) -> OsString {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let others = programs::refuse_others(&self.others()).to_owned();
+        let dirs = [self.upstream.clone(), others].into_iter().chain(std::env::split_paths(&path));
+        std::env::join_paths(dirs).unwrap()
+    }
+
     pub fn try_git(&self, args: &[&str], input: &[u8]) -> Output {
         let mut cmd = Command::new(self.upstream.join("git"));
         cmd.arg(format!("--exec-path={}", self.upstream.display())).args(args).current_dir(&self.dir);
@@ -109,7 +127,7 @@ impl Repo {
 
     pub fn test_tool_in(&self, args: &[&str], input: &[u8]) -> Output {
         let mut cmd = Command::new(self.upstream.join("t/helper/test-tool"));
-        cmd.args(args).current_dir(&self.dir).env("GIT_EXEC_PATH", &self.upstream);
+        cmd.args(args).current_dir(&self.dir).env("GIT_EXEC_PATH", &self.upstream).env("PATH", self.path());
         run(isolate(&mut cmd), input)
     }
 
@@ -119,10 +137,7 @@ impl Repo {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args([name, "--exact", "--nocapture", "--test-threads=1"]).current_dir(&self.dir);
         isolate(&mut cmd).env("PACKS_TEST_JOB", job).env("GIT_EXEC_PATH", &self.upstream);
-        // Commands that are run must not be those of another version.
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let dirs = std::iter::once(self.upstream.clone()).chain(std::env::split_paths(&path));
-        cmd.env("PATH", std::env::join_paths(dirs).unwrap());
+        cmd.env("PATH", self.path());
         if self.trace {
             cmd.env("GIT_TRACE", "1");
         }

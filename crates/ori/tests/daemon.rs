@@ -2,6 +2,8 @@
 //! upstream if it has been built, and compares what they do. The handling of
 //! single requests is compared by `compat/diff/cases/servers`.
 
+mod programs;
+
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::symlink;
@@ -14,6 +16,9 @@ struct TempDir(PathBuf);
 
 impl Drop for TempDir {
     fn drop(&mut self) {
+        for side in ["ours", "theirs"] {
+            programs::check_others(&self.0.join(side).join("another-git"));
+        }
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -43,6 +48,8 @@ impl Daemon {
     fn start(program: &Path, exec_path: &Path, dir: &Path, args: &[&str]) -> Daemon {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let log = dir.join("log");
+        let others = dir.join("another-git");
+        let path = format!("{}:{}:/usr/bin:/bin", exec_path.display(), programs::refuse_others(&others).display());
         let child = Command::new(program)
             .args(["--verbose", "--reuseaddr", "--listen=127.0.0.1", &format!("--port={port}")])
             .arg(format!("--base-path={}", dir.display()))
@@ -51,7 +58,7 @@ impl Daemon {
             .current_dir(dir)
             .env("GIT_EXEC_PATH", exec_path)
             // The daemon looks for "git" only here; the one of the system must not take its place.
-            .env("PATH", format!("{}:/usr/bin:/bin", exec_path.display()))
+            .env("PATH", path)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("HOME", dir)
             .stdin(Stdio::null())
@@ -125,9 +132,7 @@ fn request(daemon: &Daemon, path: &str) -> Vec<u8> {
     read_all(s)
 }
 
-fn session(program: &Path, git: &Path, root: &Path) -> (Vec<u8>, Vec<u8>, Vec<String>) {
-    std::fs::create_dir_all(root.join("bin")).unwrap();
-    symlink(git, root.join("bin/git")).unwrap();
+fn session(program: &Path, root: &Path) -> (Vec<u8>, Vec<u8>, Vec<String>) {
     let repo = root.join("repo.git");
     for dir in ["objects", "refs"] {
         std::fs::create_dir_all(repo.join(dir)).unwrap();
@@ -168,11 +173,11 @@ fn serves_connections() {
     let root = std::env::temp_dir().join(format!("ori-daemon-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let root = TempDir(root.canonicalize().unwrap());
-    let ours = session(
-        Path::new(env!("CARGO_BIN_EXE_git-daemon")),
-        Path::new(env!("CARGO_BIN_EXE_git")),
-        &root.0.join("ours"),
-    );
+    for side in ["ours", "theirs"] {
+        std::fs::create_dir_all(root.0.join(side).join("bin")).unwrap();
+    }
+    programs::install(Path::new(env!("CARGO_BIN_EXE_git")), &root.0.join("ours/bin"));
+    let ours = session(Path::new(env!("CARGO_BIN_EXE_git-daemon")), &root.0.join("ours"));
     assert!(ours.0.starts_with(b"0008ACK\n0000"), "{}", ours.0.escape_ascii());
     assert_eq!(ours.1.escape_ascii().to_string(), "003aERR access denied or repository not exported: /missing");
 
@@ -185,7 +190,8 @@ fn serves_connections() {
         eprintln!("SKIPPED: no upstream git build found; set ORI_WORK");
         return;
     };
-    let theirs = session(&upstream.join("git-daemon"), &upstream.join("git"), &root.0.join("theirs"));
+    symlink(upstream.join("git"), root.0.join("theirs/bin/git")).unwrap();
+    let theirs = session(&upstream.join("git-daemon"), &root.0.join("theirs"));
     assert_eq!(ours.0, theirs.0);
     assert_eq!(ours.1, theirs.1);
     assert_eq!(ours.2, theirs.2);
