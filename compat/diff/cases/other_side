@@ -1,0 +1,15 @@
+# The socket of git credential-cache--daemon
+~/up credential-cache store <id; git credential-cache get <q; echo "-- $?"; git credential-cache erase <q; ~/up credential-cache get <q; git credential-cache exit; ls ~/.cache/git/credential
+git credential-cache store <id; ~/up credential-cache get <q; echo "-- $?"; ~/up credential-cache erase <q; git credential-cache get <q; ~/up credential-cache exit; ls ~/.cache/git/credential
+~/up credential-cache --timeout=100 store <auth; git credential-cache get <qauth; echo --; git credential-cache get <q; git credential-cache exit
+git credential-cache --timeout=100 store <auth; ~/up credential-cache get <qauth; echo --; ~/up credential-cache get <q; ~/up credential-cache exit
+# The socket of git fsmonitor--daemon, and its answers in the index
+cd r && ~/up fsmonitor--daemon start; git fsmonitor--daemon status; git config core.fsmonitor true; git status -s; echo y >a; echo y >d/y; git status -s; ~/up status -s; git ls-files -f; git fsmonitor--daemon stop; ~/up fsmonitor--daemon status
+cd r && git fsmonitor--daemon start; ~/up fsmonitor--daemon status; ~/up config core.fsmonitor true; ~/up status -s; echo y >a; echo y >d/y; ~/up status -s; git status -s; ~/up ls-files -f; ~/up fsmonitor--daemon stop; git fsmonitor--daemon status
+# Extensions of the index that the other one uses: the counters show how much
+cd r && ~/up update-index --untracked-cache && ~/up status -s >/dev/null && sleep 1 && ~/up status -s >/dev/null && ~/perf git status -s; echo --; echo y >d/z; ~/perf git status -s; ~/perf ~/up status -s
+cd r && git update-index --untracked-cache && git status -s >/dev/null && sleep 1 && git status -s >/dev/null && ~/perf ~/up status -s; echo --; echo y >d/z; ~/perf ~/up status -s; ~/perf git status -s
+cd r && perl -e 'printf "100644 %s\tn%05d\n", "1" x $ARGV[0], $_ for 1 .. 40005' $(git rev-parse HEAD | tr -d '\n' | wc -c) | git -c index.threads=4 update-index --index-info; perl -0777 -ne 'print /IEOT/ ? unpack("H*", substr $_, $-[0], 80) : "no", "\n", /EOIE/ ? unpack("H*", substr $_, $-[0]) : "no", "\n"' .git/index | cut -c1-160; ~/perf ~/up -c index.threads=4 ls-files -s | cksum; ~/up -c index.threads=4 update-index --index-version 4; ~/perf git -c index.threads=4 ls-files -s | cksum
+# The session id, whose second part is a hash of the name of the host
+git -c transfer.advertiseSID=true receive-pack --advertise-refs r | tr ' \0' '\n\n' | sed -n 's/^session-id=[0-9]\{8\}T[0-9]\{6\}\.[0-9]\{6\}Z-\([^-]*\)-P[0-9a-f]\{8\}$/\1/p'
+GIT_TRACE2_EVENT=1 GIT_TRACE2_PARENT_SID= git -c alias.x='!git version' x 2>&1 | sed -n 's/^.*"sid":"[^-]*-\([^-]*\)-P[0-9a-f]\{8\}\(\/\{0,1\}\)[^-]*\(-[^-]*\)\{0,1\}\(-P[0-9a-f]\{8\}\)\{0,1\}",.*/\1\2\3/p' | sort -u

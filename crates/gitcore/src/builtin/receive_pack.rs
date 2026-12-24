@@ -765,8 +765,9 @@ impl ReceivePack {
     fn prepare_push_cert_nonce(&self, stamp: u64) -> Vec<u8> {
         let text = xstrfmt!("{}:{}", b(&self.service_dir), stamp);
         let seed = self.cert_nonce_seed.as_deref().unwrap_or_default();
+        // The seed is the text, not the key. Other instances of the server compare the nonce.
         // RFC 2104 5. HMAC-SHA1 or HMAC-SHA256
-        xstrfmt!("{}-{}", stamp, hmac_hash(the_repository().hash_algo(), seed, &text))
+        xstrfmt!("{}-{}", stamp, hmac_hash(the_repository().hash_algo(), &text, seed))
     }
 
     fn check_nonce(&mut self, buf: &[u8]) -> NonceStatus {
