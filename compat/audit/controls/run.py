@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Negative controls: shows which mistakes of an implementation the harnesses find.
 
-usage: run.py [--upstream DIR] [--jobs N] [diff] [report] [suite] [events]
+usage: run.py [--upstream DIR] [--jobs N] [diff] [report] [suite] [events] [limits]
+              [signals]
 
 diff    Upstream's git with one mistake (mistake.py) is the subject of compat/diff/run.py. Without a
         mistake there must be no finding. GAPS stay unnoticed.
@@ -9,6 +10,10 @@ report  compat/harness/report.py gets made-up results with one defect each.
 suite   compat/harness/run.py runs a script of the test suite with a git that makes a mistake.
 events  compat/diff/run.py and compat/harness/run.py get made-up start times of fseventsd, and tests that fail a number
         of times: which run again, and what the result is.
+limits  compat/diff/run.py with a limit of 5 seconds and lines that meet it, or one of their own, with one
+        program or with both, in each of the runs of a line: they never count as equal.
+signals compat/diff/run.py with a command that a signal ends in the middle of a line: it is never recorded as 0,
+        and SIGPIPE is accepted only for a command that writes to a pipe, as a class of its own.
 
 compat/interop/self_test.py --controls and compat/faults/run.py --controls do the same for those.
 """
@@ -228,6 +233,97 @@ def events(args, scratch):
             yield found == expected and right, f"events: {kind}: {title}", f"{found} after {len(times)} runs, exit {status}"
 
 
+def signals(args, scratch):
+    """Ends of a command in the middle of a line: what counts, and what is in the results."""
+    git = args.upstream / "bin-wrappers/git"
+    cases = {
+        "SIGPIPE without a pipe": ("git version --build-options; echo end", 13, "unexpected", ""),
+        "SIGPIPE before a pipe of another command": ("git version --build-options; echo end | cat", 13, "unexpected", ""),
+        "SIGPIPE of the command that reads the pipe": ("echo in | git version --build-options; echo end", 13, "unexpected", ""),
+        "SIGPIPE of a command that writes to a pipe": ("git version --build-options | head -1", 13, "equal apart from SIGPIPE in a pipe", "|"),
+        "SIGTERM of a command that writes to a pipe": ("git version --build-options | head -1", 15, "unexpected", "|"),
+        "SIGKILL of a command that writes to a pipe": ("git version --build-options | head -1", 9, "unexpected", "|"),
+    }
+    for number, (title, (line, signal, expected, pipe)) in enumerate(cases.items()):
+        place = scratch / str(number)
+        (place / "cases").mkdir(parents=True)
+        (place / "cases/signal").write_text(f"{line}\n")
+        wrapper = program(place / "ori", git, None) / "bin/git"
+        # Its output is all there: only the status differs. The runner itself asks without a line.
+        wrapper.write_text(f'#!/bin/sh\n{shlex.quote(str(git))} "$@" || exit\ntest "$CASES" = "" || kill -{signal} $$\n')
+        done = subprocess.run([sys.executable, str(COMPAT / "diff/run.py"), "--upstream", args.upstream, "--ori", place / "ori", "--jobs", "1",
+                               "--dir", place / "cases", "--results", place / "results", "-v"], capture_output=True, text=True,
+                              env={**os.environ, "ORI_WORK": str(WORK)})
+        try:
+            record = json.loads((place / "results/results.jsonl").read_text())
+        except (OSError, ValueError):
+            yield False, f"signals: {title}", f"no result: {done.stdout}{done.stderr}"
+            continue
+        ends = [[x.split(":")[0] for x in record.get(f"{side} commands", {})] for side in ("upstream", "ori")]
+        yield (record["result"] == expected and ends == [["0" + pipe], [f"{128 + signal}{pipe}"]] and (done.returncode == 0) == (expected != "unexpected"),
+               f"signals: {title}", f"{record['result']}, recorded {ends}")
+
+
+def limits(args, scratch):
+    git = args.upstream / "bin-wrappers/git"
+    slow, shell = "sleep 20", "git -c alias.x='!sh ../home/x' x"
+    # The line, what ../home/x does, what ori does before each command, the result, and where the limit is.
+    cases = {
+        "none": (f"{shell}; git version", "echo out; echo err >&2", "", "equal", []),
+        "with both": (shell, slow, "", "not run", ["upstream: timeout", "ori: timeout"]),
+        "only with ori": ("git hash-object -t blob /dev/null", "", slow, "not run", ["ori: timeout"]),
+        "with both, in the run with one pipe": (
+            shell, "echo out; echo err >&2; perl -e 'sleep 20 if (stat STDOUT)[1] == (stat STDERR)[1]'", "", "not run",
+            ["upstream with one pipe: timeout", "ori with one pipe: timeout"]),
+        "with both, in the run for the statuses": (
+            f"case $PATH in *observers*) {slow};; esac; git version", "", "", "not run",
+            ["upstream, status of a command: timeout", "ori, status of a command: timeout"]),
+        "of the line, with both": ("sleep 4 | perl -e 'alarm 1; exec @ARGV' git hash-object --stdin", "", "", "not run",
+                                   ["upstream: 142", "ori: 142"]),
+        "of a command in the middle, with both": (
+            f"{shell}; echo end", "exec perl -e 'kill ALRM => getppid; sleep 1'", "", "not run",
+            [f"{side}, status of a command: 142: git -c alias.x=!sh ../home/x x" for side in ("upstream", "ori")]),
+        "of a program that a command starts, with both": (
+            "printf 'protocol=x\\nhost=y\\n' | git -c credential.helper='!kill -ALRM $$; :' credential fill", "", "", "not run", None),
+        "that a line waits for": ("waits:" + shell, slow, "", "unexpected", []),
+    }
+
+    def one(case):
+        number, (title, (line, script, before, expected, where)) = case
+        place = scratch / str(number)
+        (place / "cases").mkdir(parents=True)
+        (place / "cases/limit").write_text(f"{line}\n")
+        (place / "cases/limit.setup").write_text(f"cat >../home/x <<'END'\n{script}\nEND\n")
+        wrapper = program(place / "ori", git, None) / "bin/git"
+        if before:
+            wrapper.write_text(f'#!/bin/sh\ntest "$1" = version || {before}\nexec {shlex.quote(str(git))} "$@"\n')
+        traced = ["--processes"] if where is None else []
+        done = subprocess.run([sys.executable, str(COMPAT / "diff/run.py"), "--upstream", args.upstream, "--ori", place / "ori", "--jobs", "1",
+                               *traced, "--limit", "5", "--dir", place / "cases", "--results", place / "results"], capture_output=True, text=True,
+                              env={**os.environ, "ORI_WORK": str(WORK)})
+        try:
+            record = json.loads((place / "results/results.jsonl").read_text())
+        except (OSError, ValueError):
+            return title, False, f"no result: {done.stdout}{done.stderr}"
+        met = [x.removeprefix("  time limit: ") for x in record["report"] if x.startswith("  time limit: ")]
+        counted = re.search(r"^1 cases: (\d) equal.* (\d) unexpected(, 1 not run \(time limit\))?$", done.stdout, re.M)
+        right = record["result"].startswith(expected) and (met == where or traced and [x.split(":")[0] for x in met] == ["upstream, in the trace", "ori, in the trace"]) and (done.returncode != 0) == (expected != "equal")
+        right = right and counted and [counted[1] == "1", counted[2] == "1", bool(counted[3])] == [
+            expected == x for x in ("equal", "unexpected", "not run")]
+        # A quick command takes 0.0 seconds, rounded; a run that met the limit at least as long as that.
+        times = record["seconds"]
+        right = right and "upstream status" in record and all(isinstance(times[side]["output"], float) for side in ("upstream", "ori"))
+        for x in met:
+            side, run = re.match(r"(\w+)(.*?): ", x).groups()
+            if x.endswith(": timeout"):
+                right = right and times[side][{"": "output", " with one pipe": "one pipe"}.get(run, "statuses")] >= 5
+        return title, right, f"{record['result']}, exit {done.returncode}: {', '.join(met) or 'no limit met'}"
+
+    with cf.ThreadPoolExecutor(args.jobs) as pool:
+        for title, right, detail in pool.map(one, enumerate(cases.items())):
+            yield right, f"limits: {title}", detail
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--upstream", default=WORK / "upstream", type=Path)
@@ -236,9 +332,9 @@ def main():
     args = ap.parse_args()
     args.upstream = args.upstream.resolve()
     bad = 0
-    for name in args.parts or ["diff", "report", "suite", "events"]:
+    for name in args.parts or ["diff", "report", "suite", "events", "limits", "signals"]:
         with tempfile.TemporaryDirectory(prefix="ori-controls-") as scratch:
-            for good, title, detail in {"diff": diff, "report": report, "suite": suite, "events": events}[name](args, Path(scratch).resolve()):
+            for good, title, detail in {"diff": diff, "report": report, "suite": suite, "events": events, "limits": limits, "signals": signals}[name](args, Path(scratch).resolve()):
                 bad += not good
                 print(f"{'ok' if good else 'WRONG'}\t{title}\t{detail}", flush=True)
     print(f"{bad} wrong" if bad else "all as expected")

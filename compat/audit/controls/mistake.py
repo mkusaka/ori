@@ -49,7 +49,10 @@ if name == "files that come and go" and args[0] == "commit" and os.fork() == 0:
     end = time.monotonic() + 10
     while time.monotonic() < end and dot.exists():
         for n in range(200):
-            os.close(os.open(dot / f"x{n}", os.O_CREAT, 0o600))
+            try:
+                os.close(os.open(dot / f"x{n}", os.O_CREAT, 0o600))
+            except FileNotFoundError:  # the runner has removed the directory: the end of this
+                os._exit(0)
         for n in range(200):
             (dot / f"x{n}").unlink(missing_ok=True)
     os._exit(0)
