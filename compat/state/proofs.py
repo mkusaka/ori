@@ -272,6 +272,26 @@ def push_options(git, times):
         counted(t, times // 10 if "test" in name else 3, f"git -C w push ../up.git {options} HEAD:refs/for/main 2>&1 | grep 'error:' | grep -v 'failed to push' >err; true", 0)
 
 
+def early_ends(git, times):
+    """t0005.4, t5411.32, .38, .57 and .95: who comes first of two programs, the one that ends or the one that writes to it or waits for it."""
+    t = Trash(git)
+    t.sh("git init -q w; cd w; test-tool genrandom foo 16384 >file; git add file")
+    found = collections.Counter(t.sh("cd w; ( (git diff --cached --binary; echo $? >&3) | : ) 3>&1").strip() for _ in range(times))
+    print(f"  exit status of git diff, whose reader ends at once: {', '.join(f'{n} times {status}' for status, n in found.most_common())}")
+    t = Trash(git)
+    t.sh("git init -q --bare up.git; git -C up.git config receive.procReceiveRefs refs/for; git -C up.git config receive.advertisePushOptions true; "
+         "git init -q w; git -C w commit -q --allow-empty -m one; mkdir -p up.git/hooks")
+    hook = t.path / "up.git/hooks/proc-receive"
+    for end in "die-read-version", "die-read-push-options":
+        hook.write_text(f"#!/bin/sh\nprintf >&2 '# proc-receive hook\\n'\ntest-tool proc-receive -v --{end}\n")
+        hook.chmod(0o755)
+        print(f"  a hook with --{end}:")
+        counted(t, times, "git -C w push ../up.git -o a=b HEAD:refs/for/main 2>&1 | grep 'error:' | grep -v 'failed to push' | sort >err; true", 0)
+    t.sh("git -C up.git config receive.advertisePushOptions false")
+    print("  what git push and its git receive-pack have written when git push has ended, without support for push options:")
+    counted(t, times, "git -C w push -o a=b ../up.git HEAD:refs/for/main >out 2>&1; cp out err; sleep 0.1; cmp -s out err || echo '(and more after that)' >>err; true", 0)
+
+
 def duplicates(git, _):
     """t5308.3, the order of equal objects in the index of a pack: write_idx_file() sorts by the name only, with
     qsort(). That of macOS keeps the order of up to 7 elements, glibc, ori and upstream built with
@@ -475,7 +495,7 @@ def counted(t, times, script, status):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, fetch_error, push_options)}
+PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, fetch_error, push_options, early_ends)}
 
 
 def main():
