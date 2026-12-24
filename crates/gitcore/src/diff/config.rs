@@ -620,4 +620,31 @@ impl DiffOptions {
         }
         options
     }
+
+    /// `struct diff_options opts = { 0 }` without `repo_diff_setup()`: the configuration does not apply, files are
+    /// broken into pairs and renames are not detected.
+    pub fn zeroed(r: &'static Repository) -> DiffOptions {
+        DiffOptions {
+            orderfile: None,
+            a_prefix: None,
+            b_prefix: None,
+            flags: DiffFlags::default(),
+            use_color: GitColorbool::Never,
+            context: 0,
+            interhunkcontext: 0,
+            break_opt: 0,
+            detect_rename: 0,
+            line_termination: 0,
+            rename_limit: 0,
+            dirstat_permille: 0,
+            abbrev: 0,
+            ws_error_highlight: 0,
+            xdl_opts: 0,
+            submodule_format: DiffSubmoduleFormat::default(),
+            output_indicators: [0; 3],
+            color_moved: ColorMoved::No,
+            color_moved_ws_handling: 0,
+            ..DiffOptions::new(r)
+        }
+    }
 }

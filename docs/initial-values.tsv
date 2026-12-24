@@ -1,0 +1,42 @@
+# The initial values of the structures that C sets up in more than one way (zeros, a macro, a function), and the fields
+# that each caller sets, compared with ori. "different, no effect" means that no result, file, exit status, output for
+# machines or started process depends on the field. Compared by reading, except for what is "fixed", which has a test.
+# structure and how C sets it up	C place	ori place (below crates/gitcore/src)	result
+struct diff_options: repo_diff_setup()	all callers (diff, log, blame, status, merge-ort, rerere, submodule, stash, notes)	DiffOptions::new() in diff/config.rs	same
+struct diff_options: { NULL }	add-interactive.c run_revert	add_interactive.rs revert_selected	fixed: used the settings of repo_diff_setup(); git commit --interactive found renames, left a reverted file in the index and committed it
+struct diff_options: memset	builtin/reset.c read_from_tree	builtin/reset.rs read_from_tree	different, no effect: DiffOptions::new() with break_opt 0; git reset reads only the default configuration, which sets none of the other fields (break_opt fixed in 47fdd21)
+struct diff_options: zeros of REV_INFO_INIT	revision.c repo_init_revisions (pruning)	revision.rs RevInfo::new	different, no effect: DiffOptions::new(); only compares trees with own callbacks, and the fields that this reads are equal
+struct diff_options: copies	combine-diff.c diff_tree_combined, diff-lib.c show_interdiff, builtin/last-modified.c populate_paths_from_revs	DiffOptions::copy() in combine_diff.rs, diff_lib.rs, builtin/last_modified.rs	same
+struct rev_info: repo_init_revisions()	all callers	RevInfo::new() in revision.rs	same
+struct rev_info: REV_INFO_INIT	builtin/log.c (cover letter), builtin/name-rev.c	RevInfo::new() in builtin/log.rs, builtin/name_rev.rs	different, no effect: diffopt is set up; only the formatter reads the structure, and color is set explicitly
+struct setup_revision_opt	all callers	SetupRevisionOpt in revision.rs	same
+struct unpack_trees_options	all callers	UnpackTreesOptions in unpack_trees.rs	same, except for head_idx
+struct unpack_trees_options: head_idx -1	callers without a head (checkout, clone, archive, stash, sparse-checkout, merge-ort)	0	different, no effect: only compared with i + 1, which is at least 1
+struct merge_options	all callers	merge options of merge_ort.rs	same
+struct merge_options: buffer_output, obuf	merge-ort.c	none	different, no effect: merge-ort only asserts them
+struct checkout: CHECKOUT_INIT	all callers, with mv, stash, difftool, checkout-index and the checkout worker	entry.rs	same
+struct child_process	all callers (about 229): no_stdin, no_stdout, no_stderr, stdout_to_stderr, git_cmd, use_shell, silent_exec_failure, clean_on_exit, wait_after_clean, close_object_store, dir, env, trace2 names	run_command.rs and callers	same
+struct run_process_parallel_opts	all callers	run_command.rs	same; a slot is reset after a failed start, which is deliberate
+struct run_hooks_opt: RUN_HOOKS_OPT_INIT	17 callers	hook.rs and callers	same
+struct check_connected_options	8 callers and bundle.c	connected.rs and callers	same
+struct fetch_pack_args	builtin/fetch-pack.c, transport.c	fetch_pack.rs and callers	same
+struct send_pack_args	builtin/send-pack.c, transport.c	send_pack.rs and callers	same
+struct transport, struct git_transport_options	transport.c transport_get and callers	transport.rs	same; unlock_at_exit is an addition of ori
+struct transport_ls_refs_options, options of ls-refs	all callers	transport.rs, ls_refs.rs	same
+struct object_info and its flags, flags of odb_has_object()	all callers except http-push.c and http-walker.c	odb.rs and callers	same
+flags of odb_has_object()	http-push.c, http-walker.c	http_push.rs, http_walker.rs of crates/githttp	same
+struct ref_transaction, flags of updates, resolving and iteration	all callers	refs.rs and callers	same
+struct dir_struct and its flags	all callers	DirStruct in dir.rs	same
+struct pathspec: flags and magic of parse_pathspec()	all callers	parse_pathspec() in pathspec.rs	same
+struct grep_opt	grep.c grep_init and callers	grep.rs	same
+struct apply_state	apply.c init_apply_state and callers	apply.rs	same
+struct ll_merge_options	all callers	callers	same
+struct rebase_options	builtin/rebase.c	builtin/rebase.rs	same
+struct replay_opts	sequencer.c, builtin/revert.c, builtin/rebase.c	sequencer.rs	same
+struct replay_opts: action -1	builtin/history.c	action of a pick	different, no effect: the structure is only used to parse the list of commits
+struct pack_objects options, struct pack_idx_option	builtin/pack-objects.c, builtin/index-pack.c, bulk-checkin.c	builtin/pack_objects, builtin/index_pack.rs	same
+struct pretty_print_context	all callers	pretty.rs and callers	same
+strbuf_expand	-	-	no structure to set up
+struct lock_file: LOCK_DIE_ON_ERROR, LOCK_REPORT_ON_ERROR, LOCK_NO_DEREF, timeout, mode	87 callers	lockfile.rs and callers	same
+open(), mkstemp(), fopen(): flags and mode	all callers of the compared structures and locks	callers	same
+struct config_options	all callers	config.rs and callers	same
