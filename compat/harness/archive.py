@@ -4,7 +4,7 @@
 usage: archive.py LABEL [--os darwin] [--logs FILE...]
 
 Writes compat/results/<os>-<commit>/: the records of all lanes and what identifies
-the build (meta.json), as they are, the report made from them, and the logs of the
+the build (meta.json) and the numbers of processes, as they are, the report made from them, and the logs of the
 comparisons with upstream (compat/diff). Refuses lanes of different builds or of
 a modified checkout. Existing results are never overwritten.
 """
@@ -35,6 +35,8 @@ def main():
         (out / f"{lane.name}.meta.json").write_text(json.dumps(meta, indent=1) + "\n")
         # No time in the header: the same results give the same file.
         (out / f"{lane.name}.jsonl.gz").write_bytes(gzip.compress((lane / "results.jsonl").read_bytes(), 9, mtime=0))
+        if (lane / "processes").exists():
+            (out / f"{lane.name}.processes.gz").write_bytes(gzip.compress((lane / "processes").read_bytes(), 9, mtime=0))
     report = subprocess.run([sys.executable, str(Path(__file__).parent / "report.py"), a.label, "--os", a.os,
                              *(x for c in ("environment", "display", "different", "unsupported", "not-run")
                                for x in ("--list", c))], capture_output=True, text=True)

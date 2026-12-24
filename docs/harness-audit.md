@@ -39,6 +39,9 @@ upstream compares heap addresses: up/up varies (1 of 12, 3 of 12, 2 of 12 runs).
 | Names of reftables, `sharedindex.*`, `.merge_file_*` in conflict markers | Random or a hash over times | Up/up varies in every run | Narrow enough. Two tables with the same update range no longer replace each other | - |
 | Prefix of the installation | Two directories | - | Necessary | - |
 | Modification times | Clock | As above | Gap closed for files and directories: kept, set by the command, or set to another time (such as that of a commit). The times of two changes in one command are not told apart | other modification time, file written again, temporary file |
+| Time at which the command started | The clock of file systems is a tick or more behind `clock_gettime()` on Linux | In a virtual machine new files seemed to be set to an old time | Fixed: taken from a file made just before | - |
+| Status of commands in the middle of a line, in pipes and in `$(...)` | Was not compared unless the line prints it: `compat/audit/statuses.py` lists 8,684 of 21,426 commands, in 4,082 of 13,117 lines | - | Gap closed: these lines run once more with observers in place of the programs. An end by SIGPIPE counts as 0. 5 commands are not observed (`$!`, `waits:`) | hidden exit status; all 12 lines of `scalar` that e7a84b2 and c0b724c changed |
+| Processes left in the background, such as `git maintenance run --auto --detach` | They change the repository while it is read | The runner failed on a lock file that vanished; `maintenance.lock` was a false difference on macOS | Fixed: the runner waits for them. One that stays for 60 s is unexpected, also with both, and an error in a setup: the lock of maintenance that a setup had started stayed in the copies (`hook`). The pipe that they inherit has a number from 100 on; at 4 to 12 it changed what `GIT_TRACE=5` does | a process left behind |
 | Extended attributes | `com.apple.provenance` is the system's | As above | Gap closed, all others are compared | extended attribute |
 | Order of stdout against stderr | - | As above | Gap closed: if both have output and nothing else differs, both run again with one pipe for the two | stdout before stderr |
 | Were not compared, are now: hard links, mode of the top directory, unreadable directories and files | - | Stable | Fixed | another hard link and others |
@@ -90,8 +93,10 @@ Changes of cases that had shown a difference:
 | --- | --- | --- |
 | `report.py` ended with 0 whatever it found | Fixed: 1 for "different", "unsupported", "not-run" and problems | report: all 14 defects ended with 0 before |
 | Timeouts, bail-outs, scripts that fail without a failed test, known breakages without a result, tests unknown to upstream | Were not shown. Now "problem" lines. In cand3: t1092 timed out in every lane, t1517 has 31 known breakages without a result | report |
+| `t1517`, 13 tests in each lane that do not run with ori | They are second copies. The script makes its tests for each program in the exec path, without the suffix; upstream's build directory has ten scripts twice, as `git-submodule` and `git-submodule.sh`. ori is tested as installed, where each is there once, and passes that one test. They stay in the denominator as "not run" | - |
 | Classes "environment", "display" | Narrow, listed test by test in `differences.tsv` | report |
 | `--update` | Replaces results; now listed as "again" | - |
+| A machine without processes left (24 December, 05:09 to 05:22) | Not noticed: tests that expect a failure pass, two sides fail alike. `compat/exhaustion.py` records the number; scripts that ran at more than 80 % of a limit, or without a record, are now a "problem". Runs made before have no record and so get one, too | report: 7 cases |
 | Matching by title and occurrence | Sound | "one of two tests with the same title fails" |
 | Skipped with upstream too | GPG 321, GPG2 95, GPGSM 33, TTY 132 tests are not evaluated. 86 commands in a terminal by hand: no difference that upstream alone does not show | - |
 | Templates and Perl modules are upstream's in all lanes | ori's own are not tested by the suite; compared by hand: equal but for paths; `Git/SVN` is missing | - |
@@ -264,5 +269,7 @@ at those that a rule explains, finds that not all are marks, and returns nothing
   completely, 399 lines of 14 case files, 169 with mixed servers, and all changed lines.
 * The Rust tests were read and compiled, not run. `compat/faults`: only `--controls` and the
   signals to the group were run.
+* `compat/exhaustion.py` was run on macOS only. `compat/state`, `compat/faults` and `compat/interop` do not
+  use it by themselves, and `compat/manifest/generate.py` does not ask for it in the runs of upstream.
 * Windows was not looked at.
 * `b5494e7` (`pack.threads=1`) was not measured.

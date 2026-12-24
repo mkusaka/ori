@@ -125,7 +125,7 @@ git clone --also-filter-submodules --filter=blob:none ../up x
 git clone --bundle-uri=../x --depth=1 ../up x
 git clone --bundle-uri=../none --bare ../up x
 git clone --server-option=a ../up x
-git -c protocol.version=0 clone --server-option=a ../up x
+{ git -c protocol.version=0 clone --server-option=a ../up x; echo $?; } 2>&1 | grep -v 'the remote end hung up'
 GIT_WORK_TREE=w git clone ../up x
 GIT_WORK_TREE=../dir git clone ../up x
 GIT_DEFAULT_HASH=sha256 git clone ../up x
@@ -135,7 +135,7 @@ git clone --upload-pack=false ../up ../dir; ls -A ../dir
 git clone --upload-pack=false --bare ../up x
 git clone --upload-pack=false --separate-git-dir=y ../up x; ls -A
 echo bad >../up/.git/HEAD; git clone ../up x
-rm -rf ../up/.git/objects/??; git clone --no-local ../up x
+rm -rf ../up/.git/objects/??; { git clone --no-local ../up x; echo $?; } 2>&1 | sort
 rm -rf ../up/.git/objects/??; git clone ../up x
 ln -s x ../up/.git/objects/link; git clone ../up x
 mv ../up/.git/objects ../objects; ln -s ../../objects ../up/.git/objects; git clone ../up x

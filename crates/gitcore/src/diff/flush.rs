@@ -477,7 +477,7 @@ pub fn diff_free(options: &mut DiffOptions) {
     if options.close_file {
         // Other copies of the options can still refer to the stream.
         if let DiffFile::Stream(stream) = &options.file {
-            stream.borrow_mut().flush();
+            stream.borrow_mut().close_shared();
         }
         options.file = DiffFile::None;
     }

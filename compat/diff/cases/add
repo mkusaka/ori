@@ -60,6 +60,8 @@ cd r && touch .git/index.lock && git add a
 cd r && printf 'a\r\n' >a && git -c core.autocrlf=input add a; git ls-files -s
 cd r && printf 'a\r\n' >a && git -c core.autocrlf=input -c core.safecrlf=true add a; git ls-files -s
 cd r && printf 'c\r\n' >c && git add c && echo '* text=auto' >.gitattributes && git add --renormalize . && git ls-files -s
+cd r && chmod 000 a && git add --renormalize .; echo $?; git ls-files -s; chmod 644 a
+cd r && chmod 000 a && git add --renormalize --ignore-errors --chmod=+x .; echo $?; git ls-files -s; chmod 644 a
 cd r && git -c core.symlinks=false add link && git ls-files -s
 cd r && rm -r d && echo f >d && git add d && git ls-files -s
 cd r && rm a && mkdir a && echo f >a/f && git add a && git ls-files -s

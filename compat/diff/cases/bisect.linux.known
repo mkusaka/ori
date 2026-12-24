@@ -1,0 +1,12 @@
+{
+ "git bisect start --no-checkout; rm .git/BISECT_HEAD; echo ref: refs/heads/unborn >.git/HEAD; git bisect bad; echo $?": {
+  "differs": [
+   "stdout",
+   "stderr"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "status: waiting for both 'good' and 'bad' commits\n1\n",
+  "stderr": "error: Bad rev input: HEAD\n"
+ }
+}

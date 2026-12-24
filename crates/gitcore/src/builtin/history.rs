@@ -89,7 +89,7 @@ fn fill_commit_message(
     let Some(stream) = fopen_write(&path, libc::O_TRUNC) else {
         return error_errno!("could not open '{}'", b(&path));
     };
-    let stream = Rc::new(RefCell::new(stream));
+    let stream = stream.shared();
     s.fp = DiffFile::Stream(stream.clone());
 
     out.extend_from_slice(default_message);
@@ -112,7 +112,7 @@ fn fill_commit_message(
     s.collect_changes_trees(old_tree, new_tree);
     s.print();
     s.fp = DiffFile::Stdout;
-    if !Rc::into_inner(stream).is_some_and(|stream| stream.into_inner().close()) {
+    if !stream.borrow_mut().close_shared() {
         die_errno!("could not write to '{}'", b(&path));
     }
 

@@ -21,7 +21,9 @@ them, "broken" if it fails as well. Without a result they are problems, see belo
 What the classes do not show is listed as "problem": scripts that failed, timed
 out or bailed out although no test says so, something that is not ported after
 the last test, tests that ori fails and upstream skips, and tests that upstream
-does not have. Scripts that ran again with --update are listed as "again".
+does not have. Scripts that ran while the machine had nearly no process left are
+problems as well (compat/exhaustion.py), whatever their results: a test that
+expects a failure passes then. Scripts that ran again with --update are listed as "again".
 
 The exit status is 1 if anything but "match", "environment" and "display" is in
 the denominator, or if there is a problem.
@@ -35,6 +37,9 @@ import argparse, hashlib, json, os, re, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "compat"))
+sys.dont_write_bytecode = True
+import exhaustion
 RUNS = Path(os.environ.get("ORI_WORK", ROOT / ".work")) / "runs"
 MANIFEST = ROOT / "compat" / "manifest"
 LANES = list(json.loads((Path(__file__).parent / "lanes.json").read_text()))
@@ -93,6 +98,7 @@ def evaluate(rows, examined, label, lane):
     if not path.exists():
         return None
     tests, problems, expected_ids = {}, [], set()
+    processes, unrecorded = exhaustion.load(path.with_name("processes")), 0
     excluded = {script for script, _, kind, _, _ in rows if kind == "excluded"}
     for record in map(json.loads, path.open()):
         if record["script"] not in excluded:
@@ -101,11 +107,19 @@ def evaluate(rows, examined, label, lane):
                 problems.append(f"{record['script']}: timed out")
             elif record["exit"] and not failed:
                 problems.append(f"{record['script']}: exit status {record['exit']} without a failed test")
+            begin = record.get("started")
+            if short := begin and exhaustion.short(processes, begin, begin + record["seconds"]) or not begin and exhaustion.NOT_RECORDED:
+                if short == exhaustion.NOT_RECORDED:
+                    unrecorded += 1
+                else:
+                    problems.append(f"{record['script']}: {short}")
             if record["bail"]:
                 problems.append(f"{record['script']}: {record['bail']}")
             if record.get("unported"):
                 problems.append(f"{record['script']}: not ported, after the last test: {'; '.join(record['unported'])}")
         tests.update(zip(numbered(record["script"], map(title, record["tests"])), record["tests"]))
+    if unrecorded:
+        problems.append(f"{unrecorded} scripts: {exhaustion.NOT_RECORDED}")
     result = {}
     names = {}
     for script, _, _, results, name in rows:

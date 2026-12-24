@@ -143,7 +143,6 @@ fn execlp(path: &[u8], argv: &[&[u8]]) {
     let args: Vec<_> = argv.iter().map(|a| cstr(a)).collect();
     let mut ptrs: Vec<_> = args.iter().map(|a| a.as_ptr()).collect();
     ptrs.push(std::ptr::null());
-    stdio::flush_stdout();
     // SAFETY: NUL-terminated strings in a null-terminated array.
     unsafe { libc::execvp(path.as_ptr(), ptrs.as_ptr()) };
 }

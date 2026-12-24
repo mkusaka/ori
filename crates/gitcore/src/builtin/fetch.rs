@@ -45,7 +45,7 @@ use crate::run_command::{
     ChildProcess, ParallelTasks, RunProcessParallelOpts, run_auto_maintenance, run_command, run_processes_parallel,
 };
 use crate::shallow::is_repository_shallow;
-use crate::stdio::{Stream, atexit, exit, stderr, stdin};
+use crate::stdio::{SharedStream, Stream, exit, stderr, stdin};
 use crate::string_list::StringList;
 use crate::submodule::{FetchSubmodulesOpts, SubmoduleRecurseMode, check_for_new_submodule_commits, fetch_submodules};
 use crate::submodule_config::{
@@ -61,7 +61,6 @@ use crate::wrapper::{fopen_for_writing, fopen_write, getenv};
 use crate::{sigchain, strbuf, trace2};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const FORCED_UPDATES_DELAY_WARNING_IN_MS: u64 = 10 * 1000;
 
@@ -466,27 +465,14 @@ impl UpdateInfo {
 
 /// `struct fetch_head`; does nothing without a file.
 struct FetchHead {
+    fp: Option<SharedStream>,
     buf: Vec<u8>,
     atomic: bool,
 }
 
-/// The open FETCH_HEAD. What was written must also reach it if we die.
-static FETCH_HEAD: Mutex<Option<Stream>> = Mutex::new(None);
-
-fn fetch_head_stream() -> MutexGuard<'static, Option<Stream>> {
-    FETCH_HEAD.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn close_fetch_head() {
-    if let Some(fp) = fetch_head_stream().take() {
-        fp.close();
-    }
-}
-
 impl FetchHead {
     fn append(&mut self, oid: &ObjectId, status: FetchHeadStatus, note: &[u8], url: &[u8]) {
-        let mut stream = fetch_head_stream();
-        let Some(fp) = stream.as_mut() else { return };
+        let Some(fp) = &self.fp else { return };
         let merge_status_marker = match status {
             FetchHeadStatus::NotForMerge => "not-for-merge",
             FetchHeadStatus::Merge => "",
@@ -507,14 +493,14 @@ impl FetchHead {
         // buffer first and only commit it as soon as all references have been
         // successfully updated.
         if !self.atomic {
-            fp.write(&self.buf);
+            fp.borrow_mut().write(&self.buf);
             self.buf.clear();
         }
     }
 
     fn commit(&mut self) {
-        if let Some(fp) = fetch_head_stream().as_mut().filter(|_| self.atomic) {
-            fp.write(&self.buf);
+        if let Some(fp) = self.fp.as_ref().filter(|_| self.atomic) {
+            fp.borrow_mut().write(&self.buf);
         }
     }
 }
@@ -920,7 +906,7 @@ impl Run<'_> {
                 // which we already have. We're not interested in this property
                 // though in case FETCH_HEAD is not to be updated, so we can skip
                 // the classification in that case.
-                if fetch_head_stream().is_some() {
+                if self.fetch_head.fp.is_some() {
                     // References in "refs/tags/" are often going to point to
                     // annotated tags, which are not part of the commit-graph. We
                     // thus only try to look up refs in the graph which are not in
@@ -1208,8 +1194,7 @@ impl Run<'_> {
                 error_errno!("cannot open '{}'", b(&filename));
                 return (-1, summary_width);
             }
-            *fetch_head_stream() = fp;
-            atexit(close_fetch_head);
+            self.fetch_head.fp = fp.map(Stream::shared);
         }
         self.display = Some(DisplayState::new(&ref_map, &transport.url, fetch.config.display_format.get(), verbosity));
 
@@ -1545,7 +1530,7 @@ impl Fetch {
             fetch: self,
             display: None,
             transaction: None,
-            fetch_head: FetchHead { atomic: self.atomic.get(), buf: Vec::new() },
+            fetch_head: FetchHead { fp: None, buf: Vec::new(), atomic: self.atomic.get() },
             updates: Vec::new(),
             rejected_refs: HashSet::new(),
             err: Vec::new(),
@@ -1558,7 +1543,7 @@ impl Fetch {
             run.commit(transport.remote.name);
         }
 
-        let Run { mut display, transaction, updates, rejected_refs, mut err, .. } = run;
+        let Run { mut display, transaction, updates, rejected_refs, mut err, fetch_head, .. } = run;
         if let Some(display) = &mut display {
             for mut update in updates {
                 update.failed |= rejected_refs.contains(&update.local);
@@ -1577,7 +1562,9 @@ impl Fetch {
                 error!("{}", b(&err));
             }
         }
-        close_fetch_head();
+        if let Some(fp) = fetch_head.fp {
+            fp.borrow_mut().close_shared();
+        }
         retcode
     }
 

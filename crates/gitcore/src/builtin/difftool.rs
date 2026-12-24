@@ -13,6 +13,7 @@
 use crate::abspath::absolute_path;
 use crate::config::{KeyValueInfo, git_config_bool, repo_config};
 use crate::copy::copy_file;
+use crate::cstdlib::{at, strtoul_octal};
 use crate::dir::remove_dir_recursively;
 use crate::entry::{Checkout, checkout_entry};
 use crate::environment::git_default_config;
@@ -80,12 +81,14 @@ fn parse_index_info(repo: &'static Repository, line: &[u8]) -> Option<IndexInfo>
             return Some(&p[1..]);
         }
         set_c_format(format_args!("expected '{}', got '%c'", char::from(c)));
-        error!("expected '{}', got '{}'", char::from(c), b(p.get(..1).unwrap_or_default()));
+        // At the end of the line, that character ends the message.
+        error!("expected '{}', got '{}'", char::from(c), b(&[at(p, 0)]));
         None
     }
+    // strtol() of C
     fn mode(p: &[u8]) -> (u32, &[u8]) {
-        let len = p.iter().take_while(|c| (b'0'..=b'7').contains(c)).count();
-        (p[..len].iter().fold(0, |mode, c| mode << 3 | u32::from(c - b'0')), &p[len..])
+        let (value, len) = strtoul_octal(p);
+        (value as u32, &p[len..])
     }
     let oid = |p| {
         let parsed = parse_oid_hex(p, repo.hash_algo());

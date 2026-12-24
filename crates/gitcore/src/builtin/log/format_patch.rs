@@ -47,10 +47,9 @@ use crate::string_list::StringList;
 use crate::tree_diff::diff_tree_oid;
 use crate::usage::{b, errno};
 use crate::version::GIT_VERSION;
-use crate::wrapper::{fopen_for_writing, mkdir};
+use crate::wrapper::{fopen_write, mkdir};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::rc::Rc;
 
 const MAIL_DEFAULT_WRAP: i32 = 72;
 const COVER_FROM_AUTO_MAX_SUBJECT_LEN: usize = 100;
@@ -313,11 +312,11 @@ impl Output {
             stdio::puts(&filename[self.offset..]);
         }
 
-        let Some(file) = fopen_for_writing(&filename) else {
+        let Some(file) = fopen_write(&filename, libc::O_TRUNC) else {
             error_errno!("cannot open patch file {}", b(&filename));
             return false;
         };
-        rev.diffopt.file = DiffFile::Stream(Rc::new(RefCell::new(file)));
+        rev.diffopt.file = DiffFile::Stream(file.shared());
         true
     }
 
@@ -1317,6 +1316,10 @@ pub fn cmd_format_patch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _
         make_cover_letter(&mut rev, &output, &list, &cfg, &cover);
         print_bases(&mut bases, &rev);
         print_signature(signature.as_deref(), &rev);
+        if let (Some(_), DiffFile::Stream(file)) = (&output.directory, &rev.diffopt.file) {
+            // Upstream does not close it, so the rest is only written when the program ends.
+            std::mem::forget(file.clone());
+        }
         total += 1;
         start_number -= 1;
         // interdiff/range-diff in cover-letter; omit from patches
@@ -1388,8 +1391,9 @@ pub fn cmd_format_patch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _
             }
         }
         if output.directory.is_some() {
-            // Closes the file.
-            rev.diffopt.file = DiffFile::None;
+            if let DiffFile::Stream(file) = std::mem::replace(&mut rev.diffopt.file, DiffFile::None) {
+                file.borrow_mut().close_shared();
+            }
         }
     }
     if let Some(progress) = progress {

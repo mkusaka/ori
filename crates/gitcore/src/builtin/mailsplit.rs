@@ -66,7 +66,7 @@ impl Splitter<'_> {
             stdio::exit(1);
         }
         let fd = xopen(&name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o666);
-        let mut output = Stream::from_fd(fd);
+        let output = Stream::from_fd(fd).shared();
         // Copy it out, while searching for a line that begins with
         // "From " and having something that looks like a date format.
         let ended = loop {
@@ -78,8 +78,8 @@ impl Splitter<'_> {
             if self.mboxrd && is_gtfrom(buf) {
                 buf.remove(0);
             }
-            output.write(buf);
-            if output.error() {
+            output.borrow_mut().write(buf);
+            if output.borrow().error() {
                 die_errno!("cannot write output");
             }
             if !getwholeline(buf, mbox, b'\n') {
@@ -92,7 +92,7 @@ impl Splitter<'_> {
                 break false; // done with one message
             }
         };
-        output.close();
+        output.borrow_mut().close_shared();
         ended
     }
 

@@ -1,0 +1,84 @@
+# Every place where C writes through a stream of stdio, how it ends the stream and which result it looks at.
+# A buffer that could not be written is kept by the C library of macOS and tried again by the next fflush(), fclose() or exit(); fclose() is the last time.
+# So one flush more than in C can hide an error, and one less can lose data. Stream::close_shared() is fclose(), and Stream::shared() makes a stream known to exit() and to fflush(NULL).
+# "fixed" was different in an earlier version.
+# C file	C function	calls and what is looked at	Rust file (below crates/gitcore/src)	result
+add-interactive.c, add-patch.c	list, patch_update_file and others	fflush(stdout), no result	add_interactive.rs, add_patch.rs	same
+apply.c	write_out_one_reject	fclose, no result	apply/write.rs	same
+builtin/add.c	edit_patch	closed by diff_free(), no result	builtin/add.rs	fixed: was flushed, and again when dropped
+builtin/am.c	split_mail_conv	fclose, no result; exit() writes the rest if the conversion dies	builtin/am.rs	fixed: hg_patch_to_mail() flushed before each date; the file was opened as fopen_for_writing() does
+builtin/am.c	parse_mail (info)	fclose, no result	builtin/am.rs	same
+builtin/am.c	write_commit_patch, write_index_patch	closed by diff_free(), no result	builtin/am.rs	fixed: was flushed, and again when dropped
+builtin/am.c	do_commit, am_skip (rewritten)	fclose, no result	builtin/am.rs	same
+builtin/bisect.c	write_in_file	ferror or a short write, fclose	builtin/bisect.rs	same
+builtin/bisect.c	bisect_write	fclose, no result	builtin/bisect.rs	same, except that C crashes if the file cannot be opened and ori dies
+builtin/bisect.c	bisect_append_log_quoted	fclose, no result	builtin/bisect.rs	same
+builtin/bisect.c	bisect_skipped_commits	fclose, no result	builtin/bisect.rs	fixed: was not known to exit()
+builtin/bisect.c	do_bisect_run, bisect_run	fflush(stdout), no result	builtin/bisect.rs	same
+builtin/commit.c	prepare_to_commit	ferror after the message, fclose without a result	builtin/commit.rs	fixed: was flushed three times, so that git commit succeeded with a message that had failed to be written
+builtin/credential-cache--daemon.c	serve_cache	fclose(stdout), no result	builtin/credential_cache_daemon.rs	fixed: was flushed and the descriptor closed on its own
+builtin/credential-cache--daemon.c	serve_cache_loop	fclose, no result	builtin/credential_cache_daemon.rs	same
+builtin/fast-export.c	export_marks	ferror, fclose	builtin/fast_export.rs	same
+builtin/fast-import.c	write_crash_report	fclose, no result	builtin/fast_import.rs	same
+builtin/fast-import.c	end_packfile (pack edges)	fflush, no result; fclose at the end	builtin/fast_import.rs	same
+builtin/fast-import.c	dump_marks	commit_lock_file	builtin/fast_import.rs	same
+builtin/fast-import.c	parse_progress	fflush(stdout), no result	builtin/fast_import.rs	same
+builtin/fetch.c	append_fetch_head, commit_fetch_head, close_fetch_head	fclose, no result; exit() and fflush(NULL) write the rest	builtin/fetch.rs	fixed: only exit() did, so that a hook could read an older FETCH_HEAD
+builtin/fetch.c	truncate_fetch_head	fclose, no result	builtin/fetch.rs	same
+builtin/fsck.c	check_unreachable_object	fclose	builtin/fsck.rs	same
+builtin/gc.c	pack_loose	fclose, no result	builtin/gc.rs	same if nothing dies in between, see repack.c
+builtin/gc.c	schtasks_schedule_task	close_tempfile_gently	builtin/gc/schedule.rs	same
+builtin/gc.c	crontab_update_schedule	fflush, no result; delete_tempfile	builtin/gc/schedule.rs	same
+builtin/gc.c	systemd_timer_write_timer_file, systemd_timer_write_service_template	the result of a write, fclose	builtin/gc/schedule.rs	same
+builtin/help.c	exec_man_man and others	nothing before execlp()	builtin/help.rs	fixed: stdout was flushed
+builtin/history.c	fill_commit_message	fclose, dies	builtin/history.rs	fixed: was not known to exit()
+builtin/log.c	open_next_file, cmd_format_patch	fclose, no result; the cover letter is not closed, so exit() writes its rest	builtin/log/format_patch.rs	fixed: was flushed, and again when dropped; the cover letter was closed; the file was opened as fopen_for_writing() does
+builtin/log.c	show_blob_object	fflush, no result	builtin/log.rs	same
+builtin/mailsplit.c	split_one	the result of each write, dies; fclose without a result	builtin/mailsplit.rs	fixed: was not known to exit()
+builtin/merge-file.c	cmd_merge_file	the result of the write, fclose; of stdout as well	builtin/merge_file.rs	fixed: stdout was only flushed, and tried again by exit()
+builtin/merge.c	suggest_conflicts	fclose, no result	builtin/merge.rs	same
+builtin/rebase.c	init_basic_state	fclose, no result	builtin/rebase.rs	same
+builtin/repack.c	cmd_repack	fclose, no result	builtin/repack.rs	differs: if the command dies while it writes, exit() sends the rest to pack-objects in C, and ori does not. No case of it is known
+builtin/sparse-checkout.c	write_patterns_and_update	commit_lock_file	builtin/sparse_checkout.rs	same
+builtin/sparse-checkout.c	sparse_checkout_init	fclose, no result	builtin/sparse_checkout.rs	same
+bundle-uri.c	download_https_uri_to_file	fflush and fclose, no result	bundle_uri.rs	same
+commit-graph.c	write_commit_graph_file (chain)	commit_lock_file	commit_graph.rs	same
+connected.c	check_connected	ferror, fflush, fclose	connected.rs	same
+convert.c	apply_single_file_filter, apply_multi_file_filter	fflush(NULL)	convert.rs	fixed: only stdout was flushed
+credential.c	run_credential_helper	fclose, no result	credential.rs	same
+diff.c	diff_opt_output, diff_free_file	fclose, no result	diff/options.rs, diff/flush.rs	fixed: was flushed, and again when dropped
+git.c	run_builtin	fflush, ferror and fclose of stdout, each dies	git.rs	same
+http.c	http_get_file, http_request_recoverable	fflush, dies; fclose without a result	../../githttp/src/http.rs	same
+http.c	release_http_pack_request, finish_http_pack_request	fclose, no result	../../githttp/src/http.rs	same
+log-tree.c	log_tree_commit	maybe_flush_or_die	log_tree.rs, write_or_die.rs	fixed: exit() could not try again, as the stream was in use
+mailinfo.c	mailinfo	fclose of both files, no result	mailinfo.rs	same
+merge.c	write_merge_labels	fclose, warns	merge.rs	same
+midx-write.c	write_midx_internal (chain)	commit_lock_file	midx_write.rs	same
+midx-write.c	midx_repack	fclose, no result	midx_write.rs	same
+odb/source-files.c	odb_source_files_create_on_disk (alternates)	ferror, commit_lock_file	odb/source_files.rs	same
+odb/source-files.c	odb_source_files_generate_pack	fflush, ferror, fclose	odb/source_files.rs	same
+pack-write.c	write_promisor_file	ferror, fclose	pack_write.rs	same
+pkt-line.c	packet_fwrite, packet_fwrite_fmt, packet_fflush	fwrite_or_die, fflush_or_die	pkt_line.rs, write_or_die.rs	fixed: exit() could not try again, as the stream was in use
+promisor-remote.c	fetch_objects	fclose, dies	promisor_remote.rs	same
+refs/files-backend.c	create_symref_lock	the result of a write; closed with the lock	refs/files_backend.rs	same
+refs/files-backend.c	files_reflog_expire	close_lock_file_gently, commit_lock_file	refs/files_backend.rs	same
+refs/packed-backend.c	write_with_updates	fflush, fsync, close_tempfile_gently	refs/packed_backend.rs	same. The lock is not released by files_transaction_finish_initial() if this fails, which was fixed
+repack.c, repack-cruft.c, repack-filtered.c, repack-promisor.c	write_cruft_pack, write_filtered_pack, pack_geometry_repack_promisors	fclose, no result	repack_cruft.rs, repack_filtered.rs, repack_promisor.rs	differs as in cmd_repack()
+repack-midx.c	midx_snapshot_refs	close_tempfile_gently	repack_midx.rs	same
+repack-midx.c	write_midx_incremental	commit_lock_file	repack_midx.rs	same
+rerere.c	handle_file	ferror after the writes, fclose	rerere.rs	same
+rerere.c	merge	the result of the write, fclose	rerere.rs	same
+rerere.c	handle_cache	fclose, no result	rerere.rs	same
+run-command.c	start_command	fflush(NULL)	run_command.rs	fixed: only stdout was flushed
+run-command.c	sane_execvp	nothing before execvp()	run_command.rs	fixed: stdout was flushed
+sequencer.c	flush_rewritten_pending, record_in_rewritten, todo_list_write_total_nr, pick_commits (msgnum)	fclose, no result	sequencer/pick.rs, sequencer/todo.rs, sequencer/run.rs	same
+sequencer.c	make_patch	fclose, no result	sequencer/run.rs	fixed: was flushed, and again when dropped
+sequencer.c	write_update_refs_state	commit_lock_file	sequencer/todo.rs	same
+server-info.c	update_info_file	the result of each write, rename_tempfile	server_info.rs	same
+tempfile.c	close_tempfile_gently	ferror, fclose	tempfile.rs	same
+transport-helper.c	do_take_over, disconnect_helper	fclose of a stream for reading	transport_helper.rs	same
+upload-pack.c	do_reachable_revlist	ferror, fflush, fclose	upload_pack.rs	same
+upload-pack.c	upload_pack	fflush_or_die(stdout)	upload_pack.rs	same
+write-or-die.c	maybe_flush_or_die, fwrite_or_die, fflush_or_die	die, and exit() tries again	write_or_die.rs	fixed: exit() could not, as the stream was in use
+builtin/blame.c, check-attr.c, check-ignore.c, check-mailmap.c, hash-object.c, merge-tree.c, name-rev.c, rev-list.c	several	maybe_flush_or_die(stdout)	builtin	same
+builtin/cat-file.c, diff-pairs.c, diff-tree.c, fetch-pack.c, mktree.c, remote-ext.c, remote-fd.c, repo.c, rerere.c, update-ref.c, column.c, diff.c, imap-send.c, pager.c, prompt.c, remote-curl.c, shell.c	several	fflush(stdout), no result	the files of these names	same

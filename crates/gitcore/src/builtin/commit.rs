@@ -1098,7 +1098,7 @@ impl State {
         let (mut sb, hook_args, clean_message_contents) = self.initial_message(r, s);
 
         let Some(stream) = fopen_for_writing(&editmsg) else { die_errno!("could not open '{}'", b(&editmsg)) };
-        let stream = Rc::new(RefCell::new(stream));
+        let stream = stream.shared();
         let fp = DiffFile::Stream(stream.clone());
         s.fp = fp.clone();
 
@@ -1121,8 +1121,6 @@ impl State {
         if stream.borrow().error() {
             die_errno!("could not write commit template");
         }
-        // In C, exit() writes the buffered message if the identity is missing.
-        stream.borrow_mut().flush();
 
         if AUTO_COMMENT_LINE_CHAR.get() {
             adjust_comment_line_char(&sb);
@@ -1137,9 +1135,7 @@ impl State {
         };
 
         s.fp = DiffFile::Stdout;
-        drop(fp);
-        stream.borrow_mut().flush();
-        drop(stream);
+        stream.borrow_mut().close_shared();
 
         let trailer_args = self.trailer_args.borrow();
         if !trailer_args.is_empty() && amend_file_with_trailers(&editmsg, &trailer_args) != 0 {

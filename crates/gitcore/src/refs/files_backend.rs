@@ -1643,11 +1643,16 @@ impl FilesRefStore {
         }
 
         packed_refs_lock(self.packed_ref_store, 0, err)?;
-        let result = refs
-            .verify_refnames_available(&refnames_to_check, Some(&StringList::new()), None, Some(transaction), true, err)
-            .and_then(|()| packed_transaction.commit(err).map_err(|_| RefTransactionError::Generic));
+        let affected = StringList::new();
+        if let Err(e) =
+            refs.verify_refnames_available(&refnames_to_check, Some(&affected), None, Some(transaction), true, err)
+        {
+            packed_refs_unlock(self.packed_ref_store);
+            return Err(e);
+        }
+        // After a failure the lock stays until the process exits.
+        packed_transaction.commit(err).map_err(|_| RefTransactionError::Generic)?;
         packed_refs_unlock(self.packed_ref_store);
-        result?;
         if let Some(mut loose_transaction) = loose_transaction {
             loose_transaction
                 .prepare(err)

@@ -1,0 +1,6 @@
+git init -q
+git config core.ignoreCase true
+git config gc.auto 0
+o=$(echo x | git hash-object -w --stdin)
+for d in b c d/e; do for i in $(seq 1000 3999); do echo "100644 $o 0	$d/$i"; done; done | git update-index --index-info
+mkdir C; echo x >C/new

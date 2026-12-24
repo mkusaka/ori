@@ -12,6 +12,8 @@ transitions and ordering of the C code; do not infer behaviour from tests.
 * `docs/porting-map.tsv` records upstream file, Rust module and status.
 * `docs/signal-handlers.tsv` pairs each use of `sigchain_*()`, `atexit()`,
   `signal()`, `sigaction()` and signal masks with the one in Rust.
+* `docs/streams.tsv` lists how each stream that is written ends: which calls C
+  makes, and which results it looks at.
 * `crates/ori` only contains the executables: `git` and the programs that
   upstream does not build into it.
 * No Git implementation may be linked, vendored or executed as a fallback.
@@ -115,7 +117,10 @@ message that is put together from parts has no translation. `printf_ln(_("x"))`
 adds the end of the line, so it is `printf!("{}\n", tr!("x"))` here.
 `die!(Q_(n, "...", "..."), args)` reports one of two messages, and
 `die!(_(TEXT))` one from a constant.
-`compat/check_translations.py --source <upstream's source>` compares the marks.
+`compat/check_translations.py --source <upstream's source>` compares the marks. It
+also fails for every message of an error, a warning or advice that the Rust
+files of a C file do not have: port the check, or explain in
+`compat/translations.tsv` why it is not needed.
 
 trace2 records the C format of every error, "%d" and all. The macros only know
 the text around the arguments, so `gitmacros/src/formats.rs` has the formats
@@ -182,6 +187,10 @@ failure does not count as passing because of such an error.
   conversations that are cut or damaged, and upstream's scripts with such pairs. It records the
   commit and the hashes of the binaries, and goes on after an interruption.
 * `compat/harness/report.py` ends with 1 if there is anything to look at.
+* `compat/exhaustion.py FILE -- COMMAND` records whether the machine had processes left while the
+  command ran, and fails if not: two sides that cannot fork are equal. A final run of a comparison or of
+  the Rust tests needs it, such as `compat/exhaustion.py .work/runs/nextest -- cargo nextest run`.
+  `compat/harness/run.py` does the same by itself, and `report.py` lists the scripts concerned.
 * `compat/audit/controls/run.py` shows which mistakes the harnesses find; run
   it after a change of a harness. See `docs/harness-audit.md`.
 * `compat/interop/interop.py` changes repositories with both implementations in

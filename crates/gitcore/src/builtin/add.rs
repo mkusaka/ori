@@ -28,7 +28,6 @@ use crate::submodule::{die_in_unpopulated_submodule, die_path_inside_submodule};
 use crate::usage::{b, errno};
 use crate::wrapper::{lstat, s_isreg, stat, unlink, xfopen_write};
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 
 const USAGE: &[&str] = &["git add [<options>] [--] <pathspec>..."];
 
@@ -46,9 +45,9 @@ impl Add {
         !self.include_sparse && (ce.skip_worktree() || !path_in_sparse_checkout(ce.name(), index))
     }
 
-    fn chmod_pathspec(&self, pathspec: &Pathspec, flip: u8, show_only: bool) -> bool {
+    fn chmod_pathspec(&self, pathspec: &Pathspec, flip: u8, show_only: bool) -> i32 {
         let index = self.repo.index();
-        let mut ok = true;
+        let mut ret = 0;
         for ce in (0..index.nr()).map(|i| index.ce(i)) {
             if self.outside_of_sparse_checkout(&index, &ce) || ce_path_match(&index, &ce, pathspec, None) == 0 {
                 continue;
@@ -59,16 +58,15 @@ impl Add {
                 true => -1,
             };
             if err < 0 {
-                error!("cannot chmod {}x '{}'", char::from(flip), b(ce.name()));
-                ok = false;
+                ret = error!("cannot chmod {}x '{}'", char::from(flip), b(ce.name()));
             }
         }
-        ok
+        ret
     }
 
-    fn renormalize_tracked_files(&self, pathspec: &Pathspec, flags: u32) -> bool {
+    fn renormalize_tracked_files(&self, pathspec: &Pathspec, flags: u32) -> i32 {
         let index = self.repo.index();
-        let mut ok = true;
+        let mut ret = 0;
         for ce in (0..index.nr()).map(|i| index.ce(i)) {
             if self.outside_of_sparse_checkout(&index, &ce) {
                 continue;
@@ -80,10 +78,11 @@ impl Add {
                 continue; // do not touch non blobs
             }
             if ce_path_match(&index, &ce, pathspec, None) != 0 {
-                ok &= index.add_file_to_index(ce.name(), flags | ADD_CACHE_RENORMALIZE);
+                // C returns -1 for a file that cannot be added, and that is the exit status.
+                ret |= -i32::from(!index.add_file_to_index(ce.name(), flags | ADD_CACHE_RENORMALIZE));
             }
         }
-        ok
+        ret
     }
 
     fn check_embedded_repo(&mut self, path: &[u8]) {
@@ -215,7 +214,7 @@ fn edit_patch(repo: &'static Repository, args: Vec<Vec<u8>>, prefix: Option<&'st
     rev.diffopt.output_format = DIFF_FORMAT_PATCH;
     rev.diffopt.use_color = GitColorbool::Never;
     rev.diffopt.flags.ignore_dirty_submodules = true;
-    rev.diffopt.file = DiffFile::Stream(Rc::new(RefCell::new(xfopen_write(&file, false))));
+    rev.diffopt.file = DiffFile::Stream(xfopen_write(&file, false).shared());
     rev.diffopt.close_file = true;
     run_diff_files(&mut rev, 0);
 
@@ -461,9 +460,9 @@ pub fn cmd_add(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Opt
         }
     }
 
-    let mut ok = true;
+    let mut exit_status = 0;
     if refresh_only {
-        ok = refresh(&index, verbose.get() != 0, &pathspec);
+        exit_status = i32::from(!refresh(&index, verbose.get() != 0, &pathspec));
     } else {
         if pathspec.nr() != 0 {
             let seen = seen.unwrap_or_else(|| {
@@ -505,7 +504,7 @@ pub fn cmd_add(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Opt
 
             if !only_match_skip_worktree.is_empty() {
                 advise_on_updating_sparse_paths(&only_match_skip_worktree);
-                ok = false;
+                exit_status = 1;
             }
         }
 
@@ -519,12 +518,12 @@ pub fn cmd_add(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Opt
         };
 
         let mut ps_matched = vec![0; pathspec.nr()];
-        ok &= if add_resolved {
-            add_resolved_files(&index, &pathspec, flags)
+        exit_status |= if add_resolved {
+            i32::from(!add_resolved_files(&index, &pathspec, flags))
         } else if add_renormalize.get() {
             add.renormalize_tracked_files(&pathspec, flags)
         } else {
-            !add_files_to_cache(
+            i32::from(add_files_to_cache(
                 repo,
                 prefix,
                 Some(&pathspec),
@@ -532,7 +531,7 @@ pub fn cmd_add(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Opt
                 add.include_sparse,
                 flags,
                 ignored_too.get() != 0,
-            )
+            ))
         };
 
         if take_worktree_changes
@@ -544,11 +543,11 @@ pub fn cmd_add(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Opt
         }
 
         if add_new_files {
-            ok &= add.add_files(&dir, flags);
+            exit_status |= i32::from(!add.add_files(&dir, flags));
         }
 
         if let Some(flip) = chmod_flip.filter(|_| pathspec.nr() != 0) {
-            ok &= add.chmod_pathspec(&pathspec, flip, show_only);
+            exit_status |= add.chmod_pathspec(&pathspec, flip, show_only);
         }
         odb_transaction_commit_and_finalize_or_die(Some(transaction));
     }
@@ -556,5 +555,5 @@ pub fn cmd_add(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Opt
     if !index.write_locked(&mut lock_file, COMMIT_LOCK | SKIP_IF_UNCHANGED) {
         die!("unable to write new index file");
     }
-    i32::from(!ok)
+    exit_status
 }

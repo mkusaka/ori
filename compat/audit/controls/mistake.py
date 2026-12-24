@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Runs Git, then makes one mistake: mistake.py NAME GIT ARGUMENTS... (started by run.py here)."""
-import hashlib, os, struct, subprocess, sys
+import hashlib, os, struct, subprocess, sys, time
 from pathlib import Path
 
 name, git, *args = sys.argv[1:]
@@ -20,9 +20,17 @@ elif name == "processes: missing" and args[0] == "gc":
     configure("gc.worktreePruneExpire", "never")
 elif name == "processes: another order" and args[0] == "commit":
     configure("hook.a.event", "pre-commit")
+elif name == "processes: another order with a limit for files" and args[0] == "hook":
+    configure("hook.a.event", "pre-commit")
 elif name == "processes: no fsync" and args[0] == "update-ref":
     env["GIT_TEST_FSYNC"] = "0"
-done = subprocess.run([git, *args], capture_output=True, env=env)
+# Without close_fds: what Git leaves in the background shall have the pipe on which compat/diff waits for it.
+done = subprocess.run([git, *args], capture_output=True, env=env, close_fds=False)
+if name == "a process left behind" and args[0] == "commit" and os.fork() == 0:
+    os.setsid()
+    os.closerange(0, 3)
+    time.sleep(90)
+    os._exit(0)
 out, err, status = done.stdout, done.stderr, done.returncode
 dot = Path(".git")
 
@@ -57,6 +65,9 @@ def extension(signature, change):
 # Which name comes first is a matter of chance; the times tell the older one.
 shared = sorted(dot.glob("sharedindex.*"), key=lambda path: path.stat().st_mtime_ns)
 writes, main = args[:1] in (["add"], ["commit"]), args[:1] == ["commit"]
+if name == "hidden exit status" and args[0] == "add":
+    # In the control this is followed by other commands.
+    status = 3
 if name == "exit status" and args[0] == "log":
     status = 1
 elif name == "signal" and args[0] == "log":
@@ -142,6 +153,9 @@ elif name == "temporary file" and args[0] == "log":
     (dot / "tmp").unlink()
 elif name == "stdout before stderr" and args[0] == "rev-parse":
     pass  # as below; upstream writes stdout when it ends
+elif args[0] == "update-ref" and (name == "processes: trace cut in a line" or name == "processes: trace without content"):
+    path = next(p for p in Path(env["GIT_TRACE2_EVENT"]).iterdir() if b'"update-ref"' in p.read_bytes())
+    path.write_bytes(b"" if name == "processes: trace without content" else path.read_bytes()[:-5])
 
 os.write(1, out)
 os.write(2, err)

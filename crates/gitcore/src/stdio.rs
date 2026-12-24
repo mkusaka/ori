@@ -9,8 +9,10 @@
 use crate::usage::{errno, push_decoded, set_errno};
 use crate::wrapper::{fstat, write_in_full, xread, xwrite};
 use crate::{trace2, usage};
+use std::cell::RefCell;
 use std::fmt;
 use std::panic::Location;
+use std::rc::{Rc, Weak};
 use std::sync::{Mutex, MutexGuard};
 
 /// Whether the C library is that of BSD rather than that of GNU.
@@ -159,11 +161,16 @@ impl Stream {
 
     /// `fread()`: short only at end of file or on error.
     pub fn read(&mut self, buf: &mut [u8]) -> usize {
+        self.allocate();
+        let size = if self.unbuffered { 1 } else { self.size };
         let mut done = 0;
         while done < buf.len() {
-            // A request that is not smaller than the buffer goes past it.
-            if self.rpos == self.rbuf.len() && !self.eof && self.size != 0 && buf.len() - done >= self.size {
-                match xread(self.fd, &mut buf[done..]) {
+            // A request that is not smaller than the buffer goes past it. GNU keeps
+            // to whole blocks, and here it tries again after the end of the file.
+            let wanted = buf.len() - done;
+            if self.rpos == self.rbuf.len() && wanted >= size && !(BSD && self.eof) {
+                let len = if BSD || size < 128 { wanted } else { wanted - wanted % size };
+                match xread(self.fd, &mut buf[done..done + len]) {
                     0 => self.eof = true,
                     n if n < 0 => self.failed = true,
                     n => {
@@ -307,14 +314,40 @@ impl Stream {
         true
     }
 
+    /// For a stream that is open while the process may exit or start another
+    /// one, which write what is in the buffers of all streams in C.
+    pub fn shared(self) -> SharedStream {
+        let stream = Rc::new(RefCell::new(self));
+        OPEN.with_borrow_mut(|open| {
+            open.retain(|other| other.strong_count() > 0);
+            open.push(Rc::downgrade(&stream));
+        });
+        stream
+    }
+
+    /// What exit() does with the stream in C, for one that is borrowed or not
+    /// known to [`exit`]. Keeps `errno` for the message.
+    pub fn flush_before_exit(&mut self) {
+        let saved = errno();
+        self.flush();
+        set_errno(saved);
+    }
+
     /// `fclose()`: false if flushing or closing fails. An earlier error only
     /// shows in [`Self::error`].
     pub fn close(mut self) -> bool {
+        self.close_shared()
+    }
+
+    /// `fclose()` of a stream that others still refer to. What could not be
+    /// written is lost, instead of being tried again when it is dropped.
+    pub fn close_shared(&mut self) -> bool {
         let flushed = self.flush();
         let saved = errno();
+        self.wbuf.clear();
         self.owned = false;
         // SAFETY: the stream owned this descriptor and forgets it here.
-        let closed = unsafe { libc::close(self.fd) } == 0;
+        let closed = unsafe { libc::close(std::mem::replace(&mut self.fd, -1)) } == 0;
         if closed {
             set_errno(saved);
         }
@@ -368,11 +401,6 @@ pub fn flush_stdout() -> bool {
     stdout().flush()
 }
 
-/// Forgets unwritten output; a forked child must not repeat it.
-pub fn discard_stdout() {
-    stdout().wbuf.clear();
-}
-
 pub fn puts(line: impl AsRef<[u8]>) {
     let mut out = stdout();
     out.write(line.as_ref());
@@ -397,6 +425,26 @@ macro_rules! eprintf {
 }
 
 static ATEXIT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+
+pub type SharedStream = Rc<RefCell<Stream>>;
+
+thread_local! {
+    static OPEN: RefCell<Vec<Weak<RefCell<Stream>>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `fflush(NULL)`: only of standard output and of the streams from
+/// [`Stream::shared`] of this thread. Used by [`exit`], too.
+pub fn flush_all() {
+    if let Ok(mut out) = STDOUT.try_lock() {
+        out.flush();
+    }
+    let open: Vec<_> = OPEN.with_borrow(|open| open.iter().filter_map(Weak::upgrade).collect());
+    for stream in open {
+        if let Ok(mut stream) = stream.try_borrow_mut() {
+            stream.flush();
+        }
+    }
+}
 
 /// Registers a handler to run at exit, in reverse order of registration.
 pub fn atexit(f: fn()) {
@@ -428,9 +476,7 @@ pub fn exit(code: i32) -> ! {
             None => break,
         }
     }
-    if let Ok(mut out) = STDOUT.try_lock() {
-        out.flush();
-    }
+    flush_all();
     // SAFETY: plain process termination; all Rust-side cleanup is done.
     unsafe { libc::_exit(code) }
 }
@@ -488,7 +534,7 @@ mod tests {
 
         let mut stream = Stream::from_fd(open(b"/dev/null", libc::O_RDONLY, 0));
         stream.size = 16;
-        stream.write(&[b'x'; 16]);
+        stream.write(&[b'x'; 32]);
         // The earlier error does not show here.
         assert!(stream.error() && stream.close());
 
@@ -506,5 +552,49 @@ mod tests {
         let mut stream = Stream::standard(-1);
         stream.allocate();
         assert_eq!(stream.size, BUFSZ);
+    }
+
+    #[test]
+    fn shared_streams() {
+        let temp = mks_tempfile_tsm(b"stdio-XXXXXX", 0, 0o600).unwrap();
+        let size = || fstat(temp.fd()).unwrap().st_size;
+        // SAFETY: dup has no memory effects.
+        let stream = Stream::from_fd(unsafe { libc::dup(temp.fd()) }).shared();
+        stream.borrow_mut().write(b"12345");
+        {
+            let _busy = stream.borrow_mut();
+            flush_all();
+            assert_eq!(size(), 0);
+        }
+        flush_all();
+        assert_eq!(size(), 5);
+        stream.borrow_mut().write(b"6");
+        assert!(stream.borrow_mut().close_shared());
+        assert_eq!(size(), 6);
+    }
+
+    #[test]
+    fn close_shared_only_tries_once() {
+        // Nothing can be written to it.
+        let stream = Stream::from_fd(open(b"/dev/null", libc::O_RDONLY, 0)).shared();
+        stream.borrow_mut().write(b"lost");
+        assert!(!stream.borrow_mut().close_shared());
+        let mut stream = stream.borrow_mut();
+        assert!(stream.wbuf.is_empty() && stream.fd == -1 && stream.flush());
+    }
+
+    #[test]
+    fn close_after_a_failed_flush() {
+        let mut fds = [0; 2];
+        // SAFETY: there is space for two descriptors; the first is closed only here.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            libc::close(fds[0]);
+        }
+        let mut stream = Stream::from_fd(fds[1]);
+        stream.write(b"nobody reads this\n");
+        assert!(!stream.flush() && errno() == libc::EPIPE && stream.error());
+        assert_eq!(stream.close(), !BSD);
     }
 }
