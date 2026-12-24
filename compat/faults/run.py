@@ -347,7 +347,7 @@ LOCKED = accepting(r"Unable to create '[^']*\.lock': File exists|unable to lock|
 RACES = accepting(r"unable to (?:write file \S*/objects/\w\w/(?:OID)+|create temporary file): (?:No such file or directory" + ("|Invalid argument" if MACOS else "") + r")|unable to compact stack: data concurrently modified|^pack-refs: 251: $")
 # The end of `git log --remerge-diff` when an object of the merge cannot be written (docs/known-differences.md):
 # upstream reads through a null pointer, ori stops at the same place. Only on the systems where that was seen.
-REMERGE = {"linux"}
+REMERGE = {"darwin", "linux"}
 REMERGE_PLACE = accepting(r"/tmp_objdir-remerge-diff-X/\w\w(?:/tmp_obj_X)?$")
 REMERGE_BUG = accepting(r"^BUG: crates/gitcore/src/log_tree\.rs:\d+: no tree after the merge\n?", re.M)
 REMERGE_END = accepting(r"(?:^|\n)error: (?:unable to create temporary file: [^\n]+|insufficient permission for adding an object to repository "
