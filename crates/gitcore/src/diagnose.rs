@@ -75,10 +75,15 @@ fn loose_objs_stats(buf: &mut Vec<u8>, path: &[u8]) {
     let mut path = absolute_path(path);
     addf!(*buf, "Object directory stats for {}:\n", b(&path));
     path.push(b'/');
+    let base_path_len = path.len();
     let mut total = 0;
     for e in dir {
-        if e.name.len() == 2 && get_dtype(&e, &path, false) == libc::DT_DIR && hex_to_bytes(&mut [0], &e.name) {
-            let count = count_files(&[&path[..], &e.name, b"/"].concat());
+        // As in C, the path is reset only after the entry was looked at.
+        if get_dtype(&e, &path, false) == libc::DT_DIR && e.name.len() == 2 && hex_to_bytes(&mut [0], &e.name) {
+            path.truncate(base_path_len);
+            path.extend_from_slice(&e.name);
+            path.push(b'/');
+            let count = count_files(&path);
             total += count;
             addf!(*buf, "{} : {:7} files\n", b(&e.name), count);
         }
