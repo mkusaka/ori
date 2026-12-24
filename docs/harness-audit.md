@@ -175,6 +175,7 @@ another server had not varied.
 
 | Time limits and steps that were not reached again, up to 26116f6 | A command under a fault that met the limit on both sides was "like upstream", without a finding and with exit status 0; a fault whose step was not reached in five tries was only counted in the text; a limit of a command that follows ended the tool, and the pair had no record; "goes on" after a signal could be slowness; the wait for processes left behind ended in silence. Now each of them is "not compared", with side, command and duration in the record, the other steps go on, and the exit status is not 0. `--controls` has each case on one side and on both |
 | Attempts before an equal one | Were not recorded. Now they are |
+| Random names, up to a06c5b6 | The name of GNU sed's temporary file within a message, and the process number in `fast_import_crash_<PID>`, were compared: 22 findings on Linux that were none. The text of that report was not compared at all, and two files whose names differ only in what is random counted as one. Now both names are left out in this form only, the report is compared but for process numbers, time and pack name, and the files are counted |
 | Failures of the parallel writers | Were counted for both programs together, and "File exists" of `update-ref` not at all. Now all are counted for each side |
 
 The runs of `--parallel` made with the empty pattern:

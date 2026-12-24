@@ -26,8 +26,9 @@ truncation, writing, syncing and removal of a file in a directory "*.git".
    A violation counts unless upstream has the same one at the same step; how
    many it shares is printed. Where both have the step, the exit status, the
    names of the lock files and the other files that are left, and the status of
-   what follows must be equal, too. Messages and the content of files are not
-   compared here.
+   what follows must be equal, too, and the report of a crash of fast-import but
+   for its process numbers, its time and the random name of the pack. Messages and
+   the content of other files are not compared here.
 
 --contents only lets writes to files below .git fail, other than objects and the index, and
 compares messages, the entries of the index and the content of the files in .git as well.
@@ -70,7 +71,7 @@ so that a new installation cannot change a run. A directory with results of
 other programs, another harness or other options is refused; with the same ones,
 the parts that are complete are skipped.
 """
-import argparse, collections, concurrent.futures as cf, copy, hashlib, json, os, pty, re, shutil, signal, socket, struct, subprocess, sys, tempfile, time
+import argparse, collections, concurrent.futures as cf, copy, difflib, hashlib, json, os, pty, re, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -370,7 +371,16 @@ RANDOM = [(accepting(p), r) for p, r in (
     (r"^(new\.git/t)\w{6}$", r"\1X"), (r"(info/(?:refs|packs)_)\w{6}$", r"\1X"), (r"(\.tmp-)\d+(-)", r"\1N\2"), (r"(0x[0-9a-f]{12}-0x[0-9a-f]{12}-)[0-9a-f]{8}", r"\1X"),
     (r"(0x[0-9a-f]{12}-0x[0-9a-f]{12}-[^.]*)\.temp\.\w{6}", r"\1.temp.X"), (r"\.(ref|log)\.temp\.\w{6}", r".\1.temp.X"),
     (r"(\.git/(?:.*/)?[a-z-]*[._](?:tmp|temp)[._-]?)\w{6}$", r"\1X"),
-    (r"(\.git/(?:modules/\w+/)?)t\w{6}$", r"\1tX"), (r"((?:^|/)sed)\w{6}$", r"\1X"), (r"(git-interpret-trailers-)\w{6}$", r"\1X"), (r"(/sharedindex_)\w{6}$", r"\1X"), (r"(/(?:next-index-|index\.stash\.))\d+", r"\1N"))]
+    (r"(\.git/(?:modules/\w+/)?)t\w{6}$", r"\1tX"), (r"((?:^|/)sed)\w{6}$", r"\1X"), (r"(git-interpret-trailers-)\w{6}$", r"\1X"), (r"(/sharedindex_)\w{6}$", r"\1X"), (r"(/(?:next-index-|index\.stash\.))\d+", r"\1N"),
+    (r"(\.git/(?:.*/)?fast_import_crash_)\d+$", r"\1N"))]
+# The same within messages.
+TEMPORARY = (accepting(r"(\btmp_(?:obj|pack|idx|rev|mtimes|bitmap|midx|objdir-[a-z-]+)[-_]|\b(?:bulk_fsync|bitmap-ref-tips|tmp_graph)_)\w{6}\b"), r"\1X")
+MESSAGES = [TEMPORARY, *((accepting(p), r) for p, r in (
+    (r"(git-interpret-trailers-|\.temp\.)\w{6}\b", r"\1X"), (r"(\.git/(?:.*/)?sed)\w{6}(?=: )", r"\1X"), (r"(\.git/fast_import_crash_)\d+\b", r"\1N")))]
+# What the report of a crash of fast-import has of the time and of the processes.
+CRASH = accepting(r"(?:^|/)fast_import_crash_\d+$")
+REPORT = [TEMPORARY, *((accepting(p, re.M), r) for p, r in (
+    (r"^(    fast-import process: )\d+$", r"\1N"), (r"^(    parent process     : )\d+$", r"\1N"), (r"^(    at )\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}$", r"\1TIME")))]
 
 
 # Of a result, which has the messages and the content of files as well.
@@ -399,10 +409,18 @@ def documented(title, key, result, reference, problems, system=sys.platform):
             and bugs == 1 and text.strip() == expected.strip() and bool(REMERGE_END.search(messages)))
 
 
-def stable(path):
-    for pattern, by in RANDOM:
+def stable(path, patterns=RANDOM):
+    for pattern, by in patterns:
         path = pattern.sub(by, path)
     return path
+
+
+def differing(name, one, other):
+    """How the content of a file, or a list of the reports of crashes, differs from that of upstream."""
+    if not isinstance(one or other, list):
+        return [f"{name}: {one!r:.300}, upstream {other!r:.300}"]
+    lines = list(difflib.unified_diff(*("\n".join(x or ()).split("\n") for x in (other, one)), lineterm="", n=0))[2:]
+    return [f"{name}: {len(one or ())} reports, upstream {len(other or ())}", *(f"{name}: {line}" for line in lines if line[0] != "@")]
 
 
 def lost_updates(updates, kept, versions):
@@ -734,12 +752,20 @@ class Harness:
             files += [stable(os.path.join(rel, n)) for n in names if ".git/" in rel + "/"]
         return sorted(files)
 
+    def reports(self, repo):
+        """The reports of crashes of fast-import, all that have the same name but for the number."""
+        found = collections.defaultdict(list)
+        for file in repo.rglob("fast_import_crash_*"):
+            if CRASH.search(file.name):
+                found[stable(str(file.relative_to(repo)))].append(stable(file.read_text(errors="replace").replace(str(repo), "."), REPORT))
+        return {name: sorted(texts) for name, texts in found.items()}
+
     def contents(self, repo, text):
         """The index, the messages and the files of the repository, without its objects."""
-        found = {"messages": re.sub(r"\b[0-9a-f]{7,64}\b", "OID", re.sub(r"(git-interpret-trailers-|_|\.temp\.)\w{6}\b", r"\1X", text)), "index": self.git(repo, "ls-files", "--stage").stdout}
+        found = {"messages": re.sub(r"\b[0-9a-f]{7,64}\b", "OID", stable(text, MESSAGES)), "index": self.git(repo, "ls-files", "--stage").stdout}
         for file in repo.rglob("*"):
             name = str(file.relative_to(repo))
-            if file.is_file() and not re.search(r"\.git/(.*/)?(objects|reftable|refs|logs)/|index|\.git/config$|\.bak$", name):
+            if file.is_file() and not re.search(r"\.git/(.*/)?(objects|reftable|refs|logs)/|index|\.git/config$|\.bak$", name) and not CRASH.search(name):
                 found[stable(name)] = file.read_bytes().replace(str(repo).encode(), b".").decode(errors="replace")
         return found
 
@@ -841,7 +867,6 @@ class Harness:
             findings += 1
             print(f"{title}: the steps differ")
             self.record("order", title=title, finding=["the steps differ"], **{i.name: order[i] for i in impls})
-            import difflib
             for line in list(difflib.unified_diff(*([" ".join(s) for s in order[i]] for i in impls), "upstream", "ori", lineterm="", n=1))[2:]:
                 print(f"    {line}")
 
@@ -884,7 +909,7 @@ class Harness:
                     shutil.rmtree(repo.parent)
                     repo = self.copy(base)
                 wrong = self.judge(repo, repos, old, new[impl], extra[impl], status)
-                left, content = self.leftovers(repo), self.contents(repo, text) if self.args.contents else {}
+                left, content = self.leftovers(repo), {**(self.contents(repo, text) if self.args.contents else {}), **self.reports(repo)}
                 return (status, wrong, left, self.follow(repo, repos), text, content), None, tries
             except Limit as limit:
                 return None, limit.reason(impl.name), tries
@@ -933,6 +958,9 @@ class Harness:
             # The result is that of the last ones; those before it are kept as well.
             several = {"attempts": made} if any(len(x) > 1 or "tries" in x[0] for x in made.values()) else {}
             what = {i.name: dict(zip((*FIELDS, "messages"), found[i][1])) for i in impls if i in found and found[i][1]}
+            for i in impls:
+                if i in found and found[i][1] and (reports := [x for value in found[i][1][5].values() if isinstance(value, list) for x in value]):
+                    what[i.name]["reports"] = reports
             if why[key, fault]:
                 print(f"{title}: {fault} at step {number}: {' '.join(map(str, key[:-2]))}")
                 self.not_compared("fault" if len(impls) == 2 else "control", title, why[key, fault], fault=fault, step=number, operation=key, **several, **what)
@@ -946,11 +974,12 @@ class Harness:
                 if status != reference[0]:
                     problems.append(f"exit status {status}, upstream {reference[0]}")
                 if left != reference[2]:
-                    problems += [f"left behind: {x}" for x in left if x not in reference[2]]
-                    problems += [f"not left behind: {x}" for x in reference[2] if x not in left]
+                    # Several can have the same name without what is random in it.
+                    problems += [f"left behind: {x}" for x in (collections.Counter(left) - collections.Counter(reference[2])).elements()]
+                    problems += [f"not left behind: {x}" for x in (collections.Counter(reference[2]) - collections.Counter(left)).elements()]
                 for name in sorted({*content, *reference[5]}):
                     if content.get(name) != reference[5].get(name):
-                        problems.append(f"{name}: {content.get(name)!r:.300}, upstream {reference[5].get(name)!r:.300}")
+                        problems += differing(name, content.get(name), reference[5].get(name))
                 if after != reference[3]:
                     problems.append(f"afterwards {after}, upstream {reference[3]}")
             elif len(impls) == 2:
@@ -1080,12 +1109,15 @@ count={made.dir}/count; n=$(cat $count 2>/dev/null || echo 0); echo $((n + 1)) >
         run = f"exec {self.control} correct {' '.join(words)}"
         shutil.rmtree(base)
 
-        def faults(title, sides, upstream, ori, **kw):
+        def faults(title, sides, upstream, ori, contents=False, **kw):
             impls = [program("upstream", upstream), program("ori", ori)]
             base = self.prepare("control-limited", self.CONTROL, "files", ())
             # The control has 14 steps; EIO at the seventh and the last, so that there is one after the first limit.
-            expect(title, sides, last=kw.pop("last", 2), **kw,
-                   call=lambda: self.guarded("start", f"control {title}", lambda: self.examine(f"control {title}", base, ["git"], "", ["."], impls, ["EIO"], 7)))
+            # With contents, only the write to the lock file of the reference is one that can fail.
+            self.args.contents = contents
+            expect(title, sides, last=kw.pop("last", 1 if contents else 2), **kw, call=lambda: self.guarded(
+                "start", f"control {title}", lambda: self.examine(f"control {title}", base, ["git"], "", ["."], impls, ["EIO"], 1 if contents else 7)))
+            self.args.contents = False
 
         self.args.jobs, self.limits = 1, {**LIMITS, "command": 8, "signal": 1, "rest": 8, "end": 5}
         sleeps = f'[ $n = 0 ] || exec sleep 60\n{run}'
@@ -1103,6 +1135,29 @@ count={made.dir}/count; n=$(cat $count 2>/dev/null || echo 0); echo $((n + 1)) >
         # The first of the two faults meets another status, which is not there when it is repeated.
         faults("first attempts", [], run, f"[ $n = 1 ] || {run}\n{run.removeprefix('exec ')}; exit 9",
                good=lambda what: "attempts" not in what and [x["status"] for x in kept[0][1]["attempts"]["ori"]] == [9, 1] and len(kept[0][1]["attempts"]["upstream"]) == 2)
+        # Names and numbers that are random are left out, and nothing else.
+        after = lambda script: f"[ $n != 0 ] || {run}\n{run.removeprefix('exec ')}; s=$?\n{script}\nexit $s"
+        says = lambda name: after(f"echo \"sed: couldn't write 4 items to ./.git/{name}: Input/output error\" >&2")
+        faults("random name in a message", [], says("sedAb12Yz"), says("sedQ9w8E7"), contents=True)
+        for name in ("sfdQ9w8E7", "sedQ9w8E", "sedQ9w8E77"):
+            faults(f"other name in a message, {name}", [], says("sedAb12Yz"), says(name), contents=True, findings=1, good=lambda what: any("messages: " in x for x in what["finding"]))
+
+        def crash(number, time="2026-12-24 12:00:00 +0000", pack="tmp_pack_Ab12Yz", clock=1, name="fast_import_crash_"):
+            lines = ("fast-import crash report:", f"    fast-import process: {number}", f"    parent process     : {number - 1}", f"    at {time}", "",
+                     f"fatal: fsync error on '.git/objects/pack/{pack}': Input/output error", "", f"  commit clock: {clock}", "END OF CRASH REPORT")
+            return f"cat >.git/{name}{number} <<'E'\n" + "\n".join(lines) + f"\nE\necho 'fast-import: dumping crash report to .git/{name}{number}' >&2\n"
+
+        first, second = crash(4711), dict(number=98765, time="2027-01-02 03:04:05 +0000", pack="tmp_pack_Q9w8E7")
+        faults("report of a crash", [], after(first), after(crash(**second)), good=lambda what: len(what["ori"]["reports"]) == 1)
+        faults("report of a crash, with contents", [], after(first), after(crash(**second)), contents=True)
+        for title, script, words in (
+            ("changed line in the report", crash(**second, clock=2), ["1 reports, upstream 1", "-  commit clock: 1", "+  commit clock: 2"]),
+            ("another pack in the report", crash(**{**second, "pack": "tmp_pick_Q9w8E7"}), ["1 reports, upstream 1", "tmp_pick_Q9w8E7"]),
+            ("two reports", first + crash(**second), ["left behind: .git/fast_import_crash_N", "2 reports, upstream 1"]),
+            ("no report", ":", ["not left behind: .git/fast_import_crash_N", "0 reports, upstream 1"]),
+            ("other name of the report", crash(**second, name="fast_import_crush_"), ["left behind: .git/fast_import_crush_98765", "0 reports, upstream 1"]),
+        ):
+            faults(title, [], after(first), after(script), findings=2, good=lambda what: all(any(w in x for x in what["finding"]) for w in words))
         # The programs that judge are of upstream; the side is that whose repository it is.
         self.limits["other"], self.upstream = 10, program("upstream", '[ "$1" != pack-refs ] || [ ! -e slow ] || exec sleep 60\nreal "$@"')
         marks = f"[ $n = 0 ] || : >slow\n{run}"
