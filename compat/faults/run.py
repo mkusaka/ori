@@ -3,6 +3,7 @@
 
 usage: run.py --all PREFIX --results DIR [--share K/N] [--hash ALGORITHM] [--every N] [--seconds N] [--jobs N] [scenarios...]
        run.py [--ori DIR] [--upstream DIR] [--jobs N] [--every N] [--faults LIST] [--formats LIST] [--hash ALGORITHM] [--fsync] [-v] [scenarios...]
+       run.py --only FILE [--only FILE...] [--ori DIR] [--upstream DIR] [--jobs N] [--faults LIST] [--hash ALGORITHM] [--results DIR] [-v]
        run.py --controls
        run.py --parallel [--seconds N]
        run.py --children [--jobs N] [-v] [cases...]
@@ -15,17 +16,19 @@ truncation, writing, syncing and removal of a file in a directory "*.git".
    without writes. If they differ, up to four times more, since an index is written after
    a refresh or not, depending on the second in which the files changed. No command starts in
    the second in which the setup ended. A command with steps at an index.lock is recorded three to
-   nine times, until most runs of both programs have the same steps: those are faulted. Then it is
-   recorded some more times, so that the next second begins at different places of it. The other sequences
-   at that lock that this shows are faulted, too, from the first step that differs, if both
-   programs have them; one that a program has alone is "not compared".
+   nine times, until most runs of both programs have the same steps: those are faulted. Then it
+   runs once for each step at that lock, which the observer holds until the next second has
+   begun. The other sequences that this shows are faulted, too, from the first step that
+   differs, with the same step held, if both programs have them; one that a program has alone is
+   "not compared". How many were found and faulted is printed for each scenario; with
+   --sequences NAME[/FORMAT]=N, fewer than N are "not compared".
 2. For each step (or each N-th), the command runs again in a new copy and
    - the process gets SIGKILL, SIGTERM or SIGINT instead of a change of the
      directory (a step that creates, renames, links, truncates or removes), or
    - the step fails: EIO, EACCES once, ENOSPC from then on.
    If another step had the number, or the steps at an index.lock before it were others, it
-   runs again, up to ten times in all, beginning at the same part of a second as when it was
-   recorded. How many runs that were is printed, and what they met is recorded.
+   runs again, up to ten times in all, or 20 in another sequence than the usual one, beginning
+   with a second. How many runs that were is printed, and what they met is recorded.
 3. Then, judged with upstream's programs whoever ran the command:
    - fsck finds no error, and no object that was reachable is missing;
    - every reference has its old or its new value; the new one everywhere if
@@ -37,6 +40,12 @@ truncation, writing, syncing and removal of a file in a directory "*.git".
    what follows must be equal, too, and the report of a crash of fast-import but
    for its process numbers, its time and the random name of the pack. Messages and
    the content of other files are not compared here.
+
+--only runs a selection, at each step: that of the lines {"title": "SCENARIO/FORMAT", "hash", "fault", "operation", "step", "sequence"}
+in FILE, of which all but the title can be missing. The operation is that of the records, the step
+its number with ori, the sequence "usual", "other", or the list of its steps at the index. If FILE
+has the results of a run, or is a directory with them, it is the faults that were not compared
+there. How many of all faults were selected is printed; a line that names none is "not compared".
 
 --contents only lets writes to files below .git fail, other than objects and the index, and
 compares messages, the entries of the index and the content of the files in .git as well.
@@ -67,7 +76,7 @@ the parts with that algorithm; the others can follow in the same DIR.
 
 A command that meets a time limit (LIMITS), on either side or on both, also one that
 follows or one of the parallel writers, is "not compared", and so is a fault whose step is
-not reached again in ten tries. That is neither equal nor a finding: it is printed and
+not reached again in these tries. That is neither equal nor a finding: it is printed and
 recorded with the side, the command and the seconds, or with what the tries met, the
 others go on, and the exit status is not 0. Where a command had to be repeated until
 both sides were equal, all attempts are recorded.
@@ -456,9 +465,9 @@ def lost_updates(updates, kept, versions):
 LIMITS = {"command": 180, "other": 300, "setup": 900, "child": 180, "signal": 15, "rest": 40, "end": 20}
 
 
-# When in a second a run begins that is to stay within it; how often a step is looked for; how many runs look for other sequences;
-# how many at most show which is the usual one.
-START, TRIES, PROBES, RECORDINGS = 0.02, 10, 8, 9
+# When in a second a run begins that is to stay within it; how often a step is looked for, twice that in another
+# sequence than the usual one; how many recordings at most show which is the usual one.
+START, TRIES, RECORDINGS = 0.02, 10, 9
 
 
 def at_index(steps):
@@ -585,6 +594,8 @@ class Harness:
         self.ori = Implementation("ori", ori / "bin", ori / "libexec/git-core", self.tmp, self.library)
         self.count, self.results, self.done, self.editor = 0, None, set(), {}
         self.limits, self.uncompared = dict(LIMITS), 0
+        # Runs at the same time that look for other sequences; they mostly wait.
+        self.lookers = max(args.jobs, 4)
         if args.results:
             self.open_results(Path(args.results))
 
@@ -720,7 +731,7 @@ class Harness:
         time.sleep(1 + START - time.time() % 1)
         return base
 
-    def begin(self, phase):
+    def begin(self, phase, hold, target):
         """Waits for this part of a second; None is at once."""
         if phase is not None:
             time.sleep((phase - time.time()) % 1)
@@ -737,11 +748,11 @@ class Harness:
                 file.write_text(text.replace(str(base), str(top / "repo")))
         return top / "repo"
 
-    def run(self, repo, impl, command, stdin, target=0, action=0, sticky=0, phase=None):
+    def run(self, repo, impl, command, stdin, target=0, action=0, sticky=0, phase=None, hold=0):
         """Exit status, messages and the steps [(operation, path, path)]."""
         top = repo.parent
         state, log = top / "state", top / "log"
-        state.write_bytes(struct.pack("IIiI", 0, target, action, sticky))
+        state.write_bytes(struct.pack("IIiII", 0, target, action, sticky, hold))
         log.write_bytes(b"")
         env = impl.env(top, {"FAULT_STATE": state, "FAULT_LOG": log, "FAULT_ROOT": repo, **self.editor})
         program = impl.dir / "git" if command[0] == "git" else command[0]
@@ -750,7 +761,7 @@ class Harness:
         else:
             env["FAULT_PROGRAM"], program = program, self.library
         env = {k: str(v) for k, v in env.items()}
-        self.begin(phase)
+        self.begin(phase, hold, target)
         p = subprocess.Popen(command, cwd=repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              executable=str(program), start_new_session=True)
         out, err = finish(p, stdin.encode(), self.limits["command"], impl.name, " ".join(command))
@@ -854,9 +865,7 @@ class Harness:
         for impl in impls:
             repo = self.copy(base)
             try:
-                begin = time.monotonic()
                 status, text, steps = self.run(repo, impl, command, stdin, phase=START)
-                length = min(time.monotonic() - begin, 1)
                 if status != expected:
                     print(f"{title}: {impl.name} fails without a fault: {status} {text}")
                     self.record("start", title=title, finding=[f"{impl.name}: status {status}"], messages=text)
@@ -915,15 +924,20 @@ class Harness:
                 self.record("order", title=title, finding=[], attempts={i.name: seen[i] for i in impls})
             traces = {impl: recorded[impl][seen[impl].index(list(usually))] for impl in impls}
 
-        # Each sequence with the part of a second in which a run of it began.
-        sequences = [{impl: (START, traces[impl]) for impl in impls}]
-        if len(impls) == 2 and not slow and not differs and every <= len(traces[impls[1]]) and at_index(traces[impls[1]]):
+        # Each sequence with the step that has to wait for the next second, 0 for the usual one.
+        sequences, looked = [{impl: (0, traces[impl]) for impl in impls}], 0
+        if len(impls) == 2 and not slow and not differs and (self.args.only or every <= len(traces[impls[1]])) and at_index(traces[impls[1]]):
             try:
-                others, failures = self.other_sequences(title, base, command, stdin, impls, expected, traces, length)
+                others, failures, looked = self.other_sequences(title, base, command, stdin, impls, expected, traces)
                 sequences += others
                 findings += failures
             except Limit as limit:
                 self.not_compared("order", title, [limit.reason()])
+        name, formats = (*title.split("/"), "")[:2]
+        wanted = self.args.sequences.get(title, self.args.sequences.get(name, 0))
+        if len(sequences) < wanted:
+            print(f"{title}:")
+            self.not_compared("order", title, [{"side": "both", "reason": "fewer sequences at the index than expected", "tries": [f"{len(sequences)} of {wanted}"]}])
 
         # The number of a step depends on that of the writes, so what is selected are the
         # same steps, not the same numbers.
@@ -942,7 +956,7 @@ class Harness:
                         here += 1
                 else:
                     first = 1
-                selected = selected or {key for number, key in steps if number >= first and (number % every == 0 or which and number == first)}
+                selected = selected or {key for number, key in steps if number >= first and (self.args.only or number % every == 0 or which and number == first)}
                 before = ("",)
                 for number, key in steps:
                     # A signal between emptying and writing a file shows the empty one.
@@ -955,21 +969,28 @@ class Harness:
                         if (ops is None or key[0] in ops or emptied) and key in selected:
                             work.append((impl, number, (which, key), fault))
 
+        total = None
+        if self.args.only:
+            total, work, unmet = self.chosen(title, work, sequences, impls)
+            if unmet:
+                print(f"{title}:")
+                self.not_compared("selection", title, [{"side": "both", "reason": "named, but there is no such fault", "tries": [json.dumps(line) for line in unmet]}])
+
         def one(item):
             """The result, or None and why there is none; and what the tries before it met instead of the step."""
             impl, number, (which, key), fault = item
-            phase, trace = sequences[which][impl]
+            hold, trace = sequences[which][impl]
             action, sticky, _ = FAULTS[fault]
             repo, tries = self.copy(base), []
             try:
                 while True:
-                    status, text, steps = self.run(repo, impl, command, stdin, number, action, sticky, phase if tries or which else None)
+                    status, text, steps = self.run(repo, impl, command, stdin, number, action, sticky, START if tries or which else None, hold)
                     met = numbered(steps)[number - 1:number]
                     if met == [key] and at_index(steps[:number]) == at_index(trace[:number]):
                         break
                     # Another step got the number, since an index was written or not (see above).
                     tries.append(f"status {status}, " + (f"the step was {' '.join(met[0][:2])}" if met else f"only {len(steps)} steps") + (" after other steps at the index" if met == [key] else ""))
-                    if len(tries) == TRIES:
+                    if len(tries) == TRIES * (2 if which else 1):
                         return None, {"side": impl.name, "reason": "not reached again", "tries": tries}, tries
                     shutil.rmtree(repo.parent)
                     repo = self.copy(base)
@@ -1069,39 +1090,50 @@ class Harness:
                     if reference:
                         print("    upstream: " + reference[4].strip().replace("\n", " | ")[:400])
         print(f"{title}: {len(traces[subject])} steps, {sum(cases.values())} faults ({', '.join(f'{v} {k}' for k, v in cases.items())}), "
-              f"{f'{len(sequences)} sequences at the index, ' if len(sequences) > 1 else ''}{f'{repeated} runs repeated for their step, ' if repeated else ''}{f'{alone} without a counterpart, ' if alone else ''}{f'{shared} violations like upstream, ' if shared else ''}"
+              f"{len(sequences)} sequences found{f' in {looked} runs' if looked else ''} and {len({p[0] for p, _ in results})} faulted, {f'SELECTION of {len(results)} of {total} faults, ' if total is not None else ''}{f'{repeated} runs repeated for their step, ' if repeated else ''}{f'{alone} without a counterpart, ' if alone else ''}{f'{shared} violations like upstream, ' if shared else ''}"
               f"{f'{self.uncompared - uncompared} not compared, ' if self.uncompared > uncompared else ''}{f'{known} known differences, ' if known else ''}{findings} findings", flush=True)
         shutil.rmtree(base)
         return findings
 
-    def other_sequences(self, title, base, command, stdin, impls, expected, traces, length):
-        """[{implementation: (part of a second, steps)}] with other steps at an index.lock, because another second begins during the run;
-        and the number of findings: runs that end with another status."""
-        found, failed = {impl: {} for impl in impls}, {}
+    def other_sequences(self, title, base, command, stdin, impls, expected, traces):
+        """[{implementation: (step that waits, steps)}] with other steps at an index.lock, because another second begins during the
+        run: before each step at that lock once; the number of findings: runs that end with another status; and that of the runs."""
+        found, failed, runs = {impl: {} for impl in impls}, {}, 0
 
-        def probe(impl, phase):
+        def probe(impl, hold):
             repo = self.copy(base)
             try:
-                status, text, steps = self.run(repo, impl, command, stdin, phase=phase % 1)
+                return self.run(repo, impl, command, stdin, phase=START, hold=hold)
             except Limit as limit:
                 limit.side = impl.name
                 raise
             finally:
                 shutil.rmtree(repo.parent, ignore_errors=True)
+
+        def keep(impl, hold, made):
+            status, text, steps = made
             if status != expected:
                 failed.setdefault((impl.name, status), text)
             elif at_index(steps) != at_index(traces[impl]):
-                found[impl].setdefault(tuple(at_index(steps)), (phase % 1, steps))
+                found[impl].setdefault(tuple(at_index(steps)), (hold, steps))
 
-        for i in range(PROBES):
-            for impl in impls:
-                probe(impl, 1 - length * (i + 0.5) / PROBES)
+        # The same places for both; of the writes the first after another step.
+        places = {impl: [n for n, step in enumerate(traces[impl], 1) if "index.lock" in step[1] and (step[0] != "write" or traces[impl][n - 2] != step)] for impl in impls}
+        work = [(impl, hold) for impl in impls for hold in places[impl]]
+        with cf.ThreadPoolExecutor(self.lookers) as pool:
+            for (impl, hold), made in zip(work, pool.map(lambda item: probe(*item), work)):
+                keep(impl, hold, made)
+        runs = len(work)
+        # A second can also have begun by chance. What one has alone is looked for again at the same place, and at those next to it.
         for one, other in (impls, impls[::-1]):
-            for steps, (phase, _) in list(found[one].items()):
-                for i in range(2 * PROBES):
+            for steps, (hold, _) in list(found[one].items()):
+                at = min(places[one].index(hold), len(places[other]) - 1)
+                for near in (0, 0, 0, -1, 1, 0, 0):
                     if steps in found[other]:
                         break
-                    probe(other, phase + (i % 5 - 2) * length / PROBES / 2)
+                    where = places[other][min(max(at + near, 0), len(places[other]) - 1)]
+                    keep(other, where, probe(other, where))
+                    runs += 1
         for (side, status), text in failed.items():
             print(f"{title}: {side} fails without a fault when another second begins: {status} {text}")
             self.record("start", title=title, finding=[f"{side}: status {status} when another second begins"], messages=text)
@@ -1109,11 +1141,28 @@ class Harness:
         reasons = [{"side": impl.name, "reason": "other steps at the index than the other program",
                     "tries": [line for line in difflib.unified_diff(*([" ".join(x) for x in y] for y in (at_index(traces[impl]), steps)), lineterm="", n=0) if line[:2] not in ("--", "++", "@@")]}
                    for impl in impls for steps in found[impl] if steps not in both]
-        self.record("order", title=title, finding=[], sequences=[{i.name: at_index(found[i][steps][1]) for i in impls} for steps in both])
+        self.record("order", title=title, finding=[], usual={i.name: at_index(traces[i]) for i in impls}, sequences=[{i.name: at_index(found[i][steps][1]) for i in impls} for steps in both],
+                    holds=[{i.name: found[i][steps][0] for i in impls} for steps in both], runs=runs)
         if reasons:
             print(f"{title}:")
             self.not_compared("order", title, reasons)
-        return [{impl: found[impl][steps] for impl in impls} for steps in both], len(failed)
+        return [{impl: found[impl][steps] for impl in impls} for steps in both], len(failed), runs
+
+    def chosen(self, title, work, sequences, impls):
+        """How many faults there are, the items of those that --only names, and the lines that name none."""
+        lines = [line for line in self.args.only if line.get("title") == title and line.get("hash", self.args.hash) == self.args.hash]
+        steps = [[list(step) for step in at_index(sequence[impls[-1]][1])] for sequence in sequences]
+        met, kept = set(), []
+        ours = {(place, fault): number for impl, number, place, fault in work if impl is impls[-1]}
+        for item in work:
+            _, _, (which, key), fault = item
+            named = [n for n, line in enumerate(lines) if line.get("fault", fault) == fault and line.get("operation", list(key)) == list(key)
+                     and line.get("step", ours.get(((which, key), fault))) == ours.get(((which, key), fault))
+                     and (line.get("sequence", which) in (which, "other" if which else "usual", steps[which]))]
+            met.update(named)
+            if named:
+                kept.append(item)
+        return len({(place, fault) for _, _, place, fault in work}), kept, [line for n, line in enumerate(lines) if n not in met]
 
     # Programs with known mistakes.
 
@@ -1227,7 +1276,8 @@ count={made.dir}/count; n=$(cat $count 2>/dev/null || echo 0); echo $((n + 1)) >
                 "start", f"control {title}", lambda: self.examine(f"control {title}", base, ["git"], "", ["."], impls, ["EIO"], 1 if contents else 7)))
             self.args.contents = False
 
-        self.args.jobs, self.limits = 1, {**LIMITS, "command": 8, "signal": 1, "rest": 8, "end": 5}
+        # The programs count their runs.
+        self.lookers, self.args.jobs, self.limits = 1, 1, {**LIMITS, "command": 8, "signal": 1, "rest": 8, "end": 5}
         sleeps = f'[ $n = 0 ] || exec sleep 60\n{run}'
         timed = lambda what: all(r["limit"] == 8 and r["seconds"] >= 8 and r["command"] == "git" for r in what["not_compared"])
         faults("limit of ori", ["ori"], run, sleeps, good=timed)
@@ -1299,7 +1349,7 @@ count={made.dir}/count; n=$(cat $count 2>/dev/null || echo 0); echo $((n + 1)) >
         expect("limit of a parallel writer", ["broken"], call=lambda: self.together("control parallel limit", (slow, self.upstream), "files", "limited"),
                good=lambda what: set(what["errors"]) == set(what["runs"]) == {"broken", "upstream"} and all(r["command"].startswith("git commit-tree") for r in what["not_compared"]))
         self.args.seconds = seconds
-        self.record = results
+        self.record, self.lookers = results, max(state[0], 4)
         self.args.jobs, self.limits, self.uncompared, self.upstream = state
         return int(failed)
 
@@ -1310,18 +1360,22 @@ count={made.dir}/count; n=$(cat $count 2>/dev/null || echo 0); echo $((n + 1)) >
         update = 'PATH="{0}:$PATH" GIT_EXEC_PATH="{0}" "{0}/git" update-index'.format(self.upstream.dir)
         writes, drops = f"{update} --chmod=+x f1", update
         depends = f'if [ "$(cat {second})" = new ]; then {writes}; else {drops}; fi'
-        self.begin = lambda phase: second.write_text("old" if phase == START else "new")
+        told = lambda phase, hold, target: second.write_text("new" if hold or phase != START else "old")
+        self.begin = told
 
-        def case(title, sides, upstream, ori, faults=("EIO",), **kw):
+        def case(title, sides, upstream, ori, faults=("EIO",), every=8, **kw):
+            nonlocal kept
             kept = []
             impls = [program("upstream", f"{upstream}\n{run}"), program("ori", f"{ori}\n{run}")]
             base = self.prepare("control-second", self.CONTROL, "files", ())
             record, self.record = self.record, lambda kind, **what: (kept.append((kind, what)), record(kind, **what))
             good = kw.pop("good")
             expect(title, sides, last=kw.pop("last"), good=lambda what: good([w for k, w in kept if k == "order"], [w for k, w in kept if k == "fault"]), **kw,
-                   call=lambda: self.guarded("start", f"control {title}", lambda: self.examine(f"control {title}", base, ["git"], "", ["."], impls, faults, 8)))
+                   call=lambda: self.guarded("start", f"control {title}", lambda: self.examine(f"control {title}", base, ["git"], "", ["."], impls, faults, every)))
             self.record = record
 
+        kept = []
+        cases_of = lambda which: [{k: v for k, v in w.items() if k not in ("title", "attempts")} for k, w in kept if k == "fault" and w.get("sequence", 0) in which]
         both = lambda orders, cases: len(orders[0]["sequences"]) == 1 and {x.get("sequence", 0) for x in cases} == {0, 1} and all(
             set(x["attempts"]) == {"ori", "upstream"} and all(len(a[0]["tries"]) == 1 for a in x["attempts"].values()) for x in cases if "sequence" not in x and x["step"] > 1)
         case("index by the second", [], depends, depends, good=both, last=None)
@@ -1331,10 +1385,60 @@ count={made.dir}/count; n=$(cat $count 2>/dev/null || echo 0); echo $((n + 1)) >
              good=lambda orders, cases: orders[0]["sequences"] == [] and any("+rename" in x for x in orders[1]["not_compared"][0]["tries"]) and cases and not any(x["finding"] for x in cases))
         case("another status in the other second", ["upstream"], depends, f'{depends}\n[ "$(cat {second})" != new ] || exit 7', findings=1, last=None, reason="other steps at the index than the other program",
              good=lambda orders, cases: orders[0]["sequences"] == [] and cases and not any(x["finding"] for x in cases))
+        # Here a step after the index has the same number and name in both sequences, and the first run for a fault is in the wrong
+        # one: with a hold it is told the old one.
+        orders = [f'if [ "$(cat {second})" = new ]; then {a}; {b}; else {b}; {a}; fi' for a, b in [(writes, drops)] * 2]
+        wrong = set()
+
+        def first_wrong(phase, hold, target):
+            told(phase, 0 if target and (hold, target) not in wrong and hold else hold, target)
+            wrong.add((hold, target))
+
+        self.begin = first_wrong
+        case("a step after the wrong sequence", [], *orders, last=None, good=lambda orders, cases: len(orders[0]["sequences"]) == 1 and {x.get("sequence", 0) for x in cases} == {0, 1}
+             and any("after other steps at the index" in t for x in cases if x.get("sequence") for a in x["attempts"].values() for t in a[0].get("tries", ()))
+             and any("after other steps at the index" in t for x in cases if not x.get("sequence") for a in x.get("attempts", {}).values() for t in a[0].get("tries", ())))
+        self.begin = told
+
+        # The usual sequence is that of a run that does not look for others, and what is done to it as well.
+        case("both sequences", [], depends, depends, every=1, last=None, good=lambda orders, cases: len(orders) == 1)
+        whole = cases_of({0}), cases_of({1})
+        self.other_sequences = lambda *args: ([], 0, 0)
+        case("the usual sequence alone", [], depends, depends, every=1, last=None, good=lambda orders, cases: orders == [] and len(cases) > 20 and cases_of({0, 1}) == whole[0])
+        self.args.sequences = {"control fewer sequences": 2}
+        case("fewer sequences", ["both"], depends, depends, last=None, reason="fewer sequences at the index than expected", good=lambda orders, cases: orders[0]["not_compared"][0]["tries"] == ["1 of 2"])
+        del self.other_sequences
+        self.args.sequences = {"control enough sequences": 2}
+        case("enough sequences", [], depends, depends, last=None, good=both)
+        self.args.sequences = {}
+
+        def selected(title, line, good, sides=(), **kw):
+            self.args.only = [{"title": f"control {title}", **line}]
+            case(title, sides, depends, depends, last=None, good=good, **kw)
+            self.args.only = None
+
+        some = whole[1][len(whole[1]) // 2]
+        steps = [list(step) for step in next(w for k, w in kept if k == "order")["sequences"][0]["ori"]]
+        name = {"fault": some["fault"], "operation": list(some["operation"])}
+        selected("selection of a fault", {**name, "sequence": steps, "step": some["step"]}, lambda orders, cases: [(x["step"], x["sequence"], x["operation"]) for x in cases] == [(some["step"], 1, some["operation"])])
+        selected("selection of the other sequence", {"sequence": "other"}, lambda orders, cases: cases_of({0, 1}) == whole[1])
+        selected("selection of the usual sequence", {"sequence": "usual"}, lambda orders, cases: cases_of({0, 1}) == whole[0])
+        selected("selection of what is not there", {**name, "sequence": steps[1:]}, lambda orders, cases: cases == [], ["both"], reason="named, but there is no such fault")
         # Of upstream the first recording is the rare one; what counts is what is usual.
         case("rare first recording", [], f'if [ $n = 0 ]; then {writes}; else {drops}; fi', drops, last=None, good=lambda orders, cases: len(orders[0]["attempts"]["upstream"]) == 3
              and not any("tries" in a[0] for x in cases for a in x.get("attempts", {}).values()) and all(x["upstream"] and x["ori"] for x in cases))
         del self.begin
+        # The hold itself: the run goes on in the next second, with the same steps.
+        base = self.prepare("control-hold", self.CONTROL, "files", ())
+        repo = self.copy(base)
+        words = [str(self.control), "correct", (base / "new.ref").read_text().strip(), (base / "object-path").read_text().strip(), ".git/refs/heads/main", (base / "old-pack").read_text().strip()]
+        plain = self.run(repo, self.upstream, words, "")[2]
+        shutil.rmtree(repo.parent)
+        repo, begin = self.copy(base), time.time()
+        held = self.run(repo, self.upstream, words, "", phase=START, hold=7)[2]
+        expect("hold until the next second", [], last=0, call=lambda: held != plain or time.time() < int(begin) + 1 + START or (repo / ".git/refs/heads/main").stat().st_mtime < int(begin) + 1)
+        shutil.rmtree(repo.parent)
+        shutil.rmtree(base)
         case("other steps", [], drops, writes, findings=1, last=None, good=lambda orders, cases: orders[0]["finding"] == ["the steps differ"])
 
         base = self.prepare("control-second", self.CONTROL, "files", ())
@@ -1718,6 +1822,27 @@ count={made.dir}/count; n=$(cat $count 2>/dev/null || echo 0); echo $((n + 1)) >
         return len(wrong)
 
 
+def named(files):
+    """The lines of --only. From the results of a run: the faults that were not compared, with the steps at the index of their sequence."""
+    lines = []
+    for file in files:
+        path = Path(file)
+        records = [json.loads(line) for line in open(path / "results.jsonl" if path.is_dir() else path) if line.strip()]
+        if not any("kind" in x for x in records):
+            lines += records
+            continue
+        orders = {(x["hash"], x["title"]): x["sequences"] for x in records if x["kind"] == "order" and "sequences" in x}
+        lines += [{"title": x["title"], "hash": x["hash"], "fault": x["fault"], "operation": x["operation"],
+                   "sequence": orders[x["hash"], x["title"]][x["sequence"] - 1]["ori"] if x.get("sequence") else "usual"}
+                  for x in records if x["kind"] == "fault" and x.get("not_compared")]
+    for line in lines:
+        if unknown := set(line) - {"title", "hash", "fault", "step", "operation", "sequence"}:
+            sys.exit(f"--only: {line}: unknown {', '.join(sorted(unknown))}")
+        if line.get("title", "").split("/")[0] not in SCENARIOS or not line["title"].endswith(("/files", "/reftable")):
+            sys.exit(f"--only: {line}: no title SCENARIO/FORMAT")
+    return lines
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--upstream", default=str(WORK / "upstream"))
@@ -1729,6 +1854,8 @@ def main():
     ap.add_argument("--faults", default="KILL,TERM,INT,EIO,EACCES,ENOSPC")
     ap.add_argument("--formats", default="files,reftable")
     ap.add_argument("--hash", choices=("sha1", "sha256"))
+    ap.add_argument("--only", metavar="FILE", action="append", help="only the faults that its lines name, or those that were not compared in these results")
+    ap.add_argument("--sequences", metavar="NAME[/FORMAT]=N", action="append", default=[], help="how many sequences of steps at the index a scenario must have at least")
     ap.add_argument("--fsync", action="store_true", help="with core.fsync=all")
     ap.add_argument("--contents", action="store_true", help="only let writes to other files than objects and the index fail, and compare what all files contain")
     ap.add_argument("--share", metavar="K/N")
@@ -1739,6 +1866,19 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("scenarios", nargs="*")
     args = ap.parse_args()
+    if args.only is not None:
+        if args.all or args.scenarios or args.every or args.contents or args.controls or args.children or args.parallel:
+            ap.error("--only names what to run")
+        args.only = named(args.only)
+        if not args.only:
+            ap.error("--only names nothing")
+        # A line without an algorithm is for that of --hash.
+        algorithms = sorted({line.setdefault("hash", args.hash or "sha1") for line in args.only})
+        if args.hash:
+            args.only, algorithms = [line for line in args.only if line["hash"] == args.hash], [args.hash]
+    if wrong := [x for x in args.sequences if not re.fullmatch(r"[\w-]+(/files|/reftable)?=[1-9]\d*", x) or re.split("[/=]", x)[0] not in SCENARIOS]:
+        ap.error(f"--sequences: {' '.join(wrong)}")
+    args.sequences = {name: int(count) for name, count in (x.split("=") for x in args.sequences)}
     if args.fsync:
         FSYNC.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.fsync", GIT_CONFIG_VALUE_0="all")
     if args.all and not args.results:
@@ -1764,6 +1904,12 @@ def main():
             return bool(harness.children(args.scenarios or list(CHILDREN)) or harness.uncompared)
         if args.parallel:
             return bool(harness.parallel() + (0 if MACOS else harness.stale()) or harness.uncompared)
+        if args.only:
+            findings = 0
+            for algorithm in algorithms:
+                args.hash = algorithm
+                findings += sum(harness.scenario(*title.split("/")) for title in dict.fromkeys(line["title"] for line in args.only if line["hash"] == algorithm))
+            return bool(findings or harness.uncompared)
         names = args.scenarios or list(WRITES if args.contents else SCENARIOS)
         findings = sum(harness.scenario(name, formats) for name in names for formats in args.formats.split(","))
         return bool(findings or harness.uncompared)
