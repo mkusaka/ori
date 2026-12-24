@@ -2,7 +2,8 @@
 """ori and upstream at the two ends of a connection.
 
 usage: run.py --build | --ori PREFIX --commit HASH
-              [--upstream DIR] [--out DIR] [--jobs N] [--part PART]... [--lane LANE]... [--report]
+              [--upstream DIR] [--out DIR] [--jobs N] [--part PART]... [--lane LANE]...
+              [--layout LAYOUT]... [--name NAME --ports BASE] [--report]
 
 --build makes a release of what is checked out. PREFIX is an installed ori
 (compat/install.sh), and HASH the commit it was built from. Every layout is a directory with
@@ -32,6 +33,10 @@ in .work/runs/upstream, or one in the same way, kept in .work/wire/upstream-SHA2
 .work/wire/COMMIT-SHA256. What is complete there is not run again, so that an interrupted
 run can go on; other programs get another directory. OUT/meta.json has the
 commit and the hashes of the binaries, OUT/report.txt what differs. The
+With --name, processes with separate parts, lanes or layouts can run beside each other in one OUT: each has
+its own layouts-NAME, meta-NAME.json and report-NAME.txt, and needs its own --ports, which is added to the
+number of a script. The versions and gpg parts of one lane belong in one process, as both layouts need
+the same run of upstream. Without --name, --report then evaluates everything. The
 status is 1 if something differs, is missing or a program panicked.
 """
 import argparse, hashlib, json, os, re, shutil, signal, subprocess, sys, time
@@ -220,20 +225,22 @@ class Run:
         self.out.mkdir(parents=True, exist_ok=True)
         meta = {"ori commit": self.commit, "ori": str(ori), "sha256": self.binaries, "tests": git("rev-parse", "HEAD"),
                 "tests changed": bool(git("status", "--porcelain", "--", "compat")), "system": " ".join(os.uname())}
-        file = self.out / "meta.json"
-        if file.exists() and json.loads(file.read_text())["sha256"] != self.binaries:
-            sys.exit(f"{file} is about other binaries")
+        self.suffix = f"-{args.name}" if args.name else ""
+        for file in self.out.glob("meta*.json"):
+            if json.loads(file.read_text())["sha256"] != self.binaries:
+                sys.exit(f"{file} is about other binaries")
+        file = self.out / f"meta{self.suffix}.json"
         if not args.report:
             file.write_text(json.dumps(meta, indent=1) + "\n")
         self.meta = meta
         self.layouts = {}
         if not args.report:
             for name in "client", "server", "both", "upstream":
-                self.layouts[name] = make_layout(name, self.out / "layouts", ori, self.up)
+                self.layouts[name] = make_layout(name, self.out / f"layouts{self.suffix}", ori, self.up)
                 version = subprocess.run([self.layouts[name] / "bin/git", "version"], capture_output=True, text=True).stdout
                 if not version.startswith("git version 2.98.0"):
                     sys.exit(f"layout {name}: {version!r}")
-                check_wrappers(self.layouts[name], self.out / "layouts" / f"{name}.used")
+                check_wrappers(self.layouts[name], self.out / f"layouts{self.suffix}" / f"{name}.used")
 
     def say(self, text):
         print(text, flush=True)
@@ -257,17 +264,24 @@ class Run:
         if not self.args.report and not done.exists():
             command = [sys.executable, ROOT / "compat/diff/run.py", "--upstream", self.up, "--ori", self.layouts[layout],
                        "--jobs", str(self.args.jobs), "--again", "10", "--dir", directory, "--results", out, "-v", *names]
-            if self.execute(command, out.with_suffix(".log")) in (0, 1) and "cases:" in out.with_suffix(".log").read_text()[-200:]:
+            if self.execute(command, out.with_suffix(".log")) in (0, 1) and re.search(r"\n?\d+ cases: .*\n?\Z", out.with_suffix(".log").read_text()):
                 done.touch()
         if not done.exists():
             return self.problem(f"{title} {layout}: not complete, see {out}.log")
         lines = {(name, line) for name in names for line in (directory / name).read_text().splitlines()}
         records = [r for r in map(json.loads, open(out / "results.jsonl")) if (r["case"], r["line"]) in lines]
-        waiting = sum(r["result"] == "both wait" for r in records)
         differ = [r for r in records if r["result"] == "unexpected"]
         varies = [r for r in differ if re.search(r"itself in [1-9]", " ".join(r["report"]))]
-        known = sum(r["result"] == "known" for r in records)
-        self.say(f"{title} {layout}: {len(records)} cases, {known} known, {waiting} where both wait without end, {len(differ)} differ, of them {len(varies)} where upstream alone varies")
+        # All classes of compat/diff, so that none is taken for another: only "equal" is equal.
+        counts = {}
+        for r in records:
+            counts[r["result"]] = counts.get(r["result"], 0) + 1
+        self.say(f"{title} {layout}: {len(records)} cases: {json.dumps(counts, sort_keys=True)}, of the unexpected {len(varies)} where upstream alone varies")
+        for r in records:
+            if r["result"].startswith("not run"):
+                self.problem(f"  {r['result']} {r['case']} {r['variant']}: {r['line']}\n" + "\n".join(r["report"]))
+            elif r["result"] not in ("equal", "known", "unexpected"):
+                self.say(f"  {r['result']}: {r['case']} {r['variant']}: {r['line']}")
         for r in differ:
             self.problem(f"  {'varies ' if r in varies else 'DIFFERS'} {r['case']} {r['variant']}: {r['line']}\n" + "\n".join(r["report"]))
 
@@ -335,30 +349,32 @@ class Run:
         a = self.args
         wanted = lambda part: not a.part or part in a.part
         lanes = a.lane or LANES
+        chosen = lambda *layouts: [l for l in layouts if not a.layout or l in a.layout]
         if wanted("cases"):
-            for layout in "client", "server":
+            for layout in chosen("client", "server"):
                 self.cases("cases", layout, HERE / "cases", ["transports", "faults", "http_faults"])
-            self.cases("cases", "both", HERE / "cases", ["transports"])
+            for layout in chosen("both"):
+                self.cases("cases", layout, HERE / "cases", ["transports"])
         if wanted("areas"):
-            for layout in "client", "server":
+            for layout in chosen("client", "server"):
                 self.cases("areas", layout, ROOT / "compat/diff/cases", AREAS)
         for i, lane in enumerate(LANES):
             if lane not in lanes:
                 continue
             if wanted("suite"):
-                self.suite("suite", ["client", "server"], lane, "bin", SUITE, 50000)
+                self.suite("suite", chosen("client", "server"), lane, "bin", SUITE, a.ports)
             if wanted("versions"):
                 for version in 0, 1:
-                    self.suite(f"version{version}", ["client", "server"], lane, f"bin-v{version}", list(VERSIONS), 50000)
-            if wanted("gpg"):
+                    self.suite(f"version{version}", chosen("client", "server"), lane, f"bin-v{version}", list(VERSIONS), a.ports)
+            if wanted("gpg") and chosen("both"):
                 tests = [p.name for p in sorted((self.up / "t").glob("t[0-9]*.sh")) if re.search("GPG|lib-gpg", p.read_text(errors="replace"))]
                 # The socket of gpg-agent needs a short path.
-                self.suite("gpg", ["both"], lane, "bin", tests, 40000, tmp=f"/tmp/w{os.getpid()}")
+                self.suite("gpg", ["both"], lane, "bin", tests, a.ports - 10000, tmp=f"/tmp/w{os.getpid()}")
                 shutil.rmtree(f"/tmp/w{os.getpid()}", ignore_errors=True)
         for name in "client", "server", "both":
-            used = self.out / "layouts" / f"{name}.used"
             counts, loops = {}, 0
-            for line in open(used, errors="replace") if used.exists() else ():
+            files = self.out.glob(f"layouts*/{name}.used") if a.report else [self.out / f"layouts{self.suffix}" / f"{name}.used"]
+            for line in (line for used in files for line in open(used, errors="replace")):
                 word = line.split()
                 loops += word[:1] == ["loop"]
                 if len(word) == 2 and (word[0] == "client" or word[1] in SERVERS):
@@ -368,8 +384,8 @@ class Run:
             if loops:
                 self.problem(f"  {loops} times a wrapper was started by itself")
         head = [json.dumps(self.meta, indent=1), ""]
-        (self.out / "report.txt").write_text("\n".join(head + self.lines) + "\n")
-        print(f"{self.problems} problems; {self.out}/report.txt")
+        (self.out / f"report{self.suffix}.txt").write_text("\n".join(head + self.lines) + "\n")
+        print(f"{self.problems} problems; {self.out}/report{self.suffix}.txt")
         return self.problems != 0
 
 
@@ -383,6 +399,9 @@ def main():
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--part", action="append", choices=PARTS)
     ap.add_argument("--lane", action="append", choices=LANES)
+    ap.add_argument("--layout", action="append", choices=["client", "server", "both"])
+    ap.add_argument("--name", help="for a process beside others in OUT")
+    ap.add_argument("--ports", type=int, default=50000, help="added to the number of a script, 10000 less for gpg")
     ap.add_argument("--report", action="store_true", help="only evaluate what is there")
     args = ap.parse_args()
     if args.build:
