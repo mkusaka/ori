@@ -13,6 +13,7 @@ import snapshot
 
 WORK = Path(os.environ.get("ORI_WORK", Path(__file__).resolve().parents[2] / ".work"))
 HELPERS = WORK / "upstream/t/helper"
+STABLE = WORK / "state/install-qsort/bin/git"  # upstream built with INTERNAL_QSORT=1
 
 
 class Trash:
@@ -20,6 +21,7 @@ class Trash:
         self.directory = tempfile.TemporaryDirectory()
         self.path = Path(self.directory.name).resolve()
         self.env = {"PATH": f"{git.parent}:/usr/bin:/bin:{HELPERS}", "HOME": str(self.path), "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_EXEC_PATH": str(git.parents[1] / "libexec/git-core"),  # a copy has the path of the original in it
                     "GIT_AUTHOR_NAME": "A", "GIT_AUTHOR_EMAIL": "a@example.com", "GIT_COMMITTER_NAME": "C",
                     "GIT_COMMITTER_EMAIL": "c@example.com", "LC_ALL": "C"}
 
@@ -270,6 +272,87 @@ def push_options(git, times):
         counted(t, times // 10 if "test" in name else 3, f"git -C w push ../up.git {options} HEAD:refs/for/main 2>&1 | grep 'error:' | grep -v 'failed to push' >err; true", 0)
 
 
+def early_ends(git, times):
+    """t0005.4, t5411.32, .38, .57 and .95: who comes first of two programs, the one that ends or the one that writes to it or waits for it."""
+    t = Trash(git)
+    t.sh("git init -q w; cd w; test-tool genrandom foo 16384 >file; git add file")
+    found = collections.Counter(t.sh("cd w; ( (git diff --cached --binary; echo $? >&3) | : ) 3>&1").strip() for _ in range(times))
+    print(f"  exit status of git diff, whose reader ends at once: {', '.join(f'{n} times {status}' for status, n in found.most_common())}")
+    t = Trash(git)
+    t.sh("git init -q --bare up.git; git -C up.git config receive.procReceiveRefs refs/for; git -C up.git config receive.advertisePushOptions true; "
+         "git init -q w; git -C w commit -q --allow-empty -m one; mkdir -p up.git/hooks")
+    hook = t.path / "up.git/hooks/proc-receive"
+    for end in "die-read-version", "die-read-push-options":
+        hook.write_text(f"#!/bin/sh\nprintf >&2 '# proc-receive hook\\n'\ntest-tool proc-receive -v --{end}\n")
+        hook.chmod(0o755)
+        print(f"  a hook with --{end}:")
+        counted(t, times, "git -C w push ../up.git -o a=b HEAD:refs/for/main 2>&1 | grep 'error:' | grep -v 'failed to push' | sort >err; true", 0)
+    t.sh("git -C up.git config receive.advertisePushOptions false")
+    print("  what git push and its git receive-pack have written when git push has ended, without support for push options:")
+    counted(t, times, "git -C w push -o a=b ../up.git HEAD:refs/for/main >out 2>&1; cp out err; sleep 0.1; cmp -s out err || echo '(and more after that)' >>err; true", 0)
+
+
+def pack_times(git, _):
+    """t7705.5: the bytes of a pack that git repack --geometric makes of others depend on their order, and that on their times in seconds."""
+    dates = "export GIT_AUTHOR_DATE=@1112354055 GIT_COMMITTER_DATE=@1112354055"
+    for name, order in ("all in the same second", (0, 0, 0)), ("the first one second older", (0, 1, 1)), ("the last one second older", (1, 1, 0)), ("each in its own second", (0, 1, 2)), ("the other way round", (2, 1, 0)):
+        t = Trash(git)
+        t.sh(f"{dates}; git init -q; git config maintenance.auto false; for i in 1 2 3; do for j in 1 2 3; do test-tool genrandom $i 3000 >f; echo $i $j >>f; "
+             "git add f; git commit -q -m $i.$j; done; git repack -q -d; ls -t .git/objects/pack/*.pack | sort >all; comm -13 seen all 2>/dev/null >>made || cat all >>made; cp all seen; done")
+        made, now = (t.path / "made").read_text().split(), int(time.time()) - 9
+        assert len(made) == 3
+        for pack, n in zip(made, order):
+            os.utime(t.path / pack, (now + n,) * 2)
+        t.sh("sed 's|.*/||' made | git pack-objects --delta-base-offset --stdin-packs new >name 2>/dev/null")
+        print(f"  {name}: {(t.path / 'name').read_text().strip()}")
+
+
+def unreachable_times(git, _):
+    """t7701.7: likewise the pack of git repack -adk, with the objects that cannot be reached from the other packs."""
+    for name, order in ("both in the same second", (0, 0)), ("the first one second older", (0, 1)), ("the second one second older", (1, 0)):
+        t = Trash(git)
+        t.sh("export GIT_AUTHOR_DATE=@1112354055 GIT_COMMITTER_DATE=@1112354055; git init -q; git config maintenance.auto false; echo x >x; git add x; git commit -q -m x; git repack -q -ad")
+        now = int(time.time()) - 9
+        for blob, n in zip(("one", "two"), order):
+            pack = t.sh(f"echo {blob} | git hash-object -w --stdin | git pack-objects -q .git/objects/pack/pack; git prune-packed").strip()
+            os.utime(t.path / f".git/objects/pack/pack-{pack}.pack", (now + n,) * 2)
+        print(f"  {name}: {Path(t.sh('git repack -q -adk; ls .git/objects/pack/*.pack').strip()).name}")
+
+
+def split_racy(git, _):
+    """t0090.22: git update-index --split-index and the next command that writes the index put the entries that may be racy into the new part, those of files with the second of the index or a later one."""
+    for name, times in ("all files older", (0, 0, 0)), ("one file with the second of the index", (0, 0, 1)), ("two", (0, 1, 1)), ("all", (1, 1, 1)):
+        t = Trash(git)
+        t.sh("git init -q; for f in a b c; do echo $f >$f; done")
+        s = int(time.time()) - 5
+        for f, n in zip("abc", times):
+            os.utime(t.path / f, (s + n,) * 2)
+        t.sh("git add a b c; git update-index --split-index")
+        for index in (t.path / ".git").glob("*index*"):
+            os.utime(index, (s + 1,) * 2)
+        shown = t.sh("echo x >split; git add split; test-tool dump-split-index .git/index")
+        print(f"  {name}: {re.search('replacements:.*', shown)[0]}")
+
+
+def nested_clone(git, times):
+    """t7450.48: git clone --recurse-submodules --jobs=2 with the git directory of one submodule inside that of the other; which error comes, and what is left, depends on how far the other one is."""
+    t = Trash(git)
+    t.sh("git init -q nested; cd nested; echo x >x; git add x; git commit -q -m x; printf '[submodule \"hippo\"]\\n\\turl = .\\n\\tpath = thing1\\n[submodule \"hippo/hooks\"]\\n\\turl = .\\n\\tpath = thing2\\n' >.gitmodules; "
+         "git clone -q . thing1; git clone -q . thing2; git add .gitmodules thing1 thing2 2>/dev/null; git commit -q -m nested")
+    slow, path = t.path / "exec", Path(t.env["GIT_EXEC_PATH"])
+    slow.mkdir()
+    for f in path.iterdir():
+        if f.name != "git":
+            (slow / f.name).symlink_to(f)
+    (slow / "git").write_text(f'#!/bin/sh\ncase "$*" in "submodule--helper clone"*"--path thing2 "*) sleep 0.3;; esac\nexec {git} "$@"\n')
+    (slow / "git").chmod(0o755)
+    for name, where, n in ("the second one 0.3 seconds later", slow, 5), ("at the same time", path, times):
+        print(f"  {name}:")
+        t.env["GIT_EXEC_PATH"] = str(where)
+        counted(t, n, "rm -rf clone; ! GIT_ALLOW_PROTOCOL=file git clone --recurse-submodules --jobs=2 nested clone 2>all && { grep -v '^Cloning\\|^done\\|^Submodule\\|^hint' all | sort -u; "
+                "cd clone && echo left: $(ls -d thing1/x thing2/x .git/modules/hippo/HEAD .git/modules/hippo/index .git/modules/hippo/hooks/HEAD .git/modules/hippo/hooks/index 2>/dev/null); } >err", 0)
+
+
 def duplicates(git, _):
     """t5308.3, the order of equal objects in the index of a pack: write_idx_file() sorts by the name only, with
     qsort(). That of macOS keeps the order of up to 7 elements, glibc, ori and upstream built with
@@ -333,6 +416,94 @@ def delta_threads(git, times):
             print(f"  pack.threads={threads}:", *(f"    {n} times {name}" for name, n in found.most_common()), sep="\n")
 
 
+def bitmap_order(git, times):
+    """t5326.265 and .267: the bitmaps that upstream and an upstream with a stable sort (STABLE) write for the same pack
+    or multi-pack-index, as the rule "written for" of differences.tsv has them: file=its bitmap from upstream/from the stable sort."""
+    with tempfile.TemporaryDirectory() as directory:
+        env = {"PATH": "/usr/bin:/bin", "HOME": directory, "TEST_OUTPUT_DIRECTORY": directory}
+        subprocess.run(["sh", "t5326-multi-pack-bitmaps.sh", "--run=1-264", "--debug"], cwd=WORK / "upstream/t", env=env,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        found = {test: collections.defaultdict(lambda: (collections.Counter(), collections.Counter())) for test in (265, 267)}
+        for number in range(2 * times):
+            side = number % 2
+            t = Trash((git, STABLE)[side])
+            shutil.copytree(Path(directory, "trash directory.t5326-multi-pack-bitmaps/.git"), t.path / ".git")
+            t.env.update(GIT_AUTHOR_NAME="A U Thor", GIT_AUTHOR_EMAIL="author@example.com", GIT_COMMITTER_NAME="C O Mitter",
+                         GIT_COMMITTER_EMAIL="committer@example.com")
+            t.sh("git repack -adbq")
+            packs = t.path / ".git/objects/pack"
+
+            def note(test, file, bitmap):
+                (file,), (bitmap,) = packs.glob(file), packs.glob(bitmap)
+                found[test][hashlib.sha1(file.read_bytes()).hexdigest()][side][hashlib.sha1(bitmap.read_bytes()).hexdigest()] += 1
+            note(265, "*.pack", "*.bitmap")
+            # The rest of 265, 266 and 267 with the dates of the test.
+            t.sh("""
+                date=$(git log -1 --format=%ct) && tick() { GIT_AUTHOR_DATE="$date -0700" GIT_COMMITTER_DATE="$date -0700" && export GIT_AUTHOR_DATE GIT_COMMITTER_DATE; } &&
+                git reset -q --hard && tick && git commit -qm "an extra commit object" --allow-empty && git multi-pack-index write --bitmap &&
+                echo respect--no-bitmap >respect--no-bitmap.t && git add respect--no-bitmap.t && date=$((date + 60)) && tick &&
+                git commit -qm respect--no-bitmap && git tag respect--no-bitmap && git repack -dq && git multi-pack-index write --no-bitmap &&
+                test_seq() { i=$1; while test $i -le $2; do echo $i; i=$((i + 1)); done; } &&
+                test_seq 1 128 >a && test_seq 1 130 >b && git add a b && git commit -qm "initial commit" &&
+                printf "%s\\n" $(git rev-parse HEAD:a HEAD:b) | git pack-objects -q .git/objects/pack/pack &&
+                p2=$(printf "%s\\n" $(git rev-parse HEAD:b HEAD HEAD^{tree}) | git pack-objects -q .git/objects/pack/pack) &&
+                git prune-packed -q && git multi-pack-index write --bitmap --preferred-pack=pack-$p2.idx""")
+            note(267, "multi-pack-index", "multi-pack-index-*.bitmap")
+            tip = t.sh("git rev-parse HEAD").strip()
+        print("  HEAD after 267:", tip)
+        for test, files in found.items():
+            for file, sides in files.items():
+                print(f"  {test} {file[:12]}=" + "/".join(",".join(b[:12] for b in side) or "-" for side in sides), " times", *(sum(side.values()) for side in sides))
+
+
+def indexes(git, _):
+    """t5326 and t5327, bitmaps.tsv: which pack of 25 is the preferred one decides everything about the multi-pack-index that
+    git multi-pack-index write --bitmap makes. For each of them the index, its bitmap, its .rev file (in t5327) and what git rev-list
+    --use-bitmap-index shows, first with the commits of the index and then with ten more. A result that depends on more
+    than the index would be there twice."""
+    rows = {}
+    for script, ends in ("t5326-multi-pack-bitmaps", (80, 254)), ("t5327-multi-pack-bitmaps-rev", (80, 237)):
+        rev = script.startswith("t5327")
+        for end in ends:
+            t = Trash(git)
+            env = {"PATH": "/usr/bin:/bin:/usr/sbin", "HOME": str(t.path), "TEST_OUTPUT_DIRECTORY": str(t.path)}
+            subprocess.run(["sh", f"{script}.sh", f"--run=1-{end}", "--debug"], cwd=WORK / "upstream/t", env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            t.path /= f"trash directory.{script}"
+            t.env.update(GIT_COMMITTER_NAME="C O Mitter", GIT_TEST_MIDX_WRITE_REV=str(int(rev)), GIT_TEST_MIDX_READ_RIDX=str(int(not rev)))
+            directory, now = t.path / ".git/objects/pack", int(time.time()) - 9
+            packs, (tip, old), aside = sorted(directory.glob("*.pack")), t.sh("git rev-parse second second~10").split(), t.path / ".git/aside"
+            aside.mkdir()
+            later = [f for pack in packs if tip in t.sh(f"git show-index <{pack.with_suffix('.idx').relative_to(t.path)}") for f in directory.glob(f"{pack.stem}.*")]
+            packs = [pack for pack in packs if pack not in later]
+            if len(packs) != 25:
+                sys.exit(f"{len(packs)} packs after {end} of {script}")
+
+            def lists():
+                return [t.sh(f"git rev-list {what}") for what in ("--use-bitmap-index second", "--objects --use-bitmap-index second",
+                                                                  "--objects --use-bitmap-index second tagged-blob")]
+            for oldest in packs:
+                for pack in packs:
+                    os.utime(pack, (now - (pack == oldest),) * 2)
+                for f in later:
+                    f.rename(aside / f.name)
+                t.sh(f"rm -f .git/objects/pack/multi-pack-index*; git update-ref refs/heads/second {old} && git multi-pack-index write --bitmap 2>/dev/null")
+                files = [next(directory.glob(name), None) for name in ("multi-pack-index", "multi-pack-index-*.bitmap", "multi-pack-index-*.rev")]
+                shown = [f.read_bytes() if f else b"" for f in files] + [x.encode() for x in lists()]
+                for f in later:
+                    (aside / f.name).rename(f)
+                t.sh(f"git update-ref refs/heads/second {tip}")
+                shown += [x.encode() for x in lists()]
+                index, bitmap, order, *rest = (hashlib.sha1(x).hexdigest()[:12] if x else "-" for x in shown)
+                known = rows.setdefault((index, bitmap, *rest), order)
+                if known == "-":
+                    rows[index, bitmap, *rest] = order
+                elif order not in ("-", known):
+                    sys.exit(f"two .rev files for {index}")
+    for (index, bitmap, *rest), order in sorted(rows.items()):
+        print(index, bitmap, order, *rest, sep="\t")
+
+
 def helper_end(git, times):
     """t5003.83: how git remote-http ends if git archive has all it wants: it writes one more packet, or gets SIGPIPE."""
     with tempfile.TemporaryDirectory() as directory:
@@ -357,6 +528,62 @@ def helper_end(git, times):
         print("  exit codes:", ", ".join(f"{n} times {code}" for code, n in collections.Counter(codes).most_common()))
 
 
+def fetch_error(git, times):
+    """t5703.24: likewise with git fetch, which ends at the error of the server. The test is repeated as it is."""
+    text = (WORK / "upstream/t/t5703-upload-pack-ref-in-want.sh").read_text()
+    head, title, rest = text.partition("test_expect_success PERL_TEST_HELPERS 'server is initially ahead - no ref in want' '\n")
+    body, end, _ = rest.partition("\n'\n")
+    once = "test_must_fail git -C local fetch 2>err"
+    assert title and end and body.count(once) == 1
+    with tempfile.TemporaryDirectory() as directory:
+        script = Path(directory, "t9999-fetch.sh")
+        body = body.replace(once, f"test_must_fail env GIT_TRACE2_EVENT={directory}/trace git -C local fetch 2>err")
+        script.write_text(f"{head}{title}for i in $(test_seq {times})\ndo\n{body} || return 1\ndone{end}test_done\n")
+        env = {"PATH": "/usr/bin:/bin:/usr/sbin", "HOME": directory, "TEST_DIRECTORY": str(WORK / "upstream/t"), "TEST_OUTPUT_DIRECTORY": directory,
+               "GIT_TEST_INSTALLED": str(git.parent), "GIT_TEST_EXEC_PATH": str(git.parents[1] / "libexec/git-core"), "LIB_HTTPD_PORT": "59877"}
+        subprocess.run(["/bin/bash", str(script)], cwd=WORK / "upstream/t", env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        time.sleep(1)
+        codes = re.findall(r'"event":"child_exit".*"code":(\d+)', Path(directory, "trace").read_text())
+        print("  exit codes:", ", ".join(f"{n} times {code}" for code, n in collections.Counter(codes).most_common()))
+
+
+def index_objects(git, _):
+    """t6430.35 and .36, which commit an index file: all objects after them, under names that leave out what is special to the
+    run in index files, stat data and racy marks, and in the names of these objects in trees, commits and tags."""
+    for last in 35, 36:
+        with tempfile.TemporaryDirectory() as directory:
+            env = {"PATH": "/usr/bin:/bin:/usr/sbin", "HOME": directory, "TEST_OUTPUT_DIRECTORY": directory,
+                   "GIT_TEST_INSTALLED": str(git.parent), "GIT_TEST_EXEC_PATH": str(git.parents[1] / "libexec/git-core")}
+            subprocess.run(["/bin/bash", "t6430-merge-recursive.sh", "-d", f"--run=1-{last}"], cwd=WORK / "upstream/t", env=env, stdout=subprocess.DEVNULL, check=True)
+
+            def run(*args):
+                return subprocess.run([git, "-C", f"{directory}/trash directory.t6430-merge-recursive", *args], env=env, capture_output=True, check=True).stdout
+            types = dict(line.split() for line in run("cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)").decode().splitlines())
+            files, names = 0, {}
+
+            def named(old):
+                nonlocal files
+                if old not in types or old in names:
+                    return names.get(old, old)
+                data = run("cat-file", types[old], old)
+                if types[old] == "tree":
+                    out, i = [], 0
+                    while i < len(data):
+                        end = data.index(b"\0", i)
+                        out.append(data[i:end] + b" " + named(data[end + 1:end + 21].hex()).encode())
+                        i = end + 21
+                    data = b"\n".join(out)
+                elif types[old] != "blob":
+                    data = re.sub(rb"\b[0-9a-f]{40}\b", lambda m: named(m[0].decode()).encode(), data)
+                elif data[:4] == b"DIRC":
+                    files += 1
+                    data = re.sub(r" size \d+ valid", " size <> valid", snapshot.parse_index(data, [], {})).encode()
+                names[old] = hashlib.sha1(types[old].encode() + b"\0" + data).hexdigest()
+                return names[old]
+            every = sorted(map(named, types))
+            print(f"  after {last}: {len(every)} objects, {files} index files, {hashlib.sha1(' '.join(every).encode()).hexdigest()}")
+
+
 def counted(t, times, script, status):
     found = collections.Counter()
     for _ in range(times):
@@ -366,7 +593,7 @@ def counted(t, times, script, status):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, unordered, delta_threads, helper_end, push_options)}
+PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, fetch_error, push_options, early_ends, pack_times, unreachable_times, split_racy, nested_clone, index_objects)}
 
 
 def main():

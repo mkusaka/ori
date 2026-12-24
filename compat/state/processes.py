@@ -51,8 +51,7 @@ def ended(status):
 
 def end(process, status):
     while process:
-        if process.status is None or isinstance(status, str):
-            process.status = status
+        process.status = status  # what the parent sees comes last, and counts
         process = process.script
 
 

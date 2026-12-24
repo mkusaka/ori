@@ -3,10 +3,9 @@
 //! Copyright (C) 2005 Junio C Hamano
 
 use crate::diffcore::DiffQueue;
+use crate::strbuf::read_file;
 use crate::usage::b;
 use crate::wildmatch::wildmatch;
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::sync::OnceLock;
 
 /// The patterns of the first file that was asked for.
@@ -14,9 +13,10 @@ static ORDER: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
 
 fn prepare_order(orderfile: &[u8]) -> &'static [Vec<u8>] {
     ORDER.get_or_init(|| {
-        let Ok(contents) = std::fs::read(OsStr::from_bytes(orderfile)) else {
+        let mut contents = Vec::new();
+        if read_file(&mut contents, orderfile) < 0 {
             die_errno!("failed to read orderfile '{}'", b(orderfile));
-        };
+        }
         contents.split(|&c| c == b'\n').filter(|line| !line.is_empty() && line[0] != b'#').map(<[u8]>::to_vec).collect()
     })
 }

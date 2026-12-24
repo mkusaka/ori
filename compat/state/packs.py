@@ -47,7 +47,9 @@ class Objects:
         elif kind == b"tree":
             position = 0
             while position < len(data):
-                end = data.index(b"\0", position)
+                end = data.find(b"\0", position)
+                if end < 0:  # a damaged tree
+                    break
                 if not data.startswith(b"160000 ", position):
                     below.append(data[end + 1:end + 1 + rawsz])
                 position = end + 1 + rawsz
@@ -273,6 +275,8 @@ def parse_bitmap(data, owners, objects, names):
         begin, merges, members = r.position, {}, {}
         merged, singles, table, size = struct.unpack_from(">IIQQ", data, end - 24)
         places = numbers(data[end - 24 - 8 * merged:end - 24], 8)
+        if table > len(data) or any(place > len(data) for place in places):
+            raise Corrupt("pseudo-merges outside the file")
         for offset in places:
             b = Bits(data, offset)
             commits, value = b.ewah(), b.ewah()

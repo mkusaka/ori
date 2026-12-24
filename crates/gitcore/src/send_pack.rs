@@ -1,6 +1,7 @@
 //! The client side of pushing. Ported from send-pack.c.
 
 use crate::connect::{server_feature_value, server_supports, server_supports_hash, text_line};
+use crate::cstdlib::StrCase;
 use crate::ctype::isalnum;
 use crate::date::datestamp;
 use crate::gpg_interface::{get_signing_key, get_signing_key_id, sign_buffer};
@@ -44,7 +45,7 @@ impl PushCert {
         match git_parse_maybe_bool(value) {
             Some(true) => Some(PushCert::Always),
             Some(false) => Some(PushCert::Never),
-            None => value?.eq_ignore_ascii_case(b"if-asked").then_some(PushCert::IfAsked),
+            None => value?.strcaseeq(b"if-asked").then_some(PushCert::IfAsked),
         }
     }
 

@@ -11,7 +11,7 @@
 use crate::attr::{AttrCheck, AttrValue, git_check_attr};
 use crate::config::{git_config_bool, git_config_string, parse_config_key, repo_config};
 use crate::copy::{CopyError, copy_fd};
-use crate::cstdlib::at;
+use crate::cstdlib::{at, strcasestr};
 use crate::ctype::isspace;
 use crate::environment::{
     AUTO_CRLF, AUTO_CRLF_FALSE, AUTO_CRLF_INPUT, AUTO_CRLF_TRUE, CHECK_ROUNDTRIP_ENCODING, CONV_EOL_RNDTRP_DIE,
@@ -265,7 +265,7 @@ fn trace_encoding(context: &str, path: &[u8], encoding: &[u8], buf: &[u8]) {
 /// list separated by commas and/or spaces (eg. "UTF-16, ASCII, CP1125").
 fn check_roundtrip(enc_name: &[u8]) -> bool {
     let encoding = CHECK_ROUNDTRIP_ENCODING.get().unwrap_or_else(|| b"SHIFT-JIS".to_vec());
-    let found = encoding.windows(enc_name.len()).position(|w| w.eq_ignore_ascii_case(enc_name));
+    let found = strcasestr(&encoding, enc_name);
     let is_separator = |c: u8| isspace(c) || c == b',';
     // Only the first occurrence counts.
     found.is_some_and(|start| {

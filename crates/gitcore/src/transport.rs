@@ -10,6 +10,7 @@ use crate::bundle::{BundleHeader, VERIFY_BUNDLE_FSCK, is_bundle, read_bundle_hea
 use crate::bundle_uri::BundleList;
 use crate::config::{config_error_nonbool, repo_config};
 use crate::connect::*;
+use crate::cstdlib::StrCase;
 use crate::fetch_object_info::{FetchObjectInfoResults, fetch_object_info};
 use crate::fetch_pack::{
     FetchPackArgs, fetch_pack, fetch_pack_fsck_config, fetch_pack_fsck_objects, negotiate_using_fetch,
@@ -236,10 +237,10 @@ enum ProtocolAllowConfig {
 }
 
 fn parse_protocol_config(key: &[u8], value: &[u8]) -> ProtocolAllowConfig {
-    match value.to_ascii_lowercase().as_slice() {
-        b"always" => ProtocolAllowConfig::Always,
-        b"never" => ProtocolAllowConfig::Never,
-        b"user" => ProtocolAllowConfig::UserOnly,
+    match value {
+        v if v.strcaseeq(b"always") => ProtocolAllowConfig::Always,
+        v if v.strcaseeq(b"never") => ProtocolAllowConfig::Never,
+        v if v.strcaseeq(b"user") => ProtocolAllowConfig::UserOnly,
         _ => die!("unknown value for config '{}': {}", b(key), b(value)),
     }
 }
@@ -357,6 +358,7 @@ impl Transport {
     /// `transport_get()`: a transport suitable for the URL, by default the first
     /// one of the remote.
     pub fn new(remote: RemoteRef, url: Option<&[u8]>) -> Transport {
+        let progress = stderr_is_tty();
         let url = url.map_or_else(|| remote.url.borrow()[0].clone(), <[u8]>::to_vec);
         let scheme_len = url.iter().enumerate().take_while(|(i, c)| is_urlschemechar(*i == 0, **c)).count();
         let explicit = url[scheme_len..].starts_with(b"::").then(|| url[..scheme_len].to_vec());
@@ -396,7 +398,7 @@ impl Transport {
             server_options: None,
             pack_lockfiles: StringList::new(),
             verbose: 0,
-            progress: stderr_is_tty(),
+            progress,
             family: TransportFamily::All,
             hash_algo: HashAlgo::Sha1,
         };

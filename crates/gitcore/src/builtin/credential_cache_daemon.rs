@@ -12,7 +12,7 @@ use crate::strbuf;
 use crate::tempfile::register_tempfile;
 use crate::unix_socket::{UnixStreamListenOpts, unix_stream_listen};
 use crate::usage::{b, errno, set_c_format};
-use crate::wrapper::{chdir, close, mkdir, open, stat};
+use crate::wrapper::{chdir, close, mkdir, open_once, stat};
 use std::cell::Cell;
 
 struct CacheEntry {
@@ -188,7 +188,7 @@ fn serve_cache(socket_path: &[u8], debug: bool) {
     printf!("ok\n");
     stdout().close_shared();
     if !debug {
-        let null = open(b"/dev/null", libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o666);
+        let null = open_once(b"/dev/null", libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o666);
         // SAFETY: takes no pointers.
         if null < 0 || unsafe { libc::dup2(null, 2) } < 0 {
             die_errno!("unable to point stderr to /dev/null");

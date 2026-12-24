@@ -3,10 +3,8 @@
 //!
 //! Copyright (c) 2007 Lars Hjemli
 
-use crate::abspath::absolute_path;
 use crate::exec_cmd::git_exec_path;
-use crate::merge_programs::{sh_cd, sh_i18n};
-use crate::path::normalize_path;
+use crate::merge_programs::{sh_absolute_dir, sh_cd, sh_i18n};
 use crate::repository::Repository;
 use crate::run_command::{ChildProcess, capture_command, run_command};
 use crate::stdio::exit;
@@ -272,8 +270,7 @@ fn sh_setup() -> Vec<u8> {
     let git_dir = rev_parse(&["--git-dir"], false).unwrap_or_else(|code| exit(code));
     // An exported variable stays exported, and becomes absolute.
     if getenv("GIT_DIR").is_some() {
-        let git_dir = absolute_path(&git_dir);
-        setenv("GIT_DIR", &normalize_path(&git_dir).unwrap_or(git_dir));
+        setenv("GIT_DIR", &sh_absolute_dir(&git_dir).unwrap_or(git_dir));
     }
     // require_work_tree
     if rev_parse(&["--is-inside-work-tree"], true).is_ok_and(|out| out == b"true") {

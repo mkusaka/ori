@@ -22,10 +22,10 @@ use super::record::{LogRecord, LogValue, RefRecord};
 use super::system::{self, Fd, Flock, TmpFile, file_id};
 use super::table::Table;
 use super::writer::{Output, WriteOptions, Writer};
+use crate::dir::DirEntry;
 use crate::usage::errno;
 use crate::wrapper;
 use std::cell::Cell;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::rc::Rc;
 
 fn stack_filename(dir: &[u8], name: &[u8]) -> Vec<u8> {
@@ -738,9 +738,8 @@ impl Stack {
 
     fn clean_locked(&self) -> Result<()> {
         let max = self.merged.max_update_index();
-        let dir = std::fs::read_dir(std::ffi::OsStr::from_bytes(&self.reftable_dir)).map_err(|_| Error::Io)?;
-        for d in dir.map_while(std::result::Result::ok) {
-            let name = d.file_name().into_vec();
+        let dir = crate::dir::read_dir(&self.reftable_dir).ok_or(Error::Io)?;
+        for DirEntry { name, .. } in dir {
             if !name.ends_with(b".ref") || self.tables().iter().any(|t| t.name() == name) {
                 continue;
             }

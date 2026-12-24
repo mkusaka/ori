@@ -13,6 +13,7 @@ use crate::commit::{
 use crate::commit_reach::repo_get_merge_bases;
 use crate::commit_slab::CommitSlab;
 use crate::config::config_error_nonbool;
+use crate::cstdlib::StrCase;
 use crate::diff::{
     ColorDiff, DIFF_FORMAT_DIFFSTAT, DIFF_FORMAT_NO_OUTPUT, DIFF_FORMAT_PATCH, DiffFile, DiffOptions, diff_flush,
     diff_free, diff_get_color, diff_queue_is_empty, diff_setup_done, diffcore_std, want_color,
@@ -122,9 +123,8 @@ fn decorate_get_color(decorate_use_color: GitColorbool, ix: DecorationType) -> V
 
 /// `parse_decorate_color_config()`
 pub fn parse_decorate_color_config(var: &[u8], slot_name: &[u8], value: Option<&[u8]>) -> i32 {
-    let Some(slot) = COLOR_DECORATE_SLOTS
-        .iter()
-        .position(|slot| slot.is_some_and(|slot| slot.as_bytes().eq_ignore_ascii_case(slot_name)))
+    let Some(slot) =
+        COLOR_DECORATE_SLOTS.iter().position(|slot| slot.is_some_and(|slot| slot.as_bytes().strcaseeq(slot_name)))
     else {
         return 0;
     };

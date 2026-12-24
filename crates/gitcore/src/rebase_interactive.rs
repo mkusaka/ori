@@ -2,6 +2,7 @@
 //! rebase-interactive.c.
 
 use crate::commit_slab::CommitSlab;
+use crate::cstdlib::StrCase;
 use crate::editor::launch_sequence_editor;
 use crate::environment::{DEFAULT_ABBREV, comment_line_str};
 use crate::gettext::{Translated, translated};
@@ -35,10 +36,10 @@ fn get_missing_commit_check_level() -> MissingCommitCheckLevel {
         warning!("missing value for option rebase.missingCommitsCheck. Ignoring.");
         return MissingCommitCheckLevel::Ignore;
     };
-    match value.to_ascii_lowercase().as_slice() {
-        b"ignore" => MissingCommitCheckLevel::Ignore,
-        b"warn" => MissingCommitCheckLevel::Warn,
-        b"error" => MissingCommitCheckLevel::Error,
+    match &value[..] {
+        v if v.strcaseeq(b"ignore") => MissingCommitCheckLevel::Ignore,
+        v if v.strcaseeq(b"warn") => MissingCommitCheckLevel::Warn,
+        v if v.strcaseeq(b"error") => MissingCommitCheckLevel::Error,
         _ => {
             warning!("unrecognized setting {} for option rebase.missingCommitsCheck. Ignoring.", b(&value));
             MissingCommitCheckLevel::Ignore

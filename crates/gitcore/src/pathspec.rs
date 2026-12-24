@@ -4,7 +4,7 @@
 use crate::abspath::absolute_path;
 use crate::attr::{AttrCheck, AttrValue, git_attr, git_check_attr};
 use crate::cache_entry::CacheEntry;
-use crate::cstdlib::{at, c_str, strtol};
+use crate::cstdlib::{StrCase, at, c_str, strtol};
 use crate::ctype::{is_pathspec_magic, isalnum};
 use crate::dir::{
     match_pathspec, no_wildcard, path_in_cone_mode_sparse_checkout, path_in_sparse_checkout, simple_length,
@@ -125,7 +125,7 @@ impl PathspecItem {
 
     /// `!ps_strcmp()`
     pub(crate) fn eq(&self, s1: &[u8], s2: &[u8]) -> bool {
-        if self.magic & PATHSPEC_ICASE != 0 { s1.eq_ignore_ascii_case(s2) } else { s1 == s2 }
+        if self.magic & PATHSPEC_ICASE != 0 { s1.strcaseeq(s2) } else { s1 == s2 }
     }
 }
 

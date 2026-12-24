@@ -29,13 +29,10 @@ use crate::tree::base_name_compare;
 use crate::tree_diff::{diff_tree_oid, diff_tree_paths};
 use crate::usage::{b, set_errno};
 use crate::userdiff::{UserdiffDriver, userdiff_find_by_name, userdiff_find_by_path, userdiff_get_textconv};
-use crate::wrapper::lstat;
+use crate::wrapper::{close, lstat, open, read_in_full};
 use crate::xdiff::{XDF_IGNORE_WHITESPACE, XDF_IGNORE_WHITESPACE_CHANGE, XDF_WHITESPACE_FLAGS, XdEmitConf, XpParam};
 use crate::xdiff_interface::{buffer_is_binary, xdi_diff_outf};
 use std::cmp::Ordering;
-use std::fs::File;
-use std::io::Read;
-use std::os::unix::ffi::OsStrExt;
 use std::rc::Rc;
 
 fn compare_paths(one: &CombineDiffPath, two: &DiffFilespec) -> Ordering {
@@ -811,7 +808,10 @@ fn read_working_tree_file(
         df.fill(&the_repository().hash_algo().null_oid(), false, st_mode);
         return Ok(Some(fill_textconv(opt.repo, textconv, &df).to_vec()));
     }
-    let Ok(file) = File::open(std::ffi::OsStr::from_bytes(&elem.path)) else { return Ok(None) };
+    let fd = open(&elem.path, libc::O_RDONLY, 0);
+    if fd < 0 {
+        return Ok(None);
+    }
 
     elem.mode = canon_mode(st_mode);
     // if symlinks don't work, assume symlink if all parents
@@ -823,12 +823,15 @@ fn read_working_tree_file(
 
     // The size is that of the file when it was examined, padded with zeroes.
     let len = st.st_size as usize;
-    let mut result = Vec::with_capacity(len);
-    let read = file.take(len as u64).read_to_end(&mut result);
-    if read.as_ref().ok() != Some(&len) {
-        set_errno(read.err().map_or(libc::EIO, |err| err.raw_os_error().unwrap_or(0)));
+    let mut result = vec![0; len];
+    let read = read_in_full(fd, &mut result);
+    if read != len as isize {
+        if read >= 0 {
+            set_errno(libc::EIO);
+        }
         die_errno!(raw "read error '{}'", b(&elem.path));
     }
+    close(fd);
 
     // If not a fake symlink, apply filters, e.g. autocrlf
     if is_file

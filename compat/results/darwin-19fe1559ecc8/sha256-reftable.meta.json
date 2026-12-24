@@ -1,0 +1,13 @@
+{
+ "impl": "ori",
+ "lane": "sha256-reftable",
+ "os": "Darwin",
+ "release": "27.0.0",
+ "machine": "arm64",
+ "scripts": 1063,
+ "started": "2026-12-24T17:28:38+0900",
+ "binary_sha256": "f909af67ac7a45b672a11c38e8742393f558da79064b6c371e6a639f6d851c8a",
+ "ori_commit": "19fe1559ecc8c5a4238a524418cec6fad2f31e32",
+ "ori_dirty": false,
+ "sources": "0d77fc60d28042874c670409037f2420d826b681"
+}

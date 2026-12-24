@@ -1,7 +1,7 @@
 //! `git daemon`, a server for the Git protocol. Ported from daemon.c.
 
 use crate::abspath::{is_dir_sep, is_directory};
-use crate::cstdlib::{c_str, strtol_i, strtoumax};
+use crate::cstdlib::{StrCase, c_str, strtol_i, strtoumax};
 use crate::path::daemon_path_is_unaliased;
 use crate::pkt_line::{LARGE_PACKET_MAX, packet_read, packet_write_fmt};
 use crate::repository::the_repository;
@@ -131,7 +131,7 @@ impl HostInfo {
         let given = |args: &[u8]| args.first().is_some_and(|&c| c != 0);
         if given(extra_args) {
             self.saw_extended_args = true;
-            if extra_args.len() >= 5 && extra_args[..5].eq_ignore_ascii_case(b"host=") {
+            if extra_args.len() >= 5 && extra_args[..5].strcaseeq(b"host=") {
                 let val = c_str(&extra_args[5..]);
                 loginfo(format_args!("Extended attribute \"host\": {}", b(val)));
                 if !val.is_empty() {
@@ -908,14 +908,8 @@ fn strtoul_ui(s: &[u8]) -> Option<u32> {
 
 /// `strtoul(v, &end, 0)` of the whole string.
 fn parse_port(v: &[u8]) -> Option<i32> {
-    let v = cstr(v);
-    let mut end = std::ptr::null_mut();
-    // SAFETY: the string is NUL-terminated, and the end is within it.
-    let (n, rest) = unsafe {
-        let n = libc::strtoul(v.as_ptr(), &mut end, 0);
-        (n, *end)
-    };
-    (!v.is_empty() && rest == 0).then_some(n as i32)
+    let (n, used) = crate::parse::strtoumax(v, 0);
+    (!v.is_empty() && used == v.len()).then_some(n as i32)
 }
 
 pub fn cmd_main(argv: Vec<Vec<u8>>) -> i32 {
@@ -1043,7 +1037,7 @@ pub fn cmd_main(argv: Vec<Vec<u8>>) -> i32 {
     }
 
     if log_destination != LOG_DESTINATION_STDERR {
-        let fd = open(b"/dev/null", libc::O_WRONLY, 0);
+        let fd = open_once(b"/dev/null", libc::O_WRONLY, 0);
         // SAFETY: takes no pointers.
         if fd < 0 || unsafe { libc::dup2(fd, 2) } < 0 {
             die_errno!("failed to redirect stderr to /dev/null");

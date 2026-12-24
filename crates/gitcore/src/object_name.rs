@@ -9,7 +9,7 @@ use crate::commit::{
 };
 use crate::commit_reach::repo_get_merge_bases;
 use crate::config::config_error_nonbool;
-use crate::cstdlib::strtol;
+use crate::cstdlib::{StrCase, strncasecmp, strtol};
 use crate::date::{DateModeType, approxidate_careful, show_date};
 use crate::environment::{DEFAULT_ABBREV, MINIMUM_ABBREV};
 use crate::hash::{HashAlgo, MAX_RAWSZ, ObjectId};
@@ -30,7 +30,6 @@ use crate::regex::{REG_EXTENDED, Regex};
 use crate::remote::{BranchRef, branch_get, branch_get_push, branch_get_upstream};
 use crate::repository::{Repository, the_repository};
 use crate::setup::{is_inside_work_tree, prefix_path};
-use crate::strbuf::istarts_with;
 use crate::tag::{deref_tag, lookup_tag};
 use crate::tree_walk::{FollowedEntry, get_tree_entry, get_tree_entry_follow_symlinks};
 use crate::usage::{b, errno};
@@ -98,13 +97,13 @@ thread_local! {
 
 pub fn set_disambiguate_hint_config(var: &[u8], value: Option<&[u8]>) -> i32 {
     let Some(value) = value else { return config_error_nonbool(var) };
-    DEFAULT_DISAMBIGUATE_HINT.set(match value.to_ascii_lowercase().as_slice() {
-        b"none" => DisambiguateHint::None,
-        b"commit" => DisambiguateHint::Commit,
-        b"committish" => DisambiguateHint::Committish,
-        b"tree" => DisambiguateHint::Tree,
-        b"treeish" => DisambiguateHint::Treeish,
-        b"blob" => DisambiguateHint::Blob,
+    DEFAULT_DISAMBIGUATE_HINT.set(match value {
+        v if v.strcaseeq(b"none") => DisambiguateHint::None,
+        v if v.strcaseeq(b"commit") => DisambiguateHint::Commit,
+        v if v.strcaseeq(b"committish") => DisambiguateHint::Committish,
+        v if v.strcaseeq(b"tree") => DisambiguateHint::Tree,
+        v if v.strcaseeq(b"treeish") => DisambiguateHint::Treeish,
+        v if v.strcaseeq(b"blob") => DisambiguateHint::Blob,
         _ => return error!("unknown hint type for '{}': {}", b(var), b(value)),
     });
     0
@@ -425,7 +424,7 @@ fn ambiguous_path(path: &[u8]) -> bool {
 
 /// The length of the first of `suffixes` that `string` starts with, or 0.
 fn at_mark(string: &[u8], suffixes: [&[u8]; 2]) -> usize {
-    suffixes.into_iter().find(|suffix| istarts_with(string, suffix)).map_or(0, <[u8]>::len)
+    suffixes.into_iter().find(|suffix| strncasecmp(string, suffix, suffix.len()).is_eq()).map_or(0, <[u8]>::len)
 }
 
 fn upstream_mark(string: &[u8]) -> usize {

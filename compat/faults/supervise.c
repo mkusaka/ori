@@ -34,6 +34,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__aarch64__)
@@ -57,6 +58,7 @@ struct state {
 	unsigned target; /* the number of the step, from 1; 0 for none */
 	int action; /* a signal to send instead of the step, or -errno */
 	unsigned sticky; /* also fail all later steps */
+	unsigned hold; /* the number of a step that waits until the next second has begun, or 0 */
 };
 
 /* Which arguments have what is changed. */
@@ -381,6 +383,23 @@ static void write_line(const char *line, int len)
 		_exit(1);
 }
 
+/* Into the next second, for what a program does depending on the second. */
+static void hold(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_REALTIME, &now);
+	for (time_t second = now.tv_sec; now.tv_sec == second; clock_gettime(CLOCK_REALTIME, &now)) {
+		struct timespec rest = { 0, 1000000000L - now.tv_nsec };
+
+		if (rest.tv_nsec == 1000000000L)
+			rest = (struct timespec){ 1, 0 };
+		nanosleep(&rest, NULL);
+	}
+	/* The clock of a file system can be some milliseconds behind. */
+	usleep(20000);
+}
+
 static void answer(const struct seccomp_notif *request, struct seccomp_notif_resp *response)
 {
 	static char one[2 * PATH_MAX], two[2 * PATH_MAX], line[4 * PATH_MAX + 100];
@@ -411,6 +430,8 @@ static void answer(const struct seccomp_notif *request, struct seccomp_notif_res
 	pid = process(request->pid, state.action, &effective);
 	state.next++;
 	write_line(line, snprintf(line, sizeof(line), "%u\t%d\t%s\t%s\t%s\n", state.next, pid, op, one, two));
+	if (state.next == state.hold)
+		hold();
 	if (!state.target || (state.sticky ? state.next < state.target : state.next != state.target))
 		return;
 	if (state.action > 0) {

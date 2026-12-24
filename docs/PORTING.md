@@ -159,6 +159,20 @@ below them, with the same initial size, insertions and removals as in C; do not
 sort, and use the maps of the standard library only for lookups.
 `docs/iteration-order.tsv` lists the places.
 
+A loop over a directory does its work where C does it: inside the loop, with the
+directory open, unless C itself collects the names first. Use
+`crate::dir::read_dir()`, which returns the names as C sees them.
+`docs/directory-loops.tsv` lists the loops.
+
+Upstream replaces functions of the system with macros and with the files of
+`compat/`, and not the same ones on macOS and Linux. Call the functions of
+`wrapper.rs` and the like instead of `libc` and of `std::fs`, `std::net` and
+`std::process`, which differ in their retries, limits, flags and errors.
+Where C calls `strcasecmp()`, use `strcaseeq()` or `strcasecmp()` of `cstdlib.rs`,
+which depend on the locale, and not `eq_ignore_ascii_case()`, which is for
+comparisons with `tolower()` of `sane-ctype.h`.
+`docs/platform-functions.tsv` lists the functions.
+
 ## Unported behaviour
 
 Code paths that are not ported yet must `die!("not ported: ...")`. Never

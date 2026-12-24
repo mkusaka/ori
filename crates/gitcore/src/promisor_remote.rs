@@ -3,6 +3,7 @@
 
 use crate::config::{config_error_nonbool, git_config_bool, git_config_string, git_die_config, parse_config_key};
 use crate::config::{repo_config, repo_config_set_gently};
+use crate::cstdlib::{StrCase, strcasecmp};
 use crate::ctype::{isalnum, iscntrl};
 use crate::hash::ObjectId;
 use crate::list_objects_filter_options::{ListObjectsFilterChoice, ListObjectsFilterOptions};
@@ -21,7 +22,6 @@ use crate::urlmatch::{UrlInfo, url_normalize, url_normalize_pattern};
 use crate::usage::b;
 use crate::wildmatch::wildmatch;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::cmp::Ordering;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -257,18 +257,14 @@ enum Field {
 
 impl Field {
     fn by_name(name: &[u8]) -> Option<Field> {
-        if name.eq_ignore_ascii_case(PROMISOR_FIELD_FILTER.as_bytes()) {
+        if name.strcaseeq(PROMISOR_FIELD_FILTER.as_bytes()) {
             Some(Field::Filter)
-        } else if name.eq_ignore_ascii_case(PROMISOR_FIELD_TOKEN.as_bytes()) {
+        } else if name.strcaseeq(PROMISOR_FIELD_TOKEN.as_bytes()) {
             Some(Field::Token)
         } else {
             None
         }
     }
-}
-
-fn strcasecmp(a: &[u8], b: &[u8]) -> Ordering {
-    a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
 }
 
 /// The names of optional fields in the value of `config_key`.
@@ -757,11 +753,11 @@ impl StoreInfo {
 fn accept_from_server(repo: &'static Repository) -> AcceptPromisor {
     let key = "promisor.acceptfromserver";
     let Some(accept) = repo.config_get_string_tmp(key) else { return AcceptPromisor::None };
-    match accept.to_ascii_lowercase().as_slice() {
-        b"" | b"none" => AcceptPromisor::None,
-        b"knownurl" => AcceptPromisor::KnownUrl,
-        b"knownname" => AcceptPromisor::KnownName,
-        b"all" => AcceptPromisor::All,
+    match &accept[..] {
+        v if v.is_empty() || v.strcaseeq(b"none") => AcceptPromisor::None,
+        v if v.strcaseeq(b"knownurl") => AcceptPromisor::KnownUrl,
+        v if v.strcaseeq(b"knownname") => AcceptPromisor::KnownName,
+        v if v.strcaseeq(b"all") => AcceptPromisor::All,
         _ => {
             warning!("unknown '{}' value for '{}' config option", b(&accept), key);
             AcceptPromisor::None

@@ -220,6 +220,41 @@ date.
 `review` means that the condition is read and signed off for each block, which
 never makes a property more than `partial`.
 
+## Tools and methods to be evaluated in phase 3
+
+Nothing here changes the list of properties, their status or the rules above. The
+evaluation starts when phases 1 and 2 are complete. Until then these are
+candidates: their present state, versions and licences have to be checked first.
+
+| Candidate | Possible use here | Priority |
+|-----------|-------------------|----------|
+| `vstd` (part of Verus) | order of the index and of references, heaps, reachability; perhaps the memory management of U01 and U03 | first |
+| `state_machines_macros` (part of Verus) | the transitions of locks, reference updates, reftable stacks and `gc` | high |
+| `verus-spec-check` | finds specifications that are too weak: it breaks the code on purpose and looks whether the specification notices. To be compared with our negative controls; perhaps for the Kani harnesses, too | high |
+| Vest | binary formats (index, reftable, multi-pack-index) | later: it probably needs its own parsers in place of the production functions, which would end the correspondence with the C source. Phase 4 at the earliest |
+| `verus-tla` | liveness ("some day it goes on") | low: nearly all properties of the list are about safety |
+| `verified-memory-allocator` | an example for U01 and U03 | reading only |
+
+The state of vostd, verusfmt and verus-analyzer is not known.
+
+**The gap to close.** For 13 of the 87 properties fault injection is the only
+tool: R05, R06, R07, S02, S03, S04, S06, S07, S08, S10, S11, S13 and S14. By the
+rules above they can never be more than `partial`. For each of them it is to be
+evaluated whether a state machine can prove it. The rule that a model alone never
+counts as `proved` stays:
+
+* each transition has to be tied to the production function that makes it, by a
+  contract that is checked on this function;
+* what `rename(2)`, `fsync(2)`, `open(2)` with `O_EXCL` and the end of a process at
+  any step do is written down as an explicit assumption (T3). Fault injection then
+  shows on the real systems whether the assumptions hold;
+* a negative control breaks the production function, not only the model.
+
+**Division of work.** Kani: limits, damaged input, integer arithmetic,
+preconditions of unsafe blocks. Verus with `vstd`: properties without a bound on
+number or length. State machines with fault injection: interruption and
+concurrency.
+
 ## Changes to the list
 
 No property was added, split or dropped.
