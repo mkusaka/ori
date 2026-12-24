@@ -111,7 +111,8 @@ git -c core.gitProxy='none for localhost' -c core.gitProxy=../proxy ls-remote gi
 GIT_PROXY_COMMAND=../proxy git -c core.gitProxy=../none ls-remote git://host/up
 git -c protocol.ext.allow=always ls-remote 'ext::git %s ../up'
 git -c protocol.ext.allow=always ls-remote 'ext::git %S ../up'
-git -c protocol.ext.allow=always ls-remote 'ext::echo %% %G../up'
+# The program reads the request: else git remote-ext may end by SIGPIPE.
+git -c protocol.ext.allow=always ls-remote 'ext::sh -c head% -c1% >&2;echo% %% %G../up'
 git -c protocol.ext.allow=always ls-remote 'ext::sh -c env%_|%_grep%_GIT_EXT_%_>&2;git%_upload-pack%_../up'
 GIT_TRANSPORT_HELPER_DEBUG=1 git -c protocol.ext.allow=always ls-remote 'ext::git %s ../up'
 GIT_TRANSPORT_HELPER_DEBUG=1 git -c protocol.ext.allow=always fetch 'ext::git %s ../up' main
