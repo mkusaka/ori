@@ -493,6 +493,15 @@ def bitmaps(directory):
         two = s.take() and s.state[shown]
         one, two = compare.split(one), compare.split(two)
         check(f"takes another order in a bitmap as a difference in the layout only, {name}", one[0] == two[0] and one[1] != two[1], f"{one} {two}")
+        # Layers, also those that no chain names, and packs with other names
+        sh("""rm .git/objects/pack/multi-pack-index*; git multi-pack-index write --incremental --bitmap
+            for i in 1 2; do echo $i >y; git add y; git commit -q -m y$i; git repack -q -d; git multi-pack-index write --incremental --bitmap $n; n=--no-write-chain-file; done
+            mkdir o; for f in .git/objects/pack/pack-*.*; do cp $f o/$(basename $f | sed s/pack-/other-/); done""", trash)
+        s.take()
+        layered = [s.store.get(line.split()[1]) for p, line in s.state.items() if "index.d/multi" in p and p.endswith(("x", "p"))]
+        others = {line.split()[0] for p, line in s.state.items() if p.startswith("o/") and p.endswith(".rev")}
+        check(f"reads the layers of a multi-pack-index and packs with other names, {name}", len(layered) == 6 and all(text[:5] in (b"midx ", b"bitma") for text in layered)
+              and not any(b"WRONG" in text or b"known" in text for text in layered) and others == {"rev"}, f"{others} {[t[:300] for t in layered]}")
         # A pack that does not have what its index says
         path = min(directory_of_packs.glob("*.pack"), key=lambda path: path.stat().st_size)
         data = bytearray(path.read_bytes()[:-rawsz])
@@ -537,6 +546,44 @@ def formats(directory):
                 except (packs.Corrupt, ValueError, IndexError, KeyError, struct.error, zlib.error):
                     pass
             check(f"finds every bit of {path.name if path != table else 'reftable'}, {name}", not missed, str(missed[:20]))
+
+
+def restarts(directory):
+    """A script that watches runs again only if it failed and fseventsd started meanwhile; if that happens each time it was not run."""
+    saved, script = (run.pairs, run.events.started, run.events.watching), "t0001-watch"
+    different = ("state", "1", "x", "-", "-", "not repeated")
+    try:
+        for number, (title, listed, fails, exits, starts, runs, lost) in enumerate((
+                ("differs with a new start, then not", True, 1, 0, [1, 0], 2, False),
+                ("differs with a new start, then without one", True, 9, 0, [1, 0], 2, False),
+                ("fails on both sides with a new start, then not", True, 1, 1, [1, 0], 2, False),
+                ("differs without a new start", True, 1, 0, [0], 1, False),
+                ("not in the list, differs with a new start", False, 1, 0, [1], 1, False),
+                ("equal with a new start", True, 0, 0, [1], 1, False),
+                ("differs with a new start four times", True, 9, 0, [1] * 4, 4, True))):
+            base, done = Path(directory, str(number)), []
+
+            def pairs(script, base, lane, timeout):
+                done.append(len(done) + 1)
+                failing = done[-1] <= fails
+                for side in "upstream", "ori":
+                    (out := base / lane / script[:-3] / side).mkdir(parents=True)
+                    (out / "result.json").write_text(json.dumps({"exit": int(failing and exits), "failure": None, "timeout": False}))
+                    (out / "states.jsonl").touch()
+                    (out / "tap").touch()
+                    (out / "log.z").write_bytes(zlib.compress(b""))
+                (base / lane / script[:-3] / "number").write_text(str(done[-1]))
+                return [different] if failing and not exits else []
+            times = iter([x for n, start in enumerate(starts) for x in (f"{n}", f"{n + start}")])
+            run.pairs, run.events.started, run.events.watching = pairs, lambda: next(times), lambda kind: {f"{script}.sh"} if listed else set()
+            _, found, failures = run.run_script(f"{script}.sh", base, "x", 1)
+            kept = [(base / "repeated/x" / f"{script}.{n}" / "number").read_text() for n in range(1, runs)]
+            classes = {d[-1] for d in found}
+            check(f"events: {title}", len(done) == runs and kept == [str(n) for n in range(1, runs)] and (base / "x" / script / "number").read_text() == str(runs)
+                  and (run.events.LOST in classes) == lost == bool(compare.lost(base / "x" / script)) and (bool(classes & {*compare.UNEXPLAINED}) == (fails >= runs and not exits))
+                  and len(failures) == (min(fails, runs) if listed else 0) and next(times, None) is None, f"{done} {kept} {found} {failures}")
+    finally:
+        run.pairs, run.events.started, run.events.watching = saved
 
 
 def reftables(directory):
@@ -900,6 +947,9 @@ def rules(_):
         ("t5326-x", "state", "actual", ["a", "b"], ["b", "a"], [(["a"],), (["b", "a", "a"],), (["b", "c"],), ("where", "expect")]),
         ("t5326-x", "stdout", "git rev-list --objects --use-bitmap-index second", ["a", "b"], ["b", "a"], [(["a"],), (["b", "c"],), ("where", "git rev-list --objects second")]),
         ("t5326-x", "layout", ".git/objects/pack/pack-{12}.bitmap.bak", ["1"], ["2"], [("where", ".git/objects/pack/pack-{12}.bitmap"), ("t5310-x",)]),
+        ("t0027-x", "state", ".git/index", ["a", *checked(74, 0)], ["a", *checked(0, 74)], [
+            (["b", *checked(0, 74)],), (["a", *checked(0, 74), "x"],), (["a", *checked(75, 74)],), (["a", checked(0)[0].replace("stat file", "stat file-size"), checked(0, 74)[1]],),
+            (["a", checked(0)[0].replace("1b763", "2b763"), checked(0, 74)[1]],), ("t0022-x",), ("where", "x/.git/index")]),
         # Two rules for lines of one file
         ("t0021-x", "state", ".git/index", [*checked(46, 0), written(57)], [*checked(0, 100), written(0)],
          [([*checked(0, 100), written(5)],), ([*checked(5, 100), written(0)],), ([checked(0)[0], written(0)],), ([*checked(0, 100), written(0), "x"],)]),
@@ -1084,7 +1134,7 @@ def servers(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, bitmaps, formats, reftables, observer, runs, forks, servers:
+        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, bitmaps, formats, restarts, reftables, observer, runs, forks, servers:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)

@@ -10,6 +10,7 @@
 # "words <regular expression>" if only such words are missing or additional, in any place,
 # "signatures" if both are equal with each signature of GnuPG shown without its time and numbers,
 # "bodies" if both traces of curl are equal with the bodies of the answers instead of their chunks.
+# "marks" if only entries of an index differ, by the size 0 that marks an entry as racy, and the other side has the size of the file.
 # The classes:
 #   environment, display  no difference in behaviour
 #   implementation        a difference of the port without an effect that anybody sees
@@ -48,6 +49,7 @@ t0410-*	darwin	state	pc-quiet-trace	\{"event":"(child_start|data|child_exit)","s
 t0052-*	darwin	state	actual	order	proven	seven threads write to it; the order differs between runs of upstream, too
 t1701-*	darwin	state	\.git/(index|sharedindex\..*)	(100644 (0aad189cf1933192dd4e0510d8407b3652da4db6 0 (racy-file)?|deba01fc8d98200761c46eb139f11ac244cf6eb5 0 other-file)\tstat .*|index version 2 entries \d hash valid|index 644 links 1|link \{[0-9a-f]{16}\} delete, replace \[\[\], \[\d?\]\]|-)	proven	proofs.py split: the entry is replaced if three commands of the test run in one second
 t0021-*	both	state|stderr	repo/git-stderr\.log|git add \.	error: (could not read greeting from subprocess '/non existent/tool'|packet write with format failed|Could not write client identification)	proven	proofs.py filter_program: git writes to a shell that ends; of 1200 runs of upstream on Linux 1188 ended with the error of reading and 12 with that of writing
+t0027-*	both	state	\.git/index	marks	proven	proofs.py converted: size 0 if the index was written in the second of a file that is no longer converted to its object
 t1091-*	darwin	stderr	git -C repo read-tree -mu HEAD	warning: (unrecognized pattern: 'something.*-else'|disabling cone pattern matching)	proven	proofs.py patterns: the number of equal warnings varies; the test checks that there is one
 t1517-*	darwin	stdout	git submodule -h	usage: git submodule .*|   or: git submodule .*	implementation	upstream's comes from the shell of git-submodule, which is not observed; the file usage with the output is the same in the state after the test
 t5308-*	darwin	layout	\.git/objects/pack/pack-[^/]*\.(idx|rev)	*	implementation	proofs.py duplicates: 100 copies of two objects in one pack; their order is that of qsort() of the C library, see docs/iteration-order.tsv. The state compares the objects of the pack

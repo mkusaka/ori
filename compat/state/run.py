@@ -20,6 +20,9 @@ runs show differences in other tests.
 Programs that a script leaves running are recorded by side and then ended: those that work in the
 directory of the run or have its name in their arguments.
 
+A script of ../events.tsv in whose runs fseventsd started again is repeated by the rule in ../events.py, both sides with
+all their runs, if something is not explained or it failed. The start times are in events.json.
+
 Everything is kept below .work/state/<label>/<lane>/<script>/<run>/; compare.py
 evaluates it. <label>/build.json has the version and the SHA-256 of all programs and
 of the parts of this harness that record. The programs are copied first, so that a new
@@ -38,12 +41,13 @@ import time, zlib
 from pathlib import Path
 
 import compare, programs, snapshot
+from compare import events
 
 ROOT = Path(__file__).resolve().parents[2]
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
 UP = WORK / "upstream"
 LANES = json.loads((ROOT / "compat/harness/lanes.json").read_text())
-RECORDING = ("run.py", "hook.sh", "observe.c", "snapshot.py", "programs.py",
+RECORDING = ("run.py", "hook.sh", "observe.c", "snapshot.py", "packs.py", "programs.py", "../events.py", "../events.tsv",
              *(("observe_macos.h", "macho.py") if sys.platform == "darwin" else ("observe_linux.h", "elf.py")))
 PORTS = ("LIB_HTTPD_PORT", "LIB_GIT_DAEMON_PORT", "LIB_GIT_SVN_PORT", "SVNSERVE_PORT", "P4DPORT")
 
@@ -181,7 +185,7 @@ def run_one(script, prefix, lane, directory, out, timeout, clock="", tests=(), b
     recorder = Recorder(pipe, log, directory / f"trash directory.{script[:-3]}", store, out / "states.jsonl",
                         UP.with_name("upstream-install") / "bin/git", clock, tests, begin)
     recorder.start()
-    start, timed_out = time.time(), False
+    start, timed_out, watcher = time.time(), False, events.started()
     with open(out / "tap", "wb") as tap:
         p = subprocess.Popen(["/bin/bash", script], cwd=UP / "t", env=env, stdin=subprocess.DEVNULL, stdout=tap,
                              stderr=subprocess.STDOUT, start_new_session=True)
@@ -215,7 +219,7 @@ def run_one(script, prefix, lane, directory, out, timeout, clock="", tests=(), b
     if not recorder.failure and not timed_out and number and len(states) != number + 1:
         recorder.failure = f"{len(states)} states of {number} tests"
     result = {"exit": status, "timeout": timed_out, "seconds": round(time.time() - start, 1), "failure": recorder.failure,
-              "forced": sorted(tests), "left": left}
+              "forced": sorted(tests), "left": left, "fseventsd": [watcher, events.started()]}
     (out / "result.json").write_text(json.dumps(result))
     return result
 
@@ -227,8 +231,31 @@ def remove(directory):
 
 
 def run_script(script, base, lane, timeout):
+    """All runs of a script, again by the rule of events.py. The earlier ones are kept below <label>/repeated."""
+    out, repeated, number = base / lane / script[:-3], base / "repeated" / lane, 0
+    for old in out, *repeated.glob(f"{script[:-3]}.*"):
+        shutil.rmtree(old, ignore_errors=True)
+
+    def once():
+        nonlocal number
+        if number:
+            repeated.mkdir(parents=True, exist_ok=True)
+            if not (contents := repeated.parent / "contents").is_symlink():
+                contents.symlink_to("../contents")
+            out.rename(repeated / f"{out.name}.{number}")
+        number += 1
+        found = pairs(script, base, lane, timeout)
+        results = [json.loads(result.read_text()) for result in out.glob("*/result.json")]
+        return found, any(d[-1] in compare.UNEXPLAINED for d in found) or any(r["exit"] or r["failure"] for r in results)
+    runs, lost = events.attempts(once, script in events.watching("script"), lambda result: result[1], script)
+    (out / "events.json").write_text(json.dumps({"fseventsd": [times for _, times in runs], "lost": lost}))
+    (out / "done").touch()
+    failures, events.failures[:] = events.failures[:], []
+    return script, compare.differences(out) if lost else runs[-1][0][0], failures
+
+
+def pairs(script, base, lane, timeout):
     directory, out = WORK / "state/run" / f"{lane}-{script[:-3]}", base / lane / script[:-3]
-    shutil.rmtree(out, ignore_errors=True)
     for number in compare.PAIRS:
         # First ori: usually nothing is left after that.
         order = ("upstream", "ori") if not number else ("ori", "upstream")
@@ -251,8 +278,7 @@ def run_script(script, base, lane, timeout):
             for prefix in "upstream", "ori":
                 run_one(script, base / "programs" / prefix, lane, directory, out / (prefix + clock), 5 * timeout, clock[1:5], tests)
         known |= tests
-    (out / "done").touch()
-    return script, compare.differences(out)
+    return compare.differences(out)
 
 
 def main():
@@ -268,7 +294,7 @@ def main():
     a = ap.parse_args()
     base = WORK / "state" / a.label
     build = {name: programs.build(prefix) for name, prefix in (("upstream", a.upstream), ("ori", a.ori))}
-    build["harness"] = {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest() for name in RECORDING}
+    build["harness"] = {name: hashlib.sha256((Path(__file__).parent / name).read_bytes()).hexdigest() for name in RECORDING}
     left_out = programs.GUI | set(filter(None, a.without.split(",")))
     installed = {Path(p).name for name in ("upstream", "ori") for p in build[name]["programs"]}
     if unknown := left_out - programs.GUI - installed:
@@ -295,8 +321,11 @@ def main():
     with cf.ProcessPoolExecutor(a.jobs, initializer=end_with_parent) as pool:
         futures = [pool.submit(run_script, s, base, a.lane, a.timeout) for s in scripts]
         for i, future in enumerate(cf.as_completed(futures), 1):
-            script, found = future.result()
+            script, found, failures = future.result()
+            events.failures += failures
             print(f"[{i}/{len(scripts)}] {script}: {compare.count(found)}", flush=True)
+    # For those who examine them; no result depends on it.
+    events.write(base / "events.jsonl")
 
 
 if __name__ == "__main__":

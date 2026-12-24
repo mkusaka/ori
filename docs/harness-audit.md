@@ -270,6 +270,60 @@ Both are closed in b50bd1c, according to its owner. That commit also judges mark
 they begin to differ. In t0021 and t1701 this drops marks without a report: `fresh()` looks at all lines of the index, also
 at those that a rule explains, finds that not all are marks, and returns nothing. Fixed in 9f415ff, of which the audit only read the change; its owner ran the reproduction.
 
+### What the state still reduces or leaves out
+
+Each file of the trash directory is in the state with kind, mode, number of links, a hash of its normal form and, where
+that says less than the file, a hash of the bytes (class layout). A difference in the bytes alone is reported as well. Only these
+have no hash of the bytes, or are not in the state:
+
+| File or field | Shown instead | Reason |
+| --- | --- | --- |
+| Index: times, device, inode, owner of each entry; its checksum | Whether they are those of the file, which are not, or all 0; whether a size other than 0 is that of the file; whether the checksum is right | They are those of the run |
+| Index: directories in the untracked cache, `info/exclude` | Likewise, with the size | The same |
+| Index: exclude file outside the repository | Whether its times are 0, and the size | The same; its place is not in the index |
+| Index: token of the fsmonitor extension | That there is one | Time and process of the daemon |
+| Name of a shared index, also in the `link` extension | The hash of its normal form | Hash of a file with such times |
+| Object with a time of the run or a signature, or with the name of such an object in it | Its contents with `<now>` and `<PGP SIGNATURE>`, under the name that follows from that | Another object in each run; two that agree in this are shown once |
+| Such objects: compressed bytes | - | They contain the time |
+| Push certificate as a blob: name of the key | `<>` | The test makes the key |
+| Blob with only the output of `date`, or a trace: line about the place of the program | `<date>`, nothing | Time; only written by a build with `RUNTIME_PREFIX` |
+| Reflog: times of the run | `<now>` | Time. The rest is compared byte for byte |
+| `.mtimes`, if objects were made in the run | `<now>` in the order of the file, the pack, whether the checksum is right | Time |
+| Commit-graph, if it has commits of the run | Commits sorted by the name that is shown, with tree, parents, generation, paths; `<now>`; whether offsets, fanout, order, table of chunks and checksum are right | Times and names |
+| Reftable, if a log entry is of the run | All records, blocks and their restart points in number; whether restart points, indexes, lists of blocks by object, footer and CRC are right | Time. How well a block of logs could be compressed is not shown |
+| Random part of the names of reftables and temporary files | The hash of the contents | Random numbers |
+| `objects/XX` for objects with other names | The first digits of the name that is shown | See above |
+| `loose-object-idx`: order of the lines after the first | Sorted | Upstream writes them in the order of a hash table; readers put them into one |
+
+Always with the hash of the bytes, but the normal form does not show everything, so that a rule for the class layout could hide it: packs, `.idx`,
+`.rev`, `.bitmap`, multi-pack-indexes and `multi-pack-index-chain`, whose order and deltas may differ. `packs.py`, which uses nothing of ori and no
+bitmap code of upstream, therefore checks that each says the right thing:
+
+* pack and `.idx`: `git verify-pack` of upstream finds the objects of the index in the pack, with the CRCs and checksums; the names of the objects are shown;
+* `.rev` and the chunk `RIDX`: the order is that of the offsets;
+* multi-pack-index: names, packs, fanout, offsets against the `.idx` of the pack, `BTMP`, checksum; the layer below it;
+* bitmap: checksum; the pack or multi-pack-index it names exists; the bits of each type; for each commit that was selected, its
+  name, flags, number and digest of the objects, and that they are those that can be reached from it, by the contents of the objects;
+  name-hash cache, lookup table, pseudo-merges. Only the choice of the bitmap against which one is stored, and how it is divided into words, is
+  left to the hash of the bytes.
+
+`self_test.py` changes bits in each of these files for SHA-1 and SHA-256 and makes the checksum right again: each is reported, also where the rules for
+t5326 apply.
+
+Not compared: modification times, as they are those of the run, except by the index; extended attributes, access lists and file flags, which Git does
+not set and macOS adds by itself; the number of links of a directory. Of contents above 4 MiB the first 64 KiB are kept and
+the hash of all, so that a difference is reported but cannot be shown. Blobs above 1 MiB in packs are not looked through for times.
+
+Left out before 8ce5d22, and therefore not confirmed by the recordings of 763b4dd until they are made again:
+
+* reverse index, `BTMP`, order of the packs and bytes of a multi-pack-index: t5200, t5310, t5319, t5326, t5327, t5332, t5333, t5334, t5335, t5400, t5500, t5537, t5539;
+* what the bitmaps say, of which only the bytes were compared, so only where these differ: t5300, t5304, t5310, t5311, t5319, t5320, t5326,
+  t5327, t5332, t5333, t5334, t5335, t5500;
+* files above 1 MiB, compared by hash and cut: t0021, t5004, t5300, t5351;
+* input and output above 1 MiB, compared by size and checksum and cut: t1450, t5004, t5300, t5310, t5315, t5351, t5550.
+
+For the last two an equal hash is a result; what is not confirmed is the class of a difference there. Above 4 MiB (t0021, t1450, t5004, t5300) this stays so.
+
 ## Not looked at, or only in part
 
 * The official suite was not run again with `ori-cand4`; numbers of tests are from cand3.
