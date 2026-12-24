@@ -117,7 +117,7 @@ TEMPORARY = re.compile(r"(?<=/\.tmp-)\d+(?=-pack)|(?<=^--keep=fetch-pack )\d+(?=
                        r"|(?<=/bitmap-ref-tips_)\w{6}$|(?<=^--keep-pack=\.tmp-)\d+(?=-pack)")
 RANDOM = re.compile(r"(?<=\.merge_(?:file|link)_)\w{6}\b|(?<=/git-blob-)\w{6}(?=/)|(?<=sharedindex\.)[0-9a-f]{40,64}\b"
                     r"|(?<=/ref_migration\.)\w{6}\b|(?<=/\.git_signing_key_tmp)\w{6}\b|(?<=/\.git_signing_buffer_tmp)\w{6}\b"
-                    r"|(?<=/\.git_vtag_tmp)\w{6}\b")
+                    r"|(?<=/\.git_vtag_tmp)\w{6}\b|(?<=/tmp_objdir-incoming-)\w{6}\b")
 
 
 def name(process):
@@ -239,7 +239,7 @@ def compare_processes(a, b, where, test=0, runs=()):
         if p.observed and q.observed:
             if p.cwd != q.cwd:
                 yield "directory", p.test, here, p.cwd, q.cwd
-            variables = ["\n".join(SESSION.sub("<session>", v) for v in x.variables) for x in (p, q)]
+            variables = ["\n".join(RANDOM.sub("<>", SESSION.sub("<session>", v)) for v in x.variables) for x in (p, q)]
             if variables[0] != variables[1]:
                 yield "variables", p.test, here, *variables
             # How much of it a program reads before it ends depends on its buffers.
@@ -525,7 +525,7 @@ NORMALISED = {
                "output is only known in ori; that of the programs they start is compared.",
     "temporary-name": "In arguments: the process id in the name of the temporary packs of git repack and in the reason "
                       "for the .keep file of git index-pack, and the random part of the name bitmap-ref-tips_XXXXXX. "
-                      "Everywhere: that of the names .merge_file_XXXXXX, .merge_link_XXXXXX and git-blob-XXXXXX, and "
+                      "Everywhere: that of the names .merge_file_XXXXXX, .merge_link_XXXXXX, git-blob-XXXXXX and tmp_objdir-incoming-XXXXXX, and "
                       "the hash in the name of shared indexes, which contain stat data.",
     "program-path": "A program in the directory of git's own ones is the same with or without the path: upstream's scripts "
                     "find it with $PATH, ori has no such scripts.",
