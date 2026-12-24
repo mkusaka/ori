@@ -9,7 +9,7 @@ use crate::stdio::Stream;
 use crate::strbuf;
 use crate::usage::{b, errno, strerror};
 use crate::utf8::{reencode_string, same_encoding};
-use crate::wrapper::open;
+use crate::wrapper::open_once;
 
 /// One more than the number of nested boundaries, as in C.
 const MAX_BOUNDARIES: usize = 5;
@@ -380,7 +380,7 @@ fn output_header_lines(fout: &mut Vec<u8>, hdr: &str, data: &[u8]) {
 }
 
 fn create(path: &[u8]) -> Option<Stream> {
-    let fd = open(path, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o666);
+    let fd = open_once(path, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o666);
     if fd < 0 {
         // perror()
         eprintf!("{}: {}\n", b(path), strerror(errno()));

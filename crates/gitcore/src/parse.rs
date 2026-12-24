@@ -20,6 +20,10 @@ struct Digits {
 }
 
 /// The common part of strtoimax() and strtoumax(); base 0 detects prefixes.
+/// The headers of glibc replace `strtol()` and the like with the variants of
+/// C23, which know binary numbers.
+const BINARY_NUMBERS: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
+
 fn scan_digits(s: &[u8], mut base: u32) -> Digits {
     let mut i = skip_space(s);
     let negative = s.get(i) == Some(&b'-');
@@ -33,6 +37,9 @@ fn scan_digits(s: &[u8], mut base: u32) -> Digits {
             base = 8;
             if matches!(s.get(i + 1), Some(b'x' | b'X')) && digit(i + 2, 16).is_some() {
                 base = 16;
+                i += 2;
+            } else if BINARY_NUMBERS && matches!(s.get(i + 1), Some(b'b' | b'B')) && digit(i + 2, 2).is_some() {
+                base = 2;
                 i += 2;
             }
         }

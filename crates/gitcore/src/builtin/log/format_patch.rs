@@ -13,7 +13,7 @@ use crate::config::{
 };
 use crate::cstdlib::strtol_i;
 use crate::ctype::isspace;
-use crate::date::DateModeType;
+use crate::date::{DateModeType, time_now};
 use crate::diff::*;
 use crate::diff_lib::show_interdiff;
 use crate::gettext::Translated;
@@ -345,10 +345,8 @@ impl Output {
 
 fn gen_message_id(info: &mut RevInfo, base: &str) {
     let mut buf = Vec::new();
-    // SAFETY: time() accepts a null pointer.
-    let now = unsafe { libc::time(std::ptr::null_mut()) };
     let committer = git_committer_info(IDENT_NO_NAME | IDENT_NO_DATE | IDENT_STRICT);
-    addf!(buf, "{}.{}.git.{}", base, now, b(&committer));
+    addf!(buf, "{}.{}.git.{}", base, time_now(), b(&committer));
     info.message_id = Some(buf);
 }
 

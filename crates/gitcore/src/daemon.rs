@@ -908,14 +908,8 @@ fn strtoul_ui(s: &[u8]) -> Option<u32> {
 
 /// `strtoul(v, &end, 0)` of the whole string.
 fn parse_port(v: &[u8]) -> Option<i32> {
-    let v = cstr(v);
-    let mut end = std::ptr::null_mut();
-    // SAFETY: the string is NUL-terminated, and the end is within it.
-    let (n, rest) = unsafe {
-        let n = libc::strtoul(v.as_ptr(), &mut end, 0);
-        (n, *end)
-    };
-    (!v.is_empty() && rest == 0).then_some(n as i32)
+    let (n, used) = crate::parse::strtoumax(v, 0);
+    (!v.is_empty() && used == v.len()).then_some(n as i32)
 }
 
 pub fn cmd_main(argv: Vec<Vec<u8>>) -> i32 {
@@ -1043,7 +1037,7 @@ pub fn cmd_main(argv: Vec<Vec<u8>>) -> i32 {
     }
 
     if log_destination != LOG_DESTINATION_STDERR {
-        let fd = open(b"/dev/null", libc::O_WRONLY, 0);
+        let fd = open_once(b"/dev/null", libc::O_WRONLY, 0);
         // SAFETY: takes no pointers.
         if fd < 0 || unsafe { libc::dup2(fd, 2) } < 0 {
             die_errno!("failed to redirect stderr to /dev/null");

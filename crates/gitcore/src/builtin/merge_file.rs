@@ -11,7 +11,7 @@ use crate::repository::{Repository, the_repository};
 use crate::setup::setup_git_directory;
 use crate::stdio::stdout;
 use crate::usage::b;
-use crate::wrapper::{close, fopen_write, open};
+use crate::wrapper::{close, fopen_write, open_once};
 use crate::xdiff::*;
 use crate::xdiff_interface::{
     GIT_XMERGE_STYLE, MAX_XDIFF_SIZE, buffer_is_binary, git_xmerge_config, read_mmblob, read_mmfile,
@@ -23,7 +23,7 @@ const USAGE: &[&str] =
 
 /// Sends the standard error to /dev/null.
 fn discard_stderr() -> bool {
-    let fd = open(b"/dev/null", libc::O_WRONLY, 0);
+    let fd = open_once(b"/dev/null", libc::O_WRONLY, 0);
     if fd < 0 {
         return false;
     }
