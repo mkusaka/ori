@@ -310,7 +310,13 @@ def limits(args, scratch):
         right = record["result"].startswith(expected) and (met == where or traced and [x.split(":")[0] for x in met] == ["upstream, in the trace", "ori, in the trace"]) and (done.returncode != 0) == (expected != "equal")
         right = right and counted and [counted[1] == "1", counted[2] == "1", bool(counted[3])] == [
             expected == x for x in ("equal", "unexpected", "not run")]
-        right = right and "upstream status" in record and all(record["seconds"][side]["output"] > 0 for side in ("upstream", "ori"))
+        # A quick command takes 0.0 seconds, rounded; a run that met the limit at least as long as that.
+        times = record["seconds"]
+        right = right and "upstream status" in record and all(isinstance(times[side]["output"], float) for side in ("upstream", "ori"))
+        for x in met:
+            side, run = re.match(r"(\w+)(.*?): ", x).groups()
+            if x.endswith(": timeout"):
+                right = right and times[side][{"": "output", " with one pipe": "one pipe"}.get(run, "statuses")] >= 5
         return title, right, f"{record['result']}, exit {done.returncode}: {', '.join(met) or 'no limit met'}"
 
     with cf.ThreadPoolExecutor(args.jobs) as pool:
