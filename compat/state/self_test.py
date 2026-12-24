@@ -1183,6 +1183,7 @@ def rules(_):
     count, always = "echo . >>count; sed s/^/clean:/", 'test-tool rot13-filter --always-delay --log="/r/trash directory.t2082-x/delayed.log" clean smudge delay'
     cleaned = ["START", "init handshake complete", *(f"IN: clean {name}.d 5 [OK] -- OUT: 5 . [OK]" for name in "WX"), "STOP"]
     hello = "100644 ce013625030ba8dba906f756967f9e9ca394464a 0 hello\tstat {} size 6 valid 0 extended 0 flags 0000 length 5".format
+    marked_root = "untracked dir '' valid {} check_only False exclude 23dda0c04bfe9f71e3477f4d9f66afc14ad1fad1 []".format
     place = "/r/trash directory.t6500-x/expired/pack"
     expired = f"git -C cruft--max-size gc --cruft --expire-to={place} > git repack -d --expire-to={place} > git pack-objects --local {place} --cruft --non-empty"
     delay = "test-tool rot13-filter --log=bug.log clean smudge delay"
@@ -1307,6 +1308,9 @@ def rules(_):
               ("t9305-x", "stdin", "git -C new fast-import --quiet --signed-commits=strip", "", "", ("t9306-x",)), ("t9350-x:37", "stdout", "git -C new cat-file commit refs/heads/ssh-signing", " ", "gpgsig ", ("t9350-x:36",)),
               ("t7528-x:16", "state", "forged1", " ", "gpgsig ", ("t7528-x:18",)))),
         ("t6423-x:71", "state", "12n2/.git/index", [hello("file")], [hello("file-ctime")], [([hello("file-mtime")],), ([hello("file-ctime").replace("size 6", "size 0")],), ("t6423-x:70",), ("where", "12n1/.git/index")]),
+        ("t7508-x:130", "state", "slowstatus/.git/index", ["a", marked_root("None")], ["a", marked_root("file size 192")],
+         [(["a", marked_root("file size 224")],), (["a", marked_root("file size 192").replace("False", "True")],), (["a", marked_root("file size 192").replace("23dd", "33dd")],), (["b", marked_root("file size 192")],),
+          ("t7508-x:129",), ("where", ".git/index")]),
         ("t6500-x:28", "state", "expired/pack-{d5848feb86a612c1}.pack", ["-"], ["pack 444 links 1 | 7fa6f4e502a1eec253038a309fb4c44f96f4ac5d", "right"],
          [(["pack 444 links 1 | " + H, "right"],), (["pack 444 links 1 | 7fa6f4e502a1eec253038a309fb4c44f96f4ac5d", "x"],), ("t6500-x:29",), ("where", "expired/pack-{d5848feb86a612c2}.pack")]),
         ("t6500-x:28", "stdout", expired, [], ["e3d12029aaf1970626ea6fb8fcf7468e37b137e9"], [([H],), ("t6500-x:27",), ("where", expired.replace(" --cruft --non", " --non"))]),
