@@ -356,6 +356,17 @@ The marks of racy entries (size 0) of t0027 are only explained if, in the record
 written again later, and the file has a CRLF, without which `git add` cannot convert it to anything else. Whether it did convert to
 something else at that moment is not recorded.
 
+A run that reaches the time limit, ends without the plan of its tests or is not recorded completely, on one side or on both, was
+recorded as such, but until this was corrected the class of the script could be "equal": the summary only named it beside the class, and only for the first
+pair. Now it is "not run (cut short)", which is open, and later runs that were cut short explain nothing. All 1,928 other runs of the recordings of
+316fd2e, 763b4dd and 0f6c64b that were looked at came to their end; the one that did not is t1517 of 316fd2e, whose verdict comes from a later recording.
+
+Exit statuses and signals are compared as they are: 141, 143, 129 and an end by a signal are never taken for another one. Two rules name some, each for the
+command that was proven: `git remote-http` below `git archive --remote` (t5003.83; upstream alone 0, 141 and signal 13), and the signal to the filter in
+t0021.28 to .30, whose rule had also applied to .31 and .32. The end of a program that a shell started is only known if it called `exit()`. If a
+signal ended it on both sides, which signal is not recorded; the summary lists these. In the first runs of 184 scripts of 763b4dd (without logs above 3 MB) these were `git rm -n` of t3600 only (.35, .36),
+where the test closes the pipe.
+
 Not compared: modification times, as they are those of the run, except by the index; extended attributes, access lists and file flags, which Git does
 not set and macOS adds by itself; the number of links of a directory. Of contents above 4 MiB the first 64 KiB are kept and
 the hash of all, so that a difference is reported but cannot be shown. Blobs above 1 MiB in packs are not looked through for times.

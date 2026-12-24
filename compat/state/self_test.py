@@ -4,7 +4,7 @@ is normalised must not be. Uses upstream only."""
 import argparse, base64, errno, fnmatch, hashlib, io, json, os, re, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
 from pathlib import Path
 
-import compare, packs, processes, programs, run, snapshot
+import compare, packs, parts, processes, programs, run, snapshot
 
 WORK = Path(os.environ.get("ORI_WORK", Path(__file__).resolve().parents[2] / ".work"))
 GIT = WORK / "upstream-install/bin/git"
@@ -457,7 +457,13 @@ def bitmaps(directory):
             data, missed, first = path.read_bytes(), [], normal(path.read_bytes())
             check(f"reads {path.suffix or path.name}, {name}", not re.search("WRONG|known", first) and (path.suffix != ".bitmap" or "pseudo-merge of" in first), first[:500])
             # The first four bytes are looked at before.
-            for bit in range(32, 8 * (len(data) - rawsz), 11 if path.suffix == ".bitmap" else 37):
+            bits = [*range(32, 8 * (len(data) - rawsz), 11 if path.suffix == ".bitmap" else 37)]
+            if path.suffix == ".bitmap":  # and all of the sizes and offsets at the end of the pseudo-merges
+                objects = len(s.owners[data[12:12 + rawsz]].bits)
+                end = len(data) - rawsz - 4 * objects - 16 * int.from_bytes(data[8:12], "big")
+                check(f"knows where the pseudo-merges end, {name}", int.from_bytes(data[end - 8:end], "big") < end and int.from_bytes(data[end - 24:end - 20], "big") == first.count("pseudo-merge of"))
+                bits += range(8 * (end - 24), 8 * end)
+            for bit in bits:
                 changed = bytearray(data[:-rawsz])
                 changed[bit // 8] ^= 1 << bit % 8
                 try:
@@ -567,14 +573,14 @@ def restarts(directory):
                 ("differs with a new start four times", True, 9, 0, [1] * 4, 4, True))):
             base, done = Path(directory, str(number)), []
 
-            def pairs(script, base, lane, timeout):
+            def pairs(script, base, lane, directory, timeout):
                 done.append(len(done) + 1)
                 failing = done[-1] <= fails
                 for side in "upstream", "ori":
                     (out := base / lane / script[:-3] / side).mkdir(parents=True)
                     (out / "result.json").write_text(json.dumps({"exit": int(failing and exits), "failure": None, "timeout": False}))
-                    (out / "states.jsonl").touch()
-                    (out / "tap").touch()
+                    (out / "states.jsonl").write_text('["done", 0, {}, [], {}]\n')
+                    (out / "tap").write_text("1..0 # SKIP x\n")
                     (out / "log.z").write_bytes(zlib.compress(b""))
                 (base / lane / script[:-3] / "number").write_text(str(done[-1]))
                 return [different] if failing and not exits else []
@@ -665,6 +671,19 @@ def runs(directory):
         # The clock of the records is not that of the seconds, but as fast.
         times = [time for _, kind, *_, time, _ in processes.records(log.read_bytes()) if kind == "S"]
         check(f"forces the clock ({clock})", len(times) == 3 and times[2] - times[1] > 5 * 10 ** 8, str(times))
+    statuses = 0, 1, 129, 141, 143, "signal 1", "signal 13", "signal 15", None
+    made = [processes.Process(1, ["git", "x"], observed=True, status=status) for status in statuses]
+    hidden = [(p.status, q.status) for p in made for q in made if p is not q and [d[0] for d in compare.compare_processes([p], [q], "")] != ["status"]]
+    check("no signal and no status counts as another one", hidden == [], str(hidden))
+    raised = [processes.Process(1, ["git", "x"], observed=True, signals=signals) for signals in ([], [13], [15], ["13 to another process"])]
+    hidden = [(p.signals, q.signals) for p in raised for q in raised if p is not q and [d[0] for d in compare.compare_processes([p], [q], "")] != ["signals"]]
+    check("no raised signal is left out", hidden == [], str(hidden))
+
+    def item(kind, pid, a=0, b=0, payload=b""):
+        return processes.HEAD.pack(0x5342534F, len(payload), ord(kind), pid, a, b, 1) + payload
+    start = item("S", 1, payload=b"/\0git\0x\0") + item("P", 1, 2, 0, b"/git\0git\0y\0") + item("S", 2, payload=b"/\0git\0y\0") + item("E", 2, 0)
+    ends = [processes.read(start + item("W", 1, 2, status), [])[0].children[0].status for status in (0, 1 << 8, 13)]
+    check("believes the parent, not the exit() before a signal or another status", ends == [0, 1, "signal 13"], str(ends))
     child = observe("cd r; git -c alias.x='!kill -9 $$' x")[0].children[0]
     check("sees the signal that ended a child", child.status == "signal 9", str(child))
 
@@ -679,6 +698,43 @@ def refused(_):
     check("refuses rules with a pattern for everything", not any(read(*([way + pattern])) for way in ("", *compare.WAYS) for pattern in ("", "x*", "x|", "(x)?")),
           str([way + pattern for way in ("", *compare.WAYS) for pattern in ("", "x*", "x|", "(x)?") if read(way + pattern)]))
     check("takes the others", all(read(lines) for lines in ("*", "order", "marks", *compare.FORMS, *(way + "x+" for way in ("", *compare.WAYS)))))
+
+
+def results(_):
+    """The rules with the results of proofs.py for one file that was made from another: each side must have its own result for its own file."""
+    midx, stale = ".git/objects/pack/multi-pack-index", "0" * 12
+    known = [r for r in compare.RULES if r[3].startswith(compare.WRITTEN)]
+    if sys.platform != "darwin":
+        return check("has the results of the bitmaps only for macOS", not known)
+
+    def ruled(script, kind, where, test, sides, made_from):
+        rules = [r for r in known if fnmatch.fnmatch(script, r[0].partition(":")[0])]
+        return compare.by_rules(compare.about(rules, kind, where, test), *sides, None, lambda side, path: f"x | {made_from[side]}{stale}")[1]
+
+    def refused(script, kind, where, test, own, other, more, made_from, swapped):
+        """Both ways are explained, and nothing else is."""
+        def f(sides, files=made_from, script=script, where=where, test=test):
+            return ruled(script, kind, where, test, sides, files)
+        return f((own, other)) and not any((
+            f((own, more)), f((more, other)), f((own, other), (made_from[0], stale)), f((own, other), (stale, made_from[1])),
+            swapped and f((other, own)), f((own, other), test="1"), f((own, other), script="t5319-x"), f((own, other), where="where")))
+    pack = ".git/objects/pack/pack-{2ac6e7636210b96d}"
+    for test, where in ("265", f"{pack}.bitmap"), ("267", f"{midx}-{{}}.bitmap"):
+        rule, = [r for r in known if r[0] == f"t5326-*:{test}"]
+        table = [k.replace("=", "/").split("/") for k in rule[3].split(" ")[3:]]
+        good = [refused("t5326-x", "layout", where, test, [f"bitmap 1 | {own}"], [f"bitmap 1 | {theirs}"], [f"bitmap 1 | {table[n - 1][2]}"], (x[0], x[0]), True)
+                and ruled("t5326-x", "layout", where, test, ([f"bitmap 1 | {own}"], [f"bitmap 1 | {table[n - 1][2]}"]), (x[0], table[n - 1][0]))
+                and not ruled("t5326-x", "layout", where, test, ([f"bitmap 1 | {own}"], [f"bitmap 2 | {theirs}"]), (x[0], x[0]))
+                for n, x in enumerate(table) for own, theirs in [x[1:]]]
+        check(f"t5326.{test}: calls it proven, not equal", rule[4] == "proven", rule[4])
+        check(f"t5326.{test}: takes the bitmap of the stable sort for the pack that ori has, and no other", len(good) > 3 and all(good), str(good))
+    rows = list(zip(*(compare.TABLE[name].items() for name in compare.TABLE)))
+    for script, test, kind, where, column in (("t5326-x", "222", "layout", f"{midx}-{{}}.bitmap", "bitmap"), ("t5327-x", "205", "layout", f"{midx}-{{}}.rev", "rev"),
+                                              ("t5327-x", "205", "layout", midx, "index")):
+        x, y, z = (compare.TABLE[column][row[0][0]] for row in rows[:3])
+        made = rows[0][0][0], rows[1][0][0]
+        check(f"{script[:5]}.{test} {column}: takes what belongs to the index of each side, and nothing else",
+              refused(script, kind, where, test, [f"m 1 | {x}"], [f"m 1 | {y}"], [f"m 1 | {z}"], made, True), column)
 
 
 def marks(directory):
@@ -993,9 +1049,9 @@ def rules(_):
     written = lambda size: entry("ec932cccb47c0e03981d9c1c58aba68b439a0f10", "test.t", "file-ctime-mtime", size)
     for script, kind, where, x, y, others in [
         ("t0021-x", "state", "repo/bug.log", bug * 2, bug, [([*bug, "IN: clean b 57 [OK] -- OUT: 57 . [OK]"],), (bug[:-1],), ([*bug, "x"],), ("where", "repo-cloned/bug.log"), ("t0022-x",)]),
-        ("t0021-x", "started", f"git commit -m test commit > sh -c {' '.join([delay] * 2)}", ["started"], ["-"],
+        ("t0021-x:28", "started", f"git commit -m test commit > sh -c {' '.join([delay] * 2)}", ["started"], ["-"],
          [("where", f"git clone repo repo-cloned > sh -c {' '.join([delay] * 2)}"), ("where", "git commit -m test commit > git gc")]),
-        ("t0021-x", "signals", "git commit -m test commit", ["['15 to another process']"], ["[]"], [(["['9 to another process']"],), (["['11']"],), ("where", "git commit -m x")]),
+        ("t0021-x:30", "signals", "git commit -m test commit", ["['15 to another process']"], ["[]"], [("t0021-x:31",), ("t0021-x:3",), (["['9 to another process']"],), (["['11']"],), ("where", "git commit -m x")]),
         ("t0021-x", "state", ".git/index", [entry("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "empty-in-repo", "file", 18)], [entry("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "empty-in-repo", "file", 0)],
          [([entry("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "empty-in-repo", "file", 17)],), ([entry("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "empty-in-worktree", "file", 18)],)]),
         ("t1092-x", "state", "trace2.txt", ["{}", *event, "{}"], ["{}", "{}"],
@@ -1071,9 +1127,10 @@ def rules(_):
         ("t5551-x", "state", "trace", answer("abcdef"), answer("abcdef", 6), [(answer("abcdeg", 6),), (answer("abcdef", length=7),), (answer("abcdef", 6, more="x"),)]),
     ]:
         def explained(script, where, y):
-            known = [r for r in every if fnmatch.fnmatch(script, r[0]) and not r[1].startswith("*")]
+            script, _, test = script.partition(":")
+            known = [r for r in every if fnmatch.fnmatch(script, r[0].partition(":")[0]) and not r[1].startswith("*")]
             known = [[*r[:4], r[4].removesuffix(" threads"), r[5]] for r in known]
-            return compare.by_rules(compare.about(known, kind, where), x, y, lambda *_: True)[1]
+            return compare.by_rules(compare.about(known, kind, where, test), x, y, lambda *_: True)[1]
         found = [explained(script, where, y)] + [
             explained(script, other[1], y) if other[0] == "where" else explained(script, where, *other) if isinstance(other[0], list) else explained(*other, where, y)
             for other in others]
@@ -1089,9 +1146,9 @@ def classes(directory):
             run.mkdir(parents=True)
             (run / "result.json").write_text('{"forced": [1]}' if "ck" in name else "{}")
             tests = [v if isinstance(v, dict) else {"file": v} for v in (value if isinstance(value, list) else [value])]
-            (run / "states.jsonl").write_text("".join(json.dumps([str(i), 0, v, [], {}]) + "\n" for i, v in enumerate(tests, 1)))
+            (run / "states.jsonl").write_text("".join(json.dumps([str(i), 0, v, [], {}]) + "\n" for i, v in enumerate(tests, 1)) + json.dumps(["done", 0, {}, [], {}]) + "\n")
             (run / "log.z").write_bytes(zlib.compress(b""))
-            (run / "tap").write_text("".join(f"ok {i}\n" for i, _ in enumerate(tests, 1)))
+            (run / "tap").write_text("".join(f"ok {i}\n" for i, _ in enumerate(tests, 1)) + f"1..{len(tests)}\n")
         return [d[-1] for d in compare.differences(out)]
     rule = ["*", "state", "file", r".* t\tstat .*", "proven", ""]
     entry = "1 0 {}\tstat {} size {} valid 0"
@@ -1184,15 +1241,109 @@ def classes(directory):
         (twin / "lane/script/done").touch()
         found = classified(out, upstream=a, ori=b, **(dict(upstream_2=a, ori_2=a) if wanted == "not repeated" else {}))
         check(f"beside a stable sort: gives {ori, other, beside} the class {wanted!r}", found == [wanted], str(found))
+        if wanted == "stable sort":
+            (twin / "lane/script/ori/result.json").write_text('{"timeout": true}')
+            check("beside a stable sort that was cut short: open", [d[-1] for d in compare.differences(out)] == [""])
 
 
-def forks(directory):
-    for name, tap, log in ("a", b"ok 1", b""), ("b", b"sh: fork: Resource temporarily unavailable", b""), ("c", b"", b"x: Resource temporarily unavailable"):
-        run = Path(directory, name)
-        run.mkdir()
-        (run / "tap").write_bytes(tap)
-        (run / "log.z").write_bytes(zlib.compress(log))
-    check("finds runs without processes", compare.failed_forks(Path(directory)) == ["b", "c"])
+def split(directory):
+    """parts.py, and that compare.py puts together only what belongs together."""
+    scope = parts.in_scope(run.UP / "t")
+    for number in 1, 6:
+        plan = parts.plan(scope, number)
+        check(f"each script in scope is in one of {number} parts and those before them", scope == sorted(s for part, these in plan.items() if part != "packs-qsort" for s in these))
+        check("those of qsort() are in both parts", len(plan["packs-qsort"]) == len(parts.QSORT) and {*plan["packs-qsort"]} < {*plan["packs"]})
+    check("a script without a time comes first", parts.plan([*scope, "t0000-x.sh"], 6)["packs"] == plan["packs"]
+          and "t0000-x.sh" in [s for these in parts.plan([*scope, "t0000-x.sh"], 200).values() for s in these[:1]])
+    numbers = [name[:5] for name in scope]
+    check("no two scripts have the same port", len({*numbers}) == len(numbers), str({n for n in numbers if numbers.count(n) > 1}))
+    label = Path(directory, "x")
+
+    def part(name, script="a", **other):
+        build = {"upstream": "u", "ori": "o", "harness": "h", "left out": [], **{k.replace("_", " "): v for k, v in other.items()}}
+        base = label.with_name(name)
+        shutil.rmtree(base, ignore_errors=True)
+        (base / "lane" / script).mkdir(parents=True)
+        (base / "lane" / script / "done").touch()
+        (base / "build.json").write_text(json.dumps(build))
+
+    for wrong, name, args in [("", "x.z", {}), ("", "x.packs-qsort", dict(script="a", upstream="s")), ("", "x.t1517", dict(script="c", left_out=["p"])), ("", "xy", dict(ori="p")),
+                              ("x.z has other ori than x.packs", "x.z", dict(ori="p")), ("x.z has other upstream than x.packs", "x.z", dict(upstream="s")),
+                              ("x.z has other harness than x.packs", "x.z", dict(harness="i")), ("x.z left out other programs than x.packs", "x.z", dict(left_out=["p"])),
+                              ("x.packs-qsort has other ori than x.packs", "x.packs-qsort", dict(script="a", ori="p")), ("a is in x.packs and x.z", "x.z", dict(script="a"))]:
+        for old in directory.glob("x*"):
+            shutil.rmtree(old)
+        part("x.packs")
+        part(name, **{"script": "b", **args})
+        bases, problems = compare.recorded(label, "lane")
+        check(f"puts {name} {args} beside x.packs: {wrong or 'right'}", problems == [wrong] * bool(wrong)
+              and [b.name for b in bases] == sorted({"x.packs", name} - {"x.packs-qsort", "xy"}), str((bases, problems)))
+    part("x.packs-qsort", ori="o", upstream="s")
+    bases, problems = compare.recorded(label.with_name("x.packs-qsort"), "lane")
+    check("evaluates the part beside a stable sort if it is named", [b.name for b in bases] == ["x.packs-qsort"] and not problems, str((bases, problems)))
+    order, work = [], run.WORK
+    run.WORK = directory
+
+    def second():
+        with run.alone("lane", "a.sh"):
+            order.append(2)
+    try:
+        with run.alone("lane", "a.sh"), run.alone("lane", "b.sh"):
+            thread = threading.Thread(target=second)
+            thread.start()
+            thread.join(0.3)
+            order.append(1)
+        thread.join()
+    finally:
+        run.WORK = work
+    check("a script does not run twice at the same time, others do", order == [1, 2], str(order))
+
+
+def cut(directory):
+    """A run that did not come to its end is never equal, also if both sides stop at the same place."""
+    whole = dict(result={"exit": 0, "timeout": False, "failure": None}, states=["1", "2", "done"], tap="ok 1\nnot ok 2 - x # TODO known breakage\n1..2\n", log=b"")
+    ends = {
+        "all is there": {}, "skipped": dict(states=["done"], tap="1..0 # SKIP x\n"),
+        "cut off after 9 seconds, in the test after 1": dict(result={"exit": -1, "timeout": True, "limit": 9}, states=["1"], tap="ok 1\n"),
+        "cut off after 9 seconds, in the test after 0": dict(result={"exit": -1, "timeout": True, "limit": 9}, states=[], tap=""),
+        "cut off after 9 seconds, in the test after done": dict(result={"exit": -1, "timeout": True, "limit": 9}),
+        "after test 1: x": dict(result={"exit": 0, "timeout": False, "failure": "after test 1: x"}),
+        "no process could be started": dict(tap="sh: fork: Resource temporarily unavailable\n1..0 # SKIP x\n", states=["done"]),
+        "ended early, exit status 1: 0 tests, planned unknown, last state none": dict(result={"exit": 1}, states=[], tap="FATAL: x\n"),
+        "ended early, exit status 1: 1 tests, planned unknown, last state 1": dict(result={"exit": 1}, states=["1"], tap="ok 1\n"),
+        "ended early, exit status 0: 1 tests, planned 2, last state done": dict(states=["1", "done"], tap="ok 1\n1..2\n"),
+        "ended early, exit status 0: 2 tests, planned 2, last state 2": dict(states=["1", "2"]),
+        "ended early, exit status 0: 2 tests, planned 2, last state done": dict(states=["1", "done"]),
+        "ended early, exit status 0: 0 tests, planned unknown, last state done": dict(states=["done"], tap="1..0\t\n"),
+    }
+
+    def write(out, end, value="x"):
+        out.mkdir(parents=True)
+        (out / "result.json").write_text(json.dumps(end["result"]))
+        (out / "states.jsonl").write_text("".join(json.dumps([test, 0, {"file": value} if test == "1" else {}, [], {}]) + "\n" for test in end["states"]))
+        (out / "tap").write_text(end["tap"])
+        (out / "log.z").write_bytes(zlib.compress(end["log"]))
+    for wanted, other in ends.items():
+        out, end = Path(tempfile.mkdtemp(dir=directory)) / "lane/script", {**whole, **other}
+        for side in "upstream", "ori":
+            write(out / side, end)
+        found, right = compare.differences(out), wanted in ("all is there", "skipped")
+        check(f"both sides: {wanted}", found == ([] if right else [("run", "end", side, wanted, "-", compare.CUT) for side in ("ori", "upstream")])
+              and any(d[-1] in compare.UNEXPLAINED for d in found) != right and (compare.count(found) == "equal") == right, str(found))
+    check("finds in the output of a program that it could start no process", compare.cut_short(**{**whole, "log": b"x: Resource temporarily unavailable"}) == "no process could be started")
+    short = {**whole, **ends["cut off after 9 seconds, in the test after 0"]}
+    for side in "upstream", "ori":
+        for later in "-2", "-same":
+            out = Path(tempfile.mkdtemp(dir=directory)) / "lane/script"
+            for name, value in ("upstream", "x"), ("ori", "y"):
+                write(out / name, whole, value)
+                write(out / (name + later), short if name == side else whole)
+            found = compare.differences(out)
+            check(f"a cut {side}{later} is open and does not explain a difference", sorted(d[-1] for d in found) == ["", compare.CUT], str(found))
+    out = Path(tempfile.mkdtemp(dir=directory)) / "lane/script"
+    write(out / "upstream", whole)
+    write(out / "ori", {**whole, "result": {"exit": 1}})
+    check("another exit status of the script is a difference", compare.differences(out) == [("exit", "end", "", 0, 1, "")], str(compare.differences(out)))
 
 
 def servers(directory):
@@ -1215,7 +1366,7 @@ def servers(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, bitmaps, formats, restarts, refused, marks, reftables, observer, runs, forks, servers:
+        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, bitmaps, formats, restarts, refused, results, marks, reftables, observer, runs, split, cut, servers:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)

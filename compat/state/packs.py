@@ -273,6 +273,8 @@ def parse_bitmap(data, owners, objects, names):
         begin, merges, members = r.position, {}, {}
         merged, singles, table, size = struct.unpack_from(">IIQQ", data, end - 24)
         places = numbers(data[end - 24 - 8 * merged:end - 24], 8)
+        if table > len(data) or any(place > len(data) for place in places):
+            raise Corrupt("pseudo-merges outside the file")
         for offset in places:
             b = Bits(data, offset)
             commits, value = b.ewah(), b.ewah()
