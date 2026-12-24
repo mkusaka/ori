@@ -517,6 +517,9 @@ PUSHER = re.compile(rb"^(pusher )SHA256:[A-Za-z0-9+/]{43}(?= )", re.M)
 AUTHOR = re.compile(rb"^( ?(?:author|committer|tagger) .*> )(\d+)(?= [+-]\d{4}$)", re.M)
 
 
+GONE = FileNotFoundError, NotADirectoryError  # also if a directory above it has gone
+
+
 class Snapshots:
     """`git` reads the objects in packs; it is not one of the programs under test."""
     def __init__(self, root, store, since, git):
@@ -650,11 +653,11 @@ class Snapshots:
             try:
                 with os.scandir(os.path.join(self.root, directory)) as entries:
                     names = [e.name for e in entries]
-            except FileNotFoundError:
-                found.pop(directory, None)
-                continue
             except OSError as e:
-                found[directory + "/?"] = e.strerror
+                if isinstance(e, GONE) and not os.path.lexists(os.path.join(self.root, directory)):
+                    found.pop(directory, None)
+                else:
+                    found[directory + "/?"] = e.strerror
                 continue
             for name in names:
                 path = os.path.join(directory, name)
@@ -671,12 +674,12 @@ class Snapshots:
         return found
 
     def contents(self, path, st):
-        """(kind, normal form or None, bytes); FileNotFoundError if a process in the background has removed it."""
+        """(kind, normal form or None, bytes); an error of GONE if a process in the background has removed it."""
         try:
             data = Path(self.root, path).read_bytes()
-        except FileNotFoundError:
-            raise
         except OSError as e:
+            if isinstance(e, GONE) and not os.path.lexists(os.path.join(self.root, path)):
+                raise
             return "unreadable", None, e.strerror.encode()
         loose = LOOSE.search(path)
         try:
@@ -747,7 +750,7 @@ class Snapshots:
                 if key not in self.cache:
                     try:
                         self.cache[key] = digest(self.contents(path, st)[1] or b"")
-                    except FileNotFoundError:
+                    except GONE:
                         continue
                 self.shared[m[1]] = "{" + self.cache[key][:16] + "}"
         self.names.add(shown)
@@ -791,7 +794,7 @@ class Snapshots:
             elif kind == stat.S_IFLNK:
                 try:
                     new[path] = "link " + os.readlink(os.path.join(self.root, path))
-                except FileNotFoundError:
+                except GONE:
                     continue
             elif kind != stat.S_IFREG:
                 new[path] = f"special {kind:o} {mode:o}"
@@ -800,7 +803,7 @@ class Snapshots:
                 if key not in self.cache:
                     try:
                         self.cache[key] = self.file(path, st)
-                    except FileNotFoundError:
+                    except GONE:
                         continue
                 name, line, raw = self.cache[key]
                 if TEMPORARY.match(path):
