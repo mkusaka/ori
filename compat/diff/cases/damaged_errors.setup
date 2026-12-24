@@ -1,0 +1,31 @@
+# Files that are damaged or cannot be read or written; docs/passed-on-errors.tsv says which place each line is for
+git init -q -b main .
+git config maintenance.auto false
+seq 1 20 >f && echo a >a && git add . && git commit -q -m one
+sed 's/^3$/three/' f >f.new && mv f.new f && git commit -q -a -m two
+git branch side HEAD~1
+git tag v1
+git remote add a ./nowhere && git update-ref refs/remotes/a/m HEAD
+git checkout -q side && sed 's/^3$/drei/' f >f.new && mv f.new f && git commit -q -a -m drei && git checkout -q main
+git format-patch -q -1 --stdout main >main.patch && mv main.patch ../home/
+# Its result is no object of the repository
+git checkout -q side~ && sed 's/^3$/drei neu/' f >f.new && mv f.new f && git diff >../home/side.diff && git checkout -q -f main
+printf 'diff --git a/n b/n\nnew file mode 100644\nindex 0000000..1269488\n--- /dev/null\n+++ b/n\n@@ -0,0 +1 @@\n+data\n' >../home/new.diff
+git clone -q --bare --no-local --template= --ref-format=reftable . table.git
+git -C table.git remote add a ./nowhere && git -C table.git update-ref refs/remotes/a/m main
+git -C table.git symbolic-ref refs/remotes/origin/HEAD refs/heads/main
+git -C table.git pack-refs
+cp -R table.git big.git && for i in $(seq 1 400); do echo "create refs/heads/b$i $(git rev-parse HEAD)"; done | git -C big.git update-ref --stdin && git -C big.git pack-refs
+git worktree add -q --detach linked 2>/dev/null
+printf '%s\n' linked table.git big.git >.git/info/exclude
+cat >../home/poke <<'X'
+#!/bin/sh
+at=$2; [ $at -ge 0 ] || at=$(($(wc -c <"$1") + at))
+printf "$3" | dd of="$1" bs=1 seek=$at conv=notrunc 2>/dev/null
+X
+# ~/all COMMAND...: runs each and prints its status
+cat >../home/all <<'X'
+#!/bin/sh
+for c; do echo "== $c"; echo "== $c" >&2; eval "$c"; echo "-> $?"; done
+X
+chmod +x ../home/*
