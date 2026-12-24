@@ -994,7 +994,8 @@ fn case_in_locales() {
     pair.compare(&["-c", "user.name=a", "-c", "user.email=a@x", "commit", "-q", "--allow-empty", "-m", "x"], "");
     let mut locales = Vec::new();
     for locale in ["C", "en_US.UTF-8", "en_US.ISO8859-1", "de_DE.ISO-8859-1", "tr_TR.ISO8859-9"] {
-        let env = [("LC_ALL", locale)];
+        // Only upstream may have been installed with translations.
+        let env = [("LC_ALL", locale), ("LANGUAGE", "en")];
         let ignore_case = ["-c", "core.ignorecase=true"];
         for config in [&[][..], &ignore_case] {
             let run = |args: &[&str], input: &[u8]| pair.compare_env(&[config, args].concat(), &env, input);
@@ -1020,7 +1021,7 @@ fn case_in_locales() {
         // An argument that is not UTF-8.
         let [theirs, ours] = ["theirs", "ours"].map(|side| {
             let mut cmd = pair.command(side);
-            cmd.env("LC_ALL", locale).args(["interpret-trailers", "--if-exists=addIfDifferent", "--trailer"]);
+            cmd.envs(env).args(["interpret-trailers", "--if-exists=addIfDifferent", "--trailer"]);
             cmd.arg(std::ffi::OsStr::from_bytes(b"Key: \xe3")).arg(pair.root.join(side).join("message"));
             std::fs::write(pair.root.join(side).join("message"), b"x\n\nKey: \xc3\n").unwrap();
             let out = cmd.output().unwrap();
@@ -1037,7 +1038,7 @@ fn case_in_locales() {
         pair.compare(&["branch", branch], "");
     }
     for locale in ["C", "en_US.UTF-8", "en_US.ISO8859-1"] {
-        let env = [("LC_ALL", locale)];
+        let env = [("LC_ALL", locale), ("LANGUAGE", "en")];
         for sort in ["--sort=refname", "--sort=-refname", "--sort=contents:subject"] {
             pair.compare_env(&["for-each-ref", "--ignore-case", sort], &env, "");
             pair.compare_env(&["branch", "--ignore-case", sort], &env, "");
