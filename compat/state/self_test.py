@@ -39,7 +39,7 @@ class Repository:
 
     def changes(self, script):
         self.sh(script)
-        changed, removed, _ = self.snapshots.take()
+        changed, removed, *_ = self.snapshots.take()
         return changed, removed
 
 
@@ -665,6 +665,69 @@ def runs(directory):
     check("sees the signal that ended a child", child.status == "signal 9", str(child))
 
 
+def refused(_):
+    """A rule that would accept everything without saying so does not even start."""
+    def read(*fields):
+        try:
+            return compare.read_rules("\t".join(["t1-*", "both", "state", "x", "y", "proven", "z"][:4] + [*fields, "proven", "z"]) + "\n")
+        except SystemExit:
+            return None
+    check("refuses rules with a pattern for everything", not any(read(*([way + pattern])) for way in ("", *compare.WAYS) for pattern in ("", "x*", "x|", "(x)?")),
+          str([way + pattern for way in ("", *compare.WAYS) for pattern in ("", "x*", "x|", "(x)?") if read(way + pattern)]))
+    check("takes the others", all(read(lines) for lines in ("*", "order", "marks", *compare.FORMS, *(way + "x+" for way in ("", *compare.WAYS)))))
+
+
+def marks(directory):
+    """The rule for the size 0 of racy entries needs that the index had been written in the second of the file, and that the file can be converted."""
+    top = Path(directory)
+    programs.observed(WORK / "upstream-install", top / "p", {"git-gui"})
+    log = top / "log"
+
+    def recorded(name, content, pause):
+        """After git add and one more git add with other attributes `pause` seconds later than the file."""
+        trash = top / name
+        trash.mkdir()
+        log.write_bytes(b"")
+        s = snapshot.Snapshots(trash, snapshot.Store(top / "store"), int(time.time()) + 3600, GIT)
+        script = f"""git init -q . && echo '*.txt -text' >.gitattributes && : >x && git add x && {sys.executable} -c 'import time; time.sleep(1.02 - time.time() % 1)' &&
+            printf '{content}' >f.txt && sleep {pause} && git add f.txt && echo '*.txt text' >.gitattributes && echo x >x && git add x"""
+        subprocess.run(["sh", "-c", script], cwd=trash, check=True, env={"PATH": f"{top}/p/bin:/usr/bin:/bin", "HOME": directory, "ORI_OBSERVE": str(log), **QUIET})
+        return s, argparse.Namespace(states=[["1", 0, *s.take()]], processes=processes.read(log.read_bytes(), [10 ** 9]))
+
+    def ruled(s, run, x, y):
+        known = [r for r in compare.read_rules(compare.DIFFERENCES.read_text()) if r[0] == "t0027-*"]
+        return compare.by_rules(known, x, y, lambda side, entry: compare.Run.raced(run, "1", ".git/index", entry))[1]
+    (top / "owner").mkdir()
+    (top / "owner/a").write_text("a")
+    s = snapshot.Snapshots(top / "owner", snapshot.Store(top / "store"), int(time.time()) + 3600, GIT)
+    before = s.take()[0]["a"]
+    os.chown(top / "owner/a", -1, group := next(g for g in (*os.getgroups(), 12345) if g != os.stat(top / "owner/a").st_gid))
+    check("finds another group of a file", "owner" not in before and s.take()[0]["a"] == f"{before} owner {os.getuid()} {group}")
+    results = {}
+    for name, content, pause in ("racy", "a\\r\\nb\\r\\n", 0), ("later", "a\\r\\nb\\r\\n", 1.1), ("lf", "a\\nb\\n", 0):
+        s, run = recorded(name, content, pause)
+        lines = s.store.get(run.states[0][2][".git/index"].split()[1]).decode().splitlines()
+        size = len(content.replace("\\r", "r").replace("\\n", "n"))
+        whole, zero = ([re.sub(r"(?<=\tstat file size )\d+(?= valid 0 extended 0 flags 0000 length 5$)", str(n), line) for line in lines] for n in (size, 0))
+        if zero != lines:  # an entry that got the size 0 although it is not racy
+            path = top / name / ".git/index"
+            data = bytearray(path.read_bytes()[:-20])
+            position = data.index(b"f.txt\0")
+            data[position - 23] ^= 1
+            path.write_bytes(bytes(data) + hashlib.sha1(data).digest())
+            wrong, = [line for line in s.store.get(s.take()[0][".git/index"].split()[1]).decode().splitlines() if "f.txt" in line]
+            check("finds a size in an index that is neither 0 nor that of the file", f"stat file-size size {size ^ 1} " in wrong, wrong)
+            data[position - 26:position - 22] = bytes(4)
+            path.write_bytes(bytes(data) + hashlib.sha1(data).digest())
+            run.states.append(["1", 0, *s.take()])
+            run.states.pop(0)
+        results[name] = zero == lines, "f.txt" in run.states[0][5].get(".git/index", {}), ruled(s, run, whole, zero), \
+            [ruled(s, argparse.Namespace(states=states, processes=p), whole, zero) for states, p in (
+                (run.states, []), ([state[:5] for state in run.states], run.processes))]
+    check("takes the size 0 of a racy entry only if the index had been written in the second of a file that can be converted",
+          results == {"racy": (True, True, "proven", ["", ""]), "later": (False, True, "", ["", ""]), "lf": (False, True, "", ["", ""])}, str(results))
+
+
 def texts(_):
     a, b = list("abcabcabc"), list("acbabcabc")
     check("finds the longest common subsequence", len(compare.longest(a, b)) == 8
@@ -907,6 +970,7 @@ def rules(_):
     marked = [("1b76360d2432b69f970d2ce5cd6f0772e85f8f22", "name  with 'sq' and $x", 46), ("351f4ba825db77a6a48f03bd3652b8660539c8d9", "test.i", 100)]
     checked = lambda *sizes: [entry(oid, path, "file", size) for (oid, path, _), size in zip(marked, sizes)]
     bug = ["START", "init handshake complete", "IN: clean a 57 [OK] -- OUT: 57 . [OK]", "STOP"]
+    packed3 = [[f"{oid} commit 217", f"{oid} tree 69", f"{oid} blob 6"] for oid in (H, G)]
     delay = "test-tool rot13-filter --log=bug.log clean smudge delay"
     packed = [f"{H} commit 200 130 12", f"{G} blob   7 16 142", "non delta: 2 objects", "x.pack: ok", f"objects/pack/pack-{H}.pack: ok"]
     deepest = "tree /deep/deeper1/deepest "
@@ -944,6 +1008,9 @@ def rules(_):
             ("stdout", "git clone --no-local --bare . clone.git > sh -c git-upload-pack x", ["1"], ["2"], [("where", "git fetch . > sh -c git-upload-pack x")]),
             ("stdin", "git clone --no-local --bare . clone.git > git index-pack --stdin x", ["1"], ["2"], [("where", "git fetch . > git index-pack --stdin x")]),
             ("started", f"git verify-pack -v objects/pack/pack-{H}.pack", ["-"], ["started"], [("where", "git verify-pack -v x")])]),
+        ("t5334-x", "stdout", "git -c core.multiPackIndex=false cat-file --batch-all-objects --batch-check --unordered", [*packed3[0], *packed3[1]], [*packed3[1], *packed3[0]], [
+            (packed3[0],), ([*packed3[1], *packed3[0], "x"],), ([*packed3[1], *packed3[0][::-1]],), ([*packed3[1][:2], *packed3[0], packed3[1][2]],),
+            ([*packed3[1], *packed3[1]],), ("t5310-x",), ("where", "git cat-file --batch-all-objects --batch-check")]),
         ("t5326-x", "state", "actual", ["a", "b"], ["b", "a"], [(["a"],), (["b", "a", "a"],), (["b", "c"],), ("where", "expect")]),
         ("t5326-x", "stdout", "git rev-list --objects --use-bitmap-index second", ["a", "b"], ["b", "a"], [(["a"],), (["b", "c"],), ("where", "git rev-list --objects second")]),
         ("t5326-x", "layout", ".git/objects/pack/pack-{12}.bitmap.bak", ["1"], ["2"], [("where", ".git/objects/pack/pack-{12}.bitmap"), ("t5310-x",)]),
@@ -992,7 +1059,7 @@ def rules(_):
         def explained(script, where, y):
             known = [r for r in every if fnmatch.fnmatch(script, r[0]) and not r[1].startswith("*")]
             known = [[*r[:4], r[4].removesuffix(" threads"), r[5]] for r in known]
-            return compare.by_rules(compare.about(known, kind, where), x, y)[1]
+            return compare.by_rules(compare.about(known, kind, where), x, y, lambda *_: True)[1]
         found = [explained(script, where, y)] + [
             explained(script, other[1], y) if other[0] == "where" else explained(script, where, *other) if isinstance(other[0], list) else explained(*other, where, y)
             for other in others]
@@ -1134,7 +1201,7 @@ def servers(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, bitmaps, formats, restarts, reftables, observer, runs, forks, servers:
+        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, bitmaps, formats, restarts, refused, marks, reftables, observer, runs, forks, servers:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)

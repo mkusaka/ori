@@ -310,6 +310,10 @@ bitmap code of upstream, therefore checks that each says the right thing:
 `self_test.py` changes bits in each of these files for SHA-1 and SHA-256 and makes the checksum right again: each is reported, also where the rules for
 t5326 apply.
 
+The marks of racy entries (size 0) of t0027 are only explained if, in the recording, an index had been written in the second of the file and was
+written again later, and the file has a CRLF, without which `git add` cannot convert it to anything else. Whether it did convert to
+something else at that moment is not recorded.
+
 Not compared: modification times, as they are those of the run, except by the index; extended attributes, access lists and file flags, which Git does
 not set and macOS adds by itself; the number of links of a directory. Of contents above 4 MiB the first 64 KiB are kept and
 the hash of all, so that a difference is reported but cannot be shown. Blobs above 1 MiB in packs are not looked through for times.
