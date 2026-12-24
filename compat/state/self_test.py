@@ -8,6 +8,8 @@ import compare, processes, programs, run, snapshot
 
 WORK = Path(os.environ.get("ORI_WORK", Path(__file__).resolve().parents[2] / ".work"))
 GIT = WORK / "upstream-install/bin/git"
+# A git maintenance in the background would change a repository while its snapshot is taken.
+QUIET = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false"}
 failures = 0
 
 
@@ -23,7 +25,7 @@ class Repository:
         self.trash = self.top / "trash"
         self.trash.mkdir()
         self.env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(self.top),
-                    "GIT_CONFIG_NOSYSTEM": "1", **{f"GIT_{who}_{key}": value for who in ("AUTHOR", "COMMITTER")
+                    **QUIET, **{f"GIT_{who}_{key}": value for who in ("AUTHOR", "COMMITTER")
                     for key, value in (("NAME", "A"), ("EMAIL", "a@example.com"), ("DATE", "1112354055 +0200"))}}
         self.sh("""git init -q . && mkdir d && echo a >a && echo b >d/b && ln -s a l && git add . && git commit -qm one &&
                 echo c >>a && git commit -qam two && git branch side && git tag -am tag v1 && git gc -q &&
@@ -142,7 +144,7 @@ def object_names(directory):
         trash = Path(directory) / "o"
         shutil.rmtree(trash, ignore_errors=True)
         trash.mkdir()
-        env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), "GIT_CONFIG_NOSYSTEM": "1",
+        env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), **QUIET,
                **{f"GIT_{who}_{key}": value for who in ("AUTHOR", "COMMITTER") for key, value in (("NAME", "A"), ("EMAIL", "a@b"))},
                **({} if now else {"GIT_AUTHOR_DATE": "1112354055 +0200", "GIT_COMMITTER_DATE": "1112354055 +0200"})}
         s = snapshot.Snapshots(trash, snapshot.Store(Path(directory) / "w/store"), int(time.time()) - 1, GIT)
