@@ -2,7 +2,8 @@
  "chmod -R a-w .git/objects; git replay --advance twin topic1~1..topic1; echo \"= $?\"; chmod -R u+w .git/objects GIT_DEFAULT_REF_FORMAT=files": {
   "differs": [
    "stdout",
-   "stderr"
+   "stderr",
+   "status of a command"
   ],
   "upstream status": 0,
   "status": 0,
@@ -12,7 +13,8 @@
  "chmod -R a-w .git/objects; git replay --onto twin --ref refs/heads/new topic1~1..topic1; echo \"= $?\"; chmod -R u+w .git/objects GIT_DEFAULT_REF_FORMAT=files": {
   "differs": [
    "stdout",
-   "stderr"
+   "stderr",
+   "status of a command"
   ],
   "upstream status": 0,
   "status": 0,
@@ -22,7 +24,8 @@
  "chmod -R a-w .git/objects; git replay --advance twin topic1~1..topic1; echo \"= $?\"; chmod -R u+w .git/objects GIT_DEFAULT_REF_FORMAT=reftable GIT_DEFAULT_HASH=sha256": {
   "differs": [
    "stdout",
-   "stderr"
+   "stderr",
+   "status of a command"
   ],
   "upstream status": 0,
   "status": 0,
@@ -32,7 +35,8 @@
  "chmod -R a-w .git/objects; git replay --onto twin --ref refs/heads/new topic1~1..topic1; echo \"= $?\"; chmod -R u+w .git/objects GIT_DEFAULT_REF_FORMAT=reftable GIT_DEFAULT_HASH=sha256": {
   "differs": [
    "stdout",
-   "stderr"
+   "stderr",
+   "status of a command"
   ],
   "upstream status": 0,
   "status": 0,
