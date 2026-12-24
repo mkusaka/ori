@@ -22,7 +22,6 @@ pub fn maybe_flush_stdout_or_die(desc: &str) {
         return;
     }
     if !out.flush() {
-        drop(out);
         check_pipe(errno());
         die_errno!("write failure on '{}'", desc);
     }
@@ -32,7 +31,6 @@ pub fn maybe_flush_stdout_or_die(desc: &str) {
 pub fn flush_or_die(f: &mut Stream, desc: &[u8]) {
     if !f.flush() {
         check_pipe(errno());
-        f.flush_before_exit();
         die_errno!("write failure on '{}'", b(desc));
     }
 }
@@ -81,14 +79,12 @@ pub fn write_or_die(fd: i32, buf: &[u8]) {
 pub fn fwrite_or_die(f: &mut Stream, buf: &[u8]) {
     f.write(buf);
     if f.error() {
-        f.flush_before_exit();
         die_errno!("fwrite error");
     }
 }
 
 pub fn fflush_or_die(f: &mut Stream) {
     if !f.flush() {
-        f.flush_before_exit();
         die_errno!("fflush error");
     }
 }

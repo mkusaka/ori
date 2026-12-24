@@ -86,6 +86,7 @@ fn remove_tempfiles_on_exit() {
         }
         let fd = p.fd.load(SeqCst);
         if fd >= 0 {
+            stdio::abandon(fd);
             close(fd);
         }
         // SAFETY: names stay valid while the node is active, and only this

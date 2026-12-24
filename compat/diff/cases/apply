@@ -28,9 +28,7 @@ git apply --directory=dir/sub/../sub2 ../new; echo "=$?"; git apply --directory=
 git apply --include='new/*' ../several; git apply -v --exclude='new/*' --exclude=b ../several; echo "=$?"; git apply --exclude=a --include='*' ../several; echo "=$?"; git apply --exclude='*' ../mod; echo "=$?"
 git apply ../partial; echo "=$?"; git apply --reject ../partial; echo "=$?"; git apply --reject -q -R ../partial; echo "=$?"; git apply -v ../partial
 sed 's/line 4$/four/; s/line 17$/17/' a >t; mv t a; git apply --reject --index ../partial; echo "=$?"; git checkout-index -a --prefix=../i1/; git apply -C1 ../mod; git apply -C2 ../mod; echo "=$?"
-sed 's/line 2$/2/; s/line 1$/&\
-0\
-0/' a >t; mv t a; git apply -v ../mod; echo "=$?"; git apply -v -C1 ../mod; echo "=$?"; git apply -v -R -C1 ../mod; echo "=$?"; git apply -C x ../mod
+awk '{ sub(/line 2$/, "2"); print } /line 1$/ { print 0; print 0 }' a >t; mv t a; git apply -v ../mod; echo "=$?"; git apply -v -C1 ../mod; echo "=$?"; git apply -v -R -C1 ../mod; echo "=$?"; git apply -C x ../mod
 for f in garbage emptyhdr noname nochange badmode names newdel oldnew headless short noop; do git apply ../$f; echo "$f=$?"; done; git apply --allow-empty ../garbage; echo "=$?"; git apply --allow-empty </dev/null; echo "=$?"; git apply </dev/null
 git apply ../nothere; echo "=$?"; git apply .; echo "=$?"; git apply ../mod ../nothere; echo "=$?"; git apply -h; echo "=$?"; git apply --nothere; git apply --ours ../mod; git apply --3way --reject ../mod; echo "=$?"
 git apply ../outside; echo "=$?"; git apply --unsafe-paths ../outside; echo "=$?"; git apply ../dotgit; echo "=$?"; git apply ../beyond; echo "=$?"; git apply --index ../beyond; echo "=$?"; git apply ../quoted; rm ../x

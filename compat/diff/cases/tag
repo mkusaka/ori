@@ -28,8 +28,7 @@ cd repo; git tag -v --format='%(tag)' v1.0; git tag -v --format='%(foo)' v1.0
 cd repo; git tag -l -d; git tag -l -v x; git tag -l -a; git tag -l -f
 cd repo; git tag new; git cat-file -t new; git tag new; git tag -f new HEAD~1; git tag -f new HEAD~1; git tag -f new2
 cd repo; git tag -a new -m msg; git cat-file tag new
-cd repo; git tag new -m one -m 'two
-three' -m ''; git cat-file tag new
+cd repo; git tag new -m one -m "$(printf 'two\nthree')" -m ''; git cat-file tag new
 cd repo; git tag new -m ''; git cat-file tag new; git tag -a new2 -m '' --cleanup=verbatim; git cat-file tag new2
 cd repo; git tag new -F ../msg; git cat-file tag new
 cd repo; git tag new -F ../msg --cleanup=whitespace; git cat-file tag new
