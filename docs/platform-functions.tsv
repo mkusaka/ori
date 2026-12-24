@@ -1,0 +1,83 @@
+# Every system function that upstream replaces, compared with ori. "Active" is what the two reference builds do, taken from
+# GIT-CFLAGS, the objects linked from compat/ and the symbols that the binary imports, not from the names of the settings.
+# Darwin is macOS; Linux is Debian with glibc 2.41, whose own headers replace functions as well.
+# "read" in the last column means that the result comes from reading both sources, "test" that a test compares them.
+# Rust files are below crates/gitcore/src unless they start with another directory.
+# C function	replacement	active on	what it changes	place in ori	result
+opendir, readdir, closedir	compat/precompose_utf8.c (PRECOMPOSE_UNICODE)	Darwin	names in NFC with core.precomposeUnicode	dir.rs read_dir; see directory-loops.tsv	same: fixed before, with directory-loops.tsv; test
+argv of the commands	compat/precompose_utf8.c precompose_argv_prefix	Darwin	arguments in NFC	precompose_utf8.rs; git.rs, parse_options.rs, builtin/diff*.rs, builtin/submodule_helper.rs	fixed: the summary of submodule--helper did not convert the arguments of its diff; cannot be seen, as the option parser already did; read
+iconv	compat/precompose_utf8.c, utf8.c (ICONV_RESTART_RESET)	Darwin	a reset after an incomplete conversion is started again	utf8.rs	same; read
+open	compat/open.c git_open_with_retry (OPEN_RETURNS_EINTR)	Darwin	started again after EINTR	wrapper.rs open	fixed: ended with EINTR after a signal, for instance on a FIFO or a slow network file system; test
+open within fopen, freopen	not replaced	none	EINTR is returned; only xfopen and fopen_or_warn's callers retry	wrapper.rs open_once, fopen_read, fopen_write; mailinfo.rs, terminal.rs, daemon.rs, builtin/merge_file.rs, builtin/credential_cache_daemon.rs, githttp/src/http.rs	same, now that open() differs from it; test
+open of /dev/tty	compat/terminal.c uses open and fopen	both	the retry applies to save_term() only	terminal.rs	fixed: called the system directly; read
+fopen	compat/fopen.c git_fopen (FREAD_READS_DIRECTORIES)	both	EISDIR for a directory that is opened for reading	wrapper.rs fopen_read	same; read
+open with O_CLOEXEC	git-compat-util.h git_open	both	descriptors of objects and packs are not inherited	object_file.rs, packfile.rs, midx.rs, commit_graph.rs and others	same; read
+open and read by strbuf_read_file	strbuf.c, wrapper.c	both	xread: at most 8 MiB, EINTR and EAGAIN	diffcore_order.rs	fixed: used std::fs::read; cannot be seen except for the size of the reads; read
+open and read_in_full	wrapper.c	both	as above	combine_diff.rs read_working_tree_file	fixed: used std::fs::File; cannot be seen except for the size of the reads; read
+read, write, pread, writev	wrapper.c xread, xwrite, xpread, xwritev (MAX_IO_SIZE)	both	at most 8 MiB at once; again after EINTR; poll after EAGAIN	wrapper.rs	same; read
+read, write without the wrappers	not replaced	none	as the callers in C do	trace2/tr2_dst.rs, daemon.rs, run_command.rs, terminal.rs	same; read
+time	git-compat-util.h git_time (gettimeofday)	both	time() of glibc reads a clock that is up to a tick behind	date.rs time_now, builtin/log/format_patch.rs gen_message_id	fixed: the time could be a second too early on Linux; the test can only fail there. The difference between the clocks was measured in the reference system
+time by std::time::SystemTime	the same clock as gettimeofday	both	none	trace.rs, rerere.rs, credential.rs, commit_graph.rs	same; read
+clock_gettime	trace.c (HAVE_CLOCK_GETTIME)	Linux	getnanotime() is monotonic; Darwin uses gettimeofday	trace.rs	same; read
+rmdir	symlinks.c lstat_cache_aware_rmdir	both	drops the cached directory	wrapper.rs rmdir	same; the signal handler of tempfile.rs calls the system directly, where the process ends; read
+regcomp	compat/regcomp_enhanced.c (USE_ENHANCED_BASIC_REGULAR_EXPRESSIONS)	Darwin	REG_ENHANCED for basic expressions	regex.rs	same, no other caller; read
+memmem	compat/memmem.c (NO_MEMMEM)	Darwin	none, apart from speed	searches in slices	same; read
+strchrnul	compat/posix.h gitstrchrnul	Darwin	none	searches in slices	same; read
+strlcpy	compat/strlcpy.c (NO_STRLCPY)	Linux	none	not used; the places where C truncates were read	same; read
+qsort_s	compat/qsort_s.c	both	stable, unlike some libraries	sort_by and sort_by_key, which are stable	same; read
+STABLE_QSORT	git_stable_qsort	both	stable	shortlog.rs, string_list.rs, ref_filter.rs, diffcore_rename.rs, merge_ort.rs, pack_write.rs and others	same; read
+qsort	not replaced (INTERNAL_QSORT)	none	the order of equal elements is that of the C library: glibc keeps it, Darwin does not	see iteration-order.tsv	different on Darwin with equal elements; known, see known-differences.md
+strtol, strtoul, strtoimax, strtoumax with base 0	stdlib.h of glibc: __isoc23_strtol and the like	Linux	numbers such as 0b11 are binary	parse.rs scan_digits; daemon.rs parse_port	fixed: ori refused them in configuration, options and the protocol; the test can only fail on Linux. The function was compared with that of glibc in the reference system
+strtol with base 0	not replaced	none	0x10 and 010 are hexadecimal and octal	builtin/fetch_pack.rs --depth	fixed: read as decimal numbers, so that --depth=0x2 fetched everything; test
+strtol, strtoumax with base 10 and 16, sscanf, fscanf	as above	Linux	none for these bases	cstdlib.rs, githttp/src/http.rs, reftable/system.rs	same; read
+fscanf with a width of HOST_NAME_MAX	git-compat-util.h: 256 if the system has none	Darwin	64 on Linux, 256 on Darwin	builtin/gc.rs scan_pidfile	fixed: 256 on Linux as well, visible for the name of a longer host in gc.pid; the test can only fail there
+gethostname	wrapper.c xgethostname	both	ends with NUL	wrapper.rs	same; read
+isspace, isdigit, tolower and the like	sane-ctype.h	both	independent of the locale; no vertical tab and form feed	ctype.rs	same; read
+strcasecmp, strncasecmp	not replaced	none	depend on the locale on Darwin	strbuf.rs, promisor_remote.rs and others	different on Darwin in a UTF-8 locale, where the bytes C0 to DE equal E0 to FE: the order of for-each-ref --ignore-case; test by hand, not fixed here
+exit	git-compat-util.h common_exit	both	status modulo 256, trace2, flush of the standard output	stdio.rs exit	same; read
+atexit	compat/posix.h git_atexit (NO_PTHREADS)	none	-	-	not active
+stat, fstat, lstat	st_mtimespec instead of st_mtim (USE_ST_TIMESPEC)	Darwin	the name of the field	statinfo.rs	same; read
+st_blocks	git-compat-util.h on_disk_bytes	both	512 bytes each	builtin/count_objects.rs and others	same; read
+fsync	wrapper.c git_fsync, config.mak.uname FSYNC_METHOD	both	fsync() on Darwin for writeout-only, F_FULLFSYNC for fsync; sync_file_range() on Linux; EINTR	wrapper.rs	same; read
+mkdir, chmod with S_ISGID	FORCE_DIR_SET_GID	both	set-group-ID directories in shared repositories	path.rs	same; read
+getdelim	strbuf.c strbuf_getwholeline (HAVE_GETDELIM)	both	errors and EOF	strbuf.rs, stdio.rs	same; read
+arc4random_buf, getrandom	wrapper.c csprng_bytes	both	the source of random bytes	wrapper.rs getentropy	same; both read from the kernel; read
+sysctl, sysinfo, sysconf	thread-utils.c, builtin/gc.c	both	number of processors, memory	thread_utils.rs, odb/source_files.rs	same; read
+getpwuid, getpwnam	not replaced	none	-	path.rs, ident.rs	same; read
+_PATH_DEFPATH	exec-cmd.c (HAVE_PATHS_H)	Linux	the default of PATH if it is not set	exec_cmd.rs	same; read
+alloca	git-compat-util.h (HAVE_ALLOCA_H)	Linux	none	-	no effect
+getc_unlocked	not replaced	none	none	stdio.rs	no effect
+fcntl O_NONBLOCK	compat/nonblock.c	both	none	run_command.rs	same; read
+the terminal	compat/terminal.c (HAVE_DEV_TTY)	both	prompts on /dev/tty	terminal.rs	same, apart from open above; read
+names of the parent processes	compat/darwin/procinfo.c, compat/linux/procinfo.c	both	sysctl, or /proc/<pid>/stat	procinfo.rs	same; std::fs::File reads the file on Linux; read
+file system monitor	compat/fsmonitor	both	FSEvents, inotify	fsmonitor_*.rs	same; std::fs::read reads /proc/mounts on Linux; read
+simple IPC	compat/simple-ipc	both	none	simple_ipc.rs	same; read
+obstack	compat/obstack.c	both	none	-	no effect
+socket, connect	trace2/tr2_dst.c, not replaced	none	children inherit the descriptor	trace2/tr2_dst.rs try_uds_connect	fixed: std::os::unix::net set FD_CLOEXEC, so that the listener saw the end before the children had ended; test
+socket, connect elsewhere	not replaced	none	-	unix_socket.rs, connect.rs, daemon.rs	same; read
+cd and pwd of the shell	git-sh-setup.sh git_dir_init	both	symbolic links stay; $PWD is used	merge_programs.rs sh_absolute_dir, builtin/submodule.rs	fixed: std::fs::canonicalize resolved the links in the $GIT_DIR that filters and hooks see in the merge programs; test
+getcwd	not replaced	none	-	std::env::current_dir in wrapper.rs	same; read
+getenv, setenv	not replaced (NO_SETENV)	none	-	std::env::var_os; libc::setenv in wrapper.rs	same; read
+fork, exec, waitpid	not replaced	none	EINTR of waitpid	run_command.rs; std::process::Command is not used	same; read
+gettext	the library libintl	both	the catalogues are read by ori itself	gettext.rs with std::fs::read	same; read
+functions of banned.h	banned.h	both	the compiler refuses them	-	no effect
+assert, va_copy, ntohl and the like	git-compat-util.h, compat/bswap.h	both	none	-	no effect
+mkdir with a slash at the end	compat/mkdir.c (MKDIR_WO_TRAILING_SLASH)	none	-	-	not active
+access	compat/access.c (NEED_ACCESS_ROOT_HANDLER)	none	-	-	not active
+fileno	compat/fileno.c (FILENO_IS_A_MACRO)	none	-	-	not active
+snprintf, vsnprintf	compat/snprintf.c (SNPRINTF_RETURNS_BOGUS)	none	-	-	not active
+stat with other modes	compat/stat.c (NEEDS_MODE_TRANSLATION)	none	-	-	not active
+pread	compat/pread.c (NO_PREAD)	none	-	-	not active
+writev	compat/writev.c (NO_WRITEV)	none	-	-	not active
+mmap, munmap	compat/mmap.c (NO_MMAP)	none	-	-	not active
+setitimer	compat/posix.h (NO_SETITIMER)	none	-	-	not active
+basename, dirname	compat/basename.c (NO_LIBGEN_H)	none	the versions of the system differ between Darwin and Linux	-	not active
+setenv, unsetenv	compat/setenv.c, compat/unsetenv.c	none	-	-	not active
+mkdtemp	git-compat-util.h (NO_MKDTEMP)	none	-	-	not active
+strcasestr	compat/strcasestr.c (NO_STRCASESTR)	none	-	-	not active
+strtoumax, strtoimax	compat/strtoumax.c, compat/strtoimax.c	none	-	-	not active
+hstrerror, inet_pton, inet_ntop	compat/hstrerror.c, inet_pton.c, inet_ntop.c	none	-	-	not active
+strdup	compat/strdup.c (OVERRIDE_STRDUP)	none	-	-	not active
+getpagesize	compat/posix.h (NO_GETPAGESIZE)	none	-	-	not active
+flockfile, funlockfile	compat/posix.h	none	-	-	not active
+poll	compat/poll (NO_POLL)	none	-	-	not active

@@ -164,6 +164,12 @@ directory open, unless C itself collects the names first. Use
 `crate::dir::read_dir()`, which returns the names as C sees them.
 `docs/directory-loops.tsv` lists the loops.
 
+Upstream replaces functions of the system with macros and with the files of
+`compat/`, and not the same ones on macOS and Linux. Call the functions of
+`wrapper.rs` and the like instead of `libc` and of `std::fs`, `std::net` and
+`std::process`, which differ in their retries, limits, flags and errors.
+`docs/platform-functions.tsv` lists the functions.
+
 ## Unported behaviour
 
 Code paths that are not ported yet must `die!("not ported: ...")`. Never
