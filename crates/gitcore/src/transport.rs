@@ -357,6 +357,7 @@ impl Transport {
     /// `transport_get()`: a transport suitable for the URL, by default the first
     /// one of the remote.
     pub fn new(remote: RemoteRef, url: Option<&[u8]>) -> Transport {
+        let progress = stderr_is_tty();
         let url = url.map_or_else(|| remote.url.borrow()[0].clone(), <[u8]>::to_vec);
         let scheme_len = url.iter().enumerate().take_while(|(i, c)| is_urlschemechar(*i == 0, **c)).count();
         let explicit = url[scheme_len..].starts_with(b"::").then(|| url[..scheme_len].to_vec());
@@ -396,7 +397,7 @@ impl Transport {
             server_options: None,
             pack_lockfiles: StringList::new(),
             verbose: 0,
-            progress: stderr_is_tty(),
+            progress,
             family: TransportFamily::All,
             hash_algo: HashAlgo::Sha1,
         };
