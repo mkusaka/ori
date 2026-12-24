@@ -498,7 +498,7 @@ wrapper.rs xmallocz_gently	|err| err.error()	same	damaged_errors: Worktrees and 
 # 3. Comparisons with a code that a lower layer may have passed on, and failures that C ignores
 # C	what C does	Rust	result	cases
 builtin/remote.c mv	compares with REF_TRANSACTION_ERROR_NAME_CONFLICT (-2), which REFTABLE_IO_ERROR is too	builtin/remote.rs prepare_ref_renames	corrected (fedee47): gives the advice about conflicts for an I/O error of the reftables	damaged_errors: Reftables
-refs.c refs_update_symref_extended	compares with REF_TRANSACTION_ERROR_CREATE_EXISTS (-3), which REFTABLE_FORMAT_ERROR is too	refs.rs update_symref_extended	corrected (fedee47): takes a corrupt file for a reference that exists	-: only "git fetch" asks for it, which has prepared a transaction before and ended with 253 for the same error (damaged_errors: Reftables)
+refs.c refs_update_symref_extended	compares with REF_TRANSACTION_ERROR_CREATE_EXISTS (-3), which REFTABLE_FORMAT_ERROR is too	refs.rs update_symref_extended	corrected (fedee47): takes a corrupt file for a reference that exists	read only, not reached: only "git fetch" asks for it, which has prepared a transaction before and ended with 253 for the same error (damaged_errors: Reftables)
 refs/reftable-backend.c prepare_single_update	replaces every error of the library by REF_TRANSACTION_ERROR_GENERIC	refs/reftable_backend.rs prepare_single_update	corrected (1882972)	damaged_errors: Reftables
 apply.c try_threeway	ignores odb_write_object() (three places) and dies in the merge	apply/check.rs try_threeway	corrected (c063b16)	damaged_errors: Objects that cannot be written
 builtin/mktree.c write_tree	ignores odb_write_object() and prints the name	builtin/mktree.rs write_tree	same	damaged_errors: Objects that cannot be written

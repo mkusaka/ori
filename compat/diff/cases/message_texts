@@ -6,8 +6,8 @@ for c in create update delete verify; do printf "$c refs/heads/x" | git update-r
 for c in symref-create symref-update symref-delete symref-verify; do printf "$c refs/heads/s\n" | git update-ref --no-deref --stdin; printf "$c refs/heads/s refs/heads/main x y z\n" | git update-ref --no-deref --stdin; printf "$c refs/heads/s refs/heads/main ref refs/heads/a x\n" | git update-ref --no-deref --stdin; done
 git branch --track new origin/none; git branch --set-upstream-to origin/none; git branch --set-upstream-to none
 git config --add remote.a.url a; git config --add remote.a.fetch refs/heads/x:refs/heads/z; git config --add remote.b.url b; git config --add remote.b.fetch refs/heads/y:refs/heads/z; git update-ref refs/heads/z main; git branch --track new z
-git fast-import --import-marks=marks </dev/null 2>&1 | head -1; rm -f .git/fast_import_crash_* .git/objects/pack/tmp_*; git fast-export --import-marks=marks main
-echo :1 x >marks; git fast-import --import-marks=marks </dev/null 2>&1 | head -1; rm -f .git/fast_import_crash_* .git/objects/pack/tmp_*; git fast-export --import-marks=marks main
+git fast-import --import-marks=marks </dev/null 2>&1 | sed -n 1p; rm -f .git/fast_import_crash_* .git/objects/pack/tmp_*; git fast-export --import-marks=marks main
+echo :1 x >marks; git fast-import --import-marks=marks </dev/null 2>&1 | sed -n 1p; rm -f .git/fast_import_crash_* .git/objects/pack/tmp_*; git fast-export --import-marks=marks main
 git refs exists refs/heads/none; git refs exists refs/heads/main; git show-ref --exists refs/heads/none
 echo x >.git/refs/heads/main.lock; git history reword main~1 </dev/null; GIT_EDITOR='echo new >' git history reword main~1; GIT_EDITOR='echo new >' git history reword main
 echo x >.git/refs/heads/main.lock; git update-ref refs/heads/main other; git update-ref -d refs/heads/main; git commit --allow-empty -m x; git branch -m main x; git branch -c main x; git branch -m other main/x
