@@ -98,17 +98,22 @@ def rewritten(git, _):
 
 
 def reused(git, _):
-    """t0021.16, git commit -m one: the numbers of its summary. `big` is one line in the index and 128 KiB of binary data
-    in the working tree. As its filter is gone, it is read from there, unless its size in the index is 0, see big."""
-    for name, ns in ("index and file in the same second, index later", 900_000_000), ("index in the next second", 10 ** 9):
-        t = Trash(git)
-        t.sh("git init -q; test-tool genrandom foo 131073 >big; echo 'big filter=f' >.gitattributes; git config filter.f.clean 'echo xyzzy'")
+    """t0021.16, git commit -m one: the numbers of its summary. Three files had a filter that is gone: `big` is one line in the index and
+    128 KiB of binary data in the working tree, `30MB` nothing and 30 lines, `empty-in-repo` nothing and one. git reads each from the
+    working tree, unless its size in the index is 0, see big. All combinations of an index in the second of the file or in the next."""
+    files = {"big": ("test-tool genrandom foo 131073", "echo xyzzy"), "30MB": ("for i in $(seq 30); do printf '%1048576d\\n' $i; done", "cat >/dev/null"),
+             "empty-in-repo": ("echo dead data walking", "cat >/dev/null")}
+    for later in range(8):
+        t, sizes = Trash(git), []
+        t.sh("git init -q")
         s = (int(time.time()) - 5) * 10 ** 9
-        os.utime(t.path / "big", ns=(s + 5 * 10 ** 8,) * 2)
-        t.sh("git add big; rm .gitattributes")
-        os.utime(t.path / ".git/index", ns=(s + ns,) * 2)
+        for n, (file, (make, clean)) in enumerate(files.items()):
+            t.sh(f"({make}) >{file}; echo '{file} filter=f' >.gitattributes; git config filter.f.clean '{clean}'")
+            os.utime(t.path / file, ns=(s + n * 10 ** 9 + 5 * 10 ** 8,) * 2)
+            t.sh(f"git add {file}; rm .gitattributes; git config --unset filter.f.clean")
+            os.utime(t.path / ".git/index", ns=(s + (n + (later >> n & 1)) * 10 ** 9 + 6 * 10 ** 8,) * 2)
         t.sh("echo x >x; git add x")
-        print(f"  {name}: size {t.size('big')}, {t.sh('git commit -m one').splitlines()[2].strip()}")
+        print("  " + ", ".join(f"{file} {t.size(file)}" for file in files) + f": {t.sh('git commit -m one').splitlines()[2].strip()}")
 
 
 def between(git, _):
@@ -593,7 +598,41 @@ def counted(t, times, script, status):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, fetch_error, push_options, early_ends, pack_times, unreachable_times, split_racy, nested_clone, index_objects)}
+def expired_copy(git, _):
+    """t6500.28, git gc --cruft --expire-to: writes one of the unreachable objects there if a second ended while the test made them.
+    want_cruft_object_mtime() looks for the time of an object with its position in the pack, but the times are in the order of the index."""
+    for later in range(1, 7):
+        t = Trash(git)
+        t.sh("""git init -q; n=1112912173
+            export GIT_AUTHOR_NAME="A U Thor" GIT_AUTHOR_EMAIL=author@example.com GIT_COMMITTER_NAME="C O Mitter" GIT_COMMITTER_EMAIL=committer@example.com
+            for i in base foo bar; do n=$((n + 60)); export GIT_AUTHOR_DATE="$n -0700" GIT_COMMITTER_DATE="$n -0700"; echo $i >$i.t; git add $i.t; git commit -q -m $i; done
+            git tag base HEAD^^; git reset -q HEAD^^; git reflog expire --expire=all --all; mkdir expired""")
+        made = t.sh("git rev-parse ORIG_HEAD^:foo.t ORIG_HEAD^^{tree} ORIG_HEAD^ ORIG_HEAD:bar.t ORIG_HEAD^{tree} ORIG_HEAD").split()
+        now = int(time.time()) - 10
+        for path in (t.path / ".git/objects").glob("??/*"):
+            name = path.parent.name + path.name
+            os.utime(path, (now + (name in made and made.index(name) >= later),) * 2)
+        t.sh("git gc -q --cruft --max-cruft-size=1M; git -c gc.maxCruftSize=2M gc -q --cruft; git -c gc.maxCruftSize=2M gc -q --cruft --max-cruft-size=3M")
+        t.sh('git gc -q --cruft --expire-to="$PWD/expired/pack"')
+        print(f"  the last {6 - later} of 6 a second later: " + (" ".join(p.name for p in sorted((t.path / "expired").iterdir())) or "nothing"))
+        for index in (t.path / "expired").glob("*.idx"):
+            print("    " + t.sh(f"git show-index <{index}").split()[1])
+
+
+def moved(git, _):
+    """t6423.71, the index entry `hello`: git mv changes the ctime of the file. As git compares whole seconds only, the index keeps the old
+    one if the file is moved in the second in which it was made."""
+    for name, pause in ("moved in the second in which it was made", 0), ("moved a second later", 1):
+        t = Trash(git)
+        time.sleep(1.05 - time.time() % 1)
+        t.sh("git init -q; mkdir tools; echo hello >tools/hello; git add tools/hello")
+        time.sleep(pause)
+        t.sh("git mv tools/hello hello")
+        seconds, ns = map(int, re.search(r"ctime: (\d+):(\d+)", t.sh("git ls-files --debug hello")).groups())
+        print(f"  {name}: the index has {'the' if (t.path / 'hello').stat().st_ctime_ns == seconds * 10 ** 9 + ns else 'an older'} ctime of the file")
+
+
+PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, fetch_error, push_options, early_ends, pack_times, unreachable_times, split_racy, nested_clone, index_objects, expired_copy, moved)}
 
 
 def main():
