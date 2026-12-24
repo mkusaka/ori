@@ -106,6 +106,33 @@ def states(directory):
     check("shows times of the run as <now>", one.returncode == 0 and "> <now> " in text and "1112354055" in text, text)
 
 
+def vanishing(directory):
+    """What a process in the background removes while the snapshot is taken is not there; what cannot be read is shown."""
+    for name in "gone", "kept", "secret":
+        Path(directory, name).write_text(name)
+    Path(directory, "link").symlink_to("kept")
+    Path(directory, "secret").chmod(0)
+    Path(directory, "closed").mkdir()
+    Path(directory, "closed/file").touch()
+    Path(directory, "closed").chmod(0o444)
+    s = snapshot.Snapshots(directory, snapshot.Store(Path(directory).with_name("store")), 0, GIT)
+    walk = s.walk
+
+    def walk_and_remove():
+        found = walk()
+        for name in "gone", "link":
+            assert name in found
+            Path(directory, name).unlink()
+        return found
+    s.walk = walk_and_remove
+    lines = s.take()[0]
+    check("leaves out what vanishes before it is read", set(lines) == {"kept", "secret", "closed/", "closed/file"} and lines["kept"].startswith("file "), str(lines))
+    if os.geteuid():
+        check("shows what cannot be read", lines["secret"].startswith("unreadable ") and lines["closed/file"] == "Permission denied", str(lines))
+    else:
+        print("skipped: root can read everything")
+
+
 def state_text(repo, path, script):
     repo.changes(script)
     return repo.snapshots.store.get(repo.snapshots.state[path].split()[1]).decode()
@@ -874,7 +901,7 @@ def servers(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, background, rules, classes, states, extensions, object_names, messages, layouts, reftables, observer, runs, forks, servers:
+        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, reftables, observer, runs, forks, servers:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)
