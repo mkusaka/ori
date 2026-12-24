@@ -20,6 +20,10 @@ runs show differences in other tests.
 Programs that a script leaves running are recorded by side and then ended: those that work in the
 directory of the run or have its name in their arguments.
 
+A run that reaches the limit of --timeout, ends without the plan of its tests or is not recorded completely, on one side or
+on both, makes the script "not run (cut short)", and nothing more is run for it. With --again such scripts are recorded once
+more; what was there is kept below <label>/cut, and is in the summary.
+
 A script of ../events.tsv in whose runs fseventsd started again is repeated by the rule in ../events.py, both sides with
 all their runs, if something is not explained or it failed. The start times are in events.json.
 
@@ -221,7 +225,7 @@ def run_one(script, prefix, lane, directory, out, timeout, clock="", tests=(), b
     number = len(re.findall(r"^(?:not )?ok \d+", (out / "tap").read_text(errors="replace"), re.M))
     if not recorder.failure and not timed_out and number and len(states) != number + 1:
         recorder.failure = f"{len(states)} states of {number} tests"
-    result = {"exit": status, "timeout": timed_out, "seconds": round(time.time() - start, 1), "failure": recorder.failure,
+    result = {"exit": status, "timeout": timed_out, "limit": timeout, "seconds": round(time.time() - start, 1), "failure": recorder.failure,
               "forced": sorted(tests), "left": left, "fseventsd": [watcher, events.started()]}
     (out / "result.json").write_text(json.dumps(result))
     return result
@@ -244,6 +248,14 @@ def alone(lane, script):
         yield directory
 
 
+def keep(out, kept):
+    """Moves the runs of a script below another directory of the label."""
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    if not (contents := kept.parents[1] / "contents").is_symlink():
+        contents.symlink_to("../contents")
+    out.rename(kept)
+
+
 def run_script(script, base, lane, timeout):
     with alone(lane, script) as directory:
         return run_attempts(script, base, lane, directory, timeout)
@@ -258,19 +270,19 @@ def run_attempts(script, base, lane, directory, timeout):
     def once():
         nonlocal number
         if number:
-            repeated.mkdir(parents=True, exist_ok=True)
-            if not (contents := repeated.parent / "contents").is_symlink():
-                contents.symlink_to("../contents")
-            out.rename(repeated / f"{out.name}.{number}")
+            keep(out, repeated / f"{out.name}.{number}")
         number += 1
         found = pairs(script, base, lane, directory, timeout)
         results = [json.loads(result.read_text()) for result in out.glob("*/result.json")]
         return found, any(d[-1] in compare.UNEXPLAINED for d in found) or any(r["exit"] or r["failure"] for r in results)
     runs, lost = events.attempts(once, script in events.watching("script"), lambda result: result[1], script)
     (out / "events.json").write_text(json.dumps({"fseventsd": [times for _, times in runs], "lost": lost}))
+    found = compare.differences(out) if lost else runs[-1][0][0]
+    if any(d[-1] == compare.CUT for d in found):
+        (out / "cut").touch()
     (out / "done").touch()
     failures, events.failures[:] = events.failures[:], []
-    return script, compare.differences(out) if lost else runs[-1][0][0], failures
+    return script, found, failures
 
 
 def pairs(script, base, lane, directory, timeout):
@@ -281,7 +293,10 @@ def pairs(script, base, lane, directory, timeout):
         for prefix in order:
             if not number or compare.is_open(compare.differences(out)):
                 run_one(script, base / "programs" / prefix, lane, directory, out / (prefix + number), timeout)
-        if not compare.is_open(compare.differences(out)):
+        found = compare.differences(out)
+        if any(d[-1] == compare.CUT for d in found):
+            return found
+        if not compare.is_open(found):
             break
     # Later than all files of these runs: git gc removes what is older than now.
     begin = int(time.time()) + 5 * timeout
@@ -309,6 +324,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--without", default="", help="programs that neither side shall have, separated by commas")
+    ap.add_argument("--again", action="store_true", help="also scripts that were cut short")
     ap.add_argument("--part", help="see parts.py")
     ap.add_argument("tests", nargs="*")
     a = ap.parse_args()
@@ -345,6 +361,10 @@ def main():
     if a.tests:
         first = {s: i for i, g in reversed(list(enumerate(a.tests))) for s in fnmatch.filter(scripts, g.rstrip("*") + "*")}
         scripts = sorted(first, key=lambda s: (first[s], s))
+    for out in [base / a.lane / s[:-3] for s in scripts] if a.again else ():
+        if (out / "cut").exists():
+            earlier = len(list((base / "cut" / a.lane).glob(f"{out.name}.*")))
+            keep(out, base / "cut" / a.lane / f"{out.name}.{earlier + 1}")
     scripts = [s for s in scripts if not (base / a.lane / s[:-3] / "done").exists()]
     with cf.ProcessPoolExecutor(a.jobs, initializer=end_with_parent) as pool:
         futures = [pool.submit(run_script, s, base, a.lane, a.timeout) for s in scripts]

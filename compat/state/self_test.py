@@ -457,7 +457,13 @@ def bitmaps(directory):
             data, missed, first = path.read_bytes(), [], normal(path.read_bytes())
             check(f"reads {path.suffix or path.name}, {name}", not re.search("WRONG|known", first) and (path.suffix != ".bitmap" or "pseudo-merge of" in first), first[:500])
             # The first four bytes are looked at before.
-            for bit in range(32, 8 * (len(data) - rawsz), 11 if path.suffix == ".bitmap" else 37):
+            bits = [*range(32, 8 * (len(data) - rawsz), 11 if path.suffix == ".bitmap" else 37)]
+            if path.suffix == ".bitmap":  # and all of the sizes and offsets at the end of the pseudo-merges
+                objects = len(s.owners[data[12:12 + rawsz]].bits)
+                end = len(data) - rawsz - 4 * objects - 16 * int.from_bytes(data[8:12], "big")
+                check(f"knows where the pseudo-merges end, {name}", int.from_bytes(data[end - 8:end], "big") < end and int.from_bytes(data[end - 24:end - 20], "big") == first.count("pseudo-merge of"))
+                bits += range(8 * (end - 24), 8 * end)
+            for bit in bits:
                 changed = bytearray(data[:-rawsz])
                 changed[bit // 8] ^= 1 << bit % 8
                 try:
@@ -573,8 +579,8 @@ def restarts(directory):
                 for side in "upstream", "ori":
                     (out := base / lane / script[:-3] / side).mkdir(parents=True)
                     (out / "result.json").write_text(json.dumps({"exit": int(failing and exits), "failure": None, "timeout": False}))
-                    (out / "states.jsonl").touch()
-                    (out / "tap").touch()
+                    (out / "states.jsonl").write_text('["done", 0, {}, [], {}]\n')
+                    (out / "tap").write_text("1..0 # SKIP x\n")
                     (out / "log.z").write_bytes(zlib.compress(b""))
                 (base / lane / script[:-3] / "number").write_text(str(done[-1]))
                 return [different] if failing and not exits else []
@@ -665,6 +671,19 @@ def runs(directory):
         # The clock of the records is not that of the seconds, but as fast.
         times = [time for _, kind, *_, time, _ in processes.records(log.read_bytes()) if kind == "S"]
         check(f"forces the clock ({clock})", len(times) == 3 and times[2] - times[1] > 5 * 10 ** 8, str(times))
+    statuses = 0, 1, 129, 141, 143, "signal 1", "signal 13", "signal 15", None
+    made = [processes.Process(1, ["git", "x"], observed=True, status=status) for status in statuses]
+    hidden = [(p.status, q.status) for p in made for q in made if p is not q and [d[0] for d in compare.compare_processes([p], [q], "")] != ["status"]]
+    check("no signal and no status counts as another one", hidden == [], str(hidden))
+    raised = [processes.Process(1, ["git", "x"], observed=True, signals=signals) for signals in ([], [13], [15], ["13 to another process"])]
+    hidden = [(p.signals, q.signals) for p in raised for q in raised if p is not q and [d[0] for d in compare.compare_processes([p], [q], "")] != ["signals"]]
+    check("no raised signal is left out", hidden == [], str(hidden))
+
+    def item(kind, pid, a=0, b=0, payload=b""):
+        return processes.HEAD.pack(0x5342534F, len(payload), ord(kind), pid, a, b, 1) + payload
+    start = item("S", 1, payload=b"/\0git\0x\0") + item("P", 1, 2, 0, b"/git\0git\0y\0") + item("S", 2, payload=b"/\0git\0y\0") + item("E", 2, 0)
+    ends = [processes.read(start + item("W", 1, 2, status), [])[0].children[0].status for status in (0, 1 << 8, 13)]
+    check("believes the parent, not the exit() before a signal or another status", ends == [0, 1, "signal 13"], str(ends))
     child = observe("cd r; git -c alias.x='!kill -9 $$' x")[0].children[0]
     check("sees the signal that ended a child", child.status == "signal 9", str(child))
 
@@ -993,9 +1012,9 @@ def rules(_):
     written = lambda size: entry("ec932cccb47c0e03981d9c1c58aba68b439a0f10", "test.t", "file-ctime-mtime", size)
     for script, kind, where, x, y, others in [
         ("t0021-x", "state", "repo/bug.log", bug * 2, bug, [([*bug, "IN: clean b 57 [OK] -- OUT: 57 . [OK]"],), (bug[:-1],), ([*bug, "x"],), ("where", "repo-cloned/bug.log"), ("t0022-x",)]),
-        ("t0021-x", "started", f"git commit -m test commit > sh -c {' '.join([delay] * 2)}", ["started"], ["-"],
+        ("t0021-x:28", "started", f"git commit -m test commit > sh -c {' '.join([delay] * 2)}", ["started"], ["-"],
          [("where", f"git clone repo repo-cloned > sh -c {' '.join([delay] * 2)}"), ("where", "git commit -m test commit > git gc")]),
-        ("t0021-x", "signals", "git commit -m test commit", ["['15 to another process']"], ["[]"], [(["['9 to another process']"],), (["['11']"],), ("where", "git commit -m x")]),
+        ("t0021-x:30", "signals", "git commit -m test commit", ["['15 to another process']"], ["[]"], [("t0021-x:31",), ("t0021-x:3",), (["['9 to another process']"],), (["['11']"],), ("where", "git commit -m x")]),
         ("t0021-x", "state", ".git/index", [entry("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "empty-in-repo", "file", 18)], [entry("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "empty-in-repo", "file", 0)],
          [([entry("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "empty-in-repo", "file", 17)],), ([entry("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "empty-in-worktree", "file", 18)],)]),
         ("t1092-x", "state", "trace2.txt", ["{}", *event, "{}"], ["{}", "{}"],
@@ -1071,9 +1090,10 @@ def rules(_):
         ("t5551-x", "state", "trace", answer("abcdef"), answer("abcdef", 6), [(answer("abcdeg", 6),), (answer("abcdef", length=7),), (answer("abcdef", 6, more="x"),)]),
     ]:
         def explained(script, where, y):
-            known = [r for r in every if fnmatch.fnmatch(script, r[0]) and not r[1].startswith("*")]
+            script, _, test = script.partition(":")
+            known = [r for r in every if fnmatch.fnmatch(script, r[0].partition(":")[0]) and not r[1].startswith("*")]
             known = [[*r[:4], r[4].removesuffix(" threads"), r[5]] for r in known]
-            return compare.by_rules(compare.about(known, kind, where), x, y, lambda *_: True)[1]
+            return compare.by_rules(compare.about(known, kind, where, test), x, y, lambda *_: True)[1]
         found = [explained(script, where, y)] + [
             explained(script, other[1], y) if other[0] == "where" else explained(script, where, *other) if isinstance(other[0], list) else explained(*other, where, y)
             for other in others]
@@ -1089,9 +1109,9 @@ def classes(directory):
             run.mkdir(parents=True)
             (run / "result.json").write_text('{"forced": [1]}' if "ck" in name else "{}")
             tests = [v if isinstance(v, dict) else {"file": v} for v in (value if isinstance(value, list) else [value])]
-            (run / "states.jsonl").write_text("".join(json.dumps([str(i), 0, v, [], {}]) + "\n" for i, v in enumerate(tests, 1)))
+            (run / "states.jsonl").write_text("".join(json.dumps([str(i), 0, v, [], {}]) + "\n" for i, v in enumerate(tests, 1)) + json.dumps(["done", 0, {}, [], {}]) + "\n")
             (run / "log.z").write_bytes(zlib.compress(b""))
-            (run / "tap").write_text("".join(f"ok {i}\n" for i, _ in enumerate(tests, 1)))
+            (run / "tap").write_text("".join(f"ok {i}\n" for i, _ in enumerate(tests, 1)) + f"1..{len(tests)}\n")
         return [d[-1] for d in compare.differences(out)]
     rule = ["*", "state", "file", r".* t\tstat .*", "proven", ""]
     entry = "1 0 {}\tstat {} size {} valid 0"
@@ -1184,6 +1204,9 @@ def classes(directory):
         (twin / "lane/script/done").touch()
         found = classified(out, upstream=a, ori=b, **(dict(upstream_2=a, ori_2=a) if wanted == "not repeated" else {}))
         check(f"beside a stable sort: gives {ori, other, beside} the class {wanted!r}", found == [wanted], str(found))
+        if wanted == "stable sort":
+            (twin / "lane/script/ori/result.json").write_text('{"timeout": true}')
+            check("beside a stable sort that was cut short: open", [d[-1] for d in compare.differences(out)] == [""])
 
 
 def split(directory):
@@ -1236,13 +1259,51 @@ def split(directory):
     check("a script does not run twice at the same time, others do", order == [1, 2], str(order))
 
 
-def forks(directory):
-    for name, tap, log in ("a", b"ok 1", b""), ("b", b"sh: fork: Resource temporarily unavailable", b""), ("c", b"", b"x: Resource temporarily unavailable"):
-        run = Path(directory, name)
-        run.mkdir()
-        (run / "tap").write_bytes(tap)
-        (run / "log.z").write_bytes(zlib.compress(log))
-    check("finds runs without processes", compare.failed_forks(Path(directory)) == ["b", "c"])
+def cut(directory):
+    """A run that did not come to its end is never equal, also if both sides stop at the same place."""
+    whole = dict(result={"exit": 0, "timeout": False, "failure": None}, states=["1", "2", "done"], tap="ok 1\nnot ok 2 - x # TODO known breakage\n1..2\n", log=b"")
+    ends = {
+        "all is there": {}, "skipped": dict(states=["done"], tap="1..0 # SKIP x\n"),
+        "cut off after 9 seconds, in the test after 1": dict(result={"exit": -1, "timeout": True, "limit": 9}, states=["1"], tap="ok 1\n"),
+        "cut off after 9 seconds, in the test after 0": dict(result={"exit": -1, "timeout": True, "limit": 9}, states=[], tap=""),
+        "cut off after 9 seconds, in the test after done": dict(result={"exit": -1, "timeout": True, "limit": 9}),
+        "after test 1: x": dict(result={"exit": 0, "timeout": False, "failure": "after test 1: x"}),
+        "no process could be started": dict(tap="sh: fork: Resource temporarily unavailable\n1..0 # SKIP x\n", states=["done"]),
+        "ended early, exit status 1: 0 tests, planned unknown, last state none": dict(result={"exit": 1}, states=[], tap="FATAL: x\n"),
+        "ended early, exit status 1: 1 tests, planned unknown, last state 1": dict(result={"exit": 1}, states=["1"], tap="ok 1\n"),
+        "ended early, exit status 0: 1 tests, planned 2, last state done": dict(states=["1", "done"], tap="ok 1\n1..2\n"),
+        "ended early, exit status 0: 2 tests, planned 2, last state 2": dict(states=["1", "2"]),
+        "ended early, exit status 0: 2 tests, planned 2, last state done": dict(states=["1", "done"]),
+        "ended early, exit status 0: 0 tests, planned unknown, last state done": dict(states=["done"], tap="1..0\t\n"),
+    }
+
+    def write(out, end, value="x"):
+        out.mkdir(parents=True)
+        (out / "result.json").write_text(json.dumps(end["result"]))
+        (out / "states.jsonl").write_text("".join(json.dumps([test, 0, {"file": value} if test == "1" else {}, [], {}]) + "\n" for test in end["states"]))
+        (out / "tap").write_text(end["tap"])
+        (out / "log.z").write_bytes(zlib.compress(end["log"]))
+    for wanted, other in ends.items():
+        out, end = Path(tempfile.mkdtemp(dir=directory)) / "lane/script", {**whole, **other}
+        for side in "upstream", "ori":
+            write(out / side, end)
+        found, right = compare.differences(out), wanted in ("all is there", "skipped")
+        check(f"both sides: {wanted}", found == ([] if right else [("run", "end", side, wanted, "-", compare.CUT) for side in ("ori", "upstream")])
+              and any(d[-1] in compare.UNEXPLAINED for d in found) != right and (compare.count(found) == "equal") == right, str(found))
+    check("finds in the output of a program that it could start no process", compare.cut_short(**{**whole, "log": b"x: Resource temporarily unavailable"}) == "no process could be started")
+    short = {**whole, **ends["cut off after 9 seconds, in the test after 0"]}
+    for side in "upstream", "ori":
+        for later in "-2", "-same":
+            out = Path(tempfile.mkdtemp(dir=directory)) / "lane/script"
+            for name, value in ("upstream", "x"), ("ori", "y"):
+                write(out / name, whole, value)
+                write(out / (name + later), short if name == side else whole)
+            found = compare.differences(out)
+            check(f"a cut {side}{later} is open and does not explain a difference", sorted(d[-1] for d in found) == ["", compare.CUT], str(found))
+    out = Path(tempfile.mkdtemp(dir=directory)) / "lane/script"
+    write(out / "upstream", whole)
+    write(out / "ori", {**whole, "result": {"exit": 1}})
+    check("another exit status of the script is a difference", compare.differences(out) == [("exit", "end", "", 0, 1, "")], str(compare.differences(out)))
 
 
 def servers(directory):
@@ -1265,7 +1326,7 @@ def servers(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, bitmaps, formats, restarts, refused, marks, reftables, observer, runs, split, forks, servers:
+        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, bitmaps, formats, restarts, refused, marks, reftables, observer, runs, split, cut, servers:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)

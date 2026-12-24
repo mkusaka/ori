@@ -1,6 +1,6 @@
 # Differences between upstream and ori that were examined.
 # script	system	kind	where	lines	class	reason
-# script is a glob. system is darwin, linux or both: where the difference and its proof were seen. kind is a regular expression, or * for all with text; where is a regular
+# script is a glob, with ":" and numbers of tests behind it if the proof is only about these. system is darwin, linux or both: where the difference and its proof were seen. kind is a regular expression, or * for all with text; where is a regular
 # expression for the whole command or path. lines is one for whole lines: the rule applies if
 # the rest is equal. "*" applies to everything, "order" if both have the same lines,
 # "each <regular expression>" if they differ only in such lines, which both have in the same places,
@@ -38,8 +38,8 @@ t0021-*	darwin	state	\.git/index	100644 ec932cccb47c0e03981d9c1c58aba68b439a0f10
 t0021-*	darwin	state	\.git/index	each 100644 (1b76360d2432b69f970d2ce5cd6f0772e85f8f22 0 name  with 'sq' and \$x\tstat file size (0|46)|351f4ba825db77a6a48f03bd3652b8660539c8d9 0 test\.i\tstat file size (0|100)) valid 0 extended 0 flags 0000 length \d+	proven	proofs.py between: size 0 for those of a checkout that were written in the second of the index
 t0021-*	darwin	state	\.git/index	100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0 empty-in-repo\tstat file size (0|18) valid 0 extended 0 flags 0000 length 13	proven	proofs.py big: size 0 if the index was written in the second of the file
 t0021-*	darwin	state	repo/bug\.log	distinct but (?!)	proven	proofs.py filtered: git commit runs the filter again for a file with the second of the index
-t0021-*	darwin	started	git commit -m test commit > sh -c test-tool rot13-filter --log=bug\.log clean smudge delay test-tool rot13-filter --log=bug\.log clean smudge delay	*	proven	proofs.py filtered: git commit runs the filter again for a file with the second of the index
-t0021-*	darwin	signals	git commit -m test commit	\[('15 to another process')?\]	proven	proofs.py filtered: git commit runs the filter again for a file with the second of the index
+t0021-*:28,29,30	darwin	started	git commit -m test commit > sh -c test-tool rot13-filter --log=bug\.log clean smudge delay test-tool rot13-filter --log=bug\.log clean smudge delay	*	proven	proofs.py filtered: git commit runs the filter again for a file with the second of the index
+t0021-*:28,29,30	darwin	signals	git commit -m test commit	\[('15 to another process')?\]	proven	proofs.py filtered: git commit runs the filter again for a file with the second of the index
 t0021-*	darwin	started	git add expanded-keywords expanded-keywords-crlf > rot13\.sh	*	proven	proofs.py rewritten: the filter runs to find that out
 t0021-*	linux	stdout	git commit -m one	each  9 files changed, [89] insertions\(\+\)	proven	proofs.py reused: big counts as one line, or as binary if its size in the index is not 0
 t0411-*	darwin	state	err	order	proven	proofs.py orders: two processes write to it

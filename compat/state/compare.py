@@ -18,6 +18,21 @@ from patterns import accepting
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
 
 
+def cut_short(result, states, tap, log):
+    """Why a run did not come to its end or was not recorded completely, or "". Both sides can stop at the same place, and
+    what is there is equal then."""
+    number, plan = len(re.findall(r"^(?:not )?ok \d+", tap, re.M)), re.findall(r"^1\.\.(\d+)(?=$| # SKIP)", tap, re.M)
+    if result.get("timeout"):
+        return f"cut off after {result.get('limit', 'an unknown number of')} seconds, in the test after {states[-1] if states else 0}"
+    if result.get("failure"):
+        return result["failure"]
+    if b"Resource temporarily unavailable" in log or "Resource temporarily unavailable" in tap:
+        return "no process could be started"
+    if states[-1:] != ["done"] or plan[-1:] != [str(number)] or len(states) != number + 1:
+        return f"ended early, exit status {result.get('exit')}: {number} tests, planned {plan[-1] if plan else 'unknown'}, last state {states[-1] if states else 'none'}"
+    return ""
+
+
 class Run:
     def __init__(self, directory, store):
         self.result = json.loads((directory / "result.json").read_text())
@@ -25,6 +40,7 @@ class Run:
         log = zlib.decompress((directory / "log.z").read_bytes())
         self.processes = processes.read(log, [size for _, size, *_ in self.states])
         self.tap = (directory / "tap").read_text(errors="surrogateescape").splitlines()
+        self.cut = cut_short(self.result, [state[0] for state in self.states], "\n".join(self.tap), log)
         self.names = snapshot.Names()
         for _, _, _, _, names, *_ in self.states:
             self.names.add(names)
@@ -143,6 +159,8 @@ def compare_states(a, b):
             yield "left", "end", command, x, y
     if len(a.states) != len(b.states):
         yield "state", "end", "", f"{len(a.states)} tests", f"{len(b.states)} tests"
+    if a.result.get("exit") != b.result.get("exit"):
+        yield "exit", "end", "", a.result.get("exit"), b.result.get("exit")
 
 
 TEMPORARY = re.compile(r"(?<=/\.tmp-)\d+(?=-pack)|(?<=^--keep=fetch-pack )\d+(?= on )|(?<=^--keep=receive-pack )\d+(?= on )"
@@ -424,8 +442,8 @@ def changes(a, b):
     return (a - b) + (b - a)
 
 
-def about(rules, kind, where):
-    return [r for r in rules if (re.fullmatch(r[1], kind) if r[1] != "*" else kind in WITH_TEXT) and re.fullmatch(r[2], plain(where), re.S)]
+def about(rules, kind, where, test=""):
+    return [r for r in rules if (":" not in r[0] or test in r[0].partition(":")[2].split(",")) and (re.fullmatch(r[1], kind) if r[1] != "*" else kind in WITH_TEXT) and re.fullmatch(r[2], plain(where), re.S)]
 
 
 def by_rules(rules, a, b, raced=None):
@@ -673,12 +691,15 @@ def differences(out):
       not repeated      another pair does not have the difference, or it is one in marks of racy entries
                         without that proof; the cause is not known
       unclear           another run of upstream differs there in another way
-      not run (...)     the last of the repeated runs of a script in ../events.tsv met a new start of fseventsd, too
+      not run (...)     the last of the repeated runs of a script in ../events.tsv met a new start of fseventsd, too, or
+                        a run of either side was cut short, see cut_short(); later ones of these say nothing about others
     or empty, if it was in all pairs or in one with the same forced clock. An object counts as the same under another
     name if only times and object names in it differ.
     What differs only in these is judged by them alone."""
     store = snapshot.Store(out.parents[1] / "contents")
     runs = {d.name: Run(d, store) for d in out.iterdir() if (d / "result.json").exists()}
+    cut = [("run", "end", n, run.cut, "-", CUT) for n, run in sorted(runs.items()) if run.cut]
+    runs = {n: run for n, run in runs.items() if not run.cut or n in ("upstream", "ori")}
     pairs = [(n, runs["upstream" + n], runs["ori" + n]) for n in (*PAIRS, *CLOCK, *SAME) if "upstream" + n in runs and "ori" + n in runs]
     upstream_runs = [r for n, r in runs.items() if n.startswith("upstream")]
 
@@ -688,7 +709,7 @@ def differences(out):
     keys = {n: {key for key, *_ in these} for n, these in all_pairs.items()}
     all_shapes = {n: {shape(d, store) for d in these} for n, these in all_pairs.items()}
     all_renamed = {n: {renamed(d, these, store) for d in these} for n, these in all_pairs.items()}
-    rules = [r for r in examined() if fnmatch.fnmatch(out.name, r[0])]
+    rules = [r for r in examined() if fnmatch.fnmatch(out.name, r[0].partition(":")[0])]
     threads = [[*r[:4], r[4].removesuffix(" threads"), r[5]] for r in rules if r[4].endswith(" threads")]
     rules = [r for r in rules if not r[4].endswith(" threads")]
     judged = {False: ({}, {}), True: ({}, {})}  # by whether the pair is one of SAME
@@ -743,7 +764,7 @@ def differences(out):
                 continue
             # Pairs with one processor have only one thread, and must be equal.
             more = threads if number not in SAME and len(twins) == 4 and gone(key, a, b) else []
-            matching = about((*rules, *more), kind, where)
+            matching = about((*rules, *more), kind, where, test)
 
             def raced(side, entry):
                 return runs[("upstream", "ori")[side] + number].raced(test, where, entry)
@@ -795,13 +816,15 @@ def differences(out):
                 elif key in pinned:  # what is left, without the times
                     found[key] = *difference, *pinned[key][3:5], rule
     result = {**pinned, **found}
-    if any(d[-1] == "" for d in result.values()) and (beside := stable(out)) and not lost(beside):
-        still = {d[:3] for d in differences(beside) if d[-1] in UNEXPLAINED}
+    if any(d[-1] == "" for d in result.values()) and (beside := stable(out)):
+        there = differences(beside)
+        still = {d[:3] for d in there if d[-1] in UNEXPLAINED}
+        usable = not {CUT, events.LOST} & {d[-1] for d in there}
         for key, (*difference, rule) in result.items():
-            if rule == "" and key[0] != "left" and key not in still and all(
+            if usable and rule == "" and key[0] != "left" and key not in still and all(
                     Run(run, store).outcome(key[1]) == runs["upstream"].outcome(key[1]) for run in beside.iterdir() if run.is_dir()):
                 result[key] = *difference, "stable sort"
-    return [*result.values(), *lost(out)]
+    return [*result.values(), *cut, *lost(out)]
 
 
 def lost(out):
@@ -812,7 +835,8 @@ def lost(out):
     return []
 
 
-UNEXPLAINED = "", "unclear", "not repeated", events.LOST
+CUT = "not run (cut short)"
+UNEXPLAINED = "", "unclear", "not repeated", events.LOST, CUT
 CLASSES = *EXAMINED, "nondeterministic", "clock", "timing", *UNEXPLAINED[::-1]
 
 
@@ -1046,12 +1070,6 @@ def fields(a, b, store):
     return repr("; ".join(shown[:5])[:300])[1:-1] + more
 
 
-def failed_forks(out):
-    """The runs in which something could not start a process: that can hit both sides in the same way."""
-    return [run.name for run in sorted(out.iterdir()) if run.is_dir()
-            and b"Resource temporarily unavailable" in (run / "tap").read_bytes() + zlib.decompress((run / "log.z").read_bytes())]
-
-
 def recorded(label, lane):
     """The directories of a label, that is of its parts (parts.py), if they belong together, and what is wrong otherwise."""
     state, problems, seen = label.parent, [], {}
@@ -1093,7 +1111,7 @@ def summary(bases, lane):
     for name, found in programs.one_sided(build).items():
         print(f"# only {name} has: {' '.join(found) or 'nothing'}")
     print("# script\ttests\tprocesses\tstatus of ori\tdifferences")
-    unexplained, servers = [], set()
+    unexplained, servers, unknown = [], set(), {}
     for out in sorted((p.parent for b in bases for p in b.glob(f"{lane}/*/done")), key=lambda out: out.name):
         store = snapshot.Store(out.parents[1] / "contents")
         upstream, ori, total = Run(out / "upstream", store), Run(out / "ori", store), 0
@@ -1102,22 +1120,27 @@ def summary(bases, lane):
             process = todo.pop()
             total += 1
             todo += process.children
-        problem = ori.result["failure"] or upstream.result["failure"] or upstream.result["timeout"] and "timeout of upstream"
+            if process.observed and process.status is None:
+                unknown.setdefault((out.name, process.test, " ".join(process.argv)[:200]), None)
         for side in "upstream", "ori":
             servers.update((out.name, side, command) for run in out.glob(f"{side}*/result.json")
                            for command in json.loads(run.read_text()).get("left", ()))
-        if forks := failed_forks(out):
-            problem = f"no process could be started in {' '.join(forks)}"
         found = differences(out)
         print(out.name, len(ori.states), total, "timeout" if ori.result["timeout"] else ori.result["exit"],
-              count(found) + (f" NOT RECORDED: {problem}" if problem else ""), sep="\t")
+              count(found), sep="\t")
         unexplained += [(store, out.name, *d) for d in found if d[-1] in (*UNEXPLAINED, "clock", "timing", *EXAMINED[2:])]
     print("# script\truns before the last one, repeated since fseventsd started again meanwhile, see events.py")
     for out in sorted((p for b in bases for p in b.glob(f"repeated/{lane}/*")), key=lambda out: out.name):
         print(out.name.replace(".", "\t"), count(differences(out)), sep="\t")
+    print("# script\truns before the last one, repeated with --again since they were cut short")
+    for out in sorted((p for b in bases for p in b.glob(f"cut/{lane}/*")), key=lambda out: out.name):
+        print(out.name.replace(".", "\t"), count(differences(out)), "; ".join(f"{d[2]}: {d[3]}" for d in differences(out) if d[-1] == CUT), sep="\t")
     print("# script\tprogram that a run of this side left running, also if both did")
     for name, side, command in sorted(servers):
         print(name, side, command[:300].replace(str(WORK), "<work>"), sep="\t")
+    print("# script\ttest\tprogram of ori started by a shell that did not call exit(): a signal, or it was still running. If upstream's did, that is a difference")
+    for place in unknown:
+        print(*(str(v).replace(str(WORK), "<work>") for v in place), sep="\t")
     print("# script\ttest\tclass\tkind\twhere\tupstream -> ori")
     for store, name, kind, test, where, a, b, rule in unexplained:
         shown = fields(a, b, store) if kind in WITH_TEXT else f"{a} -> {b}"
@@ -1147,7 +1170,7 @@ def main():
         if a.scripts and not any(out.name.startswith(s) for s in a.scripts) or not (out / "ori/result.json").exists():
             continue
         found = differences(out)
-        print(f"== {out.name}: {count(found)}")
+        print(f"== {out.name}: {count(found)}{'' if (out / 'done').exists() else ', NOT COMPLETE'}")
         for d in found:
             if (a.all or d[-1] in UNEXPLAINED) and a.kind in (None, d[0]):
                 show(d, store, a.verbose)
