@@ -562,6 +562,19 @@ def shapes(compared, store):
     return {what for what, side in counts if counts[what, True] == counts[what, False]}
 
 
+def renamed(difference, these, store):
+    """What is the same in all runs of an object that only one side has and whose name depends on the time, as that of a
+    push certificate; a directory counts as the object in it."""
+    key, a, b = difference
+    if "-" not in (a, b) or key[0] != "state" or not OBJECT.match(key[2]):
+        return None
+    if key[2].endswith("/"):
+        inside = [d for d in these if d[0][:2] == key[:2] and d[0][2] != key[2] and d[0][2].startswith(key[2]) and (d[1] == "-") == (a == "-")]
+        return renamed(inside[0], these, store) if inside else None
+    where, what = (re.sub(r"[0-9a-f]{38,64}|\d+", "<>", v) for v in (key[2], text(b if a == "-" else a, store)))
+    return key[1], re.sub(r"/[0-9a-f<>]*/<>$", "", where), what, a == "-"
+
+
 PAIRS = "", "-2", "-3"
 WITH_TEXT = "state", "stdin", "stdout", "stderr", "order", "variables"
 CLOCK = "-tick", "-tock", "-tick2", "-tock2"  # see Recorder in run.py
@@ -593,7 +606,8 @@ def differences(out):
       not repeated      another pair does not have the difference, or it is one in marks of racy entries
                         without that proof; the cause is not known
       unclear           another run of upstream differs there in another way
-    or empty, if it was in all pairs or in one with the same forced clock.
+    or empty, if it was in all pairs or in one with the same forced clock. An object counts as the same under another
+    name if only times and object names in it differ.
     What differs only in these is judged by them alone."""
     store = snapshot.Store(out.parents[1] / "contents")
     runs = {d.name: Run(d, store) for d in out.iterdir() if (d / "result.json").exists()}
@@ -605,6 +619,7 @@ def differences(out):
     all_pairs = {n: compared(a, b) for n, a, b in pairs}
     keys = {n: {key for key, *_ in these} for n, these in all_pairs.items()}
     all_shapes = {n: {shape(d, store) for d in these} for n, these in all_pairs.items()}
+    all_renamed = {n: {renamed(d, these, store) for d in these} for n, these in all_pairs.items()}
     rules = [r for r in examined() if fnmatch.fnmatch(out.name, r[0])]
     threads = [[*r[:4], r[4].removesuffix(" threads"), r[5]] for r in rules if r[4].endswith(" threads")]
     rules = [r for r in rules if not r[4].endswith(" threads")]
@@ -670,7 +685,8 @@ def differences(out):
                 return any(explained(rest[0], without(lines, v, store), rest[1]) if has_text else v == b for v in values) \
                     or only and only[0] in balanced & shapes
             if not rule:
-                repeated = all(key in keys[n] or only and only in all_shapes[n] for n in keys if n in group)
+                other = renamed((key, a, b), these, store)
+                repeated = all(key in keys[n] or only and only in all_shapes[n] or other and other in all_renamed[n] for n in keys if n in group)
                 if kind == "state" and racy(*rest):
                     entries, carried = fresh(number, test, where, lines)
                     if not entries and carried:

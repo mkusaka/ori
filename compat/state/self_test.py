@@ -767,6 +767,7 @@ def classes(directory):
     compare.examined = examined
     a, b, c = "x 1", "x 2", "y 1 z"
     x, y, z = ({f"objects/{c * 2}/{c * 38}": "commit 10"} for c in "123")
+    o = lambda c, n, kind="commit": {"file": a, f".git/objects/{c}a/": "dir 755", f".git/objects/{c}a/{str(c) * 38}": f"{kind} {n}"}
     index = [f"1 0 a\tstat file size {n} valid 0" for n in (0, 5)]
     for wanted, runs in [
         # Another object, also where upstream has one that varies
@@ -793,6 +794,12 @@ def classes(directory):
         (["unclear"], dict(upstream=a, ori=b, upstream_2=c, ori_2=b)),
         (["timing"], dict(upstream=a, ori=b, upstream_2=c, ori_2=b, upstream_same=a, ori_same=a)),
         (["timing"], dict(upstream=x, ori=dict(x, new="l"), upstream_same=x, ori_same=x)),
+        # An object whose name depends on the time is the same difference in all pairs; its directory, too.
+        (["timing"] * 4, dict(upstream=dict(file=a), ori=o(1, 10), upstream_2=dict(file=a), ori_2=o(2, 20), upstream_same=x, ori_same=x)),
+        (["", "", "", ""], dict(upstream=dict(file=a), ori=o(1, 10), upstream_2=dict(file=a), ori_2=o(2, 20))),
+        ([""] * 6, dict(upstream=dict(file=a), ori=o(1, 10), upstream_2=dict(file=a), ori_2=o(2, 20), upstream_same=dict(file=a), ori_same=o(3, 30))),
+        (["not repeated"] * 4, dict(upstream=dict(file=a), ori=o(1, 10), upstream_2=dict(file=a), ori_2=o(2, 20, "tag"), upstream_same=x, ori_same=x)),
+        (["not repeated"] * 2, dict(upstream=dict(file=a), ori=o(1, 10), upstream_2=dict(file=a), ori_2=dict(file=a), upstream_same=x, ori_same=x)),
         # It is still there, also in another way, under another name or only in the second pair.
         ([""], dict(upstream=a, ori=b, upstream_same=a, ori_same=b)),
         ([""], dict(upstream=a, ori=b, upstream_same=b, ori_same=a)),
