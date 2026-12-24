@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Controls of the comparison: every kind of difference must be found, and what
 is normalised must not be. Uses upstream only."""
-import argparse, base64, fnmatch, io, json, os, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
+import argparse, base64, fnmatch, hashlib, io, json, os, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
 from pathlib import Path
 
 import compare, processes, programs, run, snapshot
@@ -107,6 +107,33 @@ def states(directory):
 def state_text(repo, path, script):
     repo.changes(script)
     return repo.snapshots.store.get(repo.snapshots.state[path].split()[1]).decode()
+
+
+def extensions(directory):
+    """Where the entries of an index end and where its blocks begin, for the threads that read it."""
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(directory), "GIT_CONFIG_NOSYSTEM": "1"}
+    for algorithm in "sha1", "sha256":
+        def git(*arguments, **more):
+            subprocess.run([GIT, "-C", Path(directory, algorithm), *arguments], env=env, check=True, **more)
+        Path(directory, algorithm).mkdir()
+        git("init", "-q", f"--object-format={algorithm}")
+        size = hashlib.new(algorithm).digest_size
+        entries = "".join(f"100644 {'1' * 2 * size}\tn{i:05}\n" for i in range(20005)).encode()
+        for version in "2", "4":
+            git("-c", "index.threads=2", "update-index", "--force-write-index", "--index-version", version, "--index-info", input=entries)
+            data = Path(directory, algorithm, ".git/index").read_bytes()
+            shown = snapshot.parse_index(data, [], {}).splitlines()
+            check(f"finds the end and the blocks of the entries, {algorithm}, version {version}",
+                  "EOIE offset valid hash valid" in shown and any(line.startswith("IEOT ") and "WRONG" not in line for line in shown), str(shown[20000:]))
+            for what, name, offset, wrong in [
+                ("where the entries end", b"EOIE", 11, "EOIE offset WRONG hash valid"), ("the hash of the extensions", b"EOIE", 15, "EOIE offset valid hash WRONG"),
+                ("where a block begins", b"IEOT", 15, "at WRONG"), ("the number of entries in a block", b"IEOT", 19, "IEOT ")]:
+                other = bytearray(data[:-size])
+                other[other.rindex(name) + offset] ^= 1
+                other += hashlib.new(algorithm, other).digest()
+                now = snapshot.parse_index(bytes(other), [], {}).splitlines()
+                different = [b for a, b in zip(shown, now) if a != b]
+                check(f"finds a difference in {what}, {algorithm}, version {version}", len(now) == len(shown) and len(different) == 1 and wrong in different[0], str(different))
 
 
 def object_names(directory):
@@ -649,7 +676,12 @@ def rules(_):
     get = '127.0.0.1 - - <> "GET /smart_namespace/repo.git/objects/{} HTTP/1.1" {} {}'.format
     asks = [get("aa/1", 200, 10), get("bb/2", 200, 20)]
     offset = "incorrect object offset for oid[{}] = {}: 70{} != {}".format
+    marked = [("1b76360d2432b69f970d2ce5cd6f0772e85f8f22", "name  with 'sq' and $x", 46), ("351f4ba825db77a6a48f03bd3652b8660539c8d9", "test.i", 100)]
+    checked = lambda *sizes: [entry(oid, path, "file", size) for (oid, path, _), size in zip(marked, sizes)]
     for script, kind, where, x, y, others in [
+        ("t0021-x", "state", ".git/index", checked(46, 100), checked(0, 100), [
+            (checked(45, 100),), (checked(100, 46),), (checked(46),), ([checked(0)[0].replace("1b763", "2b763"), checked(0, 100)[1]],),
+            ([checked(0)[0].replace("valid 0", "valid 1"), checked(0, 100)[1]],), ("t0022-x",), ("where", "x/.git/index")]),
         ("t5319-x", "layout", ".git/objects/pack/pack-{12}.pack", ["1"], ["2"], [("t5310-x",), ("where", ".git/objects/pack/multi-pack-index-{}.bitmap")]),
         ("t5319-x", "state", ".git/objects/info/packs", [f"P pack-{H}.pack"], [f"P pack-{G}.pack"], [("t5310-x",), ([f"P pack-{G}.pack", "P x.pack"],), ([],)]),
         ("t5319-x", "stdout", "git repack -d > git pack-objects x", [H], [G], [("t5310-x",), ([],), (["x"],)]),
@@ -821,7 +853,7 @@ def servers(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, background, rules, classes, states, object_names, messages, layouts, reftables, observer, runs, forks, servers:
+        for test in texts, background, rules, classes, states, extensions, object_names, messages, layouts, reftables, observer, runs, forks, servers:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)
