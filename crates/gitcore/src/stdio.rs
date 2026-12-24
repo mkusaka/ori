@@ -261,7 +261,8 @@ impl Stream {
                 return true;
             }
         }
-        if BSD { self.write_bsd(data) } else { self.write_gnu(data) }
+        // Nothing does not make the buffer, on which the way of the next write depends.
+        data.is_empty() || if BSD { self.write_bsd(data) } else { self.write_gnu(data) }
     }
 
     /// `__sfvwrite()`

@@ -351,8 +351,9 @@ fn write(kind: Kind, ops: &[Op], native: bool) -> Vec<String> {
     log
 }
 
-fn compare(what: &str, ops: &[Op], ours: &[String], native: &[String]) {
-    if let Some(i) = (0..native.len()).find(|&i| ours[i] != native[i]) {
+/// The first difference
+fn compare(what: &str, ops: &[Op], ours: &[String], native: &[String]) -> Option<String> {
+    (0..native.len()).find(|&i| ours[i] != native[i]).map(|i| {
         let short = |s: &str| s.chars().take(300).collect::<String>();
         let ops: Vec<_> = ops[..ops.len().min(i + 1)]
             .iter()
@@ -363,8 +364,13 @@ fn compare(what: &str, ops: &[Op], ours: &[String], native: &[String]) {
                 op => format!("{op:?}"),
             })
             .collect();
-        panic!("{what}, step {i} after {ops:?}:\n ours   {:?}\n native {:?}", short(&ours[i]), short(&native[i]));
-    }
+        format!("{what}, step {i} after {ops:?}:\n ours   {:?}\n native {:?}", short(&ours[i]), short(&native[i]))
+    })
+}
+
+/// Shows them all: the system on which they appear may not be at hand.
+fn no_differences(found: &[String]) {
+    assert!(found.is_empty(), "{} differences:\n{}", found.len(), found.join("\n"));
 }
 
 #[test]
@@ -374,6 +380,7 @@ fn writing() {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
     }
+    let mut found = Vec::new();
     for seed in 1..=300 {
         let mut kinds =
             vec![Kind::File, Kind::Datagrams, Kind::Terminal, Kind::ClosedPipe, Kind::ReadOnly, Kind::ClosedDescriptor];
@@ -397,9 +404,11 @@ fn writing() {
             if matches!(kind, Kind::Limited(_)) {
                 ops.insert(random.below(ops.len()), Op::Repair);
             }
-            compare(&format!("{kind:?}, seed {seed}"), &ops, &write(kind, &ops, false), &write(kind, &ops, true));
+            let what = format!("{kind:?}, seed {seed}");
+            found.extend(compare(&what, &ops, &write(kind, &ops, false), &write(kind, &ops, true)));
         }
     }
+    no_differences(&found);
 }
 
 /// The results of each step, and how far the file was read.
@@ -456,6 +465,7 @@ fn read(content: &[u8], ops: &[Op], native: bool) -> Vec<String> {
 
 #[test]
 fn reading() {
+    let mut found = Vec::new();
     for seed in 1..=2000 {
         let mut random = Random(0x9E37_79B9_7F4A_7C15 ^ seed << 20);
         let (len, lines) = (random.length(4096), [2, 50, 3000][random.below(3)]);
@@ -469,8 +479,10 @@ fn reading() {
                 _ => Op::Read(random.length(4096)),
             })
             .collect();
-        compare(&format!("{len} bytes, seed {seed}"), &ops, &read(&content, &ops, false), &read(&content, &ops, true));
+        let what = format!("{len} bytes, seed {seed}");
+        found.extend(compare(&what, &ops, &read(&content, &ops, false), &read(&content, &ops, true)));
     }
+    no_differences(&found);
 }
 
 #[derive(Debug, Clone)]
@@ -668,8 +680,12 @@ fn writes_of_process(seed: u64, native: bool) -> Vec<String> {
 /// What is left in the buffers at `exit()`: its order, and that of what goes past the buffers.
 #[test]
 fn exiting() {
+    let mut found = Vec::new();
     for seed in 1..=400 {
         let (ours, native) = (writes_of_process(seed, false), writes_of_process(seed, true));
-        assert_eq!(ours, native, "seed {seed}: ours, native; {:?}", steps(seed));
+        if ours != native {
+            found.push(format!("seed {seed}: {:?}\n ours   {ours:?}\n native {native:?}", steps(seed)));
+        }
     }
+    no_differences(&found);
 }
