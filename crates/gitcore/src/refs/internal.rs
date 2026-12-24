@@ -69,6 +69,13 @@ impl RefTransactionError {
         }
     }
 
+    /// Whether upstream, which compares numbers, takes this for `other`. An I/O
+    /// error of the reftables is also a name conflict, and a corrupt file a
+    /// reference that exists.
+    pub const fn same_code(self, other: RefTransactionError) -> bool {
+        self.code() == other.code()
+    }
+
     /// Whether it is not related to the input of the user.
     pub const fn is_generic(self) -> bool {
         matches!(self, RefTransactionError::Generic | RefTransactionError::Reftable(_))
