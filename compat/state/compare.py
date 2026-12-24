@@ -322,12 +322,21 @@ DIFFERENCES = Path(__file__).with_name("differences.tsv")
 SYSTEMS = {"darwin": ("darwin",), "linux": ("linux",), "both": ("darwin", "linux")}
 
 
+WRITTEN = "written for "
+# What proofs.py indexes prints: by the index, what is made from it.
+TABLE = {name: dict(zip(columns[0], columns[n])) for columns in [list(zip(*(line.split("\t") for line in
+         Path(__file__).with_name("bitmaps.tsv").read_text().splitlines() if not line.startswith("#"))))]
+         for n, name in enumerate(("index", "bitmap", "rev", "list", "objects", "tagged", "more-list", "more-objects", "more-tagged"))}
 WAYS = "each ", "block ", "order of ", "order but ", "order in ", "distinct but ", "words "
 
 
 def patterns(lines):
     """The regular expressions in a field "lines"."""
     if lines in ("*", "order", "marks", *FORMS):
+        return []
+    if lines.startswith(WRITTEN):
+        if not re.fullmatch(rf"\S+( ({'|'.join(TABLE)})|( [0-9a-f]{{12}}=[0-9a-f]{{12}}/[0-9a-f]{{12}})+)", lines[len(WRITTEN):]):
+            raise SystemExit(f"{DIFFERENCES.name}: {lines}: not a file and its results")
         return []
     return [next((lines[len(way):] for way in WAYS if lines.startswith(way)), lines)]
 
@@ -446,11 +455,28 @@ def about(rules, kind, where, test=""):
     return [r for r in rules if (":" not in r[0] or test in r[0].partition(":")[2].split(",")) and (re.fullmatch(r[1], kind) if r[1] != "*" else kind in WITH_TEXT) and re.fullmatch(r[2], plain(where), re.S)]
 
 
-def by_rules(rules, a, b, raced=None):
+def bytes_of(lines):
+    """Everything but the bytes, for a file of which the state has what is in it, and the start of the hash of the bytes."""
+    if len(lines) == 1 and " | " in lines[0]:
+        shown, _, digest = lines[0].rpartition(" | ")
+        return shown, digest[:12]
+    head = lines[:1] if lines and re.fullmatch(r"file \d+ links \d+", lines[0]) else []
+    return head, hashlib.sha1("".join(f"{line}\n" for line in lines[len(head):]).encode("utf-8", "surrogateescape")).hexdigest()[:12]
+
+
+def written(lines, a, b, beside):
+    """Whether each side has the bytes that a proof shows for those of the file from which they were made."""
+    path, *known = lines[len(WRITTEN):].split(" ")
+    results = {k: (v, v) for k, v in TABLE[known[0]].items()} if known[0] in TABLE else {k[:12]: k[13:].split("/") for k in known}
+    (x, own), (y, theirs) = bytes_of(a), bytes_of(b)
+    return x == y and all(results.get(bytes_of([beside(side, path)])[1], ("", ""))[side] == value for side, value in enumerate((own, theirs)))
+
+
+def by_rules(rules, a, b, raced=None, beside=None):
     """The lines that rules explain, as an expression, and the class: the last one in EXAMINED
     of the rules that are needed, or empty if something is left. a and b are lists of lines. `raced` says of a side, 0 or 1, and an
-    entry of an index whether it could be marked."""
-    simple = [r for r in rules if r[3] not in ("*", "order", "marks", *FORMS) and not r[3].startswith(WAYS)]
+    entry of an index whether it could be marked, `beside` the value of another path in the same state."""
+    simple = [r for r in rules if r[3] not in ("*", "order", "marks", *FORMS) and not r[3].startswith((*WAYS, WRITTEN))]
     explained = "|".join(r[3] for r in simple) or "(?!)"
     left = [[line for line in lines if not re.fullmatch(explained, line)] for lines in (a, b)]
     needed = [r[4] for r in simple if any(re.fullmatch(r[3], line) for line in changes(a, b))]
@@ -460,6 +486,10 @@ def by_rules(rules, a, b, raced=None):
                     raced(side, re.sub(r"^\d+ [0-9a-f]+ \d ", "", lines[side].partition("\tstat ")[0]))
                     for lines in zip(*left) if lines[0] != lines[1] for side in (0, 1) if "\tstat file size 0 " in lines[side]):
                 return "(?!)", max(needed + [rule], key=EXAMINED.index)
+            continue
+        if lines.startswith(WRITTEN):
+            if beside and written(lines, a, b, beside):
+                return "(?!)", rule
             continue
         if lines in FORMS:
             shown = [FORMS[lines](side) for side in (a, b)]
@@ -768,7 +798,10 @@ def differences(out):
 
             def raced(side, entry):
                 return runs[("upstream", "ori")[side] + number].raced(test, where, entry)
-            lines, rule = by_rules(matching, *(text(v, store).splitlines() if has_text else [str(v)] for v in (a, b)), raced)
+
+            def beside(side, path):
+                return runs[("upstream", "ori")[side] + number].value(test, path)
+            lines, rule = by_rules(matching, *(text(v, store).splitlines() if has_text else [str(v)] for v in (a, b)), raced, beside)
             rest = without(lines, a, store), without(lines, b, store)
             only = shape((key, a, b), store)
 

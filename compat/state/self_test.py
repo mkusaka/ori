@@ -700,6 +700,42 @@ def refused(_):
     check("takes the others", all(read(lines) for lines in ("*", "order", "marks", *compare.FORMS, *(way + "x+" for way in ("", *compare.WAYS)))))
 
 
+def results(_):
+    """The rules with the results of proofs.py for one file that was made from another: each side must have its own result for its own file."""
+    midx, stale = ".git/objects/pack/multi-pack-index", "0" * 12
+    known = [r for r in compare.RULES if r[3].startswith(compare.WRITTEN)]
+    if sys.platform != "darwin":
+        return check("has the results of the bitmaps only for macOS", not known)
+
+    def ruled(script, kind, where, test, sides, made_from):
+        rules = [r for r in known if fnmatch.fnmatch(script, r[0].partition(":")[0])]
+        return compare.by_rules(compare.about(rules, kind, where, test), *sides, None, lambda side, path: f"x | {made_from[side]}{stale}")[1]
+
+    def refused(script, kind, where, test, own, other, more, made_from, swapped):
+        """Both ways are explained, and nothing else is."""
+        def f(sides, files=made_from, script=script, where=where, test=test):
+            return ruled(script, kind, where, test, sides, files)
+        return f((own, other)) and not any((
+            f((own, more)), f((more, other)), f((own, other), (made_from[0], stale)), f((own, other), (stale, made_from[1])),
+            swapped and f((other, own)), f((own, other), test="1"), f((own, other), script="t5319-x"), f((own, other), where="where")))
+    pack = ".git/objects/pack/pack-{2ac6e7636210b96d}"
+    for test, where in ("265", f"{pack}.bitmap"), ("267", f"{midx}-{{}}.bitmap"):
+        rule, = [r for r in known if r[0] == f"t5326-*:{test}"]
+        table = [k.replace("=", "/").split("/") for k in rule[3].split(" ")[3:]]
+        good = [refused("t5326-x", "layout", where, test, [f"bitmap 1 | {own}"], [f"bitmap 1 | {theirs}"], [f"bitmap 1 | {table[n - 1][2]}"], (x[0], x[0]), True)
+                and ruled("t5326-x", "layout", where, test, ([f"bitmap 1 | {own}"], [f"bitmap 1 | {table[n - 1][2]}"]), (x[0], table[n - 1][0]))
+                and not ruled("t5326-x", "layout", where, test, ([f"bitmap 1 | {own}"], [f"bitmap 2 | {theirs}"]), (x[0], x[0]))
+                for n, x in enumerate(table) for own, theirs in [x[1:]]]
+        check(f"t5326.{test}: takes the bitmap of the stable sort for the pack that ori has, and no other", len(good) > 3 and all(good), str(good))
+    rows = list(zip(*(compare.TABLE[name].items() for name in compare.TABLE)))
+    for script, test, kind, where, column in (("t5326-x", "222", "layout", f"{midx}-{{}}.bitmap", "bitmap"), ("t5327-x", "205", "layout", f"{midx}-{{}}.rev", "rev"),
+                                              ("t5327-x", "205", "layout", midx, "index")):
+        x, y, z = (compare.TABLE[column][row[0][0]] for row in rows[:3])
+        made = rows[0][0][0], rows[1][0][0]
+        check(f"{script[:5]}.{test} {column}: takes what belongs to the index of each side, and nothing else",
+              refused(script, kind, where, test, [f"m 1 | {x}"], [f"m 1 | {y}"], [f"m 1 | {z}"], made, True), column)
+
+
 def marks(directory):
     """The rule for the size 0 of racy entries needs that the index had been written in the second of the file, and that the file can be converted."""
     top = Path(directory)
@@ -1329,7 +1365,7 @@ def servers(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, bitmaps, formats, restarts, refused, marks, reftables, observer, runs, split, cut, servers:
+        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, bitmaps, formats, restarts, refused, results, marks, reftables, observer, runs, split, cut, servers:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)

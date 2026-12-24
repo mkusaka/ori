@@ -13,6 +13,7 @@ import snapshot
 
 WORK = Path(os.environ.get("ORI_WORK", Path(__file__).resolve().parents[2] / ".work"))
 HELPERS = WORK / "upstream/t/helper"
+STABLE = WORK / "state/install-qsort/bin/git"  # upstream built with INTERNAL_QSORT=1
 
 
 class Trash:
@@ -20,6 +21,7 @@ class Trash:
         self.directory = tempfile.TemporaryDirectory()
         self.path = Path(self.directory.name).resolve()
         self.env = {"PATH": f"{git.parent}:/usr/bin:/bin:{HELPERS}", "HOME": str(self.path), "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_EXEC_PATH": str(git.parents[1] / "libexec/git-core"),  # a copy has the path of the original in it
                     "GIT_AUTHOR_NAME": "A", "GIT_AUTHOR_EMAIL": "a@example.com", "GIT_COMMITTER_NAME": "C",
                     "GIT_COMMITTER_EMAIL": "c@example.com", "LC_ALL": "C"}
 
@@ -333,6 +335,94 @@ def delta_threads(git, times):
             print(f"  pack.threads={threads}:", *(f"    {n} times {name}" for name, n in found.most_common()), sep="\n")
 
 
+def bitmap_order(git, times):
+    """t5326.265 and .267: the bitmaps that upstream and an upstream with a stable sort (STABLE) write for the same pack
+    or multi-pack-index, as the rule "written for" of differences.tsv has them: file=its bitmap from upstream/from the stable sort."""
+    with tempfile.TemporaryDirectory() as directory:
+        env = {"PATH": "/usr/bin:/bin", "HOME": directory, "TEST_OUTPUT_DIRECTORY": directory}
+        subprocess.run(["sh", "t5326-multi-pack-bitmaps.sh", "--run=1-264", "--debug"], cwd=WORK / "upstream/t", env=env,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        found = {test: collections.defaultdict(lambda: (collections.Counter(), collections.Counter())) for test in (265, 267)}
+        for number in range(2 * times):
+            side = number % 2
+            t = Trash((git, STABLE)[side])
+            shutil.copytree(Path(directory, "trash directory.t5326-multi-pack-bitmaps/.git"), t.path / ".git")
+            t.env.update(GIT_AUTHOR_NAME="A U Thor", GIT_AUTHOR_EMAIL="author@example.com", GIT_COMMITTER_NAME="C O Mitter",
+                         GIT_COMMITTER_EMAIL="committer@example.com")
+            t.sh("git repack -adbq")
+            packs = t.path / ".git/objects/pack"
+
+            def note(test, file, bitmap):
+                (file,), (bitmap,) = packs.glob(file), packs.glob(bitmap)
+                found[test][hashlib.sha1(file.read_bytes()).hexdigest()][side][hashlib.sha1(bitmap.read_bytes()).hexdigest()] += 1
+            note(265, "*.pack", "*.bitmap")
+            # The rest of 265, 266 and 267 with the dates of the test.
+            t.sh("""
+                date=$(git log -1 --format=%ct) && tick() { GIT_AUTHOR_DATE="$date -0700" GIT_COMMITTER_DATE="$date -0700" && export GIT_AUTHOR_DATE GIT_COMMITTER_DATE; } &&
+                git reset -q --hard && tick && git commit -qm "an extra commit object" --allow-empty && git multi-pack-index write --bitmap &&
+                echo respect--no-bitmap >respect--no-bitmap.t && git add respect--no-bitmap.t && date=$((date + 60)) && tick &&
+                git commit -qm respect--no-bitmap && git tag respect--no-bitmap && git repack -dq && git multi-pack-index write --no-bitmap &&
+                test_seq() { i=$1; while test $i -le $2; do echo $i; i=$((i + 1)); done; } &&
+                test_seq 1 128 >a && test_seq 1 130 >b && git add a b && git commit -qm "initial commit" &&
+                printf "%s\\n" $(git rev-parse HEAD:a HEAD:b) | git pack-objects -q .git/objects/pack/pack &&
+                p2=$(printf "%s\\n" $(git rev-parse HEAD:b HEAD HEAD^{tree}) | git pack-objects -q .git/objects/pack/pack) &&
+                git prune-packed -q && git multi-pack-index write --bitmap --preferred-pack=pack-$p2.idx""")
+            note(267, "multi-pack-index", "multi-pack-index-*.bitmap")
+            tip = t.sh("git rev-parse HEAD").strip()
+        print("  HEAD after 267:", tip)
+        for test, files in found.items():
+            for file, sides in files.items():
+                print(f"  {test} {file[:12]}=" + "/".join(",".join(b[:12] for b in side) or "-" for side in sides), " times", *(sum(side.values()) for side in sides))
+
+
+def indexes(git, _):
+    """t5326 and t5327, bitmaps.tsv: which pack of 25 is the preferred one decides everything about the multi-pack-index that
+    git multi-pack-index write --bitmap makes. For each of them the index, its bitmap, its .rev file (in t5327) and what git rev-list
+    --use-bitmap-index shows, first with the commits of the index and then with ten more. A result that depends on more
+    than the index would be there twice."""
+    rows = {}
+    for script, ends in ("t5326-multi-pack-bitmaps", (80, 254)), ("t5327-multi-pack-bitmaps-rev", (80, 237)):
+        rev = script.startswith("t5327")
+        for end in ends:
+            t = Trash(git)
+            env = {"PATH": "/usr/bin:/bin:/usr/sbin", "HOME": str(t.path), "TEST_OUTPUT_DIRECTORY": str(t.path)}
+            subprocess.run(["sh", f"{script}.sh", f"--run=1-{end}", "--debug"], cwd=WORK / "upstream/t", env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            t.path /= f"trash directory.{script}"
+            t.env.update(GIT_COMMITTER_NAME="C O Mitter", GIT_TEST_MIDX_WRITE_REV=str(int(rev)), GIT_TEST_MIDX_READ_RIDX=str(int(not rev)))
+            directory, now = t.path / ".git/objects/pack", int(time.time()) - 9
+            packs, (tip, old), aside = sorted(directory.glob("*.pack")), t.sh("git rev-parse second second~10").split(), t.path / ".git/aside"
+            aside.mkdir()
+            later = [f for pack in packs if tip in t.sh(f"git show-index <{pack.with_suffix('.idx').relative_to(t.path)}") for f in directory.glob(f"{pack.stem}.*")]
+            packs = [pack for pack in packs if pack not in later]
+            if len(packs) != 25:
+                sys.exit(f"{len(packs)} packs after {end} of {script}")
+
+            def lists():
+                return [t.sh(f"git rev-list {what}") for what in ("--use-bitmap-index second", "--objects --use-bitmap-index second",
+                                                                  "--objects --use-bitmap-index second tagged-blob")]
+            for oldest in packs:
+                for pack in packs:
+                    os.utime(pack, (now - (pack == oldest),) * 2)
+                for f in later:
+                    f.rename(aside / f.name)
+                t.sh(f"rm -f .git/objects/pack/multi-pack-index*; git update-ref refs/heads/second {old} && git multi-pack-index write --bitmap 2>/dev/null")
+                files = [next(directory.glob(name), None) for name in ("multi-pack-index", "multi-pack-index-*.bitmap", "multi-pack-index-*.rev")]
+                shown = [f.read_bytes() if f else b"" for f in files] + [x.encode() for x in lists()]
+                for f in later:
+                    (aside / f.name).rename(f)
+                t.sh(f"git update-ref refs/heads/second {tip}")
+                shown += [x.encode() for x in lists()]
+                index, bitmap, order, *rest = (hashlib.sha1(x).hexdigest()[:12] if x else "-" for x in shown)
+                known = rows.setdefault((index, bitmap, *rest), order)
+                if known == "-":
+                    rows[index, bitmap, *rest] = order
+                elif order not in ("-", known):
+                    sys.exit(f"two .rev files for {index}")
+    for (index, bitmap, *rest), order in sorted(rows.items()):
+        print(index, bitmap, order, *rest, sep="\t")
+
+
 def helper_end(git, times):
     """t5003.83: how git remote-http ends if git archive has all it wants: it writes one more packet, or gets SIGPIPE."""
     with tempfile.TemporaryDirectory() as directory:
@@ -366,7 +456,7 @@ def counted(t, times, script, status):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, unordered, delta_threads, helper_end, push_options)}
+PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, push_options)}
 
 
 def main():
