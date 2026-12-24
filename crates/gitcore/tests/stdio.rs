@@ -6,7 +6,7 @@ use gitcore::progress::start_progress;
 use gitcore::repository::the_repository;
 use gitcore::stdio::{self, Stream};
 use gitcore::usage::{errno, set_errno};
-use std::ffi::c_int;
+use std::ffi::{CString, c_int};
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::process::{Command, Stdio};
@@ -17,6 +17,7 @@ use std::thread;
 trait File {
     fn write(&mut self, data: &[u8]);
     fn putc(&mut self, c: u8);
+    fn printf(&mut self, text: &str, short: &str);
     fn flush(&mut self) -> bool;
     fn getc(&mut self) -> Option<u8>;
     fn ungetc(&mut self, c: u8);
@@ -33,6 +34,9 @@ impl File for Stream {
     }
     fn putc(&mut self, c: u8) {
         Stream::putc(self, c);
+    }
+    fn printf(&mut self, text: &str, short: &str) {
+        Stream::printf(self, format_args!("text that is always the same: {text}, {short} and\n{}{short}\n", 12345));
     }
     fn flush(&mut self) -> bool {
         Stream::flush(self)
@@ -76,6 +80,13 @@ impl File for Native {
     }
     fn putc(&mut self, c: u8) {
         unsafe { libc::fputc(c.into(), self.0) };
+    }
+    fn printf(&mut self, text: &str, short: &str) {
+        let (text, short) = (CString::new(text).unwrap(), CString::new(short).unwrap());
+        let format = c"text that is always the same: %s, %s and\n%d%s\n";
+        unsafe {
+            libc::fprintf(self.0, format.as_ptr(), text.as_ptr(), short.as_ptr(), 12345 as c_int, short.as_ptr())
+        };
     }
     fn flush(&mut self) -> bool {
         unsafe { libc::fflush(self.0) == 0 }
@@ -408,6 +419,83 @@ fn writing() {
             found.extend(compare(&what, &ops, &write(kind, &ops, false), &write(kind, &ops, true)));
         }
     }
+    no_differences(&found);
+}
+
+/// After each step: the sizes of the writes, and all that must be equal.
+fn print(kind: Kind, before: usize, text: &str, times: usize, native: bool) -> Vec<(Vec<usize>, String)> {
+    let (fd, other, terminal) = target(kind);
+    let mut file = open(fd, native, c"w");
+    let (mut log, mut from) = (Vec::new(), 0);
+    if let Kind::Limited(bytes) = kind {
+        limit(Some(bytes));
+    }
+    for step in 0..times + 2 {
+        let failed = file.error();
+        set_errno(0);
+        let ok = match step {
+            0 => {
+                file.write(&vec![b'b'; before]);
+                true
+            }
+            step if step <= times => {
+                file.printf(text, "short");
+                true
+            }
+            _ => file.flush(),
+        };
+        let number = if !ok || file.error() && !failed { errno() } else { 0 };
+        let data = arrived(kind, -1, other, &terminal, &mut from);
+        let sizes = data.iter().map(Vec::len).filter(|&n| n != 0).collect();
+        let text = String::from_utf8(data.concat()).unwrap();
+        log.push((sizes, format!("{ok} error {} errno {number} {} bytes {text}", file.error(), text.len())));
+    }
+    set_errno(0);
+    let closed = file.close();
+    log.push((Vec::new(), format!("closed {closed} errno {}", if closed { 0 } else { errno() })));
+    limit(None);
+    // SAFETY: it was made here.
+    unsafe { libc::close(other) };
+    log
+}
+
+/// The number and the size of the writes of `fprintf()` may differ from those of C, see
+/// docs/known-differences.md, and are only shown. What has arrived after each step must be equal, and the errors.
+#[test]
+fn printing() {
+    // SAFETY: the process ignores these signals from now on.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+    }
+    let mut kinds = vec![Kind::File, Kind::Datagrams, Kind::ClosedPipe];
+    #[cfg(target_os = "linux")]
+    kinds.push(Kind::Full);
+    kinds.extend([0, 1, 100, 4095, 4096, 4097, 5000, 8192, 10_000, 12_288].map(Kind::Limited));
+    let (mut found, mut sizes, mut cases) = (Vec::new(), Vec::new(), 0);
+    for kind in kinds {
+        for before in [0, 1, 100, 4000, 4060, 4090, 4095, 4096, 5000] {
+            for (len, times) in
+                [(0, 200), (5, 1), (64, 3), (100, 60), (128, 3), (4000, 3), (4096, 2), (5000, 2), (20_000, 2)]
+            {
+                let text = "t".repeat(len);
+                let (ours, native) =
+                    (print(kind, before, &text, times, false), print(kind, before, &text, times, true));
+                let what = format!("{kind:?}, {before} bytes and {times} times a text of {len}");
+                cases += 1;
+                if let Some(i) = (0..native.len()).find(|&i| ours[i].1 != native[i].1) {
+                    let short = |s: &str| s.chars().take(60).collect::<String>();
+                    let (ours, native) = (short(&ours[i].1), short(&native[i].1));
+                    found.push(format!("{what}, step {i}:\n ours   {ours:?}\n native {native:?}"));
+                } else if kind == Kind::Datagrams && ours != native {
+                    let all =
+                        |log: &[(Vec<usize>, String)]| log.iter().flat_map(|step| step.0.clone()).collect::<Vec<_>>();
+                    sizes.push(format!("{what}: ours {:?}, native {:?}", all(&ours), all(&native)));
+                }
+            }
+        }
+    }
+    println!("{cases} cases, {} of which only differ in the sizes of the writes\n{}", sizes.len(), sizes.join("\n"));
     no_differences(&found);
 }
 
