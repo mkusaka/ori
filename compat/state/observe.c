@@ -15,6 +15,7 @@
  *   P  posix_spawn: the pid of the child or an error, path, argv
  *   E  exit status
  *   K  a signal is raised: its number
+ *   I  a file has got the name `index` by rename(): its time of modification in ns, its path
  *   W  a child has ended: its pid and status
  *   1  bytes written to standard output, 2 to standard error, also with a
  *      duplicate of the descriptor, 0 bytes read from standard input; `a` is
@@ -43,12 +44,13 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
-#define CAP (1 << 20)
+#define CAP (1 << 22)
 
 static void stream(int which, const void *data, ssize_t len);
 static void output(int fd, const void *data, ssize_t len);
@@ -332,6 +334,32 @@ static pid_t my_waitpid(pid_t pid, int *status, int options)
 	return ret;
 }
 INTERPOSE(my_waitpid, waitpid)
+
+/* Whether an entry is marked as racy depends on the second in which the index was written before. */
+static int my_rename(const char *from, const char *to)
+{
+	int ret = rename(from, to), saved = errno;
+	const char *base = strrchr(to, '/');
+	char path[2 * PATH_MAX] = "";
+	size_t len = 0;
+	struct stat st;
+
+	if (!ret && !strcmp(base ? base + 1 : to, "index") && !stat(to, &st)) {
+		if (*to != '/' && getcwd(path, PATH_MAX)) {
+			len = strlen(path);
+			path[len++] = '/';
+		}
+		len += snprintf(path + len, PATH_MAX, "%s", to);
+#ifdef __APPLE__
+		record('I', st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec, 0, path, len + 1);
+#else
+		record('I', st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec, 0, path, len + 1);
+#endif
+	}
+	errno = saved;
+	return ret;
+}
+INTERPOSE(my_rename, rename)
 
 /*
  * The clock of a program begins with the second in the file LOG.same, if there is one, and goes on

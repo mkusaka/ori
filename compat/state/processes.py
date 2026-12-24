@@ -1,5 +1,5 @@
 """Reads the log of observe.c into trees of processes."""
-import bisect, struct
+import bisect, os, struct
 from dataclasses import dataclass, field
 
 HEAD = struct.Struct("<IIiiqqQ")
@@ -15,6 +15,7 @@ class Process:
     status: object = None  # exit status, "signal n" or None if it is not known
     streams: dict = field(default_factory=lambda: {n: [b"", 0, 0] for n in range(3)})
     signals: list = field(default_factory=list)
+    indexes: list = field(default_factory=list)  # (time of the record, path, time of modification in ns) of each index it wrote
     children: list = field(default_factory=list)
     test: int = 0
     start: int = 0
@@ -132,6 +133,8 @@ def read(data, ends):
             exits[pid] = time
         elif kind == "K" and current:
             current.signals.append(f"{a} to another process" if b else a)
+        elif kind == "I" and current:
+            current.indexes.append((time, os.path.normpath(strings(payload)[0]), a))
         elif kind == "W" and a in live:
             end(live.pop(a), ended(b))
         elif kind in "012" and current:

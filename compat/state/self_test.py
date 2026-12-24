@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Controls of the comparison: every kind of difference must be found, and what
 is normalised must not be. Uses upstream only."""
-import argparse, base64, errno, fnmatch, hashlib, io, json, os, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
+import argparse, base64, errno, fnmatch, hashlib, io, json, os, re, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
 from pathlib import Path
 
-import compare, processes, programs, run, snapshot
+import compare, packs, processes, programs, run, snapshot
 
 WORK = Path(os.environ.get("ORI_WORK", Path(__file__).resolve().parents[2] / ".work"))
 GIT = WORK / "upstream-install/bin/git"
@@ -39,7 +39,7 @@ class Repository:
 
     def changes(self, script):
         self.sh(script)
-        changed, removed, _ = self.snapshots.take()
+        changed, removed, *_ = self.snapshots.take()
         return changed, removed
 
 
@@ -80,7 +80,7 @@ def states(directory):
         ("the target of a link", "ln -sf d l", "l"),
         ("an empty directory", "mkdir empty", "empty/"),
         ("a hard link", "ln a hard", "a"),
-        ("the end of a large file", "dd if=/dev/zero of=large bs=1048576 count=2 2>/dev/null; echo 1 >>large", "large"),
+        ("the end of a large file", "dd if=/dev/zero of=large bs=1048576 count=5 2>/dev/null; echo 1 >>large", "large"),
         ("a second temporary file with the same contents", "echo x >.merge_file_aaaaaa && echo x >.merge_file_bbbbbb", ".merge_file_{6fcf9dfbd479ed82} 1"),
     ]:
         changed, removed = repo.changes(script)
@@ -260,9 +260,20 @@ def messages(directory):
 def layouts(directory):
     """Damage in files that a parser could overlook."""
     trash = Path(directory) / "r"
-    env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), "GIT_CONFIG_NOSYSTEM": "1"}
+    env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), **QUIET}
     for who in "AUTHOR", "COMMITTER":
         env |= {f"GIT_{who}_NAME": "A", f"GIT_{who}_EMAIL": "a@b", f"GIT_{who}_DATE": "1112354055 +0200"}
+    subprocess.run(["sh", "-c", "git init -q r; cd r; for i in 1 2 3; do git commit -q --allow-empty -m $i; git repack -q; done"], cwd=directory, env=env, check=True)
+    s = snapshot.Snapshots(trash, snapshot.Store(Path(directory) / "store"), int(time.time()) + 3600, GIT)
+    lines = []
+    for n in 0, 1:
+        pack = sorted(path.name for path in trash.glob(".git/objects/pack/*.pack"))[n]
+        for path in trash.glob(".git/objects/pack/multi-pack-index*"):
+            path.unlink()
+        subprocess.run([GIT, "multi-pack-index", "write", "--bitmap", f"--preferred-pack={pack}"], cwd=trash, env=env, check=True, stderr=subprocess.DEVNULL)
+        s.take()
+        lines.append(compare.split(s.state[".git/objects/pack/multi-pack-index"]))
+    check("shows another preferred pack of a multi-pack-index as a difference in the layout only", lines[0][0] == lines[1][0] and lines[0][1] != lines[1][1], str(lines))
     commit = "git init -q r; cd r; git commit -q --allow-empty -m one; "
     table = "git init -q --ref-format=reftable r; cd r; git commit -q --allow-empty -m one; " \
             "for i in $(seq 900); do echo create refs/heads/f$i HEAD; done | git update-ref --stdin; git pack-refs"
@@ -411,6 +422,170 @@ def observer(directory):
     check("finds other input and other variables", kinds == [[], ["stdin", "stdout"], ["variables"]], str(kinds))
 
 
+def bitmaps(directory):
+    """No bit of a bitmap, a reverse index or a multi-pack-index can change, with a correct trailer, without a difference in
+    the normal form; the order of the objects in packs can."""
+    env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), **QUIET}
+    for who in "AUTHOR", "COMMITTER":
+        env |= {f"GIT_{who}_NAME": "A", f"GIT_{who}_EMAIL": "a@b", f"GIT_{who}_DATE": "1112354055 +0200"}
+
+    def sh(script, cwd):
+        subprocess.run(["sh", "-ec", script], cwd=cwd, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def sealed(data, rawsz):
+        return bytes(data) + snapshot.algorithm(rawsz)(bytes(data)).digest()
+    for name, rawsz in ("sha1", 20), ("sha256", 32):
+        trash = Path(directory, name)
+        trash.mkdir()
+        sh(f"""git init -q --object-format={name}; git config pack.writeBitmapLookupTable true; git config bitmapPseudoMerge.all.pattern refs/
+            git config bitmapPseudoMerge.all.threshold now; git config bitmapPseudoMerge.all.stableThreshold never
+            for i in $(seq 120); do mkdir -p d$((i % 4)); echo $i >d$((i % 4))/f; git add .; git commit -q -m $i; git branch b$i; done
+            git tag -am t t; git repack -q -d; echo x >x; git add x; git commit -q -m x; git repack -q -d
+            git multi-pack-index write --bitmap; cp .git/objects/pack/multi-pack-index .""", trash)
+        s = snapshot.Snapshots(trash, snapshot.Store(Path(directory) / "store"), int(time.time()) + 3600, GIT)
+        s.take()
+
+        def normal(data):
+            if data[:4] == b"BITM":
+                return packs.parse_bitmap(data, s.owners, s.objects, s.names)
+            if data[:4] == b"RIDX":
+                return packs.parse_reverse(data, s.owners, rawsz)
+            return packs.layer_text(packs.Layer(data, None, None, s.indexes, s.packs), s.names)
+        directory_of_packs = trash / ".git/objects/pack"
+        files = [next(directory_of_packs.glob("*.bitmap")), max(directory_of_packs.glob("pack-*.rev"), key=lambda path: path.stat().st_size), directory_of_packs / "multi-pack-index"]
+        for path in files:
+            data, missed, first = path.read_bytes(), [], normal(path.read_bytes())
+            check(f"reads {path.suffix or path.name}, {name}", not re.search("WRONG|known", first) and (path.suffix != ".bitmap" or "pseudo-merge of" in first), first[:500])
+            # The first four bytes are looked at before.
+            for bit in range(32, 8 * (len(data) - rawsz), 11 if path.suffix == ".bitmap" else 37):
+                changed = bytearray(data[:-rawsz])
+                changed[bit // 8] ^= 1 << bit % 8
+                try:
+                    if normal(sealed(changed, rawsz)) == first:
+                        missed.append(bit)
+                except (packs.Corrupt, ValueError, IndexError, KeyError, struct.error):
+                    pass
+            check(f"finds every bit of {path.suffix or path.name}, {name}", not missed, str(missed[:20]))
+        # One object fewer in the bitmap of one commit, through the whole comparison and with the rules of t5326
+        path, before = files[0], dict(s.state)
+        data = path.read_bytes()
+        r = packs.Bits(data, 12 + rawsz)
+        for _ in range(4):
+            r.ewah(exact=True)
+        changed = bytearray(data[:-rawsz])
+        changed[r.position + 6 + 8 + 8 + 7] ^= 1  # its first literal word
+        path.chmod(0o644)
+        path.write_bytes(sealed(changed, rawsz))
+        path.chmod(0o444)
+        s.take()
+        shown = next(p for p in before if p.endswith(".bitmap"))
+        sides = [argparse.Namespace(result={}, states=[("1", 0, {shown: line}, [], {})]) for line in (before[shown], s.state[shown])]
+        found = list(compare.compare_states(*sides))
+        known = [r for r in compare.read_rules(compare.DIFFERENCES.read_text()) if r[0] == "t5326-*"]
+        text = s.store.get(s.state[shown].split()[1]).decode(errors="replace")
+        check(f"finds one object that is missing in the bitmap of a commit, {name}", [f[0] for f in found] == ["state"] and "WRONG without" in text
+              and not any(compare.by_rules(compare.about(known, f[0], f[2]), *(compare.text(v, s.store).splitlines() for v in f[3:]))[1] for f in found), str(found))
+        # Another order of the same objects is a difference in the layout only.
+        sh("rm .git/objects/pack/multi-pack-index*; touch -t 200001010000 $(ls .git/objects/pack/*.pack | head -1); git multi-pack-index write --bitmap", trash)
+        one = s.take() and s.state[shown]
+        sh("rm .git/objects/pack/multi-pack-index*; touch $(ls .git/objects/pack/*.pack | head -1); touch -t 200001010000 $(ls .git/objects/pack/*.pack | tail -1);"
+           "git multi-pack-index write --bitmap", trash)
+        two = s.take() and s.state[shown]
+        one, two = compare.split(one), compare.split(two)
+        check(f"takes another order in a bitmap as a difference in the layout only, {name}", one[0] == two[0] and one[1] != two[1], f"{one} {two}")
+        # Layers, also those that no chain names, and packs with other names
+        sh("""rm .git/objects/pack/multi-pack-index*; git multi-pack-index write --incremental --bitmap
+            for i in 1 2; do echo $i >y; git add y; git commit -q -m y$i; git repack -q -d; git multi-pack-index write --incremental --bitmap $n; n=--no-write-chain-file; done
+            mkdir o; for f in .git/objects/pack/pack-*.*; do cp $f o/$(basename $f | sed s/pack-/other-/); done""", trash)
+        s.take()
+        layered = [s.store.get(line.split()[1]) for p, line in s.state.items() if "index.d/multi" in p and p.endswith(("x", "p"))]
+        others = {line.split()[0] for p, line in s.state.items() if p.startswith("o/") and p.endswith(".rev")}
+        check(f"reads the layers of a multi-pack-index and packs with other names, {name}", len(layered) == 6 and all(text[:5] in (b"midx ", b"bitma") for text in layered)
+              and not any(b"WRONG" in text or b"known" in text for text in layered) and others == {"rev"}, f"{others} {[t[:300] for t in layered]}")
+        # A pack that does not have what its index says
+        path = min(directory_of_packs.glob("*.pack"), key=lambda path: path.stat().st_size)
+        data = bytearray(path.read_bytes()[:-rawsz])
+        data[-1] ^= 1
+        path.chmod(0o644)
+        path.write_bytes(sealed(data, rawsz))
+        s.take()
+        check(f"finds a damaged pack, {name}", b"WRONG" in {s.store.get(line.split()[1]) for p, line in s.state.items() if p.endswith(".pack")})
+
+
+def formats(directory):
+    """No bit of a reftable, a commit-graph with changed paths, or an index with an untracked cache can change without a difference."""
+    env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), **QUIET}
+    for who in "AUTHOR", "COMMITTER":
+        env |= {f"GIT_{who}_NAME": "A", f"GIT_{who}_EMAIL": "a@b", f"GIT_{who}_DATE": "1112354055 +0200"}
+    for name, rawsz in ("sha1", 20), ("sha256", 32):
+        trash = Path(directory, name)
+        trash.mkdir()
+        subprocess.run(["sh", "-ec", f"""git init -q --object-format={name} --ref-format=reftable
+            for i in $(seq 40); do mkdir -p d$((i % 4)); echo $i >d$((i % 4))/f; git add .; git commit -q -m $i; done
+            git rev-list HEAD >l; for i in $(seq 25); do n=0; while read o; do n=$((n + 1)); echo "create refs/heads/x$i-$n $o"; done <l; done >u
+            git update-ref --stdin <u; rm l u; git pack-refs --all; git commit-graph write --reachable --changed-paths
+            git config core.untrackedCache true; echo d >d1/.gitignore; echo z >d1/new
+            git update-index --index-version 4 --force-untracked-cache; git status; sleep 1; git status"""],
+                       cwd=trash, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        s = snapshot.Snapshots(trash, snapshot.Store(Path(directory) / "store"), int(time.time()) + 3600, GIT)
+        s.take()
+        table = max((trash / ".git/reftable").glob("*.ref"), key=lambda path: path.stat().st_size)
+        for path, read in ((table, lambda data: snapshot.parse_reftable(data, s.now)),
+                           (trash / ".git/objects/info/commit-graph", lambda data: snapshot.parse_graph(data, s.names, s.now)),
+                           (trash / ".git/index", lambda data: snapshot.parse_index(data, [trash], {}))):
+            data = path.read_bytes()
+            first, missed, body = read(data), [], data if path == table else data[:-rawsz]
+            check(f"reads {path.name if path != table else 'reftable'}, {name}", "WRONG" not in first and
+                  ("block o" in first and "block i" in first if path == table else "BDAT" in first or "untracked dir" in first), first[:500])
+            for bit in range(32, 8 * len(body), 8 * len(body) // 1000 | 1):
+                changed = bytearray(body)
+                changed[bit // 8] ^= 1 << bit % 8
+                try:
+                    if read(bytes(changed) if path == table else bytes(changed) + snapshot.algorithm(rawsz)(changed).digest()) == first:
+                        missed.append(bit)
+                except (packs.Corrupt, ValueError, IndexError, KeyError, struct.error, zlib.error):
+                    pass
+            check(f"finds every bit of {path.name if path != table else 'reftable'}, {name}", not missed, str(missed[:20]))
+
+
+def restarts(directory):
+    """A script that watches runs again only if it failed and fseventsd started meanwhile; if that happens each time it was not run."""
+    saved, script = (run.pairs, run.events.started, run.events.watching), "t0001-watch"
+    different = ("state", "1", "x", "-", "-", "not repeated")
+    try:
+        for number, (title, listed, fails, exits, starts, runs, lost) in enumerate((
+                ("differs with a new start, then not", True, 1, 0, [1, 0], 2, False),
+                ("differs with a new start, then without one", True, 9, 0, [1, 0], 2, False),
+                ("fails on both sides with a new start, then not", True, 1, 1, [1, 0], 2, False),
+                ("differs without a new start", True, 1, 0, [0], 1, False),
+                ("not in the list, differs with a new start", False, 1, 0, [1], 1, False),
+                ("equal with a new start", True, 0, 0, [1], 1, False),
+                ("differs with a new start four times", True, 9, 0, [1] * 4, 4, True))):
+            base, done = Path(directory, str(number)), []
+
+            def pairs(script, base, lane, timeout):
+                done.append(len(done) + 1)
+                failing = done[-1] <= fails
+                for side in "upstream", "ori":
+                    (out := base / lane / script[:-3] / side).mkdir(parents=True)
+                    (out / "result.json").write_text(json.dumps({"exit": int(failing and exits), "failure": None, "timeout": False}))
+                    (out / "states.jsonl").touch()
+                    (out / "tap").touch()
+                    (out / "log.z").write_bytes(zlib.compress(b""))
+                (base / lane / script[:-3] / "number").write_text(str(done[-1]))
+                return [different] if failing and not exits else []
+            times = iter([x for n, start in enumerate(starts) for x in (f"{n}", f"{n + start}")])
+            run.pairs, run.events.started, run.events.watching = pairs, lambda: next(times), lambda kind: {f"{script}.sh"} if listed else set()
+            _, found, failures = run.run_script(f"{script}.sh", base, "x", 1)
+            kept = [(base / "repeated/x" / f"{script}.{n}" / "number").read_text() for n in range(1, runs)]
+            classes = {d[-1] for d in found}
+            check(f"events: {title}", len(done) == runs and kept == [str(n) for n in range(1, runs)] and (base / "x" / script / "number").read_text() == str(runs)
+                  and (run.events.LOST in classes) == lost == bool(compare.lost(base / "x" / script)) and (bool(classes & {*compare.UNEXPLAINED}) == (fails >= runs and not exits))
+                  and len(failures) == (min(fails, runs) if listed else 0) and next(times, None) is None, f"{done} {kept} {found} {failures}")
+    finally:
+        run.pairs, run.events.started, run.events.watching = saved
+
+
 def reftables(directory):
     trash = Path(directory) / "r"
     env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), "GIT_CONFIG_NOSYSTEM": "1",
@@ -470,7 +645,7 @@ def runs(directory):
             return observe(f"{base}; GIT_DIR=$(cat other) git rev-parse")
         kinds = {kind for kind, *_ in compare.compare_processes(after(one), after(two), "")}
         check(f"finds the {name}", name in kinds, str(kinds))
-    long = [observe(f"cd r; (dd if=/dev/zero bs=1048576 count=2; echo {end}) 2>/dev/null >l; "
+    long = [observe(f"cd r; (dd if=/dev/zero bs=1048576 count=5; echo {end}) 2>/dev/null >l; "
                     "git update-ref refs/l $(git hash-object -w l); git cat-file blob refs/l")
             for end in "12"]
     ends = [[compare.text(v, None) for v in (x, y)] for kind, *_, x, y in compare.compare_processes(*long, "") if kind == "stdout"]
@@ -488,6 +663,69 @@ def runs(directory):
         check(f"forces the clock ({clock})", len(times) == 3 and times[2] - times[1] > 5 * 10 ** 8, str(times))
     child = observe("cd r; git -c alias.x='!kill -9 $$' x")[0].children[0]
     check("sees the signal that ended a child", child.status == "signal 9", str(child))
+
+
+def refused(_):
+    """A rule that would accept everything without saying so does not even start."""
+    def read(*fields):
+        try:
+            return compare.read_rules("\t".join(["t1-*", "both", "state", "x", "y", "proven", "z"][:4] + [*fields, "proven", "z"]) + "\n")
+        except SystemExit:
+            return None
+    check("refuses rules with a pattern for everything", not any(read(*([way + pattern])) for way in ("", *compare.WAYS) for pattern in ("", "x*", "x|", "(x)?")),
+          str([way + pattern for way in ("", *compare.WAYS) for pattern in ("", "x*", "x|", "(x)?") if read(way + pattern)]))
+    check("takes the others", all(read(lines) for lines in ("*", "order", "marks", *compare.FORMS, *(way + "x+" for way in ("", *compare.WAYS)))))
+
+
+def marks(directory):
+    """The rule for the size 0 of racy entries needs that the index had been written in the second of the file, and that the file can be converted."""
+    top = Path(directory)
+    programs.observed(WORK / "upstream-install", top / "p", {"git-gui"})
+    log = top / "log"
+
+    def recorded(name, content, pause):
+        """After git add and one more git add with other attributes `pause` seconds later than the file."""
+        trash = top / name
+        trash.mkdir()
+        log.write_bytes(b"")
+        s = snapshot.Snapshots(trash, snapshot.Store(top / "store"), int(time.time()) + 3600, GIT)
+        script = f"""git init -q . && echo '*.txt -text' >.gitattributes && : >x && git add x && {sys.executable} -c 'import time; time.sleep(1.02 - time.time() % 1)' &&
+            printf '{content}' >f.txt && sleep {pause} && git add f.txt && echo '*.txt text' >.gitattributes && echo x >x && git add x"""
+        subprocess.run(["sh", "-c", script], cwd=trash, check=True, env={"PATH": f"{top}/p/bin:/usr/bin:/bin", "HOME": directory, "ORI_OBSERVE": str(log), **QUIET})
+        return s, argparse.Namespace(states=[["1", 0, *s.take()]], processes=processes.read(log.read_bytes(), [10 ** 9]))
+
+    def ruled(s, run, x, y):
+        known = [r for r in compare.read_rules(compare.DIFFERENCES.read_text()) if r[0] == "t0027-*"]
+        return compare.by_rules(known, x, y, lambda side, entry: compare.Run.raced(run, "1", ".git/index", entry))[1]
+    (top / "owner").mkdir()
+    (top / "owner/a").write_text("a")
+    s = snapshot.Snapshots(top / "owner", snapshot.Store(top / "store"), int(time.time()) + 3600, GIT)
+    before = s.take()[0]["a"]
+    os.chown(top / "owner/a", -1, group := next(g for g in (*os.getgroups(), 12345) if g != os.stat(top / "owner/a").st_gid))
+    check("finds another group of a file", "owner" not in before and s.take()[0]["a"] == f"{before} owner {os.getuid()} {group}")
+    results = {}
+    for name, content, pause in ("racy", "a\\r\\nb\\r\\n", 0), ("later", "a\\r\\nb\\r\\n", 1.1), ("lf", "a\\nb\\n", 0):
+        s, run = recorded(name, content, pause)
+        lines = s.store.get(run.states[0][2][".git/index"].split()[1]).decode().splitlines()
+        size = len(content.replace("\\r", "r").replace("\\n", "n"))
+        whole, zero = ([re.sub(r"(?<=\tstat file size )\d+(?= valid 0 extended 0 flags 0000 length 5$)", str(n), line) for line in lines] for n in (size, 0))
+        if zero != lines:  # an entry that got the size 0 although it is not racy
+            path = top / name / ".git/index"
+            data = bytearray(path.read_bytes()[:-20])
+            position = data.index(b"f.txt\0")
+            data[position - 23] ^= 1
+            path.write_bytes(bytes(data) + hashlib.sha1(data).digest())
+            wrong, = [line for line in s.store.get(s.take()[0][".git/index"].split()[1]).decode().splitlines() if "f.txt" in line]
+            check("finds a size in an index that is neither 0 nor that of the file", f"stat file-size size {size ^ 1} " in wrong, wrong)
+            data[position - 26:position - 22] = bytes(4)
+            path.write_bytes(bytes(data) + hashlib.sha1(data).digest())
+            run.states.append(["1", 0, *s.take()])
+            run.states.pop(0)
+        results[name] = zero == lines, "f.txt" in run.states[0][5].get(".git/index", {}), ruled(s, run, whole, zero), \
+            [ruled(s, argparse.Namespace(states=states, processes=p), whole, zero) for states, p in (
+                (run.states, []), ([state[:5] for state in run.states], run.processes))]
+    check("takes the size 0 of a racy entry only if the index had been written in the second of a file that can be converted",
+          results == {"racy": (True, True, "proven", ["", ""]), "later": (False, True, "", ["", ""]), "lf": (False, True, "", ["", ""])}, str(results))
 
 
 def texts(_):
@@ -732,7 +970,9 @@ def rules(_):
     marked = [("1b76360d2432b69f970d2ce5cd6f0772e85f8f22", "name  with 'sq' and $x", 46), ("351f4ba825db77a6a48f03bd3652b8660539c8d9", "test.i", 100)]
     checked = lambda *sizes: [entry(oid, path, "file", size) for (oid, path, _), size in zip(marked, sizes)]
     bug = ["START", "init handshake complete", "IN: clean a 57 [OK] -- OUT: 57 . [OK]", "STOP"]
+    packed3 = [[f"{oid} commit 217", f"{oid} tree 69", f"{oid} blob 6"] for oid in (H, G)]
     delay = "test-tool rot13-filter --log=bug.log clean smudge delay"
+    packed = [f"{H} commit 200 130 12", f"{G} blob   7 16 142", "non delta: 2 objects", "x.pack: ok", f"objects/pack/pack-{H}.pack: ok"]
     deepest = "tree /deep/deeper1/deepest "
     parts = ("region_enter", "", 1, "index", '"label":"do_write_index","msg":"/t/sparse-index/.git/index.lock"'), ("region_enter", "", 2, "cache_tree", '"label":"write"'), \
         ("region_leave", '"t_rel":"<time>",', 2, "cache_tree", '"label":"write"'), ("data", '"t_abs":"<time>","t_rel":"<time>",', 2, "index", '"key":"write/version","value":"3"'), \
@@ -759,6 +999,24 @@ def rules(_):
                                         ("t0001-x", "git --man-path", "share/man"))),
         ("t0021-x", "stdout", "git commit -m one", [" 9 files changed, 8 insertions(+)"], [" 9 files changed, 9 insertions(+)"],
          [([" 9 files changed, 7 insertions(+)"],), ([],), ([" 8 files changed, 9 insertions(+)"],), ([" 9 files changed, 9 insertions(+)", "x"],), ("where", "git commit -m two"), ("t0022-x",)]),
+        *((t, *rest) for t in ("t5326-x", "t5327-x") for rest in [
+            ("layout", ".git/objects/pack/multi-pack-index-{}.bitmap", ["1"], ["2"], [("t5310-x",), ("where", ".git/objects/pack/pack-{}.bitmap")]),
+            ("layout", "partial-clone.git/objects/pack/pack-{}.pack", ["1"], ["2"], [("where", ".git/objects/pack/pack-{}.pack")]),
+            ("state", "partial-clone.git/have", packed, [packed[3], f"{G} blob   5 21 90 1 {H}", packed[0], f"objects/pack/pack-{G}.pack: ok", "non delta: 1 object", "chain length = 1: 1 object"],
+             [([packed[0], *packed[2:]],), ([packed[0], packed[1].replace("blob", "tree"), *packed[2:]],), ([*packed[:4], f"objects/pack/pack-{G}.pack: bad"],),
+              ([*packed, "error: x"],), ([*packed[:3], "x.pack: bad", packed[4]],), ("where", "have")]),
+            ("stdout", "git clone --no-local --bare . clone.git > sh -c git-upload-pack x", ["1"], ["2"], [("where", "git fetch . > sh -c git-upload-pack x")]),
+            ("stdin", "git clone --no-local --bare . clone.git > git index-pack --stdin x", ["1"], ["2"], [("where", "git fetch . > git index-pack --stdin x")]),
+            ("started", f"git verify-pack -v objects/pack/pack-{H}.pack", ["-"], ["started"], [("where", "git verify-pack -v x")])]),
+        ("t5334-x", "stdout", "git -c core.multiPackIndex=false cat-file --batch-all-objects --batch-check --unordered", [*packed3[0], *packed3[1]], [*packed3[1], *packed3[0]], [
+            (packed3[0],), ([*packed3[1], *packed3[0], "x"],), ([*packed3[1], *packed3[0][::-1]],), ([*packed3[1][:2], *packed3[0], packed3[1][2]],),
+            ([*packed3[1], *packed3[1]],), ("t5310-x",), ("where", "git cat-file --batch-all-objects --batch-check")]),
+        ("t5326-x", "state", "actual", ["a", "b"], ["b", "a"], [(["a"],), (["b", "a", "a"],), (["b", "c"],), ("where", "expect")]),
+        ("t5326-x", "stdout", "git rev-list --objects --use-bitmap-index second", ["a", "b"], ["b", "a"], [(["a"],), (["b", "c"],), ("where", "git rev-list --objects second")]),
+        ("t5326-x", "layout", ".git/objects/pack/pack-{12}.bitmap.bak", ["1"], ["2"], [("where", ".git/objects/pack/pack-{12}.bitmap"), ("t5310-x",)]),
+        ("t0027-x", "state", ".git/index", ["a", *checked(74, 0)], ["a", *checked(0, 74)], [
+            (["b", *checked(0, 74)],), (["a", *checked(0, 74), "x"],), (["a", *checked(75, 74)],), (["a", checked(0)[0].replace("stat file", "stat file-size"), checked(0, 74)[1]],),
+            (["a", checked(0)[0].replace("1b763", "2b763"), checked(0, 74)[1]],), ("t0022-x",), ("where", "x/.git/index")]),
         # Two rules for lines of one file
         ("t0021-x", "state", ".git/index", [*checked(46, 0), written(57)], [*checked(0, 100), written(0)],
          [([*checked(0, 100), written(5)],), ([*checked(5, 100), written(0)],), ([checked(0)[0], written(0)],), ([*checked(0, 100), written(0), "x"],)]),
@@ -801,7 +1059,7 @@ def rules(_):
         def explained(script, where, y):
             known = [r for r in every if fnmatch.fnmatch(script, r[0]) and not r[1].startswith("*")]
             known = [[*r[:4], r[4].removesuffix(" threads"), r[5]] for r in known]
-            return compare.by_rules(compare.about(known, kind, where), x, y)[1]
+            return compare.by_rules(compare.about(known, kind, where), x, y, lambda *_: True)[1]
         found = [explained(script, where, y)] + [
             explained(script, other[1], y) if other[0] == "where" else explained(script, where, *other) if isinstance(other[0], list) else explained(*other, where, y)
             for other in others]
@@ -943,7 +1201,7 @@ def servers(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, reftables, observer, runs, forks, servers:
+        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, bitmaps, formats, restarts, refused, marks, reftables, observer, runs, forks, servers:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)
