@@ -26,8 +26,9 @@ elif name == "processes: no fsync" and args[0] == "update-ref":
     env["GIT_TEST_FSYNC"] = "0"
 # Without close_fds: what Git leaves in the background shall have the pipe on which compat/diff waits for it.
 done = subprocess.run([git, *args], capture_output=True, env=env, close_fds=False)
-if name == "a process left behind" and args[0] == "commit" and os.fork() == 0:
-    os.setsid()
+if (name == "a process left behind" or name == "a process left in the group") and args[0] == "commit" and os.fork() == 0:
+    if name == "a process left behind":
+        os.setsid()
     os.closerange(0, 3)
     time.sleep(90)
     os._exit(0)

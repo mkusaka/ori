@@ -294,6 +294,19 @@ def work(group):
     return None if any(x[2][0] == "R" for x in found) else [(x[1], x[3]) for x in found]
 
 
+def end_group(group):
+    """Ends what a line leaves behind in the process group that shell() made for it."""
+    listing = subprocess.run(["ps", "-axo", "pgid=,pid="], capture_output=True, text=True).stdout
+    members = [int(pid) for pgid, pid in map(str.split, listing.splitlines()) if int(pgid) == group]
+    if group in members:
+        return  # the shell of the line is gone, so that this is another group with the same number
+    for pid in members:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 def wait(process, waits):
     """communicate(), for a line that does not end only until its programs just wait."""
     start = time.time()
@@ -332,6 +345,8 @@ def shell(first, script, root, variables, cases=HERE / "cases", together=False, 
         return done
     finally:
         os.close(ended)
+    if left:
+        end_group(p.pid)
     done = subprocess.CompletedProcess(script, p.returncode, out, err)
     done.left = left
     return done
@@ -406,6 +421,12 @@ def clean(value, prefix, root):
 
 # More than one command, or one that is not a program under test and may start several.
 SEVERAL = re.compile(r"[;|&`\n]|\$\(|^(?!\s*(\w+=\S*\s+)*(git|scalar)\b)")
+
+
+def observable(line):
+    """Whether statuses() can run the line. The observers would be in the way of one that asks for the number of a
+    process, and of alarm(): they would get the signal, and a program without end would go on until TIMEOUT."""
+    return bool(SEVERAL.search(line.removeprefix("known:"))) and not line.startswith("waits:") and not re.search(r"\$!|\balarm\b", line)
 
 
 def observers(directory, bin_dir, pipe):
@@ -637,7 +658,7 @@ def main():
         jobs += [(name, setup, line, variant) for variant in variants for line in lines
                  if line and not line.startswith("#")]
     if args.only_statuses:
-        jobs = [j for j in jobs if SEVERAL.search(re.sub("^known:", "", j[2])) and not j[2].startswith("waits:") and "$!" not in j[2]]
+        jobs = [j for j in jobs if observable(j[2])]
 
     def normalize(value, prefix):
         return value.replace(os.fsencode(prefix), b"<prefix>") if isinstance(value, bytes) else value
@@ -682,8 +703,7 @@ def main():
         variables = dict(word.split("=", 1) for word in variant.split())
         waits, limited = line.startswith("waits:"), bool(LIMIT.search(line) or LIMIT.search(setup))
         script = line.removeprefix("known:").removeprefix("waits:")
-        # The observers would also be in the way of a line that asks for the number of a process.
-        several = bool(SEVERAL.search(script)) and not waits and "$!" not in script
+        several = observable(line)
         # Every thread prepares each area once.
         areas = thread.__dict__.setdefault("areas", {})
         root = areas.get((name, variant))
