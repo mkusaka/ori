@@ -259,6 +259,16 @@ int main(int argc, char **argv)
 	if (!strcmp(how, "read")) write(1, data, read(0, data, 4));
 	if (!strcmp(how, "getchar")) { putchar(getchar()); puts("ut"); }
 	if (!strcmp(how, "fork")) { if (!fork()) { write(1, "out\n", 4); _exit(3); } waitpid(-1, &status, 0); }
+	if (!strcmp(how, "background")) {
+		int ends[2];
+		pipe(ends);
+		for (int i = 0; i < 200; i++) {
+			if (!fork()) { if (fork()) _exit(0); _exit(3); }
+			waitpid(-1, &status, 0);
+		}
+		close(ends[1]);
+		read(ends[0], data, 1);  /* until all have ended */
+	}
 	if (!strcmp(how, "clock")) {
 		pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
 		pthread_cond_t c = PTHREAD_COND_INITIALIZER;
@@ -314,6 +324,8 @@ def observer(directory):
     p, = observe("fork")
     check("sees a process without a program of its own", p.streams[1][1] == 0 and [(c.argv, c.status, c.streams[1][0]) for c in p.children]
           == [(["(fork)"], 3, b"out\n")], str(p))
+    found = [(p.status, [[(g.status, g.children) for g in c.children] for c in p.children]) for p in observe("background")]
+    check("sees the parent of a process also if that ends at once", found == [(5, [[(3, [])]] * 200)], str(found)[:300])
     for start in 0, 1700000000, int(time.time()) + 9000:
         Path(f"{log}.same").write_text(str(start or ""))
         if not start:
