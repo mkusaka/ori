@@ -299,6 +299,21 @@ def preferred(git, _):
         print(f"  {name}: {hashlib.sha1(bitmap.read_bytes()).hexdigest()}")
 
 
+def unordered(git, _):
+    """t5334, git cat-file --batch-all-objects --unordered without the multi-pack-index: pack after pack, the newest by
+    its time in seconds first, and those of one second in the order of the directory."""
+    t = Trash(git)
+    t.sh("export GIT_AUTHOR_DATE=@1112354055 GIT_COMMITTER_DATE=@1112354055; git init -q; git config maintenance.auto false; for i in 1 2 3; do echo $i >$i; git add $i; git commit -q -m $i; git repack -q -d; done")
+    now = int(time.time()) - 9
+    packs = sorted((t.path / ".git/objects/pack").glob("*.pack"))
+    owner = {oid: n for n, pack in enumerate(packs, 1) for oid in t.sh(f"git show-index <{pack.with_suffix('.idx')} | cut -d' ' -f2").split()}
+    for name, newest in ("all in the same second", None), *((f"pack {n} one second newer", pack) for n, pack in enumerate(packs, 1)):
+        for pack in packs:
+            os.utime(pack, (now + (pack == newest),) * 2)
+        lines = [line.split() for line in t.sh("git cat-file --batch-all-objects --batch-check --unordered").splitlines()]
+        print(f"  {name}: {' '.join(f'{kind}-of-{owner[oid]}' for oid, kind, _ in lines)}")
+
+
 def delta_threads(git, times):
     """t5319.57: the names of the packs that git repack -adf makes from the same objects, first with one thread."""
     with tempfile.TemporaryDirectory() as directory:
@@ -348,7 +363,7 @@ def counted(t, times, script, status):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, delta_threads, helper_end, push_options)}
+PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, unordered, delta_threads, helper_end, push_options)}
 
 
 def main():

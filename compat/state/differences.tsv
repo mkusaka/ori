@@ -7,6 +7,7 @@
 # "order of <regular expression>" if only such lines are in another order, "order but <regular
 # expression>" if both have the same lines besides such ones, "distinct but <regular expression>"
 # likewise, however often each comes,
+# "order in <regular expression>" if both consist of such groups of lines, in another order,
 # "words <regular expression>" if only such words are missing or additional, in any place,
 # "signatures" if both are equal with each signature of GnuPG shown without its time and numbers,
 # "bodies" if both traces of curl are equal with the bodies of the answers instead of their chunks.
@@ -82,6 +83,7 @@ t5327-*	linux	state	partial-clone\.git/have	listed	proven	proofs.py preferred an
 t5327-*	linux	stdout	git clone --no-local --bare .* > sh -c git-upload-pack .*	*	proven	proofs.py preferred and delta_threads: the clone has the same objects, in an order and with deltas that depend on the preferred pack and on threads; the objects are compared in the state
 t5327-*	linux	stdin	git clone --no-local --bare .* > git index-pack --stdin .*	*	proven	proofs.py preferred and delta_threads: the clone has the same objects, in an order and with deltas that depend on the preferred pack and on threads; the objects are compared in the state
 t5327-*	linux	started	git verify-pack -v objects/pack/pack-[0-9a-f]{40}\.pack	*	proven	proofs.py preferred and delta_threads: the clone has the same objects, in an order and with deltas that depend on the preferred pack and on threads
+t5334-*	both	stdout	git -c core\.multiPackIndex=false cat-file --batch-all-objects --batch-check --unordered	order in [0-9a-f]{40} commit \d+\n[0-9a-f]{40} tree \d+\n[0-9a-f]{40} blob \d+	proven	proofs.py unordered: pack after pack, here with a commit, a tree and a blob each; the newest second first, then the order of the directory
 t5326-*	linux	state	actual	order	proven	proofs.py preferred: the pack with the oldest time in seconds comes first
 t5326-*	linux	stdout	git rev-list .*--use-bitmap-index second.*	order	proven	proofs.py preferred: the pack with the oldest time in seconds comes first
 t5326-*	linux	layout	\.git/objects/pack/(multi-pack-index|pack)-[^/]*\.bitmap\.bak	*	proven	proofs.py preferred and delta_threads: a copy of the bitmap, whose objects are checked and whose bits have another order

@@ -47,7 +47,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
 UP = WORK / "upstream"
 LANES = json.loads((ROOT / "compat/harness/lanes.json").read_text())
-RECORDING = ("run.py", "hook.sh", "observe.c", "snapshot.py", "packs.py", "programs.py", "../events.py", "../events.tsv",
+RECORDING = ("run.py", "hook.sh", "observe.c", "snapshot.py", "packs.py", "programs.py", "../events.py", "../events.tsv", "../patterns.py",
              *(("observe_macos.h", "macho.py") if sys.platform == "darwin" else ("observe_linux.h", "elf.py")))
 PORTS = ("LIB_HTTPD_PORT", "LIB_GIT_DAEMON_PORT", "LIB_GIT_SVN_PORT", "SVNSERVE_PORT", "P4DPORT")
 
@@ -152,11 +152,11 @@ class Recorder(threading.Thread):
                 if test == "quit":
                     return
                 try:
-                    changed, removed, names = self.snapshots.take()
+                    changed, removed, *more = self.snapshots.take()
                 except Exception as e:  # reported by run_one
                     self.failure = self.failure or f"after test {test}: {e!r}"
-                    changed, removed, names = {}, [], {}
-                out.write(json.dumps([test, os.path.getsize(self.log), changed, removed, names]) + "\n")
+                    changed, removed, *more = {}, [], {}, {}
+                out.write(json.dumps([test, os.path.getsize(self.log), changed, removed, *more]) + "\n")
                 if test.isdigit():
                     self.before(int(test) + 1)
                 with open(f"{self.pipe}.reply", "w") as reply:

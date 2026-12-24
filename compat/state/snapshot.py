@@ -6,11 +6,13 @@ of both implementations, and brought into a text form, so that a difference can
 be read. What a normal form leaves out is listed in NORMALISED; everything that
 is not mentioned there is compared byte for byte.
 """
-import bisect, hashlib, os, re, stat, struct, subprocess, tempfile, time, zlib
+import bisect, hashlib, os, re, stat, struct, subprocess, sys, tempfile, time, zlib
 from pathlib import Path
 
+sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
 import packs
 from packs import Corrupt, algorithm, checksum
+from patterns import accepting
 
 NORMALISED = {
     "index-stat": "Times, device, inode and owner of the entries of an index differ between runs. Each entry shows "
@@ -243,8 +245,9 @@ def ewah(r):
     return found
 
 
-def parse_index(data, worktrees, shared):
-    """`shared` maps the name of a shared index to that of its normal form."""
+def parse_index(data, worktrees, shared, marked=None):
+    """`shared` maps the name of a shared index to that of its normal form. `marked` gets the entries whose size is 0 to mark
+    them as racy, with the second of their file and whether the file has a CRLF, so that git add may convert it."""
     # The names of the objects have the length for which the end of the file is
     # its hash. With index.skipHash it is zero.
     for rawsz in 20, 32:
@@ -273,6 +276,15 @@ def parse_index(data, worktrees, shared):
             if any(r.take((start - r.position) % 8)):
                 raise Corrupt("padding")
         state = recorded_stat((*fields[:6], *fields[7:9]), name, worktrees if name else (), size)
+        if marked is not None and not size and state == "file":
+            for worktree in worktrees:
+                try:
+                    path = os.path.join(os.fsencode(worktree), name)
+                    if (st := os.lstat(path)).st_size and stat.S_ISREG(st.st_mode):
+                        marked[show(name)] = [st.st_mtime_ns // 10 ** 9, b"\r\n" in Path(os.fsdecode(path)).read_bytes()]
+                    break
+                except OSError:
+                    continue
         out.append(f"{mode:06o} {oid} {flags >> 12 & 3} {show(name)}\tstat {state} size {size} "
                    f"valid {flags >> 15} extended {flags >> 14 & 1} flags {extended:04x} length {flags & 0xfff}{more}")
     entries_end, headers = r.position, b""
@@ -547,6 +559,9 @@ PUSHER = re.compile(rb"^(pusher )SHA256:[A-Za-z0-9+/]{43}(?= )", re.M)
 AUTHOR = re.compile(rb"^( ?(?:author|committer|tagger) .*> )(\d+)(?= [+-]\d{4}$)", re.M)
 
 
+for pattern in REFLOG, SIGNATURE, DATE, EXECUTABLE, PUSHER, AUTHOR, HEX_NAME:
+    accepting(pattern.pattern, pattern.flags, "snapshot.py")
+
 GONE = FileNotFoundError, NotADirectoryError  # also if a directory above it has gone
 
 
@@ -556,7 +571,7 @@ class Snapshots:
         self.root, self.store, self.since, self.git = str(root), store, since, git
         self.cache, self.state = {}, {}
         self.names, self.seen, self.normal, self.directories = Names(), set(), {}, {}
-        self.racy, self.usual = [], None
+        self.racy, self.usual, self.marked = [], None, {}
         # What packs.py checks bitmaps and indexes against; it is kept when the files go.
         self.objects, self.indexes, self.owners = packs.Objects(), {}, {}
 
@@ -726,7 +741,7 @@ class Snapshots:
                 if algorithm(len(name) // 2)(whole).hexdigest() == name:
                     return "object", self.normal.get(name, whole[:whole.index(b"\0")]), data
             elif data[:4] == b"DIRC" and len(data) >= 32:
-                return "index", parse_index(data, self.worktrees(path), self.shared).encode(), data
+                return "index", parse_index(data, self.worktrees(path), self.shared, self.marked.setdefault(path, {})).encode(), data
             elif data[:4] == b"REFT":
                 return "reftable", parse_reftable(data, self.now).encode(), data
             elif data[:4] == b"MIDX":
@@ -858,7 +873,9 @@ class Snapshots:
         return self.directories.get(path, [path])
 
     def take(self):
-        """The changes since the last call: (new lines by path, removed paths, new names of objects)."""
+        """The changes since the last call: (new lines by path, removed paths, new names of objects, racy entries of
+        each new index, see parse_index())."""
+        self.marked = {}
         self.until = int(time.time()) + 1
         if os.path.isdir(self.root):
             root = os.stat(self.root)
@@ -907,7 +924,7 @@ class Snapshots:
         changed = {p: line for p, line in new.items() if self.state.get(p) != line}
         removed = [p for p in self.state if p not in new]
         self.state = new
-        return changed, removed, names
+        return changed, removed, names, {path: entries for path, entries in self.marked.items() if entries}
 
     def owner(self, st):
         """Only if it is not that of the trash directory."""
