@@ -76,6 +76,8 @@ crates/gitcore/src/connect.rs	git_tcp_connect_sock	block	as_ref,connect,freeaddr
 crates/gitcore/src/connect.rs	git_connect_git	block	dup	duplicates a descriptor that we own.	U11
 crates/gitcore/src/connect.rs	git_connect	block	signal	restores the default disposition.	U05
 crates/gitcore/src/copy.rs	copy_times	block	utime	both arguments are valid for the call.	U09
+crates/gitcore/src/cstdlib.rs	strcasecmp	block	strncasecmp	strncasecmp() reads up to `len` bytes of both.	U15
+crates/gitcore/src/cstdlib.rs	strcasestr	block	strcasestr	both are NUL-terminated, and the result points into the first.	U15
 crates/gitcore/src/csum_file.rs	truncate	block	ftruncate,lseek	plain system calls.	U11
 crates/gitcore/src/daemon.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
 crates/gitcore/src/daemon.rs	lookup_hostname	block	-	getaddrinfo() returned an address of that family.	U10

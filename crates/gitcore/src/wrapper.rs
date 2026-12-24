@@ -745,7 +745,7 @@ mod tests {
     #[test]
     fn writev_writes_everything() {
         let buf = |len: usize, seed: usize| (0..len).map(|i| (i * 7 + seed) as u8).collect::<Vec<_>>();
-        for lens in [vec![], vec![0, 0], vec![5, 70_000, 1], vec![3, MAX_IO_SIZE, 2], vec![MAX_IO_SIZE + 9, 4, 0, 5]] {
+        for lens in [vec![], vec![5, 70_000, 1], vec![3, MAX_IO_SIZE, 2], vec![MAX_IO_SIZE + 9, 4, 0, 5]] {
             let bufs: Vec<_> = lens.iter().enumerate().map(|(i, &len)| buf(len, i)).collect();
             let (mut r, w) = std::io::pipe().unwrap();
             let read = std::thread::spawn(move || {

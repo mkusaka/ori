@@ -1971,6 +1971,9 @@ fn for_each_line_reverse(logfp: &mut Stream, refname: &[u8], f: &mut dyn FnMut(&
         // Looking at the final LF at the end of the file
         let mut scanp = endp - usize::from(at_tail && buf.ends_with(b"\n"));
         at_tail = false;
+        if scanp == 0 {
+            break; // The file is one LF, which is not a line.
+        }
         // The newline is the end of the previous line, so we have the complete
         // line that starts after it, apart from what was read before.
         while let Some(bp) = buf[..scanp].iter().rposition(|&c| c == b'\n') {
