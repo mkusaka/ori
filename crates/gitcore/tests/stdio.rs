@@ -1,10 +1,15 @@
 //! `Stream` against the streams of the C library of this system: the same
-//! operations on equal descriptors, comparing after each one what arrived.
+//! operations on equal descriptors, comparing after each one what arrived, and
+//! the order of all writes of a process up to its end.
 
-use gitcore::stdio::Stream;
+use gitcore::progress::start_progress;
+use gitcore::repository::the_repository;
+use gitcore::stdio::{self, Stream};
 use gitcore::usage::{errno, set_errno};
 use std::ffi::c_int;
+use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 
@@ -465,5 +470,206 @@ fn reading() {
             })
             .collect();
         compare(&format!("{len} bytes, seed {seed}"), &ops, &read(&content, &ops, false), &read(&content, &ops, true));
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    Out(String),
+    Err(String),
+    Open,
+    /// To one of the open streams.
+    To(usize, String),
+    Close(usize),
+    /// `error()`, which goes past the buffer of standard error.
+    Report,
+    Progress,
+    FlushAll,
+    /// The child has copies of all buffers, writes to one, and ends with `exit()` or `_exit()`.
+    Fork(bool),
+}
+
+/// The streams of a process, of one kind or the other.
+struct Streams {
+    native: bool,
+    open: Vec<Box<dyn File>>,
+}
+
+unsafe extern "C" {
+    #[cfg_attr(target_vendor = "apple", link_name = "__stdoutp")]
+    static mut stdout: *mut libc::FILE;
+    #[cfg_attr(target_vendor = "apple", link_name = "__stderrp")]
+    static mut stderr: *mut libc::FILE;
+}
+
+impl Streams {
+    fn write_stdout(&mut self, data: &[u8]) {
+        if self.native {
+            // SAFETY: only this thread uses the stream.
+            Native(unsafe { stdout }).write(data);
+        } else {
+            stdio::stdout().write(data);
+        }
+    }
+
+    fn write_stderr(&mut self, data: &[u8]) {
+        if self.native {
+            // SAFETY: only this thread uses the stream.
+            Native(unsafe { stderr }).write(data);
+        } else {
+            gitcore::eprintf!("{}", gitcore::usage::b(data));
+        }
+    }
+
+    // For all of them: only this thread uses the streams, and descriptors stay open.
+    #[allow(clippy::undocumented_unsafe_blocks)]
+    fn step(&mut self, step: &Step) {
+        let past_the_buffer = |text: &[u8]| unsafe {
+            libc::fflush(stderr);
+            if text.is_empty() {
+                return;
+            }
+            assert_eq!(libc::write(2, text.as_ptr().cast(), text.len()), text.len() as isize);
+        };
+        match step {
+            Step::Out(data) => self.write_stdout(data.as_bytes()),
+            Step::Err(data) => self.write_stderr(data.as_bytes()),
+            Step::Open => self.open.push(open(cvt(unsafe { libc::dup(1) }), self.native, c"w")),
+            Step::To(i, data) => {
+                let n = self.open.len().max(1);
+                if let Some(file) = self.open.get_mut(i % n) {
+                    file.write(data.as_bytes());
+                }
+            }
+            Step::Close(i) => {
+                if !self.open.is_empty() {
+                    let file = self.open.remove(i % self.open.len());
+                    assert!(file.close());
+                }
+            }
+            Step::Report if self.native => past_the_buffer(b"error: report\n"),
+            Step::Report => _ = gitcore::error!(raw "report"),
+            Step::Progress if self.native => {
+                // display() of progress.c, with its fflush(stderr)
+                for text in
+                    ["steps:   0% (0/2)\r", "steps:  50% (1/2)\r", "steps: 100% (2/2)\r", "steps: 100% (2/2), done.\n"]
+                {
+                    self.write_stderr(text.as_bytes());
+                    past_the_buffer(b"");
+                }
+            }
+            Step::Progress => {
+                let mut progress = start_progress(the_repository(), "steps", 2);
+                (0..3).for_each(|n| progress.display(n));
+                progress.stop();
+            }
+            Step::FlushAll if self.native => assert_eq!(unsafe { libc::fflush(std::ptr::null_mut()) }, 0),
+            Step::FlushAll => stdio::flush_all(),
+            Step::Fork(exits) => unsafe {
+                let pid = cvt(libc::fork());
+                if pid == 0 {
+                    self.write_stdout(b"<child>");
+                    self.write_stderr(b"<child>");
+                    if !exits {
+                        libc::_exit(0);
+                    }
+                    self.exit();
+                }
+                let mut status = 0;
+                assert_eq!((libc::waitpid(pid, &mut status, 0), status), (pid, 0));
+            },
+        }
+    }
+
+    fn exit(&mut self) -> ! {
+        if self.native {
+            // SAFETY: no other thread does anything until the end.
+            unsafe { libc::exit(0) }
+        }
+        stdio::exit(0)
+    }
+}
+
+fn steps(seed: u64) -> Vec<Step> {
+    let mut random = Random(0x9E37_79B9_7F4A_7C15 ^ seed << 20);
+    let mut steps = Vec::new();
+    for i in 0..4 + random.below(16) {
+        let mut data = format!("<{i}>");
+        if random.below(12) == 0 {
+            let len = random.length(1024);
+            data.push_str(&String::from_utf8(text(&mut random, len, 200)).unwrap());
+        }
+        if random.below(3) == 0 {
+            data.push('\n');
+        }
+        steps.push(match random.below(16) {
+            0..3 => Step::Out(data),
+            3..6 => Step::Err(data),
+            6..8 => Step::Open,
+            8..11 => Step::To(random.below(9), data),
+            11 => Step::Close(random.below(9)),
+            12 => Step::Report,
+            13 => Step::Progress,
+            14 => Step::FlushAll,
+            _ => Step::Fork(random.below(3) != 0),
+        });
+    }
+    steps
+}
+
+/// The other side of [`exiting`], in a process of its own.
+#[test]
+fn exiting_process() {
+    let Ok(plan) = std::env::var("ORI_TEST_STREAMS") else { return };
+    let (seed, native) = plan.split_once(' ').unwrap();
+    let (seed, native): (u64, bool) = (seed.parse().unwrap(), native.parse().unwrap());
+    // SAFETY: standard input is a socket; standard output and error only get used from here.
+    unsafe {
+        cvt(libc::dup2(0, 1));
+        cvt(libc::dup2(0, 2));
+        // As git archive does.
+        if seed % 4 != 0 {
+            if native {
+                assert_eq!(libc::setvbuf(stderr, std::ptr::null_mut(), libc::_IOLBF, libc::BUFSIZ as usize), 0);
+            } else {
+                stdio::buffer_lines_of_stderr();
+            }
+        }
+    }
+    let mut streams = Streams { native, open: Vec::new() };
+    steps(seed).iter().for_each(|step| streams.step(step));
+    streams.exit()
+}
+
+/// Each write of a process until it has ended, as all its streams go to a socket that keeps their limits.
+fn writes_of_process(seed: u64, native: bool) -> Vec<String> {
+    let (fd, other, terminal) = target(Kind::Datagrams);
+    // SAFETY: the descriptor was made here, and the command becomes its owner.
+    let input = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "exiting_process", "--nocapture", "--test-threads=1"])
+        .env("ORI_TEST_STREAMS", format!("{seed} {native}"))
+        .env("GIT_PROGRESS_DELAY", "0")
+        .env("LC_ALL", "C")
+        .stdin(input)
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    let mut writes: Vec<_> = arrived(Kind::Datagrams, -1, other, &terminal, &mut 0)
+        .iter()
+        .map(|data| String::from_utf8_lossy(data).into_owned())
+        .collect();
+    writes.push(status.to_string());
+    // SAFETY: it was made here.
+    unsafe { libc::close(other) };
+    writes
+}
+
+/// What is left in the buffers at `exit()`: its order, and that of what goes past the buffers.
+#[test]
+fn exiting() {
+    for seed in 1..=400 {
+        let (ours, native) = (writes_of_process(seed, false), writes_of_process(seed, true));
+        assert_eq!(ours, native, "seed {seed}: ours, native; {:?}", steps(seed));
     }
 }
