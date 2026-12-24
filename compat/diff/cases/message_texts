@@ -53,3 +53,4 @@ for x in $(git rev-parse HEAD:a) t; do git tag -a -m t t HEAD:a 2>/dev/null; git
 t=$(printf 'object %s\ntype tree\ntag t\ntagger A <a@example.com> 1 +0000\n\nx\n' $(git rev-parse HEAD) | git hash-object -t tag --literally -w --stdin); git rev-list --objects $t; git rev-list --objects HEAD $t; git update-ref refs/tags/t $t; git -c pack.usePathWalk=true repack -a -d; git for-each-ref --format='%(*objecttype)'; git fsck; git cat-file -p $t^{}; git describe
 # Mails with boundaries that do not belong together
 for f in m1 m2 m3 m4; do git mailinfo msg patch <$f; cat msg patch; done
+c=$(git cat-file commit HEAD | sed '/^author/s/+0000$/+9223372036854775807/;/^committer/s/+0000$/-9223372036854775809/' | git hash-object -t commit --literally -w --stdin); git update-ref refs/heads/zone $c; git for-each-ref --format='%(authordate)|%(committerdate)|%(authordate:raw)' refs/heads/zone

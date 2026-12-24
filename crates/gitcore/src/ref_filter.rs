@@ -1470,8 +1470,9 @@ fn grab_date(buf: &[u8], v: &mut AtomValue, atom: &UsedAtom) {
     if timestamp == u64::MAX {
         return;
     }
-    let (tz, _) = strtol(&date[used..]);
-    if tz == i64::MIN || tz == i64::MAX {
+    let zone = &date[used..];
+    let (tz, _) = strtol(zone);
+    if (tz == i64::MIN || tz == i64::MAX) && strtol_checked(zone).is_none() {
         return;
     }
     v.set(show_date(timestamp, tz as i32, &date_mode.unwrap_or_default()));

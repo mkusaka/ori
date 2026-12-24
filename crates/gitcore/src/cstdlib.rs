@@ -39,6 +39,19 @@ pub fn strtol(s: &[u8]) -> (i64, usize) {
     (value.unwrap_or(if negative { i64::MIN } else { i64::MAX }), used)
 }
 
+/// [`strtol`] for callers that check `errno`: `None` if it is set because the
+/// number is out of range or, with the C library of macOS, because there is
+/// none.
+pub fn strtol_checked(s: &[u8]) -> Option<(i64, usize)> {
+    let (negative, value, used) = scan(s);
+    let value = value?;
+    if used == 0 && cfg!(target_os = "macos") {
+        return None;
+    }
+    let value = if negative { 0i64.checked_sub_unsigned(value)? } else { i64::try_from(value).ok()? };
+    Some((value, used))
+}
+
 /// `strtoumax(s, &end, 10)`, also `strtoul()` on LP64 systems. A minus sign
 /// negates the result in unsigned arithmetic, as C specifies.
 pub fn strtoumax(s: &[u8]) -> (u64, usize) {
@@ -96,6 +109,11 @@ mod tests {
         assert_eq!(strtol(b"- 1"), (0, 0));
         assert_eq!(strtol(b"-9223372036854775808"), (i64::MIN, 20));
         assert_eq!(strtol(b"9223372036854775808"), (i64::MAX, 19));
+        assert_eq!(strtol_checked(b"-9223372036854775808"), Some((i64::MIN, 20)));
+        assert_eq!(strtol_checked(b"-9223372036854775809"), None);
+        assert_eq!(strtol_checked(b"9223372036854775807"), Some((i64::MAX, 19)));
+        assert_eq!(strtol_checked(b"9223372036854775808"), None);
+        assert_eq!(strtol_checked(b"99999999999999999999"), None);
         assert_eq!(strtoumax(b"-1"), (u64::MAX, 2));
         assert_eq!(strtoumax(b"99999999999999999999z"), (u64::MAX, 20));
         assert_eq!(strtoumax(b"+"), (0, 0));
