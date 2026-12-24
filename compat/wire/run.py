@@ -264,17 +264,24 @@ class Run:
         if not self.args.report and not done.exists():
             command = [sys.executable, ROOT / "compat/diff/run.py", "--upstream", self.up, "--ori", self.layouts[layout],
                        "--jobs", str(self.args.jobs), "--again", "10", "--dir", directory, "--results", out, "-v", *names]
-            if self.execute(command, out.with_suffix(".log")) in (0, 1) and "cases:" in out.with_suffix(".log").read_text()[-200:]:
+            if self.execute(command, out.with_suffix(".log")) in (0, 1) and re.search(r"\n?\d+ cases: .*\n?\Z", out.with_suffix(".log").read_text()):
                 done.touch()
         if not done.exists():
             return self.problem(f"{title} {layout}: not complete, see {out}.log")
         lines = {(name, line) for name in names for line in (directory / name).read_text().splitlines()}
         records = [r for r in map(json.loads, open(out / "results.jsonl")) if (r["case"], r["line"]) in lines]
-        waiting = sum(r["result"] == "both wait" for r in records)
         differ = [r for r in records if r["result"] == "unexpected"]
         varies = [r for r in differ if re.search(r"itself in [1-9]", " ".join(r["report"]))]
-        known = sum(r["result"] == "known" for r in records)
-        self.say(f"{title} {layout}: {len(records)} cases, {known} known, {waiting} where both wait without end, {len(differ)} differ, of them {len(varies)} where upstream alone varies")
+        # All classes of compat/diff, so that none is taken for another: only "equal" is equal.
+        counts = {}
+        for r in records:
+            counts[r["result"]] = counts.get(r["result"], 0) + 1
+        self.say(f"{title} {layout}: {len(records)} cases: {json.dumps(counts, sort_keys=True)}, of the unexpected {len(varies)} where upstream alone varies")
+        for r in records:
+            if r["result"].startswith("not run"):
+                self.problem(f"  {r['result']} {r['case']} {r['variant']}: {r['line']}\n" + "\n".join(r["report"]))
+            elif r["result"] not in ("equal", "known", "unexpected"):
+                self.say(f"  {r['result']}: {r['case']} {r['variant']}: {r['line']}")
         for r in differ:
             self.problem(f"  {'varies ' if r in varies else 'DIFFERS'} {r['case']} {r['variant']}: {r['line']}\n" + "\n".join(r["report"]))
 
