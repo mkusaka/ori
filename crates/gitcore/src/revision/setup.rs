@@ -337,7 +337,7 @@ impl RevInfo {
         let other = lookup_commit_or_die(&oid, other_name);
         self.add_pending_object(Some(head.obj()), b"HEAD");
         self.add_pending_object(Some(other.obj()), other_name);
-        let Some(bases) = repo_get_merge_bases(repo, head, other) else { std::process::exit(128) };
+        let Some(bases) = repo_get_merge_bases(repo, head, other) else { crate::stdio::exit(128) };
         self.add_merge_bases(&bases, UNINTERESTING | BOTTOM);
         head.object.set_flags(SYMMETRIC_LEFT);
 
@@ -1320,7 +1320,7 @@ pub fn setup_revisions(mut args: Vec<Vec<u8>>, revs: &mut RevInfo, opt: Option<&
             let used = revs.handle_revision_opt(&mut args, i, &mut left, opt);
             match usize::try_from(used) {
                 Ok(used) => i += used.max(1),
-                Err(_) => std::process::exit(128),
+                Err(_) => crate::stdio::exit(128),
             }
             continue;
         }

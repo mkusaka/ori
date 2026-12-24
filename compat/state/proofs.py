@@ -6,7 +6,7 @@ usage: proofs.py [--git PROGRAM] [--times N] [PROOF...]
 
 PROGRAM is upstream's installed git; --git can be ori, to see that it does the same.
 """
-import argparse, collections, hashlib, os, re, struct, subprocess, sys, tempfile, time, zlib
+import argparse, collections, hashlib, os, re, shutil, struct, subprocess, sys, tempfile, time, zlib
 from pathlib import Path
 
 WORK = Path(os.environ.get("ORI_WORK", Path(__file__).resolve().parents[2] / ".work"))
@@ -77,6 +77,36 @@ def rewritten(git, _):
         print(f"  {name}: size {t.size('test.t')}, rot13.sh started {len(started.read_text().split()) if started.exists() else 0} times")
 
 
+def refreshed(git, _):
+    """t3600.63: git rm runs git status in the submodule, which writes its index again only if a file in it has
+    the second of the index."""
+    for name, second in ("index and file in the same second", 0), ("index one second later", 1):
+        t = Trash(git)
+        t.sh("git init -q s && cd s && echo x >f && git add f && git commit -q -m x && cd .. && git init -q && git add s 2>/dev/null"
+             " && git commit -q -m s && printf '[submodule \"s\"]\\n\\tpath = s\\n\\turl = ./s\\n' >.gitmodules && git add .gitmodules"
+             " && git submodule -q absorbgitdirs 2>/dev/null")
+        index, now = t.path / ".git/modules/s/index", int(time.time()) - 5
+        os.utime(t.path / "s/f", (now, now))
+        t.sh("git -C s update-index --refresh")
+        os.utime(index, (now + second,) * 2)
+        before = index.stat().st_ino
+        t.sh("git rm -q s")
+        print(f"  {name}: {'written again' if index.stat().st_ino != before else 'as it was'}")
+
+
+def copied(git, _):
+    """t1092.102: a file that is written again with the same contents in the second of its checkout keeps its old
+    times in the index, as the times are compared in seconds."""
+    for name, first, then in ("all in one second", 0, 0), ("index one second later", 0, 1), ("copy one second later", 1, 0):
+        t = Trash(git)
+        t.sh("git init -q && echo x >x && echo y >y && git add x && git commit -q -m x && rm x")
+        time.sleep(1 - time.time() % 1)
+        t.sh(f"git checkout -q x && sleep {first} && cp x z && cp z x && sleep {then} && git add y && git commit -q -m y")
+        recorded = re.search(r"mtime: (\d+):(\d+)", t.sh("git ls-files --debug x"))
+        same = int(recorded[1]) * 10 ** 9 + int(recorded[2]) == (t.path / "x").stat().st_mtime_ns
+        print(f"  {name}: the times {'of the copy' if same else 'before the copy'}")
+
+
 def orders(git, times):
     """t0411.7, the order of the lines of err: two processes write to it."""
     t = Trash(git)
@@ -85,6 +115,13 @@ def orders(git, times):
         printf '#!/bin/sh\\necho >&2 "fake-upload-pack running"\\nexit 1\\n' >fake-upload-pack; chmod +x fake-upload-pack
         git -C evil config remote.origin.uploadpack "$PWD/fake-upload-pack"; : >evil/.git/shallow""")
     counted(t, times, "rm -rf lazy-ok; GIT_TEST_PACK_PATH_WALK=0 GIT_NO_LAZY_FETCH=0 git clone evil lazy-ok 2>err", 128)
+
+
+def not_our_ref(git, times):
+    """t5526.52: git upload-pack tells the client the error and then writes it itself; the client writes it, too."""
+    t = Trash(git)
+    t.sh("git init -q s; git init -q; git -C s commit -q --allow-empty -m x")
+    counted(t, times, f"git -c protocol.version=2 fetch ./s {'1' * 40} 2>err", 128)
 
 
 def split(git, _):
@@ -169,6 +206,46 @@ def duplicates(git, _):
         print(f"  {2 * copies} objects: {'as in the pack' if all(sorted(h) == list(h) for h in halves) else 'in another order'}")
 
 
+def delta_threads(git, times):
+    """t5319.57: the names of the packs that git repack -adf makes from the same objects, first with one thread."""
+    with tempfile.TemporaryDirectory() as directory:
+        env = {"PATH": "/usr/bin:/bin", "HOME": directory, "TEST_OUTPUT_DIRECTORY": directory}
+        subprocess.run(["sh", "t5319-multi-pack-index.sh", "--run=1-56", "--debug"], cwd=WORK / "upstream/t", env=env,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        for threads, times in (1, 10), (0, times):
+            found = collections.Counter()
+            for _ in range(times):
+                t = Trash(git)
+                shutil.copytree(Path(directory, "trash directory.t5319-multi-pack-index/.git"), t.path / ".git")
+                t.sh(f"git -c pack.threads={threads} -c core.multiPackIndex=true repack -adfq")
+                found[t.sh("cd .git/objects/pack && echo pack-*.pack").strip()] += 1
+            print(f"  pack.threads={threads}:", *(f"    {n} times {name}" for name, n in found.most_common()), sep="\n")
+
+
+def helper_end(git, times):
+    """t5003.83: how git remote-http ends if git archive has all it wants: it writes one more packet, or gets SIGPIPE."""
+    with tempfile.TemporaryDirectory() as directory:
+        script = Path(directory, "t9999-helper.sh")
+        script.write_text(f"""test_description=x
+            . "$TEST_DIRECTORY"/test-lib.sh
+            . "$TEST_DIRECTORY"/lib-httpd.sh
+            start_httpd
+            test_expect_success x '
+                test_commit a && git init --bare "$HTTPD_DOCUMENT_ROOT_PATH/b.git" && cd "$HTTPD_DOCUMENT_ROOT_PATH/b.git" &&
+                git config http.uploadarchive true && git fetch "$TRASH_DIRECTORY" HEAD:$(git symbolic-ref HEAD) &&
+                for i in $(test_seq {times})
+                do
+                    GIT_TRACE2_EVENT={directory}/trace git archive --remote="$HTTPD_URL/smart/b.git" HEAD >/dev/null || return 1
+                done
+            '
+            test_done""")
+        env = {"PATH": "/usr/bin:/bin:/usr/sbin", "HOME": directory, "TEST_DIRECTORY": str(WORK / "upstream/t"), "TEST_OUTPUT_DIRECTORY": directory,
+               "GIT_TEST_INSTALLED": str(git.parent), "GIT_TEST_EXEC_PATH": str(git.parents[1] / "libexec/git-core"), "LIB_HTTPD_PORT": "59876"}
+        subprocess.run(["sh", str(script)], cwd=WORK / "upstream/t", env=env, stdout=subprocess.DEVNULL, check=True)
+        codes = re.findall(r'"event":"child_exit".*"code":(\d+)', Path(directory, "trace").read_text())
+        print("  exit codes:", ", ".join(f"{n} times {code}" for code, n in collections.Counter(codes).most_common()))
+
+
 def counted(t, times, script, status):
     found = collections.Counter()
     for _ in range(times):
@@ -178,7 +255,7 @@ def counted(t, times, script, status):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, rewritten, orders, split, filter_program, patterns, duplicates, push_options)}
+PROOFS = {f.__name__: f for f in (big, rewritten, refreshed, copied, orders, not_our_ref, split, filter_program, patterns, duplicates, delta_threads, helper_end, push_options)}
 
 
 def main():

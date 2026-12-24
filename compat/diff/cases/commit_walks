@@ -1,0 +1,29 @@
+cd repo; sh ../steps git merge -s ours -m m right
+cd repo; sh ../steps git merge --no-ff -m m right
+cd repo; sh ../steps git merge -m m right third
+cd repo; sh ../steps git merge -m m third right fourth
+cd repo; git checkout -q right; sh ../steps git merge -m m base
+cd repo; git checkout -q right; sh ../steps git merge -m m base third
+cd repo; git checkout -q right; git fetch -q . third fourth; sh ../steps git merge -m m FETCH_HEAD
+cd repo; git fetch -q . right third base; sh ../steps git fmt-merge-msg <.git/FETCH_HEAD
+cd repo; sh ../steps git merge-base --independent base right third fourth
+cd repo; sh ../steps git merge-base --independent right base third right
+cd repo; sh ../steps git merge-base --octopus right third fourth
+cd repo; sh ../steps git merge-base -a right third fourth
+cd repo; sh ../steps git merge-base --is-ancestor base right
+cd repo; sh ../steps git show-branch --independent right base third
+cd repo; sh ../steps git rev-list --maximal-only right base third
+cd repo; sh ../steps git rebase right third
+cd repo; sh ../steps git pull -q . right third
+cd repo; sh ../steps git pull -q --rebase . right
+cd repo; sh ../steps git branch --merged right
+cd repo; sh ../steps git log --bogus
+cd repo; sh ../steps git rev-list --bogus=x HEAD
+cd repo; rm .git/objects/$(git rev-parse base | sed 's,^..,&/,'); sh ../steps git diff-index --merge-base right third
+cd repo; rm .git/objects/$(git rev-parse right^{tree} | sed 's,^..,&/,'); sh ../steps git diff-index --cached right
+cd repo; rm .git/objects/$(git rev-parse right^{tree} | sed 's,^..,&/,'); sh ../steps git diff --cached right
+git clone -q --depth 1 "file://$PWD/srv" c; cd c; git config --global uploadpack.packObjectsHook "$PWD/../hook"; git fetch -q --unshallow; cat ../stdin.*; rm ../stdin.*; git log --graph --format=%s
+git clone -q --depth 2 "file://$PWD/srv" c; cd c; git config --global uploadpack.packObjectsHook "$PWD/../hook"; git fetch -q --unshallow; cat ../stdin.*; rm ../stdin.*; git log --graph --format=%s
+git clone -q --depth 2 "file://$PWD/srv" c; cd c; git config --global uploadpack.packObjectsHook "$PWD/../hook"; git fetch -q --deepen 1; cat ../stdin.*; rm ../stdin.*; git fetch -q --depth 4; cat ../stdin.*; rm ../stdin.*; git fsck; git log --graph --format=%s
+git clone -q --depth 1 "file://$PWD/srv" c; cd c; git config --global uploadpack.packObjectsHook "$PWD/../hook"; git -c protocol.version=0 fetch -q --depth 3; cat ../stdin.*; rm ../stdin.*; git log --graph --format=%s
+git clone -q --depth 1 "file://$PWD/srv" c; rm srv/.git/objects/info/commit-graph; cd c; git config --global uploadpack.packObjectsHook "$PWD/../hook"; git fetch -q --unshallow; cat ../stdin.*; rm ../stdin.*; git log --graph --format=%s
