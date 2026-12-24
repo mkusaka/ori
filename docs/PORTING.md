@@ -193,6 +193,9 @@ failure does not count as passing because of such an error.
   `compat/harness/run.py` does the same by itself, and `report.py` lists the scripts concerned.
 * `compat/audit/controls/run.py` shows which mistakes the harnesses find; run
   it after a change of a harness. See `docs/harness-audit.md`.
+* `compat/audit/evidence.py` says which cases, fault runs and tests execute each fsync, rename, lock and
+  removal of the common C files; `compat/audit/evidence-common.tsv` has the result, and the reason for
+  each place that none reaches.
 * `compat/interop/interop.py` changes repositories with both implementations in
   turns and compares everything with upstream alone, for the workflows in
   `compat/interop/workflows` and the variants of `compat/interop/matrix.tsv`;
