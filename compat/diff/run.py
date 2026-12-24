@@ -2,7 +2,7 @@
 """Compares upstream Git and ori, one shell snippet at a time.
 
 usage: run.py [--upstream DIR] [--ori DIR] [--jobs N] [--again N] [--record-known] [--dir DIR]
-              [--results DIR] [-v] [cases...]
+              [--limit SECONDS] [--results DIR] [-v] [cases...]
 
 Every line of cases/<name> is run by sh in a new directory prepared by
 cases/<name>.setup, once with each implementation as `git`; upstream runs the
@@ -19,11 +19,27 @@ made on macOS; cases/<name>.linux.known has the entries that are others on Linux
 
 A line that starts with `waits:` never ends with either of them, because its programs wait for each
 other: after WAIT seconds it is stopped as soon as none of them uses the processor any more. It is
-unexpected if it ends. Lines that reach the general limit with both are not counted as equal either.
+unexpected if it ends.
+
+Any other line that meets a time limit, with one program or with both and in any of its runs, is not
+compared: it is "not run (time limit)", never equal, and has to be repeated on a machine with less load.
+That is the general limit (--limit) and SIGALRM, with which a limit of the line itself or of git ends a
+command (`alarm`, `git upload-pack --timeout`), if the status of the command is seen. Lines that start with
+`known:` can have SIGALRM in their record. Not seen is a loop of a line that gives up, or a limit after which git
+goes on. DIR/results.jsonl has the seconds of each run for both (output, one pipe, statuses), and how upstream and
+each of its commands ended, also for lines that are equal.
 
 A line with several commands runs once more to see the status of each program under test, wherever it
-is in the line; its own status is only that of the last one. The status of a program that is ended by
-SIGPIPE counts as 0, because that depends on the time. --only-statuses compares nothing else.
+is in the line; its own status is only that of the last one. Whether a program still
+writes when its reader has ended depends on the time: for a command whose output or errors go to a pipe
+("|" after its status), SIGPIPE with one program and 0 with the other are no unexpected difference. Such a line is not
+equal either, but "equal apart from SIGPIPE in a pipe", and the results have both. --only-statuses compares nothing else.
+
+A line that prints NO_EVENTS had a daemon that macOS gave no events. That is unexpected, also with both. Only the
+lines that ../events.tsv lists run again, alone, if they differ and fseventsd started meanwhile: ../events.py has the
+rule. If that happens each time they are counted as not run. DIR/results.jsonl has the start times of fseventsd
+before and after each line, and what differed in the runs that were repeated; DIR/events.jsonl has what the log
+of the system says about the time of each failure of a listed line.
 
 Processes that a line leaves in the background may still change files: they are waited for. It is
 unexpected if one is there after BACKGROUND seconds, also with both, and an error in a setup.
@@ -46,11 +62,16 @@ out, but not what the commands do that it starts. If the line or the setup limit
 (ulimit -f), which holds for traces, too, these are written to pipes. A trace that cannot be
 read is unexpected, also for a known difference.
 """
-import argparse, collections, concurrent.futures as cf, contextlib, ctypes, errno, fcntl, hashlib, json, os, re, select, shlex, shutil, signal, stat, struct, subprocess, sys, tempfile
+import argparse, collections, concurrent.futures as cf, contextlib, ctypes, errno, fcntl, hashlib, hmac, json, os, re, select, shlex, shutil, signal, stat, struct, subprocess, sys, tempfile
 import threading, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.dont_write_bytecode = True
+import events
+from patterns import accepting
+
 WORK = Path(os.environ.get("ORI_WORK", HERE.parents[1] / ".work"))
 # The same dates everywhere: objects and reflogs must be identical.
 ENV = {
@@ -65,14 +86,14 @@ ENV = {
 
 
 # Tables of reftable get random names.
-TABLE = re.compile(rb"(-0x[0-9a-f]{12}-)[0-9a-f]{8}(\.(?:ref|log))")
+TABLE = accepting(rb"(-0x[0-9a-f]{12}-)[0-9a-f]{8}(\.(?:ref|log))")
 # So do the files that "git unpack-file" makes, which end up in conflict markers.
-UNPACKED = re.compile(rb"(<<<<<<<|\|{7}|>>>>>>>) \.merge_file_[A-Za-z0-9]{6}$", re.M)
+UNPACKED = accepting(rb"(<<<<<<<|\|{7}|>>>>>>>) \.merge_file_[A-Za-z0-9]{6}$", re.M)
 # The keybox of GnuPG has the times at which it was made and last maintained at the start of its header.
-KEYBOX = re.compile(rb"(\x00\x00\x00\x20\x01.{3}KBXf.{4}).{8}", re.S)
+KEYBOX = accepting(rb"(\x00\x00\x00\x20\x01.{3}KBXf.{4}).{8}", re.S)
 # The token of the built-in file system monitor (number of flushes, process number, time and number
 # of events), or the time in nanoseconds for a hook of version 1.
-TOKEN = re.compile(rb"(builtin:\d+)\.\d+\.\d{8}T\d{6}\.\d{6}Z(:\d+\0)|^(\x00\x00\x00\x02)\d{19}(?=\0)")
+TOKEN = accepting(rb"(builtin:\d+)\.\d+\.\d{8}T\d{6}\.\d{6}Z(:\d+\0)|^(\x00\x00\x00\x02)\d{19}(?=\0)")
 
 
 def attributes(path):
@@ -307,20 +328,20 @@ def end_group(group):
             pass
 
 
-def wait(process, waits):
+def wait(process, waits, limit):
     """communicate(), for a line that does not end only until its programs just wait."""
     start = time.time()
-    while waits and time.time() - start < TIMEOUT:
+    while waits and time.time() - start < limit:
         before = work(process.pid)
         try:
             return process.communicate(timeout=WAIT if time.time() - start < WAIT else 5)
         except subprocess.TimeoutExpired:
             if before and before == work(process.pid) and time.time() - start > WAIT + 4:
                 raise
-    return process.communicate(timeout=0 if waits else TIMEOUT)
+    return process.communicate(timeout=0 if waits else limit)
 
 
-def shell(first, script, root, variables, cases=HERE / "cases", together=False, waits=False):
+def shell(first, script, root, variables, cases=HERE / "cases", together=False, waits=False, limit=None, file=None):
     path = f"{first}:/usr/bin:/bin:/usr/sbin:/sbin"
     env = {**ENV, **variables, "HOME": str(root / "home"), "PATH": path, "CASES": str(cases)}
     # Maintenance goes on in the background, without these outputs. It inherits `alive` as well.
@@ -331,15 +352,23 @@ def shell(first, script, root, variables, cases=HERE / "cases", together=False, 
     left = False
     try:
         p = subprocess.Popen(["/bin/sh", "-c", script], cwd=root / "repo", env=env, start_new_session=True, pass_fds=[alive],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if together else subprocess.PIPE)
+                             stdin=subprocess.DEVNULL, stdout=file or subprocess.PIPE, stderr=subprocess.STDOUT if together else subprocess.PIPE)
     finally:
         os.close(alive)
+    def written(out, err):
+        if file:
+            file.seek(0)
+            out = file.read()
+            file.seek(0)
+            file.truncate()
+        return out, err
+
     try:
-        out, err = wait(p, waits)
+        out, err = written(*wait(p, waits, limit or TIMEOUT))
         left = not select.select([ended], [], [], BACKGROUND)[0]
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, signal.SIGKILL)
-        out, err = p.communicate()
+        out, err = written(*p.communicate())
         done = subprocess.CompletedProcess(script, "timeout", out, err)
         done.left = False
         return done
@@ -353,14 +382,19 @@ def shell(first, script, root, variables, cases=HERE / "cases", together=False, 
 
 
 TIMEOUT, WAIT = 600, 30
+ALARM = -signal.SIGALRM, 128 + signal.SIGALRM
+ALARM_TRACED = accepting(rf"\n +(signal {signal.SIGALRM:d}|child_exit {ALARM[1]})$", re.M)
+SIGPIPE = "0|", f"{128 + signal.SIGPIPE}|"
+APART = "equal apart from SIGPIPE in a pipe"
+LIMIT_MET = "not run (time limit)"
 BACKGROUND = 60  # more than maintenance needs on a loaded machine
 
 
-SCRIPTS = re.compile(r"git-(merge-(resolve|octopus|one-file)|submodule)")
-SETUP = re.compile(r"\['git(-sh-i18n--envsubst'|', '(sh-i18n--envsubst'|--exec-path'\]|rev-parse', '--git-path', 'objects'\]))")
+SCRIPTS = accepting(r"git-(merge-(resolve|octopus|one-file)|submodule)")
+SETUP = accepting(r"\['git(-sh-i18n--envsubst'|', '(sh-i18n--envsubst'|--exec-path'\]|rev-parse', '--git-path', 'objects'\]))")
 
 
-LIMIT = re.compile(r"\bulimit\s+(-[SH]\s+)*-[SH]?f")
+LIMIT = accepting(r"\bulimit\s+(-[SH]\s+)*-[SH]?f")
 
 
 class Pipe(threading.Thread):
@@ -411,10 +445,37 @@ def separate(events, directory):
         (directory / str(number)).write_bytes(text)
 
 
-def clean(value, prefix, root):
-    """Without what is another name or number in every run."""
-    value = str(value).replace(str(prefix), "<prefix>").replace(str(root), "<root>")
-    value = re.sub(r"(\.git_(?:signing_buffer|vtag|cron_edit)_tmp|/schedule_[a-z]+_)[A-Za-z0-9]{6}\b", r"\1XXXXXX", value)
+SID = r"\d{8}T\d{6}\.\d{6}Z-(H[0-9a-f]{8}|Localhost)-P[0-9a-f]{8}"
+NONCE = accepting(r"(?<=\bGIT_PUSH_CERT_NONCE=)(\d+)-([0-9a-f]{40}|[0-9a-f]{64})\b")
+
+
+def nonces(line, directories):
+    """The line of a trace without the time of a nonce, if that has the hash that the time demands:
+    HMAC of the seed, with "<directory>:<time>" as the key."""
+    def check(nonce):
+        repo = re.search(r"\bGIT_QUARANTINE_PATH=(\S+?)/objects/", line)
+        config = Path(repo[1], "config").read_text() if repo else ""
+        seeds = re.findall(r"^\s*certNonceSeed = (\S+)$", config, re.M | re.I)
+        algo = "sha1" if len(nonce[2]) == 40 else "sha256"
+        for directory in directories:
+            if seeds and hmac.new(f"{directory}:{nonce[1]}".encode(), seeds[-1].encode(), algo).hexdigest() == nonce[2]:
+                return f"<time>-<{algo} for {directory}>"
+        return f"<time>-{nonce[2]} (wrong)"
+    return NONCE.sub(check, line)
+
+
+# Those of mkstemps() and of File::Temp in git-send-email, with the text before them.
+RANDOM = accepting(r"(\.git_(?:signing_buffer|signing_key|vtag|cron_edit)_tmp|/schedule_[a-z]+_|/sharedindex_)([A-Za-z0-9]{6})\b"
+                   r"|(\.gitsendemail\.header\.)(\w{6})\b|((?<='format-patch', '-o', ')[^']*/)(\w{10})(?=')", re.A)
+
+
+def clean(value, prefix, root, names=None):
+    """Without what is another name or number in every run. `names` gets the random names."""
+    # Upstream runs in its build directory, where the programs are not in a directory of their own.
+    value = str(value).replace(f"{prefix}/libexec/git-core/", "<prefix>/").replace(str(prefix), "<prefix>").replace(str(root), "<root>")
+    if names is not None:
+        names.update(name[name.lastindex] for name in RANDOM.finditer(value))
+    value = RANDOM.sub(lambda name: name[name.lastindex - 1] + "X" * len(name[name.lastindex]), value)
     value = re.sub(r"((?:tmp|ref-tips|merge_file|shallow|git-blob|git-difftool)[\w.-]*[-_.])[A-Za-z0-9]{6}\b", r"\1XXXXXX", value)
     return re.sub(r"\b\d{3,}\b", "N", value)
 
@@ -442,7 +503,9 @@ def observers(directory, bin_dir, pipe):
 test -z "$ORI_OBSERVED" || exec {shlex.quote(str(program))} "$@"
 ORI_OBSERVED=1 {shlex.quote(str(program))} "$@"
 s=$?
-printf '%s %s\\0' "$s" "{program.name} $*" >{shlex.quote(str(pipe))}
+p=
+test -p /dev/fd/1 || test -p /dev/fd/2 && p='|'
+printf '%s%s %s\\0' "$s" "$p" "{program.name} $*" >{shlex.quote(str(pipe))}
 exit $s
 """
             observer = shlex.quote(str(directory / program.name))
@@ -451,31 +514,57 @@ exit $s
     return directory
 
 
-def statuses(bin_dir, line, variables, root, cases, before):
-    """How often each command of a line ended with each status. The line runs once more for this, as
-    the observers are in the way of signals, for example; nothing else of this run is compared."""
+def statuses(bin_dir, line, variables, root, cases, before, limit=None):
+    """How often each command of a line ended with each status, and the seconds of this run. The line runs once more
+    for this, as the observers are in the way of signals, for example; nothing else of this run is compared."""
     directory, name = root.with_name("observers"), root.with_name("statuses")
     pipe = Pipe(name)
     try:
-        done = run(observers(directory, bin_dir, name), line, variables, root, cases, before, together=True)
+        with tempfile.TemporaryFile(dir=root.parent) as file:  # so that a pipe at a command is one of the line
+            done = run(observers(directory, bin_dir, name), line, variables, root, cases, before, together=True, limit=limit, file=file)
     finally:
         shutil.rmtree(directory, ignore_errors=True)
         text = pipe.end(False)
     found = collections.Counter()
     for entry in text.decode(errors="backslashreplace").split("\0")[:-1]:
         status, command = entry.split(" ", 1)
-        # Whether a program still writes when its reader has ended depends on the time.
-        status = "0" if status == str(128 + signal.SIGPIPE) else status
         found[f"{status}: {clean(command, bin_dir.parent, root)}"] += 1
     if done["status"] == "timeout":
         found["timeout"] += 1
+    return found, done["seconds"]
+
+
+def without_sigpipe(statuses):
+    """With SIGPIPE and 0 as one status for the commands that write to a pipe."""
+    found = collections.Counter()
+    for entry, count in statuses.items():
+        status, _, command = entry.partition(": ")
+        found[f"0 or SIGPIPE: {command}" if status in SIGPIPE else entry] += count
     return found
 
 
+def limits(results):
+    """Where a time limit ended something, for each program and run."""
+    met = []
+    for side, result in results.items():
+        for where, status in ("", result["status"]), (" with one pipe", result.get("status together")):
+            if status == "timeout" or status in ALARM:
+                met.append(f"{side}{where}: {status}")
+        met += [f"{side}, status of a command: {x}" for x in sorted(result.get("statuses", ()))
+                if x == "timeout" or re.match(rf"{ALARM[1]}\|?: ", x)]
+        met += [f"{side}, in the trace: {x.splitlines()[0]}" for x in sorted(result["processes"]) if ALARM_TRACED.search(x)]
+    return met
+
+
 def processes(trace, prefix, root):
-    """What was traced, for each process with the commands that it starts in order.
-    Raises ValueError if that cannot be read."""
-    found = collections.Counter()
+    """What was traced, for each process with the commands that it starts in order, and
+    what stands for the session IDs. Raises ValueError if that cannot be read."""
+    found, sids, names, directories = collections.Counter(), {}, set(), set()
+    raw = []
+
+    def cleaned(value):
+        raw.append(str(value))
+        return clean(value, prefix, root, names)
 
     scripted = False
     for path in (trace / "events").iterdir():
@@ -486,7 +575,10 @@ def processes(trace, prefix, root):
                 name = [os.path.basename(e["argv"][0]), *e["argv"][1:]]
             elif e["event"] in ("child_start", "exec"):
                 scripted |= any(SCRIPTS.fullmatch(os.path.basename(word)) for word in e["argv"])
-                lines.append(clean([e.get(k) for k in ("event", "child_class", "hook_name", "cd", "use_shell", "exe", "argv")], prefix, root))
+                lines.append(cleaned([e.get(k) for k in ("event", "child_class", "hook_name", "cd", "use_shell", "exe", "argv")]))
+            elif e["event"] == "error":
+                # Nobody sees those of a daemon.
+                lines.append(f"error {cleaned(e.get('msg'))}")
             elif e["event"] == "child_exit":
                 lines.append(f"child_exit {e['code']}")
             elif e["event"] in ("exit", "signal"):
@@ -495,6 +587,11 @@ def processes(trace, prefix, root):
                 lines.append(f"fsync {e['name']} {e['count']}")
         if name is None:
             raise ValueError(f"no start of a process in a trace of {path.stat().st_size} bytes")
+        if re.fullmatch(f"{SID}(/{SID})*", e["sid"]):
+            hosts = "/".join(host[1] for host in re.finditer(SID, e["sid"]))
+            sids[e["sid"]] = f"<sid {hosts} of {clean(name, prefix, root)}>"
+        if "receive-pack" in name:
+            directories.add(name[-1])
         words = list(name)
         command = words.pop(0)
         while words and words[0].startswith("-"):
@@ -502,15 +599,19 @@ def processes(trace, prefix, root):
         if SCRIPTS.fullmatch(command) or words[:1] == ["submodule"]:
             scripted = True
         else:
-            found[clean(name, prefix, root) + "".join("\n      " + l for l in lines)] += 1
+            found[cleaned(name) + "".join("\n      " + l for l in lines)] += 1
     if scripted:
         # git-sh-setup and git-sh-i18n
-        return collections.Counter({p: n for p, n in found.items() if not SETUP.match(p)})
+        return collections.Counter({p: n for p, n in found.items() if not SETUP.match(p)}), sids
     if (trace / "commands").exists():
         for line in (trace / "commands").read_text(errors="replace").splitlines():
             if line.startswith("trace: run_command:"):
-                found[clean(line, prefix, root)] += 1
-    return found
+                found[cleaned(nonces(line, directories))] += 1
+    for name in names:
+        # The same in all places, and another one where it was.
+        places = sorted(clean(text, prefix, root) for text in raw if name in text)
+        found["a random name in" + "".join("\n      " + place for place in places)] += 1
+    return found, sids
 
 
 def prepare(upstream, setup, variables, root, cases):
@@ -533,6 +634,7 @@ def prepare(upstream, setup, variables, root, cases):
     return before
 
 
+NO_EVENTS = b"=no file events\n"
 EXHAUSTED = b"Resource temporarily unavailable"
 WAITS = 10, 30, 60, 120
 
@@ -551,7 +653,7 @@ def run(*args, **options):
         time.sleep(wait)
 
 
-def run_once(bin_dir, line, variables, root, cases, before, together=False, traced=False, waits=False, limited=False):
+def run_once(bin_dir, line, variables, root, cases, before, together=False, traced=False, waits=False, limited=False, limit=None, file=None):
     """`together`: only the status and the output, through one pipe. `traced`: also the processes.
     `limited`: the size of files is."""
     subprocess.run(["cp", "-Rp", root.with_name("prepared"), root], check=True)
@@ -564,15 +666,19 @@ def run_once(bin_dir, line, variables, root, cases, before, together=False, trac
         else:
             (trace / "events").mkdir()
         variables = {**variables, "GIT_TRACE2_EVENT": str(trace / "events"), "GIT_TRACE2_EVENT_NESTING": "1",
-                     "GIT_TRACE": str(trace / "commands"), "GIT_TRACE_BARE": "1"}
+                     "GIT_TRACE": str(trace / "commands"), "GIT_TRACE_BARE": "1",
+                     # bin-wrappers/git sets it, which saves git-mergetool--lib a process.
+                     "MERGE_TOOLS_DIR": str(bin_dir.parent / "libexec/git-core/mergetools")}
     # From a file, as the clock of the file system may be behind the other one.
     clock = root.with_name("clock")
     clock.touch()
     # Whole seconds: git gives some files the current time without the fraction.
     start = clock.lstat().st_mtime_ns // 10**9 * 10**9
-    done = shell(bin_dir, line, root, variables, cases, together, waits)
+    begin = time.monotonic()
+    done = shell(bin_dir, line, root, variables, cases, together, waits, limit, file)
+    seconds = round(time.monotonic() - begin, 2)
     sizes = {}
-    result = {"status": done.returncode, "stdout": done.stdout, "stderr": done.stderr, "left": done.left,
+    result = {"status": done.returncode, "stdout": done.stdout, "stderr": done.stderr, "left": done.left, "seconds": seconds,
               "files": {} if together else tree(root, sizes, before, start), "sizes": sizes}
     result["processes"], result["trace"] = collections.Counter(), None
     if pipes:
@@ -581,7 +687,11 @@ def run_once(bin_dir, line, variables, root, cases, before, together=False, trac
         (trace / "commands").write_bytes(commands)
     if traced:
         try:
-            result["processes"] = processes(trace, bin_dir.parent, root)
+            result["processes"], sids = processes(trace, bin_dir.parent, root)
+            # GIT_TRACE2_PARENT_SID, for hooks that print their environment. The longest first, as they start with those of their parents.
+            for sid in sorted(sids, key=len, reverse=True):
+                for name in ("stdout", "stderr"):
+                    result[name] = result[name] and result[name].replace(sid.encode(), sids[sid].encode())
         except ValueError as e:
             result["trace"] = str(e)
     shutil.rmtree(trace, ignore_errors=True)
@@ -631,6 +741,7 @@ def main():
     ap.add_argument("--again", type=int, default=0, metavar="N")
     ap.add_argument("--record-known", action="store_true")
     ap.add_argument("--dir", default=HERE / "cases", type=Path, help="directory with the cases")
+    ap.add_argument("--limit", type=float, default=TIMEOUT, metavar="SECONDS", help="for each run of a line")
     ap.add_argument("--results", type=Path, metavar="DIR")
     ap.add_argument("-v", action="store_true", help="show the values that differ")
     ap.add_argument("--processes", action="store_true", help="also compare the commands that git starts")
@@ -648,6 +759,7 @@ def main():
             sys.exit(f"{path}/git is not a build of 2.98.0: {version!r}")
     # Both read upstream's translations; they only matter with another locale than C.
     ENV["GIT_TEXTDOMAINDIR"] = str(args.upstream / "po/build/locale")
+    watching = {tuple(x.split("\t", 1)) for x in events.watching("case")}
     names = args.cases or sorted(p.name for p in args.dir.iterdir() if not p.suffix)
     jobs = []
     for name in names:
@@ -658,6 +770,8 @@ def main():
         lines = (args.dir / name).read_text().splitlines()
         jobs += [(name, setup, line, variant) for variant in variants for line in lines
                  if line and not line.startswith("#")]
+        if stale := {x for x in watching if x[0] == name} - {(name, line) for line in lines}:
+            sys.exit(f"{events.LIST} has a line that is not in {args.dir / name}: {stale.pop()[1]}")
     if args.only_statuses:
         jobs = [j for j in jobs if observable(j[2])]
 
@@ -684,11 +798,20 @@ def main():
             elif not same_sizes(up["sizes"].get(path, []), ori["sizes"].get(path, [])):
                 found[f"sizes in {path}"] = up["sizes"].get(path), ori["sizes"].get(path)
         a, b = up.get("statuses", collections.Counter()), ori.get("statuses", collections.Counter())
-        if a != b:
+        if without_sigpipe(a) != without_sigpipe(b):
             found["status of a command"] = sorted((a - b).elements()), sorted((b - a).elements())
         return found
 
     def compare(job):
+        """The result of the last run, what differed in those before it, and all start times of fseventsd."""
+        runs, lost = events.attempts(lambda: compare_once(job), (job[0], job[2]) in watching, lambda result: bool(result[3]),
+                                     f"{job[0]} {job[3]}: {job[2]}")
+        *same, result, measured = runs[-1][0]
+        # What differs with a time limit says nothing about the events either.
+        result = events.LOST if lost and result != LIMIT_MET else result
+        return *same, result, [run[3] for run, _ in runs[:-1]], [times for _, times in runs], measured
+
+    def compare_once(job):
         try:
             return compare_line(job)
         except OSError as e:
@@ -697,7 +820,7 @@ def main():
             # Something changes the files that nobody waits for. It is a result of this line, not the end of the
             # run; and the next line does not go on with what may be left of the area.
             thread.areas.pop((job[0], job[3]), None)
-            return job[0], job[3], job[2], [f"  files that change while the runner reads: {e}"], None, False
+            return job[0], job[3], job[2], [f"  files that change while the runner reads: {e}"], None, "equal", {}
 
     def compare_line(job):
         name, setup, line, variant = job
@@ -718,14 +841,17 @@ def main():
 
         def observe(program, both):
             if args.only_statuses:
+                found, seconds = statuses(program, script, variables, root, args.dir, before, args.limit)
                 return {"status": None, "stdout": b"", "stderr": b"", "left": False, "files": {}, "sizes": {}, "trace": None,
-                        "processes": collections.Counter(), "statuses": statuses(program, script, variables, root, args.dir, before)}
-            result = run(program, script, variables, root, args.dir, before, traced=args.processes, waits=waits, limited=limited)
+                        "processes": collections.Counter(), "statuses": found, "seconds": {"statuses": seconds}}
+            result = run(program, script, variables, root, args.dir, before, traced=args.processes, waits=waits, limited=limited, limit=args.limit)
+            result["seconds"] = {"output": result["seconds"]}
             if both or both is None and result["stdout"] and result["stderr"]:
-                again = run(program, script, variables, root, args.dir, before, together=True, waits=waits)
+                again = run(program, script, variables, root, args.dir, before, together=True, waits=waits, limit=args.limit)
+                result["status together"], result["seconds"]["one pipe"] = again["status"], again["seconds"]
                 result["together"] = b"%s\n%s" % (str(again["status"]).encode(), again["stdout"])
             if several:
-                result["statuses"] = statuses(program, script, variables, root, args.dir, before)
+                result["statuses"], result["seconds"]["statuses"] = statuses(program, script, variables, root, args.dir, before, args.limit)
             return result
 
         up = observe(upstream_bin, None)
@@ -743,6 +869,9 @@ def main():
             if side["trace"]:
                 report.append(f"  trace {sign} cannot be read: {side['trace']}")
                 record = None
+        if silent := [side for side, x in (("upstream", up), ("ori", ori)) if NO_EVENTS in x["stdout"]]:
+            report.append(f"  macOS gave no events to the daemon of {' and '.join(silent)}")
+            record = None
         if report and record is None and args.again:
             varies = sum(bool(differences(up, observe(upstream_bin, "together" in up))) for _ in range(args.again))
             report.append(f"  upstream differs from itself in {varies} of {args.again} runs")
@@ -750,7 +879,17 @@ def main():
             report.append(f"  with both a process still runs after {BACKGROUND} s")
         if waits and "timeout" not in (up["status"], ori["status"]):
             report.append("  it ends with both")
-        return name, variant, line, report, record, up["status"] == ori["status"] == "timeout"
+        measured = {"seconds": {"upstream": up["seconds"], "ori": ori["seconds"]}, "upstream status": up["status"],
+                    **({"upstream commands": dict(up["statuses"])} if "statuses" in up else {}),
+                    **({"ori commands": dict(ori["statuses"])} if up.get("statuses") != ori.get("statuses") else {})}
+        met = [] if waits else limits({"upstream": up, "ori": ori})
+        if line.startswith("known:"):
+            met = [x for x in met if x.endswith("timeout")]
+        if met:
+            return name, variant, line, [f"  time limit: {x}" for x in met] + report, None, LIMIT_MET, measured
+        return name, variant, line, report, record, (
+            "both wait" if up["status"] == ori["status"] == "timeout" else
+            APART if up.get("statuses") != ori.get("statuses") else "equal"), measured
 
     done, results = {}, None
     if args.results:
@@ -769,18 +908,35 @@ def main():
     differ = sum(x["result"] == "unexpected" for x in done.values())
     known = sum(x["result"] == "known" for x in done.values())
     waiting = sum(x["result"] == "both wait" for x in done.values())
+    lost = sum(x["result"] == events.LOST for x in done.values())
+    apart = sum(x["result"] == APART for x in done.values())
+    limited = sum(x["result"] == LIMIT_MET for x in done.values())
     total = len(done) + len(jobs)
 
-    def write(name, variant, line, result, report=()):
+    def write(name, variant, line, result, times, repeated, measured, report=()):
         if results:
-            results.write(json.dumps({"case": name, "variant": variant, "line": line, "result": result, "report": list(report)}) + "\n")
+            results.write(json.dumps({"case": name, "variant": variant, "line": line, "result": result, "report": list(report),
+                                      "fseventsd": times, **measured, **({"repeated": repeated} if repeated else {})}) + "\n")
             results.flush()
 
     recorded = {}
     thread = threading.local()
     with scratch_directory() as scratch, cf.ThreadPoolExecutor(args.jobs) as pool:
         scratch = Path(scratch).resolve()
-        for name, variant, line, report, record, both_wait in pool.map(compare, jobs):
+        for name, variant, line, report, record, result, repeated, times, measured in pool.map(compare, jobs):
+            title = f"{' '.join([name, *variant.split()])}: {line}"
+            if repeated:
+                print(title, *(f"  run {n}: fseventsd started {before or '-'}, then {after or '-'}" for n, (before, after) in enumerate(times, 1)),
+                      f"  {events.LOST if result == events.LOST else f'run again {len(repeated)} times'}", sep="\n", flush=True)
+            if result == events.LOST:
+                lost += 1
+                write(name, variant, line, result, times, repeated, measured, report)
+                continue
+            if result == LIMIT_MET:
+                limited += 1
+                write(name, variant, line, result, times, repeated, measured, report)
+                print(title, *(report if args.v else [x for x in report if x.startswith("  time limit: ")]), sep="\n", flush=True)
+                continue
             if record:
                 key = " ".join([line.removeprefix("known:").strip(), *variant.split()])
                 if report:
@@ -788,16 +944,18 @@ def main():
                 expected = known_differences(args.dir, name)[0].get(key)
                 if report and (args.record_known or record == expected):
                     known += 1
-                    write(name, variant, line, "known")
+                    write(name, variant, line, "known", times, repeated, measured)
                     continue
                 report = [f"  expected: {json.dumps(expected)}", f"  found:    {json.dumps(record)}"]
-            waiting += both_wait and not report
-            write(name, variant, line, "unexpected" if report else "both wait" if both_wait else "equal", report)
+            waiting += result == "both wait" and not report
+            apart += result == APART and not report
+            write(name, variant, line, "unexpected" if report else result, times, repeated, measured, report)
             if report:
                 differ += 1
-                print(f"{' '.join([name, *variant.split()])}: {line}", *(report if args.v else []), sep="\n", flush=True)
+                print(title, *(report if args.v else []), sep="\n", flush=True)
                 if record:
                     print("  not the difference in the .known file")
+    events.write(args.results and args.results / "events.jsonl")
     if args.record_known:
         for name, records in recorded.items():
             path = args.dir / f"{name}.known"
@@ -808,9 +966,12 @@ def main():
                 path.unlink(missing_ok=True)
             if records:
                 path.write_text(json.dumps(records, indent=1) + "\n")
-    print(f"{total} cases: {total - differ - known - waiting} equal, {known} known differences, {differ} unexpected"
-          + (f", {waiting} where both wait without end" if waiting else ""))
-    sys.exit(differ != 0)
+    print(f"{total} cases: {total - differ - known - waiting - lost - limited - apart} equal, {known} known differences, {differ} unexpected"
+          + (f", {waiting} where both wait without end" if waiting else "")
+          + (f", {apart} {APART}" if apart else "")
+          + (f", {lost} {events.LOST}" if lost else "")
+          + (f", {limited} {LIMIT_MET}" if limited else ""))
+    sys.exit(differ != 0 or lost != 0 or limited != 0)
 
 
 if __name__ == "__main__":

@@ -101,6 +101,11 @@ for ($n = 0; $n < 3;) {
 open R, "report"; print <R>'
 Y
 }
+# nonce_of <directory>: checks the nonce that is advertised for it, whose key is "<directory>:<time>"
+nonce_of () {
+	perl -MDigest::SHA=hmac_sha1_hex,hmac_sha256_hex -pe 'BEGIN { $d = shift }
+	s/(push-cert=)(\d+)-([0-9a-f]+)/$1 . ($3 eq (length $3 == 40 ? hmac_sha1_hex("seed", "$d:$2") : hmac_sha256_hex("seed", "$d:$2")) ? "<right nonce>" : "<time>-$3")/e' "$1"
+}
 # cert <command>: a signed push of pack.new to `bare`
 cert () {
 	{ printf 'certificate version 0.1\npusher c@d 1112911993 -0700\npushee x\n'

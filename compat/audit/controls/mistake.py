@@ -1,9 +1,19 @@
 #!/usr/bin/env python3
-"""Runs Git, then makes one mistake: mistake.py NAME GIT ARGUMENTS... (started by run.py here)."""
-import hashlib, os, struct, subprocess, sys, time
+"""Runs Git, then makes one mistake: mistake.py NAME FAILED GIT ARGUMENTS... (started by run.py here).
+
+Makes the file FAILED if it cannot do that, as this is no mistake that a harness finds."""
+import hashlib, os, re, struct, subprocess, sys, time, traceback
 from pathlib import Path
 
-name, git, *args = sys.argv[1:]
+name, failed, git, *args = sys.argv[1:]
+
+
+def fail(*error):
+    with open(failed, "a") as f:  # without content if the case has a limit for files
+        traceback.print_exception(*error, file=f)
+
+
+sys.excepthook = fail
 if args[0] == "rev-parse" and name != "stdout before stderr":
     os.execv(git, [git, *args])
 env = dict(os.environ)
@@ -39,7 +49,10 @@ if name == "files that come and go" and args[0] == "commit" and os.fork() == 0:
     end = time.monotonic() + 10
     while time.monotonic() < end and dot.exists():
         for n in range(200):
-            os.close(os.open(dot / f"x{n}", os.O_CREAT, 0o600))
+            try:
+                os.close(os.open(dot / f"x{n}", os.O_CREAT, 0o600))
+            except FileNotFoundError:  # the runner has removed the directory: the end of this
+                os._exit(0)
         for n in range(200):
             (dot / f"x{n}").unlink(missing_ok=True)
     os._exit(0)
@@ -181,6 +194,32 @@ elif name == "stdout before stderr" and args[0] == "rev-parse":
 elif args[0] == "update-ref" and (name == "processes: trace cut in a line" or name == "processes: trace without content"):
     path = next(p for p in Path(env["GIT_TRACE2_EVENT"]).iterdir() if b'"update-ref"' in p.read_bytes())
     path.write_bytes(b"" if name == "processes: trace without content" else path.read_bytes()[:-5])
+
+# What the trace says in one place, or in all.
+TRACE = {
+    "processes: wrong hash of a nonce": (b"NONCE=", rb"(NONCE=\d+-)[0-9a-f]{4}", rb"\g<1>0000", 0),
+    "processes: short hash of a nonce": (b"NONCE=", rb"(NONCE=\d+-[0-9a-f]+)[0-9a-f]", rb"\1", 0),
+    "processes: another name of a key in one place": (b"_key_tmp", rb"(run_command:.*_key_tmp)\w{6}", rb"\1aaaaaa", 1),
+    "processes: short name of a key": (b"_key_tmp", rb"(_key_tmp\w{5})\w", rb"\1", 0),
+    "processes: letter that no name of a key has": (b"_key_tmp", rb"(_key_tmp)\w", rb"\1_", 0),
+    "processes: another name of a header in one place": (b"email.header.", rb"(run_command:.*email.header.)\w{6}", rb"\1aaaaaa", 1),
+    "processes: short name of a header": (b"email.header.", rb"(email.header.\w{5})\w", rb"\1", 0),
+    "processes: short name of a shared index": (b"/sharedindex_", rb"(/sharedindex_\w{5})\w", rb"\1", 0),
+    "processes: short name of a directory": (b'"format-patch","-o"', rb'("-o","../\w{9})\w', rb"\1", 0),
+}
+# The runner reads it through a pipe where files cannot be written.
+if name in TRACE and "GIT_TRACE" in env and Path(env["GIT_TRACE2_EVENT"]).is_dir():
+    found, pattern, new, count = TRACE[name]
+    for path in [Path(env["GIT_TRACE"]), *Path(env["GIT_TRACE2_EVENT"]).iterdir()]:
+        old = path.read_bytes() if path.is_file() else b""
+        if found in old:
+            path.write_bytes(re.sub(pattern, new, old, count=count))
+            if count:
+                break
+elif name == "processes: another session" and args[-1] == "show":
+    err = re.sub(rb"\w\n", lambda end: b"1\n" if end[0] != b"1\n" else b"2\n", err)
+elif name == "processes: session without the parent" and args[-1] == "show":
+    err = b"\n"
 
 os.write(1, out)
 os.write(2, err)

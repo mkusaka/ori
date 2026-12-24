@@ -38,7 +38,8 @@ synced (core.fsync=all), so that the order of that is compared, too.
 --controls runs programs that make a known mistake, which must be found, and a
 correct one. --parallel runs writers at the same time: no successful commit may
 be lost, and nothing may fail for another reason than a lock or those of RACES,
-which upstream alone has as well.
+which upstream alone has as well. On Linux it also counts the updates that a race of
+upstream loses, on the file system of $TMPDIR; those are neither equal nor passed.
 --children sends SIGTERM, SIGINT and SIGHUP while the command waits for a child
 (a hook, an editor, a pager, ssh, an HTTP server that does not answer), to the
 command alone or to its process group as a terminal does. The exit status,
@@ -59,8 +60,11 @@ so that a new installation cannot change a run. A directory with results of
 other programs, another harness or other options is refused; with the same ones,
 the parts that are complete are skipped.
 """
-import argparse, collections, concurrent.futures as cf, hashlib, json, os, pty, re, shutil, signal, socket, struct, subprocess, sys, tempfile, time
+import argparse, collections, concurrent.futures as cf, copy, hashlib, json, os, pty, re, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from patterns import accepting
 
 HERE = Path(__file__).resolve().parent
 MACOS = sys.platform == "darwin"
@@ -337,18 +341,19 @@ CHILDREN = {
     "clone-checkout": (OTHER + "mkdir hooks; cp child hooks/post-checkout\n", "-c core.hooksPath=$PWD/hooks clone -q other.git new", {}),
 }
 # What fails with several writers: "command: status: message".
-LOCKED = re.compile(r"Unable to create '[^']*\.lock': File exists|unable to lock|cannot lock ref|data is locked|gc is already running")
-# Failures without a lock, seen in runs of upstream alone.
-RACES = re.compile(r"")
+LOCKED = accepting(r"Unable to create '[^']*\.lock': File exists|unable to lock|cannot lock ref|data is locked|gc is already running")
+# Failures without a lock, seen in runs of upstream alone: git gc removes a directory of loose objects when another
+# process is about to write to it (macOS may say EINVAL then), and two processes compact the tables of references.
+RACES = accepting(r"unable to (?:write file \S*/objects/\w\w/(?:OID)+|create temporary file): (?:No such file or directory" + ("|Invalid argument" if MACOS else "") + r")|unable to compact stack: data concurrently modified|^pack-refs: 251: $")
 # Of upstream; programs of ori.
 SCRIPTS = ("git-submodule", "git-merge-octopus", "git-merge-resolve", "git-merge-one-file")
-RANDOM = [(re.compile(p), r) for p, r in (
+RANDOM = [(accepting(p), r) for p, r in (
     (r"(ref_migration\.)\w{6}", r"\1X"),
     (r"(tmp_(?:obj|pack|idx|rev|mtimes|bitmap|midx|objdir-[a-z-]+)[-_]|(?:bulk_fsync|bitmap-ref-tips|tmp_graph)_)\w{6}", r"\1X"),
     (r"^(new\.git/t)\w{6}$", r"\1X"), (r"(info/(?:refs|packs)_)\w{6}$", r"\1X"), (r"(\.tmp-)\d+(-)", r"\1N\2"), (r"(0x[0-9a-f]{12}-0x[0-9a-f]{12}-)[0-9a-f]{8}", r"\1X"),
     (r"(0x[0-9a-f]{12}-0x[0-9a-f]{12}-[^.]*)\.temp\.\w{6}", r"\1.temp.X"), (r"\.(ref|log)\.temp\.\w{6}", r".\1.temp.X"),
     (r"(\.git/(?:.*/)?[a-z-]*[._](?:tmp|temp)[._-]?)\w{6}$", r"\1X"),
-    (r"(\.git/(?:modules/\w+/)?)t\w{6}$", r"\1tX"), (r"(git-interpret-trailers-)\w{6}$", r"\1X"), (r"(/sharedindex_)\w{6}$", r"\1X"), (r"(/(?:next-index-|index\.stash\.))\d+", r"\1N"))]
+    (r"(\.git/(?:modules/\w+/)?)t\w{6}$", r"\1tX"), (r"((?:^|/)sed)\w{6}$", r"\1X"), (r"(git-interpret-trailers-)\w{6}$", r"\1X"), (r"(/sharedindex_)\w{6}$", r"\1X"), (r"(/(?:next-index-|index\.stash\.))\d+", r"\1N"))]
 
 
 def numbered(steps):
@@ -366,6 +371,26 @@ def stable(path):
     for pattern, by in RANDOM:
         path = pattern.sub(by, path)
     return path
+
+
+def lost_updates(updates, kept, versions):
+    """How many of the updates [(begin, end, old, new)] did not stay, and those for which a stale packed-refs is not
+    shown to be the cause: another update began with the same old value. While that one ran, a version of the file with
+    another value replaced the one with the old value, or one like it, with the same inode, size and second.
+    versions: [(begin, end, identity, value)] in their order. What was added to a lost one is lost with it."""
+    lost, unexplained, explained = 0, [], set()
+    for update in sorted(updates):
+        if update[3] in kept:
+            continue
+        lost += 1
+        others = [u for u in updates if u[2] == update[2] and u is not update]
+        if update[2] in explained or any(value == other[2] and identity == later[2] and later[3] != value and later[0] <= other[1] and later[1] >= other[0]
+                   and versions[i + 1][1] >= other[0]
+                   for other in others for i, (_, _, identity, value) in enumerate(versions[:-1]) for later in versions[i + 1:]):
+            explained.add(update[3])
+        else:
+            unexplained.append(update)
+    return lost, unexplained
 
 
 class Implementation:
@@ -412,6 +437,10 @@ class Harness:
         self.tmp = Path(tempfile.mkdtemp(prefix="ori-faults-")).resolve()
         # On Linux a program that starts the command.
         self.library, self.control = self.tmp / "observer", self.tmp / "control"
+        # Where the parallel writers work. A process takes the packed-refs it has read for the current one if inode, size
+        # and second are the same. ext4 gives a new file the inode of one just deleted, so that upstream alone loses
+        # about one of 1000 updates of a reference there; tmpfs does not, and so each lost one is a finding.
+        self.shared = self.tmp if MACOS else Path(tempfile.mkdtemp(prefix="ori-faults-", dir="/dev/shm"))
         subprocess.run(["cc", "-O1", "-Wall", *(["-dynamiclib"] if MACOS else []), "-o", self.library, HERE / OBSERVER], check=True)
         subprocess.run(["cc", "-O1", "-Wall", "-o", self.control, HERE / "control.c"], check=True)
         if not MACOS:
@@ -423,9 +452,13 @@ class Harness:
         if args.results:
             self.open_results(Path(args.results))
 
+    def remove(self):
+        for directory in {self.tmp, self.shared}:
+            shutil.rmtree(directory, ignore_errors=True)
+
     def open_results(self, directory):
         build = {
-            "harness": {f: hashlib.sha256((HERE / f).read_bytes()).hexdigest() for f in ("run.py", OBSERVER, "control.c")},
+            "harness": {f: hashlib.sha256((HERE / f).read_bytes()).hexdigest() for f in ("run.py", OBSERVER, "control.c", "../patterns.py")},
             "options": {k: v for k, v in vars(self.args).items() if k not in ("results", "ori", "upstream", "all", "jobs", "verbose") and not (k == "hash" and self.args.all)},
         }
         for impl in (self.upstream, self.ori):
@@ -437,10 +470,10 @@ class Harness:
             before = json.loads(file.read_text())
             differing = [k for k in build if before.get(k) != build[k]]
             if differing:
-                shutil.rmtree(self.tmp)
+                self.remove()
                 sys.exit(f"{directory} has the results of another run: other {', '.join(differing)}")
         elif results.exists():
-            shutil.rmtree(self.tmp)
+            self.remove()
             sys.exit(f"{results} exists without {file}")
         else:
             file.write_text(json.dumps(build, indent=1) + "\n")
@@ -478,6 +511,8 @@ class Harness:
             for name in cases:
                 parts.append((f"children {name}", algorithm, lambda n=name: self.children([n])))
             parts.append(("parallel", algorithm, self.parallel))
+            if not MACOS:
+                parts.append(("stale packed-refs", algorithm, self.stale))
         share, shares = map(int, (self.args.share or "1/1").split("/"))
         # They keep their numbers in the whole.
         selected = [p for p in list(enumerate(parts, 1))[share - 1::shares] if only in (None, p[1][1])]
@@ -524,9 +559,9 @@ class Harness:
             sys.exit(f"{name}: setup failed\n{p.stdout}{p.stderr}")
         return base
 
-    def copy(self, base):
+    def copy(self, base, below=None):
         self.count += 1
-        top = self.tmp / f"case-{self.count}"
+        top = (below or self.tmp) / f"case-{self.count}"
         top.mkdir()
         subprocess.run([*CLONE_TREE, base, top / "repo"], check=True)
         places = ("*.git/config", ".git", "gitdir", "modules/**/config")
@@ -814,7 +849,90 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
             if bool(found) != bool(expected):
                 failed = 1
                 print(f"control {mode}: {'not found' if expected else 'must have no finding'}")
-        return failed + self.observed()
+        return failed + self.observed() + self.unexpected() + (0 if MACOS else self.stale_controls())
+
+    def unexpected(self):
+        """A writer that fails now and then with a message that nobody has seen before is a finding."""
+        broken = copy.copy(self.upstream)
+        broken.dir = self.tmp / "bin-unexpected"
+        broken.dir.mkdir()
+        (broken.dir / "git").write_text(f'''#!/bin/sh
+case "$1 $(($$ % 7))" in "commit-tree 0") echo "fatal: a failure that nobody knows" >&2; exit 1;; esac
+export PATH="{self.upstream.dir}:$PATH" GIT_EXEC_PATH="{self.upstream.dir}"
+exec "{self.upstream.dir}/git" "$@"
+''')
+        (broken.dir / "git").chmod(0o755)
+        seconds, self.args.seconds = self.args.seconds, 5
+        found = self.together("control unexpected", (broken, self.upstream), "files", "unexpected")
+        self.args.seconds = seconds
+        if found != 1:
+            print(f"control unexpected: {found} findings instead of 1")
+        return found != 1
+
+    def stale(self):
+        """How often updates of a reference get lost, one process packing the references and two adding to one, on the
+        file system of the temporary directory. That is a race of upstream (docs/known-differences.md), so that this
+        is no comparison: it counts them. A lost one is a finding if its cause was another one."""
+        mixes = {"upstream": (self.upstream, self.upstream), "ori": (self.ori, self.ori), "mixed": (self.upstream, self.ori)}
+        return sum(self.stale_updates(mix, impls) for mix, impls in mixes.items())
+
+    def stale_updates(self, mix, impls):
+        base = self.prepare(f"stale-{mix}", OTHER + "git config gc.auto 0; git config maintenance.auto false; git config core.filesRefLockTimeout 5000; git config core.packedRefsTimeout 5000\n", "files", ())
+        repo = self.copy(base)
+        self.git(repo, "branch", "shared", "main")
+        file, end = repo / ".git/packed-refs", time.time() + self.args.seconds
+        versions, updates, failed = [], [], collections.Counter()
+
+        def pack():
+            while time.time() < end:
+                begin, p = time.time(), self.git(repo, "pack-refs", "--all", impl=impls[0])
+                # Nobody else writes the file.
+                st = file.stat()
+                value = next(line.split()[0] for line in file.read_text().splitlines() if line.endswith(" refs/heads/shared"))
+                versions.append((begin, time.time(), (st.st_ino, st.st_size, int(st.st_mtime), int(st.st_ctime)), value))
+                if p.returncode:
+                    failed[p.stderr.strip()[:200]] += 1
+
+        def add(impl, who):
+            number = 0
+            while time.time() < end:
+                number += 1
+                old = self.git(repo, "rev-parse", "--verify", "refs/heads/shared", impl=impl).stdout.strip()
+                new = self.git(repo, "commit-tree", "-p", old, "-m", f"{who} {number}", "main^{tree}", impl=impl).stdout.strip()
+                begin, p = time.time(), self.git(repo, "update-ref", "refs/heads/shared", new, old, impl=impl)
+                if p.returncode == 0:
+                    updates.append((begin, time.time(), old, new))
+                elif "but expected" not in p.stderr:
+                    failed[p.stderr.strip()[:200]] += 1
+        with cf.ThreadPoolExecutor(3) as pool:
+            for job in [pool.submit(pack), pool.submit(add, impls[0], "a"), pool.submit(add, impls[1], "b")]:
+                job.result()
+        kept = set(self.git(repo, "rev-list", "refs/heads/shared").stdout.split())
+        lost, unexplained = lost_updates(updates, kept, versions)
+        reused = len(versions) - len({v[2] for v in versions})
+        wrong = [f"{len(unexplained)} updates lost for another reason"] if unexplained else []
+        wrong += [f"{count} x {error}" for error, count in failed.items() if not LOCKED.search(error)]
+        wrong += [] if reused else ["no two versions of packed-refs with the same inode, size and second: the case was not met"]
+        kind = subprocess.run(["stat", "-f", "-c", "%T", repo], capture_output=True, text=True).stdout.strip()
+        print(f"stale packed-refs {mix} ({kind}): {lost} of {len(updates)} updates lost, {lost - len(unexplained)} of them with a packed-refs of the same inode, size and second; "
+              f"{len(versions)} versions of it, {reused} like an earlier one; {len(wrong)} findings")
+        for w in wrong:
+            print("    WRONG " + w)
+        sys.stdout.flush()
+        self.record("stale", title=f"stale packed-refs {mix}", filesystem=kind, updates=len(updates), lost=lost, explained=lost - len(unexplained), versions=len(versions), reused=reused, finding=wrong)
+        shutil.rmtree(repo.parent, ignore_errors=True)
+        shutil.rmtree(base)
+        return len(wrong)
+
+    def stale_controls(self):
+        """b replaces a, which was packed and then replaced: explained only by a version like that with a."""
+        same, other = (7, 100, 5, 5), (8, 100, 5, 5)
+        updates = [(1, 2, "0", "a"), (3, 4, "a", "b"), (6, 9, "a", "c")]
+        results = [lost_updates(updates, {"0", "a", "c"}, [(2.1, 2.5, same, "a"), (begin, begin + .5, which, "b")])
+                   for begin, which in ((7, same), (7, other), (4.5, same), (9.5, same))]
+        good = [(lost, len(unexplained)) for lost, unexplained in results] == [(1, 0), (1, 1), (1, 1), (1, 1)]
+        print(f"control stale: {'as expected' if good else results}")
+        return not good
 
     def observed(self):
         """Whether the observer sees each step once, also those of a program that no library can watch."""
@@ -837,7 +955,7 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
 
         object_path, ref = read("object-path"), ".git/refs/heads/main"
         steps = [(op, *map(stable, paths), *[""] * (2 - len(paths))) for tmp, to in ((".git/objects/tmp_obj_control", object_path), (ref + ".lock", ref))
-                 for op, *paths in (("create", tmp), ("write", tmp), ("fsync", tmp), ("rename", tmp, to))]
+                 for op, *paths in (("create", tmp), ("write", tmp), ("chmod", tmp), ("fsync", tmp), ("close", tmp), ("chmod", tmp), ("rename", tmp, to))]
         expect("steps", run(self.control, "correct"), (0, steps))
         # The signal comes before the step, which is then done, once.
         for number in range(1, len(steps) + 1):
@@ -986,7 +1104,7 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
 
     def together(self, title, impls, formats, mix):
         base = self.prepare(f"parallel-{mix}-{formats}", OTHER + "git config gc.auto 0; git config maintenance.auto false; git config core.filesRefLockTimeout 5000; git config core.packedRefsTimeout 5000; git config reftable.lockTimeout 5000\n", formats, ())
-        repo = self.copy(base)
+        repo = self.copy(base, self.shared)
         end = time.time() + self.args.seconds
         made, errors, runs = collections.defaultdict(list), collections.Counter(), collections.Counter()
 
@@ -1113,11 +1231,11 @@ def main():
         if args.children:
             return bool(harness.children(args.scenarios or list(CHILDREN)))
         if args.parallel:
-            return bool(harness.parallel())
+            return bool(harness.parallel() + (0 if MACOS else harness.stale()))
         names = args.scenarios or list(WRITES if args.contents else SCENARIOS)
         return bool(sum(harness.scenario(name, formats) for name in names for formats in args.formats.split(",")))
     finally:
-        shutil.rmtree(harness.tmp, ignore_errors=True)
+        harness.remove()
 
 
 if __name__ == "__main__":

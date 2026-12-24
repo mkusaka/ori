@@ -11,3 +11,6 @@ git config uploadPack.allowFilter true
 git config uploadPack.allowAnySHA1InWant true
 rm -f .git/hooks/*.sample ../empty/hooks/*.sample
 cd ..
+# As in the cases of scalar, but in the clone, and before its checkout, which starts the daemon as well.
+git config --global hook.listen.command "test ! -d .git || test -S .git/fsmonitor--daemon.ipc || $PWD/listen . #"
+git config --global hook.listen.event reference-transaction
