@@ -41,14 +41,14 @@ X
 cat >../home/each <<'X'
 #!/bin/sh
 file=$1 command=$2 bytes=$4; shift 4
-cp "$file" ../home/good
+cp "$file" ~/good
 for at; do
-	cat ../home/good >"$file"
+	cat ~/good >"$file"
 	if [ "$bytes" = cut ]; then ~/cut "$file" $at; else ~/poke "$file" $at "$bytes"; fi
 	echo "== $at"; echo "== $at" >&2
 	eval "$command"; echo "-> $?"
 done
-cat ../home/good >"$file"
+cat ~/good >"$file"
 X
 printf '#!/bin/sh\nexec %s "$@"\n' "$(command -v git)" >../home/up
 chmod +x ../home/*

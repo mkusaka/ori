@@ -229,8 +229,8 @@ git commit-graph verify --object-dir=nope
 git commit-graph verify
 git commit-graph write --reachable; chmod u+w .git/objects/info/commit-graph; printf x | dd of=.git/objects/info/commit-graph bs=1 seek=1200 conv=notrunc 2>/dev/null; git commit-graph verify
 git commit-graph write --reachable; chmod u+w .git/objects/info/commit-graph; printf x | dd of=.git/objects/info/commit-graph bs=1 seek=0 conv=notrunc 2>/dev/null; git commit-graph verify
-~/up rev-parse HEAD~3 | git commit-graph write --stdin-commits --split; echo xyz >>.git/objects/info/commit-graphs/commit-graph-chain; git commit-graph verify
-git commit-graph write --reachable --split; ~/up rev-parse HEAD >.git/objects/info/commit-graphs/commit-graph-chain; git commit-graph verify
+~/up rev-parse HEAD~3 | git commit-graph write --stdin-commits --split; chmod u+w .git/objects/info/commit-graphs/*; echo xyz >>.git/objects/info/commit-graphs/commit-graph-chain; git commit-graph verify
+git commit-graph write --reachable --split; chmod u+w .git/objects/info/commit-graphs/*; ~/up rev-parse HEAD >.git/objects/info/commit-graphs/commit-graph-chain; git commit-graph verify
 # pack-redundant
 git pack-redundant
 git pack-redundant -h

@@ -151,6 +151,6 @@ git merge -s resolve empty; git merge -s resolve main; git log -2 --format='%h %
 git merge-resolve -h; git merge-octopus -h; git merge-one-file -h; git merge-one-file 1 2
 cd dir; git merge-resolve base -- HEAD clean; echo "= $?"
 git merge-resolve -- HEAD clean; echo "= $?"; git merge-resolve base -- HEAD clean other; echo "= $?"; git merge-octopus base -- HEAD clean; echo "= $?"
-GITHEAD_$(git rev-parse clean)=nice git merge-octopus base -- HEAD $(git rev-parse clean other base); echo "= $?"; git status -s
+env GITHEAD_$(git rev-parse clean)=nice git merge-octopus base -- HEAD $(git rev-parse clean other base); echo "= $?"; git status -s
 o=$(git rev-parse base:numbers) a=$(git rev-parse t1:numbers) b=$(git rev-parse t2~0:numbers) f="git merge-one-file"; for m in "$o||" "|$a|" "||$a" "|$a|$a" "$o|$a|$b" "|$a|$b" "$o|$o|" "$o||$o" "$o|$a|" "||"; do for t in numbers dir/file new/deep/file; do x=${m%%|*} z=${m##*|} y=${m#*|}; y=${y%%|*}; $f "$x" "$y" "$z" $t "${x:+100644}" "${y:+100644}" "${z:+100755}"; echo "= $? $m $t"; $f "$x" "$y" "$z" $t "${x:+100644}" "${y:+100644}" "${z:+100644}"; echo "= $? $m $t"; done; done; for f in .merge_file_*; do git hash-object $f; done | sort | uniq -c; rm -f .merge_file_*; git status -s; ls -R . | head -40
 f="git merge-one-file" a=$(git rev-parse base:numbers) b=$(git rev-parse t1:numbers); $f "" $a $b link "" 120000 100644; $f "" $a $b link "" 100644 160000; $f $a $a "" dir/file 100644 100644 ""; ls -A . ; git status -s

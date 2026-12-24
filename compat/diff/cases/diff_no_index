@@ -150,12 +150,13 @@ git diff --no-index --no-prefix a b
 git diff --no-index --default-prefix a b
 git diff --no-index --src-prefix=X/ a b
 git diff --no-index --dst-prefix=Y/ a b
-git diff --no-index --line-prefix=>  a b
-git diff --no-index --line-prefix=> --stat a b
-git diff --no-index --output-indicator-new=> --output-indicator-old=< --output-indicator-context=. a b
+git diff --no-index --line-prefix=">"  a b
+git diff --no-index --line-prefix=">" --stat a b
+git diff --no-index --output-indicator-new=">" --output-indicator-old="<" --output-indicator-context=. a b
 git diff --no-index --output-indicator-new=xx a b
 git diff --no-index --output=out a b
 git diff --no-index --output=out --stat a b
+GIT_EXTERNAL_DIFF='sh -c "echo external \$0"' git diff --no-index --patch-with-stat --output=out a b; cat out
 git diff --no-index --relative a b
 git diff --no-index --no-relative a b
 git diff --no-index --ita-invisible-in-index a b
@@ -178,7 +179,7 @@ git diff --no-index --word-diff=x a b
 git diff --no-index --color-words a b
 git diff --no-index --color-words=[a-z]+ a b
 git diff --no-index --word-diff --word-diff-regex=. a b
-git diff --no-index --word-diff-regex=[A-Za-z0-9_]+|[^[:space:]] a b
+git diff --no-index --word-diff-regex='[A-Za-z0-9_]+|[^[:space:]]' a b
 git diff --no-index --word-diff -U0 a b
 git diff --no-index --word-diff --stat a b
 git diff --no-index --color --word-diff a b

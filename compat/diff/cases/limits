@@ -35,6 +35,7 @@ for l in 0 1 7 8 9 16; do ~/full $l git show-ref --head >out; ~/full $l git ls-f
 git update-ref --stdin <tags; for l in 0 1 7 8 9 16 48; do ~/full $l git for-each-ref >out; wc -c <out; ~/full $l git show-ref >out; wc -c <out; done; rm out
 for l in 0 7 8 16; do ~/full $l git fast-export --export-marks=marks --all >out; wc -c out marks; done; rm out
 for l in 0 1 8 16; do ~/full $l git format-patch -o out --root HEAD; wc -c out/*; ~/full $l git diff --output=o.diff HEAD~1 HEAD; ~/full $l git diff --no-index /dev/null large >o; done; rm -r out o o.diff
+for l in 0 1 8; do ~/full $l git diff --ext-diff --output=o.diff HEAD~1 HEAD; ~/full $l env GIT_EXTERNAL_DIFF="echo external" git diff --patch-with-stat --output=o2.diff HEAD~1 HEAD; ~/full $l env GIT_EXTERNAL_DIFF="echo external" git format-patch --ext-diff -o out --root HEAD; wc -c o.diff o2.diff out/*; done; rm -r out o.diff o2.diff
 for l in 0 7 8 16; do ~/full $l git merge-file -p large file large >out; cp large l2; ~/full $l git merge-file l2 file large; wc -c out l2; done; rm out l2
 ~/up format-patch --stdout --root HEAD >mbox; for l in 0 1 8; do ~/full $l git mailsplit -o. mbox; wc -c 0*; ~/full $l git mailinfo msg patch <mbox >info; wc -c msg patch info; done; rm -f 0* msg patch info mbox
 for l in 0 1; do ~/full $l git bisect start HEAD HEAD~2; cat .git/BISECT_LOG; ~/up bisect reset; done

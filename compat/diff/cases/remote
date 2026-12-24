@@ -96,7 +96,7 @@ git symbolic-ref -d refs/remotes/origin/HEAD; git remote set-head origin -d
 git symbolic-ref HEAD refs/heads/topic; git -C ../up symbolic-ref HEAD refs/heads/new; git remote set-head origin -a
 git -C ../up symbolic-ref HEAD refs/heads/none; git remote set-head origin -a
 git -c protocol.version=0 -C ../up update-ref --no-deref HEAD main; git -c protocol.version=0 remote set-head origin -a
-git config remote.missing.uploadpack "$(git config remote.origin.uploadpack)"; git remote set-head -a missing
+git config remote.missing.uploadpack "git upload-pack"; git remote set-head -a missing
 # set-branches
 git remote set-branches
 git remote set-branches missing main
@@ -171,5 +171,5 @@ git remote prune --dry-run origin
 git -C ../up update-ref -d refs/heads/main; git remote prune origin
 git -C ../up update-ref -d refs/heads/main; git remote prune -n origin
 git -C ../up update-ref -d refs/heads/main; git remote prune origin origin
-git config remote.missing.uploadpack "$(git config remote.origin.uploadpack)"; git remote prune missing
+git config remote.missing.uploadpack "git upload-pack"; git remote prune missing
 git config remote.origin.fetch --unset-all; git remote prune origin

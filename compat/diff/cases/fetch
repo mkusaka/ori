@@ -75,13 +75,13 @@ git -c protocol.version=0 fetch origin $(git -C ../up show-ref --hash refs/heads
 git fetch origin 1111111111111111111111111111111111111111
 git -c protocol.version=0 fetch origin 1111111111111111111111111111111111111111
 git fetch ../up
-git fetch -u "$(git config remote.second.uploadpack)" ../up
-git fetch --upload-pack "$(git config remote.second.uploadpack)" ../up
-git fetch --upload-pack "$(git config remote.second.uploadpack)" ../up main topic; cat .git/FETCH_HEAD
-git fetch --upload-pack "$(git config remote.second.uploadpack)" ../up main:x
-git fetch --upload-pack "$(git config remote.second.uploadpack)" ../up/.git/ main
-git fetch --upload-pack "$(git config remote.second.uploadpack)" . side
-git fetch --upload-pack "$(git config remote.second.uploadpack)" . main:x side:y
+git fetch -u "git upload-pack" ../up
+git fetch --upload-pack "git upload-pack" ../up
+git fetch --upload-pack "git upload-pack" ../up main topic; cat .git/FETCH_HEAD
+git fetch --upload-pack "git upload-pack" ../up main:x
+git fetch --upload-pack "git upload-pack" ../up/.git/ main
+git fetch --upload-pack "git upload-pack" . side
+git fetch --upload-pack "git upload-pack" . main:x side:y
 git fetch . main
 git fetch second
 git fetch missing

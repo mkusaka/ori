@@ -239,6 +239,6 @@ p=$(ls .git/objects/pack/*.pack); chmod u+w $p; printf XXXX | dd of=$p bs=1 seek
 p=$(ls .git/objects/pack/*.pack); chmod u+w $p; printf XXXX | dd of=$p bs=1 seek=700 conv=notrunc 2>/dev/null; git pack-objects --stdout <all
 p=$(ls .git/objects/pack/*.pack); chmod u+w $p; printf XXXX | dd of=$p bs=1 seek=700 conv=notrunc 2>/dev/null; git pack-objects --no-reuse-object a <all
 p=$(ls .git/objects/pack/*.pack); chmod u+w $p; head -c 3000 $p >x; cat x >$p; git pack-objects a <all; rm .git/objects/pack/tmp_*
-git pack-objects --threads=4 --no-reuse-delta --stdout <all >x; git index-pack --strict --fsck-objects -o y x >/dev/null; git show-index <y | cut -d' ' -f2
-git pack-objects --threads=4 --no-reuse-delta --path-walk --stdout --all </dev/null >x; git index-pack --strict -o y x >/dev/null; git show-index <y | cut -d' ' -f2
+git pack-objects --threads=4 --no-reuse-delta --stdout <all >x.pack; git index-pack --strict --fsck-objects -o y.idx x.pack >/dev/null; git show-index <y.idx | cut -d' ' -f2; rm -f x.pack y.*
+git pack-objects --threads=4 --no-reuse-delta --path-walk --stdout --all </dev/null >x.pack; git index-pack --strict -o y.idx x.pack >/dev/null; git show-index <y.idx | cut -d' ' -f2
 git pack-objects --threads=1 --stdout <all | head -c 300 | wc -c

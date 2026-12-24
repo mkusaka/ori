@@ -59,7 +59,7 @@ printf 'ref: refs/heads/main\0x\n' >.git/HEAD; git log --oneline; git symbolic-r
 git rev-parse HEAD | tr '\n' '\0' >.git/refs/heads/y; git for-each-ref
 printf 'pick HEAD\0x\n' >../todo; GIT_SEQUENCE_EDITOR='cp ../todo' git -c rebase.missingCommitsCheck=error rebase -i --force-rebase --autostash HEAD~; git log --oneline
 printf "$(git rev-parse HEAD)\0x\n" >.git/shallow; git log --oneline
-printf "$(git rev-parse HEAD~)\0x\n" >.git/info/grafts; git log --oneline
+mkdir -p .git/info; printf "$(git rev-parse HEAD~)\0x\n" >.git/info/grafts; git log --oneline
 printf "*.c text\0x\na -text\0\n" >.gitattributes; git check-attr -a a x.c
 printf "ign\0x\nn*\0\n" >.gitignore; git status -s
 printf "a\0b\n" | git -c core.excludesFile=/dev/stdin status -s
@@ -86,8 +86,8 @@ printf 'x\0y\n' | git commit-graph write --stdin-commits; printf "$(git rev-pars
 git clone -q --bare . ../o.git; printf '../../../../o.git/objects\0x\n' >.git/objects/info/alternates; git clone -q . ../c 2>&1; cat ../c/.git/objects/info/alternates; git count-objects -v
 git bundle create -q ../b main; (printf '# v2 git bundle\n'; printf "$(git rev-parse HEAD) refs/heads/main\0x\n\n") >../c; git bundle list-heads ../c; (printf '# v2 git bundle\n'; printf "$(git rev-parse HEAD)\vrefs/heads/main\n\n") >../c; git bundle list-heads ../c
 (printf '# v3 git bundle\n@object-format=sha1\0x\n'; printf "%s refs/heads/main \f\n\n" $(git rev-parse HEAD)) >../c; git bundle list-heads ../c | od -c; printf '# v2 git bundle\n-x\0y z\n\n' >../c; git bundle list-heads ../c; printf '# v3 git bundle\n@x\0y\n\n' >../c; git bundle list-heads ../c
-echo c >c; git add c; git commit -q -m three; GIT_SEQUENCE_EDITOR='sed -i.bak -e "1s/pick/edit/"' git rebase -q -i HEAD~2; printf "pick $(git rev-parse HEAD) x\0y\n" >.git/rebase-merge/done; printf "exec a\0b\n" >.git/rebase-merge/git-rebase-todo; git status; printf 'refs/heads/q\0r\n' >.git/rebase-merge/head-name; git status | head -3
-git bisect start HEAD v1; printf 'x\0y\n' >.git/BISECT_START; git status | head -4; git bisect reset
+echo c >c; git add a c; git commit -q -m three; GIT_SEQUENCE_EDITOR='sed -i.bak -e "1s/pick/edit/"' git rebase -q -i HEAD~2; printf "pick $(git rev-parse HEAD) x\0y\n" >.git/rebase-merge/done; printf "exec a\0b\n" >.git/rebase-merge/git-rebase-todo; git status; printf 'refs/heads/q\0r\n' >.git/rebase-merge/head-name; git status | sed -n 1,3p
+git bisect start HEAD v1; printf 'x\0y\n' >.git/BISECT_START; git status | sed -n 1,4p; git bisect reset
 printf 'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\0y\n+z\n' | git patch-id
 printf 'diff --git "a/x\\000y" "b/x\\000z"\nnew file mode 100644\n' | git apply --numstat -; printf 'diff --git a/a "b/a\\000z"\nold mode 100644\nnew mode 100755\n' | git apply --summary -
 for i in "1 h" " 1 h" "x h" "+1 h" "1h" "1" "1 h\377" "1 h\0x"; do printf "$i" >.git/gc.pid; git gc; echo $?; done
@@ -98,7 +98,7 @@ git worktree add -q ../w; printf 'why\0x\n' >.git/worktrees/w/locked; git worktr
 git worktree add -q ../w; printf "$(cat .git/worktrees/w/gitdir)\0x\n" >.git/worktrees/w/gitdir; git worktree list | sed 's,/.*/,,'; git worktree prune -v; git worktree repair; mv ../w ../v; git worktree repair ../v 2>&1 | sed 's,/.*/,,'
 git branch y v1; printf "$(git rev-parse y)\t\tbranch 'y'\0 of x\n$(git rev-parse HEAD)\t\tz\n" >.git/FETCH_HEAD; git merge --no-ff -m m FETCH_HEAD; printf "x\0y\nz\n" >.git/FETCH_HEAD; git merge -m m FETCH_HEAD
 echo x >b; git add b; git commit -q -m b; git checkout -q -b s v1; git merge -q --no-commit --no-ff main; printf 'no-ff\0x' >.git/MERGE_MODE; git commit -q -m m; git log --format='%s %p'
-echo c >c; git add c; git commit -q -m three; GIT_SEQUENCE_EDITOR='sed -i.bak -e "1s/pick/edit/"' git rebase -q -i HEAD~2; for f in head-name onto orig-head; do printf "$(cat .git/rebase-merge/$f)\0x\n" >.git/rebase-merge/$f; done; git rebase --continue; git reflog; git status -s -b
+echo c >c; git add a c; git commit -q -m three; GIT_SEQUENCE_EDITOR='sed -i.bak -e "1s/pick/edit/"' git rebase -q -i HEAD~2; for f in head-name onto orig-head; do printf "$(cat .git/rebase-merge/$f)\0x\n" >.git/rebase-merge/$f; done; git rebase --continue; git reflog; git status -s -b
 printf 'sig\0x\n' >../s; git format-patch -q --stdout --signature-file=../s HEAD~ | tail -2; printf 'one\n\ntwo\0x\nthree\n' >../s; git format-patch --stdout --cover-letter --description-file=../s --cover-from-description=subject HEAD~ | sed -n '4,/^A /p'
 git bisect start HEAD v1 -- a; printf "'a'\0 'b'\n" >.git/BISECT_NAMES; git bisect visualize --oneline; git bisect start --no-checkout HEAD v1; printf 'main\0x\n' >.git/BISECT_START; git bisect start HEAD v1
 git worktree add -q ../w; printf '../..\0x\n' >.git/worktrees/w/commondir; git worktree list | sed 's,/.*/,,'; cd ../w; git log --oneline; git rev-parse --git-common-dir | sed 's,/.*/,,'
