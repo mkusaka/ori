@@ -1073,7 +1073,7 @@ def fields(a, b, store):
 def recorded(label, lane):
     """The directories of a label, that is of its parts (parts.py), if they belong together, and what is wrong otherwise."""
     state, problems, seen = label.parent, [], {}
-    bases = [base for base in [label, *sorted(state.glob(f"{label.name}.*"))] if (base / "build.json").exists() and not base.name.endswith("-qsort")]
+    bases = [base for base in [label, *sorted(state.glob(f"{label.name}.*"))] if (base / "build.json").exists() and (base is label or not base.name.endswith("-qsort"))]
     builds = {base: json.loads((base / "build.json").read_text()) for base in bases}
     for base in bases:
         beside = base.with_name(f"{base.name}-qsort")

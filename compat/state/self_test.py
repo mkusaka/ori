@@ -1241,6 +1241,9 @@ def split(directory):
         bases, problems = compare.recorded(label, "lane")
         check(f"puts {name} {args} beside x.packs: {wrong or 'right'}", problems == [wrong] * bool(wrong)
               and [b.name for b in bases] == sorted({"x.packs", name} - {"x.packs-qsort", "xy"}), str((bases, problems)))
+    part("x.packs-qsort", ori="o", upstream="s")
+    bases, problems = compare.recorded(label.with_name("x.packs-qsort"), "lane")
+    check("evaluates the part beside a stable sort if it is named", [b.name for b in bases] == ["x.packs-qsort"] and not problems, str((bases, problems)))
     order, work = [], run.WORK
     run.WORK = directory
 
