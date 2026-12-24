@@ -199,7 +199,7 @@ RANDOM = re.compile(r"(?m)(?<=\.merge_(?:file|link)_)\w{6}\b|(?<=/git-blob-)\w{6
                     r"|(?<=/\.git_cron_edit_tmp)\w{6}(?=$|\")"
                     r"|(?<=\bgit-difftool\.)\w{6}(?=/|$)"
                     # git send-email: File::Temp with the directory of the system or a template
-                    r"|(?:(?<=^/var/folders/\w\w/\w{30}/T/)|(?<=^/private/var/folders/\w\w/\w{30}/T/)|(?<=^/tmp/))\w{10}(?=$|/)|(?<=/\.gitsendemail\.msg\.)\w{6}$|(?<=/\.gitsendemail\.header\.)\w{6}$")
+                    r"|(?:(?<=^/var/folders/\w\w/\w{30}/T/)|(?<=^/private/var/folders/\w\w/\w{30}/T/)|(?<=^/var/tmp/)|(?<=^/tmp/))\w{10}(?=$|/)|(?<=/\.gitsendemail\.msg\.)\w{6}$|(?<=/\.gitsendemail\.header\.)\w{6}$")
 
 # A public key as ssh-keygen makes it for a test, after the type and what every key of that type begins with
 SSH_KEY = re.compile(r"(?<=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI)[A-Za-z0-9+/]{43}(?= |$)"
