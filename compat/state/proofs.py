@@ -6,7 +6,7 @@ usage: proofs.py [--git PROGRAM] [--times N] [PROOF...]
 
 PROGRAM is upstream's installed git; --git can be ori, to see that it does the same.
 """
-import argparse, collections, hashlib, os, re, struct, subprocess, sys, tempfile, time, zlib
+import argparse, collections, hashlib, os, re, shutil, struct, subprocess, sys, tempfile, time, zlib
 from pathlib import Path
 
 WORK = Path(os.environ.get("ORI_WORK", Path(__file__).resolve().parents[2] / ".work"))
@@ -169,6 +169,22 @@ def duplicates(git, _):
         print(f"  {2 * copies} objects: {'as in the pack' if all(sorted(h) == list(h) for h in halves) else 'in another order'}")
 
 
+def delta_threads(git, times):
+    """t5319.57: the names of the packs that git repack -adf makes from the same objects, first with one thread."""
+    with tempfile.TemporaryDirectory() as directory:
+        env = {"PATH": "/usr/bin:/bin", "HOME": directory, "TEST_OUTPUT_DIRECTORY": directory}
+        subprocess.run(["sh", "t5319-multi-pack-index.sh", "--run=1-56", "--debug"], cwd=WORK / "upstream/t", env=env,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        for threads, times in (1, 10), (0, times):
+            found = collections.Counter()
+            for _ in range(times):
+                t = Trash(git)
+                shutil.copytree(Path(directory, "trash directory.t5319-multi-pack-index/.git"), t.path / ".git")
+                t.sh(f"git -c pack.threads={threads} -c core.multiPackIndex=true repack -adfq")
+                found[t.sh("cd .git/objects/pack && echo pack-*.pack").strip()] += 1
+            print(f"  pack.threads={threads}:", *(f"    {n} times {name}" for name, n in found.most_common()), sep="\n")
+
+
 def counted(t, times, script, status):
     found = collections.Counter()
     for _ in range(times):
@@ -178,7 +194,7 @@ def counted(t, times, script, status):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, rewritten, orders, split, filter_program, patterns, duplicates, push_options)}
+PROOFS = {f.__name__: f for f in (big, rewritten, orders, split, filter_program, patterns, duplicates, delta_threads, push_options)}
 
 
 def main():

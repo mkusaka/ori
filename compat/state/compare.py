@@ -434,7 +434,17 @@ def differences(out):
     keys = {n: {key for key, *_ in these} for n, these in all_pairs.items()}
     all_shapes = {n: {shape(d, store) for d in these} for n, these in all_pairs.items()}
     rules = [r for r in examined() if fnmatch.fnmatch(out.name, r[0])]
+    threads = [[*r[:4], r[4].removesuffix(" threads"), r[5]] for r in rules if r[4].endswith(" threads")]
+    rules = [r for r in rules if not r[4].endswith(" threads")]
     judged = {False: ({}, {}), True: ({}, {})}  # by whether the pair is one of SAME
+    (found, _), (pinned, _) = judged[False], judged[True]
+    twins = [run for n, run in runs.items() if n.endswith(SAME)]
+
+    def gone(key, a, b):
+        """Whether a difference is not there in the pairs of SAME. Something that only one side has could be there
+        under another name."""
+        left = [k for k, d in pinned.items() if d[-1] in UNEXPLAINED and (k == key or k[:2] == key[:2] and "-" in d[3:5] and "-" in (a, b))]
+        return not left and all(run.outcome(key[1]) == runs[side].outcome(key[1]) for run in twins for side in ("upstream", "ori"))
 
     def fresh(number, test, path, lines):
         """The entries whose marks begin to differ with this test in a pair of runs, and those that
@@ -457,9 +467,9 @@ def differences(out):
                         seen[entry].add(line == entry)
         return seen
 
-    for number, upstream, _ in pairs:
+    for number, upstream, _ in sorted(pairs, key=lambda pair: pair[0] not in SAME):
         these = all_pairs[number]
-        found, done = judged[number in SAME]
+        judgement, done = judged[number in SAME]
         group = SAME if number in SAME else (*PAIRS, *CLOCK)
         forced = set(map(str, upstream.result.get("forced", ())))
 
@@ -476,7 +486,9 @@ def differences(out):
             has_text = kind in WITH_TEXT
             if has_text and text(a, store) == text(b, store):
                 continue
-            matching = [r for r in rules if (re.fullmatch(r[1], kind) if r[1] != "*" else has_text)
+            # Pairs with one processor have only one thread, and must be equal.
+            more = threads if number not in SAME and len(twins) == 4 and gone(key, a, b) else []
+            matching = [r for r in (*rules, *more) if (re.fullmatch(r[1], kind) if r[1] != "*" else has_text)
                         and re.fullmatch(r[2], plain(where), re.S)]
             lines, rule = by_rules(matching, *(text(v, store).splitlines() if has_text else [] for v in (a, b)))
             rest = without(lines, a, store), without(lines, b, store)
@@ -495,7 +507,7 @@ def differences(out):
                         sides = [[same if (same := RACY.sub("0", line)) in carried else line for line in text(v, store).splitlines()]
                                  for v in (a, b)]
                         if rule := by_rules(matching, *sides)[1]:
-                            found.setdefault(key, (kind, test, where, a, b, rule))
+                            judgement.setdefault(key, (kind, test, where, a, b, rule))
                         continue
                     entries = entries or {RACY.sub("0", x) for x, y in zip(*rest) if x != y}
                     seen = list(zip(*(marks(side, test, where, entries).values() for side in ("upstream", "ori"))))
@@ -514,25 +526,17 @@ def differences(out):
                     rule = "unclear"
                 elif not repeated:
                     rule = "not repeated"
-            if key not in found or CLASSES.index(rule) > CLASSES.index(found[key][-1]):
-                found[key] = kind, test, where, a, b, rule
-    (found, _), (same, _) = judged[False], judged[True]
-    twins = [run for n, run in runs.items() if n.endswith(SAME)]
-
-    def gone(key, a, b):
-        """Whether a difference is not there in the pairs of SAME. Something that only one side has could be there
-        under another name."""
-        left = [k for k, d in same.items() if d[-1] in UNEXPLAINED and (k == key or k[:2] == key[:2] and "-" in d[3:5] and "-" in (a, b))]
-        return not left and all(run.outcome(key[1]) == runs[side].outcome(key[1]) for run in twins for side in ("upstream", "ori"))
+            if key not in judgement or CLASSES.index(rule) > CLASSES.index(judgement[key][-1]):
+                judgement[key] = kind, test, where, a, b, rule
     if len(twins) > 1:
         for key, (*difference, a, b, rule) in list(found.items()):
             marks = key[0] == "state" and racy(text(a, store).splitlines(), text(b, store).splitlines())
             if rule in ("", "unclear") and not marks:
                 if gone(key, a, b):
                     found[key] = *difference, a, b, "timing"
-                elif key in same:  # what is left, without the times
-                    found[key] = *difference, *same[key][3:5], rule
-    return list({**same, **found}.values())
+                elif key in pinned:  # what is left, without the times
+                    found[key] = *difference, *pinned[key][3:5], rule
+    return list({**pinned, **found}.values())
 
 
 UNEXPLAINED = "", "unclear", "not repeated"

@@ -565,6 +565,19 @@ def classes(directory):
     ]:
         found = classified(**runs)
         check(f"finds marks beside what a rule explains: {runs}", found == wanted, str(found))
+    # The rule for threads needs both pairs with one processor, equal there.
+    rule = ["*", "state", "file", r"P [0-9a-f]{4}", "proven threads", ""]
+    p, q, equal = "P 1111", "P 2222", dict(upstream_same="P 3333", ori_same="P 3333", upstream_same2="P 3333", ori_same2="P 3333")
+    for wanted, runs in [
+        (["proven"], dict(upstream=p, ori=q, upstream_2=p, ori_2=p, **equal)),
+        (["not repeated"], dict(upstream=p, ori=q, upstream_2=p, ori_2=p)),
+        (["not repeated"], dict(upstream=p, ori=q, upstream_2=p, ori_2=p, upstream_same=p, ori_same=p)),
+        (["not repeated"], dict(upstream=f"{p}\nx", ori=f"{q}\ny", upstream_2=f"{p}\nx", ori_2=f"{p}\nx", **equal)),
+        ([""], dict(upstream=p, ori=q, **{**equal, "ori_same": q, "ori_same2": q})),
+        (["not repeated"], dict(upstream=p, ori=q, upstream_2=p, ori_2=p, **{**equal, "ori_same2": q})),
+    ]:
+        found = classified(**runs)
+        check(f"threads: gives {runs} the class {wanted}", found == wanted, str(found))
     compare.examined = examined
     a, b, c = "x 1", "x 2", "y 1 z"
     x, y, z = ({f"objects/{c * 2}/{c * 38}": "commit 10"} for c in "123")

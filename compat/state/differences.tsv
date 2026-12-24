@@ -8,6 +8,8 @@
 #   environment, display  no difference in behaviour
 #   implementation        a difference of the port without an effect that anybody sees
 #   proven                upstream alone gives both results, see proofs.py
+#   proven threads        proven; the threads of git pack-objects take work from each other, so that the bytes of
+#                         a pack vary. It applies only if both pairs with one processor are equal there
 #   finding               a real difference; it stays in the list of the summary
 # What no rule matches is open.
 *	*	.*	(built from commit: [0-9a-f]{40}|compiler info: .*|OpenSSL: .*|SHA-1: .*|SHA-256: .*|no commit associated with this build)	environment	git version --build-options names the libraries of the build, also in reports of git bugreport and git diagnose
@@ -44,3 +46,14 @@ t5540-*	state	httpd/DAVLock\.pag	*	environment	the database of Apache with the l
 t5411-*	state|std(in|out|err)	out-(38|214)|httpd/error\.log|git -C workbench push origin -o reviewers=user1,user2 HEAD:refs/for/main/topic.*	(\+ |remote: |.* AH01215: stderr from .*/git-http-backend: )?error: (proc-receive exited abnormally|fail to write push-options to proc-receive hook|packet write with format failed) *	proven	proofs.py push_options: the hook ends before it reads the options; git receive-pack notices that when it writes them or when it reads the answer
 t5540-*	state	httpd/access\.log	order	proven	git http-push has several requests at the same time, and Apache writes a line when it has answered; in 763b4dd each of the five runs of upstream has another order
 t3701-*	stdout	git commit -m initial	 39 files changed, 32[28] insertions\(\+\)	environment	the six lines more of that trace, which is committed here
+*	layout	(.*/)?pack-[^/]*\.(pack|idx|rev|bitmap)	*	proven threads	proofs.py delta_threads: other deltas in the pack, whose objects are the same
+*	state	(.*/)?objects/info/packs	P pack-[0-9a-f]{40}\.pack	proven threads	proofs.py delta_threads: the name of a pack is the hash of its bytes
+*	stdout	(.*> )?git pack-objects .*	[0-9a-f]{40}	proven threads	proofs.py delta_threads: the name of the pack
+*	stdout	git .*cat-file .*--unordered.*	order	proven threads	proofs.py delta_threads: in the order of the pack
+*	started	git repack .* > git multi-pack-index write .*--preferred-pack=pack-[0-9a-f]{40}\.pack .*	*	proven threads	proofs.py delta_threads: the name of the pack
+t5319-*	stderr	git rev-list --test-bitmap HEAD	Located via pack '[0-9a-f]{40}'\.	proven threads	proofs.py delta_threads: the name of the pack
+t5319-*	state	actual|expect	test-64-[0-9a-f]{40}\.idx	proven threads	proofs.py delta_threads: the name of the pack
+t5319-*	state	objects64/pack/test-64-[0-9a-f]{40}\.(pack|idx|rev)	*	proven threads	proofs.py delta_threads: the test packs the objects with the deltas of that pack
+t5319-*	state	objects64/pack/multi-pack-index	([0-9a-f]{40} )?test-64-[0-9a-f]{40}	proven threads	proofs.py delta_threads: the name of the pack
+t5319-*	state|stderr	err|test_err|git -C repo64 multi-pack-index verify .*	incorrect object offset for oid\[61\] = [0-9a-f]{40}: 70[0-9a-f]{3} != [0-9a-f]{3}	proven threads	proofs.py delta_threads: the offsets in the pack
+t5319-*	layout	\.git/objects/pack/multi-pack-index-\{\}\.bitmap	*	implementation	13 commits have the same date, and qsort() of macOS exchanges two of them, see docs/iteration-order.tsv; upstream built with INTERNAL_QSORT=1 and its own GIT_EXEC_PATH writes the same bytes as ori
