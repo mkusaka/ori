@@ -126,7 +126,7 @@ class Run:
         return value
 
 
-BUNDLE = re.compile(r"(?<=/objects/bundles/tmp_uri_)\w{6}$")
+BUNDLE = re.compile(r"(?<=/objects/bundles/tmp_uri_)\w{6}(?=(?:\.temp)?$)")  # .temp: http_get_file() writes there first
 
 
 def bundles(states):
@@ -927,7 +927,7 @@ NORMALISED = {
                "output is only known in ori; that of the programs they start is compared.",
     "temporary-name": "In arguments: the process id in the name of the temporary packs of git repack and in the reason "
                       "for the .keep file of git index-pack, and the random part of the name bitmap-ref-tips_XXXXXX. "
-                      "Everywhere: that of the names .merge_file_XXXXXX, .merge_link_XXXXXX, git-blob-XXXXXX, shallow_XXXXXX, tmp_objdir-incoming-XXXXXX and objects/bundles/tmp_uri_XXXXXX, and "
+                      "Everywhere: that of the names .merge_file_XXXXXX, .merge_link_XXXXXX, git-blob-XXXXXX, shallow_XXXXXX, tmp_objdir-incoming-XXXXXX and objects/bundles/tmp_uri_XXXXXX (also with .temp), and "
                       "the hash in the name of shared indexes, which contain stat data.",
     "program-path": "A program in the directory of git's own ones is the same with or without the path: upstream's scripts "
                     "find it with $PATH, ori has no such scripts.",

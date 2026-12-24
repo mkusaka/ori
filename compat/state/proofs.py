@@ -447,6 +447,25 @@ def helper_end(git, times):
         print("  exit codes:", ", ".join(f"{n} times {code}" for code, n in collections.Counter(codes).most_common()))
 
 
+def fetch_error(git, times):
+    """t5703.24: likewise with git fetch, which ends at the error of the server. The test is repeated as it is."""
+    text = (WORK / "upstream/t/t5703-upload-pack-ref-in-want.sh").read_text()
+    head, title, rest = text.partition("test_expect_success PERL_TEST_HELPERS 'server is initially ahead - no ref in want' '\n")
+    body, end, _ = rest.partition("\n'\n")
+    once = "test_must_fail git -C local fetch 2>err"
+    assert title and end and body.count(once) == 1
+    with tempfile.TemporaryDirectory() as directory:
+        script = Path(directory, "t9999-fetch.sh")
+        body = body.replace(once, f"test_must_fail env GIT_TRACE2_EVENT={directory}/trace git -C local fetch 2>err")
+        script.write_text(f"{head}{title}for i in $(test_seq {times})\ndo\n{body} || return 1\ndone{end}test_done\n")
+        env = {"PATH": "/usr/bin:/bin:/usr/sbin", "HOME": directory, "TEST_DIRECTORY": str(WORK / "upstream/t"), "TEST_OUTPUT_DIRECTORY": directory,
+               "GIT_TEST_INSTALLED": str(git.parent), "GIT_TEST_EXEC_PATH": str(git.parents[1] / "libexec/git-core"), "LIB_HTTPD_PORT": "59877"}
+        subprocess.run(["/bin/bash", str(script)], cwd=WORK / "upstream/t", env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        time.sleep(1)
+        codes = re.findall(r'"event":"child_exit".*"code":(\d+)', Path(directory, "trace").read_text())
+        print("  exit codes:", ", ".join(f"{n} times {code}" for code, n in collections.Counter(codes).most_common()))
+
+
 def counted(t, times, script, status):
     found = collections.Counter()
     for _ in range(times):
@@ -456,7 +475,7 @@ def counted(t, times, script, status):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, push_options)}
+PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, fetch_error, push_options)}
 
 
 def main():

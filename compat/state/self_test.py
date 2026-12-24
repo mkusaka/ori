@@ -867,7 +867,10 @@ def texts(_):
              [*two[:2], ({}, [])],  # one more is left
              [*two[:2], ({left.format("yyyyyy"): line}, [left.format("zzzzzz")])],  # one has got other contents
              [({"r/.git/objects/bundles/tmp_url_zzzzzz": line}, []), two[1], ({}, [])],  # another name
-             [({"s/.git/objects/bundles/tmp_uri_zzzzzz": line}, []), two[1], ({}, [])]]  # another repository
+             [({"s/.git/objects/bundles/tmp_uri_zzzzzz": line}, []), two[1], ({}, [])],  # another repository
+             [({left.format("zzzzzz.temp"): line}, []), two[1], ({}, [])]]  # not the finished file
+    temp = [[({left.format(name): line}, [])] for name in ("aaaaaa.temp", "bbbbbb.temp", "bbbbbb.tmp", "bbbbbb")]
+    check("the file that a download is written to first is the same under another random name", differ(*temp[:2]) == [] and all(differ(temp[0], x) for x in temp[2:]))
     check("and stay listed with other contents, another number, another name or in another place", all(differ(one, x) for x in wrong), str([differ(one, x) for x in wrong]))
     for first, same, other in [("/x/.tmp-12-pack", "/x/.tmp-13-pack", "/y/.tmp-12-pack"),
                                ("--keep=fetch-pack 1 on a", "--keep=fetch-pack 2 on a", "--keep=receive-pack 1 on a"),
@@ -1058,6 +1061,8 @@ def rules(_):
     sent, got, token = "=> Send header: ", "<= Recv header: ", "<opaquelocktoken:" + "0" * 36 + ">"
     old, new = (f"{got}Last-Modified: Thu, 24 Dec 2026 04:38:{n} GMT" for n in (41, 47))
     archive = "git archive --remote=http://h/auth/smart/bare.git HEAD > git remote-http x"
+    kept = "trace: built-in: git index-pack --stdin --fix-thin '--keep=fetch-pack {} on host' --promisor".format
+    fetch = "git -C local fetch > git remote-http origin http://127.0.0.1:55703/one_time_script/repo"
     ours, theirs = (f"fatal: {who}: not our ref b67c31d27ec6d7218077d10c29bda2862c072fc8" for who in ("git upload-pack", "remote error: upload-pack"))
     sub = [("2edac7811406b9e43f9a35ae5ec4737a14123c98", ".gitmodules", 48), ("cb86f59c3a97156b1a8c87577a2f4c0c1afbd887", "frotz/nitfol", 6)]
     index = [[entry(oid, path, stat, size) for oid, path, size in sub] for stat in ("file", "file-ctime-mtime-ino")]
@@ -1156,6 +1161,16 @@ def rules(_):
             *((tag(*pgp(2, **{what: value})),) for what, value in (("kind", 1), ("key", b"\2" * 20), ("algorithm", 1), ("hashed_with", 10), ("extra", b"\2\x1cx"))),
             (tag(*two[:3], two[3][:9] + ("A" if two[3][9] != "A" else "B") + two[3][10:], *two[4:]),),
             ("t7510-x",), ("where", "git cat-file commit signed-tag")]),
+        ("t5551-x", "state", "httpd/httpd.pid.v25J7L", ["-"], ["file 600 links 1", "12"], [("where", "httpd/httpd.pid.lock"), ("where", "httpd/access.log"), ("where", "httpd.pid"), ("where", "x/httpd/httpd.pid")]),
+        ("t5703-x:24", "status", fetch, ["0"], ["141"], [(["128"],), ("t5703-x:23",), ("t5003-x",), ("where", "git fetch"), ("where", "git -C local fetch")]),
+        ("t5703-x:28", "stdout", fetch, ["= ERR x", "# 0002"], ["= ERR x"], [(["= ERR y"],), (["= ERR x", "# 0000"],), (["= ERR x", "# 0002", "= z"],), ("t5703-x:27",)]),
+        ("t5710-x:8", "state", "err", ["a", "fatal: x", "remote: x"], ["a", "remote: x", "fatal: x"], [(["a", "remote: x"],), (["a", "remote: y", "fatal: x"],), ("t5710-x:7",), ("t5711-x:8",), ("where", "trace")]),
+        ("t5710-x:16", "state", "trace", ["trace: a", "trace: b", kept(1)], ["trace: b", kept(2), "trace: a"],
+         [(["trace: a", kept(2)],), (["trace: b", kept(2), "trace: c"],), (["trace: b", kept("x"), "trace: a"],), (["trace: b", kept(2) + " x", "trace: a"],), ("t5710-x:15",), ("where", "err")]),
+        ("t7006-x", "state", "pager-env.out", ["A=1", "TEXTDOMAINDIR=/a/upstream-install/share/locale"], ["A=1", "TEXTDOMAINDIR=/b/19fe/install/share/locale"],
+         [(["A=2", "TEXTDOMAINDIR=/b/19fe/install/share/locale"],), (["A=1"],), (["A=1", "TEXTDOMAINDIR=/b/elsewhere/share/locale"],), (["A=1", "TEXTDOMAIN=/b/19fe/install/share/locale"],), ("t7005-x",), ("where", "x")]),
+        ("t7422-x", "status", "git submodule status --recursive > git submodule--helper status --recursive --", ["None"], ["signal 13"],
+         [(["0"],), (["signal 15"],), (["141"],), ("t7421-x",), ("where", "git submodule status --recursive"), ("where", "git submodule status > git submodule--helper status --")]),
         ("t5551-x", "state", "httpd/access.log", asks, asks[::-1], [(asks[:1],), ([asks[0], get("bb/2", 404, 20)],), ([asks[0], get("bb/2", 200, 21)],), ([*asks, asks[0]],), ("t5550-x",)]),
         ("t5551-x", "state", "err", answer("abcdef", 6), answer("abcdef", 2, 4), [
             (answer("abcdeg", 2, 4),), (answer("abcde", 5),), (answer("abcdef", 2, 4, status="404 Not Found"),), (answer("abcdef", 2, 4)[:-3],),
