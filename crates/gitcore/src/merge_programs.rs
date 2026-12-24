@@ -6,15 +6,15 @@
 //! Copyright (c) 2005 Linus Torvalds
 //! Copyright (c) 2005 Junio C Hamano
 
+use crate::abspath::{absolute_path, is_directory};
 use crate::builtin::submodule::shell_words;
 use crate::exec_cmd::{setup_path, system_path};
+use crate::path::normalize_path;
 use crate::run_command::{ChildProcess, capture_command, exists_in_path, run_command};
 use crate::stdio::{exit, stdout};
 use crate::strbuf::read_file;
 use crate::usage::b;
 use crate::wrapper::{chdir, close, getcwd, getenv, open, rmdir, setenv, stat, unlink, unsetenv, write_in_full};
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 
 /// Written at once, as a shell does.
 macro_rules! echo {
@@ -71,6 +71,19 @@ pub fn sh_cd(dir: &[u8]) -> bool {
     true
 }
 
+/// `$(cd "$dir" && pwd)`, which keeps symbolic links. `$PWD` has to be valid,
+/// see [`sh_i18n`].
+pub fn sh_absolute_dir(dir: &[u8]) -> Option<Vec<u8>> {
+    if !is_directory(dir) {
+        return None;
+    }
+    let mut path = normalize_path(&absolute_path(dir))?;
+    if path.len() > 1 && path.ends_with(b"/") {
+        path.pop();
+    }
+    Some(path)
+}
+
 /// What sourcing git-sh-setup does.
 fn setup(args: &[Vec<u8>], usage: &str, long_usage: &str, subdirectory_ok: bool) {
     setup_path();
@@ -94,14 +107,14 @@ fn setup(args: &[Vec<u8>], usage: &str, long_usage: &str, subdirectory_ok: bool)
         eprintf!("You need to run this command from the toplevel of the working tree.\n");
         exit(1);
     }
-    let Ok(git_dir) = std::fs::canonicalize(OsStr::from_bytes(&git_dir)) else {
+    let Some(git_dir) = sh_absolute_dir(&git_dir) else {
         eprintf!("Unable to determine absolute path of git directory\n");
         exit(1);
     };
     // The shell passes on the new value of a variable that came from the
     // environment.
     if getenv("GIT_DIR").is_some() {
-        setenv("GIT_DIR", git_dir.as_os_str().as_bytes());
+        setenv("GIT_DIR", &git_dir);
     }
 }
 
