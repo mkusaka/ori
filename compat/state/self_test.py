@@ -705,7 +705,12 @@ def marks(directory):
     (top / "owner/a").write_text("a")
     s = snapshot.Snapshots(top / "owner", snapshot.Store(top / "store"), int(time.time()) + 3600, GIT)
     before = s.take()[0]["a"]
-    os.chown(top / "owner/a", -1, group := next(g for g in (*os.getgroups(), 12345) if g != os.stat(top / "owner/a").st_gid))
+    group = os.stat(top / "owner/a").st_gid
+    other = next((g for g in (*os.getgroups(), *([12345] if os.getuid() == 0 else [])) if g != group), None)
+    if other is not None:
+        os.chown(top / "owner/a", -1, group := other)
+    else:  # a user with one group cannot give the file another one: here the directory seems to have it
+        s.__class__ = type("Other", (snapshot.Snapshots,), {"usual": property(lambda _: (os.getuid(), group + 1), lambda *_: None)})
     check("finds another group of a file", "owner" not in before and s.take()[0]["a"] == f"{before} owner {os.getuid()} {group}")
     results = {}
     for name, content, pause in ("racy", "a\\r\\nb\\r\\n", 0), ("later", "a\\r\\nb\\r\\n", 1.1), ("lf", "a\\nb\\n", 0):

@@ -164,6 +164,15 @@ another server had not varied.
 | `--children`: upstream runs up to 5 times until one run is equal to that of ori | Sound in principle. But ori runs once, and that upstream had to be repeated is not printed: a result that upstream has rarely and ori always is accepted in silence. Print the number of runs |
 | `--children`, signal to the group: messages are not compared | Too wide, but hid nothing: with the messages, 87 signals (29 children, format files) gave no finding. Upstream varied in 4 of them (filter with TERM and HUP, clone-pack with TERM and INT), which the repeated runs settle. Remove the exception |
 | `--parallel`: "nothing may fail for another reason than a lock" | Not checked: errors are printed, not counted |
+| `--parallel` from 0b102d8 to fd0eeaf | Counted, but one pattern of the accepted races was empty and accepted every message. Fixed in fd0eeaf. An accepting pattern that matches the empty string now stops each tool at its start (`compat/patterns.py`), and `--controls` has a writer that fails with an unknown message |
+
+The runs of `--parallel` made with the empty pattern:
+
+- Five logs of 23 and 24 December (macOS) were read again with the patterns of fd0eeaf: 28 blocks. A
+  pattern covers all failures of the writers: 76 with upstream (10 blocks), 84 with ori (10 blocks) and
+  106 with both mixed (8 blocks); 0 are not covered. The logs belong to older builds and say nothing
+  about the release candidate.
+- Every other run since 0b102d8, without a log: failures of the writers not checked.
 
 ## compat/bench
 

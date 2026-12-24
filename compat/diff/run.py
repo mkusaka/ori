@@ -50,6 +50,9 @@ import argparse, collections, concurrent.futures as cf, contextlib, ctypes, errn
 import threading, time
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from patterns import accepting
+
 HERE = Path(__file__).resolve().parent
 WORK = Path(os.environ.get("ORI_WORK", HERE.parents[1] / ".work"))
 # The same dates everywhere: objects and reflogs must be identical.
@@ -65,14 +68,14 @@ ENV = {
 
 
 # Tables of reftable get random names.
-TABLE = re.compile(rb"(-0x[0-9a-f]{12}-)[0-9a-f]{8}(\.(?:ref|log))")
+TABLE = accepting(rb"(-0x[0-9a-f]{12}-)[0-9a-f]{8}(\.(?:ref|log))")
 # So do the files that "git unpack-file" makes, which end up in conflict markers.
-UNPACKED = re.compile(rb"(<<<<<<<|\|{7}|>>>>>>>) \.merge_file_[A-Za-z0-9]{6}$", re.M)
+UNPACKED = accepting(rb"(<<<<<<<|\|{7}|>>>>>>>) \.merge_file_[A-Za-z0-9]{6}$", re.M)
 # The keybox of GnuPG has the times at which it was made and last maintained at the start of its header.
-KEYBOX = re.compile(rb"(\x00\x00\x00\x20\x01.{3}KBXf.{4}).{8}", re.S)
+KEYBOX = accepting(rb"(\x00\x00\x00\x20\x01.{3}KBXf.{4}).{8}", re.S)
 # The token of the built-in file system monitor (number of flushes, process number, time and number
 # of events), or the time in nanoseconds for a hook of version 1.
-TOKEN = re.compile(rb"(builtin:\d+)\.\d+\.\d{8}T\d{6}\.\d{6}Z(:\d+\0)|^(\x00\x00\x00\x02)\d{19}(?=\0)")
+TOKEN = accepting(rb"(builtin:\d+)\.\d+\.\d{8}T\d{6}\.\d{6}Z(:\d+\0)|^(\x00\x00\x00\x02)\d{19}(?=\0)")
 
 
 def attributes(path):
@@ -356,11 +359,11 @@ TIMEOUT, WAIT = 600, 30
 BACKGROUND = 60  # more than maintenance needs on a loaded machine
 
 
-SCRIPTS = re.compile(r"git-(merge-(resolve|octopus|one-file)|submodule)")
-SETUP = re.compile(r"\['git(-sh-i18n--envsubst'|', '(sh-i18n--envsubst'|--exec-path'\]|rev-parse', '--git-path', 'objects'\]))")
+SCRIPTS = accepting(r"git-(merge-(resolve|octopus|one-file)|submodule)")
+SETUP = accepting(r"\['git(-sh-i18n--envsubst'|', '(sh-i18n--envsubst'|--exec-path'\]|rev-parse', '--git-path', 'objects'\]))")
 
 
-LIMIT = re.compile(r"\bulimit\s+(-[SH]\s+)*-[SH]?f")
+LIMIT = accepting(r"\bulimit\s+(-[SH]\s+)*-[SH]?f")
 
 
 class Pipe(threading.Thread):

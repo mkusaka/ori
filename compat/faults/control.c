@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifdef RAW
 #include <sys/syscall.h>
@@ -23,6 +24,9 @@
 #define rename(from, to) syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, 0)
 #define unlink(path) syscall(SYS_unlinkat, AT_FDCWD, path, 0)
 #define fsync(fd) syscall(SYS_fsync, fd)
+#define fchmod(fd, mode) syscall(SYS_fchmod, fd, mode)
+#define chmod(path, mode) syscall(SYS_fchmodat, AT_FDCWD, path, mode)
+#define close(fd) syscall(SYS_close, fd)
 #endif
 
 static int ignore_errors;
@@ -44,13 +48,22 @@ static void copy(const char *from, const char *to, int flags)
 	check(in < 0 || out < 0, to);
 	while ((n = read(in, buf, sizeof(buf))) > 0)
 		check(write(out, buf, n) != n, to);
-	check(fsync(out) || close(out), to);
+	check(fchmod(out, 0600), to);
+	check(fsync(out), to);
+	if (close(out)) {
+		/* What was open there is gone all the same. */
+		struct stat st, now;
+		if (!fstat(out, &st) && !stat(to, &now) && st.st_ino == now.st_ino && st.st_dev == now.st_dev)
+			exit(3);
+		check(1, to);
+	}
 	close(in);
 }
 
 static void publish(const char *from, const char *tmp, const char *to)
 {
 	copy(from, tmp, O_EXCL);
+	check(chmod(tmp, 0644), to);
 	check(rename(tmp, to), to);
 }
 

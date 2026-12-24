@@ -40,6 +40,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "compat"))
 sys.dont_write_bytecode = True
 import exhaustion
+from patterns import accepting
 RUNS = Path(os.environ.get("ORI_WORK", ROOT / ".work")) / "runs"
 MANIFEST = ROOT / "compat" / "manifest"
 LANES = list(json.loads((Path(__file__).parent / "lanes.json").read_text()))
@@ -47,7 +48,7 @@ CLASSES = ["match", "environment", "display", "different", "unsupported", "not-r
 
 
 # The directory that run.py makes for each script.
-RUN_DIRECTORY = re.compile(r"/\S*/tmp/[^/ ]+/(?=trash directory\.)")
+RUN_DIRECTORY = accepting(r"/\S*/tmp/[^/ ]+/(?=trash directory\.)")
 
 
 def numbered(script, titles):
@@ -74,6 +75,9 @@ def load_manifest(name):
 def load_differences():
     lines = (MANIFEST / "differences.tsv").read_text().splitlines()
     rows = [line.split("\t") for line in lines if line and not line.startswith("#")]
+    for row in rows:
+        if len(row) != 4 or not re.fullmatch(r"t\d+-[\w-]+\.sh", row[0]) or not row[1].isdigit() or row[2] not in ("environment", "display") or not row[3].strip():
+            sys.exit(f"differences.tsv: a line names a script, a test, environment or display, and a reason: {row}")
     return {(script, int(n)): kind for script, n, kind, _ in rows}
 
 
