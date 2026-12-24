@@ -47,7 +47,7 @@ use crate::strbuf;
 use crate::string_list::StringList;
 use crate::tree::base_name_compare;
 use crate::usage::{b, die_message_builtin, errno, set_c_format, set_die_routine, set_errno};
-use crate::wrapper::{close, fopen_read, fopen_write, unlink_or_warn, write_in_full, xfopen_write};
+use crate::wrapper::{close, fopen_read, fopen_write, unlink_or_warn, write_in_full, writev_in_full, xfopen_write};
 use crate::write_or_die::write_or_die;
 use std::cell::{Cell, OnceCell, RefCell, RefMut};
 use std::collections::{HashSet, VecDeque};
@@ -2560,10 +2560,10 @@ impl FastImport {
 
         // Write the header, the payload and the trailing newline with a
         // single call.
-        let mut out = xstrfmt!("{} {} {}\n", oid, ty.name(), buf.len());
-        out.extend_from_slice(&buf);
-        out.push(b'\n');
-        self.cat_blob_write(&out);
+        let line = xstrfmt!("{} {} {}\n", oid, ty.name(), buf.len());
+        if !writev_in_full(self.cat_blob_fd.get(), &mut [&line[..], &buf, b"\n"]) {
+            die_errno!("write to frontend failed");
+        }
         if let Some(oe) = oe
             && oe.pack_id == self.pack_id.get()
         {

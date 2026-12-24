@@ -248,10 +248,7 @@ impl Zip {
 
         let need_zip64_extra = size > MAX32 || compressed_size > MAX32 || (stream.is_some() && size > 0x7fffffff);
         let version_needed = if need_zip64_extra { 45 } else { 10 };
-        let mut extra = self.extra_mtime.clone();
-        if need_zip64_extra {
-            extra.extend(Le::default().u16(0x0001).u16(16).u64(size).u64(compressed_size).0);
-        }
+        let extra64 = need_zip64_extra.then(|| Le::default().u16(0x0001).u16(16).u64(size).u64(compressed_size).0);
         let (header_size, header_compressed_size) =
             if need_zip64_extra { (u32::MAX, u32::MAX) } else { (size as u32, compressed_size as u32) };
         let header = Le::default()
@@ -265,10 +262,14 @@ impl Zip {
             .u32(header_compressed_size)
             .u32(header_size)
             .u16(path.len() as u16)
-            .u16(extra.len() as u16);
+            .u16((self.extra_mtime.len() + extra64.as_ref().map_or(0, Vec::len)) as u16);
         self.write(&header.0);
         self.write(path);
-        self.write(&extra);
+        write_or_die(1, &self.extra_mtime);
+        self.offset += self.extra_mtime.len() as u64;
+        if let Some(extra64) = extra64 {
+            self.write(&extra64);
+        }
 
         if let Some(stream) = stream {
             let level = (method == ZIP_METHOD_DEFLATE).then_some(args.compression_level);

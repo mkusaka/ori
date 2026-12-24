@@ -1,0 +1,30 @@
+# the server: a packet with packet_write_fmt() is one write, with packet_write() it is two
+GIT_PROTOCOL=version=2 ~/writes git upload-pack --advertise-refs .
+GIT_PROTOCOL=version=1 ~/writes git upload-pack --advertise-refs .
+GIT_PROTOCOL=version=1 ~/writes git receive-pack --advertise-refs .
+~/writes git receive-pack --advertise-refs .
+echo 0000 | ~/writes git upload-pack .
+{ printf '0032want %s\n00000009done\n' $(git rev-parse c6); } | ~/writes git upload-pack --stateless-rpc .
+{ printf '004cwant %s side-band-64k no-progress\n00000009done\n' $(git rev-parse c6); } | ~/writes git upload-pack --stateless-rpc .
+{ printf '0048want %s side-band no-progress\n00000009done\n' $(git rev-parse c6); } | ~/writes git upload-pack --stateless-rpc .
+{ printf '0014command=ls-refs\n00000000'; } | GIT_PROTOCOL=version=2 ~/writes git upload-pack --stateless-rpc .
+{ printf '0011command=fetch00010032want %s\n000fno-progress0009done\n0000' $(git rev-parse c6); } | GIT_PROTOCOL=version=2 ~/writes git upload-pack --stateless-rpc .
+# headers of bundles
+~/writes git bundle create -q - main
+~/writes git bundle create -q - main side ^main~1
+~/writes git bundle create -q --version=3 - main
+~/writes git bundle create -q - --filter=blob:none main
+# archives
+~/writes git archive --format=zip main
+~/writes git archive --format=zip --mtime=2005-04-07T22:13:13Z --prefix=x/ main:
+~/writes git archive --format=tar main
+~/writes git archive --format=tar.gz main | sed 's/ .*//'
+# fast-import answers in one write
+printf 'blob\nmark :1\ndata 3\nabc\ncat-blob :1\nget-mark :1\n' | ~/writes git fast-import --quiet
+printf 'cat-blob %s\n' $(git rev-parse HEAD:big) | ~/writes git fast-import --quiet
+printf "ls %s big\n" $(git rev-parse HEAD^{tree}) | ~/writes git fast-import --quiet
+# pack-objects lists packs that others have
+git config uploadpack.blobPackfileUri "$(git rev-parse HEAD:big) $(git rev-parse HEAD) http://localhost/x.pack"; { echo HEAD; } | ~/writes git pack-objects --revs --stdout --uri-protocol=http -q
+~/writes git cat-file blob HEAD:big
+~/writes git cat-file -p HEAD^{tree}
+~/writes git index-pack --stdin <$(ls .git/objects/pack/*.pack 2>/dev/null || { git repack -adq; ls .git/objects/pack/*.pack; })
