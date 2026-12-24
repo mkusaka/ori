@@ -79,7 +79,7 @@ git ls-remote ssh://-oProxyCommand=x/path
 git ls-remote host:-path
 git ls-remote bogus::path
 git ls-remote bogus://host/path
-cd ..; git ls-remote --upload-pack="$(git -C repo config remote.origin.uploadpack)" up
+cd ..; git ls-remote --upload-pack="git upload-pack" up
 cd ..; git ls-remote
 cd ..; git ls-remote --get-url
 git config transfer.hideRefs refs/heads; git -C ../up config transfer.hideRefs refs/heads; git ls-remote origin
@@ -98,7 +98,7 @@ git ls-remote --sort=objectname --symref origin
 git ls-remote --sort=bogus origin
 git ls-remote --sort= origin
 git ls-remote --sort=-version:refname -t origin
-cd ..; git ls-remote --sort=-refname --upload-pack="$(git -C repo config remote.origin.uploadpack)" up
-cd ..; git ls-remote --sort=objecttype --upload-pack="$(git -C repo config remote.origin.uploadpack)" up
+cd ..; git ls-remote --sort=-refname --upload-pack="git upload-pack" up
+cd ..; git ls-remote --sort=objecttype --upload-pack="git upload-pack" up
 echo bad >../up/.git/refs/heads/bad; git ls-remote ../up; git clone ../up x
 echo bad >../up/.git/refs/heads/bad; git -c protocol.version=0 ls-remote ../up; git -c protocol.version=0 clone ../up x

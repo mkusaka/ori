@@ -45,7 +45,7 @@ use crate::run_command::{
     ChildProcess, ParallelTasks, RunProcessParallelOpts, run_auto_maintenance, run_command, run_processes_parallel,
 };
 use crate::shallow::is_repository_shallow;
-use crate::stdio::{SharedStream, Stream, exit, stderr, stdin};
+use crate::stdio::{Stream, exit, stderr, stdin};
 use crate::string_list::StringList;
 use crate::submodule::{FetchSubmodulesOpts, SubmoduleRecurseMode, check_for_new_submodule_commits, fetch_submodules};
 use crate::submodule_config::{
@@ -465,14 +465,14 @@ impl UpdateInfo {
 
 /// `struct fetch_head`; does nothing without a file.
 struct FetchHead {
-    fp: Option<SharedStream>,
+    fp: Option<Stream>,
     buf: Vec<u8>,
     atomic: bool,
 }
 
 impl FetchHead {
     fn append(&mut self, oid: &ObjectId, status: FetchHeadStatus, note: &[u8], url: &[u8]) {
-        let Some(fp) = &self.fp else { return };
+        let Some(fp) = &mut self.fp else { return };
         let merge_status_marker = match status {
             FetchHeadStatus::NotForMerge => "not-for-merge",
             FetchHeadStatus::Merge => "",
@@ -493,14 +493,14 @@ impl FetchHead {
         // buffer first and only commit it as soon as all references have been
         // successfully updated.
         if !self.atomic {
-            fp.borrow_mut().write(&self.buf);
+            fp.write(&self.buf);
             self.buf.clear();
         }
     }
 
     fn commit(&mut self) {
-        if let Some(fp) = self.fp.as_ref().filter(|_| self.atomic) {
-            fp.borrow_mut().write(&self.buf);
+        if let Some(fp) = self.fp.as_mut().filter(|_| self.atomic) {
+            fp.write(&self.buf);
         }
     }
 }
@@ -1194,7 +1194,7 @@ impl Run<'_> {
                 error_errno!("cannot open '{}'", b(&filename));
                 return (-1, summary_width);
             }
-            self.fetch_head.fp = fp.map(Stream::shared);
+            self.fetch_head.fp = fp;
         }
         self.display = Some(DisplayState::new(&ref_map, &transport.url, fetch.config.display_format.get(), verbosity));
 
@@ -1563,7 +1563,7 @@ impl Fetch {
             }
         }
         if let Some(fp) = fetch_head.fp {
-            fp.borrow_mut().close_shared();
+            fp.close();
         }
         retcode
     }

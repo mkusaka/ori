@@ -293,7 +293,6 @@ crates/gitcore/src/simple_ipc.rs	init_async	block	socketpair	writes two descript
 crates/gitcore/src/stdio.rs	rewind	block	lseek	lseek has no memory effects.	U11
 crates/gitcore/src/stdio.rs	allocate	block	isatty	isatty only inspects the descriptor.	U11
 crates/gitcore/src/stdio.rs	close_shared	block	close	the stream owned this descriptor and forgets it here.	U11
-crates/gitcore/src/stdio.rs	drop	block	close	the stream owns this descriptor.	U11
 crates/gitcore/src/stdio.rs	exit	block	_exit	plain process termination; all Rust-side cleanup is done.	U11
 crates/gitcore/src/strbuf.rs	readlink	block	readlink	valid C string and a buffer of `size` writable bytes.	U08
 crates/gitcore/src/strbuf.rs	addftime	block	strftime	the buffer has `hint` writable bytes after `old`, the format is a C string, and `tm_zone` is null or was set by the C library.	U08

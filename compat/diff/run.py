@@ -624,7 +624,8 @@ def run_once(bin_dir, line, variables, root, cases, before, together=False, trac
     # From a file, as the clock of the file system may be behind the other one.
     clock = root.with_name("clock")
     clock.touch()
-    start = clock.lstat().st_mtime_ns
+    # Whole seconds: git gives some files the current time without the fraction.
+    start = clock.lstat().st_mtime_ns // 10**9 * 10**9
     done = shell(bin_dir, line, root, variables, cases, together, waits)
     sizes = {}
     result = {"status": done.returncode, "stdout": done.stdout, "stderr": done.stderr, "left": done.left,
@@ -773,6 +774,9 @@ def main():
         variables = dict(word.split("=", 1) for word in variant.split())
         waits, limited = line.startswith("waits:"), bool(LIMIT.search(line) or LIMIT.search(setup))
         script = line.removeprefix("known:").removeprefix("waits:")
+        # Such a case is equal for every program.
+        if subprocess.run(["/bin/sh", "-n", "-c", script]).returncode:
+            sys.exit(f"the shell cannot read this case: {name}: {line}")
         several = observable(line)
         # Every thread prepares each area once.
         areas = thread.__dict__.setdefault("areas", {})

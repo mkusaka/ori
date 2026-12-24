@@ -2,7 +2,7 @@
 ~/each pack.git/objects/pack/*.idx 'git -C pack.git rev-list --objects --all | wc -l' -- '\377' 0 4 7 8 100 1031 1032 1100 -1 -33 -65
 ~/each pack.git/objects/pack/*.idx 'git -C pack.git cat-file --batch-all-objects --batch-check' -- cut 0 7 8 1031 1032 1100 -1 -20 -32 -64
 ~/each pack.git/objects/pack/*.idx 'git verify-pack pack.git/objects/pack/*.idx' -- '\377' 0 7 8 1100 -1 -33 -65
-~/each pack.git/objects/pack/*.idx 'git show-index <pack.git/objects/pack/*.idx | tail -1' -- cut 0 4 8 100 1031 1032 1040 1100 -200 -100 -65
+~/each pack.git/objects/pack/*.idx 'git show-index <$(echo pack.git/objects/pack/*.idx) | tail -1' -- cut 0 4 8 100 1031 1032 1040 1100 -200 -100 -65
 ~/each pack.git/objects/pack/*.idx 'git -C pack.git fsck' -- '\377' 100 1100 -1 -33 -65 -100
 chmod 0 pack.git/objects/pack/*.idx; git -C pack.git log -1; git -C pack.git fsck; git -C pack.git count-objects -v; chmod -R u+rwX .
 chmod 0 pack.git/objects/pack/*.pack; git -C pack.git log -1; git -C pack.git repack -ad; git -C pack.git multi-pack-index write; chmod -R u+rwX .
@@ -108,7 +108,7 @@ cd table.git/reftable; rm *.ref; git for-each-ref; git update-ref refs/heads/n m
 cd table.git/reftable; : >tables.list.lock; git for-each-ref; git update-ref refs/heads/n main; git pack-refs; echo $?
 cd table.git/reftable; chmod a-w .; git for-each-ref; git update-ref refs/heads/n main; git pack-refs; echo $?; chmod -R u+rwX .
 # Directories that cannot be written
-chmod a-w .git/objects .git/objects/*; echo new | git hash-object -w --stdin; git repack -ad; git pack-objects .git/objects/pack/pack --all </dev/null; git commit-graph write --reachable; git index-pack --stdin <pack.git/objects/pack/*.pack; git unpack-objects <pack.git/objects/pack/*.pack; chmod -R u+rwX .
+chmod a-w .git/objects .git/objects/*; echo new | git hash-object -w --stdin; git repack -ad; git pack-objects .git/objects/pack/pack --all </dev/null; git commit-graph write --reachable; git index-pack --stdin <$(echo pack.git/objects/pack/*.pack); git unpack-objects <$(echo pack.git/objects/pack/*.pack); chmod -R u+rwX .
 chmod a-w pack.git/objects/pack; git -C pack.git multi-pack-index write; git -C pack.git repack -ad 2>&1 | sed 's/[0-9A-Za-z]\{6\}: Perm/X: Perm/'; git -C pack.git prune-packed; git -C pack.git update-server-info; chmod -R u+rwX .
 : >midx.git/objects/pack/multi-pack-index.lock; git -C midx.git multi-pack-index write; git -C midx.git multi-pack-index expire; git -C midx.git repack -ad; echo $?
 mkdir -p .git/objects/info; : >.git/objects/info/commit-graph.lock; git commit-graph write --reachable; echo $?
@@ -122,3 +122,5 @@ for x in '\0' '\0x' x ' x' '\t' '\r' ' '; do echo "== $x"; o=$(~/up rev-parse HE
 for x in x ' x' '\t' '\r' ' '; do echo "== $x"; cp -R graph.git g.git; cp -R chain.git c.git; f=g.git/objects/info/commit-graphs/commit-graph-chain; sed "s/\$/@/" $f | tr -d '\n' | tr @ '\n' >y; while read l; do printf "%s$x\n" $l; done <y >$f; git -C g.git commit-graph verify; git -C g.git log --oneline -1; f=c.git/objects/pack/multi-pack-index.d/multi-pack-index-chain; cp $f y; while read l; do printf "%s$x\n" $l; done <y >$f; git -C c.git multi-pack-index verify; git -C c.git rev-list --count --all; rm -rf g.git c.git y; done
 for x in '\0' '\0x' x ' x' '\t' '\r' ' '; do echo "== $x"; printf "$PWD/pack.git/objects$x\n" >.git/objects/info/alternates; git count-objects -v; printf "../../pack.git/objects$x\n" >.git/objects/info/alternates; git count-objects -v; GIT_ALTERNATE_OBJECT_DIRECTORIES=$(printf "\"pack.git/objects$x\"") git count-objects -v; done
 for x in '\0' '\0x' x '\t' '\r' ' '; do echo "== $x"; cp .git/logs/HEAD ../home/good; { printf "%s %s A <a@b> 1112911993 -0700$x\tm\n" $(~/up rev-parse HEAD~1 HEAD); printf "%s %s A <a@b> 1112911993 -0700\tm$x\n" $(~/up rev-parse HEAD~1 HEAD); printf "%s %s$x A <a@b> 1112911993 -0700\tm\n" $(~/up rev-parse HEAD~1 HEAD); } >>.git/logs/HEAD; git reflog; git rev-parse HEAD@{1}; git reflog expire --expire=now HEAD; git fsck; cat ../home/good >.git/logs/HEAD; done
+# What was written before the error stays in the files.
+rm -f $(~/up rev-parse HEAD:numbers | sed 's,^..,.git/objects/&/,'); git diff --output=a HEAD~1 HEAD; git diff --raw -p --output=b HEAD~1 HEAD; git log -p --output=c; git format-patch -o out HEAD~3; git add -N numbers; echo x >>numbers; GIT_EDITOR=: git add -e; wc -c a b c out/*

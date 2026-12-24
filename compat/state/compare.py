@@ -7,12 +7,14 @@ A difference is found where it begins: the state of a path is reported for the
 first test after which it differs, and again after each test in which one side
 changes it.
 """
-import argparse, base64, collections, difflib, fnmatch, functools, io, json, os, re, sys, tarfile, zipfile, zlib
+import argparse, base64, collections, difflib, fnmatch, functools, hashlib, io, json, os, re, sys, tarfile, zipfile, zlib
 from pathlib import Path
 
-import processes, programs, snapshot
-
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(1, str(ROOT / "compat"))
+import events, processes, programs, snapshot
+from patterns import accepting
+
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
 
 
@@ -24,7 +26,7 @@ class Run:
         self.processes = processes.read(log, [size for _, size, *_ in self.states])
         self.tap = (directory / "tap").read_text(errors="surrogateescape").splitlines()
         self.names = snapshot.Names()
-        for _, _, _, _, names in self.states:
+        for _, _, _, _, names, *_ in self.states:
             self.names.add(names)
         if self.names.shown:
             self.rename(store)
@@ -80,10 +82,27 @@ class Run:
         results = [m for line in self.tap if (m := re.match(r"((?:not )?ok) (\d+)(?:.*(# skip|# TODO))?", line))]
         return [m.group(1, 3) for m in results if m[2] == test or not test.isdigit()]
 
+    def raced(self, test, path, entry):
+        """Whether what makes Git mark an entry as racy, see "converted" in proofs.py, was so when that happened: an index was
+        written in the second of the file, and again later, and the file has a CRLF, so that it can be converted to another
+        object than before. Without these data, which older recordings do not have, no."""
+        found = None
+        for number, _, _, _, _, *marked in self.states:
+            found = marked[0].get(path, {}).get(entry, found) if marked else None
+            if number == test:
+                break
+        writes, todo = [], list(self.processes)
+        while todo:
+            p = todo.pop()
+            todo += p.children
+            if not test.isdigit() or p.test <= int(test):
+                writes += [(when, ns) for when, file, ns in p.indexes if file.endswith("/" + path)]
+        return bool(found and found[1] and any(ns // 10 ** 9 == found[0] for _, ns in sorted(writes)[:-1]))
+
     def value(self, test, path):
         """The state of a path after a test."""
         value = "-"
-        for number, _, changed, removed, _ in self.states:
+        for number, _, changed, removed, *_ in self.states:
             value = changed.get(path, "-" if path in removed else value)
             if number == test:
                 break
@@ -99,7 +118,7 @@ def split(line):
 def compare_states(a, b):
     """(kind, test, path, value of a, value of b)"""
     left, right, different = {}, {}, {}
-    for (test, _, changed, removed, _), (test_b, _, changed_b, removed_b, _) in zip(a.states, b.states):
+    for (test, _, changed, removed, *_), (test_b, _, changed_b, removed_b, *_) in zip(a.states, b.states):
         if test != test_b:
             yield "state", test, "", test, test_b
             return
@@ -285,6 +304,16 @@ DIFFERENCES = Path(__file__).with_name("differences.tsv")
 SYSTEMS = {"darwin": ("darwin",), "linux": ("linux",), "both": ("darwin", "linux")}
 
 
+WAYS = "each ", "block ", "order of ", "order but ", "order in ", "distinct but ", "words "
+
+
+def patterns(lines):
+    """The regular expressions in a field "lines"."""
+    if lines in ("*", "order", "marks", *FORMS):
+        return []
+    return [next((lines[len(way):] for way in WAYS if lines.startswith(way)), lines)]
+
+
 def read_rules(content, system=None):
     """[script, kind, where, lines, class, reason] of the rules for a system, or of all. Each rule must say for which it is."""
     found = []
@@ -294,12 +323,16 @@ def read_rules(content, system=None):
         fields = line.split("\t")
         if len(fields) != 7 or fields[1] not in SYSTEMS:
             raise SystemExit(f"{DIFFERENCES.name}:{number}: a rule needs seven fields, the second one of {', '.join(SYSTEMS)}")
+        place = f"{DIFFERENCES.name}:{number}"
+        if not all(fields):
+            raise SystemExit(f"{place}: an empty field")
+        for pattern in patterns(fields[4]):
+            accepting(pattern, where=place)
         if system is None or system in SYSTEMS[fields[1]]:
             found.append([fields[0], *fields[2:]])
     return found
 
 
-RULES = read_rules(DIFFERENCES.read_text(), sys.platform)
 
 
 def examined():
@@ -395,14 +428,21 @@ def about(rules, kind, where):
     return [r for r in rules if (re.fullmatch(r[1], kind) if r[1] != "*" else kind in WITH_TEXT) and re.fullmatch(r[2], plain(where), re.S)]
 
 
-def by_rules(rules, a, b):
+def by_rules(rules, a, b, raced=None):
     """The lines that rules explain, as an expression, and the class: the last one in EXAMINED
-    of the rules that are needed, or empty if something is left. a and b are lists of lines."""
-    simple = [r for r in rules if r[3] not in ("*", "order", *FORMS) and not r[3].startswith(("words ", "order ", "distinct ", "each ", "block "))]
+    of the rules that are needed, or empty if something is left. a and b are lists of lines. `raced` says of a side, 0 or 1, and an
+    entry of an index whether it could be marked."""
+    simple = [r for r in rules if r[3] not in ("*", "order", "marks", *FORMS) and not r[3].startswith(WAYS)]
     explained = "|".join(r[3] for r in simple) or "(?!)"
     left = [[line for line in lines if not re.fullmatch(explained, line)] for lines in (a, b)]
     needed = [r[4] for r in simple if any(re.fullmatch(r[3], line) for line in changes(a, b))]
     for _, _, _, lines, rule, _ in rules:
+        if lines == "marks":  # of racy entries: one side has the size of the file, see snapshot.py, the other 0
+            if left[0] != left[1] and racy(*left) and raced and all(
+                    raced(side, re.sub(r"^\d+ [0-9a-f]+ \d ", "", lines[side].partition("\tstat ")[0]))
+                    for lines in zip(*left) if lines[0] != lines[1] for side in (0, 1) if "\tstat file size 0 " in lines[side]):
+                return "(?!)", max(needed + [rule], key=EXAMINED.index)
+            continue
         if lines in FORMS:
             shown = [FORMS[lines](side) for side in (a, b)]
             if shown[0] == shown[1]:
@@ -415,6 +455,11 @@ def by_rules(rules, a, b):
             each = [[re.fullmatch(way[5:], x) is not None or x for x in side] for side in left]
             if left[0] != left[1] and each[0] == each[1]:
                 return "(?!)", max(needed + [rule], key=EXAMINED.index)
+            continue
+        if way.startswith("order in "):  # of groups of lines, of which there is nothing else
+            groups = [[m[0] for m in re.finditer(rf"(?:{way[9:]})\n", "\n".join([*side, ""]))] for side in (a, b)]
+            if sorted(groups[0]) == sorted(groups[1]) and all("".join(g) == "\n".join([*side, ""]) for g, side in zip(groups, (a, b))):
+                return "(?!)", rule
             continue
         if way.startswith("block "):  # some lines that only occur together
             whole = [re.sub(rf"(?m)^(?:{way[6:]})\n", "", "\n".join([*side, ""])) for side in (a, b)]
@@ -547,8 +592,21 @@ def bodies(lines):
     return out
 
 
+def listed(lines):
+    """The output of git verify-pack -v without what depends on order and deltas: objects with their types. The size is that
+    of the delta, if there is one."""
+    out = []
+    for line in lines:
+        if m := re.match(r"([0-9a-f]{40,64} (?:commit|tree|blob|tag)) +\d+ \d+ \d+(?: \d+ [0-9a-f]{40,64})?$", line):
+            out.append(m[1])
+        elif not re.fullmatch(r"(non delta|chain length = \d+): \d+ objects?", line):
+            out.append(re.sub(r"(?<=/pack-)[0-9a-f]{40,64}(?=\.pack: )", "<>", line))
+    return sorted(out)
+
+
 # Rules whose third field is one of these names apply if both sides are the same in that form.
-FORMS = {"signatures": signatures, "bodies": bodies}
+FORMS = {"signatures": signatures, "bodies": bodies, "listed": listed}
+RULES = read_rules(DIFFERENCES.read_text(), sys.platform)
 
 
 OBJECT = re.compile(r"(?:.*/)?objects/[0-9a-f]{2}/(?:[0-9a-f]{38}|[0-9a-f]{62})?$")
@@ -615,6 +673,7 @@ def differences(out):
       not repeated      another pair does not have the difference, or it is one in marks of racy entries
                         without that proof; the cause is not known
       unclear           another run of upstream differs there in another way
+      not run (...)     the last of the repeated runs of a script in ../events.tsv met a new start of fseventsd, too
     or empty, if it was in all pairs or in one with the same forced clock. An object counts as the same under another
     name if only times and object names in it differ.
     What differs only in these is judged by them alone."""
@@ -685,7 +744,10 @@ def differences(out):
             # Pairs with one processor have only one thread, and must be equal.
             more = threads if number not in SAME and len(twins) == 4 and gone(key, a, b) else []
             matching = about((*rules, *more), kind, where)
-            lines, rule = by_rules(matching, *(text(v, store).splitlines() if has_text else [str(v)] for v in (a, b)))
+
+            def raced(side, entry):
+                return runs[("upstream", "ori")[side] + number].raced(test, where, entry)
+            lines, rule = by_rules(matching, *(text(v, store).splitlines() if has_text else [str(v)] for v in (a, b)), raced)
             rest = without(lines, a, store), without(lines, b, store)
             only = shape((key, a, b), store)
 
@@ -702,7 +764,7 @@ def differences(out):
                         # They were reported where they began; what rules explain may be new.
                         sides = [[same if (same := RACY.sub("0", line)) in carried else line for line in text(v, store).splitlines()]
                                  for v in (a, b)]
-                        if rule := by_rules(matching, *sides)[1]:
+                        if rule := by_rules(matching, *sides, raced)[1]:
                             judgement.setdefault(key, (kind, test, where, a, b, rule))
                         continue
                     entries = entries or {RACY.sub("0", x) for x, y in zip(*rest) if x != y}
@@ -733,17 +795,25 @@ def differences(out):
                 elif key in pinned:  # what is left, without the times
                     found[key] = *difference, *pinned[key][3:5], rule
     result = {**pinned, **found}
-    if any(d[-1] == "" for d in result.values()) and (beside := stable(out)):
+    if any(d[-1] == "" for d in result.values()) and (beside := stable(out)) and not lost(beside):
         still = {d[:3] for d in differences(beside) if d[-1] in UNEXPLAINED}
         for key, (*difference, rule) in result.items():
             if rule == "" and key[0] != "left" and key not in still and all(
                     Run(run, store).outcome(key[1]) == runs["upstream"].outcome(key[1]) for run in beside.iterdir() if run.is_dir()):
                 result[key] = *difference, "stable sort"
-    return list(result.values())
+    return [*result.values(), *lost(out)]
 
 
-UNEXPLAINED = "", "unclear", "not repeated"
-CLASSES = *EXAMINED, "nondeterministic", "clock", "timing", "not repeated", "unclear", ""
+def lost(out):
+    """Whatever else is found, the script counts as open."""
+    record = out / "events.json"
+    if record.exists() and json.loads(record.read_text())["lost"]:
+        return [("events", "", "", "-", "-", events.LOST)]
+    return []
+
+
+UNEXPLAINED = "", "unclear", "not repeated", events.LOST
+CLASSES = *EXAMINED, "nondeterministic", "clock", "timing", *UNEXPLAINED[::-1]
 
 
 def is_open(found):
@@ -988,6 +1058,11 @@ def summary(base, lane):
         version = dict(line.split(": ", 1) for line in build[name]["version"].splitlines() if ": " in line)
         print(f"# {name}: commit {version.get('built from commit', 'unknown')}, sha256 of git {build[name]['programs']['bin/git']}")
     print(f"# lane {lane}")
+    # The same recordings have other classes with other rules, and beside those of an upstream with a stable sort.
+    evaluation = ("compare.py", "processes.py", "snapshot.py", "packs.py", "differences.tsv")
+    print(f"# evaluated with {' '.join(f'{name} {hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()[:16]}' for name in evaluation)}")
+    beside = sorted(p.parent.name for p in base.with_name(f"{base.name}-qsort").glob(f"{lane}/*/done"))
+    print(f"# also recorded beside an upstream with a stable sort: {' '.join(beside) or 'nothing'}")
     print(f"# left out on both sides: {' '.join(build.get('left out', [])) or 'nothing'}")
     for name, found in programs.one_sided(build).items():
         print(f"# only {name} has: {' '.join(found) or 'nothing'}")
@@ -1012,6 +1087,9 @@ def summary(base, lane):
         print(out.name, len(ori.states), total, "timeout" if ori.result["timeout"] else ori.result["exit"],
               count(found) + (f" NOT RECORDED: {problem}" if problem else ""), sep="\t")
         unexplained += [(out.name, *d) for d in found if d[-1] in (*UNEXPLAINED, "clock", "timing", *EXAMINED[2:])]
+    print("# script\truns before the last one, repeated since fseventsd started again meanwhile, see events.py")
+    for out in sorted((base / "repeated" / lane).glob("*")):
+        print(out.name.replace(".", "\t"), count(differences(out)), sep="\t")
     print("# script\tprogram that a run of this side left running, also if both did")
     for name, side, command in sorted(servers):
         print(name, side, command[:300].replace(str(WORK), "<work>"), sep="\t")
@@ -1046,6 +1124,10 @@ def main():
         for d in found:
             if (a.all or d[-1] in UNEXPLAINED) and a.kind in (None, d[0]):
                 show(d, store, a.verbose)
+
+
+for pattern in TEMPORARY, RANDOM, EXEC_PATH, HTTPD, CURL, SESSION, *(p for p, _ in TRACE):
+    accepting(pattern.pattern, pattern.flags, "compare.py")
 
 
 if __name__ == "__main__":

@@ -132,6 +132,9 @@ fn freport(fd: i32, prefix: &str, msg: &[u8]) {
         }
     }
     line.push(b'\n');
+    if fd == 2 {
+        stdio::flush_stderr();
+    }
     let _ = write_in_full(fd, &line);
 }
 

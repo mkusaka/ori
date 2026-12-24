@@ -1,11 +1,13 @@
 # Every place where C writes through a stream of stdio, how it ends the stream and which result it looks at.
 # A buffer that could not be written is kept by the C library of macOS and tried again by the next fflush(), fclose() or exit(); fclose() is the last time.
-# So one flush more than in C can hide an error, and one less can lose data. Stream::close_shared() is fclose(), and Stream::shared() makes a stream known to exit() and to fflush(NULL).
+# So one flush more than in C can hide an error, and one less can lose data. Stream::close() and Stream::close_shared() are fclose(), and so is dropping a stream.
+# exit() and fflush(NULL), which is flush_all(), write all open streams in the order of the C library, also those that are in use. No place has to do it on its own.
 # "fixed" was different in an earlier version.
 # C file	C function	calls and what is looked at	Rust file (below crates/gitcore/src)	result
 add-interactive.c, add-patch.c	list, patch_update_file and others	fflush(stdout), no result	add_interactive.rs, add_patch.rs	same
 apply.c	write_out_one_reject	fclose, no result	apply/write.rs	same
 builtin/add.c	edit_patch	closed by diff_free(), no result	builtin/add.rs	fixed: was flushed, and again when dropped
+builtin/archive.c	cmd_archive	setvbuf(stderr) by lines; exit() writes the rest	builtin/archive.rs, stdio.rs	same
 builtin/am.c	split_mail_conv	fclose, no result; exit() writes the rest if the conversion dies	builtin/am.rs	fixed: hg_patch_to_mail() flushed before each date; the file was opened as fopen_for_writing() does
 builtin/am.c	parse_mail (info)	fclose, no result	builtin/am.rs	same
 builtin/am.c	write_commit_patch, write_index_patch	closed by diff_free(), no result	builtin/am.rs	fixed: was flushed, and again when dropped
@@ -26,7 +28,7 @@ builtin/fast-import.c	parse_progress	fflush(stdout), no result	builtin/fast_impo
 builtin/fetch.c	append_fetch_head, commit_fetch_head, close_fetch_head	fclose, no result; exit() and fflush(NULL) write the rest	builtin/fetch.rs	fixed: only exit() did, so that a hook could read an older FETCH_HEAD
 builtin/fetch.c	truncate_fetch_head	fclose, no result	builtin/fetch.rs	same
 builtin/fsck.c	check_unreachable_object	fclose	builtin/fsck.rs	same
-builtin/gc.c	pack_loose	fclose, no result	builtin/gc.rs	same if nothing dies in between, see repack.c
+builtin/gc.c	pack_loose	fclose, no result	builtin/gc.rs	same
 builtin/gc.c	schtasks_schedule_task	close_tempfile_gently	builtin/gc/schedule.rs	same
 builtin/gc.c	crontab_update_schedule	fflush, no result; delete_tempfile	builtin/gc/schedule.rs	same
 builtin/gc.c	systemd_timer_write_timer_file, systemd_timer_write_service_template	the result of a write, fclose	builtin/gc/schedule.rs	same
@@ -38,7 +40,7 @@ builtin/mailsplit.c	split_one	the result of each write, dies; fclose without a r
 builtin/merge-file.c	cmd_merge_file	the result of the write, fclose; of stdout as well	builtin/merge_file.rs	fixed: stdout was only flushed, and tried again by exit()
 builtin/merge.c	suggest_conflicts	fclose, no result	builtin/merge.rs	same
 builtin/rebase.c	init_basic_state	fclose, no result	builtin/rebase.rs	same
-builtin/repack.c	cmd_repack	fclose, no result	builtin/repack.rs	differs: if the command dies while it writes, exit() sends the rest to pack-objects in C, and ori does not. No case of it is known
+builtin/repack.c	cmd_repack	fclose, no result	builtin/repack.rs	fixed: if the command died while it wrote, exit() did not send the rest to pack-objects. No case of it is known
 builtin/sparse-checkout.c	write_patterns_and_update	commit_lock_file	builtin/sparse_checkout.rs	same
 builtin/sparse-checkout.c	sparse_checkout_init	fclose, no result	builtin/sparse_checkout.rs	same
 bundle-uri.c	download_https_uri_to_file	fflush and fclose, no result	bundle_uri.rs	same
@@ -59,11 +61,12 @@ odb/source-files.c	odb_source_files_create_on_disk (alternates)	ferror, commit_l
 odb/source-files.c	odb_source_files_generate_pack	fflush, ferror, fclose	odb/source_files.rs	same
 pack-write.c	write_promisor_file	ferror, fclose	pack_write.rs	same
 pkt-line.c	packet_fwrite, packet_fwrite_fmt, packet_fflush	fwrite_or_die, fflush_or_die	pkt_line.rs, write_or_die.rs	fixed: exit() could not try again, as the stream was in use
+progress.c	display	fflush(stderr), no result	progress.rs	same; only of use in git archive, as standard error has no buffer elsewhere
 promisor-remote.c	fetch_objects	fclose, dies	promisor_remote.rs	same
 refs/files-backend.c	create_symref_lock	the result of a write; closed with the lock	refs/files_backend.rs	same
 refs/files-backend.c	files_reflog_expire	close_lock_file_gently, commit_lock_file	refs/files_backend.rs	same
 refs/packed-backend.c	write_with_updates	fflush, fsync, close_tempfile_gently	refs/packed_backend.rs	same. The lock is not released by files_transaction_finish_initial() if this fails, which was fixed
-repack.c, repack-cruft.c, repack-filtered.c, repack-promisor.c	write_cruft_pack, write_filtered_pack, pack_geometry_repack_promisors	fclose, no result	repack_cruft.rs, repack_filtered.rs, repack_promisor.rs	differs as in cmd_repack()
+repack.c, repack-cruft.c, repack-filtered.c, repack-promisor.c	write_cruft_pack, write_filtered_pack, pack_geometry_repack_promisors	fclose, no result	repack_cruft.rs, repack_filtered.rs, repack_promisor.rs	fixed as in cmd_repack()
 repack-midx.c	midx_snapshot_refs	close_tempfile_gently	repack_midx.rs	same
 repack-midx.c	write_midx_incremental	commit_lock_file	repack_midx.rs	same
 rerere.c	handle_file	ferror after the writes, fclose	rerere.rs	same
@@ -77,8 +80,10 @@ sequencer.c	write_update_refs_state	commit_lock_file	sequencer/todo.rs	same
 server-info.c	update_info_file	the result of each write, rename_tempfile	server_info.rs	same
 tempfile.c	close_tempfile_gently	ferror, fclose	tempfile.rs	same
 transport-helper.c	do_take_over, disconnect_helper	fclose of a stream for reading	transport_helper.rs	same
+usage.c	vfreportf	fflush(stderr), no result, before the message goes past the buffer	usage.rs	same
 upload-pack.c	do_reachable_revlist	ferror, fflush, fclose	upload_pack.rs	same
 upload-pack.c	upload_pack	fflush_or_die(stdout)	upload_pack.rs	same
 write-or-die.c	maybe_flush_or_die, fwrite_or_die, fflush_or_die	die, and exit() tries again	write_or_die.rs	fixed: exit() could not, as the stream was in use
 builtin/blame.c, check-attr.c, check-ignore.c, check-mailmap.c, hash-object.c, merge-tree.c, name-rev.c, rev-list.c	several	maybe_flush_or_die(stdout)	builtin	same
 builtin/cat-file.c, diff-pairs.c, diff-tree.c, fetch-pack.c, mktree.c, remote-ext.c, remote-fd.c, repo.c, rerere.c, update-ref.c, column.c, diff.c, imap-send.c, pager.c, prompt.c, remote-curl.c, shell.c	several	fflush(stdout), no result	the files of these names	same
+tempfile.c	remove_tempfiles	close() of the descriptor, exit() then fails to write the rest	tempfile.rs	same; the buffer is dropped, so that it cannot reach another file with the same number

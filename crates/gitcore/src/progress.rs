@@ -6,6 +6,7 @@
 use crate::pager::term_columns;
 use crate::parse::git_env_ulong;
 use crate::repository::Repository;
+use crate::stdio::flush_stderr;
 use crate::strbuf::add_humanised_bytes;
 use crate::trace::getnanotime;
 use crate::trace2;
@@ -176,6 +177,7 @@ impl Progress {
         } else {
             eprintf!("{}: {}{:>clear_len$}", self.title, counters, b(eol));
         }
+        flush_stderr();
     }
 
     fn getnanotime(&self) -> u64 {

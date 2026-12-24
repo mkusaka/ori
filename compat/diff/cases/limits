@@ -13,7 +13,7 @@ git update-ref --stdin <tags; ~/up pack-refs --all; ~/full 0 git update-ref -d r
 ~/full 0 git reflog expire --expire=now --updateref --rewrite main; git reflog; git rev-parse main
 ~/full 0 git reflog delete --updateref main@{0}; git reflog main; git rev-parse main
 ~/full 0 git -c core.lockfilePid=true update-ref refs/heads/new main; git for-each-ref; find .git -name '*.lock' -o -name '*.pid'
-git update-ref --stdin <tags; ~/full 4 git refs migrate --ref-format=$(case $(git rev-parse --show-ref-format) in files) echo reftable;; *) echo files;; esac) 2>&1 | sed 's/ref_migration\.[A-Za-z0-9]*/ref_migration.X/'; rm -rf .git/ref_migration.*; git for-each-ref | wc -l
+git update-ref --stdin <tags; ~/full 4 git refs migrate --ref-format=$(~/other ref) 2>&1 | sed 's/ref_migration\.[A-Za-z0-9]*/ref_migration.X/'; rm -rf .git/ref_migration.*; git for-each-ref | wc -l
 # Files of about one or two buffers of the C library
 for n in 4095 4096 4097; do ~/sized packed $n; ~/full 0 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
 for n in 4095 4096 4097; do ~/sized packed $n; ~/full 7 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
@@ -35,6 +35,7 @@ for l in 0 1 7 8 9 16; do ~/full $l git show-ref --head >out; ~/full $l git ls-f
 git update-ref --stdin <tags; for l in 0 1 7 8 9 16 48; do ~/full $l git for-each-ref >out; wc -c <out; ~/full $l git show-ref >out; wc -c <out; done; rm out
 for l in 0 7 8 16; do ~/full $l git fast-export --export-marks=marks --all >out; wc -c out marks; done; rm out
 for l in 0 1 8 16; do ~/full $l git format-patch -o out --root HEAD; wc -c out/*; ~/full $l git diff --output=o.diff HEAD~1 HEAD; ~/full $l git diff --no-index /dev/null large >o; done; rm -r out o o.diff
+for l in 0 1 8; do ~/full $l git diff --ext-diff --output=o.diff HEAD~1 HEAD; ~/full $l env GIT_EXTERNAL_DIFF="echo external" git diff --patch-with-stat --output=o2.diff HEAD~1 HEAD; ~/full $l env GIT_EXTERNAL_DIFF="echo external" git format-patch --ext-diff -o out --root HEAD; wc -c o.diff o2.diff out/*; done; rm -r out o.diff o2.diff
 for l in 0 7 8 16; do ~/full $l git merge-file -p large file large >out; cp large l2; ~/full $l git merge-file l2 file large; wc -c out l2; done; rm out l2
 ~/up format-patch --stdout --root HEAD >mbox; for l in 0 1 8; do ~/full $l git mailsplit -o. mbox; wc -c 0*; ~/full $l git mailinfo msg patch <mbox >info; wc -c msg patch info; done; rm -f 0* msg patch info mbox
 for l in 0 1; do ~/full $l git bisect start HEAD HEAD~2; cat .git/BISECT_LOG; ~/up bisect reset; done
@@ -73,5 +74,5 @@ git -C small.git unpack-objects <all.pack; git -C small.git unpack-objects <all.
 ~/up repack -q -a -d; GIT_TEST_MIDX_WRITE_REV=1 git multi-pack-index write --bitmap; ls .git/objects/pack | sed 's/-.*\././'; git rev-list --use-bitmap-index --count --all
 ~/up repack -q -a -d; GIT_TEST_MIDX_WRITE_REV=1 git multi-pack-index write --bitmap; GIT_TEST_MIDX_WRITE_REV=1 git multi-pack-index write --bitmap; ls .git/objects/pack | sed 's/-.*\././'
 # The mapping between the two hash algorithms
-git init -q compat; cd compat; git config core.repositoryFormatVersion 1; git config extensions.compatObjectFormat $(case $(git rev-parse --show-object-format) in sha1) echo sha256;; *) echo sha1;; esac); echo a >a; git add a; echo junk >.git/objects/loose-object-idx; echo b >b; git -c core.fsync=all -c core.fsyncMethod=batch add b; git ls-files -s; git cat-file -p :a
-git init -q compat; cd compat; git config core.repositoryFormatVersion 1; git config extensions.compatObjectFormat $(case $(git rev-parse --show-object-format) in sha1) echo sha256;; *) echo sha1;; esac); echo a >a; ~/full 0 git add a; ls .git .git/objects
+git init -q compat; cd compat; git config core.repositoryFormatVersion 1; git config extensions.compatObjectFormat $(~/other object); echo a >a; git add a; echo junk >.git/objects/loose-object-idx; echo b >b; git -c core.fsync=all -c core.fsyncMethod=batch add b; git ls-files -s; git cat-file -p :a
+git init -q compat; cd compat; git config core.repositoryFormatVersion 1; git config extensions.compatObjectFormat $(~/other object); echo a >a; ~/full 0 git add a; ls .git .git/objects

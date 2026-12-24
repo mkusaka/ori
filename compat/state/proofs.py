@@ -58,6 +58,21 @@ def big(git, _):
             print(f"  {file}, {name}: size {t.size(file)}")
 
 
+def converted(git, _):
+    """t0027, all index entries: likewise for a file that is no longer converted to its object, since core.autocrlf, which the
+    test only gives to git add, or the attributes have changed; not for one that is."""
+    for name, before, after in (("still converted to its object", "text", "text"), ("other attributes since git add", "-text", "text"), ("not converted", "-text", "-text")):
+        for when, ns in ("index and file in the same second", 900_000_000), ("index in the next second", 10 ** 9):
+            t = Trash(git)
+            t.sh(f"git init -q; git config core.autocrlf input; printf 'a\\r\\nb\\n' >f.txt; echo '*.txt {before}' >.gitattributes")
+            s = (int(time.time()) - 5) * 10 ** 9
+            os.utime(t.path / "f.txt", ns=(s + 5 * 10 ** 8,) * 2)
+            t.sh("git add f.txt")
+            os.utime(t.path / ".git/index", ns=(s + ns,) * 2)
+            t.sh(f"echo '*.txt {after}' >.gitattributes; echo x >x; git add x")
+            print(f"  {name}, {when}: size {t.size('f.txt')} of {(t.path / 'f.txt').stat().st_size}")
+
+
 def rewritten(git, _):
     """t0021, index entry `test.t` and one more start of rot13.sh in the next git add: a file that
     is written again in the second of its checkout or later."""
@@ -284,6 +299,21 @@ def preferred(git, _):
         print(f"  {name}: {hashlib.sha1(bitmap.read_bytes()).hexdigest()}")
 
 
+def unordered(git, _):
+    """t5334, git cat-file --batch-all-objects --unordered without the multi-pack-index: pack after pack, the newest by
+    its time in seconds first, and those of one second in the order of the directory."""
+    t = Trash(git)
+    t.sh("export GIT_AUTHOR_DATE=@1112354055 GIT_COMMITTER_DATE=@1112354055; git init -q; git config maintenance.auto false; for i in 1 2 3; do echo $i >$i; git add $i; git commit -q -m $i; git repack -q -d; done")
+    now = int(time.time()) - 9
+    packs = sorted((t.path / ".git/objects/pack").glob("*.pack"))
+    owner = {oid: n for n, pack in enumerate(packs, 1) for oid in t.sh(f"git show-index <{pack.with_suffix('.idx')} | cut -d' ' -f2").split()}
+    for name, newest in ("all in the same second", None), *((f"pack {n} one second newer", pack) for n, pack in enumerate(packs, 1)):
+        for pack in packs:
+            os.utime(pack, (now + (pack == newest),) * 2)
+        lines = [line.split() for line in t.sh("git cat-file --batch-all-objects --batch-check --unordered").splitlines()]
+        print(f"  {name}: {' '.join(f'{kind}-of-{owner[oid]}' for oid, kind, _ in lines)}")
+
+
 def delta_threads(git, times):
     """t5319.57: the names of the packs that git repack -adf makes from the same objects, first with one thread."""
     with tempfile.TemporaryDirectory() as directory:
@@ -333,7 +363,7 @@ def counted(t, times, script, status):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, delta_threads, helper_end, push_options)}
+PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, unordered, delta_threads, helper_end, push_options)}
 
 
 def main():
