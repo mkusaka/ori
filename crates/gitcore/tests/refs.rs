@@ -1081,6 +1081,20 @@ fn root_refs_removed_while_they_are_listed() {
     });
 }
 
+/// On macOS readdir() itself is replaced, so that this is not limited to the
+/// work tree.
+#[cfg(target_os = "macos")]
+#[test]
+fn decomposed_names() {
+    each_repo(&["files"], |p| {
+        p.setup(&["config", "core.precomposeunicode", "true"]);
+        p.write(".git/refs/heads/a\u{308}", &format!("{}\n", p.c[1]));
+        p.git(&["pack-refs", "--all"]);
+        let packed = fs::read_to_string(p.root.join("ours/.git/packed-refs")).unwrap();
+        assert!(packed.contains("refs/heads/\u{e4}\n"), "{packed}");
+    });
+}
+
 /// Processes of both implementations increment the same references. Every
 /// update that was reported as successful has to be in the reflog, in a chain.
 #[test]

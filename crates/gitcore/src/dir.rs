@@ -20,6 +20,7 @@ use crate::pathspec::{
     PATHSPEC_ALL_MAGIC, PATHSPEC_EXCLUDE, PATHSPEC_GLOB, PATHSPEC_ICASE, PATHSPEC_MAXDEPTH, PATHSPEC_ONESTAR, Pathspec,
     PathspecItem, match_pathspec_attrs,
 };
+use crate::precompose_utf8::precompose_entry_name;
 use crate::read_cache::IndexState;
 use crate::refs::repo_resolve_gitlink_ref;
 use crate::repository::{Repository, the_repository};
@@ -66,14 +67,15 @@ pub fn read_dir(path: &[u8]) -> Option<Dir> {
     std::ptr::NonNull::new(unsafe { libc::opendir(cstr(path).as_ptr()) }).map(Dir)
 }
 
-/// `readdir_skip_dot_and_dotdot()`
+/// `readdir_skip_dot_and_dotdot()`. As C replaces readdir() itself on macOS,
+/// the names of every directory are precomposed if so configured.
 impl Iterator for Dir {
     type Item = DirEntry;
     fn next(&mut self) -> Option<DirEntry> {
         loop {
             // SAFETY: the stream is open; the entry is copied before the next
             // call, and its name is NUL-terminated.
-            let entry = unsafe {
+            let mut entry = unsafe {
                 let de = libc::readdir(self.0.as_ptr());
                 if de.is_null() {
                     return None;
@@ -82,6 +84,7 @@ impl Iterator for Dir {
                 DirEntry { name, d_type: (*de).d_type }
             };
             if !is_dot_or_dotdot(&entry.name) {
+                entry.name = precompose_entry_name(entry.name);
                 return Some(entry);
             }
         }
@@ -95,19 +98,13 @@ impl Drop for Dir {
     }
 }
 
-/// The names in the work tree, which are precomposed if so configured.
-pub(crate) fn read_worktree_dir(path: &[u8]) -> Option<impl Iterator<Item = DirEntry> + use<>> {
-    let precompose = crate::precompose_utf8::precompose_entry_name;
-    Some(read_dir(path)?.map(move |e| DirEntry { name: precompose(e.name), d_type: e.d_type }))
-}
-
 pub fn is_dot_or_dotdot(name: &[u8]) -> bool {
     name == b"." || name == b".."
 }
 
 /// Calls `f` for each regular file below `path`, until it returns non-zero.
 pub fn for_each_file_in_dir(path: &mut Vec<u8>, f: &mut dyn FnMut(&[u8]) -> i32) -> i32 {
-    let Some(dir) = read_worktree_dir(path) else { return 0 };
+    let Some(dir) = read_dir(path) else { return 0 };
     let baselen = path.len();
     let mut res = 0;
     for e in dir {
@@ -1799,7 +1796,7 @@ impl CachedDir {
         if let Some(fdir) = &mut self.fdir {
             let de = fdir.next();
             self.d_type = de.as_ref().map_or(libc::DT_UNKNOWN, |de| de.d_type);
-            self.d_name = de.map(|de| crate::precompose_utf8::precompose_entry_name(de.name));
+            self.d_name = de.map(|de| de.name);
             return self.d_name.is_some();
         }
         let (Some(uc), Some(untracked)) = (uc, self.untracked) else { return false };
@@ -2166,7 +2163,7 @@ fn remove_dir_recurse(path: &mut Vec<u8>, mut flag: u32, kept_up: Option<&mut bo
     }
 
     flag &= !REMOVE_DIR_KEEP_TOPLEVEL;
-    let Some(dir) = read_worktree_dir(path) else {
+    let Some(dir) = read_dir(path) else {
         return match errno() {
             libc::ENOENT if !keep_toplevel => 0,
             // An empty dir could be removable even if it is unreadable.
