@@ -1,10 +1,63 @@
 # end: stops the daemons that scalar started, and removes the property lists,
 # which name the program.
 cat >end <<'X'
+ORI_OBSERVED=1; export ORI_OBSERVED # not a command of the case
 for d in "$HOME"/../repo/*/ "$HOME"/../repo/*/src/; do
 	test ! -d "$d/.git" || git -C "$d" fsmonitor--daemon stop >/dev/null 2>&1
+	rm -f "$d/.git/fsmonitor--daemon.ipc" # git does not stop anything in a repository that it refuses
 done
 rm -rf "$HOME/Library"
+# A daemon goes on for a moment when nobody reaches it any more; its trace shall be complete.
+test ! -d "$GIT_TRACE2_EVENT" || for f in $(grep -l '"fsmonitor--daemon","run"' "$GIT_TRACE2_EVENT"/*); do
+	for i in $(seq 100); do grep -q '"event":"atexit"' "$f" && break; sleep 0.1; done
+done
+X
+# listen <repository>...: something that listens like the daemon, so that scalar does not start that. The
+# stream of the daemon fails while macOS starts fseventsd again, which it does several times a day.
+cat >listen <<'X'
+#!/usr/bin/perl
+use strict; use warnings; use IO::Select; use IO::Socket::UNIX; use POSIX;
+for my $repo (@ARGV) {
+	my $name = "fsmonitor--daemon.ipc";
+	my $pid = open(my $ready, "-|") // die "fork: $!";
+	if ($pid) { <$ready> or die "$repo: nothing listens"; next }
+	chdir "$repo/.git" or die "$repo: $!";
+	my $socket = IO::Socket::UNIX->new(Local => $name, Listen => 5) or die "$repo: $!";
+	exit if fork;
+	POSIX::setsid(); $| = 1; print "ready\n";
+	open STDIN, "<", "/dev/null"; open STDOUT, ">", "/dev/null"; open STDERR, ">", "/dev/null";
+	# Until it is told to end or the repository is gone.
+	while (-S $name) {
+		IO::Select->new($socket)->can_read(0.2) or next;
+		my $client = $socket->accept or next;
+		my $text = "";
+		1 while $text !~ /0000$/ && sysread $client, $text, 100, length $text;
+		if ($text =~ /quit/) { unlink $name; syswrite $client, "0000" }
+	}
+	POSIX::_exit(0);
+}
+X
+chmod +x listen
+# daemon <repository> <arguments>...: runs scalar, which starts the daemon itself, and shows what it starts, in
+# order, and whether that watches before and after, also after `unregister`, which does not stop it. If macOS gave
+# the daemon no events, it says so in the words of run.py.
+cat >daemon <<'X'
+ORI_OBSERVED=1; export ORI_OBSERVED # it shows how they ended
+repo=$1; shift
+state () { git -C $repo fsmonitor--daemon status; echo "status=$?"; }
+mkdir ev
+{
+	test ! -d $repo || state
+	GIT_TRACE2_EVENT=$PWD/ev scalar "$@"; echo "=$?"
+	state
+	sed -n 's/^.*"event":"child_start".*"argv"://p' $(grep -l '"event":"start".*"argv":\["[^"]*scalar"' ev/*)
+	scalar unregister $repo; echo "=$?"
+	state
+	git -C $repo fsmonitor--daemon stop; echo "stop=$?"
+	state
+} >out 2>&1
+if grep -q '"event":"error".*"Failed to start the FSEventStream"' ev/*; then echo "=no file events"; fi; cat out
+rm -rf ev out "$HOME/Library"
 X
 git init -q -b main flat
 git init -q -b main one/src

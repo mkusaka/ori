@@ -22,8 +22,10 @@ What the classes do not show is listed as "problem": scripts that failed, timed
 out or bailed out although no test says so, something that is not ported after
 the last test, tests that ori fails and upstream skips, and tests that upstream
 does not have. Scripts that ran while the machine had nearly no process left are
-problems as well (compat/exhaustion.py), whatever their results: a test that
-expects a failure passes then. Scripts that ran again with --update are listed as "again".
+problems as well (compat/exhaustion.py), and so are those that met a new start of fseventsd each time (compat/events.py:
+all their tests are "not-run"), whatever their results: a test that
+expects a failure passes then. Scripts that ran again with --update are listed as "again", those that met a new start with its times
+as "events".
 
 The exit status is 1 if anything but "match", "environment" and "display" is in
 the denominator, or if there is a problem.
@@ -39,7 +41,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "compat"))
 sys.dont_write_bytecode = True
-import exhaustion
+import events, exhaustion
 RUNS = Path(os.environ.get("ORI_WORK", ROOT / ".work")) / "runs"
 MANIFEST = ROOT / "compat" / "manifest"
 LANES = list(json.loads((Path(__file__).parent / "lanes.json").read_text()))
@@ -101,6 +103,9 @@ def evaluate(rows, examined, label, lane):
     processes, unrecorded = exhaustion.load(path.with_name("processes")), 0
     excluded = {script for script, _, kind, _, _ in rows if kind == "excluded"}
     for record in map(json.loads, path.open()):
+        if record.get("events_lost"):
+            problems.append(f"{record['script']}: {events.LOST}")
+            continue
         if record["script"] not in excluded:
             failed = any(t["status"] == "fail" for t in record["tests"])
             if record["timeout"]:
@@ -198,6 +203,10 @@ def main():
         table(result, (evaluate(rows, examined, a.previous, lane) or [None])[0] if a.previous else None)
         for update in meta.get("updated", []):
             print(f"again\t{update['at']}\t{' '.join(update['scripts'])}")
+        for record in map(json.loads, (RUNS / a.label / lane / "results.jsonl").open()):
+            if repeated := record.get("repeated"):
+                times = "; ".join(f"{before or '-'} -> {after or '-'}" for before, after in (r["fseventsd"] for r in [*repeated, record]))
+                print(f"events\t{record['script']}\trepeated {len(repeated)} times\t{times}")
         print(*(f"problem\t{p}" for p in problems), sep="\n", end="\n" if problems else "")
         bad |= bool(problems) or any(cls in ("different", "unsupported", "not-run") for _, cls in result.values())
         for (script, n, name), (_, cls) in sorted(result.items()):

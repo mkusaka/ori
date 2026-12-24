@@ -2,3 +2,9 @@ git gc -q
 git commit -q --allow-empty -m two
 git update-ref refs/heads/x HEAD
 trap '' XFSZ; ulimit -f 0; git hook run pre-commit
+git hook run --allow-unknown-hook-name show
+cd ..; git receive-pack --stateless-rpc bare <push 2>/dev/null
+git hook run pre-commit -- /tmp/.git_signing_key_tmp$(../name 6)
+git hook run pre-commit -- .git/.gitsendemail.header.$(../name 6)
+git hook run pre-commit -- .git/sharedindex_$(../name 6)
+git format-patch -o ../$(../name 10) -1 >/dev/null; rm -r ../??????????; : $!

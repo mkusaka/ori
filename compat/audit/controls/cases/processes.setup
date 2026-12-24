@@ -4,3 +4,19 @@ git config maintenance.auto false
 git config core.fsync all
 for n in a b; do git config hook.$n.command "true $n"; git config hook.$n.event pre-commit; done
 echo 1 >file; git add .; git commit -q --no-verify -m one; git pack-refs --all
+mkdir .git/hooks; printf '#!/bin/sh\necho "$GIT_TRACE2_PARENT_SID"\n' >.git/hooks/show; chmod +x .git/hooks/show
+# name <length>: a random one
+cat >../name <<'X'
+#!/usr/bin/perl
+my @c = ('a' .. 'z', 'A' .. 'Z', 0 .. 9);
+print map { $c[rand @c] } 1 .. $ARGV[0];
+X
+# What a push with a certificate sends.
+git init -q --bare --template= ../bare; git -C ../bare config receive.certNonceSeed seed
+mkdir ../bare/hooks; printf '#!/bin/sh\n' >../bare/hooks/pre-receive; chmod +x ../name ../bare/hooks/pre-receive
+p () { printf '%04x%s\n' $((${#1} + 5)) "$1"; }
+{
+	printf '002epush-cert\0report-status object-format=sha1'
+	for l in 'certificate version 0.1' 'pusher c@d 1112911993 -0700' 'pushee x' '' "$(printf %040d 0) $(git rev-parse HEAD) refs/heads/new" '-----BEGIN SSH SIGNATURE-----' x '-----END SSH SIGNATURE-----'; do p "$l"; done
+	p push-cert-end; printf 0000; git rev-parse HEAD | git pack-objects -q --revs --stdout
+} >../push

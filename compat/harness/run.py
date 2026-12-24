@@ -8,6 +8,11 @@ one JSON record per script are kept under .work/runs/<label>/<lane>/.
 ori writes a line "##unported <message>" to the TAP output when it ends because
 something is not ported (or panics). The test it belongs to gets these messages
 in the field "unported", whatever its result: it may have expected a failure.
+
+The record has the start times of fseventsd before and after the script ("fseventsd"). If a script of
+../events.tsv fails and fseventsd started meanwhile, it runs again, alone, by the rule in ../events.py; "repeated" has the
+records of the runs before the last one, whose TAP output is in tap/<script>.<n>.tap, and "events_lost" says that
+each of them met a new start.
 """
 import argparse, concurrent.futures as cf, fnmatch, hashlib, json, os, platform
 import re, shutil, signal, subprocess, sys, tempfile, time
@@ -16,6 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "compat"))
 sys.dont_write_bytecode = True
+import events
 from exhaustion import Recorder
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
 UP = WORK / "upstream"
@@ -131,6 +137,29 @@ def run_one(script, impl_dir, lane, out, tmp, ports, timeout, verbose, trace=Fal
             "tests": tests, **({"unported": unported} if unported else {}), **({"subject": parse_subject(text)} if trace else {})}
 
 
+def failed(record):
+    """Whether there is anything but passed, skipped and known breakages."""
+    ended = record["skip_all"] is not None or record["plan"] == len(record["tests"])
+    return bool(record["exit"] or record["timeout"] or record["bail"] or record.get("unported") or not ended
+                or any(t["status"] == "fail" or t.get("unported") for t in record["tests"]))
+
+
+def run_script(script, impl_dir, lane, out, *args):
+    """What run_one() gives, again if the script met a new start of fseventsd."""
+    tap, count = out / "tap" / f"{script[:-3]}.tap", 0
+
+    def once():
+        nonlocal count
+        if count:
+            tap.rename(tap.with_suffix(f".{count}.tap"))
+        count += 1
+        return run_one(script, impl_dir, lane, out, *args)
+
+    runs, lost = events.attempts(once, script in events.watching("script"), failed)
+    records = [{**record, "fseventsd": times} for record, times in runs]
+    return {**records[-1], **({"repeated": records[:-1]} if records[1:] else {}), **({"events_lost": True} if lost else {})}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--impl", choices=["upstream", "ori"], required=True)
@@ -195,7 +224,8 @@ def main():
             sys.exit("--update: the records are those of another binary")
         meta = {**old_meta, "updated": [*old_meta.get("updated", []), {"at": meta["started"], "scripts": scripts}]}
         for s in scripts:
-            (out / "tap" / (s[:-3] + ".tap")).unlink(missing_ok=True)
+            for old in (out / "tap").glob(f"{s[:-3]}*.tap"):
+                old.unlink()
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
     # Start historically slow scripts first so they do not dominate the tail.
     prev = WORK / "runs" / "upstream" / a.lane / "timing.json"
@@ -205,7 +235,7 @@ def main():
     totals = {}
     timing = {s: r["seconds"] for s, r in records.items()}
     with Recorder(out / "processes"), open(out / "results.jsonl.new", "w") as fh, cf.ThreadPoolExecutor(a.jobs) as ex:
-        futs = [ex.submit(run_one, s, impl, a.lane, out, tmp, ports, a.timeout, a.verbose, a.trace_subject) for s in scripts]
+        futs = [ex.submit(run_script, s, impl, a.lane, out, tmp, ports, a.timeout, a.verbose, a.trace_subject) for s in scripts]
         for i, f in enumerate(cf.as_completed(futs), 1):
             r = f.result()
             records.pop(r["script"], None)
@@ -213,6 +243,8 @@ def main():
             timing[r["script"]] = r["seconds"]
             for t in r["tests"]:
                 totals[t["status"]] = totals.get(t["status"], 0) + 1
+            if "repeated" in r:
+                print(f"[{i}/{len(scripts)}] {r['script']}: {events.LOST if r.get('events_lost') else 'again'}, runs: {len(r['repeated']) + 1}", flush=True)
             nf = sum(t["status"] == "fail" for t in r["tests"])
             if nf or r["timeout"] or (r["exit"] and not nf):
                 print(f"[{i}/{len(scripts)}] {r['script']}: {nf} failed of {len(r['tests'])}"

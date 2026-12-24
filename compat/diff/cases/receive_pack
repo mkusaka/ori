@@ -19,7 +19,7 @@ git -C srv config receive.hideRefs refs/hidden; git receive-pack --advertise-ref
 git -C srv config transfer.hideRefs refs/heads; git -C srv config --add transfer.hideRefs '!refs/heads/side'; git receive-pack --advertise-refs srv
 git -C srv config receive.advertiseAtomic false; git -C srv config receive.advertisePushOptions true; git -C srv config repack.useDeltaBaseOffset false; git receive-pack --advertise-refs srv
 git -C srv config transfer.advertiseSID true; git receive-pack --advertise-refs srv | tr '\0' ' ' | sed 's/session-id=[^ ]*/sid/'
-git -C srv config receive.certNonceSeed seed; git receive-pack --advertise-refs srv | tr '\0' ' ' | sed 's/push-cert=[^ ]*/cert/'
+. ./lib; git -C srv config receive.certNonceSeed seed; git receive-pack --advertise-refs srv | tr '\0' ' ' | nonce_of srv
 echo "$PWD/cli/.git/objects" >srv/.git/objects/info/alternates; git receive-pack --advertise-refs srv
 echo "$PWD/cli/.git/objects" >srv/.git/objects/info/alternates; git -C srv config core.alternateRefsPrefixes refs/tags; git receive-pack --advertise-refs srv
 git -C srv config receive.unpackLimit x; git receive-pack --advertise-refs srv
@@ -189,7 +189,8 @@ printf '[receive "fsck"]\n\tmissingEmail\n' >>srv/.git/config; git receive-pack 
 . ./lib; echo 'env | grep ^GIT_PUSH_CERT | grep -v NONCE= | sort; git cat-file blob $GIT_PUSH_CERT' | hook bare pre-receive; cert "$(up heads/main main new)"; cat bare/out
 . ./lib; git -C bare config receive.certNonceSeed seed; git -C bare config gpg.format ssh; git -C bare config gpg.ssh.allowedSignersFile "$PWD/signers"; echo 'env | grep ^GIT_PUSH_CERT | grep -v NONCE= | sort; git cat-file blob $GIT_PUSH_CERT' | hook bare pre-receive; cert "$(up heads/main main new)"
 . ./lib; git -C bare config receive.certNonceSeed seed; git -C bare config receive.certNonceSlop 10; nonce=1-abc cert "$(up heads/main main new)"
-# The nonce, and one that another server gave out five seconds ago
-. ./lib; git -C bare config receive.certNonceSeed seed; for slop in 0 1000; do git -C bare config receive.certNonceSlop $slop; echo 'env | grep ^GIT_PUSH_CERT_NONCE_STATUS; exit 1' | hook bare pre-receive; nonce=$(perl -MDigest::SHA=hmac_sha1_hex,hmac_sha256_hex -e '$t = time - 5; $h = $ARGV[0] eq "sha1" ? \&hmac_sha1_hex : \&hmac_sha256_hex; print "$t-", $h->("seed", "bare:$t")' $algo) cert "$(up heads/main main new)"; done; rm cert cert.sig
+# The nonce, and one that another server gave out five seconds ago. The time is in the certificate and so in the
+# name of its object, which the hook checks instead of the trace.
+. ./lib; git -C bare config receive.certNonceSeed seed; for slop in 0 1000; do git -C bare config receive.certNonceSlop $slop; echo 'env | grep -E "^GIT_PUSH_CERT_(NONCE_STATUS|STATUS|SIGNER|KEY)" | sort; test "$(GIT_TRACE2_EVENT=0 git cat-file blob $GIT_PUSH_CERT | git hash-object --stdin)" = $GIT_PUSH_CERT && echo "right name"; exit 1' | hook bare pre-receive; GIT_TRACE=0 nonce=$(perl -MDigest::SHA=hmac_sha1_hex,hmac_sha256_hex -e '$t = time - 5; $h = $ARGV[0] eq "sha1" ? \&hmac_sha1_hex : \&hmac_sha256_hex; print "$t-", $h->("seed", "bare:$t")' $algo) cert "$(up heads/main main new)"; done; rm cert cert.sig
 git -C srv config receive.certNonceSeed seed; git receive-pack --advertise-refs srv | perl -MDigest::SHA=hmac_sha1_hex,hmac_sha256_hex -0777 -ne '/push-cert=(\d+)-(\w+)/; print $2 eq (length $2 == 40 ? hmac_sha1_hex("seed", "srv:$1") : hmac_sha256_hex("seed", "srv:$1")) ? "as in C\n" : "other\n"'
-. ./lib; git -C bare config receive.certNonceSeed seed; opt=; cert "$(up heads/main main new)" | tr '\0' ' ' | sed 's/push-cert=[^ ]*/cert/'
+. ./lib; git -C bare config receive.certNonceSeed seed; opt=; cert "$(up heads/main main new)" | tr '\0' ' ' | nonce_of bare
