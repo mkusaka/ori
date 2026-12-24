@@ -859,6 +859,14 @@ def texts(_):
             ("/r/.git/.gitsendemail.header.a1B2_c", "/r/.git/.gitsendemail.header.zzzzzz", ["/r/.git/.gitsendemail.msg.zzzzzz", "/r/.git/.gitsendemail.header.zzzzzzz", "/r/.git/.gitsendemail.header.zzzzzz.x"]):
         a, b, *rest = map(compare.argument, (first, second, *others))
         check(f"takes only the random part of the names of git send-email for random: {first}", a == b and a not in rest, str((a, b, rest)))
+    ed, ec = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI", "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABB"
+    for key, size, end in (ed, 43, " a key"), (ec, 87, "= a key"):
+        x, y, *rest = map(compare.argument, (f"-S{key}{'x' * size}{end}", f"-S{key}{'/' * size}{end}", f"-S{key}{'y' * size}{end}s", f"-S{key}{'y' * (size - 1)}{end}",
+                                             f"-S{key[:-1]}A{'y' * size}{end}", f"-S{key.replace('ed', 'ex').replace('256', '384')}{'y' * size}{end}", f"-s{key}{'y' * size}{end}"))
+        check(f"takes only the part of an SSH key that ssh-keygen makes for random: {key.split()[0]}", x == y and x not in rest and len({*rest}) == 5, str((x, y, rest)))
+    x, y, *rest = (compare.readable(data, is_file) for data, is_file in ((ssh_signature(1), True), (ssh_signature(2), True), (ssh_signature(1), False), (ssh_signature(2) + b"\0", True),
+                   *((ssh_signature(2, **other), True) for other in ({"name": b"file"}, {"algorithm": b"sha256"}, {"kind": b"ssh-rsa"}, {"size": 65}))))
+    check("shows of a file with one binary SSH signature all but the numbers", x == y and x not in rest and len({*rest}) == 6, str((x, y, rest)))
     left, line, other = "r/.git/objects/bundles/tmp_uri_{}", "file 1 644 links 1", "file 2 644 links 1"
 
     def run(*states):
@@ -1084,6 +1092,11 @@ def pgp(number, kind=0, key=b"\1" * 20, algorithm=17, hashed_with=8, extra=b""):
     return [compare.ARMOUR[0], "", *(text(packet)[i:i + 64] for i in range(0, len(text(packet)), 64)), "=" + text(compare.checksum(packet)), compare.ARMOUR[1]]
 
 
+def ssh_signature(number, name=b"git", algorithm=b"sha512", kind=b"ssh-ed25519", size=64):
+    string = lambda v: struct.pack(">I", len(v)) + v
+    return b"SSHSIG\0\0\0\1" + b"".join(map(string, (string(kind) + string(bytes([number]) * 32), name, b"", algorithm, string(kind) + string(bytes([number + 5]) * size))))
+
+
 def answer(body, *chunks, length=None, status="200 OK", end=True, more=""):
     """The lines of an answer in a trace of curl: in chunks of these sizes, or with its length."""
     header = lambda text: [f"<= Recv header, {len(text) + 2:010} bytes (0x{len(text) + 2:08x})", f"<= Recv header: {text}"]
@@ -1155,10 +1168,10 @@ def rules(_):
     tag = lambda *signature, payload="message": ["object " + H, "type commit", "", payload, *signature]
     one, two = pgp(1), pgp(2)
     get = '127.0.0.1 - - <> "GET /smart_namespace/repo.git/objects/{} HTTP/1.1" {} {}'.format
+    ipc = lambda names: ["file 644 links 1", *(f"sent:{c}{n:0>8} rcvd:{c}{n:0>8}" for c, n in names.split()), "client (good 4)"]
     asks = [get("aa/1", 200, 10), get("bb/2", 200, 20)]
-    def ssh(number, prefix, first, name=b"git", algorithm=b"sha512", kind=b"ssh-ed25519", size=64):
-        string = lambda v: struct.pack(">I", len(v)) + v
-        data = base64.b64encode(b"SSHSIG\0\0\0\1" + b"".join(map(string, (string(kind) + string(bytes([number]) * 32), name, b"", algorithm, string(kind) + string(bytes([number + 5]) * size))))).decode()
+    def ssh(number, prefix, first, **other):
+        data = base64.b64encode(ssh_signature(number, **other)).decode()
         return [first + compare.SSH_ARMOUR[0], *(prefix + data[i:i + 70] for i in range(0, len(data), 70)), prefix + compare.SSH_ARMOUR[1]]
     offset = "incorrect object offset for oid[{}] = {}: 70{} != {}".format
     marked = [("1b76360d2432b69f970d2ce5cd6f0772e85f8f22", "name  with 'sq' and $x", 46), ("351f4ba825db77a6a48f03bd3652b8660539c8d9", "test.i", 100)]
@@ -1263,7 +1276,8 @@ def rules(_):
             (["x", *ssh(2, prefix, first, size=65)],), (["x", *ssh(2, prefix, first, kind=b"ssh-rsa")],), (["x"],), other, ("where", "x")])
           for script, kind, where, prefix, first, other in (
               ("t6200-x:8", "state", "actual", "# ", "# ", ("t6200-x:7",)), ("t6200-x:9", "stdout", "git fmt-merge-msg", "# ", "# ", ("t6200-x:30",)), ("t9305-x", "state", "output", "", "", ("t9306-x",)),
-              ("t9305-x", "stdin", "git -C new fast-import --quiet --signed-commits=strip", "", "", ("t9306-x",)), ("t9350-x:37", "stdout", "git -C new cat-file commit refs/heads/ssh-signing", " ", "gpgsig ", ("t9350-x:36",)))),
+              ("t9305-x", "stdin", "git -C new fast-import --quiet --signed-commits=strip", "", "", ("t9306-x",)), ("t9350-x:37", "stdout", "git -C new cat-file commit refs/heads/ssh-signing", " ", "gpgsig ", ("t9350-x:36",)),
+              ("t7528-x:16", "state", "forged1", " ", "gpgsig ", ("t7528-x:18",)))),
         ("t6200-x:30", "stdout", "git fetch origin > sh -c x > git-upload-pack /t/.", ["1"], ["2"], [("t6200-x:29",), ("where", "git fetch origin"), ("where", "git fetch other > git-upload-pack /t/.")]),
         ("t6200-x:30", "stdin", "git fetch origin > git index-pack --stdin --fix-thin", ["1"], ["2"], [("t6200-x:29",), ("where", "git fetch origin > git unpack-objects")]),
         ("t6200-x:30", "layout", "remote/.git/objects/pack/pack-{b1a76387e0918d2a}.idx", ["idx b1a76387e0918d2a0df4c3142ccf4a7952b0005c 444 links 1 | " + H], ["idx b1a76387e0918d2a0df4c3142ccf4a7952b0005c 444 links 1 | " + G],
@@ -1292,6 +1306,7 @@ def rules(_):
          [(["A=2", "TEXTDOMAINDIR=/b/19fe/install/share/locale"],), (["A=1"],), (["A=1", "TEXTDOMAINDIR=/b/elsewhere/share/locale"],), (["A=1", "TEXTDOMAIN=/b/19fe/install/share/locale"],), ("t7005-x",), ("where", "x")]),
         ("t7422-x", "status", "git submodule status --recursive > git submodule--helper status --recursive --", ["None"], ["signal 13"],
          [(["0"],), (["signal 15"],), (["141"],), ("t7421-x",), ("where", "git submodule status --recursive"), ("where", "git submodule status > git submodule--helper status --")]),
+        ("t0052-x:8", "state", "actual", ipc("A1 A2 B1 B2"), ipc("B1 A1 B2 A2"), [(ipc("B2 A1 B1 A2"),), (ipc("A1 B1 A2"),), (ipc("A1 B1 A2 B3"),), ([*ipc("B1 A1 B2 A2")[:-1], "client (good 3)"],), ([*ipc("B1 A1 B2 A2"), "x"],), ("t0052-x:7",), ("where", "expect")]),
         ("t5551-x", "state", "httpd/access.log", asks, asks[::-1], [(asks[:1],), ([asks[0], get("bb/2", 404, 20)],), ([asks[0], get("bb/2", 200, 21)],), ([*asks, asks[0]],), ("t5550-x",)]),
         ("t5551-x", "state", "err", answer("abcdef", 6), answer("abcdef", 2, 4), [
             (answer("abcdeg", 2, 4),), (answer("abcde", 5),), (answer("abcdef", 2, 4, status="404 Not Found"),), (answer("abcdef", 2, 4)[:-3],),
@@ -1335,6 +1350,15 @@ def classes(directory):
     ]:
         found = classified(**runs)
         check(f"finds marks beside what a rule explains: {runs}", found == wanted, str(found))
+    # Contents that have other names of objects in them are only in memory
+    out = Path(directory) / "renamed/lane/script"
+    store, name = snapshot.Store(out.parents[1] / "contents"), "ab" * 20
+    for side in "upstream", "ori":
+        classified(out, **{side: {"tag": f"file {store.put(f'{side} object {name}'.encode())} 644"}})
+        path = out / side / "states.jsonl"
+        path.write_text("".join(json.dumps([*row[:4], {name: "cd" * 20}]) + "\n" for row in map(json.loads, path.read_text().splitlines())))
+    shown = compare.described(out, everything=True)
+    check("shows contents with other names of objects", all(f"{side} object {'cd' * 20}" in shown for side in ("upstream", "ori")), shown)
     # Further runs of upstream alone: one of them must have the whole form of ori.
     x, y, z = ({"file": f"{n}\n", "other": f"{n}{n}\n"} for n in "xyz")
     for number, (wanted, further) in enumerate([
@@ -1345,6 +1369,14 @@ def classes(directory):
             classified(out.parents[2] / "upstream-more/lane/script", **{f"{n:03}": form})
         found = classified(out, upstream=x, ori=y)
         check(f"accepts only a form of the whole test that upstream gave: {further}", found == wanted, str(found))
+    stores = [snapshot.Store(out.parents[i] / "more-text" / name) for i, name in ((3, "label/contents"), (3, "upstream-more/contents"))]
+    whole, divided, different = (*(f"file {[store.put(data) for store in stores][0]} 644 links 1" for data in (b"0007\x02ab0000", b"0006\x02a0006\x02b0000", b"0007\x02ac0000")),)
+    out = out.parents[3] / "more-text/label/lane/script"
+    for n, third in enumerate([different, divided]):
+        classified(out.parents[2] / "upstream-more/lane/script", **{f"{n:03}": {**y, "third": third}})
+        found = classified(out, upstream={**x, "third": whole}, ori={**y, "third": whole}) if not n else [d[-1] for d in compare.differences(out)]
+        check(f"counts another division of the same packets as no difference of a further run: {third}", found == [["", ""], ["seen"] * 2][n], str(found))
+    out = Path(directory) / "more6/label/lane/script"
     (out.parents[2] / "upstream-more/build.json").write_text('{"upstream": "another"}')
     check("does not take the runs of another upstream", [d[-1] for d in compare.differences(out)] == [""] * 2)
     # A rule for objects that are there instead of others
