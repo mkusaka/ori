@@ -30,7 +30,6 @@ crates/gitcore/src/builtin/gc.rs	cmd_gc	block	dup2	both descriptors are only num
 crates/gitcore/src/builtin/help.rs	execlp	block	execvp	NUL-terminated strings in a null-terminated array.	U09
 crates/gitcore/src/builtin/index_pack.rs	unsafe impl Send for Checks	impl	-	this is only shared as `Mutex<Checks>`. The threads use the repository and its objects exclusively while they hold that mutex, and the main thread, which has access without it, waits for them in the meantime.	U15
 crates/gitcore/src/builtin/index_pack.rs	parse_pack_objects	block	lseek	a plain system call.	U11
-crates/gitcore/src/builtin/log/format_patch.rs	gen_message_id	block	time	time() accepts a null pointer.	U11
 crates/gitcore/src/builtin/mailsplit.rs	split_stream	block	isatty	isatty only inspects the descriptor.	U11
 crates/gitcore/src/builtin/merge_file.rs	discard_stderr	block	dup2	a system call on descriptors, without memory involved.	U11
 crates/gitcore/src/builtin/merge_index.rs	cmd_merge_index	block	signal	sets the default action, no handler is involved.	U05
@@ -107,13 +106,11 @@ crates/gitcore/src/daemon.rs	child_handler	block	sleep	takes no pointers.	U11
 crates/gitcore/src/daemon.rs	accept	block	accept,zeroed	zero is valid for the structure, whose size is passed.	U10
 crates/gitcore/src/daemon.rs	drop_privileges	block	initgroups,setgid,setuid	the name is NUL-terminated.	U09
 crates/gitcore/src/daemon.rs	prepare_credentials	block	as_ref,from_ptr,getgrnam,getpwnam	the names are NUL-terminated, and the static results are copied before the next call.	U10
-crates/gitcore/src/daemon.rs	parse_port	block	strtoul	the string is NUL-terminated, and the end is within it.	U09
 crates/gitcore/src/daemon.rs	cmd_main	block	openlog	the identification is static, as openlog() keeps it.	U09
 crates/gitcore/src/daemon.rs	cmd_main	block	dup2	takes no pointers.	U11
 crates/gitcore/src/date.rs	gmtime	block	gmtime_r	both pointers are valid for the duration of the call.	U10
 crates/gitcore/src/date.rs	localtime	block	localtime_r	both pointers are valid for the duration of the call.	U10
 crates/gitcore/src/date.rs	mktime	block	mktime	the pointer is valid; mktime ignores `tm_zone` on input.	U10
-crates/gitcore/src/date.rs	time_now	block	time	a null argument is allowed.	U11
 crates/gitcore/src/date.rs	parse_date_format	block	isatty	isatty only inspects the descriptor.	U11
 crates/gitcore/src/diagnose.rs	get_disk_info	block	statvfs,zeroed	all zeros is a valid value, which the call fills; the path ends in a NUL.	U10
 crates/gitcore/src/diagnose.rs	create_diagnostics_archive	block	dup2	takes no pointers.	U11
@@ -290,7 +287,7 @@ crates/gitcore/src/simple_ipc.rs	accept_connection	block	accept	the address of t
 crates/gitcore/src/simple_ipc.rs	stop_async	block	write	writes one byte from a constant.	U08
 crates/gitcore/src/simple_ipc.rs	thread_block_sigpipe	block	pthread_sigmask,sigaddset,sigemptyset,zeroed	the set is initialized by sigemptyset() before it is used.	U10
 crates/gitcore/src/simple_ipc.rs	init_async	block	socketpair	writes two descriptors.	U10
-crates/gitcore/src/stdio.rs	rewind	block	lseek	lseek has no memory effects.	U11
+crates/gitcore/src/stdio.rs	seek	block	lseek	lseek has no memory effects.	U11
 crates/gitcore/src/stdio.rs	allocate	block	isatty	isatty only inspects the descriptor.	U11
 crates/gitcore/src/stdio.rs	close_shared	block	close	the stream owned this descriptor and forgets it here.	U11
 crates/gitcore/src/stdio.rs	exit	block	_exit	plain process termination; all Rust-side cleanup is done.	U11
@@ -312,17 +309,21 @@ crates/gitcore/src/terminal.rs	stop_here	block	raise	raise is async-signal-safe.
 crates/gitcore/src/terminal.rs	restore_term_on_signal	block	raise	raise is async-signal-safe.	U05
 crates/gitcore/src/terminal.rs	restore_terminal_on_suspend	block	tcgetattr	tcgetattr only writes to `t`.	U10
 crates/gitcore/src/terminal.rs	reset_job_signals	block	signal	restores the default disposition.	U05
-crates/gitcore/src/terminal.rs	save_term	block	open	plain open() of a literal path.	U09
 crates/gitcore/src/terminal.rs	save_term	block	tcgetattr	tcgetattr writes to memory that nobody else accesses now.	U10
 crates/gitcore/src/terminal.rs	disable_bits	block	-	save_term() initialised it.	U15
 crates/gitcore/src/terminal.rs	getchar_with_timeout	block	FD_SET,FD_ZERO,select,zeroed	the sets and the time are local and initialised.	U08
-crates/gitcore/src/terminal.rs	open_tty	block	open	plain open() of a literal path.	U09
 crates/gitcore/src/thread_utils.rs	online_cpus	block	sysctl	`count` is valid for `len` bytes and `mib` has two entries.	U10
 crates/gitcore/src/thread_utils.rs	online_cpus	block	sysconf	a plain query.	U11
 crates/gitcore/src/trace.rs	local_tm	block	localtime_r,zeroed	localtime_r fills the zeroed struct, which is a valid tm.	U10
 crates/gitcore/src/trace.rs	highres_nanos	block	clock_gettime	`ts` is valid for writes.	U10
+crates/gitcore/src/trace2/tr2_dst.rs	try_uds_connect	block	zeroed	all zeros is a valid address of an unspecified family.	U10
+crates/gitcore/src/trace2/tr2_dst.rs	try_uds_connect	block	socket	takes no pointers.	U11
+crates/gitcore/src/trace2/tr2_dst.rs	try_uds_connect	block	connect	the address has the given length and lives during the call.	U10
 crates/gitcore/src/trace2/tr2_dst.rs	write_line	block	write	`line` is valid for its length.	U08
 crates/gitcore/src/trace2/tr2_tbuf.rs	utc	block	gmtime_r,zeroed	gmtime_r fills in the struct, which is valid when zeroed.	U10
+crates/gitcore/src/transport.rs	append	block	-	entries are leaked boxes, and shared once they are here.	U05
+crates/gitcore/src/transport.rs	held_pack_lockfiles	block	as_ref	entries are leaked boxes.	U05
+crates/gitcore/src/transport.rs	unlock_packs_in_signal_handler	block	unlink	unlink() is async-signal-safe, and the names are never freed.	U05
 crates/gitcore/src/transport.rs	stderr_is_tty	block	isatty	isatty only inspects the descriptor.	U11
 crates/gitcore/src/transport_helper.rs	xdup	block	dup	duplicates a descriptor.	U11
 crates/gitcore/src/transport_helper.rs	dup_helper_output	block	dup	duplicates a descriptor.	U11
@@ -345,12 +346,13 @@ crates/gitcore/src/version.rs	get_uname_info	block	zeroed	an all-zero utsname is
 crates/gitcore/src/version.rs	get_uname_info	block	uname	`info` is valid for writes.	U10
 crates/gitcore/src/wrapper.rs	setenv	block	setenv	valid C strings; Git changes its environment before threading.	U12
 crates/gitcore/src/wrapper.rs	unsetenv	block	unsetenv	as for `setenv`.	U12
-crates/gitcore/src/wrapper.rs	open	block	open	valid C string; mode is passed with its promoted type.	U09
+crates/gitcore/src/wrapper.rs	open_once	block	open	valid C string; mode is passed with its promoted type.	U09
 crates/gitcore/src/wrapper.rs	close	block	close	closing a descriptor number has no memory effects.	U11
 crates/gitcore/src/wrapper.rs	handle_nonblock	block	poll	one valid pollfd; errors surface in the retried operation.	U08
 crates/gitcore/src/wrapper.rs	xread	block	read	`len` is within `buf`.	U08
 crates/gitcore/src/wrapper.rs	xwrite	block	write	`len` is within `buf`.	U08
 crates/gitcore/src/wrapper.rs	xpread	block	pread	`len` is within `buf`.	U08
+crates/gitcore/src/wrapper.rs	xwritev	block	writev	an IoSlice is an iovec on Unix, and the buffers outlive the call.	U08
 crates/gitcore/src/wrapper.rs	csprng_bytes	block	getentropy	the chunk is valid for writes of its own length.	U08
 crates/gitcore/src/wrapper.rs	unsafe impl GlobalAlloc for Xmalloc	impl	alloc,dealloc	passes everything on to the allocator of the system.	U15
 crates/gitcore/src/wrapper.rs	alloc	fn	alloc	passes everything on to the allocator of the system.	U15

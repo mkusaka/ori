@@ -1450,6 +1450,7 @@ impl State {
             let Some(parent) = get_merge_parent(&m) else { die!("Corrupt MERGE_HEAD file ({})", b(&m)) };
             parents.push(parent);
         }
+        drop(fp);
         let mut allow_fast_forward = true;
         if stat(git_path_merge_mode(r)).is_some() {
             let mut sb = Vec::new();

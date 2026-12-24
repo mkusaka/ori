@@ -4,8 +4,8 @@ builtin/clone.c	remove_junk_on_signal	sigchain_pop, raise	builtin/clone.rs	junk:
 builtin/clone.c	cmd_clone	atexit, sigchain_push_common	builtin/clone.rs	cmd_clone	same
 builtin/credential-cache--daemon.c	cmd_credential_cache_daemon	signal SIGHUP, ignored	builtin/credential_cache_daemon.rs	cmd_credential_cache_daemon	same
 builtin/fast-import.c	set_checkpoint_signal	sigaction SIGUSR1, SA_RESTART	builtin/fast_import.rs	set_checkpoint_signal	same
-builtin/fetch.c	unlock_pack_on_signal	sigchain_pop, raise	tempfile.rs	remove_tempfiles_on_signal	other place: the .keep files are registered as temporary files, whose handler removes them
-builtin/fetch.c	fetch_one	atexit, sigchain_push_common for unlock_pack	tempfile.rs	activate	other place, as above
+builtin/fetch.c	unlock_pack_on_signal	sigchain_pop, raise	builtin/fetch.rs	unlock_pack_on_signal	same; the names are in a list that the handler can walk at any time (transport.rs)
+builtin/fetch.c	fetch_one	atexit, sigchain_push_common for unlock_pack	builtin/fetch.rs	fetch_one	same
 builtin/fetch.c	fetch_one	push and pop SIGPIPE, ignored, around do_fetch()	builtin/fetch.rs	fetch_one	same
 builtin/gc.c	cmd_gc	atexit	builtin/gc.rs	cmd_gc	same
 builtin/merge-index.c	cmd_merge_index	signal SIGCHLD, default	builtin/merge_index.rs	cmd_merge_index	same

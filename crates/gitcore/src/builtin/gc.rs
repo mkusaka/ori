@@ -322,14 +322,16 @@ fn lock_repo_for_gc(r: &'static Repository, pidfile: &mut Option<Tempfile>, forc
         // problem. --force can be used in manual gc
         // after the user verifies that no gc is
         // running.
-        if let Some(fp) = fopen_read(&pidfile_path)
-            && fstat(fp.fd()).is_some_and(|st| time_now() - st.st_mtime <= 12 * 3600)
-            && strbuf::read(&mut contents, fp.fd(), 0) >= 0
+        let fp = fopen_read(&pidfile_path);
+        if let Some(open) = &fp
+            && fstat(open.fd()).is_some_and(|st| time_now() - st.st_mtime <= 12 * 3600)
+            && strbuf::read(&mut contents, open.fd(), 0) >= 0
             && let Some((pid, locking_host)) = scan_pidfile(&contents)
             // be gentle to concurrent "gc" on remote hosts
             // SAFETY: signal 0 only checks for the process.
             && (locking_host != my_host || unsafe { libc::kill(pid as i32, 0) } == 0 || errno() == libc::EPERM)
         {
+            drop(fp);
             lock.rollback();
             return Some((locking_host, pid));
         }

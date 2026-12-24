@@ -45,7 +45,7 @@ use crate::run_command::{
     ChildProcess, ParallelTasks, RunProcessParallelOpts, run_auto_maintenance, run_command, run_processes_parallel,
 };
 use crate::shallow::is_repository_shallow;
-use crate::stdio::{Stream, exit, stderr, stdin};
+use crate::stdio::{Stream, atexit, exit, stderr, stdin};
 use crate::string_list::StringList;
 use crate::submodule::{FetchSubmodulesOpts, SubmoduleRecurseMode, check_for_new_submodule_commits, fetch_submodules};
 use crate::submodule_config::{
@@ -1722,6 +1722,8 @@ impl Fetch {
             transport.server_options = Some(self.server_options.borrow().clone());
         }
 
+        sigchain::push_common(unlock_pack_on_signal);
+        atexit(unlock_packs_at_exit);
         sigchain::push_ignore(libc::SIGPIPE);
         let exit_code = self.do_fetch(&mut transport, &mut rs, updated_tips);
         sigchain::pop(libc::SIGPIPE);
@@ -1767,6 +1769,11 @@ impl Fetch {
         commit_graph_write(repo, repo.objects().source().base().path(), &opts);
         trace2::region_leave("fetch", "write-commit-graph", Some(repo));
     }
+}
+
+extern "C" fn unlock_pack_on_signal(signo: i32) {
+    unlock_packs_in_signal_handler();
+    sigchain::pop_and_raise(signo);
 }
 
 /// `struct parallel_fetch_state`
