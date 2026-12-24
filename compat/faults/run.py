@@ -7,8 +7,8 @@ usage: run.py --all PREFIX --results DIR [--share K/N] [--hash ALGORITHM] [--eve
        run.py --parallel [--seconds N]
        run.py --children [--jobs N] [-v] [cases...]
 
-Every scenario is one command in a prepared repository. interpose.c numbers the
-steps of the command and its children: each creation, renaming, linking,
+Every scenario is one command in a prepared repository. interpose.c (supervise.c
+on Linux) numbers the steps of the command and its children: each creation, renaming, linking,
 truncation, writing, syncing and removal of a file in a directory "*.git".
 
 1. The steps of both implementations are compared, without random names and
@@ -63,6 +63,10 @@ import argparse, collections, concurrent.futures as cf, hashlib, json, os, pty, 
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+MACOS = sys.platform == "darwin"
+# What sees the steps, and how files are copied without their content where the file system can do that.
+OBSERVER = "interpose.c" if MACOS else "supervise.c"
+CLONE, CLONE_TREE = (["cp", "-c"], ["cp", "-Rpc"]) if MACOS else (["cp", "--reflink=auto"], ["cp", "-Rp", "--reflink=auto"])
 WORK = Path(os.environ.get("ORI_WORK", HERE.parents[1] / ".work"))
 ENV = {
     "LC_ALL": "C", "TZ": "UTC", "GIT_CONFIG_NOSYSTEM": "1", "GIT_PAGER": "cat", "GIT_EDITOR": ":",
@@ -377,12 +381,12 @@ class Implementation:
             info = file.stat()
             first = copies.setdefault((info.st_dev, info.st_ino), program)
             if first == program:
-                subprocess.run(["cp", "-c", file.resolve(), self.dir / program], check=True)
+                subprocess.run([*CLONE, file.resolve(), self.dir / program], check=True)
                 self.digests[program] = hashlib.sha256((self.dir / program).read_bytes()).hexdigest()
             else:
                 os.link(self.dir / first, self.dir / program)
                 self.digests[program] = self.digests[first]
-        for program in SCRIPTS if name == "upstream" else ():
+        for program in SCRIPTS if name == "upstream" and MACOS else ():
             # The system's shell drops the variable of the library.
             script = self.dir / program
             first, rest = script.read_text().split("\n", 1)
@@ -391,7 +395,8 @@ class Implementation:
             (self.dir / program).unlink(missing_ok=True)
         for program in ("receive-pack", "upload-pack"):
             wrapper = self.dir / f"git-{program}"
-            wrapper.write_text(f'#!/bin/sh\nDYLD_INSERT_LIBRARIES=$FAULT_LIBRARY exec "{self.dir}/git" {program} "$@"\n')
+            load = "DYLD_INSERT_LIBRARIES=$FAULT_LIBRARY " if MACOS else ""
+            wrapper.write_text(f'#!/bin/sh\n{load}exec "{self.dir}/git" {program} "$@"\n')
             wrapper.chmod(0o755)
 
     def env(self, home, extra=()):
@@ -403,9 +408,12 @@ class Harness:
     def __init__(self, args):
         self.args = args
         self.tmp = Path(tempfile.mkdtemp(prefix="ori-faults-")).resolve()
-        self.library, self.control = self.tmp / "interpose.dylib", self.tmp / "control"
-        subprocess.run(["cc", "-O1", "-Wall", "-dynamiclib", "-o", self.library, HERE / "interpose.c"], check=True)
+        # On Linux a program that starts the command.
+        self.library, self.control = self.tmp / "observer", self.tmp / "control"
+        subprocess.run(["cc", "-O1", "-Wall", *(["-dynamiclib"] if MACOS else []), "-o", self.library, HERE / OBSERVER], check=True)
         subprocess.run(["cc", "-O1", "-Wall", "-o", self.control, HERE / "control.c"], check=True)
+        if not MACOS:
+            subprocess.run(["cc", "-O1", "-Wall", "-static", "-DRAW", "-o", self.tmp / "control-raw", HERE / "control.c"], check=True)
         upstream, ori = Path(args.upstream), Path(args.ori)
         self.upstream = Implementation("upstream", upstream, upstream, self.tmp, self.library)
         self.ori = Implementation("ori", ori / "bin", ori / "libexec/git-core", self.tmp, self.library)
@@ -415,7 +423,7 @@ class Harness:
 
     def open_results(self, directory):
         build = {
-            "harness": {f: hashlib.sha256((HERE / f).read_bytes()).hexdigest() for f in ("run.py", "interpose.c", "control.c")},
+            "harness": {f: hashlib.sha256((HERE / f).read_bytes()).hexdigest() for f in ("run.py", OBSERVER, "control.c")},
             "options": {k: v for k, v in vars(self.args).items() if k not in ("results", "ori", "upstream", "all", "jobs", "verbose") and not (k == "hash" and self.args.all)},
         }
         for impl in (self.upstream, self.ori):
@@ -518,7 +526,7 @@ class Harness:
         self.count += 1
         top = self.tmp / f"case-{self.count}"
         top.mkdir()
-        subprocess.run(["cp", "-Rpc", base, top / "repo"], check=True)
+        subprocess.run([*CLONE_TREE, base, top / "repo"], check=True)
         places = ("*.git/config", ".git", "gitdir", "modules/**/config")
         for file in {f for place in places for f in (top / "repo").rglob(place) if f.is_file()}:
             text = file.read_text()
@@ -532,11 +540,15 @@ class Harness:
         state, log = top / "state", top / "log"
         state.write_bytes(struct.pack("IIiI", 0, target, action, sticky))
         log.write_bytes(b"")
-        env = impl.env(top, {"FAULT_STATE": state, "FAULT_LOG": log, "FAULT_ROOT": repo, "FAULT_LIBRARY": self.library,
-                             "DYLD_INSERT_LIBRARIES": self.library, **self.editor})
+        env = impl.env(top, {"FAULT_STATE": state, "FAULT_LOG": log, "FAULT_ROOT": repo, **self.editor})
+        program = impl.dir / "git" if command[0] == "git" else command[0]
+        if MACOS:
+            env |= {"FAULT_LIBRARY": self.library, "DYLD_INSERT_LIBRARIES": self.library}
+        else:
+            env["FAULT_PROGRAM"], program = program, self.library
         env = {k: str(v) for k, v in env.items()}
         p = subprocess.Popen(command, cwd=repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             executable=str(impl.dir / "git") if command[0] == "git" else None, start_new_session=True)
+                             executable=str(program), start_new_session=True)
         try:
             out, err = p.communicate(stdin.encode(), 180)
             status = p.returncode
@@ -547,6 +559,8 @@ class Harness:
         steps = []
         for line in log.read_text().splitlines():
             number, _, op, *paths = line.split("\t")
+            if number == "error":
+                sys.exit(f"{command}: the steps cannot be observed: {line}")
             steps.append((int(number), op, *(stable(os.path.relpath(p, repo)) if p else "" for p in paths)))
         steps.sort()
         return status, (out + err).decode(errors="replace").replace(str(repo), "."), [s[1:] for s in steps]
@@ -798,6 +812,43 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
             if bool(found) != bool(expected):
                 failed = 1
                 print(f"control {mode}: {'not found' if expected else 'must have no finding'}")
+        return failed + self.observed()
+
+    def observed(self):
+        """Whether the observer sees each step once, also those of a program that no library can watch."""
+        failed = 0
+        base = self.prepare("control-observer", self.CONTROL, "files", ())
+        read = lambda name: (base / name).read_text().strip()
+
+        def run(program, mode, *fault):
+            repo = self.copy(base)
+            command = [str(program), mode, read("new.ref"), read("object-path"), ".git/refs/heads/main", read("old-pack")]
+            status, _, steps = self.run(repo, self.upstream, command, "", *fault)
+            shutil.rmtree(repo.parent)
+            return status, steps
+
+        def expect(title, got, expected):
+            nonlocal failed
+            if got != expected:
+                failed = 1
+                print(f"control {title}: {got}, expected {expected}")
+
+        object_path, ref = read("object-path"), ".git/refs/heads/main"
+        steps = [(op, *map(stable, paths), *[""] * (2 - len(paths))) for tmp, to in ((".git/objects/tmp_obj_control", object_path), (ref + ".lock", ref))
+                 for op, *paths in (("create", tmp), ("write", tmp), ("fsync", tmp), ("rename", tmp, to))]
+        expect("steps", run(self.control, "correct"), (0, steps))
+        # The signal comes before the step, which is then done, once.
+        for number in range(1, len(steps) + 1):
+            expect(f"signal at step {number}", run(self.control, "handler", number, signal.SIGTERM), (0, steps))
+            expect(f"death at step {number}", run(self.control, "correct", number, signal.SIGTERM), (-signal.SIGTERM, steps[:number]))
+        if not MACOS:
+            raw = self.tmp / "control-raw"
+            expect("steps of raw system calls", run(raw, "correct"), (0, steps))
+            for number in range(1, len(steps) + 1):
+                expect(f"raw: signal at step {number}", run(raw, "handler", number, signal.SIGTERM), (0, steps))
+                expect(f"raw: fault at step {number}", run(raw, "correct", number, -5), (1, steps[:number]))
+        shutil.rmtree(base)
+        print(f"control observer: {len(steps)} steps, {'FAILED' if failed else 'each seen once'}")
         return failed
 
     # Signals while a child runs.
