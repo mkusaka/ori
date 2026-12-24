@@ -753,6 +753,12 @@ def rules(_):
           ([*(line.replace("<0>/<1>", "<0>") for line in event), "{}", "{}"],), ("where", "trace"), ("t1091-x",)]),
         ("t1092-x", "state", "sparse-checkout/.git/index", ["tree . -1 -", deepest + "-1 -"], ["tree . -1 -", f"{deepest}1 aaff74984cccd156a469afa7d9ab10e4777beb24"],
          [([f"{deepest}-1 -"],), (["tree . -1 -", f"{deepest}1 {H}"],), (["tree . -1 -"],), (["tree . 1 " + H, deepest + "-1 -"],), ("where", "full-checkout/.git/index")]),
+        *((script, "stdout", command, [f"/a/upstream-install/{path}"], [f"/b/programs/ori/{path}"],
+           [([f"/b/programs/ori/{path}x"],), ([f"/b/elsewhere/{path}"],), ([],), ([f"/b/programs/ori/{path}", "x"],), ("where", "git version")])
+          for script, command, path in (("t0001-x", "git --exec-path", "libexec/git-core"), ("t0001-x", "git var GIT_ATTR_SYSTEM", "etc/gitattributes"),
+                                        ("t0001-x", "git --man-path", "share/man"))),
+        ("t0021-x", "stdout", "git commit -m one", [" 9 files changed, 8 insertions(+)"], [" 9 files changed, 9 insertions(+)"],
+         [([" 9 files changed, 7 insertions(+)"],), ([],), ([" 8 files changed, 9 insertions(+)"],), ([" 9 files changed, 9 insertions(+)", "x"],), ("where", "git commit -m two"), ("t0022-x",)]),
         # Two rules for lines of one file
         ("t0021-x", "state", ".git/index", [*checked(46, 0), written(57)], [*checked(0, 100), written(0)],
          [([*checked(0, 100), written(5)],), ([*checked(5, 100), written(0)],), ([checked(0)[0], written(0)],), ([*checked(0, 100), written(0), "x"],)]),

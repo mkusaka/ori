@@ -19,8 +19,8 @@
 #   finding               a real difference; it stays in the list of the summary
 # What no rule matches is open.
 *	both	*	.*	(built from commit: [0-9a-f]{40}|compiler info: .*|OpenSSL: .*|SHA-1: .*|SHA-256: .*|no commit associated with this build)	environment	git version --build-options names the libraries of the build, also in reports of git bugreport and git diagnose
-*	both	stdout	git --exec-path	/.*/(upstream-install|git|programs/ori)/libexec/git-core	environment	upstream has its prefix compiled in; ori finds it from its own place, on Linux without the symbolic links in the path
-*	darwin	stdout	git var GIT_(ATTR|CONFIG)_SYSTEM	/.*/(upstream-install|git|programs/ori)/etc/git(attributes|config)	environment	below the prefix of the installation
+*	both	stdout	git --exec-path	each /.*/(upstream-install|git|programs/ori)/libexec/git-core	environment	upstream has its prefix compiled in; ori finds it from its own place, on Linux without the symbolic links in the path
+*	darwin	stdout	git var GIT_(ATTR|CONFIG)_SYSTEM	each /.*/(upstream-install|git|programs/ori)/etc/git(attributes|config)	environment	below the prefix of the installation
 t0014-*	darwin	state	actual\.raw|output	   cvsserver	environment	git help -a, see below
 *	darwin	stdout	git help -a.*	   cvsserver	environment	not installed with ori, so that the one of another installation in $PATH is listed
 *	darwin	stdout	git help -a --no-verbose	words available|git|commands|in|'.*'|archimport|citool|cvsexportcommit|cvsimport|cvsserver|gui|gui--askpass|gui--askyesno|p4|svn|scalar	environment	lists the installed programs; those out of scope (archimport, cvs*, gui, citool, p4, svn) are missing, and nothing else
@@ -28,7 +28,7 @@ t0014-*	darwin	state	actual\.raw|output	   cvsserver	environment	git help -a, se
 t0092-*	darwin	stdout	git diagnose .*	Available space on '.*': [\d.]+ GiB \(mount flags 0x0\)	environment	the free space changes all the time
 *	darwin	stdout	.*> git checkout--worker	*	environment	the answers to the same program, in which upstream sends C structures with stat data; the results are in the index
 *	both	stderr	.*git .*fast-import.*	(Memory total| +pools| +objects): +\d+ KiB	display	the sizes of the allocation pools and structures of upstream, see docs/known-differences.md
-*	darwin	stdout	git --(man|html|info)-path	/.*/(upstream-install|git|programs/ori)/share/(man|doc/git-doc|info)	environment	below the prefix of the installation
+*	darwin	stdout	git --(man|html|info)-path	each /.*/(upstream-install|git|programs/ori)/share/(man|doc/git-doc|info)	environment	below the prefix of the installation
 *	darwin	std(out|err)	.*> git credential-cache--daemon .*	warning: not storing ephemeral credential	implementation	goes to /dev/null, which is on descriptor 1 after freopen() of macOS in upstream, with 2 closed, and on 2 in ori, with 1 closed. Both are off the pipes of the caller, who sees their end while the daemon runs; 0 and 3 are the same (seen with lsof)
 t0021-*	both	state	\.git/index	100644 cf7711b63209d0dbc2d030f7fe3513745a9880e4 0 big\tstat file size (0|131073) valid 0 extended 0 flags 0000 length 3	proven	proofs.py big: size 0 if the index was written in the second of the file; upstream alone gives 0 in both cases with the same second and 131073 in the next, on both systems
 t0021-*	darwin	state	\.git/index	100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0 30MB\tstat file size (0|31457310) valid 0 extended 0 flags 0000 length 4	proven	proofs.py big: size 0 if the index was written in the second of the file
@@ -39,7 +39,7 @@ t0021-*	darwin	state	repo/bug\.log	distinct but (?!)	proven	proofs.py filtered: 
 t0021-*	darwin	started	git commit -m test commit > sh -c test-tool rot13-filter --log=bug\.log clean smudge delay test-tool rot13-filter --log=bug\.log clean smudge delay	*	proven	proofs.py filtered: git commit runs the filter again for a file with the second of the index
 t0021-*	darwin	signals	git commit -m test commit	\[('15 to another process')?\]	proven	proofs.py filtered: git commit runs the filter again for a file with the second of the index
 t0021-*	darwin	started	git add expanded-keywords expanded-keywords-crlf > rot13\.sh	*	proven	proofs.py rewritten: the filter runs to find that out
-t0021-*	linux	stdout	git commit -m one	 9 files changed, [89] insertions\(\+\)	proven	proofs.py reused: big counts as one line, or as binary if its size in the index is not 0
+t0021-*	linux	stdout	git commit -m one	each  9 files changed, [89] insertions\(\+\)	proven	proofs.py reused: big counts as one line, or as binary if its size in the index is not 0
 t0411-*	darwin	state	err	order	proven	proofs.py orders: two processes write to it
 *	both	state	(.*/)?objects/info/packs	order	implementation	new packs are in the order of the addresses of their structures in upstream (compare_info() in server-info.c), in that of the list of packs in ori; readers try each of them
 t0410-*	darwin	state	pc-quiet-trace	\{"event":"(child_start|data|child_exit)","sid":"<0>","thread":"(main|th\d+:unknown)",.*(\["git","-c","fetch\.negotiationAlgorithm=noop","fetch","origin",.*|"key":"fetch_count","value":"1"|"child_id":0,"pid":"<pid>","code":0,"t_rel":"<time>")\}?	implementation	git grep reads objects, and so fetches missing ones, in a worker thread in upstream and in the main thread in ori; the fetch is the same
