@@ -636,7 +636,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let [_, build, repo, rest @ ..] = &args[..] else {
         eprintln!("usage: diffalgo_compare <upstream-build-dir> <upstream-source-repo> [<seed>]");
-        std::process::exit(2);
+        gitcore::stdio::exit(2);
     };
     let seed = rest.first().map_or(1, |s| s.parse().expect("the seed is a number"));
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ seed);
@@ -685,7 +685,7 @@ fn main() {
     }
     if failures > 0 {
         println!("inputs kept in {}", ctx.tmp.display());
-        std::process::exit(1);
+        gitcore::stdio::exit(1);
     }
     let _ = fs::remove_dir_all(&ctx.tmp);
 }

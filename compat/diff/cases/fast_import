@@ -41,7 +41,7 @@ git config pack.packsizelimit 1; ./imp basic
 ./imp query3 --cat-blob-fd=3 3>three; cat three
 ./imp query3 --cat-blob-fd=2 --quiet
 ./imp notes; git ls-tree -r refs/notes/x; git notes --ref=x list
-./imp many; git ls-tree -r refs/notes/many | wc -l; git ls-tree refs/notes/many~1 | head -5; git log -3 --notes=many~1 --format=%s:%N many
+./imp many; git ls-tree -r refs/notes/many | wc -l; git ls-tree refs/notes/many~1 | sed -n 1,5p; git log -3 --notes=many~1 --format=%s:%N many
 ./imp many --depth=2; git verify-pack -v .git/objects/pack/pack-*.idx | grep -v '^\.git' | tail -8
 ./imp many --active-branches=1 --max-pack-size=1; ls .git/objects/pack
 ./imp many --max-pack-size=1m --export-pack-edges=edges; cat edges

@@ -1,6 +1,6 @@
 git reset; git reflog
 echo d >a; git reset; git status --short
-echo d >a; git add a; echo n >n; git add n; git reset; git status --short
+echo d >a; git add a; sleep 0.1; echo n >n; git add n; git reset; git status --short
 echo d >a; git add a; git reset -q; git status --short
 echo d >a; git add a; git -c reset.quiet=true reset
 echo d >a; git add a; git -c reset.refresh=false reset; git diff-files
@@ -49,7 +49,7 @@ echo d >x.id; git reset --keep side; git status --short
 echo d >x.id; git add x.id; git reset --merge side; git status --short
 echo d >x.id; git add x.id; git reset --keep side; git status --short
 echo d >crlf.txt; git add crlf.txt; git reset --merge; git status --short
-echo d >crlf.txt; git add crlf.txt; echo e >crlf.txt; git reset --merge; git status --short
+echo d >crlf.txt; git add crlf.txt; sleep 0.1; echo e >crlf.txt; git reset --merge; git status --short
 echo d >crlf.txt; git add crlf.txt; git reset --keep; git status --short
 echo d >crlf.txt; git add crlf.txt; git reset --keep side; git status --short
 echo n >new; git reset --hard side; cat new
@@ -129,7 +129,7 @@ echo i >i; git add -N i; git reset -- i; git ls-files -s i
 git update-index --skip-worktree a; rm a; git reset; git ls-files -v; git status --short
 git update-index --skip-worktree a; rm a; git reset side; git ls-files -v; git status --short; ls a
 git update-index --skip-worktree a; rm a; git reset --hard; git ls-files -v; ls a
-git update-index --assume-unchanged a; echo d >a; git reset --hard; cat a; git ls-files -v a
+git update-index --assume-unchanged a; sleep 0.1; echo d >a; git reset --hard; cat a; git ls-files -v a
 git clone -q --bare . ../b.git; cd ../b.git; git reset
 git clone -q --bare . ../b.git; cd ../b.git; git reset --mixed HEAD^
 git clone -q --bare . ../b.git; cd ../b.git; git reset --soft HEAD^; git log --oneline

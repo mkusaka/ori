@@ -33,15 +33,23 @@ p () {
 		esac
 	done
 }
+# The end of the pack and the last line about the progress come at the same time, through two pipes. So that
+# their order does not depend on the scheduler, the progress comes later, unless the case has a hook itself.
+ordered () {
+	case "$*" in *no-progress*) return ;; esac
+	git config --global uploadpack.packObjectsHook >/dev/null && return
+	export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=uploadpack.packObjectsHook GIT_CONFIG_VALUE_0="$PWD/ordered"
+}
 # A request of protocol version 2: v2 <repository> <packets>...
 v2 () {
 	r=$1; shift
 	p command=fetch "object-format=$algo" 0001 "$@" 0000 |
-		GIT_PROTOCOL=version=2 git upload-pack --stateless-rpc $r
+		{ ordered "$@"; GIT_PROTOCOL=version=2 git upload-pack --stateless-rpc $r; }
 }
 # A request of version 0 to a stateless server.
-v0 () { r=$1; shift; p "$@" | git upload-pack --stateless-rpc $r; }
+v0 () { r=$1; shift; p "$@" | { ordered "$@"; git upload-pack --stateless-rpc $r; }; }
 # The same to a server that keeps the connection, without its advertisement.
-v0c () { r=$1; shift; p "$@" | git upload-pack $r | sed 1,/HEAD/d; }
+v0c () { r=$1; shift; p "$@" | { ordered "$@"; git upload-pack $r; } | sed 1,/HEAD/d; }
 X
+printf '#!/bin/sh\n"$@" 2>"$0.$$"; r=$?; sleep 0.1; cat "$0.$$" >&2; rm "$0.$$"; exit $r\n' >ordered; chmod +x ordered
 rm -f */hooks/*.sample */.git/hooks/*.sample

@@ -1,0 +1,36 @@
+# Files that change without a change of their size, with fixed times: the same as, before or after that of the
+# index. Only mtime and size count (in seconds), as the runner copies the files.
+git init -q -b main .
+git config core.trustctime false; git config core.checkStat minimal
+git config maintenance.auto false; git config splitIndex.sharedIndexExpire never
+test -z "$SPLIT" || git config core.splitIndex true
+mkdir dir; for f in a b dir/c dir/d; do echo 1 >$f; done
+git add .; git commit -q -m one; git tag one
+git checkout -q -b other; echo 2 >b; git commit -q -a -m two; git checkout -q main
+echo 3 >dir/d; git commit -q -a -m three
+git worktree add -q -b tree ../tree one
+cat >../home/racy <<'X'
+#!/bin/sh
+# racy equal|newer|older [DIRECTORY]: changes `a` and `dir/c`; the index is as old as the files, or a second off
+cd ${2:-.}
+echo 9 >a; echo 9 >dir/c
+$HOME/age $1
+X
+cat >../home/age <<'X'
+#!/bin/sh
+# age equal|newer|older, or age none FILE: the files are of second 13.
+test $1 != none || exec touch -t 200504071513.13 $2
+case $1 in equal) s=13;; newer) s=14;; older) s=12;; esac
+touch -t 200504071513.13 a b dir/c dir/d
+touch -t 200504071513.$s "$(git rev-parse --git-path index)" $(ls "$(git rev-parse --git-dir)"/sharedindex.* 2>/dev/null)
+X
+cat >../home/show <<'X'
+#!/bin/sh
+# An entry that is suspect gets the size 0, which compat/diff takes for equal to any.
+echo "= $?"; git ls-files --debug | sed -n '/^ /!p;s/^ *\(size: [0-9]*\).*/\1/p'; git ls-files -s; git diff-files; cat a dir/c
+X
+chmod +x ../home/*
+# The entries get the times of the files.
+for d in . ../tree; do
+	(cd $d; ~/age equal; git update-index --really-refresh; git read-tree HEAD; git update-index -q --refresh; ~/age newer)
+done

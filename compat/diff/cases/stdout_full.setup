@@ -1,0 +1,14 @@
+# Whether a command returns or calls exit() decides whether Git looks for errors of standard output at the end.
+git init -q -b main .
+git config maintenance.auto false
+printf 'a\nb\n' >a; printf 'a\nc\n' >b; git add .; git commit -q -m one; echo x >>a; git commit -q -a -m two
+git tag -a -m t v1; git notes add -m note; git branch side; echo dirty >>a
+git init -q sub; git -C sub commit -q --allow-empty -m s
+git config alias.v version; git config alias.s '!echo shell'
+# full COMMAND: nothing can be written to its standard output, nor to any other file
+cat >../home/full <<'X'
+#!/bin/sh
+(trap '' XFSZ; ulimit -f 0; exec "$@" >../out)
+echo "= $?"
+X
+chmod +x ../home/full

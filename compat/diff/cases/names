@@ -6,12 +6,12 @@ x=$(printf 'n\377'); git config notes.$x.mergeStrategy bogus; git notes --ref=$x
 x=$(printf 'n\377'); git config notes.$x.mergeStrategy union; git config notes.mergeStrategy bogus; git notes --ref=$x merge y
 x=$(printf 'n\377'); git config protocol.$x.allow never; git ls-remote $x::../up; git ls-remote $x://host/up
 x=$(printf 'n\377'); git config submodule.$x.url ../up; git config submodule.$x.active true; git submodule status
-x=$(printf 'n\377'); env "$x=v" git --config-env=foo.bar=$x config foo.bar; env "$x=v" git --config-env=foo.bar=${x}y config foo.bar
-x=$(printf 'n\377'); git config alias.$x 'version'; git $x 2>&1 | head -2
+x=$(printf 'n\377'); g=$(git --exec-path)/git; env "$x=v" "$g" --config-env=foo.bar=$x config foo.bar; env "$x=v" "$g" --config-env=foo.bar=${x}y config foo.bar
+x=$(printf 'n\377'); git config alias.$x 'version'; git $x 2>&1 | sed -n 1,2p
 x=$(printf 'n\377'); git config color.$x.x red; git config --get-color color.$x.x; git config --get-colorbool color.$x; git config --get-urlmatch http.$x https://$x
 x=$(printf 'n\377'); git config diff.$x.textconv cat; echo "* diff=$x" >.git/info/attributes; printf '1\0' >file; git diff
 x=$(printf 'n\377'); git config filter.$x.clean 'tr a-z A-Z'; echo "* filter=$x" >.git/info/attributes; echo abc >file; git add file; git cat-file blob :file
-x=$(printf 'n\377'); git config merge.$x.driver 'echo merged >%A'; git config merge.$x.name m; echo "* merge=$x" >.git/info/attributes; git checkout -q -b o HEAD~1; echo z >file; git commit -q -a -m z; git merge main; cat file
+x=$(printf 'n\377'); git config merge.$x.driver 'echo merged >%A'; git config merge.$x.name m; echo "* merge=$x" >.git/info/attributes; git checkout -q -b o HEAD~1; sleep 0.1; echo z >file; git commit -q -a -m z; git merge main; cat file
 x=$(printf 'n\377'); git config pager.$x cat; git config credential.https://$x/.username u; printf 'url=https://%s/\n\n' "$x" | GIT_ASKPASS=true git credential fill
 x=$(printf 'n\377'); git config url.../$x.insteadOf ab:; git config url.../up.insteadOf $x:; git ls-remote $x:; git remote add n ab:c; git remote get-url n
 x=$(printf 'n\377'); git config remotes.$x origin; git fetch -v $x 2>&1 | sort; git config branch.$x.remote origin; git config branch.$x.merge refs/heads/main; git config branch.$x.description text; git config --get-regexp '^branch'

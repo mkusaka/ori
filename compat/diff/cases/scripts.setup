@@ -47,7 +47,7 @@ cat >filter <<'X'
 #!/bin/sh
 tr '\r' '\n' | sed -e '/^Rewrite /d' -e 's/^Date: .*/Date: X/' \
 	-e 's/<[0-9]\{14\}\.[0-9]*-/<X-/g' -e 's,/tmp/[A-Za-z0-9_]\{10\},/tmp/X,g' \
-	-e 's,/[^ ]*/\(git-[a-z]*-*[a-z]*: line\),\1,g' -e 's,/[^ ]*/\(git-send-email line\),\1,g'
+	-e 's,/[^ ]*/\(git-[a-z]*-*[a-z]*: \(line \)*[0-9]\),\1,g' -e 's,/[^ ]*/\(git-send-email line\),\1,g'
 X
 # run <command>: its output through the filter, what it sent, and its status
 cat >run <<'X'

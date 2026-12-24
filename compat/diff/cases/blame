@@ -326,7 +326,7 @@ cp main.c new; git update-index --add new; git blame -s -C -C -C new
 cp main.c new; git update-index --add new; git blame -s -C -C -C --incremental new | grep -v time
 mv main.c moved.c; git update-index --add --remove main.c moved.c; git blame -s moved.c
 mv main.c moved.c; git update-index --add --remove main.c moved.c; git blame -s -f moved.c
-mv main.c moved.c; git update-index --add --remove main.c moved.c; echo x >>moved.c; git blame -s -f -n moved.c
+mv main.c moved.c; git update-index --add --remove main.c moved.c; sleep 0.1; echo x >>moved.c; git blame -s -f -n moved.c
 git blame --contents ignore text | sed 's/(.*)//'
 cp text c; echo more >>c; git blame -s --contents c text
 cp text c; echo more >>c; git blame -s --contents c v2 text

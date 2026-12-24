@@ -115,7 +115,7 @@ git -C ../up config --unset maintenance.auto; sh ../t -C ../up -c maintenance.au
 sh ../t clone -q ../up ../new
 sh ../t clone -q --no-local ../up ../new
 sh ../t clone -q --no-local --depth=1 ../up ../new
-sh ../t -C ../up config uploadpack.allowFilter true; sh ../t clone -q --no-local --filter=blob:none ../up ../new
+git config --global maintenance.autoDetach false; sh ../t -C ../up config uploadpack.allowFilter true; sh ../t clone -q --no-local --filter=blob:none ../up ../new
 sh ../t bundle create -q ../b --all; sh ../t bundle verify ../b; sh ../t clone -q ../b ../new
 sh ../t bundle create -q ../b --all; sh ../t clone -q --no-local --bundle-uri=../b ../up ../new
 sh ../t sparse-checkout set --cone --sparse-index new; sh ../t status -s; sh ../t ls-files

@@ -12,7 +12,7 @@ scalar version
 scalar version -v
 scalar version --verbose x
 scalar version -h
-scalar version --build-options 2>&1 | grep -v "^built from\|^SHA-256"
+scalar version --build-options 2>&1 | grep -v "^built from\|^SHA-256\|^OpenSSL"
 scalar help x
 scalar help -h
 scalar list

@@ -43,7 +43,8 @@ ROOT = Path(__file__).resolve().parents[2]
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
 UP = WORK / "upstream"
 LANES = json.loads((ROOT / "compat/harness/lanes.json").read_text())
-RECORDING = "run.py", "hook.sh", "observe.c", "snapshot.py", "programs.py"
+RECORDING = ("run.py", "hook.sh", "observe.c", "snapshot.py", "programs.py",
+             *(("observe_macos.h", "macho.py") if sys.platform == "darwin" else ("observe_linux.h", "elf.py")))
 PORTS = ("LIB_HTTPD_PORT", "LIB_GIT_DAEMON_PORT", "LIB_GIT_SVN_PORT", "SVNSERVE_PORT", "P4DPORT")
 
 
@@ -52,6 +53,8 @@ script_group = script_directory = None
 
 def left_running(directory):
     """{process id: command} of all processes that work in the directory or have its name in their arguments."""
+    if sys.platform == "linux":
+        return left_running_linux(directory)
     listed = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True).stdout.decode(errors="replace")
     commands = {int(pid): command for line in listed.splitlines() for pid, _, command in [line.strip().partition(" ")]}
     files = subprocess.run(["lsof", "-w", "-d", "cwd", "-Fpn"], capture_output=True, env={**os.environ, "LC_ALL": "C"}).stdout
@@ -63,6 +66,21 @@ def left_running(directory):
             inside.add(pid)
     return {pid: command for pid, command in commands.items()
             if pid != os.getpid() and (pid in inside or f"{directory}/" in command)}
+
+
+def left_running_linux(directory):
+    found = {}
+    for process in Path("/proc").glob("[0-9]*"):
+        try:
+            command = (process / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").rstrip()
+            state = (process / "stat").read_text(errors="replace").rpartition(")")[2].split()[0]
+            place = os.readlink(process / "cwd") if os.stat(process).st_uid == os.getuid() else ""
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue  # It has ended, or is not ours.
+        place = place.removesuffix(" (deleted)")
+        if int(process.name) != os.getpid() and state != "Z" and (f"{place}/".startswith(f"{directory}/") or f"{directory}/" in command):
+            found[int(process.name)] = command
+    return found
 
 
 def end_all(directory):

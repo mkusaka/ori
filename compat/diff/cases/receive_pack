@@ -171,7 +171,7 @@ printf '[receive "fsck"]\n\tmissingEmail\n' >>srv/.git/config; git receive-pack 
 . ./lib; proc bare; push bare new "$sb" "$(up for/main 0 new)" "$(up heads/n 0 new)"
 . ./lib; proc bare 'ok refs/for/a' 'ng refs/for/b no'; push bare new "$sb" "$(up for/a 0 new)" "$(up for/b 0 new)" "$(up heads/n 0 new)"
 . ./lib; proc bare 'ok refs/for/main'; sed 's/^exec //; ' bare/hooks/proc-receive >h; { cat h; echo exit 1; } >bare/hooks/proc-receive; push bare new "$sb" "$(up for/main 0 new)" "$(up heads/n 0 new)"
-. ./lib; git -C bare config receive.procReceiveRefs refs/for; echo 'exit 1' | hook bare proc-receive; push bare new "$sb" "$(up for/main 0 new)" "$(up heads/n 0 new)"
+. ./lib; git -C bare config receive.procReceiveRefs refs/for; echo 'sleep 0.1; exit 1' | hook bare proc-receive; push bare new "$sb" "$(up for/main 0 new)" "$(up heads/n 0 new)"
 . ./lib; git -C bare config receive.procReceiveRefs refs/for; echo 'printf 000dversion=9; printf 0000; cat >/dev/null' | hook bare proc-receive; push bare new "$sb" "$(up for/main 0 new)" "$(up heads/n 0 new)"
 . ./lib; for i in ad:refs/heads m:refs/heads '!:refs/heads' d:refs/heads/; do git -C bare config --add receive.procReceiveRefs $i; done; push bare new "$sb" "$(up heads/n 0 new)" "$(up heads/main main new)" "$(up heads/gone side 0)" "$(up tags/t 0 new)"
 . ./lib; git -C bare config receive.procReceiveRefs d:refs/heads; push bare new "$sb" "$(up heads/n 0 new)" "$(up heads/gone side 0)"

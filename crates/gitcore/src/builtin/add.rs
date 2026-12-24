@@ -358,7 +358,8 @@ pub fn cmd_add(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Opt
             interhunkcontext: interhunkcontext.get(),
             auto_advance: auto_advance.get(),
         };
-        return interactive_add(repo, &args[1..], prefix, patch_interactive.get(), &opts);
+        // Not returned: a write that failed, e.g. to a pager that ended early, is not an error here.
+        stdio::exit(interactive_add(repo, &args[1..], prefix, patch_interactive.get(), &opts));
     }
     for (given, name) in [
         (context.get() != -1, "--unified"),

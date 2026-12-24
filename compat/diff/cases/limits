@@ -13,7 +13,7 @@ git update-ref --stdin <tags; ~/up pack-refs --all; ~/full 0 git update-ref -d r
 ~/full 0 git reflog expire --expire=now --updateref --rewrite main; git reflog; git rev-parse main
 ~/full 0 git reflog delete --updateref main@{0}; git reflog main; git rev-parse main
 ~/full 0 git -c core.lockfilePid=true update-ref refs/heads/new main; git for-each-ref; find .git -name '*.lock' -o -name '*.pid'
-git update-ref --stdin <tags; ~/full 4 git refs migrate --ref-format=$(case $(git rev-parse --show-ref-format) in files) echo reftable;; *) echo files;; esac); rm -rf .git/ref_migration.*; git for-each-ref | wc -l
+git update-ref --stdin <tags; ~/full 4 git refs migrate --ref-format=$(case $(git rev-parse --show-ref-format) in files) echo reftable;; *) echo files;; esac) 2>&1 | sed 's/ref_migration\.[A-Za-z0-9]*/ref_migration.X/'; rm -rf .git/ref_migration.*; git for-each-ref | wc -l
 # Files of about one or two buffers of the C library
 for n in 4095 4096 4097; do ~/sized packed $n; ~/full 0 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
 for n in 4095 4096 4097; do ~/sized packed $n; ~/full 7 git pack-refs --all; ls .git | grep packed; git for-each-ref | wc -l; done
