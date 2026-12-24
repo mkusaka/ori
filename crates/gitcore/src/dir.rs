@@ -9,7 +9,7 @@ mod untracked;
 pub use untracked::*;
 
 use crate::abspath::{is_dir_sep, is_directory, realpath};
-use crate::cstdlib::{at, c_str};
+use crate::cstdlib::{StrCase, at, c_str};
 use crate::ctype::{is_glob_special, isdigit, isspace};
 use crate::environment::{fspathcmp, fspatheq, fspathncmp};
 use crate::hash::ObjectId;
@@ -548,8 +548,9 @@ pub struct PathPattern {
     pub src: Option<Rc<[u8]>>,
 }
 
-/// A set of directories of cone mode patterns, as "/dir/subdir". The same one
-/// can be added multiple times.
+/// A set of paths with `fspathhash()` and `fspathcmp()`, such as the directories
+/// of cone mode patterns, as "/dir/subdir". The same one can be added multiple
+/// times.
 #[derive(Default, Debug)]
 pub struct ConeSet(HashMap<Vec<u8>>);
 
@@ -561,7 +562,7 @@ impl ConeSet {
 
     fn find(&self, path: &[u8]) -> Option<u32> {
         let icase = the_repository().ignore_case();
-        self.0.find(ConeSet::hash(path), |_, p| if icase { p.eq_ignore_ascii_case(path) } else { p == path })
+        self.0.find(ConeSet::hash(path), |_, p| if icase { p.strcaseeq(path) } else { p == path })
     }
 
     pub fn add(&mut self, path: Vec<u8>) {

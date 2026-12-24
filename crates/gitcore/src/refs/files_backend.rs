@@ -12,6 +12,7 @@ use crate::abspath::{absolute_path, realpath};
 use crate::chdir_notify::{self, reparent_relative_path};
 use crate::config::repo_config;
 use crate::copy::copy_file;
+use crate::cstdlib::StrCase;
 use crate::dir::{REMOVE_DIR_EMPTY_ONLY, get_dtype, read_dir, remove_dir_recursively, remove_path};
 use crate::dir_iterator::{DIR_ITERATOR_SORTED, DirIterator, dir_iterator_begin};
 use crate::environment::FSYNC_COMPONENT_REFERENCE;
@@ -656,7 +657,7 @@ impl FilesRefStore {
             // show like this. A lock of another process should not fail all
             // batched updates either.
             let conflict = refs.repo.ignore_case()
-                && transaction.updates[..update_idx].iter().any(|u| u.refname.eq_ignore_ascii_case(&refname));
+                && transaction.updates[..update_idx].iter().any(|u| u.refname.strcaseeq(&refname));
             return Err(if conflict { RefTransactionError::CaseConflict } else { RefTransactionError::CreateExists });
         }
 

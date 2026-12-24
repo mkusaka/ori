@@ -2,6 +2,7 @@
 //! fsmonitor--daemon.h and the parts of builtin/fsmonitor--daemon.c that it
 //! declares or that the clients are served with.
 
+use crate::cstdlib::StrCase;
 use crate::fsmonitor::TRACE_FSMONITOR;
 use crate::fsmonitor_path_utils::AliasInfo;
 use crate::parse::{git_env_bool, strtoumax};
@@ -503,7 +504,7 @@ impl DaemonState {
     /// `path` without `prefix`, by `fspathncmp()`.
     fn skip_prefix<'a>(&self, path: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
         let (head, rest) = path.split_at_checked(prefix.len())?;
-        (head == prefix || self.ignore_case && head.eq_ignore_ascii_case(prefix)).then_some(rest)
+        (head == prefix || self.ignore_case && head.strcaseeq(prefix)).then_some(rest)
     }
 
     /// `fsmonitor_classify_path_workdir_relative()`: classifies a pathname

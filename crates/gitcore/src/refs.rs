@@ -6,6 +6,7 @@
 
 use crate::advice::Advice;
 use crate::config::{config_error_nonbool, git_config_bool, parse_config_key};
+use crate::cstdlib::StrCase;
 use crate::ctype::{is_glob_special, isspace};
 use crate::date::{DateModeType, Timestamp, show_date};
 use crate::hash::ObjectId;
@@ -800,7 +801,7 @@ fn normalize_reflog_message(msg: Option<&[u8]>) -> Vec<u8> {
 }
 
 pub fn refs_parse_log_all_ref_updates_config(value: Option<&[u8]>) -> LogRefsConfig {
-    if value.is_some_and(|v| v.eq_ignore_ascii_case(b"always")) {
+    if value.is_some_and(|v| v.strcaseeq(b"always")) {
         LogRefsConfig::Always
     } else if git_config_bool(b"core.logallrefupdates", value) {
         LogRefsConfig::Normal

@@ -5,7 +5,7 @@
 //! C's variants for NUL-terminated and for counted strings coincide here,
 //! because a slice carries its length.
 
-use crate::cstdlib::at;
+use crate::cstdlib::{StrCase, at};
 use crate::ctype::{isalnum, isdigit, isspace};
 use crate::stdio::Stream;
 use crate::strbuf::{addchars, istarts_with};
@@ -337,7 +337,7 @@ fn same_utf_encoding(src: &[u8], dst: &[u8]) -> bool {
         let rest = istarts_with(name, b"utf").then(|| &name[3..])?;
         Some(rest.strip_prefix(b"-").unwrap_or(rest))
     }
-    matches!((variant(src), variant(dst)), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
+    matches!((variant(src), variant(dst)), (Some(a), Some(b)) if a.strcaseeq(b))
 }
 
 /// A missing name means the default, UTF-8.
@@ -347,7 +347,7 @@ pub fn is_encoding_utf8(name: Option<&[u8]>) -> bool {
 
 pub fn same_encoding(src: Option<&[u8]>, dst: Option<&[u8]>) -> bool {
     let (src, dst) = (src.unwrap_or(b"UTF-8"), dst.unwrap_or(b"UTF-8"));
-    same_utf_encoding(src, dst) || src.eq_ignore_ascii_case(dst)
+    same_utf_encoding(src, dst) || src.strcaseeq(dst)
 }
 
 /// Wrapper for fprintf and returns the total number of columns required for
@@ -457,7 +457,7 @@ fn fallback_encoding(name: &[u8]) -> &[u8] {
     }
     // Even though latin-1 is still seen in e-mail headers, some platforms only
     // install ISO-8859-1.
-    if name.eq_ignore_ascii_case(b"latin-1") {
+    if name.strcaseeq(b"latin-1") {
         return b"ISO-8859-1";
     }
     name

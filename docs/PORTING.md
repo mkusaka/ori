@@ -168,6 +168,9 @@ Upstream replaces functions of the system with macros and with the files of
 `compat/`, and not the same ones on macOS and Linux. Call the functions of
 `wrapper.rs` and the like instead of `libc` and of `std::fs`, `std::net` and
 `std::process`, which differ in their retries, limits, flags and errors.
+Where C calls `strcasecmp()`, use `strcaseeq()` or `strcasecmp()` of `cstdlib.rs`,
+which depend on the locale, and not `eq_ignore_ascii_case()`, which is for
+comparisons with `tolower()` of `sane-ctype.h`.
 `docs/platform-functions.tsv` lists the functions.
 
 ## Unported behaviour

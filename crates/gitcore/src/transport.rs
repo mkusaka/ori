@@ -10,6 +10,7 @@ use crate::bundle::{BundleHeader, VERIFY_BUNDLE_FSCK, is_bundle, read_bundle_hea
 use crate::bundle_uri::BundleList;
 use crate::config::{config_error_nonbool, repo_config};
 use crate::connect::*;
+use crate::cstdlib::StrCase;
 use crate::fetch_object_info::{FetchObjectInfoResults, fetch_object_info};
 use crate::fetch_pack::{
     FetchPackArgs, fetch_pack, fetch_pack_fsck_config, fetch_pack_fsck_objects, negotiate_using_fetch,
@@ -236,10 +237,10 @@ enum ProtocolAllowConfig {
 }
 
 fn parse_protocol_config(key: &[u8], value: &[u8]) -> ProtocolAllowConfig {
-    match value.to_ascii_lowercase().as_slice() {
-        b"always" => ProtocolAllowConfig::Always,
-        b"never" => ProtocolAllowConfig::Never,
-        b"user" => ProtocolAllowConfig::UserOnly,
+    match value {
+        v if v.strcaseeq(b"always") => ProtocolAllowConfig::Always,
+        v if v.strcaseeq(b"never") => ProtocolAllowConfig::Never,
+        v if v.strcaseeq(b"user") => ProtocolAllowConfig::UserOnly,
         _ => die!("unknown value for config '{}': {}", b(key), b(value)),
     }
 }

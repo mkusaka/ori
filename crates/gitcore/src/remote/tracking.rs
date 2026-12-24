@@ -6,6 +6,7 @@ use super::{
 };
 use crate::advice::{Advice, advice_enabled};
 use crate::commit::{clear_commit_marks, lookup_commit_reference};
+use crate::cstdlib::StrCase;
 use crate::environment::PushDefault;
 use crate::refs::refname_match;
 use crate::repository::{Repository, the_repository};
@@ -311,9 +312,9 @@ fn format_branch_comparison(
 }
 
 fn resolve_compare_branch(branch: BranchRef, name: &[u8]) -> Option<Vec<u8>> {
-    if name.eq_ignore_ascii_case(b"@{upstream}") {
+    if name.strcaseeq(b"@{upstream}") {
         branch_get_upstream(Some(branch)).ok()
-    } else if name.eq_ignore_ascii_case(b"@{push}") {
+    } else if name.strcaseeq(b"@{push}") {
         branch_get_push(Some(branch)).ok()
     } else {
         warning!(

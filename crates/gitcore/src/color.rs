@@ -3,11 +3,11 @@
 //! Colors are byte strings holding the terminal escape sequence, empty for no
 //! color, or [`GIT_COLOR_NIL`].
 
-use crate::cstdlib::strtol;
+use crate::cstdlib::{StrCase, strncasecmp, strtol};
 use crate::ctype::isspace;
 use crate::hex::hexval;
 use crate::stdio::Stream;
-use crate::strbuf::{addf, istarts_with};
+use crate::strbuf::addf;
 use crate::usage::b;
 use crate::wrapper::getenv;
 use std::fmt;
@@ -117,7 +117,7 @@ fn parse_ansi_color(name: &[u8]) -> Option<Color> {
     // Positions in array must match ANSI color codes
     const COLOR_NAMES: [&str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
 
-    if name.eq_ignore_ascii_case(b"default") {
+    if name.strcaseeq(b"default") {
         // Restores to the terminal's default color, which may not be the same
         // as explicitly setting "white" or "black".
         //
@@ -134,12 +134,12 @@ fn parse_ansi_color(name: &[u8]) -> Option<Color> {
         return Some(Color::Ansi(9 + COLOR_FOREGROUND_ANSI));
     }
 
-    let (offset, name) = if istarts_with(name, b"bright") {
+    let (offset, name) = if strncasecmp(name, b"bright", 6).is_eq() {
         (COLOR_FOREGROUND_BRIGHT_ANSI, &name[6..])
     } else {
         (COLOR_FOREGROUND_ANSI, name)
     };
-    let i = COLOR_NAMES.iter().position(|n| name.eq_ignore_ascii_case(n.as_bytes()))?;
+    let i = COLOR_NAMES.iter().position(|n| name.strcaseeq(n.as_bytes()))?;
     Some(Color::Ansi(i as i32 + offset))
 }
 
@@ -154,7 +154,7 @@ fn parse_rgb(digits: &[u8]) -> Option<Color> {
 
 fn parse_color(name: &[u8]) -> Option<Color> {
     // First try the special word "normal"...
-    if name.eq_ignore_ascii_case(b"normal") {
+    if name.strcaseeq(b"normal") {
         return Some(Color::Normal);
     }
 
@@ -234,7 +234,7 @@ pub fn color_parse_quietly(value: &[u8]) -> Option<Vec<u8>> {
 
     // [reset] [fg [bg]] [attr]...
     for word in value.split(|&c| isspace(c)).filter(|w| !w.is_empty()) {
-        if word.eq_ignore_ascii_case(b"reset") {
+        if word.strcaseeq(b"reset") {
             has_reset = true;
         } else if let Some(c) = parse_color(word) {
             if fg.is_none() {
@@ -296,13 +296,13 @@ pub fn git_config_colorbool(
     config_bool: impl FnOnce(&[u8], Option<&[u8]>) -> bool,
 ) -> GitColorbool {
     if let Some(value) = value {
-        if value.eq_ignore_ascii_case(b"never") {
+        if value.strcaseeq(b"never") {
             return GitColorbool::Never;
         }
-        if value.eq_ignore_ascii_case(b"always") {
+        if value.strcaseeq(b"always") {
             return GitColorbool::Always;
         }
-        if value.eq_ignore_ascii_case(b"auto") {
+        if value.strcaseeq(b"auto") {
             return GitColorbool::Auto;
         }
     }

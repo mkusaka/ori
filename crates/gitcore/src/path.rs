@@ -1,6 +1,7 @@
 //! Path manipulation. Ported from path.c.
 
 use crate::abspath::{is_absolute_path, is_dir_sep, offset_1st_component, realpath_forgiving};
+use crate::cstdlib::StrCase;
 use crate::ctype::isdigit;
 use crate::lockfile::LOCK_SUFFIX;
 use crate::repository::Repository;
@@ -295,14 +296,11 @@ fn is_ntfs_dot(name: &[u8], dotgit_name: &[u8], short_prefix: &[u8; 6]) -> bool 
     let only_spaces_and_periods =
         |from: usize| name[from..].iter().find(|&&c| c != b' ' && c != b'.').is_none_or(|&c| c == b':');
     let n = dotgit_name.len();
-    if name.len() > n && name[0] == b'.' && name[1..=n].eq_ignore_ascii_case(dotgit_name) {
+    if name.len() > n && name[0] == b'.' && name[1..=n].strcaseeq(dotgit_name) {
         return only_spaces_and_periods(n + 1);
     }
     // A regular short name: six characters followed by ~1 to ~4.
-    if name.len() >= 8
-        && name[..6].eq_ignore_ascii_case(&dotgit_name[..6])
-        && name[6] == b'~'
-        && (b'1'..=b'4').contains(&name[7])
+    if name.len() >= 8 && name[..6].strcaseeq(&dotgit_name[..6]) && name[6] == b'~' && (b'1'..=b'4').contains(&name[7])
     {
         return only_spaces_and_periods(8);
     }

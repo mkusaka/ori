@@ -3,7 +3,7 @@
 use super::tr2_sid;
 use super::tr2_sysenv::{self, Var};
 use crate::abspath::{is_absolute_path, is_dir_sep, is_directory};
-use crate::cstdlib::atoi;
+use crate::cstdlib::{StrCase, atoi};
 use crate::usage::{b, errno, set_c_format, set_errno, strerror};
 use crate::wrapper::{close, open, stat};
 use crate::{sigchain, strbuf};
@@ -237,9 +237,9 @@ impl Dst {
         let value = tr2_sysenv::get(self.sysenv_var).unwrap_or_default();
         let fd = match value.as_slice() {
             b"" | b"0" => 0,
-            v if v.eq_ignore_ascii_case(b"false") => 0,
+            v if v.strcaseeq(b"false") => 0,
             b"1" => 2,
-            v if v.eq_ignore_ascii_case(b"true") => 2,
+            v if v.strcaseeq(b"true") => 2,
             [c @ b'0'..=b'9'] => i32::from(c - b'0'),
             v if is_absolute_path(v) => {
                 return if is_directory(v) { self.try_auto_path(v) } else { self.try_path(v) };

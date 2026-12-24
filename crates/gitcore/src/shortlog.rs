@@ -2,6 +2,7 @@
 //! shortlog.h declares.
 
 use crate::alloc::CommitRef;
+use crate::cstdlib::StrCase;
 use crate::ctype::isspace;
 use crate::date::DateMode;
 use crate::diff::DiffOptions;
@@ -136,7 +137,7 @@ impl Shortlog {
 
         let mut iter = TrailerIterator::new(&commit_buffer[body..]);
         while iter.advance() {
-            if !self.trailers.iter().any(|t| t.eq_ignore_ascii_case(&iter.key)) {
+            if !self.trailers.iter().any(|t| t.strcaseeq(&iter.key)) {
                 continue;
             }
             let value = self.parse_ident(&iter.val).unwrap_or_else(|| iter.val.clone());
