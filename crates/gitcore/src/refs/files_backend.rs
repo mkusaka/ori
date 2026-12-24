@@ -437,27 +437,19 @@ impl FilesRefStore {
         self.path_of(refs, b"/", refname)
     }
 
-    /// The names in the directory that belongs to `dirname`, with their types.
-    fn read_ref_dir(&self, refs: Refs, dirname: &[u8]) -> Option<Vec<(Vec<u8>, u8)>> {
-        let path = self.ref_path(refs, dirname);
-        let entries = read_dir(&path)?.filter(|de| !de.name.starts_with(b".") && !de.name.ends_with(LOCK_SUFFIX));
-        Some(
-            entries
-                .map(|de| {
-                    let dtype = get_dtype(&de, &path, true);
-                    (de.name, dtype)
-                })
-                .collect(),
-        )
-    }
-
     /// Reads the loose references in the namespace `dirname`, which ends with a
-    /// slash, into `dir`, without recursing.
+    /// slash, into `dir`, without recursing. As in C, each entry is looked at and
+    /// its reference is read before the next entry is taken, so that little time
+    /// passes between the two.
     fn fill_ref_dir(&self, refs: Refs, dir: &RefDir, dirname: &[u8]) {
-        let Some(entries) = self.read_ref_dir(refs, dirname) else { return };
-        for (name, dtype) in entries {
-            let refname = [dirname, &name].concat();
-            match dtype {
+        let path = self.ref_path(refs, dirname);
+        let Some(d) = read_dir(&path) else { return };
+        for de in d {
+            if de.name.starts_with(b".") || de.name.ends_with(LOCK_SUFFIX) {
+                continue;
+            }
+            let refname = [dirname, &de.name].concat();
+            match get_dtype(&de, &path, true) {
                 libc::DT_DIR => dir.add_dir(&[refname.as_slice(), b"/"].concat()),
                 libc::DT_REG => fill_ref_dir_regular_file(refs, &refname, dir),
                 _ => {}
@@ -474,12 +466,18 @@ impl FilesRefStore {
         }
     }
 
-    /// Calls `f` for the files that follow the syntax of root references.
+    /// Calls `f` for the files that follow the syntax of root references, until
+    /// it returns nonzero. The directory stays open meanwhile: `f` may remove
+    /// files, and an entry is looked at only when its turn comes.
     fn for_each_root_ref(&self, refs: Refs, f: &mut dyn FnMut(&[u8]) -> i32) -> i32 {
-        let Some(entries) = self.read_ref_dir(refs, b"") else { return -1 };
-        for (name, dtype) in entries {
-            if dtype == libc::DT_REG && is_root_ref(&name) {
-                let ret = f(&name);
+        let path = self.ref_path(refs, b"");
+        let Some(d) = read_dir(&path) else { return -1 };
+        for de in d {
+            if de.name.starts_with(b".") || de.name.ends_with(LOCK_SUFFIX) {
+                continue;
+            }
+            if get_dtype(&de, &path, true) == libc::DT_REG && is_root_ref(&de.name) {
+                let ret = f(&de.name);
                 if ret != 0 {
                     return ret;
                 }
