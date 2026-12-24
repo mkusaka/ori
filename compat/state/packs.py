@@ -211,10 +211,12 @@ OPTIONS = {1: "full-dag", 4: "hash-cache", 16: "lookup-table", 32: "pseudo-merge
 
 
 def parse_bitmap(data, owners, objects, names):
-    rawsz = next((n for n in (20, 32) if checksum(data, n).endswith("valid") and data[12:12 + n] in owners), None)
-    if rawsz is None:
-        raise Corrupt("the checksum, or that of its pack or multi-pack-index")
-    owner = owners[data[12:12 + rawsz]]
+    # Tests damage the checksum of the pack or multi-pack-index that it names; the rest is checked all the same.
+    found = {(n, name) for n in (20, 32) for name in owners if len(name) == n and data[12 + n // 2:12 + n] == name[n // 2:]}
+    if len(found) != 1:
+        raise Corrupt("the checksum of its pack or multi-pack-index")
+    (rawsz, name), = found
+    owner, damaged = owners[name], [i + 1 for i in range(rawsz) if data[12 + i] != name[i]]
     if owner.bits is None:
         raise Corrupt("without a reverse index")
     version, options, count = struct.unpack_from(">HHI", data, 4)
@@ -245,7 +247,7 @@ def parse_bitmap(data, owners, objects, names):
         (types == list(kinds.values()) if not unknown else all(k & ~t == 0 for k, t in zip(kinds.values(), types)))
     lines = [f"bitmap version {version} options {' '.join(OPTIONS.get(1 << i, str(1 << i)) for i in range(16) if options >> i & 1)} of "
              + ("a pack" if isinstance(owner, Pack) else "a multi-pack-index") + f" with {total} objects {digest(sorted(names.get(o.hex()) for o in owner.lexical))}",
-             "checksum valid", f"types {right(good)}" + (f", {unknown} objects not known" if unknown else "")]
+             checksum(data, rawsz) + (f", names it as {data[12:12 + damaged[-1]].hex()}..." if damaged else ""), f"types {right(good)}" + (f", {unknown} objects not known" if unknown else "")]
     entries, found = [], []
     for i in range(count):
         offset, position, xor, flags, value = r.position, r.number(4), r.number(1), r.number(1), r.ewah()
