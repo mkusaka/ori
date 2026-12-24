@@ -48,7 +48,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define CAP (1 << 20)
+#define CAP (1 << 22)
 
 static void stream(int which, const void *data, ssize_t len);
 static void output(int fd, const void *data, ssize_t len);

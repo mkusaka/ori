@@ -483,7 +483,7 @@ class Store:
             path = self.directory / name[:2] / name[2:]
             if not path.exists():
                 path.parent.mkdir(exist_ok=True)
-                kept = data if len(data) <= 1 << 20 else data[:1 << 16] + f"\n<cut, {name}>\n".encode()
+                kept = data if len(data) <= 1 << 22 else data[:1 << 16] + f"\n<cut, {name}>\n".encode()
                 temporary = path.with_name(f"{path.name}.{os.getpid()}")
                 temporary.write_bytes(zlib.compress(kept, 1))
                 temporary.rename(path)
@@ -852,5 +852,7 @@ class Snapshots:
         if kind == "object" and directory + base == path or kind in ("reftable", "mtimes", "commit-graph") \
                 and b"<now>" not in normal and self.names.replace(normal) == normal:
             # Nothing in it depends on the run.
+            raw = digest(data)
+        if kind == "midx":  # its reverse index and the offsets
             raw = digest(data)
         return directory + base, f"{kind} {self.store.put(data if normal is None else normal)}", raw

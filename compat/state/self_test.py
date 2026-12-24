@@ -80,7 +80,7 @@ def states(directory):
         ("the target of a link", "ln -sf d l", "l"),
         ("an empty directory", "mkdir empty", "empty/"),
         ("a hard link", "ln a hard", "a"),
-        ("the end of a large file", "dd if=/dev/zero of=large bs=1048576 count=2 2>/dev/null; echo 1 >>large", "large"),
+        ("the end of a large file", "dd if=/dev/zero of=large bs=1048576 count=5 2>/dev/null; echo 1 >>large", "large"),
         ("a second temporary file with the same contents", "echo x >.merge_file_aaaaaa && echo x >.merge_file_bbbbbb", ".merge_file_{6fcf9dfbd479ed82} 1"),
     ]:
         changed, removed = repo.changes(script)
@@ -260,9 +260,20 @@ def messages(directory):
 def layouts(directory):
     """Damage in files that a parser could overlook."""
     trash = Path(directory) / "r"
-    env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), "GIT_CONFIG_NOSYSTEM": "1"}
+    env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), **QUIET}
     for who in "AUTHOR", "COMMITTER":
         env |= {f"GIT_{who}_NAME": "A", f"GIT_{who}_EMAIL": "a@b", f"GIT_{who}_DATE": "1112354055 +0200"}
+    subprocess.run(["sh", "-c", "git init -q r; cd r; for i in 1 2 3; do git commit -q --allow-empty -m $i; git repack -q; done"], cwd=directory, env=env, check=True)
+    s = snapshot.Snapshots(trash, snapshot.Store(Path(directory) / "store"), int(time.time()) + 3600, GIT)
+    lines = []
+    for n in 0, 1:
+        pack = sorted(path.name for path in trash.glob(".git/objects/pack/*.pack"))[n]
+        for path in trash.glob(".git/objects/pack/multi-pack-index*"):
+            path.unlink()
+        subprocess.run([GIT, "multi-pack-index", "write", "--bitmap", f"--preferred-pack={pack}"], cwd=trash, env=env, check=True, stderr=subprocess.DEVNULL)
+        s.take()
+        lines.append(compare.split(s.state[".git/objects/pack/multi-pack-index"]))
+    check("shows another preferred pack of a multi-pack-index as a difference in the layout only", lines[0][0] == lines[1][0] and lines[0][1] != lines[1][1], str(lines))
     commit = "git init -q r; cd r; git commit -q --allow-empty -m one; "
     table = "git init -q --ref-format=reftable r; cd r; git commit -q --allow-empty -m one; " \
             "for i in $(seq 900); do echo create refs/heads/f$i HEAD; done | git update-ref --stdin; git pack-refs"
@@ -470,7 +481,7 @@ def runs(directory):
             return observe(f"{base}; GIT_DIR=$(cat other) git rev-parse")
         kinds = {kind for kind, *_ in compare.compare_processes(after(one), after(two), "")}
         check(f"finds the {name}", name in kinds, str(kinds))
-    long = [observe(f"cd r; (dd if=/dev/zero bs=1048576 count=2; echo {end}) 2>/dev/null >l; "
+    long = [observe(f"cd r; (dd if=/dev/zero bs=1048576 count=5; echo {end}) 2>/dev/null >l; "
                     "git update-ref refs/l $(git hash-object -w l); git cat-file blob refs/l")
             for end in "12"]
     ends = [[compare.text(v, None) for v in (x, y)] for kind, *_, x, y in compare.compare_processes(*long, "") if kind == "stdout"]
