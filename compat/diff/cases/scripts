@@ -2,7 +2,7 @@ sh ./run git filter-branch
 sh ./run git filter-branch -h
 sh ./run git filter-branch --bogus
 sh ./run git filter-branch HEAD
-env -u FILTER_BRANCH_SQUELCH_WARNING GIT_TEST_X=1 sh -c "git filter-branch --bogus 2>&1 | head -3"
+env -u FILTER_BRANCH_SQUELCH_WARNING GIT_TEST_X=1 sh -c "git filter-branch --bogus 2>&1 | sed -n 1,3p"
 sh ./run git filter-branch -f --msg-filter "sed s/second/2nd/" HEAD
 sh ./run git filter-branch -f --msg-filter cat -- --all
 sh ./run git filter-branch -f --tree-filter "rm -f secret" HEAD

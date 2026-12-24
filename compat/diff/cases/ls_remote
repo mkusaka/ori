@@ -39,7 +39,7 @@ git ls-remote --none origin
 git ls-remote --upload-pack
 git ls-remote -o one origin
 git ls-remote --server-option=one --server-option=two origin main
-git -c protocol.version=0 ls-remote -o one origin
+git -c protocol.version=0 ls-remote --upload-pack='git-upload-pack 2>/dev/null' -o one origin
 git -c protocol.version=0 ls-remote --symref origin
 git -c protocol.version=1 ls-remote --symref origin
 git -c protocol.version=0 ls-remote -t origin

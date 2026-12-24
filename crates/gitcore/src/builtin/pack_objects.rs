@@ -1053,8 +1053,8 @@ pub fn cmd_pack_objects(
     trace2::region_leave("pack-objects", "write-pack-file", Some(r));
 
     if p.opt.progress != 0 {
-        eprintf!(
-            "{}\n",
+        eprintf_ln!(
+            "{}",
             tr!(
                 "Total {} (delta {}), reused {} (delta {}), pack-reused {} (from {})",
                 p.written,

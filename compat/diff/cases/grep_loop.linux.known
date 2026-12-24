@@ -1,0 +1,35 @@
+{
+ "perl -e 'alarm 10; exec @ARGV' git grep --no-index -W world -- end": {
+  "differs": [
+   "status",
+   "stdout",
+   "stderr"
+  ],
+  "upstream status": 142,
+  "status": 0,
+  "stdout": "end=int f(void)\nend-{\nend:\tworld\nend-}\n",
+  "stderr": ""
+ },
+ "perl -e 'alarm 10; exec @ARGV' git grep --no-index -W --threads=1 world -- only": {
+  "differs": [
+   "status",
+   "stdout",
+   "stderr"
+  ],
+  "upstream status": 142,
+  "status": 0,
+  "stdout": "only:f world\n",
+  "stderr": ""
+ },
+ "perl -e 'alarm 10; exec @ARGV' git grep --no-index -W -n -C1 world -- tab": {
+  "differs": [
+   "status",
+   "stdout",
+   "stderr"
+  ],
+  "upstream status": 142,
+  "status": 0,
+  "stdout": "tab=1=f\ntab:2: world\ntab-3-\t\n",
+  "stderr": ""
+ }
+}

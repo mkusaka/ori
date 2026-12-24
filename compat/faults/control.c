@@ -2,15 +2,28 @@
  * Publishes a prepared loose object and a reference to it, or a prepared pack
  * in place of another one: correctly, or with a mistake that run.py must find.
  *
+ * With RAW it makes the system calls itself; linked statically, nothing of it
+ * can be replaced by a library. The mode "handler" is the correct one with a
+ * handler for SIGTERM that returns.
+ *
  * usage: control MODE OBJECT OBJECT-PATH REFERENCE-FILE OLD-PACK, in the
  * repository; the name of the new pack and its files are in "new-pack".
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef RAW
+#include <sys/syscall.h>
+#define open(path, flags, ...) ((int)syscall(SYS_openat, AT_FDCWD, path, flags, ##__VA_ARGS__))
+#define write(fd, buf, n) syscall(SYS_write, fd, buf, n)
+#define rename(from, to) syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, 0)
+#define unlink(path) syscall(SYS_unlinkat, AT_FDCWD, path, 0)
+#define fsync(fd) syscall(SYS_fsync, fd)
+#endif
 
 static int ignore_errors;
 
@@ -41,6 +54,11 @@ static void publish(const char *from, const char *tmp, const char *to)
 	check(rename(tmp, to), to);
 }
 
+static void handler(int sig)
+{
+	(void)sig;
+}
+
 int main(int argc, char **argv)
 {
 	const char *mode = argv[1], *oid = argv[2], *object = argv[3], *ref = argv[4], *pack = argv[5];
@@ -49,6 +67,11 @@ int main(int argc, char **argv)
 	if (argc != 6)
 		return 129;
 	(void)oid;
+	if (!strcmp(mode, "handler")) {
+		/* Without SA_RESTART. */
+		struct sigaction action = { .sa_handler = handler };
+		sigaction(SIGTERM, &action, NULL);
+	}
 	if (!strcmp(mode, "pack-first") || !strcmp(mode, "pack-last")) {
 		int last = !strcmp(mode, "pack-last");
 		for (int i = 0; i < 2; i++) {
