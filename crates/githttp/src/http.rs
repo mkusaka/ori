@@ -2345,7 +2345,7 @@ pub fn http_get_strbuf(url: &[u8], result: Option<&mut Vec<u8>>, options: &mut H
 /// file is still around) the download is resumed.
 pub fn http_get_file(url: &[u8], filename: &[u8], options: &mut HttpGetOptions<'_>) -> HttpResult {
     let tmpfile = [filename, b".temp"].concat();
-    let fd = open(&tmpfile, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o666);
+    let fd = open_once(&tmpfile, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o666);
     if fd < 0 {
         error!("Unable to open local file {}", b(&tmpfile));
         return HttpResult::Error;
