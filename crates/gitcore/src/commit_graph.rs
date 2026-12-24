@@ -12,7 +12,7 @@ use crate::bswap::{get_be32, get_be64};
 use crate::chunk_format::{CHUNK_TOC_ENTRY_SIZE, ChunkFile, ChunkWriter, oid_version};
 use crate::commit::{
     COMMIT_NOT_FROM_GRAPH, GENERATION_NUMBER_INFINITY, GENERATION_NUMBER_V1_MAX, GENERATION_NUMBER_V2_OFFSET_MAX,
-    GENERATION_NUMBER_ZERO, list_append, list_count, list_free, list_iter, lookup_commit,
+    GENERATION_NUMBER_ZERO, list_count, list_free, list_insert_at, list_iter, lookup_commit,
     lookup_commit_reference_gently, prepare_commit_graft,
 };
 use crate::commit_slab::CommitSlab;
@@ -667,12 +667,14 @@ impl CommitGraph {
         if first == GRAPH_PARENT_NONE {
             return true;
         }
-        let mut pptr = list_append(g.parent_or_die(first), item.parents_cell());
+        // A commit that is parsed once more keeps the parents that it had after the new ones, as in C:
+        // `git upload-pack` names them twice to `git pack-objects` when it makes a commit unshallow.
+        let mut pptr = list_insert_at(g.parent_or_die(first), item.parents_cell());
         if second == GRAPH_PARENT_NONE {
             return true;
         }
         if second & GRAPH_EXTRA_EDGES_NEEDED == 0 {
-            list_append(g.parent_or_die(second), pptr);
+            list_insert_at(g.parent_or_die(second), pptr);
             return true;
         }
         let mut parent_data_pos = (second & GRAPH_EDGE_LAST_MASK) as usize;
@@ -685,7 +687,7 @@ impl CommitGraph {
                 return false;
             }
             let edge_value = get_be32(&g.map, edges.start + 4 * parent_data_pos);
-            pptr = list_append(g.parent_or_die(edge_value & GRAPH_EDGE_LAST_MASK), pptr);
+            pptr = list_insert_at(g.parent_or_die(edge_value & GRAPH_EDGE_LAST_MASK), pptr);
             parent_data_pos += 1;
             if edge_value & GRAPH_LAST_EDGE != 0 {
                 return true;
