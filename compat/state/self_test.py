@@ -64,9 +64,9 @@ def states(directory):
         ("a split index", "git update-index --split-index", ".git/index"),
         ("a ref", "git update-ref refs/heads/side HEAD~2", ".git/refs/heads/side"),
         ("a symbolic ref", "git symbolic-ref refs/x refs/heads/side", ".git/refs/x"),
-        ("a packed ref", "sed -i '' 's/v1$/v2/' .git/packed-refs", ".git/packed-refs"),
-        ("the message of a reflog", "sed -i '' '1s/$/x/' .git/logs/HEAD", ".git/logs/HEAD"),
-        ("the time of a reflog", "sed -i '' '1s/1112354055/1112354056/' .git/logs/HEAD", ".git/logs/HEAD"),
+        ("a packed ref", "sed 's/v1$/v2/' .git/packed-refs >sed.new && cat sed.new >.git/packed-refs && rm sed.new", ".git/packed-refs"),
+        ("the message of a reflog", "sed '1s/$/x/' .git/logs/HEAD >sed.new && cat sed.new >.git/logs/HEAD && rm sed.new", ".git/logs/HEAD"),
+        ("the time of a reflog", "sed '1s/1112354055/1112354056/' .git/logs/HEAD >sed.new && cat sed.new >.git/logs/HEAD && rm sed.new", ".git/logs/HEAD"),
         ("a loose object", "echo loose | git hash-object -w --stdin >/dev/null", ".git/objects/"),
         ("the contents of a loose object", flip(loose, 9), ".git/objects/"),
         ("a pack with other objects", "git repack -adq", ".git/objects/pack/pack-{"),
@@ -78,7 +78,7 @@ def states(directory):
         ("the target of a link", "ln -sf d l", "l"),
         ("an empty directory", "mkdir empty", "empty/"),
         ("a hard link", "ln a hard", "a"),
-        ("the end of a large file", "dd if=/dev/zero of=large bs=1m count=2 2>/dev/null; echo 1 >>large", "large"),
+        ("the end of a large file", "dd if=/dev/zero of=large bs=1048576 count=2 2>/dev/null; echo 1 >>large", "large"),
         ("a second temporary file with the same contents", "echo x >.merge_file_aaaaaa && echo x >.merge_file_bbbbbb", ".merge_file_{6fcf9dfbd479ed82} 1"),
     ]:
         changed, removed = repo.changes(script)
@@ -236,7 +236,9 @@ PROGRAM = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#ifdef __APPLE__
 #include <sys/sysctl.h>
+#endif
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -262,9 +264,13 @@ int main(int argc, char **argv)
 		pthread_cond_t c = PTHREAD_COND_INITIALIZER;
 		struct timespec t; struct timeval v;
 		time_t seconds = time(NULL);
+#ifdef __APPLE__
 		int cpus = 0, mib[2] = { CTL_HW, HW_AVAILCPU };
 		size_t len = sizeof(cpus);
 		sysctl(mib, 2, &cpus, &len, NULL, 0);
+#else
+		int cpus = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
 		gettimeofday(&v, NULL);
 		clock_gettime(CLOCK_REALTIME, &t);
 		printf("%ld %ld %ld", (long)seconds, (long)v.tv_sec, (long)t.tv_sec);
@@ -284,7 +290,7 @@ def observer(directory):
     (top / "s/libexec/git-core").mkdir(parents=True)
     (top / "s/share").mkdir()
     (top / "x.c").write_text(PROGRAM)
-    subprocess.run(["cc", "-w", "-Wl,-headerpad,0x1000", "-o", top / "s/bin/x", top / "x.c"], check=True)
+    subprocess.run(["cc", "-w", *(["-Wl,-headerpad,0x1000"] if sys.platform == "darwin" else ["-pthread"]), "-o", top / "s/bin/x", top / "x.c"], check=True)
     programs.observed(top / "s", top / "p")
     programs.observed(top / "s", top / "q", {"x"})
     check("leaves programs out", (top / "p/bin/x").exists() and not (top / "q/bin/x").exists())
@@ -312,11 +318,11 @@ def observer(directory):
         Path(f"{log}.same").write_text(str(start or ""))
         if not start:
             Path(f"{log}.same").unlink()
-        begin = time.monotonic()
+        begin, now = time.monotonic(), int(time.time() - .01)  # time() is a little behind on Linux.
         observe("clock")
         *shown, cpus = [int(n) for n in (top / "output").read_text().split()]
         check("shows it one processor" if start else "shows it all processors", (cpus == 1) == (start > 0), str(cpus))
-        start = start or int(time.time()) - 1
+        start = start or now
         check(f"lets a program begin at {start}", len(shown) == 5 and shown.pop(3) == 1 and .9 < time.monotonic() - begin < 9
               and all(0 <= n - start <= 1 for n in shown[:3]) and 1 <= shown[3] - start <= 3, str(shown))
     Path(f"{log}.same").unlink()
@@ -384,7 +390,7 @@ def runs(directory):
             return observe(f"{base}; GIT_DIR=$(cat other) git rev-parse")
         kinds = {kind for kind, *_ in compare.compare_processes(after(one), after(two), "")}
         check(f"finds the {name}", name in kinds, str(kinds))
-    long = [observe(f"cd r; (dd if=/dev/zero bs=1m count=2; echo {end}) 2>/dev/null >l; "
+    long = [observe(f"cd r; (dd if=/dev/zero bs=1048576 count=2; echo {end}) 2>/dev/null >l; "
                     "git update-ref refs/l $(git hash-object -w l); git cat-file blob refs/l")
             for end in "12"]
     ends = [[compare.text(v, None) for v in (x, y)] for kind, *_, x, y in compare.compare_processes(*long, "") if kind == "stdout"]

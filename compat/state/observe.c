@@ -24,10 +24,13 @@
  *
  * The log is opened for each record, so that the program finds the same file
  * descriptors as without the library.
+ *
+ * What depends on the system is in observe_macos.h and observe_linux.h: how the
+ * functions of the C library are replaced, and what it does without calling them.
  */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <libproc.h>
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
@@ -40,13 +43,26 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
-#include <sys/sysctl.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #define CAP (1 << 20)
+
+static void stream(int which, const void *data, ssize_t len);
+static void output(int fd, const void *data, ssize_t len);
+static ssize_t my_write(int fd, const void *data, size_t len);
+static ssize_t my_pwrite(int fd, const void *data, size_t len, off_t offset);
+static int my_fcntl(int fd, int command, ...);
+/* From the clock of the system to that of the program, see same_clock(). */
+static int64_t shift;
+
+#ifdef __APPLE__
+#include "observe_macos.h"
+#else
+#include "observe_linux.h"
+#endif
 
 struct head {
 	uint32_t magic, len;
@@ -60,7 +76,7 @@ static _Atomic int64_t lost;
 
 static void record(int type, int64_t a, int64_t b, const void *data, size_t len)
 {
-	struct head h = { 0x5342534f, (uint32_t)len, type, getpid(), a, b, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) };
+	struct head h = { 0x5342534f, (uint32_t)len, type, getpid(), a, b, uptime() };
 	struct iovec v[2] = { { &h, sizeof(h) }, { (void *)data, len } };
 	int fd, saved = errno;
 	int64_t missing;
@@ -145,17 +161,13 @@ static void output(int fd, const void *data, ssize_t len)
 		stream(which, data, len);
 }
 
-#define INTERPOSE(mine, theirs) \
-	__attribute__((used, section("__DATA,__interpose"))) \
-	static const struct { const void *a, *b; } interpose_##theirs = { (const void *)mine, (const void *)theirs };
-
 static ssize_t my_write(int fd, const void *data, size_t len)
 {
 	ssize_t ret = write(fd, data, len);
 	output(fd, data, ret);
 	return ret;
 }
-INTERPOSE(my_write, write)
+INTERPOSE_IO(my_write, write)
 
 static ssize_t my_pwrite(int fd, const void *data, size_t len, off_t offset)
 {
@@ -185,41 +197,6 @@ static ssize_t my_writev(int fd, const struct iovec *v, int n)
 }
 INTERPOSE(my_writev, writev)
 
-/* These write to the descriptor within the C library. */
-static int my_vdprintf(int fd, const char *format, va_list args)
-{
-	char *text;
-	int len = vasprintf(&text, format, args);
-	if (len >= 0) {
-		if (my_write(fd, text, len) != len)
-			len = -1;
-		free(text);
-	}
-	return len;
-}
-INTERPOSE(my_vdprintf, vdprintf)
-
-static int my_dprintf(int fd, const char *format, ...)
-{
-	va_list args;
-	int ret;
-	va_start(args, format);
-	ret = my_vdprintf(fd, format, args);
-	va_end(args);
-	return ret;
-}
-INTERPOSE(my_dprintf, dprintf)
-
-static void my_perror(const char *s)
-{
-	const char *error = strerror(errno);
-	if (s && *s)
-		my_dprintf(2, "%s: %s\n", s, error);
-	else
-		my_dprintf(2, "%s\n", error);
-}
-INTERPOSE(my_perror, perror)
-
 static ssize_t my_read(int fd, void *data, size_t len)
 {
 	ssize_t ret = read(fd, data, len);
@@ -227,7 +204,7 @@ static ssize_t my_read(int fd, void *data, size_t len)
 		stream(0, data, ret);
 	return ret;
 }
-INTERPOSE(my_read, read)
+INTERPOSE_IO(my_read, read)
 
 static void duplicated(int from, int to)
 {
@@ -274,25 +251,6 @@ static int my_close(int fd)
 	return close(fd);
 }
 INTERPOSE(my_close, close)
-
-/* The C library does not call write() and read() through the table that is replaced. */
-static int (*stdio_write)(void *, const char *, int);
-static int (*stdio_read)(void *, char *, int);
-
-static int my_stdio_write(void *cookie, const char *data, int len)
-{
-	int ret = stdio_write(cookie, data, len);
-	output(fileno((FILE *)cookie), data, ret);
-	return ret;
-}
-
-static int my_stdio_read(void *cookie, char *data, int len)
-{
-	int ret = stdio_read(cookie, data, len);
-	if (!fileno((FILE *)cookie))
-		stream(0, data, ret);
-	return ret;
-}
 
 static pid_t my_fork(void)
 {
@@ -378,18 +336,19 @@ INTERPOSE(my_waitpid, waitpid)
  * The clock of a program begins with the second in the file LOG.same, if there is one, and goes on
  * from there: programs of two runs see the same time. See Recorder in run.py.
  */
-static int64_t shift;
-
 static void same_clock(void)
 {
 	char name[PATH_MAX + 8], text[32] = "";
 	int saved = errno, fd;
+	struct timespec now;
 
 	snprintf(name, sizeof(name), "%s.same", logfile);
 	fd = open(name, O_RDONLY | O_CLOEXEC);
 	if (fd >= 0) {
-		if (read(fd, text, sizeof(text) - 1) > 0)
-			shift = strtoll(text, NULL, 10) * 1000000000 - (int64_t)clock_gettime_nsec_np(CLOCK_REALTIME);
+		if (read(fd, text, sizeof(text) - 1) > 0) {
+			clock_gettime(CLOCK_REALTIME, &now);
+			shift = (strtoll(text, NULL, 10) - now.tv_sec) * 1000000000LL - now.tv_nsec;
+		}
 		close(fd);
 	}
 	errno = saved;
@@ -442,28 +401,19 @@ static time_t my_time(time_t *t)
 }
 INTERPOSE(my_time, time)
 
-/* Its limit is a time of that clock. */
+/*
+ * Its limit is a time of that clock. Then there is one processor, too (my_sysctl(), my_sysconf()): which
+ * thread finds a delta first decides about the bytes of a pack.
+ */
 static int my_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex, const struct timespec *limit)
 {
 	struct timespec t = *limit;
 
-	if (shift)
+	if (shift && limit_is_realtime(cond))
 		add(&t, -shift);
 	return pthread_cond_timedwait(cond, mutex, &t);
 }
 INTERPOSE(my_pthread_cond_timedwait, pthread_cond_timedwait)
-
-/* Then there is one processor, too: which thread finds a delta first decides about the bytes of a pack. */
-static int my_sysctl(int *name, u_int n, void *old, size_t *len, void *new, size_t newlen)
-{
-	int ret = sysctl(name, n, old, len, new, newlen);
-
-	if (!ret && shift && n == 2 && name[0] == CTL_HW && (name[1] == HW_AVAILCPU || name[1] == HW_NCPU) &&
-	    old && len && *len == sizeof(int))
-		*(int *)old = 1;
-	return ret;
-}
-INTERPOSE(my_sysctl, sysctl)
 
 /* Waits for the next second if the file exists, see Recorder in run.py. */
 static void next_second(const char *suffix)
@@ -533,17 +483,13 @@ __attribute__((constructor)) static void start(int argc, char *const *argv, char
 	int32_t up[24];
 	int n = 0, variables = 0;
 	char *variable[256] = { NULL };
-	struct proc_bsdinfo info;
 
 	(void)argc;
 	if (!name || strlen(name) >= sizeof(logfile))
 		return;
 	strcpy(logfile, name);
-	for (pid_t pid = getppid(); pid > 1 && n < 24; pid = info.pbi_ppid) {
+	for (pid_t pid = getppid(); pid > 1 && n < 24; pid = parent_of(pid))
 		up[n++] = pid;
-		if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info))
-			break;
-	}
 	next_second(".tick");
 	same_clock();
 	record('A', 0, 0, up, n * sizeof(*up));
@@ -555,10 +501,6 @@ __attribute__((constructor)) static void start(int argc, char *const *argv, char
 			variable[variables++] = envp[i];
 	qsort(variable, variables, sizeof(*variable), compare_strings);
 	record_strings('G', 0, 0, "", variable);
-	stdio_write = stdout->_write;
-	stdout->_write = my_stdio_write;
-	stderr->_write = my_stdio_write;
-	stdio_read = stdin->_read;
-	stdin->_read = my_stdio_read;
+	observe_stdio();
 	errno = saved;
 }
