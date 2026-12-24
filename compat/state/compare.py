@@ -10,9 +10,10 @@ changes it.
 import argparse, base64, collections, difflib, fnmatch, functools, io, json, os, re, sys, tarfile, zipfile, zlib
 from pathlib import Path
 
-import processes, programs, snapshot
-
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(1, str(ROOT / "compat"))
+import events, processes, programs, snapshot
+
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
 
 
@@ -398,11 +399,15 @@ def about(rules, kind, where):
 def by_rules(rules, a, b):
     """The lines that rules explain, as an expression, and the class: the last one in EXAMINED
     of the rules that are needed, or empty if something is left. a and b are lists of lines."""
-    simple = [r for r in rules if r[3] not in ("*", "order", *FORMS) and not r[3].startswith(("words ", "order ", "distinct ", "each ", "block "))]
+    simple = [r for r in rules if r[3] not in ("*", "order", "marks", *FORMS) and not r[3].startswith(("words ", "order ", "distinct ", "each ", "block "))]
     explained = "|".join(r[3] for r in simple) or "(?!)"
     left = [[line for line in lines if not re.fullmatch(explained, line)] for lines in (a, b)]
     needed = [r[4] for r in simple if any(re.fullmatch(r[3], line) for line in changes(a, b))]
     for _, _, _, lines, rule, _ in rules:
+        if lines == "marks":  # of racy entries: one side has the size of the file, see snapshot.py, the other 0
+            if left[0] != left[1] and racy(*left):
+                return "(?!)", max(needed + [rule], key=EXAMINED.index)
+            continue
         if lines in FORMS:
             shown = [FORMS[lines](side) for side in (a, b)]
             if shown[0] == shown[1]:
@@ -627,6 +632,7 @@ def differences(out):
       not repeated      another pair does not have the difference, or it is one in marks of racy entries
                         without that proof; the cause is not known
       unclear           another run of upstream differs there in another way
+      not run (...)     the last of the repeated runs of a script in ../events.tsv met a new start of fseventsd, too
     or empty, if it was in all pairs or in one with the same forced clock. An object counts as the same under another
     name if only times and object names in it differ.
     What differs only in these is judged by them alone."""
@@ -745,17 +751,25 @@ def differences(out):
                 elif key in pinned:  # what is left, without the times
                     found[key] = *difference, *pinned[key][3:5], rule
     result = {**pinned, **found}
-    if any(d[-1] == "" for d in result.values()) and (beside := stable(out)):
+    if any(d[-1] == "" for d in result.values()) and (beside := stable(out)) and not lost(beside):
         still = {d[:3] for d in differences(beside) if d[-1] in UNEXPLAINED}
         for key, (*difference, rule) in result.items():
             if rule == "" and key[0] != "left" and key not in still and all(
                     Run(run, store).outcome(key[1]) == runs["upstream"].outcome(key[1]) for run in beside.iterdir() if run.is_dir()):
                 result[key] = *difference, "stable sort"
-    return list(result.values())
+    return [*result.values(), *lost(out)]
 
 
-UNEXPLAINED = "", "unclear", "not repeated"
-CLASSES = *EXAMINED, "nondeterministic", "clock", "timing", "not repeated", "unclear", ""
+def lost(out):
+    """Whatever else is found, the script counts as open."""
+    record = out / "events.json"
+    if record.exists() and json.loads(record.read_text())["lost"]:
+        return [("events", "", "", "-", "-", events.LOST)]
+    return []
+
+
+UNEXPLAINED = "", "unclear", "not repeated", events.LOST
+CLASSES = *EXAMINED, "nondeterministic", "clock", "timing", *UNEXPLAINED[::-1]
 
 
 def is_open(found):
@@ -1024,6 +1038,9 @@ def summary(base, lane):
         print(out.name, len(ori.states), total, "timeout" if ori.result["timeout"] else ori.result["exit"],
               count(found) + (f" NOT RECORDED: {problem}" if problem else ""), sep="\t")
         unexplained += [(out.name, *d) for d in found if d[-1] in (*UNEXPLAINED, "clock", "timing", *EXAMINED[2:])]
+    print("# script\truns before the last one, repeated since fseventsd started again meanwhile, see events.py")
+    for out in sorted((base / "repeated" / lane).glob("*")):
+        print(out.name.replace(".", "\t"), count(differences(out)), sep="\t")
     print("# script\tprogram that a run of this side left running, also if both did")
     for name, side, command in sorted(servers):
         print(name, side, command[:300].replace(str(WORK), "<work>"), sep="\t")

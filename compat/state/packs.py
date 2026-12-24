@@ -124,6 +124,12 @@ class Layer:
             [(oid.hex(), shown.get(names[p], names[p])) for oid, p in zip(own, pack)]
 
 
+def first_position(data):
+    """The lowest position in the reverse index of a multi-pack-index: the number of objects below it."""
+    table = [(data[i:i + 4], int.from_bytes(data[i + 4:i + 12], "big")) for i in range(12, 12 + 12 * (data[6] + 1), 12)]
+    return next((min(numbers(data[a:b]), default=0) for (k, a), (_, b) in zip(table, table[1:]) if k == b"RIDX"), 0)
+
+
 def layer_text(layer, names):
     head, packs, objects = layer.lines
     return "\n".join([*head, *packs, *sorted(f"{names.get(oid)} {pack}" for oid, pack in objects)])

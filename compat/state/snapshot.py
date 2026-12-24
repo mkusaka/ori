@@ -16,7 +16,8 @@ NORMALISED = {
     "index-stat": "Times, device, inode and owner of the entries of an index differ between runs. Each entry shows "
                   "instead whether they are those of the file in the work tree (and which are not), all zero, or whether "
                   "there is no file; the size stays. The bytes have these data and the hash of them, so no hash is kept.",
-    "index-untracked": "The same data of the directories in the untracked cache; of the two exclude files only whether they are zero.",
+    "index-untracked": "The same data of the directories in the untracked cache; "
+                       "of core.excludesFile only whether they are zero, and the size.",
     "index-fsmonitor": "The token of the fsmonitor extension contains times and process ids of the daemon.",
     "shared-index-name": "The name of a shared index is the hash of a file with stat data; it is replaced by that of "
                          "the normal form, also in the link extension.",
@@ -204,17 +205,18 @@ def parse_untracked(data, rawsz, worktrees):
     return out
 
 
-def recorded_stat(fields, name, worktrees):
-    """What the times, the inode and so on in an index are, by the file itself."""
+def recorded_stat(fields, name, worktrees, size=0):
+    """What the times, the inode and so on in an index are, by the file itself; a size may also be 0."""
     ctime, ctime_ns, mtime, mtime_ns, dev, ino, uid, gid = fields
     if not any(fields):
         return "zero"
     for worktree in worktrees:
         try:
-            current = stat_fields(os.lstat(os.path.join(os.fsencode(worktree), name)))
+            st = os.lstat(os.path.join(os.fsencode(worktree), name))
         except (OSError, ValueError):
             continue
-        return "file" + "".join(f"-{k}" for k, x, y in zip(STAT_FIELDS, current, ((ctime, ctime_ns), (mtime, mtime_ns), dev, ino, uid, gid)) if x != y)
+        return "file" + "".join(f"-{k}" for k, x, y in zip(STAT_FIELDS, stat_fields(st), ((ctime, ctime_ns), (mtime, mtime_ns), dev, ino, uid, gid)) if x != y) \
+            + ("-size" if size not in (0, st.st_size & 0xffffffff) else "")
     return "no file"
 
 
@@ -270,7 +272,7 @@ def parse_index(data, worktrees, shared):
             name = r.until(b"\0")
             if any(r.take((start - r.position) % 8)):
                 raise Corrupt("padding")
-        state = recorded_stat((*fields[:6], *fields[7:9]), name, worktrees)
+        state = recorded_stat((*fields[:6], *fields[7:9]), name, worktrees if name else (), size)
         out.append(f"{mode:06o} {oid} {flags >> 12 & 3} {show(name)}\tstat {state} size {size} "
                    f"valid {flags >> 15} extended {flags >> 14 & 1} flags {extended:04x} length {flags & 0xfff}{more}")
     entries_end, headers = r.position, b""
@@ -790,6 +792,13 @@ class Snapshots:
                     except (Corrupt, OSError, struct.error, IndexError):
                         self.cache[key] = m[1], b"corrupt"
                 self.packs[m[1]] = self.cache[key][0]
+            elif base.endswith(".idx") and key not in self.cache:  # tests give them other names
+                self.cache[key] = None
+                try:
+                    pack = packs.Pack(Path(self.root, path).read_bytes())
+                    self.indexes[base[:-4]] = self.owners[pack.checksum] = pack
+                except (Corrupt, OSError, struct.error, IndexError):
+                    pass
             elif m := SHARED.match(base):
                 if key not in self.cache:
                     try:
@@ -814,9 +823,19 @@ class Snapshots:
             if data[:4] == b"MIDX" and checksum(data, rawsz).endswith("valid"):
                 below, name = None, data[-rawsz:].hex()
                 if path.endswith(".midx"):
-                    chain = (directory / "multi-pack-index-chain").read_text().split()
-                    if (n := chain.index(name)):
-                        below = self.owners.get(bytes.fromhex(chain[n - 1])) or self.layer(f"{path.rpartition('/')[0]}/multi-pack-index-{chain[n - 1]}.midx")
+                    try:
+                        chain = (directory / "multi-pack-index-chain").read_text().split()
+                    except OSError:
+                        chain = []
+
+                    def of(other):
+                        return self.owners.get(bytes.fromhex(other)) or self.layer(f"{path.rpartition('/')[0]}/multi-pack-index-{other}.midx")
+                    if name not in chain:
+                        # The file does not name its base. Its positions begin after the objects of that; Layer checks them.
+                        first = packs.first_position(data)
+                        below = next((layer for other in reversed(chain) if (layer := of(other)) and len(layer.lexical) == first), None) if first else None
+                    elif n := chain.index(name):
+                        below = of(chain[n - 1])
                 try:
                     reverse = (directory / f"multi-pack-index-{name}.rev").read_bytes()
                 except OSError:

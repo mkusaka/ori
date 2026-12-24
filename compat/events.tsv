@@ -1,0 +1,19 @@
+# kind	name; see events.py. Made by reading for fsmonitor--daemon, core.fsmonitor=true and scalar.
+# Starts the daemon through core.fsmonitor=true ("slow status advice ... and fsmonitor").
+script	t7508-status.sh
+script	t7527-builtin-fsmonitor.sh
+script	t9210-scalar.sh
+script	t9211-scalar-clone.sh
+case	other_side	cd r && ~/up fsmonitor--daemon start; git fsmonitor--daemon status; git config core.fsmonitor true; git status -s; echo y >a; echo y >d/y; git status -s; ~/up status -s; git ls-files -f; git fsmonitor--daemon stop; ~/up fsmonitor--daemon status
+case	other_side	cd r && git fsmonitor--daemon start; ~/up fsmonitor--daemon status; ~/up config core.fsmonitor true; ~/up status -s; echo y >a; echo y >d/y; ~/up status -s; git status -s; ~/up ls-files -f; ~/up fsmonitor--daemon stop; git fsmonitor--daemon status
+case	scalar	sh ./daemon flat register flat
+case	scalar	sh ./daemon one/src register one
+case	scalar	git config --global core.fsmonitor false; sh ./daemon two/src register two
+case	scalar	cd one && scalar run config; cd ..; r=$?; sh ./end; exit $r
+case	scalar	scalar run all one; echo "=$?"; find one/src/.git -name "*.pack" -o -name "*graph*" | wc -l; rm -rf one; r=$?; sh ./end; exit $r
+case	scalar_clone	git config --global --unset-all hook.listen.event; sh ./daemon cl/src clone file://$PWD/source cl
+case	statuses	scalar; scalar nosuch; scalar list; scalar register nosuch; scalar unregister nosuch; scalar unregister; scalar run nosuch; scalar run fetch nosuch; scalar delete nosuch; scalar delete .; scalar reconfigure; scalar reconfigure --all; scalar version x; scalar diagnose nosuch; scalar clone nosuch x; scalar help
+nextest	gitcore::fsmonitor_daemon watches_the_work_tree
+nextest	gitcore::fsmonitor_daemon watches_a_separate_git_dir
+nextest	gitcore::fsmonitor_daemon stops_without_its_repository
+nextest	gitcore::fsmonitor_daemon index_uses_the_daemon
