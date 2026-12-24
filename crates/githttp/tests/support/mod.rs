@@ -3,6 +3,9 @@
 //! how it is found.
 #![allow(dead_code)]
 
+#[path = "../../../ori/tests/programs/mod.rs"]
+mod programs;
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -176,6 +179,7 @@ pub struct Test {
 
 impl Drop for Test {
     fn drop(&mut self) {
+        programs::check_others(&self.root.join("another-git"));
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -251,10 +255,16 @@ impl Test {
         std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
     }
 
+    /// `$PATH` with the programs of `dir`.
+    pub fn path(&self, dir: &Path) -> String {
+        let others = self.root.join("another-git");
+        format!("{}:{}:/usr/bin:/bin", dir.display(), programs::refuse_others(&others).display())
+    }
+
     pub fn command(&self, program: &Path) -> Command {
         let mut cmd = Command::new(program);
         cmd.current_dir(self.root.join("repo")).env_clear();
-        cmd.env("PATH", format!("{}:/usr/bin:/bin", self.upstream.display()));
+        cmd.env("PATH", self.path(&self.upstream));
         cmd.env("HOME", self.root.join("home")).env("GIT_EXEC_PATH", &self.upstream).env("GIT_CONFIG_NOSYSTEM", "1");
         cmd.env("LC_ALL", "C").env("GIT_TEMPLATE_DIR", "").env("GIT_TERMINAL_PROMPT", "0");
         cmd.env("GIT_ASKPASS", self.root.join("askpass"));

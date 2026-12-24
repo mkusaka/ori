@@ -4,6 +4,8 @@
 //! looked for in `$ORI_WORK/upstream`, and otherwise in `.work/upstream` below
 //! any parent directory.
 
+mod programs;
+
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -39,6 +41,7 @@ struct Outcome {
 
 impl Drop for Pair {
     fn drop(&mut self) {
+        programs::check_others(&self.root.join("another-git"));
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -72,7 +75,7 @@ impl Pair {
             std::fs::create_dir_all(pair.root.join(side).join("dir")).unwrap();
             std::fs::create_dir(pair.root.join(side).join("bin")).unwrap();
         }
-        symlink(env!("CARGO_BIN_EXE_git"), pair.root.join("ours/bin/git")).unwrap();
+        programs::install(Path::new(env!("CARGO_BIN_EXE_git")), &pair.root.join("ours/bin"));
         symlink(pair.upstream.join("git"), pair.root.join("theirs/bin/git")).unwrap();
         pair.upstream_git(&["init", "-q", "."]);
         Some(pair)
@@ -103,7 +106,9 @@ impl Pair {
         let exec_path = if side == "ours" { &bin } else { &self.upstream };
         let mut cmd = Command::new(bin.join("git"));
         cmd.current_dir(&dir).env_clear();
-        cmd.env("PATH", format!("{}:{}:/usr/bin:/bin", bin.display(), dir.display()));
+        let others = self.root.join("another-git");
+        let others = programs::refuse_others(&others);
+        cmd.env("PATH", format!("{}:{}:{}:/usr/bin:/bin", bin.display(), dir.display(), others.display()));
         cmd.env("HOME", &dir).env("GIT_EXEC_PATH", exec_path).env("GIT_CONFIG_NOSYSTEM", "1");
         cmd.env("LC_ALL", "C").env("GIT_TEMPLATE_DIR", "").env("GIT_TERMINAL_PROMPT", "0");
         cmd
@@ -766,6 +771,8 @@ struct Alone(PathBuf);
 
 impl Drop for Alone {
     fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0.with_extension("bin"));
+        programs::check_others(&self.0.with_extension("another-git"));
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -774,13 +781,18 @@ impl Alone {
     fn new(name: &str) -> Alone {
         let root = std::env::temp_dir().join(format!("ori-{name}-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.with_extension("bin")).unwrap();
+        programs::install(Path::new(env!("CARGO_BIN_EXE_git")), &root.with_extension("bin"));
         Alone(root)
     }
 
     fn git(&self, args: &[&str], env: &[(&str, &str)], input: &str) -> std::process::Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_git"));
         cmd.current_dir(&self.0).args(args).env("HOME", &self.0).env("GIT_CONFIG_NOSYSTEM", "1").env("LC_ALL", "C");
-        cmd.env("GIT_EXEC_PATH", Path::new(env!("CARGO_BIN_EXE_git")).parent().unwrap());
+        let bin = self.0.with_extension("bin");
+        let others = self.0.with_extension("another-git");
+        cmd.env("PATH", format!("{}:{}:/usr/bin:/bin", bin.display(), programs::refuse_others(&others).display()));
+        cmd.env("GIT_EXEC_PATH", bin);
         for who in ["AUTHOR", "COMMITTER"] {
             cmd.env(format!("GIT_{who}_NAME"), "A").env(format!("GIT_{who}_EMAIL"), "a@b");
         }
@@ -795,6 +807,26 @@ impl Alone {
         files(&self.0, "", &mut found);
         found
     }
+}
+
+/// The programs of the system are not taken for ours: they are found only where
+/// ours are missing, and then they fail.
+#[test]
+fn programs_of_another_git() {
+    let alone = Alone::new("another");
+    let others = alone.0.join("another-git");
+    let run = |path: &Path, script: &str| {
+        let path = format!("{}:{}:/usr/bin:/bin", path.display(), programs::refuse_others(&others).display());
+        let out = Command::new("/bin/sh").args(["-c", script]).env("PATH", path).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    let bin = alone.0.with_extension("bin");
+    for name in ["git", "git-upload-pack", "git-receive-pack", "git-upload-archive", "git-shell"] {
+        assert_eq!(run(&bin, &format!("command -v {name}")), (Some(0), format!("{}/{name}\n", bin.display())));
+    }
+    programs::check_others(&others);
+    assert_eq!(run(&alone.0, "git-upload-pack .").0, Some(99));
+    assert!(std::panic::catch_unwind(|| programs::check_others(&others)).is_err());
 }
 
 /// Upstream stops at a reference that it cannot migrate, removes the old
@@ -907,13 +939,6 @@ fn git_dir_of_merge_programs() {
     for side in ["theirs", "ours"] {
         symlink("dir", pair.root.join(side).join("link")).unwrap();
     }
-    for program in ["resolve", "octopus", "one-file"] {
-        symlink(
-            Path::new(env!("CARGO_BIN_EXE_git")).with_file_name(format!("git-merge-{program}")),
-            pair.root.join("ours/bin").join(format!("git-merge-{program}")),
-        )
-        .unwrap();
-    }
     for (program, remotes) in [("resolve", &["theirs"][..]), ("octopus", &["theirs", "more"])] {
         for (git_dir, pwd) in [
             (".git", ""),
@@ -969,7 +994,8 @@ fn case_in_locales() {
     pair.compare(&["-c", "user.name=a", "-c", "user.email=a@x", "commit", "-q", "--allow-empty", "-m", "x"], "");
     let mut locales = Vec::new();
     for locale in ["C", "en_US.UTF-8", "en_US.ISO8859-1", "de_DE.ISO-8859-1", "tr_TR.ISO8859-9"] {
-        let env = [("LC_ALL", locale)];
+        // Only upstream may have been installed with translations.
+        let env = [("LC_ALL", locale), ("LANGUAGE", "en")];
         let ignore_case = ["-c", "core.ignorecase=true"];
         for config in [&[][..], &ignore_case] {
             let run = |args: &[&str], input: &[u8]| pair.compare_env(&[config, args].concat(), &env, input);
@@ -995,7 +1021,7 @@ fn case_in_locales() {
         // An argument that is not UTF-8.
         let [theirs, ours] = ["theirs", "ours"].map(|side| {
             let mut cmd = pair.command(side);
-            cmd.env("LC_ALL", locale).args(["interpret-trailers", "--if-exists=addIfDifferent", "--trailer"]);
+            cmd.envs(env).args(["interpret-trailers", "--if-exists=addIfDifferent", "--trailer"]);
             cmd.arg(std::ffi::OsStr::from_bytes(b"Key: \xe3")).arg(pair.root.join(side).join("message"));
             std::fs::write(pair.root.join(side).join("message"), b"x\n\nKey: \xc3\n").unwrap();
             let out = cmd.output().unwrap();
@@ -1012,7 +1038,7 @@ fn case_in_locales() {
         pair.compare(&["branch", branch], "");
     }
     for locale in ["C", "en_US.UTF-8", "en_US.ISO8859-1"] {
-        let env = [("LC_ALL", locale)];
+        let env = [("LC_ALL", locale), ("LANGUAGE", "en")];
         for sort in ["--sort=refname", "--sort=-refname", "--sort=contents:subject"] {
             pair.compare_env(&["for-each-ref", "--ignore-case", sort], &env, "");
             pair.compare_env(&["branch", "--ignore-case", sort], &env, "");

@@ -5,6 +5,9 @@
 //! On macOS, `--features openssl` needs an upstream that is built with
 //! `NO_APPLE_COMMON_CRYPTO=1` in `.work/upstream-openssl`.
 
+#[path = "../../ori/tests/programs/mod.rs"]
+mod programs;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -162,6 +165,7 @@ struct Test {
 
 impl Drop for Test {
     fn drop(&mut self) {
+        programs::check_others(&self.root.join("another-git"));
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -203,7 +207,10 @@ impl Test {
         std::fs::write(self.root.join(".gitconfig"), format!("[imap]\n{config}")).unwrap();
         let mut cmd = Command::new(program);
         cmd.current_dir(&self.root).env_clear().env("HOME", &self.root).env("GIT_CONFIG_NOSYSTEM", "1");
-        cmd.env("PATH", format!("{}:/usr/bin:/bin", self.upstream.display())).env("GIT_EXEC_PATH", &self.upstream);
+        let others = self.root.join("another-git");
+        let others = programs::refuse_others(&others).display();
+        cmd.env("PATH", format!("{}:{others}:/usr/bin:/bin", self.upstream.display()))
+            .env("GIT_EXEC_PATH", &self.upstream);
         cmd.env("SSL_CERT_FILE", self.root.join("trusted.pem"));
         cmd.env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0").env("GIT_CEILING_DIRECTORIES", &self.root);
         cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
