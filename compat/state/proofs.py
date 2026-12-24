@@ -77,6 +77,20 @@ def rewritten(git, _):
         print(f"  {name}: size {t.size('test.t')}, rot13.sh started {len(started.read_text().split()) if started.exists() else 0} times")
 
 
+def reused(git, _):
+    """t0021.16, git commit -m one: the numbers of its summary. `big` is one line in the index and 128 KiB of binary data
+    in the working tree. As its filter is gone, it is read from there, unless its size in the index is 0, see big."""
+    for name, ns in ("index and file in the same second, index later", 900_000_000), ("index in the next second", 10 ** 9):
+        t = Trash(git)
+        t.sh("git init -q; test-tool genrandom foo 131073 >big; echo 'big filter=f' >.gitattributes; git config filter.f.clean 'echo xyzzy'")
+        s = (int(time.time()) - 5) * 10 ** 9
+        os.utime(t.path / "big", ns=(s + 5 * 10 ** 8,) * 2)
+        t.sh("git add big; rm .gitattributes")
+        os.utime(t.path / ".git/index", ns=(s + ns,) * 2)
+        t.sh("echo x >x; git add x")
+        print(f"  {name}: size {t.size('big')}, {t.sh('git commit -m one').splitlines()[2].strip()}")
+
+
 def refreshed(git, _):
     """t3600.63: git rm runs git status in the submodule, which writes its index again only if a file in it has
     the second of the index."""
@@ -255,7 +269,7 @@ def counted(t, times, script, status):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, rewritten, refreshed, copied, orders, not_our_ref, split, filter_program, patterns, duplicates, delta_threads, helper_end, push_options)}
+PROOFS = {f.__name__: f for f in (big, rewritten, reused, refreshed, copied, orders, not_our_ref, split, filter_program, patterns, duplicates, delta_threads, helper_end, push_options)}
 
 
 def main():

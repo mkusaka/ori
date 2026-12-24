@@ -7,7 +7,7 @@ A difference is found where it begins: the state of a path is reported for the
 first test after which it differs, and again after each test in which one side
 changes it.
 """
-import argparse, collections, difflib, fnmatch, functools, io, json, os, re, sys, tarfile, zipfile, zlib
+import argparse, base64, collections, difflib, fnmatch, functools, io, json, os, re, sys, tarfile, zipfile, zlib
 from pathlib import Path
 
 import processes, programs, snapshot
@@ -281,8 +281,25 @@ def compare_runs(a, b, runs=()):
 
 
 # Read once: a run that takes hours must not get rules that its code does not know.
-RULES = [line.split("\t") for line in Path(__file__).with_name("differences.tsv").read_text().splitlines()
-         if line and not line.startswith("#")]
+DIFFERENCES = Path(__file__).with_name("differences.tsv")
+SYSTEMS = {"darwin": ("darwin",), "linux": ("linux",), "both": ("darwin", "linux")}
+
+
+def read_rules(content, system=None):
+    """[script, kind, where, lines, class, reason] of the rules for a system, or of all. Each rule must say for which it is."""
+    found = []
+    for number, line in enumerate(content.splitlines(), 1):
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if len(fields) != 7 or fields[1] not in SYSTEMS:
+            raise SystemExit(f"{DIFFERENCES.name}:{number}: a rule needs seven fields, the second one of {', '.join(SYSTEMS)}")
+        if system is None or system in SYSTEMS[fields[1]]:
+            found.append([fields[0], *fields[2:]])
+    return found
+
+
+RULES = read_rules(DIFFERENCES.read_text(), sys.platform)
 
 
 def examined():
@@ -382,6 +399,11 @@ def by_rules(rules, a, b):
     """The lines that rules explain, as an expression, and the class: the last one in EXAMINED
     of the rules that are needed, or empty if something is left. a and b are lists of lines."""
     for _, _, _, lines, rule, _ in rules:
+        if lines in FORMS:
+            shown = [FORMS[lines](side) for side in (a, b)]
+            if shown[0] == shown[1]:
+                return "(?!)", rule
+            continue
         way, _, besides = lines.partition(" but ") if lines.startswith(("order but ", "distinct but ")) else (lines, "", "(?!)")
         rest = [[x for x in side if not re.fullmatch(besides, x)] for side in (a, b)]
         some = way.startswith("order of ") and [[x for x in side if not re.fullmatch(way[9:], x)] for side in (a, b)]
@@ -390,11 +412,134 @@ def by_rules(rules, a, b):
                 some and some[0] == some[1] and sorted(a) == sorted(b)) or lines.startswith("words ") and all(
                 re.fullmatch(lines[6:], word) for word in changes(" ".join(a).split(), " ".join(b).split())):
             return "(?!)", rule
-    rules = [r for r in rules if r[3] not in ("*", "order") and not r[3].startswith(("words ", "order ", "distinct ", "each "))]
+    rules = [r for r in rules if r[3] not in ("*", "order", *FORMS) and not r[3].startswith(("words ", "order ", "distinct ", "each "))]
     explained = "|".join(r[3] for r in rules) or "(?!)"
     left = [[line for line in lines if not re.fullmatch(explained, line)] for lines in (a, b)]
     needed = [r[4] for r in rules if any(re.fullmatch(r[3], line) for line in changes(a, b))]
     return explained, max(needed, key=EXAMINED.index) if needed and left[0] == left[1] else ""
+
+
+ARMOUR = "-----BEGIN PGP SIGNATURE-----", "-----END PGP SIGNATURE-----"
+
+
+def checksum(data):
+    """That of the armour of OpenPGP."""
+    value = 0xb704ce
+    for byte in data:
+        value ^= byte << 16
+        for _ in range(8):
+            value = value << 1 ^ (0x1864cfb if value & 0x800000 else 0)
+    return value.to_bytes(3)
+
+
+def signature_packet(data):
+    """A signature of OpenPGP (RFC 4880, 5.2) without what differs between two signatures of one key for the
+    same data: the time, the first bits of the hash, which covers the time, and the numbers of the signature itself."""
+    def lengths(data, i):
+        """Length and start of a subpacket."""
+        first = data[i]
+        if first < 192:
+            return first, i + 1
+        return ((first - 192 << 8) + data[i + 1] + 192, i + 2) if first < 255 else (int.from_bytes(data[i + 1:i + 5]), i + 5)
+    tag = data[0]
+    if tag & 0xc0 == 0xc0:
+        length, start = lengths(data, 1)
+    else:
+        size = 1 << (tag & 3)
+        length, start = int.from_bytes(data[1:1 + size]), 1 + size
+    body = data[start:]
+    if (tag & 0x3f if tag & 0x40 else tag >> 2 & 15) != 2 or tag & 0xc3 == 0x83 or len(body) != length or body[0] != 4:
+        raise ValueError("not one signature of version 4")
+    shown, i = [f"type {body[1]} key algorithm {body[2]} hash {body[3]}"], 4
+    for part in "hashed", "unhashed":
+        end = i + 2 + int.from_bytes(body[i:i + 2])
+        i += 2
+        while i < end:
+            size, i = lengths(body, i)
+            kind, value = body[i], body[i + 1:i + size]
+            shown.append(f"{part} {kind} {'<time>' if kind == 2 and len(value) == 4 else value.hex()}")
+            i += size
+        if i != end:
+            raise ValueError("wrong length")
+    i, numbers = i + 2, 0
+    while i < len(body):
+        i += 2 + (int.from_bytes(body[i:i + 2]) + 7) // 8
+        numbers += 1
+    if i != len(body) or not numbers:
+        raise ValueError("wrong length")
+    return "; ".join([*shown, f"{numbers} numbers"])
+
+
+def signatures(lines):
+    """Lines with each complete signature of GnuPG as what signature_packet() says; anything else stays as it is."""
+    out, i = [], 0
+    while i < len(lines):
+        prefix, begin, rest = lines[i].partition(ARMOUR[0])
+        end = next((k for k in range(i + 1, len(lines)) if lines[k] == prefix + ARMOUR[1]), 0) if begin and not rest else 0
+        block = [line[len(prefix):] for line in lines[i + 1:end] if line.startswith(prefix)]
+        try:
+            if not end or len(block) != end - i - 1 or "" not in block:
+                raise ValueError("incomplete")
+            empty = block.index("")
+            *data, check = block[empty + 1:]
+            if not re.fullmatch(r"=[A-Za-z0-9+/]{4}", check):
+                raise ValueError("no checksum")
+            packet = base64.b64decode("".join(data), validate=True)
+            if checksum(packet) != base64.b64decode(check[1:], validate=True):
+                raise ValueError("wrong checksum")
+            packet = signature_packet(packet)
+        except (ValueError, IndexError):
+            out.append(lines[i])
+            i += 1
+            continue
+        out += [lines[i], *(prefix + line for line in block[:empty + 1]), f"{prefix}<{packet}>", lines[end]]
+        i = end + 1
+    return out
+
+
+FRAMING = re.compile(r"((?:\S+ +)*)<= Recv header: (Transfer-Encoding: chunked|Content-Length: (\d+))")
+JOINED = re.compile(r"((?:\S+ +)*)<= Recv data, (\d+) bytes: (.*)")
+
+
+def bodies(lines):
+    """Lines of a trace of curl (after the normal form "curl") in which the body of an answer is the same whether the
+    server sends it with its length or in chunks of any size. The trace has one character for each byte."""
+    out, framing = [], None
+    for line in lines:
+        if m := FRAMING.fullmatch(line):
+            framing = len(out), m[3]
+        elif re.search(r"<= Recv header: HTTP/|=> Send header", line):
+            framing = None
+        elif framing and (m := JOINED.fullmatch(line)):
+            at, length = framing
+            data, body = m[3], ""
+            if length is None:
+                while part := re.match(r"([0-9a-f]+)\.\.", data):
+                    size = int(part[1], 16)
+                    chunk, end, data = data[part.end():part.end() + size], data[part.end() + size:part.end() + size + 2], data[part.end() + size + 2:]
+                    if len(chunk) != size or end != "..":
+                        body = None
+                        break
+                    body += chunk
+                    if not size:
+                        break
+                else:
+                    body = None
+            else:
+                body, data = data, ""
+            # Everything must have arrived, and nothing else.
+            if body is not None and not data and int(m[2]) == len(m[3]) and (length is None or int(length) == len(body)):
+                # The line before a header has its size.
+                sized = at and re.search(r"<= Recv header, \d+ bytes \(0x[0-9a-f]+\)$", out[at - 1])
+                del out[at - bool(sized):at + 1]
+                line = f"{m[1]}<= body of {len(body)} bytes: {body}"
+            framing = None
+        out.append(line)
+    return out
+
+
+# Rules whose third field is one of these names apply if both sides are the same in that form.
+FORMS = {"signatures": signatures, "bodies": bodies}
 
 
 OBJECT = re.compile(r"(?:.*/)?objects/[0-9a-f]{2}/(?:[0-9a-f]{38}|[0-9a-f]{62})?$")

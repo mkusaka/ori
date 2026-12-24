@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Controls of the comparison: every kind of difference must be found, and what
 is normalised must not be. Uses upstream only."""
-import argparse, fnmatch, io, json, os, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
+import argparse, base64, fnmatch, io, json, os, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
 from pathlib import Path
 
 import compare, processes, programs, run, snapshot
@@ -569,8 +569,68 @@ def texts(_):
     check("ignores the rate of a transfer, but not what is transferred", a == b and a not in others, a + b + str(others))
 
 
+def pgp(number, kind=0, key=b"\1" * 20, algorithm=17, hashed_with=8, extra=b""):
+    """The lines of a signature as GnuPG makes them; NUMBER decides about the time and the numbers in it."""
+    part = lambda data: struct.pack(">H", len(data)) + data
+    sub = lambda kind, value: bytes([len(value) + 1, kind]) + value
+    body = bytes([4, kind, algorithm, hashed_with]) + part(sub(33, b"\4" + key) + sub(2, struct.pack(">I", 1700000000 + number)) + extra) + part(sub(16, key[-8:]))
+    body += bytes([number, 7]) + 2 * (struct.pack(">H", 160 - number) + bytes([255 >> number]) + bytes([number]) * 19)
+    packet = bytes([0x88, len(body)]) + body
+    text = lambda data: base64.b64encode(data).decode()
+    return [compare.ARMOUR[0], "", *(text(packet)[i:i + 64] for i in range(0, len(text(packet)), 64)), "=" + text(compare.checksum(packet)), compare.ARMOUR[1]]
+
+
+def answer(body, *chunks, length=None, status="200 OK", end=True, more=""):
+    """The lines of an answer in a trace of curl: in chunks of these sizes, or with its length."""
+    header = lambda text: [f"<= Recv header, {len(text) + 2:010} bytes (0x{len(text) + 2:08x})", f"<= Recv header: {text}"]
+    data, at = "" if chunks else body, 0
+    for size in chunks:
+        data, at = f"{data}{size:x}..{body[at:at + size]}..", at + size
+    data += ("0...." if chunks and end else "") + more
+    return ["=> Send header: GET /x HTTP/1.1", *header(f"HTTP/1.1 {status}"), *header("Transfer-Encoding: chunked" if chunks else f"Content-Length: {length or len(body)}"),
+            *header("Content-Type: x"), f"<= Recv data, {len(data)} bytes: {data}", "== Info: Connection #0 to host 127.0.0.1 left intact"]
+
+
+def background(_):
+    """The parents of processes that a program leaves in the background."""
+    def log(*records):
+        out = b""
+        for at, pid, kind, a, *strings in records:
+            payload = struct.pack("<i", strings[0]) if kind == "A" else b"".join(s.encode() + b"\0" for s in strings)
+            out += processes.HEAD.pack(0x5342534F, len(payload), ord(kind), pid, a, 0, int(at * 10 ** 9)) + payload
+        return out
+
+    def tree(found):
+        return [(p.argv[-1], p.status, tree(p.children)) for p in found]
+    gc = [(0, 5, "A", 0, 1), (0, 5, "S", 0, "/", "gc"), (.1, 6, "F", 5), (.2, 5, "E", 0)]
+    for name, late in ("at once", .3), ("a long time after its parent", 9):
+        found = tree(processes.read(log(*gc, (late, 6, "E", 3)), []))
+        check(f"knows the parent of a process that ends {name}", found == [("gc", 0, [("(fork)", 3, [])])], str(found))
+    found = tree(processes.read(log((0, 4, "A", 0, 1), (0, 4, "S", 0, "/", "top"), (0, 5, "X", 4, "gc", "gc"), *gc, (.3, 4, "W", 5), (9, 6, "E", 3)), []))
+    check("also if somebody has waited for the parent", found == [("top", None, [("gc", 0, [("(fork)", 3, [])])])], str(found))
+    found = tree(processes.read(log(*gc, (.3, 7, "F", 6), (8, 7, "X", 1, "repack", "repack"), (9, 7, "S", 0, "/", "repack"), (9, 6, "E", 3)), []))
+    check("knows what a process in the background starts", found == [("gc", 0, [("(fork)", 3, [("repack", None, [])])])], str(found))
+    found = tree(processes.read(log(*gc[:2], gc[3], (9, 8, "A", 0, 5), (9, 8, "S", 0, "/", "new")), []))
+    check("gives what a shell starts no parent that had its process id long before", found == [("gc", 0, []), ("new", None, [])], str(found))
+
+
 def rules(_):
     """What each rule explains, and real differences beside that, which it must leave."""
+    every = compare.read_rules(compare.DIFFERENCES.read_text())
+    line = "t1-*\t{}state\tx\torder\tproven\twhy"
+    read = [[r[0] for r in compare.read_rules(line.format(f"{on}\t"), system)] for on in ("darwin", "linux", "both") for system in ("darwin", "linux")]
+    check("applies a rule only on its system", read == [["t1-*"], [], [], ["t1-*"], ["t1-*"], ["t1-*"]], str(read))
+    for bad in line.format(""), line.format("windows\t"), line.format("\t"):
+        try:
+            compare.read_rules(bad)
+            check(f"refuses a rule without a system: {bad!r}", False)
+        except SystemExit:
+            check(f"refuses a rule without a system: {bad!r}", True)
+    other = {"darwin": "linux", "linux": "darwin"}[sys.platform]
+    only = [r for r in every if r not in compare.read_rules(compare.DIFFERENCES.read_text(), other)]
+    check("has the rules of this system and no others", compare.examined() == compare.read_rules(compare.DIFFERENCES.read_text(), sys.platform)
+          and bool(only) and all(r in compare.examined() for r in only) and any("qsort()" in r[5] for r in every)
+          and not any("qsort()" in r[5] for r in compare.read_rules(compare.DIFFERENCES.read_text(), "linux")))
     H, G, I = "1" * 40, "2" * 40, "f2377b316d0d92e3c29a2d6dba598ca02fb80e9c"
     entry = lambda oid, path, stat, size: f"100644 {oid} 0 {path}\tstat {stat} size {size} valid 0 extended 0 flags 0000 length {len(path)}"
     log = '127.0.0.1 - {} <> "{} {}/x HTTP/1.1" {}'.format
@@ -584,6 +644,10 @@ def rules(_):
     index = [[entry(oid, path, stat, size) for oid, path, size in sub] for stat in ("file", "file-ctime-mtime-ino")]
     a = "78981922613b2afb6025042ff6bd878ac1994e85"
     connectivity = " > git --shallow-file /t d/.git/shallow.lock rev-list --objects --stdin --not --all --alternate-refs --quiet --connectivity-check=full"
+    tag = lambda *signature, payload="message": ["object " + H, "type commit", "", payload, *signature]
+    one, two = pgp(1), pgp(2)
+    get = '127.0.0.1 - - <> "GET /smart_namespace/repo.git/objects/{} HTTP/1.1" {} {}'.format
+    asks = [get("aa/1", 200, 10), get("bb/2", 200, 20)]
     offset = "incorrect object offset for oid[{}] = {}: 70{} != {}".format
     for script, kind, where, x, y, others in [
         ("t5319-x", "layout", ".git/objects/pack/pack-{12}.pack", ["1"], ["2"], [("t5310-x",), ("where", ".git/objects/pack/multi-pack-index-{}.bitmap")]),
@@ -608,9 +672,19 @@ def rules(_):
         ("t5003-x", "status", archive, ["0"], ["141"], [(["128"],), ("where", "git archive HEAD")]),
         ("t5003-x", "stdout", archive, ["= x", "# 0002"], ["= x"], [(["= y"],), (["= x", "# 0000"],), (["= x", "# 0002", "= z"],)]),
         ("t5526-x", "stderr", "git fetch --recurse-submodules same-name-2", ["From x", ours, theirs, "Errors"], ["From x", theirs, ours, "Errors"], [(["From x", ours, "Errors"],), (["Errors", theirs, ours, "From x"],)]),
+        ("t7004-x", "stdout", "git cat-file tag signed-tag", tag(*one), tag(*two), [
+            (tag(*two, payload="massage"),), (tag(),), (tag(*two[:-1]),), (tag(*two, "x"),), ([*tag(), *two[:1], "Comment: x", *two[1:]],),
+            *((tag(*pgp(2, **{what: value})),) for what, value in (("kind", 1), ("key", b"\2" * 20), ("algorithm", 1), ("hashed_with", 10), ("extra", b"\2\x1cx"))),
+            (tag(*two[:3], two[3][:9] + ("A" if two[3][9] != "A" else "B") + two[3][10:], *two[4:]),),
+            ("t7510-x",), ("where", "git cat-file commit signed-tag")]),
+        ("t5551-x", "state", "httpd/access.log", asks, asks[::-1], [(asks[:1],), ([asks[0], get("bb/2", 404, 20)],), ([asks[0], get("bb/2", 200, 21)],), ([*asks, asks[0]],), ("t5550-x",)]),
+        ("t5551-x", "state", "err", answer("abcdef", 6), answer("abcdef", 2, 4), [
+            (answer("abcdeg", 2, 4),), (answer("abcde", 5),), (answer("abcdef", 2, 4, status="404 Not Found"),), (answer("abcdef", 2, 4)[:-3],),
+            (answer("abcdef", 2, 4, end=False),), ([*answer("abcdef", 2, 4), "=> Send header: x"],), ("t5550-x",), ("where", "actual")]),
+        ("t5551-x", "state", "trace", answer("abcdef"), answer("abcdef", 6), [(answer("abcdeg", 6),), (answer("abcdef", length=7),), (answer("abcdef", 6, more="x"),)]),
     ]:
         def explained(script, where, y):
-            known = [r for r in compare.examined() if fnmatch.fnmatch(script, r[0]) and not r[1].startswith("*")]
+            known = [r for r in every if fnmatch.fnmatch(script, r[0]) and not r[1].startswith("*")]
             known = [[*r[:4], r[4].removesuffix(" threads"), r[5]] for r in known]
             return compare.by_rules(compare.about(known, kind, where), x, y)[1]
         found = [explained(script, where, y)] + [
@@ -747,7 +821,7 @@ def servers(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, rules, classes, states, object_names, messages, layouts, reftables, observer, runs, forks, servers:
+        for test in texts, background, rules, classes, states, object_names, messages, layouts, reftables, observer, runs, forks, servers:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)
