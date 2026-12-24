@@ -289,12 +289,17 @@ fn rerere_gc_condition(r: &'static Repository, _cfg: &GcConfig) -> bool {
     }
 }
 
-/// `fscanf(fp, "%ju %256s", ...)`: reads a process id and a host name.
+/// macOS does not define HOST_NAME_MAX, which leaves the default of
+/// git-compat-util.h.
+const HOST_NAME_MAX: usize = if cfg!(target_os = "linux") { 64 } else { 256 };
+
+/// `fscanf(fp, "%ju %<HOST_NAME_MAX>s", ...)`: reads a process id and a host
+/// name.
 fn scan_pidfile(contents: &[u8]) -> Option<(u64, Vec<u8>)> {
     let (pid, len) = strtoumax(contents);
     let is_space = |c: &u8| matches!(c, b' ' | b'\t'..=b'\r');
     let host = contents[len..].split(is_space).find(|word| !word.is_empty())?;
-    (len != 0).then(|| (pid, until_nul(&host[..host.len().min(256)]).to_vec()))
+    (len != 0).then(|| (pid, until_nul(&host[..host.len().min(HOST_NAME_MAX)]).to_vec()))
 }
 
 /// Returns the host name and process that are running the gc if it is locked.
@@ -1291,4 +1296,18 @@ pub fn cmd_maintenance(mut args: Args, prefix: Prefix, _repo: Option<&'static Re
     parse_options(&mut args, prefix, &options, &["git maintenance <subcommand> [<options>]"], 0);
     let subcommand = subcommand.get().unwrap_or_else(|| BUG!("parse_options() needs a subcommand"));
     subcommand(args, prefix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The width is HOST_NAME_MAX, which the C library may not define.
+    #[test]
+    fn long_host_names_in_gc_pid() {
+        let host = "h".repeat(300);
+        let width = if cfg!(target_os = "linux") { 64 } else { 256 };
+        assert_eq!(scan_pidfile(format!("12 {host}").as_bytes()), Some((12, host.as_bytes()[..width].to_vec())));
+        assert_eq!(scan_pidfile(b"12 a b"), Some((12, b"a".to_vec())));
+    }
 }
