@@ -128,9 +128,10 @@ def compare_states(a, b):
 
 TEMPORARY = re.compile(r"(?<=/\.tmp-)\d+(?=-pack)|(?<=^--keep=fetch-pack )\d+(?= on )|(?<=^--keep=receive-pack )\d+(?= on )"
                        r"|(?<=/bitmap-ref-tips_)\w{6}$|(?<=^--keep-pack=\.tmp-)\d+(?=-pack)")
-RANDOM = re.compile(r"(?<=\.merge_(?:file|link)_)\w{6}\b|(?<=/git-blob-)\w{6}(?=/)|(?<=sharedindex\.)[0-9a-f]{40,64}\b"
+RANDOM = re.compile(r"(?m)(?<=\.merge_(?:file|link)_)\w{6}\b|(?<=/git-blob-)\w{6}(?=/)|(?<=sharedindex\.)[0-9a-f]{40,64}\b"
                     r"|(?<=/ref_migration\.)\w{6}\b|(?<=/\.git_signing_key_tmp)\w{6}\b|(?<=/\.git_signing_buffer_tmp)\w{6}\b"
-                    r"|(?<=/\.git_vtag_tmp)\w{6}\b|(?<=/tmp_objdir-incoming-)\w{6}\b")
+                    r"|(?<=/\.git_vtag_tmp)\w{6}\b|(?<=/tmp_objdir-incoming-)\w{6}\b"
+                    r"|(?<=/shallow_)\w{6}(?=$|[\" ])")
 
 
 def name(process):
@@ -575,7 +576,7 @@ NORMALISED = {
                "output is only known in ori; that of the programs they start is compared.",
     "temporary-name": "In arguments: the process id in the name of the temporary packs of git repack and in the reason "
                       "for the .keep file of git index-pack, and the random part of the name bitmap-ref-tips_XXXXXX. "
-                      "Everywhere: that of the names .merge_file_XXXXXX, .merge_link_XXXXXX, git-blob-XXXXXX and tmp_objdir-incoming-XXXXXX, and "
+                      "Everywhere: that of the names .merge_file_XXXXXX, .merge_link_XXXXXX, git-blob-XXXXXX, shallow_XXXXXX and tmp_objdir-incoming-XXXXXX, and "
                       "the hash in the name of shared indexes, which contain stat data.",
     "program-path": "A program in the directory of git's own ones is the same with or without the path: upstream's scripts "
                     "find it with $PATH, ori has no such scripts.",
@@ -615,7 +616,7 @@ HTTPD = re.compile(r"(?m)(?<=^127\.0\.0\.1 - )(\S+ )\[\d\d/[A-Z][a-z]{2}/\d{4}:\
 CURL = re.compile(r"(?m)(?<=<= Recv header: Date: )[A-Z][a-z]{2}, \d\d [A-Z][a-z]{2} \d{4} \d\d:\d\d:\d\d(?= GMT$)"
                   r"|(<= Recv header: ETag: (?:W/)?\"[0-9a-f]+-)[0-9a-f]+(?=\"$)"
                   r"|(?<=== Info: Found bundle for host: )0x[0-9a-f]+(?= )"
-                  r"|(?<=iB \| )\d+\.\d\d [KMGT]iB(?=/s)|(?<=iB \| )\d+ bytes(?=/s)")
+                  r"|(?<=(?:iB|es) \| )(?:\d+\.\d\d [KMGT]iB|\d+ bytes?)(?=/s)")
 RECEIVED = re.compile(r"(?:^((?:\d\d:\d\d:\d\d\.\d{6} \S+ +)?)<= Recv data, \d+ bytes \(0x[0-9a-f]+\)\n(?:^(?:\d\d:\d\d:\d\d\.\d{6} \S+ +)?<= Recv data: .*\n)+)+", re.M)
 IS_TRACE = re.compile(r'^\d\d:\d\d:\d\d\.\d{6} [^\s|]+:\d+[ |]|^\{"event":', re.M)
 

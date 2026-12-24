@@ -440,7 +440,7 @@ def texts(_):
     check("compares the members of tar files with their headers", len(set(map(str, tars))) == 4, str(tars))
     check("explains the time of a member if upstream varies there", compare.explained(tars[0], tars[1], tars[1])
           and not compare.explained(tars[0], tars[0], tars[1]) and not compare.explained(tars[0], tars[1], tars[2]))
-    for name in ".merge_file_{}\t{}\n", "/tmp/git-blob-{}/{}\n":
+    for name in ".merge_file_{}\t{}\n", "/tmp/git-blob-{}/{}\n", "GIT_SHALLOW_FILE=/r/.git/shallow_{}\nx={}\n":
         a, b, c = (compare.text(name.format(*parts).encode(), None) for parts in
                    [("a1b2c3", "one"), ("d4e5f6", "one"), ("a1b2c3", "two")])
         check(f"ignores the random part of {name.strip()}", a == b != c, a + b + c)
@@ -558,8 +558,8 @@ def texts(_):
     check("the same in GIT_TRACE_CURL, but not for what is sent", a == b and c != d, a + b + c + d)
     a, b, *others = (compare.text(f'<= Recv header: ETag: {v}\n'.encode(), None) for v in ('W/"39-663"', 'W/"39-77a"', 'W/"3a-663"', '"39-663"'))
     check("ignores the time in an ETag, but not the size", a == b and a not in others, a + b + str(others))
-    rate = "Writing objects: 100% ({}/12), {} KiB | {}/s, done."
-    a, b, *others = (compare.text(rate.format(*v).encode(), None) for v in ((12, "1.02", "349.00 KiB"), (12, "1.02", "1.02 MiB"), (12, "1.03", "1.02 MiB"), (11, "1.02", "1.02 MiB")))
+    rate = "Writing objects: 100% ({}/12), {} KiB | {}/s, done.\n(1/1), 306 bytes | {}/s, done."
+    a, b, *others = (compare.text(rate.format(*v, v[2]).encode(), None) for v in ((12, "1.02", "349.00 KiB"), (12, "1.02", "1.02 MiB"), (12, "1.03", "1.02 MiB"), (11, "1.02", "1.02 MiB")))
     check("ignores the rate of a transfer, but not what is transferred", a == b and a not in others, a + b + str(others))
 
 

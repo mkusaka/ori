@@ -117,6 +117,13 @@ def orders(git, times):
     counted(t, times, "rm -rf lazy-ok; GIT_TEST_PACK_PATH_WALK=0 GIT_NO_LAZY_FETCH=0 git clone evil lazy-ok 2>err", 128)
 
 
+def not_our_ref(git, times):
+    """t5526.52: git upload-pack tells the client the error and then writes it itself; the client writes it, too."""
+    t = Trash(git)
+    t.sh("git init -q s; git init -q; git -C s commit -q --allow-empty -m x")
+    counted(t, times, f"git -c protocol.version=2 fetch ./s {'1' * 40} 2>err", 128)
+
+
 def split(git, _):
     """t1701, the replaced entries of the split index: the test needs three commands in one second."""
     for name, first, second in [
@@ -248,7 +255,7 @@ def counted(t, times, script, status):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, rewritten, refreshed, copied, orders, split, filter_program, patterns, duplicates, delta_threads, helper_end, push_options)}
+PROOFS = {f.__name__: f for f in (big, rewritten, refreshed, copied, orders, not_our_ref, split, filter_program, patterns, duplicates, delta_threads, helper_end, push_options)}
 
 
 def main():

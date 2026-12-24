@@ -64,3 +64,4 @@ t3600-*	state	\.git/modules/sub/index	100644 [0-9a-f]{40} 0 (\.gitmodules|empty|
 t1092-*	state	full-checkout/\.git/index	100644 78981922613b2afb6025042ff6bd878ac1994e85 0 folder1/a\tstat file(-ctime-mtime)? size 2 valid 0 extended 0 flags 0000 length 9	proven	proofs.py copied: the copy came in the second of the checkout
 t5003-*	status	git archive --remote=\S+/smart/bare\.git .* > git remote-http .*	0|141|signal 13	proven	proofs.py helper_end: git archive ends before git remote-http has written its last packet, or after that
 t5003-*	stdout	git archive --remote=\S+/smart/bare\.git .* > git remote-http .*	# 0002	proven	proofs.py helper_end: that last packet
+t5526-*	stderr	git fetch --recurse-submodules same-name-2	order	proven	proofs.py not_our_ref: git upload-pack and its client write the same error
