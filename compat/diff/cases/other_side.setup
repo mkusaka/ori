@@ -1,0 +1,30 @@
+# What one program writes and another one checks or continues. ~/up is always upstream, so that an
+# agreement of ori with itself is not enough.
+cat >id <<\EOF
+protocol=https
+host=example.com
+username=user
+password=pa ss:/@é
+password_expiry_utc=4102444800
+oauth_refresh_token=again
+EOF
+printf 'protocol=https\nhost=example.com\n' >q
+printf 'capability[]=authtype\ncapability[]=state\nprotocol=https\nhost=example.com\nauthtype=Bearer\ncredential=token\nstate[]=x.y=1\n' >auth
+printf 'capability[]=authtype\ncapability[]=state\nprotocol=https\nhost=example.com\n' >qauth
+git init -q -b main r
+(
+	cd r
+	mkdir -p d/e f
+	for i in a d/b d/e/c f/g; do echo $i >$i; done
+	git add .; git commit -q -m one
+	echo x >d/new; echo x >d/e/new; echo '*.o' >.gitignore; echo x >d/x.o
+)
+cat >../home/perf <<'X'
+#!/bin/sh
+# perf <command>: the counters of the untracked cache and the refresh in its trace
+GIT_TRACE2_PERF="$HOME/trace" "$@"; s=$?
+sed -n 's/ *//g; s/.*|\(data\)|.*|\([^|]*\)|[.]*\([^|]*:[^|]*\)$/\2 \3/p' "$HOME/trace" | grep -E 'read_directory|index' | grep -v 'read_directo.*path'; rm "$HOME/trace"
+exit $s
+X
+printf '#!/bin/sh\nexec %s "$@"\n' "$(command -v git)" >../home/up
+chmod +x ../home/*
