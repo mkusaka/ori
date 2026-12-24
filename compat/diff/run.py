@@ -28,7 +28,8 @@ SIGPIPE counts as 0, because that depends on the time. --only-statuses compares 
 A line that prints NO_EVENTS had a daemon that macOS gave no events. That is unexpected, also with both. Only the
 lines that ../events.tsv lists run again, alone, if they differ and fseventsd started meanwhile: ../events.py has the
 rule. If that happens each time they are counted as not run. DIR/results.jsonl has the start times of fseventsd
-before and after each line, and what differed in the runs that were repeated.
+before and after each line, and what differed in the runs that were repeated; DIR/events.jsonl has what the log
+of the system says about the time of each failure of a listed line.
 
 Processes that a line leaves in the background may still change files: they are waited for. It is
 unexpected if one is there after BACKGROUND seconds, also with both, and an error in a setup.
@@ -751,7 +752,8 @@ def main():
 
     def compare(job):
         """The result of the last run, what differed in those before it, and all start times of fseventsd."""
-        runs, lost = events.attempts(lambda: compare_once(job), (job[0], job[2]) in watching, lambda result: bool(result[3]))
+        runs, lost = events.attempts(lambda: compare_once(job), (job[0], job[2]) in watching, lambda result: bool(result[3]),
+                                     f"{job[0]} {job[3]}: {job[2]}")
         *same, result = runs[-1][0]
         return *same, events.LOST if lost else result, [run[3] for run, _ in runs[:-1]], [times for _, times in runs]
 
@@ -876,6 +878,7 @@ def main():
                 print(title, *(report if args.v else []), sep="\n", flush=True)
                 if record:
                     print("  not the difference in the .known file")
+    events.write(args.results and args.results / "events.jsonl")
     if args.record_known:
         for name, records in recorded.items():
             path = args.dir / f"{name}.known"

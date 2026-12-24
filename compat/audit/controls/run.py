@@ -193,6 +193,8 @@ def events(args, scratch):
             shared.LIST.write_text(f"case\twatch\t{line}\nscript\tt0001-watch.sh\n" if listed else "")
             calls = iter([x for n, start in enumerate(starts) for x in (f"{n}", f"{n + start}")])
             shared.started = lambda: next(calls)
+            shared.log = lambda begin, end: [(begin, "git[1]", "ERROR"), (end, "launchd[1]", "Successfully spawned fseventsd[2]")]
+            explained = place / ("results" if kind == "diff" else "runs/upstream/sha1-files") / "events.jsonl"
             if kind == "diff":
                 (place / "cases/watch").write_text(f"{line}\n")
                 wrapper = program(place / "ori", git, None) / "bin/git"
@@ -216,6 +218,8 @@ def events(args, scratch):
                 right = len(list((place / "runs/upstream/sha1-files/tap").iterdir())) == runs
             right = right and next(calls, None) is None and int(counter.read_text()) == len(times) == runs
             right = right and [before != after for before, after in times] == starts and (kind != "diff" or bool(status) == (expected != "good"))
+            count = len(explained.read_text().splitlines()) if explained.exists() else 0
+            right = right and count == (min(fails, runs) if listed else 0)
             yield found == expected and right, f"events: {kind}: {title}", f"{found} after {len(times)} runs, exit {status}"
 
 

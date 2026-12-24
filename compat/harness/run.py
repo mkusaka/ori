@@ -12,7 +12,7 @@ in the field "unported", whatever its result: it may have expected a failure.
 The record has the start times of fseventsd before and after the script ("fseventsd"). If a script of
 ../events.tsv fails and fseventsd started meanwhile, it runs again, alone, by the rule in ../events.py; "repeated" has the
 records of the runs before the last one, whose TAP output is in tap/<script>.<n>.tap, and "events_lost" says that
-each of them met a new start.
+each of them met a new start. events.jsonl has what the log of the system says about each failure of a listed script.
 """
 import argparse, concurrent.futures as cf, fnmatch, hashlib, json, os, platform
 import re, shutil, signal, subprocess, sys, tempfile, time
@@ -155,7 +155,7 @@ def run_script(script, impl_dir, lane, out, *args):
         count += 1
         return run_one(script, impl_dir, lane, out, *args)
 
-    runs, lost = events.attempts(once, script in events.watching("script"), failed)
+    runs, lost = events.attempts(once, script in events.watching("script"), failed, script)
     records = [{**record, "fseventsd": times} for record, times in runs]
     return {**records[-1], **({"repeated": records[:-1]} if records[1:] else {}), **({"events_lost": True} if lost else {})}
 
@@ -251,6 +251,7 @@ def main():
                       f" exit={r['exit']}{' TIMEOUT' if r['timeout'] else ''}", flush=True)
         for record in records.values():
             fh.write(json.dumps(record, sort_keys=True) + "\n")
+    events.write(out / "events.jsonl")
     (out / "results.jsonl.new").replace(out / "results.jsonl")
     (out / "timing.json").write_text(json.dumps(timing, sort_keys=True, indent=0))
     if not a.tmp:

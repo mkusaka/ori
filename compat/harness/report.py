@@ -207,6 +207,8 @@ def main():
             if repeated := record.get("repeated"):
                 times = "; ".join(f"{before or '-'} -> {after or '-'}" for before, after in (r["fseventsd"] for r in [*repeated, record]))
                 print(f"events\t{record['script']}\trepeated {len(repeated)} times\t{times}")
+        if (explained := RUNS / a.label / lane / "events.jsonl").exists():
+            print(*(f"events\t{line}" for line in explained.read_text().splitlines()), sep="\n")
         print(*(f"problem\t{p}" for p in problems), sep="\n", end="\n" if problems else "")
         bad |= bool(problems) or any(cls in ("different", "unsupported", "not-run") for _, cls in result.values())
         for (script, n, name), (_, cls) in sorted(result.items()):
