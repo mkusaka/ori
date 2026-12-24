@@ -632,7 +632,20 @@ def moved(git, _):
         print(f"  {name}: the index has {'the' if (t.path / 'hello').stat().st_ctime_ns == seconds * 10 ** 9 + ns else 'an older'} ctime of the file")
 
 
-PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, fetch_error, push_options, early_ends, pack_times, unreachable_times, split_racy, nested_clone, index_objects, expired_copy, moved)}
+def stale_directory(git, _):
+    """t7508.130, the mark of the root directory in the untracked cache: the first git status with fsmonitor takes the mark away if the index
+    that it reads is not at least one second, in whole seconds, younger than the directory."""
+    for name, pause in ("the index in the second of the directory", 0), ("the index a second later", 1.1):
+        t = Trash(git)
+        t.sh("""git init -q; printf '/actual\\n/expected\\n' >.gitignore; git add .gitignore; git commit -q -m x""")
+        time.sleep(1.05 - time.time() % 1)
+        t.sh("git config core.untrackedCache false; git config core.fsmonitor false; git status >actual; echo >expected")
+        time.sleep(pause)
+        t.sh('git config core.untrackedCache true; git status >actual; git config core.fsmonitor true; GIT_TRACE2_EVENT="$PWD/.git/t" git status >actual; git fsmonitor--daemon stop')
+        print(f"  {name}: {re.findall(r'untr/invalidated.*?value.:.([0-9]+)', (t.path / '.git/t').read_text())} directories lose the mark")
+
+
+PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, fetch_error, push_options, early_ends, pack_times, unreachable_times, split_racy, nested_clone, index_objects, expired_copy, moved, stale_directory)}
 
 
 def main():
