@@ -1,0 +1,22 @@
+{
+ "rm .git/objects/$(git rev-parse HEAD~1^{tree} | sed 's,..,&/,'); git gc GIT_TEST_MAINT_SCHEDULER=launchctl:true,crontab:true": {
+  "differs": [
+   "stderr"
+  ],
+  "upstream status": 128,
+  "status": 128,
+  "stdout": "",
+  "stderr": "fatal: bad tree object 22d1d792c6fce01a1e8f9f35b3101831c996adc8\nerror: failed to run repack\n"
+ },
+ "printf 'From: a\\n\\n' >in; { git mailinfo nosuch/m p <in; } 2>../home/e; echo $?; grep nosuch ../home/e GIT_TEST_MAINT_SCHEDULER=launchctl:true,crontab:true": {
+  "differs": [
+   "stdout",
+   "file home/e",
+   "status of a command"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "1\nnosuch/m: No such file or directory\n",
+  "stderr": ""
+ }
+}

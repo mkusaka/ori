@@ -1,0 +1,180 @@
+# programs and aliases
+PATH=$PWD/bin:$PATH git exit-3
+PATH=$PWD/bin:$PATH git exit-77
+PATH=$PWD/bin:$PATH git exit-200
+PATH=$PWD/bin:$PATH git exit-255
+PATH=$PWD/bin:$PATH git term
+git -c alias.x='!exit 42' x
+git -c alias.x='!exit 255' x
+git -c alias.x='!nosuch-program' x
+git -c alias.x='!kill -TERM $$' x
+git -c alias.x='!git -c alias.y="!exit 7" y' x
+git -c alias.x='merge-base --is-ancestor side' x main
+# children
+git for-each-repo --config=x.repo status; git -c x.repo=$PWD -c x.repo=$PWD/sub for-each-repo --config=x.repo -- rev-parse nosuch
+git -c x.repo=$PWD -c x.repo=$PWD/sub for-each-repo --config=x.repo --keep-going -- rev-parse nosuch
+git -c x.repo=$PWD for-each-repo --config=x.repo -- -c alias.x='!exit 42' x
+PATH=$PWD/bin:$PATH git -c x.repo=$PWD for-each-repo --config=x.repo exit-77
+PATH=$PWD/bin:$PATH git -c x.repo=$PWD -c x.repo=$PWD/sub for-each-repo --keep-going --config=x.repo exit-77
+git difftool -y --trust-exit-code -x 'sh -c "exit 42" #' HEAD~2
+git difftool -y -x 'sh -c "exit 42" #' HEAD~2
+git difftool -y -x 'sh -c "exit 127" #' HEAD~2
+git difftool -y -x 'sh -c "exit 200" #' HEAD~2
+git difftool -y -x 'sh -c "kill -TERM $$" #' HEAD~2
+git difftool -d -y --trust-exit-code -x 'sh -c "exit 42" #' HEAD~2
+git difftool -d -y -x 'sh -c "exit 200" #' HEAD~2
+git -c difftool.t.cmd='sh -c "exit 42"' difftool -y -t t --trust-exit-code HEAD~2
+git -c difftool.t.cmd='sh -c "exit 42"' difftool -d -y -t t --trust-exit-code HEAD~2
+git -c mergetool.t.cmd='exit 42' -c mergetool.t.trustExitCode=true merge side; git -c mergetool.t.cmd='exit 42' -c mergetool.t.trustExitCode=true mergetool -y -t t
+git stash list --nosuch-option
+git remote update nosuch; git remote add x ./nosuch; git remote update x
+git notes show; git notes add -m n && git notes show; git notes show nosuch
+git -c core.pager='exit 42' -c pager.log=true log -1
+git -c core.editor='exit 42' commit --amend
+git -c core.editor='exit 42' config edit
+git -c core.editor='exit 42' notes add
+git -c core.editor='exit 42' tag -a x
+git -c core.editor='exit 42' branch --edit-description
+git -c core.editor='exit 42' replace --edit HEAD
+git -c core.editor='exit 42' rebase -i HEAD~2
+git -c sequence.editor='exit 42' rebase -i HEAD~2
+git -c core.editor='kill -TERM $$' commit --amend
+# hooks
+~/hook x 42; git hook run --allow-unknown-hook-name x
+~/hook x 255; git hook run --allow-unknown-hook-name x
+~/hook x 42; git -c hook.a.event=x -c hook.a.command='exit 3' hook run --allow-unknown-hook-name x
+git -c hook.a.event=x -c hook.a.command='exit 3' -c hook.b.event=x -c hook.b.command='exit 4' hook run --allow-unknown-hook-name x
+git -c hook.a.event=x -c hook.a.command='exit 3' -c hook.b.event=x -c hook.b.command='true' hook run --allow-unknown-hook-name x
+git -c hook.a.event=x -c hook.a.command='kill -TERM $$' hook run --allow-unknown-hook-name x
+git hook run nosuch; git hook run --ignore-missing nosuch; git hook list nosuch
+~/hook post-checkout 42; git checkout side
+~/hook post-checkout 42; git checkout -- f
+~/hook post-checkout 42; git switch -c new
+~/hook post-checkout 42; git switch --orphan new
+~/hook post-checkout 42; git restore --source=side f
+~/hook post-checkout 255; git checkout side
+~/hook post-checkout 42; git worktree add -q new
+~/hook post-checkout 42; git worktree add --orphan new
+mkdir -p t/hooks && printf '#!/bin/sh\nexit 42\n' >t/hooks/post-checkout && chmod +x t/hooks/*; git clone -q --template=$PWD/t . new; ls new
+~/hook pre-commit 42; git commit --amend --no-edit
+~/hook prepare-commit-msg 42; git commit --amend --no-edit
+~/hook commit-msg 42; git commit --amend --no-edit
+~/hook pre-merge-commit 42; git merge --no-edit side~1 -Xours
+~/hook post-merge 42; git merge -Xours --no-edit side
+~/hook pre-rebase 42; git rebase side
+~/hook post-rewrite 42; git commit --amend --no-edit
+~/hook pre-push 42; git push ./bare.git main:x
+~/hook reference-transaction 42; git update-ref refs/heads/x HEAD
+~/hook reference-transaction 42; git branch x
+~/hook reference-transaction 42; git tag x
+~/hook reference-transaction 42; git fetch . side:x
+~/hook reference-transaction 42; git fetch --atomic . side:x
+~/hook reference-transaction 42; git branch -m side x
+~/hook reference-transaction 42; git branch -D side
+~/hook reference-transaction 42; git tag -d v1
+~/hook reference-transaction 42; git remote add x . && git remote set-head x main
+~/hook reference-transaction 42; git symbolic-ref refs/x refs/heads/main; git symbolic-ref -d refs/x
+~/hook reference-transaction 42; git notes add -m n
+~/hook reference-transaction 42; git replace HEAD HEAD~1
+~/hook reference-transaction 42; echo x >>f; git stash
+echo x >>f; git stash; ~/hook reference-transaction 42; git stash drop; git stash clear; git stash pop; git stash branch x
+~/hook reference-transaction 42; git reset HEAD~1
+~/hook reference-transaction 42; git checkout -b x
+~/hook reference-transaction 42; git checkout side
+~/hook reference-transaction 42; git merge side~1
+~/hook reference-transaction 42; git merge -s ours side
+~/hook reference-transaction 42; git cherry-pick side
+~/hook reference-transaction 42; git commit --allow-empty -m x
+~/hook reference-transaction 42; git pack-refs --all; git refs optimize
+~/hook reference-transaction 42; git refs migrate --ref-format=reftable
+~/hook reference-transaction 42; git refs create refs/heads/x HEAD; git refs update refs/heads/main HEAD~1; git refs delete refs/heads/side; git refs rename refs/heads/side refs/heads/x
+~/hook reference-transaction 42; git worktree add new; git worktree add --detach new2
+~/hook reference-transaction 42; git bisect start HEAD HEAD~3; git bisect reset
+~/hook reference-transaction 42; git history reword -m x HEAD~1
+~/hook reference-transaction 42; git replay --onto side HEAD~2..main
+~/hook reference-transaction 42; git remote add x bare.git; git fetch x; git remote prune x; git remote rename x y; git remote remove x
+~/hook reference-transaction 42; git -C sub pull -q .. main --allow-unrelated-histories
+~/hook reference-transaction 42; git rebase side
+~/hook reference-transaction 42; git reflog expire --all --expire=all; git reflog delete HEAD@{0}; git reflog drop HEAD
+# sequencer
+git rebase -x 'exit 42' HEAD~2
+git rebase -x 'exit 255' HEAD~2
+git rebase -x 'exit 127' HEAD~2; git rebase --continue
+git rebase -x 'kill -TERM $$' HEAD~2
+git rebase -x 'echo x >>f' HEAD~2
+git rebase -x nosuch-program HEAD~2
+git rebase --apply side
+git rebase --apply -q nosuch
+PATH=$PWD/bin:$PATH git rebase -s three side
+PATH=$PWD/bin:$PATH git cherry-pick --strategy=three side
+PATH=$PWD/bin:$PATH git merge -s three side
+PATH=$PWD/bin:$PATH git merge -s three -s ort side
+PATH=$PWD/bin:$PATH git merge -s nosuch side
+git merge -s octopus side~1 HEAD~1 side; git merge -s resolve side
+git merge-octopus HEAD~2 -- HEAD side; git merge-resolve HEAD~2 -- HEAD side; git merge-resolve HEAD~2 HEAD~1 -- HEAD side; git merge-octopus x
+git merge-recursive HEAD~2 -- HEAD side; git merge-ours HEAD; git merge-subtree HEAD~2 -- HEAD side
+git merge-one-file; git merge-one-file 1 2 3 f 4 5
+git merge-index sh -a; git merge-index -o -q 'exit 3' -a; git merge -q side; git merge-index false -a; git merge-index -o false -a; git merge-index -o -q bin/three -a
+git cherry-pick side; git cherry-pick --continue; git cherry-pick --skip; git cherry-pick --skip; git cherry-pick --abort; git cherry-pick --quit
+git cherry-pick HEAD; git cherry-pick --empty=stop HEAD~1; git revert --continue; git revert nosuch
+git merge side; git commit -m x; git merge --continue; git write-tree; git stash; git checkout side; git merge --abort; git merge --abort
+# differences and objects
+git diff --check HEAD~1; echo 'x ' >>f; git diff --check; git diff --check --exit-code; git diff-index --check --exit-code HEAD; git diff-files --check; git diff-files --exit-code -q
+echo 'x ' >>f; git commit -qam x; git diff-tree --check HEAD; git diff-tree --check --exit-code HEAD; git log --check -1; git log --check --exit-code -1; git show --check --exit-code; git whatchanged --i-still-use-this --check -1; git show --exit-code
+rm .git/objects/$(git rev-parse HEAD~1^{tree} | sed 's,..,&/,'); git fsck; git fsck --connectivity-only; git rev-list --objects HEAD; git log -p; git repack -ad
+known:rm .git/objects/$(git rev-parse HEAD~1^{tree} | sed 's,..,&/,'); git gc
+x=.git/objects/$(git rev-parse HEAD:a | sed 's,..,&/,'); chmod u+w $x; echo >$x; git fsck; git fsck HEAD; git cat-file -e HEAD:a; git cat-file -e $(git rev-parse HEAD:a); git cat-file -p HEAD:a; git show HEAD:a; git checkout-index -f a; rm a; git checkout a
+echo x >.git/refs/heads/bad; git fsck; git refs verify; git for-each-ref; git show-ref; git show-ref --exists refs/heads/bad; git refs exists refs/heads/bad; git show-ref --exists refs/heads/none; git refs exists refs/heads/none; git show-ref --verify refs/heads/bad; git update-ref -d refs/heads/bad; git branch -D bad
+echo 0123456789012345678901234567890123456789 >.git/refs/heads/bad; git fsck; git fsck --no-references; git refs verify; git for-each-ref; git branch --contains HEAD; git pack-refs --all; git repack -ad
+x=.git/objects/$(git rev-parse HEAD~1 | sed 's,..,&/,'); rm $x; echo x >.git/refs/heads/bad; git fsck; x=.git/objects/$(git rev-parse HEAD:a | sed 's,..,&/,'); chmod u+w $x; echo >$x; git fsck
+git cat-file -e nosuch; git cat-file -e 0123456789012345678901234567890123456789; git cat-file -t 0123456789012345678901234567890123456789; git cat-file blob HEAD; git cat-file -p nosuch
+git merge-base HEAD; git merge-base --is-ancestor HEAD side; git merge-base --is-ancestor HEAD nosuch; git merge-base HEAD $(git -C sub commit-tree -m x $(git -C sub write-tree)); git merge-base --fork-point side; git merge-base --octopus HEAD
+printf '1\n' >x1; printf '2\n' >x2; printf '3\n' >x3; git merge-file -p x1 x2 x3; git merge-file x1 nosuch x3; printf 'a\0' >x1; git merge-file x1 x2 x3
+seq 1 3 1000 >x2; seq 1 1000 | awk '{ print $1 % 3 == 1 ? $1 "a" : $1 }' >x1; seq 1 1000 | awk '{ print $1 % 3 == 1 ? $1 "b" : $1 }' >x3; seq 1 1000 >x2; git merge-file -q -p x1 x2 x3 | git hash-object --stdin; git merge-file -q x1 x2 x3
+git merge-tree HEAD side; git merge-tree --quiet HEAD side; git merge-tree HEAD nosuch; echo HEAD side | git merge-tree --stdin; git merge-tree --trivial-merge HEAD~2 HEAD side
+git grep nosuch; git grep -q x nosuch; git ls-remote --exit-code . nosuch; git ls-remote nosuch; git ls-files --error-unmatch nosuch; git ls-tree HEAD nosuch; git ls-tree nosuch
+git range-diff HEAD~1..HEAD nosuch; git range-diff HEAD~1 side; git rev-list --bisect-vars HEAD ^HEAD; git name-rev nosuch; git describe --exact-match HEAD~1; git rev-parse --verify -q nosuch; git rev-parse --bisect nosuch
+git commit-graph write --reachable; git commit-graph verify; x=.git/objects/info/commit-graph; chmod u+w $x; printf xxxx | dd of=$x bs=1 seek=2000 conv=notrunc 2>/dev/null; git commit-graph verify; git fsck; git commit-graph write --object-dir=nosuch
+git multi-pack-index write; git repack -ad; git multi-pack-index write; git multi-pack-index verify; x=.git/objects/pack/multi-pack-index; chmod u+w $x; printf xxxx | dd of=$x bs=1 seek=1100 conv=notrunc 2>/dev/null; git multi-pack-index verify; git fsck; git multi-pack-index repack; git multi-pack-index expire
+git repack -adq; x=$(ls .git/objects/pack/*.pack); chmod u+w $x; printf xxxx | dd of=$x bs=1 seek=100 conv=notrunc 2>/dev/null; git verify-pack $x; git index-pack $x; git fsck; git unpack-objects -n <$x; git -C sub unpack-objects <$x; git -C sub index-pack --stdin <$x; rm -f sub/.git/objects/pack/tmp_pack_*
+# remotes
+git remote add x .; git remote add x .; git remote rename nosuch y; git remote rename x origin/; git remote remove nosuch; git remote get-url nosuch; git remote set-url nosuch x; git remote set-url x y nosuch; git remote set-branches nosuch x; git remote set-head nosuch x; git remote set-head x nosuch; git remote show nosuch; git remote prune nosuch
+git push . main:side; git push ./bare.git side:main; git push nosuch; git push --atomic ./bare.git main:x side:main; git send-pack ./bare.git side:main; git send-pack ./bare.git main:x; git send-pack ./bare.git nosuch; git push ./bare.git nosuch; git push --porcelain ./bare.git side:main
+git -C bare.git config receive.denyDeletes true; git push ./bare.git :side; git -C bare.git config transfer.hideRefs refs/heads/x; git push ./bare.git main:x; git send-pack ./bare.git main:x; git fetch-pack ./bare.git nosuch; git fetch-pack ./bare.git refs/heads/main; git fetch ./bare.git nosuch
+printf '#!/bin/sh\nexit 42\n' >bare.git/hooks/pre-receive; chmod +x bare.git/hooks/pre-receive; git push ./bare.git main:x; git send-pack ./bare.git main:x
+git fetch side:main; git fetch . +side:main; git fetch . side:nosuch side:v1; git fetch --multiple . nosuch; git -c remote.a.url=nosuch -c remote.b.url=. fetch --all; git -c remote.a.url=nosuch -c remote.b.url=. fetch --all -j2; git pull --ff-only . side; git pull . nosuch
+GIT_SSH_COMMAND='exit 42 #' git ls-remote host:x; GIT_SSH_COMMAND='exit 42 #' git fetch host:x; GIT_SSH_COMMAND='exit 42 #' git push host:x main; GIT_SSH_COMMAND='exit 42 #' git clone host:x new; GIT_SSH_COMMAND='exit 42 #' git archive --remote=host:x HEAD
+git -c protocol.ext.allow=always ls-remote 'ext::sh -c exit% 42'; git remote-ext x 'sh -c exit% 42' </dev/null; echo 'connect git-upload-pack' | git remote-ext x 'sh -c exit% 42'
+git ls-remote x::y; PATH=$PWD/bin:$PATH git ls-remote nosuch::y
+git bundle create b.bundle main; git bundle verify b.bundle; git -C sub bundle verify ../b.bundle; git bundle verify f; git bundle create c.bundle HEAD ^HEAD; git bundle unbundle f; git bundle list-heads f
+# others
+git stash pop; git stash drop; git stash apply; git stash show; git stash branch x; git stash create; git stash push nosuch; git stash store nosuch; git stash clear x; git stash export --print; git stash import nosuch; git stash save
+echo x >>f; echo new >u; git stash push -u; echo y >>f; git stash pop; git add f; git stash pop; git checkout -f; echo z >u; git stash pop; git stash branch side; git stash branch y; git stash show --exit-code; git stash show nosuch
+git worktree add linked; git worktree add x main; git worktree remove nosuch; git worktree remove linked/; echo x >linked/f; git worktree remove linked; git worktree lock linked; git worktree lock linked; git worktree unlock linked; git worktree unlock linked; git worktree move linked bin; git worktree repair nosuch; git worktree remove .
+git notes merge x; git notes merge --commit; git notes merge --abort; git notes remove; git notes remove --ignore-missing nosuch HEAD; git notes copy HEAD HEAD~1; git notes append -m x; git notes add -m y; git notes copy HEAD HEAD; git notes prune; git notes list HEAD~1; git notes get-ref x
+git notes add -m x; git notes --ref=y add -m y; git notes merge y; git notes merge y; git notes merge --commit; git notes merge --abort; git notes merge -s nosuch y; echo x >.git/NOTES_MERGE_PARTIAL; git notes merge --abort
+git reflog exists nosuch; git reflog delete nosuch; git reflog delete HEAD; git reflog delete 'HEAD@{99}'; git reflog expire nosuch; git reflog drop nosuch; git reflog drop; git reflog drop nosuch HEAD; git reflog list x; git reflog show nosuch; git reflog write nosuch
+git repo info nosuch; git repo info layout.bare nosuch.key references.format; git repo info; git repo structure x; git replay HEAD; git replay --onto side HEAD~2..main; git replay --onto main side~1..side; git history reword nosuch; git history split HEAD~1; git history drop HEAD~4; git history fixup HEAD~3
+git config nosuch.key; git config nosuch; git config a.b; git config --unset a.b; git config a.b 1; git config --add a.b 2; git config a.b 3; git config --unset a.b; git config --get-regexp '('; git config a.b x '('; git config --remove-section none; git config --rename-section none x; git config -f nosuch/x a.b 1; git config set nokey x; git config set 1.1_ x; git config --type=int a.b x; git config --get-color a.b nosuch; git config --get-colorbool a.b
+>.git/config.lock; git config a.b 1; git config unset core.bare; git config --remove-section core; git config rename-section core x; git branch -u side; git branch -D side; git remote add x y; git remote remove x; git submodule init; git sparse-checkout set a; git config set --all a.b c
+>.git/index.lock; git add f; git commit -m x; git reset; git rm f; git mv f g; git checkout side; git checkout -- f; git stash; git read-tree HEAD; git update-index f; git update-index --refresh; git status; git diff --stat; git merge side; git apply --index f; git sparse-checkout set a; git sparse-checkout reapply; git cherry-pick side; git rebase side; git am f; git write-tree
+>.git/HEAD.lock; git commit --allow-empty -m x; git reset HEAD~1; git checkout side; git switch -c y; git merge side~1; git symbolic-ref HEAD refs/heads/x; git update-ref HEAD HEAD~1; git update-ref -d HEAD; git cherry-pick side; git rebase side; git branch -m main x; git pull . side; git stash; git history reword -m x HEAD~1
+git sparse-checkout list; git sparse-checkout add x; git sparse-checkout set --no-cone 'a'; git sparse-checkout list; git sparse-checkout reapply; git sparse-checkout check-rules --rules-file nosuch; git sparse-checkout clean; git sparse-checkout disable; git sparse-checkout init --cone; echo x >>f; git sparse-checkout set bin; git sparse-checkout reapply
+git -c core.sparseCheckout=true sparse-checkout reapply; git sparse-checkout init; git sparse-checkout set --no-cone '!/*'; git sparse-checkout reapply; echo x >f; git add --sparse f; git sparse-checkout set --no-cone '/a'; git add f; git rm f; git mv f g; git mv nosuch g
+git apply nosuch; echo x | git apply; git diff HEAD~3 HEAD~2 | git apply --check; git diff HEAD~1 | git apply -R --index; git diff side~1 side | git apply --3way; git diff side~1 side | git apply --reject; printf '%s\n' '--- a/f' '+++ b/f' '@@ -1 +1 @@' '-1' | git apply; git apply --recount -v f
+git am nosuch; echo x | git am; git format-patch -1 side; git am 0001-side.patch; git am --continue; git am --skip; git am --abort; git am --show-current-patch; git am --quit; git am -3 0001-side.patch; git am --show-current-patch=diff
+echo x | git mailinfo m p; echo x | git mailsplit -onosuch; git mailsplit -obin nosuch; echo x | git mktag; echo x | git mktree; echo x | git get-tar-commit-id 2>/dev/null; git archive HEAD | git get-tar-commit-id; git tar-tree
+known:printf 'From: a\n\n' >in; { git mailinfo nosuch/m p <in; } 2>../home/e; echo $?; grep nosuch ../home/e
+git var nosuch; git var GIT_EDITOR; git check-attr -a; git check-ignore f; git check-ignore; git check-mailmap; git check-ref-format x; git check-ref-format --branch x..y; git check-ref-format refs/x; git column --x; git help nosuch; git help -c x; git help -g; git nosuch-command; git version x; git url-parse nosuch; git last-modified nosuch; git last-modified HEAD -- nosuch; git backfill
+git verify-commit HEAD; git verify-tag v1; git verify-tag nosuch HEAD; git tag -v v1; git tag -d nosuch; git tag -d nosuch v1; git tag x nosuch; git tag v1; git merge --verify-signatures side; git log --show-signature -1; git verify-commit nosuch
+git replace x y; git replace HEAD HEAD:a; git replace -d nosuch; git replace HEAD HEAD~1; git replace HEAD HEAD~2; git replace --graft HEAD nosuch; git replace --graft HEAD HEAD^; git replace -d $(git rev-parse HEAD) nosuch; git replace -l; git replace --convert-graft-file; echo x >.git/info/grafts; git replace --convert-graft-file; git replace --format=x
+git submodule add ./sub sub; git submodule add ../sub x; git submodule status; git submodule--helper nosuch; git submodule--helper; git submodule update --init nosuch; git submodule foreach 'exit 42'; git submodule absorbgitdirs nosuch; git submodule set-url nosuch x; git submodule set-branch -b x nosuch; git submodule sync nosuch; git submodule deinit nosuch; git submodule deinit --all; git submodule summary nosuch
+git -c protocol.file.allow=always submodule add $PWD/sub s; git commit -qm s; git submodule foreach 'exit 42'; git submodule foreach 'exit 255'; git submodule foreach 'kill -TERM $$'; git -C s commit -q --allow-empty -m x; git -c submodule.s.update='!exit 42' submodule update; git config submodule.s.update '!exit 42'; git submodule update; git config submodule.s.update merge; rm -r s; git submodule update; git config submodule.s.url nosuch; rm -rf s .git/modules; git submodule update; git submodule status; git submodule set-url s y; git submodule set-branch -d s
+git maintenance run --task=nosuch; git maintenance run --task=gc --auto; git maintenance unregister; git maintenance unregister --force; git maintenance is-needed; git maintenance is-needed --auto; git maintenance; git maintenance register; git maintenance register --config-file nosuch/x; echo x >.git/objects/maintenance.lock; git maintenance run; git gc --prune=nosuch; git maintenance is-needed --auto --task=commit-graph
+printf 'a\n' | git update-ref --stdin; git update-ref refs/heads/x nosuch; git update-ref refs/heads/main HEAD HEAD~1; git update-ref refs/heads/main/x HEAD; git update-ref -d refs/heads/none; git update-ref -d refs/heads/main HEAD~1; git refs create refs/heads/main/x HEAD; git refs create refs/heads/main HEAD; git refs update refs/heads/main HEAD~1 HEAD~2; git refs delete refs/heads/none; git refs delete refs/heads/main HEAD~1; git refs rename refs/heads/none refs/heads/y; git symbolic-ref -d refs/x; git symbolic-ref nosuch; git symbolic-ref -q nosuch; git symbolic-ref HEAD x
+git upload-archive; git upload-archive nosuch; git upload-pack nosuch; git receive-pack nosuch; git http-backend; REQUEST_METHOD=GET PATH_INFO=/x GIT_PROJECT_ROOT=$PWD git http-backend; git shell -c nosuch; git shell -c "git-upload-pack 'nosuch'"; git shell </dev/null; git daemon --nosuch; git http-fetch; git http-push; git imap-send </dev/null; git remote-http; git remote-fd; git remote-fd x y </dev/null
+mkdir git-shell-commands; printf '#!/bin/sh\nexit 42\n' >git-shell-commands/x; chmod +x git-shell-commands/x; HOME=$PWD; export HOME; git shell -c x; echo x | git shell; printf '#!/bin/sh\nexit 42\n' >git-shell-commands/no-interactive-login; chmod +x git-shell-commands/*; git shell; printf '#!/bin/sh\nexit 0\n' >git-shell-commands/help; chmod +x git-shell-commands/help; echo exit | git shell
+scalar; scalar nosuch; scalar list; scalar register nosuch; scalar unregister nosuch; scalar unregister; scalar run nosuch; scalar run fetch nosuch; scalar delete nosuch; scalar delete .; scalar reconfigure; scalar reconfigure --all; scalar version x; scalar diagnose nosuch; scalar clone nosuch x; scalar help
+git credential x; git credential fill </dev/null; echo x | git credential fill; echo host=x | git credential approve; git credential-store x; git credential-store; git credential-cache x; git credential-cache --timeout=x get; git -c credential.helper='!exit 42' credential fill <f
+git blame nosuch; git blame -L99 f; git annotate nosuch; git shortlog nosuch; git show-branch nosuch; git show-branch --merge-base HEAD side; git show-branch --independent HEAD side; git show-index <f; git diff-pairs <f; git diff-pairs -z <f; git diff-index nosuch; git diff --no-index f a; git diff --no-index --quiet f f; git diff --no-index f nosuch; git fmt-merge-msg <f; git patch-id <f; git stripspace x; git interpret-trailers nosuch; git unpack-file nosuch
+git add nosuch; git add --chmod=+x nosuch; echo x >>f; git add --refresh nosuch; git add -N f; git rm nosuch; git rm f; git clean; git -c clean.requireForce=true clean; chmod -w bin; git clean -fdx; chmod +w bin; git reset nosuch; git reset --hard nosuch; git reset -- nosuch; git checkout nosuch; git checkout-index nosuch; git switch nosuch; git restore nosuch; git update-index nosuch; git update-index --chmod=+x nosuch; git update-index --cacheinfo x

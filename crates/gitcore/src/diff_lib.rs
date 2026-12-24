@@ -529,7 +529,7 @@ pub fn diff_get_merge_base(revs: &RevInfo) -> ObjectId {
     }
     let children: Vec<_> = oids.iter().map(|oid| lookup_commit_reference(repo, oid)).collect();
 
-    // Without a commit, there is no merge base. C does not check this.
+    // Without a commit, there is no merge base, as in C.
     let merge_bases = match children[..] {
         [Some(one), Some(two)] => repo_get_merge_bases(repo, one, two),
         _ => Some(Vec::new()),

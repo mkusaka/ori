@@ -12,7 +12,7 @@ use crate::commit::{
 use crate::commit_reach::{
     AheadBehindCount, ContainsCache, ahead_behind, commit_contains, get_branch_base_for_tip, tips_reachable_from_bases,
 };
-use crate::cstdlib::{strtol, strtol_i, strtoul_ui, strtoumax};
+use crate::cstdlib::{strtol, strtol_checked, strtol_i, strtoul_ui, strtoumax};
 use crate::ctype::isspace;
 use crate::date::{parse_date_format, show_date};
 use crate::diff::want_color;
@@ -1470,8 +1470,9 @@ fn grab_date(buf: &[u8], v: &mut AtomValue, atom: &UsedAtom) {
     if timestamp == u64::MAX {
         return;
     }
-    let (tz, _) = strtol(&date[used..]);
-    if tz == i64::MIN || tz == i64::MAX {
+    let zone = &date[used..];
+    let (tz, _) = strtol(zone);
+    if (tz == i64::MIN || tz == i64::MAX) && strtol_checked(zone).is_none() {
         return;
     }
     v.set(show_date(timestamp, tz as i32, &date_mode.unwrap_or_default()));

@@ -24,3 +24,4 @@ cd r && git -c merge.conflictStyle=diff3 rerere
 cd r && git rerere bogus
 cd r && git rerere -h
 git rerere
+cd r && git rerere && f=.git/MERGE_RR && h=$(head -c 40 $f) && for n in 4294967296 4294967297 9223372036854775808 9223372036854775807 -9223372036854775808 '' 1x; do printf '%s.%s\tf\0' $h "$n" >$f; echo "$n"; git rerere status; git rerere; echo $?; tr '\0' '\n' <$f; done; ls .git/rr-cache/*

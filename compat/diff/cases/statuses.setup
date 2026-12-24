@@ -1,0 +1,24 @@
+# Statuses other than 0, 1, 128 and 129; docs/exit-statuses.tsv says where they come from
+git init -q -b main .
+git config maintenance.auto false
+seq 1 20 >f && echo a >a && git add . && git commit -q -m one
+for i in 2 3 4 5; do sed "${i}s/\$/ $i/" f >f.new && mv f.new f && git commit -q -a -m "commit $i"; done
+git tag -a -m annotated v1
+git branch side HEAD~2
+git checkout -q side && sed 's/^4$/other/' f >f.new && mv f.new f && git commit -q -a -m side && git checkout -q main
+git worktree add -q --detach linked 2>/dev/null
+git clone -q --bare . bare.git
+git init -q -b main sub && git -C sub commit -q --allow-empty -m sub
+mkdir bin
+# ~/bin is not in PATH: "PATH=$PWD/bin:$PATH git ..." finds these
+for n in 2 3 77 200 255; do printf '#!/bin/sh\nexit %s\n' $n >bin/git-exit-$n; done
+printf '#!/bin/sh\nexit 3\n' >bin/git-merge-three
+printf '#!/bin/sh\nkill -TERM $$\n' >bin/git-term
+cp bin/git-merge-three bin/three
+chmod +x bin/*
+cat >../home/hook <<'X'
+#!/bin/sh
+printf '#!/bin/sh\nexit %s\n' "$2" >"$(git rev-parse --git-path hooks)/$1" && chmod +x "$(git rev-parse --git-path hooks)/$1"
+X
+chmod +x ../home/hook
+mkdir -p .git/hooks
