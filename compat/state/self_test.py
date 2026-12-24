@@ -856,6 +856,7 @@ def texts(_):
     folder = "/var/folders/ab/" + "x" * 30 + "/T/"
     for first, second, others in (folder + "a1B2_c3D4e/0001-x.patch", folder + "zzzzzzzzzz/0001-x.patch", [folder + "a1B2_c3D4e/0001-y.patch", folder + "a1B2_c3D4/0001-x.patch", folder + "a/a1B2_c3D4e/0001-x.patch", "/x" + folder + "a1B2_c3D4e/0001-x.patch"]), \
             ("/private" + folder + "a1B2_c3D4e", "/private" + folder + "zzzzzzzzzz", [folder + "a1B2_c3D4e"]), ("/tmp/a1B2_c3D4e", "/tmp/zzzzzzzzzz", ["/tmp/a1B2_c3D4ef", "/tmq/a1B2_c3D4e"]), \
+            ("/var/tmp/a1B2_c3D4e/0001-x.patch", "/var/tmp/zzzzzzzzzz/0001-x.patch", ["/var/tmp/a1B2_c3D4e/0001-y.patch", "/var/tmp/a1B2_c3D4ef/0001-x.patch", "/x/var/tmp/a1B2_c3D4e/0001-x.patch"]), \
             ("/r/.git/.gitsendemail.header.a1B2_c", "/r/.git/.gitsendemail.header.zzzzzz", ["/r/.git/.gitsendemail.msg.zzzzzz", "/r/.git/.gitsendemail.header.zzzzzzz", "/r/.git/.gitsendemail.header.zzzzzz.x"]):
         a, b, *rest = map(compare.argument, (first, second, *others))
         check(f"takes only the random part of the names of git send-email for random: {first}", a == b and a not in rest, str((a, b, rest)))
@@ -1168,6 +1169,7 @@ def rules(_):
     connectivity = " > git --shallow-file /t d/.git/shallow.lock rev-list --objects --stdin --not --all --alternate-refs --quiet --connectivity-check=full"
     tag = lambda *signature, payload="message": ["object " + H, "type commit", "", payload, *signature]
     one, two = pgp(1), pgp(2)
+    signed = lambda signature, payload="message", first="gpgsig ": ["tree " + H, *(prefix + line for prefix, line in zip([first, *" " * len(signature)], signature)), "", payload]
     get = '127.0.0.1 - - <> "GET /smart_namespace/repo.git/objects/{} HTTP/1.1" {} {}'.format
     ipc = lambda names: ["file 644 links 1", *(f"sent:{c}{n:0>8} rcvd:{c}{n:0>8}" for c, n in names.split()), "client (good 4)"]
     asks = [get("aa/1", 200, 10), get("bb/2", 200, 20)]
@@ -1274,6 +1276,23 @@ def rules(_):
         ("t5003-x", "status", archive, ["0"], ["141"], [(["128"],), ("where", "git archive HEAD")]),
         ("t5003-x", "stdout", archive, ["= x", "# 0002"], ["= x"], [(["= y"],), (["= x", "# 0000"],), (["= x", "# 0002", "= z"],)]),
         ("t5526-x", "stderr", "git fetch --recurse-submodules same-name-2", ["From x", ours, theirs, "Errors"], ["From x", theirs, ours, "Errors"], [(["From x", ours, "Errors"],), (["Errors", theirs, ours, "From x"],)]),
+        *((script, kind, where, tag(*one), tag(*two), [(tag(*two, payload="massage"),), (tag(),), (tag(*pgp(2, key=b"\2" * 20)),), (other,), ("where", "x")]) for script, kind, where, other in (
+            ("t4202-x:132", "state", "forged", "t4202-x:131"), ("t4202-x:132", "stdout", "git cat-file tag signed_tag_bad", "t4202-x:133"))),
+        ("t7003-x:31", "stdout", f"git filter-branch -f --msg-filter cat > git-filter-branch -f --msg-filter cat > git cat-file commit {H}", signed(one), signed(two),
+         [(signed(two, payload="massage"),), (signed(two)[:-1],), (signed(pgp(2, key=b"\2" * 20)),), (signed(two, first="gpgsix "),), ("t7003-x:30",), ("where", f"git cat-file commit {H}")]),
+        ("t4202-x:136", "state", "raw", ["object x", "A" * 64, "A" * 20 + "=="], ["object x", "A" * 64, "B" * 20 + "=="],
+         [(["object y", "A" * 64, "B" * 20 + "=="],), (["object x", "A" * 64],), (["object x", "A" * 64, "x"],), (["object x", "A" * 64, G],), ("t4202-x:135",), ("where", "x")]),
+        ("t5534-x:9", "state", "push", ["nonce 1", "= " + "A" * 64, "= =eC6y"], ["nonce 1", "= " + "B" * 64, "= =A7zV"],
+         [(["nonce 2", "= " + "B" * 64, "= =A7zV"],), (["nonce 1", "= " + "B" * 64],), (["nonce 1", "= " + "B" * 65, "= =A7zV"],), (["nonce 1", "= " + G, "= =A7zV"],), ("t5534-x:6",), ("where", "x")]),
+        ("t2080-x:2", "variables", "git -C various_sequential checkout --recurse-submodules B2 > git submodule foreach --quiet > git rev-parse --git-dir",
+         ["A=1", "GIT_TRACE2_PARENT_NAME=checkout/_run_dashed_"], ["A=1", "GIT_TRACE2_PARENT_NAME=checkout/submodule"],
+         [(["A=2", "GIT_TRACE2_PARENT_NAME=checkout/submodule"],), (["A=1", "GIT_TRACE2_PARENT_NAME=x"],), (["A=1"],), ("t2080-x:7",), ("where", "git submodule foreach > x")]),
+        ("t2080-x:5", "variables", "git clone --recurse-submodules --branch B2 various various_parallel_clone > git submodule update --recursive > git rev-parse --git-dir",
+         ["GIT_TRACE2_PARENT_NAME=clone/_run_dashed_"], ["GIT_TRACE2_PARENT_NAME=clone/submodule"], [(["GIT_TRACE2_PARENT_NAME=x"],), ("where", "git clone --branch B2 various various_parallel_clone > x")]),
+        ("t5534-x:9", "stdin", "git receive-pack dst #2", ["= " + "A" * 64], ["= " + "B" * 64], [(["= " + G],), ("where", "git receive-pack dst2")]),
+        ("t7527-x:35", "stderr", "git fsmonitor--daemon start > git fsmonitor--daemon run --detach --ipc-threads=8",
+         ["BUG: compat/fsmonitor/fsm-listen-linux.c:144: double remove of watch for '/t/T1/T2/T3'"], ["BUG: crates/gitcore/src/fsm_listen_linux.rs:175: double remove of watch for '/t/T1/T2/T3'"],
+         [(["BUG: crates/gitcore/src/fsm_listen_linux.rs:175: x"],), ([],), ("t7527-x:36",), ("where", "git fsmonitor--daemon start")]),
         ("t7004-x", "stdout", "git cat-file tag signed-tag", tag(*one), tag(*two), [
             (tag(*two, payload="massage"),), (tag(),), (tag(*two[:-1]),), (tag(*two, "x"),), ([*tag(), *two[:1], "Comment: x", *two[1:]],),
             *((tag(*pgp(2, **{what: value})),) for what, value in (("kind", 1), ("key", b"\2" * 20), ("algorithm", 1), ("hashed_with", 10), ("extra", b"\2\x1cx"))),

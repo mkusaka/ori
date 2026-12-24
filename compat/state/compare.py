@@ -201,7 +201,7 @@ RANDOM = re.compile(r"(?m)(?<=\.merge_(?:file|link)_)\w{6}\b|(?<=/git-blob-)\w{6
                     r"|(?:(?<=/schedule_hourly_)|(?<=/schedule_daily_)|(?<=/schedule_weekly_))\w{6}(?=(?:\.xml)?(?:$|[\" ]))"
                     r"|(?<=\bgit-difftool\.)\w{6}(?=/|$)"
                     # git send-email: File::Temp with the directory of the system or a template
-                    r"|(?:(?<=^/var/folders/\w\w/\w{30}/T/)|(?<=^/private/var/folders/\w\w/\w{30}/T/)|(?<=^/tmp/))\w{10}(?=$|/)|(?<=/\.gitsendemail\.msg\.)\w{6}$|(?<=/\.gitsendemail\.header\.)\w{6}$")
+                    r"|(?:(?<=^/var/folders/\w\w/\w{30}/T/)|(?<=^/private/var/folders/\w\w/\w{30}/T/)|(?<=^/var/tmp/)|(?<=^/tmp/))\w{10}(?=$|/)|(?<=/\.gitsendemail\.msg\.)\w{6}$|(?<=/\.gitsendemail\.header\.)\w{6}$")
 
 # A public key as ssh-keygen makes it for a test, after the type and what every key of that type begins with
 SSH_KEY = re.compile(r"(?<=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI)[A-Za-z0-9+/]{43}(?= |$)"
@@ -710,6 +710,7 @@ def signatures(lines):
                         lines[i] = re.sub(r"(?<= key SHA256:)[A-Za-z0-9+/]{43}$", "<>", lines[i])
                     continue
         prefix, begin, rest = lines[i].partition(ARMOUR[0])
+        prefix = re.sub("^gpgsig(-sha256)? $", " ", prefix)
         end = next((k for k in range(i + 1, len(lines)) if lines[k] == prefix + ARMOUR[1]), 0) if begin and not rest else 0
         block = [line[len(prefix):] for line in lines[i + 1:end] if line.startswith(prefix)]
         try:
