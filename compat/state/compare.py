@@ -46,6 +46,7 @@ class Run:
             self.names.add(names)
         if self.names.shown:
             self.rename(store)
+        self.states[:] = bundles(self.states)
 
     def rename(self, store):
         """Shows objects whose names differ between runs under those that snapshot.py found."""
@@ -125,6 +126,29 @@ class Run:
         return value
 
 
+BUNDLE = re.compile(r"(?<=/objects/bundles/tmp_uri_)\w{6}$")
+
+
+def bundles(states):
+    """States in which what git clone --bundle-uri leaves in objects/bundles has names made from the contents, with a number
+    for the second file with the same ones."""
+    live = {}
+    for number, size, changed, removed, *more in states:
+        gone = {live.pop(path, path) for path in removed}
+        shown = {path: line for path, line in changed.items() if not BUNDLE.search(path)}
+        for path, line in changed.items():
+            if path in shown:
+                continue
+            if path in live:
+                gone.add(live.pop(path))
+            digest, count = hashlib.sha1(line.encode(errors="surrogateescape")).hexdigest()[:16], 1
+            while (name := BUNDLE.sub(f"{{{digest}}} {count}", path)) in live.values():
+                count += 1
+            live[path] = name
+            shown[name] = line
+        yield [number, size, shown, sorted(gone - shown.keys()), *more]
+
+
 def split(line):
     """The normal form of a state and the hash of the bytes behind it."""
     normal, _, raw = line.partition(" | ")
@@ -168,7 +192,7 @@ TEMPORARY = re.compile(r"(?<=/\.tmp-)\d+(?=-pack)|(?<=^--keep=fetch-pack )\d+(?=
 RANDOM = re.compile(r"(?m)(?<=\.merge_(?:file|link)_)\w{6}\b|(?<=/git-blob-)\w{6}(?=/)|(?<=sharedindex\.)[0-9a-f]{40,64}\b"
                     r"|(?<=/ref_migration\.)\w{6}\b|(?<=/\.git_signing_key_tmp)\w{6}\b|(?<=/\.git_signing_buffer_tmp)\w{6}\b"
                     r"|(?<=/\.git_vtag_tmp)\w{6}\b|(?<=/tmp_objdir-incoming-)\w{6}\b"
-                    r"|(?<=/shallow_)\w{6}(?=$|[\" ])")
+                    r"|(?<=/objects/bundles/tmp_uri_)\w{6}\b|(?<=/shallow_)\w{6}(?=$|[\" ])")
 
 
 def name(process):
@@ -903,7 +927,7 @@ NORMALISED = {
                "output is only known in ori; that of the programs they start is compared.",
     "temporary-name": "In arguments: the process id in the name of the temporary packs of git repack and in the reason "
                       "for the .keep file of git index-pack, and the random part of the name bitmap-ref-tips_XXXXXX. "
-                      "Everywhere: that of the names .merge_file_XXXXXX, .merge_link_XXXXXX, git-blob-XXXXXX, shallow_XXXXXX and tmp_objdir-incoming-XXXXXX, and "
+                      "Everywhere: that of the names .merge_file_XXXXXX, .merge_link_XXXXXX, git-blob-XXXXXX, shallow_XXXXXX, tmp_objdir-incoming-XXXXXX and objects/bundles/tmp_uri_XXXXXX, and "
                       "the hash in the name of shared indexes, which contain stat data.",
     "program-path": "A program in the directory of git's own ones is the same with or without the path: upstream's scripts "
                     "find it with $PATH, ori has no such scripts.",

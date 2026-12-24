@@ -845,10 +845,30 @@ def texts(_):
     check("compares the members of tar files with their headers", len(set(map(str, tars))) == 4, str(tars))
     check("explains the time of a member if upstream varies there", compare.explained(tars[0], tars[1], tars[1])
           and not compare.explained(tars[0], tars[0], tars[1]) and not compare.explained(tars[0], tars[1], tars[2]))
-    for name in ".merge_file_{}\t{}\n", "/tmp/git-blob-{}/{}\n", "GIT_SHALLOW_FILE=/r/.git/shallow_{}\nx={}\n":
+    for name in ".merge_file_{}\t{}\n", "/tmp/git-blob-{}/{}\n", "GIT_SHALLOW_FILE=/r/.git/shallow_{}\nx={}\n", "get http://x/a /r/.git/objects/bundles/tmp_uri_{}\n{}\n":
         a, b, c = (compare.text(name.format(*parts).encode(), None) for parts in
                    [("a1b2c3", "one"), ("d4e5f6", "one"), ("a1b2c3", "two")])
         check(f"ignores the random part of {name.strip()}", a == b != c, a + b + c)
+    a, b, *others = (compare.text(name.encode(), None) for name in ("/objects/bundles/tmp_uri_abcdef", "/objects/bundles/tmp_uri_ghijkl",
+                     "/objects/bundles/tmp_url_ghijkl", "/objects/bundle/tmp_uri_ghijkl", "/objects/bundles/tmp_uri_ghijklm"))
+    check("takes only tmp_uri_XXXXXX in objects/bundles for random", a == b and a not in others and len(set(others)) == 3, str((a, b, others)))
+    left, line, other = "r/.git/objects/bundles/tmp_uri_{}", "file 1 644 links 1", "file 2 644 links 1"
+
+    def run(*states):
+        return argparse.Namespace(result={}, states=list(compare.bundles([[str(n), 0, *state] for n, state in enumerate(states, 1)])))
+
+    def differ(x, y):
+        return [d[:3] for d in compare.compare_states(run(*x), run(*y))]
+    one = [({left.format("aaaaaa"): line}, []), ({left.format("bbbbbb"): line, left.format("cccccc"): other}, []), ({}, [left.format("aaaaaa")])]
+    two = [({left.format("zzzzzz"): line}, []), ({left.format("yyyyyy"): other, left.format("xxxxxx"): line}, []), ({}, [left.format("zzzzzz")])]
+    check("files of bundles that are left are the same under other random names", differ(one, two) == [], str(differ(one, two)))
+    wrong = [[two[0], ({left.format("yyyyyy"): other, left.format("xxxxxx"): other}, []), two[2]],  # other contents
+             [two[0], ({left.format("yyyyyy"): other}, []), two[2]],  # one is missing
+             [*two[:2], ({}, [])],  # one more is left
+             [*two[:2], ({left.format("yyyyyy"): line}, [left.format("zzzzzz")])],  # one has got other contents
+             [({"r/.git/objects/bundles/tmp_url_zzzzzz": line}, []), two[1], ({}, [])],  # another name
+             [({"s/.git/objects/bundles/tmp_uri_zzzzzz": line}, []), two[1], ({}, [])]]  # another repository
+    check("and stay listed with other contents, another number, another name or in another place", all(differ(one, x) for x in wrong), str([differ(one, x) for x in wrong]))
     for first, same, other in [("/x/.tmp-12-pack", "/x/.tmp-13-pack", "/y/.tmp-12-pack"),
                                ("--keep=fetch-pack 1 on a", "--keep=fetch-pack 2 on a", "--keep=receive-pack 1 on a"),
                                ("--refs-snapshot=/o/bitmap-ref-tips_abcdef", "--refs-snapshot=/o/bitmap-ref-tips_ghijkl",
