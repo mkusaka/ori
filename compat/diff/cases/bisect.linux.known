@@ -2,7 +2,8 @@
  "git bisect start --no-checkout; rm .git/BISECT_HEAD; echo ref: refs/heads/unborn >.git/HEAD; git bisect bad; echo $?": {
   "differs": [
    "stdout",
-   "stderr"
+   "stderr",
+   "status of a command"
   ],
   "upstream status": 0,
   "status": 0,
