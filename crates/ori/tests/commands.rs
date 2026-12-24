@@ -863,3 +863,22 @@ fn numbers_of_any_base() {
         assert_eq!(log.lines().count(), commits, "{depth}");
     }
 }
+
+/// A child process keeps the connection open, as socket() does not set
+/// FD_CLOEXEC.
+#[test]
+fn trace_socket_of_children() {
+    let Some(pair) = Pair::new("t2") else { return };
+    let path = pair.root.join("s");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    std::thread::spawn(move || {
+        for mut connection in listener.incoming().flatten() {
+            std::io::copy(&mut connection, &mut std::io::sink()).unwrap();
+        }
+    });
+    let count =
+        |env: &[(&str, &str)]| pair.compare_env(&["-c", "alias.fds=!ls /dev/fd", "fds"], env, "").lines().count();
+    let without = count(&[]);
+    let with = count(&[("GIT_TRACE2_EVENT", &format!("af_unix:stream:{}", path.display()))]);
+    assert_eq!(with, without + 1);
+}
