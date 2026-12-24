@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -1003,6 +1003,95 @@ fn migration() {
         p.setup(&["worktree", "add", "-q", "--detach", "wt", &c[1]]);
         p.git(&["refs", "migrate", &format!("--ref-format={}", formats[1])]);
         p.read_all();
+    });
+}
+
+/// Creates a file and a symbolic link in `dir` and returns their names. The
+/// directory lists the file before the link, whatever its order is.
+fn file_before_link(dir: &Path, names: [&str; 2], data: &str, target: impl Fn(&str) -> String) -> [String; 2] {
+    for [file, link] in [names, [names[1], names[0]]] {
+        fs::write(dir.join(file), data).unwrap();
+        symlink(target(file), dir.join(link)).unwrap();
+        let listed = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+        if listed.into_iter().find(|name| names.contains(&name.as_str())).unwrap() == file {
+            return [file, link].map(str::to_owned);
+        }
+        for name in names {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+    }
+    panic!("the order of {} depends on the types of the files", dir.display());
+}
+
+/// A reference is read while the directory is listed: what happens to a later
+/// entry in the meantime is seen. The first one leads to a FIFO, which stops the
+/// reader until the test has changed the other one.
+#[test]
+fn changes_while_loose_refs_are_listed() {
+    each_repo(&["files"], |p| {
+        let args = ["test-tool", "ref-store", "main", "for-each-ref", "refs/heads/"];
+        let outcomes = SIDES.map(|side| {
+            let gitdir = p.root.join(side).join(".git");
+            let target = gitdir.join("target");
+            let fifo = gitdir.join("refs/fifo");
+            fs::create_dir(&target).unwrap();
+            assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            let heads = gitdir.join("refs/heads");
+            let [first, later] = file_before_link(&heads, ["x", "y"], "ref: refs/fifo\n", |_| "../../target".into());
+
+            let mut child = p.command(side, &args, &[]).spawn().unwrap();
+            // Without a reader this fails with ENXIO.
+            let open = || fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+            let mut writer = loop {
+                if let Ok(writer) = open() {
+                    break writer;
+                }
+                assert!(child.try_wait().unwrap().is_none(), "the FIFO was not read");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            fs::remove_dir(&target).unwrap();
+            fs::write(&target, format!("{}\n", p.c[1])).unwrap();
+            writer.write_all(format!("{}\n", p.c[0]).as_bytes()).unwrap();
+            drop(writer);
+            let out = child.wait_with_output().unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(text.contains(&format!("{} {first} ", p.c[0])), "{side}: {text}");
+            assert!(text.contains(&format!("{} {later} ", p.c[1])), "{side}: {text}");
+            (out.status.code(), text, String::from_utf8(out.stderr).unwrap())
+        });
+        assert_eq!(outcomes[0], outcomes[1]);
+    });
+}
+
+/// The callback for the root references removes the file that a later link leads
+/// to. The link is no regular file any more when its turn comes, and stays.
+#[test]
+fn root_refs_removed_while_they_are_listed() {
+    each_repo(&["files"], |p| {
+        let [_, link] = SIDES
+            .map(|side| {
+                let data = format!("{}\n", p.c[1]);
+                file_before_link(&p.root.join(side).join(".git"), ["X_HEAD", "Y_HEAD"], &data, str::to_owned)
+            })
+            .into_iter()
+            .reduce(|a, b| if a == b { a } else { panic!("{a:?} {b:?}") })
+            .unwrap();
+        assert_eq!(p.git(&["refs", "migrate", "--ref-format=reftable"]).code, Some(0));
+        assert!(p.root.join("ours/.git").join(link).is_symlink());
+    });
+}
+
+/// On macOS readdir() itself is replaced, so that this is not limited to the
+/// work tree.
+#[cfg(target_os = "macos")]
+#[test]
+fn decomposed_names() {
+    each_repo(&["files"], |p| {
+        p.setup(&["config", "core.precomposeunicode", "true"]);
+        p.write(".git/refs/heads/a\u{308}", &format!("{}\n", p.c[1]));
+        p.git(&["pack-refs", "--all"]);
+        let packed = fs::read_to_string(p.root.join("ours/.git/packed-refs")).unwrap();
+        assert!(packed.contains("refs/heads/\u{e4}\n"), "{packed}");
     });
 }
 

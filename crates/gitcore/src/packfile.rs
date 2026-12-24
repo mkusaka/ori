@@ -1520,15 +1520,10 @@ pub fn for_each_file_in_pack_subdir(objdir: &[u8], subdir: Option<&str>, cb: &mu
     };
     path.push(b'/');
     let dirnamelen = path.len();
-    let saved_errno = errno();
     for entry in dir {
         path.truncate(dirnamelen);
         path.extend_from_slice(&entry.name);
         cb(&path, &entry.name);
-    }
-    // The iterator clears errno; callers report the failure to find an object.
-    if errno() == 0 {
-        crate::usage::set_errno(saved_errno);
     }
 }
 
