@@ -708,6 +708,7 @@ def signatures(lines):
                         lines[i] = re.sub(r"(?<= key SHA256:)[A-Za-z0-9+/]{43}$", "<>", lines[i])
                     continue
         prefix, begin, rest = lines[i].partition(ARMOUR[0])
+        prefix = re.sub("^gpgsig(-sha256)? $", " ", prefix)
         end = next((k for k in range(i + 1, len(lines)) if lines[k] == prefix + ARMOUR[1]), 0) if begin and not rest else 0
         block = [line[len(prefix):] for line in lines[i + 1:end] if line.startswith(prefix)]
         try:
