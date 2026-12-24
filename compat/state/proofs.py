@@ -32,10 +32,11 @@ class Trash:
 
 
 def big(git, _):
-    """t0021, index entries `big` and `30MB`: only the second of the index that git add wrote counts."""
+    """t0021, index entries `big`, `30MB` and `empty-in-repo`: only the second of the index that git add wrote counts."""
     for file, size, make, clean in [
         ("big", 131073, "test-tool genrandom foo 131073", "echo xyzzy"),
         ("30MB", 31457310, "for i in $(seq 30); do printf '%1048576d\\n' $i; done", "cat >/dev/null"),
+        ("empty-in-repo", 18, "echo dead data walking", "cat >/dev/null"),
     ]:
         for name, change in [
             ("index and file in the same second, index later", lambda s, ns: (s, 900_000_000)),
@@ -100,6 +101,17 @@ def between(git, _):
         time.sleep(1 + start - time.time() % 1)
         t.sh("rm a b; git -c filter.f.smudge='echo y; cat; sleep .2' checkout -- a b; echo x >xx; git add xx")
         print(f"  {name}: sizes {t.size('a')} and {t.size('b')}")
+
+
+def filtered(git, _):
+    """t0021.29, how often the filter runs: git commit runs it again for a file with the second of the index."""
+    for name, start in ("added in its second", 0), ("added one second later", 1):
+        t = Trash(git)
+        t.sh("git init -q; echo '* filter=f' >.git/info/attributes; echo x >a; git config filter.f.clean 'echo x >>.git/log; cat'")
+        os.utime(t.path / "a", (now := int(time.time()) + 1,) * 2)
+        time.sleep(now + start + .05 - time.time())
+        t.sh("git add a; git commit -q -m x")
+        print(f"  {name}: {len((t.path / '.git/log').read_text().split())} times")
 
 
 def refreshed(git, _):
@@ -280,7 +292,7 @@ def counted(t, times, script, status):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, rewritten, between, reused, refreshed, copied, orders, not_our_ref, split, filter_program, patterns, duplicates, delta_threads, helper_end, push_options)}
+PROOFS = {f.__name__: f for f in (big, rewritten, between, reused, filtered, refreshed, copied, orders, not_our_ref, split, filter_program, patterns, duplicates, delta_threads, helper_end, push_options)}
 
 
 def main():
