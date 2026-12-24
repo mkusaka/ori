@@ -4,7 +4,7 @@ is normalised must not be. Uses upstream only."""
 import argparse, base64, errno, fnmatch, hashlib, io, json, os, re, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
 from pathlib import Path
 
-import compare, packs, processes, programs, run, snapshot
+import compare, packs, parts, processes, programs, run, snapshot
 
 WORK = Path(os.environ.get("ORI_WORK", Path(__file__).resolve().parents[2] / ".work"))
 GIT = WORK / "upstream-install/bin/git"
@@ -567,7 +567,7 @@ def restarts(directory):
                 ("differs with a new start four times", True, 9, 0, [1] * 4, 4, True))):
             base, done = Path(directory, str(number)), []
 
-            def pairs(script, base, lane, timeout):
+            def pairs(script, base, lane, directory, timeout):
                 done.append(len(done) + 1)
                 failing = done[-1] <= fails
                 for side in "upstream", "ori":
@@ -1186,6 +1186,56 @@ def classes(directory):
         check(f"beside a stable sort: gives {ori, other, beside} the class {wanted!r}", found == [wanted], str(found))
 
 
+def split(directory):
+    """parts.py, and that compare.py puts together only what belongs together."""
+    scope = parts.in_scope(run.UP / "t")
+    for number in 1, 6:
+        plan = parts.plan(scope, number)
+        check(f"each script in scope is in one of {number} parts and those before them", scope == sorted(s for part, these in plan.items() if part != "packs-qsort" for s in these))
+        check("those of qsort() are in both parts", len(plan["packs-qsort"]) == len(parts.QSORT) and {*plan["packs-qsort"]} < {*plan["packs"]})
+    check("a script without a time comes first", parts.plan([*scope, "t0000-x.sh"], 6)["packs"] == plan["packs"]
+          and "t0000-x.sh" in [s for these in parts.plan([*scope, "t0000-x.sh"], 200).values() for s in these[:1]])
+    numbers = [name[:5] for name in scope]
+    check("no two scripts have the same port", len({*numbers}) == len(numbers), str({n for n in numbers if numbers.count(n) > 1}))
+    label = Path(directory, "x")
+
+    def part(name, script="a", **other):
+        build = {"upstream": "u", "ori": "o", "harness": "h", "left out": [], **{k.replace("_", " "): v for k, v in other.items()}}
+        base = label.with_name(name)
+        shutil.rmtree(base, ignore_errors=True)
+        (base / "lane" / script).mkdir(parents=True)
+        (base / "lane" / script / "done").touch()
+        (base / "build.json").write_text(json.dumps(build))
+
+    for wrong, name, args in [("", "x.z", {}), ("", "x.packs-qsort", dict(script="a", upstream="s")), ("", "x.t1517", dict(script="c", left_out=["p"])), ("", "xy", dict(ori="p")),
+                              ("x.z has other ori than x.packs", "x.z", dict(ori="p")), ("x.z has other upstream than x.packs", "x.z", dict(upstream="s")),
+                              ("x.z has other harness than x.packs", "x.z", dict(harness="i")), ("x.z left out other programs than x.packs", "x.z", dict(left_out=["p"])),
+                              ("x.packs-qsort has other ori than x.packs", "x.packs-qsort", dict(script="a", ori="p")), ("a is in x.packs and x.z", "x.z", dict(script="a"))]:
+        for old in directory.glob("x*"):
+            shutil.rmtree(old)
+        part("x.packs")
+        part(name, **{"script": "b", **args})
+        bases, problems = compare.recorded(label, "lane")
+        check(f"puts {name} {args} beside x.packs: {wrong or 'right'}", problems == [wrong] * bool(wrong)
+              and [b.name for b in bases] == sorted({"x.packs", name} - {"x.packs-qsort", "xy"}), str((bases, problems)))
+    order, work = [], run.WORK
+    run.WORK = directory
+
+    def second():
+        with run.alone("lane", "a.sh"):
+            order.append(2)
+    try:
+        with run.alone("lane", "a.sh"), run.alone("lane", "b.sh"):
+            thread = threading.Thread(target=second)
+            thread.start()
+            thread.join(0.3)
+            order.append(1)
+        thread.join()
+    finally:
+        run.WORK = work
+    check("a script does not run twice at the same time, others do", order == [1, 2], str(order))
+
+
 def forks(directory):
     for name, tap, log in ("a", b"ok 1", b""), ("b", b"sh: fork: Resource temporarily unavailable", b""), ("c", b"", b"x: Resource temporarily unavailable"):
         run = Path(directory, name)
@@ -1215,7 +1265,7 @@ def servers(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, bitmaps, formats, restarts, refused, marks, reftables, observer, runs, forks, servers:
+        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, bitmaps, formats, restarts, refused, marks, reftables, observer, runs, split, forks, servers:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)

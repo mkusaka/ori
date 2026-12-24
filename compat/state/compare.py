@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(1, str(ROOT / "compat"))
-import events, processes, programs, snapshot
+import events, parts, processes, programs, snapshot
 from patterns import accepting
 
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
@@ -1052,8 +1052,28 @@ def failed_forks(out):
             and b"Resource temporarily unavailable" in (run / "tap").read_bytes() + zlib.decompress((run / "log.z").read_bytes())]
 
 
-def summary(base, lane):
-    build = json.loads((base / "build.json").read_text())
+def recorded(label, lane):
+    """The directories of a label, that is of its parts (parts.py), if they belong together, and what is wrong otherwise."""
+    state, problems, seen = label.parent, [], {}
+    bases = [base for base in [label, *sorted(state.glob(f"{label.name}.*"))] if (base / "build.json").exists() and not base.name.endswith("-qsort")]
+    builds = {base: json.loads((base / "build.json").read_text()) for base in bases}
+    for base in bases:
+        beside = base.with_name(f"{base.name}-qsort")
+        for other, keys in (base, ("upstream", "ori", "harness")), (beside, ("ori", "harness")):
+            if (other / "build.json").exists():
+                build = json.loads((other / "build.json").read_text())
+                if differing := [key for key in keys if build.get(key) != builds[bases[0]].get(key)]:
+                    problems.append(f"{other.name} has other {', '.join(differing)} than {bases[0].name}")
+        if builds[base].get("left out") != builds[bases[0]].get("left out") and not base.name.endswith(".t1517"):
+            problems.append(f"{base.name} left out other programs than {bases[0].name}")
+        for done in (base / lane).glob("*/done"):
+            if (first := seen.setdefault(done.parent.name, base)) is not base:
+                problems.append(f"{done.parent.name} is in {first.name} and {base.name}")
+    return bases, problems
+
+
+def summary(bases, lane):
+    base, build = bases[0], json.loads((bases[0] / "build.json").read_text())
     for name in "upstream", "ori":
         version = dict(line.split(": ", 1) for line in build[name]["version"].splitlines() if ": " in line)
         print(f"# {name}: commit {version.get('built from commit', 'unknown')}, sha256 of git {build[name]['programs']['bin/git']}")
@@ -1061,16 +1081,21 @@ def summary(base, lane):
     # The same recordings have other classes with other rules, and beside those of an upstream with a stable sort.
     evaluation = ("compare.py", "processes.py", "snapshot.py", "packs.py", "differences.tsv")
     print(f"# evaluated with {' '.join(f'{name} {hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()[:16]}' for name in evaluation)}")
-    beside = sorted(p.parent.name for p in base.with_name(f"{base.name}-qsort").glob(f"{lane}/*/done"))
+    print(f"# parts: {' '.join(b.name for b in bases)}")
+    beside = sorted(p.parent.name for b in bases for p in b.with_name(f"{b.name}-qsort").glob(f"{lane}/*/done"))
+    done = {p.parent.name for b in bases for p in b.glob(f"{lane}/*/done")}
+    missing = [name[:-3] for name in parts.in_scope(WORK / "upstream/t") if name[:-3] not in done]
+    print(f"# in scope and NOT RECORDED: {len(missing)} {' '.join(missing)}" if missing else "# all scripts in scope are recorded")
     print(f"# also recorded beside an upstream with a stable sort: {' '.join(beside) or 'nothing'}")
-    print(f"# left out on both sides: {' '.join(build.get('left out', [])) or 'nothing'}")
+    for b in bases:
+        if b is base or b.name.endswith(".t1517"):
+            print(f"# left out on both sides in {b.name}: {' '.join(json.loads((b / 'build.json').read_text()).get('left out', [])) or 'nothing'}")
     for name, found in programs.one_sided(build).items():
         print(f"# only {name} has: {' '.join(found) or 'nothing'}")
     print("# script\ttests\tprocesses\tstatus of ori\tdifferences")
-    store, unexplained, servers = snapshot.Store(base / "contents"), [], set()
-    for out in sorted((base / lane).iterdir()):
-        if not (out / "done").exists():
-            continue
+    unexplained, servers = [], set()
+    for out in sorted((p.parent for b in bases for p in b.glob(f"{lane}/*/done")), key=lambda out: out.name):
+        store = snapshot.Store(out.parents[1] / "contents")
         upstream, ori, total = Run(out / "upstream", store), Run(out / "ori", store), 0
         todo = list(ori.processes)
         while todo:
@@ -1086,15 +1111,15 @@ def summary(base, lane):
         found = differences(out)
         print(out.name, len(ori.states), total, "timeout" if ori.result["timeout"] else ori.result["exit"],
               count(found) + (f" NOT RECORDED: {problem}" if problem else ""), sep="\t")
-        unexplained += [(out.name, *d) for d in found if d[-1] in (*UNEXPLAINED, "clock", "timing", *EXAMINED[2:])]
+        unexplained += [(store, out.name, *d) for d in found if d[-1] in (*UNEXPLAINED, "clock", "timing", *EXAMINED[2:])]
     print("# script\truns before the last one, repeated since fseventsd started again meanwhile, see events.py")
-    for out in sorted((base / "repeated" / lane).glob("*")):
+    for out in sorted((p for b in bases for p in b.glob(f"repeated/{lane}/*")), key=lambda out: out.name):
         print(out.name.replace(".", "\t"), count(differences(out)), sep="\t")
     print("# script\tprogram that a run of this side left running, also if both did")
     for name, side, command in sorted(servers):
         print(name, side, command[:300].replace(str(WORK), "<work>"), sep="\t")
     print("# script\ttest\tclass\tkind\twhere\tupstream -> ori")
-    for name, kind, test, where, a, b, rule in unexplained:
+    for store, name, kind, test, where, a, b, rule in unexplained:
         shown = fields(a, b, store) if kind in WITH_TEXT else f"{a} -> {b}"
         print(name, test, rule or "always", kind, repr(where)[1:-1].replace(str(WORK), "<work>")[:300],
               shown.replace(str(WORK), "<work>"), sep="\t")
@@ -1102,7 +1127,7 @@ def summary(base, lane):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--label", default="state")
+    ap.add_argument("--label", default="state", help="with all its parts, LABEL.*")
     ap.add_argument("--lane", default="sha1-files")
     ap.add_argument("--kind")
     ap.add_argument("--summary", action="store_true", help="one line for each script, to be committed")
@@ -1111,12 +1136,14 @@ def main():
     ap.add_argument("scripts", nargs="*")
     a = ap.parse_args()
     sys.stdout.reconfigure(errors="backslashreplace")
-    base = WORK / "state" / a.label
-    store = snapshot.Store(base / "contents")
+    bases, problems = recorded(WORK / "state" / a.label, a.lane)
+    if problems or not bases:
+        sys.exit("\n".join(problems) or f"nothing is recorded as {a.label}")
     if a.summary:
-        summary(base, a.lane)
+        summary(bases, a.lane)
         return
-    for out in sorted((base / a.lane).iterdir()):
+    for out in sorted((out for b in bases for out in b.glob(f"{a.lane}/*")), key=lambda out: out.name):
+        store = snapshot.Store(out.parents[1] / "contents")
         if a.scripts and not any(out.name.startswith(s) for s in a.scripts) or not (out / "ori/result.json").exists():
             continue
         found = differences(out)
