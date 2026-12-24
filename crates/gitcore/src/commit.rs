@@ -7,6 +7,7 @@ use crate::commit_graph::{
 };
 use crate::commit_reach::repo_get_merge_bases_many;
 use crate::commit_slab::CommitSlab;
+use crate::cstdlib::c_str;
 use crate::ctype::isspace;
 use crate::environment::{DEFAULT_ABBREV, GIT_COMMIT_ENCODING, GRAFTS_KEEP_TRUE_PARENTS, comment_line_str};
 use crate::gettext::translated;
@@ -398,7 +399,7 @@ pub fn read_graft_line(line: &mut Vec<u8>, algo: HashAlgo) -> Option<CommitGraft
     let parse = || {
         let (oid, mut tail) = parse_oid_hex(line, algo)?;
         let mut parents = Vec::new();
-        while let Some((&sep, rest)) = tail.split_first() {
+        while let Some((&sep, rest)) = tail.split_first().filter(|(c, _)| **c != 0) {
             let (parent, rest) = parse_oid_hex(rest, algo).filter(|_| isspace(sep))?;
             parents.push(parent);
             tail = rest;
@@ -407,7 +408,7 @@ pub fn read_graft_line(line: &mut Vec<u8>, algo: HashAlgo) -> Option<CommitGraft
     };
     let graft = parse();
     if graft.is_none() {
-        error!("bad graft data: {}", b(line));
+        error!("bad graft data: {}", b(c_str(line)));
     }
     graft
 }
