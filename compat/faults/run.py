@@ -345,6 +345,13 @@ LOCKED = accepting(r"Unable to create '[^']*\.lock': File exists|unable to lock|
 # Failures without a lock, seen in runs of upstream alone: git gc removes a directory of loose objects when another
 # process is about to write to it (macOS may say EINVAL then), and two processes compact the tables of references.
 RACES = accepting(r"unable to (?:write file \S*/objects/\w\w/(?:OID)+|create temporary file): (?:No such file or directory" + ("|Invalid argument" if MACOS else "") + r")|unable to compact stack: data concurrently modified|^pack-refs: 251: $")
+# The end of `git log --remerge-diff` when an object of the merge cannot be written (docs/known-differences.md):
+# upstream reads through a null pointer, ori stops at the same place. Only on the systems where that was seen.
+REMERGE = {"linux"}
+REMERGE_PLACE = accepting(r"/tmp_objdir-remerge-diff-X/\w\w(?:/tmp_obj_X)?$")
+REMERGE_BUG = accepting(r"^BUG: crates/gitcore/src/log_tree\.rs:\d+: no tree after the merge\n?", re.M)
+REMERGE_END = accepting(r"(?:^|\n)error: (?:unable to create temporary file: [^\n]+|insufficient permission for adding an object to repository "
+                        r"database \.git/objects/tmp_objdir-remerge-diff-X)\nBUG: [^\n]+\n?$")
 # Of upstream; programs of ori.
 SCRIPTS = ("git-submodule", "git-merge-octopus", "git-merge-resolve", "git-merge-one-file")
 RANDOM = [(accepting(p), r) for p, r in (
@@ -365,6 +372,17 @@ def numbered(steps):
         count[step, epoch] += 1
         found.append((*step, epoch, count[step, epoch]))
     return found
+
+
+def documented(title, key, result, reference, problems, system=sys.platform):
+    """Whether the two results differ in the end of --remerge-diff and in nothing else. The results are the exit
+    status, violations, what is left, what follows, the messages and the content of files."""
+    messages, expected = (re.sub(r"(/tmp_objdir-remerge-diff-)\w{6}", r"\1X", x[4]) for x in (result, reference))
+    text, bugs = REMERGE_BUG.subn("", messages)
+    return (system in REMERGE and title.split("/")[0] == "remerge-diff" and key[0] in ("create", "mkdir") and bool(REMERGE_PLACE.search(key[1]))
+            and (result[0], reference[0]) == (-signal.SIGABRT, -signal.SIGSEGV) and len(problems) == 1
+            and result[1:4] == reference[1:4] and result[5] == reference[5]
+            and bugs == 1 and text.strip() == expected.strip() and bool(REMERGE_END.search(messages)))
 
 
 def stable(path):
@@ -782,7 +800,7 @@ class Harness:
                 wrong = [next((r for r in seen[impl] if r[1]), pair) for impl, pair in zip(impls, same[0])]
                 for impl, pair, bad in zip(impls, same[0], wrong):
                     found[impl] = found[impl][0], (pair[0], bad[1], *pair[2:])
-        cases, alone, shared = collections.Counter(), 0, 0
+        cases, alone, shared, known = collections.Counter(), 0, 0, 0
         subject = impls[-1]
         for (key, fault), found in results.items():
             if subject not in found:
@@ -808,8 +826,11 @@ class Harness:
                 alone += 1
             if reference is None and after != usual[subject] and re.search(r"=(?!0)", after.replace("status=0", "")):
                 problems.append(f"WRONG afterwards {after}")
+            accepted = problems if reference and documented(title, key, found[subject][1], reference, problems) else []
+            if accepted:
+                known, problems = known + 1, []
             what = {i.name: dict(zip(("status", "wrong", "left", "after", "messages"), found[i][1])) for i in impls if i in found}
-            self.record("fault" if len(impls) == 2 else "control", title=title, fault=fault, step=number, operation=key, finding=problems, **what)
+            self.record("fault" if len(impls) == 2 else "control", title=title, fault=fault, step=number, operation=key, finding=problems, **({"known": accepted} if accepted else {}), **what)
             if problems or self.args.verbose and wrong:
                 findings += bool(problems)
                 if len(impls) == 1 and not self.args.verbose:
@@ -823,7 +844,7 @@ class Harness:
                         print("    upstream: " + reference[4].strip().replace("\n", " | ")[:400])
         print(f"{title}: {len(traces[subject])} steps, {sum(cases.values())} faults ({', '.join(f'{v} {k}' for k, v in cases.items())}), "
               f"{f'{alone} without a counterpart, ' if alone else ''}{f'{shared} violations like upstream, ' if shared else ''}"
-              f"{f'{missed} not reached again, ' if missed else ''}{findings} findings", flush=True)
+              f"{f'{missed} not reached again, ' if missed else ''}{f'{known} known differences, ' if known else ''}{findings} findings", flush=True)
         shutil.rmtree(base)
         return findings
 
@@ -849,7 +870,26 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
             if bool(found) != bool(expected):
                 failed = 1
                 print(f"control {mode}: {'not found' if expected else 'must have no finding'}")
-        return failed + self.observed() + self.unexpected() + (0 if MACOS else self.stale_controls())
+        return failed + self.observed() + self.documented_only() + self.unexpected() + (0 if MACOS else self.stale_controls())
+
+    def documented_only(self):
+        """The documented end of --remerge-diff is accepted, and nothing that differs from it in one point."""
+        title, key = "remerge-diff/files", ("create", ".git/objects/tmp_objdir-remerge-diff-X/5e/tmp_obj_X", "", 0, 1)
+        first, left = "commit 1\n+two\nerror: unable to create temporary file: Input/output error\n", ["tmp_objdir-remerge-diff-X"]
+        bug = "BUG: crates/gitcore/src/log_tree.rs:875: no tree after the merge\n"
+        ori, upstream = (-signal.SIGABRT, [], left, "status=0", first + bug, {}), (-signal.SIGSEGV, [], left, "status=0", first, {})
+        change = lambda result, at, value: (*result[:at], value, *result[at + 1:])
+        good = title, key, ori, upstream, ["exit status"], "linux"
+        others = [change(good, 0, "merge-ort/files"), change(good, 1, ("create", ".git/objects/5e/tmp_obj_X", "", 0, 1)), change(good, 1, ("write", *key[1:])),
+                  change(good, 4, ["exit status", "WRONG main lost"]), change(good, 5, "another system"),
+                  *(change(good, 2, change(ori, at, value)) for at, value in (
+                      (0, -signal.SIGSEGV), (0, 128), (0, 0), (0, "timeout"), (1, ["main lost"]), (2, []), (2, [*left, "index.lock"]), (3, "status=1"),
+                      (4, first), (4, bug), (4, first + bug + "more\n"), (4, bug + first), (4, first.replace("+two", "+2") + bug), (4, first + "BUG: crates/gitcore/src/log_tree.rs:1: other\n"), (5, {"HEAD": b"x"}))),
+                  *(change(good, 3, change(upstream, at, value)) for at, value in ((0, -signal.SIGABRT), (0, 128), (2, []), (3, "status=1"), (4, "")))]
+        wrong = [case for case in others if documented(*case)]
+        failed = not documented(*good) or bool(wrong)
+        print(f"control documented: {'as expected' if not failed else ('not accepted' if not documented(*good) else wrong)}")
+        return failed
 
     def unexpected(self):
         """A writer that fails now and then with a message that nobody has seen before is a finding."""
