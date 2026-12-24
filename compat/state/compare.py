@@ -7,7 +7,7 @@ A difference is found where it begins: the state of a path is reported for the
 first test after which it differs, and again after each test in which one side
 changes it.
 """
-import argparse, collections, difflib, fnmatch, functools, io, json, os, re, sys, tarfile, zipfile, zlib
+import argparse, base64, collections, difflib, fnmatch, functools, io, json, os, re, sys, tarfile, zipfile, zlib
 from pathlib import Path
 
 import processes, programs, snapshot
@@ -128,9 +128,10 @@ def compare_states(a, b):
 
 TEMPORARY = re.compile(r"(?<=/\.tmp-)\d+(?=-pack)|(?<=^--keep=fetch-pack )\d+(?= on )|(?<=^--keep=receive-pack )\d+(?= on )"
                        r"|(?<=/bitmap-ref-tips_)\w{6}$|(?<=^--keep-pack=\.tmp-)\d+(?=-pack)")
-RANDOM = re.compile(r"(?<=\.merge_(?:file|link)_)\w{6}\b|(?<=/git-blob-)\w{6}(?=/)|(?<=sharedindex\.)[0-9a-f]{40,64}\b"
+RANDOM = re.compile(r"(?m)(?<=\.merge_(?:file|link)_)\w{6}\b|(?<=/git-blob-)\w{6}(?=/)|(?<=sharedindex\.)[0-9a-f]{40,64}\b"
                     r"|(?<=/ref_migration\.)\w{6}\b|(?<=/\.git_signing_key_tmp)\w{6}\b|(?<=/\.git_signing_buffer_tmp)\w{6}\b"
-                    r"|(?<=/\.git_vtag_tmp)\w{6}\b|(?<=/tmp_objdir-incoming-)\w{6}\b")
+                    r"|(?<=/\.git_vtag_tmp)\w{6}\b|(?<=/tmp_objdir-incoming-)\w{6}\b"
+                    r"|(?<=/shallow_)\w{6}(?=$|[\" ])")
 
 
 def name(process):
@@ -279,9 +280,30 @@ def compare_runs(a, b, runs=()):
         yield from compare_processes(*([p for p in r.processes if p.test == test] for r in (a, b)), "", test, runs)
 
 
+# Read once: a run that takes hours must not get rules that its code does not know.
+DIFFERENCES = Path(__file__).with_name("differences.tsv")
+SYSTEMS = {"darwin": ("darwin",), "linux": ("linux",), "both": ("darwin", "linux")}
+
+
+def read_rules(content, system=None):
+    """[script, kind, where, lines, class, reason] of the rules for a system, or of all. Each rule must say for which it is."""
+    found = []
+    for number, line in enumerate(content.splitlines(), 1):
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if len(fields) != 7 or fields[1] not in SYSTEMS:
+            raise SystemExit(f"{DIFFERENCES.name}:{number}: a rule needs seven fields, the second one of {', '.join(SYSTEMS)}")
+        if system is None or system in SYSTEMS[fields[1]]:
+            found.append([fields[0], *fields[2:]])
+    return found
+
+
+RULES = read_rules(DIFFERENCES.read_text(), sys.platform)
+
+
 def examined():
-    lines = Path(__file__).with_name("differences.tsv").read_text().splitlines()
-    return [line.split("\t") for line in lines if line and not line.startswith("#")]
+    return RULES
 
 
 RACY = re.compile(r"(?<=\tstat file size )\d+")
@@ -361,7 +383,7 @@ def without(lines, value, store):
     return [line for line in text(value, store).splitlines() if not re.fullmatch(lines, line)]
 
 
-EXAMINED = "environment", "display", "implementation", "proven", "finding"
+EXAMINED = "environment", "display", "implementation", "stable sort", "proven", "finding"
 
 
 def changes(a, b):
@@ -369,18 +391,164 @@ def changes(a, b):
     return (a - b) + (b - a)
 
 
+def about(rules, kind, where):
+    return [r for r in rules if (re.fullmatch(r[1], kind) if r[1] != "*" else kind in WITH_TEXT) and re.fullmatch(r[2], plain(where), re.S)]
+
+
 def by_rules(rules, a, b):
     """The lines that rules explain, as an expression, and the class: the last one in EXAMINED
     of the rules that are needed, or empty if something is left. a and b are lists of lines."""
+    simple = [r for r in rules if r[3] not in ("*", "order", *FORMS) and not r[3].startswith(("words ", "order ", "distinct ", "each ", "block "))]
+    explained = "|".join(r[3] for r in simple) or "(?!)"
+    left = [[line for line in lines if not re.fullmatch(explained, line)] for lines in (a, b)]
+    needed = [r[4] for r in simple if any(re.fullmatch(r[3], line) for line in changes(a, b))]
     for _, _, _, lines, rule, _ in rules:
-        if lines == "*" or lines == "order" and sorted(a) == sorted(b) or lines.startswith("words ") and all(
+        if lines in FORMS:
+            shown = [FORMS[lines](side) for side in (a, b)]
+            if shown[0] == shown[1]:
+                return "(?!)", rule
+            continue
+        way, _, besides = lines.partition(" but ") if lines.startswith(("order but ", "distinct but ")) else (lines, "", "(?!)")
+        rest = [[x for x in side if not re.fullmatch(besides, x)] for side in (a, b)]
+        some = way.startswith("order of ") and [[x for x in side if not re.fullmatch(way[9:], x)] for side in (a, b)]
+        if way.startswith("each "):
+            each = [[re.fullmatch(way[5:], x) is not None or x for x in side] for side in left]
+            if left[0] != left[1] and each[0] == each[1]:
+                return "(?!)", max(needed + [rule], key=EXAMINED.index)
+            continue
+        if way.startswith("block "):  # some lines that only occur together
+            whole = [re.sub(rf"(?m)^(?:{way[6:]})\n", "", "\n".join([*side, ""])) for side in (a, b)]
+            if whole[0] == whole[1]:
+                return "(?!)", rule
+            continue
+        if lines == "*" or way == "order" and sorted(rest[0]) == sorted(rest[1]) or way == "distinct" and set(rest[0]) == set(rest[1]) or (
+                some and some[0] == some[1] and sorted(a) == sorted(b)) or lines.startswith("words ") and all(
                 re.fullmatch(lines[6:], word) for word in changes(" ".join(a).split(), " ".join(b).split())):
             return "(?!)", rule
-    rules = [r for r in rules if r[3] not in ("*", "order") and not r[3].startswith("words ")]
-    explained = "|".join(r[3] for r in rules) or "(?!)"
-    left = [[line for line in lines if not re.fullmatch(explained, line)] for lines in (a, b)]
-    needed = [r[4] for r in rules if any(re.fullmatch(r[3], line) for line in changes(a, b))]
     return explained, max(needed, key=EXAMINED.index) if needed and left[0] == left[1] else ""
+
+
+ARMOUR = "-----BEGIN PGP SIGNATURE-----", "-----END PGP SIGNATURE-----"
+
+
+def checksum(data):
+    """That of the armour of OpenPGP."""
+    value = 0xb704ce
+    for byte in data:
+        value ^= byte << 16
+        for _ in range(8):
+            value = value << 1 ^ (0x1864cfb if value & 0x800000 else 0)
+    return value.to_bytes(3)
+
+
+def signature_packet(data):
+    """A signature of OpenPGP (RFC 4880, 5.2) without what differs between two signatures of one key for the
+    same data: the time, the first bits of the hash, which covers the time, and the numbers of the signature itself."""
+    def lengths(data, i):
+        """Length and start of a subpacket."""
+        first = data[i]
+        if first < 192:
+            return first, i + 1
+        return ((first - 192 << 8) + data[i + 1] + 192, i + 2) if first < 255 else (int.from_bytes(data[i + 1:i + 5]), i + 5)
+    tag = data[0]
+    if tag & 0xc0 == 0xc0:
+        length, start = lengths(data, 1)
+    else:
+        size = 1 << (tag & 3)
+        length, start = int.from_bytes(data[1:1 + size]), 1 + size
+    body = data[start:]
+    if (tag & 0x3f if tag & 0x40 else tag >> 2 & 15) != 2 or tag & 0xc3 == 0x83 or len(body) != length or body[0] != 4:
+        raise ValueError("not one signature of version 4")
+    shown, i = [f"type {body[1]} key algorithm {body[2]} hash {body[3]}"], 4
+    for part in "hashed", "unhashed":
+        end = i + 2 + int.from_bytes(body[i:i + 2])
+        i += 2
+        while i < end:
+            size, i = lengths(body, i)
+            kind, value = body[i], body[i + 1:i + size]
+            shown.append(f"{part} {kind} {'<time>' if kind == 2 and len(value) == 4 else value.hex()}")
+            i += size
+        if i != end:
+            raise ValueError("wrong length")
+    i, numbers = i + 2, 0
+    while i < len(body):
+        i += 2 + (int.from_bytes(body[i:i + 2]) + 7) // 8
+        numbers += 1
+    if i != len(body) or not numbers:
+        raise ValueError("wrong length")
+    return "; ".join([*shown, f"{numbers} numbers"])
+
+
+def signatures(lines):
+    """Lines with each complete signature of GnuPG as what signature_packet() says; anything else stays as it is."""
+    out, i = [], 0
+    while i < len(lines):
+        prefix, begin, rest = lines[i].partition(ARMOUR[0])
+        end = next((k for k in range(i + 1, len(lines)) if lines[k] == prefix + ARMOUR[1]), 0) if begin and not rest else 0
+        block = [line[len(prefix):] for line in lines[i + 1:end] if line.startswith(prefix)]
+        try:
+            if not end or len(block) != end - i - 1 or "" not in block:
+                raise ValueError("incomplete")
+            empty = block.index("")
+            *data, check = block[empty + 1:]
+            if not re.fullmatch(r"=[A-Za-z0-9+/]{4}", check):
+                raise ValueError("no checksum")
+            packet = base64.b64decode("".join(data), validate=True)
+            if checksum(packet) != base64.b64decode(check[1:], validate=True):
+                raise ValueError("wrong checksum")
+            packet = signature_packet(packet)
+        except (ValueError, IndexError):
+            out.append(lines[i])
+            i += 1
+            continue
+        out += [lines[i], *(prefix + line for line in block[:empty + 1]), f"{prefix}<{packet}>", lines[end]]
+        i = end + 1
+    return out
+
+
+FRAMING = re.compile(r"((?:\S+ +)*)<= Recv header: (Transfer-Encoding: chunked|Content-Length: (\d+))")
+JOINED = re.compile(r"((?:\S+ +)*)<= Recv data, (\d+) bytes: (.*)")
+
+
+def bodies(lines):
+    """Lines of a trace of curl (after the normal form "curl") in which the body of an answer is the same whether the
+    server sends it with its length or in chunks of any size. The trace has one character for each byte."""
+    out, framing = [], None
+    for line in lines:
+        if m := FRAMING.fullmatch(line):
+            framing = len(out), m[3]
+        elif re.search(r"<= Recv header: HTTP/|=> Send header", line):
+            framing = None
+        elif framing and (m := JOINED.fullmatch(line)):
+            at, length = framing
+            data, body = m[3], ""
+            if length is None:
+                while part := re.match(r"([0-9a-f]+)\.\.", data):
+                    size = int(part[1], 16)
+                    chunk, end, data = data[part.end():part.end() + size], data[part.end() + size:part.end() + size + 2], data[part.end() + size + 2:]
+                    if len(chunk) != size or end != "..":
+                        body = None
+                        break
+                    body += chunk
+                    if not size:
+                        break
+                else:
+                    body = None
+            else:
+                body, data = data, ""
+            # Everything must have arrived, and nothing else.
+            if body is not None and not data and int(m[2]) == len(m[3]) and (length is None or int(length) == len(body)):
+                # The line before a header has its size.
+                sized = at and re.search(r"<= Recv header, \d+ bytes \(0x[0-9a-f]+\)$", out[at - 1])
+                del out[at - bool(sized):at + 1]
+                line = f"{m[1]}<= body of {len(body)} bytes: {body}"
+            framing = None
+        out.append(line)
+    return out
+
+
+# Rules whose third field is one of these names apply if both sides are the same in that form.
+FORMS = {"signatures": signatures, "bodies": bodies}
 
 
 OBJECT = re.compile(r"(?:.*/)?objects/[0-9a-f]{2}/(?:[0-9a-f]{38}|[0-9a-f]{62})?$")
@@ -403,15 +571,41 @@ def shapes(compared, store):
     return {what for what, side in counts if counts[what, True] == counts[what, False]}
 
 
+def renamed(difference, these, store):
+    """What is the same in all runs of an object that only one side has and whose name depends on the time, as that of a
+    push certificate; a directory counts as the object in it."""
+    key, a, b = difference
+    if "-" not in (a, b) or key[0] != "state" or not OBJECT.match(key[2]):
+        return None
+    if key[2].endswith("/"):
+        inside = [d for d in these if d[0][:2] == key[:2] and d[0][2] != key[2] and d[0][2].startswith(key[2]) and (d[1] == "-") == (a == "-")]
+        return renamed(inside[0], these, store) if inside else None
+    where, what = (re.sub(r"[0-9a-f]{38,64}|\d+", "<>", v) for v in (key[2], text(b if a == "-" else a, store)))
+    return key[1], re.sub(r"/[0-9a-f<>]*/<>$", "", where), what, a == "-"
+
+
 PAIRS = "", "-2", "-3"
 WITH_TEXT = "state", "stdin", "stdout", "stderr", "order", "variables"
 CLOCK = "-tick", "-tock", "-tick2", "-tock2"  # see Recorder in run.py
 SAME = "-same", "-same2"
 
 
+def stable(out):
+    """The runs of the same ori beside an upstream that was built with INTERNAL_QSORT=1, if there are any; their
+    label is that of `out` with -qsort."""
+    base = out.parents[1]
+    beside = base.with_name(base.name + "-qsort")
+    if (beside / out.relative_to(base) / "done").exists():
+        ori, upstream = ([json.loads((b / "build.json").read_text())[side]["programs"] for b in (base, beside)] for side in ("ori", "upstream"))
+        if ori[0] == ori[1] and upstream[0] != upstream[1]:
+            return beside / out.relative_to(base)
+
+
 def differences(out):
     """[(kind, test, where, upstream, ori, class)] of all pairs of runs, each difference once, with
     the worst of its classes. The class is one of differences.tsv or
+      stable sort       it is in all pairs, but none has it beside an upstream with a stable sort: upstream leaves
+                        equal elements in the order that qsort() of macOS gives them
       nondeterministic  another run of upstream differs there in the same way
       clock             likewise, but only a run in which the clock was forced
       timing            it is in all pairs, but gone or explained in those in which both sides have the same clock
@@ -421,7 +615,8 @@ def differences(out):
       not repeated      another pair does not have the difference, or it is one in marks of racy entries
                         without that proof; the cause is not known
       unclear           another run of upstream differs there in another way
-    or empty, if it was in all pairs or in one with the same forced clock.
+    or empty, if it was in all pairs or in one with the same forced clock. An object counts as the same under another
+    name if only times and object names in it differ.
     What differs only in these is judged by them alone."""
     store = snapshot.Store(out.parents[1] / "contents")
     runs = {d.name: Run(d, store) for d in out.iterdir() if (d / "result.json").exists()}
@@ -433,8 +628,19 @@ def differences(out):
     all_pairs = {n: compared(a, b) for n, a, b in pairs}
     keys = {n: {key for key, *_ in these} for n, these in all_pairs.items()}
     all_shapes = {n: {shape(d, store) for d in these} for n, these in all_pairs.items()}
+    all_renamed = {n: {renamed(d, these, store) for d in these} for n, these in all_pairs.items()}
     rules = [r for r in examined() if fnmatch.fnmatch(out.name, r[0])]
+    threads = [[*r[:4], r[4].removesuffix(" threads"), r[5]] for r in rules if r[4].endswith(" threads")]
+    rules = [r for r in rules if not r[4].endswith(" threads")]
     judged = {False: ({}, {}), True: ({}, {})}  # by whether the pair is one of SAME
+    (found, _), (pinned, _) = judged[False], judged[True]
+    twins = [run for n, run in runs.items() if n.endswith(SAME)]
+
+    def gone(key, a, b):
+        """Whether a difference is not there in the pairs of SAME. Something that only one side has could be there
+        under another name."""
+        left = [k for k, d in pinned.items() if d[-1] in UNEXPLAINED and (k == key or k[:2] == key[:2] and "-" in d[3:5] and "-" in (a, b))]
+        return not left and all(run.outcome(key[1]) == runs[side].outcome(key[1]) for run in twins for side in ("upstream", "ori"))
 
     def fresh(number, test, path, lines):
         """The entries whose marks begin to differ with this test in a pair of runs, and those that
@@ -457,9 +663,9 @@ def differences(out):
                         seen[entry].add(line == entry)
         return seen
 
-    for number, upstream, _ in pairs:
+    for number, upstream, _ in sorted(pairs, key=lambda pair: pair[0] not in SAME):
         these = all_pairs[number]
-        found, done = judged[number in SAME]
+        judgement, done = judged[number in SAME]
         group = SAME if number in SAME else (*PAIRS, *CLOCK)
         forced = set(map(str, upstream.result.get("forced", ())))
 
@@ -476,9 +682,10 @@ def differences(out):
             has_text = kind in WITH_TEXT
             if has_text and text(a, store) == text(b, store):
                 continue
-            matching = [r for r in rules if (re.fullmatch(r[1], kind) if r[1] != "*" else has_text)
-                        and re.fullmatch(r[2], plain(where), re.S)]
-            lines, rule = by_rules(matching, *(text(v, store).splitlines() if has_text else [] for v in (a, b)))
+            # Pairs with one processor have only one thread, and must be equal.
+            more = threads if number not in SAME and len(twins) == 4 and gone(key, a, b) else []
+            matching = about((*rules, *more), kind, where)
+            lines, rule = by_rules(matching, *(text(v, store).splitlines() if has_text else [str(v)] for v in (a, b)))
             rest = without(lines, a, store), without(lines, b, store)
             only = shape((key, a, b), store)
 
@@ -487,7 +694,8 @@ def differences(out):
                 return any(explained(rest[0], without(lines, v, store), rest[1]) if has_text else v == b for v in values) \
                     or only and only[0] in balanced & shapes
             if not rule:
-                repeated = all(key in keys[n] or only and only in all_shapes[n] for n in keys if n in group)
+                other = renamed((key, a, b), these, store)
+                repeated = all(key in keys[n] or only and only in all_shapes[n] or other and other in all_renamed[n] for n in keys if n in group)
                 if kind == "state" and racy(*rest):
                     entries, carried = fresh(number, test, where, lines)
                     if not entries and carried:
@@ -495,7 +703,7 @@ def differences(out):
                         sides = [[same if (same := RACY.sub("0", line)) in carried else line for line in text(v, store).splitlines()]
                                  for v in (a, b)]
                         if rule := by_rules(matching, *sides)[1]:
-                            found.setdefault(key, (kind, test, where, a, b, rule))
+                            judgement.setdefault(key, (kind, test, where, a, b, rule))
                         continue
                     entries = entries or {RACY.sub("0", x) for x, y in zip(*rest) if x != y}
                     seen = list(zip(*(marks(side, test, where, entries).values() for side in ("upstream", "ori"))))
@@ -514,25 +722,24 @@ def differences(out):
                     rule = "unclear"
                 elif not repeated:
                     rule = "not repeated"
-            if key not in found or CLASSES.index(rule) > CLASSES.index(found[key][-1]):
-                found[key] = kind, test, where, a, b, rule
-    (found, _), (same, _) = judged[False], judged[True]
-    twins = [run for n, run in runs.items() if n.endswith(SAME)]
-
-    def gone(key, a, b):
-        """Whether a difference is not there in the pairs of SAME. Something that only one side has could be there
-        under another name."""
-        left = [k for k, d in same.items() if d[-1] in UNEXPLAINED and (k == key or k[:2] == key[:2] and "-" in d[3:5] and "-" in (a, b))]
-        return not left and all(run.outcome(key[1]) == runs[side].outcome(key[1]) for run in twins for side in ("upstream", "ori"))
+            if key not in judgement or CLASSES.index(rule) > CLASSES.index(judgement[key][-1]):
+                judgement[key] = kind, test, where, a, b, rule
     if len(twins) > 1:
         for key, (*difference, a, b, rule) in list(found.items()):
             marks = key[0] == "state" and racy(text(a, store).splitlines(), text(b, store).splitlines())
             if rule in ("", "unclear") and not marks:
                 if gone(key, a, b):
                     found[key] = *difference, a, b, "timing"
-                elif key in same:  # what is left, without the times
-                    found[key] = *difference, *same[key][3:5], rule
-    return list({**same, **found}.values())
+                elif key in pinned:  # what is left, without the times
+                    found[key] = *difference, *pinned[key][3:5], rule
+    result = {**pinned, **found}
+    if any(d[-1] == "" for d in result.values()) and (beside := stable(out)):
+        still = {d[:3] for d in differences(beside) if d[-1] in UNEXPLAINED}
+        for key, (*difference, rule) in result.items():
+            if rule == "" and key[0] != "left" and key not in still and all(
+                    Run(run, store).outcome(key[1]) == runs["upstream"].outcome(key[1]) for run in beside.iterdir() if run.is_dir()):
+                result[key] = *difference, "stable sort"
+    return list(result.values())
 
 
 UNEXPLAINED = "", "unclear", "not repeated"
@@ -561,11 +768,15 @@ NORMALISED = {
              "git receive-pack, which depends on the number of packets, see side-band, and of those to PROPFIND, which "
              "have inode numbers and times; the temporary names of git http-push, which have the hash of the token "
              "that Apache makes for the lock.",
+    "curl": "In GIT_CURL_VERBOSE and GIT_TRACE_CURL: the date of an answer, the time of a file in the ETag of Apache and the address of a structure of libcurl. Data "
+            "that arrives is shown in the pieces in which it could be read, which depends on the time; successive ones are "
+            "put together, with their size. What is sent stays as it is.",
+    "progress": "The rate in the progress of transfers, which is an amount for a time.",
     "scripts": "Shell scripts of upstream are programs in ori. They need no git to find git-sh-setup, and their own "
                "output is only known in ori; that of the programs they start is compared.",
     "temporary-name": "In arguments: the process id in the name of the temporary packs of git repack and in the reason "
                       "for the .keep file of git index-pack, and the random part of the name bitmap-ref-tips_XXXXXX. "
-                      "Everywhere: that of the names .merge_file_XXXXXX, .merge_link_XXXXXX, git-blob-XXXXXX and tmp_objdir-incoming-XXXXXX, and "
+                      "Everywhere: that of the names .merge_file_XXXXXX, .merge_link_XXXXXX, git-blob-XXXXXX, shallow_XXXXXX and tmp_objdir-incoming-XXXXXX, and "
                       "the hash in the name of shared indexes, which contain stat data.",
     "program-path": "A program in the directory of git's own ones is the same with or without the path: upstream's scripts "
                     "find it with $PATH, ori has no such scripts.",
@@ -602,6 +813,11 @@ HTTPD = re.compile(r"(?m)(?<=^127\.0\.0\.1 - )(\S+ )\[\d\d/[A-Z][a-z]{2}/\d{4}:\
                    r"|((?:PUT|MOVE) /\S+/objects/[0-9a-f]{2}/[0-9a-f]{38}_)[0-9a-f]{40}(?= )"
                    r"|^\[[A-Z][a-z]{2} [A-Z][a-z]{2} \d\d \d\d:\d\d:\d\d\.\d{6} \d{4}\](?= \[\w+:\w+\])"
                    r"|(?<=:(?:warn|info)\] )\[pid \d+\]|(?<=:notice\] )\[pid \d+\]|(?<=:error\] )\[pid \d+\]|(?<=\[client 127\.0\.0\.1:)\d+(?=\])")
+CURL = re.compile(r"(?m)(?<=<= Recv header: Date: )[A-Z][a-z]{2}, \d\d [A-Z][a-z]{2} \d{4} \d\d:\d\d:\d\d(?= GMT$)"
+                  r"|(<= Recv header: ETag: (?:W/)?\"[0-9a-f]+-)[0-9a-f]+(?=\"$)"
+                  r"|(?<=== Info: Found bundle for host: )0x[0-9a-f]+(?= )"
+                  r"|(?<=(?:iB|es) \| )(?:\d+\.\d\d [KMGT]iB|\d+ bytes?)(?=/s)")
+RECEIVED = re.compile(r"(?:^((?:\d\d:\d\d:\d\d\.\d{6} \S+ +)?)<= Recv data, \d+ bytes \(0x[0-9a-f]+\)\n(?:^(?:\d\d:\d\d:\d\d\.\d{6} \S+ +)?<= Recv data: .*\n)+)+", re.M)
 IS_TRACE = re.compile(r'^\d\d:\d\d:\d\d\.\d{6} [^\s|]+:\d+[ |]|^\{"event":', re.M)
 
 
@@ -694,6 +910,13 @@ def packets(data):
                      for band, shown in out)
 
 
+def received(m):
+    """One piece of data with the total of the sizes."""
+    lines = [line.partition("<= Recv data")[2] for line in m[0].splitlines()]
+    size = sum(int(line.split()[1]) for line in lines if line.startswith(", "))
+    return f"{m[1]}<= Recv data, {size} bytes: {''.join(line[2:] for line in lines if line.startswith(': '))}\n"
+
+
 def readable(value, is_file=False):
     if b"PK\3\4" in value and b"PK\5\6" in value:
         try:
@@ -707,6 +930,7 @@ def readable(value, is_file=False):
             pass
     value = RANDOM.sub("<>", value.decode(errors="surrogateescape"))
     value = HTTPD.sub(r"\g<1>\g<2>\g<3><>", value)
+    value = RECEIVED.sub(received, CURL.sub(r"\g<1><>", value))
     value = PACKETS.sub(lambda m: "".join(sorted(m[0].splitlines(keepends=True), key=lambda line: PACKET.match(line)[1])), value)
     if IS_TRACE.search(value):
         for pattern, replacement in TRACE:
@@ -721,8 +945,10 @@ def text(value, store):
         head, value = f"{m[1]} {m[3]}\n", store.get(m[2])
     if not isinstance(value, bytes):
         return str(value)
-    found = packets(value) if value else None
-    return head + (readable(value, head.startswith("file ")) if found is None else found)
+    # What git remote-http answers before it hands the connection over
+    helper = re.match(rb"stateless-connect\n(?:[a-z-]*\n)+(?=[0-9a-f]{4})|", value)[0]
+    found = packets(value[len(helper):]) if value else None
+    return head + (readable(value, head.startswith("file ")) if found is None else helper.decode() + found)
 
 
 def show(difference, store, verbose):
