@@ -47,6 +47,11 @@
 /* The kernel's: do the system call again, after the handlers of signals. */
 #define ERESTARTNOINTR 513
 
+/* Linux 6.6; the same number on all architectures. */
+#ifndef SYS_fchmodat2
+#define SYS_fchmodat2 452
+#endif
+
 struct state {
 	unsigned next;
 	unsigned target; /* the number of the step, from 1; 0 for none */
@@ -55,7 +60,7 @@ struct state {
 };
 
 /* Which arguments have what is changed. */
-enum kind { OPEN, OPENAT, OPENAT2, FD, PATH, AT, TWO, TWO_AT };
+enum kind { OPEN, OPENAT, OPENAT2, FD, CLOSE, PATH, AT, TWO, TWO_AT };
 static const struct call {
 	int nr;
 	enum kind kind;
@@ -82,6 +87,10 @@ static const struct call {
 	{ SYS_copy_file_range, FD, "write", 2 },
 	{ SYS_fsync, FD, "fsync", 0 },
 	{ SYS_fdatasync, FD, "fsync", 0 },
+	{ SYS_fchmod, FD, "chmod", 0 },
+	{ SYS_fchmodat, AT, "chmod", 0 },
+	{ SYS_fchmodat2, AT, "chmod", 0 },
+	{ SYS_close, CLOSE, "close", 0 },
 #ifdef SYS_open
 	{ SYS_open, OPEN, NULL, 0 },
 	{ SYS_creat, PATH, "truncate", 0 },
@@ -91,6 +100,7 @@ static const struct call {
 	{ SYS_unlink, PATH, "unlink", 0 },
 	{ SYS_mkdir, PATH, "mkdir", 0 },
 	{ SYS_rmdir, PATH, "rmdir", 0 },
+	{ SYS_chmod, PATH, "chmod", 0 },
 #endif
 };
 #define CALLS (sizeof(calls) / sizeof(*calls))
@@ -246,6 +256,37 @@ static int counts(const char *path)
 	return strstr(path + len, ".git/") != NULL;
 }
 
+/* Whether what is behind a descriptor can have been written through it. */
+static int writable(pid_t pid, int fd)
+{
+	char name[64], line[256];
+	unsigned flags = 0;
+	int found = 0;
+	FILE *f;
+
+	snprintf(name, sizeof(name), "/proc/%d/fdinfo/%d", pid, fd);
+	if (!(f = fopen(name, "re")))
+		return errno == ENOENT ? -1 : -2;
+	while (!found && fgets(line, sizeof(line), f))
+		found = sscanf(line, "flags: %o", &flags) == 1;
+	fclose(f);
+	return found && (flags & O_ACCMODE) != O_RDONLY;
+}
+
+/* A descriptor is gone also after an error of close(). It cannot be closed from here, but it can become another one. */
+static int discard(uint64_t id, int fd)
+{
+	struct seccomp_notif_addfd other = { .id = id, .flags = SECCOMP_ADDFD_FLAG_SETFD, .newfd = fd, .newfd_flags = O_CLOEXEC };
+	int null = open("/dev/null", O_RDWR | O_CLOEXEC), bad;
+
+	if (null < 0)
+		return -1;
+	other.srcfd = null;
+	bad = ioctl(listener, SECCOMP_IOCTL_NOTIF_ADDFD, &other) < 0;
+	close(null);
+	return bad ? -1 : 0;
+}
+
 static const char *opened(uint64_t flags)
 {
 	return flags & O_EXCL ? "create" : flags & O_TRUNC ? "truncate" : "append";
@@ -287,6 +328,10 @@ static int examine(const struct seccomp_notif *request, const char **op, char *o
 	case FD:
 		bad = place(pid, (int)arg[0], one);
 		break;
+	case CLOSE:
+		if ((bad = place(pid, (int)arg[0], one)) || !counts(one))
+			return bad;
+		return writable(pid, (int)arg[0]);
 	case PATH:
 		bad = absolute(pid, AT_FDCWD, arg[0], one);
 		break;
@@ -375,6 +420,13 @@ static void answer(const struct seccomp_notif *request, struct seccomp_notif_res
 			response->error = -ERESTARTNOINTR;
 			again = request->pid;
 			interrupted = request->data;
+		}
+		return;
+	}
+	if (request->data.nr == SYS_close && discard(request->id, (int)request->data.args[0])) {
+		if (valid(request->id)) {
+			write_line(line, snprintf(line, sizeof(line), "error\t%d\tclose\t%s\n", request->pid, strerror(errno)));
+			kill(request->pid, SIGKILL);
 		}
 		return;
 	}

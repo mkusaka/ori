@@ -955,7 +955,7 @@ exec "{self.upstream.dir}/git" "$@"
 
         object_path, ref = read("object-path"), ".git/refs/heads/main"
         steps = [(op, *map(stable, paths), *[""] * (2 - len(paths))) for tmp, to in ((".git/objects/tmp_obj_control", object_path), (ref + ".lock", ref))
-                 for op, *paths in (("create", tmp), ("write", tmp), ("fsync", tmp), ("rename", tmp, to))]
+                 for op, *paths in (("create", tmp), ("write", tmp), ("chmod", tmp), ("fsync", tmp), ("close", tmp), ("chmod", tmp), ("rename", tmp, to))]
         expect("steps", run(self.control, "correct"), (0, steps))
         # The signal comes before the step, which is then done, once.
         for number in range(1, len(steps) + 1):
