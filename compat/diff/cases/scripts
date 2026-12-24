@@ -136,7 +136,8 @@ git config sendemail.to c@example.com; sh ./run git send-email --smtp-server=$PW
 git config sendemail.cc c@example.com; sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0002*
 git config sendemail.work.to w@example.com; sh ./run git send-email --smtp-server=$PWD/sendmail --identity=work patches/0002*
 # Without a program, git send-email may die by SIGPIPE before it can say so; one that fails after reading shows the message and the status
-git config sendemail.smtpServer "$PWD/none"; sh ./run git send-email --to=x@example.com patches/0002* | grep -v ^Died
+# More than a pipe holds: else git ends by SIGPIPE or with an error, depending on when the program fails to start.
+{ cat patches/0002*; seq 20000; } >out.patch; git config sendemail.smtpServer "$PWD/none"; sh ./run git send-email --to=x@example.com out.patch; echo "=$?"
 printf '#!/bin/sh\ncat >/dev/null; exit 3\n' >../fails; chmod +x ../fails; git config sendemail.smtpServer "$PWD/../fails"; sh ./run git send-email --to=x@example.com patches/0002*
 git config sendemail.multiEdit false; sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0002*
 git config sendemail.suppressCc self; sh ./run git send-email --smtp-server=$PWD/sendmail --to=x@example.com patches/0002*

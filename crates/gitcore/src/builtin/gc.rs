@@ -14,7 +14,7 @@ use crate::config::{
     CONFIG_NOTHING_SET, ConfigSet, ValuePattern, git_config_bool, git_global_config, repo_config, repo_config_set,
     repo_config_set_multivar_in_file_gently,
 };
-use crate::cstdlib::strtoumax;
+use crate::cstdlib::{StrCase, strtoumax};
 use crate::date::{parse_expiry_date, time_now};
 use crate::dir::read_dir;
 use crate::environment::git_default_config;
@@ -184,10 +184,10 @@ enum SchedulePriority {
 }
 
 fn parse_schedule(value: &[u8]) -> SchedulePriority {
-    match value.to_ascii_lowercase().as_slice() {
-        b"hourly" => SchedulePriority::Hourly,
-        b"daily" => SchedulePriority::Daily,
-        b"weekly" => SchedulePriority::Weekly,
+    match value {
+        v if v.strcaseeq(b"hourly") => SchedulePriority::Hourly,
+        v if v.strcaseeq(b"daily") => SchedulePriority::Daily,
+        v if v.strcaseeq(b"weekly") => SchedulePriority::Weekly,
         _ => SchedulePriority::None,
     }
 }
@@ -1044,10 +1044,10 @@ const GEOMETRIC_STRATEGY: MaintenanceStrategy = &[
 ];
 
 fn parse_maintenance_strategy(name: &[u8]) -> MaintenanceStrategy {
-    match name.to_ascii_lowercase().as_slice() {
-        b"incremental" => INCREMENTAL_STRATEGY,
-        b"gc" => GC_STRATEGY,
-        b"geometric" => GEOMETRIC_STRATEGY,
+    match name {
+        v if v.strcaseeq(b"incremental") => INCREMENTAL_STRATEGY,
+        v if v.strcaseeq(b"gc") => GC_STRATEGY,
+        v if v.strcaseeq(b"geometric") => GEOMETRIC_STRATEGY,
         _ => die!("unknown maintenance strategy: '{}'", b(name)),
     }
 }
@@ -1114,7 +1114,7 @@ fn initialize_task_config(
 fn opt_task<'a>(selected_tasks: &'a RefCell<Vec<(Vec<u8>, &'static MaintenanceTask)>>, help: &'a str) -> Opt<'a> {
     opt_callback(0, "task", "task", help, |_, arg, _| {
         let arg = arg.unwrap_or_default();
-        let Some(task) = TASKS.iter().find(|task| task.name.as_bytes().eq_ignore_ascii_case(arg)) else {
+        let Some(task) = TASKS.iter().find(|task| task.name.as_bytes().strcaseeq(arg)) else {
             error!("'{}' is not a valid task", b(arg));
             return 1;
         };

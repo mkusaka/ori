@@ -9,7 +9,7 @@ use crate::config::{
 };
 use crate::connect::{parse_feature_request, parse_feature_value, text_line};
 use crate::connected::{CheckConnectedOptions, check_connected};
-use crate::cstdlib::{atoi, c_str};
+use crate::cstdlib::{StrCase, atoi, c_str};
 use crate::date::time_now;
 use crate::environment::{DEFAULT_ABBREV, get_git_namespace, git_default_config, strip_namespace};
 use crate::exec_cmd::setup_path;
@@ -213,7 +213,7 @@ fn parse_deny_action(var: &[u8], value: Option<&[u8]>) -> DenyAction {
         ("refuse", DenyAction::Refuse),
         ("updateinstead", DenyAction::UpdateInstead),
     ] {
-        if value.is_some_and(|value| value.eq_ignore_ascii_case(name.as_bytes())) {
+        if value.is_some_and(|value| value.strcaseeq(name.as_bytes())) {
             return action;
         }
     }

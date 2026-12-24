@@ -7,6 +7,7 @@ mod write;
 
 use crate::alloc::CommitRef;
 use crate::config::{config_error_nonbool, git_config_bool, git_config_int, git_config_ulong, repo_config};
+use crate::cstdlib::StrCase;
 use crate::date::approxidate;
 use crate::delta_islands::DeltaIslands;
 use crate::environment::{GRAFTS_KEEP_TRUE_PARENTS, PACK_SIZE_LIMIT_CFG, fspathcmp, git_default_config};
@@ -512,8 +513,8 @@ impl Options {
                     self.allow_pack_reuse = match (git_parse_maybe_bool_text(v), v.unwrap_or_default()) {
                         (Some(true), _) => PackReuse::Single,
                         (Some(false), _) => PackReuse::No,
-                        (None, v) if v.eq_ignore_ascii_case(b"single") => PackReuse::Single,
-                        (None, v) if v.eq_ignore_ascii_case(b"multi") => PackReuse::Multi,
+                        (None, v) if v.strcaseeq(b"single") => PackReuse::Single,
+                        (None, v) if v.strcaseeq(b"multi") => PackReuse::Multi,
                         (None, v) => die!("invalid pack.allowPackReuse value: '{}'", b(v)),
                     }
                 }

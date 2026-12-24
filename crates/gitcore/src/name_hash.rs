@@ -2,6 +2,7 @@
 //!
 //! Copyright (C) 2008 Linus Torvalds
 
+use crate::cstdlib::StrCase;
 use crate::hashmap::{FNV32_BASE, HashMap, memihash, memihash_cont};
 use crate::object::s_issparsedir;
 use crate::read_cache::*;
@@ -144,7 +145,7 @@ impl NameHash {
     }
 
     fn find_dir_entry_hash(&self, name: &[u8], hash: u32) -> Option<u32> {
-        self.dirs.find(hash, |_, dir| dir.name.eq_ignore_ascii_case(name))
+        self.dirs.find(hash, |_, dir| dir.name.strcaseeq(name))
     }
 
     fn find_dir_entry(&self, name: &[u8]) -> Option<u32> {

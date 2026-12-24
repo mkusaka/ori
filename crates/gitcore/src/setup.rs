@@ -6,7 +6,7 @@ use crate::abspath::{
 use crate::chdir_notify::{self, chdir_notify, reparent_relative_path};
 use crate::config::*;
 use crate::copy::copy_file;
-use crate::cstdlib::c_str;
+use crate::cstdlib::{StrCase, c_str};
 use crate::ctype::{isalnum, isspace};
 use crate::dir::{Dir, dir_inside_of, is_inside_dir, read_dir};
 use crate::environment::{Flag, Text, fspatheq, fspathncmp, git_default_config, git_default_core_config};
@@ -1030,7 +1030,7 @@ pub fn die_upon_dubious_ownership(gitfile: Option<&[u8]>, worktree: Option<&[u8]
 fn bare_repositories_allowed() -> bool {
     let mut allowed = true;
     git_protected_config(&mut |key, value, _| {
-        if !key.eq_ignore_ascii_case(b"safe.bareRepository") {
+        if !key.strcaseeq(b"safe.bareRepository") {
             return 0;
         }
         match value {

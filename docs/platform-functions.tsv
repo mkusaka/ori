@@ -33,7 +33,13 @@ strtol, strtoumax with base 10 and 16, sscanf, fscanf	as above	Linux	none for th
 fscanf with a width of HOST_NAME_MAX	git-compat-util.h: 256 if the system has none	Darwin	64 on Linux, 256 on Darwin	builtin/gc.rs scan_pidfile	fixed: 256 on Linux as well, visible for the name of a longer host in gc.pid; the test can only fail there
 gethostname	wrapper.c xgethostname	both	ends with NUL	wrapper.rs	same; read
 isspace, isdigit, tolower and the like	sane-ctype.h	both	independent of the locale; no vertical tab and form feed	ctype.rs	same; read
-strcasecmp, strncasecmp	not replaced	none	depend on the locale on Darwin	strbuf.rs, promisor_remote.rs and others	different on Darwin in a UTF-8 locale, where the bytes C0 to DE equal E0 to FE: the order of for-each-ref --ignore-case; test by hand, not fixed here
+strcasecmp, strncasecmp	not replaced	none	depend on LC_CTYPE: in UTF-8 on Darwin and in locales of one byte per character on both, bytes above 7F have two cases, such as C3 and E3	cstdlib.rs strcasecmp, strncasecmp, StrCase::strcaseeq; about 200 lines of C	fixed: compared ASCII letters only. Visible in the order of for-each-ref and branch with --ignore-case, and in equality for names and values that are not valid UTF-8: mailmap, trailers, :(icase), and attributes, ignore files and paths with core.ignoreCase; test
+strcasestr	not replaced (NO_STRCASESTR)	none	as above	cstdlib.rs strcasestr; mailinfo.rs, convert.rs	fixed: as above; no case is known where it can be seen, as mailinfo searches for ASCII; read
+fspathcmp, fspathncmp, fspatheq	git-compat-util.h, dir.c	both	strcasecmp() with core.ignoreCase	environment.rs, dir.rs ConeSet, fsmonitor_daemon.rs, builtin/mv.rs	fixed: as strcasecmp; test. fspathhash() folds ASCII only, in C as well
+skip_iprefix, istarts_with, slow_same_name, strbuf_tolower and other loops over tolower()	sane-ctype.h	both	ASCII letters only, in every locale	strbuf.rs istarts_with, name_hash.rs same_name, path.rs, date.rs, wildmatch.rs, hashmap.rs memihash and others	same, kept apart from strcasecmp; read
+isblank, isgraph	not replaced	none	after isascii(), so the same in every locale	wildmatch.rs	same; read
+pcre2_maketables	not replaced	none	tables of the locale for --ignore-case	grep/pcre2.rs calls it	same; read
+setlocale(LC_CTYPE)	not replaced	none	in init_git() of all programs, after git_resolve_executable_dir() and before the first comparison	common_init.rs init_git	same; the test for a vsnprintf() that fails in gettext.c is left out: by its comment it is for glibc before 2.17, and upstream keeps the locale on Darwin
 exit	git-compat-util.h common_exit	both	status modulo 256, trace2, flush of the standard output	stdio.rs exit	same; read
 atexit	compat/posix.h git_atexit (NO_PTHREADS)	none	-	-	not active
 stat, fstat, lstat	st_mtimespec instead of st_mtim (USE_ST_TIMESPEC)	Darwin	the name of the field	statinfo.rs	same; read

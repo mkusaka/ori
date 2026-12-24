@@ -22,7 +22,7 @@ use crate::config::{
     KeyValueInfo, config_error_nonbool, git_config_bool, git_config_bool_or_int, git_config_int, git_config_pathname,
     git_config_string, lookup_config, repo_config,
 };
-use crate::cstdlib::c_str;
+use crate::cstdlib::{StrCase, c_str};
 use crate::date::{DateMode, approxidate_careful, parse_date};
 use crate::diff::{
     DIFF_DETECT_RENAME, DiffFile, DiffFlags, git_config_rename, git_diff_ui_config, init_diff_ui_defaults,
@@ -465,7 +465,7 @@ fn git_status_config(st: &mut State, s: &mut WtStatus, k: &[u8], v: Option<&[u8]
             let Some(slot_name) = k.strip_prefix(b"status.color.").or_else(|| k.strip_prefix(b"color.status.")) else {
                 return git_diff_ui_config(k, v, kvi);
             };
-            let slot = if slot_name.eq_ignore_ascii_case(b"added") {
+            let slot = if slot_name.strcaseeq(b"added") {
                 ColorWtStatus::Updated as usize
             } else {
                 match lookup_config(&COLOR_STATUS_SLOTS, slot_name) {

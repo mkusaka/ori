@@ -201,6 +201,10 @@ RANDOM = re.compile(r"(?m)(?<=\.merge_(?:file|link)_)\w{6}\b|(?<=/git-blob-)\w{6
                     # git send-email: File::Temp with the directory of the system or a template
                     r"|(?:(?<=^/var/folders/\w\w/\w{30}/T/)|(?<=^/private/var/folders/\w\w/\w{30}/T/)|(?<=^/tmp/))\w{10}(?=$|/)|(?<=/\.gitsendemail\.msg\.)\w{6}$|(?<=/\.gitsendemail\.header\.)\w{6}$")
 
+# A public key as ssh-keygen makes it for a test, after the type and what every key of that type begins with
+SSH_KEY = re.compile(r"(?<=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI)[A-Za-z0-9+/]{43}(?= |$)"
+                     r"|(?<=ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABB)[A-Za-z0-9+/]{87}=(?= |$)")
+
 # test-tool dump-split-index: the hash of the shared index, which has times
 SPLIT_BASE = re.compile(r"(?m)(?<=^base )[0-9a-f]{40}(?=\n(?:\d{6} [0-9a-f]{40} \d\t.*\n)*replacements:)")
 
@@ -212,7 +216,7 @@ EXEC_PATH = re.compile(re.escape(str(WORK / "state/run")) + "/[^/]*/git/libexec/
 # The same arguments and variables come again and again in the pairs of a script.
 @functools.lru_cache(1 << 17)
 def argument(a):
-    return RANDOM.sub("<>", TEMPORARY.sub("<>", a))
+    return SSH_KEY.sub("<>", RANDOM.sub("<>", TEMPORARY.sub("<>", a)))
 
 
 @functools.lru_cache(1 << 17)
@@ -779,8 +783,15 @@ def listed(lines):
     return sorted(out)
 
 
+def by_client(lines):
+    """What test-tool simple-ipc multiple wrote, by thread: the lines of each have its letter and count up. The last line has the sums."""
+    names = [m[1] if (m := re.fullmatch(r"sent:([A-Z]\d{8}) rcvd:\1", line)) else "" for line in lines[1:-1]]
+    own = {name[:1]: [n for n in names if n[:1] == name[:1]] for name in names}
+    return [lines[0], *sorted(own.items()), lines[-1]] if all(names) and all(n == sorted(n) for n in own.values()) and lines else lines
+
+
 # Rules whose third field is one of these names apply if both sides are the same in that form.
-FORMS = {"signatures": signatures, "bodies": bodies, "listed": listed}
+FORMS = {"signatures": signatures, "bodies": bodies, "listed": listed, "by client": by_client}
 RULES = read_rules(DIFFERENCES.read_text(), sys.platform)
 
 
@@ -871,7 +882,11 @@ def upstream_more(out):
     return directory if builds[0].get("upstream") == builds[1].get("upstream") else directory / "of another upstream"
 
 
-def differences(out):
+def contents(out):
+    return snapshot.Store(out.parents[1] / "contents")
+
+
+def differences(out, store=None):
     """[(kind, test, where, upstream, ori, class)] of all pairs of runs, each difference once, with
     the worst of its classes. The class is one of differences.tsv or
       stable sort       it is in all pairs, but none has it beside an upstream with a stable sort: upstream leaves
@@ -891,8 +906,9 @@ def differences(out):
                         a run of either side was cut short, see cut_short(); later ones of these say nothing about others
     or empty, if it was in all pairs or in one with the same forced clock. An object counts as the same under another
     name if only times and object names in it differ.
-    What differs only in these is judged by them alone."""
-    store = snapshot.Store(out.parents[1] / "contents")
+    What differs only in these is judged by them alone.
+    The store has the contents with other names of objects afterwards, which are not on the disk: whoever shows a difference needs it."""
+    store = store or contents(out)
     runs = {d.name: Run(d, store) for d in out.iterdir() if (d / "result.json").exists()}
     cut = [("run", "end", n, run.cut, "-", CUT) for n, run in sorted(runs.items()) if run.cut]
     runs = {n: run for n, run in runs.items() if not run.cut or n in ("upstream", "ori")}
@@ -915,7 +931,8 @@ def differences(out):
         there must differ between the other runs of upstream, too."""
         if run.outcome(test) != upstream.outcome(test):
             return False
-        there = {(kind, test, where): y for kind, n, where, _, y in compare_runs(upstream, run, upstream_runs, (test,)) if str(n) == test}
+        there = {(kind, test, where): y for kind, n, where, x, y in compare_runs(upstream, run, upstream_runs, (test,))
+                 if str(n) == test and not (kind in WITH_TEXT and text(x, store) == text(y, run.store))}
         open_ = {key: b for key, (_, b, rule) in these.items() if key[1] == test and rule in UNEXPLAINED}
         return all(key in there and (there[key] == b or key[0] in WITH_TEXT and text(there[key], run.store) == text(b, store)) for key, b in open_.items()) \
             and all(key in these or any(key in r for r in itself) for key in there)
@@ -1106,6 +1123,10 @@ NORMALISED = {
     "trace2-ancestry": "In the list of parents of a process: what started the script of the test.",
     "trace2-fsmonitor": "Tokens of the fsmonitor in events and in GIT_TRACE_FSMONITOR, and the names of its cookies there: the time, also where it stands alone, and the process id in them; the numbers of the "
                         "session and of the event are compared.",
+    "ssh-key": "In arguments: the public keys that the test has made with ssh-keygen. The type and the comment stay; two keys "
+               "of the same type and comment look the same. Which key signed is in the results of the tests.",
+    "ssh-signature": "A file that is one whole binary signature of ssh-keygen: the numbers of the key and of the signature. Its "
+                     "namespace, hash, kinds and lengths are compared.",
     "cron": "The name of the temporary file that git maintenance gives to crontab ends in random characters.",
     "tar": "Tar files in the trash directory are shown as the list of their members with everything in the headers.",
     "stdin": "Of what a program reads from its standard input only the part is compared that both have read; "
@@ -1313,6 +1334,11 @@ def readable(value, is_file=False):
             return archive(value)
         except (tarfile.TarError, EOFError):
             pass
+    if value.startswith(b"SSHSIG") and is_file:
+        try:
+            return f"binary SSH signature: {ssh_signature(value)}\n"
+        except ValueError:
+            pass
     value = SPLIT_BASE.sub("<>", RANDOM.sub("<>", value.decode(errors="surrogateescape")))
     value = FSMONITOR.sub("<>", value)
     value = HTTPD.sub(r"\g<1>\g<2>\g<3><>", value)
@@ -1397,9 +1423,8 @@ def many(function, outs, jobs):
         return list(pool.map(function, outs))
 
 
-def listing(out, found, everything=False, kind=None, verbose=True):
+def listing(out, found, store, everything=False, kind=None, verbose=True):
     """What is not explained in a script, or everything."""
-    store = snapshot.Store(out.parents[1] / "contents")
     with contextlib.redirect_stdout(io.StringIO()) as shown:
         print(f"== {out.name}: {count(found)}{'' if (out / 'done').exists() else ', NOT COMPLETE'}")
         for d in found:
@@ -1411,7 +1436,7 @@ def listing(out, found, everything=False, kind=None, verbose=True):
 def evaluated(out):
     """The line of a script in the summary, its listing(), and for the end of the summary the lines of its differences,
     what it left running and the programs whose end is not known."""
-    store = snapshot.Store(out.parents[1] / "contents")
+    store = contents(out)
     upstream, ori, total, servers, unknown = Run(out / "upstream", store), Run(out / "ori", store), 0, set(), {}
     todo = list(ori.processes)
     while todo:
@@ -1423,14 +1448,14 @@ def evaluated(out):
     for side in "upstream", "ori":
         servers.update((out.name, side, command) for run in out.glob(f"{side}*/result.json")
                        for command in json.loads(run.read_text()).get("left", ()))
-    found, lines = differences(out), []
+    found, lines = differences(out, store), []
     for kind, test, where, a, b, rule in found:
         if rule in (*UNEXPLAINED, SEEN, "clock", "timing", *EXAMINED[2:]):
             shown = fields(a, b, store) if kind in WITH_TEXT else f"{a} -> {b}"
             lines.append("\t".join((out.name, str(test), rule or "always", kind, repr(where)[1:-1].replace(str(WORK), "<work>")[:300],
                                     shown.replace(str(WORK), "<work>"))))
     row = "\t".join(map(str, (out.name, len(ori.states), total, "timeout" if ori.result["timeout"] else ori.result["exit"], count(found))))
-    return row, listing(out, found), lines, servers, unknown
+    return row, listing(out, found, store), lines, servers, unknown
 
 
 @functools.cache
@@ -1461,8 +1486,11 @@ def saved(out):
     return result
 
 
-def described(out):
-    return saved(out)[1] if (out / "done").exists() else listing(out, differences(out))
+def described(out, everything=False, kind=None, verbose=True):
+    if (out / "done").exists() and (everything, kind, verbose) == (False, None, True):
+        return saved(out)[1]
+    store = contents(out)
+    return listing(out, differences(out, store), store, everything, kind, verbose)
 
 
 def summary(bases, lane, jobs=1, texts=None):
@@ -1533,15 +1561,11 @@ def main():
         return
     outs = sorted((out for b in bases for out in b.glob(f"{a.lane}/*") if (out / "ori/result.json").exists() and
                    (not a.scripts or any(out.name.startswith(s) for s in a.scripts))), key=lambda out: out.name)
-    if a.verbose and not a.all and not a.kind:
-        for listed in many(described, outs, a.jobs):
-            print(listed, end="", flush=True)
-        return
-    for out, found in zip(outs, many(differences, outs, a.jobs)):
-        print(listing(out, found, a.all, a.kind, a.verbose), end="", flush=True)
+    for listed in many(functools.partial(described, everything=a.all, kind=a.kind, verbose=a.verbose), outs, a.jobs):
+        print(listed, end="", flush=True)
 
 
-for pattern in TEMPORARY, RANDOM, EXEC_PATH, HTTPD, CURL, SESSION, *(p for p, _ in TRACE):
+for pattern in TEMPORARY, RANDOM, SSH_KEY, EXEC_PATH, HTTPD, CURL, SESSION, *(p for p, _ in TRACE):
     accepting(pattern.pattern, pattern.flags, "compare.py")
 
 

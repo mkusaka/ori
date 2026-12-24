@@ -4,6 +4,7 @@
 //!
 //! Needs OpenSSL 3.0 or later.
 
+use gitcore::cstdlib::StrCase;
 use gitcore::usage::{b, errno, strerror};
 use gitcore::wrapper::{close, cstr};
 use gitcore::{die, eprintf, error, warning};
@@ -217,7 +218,7 @@ fn host_matches(host: &[u8], pattern: &[u8]) -> bool {
         },
         None => (host, pattern),
     };
-    !host.is_empty() && host.eq_ignore_ascii_case(pattern)
+    !host.is_empty() && host.strcaseeq(pattern)
 }
 
 /// # Safety

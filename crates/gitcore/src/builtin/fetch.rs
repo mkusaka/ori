@@ -13,7 +13,7 @@ use crate::config::{
     KeyValueInfo, config_error_nonbool, git_config_bool, git_config_int, git_config_push_parameter, repo_config,
 };
 use crate::connected::{CheckConnectedOptions, check_connected};
-use crate::cstdlib::atoi;
+use crate::cstdlib::{StrCase, atoi};
 use crate::environment::{DEFAULT_ABBREV, git_default_config};
 use crate::gettext::{Translated, gettext_width};
 use crate::hash::{HashAlgo, ObjectId};
@@ -133,9 +133,9 @@ impl FetchConfig {
             }
             b"fetch.output" => {
                 let Some(v) = v else { return config_error_nonbool(k) };
-                self.display_format.set(match v.to_ascii_lowercase().as_slice() {
-                    b"full" => DisplayFormat::Full,
-                    b"compact" => DisplayFormat::Compact,
+                self.display_format.set(match v {
+                    v if v.strcaseeq(b"full") => DisplayFormat::Full,
+                    v if v.strcaseeq(b"compact") => DisplayFormat::Compact,
                     _ => die!("invalid value for '{}': '{}'", "fetch.output", b(v)),
                 });
             }
