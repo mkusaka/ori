@@ -422,6 +422,22 @@ def observer(directory):
     check("finds other input and other variables", kinds == [[], ["stdin", "stdout"], ["variables"]], str(kinds))
 
 
+def damaged(directory):
+    """Trees that end before the name of an entry does, as t5413 writes them, loose and in a pack."""
+    env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), **QUIET}
+    for packed in "", "echo $o | git pack-objects -q .git/objects/pack/pack && git prune-packed":
+        seen = []
+        for number, content in enumerate(("abc", "abd", "100644 broken", "abc")):
+            trash = Path(directory, f"{number}{bool(packed)}")
+            trash.mkdir()
+            subprocess.run(["sh", "-ec", f"git init -q . && o=$(echo '{content}' | git hash-object --literally -t tree -w --stdin); {packed}"],
+                           cwd=trash, env=env, check=True, stdout=subprocess.DEVNULL)
+            changed, *_ = snapshot.Snapshots(trash, snapshot.Store(Path(directory, "store")), int(time.time()) - 1, GIT).take()
+            seen.append(sorted((path, line) for path, line in changed.items() if "/objects/" in path))
+        check(f"records damaged trees, {'packed' if packed else 'loose'}, and sees that they differ",
+              seen[0] == seen[3] and seen[0] != seen[1] and seen[0] != seen[2], str(seen))
+
+
 def bitmaps(directory):
     """No bit of a bitmap, a reverse index or a multi-pack-index can change, with a correct trailer, without a difference in
     the normal form; the order of the objects in packs can."""
@@ -811,8 +827,8 @@ def texts(_):
           kinds == [[], [], ["order"], ["order"], ["order"]], str(kinds))
     kinds = [compared([one("x", 0, 1, **p)], [one("x", 0, 1, **q)]) for p, q in
              ((dict(observed=True), {}), (dict(program="/a/git"), dict(program="/usr/bin/git")),
-              (dict(observed=True, cwd="/a"), dict(observed=True, cwd="/b")))]
-    check("finds another program and another directory", kinds == [["program"], ["program"], ["directory"]], str(kinds))
+              (dict(observed=True, cwd="/a"), dict(observed=True, cwd="/b")), (dict(observed=True, cwd="/T/git-difftool.0Q8c03/right"), dict(observed=True, cwd="/T/git-difftool.Rere7X/right")))]
+    check("finds another program and another directory", kinds == [["program"], ["program"], ["directory"], []], str(kinds))
     kinds = [compared([one("x", 0, 1, observed=True, variables=[f"GIT_QUARANTINE_PATH=/{a}"])],
                       [one("x", 0, 1, observed=True, variables=[f"GIT_QUARANTINE_PATH=/{b}"])]) for a, b in
              (("o/tmp_objdir-incoming-a1b2c3", "o/tmp_objdir-incoming-d4e5f6"), ("o/tmp_objdir-incoming-a1b2c3", "p/tmp_objdir-incoming-a1b2c3"),
@@ -829,10 +845,43 @@ def texts(_):
     check("compares the members of tar files with their headers", len(set(map(str, tars))) == 4, str(tars))
     check("explains the time of a member if upstream varies there", compare.explained(tars[0], tars[1], tars[1])
           and not compare.explained(tars[0], tars[0], tars[1]) and not compare.explained(tars[0], tars[1], tars[2]))
-    for name in ".merge_file_{}\t{}\n", "/tmp/git-blob-{}/{}\n", "GIT_SHALLOW_FILE=/r/.git/shallow_{}\nx={}\n":
+    for name in ".merge_file_{}\t{}\n", "/tmp/git-blob-{}/{}\n", "GIT_SHALLOW_FILE=/r/.git/shallow_{}\nx={}\n", "get http://x/a /r/.git/objects/bundles/tmp_uri_{}\n{}\n":
         a, b, c = (compare.text(name.format(*parts).encode(), None) for parts in
                    [("a1b2c3", "one"), ("d4e5f6", "one"), ("a1b2c3", "two")])
         check(f"ignores the random part of {name.strip()}", a == b != c, a + b + c)
+    check("shows values that are not text, too", [compare.text(value, None) for value in (["15 to 2"], None, 1, True)] == ["['15 to 2']", "None", "1", "True"])
+    a, b, *others = (compare.text(name.encode(), None) for name in ("/objects/bundles/tmp_uri_abcdef", "/objects/bundles/tmp_uri_ghijkl",
+                     "/objects/bundles/tmp_url_ghijkl", "/objects/bundle/tmp_uri_ghijkl", "/objects/bundles/tmp_uri_ghijklm"))
+    check("takes only tmp_uri_XXXXXX in objects/bundles for random", a == b and a not in others and len(set(others)) == 3, str((a, b, others)))
+    folder = "/var/folders/ab/" + "x" * 30 + "/T/"
+    for first, second, others in (folder + "a1B2_c3D4e/0001-x.patch", folder + "zzzzzzzzzz/0001-x.patch", [folder + "a1B2_c3D4e/0001-y.patch", folder + "a1B2_c3D4/0001-x.patch", folder + "a/a1B2_c3D4e/0001-x.patch", "/x" + folder + "a1B2_c3D4e/0001-x.patch"]), \
+            ("/private" + folder + "a1B2_c3D4e", "/private" + folder + "zzzzzzzzzz", [folder + "a1B2_c3D4e"]), ("/tmp/a1B2_c3D4e", "/tmp/zzzzzzzzzz", ["/tmp/a1B2_c3D4ef", "/tmq/a1B2_c3D4e"]), \
+            ("/r/.git/.gitsendemail.header.a1B2_c", "/r/.git/.gitsendemail.header.zzzzzz", ["/r/.git/.gitsendemail.msg.zzzzzz", "/r/.git/.gitsendemail.header.zzzzzzz", "/r/.git/.gitsendemail.header.zzzzzz.x"]):
+        a, b, *rest = map(compare.argument, (first, second, *others))
+        check(f"takes only the random part of the names of git send-email for random: {first}", a == b and a not in rest, str((a, b, rest)))
+    left, line, other = "r/.git/objects/bundles/tmp_uri_{}", "file 1 644 links 1", "file 2 644 links 1"
+
+    def run(*states):
+        return argparse.Namespace(result={}, states=list(compare.bundles([[str(n), 0, *state] for n, state in enumerate(states, 1)])))
+
+    def differ(x, y):
+        return [d[:3] for d in compare.compare_states(run(*x), run(*y))]
+    one = [({left.format("aaaaaa"): line}, []), ({left.format("bbbbbb"): line, left.format("cccccc"): other}, []), ({}, [left.format("aaaaaa")])]
+    two = [({left.format("zzzzzz"): line}, []), ({left.format("yyyyyy"): other, left.format("xxxxxx"): line}, []), ({}, [left.format("zzzzzz")])]
+    check("files of bundles that are left are the same under other random names", differ(one, two) == [], str(differ(one, two)))
+    wrong = [[two[0], ({left.format("yyyyyy"): other, left.format("xxxxxx"): other}, []), two[2]],  # other contents
+             [two[0], ({left.format("yyyyyy"): other}, []), two[2]],  # one is missing
+             [*two[:2], ({}, [])],  # one more is left
+             [*two[:2], ({left.format("yyyyyy"): line}, [left.format("zzzzzz")])],  # one has got other contents
+             [({"r/.git/objects/bundles/tmp_url_zzzzzz": line}, []), two[1], ({}, [])],  # another name
+             [({"s/.git/objects/bundles/tmp_uri_zzzzzz": line}, []), two[1], ({}, [])],  # another repository
+             [({left.format("zzzzzz.temp"): line}, []), two[1], ({}, [])]]  # not the finished file
+    temp = [[({left.format(name): line}, [])] for name in ("aaaaaa.temp", "bbbbbb.temp", "bbbbbb.tmp", "bbbbbb")]
+    check("the file that a download is written to first is the same under another random name", differ(*temp[:2]) == [] and all(differ(temp[0], x) for x in temp[2:]))
+    drafts = [[({name: contents}, [])] for name, contents in (("r/.git/.gitsendemail.msg.aaaaaa", line), ("r/.git/.gitsendemail.msg.bbbbbb", line), ("r/.git/.gitsendemail.msg.bbbbbb", other),
+                                                              ("r/.git/.gitsendemail.msg.bbbbbbb", line), ("r/.gitsendemail.msg.bbbbbb", line))]
+    check("a message that git send-email leaves is the same under another random name, and only that", differ(*drafts[:2]) == [] and all(differ(drafts[0], x) for x in drafts[2:]))
+    check("and stay listed with other contents, another number, another name or in another place", all(differ(one, x) for x in wrong), str([differ(one, x) for x in wrong]))
     for first, same, other in [("/x/.tmp-12-pack", "/x/.tmp-13-pack", "/y/.tmp-12-pack"),
                                ("--keep=fetch-pack 1 on a", "--keep=fetch-pack 2 on a", "--keep=receive-pack 1 on a"),
                                ("--refs-snapshot=/o/bitmap-ref-tips_abcdef", "--refs-snapshot=/o/bitmap-ref-tips_ghijkl",
@@ -933,6 +982,17 @@ def texts(_):
         b"push\n\nok\n\n0008ACK\n00000008\x01abc0000", b"push\n\nok\n\n0008ACK\n00000006\x01a0007\x01bc0000",
         b"push\n\nok\n\n0008ACK\n00000008\x01abd0000", b"fetch\n\nok\n\n0008ACK\n00000008\x01abc0000"))
     check("shows packets after the answers of a remote helper, and these", a == b and a not in (c, d), a + b + c + d)
+    dump = "base {}\n100644 {} 0\tx\nreplacements:{}\ndeletions:\n"
+    a, b, *others = (compare.text(v.encode(), None) for v in (dump.format("1" * 40, "3" * 40, " 1"), dump.format("2" * 40, "3" * 40, " 1"), dump.format("2" * 40, "4" * 40, " 1"),
+                                                             dump.format("2" * 40, "3" * 40, " 1 2"), dump.format("1" * 40, "3" * 40, " 1").replace("replace", "x")))
+    check("ignores the hash of the shared index in what test-tool shows, and nothing else there", a == b and a not in others, a + str(others))
+    a, b = (compare.text(f"base {n * 40}\nx\n".encode(), None) for n in "12")
+    check("compares it in other files", a != b)
+    tls = "=> Send SSL data, {} bytes (0x00000{})\n=> Send SSL data: {}\n<= Recv SSL data: {}\n== Info:  start date: Dec 24 16:0{}:33 2026 GMT\n== Info:  subject: CN={}\n<= Recv header: date: Thu, 24 Dec 2026 16:0{}:34 GMT\n"
+    a, b, *others = (compare.text(tls.format(*v).encode(), None) for v in ((5, 5, "..a", "x", 1, "h", 1), (5, 5, "b..", "..", 2, "h", 2), (6, 6, "b..", "..", 2, "h", 2), (5, 5, "b..", "..", 2, "i", 2)))
+    check("ignores the bytes of TLS and the times of its certificate in the output of curl, but not how many bytes, or for whom", a == b and a not in others, a + str(others))
+    a, b = (compare.text(f"=> Send header: {v}\n=> Send data: {v}\n".encode(), None) for v in "xy")
+    check("compares what is sent beside that", a != b)
     head, piece = "<= Recv header: Date: Thu, 24 Dec 2026 04:{}:58 GMT\n== Info: Found bundle for host: 0x{} [serially]\n", "{} data, {:010} bytes (0x{:08x})\n{}"
     data = lambda *parts, way="<= Recv", at="": "".join(at + line + "\n" for part in parts for line in piece.format(
         way, len(part), len(part), "\n".join(f"{way} data: {part[i:i + 60]}" for i in range(0, len(part), 60))).splitlines())
@@ -947,6 +1007,67 @@ def texts(_):
     check("the same in GIT_TRACE_CURL, but not for what is sent", a == b and c != d, a + b + c + d)
     a, b, *others = (compare.text(f'<= Recv header: ETag: {v}\n'.encode(), None) for v in ('W/"39-663"', 'W/"39-77a"', 'W/"3a-663"', '"39-663"'))
     check("ignores the time in an ETag, but not the size", a == b and a not in others, a + b + str(others))
+    perf = "11:22:33.123456 f.c:{}            | d{} | {:<24} | {:<12} |     | {:9.6f} |           |              | {}\n"
+    lines = [(0, "main", "start", "x"), (1, "main", "start", "y"), (1, "main", "child_exit", "[ch0] pid:{} code:0"), (0, "main", "child_ready", "[ch1] pid:{} ready:ready"),
+             (1, "th01:ipc-accept", "thread_start", ""), (1, "th02:ipc-worker", "thread_start", ""), (1, "th02:ipc-worker", "region_enter", "label:handle_client"),
+             (1, "th02:ipc-worker", "data", "request:1"), (1, "th02:ipc-worker", "region_enter", "label:handle_client"), (1, "th02:ipc-worker", "data", "request:2"), (1, "th03:ipc-worker", "thread_start", "")]
+    show = lambda lines, pid: compare.text("".join(perf.format(i + pid, depth, thread, event, i + .5, what.format(pid)) for i, (depth, thread, event, what) in enumerate(lines)).encode(), None)
+    # The other threads get other numbers, the second client another worker, and the processes write at other times.
+    moved = [lines[1], lines[0], lines[3], lines[2], (1, "th03:ipc-accept", "thread_start", ""), (1, "th01:ipc-worker", "thread_start", ""), *((d, "th01:ipc-worker", *e) for d, _, *e in lines[8:10]),
+             lines[5], *lines[6:8]]
+    a, b, *others = show(lines, 7), show(moved, 77), show(lines[:-1], 7), show([*lines[:9], (1, "th02:ipc-worker", "data", "request:3"), lines[10]], 7), \
+        show([lines[0], lines[2], lines[1], *lines[3:]], 7), show([(*x[:3], x[3].replace("code:0", "code:1")) for x in lines], 7), show([lines[7], *lines[:7], *lines[8:]], 7)
+    check("groups GIT_TRACE2_PERF by depth and thread, without the numbers of threads and processes, and compares the rest", a == b and a not in others, a + b)
+    event = '{{"event":"{}","sid":"20261224T182120.004464Z-Hd2818c95-P0000{}","thread":"{}","time":"1",{}}}\n'
+    enter = '"nesting":1,"category":"fsmonitor","label":"handle_client"'
+    request = '"category":"fsmonitor","key":"request","value":"{}"'.format
+    show = lambda *lines: compare.text("".join(event.format(*x) for x in lines).encode(), None)
+    a, b, *others = (show(("start", p, "main", '"x":1'), ("thread_start", p, one, '"x":1'), ("region_enter", p, one, enter), ("data", p, one, request(r)), ("thread_start", p, two, '"x":1'),
+                          ("region_enter", p, two, enter), ("data", p, two, request(q))) for p, one, two, r, q in
+                     (("1111", "th01:ipc-worker", "th02:ipc-worker", "1798136480002623000", "builtin:0.12.20261224T182120.004464Z:0"),
+                      ("2222", "th02:ipc-worker", "th01:ipc-worker", "builtin:0.345.20261225T182120.004464Z:0", "1798136480007054000"),
+                      ("1111", "th01:ipc-worker", "th02:ipc-worker", "1798136480002623000", "builtin:0.12.20261224T182120.004464Z:1"),
+                      ("1111", "th01:ipc-worker", "th02:ipc-worker", "1798136480002623000", "builtin:1.12.20261224T182120.004464Z:0"),
+                      ("1111", "th01:ipc-worker", "th02:ipc-worker", "17981364800026230", "builtin:0.12.20261224T182120.004464Z:0"),
+                      ("1111", "th01:ipc-worker", "th02:fsm-listen", "1798136480002623000", "builtin:0.12.20261224T182120.004464Z:0")))
+    check("in events the workers share the clients, and of a token the session and the number of the event count", a == b and a not in others, a + b)
+    trace = "requested token: {0}\nfsmonitor: unsupported V1 protocol '{0}'\ncookie-wait: '{1}-{2}' '/t/.git/fsmonitor--daemon/cookies/{1}-{2}'\ncookie-seen: '{1}-{2}'\nTruncate: mark (0,{0:.10})\nresponse token: builtin:0.{1}.20261224T131017.003369Z:{3}\n"
+    a, b, *others = (compare.text(trace.format(str(v[0]), *v[1:]).encode(), None) for v in ((1798117917001952000, 12, 0, 0), (1798117917002533000, 345, 0, 0), (0, 12, 0, 0), (1798117917001952000, 12, 1, 0), (1798117917001952000, 12, 0, 1)))
+    check("of the names in GIT_TRACE_FSMONITOR only the process and the time are ignored", a == b and a not in others, a + str(others))
+    a, b, *others = (compare.text(v.encode(), None) for v in (*(event.format("cmd_ancestry", "1111", "main", f'"ancestry":[{x}]') for x in (
+        '"git","bash","Python","Python","bash","launchd"', '"git","bash","Python","launchd"', '"git","git","bash","Python","launchd"', '"bash","Python","launchd"', '"git","sh","Python","launchd"')),))
+    check("ignores among the parents of a process only those of the script", a == b and a not in others, a + str(others))
+    a, b, *others = (compare.text(perf.format(1, 0, "main", "cmd_ancestry", 1, f"ancestry:[{x}]").encode(), None) for x in ("git bash Python Python bash", "git bash Python", "git git bash Python", "git sh Python"))
+    check("likewise in GIT_TRACE2_PERF", a == b and a not in others, a + str(others))
+    # What git checkout sends to its worker, as C and as ori have it in memory
+    oid = bytes(range(20)) + bytes(12)
+    line = lambda data: f"{len(data) + 4:04x}".encode() + data
+    c_item = lambda number, mode, crlf, ident, encoding, path, oid=oid: line(struct.pack("=Q32sIIIiQQ", number, oid, 1, mode, crlf, ident, len(encoding), len(path)) + encoding + path)
+    item = lambda number, mode, crlf, ident, encoding, path, oid=oid: line(struct.pack("=QB32sIBBI", number, 1, oid, mode, crlf, ident, len(encoding)) + encoding + path)
+    first = 0, 0o100644, 5, 1, b"utf-16", b"a/b"
+    a, b, *others = (compare.worker_items(v + b"0000") for v in (c_item(*first), item(*first), item(1, *first[1:]), item(0, 0o100755, *first[2:]), item(*first[:2], 6, *first[3:]), item(*first[:3], 0, *first[4:]),
+                                                                item(*first[:4], b"utf-8", b"a/b"), item(*first[:5], b"a/c"), item(*first, oid[::-1]), item(*first)[:-1] + b"\0", item(*first) * 2))
+    check("compares each field of what a checkout worker gets, not its place", a and a == b and a not in others, str((a, b, others)))
+    check("and leaves what is no such item", {compare.worker_items(v) for v in (item(*first)[:-1], b"000", line(b"x" * 80), b"zzzz")} == {None})
+    kinds = [compared(*([processes.Process(0, ["git", name], start=0, last=1, observed=True, streams={0: [v, len(v), 0], 1: [b"", 0, 0], 2: [b"", 0, 0]})] for v in pair)) for name, pair in
+             (("checkout--worker", (c_item(*first), item(*first))), ("checkout--worker", (c_item(*first), item(*first[:5], b"a/c"))), ("other", (c_item(*first), item(*first))))]
+    check("does so only for that program", kinds == [[], ["stdin"], ["stdin"]], str(kinds))
+    side = lambda *parts: b"".join(line(p) for p in parts) + b"0000"
+    a, b, *others = (compare.text(side(*v), None) for v in ((b"packfile\n", b"\2Total 3", b"\1PACKab", b"\1c", b"\2\n"), (b"packfile\n", b"\2Total 3", b"\2\n", b"\1PACKa", b"\1bc"), (b"packfile\n", b"\2Total 3", b"\2\n", b"\1PACKa", b"\1cb"),
+                                                           (b"packfile\n", b"\2Total 4", b"\2\n", b"\1PACKa", b"\1bc"), (b"\1PACKabc", b"packfile\n", b"\2Total 3", b"\2\n"), (b"packfile\n", b"\2Total 3", b"\1PACKabc")))
+    check("puts the parts of each side band together while a pack is sent, and changes no byte", a == b and a not in others, a + str(others))
+    a, b = (compare.text(side(*v), None) for v in ((b"\1x", b"\2y", b"\1z"), (b"\1xz", b"\2y")))
+    check("not where no pack is sent", a != b)
+    for path, good in ("/v/T//.git_cron_edit_tmp{}", True), ("/v/T/git-difftool.{}/left/", True), ("/v/T/git-difftoolx.{}/left/", False), ("/v/T/git-difftool.{}x/left", False), ("/v/T//.git_cron_edit_x{}", False), ("/v/T//.git_cron_edit_tmp{}x", False):
+        kinds = [compare.name(processes.Process(0, ["crontab", path.format(v)], start=0, last=1)) for v in ("dTu1N5", "SIzNkp")]
+        check(f"the random name of a file for crontab or a directory of git difftool: {path}", (kinds[0] == kinds[1]) == good, str(kinds))
+    objects = lambda *these: [(("state", "3", f".git/objects/{o * 2}/{o * 38}"), *(("-", v) if new else (v, "-"))) for o, new, v in these]
+    x, small, big = "object 444 links 1 | " + "1" * 40 + "\ntree 5", "object 444 links 1 | " + "2" * 40 + "\ntree 5", "object 444 links 1 | " + "2" * 40 + "\ntree 6"
+    folder = (("state", "3", ".git/objects/22/"), "-", "dir 755")
+    found = [set(k[2][13:15] + ("/" if k[2].endswith("/") else "") for k in compare.replaced(v, None)) for v in (
+        [*objects(("1", 0, x), ("2", 1, small)), folder], [*objects(("1", 0, x), ("2", 1, big)), folder], objects(("1", 0, x), ("3", 0, x), ("2", 1, small)), [*objects(("1", 0, x)), folder],
+        objects(("1", 0, x), ("2", 1, small.replace("tree", "blob"))))]
+    check("an object is there instead of another only with the same type and size, one for one", found == [{"11", "22", "22/"}, set(), set(), set(), set()], str(found))
     rate = "Writing objects: 100% ({}/12), {} KiB | {}/s, done.\n(1/1), 306 bytes | {}/s, done."
     a, b, *others = (compare.text(rate.format(*v, v[2]).encode(), None) for v in ((12, "1.02", "349.00 KiB"), (12, "1.02", "1.02 MiB"), (12, "1.03", "1.02 MiB"), (11, "1.02", "1.02 MiB")))
     check("ignores the rate of a transfer, but not what is transferred", a == b and a not in others, a + b + str(others))
@@ -1022,6 +1143,10 @@ def rules(_):
     sent, got, token = "=> Send header: ", "<= Recv header: ", "<opaquelocktoken:" + "0" * 36 + ">"
     old, new = (f"{got}Last-Modified: Thu, 24 Dec 2026 04:38:{n} GMT" for n in (41, 47))
     archive = "git archive --remote=http://h/auth/smart/bare.git HEAD > git remote-http x"
+    kept = "trace: built-in: git index-pack --stdin --fix-thin '--keep=fetch-pack {} on host' --promisor".format
+    fetch = "git -C local fetch > git remote-http origin http://127.0.0.1:55703/one_time_script/repo"
+    refused = "git send-email --dry-run main > git-send-email --dry-run main > git rev-parse --verify --quiet main"
+    usage = [line.replace("\\", "") for r in every if r[0] == "t7407-*:6" for line in r[3].removeprefix("block ").split("\\n")]
     ours, theirs = (f"fatal: {who}: not our ref b67c31d27ec6d7218077d10c29bda2862c072fc8" for who in ("git upload-pack", "remote error: upload-pack"))
     sub = [("2edac7811406b9e43f9a35ae5ec4737a14123c98", ".gitmodules", 48), ("cb86f59c3a97156b1a8c87577a2f4c0c1afbd887", "frotz/nitfol", 6)]
     index = [[entry(oid, path, stat, size) for oid, path, size in sub] for stat in ("file", "file-ctime-mtime-ino")]
@@ -1031,6 +1156,10 @@ def rules(_):
     one, two = pgp(1), pgp(2)
     get = '127.0.0.1 - - <> "GET /smart_namespace/repo.git/objects/{} HTTP/1.1" {} {}'.format
     asks = [get("aa/1", 200, 10), get("bb/2", 200, 20)]
+    def ssh(number, prefix, first, name=b"git", algorithm=b"sha512", kind=b"ssh-ed25519", size=64):
+        string = lambda v: struct.pack(">I", len(v)) + v
+        data = base64.b64encode(b"SSHSIG\0\0\0\1" + b"".join(map(string, (string(kind) + string(bytes([number]) * 32), name, b"", algorithm, string(kind) + string(bytes([number + 5]) * size))))).decode()
+        return [first + compare.SSH_ARMOUR[0], *(prefix + data[i:i + 70] for i in range(0, len(data), 70)), prefix + compare.SSH_ARMOUR[1]]
     offset = "incorrect object offset for oid[{}] = {}: 70{} != {}".format
     marked = [("1b76360d2432b69f970d2ce5cd6f0772e85f8f22", "name  with 'sq' and $x", 46), ("351f4ba825db77a6a48f03bd3652b8660539c8d9", "test.i", 100)]
     checked = lambda *sizes: [entry(oid, path, "file", size) for (oid, path, _), size in zip(marked, sizes)]
@@ -1120,6 +1249,49 @@ def rules(_):
             *((tag(*pgp(2, **{what: value})),) for what, value in (("kind", 1), ("key", b"\2" * 20), ("algorithm", 1), ("hashed_with", 10), ("extra", b"\2\x1cx"))),
             (tag(*two[:3], two[3][:9] + ("A" if two[3][9] != "A" else "B") + two[3][10:], *two[4:]),),
             ("t7510-x",), ("where", "git cat-file commit signed-tag")]),
+        ("t5551-x", "state", "httpd/httpd.pid.v25J7L", ["-"], ["file 600 links 1", "12"], [("where", "httpd/httpd.pid.lock"), ("where", "httpd/access.log"), ("where", "httpd.pid"), ("where", "x/httpd/httpd.pid")]),
+        ("t5559-x", "state", "httpd/httpd.pem", ["1"], ["2"], [("t5551-x",), ("where", "httpd/access.log"), ("where", "httpd/x.pem"), ("where", "x/httpd/httpd.pem")]),
+        ("t5559-x", "state", "httpd/.rnd", ["1"], ["2"], [("t5551-x",), ("where", "httpd/x.rnd")]),
+        ("t5703-x:24", "status", fetch, ["0"], ["141"], [(["128"],), ("t5703-x:23",), ("t5003-x",), ("where", "git fetch"), ("where", "git -C local fetch")]),
+        ("t5703-x:28", "stdout", fetch, ["= ERR x", "# 0002"], ["= ERR x"], [(["= ERR y"],), (["= ERR x", "# 0000"],), (["= ERR x", "# 0002", "= z"],), ("t5703-x:27",)]),
+        ("t9001-x:107", "status", refused, ["0"], ["None"], [(["1"],), (["signal 13"],), ("t9001-x:106",), ("t9002-x:107",), ("where", refused.replace(" main", " x")), ("where", "git rev-parse --verify --quiet main")]),
+        ("t7407-x:6", "stderr", "git -C clone2 submodule foreach -- --not-an-option", [], usage, [(usage[:-1],), ([*usage, "fatal: x"],), ([*usage[1:], usage[0]],), ("t7407-x:5",), ("where", "git submodule foreach -- x"), ("where", "git -C clone submodule foreach -- --not-an-option")]),
+        *((f"t7400-x:{n}", stream, where, [], usage, [(usage[:-1],), ([*usage, "fatal: x"],), ([*usage[1:], usage[0]],), ("t7400-x:5",), ("where", "git submodule add")])
+          for n, stream, where in ((2, "stdout", "git submodule -h"), (3, "stderr", "git submodule --recursive"), (4, "stderr", "git submodule --"), (72, "stderr", "git submodule no-such-subcommand"))),
+        *((script, kind, where, ["x", *ssh(1, prefix, first)], ["x", *ssh(2, prefix, first)],
+           [(["y", *ssh(2, prefix, first)],), (["x", *ssh(2, prefix, first, name=b"file")],), (["x", *ssh(2, prefix, first, algorithm=b"sha256")],), (["x", *ssh(2, prefix, first)[:-1]],),
+            (["x", *ssh(2, prefix, first, size=65)],), (["x", *ssh(2, prefix, first, kind=b"ssh-rsa")],), (["x"],), other, ("where", "x")])
+          for script, kind, where, prefix, first, other in (
+              ("t6200-x:8", "state", "actual", "# ", "# ", ("t6200-x:7",)), ("t6200-x:9", "stdout", "git fmt-merge-msg", "# ", "# ", ("t6200-x:30",)), ("t9305-x", "state", "output", "", "", ("t9306-x",)),
+              ("t9305-x", "stdin", "git -C new fast-import --quiet --signed-commits=strip", "", "", ("t9306-x",)), ("t9350-x:37", "stdout", "git -C new cat-file commit refs/heads/ssh-signing", " ", "gpgsig ", ("t9350-x:36",)))),
+        ("t6200-x:30", "stdout", "git fetch origin > sh -c x > git-upload-pack /t/.", ["1"], ["2"], [("t6200-x:29",), ("where", "git fetch origin"), ("where", "git fetch other > git-upload-pack /t/.")]),
+        ("t6200-x:30", "stdin", "git fetch origin > git index-pack --stdin --fix-thin", ["1"], ["2"], [("t6200-x:29",), ("where", "git fetch origin > git unpack-objects")]),
+        ("t6200-x:30", "layout", "remote/.git/objects/pack/pack-{b1a76387e0918d2a}.idx", ["idx b1a76387e0918d2a0df4c3142ccf4a7952b0005c 444 links 1 | " + H], ["idx b1a76387e0918d2a0df4c3142ccf4a7952b0005c 444 links 1 | " + G],
+         [(["idx " + H + " 444 links 1 | " + G],), (["idx b1a76387e0918d2a0df4c3142ccf4a7952b0005c 644 links 1 | " + G],), ("t6200-x:29",), ("where", ".git/objects/pack/pack-{b1a76387e0918d2a}.idx")]),
+        ("t7800-x:84", "stderr", "git difftool --dir-diff --no-symlinks --extcmd /t/modify-both-files branch", ["a", "warning: temporary files exist in '/t d/git-difftool.p5y8Th'."], ["a", "warning: temporary files exist in '/t d/git-difftool.LhwKvh'."],
+         [(["a", "warning: temporary files exist in '/t d/git-difftool.LhwKv'."],), (["b", "warning: temporary files exist in '/t d/git-difftool.LhwKvh'."],), ("t7800-x:83",), ("where", "git diff")]),
+        ("t7610-x:25", "state", "actual", ["a", f"/var/folders/ab/{'x' * 30}/T/git-mergetool-XXXXXX.5w1NYVLxok/both_LOCAL_47405"], ["a", f"/var/folders/ab/{'x' * 30}/T/git-mergetool-XXXXXX.o1YQP5J9h7/both_LOCAL_4538"],
+         [(["a", f"/var/folders/ab/{'x' * 30}/T/git-mergetool-XXXXXX.o1YQP5J9h7/both_REMOTE_45384"],), (["b", f"/var/folders/ab/{'x' * 30}/T/git-mergetool-XXXXXX.o1YQP5J9h7/both_LOCAL_4538"],), (["a", "./both_LOCAL_45384"],), ("t7610-x:24",)]),
+        ("t9300-x:178", "state", "before", [".git/objects/pack/tmp_pack_fTVwIS"] * 2, [".git/objects/pack/tmp_pack_9sL5ht"] * 2, [([".git/objects/pack/tmp_pack_9sL5ht"],), ([".git/objects/pack/tmp_pack_9sL5ht", ".git/objects/pack/tmp_idx_9sL5ht"],), ("t9300-x:177",), ("where", "x")]),
+        ("t9300-x:194", "state", "err", ["Total: 5", "Memory total:          2493 KiB", "       pools:          2141 KiB"], ["Total: 5", "Memory total:           422 KiB", "       pools:           109 KiB"],
+         [(["Total: 6", "Memory total:           422 KiB", "       pools:           109 KiB"],), (["Total: 5", "Memory total:           422 KiB"],), ("t9300-x:193",), ("where", "x")]),
+        ("t9902-x:265", "stdout", "git --list-cmds=main,others,alias,nohelpers", ["am", "cvsserver", "p4", "x"], ["x", "am"], [(["am"],), (["am", "x", "y"],), ("t9902-x:264",), ("where", "git --exec-path")]),
+        ("t9902-x:270", "state", "out", ["am ", "x "], ["am ", "cvsserver ", "x "], [(["am "],), (["am ", "cvsserver", "y "],), ("where", "y")]),
+        ("t0301-x:2", "stdout", "git x > git credential-cache store > git credential-cache--daemon /t/socket", ["ok", "warning: not storing ephemeral credential"], ["ok", "username=u", "password=p"],
+         [(["username=u"],), (["ok", "fatal: x"],), ("t0301-x:3",), ("where", "git credential-cache get")]),
+        ("t7406-x:58", "state", "trace.out", ["trace: exec: git-submodule update --init", "trace: built-in: git clone a", "trace: built-in: git clone b"],
+         ["trace: built-in: git submodule update --init", "trace: run_command: git rev-parse --git-dir", "trace: built-in: git clone b", "trace: built-in: git clone a"],
+         [(["trace: built-in: git submodule update --init", "trace: built-in: git clone a"],), (["trace: built-in: git clone a", "trace: built-in: git clone b", "trace: built-in: git fetch x"],),
+          (["trace: built-in: git clone a", "trace: built-in: git clone b", "trace: run_command: git submodule--helper clone x"],), ("t7406-x:56",), ("where", "x")]),
+        ("t7527-x:63", "variables", "git -C super submodule absorbgitdirs > git rev-parse --git-dir", ["A=1", "GIT_TRACE2_PARENT_NAME=_run_dashed_"], ["A=1", "GIT_TRACE2_PARENT_NAME=submodule"],
+         [(["A=2", "GIT_TRACE2_PARENT_NAME=submodule"],), (["A=1", "GIT_TRACE2_PARENT_NAME=x"],), (["A=1"],), ("t7527-x:62",), ("where", "git submodule foreach > x")]),
+        ("t5710-x:8", "state", "err", ["a", "fatal: x", "remote: x"], ["a", "remote: x", "fatal: x"], [(["a", "remote: x"],), (["a", "remote: y", "fatal: x"],), ("t5710-x:7",), ("t5711-x:8",), ("where", "trace")]),
+        ("t5710-x:16", "state", "trace", ["trace: a", "trace: b", kept(1)], ["trace: b", kept(2), "trace: a"],
+         [(["trace: a", kept(2)],), (["trace: b", kept(2), "trace: c"],), (["trace: b", kept("x"), "trace: a"],), (["trace: b", kept(2) + " x", "trace: a"],), ("t5710-x:15",), ("where", "err")]),
+        ("t7006-x", "state", "pager-env.out", ["A=1", "TEXTDOMAINDIR=/a/upstream-install/share/locale"], ["A=1", "TEXTDOMAINDIR=/b/19fe/install/share/locale"],
+         [(["A=2", "TEXTDOMAINDIR=/b/19fe/install/share/locale"],), (["A=1"],), (["A=1", "TEXTDOMAINDIR=/b/elsewhere/share/locale"],), (["A=1", "TEXTDOMAIN=/b/19fe/install/share/locale"],), ("t7005-x",), ("where", "x")]),
+        ("t7422-x", "status", "git submodule status --recursive > git submodule--helper status --recursive --", ["None"], ["signal 13"],
+         [(["0"],), (["signal 15"],), (["141"],), ("t7421-x",), ("where", "git submodule status --recursive"), ("where", "git submodule status > git submodule--helper status --")]),
         ("t5551-x", "state", "httpd/access.log", asks, asks[::-1], [(asks[:1],), ([asks[0], get("bb/2", 404, 20)],), ([asks[0], get("bb/2", 200, 21)],), ([*asks, asks[0]],), ("t5550-x",)]),
         ("t5551-x", "state", "err", answer("abcdef", 6), answer("abcdef", 2, 4), [
             (answer("abcdeg", 2, 4),), (answer("abcde", 5),), (answer("abcdef", 2, 4, status="404 Not Found"),), (answer("abcdef", 2, 4)[:-3],),
@@ -1163,6 +1335,25 @@ def classes(directory):
     ]:
         found = classified(**runs)
         check(f"finds marks beside what a rule explains: {runs}", found == wanted, str(found))
+    # Further runs of upstream alone: one of them must have the whole form of ori.
+    x, y, z = ({"file": f"{n}\n", "other": f"{n}{n}\n"} for n in "xyz")
+    for number, (wanted, further) in enumerate([
+        (["seen"] * 2, [x, y]), ([""] * 2, [x, z]), ([""] * 2, []), ([""] * 2, [{**x, "file": y["file"]}, {**x, "other": y["other"]}]),
+        ([""] * 2, [{**y, "third": "1\n"}]), ([""] * 2, [{"file": y["file"]}]), (["seen"] * 2, [z, {**x, "file": y["file"]}, y])]):
+        out = Path(directory) / f"more{number}/label/lane/script"
+        for n, form in enumerate(further):
+            classified(out.parents[2] / "upstream-more/lane/script", **{f"{n:03}": form})
+        found = classified(out, upstream=x, ori=y)
+        check(f"accepts only a form of the whole test that upstream gave: {further}", found == wanted, str(found))
+    (out.parents[2] / "upstream-more/build.json").write_text('{"upstream": "another"}')
+    check("does not take the runs of another upstream", [d[-1] for d in compare.differences(out)] == [""] * 2)
+    # A rule for objects that are there instead of others
+    rule = ["*", "state", r"\.git/objects/[0-9a-f]{2}/([0-9a-f]{38})?", "replaced", "environment", ""]
+    there = lambda c, what: {f".git/objects/{c * 2}/": "dir 755", f".git/objects/{c * 2}/{c * 38}": what}
+    for wanted, runs in [(["environment"] * 4, dict(upstream=there("1", "tree 5"), ori=there("2", "tree 5"))), ([""] * 4, dict(upstream=there("1", "tree 5"), ori=there("2", "tree 6"))),
+                         ([""] * 2, dict(upstream={}, ori=there("2", "tree 5"))), ([""], dict(upstream=there("1", "tree 5"), ori=there("1", "tree 6")))]:
+        found = classified(**runs)
+        check(f"accepts objects only instead of others of the same type and size: {runs}", found == wanted, str(found))
     # The rule for threads needs both pairs with one processor, equal there.
     rule = ["*", "state", "file", r"P [0-9a-f]{4}", "proven threads", ""]
     p, q, equal = "P 1111", "P 2222", dict(upstream_same="P 3333", ori_same="P 3333", upstream_same2="P 3333", ori_same2="P 3333")
@@ -1206,6 +1397,9 @@ def classes(directory):
         (["unclear"], dict(upstream=a, ori=b, upstream_2=c, ori_2=b)),
         (["timing"], dict(upstream=a, ori=b, upstream_2=c, ori_2=b, upstream_same=a, ori_same=a)),
         (["timing"], dict(upstream=x, ori=dict(x, new="l"), upstream_same=x, ori_same=x)),
+        # A directory with a random name counts as the same only if upstream has such a one each time, with the same in it.
+        (["nondeterministic"] * 3, dict(upstream={"git-difftool.a1b2c3/": "dir 700"}, ori={"git-difftool.d4e5f6/": "dir 700"}, upstream_2={"git-difftool.g7h8i9/": "dir 700"}, ori_2={"git-difftool.d4e5f6/": "dir 700"})),
+        (["nondeterministic", "", "nondeterministic"], dict(upstream={"git-difftool.a1b2c3/": "dir 700"}, ori={"git-difftool.d4e5f6/": "dir 755"}, upstream_2={"git-difftool.g7h8i9/": "dir 700"}, ori_2={"git-difftool.d4e5f6/": "dir 755"})),
         # An object whose name depends on the time is the same difference in all pairs; its directory, too.
         (["timing"] * 4, dict(upstream=dict(file=a), ori=o(1, 10), upstream_2=dict(file=a), ori_2=o(2, 20), upstream_same=x, ori_same=x)),
         (["", "", "", ""], dict(upstream=dict(file=a), ori=o(1, 10), upstream_2=dict(file=a), ori_2=o(2, 20))),
@@ -1330,6 +1524,37 @@ def cut(directory):
         found, right = compare.differences(out), wanted in ("all is there", "skipped")
         check(f"both sides: {wanted}", found == ([] if right else [("run", "end", side, wanted, "-", compare.CUT) for side in ("ori", "upstream")])
               and any(d[-1] in compare.UNEXPLAINED for d in found) != right and (compare.count(found) == "equal") == right, str(found))
+    outs = [directory / "many/lane" / name for name in "cab"]
+    for out, value in zip(outs, "xyz"):
+        write(out / "upstream", whole)
+        write(out / "ori", whole, value)
+    one, two = (list(compare.many(compare.evaluated, outs, jobs)) for jobs in (1, 2))
+    check("evaluates several scripts at once with the same result, in the given order", one == two and [row.split("\t")[0] for row, *_ in one] == [*"cab"]
+          and [len(lines) for _, _, lines, *_ in one] == [0, 1, 1] and "NOT COMPLETE" in one[0][1], str((one, two)))
+    out, base, own, tools = outs[0], directory / "many", compare.evaluated, compare.rules_and_programs
+    (base / "build.json").write_text("{}")
+    (out / "done").touch()
+    calls = []
+    compare.evaluated = lambda out: calls.append(out) or own(out)
+
+    def counted(what, change, wanted):
+        """Whether the script is evaluated once more after a change, and that the result is the one without what is kept."""
+        change()
+        calls.clear()
+        found = compare.saved(out)
+        check(f"evaluates {'again' if wanted else 'nothing again'} {what}", bool(calls) == wanted and found == own(out), str((calls, found)))
+
+    def other(tools):
+        compare.rules_and_programs = lambda: tools
+    beside = directory / "many-qsort"
+    try:
+        for change in [("at first", lambda: None, True), ("without a change", lambda: None, False), ("with another recording", lambda: write(out / "ori-2", whole, "z") or write(out / "upstream-2", whole), True),
+                       ("after that", lambda: None, False), ("with a longer log", lambda: (out / "ori/log.z").write_bytes(zlib.compress(b"") + b" "), True), ("with other rules", lambda: other("x"), True),
+                       ("with other programs", lambda: (base / "build.json").write_text('{"ori": 1}'), True), ("beside a stable sort", lambda: write(beside / "lane/c/ori", whole), True),
+                       ("in the end", lambda: None, False)]:
+            counted(*change)
+    finally:
+        compare.evaluated, compare.rules_and_programs = own, tools
     check("finds in the output of a program that it could start no process", compare.cut_short(**{**whole, "log": b"x: Resource temporarily unavailable"}) == "no process could be started")
     short = {**whole, **ends["cut off after 9 seconds, in the test after 0"]}
     for side in "upstream", "ori":
@@ -1366,7 +1591,7 @@ def servers(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, bitmaps, formats, restarts, refused, results, marks, reftables, observer, runs, split, cut, servers:
+        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, damaged, bitmaps, formats, restarts, refused, results, marks, reftables, observer, runs, split, cut, servers:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)

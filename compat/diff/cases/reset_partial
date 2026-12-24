@@ -1,0 +1,6 @@
+# reset and "revert" of git add -i break pairs of files, for which they fetch the blobs
+git -C client reset HEAD~1; git -C client status --short; git -C client cat-file --batch-all-objects --batch-check
+git -C client reset HEAD~1 -- foo; git -C client status --short; git -C client cat-file --batch-all-objects --batch-check
+cd client; git checkout -q HEAD~1 bar; git reset -q --hard HEAD; git reset HEAD~1; git cat-file --batch-all-objects --batch-check
+cd client; git read-tree HEAD~1; printf '3\n1-2\n\n7\n' | git add -i; git cat-file --batch-all-objects --batch-check
+rm -rf server; git -C client reset HEAD~1; git -C client status --short --no-renames

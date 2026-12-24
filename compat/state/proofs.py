@@ -272,6 +272,87 @@ def push_options(git, times):
         counted(t, times // 10 if "test" in name else 3, f"git -C w push ../up.git {options} HEAD:refs/for/main 2>&1 | grep 'error:' | grep -v 'failed to push' >err; true", 0)
 
 
+def early_ends(git, times):
+    """t0005.4, t5411.32, .38, .57 and .95: who comes first of two programs, the one that ends or the one that writes to it or waits for it."""
+    t = Trash(git)
+    t.sh("git init -q w; cd w; test-tool genrandom foo 16384 >file; git add file")
+    found = collections.Counter(t.sh("cd w; ( (git diff --cached --binary; echo $? >&3) | : ) 3>&1").strip() for _ in range(times))
+    print(f"  exit status of git diff, whose reader ends at once: {', '.join(f'{n} times {status}' for status, n in found.most_common())}")
+    t = Trash(git)
+    t.sh("git init -q --bare up.git; git -C up.git config receive.procReceiveRefs refs/for; git -C up.git config receive.advertisePushOptions true; "
+         "git init -q w; git -C w commit -q --allow-empty -m one; mkdir -p up.git/hooks")
+    hook = t.path / "up.git/hooks/proc-receive"
+    for end in "die-read-version", "die-read-push-options":
+        hook.write_text(f"#!/bin/sh\nprintf >&2 '# proc-receive hook\\n'\ntest-tool proc-receive -v --{end}\n")
+        hook.chmod(0o755)
+        print(f"  a hook with --{end}:")
+        counted(t, times, "git -C w push ../up.git -o a=b HEAD:refs/for/main 2>&1 | grep 'error:' | grep -v 'failed to push' | sort >err; true", 0)
+    t.sh("git -C up.git config receive.advertisePushOptions false")
+    print("  what git push and its git receive-pack have written when git push has ended, without support for push options:")
+    counted(t, times, "git -C w push -o a=b ../up.git HEAD:refs/for/main >out 2>&1; cp out err; sleep 0.1; cmp -s out err || echo '(and more after that)' >>err; true", 0)
+
+
+def pack_times(git, _):
+    """t7705.5: the bytes of a pack that git repack --geometric makes of others depend on their order, and that on their times in seconds."""
+    dates = "export GIT_AUTHOR_DATE=@1112354055 GIT_COMMITTER_DATE=@1112354055"
+    for name, order in ("all in the same second", (0, 0, 0)), ("the first one second older", (0, 1, 1)), ("the last one second older", (1, 1, 0)), ("each in its own second", (0, 1, 2)), ("the other way round", (2, 1, 0)):
+        t = Trash(git)
+        t.sh(f"{dates}; git init -q; git config maintenance.auto false; for i in 1 2 3; do for j in 1 2 3; do test-tool genrandom $i 3000 >f; echo $i $j >>f; "
+             "git add f; git commit -q -m $i.$j; done; git repack -q -d; ls -t .git/objects/pack/*.pack | sort >all; comm -13 seen all 2>/dev/null >>made || cat all >>made; cp all seen; done")
+        made, now = (t.path / "made").read_text().split(), int(time.time()) - 9
+        assert len(made) == 3
+        for pack, n in zip(made, order):
+            os.utime(t.path / pack, (now + n,) * 2)
+        t.sh("sed 's|.*/||' made | git pack-objects --delta-base-offset --stdin-packs new >name 2>/dev/null")
+        print(f"  {name}: {(t.path / 'name').read_text().strip()}")
+
+
+def unreachable_times(git, _):
+    """t7701.7: likewise the pack of git repack -adk, with the objects that cannot be reached from the other packs."""
+    for name, order in ("both in the same second", (0, 0)), ("the first one second older", (0, 1)), ("the second one second older", (1, 0)):
+        t = Trash(git)
+        t.sh("export GIT_AUTHOR_DATE=@1112354055 GIT_COMMITTER_DATE=@1112354055; git init -q; git config maintenance.auto false; echo x >x; git add x; git commit -q -m x; git repack -q -ad")
+        now = int(time.time()) - 9
+        for blob, n in zip(("one", "two"), order):
+            pack = t.sh(f"echo {blob} | git hash-object -w --stdin | git pack-objects -q .git/objects/pack/pack; git prune-packed").strip()
+            os.utime(t.path / f".git/objects/pack/pack-{pack}.pack", (now + n,) * 2)
+        print(f"  {name}: {Path(t.sh('git repack -q -adk; ls .git/objects/pack/*.pack').strip()).name}")
+
+
+def split_racy(git, _):
+    """t0090.22: git update-index --split-index and the next command that writes the index put the entries that may be racy into the new part, those of files with the second of the index or a later one."""
+    for name, times in ("all files older", (0, 0, 0)), ("one file with the second of the index", (0, 0, 1)), ("two", (0, 1, 1)), ("all", (1, 1, 1)):
+        t = Trash(git)
+        t.sh("git init -q; for f in a b c; do echo $f >$f; done")
+        s = int(time.time()) - 5
+        for f, n in zip("abc", times):
+            os.utime(t.path / f, (s + n,) * 2)
+        t.sh("git add a b c; git update-index --split-index")
+        for index in (t.path / ".git").glob("*index*"):
+            os.utime(index, (s + 1,) * 2)
+        shown = t.sh("echo x >split; git add split; test-tool dump-split-index .git/index")
+        print(f"  {name}: {re.search('replacements:.*', shown)[0]}")
+
+
+def nested_clone(git, times):
+    """t7450.48: git clone --recurse-submodules --jobs=2 with the git directory of one submodule inside that of the other; which error comes, and what is left, depends on how far the other one is."""
+    t = Trash(git)
+    t.sh("git init -q nested; cd nested; echo x >x; git add x; git commit -q -m x; printf '[submodule \"hippo\"]\\n\\turl = .\\n\\tpath = thing1\\n[submodule \"hippo/hooks\"]\\n\\turl = .\\n\\tpath = thing2\\n' >.gitmodules; "
+         "git clone -q . thing1; git clone -q . thing2; git add .gitmodules thing1 thing2 2>/dev/null; git commit -q -m nested")
+    slow, path = t.path / "exec", Path(t.env["GIT_EXEC_PATH"])
+    slow.mkdir()
+    for f in path.iterdir():
+        if f.name != "git":
+            (slow / f.name).symlink_to(f)
+    (slow / "git").write_text(f'#!/bin/sh\ncase "$*" in "submodule--helper clone"*"--path thing2 "*) sleep 0.3;; esac\nexec {git} "$@"\n')
+    (slow / "git").chmod(0o755)
+    for name, where, n in ("the second one 0.3 seconds later", slow, 5), ("at the same time", path, times):
+        print(f"  {name}:")
+        t.env["GIT_EXEC_PATH"] = str(where)
+        counted(t, n, "rm -rf clone; ! GIT_ALLOW_PROTOCOL=file git clone --recurse-submodules --jobs=2 nested clone 2>all && { grep -v '^Cloning\\|^done\\|^Submodule\\|^hint' all | sort -u; "
+                "cd clone && echo left: $(ls -d thing1/x thing2/x .git/modules/hippo/HEAD .git/modules/hippo/index .git/modules/hippo/hooks/HEAD .git/modules/hippo/hooks/index 2>/dev/null); } >err", 0)
+
+
 def duplicates(git, _):
     """t5308.3, the order of equal objects in the index of a pack: write_idx_file() sorts by the name only, with
     qsort(). That of macOS keeps the order of up to 7 elements, glibc, ori and upstream built with
@@ -447,6 +528,62 @@ def helper_end(git, times):
         print("  exit codes:", ", ".join(f"{n} times {code}" for code, n in collections.Counter(codes).most_common()))
 
 
+def fetch_error(git, times):
+    """t5703.24: likewise with git fetch, which ends at the error of the server. The test is repeated as it is."""
+    text = (WORK / "upstream/t/t5703-upload-pack-ref-in-want.sh").read_text()
+    head, title, rest = text.partition("test_expect_success PERL_TEST_HELPERS 'server is initially ahead - no ref in want' '\n")
+    body, end, _ = rest.partition("\n'\n")
+    once = "test_must_fail git -C local fetch 2>err"
+    assert title and end and body.count(once) == 1
+    with tempfile.TemporaryDirectory() as directory:
+        script = Path(directory, "t9999-fetch.sh")
+        body = body.replace(once, f"test_must_fail env GIT_TRACE2_EVENT={directory}/trace git -C local fetch 2>err")
+        script.write_text(f"{head}{title}for i in $(test_seq {times})\ndo\n{body} || return 1\ndone{end}test_done\n")
+        env = {"PATH": "/usr/bin:/bin:/usr/sbin", "HOME": directory, "TEST_DIRECTORY": str(WORK / "upstream/t"), "TEST_OUTPUT_DIRECTORY": directory,
+               "GIT_TEST_INSTALLED": str(git.parent), "GIT_TEST_EXEC_PATH": str(git.parents[1] / "libexec/git-core"), "LIB_HTTPD_PORT": "59877"}
+        subprocess.run(["/bin/bash", str(script)], cwd=WORK / "upstream/t", env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        time.sleep(1)
+        codes = re.findall(r'"event":"child_exit".*"code":(\d+)', Path(directory, "trace").read_text())
+        print("  exit codes:", ", ".join(f"{n} times {code}" for code, n in collections.Counter(codes).most_common()))
+
+
+def index_objects(git, _):
+    """t6430.35 and .36, which commit an index file: all objects after them, under names that leave out what is special to the
+    run in index files, stat data and racy marks, and in the names of these objects in trees, commits and tags."""
+    for last in 35, 36:
+        with tempfile.TemporaryDirectory() as directory:
+            env = {"PATH": "/usr/bin:/bin:/usr/sbin", "HOME": directory, "TEST_OUTPUT_DIRECTORY": directory,
+                   "GIT_TEST_INSTALLED": str(git.parent), "GIT_TEST_EXEC_PATH": str(git.parents[1] / "libexec/git-core")}
+            subprocess.run(["/bin/bash", "t6430-merge-recursive.sh", "-d", f"--run=1-{last}"], cwd=WORK / "upstream/t", env=env, stdout=subprocess.DEVNULL, check=True)
+
+            def run(*args):
+                return subprocess.run([git, "-C", f"{directory}/trash directory.t6430-merge-recursive", *args], env=env, capture_output=True, check=True).stdout
+            types = dict(line.split() for line in run("cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)").decode().splitlines())
+            files, names = 0, {}
+
+            def named(old):
+                nonlocal files
+                if old not in types or old in names:
+                    return names.get(old, old)
+                data = run("cat-file", types[old], old)
+                if types[old] == "tree":
+                    out, i = [], 0
+                    while i < len(data):
+                        end = data.index(b"\0", i)
+                        out.append(data[i:end] + b" " + named(data[end + 1:end + 21].hex()).encode())
+                        i = end + 21
+                    data = b"\n".join(out)
+                elif types[old] != "blob":
+                    data = re.sub(rb"\b[0-9a-f]{40}\b", lambda m: named(m[0].decode()).encode(), data)
+                elif data[:4] == b"DIRC":
+                    files += 1
+                    data = re.sub(r" size \d+ valid", " size <> valid", snapshot.parse_index(data, [], {})).encode()
+                names[old] = hashlib.sha1(types[old].encode() + b"\0" + data).hexdigest()
+                return names[old]
+            every = sorted(map(named, types))
+            print(f"  after {last}: {len(every)} objects, {files} index files, {hashlib.sha1(' '.join(every).encode()).hexdigest()}")
+
+
 def counted(t, times, script, status):
     found = collections.Counter()
     for _ in range(times):
@@ -456,7 +593,7 @@ def counted(t, times, script, status):
         print(f"  {n} times:\n" + "".join(f"    {line}\n" for line in text.splitlines()), end="")
 
 
-PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, push_options)}
+PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, fetch_error, push_options, early_ends, pack_times, unreachable_times, split_racy, nested_clone, index_objects)}
 
 
 def main():
