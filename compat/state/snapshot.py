@@ -511,6 +511,7 @@ class Snapshots:
         self.root, self.store, self.since, self.git = str(root), store, since, git
         self.cache, self.state = {}, {}
         self.names, self.seen, self.normal, self.directories = Names(), set(), {}, {}
+        self.racy = []
 
     def loose_object(self, path):
         """(name, kind, contents) or None"""
@@ -742,7 +743,16 @@ class Snapshots:
     def take(self):
         """The changes since the last call: (new lines by path, removed paths, new names of objects)."""
         self.until = int(time.time()) + 1
+        # A file that changed shortly before it was read can change again without another time: those of Linux
+        # go on in steps of up to 10 ms. It is read again.
+        for key in self.racy:
+            self.cache.pop(key, None)
+            self.seen.discard(key)
+        safe = time.time_ns() - 50_000_000
         found = self.walk()
+        self.racy = [key[:n] + more for path, st in found.items() if not isinstance(st, str) and st.st_ctime_ns >= safe
+                     for key in [(path, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)]
+                     for n, more in ((5, ()), (3, ()), (3, key[4:]))]
         names = self.name_objects(found)
         names |= self.name_files(found)
         new = {}
