@@ -50,8 +50,8 @@ use crate::server_info::update_server_info;
 use crate::setup::enter_repo;
 use crate::shallow::{
     ShallowInfo, TRACE_SHALLOW, advertise_shallow_grafts, assign_shallow_commits_to_refs, commit_shallow_file,
-    delayed_reachability_test, register_shallow, remove_nonexistent_theirs_shallow, rollback_shallow_file,
-    setup_alternate_shallow, setup_temporary_shallow,
+    delayed_reachability_test, is_repository_shallow, register_shallow, remove_nonexistent_theirs_shallow,
+    rollback_shallow_file, setup_alternate_shallow, setup_temporary_shallow,
 };
 use crate::sideband::send_sideband;
 use crate::sigchain;
@@ -1108,6 +1108,8 @@ impl ReceivePack {
         let opt = CheckConnectedOptions { shallow_file: Some(&shallow_file), ..Default::default() };
         if check_connected(r, &mut cmd.singleton_iterator(), &opt) != 0 {
             rollback_shallow_file(r, &mut shallow_lock);
+            // For the next command.
+            is_repository_shallow(r);
             return false;
         }
         commit_shallow_file(r, &mut shallow_lock);
