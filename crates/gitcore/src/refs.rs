@@ -17,6 +17,7 @@ use crate::odb::{ODB_HAS_OBJECT_FETCH_PROMISOR, ODB_HAS_OBJECT_RECHECK_PACKED, s
 use crate::repository::{RefStorageFormat, Repository};
 use crate::stdio::Stream;
 use crate::string_list::StringList;
+use crate::strmap::StrMap;
 use crate::usage::{b, errno, set_errno, strerror};
 use crate::wildmatch::wildmatch;
 use crate::worktree::{Worktree, get_worktrees};
@@ -218,8 +219,6 @@ impl<'a> RefValue<'a> {
         }
     }
 }
-
-const ABORT_BY_REF_TRANSACTION_HOOK: &str = "update aborted by the reference-transaction hook";
 
 fn ref_store_backend_init(format: RefStorageFormat, repo: &'static Repository, gitdir: &[u8], flags: u32) -> Refs {
     let payload = repo.ref_storage_payload.get();
@@ -934,7 +933,7 @@ pub struct ResolvedRef {
 impl RefStore {
     pub fn fsck(&'static self, o: &mut dyn FsckRefReporter, wt: &Worktree) -> i32 {
         if o.verbose() {
-            eprintf!("Checking references consistency\n");
+            eprintf!("{}\n", tr!("Checking references consistency"));
         }
         self.be.fsck(self, o, wt)
     }
@@ -959,9 +958,9 @@ impl RefStore {
             {
                 let (name, target) = (b(ref_.name), b(&target.name));
                 if dry_run {
-                    fp.printf(format_args!("{indent}{name} will become dangling after {target} is deleted\n"));
+                    fp.printf(fmt!(_("{indent}{name} will become dangling after {target} is deleted\n")));
                 } else {
-                    fp.printf(format_args!("{indent}{name} has become dangling after {target} was deleted\n"));
+                    fp.printf(fmt!(_("{indent}{name} has become dangling after {target} was deleted\n")));
                 }
             }
             0
@@ -1500,7 +1499,7 @@ impl RefStore {
                     continue;
                 }
                 if !initial_transaction && (conflicting_dirnames.contains(dirname) || self.raw_ref_exists(dirname)) {
-                    addf!(*err, "'{}' exists; cannot create '{}'", b(dirname), b(refname));
+                    addf!(*err, _("'{}' exists; cannot create '{}'"), b(dirname), b(refname));
                     if reject(&mut transaction, err) {
                         dirnames.remove(dirname);
                         conflicting_dirnames.insert(dirname);
@@ -1510,7 +1509,7 @@ impl RefStore {
                 }
                 let extras = extras.or_else(|| transaction.as_deref().map(|t| &t.refnames));
                 if extras.is_some_and(|e| e.has_string(dirname)) {
-                    addf!(*err, "cannot process '{}' and '{}' at the same time", b(refname), b(dirname));
+                    addf!(*err, _("cannot process '{}' and '{}' at the same time"), b(refname), b(dirname));
                     if reject(&mut transaction, err) {
                         dirnames.remove(dirname);
                         continue 'next_ref;
@@ -1541,7 +1540,7 @@ impl RefStore {
                     if skipped(name) {
                         continue;
                     }
-                    addf!(*err, "'{}' exists; cannot create '{}'", b(name), b(refname));
+                    addf!(*err, _("'{}' exists; cannot create '{}'"), b(name), b(refname));
                     if reject(&mut transaction, err) {
                         continue 'next_ref;
                     }
@@ -1550,7 +1549,7 @@ impl RefStore {
             }
             let extras = extras.or_else(|| transaction.as_deref().map(|t| &t.refnames));
             if let Some(extra_refname) = find_descendant_ref(&dirname, extras, skip) {
-                addf!(*err, "cannot process '{}' and '{}' at the same time", b(refname), b(extra_refname));
+                addf!(*err, _("cannot process '{}' and '{}' at the same time"), b(refname), b(extra_refname));
                 if !reject(&mut transaction, err) {
                     return conflict;
                 }
@@ -1628,7 +1627,7 @@ impl RefStore {
             } else {
                 error!("could not delete references: {}", b(&err));
             }
-            return ret as i32;
+            return ret.code();
         }
         -i32::from(failures)
     }
@@ -1682,10 +1681,10 @@ pub fn get_main_ref_store(r: &'static Repository) -> Refs {
 }
 
 /// Stores of submodules or worktrees by path or id.
-pub(crate) type RefStoreMap = RefCell<std::collections::HashMap<Vec<u8>, Refs>>;
+pub(crate) type RefStoreMap = RefCell<StrMap<Refs>>;
 
 fn register_ref_store_map(map: &RefStoreMap, type_: &str, refs: Refs, name: &[u8]) {
-    if map.borrow_mut().insert(name.to_vec(), refs).is_some() {
+    if map.borrow_mut().put(name, refs).is_some() {
         BUG!("{} ref_store '{}' initialized twice", type_, b(name));
     }
 }
@@ -1734,7 +1733,7 @@ pub fn get_worktree_ref_store(wt: &Worktree) -> Refs {
 
 /// Releases the stores of a repository that is cleared.
 pub(crate) fn repo_release_ref_stores(repo: &Repository) {
-    let stores = |map: &RefStoreMap| map.borrow_mut().drain().map(|(_, refs)| refs).collect::<Vec<_>>();
+    let stores = |map: &RefStoreMap| map.take().into_values();
     let main = repo.refs_private.take();
     for refs in main.into_iter().chain(stores(&repo.submodule_ref_stores)).chain(stores(&repo.worktree_ref_stores)) {
         refs.release();
@@ -1759,7 +1758,7 @@ impl RefTransaction {
         details: &mut Vec<u8>,
     ) -> bool {
         // Generic errors are not related to user input.
-        if self.flags & REF_TRANSACTION_ALLOW_FAILURE == 0 || err == RefTransactionError::Generic {
+        if self.flags & REF_TRANSACTION_ALLOW_FAILURE == 0 || err.is_generic() {
             return false;
         }
         let update = &mut self.updates[update_idx];
@@ -1824,7 +1823,7 @@ impl RefTransaction {
     ) -> RefResult {
         let repo = self.ref_store.repo;
         if flags & REF_FORCE_CREATE_REFLOG != 0 && flags & REF_SKIP_CREATE_REFLOG != 0 {
-            err.extend_from_slice(b"refusing to force and skip creation of reflog");
+            err.extend_from_slice(&tr!("refusing to force and skip creation of reflog").0);
             return Err(RefTransactionError::Generic);
         }
         let new_oid = new.and_then(RefValue::oid);
@@ -1841,11 +1840,11 @@ impl RefTransaction {
             && flags & REF_SKIP_OID_VERIFICATION == 0
         {
             let Some(o) = repo.parse_object(new_oid) else {
-                addf!(*err, "trying to write ref '{}' with nonexistent object {}", b(refname), new_oid);
+                addf!(*err, _("trying to write ref '{}' with nonexistent object {}"), b(refname), new_oid);
                 return Err(RefTransactionError::InvalidNewValue);
             };
             if o.type_() != ObjectType::Commit && is_branch(refname) {
-                addf!(*err, "trying to write non-commit object {} to branch '{}'", new_oid, b(refname));
+                addf!(*err, _("trying to write non-commit object {} to branch '{}'"), new_oid, b(refname));
                 return Err(RefTransactionError::InvalidNewValue);
             }
             if o.type_() == ObjectType::Tag
@@ -1954,7 +1953,7 @@ impl RefTransaction {
             match pair[0].string.cmp(&pair[1].string) {
                 std::cmp::Ordering::Less => {}
                 std::cmp::Ordering::Equal => {
-                    addf!(*err, "multiple updates for ref '{}' not allowed", b(&pair[1].string));
+                    addf!(*err, _("multiple updates for ref '{}' not allowed"), b(&pair[1].string));
                     return Err(RefTransactionError::Generic);
                 }
                 std::cmp::Ordering::Greater => {
@@ -2006,7 +2005,7 @@ impl RefTransaction {
             RefTransactionState::Closed => BUG!("prepare called on a closed reference transaction"),
         }
         if refs.repo.disable_ref_updates.get() {
-            err.extend_from_slice(b"ref updates forbidden inside quarantine environment");
+            err.extend_from_slice(&tr!("ref updates forbidden inside quarantine environment").0);
             return Err(RefTransactionError::Generic);
         }
         self.refnames.sort();
@@ -2014,12 +2013,12 @@ impl RefTransaction {
         // Checks before locking references.
         if self.run_hook("preparing") != 0 {
             let _ = self.do_abort(err);
-            die!("in '{}' phase, {}", "preparing", ABORT_BY_REF_TRANSACTION_HOOK);
+            die!("in '{}' phase, update aborted by the reference-transaction hook", "preparing");
         }
         refs.be.transaction_prepare(refs, self, err)?;
         if self.run_hook("prepared") != 0 {
             let _ = self.do_abort(err);
-            die!("in '{}' phase, {}", "prepared", ABORT_BY_REF_TRANSACTION_HOOK);
+            die!("in '{}' phase, update aborted by the reference-transaction hook", "prepared");
         }
         Ok(())
     }
@@ -2112,10 +2111,13 @@ fn transaction_refname_valid(refname: &[u8], new_oid: Option<&ObjectId>, flags: 
     if flags & REF_SKIP_REFNAME_VERIFICATION != 0 {
         return true;
     }
-    let what = if flags & REF_LOG_ONLY != 0 { "reflog" } else { "ref" };
+    let log_only = flags & REF_LOG_ONLY != 0;
     if is_pseudo_ref(refname) {
-        let what = if flags & REF_LOG_ONLY != 0 { "reflog for " } else { "" };
-        addf!(*err, "refusing to update {}pseudoref '{}'", what, b(refname));
+        if log_only {
+            addf!(*err, _("refusing to update reflog for pseudoref '{}'"), b(refname));
+        } else {
+            addf!(*err, _("refusing to update pseudoref '{}'"), b(refname));
+        }
         return false;
     }
     let valid = if new_oid.is_some_and(|oid| !oid.is_null()) {
@@ -2124,7 +2126,11 @@ fn transaction_refname_valid(refname: &[u8], new_oid: Option<&ObjectId>, flags: 
         refname_is_safe(refname)
     };
     if !valid {
-        addf!(*err, "refusing to update {} with bad name '{}'", what, b(refname));
+        if log_only {
+            addf!(*err, _("refusing to update reflog with bad name '{}'"), b(refname));
+        } else {
+            addf!(*err, _("refusing to update ref with bad name '{}'"), b(refname));
+        }
     }
     valid
 }
@@ -2140,14 +2146,14 @@ impl RefTransactionError {
             RefTransactionError::InvalidNewValue => "invalid new value provided",
             RefTransactionError::ExpectedSymref => "expected symref but found regular ref",
             RefTransactionError::CaseConflict => "reference conflict due to case-insensitive filesystem",
-            RefTransactionError::Generic => "unknown failure",
+            RefTransactionError::Generic | RefTransactionError::Reftable(_) => "unknown failure",
         }
     }
 }
 
 /// Callback of an iteration; 0 to continue.
 fn ret_of(result: RefResult) -> i32 {
-    result.map_or_else(|e| e as i32, |()| 0)
+    result.map_or_else(RefTransactionError::code, |()| 0)
 }
 
 fn migrate_one_ref(old_refs: Refs, transaction: &mut RefTransaction, ref_: &Reference<'_>, err: &mut Vec<u8>) -> i32 {
@@ -2251,7 +2257,7 @@ pub fn repo_migrate_ref_storage_format(
         return ret;
     }
     if flags & REPO_MIGRATE_REF_STORAGE_FORMAT_DRYRUN != 0 {
-        printf!("Finished dry-run migration of refs, the result can be found at '{}'\n", b(&new_gitdir));
+        printf!(_("Finished dry-run migration of refs, the result can be found at '{}'\n"), b(&new_gitdir));
         return 0;
     }
     // From here on we are destructive. If there were no concurrent writes, the
@@ -2260,7 +2266,7 @@ pub fn repo_migrate_ref_storage_format(
     // place manually.
     if old_refs.remove_on_disk(errbuf) < 0 || move_files(&new_gitdir, old_refs.gitdir(), errbuf) < 0 {
         crate::strbuf::complete(errbuf, b'\n');
-        addf!(*errbuf, "migrated refs can be found at '{}'", b(&new_gitdir));
+        addf!(*errbuf, _("migrated refs can be found at '{}'"), b(&new_gitdir));
         return -1;
     }
     if rmdir(&new_gitdir) < 0 {

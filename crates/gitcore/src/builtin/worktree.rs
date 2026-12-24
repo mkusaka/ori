@@ -14,6 +14,7 @@ use crate::copy::copy_file;
 use crate::date::parse_expiry_date;
 use crate::dir::{is_empty_dir, read_dir, remove_dir_recursively};
 use crate::environment::{DEFAULT_ABBREV, fspathcmp, git_default_config};
+use crate::gettext::Translated;
 use crate::hook::{RunHooksOpt, run_hooks_opt};
 use crate::object::s_isgitlink;
 use crate::object_name::repo_find_unique_abbrev;
@@ -41,8 +42,8 @@ use crate::worktree::*;
 use crate::wrapper::{close, mkdir, rename, rmdir, unlink, unlink_or_warn, write_file_buf, xread};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 
 type Args = Vec<Vec<u8>>;
 type Prefix = Option<&'static [u8]>;
@@ -102,7 +103,7 @@ fn delete_worktrees_dir_if_empty() {
 
 fn prune_worktree(id: &[u8], reason: &[u8], show_only: bool, verbose: bool) {
     if show_only || verbose {
-        eprintf!("Removing {}/{}: {}\n", "worktrees", b(id), b(reason));
+        eprintf!("{}\n", tr!("Removing {}/{}: {}", "worktrees", b(id), b(reason)));
     }
     if !show_only {
         delete_git_dir(id);
@@ -163,38 +164,27 @@ fn prune(mut args: Args, prefix: Prefix, _settings: &Settings) -> i32 {
     0
 }
 
-/// The directories that a failure removes.
-struct Junk {
-    git_dir: Vec<u8>,
-    work_tree: Option<Vec<u8>>,
-    pid: u32,
-}
-
-static JUNK: Mutex<Option<Junk>> = Mutex::new(None);
-static JUNK_SIGNAL: AtomicI32 = AtomicI32::new(0);
+/// The directories that a failure removes. Set once each, as signal handlers
+/// need them.
+static JUNK_GIT_DIR: OnceLock<Vec<u8>> = OnceLock::new();
+static JUNK_WORK_TREE: OnceLock<Vec<u8>> = OnceLock::new();
+static IS_JUNK: AtomicBool = AtomicBool::new(false);
+static JUNK_PID: AtomicU32 = AtomicU32::new(0);
 
 fn remove_junk() {
-    let junk = JUNK.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(junk) = junk.filter(|junk| junk.pid == std::process::id()) {
-        remove_dir_recursively(&junk.git_dir, 0);
-        if let Some(work_tree) = &junk.work_tree {
-            remove_dir_recursively(work_tree, 0);
-        }
+    if !IS_JUNK.load(SeqCst) || std::process::id() != JUNK_PID.load(SeqCst) {
+        return;
+    }
+    for path in [&JUNK_GIT_DIR, &JUNK_WORK_TREE].into_iter().filter_map(OnceLock::get) {
+        remove_dir_recursively(path, 0);
     }
 }
 
-/// C removes the directories in the handler, which is not async-signal-safe.
-/// This leaves it to [`handle_junk_signal`].
+/// Like upstream's, not async-signal-safe: a signal in the middle of an
+/// allocation can block the process.
 extern "C" fn remove_junk_on_signal(signo: i32) {
-    JUNK_SIGNAL.store(signo, SeqCst);
-}
-
-fn handle_junk_signal() {
-    let signo = JUNK_SIGNAL.load(SeqCst);
-    if signo != 0 {
-        remove_junk();
-        sigchain::pop_and_raise(signo);
-    }
+    remove_junk();
+    sigchain::pop_and_raise(signo);
 }
 
 fn worktree_basename(path: &[u8]) -> &[u8] {
@@ -366,25 +356,22 @@ fn add_worktree(path: &[u8], refname: &[u8], opts: &AddOpts, use_relative_paths:
     }
     let id = worktree_basename(&git_dir).to_vec();
 
+    JUNK_PID.store(std::process::id(), SeqCst);
     atexit(remove_junk);
     sigchain::push_common(remove_junk_on_signal);
-    let set_junk = |work_tree: Option<Vec<u8>>| {
-        let junk = Junk { git_dir: git_dir.clone(), work_tree, pid: std::process::id() };
-        *JUNK.lock().unwrap_or_else(|e| e.into_inner()) = Some(junk);
-        handle_junk_signal();
-    };
-    set_junk(None);
+    JUNK_GIT_DIR.set(git_dir.clone()).expect("one worktree is added");
+    IS_JUNK.store(true, SeqCst);
 
     // lock the incomplete repo so prune won't delete it, unlock
     // after the preparation is over.
     let locked = [&git_dir[..], b"/locked"].concat();
-    write_line(&locked, opts.keep_locked.as_deref().unwrap_or(b"initializing"));
+    write_line(&locked, opts.keep_locked.as_deref().unwrap_or(&tr!("initializing").0));
 
     let dotgit = [path, b"/.git"].concat();
     if safe_create_leading_directories(Some(repo), &dotgit).is_err() {
         die_errno!("could not create leading directories of '{}'", b(&dotgit));
     }
-    set_junk(Some(path.to_vec()));
+    JUNK_WORK_TREE.set(path.to_vec()).expect("one worktree is added");
 
     write_worktree_linking_files(repo, &dotgit, &[&git_dir[..], b"/gitdir"].concat(), use_relative_paths);
     write_line(&[&git_dir[..], b"/commondir"].concat(), b"../..");
@@ -435,11 +422,9 @@ fn add_worktree(path: &[u8], refname: &[u8], opts: &AddOpts, use_relative_paths:
         if opts.checkout.get() { checkout_worktree(opts, &child_env) } else { 0 }
     };
     let ret = fill();
-    handle_junk_signal();
     if ret == 0 {
-        JUNK.lock().unwrap_or_else(|e| e.into_inner()).take();
+        IS_JUNK.store(false, SeqCst);
     }
-    sigchain::pop_common();
 
     if ret != 0 || opts.keep_locked.is_none() {
         unlink_or_warn(&locked);
@@ -466,26 +451,32 @@ fn print_preparing_worktree_line(detach: bool, branch: &[u8], new_branch: Option
     let repo = the_repository();
     if let Some(new_branch) = new_branch {
         match lookup_commit_reference_by_name(new_branch).filter(|_| force_new_branch) {
-            None => eprintf!("Preparing worktree (new branch '{}')\n", b(new_branch)),
+            None => eprintf!("{}\n", tr!("Preparing worktree (new branch '{}')", b(new_branch))),
             Some(commit) => eprintf!(
-                "Preparing worktree (resetting branch '{}'; was at {})\n",
-                b(new_branch),
-                repo_find_unique_abbrev(repo, &commit.object.oid, DEFAULT_ABBREV.get())
+                "{}\n",
+                tr!(
+                    "Preparing worktree (resetting branch '{}'; was at {})",
+                    b(new_branch),
+                    repo_find_unique_abbrev(repo, &commit.object.oid, DEFAULT_ABBREV.get())
+                )
             ),
         }
         return;
     }
     let mut s = Vec::new();
     if !detach && check_branch_ref(repo, &mut s, branch) && get_main_ref_store(repo).ref_exists(&s) {
-        eprintf!("Preparing worktree (checking out '{}')\n", b(branch));
+        eprintf!("{}\n", tr!("Preparing worktree (checking out '{}')", b(branch)));
         return;
     }
     let Some(commit) = lookup_commit_reference_by_name(branch) else {
         BUG!("unreachable: invalid reference: {}", b(branch));
     };
     eprintf!(
-        "Preparing worktree (detached HEAD {})\n",
-        repo_find_unique_abbrev(repo, &commit.object.oid, DEFAULT_ABBREV.get())
+        "{}\n",
+        tr!(
+            "Preparing worktree (detached HEAD {})",
+            repo_find_unique_abbrev(repo, &commit.object.oid, DEFAULT_ABBREV.get())
+        )
     );
 }
 
@@ -552,7 +543,7 @@ fn dwim_orphan(opts: &AddOpts, opt_track: bool, remote: bool) -> bool {
         return false;
     }
     if opts.quiet.get() == 0 {
-        eprintf!("No possible source branch, inferring '--orphan'\n");
+        eprintf!("{}\n", tr!("No possible source branch, inferring '--orphan'"));
     }
 
     if opt_track {
@@ -662,7 +653,7 @@ fn add(mut args: Args, prefix: Prefix, settings: &Settings) -> i32 {
         usage_with_options(&[ADD_USAGE], &options);
     }
     drop(options);
-    opts.keep_locked = lock_reason.or_else(|| keep_locked.get().then(|| b"added with --lock".to_vec()));
+    opts.keep_locked = lock_reason.or_else(|| keep_locked.get().then(|| tr!("added with --lock").0));
     opts.guess_remote = settings.guess_remote.get();
 
     let repo = the_repository();
@@ -1095,8 +1086,9 @@ fn repair(mut args: Args, prefix: Prefix, settings: &Settings) -> i32 {
     }
 
     let mut rc = 0;
-    let mut report_repair = |iserr: bool, path: &[u8], msg: &str| {
-        eprintf!("{}: {}: {}\n", if iserr { "error" } else { "repair" }, msg, b(path));
+    let mut report_repair = |iserr: bool, path: &[u8], msg: Translated| {
+        let line = if iserr { tr!("error: {}: {}", msg, b(path)) } else { tr!("repair: {}: {}", msg, b(path)) };
+        eprintf!("{}\n", line);
         rc |= i32::from(iserr);
     };
     let use_relative_paths = settings.use_relative_paths.get();

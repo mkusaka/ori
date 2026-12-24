@@ -109,11 +109,8 @@ impl SubmoduleUpdateClone<'_> {
         // Only mention uninitialized submodules when their
         // paths have been specified.
         if self.update_data.warn_if_uninitialized {
-            addf!(
-                *out,
-                "Submodule path '{}' not initialized\nMaybe you want to use 'update --init'?\n",
-                b(displaypath)
-            );
+            addf!(*out, "{}\n", tr!("Submodule path '{}' not initialized", b(displaypath)));
+            addf!(*out, "{}\n", tr!("Maybe you want to use 'update --init'?"));
         }
     }
 
@@ -125,7 +122,7 @@ impl SubmoduleUpdateClone<'_> {
         let displaypath = get_submodule_displaypath(ce.name(), ud.prefix, ud.super_prefix.as_deref());
 
         if ce.stage() != 0 {
-            addf!(*out, "Skipping unmerged submodule {}\n", b(&displaypath));
+            addf!(*out, "{}\n", tr!("Skipping unmerged submodule {}", b(&displaypath)));
             return false;
         }
 
@@ -138,7 +135,7 @@ impl SubmoduleUpdateClone<'_> {
         let update_type = submodule_config_string(repo, &sub.name, "update")
             .map_or_else(|| sub.update_strategy.clone(), |value| parse_submodule_update_strategy(&value));
         if ud.update_default == SubmoduleUpdateStrategy::Unspecified && update_type == SubmoduleUpdateStrategy::None {
-            addf!(*out, "Skipping submodule '{}'\n", b(&displaypath));
+            addf!(*out, "{}\n", tr!("Skipping submodule '{}'", b(&displaypath)));
             return false;
         }
 
@@ -241,12 +238,12 @@ impl ParallelTasks for SubmoduleUpdateClone<'_> {
         let mut unused = Vec::new();
         let err = out.unwrap_or(&mut unused);
         if let Some(ce) = self.list.get(*idx) {
-            addf!(*err, "Failed to clone '{}'. Retry scheduled\n", b(ce.name()));
+            addf!(*err, "{}\n", tr!("Failed to clone '{}'. Retry scheduled", b(ce.name())));
             self.failed_clones.push(ce.clone());
             return 0;
         }
         let ce = &self.failed_clones[*idx - self.list.len()];
-        addf!(*err, "Failed to clone '{}' a second time, aborting\n", b(ce.name()));
+        addf!(*err, "{}\n", tr!("Failed to clone '{}' a second time, aborting", b(ce.name())));
         self.quickstop = true;
         1
     }
@@ -358,12 +355,12 @@ impl SubmoduleUpdate<'_> {
 
         if !self.ud.quiet {
             match &self.update_strategy {
-                SubmoduleUpdateStrategy::Checkout => printf!("Submodule path '{}': checked out '{}'\n", path, oid),
-                SubmoduleUpdateStrategy::Rebase => printf!("Submodule path '{}': rebased into '{}'\n", path, oid),
+                SubmoduleUpdateStrategy::Checkout => printf!(_("Submodule path '{}': checked out '{}'\n"), path, oid),
+                SubmoduleUpdateStrategy::Rebase => printf!(_("Submodule path '{}': rebased into '{}'\n"), path, oid),
                 SubmoduleUpdateStrategy::Command(command) => {
-                    printf!("Submodule path '{}': '{} {}'\n", path, b(command), oid);
+                    printf!(_("Submodule path '{}': '{} {}'\n"), path, b(command), oid);
                 }
-                _ => printf!("Submodule path '{}': merged in '{}'\n", path, oid),
+                _ => printf!(_("Submodule path '{}': merged in '{}'\n"), path, oid),
             }
         }
         0
@@ -380,9 +377,12 @@ impl SubmoduleUpdate<'_> {
                 && !ud.quiet
             {
                 eprintf!(
-                    "Unable to fetch in submodule path '{}'; trying to directly fetch {}:\n",
-                    b(&self.displaypath),
-                    self.oid
+                    "{}\n",
+                    tr!(
+                        "Unable to fetch in submodule path '{}'; trying to directly fetch {}:",
+                        b(&self.displaypath),
+                        self.oid
+                    )
                 );
             }
             // Now we tried the usual fetch, but `oid` may
@@ -508,7 +508,7 @@ fn update_submodule(ud: &UpdateData, ucd: &UpdateCloneData) -> Result<(), i32> {
 fn update_submodules(update_data: &UpdateData, list: Vec<CeRef>) -> i32 {
     let opts = RunProcessParallelOpts {
         tr2_category: Some("submodule"),
-        tr2_label: Some("parallel/update"),
+        tr2_label: Some(b"parallel/update"),
         processes: usize::try_from(update_data.max_jobs).unwrap_or(1),
         ungroup: false,
     };

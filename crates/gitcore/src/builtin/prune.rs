@@ -40,7 +40,7 @@ impl Prune {
 
     fn prune_tmp_file(&self, fullpath: &[u8]) {
         let Some(st) = lstat(fullpath) else {
-            error!("Could not stat '{}'", b(fullpath));
+            error!(raw "Could not stat '{}'", b(fullpath));
             return;
         };
         if !self.expired(st.st_mtime) {
@@ -65,7 +65,7 @@ impl Prune {
             return;
         }
         let mut progress =
-            self.show_progress.then(|| start_delayed_progress(self.revs.repo, "Checking connectivity", 0));
+            self.show_progress.then(|| start_delayed_progress(self.revs.repo, tr!("Checking connectivity"), 0));
         mark_reachable_objects(&mut self.revs, true, self.expire, progress.as_mut());
         if let Some(progress) = progress {
             progress.stop();
@@ -84,7 +84,7 @@ impl Prune {
         }
         let Some(st) = lstat(fullpath) else {
             // report errors, but do not stop pruning
-            error!("Could not stat '{}'", b(fullpath));
+            error!(raw "Could not stat '{}'", b(fullpath));
             return;
         };
         if !self.expired(st.st_mtime) {
@@ -145,7 +145,7 @@ pub fn cmd_prune(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: O
     }
 
     for name in &args {
-        let Some(oid) = repo_get_oid(repo, name) else { die!("unrecognized argument: {}", b(name)) };
+        let Some(oid) = repo_get_oid(repo, name) else { die!(raw "unrecognized argument: {}", b(name)) };
         revs.add_pending_object(Some(repo.parse_object_or_die(&oid, Some(name))), b"");
     }
 

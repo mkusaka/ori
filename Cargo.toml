@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/gitcore", "crates/githttp", "crates/ori"]
+members = ["crates/gitcore", "crates/githttp", "crates/gitmacros", "crates/ori"]
 
 [workspace.package]
 version = "2.98.0"
@@ -10,9 +10,12 @@ license = "GPL-2.0-only"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+# Set by the verifiers only; see docs/verification.md.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(verus_only)"] }
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
+iter_over_hash_type = "warn"
 too_many_arguments = "allow"
 collapsible_else_if = "allow"
 collapsible_if = "allow"

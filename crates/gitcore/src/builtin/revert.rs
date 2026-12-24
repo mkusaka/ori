@@ -257,7 +257,10 @@ fn run(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, action: ReplayAction) 
     opts.init_config();
     let res = run_sequencer(args, prefix, &mut opts);
     if res < 0 {
-        die!("{} failed", action.name());
+        if action == ReplayAction::Revert {
+            die!("revert failed");
+        }
+        die!("cherry-pick failed");
     }
     res
 }

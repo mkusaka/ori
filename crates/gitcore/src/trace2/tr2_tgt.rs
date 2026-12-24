@@ -31,7 +31,7 @@ pub trait Target: Sync {
     fn exit(&self, at: At, us_abs: u64, code: i32);
     fn signal(&self, us_abs: u64, signo: i32);
     fn atexit(&self, us_abs: u64, code: i32);
-    fn error(&self, at: At, fmt: &str, msg: &[u8]);
+    fn error(&self, at: At, fmt: &[u8], msg: &[u8]);
     fn command_path(&self, at: At, pathname: &[u8]);
     fn command_ancestry(&self, at: At, parent_names: &[Vec<u8>]);
     fn command_name(&self, at: At, name: &[u8], hierarchy: &[u8]);
@@ -52,7 +52,7 @@ pub trait Target: Sync {
         _at: At,
         _us_abs: u64,
         _category: Option<&str>,
-        _label: Option<&str>,
+        _label: Option<&[u8]>,
         _repo: Option<i32>,
         _msg: Option<&[u8]>,
     ) {
@@ -63,7 +63,7 @@ pub trait Target: Sync {
         _us_abs: u64,
         _us_region: u64,
         _category: Option<&str>,
-        _label: Option<&str>,
+        _label: Option<&[u8]>,
         _repo: Option<i32>,
         _msg: Option<&[u8]>,
     ) {

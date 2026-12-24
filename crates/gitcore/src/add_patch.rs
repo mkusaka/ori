@@ -10,6 +10,7 @@ use crate::cstdlib::strtoumax;
 use crate::diff::{ColorDiff, diff_get_color, want_color};
 use crate::editor::strbuf_edit_interactively;
 use crate::environment::comment_line_str;
+use crate::gettext::{Translated, gettext};
 use crate::object_name::repo_get_oid;
 use crate::pager::{setup_pager, wait_for_pager};
 use crate::pathspec::Pathspec;
@@ -22,7 +23,7 @@ use crate::sigchain;
 use crate::stdio::{flush_stdout, stdin, stdout};
 use crate::strbuf::{commented_addf, complete_line, getline, trim, trim_trailing_newline};
 use crate::terminal::read_key_without_echo;
-use crate::usage::b;
+use crate::usage::{B, b};
 use crate::wrapper::{getenv, setenv, unsetenv};
 use std::fmt;
 use std::rc::Rc;
@@ -77,6 +78,153 @@ pub enum AddPMode {
 /// Disallow "editing" hunks.
 pub const ADD_P_DISALLOW_EDIT: u32 = 1 << 0;
 
+/// The texts of a `struct patch_mode`.
+struct PatchTexts {
+    /// With the previous decision and the available commands.
+    prompt: fn(PromptMode, &str, B<'_>) -> Translated,
+    edit_hunk_hint: fn() -> Translated,
+    help_patch_text: fn() -> Translated,
+}
+
+#[derive(Clone, Copy)]
+enum PromptMode {
+    ModeChange,
+    Deletion,
+    Addition,
+    Hunk,
+}
+
+macro_rules! texts {
+    ($mode_change:literal, $deletion:literal, $addition:literal, $hunk:literal, $hint:literal, $help:literal) => {
+        PatchTexts {
+            prompt: |mode, decision, commands| match mode {
+                PromptMode::ModeChange => tr!($mode_change, decision, commands),
+                PromptMode::Deletion => tr!($deletion, decision, commands),
+                PromptMode::Addition => tr!($addition, decision, commands),
+                PromptMode::Hunk => tr!($hunk, decision, commands),
+            },
+            edit_hunk_hint: || tr!($hint),
+            help_patch_text: || tr!($help),
+        }
+    };
+}
+
+static STAGE: PatchTexts = texts!(
+    "Stage mode change{} [y,n,q,a,d{},?]? ",
+    "Stage deletion{} [y,n,q,a,d{},?]? ",
+    "Stage addition{} [y,n,q,a,d{},?]? ",
+    "Stage this hunk{} [y,n,q,a,d{},?]? ",
+    "If the patch applies cleanly, the edited hunk will immediately be marked for staging.",
+    "y - stage this hunk\n\
+         n - do not stage this hunk\n\
+         q - quit; do not stage this hunk or any of the remaining ones\n\
+         a - stage this hunk and all later hunks in the file\n\
+         d - do not stage this hunk or any of the later hunks in the file\n"
+);
+
+static STASH: PatchTexts = texts!(
+    "Stash mode change{} [y,n,q,a,d{},?]? ",
+    "Stash deletion{} [y,n,q,a,d{},?]? ",
+    "Stash addition{} [y,n,q,a,d{},?]? ",
+    "Stash this hunk{} [y,n,q,a,d{},?]? ",
+    "If the patch applies cleanly, the edited hunk will immediately be marked for stashing.",
+    "y - stash this hunk\n\
+         n - do not stash this hunk\n\
+         q - quit; do not stash this hunk or any of the remaining ones\n\
+         a - stash this hunk and all later hunks in the file\n\
+         d - do not stash this hunk or any of the later hunks in the file\n"
+);
+
+static UNSTAGE: PatchTexts = texts!(
+    "Unstage mode change{} [y,n,q,a,d{},?]? ",
+    "Unstage deletion{} [y,n,q,a,d{},?]? ",
+    "Unstage addition{} [y,n,q,a,d{},?]? ",
+    "Unstage this hunk{} [y,n,q,a,d{},?]? ",
+    "If the patch applies cleanly, the edited hunk will immediately be marked for unstaging.",
+    "y - unstage this hunk\n\
+         n - do not unstage this hunk\n\
+         q - quit; do not unstage this hunk or any of the remaining ones\n\
+         a - unstage this hunk and all later hunks in the file\n\
+         d - do not unstage this hunk or any of the later hunks in the file\n"
+);
+
+static APPLY_TO_INDEX: PatchTexts = texts!(
+    "Apply mode change to index{} [y,n,q,a,d{},?]? ",
+    "Apply deletion to index{} [y,n,q,a,d{},?]? ",
+    "Apply addition to index{} [y,n,q,a,d{},?]? ",
+    "Apply this hunk to index{} [y,n,q,a,d{},?]? ",
+    "If the patch applies cleanly, the edited hunk will immediately be marked for applying.",
+    "y - apply this hunk to index\n\
+         n - do not apply this hunk to index\n\
+         q - quit; do not apply this hunk or any of the remaining ones\n\
+         a - apply this hunk and all later hunks in the file\n\
+         d - do not apply this hunk or any of the later hunks in the file\n"
+);
+
+static DISCARD_FROM_WORKTREE: PatchTexts = texts!(
+    "Discard mode change from worktree{} [y,n,q,a,d{},?]? ",
+    "Discard deletion from worktree{} [y,n,q,a,d{},?]? ",
+    "Discard addition from worktree{} [y,n,q,a,d{},?]? ",
+    "Discard this hunk from worktree{} [y,n,q,a,d{},?]? ",
+    "If the patch applies cleanly, the edited hunk will immediately be marked for discarding.",
+    "y - discard this hunk from worktree\n\
+         n - do not discard this hunk from worktree\n\
+         q - quit; do not discard this hunk or any of the remaining ones\n\
+         a - discard this hunk and all later hunks in the file\n\
+         d - do not discard this hunk or any of the later hunks in the file\n"
+);
+
+static DISCARD_FROM_BOTH: PatchTexts = texts!(
+    "Discard mode change from index and worktree{} [y,n,q,a,d{},?]? ",
+    "Discard deletion from index and worktree{} [y,n,q,a,d{},?]? ",
+    "Discard addition from index and worktree{} [y,n,q,a,d{},?]? ",
+    "Discard this hunk from index and worktree{} [y,n,q,a,d{},?]? ",
+    "If the patch applies cleanly, the edited hunk will immediately be marked for discarding.",
+    "y - discard this hunk from index and worktree\n\
+         n - do not discard this hunk from index and worktree\n\
+         q - quit; do not discard this hunk or any of the remaining ones\n\
+         a - discard this hunk and all later hunks in the file\n\
+         d - do not discard this hunk or any of the later hunks in the file\n"
+);
+
+static APPLY_TO_BOTH: PatchTexts = texts!(
+    "Apply mode change to index and worktree{} [y,n,q,a,d{},?]? ",
+    "Apply deletion to index and worktree{} [y,n,q,a,d{},?]? ",
+    "Apply addition to index and worktree{} [y,n,q,a,d{},?]? ",
+    "Apply this hunk to index and worktree{} [y,n,q,a,d{},?]? ",
+    "If the patch applies cleanly, the edited hunk will immediately be marked for applying.",
+    "y - apply this hunk to index and worktree\n\
+         n - do not apply this hunk to index and worktree\n\
+         q - quit; do not apply this hunk or any of the remaining ones\n\
+         a - apply this hunk and all later hunks in the file\n\
+         d - do not apply this hunk or any of the later hunks in the file\n"
+);
+
+static APPLY_TO_WORKTREE: PatchTexts = texts!(
+    "Apply mode change to worktree{} [y,n,q,a,d{},?]? ",
+    "Apply deletion to worktree{} [y,n,q,a,d{},?]? ",
+    "Apply addition to worktree{} [y,n,q,a,d{},?]? ",
+    "Apply this hunk to worktree{} [y,n,q,a,d{},?]? ",
+    "If the patch applies cleanly, the edited hunk will immediately be marked for applying.",
+    "y - apply this hunk to worktree\n\
+         n - do not apply this hunk to worktree\n\
+         q - quit; do not apply this hunk or any of the remaining ones\n\
+         a - apply this hunk and all later hunks in the file\n\
+         d - do not apply this hunk or any of the later hunks in the file\n"
+);
+
+/// The prompts of `run_add_p_index()` have no place for the previous decision,
+/// which gets printed in place of the available commands.
+static STAGE_INDEX: PatchTexts = PatchTexts {
+    prompt: |mode, decision, _| match mode {
+        PromptMode::ModeChange => tr!("Stage mode change [y,n,q,a,d{},?]? ", decision),
+        PromptMode::Deletion => tr!("Stage deletion [y,n,q,a,d{},?]? ", decision),
+        PromptMode::Addition => tr!("Stage addition [y,n,q,a,d{},?]? ", decision),
+        PromptMode::Hunk => tr!("Stage this hunk [y,n,q,a,d{},?]? ", decision),
+    },
+    ..STAGE
+};
+
 struct PatchMode {
     diff_cmd: Vec<Vec<u8>>,
     apply_args: &'static [&'static str],
@@ -84,22 +232,11 @@ struct PatchMode {
     is_reverse: bool,
     index_only: bool,
     apply_for_checkout: bool,
-    /// What is done with a hunk, and where; the texts of upstream differ in
-    /// these only.
-    action: &'static str,
-    acting: &'static str,
-    place: &'static str,
-    /// The prompts of `run_add_p_index()` have no place for the previous
-    /// decision, which gets printed in place of the available commands.
-    prompt_lacks_commands: bool,
+    texts: &'static PatchTexts,
 }
 
 impl PatchMode {
-    fn new(
-        diff_cmd: &[&str],
-        apply_args: &'static [&'static str],
-        [action, acting, place]: [&'static str; 3],
-    ) -> PatchMode {
+    fn new(diff_cmd: &[&str], apply_args: &'static [&'static str], texts: &'static PatchTexts) -> PatchMode {
         PatchMode {
             diff_cmd: diff_cmd.iter().map(|arg| arg.as_bytes().to_vec()).collect(),
             apply_args,
@@ -107,64 +244,34 @@ impl PatchMode {
             is_reverse: apply_args.contains(&"-R"),
             index_only: false,
             apply_for_checkout: false,
-            action,
-            acting,
-            place,
-            prompt_lacks_commands: false,
+            texts,
         }
     }
 
     fn select(mode: AddPMode, revision: Option<&[u8]>) -> PatchMode {
-        const APPLY: [&str; 2] = ["apply", "applying"];
-        const DISCARD: [&str; 2] = ["discard", "discarding"];
-        let at = |[action, acting]: [&'static str; 2], place| [action, acting, place];
         match (mode, revision) {
-            (AddPMode::Add, _) => PatchMode::new(&["diff-files"], &["--cached"], ["stage", "staging", ""]),
-            (AddPMode::Stash, _) => PatchMode::new(&["diff-index", "HEAD"], &["--cached"], ["stash", "stashing", ""]),
+            (AddPMode::Add, _) => PatchMode::new(&["diff-files"], &["--cached"], &STAGE),
+            (AddPMode::Stash, _) => PatchMode::new(&["diff-index", "HEAD"], &["--cached"], &STASH),
             (AddPMode::Reset, None | Some(b"HEAD")) => PatchMode {
                 index_only: true,
-                ..PatchMode::new(&["diff-index", "--cached"], &["-R", "--cached"], ["unstage", "unstaging", ""])
+                ..PatchMode::new(&["diff-index", "--cached"], &["-R", "--cached"], &UNSTAGE)
             },
             (AddPMode::Reset, _) => PatchMode {
                 index_only: true,
-                ..PatchMode::new(&["diff-index", "-R", "--cached"], &["--cached"], at(APPLY, " to index"))
+                ..PatchMode::new(&["diff-index", "-R", "--cached"], &["--cached"], &APPLY_TO_INDEX)
             },
             (AddPMode::Checkout | AddPMode::Worktree, None) => {
-                PatchMode::new(&["diff-files"], &["-R"], at(DISCARD, " from worktree"))
+                PatchMode::new(&["diff-files"], &["-R"], &DISCARD_FROM_WORKTREE)
             }
-            (AddPMode::Checkout, Some(b"HEAD")) => PatchMode {
-                apply_for_checkout: true,
-                ..PatchMode::new(&["diff-index"], &["-R"], at(DISCARD, " from index and worktree"))
-            },
-            (AddPMode::Checkout, _) => PatchMode {
-                apply_for_checkout: true,
-                ..PatchMode::new(&["diff-index", "-R"], &[], at(APPLY, " to index and worktree"))
-            },
-            (AddPMode::Worktree, Some(b"HEAD")) => {
-                PatchMode::new(&["diff-index"], &["-R"], at(DISCARD, " from worktree"))
+            (AddPMode::Checkout, Some(b"HEAD")) => {
+                PatchMode { apply_for_checkout: true, ..PatchMode::new(&["diff-index"], &["-R"], &DISCARD_FROM_BOTH) }
             }
-            (AddPMode::Worktree, _) => PatchMode::new(&["diff-index", "-R"], &[], at(APPLY, " to worktree")),
+            (AddPMode::Checkout, _) => {
+                PatchMode { apply_for_checkout: true, ..PatchMode::new(&["diff-index", "-R"], &[], &APPLY_TO_BOTH) }
+            }
+            (AddPMode::Worktree, Some(b"HEAD")) => PatchMode::new(&["diff-index"], &["-R"], &DISCARD_FROM_WORKTREE),
+            (AddPMode::Worktree, _) => PatchMode::new(&["diff-index", "-R"], &[], &APPLY_TO_WORKTREE),
         }
-    }
-
-    fn prompt(&self, what: &str, decision: &str, commands: &[u8]) -> Vec<u8> {
-        let PatchMode { action, place, .. } = self;
-        let action = format!("{}{}", action[..1].to_uppercase(), &action[1..]);
-        if self.prompt_lacks_commands {
-            return xstrfmt!("{} {} [y,n,q,a,d{},?]? ", action, what, decision);
-        }
-        xstrfmt!("{} {}{}{} [y,n,q,a,d{},?]? ", action, what, place, decision, b(commands))
-    }
-
-    fn help_patch_text(&self) -> String {
-        let PatchMode { action, place, .. } = self;
-        format!(
-            "y - {action} this hunk{place}\n\
-             n - do not {action} this hunk{place}\n\
-             q - quit; do not {action} this hunk or any of the remaining ones\n\
-             a - {action} this hunk and all later hunks in the file\n\
-             d - do not {action} this hunk or any of the later hunks in the file\n"
-        )
     }
 }
 
@@ -257,7 +364,7 @@ fn init_color(r: &'static Repository, use_color: GitColorbool, section_and_slot:
     if !want_color(use_color) {
         return Vec::new();
     }
-    let value = r.config_get_string_tmp(&format!("color.{section_and_slot}"));
+    let value = r.config_get_string_tmp(format!("color.{section_and_slot}"));
     value.and_then(|value| color_parse(&value)).unwrap_or_else(|| default.to_vec())
 }
 
@@ -482,6 +589,7 @@ P - print the current hunk using the pager
 > - go to the next file, roll over at the bottom
 < - go to the previous file, roll over at the top
 ? - print help
+HUNKS SUMMARY - Hunks: \x01, USE: \x01, SKIP: \x01
 ";
 
 impl AddPState {
@@ -1034,35 +1142,26 @@ impl AddPState {
     fn edit_hunk_manually(&mut self, hunk: &mut Hunk) -> i32 {
         let comment = comment_line_str();
         let mut buf = Vec::new();
-        commented_addf(&mut buf, &comment, format_args!("Manual hunk edit mode -- see bottom for a quick guide.\n"));
+        commented_addf(&mut buf, &comment, fmt!(_("Manual hunk edit mode -- see bottom for a quick guide.\n")));
         self.render_hunk(hunk, 0, false, &mut buf);
         let (removed, added) = if self.mode.is_reverse { ('+', '-') } else { ('-', '+') };
         commented_addf(
             &mut buf,
             &comment,
-            format_args!(
-                "---\nTo remove '{removed}' lines, make them ' ' lines (context).\n\
+            fmt!(
+                _("---\nTo remove '{removed}' lines, make them ' ' lines (context).\n\
                  To remove '{added}' lines, delete them.\n\
-                 Lines starting with {} will be removed.\n",
+                 Lines starting with {} will be removed.\n"),
                 b(&comment)
             ),
         );
+        commented_addf(&mut buf, &comment, format_args!("{}", (self.mode.texts.edit_hunk_hint)()));
         commented_addf(
             &mut buf,
             &comment,
-            format_args!(
-                "If the patch applies cleanly, the edited hunk will immediately be marked for {}.",
-                self.mode.acting
-            ),
-        );
-        commented_addf(
-            &mut buf,
-            &comment,
-            format_args!(
-                "If it does not apply cleanly, you will be given an opportunity to\n\
+            fmt!(_("If it does not apply cleanly, you will be given an opportunity to\n\
                  edit again.  If all lines of the hunk are removed, then the edit is\n\
-                 aborted and the hunk is left unchanged.\n"
-            ),
+                 aborted and the hunk is left unchanged.\n")),
         );
 
         if strbuf_edit_interactively(self.r, &mut buf, b"addp-hunk-edit.diff", &[]) < 0 {
@@ -1144,7 +1243,7 @@ impl AddPState {
     }
 
     /// Returns `None` at the end of the input.
-    fn prompt_yesno(&mut self, prompt: &str) -> Option<bool> {
+    fn prompt_yesno(&mut self, prompt: Translated) -> Option<bool> {
         loop {
             color_fprintf(&mut stdout(), &self.cfg.prompt_color, format_args!("{prompt}"));
             flush_stdout();
@@ -1187,7 +1286,7 @@ impl AddPState {
             file_diff.hunk[hunk_index] = backup;
 
             // The program will only accept [y/n] at this point.
-            let prompt = "Your edited hunk does not apply. Edit again (saying \"no\" discards!) [y/n]? ";
+            let prompt = tr!("Your edited hunk does not apply. Edit again (saying \"no\" discards!) [y/n]? ");
             if self.prompt_yesno(prompt) != Some(true) {
                 return false;
             }
@@ -1203,12 +1302,12 @@ impl AddPState {
             self.feed(&["apply", "--cached"], reverse, diff);
             self.feed(&["apply"], reverse, diff);
         } else if !applies_index {
-            self.err(format_args!("The selected hunks do not apply to the index!"));
-            if self.prompt_yesno("Apply them to the worktree anyway? ") == Some(true) {
+            self.err(fmt!(_("The selected hunks do not apply to the index!")));
+            if self.prompt_yesno(tr!("Apply them to the worktree anyway? ")) == Some(true) {
                 self.feed(&["apply"], reverse, diff);
                 return;
             }
-            self.err(format_args!("Nothing was applied.\n"));
+            self.err(fmt!(_("Nothing was applied.\n")));
         } else {
             // As a last resort, show the diff to the user
             stdout().write(diff);
@@ -1273,7 +1372,11 @@ impl AddPState {
         let nr = file_diff.hunk.len();
         while self.answer.is_empty() {
             i = self.display_hunks(file_diff, i);
-            printf!("{}", if i < nr { "go to which hunk (<ret> to see more)? " } else { "go to which hunk? " });
+            if i < nr {
+                printf!(_("go to which hunk (<ret> to see more)? "));
+            } else {
+                printf!(_("go to which hunk? "));
+            }
             flush_stdout();
             if !getline(&mut self.answer, &mut stdin()) {
                 break;
@@ -1285,37 +1388,37 @@ impl AddPState {
         let answer = c_str(&self.answer);
         let (response, len) = strtoumax(answer);
         if len == 0 || len != answer.len() {
-            self.err(format_args!("Invalid number: '{}'", b(answer)));
+            self.err(fmt!(_("Invalid number: '{}'"), b(answer)));
         } else if 0 < response && response <= nr as u64 {
             *hunk_index = response as usize - 1;
         } else {
-            self.err(format_args!("Sorry, only {} hunk{} available.", nr, if nr == 1 { "" } else { "s" }));
+            let msg = trn!(nr as u64, "Sorry, only {} hunk available.", "Sorry, only {} hunks available.", nr);
+            self.err(format_args!("{msg}"));
         }
     }
 
     fn print_help(&self, file_diff: &FileDiff, all_decided: bool, commands: &[u8]) {
         let help_color = &self.cfg.help_color;
-        color_fprintf(&mut stdout(), help_color, format_args!("{}", self.mode.help_patch_text()));
+        color_fprintf(&mut stdout(), help_color, format_args!("{}", (self.mode.texts.help_patch_text)()));
 
         // Show only those lines of the remainder that are
         // actually applicable with the current hunk.
-        for line in HELP_PATCH_REMAINDER.lines() {
-            if line.starts_with('?') || commands.contains(&line.as_bytes()[0]) {
-                color_fprintf_ln(&mut stdout(), help_color, format_args!("{line}"));
+        let remainder = gettext(HELP_PATCH_REMAINDER.as_bytes());
+        for line in remainder.split_inclusive(|&c| c == b'\n') {
+            if all_decided && line.starts_with(b"HUNKS SUMMARY") {
+                // The last line, with three numbers.
+                let count = |use_| file_diff.hunk.iter().filter(|hunk| hunk.use_ == use_).count();
+                let numbers = [file_diff.hunk.len(), count(HunkUse::Use), count(HunkUse::Skip)];
+                let mut summary = b(line).to_string().replace("%d", "\x01");
+                for number in numbers {
+                    summary = summary.replacen('\x01', &number.to_string(), 1);
+                }
+                color_fprintf_ln(&mut stdout(), help_color, format_args!("{summary}"));
             }
-        }
-        if all_decided {
-            let count = |use_| file_diff.hunk.iter().filter(|hunk| hunk.use_ == use_).count();
-            color_fprintf_ln(
-                &mut stdout(),
-                help_color,
-                format_args!(
-                    "HUNKS SUMMARY - Hunks: {}, USE: {}, SKIP: {}\n",
-                    file_diff.hunk.len(),
-                    count(HunkUse::Use),
-                    count(HunkUse::Skip)
-                ),
-            );
+            if line[0] == b'?' || commands.contains(&line[0]) {
+                let line = line.strip_suffix(b"\n").unwrap_or(line);
+                color_fprintf_ln(&mut stdout(), help_color, format_args!("{}", b(line)));
+            }
         }
     }
 
@@ -1410,26 +1513,26 @@ impl AddPState {
                 }
             }
             let what = if file_diff.deleted {
-                "deletion"
+                PromptMode::Deletion
             } else if file_diff.added {
-                "addition"
+                PromptMode::Addition
             } else if file_diff.mode_change && hunk_index == 0 {
-                "mode change"
+                PromptMode::ModeChange
             } else {
-                "this hunk"
+                PromptMode::Hunk
             };
 
             let decision = match hunk.use_ {
-                HunkUse::Undecided => "",
-                HunkUse::Use => " (was: y)",
-                HunkUse::Skip => " (was: n)",
+                HunkUse::Undecided => String::new(),
+                HunkUse::Use => tr!(" (was: y)").to_string(),
+                HunkUse::Skip => tr!(" (was: n)").to_string(),
             };
             printf!(
                 "{}({}/{}) {}{}",
                 b(&self.cfg.prompt_color),
                 hunk_index + 1,
                 nr.max(1),
-                b(&self.mode.prompt(what, decision, &buf)),
+                (self.mode.texts.prompt)(what, &decision, b(&buf)),
                 b(self.cfg.reset_color_interactive)
             );
             flush_stdout();
@@ -1443,7 +1546,7 @@ impl AddPState {
 
             // 'g' takes a hunk number and '/' takes a regexp
             if self.answer.len() != 1 && ch != b'g' && ch != b'/' {
-                self.err(format_args!("Only one letter is expected, got '{}'", b(c_str(&self.answer))));
+                self.err(fmt!(_("Only one letter is expected, got '{}'"), b(c_str(&self.answer))));
                 continue;
             }
             let after_decision = undecided_next.unwrap_or(nr);
@@ -1471,29 +1574,29 @@ impl AddPState {
                         patch_update_resp = inc_mod(patch_update_resp, file_diff_nr);
                         break;
                     }
-                    self.err(format_args!("No next file"));
+                    self.err(fmt!(_("No next file")));
                 }
                 (_, b'<') if !auto_advance => {
                     if allow_goto_file {
                         patch_update_resp = dec_mod(patch_update_resp, file_diff_nr);
                         break;
                     }
-                    self.err(format_args!("No previous file"));
+                    self.err(fmt!(_("No previous file")));
                 }
                 (_, b'K') if allow_goto => hunk_index = dec_mod(hunk_index, nr),
                 (_, b'J') if allow_goto => hunk_index += 1,
-                (_, b'K' | b'J') => self.err(format_args!("No other hunk")),
+                (_, b'K' | b'J') => self.err(fmt!(_("No other hunk"))),
                 (_, b'k' | b'j') => match if answer == b'k' { undecided_previous } else { undecided_next } {
                     Some(i) => hunk_index = i,
-                    None => self.err(format_args!("No other undecided hunk")),
+                    None => self.err(fmt!(_("No other undecided hunk"))),
                 },
                 (_, b'g') if allow_goto => self.goto_hunk(file_diff, &mut hunk_index),
-                (_, b'g') => self.err(format_args!("No other hunks to goto")),
+                (_, b'g') => self.err(fmt!(_("No other hunks to goto"))),
                 (_, b'/') if allow_goto => {
                     self.answer.remove(0);
                     trim_trailing_newline(&mut self.answer);
                     if self.answer.is_empty() {
-                        printf!("search for regex? ");
+                        printf!(_("search for regex? "));
                         flush_stdout();
                         if !getline(&mut self.answer, &mut stdin()) {
                             break;
@@ -1507,7 +1610,7 @@ impl AddPState {
                     let regex = match Regex::new(pattern, REG_EXTENDED | REG_NEWLINE) {
                         Ok(regex) => regex,
                         Err(message) => {
-                            self.err(format_args!("Malformed search regexp {}: {}", b(pattern), message));
+                            self.err(fmt!(_("Malformed search regexp {}: {}"), b(pattern), message));
                             continue;
                         }
                     };
@@ -1521,36 +1624,36 @@ impl AddPState {
                         }
                         i = inc_mod(i, nr);
                         if i == hunk_index {
-                            self.err(format_args!("No hunk matches the given pattern"));
+                            self.err(fmt!(_("No hunk matches the given pattern")));
                             break;
                         }
                     }
                     hunk_index = i;
                 }
-                (_, b'/') => self.err(format_args!("No other hunks to search")),
+                (_, b'/') => self.err(fmt!(_("No other hunks to search"))),
                 (_, b's') if allow_split => {
                     self.split_hunk(file_diff, hunk_index);
                     color_fprintf_ln(
                         &mut stdout(),
                         &self.cfg.header_color,
-                        format_args!("Split into {} hunks.", hunk.splittable_into),
+                        fmt!(_("Split into {} hunks."), hunk.splittable_into),
                     );
                     rendered_hunk_index = None;
                 }
-                (_, b's') => self.err(format_args!("Sorry, cannot split this hunk")),
+                (_, b's') => self.err(fmt!(_("Sorry, cannot split this hunk"))),
                 (_, b'e') if allow_edit => {
                     if self.edit_hunk_loop(file_diff, hunk_index) {
                         file_diff.hunk[hunk_index].use_ = HunkUse::Use;
                         hunk_index = after_decision;
                     }
                 }
-                (_, b'e') => self.err(format_args!("Sorry, cannot edit this hunk")),
+                (_, b'e') => self.err(fmt!(_("Sorry, cannot edit this hunk"))),
                 (b'p', _) => {
                     rendered_hunk_index = None;
                     use_pager = answer == b'P';
                 }
                 (_, b'?') => self.print_help(file_diff, all_decided, &buf),
-                _ => self.err(format_args!("Unknown command '{}' (use '?' for help)", b(c_str(&self.answer)))),
+                _ => self.err(fmt!(_("Unknown command '{}' (use '?' for help)"), b(c_str(&self.answer)))),
             }
         }
 
@@ -1589,9 +1692,9 @@ impl AddPState {
         }
 
         if nr == 0 {
-            self.err(format_args!("No changes."));
+            self.err(fmt!(_("No changes.")));
         } else if binary_count == nr {
-            self.err(format_args!("Only binary files changed."));
+            self.err(fmt!(_("Only binary files changed.")));
         }
         0
     }
@@ -1665,11 +1768,7 @@ pub fn run_add_p_index(
     ps: &Pathspec,
     flags: u32,
 ) -> i32 {
-    let mode = PatchMode {
-        index_only: true,
-        prompt_lacks_commands: true,
-        ..PatchMode::new(&["diff-tree", "-r"], &["--cached"], ["stage", "staging", ""])
-    };
+    let mode = PatchMode { index_only: true, ..PatchMode::new(&["diff-tree", "-r"], &["--cached"], &STAGE_INDEX) };
     let mut s = AddPState {
         r,
         index,
@@ -1684,7 +1783,7 @@ pub fn run_add_p_index(
     };
 
     let Some(commit) = lookup_commit_reference_by_name(revision) else {
-        s.err(format_args!("Revision does not refer to a commit"));
+        s.err(fmt!(_("Revision does not refer to a commit")));
         return -1;
     };
     let parent = commit.parents().and_then(|parent| parent.item.get().tree_oid(r));

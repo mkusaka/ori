@@ -237,7 +237,7 @@ pub fn get_shallow_commits_by_rev_list(argv: Vec<Vec<u8>>, shallow_flag: u32, no
     setup_revisions(argv, &mut revs, None);
 
     if !revs.prepare_walk() {
-        die!("revision walk setup failed");
+        die!(raw "revision walk setup failed");
     }
     let mut not_shallow_list = Vec::new();
     traverse_commit_list(&mut revs, &mut not_shallow_list);
@@ -260,7 +260,7 @@ pub fn get_shallow_commits_by_rev_list(argv: Vec<Vec<u8>>, shallow_flag: u32, no
     let result = Cell::new(None);
     for c in not_shallow_list {
         if c.parse(r) != 0 {
-            die!("unable to parse commit {}", c.object.oid);
+            die!(raw "unable to parse commit {}", c.object.oid);
         }
         if list_iter(c.parents()).any(|parent| !parent.object.has(not_shallow_flag)) {
             c.object.set_flags(shallow_flag);
@@ -508,7 +508,7 @@ fn paint_down(ref_bitmap: &mut RefBitmap, nr_bits: usize, oid: &ObjectId, id: us
             continue;
         }
         if c.parse(r) != 0 {
-            die!("unable to parse commit {}", c.object.oid);
+            die!(raw "unable to parse commit {}", c.object.oid);
         }
         for p in list_iter(c.parents()).filter(|p| !p.object.has(SEEN)) {
             list_insert(p, &head);

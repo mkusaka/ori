@@ -51,7 +51,7 @@ use crate::refs::{ActionOnErr, REF_NO_DEREF, get_main_ref_store};
 use crate::repository::Repository;
 use crate::revision::{RevInfo, reset_revision_walk, setup_revisions};
 use crate::string_list::StringList;
-use crate::strmap::StrMap;
+use crate::strmap::{StrMap, StrSet};
 use crate::trace2;
 use crate::tree::{base_name_compare, lookup_tree, parse_tree_indirect};
 use crate::tree_walk::{TraverseInfo, TreeDesc, fill_tree_descriptor, make_traverse_path, traverse_trees};
@@ -94,7 +94,7 @@ pub struct MergeResult {
     /// This is a map of pathnames to a string_list. It contains various
     /// warning/conflict/notice messages (possibly multiple per path)
     /// that callers may want to use.
-    pub path_messages: Option<Rc<HashMap<Vec<u8>, StringList>>>,
+    pub path_messages: Option<Rc<StrMap<StringList>>>,
 
     /// Additional metadata used by [`merge_switch_to_result`] or future calls
     /// to `merge_incore_*`.  Includes data needed to update the index (if
@@ -304,7 +304,7 @@ struct RenameInfo {
     /// for subsequent commits, though we will have to do some extra
     /// checking to see whether such paths become relevant for rename
     /// detection when cherry-picking/rebasing subsequent commits.
-    cached_irrelevant: [HashSet<Vec<u8>>; 3],
+    cached_irrelevant: [StrSet; 3],
 
     /// optimization flag for "restarting" the merge
     ///
@@ -383,7 +383,7 @@ struct Internal {
     /// Note that for each path,
     /// it only stores the logical conflicts for which that path is the
     /// primary path; the path might be part of additional conflicts.
-    conflicts: Rc<HashMap<Vec<u8>, StringList>>,
+    conflicts: Rc<StrMap<StringList>>,
     /// What each of the messages in `conflicts` is about.
     logical_conflicts: HashMap<Vec<u8>, Vec<LogicalConflictInfo>>,
 
@@ -610,7 +610,7 @@ fn reinit_internal_opts(opti: &mut Internal) {
         {
             renames.cached_target_names[i].clear();
             renames.cached_pairs[i].partial_clear();
-            renames.cached_irrelevant[i].clear();
+            renames.cached_irrelevant[i].partial_clear();
             renames.dir_rename_count[i].partial_clear();
         }
         let deferred = &mut renames.deferred[i];
@@ -678,7 +678,7 @@ impl Merge<'_> {
             buf = header;
         }
         let info = LogicalConflictInfo { type_, paths: paths.iter().map(|p| p.to_vec()).collect() };
-        Rc::make_mut(&mut self.p.conflicts).entry(paths[0].to_vec()).or_default().append(buf);
+        Rc::make_mut(&mut self.p.conflicts).get_or_insert_with(paths[0], StringList::default).append(buf);
         self.p.logical_conflicts.entry(paths[0].to_vec()).or_default().push(info);
     }
 
@@ -1308,7 +1308,7 @@ fn find_first_merges(repo: &'static Repository, a: CommitRef, b: CommitRef) -> O
 
     // save all revisions from the above list that contain b
     if !revs.prepare_walk() {
-        die!("revision walk setup failed");
+        die!(raw "revision walk setup failed");
     }
     let mut merges = Vec::new();
     while let Some(commit) = revs.get_revision() {
@@ -1347,12 +1347,12 @@ impl Merge<'_> {
         let subrepo = Repository::submodule_init(self.repo, path, Some(&self.repo.hash_algo().null_oid()));
         let flag = match subrepo {
             None => {
-                let msg = xstrfmt!("Failed to merge submodule {} (not checked out)", b(path));
+                let msg = xstrfmt!(_("Failed to merge submodule {} (not checked out)"), b(path));
                 self.path_msg(ConflictSubmoduleNotInitialized, &[path], msg);
                 ConflictSubmoduleNotInitialized
             }
             Some(_) if o.is_null() => {
-                let msg = xstrfmt!("Failed to merge submodule {} (no merge base)", b(path));
+                let msg = xstrfmt!(_("Failed to merge submodule {} (no merge base)"), b(path));
                 self.path_msg(ConflictSubmoduleNullMergeBase, &[path], msg);
                 ConflictSubmoduleFailedToMerge
             }
@@ -1363,14 +1363,14 @@ impl Merge<'_> {
                         Some(Some(merged)) => return (1, merged.object.oid),
                         Some(None) => {}
                         None => {
-                            let msg = xstrfmt!("error: failed to merge submodule {} (repository corrupt)", b(path));
+                            let msg = xstrfmt!(_("error: failed to merge submodule {} (repository corrupt)"), b(path));
                             self.path_msg(ErrorSubmoduleCorrupt, &[path], msg);
                             return (-1, fallback);
                         }
                     }
                     ConflictSubmoduleFailedToMerge
                 } else {
-                    let msg = xstrfmt!("Failed to merge submodule {} (commits not present)", b(path));
+                    let msg = xstrfmt!(_("Failed to merge submodule {} (commits not present)"), b(path));
                     self.path_msg(ConflictSubmoduleHistoryNotAvailable, &[path], msg);
                     ConflictSubmoduleHistoryNotAvailable
                 }
@@ -1395,7 +1395,7 @@ impl Merge<'_> {
     ) -> Option<Option<CommitRef>> {
         // check whether both changes are forward
         if !repo_in_merge_bases(subrepo, commit_o, commit_a)? || !repo_in_merge_bases(subrepo, commit_o, commit_b)? {
-            let msg = xstrfmt!("Failed to merge submodule {} (commits don't follow merge-base)", b(path));
+            let msg = xstrfmt!(_("Failed to merge submodule {} (commits don't follow merge-base)"), b(path));
             self.path_msg(ConflictSubmoduleMayHaveRewinds, &[path], msg);
             return Some(None);
         }
@@ -1403,7 +1403,7 @@ impl Merge<'_> {
         // Case #1: a is contained in b or vice versa
         for (old, new) in [(commit_a, commit_b), (commit_b, commit_a)] {
             if repo_in_merge_bases(subrepo, old, new)? {
-                let msg = xstrfmt!("Note: Fast-forwarding submodule {} to {}", b(path), new.object.oid);
+                let msg = xstrfmt!(_("Note: Fast-forwarding submodule {} to {}"), b(path), new.object.oid);
                 self.path_msg(InfoSubmoduleFastForwarding, &[path], msg);
                 return Some(Some(new));
             }
@@ -1426,14 +1426,18 @@ impl Merge<'_> {
             format_commit(&mut sb, 4, subrepo, commit);
         }
         let (type_, msg) = match merges.len() {
-            0 => (ConflictSubmoduleFailedToMerge, xstrfmt!("Failed to merge submodule {}", b(path))),
+            0 => (ConflictSubmoduleFailedToMerge, xstrfmt!(_("Failed to merge submodule {}"), b(path))),
             1 => (
                 ConflictSubmoduleFailedToMergeButPossibleResolution,
-                xstrfmt!("Failed to merge submodule {}, but a possible merge resolution exists: {}", b(path), b(&sb)),
+                xstrfmt!(
+                    _("Failed to merge submodule {}, but a possible merge resolution exists: {}"),
+                    b(path),
+                    b(&sb)
+                ),
             ),
             _ => (
                 ConflictSubmoduleFailedToMergeButPossibleResolution,
-                xstrfmt!("Failed to merge submodule {}, but multiple possible merges exist:\n{}", b(path), b(&sb)),
+                xstrfmt!(_("Failed to merge submodule {}, but multiple possible merges exist:\n{}"), b(path), b(&sb)),
             ),
         };
         self.path_msg(type_, &[path], msg);
@@ -1585,7 +1589,7 @@ impl Merge<'_> {
             let failure = if merge_status == LlMergeResult::Error {
                 Some((
                     ErrorThreewayContentMergeFailed,
-                    xstrfmt!("error: failed to execute internal merge for {}", b(path)),
+                    xstrfmt!(_("error: failed to execute internal merge for {}"), b(path)),
                 ))
             } else if !record_object {
                 None
@@ -1593,14 +1597,14 @@ impl Merge<'_> {
                 result.oid = oid;
                 None
             } else {
-                Some((ErrorObjectWriteFailed, xstrfmt!("error: unable to add {} to database", b(path))))
+                Some((ErrorObjectWriteFailed, xstrfmt!(_("error: unable to add {} to database"), b(path))))
             };
             if let Some((type_, msg)) = failure {
                 self.path_msg(type_, &[&pathnames[0], &pathnames[1], &pathnames[2]], msg);
                 return None;
             }
             clean &= merge_status == LlMergeResult::Ok;
-            self.path_msg(InfoAutoMerging, &[path], xstrfmt!("Auto-merging {}", b(path)));
+            self.path_msg(InfoAutoMerging, &[path], xstrfmt!(_("Auto-merging {}"), b(path)));
         } else if s_isgitlink(a.mode) {
             let (status, oid) = self.merge_submodule(&pathnames[0], &base_oid, &a.oid, &z.oid);
             if status < 0 {
@@ -1736,8 +1740,8 @@ impl Merge<'_> {
             (
                 ConflictDirRenameFileInWay,
                 xstrfmt!(
-                    "CONFLICT (implicit dir rename): Existing file/dir at {} in the way of implicit directory \
-                     rename(s) putting the following path(s) there: {}.",
+                    _("CONFLICT (implicit dir rename): Existing file/dir at {} in the way of implicit directory \
+                     rename(s) putting the following path(s) there: {}."),
                     b(&new_path),
                     b(&collision_paths)
                 ),
@@ -1746,8 +1750,8 @@ impl Merge<'_> {
             (
                 ConflictDirRenameCollision,
                 xstrfmt!(
-                    "CONFLICT (implicit dir rename): Cannot map more than one path to {}; implicit directory \
-                     renames tried to put these paths there: {}",
+                    _("CONFLICT (implicit dir rename): Cannot map more than one path to {}; implicit directory \
+                     renames tried to put these paths there: {}"),
                     b(&new_path),
                     b(&collision_paths)
                 ),
@@ -1792,8 +1796,8 @@ impl Merge<'_> {
         }
         for source_dir in split {
             let msg = xstrfmt!(
-                "CONFLICT (directory rename split): Unclear where to rename {} to; it was renamed to multiple \
-                 other directories, with no destination getting a majority of the files.",
+                _("CONFLICT (directory rename split): Unclear where to rename {} to; it was renamed to multiple \
+                 other directories, with no destination getting a majority of the files."),
                 b(&source_dir)
             );
             self.path_msg(ConflictDirRenameSplit, &[&source_dir], msg);
@@ -1852,7 +1856,7 @@ impl Merge<'_> {
         // confusion; See testcases 9c and 9d of t6423.
         if dir_renames[side].contains(&new_dir) {
             let msg = xstrfmt!(
-                "WARNING: Avoiding applying {} -> {} rename to {}, because {} itself was renamed.",
+                _("WARNING: Avoiding applying {} -> {} rename to {}, because {} itself was renamed."),
                 b(old_dir),
                 b(&new_dir),
                 b(path),
@@ -1985,36 +1989,56 @@ impl Merge<'_> {
             self.p.paths.put(new_path, at);
         }
 
-        let what = if pair.status.get() == DIFF_STATUS_ADDED {
-            xstrfmt!("{} added in {}", b(&old_path), b(&branch_with_new_path))
-        } else {
-            xstrfmt!("{} renamed to {} in {},", b(&pair.one.path()), b(&old_path), b(&branch_with_new_path))
-        };
+        let added = pair.status.get() == DIFF_STATUS_ADDED;
+        let source = pair.one.path().to_vec();
+        let (source, old, new) = (b(&source), b(&old_path), b(new_path));
+        let (with_new_path, with_dir_rename) = (b(&branch_with_new_path), b(&branch_with_dir_rename));
         let (type_, msg) = if self.opt.detect_directory_renames == MergeDirectoryRenames::True {
             // Notify user of updated path
-            (
-                InfoDirRenameApplied,
-                xstrfmt!(
-                    "Path updated: {} inside a directory that was renamed in {}; moving it to {}.",
-                    b(&what),
-                    b(&branch_with_dir_rename),
-                    b(new_path)
-                ),
-            )
+            let msg = if added {
+                tr!(
+                    "Path updated: {} added in {} inside a directory that was renamed in {}; moving it to {}.",
+                    old,
+                    with_new_path,
+                    with_dir_rename,
+                    new
+                )
+            } else {
+                tr!(
+                    "Path updated: {} renamed to {} in {}, inside a directory that was renamed in {}; moving it to {}.",
+                    source,
+                    old,
+                    with_new_path,
+                    with_dir_rename,
+                    new
+                )
+            };
+            (InfoDirRenameApplied, msg.0)
         } else {
             // opt->detect_directory_renames has the value
             // MERGE_DIRECTORY_RENAMES_CONFLICT, so mark these as conflicts.
             self.ci(at).path_conflict = true;
-            (
-                ConflictDirRenameSuggested,
-                xstrfmt!(
-                    "CONFLICT (file location): {} inside a directory that was renamed in {}, suggesting it should \
-                     perhaps be moved to {}.",
-                    b(&what),
-                    b(&branch_with_dir_rename),
-                    b(new_path)
-                ),
-            )
+            let msg = if added {
+                tr!(
+                    "CONFLICT (file location): {} added in {} inside a directory that was renamed in {}, \
+                     suggesting it should perhaps be moved to {}.",
+                    old,
+                    with_new_path,
+                    with_dir_rename,
+                    new
+                )
+            } else {
+                tr!(
+                    "CONFLICT (file location): {} renamed to {} in {}, inside a directory that was renamed in {}, \
+                     suggesting it should perhaps be moved to {}.",
+                    source,
+                    old,
+                    with_new_path,
+                    with_dir_rename,
+                    new
+                )
+            };
+            (ConflictDirRenameSuggested, msg.0)
         };
         self.path_msg(type_, &[new_path, &old_path], msg);
 
@@ -2111,7 +2135,7 @@ impl Merge<'_> {
                     self.ci(at).path_conflict = true;
                 }
                 let msg = xstrfmt!(
-                    "CONFLICT (rename/rename): {} renamed to {} in {} and to {} in {}.",
+                    _("CONFLICT (rename/rename): {} renamed to {} in {} and to {} in {}."),
                     b(&pathnames[0]),
                     b(&pathnames[1]),
                     b(&self.opt.branch1),
@@ -2168,7 +2192,7 @@ impl Merge<'_> {
             let rename_delete = |merge: &mut Self| {
                 merge.ci(new_at).path_conflict = true;
                 let msg = xstrfmt!(
-                    "CONFLICT (rename/delete): {} renamed to {} in {}, but deleted in {}.",
+                    _("CONFLICT (rename/delete): {} renamed to {} in {}, but deleted in {}."),
                     b(&oldpath),
                     b(&newpath),
                     b(&merge.branch(target_index)),
@@ -2191,8 +2215,8 @@ impl Merge<'_> {
                 self.ci(new_at).stages[target_index] = merged;
                 if !clean {
                     let msg = xstrfmt!(
-                        "CONFLICT (rename involved in collision): rename of {} -> {} has content conflicts AND \
-                         collides with another path; this may result in nested conflict markers.",
+                        _("CONFLICT (rename involved in collision): rename of {} -> {} has content conflicts AND \
+                         collides with another path; this may result in nested conflict markers."),
                         b(&oldpath),
                         b(&newpath)
                     );
@@ -2470,7 +2494,7 @@ impl RenameInfo {
             self.relevant_sources[side].remove(path);
         }
         // Remove from relevant_sources all entries in cached_irrelevant[side]
-        for path in &self.cached_irrelevant[side] {
+        for path in self.cached_irrelevant[side].keys() {
             self.relevant_sources[side].remove(path);
         }
     }
@@ -2487,7 +2511,7 @@ impl RenameInfo {
             match self.relevant_sources[side].get(&old_path) {
                 Some(FileRenameRelevance::NoMore) => {
                     assert!(p.status.get() == DIFF_STATUS_DELETED);
-                    self.cached_irrelevant[side].insert(old_path.to_vec());
+                    self.cached_irrelevant[side].add(&old_path);
                     return;
                 }
                 None => return,
@@ -2588,8 +2612,8 @@ impl Merge<'_> {
     fn read_oid(&mut self, oid: &ObjectId, path: &[u8]) -> Option<Vec<u8>> {
         let (type_, msg) = match self.repo.objects().read_object(oid) {
             Some((ObjectType::Blob, buf)) => return Some(buf),
-            None => (ErrorObjectReadFailed, xstrfmt!("error: cannot read object {}", oid)),
-            Some(_) => (ErrorObjectNotABlob, xstrfmt!("error: object {} is not a blob", oid)),
+            None => (ErrorObjectReadFailed, xstrfmt!(_("error: cannot read object {}"), oid)),
+            Some(_) => (ErrorObjectNotABlob, xstrfmt!(_("error: object {} is not a blob"), oid)),
         };
         self.path_msg(type_, &[path], msg);
         None
@@ -2861,7 +2885,7 @@ impl Merge<'_> {
             at = self.add_info(new_info);
             self.p.paths.put(&path, at);
             let msg = xstrfmt!(
-                "CONFLICT (file/directory): directory in the way of {} from {}; moving it to {} instead.",
+                _("CONFLICT (file/directory): directory in the way of {} from {}; moving it to {} instead."),
                 b(&old_path),
                 b(&branch),
                 b(&path)
@@ -2905,15 +2929,22 @@ impl Merge<'_> {
                 let a_path = rename_a.then(|| self.unique_path(&path, &self.opt.branch1));
                 let b_path = rename_b.then(|| self.unique_path(&path, &self.opt.branch2));
 
-                let msg = xstrfmt!(
-                    "CONFLICT (distinct types): {} had different types on each side; renamed {} of them so each \
-                     can be recorded somewhere.",
-                    b(&path),
-                    if rename_a && rename_b { "both" } else { "one" }
-                );
+                let msg = if rename_a && rename_b {
+                    tr!(
+                        "CONFLICT (distinct types): {} had different types on each side; renamed both of them so \
+                         each can be recorded somewhere.",
+                        b(&path)
+                    )
+                } else {
+                    tr!(
+                        "CONFLICT (distinct types): {} had different types on each side; renamed one of them so \
+                         each can be recorded somewhere.",
+                        b(&path)
+                    )
+                };
                 let paths: Vec<&[u8]> =
                     [Some(&path), a_path.as_ref(), b_path.as_ref()].into_iter().flatten().map(|p| &p[..]).collect();
-                self.path_msg(ConflictDistinctModes, &paths, msg);
+                self.path_msg(ConflictDistinctModes, &paths, msg.0);
 
                 let mi = self.info(at);
                 mi.clean = false;
@@ -2983,13 +3014,13 @@ impl Merge<'_> {
             }
             if !clean_merge {
                 let reason = if s_isgitlink(merged.mode) {
-                    "submodule"
+                    tr!("submodule")
                 } else if filemask == 6 {
-                    "add/add"
+                    tr!("add/add")
                 } else {
-                    "content"
+                    tr!("content")
                 };
-                let msg = xstrfmt!("CONFLICT ({}): Merge conflict in {}", reason, b(&path));
+                let msg = xstrfmt!(_("CONFLICT ({}): Merge conflict in {}"), reason, b(&path));
                 self.path_msg(ConflictContents, &[&path], msg);
             }
         } else if matches!(ci.filemask, 3 | 5) {
@@ -3017,7 +3048,7 @@ impl Merge<'_> {
             } else {
                 let (modify_branch, delete_branch) = (self.branch(side), self.branch(3 - side));
                 let msg = xstrfmt!(
-                    "CONFLICT (modify/delete): {} deleted in {} and modified in {}.  Version {} of {} left in tree.",
+                    _("CONFLICT (modify/delete): {} deleted in {} and modified in {}.  Version {} of {} left in tree."),
                     b(&path),
                     b(&delete_branch),
                     b(&modify_branch),
@@ -3093,6 +3124,7 @@ impl Merge<'_> {
             return Some(*repo.hash_algo().empty_tree());
         }
 
+        // Preallocate plist to the desired size
         trace2::region_enter("merge", "plist grow", Some(repo));
         let mut plist: Vec<(Vec<u8>, usize)> = Vec::with_capacity(self.p.paths.len());
         trace2::region_leave("merge", "plist grow", Some(repo));
@@ -3293,8 +3325,8 @@ fn print_submodule_conflict_suggestion(csub: &[ConflictedSubmodule]) {
         }
         addf!(
             steps,
-            " - go to submodule ({}), and either merge commit {}\n   or update to an existing commit which has \
-             merged those changes\n",
+            _(" - go to submodule ({}), and either merge commit {}\n   or update to an existing commit which has \
+             merged those changes\n"),
             b(&item.path),
             item.abbrev.as_deref().unwrap_or_default()
         );
@@ -3330,7 +3362,8 @@ pub fn merge_display_update_messages(opt: &MergeOptions, detailed: bool, result:
     // Iterate over the items, printing them
     let mut out = Vec::new();
     for path in paths {
-        for (msg, info) in opti.conflicts[path].iter().zip(&opti.logical_conflicts[path]) {
+        let messages = opti.conflicts.get(path).into_iter().flat_map(StringList::iter);
+        for (msg, info) in messages.zip(&opti.logical_conflicts[path]) {
             // On failure, ignore regular conflict types
             if result.clean < 0 && !info.type_.is_error() {
                 continue;

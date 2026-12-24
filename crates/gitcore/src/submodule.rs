@@ -812,9 +812,9 @@ pub fn push_unpushed_submodules(
     // Actually push the submodules
     let mut ret = true;
     for path in needs_pushing.strings() {
-        eprintf!("Pushing submodule '{}'\n", b(path));
+        eprintf!(_("Pushing submodule '{}'\n"), b(path));
         if !push_submodule(path, remote, rs, push_options, dry_run) {
-            eprintf!("Unable to push submodule '{}'\n", b(path));
+            eprintf!(_("Unable to push submodule '{}'\n"), b(path));
             ret = false;
         }
     }
@@ -984,7 +984,7 @@ impl SubmoduleParallelFetch<'_> {
             match self.fetch_task_create(ce.name(), None) {
                 Ok(task) => {
                     if !self.quiet {
-                        addf!(*err, "Fetching submodule {}{}\n", b(self.prefix), b(ce.name()));
+                        addf!(*err, _("Fetching submodule {}{}\n"), b(self.prefix), b(ce.name()));
                     }
                     return Some(task);
                 }
@@ -995,7 +995,7 @@ impl SubmoduleParallelFetch<'_> {
                     let work_tree = self.r.work_tree().unwrap_or_default();
                     if !is_empty_dir(&[work_tree, b"/", ce.name(), b"/"].concat()) {
                         self.result = 1;
-                        addf!(*err, "Could not access submodule '{}'\n", b(ce.name()));
+                        addf!(*err, _("Could not access submodule '{}'\n"), b(ce.name()));
                     }
                 }
             }
@@ -1014,12 +1014,12 @@ impl SubmoduleParallelFetch<'_> {
             match self.fetch_task_create(&cs_data.path, Some(&cs_data.super_oid)) {
                 Err(NoTask::NotWanted) => {}
                 Err(NoTask::NoRepository) => {
-                    addf!(*err, "Could not access submodule '{}' at commit {}\n", b(&cs_data.path), abbrev());
+                    addf!(*err, _("Could not access submodule '{}' at commit {}\n"), b(&cs_data.path), abbrev());
                 }
                 Ok(mut task) => {
                     if !self.quiet {
                         let (prefix, path) = (b(self.prefix), b(task.sub.path()));
-                        addf!(*err, "Fetching submodule {}{} at commit {}\n", prefix, path, abbrev());
+                        addf!(*err, _("Fetching submodule {}{} at commit {}\n"), prefix, path, abbrev());
                     }
                     // NEEDSWORK: Submodules set/unset a value for
                     // core.worktree when they are populated/unpopulated by
@@ -1163,14 +1163,14 @@ pub fn fetch_submodules(r: &'static Repository, o: &FetchSubmodulesOpts<'_>) -> 
     };
     let opts = RunProcessParallelOpts {
         tr2_category: Some("submodule"),
-        tr2_label: Some("parallel/fetch"),
+        tr2_label: Some(b"parallel/fetch"),
         processes: o.max_parallel_jobs,
         ungroup: false,
     };
     run_processes_parallel(&opts, &mut spf);
 
     if !spf.submodules_with_errors.is_empty() {
-        eprintf!("Errors during submodule fetch:\n{}", b(&spf.submodules_with_errors));
+        eprintf!(_("Errors during submodule fetch:\n{}"), b(&spf.submodules_with_errors));
     }
     spf.result
 }
@@ -1548,7 +1548,7 @@ fn relocate_single_git_dir_into_superproject(path: &[u8], super_prefix: Option<&
     let real_new_git_dir = realpath(&new_gitdir);
 
     eprintf!(
-        "Migrating git directory of '{}{}' from\n'{}' to\n'{}'\n",
+        _("Migrating git directory of '{}{}' from\n'{}' to\n'{}'\n"),
         b(super_prefix.unwrap_or_default()),
         b(path),
         b(&real_old_git_dir),
@@ -1624,7 +1624,7 @@ pub fn get_superproject_working_tree(r: &'static Repository) -> Option<Vec<u8>> 
         // There is a superproject having this repo as a submodule.
         // The format is <mode> SP <hash> SP <stage> TAB <full name> \0,
         // We're only interested in the name after the tab.
-        let name = sb.split(|&c| c == b'\t').nth(1).unwrap_or_default();
+        let name = sb.splitn(2, |&c| c == b'\t').nth(1).unwrap_or_default();
         let super_sub = crate::cstdlib::c_str(name);
         let Some(super_wt) = target_wt.strip_suffix(super_sub) else {
             BUG!("returned path string doesn't match worktree?");

@@ -1,0 +1,13 @@
+git init -q
+git config gc.auto 0
+git config maintenance.auto false
+for i in 1 2 3; do echo $i >a; git add a; git commit -q -m $i; done
+git branch other
+# The messages of errors in events of trace2, with the formats of C.
+cat >../e <<'S'
+rm -f ../ev
+GIT_TRACE2_EVENT=$PWD/../ev git "$@"
+echo "status $?"
+grep '"event":"error"' ../ev | sed 's/.*"line":[0-9]*,//'
+rm -f ../ev
+S

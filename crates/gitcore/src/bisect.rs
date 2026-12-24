@@ -243,15 +243,16 @@ pub fn read_bisect_terms() -> (Vec<u8>, Vec<u8>) {
         }
         die_errno!("could not read file '{}'", b(&filename));
     };
-    let mut line = |which: &str| {
+    let mut line = || {
         let mut term = Vec::new();
-        if !getwholeline(&mut term, &mut fp, b'\n') {
-            die!("could not read {} term from file '{}'", which, b(&filename));
-        }
-        term.pop_if(|c| *c == b'\n');
-        term
+        getwholeline(&mut term, &mut fp, b'\n').then(|| {
+            term.pop_if(|c| *c == b'\n');
+            strbuf::until_nul(&term).to_vec()
+        })
     };
-    (line("bad"), line("good"))
+    let bad = line().unwrap_or_else(|| die!("could not read bad term from file '{}'", b(&filename)));
+    let good = line().unwrap_or_else(|| die!("could not read good term from file '{}'", b(&filename)));
+    (bad, good)
 }
 
 /// How a bisection step ended. The internal success codes are not errors:
@@ -317,8 +318,9 @@ fn read_bisect_paths(array: &mut Vec<Vec<u8>>) {
     let mut str = Vec::new();
     while getwholeline(&mut str, &mut fp, b'\n') {
         strbuf::trim(&mut str);
-        if !sq_dequote_to_vec(&str, array) {
-            die!("Badly quoted content in file '{}': {}", b(&filename), b(&str));
+        let str = strbuf::until_nul(&str);
+        if !sq_dequote_to_vec(str, array) {
+            die!("Badly quoted content in file '{}': {}", b(&filename), b(str));
         }
     }
 }
@@ -431,7 +433,7 @@ fn bisect_rev_setup(
 
 fn bisect_common(revs: &mut RevInfo) {
     if !revs.prepare_walk() {
-        die!("revision walk setup failed");
+        die!(raw "revision walk setup failed");
     }
     if revs.tree_objects {
         mark_edges_uninteresting(revs, &mut |_| (), false);
@@ -446,7 +448,7 @@ fn error_if_skipped_commits(tried: &[CommitRef], term_bad: &[u8], bad: Option<&O
     for oid in tried.iter().map(|commit| &commit.object.oid).chain(bad) {
         printf!("{}\n", oid);
     }
-    printf!("We cannot bisect more!\n");
+    printf!(_("We cannot bisect more!\n"));
     BISECT_ONLY_SKIPPED_LEFT
 }
 
@@ -494,21 +496,21 @@ fn handle_bad_merge_base(refs: &BisectRefs) -> i32 {
         let (bad_hex, good_hex) = (refs.bad_oid(), refs.good_hex());
         if term_bad == b"bad" && term_good == b"good" {
             eprintf!(
-                "The merge base {} is bad.\nThis means the bug has been fixed between {} and [{}].\n",
+                _("The merge base {} is bad.\nThis means the bug has been fixed between {} and [{}].\n"),
                 bad_hex,
                 bad_hex,
                 good_hex
             );
         } else if term_bad == b"new" && term_good == b"old" {
             eprintf!(
-                "The merge base {} is new.\nThe property has changed between {} and [{}].\n",
+                _("The merge base {} is new.\nThe property has changed between {} and [{}].\n"),
                 bad_hex,
                 bad_hex,
                 good_hex
             );
         } else {
             eprintf!(
-                "The merge base {} is '{}'.\nThis means the first '{}' commit is between {} and [{}].\n",
+                _("The merge base {} is '{}'.\nThis means the first '{}' commit is between {} and [{}].\n"),
                 bad_hex,
                 b(term_bad),
                 b(term_good),
@@ -520,9 +522,9 @@ fn handle_bad_merge_base(refs: &BisectRefs) -> i32 {
     }
 
     eprintf!(
-        "Some '{}' revs are not ancestors of the '{}' rev.\n\
+        _("Some '{}' revs are not ancestors of the '{}' rev.\n\
          git bisect cannot work properly in this case.\n\
-         Maybe you mistook '{}' and '{}' revs?\n",
+         Maybe you mistook '{}' and '{}' revs?\n"),
         b(term_good),
         b(term_bad),
         b(term_good),
@@ -566,7 +568,7 @@ fn check_merge_bases(refs: &mut BisectRefs, rev: &[CommitRef], no_checkout: bool
         } else if refs.skipped_revs.lookup(mb).is_some() {
             handle_skipped_merge_base(refs, mb);
         } else {
-            printf!("Bisecting: a merge base must be tested\n");
+            printf!(_("Bisecting: a merge base must be tested\n"));
             return match bisect_checkout(mb, no_checkout) {
                 // indicate early success
                 BISECT_OK => BISECT_INTERNAL_SUCCESS_MERGE_BASE,
@@ -697,11 +699,11 @@ impl BisectRefs {
             if res < 0 {
                 return res;
             }
-            printf!("{} was both '{}' and '{}'\n", self.bad_oid(), b(&self.term_good), b(&self.term_bad));
+            printf!(_("{} was both '{}' and '{}'\n"), self.bad_oid(), b(&self.term_good), b(&self.term_bad));
             return BISECT_FAILED;
         };
         if all == 0 {
-            eprintf!("No testable commit found.\nMaybe you started with bad path arguments?\n");
+            eprintf!(_("No testable commit found.\nMaybe you started with bad path arguments?\n"));
             return BISECT_NO_TESTABLE_COMMIT;
         }
 
@@ -718,8 +720,18 @@ impl BisectRefs {
 
         let nr = all - reaches - 1;
         let steps = estimate_bisect_steps(all);
-        let s = |n: i32| if n == 1 { "" } else { "s" };
-        printf!("Bisecting: {} revision{} left to test after this (roughly {} step{})\n", nr, s(nr), steps, s(steps));
+        let steps_msg = trn!(steps as u64, "(roughly {} step)", "(roughly {} steps)", steps);
+        // TRANSLATORS: the last argument is the "(roughly %d steps)" translation.
+        printf!(
+            "{}",
+            trn!(
+                nr as u64,
+                "Bisecting: {} revision left to test after this {}\n",
+                "Bisecting: {} revisions left to test after this {}\n",
+                nr,
+                steps_msg
+            )
+        );
         // Clean up objects used, as they will be reused.
         r.parsed_objects.clear_commit_marks(ALL_REV_FLAGS);
         bisect_checkout(bisect_rev, no_checkout)

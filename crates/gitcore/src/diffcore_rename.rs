@@ -409,7 +409,7 @@ impl Tables {
         let num_sources = self.src.len() as u64;
         let mut progress = options.show_rename_progress.then(|| {
             let total = destinations.len() as u64 * num_sources;
-            start_delayed_progress(self.repo, "Performing inexact rename detection", total)
+            start_delayed_progress(self.repo, tr!("Performing inexact rename detection"), total)
         });
 
         let mut mx = Vec::with_capacity(destinations.len() * NUM_CANDIDATE_PER_DST);

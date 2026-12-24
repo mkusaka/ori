@@ -13,8 +13,8 @@ use crate::odb::{
 };
 use crate::pack_objects::DfsState;
 use crate::packfile::{
-    OBJ_OFS_DELTA, OBJ_REF_DELTA, PackCursor, PackedGit, full_object_type, has_object_kept_pack,
-    unpack_object_header_buffer,
+    BadOfsDelta, OBJ_OFS_DELTA, OBJ_REF_DELTA, PackCursor, PackedGit, full_object_type, has_object_kept_pack,
+    parse_ofs_delta, unpack_object_header_buffer,
 };
 use crate::progress::start_progress;
 use crate::promisor_remote::{promisor_remote_get_direct, repo_has_promisor_remote};
@@ -515,24 +515,22 @@ impl Packer {
                 in_pack_type = ObjectType::OfsDelta;
                 self.to_pack.objects[e].in_pack_type = in_pack_type;
                 let buf = p.use_pack(&mut cursor, in_pack_offset + used as i64);
-                let mut used_0 = 1;
-                let mut c = buf[0];
-                let mut ofs = i64::from(c & 127);
-                while c & 128 != 0 {
-                    ofs += 1;
-                    if ofs & (!0 << 57) != 0 {
+                let mut used_0 = 0;
+                let ofs = parse_ofs_delta(in_pack_offset, || {
+                    used_0 += 1;
+                    buf[used_0 - 1]
+                });
+                let ofs = match ofs {
+                    Ok(ofs) => ofs,
+                    Err(BadOfsDelta::Overflow) => {
                         error!("delta base offset overflow in pack for {}", oid);
                         return false;
                     }
-                    c = buf[used_0];
-                    used_0 += 1;
-                    ofs = (ofs << 7) + i64::from(c & 127);
-                }
-                let ofs = in_pack_offset - ofs;
-                if ofs <= 0 || ofs >= in_pack_offset {
-                    error!("delta base offset out of bound for {}", oid);
-                    return false;
-                }
+                    Err(BadOfsDelta::OutOfBound) => {
+                        error!("delta base offset out of bound for {}", oid);
+                        return false;
+                    }
+                };
                 if reuse {
                     let Some(pos) = p.offset_to_pack_pos(ofs) else { return false };
                     base_ref = p.nth_packed_object_id(p.pack_pos_to_index(pos));
@@ -761,7 +759,7 @@ impl Packer {
     pub(super) fn get_object_details(&mut self) {
         let nr = self.to_pack.objects.len();
         if self.opt.progress != 0 {
-            self.progress.replace(Some(start_progress(self.r, "Counting objects", nr as u64)));
+            self.progress.replace(Some(start_progress(self.r, tr!("Counting objects"), nr as u64)));
         }
 
         // avoid filesystem trashing with loose objects

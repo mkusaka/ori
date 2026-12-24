@@ -6,6 +6,7 @@ use crate::cstdlib::strtoumax;
 use crate::diff::{DIFF_FORMAT_CALLBACK, DiffOptions, compute_diffstat, diff_flush, diffcore_std, want_color};
 use crate::diff_lib::{DIFF_INDEX_CACHED, do_diff_cache, run_diff_files, run_diff_index};
 use crate::dir::{DirStruct, EXC_CMDL, fill_directory};
+use crate::gettext::Translated;
 use crate::hash::ObjectId;
 use crate::lockfile::{LOCK_REPORT_ON_ERROR, LockFile};
 use crate::pathspec::{
@@ -232,7 +233,7 @@ impl<T> PrefixItemList<T> {
                 let range = self.parse_range(word).or_else(|| self.find_unique(word).map(|i| (i, Some(i + 1))));
                 let Some((from, to)) = range.filter(|&(from, to)| from < nr && !(singleton && to != Some(from + 1)))
                 else {
-                    color_eprintf_ln(&s.cfg.error_color, format_args!("Huh ({})?", b(word)));
+                    color_eprintf_ln(&s.cfg.error_color, fmt!(_("Huh ({})?"), b(word)));
                     break;
                 };
                 if singleton {
@@ -418,13 +419,13 @@ fn get_modified_files(r: &'static Repository, filter: Filter, ps: &Pathspec) -> 
 
 impl AddDel {
     /// `render_adddel()`
-    fn render(&self, no_changes: &str) -> String {
+    fn render(&self, no_changes: Translated) -> Vec<u8> {
         if self.binary {
-            "binary".to_owned()
+            tr!("binary").0
         } else if self.seen {
-            format!("+{}/-{}", self.add, self.del)
+            xstrfmt!("+{}/-{}", self.add, self.del)
         } else {
-            no_changes.to_owned()
+            no_changes.0
         }
     }
 }
@@ -447,11 +448,6 @@ fn run_status(s: &AddIState, ps: &Pathspec, opts: &FileOptions<'_>) -> i32 {
 fn lock_index(r: &'static Repository) -> Option<LockFile> {
     let mut lock = LockFile::new();
     (r.hold_locked_index(&mut lock, LOCK_REPORT_ON_ERROR) >= 0).then_some(lock)
-}
-
-/// Prints what happened to a number of paths.
-fn report(what: &str, count: usize) {
-    printf!("{} {} path{}\n", what, count, if count == 1 { "" } else { "s" });
 }
 
 fn run_update(s: &AddIState, ps: &Pathspec, opts: &FileOptions<'_>) -> i32 {
@@ -483,7 +479,7 @@ fn run_update(s: &AddIState, ps: &Pathspec, opts: &FileOptions<'_>) -> i32 {
     }
 
     if res == 0 {
-        report("updated", count);
+        printf!("{}", trn!(count as u64, "updated {} path\n", "updated {} paths\n", count));
     }
 
     printf!("\n");
@@ -496,7 +492,7 @@ fn revert_from_diff(index: &IndexState, options: &DiffOptions) {
         let path = one.path.borrow();
         if one.mode.get() == 0 || one.oid.get().is_null() {
             index.remove_file(&path);
-            printf!("note: {} is untracked now.\n", b(&**path));
+            printf!(_("note: {} is untracked now.\n"), b(&**path));
         } else {
             let Some(ce) = index.make_entry(one.mode.get(), &one.oid.get(), &path, 0, 0) else {
                 die!("make_cache_entry failed for path '{}'", b(&**path));
@@ -506,9 +502,7 @@ fn revert_from_diff(index: &IndexState, options: &DiffOptions) {
     }
 }
 
-fn revert_selected(s: &AddIState, files: &Files, count: usize) -> i32 {
-    let r = s.r;
-    let head = resolve_head(r);
+fn revert_selected(r: &'static Repository, head: Option<ObjectId>, files: &Files, count: usize) -> i32 {
     let Some(mut index_lock) = lock_index(r) else { return -1 };
 
     let oid = match head {
@@ -539,18 +533,19 @@ fn revert_selected(s: &AddIState, files: &Files, count: usize) -> i32 {
     };
 
     if res == 0 {
-        report("reverted", count);
+        printf!("{}", trn!(count as u64, "reverted {} path\n", "reverted {} paths\n", count));
     }
     res
 }
 
 fn run_revert(s: &AddIState, ps: &Pathspec, opts: &FileOptions<'_>) -> i32 {
+    let head = resolve_head(s.r);
     let (mut files, ..) = get_modified_files(s.r, Filter::IndexOnly, ps);
     let mut res = 0;
     if !files.items.is_empty() {
         let count = files.list_and_choose(s, opts, "Revert", false).count();
         if count != 0 {
-            res = revert_selected(s, &files, count);
+            res = revert_selected(s.r, head, &files, count);
         }
     }
     printf!("\n");
@@ -577,7 +572,7 @@ fn add_selected(r: &'static Repository, files: &Files, count: usize) -> i32 {
     if !index.write_locked(&mut index_lock, COMMIT_LOCK) {
         return error!("could not write index");
     }
-    report("added", count);
+    printf!("{}", trn!(count as u64, "added {} path\n", "added {} paths\n", count));
     0
 }
 
@@ -585,7 +580,7 @@ fn run_add_untracked(s: &AddIState, ps: &Pathspec, opts: &FileOptions<'_>, only_
     let mut files = get_untracked_files(s.r, ps);
     let mut res = 0;
     if files.items.is_empty() {
-        printf!("No untracked files.\n");
+        printf!(_("No untracked files.\n"));
     } else {
         only_names.set(true);
         let count = files.list_and_choose(s, opts, "Add untracked", false).count();
@@ -608,16 +603,16 @@ fn run_patch(s: &AddIState, ps: &Pathspec, opts: &FileOptions<'_>) -> i32 {
         let unmerged = index.unmerged || worktree.unmerged;
         if unmerged {
             let name = b(&item.string);
-            color_eprintf_ln(&s.cfg.error_color, format_args!("ignoring unmerged: {name}"));
+            color_eprintf_ln(&s.cfg.error_color, fmt!(_("ignoring unmerged: {name}")));
         }
         !unmerged
     });
 
     if files.items.is_empty() {
         if binary_count != 0 {
-            eprintf!("Only binary files changed.\n");
+            eprintf!(_("Only binary files changed.\n"));
         } else {
-            eprintf!("No changes.\n");
+            eprintf!(_("No changes.\n"));
         }
         return 0;
     }
@@ -658,9 +653,9 @@ fn run_diff(s: &AddIState, ps: &Pathspec, opts: &FileOptions<'_>) -> i32 {
 }
 
 /// Prints lines in the color for help.
-fn print_help(s: &AddIState, lines: &[&str]) {
-    for line in lines {
-        color_fprintf_ln(&mut stdout(), &s.cfg.help_color, format_args!("{line}"));
+fn print_help(s: &AddIState, lines: &[(&str, Translated)]) {
+    for (item, help) in lines {
+        color_fprintf_ln(&mut stdout(), &s.cfg.help_color, format_args!("{item}{help}"));
     }
 }
 
@@ -668,12 +663,12 @@ fn run_help(s: &AddIState) -> i32 {
     print_help(
         s,
         &[
-            "status        - show paths with changes",
-            "update        - add working tree state to the staged set of changes",
-            "revert        - revert staged set of changes back to the HEAD version",
-            "patch         - pick hunks and update selectively",
-            "diff          - view diff between HEAD and index",
-            "add untracked - add contents of untracked files to the staged set of changes",
+            ("status        - ", tr!("show paths with changes")),
+            ("update        - ", tr!("add working tree state to the staged set of changes")),
+            ("revert        - ", tr!("revert staged set of changes back to the HEAD version")),
+            ("patch         - ", tr!("pick hunks and update selectively")),
+            ("diff          - ", tr!("view diff between HEAD and index")),
+            ("add untracked - ", tr!("add contents of untracked files to the staged set of changes")),
         ],
     );
     0
@@ -683,14 +678,14 @@ fn choose_prompt_help(s: &AddIState) {
     print_help(
         s,
         &[
-            "Prompt help:",
-            "1          - select a single item",
-            "3-5        - select a range of items",
-            "2-3,6-9    - select multiple ranges",
-            "foo        - select item based on unique prefix",
-            "-...       - unselect specified items",
-            "*          - choose all items",
-            "           - (empty) finish selecting",
+            ("", tr!("Prompt help:")),
+            ("1          - ", tr!("select a single item")),
+            ("3-5        - ", tr!("select a range of items")),
+            ("2-3,6-9    - ", tr!("select multiple ranges")),
+            ("foo        - ", tr!("select item based on unique prefix")),
+            ("-...       - ", tr!("unselect specified items")),
+            ("*          - ", tr!("choose all items")),
+            ("           - ", tr!("(empty) finish selecting")),
         ],
     );
 }
@@ -699,10 +694,10 @@ fn command_prompt_help(s: &AddIState) {
     print_help(
         s,
         &[
-            "Prompt help:",
-            "1          - select a numbered item",
-            "foo        - select item based on unique prefix",
-            "           - (empty) select nothing",
+            ("", tr!("Prompt help:")),
+            ("1          - ", tr!("select a numbered item")),
+            ("foo        - ", tr!("select item based on unique prefix")),
+            ("           - ", tr!("(empty) select nothing")),
         ],
     );
 }
@@ -760,13 +755,14 @@ pub fn run_add_i(r: &'static Repository, ps: &Pathspec, interactive_opts: &Inter
         printf!("{}{:2}: ", if selected { '*' } else { ' ' }, i + 1);
         if !only_names.get() {
             let FileItem { index, worktree } = &item.util;
-            printf!("{:>12} {:>12} ", index.render("unchanged"), worktree.render("nothing"));
+            let (index, worktree) = (index.render(tr!("unchanged")), worktree.render(tr!("nothing")));
+            printf!("{:>12} {:>12} ", b(&index), b(&worktree));
         }
         printf!("{}", b(&name));
     };
     let opts = ListAndChooseOptions {
         columns: 0,
-        header: Some(xstrfmt!("     {:>12} {:>12} {}", "staged", "unstaged", "path")),
+        header: Some(xstrfmt!("     {:>12} {:>12} {}", tr!("staged"), tr!("unstaged"), tr!("path"))),
         print_item: &print_file_item,
         singleton: false,
         print_help: choose_prompt_help,
@@ -795,7 +791,7 @@ pub fn run_add_i(r: &'static Repository, ps: &Pathspec, interactive_opts: &Inter
             Command::Diff => run_diff(&s, ps, &opts),
             Command::Help => run_help(&s),
             Command::Quit => {
-                printf!("Bye.\n");
+                printf!(_("Bye.\n"));
                 return 0;
             }
         };

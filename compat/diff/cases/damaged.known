@@ -1,0 +1,138 @@
+{
+ "~/up -C pack.git repack -q -adf --depth=0; o=$(~/up verify-pack -v pack.git/objects/pack/*.idx | grep $(~/up rev-parse HEAD~2:numbers) | awk '{ print $5 }'); chmod u+w pack.git/objects/pack/*; ~/poke pack.git/objects/pack/*.pack $((o + 20)) '\\377\\377'; git -C pack.git log --stat --format=%h GIT_DEFAULT_HASH=sha1": {
+  "differs": [
+   "status",
+   "stdout",
+   "stderr"
+  ],
+  "upstream status": 0,
+  "status": 128,
+  "stdout": "09b3640\n\n dir/6   | 45 +++++++++++++++++++++++++++++++++++++++++++++\n numbers |  2 +-\n 2 files changed, 46 insertions(+), 1 deletion(-)\n4bd837a\n\n",
+  "stderr": "error: inflate: data stream error (invalid bit length repeat)\nfatal: unable to read 0abded3f1bd73633e80f7c4d8b6a46dd298cfca7\n"
+ },
+ "~/up -C pack.git repack -q -adf --depth=0; o=$(~/up verify-pack -v pack.git/objects/pack/*.idx | grep $(~/up rev-parse HEAD~2:numbers) | awk '{ print $5 }'); chmod u+w pack.git/objects/pack/*; ~/poke pack.git/objects/pack/*.pack $((o + 20)) '\\377\\377'; cp -R .git/objects/?? pack.git/objects; git -C pack.git log --stat --format=%h GIT_DEFAULT_HASH=sha1": {
+  "differs": [
+   "stdout",
+   "stderr"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "09b3640\n\n dir/6   | 45 +++++++++++++++++++++++++++++++++++++++++++++\n numbers |  2 +-\n 2 files changed, 46 insertions(+), 1 deletion(-)\n4bd837a\n\n dir/5   | 46 ++++++++++++++++++++++++++++++++++++++++++++++\n numbers |  2 +-\n 2 files changed, 47 insertions(+), 1 deletion(-)\nc9022d0\n\n dir/4   | 47 +++++++++++++++++++++++++++++++++++++++++++++++\n numbers |  2 +-\n 2 files changed, 48 insertions(+), 1 deletion(-)\n5ac190c\n\n dir/3   | 48 ++++++++++++++++++++++++++++++++++++++++++++++++\n numbers |  2 +-\n 2 files changed, 49 insertions(+), 1 deletion(-)\n2e90ebb\n\n dir/2   | 49 +++++++++++++++++++++++++++++++++++++++++++++++++\n numbers |  2 +-\n 2 files changed, 50 insertions(+), 1 deletion(-)\n9c42156\n\n dir/1   |  50 +++++++++++\n numbers | 300 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++\n 2 files changed, 350 insertions(+)\n",
+  "stderr": "error: inflate: data stream error (invalid bit length repeat)\n"
+ },
+ "~/each pack.git/objects/pack/*.rev 'git -C pack.git cat-file --batch-all-objects \"--batch-check=%(objectname) %(objectsize:disk)\"' -- '\\377' 12 15 GIT_DEFAULT_HASH=sha1": {
+  "differs": [
+   "stdout",
+   "stderr"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "== 12\n-> 128\n== 15\n-> 128\n",
+  "stderr": "== 12\nfatal: offset beyond end of pack index for ./objects/pack/pack-980532f8d56fca99b706931f93678d1ae0dc3d0f.pack (truncated index?)\n== 15\nfatal: offset beyond end of pack index for ./objects/pack/pack-980532f8d56fca99b706931f93678d1ae0dc3d0f.pack (truncated index?)\n"
+ },
+ "~/each midx.git/objects/pack/multi-pack-index-*.bitmap 'git -C midx.git rev-list --use-bitmap-index --count --objects --all' -- '\\377' 7 GIT_DEFAULT_HASH=sha1": {
+  "differs": [
+   "stdout",
+   "stderr"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "== 7\n34\n-> 0\n",
+  "stderr": "== 7\nerror: corrupted bitmap index file, pseudo-merge table too short\nerror: corrupted bitmap index file, pseudo-merge table too short\n"
+ },
+ "printf garbage >.git/refs/heads/b; git refs migrate --ref-format=reftable 2>&1 | grep -q .; ~/up for-each-ref; rm -rf .git/ref_migration.* GIT_DEFAULT_HASH=sha1": {
+  "differs": [
+   "stdout",
+   "stderr",
+   "file repo/.git/HEAD",
+   "file repo/.git/config",
+   "file repo/.git/logs",
+   "file repo/.git/logs/HEAD",
+   "file repo/.git/logs/refs",
+   "file repo/.git/logs/refs/heads",
+   "file repo/.git/logs/refs/heads/main",
+   "file repo/.git/logs/refs/heads/side",
+   "file repo/.git/refs/heads",
+   "file repo/.git/refs/heads/b",
+   "file repo/.git/refs/heads/main",
+   "file repo/.git/refs/heads/side",
+   "file repo/.git/refs/tags",
+   "file repo/.git/refs/tags/v1",
+   "file repo/.git/reftable",
+   "file repo/.git/reftable/0x000000000001-0x00000000000d-X.ref",
+   "file repo/.git/reftable/tables.list"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "09b364028ed5e8c609173e148623fa451dc3f4f4 commit\trefs/heads/main\n4bd837a867131c8d0bd9cb3d533b6d48d58ca2ce commit\trefs/heads/side\n9acb4cd18dd58ebe6ed75065b9b9cabc04020154 tag\trefs/tags/v1\n",
+  "stderr": "warning: ignoring broken ref refs/heads/b\n"
+ },
+ "~/up -C pack.git repack -q -adf --depth=0; o=$(~/up verify-pack -v pack.git/objects/pack/*.idx | grep $(~/up rev-parse HEAD~2:numbers) | awk '{ print $5 }'); chmod u+w pack.git/objects/pack/*; ~/poke pack.git/objects/pack/*.pack $((o + 20)) '\\377\\377'; git -C pack.git log --stat --format=%h GIT_DEFAULT_HASH=sha256": {
+  "differs": [
+   "status",
+   "stdout",
+   "stderr"
+  ],
+  "upstream status": 0,
+  "status": 128,
+  "stdout": "426948c\n\n dir/6   | 45 +++++++++++++++++++++++++++++++++++++++++++++\n numbers |  2 +-\n 2 files changed, 46 insertions(+), 1 deletion(-)\ndf68abc\n\n",
+  "stderr": "error: inflate: data stream error (invalid bit length repeat)\nfatal: unable to read 3c463c2c672d62efcd27fa33b3203d342a34514c6d36bc1b31ed6eb3edb6e7b1\n"
+ },
+ "~/up -C pack.git repack -q -adf --depth=0; o=$(~/up verify-pack -v pack.git/objects/pack/*.idx | grep $(~/up rev-parse HEAD~2:numbers) | awk '{ print $5 }'); chmod u+w pack.git/objects/pack/*; ~/poke pack.git/objects/pack/*.pack $((o + 20)) '\\377\\377'; cp -R .git/objects/?? pack.git/objects; git -C pack.git log --stat --format=%h GIT_DEFAULT_HASH=sha256": {
+  "differs": [
+   "stdout",
+   "stderr"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "426948c\n\n dir/6   | 45 +++++++++++++++++++++++++++++++++++++++++++++\n numbers |  2 +-\n 2 files changed, 46 insertions(+), 1 deletion(-)\ndf68abc\n\n dir/5   | 46 ++++++++++++++++++++++++++++++++++++++++++++++\n numbers |  2 +-\n 2 files changed, 47 insertions(+), 1 deletion(-)\nc35dea9\n\n dir/4   | 47 +++++++++++++++++++++++++++++++++++++++++++++++\n numbers |  2 +-\n 2 files changed, 48 insertions(+), 1 deletion(-)\n3f039c6\n\n dir/3   | 48 ++++++++++++++++++++++++++++++++++++++++++++++++\n numbers |  2 +-\n 2 files changed, 49 insertions(+), 1 deletion(-)\n847d0bd\n\n dir/2   | 49 +++++++++++++++++++++++++++++++++++++++++++++++++\n numbers |  2 +-\n 2 files changed, 50 insertions(+), 1 deletion(-)\nda4f9a5\n\n dir/1   |  50 +++++++++++\n numbers | 300 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++\n 2 files changed, 350 insertions(+)\n",
+  "stderr": "error: inflate: data stream error (invalid bit length repeat)\n"
+ },
+ "~/each pack.git/objects/pack/*.rev 'git -C pack.git cat-file --batch-all-objects \"--batch-check=%(objectname) %(objectsize:disk)\"' -- '\\377' 12 15 GIT_DEFAULT_HASH=sha256": {
+  "differs": [
+   "stdout",
+   "stderr"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "== 12\n26394eecbb53c991c14f725b666df3ce2e5056232d206a9238a0f47291cf90ea 102\n32ce46716f74df1670f8bfb4f900ff6c4e694cfa00327fa97bdbd161fd4a8eb9 14\n3342efef765ffcbaa26c71d32e8dda812973915b609b386f0ca09b5533f7d82e 102\n342c3ef0413a149e3b61e2e0f7a671ddbce3ba0249993e62abf1b92bc734f742 102\n3579c7e7fa4565acca076a3db1a2ef4ec527523edce9e2e8d7a26c0fd45e9896 242\n3c463c2c672d62efcd27fa33b3203d342a34514c6d36bc1b31ed6eb3edb6e7b1 25\n3f039c66bdeb33e4f85c365583d4da3ffc31d6f135241e6804bd2c5b1984b86c 188\n-> 128\n== 15\n26394eecbb53c991c14f725b666df3ce2e5056232d206a9238a0f47291cf90ea 102\n32ce46716f74df1670f8bfb4f900ff6c4e694cfa00327fa97bdbd161fd4a8eb9 14\n3342efef765ffcbaa26c71d32e8dda812973915b609b386f0ca09b5533f7d82e 102\n342c3ef0413a149e3b61e2e0f7a671ddbce3ba0249993e62abf1b92bc734f742 102\n3579c7e7fa4565acca076a3db1a2ef4ec527523edce9e2e8d7a26c0fd45e9896 242\n3c463c2c672d62efcd27fa33b3203d342a34514c6d36bc1b31ed6eb3edb6e7b1 25\n3f039c66bdeb33e4f85c365583d4da3ffc31d6f135241e6804bd2c5b1984b86c 188\n-> 128\n",
+  "stderr": "== 12\nfatal: offset beyond end of pack index for ./objects/pack/pack-a70f943bd5bdf31f234db8e19a253842873184b7b9cc151b5cbe5ed9a006da05.pack (truncated index?)\n== 15\nfatal: offset beyond end of pack index for ./objects/pack/pack-a70f943bd5bdf31f234db8e19a253842873184b7b9cc151b5cbe5ed9a006da05.pack (truncated index?)\n"
+ },
+ "~/each midx.git/objects/pack/multi-pack-index-*.bitmap 'git -C midx.git rev-list --use-bitmap-index --count --objects --all' -- '\\377' 7 GIT_DEFAULT_HASH=sha256": {
+  "differs": [
+   "stdout",
+   "stderr"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "== 7\n34\n-> 0\n",
+  "stderr": "== 7\nerror: corrupted bitmap index file, pseudo-merge table too short\nerror: corrupted bitmap index file, pseudo-merge table too short\n"
+ },
+ "printf garbage >.git/refs/heads/b; git refs migrate --ref-format=reftable 2>&1 | grep -q .; ~/up for-each-ref; rm -rf .git/ref_migration.* GIT_DEFAULT_HASH=sha256": {
+  "differs": [
+   "stdout",
+   "stderr",
+   "file repo/.git/HEAD",
+   "file repo/.git/config",
+   "file repo/.git/logs",
+   "file repo/.git/logs/HEAD",
+   "file repo/.git/logs/refs",
+   "file repo/.git/logs/refs/heads",
+   "file repo/.git/logs/refs/heads/main",
+   "file repo/.git/logs/refs/heads/side",
+   "file repo/.git/refs/heads",
+   "file repo/.git/refs/heads/b",
+   "file repo/.git/refs/heads/main",
+   "file repo/.git/refs/heads/side",
+   "file repo/.git/refs/tags",
+   "file repo/.git/refs/tags/v1",
+   "file repo/.git/reftable",
+   "file repo/.git/reftable/0x000000000001-0x00000000000d-X.ref",
+   "file repo/.git/reftable/tables.list"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "426948c896e1839852f2d5878a261737cef2ca07810084b9a83d08a249c2d0f3 commit\trefs/heads/main\ndf68abc41d48db43aa3b5c2956155f978ad6b562ba521bb150d7bf7bf6a9ccd2 commit\trefs/heads/side\ned81d3beb10943d9842212bc5f8c81b1e93a6f663ff9054028bf2cfbb767bc12 tag\trefs/tags/v1\n",
+  "stderr": "warning: ignoring broken ref refs/heads/b\n"
+ }
+}

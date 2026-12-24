@@ -1,0 +1,840 @@
+#!/usr/bin/env python3
+"""Interrupts commands of ori and of upstream Git, and makes system calls fail.
+
+usage: run.py --all PREFIX --results DIR [--every N] [--seconds N] [--jobs N] [scenarios...]
+       run.py [--ori DIR] [--upstream DIR] [--jobs N] [--every N] [--faults LIST] [--formats LIST] [--hash ALGORITHM] [-v] [scenarios...]
+       run.py --controls
+       run.py --parallel [--seconds N]
+       run.py --children [--jobs N] [-v] [cases...]
+
+Every scenario is one command in a prepared repository. interpose.c numbers the
+steps of the command and its children: each creation, renaming, linking,
+truncation, writing, syncing and removal of a file in a directory "*.git".
+
+1. The steps of both implementations are compared, without random names and
+   without writes.
+2. For each step (or each N-th), the command runs again in a new copy and
+   - the process gets SIGKILL, SIGTERM or SIGINT instead of a change of the
+     directory (a step that creates, renames, links, truncates or removes), or
+   - the step fails: EIO, EACCES once, ENOSPC from then on.
+3. Then, judged with upstream's programs whoever ran the command:
+   - fsck finds no error, and no object that was reachable is missing;
+   - every reference has its old or its new value; the new one everywhere if
+     the command reported success;
+   - after removing the lock files, the command that follows works.
+   A violation counts unless upstream has the same one at the same step; how
+   many it shares is printed. Where both have the step, the exit status, the
+   names of the lock files and the other files that are left, and the status of
+   what follows must be equal, too. Messages and the content of files are not
+   compared here.
+
+--controls runs programs that make a known mistake, which must be found, and a
+correct one. --parallel runs writers at the same time: no successful commit may
+be lost, and nothing may fail for another reason than a lock or those of RACES,
+which upstream alone has as well.
+--children sends SIGTERM, SIGINT and SIGHUP while the command waits for a child
+(a hook, an editor, a pager, ssh, an HTTP server that does not answer), to the
+command alone or to its process group as a terminal does. The exit status,
+whether the command and the child go on, messages, files and references must be
+equal. If they are not, upstream runs again, up to five times in all, and one
+run must be equal; how often that was needed is printed.
+--all runs everything for the installation in PREFIX, with sha1 and sha256, files
+and reftable: the controls, SIGKILL at each step, the other faults at each N-th
+step (5), the signals to waiting commands, and parallel writers for N seconds
+(20). Names of scenarios restrict it to those.
+
+With --results, DIR/build.json has the SHA-256 of each program, of the harness
+and the options, and DIR/results.jsonl one line for each case, with the SHA-256
+of both "git". The programs are copied first, and the copies are hashed and run,
+so that a new installation cannot change a run. A directory with results of
+other programs, another harness or other options is refused; with the same ones,
+the parts that are complete are skipped.
+"""
+import argparse, collections, concurrent.futures as cf, hashlib, json, os, pty, re, shutil, signal, socket, struct, subprocess, sys, tempfile, time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WORK = Path(os.environ.get("ORI_WORK", HERE.parents[1] / ".work"))
+ENV = {
+    "LC_ALL": "C", "TZ": "UTC", "GIT_CONFIG_NOSYSTEM": "1", "GIT_PAGER": "cat", "GIT_EDITOR": ":",
+    "GIT_AUTHOR_NAME": "A U Thor", "GIT_AUTHOR_EMAIL": "author@example.com", "GIT_AUTHOR_DATE": "1700000000 +0000",
+    "GIT_COMMITTER_NAME": "C O Mitter", "GIT_COMMITTER_EMAIL": "committer@example.com",
+    "GIT_COMMITTER_DATE": "1700000000 +0000", "GIT_TEMPLATE_DIR": "",
+}
+DIRECTORY = {"create", "truncate", "append", "rename", "link", "clone", "symlink", "unlink", "mkdir", "rmdir"}
+FAULTS = {
+    "KILL": (signal.SIGKILL, 0, DIRECTORY), "TERM": (signal.SIGTERM, 0, DIRECTORY), "INT": (signal.SIGINT, 0, DIRECTORY),
+    "EIO": (-5, 0, None), "EACCES": (-13, 0, DIRECTORY), "ENOSPC": (-28, 1, {"create", "write", "mkdir", "append", "truncate"}),
+}
+# One thread, nothing in the background: the steps have to have the same order each time.
+CONFIG = """
+for r in "$PWD" "$@"; do
+	git -C "$r" config pack.threads 1; git -C "$r" config index.threads 1; git -C "$r" config checkout.workers 1
+	git -C "$r" config gc.autoDetach false; git -C "$r" config maintenance.autoDetach false
+done
+"""
+BASE = """
+git init -q -b main . && rm -rf .git/hooks
+mkdir d; for i in 1 2 3 4 5 6; do echo $i >f$i; echo $i >d/f$i; done; git add . && git commit -q -m one
+echo two >>f1; git commit -q -a -m two
+git checkout -q -b side HEAD~1; echo side >>f2; git commit -q -a -m side; echo more >new; git add new; git commit -q -m side2
+git checkout -q main; git tag -a -m tag v1; git branch gone; echo work >>f3
+"""
+OTHER = BASE + """
+git clone -q --bare . other.git; git remote add origin "$PWD/other.git"; git fetch -q
+git clone -q other.git w; (cd w && echo o >o && git add o && git commit -q -m o && git tag o1 && git push -q origin main o1 && git push -q origin :gone); rm -rf w
+"""
+# name: setup, command, further repositories
+SCENARIOS = {
+    "add": (BASE, "add f3 .", ()),
+    "commit": (BASE, "commit -q -a -m three", ()),
+    "merge": (BASE + "git commit -q -a -m three\n", "merge -q -m merged side", ()),
+    "fast-forward": (BASE + "git commit -q -a -m three; git checkout -q -b old main~2\n", "merge -q --ff-only main", ()),
+    "rebase": (BASE + "git commit -q -a -m three; git checkout -q side\n", "rebase -q main", ()),
+    "checkout": (BASE + "git commit -q -a -m three\n", "checkout -q side", ()),
+    "worktree": (BASE, "worktree add -q wt side", ()),
+    "pack-refs": (BASE, "pack-refs --all --prune", ()),
+    # Several tables, for the compaction of reftables.
+    "compact": (BASE + "export GIT_TEST_REFTABLE_AUTOCOMPACTION=false; for i in 1 2 3 4 5; do git branch c$i main~1; git tag t$i; done\n",
+                "pack-refs --all", ()),
+    "update-refs": (BASE, "update-ref --stdin", ()),
+    "delete-ref": (BASE + "git pack-refs --all\n", "branch -q -D gone", ()),
+    "repack": (BASE + "git repack -q -a -d; git commit -q -a -m three\n", "repack -q -a -d", ()),
+    "gc": (BASE + "git commit -q -a -m three\n", "gc -q", ()),
+    "fetch": (OTHER, "fetch -q --prune", ()),
+    "push": (OTHER + "git fetch -q; git rebase -q --autostash origin/main; git commit -q -a -m three\n",
+             "push -q origin main side:new v1 :o1", ("other.git",)),
+    "fsync": (BASE, "-c core.fsync=all commit -q -a -m three", ()),
+    "fsync-batch": (BASE + "for i in 1 2 3; do echo new $i >new$i; done\n", "-c core.fsync=all -c core.fsyncMethod=batch add .", ()),
+    "add-large": (BASE + "seq 1 3000 >large; seq 1 4000 >large2\n", "-c core.bigFileThreshold=1k add large large2", ()),
+    "compatible": (BASE.replace("mkdir d", "git config core.repositoryFormatVersion 1; git config extensions.compatObjectFormat $OTHER_HASH; mkdir d"), "add f3 .", ()),
+    "rename-branch": (BASE, "branch -m side topic/side", ()),
+    "copy-branch": (BASE, "branch -c side topic/side", ()),
+    "symbolic-ref": (BASE, "-c core.fsync=all symbolic-ref -m moved HEAD refs/heads/side", ()),
+    "reflog-expire": (BASE, "-c core.fsync=all reflog expire --expire=now --rewrite --updateref --all", ()),
+    "migrate-refs": (BASE + "case $GIT_DEFAULT_REF_FORMAT in files) t=reftable;; *) t=files;; esac; git config alias.go \"refs migrate --ref-format=$t\"\n", "go", ()),
+    "prune": (BASE + "echo lost | git hash-object -w --stdin; git repack -q -d\n", "prune --expire=now", ()),
+    "repack-cruft": (BASE + "git repack -q -a -d; echo lost | git hash-object -w --stdin; git commit -q -a -m three\n", "repack -q -d --cruft", ()),
+    "repack-midx": (BASE + "git repack -q -d; git commit -q -a -m three; git repack -q -d; git commit -q --allow-empty -m four\n",
+                    "repack -q -d --geometric=2 --write-midx --write-bitmap-index", ()),
+    "midx": (BASE + "git repack -q -d; git multi-pack-index write --bitmap; git commit -q -a -m three; git repack -q -d\n", "multi-pack-index write --bitmap", ()),
+    "midx-chain": (BASE + "git repack -q -d; git multi-pack-index write --bitmap; git commit -q -a -m three; git repack -q -d\n",
+                   "multi-pack-index write --incremental --bitmap", ()),
+    "midx-expire": (BASE + "git repack -q -d; git commit -q -a -m three; git repack -q -d; git multi-pack-index write; git multi-pack-index repack --batch-size=0\n",
+                    "multi-pack-index expire", ()),
+    "commit-graph": (BASE + "git commit-graph write --reachable\n", "commit-graph write --reachable", ()),
+    "commit-graph-chain": (BASE + "git commit-graph write --reachable; git commit -q -a -m three\n", "commit-graph write --reachable --split", ()),
+    "commit-graph-merge": (BASE + "git commit-graph write --reachable --split; git commit -q -a -m three\n",
+                           "commit-graph write --reachable --split=replace --expire-time=now", ()),
+    "server-info": (BASE + "git repack -q -a -d\n", "update-server-info --force", ()),
+    "index-pack": (BASE + "git init -q --bare new.git\n", "--git-dir=new.git fetch -q --keep . refs/heads/*:refs/heads/*", ("new.git",)),
+    "push-keep": (OTHER + "git -C other.git config receive.unpackLimit 1; git fetch -q; git rebase -q --autostash origin/main; git commit -q -a -m three\n",
+                  "push -q origin main", ("other.git",)),
+    "fetch-large": (OTHER + "git clone -q other.git w; (cd w && seq 1 3000 >large && git add large && git commit -q -m large && git push -q origin main); rm -rf w\n",
+                    "-c core.bigFileThreshold=1k -c core.fsyncMethod=batch fetch -q", ("other.git",)),
+    "hash-object": (BASE, "-c core.fsync=all -c core.fsyncMethod=batch hash-object -w f3", ()),
+    "fsync-object-files": (BASE + "git config core.createObject rename\n", "-c core.fsyncObjectFiles=true commit -q -a -m three", ()),
+    "symlink-ref": (BASE, "-c core.preferSymlinkRefs=true symbolic-ref -m moved HEAD refs/heads/side", ()),
+    # Empty directories are in the way of the new names.
+    "directories": (BASE + "mkdir -p .git/refs/heads/a/b .git/refs/heads/topic/x .git/logs/refs/heads/a/b .git/logs/refs/heads/topic/x 2>/dev/null || :\n", "update-ref --stdin", ()),
+    "rename-over-directories": (BASE + "mkdir -p .git/refs/heads/topic/x .git/logs/refs/heads/topic/x 2>/dev/null || :\n", "branch -m side topic", ()),
+    "delete-nested": (BASE + "git branch x/y/z; git pack-refs --all; git branch -f x/y/z main~1\n", "branch -q -D x/y/z", ()),
+    "prune-temporary": (BASE + "for r in .git/objects .git/objects/pack; do mkdir -p $r; echo x >$r/tmp_obj_x; done; mkdir .git/objects/tmp_objdir-x; echo x >.git/objects/tmp_objdir-x/y\n"
+                        "find .git/objects -name 'tmp*' -exec touch -t 200001010000 {} +\n", "prune", ()),
+    "stale-table": (BASE + "for t in .git/reftable/*.ref; do cp $t .git/reftable/0x0000000000ff-0x0000000000ff-01234567.ref; break; done 2>/dev/null || :\n", "pack-refs --all", ()),
+    "gc-garbage": (BASE + "git config gc.auto 1; git repack -q -d; for i in 1 2 3; do echo $i | git hash-object -w --stdin; done >/dev/null; "
+               "echo >.git/objects/pack/tmp_pack_x; echo >.git/objects/pack/pack-1.bitmap\n", "gc -q --prune=now", ()),
+    "repack-midx-chain": (BASE + "git repack -q -d; git multi-pack-index write --bitmap; git commit -q -a -m three\n",
+                          "repack -q -d --geometric=2 --write-midx=incremental --write-bitmap-index", ()),
+    "midx-unchain": (BASE + "git repack -q -d; git multi-pack-index write --incremental --bitmap; git commit -q -a -m three; git repack -q -d\n",
+                     "multi-pack-index write --bitmap", ()),
+    "remerge-diff": (BASE + "git commit -q -a -m three; git merge -q -s ours -m merged side\n", "log -p --remerge-diff --all", ()),
+    "clone": (BASE, "clone -q --shared --bare . new.git", ()),
+    "init": (BASE, "init -q --bare new.git", ()),
+}
+STDIN = {"update-refs": "create refs/heads/a main\nupdate refs/heads/side main\ndelete refs/heads/gone\ncreate refs/heads/b main\n",
+         "directories": "create refs/heads/a main\ncreate refs/heads/topic main\n"}
+HOOK = "mkdir -p .git/hooks; cp child .git/hooks/%s\n"
+SSH = "git config remote.origin.url host:$PWD/other.git\n"
+TOPIC = BASE + "git commit -q -a -m three; git checkout -q side\n"
+PUSH = SCENARIOS["push"][0]
+FILTER = "mkdir -p .git/info; echo 'f2 filter=x' >.git/info/attributes; git config filter.x.smudge ./child; git config filter.x.clean cat\n"
+PACK = {"GIT_TRACE2": "0"}
+# A child that waits: setup, command, environment. "./child" says that it runs.
+CHILDREN = {
+    "alias": (BASE, "-c alias.x=!./child x", {}),
+    "pager": (BASE, "-c core.pager=./child -c pager.log=true -p log", {"GIT_PAGER": "./child"}),
+    "filter": (BASE + FILTER, "checkout -q -f side", {}),
+    # Two files are filtered, as in the copy both look changed.
+    "filter-ignoring": (BASE + FILTER, "checkout -q -f side", {"IGNORE_SIGINT": "1"}),
+    "commit-pre-commit": (BASE + HOOK % "pre-commit", "commit -q -a -m three", {}),
+    "commit-editor": (BASE, "commit -q -a", {"GIT_EDITOR": "./child"}),
+    "commit-msg": (BASE + HOOK % "commit-msg", "commit -q -a -m three", {}),
+    "commit-transaction": (BASE + HOOK % "reference-transaction", "commit -q -a -m three", {}),
+    "commit-post-commit": (BASE + HOOK % "post-commit", "commit -q -a -m three", {}),
+    "commit-sign": (BASE, "-c gpg.program=./child commit -q -a -S -m three", {}),
+    "merge-editor": (BASE + "git commit -q -a -m three\n", "merge -q --edit side", {"GIT_EDITOR": "./child"}),
+    "rebase-exec": (TOPIC, "rebase -q -x ./child main", {}),
+    "rebase-sequence": (TOPIC, "rebase -q -i main", {"GIT_SEQUENCE_EDITOR": "./child"}),
+    "rebase-reword": (TOPIC, "rebase -q -i main", {"GIT_SEQUENCE_EDITOR": "sed -i.bak s/^pick/reword/", "GIT_EDITOR": "./child"}),
+    "rebase-pre-rebase": (TOPIC + HOOK % "pre-rebase", "rebase -q main", {}),
+    "rebase-pre-commit": (TOPIC + HOOK % "post-commit", "rebase -q main", {}),
+    "rebase-apply": (TOPIC + HOOK % "applypatch-msg", "rebase -q --apply main", {}),
+    "rebase-post-rewrite": (TOPIC + HOOK % "post-rewrite", "rebase -q main", {}),
+    "fetch-ssh": (OTHER + SSH, "fetch -q", {"GIT_SSH_COMMAND": "./child"}),
+    "fetch-pack": (OTHER, "fetch -q", PACK),
+    "fetch-http": (OTHER, "fetch -q http://HTTP/r main", {}),
+    "fetch-transaction": (OTHER + HOOK % "reference-transaction", "fetch -q", {}),
+    "push-ssh": (PUSH + SSH, "push -q origin main", {"GIT_SSH_COMMAND": "./child"}),
+    "push-pre-push": (PUSH + HOOK % "pre-push", "push -q origin main", {}),
+    "push-pre-receive": (PUSH + "mkdir -p other.git/hooks; cp child other.git/hooks/pre-receive\n", "push -q origin main", {}),
+    "push-http": (PUSH, "push -q http://HTTP/r main", {}),
+    "clone-ssh": (OTHER, "clone -q host:other.git new", {"GIT_SSH_COMMAND": "./child"}),
+    "clone-pack": (OTHER, "clone -q --no-local other.git new", PACK),
+    "clone-http": (OTHER, "clone -q http://HTTP/r new", {}),
+    "clone-checkout": (OTHER + "mkdir hooks; cp child hooks/post-checkout\n", "-c core.hooksPath=$PWD/hooks clone -q other.git new", {}),
+}
+# What fails with several writers: "command: status: message".
+LOCKED = re.compile(r"Unable to create '[^']*\.lock': File exists|unable to lock|cannot lock ref|data is locked|gc is already running")
+# Failures without a lock, seen in runs of upstream alone.
+RACES = re.compile(r"")
+RANDOM = [(re.compile(p), r) for p, r in (
+    (r"(ref_migration\.)\w{6}", r"\1X"),
+    (r"(tmp_(?:obj|pack|idx|rev|mtimes|bitmap|midx|objdir-[a-z-]+)[-_]|(?:bulk_fsync|bitmap-ref-tips|tmp_graph)_)\w{6}", r"\1X"),
+    (r"^(new\.git/t)\w{6}$", r"\1X"), (r"(info/(?:refs|packs)_)\w{6}$", r"\1X"), (r"(\.tmp-)\d+(-)", r"\1N\2"), (r"(0x[0-9a-f]{12}-0x[0-9a-f]{12}-)[0-9a-f]{8}", r"\1X"),
+    (r"(0x[0-9a-f]{12}-0x[0-9a-f]{12}-[^.]*)\.temp\.\w{6}", r"\1.temp.X"), (r"\.(ref|log)\.temp\.\w{6}", r".\1.temp.X"),
+    (r"(\.git/(?:.*/)?[a-z-]*[._](?:tmp|temp)[._-]?)\w{6}$", r"\1X"))]
+
+
+def stable(path):
+    for pattern, by in RANDOM:
+        path = pattern.sub(by, path)
+    return path
+
+
+class Implementation:
+    """Its programs, set up so that the children that a shell starts are watched as well."""
+    def __init__(self, name, prefix, exec_path, tmp, library):
+        self.name, self.library = name, library
+        self.dir = tmp / f"bin-{name}"
+        self.dir.mkdir()
+        wanted = {f.name: f for f in exec_path.iterdir() if f.is_file()} if name != "upstream" else {
+            program: prefix / program for program in ("git-remote-http", "git-sh-setup")}
+        wanted["git"] = prefix / "git"
+        copies, self.digests = {}, {}
+        for program, file in sorted(wanted.items()):
+            # Most names are links to one program.
+            info = file.stat()
+            first = copies.setdefault((info.st_dev, info.st_ino), program)
+            if first == program:
+                subprocess.run(["cp", "-c", file.resolve(), self.dir / program], check=True)
+                self.digests[program] = hashlib.sha256((self.dir / program).read_bytes()).hexdigest()
+            else:
+                os.link(self.dir / first, self.dir / program)
+                self.digests[program] = self.digests[first]
+        for program in ("git-receive-pack", "git-upload-pack"):
+            (self.dir / program).unlink(missing_ok=True)
+        for program in ("receive-pack", "upload-pack"):
+            wrapper = self.dir / f"git-{program}"
+            # The system's shell drops the variable of the library.
+            wrapper.write_text(f'#!/bin/sh\nDYLD_INSERT_LIBRARIES=$FAULT_LIBRARY exec "{self.dir}/git" {program} "$@"\n')
+            wrapper.chmod(0o755)
+
+    def env(self, home, extra=()):
+        return {**ENV, "PATH": f"{self.dir}:/usr/bin:/bin:/usr/sbin:/sbin", "GIT_EXEC_PATH": str(self.dir), "HOME": str(home),
+                "GIT_CONFIG_GLOBAL": "/dev/null", **dict(extra)}
+
+
+class Harness:
+    def __init__(self, args):
+        self.args = args
+        self.tmp = Path(tempfile.mkdtemp(prefix="ori-faults-")).resolve()
+        self.library, self.control = self.tmp / "interpose.dylib", self.tmp / "control"
+        subprocess.run(["cc", "-O1", "-Wall", "-dynamiclib", "-o", self.library, HERE / "interpose.c"], check=True)
+        subprocess.run(["cc", "-O1", "-Wall", "-o", self.control, HERE / "control.c"], check=True)
+        upstream, ori = Path(args.upstream), Path(args.ori)
+        self.upstream = Implementation("upstream", upstream, upstream, self.tmp, self.library)
+        self.ori = Implementation("ori", ori / "bin", ori / "libexec/git-core", self.tmp, self.library)
+        self.count, self.results, self.done = 0, None, set()
+        if args.results:
+            self.open_results(Path(args.results))
+
+    def open_results(self, directory):
+        build = {
+            "harness": {f: hashlib.sha256((HERE / f).read_bytes()).hexdigest() for f in ("run.py", "interpose.c", "control.c")},
+            "options": {k: v for k, v in vars(self.args).items() if k not in ("results", "ori", "upstream", "all", "jobs", "verbose")},
+        }
+        for impl in (self.upstream, self.ori):
+            version = subprocess.run(["git", "version", "--build-options"], env=impl.env(self.tmp), executable=impl.dir / "git", capture_output=True, text=True)
+            build[impl.name] = {"version": version.stdout, "programs": impl.digests}
+        directory.mkdir(parents=True, exist_ok=True)
+        file, results = directory / "build.json", directory / "results.jsonl"
+        if file.exists():
+            before = json.loads(file.read_text())
+            differing = [k for k in build if before.get(k) != build[k]]
+            if differing:
+                shutil.rmtree(self.tmp)
+                sys.exit(f"{directory} has the results of another run: other {', '.join(differing)}")
+        elif results.exists():
+            shutil.rmtree(self.tmp)
+            sys.exit(f"{results} exists without {file}")
+        else:
+            file.write_text(json.dumps(build, indent=1) + "\n")
+        if results.exists():
+            # What a run left that did not complete its last part is dropped.
+            lines, kept = results.read_text().splitlines(True), 0
+            for number, line in enumerate(lines, 1):
+                record = json.loads(line) if line.endswith("\n") else {}
+                if record.get("kind") == "part":
+                    self.done.add(record["part"])
+                    kept = number
+            results.write_text("".join(lines[:kept]))
+        self.results = open(results, "a")
+
+    def record(self, kind, **what):
+        if self.results:
+            binaries = {f"{i.name}_git": i.digests["git"] for i in (self.upstream, self.ori)}
+            self.results.write(json.dumps({"kind": kind, "hash": self.args.hash, **what, **binaries}) + "\n")
+            self.results.flush()
+
+    def all(self):
+        """Every part once; the number of findings of all."""
+        faults = ",".join(f for f in FAULTS if f != "KILL")
+        names = [n for n in self.args.scenarios or SCENARIOS if n in SCENARIOS]
+        cases = [n for n in self.args.scenarios or CHILDREN if n in CHILDREN]
+        parts = [("controls", "sha1", self.controls)]
+        every = self.args.every
+        for algorithm in ("sha1", "sha256"):
+            for name in names:
+                for formats in self.args.formats.split(","):
+                    parts.append((f"KILL {name} {formats}", algorithm, lambda n=name, f=formats: self.scenario(n, f, ["KILL"], 1)))
+                    parts.append((f"others {name} {formats}", algorithm, lambda n=name, f=formats: self.scenario(n, f, faults.split(","), every)))
+            for name in cases:
+                parts.append((f"children {name}", algorithm, lambda n=name: self.children([n])))
+            parts.append(("parallel", algorithm, self.parallel))
+        for number, (part, algorithm, run) in enumerate(parts, 1):
+            part = f"{algorithm} {part}"
+            if part in self.done:
+                continue
+            print(f"[{number}/{len(parts)}] {part}", flush=True)
+            self.args.hash = algorithm
+            self.record("part", part=part, findings=int(run()))
+        self.results.close()
+        records = [json.loads(line) for line in open(self.results.name)]
+        findings = {r["part"]: r["findings"] for r in records if r["kind"] == "part" and r["findings"]}
+        count = collections.Counter(r["kind"] for r in records)
+        print(f"{count['part']} of {len(parts)} parts: {count['fault']} faults, {count['signal']} signals to waiting commands, "
+              f"{count['parallel']} runs of parallel writers; {sum(findings.values())} findings {findings or ''}")
+        print(f"ori: {self.ori.digests['git']}")
+        return bool(findings) or count["part"] != len(parts)
+
+    def git(self, repo, *args, impl=None, **kw):
+        return subprocess.run(["git", *args], cwd=repo, env=(impl or self.upstream).env(repo.parent), stdin=kw.pop("stdin", subprocess.DEVNULL) if "input" not in kw else None,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", timeout=300, **kw)
+
+    def prepare(self, name, setup, formats, others):
+        """The repository before the command: always at the same path when it is used."""
+        self.count += 1
+        base = self.tmp / f"base-{self.count}-{name}"
+        base.mkdir()
+        script = "set -e\n" + setup + CONFIG
+        env = {**self.upstream.env(self.tmp), "GIT_DEFAULT_REF_FORMAT": formats, "GIT_DEFAULT_HASH": self.args.hash,
+               "OTHER_HASH": {"sha1": "sha256", "sha256": "sha1"}[self.args.hash]}
+        p = subprocess.run(["sh", "-c", script, "sh", *others], cwd=base, env=env, capture_output=True, text=True)
+        if p.returncode:
+            sys.exit(f"{name}: setup failed\n{p.stdout}{p.stderr}")
+        return base
+
+    def copy(self, base):
+        self.count += 1
+        top = self.tmp / f"case-{self.count}"
+        top.mkdir()
+        subprocess.run(["cp", "-Rpc", base, top / "repo"], check=True)
+        for file in [*(top / "repo").rglob("*.git/config"), top / "repo/.git/config"]:
+            text = file.read_text()
+            if str(base) in text:
+                file.write_text(text.replace(str(base), str(top / "repo")))
+        return top / "repo"
+
+    def run(self, repo, impl, command, stdin, target=0, action=0, sticky=0):
+        """Exit status, messages and the steps [(operation, path, path)]."""
+        top = repo.parent
+        state, log = top / "state", top / "log"
+        state.write_bytes(struct.pack("IIiI", 0, target, action, sticky))
+        log.write_bytes(b"")
+        env = impl.env(top, {"FAULT_STATE": state, "FAULT_LOG": log, "FAULT_ROOT": repo, "FAULT_LIBRARY": self.library,
+                             "DYLD_INSERT_LIBRARIES": self.library})
+        env = {k: str(v) for k, v in env.items()}
+        p = subprocess.Popen(command, cwd=repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             executable=str(impl.dir / "git") if command[0] == "git" else None, start_new_session=True)
+        try:
+            out, err = p.communicate(stdin.encode(), 180)
+            status = p.returncode
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            out, err = p.communicate()
+            status = "timeout"
+        steps = []
+        for line in log.read_text().splitlines():
+            number, _, op, *paths = line.split("\t")
+            steps.append((int(number), op, *(stable(os.path.relpath(p, repo)) if p else "" for p in paths)))
+        steps.sort()
+        return status, (out + err).decode(errors="replace").replace(str(repo), "."), [s[1:] for s in steps]
+
+    def refs(self, repo):
+        found = {}
+        for line in self.git(repo, "for-each-ref", "--format=%(refname) %(objectname) %(symref)").stdout.splitlines():
+            name, value = line.split(" ", 1)
+            found[name] = value.strip()
+        trees = self.git(repo, "worktree", "list", "--porcelain").stdout.split("\n\n")
+        for tree in filter(None, map(str.strip, trees)):
+            lines = tree.splitlines()
+            found["HEAD of " + os.path.relpath(lines[0].removeprefix("worktree "), repo)] = " ".join(
+                x for x in lines[1:] if not x.startswith("prunable"))
+        return found
+
+    def leftovers(self, repo):
+        files = []
+        for top, _, names in os.walk(repo):
+            rel = os.path.relpath(top, repo)
+            files += [stable(os.path.join(rel, n)) for n in names if ".git/" in rel + "/"]
+        return sorted(files)
+
+    def judge(self, repo, repos, old, new, extra, status):
+        """What is wrong with the state after an interruption."""
+        wrong = []
+        for name in repos:
+            path = repo / name
+            fsck = self.git(path, "fsck", "--full", "--no-dangling", "--no-progress")
+            if fsck.returncode:
+                lines = [re.sub(r"\b[0-9a-f]{40,64}\b", "OID", x) for x in (fsck.stdout + fsck.stderr).splitlines()]
+                wrong.append(f"{name}: fsck: {stable(lines[0]) if lines else fsck.returncode}".replace(str(repo), "."))
+            present = self.git(path, "cat-file", "--batch-check", input=old[name][1]).stdout
+            missing = [x for x in present.splitlines() if x.endswith(" missing")]
+            if missing:
+                wrong.append(f"{name}: {len(missing)} reachable objects lost")
+            now = self.refs(path)
+            for ref in sorted({*now, *old[name][0], *new[name]}):
+                value = now.get(ref)
+                if status == 0 and value != new[name].get(ref):
+                    wrong.append(f"{name}: success, but {ref} is {value}")
+                elif value not in (old[name][0].get(ref), new[name].get(ref)) and not (value and value.split()[0] in extra | {"HEAD"}):
+                    wrong.append(f"{name}: {ref} is {value}")
+        return wrong
+
+    def follow(self, repo, repos):
+        """The user removes the lock files and goes on."""
+        for lock in [*repo.rglob("*.lock")]:
+            if ".git/" in str(lock):
+                lock.unlink()
+        result = []
+        for args in (["status", "--porcelain"], ["commit", "-q", "--allow-empty", "-m", "next"], ["pack-refs", "--all"], ["repack", "-q", "-a", "-d"]):
+            for name in repos if args[0] in ("pack-refs", "repack") else ["."]:
+                result.append(f"{args[0]}={self.git(repo / name, *args).returncode}")
+        fsck = self.git(repo, "fsck", "--no-dangling", "--no-progress").returncode
+        return " ".join([*result, f"fsck={fsck}"])
+
+    def scenario(self, name, formats, faults=None, every=None):
+        setup, command, others = SCENARIOS[name]
+        command, stdin = ["git", *command.split()], STDIN.get(name, "")
+        return self.examine(f"{name}/{formats}", self.prepare(f"{name}-{formats}", setup, formats, others), command, stdin, [".", *others],
+                            [self.upstream, self.ori], faults, every)
+
+    def examine(self, title, base, command, stdin, repos, impls, faults=None, every=None):
+        faults, every = faults or self.args.faults.split(","), every or self.args.every
+        repo = self.copy(base)
+        old = {}
+        for r in repos:
+            listed = self.git(repo / r, "rev-list", "--objects", "--all", "HEAD").stdout
+            old[r] = self.refs(repo / r), "".join(line.split()[0] + "\n" for line in listed.splitlines())
+        shutil.rmtree(repo.parent)
+
+        traces, new, extra = {}, {}, {}
+        for impl in impls:
+            repo = self.copy(base)
+            status, text, steps = self.run(repo, impl, command, stdin)
+            if status:
+                print(f"{title}: {impl.name} fails without a fault: {status} {text}")
+                return 1
+            traces[impl] = steps
+            new[impl] = {r: self.refs(repo / r) for r in repos}
+            # Values on the way, such as the commits of a rebase.
+            log = self.git(repo, "log", "--all", "--reflog", "--format=%H").stdout
+            extra[impl] = {"HEAD", *log.split()}
+            shutil.rmtree(repo.parent)
+
+        findings = 0
+        # Writes by stdio cannot be seen, and their number does not matter.
+        order = {impl: [step for step in steps if step[0] != "write"] for impl, steps in traces.items()}
+        if len(impls) == 2 and order[impls[0]] != order[impls[1]]:
+            findings += 1
+            print(f"{title}: the steps differ")
+            self.record("order", title=title, **{i.name: order[i] for i in impls})
+            import difflib
+            for line in list(difflib.unified_diff(*([" ".join(s) for s in order[i]] for i in impls), "upstream", "ori", lineterm="", n=1))[2:]:
+                print(f"    {line}")
+
+        # The numbers of a step differ when the numbers of writes do, so what is
+        # selected are the same steps, not the same numbers.
+        work, selected = [], None
+        for impl in reversed(impls):
+            seen, steps = collections.Counter(), []
+            for number, step in enumerate(traces[impl], 1):
+                seen[step] += 1
+                steps.append((number, (*step, seen[step])))
+            selected = selected or {key for number, key in steps if number % every == 0}
+            before = ("",)
+            for number, key in steps:
+                # A signal between emptying and writing a file shows the empty one.
+                emptied = key[0] == "write" and before[:2] == ("truncate", key[1])
+                before = key
+                for fault in faults:
+                    ops = FAULTS[fault][2]
+                    if (ops is None or key[0] in ops or emptied) and key in selected:
+                        work.append((impl, number, key, fault))
+
+        def one(item):
+            impl, number, key, fault = item
+            action, sticky, _ = FAULTS[fault]
+            repo = self.copy(base)
+            try:
+                status, text, _ = self.run(repo, impl, command, stdin, number, action, sticky)
+                wrong = self.judge(repo, repos, old, new[impl], extra[impl], status)
+                left = self.leftovers(repo)
+                after = self.follow(repo, repos)
+                if status == "timeout":
+                    wrong.append("does not end")
+                return status, wrong, left, after, text
+            finally:
+                shutil.rmtree(repo.parent, ignore_errors=True)
+
+        results = collections.defaultdict(dict)
+        with cf.ThreadPoolExecutor(self.args.jobs) as pool:
+            for item, result in zip(work, pool.map(one, work)):
+                results[item[2], item[3]][item[0]] = item[1], result
+        cases, alone, shared = collections.Counter(), 0, 0
+        subject = impls[-1]
+        for (key, fault), found in results.items():
+            if subject not in found:
+                continue
+            cases[fault] += 1
+            number, (status, wrong, left, after, text) = found[subject]
+            problems, reference = [f"WRONG {w}" for w in wrong], None
+            if len(impls) == 2 and impls[0] in found:
+                _, reference = found[impls[0]]
+                problems = [p for p in problems if p[6:] not in reference[1]]
+                shared += len(wrong) - len(problems)
+                if status != reference[0]:
+                    problems.append(f"exit status {status}, upstream {reference[0]}")
+                if left != reference[2]:
+                    problems += [f"left behind: {x}" for x in left if x not in reference[2]]
+                    problems += [f"not left behind: {x}" for x in reference[2] if x not in left]
+                if after != reference[3]:
+                    problems.append(f"afterwards {after}, upstream {reference[3]}")
+            elif len(impls) == 2:
+                alone += 1
+            if reference is None and re.search(r"=(?!0)", after.replace("status=0", "")):
+                problems.append(f"WRONG afterwards {after}")
+            what = {i.name: dict(zip(("status", "wrong", "left", "after", "messages"), found[i][1])) for i in impls if i in found}
+            self.record("fault" if len(impls) == 2 else "control", title=title, fault=fault, step=number, operation=key, finding=problems, **what)
+            if problems or self.args.verbose and wrong:
+                findings += bool(problems)
+                if len(impls) == 1 and not self.args.verbose:
+                    continue
+                print(f"{title}: {fault} at step {number}: {' '.join(map(str, key[:-1]))}")
+                for problem in problems or [f"like upstream: {w}" for w in wrong]:
+                    print(f"    {problem}")
+                if problems and self.args.verbose:
+                    print("    ori:      " + text.strip().replace("\n", " | ")[:400])
+                    if reference:
+                        print("    upstream: " + reference[4].strip().replace("\n", " | ")[:400])
+        print(f"{title}: {len(traces[subject])} steps, {sum(cases.values())} faults ({', '.join(f'{v} {k}' for k, v in cases.items())}), "
+              f"{f'{alone} without a counterpart, ' if alone else ''}{f'{shared} violations like upstream, ' if shared else ''}{findings} findings", flush=True)
+        shutil.rmtree(base)
+        return findings
+
+    # Programs with known mistakes.
+
+    CONTROL = BASE + """
+git repack -q -a -d; old=$(ls .git/objects/pack/*.pack); echo ${old%.pack} >old-pack
+new=$(echo control | git commit-tree -p main main^{tree}); echo $new >new.ref
+path=.git/objects/$(echo $new | sed 's,..,&/,'); cp $path new.object; rm -f $path; echo $path >object-path
+git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4; git index-pack -o new.idx new.pack >/dev/null
+"""
+
+    def controls(self):
+        failed = 0
+        for mode, faults, expected in (
+            ("correct", ("KILL", "EIO", "ENOSPC"), 0), ("pack-first", ("KILL", "EIO"), 0), ("ref-first", ("KILL",), 1), ("in-place", ("KILL",), 1),
+            ("ignore-errors", ("ENOSPC", "EIO"), 1), ("pack-last", ("KILL",), 1),
+        ):
+            base = self.prepare(f"control-{mode}", self.CONTROL, "files", ())
+            read = lambda name: (base / name).read_text().strip()
+            command = [str(self.control), mode, read("new.ref"), read("object-path"), ".git/refs/heads/main", read("old-pack")]
+            found = self.examine(f"control {mode}", base, command, "", ["."], [self.upstream], faults, 1)
+            if bool(found) != bool(expected):
+                failed = 1
+                print(f"control {mode}: {'not found' if expected else 'must have no finding'}")
+        return failed
+
+    # Signals while a child runs.
+
+    # Only the first one waits: a command that goes on can start another.
+    CHILD = "#!/bin/sh\n[ -e $MARK ] && exit 0\necho $$ >$MARK.new; mv $MARK.new $MARK; exec sleep 60\n"
+
+    def children(self, names):
+        work = []
+        for name in names:
+            for formats in self.args.formats.split(","):
+                setup, command, env = CHILDREN[name]
+                make = "cat >child <<'E'\n" + self.CHILD + "E\nchmod +x child\n"
+                base = self.prepare(f"child-{name}-{formats}", make + setup, formats, ())
+                work += [(f"{name}/{formats}: SIG{sig} to the {to}", base, command, env, sig, to == "group")
+                         for sig in ("TERM", "INT", "HUP") for to in ("command", "group")]
+        findings = repeated = 0
+        with cf.ThreadPoolExecutor(self.args.jobs) as pool:
+            def compare(item):
+                """What of ori upstream does not do, either: (upstream's, ori's)."""
+                theirs = [self.interrupt(self.upstream, *item[1:])]
+                ours = self.interrupt(self.ori, *item[1:])
+                # What happens first is a matter of luck in some cases: a thread of
+                # upstream reports the end of a filter in about 1 of 5 runs
+                # before the signal ends the command, which 5 runs often miss.
+                while ours not in theirs and len(theirs) < 25:
+                    theirs.append(self.interrupt(self.upstream, *item[1:]))
+                return theirs, ours
+
+            for (title, *_), (theirs, ours) in zip(work, pool.map(compare, work)):
+                bad = ours not in theirs or "no child" in ours["outcome"]
+                findings += bad
+                repeated += len(theirs) > 1
+                self.record("signal", title=title, finding=bad, upstream=theirs, ori=ours)
+                if bad or self.args.verbose or len(theirs) > 1:
+                    print(f"{title}: {ours['outcome']}" + (f"; {len(theirs)} runs of upstream" if len(theirs) > 1 else ""))
+                for upstream in theirs if bad else ():
+                    print("\n".join(f"    {k}: upstream {upstream[k]}\n    {k}: ori      {ours[k]}" for k in ours if upstream[k] != ours[k]))
+                sys.stdout.flush()
+        for base in {str(w[1]) for w in work}:
+            shutil.rmtree(base)
+        print(f"{len(work)} signals, {repeated} with repeated runs of upstream, {findings} findings", flush=True)
+        return findings
+
+    def interrupt(self, impl, base, command, extra, sig, group):
+        repo = self.copy(base)
+        top, mark = repo.parent, repo.parent / "mark"
+        listener, connections = None, []
+        if "HTTP" in command:
+            # A server that accepts the connection and does not answer.
+            listener = socket.create_server(("127.0.0.1", 0))
+            command = command.replace("HTTP", "127.0.0.1:%d" % listener.getsockname()[1])
+        env = {**impl.env(top, extra), "MARK": str(mark)}
+        if extra is PACK:
+            # Only protected configuration can name this hook.
+            (top / "config").write_text(f"[uploadpack]\n\tpackObjectsHook = {repo}/child\n")
+            env["GIT_CONFIG_GLOBAL"] = str(top / "config")
+        # Only a terminal gets a pager.
+        master, terminal = pty.openpty()
+        program = impl.dir / "git"
+        if "IGNORE_SIGINT" in env:
+            program = top / "ignoring"
+            program.write_text(f"#!/bin/sh\ntrap '' INT\nexec {impl.dir}/git \"$@\"\n")
+            program.chmod(0o755)
+        with open(top / "out", "wb") as out:
+            p = subprocess.Popen(["git", *command.replace("$PWD", str(repo)).split()], cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=terminal if "GIT_PAGER" in extra else out, stderr=out,
+                                 executable=str(program), start_new_session=True)
+        os.close(terminal)
+        child = None
+        try:
+            if listener:
+                listener.settimeout(180)
+                connections.append(listener.accept()[0])
+            else:
+                end = time.time() + 180
+                while not mark.exists() and p.poll() is None and time.time() < end:
+                    time.sleep(0.02)
+                if not mark.exists():
+                    return {"outcome": f"no child: {p.poll()} " + (top / "out").read_text(errors="replace")[:300]}
+                child = int(mark.read_text())
+            time.sleep(0.3)  # Until the command waits for the child.
+            (os.killpg if group else os.kill)(p.pid, getattr(signal, "SIG" + sig))
+            try:
+                outcome = f"status {p.wait(15)}"
+            except subprocess.TimeoutExpired:
+                outcome = "goes on"
+            time.sleep(0.3)
+            if child:
+                try:
+                    os.kill(child, 0)
+                    outcome += ", child goes on"
+                    os.kill(child, signal.SIGKILL)
+                except ProcessLookupError:
+                    outcome += ", child ended"
+            if child and p.poll() is not None:
+                # What the command left behind reports the end of the child.
+                end = time.time() + 20
+                try:
+                    while time.time() < end:
+                        os.killpg(p.pid, 0)
+                        time.sleep(0.02)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            for c in connections:
+                c.close()
+            if connections:
+                time.sleep(1)  # A helper that is left reports the end of the connection.
+            if p.poll() is None:
+                try:
+                    outcome += f", then status {p.wait(20)}"
+                except subprocess.TimeoutExpired:
+                    outcome += ", does not end"
+            text = (top / "out").read_text(errors="replace").replace(str(repo), ".")
+            files = sorted(stable(str(f.relative_to(repo))) for f in repo.rglob("*") if not f.is_dir() and "maintenance" not in f.name)
+            return {"outcome": outcome, "messages": re.sub(r"127\.0\.0\.1:\d+", "HTTP", text), "files": files, "references": self.refs(repo)}
+        finally:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            p.wait()
+            os.close(master)
+            if listener:
+                listener.close()
+            shutil.rmtree(top, ignore_errors=True)
+
+    # Writers at the same time.
+
+    def parallel(self):
+        mixes = {"upstream": (self.upstream, self.upstream), "ori": (self.ori, self.ori), "mixed": (self.upstream, self.ori)}
+        return sum(self.together(f"parallel {mix}/{formats}", impls, formats, mix)
+                   for formats in self.args.formats.split(",") for mix, impls in mixes.items())
+
+    def together(self, title, impls, formats, mix):
+        base = self.prepare(f"parallel-{mix}-{formats}", OTHER + "git config gc.auto 0; git config maintenance.auto false; git config core.filesRefLockTimeout 5000; git config core.packedRefsTimeout 5000; git config reftable.lockTimeout 5000\n", formats, ())
+        repo = self.copy(base)
+        end = time.time() + self.args.seconds
+        made, errors, runs = collections.defaultdict(list), collections.Counter(), collections.Counter()
+
+        def call(impl, *args, cwd=repo):
+            p = self.git(cwd, *args, impl=impl)
+            runs[args[0]] += 1
+            if p.returncode:
+                text = re.sub(r"[0-9a-f]{40}|[0-9a-f]{7,}", "OID", stable((p.stderr.strip() or p.stdout.strip()).replace(str(repo), ".")))
+                errors[f"{args[0]}: {p.returncode}: " + " | ".join(text.splitlines()[:2])] += 1
+            return p
+
+        def commits(impl, tree):
+            number = 0
+            while time.time() < end:
+                number += 1
+                (repo / tree / f"n{impl.name}").write_text(str(number))
+                call(impl, "add", ".", cwd=repo / tree) if tree != "." else None
+                message = f"{impl.name} {number}"
+                if call(impl, "commit", "-q", "--allow-empty", "-m", message, cwd=repo / tree).returncode == 0:
+                    made[tree].append(message)
+
+        def shared(impl, who):
+            """Both add to one reference: none of the additions may be lost."""
+            number = 0
+            while time.time() < end:
+                number += 1
+                old = call(impl, "rev-parse", "--verify", "refs/heads/shared").stdout.strip()
+                message = f"{who} {number}"
+                new = call(impl, "commit-tree", "-p", old, "-m", message, "main^{tree}").stdout.strip()
+                if not old or not new:
+                    continue
+                p = self.git(repo, "update-ref", "refs/heads/shared", new, old, impl=impl)
+                runs["update-ref"] += 1
+                if p.returncode == 0:
+                    made["shared"].append(message)
+                elif "but expected" not in p.stderr and "File exists" not in p.stderr:
+                    errors[f"update-ref: {p.stderr.strip()[:200]}"] += 1
+
+        def loop(impl, *args):
+            while time.time() < end:
+                call(impl, *args)
+
+        a, b = impls
+        self.git(repo, "branch", "shared", "main")
+        # Not before the copy: the links between worktrees are absolute.
+        for n in "12":
+            self.git(repo, "worktree", "add", "-q", f"wt{n}", "-b", f"w{n}")
+        jobs = [(commits, a, "wt1"), (commits, b, "wt2"), (shared, a, "a"), (shared, b, "b"), (loop, a, "pack-refs", "--all"),
+                (loop, b, "gc", "-q"), (loop, a, "fetch", "-q", "--prune")]
+        with cf.ThreadPoolExecutor(len(jobs)) as pool:
+            for job in [pool.submit(*j) for j in jobs]:
+                job.result()
+        wrong = []
+        for where in ("wt1", "wt2", "shared"):
+            messages = made[where]
+            branch = {"wt1": "w1", "wt2": "w2"}.get(where, where)
+            log = self.git(repo, "log", "--format=%s", branch).stdout.splitlines()
+            lost = set(messages) - set(log)
+            if lost:
+                wrong.append(f"{branch}: {len(lost)} of {len(messages)} successful commits lost")
+            if not messages:
+                wrong.append(f"{branch}: no commit succeeded")
+        fsck = self.git(repo, "fsck", "--full", "--no-dangling", "--no-progress")
+        if fsck.returncode:
+            wrong.append("fsck: " + (fsck.stdout + fsck.stderr)[:300])
+        locks = [str(p.relative_to(repo)) for p in repo.rglob("*.lock") if ".git/" in str(p)]
+        if locks:
+            wrong.append(f"locks left: {locks}")
+        wrong += [f"{count} x {error}" for error, count in errors.items() if not LOCKED.search(error) and not RACES.search(error)]
+        print(f"{title}: {dict(runs)}, {sum(map(len, made.values()))} commits, {len(wrong)} findings")
+        for w in wrong:
+            print("    WRONG " + w)
+        for error, count in errors.most_common():
+            print(f"    {count} x {error}")
+        sys.stdout.flush()
+        self.record("parallel", title=title, runs=runs, commits=made, errors=errors, finding=wrong)
+        shutil.rmtree(repo.parent, ignore_errors=True)
+        shutil.rmtree(base)
+        return len(wrong)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--upstream", default=str(WORK / "upstream"))
+    ap.add_argument("--ori", default=str(WORK / "ori-install"))
+    ap.add_argument("--all", metavar="PREFIX", help="the installation of ori to run everything for")
+    ap.add_argument("--results", metavar="DIR")
+    ap.add_argument("--jobs", type=int, default=3)
+    ap.add_argument("--every", type=int, help="only take each N-th step")
+    ap.add_argument("--faults", default="KILL,TERM,INT,EIO,EACCES,ENOSPC")
+    ap.add_argument("--formats", default="files,reftable")
+    ap.add_argument("--hash", default="sha1", choices=("sha1", "sha256"))
+    ap.add_argument("--controls", action="store_true")
+    ap.add_argument("--children", action="store_true")
+    ap.add_argument("--parallel", action="store_true")
+    ap.add_argument("--seconds", type=int)
+    ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("scenarios", nargs="*")
+    args = ap.parse_args()
+    if args.all and not args.results:
+        ap.error("--all needs --results")
+    if unknown := [n for n in args.scenarios if n not in SCENARIOS and n not in CHILDREN]:
+        ap.error(f"no such scenario: {' '.join(unknown)}")
+    args.ori = args.all or args.ori
+    args.every = args.every or (5 if args.all else 1)
+    args.seconds = args.seconds or (20 if args.all else 10)
+    # A shell starts jobs in the background with SIGINT ignored, nohup ignores SIGHUP: so would the commands.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    harness = Harness(args)
+    try:
+        if args.all:
+            return harness.all()
+        if args.controls:
+            return harness.controls()
+        if args.children:
+            return bool(harness.children(args.scenarios or list(CHILDREN)))
+        if args.parallel:
+            return bool(harness.parallel())
+        names = args.scenarios or list(SCENARIOS)
+        return bool(sum(harness.scenario(name, formats) for name in names for formats in args.formats.split(",")))
+    finally:
+        shutil.rmtree(harness.tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,19 +1,44 @@
 #!/usr/bin/env python3
 """Compares upstream Git and ori, one shell snippet at a time.
 
-usage: run.py [--upstream DIR] [--ori DIR] [--jobs N] [-v] [cases...]
+usage: run.py [--upstream DIR] [--ori DIR] [--jobs N] [--again N] [--record-known] [--dir DIR]
+              [--results DIR] [-v] [cases...]
 
 Every line of cases/<name> is run by sh in a new directory prepared by
 cases/<name>.setup, once with each implementation as `git`; upstream runs the
 setup, which can include others by `. "$CASES/<name>.setup"`, and every run gets
 a copy of the result at the same path. Exit status, standard output, standard
-error and all files below the directory must be equal. Lines that start with `known:` have a
-difference listed in docs/known-differences.md: they must keep differing.
+error and all files below the directory must be equal, with their modes, links and extended
+attributes; of their times, whether the command kept them, set them to now or to another
+value, and whether those in an index are the ones of the files. If a line writes to standard
+output and to standard error, both run again with one pipe for the two. Lines that start with `known:` have a
+difference listed in docs/known-differences.md. cases/<name>.known holds, for each of
+them, what differs, how upstream ended and exactly what ori did; anything else is
+unexpected. --record-known writes these files: review the change as you would code. They are
+made on macOS; cases/<name>.linux.known has the entries that are others on Linux.
+
+A line that starts with `waits:` never ends with either of them, because its programs wait for each
+other: after WAIT seconds it is stopped as soon as none of them uses the processor any more. It is
+unexpected if it ends. Lines that reach the general limit with both are not counted as equal either.
+
+With --again, upstream runs each line with an unexpected difference N more times, and the
+report says whether upstream alone varies. It stays an unexpected difference.
+
+--results writes a line of JSON for each case to DIR/results.jsonl, and what was compared to
+DIR/meta.json. With a directory that has results of the same programs it goes on after them.
 
 If there is a file cases/<name>.env, all of this is repeated for each of its
 lines, with the variables that the line assigns.
+
+With --processes, the commands that git starts are compared as well: their arguments,
+directory, changes to the environment, order and exit status, from GIT_TRACE and
+GIT_TRACE2_EVENT, and the numbers of its fsyncs. Lines that set these themselves are not
+affected; those that print the environment or run many processes at once can differ.
+Where a shell script of upstream is a program of ori (SCRIPTS), what the script itself traces is left
+out, but not what the commands do that it starts.
 """
-import argparse, concurrent.futures as cf, os, re, shutil, stat, struct, subprocess, sys, tempfile, threading
+import argparse, collections, concurrent.futures as cf, ctypes, hashlib, json, os, re, shutil, signal, stat, struct, subprocess, sys, tempfile
+import threading, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -25,23 +50,107 @@ ENV = {
     "GIT_AUTHOR_DATE": "1112911993 -0700",
     "GIT_COMMITTER_NAME": "C O Mitter", "GIT_COMMITTER_EMAIL": "committer@example.com",
     "GIT_COMMITTER_DATE": "1112911993 -0700",
+    # Progress that is only shown when something takes long depends on the load.
+    "GIT_PROGRESS_DELAY": "1000",
 }
 
 
 # Tables of reftable get random names.
 TABLE = re.compile(rb"(-0x[0-9a-f]{12}-)[0-9a-f]{8}(\.(?:ref|log))")
+# So do the files that "git unpack-file" makes, which end up in conflict markers.
+UNPACKED = re.compile(rb"(<<<<<<<|\|{7}|>>>>>>>) \.merge_file_[A-Za-z0-9]{6}$", re.M)
+# The token of the built-in file system monitor (number of flushes, process number, time and number
+# of events), or the time in nanoseconds for a hook of version 1.
+TOKEN = re.compile(rb"(builtin:\d+)\.\d+\.\d{8}T\d{6}\.\d{6}Z(:\d+\0)|^(\x00\x00\x00\x02)\d{19}(?=\0)")
 
 
-def index(data):
-    """The content of an index file without inode numbers, times and whatever depends on them."""
+def attributes(path):
+    """The extended attributes, without those that the system sets on every file."""
+    if sys.platform != "darwin":
+        names = [n for n in os.listxattr(path, follow_symlinks=False) if n != "security.selinux"]
+        return b"".join(b" %s=%r" % (os.fsencode(n), os.getxattr(path, n, follow_symlinks=False)) for n in sorted(names))
+    path, nofollow = os.fsencode(path), 1
+    size = LIBC.listxattr(path, None, 0, nofollow)
+    if size <= 0:
+        return b""
+    names = ctypes.create_string_buffer(size)
+    size = LIBC.listxattr(path, names, size, nofollow)
+    found = b""
+    for name in sorted(names.raw[:max(size, 0)].split(b"\0")[:-1]):
+        if name != b"com.apple.provenance":
+            value = ctypes.create_string_buffer(65536)
+            length = LIBC.getxattr(path, name, value, len(value), 0, nofollow)
+            found += b" %s=%r" % (name, value.raw[:max(length, 0)])
+    return found
+
+
+LIBC = ctypes.CDLL(None)
+LIBC.listxattr.restype = LIBC.getxattr.restype = ctypes.c_ssize_t
+LIBC.listxattr.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+LIBC.getxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+
+
+def work_tree(path):
+    """The directory with the files of the index at `path`, or None."""
+    for parent in path.parents:
+        if (parent / "gitdir").is_file():  # of a linked work tree
+            return (parent / (parent / "gitdir").read_text().strip()).parent
+        if (parent / "HEAD").is_file() and (parent / "config").is_file():
+            found = re.search(r"^\s*worktree\s*=\s*(.+?)\s*$", (parent / "config").read_text(errors="replace"), re.M)
+            if found:
+                return parent / found[1]
+        if parent.name == ".git":
+            return parent.parent
+        if (parent / ".git").exists():
+            return parent
+    return None
+
+
+def freshness(stats, path):
+    """Whether the data from stat(), as of now, is that of the file."""
+    if not any(stats[:4]):
+        return b"none"  # never compared with a file
+    try:
+        info = path.lstat()
+    except OSError:
+        return b"gone"
+    now = [info.st_ctime_ns // 10**9, info.st_ctime_ns % 10**9, info.st_mtime_ns // 10**9, info.st_mtime_ns % 10**9,
+           info.st_dev & 0xffffffff, info.st_ino & 0xffffffff]
+    if list(stats) == now:
+        return b"fresh"
+    now[1] = now[3] = 0
+    # Which fields of an old one are right by chance depends on the second in which the files were copied.
+    return b"fresh, no ns" if list(stats) == now else b"old"
+
+
+def untracked_cache(data):
+    """The parts of the extension UNTR that do not come from stat()."""
+    size, at = data[0] & 127, 0
+    while data[at] & 128:
+        at += 1
+        size = (size + 1 << 7) + (data[at] & 127)
+    at += 1
+    ident, rest = data[at:at + size], data[at + size:]
+    # Two times stat data (36 bytes) and the flags of the directory walk.
+    return ident + b" flags " + rest[72:76].hex().encode()
+
+
+def index(data, sizes=None, top=None):
+    """The content of an index file without inode numbers and times; other data as it is.
+
+    With a list for the sizes of the files in the entries, everything else is kept, and of the times
+    whether they are those of the files in the directory `top`. interop.py
+    calls this without it: there, `ls-files --debug` shows whether the data from stat() is right."""
     if data[:4] != b"DIRC":
         return data
+    exact = sizes is not None
     version, count = struct.unpack(">II", data[4:12])
     for rawsz in 20, 32:
         try:
-            found, pos, name = [b"version %d" % version], 12, b""
+            found, seen, pos, name = [b"version %d" % version], [], 12, b""
             for _ in range(count):
-                mode, = struct.unpack(">I", data[pos + 24:pos + 28])
+                stats = struct.unpack(">10I", data[pos:pos + 40])
+                mode, uid, gid, size = stats[6:]
                 oid = data[pos + 40:pos + 40 + rawsz].hex().encode()
                 at = pos + 40 + rawsz
                 flags, = struct.unpack(">H", data[at:at + 2])
@@ -60,66 +169,261 @@ def index(data):
                 name = name[:len(name) - strip] + data[at:end] if version == 4 else data[at:end]
                 pos = end + 1 if version == 4 else pos + (end - pos + 8 & ~7)
                 found.append(b"%o %s %x %x %s" % (mode, oid, flags & 0xf000, extended, name))
+                if exact:
+                    times = freshness(stats[:6], top / os.fsdecode(name)) if top else b"stat" if any(stats[:4]) else b"none"
+                    found[-1] += b" %s %d %d" % (times, uid, gid)
+                seen.append(size)
             while pos < len(data) - rawsz:
                 signature, size = data[pos:pos + 4], int.from_bytes(data[pos + 4:pos + 8], "big")
                 assert signature.isalnum()
-                # The others record times or offsets, or the name of a shared index.
-                found.append(signature + (data[pos + 8:pos + 8 + size] if signature in (b"TREE", b"REUC", b"sdir") else b""))
+                content = data[pos + 8:pos + 8 + size]
+                if not exact:
+                    content = content if signature in (b"TREE", b"REUC", b"sdir") else b""
+                elif signature == b"link":
+                    content = content[rawsz:]  # after the name of the shared index, a hash over times
+                elif signature == b"UNTR" and content:
+                    content = untracked_cache(content)
+                elif signature == b"FSMN" and content[:4] == b"\0\0\0\1":
+                    content = content[:4] + content[12:]  # after the time
+                elif signature == b"FSMN":
+                    content = TOKEN.sub(rb"\1\3.X\2", content)
+                elif signature == b"EOIE" and any(e.startswith(b"FSMN") for e in found):
+                    content = content[:4]  # before a hash over sizes, which depend on the process number
+                found.append(signature + content)
                 pos += 8 + size
             assert pos == len(data) - rawsz
+            trailer = data[pos:]
+            algorithm = hashlib.sha1 if rawsz == 20 else hashlib.sha256
+            found.append(b"no checksum" if not any(trailer) else
+                         b"checksum" if trailer == algorithm(data[:pos]).digest() else b"WRONG checksum")
+            if exact:
+                sizes += seen
             return b"\n".join(found)
         except (AssertionError, ValueError, struct.error, IndexError):
             pass
+    # Damaged by a case; nobody knows which bytes of it are times.
     return b"unknown index of %d bytes" % len(data)
 
 
-def tree(root):
-    found = {}
-    for base, dirs, files in os.walk(root):
+def times(root):
+    return {os.path.join(base, name): os.lstat(os.path.join(base, name)).st_mtime_ns
+            for base, dirs, files in os.walk(root) for name in dirs + files}
+
+
+def tree(root, sizes=None, before=None, start=0):
+    """What is below root. `sizes` gets those of index files, see index(); with it, more is compared.
+    `before` has the times of the files at the time `start`."""
+    exact = sizes is not None
+    found = {".": b"%o" % root.lstat().st_mode} if exact else {}
+    shared = {}  # by directory and content: the sizes
+
+    def changed(path, info):
+        old = (before or {}).get(str(path))
+        if info.st_mtime_ns == old:
+            return b" kept"
+        return b" set" if info.st_mtime_ns >= start else b" set to %d" % (info.st_mtime_ns // 10**9)
+
+    def unreadable(error):
+        found[os.path.relpath(error.filename, root)] += f" unreadable: {error.strerror}".encode()
+
+    for base, dirs, files in os.walk(root, onerror=unreadable):
         for name in dirs + files:
             path = Path(base, name)
-            mode = path.lstat().st_mode
+            info = path.lstat()
+            mode = info.st_mode
             key = os.fsdecode(TABLE.sub(rb"\1X\2", os.fsencode(path.relative_to(root))))
-            if name.startswith("sharedindex."):
-                key = os.path.join(os.path.dirname(key), "sharedindex.X")  # named by a hash over times
             if stat.S_ISLNK(mode):
-                found[key] = b"link " + os.fsencode(os.readlink(path))
+                data = b"link " + os.fsencode(os.readlink(path))
             elif stat.S_ISREG(mode):
-                data = b"%o\n" % stat.S_IMODE(mode) + TABLE.sub(rb"\1X\2", index(path.read_bytes()))
-                if name.startswith("sharedindex."):
-                    # There can be several; whether equal entries get the same name depends on times.
-                    data = b"\n\n".join(sorted({data, *found.get(key, data).split(b"\n\n")}))
-                found[key] = data
+                if not mode & 0o400:
+                    path.chmod(stat.S_IMODE(mode) | 0o400)  # `mode` is compared; see also what is in it
+                data = path.read_bytes()
+                if data[:4] == b"DIRC":
+                    seen = sizes.setdefault(key, []) if exact else None
+                    data = index(data, seen, work_tree(path) if exact else None)
+                data = (b"%o" % stat.S_IMODE(mode) + (b" links %d" % info.st_nlink if exact else b"") + b"\n"
+                        + UNPACKED.sub(rb"\1 .merge_file_X", TABLE.sub(rb"\1X\2", data)))
             else:
-                found[key] = b"%o" % mode
+                data = b"%o" % mode
+            if exact:
+                head, newline, rest = data.partition(b"\n")
+                data = head + changed(path, info) + attributes(path) + newline + rest
+            if name.startswith("sharedindex."):
+                # Named by a hash over times, so that there can be several with the same entries.
+                same = shared.setdefault((os.path.dirname(key), data), [])
+                same.append(sizes.pop(key, []) if exact else [])
+                continue
+            while exact and key in found:
+                key += "'"  # another table of the same updates
+            found[key] = data
+    for (directory, data), seen in sorted(shared.items()):
+        key = os.path.join(directory, "sharedindex.X")
+        while key in found:
+            key += "'"
+        found[key] = data
+        if exact:
+            sizes[key] = [max(values) for values in zip(*seen)]  # 0 is equal to every size
     return found
 
 
-def shell(first, script, root, variables):
+def same_sizes(a, b):
+    """The size is 0 if the file was changed in the second in which the index was written."""
+    return len(a) == len(b) and all(x == y or not x or not y for x, y in zip(a, b))
+
+
+def work(group):
+    """The time that the git programs of a process group have used, or None if one is running."""
+    listing = subprocess.run(["ps", "-axo", "pgid=,pid=,state=,time=,comm="], capture_output=True, text=True).stdout
+    found = [line.split(None, 4) for line in listing.splitlines()]
+    found = [x for x in found if x[0] == str(group) and os.path.basename(x[4]).startswith("git")]
+    return None if any(x[2][0] == "R" for x in found) else [(x[1], x[3]) for x in found]
+
+
+def wait(process, waits):
+    """communicate(), for a line that does not end only until its programs just wait."""
+    start = time.time()
+    while waits and time.time() - start < TIMEOUT:
+        before = work(process.pid)
+        try:
+            return process.communicate(timeout=WAIT if time.time() - start < WAIT else 5)
+        except subprocess.TimeoutExpired:
+            if before and before == work(process.pid) and time.time() - start > WAIT + 4:
+                raise
+    return process.communicate(timeout=0 if waits else TIMEOUT)
+
+
+def shell(first, script, root, variables, cases=HERE / "cases", together=False, waits=False):
     path = f"{first}:/usr/bin:/bin:/usr/sbin:/sbin"
-    env = {**ENV, **variables, "HOME": str(root / "home"), "PATH": path, "CASES": str(HERE / "cases")}
-    return subprocess.run(["/bin/sh", "-c", script], cwd=root / "repo", env=env,
-                          stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
+    env = {**ENV, **variables, "HOME": str(root / "home"), "PATH": path, "CASES": str(cases)}
+    p = subprocess.Popen(["/bin/sh", "-c", script], cwd=root / "repo", env=env, start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if together else subprocess.PIPE)
+    try:
+        out, err = wait(p, waits)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        out, err = p.communicate()
+        return subprocess.CompletedProcess(script, "timeout", out, err)
+    return subprocess.CompletedProcess(script, p.returncode, out, err)
 
 
-def prepare(upstream, setup, variables, root):
+TIMEOUT, WAIT = 600, 30
+
+
+SCRIPTS = re.compile(r"git-(merge-(resolve|octopus|one-file)|submodule)")
+SETUP = re.compile(r"\['git(-sh-i18n--envsubst'|', '(sh-i18n--envsubst'|--exec-path'\]|rev-parse', '--git-path', 'objects'\]))")
+
+
+def processes(trace, prefix, root):
+    """What was traced, for each process with the commands that it starts in order."""
+    found = collections.Counter()
+
+    def clean(value):
+        value = str(value).replace(str(prefix), "<prefix>").replace(str(root), "<root>")
+        value = re.sub(r"((?:tmp|ref-tips|merge_file|git-blob|git-difftool)[\w.-]*[-_.])[A-Za-z0-9]{6}\b", r"\1XXXXXX", value)
+        return re.sub(r"\b\d{3,}\b", "N", value)
+
+    scripted = False
+    for path in (trace / "events").iterdir():
+        lines, name = [], None
+        for line in path.read_text(errors="replace").splitlines():
+            e = json.loads(line)
+            if e["event"] == "start":
+                name = [os.path.basename(e["argv"][0]), *e["argv"][1:]]
+            elif e["event"] in ("child_start", "exec"):
+                scripted |= any(SCRIPTS.fullmatch(os.path.basename(word)) for word in e["argv"])
+                lines.append(clean([e.get(k) for k in ("event", "child_class", "hook_name", "cd", "use_shell", "exe", "argv")]))
+            elif e["event"] == "child_exit":
+                lines.append(f"child_exit {e['code']}")
+            elif e["event"] in ("exit", "signal"):
+                lines.append(f"{e['event']} {e.get('code', e.get('signo'))}")
+            elif e["event"] == "counter" and e["category"] == "fsync":
+                lines.append(f"fsync {e['name']} {e['count']}")
+        words = list(name or [""])
+        command = words.pop(0)
+        while words and words[0].startswith("-"):
+            del words[:2 if words[0] in ("-c", "-C") else 1]
+        if SCRIPTS.fullmatch(command) or words[:1] == ["submodule"]:
+            scripted = True
+        else:
+            found[clean(name) + "".join("\n      " + l for l in lines)] += 1
+    if scripted:
+        # git-sh-setup and git-sh-i18n
+        return collections.Counter({p: n for p, n in found.items() if not SETUP.match(p)})
+    if (trace / "commands").exists():
+        for line in (trace / "commands").read_text(errors="replace").splitlines():
+            if line.startswith("trace: run_command:"):
+                found[clean(line)] += 1
+    return found
+
+
+def prepare(upstream, setup, variables, root, cases):
     """Runs the setup in `root`, which is part of the output of some commands,
-    and moves the result away."""
+    and moves the result away. Returns the times of the files."""
     (root / "home").mkdir(parents=True)
     (root / "repo").mkdir()
-    prepared = shell(upstream, setup, root, variables)
-    if prepared.returncode:
+    prepared = shell(upstream, setup, root, variables, cases)
+    # Only the last status is that of the script; a command that dies on the way leaves cases that test nothing.
+    if prepared.returncode or prepared.stderr.startswith(b"fatal: ") or b"\nfatal: " in prepared.stderr:
         sys.exit(f"setup failed: {prepared.stderr.decode()}")
+    if EXHAUSTED in prepared.stdout + prepared.stderr:
+        sys.exit(f"no processes left in a setup, run again later: {prepared.stderr.decode()}")
+    before = times(root)
     root.rename(root.with_name("prepared"))
+    return before
 
 
-def run(bin_dir, line, variables, root):
+EXHAUSTED = b"Resource temporarily unavailable"
+WAITS = 10, 30, 60, 120
+
+
+def run(*args, **options):
+    """What `run_once()` returns, but not of a run in which the machine had no process or thread left:
+    both sides could fail in the same way and be equal."""
+    for wait in *WAITS, None:
+        result = run_once(*args, **options)
+        if not any(EXHAUSTED in x for x in (result["stdout"], result["stderr"] or b"", *result["files"].values())):
+            return result
+        if wait is None:
+            # Results that were written stay; the same command goes on from there.
+            sys.exit(f"no processes left, run again later: {args[1]}")
+        print(f"no processes left, waiting {wait} s: {args[1]}", file=sys.stderr, flush=True)
+        time.sleep(wait)
+
+
+def run_once(bin_dir, line, variables, root, cases, before, together=False, traced=False, waits=False):
+    """`together`: only the status and the output, through one pipe. `traced`: also the processes."""
     subprocess.run(["cp", "-Rp", root.with_name("prepared"), root], check=True)
-    done = shell(bin_dir, line, root, variables)
-    result = {"status": done.returncode, "stdout": done.stdout, "stderr": done.stderr, "files": tree(root)}
+    trace = root.with_name("trace")
+    if traced:
+        (trace / "events").mkdir(parents=True)
+        variables = {**variables, "GIT_TRACE2_EVENT": str(trace / "events"), "GIT_TRACE2_EVENT_NESTING": "1",
+                     "GIT_TRACE": str(trace / "commands"), "GIT_TRACE_BARE": "1"}
+    # The clock of the file system may be behind by a tick.
+    start = time.time_ns() - 10**7
+    done = shell(bin_dir, line, root, variables, cases, together, waits)
+    sizes = {}
+    result = {"status": done.returncode, "stdout": done.stdout, "stderr": done.stderr,
+              "files": {} if together else tree(root, sizes, before, start), "sizes": sizes}
+    result["processes"] = processes(trace, bin_dir.parent, root) if traced else collections.Counter()
+    shutil.rmtree(trace, ignore_errors=True)
     subprocess.run(["chmod", "-R", "u+rwx", root], stderr=subprocess.DEVNULL)
     shutil.rmtree(root)
     return result
+
+
+def known_differences(directory, name):
+    """What the .known files say here, and what they say on macOS."""
+    path = directory / f"{name}.known"
+    common = json.loads(path.read_text()) if path.exists() else {}
+    path = directory / f"{name}.linux.known"
+    own = json.loads(path.read_text()) if sys.platform == "linux" and path.exists() else {}
+    return {**common, **own}, common
+
+
+def identity(program):
+    text = subprocess.run([program, "version", "--build-options"], capture_output=True, text=True).stdout
+    commit = re.search(r"^built from commit: (\S+)", text, re.M)
+    return {"sha256": hashlib.sha256(Path(program).read_bytes()).hexdigest(), "commit": commit and commit[1]}
 
 
 def main():
@@ -127,67 +431,153 @@ def main():
     ap.add_argument("--upstream", default=WORK / "upstream", type=Path, help="build directory")
     ap.add_argument("--ori", default=WORK / "ori-install", type=Path)
     ap.add_argument("--jobs", type=int, default=6)
+    ap.add_argument("--again", type=int, default=0, metavar="N")
+    ap.add_argument("--record-known", action="store_true")
+    ap.add_argument("--dir", default=HERE / "cases", type=Path, help="directory with the cases")
+    ap.add_argument("--results", type=Path, metavar="DIR")
     ap.add_argument("-v", action="store_true", help="show the values that differ")
+    ap.add_argument("--processes", action="store_true", help="also compare the commands that git starts")
     ap.add_argument("cases", nargs="*")
     args = ap.parse_args()
     # The cases run elsewhere: with relative directories PATH would select the system's Git.
-    args.upstream, args.ori = args.upstream.absolute(), args.ori.absolute()
+    args.upstream, args.ori, args.dir = args.upstream.absolute(), args.ori.absolute(), args.dir.absolute()
     upstream_bin, ori_bin = args.upstream / "bin-wrappers", args.ori / "bin"
     # Without this check a missing build would silently select the system's Git.
     for path in (upstream_bin, ori_bin):
         version = subprocess.run([path / "git", "version"], capture_output=True, text=True).stdout
         if not version.startswith("git version 2.98.0"):
             sys.exit(f"{path}/git is not a build of 2.98.0: {version!r}")
-    names = args.cases or sorted(p.name for p in (HERE / "cases").iterdir() if not p.suffix)
+    # Both read upstream's translations; they only matter with another locale than C.
+    ENV["GIT_TEXTDOMAINDIR"] = str(args.upstream / "po/build/locale")
+    names = args.cases or sorted(p.name for p in args.dir.iterdir() if not p.suffix)
     jobs = []
     for name in names:
-        setup = HERE / "cases" / f"{name}.setup"
+        setup = args.dir / f"{name}.setup"
         setup = setup.read_text() if setup.exists() else ""
-        variants = HERE / "cases" / f"{name}.env"
+        variants = args.dir / f"{name}.env"
         variants = variants.read_text().splitlines() if variants.exists() else [""]
-        lines = (HERE / "cases" / name).read_text().splitlines()
+        lines = (args.dir / name).read_text().splitlines()
         jobs += [(name, setup, line, variant) for variant in variants for line in lines
                  if line and not line.startswith("#")]
 
     def normalize(value, prefix):
         return value.replace(os.fsencode(prefix), b"<prefix>") if isinstance(value, bytes) else value
 
+    def differences(up, ori):
+        found = {}
+        for key in ("status", "stdout", "stderr"):
+            a, b = normalize(up[key], WORK / "upstream-install"), normalize(ori[key], args.ori)
+            if a != b:
+                found[key] = a, b
+        # Only if there is nothing else that explains it.
+        if not found and "together" in up:
+            a, b = (normalize(x["together"], prefix) for x, prefix in ((up, WORK / "upstream-install"), (ori, args.ori)))
+            if a != b:
+                found["stdout and stderr in one pipe"] = a, b
+        for path in sorted(up["files"].keys() | ori["files"].keys()):
+            a, b = up["files"].get(path), ori["files"].get(path)
+            if a != b:
+                found[f"file {path}"] = a, b
+            elif not same_sizes(up["sizes"].get(path, []), ori["sizes"].get(path, [])):
+                found[f"sizes in {path}"] = up["sizes"].get(path), ori["sizes"].get(path)
+        return found
+
     def compare(job):
         name, setup, line, variant = job
         variables = dict(word.split("=", 1) for word in variant.split())
-        script = line.removeprefix("known:")
+        waits = line.startswith("waits:")
+        script = line.removeprefix("known:").removeprefix("waits:")
         # Every thread prepares each area once.
         areas = thread.__dict__.setdefault("areas", {})
         root = areas.get((name, variant))
         if root is None:
-            root = areas[name, variant] = Path(tempfile.mkdtemp(dir=scratch)) / "w"
-            prepare(upstream_bin, setup, variables, root)
-        up, ori = (run(p, script, variables, root) for p in (upstream_bin, ori_bin))
-        report = []
-        for key in ("status", "stdout", "stderr"):
-            a, b = normalize(up[key], WORK / "upstream-install"), normalize(ori[key], args.ori)
-            if a != b:
-                report.append(f"  {key}:\n    - {a!r:.1500}\n    + {b!r:.1500}")
-        for path in sorted(up["files"].keys() | ori["files"].keys()):
-            a, b = up["files"].get(path), ori["files"].get(path)
-            if a != b:
-                report.append(f"  file {path}:\n    - {a!r:.600}\n    + {b!r:.600}")
-        return " ".join([name, *variant.split()]), line, report
+            top = Path(tempfile.mkdtemp(dir=scratch)) / "w"
+            root = areas[name, variant] = top, prepare(upstream_bin, setup, variables, top, args.dir)
+        root, before = root
 
-    differ = known = 0
+        def observe(program, both):
+            result = run(program, script, variables, root, args.dir, before, traced=args.processes, waits=waits)
+            if both or both is None and result["stdout"] and result["stderr"]:
+                again = run(program, script, variables, root, args.dir, before, together=True, waits=waits)
+                result["together"] = b"%s\n%s" % (str(again["status"]).encode(), again["stdout"])
+            return result
+
+        up = observe(upstream_bin, None)
+        ori = observe(ori_bin, "together" in up)
+        found = differences(up, ori)
+        record = None
+        if line.startswith("known:"):
+            text = {key: normalize(ori[key], args.ori).decode(errors="backslashreplace").replace(str(root), "<root>")
+                    for key in ("stdout", "stderr")}
+            record = {"differs": list(found), "upstream status": up["status"], "status": ori["status"], **text}
+        report = [f"  {key}:\n    - {a!r:.1500}\n    + {b!r:.1500}" for key, (a, b) in found.items()]
+        for sign, only in ("-", up["processes"] - ori["processes"]), ("+", ori["processes"] - up["processes"]):
+            report += [f"  process {sign} {p}" for p in only]
+        if report and record is None and args.again:
+            varies = sum(bool(differences(up, observe(upstream_bin, "together" in up))) for _ in range(args.again))
+            report.append(f"  upstream differs from itself in {varies} of {args.again} runs")
+        if waits and "timeout" not in (up["status"], ori["status"]):
+            report.append("  it ends with both")
+        return name, variant, line, report, record, up["status"] == ori["status"] == "timeout"
+
+    done, results = {}, None
+    if args.results:
+        args.results.mkdir(parents=True, exist_ok=True)
+        meta = {"ori": identity(ori_bin / "git"), "upstream": identity(args.upstream / "git"), "system": list(os.uname())}
+        file = args.results / "meta.json"
+        if file.exists() and json.loads(file.read_text()) != meta:
+            sys.exit(f"{file} is about other programs")
+        file.write_text(json.dumps(meta, indent=1) + "\n")
+        results = (args.results / "results.jsonl").open("a+")
+        results.seek(0)
+        current = {(j[0], j[3], j[2]) for j in jobs}
+        done = {(x["case"], x["variant"], x["line"]): x for x in map(json.loads, results)}
+        done = {key: x for key, x in done.items() if key in current}
+        jobs = [j for j in jobs if (j[0], j[3], j[2]) not in done]
+    differ = sum(x["result"] == "unexpected" for x in done.values())
+    known = sum(x["result"] == "known" for x in done.values())
+    waiting = sum(x["result"] == "both wait" for x in done.values())
+    total = len(done) + len(jobs)
+
+    def write(name, variant, line, result, report=()):
+        if results:
+            results.write(json.dumps({"case": name, "variant": variant, "line": line, "result": result, "report": list(report)}) + "\n")
+            results.flush()
+
+    recorded = {}
     thread = threading.local()
     with tempfile.TemporaryDirectory(prefix="ori-diff-") as scratch, cf.ThreadPoolExecutor(args.jobs) as pool:
         scratch = Path(scratch).resolve()
-        for name, line, report in pool.map(compare, jobs):
-            expected = line.startswith("known:")
-            if expected and report:
-                known += 1
-            elif expected or report:
+        for name, variant, line, report, record, both_wait in pool.map(compare, jobs):
+            if record:
+                key = " ".join([line.removeprefix("known:").strip(), *variant.split()])
+                if report:
+                    recorded.setdefault(name, {})[key] = record
+                expected = known_differences(args.dir, name)[0].get(key)
+                if report and (args.record_known or record == expected):
+                    known += 1
+                    write(name, variant, line, "known")
+                    continue
+                report = [f"  expected: {json.dumps(expected)}", f"  found:    {json.dumps(record)}"]
+            waiting += both_wait and not report
+            write(name, variant, line, "unexpected" if report else "both wait" if both_wait else "equal", report)
+            if report:
                 differ += 1
-                print(f"{name}: {line}", *(report if args.v else []), sep="\n")
-                if expected:
-                    print("  listed as a known difference, but equal")
-    print(f"{len(jobs)} cases: {len(jobs) - differ - known} equal, {known} known differences, {differ} unexpected")
+                print(f"{' '.join([name, *variant.split()])}: {line}", *(report if args.v else []), sep="\n", flush=True)
+                if record:
+                    print("  not the difference in the .known file")
+    if args.record_known:
+        for name, records in recorded.items():
+            path = args.dir / f"{name}.known"
+            if sys.platform == "linux":
+                common = known_differences(args.dir, name)[1]
+                records = {key: record for key, record in records.items() if record != common.get(key)}
+                path = args.dir / f"{name}.linux.known"
+                path.unlink(missing_ok=True)
+            if records:
+                path.write_text(json.dumps(records, indent=1) + "\n")
+    print(f"{total} cases: {total - differ - known - waiting} equal, {known} known differences, {differ} unexpected"
+          + (f", {waiting} where both wait without end" if waiting else ""))
     sys.exit(differ != 0)
 
 

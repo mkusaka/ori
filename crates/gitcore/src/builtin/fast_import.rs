@@ -26,10 +26,11 @@ use crate::lockfile::LockFile;
 use crate::object::{ObjectType, S_IFDIR, S_IFGITLINK, S_IFLNK, S_IFREG, parse_mode, s_isdir, s_isgitlink};
 use crate::object_file::{finalize_object_file, format_object_header};
 use crate::object_name::repo_get_oid;
-use crate::oidset::OidMap;
+use crate::oidmap::OidMap;
+use crate::oidset::KhOidMap;
 use crate::pack_write::{
-    PackIdxEntry, PackIdxOption, encode_in_pack_object_header, fixup_pack_header_footer, write_idx_file,
-    write_pack_header,
+    MAX_PACK_OBJECT_HEADER, PackIdxEntry, PackIdxOption, encode_in_pack_object_header, encode_ofs_delta,
+    fixup_pack_header_footer, write_idx_file, write_pack_header,
 };
 use crate::packfile::{PackedGit, clear_delta_base_cache, odb_pack_name, pack_report, repo_packs};
 use crate::packfile_list::packfile_list_find_oid;
@@ -45,7 +46,7 @@ use crate::stdio::{Stream, exit, stdin, stdout};
 use crate::strbuf;
 use crate::string_list::StringList;
 use crate::tree::base_name_compare;
-use crate::usage::{b, die_message_builtin, errno, set_die_routine, set_errno};
+use crate::usage::{b, die_message_builtin, errno, set_c_format, set_die_routine, set_errno};
 use crate::wrapper::{close, fopen_read, fopen_write, unlink_or_warn, write_in_full, xfopen_write};
 use crate::write_or_die::write_or_die;
 use std::cell::{Cell, OnceCell, RefCell, RefMut};
@@ -414,7 +415,7 @@ struct FastImport {
     // Submodule marks
     sub_marks_from: RefCell<StringList<MarkSet<ObjectId>>>,
     sub_marks_to: RefCell<StringList<MarkSet<ObjectId>>>,
-    sub_oid_map: RefCell<OidMap<ObjectId>>,
+    sub_oid_map: RefCell<KhOidMap<ObjectId>>,
 
     /// Where to write output of cat-blob commands
     cat_blob_fd: Cell<i32>,
@@ -465,7 +466,7 @@ fn die_nicely(msg: &[u8]) -> ! {
 }
 
 fn hc_str(s: &[u8]) -> usize {
-    s.iter().fold(0u32, |r, &c| r.wrapping_mul(31).wrapping_add(c as i8 as u32)) as usize
+    s.iter().fold(0u32, |r, &c| r.wrapping_mul(31).wrapping_add(c as libc::c_char as u32)) as usize
 }
 
 /// `strcspn(s, "<>")`
@@ -527,19 +528,23 @@ fn validate_raw_date(src: &[u8], result: &mut Vec<u8>, strict: bool) -> bool {
 }
 
 fn warn_invalid_signature(check: &SignatureCheck, msg: &[u8], mode: SignMode) {
-    let signer = check.signer.as_deref().unwrap_or(b"unknown");
+    let unknown = tr!("unknown");
+    let signer = check.signer.as_deref().unwrap_or(&unknown.0);
     let (subject, subject_len) = find_commit_subject(msg);
-    let action = match mode {
-        SignMode::StripIfInvalid => "stripping",
-        SignMode::SignIfInvalid => "replacing",
+    let (subject, signer) = (b(&subject[..subject_len.min(100)]), b(signer));
+    match mode {
+        SignMode::StripIfInvalid => match subject_len {
+            101.. => warning!("stripping invalid signature for commit '{subject}...'\n  allegedly by {signer}"),
+            1.. => warning!("stripping invalid signature for commit '{subject}'\n  allegedly by {signer}"),
+            0 => warning!("stripping invalid signature for commit\n  allegedly by {signer}"),
+        },
+        SignMode::SignIfInvalid => match subject_len {
+            101.. => warning!("replacing invalid signature for commit '{subject}...'\n  allegedly by {signer}"),
+            1.. => warning!("replacing invalid signature for commit '{subject}'\n  allegedly by {signer}"),
+            0 => warning!("replacing invalid signature for commit\n  allegedly by {signer}"),
+        },
         _ => BUG!("unsupported signing mode"),
-    };
-    let subject = match subject_len {
-        101.. => xstrfmt!(" '{}...'", b(&subject[..100])),
-        1.. => xstrfmt!(" '{}'", b(&subject[..subject_len])),
-        0 => Vec::new(),
-    };
-    warning!("{} invalid signature for commit{}\n  allegedly by {}", action, b(&subject), b(signer));
+    }
 }
 
 fn add_gpgsig_to_commit(commit_data: &mut Vec<u8>, header: &str, sig: Option<&SignatureData>) {
@@ -609,7 +614,7 @@ impl FastImport {
             error_errno!("can't write crash report {}", b(&loc));
             return;
         };
-        eprintf!("fast-import: dumping crash report to {}\n", b(&loc));
+        eprintf!(_("fast-import: dumping crash report to {}\n"), b(&loc));
 
         let date = show_date(time_now() as u64, 0, &DateModeType::Iso8601.into());
         rpt.printf(format_args!("fast-import crash report:\n"));
@@ -720,7 +725,7 @@ impl FastImport {
     fn insert_object(&self, oid: &ObjectId) -> ObjectNr {
         self.find_object(oid).unwrap_or_else(|| {
             let nr = self.new_object(oid);
-            self.object_table.borrow_mut().insert(*oid, nr);
+            self.object_table.borrow_mut().put(*oid, nr);
             nr
         })
     }
@@ -1044,26 +1049,16 @@ impl FastImport {
 
         self.pack_file().crc32_begin();
 
-        let mut hdr = [0; 96];
+        let mut hdr = [0; MAX_PACK_OBJECT_HEADER];
         let mut depth = 0;
         if let (Some(delta), Some(last)) = (&delta, last) {
-            let mut ofs = offset - last.offset.get();
             count(&self.delta_count_by_type, ty);
             depth = last.depth.get() + 1;
 
             let hdrlen = encode_in_pack_object_header(&mut hdr, ObjectType::OfsDelta as i32, delta.len() as u64);
             self.write_pack(&hdr[..hdrlen]);
 
-            let mut pos = hdr.len() - 1;
-            hdr[pos] = (ofs & 127) as u8;
-            ofs >>= 7;
-            while ofs != 0 {
-                ofs -= 1;
-                pos -= 1;
-                hdr[pos] = 128 | (ofs & 127) as u8;
-                ofs >>= 7;
-            }
-            self.write_pack(&hdr[pos..]);
+            self.write_pack(encode_ofs_delta(offset - last.offset.get(), &mut hdr));
         } else {
             let hdrlen = encode_in_pack_object_header(&mut hdr, ty as i32, dat.len() as u64);
             self.write_pack(&hdr[..hdrlen]);
@@ -1119,6 +1114,7 @@ impl FastImport {
                 let cnt = len.min(BUF_SZ as u64) as usize;
                 let n = stdin().read(&mut in_buf[..cnt]);
                 if n == 0 && stdin().eof() {
+                    set_c_format("EOF in data (%ju bytes remaining)");
                     die!("EOF in data ({} bytes remaining)", len);
                 }
                 c.update(&in_buf[..n]);
@@ -1641,6 +1637,7 @@ impl FastImport {
                 let s = stdin().read(&mut sb[n..]);
                 sb.truncate(n + s);
                 if s == 0 && stdin().eof() {
+                    set_c_format("EOF in data (%lu bytes remaining)");
                     die!("EOF in data ({} bytes remaining)", length - n);
                 }
             }
@@ -2607,10 +2604,10 @@ impl FastImport {
             // cache it!
             self.object(self.insert_existing_object(oid, ty))
         });
-        let (header, what) = match oe.ty {
+        let header = match oe.ty {
             ObjectType::Tree => return Some(oe), // easy case.
-            ObjectType::Commit => ("tree ", "commit"),
-            ObjectType::Tag => ("object ", "tag"),
+            ObjectType::Commit => "tree ",
+            ObjectType::Tag => "object ",
             _ => die!("not a tree-ish: {}", b(&self.text())),
         };
 
@@ -2625,14 +2622,15 @@ impl FastImport {
         // Peel one layer.
         match buf.get(header.len()..).and_then(|hex| get_oid_hex(hex, self.r.hash_algo())) {
             Some(peeled) => *oid = peeled,
-            None => die!("invalid SHA1 in {}: {}", what, b(&self.text())),
+            None if oe.ty == ObjectType::Tag => die!("invalid SHA1 in tag: {}", b(&self.text())),
+            None => die!("invalid SHA1 in commit: {}", b(&self.text())),
         }
         self.find_object(oid).map(|oe| self.object(oe))
     }
 
     fn build_mark_map(&self) {
         let to = self.sub_marks_to.borrow();
-        let mut sub_oid_map = OidMap::default();
+        let mut sub_oid_map = KhOidMap::default();
         for fromp in self.sub_marks_from.borrow().iter() {
             let Some(from) = &fromp.util else {
                 die!("missing from marks for submodule '{}'", b(&fromp.string));
@@ -2643,7 +2641,7 @@ impl FastImport {
             from.for_each(0, &mut |mark, fromoid| {
                 let tooid = to.find_or_die(mark);
                 // We may have seen this object already.
-                sub_oid_map.entry(fromoid).or_insert(tooid);
+                sub_oid_map.get_or_insert_with(fromoid, || tooid);
             });
         }
         *self.sub_oid_map.borrow_mut() = sub_oid_map;
@@ -2986,7 +2984,8 @@ impl FastImport {
             let version = version as u32;
             self.pack_idx_opts.borrow_mut().version = version;
             if version > 2 {
-                git_die_config(self.r, b"pack.indexversion", Some(format_args!("bad pack.indexVersion={}", version)));
+                error!(raw "bad pack.indexVersion={}", version);
+                git_die_config(self.r, b"pack.indexversion");
             }
         }
         if let Some(packsizelimit) = self.r.config_get_ulong("pack.packsizelimit") {

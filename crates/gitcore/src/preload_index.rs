@@ -95,7 +95,7 @@ impl IndexState {
             .map(|ps| entries.iter().map(|ce| ce_path_match(self, ce, ps, None) != 0).collect());
         // SAFETY: isatty() only inspects the descriptor.
         let show_progress = refresh_flags & REFRESH_PROGRESS != 0 && unsafe { libc::isatty(2) } != 0;
-        let mut pd = show_progress.then(|| start_delayed_progress(self.repo, "Refreshing index", nr as u64));
+        let mut pd = show_progress.then(|| start_delayed_progress(self.repo, tr!("Refreshing index"), nr as u64));
 
         let data = ThreadData {
             // SAFETY: this thread only waits until the others have finished, and
@@ -114,7 +114,7 @@ impl IndexState {
                     let progress = pd.as_ref().map(|_| sender.clone());
                     Builder::new()
                         .spawn_scoped(s, move || preload_thread(data, start..nr.min(start + work), progress))
-                        .unwrap_or_else(|e| die!("unable to create threaded lstat: {}", e))
+                        .unwrap_or_else(|e| die!("unable to create threaded lstat: {}", crate::usage::io_strerror(&e)))
                 })
                 .collect();
             drop(sender);

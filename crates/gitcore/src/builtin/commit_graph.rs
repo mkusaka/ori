@@ -87,7 +87,7 @@ fn cmd_commit_graph_verify(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>
     let ret = commit_graph_verify(graph.as_ref(), flags.get());
     if incomplete_chain {
         error!("one or more commit-graph chain files could not be loaded");
-        return 1;
+        return ret | 1;
     }
     ret
 }
@@ -126,7 +126,7 @@ fn cmd_commit_graph_write(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>,
     let max_commits = Cell::new(write_opts.max_commits);
     let size_multiple = Cell::new(write_opts.size_multiple);
     let max_new_filters = Cell::new(write_opts.max_new_filters);
-    let expire_time = Cell::new(write_opts.expire_time as u64);
+    let expire_time = Cell::new(write_opts.expire_time);
     let options = [
         opt_bit(0, "reachable", &flags, "start walk at all refs", COMMIT_GRAPH_WRITE_REACHABLE),
         opt_bool(0, "stdin-packs", &stdin_packs, "scan pack-indexes listed by stdin for commits"),
@@ -201,7 +201,7 @@ fn cmd_commit_graph_write(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>,
     write_opts.max_commits = max_commits.get();
     write_opts.size_multiple = size_multiple.get();
     write_opts.max_new_filters = max_new_filters.get();
-    write_opts.expire_time = expire_time.get() as i64;
+    write_opts.expire_time = expire_time.get();
     if enable_changed_paths.get() == 0 {
         write_opts.flags |= COMMIT_GRAPH_NO_WRITE_BLOOM_FILTERS;
     }
@@ -215,15 +215,15 @@ fn cmd_commit_graph_write(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>,
     let mut buf = Vec::new();
     if stdin_packs {
         while strbuf::getline(&mut buf, &mut stdin()) {
-            pack_indexes.append([dir.abspath(), b"/pack/", &buf].concat());
+            pack_indexes.append([dir.abspath(), b"/pack/", strbuf::until_nul(&buf)].concat());
         }
         write_opts.pack_indexes = Some(&pack_indexes);
     } else if stdin_commits {
         let mut progress = (write_opts.flags & COMMIT_GRAPH_WRITE_PROGRESS != 0)
-            .then(|| start_delayed_progress(repo, "Collecting commits from input", 0));
+            .then(|| start_delayed_progress(repo, tr!("Collecting commits from input"), 0));
         let mut ok = true;
         while ok && strbuf::getline(&mut buf, &mut stdin()) {
-            ok = read_one_commit(repo, &mut commits, &mut progress, &buf);
+            ok = read_one_commit(repo, &mut commits, &mut progress, strbuf::until_nul(&buf));
         }
         if let Some(progress) = progress {
             progress.stop();

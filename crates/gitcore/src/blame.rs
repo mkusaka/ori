@@ -513,7 +513,7 @@ impl BlameScoreboard {
                 }
                 libc::S_IFLNK => match strbuf::readlink(read_from) {
                     Some(target) => Rc::new(FileData::Owned(target)),
-                    None => die_errno!("cannot readlink '{}'", b(read_from)),
+                    None => die_errno!(raw "cannot readlink '{}'", b(read_from)),
                 },
                 _ => die!("unsupported file type {}", b(read_from)),
             }

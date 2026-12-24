@@ -619,7 +619,7 @@ fn run_specific_rebase(opts: &mut RebaseOptions) -> i32 {
         }
         if let Some(gpg_sign_opt) = &mut opts.gpg_sign_opt {
             // remove the leading "-S"
-            gpg_sign_opt.drain(..2);
+            gpg_sign_opt.drain(..gpg_sign_opt.len().min(2));
         }
         run_sequencer_rebase(opts)
     } else {
@@ -778,22 +778,22 @@ fn error_on_missing_default_upstream() -> ! {
     let current_branch = branch_get(None);
 
     printf!(
-        "{}\n\
+        _("{}\n\
          Please specify which branch you want to rebase against.\n\
-         See git-rebase(1) for details.\n\n    git rebase '<branch>'\n\n",
+         See git-rebase(1) for details.\n\n    git rebase '<branch>'\n\n"),
         if current_branch.is_some() {
-            "There is no tracking information for the current branch."
+            tr!("There is no tracking information for the current branch.")
         } else {
-            "You are not currently on a branch."
+            tr!("You are not currently on a branch.")
         }
     );
 
     if let Some(branch) = current_branch {
         let remote = branch.remote_name.borrow().clone();
         printf!(
-            "If you wish to set tracking information for this branch you can do so with:\n\n    \
-             git branch --set-upstream-to={}/<branch> {}\n\n",
-            b(remote.as_deref().unwrap_or(b"<remote>")),
+            _("If you wish to set tracking information for this branch you can do so with:\n\n    \
+             git branch --set-upstream-to={}/<branch> {}\n\n"),
+            b(remote.as_deref().unwrap_or(&tr!("<remote>").0)),
             b(branch.name)
         );
     }
@@ -837,12 +837,13 @@ fn die_in_progress(state_dir: &[u8]) -> ! {
     die!(
         "It seems that there is already a {} directory, and\n\
          I wonder if you are in the middle of another rebase.  If that is the\n\
-         case, please try\n\tgit rebase (--continue | --abort | --skip)\n\
-         If that is not the case, please\n\trm -fr \"{}\"\n\
+         case, please try\n\t{}\n\
+         If that is not the case, please\n\t{}\n\
          and run me again.  I am stopping in case you still have something\n\
          valuable there.\n",
         b(state_dir_base),
-        b(state_dir)
+        "git rebase (--continue | --abort | --skip)",
+        format_args!("rm -fr \"{}\"", b(state_dir))
     );
 }
 
@@ -867,7 +868,7 @@ fn prepare_action(options: &mut RebaseOptions) -> Option<i32> {
             lock_file.rollback();
 
             if has_unstaged_changes(r, true) {
-                puts("You must edit all merge conflicts and then\nmark them as resolved using git add");
+                puts(tr!("You must edit all merge conflicts and then\nmark them as resolved using git add"));
                 exit(1);
             }
             if read_basic_state(options) != 0 {
@@ -934,8 +935,8 @@ fn show_diffstat(options: &RebaseOptions, branch_base: Option<&ObjectId>) {
     let onto = options.onto();
     if options.flags & REBASE_VERBOSE != 0 {
         match branch_base {
-            None => printf!("Changes to {}:\n", onto.object.oid),
-            Some(base) => printf!("Changes from {} to {}:\n", base, onto.object.oid),
+            None => printf!(_("Changes to {}:\n"), onto.object.oid),
+            Some(base) => printf!(_("Changes from {} to {}:\n"), base, onto.object.oid),
         }
     }
 
@@ -1541,7 +1542,7 @@ pub fn cmd_rebase(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
         create_autostash(r, &options.state_path("autostash"));
     }
 
-    if require_clean_work_tree(r, "rebase", Some("Please commit or stash them."), true, true) {
+    if require_clean_work_tree(r, tr!("rebase"), Some(tr!("Please commit or stash them.")), true, true) {
         cleanup_autostash(&options);
         return 1;
     }
@@ -1564,11 +1565,15 @@ pub fn cmd_rebase(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
         }
 
         if options.flags & REBASE_NO_QUIET != 0 {
-            let what = if forced { ", rebase forced" } else { "" };
             if branch_name == b"HEAD" && get_main_ref_store(r).resolve_ref_unsafe(b"HEAD", 0).is_ok() {
-                printf!("HEAD is up to date{}.\n", what);
+                puts(if forced { tr!("HEAD is up to date, rebase forced.") } else { tr!("HEAD is up to date.") });
             } else {
-                printf!("Current branch {} is up to date{}.\n", b(&branch_name), what);
+                let name = b(&branch_name);
+                if forced {
+                    printf!(_("Current branch {} is up to date, rebase forced.\n"), name);
+                } else {
+                    printf!(_("Current branch {} is up to date.\n"), name);
+                }
             }
         }
         if !forced {
@@ -1594,7 +1599,7 @@ pub fn cmd_rebase(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
 
     // Detach HEAD and reset the tree
     if options.flags & REBASE_NO_QUIET != 0 {
-        printf!("First, rewinding head to replay your work on top of it...\n");
+        printf!(_("First, rewinding head to replay your work on top of it...\n"));
     }
 
     let onto_name = options.onto_name.clone().unwrap_or_default();
@@ -1621,7 +1626,7 @@ pub fn cmd_rebase(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
     // If the onto is a proper descendant of the tip of the branch, then
     // we just fast-forwarded.
     if branch_base == Some(orig_head) {
-        printf!("Fast-forwarded {} to {}.\n", b(&branch_name), b(&onto_name));
+        printf!(_("Fast-forwarded {} to {}.\n"), b(&branch_name), b(&onto_name));
         move_to_original_branch(&options);
         return i32::from(finish_rebase(&options) != 0);
     }

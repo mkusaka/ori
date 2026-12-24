@@ -10,8 +10,8 @@ use crate::quote::unquote_c_style;
 use crate::refs::*;
 use crate::repository::{Repository, the_repository};
 use crate::stdio::{flush_stdout, stdin};
-use crate::strbuf::getwholeline;
-use crate::usage::b;
+use crate::strbuf::{getwholeline, until_nul};
+use crate::usage::{b, set_c_format};
 use std::cell::{Cell, RefCell};
 
 const USAGE: &[&str] = &[
@@ -66,7 +66,7 @@ impl Input<'_> {
                 die!("unexpected character after quoted argument: {}", b(self.rest()));
             }
             self.next = next;
-            return arg;
+            return until_nul(&arg).to_vec();
         }
         let len = self.next.iter().position(|&c| c == 0 || isspace(c)).unwrap_or(self.next.len());
         let (arg, next) = self.next.split_at(len);
@@ -93,7 +93,7 @@ impl Input<'_> {
     fn parse_refname(&mut self) -> Option<Vec<u8>> {
         let ref_ = self.parse_value()?;
         if !check_refname_format(&ref_, REFNAME_ALLOW_ONELEVEL) {
-            die!("invalid ref format: {}", b(&ref_));
+            die!(raw "invalid ref format: {}", b(&ref_));
         }
         Some(ref_)
     }
@@ -133,6 +133,7 @@ impl Input<'_> {
     fn parse_next_oid(&mut self, command: &str, refname: &[u8], old: bool, allow_empty: bool) -> Option<ObjectId> {
         let what = if old { "<old-oid>" } else { "<new-oid>" };
         let eof = || -> ! {
+            set_c_format(format_args!("%s %s: unexpected end of input when reading {what}"));
             die!("{} {}: unexpected end of input when reading {}", command, b(refname), what);
         };
         let null = the_repository().hash_algo().null_oid();
@@ -174,6 +175,7 @@ impl Input<'_> {
         }
         let oid = get_oid(&arg);
         if oid.is_none() {
+            set_c_format(format_args!("%s %s: invalid {what}: %s"));
             die!("{} {}: invalid {}: {}", command, b(refname), what, b(&arg));
         }
         oid
@@ -182,16 +184,23 @@ impl Input<'_> {
     /// Dies unless the command is complete.
     fn finish(&self, command: &str, refname: &[u8]) {
         if self.peek() != self.settings.line_termination {
+            set_c_format(format_args!("{command} %s: extra input: %s"));
             die!("{} {}: extra input: {}", command, b(refname), b(self.rest()));
         }
     }
 
     fn refname(&mut self, command: &str) -> Vec<u8> {
-        self.parse_refname().unwrap_or_else(|| die!("{}: missing <ref>", command))
+        self.parse_refname().unwrap_or_else(|| {
+            set_c_format(format_args!("{command}: missing <ref>"));
+            die!("{}: missing <ref>", command)
+        })
     }
 
     fn new_target(&mut self, command: &str, refname: &[u8]) -> Vec<u8> {
-        self.parse_next_refname().unwrap_or_else(|| die!("{} {}: missing <new-target>", command, b(refname)))
+        self.parse_next_refname().unwrap_or_else(|| {
+            set_c_format(format_args!("{command} %s: missing <new-target>"));
+            die!("{} {}: missing <new-target>", command, b(refname))
+        })
     }
 
     /// The flags of an update that may create a reflog. They only apply to one
@@ -229,7 +238,7 @@ fn handle_ref_transaction_error(
     details: &[u8],
 ) {
     let Err(err) = result else { return };
-    if err == RefTransactionError::Generic || !settings.allow_update_failures {
+    if err.is_generic() || !settings.allow_update_failures {
         die!("{}", b(details));
     }
     print_rejected_ref(&RejectedUpdate {
@@ -410,6 +419,7 @@ fn parse_cmd_option(_transaction: &mut Option<RefTransaction>, input: &mut Input
 
 fn finish_control(command: &str, input: &Input<'_>) {
     if input.peek() != input.settings.line_termination {
+        set_c_format(format_args!("{command}: extra input: %s"));
         die!("{}: extra input: {}", command, b(input.rest()));
     }
 }
@@ -501,7 +511,7 @@ fn update_refs_stdin(flags: u32, settings: &Settings<'_>) {
         let first = line.first().copied().unwrap_or(0);
         let text = || line.split(|&c| c == 0).next().unwrap_or_default().to_vec();
         if first == term {
-            die!("empty command in input");
+            die!(raw "empty command in input");
         } else if isspace(first) {
             die!("whitespace before command: {}", b(&text()));
         }
@@ -512,7 +522,7 @@ fn update_refs_stdin(flags: u32, settings: &Settings<'_>) {
             let end = if cmd.args != 0 { b' ' } else { term };
             line.strip_prefix(cmd.prefix.as_bytes()).is_some_and(|rest| rest.first().copied().unwrap_or(0) == end)
         });
-        let Some(cmd) = cmd else { die!("unknown command: {}", b(&text())) };
+        let Some(cmd) = cmd else { die!(raw "unknown command: {}", b(&text())) };
 
         // Read additional arguments if NUL-terminated. Do not raise an error in
         // case there is an early EOF to let the command handle missing

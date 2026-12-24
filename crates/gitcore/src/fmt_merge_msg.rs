@@ -283,7 +283,7 @@ impl Message<'_> {
         rev.add_pending_object(Some(head.obj()), b"^HEAD");
         head.object.set_flags(UNINTERESTING);
         if !rev.prepare_walk() {
-            die!("revision walk setup failed");
+            die!(raw "revision walk setup failed");
         }
         while let Some(commit) = rev.get_revision() {
             if list_iter(commit.parents()).nth(1).is_some() {

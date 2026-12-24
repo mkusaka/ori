@@ -90,9 +90,10 @@ fn parse_alternates(mut string: &[u8], sep: u8, relative_base: Option<&[u8]>, ou
         if path.is_empty() {
             continue;
         }
+        let path = strbuf::until_nul(&path);
         let path = match relative_base {
-            Some(base) if !is_absolute_path(&path) => [&realpath(base)[..], b"/", &path].concat(),
-            _ => path,
+            Some(base) if !is_absolute_path(path) => [&realpath(base)[..], b"/", path].concat(),
+            _ => path.to_vec(),
         };
         let Some(mut real) = realpath_gently(&path) else {
             error!("unable to normalize alternate object path: {}", b(&path));
@@ -248,39 +249,44 @@ impl OdbSourceFiles {
         let path = xstrfmt!("{}/info/alternates", b(self.base.path()));
         let mut lock = LockFile::default();
         lock.hold(self.base.odb.repo, &path, LOCK_DIE_ON_ERROR);
-        let mut seen = HashSet::new();
-        let out = lock.fdopen();
-        // The alternates file may already exist, e.g. when it has been
-        // seeded from a template directory. Read any preexisting
-        // entries so that we don't end up writing duplicates.
-        match fopen_read(&path) {
-            Some(mut orig) => {
-                let mut line = Vec::new();
-                while strbuf::getline(&mut line, &mut orig) {
-                    out.write(&line);
+        let ret = (|| {
+            let mut seen = HashSet::new();
+            let out = lock.fdopen();
+            // The alternates file may already exist, e.g. when it has been
+            // seeded from a template directory. Read any preexisting
+            // entries so that we don't end up writing duplicates.
+            match fopen_read(&path) {
+                Some(mut orig) => {
+                    let mut line = Vec::new();
+                    while strbuf::getline(&mut line, &mut orig) {
+                        let line = strbuf::until_nul(&line);
+                        out.write(line);
+                        out.putc(b'\n');
+                        seen.insert(line.to_vec());
+                    }
+                    if orig.error() {
+                        return error_errno!("unable to read alternates file");
+                    }
+                }
+                None if errno() != libc::ENOENT => return error_errno!("unable to read alternates file"),
+                None => {}
+            }
+            for alternate in alternates {
+                if seen.insert(alternate.clone()) {
+                    out.write(alternate);
                     out.putc(b'\n');
-                    seen.insert(line.clone());
-                }
-                if orig.error() {
-                    return error_errno!("unable to read alternates file");
                 }
             }
-            None if errno() != libc::ENOENT => return error_errno!("unable to read alternates file"),
-            None => {}
-        }
-        for alternate in alternates {
-            if seen.insert(alternate.clone()) {
-                out.write(alternate);
-                out.putc(b'\n');
+            if out.error() {
+                return error_errno!("unable to write alternates file");
             }
-        }
-        if out.error() {
-            return error_errno!("unable to write alternates file");
-        }
-        if !lock.commit() {
-            return error_errno!("unable to commit alternates file");
-        }
-        0
+            if !lock.commit() {
+                return error_errno!("unable to commit alternates file");
+            }
+            0
+        })();
+        lock.rollback();
+        ret
     }
 
     fn fsck_commit_graph(&self, dir: &OdbFilesDir, opts: &FsckOptions<'_>) -> i32 {
@@ -354,11 +360,12 @@ impl OdbSourceFiles {
         heap += 8 * nr_objects;
         // revindex is used also
         heap += (8 + 4) * nr_objects;
+        // and of course pack-objects has its own delta cache
+        let delta_cache = limit("pack.deltacachesize", DEFAULT_DELTA_CACHE_SIZE);
         // read_sha1_file() (either at delta calculation phase, or
         // writing phase) also fills up the delta base cache
         heap = heap.wrapping_add(limit("core.deltabasecachelimit", DEFAULT_DELTA_BASE_CACHE_LIMIT));
-        // and of course pack-objects has its own delta cache
-        heap = heap.wrapping_add(limit("pack.deltacachesize", DEFAULT_DELTA_CACHE_SIZE));
+        heap = heap.wrapping_add(delta_cache);
 
         os_cache.wrapping_add(heap)
     }
@@ -701,7 +708,7 @@ impl OdbSource for OdbSourceFiles {
 
         // The arguments are gone after the command has run.
         if run_command(&mut repack_cmd) != 0 {
-            return error!("failed to run repack");
+            return error!(raw "failed to run {}", "repack");
         }
 
         // Geometric repacking uses cruft packs, so we don't have to prune separately.
@@ -719,7 +726,7 @@ impl OdbSource for OdbSourceFiles {
                 prune_cmd.arg("--exclude-promisor-objects");
             }
             if run_command(&mut prune_cmd) != 0 {
-                return error!("failed to run prune");
+                return error!(raw "failed to run {}", "prune");
             }
         }
 

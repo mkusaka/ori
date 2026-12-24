@@ -442,8 +442,9 @@ impl Output {
                 out.extend_from_slice(GIT_COLOR_RESET);
             }
             out.extend_from_slice(line(sb, ent.lno + cnt));
+            stdio::stdout().write(&out);
+            out.clear();
         }
-        stdio::stdout().write(&out);
         end_last_line(sb, ent);
     }
 
@@ -525,7 +526,10 @@ impl Output {
             Short => "2006-10-19",
             // "4 years, 11 months ago", which takes 22 places, is the longest
             // among various forms of relative timestamps.
-            Relative => "4 years, 11 months ago",
+            Relative => {
+                self.date_width = utf8_strwidth(&tr!("4 years, 11 months ago").0) as usize;
+                return;
+            }
             // If the year is shown, no time is shown
             Human => "Thu Oct 19 16:00",
             Normal => "Thu Oct 19 16:00:04 2006 -0700",
@@ -963,7 +967,7 @@ pub fn cmd_blame(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _: Option<&'
     output.mailmap.read(r);
 
     let mut progress: Option<Progress> =
-        show_progress.then(|| start_delayed_progress(r, "Blaming lines", num_lines as u64));
+        show_progress.then(|| start_delayed_progress(r, tr!("Blaming lines"), num_lines as u64));
     let mut blamed_lines = 0;
     sb.assign_blame(opt_used, &mut |sb, ent| {
         if incremental {
@@ -1026,7 +1030,8 @@ fn find_ranges(sb: &BlameScoreboard, mut args: StringList, usage: &str) -> Range
             usagef!("{}", usage);
         };
         if lno == 0 && (top != 0 || bottom != 0) || lno < bottom {
-            die!("file {} has only {} line{}", b(&sb.path), lno, if lno == 1 { "" } else { "s" });
+            let path = b(&sb.path);
+            die!(Q_(lno as u64, "file {} has only {} line", "file {} has only {} lines"), path, lno);
         }
         let bottom = bottom.max(1);
         let top = if top < 1 || lno < top { lno } else { top };

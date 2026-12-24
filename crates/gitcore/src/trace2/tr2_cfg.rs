@@ -39,7 +39,7 @@ pub fn list_config(at: At) {
 pub fn list_env_vars(at: At) {
     let kvi = KeyValueInfo::from_param();
     for name in load_list(Var::EnvVars).strings() {
-        let value = std::str::from_utf8(name).ok().and_then(getenv).filter(|v| !v.is_empty());
+        let value = getenv(name).filter(|v| !v.is_empty());
         if let Some(value) = value {
             def_param_at(at, name, Some(&value), &kvi);
         }

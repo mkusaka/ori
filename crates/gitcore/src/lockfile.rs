@@ -80,11 +80,11 @@ fn read_lock_pid(pid_path: &[u8]) -> Option<u64> {
         return None;
     }
     strbuf::rtrim(&mut content);
-    let pid = content
-        .strip_prefix(b"pid ")
-        .and_then(|v| std::str::from_utf8(v).ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&v| v > 0);
+    let pid = content.strip_prefix(b"pid ").and_then(|val| {
+        let val = crate::cstdlib::c_str(val);
+        let (pid, len) = crate::parse::strtoumax(val, 10);
+        (pid > 0 && len == val.len()).then_some(pid)
+    });
     if pid.is_none() {
         warning!("malformed lock pid file '{}'", b(pid_path));
     }
@@ -94,9 +94,9 @@ fn read_lock_pid(pid_path: &[u8]) -> Option<u64> {
 pub fn unable_to_lock_message(path: &[u8], err: i32) -> Vec<u8> {
     let abs = absolute_path(path);
     if err != libc::EEXIST {
-        return xstrfmt!("Unable to create '{}.lock': {}", b(&abs), strerror(err));
+        return xstrfmt!(_("Unable to create '{}.lock': {}"), b(&abs), strerror(err));
     }
-    let mut buf = xstrfmt!("Unable to create '{}': {}.\n\n", b(&lock_path(&abs)), strerror(err));
+    let mut buf = xstrfmt!(_("Unable to create '{}': {}.\n\n"), b(&lock_path(&abs)), strerror(err));
     let mut status = None;
     if let Some(pid) = read_lock_pid(&pid_path(&abs)) {
         // SAFETY: signal 0 only checks for the existence of the process.
@@ -110,16 +110,19 @@ pub fn unable_to_lock_message(path: &[u8], err: i32) -> Vec<u8> {
     match status {
         Some((pid, true)) => addf!(
             &mut buf,
-            "Lock may be held by process {}; if no git process is running, the lock file may be stale (PIDs can be reused)",
+            _(
+                "Lock may be held by process {}; if no git process is running, the lock file may be stale (PIDs can be reused)"
+            ),
             pid
         ),
         Some((pid, false)) => addf!(
             &mut buf,
-            "Lock was held by process {}, which is no longer running; the lock file appears to be stale",
+            _("Lock was held by process {}, which is no longer running; the lock file appears to be stale"),
             pid
         ),
-        None => buf.extend_from_slice(
-            b"Another git process seems to be running in this repository, or the lock file may be stale",
+        None => addf!(
+            &mut buf,
+            _("Another git process seems to be running in this repository, or the lock file may be stale")
         ),
     }
     buf

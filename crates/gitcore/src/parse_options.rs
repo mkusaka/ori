@@ -7,10 +7,11 @@
 //! earlier options. `docs/PORTING.md` has a usage guide.
 
 use crate::abspath::prefix_filename_except_for_dash;
+use crate::gettext::gettext;
 use crate::parse::{git_env_bool, git_parse_signed, git_parse_unsigned};
 use crate::precompose_utf8::precompose_argv_prefix;
 use crate::stdio;
-use crate::usage::{b, bug_fmt, bug_if_bug, bug_report_fmt, die_message_fmt, errno, set_errno};
+use crate::usage::{b, bug_fmt, bug_if_bug, bug_report_fmt, errno, set_errno};
 use crate::utf8::utf8_strwidth;
 use crate::wrapper::is_missing_file;
 use std::borrow::Cow;
@@ -867,7 +868,7 @@ fn do_get_value(p: &mut ParseOptCtx<'_>, opt: &Opt<'_>, flags: u32, cmd_arg: &mu
             if is_optional && value.is_none() {
                 // Upstream passes NULL to stat(), which fails with EFAULT.
                 set_errno(libc::EFAULT);
-                die_errno!("could not stat (null)");
+                die_errno!("could not stat {}", "(null)");
             }
             if !(is_optional && value.as_deref().is_some_and(is_missing_file)) {
                 v.store(value);
@@ -1025,10 +1026,15 @@ struct ParsedOption<'o, 'a> {
     flags: u32,
 }
 
+impl ParsedOption<'_, '_> {
+    fn no(&self) -> &'static str {
+        if self.flags & OPT_UNSET != 0 { "no-" } else { "" }
+    }
+}
+
 impl fmt::Display for ParsedOption<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let no = if self.flags & OPT_UNSET != 0 { "no-" } else { "" };
-        write!(f, "--{no}{}", b(self.option.long()))
+        write!(f, "--{}{}", self.no(), b(self.option.long()))
     }
 }
 
@@ -1139,7 +1145,14 @@ fn parse_long_opt(p: &mut ParseOptCtx<'_>, arg: &[u8], options: &[Opt<'_>]) -> P
     match result {
         LongOptLookup::Unknown => ParseOptResult::Unknown,
         LongOptLookup::Ambiguous(found, other) => {
-            error!("ambiguous option: {} (could be {} or {})", b(arg), other, found);
+            error!(
+                "ambiguous option: {} (could be --{}{} or --{}{})",
+                b(arg),
+                other.no(),
+                b(other.option.long()),
+                found.no(),
+                b(found.option.long())
+            );
             ParseOptResult::HelpError
         }
         LongOptLookup::Abbrev(found, stuck) | LongOptLookup::Exact(found, stuck) => {
@@ -1450,7 +1463,7 @@ fn preprocess_options<'a>(options: &[Opt<'a>]) -> Option<(Vec<Opt<'a>>, Vec<[&'a
             Opt {
                 short_name: opt.short_name,
                 long_name: Some(long_name),
-                help: Some(Cow::Owned(xstrfmt!("alias of --{}", b(source)))),
+                help: Some(Cow::Owned(xstrfmt!(_("alias of --{}"), b(source)))),
                 flags: orig.flags | opt.flags | PARSE_OPT_FROM_ALIAS,
                 ..orig.clone()
             }
@@ -1779,15 +1792,16 @@ pub fn early_scan_options(
 fn usage_argh(opt: &Opt<'_>, out: &mut Vec<u8>) -> usize {
     let literal =
         opt.has(PARSE_OPT_LITERAL_ARGHELP) || opt.argh.is_none_or(|a| a.iter().any(|c| b"()<>[]|".contains(c)));
-    let (open, close) = match (opt.has(PARSE_OPT_OPTARG), opt.long_name.is_some(), literal) {
-        (true, true, true) => ("[=", "]"),
-        (true, true, false) => ("[=<", ">]"),
-        (true, false, true) => ("[", "]"),
-        (true, false, false) => ("[<", ">]"),
-        (false, _, true) => (" ", ""),
-        (false, _, false) => (" <", ">"),
+    let argh = gettext(opt.argh.unwrap_or(b"..."));
+    let argh = b(&argh);
+    let text = match (opt.has(PARSE_OPT_OPTARG), opt.long_name.is_some(), literal) {
+        (true, true, true) => xstrfmt!("[={argh}]"),
+        (true, true, false) => tr!("[=<{argh}>]").0,
+        (true, false, true) => xstrfmt!("[{argh}]"),
+        (true, false, false) => tr!("[<{argh}>]").0,
+        (false, _, true) => xstrfmt!(" {argh}"),
+        (false, _, false) => tr!(" <{argh}>").0,
     };
-    let text = xstrfmt!("{open}{}{close}", b(opt.argh.unwrap_or(b"...")));
     out.extend_from_slice(&text);
     utf8_strwidth(&text) as usize
 }
@@ -1824,10 +1838,12 @@ fn usage_print_flag<'a>(opt: &Opt<'a>, out: &mut Vec<u8>) -> (usize, Option<&'a 
         out.extend_from_slice(if plain { b"--" } else { b"--[no-]" });
         out.extend_from_slice(long_name);
     }
-    if matches!(opt.kind, Kind::Number(_)) {
-        out.extend_from_slice(b"-NUM");
-    }
     let mut width = out.len() - start;
+    if matches!(opt.kind, Kind::Number(_)) {
+        let text = gettext(b"-NUM");
+        out.extend_from_slice(&text);
+        width += utf8_strwidth(&text) as usize;
+    }
     if opt.has(PARSE_OPT_LITERAL_ARGHELP) || !opt.has(PARSE_OPT_NOARG) {
         width += usage_argh(opt, out);
     }
@@ -1843,7 +1859,7 @@ fn usage_print_option(opt: &Opt<'_>, all_opts: &[Opt<'_>], full: bool, need_newl
         out.push(b'\n');
         *need_newline = false;
         if !opt.help_text().is_empty() {
-            out.extend_from_slice(opt.help_text());
+            out.extend_from_slice(&gettext(opt.help_text()));
             out.push(b'\n');
         }
         return;
@@ -1866,11 +1882,11 @@ fn usage_print_option(opt: &Opt<'_>, all_opts: &[Opt<'_>], full: bool, need_newl
 
     if let Kind::Alias(source) = opt.kind {
         usage_padding(out, pos);
-        addf!(*out, "alias of --{}\n", b(source));
+        addf!(*out, "{}\n", tr!("alias of --{}", b(source)));
         return;
     }
 
-    for line in opt.help_text().split_inclusive(|&c| c == b'\n') {
+    for line in gettext(opt.help_text()).split_inclusive(|&c| c == b'\n') {
         usage_padding(out, pos);
         out.extend_from_slice(line);
         pos = 0;
@@ -1884,7 +1900,7 @@ fn usage_print_option(opt: &Opt<'_>, all_opts: &[Opt<'_>], full: bool, need_newl
         out.extend_from_slice(USAGE_INDENT);
         addf!(*out, "--{}", b(name));
         usage_padding(out, USAGE_INDENT.len() + 2 + name.len());
-        addf!(*out, "opposite of --no-{}\n", b(name));
+        addf!(*out, "{}\n", tr!("opposite of --no-{}", b(name)));
     }
 }
 
@@ -1893,21 +1909,30 @@ fn format_usage(usage: &[&[u8]], opts: &[Opt<'_>], full: bool, shell_eval: bool)
     if shell_eval {
         out.extend_from_slice(b"cat <<\\EOF\n");
     }
-    let mut prefix = "usage: ";
+    // Assuming that the translation has "%s" once, its length is that of the
+    // "usage: " part.
+    let usage_len = tr!("usage: {}", "").0.len();
+    let mut first = true;
     let mut saw_empty_line = false;
     for str in usage {
+        let str = gettext(str);
         saw_empty_line |= str.is_empty();
         for (j, line) in str.split(|&c| c == b'\n').enumerate() {
             if saw_empty_line {
                 if !line.is_empty() {
-                    addf!(out, "    {}", b(line));
+                    addf!(out, "{}", tr!("    {}", b(line)));
                 }
+            } else if j > 0 {
+                addf!(out, "{}", tr!("{:2$}{}", "", b(line), usage_len));
+            } else if first {
+                addf!(out, "{}", tr!("usage: {}", b(line)));
             } else {
-                addf!(out, "{}{}", if j == 0 { prefix } else { "       " }, b(line));
+                // The colon should align with the one of "usage: ".
+                addf!(out, "{}", tr!("   or: {}", b(line)));
             }
             out.push(b'\n');
         }
-        prefix = "   or: ";
+        first = false;
     }
     let mut need_newline = true;
     for opt in opts {
@@ -1972,9 +1997,9 @@ pub fn show_usage_with_options_if_asked(args: &[Vec<u8>], usage: &[impl AsRef<[u
     stdio::exit(0)
 }
 
-/// `usage_msg_opt()` and `usage_msg_optf()`; call with `format_args!()`.
-pub fn usage_msg_opt(msg: fmt::Arguments<'_>, usage: &[impl AsRef<[u8]>], options: &[Opt<'_>]) -> ! {
-    die_message_fmt(format_args!("{msg}\n")); // The extra \n is intentional.
+/// `usage_msg_opt()` and `usage_msg_optf()`; call with `tr!()`.
+pub fn usage_msg_opt(msg: impl fmt::Display, usage: &[impl AsRef<[u8]>], options: &[Opt<'_>]) -> ! {
+    die_message!("{}\n", msg); // The extra \n is intentional.
     usage_with_options(usage, options)
 }
 

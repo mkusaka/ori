@@ -31,7 +31,7 @@ pub fn cmd_unpack_file(args: Vec<Vec<u8>>, _prefix: Option<&'static [u8]>, _repo
     if args.len() != 2 {
         usagef!("{}", USAGE);
     }
-    let Some(oid) = repo_get_oid(r, &args[1]) else { die!("Not a valid object name {}", b(&args[1])) };
+    let Some(oid) = repo_get_oid(r, &args[1]) else { die!(raw "Not a valid object name {}", b(&args[1])) };
     repo_config(Some(r), &mut |var, value, kvi| git_default_config(var, value, kvi));
     puts(create_temp_file(&oid));
     0

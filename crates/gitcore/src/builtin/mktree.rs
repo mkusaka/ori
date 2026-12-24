@@ -52,8 +52,8 @@ fn mktree_line(repo: &'static Repository, buf: &[u8], nul_term_line: bool, mut a
     allow_missing |= s_isgitlink(mode);
 
     let unquoted = (!nul_term_line && path.starts_with(b"\"")).then(|| match unquote_c_style(path) {
-        Some((unquoted, b"")) => unquoted,
-        _ => die!("invalid quoting"),
+        Some((unquoted, _)) => unquoted,
+        None => die!("invalid quoting"),
     });
     let path = c_str(unquoted.as_deref().unwrap_or(path));
 

@@ -4,6 +4,7 @@
 use crate::commit_slab::CommitSlab;
 use crate::editor::launch_sequence_editor;
 use crate::environment::{DEFAULT_ABBREV, comment_line_str};
+use crate::gettext::{Translated, translated};
 use crate::object_name::repo_find_unique_abbrev;
 use crate::path::file_exists;
 use crate::repository::{Repository, the_repository};
@@ -45,7 +46,31 @@ fn get_missing_commit_check_level() -> MissingCommitCheckLevel {
     }
 }
 
-const TODO_HELP: &str = "
+pub fn append_todo_help(
+    command_count: usize,
+    shortrevisions: Option<&[u8]>,
+    shortonto: Option<&[u8]>,
+    buf: &mut Vec<u8>,
+) {
+    let comment = comment_line_str();
+    let edit_todo = if let (Some(shortrevisions), Some(shortonto)) = (shortrevisions, shortonto) {
+        buf.push(b'\n');
+        let header = trn!(
+            command_count as u64,
+            "Rebase {} onto {} ({} command)",
+            "Rebase {} onto {} ({} commands)",
+            b(shortrevisions),
+            b(shortonto),
+            command_count
+        );
+        commented_addf(buf, &comment, format_args!("{}", header));
+        false
+    } else {
+        true
+    };
+
+    let mut add = |msg: Translated| add_commented_lines(buf, &msg.0, &comment);
+    add(tr!("
 Commands:
 p, pick <commit> = use commit
 r, reword <commit> = use commit, but edit the commit message
@@ -69,42 +94,19 @@ u, update-ref <ref> = track a placeholder for the <ref> to be updated
                       updated at the end of the rebase
 
 These lines can be re-ordered; they are executed from top to bottom.
-";
-
-pub fn append_todo_help(
-    command_count: usize,
-    shortrevisions: Option<&[u8]>,
-    shortonto: Option<&[u8]>,
-    buf: &mut Vec<u8>,
-) {
-    let comment = comment_line_str();
-    let edit_todo = if let (Some(shortrevisions), Some(shortonto)) = (shortrevisions, shortonto) {
-        buf.push(b'\n');
-        let commands = if command_count == 1 { "command" } else { "commands" };
-        commented_addf(
-            buf,
-            &comment,
-            format_args!("Rebase {} onto {} ({} {})", b(shortrevisions), b(shortonto), command_count, commands),
-        );
-        false
-    } else {
-        true
-    };
-
-    let mut add = |msg: &str| add_commented_lines(buf, msg.as_bytes(), &comment);
-    add(TODO_HELP);
+"));
 
     add(if get_missing_commit_check_level() == MissingCommitCheckLevel::Error {
-        "\nDo not remove any line. Use 'drop' explicitly to remove a commit.\n"
+        tr!("\nDo not remove any line. Use 'drop' explicitly to remove a commit.\n")
     } else {
-        "\nIf you remove a line here THAT COMMIT WILL BE LOST.\n"
+        tr!("\nIf you remove a line here THAT COMMIT WILL BE LOST.\n")
     });
 
     add(if edit_todo {
-        "\nYou are editing the todo file of an ongoing interactive rebase.\n\
-         To continue rebase after editing, run:\n    git rebase --continue\n\n"
+        tr!("\nYou are editing the todo file of an ongoing interactive rebase.\n\
+         To continue rebase after editing, run:\n    git rebase --continue\n\n")
     } else {
-        "\nHowever, if you remove everything, the rebase will be aborted.\n\n"
+        tr!("\nHowever, if you remove everything, the rebase will be aborted.\n\n")
     });
 }
 
@@ -157,7 +159,7 @@ pub fn edit_todo_list(
     }
 
     if new_todo.parse_insn_buffer(r, opts) != 0 {
-        eprintf!("{}", EDIT_TODO_LIST_ADVICE);
+        eprintf!("{}", translated(EDIT_TODO_LIST_ADVICE));
         return -4;
     }
 
@@ -215,18 +217,14 @@ fn todo_list_check(old_todo: &TodoList, new_todo: &TodoList) -> i32 {
     }
 
     // Make the list user-friendly and display
-    eprintf!(
-        "Warning: some commits may have been dropped accidentally.\nDropped commits (newer to older):\n{}",
-        b(&missing)
-    );
+    eprintf!(_("Warning: some commits may have been dropped accidentally.\nDropped commits (newer to older):\n"));
+    eprintf!("{}", b(&missing));
 
-    eprintf!(
-        "To avoid this message, use \"drop\" to explicitly remove a commit.\n\n\
+    eprintf!(_("To avoid this message, use \"drop\" to explicitly remove a commit.\n\n\
          Use 'git config rebase.missingCommitsCheck' to change the level of warnings.\n\
-         The possible behaviours are: ignore, warn, error.\n\n"
-    );
+         The possible behaviours are: ignore, warn, error.\n\n"));
 
-    eprintf!("{}", EDIT_TODO_LIST_ADVICE);
+    eprintf!("{}", translated(EDIT_TODO_LIST_ADVICE));
 
     i32::from(check_level == MissingCommitCheckLevel::Error)
 }

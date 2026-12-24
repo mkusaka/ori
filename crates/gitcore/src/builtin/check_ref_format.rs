@@ -35,7 +35,7 @@ fn check_ref_format_branch(arg: &[u8]) -> i32 {
     let mut sb = Vec::new();
     let is_valid = check_branch_ref(r, &mut sb, arg);
     let Some(name) = sb.strip_prefix(b"refs/heads/").filter(|_| is_valid) else {
-        die!("'{}' is not a valid branch name", b(arg));
+        die!(raw "'{}' is not a valid branch name", b(arg));
     };
     printf!("{}\n", b(name));
     0

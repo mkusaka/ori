@@ -8,6 +8,7 @@ use crate::config::repo_config;
 use crate::dir::{add_untracked_cache, remove_dir_recursively, remove_untracked_cache};
 use crate::environment::{ASSUME_UNCHANGED, git_default_config};
 use crate::fsmonitor_settings::{FsmonitorMode, FsmonitorReason};
+use crate::gettext::Translated;
 use crate::hash::ObjectId;
 use crate::hex::{get_oid_hex, parse_oid_hex};
 use crate::lockfile::{LockFile, unable_to_lock_die};
@@ -105,7 +106,7 @@ fn avoid_racy() {
 
 /// Whether the stat data of the directory changes when, and only when, an entry
 /// is added to or removed from it.
-fn check_mtime_dir() -> Result<(), &'static str> {
+fn check_mtime_dir() -> Result<(), Translated> {
     let mut base = StatData::new(&xstat_mtime_dir());
     eprintf!(".");
 
@@ -114,7 +115,7 @@ fn check_mtime_dir() -> Result<(), &'static str> {
     let st = xstat_mtime_dir();
     if base.compare(&st) == 0 {
         close(fd);
-        return Err("directory stat info does not change after adding a new file");
+        return Err(tr!("directory stat info does not change after adding a new file"));
     }
     base = StatData::new(&st);
     eprintf!(".");
@@ -124,7 +125,7 @@ fn check_mtime_dir() -> Result<(), &'static str> {
     let st = xstat_mtime_dir();
     if base.compare(&st) == 0 {
         close(fd);
-        return Err("directory stat info does not change after adding a new directory");
+        return Err(tr!("directory stat info does not change after adding a new directory"));
     }
     base = StatData::new(&st);
     eprintf!(".");
@@ -133,14 +134,14 @@ fn check_mtime_dir() -> Result<(), &'static str> {
     write_or_die(fd, b"data");
     close(fd);
     if base.compare(&xstat_mtime_dir()) != 0 {
-        return Err("directory stat info changes after updating a file");
+        return Err(tr!("directory stat info changes after updating a file"));
     }
     eprintf!(".");
 
     avoid_racy();
     close(create_file("new-dir/new"));
     if base.compare(&xstat_mtime_dir()) != 0 {
-        return Err("directory stat info changes after adding a file inside subdirectory");
+        return Err(tr!("directory stat info changes after adding a file inside subdirectory"));
     }
     eprintf!(".");
 
@@ -148,7 +149,7 @@ fn check_mtime_dir() -> Result<(), &'static str> {
     xunlink("newfile");
     let st = xstat_mtime_dir();
     if base.compare(&st) == 0 {
-        return Err("directory stat info does not change after deleting a file");
+        return Err(tr!("directory stat info does not change after deleting a file"));
     }
     base = StatData::new(&st);
     eprintf!(".");
@@ -157,7 +158,7 @@ fn check_mtime_dir() -> Result<(), &'static str> {
     xunlink("new-dir/new");
     xrmdir(&get_mtime_path("new-dir"));
     if base.compare(&xstat_mtime_dir()) == 0 {
-        return Err("directory stat info does not change after deleting a directory");
+        return Err(tr!("directory stat info does not change after deleting a directory"));
     }
     Ok(())
 }
@@ -168,13 +169,13 @@ fn test_if_untracked_cache_is_supported() -> bool {
         die_errno!("Could not make temporary directory");
     }
     set_mtime_dir(dir);
-    eprintf!("Testing mtime in '{}' ", b(&xgetcwd()));
+    eprintf!(_("Testing mtime in '{}' "), b(&xgetcwd()));
     stdio::atexit(remove_test_directory);
 
     let supported = match check_mtime_dir() {
         Ok(()) => {
             xrmdir(&mtime_dir());
-            eprintf!(" OK\n");
+            eprintf!("{}\n", tr!(" OK"));
             true
         }
         Err(msg) => {
@@ -892,7 +893,7 @@ pub fn cmd_update_index(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo
             if old != format as u32 {
                 index.mark_changed(SOMETHING_CHANGED);
             }
-            report!(s, "index-version: was {}, set to {}", old, format);
+            report!(s, _("index-version: was {}, set to {}"), old, format);
         }
     }
 
@@ -949,7 +950,7 @@ pub fn cmd_update_index(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo
                 );
             }
             remove_untracked_cache(&index);
-            report!(s, "Untracked cache disabled");
+            report!(s, _("Untracked cache disabled"));
         }
         UC_TEST => {
             setup_work_tree(r);
@@ -963,7 +964,7 @@ pub fn cmd_update_index(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo
                 );
             }
             add_untracked_cache(&index);
-            report!(s, "Untracked cache enabled for '{}'", b(r.work_tree().unwrap_or(b"(null)")));
+            report!(s, _("Untracked cache enabled for '{}'"), b(r.work_tree().unwrap_or(b"(null)")));
         }
         mode => BUG!("bad untracked_cache value: {}", mode),
     }
@@ -987,14 +988,14 @@ pub fn cmd_update_index(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo
                 warning!("core.fsmonitor is unset; set it if you really want to enable fsmonitor");
             }
             index.add_fsmonitor();
-            report!(s, "fsmonitor enabled");
+            report!(s, _("fsmonitor enabled"));
         }
         Some(false) => {
             if r.fsmonitor_mode() > FsmonitorMode::Disabled {
                 warning!("core.fsmonitor is set; remove it if you really want to disable fsmonitor");
             }
             index.remove_fsmonitor();
-            report!(s, "fsmonitor disabled");
+            report!(s, _("fsmonitor disabled"));
         }
         None => {}
     }
@@ -1007,7 +1008,7 @@ pub fn cmd_update_index(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo
             unable_to_lock_die(r.index_file(), lock_error);
         }
         if !index.write_locked(&mut lock_file, COMMIT_LOCK) {
-            die!("Unable to write new index file");
+            die!(raw "Unable to write new index file");
         }
     }
     lock_file.rollback();

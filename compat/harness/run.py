@@ -53,7 +53,7 @@ def parse_tap(text):
                 skip_all = s.group(1) or "unspecified"
         elif line.startswith("Bail out!"):
             bail = line
-    return tests, plan, skip_all, bail
+    return tests, plan, skip_all, bail, unported
 
 
 def parse_subject(text):
@@ -84,8 +84,8 @@ exec "{program}" "$@"
     return directory
 
 
-def run_one(script, impl_dir, lane, out, timeout, verbose, trace=False):
-    root = Path(tempfile.mkdtemp(prefix="o", dir=out / "tmp"))
+def run_one(script, impl_dir, lane, out, tmp, ports, timeout, verbose, trace=False):
+    root = Path(tempfile.mkdtemp(prefix="o", dir=tmp))
     keep = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR")
     env = {k: os.environ[k] for k in keep if k in os.environ}
     env.update(LANES[lane], TEST_OUTPUT_DIRECTORY=str(root), LANG="C", LC_ALL="C",
@@ -93,7 +93,7 @@ def run_one(script, impl_dir, lane, out, timeout, verbose, trace=False):
                GIT_TEST_EXT_CHAIN_LINT="0")
     # GIT_TEST_HTTPD and GIT_TEST_GIT_DAEMON stay unset: upstream then runs
     # those tests when a server is available and skips them otherwise.
-    port = 10000 * (1 + list(LANES).index(lane)) + int(re.match(r"t(\d+)", script)[1])
+    port = ports + int(re.match(r"t(\d+)", script)[1])
     env.update({name: str(port) for name in PORTS})
     tap = out / "tap" / (script[:-3] + ".tap")
     if trace:
@@ -117,7 +117,7 @@ def run_one(script, impl_dir, lane, out, timeout, verbose, trace=False):
             pass
         p.wait()
     text = tap.read_text(errors="replace")
-    tests, plan, skip_all, bail = parse_tap(text)
+    tests, plan, skip_all, bail, unported = parse_tap(text)
     if verbose:
         for f in (root / "test-results").glob("*.out"):
             shutil.copy(f, out / "tap" / (script[:-3] + ".log"))
@@ -125,7 +125,7 @@ def run_one(script, impl_dir, lane, out, timeout, verbose, trace=False):
     shutil.rmtree(root, ignore_errors=True)
     return {"script": script, "exit": rc, "timeout": timed_out, "plan": plan,
             "skip_all": skip_all, "bail": bail, "seconds": round(time.time() - start, 2),
-            "tests": tests, **({"subject": parse_subject(text)} if trace else {})}
+            "tests": tests, **({"unported": unported} if unported else {}), **({"subject": parse_subject(text)} if trace else {})}
 
 
 def main():
@@ -136,6 +136,10 @@ def main():
     ap.add_argument("--label")
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--timeout", type=int, default=1800)
+    ap.add_argument("--tmp", type=Path,
+                    help="where the scripts run instead of below .work, such as /tmp/g; the socket of gpg-agent"
+                    " needs a path as short as this, or the GPG tests are skipped")
+    ap.add_argument("--ports", type=int, help="added to the number of a script for the port of its server")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--update", action="store_true",
                     help="keep the records of all other scripts; the binary must be the same")
@@ -143,6 +147,12 @@ def main():
                     help="record which tests start the implementation (for upstream)")
     ap.add_argument("tests", nargs="*", help="globs such as 't00*'; default: all")
     a = ap.parse_args()
+    scripts = sorted(p.name for p in (UP / "t").glob("t[0-9]*.sh"))
+    if a.tests:
+        scripts = [s for s in scripts if any(fnmatch.fnmatch(s, g.rstrip("*") + "*") for g in a.tests)]
+    if not scripts:
+        # before anything is removed: a run of nothing must not look like one without failures
+        sys.exit(f"no test scripts to run in {UP / 't'}; is ORI_WORK right?")
     out = WORK / "runs" / (a.label or a.impl) / a.lane
     old_meta, records = {}, {}
     if a.update:
@@ -151,14 +161,14 @@ def main():
     else:
         shutil.rmtree(out, ignore_errors=True)
     (out / "tap").mkdir(parents=True, exist_ok=True)
-    shutil.rmtree(out / "tmp", ignore_errors=True)
-    (out / "tmp").mkdir()
+    if not a.tmp:
+        shutil.rmtree(out / "tmp", ignore_errors=True)
+    tmp = a.tmp or out / "tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    ports = a.ports if a.ports is not None else 10000 * (1 + list(LANES).index(a.lane))
     impl = Path(a.ori_dir) if a.impl == "ori" else None
     if a.trace_subject:
         impl = make_tracer(UP, out / "tracer")
-    scripts = sorted(p.name for p in (UP / "t").glob("t[0-9]*.sh"))
-    if a.tests:
-        scripts = [s for s in scripts if any(fnmatch.fnmatch(s, g.rstrip("*") + "*") for g in a.tests)]
     binary = (impl or UP) / "git"
     meta = {"impl": a.impl, "lane": a.lane, "os": platform.system(), "release": platform.release(),
             "machine": platform.machine(), "scripts": len(scripts), "started": time.strftime("%FT%T%z"),
@@ -186,7 +196,7 @@ def main():
     totals = {}
     timing = {s: r["seconds"] for s, r in records.items()}
     with open(out / "results.jsonl.new", "w") as fh, cf.ThreadPoolExecutor(a.jobs) as ex:
-        futs = [ex.submit(run_one, s, impl, a.lane, out, a.timeout, a.verbose, a.trace_subject) for s in scripts]
+        futs = [ex.submit(run_one, s, impl, a.lane, out, tmp, ports, a.timeout, a.verbose, a.trace_subject) for s in scripts]
         for i, f in enumerate(cf.as_completed(futs), 1):
             r = f.result()
             records.pop(r["script"], None)
@@ -202,7 +212,8 @@ def main():
             fh.write(json.dumps(record, sort_keys=True) + "\n")
     (out / "results.jsonl.new").replace(out / "results.jsonl")
     (out / "timing.json").write_text(json.dumps(timing, sort_keys=True, indent=0))
-    shutil.rmtree(out / "tmp", ignore_errors=True)
+    if not a.tmp:
+        shutil.rmtree(tmp, ignore_errors=True)
     print(json.dumps(totals, sort_keys=True))
 
 

@@ -7,6 +7,7 @@ use crate::bisect::{
 };
 use crate::commit::{lookup_commit_reference, lookup_commit_reference_by_name};
 use crate::copy::copy_fd;
+use crate::ctype::isspace;
 use crate::hash::ObjectId;
 use crate::object_name::{GetOidError, repo_get_oid, repo_get_oid_commit, repo_get_oid_with_flags};
 use crate::pager::isatty;
@@ -99,6 +100,9 @@ fn write_in_file(path: &[u8], append: bool, args: fmt::Arguments<'_>) -> i32 {
         return error_errno!("cannot open file '{}' in mode '{}'", b(path), if append { "a" } else { "w" });
     };
     fp.printf(args);
+    if fp.error() {
+        return error_errno!("could not write to file '{}'", b(path));
+    }
     if fp.close() { 0 } else { -1 }
 }
 
@@ -163,9 +167,10 @@ fn bisect_reset(commit: Option<&[u8]>, quiet: bool) -> i32 {
         }
         branch.extend_from_slice(commit);
     } else if strbuf::read_file(&mut branch, &git_path("BISECT_START")) == 0 {
-        printf!("We are not bisecting.\n");
+        printf!(_("We are not bisecting.\n"));
     } else {
         strbuf::rtrim(&mut branch);
+        branch.truncate(strbuf::until_nul(&branch).len());
     }
 
     if !branch.is_empty() && !get_main_ref_store(the_repository()).ref_exists(b"BISECT_HEAD") {
@@ -216,7 +221,7 @@ fn read_reset_when_found() -> Option<ResetWhenFound> {
         return None;
     }
     strbuf::trim(&mut value);
-    parse_reset_when_found(&value)
+    parse_reset_when_found(strbuf::until_nul(&value))
 }
 
 fn bisect_reset_when_found(mode: ResetWhenFound) -> i32 {
@@ -300,7 +305,7 @@ fn decide_next(terms: &BisectTerms, current_term: Option<&[u8]>, missing_good: b
         if !isatty(0) {
             return 0;
         }
-        let yesno = git_prompt(b"Are you sure [Y/n]? ", PROMPT_ECHO);
+        let yesno = git_prompt(&tr!("Are you sure [Y/n]? ").0, PROMPT_ECHO);
         return -i32::from(yesno.starts_with(b"N") || yesno.starts_with(b"n"));
     }
 
@@ -349,11 +354,18 @@ fn bisect_status(terms: &BisectTerms) -> (u32, bool) {
 fn bisect_print_status(terms: &BisectTerms) {
     let (good, bad) = (b(terms.good()), b(terms.bad()));
     let buf = match bisect_status(terms) {
-        (0, false) => xstrfmt!("status: waiting for both '{}' and '{}' commits\n", good, bad),
-        (0, true) => xstrfmt!("status: waiting for '{}' commit(s), '{}' commit known\n", good, bad),
+        (0, false) => xstrfmt!(_("status: waiting for both '{}' and '{}' commits\n"), good, bad),
+        (0, true) => xstrfmt!(_("status: waiting for '{}' commit(s), '{}' commit known\n"), good, bad),
         (nr, false) => {
-            let s = if nr == 1 { "" } else { "s" };
-            xstrfmt!("status: waiting for '{}' commit, {} '{}' commit{} known\n", bad, nr, good, s)
+            trn!(
+                nr as u64,
+                "status: waiting for '{}' commit, {} '{}' commit known\n",
+                "status: waiting for '{}' commit, {} '{}' commits known\n",
+                bad,
+                nr,
+                good
+            )
+            .0
         }
         // If we had both, we'd already be started, and shouldn't get here.
         (_, true) => return,
@@ -373,7 +385,7 @@ fn getline_lf(fp: &mut Stream) -> Option<Vec<u8>> {
         return None;
     }
     line.pop_if(|c| *c == b'\n');
-    Some(line)
+    Some(strbuf::until_nul(&line).to_vec())
 }
 
 fn get_terms(terms: &mut BisectTerms, file_missing_is_ok: bool) -> i32 {
@@ -390,7 +402,7 @@ fn bisect_terms(terms: &mut BisectTerms, option: Option<&[u8]>) -> i32 {
     }
     match option {
         None => printf!(
-            "Your current terms are '{}' for the old state\nand '{}' for the new state.\n",
+            _("Your current terms are '{}' for the old state\nand '{}' for the new state.\n"),
             b(terms.good()),
             b(terms.bad())
         ),
@@ -411,9 +423,11 @@ fn bisect_append_log_quoted(argv: &[Vec<u8>]) -> i32 {
     let Some(mut fp) = fopen_write(&git_path("BISECT_LOG"), libc::O_APPEND) else { return -1 };
     let mut orig_args = Vec::new();
     sq_quote_argv(&mut orig_args, argv);
-    fp.printf(format_args!("git bisect start{}\n", b(&orig_args)));
+    fp.write(b"git bisect start");
+    fp.printf(format_args!("{}\n", b(&orig_args)));
+    let ret = if fp.error() { -1 } else { 0 };
     fp.close();
-    0
+    ret
 }
 
 /// A walk over the commits that may be the first bad one, or `None` after an
@@ -582,6 +596,7 @@ fn bisect_start_1(terms: &mut BisectTerms, argv: &[Vec<u8>]) -> i32 {
         // Reset to the rev from where we started
         strbuf::read_file(&mut start_head, &start);
         strbuf::trim(&mut start_head);
+        start_head.truncate(strbuf::until_nul(&start_head).len());
         if !no_checkout {
             let mut cmd = ChildProcess::new();
             cmd.git_cmd = true;
@@ -645,11 +660,11 @@ fn bisect_autostart(terms: &mut BisectTerms) -> i32 {
     if !is_empty_or_missing_file(&git_path("BISECT_START")) {
         return 0;
     }
-    eprintf!("You need to start by \"git bisect start\"\n\n");
+    eprintf!("{}\n", tr!("You need to start by \"git bisect start\"\n"));
     if !isatty(0) {
         return -1;
     }
-    let yesno = git_prompt(b"Do you want me to do it for you [Y/n]? ", PROMPT_ECHO);
+    let yesno = git_prompt(&tr!("Do you want me to do it for you [Y/n]? ").0, PROMPT_ECHO);
     if yesno.first().is_some_and(|c| c.eq_ignore_ascii_case(&b'n')) { -1 } else { bisect_start(terms, &[]) }
 }
 
@@ -728,7 +743,7 @@ fn process_replay_line(terms: &mut BisectTerms, line: &[u8]) -> i32 {
     let line = strbuf::until_nul(line);
     let p = skip_blanks(line);
     let Some(p) = p.strip_prefix(b"git bisect").or_else(|| p.strip_prefix(b"git-bisect")) else { return 0 };
-    if !p.first().is_some_and(|c| c.is_ascii_whitespace() || *c == 0x0b) {
+    if !p.first().is_some_and(|&c| isspace(c)) {
         return 0;
     }
     let p = skip_blanks(p);
@@ -824,12 +839,12 @@ fn bisect_visualize(terms: &BisectTerms, argv: &[Vec<u8>]) -> i32 {
     cmd.arg("--bisect").arg("--");
     let mut names = Vec::new();
     strbuf::read_file(&mut names, &git_path("BISECT_NAMES"));
-    sq_dequote_to_vec(&names, &mut cmd.args);
+    sq_dequote_to_vec(strbuf::until_nul(&names), &mut cmd.args);
     run_command(&mut cmd)
 }
 
 fn do_bisect_run(command: &[u8]) -> i32 {
-    printf!("running {}\n", b(command));
+    printf!(_("running {}\n"), b(command));
     let mut cmd = ChildProcess::new();
     cmd.use_shell = true;
     cmd.arg(command);
@@ -958,11 +973,11 @@ fn bisect_run(terms: &mut BisectTerms, mut argv: &[Vec<u8>]) -> i32 {
                 error!("bisect run cannot continue any more");
             }
             BISECT_INTERNAL_SUCCESS_MERGE_BASE => {
-                stdio::puts("bisect run success");
+                stdio::puts(tr!("bisect run success"));
                 return BISECT_OK;
             }
             BISECT_INTERNAL_SUCCESS_1ST_BAD_FOUND => {
-                printf!("bisect found first '{}' commit\n", b(terms.bad()));
+                printf!(_("bisect found first '{}' commit\n"), b(terms.bad()));
             }
             _ => {
                 error!("bisect run failed: 'git bisect {}' exited with error code {}", b(&new_state), res);
@@ -1054,7 +1069,7 @@ pub fn cmd_bisect(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
         func(&args[1..], prefix)
     } else {
         let Some(cmd) = args.first() else {
-            usage_msg_opt(format_args!("need a command"), GIT_BISECT_USAGE, &options);
+            usage_msg_opt(tr!("need a command"), GIT_BISECT_USAGE, &options);
         };
         if cmd == b"help" {
             usage_with_options(GIT_BISECT_USAGE, &options);
@@ -1064,7 +1079,7 @@ pub fn cmd_bisect(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
             return error!("no terms defined");
         }
         if check_and_set_terms(&mut terms, cmd) != 0 || !(cmd == terms.good() || cmd == terms.bad()) {
-            usage_msg_opt(format_args!("unknown command: '{}'", b(cmd)), GIT_BISECT_USAGE, &options);
+            usage_msg_opt(tr!("unknown command: '{}'", b(cmd)), GIT_BISECT_USAGE, &options);
         }
         bisect_state(&mut terms, &args)
     };

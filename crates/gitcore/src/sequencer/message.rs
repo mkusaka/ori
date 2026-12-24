@@ -63,15 +63,16 @@ pub(super) fn write_message(buf: &[u8], filename: &[u8], append_eol: bool) -> i3
 /// -i" writes at the top of a squashed commit's message, commented out with
 /// the comment character.
 pub fn add_squash_combination_header(buf: &mut Vec<u8>, n: usize) {
-    addf!(*buf, "{} This is a combination of {} commits.", b(&comment_line_str()), n);
+    addf!(*buf, "{} ", b(&comment_line_str()));
+    addf!(*buf, _("This is a combination of {} commits."), n);
 }
 
-fn commit_message_header(n: usize, skip: bool) -> String {
+fn commit_message_header(n: usize, skip: bool) -> Translated {
     match (n, skip) {
-        (1, false) => "This is the 1st commit message:".into(),
-        (1, true) => "The 1st commit message will be skipped:".into(),
-        (n, false) => format!("This is the commit message #{n}:"),
-        (n, true) => format!("The commit message #{n} will be skipped:"),
+        (1, false) => tr!("This is the 1st commit message:"),
+        (1, true) => tr!("The 1st commit message will be skipped:"),
+        (n, false) => tr!("This is the commit message #{}:", n),
+        (n, true) => tr!("The commit message #{} will be skipped:", n),
     }
 }
 
@@ -131,9 +132,8 @@ pub(super) fn seen_fixup_edit_msg(ctx: &ReplayCtx) -> bool {
 /// surround commit messages and their comments.
 fn update_squash_message_for_fixup(msg: &mut Vec<u8>) {
     let comment = comment_line_str();
-    let headers = |i: usize| {
-        [false, true].map(|skip| [&comment[..], b" ", commit_message_header(i, skip).as_bytes(), b"\n"].concat())
-    };
+    let headers =
+        |i: usize| [false, true].map(|skip| [&comment[..], b" ", &commit_message_header(i, skip).0, b"\n"].concat());
     let mut commented = false;
     let copy_lines = |msg: &mut Vec<u8>, commented: bool, lines: &[u8]| {
         if commented {

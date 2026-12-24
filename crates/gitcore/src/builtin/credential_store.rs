@@ -24,7 +24,7 @@ fn parse_credential_file(
 ) -> bool {
     let Some(mut fh) = fopen_read(path) else {
         if !matches!(errno(), libc::ENOENT | libc::EACCES) {
-            die_errno!("unable to open {}", b(path));
+            die_errno!(raw "unable to open {}", b(path));
         }
         return false;
     };

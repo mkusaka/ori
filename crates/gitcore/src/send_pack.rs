@@ -571,7 +571,7 @@ pub fn send_pack(
     if let Some(mut demux) = demux {
         close(demux.out);
         if finish_async(&mut demux) != 0 {
-            ret = error!("error in sideband demultiplexer");
+            ret = error!(raw "error in sideband demultiplexer");
         }
     }
     if ret < 0 {

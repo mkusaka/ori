@@ -5,6 +5,7 @@ use crate::command_list::*;
 use crate::config::{git_config_int, parse_config_key, read_early_config, repo_config};
 use crate::dir::read_dir;
 use crate::exec_cmd::git_exec_path;
+use crate::gettext::{Translated, gettext, translated};
 use crate::levenshtein::levenshtein;
 use crate::pager::term_columns;
 use crate::parse::git_parse_maybe_bool_text;
@@ -18,7 +19,7 @@ use crate::stdio::{self, puts};
 use crate::string_list::StringList;
 use crate::usage::b;
 use crate::utf8::utf8_strwidth;
-use crate::version::{GIT_BUILT_FROM_COMMIT, GIT_VERSION};
+use crate::version::{GIT_BUILT_FROM_COMMIT, GIT_VERSION, LIBCURL_VERSION};
 use crate::wrapper::{getenv, sleep_millisec};
 use std::cell::Cell;
 
@@ -66,7 +67,7 @@ pub fn extract_cmds(mask: u32) -> Vec<CmdnameHelp<'static>> {
 fn print_command_list(cmds: &[CmdnameHelp<'_>], mask: u32, longest: usize) {
     for cmd in cmds.iter().filter(|cmd| cmd.category & mask != 0) {
         let pad = longest.saturating_sub(utf8_strwidth(cmd.name) as usize);
-        printf!("   {}   {:pad$}{}\n", b(cmd.name), "", b(cmd.help));
+        printf!("   {}   {:pad$}{}\n", b(cmd.name), "", b(&gettext(cmd.help)));
     }
 }
 
@@ -79,14 +80,14 @@ fn print_cmd_by_category(catdesc: &[(u32, &str)]) -> usize {
         if i > 0 {
             puts("");
         }
-        puts(desc);
+        puts(translated(desc));
         print_command_list(&cmds, *category, longest);
     }
     longest
 }
 
 pub fn list_common_cmds_help() {
-    puts("These are common Git commands used in various situations:");
+    puts(tr!("These are common Git commands used in various situations:"));
     puts("");
     print_cmd_by_category(COMMON_CATEGORIES);
 }
@@ -115,19 +116,21 @@ pub fn list_all_cmds_help(
     external_commands: Option<impl FnOnce() -> StringList>,
     aliases: Option<impl FnOnce() -> StringList<Vec<u8>>>,
 ) {
-    puts("See 'git help <command>' to read about a specific subcommand");
+    puts(tr!("See 'git help <command>' to read about a specific subcommand"));
     puts("");
     let mut longest = print_cmd_by_category(MAIN_CATEGORIES);
 
     if let Some(others) = external_commands.map(|f| f()).filter(|l| !l.is_empty()) {
-        puts("\nExternal commands");
+        puts("");
+        puts(tr!("External commands"));
         for name in others.strings() {
             printf!("   {}\n", b(name));
         }
     }
     if let Some(mut list) = aliases.map(|f| f()).filter(|l| !l.is_empty()) {
         list.sort();
-        puts("\nCommand aliases");
+        puts("");
+        puts(tr!("Command aliases"));
         for name in list.strings() {
             longest = longest.max(utf8_strwidth(name) as usize);
         }
@@ -257,7 +260,7 @@ pub fn list_commands(main_cmds: &Cmdnames, other_cmds: &Cmdnames) {
         puts("");
     }
     if !other_cmds.names.is_empty() {
-        puts("git commands available from elsewhere on your $PATH");
+        puts(tr!("git commands available from elsewhere on your $PATH"));
         puts("");
         pretty_print_cmdnames(other_cmds, colopts);
         puts("");
@@ -330,7 +333,7 @@ pub fn help_unknown_cmd(cmd: &[u8]) -> Vec<u8> {
     if autocorrect == Autocorrect::Prompt && !interactive {
         autocorrect = Autocorrect::Never;
     }
-    let not_a_command = || eprintf!("git: '{}' is not a git command. See 'git --help'.\n", b(cmd));
+    let not_a_command = || eprintf!("{}\n", tr!("git: '{}' is not a git command. See 'git --help'.", b(cmd)));
     if autocorrect == Autocorrect::Never {
         not_a_command();
         stdio::exit(1);
@@ -384,27 +387,30 @@ pub fn help_unknown_cmd(cmd: &[u8]) -> Vec<u8> {
     let similar_enough = best_similarity < SIMILARITY_FLOOR;
     if autocorrect != Autocorrect::Show && n == 1 && similar_enough {
         let assumed = names.swap_remove(0).name;
-        eprintf!("WARNING: You called a Git command named '{}', which does not exist.\n", b(cmd));
+        eprintf!("{}\n", tr!("WARNING: You called a Git command named '{}', which does not exist.", b(cmd)));
         match autocorrect {
             Autocorrect::Prompt => {
-                let answer = git_prompt(&xstrfmt!("Run '{}' instead [y/N]? ", b(&assumed)), PROMPT_ECHO);
+                let answer = git_prompt(&xstrfmt!(_("Run '{}' instead [y/N]? "), b(&assumed)), PROMPT_ECHO);
                 if !matches!(answer.first(), Some(b'y' | b'Y')) {
                     stdio::exit(1);
                 }
             }
             Autocorrect::Delay(tenths) => {
                 let seconds = f64::from(tenths as f32) / 10.0;
-                eprintf!("Continuing in {:.1} seconds, assuming that you meant '{}'.\n", seconds, b(&assumed));
+                eprintf!(
+                    "{}\n",
+                    tr!("Continuing in {:.1} seconds, assuming that you meant '{}'.", seconds, b(&assumed))
+                );
                 sleep_millisec(tenths.wrapping_mul(100));
             }
-            _ => eprintf!("Continuing under the assumption that you meant '{}'.\n", b(&assumed)),
+            _ => eprintf!("{}\n", tr!("Continuing under the assumption that you meant '{}'.", b(&assumed))),
         }
         return assumed;
     }
 
     not_a_command();
     if similar_enough {
-        eprintf!("\nThe most similar command{}\n", if n == 1 { " is" } else { "s are" });
+        eprintf!("{}\n", trn!(n as u64, "\nThe most similar command is", "\nThe most similar commands are"));
         for c in &names[..n] {
             eprintf!("\t{}\n", b(&c.name));
         }
@@ -413,7 +419,7 @@ pub fn help_unknown_cmd(cmd: &[u8]) -> Vec<u8> {
 }
 
 /// `help_unknown_ref()`: reports `error` about a reference, with suggestions.
-pub fn help_unknown_ref(name: &[u8], cmd: &str, error: &str) -> ! {
+pub fn help_unknown_ref(name: &[u8], cmd: &str, error: Translated) -> ! {
     let refs = get_main_ref_store(the_repository());
     let mut suggested = Vec::new();
     refs.for_each_ref(&mut |r| {
@@ -423,9 +429,9 @@ pub fn help_unknown_ref(name: &[u8], cmd: &str, error: &str) -> ! {
         }
         0
     });
-    eprintf!("{}: {} - {}\n", cmd, b(name), error);
+    eprintf!("{}\n", tr!("{}: {} - {}", cmd, b(name), error));
     if !suggested.is_empty() {
-        eprintf!("\nDid you mean {}?\n", if suggested.len() == 1 { "this" } else { "one of these" });
+        eprintf!("{}\n", trn!(suggested.len() as u64, "\nDid you mean this?", "\nDid you mean one of these?"));
         for s in &suggested {
             eprintf!("\t{}\n", b(s));
         }
@@ -454,6 +460,10 @@ pub fn get_version_info(buf: &mut Vec<u8>, show_build_options: bool) {
     addf!(*buf, "rust: enabled\n");
     if cfg!(any(target_os = "macos", target_os = "linux")) {
         addf!(*buf, "feature: fsmonitor--daemon\n");
+    }
+    addf!(*buf, "gettext: enabled\n");
+    if let Some(version) = LIBCURL_VERSION {
+        addf!(*buf, "libcurl: {}\n", version);
     }
     addf!(*buf, "zlib: {}\n", crate::git_zlib::version());
     addf!(*buf, "SHA-1: SHA1_DC\nSHA-256: RUST\n");

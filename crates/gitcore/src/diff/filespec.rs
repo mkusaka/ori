@@ -210,7 +210,7 @@ pub fn diff_populate_filespec(r: &'static Repository, s: &DiffFilespec, options:
         found
     });
     if !found && r.objects().read_object_info(&oid, Some(&mut info), OBJECT_INFO_LOOKUP_REPLACE).is_err() {
-        die!("unable to read {}", oid);
+        die!(raw "unable to read {}", oid);
     }
     s.size.set(info.size as u64);
     if size_only {
@@ -223,7 +223,7 @@ pub fn diff_populate_filespec(r: &'static Repository, s: &DiffFilespec, options:
         }
         info = ObjectInfo::new(WANT_SIZE | WANT_CONTENT);
         if r.objects().read_object_info(&oid, Some(&mut info), OBJECT_INFO_LOOKUP_REPLACE).is_err() {
-            die!("unable to read {}", oid);
+            die!(raw "unable to read {}", oid);
         }
         s.size.set(info.size as u64);
     }

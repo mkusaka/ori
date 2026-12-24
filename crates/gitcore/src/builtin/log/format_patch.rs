@@ -16,6 +16,7 @@ use crate::ctype::isspace;
 use crate::date::DateModeType;
 use crate::diff::*;
 use crate::diff_lib::show_interdiff;
+use crate::gettext::Translated;
 use crate::grep::grep_config;
 use crate::hash::ObjectId;
 use crate::ident::{IDENT_NO_DATE, IDENT_NO_NAME, IDENT_STRICT, git_committer_info, split_ident_line};
@@ -41,10 +42,10 @@ use crate::repository::{Repository, the_repository};
 use crate::revision::*;
 use crate::shortlog::{SHORTLOG_GROUP_AUTHOR, Shortlog};
 use crate::stdio;
-use crate::strbuf::read_file;
+use crate::strbuf::{read_file, until_nul};
 use crate::string_list::StringList;
 use crate::tree_diff::diff_tree_oid;
-use crate::usage::{b, die_message_fmt, errno};
+use crate::usage::{b, errno};
 use crate::version::GIT_VERSION;
 use crate::wrapper::{fopen_for_writing, mkdir};
 use std::cell::{Cell, RefCell};
@@ -259,11 +260,8 @@ fn git_format_config(var: &[u8], value: Option<&[u8]>, kvi: &KeyValueInfo, cfg: 
         b"format.mboxrd" => cfg.stdout_mboxrd = git_config_bool(var, value),
         b"format.noprefix" => {
             let Some(no_prefix) = git_parse_maybe_bool(value) else {
-                let status = die_message_fmt(format_args!(
-                    "bad boolean config value '{}' for '{}'",
-                    b(value.unwrap_or_default()),
-                    b(var)
-                ));
+                let status =
+                    die_message!("bad boolean config value '{}' for '{}'", b(value.unwrap_or_default()), b(var));
                 advise!(
                     "'{}' used to accept any value and treat that as 'true'.\n\
                      Now it only accepts boolean values, like what '{}' does.\n",
@@ -411,6 +409,7 @@ fn prepare_cover_text(
     let mut body: &[u8] = b"*** BLURB HERE ***";
     let mut subject_sb = Vec::new();
     if !description.is_empty() {
+        description.truncate(until_nul(&description).len());
         if matches!(mode, CoverFromDescription::Subject | CoverFromDescription::Auto) {
             body = format_subject(Some(&mut subject_sb), &description, b" ");
         }
@@ -693,11 +692,13 @@ fn print_bases(bases: &mut Option<Bases>, rev: &RevInfo) {
     rev.diffopt.out().write(&out);
 }
 
-fn diff_title(reroll_count: Option<&[u8]>, kind: &str) -> Vec<u8> {
+/// The title for the difference to an older version, whose number is `None` if
+/// there is no older one with a number.
+fn diff_title(reroll_count: Option<&[u8]>, generic: Translated, rerolled: impl FnOnce(i32) -> Translated) -> Vec<u8> {
     // RFC may be v0, so allow -v1 to diff against v0
     match reroll_count.and_then(strtol_i).filter(|&v| v >= 1) {
-        Some(v) => format!("{kind} against v{}:", v - 1).into(),
-        None => format!("{kind}:").into(),
+        Some(v) => rerolled(v - 1).0,
+        None => generic.0,
     }
 }
 
@@ -1237,7 +1238,8 @@ pub fn cmd_format_patch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _
         }
         rev.idiff_oid1 = Some(*prev);
         rev.idiff_oid2 = list[0].tree_oid(r);
-        rev.idiff_title = Some(diff_title(reroll_count.as_deref(), "Interdiff"));
+        rev.idiff_title =
+            Some(diff_title(reroll_count.as_deref(), tr!("Interdiff:"), |v| tr!("Interdiff against v{}:", v)));
     }
 
     let mut creation_factor = creation_factor.get();
@@ -1256,7 +1258,8 @@ pub fn cmd_format_patch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _
         rev.rdiff1 = Some(rdiff1);
         rev.rdiff2 = Some(rdiff2);
         rev.creation_factor = creation_factor;
-        rev.rdiff_title = Some(diff_title(reroll_count.as_deref(), "Range-diff"));
+        rev.rdiff_title =
+            Some(diff_title(reroll_count.as_deref(), tr!("Range-diff:"), |v| tr!("Range-diff against v{}:", v)));
         get_notes_args(rdiff_notes.borrow().as_ref(), &mut rev);
     }
 
@@ -1276,7 +1279,7 @@ pub fn cmd_format_patch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _
             if read_file(&mut buf, &file) < 0 {
                 die_errno!("unable to read signature file '{}'", b(&file));
             }
-            Some(buf)
+            Some(until_nul(&buf).to_vec())
         } else {
             cfg.signature.take().or_else(|| Some(GIT_VERSION.into()))
         };
@@ -1322,7 +1325,7 @@ pub fn cmd_format_patch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _
     }
     rev.add_signoff = do_signoff.get();
 
-    let mut progress = show_progress.get().then(|| start_delayed_progress(r, "Generating patches", total as u64));
+    let mut progress = show_progress.get().then(|| start_delayed_progress(r, tr!("Generating patches"), total as u64));
     while let Some(commit) = list.pop() {
         let nr = total - list.len() as i32;
         if let Some(progress) = &mut progress {

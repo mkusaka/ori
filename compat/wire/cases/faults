@@ -1,0 +1,339 @@
+# fetch with version 2: what the server says
+. ../lib; f 2 out '0:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '0:half' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '1:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '2:len=zzzz' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '2:len=0003!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '2:len=fff1!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '2:len=ffff!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '2:len=0000' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '2:len=0001' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '2:len=0002' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '0:sub=2=3' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '0:sub=2=1' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '0:put=ERR no way\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '1:put=ERR no way\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/object-format/:sub=sha1=sha256' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/object-format/:sub=sha256=sha1' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/object-format/:sub=sha=md' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/object-format/:drop' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/fetch=/:drop' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/ls-refs/:drop' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/fetch=/:sub=fetch=fetch=nonsense' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/agent/:put=nonsense\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '3:big=65516' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '3:big=65517!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '0:raw=hello\n!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '0:raw=\0\0\0\0!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/refs/heads/main/:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/refs/heads/main/:half' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/refs/heads/main/:sub=refs/heads/main=refs/heads/ma..in' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/refs/heads/main/:sub=refs/heads/main=refs/heads/main\0x' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/refs/heads/main/:sub=refs/heads/main=' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/refs/heads/main/:put=\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/refs/heads/main/:put=nonsense\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/refs/heads/main/:dup' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/refs/heads/main/:put=ERR gone\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/refs/heads/main/:len=000g!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/refs/tags/v1/:sub=peeled:=peeled:zz' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/refs/tags/v1/:sub=peeled:=other:' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/acknowledgments/:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/acknowledgments/:sub=acknowledgments=nonsense' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/acknowledgments/:put=ERR late\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/ACK/:sub=ACK=NACK' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/ACK/:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/ready/:drop' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/ready/:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/packfile/:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/packfile/:drop' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/packfile/:sub=packfile=nonsense' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/packfile/:dup' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/packfile/:put=shallow-info\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:half' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:flip' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:put=\x03no more\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:put=\x03no more\nand more' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:put=\x03' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:put=\x04what' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:put=' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:put=\x02note\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:put=\x02half' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:put=\x01' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:raw=0001!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:raw=0000!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:raw=0002!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:len=zzzz!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:len=0005!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:sub=PACK=JUNK' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:sub=PACK\0\0\0\x02=PACK\0\0\0\x09' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:sub=PACK\0\0\0\x02\0=PACK\0\0\0\x02\x7f' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 out '/PACK/:dup' '+refs/heads/*:refs/copy/*'
+# the same when the pack is kept
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:half' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:flip' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:put=\x03no more\n' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:put=\x03no more\nand more' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:put=\x03' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:put=\x04what' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:put=' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:put=\x02note\n' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:put=\x02half' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:put=\x01' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:raw=0001!' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:raw=0000!' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:raw=0002!' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:len=zzzz!' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:len=0005!' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:sub=PACK=JUNK' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:sub=PACK\0\0\0\x02=PACK\0\0\0\x09' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:sub=PACK\0\0\0\x02\0=PACK\0\0\0\x02\x7f' '+refs/heads/*:refs/copy/*'
+. ../lib; o='-c fetch.unpackLimit=1'; f 2 out '/PACK/:dup' '+refs/heads/*:refs/copy/*'
+# what the client says
+. ../lib; f 2 in '0:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '0:half' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '0:len=zzzz' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '0:len=0003!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '0:len=ffff!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '0:sub=ls-refs=nonsense' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/object-format/:sub=sha=md' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/object-format/:drop' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/object-format/:sub=sha1=sha256' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/object-format/:sub=sha256=sha1' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/ref-prefix/:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/ref-prefix/:put=nonsense\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/ref-prefix/:big=65516' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/command=fetch/:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/command=fetch/:half' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/command=fetch/:sub=fetch=' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/want/:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/want/:drop' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/want/:sub=want =want zz' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/want/:sub=want=wnat' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/want/:put=want 1234567890123456789012345678901234567890\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/want/:put=deepen 0\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/want/:put=deepen x\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/want/:put=deepen 1\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/want/:put=filter nonsense\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/have/:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/have/:half' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/have/:sub=have =have zz' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/have/:put=done\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/have/:raw=0001!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/have/:raw=0002!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 2 in '/thin-pack/:put=\n' '+refs/heads/*:refs/copy/*'
+# fetch with version 0 and 1
+. ../lib; f 0 out '0:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:half' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:len=zzzz!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:len=0003!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:len=ffff!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:len=0000' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:len=0001' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:put=ERR no way\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:put=version 1\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:put=version 2\n!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:put=version 7\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:sub=side-band-64k=x' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:sub=ofs-delta=x' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:sub=multi_ack_detailed=x' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:sub=object-format=x' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:sub=object-format=sha1==object-format=sha256' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:sub=object-format=sha256==object-format=sha1' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:sub=symref=HEAD:refs/heads/main==symref=HEAD:x' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '0:sub=HEAD=refs/../x' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/refs/heads/main/:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/refs/heads/main/:half' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/refs/heads/main/:sub=refs/heads/main=refs/heads/ma..in' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/refs/heads/main/:put=\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/refs/heads/main/:put=nonsense\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/refs/heads/main/:dup' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/refs/heads/main/:put=shallow 1234\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/refs/heads/main/:put=ERR gone\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '1:big=65516' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '1:big=65517!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/ACK/:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/ACK/:sub=ACK=NACK' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/ACK/:sub= ready=' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/ACK/:sub=common=nonsense' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/ACK/:put=ERR late\n' '+refs/heads/*:refs/copy/*'
+. ../lib; c 0 out '/NAK/:drop!'; ls ..
+. ../lib; c 0 out '/NAK/:sub=NAK=ACK'; ls ..
+. ../lib; c 0 out '/NAK/:len=zzzz!'; ls ..
+. ../lib; f 0 out '/PACK/:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:half' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:flip' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:put=\x03no more\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:put=\x03no more\nand more' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:put=\x03' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:put=\x04what' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:put=' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:put=\x02note\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:put=\x02half' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:put=\x01' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:raw=0001!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:raw=0000!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:raw=0002!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:len=zzzz!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:len=0005!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:sub=PACK=JUNK' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:sub=PACK\0\0\0\x02=PACK\0\0\0\x09' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:sub=PACK\0\0\0\x02\0=PACK\0\0\0\x02\x7f' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 out '/PACK/:dup' '+refs/heads/*:refs/copy/*'
+. ../lib; f 1 out '0:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 1 out '0:drop' '+refs/heads/*:refs/copy/*'
+. ../lib; f 1 out '1:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 1 out '0:sub=1=3' '+refs/heads/*:refs/copy/*'
+. ../lib; f 1 out '1:put=ERR no way\n' '+refs/heads/*:refs/copy/*'
+. ../lib; c 1 out '/NAK/:cut'; ls ..
+. ../lib; f 1 out '/PACK/:put=\x03no more\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '0:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '0:half' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '0:len=zzzz!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '0:len=0003!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '0:sub=want=wnat' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '0:sub=want =want zz' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '0:sub=side-band-64k=x' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '0:sub=ofs-delta=nonsense' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '1:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '1:put=deepen 0\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '1:put=deepen x\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '1:put=deepen -1\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '1:put=shallow zz\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '1:put=filter nonsense\n' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '/have/:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '/have/:sub=have =have zz' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '/have/:sub=have=heav' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '/have/:raw=0001!' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '/done/:cut' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '/done/:sub=done=enod' '+refs/heads/*:refs/copy/*'
+. ../lib; f 0 in '/done/:drop!' '+refs/heads/*:refs/copy/*'
+# clone: the new repository goes away
+. ../lib; c 2 out '0:cut'; ls ..
+. ../lib; c 2 out '/refs/heads/main/:cut'; ls ..
+. ../lib; c 2 out '/refs/heads/main/:sub=refs/heads/main=refs/heads/ma..in'; ls ..
+. ../lib; c 2 out '/HEAD/:drop'; ls ..
+. ../lib; c 2 out '/packfile/:cut'; ls ..
+. ../lib; c 2 out '/PACK/:cut'; ls ..
+. ../lib; c 2 out '/PACK/:half'; ls ..
+. ../lib; c 2 out '/PACK/:flip'; ls ..
+. ../lib; c 2 out '/PACK/:put=\x03no more\n'; ls ..
+. ../lib; c 2 out '/object-format/:sub=sha1=sha256'; ls ..
+. ../lib; c 2 out '/object-format/:sub=sha256=sha1'; ls ..
+. ../lib; c 2 out '-'; ls ..
+. ../lib; c 0 out '0:cut' --bare; ls ..
+. ../lib; c 0 out '0:put=ERR no way\n' --bare; ls ..
+. ../lib; c 0 out '/NAK/:cut' --bare; ls ..
+. ../lib; c 0 out '/PACK/:half' --bare; ls ..
+. ../lib; c 2 out '/shallow-info/:cut' --depth=1; ls ..; f 2 out '/shallow-info/:cut' --depth=1 main; git log --format=%s -3
+. ../lib; c 2 out '/shallow-info/:drop' --depth=1; ls ..; f 2 out '/shallow-info/:drop' --depth=1 main; git log --format=%s -3
+. ../lib; c 2 out '/shallow /:sub=shallow =shallow zz' --depth=1; ls ..; f 2 out '/shallow /:sub=shallow =shallow zz' --depth=1 main; git log --format=%s -3
+. ../lib; c 2 out '/shallow /:cut' --depth=1; ls ..; f 2 out '/shallow /:cut' --depth=1 main; git log --format=%s -3
+. ../lib; c 2 out '/shallow /:sub=shallow=unshallow' --depth=1; ls ..; f 2 out '/shallow /:sub=shallow=unshallow' --depth=1 main; git log --format=%s -3
+. ../lib; c 2 out '/packfile/:cut' --depth=1; ls ..; f 2 out '/packfile/:cut' --depth=1 main; git log --format=%s -3
+# ls-remote and archive
+. ../lib; l 2 out '0:cut'
+. ../lib; l 2 out '/refs/heads/main/:cut'
+. ../lib; l 2 out '/refs/heads/main/:len=zzzz!'
+. ../lib; l 2 out '/refs/heads/main/:put=\x01\n'
+. ../lib; l 0 out '0:cut'
+. ../lib; l 0 out '/refs/heads/side/:half'
+. ../lib; l 0 out '/refs/heads/side/:raw=0000!'
+. ../lib; l 0 out '0:put=\n'
+. ../lib; l 2 out '/refs/heads/main/:sub=refs/heads/main=refs/heads/main symref-target:x'
+. ../lib; a out '0:cut' HEAD; cksum <../out.tar
+. ../lib; a out '0:sub=ACK=NACK no' HEAD; cksum <../out.tar
+. ../lib; a out '0:sub=ACK=NCK' HEAD; cksum <../out.tar
+. ../lib; a out '0:len=zzzz!' HEAD; cksum <../out.tar
+. ../lib; a out '1:cut' HEAD; cksum <../out.tar
+. ../lib; a out '2:cut' HEAD; cksum <../out.tar
+. ../lib; a out '2:put=\x03stop\n' HEAD; cksum <../out.tar
+. ../lib; a out '2:put=\x07x' HEAD; cksum <../out.tar
+. ../lib; a out '2:half' HEAD; cksum <../out.tar
+. ../lib; a out '2:put=\x02hello\n' HEAD; cksum <../out.tar
+. ../lib; a in '0:cut' HEAD; cksum <../out.tar
+. ../lib; a in '0:sub=argument=nonsense' HEAD; cksum <../out.tar
+. ../lib; a in '0:len=zzzz!' HEAD; cksum <../out.tar
+. ../lib; a in '0:len=ffff!' HEAD; cksum <../out.tar
+. ../lib; a in '/HEAD/:sub=HEAD=none' HEAD; cksum <../out.tar
+. ../lib; a in '/HEAD/:drop' HEAD; cksum <../out.tar
+# push: what the server says
+. ../lib; p 0 out '0:cut' mine +edge:side
+. ../lib; p 0 out '0:half' mine +edge:side
+. ../lib; p 0 out '0:len=zzzz!' mine +edge:side
+. ../lib; p 0 out '0:len=ffff!' mine +edge:side
+. ../lib; p 0 out '0:put=ERR no way\n' mine +edge:side
+. ../lib; p 0 out '0:put=version 1\n' mine +edge:side
+. ../lib; p 0 out '0:put=version 9\n' mine +edge:side
+. ../lib; p 0 out '0:sub=report-status-v2=x' mine +edge:side
+. ../lib; p 0 out '0:sub=report-status=x' mine +edge:side
+. ../lib; p 0 out '0:sub=side-band-64k=x' mine +edge:side
+. ../lib; p 0 out '0:sub=atomic=x' mine +edge:side
+. ../lib; p 0 out '0:sub=object-format=x' mine +edge:side
+. ../lib; p 0 out '0:sub=ofs-delta=x' mine +edge:side
+. ../lib; p 0 out '0:sub=quiet=x' mine +edge:side
+. ../lib; p 0 out '0:sub=object-format=sha1==object-format=sha256' mine +edge:side
+. ../lib; p 0 out '0:sub=object-format=sha256==object-format=sha1' mine +edge:side
+. ../lib; p 0 out '/refs/heads/side/:cut' mine +edge:side
+. ../lib; p 0 out '/refs/heads/side/:sub=refs/heads/side=refs/heads/si..de' mine +edge:side
+. ../lib; p 0 out '/refs/heads/side/:put=.have zz\n' mine +edge:side
+. ../lib; p 0 out '/refs/heads/side/:put=nonsense\n' mine +edge:side
+. ../lib; p 0 out '/refs/heads/side/:put=.have 1234567890123456789012345678901234567890\n' mine +edge:side
+. ../lib; p 0 out '/unpack ok/:cut' mine +edge:side
+. ../lib; p 0 out '/unpack ok/:half' mine +edge:side
+. ../lib; p 0 out '/unpack ok/:sub=unpack ok=unpack bad' mine +edge:side
+. ../lib; p 0 out '/unpack ok/:sub=unpack ok=nonsense' mine +edge:side
+. ../lib; p 0 out '/unpack ok/:sub=ok refs/heads/mine=ng refs/heads/mine why' mine +edge:side
+. ../lib; p 0 out '/unpack ok/:sub=ok refs/heads/mine=ng refs/heads/mine' mine +edge:side
+. ../lib; p 0 out '/unpack ok/:sub=refs/heads/mine=refs/heads/none' mine +edge:side
+. ../lib; p 0 out '/unpack ok/:sub=ok refs/heads/mine=xx refs/heads/mine' mine +edge:side
+. ../lib; p 0 out '/unpack ok/:put=\x03stop\n' mine +edge:side
+. ../lib; p 0 out '/unpack ok/:put=\x02hello\n' mine +edge:side
+. ../lib; p 0 out '/unpack ok/:put=\x05x' mine +edge:side
+. ../lib; p 0 out '/unpack ok/:len=zzzz!' mine +edge:side
+. ../lib; p 0 out '/unpack ok/:drop' mine +edge:side
+. ../lib; p 0 out '/unpack ok/:raw=0000!' mine +edge:side
+. ../lib; p 0 out '/unpack ok/:flip' mine +edge:side
+. ../lib; p 0 out '/unpack ok/:cut' --atomic --porcelain mine edge:new
+. ../lib; p 0 out '/unpack ok/:half' --atomic --porcelain mine edge:new
+. ../lib; p 0 out '/unpack ok/:sub=unpack ok=unpack bad' --atomic --porcelain mine edge:new
+. ../lib; p 0 out '/unpack ok/:sub=unpack ok=nonsense' --atomic --porcelain mine edge:new
+. ../lib; p 0 out '0:sub=atomic=x' --atomic --porcelain mine edge:new
+# what the client says
+. ../lib; p 0 in '0:cut' mine +edge:side
+. ../lib; p 0 in '0:half' mine +edge:side
+. ../lib; p 0 in '0:len=zzzz!' mine +edge:side
+. ../lib; p 0 in '0:len=0003!' mine +edge:side
+. ../lib; p 0 in '0:len=ffff!' mine +edge:side
+. ../lib; p 0 in '0:sub=refs/heads/mine=refs/heads/mi..ne' mine +edge:side
+. ../lib; p 0 in '0:sub=refs/heads/mine=nonsense' mine +edge:side
+. ../lib; p 0 in '0:sub=refs/heads/mine=HEAD' mine +edge:side
+. ../lib; p 0 in '0:sub=side-band-64k=x' mine +edge:side
+. ../lib; p 0 in '0:sub=report-status-v2=x' mine +edge:side
+. ../lib; p 0 in '0:sub=object-format=sha1==object-format=sha256' mine +edge:side
+. ../lib; p 0 in '0:sub=object-format=sha256==object-format=sha1' mine +edge:side
+. ../lib; p 0 in '0:put=nonsense\n' mine +edge:side
+. ../lib; p 0 in '0:put=shallow zz\n' mine +edge:side
+. ../lib; p 0 in '0:put=push-cert\0\n' mine +edge:side
+. ../lib; p 0 in '0:put=' mine +edge:side
+. ../lib; p 0 in '0:big=65516' mine +edge:side
+. ../lib; p 0 in '1:cut' mine +edge:side
+. ../lib; p 0 in '1:drop' mine +edge:side
+. ../lib; p 0 in '1:dup' mine +edge:side
+. ../lib; p 0 in '1:len=0001!' mine +edge:side
+. ../lib; p 0 in '/PACK/:cut' mine +edge:side
+. ../lib; git -C ../srv config receive.unpackLimit 1; p 0 in '/PACK/:cut' mine +edge:side
+. ../lib; p 0 in '/PACK/:half' mine +edge:side
+. ../lib; git -C ../srv config receive.unpackLimit 1; p 0 in '/PACK/:half' mine +edge:side
+. ../lib; p 0 in '/PACK/:flip' mine +edge:side
+. ../lib; git -C ../srv config receive.unpackLimit 1; p 0 in '/PACK/:flip' mine +edge:side
+. ../lib; p 0 in '/PACK/:sub=PACK=JUNK' mine +edge:side
+. ../lib; git -C ../srv config receive.unpackLimit 1; p 0 in '/PACK/:sub=PACK=JUNK' mine +edge:side
+. ../lib; p 0 in '/PACK/:raw=x' mine +edge:side
+. ../lib; git -C ../srv config receive.unpackLimit 1; p 0 in '/PACK/:raw=x' mine +edge:side
+. ../lib; p 0 in '/PACK/:dup' mine +edge:side
+. ../lib; git -C ../srv config receive.unpackLimit 1; p 0 in '/PACK/:dup' mine +edge:side
+. ../lib; p 0 in '1:cut' --atomic -o opt mine +edge:side
+. ../lib; p 0 in '/PACK/:half' --atomic -o opt mine +edge:side
+. ../lib; p 0 in '-' --atomic -o opt mine +edge:side

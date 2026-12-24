@@ -49,7 +49,7 @@ pub fn cmd_verify_tag(
     let mut had_error = 0;
     for name in &args[1..] {
         let Some(oid) = repo_get_oid(r, name) else {
-            error!("tag '{}' not found.", b(name));
+            error!(raw "tag '{}' not found.", b(name));
             had_error = 1;
             continue;
         };

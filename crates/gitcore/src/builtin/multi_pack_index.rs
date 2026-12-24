@@ -130,7 +130,7 @@ fn read_packs_from_stdin() -> StringList {
     let mut to = StringList::new();
     let mut buf = Vec::new();
     while strbuf::getline(&mut buf, &mut stdin()) {
-        to.append(buf.as_slice());
+        to.append(strbuf::until_nul(&buf));
     }
     to.sort();
     to

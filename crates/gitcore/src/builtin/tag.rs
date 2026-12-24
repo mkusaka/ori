@@ -24,6 +24,7 @@ use crate::pager::pager_in_use;
 use crate::parse_options::*;
 use crate::parse_options_cb::*;
 use crate::path::repo_git_path;
+use crate::ref_filter::setup_ref_filter_porcelain_msg;
 use crate::ref_filter::*;
 use crate::refs::{REF_FORCE_CREATE_REFLOG, REF_NO_DEREF, RefValue, check_tag_ref, get_main_ref_store};
 use crate::repository::{Repository, the_repository};
@@ -98,7 +99,7 @@ fn delete_tags(args: &[Vec<u8>]) -> i32 {
     for (name, oid) in refs_to_delete.strings().zip(&oids) {
         if !refs.ref_exists(name) {
             let abbrev = repo_find_unique_abbrev(r, oid, DEFAULT_ABBREV.get());
-            printf!("Deleted tag '{}' (was {})\n", b(&name[10..]), abbrev);
+            printf!(_("Deleted tag '{}' (was {})\n"), b(&name[10..]), abbrev);
         }
     }
     result
@@ -220,22 +221,19 @@ fn create_tag(
             write_tag_body(fd, prev);
         } else {
             let comment = comment_line_str();
-            let what = if opt.cleanup_mode == CleanupMode::All {
-                "ignored."
+            let (name, start) = (b(tag), b(&comment));
+            let text = if opt.cleanup_mode == CleanupMode::All {
+                tr!("\nWrite a message for tag:\n  {}\nLines starting with '{}' will be ignored.\n", name, start)
             } else {
-                "kept; you may remove them yourself if you want to."
+                tr!(
+                    "\nWrite a message for tag:\n  {}\nLines starting with '{}' will be kept; you may remove them \
+                     yourself if you want to.\n",
+                    name,
+                    start
+                )
             };
             let mut template = b"\n".to_vec();
-            strbuf::commented_addf(
-                &mut template,
-                &comment,
-                format_args!(
-                    "\nWrite a message for tag:\n  {}\nLines starting with '{}' will be {}\n",
-                    b(tag),
-                    b(&comment),
-                    what
-                ),
-            );
+            strbuf::commented_addf(&mut template, &comment, format_args!("{}", text));
             write_or_die(fd, &template);
         }
         close(fd);
@@ -246,7 +244,7 @@ fn create_tag(
 
         if should_edit {
             if launch_editor(path, Some(&mut buf), &[]) != 0 {
-                eprintf!("Please supply the message using either -m or -F option.\n");
+                eprintf!(_("Please supply the message using either -m or -F option.\n"));
                 exit(1);
             }
         } else {
@@ -267,7 +265,7 @@ fn create_tag(
 
     buf.splice(0..0, header);
     build_tag_object(&mut buf, opt.sign).unwrap_or_else(|_| {
-        eprintf!("The tag message has been left in {}\n", b(path));
+        eprintf!(_("The tag message has been left in {}\n"), b(path));
         exit(128)
     })
 }
@@ -366,6 +364,8 @@ pub fn cmd_tag(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Opt
         opt_color(&use_color, "respect format colors", parse_color_option),
         opt_bool(b'i', "ignore-case", &icase, "sorting and filtering are case insensitive"),
     ];
+
+    setup_ref_filter_porcelain_msg();
 
     // Try to set sort keys from config. If config does not set any,
     // fall back on default (refname) sorting.
@@ -544,7 +544,7 @@ pub fn cmd_tag(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Opt
         || transaction.commit(&mut err).is_err()
     {
         if let Some(path) = &path {
-            eprintf!("The tag message has been left in {}\n", b(path));
+            eprintf!(_("The tag message has been left in {}\n"), b(path));
         }
         die!("{}", b(&err));
     }
@@ -553,7 +553,7 @@ pub fn cmd_tag(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Opt
     }
     if let Some(prev) = prev.filter(|prev| force.get() && *prev != object) {
         let abbrev = repo_find_unique_abbrev(r, &prev, DEFAULT_ABBREV.get());
-        printf!("Updated tag '{}' (was {})\n", b(tag), abbrev);
+        printf!(_("Updated tag '{}' (was {})\n"), b(tag), abbrev);
     }
     0
 }

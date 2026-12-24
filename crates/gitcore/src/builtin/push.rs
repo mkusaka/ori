@@ -124,16 +124,16 @@ fn die_push_simple(upstream: &[u8], remote: RemoteRef) -> ! {
     let cfg = the_repository().cfg();
     // Don't show advice for people who explicitly set push.default.
     let advice_pushdefault_maybe = if cfg.push_default.get() == PushDefault::Unspecified {
-        "\nTo choose either option permanently, see push.default in 'git help config'.\n"
+        tr!("\nTo choose either option permanently, see push.default in 'git help config'.\n")
     } else {
-        ""
+        tr!("")
     };
     let advice_automergesimple_maybe = if cfg.branch_track.get() != BranchTrack::Simple {
-        "\nTo avoid automatically configuring an upstream branch when its name\n\
-         won't match the local branch, see option 'simple' of branch.autoSetupMerge\n\
-         in 'git help config'.\n"
+        tr!("\nTo avoid automatically configuring an upstream branch when its name\n\
+             won't match the local branch, see option 'simple' of branch.autoSetupMerge\n\
+             in 'git help config'.\n")
     } else {
-        ""
+        tr!("")
     };
     die!(
         "The upstream branch of your current branch does not match\n\
@@ -169,10 +169,10 @@ fn get_upstream_ref(flags: u32, branch: BranchRef, remote_name: &[u8]) -> Vec<u8
             b(branch.name),
             b(remote_name),
             if auto_upstream {
-                ""
+                tr!("")
             } else {
-                "\nTo have this happen automatically for branches without a tracking\n\
-                 upstream, see 'push.autoSetupRemote' in 'git help config'.\n"
+                tr!("\nTo have this happen automatically for branches without a tracking\n\
+                     upstream, see 'push.autoSetupRemote' in 'git help config'.\n")
             }
         );
     }
@@ -337,7 +337,7 @@ impl Push {
         }
 
         if verbosity > 0 {
-            eprintf!("Pushing to {}\n", b(&anon_url));
+            eprintf!(_("Pushing to {}\n"), b(&anon_url));
         }
         let repo = the_repository();
         trace2::region_enter("push", "transport_push", Some(repo));
@@ -528,7 +528,7 @@ impl Push {
             cmd.args.push(name.to_vec());
             cmd.args.extend_from_slice(refspecs);
             if verbosity >= 0 {
-                printf!("Pushing to {}\n", b(name));
+                printf!(_("Pushing to {}\n"), b(name));
             }
             if run_command(&mut cmd) != 0 {
                 error!("could not push to {}", b(name));
@@ -546,7 +546,7 @@ fn die_if_repo_looks_like_ref(repo: &[u8]) {
     {
         return;
     }
-    let code = crate::usage::die_message_fmt(format_args!("'{}' is not a valid push target", b(repo)));
+    let code = die_message!("'{}' is not a valid push target", b(repo));
     advise_if_enabled!(Advice::PushRepoLooksLikeRef, "Did you mean to use: git push {} {}?", b(name), b(rest));
     exit(code);
 }
@@ -701,10 +701,11 @@ pub fn cmd_push(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Op
         if remote.mirror.get() {
             flags |= TRANSPORT_PUSH_MIRROR | TRANSPORT_PUSH_FORCE;
         }
-        for (flag, name) in [(TRANSPORT_PUSH_ALL, "--all"), (TRANSPORT_PUSH_MIRROR, "--mirror")] {
-            if flags & flag != 0 && !refspecs.is_empty() {
-                die!("{} can't be combined with refspecs", name);
-            }
+        if flags & TRANSPORT_PUSH_ALL != 0 && !refspecs.is_empty() {
+            die!("--all can't be combined with refspecs");
+        }
+        if flags & TRANSPORT_PUSH_MIRROR != 0 && !refspecs.is_empty() {
+            die!("--mirror can't be combined with refspecs");
         }
 
         let mut rs = Refspec::new_push(the_repository().hash_algo());

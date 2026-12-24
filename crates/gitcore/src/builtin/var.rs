@@ -9,7 +9,7 @@ use crate::environment::{comment_line_str, git_default_config};
 use crate::ident::{IDENT_STRICT, git_author_info, git_committer_info, split_ident_line};
 use crate::pager::git_pager;
 use crate::parse_options::*;
-use crate::path::normalize_path;
+use crate::path::normalize_path_in_place;
 use crate::refs::repo_default_branch_name;
 use crate::repository::{Repository, the_repository};
 use crate::run_command::git_shell_path;
@@ -39,7 +39,9 @@ fn ident_part(ident: &[u8], part: IdentPart) -> Option<Vec<u8>> {
 }
 
 fn normalized(file: &[u8]) -> Vec<u8> {
-    normalize_path(file).unwrap_or_else(|| file.to_vec())
+    let mut file = file.to_vec();
+    normalize_path_in_place(&mut file);
+    file
 }
 
 fn git_config_val_global() -> Vec<Vec<u8>> {

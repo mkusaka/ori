@@ -18,7 +18,7 @@ const USAGE: &[&str] = &[
 fn check_symref(head: &[u8], quiet: bool, shorten: bool, recurse: bool, print: bool) -> i32 {
     let refs = get_main_ref_store(the_repository());
     let resolve_flags = if recurse { 0 } else { RESOLVE_REF_NO_RECURSE };
-    let Ok(resolved) = refs.resolve_ref_unsafe(head, resolve_flags) else { die!("No such ref: {}", b(head)) };
+    let Ok(resolved) = refs.resolve_ref_unsafe(head, resolve_flags) else { die!(raw "No such ref: {}", b(head)) };
     if resolved.flags & REF_ISSYMREF == 0 {
         if !quiet {
             die!("ref {} is not a symbolic ref", b(head));

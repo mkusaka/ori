@@ -1,0 +1,12 @@
+{
+ "git archive --remote=": {
+  "differs": [
+   "status",
+   "stderr"
+  ],
+  "upstream status": -11,
+  "status": 128,
+  "stdout": "",
+  "stderr": "fatal: no such remote ''\n"
+ }
+}

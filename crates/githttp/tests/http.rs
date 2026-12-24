@@ -4,12 +4,16 @@
 
 mod support;
 
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use support::*;
 
 const REMOTE_HTTP: &str = env!("CARGO_BIN_EXE_git-remote-http");
+const HTTP_FETCH: &str = env!("CARGO_BIN_EXE_git-http-fetch");
 const OID: &str = "ce013625030ba8dba906f756967f9e9ca394464a";
 
 /// Runs git-http-backend for `/git/<path>`.
@@ -104,12 +108,15 @@ fn respond(request: &Request, root: &Path, count: usize) -> Vec<u8> {
         "limited-now" if count < 2 => response("429 Slow down", &["Retry-After: 3", "Retry-After: 0 "], b""),
         "limited-date" if count < 2 => response("429 Slow down", &["Retry-After: Fri, 31 Dec 1999 23:59:59 GMT"], b""),
         "limited-default" if count < 1 => response("429 Slow down", &[], b""),
+        "limited-twice" if count < 2 => response("429 Slow down", &[], b""),
+        "limited-zeros" if count < 2 => response("429 Slow down", &["Retry-After: 000"], b""),
+        "limited-invalid" if count < 1 => response("429 Slow down", &["Retry-After: soon"], b""),
         "truncated" => b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort".to_vec(),
         "cookies" => {
             let refs = std::fs::read(root.join(file)).unwrap_or_default();
             response("200 OK", &["Set-Cookie: seen=1; Path=/; Expires=Fri, 31 Dec 2055 23:59:59 GMT"], &refs)
         }
-        _ => match std::fs::read(root.join(file)) {
+        _ => match object(root, file) {
             Err(_) => response("404 Not Found", &[TEXT], b"no such r\xe9po\n"),
             Ok(data) => {
                 let start =
@@ -125,6 +132,16 @@ fn respond(request: &Request, root: &Path, count: usize) -> Vec<u8> {
             }
         },
     }
+}
+
+/// With a file "pause", the answer to a request for an object takes as many milliseconds as it says.
+/// A client with one request at a time then never finds two of them done in one turn.
+fn object(root: &Path, file: &str) -> std::io::Result<Vec<u8>> {
+    if file.contains("objects/") {
+        let pause = std::fs::read_to_string(root.join("pause")).ok().and_then(|text| text.parse().ok());
+        std::thread::sleep(std::time::Duration::from_millis(pause.unwrap_or(0)));
+    }
+    std::fs::read(root.join(file))
 }
 
 fn start(name: &str) -> Option<Test> {
@@ -161,9 +178,80 @@ fn objects_last(requests: &str) -> String {
     others.concat() + &objects.concat()
 }
 
+/// examples/http_tool.rs
+fn http_tool() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let http_tool = exe.ancestors().map(|p| p.join("examples/http_tool")).find(|p| p.is_file());
+    http_tool.expect("cargo builds the examples along with the tests")
+}
+
+/// How often upstream alone is run if a walk of ours with one request at a time is
+/// not like that of upstream: in blocks, until each run of ours is like one, up to all of them.
+const BLOCK: usize = 20;
+const BLOCKS: usize = 15;
+/// How often ours is run then: a walker can be wrong in some runs only.
+const OURS: usize = 5;
+/// In milliseconds, see object().
+const PAUSE: &str = "10";
+
+const ONE_REQUEST: (&str, &str) = ("GIT_HTTP_MAX_REQUESTS", "1");
+
+/// What is between the first and the last lines that two texts have in common.
+fn difference(theirs: &str, ours: &str) -> String {
+    let mut sides = [theirs, ours].map(|text| text.lines().collect::<Vec<_>>());
+    for _ in 0..2 {
+        let common = sides[0].iter().zip(&sides[1]).take_while(|(a, b)| a == b).count();
+        sides.iter_mut().for_each(|lines| _ = lines.drain(..common));
+        sides.iter_mut().for_each(|lines| lines.reverse());
+    }
+    format!("=== upstream, first run\n{}\n=== ours\n{}", sides[0].join("\n"), sides[1].join("\n"))
+}
+
+/// The outcomes of upstream, and how often each came.
+type Seen = Vec<(Outcome, usize)>;
+
+/// What a run says, asks for and leaves, without the order. Of an unfinished file only the name.
+fn items(outcome: &Outcome) -> HashMap<&str, usize> {
+    let files = outcome.files.lines().map(|l| l.find(".temp ").map_or(l, |i| &l[..i + 5]));
+    let mut count = HashMap::new();
+    for item in outcome.err.lines().chain(outcome.requests.split_inclusive("\n\n")).chain(files) {
+        *count.entry(item).or_default() += 1;
+    }
+    count
+}
+
+/// What is in no run of upstream, or more or less often than in any of them.
+fn outside<'a>(ours: &Outcome, theirs: impl Iterator<Item = &'a Outcome> + Clone) -> Vec<String> {
+    let mut found = Vec::new();
+    if !theirs.clone().any(|o| (o.code, &o.out) == (ours.code, &ours.out)) {
+        found.push(format!("code {:?} and output {:?}", ours.code, ours.out));
+    }
+    let theirs: Vec<_> = theirs.map(items).collect();
+    let ours = items(ours);
+    let all: BTreeSet<&str> = theirs.iter().chain([&ours]).flat_map(|items| items.keys().copied()).collect();
+    for item in all {
+        let count = |items: &HashMap<&str, usize>| items.get(item).copied().unwrap_or(0);
+        let (min, max) = (theirs.iter().map(count).min().unwrap_or(0), theirs.iter().map(count).max().unwrap_or(0));
+        if !(min..=max).contains(&count(&ours)) {
+            found.push(format!("{} times, upstream {min} to {max}: {item}", count(&ours)));
+        }
+    }
+    found
+}
+
 trait Compare {
     fn compare(&self, case: &Case<'_>) -> Outcome;
     fn compare_fetch(&self, args: &[&str], env: &[(&str, &str)], input: &str) -> Outcome;
+    fn judge(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+        input: &str,
+        ours: &dyn Fn() -> Outcome,
+        blocks: usize,
+    ) -> Result<Outcome, String>;
+    fn run_upstream(&self, args: &[&str], env: &[(&str, &str)], input: &str, runs: usize, seen: &mut Seen);
+    fn fetch(&self, program: &Path, args: &[&str], env: &[(&str, &str)], input: &str) -> Outcome;
     fn ours(&self, args: &[&str]) -> Outcome;
 }
 
@@ -188,68 +276,133 @@ impl Compare for Test {
     /// compares what they say, ask for and leave behind.
     #[track_caller]
     fn compare_fetch(&self, args: &[&str], env: &[(&str, &str)], input: &str) -> Outcome {
+        let ours = || self.fetch(Path::new(HTTP_FETCH), args, env, input);
+        let blocks = if env.contains(&ONE_REQUEST) { BLOCKS } else { 0 };
+        self.judge(args, env, input, &ours, blocks).unwrap_or_else(|message| panic!("{message}"))
+    }
+
+    /// Whether upstream does exactly what `ours` does. With one request at a time that
+    /// includes the order. While the walker waits for an object, it goes on with those
+    /// that it will need later. How many of them come before it says or does something
+    /// else is a matter of time, and differs between runs of upstream, too: see
+    /// docs/harness-audit.md. If there is a difference, upstream alone runs again. Then
+    /// most runs of ours have to be exactly like one of those, and all without exception
+    /// have to stay within what upstream does, see outside().
+    fn judge(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+        input: &str,
+        ours: &dyn Fn() -> Outcome,
+        blocks: usize,
+    ) -> Result<Outcome, String> {
+        let mut runs: Vec<Outcome> = (0..if blocks > 0 { OURS } else { 1 }).map(|_| ours()).collect();
+        let mut seen = Seen::new();
+        self.run_upstream(args, env, input, 1, &mut seen);
+        let is_among = |run: &Outcome, seen: &Seen| seen.iter().any(|(theirs, _)| theirs == run);
+        let mut block = 0;
+        while block < blocks && !runs.iter().all(|run| is_among(run, &seen)) {
+            self.run_upstream(args, env, input, BLOCK, &mut seen);
+            block += 1;
+        }
+        let Some(odd) = runs.iter().position(|run| !is_among(run, &seen)) else {
+            if block > 0 {
+                let counts: Vec<_> = seen.iter().map(|s| s.1).collect();
+                println!("upstream varies: {args:?}: {counts:?} of {} runs", 1 + block * BLOCK);
+                for run in runs.iter().filter(|run| **run != seen[0].0) {
+                    println!("{}", difference(&seen[0].0.to_string(), &run.to_string()));
+                }
+            }
+            return Ok(runs.swap_remove(0));
+        };
+        let theirs = || seen.iter().map(|(theirs, _)| theirs);
+        let mut wrong: Vec<String> = runs.iter().flat_map(|run| outside(run, theirs())).collect();
+        if blocks > 0 && wrong.is_empty() {
+            runs.extend((0..BLOCK).map(|_| ours()));
+            wrong.extend(runs.iter().flat_map(|run| outside(run, theirs())));
+            let known = runs.iter().filter(|run| is_among(run, &seen)).count();
+            println!("ours varies: {args:?}: {known} of {} runs are like one of upstream", runs.len());
+            if wrong.is_empty() && known > runs.len() / 2 {
+                return Ok(runs.swap_remove(0));
+            }
+        }
+        let theirs: String = seen.iter().map(|(o, count)| format!("=== upstream, {count} times\n{o}\n")).collect();
+        let wrong = wrong.join("\n");
+        Err(format!("{args:?} {env:?}: not like upstream\n{wrong}\n{theirs}=== ours\n{}", runs[odd]))
+    }
+
+    /// Counts the different outcomes of upstream alone.
+    fn run_upstream(&self, args: &[&str], env: &[(&str, &str)], input: &str, runs: usize, seen: &mut Seen) {
+        for _ in 0..runs {
+            let outcome = self.fetch(&self.upstream.join("git-http-fetch"), args, env, input);
+            match seen.iter_mut().find(|(o, _)| *o == outcome) {
+                Some((_, count)) => *count += 1,
+                None => seen.push((outcome, 1)),
+            }
+        }
+    }
+
+    /// The outcome of a program that fetches into a new repository. With more than one
+    /// request at a time, it is without the order and what else depends on time.
+    fn fetch(&self, program: &Path, args: &[&str], env: &[(&str, &str)], input: &str) -> Outcome {
+        let one = env.contains(&ONE_REQUEST);
         let sorted = |text: String, end: &str| {
             let mut parts: Vec<&str> = text.split_inclusive(end).collect();
             parts.sort_unstable();
             parts.concat()
         };
-        let run = |program: &Path| {
-            std::fs::remove_dir_all(self.root.join("repo/.git")).unwrap();
-            self.git("repo", &["init", "-q", "."]);
-            self.server.take_log();
-            let mut cmd = self.command(program);
-            cmd.env("GIT_COMMITTER_NAME", "A").env("GIT_COMMITTER_EMAIL", "a@example.com");
-            cmd.env("GIT_COMMITTER_DATE", "1700000000 +0000");
-            cmd.args(args.iter().map(|a| self.fill(a))).envs(env.iter().map(|(k, v)| (k, self.fill(v))));
-            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-            let mut child = cmd.spawn().unwrap();
-            let _ = child.stdin.take().unwrap().write_all(self.fill(input).as_bytes());
-            let out = child.wait_with_output().unwrap();
-            let text = |data: &[u8]| scrub(&String::from_utf8_lossy(data));
-            let mut files = Vec::new();
-            let mut dirs = vec![self.root.join("repo/.git")];
-            while let Some(dir) = dirs.pop() {
-                for entry in std::fs::read_dir(dir).unwrap() {
-                    let path = entry.unwrap().path();
-                    if path.is_dir() {
-                        dirs.push(path);
-                        continue;
-                    }
-                    let data = std::fs::read(&path).unwrap();
-                    let name = path.strip_prefix(&self.root).unwrap().display().to_string();
-                    let refs = name.contains("/refs/") || name.contains("/logs/");
-                    let name = name.find("tmp_pack_").map_or(&name[..], |i| &name[..i + 9]);
-                    // An object that is being fetched when the program ends: upstream, too, sometimes
-                    // has got its data by then.
-                    let len = if name.ends_with(".temp") && !name.contains("/pack/") { 0 } else { data.len() };
-                    files.push(format!("{name} {len} {}\n", if refs { text(&data) } else { String::new() }));
+        std::fs::remove_dir_all(self.root.join("repo/.git")).unwrap();
+        self.git("repo", &["init", "-q", "."]);
+        let pause = std::env::var("PAUSE").unwrap_or_else(|_| PAUSE.to_owned());
+        std::fs::write(self.root.join("served/pause"), if one { &pause } else { "0" }).unwrap();
+        self.server.take_log();
+        let mut cmd = self.command(program);
+        cmd.env("GIT_COMMITTER_NAME", "A").env("GIT_COMMITTER_EMAIL", "a@example.com");
+        cmd.env("GIT_COMMITTER_DATE", "1700000000 +0000");
+        cmd.args(args.iter().map(|a| self.fill(a))).envs(env.iter().map(|(k, v)| (k, self.fill(v))));
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(self.fill(input).as_bytes());
+        let out = child.wait_with_output().unwrap();
+        let text = |data: &[u8]| scrub(&String::from_utf8_lossy(data));
+        let mut files = Vec::new();
+        let mut dirs = vec![self.root.join("repo/.git")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
                 }
+                let data = std::fs::read(&path).unwrap();
+                let name = path.strip_prefix(&self.root).unwrap().display().to_string();
+                let refs = name.contains("/refs/") || name.contains("/logs/");
+                let name = name.find("tmp_pack_").map_or(&name[..], |i| &name[..i + 9]);
+                // An object that is being fetched when the program ends: upstream, too, sometimes
+                // has got its data by then.
+                let len = if !one && name.ends_with(".temp") && !name.contains("/pack/") { 0 } else { data.len() };
+                let more = match name {
+                    _ if refs => text(&data),
+                    // What is finished has the same content, too.
+                    _ if name.contains("/objects/") && !name.ends_with(".temp") => {
+                        let mut hasher = DefaultHasher::new();
+                        data.hash(&mut hasher);
+                        format!("{:x}", hasher.finish())
+                    }
+                    _ => String::new(),
+                };
+                files.push(format!("{name} {len} {more}\n"));
             }
-            files.sort();
-            let mut requests = scrub(&self.server.take_log());
-            if !env.contains(&("GIT_HTTP_MAX_REQUESTS", "1")) {
-                requests = parallel(&requests).concat();
-            }
-            Outcome {
-                code: out.status.code(),
-                // Requests run at the same time.
-                out: text(&out.stdout),
-                err: sorted(text(&out.stderr), "\n"),
-                requests: sorted(requests, "\n\n"),
-                files: files.concat(),
-            }
-        };
-        let theirs = run(&self.upstream.join("git-http-fetch"));
-        let ours = run(Path::new(env!("CARGO_BIN_EXE_git-http-fetch")));
-        assert!(theirs == ours, "{args:?} {env:?}\n=== upstream\n{theirs}\n=== ours\n{ours}");
-        ours
+        }
+        files.sort();
+        let (err, requests) = (text(&out.stderr), scrub(&self.server.take_log()));
+        let (err, requests) =
+            if one { (err, requests) } else { (sorted(err, "\n"), sorted(parallel(&requests).concat(), "\n\n")) };
+        Outcome { code: out.status.code(), out: text(&out.stdout), err, requests, files: files.concat() }
     }
 
     fn ours(&self, args: &[&str]) -> Outcome {
-        let exe = std::env::current_exe().unwrap();
-        let http_tool = exe.ancestors().map(|p| p.join("examples/http_tool")).find(|p| p.is_file());
-        let http_tool = http_tool.expect("cargo builds the examples along with the tests");
-        let mut cmd = self.command(&http_tool);
+        let mut cmd = self.command(&http_tool());
         cmd.args(args.iter().map(|a| self.fill(a)));
         self.run(cmd, &Case::default())
     }
@@ -284,6 +437,7 @@ fn requests() {
         &["[http] delegation = policy", "[http] sslTry", "[http] noEPSV", "[http] sslVerify = false"],
         &["[http] sslVerify = nonsense"],
         &["[http] minSessions = 3", "[http] maxRequests = 0", "[http] lowSpeedLimit = 1", "[http] lowSpeedTime = 9"],
+        &["[http] minSessions = 0"],
         &["[http] maxRequests = x"],
         &["[http] postBuffer = -1"],
         &["[http] keepAliveIdle = 5", "[http] keepAliveInterval = 5", "[http] keepAliveCount = 5"],
@@ -469,6 +623,25 @@ fn retries() {
         let url = format!("http://127.0.0.1:$PORT/{behavior}");
         test.compare(&case!(url: &url, config: config));
     }
+    let retries = ("GIT_HTTP_MAX_RETRIES", "3");
+    let one = ("GIT_HTTP_RETRY_AFTER", "1");
+    for (behavior, env) in [
+        ("limited-twice", &[retries, one][..]),
+        ("limited-twice", &[retries, one, ("GIT_HTTP_MAX_RETRY_TIME", "1")]),
+        ("limited-twice", &[retries, ("GIT_HTTP_RETRY_AFTER", "0")]),
+        ("limited-twice", &[retries, ("GIT_HTTP_RETRY_AFTER", "3"), ("GIT_HTTP_MAX_RETRY_TIME", "2")]),
+        ("limited-twice", &[("GIT_HTTP_MAX_RETRIES", "0")]),
+        ("limited-twice", &[("GIT_HTTP_MAX_RETRIES", "-1")]),
+        ("limited-twice", &[("GIT_HTTP_MAX_RETRIES", "x"), one]),
+        ("limited-zeros", &[retries]),
+        ("limited-invalid", &[retries, one]),
+        ("limited-now", &[retries, ("GIT_HTTP_RETRY_STATUS_CODES", "503")]),
+        ("busy", &[("GIT_HTTP_MAX_RETRIES", "2"), ("GIT_HTTP_RETRY_STATUS_CODES", "429, 503")]),
+    ] {
+        let url = format!("http://127.0.0.1:$PORT/{behavior}");
+        let config = &["[http] maxRetries = 1", "[http] retryAfter = 2", "[http] maxRetryTime = 4"];
+        test.compare(&case!(url: &url, config: config, env: env));
+    }
     // The environment is stronger, and the events tell what happened.
     let env = &[("GIT_HTTP_MAX_RETRIES", "2"), ("GIT_TRACE2_EVENT", "$ROOT/events"), ("GIT_TRACE2_EVENT_NESTING", "9")];
     let events = || {
@@ -619,31 +792,102 @@ fn objects_and_packs() {
     git("repo", &["fsck", "--strict"]);
 }
 
+/// Commits the `n`-th state of some files.
+fn commit(test: &Test, dir: &str, n: usize, parents: &[&str]) -> String {
+    for i in 0..4 {
+        std::fs::create_dir_all(test.root.join("work/dir")).unwrap();
+        std::fs::write(test.root.join(format!("work/dir/f{i}")), format!("{n} {}\n", i % 3)).unwrap();
+    }
+    let work = test.root.join("work");
+    let work = format!("--work-tree={}", work.display());
+    test.git(dir, &["--git-dir=.", &work, "add", "-A"]);
+    let tree = test.git(dir, &["--git-dir=.", "write-tree"]);
+    let mut args = vec!["--git-dir=.", "commit-tree", "-m", "message", &tree];
+    parents.iter().for_each(|p| args.extend(["-p", *p]));
+    test.git(dir, &args)
+}
+
+/// Fills the served repository, and returns two commits, a merge and one of its parents.
+fn history(test: &Test) -> [String; 3] {
+    test.git("served", &["init", "-q", "--bare", "."]);
+    let mut head = commit(test, "served", 0, &[]);
+    for n in 1..4 {
+        head = commit(test, "served", n, &[&head]);
+    }
+    let side = commit(test, "served", 9, &[&head]);
+    let merge = commit(test, "served", 10, &[&head, &side]);
+    test.git("served", &["update-ref", "refs/heads/main", &merge]);
+    [head, side, merge]
+}
+
+/// The comparison of walks that fail notices walkers that stop too early or too late:
+/// those of examples/http_tool.rs, which differ from ours in nothing else.
+#[test]
+fn failed_walks_are_told_apart() {
+    let Some(test) = start("walks") else { return };
+    let [head, _, merge] = history(&test);
+    let blob = test.git("served", &["rev-parse", &format!("{head}:dir/f1")]);
+    std::fs::remove_file(test.root.join("served/objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+    let url = "http://127.0.0.1:$PORT/repo";
+    let objects = test.git("served", &["rev-list", "--objects", "--no-object-names", "--missing=allow-any", &merge]);
+    let walk = |how: &str| {
+        let args = [&["walk", how, &merge, url][..], &objects.lines().collect::<Vec<_>>()].concat();
+        test.fetch(&http_tool(), &args, &[ONE_REQUEST], "")
+    };
+    let judge = |how, blocks| test.judge(&["-v", &merge, url], &[ONE_REQUEST], "", &|| walk(how), blocks);
+    // The same in one of four runs.
+    let sometimes = |how: &str| {
+        let count = Cell::new(0);
+        let ours = || {
+            count.set(count.get() + 1);
+            walk(if count.get() % 4 == 0 { how } else { "as-ours" })
+        };
+        test.judge(&["-v", &merge, url], &[ONE_REQUEST], "", &ours, 1)
+    };
+    let usual = judge("as-ours", BLOCKS).unwrap_or_else(|message| panic!("{message}"));
+    for how in ["stop-at-once", "fetch-all"] {
+        let outcome = walk(how);
+        let count = |outcome: &Outcome| outcome.requests.matches("GET ").count();
+        assert_eq!(how == "fetch-all", count(&outcome) > count(&usual), "{outcome}");
+        assert_eq!((outcome.code, &outcome.out), (usual.code, &usual.out));
+        assert!(judge(how, 1).is_err(), "{how} was not noticed");
+        assert!(sometimes(how).is_err(), "{how} in one of four runs was not noticed");
+    }
+}
+
+/// Not a test of ours: shows how upstream alone varies, for docs/harness-audit.md.
+#[test]
+#[ignore = "only counts the outcomes of upstream"]
+fn failed_walks_of_upstream() {
+    let Some(test) = start("vary") else { return };
+    let [head, _, merge] = history(&test);
+    let blob = test.git("served", &["rev-parse", &format!("{head}:dir/f1")]);
+    let blob = test.root.join("served/objects").join(&blob[..2]).join(&blob[2..]);
+    std::fs::remove_file(&blob).unwrap();
+    std::fs::write(&blob, "<html>not found</html>").unwrap();
+    let runs = std::env::var("RUNS").map_or(200, |n| n.parse().unwrap());
+    let mut seen = Vec::new();
+    test.run_upstream(&["-v", &merge, "http://127.0.0.1:$PORT/repo"], &[ONE_REQUEST], "", runs, &mut seen);
+    // Each outcome compared with those of all other runs.
+    let mut strays = 0;
+    for (i, (outcome, count)) in seen.iter().enumerate() {
+        println!("=== {count} of {runs} runs\n{outcome}");
+        if *count == 1 {
+            let others = seen.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, (other, _))| other);
+            let wrong = outside(outcome, others);
+            strays += usize::from(!wrong.is_empty());
+            wrong.iter().for_each(|what| println!("OUTSIDE {what}"));
+        }
+    }
+    let once = seen.iter().filter(|s| s.1 == 1).count();
+    println!("SUM {} outcomes of {runs} runs, {once} came once, {strays} of them outside the others", seen.len());
+}
+
 #[test]
 fn http_fetch() {
     let Some(test) = start("fetch") else { return };
     let served = |path: &str| test.root.join("served").join(path);
-    let commit = |dir: &str, n: usize, parents: &[&str]| {
-        for i in 0..4 {
-            std::fs::create_dir_all(test.root.join("work/dir")).unwrap();
-            std::fs::write(test.root.join(format!("work/dir/f{i}")), format!("{n} {}\n", i % 3)).unwrap();
-        }
-        let work = test.root.join("work");
-        let work = format!("--work-tree={}", work.display());
-        test.git(dir, &["--git-dir=.", &work, "add", "-A"]);
-        let tree = test.git(dir, &["--git-dir=.", "write-tree"]);
-        let mut args = vec!["--git-dir=.", "commit-tree", "-m", "message", &tree];
-        parents.iter().for_each(|p| args.extend(["-p", *p]));
-        test.git(dir, &args)
-    };
-    test.git("served", &["init", "-q", "--bare", "."]);
-    let mut head = commit("served", 0, &[]);
-    for n in 1..4 {
-        head = commit("served", n, &[&head]);
-    }
-    let side = commit("served", 9, &[&head]);
-    let merge = commit("served", 10, &[&head, &side]);
-    test.git("served", &["update-ref", "refs/heads/main", &merge]);
+    let [head, side, merge] = history(&test);
     test.git("served", &["-c", "tag.gpgSign=false", "tag", "-a", "-m", "tag", "v1", &side]);
     let tag = test.git("served", &["rev-parse", "v1"]);
     let url = "http://127.0.0.1:$PORT/repo";
@@ -661,13 +905,14 @@ fn http_fetch() {
     ok(test.compare_fetch(&["--stdin", url], &[], &format!("{merge}\theads/a\n{tag}\ttags/b\nrefs/heads/main\n")));
     ok(test.compare_fetch(&["--stdin", url], &[], ""));
     fails(test.compare_fetch(&["--stdin", url], &[], &format!("{merge}\theads/bad..name\n")));
-    fails(test.compare_fetch(&["--stdin", url], &[], &format!("{merge}\theads/a\nnothing\n")));
+    // The bad line comes first: after a good one, a transfer is already going on, and may end or not.
+    fails(test.compare_fetch(&["--stdin", url], &[], &format!("nothing\n{merge}\theads/a\n")));
     fails(test.compare_fetch(&["refs/heads/none", url], &[], ""));
     fails(test.compare_fetch(&["bad name", url], &[], ""));
     fails(test.compare_fetch(&["0123456789012345678901234567890123456789", url], &[], ""));
     fails(test.compare_fetch(&[&merge, "http://127.0.0.1:$PORT/error"], &[], ""));
     fails(test.compare_fetch(&[&merge, "http://127.0.0.1:1/"], &[], ""));
-    ok(test.compare_fetch(&[&merge, url], &[("GIT_HTTP_MAX_REQUESTS", "1")], ""));
+    ok(test.compare_fetch(&[&merge, url], &[ONE_REQUEST], ""));
 
     // Arguments.
     for args in [
@@ -694,12 +939,12 @@ fn http_fetch() {
     for oid in [&blob, &tree, &head] {
         let good = std::fs::read(loose(oid)).unwrap();
         std::fs::remove_file(loose(oid)).unwrap();
-        fails(test.compare_fetch(&["-v", &merge, url], &[("GIT_HTTP_MAX_REQUESTS", "1")], ""));
+        fails(test.compare_fetch(&["-v", &merge, url], &[ONE_REQUEST], ""));
         for bad in
             [&b"<html>not found</html>"[..], &good[..good.len() / 2], b"", &std::fs::read(loose(&merge)).unwrap()]
         {
             std::fs::write(loose(oid), bad).unwrap();
-            fails(test.compare_fetch(&["-v", &merge, url], &[("GIT_HTTP_MAX_REQUESTS", "1")], ""));
+            fails(test.compare_fetch(&["-v", &merge, url], &[ONE_REQUEST], ""));
         }
         std::fs::write(loose(oid), good).unwrap();
     }
@@ -708,7 +953,7 @@ fn http_fetch() {
     std::fs::create_dir(served("alt.git")).unwrap();
     test.git("served/alt.git", &["init", "-q", "--bare", "."]);
     std::fs::write(served("alt.git/objects/info/alternates"), "../../objects\n").unwrap();
-    let top = commit("served/alt.git", 11, &[&merge]);
+    let top = commit(&test, "served/alt.git", 11, &[&merge]);
     test.git("served", &["repack", "-q", "-a", "-d"]);
     test.git("served", &["update-server-info"]);
     ok(test.compare_fetch(&["-v", &merge, url], &[], ""));
@@ -730,10 +975,9 @@ fn http_fetch() {
         std::fs::write(served("alt.git/objects/info").join(name), test.fill(text)).unwrap();
         // One request at a time: whether the alternate is known when an object
         // is asked for depends on the order.
-        let one = ("GIT_HTTP_MAX_REQUESTS", "1");
-        fails(test.compare_fetch(&["-v", &top, alt], &[one], ""));
+        fails(test.compare_fetch(&["-v", &top, alt], &[ONE_REQUEST], ""));
         let follow = ("GIT_CONFIG_PARAMETERS", "'http.followredirects=true'");
-        let outcome = test.compare_fetch(&["-v", &top, alt], &[one, follow], "");
+        let outcome = test.compare_fetch(&["-v", &top, alt], &[ONE_REQUEST, follow], "");
         assert_eq!(outcome.code == Some(0), good, "{outcome}");
     }
     std::fs::write(served("alt.git/objects/info/http-alternates"), "/repo/objects/\n").unwrap();
@@ -1076,6 +1320,8 @@ fn smart_fetch_v2() {
     let Some(smart) = Smart::new("smart2") else { return };
     smart.fetches("2");
     smart.ok("git fetch -q {url} main && git fsck", "1");
+    // The handle of a finished request is cleaned up before it is asked for the type of the answer.
+    smart.both("git -c http.minSessions=0 fetch -q {url} main", "2");
     // Without the smart protocol, the walker does it.
     for script in [
         "git ls-remote {url}",

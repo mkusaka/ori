@@ -92,7 +92,7 @@ pub fn cmd_ls_remote(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _rep
 
     let Some(remote) = remote_get(dest) else {
         if let Some(dest) = dest {
-            die!("bad repository '{}'", b(dest));
+            die!(raw "bad repository '{}'", b(dest));
         }
         die!("No remote configured to list refs from.");
     };

@@ -141,6 +141,8 @@ git -C garbage.git pack-objects --cruft a </dev/null
 { cd garbage.git/objects/pack; ls *.pack | sed 's/^/-/'; } | git -C garbage.git pack-objects --cruft --cruft-expiration=2006-01-01 a
 { cd garbage.git/objects/pack; ls *.pack | sed 's/^/-/'; } | git -C garbage.git pack-objects --cruft --cruft-expiration=now a
 echo nothing.pack | git -C garbage.git pack-objects --cruft a
+{ cd garbage.git/objects/pack; ls *.pack *.pack; } | git -C garbage.git pack-objects --cruft a
+{ cd garbage.git/objects/pack; ls *.pack; ls *.pack | sed 's/^/-/'; } | git -C garbage.git pack-objects --cruft a
 git -C garbage.git pack-objects --cruft --stdin-packs a </dev/null
 git -C garbage.git pack-objects --cruft --all a </dev/null
 git -C garbage.git pack-objects --cruft --stdout </dev/null
@@ -223,6 +225,7 @@ git -c pack.island='refs/heads/(.*)' pack-objects --all --delta-islands --no-reu
 git -c pack.island='refs/heads/(.*)' pack-objects --all --delta-islands a </dev/null
 git -c pack.island='refs/(heads)/(side)' -c pack.island='refs/tags/' -c pack.islandCore=heads-side pack-objects --all --delta-islands --no-reuse-delta a </dev/null
 git -c pack.island='(' pack-objects --all --delta-islands a </dev/null
+git tag old HEAD~4; printf '%s\n' HEAD ^HEAD~4 | git -c pack.island='refs/(heads|tags)/' -c pack.islandCore=tags pack-objects --revs --path-walk --thin --delta-islands --no-reuse-delta --stdout
 git -c pack.island='refs/heads/(.*)' pack-objects --all --delta-islands --no-reuse-delta --progress a </dev/null
 git -c pack.island='refs/heads/(.*)' pack-objects --all --delta-islands --no-reuse-delta --path-walk a </dev/null
 git pack-objects --all --delta-islands --no-reuse-delta a </dev/null
@@ -236,6 +239,6 @@ p=$(ls .git/objects/pack/*.pack); chmod u+w $p; printf XXXX | dd of=$p bs=1 seek
 p=$(ls .git/objects/pack/*.pack); chmod u+w $p; printf XXXX | dd of=$p bs=1 seek=700 conv=notrunc 2>/dev/null; git pack-objects --stdout <all
 p=$(ls .git/objects/pack/*.pack); chmod u+w $p; printf XXXX | dd of=$p bs=1 seek=700 conv=notrunc 2>/dev/null; git pack-objects --no-reuse-object a <all
 p=$(ls .git/objects/pack/*.pack); chmod u+w $p; head -c 3000 $p >x; cat x >$p; git pack-objects a <all; rm .git/objects/pack/tmp_*
-git pack-objects --threads=4 --no-reuse-delta --stdout <all >x; git index-pack --strict --fsck-objects -o y x >/dev/null; git show-index <y | cut -d' ' -f2 | sort; rm -f x y
-git pack-objects --threads=4 --no-reuse-delta --path-walk --stdout --all </dev/null >x; git index-pack --strict -o y x >/dev/null; git show-index <y | cut -d' ' -f2 | sort; rm -f x y
+git pack-objects --threads=4 --no-reuse-delta --stdout <all >x; git index-pack --strict --fsck-objects -o y x >/dev/null; git show-index <y | cut -d' ' -f2
+git pack-objects --threads=4 --no-reuse-delta --path-walk --stdout --all </dev/null >x; git index-pack --strict -o y x >/dev/null; git show-index <y | cut -d' ' -f2
 git pack-objects --threads=1 --stdout <all | head -c 300 | wc -c

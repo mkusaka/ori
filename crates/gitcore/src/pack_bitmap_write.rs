@@ -10,7 +10,7 @@ use crate::hash::ObjectId;
 use crate::hash_lookup::oid_pos;
 use crate::midx::MultiPackIndex;
 use crate::object::ObjectType;
-use crate::oidset::OidMap;
+use crate::oidset::KhOidMap;
 use crate::pack_bitmap::{
     BITMAP_IDX_SIGNATURE, BITMAP_OPT_FULL_DAG, BITMAP_OPT_HASH_CACHE, BITMAP_OPT_LOOKUP_TABLE,
     BITMAP_OPT_PSEUDO_MERGES, BITMAP_PSEUDO_MERGE, BitmapIndex, NEEDS_BITMAP, prepare_bitmap_git, rebuild_bitmap,
@@ -51,7 +51,7 @@ pub struct BitmapWriter {
     /// Commits, trees, blobs and tags
     types: [EwahBitmap; 4],
     /// The position in `selected` of commits whose bitmap has been stored
-    bitmaps: OidMap<Option<usize>>,
+    bitmaps: KhOidMap<Option<usize>>,
     /// if appending to a MIDX chain
     midx: Option<Rc<MultiPackIndex>>,
     pos_cache: Vec<(ObjectId, u32)>,
@@ -60,7 +60,7 @@ pub struct BitmapWriter {
     selected: Vec<BitmappedCommit>,
     pub(crate) pseudo_merge_groups: StringList<PseudoMergeGroup>,
     /// oid -> pseudo merge(s)
-    pub(crate) pseudo_merge_commits: OidMap<Vec<u32>>,
+    pub(crate) pseudo_merge_commits: KhOidMap<Vec<u32>>,
     pub(crate) pseudo_merges_nr: u32,
     progress: Option<Progress>,
     pub(crate) show_progress: bool,
@@ -105,14 +105,14 @@ impl BitmapWriter {
         BitmapWriter {
             repo: r,
             types: Default::default(),
-            bitmaps: OidMap::default(),
+            bitmaps: KhOidMap::default(),
             midx,
             pos_cache: Vec::new(),
             pos_cache_hits: 0,
             pos_cache_misses: 0,
             selected: Vec::new(),
             pseudo_merge_groups: load_pseudo_merges_from_config(r),
-            pseudo_merge_commits: OidMap::default(),
+            pseudo_merge_commits: KhOidMap::default(),
             pseudo_merges_nr: 0,
             progress: None,
             show_progress: false,
@@ -287,7 +287,7 @@ impl BitmapWriter {
         }
 
         if !revs.prepare_walk() {
-            die!("revision walk setup failed");
+            die!(raw "revision walk setup failed");
         }
 
         while let Some(commit) = revs.get_revision() {

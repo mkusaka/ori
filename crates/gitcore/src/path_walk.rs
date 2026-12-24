@@ -11,11 +11,12 @@ use crate::object::{ObjectType, s_isdir, s_isgitlink};
 use crate::object_name::{GET_OID_BLOB, repo_get_oid_with_flags};
 use crate::path::dir_prefix;
 use crate::revision::{RevInfo, SEEN, UNINTERESTING};
+use crate::strmap::StrMap;
 use crate::trace2;
 use crate::tree::lookup_tree;
 use crate::tree_walk::TreeDesc;
 use crate::usage::b;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 const ROOT_PATH: &[u8] = b"";
 
@@ -110,7 +111,7 @@ struct PathWalkContext<'c, 'a> {
     info: &'c mut PathWalkInfo<'a>,
 
     /// The objects discovered at each path.
-    paths_to_lists: HashMap<Vec<u8>, TypeAndOidList>,
+    paths_to_lists: StrMap<TypeAndOidList>,
 
     /// Store the current list of paths in a sorted set,
     /// using object type as a sorting mechanism: tags are taken first, and
@@ -130,20 +131,17 @@ fn path_is_for_direct_objects(path: &[u8]) -> bool {
 
 impl PathWalkContext<'_, '_> {
     fn push_to_stack(&mut self, path: &[u8]) {
-        let rank = match self.paths_to_lists[path].ty {
-            ObjectType::Tag => 0,
-            ObjectType::Blob => 1,
+        let rank = match self.paths_to_lists.get(path).map(|list| list.ty) {
+            Some(ObjectType::Tag) => 0,
+            Some(ObjectType::Blob) => 1,
             _ => 2,
         };
         self.path_stack.insert((rank, path.to_vec()));
     }
 
     fn add_path_to_list(&mut self, path: &[u8], ty: ObjectType, oid: ObjectId, interesting: bool) {
-        if !self.paths_to_lists.contains_key(path) {
-            let list = TypeAndOidList { ty, oids: Vec::new(), maybe_interesting: false };
-            self.paths_to_lists.insert(path.to_vec(), list);
-        }
-        let list = self.paths_to_lists.get_mut(path).expect("just added");
+        let new = || TypeAndOidList { ty, oids: Vec::new(), maybe_interesting: false };
+        let list = self.paths_to_lists.get_or_insert_with(path, new);
         list.maybe_interesting |= interesting;
         list.oids.push(oid);
     }
@@ -161,7 +159,7 @@ impl PathWalkContext<'_, '_> {
             return error!("failed to walk children of tree {}: not found", oid);
         };
         if tree.parse_gently(repo, true) != 0 {
-            return error!("bad tree object {}", oid);
+            return error!(raw "bad tree object {}", oid);
         }
 
         let mut path = base_path.to_vec();
@@ -207,7 +205,7 @@ impl PathWalkContext<'_, '_> {
                 if is_tree
                     && !self.info.pl_sparse_trees
                     && let Some(pl) = self.info.pl.as_ref().filter(|pl| pl.use_cone_patterns)
-                    && !self.paths_to_lists.contains_key(&path)
+                    && !self.paths_to_lists.contains(&path)
                     && pattern_match(pl) != PatternMatch::NotMatched
                 {
                     self.add_path_to_list(&path, ty, entry.oid, !o.has(UNINTERESTING));
@@ -275,7 +273,7 @@ impl PathWalkContext<'_, '_> {
         let direct = path_is_for_direct_objects(path);
         if self.is_skipped(path, &list, direct) {
             // More objects may be found at this path.
-            self.paths_to_lists.insert(path.to_vec(), list);
+            self.paths_to_lists.put(path, list);
             return 0;
         }
 
@@ -374,7 +372,7 @@ impl PathWalkContext<'_, '_> {
             (b"/tags", ObjectType::Tag, tags),
         ] {
             if !oids.is_empty() {
-                self.paths_to_lists.insert(path.to_vec(), TypeAndOidList { ty, oids, maybe_interesting: true });
+                self.paths_to_lists.put(path, TypeAndOidList { ty, oids, maybe_interesting: true });
                 self.push_to_stack(path);
             }
         }
@@ -516,12 +514,11 @@ pub fn walk_objects_by_path(info: &mut PathWalkInfo<'_>) -> i32 {
 
     let prune_data = &info.revs.prune_data;
     let exact_pathspecs = !prune_data.items.is_empty() && !prune_data.has_wildcard && prune_data.magic == 0;
-    let mut ctx =
-        PathWalkContext { info, paths_to_lists: HashMap::new(), path_stack: BTreeSet::new(), exact_pathspecs };
+    let mut ctx = PathWalkContext { info, paths_to_lists: StrMap::new(), path_stack: BTreeSet::new(), exact_pathspecs };
 
     // Insert a single list for the root tree into the paths.
     let root_tree_list = TypeAndOidList { ty: ObjectType::Tree, oids: root_trees, maybe_interesting: true };
-    ctx.paths_to_lists.insert(ROOT_PATH.to_vec(), root_tree_list);
+    ctx.paths_to_lists.put(ROOT_PATH, root_tree_list);
     ctx.push_to_stack(ROOT_PATH);
 
     trace2::region_enter("path-walk", "pending-walk", Some(repo));
@@ -566,8 +563,7 @@ pub fn walk_objects_by_path(info: &mut PathWalkInfo<'_>) -> i32 {
     }
 
     // Are there paths remaining? Likely they are from indexed objects.
-    let remaining: Vec<Vec<u8>> = ctx.paths_to_lists.keys().cloned().collect();
-    remaining.iter().for_each(|path| ctx.push_to_stack(path));
+    ctx.paths_to_lists.collect_keys().iter().for_each(|path| ctx.push_to_stack(path));
     if ret == 0 {
         ret = ctx.walk_paths(&mut paths_nr);
     }

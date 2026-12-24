@@ -22,6 +22,10 @@ path = "src/bin/imap_send.rs"
 name = "git-remote-http"
 path = "src/bin/remote_curl.rs"
 
+[features]
+# git-imap-send with OpenSSL also where upstream builds it without, for tests.
+openssl = []
+
 [dependencies]
 curl-sys = { version = "0.4", default-features = false }
 gitcore = { path = "../gitcore" }

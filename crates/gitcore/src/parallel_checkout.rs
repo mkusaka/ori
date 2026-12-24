@@ -277,7 +277,7 @@ fn write_pc_item_to_fd(item: &ParallelCheckoutItem, fd: i32, path: &[u8]) -> boo
     }
 
     let Some(blob) = read_blob_entry(&item.ce) else {
-        error!("cannot read object {} '{}'", oid, b(item.ce.name()));
+        error!(raw "cannot read object {} '{}'", oid, b(item.ce.name()));
         return false;
     };
 

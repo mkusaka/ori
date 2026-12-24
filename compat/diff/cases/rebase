@@ -173,7 +173,7 @@ git rebase --allow-empty-message main topic; git rebase --rerere-autoupdate main
 git config rerere.enabled true; git rebase main topic; echo x >letters; git add letters; git rebase --continue; git rebase -f main t5; git status -s
 GIT_TRACE2_EVENT=/dev/null git rebase main clean; git fsck
 git rebase --no-rebase-merges --no-update-refs --no-autostash --no-signoff --verify main clean; git log -3 --format=%h
-git bisect start -q 2>/dev/null; git rebase main clean; git status
+git bisect start -q; git rebase main clean; git status
 GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nmerge -C withmerge~1 base\npick clean\n' git rebase -i base clean; git status; git log --format='%h %s'
 GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nmerge -C withmerge~1 missing\npick clean\n' git rebase -i base clean; ls .git/*.lock; git rebase --skip; git log --format='%h %s'
 GIT_SEQUENCE_EDITOR=./set TODO='pick clean~2\nreset missing\npick clean\n' git rebase -i base clean; ls .git/*.lock; git rebase --skip; git log --format='%h %s'

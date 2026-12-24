@@ -37,3 +37,6 @@ mkdir other; cp .git/hooks/own other/pre-commit; git -c core.hooksPath=other hoo
 cd ..; git hook run pre-commit
 cd ..; git -c hook.a.event=pre-commit -c hook.a.command='echo A' hook run pre-commit; git -c hook.a.event=pre-commit -c hook.a.command='echo A' hook list pre-commit
 cd ..; git -c hook.a.event=pre-commit -c hook.a.command='echo A' -c hook.pre-commit.jobs=3 -c hook.a.parallel=1 hook run pre-commit
+n=$(printf 'caf\351'); for t in EVENT PERF; do env GIT_TRACE2_$t="$PWD/../tr" git hook run --allow-unknown-hook-name "$n"; done; grep -a -o 'label"*:.*' ../tr; rm ../tr
+for i in 1 2 3 4 5 6 7 8 9; do for n in a$i b$i; do git config hook.$n.command "echo $n"; git config hook.$n.jobs 2; git config hook.$n.event e$n; git config --unset hook.$n.command; git config hook.$n.enabled false; git config hook.$n.parallel true; done; done; git hook list pre-commit
+env -u PATH "$(git --exec-path)/git" -c 'alias.path=!echo "$PATH" | /usr/bin/tr : "\n" | /usr/bin/tail -n 3' path

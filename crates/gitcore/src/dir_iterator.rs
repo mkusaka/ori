@@ -131,7 +131,7 @@ impl DirIterator {
             }
             let saved_errno = errno();
             if saved_errno != libc::ENOENT {
-                warning_errno!("failed to stat '{}'", b(&self.path));
+                warning_errno!(raw "failed to stat '{}'", b(&self.path));
                 if self.pedantic() {
                     set_errno(saved_errno);
                     return IterStatus::Error;

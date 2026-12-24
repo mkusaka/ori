@@ -103,19 +103,19 @@ fn check_label_or_ref_arg(command: TodoCommand, arg: &[u8]) -> i32 {
 fn check_merge_commit_insn(command: TodoCommand) -> i32 {
     let advice = match command {
         TodoCommand::Pick => {
-            "'pick' does not take a merge commit. If you wanted to\n\
-             replay the merge, use 'merge -C' on the commit."
+            tr!("'pick' does not take a merge commit. If you wanted to\n\
+             replay the merge, use 'merge -C' on the commit.")
         }
         TodoCommand::Reword => {
-            "'reword' does not take a merge commit. If you wanted to\n\
+            tr!("'reword' does not take a merge commit. If you wanted to\n\
              replay the merge and reword the commit message, use\n\
-             'merge -c' on the commit"
+             'merge -c' on the commit")
         }
         TodoCommand::Edit => {
-            "'edit' does not take a merge commit. If you wanted to\n\
+            tr!("'edit' does not take a merge commit. If you wanted to\n\
              replay the merge, use 'merge -C' on the commit, and then\n\
              'break' to give the control back to you so that you can\n\
-             do 'git commit --amend && git rebase --continue'."
+             do 'git commit --amend && git rebase --continue'.")
         }
         TodoCommand::Fixup | TodoCommand::Squash => {
             return error!("cannot squash merge commit into another commit");

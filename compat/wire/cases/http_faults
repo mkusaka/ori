@@ -1,0 +1,97 @@
+# fetch
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/0:cut/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/1:cut/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/0:len=zzzz/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/0:sub=service=x/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/0:sub=upload-pack=receive-pack/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/2:half/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/2:len=0003/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/2:len=ffff/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/2:put=ERR%20no%20way%5Cn/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/%2Frefs%2Fheads%2Fmain%2F:cut/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/%2Ffetch%2F:drop/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/post%2FPACK%2F:cut/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/post%2FPACK%2F:half/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/post%2FPACK%2F:flip/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/post%2FPACK%2F:put=%5Cx03stop%5Cn/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/post%2FPACK%2F:put=%5Cx08x/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/post0:cut/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/post0:len=zzzz/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/post0:sub=ACK=ERR/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/post%2FACK%2F:cut/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/post%2FNAK%2F:drop/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/post%2Fpackfile%2F:cut/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/post%2Frefs%2Fheads%2Fmain%2F:len=0001/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/edit/post%2FPACK%2F:len=0002/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/short/0/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/short/3/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/short/200/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/status/500/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/status/404/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/status/403/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/status/302/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=0 fetch $url/type/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/0:cut/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/1:cut/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/0:len=zzzz/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/0:sub=service=x/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/0:sub=upload-pack=receive-pack/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/2:half/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/2:len=0003/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/2:len=ffff/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/2:put=ERR%20no%20way%5Cn/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/%2Fobject-format%2F:sub=sha=md/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/%2Ffetch%2F:drop/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/post%2FPACK%2F:cut/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/post%2FPACK%2F:half/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/post%2FPACK%2F:flip/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/post%2FPACK%2F:put=%5Cx03stop%5Cn/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/post%2FPACK%2F:put=%5Cx08x/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/post0:cut/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/post0:len=zzzz/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/post0:sub=ACK=ERR/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/post%2FACK%2F:cut/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/post%2FNAK%2F:drop/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/post%2Fpackfile%2F:cut/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/post%2Frefs%2Fheads%2Fmain%2F:len=0001/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/edit/post%2FPACK%2F:len=0002/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/short/0/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/short/3/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/short/200/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/status/500/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/status/404/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/status/403/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/status/302/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+. ../lib; web; git -c protocol.version=2 fetch $url/type/smart/srv '+refs/heads/*:refs/copy/*'; web_ends
+# clone
+. ../lib; web; git clone $url/short/200/smart/srv ../new; web_ends; ls ..
+. ../lib; web; git clone $url/edit/post%2FPACK%2F:half/smart/srv ../new; web_ends; ls ..
+. ../lib; web; git clone $url/status/500/smart/srv ../new; web_ends; ls ..
+# push
+. ../lib; web; git push $url/edit/0:cut/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+. ../lib; web; git push $url/edit/0:len=zzzz/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+. ../lib; web; git push $url/edit/0:sub=receive=upload/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+. ../lib; web; git push $url/edit/2:half/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+. ../lib; web; git push $url/edit/2:put=ERR%20no%20way%5Cn/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+. ../lib; web; git push $url/edit/%2Frefs%2Fheads%2Fside%2F:cut/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+. ../lib; web; git push $url/edit/post%2Funpack%20ok%2F:cut/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+# The server ends within a packet that remote-http passes on: send-pack waits for the rest of it, and
+# remote-http for the next request.
+waits:. ../lib; web; git push $url/edit/post%2Funpack%20ok%2F:half/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+. ../lib; web; git push $url/edit/post%2Funpack%20ok%2F:drop/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+. ../lib; web; git push $url/edit/post%2Funpack%20ok%2F:put=%5Cx03stop%5Cn/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+. ../lib; web; git push $url/edit/post0:len=zzzz/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+. ../lib; web; git push $url/edit/post%2Funpack%20ok%2F:sub=unpack%20ok=unpack%20no/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+. ../lib; web; git push $url/short/0/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+. ../lib; web; git push $url/short/9/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+. ../lib; web; git push $url/status/500/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+. ../lib; web; git push $url/status/403/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+. ../lib; web; git push $url/type/smart/bare.git mine +edge:side; web_ends; git -C ../bare.git for-each-ref
+# files
+. ../lib; echo junk >../bare.git/info/refs; web; git -c http.maxRequests=1 clone $url/dumb/bare.git ../new; s=$?; sort ../web.log >../web.sorted; rm ../web.log; (exit $s); web_ends; ls ..
+. ../lib; head -c 30 ../bare.git/info/refs >../x; mv ../x ../bare.git/info/refs; web; git -c http.maxRequests=1 clone $url/dumb/bare.git ../new; s=$?; sort ../web.log >../web.sorted; rm ../web.log; (exit $s); web_ends; ls ..
+. ../lib; echo junk >../bare.git/HEAD; web; git -c http.maxRequests=1 clone $url/dumb/bare.git ../new; s=$?; sort ../web.log >../web.sorted; rm ../web.log; (exit $s); web_ends; ls ..
+. ../lib; for i in ../bare.git/objects/pack/*.pack; do chmod +w $i; head -c 500 $i >../x; cat ../x >$i; done; web; git -c http.maxRequests=1 clone $url/dumb/bare.git ../new; s=$?; sort ../web.log >../web.sorted; rm ../web.log; (exit $s); web_ends; ls ..
+. ../lib; for i in ../bare.git/objects/pack/*.idx; do rm -f $i; done; web; git -c http.maxRequests=1 clone $url/dumb/bare.git ../new; s=$?; sort ../web.log >../web.sorted; rm ../web.log; (exit $s); web_ends; ls ..
+. ../lib; echo junk >../bare.git/objects/info/packs; web; git -c http.maxRequests=1 clone $url/dumb/bare.git ../new; s=$?; sort ../web.log >../web.sorted; rm ../web.log; (exit $s); web_ends; ls ..
+. ../lib; for i in ../bare.git/objects/pack/*.idx; do chmod +w $i; echo junk >$i; done; web; git -c http.maxRequests=1 clone $url/dumb/bare.git ../new; s=$?; sort ../web.log >../web.sorted; rm ../web.log; (exit $s); web_ends; ls ..

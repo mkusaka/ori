@@ -46,6 +46,7 @@ use crate::reflog_walk::ReflogWalkInfo;
 use crate::repository::{Repository, the_repository};
 use crate::stdio;
 use crate::string_list::StringList;
+use crate::strmap::StrMap;
 use crate::tmp_objdir::TmpObjdir;
 use crate::trace2;
 use crate::tree::lookup_tree;
@@ -706,7 +707,7 @@ pub fn mark_tree_uninteresting(r: &'static Repository, tree: Option<TreeRef>) {
     mark_tree_contents_uninteresting(r, tree);
 }
 
-fn add_children_by_path(r: &'static Repository, tree: Option<TreeRef>, map: &mut HashMap<Vec<u8>, OidSet>) {
+fn add_children_by_path(r: &'static Repository, tree: Option<TreeRef>, map: &mut StrMap<OidSet>) {
     let Some(tree) = tree else { return };
     if tree.parse_gently(the_repository(), true) < 0 {
         return;
@@ -717,10 +718,7 @@ fn add_children_by_path(r: &'static Repository, tree: Option<TreeRef>, map: &mut
     while let Some(entry) = desc.next_entry() {
         match ObjectType::from_mode(entry.mode) {
             ObjectType::Tree => {
-                match map.get_mut(entry.path) {
-                    Some(trees) => _ = trees.insert(entry.oid),
-                    None => _ = map.insert(entry.path.to_vec(), OidSet::from_iter([entry.oid])),
-                }
+                map.get_or_insert_with(entry.path, || OidSet::new(16)).insert(entry.oid);
                 if uninteresting && let Some(child) = lookup_tree(r, &entry.oid) {
                     child.object.set_flags(UNINTERESTING);
                 }
@@ -739,7 +737,7 @@ fn add_children_by_path(r: &'static Repository, tree: Option<TreeRef>, map: &mut
 
 pub fn mark_trees_uninteresting_sparse(r: &'static Repository, trees: &OidSet) {
     let (mut has_interesting, mut has_uninteresting) = (false, false);
-    for oid in trees {
+    for oid in trees.iter() {
         let Some(tree) = lookup_tree(r, oid) else { continue };
         if tree.object.has(UNINTERESTING) {
             has_uninteresting = true;
@@ -755,11 +753,11 @@ pub fn mark_trees_uninteresting_sparse(r: &'static Repository, trees: &OidSet) {
     if !has_uninteresting || !has_interesting {
         return;
     }
-    let mut map = HashMap::new();
-    for oid in trees {
+    let mut map = StrMap::new();
+    for oid in trees.iter() {
         add_children_by_path(r, lookup_tree(r, oid), &mut map);
     }
-    for trees in map.values() {
+    for (_, trees) in map.iter() {
         mark_trees_uninteresting_sparse(r, trees);
     }
 }
@@ -902,7 +900,7 @@ impl RevInfo {
         // reachability crud.
         if let Some(commit) = object.as_commit() {
             if commit.parse(self.repo) < 0 {
-                die!("unable to parse commit {}", b(name));
+                die!(raw "unable to parse commit {}", b(name));
             }
             if uninteresting {
                 mark_parents_uninteresting(self.exclude_first_parent_only, commit);

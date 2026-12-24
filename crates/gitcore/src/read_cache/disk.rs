@@ -13,7 +13,7 @@ use crate::environment::{FSYNC_COMPONENT_INDEX, Text};
 use crate::fsmonitor::{FsmonitorExtension, read_fsmonitor_extension};
 use crate::hash::{HashAlgo, HashCtx};
 use crate::hook::run_hooks_l;
-use crate::mmap::Mmap;
+use crate::mmap::{Mmap, mmap_os_err};
 use crate::object_file::check_and_freshen_file;
 use crate::parse::git_env_bool;
 use crate::path::{adjust_shared_perm, dirname, file_exists, repo_git_path};
@@ -24,6 +24,7 @@ use crate::tempfile::{Tempfile, mks_tempfile_sm};
 use crate::thread_utils::online_cpus;
 use crate::trace::{getnanotime, performance_enter, performance_fl};
 use crate::trace2;
+use crate::usage::Report;
 use crate::varint::{decode_varint, encode_varint};
 use crate::wrapper::{close, fstat, open, pread_in_full, stat, unlink};
 use std::ops::Range;
@@ -56,8 +57,6 @@ const EXTMASK: u32 = RESOLVE_UNDO_CHANGED
 /// We cap the parallelism to online_cpus() threads, and we want to have at
 /// least 10000 cache entries per thread for it to be worth starting a thread.
 const THREAD_COST: usize = 10000;
-
-const CORRUPT: &str = "index file corrupt";
 
 /// Commit the lock after writing.
 pub const COMMIT_LOCK: u32 = 1 << 0;
@@ -157,16 +156,16 @@ enum Extension {
 
 /// `read_index_extension()`; `None` on a fatal error.
 fn read_index_extension(
+    repo: Option<i32>,
     map: &[u8],
     name: &[u8],
     data: Range<usize>,
     algo: HashAlgo,
-    repo: Option<i32>,
     out: &mut Vec<Extension>,
 ) -> Option<()> {
     let bytes = &map[data.clone()];
     out.push(match name {
-        b"TREE" => Extension::Tree(cache_tree_read(bytes, algo, repo)),
+        b"TREE" => Extension::Tree(cache_tree_read(repo, bytes, algo)),
         b"REUC" => Extension::ResolveUndo(resolve_undo_read(bytes, algo)),
         b"link" => Extension::Link(read_link_extension(bytes, algo)?),
         b"UNTR" => Extension::Untracked(data),
@@ -176,19 +175,20 @@ fn read_index_extension(
         // no content, only an indicator
         b"sdir" => Extension::SparseDirectories,
         _ => {
-            if !name[0].is_ascii_uppercase() {
+            let optional = name[0].is_ascii_uppercase();
+            let name = crate::cstdlib::c_str(name);
+            if !optional {
                 error!("index uses {} extension, which we do not understand", b(name));
                 return None;
             }
-            eprintf!("ignoring {} extension\n", b(name));
+            eprintf!("{}\n", tr!("ignoring {} extension", b(name)));
             return Some(());
         }
     });
     Some(())
 }
 
-/// `repo` is the id for trace2.
-fn load_index_extensions(map: &[u8], algo: HashAlgo, repo: Option<i32>, mut offset: usize) -> Option<Vec<Extension>> {
+fn load_index_extensions(repo: Option<i32>, map: &[u8], algo: HashAlgo, mut offset: usize) -> Option<Vec<Extension>> {
     let mut out = Vec::new();
     while offset <= map.len() - algo.rawsz() - 8 {
         // After an array of active_nr index entries, there can be arbitrary
@@ -197,7 +197,7 @@ fn load_index_extensions(map: &[u8], algo: HashAlgo, repo: Option<i32>, mut offs
         let size = be32(map, offset + 4) as usize;
         let start = offset + 8;
         // C reads past the end of the mapping when the size is wrong.
-        read_index_extension(map, &map[offset..offset + 4], start..map.len().min(start + size), algo, repo, &mut out)?;
+        read_index_extension(repo, map, &map[offset..offset + 4], start..map.len().min(start + size), algo, &mut out)?;
         offset = start + size;
     }
     Some(out)
@@ -214,8 +214,8 @@ fn create_from_disk(
     algo: HashAlgo,
     start: usize,
     first_in_block: bool,
-) -> Result<usize, String> {
-    let corrupt = || CORRUPT.to_owned();
+) -> Result<usize, Report> {
+    let corrupt = || report!("index file corrupt");
     let ondisk = map.get(start..).ok_or_else(corrupt)?;
     let flagsp = ONDISK_DATA + algo.rawsz();
     if ondisk.len() < flagsp + 4 {
@@ -229,7 +229,7 @@ fn create_from_disk(
         let extended = be16(ondisk, name) << 16;
         // We do not yet understand any bit out of CE_EXTENDED_FLAGS
         if extended & !CE_EXTENDED_FLAGS != 0 {
-            return Err(format!("unknown index entry format 0x{extended:08x}"));
+            return Err(report!("unknown index entry format 0x{:08x}", extended));
         }
         flags |= extended;
         name += 2;
@@ -250,11 +250,7 @@ fn create_from_disk(
             copy_len = usize::try_from(strip_len)
                 .ok()
                 .and_then(|strip_len| previous.namelen().checked_sub(strip_len))
-                .ok_or_else(|| {
-                    // The message is reported as text by the main thread.
-                    let near = String::from_utf8_lossy(previous.name());
-                    format!("malformed name field in the index, near path '{near}'")
-                })?;
+                .ok_or_else(|| report!("malformed name field in the index, near path '{}'", b(previous.name())))?;
         }
     }
 
@@ -294,7 +290,7 @@ fn load_cache_entry_block(
     algo: HashAlgo,
     mut offset: usize,
     nr: usize,
-) -> Result<usize, String> {
+) -> Result<usize, Report> {
     for i in 0..nr {
         offset += create_from_disk(out, map, version, algo, offset, i == 0)?;
     }
@@ -321,7 +317,7 @@ fn load_cache_entries_threaded(
     algo: HashAlgo,
     nr_threads: usize,
     ieot: &[IndexEntryOffset],
-) -> Result<Vec<CeRef>, String> {
+) -> Result<Vec<CeRef>, Report> {
     // ensure we have no more threads than we have blocks to process
     let nr_threads = nr_threads.min(ieot.len());
     let load = |blocks: &[IndexEntryOffset]| {
@@ -330,7 +326,7 @@ fn load_cache_entries_threaded(
         for block in blocks {
             load_cache_entry_block(&mut out, map, version, algo, block.offset as usize, block.nr as usize)?;
         }
-        Ok::<_, String>(out)
+        Ok::<_, Report>(out)
     };
     scope(|s| {
         let threads: Vec<_> = ieot
@@ -338,7 +334,7 @@ fn load_cache_entries_threaded(
             .map(|blocks| {
                 Builder::new()
                     .spawn_scoped(s, move || load(blocks))
-                    .unwrap_or_else(|e| die!("unable to create load_cache_entries thread: {}", e))
+                    .unwrap_or_else(|e| die!("unable to create load_cache_entries thread: {}", io_strerror(&e)))
             })
             .collect();
         let mut all = Vec::new();
@@ -651,12 +647,14 @@ impl IndexState {
         if size < HEADER_LEN + algo.rawsz() {
             die!("{}: index file smaller than expected", b(path));
         }
-        let Some(map) = Mmap::map(fd, 0, size) else { die_errno!("{}: unable to map index file", b(path)) };
+        let Some(map) = Mmap::map(fd, 0, size) else {
+            die_errno!("{}: unable to map index file{}", b(path), mmap_os_err())
+        };
         close(fd);
         let map = &*map;
 
         if !verify_hdr(map, algo) {
-            die!("{}", CORRUPT);
+            die!("index file corrupt");
         }
         self.oid.set(ObjectId::from_raw(&map[size - algo.rawsz()..], algo));
         let version = be32(map, 4);
@@ -680,12 +678,12 @@ impl IndexState {
         // multi-thread the reading of the cache entries.
         let ieot = extension_offset.filter(|_| nr_threads > 1).and_then(|off| read_ieot_extension(map, algo, off));
 
-        let repo = trace2::repo_id(Some(self.repo));
+        let repo = Some(self.repo.trace2_repo_id.load(Relaxed));
         let (entries, extensions) = scope(|s| {
             let extension_thread = extension_offset.map(|offset| {
                 Builder::new()
-                    .spawn_scoped(s, move || load_index_extensions(map, algo, repo, offset))
-                    .unwrap_or_else(|e| die!("unable to create load_index_extensions thread: {}", e))
+                    .spawn_scoped(s, move || load_index_extensions(repo, map, algo, offset))
+                    .unwrap_or_else(|e| die!("unable to create load_index_extensions thread: {}", io_strerror(&e)))
             });
             let loaded = match ieot {
                 Some(ieot) => load_cache_entries_threaded(map, version, algo, nr_threads, &ieot).map(|e| (e, 0)),
@@ -695,18 +693,18 @@ impl IndexState {
                         .map(|end| (out.into_entries(), end))
                 }
             };
-            let (entries, end) = loaded.unwrap_or_else(|msg| die!("{}", msg));
+            let (entries, end) = loaded.unwrap_or_else(|err| err.die());
             // C has undefined behaviour if the table does not match.
             if entries.len() != nr {
-                die!("{}", CORRUPT);
+                die!("index file corrupt");
             }
             // if we created a thread, join it otherwise load the extensions on
             // the primary thread
             let extensions = match extension_thread {
                 Some(t) => t.join().unwrap_or_else(|_| die!("unable to join load_index_extensions thread")),
-                None => load_index_extensions(map, algo, repo, end),
+                None => load_index_extensions(repo, map, algo, end),
             };
-            (entries, extensions.unwrap_or_else(|| die!("{}", CORRUPT)))
+            (entries, extensions.unwrap_or_else(|| die!("index file corrupt")))
         });
         if entries.iter().any(|ce| ce.is_sparse_dir()) {
             self.sparse_index.set(SparseIndexMode::Collapsed);

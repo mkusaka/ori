@@ -169,7 +169,7 @@ pub fn cmd_exit(at: At, code: i32) {
 
 /// `trace2_cmd_error_va()`: `fmt` is the printf-style format of `msg`.
 #[track_caller]
-pub fn cmd_error(fmt: &str, msg: &[u8]) {
+pub fn cmd_error(fmt: &[u8], msg: &[u8]) {
     let at = Location::caller();
     if is_enabled() {
         wanted().for_each(|t| t.error(at, fmt, msg));
@@ -390,7 +390,7 @@ fn render(args: Option<fmt::Arguments<'_>>) -> Option<Vec<u8>> {
 fn region_enter_at(
     at: At,
     category: Option<&str>,
-    label: Option<&str>,
+    label: Option<&[u8]>,
     repo: Option<i32>,
     args: Option<fmt::Arguments<'_>>,
 ) {
@@ -406,7 +406,7 @@ fn region_enter_at(
 fn region_leave_at(
     at: At,
     category: Option<&str>,
-    label: Option<&str>,
+    label: Option<&[u8]>,
     repo: Option<i32>,
     args: Option<fmt::Arguments<'_>>,
 ) {
@@ -420,35 +420,45 @@ fn region_leave_at(
 }
 
 #[track_caller]
-pub fn region_enter(category: &str, label: &str, repo: Option<&Repository>) {
-    region_enter_at(Location::caller(), Some(category), Some(label), repo_id(repo), None);
+pub fn region_enter(category: &str, label: impl AsRef<[u8]>, repo: Option<&Repository>) {
+    region_enter_at(Location::caller(), Some(category), Some(label.as_ref()), repo_id(repo), None);
 }
 
 #[track_caller]
-pub fn region_enter_printf(category: &str, label: &str, repo: Option<&Repository>, args: fmt::Arguments<'_>) {
-    region_enter_at(Location::caller(), Some(category), Some(label), repo_id(repo), Some(args));
+pub fn region_enter_printf(
+    category: &str,
+    label: impl AsRef<[u8]>,
+    repo: Option<&Repository>,
+    args: fmt::Arguments<'_>,
+) {
+    region_enter_at(Location::caller(), Some(category), Some(label.as_ref()), repo_id(repo), Some(args));
 }
 
 #[track_caller]
-pub fn region_leave(category: &str, label: &str, repo: Option<&Repository>) {
-    region_leave_at(Location::caller(), Some(category), Some(label), repo_id(repo), None);
+pub fn region_leave(category: &str, label: impl AsRef<[u8]>, repo: Option<&Repository>) {
+    region_leave_at(Location::caller(), Some(category), Some(label.as_ref()), repo_id(repo), None);
 }
 
 #[track_caller]
-pub fn region_leave_printf(category: &str, label: &str, repo: Option<&Repository>, args: fmt::Arguments<'_>) {
-    region_leave_at(Location::caller(), Some(category), Some(label), repo_id(repo), Some(args));
+pub fn region_leave_printf(
+    category: &str,
+    label: impl AsRef<[u8]>,
+    repo: Option<&Repository>,
+    args: fmt::Arguments<'_>,
+) {
+    region_leave_at(Location::caller(), Some(category), Some(label.as_ref()), repo_id(repo), Some(args));
 }
 
 /// [`region_enter`] by `Repository::trace2_repo_id`.
 #[track_caller]
-pub fn region_enter_id(category: &str, label: &str, repo: Option<i32>) {
-    region_enter_at(Location::caller(), Some(category), Some(label), repo, None);
+pub fn region_enter_id(category: &str, label: impl AsRef<[u8]>, repo: Option<i32>) {
+    region_enter_at(Location::caller(), Some(category), Some(label.as_ref()), repo, None);
 }
 
 /// [`region_leave`] by `Repository::trace2_repo_id`.
 #[track_caller]
-pub fn region_leave_id(category: &str, label: &str, repo: Option<i32>) {
-    region_leave_at(Location::caller(), Some(category), Some(label), repo, None);
+pub fn region_leave_id(category: &str, label: impl AsRef<[u8]>, repo: Option<i32>) {
+    region_leave_at(Location::caller(), Some(category), Some(label.as_ref()), repo, None);
 }
 
 fn data_at(at: At, category: &str, repo: Option<i32>, key: &str, value: &[u8]) {

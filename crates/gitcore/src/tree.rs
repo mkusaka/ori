@@ -1,16 +1,18 @@
 //! Trees. Ported from tree.c.
 
+mod order;
+
+pub use self::order::{base_name_compare, df_name_compare, name_compare};
 use crate::alloc::TreeRef;
 use crate::commit::lookup_commit;
 use crate::hash::ObjectId;
-use crate::object::{Object, ObjectType, s_isdir};
+use crate::object::{Object, ObjectType};
 use crate::object_name::repo_peel_to_type;
 use crate::pathspec::Pathspec;
 use crate::repository::Repository;
 use crate::tree_walk::{Interesting, TreeDesc, tree_entry_interesting};
 use crate::usage::b;
 use std::cell::RefCell;
-use std::cmp::Ordering;
 use std::rc::Rc;
 
 #[repr(C)]
@@ -108,7 +110,7 @@ pub fn read_tree_at(
     f: &mut ReadTreeFn<'_>,
 ) -> i32 {
     if depth > r.settings().max_allowed_tree_depth {
-        return error!("exceeded maximum allowed tree depth");
+        return error!(raw "exceeded maximum allowed tree depth");
     }
     if tree.parse(r) != 0 {
         return -1;
@@ -162,54 +164,11 @@ pub fn read_tree(r: &'static Repository, tree: TreeRef, pathspec: &Pathspec, f: 
     read_tree_at(r, tree, &mut Vec::new(), 0, pathspec, f)
 }
 
-/// The byte after the common part of two names: a directory sorts as if its name
-/// ended in a slash.
-fn next_byte(name: &[u8], len: usize, mode: u32) -> u8 {
-    match name.get(len) {
-        Some(&c) => c,
-        None if s_isdir(mode) => b'/',
-        None => 0,
-    }
-}
-
-/// `base_name_compare()`: the order of entries in a tree.
-pub fn base_name_compare(name1: &[u8], mode1: u32, name2: &[u8], mode2: u32) -> Ordering {
-    let len = name1.len().min(name2.len());
-    let cmp = name1[..len].cmp(&name2[..len]);
-    cmp.then_with(|| next_byte(name1, len, mode1).cmp(&next_byte(name2, len, mode2)))
-}
-
-/// `df_name_compare()` is identical to `base_name_compare()`, except it
-/// compares conflicting directory/file entries as equal. Note that
-/// while a directory name compares as equal to a regular file, they
-/// then individually compare _differently_ to a filename that has
-/// a dot after the basename (because `'\0' < '.' < '/'`).
-///
-/// This is used by routines that want to traverse the git namespace
-/// but then handle conflicting entries together when possible.
-pub fn df_name_compare(name1: &[u8], mode1: u32, name2: &[u8], mode2: u32) -> Ordering {
-    let len = name1.len().min(name2.len());
-    name1[..len].cmp(&name2[..len]).then_with(|| {
-        // Directories and files compare equal (same length, same name)
-        if name1.len() == name2.len() {
-            return Ordering::Equal;
-        }
-        match (next_byte(name1, len, mode1), next_byte(name2, len, mode2)) {
-            (b'/', 0) | (0, b'/') => Ordering::Equal,
-            (c1, c2) => c1.cmp(&c2),
-        }
-    })
-}
-
-/// `name_compare()`: the plain order of names, as in the index.
-pub fn name_compare(name1: &[u8], name2: &[u8]) -> Ordering {
-    name1.cmp(name2)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::object::{S_IFDIR, S_IFREG};
+    use std::cmp::Ordering;
 
     #[test]
     fn orders_of_names() {

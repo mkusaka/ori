@@ -1,0 +1,76 @@
+# Every place where C walks a hash table, or picks the first of equal entries, and what depends on the order.
+# The tables are crate::khash (khash.h), crate::hashmap (hashmap.c), and OidSet, KhOidMap, OidMap, StrMap and StrSet on
+# top of them: the same functions for the hash, growth, chains and deleted slots, so that the order is that of C.
+# Where C sorts with equal elements, the order is that of qsort() of the C library. ori sorts stably, as glibc does.
+# macOS does so only for up to 7 elements.
+# Clippy's iter_over_hash_type reports loops over the tables of the standard library.
+# C file	C function	table	what the order reaches	Rust file (below crates/gitcore/src)	result
+attr.c	all_attrs_init	hashmap	numbers of the attributes are used, not the order	attr.rs	no effect
+blame.c	fingerprint_similarity, fingerprint_subtract	hashmap	a sum; removal of all	blame/fuzzy.rs	no effect
+bloom.c	get_or_compute_bloom_filter	hashmap	bits of a filter are or-ed	bloom.rs	same
+builtin/branch.c	clear_deleted_upstreams, delete_merged_branches	strset	order of deletion and messages	builtin/branch.rs	same
+builtin/describe.c	describe_commit	hashmap	objects are parsed, errors	builtin/describe.rs	fixed: was the order of insertion
+builtin/difftool.c	run_dir_diff	hashmap	files written below the two directories, errors	builtin/difftool.rs	fixed: was sorted
+builtin/fast-import.c	invalidate_pack_id	hashmap	every entry is changed	builtin/fast_import.rs	no effect
+builtin/fetch.c	cmd_fetch, --negotiate-only	oidset	output	builtin/fetch.rs	fixed: was sorted
+builtin/fsmonitor--daemon.c	with_lock__abort_all_cookies, fsmonitor_run_daemon	hashmap	traces, wake-up of the waiting threads	fsmonitor_daemon.rs	fixed: was sorted
+builtin/grep.c	prefetch_grep_blobs	oidset	wants of the request to the promisor remote	builtin/grep.rs	fixed: was sorted
+builtin/history.c	squash_check_autosquash_subject	strintmap	the subject that is reported	builtin/history.rs	same
+builtin/index-pack.c	repack_local_links	oidset	input of git pack-objects, and so the pack	builtin/index_pack.rs	fixed: was sorted
+builtin/last-modified.c	last_modified_init, maybe_changed_path	hashmap	numbers of the paths; the first path that may have changed	builtin/last_modified.rs	same
+builtin/log.c	prefetch_cherry_blobs	oidset	wants of the request to the promisor remote	builtin/log/cherry.rs	fixed: was sorted
+builtin/pack-objects.c	read_stdin_packs, extra roots	oidset	traversal, order of the objects	builtin/pack_objects/enumerate.rs	fixed: was sorted
+builtin/pack-objects.c	stdin_packs_add_pack_entries	strmap	sorted by time afterwards: with equal times, see the end of this file	builtin/pack_objects/enumerate.rs	same
+builtin/pack-objects.c	write_excluded_by_configs	oidset	output	builtin/pack_objects/write.rs	fixed: was sorted
+builtin/repack.c	cmd_repack, --drop-filtered	oidset	output, removal of files	builtin/repack.rs	fixed: was sorted
+builtin/rev-list.c	cmd_rev_list, missing commits and omitted objects	oidset	output	builtin/rev_list.rs	fixed: was sorted
+builtin/rev-list.c	cmd_rev_list, missing objects	oidmap	output	builtin/rev_list.rs	fixed: was sorted
+builtin/sparse-checkout.c	sparse_checkout_list, write_cone_to_file, add_patterns_cone_mode	hashmap	sorted afterwards	builtin/sparse_checkout.rs, dir.rs	same
+bundle-uri.c	for_all_bundles_in_list	hashmap	output, downloads, configuration	bundle_uri.rs	same
+commit-graph.c	fill_oids_from_commits	oidset	sorted afterwards; number in the progress	commit_graph.rs	fixed: was sorted
+compat/fsmonitor/fsm-listen-linux.c	rename and removal of watches	hashmap	first entry of the chain	fsm_listen_linux.rs	fixed: was sorted. Compiled only on Linux
+config.c	git_configset_clear	hashmap	memory only	config.rs	no effect
+delta-islands.c	deduplicate_islands, load_delta_islands	kh_str	numbers of the islands, the core island	delta_islands.rs	fixed: was sorted
+delta-islands.c	free_island_marks	kh_oid_map	memory only	delta_islands.rs	no effect
+diff.c	mark_color_as_moved, hashmap_get_next()	hashmap	order in the chain decides the matching block	diff/emit.rs	same: every line is interned once, the candidates are in a list
+diff.c	create_filepairs_for_header_only_notifications	strmap	sorted afterwards (diffnamecmp)	diff/flush.rs	fixed: was sorted from the start
+diffcore-rename.c	get_highest_rename_path, initialize_dir_rename_info, cleanup_dir_rename_info, handle_early_known_dir_renames	strmap, strintmap	choice of the directory with the most renames	diffcore_rename.rs	same
+diffcore-rename.c	find_identical_files	hashmap	order in the chain decides the source of the rename	diffcore_rename.rs	same: the table never grows, a list by content keeps the order of the chain
+dir.c	clear_pattern_entry_hashmap	hashmap	memory only; otherwise lookups	dir.rs	same
+fetch-pack.c	parse_gitmodules_oids	oidset	insertions into the set of fsck_finish(), see fsck.c	fetch_pack.rs	fixed
+fetch-pack.c	find_common, add_common, add_haves	oidset	"have" lines of the request	fetch_pack.rs, fetch_pack/v0.rs, fetch_pack/v2.rs	same, but was calculated at the end; the order after removals was not known
+fsck.c	fsck_blobs	oidset	order of the messages	fsck.rs	fixed: was the order of insertion
+hook.c	hook_config_lookup_all, is_friendly_name, warn_jobs_on_friendly_names, build_hook_config_map	strmap	order of the hooks, warnings, the first error	hook.rs	fixed: was the order of insertion
+list-objects-filter.c	list_objects_filter__filter_oidset	oidset	order of insertion into the omitted objects	list_objects_filter.rs	fixed: was sorted
+list-objects.c	mark_edges_uninteresting	oidset	input of mark_trees_uninteresting_sparse(), see revision.c	list_objects.rs	fixed: was the order of insertion
+log-tree.c	setup_additional_headers	strmap	memory only	log_tree.rs	no effect
+loose.c	loose_object_map_write	kh_oid_map	the file objects/loose-object-idx	loose.rs	fixed: was sorted
+merge-ort.c	all but the three below	strmap, strset, strintmap	choice of renames, messages, conflicts	merge_ort.rs	same; two of them (conflicts, irrelevant sources) were sorted or in the order of insertion
+merge-ort.c	process_entries, merge_display_update_messages, merge_get_conflicted_files	strmap	sorted afterwards	merge_ort.rs	same
+name-hash.c	index_file_exists	hashmap	order in the chain decides between names that differ in case	name_hash.rs	same; with several threads (many entries) the order of upstream depends on them
+object.c	get_indexed_object	obj_hash	the order of unreachable objects in git fsck	object.rs	same: the table is ported
+odb/source-loose.c, odb/source-inmemory.c	oidtree_each	crit-bit tree	sorted	oidtree.rs	same
+pack-bitmap-write.c	bitmap_writer_free, write_pseudo_merges	kh_oid_map	memory only; sorted by position afterwards	pack_bitmap_write.rs	fixed: was the order of insertion
+pack-bitmap.c	test_bitmap_commits, test_bitmap_commits_with_offset	kh_oid_map	output of test-tool bitmap	pack_bitmap.rs	fixed: was sorted
+patch-ids.c	commit_match, has_commit_patch_id	hashmap	order in the chain: the first equal patch	patch_ids.rs	fixed: was the order of insertion
+path-walk.c	walk_objects_by_path, clear_paths_to_lists	hashmap, strmap	order of the insertion into the queue, which has a total order	path_walk.rs	fixed: was sorted
+pseudo-merge.c	select_pseudo_merges	strmap	order of the pseudo-merges in the bitmap	pseudo_merge.rs	fixed: had a table of its own without deletions
+range-diff.c	find_exact_matches	hashmap	order in the chain: which of several equal patches	range_diff.rs	fixed: was the order of insertion
+ref-filter.c, refs.c, repository.c, rerere.c, submodule-config.c, refs/reftable-backend.c	release of caches	hashmap, strmap	memory only	-	no effect
+remote.c	remote_state_clear	hashmap	memory only	remote.rs	no effect
+remote.c, builtin/remote.c	branches in the configuration	strmap	order in arrays, sorted where it is shown	remote.rs	same
+repack.c, repack-promisor.c, builtin/gc.c	-	string_list	sorted lists of upstream	repack.rs	same
+replace-object.c	replace map	oidmap	lookups only	replace_object.rs	same
+revision.c	paths_and_oids_clear, mark_trees_uninteresting_sparse	hashmap, oidset	order in which trees are read, errors	revision.rs	fixed: was sorted
+sub-process.c	subprocess_find_entry	hashmap	lookups only; the processes end in the order of the list in run-command.c	sub_process.rs	same
+upload-pack.c	send_shallow_list	oidset	arguments of the revision walk, errors	upload_pack.rs	fixed: was sorted
+upload-pack.c	send_wanted_ref_info	strmap	"wanted-refs" section of the answer	upload_pack.rs	same
+builtin/fast-export.c, builtin/submodule--helper.c, builtin/receive-pack.c, notes.c, urlmatch.c, reflog-walk.c	-	string_list, lookups	sorted in C as well, or never iterated	-	same
+midx.c	verify_midx_file	array, QSORT() by pack	order of the messages about objects of the same pack	midx.rs	depends on qsort(); ori keeps the order of the names
+fmt-merge-msg.c	add_people_info	string_list, QSORT() by number	order of people with the same number of commits	fmt_merge_msg.rs	depends on qsort(); ori keeps the order by name
+builtin/pack-objects.c	stdin_packs_add_pack_entries, pack_mtime_cmp	array, QSORT() by time	packs with the same modification time	builtin/pack_objects/enumerate.rs	depends on qsort(); ori keeps the order of the table
+builtin/pack-redundant.c	cmp_remaining_objects	array, QSORT()	packs with the same number of objects	builtin/pack_redundant.rs	depends on qsort(); ori keeps the order
+builtin/name-rev.c	cmp_by_tag_and_age	array, QSORT()	tags of the same second	builtin/name_rev.rs	depends on qsort(); ori keeps the order of the references
+commit-reach.c, pack-bitmap-write.c, pseudo-merge.c	compare_commits_by_gen, bitmapped_commit_date_cmp, commit_date_cmp	array, QSORT()	commits of the same generation and second	commit_reach.rs, pack_bitmap_write.rs, pseudo_merge.rs	depends on qsort(); ori keeps the order
+midx-write.c, repack-geometry.c	compare_by_mtime, pack_geometry_cmp	array, QSORT()	packs with the same time or number of objects	midx_write.rs, repack_geometry.rs	depends on qsort(); ori keeps the order
+server-info.c	compare_info	array, QSORT()	new packs in objects/info/packs	server_info.rs	depends on addresses of the heap: upstream varies from run to run

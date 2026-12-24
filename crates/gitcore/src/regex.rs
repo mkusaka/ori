@@ -10,6 +10,9 @@ pub use libc::{REG_EXTENDED, REG_ICASE, REG_NEWLINE, REG_NOTBOL, REG_NOTEOL};
 /// extension; it has the same value on glibc and the BSDs.
 const REG_STARTEND: i32 = 4;
 
+#[cfg(target_env = "musl")]
+compile_error!("musl has no REG_STARTEND; upstream uses compat/regex there, which is not ported");
+
 /// Enables features such as `\|` in basic expressions on macOS.
 #[cfg(target_os = "macos")]
 const REG_ENHANCED: i32 = 0o400;

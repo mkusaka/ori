@@ -12,6 +12,7 @@ use crate::delta_islands::DeltaIslands;
 use crate::environment::{GRAFTS_KEEP_TRUE_PARENTS, PACK_SIZE_LIMIT_CFG, fspathcmp, git_default_config};
 use crate::environment::{Z_BEST_COMPRESSION, Z_DEFAULT_COMPRESSION};
 use crate::ewah::Bitmap;
+use crate::gettext::Translated;
 use crate::hash::ObjectId;
 use crate::hex::parse_oid_hex;
 use crate::list_objects_filter_options::{
@@ -19,7 +20,8 @@ use crate::list_objects_filter_options::{
 };
 use crate::midx::BitmappedPack;
 use crate::object::ObjectType;
-use crate::oidset::{OidMap, OidSet};
+use crate::oidmap::OidMap;
+use crate::oidset::OidSet;
 use crate::pack_bitmap::{BITMAP_OPT_HASH_CACHE, BITMAP_OPT_LOOKUP_TABLE, BitmapIndex};
 use crate::pack_objects::{
     DEFAULT_DELTA_CACHE_SIZE, OE_DEPTH_BITS, OE_Z_DELTA_BITS, ObjectEntry, PackingData, pack_name_hash,
@@ -392,7 +394,7 @@ impl Packer {
         }
     }
 
-    fn start_enumeration(&self, title: &str) {
+    fn start_enumeration(&self, title: Translated) {
         if self.opt.progress != 0 {
             self.progress.replace(Some(start_progress(self.r, title, 0)));
         }
@@ -435,22 +437,25 @@ impl Packer {
             self.prepare_deltas();
         }
     }
-
-    fn add_extra_kept_packs(&mut self) {
-        let names = &self.opt.keep_pack_list;
-        if names.is_empty() {
-            return;
-        }
-        for p in repo_packs(self.r) {
-            if p.pack_local.get() && names.iter().any(|name| fspathcmp(p.basename(), &name.string).is_eq()) {
-                p.pack_keep_in_core.set(true);
-                self.ignore_packed_keep_in_core = true;
-            }
-        }
-    }
 }
 
 impl Options {
+    /// Returns `ignore_packed_keep_in_core`.
+    fn add_extra_kept_packs(&self, r: &'static Repository) -> bool {
+        let names = &self.keep_pack_list;
+        let mut found = false;
+        if names.is_empty() {
+            return found;
+        }
+        for p in repo_packs(r) {
+            if p.pack_local.get() && names.iter().any(|name| fspathcmp(p.basename(), &name.string).is_eq()) {
+                p.pack_keep_in_core.set(true);
+                found = true;
+            }
+        }
+        found
+    }
+
     /// Check whether the name_hash_version chosen by user input is appropriate,
     /// and also validate whether it is compatible with other features.
     fn validate_name_hash_version(&mut self) {
@@ -477,7 +482,7 @@ impl Options {
                 b(v)
             );
         };
-        if self.configured_exclusions.insert(oid, (pack_hash_hex, uri)).is_some() {
+        if self.configured_exclusions.put(oid, (pack_hash_hex, uri)).is_some() {
             die!("object already configured in another uploadpack.blobpackfileuri (got '{}')", b(v));
         }
     }
@@ -965,7 +970,17 @@ pub fn cmd_pack_objects(
         opt.progress = 2;
     }
 
-    // C prepares this when the region of trace2 has been entered.
+    let ignore_packed_keep_in_core = opt.add_extra_kept_packs(r);
+    if opt.ignore_packed_keep_on_disk {
+        // no keep-able packs found?
+        opt.ignore_packed_keep_on_disk = repo_packs(r).iter().any(|p| p.pack_local.get() && p.pack_keep.get());
+    }
+    // unlike ignore_packed_keep_on_disk above, we do not
+    // want to unset "local" based on looking at packs, as
+    // it also covers non-local objects
+    let have_non_local_packs = opt.local && repo_packs(r).iter().any(|p| !p.pack_local.get());
+
+    trace2::region_enter("pack-objects", "enumerate-objects", Some(r));
     let mut p = Packer {
         r,
         opt,
@@ -973,10 +988,10 @@ pub fn cmd_pack_objects(
         to_pack: PackingData::new(r),
         path_walk,
         use_bitmap_index,
-        ignore_packed_keep_in_core: false,
+        ignore_packed_keep_in_core,
         ignore_packed_keep_in_core_open: false,
         ignore_packed_keep_in_core_has_cruft: false,
-        have_non_local_packs: false,
+        have_non_local_packs,
         progress: Rc::default(),
         nr_result: 0,
         nr_seen: 0,
@@ -999,22 +1014,8 @@ pub fn cmd_pack_objects(
         reused: 0,
         reused_delta: 0,
     };
-
-    p.add_extra_kept_packs();
-    if p.opt.ignore_packed_keep_on_disk {
-        // no keep-able packs found?
-        p.opt.ignore_packed_keep_on_disk = repo_packs(r).iter().any(|p| p.pack_local.get() && p.pack_keep.get());
-    }
-    if p.opt.local {
-        // unlike ignore_packed_keep_on_disk above, we do not
-        // want to unset "local" based on looking at packs, as
-        // it also covers non-local objects
-        p.have_non_local_packs = repo_packs(r).iter().any(|p| !p.pack_local.get());
-    }
-
-    trace2::region_enter("pack-objects", "enumerate-objects", Some(r));
     if !p.opt.cruft {
-        p.start_enumeration("Enumerating objects");
+        p.start_enumeration(tr!("Enumerating objects"));
     }
     if p.opt.stdin_packs != StdinPacksMode::None {
         p.read_stdin_packs();
@@ -1053,13 +1054,16 @@ pub fn cmd_pack_objects(
 
     if p.opt.progress != 0 {
         eprintf!(
-            "Total {} (delta {}), reused {} (delta {}), pack-reused {} (from {})\n",
-            p.written,
-            p.written_delta,
-            p.reused,
-            p.reused_delta,
-            p.reuse_packfile_objects,
-            p.reuse_packfiles_used_nr
+            "{}\n",
+            tr!(
+                "Total {} (delta {}), reused {} (delta {}), pack-reused {} (from {})",
+                p.written,
+                p.written_delta,
+                p.reused,
+                p.reused_delta,
+                p.reuse_packfile_objects,
+                p.reuse_packfiles_used_nr
+            )
         );
     }
 

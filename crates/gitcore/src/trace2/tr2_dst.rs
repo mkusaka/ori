@@ -4,7 +4,7 @@ use super::tr2_sid;
 use super::tr2_sysenv::{self, Var};
 use crate::abspath::{is_absolute_path, is_dir_sep, is_directory};
 use crate::cstdlib::atoi;
-use crate::usage::{b, errno, set_errno, strerror};
+use crate::usage::{b, errno, set_c_format, set_errno, strerror};
 use crate::wrapper::{close, open, stat};
 use crate::{sigchain, strbuf};
 use std::ffi::OsStr;
@@ -143,14 +143,15 @@ impl Dst {
             }
         };
         if fd == -1 {
-            return self.open_failed(&base_path);
+            return self.open_failed(&base_path, "%.*s");
         }
         self.set_opened(fd)
     }
 
-    fn open_failed(&self, path: &[u8]) -> i32 {
+    fn open_failed(&self, path: &[u8], conversion: &str) -> i32 {
         let e = errno();
         if want_warning() {
+            set_c_format(format_args!("trace2: could not open '{conversion}' for '%s' tracing: %s"));
             warning!("trace2: could not open '{}' for '{}' tracing: {}", b(path), self.name(), strerror(e));
         }
         self.disable();
@@ -159,7 +160,7 @@ impl Dst {
 
     fn try_path(&self, path: &[u8]) -> i32 {
         match open(path, libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT, 0o666) {
-            -1 => self.open_failed(path),
+            -1 => self.open_failed(path, "%s"),
             fd => self.set_opened(fd),
         }
     }

@@ -1,0 +1,284 @@
+# Names that no test of upstream mentions, but that have an effect.
+# Limits, storage
+GIT_MMAP_LIMIT=1 git status
+GIT_MMAP_LIMIT=1 git rev-parse main:file
+GIT_MMAP_LIMIT=1 git hash-object d/T
+GIT_MMAP_LIMIT=1k git log -1 --format=%s
+GIT_MMAP_LIMIT=0 git log -1 --format=%s
+GIT_MMAP_LIMIT=x git log -1 --format=%s
+GIT_MMAP_LIMIT=10 git config a.b c
+GIT_MMAP_LIMIT=10 git config a.b
+git repack -q -a -d; GIT_MMAP_LIMIT=500 git log -1 --format=%s
+git pack-refs --all; GIT_MMAP_LIMIT=20 git for-each-ref
+git commit-graph write; GIT_MMAP_LIMIT=1k git log -1 --format=%s
+git -c core.createObject=rename hash-object -w --stdin </dev/null
+git -c core.createObject=link hash-object -w --stdin </dev/null
+git -c core.createObject=other hash-object -w --stdin </dev/null
+git -c core.createObject hash-object -w --stdin </dev/null
+git -c core.fsyncObjectFiles=true hash-object -w --stdin </dev/null
+git -c core.fsyncObjectFiles=false hash-object -w --stdin </dev/null
+git -c core.fsyncObjectFiles=x hash-object -w --stdin </dev/null
+git -c core.checkStat=minimal status -s; git -c core.checkStat=minimal diff-files
+git -c core.checkStat=MINIMAL status -s
+git -c core.checkStat=default status -s
+git -c core.checkStat=other status -s
+git -c core.checkStat status -s
+git -c core.checkStat=minimal update-index --refresh; git -c core.checkStat=minimal diff-files --name-only
+git -c core.useNanosec=true status -s; git -c core.useNanosec=no diff-files --name-only
+touch -t 200501010000 file; git -c diff.autoRefreshIndex=false diff --stat
+touch -t 200501010000 file; git -c diff.autoRefreshIndex=true diff --stat
+touch -t 200501010000 file; git -c diff.autoRefreshIndex=false diff
+touch -t 200501010000 file; git -c diff.autoRefreshIndex=x diff
+git -c index.recordEndOfIndexEntries=true add .; grep -c EOIE .git/index; git status -s
+git -c index.recordEndOfIndexEntries=false add .; grep -c EOIE .git/index; git status -s
+git -c index.recordOffsetTable=true -c index.threads=2 add .; grep -c IEOT .git/index; git status -s
+git -c index.recordOffsetTable=false -c index.recordEndOfIndexEntries=true -c index.threads=2 add .; grep -c IEOT .git/index; git status -s
+git -c index.recordOffsetTable=x add .
+git -c index.threads=x add .
+git -c index.threads=0 add .; git -c index.threads=true status -s
+git -c gc.aggressiveWindow=2 gc -q --aggressive; git count-objects -v
+git -c gc.aggressiveWindow=x gc -q
+git -c gc.aggressiveDepth=3 gc -q --aggressive
+git -c gc.packRefs=false gc -q; ls .git/packed-refs
+git -c gc.packRefs=notbare gc -q; ls .git/packed-refs
+git -c gc.packRefs=other gc -q; ls .git/packed-refs
+# Formats of new repositories
+git config --global init.defaultRefFormat reftable; git init ../new; ls ../new/.git
+git config --global init.defaultRefFormat files; git init ../new; ls ../new/.git
+git config --global init.defaultRefFormat other; git init ../new; ls ../new/.git
+git config --global init.defaultRefFormat reftable; git clone -q ../up ../new; ls ../new/.git
+git config --global init.defaultRefFormat reftable; GIT_DEFAULT_REF_FORMAT=files git init ../new; ls ../new/.git
+git config --global feature.experimental true; git init ../new; ls ../new/.git
+GIT_DEFAULT_REF_FORMAT=other git init ../new; ls ../new/.git
+GIT_DEFAULT_REF_FORMAT=reftable git init --ref-format=files ../new; ls ../new/.git
+GIT_REFERENCE_BACKEND=files git for-each-ref
+GIT_REFERENCE_BACKEND=reftable git for-each-ref
+GIT_REFERENCE_BACKEND=other git for-each-ref
+GIT_REFERENCE_BACKEND=files:///nonexistent/x git for-each-ref
+GIT_REFERENCE_BACKEND=files://$PWD/.git git for-each-ref
+GIT_REFERENCE_BACKEND=files://$PWD/../up git for-each-ref
+GIT_REFERENCE_BACKEND=files://$PWD/../up git update-ref refs/heads/x main~1
+GIT_REFERENCE_BACKEND=files://$PWD/refs git init ../new; ls ../new/.git; cat ../new/.git/config
+GIT_REFERENCE_BACKEND=files:// git for-each-ref
+GIT_REFERENCE_BACKEND= git for-each-ref
+# Discovery and work tree
+mkdir -p a/b; GIT_DISCOVERY_ACROSS_FILESYSTEM=1 git -C a/b rev-parse --show-prefix
+GIT_DISCOVERY_ACROSS_FILESYSTEM=x git -C d rev-parse --show-prefix
+cd ..; GIT_DISCOVERY_ACROSS_FILESYSTEM=0 git status
+GIT_IMPLICIT_WORK_TREE=0 git --git-dir=.git status -s
+GIT_IMPLICIT_WORK_TREE=0 GIT_DIR=.git git rev-parse --is-bare-repository --is-inside-work-tree
+GIT_IMPLICIT_WORK_TREE=1 GIT_DIR=.git git rev-parse --is-bare-repository --is-inside-work-tree
+GIT_IMPLICIT_WORK_TREE=x GIT_DIR=.git git rev-parse --is-bare-repository
+git -c alias.x='!env | grep IMPLICIT' --bare x
+# Pathspecs
+git --glob-pathspecs ls-files '*c'
+GIT_GLOB_PATHSPECS=1 git ls-files '*c' '**/T'
+GIT_NOGLOB_PATHSPECS=1 git ls-files '*c'
+GIT_NOGLOB_PATHSPECS=1 git ls-files ':(glob)**/*c'
+GIT_ICASE_PATHSPECS=1 git ls-files D/t.C D/t
+GIT_NOGLOB_PATHSPECS=1 GIT_GLOB_PATHSPECS=1 git ls-files '*c'
+GIT_LITERAL_PATHSPECS=1 GIT_ICASE_PATHSPECS=1 git ls-files '*c'
+GIT_LITERAL_PATHSPECS=1 git --no-literal-pathspecs ls-files '*c'
+git --icase-pathspecs log --format=%s -- D/T
+git --glob-pathspecs --noglob-pathspecs ls-files '*c'
+GIT_GLOB_PATHSPECS=x git ls-files '*c'
+git --literal-pathspecs --no-literal-pathspecs ls-files '*c'
+# Transport
+git -c core.sshCommand=../ssh ls-remote host:../up
+git -c core.sshCommand='../ssh extra' ls-remote ssh://user@host:2222/$PWD/../up
+git -c core.sshCommand='../ssh extra' ls-remote -4 host:../up
+git -c core.sshCommand=../ssh -c ssh.variant=ssh ls-remote -6 ssh://host:22$PWD/../up
+git -c core.sshCommand=../ssh -c ssh.variant=plink ls-remote ssh://host:22$PWD/../up
+git -c core.sshCommand=../ssh -c ssh.variant=putty ls-remote -4 ssh://host:22$PWD/../up
+git -c core.sshCommand=../ssh -c ssh.variant=tortoiseplink ls-remote ssh://host:22$PWD/../up
+git -c core.sshCommand=../ssh -c ssh.variant=simple ls-remote ssh://host:22$PWD/../up
+git -c core.sshCommand=../ssh -c ssh.variant=simple ls-remote -4 host:../up
+git -c core.sshCommand=../ssh -c ssh.variant=auto ls-remote host:../up
+git -c core.sshCommand=../ssh -c ssh.variant=other ls-remote host:../up
+cp ../ssh ../plink.exe; git -c core.sshCommand=../plink.exe ls-remote ssh://host:22$PWD/../up
+cp ../ssh ../plink; GIT_SSH=../plink git ls-remote ssh://host:22$PWD/../up
+cp ../ssh ../TortoisePlink.exe; GIT_SSH=../TortoisePlink.exe git ls-remote ssh://host:22$PWD/../up
+cp ../ssh ../ssh.exe; GIT_SSH=../ssh.exe git ls-remote ssh://host:22$PWD/../up
+GIT_SSH=../ssh GIT_SSH_VARIANT=plink git ls-remote ssh://host:22$PWD/../up
+GIT_SSH_COMMAND='../ssh a' git -c core.sshCommand=false ls-remote host:../up
+GIT_SSH=../ssh git -c core.sshCommand='../ssh b' ls-remote host:../up
+git -c core.sshCommand=../ssh -c protocol.version=0 ls-remote host:../up
+GIT_PROXY_COMMAND=../proxy git ls-remote git://host/up
+GIT_PROXY_COMMAND=../proxy git ls-remote git://host:1234/up
+GIT_PROXY_COMMAND=../none git ls-remote git://host/up
+git -c core.gitProxy='../proxy for host' ls-remote git://host/up
+git -c core.gitProxy='none for localhost' -c core.gitProxy=../proxy ls-remote git://localhost:1/up
+GIT_PROXY_COMMAND=../proxy git -c core.gitProxy=../none ls-remote git://host/up
+git -c protocol.ext.allow=always ls-remote 'ext::git %s ../up'
+git -c protocol.ext.allow=always ls-remote 'ext::git %S ../up'
+git -c protocol.ext.allow=always ls-remote 'ext::echo %% %G../up'
+git -c protocol.ext.allow=always ls-remote 'ext::sh -c env%_|%_grep%_GIT_EXT_%_>&2;git%_upload-pack%_../up'
+GIT_TRANSPORT_HELPER_DEBUG=1 git -c protocol.ext.allow=always ls-remote 'ext::git %s ../up'
+GIT_TRANSPORT_HELPER_DEBUG=1 git -c protocol.ext.allow=always fetch 'ext::git %s ../up' main
+GIT_TRACE_SHALLOW=1 git fetch --depth=1 ../up main 2>&1
+GIT_SHALLOW_FILE=.git/other git log --oneline
+git rev-parse HEAD~1 >.git/other; GIT_SHALLOW_FILE=.git/other git log --oneline
+git rev-parse HEAD~1 >.git/other; git --shallow-file .git/other log --oneline
+git rev-parse HEAD~1 >.git/other; git --shallow-file= log --oneline
+git --shallow-file
+GIT_FLUSH=0 git rev-list HEAD; GIT_FLUSH=1 git rev-list HEAD
+GIT_FLUSH=x git rev-list HEAD
+GIT_TRACE_PACK_ACCESS=1 git log -1 --format=%s; git repack -q -a -d; GIT_TRACE_PACK_ACCESS=1 git log -1 --format=%s 2>&1 | sed 's/^[0-9:.]* //; s/pack-[0-9a-f]*/pack-X/; s/:[0-9]* */: /'
+GIT_TRACE_PERFORMANCE=1 git version 2>&1 | sed 's/^[0-9:.]* //; s/[0-9]\.[0-9]*/T/; s/:[0-9]* */: /; s,/[^ ]*/git,git,'
+GIT_TRACE_SETUP=1 git version; GIT_TRACE_SETUP=1 git -C d rev-parse 2>&1
+GIT_TRACE=relative git version
+GIT_TRACE=/nonexistent/x git version
+GIT_TRACE=other git version
+GIT_TRACE_BARE=1 GIT_TRACE=1 git version
+GIT_TRACE_BARE=1 GIT_TRACE_REFS=1 git update-ref refs/heads/x main 2>&1
+GIT_TRACE_BARE=1 GIT_TRACE_REFS=1 git rev-parse main 2>&1
+# Hints
+git -c advice.resetNoRefresh=true reset
+git reset HEAD~1
+git push origin main
+git -c push.default=matching push origin
+git push origin main:other
+git push origin HEAD~3:refs/tags/v1; git push origin v1; git tag -f v1 HEAD~2; git push origin v1
+git push origin v1; git push origin main:refs/tags/v1
+git push origin $(git rev-parse main:file):refs/heads/blob
+git push origin HEAD:refs/tags/blob~; git push origin HEAD:refs/heads/a..b
+git push --force-with-lease=main:main --force-if-includes origin main
+git fetch -q; git push --force-with-lease --force-if-includes origin main
+git config advice.pushUpdateRejected false; git push origin main
+git config advice.pushFetchFirst false; git push origin main
+git fetch -q; git push origin main; git config advice.pushNonFFCurrent false; git push origin main
+git fetch -q; git -c push.default=matching push origin; git -c advice.pushNonFFMatching=false -c push.default=matching push origin
+git fetch -q; git checkout -q -b n origin/main; git config push.default current; git push origin main:main
+git worktree add ../w unborn; git worktree add ../w
+git init -q ../e; git -C ../e worktree add ../w; git -C ../e worktree add ../w2 none; git -C ../e -c advice.worktreeAddOrphan=false worktree add ../w3
+git config remote.a.url ../up; git config remote.a.fetch +refs/heads/*:refs/x/*; git config remote.b.url ../up; git config remote.b.fetch +refs/heads/*:refs/x/*; git checkout -q -b tr -t refs/x/main; git fetch -q a; git branch -t tr refs/x/main; git -c advice.ambiguousFetchRefspec=false branch -t tr refs/x/main
+git checkout $(git rev-parse HEAD); git branch $(git rev-parse HEAD); git -c advice.detachedHead=false checkout $(git rev-parse HEAD~1)
+git branch $(git rev-parse HEAD) HEAD~1 2>&1; git update-ref refs/heads/$(git rev-parse HEAD) HEAD~1; git rev-parse $(git rev-parse HEAD); git -c advice.objectNameWarning=false rev-parse $(git rev-parse HEAD); git -c core.warnAmbiguousRefs=false rev-parse $(git rev-parse HEAD)
+git config fetch.showForcedUpdates false; git -C ../up update-ref refs/heads/other main; git fetch origin; git fetch -v --show-forced-updates
+git config remote.origin.fetch +refs/heads/*:refs/remotes/origin/*; git config fetch.showForcedUpdates false; git -C ../up update-ref refs/heads/old $(git commit-tree HEAD^{tree} -m x </dev/null) ; git fetch
+git remote set-head origin main; git -C ../up symbolic-ref HEAD refs/heads/other; git config remote.origin.followRemoteHEAD warn; git fetch origin; git config remote.origin.followRemoteHEAD warn-if-not-other; git fetch origin; git config remote.origin.followRemoteHEAD always; git fetch origin; git -c advice.fetchSetHeadWarn=false fetch origin
+git remote set-head origin main; git -C ../up symbolic-ref HEAD refs/heads/other; git config remote.origin.followRemoteHEAD warn; git -c advice.fetchRemoteHEADWarn=false fetch origin
+git remote set-head origin main; git -C ../up update-ref --no-deref HEAD main; git config remote.origin.followRemoteHEAD warn; git fetch origin
+git remote set-head origin main; git -C ../up symbolic-ref HEAD refs/heads/other; git config remote.origin.followRemoteHEAD x; git fetch origin
+git config advice.sequencerInUse false; git checkout -q -f; git cherry-pick topic other~1 other; git cherry-pick topic; git revert HEAD
+git checkout -q -f; echo x >file; git commit -q -a -m x; git revert HEAD~1 HEAD~2; git cherry-pick topic; git -c advice.sequencerInUse=false cherry-pick topic
+git checkout -q -f; git cherry-pick topic~1..topic; git checkout -q -b c topic~1; git cherry-pick topic; git rebase main; git -c advice.skippedCherryPicks=false rebase topic
+git checkout -q -f; git checkout -q -b c topic~1; echo 4 >file; git commit -q -a -m c4 --author='X <x@y.z>'; git commit -q --allow-empty -m e; git rebase topic; git reset -q --hard c@{2}; git -c advice.skippedCherryPicks=false rebase topic
+env -u GIT_COMMITTER_NAME -u GIT_COMMITTER_EMAIL -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL git -c user.useConfigOnly=true commit -q -a -m x
+env -u GIT_COMMITTER_NAME -u GIT_AUTHOR_NAME EMAIL=me@example.com git commit -a -m x 2>&1 | sed '/Committer/s/:.*//' >/dev/null; git log -1 --format=%ae
+EDITOR=../editor TERM=dumb git commit -a; git log -1 --format=%B
+EDITOR=../editor TERM=dumb git -c advice.waitingForEditor=false commit -a
+GIT_EDITOR=false git commit -a
+GIT_SEQUENCE_EDITOR=true git -c sequence.editor=false rebase -i --autostash HEAD~1
+git -c sequence.editor=false rebase -i --autostash HEAD~1
+git config advice.statusAheadBehindWarning false; git status
+git config advice.statusHints false; git status; git add .; git status
+git -c advice.all=false status
+GIT_ADVICE=0 git status; GIT_ADVICE=0 git push origin main; GIT_ADVICE=x git push origin main
+git --no-advice push origin main
+# Colours
+git -c color.advice=always reset --soft none; git -c color.advice=always -c color.advice.hint=red push origin main
+git -c color.push=always push origin main; git -c color.push=always -c color.push.error=blue push origin main
+git -c color.transport=always push origin main; git -c color.transport=always -c color.transport.rejected=green push origin main
+git -c color.push=x push origin main
+git -c color.push.error=nocolor push origin main
+git -c color.advice.hint=nocolor push origin main
+git -c color.remote=always push origin main
+git -c color.ui=always push origin main
+git -c color.ui=always -c color.showBranch=never show-branch main other
+git -c color.ui=always -c pager.color=false status -s
+git -c color.pager=false -c color.ui=always log -1 --format=%Cred%s
+git -c color.decorate.HEAD=yellow -c color.ui=always log -1 --decorate --oneline
+git -c color.interactive=always clean -n; git -c color.interactive.header=red clean -n
+git checkout -q -f; git -c color.blame.repeatedLines=red blame --color-lines d/T; git -c color.blame.highlightRecent='red,5 years ago,blue' blame --color-by-age d/T
+git checkout -q -f; git -c blame.coloring=repeatedLines blame d/T; git -c blame.coloring=highlightRecent blame d/T; git -c blame.coloring=x blame d/T
+# Blame, log, diff, grep
+git -c blame.blankBoundary=true blame HEAD~1.. d/T
+git checkout -q -f; git -c blame.date=relative blame d/T >/dev/null; git -c blame.date=short blame d/T; git -c blame.date=x blame d/T
+git checkout -q -f; git -c blame.showRoot=true blame file; git -c blame.showEmail=true blame d/T
+git checkout -q -f; git blame -n d/T; git blame --show-number d/T; git blame -f d/T; git blame -c d/T; git blame -l -s d/T
+git checkout -q -f; git blame -e d/T; git blame --show-email --no-show-email d/T
+git shortlog -s -e HEAD; git shortlog --email HEAD; git -c format.pretty=oneline shortlog HEAD
+git log -1 --relative-date --format=%s; git log -1 --unpacked --format=%s; git log --unpacked= --format=%s; git repack -q -a -d; git log --unpacked --format=%s; git log --unpacked=pack --format=%s
+git rev-list --no-kept-objects= HEAD; git rev-list --no-kept-objects=in-core HEAD; git rev-list --no-kept-objects=x HEAD; git rev-list --no-kept-objects HEAD
+git notes add -m note; git log -1 --show-notes-by-default; git log -1 --show-notes-by-default --format=%N; git log -1 --no-standard-notes; git log -1 --standard-notes; git log -1 --no-notes --show-notes-by-default
+git diff --irreversible-delete HEAD~3 HEAD; git rm -q -f file; git diff --cached -D
+git add -N .; echo i >ita; git add -N ita; git diff --ita-visible-in-index --cached --stat; git diff --ita-invisible-in-index --cached --stat; git diff --ita-visible-in-index --stat
+git diff --ext-diff --stat; GIT_EXTERNAL_DIFF='echo ext' git diff --ext-diff | sed 's,[^ ]*git-blob[^ ]*/,,'; GIT_EXTERNAL_DIFF='echo ext' git diff --no-ext-diff
+git mv file moved; : >empty; git add empty; git commit -q -m e; git -c core.trustctime=false mv empty e2; git diff --cached --rename-empty -M --stat; git diff --cached --no-rename-empty -M --stat; git diff HEAD~1 -M --rename-empty --stat
+GIT_BASENAME_FACTOR=1.0 git diff -M --stat HEAD~2; GIT_BASENAME_FACTOR=0.1 git diff -M --stat HEAD~2; GIT_BASENAME_FACTOR=x git diff -M --stat HEAD~2
+git grep --files-with-matches a; git grep --files-without-match a; git grep --name-only a; git grep --word-regexp ab; git grep --before-context=1 Foo; git grep --after-context=1 Foo; git grep --context=1 Foo; git grep -1 Foo
+git -c grep.column=true grep -n Foo; git -c grep.lineNumber=true -c grep.column=x grep Foo
+cd d; git grep Foo; git -c grep.fullName=true grep Foo; git -c grep.fullName=true grep --no-full-name Foo; git -c grep.fullName=x grep Foo
+git -c grep.threads=2 grep Foo; git -c grep.threads=-1 grep Foo; git -c grep.threads=x grep Foo
+git -c log.excludeDecoration=refs/heads/* log -1 --decorate --oneline; git -c log.diffMerges=on log -1 --oneline; git -c log.diffMerges=x log -1; git -c log.initialDecorationSet=all log -2 --decorate --oneline
+git name-rev --undefined --all; git name-rev --no-undefined $(git rev-parse HEAD~1) 2>&1; git name-rev --refs=v1 --no-undefined HEAD; git name-rev --refs=v1 --undefined HEAD
+git -c tar.umask=user archive HEAD | tar tvf - | cut -c1-10; git -c tar.umask=0077 archive HEAD | tar tvf - | cut -c1-10; git -c tar.umask=x archive HEAD | tar tvf - | cut -c1-10
+# Files, index, commit, merge
+git checkout -f --force-create main HEAD~1; git checkout --force-create=n HEAD~1 -f; git switch -f --force-create n main; git checkout --create m -f
+git count-objects --human-readable; git count-objects -v -H
+printf 'From: A <a@b.c>\nSubject: s\n\nFrom: C <c@d.e>\n\nbody\n---\ndiff\n' >../m; git mailinfo --inbody-headers m p <../m; git mailinfo --no-inbody-headers m p <../m; git -c mailinfo.scissors=true mailinfo m p <../m
+git -c status.renameLimit=1 status -s; git -c status.renameLimit=x status; git -c status.renames=copies status -s; git -c status.relativePaths=false -C d status -s
+git -c status.aheadBehind=false status; git -c status.showStash=true status; git -c status.displayCommentPrefix=true status
+git config merge.branchdesc false; git config branch.other.description desc; git checkout -q -f; git merge -q --log --no-edit --no-ff other; git log -1 --format=%B
+git config merge.branchdesc true; git config branch.other.description desc; git checkout -q -f; git merge -q --log --no-edit --no-ff other; git log -1 --format=%B
+git -c merge.default=union merge-file -p file d/T d/t.c; printf 'x merge=\n* merge\n' >.gitattributes; git checkout -q -f; git -c merge.default=ours merge -m x topic
+git checkout -q -f; git config branch.main.merge refs/heads/main; git config merge.defaultToUpstream false; git merge
+git checkout -q -f; git -c merge.diffstat=false merge -m x other
+git checkout -q -f; git -c merge.stat=compact merge -m x other
+git checkout -q -f; git -c merge.stat=x merge -m x other
+for v in 0 1 2 3 5; do git checkout -q -f; git -c merge.verbosity=$v merge -m x other; git reset -q --hard HEAD~1; done
+GIT_MERGE_VERBOSITY=5 git -c merge.verbosity=0 stash; git -c merge.verbosity=5 checkout -m topic; git stash pop
+git -c add.ignoreErrors=true add d/T nothing; echo z >z; chmod 0 z; git -c add.ignoreErrors=true add .; git -c add.ignore-errors=false add .; chmod 600 z; git ls-files z
+git init -q z; git -C z commit -q --allow-empty -m z; git add z; git rm -q --cached z; git add --no-warn-embedded-repo z; git rm -q --cached z; git -c advice.addEmbeddedRepo=false add z
+git -c column.ui=always branch; git -c column.clean=always clean -n; git -c column.status=always status; git -c column.branch=always branch; git -c column.tag=always tag; git -c column.ui=x branch; git -c column.branch=x branch
+git -c format.signOff=true format-patch --stdout -1; git -c format.suffix=.x format-patch -1; git -c format.suffix= format-patch -1; git -c format.subjectPrefix=X format-patch --stdout -1
+git -c push.followTags=true push -n origin main~2:refs/heads/new; git -c push.followTags=x push -n origin
+git -c push.gpgSign=true push origin main; git -c push.gpgSign=if-asked push origin other; git -c push.gpgSign=x push origin main
+git config repack.useDeltaBaseOffset false; git repack -a -d -q; git config repack.packKeptObjects true; git repack -a -d; git -c repack.useDeltaIslands=true repack -a -d -q; git -c repack.updateServerInfo=false repack -a -d -q; ls .git/objects/info
+git -C ../up config receive.updateServerInfo true; git push origin topic; ls ../up/info ../up/objects/info
+git -C ../up config receive.keepAlive 1; git push origin topic; git -C ../up config receive.keepAlive x; git push origin topic:x
+git pack-objects --reuse-delta --reuse-object --all -q ../p </dev/null; git pack-objects --no-reuse-delta --all -q ../p </dev/null; git pack-objects --no-reuse-object --all -q ../p </dev/null; git -c pack.deltaCacheSize=1 -c pack.deltaCacheLimit=1 -c pack.windowMemory=1k pack-objects --all -q ../p </dev/null
+git repack -q -a -d; git verify-pack --stat-only .git/objects/pack/*.idx; git verify-pack -s -v .git/objects/pack/*.idx | sed 's/pack-.*/P/'; git index-pack --show-resolving-progress -o ../i .git/objects/pack/*.pack; GIT_FORCE_THREADS=1 git index-pack --threads=2 -o ../i .git/objects/pack/*.pack
+git fsck --dangling; git fsck --no-dangling; git fsck --reflogs; git fsck --no-reflogs
+git config pack.writeReverseIndex false; git repack -q -a -d; git multi-pack-index write --write-chain-file; git multi-pack-index write --incremental --no-write-chain-file; git multi-pack-index write --incremental --write-chain-file; ls .git/objects/pack
+{ git -c gpg.program=../sign commit -S -a -m x; git -c gpg.openpgp.program=../sign commit -S -a -m x; git -c gpg.format=x509 -c gpg.x509.program=../sign commit -S -a -m x; git -c gpg.format=ssh -c gpg.ssh.program=../sign -c user.signingKey=k commit -S -a -m x; } 2>&1 | sed 's/buffer_tmp.*/TMP/'
+{ git -c gpg.format=ssh -c gpg.ssh.program=../sign commit -S -a -m x; git -c gpg.format=ssh -c gpg.ssh.defaultKeyCommand='echo key::k' -c gpg.ssh.program=../sign commit -S -a -m x; git -c gpg.format=ssh -c gpg.ssh.defaultKeyCommand='echo other' commit -S -a -m x; git -c gpg.format=ssh -c gpg.ssh.defaultKeyCommand=false commit -S -a -m x; } 2>&1 | sed 's/buffer_tmp.*/TMP/'
+git -c gpg.format=ssh -c gpg.ssh.defaultKeyCommand=/nonexistent commit -S -a -m x; git -c gpg.format=other commit -S -a -m x; git -c gpg.minTrustLevel=x commit -S -a -m x
+git tag --local-user=k -m x t; git -c gpg.program=../sign tag --local-user=k -m x t; git -c gpg.program=../sign -c tag.gpgSign=true tag -m x t; git -c gpg.program=../sign -c tag.forceSignAnnotated=true tag -a -m x t
+git checkout -q -f; git merge -q -m m topic; git revert --mainline=1 HEAD; git revert --mainline=3 HEAD; git revert --mainline HEAD; git revert HEAD~0; git cherry-pick --mainline=1 other
+git remote add --master=main -t main x ../up; git symbolic-ref refs/remotes/x/HEAD; git remote add -m none y ../up; git remote add --mirror=fetch --master=m z ../up
+git config -f .git/sequencer/opts a.b c; mkdir .git/sequencer; git checkout -q -f; git cherry-pick -x -s --allow-empty --allow-empty-message --keep-redundant-commits --ff -X ours --strategy=ort -e topic other~1 2>&1; git cherry-pick -x -s --allow-empty --allow-empty-message -X ours -X patience --cleanup=scissors other topic; cat .git/sequencer/opts
+git checkout -q -f; git cherry-pick -n topic other; cat .git/sequencer/opts; git cherry-pick --quit; git reset -q --hard; git cherry-pick --empty=drop --rerere-autoupdate other topic; cat .git/sequencer/opts; git cherry-pick --abort; git cherry-pick --empty=keep --no-rerere-autoupdate -S other topic; cat .git/sequencer/opts
+mkdir .git/sequencer; printf '[options]\n\tother = 1\n' >.git/sequencer/opts; git rev-parse HEAD >.git/sequencer/head; echo "pick $(git rev-parse topic) x" >.git/sequencer/todo; git checkout -q -f; git cherry-pick --continue; printf '[options]\n\tno-commit = x\n' >.git/sequencer/opts; git cherry-pick --continue; printf '[options]\n\tmainline = 1\n\tdefault-msg-cleanup = bad\n' >.git/sequencer/opts; git cherry-pick --continue; printf '[options]\n\tallow-ff = true\n\tedit = false\n\tstrategy = ort\n\tstrategy-option = ours\n\tallow-rerere-auto = true\n\tdefault-msg-cleanup = strip\n' >.git/sequencer/opts; git cherry-pick --continue; git log -1 --format=%B
+# Fetch, pull, submodules
+git fetch --auto-gc --no-auto-maintenance; git fetch --no-auto-gc; git fetch --auto-maintenance; git fetch --write-commit-graph; ls .git/objects/info; git fetch --no-write-commit-graph
+git fetch --recurse-submodules-default=on-demand; git fetch --recurse-submodules-default=x; git fetch --recurse-submodules-default=no
+git checkout -q -f; git pull --ipv4 --no-rebase --no-edit; git pull --ipv6 --ff-only; git pull -4 --rebase; git clone --ipv4 -q ../up ../n; git fetch --ipv6; git push --ipv4 origin topic
+git fetch-pack --lock-pack --all ../up; git fetch-pack -k -k --all ../up; git fetch-pack --cloning --all ../up; git fetch-pack --deepen-relative --depth=1 ../up main; git fetch-pack --from-promisor ../up main; git fetch-pack --check-self-contained-and-connected ../up main; for i in .git/objects/pack/*.keep; do sed 's/k [0-9]* on .*/k/' $i; rm $i; done
+git url-parse --component=host https://a@b:1/c; git url-parse --component=path a:b/c; git url-parse -c protocol git://h/x file:///y; git url-parse --component=x https://a; git url-parse not; for c in protocol user password host port path; do git url-parse --component=$c ssh://u:p@h:2/p/q; done
+git backfill --include-edges; git backfill --no-include-edges main~1..main; git -c feature.experimental=true backfill; git backfill --min-batch-size=1 --sparse
+git submodule add ../up s; git config submodule.alternateErrorStrategy die; git config submodule.alternateLocation superproject; git submodule add --reference /nonexistent ../up s2; git -c submodule.alternateErrorStrategy=info submodule add --reference /nonexistent ../up s3; git -c submodule.alternateErrorStrategy=ignore submodule add --reference /nonexistent ../up s4; git -c submodule.alternateErrorStrategy=x submodule add --reference /nonexistent ../up s5
+git -c protocol.file.allow=always submodule add ../up s; git config -f .gitmodules submodule.s.shallow true; git commit -q -a -m s; git submodule deinit -f s; rm -rf .git/modules; git -c protocol.file.allow=always submodule update --init --recommend-shallow; git -C s log --oneline; git submodule deinit -f s; rm -rf .git/modules; git -c protocol.file.allow=always submodule update --init --no-recommend-shallow; git -C s log --oneline
+git config rebase.preserveMerges x; git rebase --preserve-merges HEAD~1; git rebase -p HEAD~1; git pull --rebase=preserve; git -c pull.rebase=preserve pull; git -c branch.main.rebase=preserve pull
+git config branch.main.remote; git config --unset branch.main.remote; git pull; git fetch ''; git -c remote.origin.url= fetch; git -c remote.x.vcs=foo fetch x
+# Hooks, difftool, helpers
+printf '#!/bin/sh\necho "hook $1" >&2; printf "d/T\\0"\n' >../fsm; chmod +x ../fsm; git config core.fsmonitor ../fsm; git config core.fsmonitorHookVersion 1; git update-index --fsmonitor; git status -s; git -c core.fsmonitorHookVersion=9 status -s
+printf '#!/bin/sh\necho "T=$GIT_DIFFTOOL_TRUST_EXIT_CODE D=$GIT_DIFFTOOL_DIRDIFF E=$GIT_DIFFTOOL_EXTCMD G=$GIT_MERGETOOL_GUI" | sed "s,/.*/,,"\n' >../x; chmod +x ../x; git difftool -y -x ../x; git difftool -y --trust-exit-code -x ../x; git difftool -d -x ../x; git difftool -y -g -x ../x
+git config fsmonitor.allowRemote x; git config fsmonitor.ipcThreads 0; git fsmonitor--daemon start; git config fsmonitor.ipcThreads x; git fsmonitor--daemon start; git config fsmonitor.ipcThreads 1; git config fsmonitor.startTimeout -1; git fsmonitor--daemon start; git config fsmonitor.startTimeout x; git fsmonitor--daemon start; git config fsmonitor.startTimeout 1; git config fsmonitor.announceStartup x; git fsmonitor--daemon start; git fsmonitor--daemon status; git fsmonitor--daemon stop
+git config bitmapPseudoMerge.a.pattern refs/heads/; git config bitmapPseudoMerge.a.decay x; git repack -q -a -d -b; git config bitmapPseudoMerge.a.decay -1; git repack -q -a -d -b; git config bitmapPseudoMerge.a.decay 1; git config bitmapPseudoMerge.a.sampleRate 1; git repack -q -a -d -b; git rev-list --count --all --use-bitmap-index; rm -f .git/objects/pack/tmp_*
+git config imap.host localhost; git config imap.port 1; git config imap.folder x; git config imap.authMethod CRAM-MD5; git config imap.user u; git config imap.pass p; git config imap.sslVerify false; git config imap.preformattedHTML true; git format-patch --stdout -1 | git imap-send --no-curl; git format-patch --stdout -1 | git imap-send --curl 2>&1 | sed 's/after.*//'; git config imap.port x; git format-patch --stdout -1 | git imap-send
+REQUEST_METHOD=GET GIT_PROJECT_ROOT=$PWD/.. PATH_INFO=/up/info/refs QUERY_STRING=service=git-upload-pack GIT_HTTP_EXPORT_ALL=1 HTTP_GIT_PROTOCOL=version=2 git http-backend; git -C ../up config http.maxRequestBuffer 1; printf 0000 | REQUEST_METHOD=POST CONTENT_TYPE=application/x-git-upload-pack-request GIT_PROJECT_ROOT=$PWD/.. PATH_INFO=/up/git-upload-pack GIT_HTTP_EXPORT_ALL=1 git http-backend; GIT_HTTP_MAX_REQUEST_BUFFER=2 REQUEST_METHOD=POST CONTENT_TYPE=application/x-git-upload-pack-request GIT_PROJECT_ROOT=$PWD/.. PATH_INFO=/up/git-upload-pack GIT_HTTP_EXPORT_ALL=1 git http-backend <../ssh; git -C ../up config http.maxRequestBuffer x; REQUEST_METHOD=POST CONTENT_TYPE=application/x-git-upload-pack-request GIT_PROJECT_ROOT=$PWD/.. PATH_INFO=/up/git-upload-pack GIT_HTTP_EXPORT_ALL=1 git http-backend <../ssh
+printf 'protocol=https\nhost=h\n\n' | GIT_TERMINAL_PROMPT=0 git credential fill; printf 'protocol=https\nhost=h\n\n' | GIT_ASKPASS='echo' git credential fill; printf 'protocol=https\nhost=h\n\n' | SSH_ASKPASS='echo' git credential fill; printf 'protocol=https\nhost=h\n\n' | SSH_ASKPASS=false git -c core.askPass=echo credential fill; printf 'protocol=https\nhost=h\n\n' | git -c credential.interactive=false credential fill; printf 'protocol=https\nhost=h\n\n' | GIT_TERMINAL_PROMPT=x git credential fill
+GIT_OPTIONAL_LOCKS=0 git status -s; GIT_OPTIONAL_LOCKS=x git status -s; git --no-optional-locks -c alias.e='!echo $GIT_OPTIONAL_LOCKS' e
+GIT_TEST_DEFAULT_HASH_ALGO=sha256 git hash-object file
+GIT_DISABLE_UNTRACKED_CACHE=1 git -c core.untrackedCache=true status -s; grep -c UNTR .git/index
+# The options for HTTP are read before the connection fails.
+for k in delegation=always delegation=x keepAliveIdle=1 keepAliveCount=x lowSpeedLimit=1 lowSpeedTime=x maxRequests=0 maxRequests=x minSessions=-1 minSessions=x noEPSV=x pinnedPubkey=x proxyAuthMethod=x proxyAuthMethod=ntlm schannelCheckRevoke=x schannelUseSSLCAInfo=x sslBackend=x sslCertPasswordProtected=x sslCipherList=x sslTry=x sslVersion=x userAgent=x sslCAInfo=/none sslCAPath=/none sslCert=/none sslKey=/none sslCertType=x sslKeyType=x proxySSLCAInfo=/none proxySSLCert=/none proxySSLKey=/none proxySSLCertPasswordProtected=x; do echo $k; git -c http.$k ls-remote https://localhost:1/ 2>&1 | sed 's/after.*//'; done
+GIT_HTTP_LOW_SPEED_LIMIT=x git ls-remote http://localhost:1/ 2>&1 | sed 's/after.*//'; GIT_HTTP_MAX_REQUESTS=x git ls-remote http://localhost:1/ 2>&1 | sed 's/after.*//'; GIT_SSL_VERSION=x git ls-remote https://localhost:1/ 2>&1 | sed 's/after.*//'; GIT_PROXY_SSL_CERT_PASSWORD_PROTECTED=1 git ls-remote https://localhost:1/ 2>&1 | sed 's/after.*//'; git -c url.http://localhost:1/.insteadOf=x: ls-remote x:y 2>&1 | sed 's/after.*//'; http_proxy=localhost:2 git ls-remote http://localhost:1/ 2>&1 | sed 's/after.*//'; git -c remote.x.url=http://localhost:1/ -c remote.x.proxy=http://localhost:3 -c remote.x.proxyAuthMethod=basic ls-remote x 2>&1 | sed 's/after.*//'
+git init -q -b main --ref-format=reftable ../t; cd ../t; git commit -q --allow-empty -m a; git branch b; git pack-refs; printf '\377\377\377' | dd of="$(echo .git/reftable/*.ref)" bs=1 seek=25 conv=notrunc 2>/dev/null; git refs verify; echo $?
+git init -q -b main --ref-format=reftable ../t; cd ../t; git commit -q --allow-empty -m a; git pack-refs; git -c reftable.geometricFactor=0 update-ref refs/heads/b HEAD; printf '\377\377\377' | dd of="$(ls .git/reftable/*.ref | tail -1)" bs=1 seek=25 conv=notrunc 2>/dev/null; git refs verify; echo $?
+mkfifo ../p; printf 'Subject: a\nX: b\nDate: c\n\nbody\n' >../p & git am ../p; echo $?; rm ../p
+seq 9999 >n; git add n; git commit -q -m n; l="want $(git rev-parse HEAD) side-band-64k no-progress"; { printf '%04x%s\n' $((${#l} + 5)) "$l"; printf '00000009done\n'; } >../req; (trap '' XFSZ; ulimit -f 8; git upload-pack . <../req >../out); echo $?; rm ../out
+git init -q -b main ../t; cd ../t; git config core.repositoryFormatVersion 1; git config extensions.objectFormat sha1; git config extensions.compatObjectFormat sha256; for i in $(seq 30); do echo $i >f$i; done; git add .; git commit -q -m x; cat .git/objects/loose-object-idx; git rev-parse --output-object-format=sha256 HEAD
+git init -q ../l; cd ../l; touch f .git/index.lock; for v in 'pid 1' 'pid  1' 'pid +1' 'pid -99999' 'pid 1x' 'pid 0' 'pid 99999999' 'pid 99999999999999999999999' 'pid' ''; do echo "$v" >.git/index~pid.lock; git add f; done; rm .git/index*; git -c core.lockfilePid=true add f; git -c core.lockfilePid=true commit -qm x; ls .git

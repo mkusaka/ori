@@ -347,7 +347,7 @@ impl ApplyState {
             return None;
         }
         if patch.is_delete == 0 && newlines == 0 && context != 0 && self.apply_verbosity > VERBOSITY_SILENT {
-            eprintf!("** warning: file {} becomes empty but is not deleted\n", b(or_null(&patch.new_name)));
+            eprintf!("{}\n", tr!("** warning: file {} becomes empty but is not deleted", b(or_null(&patch.new_name))));
         }
         Some(offset)
     }

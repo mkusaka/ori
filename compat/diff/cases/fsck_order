@@ -1,0 +1,5 @@
+# The order of messages about blobs that are checked at the end follows upstream's hash table
+git fsck
+git -C ../empty.git index-pack --stdin --fsck-objects=gitmodulesUrl=warn <../pack
+git -C ../empty.git -c receive.fsckObjects=true unpack-objects --strict <../pack
+git -c fetch.fsckObjects=true -c fetch.fsck.gitmodulesUrl=warn -C ../empty.git fetch ../repo main

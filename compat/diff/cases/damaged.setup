@@ -1,0 +1,55 @@
+# Repositories whose files are damaged, cut off or unreadable
+git init -q -b main .
+git config maintenance.auto false
+git config pack.threads 1
+seq 1 300 >numbers && mkdir dir
+for i in 1 2 3 4 5 6; do
+	seq $i 50 >dir/$i && sed "${i}0s/\$/ $i/" numbers >n && mv n numbers
+	git add -A && git commit -q -m "commit $i"
+done
+git tag -a -m annotated v1 HEAD~2
+git branch side HEAD~1
+git config repack.updateServerInfo false
+copy () { git clone -q --bare --no-local --template= . $1.git && git -C $1.git config pack.threads 1 && git -C $1.git config repack.updateServerInfo false; }
+grow () { git -C $1.git update-ref refs/heads/main $(git -C $1.git commit-tree -p main -m "$2" v1^{tree}); }
+copy pack && git -C pack.git repack -q -adfb
+copy midx
+for i in 1 2 3; do grow midx $i && git -C midx.git repack -q -d; done
+git -C midx.git multi-pack-index write --bitmap
+copy graph
+for i in 1 2 3; do grow graph $i && git -C graph.git commit-graph write --reachable --split=no-merge; done
+copy chain
+for i in 1 2 3; do grow chain $i && git -C chain.git repack -q -d && git -C chain.git multi-pack-index write --incremental --bitmap; done
+copy cruft
+for i in 1 2 3; do echo garbage $i | git -C cruft.git hash-object -w --stdin; done >cruft
+git -C cruft.git repack -q --cruft -d
+git clone -q --bare --no-local --template= --ref-format=reftable . table.git
+chmod -R u+w *.git
+# ~/poke FILE OFFSET BYTES: a negative offset counts from the end
+cat >../home/poke <<'X'
+#!/bin/sh
+at=$2; [ $at -ge 0 ] || at=$(($(wc -c <"$1") + at))
+printf "$3" | dd of="$1" bs=1 seek=$at conv=notrunc 2>/dev/null
+X
+# ~/cut FILE SIZE: a negative size is the number of bytes that are dropped
+cat >../home/cut <<'X'
+#!/bin/sh
+size=$2; [ $size -ge 0 ] || size=$(($(wc -c <"$1") + size))
+head -c $size "$1" >"$1.cut" && cat "$1.cut" >"$1" && rm "$1.cut"
+X
+# ~/each FILE COMMAND -- BYTES OFFSET...: runs the command for the damage at each offset
+cat >../home/each <<'X'
+#!/bin/sh
+file=$1 command=$2 bytes=$4; shift 4
+cp "$file" ../home/good
+for at; do
+	cat ../home/good >"$file"
+	if [ "$bytes" = cut ]; then ~/cut "$file" $at; else ~/poke "$file" $at "$bytes"; fi
+	echo "== $at"; echo "== $at" >&2
+	eval "$command"; echo "-> $?"
+done
+cat ../home/good >"$file"
+X
+printf '#!/bin/sh\nexec %s "$@"\n' "$(command -v git)" >../home/up
+chmod +x ../home/*
+[ -s pack.git/objects/pack/pack-*.bitmap ] && [ -s midx.git/objects/pack/multi-pack-index ]

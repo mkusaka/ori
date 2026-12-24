@@ -13,7 +13,8 @@ use crate::odb::streaming::{OdbStream, StreamReader};
 use crate::odb::transaction::odb_transaction_commit_and_finalize_or_die;
 use crate::odb::{ODB_HAS_OBJECT_FETCH_PROMISOR, ODB_HAS_OBJECT_RECHECK_PACKED};
 use crate::packfile::{
-    OBJ_BLOB, OBJ_OFS_DELTA, OBJ_REF_DELTA, PACK_SIGNATURE, full_object_type, pack_version_ok, parse_pack_header_option,
+    BadOfsDelta, OBJ_BLOB, OBJ_OFS_DELTA, OBJ_REF_DELTA, PACK_SIGNATURE, full_object_type, pack_version_ok,
+    parse_ofs_delta, parse_pack_header_option,
 };
 use crate::pager::isatty;
 use crate::parse::strtoumax;
@@ -62,8 +63,8 @@ impl Input {
             }
             while self.len < min {
                 match xread(0, &mut self.buffer[self.len..]) {
-                    0 => die!("early EOF"),
-                    n if n < 0 => die_errno!("read error on input"),
+                    0 => die!(raw "early EOF"),
+                    n if n < 0 => die_errno!(raw "read error on input"),
                     n => self.len += n as usize,
                 }
             }
@@ -74,14 +75,14 @@ impl Input {
     /// `use()`
     fn consume(&mut self, bytes: usize) {
         if bytes > self.len {
-            die!("used more bytes than were available");
+            die!(raw "used more bytes than were available");
         }
         self.len -= bytes;
         self.offset += bytes;
 
         // make sure off_t is sufficiently large not to wrap
         let Some(consumed_bytes) = self.consumed_bytes.checked_add(bytes as i64) else {
-            die!("pack too large for current definition of off_t");
+            die!(raw "pack too large for current definition of off_t");
         };
         self.consumed_bytes = consumed_bytes;
         if self.max_input_size != 0 && consumed_bytes > self.max_input_size {
@@ -199,7 +200,7 @@ impl Unpacker {
                 break;
             }
             if io.status != Z_OK {
-                error!("inflate returned {}", io.status);
+                error!(raw "inflate returned {}", io.status);
                 self.failed();
                 ok = false;
                 break;
@@ -230,7 +231,7 @@ impl Unpacker {
 
         let Some(buffer) = self.obj_buffers.get(&obj) else { die!("Whoops! Cannot find object '{}'", obj.oid) };
         if fsck_object(obj, Some(buffer), options) != 0 {
-            die!("fsck error in packed object");
+            die!(raw "fsck error in packed object");
         }
         if fsck_walk(Some(obj), options, &mut |obj, ty, options| self.check_object(obj, ty, options)) != 0 {
             die!("Error on reachable objects of {}", obj.oid);
@@ -257,14 +258,14 @@ impl Unpacker {
             self.obj_list[nr].oid = oid;
             self.added_object(nr, ty, &buf);
             if self.strict {
-                self.mark_blob(&oid, "invalid blob object");
+                self.mark_blob(&oid, || die!(raw "invalid blob object"));
             }
             return;
         }
         let oid = hash_object_file(self.algo, &buf, ty);
         self.obj_list[nr].oid = oid;
         self.added_object(nr, ty, &buf);
-        let Some(obj) = self.r.parse_object_buffer(&oid, ty, buf.clone()) else { die!("invalid {}", ty.name()) };
+        let Some(obj) = self.r.parse_object_buffer(&oid, ty, buf.clone()) else { die!(raw "invalid {}", ty.name()) };
         if self.obj_buffers.insert(obj, buf).is_some() {
             die!("object {} tried to add buffer twice!", oid);
         }
@@ -272,15 +273,15 @@ impl Unpacker {
         self.obj_list[nr].obj = Some(obj);
     }
 
-    fn mark_blob(&self, oid: &ObjectId, message: &str) {
+    fn mark_blob(&self, oid: &ObjectId, fail: fn() -> !) {
         match lookup_blob(self.r, oid) {
             Some(blob) => blob.object.set_flags(FLAG_WRITTEN),
-            None => die!("{}", message),
+            None => fail(),
         }
     }
 
     fn resolve_delta(&mut self, nr: usize, ty: ObjectType, base: &[u8], delta: Vec<u8>) {
-        let Some(result) = patch_delta(base, &delta) else { die!("failed to apply delta") };
+        let Some(result) = patch_delta(base, &delta) else { die!(raw "failed to apply delta") };
         drop(delta);
         self.write_object(nr, ty, result);
     }
@@ -318,7 +319,7 @@ impl Unpacker {
         }
         self.obj_list[nr].oid = oid;
         if self.strict {
-            self.mark_blob(&oid, "invalid blob object from stream");
+            self.mark_blob(&oid, || die!("invalid blob object from stream"));
         }
     }
 
@@ -352,22 +353,12 @@ impl Unpacker {
                 return;
             }
         } else {
-            let mut c = input.byte();
-            let mut base_offset = u64::from(c & 127);
-            while c & 128 != 0 {
-                base_offset += 1;
-                if base_offset >> 57 != 0 {
-                    die!("offset value overflow for delta base object");
-                }
-                c = input.byte();
-                base_offset = (base_offset << 7) + u64::from(c & 127);
-            }
+            let base_offset = match parse_ofs_delta(self.obj_list[nr].offset, || input.byte()) {
+                Ok(base_offset) => base_offset,
+                Err(BadOfsDelta::Overflow) => die!(raw "offset value overflow for delta base object"),
+                Err(BadOfsDelta::OutOfBound) => die!(raw "offset value out of bound for delta base object"),
+            };
             drop(input);
-            let offset = self.obj_list[nr].offset;
-            let base_offset = offset.wrapping_sub(base_offset as i64);
-            if base_offset <= 0 || base_offset >= offset {
-                die!("offset value out of bound for delta base object");
-            }
 
             let Some(data) = self.get_data(delta_size) else { return };
             delta_data = data;
@@ -407,7 +398,7 @@ impl Unpacker {
                 die!("object size too large for this platform");
             }
             c = input.byte();
-            size = size.wrapping_add(usize::from(c & 0x7f) << shift);
+            size += usize::from(c & 0x7f) << shift;
             shift += 7;
         }
         drop(input);
@@ -438,7 +429,7 @@ impl Unpacker {
         input.consume(PACK_HEADER_SIZE);
 
         if !quiet {
-            input.progress = Some(start_progress(self.r, "Unpacking objects", u64::from(nr_objects)));
+            input.progress = Some(start_progress(self.r, tr!("Unpacking objects"), u64::from(nr_objects)));
         }
         drop(input);
         let transaction = self.r.objects().transaction_begin_or_die(0);

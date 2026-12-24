@@ -10,6 +10,7 @@ use crate::diff::{
 use crate::diffcore::{DiffFilespec, FileData, diff_queue};
 use crate::environment::DEFAULT_ABBREV;
 use crate::hash::ObjectId;
+use crate::hashmap::{HashMap, strhash};
 use crate::linear_assignment::{COST_MAX, compute_assignment};
 use crate::object_name::{repo_find_unique_abbrev, repo_get_oid};
 use crate::pager::decimal_width;
@@ -18,13 +19,12 @@ use crate::regex::REG_EXTENDED;
 use crate::repository::the_repository;
 use crate::revision::{ALL_REV_FLAGS, RevInfo, UNINTERESTING, setup_revisions};
 use crate::run_command::{ChildProcess, finish_command, start_command};
-use crate::strbuf::{self, humanise_bytes};
+use crate::strbuf::{self, add_humanised_bytes};
 use crate::usage::b;
 use crate::userdiff::{UserdiffDriver, UserdiffFuncname};
 use crate::wrapper::close;
 use crate::xdiff::{XdEmitConf, XpParam};
 use crate::xdiff_interface::xdi_diff_outf;
-use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 pub const RANGE_DIFF_CREATION_FACTOR_DEFAULT: i32 = 60;
@@ -245,59 +245,18 @@ fn parse_patches(mut contents: &[u8], include_merges: bool) -> Option<Vec<PatchU
     Some(list)
 }
 
-/// The patches with each diff. If several have the same, the one that is found
-/// first depends on the reorganizations of the hash table in upstream, each of
-/// which reverses their order.
-struct DiffMap<'a> {
-    /// The first one is found first.
-    patches: HashMap<&'a [u8], VecDeque<usize>>,
-    len: usize,
-    table_size: usize,
-}
-
-impl<'a> DiffMap<'a> {
-    const INITIAL_SIZE: usize = 64;
-
-    fn grow_at(&self) -> usize {
-        self.table_size * 80 / 100
-    }
-
-    fn rehash(&mut self, table_size: usize) {
-        self.table_size = table_size;
-        for patches in self.patches.values_mut() {
-            patches.make_contiguous().reverse();
-        }
-    }
-
-    fn add(&mut self, diff: &'a [u8], i: usize) {
-        self.patches.entry(diff).or_default().push_front(i);
-        self.len += 1;
-        if self.len > self.grow_at() {
-            self.rehash(self.table_size * 4);
-        }
-    }
-
-    fn remove(&mut self, diff: &[u8]) -> Option<usize> {
-        let i = self.patches.get_mut(diff)?.pop_front()?;
-        self.len -= 1;
-        if self.table_size > Self::INITIAL_SIZE && self.len < self.grow_at() / 5 {
-            self.rehash(self.table_size / 4);
-        }
-        Some(i)
-    }
-}
-
 fn find_exact_matches(a: &mut [PatchUtil], b: &mut [PatchUtil]) {
     // First, add the patches of a to a hash map
-    let mut map = DiffMap { patches: HashMap::new(), len: 0, table_size: DiffMap::INITIAL_SIZE };
+    let mut map = HashMap::new(0);
     for (i, util) in a.iter().enumerate() {
-        map.add(util.diff(), i);
+        map.add(strhash(util.diff()), i);
     }
 
     // Now try to find exact matches in b
     let mut matches = Vec::new();
     for (i, util) in b.iter_mut().enumerate() {
-        if let Some(other) = map.remove(util.diff()) {
+        if let Some(id) = map.find(strhash(util.diff()), |_, &other| a[other].diff() == util.diff()) {
+            let other = map.remove(id);
             util.matching = Some(other);
             matches.push((other, i));
         }
@@ -335,11 +294,16 @@ fn get_correspondences(a: &mut [PatchUtil], b: &mut [PatchUtil], creation_factor
     let cost_size = n.checked_mul(n).and_then(|size| Some((size, size.checked_mul(size_of::<i32>())?)));
     let Some((cost_size, cost_bytes)) = cost_size else { die!("size_t overflow: {} * {}", n, n) };
     if cost_bytes >= max_memory {
-        let (cost, cost_unit) = humanise_bytes(cost_bytes as i64, 0);
-        let (max, max_unit) = humanise_bytes(max_memory as i64, 0);
+        let (mut cost, mut max) = (Vec::new(), Vec::new());
+        add_humanised_bytes(&mut cost, cost_bytes as i64, false);
+        add_humanised_bytes(&mut max, max_memory as i64, false);
         die!(
             "range-diff: unable to compute the range-diff, since it exceeds the maximum memory for the cost matrix: \
-             {cost} {cost_unit} ({cost_bytes} bytes) needed, limited to {max} {max_unit} ({max_memory} bytes)"
+             {} ({} bytes) needed, limited to {} ({} bytes)",
+            crate::usage::b(&cost),
+            cost_bytes,
+            crate::usage::b(&max),
+            max_memory
         );
     }
     let mut cost = vec![0; cost_size];

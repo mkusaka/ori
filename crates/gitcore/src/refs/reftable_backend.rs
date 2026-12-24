@@ -243,8 +243,9 @@ fn log_update(split: &IdentSplit<'_>, message: &[u8], opts: &WriteOptions) -> Lo
     LogUpdate {
         name: split.name.to_vec(),
         email: split.mail.to_vec(),
-        time: strtoumax(date, 10).0,
-        tz_offset: tz_to_minutes(sign * strtoumax(digits, 10).0 as i32) as i16,
+        // atol() and atoi()
+        time: strtoumax(date, 10).0.min(i64::MAX as u64),
+        tz_offset: tz_to_minutes((strtoumax(digits, 10).0 as i32).wrapping_mul(sign)) as i16,
         message: Some(message[..message.len().min(opts.block_size as usize / 2)].to_vec()),
         ..Default::default()
     }
@@ -419,7 +420,7 @@ impl ReftableRefStore {
         err: &mut Vec<u8>,
     ) -> RefResult {
         let table = self.table_for(refs, tx_data, &transaction.updates[idx].refname, err);
-        let table = table.map_err(|_| RefTransactionError::Generic)?;
+        let table = table.map_err(RefTransactionError::Reftable)?;
         tx_data[table].updates.push((idx, current_oid));
         Ok(())
     }
@@ -441,11 +442,11 @@ impl ReftableRefStore {
         let mut current_oid = refs.repo.hash_algo().null_oid();
         // There is no need to reload the stacks here as this happened when they
         // got locked. So there shouldn't have been any concurrent modification.
-        let (be, rewritten_ref) = self.backend_for(refs, &refname, false).map_err(|_| RefTransactionError::Generic)?;
+        let (be, rewritten_ref) = self.backend_for(refs, &refname, false).map_err(RefTransactionError::Reftable)?;
 
         if flags & REF_LOG_USE_PROVIDED_OIDS != 0 {
             if flags & REF_HAVE_OLD == 0 || flags & REF_HAVE_NEW == 0 || flags & REF_LOG_ONLY == 0 {
-                addf!(*err, "trying to write reflog for '{name}' with incomplete values");
+                addf!(*err, _("trying to write reflog for '{name}' with incomplete values"));
                 return Err(RefTransactionError::Generic);
             }
             let old_oid = transaction.updates[idx].old_oid;
@@ -457,7 +458,7 @@ impl ReftableRefStore {
         if flags & (REF_LOG_ONLY | REF_UPDATE_VIA_HEAD) == 0 && head_referent == Some(rewritten_ref) {
             // First make sure that HEAD is not already in the transaction.
             if transaction.refnames.has_string(b"HEAD") {
-                addf!(*err, "multiple updates for 'HEAD' (including one via its referent '{name}') are not allowed");
+                addf!(*err, _("multiple updates for 'HEAD' (including one via its referent '{name}') are not allowed"));
                 return Err(RefTransactionError::NameConflict);
             }
             let u = &transaction.updates[idx];
@@ -476,10 +477,10 @@ impl ReftableRefStore {
         let mut type_ = transaction.updates[idx].type_;
         let exists = be.read_ref(rewritten_ref, &mut current_oid, referent, &mut type_);
         transaction.updates[idx].type_ = type_;
-        if !exists.map_err(|_| RefTransactionError::Generic)? {
+        if !exists.map_err(RefTransactionError::Reftable)? {
             if transaction.updates[idx].expects_existing_old_ref() {
                 let original = b(transaction.original_update_refname(idx));
-                addf!(*err, "cannot lock ref '{original}': unable to resolve reference '{name}'");
+                addf!(*err, _("cannot lock ref '{original}': unable to resolve reference '{name}'"));
                 return Err(RefTransactionError::NonexistentRef);
             }
             // The reference does not exist, and we either have no old object ID
@@ -502,7 +503,7 @@ impl ReftableRefStore {
             current_oid = resolved.as_ref().map_or(current_oid, |r| r.oid);
             if flags & REF_NO_DEREF != 0 {
                 if flags & REF_HAVE_OLD != 0 && resolved.is_err() {
-                    addf!(*err, "cannot lock ref '{name}': error reading reference");
+                    addf!(*err, _("cannot lock ref '{name}': error reading reference"));
                     return Err(RefTransactionError::Generic);
                 }
             } else {
@@ -511,7 +512,7 @@ impl ReftableRefStore {
                     let referent = b(referent);
                     addf!(
                         *err,
-                        "multiple updates for '{referent}' (including one via symref '{name}') are not allowed"
+                        _("multiple updates for '{referent}' (including one via symref '{name}') are not allowed")
                     );
                     return Err(RefTransactionError::NameConflict);
                 }
@@ -549,7 +550,7 @@ impl ReftableRefStore {
                 let old_target = b(old_target);
                 addf!(
                     *err,
-                    "cannot lock ref '{original}': expected symref with target '{old_target}': but is a regular ref"
+                    _("cannot lock ref '{original}': expected symref with target '{old_target}': but is a regular ref")
                 );
                 return Err(RefTransactionError::ExpectedSymref);
             }
@@ -562,17 +563,17 @@ impl ReftableRefStore {
                 // points to). Otherwise it means we'll clobber the symref, even
                 // though the caller asked for this to be a creation event.
                 if u.flags & REF_NO_DEREF != 0 && !referent.is_empty() && old_oid.is_null() {
-                    addf!(*err, "cannot lock ref '{original}': dangling symref already exists");
+                    addf!(*err, _("cannot lock ref '{original}': dangling symref already exists"));
                     return Err(RefTransactionError::CreateExists);
                 }
             } else if old_oid.is_null() {
-                addf!(*err, "cannot lock ref '{original}': reference already exists");
+                addf!(*err, _("cannot lock ref '{original}': reference already exists"));
                 return Err(RefTransactionError::CreateExists);
             } else if current_oid.is_null() {
-                addf!(*err, "cannot lock ref '{original}': reference is missing but expected {old_oid}");
+                addf!(*err, _("cannot lock ref '{original}': reference is missing but expected {old_oid}"));
                 return Err(RefTransactionError::NonexistentRef);
             } else {
-                addf!(*err, "cannot lock ref '{original}': is at {current_oid} but expected {old_oid}");
+                addf!(*err, _("cannot lock ref '{original}': is at {current_oid} but expected {old_oid}"));
                 return Err(RefTransactionError::IncorrectOldValue);
             }
         }
@@ -598,21 +599,21 @@ impl ReftableRefStore {
         tx_data: &mut TransactionData,
         err: &mut Vec<u8>,
     ) -> Result<(), (RefTransactionError, Error)> {
-        let generic = |e: Error| (RefTransactionError::Generic, e);
-        self.err.get().map_err(generic)?;
+        let failure = |e: Error| (RefTransactionError::Reftable(e), e);
+        self.err.get().map_err(failure)?;
         // Lock all stacks that will be modified during the transaction.
         for u in &transaction.updates {
-            self.table_for(refs, tx_data, &u.refname, err).map_err(generic)?;
+            self.table_for(refs, tx_data, &u.refname, err).map_err(failure)?;
         }
 
         // It's dubious whether we should reload the stack that "HEAD" belongs
         // to. It may happen that we only modify other stacks, so that it may be
         // stale. On the other hand, reloading it without locking it feels wrong,
         // too, as HEAD could be modified concurrently at any point in time.
-        let (be, _) = self.backend_for(refs, b"HEAD", false).map_err(generic)?;
+        let (be, _) = self.backend_for(refs, b"HEAD", false).map_err(failure)?;
         let mut head_oid = refs.repo.hash_algo().null_oid();
         let (mut head_referent, mut head_type) = (Vec::new(), 0);
-        be.read_ref(b"HEAD", &mut head_oid, &mut head_referent, &mut head_type).map_err(generic)?;
+        be.read_ref(b"HEAD", &mut head_oid, &mut head_referent, &mut head_type).map_err(failure)?;
         let head_referent = (head_type == REF_ISSYMREF).then_some(&head_referent[..]);
 
         let mut refnames_to_check = StringList::new();
@@ -634,13 +635,13 @@ impl ReftableRefStore {
             if let Err(e) = ret
                 && !transaction.maybe_set_rejected(idx, e, err)
             {
-                return Err((e, Error::from_code(e as i32)));
+                return Err((e, Error::from_code(e.code())));
             }
             idx += 1;
         }
         let initial = transaction.flags & REF_TRANSACTION_FLAG_INITIAL != 0;
         refs.verify_refnames_available(&refnames_to_check, None, None, Some(transaction), initial, err)
-            .map_err(|e| (e, Error::from_code(e as i32)))
+            .map_err(|e| (e, Error::from_code(e.code())))
     }
 
     fn should_write_log(&self, refs: Refs, refname: &[u8]) -> bool {
@@ -779,7 +780,7 @@ impl ReftableRefStore {
         let mut errbuf = Vec::new();
         if let Err(e) = refs.verify_refname_available(newname, None, Some(&skip), &mut errbuf) {
             error!("{}", b(&errbuf));
-            return Err(Error::from_code(e as i32));
+            return Err(Error::from_code(e.code()));
         }
 
         // When deleting the old reference we have to use two update indices:
@@ -881,7 +882,10 @@ impl ReftableRefStore {
                 iter.iter = it;
                 iter.seek(prefix, REF_ITERATOR_SEEK_SET_PREFIX);
             }
-            Err(e) => iter.state = Err(e),
+            Err(e) => {
+                iter.iter = RecordIterator::failed(e);
+                iter.state = Err(e);
+            }
         }
         iter
     }
@@ -1036,9 +1040,9 @@ impl ReftableRefStore {
         let mut iter = self.ref_iterator_for_stack(refs, backend, b"", &[], 0);
         let mut ref_ = RefRecord::default();
         loop {
-            // C does not look at the state, and misses that it cannot read the
-            // first record.
-            match iter.state.and_then(|_| iter.iter.next_ref(&mut ref_)) {
+            // This does not look at the state, so it misses the tables from the
+            // one on whose first record cannot be read.
+            match iter.iter.next_ref(&mut ref_) {
                 Ok(true) => {}
                 Ok(false) => return if errors != 0 { -1 } else { 0 },
                 Err(_) => {
@@ -1305,7 +1309,7 @@ impl RefStorageBe for ReftableRefStore {
         if let Err((e, error)) = self.do_prepare(refs, transaction, &mut tx_data, err) {
             transaction.state = RefTransactionState::Closed;
             if err.is_empty() {
-                addf!(*err, "reftable: transaction prepare: {error}");
+                addf!(*err, _("reftable: transaction prepare: {error}"));
             }
             return Err(e);
         }
@@ -1325,7 +1329,7 @@ impl RefStorageBe for ReftableRefStore {
         transaction.state = RefTransactionState::Closed;
         code_of(ret);
         ret.map_err(|e| {
-            addf!(*err, "reftable: transaction failure: {e}");
+            addf!(*err, _("reftable: transaction failure: {e}"));
             RefTransactionError::Generic
         })
     }

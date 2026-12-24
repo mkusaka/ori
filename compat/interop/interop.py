@@ -23,11 +23,16 @@ lines for each step, but only "ori" for the reference itself:
   state  all files and what upstream says about them, compared with the reference
   ori    what ori says about them, compared with what upstream says
 
+WORKFLOW-VARIANT.raw.jsonl.xz has everything that was compared, one object for each step of a chain:
+"run" (status, output, standard error), "files" (mode and content below $R, by
+RULES), "upstream" and "ori" (what each of them says: refs, reflogs, objects,
+index, status, differences, ...). Bytes that are not UTF-8 are surrogates.
+
 The classes are those of compat/harness/report.py. A chain ends at the first step
 that is unsupported or leaves another state; the rest of its steps are "not-run".
 Everything that ori does or starts is kept from upstream's programs, see Guard.
 """
-import argparse, concurrent.futures as cf, difflib, hashlib, itertools, json, os, platform, re
+import argparse, concurrent.futures as cf, difflib, hashlib, itertools, json, lzma, os, platform, re
 import shutil, signal, stat, struct, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
@@ -343,13 +348,15 @@ def stat_data(output, top):
 
 
 LOG = "%gd%x00%H%x00%gn%x00%ge%x00%gs"
-REF = "%(refname) %(objectname) %(objecttype) %(symref) %(*objectname)"
+REF = "%(refname) %(objectname) %(objecttype) %(*objectname)"
 
 
 def views(site, reflogs, first):
     """What both implementations are asked about a site: (name, arguments).
     `reflogs` gets the names of the reflogs, when upstream was asked for them."""
     yield "refs", ["for-each-ref", "--include-root-refs", "--format=" + REF]
+    # Not together with the root refs: see %(symref) in docs/known-differences.md.
+    yield "symrefs", ["for-each-ref", "--format=%(refname) %(symref)"]
     yield "HEAD", ["symbolic-ref", "HEAD"]
     yield "reflogs", ["reflog", "list"]
     if reflogs.get(site.name):
@@ -459,8 +466,17 @@ def realized(v, root):
             raise Broken(f"{v['variant']}: {name} is {value} instead of {v[name]}")
 
 
-def run_chain(area, chain, steps, variant, actors, reference):
-    """Yields (step, check, class, what differs). Fills `reference` when the chain is GGG."""
+def readable(value):
+    if isinstance(value, dict):
+        return {os.fsencode(k).decode(errors="surrogateescape"): readable(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return [readable(v) for v in value]
+    return value.decode(errors="surrogateescape") if isinstance(value, bytes) else value
+
+
+def run_chain(area, chain, steps, variant, actors, reference, keep):
+    """Yields (step, check, class, what differs). Fills `reference` when the chain is GGG.
+    `keep` gets the raw results."""
     shutil.rmtree(area.top, ignore_errors=True)
     area.root.mkdir(parents=True)
     (area.top / "home").mkdir()
@@ -490,6 +506,8 @@ def run_chain(area, chain, steps, variant, actors, reference):
         after = files(area.root)
         if before != after:
             raise Broken(f"{chain} {step.name}: looking at the state changes it: {compare_files(before, after)!r:.1000}")
+        keep({"chain": chain, "step": step.name, "variant": variant["variant"], "git": actor.name, "script": step.script,
+              "run": readable(result), "files": readable(before), "upstream": readable(said), "ori": readable(ori_said)})
         if chain == "GGG":
             if result[0] != step.status:
                 raise Broken(f"{step.name}: the reference exits with {result[0]}: {result[2].decode()}")
@@ -534,8 +552,9 @@ def load_differences():
     return {tuple(r[:4]): r[4] for r in rows}
 
 
-def execute(workflows, variants, chains, actors, jobs, examined=None):
-    """[(chain, workflow, step, variant, check, class, what differs)] in a fixed order."""
+def execute(workflows, variants, chains, actors, jobs, examined=None, out=None):
+    """[(chain, workflow, step, variant, check, class, what differs)] in a fixed order.
+    The raw results are written to a file for each pair in the directory `out`."""
     matrix, examined = load_matrix(), examined or {}
     work = [(w, v, load(w, matrix[v])) for w in workflows for v in variants]
     local = threading.local()
@@ -544,16 +563,20 @@ def execute(workflows, variants, chains, actors, jobs, examined=None):
         workflow, v, steps = item
         area = local.__dict__.setdefault("area", None) or Area(scratch)
         local.area = area
-        rows, reference = [], []
+        rows, reference, raw = [], [], []
+        keep = lambda record: raw.append(json.dumps({"workflow": workflow, **record}) + "\n")
         for chain in ["GGG", *(c for c in chains if c != "GGG")]:
             try:
-                for step, check, cls, where in run_chain(area, chain, steps, matrix[v], actors, reference):
+                for step, check, cls, where in run_chain(area, chain, steps, matrix[v], actors, reference, keep if out else lambda _: None):
                     if cls in ("different", "display"):
                         cls = examined.get((workflow, step.name, v, check)) or examined.get(
                             (workflow, step.name, "*", check)) or cls
                     rows.append((chain, workflow, step.name, v, check, cls, where))
             except Broken as e:
                 raise Broken(f"{workflow} {v}: {e}") from None
+        if out:
+            with lzma.open(out / f"{workflow}-{v}.raw.jsonl.xz", "wt") as f:
+                f.writelines(raw)
         subprocess.run(["chmod", "-R", "u+rwx", area.top], stderr=subprocess.DEVNULL)
         print(f"{workflow} {v}: done", file=sys.stderr, flush=True)
         return rows
@@ -598,6 +621,7 @@ def main():
     ap.add_argument("workflows", nargs="*")
     a = ap.parse_args()
     a.upstream, a.ori = a.upstream.resolve(), a.ori.resolve()
+    a.out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="ori-tools-") as tools:
         tools = make_tools(Path(tools).resolve() / "bin")
         guard = Guard(a.upstream, tools)
@@ -605,13 +629,12 @@ def main():
         binary = hashlib.sha256((a.ori / "bin/git").read_bytes()).hexdigest()
         started, began = time.strftime("%FT%T%z"), time.time()
         rows = execute(a.workflows or names(), a.variant or list(load_matrix()), a.chain or CHAINS, actors, a.jobs,
-                       load_differences())
+                       load_differences(), a.out)
     git = lambda *args: subprocess.run(["git", "-C", HERE, *args], capture_output=True, text=True).stdout.strip()
     meta = {"started": started, "seconds": round(time.time() - began), "os": platform.system(),
             "release": platform.release(), "machine": platform.machine(), "binary_sha256": binary,
             "harness_commit": git("rev-parse", "HEAD"), "harness_dirty": bool(git("status", "--porcelain")),
             "sandbox": bool(guard.sandbox), "rules": {n: {"applied": applied[n], "reason": r} for n, r in RULES.items()}}
-    a.out.mkdir(parents=True, exist_ok=True)
     (a.out / "meta.json").write_text(json.dumps(meta, indent=1) + "\n")
     with open(a.out / "results.tsv", "w") as table, open(a.out / "details.txt", "w", errors="backslashreplace") as details:
         print("# chain\tworkflow\tstep\tvariant\tcheck\tclass\tdetail", file=table)

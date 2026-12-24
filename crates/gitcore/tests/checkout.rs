@@ -179,7 +179,8 @@ fn write_old(repo: &Repo, path: &str, content: &str) {
 fn checkout_index_template(name: &str) -> Option<Pair> {
     let pair = Pair::new(name, "sha1")?;
     let repo = &pair.repo;
-    repo.write(
+    write_old(
+        repo,
         ".gitattributes",
         "*.crlf text eol=crlf\n*.id ident\n*.up filter=up\n*.utf working-tree-encoding=UTF-16LE\n",
     );
@@ -196,6 +197,13 @@ fn checkout_index_template(name: &str) -> Option<Pair> {
     write_old(repo, "x/script", "#!/bin/sh\n");
     std::fs::set_permissions(repo.dir.join("x/script"), std::fs::Permissions::from_mode(0o755)).unwrap();
     symlink("../top", repo.dir.join("x/link")).unwrap();
+    // Everything is old: ext4 can give a new file the inode of the one that was just removed, so that
+    // within a second the index does not notice it.
+    let link = std::ffi::CString::new(repo.dir.join("x/link").to_str().unwrap()).unwrap();
+    let times = [libc::timespec { tv_sec: 1_700_000_000, tv_nsec: 0 }; 2];
+    // SAFETY: the path is NUL-terminated, and there are two times.
+    let set = unsafe { libc::utimensat(libc::AT_FDCWD, link.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+    assert_eq!(set, 0);
     repo.git(&["config", "filter.up.clean", "tr A-Z a-z"]);
     repo.git(&["config", "filter.up.smudge", "tr a-z A-Z"]);
     repo.git(&["add", "."]);

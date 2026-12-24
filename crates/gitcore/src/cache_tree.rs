@@ -360,8 +360,9 @@ fn read_one<'a>(buf: &mut &'a [u8], algo: HashAlgo) -> Option<(&'a [u8], CacheTr
     Some((name, it))
 }
 
-/// `cache_tree_read()`; may be called by any thread. `repo` is the id for trace2.
-pub fn cache_tree_read(mut buffer: &[u8], algo: HashAlgo, repo: Option<i32>) -> Option<Box<CacheTree>> {
+/// `cache_tree_read()`; may be called by any thread. `repo` is the
+/// `Repository::trace2_repo_id`.
+pub fn cache_tree_read(repo: Option<i32>, mut buffer: &[u8], algo: HashAlgo) -> Option<Box<CacheTree>> {
     if buffer.first() != Some(&0) {
         return None; // not the whole tree
     }
@@ -723,13 +724,13 @@ mod tests {
         let mut sb = Vec::new();
         write_one(&mut sb, &it, b"");
         assert_eq!(sb, [b"\0-1 1\ndir\x003 1\n".as_slice(), &[0; 20], b"deep\0-1 0\n"].concat());
-        let read = cache_tree_read(&sb, HashAlgo::Sha1, None).expect("valid");
+        let read = cache_tree_read(None, &sb, HashAlgo::Sha1).expect("valid");
         let mut again = Vec::new();
         write_one(&mut again, &read, b"");
         assert_eq!(sb, again);
         for len in 0..sb.len() {
-            assert!(cache_tree_read(&sb[..len], HashAlgo::Sha1, None).is_none(), "{len}");
+            assert!(cache_tree_read(None, &sb[..len], HashAlgo::Sha1).is_none(), "{len}");
         }
-        assert!(cache_tree_read(b"x\0-1 0\n", HashAlgo::Sha1, None).is_none());
+        assert!(cache_tree_read(None, b"x\0-1 0\n", HashAlgo::Sha1).is_none());
     }
 }

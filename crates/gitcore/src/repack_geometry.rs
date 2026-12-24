@@ -30,13 +30,18 @@ fn compute_pack_geometry_split(pack: &[&'static PackedGit], split_factor: i32) -
     if pack.is_empty() {
         return 0;
     }
-    let factor = split_factor as u32;
+    // The least weight that is allowed next to `weight`; the check for
+    // overflows refuses every product with a negative factor.
+    let least = |weight: u32| match weight {
+        0 => Some(0),
+        _ => u32::try_from(split_factor).ok()?.checked_mul(weight),
+    };
     // First, count the number of packs (in descending order of size) which
     // already form a geometric progression.
     let mut i = pack.len() - 1;
     while i > 0 {
         let prev = pack[i - 1];
-        let Some(min) = factor.checked_mul(pack_geometry_weight(prev)) else {
+        let Some(min) = least(pack_geometry_weight(prev)) else {
             die!("pack {} too large to consider in geometric progression", b(&prev.pack_name));
         };
         if pack_geometry_weight(pack[i]) < min {
@@ -63,7 +68,7 @@ fn compute_pack_geometry_split(pack: &[&'static PackedGit], split_factor: i32) -
     // the geometric progression.
     let mut total_size: u64 = pack[..split].iter().map(|p| u64::from(pack_geometry_weight(p))).sum();
     for ours in &pack[split..] {
-        let min = u32::try_from(total_size).ok().and_then(|total| factor.checked_mul(total));
+        let min = u32::try_from(total_size).ok().and_then(least);
         let Some(min) = min else { die!("pack {} too large to roll up", b(&ours.pack_name)) };
         if pack_geometry_weight(ours) >= min {
             break;

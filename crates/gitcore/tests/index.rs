@@ -357,7 +357,7 @@ fn corruption() {
     );
     // Unknown extensions: optional ones are ignored.
     let tree = data.windows(4).position(|w| w == b"TREE").unwrap();
-    for name in [b"ABCD", b"abcd", b"TREX", b"tree"] {
+    for name in [b"ABCD", b"abcd", b"TREX", b"tree", b"AB\0D", b"ab\0d"] {
         with(&|d| d[tree..tree + 4].copy_from_slice(name), &[]);
     }
     with(&|d| d[tree + 8] = b'x', &[]);

@@ -282,8 +282,10 @@ impl Context {
                     // could be marked as both a file and directory.  Add it to the
                     // queue with both spellings so that the client will know how
                     // much to invalidate/refresh.
-                    let Some(rel) = self.state.workdir_path(path) else { continue };
-                    if flags & (ITEM_IS_FILE | ITEM_IS_SYMLINK) != 0 {
+                    // C reads a byte beyond the end of the name of the top directory,
+                    // which makes this "/": everything may have changed.
+                    let rel = self.state.workdir_path(path).unwrap_or_default();
+                    if !rel.is_empty() && flags & (ITEM_IS_FILE | ITEM_IS_SYMLINK) != 0 {
                         self.add_path(batch.get_or_insert_default(), rel);
                     }
                     if flags & ITEM_IS_DIR != 0 {

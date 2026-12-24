@@ -17,6 +17,7 @@ fn upstream() -> Option<PathBuf> {
     };
     let found = candidates.into_iter().find(|p| p.join("git").is_file());
     if found.is_none() {
+        assert!(std::env::var_os("ORI_WORK").is_none(), "ORI_WORK is set, but has no upstream build");
         eprintln!("SKIPPED: no upstream git build found; set ORI_WORK");
     }
     found
@@ -676,6 +677,28 @@ fn hook() {
     }
 }
 
+/// A signal in the middle of `git worktree add`, while the lock of a reference
+/// is held: what was made is removed, and the signal ends the command at once.
+#[test]
+fn interrupted_worktree_add() {
+    use std::os::unix::process::ExitStatusExt;
+    let Some(pair) = Pair::new("worktree-signal") else { return };
+    let identity = ["-c", "user.name=A", "-c", "user.email=a@example.com"];
+    pair.upstream_git(&[&identity[..], &["commit", "-q", "--allow-empty", "-m", "one"]].concat());
+    for (signal, expected) in [("TERM", libc::SIGTERM), ("INT", libc::SIGINT), ("HUP", libc::SIGHUP)] {
+        let hook = format!("#!/bin/sh\ncase $1 in prepared) kill -{signal} $PPID;; esac\n");
+        pair.file(".git/hooks/reference-transaction", hook, 0o755);
+        for side in ["theirs", "ours"] {
+            let out = pair.command(side).args(["worktree", "add", "-q", "--detach", "wt"]).output().unwrap();
+            assert_eq!(out.status.signal(), Some(expected), "{side}: {out:?}");
+            assert_eq!(text(&out.stderr), "", "{side}: goes on after {signal}");
+            let dir = pair.root.join(side).join("dir");
+            assert!(!dir.join("wt").exists(), "{side}: {signal}");
+            assert!(!dir.join(".git/worktrees/wt").exists(), "{side}: {signal}");
+        }
+    }
+}
+
 #[test]
 fn unknown_commands() {
     let Some(pair) = Pair::new("unknown") else { return };
@@ -735,5 +758,76 @@ fn editor() {
     ] {
         pair.compare_env(&["config", "--file", "file", "--edit"], env, "");
         pair.compare_env(&with_config(&["core.editor=echo core"], &["config", "edit"]), env, "");
+    }
+}
+
+/// A directory for tests of what must differ from upstream.
+struct Alone(PathBuf);
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Alone {
+    fn new(name: &str) -> Alone {
+        let root = std::env::temp_dir().join(format!("ori-{name}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        Alone(root)
+    }
+
+    fn git(&self, args: &[&str], env: &[(&str, &str)], input: &str) -> std::process::Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_git"));
+        cmd.current_dir(&self.0).args(args).env("HOME", &self.0).env("GIT_CONFIG_NOSYSTEM", "1").env("LC_ALL", "C");
+        cmd.env("GIT_EXEC_PATH", Path::new(env!("CARGO_BIN_EXE_git")).parent().unwrap());
+        for who in ["AUTHOR", "COMMITTER"] {
+            cmd.env(format!("GIT_{who}_NAME"), "A").env(format!("GIT_{who}_EMAIL"), "a@b");
+        }
+        cmd.envs(env.iter().copied()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        child.wait_with_output().unwrap()
+    }
+
+    fn files(&self) -> BTreeMap<String, String> {
+        let mut found = BTreeMap::new();
+        files(&self.0, "", &mut found);
+        found
+    }
+}
+
+/// Upstream stops at a reference that it cannot migrate, removes the old
+/// storage, and reports success. We must not lose the others.
+#[test]
+fn migration_of_broken_references() {
+    let dir = Alone::new("migrate");
+    // Files below ".git" are not listed.
+    let git = |args: &[&str]| dir.git(&[&["--git-dir=r"], args].concat(), &[], "");
+    assert!(git(&["init", "-q", "--bare", "--ref-format=files", "r"]).status.success());
+    let tree = git(&["mktree"]).stdout;
+    let tree = std::str::from_utf8(&tree).unwrap().trim();
+    let commit = git(&["commit-tree", "-m", "x", tree]).stdout;
+    let commit = std::str::from_utf8(&commit).unwrap().trim();
+    for name in ["refs/heads/a", "refs/heads/z", "refs/tags/t"] {
+        assert!(git(&["update-ref", name, commit]).status.success());
+    }
+    std::fs::write(dir.0.join("r/refs/heads/broken"), "garbage\n").unwrap();
+    let before = dir.files();
+    let refs = git(&["for-each-ref"]);
+    assert_eq!(refs.stdout.iter().filter(|&&c| c == b'\n').count(), 3, "{refs:?}");
+    for args in
+        [&["refs", "migrate", "--ref-format=reftable", "--dry-run"][..], &["refs", "migrate", "--ref-format=reftable"]]
+    {
+        let outcome = git(args);
+        let message = "'refs/heads/broken' has neither a valid OID nor a target";
+        assert!(
+            outcome.status.code() == Some(255) && String::from_utf8_lossy(&outcome.stderr).contains(message),
+            "{outcome:?}"
+        );
+        let mut after = dir.files();
+        after.retain(|name, _| !name.contains("ref_migration."));
+        assert_eq!(before, after);
+        assert_eq!(refs, git(&["for-each-ref"]));
     }
 }

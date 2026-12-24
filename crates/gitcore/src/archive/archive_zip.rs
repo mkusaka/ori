@@ -147,7 +147,7 @@ impl Zip {
             loop {
                 let io = zstream.deflate(b"", &mut compressed, Z_FINISH);
                 if io.status != Z_OK && io.status != Z_STREAM_END {
-                    die!("deflate error ({})", io.status);
+                    die!(raw "deflate error ({})", io.status);
                 }
                 if io.produced > 0 {
                     self.write(&compressed[..io.produced]);
@@ -182,7 +182,16 @@ impl Zip {
             }
         }
         if path.len() as u64 > MAX16 {
-            return error!("path too long ({} chars, SHA1: {}): {}", path.len(), oid, b(path));
+            return error!(
+                Q_(
+                    path.len() as u64,
+                    "path too long ({} char, SHA1: {}): {}",
+                    "path too long ({} chars, SHA1: {}): {}"
+                ),
+                path.len(),
+                oid,
+                b(path)
+            );
         }
 
         let mut method = ZIP_METHOD_STORE;

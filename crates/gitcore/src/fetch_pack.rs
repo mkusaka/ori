@@ -27,7 +27,7 @@ use crate::odb::{
     ObjectInfo, WANT_TYPE,
 };
 use crate::oid_array::OidArray;
-use crate::oidset::{OidSet, khash_order};
+use crate::oidset::OidSet;
 use crate::pack_write::{index_pack_lockfile, write_promisor_file};
 use crate::pkt_line::{
     PACKET_READ_CHOMP_NEWLINE, PACKET_READ_DIE_ON_ERR_PACKET, PacketReader, packet_buf_flush, packet_buf_write,
@@ -71,7 +71,7 @@ const LARGE_FLUSH: i32 = 16384;
 macro_rules! print_verbose {
     ($args:expr, $($arg:tt)*) => {
         if $args.verbose {
-            eprintf!("{}\n", format_args!($($arg)*));
+            eprintf!("{}\n", tr!($($arg)*));
         }
     };
 }
@@ -260,7 +260,7 @@ fn send_filter(args: &mut FetchPackArgs, req_buf: &mut Vec<u8>, server_supports_
     let spec = args.filter_options.expand_spec();
     if server_supports_filter {
         if verbose {
-            eprintf!("Server supports filter\n");
+            eprintf!("{}\n", tr!("Server supports filter"));
         }
         packet_buf_write(req_buf, format_args!("filter {}", b(spec)));
         trace2::data_string("fetch", repo, "filter/effective", spec);
@@ -270,14 +270,16 @@ fn send_filter(args: &mut FetchPackArgs, req_buf: &mut Vec<u8>, server_supports_
     }
 }
 
-fn existing_oids(array: Option<&OidArray>) -> Vec<ObjectId> {
-    let oids = array.map_or(Vec::new(), |array| array.oid.clone());
-    for oid in &oids {
+/// `add_oids_to_set()`
+fn existing_oids(array: Option<&OidArray>) -> OidSet {
+    let mut set = OidSet::default();
+    for oid in array.iter().flat_map(|array| &array.oid) {
         if !the_repository().objects().has_object(oid, 0) {
             die!("the object {} does not exist", oid);
         }
+        set.insert(*oid);
     }
-    oids
+    set
 }
 
 fn is_unmatched_ref(ref_: &Ref) -> bool {
@@ -842,7 +844,7 @@ pub fn negotiate_using_fetch(
     server_options: Option<&StringList>,
     stateless_rpc: bool,
     fd: [i32; 2],
-    acked_commits: &mut Vec<ObjectId>,
+    acked_commits: &mut OidSet,
     negotiation_include_tips: Option<&OidArray>,
 ) {
     let repo = the_repository();
@@ -852,6 +854,7 @@ pub fn negotiate_using_fetch(
     let mut last_iteration = false;
     let mut negotiation_round = 0;
     let mut min_generation = GENERATION_NUMBER_INFINITY;
+    let mut common_oid = repo.hash_algo().null_oid();
 
     let mut negotiator = fetch_negotiator_init(repo);
     mark_tips(&mut *negotiator, negotiation_restrict_tips);
@@ -890,7 +893,7 @@ pub fn negotiate_using_fetch(
         // Process ACKs/NAKs
         let mut received_ready = false;
         v2::process_section_header(&mut reader, "acknowledgments");
-        while let Some(common_oid) = v2::process_ack(&mut *negotiator, &mut reader, &mut received_ready) {
+        while v2::process_ack(&mut *negotiator, &mut reader, &mut common_oid, &mut received_ready) {
             if let Some(commit) = lookup_commit(repo, &common_oid) {
                 commit.parse_or_die();
                 commit.obj().set_flags(COMMON);
@@ -898,7 +901,7 @@ pub fn negotiate_using_fetch(
             }
             in_vain = 0;
             seen_ack = true;
-            acked_commits.push(common_oid);
+            acked_commits.insert(common_oid);
         }
         if received_ready {
             die!("unexpected 'ready' from remote");

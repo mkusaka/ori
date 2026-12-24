@@ -12,6 +12,7 @@ use crate::config::repo_config;
 use crate::cstdlib::c_str;
 use crate::editor::launch_editor;
 use crate::environment::git_default_config;
+use crate::gettext::Translated;
 use crate::hash::ObjectId;
 use crate::hex::get_oid_hex;
 use crate::object::ObjectType;
@@ -95,7 +96,7 @@ fn delete_replace_refs(args: &[Vec<u8>]) -> i32 {
     let mut had_error = 0;
     for arg in args {
         let Some(oid) = repo_get_oid(r, arg) else {
-            error!("failed to resolve '{}' as a valid ref", b(arg));
+            error!(raw "failed to resolve '{}' as a valid ref", b(arg));
             had_error = 1;
             continue;
         };
@@ -109,7 +110,7 @@ fn delete_replace_refs(args: &[Vec<u8>]) -> i32 {
             had_error = 1;
             continue;
         }
-        printf!("Deleted replace ref '{}'\n", oid);
+        printf!("{}\n", tr!("Deleted replace ref '{}'", oid));
     }
     had_error
 }
@@ -389,7 +390,7 @@ pub fn cmd_replace(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo:
     disable_replace_refs();
     repo_config(Some(the_repository()), &mut |var, value, kvi| git_default_config(var, value, kvi));
     let argc = parse_options(&mut args, prefix, &options, USAGE, 0);
-    let usage = |msg: &str| -> ! { usage_msg_opt(format_args!("{msg}"), USAGE, &options) };
+    let usage = |msg: Translated| -> ! { usage_msg_opt(msg, USAGE, &options) };
     let (force, raw, format) = (force.get(), raw.get(), format.borrow());
     let mode = match cmdmode.get() {
         Mode::Unspecified if argc > 0 => Mode::Replace,
@@ -398,28 +399,28 @@ pub fn cmd_replace(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo:
     };
 
     if format.is_some() && mode != Mode::List {
-        usage("--format cannot be used when not listing");
+        usage(tr!("--format cannot be used when not listing"));
     }
     if force && matches!(mode, Mode::List | Mode::Delete) {
-        usage("-f only makes sense when writing a replacement");
+        usage(tr!("-f only makes sense when writing a replacement"));
     }
     if raw && mode != Mode::Edit {
-        usage("--raw only makes sense with --edit");
+        usage(tr!("--raw only makes sense with --edit"));
     }
     match mode {
-        Mode::Delete if argc < 1 => usage("-d needs at least one argument"),
+        Mode::Delete if argc < 1 => usage(tr!("-d needs at least one argument")),
         Mode::Delete => delete_replace_refs(&args),
-        Mode::Replace if argc != 2 => usage("bad number of arguments"),
+        Mode::Replace if argc != 2 => usage(tr!("bad number of arguments")),
         Mode::Replace => replace_object(&args[0], &args[1], force),
-        Mode::Edit if argc != 1 => usage("-e needs exactly one argument"),
+        Mode::Edit if argc != 1 => usage(tr!("-e needs exactly one argument")),
         Mode::Edit => edit_and_replace(&args[0], force, raw),
-        Mode::Graft if argc < 1 => usage("-g needs at least one argument"),
+        Mode::Graft if argc < 1 => usage(tr!("-g needs at least one argument")),
         Mode::Graft => create_graft(&args, force, false),
-        Mode::ConvertGraftFile if argc != 0 => usage("--convert-graft-file takes no argument"),
+        Mode::ConvertGraftFile if argc != 0 => usage(tr!("--convert-graft-file takes no argument")),
         Mode::ConvertGraftFile => i32::from(convert_graft_file(force) != 0),
         Mode::List | Mode::Unspecified => {
             if argc > 1 {
-                usage("only one pattern can be given with -l");
+                usage(tr!("only one pattern can be given with -l"));
             }
             list_replace_refs(args.first().map(Vec::as_slice), format.as_deref())
         }

@@ -3,6 +3,7 @@
 
 use crate::cstdlib::at;
 use crate::ctype::{isalpha, isdigit};
+use crate::gettext::{Translated, gettext};
 use crate::hex::hex2chr;
 use crate::url::{UrlScheme, is_url, url_decode, url_get_scheme, url_is_local_not_ssh};
 use std::collections::BTreeMap;
@@ -20,14 +21,6 @@ fn is_host_char(c: u8) -> bool {
 const URL_UNSAFE_CHARS: &[u8] = b" <>\"%{}|\\^`";
 /// The general and sub delimiters: only allowed delims.
 const URL_RESERVED: &[u8] = b":/?#[]@!$&'()*+,;=";
-
-const BAD_SCHEME: &str = "invalid URL scheme name or missing '://' suffix";
-const BAD_ESCAPE: &str = "invalid %XX escape sequence";
-const NO_HOST: &str = "missing host and scheme is not 'file:'";
-const FILE_PORT: &str = "a 'file:' URL may not have a port number";
-const BAD_HOST: &str = "invalid characters in host name";
-const BAD_PORT: &str = "invalid port number";
-const BAD_DOTDOT: &str = "invalid '..' path segment";
 
 /// A normalized URL and the location of its parts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -98,13 +91,13 @@ impl UrlInfo {
 /// Note that all %-escape sequences will be normalized to UPPERCASE as
 /// indicated in RFC 3986. Alphanumerics and "-._~" will always be unescaped as
 /// per RFC 3986.
-fn append_normalized_escapes(buf: &mut Vec<u8>, mut from: &[u8]) -> Result<(), &'static str> {
+fn append_normalized_escapes(buf: &mut Vec<u8>, mut from: &[u8]) -> Result<(), Translated> {
     while let Some((&c, rest)) = from.split_first() {
         let mut ch = c;
         from = rest;
         let was_esc = ch == b'%';
         if was_esc {
-            ch = hex2chr(from).ok_or(BAD_ESCAPE)?;
+            ch = hex2chr(from).ok_or_else(|| Translated(gettext(b"invalid %XX escape sequence").into()))?;
             from = &from[2..];
         }
         if ch <= 0x1f || ch >= 0x7f || URL_UNSAFE_CHARS.contains(&ch) || (was_esc && URL_RESERVED.contains(&ch)) {
@@ -141,7 +134,7 @@ fn authority_end(s: &[u8]) -> usize {
     s.iter().position(|c| b"/?#".contains(c)).unwrap_or(s.len())
 }
 
-fn url_normalize_1(src: &[u8], allow_globs: bool) -> Result<UrlInfo, &'static str> {
+fn url_normalize_1(src: &[u8], allow_globs: bool) -> Result<UrlInfo, Translated> {
     // Normalize url using the following rules:
     //
     // 1. Case-insensitive parts of url will be converted to lower case
@@ -171,7 +164,7 @@ fn url_normalize_1(src: &[u8], allow_globs: bool) -> Result<UrlInfo, &'static st
     // First character of scheme must be alphabetic
     let scheme_len = src.iter().take_while(|&&c| is_scheme_char(c)).count();
     if !isalpha(at(src, 0)) || !src[scheme_len..].starts_with(b"://") {
-        return Err(BAD_SCHEME);
+        return Err(tr!("invalid URL scheme name or missing '://' suffix"));
     }
     info.scheme_len = scheme_len;
     // Offset of the unprocessed part of the input.
@@ -201,7 +194,7 @@ fn url_normalize_1(src: &[u8], allow_globs: bool) -> Result<UrlInfo, &'static st
     if matches!(src.get(url), None | Some(b':' | b'/' | b'?' | b'#')) {
         // Missing host invalid for all URL schemes except file
         if !norm.starts_with(b"file:") {
-            return Err(NO_HOST);
+            return Err(tr!("missing host and scheme is not 'file:'"));
         }
     } else {
         info.host_off = norm.len();
@@ -213,10 +206,10 @@ fn url_normalize_1(src: &[u8], allow_globs: bool) -> Result<UrlInfo, &'static st
     };
     if colon < slash && info.host_off == 0 && colon + 1 != slash {
         // file: URLs may not have a port number
-        return Err(FILE_PORT);
+        return Err(tr!("a 'file:' URL may not have a port number"));
     }
     if !src[url..colon].iter().all(|&c| is_host_char(c) || (allow_globs && c == b'*')) {
-        return Err(BAD_HOST);
+        return Err(tr!("invalid characters in host name"));
     }
     norm.extend(src[url..colon].iter().map(u8::to_ascii_lowercase));
     url = colon;
@@ -242,7 +235,7 @@ fn url_normalize_1(src: &[u8], allow_globs: bool) -> Result<UrlInfo, &'static st
                 n.checked_mul(10)?.checked_add(u16::from(c - b'0'))
             });
             if matches!(pnum, None | Some(0)) {
-                return Err(BAD_PORT);
+                return Err(tr!("invalid port number"));
             }
             norm.push(b':');
             info.port_off = norm.len();
@@ -286,7 +279,7 @@ fn url_normalize_1(src: &[u8], allow_globs: bool) -> Result<UrlInfo, &'static st
             let mut prev_slash = norm.len() - 3;
             if prev_slash == info.path_off {
                 // invalid .. because no previous segment to remove
-                return Err(BAD_DOTDOT);
+                return Err(tr!("invalid '..' path segment"));
             }
             loop {
                 prev_slash -= 1;
@@ -322,7 +315,7 @@ fn url_normalize_1(src: &[u8], allow_globs: bool) -> Result<UrlInfo, &'static st
 }
 
 /// Normalizes `url`; on failure returns a brief reason.
-pub fn url_normalize(url: &[u8]) -> Result<UrlInfo, &'static str> {
+pub fn url_normalize(url: &[u8]) -> Result<UrlInfo, Translated> {
     url_normalize_1(url, false)
 }
 
@@ -331,12 +324,12 @@ pub fn url_normalize(url: &[u8]) -> Result<UrlInfo, &'static str> {
 ///
 /// Note that '*' is a valid path character per RFC 3986 (as a sub-delim), so
 /// glob patterns using '*' in the path are also accepted.
-pub fn url_normalize_pattern(url: &[u8]) -> Result<UrlInfo, &'static str> {
+pub fn url_normalize_pattern(url: &[u8]) -> Result<UrlInfo, Translated> {
     url_normalize_1(url, true)
 }
 
 /// Parses any URL form Git accepts, including the scp-like `host:path`.
-pub fn url_parse(url_orig: &[u8]) -> Result<UrlInfo, &'static str> {
+pub fn url_parse(url_orig: &[u8]) -> Result<UrlInfo, Translated> {
     let find = |s: &[u8], from: usize, c: u8| s[from..].iter().position(|&x| x == c).map(|i| from + i);
 
     let mut url = if is_url(url_orig) { url_decode(url_orig) } else { url_orig.to_vec() };

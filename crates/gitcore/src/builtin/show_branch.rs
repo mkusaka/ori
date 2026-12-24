@@ -232,7 +232,7 @@ fn find_digit_prefix(s: &mut &[u8]) -> i32 {
 
 fn version_cmp(mut a: &[u8], mut b: &[u8]) -> i32 {
     // Digits compare like the end of the string.
-    let next = |s: &[u8]| s.first().filter(|c| !c.is_ascii_digit()).map_or(0, |&c| i32::from(c as i8));
+    let next = |s: &[u8]| s.first().filter(|c| !c.is_ascii_digit()).map_or(0, |&c| i32::from(c as libc::c_char));
     loop {
         let (va, vb) = (find_digit_prefix(&mut a), find_digit_prefix(&mut b));
         if va != vb {
@@ -271,7 +271,15 @@ impl RefNames {
             return;
         }
         if self.0.len() >= MAX_REVS {
-            warning!("ignoring {}; cannot handle more than {} refs", b(refname), MAX_REVS);
+            warning!(
+                Q_(
+                    MAX_REVS as u64,
+                    "ignoring {}; cannot handle more than {} ref",
+                    "ignoring {}; cannot handle more than {} refs"
+                ),
+                b(refname),
+                MAX_REVS
+            );
             return;
         }
         self.0.push(refname.to_vec());
@@ -386,7 +394,10 @@ fn append_reflog(ref_name: &mut RefNames, args: &[Vec<u8>], reflog: i32, reflog_
         _ => die!("--reflog option needs one branch name"),
     };
     if reflog > MAX_REVS as i32 {
-        die!("only {} entries can be shown at one time.", MAX_REVS);
+        die!(
+            Q_(MAX_REVS as u64, "only {} entry can be shown at one time.", "only {} entries can be shown at one time."),
+            MAX_REVS
+        );
     }
     let (_, Some((mut oid, ref_))) = repo_dwim_ref(r, &av, false) else { die!("no such ref {}", b(&av)) };
 

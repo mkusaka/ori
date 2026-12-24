@@ -23,7 +23,7 @@ cd repo; git tag -d v1.0 light nosuch; git tag
 cd repo; git tag -d; git tag -d -n v1.0; git tag -d --contains HEAD v1.0; git tag -d -f v1.0; git tag -d -m x v1.0
 cd repo; git tag -d v1.0 --no-merged HEAD; git tag -v --points-at HEAD v1.0; git tag -d --merged HEAD v1.0
 cd repo; git tag -v v1.0 light nosuch blob
-cd repo; git tag -v signed 2>/dev/null
+cd repo; git tag -v signed
 cd repo; git tag -v --format='%(tag)' v1.0; git tag -v --format='%(foo)' v1.0
 cd repo; git tag -l -d; git tag -l -v x; git tag -l -a; git tag -l -f
 cd repo; git tag new; git cat-file -t new; git tag new; git tag -f new HEAD~1; git tag -f new HEAD~1; git tag -f new2

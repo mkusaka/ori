@@ -20,7 +20,7 @@ use crate::object::ObjectType;
 use crate::object_file::hash_object_file;
 use crate::object_file_convert::{convert_object_file, repo_oid_to_algop};
 use crate::oid_array::OidArray;
-use crate::oidset::OidMap;
+use crate::oidmap::OidMap;
 use crate::oidtree::OidPrefix;
 use crate::replace_object::lookup_replace_object;
 use crate::repository::{ObjectStorageFormat, Repository, leak};
@@ -856,7 +856,7 @@ impl Repository {
 pub fn compute_alternate_path(path: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
     use crate::abspath::is_directory;
     let Some(mut ref_git) = crate::abspath::realpath_gently(path) else {
-        return Err(xstrfmt!("path '{}' does not exist", b(path)));
+        return Err(xstrfmt!(_("path '{}' does not exist"), b(path)));
     };
     let repo =
         crate::setup::read_gitfile(&ref_git).or_else(|| crate::setup::read_gitfile(&xstrfmt!("{}/.git", b(&ref_git))));
@@ -871,19 +871,19 @@ pub fn compute_alternate_path(path: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
         return Err(not_local(path, &ref_git));
     }
     if access(&xstrfmt!("{}/shallow", b(&ref_git)), libc::F_OK) == 0 {
-        return Err(xstrfmt!("reference repository '{}' is shallow", b(path)));
+        return Err(xstrfmt!(_("reference repository '{}' is shallow"), b(path)));
     }
     if access(&xstrfmt!("{}/info/grafts", b(&ref_git)), libc::F_OK) == 0 {
-        return Err(xstrfmt!("reference repository '{}' is grafted", b(path)));
+        return Err(xstrfmt!(_("reference repository '{}' is grafted"), b(path)));
     }
     Ok(ref_git)
 }
 
 fn not_local(path: &[u8], ref_git: &[u8]) -> Vec<u8> {
     if crate::setup::get_common_dir(ref_git).1 {
-        return xstrfmt!("reference repository '{}' as a linked checkout is not supported yet.", b(path));
+        return xstrfmt!(_("reference repository '{}' as a linked checkout is not supported yet."), b(path));
     }
-    xstrfmt!("reference repository '{}' is not a local repository.", b(path))
+    xstrfmt!(_("reference repository '{}' is not a local repository."), b(path))
 }
 
 /// A path that is adjusted when the current directory changes.

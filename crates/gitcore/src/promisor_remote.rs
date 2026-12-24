@@ -339,7 +339,7 @@ fn remote_config(repo: &'static Repository, name: &[u8], field: &[u8]) -> Option
     let value = repo.config().get_last(&key)?.value.clone();
     if value.is_none() {
         config_error_nonbool(&key);
-        git_die_config(repo, &key, None);
+        git_die_config(repo, &key);
     }
     value
 }
@@ -549,7 +549,7 @@ fn configure_auto_promisor_remote(
     reuse: bool,
 ) {
     if !reuse {
-        eprintf!("Auto-creating promisor remote '{}' for URL '{}'\n", b(name), b(url));
+        eprintf!(_("Auto-creating promisor remote '{}' for URL '{}'\n"), b(name), b(url));
         set_remote_config(repo, name, "url", url);
     }
     // NB: when reusing, this promotes an existing non-promisor remote
@@ -682,7 +682,7 @@ fn store_one_field(
         return false;
     }
     eprintf!(
-        "Storing new {} from server for remote '{}'.\n    '{}' -> '{}'\n",
+        _("Storing new {} from server for remote '{}'.\n    '{}' -> '{}'\n"),
         field_name,
         b(remote_name),
         b(current.unwrap_or_default()),

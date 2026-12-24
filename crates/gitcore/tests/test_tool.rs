@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 use std::io::Write as _;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -15,6 +15,7 @@ fn upstream() -> Option<PathBuf> {
     };
     let found = candidates.into_iter().find(|p| p.join("t/helper/test-tool").is_file());
     if found.is_none() {
+        assert!(std::env::var_os("ORI_WORK").is_none(), "ORI_WORK is set, but has no upstream build");
         eprintln!("SKIPPED: no upstream test-tool found; set ORI_WORK");
     }
     found
@@ -52,7 +53,9 @@ impl Pair {
         let ours = ours.expect("cargo builds the examples along with the tests");
         for (side, tool) in [("theirs", upstream.join("t/helper/test-tool")), ("ours", ours)] {
             std::fs::create_dir_all(root.join(side).join("bin")).unwrap();
-            symlink(tool, root.join(side).join("bin/test-tool")).unwrap();
+            // No symbolic link: on Linux a program finds its installation behind that.
+            let link = root.join(side).join("bin/test-tool");
+            std::fs::hard_link(&tool, &link).or_else(|_| std::fs::copy(&tool, &link).map(drop)).unwrap();
         }
         Some(Pair { root, unordered: false, upstream })
     }
@@ -140,14 +143,13 @@ fn show(o: &Outcome) -> String {
     format!("code {:?}\nstdout:\n{}\nstderr:\n{}\ntrace:\n{}", o.code, o.out, o.err, o.trace)
 }
 
-/// `BUG: file:line: msg`. This port always finds out where it is installed, which
-/// upstream only does when built with RUNTIME_PREFIX.
+/// `BUG: file:line: msg`
 fn scrub_location(s: &str) -> String {
     let line = |l: &str| match l.strip_prefix("BUG: ").and_then(|r| r.split_once(": ")) {
         Some((_, msg)) => format!("BUG: _LOC_: {msg}\n"),
         None => format!("{l}\n"),
     };
-    s.lines().filter(|l| !l.starts_with("trace: resolved executable ")).map(line).collect()
+    s.lines().map(line).collect()
 }
 
 /// Replaces digit runs that follow `key`.

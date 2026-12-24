@@ -10,6 +10,7 @@
 //! more than look at entries take one handle at a time with [`IndexState::ce`].
 
 mod disk;
+mod order;
 
 pub use crate::cache_entry::*;
 pub use disk::{
@@ -17,6 +18,7 @@ pub use disk::{
     set_alternate_index_output,
 };
 
+use self::order::{cache_name_stage_compare, name_stage_search};
 use crate::advice::Advice;
 use crate::alloc::TreeRef;
 use crate::cache_tree::CacheTree;
@@ -55,7 +57,7 @@ use crate::submodule_config::submodule_from_path;
 use crate::symlinks::has_symlink_leading_path;
 use crate::trace2;
 use crate::tree::{ReadTree, parse_tree_indirect, read_tree};
-use crate::usage::{b, errno};
+use crate::usage::{b, errno, io_strerror};
 use crate::utf8::{is_hfs_dotgit, is_hfs_dotgitmodules};
 use crate::wrapper::{Stat, lstat};
 use std::cell::{Cell, Ref, RefCell};
@@ -323,7 +325,7 @@ pub fn ce_mode_from_stat(repo: &Repository, ce: Option<&CacheEntry>, mode: u32) 
 
 /// `cmp_cache_name_compare()`
 pub fn cmp_cache_name_compare(a: &CacheEntry, b: &CacheEntry) -> Ordering {
-    a.name().cmp(b.name()).then_with(|| a.stage().cmp(&b.stage()))
+    cache_name_stage_compare(a.name(), a.stage(), b.name(), b.stage())
 }
 
 /// `set_object_name_for_intent_to_add_entry()`
@@ -788,7 +790,7 @@ impl IndexState {
     pub(crate) fn name_stage_pos(&self, name: &[u8], stage: u32, expand_sparse: bool) -> Result<usize, usize> {
         {
             let cache = self.cache.borrow();
-            let found = cache.binary_search_by(|ce| ce.name().cmp(name).then_with(|| ce.stage().cmp(&stage)));
+            let found = name_stage_search(cache.len(), |i| (cache[i].name(), cache[i].stage()), name, stage);
             let Err(first) = found else { return found };
             // If we are in a sparse-index _and_ the entry before the insertion
             // position is a sparse-directory entry that is an ancestor of
@@ -962,7 +964,7 @@ impl IndexState {
     /// `remove_file_from_index_with_flags()`
     pub fn remove_file_with_flags(&self, path: &[u8], flags: u32) {
         if flags & (ADD_CACHE_VERBOSE | ADD_CACHE_PRETEND) != 0 {
-            printf!("remove '{}'\n", b(path));
+            printf!(_("remove '{}'\n"), b(path));
         }
         if flags & ADD_CACHE_PRETEND == 0 {
             self.remove_file(path);
@@ -1411,7 +1413,7 @@ impl IndexState {
 
         // SAFETY: isatty only inspects the descriptor.
         let mut progress = (flags & REFRESH_PROGRESS != 0 && unsafe { libc::isatty(2) } != 0)
-            .then(|| start_delayed_progress(the_repository(), "Refresh index", self.nr() as u64));
+            .then(|| start_delayed_progress(the_repository(), tr!("Refresh index"), self.nr() as u64));
 
         crate::trace::performance_enter();
         // Use the multi-threaded preload_index() to refresh most of the cache

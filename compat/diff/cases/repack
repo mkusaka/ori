@@ -39,6 +39,8 @@ git repack -a --cruft
 git repack -g 2 -a
 git repack -g 1
 git repack --geometric=0 -d
+git repack --geometric=-1 -d
+git repack --geometric=-3 -d
 git repack --filter-to=x -ad
 git repack --filter=blob:none -ad
 git repack --filter=blob:none
@@ -55,7 +57,7 @@ git repack -a --drop-filtered --filter=blob:limit=10 -b
 git -C partial.git repack -ad
 git -C partial.git repack -d -g 2
 git -C partial.git cat-file --batch-all-objects --batch-check --unordered >/dev/null; git -C partial.git repack -a --drop-filtered --filter=blob:limit=10 --dry-run
-git -C p2.git -c pack.threads=1 repack -a --drop-filtered --filter=blob:limit=100 --dry-run | sort
+git -C p2.git -c pack.threads=1 repack -a --drop-filtered --filter=blob:limit=100 --dry-run
 git -C many.git config extensions.partialClone origin; git -C many.git config core.repositoryformatversion 1; git -C many.git repack -a --drop-filtered --filter=blob:limit=100 --dry-run
 git -C many.git repack -d -g 2
 git -C many.git repack -d -g 2 --write-midx

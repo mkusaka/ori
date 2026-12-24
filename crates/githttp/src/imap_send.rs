@@ -7,12 +7,13 @@
 //!
 //! It is derived from isync/mbsync, a mailbox synchronizer.
 //!
-//! This is what upstream builds with libcurl and without OpenSSL, as it does on
-//! macOS: libcurl talks to servers, and the code of this module only to the
-//! command `imap.tunnel`, without TLS and SASL.
+//! libcurl talks to servers, and the code of this module only to the command
+//! `imap.tunnel`. With OpenSSL, which upstream does not use on macOS, this code can
+//! do both (`--no-curl`), and knows TLS and SASL.
 
 use crate::curl::*;
 use crate::http::{Buffer, RequestBody, http_trace_curl_no_data, setup_curl_trace};
+use crate::openssl::{self, Ssl};
 use curl_sys::*;
 use gitcore::config::{config_error_nonbool, git_config_bool, git_config_int, git_config_string, repo_config};
 use gitcore::credential::Credential;
@@ -24,7 +25,7 @@ use gitcore::repository::the_repository;
 use gitcore::run_command::{ChildProcess, finish_command, start_command};
 use gitcore::setup::setup_git_directory_gently;
 use gitcore::stdio::{puts, stdout};
-use gitcore::usage::{b, errno, strerror};
+use gitcore::usage::{b, errno, set_c_format, strerror};
 use gitcore::wrapper::{close, getenv, write_in_full, xread};
 use gitcore::{addf, advise, die, eprintf, error, error_errno, printf, strbuf, warning, xstrfmt};
 use std::cell::{Cell, RefCell};
@@ -84,7 +85,41 @@ const CAP_LIST: [&[u8]; 9] = [
     b"AUTH=XOAUTH2",
 ];
 const NOLOGIN: u32 = 1 << 0;
+const STARTTLS: u32 = 1 << 4;
 const AUTH_PLAIN: u32 = 1 << 5;
+
+/// The mechanisms for `AUTHENTICATE`, in the order of their capabilities.
+#[derive(Clone, Copy)]
+enum AuthMethod {
+    Plain,
+    CramMd5,
+    OauthBearer,
+    Xoauth2,
+}
+
+const AUTH_METHODS: [(&str, AuthMethod); 4] = [
+    ("PLAIN", AuthMethod::Plain),
+    ("CRAM-MD5", AuthMethod::CramMd5),
+    ("OAUTHBEARER", AuthMethod::OauthBearer),
+    ("XOAUTH2", AuthMethod::Xoauth2),
+];
+
+impl AuthMethod {
+    /// The answer to a request of the server
+    fn response(self, prompt: &[u8], user: &[u8], pass: &[u8]) -> Vec<u8> {
+        match self {
+            // RFC4616: "\0user\0pass"
+            AuthMethod::Plain => openssl::base64(&[b"\0", user, b"\0", pass].concat()),
+            AuthMethod::CramMd5 => openssl::cram(prompt, user, pass),
+            // RFC5801 and RFC7628: the gs2 header, then pairs of keys and values
+            AuthMethod::OauthBearer => {
+                openssl::base64(&[b"n,a=", user, b",\x01auth=Bearer ", pass, b"\x01\x01"].concat())
+            }
+            // https://developers.google.com/workspace/gmail/imap/xoauth2-protocol#initial_client_response
+            AuthMethod::Xoauth2 => openssl::base64(&[b"user=", user, b"\x01auth=Bearer ", pass, b"\x01\x01"].concat()),
+        }
+    }
+}
 
 const RESP_OK: i32 = 0;
 const RESP_NO: i32 = 1;
@@ -148,6 +183,8 @@ struct ImapCmd {
     tag: i32,
     /// A literal that the server has not asked for yet.
     data: Option<Vec<u8>>,
+    /// Answers requests to continue the command.
+    cont: Option<AuthMethod>,
 }
 
 /// `struct imap_store`, `struct imap` and the parts of it
@@ -155,7 +192,9 @@ struct Imap<'a> {
     cfg: &'a ImapServerConf,
     /// currently open mailbox
     name: Vec<u8>,
-    tunnel: ChildProcess,
+    tunnel: Option<ChildProcess>,
+    user: Vec<u8>,
+    pass: Vec<u8>,
 
     // CAPABILITY results
     caps: u32,
@@ -168,6 +207,7 @@ struct Imap<'a> {
 
     /// To read from and to write to; -1 after an error.
     fd: [i32; 2],
+    ssl: Option<Ssl>,
     bytes: usize,
     offset: usize,
     buf: [u8; 1024],
@@ -175,21 +215,41 @@ struct Imap<'a> {
 
 impl Imap<'_> {
     fn socket_failed(&mut self, func: &str, ret: isize) {
-        if ret < 0 {
-            perror(func);
-        } else {
-            eprintf!("{}: unexpected EOF\n", func);
+        match &self.ssl {
+            Some(ssl) => ssl.perror(ret),
+            None if ret < 0 => perror(func),
+            None => eprintf!("{}: unexpected EOF\n", func),
         }
         self.fd.iter().for_each(|&fd| _ = close(fd));
         self.fd = [-1; 2];
     }
 
     fn socket_write(&mut self, buf: &[u8]) -> bool {
-        let written = write_in_full(self.fd[1], buf);
+        let n = match &mut self.ssl {
+            Some(ssl) => ssl.write(buf),
+            None if write_in_full(self.fd[1], buf) => return true,
+            None => -1,
+        };
+        let written = n == buf.len() as isize;
         if !written {
-            self.socket_failed("write", -1);
+            self.socket_failed("write", n);
         }
         written
+    }
+
+    fn socket_read(&mut self) -> isize {
+        let buf = &mut self.buf[self.bytes..];
+        match &mut self.ssl {
+            Some(ssl) => ssl.read(buf),
+            None => xread(self.fd[0], buf),
+        }
+    }
+
+    /// `ssl_socket_connect()`
+    fn start_tls(&mut self, use_tls_only: bool) -> bool {
+        let (host, verify) = (self.cfg.host(), self.cfg.ssl_verify);
+        self.ssl = Ssl::new(self.fd, host, verify, use_tls_only);
+        self.ssl.as_mut().is_some_and(|ssl| ssl.connect(host, verify))
     }
 
     /// simple line buffering
@@ -205,7 +265,7 @@ impl Imap<'_> {
                     self.bytes -= start;
                     start = 0;
                 }
-                let n = xread(self.fd[0], &mut self.buf[self.bytes..]);
+                let n = self.socket_read();
                 if n <= 0 {
                     self.socket_failed("read", n);
                     return None;
@@ -229,9 +289,9 @@ impl Imap<'_> {
     }
 
     /// `data` is a literal at the end of the command.
-    fn issue_imap_cmd(&mut self, cmd: Vec<u8>, data: Option<Vec<u8>>) -> Option<i32> {
+    fn issue_imap_cmd(&mut self, cmd: Vec<u8>, data: Option<Vec<u8>>, cont: Option<AuthMethod>) -> Option<i32> {
         self.nexttag += 1;
-        let mut cmd = ImapCmd { cmd, tag: self.nexttag, data };
+        let mut cmd = ImapCmd { cmd, tag: self.nexttag, data, cont };
         // Upstream waits forever if the connection is gone.
         while self.literal_pending && self.fd[0] != -1 {
             self.get_cmd_result(None);
@@ -268,21 +328,23 @@ impl Imap<'_> {
             } else {
                 self.literal_pending = true;
             }
+        } else if cont.is_some() {
+            self.literal_pending = true;
         }
         let tag = cmd.tag;
         self.in_progress.push(cmd);
         Some(tag)
     }
 
-    fn exec_data(&mut self, cmd: Vec<u8>, data: Option<Vec<u8>>) -> i32 {
-        match self.issue_imap_cmd(cmd, data) {
+    fn exec_cb(&mut self, cmd: Vec<u8>, data: Option<Vec<u8>>, cont: Option<AuthMethod>) -> i32 {
+        match self.issue_imap_cmd(cmd, data, cont) {
             Some(tag) => self.get_cmd_result(Some(tag)),
             None => RESP_BAD,
         }
     }
 
     fn exec(&mut self, cmd: Vec<u8>) -> i32 {
-        self.exec_data(cmd, None)
+        self.exec_cb(cmd, None, None)
     }
 
     fn parse_capability(&mut self, mut cmd: Option<&[u8]>) {
@@ -367,14 +429,30 @@ impl Imap<'_> {
                 Some(b'+') => {
                     // This can happen only with the last command underway, as
                     // it enforces a round-trip.
-                    let Some(data) = self.in_progress.last_mut().and_then(|cmd| cmd.data.take()) else {
+                    let last = self.in_progress.last_mut();
+                    let (data, cont) = last.map_or((None, None), |last| (last.data.take(), last.cont));
+                    if let Some(data) = data {
+                        if !self.socket_write(&data) {
+                            return RESP_BAD;
+                        }
+                    } else if let Some(method) = cont {
+                        let response = method.response(cmd.unwrap_or_default(), &self.user, &self.pass);
+                        if !self.socket_write(&response) {
+                            let (name, _) = AUTH_METHODS[method as usize];
+                            set_c_format(format_args!("IMAP error: sending {name} response failed"));
+                            error!("IMAP error: sending {} response failed", name);
+                            return RESP_BAD;
+                        }
+                    } else {
                         eprintf!("IMAP error: unexpected command continuation request\n");
                         return RESP_BAD;
-                    };
-                    if !self.socket_write(&data) || !self.socket_write(b"\r\n") {
+                    }
+                    if !self.socket_write(b"\r\n") {
                         return RESP_BAD;
                     }
-                    self.literal_pending = false;
+                    if cont.is_none() {
+                        self.literal_pending = false;
+                    }
                     if tcmd.is_none() {
                         return RESP_OK;
                     }
@@ -389,7 +467,7 @@ impl Imap<'_> {
                         return RESP_BAD;
                     };
                     let done = self.in_progress.remove(i);
-                    if done.data.is_some() {
+                    if done.data.is_some() || done.cont.is_some() {
                         self.literal_pending = false;
                     }
                     let arg = next_arg(&mut cmd).unwrap_or_default();
@@ -417,10 +495,15 @@ impl Imap<'_> {
     fn close(mut self) {
         if self.fd[0] != -1 {
             self.exec(b"LOGOUT".to_vec());
+            if let Some(ssl) = self.ssl.take() {
+                ssl.shutdown();
+            }
             // The connection may have been closed after an error.
             self.fd.into_iter().filter(|&fd| fd != -1).for_each(|fd| _ = close(fd));
         }
-        finish_command(&mut self.tunnel);
+        if let Some(tunnel) = &mut self.tunnel {
+            finish_command(tunnel);
+        }
     }
 
     /// Returns whether we are logged in.
@@ -449,38 +532,53 @@ impl Imap<'_> {
             return true;
         }
 
+        if openssl::AVAILABLE && !self.cfg.use_ssl && self.caps & STARTTLS != 0 {
+            // capabilities may have changed, so get the new capabilities
+            if self.exec(b"STARTTLS".to_vec()) != RESP_OK
+                || !self.start_tls(true)
+                || self.exec(b"CAPABILITY".to_vec()) != RESP_OK
+            {
+                return false;
+            }
+        }
+
         self.cfg.info(b"Logging in...\n");
-        let (user, pass) = server_fill_credential(self.cfg, cred);
+        (self.user, self.pass) = server_fill_credential(self.cfg, cred);
         if let Some(auth_method) = &self.cfg.auth_method {
-            let Some(cap) =
-                [&b"PLAIN"[..], b"CRAM-MD5", b"OAUTHBEARER", b"XOAUTH2"].iter().position(|m| m == auth_method)
-            else {
+            let Some(&(name, method)) = AUTH_METHODS.iter().find(|(name, _)| name.as_bytes() == auth_method) else {
                 eprintf!("unknown authentication mechanism: {}\n", b(auth_method));
                 return false;
             };
-            if self.caps & (AUTH_PLAIN << cap) == 0 {
+            if self.caps & (AUTH_PLAIN << method as u32) == 0 {
                 eprintf!(
                     "You specified {} as authentication method, but {} doesn't support it.\n",
-                    b(auth_method),
+                    name,
                     b(self.cfg.host())
                 );
-            } else {
+                return false;
+            }
+            if !openssl::AVAILABLE {
                 eprintf!(
                     "If you want to use {} authentication mechanism, \
                      you have to build git-imap-send with OpenSSL library.",
-                    b(auth_method)
+                    name
                 );
+                return false;
             }
-            return false;
+            if self.exec_cb(xstrfmt!("AUTHENTICATE {}", name), None, Some(method)) != RESP_OK {
+                eprintf!("IMAP error: AUTHENTICATE {} failed\n", name);
+                return false;
+            }
+            return true;
         }
         if self.caps & NOLOGIN != 0 {
-            eprintf!("skipping account {}@{}, server forbids LOGIN\n", b(&user), b(self.cfg.host()));
+            eprintf!("skipping account {}@{}, server forbids LOGIN\n", b(&self.user), b(self.cfg.host()));
             return false;
         }
-        if self.cfg.verbosity > -2 {
+        if self.ssl.is_none() && self.cfg.verbosity > -2 {
             eprintf!("*** IMAP Warning *** Password is being sent in the clear\n");
         }
-        if self.exec(xstrfmt!("LOGIN \"{}\" \"{}\"", b(&user), b(&pass))) != RESP_OK {
+        if self.exec(xstrfmt!("LOGIN \"{}\" \"{}\"", b(&self.user), b(&self.pass))) != RESP_OK {
             eprintf!("IMAP error: LOGIN failed\n");
             return false;
         }
@@ -492,7 +590,7 @@ impl Imap<'_> {
         lf_to_crlf(&mut msg);
         let draft = if self.cfg.draft { "(\\Draft) " } else { "" };
         let cmd = xstrfmt!("APPEND \"{}\" {}", b(&self.name), draft);
-        let ret = self.exec_data(cmd, Some(msg));
+        let ret = self.exec_cb(cmd, Some(msg), None);
         self.caps = self.rcaps;
         ret == RESP_OK
     }
@@ -516,20 +614,14 @@ fn server_fill_credential(srvc: &ImapServerConf, cred: &mut Credential) -> (Vec<
 
 fn imap_open_store<'a>(srvc: &'a ImapServerConf, folder: &[u8]) -> Option<Imap<'a>> {
     let mut cred = Credential::default();
-    let command = srvc.tunnel.as_deref().unwrap_or_default();
-    srvc.info(&xstrfmt!("Starting tunnel '{}'... ", b(command)));
-    let mut tunnel = ChildProcess::new();
-    tunnel.arg(command);
-    tunnel.use_shell = true;
-    (tunnel.in_, tunnel.out) = (-1, -1);
-    if start_command(&mut tunnel) != 0 {
-        die!("cannot start proxy {}", b(command));
-    }
     let mut ctx = Imap {
         cfg: srvc,
         name: folder.to_vec(),
-        fd: [tunnel.out, tunnel.in_],
-        tunnel,
+        fd: [-1; 2],
+        ssl: None,
+        tunnel: None,
+        user: Vec::new(),
+        pass: Vec::new(),
         caps: 0,
         rcaps: 0,
         nexttag: 0,
@@ -539,7 +631,34 @@ fn imap_open_store<'a>(srvc: &'a ImapServerConf, folder: &[u8]) -> Option<Imap<'
         offset: 0,
         buf: [0; 1024],
     };
-    srvc.info(b"OK\n");
+    if let Some(command) = &srvc.tunnel {
+        srvc.info(&xstrfmt!("Starting tunnel '{}'... ", b(command)));
+        let mut tunnel = ChildProcess::new();
+        tunnel.arg(command);
+        tunnel.use_shell = true;
+        (tunnel.in_, tunnel.out) = (-1, -1);
+        if start_command(&mut tunnel) != 0 {
+            die!(raw "cannot start proxy {}", b(command));
+        }
+        ctx.fd = [tunnel.out, tunnel.in_];
+        ctx.tunnel = Some(tunnel);
+        srvc.info(b"OK\n");
+    } else {
+        let Some(s) = openssl::connect(srvc.host(), srvc.port, |msg| srvc.info(msg)) else {
+            ctx.close();
+            return None;
+        };
+        // SAFETY: only duplicates a descriptor.
+        ctx.fd = [s, unsafe { libc::dup(s) }];
+        if srvc.use_ssl && !ctx.start_tls(false) {
+            // The end of the connection for reading is already closed when the
+            // server gets the LOGOUT.
+            close(s);
+            ctx.close();
+            return None;
+        }
+        srvc.info(b"OK\n");
+    }
 
     let logged_in = ctx.login(&mut cred);
     if cred.username.is_some() {
@@ -910,7 +1029,8 @@ pub fn cmd_main(mut argv: Vec<Vec<u8>>) -> i32 {
         usage_with_options(&USAGE, &options);
     }
     (server.verbosity, server.list_folders, server.draft) = (verbosity.get(), list_folders.get(), draft.get());
-    if !use_curl.get() {
+    if !use_curl.get() && !openssl::AVAILABLE {
+        use_curl.set(true);
         warning!("--no-curl not supported in this build");
     }
 
@@ -930,7 +1050,11 @@ pub fn cmd_main(mut argv: Vec<Vec<u8>>) -> i32 {
     }
 
     if server.list_folders {
-        return if server.tunnel.is_some() { list_imap_folders(&server) } else { curl_list_imap_folders(&server) };
+        return if server.tunnel.is_some() || !use_curl.get() {
+            list_imap_folders(&server)
+        } else {
+            curl_list_imap_folders(&server)
+        };
     }
     if server.folder.is_none() {
         error!("no IMAP folder specified");
@@ -958,7 +1082,7 @@ pub fn cmd_main(mut argv: Vec<Vec<u8>>) -> i32 {
     }
 
     // write it to the imap server
-    if server.tunnel.is_some() {
+    if server.tunnel.is_some() || !use_curl.get() {
         append_msgs_to_imap(&server, &all_msgs, total)
     } else {
         curl_append_msgs_to_imap(&server, &all_msgs, total)

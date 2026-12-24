@@ -1,0 +1,113 @@
+# The index of a pack
+~/each pack.git/objects/pack/*.idx 'git -C pack.git rev-list --objects --all | wc -l' -- '\377' 0 4 7 8 100 1031 1032 1100 -1 -33 -65
+~/each pack.git/objects/pack/*.idx 'git -C pack.git cat-file --batch-all-objects --batch-check' -- cut 0 7 8 1031 1032 1100 -1 -20 -32 -64
+~/each pack.git/objects/pack/*.idx 'git verify-pack pack.git/objects/pack/*.idx' -- '\377' 0 7 8 1100 -1 -33 -65
+~/each pack.git/objects/pack/*.idx 'git show-index <pack.git/objects/pack/*.idx | tail -1' -- cut 0 4 8 100 1031 1032 1040 1100 -200 -100 -65
+~/each pack.git/objects/pack/*.idx 'git -C pack.git fsck' -- '\377' 100 1100 -1 -33 -65 -100
+chmod 0 pack.git/objects/pack/*.idx; git -C pack.git log -1; git -C pack.git fsck; git -C pack.git count-objects -v; chmod -R u+rwX .
+chmod 0 pack.git/objects/pack/*.pack; git -C pack.git log -1; git -C pack.git repack -ad; git -C pack.git multi-pack-index write; chmod -R u+rwX .
+rm pack.git/objects/pack/*.idx; mkdir $(echo pack.git/objects/pack/*.pack | sed s/pack$/idx/); git -C pack.git log -1; git -C pack.git fsck
+# The pack
+~/each pack.git/objects/pack/*.pack 'git -C pack.git fsck' -- '\377' 0 4 7 8 11 12 13 40 200 -1 -33
+~/each pack.git/objects/pack/*.pack 'git -C pack.git cat-file --batch-all-objects --batch >/dev/null' -- '\377' 0 7 11 12 14 40 200 -1
+~/each pack.git/objects/pack/*.pack 'git -C pack.git rev-list --objects --all | wc -l' -- cut 0 11 12 31 100 500 -1 -20
+~/each pack.git/objects/pack/*.pack 'git -C pack.git pack-objects --all --stdout </dev/null >/dev/null' -- '\377' 12 14 40 200 400
+~/each pack.git/objects/pack/*.pack 'git -C pack.git repack -adf; ls pack.git/objects/pack | wc -l' -- '\377' 12 40 200
+~/each pack.git/objects/pack/*.pack 'git index-pack -o x.idx pack.git/objects/pack/*.pack; ls x.*; rm -f x.*' -- '\377' 0 7 11 12 40 200 -1
+~/each pack.git/objects/pack/*.pack 'git index-pack -o x.idx pack.git/objects/pack/*.pack; ls x.*; rm -f x.*' -- cut 0 11 12 100 500 -1 -20
+known:~/up -C pack.git repack -q -adf --depth=0; o=$(~/up verify-pack -v pack.git/objects/pack/*.idx | grep $(~/up rev-parse HEAD~2:numbers) | awk '{ print $5 }'); chmod u+w pack.git/objects/pack/*; ~/poke pack.git/objects/pack/*.pack $((o + 20)) '\377\377'; git -C pack.git log --stat --format=%h
+known:~/up -C pack.git repack -q -adf --depth=0; o=$(~/up verify-pack -v pack.git/objects/pack/*.idx | grep $(~/up rev-parse HEAD~2:numbers) | awk '{ print $5 }'); chmod u+w pack.git/objects/pack/*; ~/poke pack.git/objects/pack/*.pack $((o + 20)) '\377\377'; cp -R .git/objects/?? pack.git/objects; git -C pack.git log --stat --format=%h
+# Reverse indexes, bitmaps and mtimes
+~/each pack.git/objects/pack/*.rev 'git -C pack.git cat-file --batch-all-objects "--batch-check=%(objectname) %(objectsize:disk)"' -- '\377' 0 7 8 11 -1 -33
+known:~/each pack.git/objects/pack/*.rev 'git -C pack.git cat-file --batch-all-objects "--batch-check=%(objectname) %(objectsize:disk)"' -- '\377' 12 15
+~/each pack.git/objects/pack/*.rev 'git -C pack.git cat-file --batch-all-objects "--batch-check=%(objectname) %(objectsize:disk)"' -- cut 0 11 12 51 -1 -4
+~/each pack.git/objects/pack/*.rev 'git -C pack.git fsck' -- '\377' 0 7 11 15 -1 -33
+~/each pack.git/objects/pack/*.bitmap 'git -C pack.git rev-list --use-bitmap-index --count --objects --all' -- '\377' 0 5 7 8 11 12 -1
+~/each pack.git/objects/pack/*.bitmap 'git -C pack.git rev-list --use-bitmap-index --count --objects --all' -- cut 0 11 12 31 32 52 60 -1 -40 -100
+~/each pack.git/objects/pack/*.bitmap 'git -C pack.git fsck' -- '\377' 0 20 -1
+~/each cruft.git/objects/pack/*.mtimes 'git -C cruft.git repack -q --cruft --cruft-expiration=never -d; ls cruft.git/objects/pack | wc -l' -- '\377' 0 7 11
+~/each cruft.git/objects/pack/*.mtimes 'git -C cruft.git prune --expire=now -n' -- cut 0 11 12 -1
+chmod 0 pack.git/objects/pack/*.rev; git -C pack.git cat-file --batch-all-objects "--batch-check=%(objectsize:disk)"; chmod 0 pack.git/objects/pack/*.bitmap; git -C pack.git rev-list --use-bitmap-index --count --all; chmod -R u+rwX .
+rm -f cruft.git/objects/pack/*.mtimes; git -C cruft.git repack -q --cruft -d; git -C cruft.git fsck
+# The multi-pack-index
+~/each midx.git/objects/pack/multi-pack-index 'git -C midx.git rev-list --objects --all | wc -l' -- '\377' 0 4 5 6 7 8 11 12 16 20 24 30 36 48 -1
+~/each midx.git/objects/pack/multi-pack-index 'git -C midx.git multi-pack-index verify' -- '\377' 0 4 5 6 11 12 20 30 100 200 -1 -33 -100
+~/each midx.git/objects/pack/multi-pack-index 'git -C midx.git multi-pack-index verify' -- cut 0 11 12 31 32 64 100 500 -1 -100
+~/each midx.git/objects/pack/multi-pack-index 'git -C midx.git cat-file --batch-all-objects --batch-check | tail -1' -- cut 0 11 32 100 500 -1 -100
+~/each midx.git/objects/pack/multi-pack-index 'git -C midx.git multi-pack-index write' -- '\377' 0 4 6 11 20 -1
+for c in expire 'repack --batch-size=0' 'repack --batch-size=1k' verify 'write --bitmap'; do perl -0777 -i -pe 'substr($_, unpack("Q>", substr($_, index($_, "OOFF") + 4, 8)), 4) = "\0\0\0\x63"' midx.git/objects/pack/multi-pack-index; git -C midx.git multi-pack-index $c; echo $?; done; ls midx.git/objects/pack | wc -l
+for i in midx.git/objects/pack/*.pack; do rm $i; git -C midx.git multi-pack-index verify; git -C midx.git fsck; break; done
+chmod 0 midx.git/objects/pack/multi-pack-index; git -C midx.git log -1; git -C midx.git multi-pack-index verify; git -C midx.git multi-pack-index write; chmod -R u+rwX .
+~/each midx.git/objects/pack/multi-pack-index-*.bitmap 'git -C midx.git rev-list --use-bitmap-index --count --objects --all' -- '\377' 0 5 11 12
+known:~/each midx.git/objects/pack/multi-pack-index-*.bitmap 'git -C midx.git rev-list --use-bitmap-index --count --objects --all' -- '\377' 7
+chmod 0 midx.git/objects/pack/multi-pack-index-*.bitmap; git -C midx.git rev-list --use-bitmap-index --count --all; chmod -R u+rwX .
+cd chain.git/objects/pack/multi-pack-index.d; echo junk >>multi-pack-index-chain; git log -1; git multi-pack-index verify; git multi-pack-index write --incremental
+cd chain.git/objects/pack/multi-pack-index.d; ~/cut multi-pack-index-chain 30; git log -1; git multi-pack-index verify; git rev-list --use-bitmap-index --count --all
+cd chain.git/objects/pack/multi-pack-index.d; rm multi-pack-index-$(head -1 multi-pack-index-chain).midx; git log -1; git multi-pack-index verify; git multi-pack-index compact
+cd chain.git/objects/pack/multi-pack-index.d; rm multi-pack-index-$(tail -1 multi-pack-index-chain).midx; git log -1; git multi-pack-index verify; git multi-pack-index write --incremental
+cd chain.git/objects/pack/multi-pack-index.d; ~/poke multi-pack-index-$(head -1 multi-pack-index-chain).bitmap 0 X; git rev-list --use-bitmap-index --count --all
+cd chain.git/objects/pack/multi-pack-index.d; sort multi-pack-index-chain -r >x; cat x >multi-pack-index-chain; git log -1; git multi-pack-index verify
+# Commit graphs
+cd graph.git/objects/info/commit-graphs; chmod u+w *; ~/poke graph-$(head -1 commit-graph-chain).graph -1 x; rm graph-$(tail -1 commit-graph-chain).graph; git commit-graph verify; echo $?; git log --oneline -3
+cd graph.git/objects/info/commit-graphs; rm graph-$(tail -1 commit-graph-chain).graph; git commit-graph verify; echo $?; git commit-graph write --reachable --split
+cd graph.git/objects/info/commit-graphs; rm graph-$(head -1 commit-graph-chain).graph; git commit-graph verify; echo $?; git log --oneline -3; git commit-graph write --reachable --split
+cd graph.git/objects/info/commit-graphs; sort -r commit-graph-chain >x; cat x >commit-graph-chain; git commit-graph verify; git log --oneline -3
+cd graph.git/objects/info/commit-graphs; ~/cut commit-graph-chain -5; git commit-graph verify; git log --oneline -3
+cd graph.git/objects/info/commit-graphs; chmod 0 commit-graph-chain; git commit-graph verify; git log --oneline -3; chmod -R u+rwX .
+git commit-graph write --reachable; chmod u+w .git/objects/info/commit-graph; ~/each .git/objects/info/commit-graph 'git commit-graph verify; git log --oneline -1' -- '\377' 0 4 5 6 7 8 12 20 30 80 1108 1150 1300 -1 -33
+git commit-graph write --reachable; chmod u+w .git/objects/info/commit-graph; ~/each .git/objects/info/commit-graph 'git commit-graph verify; git log --oneline -1' -- cut 0 7 8 60 100 1000 1200 -1 -40
+git commit-graph write --reachable; chmod 0 .git/objects/info/commit-graph; git commit-graph verify; git log --oneline -1; git commit-graph write --reachable; chmod -R u+rwX .
+# Loose objects
+o=$(~/up rev-parse HEAD | sed 's,^..,.git/objects/&/,'); chmod u+w $o; ~/each $o 'git log -1; git cat-file -t HEAD; git cat-file -s HEAD; git fsck' -- '\377' 0 1 2 5 20 -1 -4
+o=$(~/up rev-parse HEAD | sed 's,^..,.git/objects/&/,'); chmod u+w $o; ~/each $o 'git log -1; git cat-file -t HEAD; git cat-file -s HEAD; git fsck' -- cut 0 1 2 10 20 -1 -4
+o=$(~/up rev-parse HEAD:numbers | sed 's,^..,.git/objects/&/,'); chmod 0 $o; git cat-file blob HEAD:numbers; git cat-file -e HEAD:numbers; git fsck; git pack-objects --all --stdout </dev/null >/dev/null; git repack -ad; chmod -R u+rwX .; rm -f .git/objects/pack/tmp_*
+o=$(~/up rev-parse HEAD:numbers | sed 's,^..,.git/objects/&/,'); rm -f $o; mkdir $o; git cat-file blob HEAD:numbers; git cat-file -e HEAD:numbers; git fsck; git hash-object -w numbers; git repack -ad
+o=$(~/up rev-parse HEAD:numbers | sed 's,^..,.git/objects/&/,'); chmod u+w $o; perl -MCompress::Zlib -e 'print compress("blob 99999999999999999999\0x")' >$o; git cat-file -s HEAD:numbers
+o=$(~/up rev-parse HEAD:numbers | sed 's,^..,.git/objects/&/,'); chmod u+w $o; perl -MCompress::Zlib -e 'print compress("blob 18446744073709551616\0x")' >$o; git cat-file -s HEAD:numbers
+o=$(~/up rev-parse HEAD:numbers | sed 's,^..,.git/objects/&/,'); chmod u+w $o; for h in 'blob 01' 'blob ' 'blob' 'bl ob 1' 'blob 1x' 'junk 1' ' 1' 'blob 5' 'blob 0'; do perl -MCompress::Zlib -e 'print compress("$ARGV[0]\0x")' "$h" >$o; echo "== $h"; git cat-file -t HEAD:numbers; git cat-file -s HEAD:numbers; git cat-file blob HEAD:numbers; git fsck; done
+# Alternates
+printf '%s\n' nope ../../pack.git/objects '#x' '"a\' >.git/objects/info/alternates; git count-objects -v; git fsck
+chmod 0 .git/objects/info; git count-objects -v; git log --oneline -1; chmod -R u+rwX .
+mkdir .git/objects/info/alternates; git count-objects -v; git log --oneline -1
+mkdir -p t/objects/info; echo /nope >t/objects/info/alternates; chmod 0 t/objects/info/alternates; git clone -q -s --bare --template=$PWD/t . new.git; echo $?; ls new.git; chmod -R u+rwX .
+mkdir -p t/objects/info; printf '%s\n' /nope $PWD/.git/objects >t/objects/info/alternates; git clone -q -s --bare --template=$PWD/t . new.git; echo $?; cat new.git/objects/info/alternates
+# References in files
+git pack-refs --all; ~/each .git/packed-refs 'git for-each-ref; git update-ref refs/heads/new HEAD; git update-ref -d refs/heads/new; git refs verify' -- 'x' 0 2 20 60 100 -1
+git pack-refs --all; ~/each .git/packed-refs 'git for-each-ref; git update-ref -d refs/heads/side; git rev-parse side; git refs verify' -- cut 0 1 30 90 -1 -20
+git pack-refs --all; chmod 0 .git/packed-refs; git for-each-ref; git rev-parse side; git update-ref -d refs/heads/side; git pack-refs --all; git refs verify; chmod -R u+rwX .
+git pack-refs --all; rm .git/packed-refs; mkdir .git/packed-refs; git for-each-ref; git update-ref refs/heads/x $(~/up hash-object -t commit /dev/null); git pack-refs --all
+for v in '' x 'ref:' 'ref: ' 'ref: nope' 'ref: refs/heads/side' 'ref: refs/heads/main' 0123; do printf "$v" >.git/refs/heads/side; echo "== $v"; git rev-parse --verify side; git for-each-ref; git update-ref refs/heads/side HEAD; echo $?; git update-ref -d refs/heads/side; echo $?; git refs verify; git pack-refs --all; echo $?; done
+chmod 0 .git/refs/heads/side; git rev-parse --verify side; git for-each-ref; git update-ref refs/heads/side HEAD; git pack-refs --all; git refs verify; chmod -R u+rwX .
+chmod 0 .git/refs/heads; git for-each-ref; git update-ref refs/heads/side HEAD; git branch new; git pack-refs --all; chmod -R u+rwX .
+chmod a-w .git/refs/heads; git update-ref refs/heads/new HEAD; git update-ref -d refs/heads/side; git update-ref refs/heads/a/b HEAD; git pack-refs --all; git branch -m side other; chmod -R u+rwX .
+mkdir .git/refs/heads/side.lock; git update-ref refs/heads/side HEAD; git update-ref -d refs/heads/side; git pack-refs --all; echo $?
+: >.git/packed-refs.lock; git update-ref -d refs/heads/side; git pack-refs --all; echo $?; git for-each-ref
+: >.git/packed-refs.new; git pack-refs --all; echo $?; git for-each-ref; ls .git/packed-refs*
+chmod 0 .git/logs/refs/heads/side; git update-ref -m x refs/heads/side HEAD; git reflog show side; git branch -m side other; git for-each-ref; git reflog expire --expire=now --all; chmod -R u+rwX .
+~/each .git/logs/refs/heads/main 'git reflog show main; git rev-parse main@{2}; git reflog expire --expire=now main; git fsck' -- x 0 41 60 90 130 -1
+~/each .git/logs/refs/heads/main 'git reflog show main; git rev-parse main@{2}; git rev-parse main@{1.hour.ago}' -- cut 0 10 41 90 150 -1
+known:printf garbage >.git/refs/heads/b; git refs migrate --ref-format=reftable 2>&1 | grep -q .; ~/up for-each-ref; rm -rf .git/ref_migration.*
+# Reftables
+cd table.git/reftable; ~/each "$(ls *.ref | tail -1)" 'git for-each-ref; git rev-parse --verify main; git update-ref refs/heads/n main; git update-ref -d refs/heads/n' -- '\377' 0 4 5 24 28 -1 -5 -40
+cd table.git/reftable; ~/each "$(ls *.ref | tail -1)" 'git for-each-ref; git rev-parse --verify main' -- cut 0 10 24 60 100 -1 -68
+cd table.git/reftable; echo junk >>tables.list; git for-each-ref; git update-ref refs/heads/n main; git pack-refs
+cd table.git/reftable; chmod 0 *.ref; git for-each-ref; git update-ref refs/heads/n main; git pack-refs; chmod -R u+rwX .
+cd table.git/reftable; chmod 0 tables.list; git for-each-ref; git update-ref refs/heads/n main; git pack-refs; chmod -R u+rwX .
+cd table.git/reftable; rm *.ref; git for-each-ref; git update-ref refs/heads/n main; git pack-refs
+cd table.git/reftable; : >tables.list.lock; git for-each-ref; git update-ref refs/heads/n main; git pack-refs; echo $?
+cd table.git/reftable; chmod a-w .; git for-each-ref; git update-ref refs/heads/n main; git pack-refs; echo $?; chmod -R u+rwX .
+# Directories that cannot be written
+chmod a-w .git/objects .git/objects/*; echo new | git hash-object -w --stdin; git repack -ad; git pack-objects .git/objects/pack/pack --all </dev/null; git commit-graph write --reachable; git index-pack --stdin <pack.git/objects/pack/*.pack; git unpack-objects <pack.git/objects/pack/*.pack; chmod -R u+rwX .
+chmod a-w pack.git/objects/pack; git -C pack.git multi-pack-index write; git -C pack.git repack -ad 2>&1 | sed 's/[0-9A-Za-z]\{6\}: Perm/X: Perm/'; git -C pack.git prune-packed; git -C pack.git update-server-info; chmod -R u+rwX .
+: >midx.git/objects/pack/multi-pack-index.lock; git -C midx.git multi-pack-index write; git -C midx.git multi-pack-index expire; git -C midx.git repack -ad; echo $?
+mkdir -p .git/objects/info; : >.git/objects/info/commit-graph.lock; git commit-graph write --reachable; echo $?
+: >.git/gc.pid.lock; git gc; echo $?; rm .git/gc.pid.lock; echo '99999999 elsewhere' >.git/gc.pid; git gc; echo $?; echo junk >.git/gc.log; git gc --auto; git -c gc.auto=1 gc --auto; echo $?
+# NUL bytes and garbage behind names: C strings end at the former
+for x in x ' x' '\t' '\r' ' '; do echo "== $x"; for i in objects revs reuse; do case $i in objects) set -- ;; revs) set -- --revs ;; reuse) set -- --stdin-packs ;; esac; printf "%s$x\n" $(~/up rev-parse HEAD) $(basename pack.git/objects/pack/*.pack) | git -C pack.git pack-objects "$@" --stdout | git show-index 2>&1 | tail -1; echo $?; printf "%s$x\n" $(~/up rev-parse HEAD) | git pack-objects "$@" --stdout | wc -c; done; done
+for x in x ' x' '\t' '\r' ' '; do echo "== $x"; printf "%s$x\n" $(~/up rev-parse HEAD) | git commit-graph write --stdin-commits; echo $?; printf "%s$x\n" $(cd midx.git/objects/pack; ls *.idx) | git -C midx.git multi-pack-index write --stdin-packs; echo $?; printf "%s$x\n" $(cd midx.git/objects/pack; ls *.pack | head -2) | git -C midx.git pack-objects --stdin-packs --stdout | wc -c; printf "%s$x\n" $(cd midx.git/objects/pack; ls *.pack) | git -C midx.git pack-objects --cruft --cruft-expiration=never a; rm -f .git/objects/info/commit-graph; done
+for x in '\0' '\0x' x ' x' '\t' '\r' ' '; do echo "== $x"; printf "%s$x\n" $(~/up rev-parse HEAD) >.git/refs/heads/side; git rev-parse side; git for-each-ref; git refs verify; printf "ref: refs/heads/main$x\n" >.git/refs/heads/side; git rev-parse side; git symbolic-ref refs/heads/side; git refs verify; printf "ref: refs/heads/main$x\n" >.git/HEAD; git rev-parse HEAD; git symbolic-ref HEAD; done
+git pack-refs --all; cp .git/packed-refs ../home/good; for x in '\0' '\0x' x ' x' '\t' '\r' ' '; do echo "== $x"; { cat ../home/good; printf "%s refs/heads/zz$x\n" $(~/up rev-parse HEAD); } >.git/packed-refs; git for-each-ref; git rev-parse --verify refs/heads/zz; git refs verify; { cat ../home/good; printf "%s refs/tags/w\n^%s$x\n" $(~/up rev-parse v1) $(~/up rev-parse HEAD~2); } >.git/packed-refs; git for-each-ref; git show-ref -d; git refs verify; done
+for x in '\0' '\0x' x ' x' '\t' '\r' ' '; do echo "== $x"; o=$(~/up rev-parse HEAD); printf "create refs/heads/n$x %s\n" $o | git update-ref --stdin; echo $?; printf "create refs/heads/n %s$x\n" $o | git update-ref --stdin; echo $?; printf "delete refs/heads/n$x\n" | git update-ref --stdin; echo $?; printf "option no-deref$x\n" | git update-ref --stdin; echo $?; printf "start$x\nabort$x\n" | git update-ref --stdin; echo $?; git update-ref -d refs/heads/n; done
+for x in x ' x' '\t' '\r' ' '; do echo "== $x"; cp -R graph.git g.git; cp -R chain.git c.git; f=g.git/objects/info/commit-graphs/commit-graph-chain; sed "s/\$/@/" $f | tr -d '\n' | tr @ '\n' >y; while read l; do printf "%s$x\n" $l; done <y >$f; git -C g.git commit-graph verify; git -C g.git log --oneline -1; f=c.git/objects/pack/multi-pack-index.d/multi-pack-index-chain; cp $f y; while read l; do printf "%s$x\n" $l; done <y >$f; git -C c.git multi-pack-index verify; git -C c.git rev-list --count --all; rm -rf g.git c.git y; done
+for x in '\0' '\0x' x ' x' '\t' '\r' ' '; do echo "== $x"; printf "$PWD/pack.git/objects$x\n" >.git/objects/info/alternates; git count-objects -v; printf "../../pack.git/objects$x\n" >.git/objects/info/alternates; git count-objects -v; GIT_ALTERNATE_OBJECT_DIRECTORIES=$(printf "\"pack.git/objects$x\"") git count-objects -v; done
+for x in '\0' '\0x' x '\t' '\r' ' '; do echo "== $x"; cp .git/logs/HEAD ../home/good; { printf "%s %s A <a@b> 1112911993 -0700$x\tm\n" $(~/up rev-parse HEAD~1 HEAD); printf "%s %s A <a@b> 1112911993 -0700\tm$x\n" $(~/up rev-parse HEAD~1 HEAD); printf "%s %s$x A <a@b> 1112911993 -0700\tm\n" $(~/up rev-parse HEAD~1 HEAD); } >>.git/logs/HEAD; git reflog; git rev-parse HEAD@{1}; git reflog expire --expire=now HEAD; git fsck; cat ../home/good >.git/logs/HEAD; done

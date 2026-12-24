@@ -359,10 +359,10 @@ fn set_string(dest: &OptBytes, key: &[u8], value: Option<&[u8]>) -> i32 {
 
 impl Remote {
     fn handle_config(&self, key: &[u8], subkey: &[u8], value: Option<&[u8]>) -> i32 {
-        let set_first = |dest: &OptBytes, what: &str| {
+        let set_first = |dest: &OptBytes, more: fn() -> i32| {
             let Some(value) = value else { return config_error_nonbool(key) };
             if dest.borrow().is_some() {
-                error!("more than one {} given, using the first", what);
+                more();
             } else {
                 *dest.borrow_mut() = Some(value.to_vec());
             }
@@ -373,8 +373,12 @@ impl Remote {
             b"skipdefaultupdate" | b"skipfetchall" => self.skip_default_update.set(git_config_bool(key, value)),
             b"prune" => self.prune.set(Some(git_config_bool(key, value))),
             b"prunetags" => self.prune_tags.set(Some(git_config_bool(key, value))),
-            b"receivepack" => return set_first(&self.receivepack, "receivepack"),
-            b"uploadpack" => return set_first(&self.uploadpack, "uploadpack"),
+            b"receivepack" => {
+                return set_first(&self.receivepack, || error!("more than one receivepack given, using the first"));
+            }
+            b"uploadpack" => {
+                return set_first(&self.uploadpack, || error!("more than one uploadpack given, using the first"));
+            }
             b"tagopt" => match value {
                 None => warning!("missing value for '{}'", b(key)),
                 Some(b"--no-tags") => self.fetch_tags.set(-1),
@@ -479,6 +483,7 @@ impl Remote {
         let mut buf = Vec::new();
         while strbuf::getline(&mut buf, &mut f) {
             strbuf::rtrim(&mut buf);
+            let buf = strbuf::until_nul(&buf);
             if let Some(v) = buf.strip_prefix(b"URL:") {
                 repo.remote_state.add_url_alias(self, skip_spaces(v));
             } else if let Some(v) = buf.strip_prefix(b"Push:") {
@@ -500,13 +505,14 @@ impl Remote {
         }
         self.configured_in_repo.set(true);
         self.origin.set(RemoteOrigin::Branches);
+        let buf = strbuf::until_nul(&buf);
 
         // The branches file would have URL and optionally #branch specified. The
         // default (or specified) branch is fetched and stored in the local
         // branch matching the remote name.
         let (url, frag) = match buf.iter().position(|c| *c == b'#') {
             Some(at) => (&buf[..at], buf[at + 1..].to_vec()),
-            None => (&buf[..], repo_default_branch_name(repo, false)),
+            None => (buf, repo_default_branch_name(repo, false)),
         };
         repo.remote_state.add_url_alias(self, url);
         self.fetch.borrow_mut().append(&xstrfmt!("refs/heads/{}:refs/heads/{}", b(&frag), b(self.name)));
@@ -530,11 +536,12 @@ impl Remote {
             if info.passwd_off == 0 {
                 continue;
             }
-            let (head, tail) = (&info.url[..info.passwd_off], &info.url[info.passwd_off + info.passwd_len..]);
+            let tail = &info.url[info.passwd_off + info.passwd_len..];
+            let redacted = [&info.url[..info.passwd_off], b"<redacted>", tail].concat();
             if warn_not_die {
-                warning!("URL '{}<redacted>{}' uses plaintext credentials", b(head), b(tail));
+                warning!("URL '{}' uses plaintext credentials", b(&redacted));
             } else {
-                die!("URL '{}<redacted>{}' uses plaintext credentials", b(head), b(tail));
+                die!("URL '{}' uses plaintext credentials", b(&redacted));
             }
         }
     }

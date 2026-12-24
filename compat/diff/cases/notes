@@ -4,7 +4,7 @@ git notes show c1; echo "=$?"; git notes show a b; echo "=$?"; git notes show no
 git notes get-ref; git notes --ref x get-ref; git notes --ref notes/x get-ref; git notes --ref refs/notes/x get-ref; git notes --ref refs/heads/x get-ref; GIT_NOTES_REF=refs/heads/main git notes get-ref; git -c core.notesRef=refs/notes/z get-ref; git -c core.notesRef=refs/notes/z notes get-ref; git notes get-ref x; echo "=$?"
 git -c core.notesRef=refs/heads/main notes list; echo "=$?"; GIT_NOTES_REF=main git notes add -m x; echo "=$?"; git -c core.notesRef notes list; echo "=$?"; GIT_NOTES_REF=refs/heads/main git notes show; echo "=$?"
 git notes nothere; echo "=$?"; git notes -h; echo "=$?"; git notes add -h; git notes append -h; git notes edit -h; git notes copy -h; git notes merge -h; git notes prune -h; git notes remove -h; git notes list -h; git notes show -h; git notes get-ref -h
-git notes --ref nothere list; echo "=$?"; git notes --ref many list | tail -5; git notes --ref oddmany list | head -3; git notes --ref oddfew list; GIT_NOTES_REF=refs/notes/a^ git notes list; echo "=$?"
+git notes --ref nothere list; echo "=$?"; git notes --ref many list | tail -5; git notes --ref oddmany list >../l; head -3 ../l; git notes --ref oddfew list; GIT_NOTES_REF=refs/notes/a^ git notes list; echo "=$?"
 git notes --ref blob list; echo "=$?"
 # add
 git notes add -m one c1; git notes add -m two -m three c2; echo "=$?"; git notes add -m again c1; echo "=$?"; git notes add -f -m again c1; git notes add -f -m '' c1
@@ -36,9 +36,9 @@ git notes remove; git notes remove; echo "=$?"; git notes remove c4 c1; echo "=$
 printf 'c5\nc4  \n' | git notes remove --stdin; echo "=$?"; printf 'c5\n' | git notes remove --stdin --ignore-missing c3; printf 'nothere\n' | git notes remove --stdin
 # directories, and entries that are not notes
 git notes --ref many add -m x c1; git notes --ref many remove c5; git notes --ref many append -m x "$(head -1 ../most)"
-git notes --ref many remove --stdin <../most 2>/dev/null
+git notes --ref many remove --stdin <../most
 git notes --ref oddmany add -m x c1; git notes --ref oddmany add -m x c3; git notes --ref oddfew add -m x c1; git notes --ref oddfew add -m x c2; git notes --ref oddfew remove c5
-git notes --ref oddmany remove --stdin <../most 2>/dev/null; git notes --ref oddfew copy --stdin <../many
+git notes --ref oddmany remove --stdin <../most; git notes --ref oddfew copy --stdin <../many
 # prune
 git notes prune; git notes --ref many prune -n | head -20; git notes --ref many prune -v | tail -20; git notes prune x
 git notes --ref oddmany prune; git notes --ref oddfew prune -v -n
@@ -68,7 +68,7 @@ git notes --ref a merge; echo "=$?"; git notes --ref a merge b c; echo "=$?"; gi
 git notes --ref many merge -s ours oddmany; git notes --ref oddmany merge -v -v -v -s theirs oddfew
 echo '* binary' >.git/info/attributes; git notes --ref a merge b
 mkdir .git/NOTES_MERGE_WORKTREE; git notes --ref a merge b; echo "=$?"; git notes --ref c merge a
-GIT_TRACE=1 GIT_TRACE_BARE=1 git notes --ref a merge b 2>&1 | grep -v 'exec\|built-in\|run_command'
+GIT_TRACE=1 GIT_TRACE_BARE=1 git notes --ref a merge b
 git -c merge.default=union notes --ref a merge b; echo "=$?"; git -c merge.conflictStyle=diff3 notes --ref a merge b
 # SHA-256
 cd ../sha256; git notes; git notes add -m x c1; git notes append -m y c2; git notes copy c2 c3; git notes remove c2; git notes list c1; git notes --ref many remove c3; git notes --ref many prune -v | tail -3

@@ -1,0 +1,20 @@
+{
+ "cd repo; git for-each-ref --format='%(committername:mailmap) %(creator)' refs/heads GIT_DEFAULT_HASH=sha1 GIT_DEFAULT_REF_FORMAT=files": {
+  "differs": [
+   "stdout"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "Mapped Committer C O Mitter <committer@example.com> 1112912173 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912113 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912173 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912173 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912113 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912173 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912113 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912173 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912113 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912113 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912113 -0700\n",
+  "stderr": ""
+ },
+ "cd repo; git for-each-ref --format='%(committername:mailmap) %(creator)' refs/heads GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable": {
+  "differs": [
+   "stdout"
+  ],
+  "upstream status": 0,
+  "status": 0,
+  "stdout": "Mapped Committer C O Mitter <committer@example.com> 1112912173 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912113 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912173 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912173 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912113 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912173 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912113 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912173 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912113 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912113 -0700\nMapped Committer C O Mitter <committer@example.com> 1112912113 -0700\n",
+  "stderr": ""
+ }
+}

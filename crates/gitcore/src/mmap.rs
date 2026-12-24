@@ -1,7 +1,9 @@
 //! Memory-mapped files; `xmmap()` and `munmap()` of upstream's wrapper.c.
 
-use crate::usage::{b, errno};
+use crate::parse::git_env_ulong;
+use crate::usage::errno;
 use std::ops::Deref;
+use std::sync::OnceLock;
 
 /// A read-only private mapping. As in C, the file must not be truncated while it
 /// is mapped; Git never modifies the files it maps in place.
@@ -15,10 +17,31 @@ unsafe impl Send for Mmap {}
 // SAFETY: as above.
 unsafe impl Sync for Mmap {}
 
+fn mmap_limit_check(length: usize) {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| match git_env_ulong("GIT_MMAP_LIMIT", 0) {
+        0 => u64::MAX,
+        limit => limit,
+    });
+    if length as u64 > limit {
+        die!("attempting to mmap {} over limit {}", length, limit);
+    }
+}
+
+/// How to raise the limit where it can be raised; continues an error message.
+pub fn mmap_os_err() -> &'static str {
+    if errno() == libc::ENOMEM && cfg!(target_os = "linux") {
+        ", check sys.vm.max_map_count and/or RLIMIT_DATA"
+    } else {
+        ""
+    }
+}
+
 impl Mmap {
     /// `xmmap_gently()`: maps `len` bytes from `offset`, which must be a
     /// multiple of the page size. Fails with errno set.
     pub fn map(fd: i32, offset: i64, len: usize) -> Option<Mmap> {
+        mmap_limit_check(len);
         if len == 0 {
             return Some(Mmap { data: std::ptr::null(), len });
         }
@@ -30,13 +53,7 @@ impl Mmap {
     /// `xmmap()`: dies on failure.
     pub fn map_or_die(fd: i32, offset: i64, len: usize) -> Mmap {
         Mmap::map(fd, offset, len).unwrap_or_else(|| {
-            // Upstream suggests how to raise the limit where it can be raised.
-            let hint = if errno() == libc::ENOMEM && cfg!(target_os = "linux") {
-                ", check sys.vm.max_map_count and/or RLIMIT_DATA"
-            } else {
-                ""
-            };
-            die_errno!("mmap failed{}", b(hint.as_bytes()));
+            die_errno!("mmap failed{}", mmap_os_err());
         })
     }
 }

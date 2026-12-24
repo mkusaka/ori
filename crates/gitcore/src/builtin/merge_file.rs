@@ -40,6 +40,10 @@ fn write_result(buf: &[u8], filename: &[u8], prefix: Option<&[u8]>, to_stdout: b
     if to_stdout {
         let mut out = stdout();
         out.write(buf);
+        if out.error() {
+            drop(out);
+            return error_errno!("Could not write to {}", b(filename));
+        }
         if !out.flush() {
             drop(out);
             return error_errno!("Could not close {}", b(filename));

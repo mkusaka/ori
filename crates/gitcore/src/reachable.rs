@@ -3,7 +3,8 @@
 
 use crate::alloc::{CommitRef, ObjectRef};
 use crate::blob::lookup_blob;
-use crate::hex::get_oid_hex;
+use crate::cstdlib::c_str;
+use crate::hex::{get_oid_hex, parse_oid_hex};
 use crate::list_objects::{ShowObjects, traverse_commit_list};
 use crate::object::ObjectType;
 use crate::odb::source_packed::KEPT_PACK_IN_CORE;
@@ -63,7 +64,8 @@ fn add_one_file(path: &[u8], revs: &mut RevInfo) {
         }
         return;
     }
-    let name = buf.trim_ascii();
+    strbuf::trim(&mut buf);
+    let name = c_str(&buf);
     if let Some(oid) = get_oid_hex(name, r.hash_algo()) {
         let object = r.parse_object_or_die(&oid, Some(name));
         revs.add_pending_object(Some(object), b"");
@@ -107,8 +109,9 @@ fn run_one_gc_recent_objects_hook(r: &'static Repository, set: &mut OidSet, args
     let mut out = Stream::from_fd(cmd.out);
     let mut buf = Vec::new();
     while strbuf::getline(&mut buf, &mut out) {
-        let Some(oid) = get_oid_hex(&buf, r.hash_algo()) else {
-            ret = error!("invalid extra cruft tip: '{}'", b(&buf));
+        let line = c_str(&buf);
+        let Some((oid, [])) = parse_oid_hex(line, r.hash_algo()) else {
+            ret = error!("invalid extra cruft tip: '{}'", b(line));
             break;
         };
         set.insert(oid);
@@ -217,7 +220,7 @@ pub fn mark_reachable_objects(
         });
     } else {
         if !revs.prepare_walk() {
-            die!("revision walk setup failed");
+            die!(raw "revision walk setup failed");
         }
         traverse_commit_list(revs, &mut cp);
     }
@@ -228,7 +231,7 @@ pub fn mark_reachable_objects(
             die!("unable to mark recent objects");
         }
         if !revs.prepare_walk() {
-            die!("revision walk setup failed");
+            die!(raw "revision walk setup failed");
         }
         traverse_commit_list(revs, &mut cp);
     }

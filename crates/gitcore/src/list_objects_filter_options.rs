@@ -67,15 +67,14 @@ pub struct ListObjectsFilterOptions {
 
 const RESERVED_NON_WS: &[u8] = b"~`!@#$^&*()[]{}\\;'\",<>?";
 
-/// `*c <= ' '` of a char, which is signed for all supported C compilers but
-/// those on ARM Linux.
+/// `*c <= ' '` of a char, which is signed except on ARM Linux
 fn is_reserved(c: u8) -> bool {
-    c as i8 <= b' ' as i8 || RESERVED_NON_WS.contains(&c)
+    c as libc::c_char <= b' ' as libc::c_char || RESERVED_NON_WS.contains(&c)
 }
 
 fn has_reserved_character(sub_spec: &[u8]) -> Result<(), Vec<u8>> {
     match sub_spec.iter().find(|&&c| is_reserved(c)) {
-        Some(c) => Err(xstrfmt!("must escape char in sub-filter-spec: '{}'", b(&[*c]))),
+        Some(c) => Err(xstrfmt!(_("must escape char in sub-filter-spec: '{}'"), b(&[*c]))),
         None => Ok(()),
     }
 }
@@ -86,14 +85,14 @@ fn parse_combine_subfilter(subspec: &[u8]) -> Result<ListObjectsFilterOptions, V
     has_reserved_character(subspec)?;
     sub.gently_parse(&decoded)?;
     if sub.choice == ListObjectsFilterChoice::Auto {
-        return Err(b"an 'auto' filter cannot be combined".to_vec());
+        return Err(tr!("an 'auto' filter cannot be combined").0);
     }
     Ok(sub)
 }
 
 fn parse_combine_filter(arg: &[u8]) -> Result<ListObjectsFilterChoice, Vec<u8>> {
     if arg.is_empty() {
-        return Err(b"expected something after combine:".to_vec());
+        return Err(tr!("expected something after combine:").0);
     }
     let subs = arg.split(|&c| c == b'+').filter(|sub| !sub.is_empty());
     Ok(ListObjectsFilterChoice::Combine(subs.map(parse_combine_subfilter).collect::<Result<_, _>>()?))
@@ -104,7 +103,7 @@ impl ListObjectsFilterOptions {
         use ListObjectsFilterChoice::*;
         if arg == b"auto" {
             if !self.allow_auto_filter {
-                return Err(b"'auto' filter not supported by this command".to_vec());
+                return Err(tr!("'auto' filter not supported by this command").0);
             }
             return Ok(Auto);
         }
@@ -116,21 +115,21 @@ impl ListObjectsFilterOptions {
                 return Ok(BlobLimit(limit));
             }
         } else if let Some(v0) = arg.strip_prefix(b"tree:") {
-            return git_parse_ulong(v0).map(TreeDepth).ok_or_else(|| b"expected 'tree:<depth>'".to_vec());
+            return git_parse_ulong(v0).map(TreeDepth).ok_or_else(|| tr!("expected 'tree:<depth>'").0);
         } else if let Some(v0) = arg.strip_prefix(b"sparse:oid=") {
             return Ok(SparseOid(v0.to_vec()));
         } else if arg.starts_with(b"sparse:path=") {
-            return Err(b"sparse:path filters support has been dropped".to_vec());
+            return Err(tr!("sparse:path filters support has been dropped").0);
         } else if let Some(v0) = arg.strip_prefix(b"object:type=") {
             return crate::object::ObjectType::from_name(v0)
                 .map(ObjectType)
-                .ok_or_else(|| xstrfmt!("'{}' for 'object:type=<type>' is not a valid object type", b(v0)));
+                .ok_or_else(|| xstrfmt!(_("'{}' for 'object:type=<type>' is not a valid object type"), b(v0)));
         } else if let Some(v0) = arg.strip_prefix(b"combine:") {
             return parse_combine_filter(v0);
         }
         // Please update _git_fetch() in git-completion.bash when you add new
         // filters
-        Err(xstrfmt!("invalid filter-spec '{}'", b(arg)))
+        Err(xstrfmt!(_("invalid filter-spec '{}'"), b(arg)))
     }
 
     /// `gently_parse_list_objects_filter()`: parses the value of the argument to

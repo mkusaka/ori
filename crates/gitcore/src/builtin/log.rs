@@ -474,14 +474,12 @@ pub fn cmd_whatchanged(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _: Opt
     if !cfg.i_still_use_this {
         you_still_use_that(
             "git whatchanged",
-            Some(
-                "\n\
+            Some(tr!("\n\
                  hint: You can replace 'git whatchanged <opts>' with:\n\
                  hint:\tgit log <opts> --raw --no-merges\n\
                  hint: Or make an alias:\n\
                  hint:\tgit config set --global alias.whatchanged 'log --raw --no-merges'\n\
-                 \n",
-            ),
+                 \n")),
         );
     }
 

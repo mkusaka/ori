@@ -14,6 +14,7 @@ use crate::config::{
     CONFIG_NOTHING_SET, ConfigSet, ValuePattern, git_config_bool, git_global_config, repo_config, repo_config_set,
     repo_config_set_multivar_in_file_gently,
 };
+use crate::cstdlib::strtoumax;
 use crate::date::{parse_expiry_date, time_now};
 use crate::dir::read_dir;
 use crate::environment::git_default_config;
@@ -39,13 +40,13 @@ use crate::rerere::rerere_gc_needed;
 use crate::run_command::{ChildProcess, finish_command, run_command, start_command};
 use crate::setup::daemonize;
 use crate::stdio::{Stream, atexit, exit};
-use crate::strbuf::read_file;
+use crate::strbuf::{self, read_file, until_nul};
 use crate::string_list::StringList;
 use crate::tempfile::{Tempfile, register_tempfile};
 use crate::trace2;
-use crate::usage::{b, die_message_fmt, errno, set_errno, strerror};
+use crate::usage::{b, errno, set_errno, strerror};
 use crate::worktree::should_prune_worktree;
-use crate::wrapper::{fstat, gethostname, stat, unlink, unlink_or_warn, write_in_full};
+use crate::wrapper::{fopen_read, fstat, gethostname, stat, unlink, unlink_or_warn, write_in_full};
 use schedule::{maintenance_start, maintenance_stop};
 use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
@@ -71,7 +72,7 @@ fn process_log_file() {
             // this in gc.log along with any existing
             // messages.
             let saved_errno = errno();
-            eprintf!("Failed to fstat {}: {}", b(log_lock.path()), strerror(saved_errno));
+            eprintf!(_("Failed to fstat {}: {}"), b(log_lock.path()), strerror(saved_errno));
             log_lock.commit();
             set_errno(saved_errno);
         }
@@ -288,13 +289,12 @@ fn rerere_gc_condition(r: &'static Repository, _cfg: &GcConfig) -> bool {
     }
 }
 
-/// Reads a process id and a host name.
+/// `fscanf(fp, "%ju %256s", ...)`: reads a process id and a host name.
 fn scan_pidfile(contents: &[u8]) -> Option<(u64, Vec<u8>)> {
-    let contents = std::str::from_utf8(contents.trim_ascii_start()).ok()?;
-    let digits = contents.bytes().take_while(u8::is_ascii_digit).count();
-    let pid = contents[..digits].parse().ok()?;
-    let host = contents[digits..].split_ascii_whitespace().next()?;
-    Some((pid, host.as_bytes().to_vec()))
+    let (pid, len) = strtoumax(contents);
+    let is_space = |c: &u8| matches!(c, b' ' | b'\t'..=b'\r');
+    let host = contents[len..].split(is_space).find(|word| !word.is_empty())?;
+    (len != 0).then(|| (pid, until_nul(&host[..host.len().min(256)]).to_vec()))
 }
 
 /// Returns the host name and process that are running the gc if it is locked.
@@ -317,8 +317,9 @@ fn lock_repo_for_gc(r: &'static Repository, pidfile: &mut Option<Tempfile>, forc
         // problem. --force can be used in manual gc
         // after the user verifies that no gc is
         // running.
-        if stat(&pidfile_path).is_some_and(|st| time_now() - st.st_mtime <= 12 * 3600)
-            && read_file(&mut contents, &pidfile_path) >= 0
+        if let Some(fp) = fopen_read(&pidfile_path)
+            && fstat(fp.fd()).is_some_and(|st| time_now() - st.st_mtime <= 12 * 3600)
+            && strbuf::read(&mut contents, fp.fd(), 0) >= 0
             && let Some((pid, locking_host)) = scan_pidfile(&contents)
             // be gentle to concurrent "gc" on remote hosts
             // SAFETY: signal 0 only checks for the process.
@@ -339,13 +340,12 @@ fn lock_repo_for_gc(r: &'static Repository, pidfile: &mut Option<Tempfile>, forc
 /// error in the last run, or while reading gc.log.
 fn report_last_gc_error(r: &'static Repository, gc_log_expire_time: u64) -> ControlFlow<i32> {
     let gc_log_path = repo_git_path(r, "gc.log");
-    let fail = |what: &str| {
-        let err = strerror(errno());
-        ControlFlow::Break(die_message_fmt(format_args!("cannot {} '{}': {}", what, b(&gc_log_path), err)))
-    };
-
     let Some(st) = stat(&gc_log_path) else {
-        return if errno() == libc::ENOENT { ControlFlow::Continue(()) } else { fail("stat") };
+        return if errno() == libc::ENOENT {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(die_message_errno!("cannot stat '{}'", b(&gc_log_path)))
+        };
     };
     if (st.st_mtime as u64) < gc_log_expire_time {
         return ControlFlow::Continue(());
@@ -353,7 +353,7 @@ fn report_last_gc_error(r: &'static Repository, gc_log_expire_time: u64) -> Cont
 
     let mut contents = Vec::new();
     if read_file(&mut contents, &gc_log_path) < 0 {
-        return fail("read");
+        return ControlFlow::Break(die_message_errno!("cannot read '{}'", b(&gc_log_path)));
     }
     if contents.is_empty() {
         return ControlFlow::Continue(());
@@ -500,11 +500,11 @@ pub fn cmd_gc(mut args: Args, prefix: Prefix, _repo: Option<&'static Repository>
 
         if !opts.quiet {
             if opts.detach == Some(true) {
-                eprintf!("Auto packing the repository in background for optimum performance.\n");
+                eprintf!(_("Auto packing the repository in background for optimum performance.\n"));
             } else {
-                eprintf!("Auto packing the repository for optimum performance.\n");
+                eprintf!(_("Auto packing the repository for optimum performance.\n"));
             }
-            eprintf!("See \"git help gc\" for manual housekeeping.\n");
+            eprintf!(_("See \"git help gc\" for manual housekeeping.\n"));
         }
     }
 
@@ -1085,14 +1085,14 @@ fn initialize_task_config(
             .iter()
             .find(|(task, ..)| *task == i)
             .map_or((false, SchedulePriority::None), |&(_, types, priority)| (types & type_ != 0, priority));
-        if let Some(value) = r.config_get_bool(&format!("maintenance.{}.enabled", task.name)) {
+        if let Some(value) = r.config_get_bool(format!("maintenance.{}.enabled", task.name)) {
             enabled = value;
         }
         if !enabled {
             continue;
         }
         if scheduled {
-            if let Some(value) = r.config_get_string_tmp(&format!("maintenance.{}.schedule", task.name)) {
+            if let Some(value) = r.config_get_string_tmp(format!("maintenance.{}.schedule", task.name)) {
                 priority = parse_schedule(&value);
             }
             if priority < schedule {

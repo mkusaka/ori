@@ -16,7 +16,8 @@ use crate::list_objects::{ShowObjects, traverse_commit_list};
 use crate::lockfile::LockFile;
 use crate::object::{FLAG_BITS, ObjectType};
 use crate::object_name::{repo_find_unique_abbrev, repo_get_oid};
-use crate::oidset::{OidMap, OidSet};
+use crate::oidmap::OidMap;
+use crate::oidset::OidSet;
 use crate::parse_options::*;
 use crate::parse_options_cb::{opt_abbrev, opt_string_list};
 use crate::prio_queue::PrioQueue;
@@ -48,7 +49,6 @@ const DIFF_INDEX_ARGS: [&str; 4] = ["diff-index", "--quiet", "HEAD", "--"];
 const UPDATE_INDEX_ARGS: [&str; 4] = ["update-index", "--unmerged", "-q", "--refresh"];
 
 struct CommitName {
-    peeled: ObjectId,
     tag: Option<TagRef>,
     /// annotated tag = 2, tag = 1, head = 0
     prio: usize,
@@ -146,11 +146,11 @@ impl Describer {
     fn add_to_known_names(&mut self, path: &[u8], peeled: ObjectId, prio: usize, oid: ObjectId) {
         let e = self.by_peeled.get(&peeled).copied();
         let (true, tag) = self.replace_name(e, prio, &oid) else { return };
-        let name = CommitName { peeled, tag, prio, name_checked: false, misnamed: false, oid, path: path.to_vec() };
+        let name = CommitName { tag, prio, name_checked: false, misnamed: false, oid, path: path.to_vec() };
         match e {
             Some(e) => self.names[e] = name,
             None => {
-                self.by_peeled.insert(peeled, self.names.len());
+                self.by_peeled.put(peeled, self.names.len());
                 self.names.push(name);
             }
         }
@@ -248,14 +248,14 @@ impl Describer {
             die!("no tag exactly matches '{}'", oid);
         }
         if self.debug {
-            eprintf!("No exact match on refs or tags, searching to describe\n");
+            eprintf!(_("No exact match on refs or tags, searching to describe\n"));
         }
 
-        let names = &self.names;
+        let (names, by_peeled) = (&self.names, &self.by_peeled);
         let commit_names = self.commit_names.get_or_insert_with(|| {
             let mut slab = CommitSlab::new();
-            for (i, n) in names.iter().enumerate() {
-                if let Some(c) = lookup_commit_reference_gently(r, &n.peeled, true) {
+            for (peeled, &i) in by_peeled.iter() {
+                if let Some(c) = lookup_commit_reference_gently(r, peeled, true) {
                     *slab.at(c) = Some(i);
                 }
             }
@@ -309,7 +309,7 @@ impl Describer {
                     all_matches.iter().filter(|t| Some(t.depth) == best_depth).fold(0, |m, t| m | t.flag_within);
                 if c.object.flags() & best_within == best_within {
                     if self.debug {
-                        eprintf!("finished search at {}\n", c.object.oid);
+                        eprintf!(_("finished search at {}\n"), c.object.oid);
                     }
                     break;
                 }
@@ -352,9 +352,9 @@ impl Describer {
                 let name = &names[t.name];
                 eprintf!(" {:<label_width$} {:8} {}\n", PRIO_NAMES[name.prio], t.depth, b(&name.path));
             }
-            eprintf!("traversed {} commits\n", seen_commits);
+            eprintf!(_("traversed {} commits\n"), seen_commits);
             if let Some(c) = gave_up_on {
-                eprintf!("found {} tags; gave up search at {}\n", max_candidates, c.object.oid);
+                eprintf!(_("found {} tags; gave up search at {}\n"), max_candidates, c.object.oid);
             }
         }
 
@@ -383,7 +383,7 @@ impl Describer {
             BUG!("setup_revisions could not handle all args?");
         }
         if !revs.prepare_walk() {
-            die!("revision walk setup failed");
+            die!(raw "revision walk setup failed");
         }
         traverse_commit_list(
             &mut revs,
@@ -398,7 +398,7 @@ impl Describer {
     fn describe(&mut self, arg: &[u8], last_one: bool) {
         let r = the_repository();
         if self.debug {
-            eprintf!("describe {}\n", b(arg));
+            eprintf!(_("describe {}\n"), b(arg));
         }
         let Some(oid) = repo_get_oid(r, arg) else { die!("Not a valid object name {}", b(arg)) };
         let mut sb = Vec::new();

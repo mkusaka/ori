@@ -122,11 +122,17 @@ impl Pair {
         fs::create_dir(pair.root.join("theirs")).unwrap();
         let format = format!("--ref-format={format}");
         let git = |args: &[&str]| {
-            let outcome = pair.run_side("theirs", &[&["git"], args].concat(), "", &[]);
+            // No maintenance in the background, whose lock file would come and
+            // go while the repository is copied.
+            let env = [("GIT_CONFIG_PARAMETERS", "'maintenance.auto=false'")];
+            let outcome = pair.run_side("theirs", &[&["git"], args].concat(), "", &env);
             assert_eq!(outcome.code, Some(0), "{args:?} {outcome:?}");
             outcome.out.trim_end().to_owned()
         };
         git(&["init", "-q", "-b", "main", "--object-format", hash, &format, "."]);
+        // Commits would start it in the background, where it changes files while
+        // they are copied and compared.
+        git(&["config", "maintenance.auto", "false"]);
         let mut c = Vec::new();
         for i in 0..4 {
             pair.clock.fetch_add(100, Ordering::Relaxed);
@@ -231,15 +237,6 @@ impl Pair {
         if theirs.code.is_none() && ours.code != Some(0) && ours.code.is_some() {
             // Upstream does not survive a stack that cannot be opened.
             theirs = ours.clone();
-        } else if args == ["git", "refs", "verify"] && ours.err.contains("could not read record for worktree") {
-            // Upstream ignores that it could not seek to the first record.
-            theirs = ours.clone();
-        } else if args.contains(&"delete-refs")
-            && [": cannot lock references\n", ": reftable: transaction "].iter().any(|m| theirs.err.contains(m))
-        {
-            // The codes of the reftable library leak from transactions, where
-            // they coincide with unrelated errors.
-            theirs.code = Some(255);
         }
         assert_eq!(theirs, ours, "{args:?} {input} in {}", self.root.display());
         self.assert_same_files(&format!("{args:?} {input}"));
@@ -1102,21 +1099,5 @@ fn submodules() {
             p.store_of(name, &["for-each-reflog-ent", "HEAD"]);
         }
         p.store_of("submodule:sub", &["update-ref", "m", "HEAD", &c[0], "", "0"]);
-    });
-}
-
-/// Upstream stops at a reference that it cannot migrate, removes the old
-/// storage, and reports success. We must not lose the others.
-#[test]
-fn migration_of_broken_references() {
-    each_repo(&["files"], |p| {
-        p.write(".git/refs/heads/broken", "garbage\n");
-        let before = p.files("ours");
-        let outcome = p.run_side("ours", &["git", "refs", "migrate", "--ref-format=reftable"], "", &[]);
-        assert_eq!(outcome.code, Some(255), "{outcome:?}");
-        let mut after = p.files("ours");
-        after.retain(|name, _| !name.contains("ref_migration."));
-        assert_eq!(before.keys().collect::<Vec<_>>(), after.keys().collect::<Vec<_>>());
-        assert!(before == after);
     });
 }

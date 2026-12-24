@@ -8,12 +8,12 @@ use crate::diff::{DiffOptions, diff_setup_done, diffcore_std};
 use crate::object::s_isdir;
 use crate::parse::git_env_bool;
 use crate::repository::Repository;
+use crate::strmap::StrSet;
 use crate::tree::lookup_tree;
 use crate::tree_diff::diff_tree_oid;
 use crate::tree_walk::TreeDesc;
 use crate::usage::b;
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -212,9 +212,10 @@ fn murmur3_seeded_v2(seed: u32, data: &[u8]) -> u32 {
     murmur3_seeded(seed, data, u32::from)
 }
 
-/// The signed characters of version 1 were not intended.
+/// The characters of version 1 are signed or not, depending on the platform,
+/// which was not intended.
 fn murmur3_seeded_v1(seed: u32, data: &[u8]) -> u32 {
-    murmur3_seeded(seed, data, |c| i32::from(c as i8) as u32)
+    murmur3_seeded(seed, data, |c| i32::from(c as libc::c_char) as u32)
 }
 
 pub fn test_bloom_murmur3_seeded(seed: u32, data: &[u8], version: i32) -> u32 {
@@ -360,7 +361,7 @@ pub fn get_or_compute_bloom_filter(
 
     let max_changed_paths = settings.max_changed_paths as usize;
     let changes: Vec<Rc<[u8]>> = diffopt.queue.iter().map(|p| p.two.path()).collect();
-    let mut paths: HashSet<&[u8]> = HashSet::new();
+    let mut paths = StrSet::new();
     if changes.len() <= max_changed_paths {
         for path in &changes {
             // Add each leading directory of the changed file, i.e. for
@@ -371,7 +372,7 @@ pub fn get_or_compute_bloom_filter(
             // Note that directories are added without the trailing '/'.
             let mut path = &path[..];
             while !path.is_empty() {
-                paths.insert(path);
+                paths.add(path);
                 path = &path[..path.iter().rposition(|&c| c == b'/').unwrap_or(0)];
             }
         }
@@ -386,7 +387,7 @@ pub fn get_or_compute_bloom_filter(
             len = 1;
         }
         let mut data = vec![0; len as usize];
-        for path in paths {
+        for path in paths.keys() {
             add_key_to_filter(&BloomKey::new(path, settings), &mut data);
         }
         data

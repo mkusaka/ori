@@ -9,6 +9,8 @@ pub const GIT_BUILT_FROM_COMMIT: &str = match option_env!("ORI_BUILT_FROM_COMMIT
     Some(v) => v,
     None => "",
 };
+/// Upstream's `LIBCURL_VERSION`; from build.rs.
+pub const LIBCURL_VERSION: Option<&str> = option_env!("ORI_LIBCURL_VERSION");
 const GIT_USER_AGENT: &[u8] = b"git/2.98.0";
 
 fn redact_non_printables(buf: &mut Vec<u8>) {
@@ -47,7 +49,7 @@ pub fn get_uname_info(buf: &mut Vec<u8>, full: bool) -> bool {
     let mut info: libc::utsname = unsafe { std::mem::zeroed() };
     // SAFETY: `info` is valid for writes.
     if unsafe { libc::uname(&mut info) } < 0 {
-        addf!(*buf, "uname() failed with error '{}' ({})\n", strerror(errno()), errno());
+        addf!(*buf, _("uname() failed with error '{}' ({})\n"), strerror(errno()), errno());
         return false;
     }
     let mut add = |f: &[libc::c_char], sep: u8| {

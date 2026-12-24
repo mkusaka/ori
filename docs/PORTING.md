@@ -10,6 +10,8 @@ transitions and ordering of the C code; do not infer behaviour from tests.
   `crates/gitcore/src` (`-` becomes `_`; directories stay directories).
   Commands live in `builtin/<command>.rs` as `cmd_<command>`.
 * `docs/porting-map.tsv` records upstream file, Rust module and status.
+* `docs/signal-handlers.tsv` pairs each use of `sigchain_*()`, `atexit()`,
+  `signal()`, `sigaction()` and signal masks with the one in Rust.
 * `crates/ori` only contains the executables: `git` and the programs that
   upstream does not build into it.
 * No Git implementation may be linked, vendored or executed as a fallback.
@@ -100,6 +102,31 @@ pointer does in C. Every return between taking a lock and committing it needs
 `rollback()`; where C has a `goto cleanup`, put the body into an inner function
 that borrows the lock.
 
+## Messages
+
+`die!`, `error!`, `warning!`, `usagef!`, `advise!` and their variants translate
+their format, as `die(_("..."))` does. If upstream has no `_()` there, write
+`die!(raw "...")`. Output is translated where upstream does it, never elsewhere:
+`printf!(_("..."), args)` for `printf(_("..."), args)`, likewise in the other
+macros that take a format; `tr!("...", args)` where a text is needed, `trn!` for
+`Q_()`, and `gettext()` or `translated()` for text from tables that are marked
+with `N_()`. The literal has to be upstream's, with `{}` for each conversion: a
+message that is put together from parts has no translation. `printf_ln(_("x"))`
+adds the end of the line, so it is `printf!("{}\n", tr!("x"))` here.
+`die!(Q_(n, "...", "..."), args)` reports one of two messages, and
+`die!(_(TEXT))` one from a constant.
+`compat/check_translations.py --source <upstream's source>` compares the marks.
+
+trace2 records the C format of every error, "%d" and all. The macros only know
+the text around the arguments, so `gitmacros/src/formats.rs` has the formats
+that are not "%s" for each of them; the macros look them up when they are
+expanded. After a change of messages, run
+`compat/check_error_formats.py --source <upstream's source> --write`. It fails
+for messages that upstream does not have, unless `compat/error_formats.tsv`
+tells why. Call `set_c_format()` before the report if C puts the format
+together at run time, and use `report!()` where another function or thread
+reports the message.
+
 ## Shell scripts
 
 * Scripts that carry out Git operations themselves are ported to Rust:
@@ -119,6 +146,14 @@ base version, run:
 python3 compat/generate_command_list.py <upstream source> crates/gitcore/src/command_list.rs
 ```
 
+## Order
+
+What upstream does in the order of a hash table is done in the same order. Use
+`OidSet`, `OidMap`, `KhOidMap`, `StrMap`, `StrSet`, or `Khash` and `hashmap::HashMap`
+below them, with the same initial size, insertions and removals as in C; do not
+sort, and use the maps of the standard library only for lookups.
+`docs/iteration-order.tsv` lists the places.
+
 ## Unported behaviour
 
 Code paths that are not ported yet must `die!("not ported: ...")`. Never
@@ -129,15 +164,33 @@ failure does not count as passing because of such an error.
 
 * `compat/upstream/build.sh` builds the reference; `compat/harness/run.py`
   runs the unmodified upstream tests against either implementation.
+  With `--tmp /tmp/g`, or a path as short, it also runs those that need GPG:
+  the socket of gpg-agent does not fit into the path of a run below `.work`.
+  They are not in the manifest; compare with a run of upstream.
 * `compat/harness/test_tool_diff.py` compares the `test_tool` example with
   upstream's `test-tool` (`cargo build --examples` first).
 * `cargo test` and `cargo clippy --all-targets` stay clean.
 * `compat/diff/run.py` compares commands, output and repository files between
-  the two implementations for the cases in `compat/diff/cases`.
+  the two implementations for the cases in `compat/diff/cases`. `--results DIR` keeps
+  every result and which builds were compared, and goes on after an interruption.
+  A line with `known:` must differ exactly as in `<name>.known`, or on Linux as in
+  `<name>.linux.known` if the line is there.
+  `--again 3` tells whether upstream varies by itself: only then may a case be
+  changed or filtered. `--record-known` writes the exact results of `known:`
+  lines (made on macOS; the text of `errno` and of the build differs elsewhere).
+* `compat/wire/run.py --build` runs ori and upstream at the two ends of all transports, also with
+  conversations that are cut or damaged, and upstream's scripts with such pairs. It records the
+  commit and the hashes of the binaries, and goes on after an interruption.
+* `compat/harness/report.py` ends with 1 if there is anything to look at.
+* `compat/audit/controls/run.py` shows which mistakes the harnesses find; run
+  it after a change of a harness. See `docs/harness-audit.md`.
 * `compat/interop/interop.py` changes repositories with both implementations in
   turns and compares everything with upstream alone, for the workflows in
   `compat/interop/workflows` and the variants of `compat/interop/matrix.tsv`;
   `compat/interop/self_test.py` tests that harness.
+* [verification.md](verification.md) lists the properties to be proved, and what
+  has been proved. After a change to an `unsafe` block run
+  `compat/verify/unsafe_inventory.py`.
 * `compat/state/run.py` runs the unmodified upstream tests with both and
   compares the repositories after each test, all processes, their exit status
   and output; `compat/state/compare.py` shows the differences and

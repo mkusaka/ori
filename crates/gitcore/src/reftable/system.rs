@@ -14,6 +14,7 @@
 //! configuration comes in through [`Hooks`].
 
 use super::error::{Error, Result};
+use crate::mmap::Mmap;
 use crate::usage::{b, errno, set_errno};
 use crate::{sigchain, stdio, wrapper};
 use std::ffi::{CString, c_char};
@@ -151,47 +152,12 @@ pub(super) fn strtoull_hex(s: &[u8]) -> Option<&[u8]> {
     Some(&s[consumed..c.as_bytes().len()])
 }
 
-/// A file mapped into memory.
-pub(super) struct Mmap {
-    data: *mut libc::c_void,
-    size: usize,
-}
-
-impl Mmap {
-    pub fn as_slice(&self) -> &[u8] {
-        if self.size == 0 {
-            return &[];
-        }
-        // SAFETY: the mapping is `size` bytes long and lives as long as `self`.
-        // Tables are never modified once they have their final name, only
-        // unlinked, which does not affect the mapping.
-        unsafe { std::slice::from_raw_parts(self.data.cast(), self.size) }
-    }
-}
-
-impl Drop for Mmap {
-    fn drop(&mut self) {
-        if self.size > 0 {
-            // SAFETY: unmaps exactly what `mmap_file` mapped.
-            unsafe { libc::munmap(self.data, self.size) };
-        }
-    }
-}
-
 /// Maps the named file into memory.
 pub(super) fn mmap_file(name: &[u8]) -> Result<Mmap> {
     let fd = Fd::open(name).ok_or_else(|| if errno() == libc::ENOENT { Error::NotExist } else { Error::General })?;
     let st = wrapper::fstat(fd.0).ok_or(Error::Io)?;
     let size = usize::try_from(st.st_size).map_err(|_| Error::Io)?;
-    if size == 0 {
-        return Ok(Mmap { data: ptr::null_mut(), size });
-    }
-    // SAFETY: a new private read-only mapping of an open descriptor.
-    let data = unsafe { libc::mmap(ptr::null_mut(), size, libc::PROT_READ, libc::MAP_PRIVATE, fd.0, 0) };
-    if data == libc::MAP_FAILED {
-        return Err(Error::Io);
-    }
-    Ok(Mmap { data, size })
+    Mmap::map(fd.0, 0, size).ok_or(Error::Io)
 }
 
 // Registry of active files.

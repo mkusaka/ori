@@ -6,7 +6,7 @@ mod upstream;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::Output;
 use std::time::{Duration, Instant};
 use upstream::Repo;
@@ -82,7 +82,8 @@ impl Watched {
         let theirs = parse(self.repo.run("t/helper/test-tool", &args, &[], b""));
         let ours = parse(self.repo.ours(&args, &[], b""));
         // The daemon may have lost events between the two.
-        assert!(theirs == ours || self.lost_events(), "{token}: {theirs:?} and {ours:?}");
+        let trace = || fs::read_to_string(self.repo.dir.join("trace")).unwrap_or_default();
+        assert!(theirs == ours || self.lost_events(), "{}: {token}: {theirs:?} and {ours:?}\n{}", self.git.0, trace());
         ours
     }
 }
@@ -93,6 +94,13 @@ impl Drop for Watched {
             self.daemon(&["stop"]);
         }
     }
+}
+
+/// The paths that do not depend on the speed of the daemon. On Linux it watches a new directory only
+/// after the event about it, and what is in there by then is found by a scan, which reports files only.
+fn certain(paths: &BTreeSet<String>) -> BTreeSet<&String> {
+    let inner = |path: &str| paths.iter().any(|p| p.strip_prefix(path).is_some_and(|rest| rest.starts_with('/')));
+    paths.iter().filter(|p| !cfg!(target_os = "linux") || !p.contains('/') || !inner(p)).collect()
 }
 
 /// Everything that is done to the work tree, and what the daemon says about it;
@@ -129,6 +137,8 @@ fn scenario(w: &Watched) -> Option<Vec<String>> {
         ("symlink", &|| symlink("renamed", work.join("link")).unwrap()),
         ("delete", &|| fs::remove_file(work.join("renamed")).unwrap()),
         ("delete a directory", &|| fs::remove_dir_all(work.join("dir2")).unwrap()),
+        #[cfg(target_os = "macos")]
+        ("the top directory", &|| fs::set_permissions(&work, fs::Permissions::from_mode(0o700)).unwrap()),
         ("names like .git", &|| w.repo.write("work/.gitignore", "x")),
         ("in .git", &|| w.repo.write("work/.git-not/x", "x")),
         ("composed", &|| w.repo.write("work/\u{e9}", "x")),
@@ -142,7 +152,7 @@ fn scenario(w: &Watched) -> Option<Vec<String>> {
         let (next, paths) = w.query(&token);
         token = next;
         all.extend(paths.iter().cloned());
-        log.push(format!("{what}: {paths:?}"));
+        log.push(format!("{what}: {:?}", certain(&paths)));
     }
     // From the start at once.
     let at_once = w.query(&start).1;
@@ -208,6 +218,12 @@ fn stops_without_its_repository() {
             "rename" => fs::rename(work.join(".git"), work.join(".other")).unwrap(),
             _ => fs::rename(&work, w.repo.dir.join("moved")).unwrap(),
         }
+        if cfg!(target_os = "linux") && change == "rename the work tree" {
+            // There, upstream ignores IN_MOVE_SELF, and goes on.
+            std::thread::sleep(Duration::from_secs(2));
+            // SAFETY: ends the daemon that was started above.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0, "the daemon is gone");
+        }
         let start = Instant::now();
         // SAFETY: signal 0 only checks whether the process exists.
         while unsafe { libc::kill(pid, 0) } == 0 {
@@ -232,8 +248,9 @@ fn start_with_pid(w: &Watched) -> i32 {
 /// Commands use the daemon through the index.
 #[test]
 fn index_uses_the_daemon() {
-    let use_index = |ours: bool| {
-        let w = Watched::new(&format!("fsm-index-{ours}"), ours, false)?;
+    // `Err` if the system lost events, `None` without upstream.
+    let use_index = |ours: bool, attempt: u32| {
+        let Some(w) = Watched::new(&format!("fsm-index-{attempt}-{ours}"), ours, false) else { return Ok(None) };
         let git = |args: &[&str]| w.repo.text(&[&["-C", "work"], args].concat());
         // The state of the entries, without the sequence number, which depends on
         // how the system groups the events.
@@ -241,7 +258,7 @@ fn index_uses_the_daemon() {
             let args = ["-C", "work", "dump-fsmonitor"];
             let theirs = show(&w.repo.run("t/helper/test-tool", &args, &[], b""));
             assert_eq!(show(&w.repo.ours(&args, &[], b"")), theirs);
-            assert!(theirs.contains("builtin:test_00000001:"), "{theirs}");
+            assert!(theirs.contains("builtin:test_00000001:") || w.lost_events(), "{theirs}");
             theirs.lines().last().unwrap().to_owned()
         };
         w.repo.write("work/a", "a");
@@ -257,9 +274,17 @@ fn index_uses_the_daemon() {
         log.extend([git(&["status", "--porcelain"]), dump()]);
         git(&["add", "a"]);
         log.extend([git(&["status", "--porcelain"]), dump()]);
-        Some(log)
+        if w.lost_events() { Err(()) } else { Ok(Some(log)) }
     };
-    let (Some(theirs), Some(ours)) = (use_index(false), use_index(true)) else { return };
-    assert_eq!(ours, theirs);
-    assert_eq!([&ours[0], &ours[2], &ours[4]], ["", " M a\n?? new", "M  a\n?? new"]);
+    for attempt in 0..10 {
+        let (Ok(theirs), Ok(ours)) = (use_index(false, attempt), use_index(true, attempt)) else {
+            eprintln!("attempt {attempt}: lost events");
+            continue;
+        };
+        let (Some(theirs), Some(ours)) = (theirs, ours) else { return };
+        assert_eq!(ours, theirs);
+        assert_eq!([&ours[0], &ours[2], &ours[4]], ["", " M a\n?? new", "M  a\n?? new"]);
+        return;
+    }
+    panic!("the system loses events every time");
 }

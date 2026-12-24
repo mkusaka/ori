@@ -5,11 +5,11 @@ use super::{
     remotes_remote_get,
 };
 use crate::advice::{Advice, advice_enabled};
-use crate::commit::lookup_commit_reference;
-use crate::commit_reach::{AheadBehindCount, ahead_behind};
+use crate::commit::{clear_commit_marks, lookup_commit_reference};
 use crate::environment::PushDefault;
 use crate::refs::refname_match;
 use crate::repository::{Repository, the_repository};
+use crate::revision::{ALL_REV_FLAGS, RevInfo, SYMMETRIC_LEFT, setup_revisions};
 use crate::strmap::StrMap;
 use crate::usage::b;
 
@@ -29,7 +29,7 @@ pub fn branch_merge_matches(branch: Option<BranchRef>, i: usize, refname: &[u8])
 }
 
 fn no_branch() -> NameOrError {
-    Err(b"HEAD does not point to a branch".to_vec())
+    Err(tr!("HEAD does not point to a branch").0)
 }
 
 /// Returns the fully-qualified refname of the tracking branch for `branch`.
@@ -41,14 +41,14 @@ pub fn branch_get_upstream(branch: Option<BranchRef>) -> NameOrError {
         // no merge config; is it because the user didn't define any, or because
         // it is not a real branch, and get_branch auto-vivified it?
         return Err(if get_main_ref_store(the_repository()).ref_exists(branch.refname) {
-            xstrfmt!("no upstream configured for branch '{}'", b(branch.name))
+            xstrfmt!(_("no upstream configured for branch '{}'"), b(branch.name))
         } else {
-            xstrfmt!("no such branch: '{}'", b(branch.name))
+            xstrfmt!(_("no such branch: '{}'"), b(branch.name))
         });
     };
     merge.dst.clone().ok_or_else(|| {
         let src = merge.src.as_deref().unwrap_or_default();
-        xstrfmt!("upstream branch '{}' not stored as a remote-tracking branch", b(src))
+        xstrfmt!(_("upstream branch '{}' not stored as a remote-tracking branch"), b(src))
     })
 }
 
@@ -81,7 +81,7 @@ fn tracking_for_push_dest(repo: &'static Repository, remote: RemoteRef, refname:
     let tracking = remote.fetch.borrow().apply(refname);
     tracking.ok_or_else(|| {
         let name = b(remote.name);
-        xstrfmt!("push destination '{}' on remote '{}' has no local tracking branch", b(refname), name)
+        xstrfmt!(_("push destination '{}' on remote '{}' has no local tracking branch"), b(refname), name)
     })
 }
 
@@ -97,7 +97,7 @@ fn branch_get_push_simple(
     }
     let cur = tracking_for_push_dest(repo, remote, branch.refname)?;
     if up.is_some_and(|up| up != cur) {
-        return Err(b"cannot resolve 'simple' push to a single destination".to_vec());
+        return Err(tr!("cannot resolve 'simple' push to a single destination").0);
     }
     Ok(cur)
 }
@@ -105,12 +105,12 @@ fn branch_get_push_simple(
 fn branch_get_push_1(repo: &'static Repository, state: &RemoteState, branch: BranchRef) -> NameOrError {
     let (remote_name, _) = state.pushremote_for_branch(Some(branch));
     let Some(remote) = remotes_remote_get(repo, Some(&remote_name)) else {
-        return Err(xstrfmt!("branch '{}' has no remote for pushing", b(branch.name)));
+        return Err(xstrfmt!(_("branch '{}' has no remote for pushing"), b(branch.name)));
     };
     if !remote.push.borrow().items.is_empty() {
         let Some(dst) = remote.push.borrow().apply(branch.refname) else {
             let name = b(remote.name);
-            return Err(xstrfmt!("push refspecs for '{}' do not include '{}'", name, b(branch.name)));
+            return Err(xstrfmt!(_("push refspecs for '{}' do not include '{}'"), name, b(branch.name)));
         };
         return tracking_for_push_dest(repo, remote, &dst);
     }
@@ -118,7 +118,7 @@ fn branch_get_push_1(repo: &'static Repository, state: &RemoteState, branch: Bra
         return tracking_for_push_dest(repo, remote, branch.refname);
     }
     match repo.cfg().push_default.get() {
-        PushDefault::Nothing => Err(b"push has no destination (push.default is 'nothing')".to_vec()),
+        PushDefault::Nothing => Err(tr!("push has no destination (push.default is 'nothing')").0),
         PushDefault::Matching | PushDefault::Current => tracking_for_push_dest(repo, remote, branch.refname),
         PushDefault::Upstream => branch_get_upstream(Some(branch)),
         PushDefault::Unspecified | PushDefault::Simple => branch_get_push_simple(repo, state, remote, branch),
@@ -183,11 +183,29 @@ fn stat_branch_pair(branch_name: &[u8], base: &[u8], abf: AheadBehindFlags) -> O
         AheadBehindFlags::Unspecified => BUG!("stat_branch_pair: invalid abf '{}'", abf as i32),
     }
 
-    // Upstream runs "rev-list --left-right ours...theirs" internally, and counts
-    // the commits on each side. This is the same count without that machinery.
-    let mut counts = [AheadBehindCount { tip_index: 0, base_index: 1, ..Default::default() }];
-    ahead_behind(repo, &[ours, theirs], &mut counts);
-    Some(TrackingStat { differs: true, ours: counts[0].ahead, theirs: counts[0].behind })
+    // Run "rev-list --left-right ours...theirs" internally...
+    let range = xstrfmt!("{}...{}", ours.object.oid, theirs.object.oid);
+    let argv = vec![Vec::new(), b"--left-right".to_vec(), range, b"--".to_vec()];
+    let mut revs = RevInfo::new(repo, None);
+    setup_revisions(argv, &mut revs, None);
+    if !revs.prepare_walk() {
+        die!("revision walk setup failed");
+    }
+
+    // ... and count the commits on each side.
+    let mut stat = TrackingStat { differs: true, ..Default::default() };
+    while let Some(c) = revs.get_revision() {
+        if c.object.has(SYMMETRIC_LEFT) {
+            stat.ours += 1;
+        } else {
+            stat.theirs += 1;
+        }
+    }
+
+    // clear object flags smudged by the above traversal
+    clear_commit_marks(ours, ALL_REV_FLAGS);
+    clear_commit_marks(theirs, ALL_REV_FLAGS);
+    Some(stat)
 }
 
 /// Looks up the tracking branch for the given branch and if present, optionally
@@ -217,11 +235,6 @@ struct EnableAdvice {
     divergence: bool,
 }
 
-/// `Q_()`: the form for one, or for any other number.
-fn plural<'a>(n: u32, one: &'a str, many: &'a str) -> &'a str {
-    if n == 1 { one } else { many }
-}
-
 fn format_branch_comparison(
     sb: &mut Vec<u8>,
     stat: TrackingStat,
@@ -233,35 +246,66 @@ fn format_branch_comparison(
     let name = b(branch_name);
     let TrackingStat { differs, ours, theirs } = stat;
     let hints = || advice_enabled(Advice::StatusHints);
-    let pull_command = || match push_target {
-        Some((remote, branch)) => xstrfmt!("git pull {} {}", b(remote), b(branch)),
-        None => b"git pull".to_vec(),
-    };
     if !differs {
-        addf!(*sb, "Your branch is up to date with '{}'.\n", name);
+        addf!(*sb, _("Your branch is up to date with '{}'.\n"), name);
     } else if abf == AheadBehindFlags::Quick {
-        addf!(*sb, "Your branch and '{}' refer to different commits.\n", name);
+        addf!(*sb, _("Your branch and '{}' refer to different commits.\n"), name);
         if enable.push && hints() {
-            addf!(*sb, "  (use \"{}\" for details)\n", "git status --ahead-behind");
+            addf!(*sb, _("  (use \"{}\" for details)\n"), "git status --ahead-behind");
         }
     } else if theirs == 0 {
-        addf!(*sb, "Your branch is ahead of '{}' by {} {}.\n", name, ours, plural(ours, "commit", "commits"));
+        let line = trn!(
+            u64::from(ours),
+            "Your branch is ahead of '{}' by {} commit.\n",
+            "Your branch is ahead of '{}' by {} commits.\n",
+            name,
+            ours
+        );
+        addf!(*sb, "{}", line);
         if enable.push && hints() {
-            addf!(*sb, "  (use \"git push\" to publish your local commits)\n");
+            addf!(*sb, _("  (use \"git push\" to publish your local commits)\n"));
         }
     } else if ours == 0 {
-        let commits = plural(theirs, "commit", "commits");
-        addf!(*sb, "Your branch is behind '{}' by {} {}, and can be fast-forwarded.\n", name, theirs, commits);
+        let line = trn!(
+            u64::from(theirs),
+            "Your branch is behind '{}' by {} commit, and can be fast-forwarded.\n",
+            "Your branch is behind '{}' by {} commits, and can be fast-forwarded.\n",
+            name,
+            theirs
+        );
+        addf!(*sb, "{}", line);
         if enable.pull && hints() {
-            addf!(*sb, "  (use \"{}\" to update your local branch)\n", b(&pull_command()));
+            match push_target {
+                Some((remote, branch)) => {
+                    addf!(*sb, _("  (use \"git pull {} {}\" to update your local branch)\n"), b(remote), b(branch));
+                }
+                None => addf!(*sb, _("  (use \"git pull\" to update your local branch)\n")),
+            }
         }
     } else {
-        addf!(*sb, "Your branch and '{}' have diverged,\n", name);
-        let each = plural(ours + theirs, "commit", "commits");
-        addf!(*sb, "and have {} and {} different {} each, respectively.\n", ours, theirs, each);
+        let lines = trn!(
+            u64::from(ours + theirs),
+            "Your branch and '{}' have diverged,\n\
+             and have {} and {} different commit each, respectively.\n",
+            "Your branch and '{}' have diverged,\n\
+             and have {} and {} different commits each, respectively.\n",
+            name,
+            ours,
+            theirs
+        );
+        addf!(*sb, "{}", lines);
         if enable.divergence && hints() {
-            let what = "if you want to integrate the remote branch with yours";
-            addf!(*sb, "  (use \"{}\" {})\n", b(&pull_command()), what);
+            match push_target {
+                Some((remote, branch)) => addf!(
+                    *sb,
+                    _("  (use \"git pull {} {}\" if you want to integrate the remote branch with yours)\n"),
+                    b(remote),
+                    b(branch)
+                ),
+                None => {
+                    addf!(*sb, _("  (use \"git pull\" if you want to integrate the remote branch with yours)\n"));
+                }
+            }
         }
     }
 }
@@ -305,9 +349,9 @@ pub fn format_tracking_info(
 
         let Some(stat) = stat_branch_pair(branch.refname, &full_ref, abf) else {
             if is_upstream {
-                addf!(*sb, "Your branch is based on '{}', but the upstream is gone.\n", b(&short_ref));
+                addf!(*sb, _("Your branch is based on '{}', but the upstream is gone.\n"), b(&short_ref));
                 if advice_enabled(Advice::StatusHints) {
-                    addf!(*sb, "  (use \"git branch --unset-upstream\" to fixup)\n");
+                    addf!(*sb, _("  (use \"git branch --unset-upstream\" to fixup)\n"));
                 }
                 reported = true;
             }

@@ -125,7 +125,7 @@ pub fn prepare_pager_args(pager_process: &mut ChildProcess, pager: &[u8]) {
     pager_process.use_shell = true;
     let settings = split_cmdline(PAGER_ENV).unwrap_or_else(|e| die!("malformed build-time PAGER_ENV: {}", e));
     for setting in settings {
-        let name = setting.split(|&c| c == b'=').next().and_then(|name| std::str::from_utf8(name).ok());
+        let name = setting.split(|&c| c == b'=').next();
         if name.is_some_and(|name| getenv(name).is_none()) {
             pager_process.env.push(setting);
         }

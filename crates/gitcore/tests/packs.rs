@@ -269,7 +269,8 @@ fn write_again(repo: &'static Repository, limit: &str) {
     // Verification of what upstream wrote
     let verify = PackIdxOption { flags: WRITE_IDX_VERIFY | WRITE_IDX_STRICT, ..opts.clone() };
     write_idx_file(repo, Some(&base("idx")), &mut list, &verify, &hash);
-    write_rev_file(repo, Some(&base("rev")), &list, &hash, WRITE_REV_VERIFY);
+    // Both flags, as in "git index-pack --verify": the first alone syncs /dev/null, which Linux refuses.
+    write_rev_file(repo, Some(&base("rev")), &list, &hash, WRITE_REV_VERIFY | WRITE_IDX_VERIFY);
 
     let (mut f, tmp) = create_tmp_packfile(repo);
     f.write(&std::fs::read(path(&p.pack_name)).unwrap()[..p.pack_size.get() as usize - algo.rawsz()]);
@@ -590,6 +591,56 @@ fn damaged_packs() {
         overwrite(path, &good);
     }
     compare(&repo);
+}
+
+/// Offsets of delta bases for which signed 64 bits do not suffice.
+#[test]
+fn damaged_delta_offsets() {
+    let Some(repo) = Repo::new("sha1") else { return };
+    repo.import("main", 1, 30);
+    repo.git(&["-c", "pack.threads=1", "repack", "-adfq"]);
+    let list = repo.git(&["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"]);
+    let path = &repo.packs("pack")[0];
+    let good = std::fs::read(path).unwrap();
+    let verified = repo.git(&["verify-pack", "-v", path.to_str().unwrap()]);
+    // Name, type, size, size in the pack, offset, depth and base
+    let mut at: usize = verified
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find_map(|fields| (fields.len() == 7).then(|| fields[4].parse().unwrap()))
+        .unwrap();
+    while good[at] & 0x80 != 0 {
+        at += 1;
+    }
+    at += 1;
+    let encoded = |mut value: u64| {
+        let mut bytes = vec![(value & 127) as u8];
+        while value > 127 {
+            value = (value >> 7) - 1;
+            bytes.insert(0, 128 | (value & 127) as u8);
+        }
+        bytes
+    };
+    let max = i64::MAX as u64;
+    // Goes on after the value.
+    let continued = |value| {
+        let mut bytes = encoded(value);
+        *bytes.last_mut().unwrap() |= 0x80;
+        bytes
+    };
+    let offsets = [
+        encoded(max),
+        encoded(max + 1),
+        encoded(max + 2),
+        encoded(u64::MAX),
+        vec![0xff; 10],
+        continued(max),
+        continued(u64::MAX),
+    ];
+    for bytes in offsets {
+        let damage = |data: &mut Vec<u8>| data[at..at + bytes.len()].copy_from_slice(&bytes);
+        compare_damage(&repo, path, &good, &damage, list.as_bytes(), &format!("offset {bytes:x?}"));
+    }
 }
 
 /// Compares the files that ori wrote for a copy of a pack.

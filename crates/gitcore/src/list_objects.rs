@@ -102,17 +102,18 @@ impl TraversalContext<'_> {
                     _ => {}
                 }
             }
-            let wrong_type = |ty: &str| -> ! {
-                die!("entry '{}' in tree {} has {ty} mode, but is not a {ty}", b(entry.path), tree.object.oid)
-            };
             if s_isdir(entry.mode) {
-                let t = lookup_tree(r, &entry.oid).unwrap_or_else(|| wrong_type("tree"));
+                let t = lookup_tree(r, &entry.oid).unwrap_or_else(|| {
+                    die!("entry '{}' in tree {} has tree mode, but is not a tree", b(entry.path), tree.object.oid)
+                });
                 t.object.set_flags(NOT_USER_GIVEN);
                 self.depth += 1;
                 self.process_tree(t, base, entry.path);
                 self.depth -= 1;
             } else if !s_isgitlink(entry.mode) {
-                let blob = lookup_blob(r, &entry.oid).unwrap_or_else(|| wrong_type("blob"));
+                let blob = lookup_blob(r, &entry.oid).unwrap_or_else(|| {
+                    die!("entry '{}' in tree {} has blob mode, but is not a blob", b(entry.path), tree.object.oid)
+                });
                 blob.object.set_flags(NOT_USER_GIVEN);
                 self.process_blob(blob, base, entry.path);
             }
@@ -129,7 +130,7 @@ impl TraversalContext<'_> {
             return;
         }
         if self.depth > self.revs.repo.settings().max_allowed_tree_depth {
-            die!("exceeded maximum allowed tree depth");
+            die!(raw "exceeded maximum allowed tree depth");
         }
 
         let failed_parse = tree.parse_gently(the_repository(), true) != 0;
@@ -143,7 +144,7 @@ impl TraversalContext<'_> {
                 return;
             }
             if !self.revs.do_not_die_on_missing_objects {
-                die!("bad tree object {}", obj.oid);
+                die!(raw "bad tree object {}", obj.oid);
             }
         }
 
@@ -257,7 +258,7 @@ fn add_edge_parents(commit: CommitRef, revs: &RevInfo, show_edge: &mut ShowEdgeF
 
 pub fn mark_edges_uninteresting(revs: &RevInfo, show_edge: &mut ShowEdgeFn<'_>, sparse: bool) {
     if sparse {
-        let mut set = OidSet::default();
+        let mut set = OidSet::new(16);
         for commit in list_iter(revs.commits.get()) {
             let Some(tree) = commit.tree(the_repository()) else {
                 die!("unable to load root tree for commit {}", commit.object.oid);
@@ -294,12 +295,12 @@ pub fn mark_edges_uninteresting(revs: &RevInfo, show_edge: &mut ShowEdgeFn<'_>, 
 
 /// `traverse_commit_list_filtered()`: `omitted` receives the objects that the
 /// filter of the revisions leaves out.
-pub fn traverse_commit_list_filtered(revs: &mut RevInfo, show: &mut dyn ShowObjects, omitted: Option<&mut OidSet>) {
-    let filter = Filter::new(&revs.filter, omitted.is_some());
+pub fn traverse_commit_list_filtered(revs: &mut RevInfo, show: &mut dyn ShowObjects, mut omitted: Option<&mut OidSet>) {
+    let filter = Filter::new(&revs.filter, omitted.as_deref_mut().map(std::mem::take));
     let mut ctx = TraversalContext { revs, show, filter, depth: 0 };
     ctx.do_traverse();
     if let (Some(filter), Some(omitted)) = (ctx.filter, omitted) {
-        omitted.extend(filter.finish());
+        *omitted = filter.finish();
     }
 }
 

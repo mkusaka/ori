@@ -50,6 +50,8 @@ impl Daemon {
             .args(args)
             .current_dir(dir)
             .env("GIT_EXEC_PATH", exec_path)
+            // The daemon looks for "git" only here; the one of the system must not take its place.
+            .env("PATH", format!("{}:/usr/bin:/bin", exec_path.display()))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("HOME", dir)
             .stdin(Stdio::null())
@@ -179,6 +181,7 @@ fn serves_connections() {
         None => Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().map(|p| p.join(".work/upstream")).collect(),
     };
     let Some(upstream) = candidates.into_iter().find(|p| p.join("git-daemon").is_file()) else {
+        assert!(std::env::var_os("ORI_WORK").is_none(), "ORI_WORK is set, but has no upstream build");
         eprintln!("SKIPPED: no upstream git build found; set ORI_WORK");
         return;
     };

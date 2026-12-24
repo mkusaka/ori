@@ -769,7 +769,9 @@ fn get_urlmatch(location: &Location, mut display: Display, var: &[u8], url: &[u8
 
 fn default_user_config() -> Vec<u8> {
     xstrfmt!(
-        "# This is Git's per-user configuration file.\n[user]\n# Please adapt and uncomment the following lines:\n#\tname = {}\n#\temail = {}\n",
+        _(
+            "# This is Git's per-user configuration file.\n[user]\n# Please adapt and uncomment the following lines:\n#\tname = {}\n#\temail = {}\n"
+        ),
         b(&crate::ident::ident_default_name()),
         b(&crate::ident::ident_default_email())
     )

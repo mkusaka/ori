@@ -1,6 +1,7 @@
 //! Reading from the terminal without echo. Ported from compat/terminal.c, for
 //! systems with /dev/tty.
 
+use crate::gettext::Translated;
 use crate::run_command::{ChildProcess, pipe_command};
 use crate::stdio::Stream;
 use crate::usage::{errno, set_errno};
@@ -18,8 +19,9 @@ pub const SAVE_TERM_DUPLEX: u32 = 1 << 0;
 /// Save stdin rather than /dev/tty (fails if stdin is not a terminal)
 pub const SAVE_TERM_STDIN: u32 = 1 << 1;
 
-const BACKGROUND_RESUME_MSG: &str = "cannot resume in the background, please use 'fg' to resume";
-const RESTORE_ERROR_MSG: &str = "cannot restore terminal settings";
+/// The messages of the signal handlers, translated before those are installed.
+static BACKGROUND_RESUME_MSG: OnceLock<Translated> = OnceLock::new();
+static RESTORE_ERROR_MSG: OnceLock<Translated> = OnceLock::new();
 
 struct SavedTerm(UnsafeCell<MaybeUninit<libc::termios>>);
 // SAFETY: only `save_term` writes it, on the thread that uses the terminal and
@@ -34,9 +36,10 @@ static JOB_SIGNALS: AtomicBool = AtomicBool::new(false);
 static TTOU_RECEIVED: AtomicBool = AtomicBool::new(false);
 
 /// Async-signal-safe.
-fn write_err(msg: &str) {
+fn write_err(msg: &OnceLock<Translated>) {
+    let Some(msg) = msg.get() else { return };
     _ = write_in_full(2, b"error: ");
-    _ = write_in_full(2, msg.as_bytes());
+    _ = write_in_full(2, &msg.0);
     _ = write_in_full(2, b"\n");
 }
 
@@ -103,7 +106,7 @@ extern "C" fn restore_term_on_signal(sig: i32) {
 extern "C" fn print_background_resume_msg(signo: i32) {
     let saved_errno = errno();
     TTOU_RECEIVED.store(true, SeqCst);
-    write_err(BACKGROUND_RESUME_MSG);
+    write_err(&BACKGROUND_RESUME_MSG);
     stop_here(signo);
     set_errno(saved_errno);
 }
@@ -114,11 +117,11 @@ extern "C" fn restore_terminal_on_suspend(signo: i32) {
     // SAFETY: tcgetattr only writes to `t`.
     let can_restore = unsafe { libc::tcgetattr(TERM_FD.load(SeqCst), t.as_mut_ptr()) } >= 0;
     if !set_term(OLD_TERM.0.get().cast()) {
-        write_err(RESTORE_ERROR_MSG);
+        write_err(&RESTORE_ERROR_MSG);
     }
     stop_here(signo);
     if !can_restore {
-        write_err(RESTORE_ERROR_MSG);
+        write_err(&RESTORE_ERROR_MSG);
         set_errno(saved_errno);
         return;
     }
@@ -138,7 +141,7 @@ extern "C" fn restore_terminal_on_suspend(signo: i32) {
             continue;
         }
         if !ok {
-            write_err(RESTORE_ERROR_MSG);
+            write_err(&RESTORE_ERROR_MSG);
         }
         break;
     }
@@ -202,6 +205,8 @@ pub fn save_term(flags: u32) -> bool {
     if sigaction(libc::SIGTSTP, None).sa_sigaction == libc::SIG_IGN {
         return true;
     }
+    BACKGROUND_RESUME_MSG.get_or_init(|| tr!("cannot resume in the background, please use 'fg' to resume"));
+    RESTORE_ERROR_MSG.get_or_init(|| tr!("cannot restore terminal settings"));
     JOB_SIGNALS.store(true, SeqCst);
     let jobs = [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU];
     let handler = restore_terminal_on_suspend as *const () as libc::sighandler_t;

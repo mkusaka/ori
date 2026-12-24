@@ -30,7 +30,7 @@ pub fn merge_ort_nonrecursive(opt: &mut MergeOptions, head: TreeRef, merge: Tree
         return -1;
     }
     if merge_base.object.oid == merge.object.oid {
-        printf!("Already up to date.\n");
+        printf!("{}\n", tr!("Already up to date."));
         return 1;
     }
     let mut result = MergeResult::default();

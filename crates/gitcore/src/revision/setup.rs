@@ -12,7 +12,7 @@ use crate::commit::{RevSortOrder, list_insert, list_iter, lookup_commit_or_die, 
 use crate::commit_graph::{disable_commit_graph, generation_numbers_enabled};
 use crate::commit_reach::repo_get_merge_bases;
 use crate::config::repo_config;
-use crate::cstdlib::{strtol_i, strtoumax as strtoul};
+use crate::cstdlib::{c_str, strtol_i, strtoumax as strtoul};
 use crate::date::{DateModeType, Timestamp, approxidate, parse_date_format};
 use crate::diff::{
     DIFF_FORMAT_NAME, DIFF_FORMAT_NAME_STATUS, DIFF_FORMAT_NO_OUTPUT, DIFF_FORMAT_PATCH, DIFF_FORMAT_RAW,
@@ -119,10 +119,6 @@ fn parse_age(arg: &[u8]) -> Timestamp {
 fn die_for_incompatible_opt2(option1: &str, option2: &str) -> ! {
     die_for_incompatible_opts(&[(true, option1), (true, option2)]);
     unreachable!("both options are given")
-}
-
-fn cannot_be_used_together(option1: &str, option2: &str) -> String {
-    format!("options '{option1}' and '{option2}' cannot be used together")
 }
 
 /// Splits at the first occurrence of `mark`, and returns what comes before and
@@ -722,21 +718,21 @@ impl RevInfo {
             b"--left-right" => self.left_right = true,
             b"--left-only" => {
                 if self.right_only {
-                    die!("{}", cannot_be_used_together("--left-only", "--right-only/--cherry"));
+                    die!("options '{}' and '{}' cannot be used together", "--left-only", "--right-only/--cherry");
                 }
                 self.left_only = true;
                 self.limited = true;
             }
             b"--right-only" => {
                 if self.left_only {
-                    die!("{}", cannot_be_used_together("--right-only", "--left-only"));
+                    die!("options '{}' and '{}' cannot be used together", "--right-only", "--left-only");
                 }
                 self.right_only = true;
                 self.limited = true;
             }
             b"--cherry" => {
                 if self.left_only {
-                    die!("{}", cannot_be_used_together("--cherry", "--left-only"));
+                    die!("options '{}' and '{}' cannot be used together", "--cherry", "--left-only");
                 }
                 self.cherry_mark = true;
                 self.right_only = true;
@@ -746,14 +742,14 @@ impl RevInfo {
             b"--count" => self.count = true,
             b"--cherry-mark" => {
                 if self.cherry_pick {
-                    die!("{}", cannot_be_used_together("--cherry-mark", "--cherry-pick"));
+                    die!("options '{}' and '{}' cannot be used together", "--cherry-mark", "--cherry-pick");
                 }
                 self.cherry_mark = true;
                 self.limited = true; // needs limit_list()
             }
             b"--cherry-pick" => {
                 if self.cherry_mark {
-                    die!("{}", cannot_be_used_together("--cherry-pick", "--cherry-mark"));
+                    die!("options '{}' and '{}' cannot be used together", "--cherry-pick", "--cherry-mark");
                 }
                 self.cherry_pick = true;
                 self.limited = true;
@@ -921,7 +917,7 @@ impl RevInfo {
         }
         match arg {
             b"-n" => {
-                let Some(count) = args.get(at + 1) else { return error!("-n requires an argument") };
+                let Some(count) = args.get(at + 1) else { return error!(raw "-n requires an argument") };
                 self.set_max_count(count);
                 return 2;
             }
@@ -955,7 +951,7 @@ impl RevInfo {
         let (args, at, out) = ctx.parts();
         let n = self.handle_revision_opt(args, at, out, None);
         if n == 0 {
-            error!("unknown option `{}'", b(out.last().expect("the option was kept")));
+            error!(raw "unknown option `{}'", b(out.last().expect("the option was kept")));
         }
         let Some(n) = usize::try_from(n).ok().filter(|n| *n != 0) else {
             // The error has been reported.
@@ -968,7 +964,7 @@ impl RevInfo {
     pub fn revision_opts_finish(&mut self) {
         if self.graph.is_some() {
             if self.track_linear {
-                die!("{}", cannot_be_used_together("--show-linear-break", "--graph"));
+                die!("options '{}' and '{}' cannot be used together", "--show-linear-break", "--graph");
             }
             self.topo_order = true;
             self.rewrite_parents = true;
@@ -1001,7 +997,7 @@ impl RevInfo {
                 continue;
             }
             if self.ref_excludes.hidden_refs_configured {
-                return error!("{}", cannot_be_used_together("--exclude-hidden", name));
+                return error!("options '{}' and '{}' cannot be used together", "--exclude-hidden", name);
             }
             if pattern.is_none() {
                 self.handle_refs(&refs, *flags, for_each);
@@ -1100,32 +1096,33 @@ impl RevInfo {
                 break;
             }
 
+            let line = c_str(&line);
             if line == b"--" {
                 seen_dashdash = true;
                 break;
             }
 
-            if !seen_end_of_options && line[0] == b'-' {
+            if !seen_end_of_options && line.starts_with(b"-") {
                 if line == b"--end-of-options" {
                     seen_end_of_options = true;
                     continue;
                 }
 
-                if self.handle_revision_pseudo_opt(std::slice::from_ref(&line), &mut flags) > 0 {
+                if self.handle_revision_pseudo_opt(&[line.to_vec()], &mut flags) > 0 {
                     continue;
                 }
 
-                die!("invalid option '{}' in --stdin mode", b(&line));
+                die!("invalid option '{}' in --stdin mode", b(line));
             }
 
-            if !self.handle_revision_arg(&line, flags, REVARG_CANNOT_BE_FILENAME) {
-                die!("bad revision '{}'", b(&line));
+            if !self.handle_revision_arg(line, flags, REVARG_CANNOT_BE_FILENAME) {
+                die!(raw "bad revision '{}'", b(line));
             }
         }
         if seen_dashdash {
             // `read_pathspec_from_stdin()`
             while getline(&mut line, &mut stdin()) {
-                prune.push(line.clone());
+                prune.push(c_str(&line).to_vec());
             }
         }
 
@@ -1192,7 +1189,7 @@ impl RevInfo {
             die!("cannot combine --walk-reflogs with history-limiting options");
         }
         if self.rewrite_parents && self.children.is_some() {
-            die!("{}", cannot_be_used_together("--parents", "--children"));
+            die!("options '{}' and '{}' cannot be used together", "--parents", "--children");
         }
         if self.filter.choice != ListObjectsFilterChoice::Disabled && !self.blob_objects {
             die!("object filtering requires --objects");
@@ -1208,7 +1205,7 @@ impl RevInfo {
         die_for_incompatible_opts(&[(self.boundary != 0, "--boundary"), (self.maximal_only, "--maximal-only")]);
 
         if self.no_walk && self.graph.is_some() {
-            die!("{}", cannot_be_used_together("--no-walk", "--graph"));
+            die!("options '{}' and '{}' cannot be used together", "--no-walk", "--graph");
         }
 
         for (given, option) in
@@ -1330,7 +1327,7 @@ pub fn setup_revisions(mut args: Vec<Vec<u8>>, revs: &mut RevInfo, opt: Option<&
 
         if !revs.handle_revision_arg(&args[i], flags, revarg_opt) {
             if seen_dashdash || args[i].starts_with(b"^") {
-                die!("bad revision '{}'", b(&args[i]));
+                die!(raw "bad revision '{}'", b(&args[i]));
             }
 
             // If we didn't have a "--":

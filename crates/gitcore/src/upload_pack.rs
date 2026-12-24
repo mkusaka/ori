@@ -750,7 +750,7 @@ impl UploadPack {
     fn process_shallow(&mut self, line: &[u8]) -> bool {
         let r = the_repository();
         let Some(arg) = line.strip_prefix(b"shallow ") else { return false };
-        let Some(oid) = get_oid_hex(arg, r.hash_algo()) else { die!("invalid shallow line: {}", b(line)) };
+        let Some(oid) = get_oid_hex(arg, r.hash_algo()) else { die!(raw "invalid shallow line: {}", b(line)) };
         let Some(object) = r.parse_object(&oid) else { return true };
         if object.type_() != ObjectType::Commit {
             die!("invalid shallow object {}", oid);
@@ -1165,7 +1165,7 @@ impl UploadPack {
             return;
         }
         // ignore unknown lines maybe?
-        die!("unexpected line: '{}'", b(arg));
+        die!(raw "unexpected line: '{}'", b(arg));
     }
 
     /// Returns whether we are ready to send the pack.

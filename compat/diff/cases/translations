@@ -1,0 +1,80 @@
+# Messages in the language of the user: which ones, with which arguments, in
+# which order and encoding.
+git init ../new
+git init ../new && git init ../new
+git init --shared ../new && git init --shared ../new
+git branch -h
+git commit -h
+git grep -h
+git stash -h
+git ls-files --help-all
+git tag -l --contains one --points-at two extra -a
+git tag --nothing
+git tag -Z
+git log --max-count=x
+git clean --exclude
+git rev-list --count
+git show nothing
+git show nothing --
+git show HEAD:nothing
+git checkout nothing
+git checkout HEAD nothing
+git branch -m nothing new
+git branch -d nothing
+git rebase --continue
+git add nothing
+git rm nothing
+git config --get-regexp "("
+git config core.bare maybe; git status
+git config a b
+git -C nothing status
+git fetch nothing
+git clone nothing ../new
+git push
+git remote add "a b" url
+git remote rename a b
+git describe
+git notes add -m x && git notes add -m y
+git apply nothing
+echo x | git apply
+git worktree add ../new nothing
+git worktree remove nothing
+git blame nothing
+git archive --format=nothing HEAD
+git format-patch -v
+git am nothing
+git fast-import --nothing; rm -f .git/objects/pack/tmp_*
+git merge-base nothing HEAD
+git cat-file blob nothing
+git cat-file -p HEAD:nothing
+git update-ref refs/heads/x nothing
+git update-ref --stdin </dev/null; echo nothing | git update-ref --stdin
+git read-tree nothing
+git ls-tree nothing
+git symbolic-ref nothing
+git check-ref-format --branch a..b
+git hash-object nothing
+git unpack-objects </dev/null
+git unpack-file nothing
+git upload-pack nothing
+git verify-tag nothing
+git replace nothing HEAD; git replace -d nothing
+GIT_TRACE2_EVENT="$HOME/trace" git show nothing; grep '"event":"error"' "$HOME/trace" | sed 's/.*"msg"/"msg"/'; rm "$HOME/trace"
+# Upstream translates more here. These wait until ordinary output is translated,
+# see docs/known-differences.md:
+#git init --bare -q ../new; git init --ref-format=nothing ../other
+#git switch -c "a..b"
+#git branch --set-upstream-to=nothing
+#git merge nothing
+#git cherry-pick --continue
+#git stash pop
+#git add
+#echo x >.gitignore; echo x >x; git add x
+#echo c >a; git rm a
+#git mv nothing somewhere
+#git -c core.abbrev=x log
+#git --nothing
+#git nothing
+#git comit
+#git bisect good
+#git blame -L 5,6 a

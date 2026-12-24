@@ -1,0 +1,31 @@
+file	message	reason
+builtin/archive.rs	no such remote '{}'	Upstream crashes on a null pointer
+builtin/fast_export.rs	unable to read tree of commit {}	A message of ori
+builtin/fast_import.rs	EOF instead of inline data for path '{}'	Upstream goes on with an object name that was never set
+builtin/history.rs	unable to read tree of commit {}	A message of ori
+builtin/pack_objects/write.rs	the base of the delta at offset {} in pack {} is invalid	Upstream does not check the result
+builtin/pack_objects/write.rs	the header of the object at offset {} in pack {} is invalid	Upstream does not check the result
+builtin/submodule_helper.rs	a submodule name is required	Upstream crashes on a null pointer
+commit_graph.rs	generation number overflow at commit {}	A message of ori
+commit_graph.rs	unable to get tree of commit {}	A message of ori
+curl.rs	Out of memory, curl_slist_append failed	Upstream does not check the result
+git.rs	not ported: git {}	Commands that are not ported
+http_push.rs	a new request without a slot	Cannot happen
+http_push.rs	bad blob object {}	A message of ori
+log_tree.rs	unable to read tree of commit {}	A message of ori
+merge_ort.rs	unable to read tree of commit {}	A message of ori
+merge_ort_wrappers.rs	unable to read tree of commit {}	A message of ori
+midx.rs	MIDX BTMP chunk is too short	Upstream reads beyond the end of the chunk
+notes_merge.rs	unable to read tree of commit {}	A message of ori
+odb.rs	unable to initialize the object read lock	Upstream does not check the result
+pack_bitmap.rs	bitmap refers to an object that does not exist (position {})	Upstream does not check the result
+pretty.rs	unable to read tree of commit {}	A message of ori
+read_cache/disk.rs	unable to join load_cache_entries thread	A panic of the thread; upstream reports the error of pthread_join()
+read_cache/disk.rs	unable to join load_index_extensions thread	A panic of the thread; upstream reports the error of pthread_join()
+remote_curl.rs	no URL for remote '{}'	Upstream crashes on a null pointer
+repack_midx.rs	unable to write multi-pack-index chain file	Upstream goes on and removes the old layers
+replay.rs	unable to read tree of commit {}	A message of ori
+revision/setup.rs	unable to add index tree to traversal	A message of ori
+shallow.rs	shallow object {} is not a commit	A message of ori
+sparse_index.rs	unable to read the tree {} of '{}'	A message of ori
+tree.rs	unable to read the tree of commit {}	A message of ori

@@ -96,10 +96,10 @@ fn quoted_argv(mut payload: Vec<u8>, argv: &Argv<'_>) -> Vec<u8> {
     payload
 }
 
-fn region_payload(label: Option<&str>, msg: Option<&[u8]>) -> Vec<u8> {
+fn region_payload(label: Option<&[u8]>, msg: Option<&[u8]>) -> Vec<u8> {
     let mut payload = Vec::new();
     if let Some(label) = label {
-        addf!(payload, "label:{}", label);
+        addf!(payload, "label:{}", b(label));
     }
     if let Some(msg) = msg {
         addf!(payload, " {}", b(msg));
@@ -145,7 +145,7 @@ impl Target for Perf {
         write_fl(Location::caller(), "atexit", &Columns::abs(us_abs), &xstrfmt!("code:{}", code));
     }
 
-    fn error(&self, at: At, _fmt: &str, msg: &[u8]) {
+    fn error(&self, at: At, _fmt: &[u8], msg: &[u8]) {
         write_fl(at, "error", &Columns::default(), msg);
     }
 
@@ -246,7 +246,7 @@ impl Target for Perf {
         at: At,
         us_abs: u64,
         category: Option<&str>,
-        label: Option<&str>,
+        label: Option<&[u8]>,
         repo: Option<i32>,
         msg: Option<&[u8]>,
     ) {
@@ -260,7 +260,7 @@ impl Target for Perf {
         us_abs: u64,
         us_region: u64,
         category: Option<&str>,
-        label: Option<&str>,
+        label: Option<&[u8]>,
         repo: Option<i32>,
         msg: Option<&[u8]>,
     ) {

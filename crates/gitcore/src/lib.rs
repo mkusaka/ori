@@ -5,6 +5,8 @@
 
 // Modules that define macros come first.
 #[macro_use]
+pub mod gettext;
+#[macro_use]
 pub mod usage;
 #[macro_use]
 pub mod stdio;
@@ -98,7 +100,6 @@ pub mod fsmonitor_daemon;
 pub mod fsmonitor_ipc;
 pub mod fsmonitor_path_utils;
 pub mod fsmonitor_settings;
-pub mod gettext;
 pub mod git;
 pub mod git_zlib;
 pub mod gpg_interface;
@@ -106,12 +107,14 @@ pub mod graph;
 pub mod grep;
 pub mod hash;
 pub mod hash_lookup;
+pub mod hashmap;
 pub mod help;
 pub mod hex;
 pub mod hook;
 pub mod http_backend;
 pub mod ident;
 pub mod json_writer;
+pub mod khash;
 pub mod kwset;
 pub mod levenshtein;
 pub mod line_log;
@@ -148,6 +151,7 @@ pub mod object_file_convert;
 pub mod object_name;
 pub mod odb;
 pub mod oid_array;
+pub mod oidmap;
 pub mod oidset;
 pub mod oidtree;
 pub mod pack_bitmap;
@@ -178,6 +182,8 @@ pub mod procinfo;
 pub mod progress;
 pub mod promisor_remote;
 pub mod prompt;
+#[cfg(kani)]
+mod proofs;
 pub mod protocol;
 pub mod protocol_caps;
 pub mod prune_packed;

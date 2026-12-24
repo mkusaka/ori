@@ -2,6 +2,7 @@
 
 use super::{Args, Prefix, SchedulePriority, maintenance_register};
 use crate::abspath::absolute_path;
+use crate::ctype::isspace;
 use crate::exec_cmd::git_exec_path;
 use crate::lockfile::{LOCK_DIE_ON_ERROR, LOCK_NO_DEREF, LockFile};
 use crate::parse_options::*;
@@ -9,7 +10,7 @@ use crate::path::{interpolate_path, safe_create_leading_directories, xdg_config_
 use crate::repository::the_repository;
 use crate::run_command::{ChildProcess, finish_command, run_command, start_command};
 use crate::stdio::Stream;
-use crate::strbuf::{getdelim, read_file};
+use crate::strbuf::{getdelim, read_file, until_nul};
 use crate::tempfile::{mks_tempfile_tsm, xmks_tempfile};
 use crate::usage::{b, errno, strerror};
 use crate::wrapper::{
@@ -64,7 +65,7 @@ fn get_schedule_cmd(cmd: &str) -> (Vec<u8>, Option<bool>) {
 fn scheduler_child(cmd: &str) -> ChildProcess {
     let mut child = ChildProcess::new();
     let (cmd, _) = get_schedule_cmd(cmd);
-    child.args(cmd.split(u8::is_ascii_whitespace).filter(|arg| !arg.is_empty()));
+    child.args(cmd.split(|&c| isspace(c)).filter(|arg| !arg.is_empty()));
     child
 }
 
@@ -393,12 +394,13 @@ fn crontab_update_schedule(run_maintenance: bool, fd: i32) -> i32 {
     let mut line = Vec::new();
     let mut in_old_region = false;
     while getdelim(&mut line, &mut cron_list, b'\n') {
+        let line = until_nul(&line);
         if !in_old_region && line == BEGIN_LINE.as_bytes() {
             in_old_region = true;
         } else if in_old_region && line == END_LINE.as_bytes() {
             in_old_region = false;
         } else if !in_old_region {
-            cron_in.printf(format_args!("{}\n", b(&line)));
+            cron_in.printf(format_args!("{}\n", b(line)));
         }
     }
     cron_list.close();
@@ -478,6 +480,9 @@ fn systemd_write_unit_file(filename: &[u8], unit: &[u8]) -> i32 {
         return -1;
     };
     file.write(unit);
+    if file.error() {
+        return error!("failed to write to '{}'", b(filename));
+    }
     if !file.close() {
         return error_errno!("failed to flush '{}'", b(filename));
     }

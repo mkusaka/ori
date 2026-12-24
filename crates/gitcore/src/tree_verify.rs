@@ -6,7 +6,7 @@ use crate::commit::{CommitList, RevSortOrder, list_count, list_iter, list_revers
 use crate::hash::ObjectId;
 use crate::object::{ObjectType, s_isdir, s_isgitlink};
 use crate::odb::{OBJECT_INFO_SKIP_FETCH_OBJECT, ObjectInfo, WANT_CONTENT, WANT_SIZE, WANT_TYPE};
-use crate::oidset::{OidMap, OidSet};
+use crate::oidset::{KhOidMap, OidSet};
 use crate::packfile::is_promisor_object;
 use crate::repository::Repository;
 use crate::trace2;
@@ -36,7 +36,7 @@ struct WorkList<'a> {
 
 struct VerifyState {
     repo: &'static Repository,
-    trees: OidMap<TreeState>,
+    trees: KhOidMap<TreeState>,
     trusted_blobs: OidSet,
     trees_loaded: usize,
     blobs_checked: usize,
@@ -64,7 +64,7 @@ fn collect_subtree_bases(list: &mut WorkList<'_>, wi: usize, entry: &NameEntry<'
 
 impl VerifyState {
     fn add_tree(&mut self, oid: &ObjectId, state: TreeState) {
-        let known = self.trees.entry(*oid).or_insert(state);
+        let known = self.trees.get_or_insert_with(*oid, || state);
         *known = state.max(*known);
     }
 
@@ -272,7 +272,7 @@ pub fn verify_commits_incremental(
 ) -> i32 {
     let mut vs = VerifyState {
         repo,
-        trees: OidMap::default(),
+        trees: KhOidMap::default(),
         trusted_blobs: OidSet::default(),
         trees_loaded: 0,
         blobs_checked: 0,

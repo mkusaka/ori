@@ -27,6 +27,7 @@ use crate::diff_merges::diff_merges_suppress;
 use crate::editor::launch_editor;
 use crate::environment::{DEFAULT_ABBREV, WARN_ON_AUTO_COMMENT_CHAR, comment_line_str};
 use crate::fmt_merge_msg::{DEFAULT_MERGE_LOG_LEN, FmtMergeMsgConfig, FmtMergeMsgOpts, fmt_merge_msg};
+use crate::gettext::{Translated, translated};
 use crate::hash::ObjectId;
 use crate::help::{Cmdnames, help_unknown_ref, load_command_list};
 use crate::hex::get_oid_hex;
@@ -59,7 +60,7 @@ use crate::sequencer::{
     cleanup_message, create_autostash_ref, get_cleanup_mode,
 };
 use crate::stdio::{exit, puts};
-use crate::strbuf::{commented_addf, read_file};
+use crate::strbuf::{commented_addf, read_file, until_nul};
 use crate::tree::parse_tree_indirect;
 use crate::tree_diff::diff_tree_oid;
 use crate::tree_walk::TreeDesc;
@@ -223,14 +224,14 @@ impl Merge {
             (main_cmds, other_cmds)
         });
         if !main_cmds.contains(name) && !other_cmds.contains(name) {
-            eprintf!("Could not find merge strategy '{}'.\n", b(name));
-            eprintf!("Available strategies are:");
+            eprintf!(_("Could not find merge strategy '{}'.\n"), b(name));
+            eprintf!(_("Available strategies are:"));
             for cmd in &main_cmds.names {
                 eprintf!(" {}", b(&cmd.name));
             }
             eprintf!(".\n");
             if !other_cmds.names.is_empty() {
-                eprintf!("Available custom strategies are:");
+                eprintf!(_("Available custom strategies are:"));
                 for cmd in &other_cmds.names {
                     eprintf!(" {}", b(&cmd.name));
                 }
@@ -399,7 +400,11 @@ impl Merge {
     fn parse_branch_merge_options(&self) {
         let Some(bmo) = self.branch_mergeoptions.take() else { return };
         let mut args = split_cmdline(&bmo).unwrap_or_else(|err| {
-            die!("Bad branch.{}.mergeoptions string: {}", b(self.branch.as_deref().unwrap_or_default()), err)
+            die!(
+                "Bad branch.{}.mergeoptions string: {}",
+                b(self.branch.as_deref().unwrap_or_default()),
+                translated(err)
+            )
         });
         args.insert(0, b"branch.*.mergeoptions".to_vec());
         parse_options(&mut args, None, &self.options(), MERGE_USAGE, 0);
@@ -449,13 +454,17 @@ impl Merge {
     /// This is called when no merge was necessary.
     fn finish_up_to_date(&self) {
         if self.verbosity.get() >= 0 {
-            puts(if self.squash.get() { "Already up to date. (nothing to squash)" } else { "Already up to date." });
+            puts(if self.squash.get() {
+                tr!("Already up to date. (nothing to squash)")
+            } else {
+                tr!("Already up to date.")
+            });
         }
         remove_merge_branch_state(self.r);
     }
 
     fn squash_message(&self, commit: CommitRef, remoteheads: &[CommitRef]) {
-        printf!("Squash commit -- not updating HEAD\n");
+        printf!(_("Squash commit -- not updating HEAD\n"));
 
         let mut rev = RevInfo::new(self.r, None);
         diff_merges_suppress(&mut rev);
@@ -509,7 +518,7 @@ impl Merge {
         if self.squash.get() {
             self.squash_message(head_commit, remoteheads);
         } else if verbosity >= 0 && self.merge_msg.borrow().is_empty() {
-            printf!("No merge message -- not updating HEAD\n");
+            printf!(_("No merge message -- not updating HEAD\n"));
         } else if let Some(new_head) = new_head {
             let refs = get_main_ref_store(r);
             refs.update_ref(Some(&reflog_message), b"HEAD", new_head, Some(head), 0, ActionOnErr::Die);
@@ -709,11 +718,11 @@ impl Merge {
         }
     }
 
-    fn abort_commit(&self, remoteheads: &[CommitRef], err_msg: Option<&str>) -> ! {
+    fn abort_commit(&self, remoteheads: &[CommitRef], err_msg: Option<Translated>) -> ! {
         if let Some(err_msg) = err_msg {
             error!("{}", err_msg);
         }
-        eprintf!("Not committing merge; use 'git commit' to complete the merge.\n");
+        eprintf!(_("Not committing merge; use 'git commit' to complete the merge.\n"));
         self.write_merge_state(remoteheads);
         exit(1)
     }
@@ -753,21 +762,25 @@ impl Merge {
                 &mut msg,
                 &comment,
                 format_args!(
-                    "Please enter a commit message to explain why this merge is necessary,\n\
-                     especially if it merges an updated upstream into a topic branch.\n\
-                     \n"
+                    "{}",
+                    tr!("Please enter a commit message to explain why this merge is necessary,\n\
+                         especially if it merges an updated upstream into a topic branch.\n\
+                         \n")
                 ),
             );
             if scissors {
-                commented_addf(&mut msg, &comment, format_args!("An empty message aborts the commit.\n"));
+                commented_addf(&mut msg, &comment, format_args!("{}", tr!("An empty message aborts the commit.\n")));
             } else {
                 commented_addf(
                     &mut msg,
                     &comment,
                     format_args!(
-                        "Lines starting with '{}' will be ignored, and an empty message aborts\n\
-                         the commit.\n",
-                        b(&comment)
+                        "{}",
+                        tr!(
+                            "Lines starting with '{}' will be ignored, and an empty message aborts\n\
+                             the commit.\n",
+                            b(&comment)
+                        )
                     ),
                 );
             }
@@ -795,7 +808,7 @@ impl Merge {
         }
         cleanup_message(&mut msg, self.cleanup_mode.get(), false);
         if msg.is_empty() {
-            self.abort_commit(remoteheads, Some("Empty commit message."));
+            self.abort_commit(remoteheads, Some(tr!("Empty commit message.")));
         }
         *self.merge_msg.borrow_mut() = msg;
     }
@@ -813,7 +826,7 @@ impl Merge {
         }
 
         let result_tree = self.write_tree_trivial();
-        printf!("Wonderful.\n");
+        printf!(_("Wonderful.\n"));
         self.prepare_to_commit(remoteheads);
         let result_commit = self.commit(&result_tree, &[head, remoteheads[0]]);
         self.finish(head, remoteheads, Some(&result_commit), Some(b"In-index merge"));
@@ -857,7 +870,7 @@ impl Merge {
         fp.write(&msgbuf);
         fp.close();
         repo_rerere(self.r, self.allow_rerere_auto.get().cast_unsigned());
-        printf!("Automatic merge failed; fix conflicts and then commit the result.\n");
+        printf!(_("Automatic merge failed; fix conflicts and then commit the result.\n"));
         1
     }
 
@@ -948,7 +961,7 @@ impl Merge {
         } else {
             for arg in args {
                 let commit = get_merge_parent(arg)
-                    .unwrap_or_else(|| help_unknown_ref(arg, "merge", "not something we can merge"));
+                    .unwrap_or_else(|| help_unknown_ref(arg, "merge", tr!("not something we can merge")));
                 remoteheads.push(commit);
             }
             (remoteheads, head_subsumed) = reduce_parents(head_commit, &remoteheads);
@@ -1030,24 +1043,26 @@ impl Merge {
             self.show_progress.set(0);
         }
 
-        let no_arguments = |option: &str| {
-            if orig_argc != 2 {
-                usage_msg_opt(format_args!("{option} expects no arguments"), MERGE_USAGE, &options);
-            }
-        };
+        let usage = |msg: Translated| -> ! { usage_msg_opt(msg, MERGE_USAGE, &options) };
         if self.abort_current_merge.get() {
-            no_arguments("--abort");
+            if orig_argc != 2 {
+                usage(tr!("--abort expects no arguments"));
+            }
             return self.abort_merge(prefix);
         }
 
         if self.quit_current_merge.get() {
-            no_arguments("--quit");
+            if orig_argc != 2 {
+                usage(tr!("--quit expects no arguments"));
+            }
             remove_merge_branch_state(r);
             return 0;
         }
 
         if self.continue_current_merge.get() {
-            no_arguments("--continue");
+            if orig_argc != 2 {
+                usage(tr!("--continue expects no arguments"));
+            }
             if !file_exists(git_path_merge_head(r)) {
                 die!("There is no merge in progress (MERGE_HEAD missing).");
             }
@@ -1061,14 +1076,25 @@ impl Merge {
         }
 
         let advise = advice_enabled(Advice::ResolveConflict);
-        let please = if advise { "\nPlease, commit your changes before you merge." } else { "" };
         if file_exists(git_path_merge_head(r)) {
             // There is no unmerged entry, don't advise 'git
             // add/rm <file>', just 'git commit'.
-            die!("You have not concluded your merge (MERGE_HEAD exists).{}", please);
+            if advise {
+                die!(
+                    "You have not concluded your merge (MERGE_HEAD exists).\n\
+                     Please, commit your changes before you merge."
+                );
+            }
+            die!("You have not concluded your merge (MERGE_HEAD exists).");
         }
         if refs.ref_exists(b"CHERRY_PICK_HEAD") {
-            die!("You have not concluded your cherry-pick (CHERRY_PICK_HEAD exists).{}", please);
+            if advise {
+                die!(
+                    "You have not concluded your cherry-pick (CHERRY_PICK_HEAD exists).\n\
+                     Please, commit your changes before you merge."
+                );
+            }
+            die!("You have not concluded your cherry-pick (CHERRY_PICK_HEAD exists).");
         }
         r.index().resolve_undo_clear();
 
@@ -1238,11 +1264,11 @@ impl Merge {
 
                     // See if it is really trivial.
                     git_committer_info(IDENT_STRICT);
-                    printf!("Trying really trivial in-index merge...\n");
+                    printf!(_("Trying really trivial in-index merge...\n"));
                     if self.read_tree_trivial(&base.object.oid, head, &remotehead.object.oid) {
                         return self.merge_trivial(head_commit, &remoteheads);
                     }
-                    printf!("Nope.\n");
+                    printf!(_("Nope.\n"));
                 }
             }
             _ => {
@@ -1275,7 +1301,7 @@ impl Merge {
         let (head, remote) = (&head_commit.object.oid, &commit.object.oid);
         if self.verbosity.get() >= 0 {
             printf!(
-                "Updating {}..{}\n",
+                _("Updating {}..{}\n"),
                 repo_find_unique_abbrev(r, head, DEFAULT_ABBREV.get()),
                 repo_find_unique_abbrev(r, remote, DEFAULT_ABBREV.get())
             );
@@ -1325,11 +1351,11 @@ impl Merge {
         let mut wt_strategy = None;
         for (i, strategy) in use_strategies.iter().enumerate() {
             if i != 0 {
-                printf!("Rewinding the tree to pristine...\n");
+                printf!(_("Rewinding the tree to pristine...\n"));
                 self.restore_state(head, stash.as_ref());
             }
             if use_strategies.len() != 1 {
-                printf!("Trying merge strategy {}...\n", b(&strategy.name));
+                printf!(_("Trying merge strategy {}...\n"), b(&strategy.name));
             }
             // Remember which strategy left the state in the working
             // tree.
@@ -1371,18 +1397,18 @@ impl Merge {
         let Some(best_strategy) = best_strategy else {
             self.restore_state(head, stash.as_ref());
             if use_strategies.len() > 1 {
-                eprintf!("No merge strategy handled the merge.\n");
+                eprintf!(_("No merge strategy handled the merge.\n"));
             } else {
-                eprintf!("Merge with strategy {} failed.\n", b(&use_strategies[0].name));
+                eprintf!(_("Merge with strategy {} failed.\n"), b(&use_strategies[0].name));
             }
             self.apply_autostash();
             return 2;
         };
         // Otherwise, we already have its result in the working tree.
         if !wt_strategy.is_some_and(|wt_strategy| Rc::ptr_eq(best_strategy, wt_strategy)) {
-            printf!("Rewinding the tree to pristine...\n");
+            printf!(_("Rewinding the tree to pristine...\n"));
             self.restore_state(head, stash.as_ref());
-            printf!("Using the {} strategy to prepare resolving by hand.\n", b(&best_strategy.name));
+            printf!(_("Using the {} strategy to prepare resolving by hand.\n"), b(&best_strategy.name));
             self.try_merge_strategy(&best_strategy.name, common, remoteheads, head_commit);
         }
 
@@ -1395,12 +1421,12 @@ impl Merge {
 
         let mut ret = 0;
         if merge_was_ok {
-            eprintf!("Automatic merge went well; stopped before committing as requested\n");
+            eprintf!(_("Automatic merge went well; stopped before committing as requested\n"));
         } else {
             ret = self.suggest_conflicts();
         }
         if self.autostash.get() {
-            printf!("When finished, apply stashed changes with `git stash pop`\n");
+            printf!(_("When finished, apply stashed changes with `git stash pop`\n"));
         }
         ret
     }
@@ -1470,8 +1496,14 @@ fn handle_fetch_head(r: &'static Repository, remotes: &mut Vec<CommitRef>) -> Ve
     }
 
     let hexsz = r.hash_algo().hexsz();
-    for line in merge_names.split_inclusive(|&c| c == b'\n') {
-        let name = line.strip_suffix(b"\n").unwrap_or(line);
+    let mut rest = &merge_names[..];
+    while !rest.is_empty() {
+        // A NUL hides the end of its line and all that follows.
+        let text = until_nul(rest);
+        let newline = text.iter().position(|&c| c == b'\n');
+        let (line, tail) = rest.split_at(newline.map_or(rest.len(), |at| at + 1));
+        let name = &text[..newline.unwrap_or(text.len())];
+        rest = tail;
         let mut commit = None;
         if line.len() >= hexsz + 2 && get_oid_hex(line, r.hash_algo()).is_some() {
             if &line[hexsz..hexsz + 2] != b"\t\t" {

@@ -32,12 +32,13 @@ use crate::run_command::{ChildProcess, finish_command, run_command, start_comman
 use crate::setup::{have_repository, setup_work_tree};
 use crate::stdio::Stream;
 use crate::strbuf;
-use crate::usage::b;
+use crate::strmap::StrMap;
+use crate::usage::{b, set_c_format};
 use crate::wrapper::{
     getenv, git_mkdtemp, lstat, mkdir, open, s_islnk, s_isreg, setenv, stat, symlink, unlink, write_file_buf,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 const BUILTIN_DIFFTOOL_USAGE: [&str; 1] = ["git difftool [<options>] [<commit> [<commit>]] [--] [<path>...]"];
 
@@ -78,6 +79,7 @@ fn parse_index_info(repo: &'static Repository, line: &[u8]) -> Option<IndexInfo>
         if p.first() == Some(&c) {
             return Some(&p[1..]);
         }
+        set_c_format(format_args!("expected '{}', got '%c'", char::from(c)));
         error!("expected '{}', got '{}'", char::from(c), b(p.get(..1).unwrap_or_default()));
         None
     }
@@ -134,7 +136,7 @@ fn use_wt_file(repo: &'static Repository, workdir: &[u8], name: &[u8], oid: &mut
 
 /// The contents of the left and right side: the targets of symlinks, or an
 /// object ID surrounded by brief text for submodules.
-type Pairs = BTreeMap<Vec<u8>, [Vec<u8>; 2]>;
+type Pairs = StrMap<[Vec<u8>; 2]>;
 
 const LEFT: usize = 0;
 const RIGHT: usize = 1;
@@ -143,7 +145,7 @@ fn add_left_or_right(map: &mut Pairs, path: &[u8], content: &[u8], side: usize) 
     // Upstream keeps it as a string in a buffer of this size.
     let content = content.split(|&c| c == 0).next().unwrap_or_default();
     let content = &content[..content.len().min(libc::PATH_MAX as usize - 1)];
-    map.entry(path.to_vec()).or_default()[side] = content.to_vec();
+    map.get_or_insert_with(path, Default::default)[side] = content.to_vec();
 }
 
 fn changed_files(repo: &'static Repository, index_path: &[u8], workdir: &[u8]) -> HashSet<Vec<u8>> {
@@ -238,7 +240,7 @@ fn checkout_path(mode: u32, oid: &ObjectId, path: &[u8], state: &Checkout) -> bo
 /// as text files, resulting in behavior that is analogous to what "git diff"
 /// displays for symlink and submodule diffs.
 fn write_standin_files(repo: &'static Repository, entries: &Pairs, dirs: [&[u8]; 2]) {
-    for (path, contents) in entries {
+    for (path, contents) in entries.iter() {
         for (dir, content) in dirs.iter().zip(contents).filter(|(_, content)| !content.is_empty()) {
             let file = join(dir, path);
             ensure_leading_directories(repo, &file);
@@ -261,7 +263,7 @@ fn link_or_copy(repo: &'static Repository, symlinks: bool, from: &[u8], to: &[u8
     }
     let mode = stat(from).map_or(0o644, |st| st.st_mode.into());
     if !copy_file(repo, to, from, mode) {
-        error!("could not copy '{}' to '{}'", b(from), b(to));
+        error!(raw "could not copy '{}' to '{}'", b(from), b(to));
         return false;
     }
     true
@@ -313,7 +315,7 @@ fn run_dir_diff(
     while strbuf::getdelim(&mut info, &mut fp, 0) {
         if info.starts_with(b"::") {
             die!(
-                "combined diff formats ('-c' and '--cc') are not supported in\n\
+                raw "combined diff formats ('-c' and '--cc') are not supported in\n\
                  directory diff mode ('-d' and '--dir-diff')."
             );
         }
@@ -351,7 +353,7 @@ fn run_dir_diff(
         }
 
         if lmode != 0 && status != b'C' && !checkout_path(lmode, &loid, src_path, &lstate) {
-            error!("could not write '{}'", b(src_path));
+            error!(raw "could not write '{}'", b(src_path));
             return 1;
         }
 
@@ -361,7 +363,7 @@ fn run_dir_diff(
         }
         if !use_wt_file(repo, workdir, dst_path, &mut roid) {
             if !checkout_path(rmode, &roid, dst_path, &rstate) {
-                error!("could not write '{}'", b(dst_path));
+                error!(raw "could not write '{}'", b(dst_path));
                 return 1;
             }
         } else if !roid.is_null() {

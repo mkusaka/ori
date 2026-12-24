@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::dir::{git_url_basename, strip_dir_trailing_slashes};
-use crate::path::normalize_path;
+use crate::path::normalize_path_in_place;
 use crate::pathspec::PATHSPEC_PREFER_CWD;
 use crate::refs::repo_resolve_gitlink_ref;
 use crate::run_command::pipe_command;
@@ -43,26 +43,27 @@ fn add_submodule(add_data: &AddData) {
         if !is_nonbare_repository_dir(sm_path) {
             die!("'{}' already exists and is not a valid git repo", b(sm_path));
         }
-        printf!("Adding existing repo at '{}' to the index\n", b(sm_path));
+        printf!(_("Adding existing repo at '{}' to the index\n"), b(sm_path));
         return;
     }
 
     let submod_gitdir = submodule_name_to_gitdir(the_repository(), &add_data.sm_name);
     if is_directory(&submod_gitdir) {
         if !add_data.force {
-            let mut msg = xstrfmt!("A git directory for '{}' is found locally with remote(s):\n", b(&add_data.sm_name));
+            let mut msg =
+                xstrfmt!(_("A git directory for '{}' is found locally with remote(s):\n"), b(&add_data.sm_name));
             append_fetch_remotes(&mut msg, &submod_gitdir);
             addf!(
                 msg,
-                "If you want to reuse this local git directory instead of cloning again from\n\
+                _("If you want to reuse this local git directory instead of cloning again from\n\
                  \x20 {}\n\
                  use the '--force' option. If the local git directory is not the correct repo\n\
-                 or you are unsure what this means choose another name with the '--name' option.",
+                 or you are unsure what this means choose another name with the '--name' option."),
                 b(&add_data.realrepo)
             );
             die!("{}", b(&msg));
         }
-        printf!("Reactivating local git directory for submodule '{}'\n", b(&add_data.sm_name));
+        printf!(_("Reactivating local git directory for submodule '{}'\n"), b(&add_data.sm_name));
     }
 
     clone_submodule(&mut ModuleCloneData {
@@ -227,7 +228,7 @@ pub(super) fn module_add(mut args: Args, prefix: Prefix, _repo: &'static Reposit
     };
     let ref_storage_format = parse_ref_storage_format(ref_storage_format.take());
     let object_storage_format = parse_object_storage_format(object_storage_format.take());
-    let sm_path = below_prefix(sm_path.map_or_else(|| git_url_basename(repo_url, false, false), Clone::clone));
+    let mut sm_path = below_prefix(sm_path.map_or_else(|| git_url_basename(repo_url, false, false), Clone::clone));
 
     let realrepo = if url_is_relative(repo_url) {
         if prefix.is_some() {
@@ -243,7 +244,7 @@ pub(super) fn module_add(mut args: Args, prefix: Prefix, _repo: &'static Reposit
 
     // normalize path:
     // multiple //; leading ./; /./; /../;
-    let mut sm_path = normalize_path(&sm_path).unwrap_or(sm_path);
+    normalize_path_in_place(&mut sm_path);
     strip_dir_trailing_slashes(&mut sm_path);
     validate_submodule_path_or_die(&sm_path);
 

@@ -2,8 +2,9 @@
 //!
 //! A [`GrepOpt`] is set up with patterns and flags, compiled by
 //! [`compile_grep_patterns`] and then applied to any number of sources. Worker
-//! threads cannot use a repository; they search with [`GrepParams`] in sources
-//! that [`GrepSource::prepare`] completed on the main thread.
+//! threads search with [`GrepParams`] in sources that went through
+//! [`GrepSource::prepare`] on the main thread. All they use of a repository is
+//! its object database, to read the object of the source.
 
 mod pcre2;
 
@@ -18,8 +19,11 @@ use crate::diff::{fill_textconv, want_color};
 use crate::diffcore::{DiffFilespec, FileData};
 use crate::gettext::is_utf8_locale;
 use crate::hash::ObjectId;
+use crate::odb::{Odb, obj_read_lock, obj_read_unlock};
 use crate::parse_options::OptInt;
+use crate::promisor_remote::repo_has_promisor_remote;
 use crate::regex::{REG_EXTENDED, REG_ICASE, REG_NEWLINE, REG_NOTBOL, RegMatch, Regex};
+use crate::replace_object::{prepare_replace_object, replace_refs_enabled};
 use crate::repository::Repository;
 use crate::usage::{b, errno, set_errno};
 use crate::userdiff::{
@@ -1043,6 +1047,16 @@ struct Driver {
     funcname: UserdiffFuncname,
 }
 
+/// The object database for a worker thread
+struct WorkerOdb(&'static Odb);
+// SAFETY: a worker only reads objects with it. While there are workers,
+// `enable_obj_read_lock()` is in force, so that this uses the database only with
+// the global lock held; the main thread takes the same lock for all it does with
+// the database. What else reading looks at, the settings and the replacements,
+// was filled in by `GrepSource::prepare()` before the worker got the source, and
+// sources of repositories that may have to fetch objects do not get here.
+unsafe impl Send for WorkerOdb {}
+
 /// `struct grep_source`
 pub struct GrepSource<'a> {
     pub name: Option<Vec<u8>>,
@@ -1053,8 +1067,10 @@ pub struct GrepSource<'a> {
     driver: Option<Driver>,
     /// Whether `buf` is the text that textconv made.
     converted: bool,
-    /// Whether everything that needs a repository is done.
+    /// Whether a worker thread may search in the source.
     prepared: bool,
+    /// Where such a worker reads the object from
+    odb: Option<WorkerOdb>,
 }
 
 impl<'a> GrepSource<'a> {
@@ -1067,6 +1083,7 @@ impl<'a> GrepSource<'a> {
             driver: None,
             converted: false,
             prepared: false,
+            odb: None,
         }
     }
 
@@ -1097,9 +1114,13 @@ impl<'a> GrepSource<'a> {
         let buf = match &self.ty {
             GrepSourceType::File(filename) => load_file(filename),
             GrepSourceType::Oid(oid) => {
-                // Without a repository, the object has been tried before.
-                let Some(repo) = repo else { return false };
-                let object = repo.objects().read_object(oid);
+                let odb = match (repo, &self.odb) {
+                    (Some(repo), _) => repo.objects(),
+                    (None, Some(odb)) => odb.0,
+                    // The object has been tried before.
+                    (None, None) => return false,
+                };
+                let object = odb.read_object(oid);
                 if object.is_none() {
                     error!("'{}': unable to read {}", b(self.name()), oid);
                 }
@@ -1147,7 +1168,11 @@ impl<'a> GrepSource<'a> {
     fn convert(&mut self, repo: &'static Repository) {
         let driver = self.find_driver(Some(repo));
         self.set_driver(&driver);
-        let Some(textconv) = userdiff_get_textconv(repo, &driver) else { return };
+        // This might set up the cache of the filter from the object database.
+        obj_read_lock();
+        let textconv = userdiff_get_textconv(repo, &driver);
+        obj_read_unlock();
+        let Some(textconv) = textconv else { return };
 
         // The textconv interface is intimately tied to diff_filespecs, so we
         // have to pretend to be one. If we could unify the grep_source
@@ -1158,7 +1183,11 @@ impl<'a> GrepSource<'a> {
             GrepSourceType::File(_) => df.fill(&repo.null_oid(), false, 0o100644),
             GrepSourceType::Buf => BUG!("attempt to textconv something without a path?"),
         }
+        // fill_textconv() writes to the object database and might do more that
+        // must not happen while another thread reads objects.
+        obj_read_lock();
         let text = fill_textconv(repo, Some(&textconv), &df);
+        obj_read_unlock();
         self.buf = Some(Cow::Owned(match Rc::try_unwrap(text) {
             Ok(FileData::Owned(text)) => text,
             Ok(text) => text.to_vec(),
@@ -1167,8 +1196,8 @@ impl<'a> GrepSource<'a> {
         self.converted = true;
     }
 
-    /// Does everything that needs a repository, so that a worker thread can
-    /// search in the source.
+    /// Does everything that needs more of a repository than reading the object,
+    /// so that a worker thread can search in the source.
     pub fn prepare(&mut self, opt: &GrepOpt) {
         let repo = Some(opt.repo);
         if opt.allow_textconv {
@@ -1178,6 +1207,18 @@ impl<'a> GrepSource<'a> {
             self.load_driver(repo);
         }
         if matches!(self.ty, GrepSourceType::Oid(_)) && !self.converted {
+            if !repo_has_promisor_remote(opt.repo) {
+                obj_read_lock();
+                if replace_refs_enabled(opt.repo) {
+                    prepare_replace_object(opt.repo);
+                }
+                obj_read_unlock();
+                self.odb = Some(WorkerOdb(opt.repo.objects()));
+                self.prepared = true;
+                return;
+            }
+            // Fetching a missing object uses much of the main thread's state, and
+            // no other thread could read objects in the meantime.
             // Like the search, which reports an unreadable object twice.
             let binary = opt.binary != GrepBinary::Text && self.is_binary(repo);
             if !(binary && opt.binary == GrepBinary::Nomatch) {
