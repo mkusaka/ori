@@ -9,41 +9,51 @@ is not mentioned there is compared byte for byte.
 import bisect, hashlib, os, re, stat, struct, subprocess, tempfile, time, zlib
 from pathlib import Path
 
+import packs
+from packs import Corrupt, algorithm, checksum
+
 NORMALISED = {
     "index-stat": "Times, device, inode and owner of the entries of an index differ between runs. Each entry shows "
                   "instead whether they are those of the file in the work tree (and which are not), all zero, or whether "
-                  "there is no file; the size stays.",
-    "index-untracked": "The same data and the system in the untracked cache.",
+                  "there is no file; the size stays. The bytes have these data and the hash of them, so no hash is kept.",
+    "index-untracked": "The same data of the directories in the untracked cache; of the two exclude files only whether they are zero.",
     "index-fsmonitor": "The token of the fsmonitor extension contains times and process ids of the daemon.",
-    "index-ieot": "The number of blocks depends on the number of processors; only the presence is shown.",
     "shared-index-name": "The name of a shared index is the hash of a file with stat data; it is replaced by that of "
                          "the normal form, also in the link extension.",
-    "pack-name": "A pack is named after the hash of its bytes, which depend on the choice of deltas. The normal form "
-                 "is named after the set of its objects. The bytes of packs and their indexes are compared "
-                 "separately (class layout).",
-    "midx-name": "Contains the names of packs, therefore likewise.",
+    "pack": "The choice of deltas and the order depend on threads and times. A pack is named after the set of its objects, "
+            "which upstream's git verify-pack must find in it, and the bytes are compared separately (class layout).",
+    "pack-index": "Likewise; the names of the objects are shown, and git verify-pack checks the offsets and CRCs.",
+    "pack-order": "The bits of a bitmap, the reverse indexes and the pack numbers of a multi-pack-index follow the order in the packs. "
+                  "packs.py checks each against the packs and the objects that were read, and shows for each stored bitmap the "
+                  "commit and a digest of its objects; which bitmap is stored as the difference to which is in the class layout.",
+    "midx-name": "Contains the names of packs, therefore likewise; so do the lines of multi-pack-index-chain.",
     "pack-mtimes": "Modification times of objects that were made during the run are shown as <now>.",
+    "commit-graph": "Times of the run are shown as <now>, and offsets of such commits are only checked. The fanout and the order of "
+                    "the names are only checked. The hash of the bytes is kept if nothing in the file depends on the run.",
+    "reftable": "Likewise. Restart points, indexes and lists of blocks by object are only checked, and their number is shown.",
     "reflog-now": "Reflog entries that were made with the time of the clock are shown as <now>.",
     "object-name": "Commits and tags with the time of the clock or a signature, and what contains the name of such an "
                    "object, have other names in each run. They are shown under the hash of their contents with <now> "
                    "and <PGP SIGNATURE> or the like there and with such names for the others, everywhere where at least 7 digits "
                    "of the name appear. Those that agree in all this are shown once: whether there are two "
-                   "depends on whether they were made in the same second.",
+                   "depends on whether they were made in the same second. The compressed bytes are not compared for them.",
+    "push-certificate": "The fingerprint of the key that the test makes.",
     "pack-stream": "Packs with such objects in the input and output of programs are shown as the list of their "
                    "objects; for the others there with the hash of the compressed bytes.",
     "date": "Likewise blobs with nothing but the output of the program date, as <date>.",
-    "not compared": "Modification times and extended attributes of files.",
+    "trace": "Blobs that are a trace: the lines about the place of the program, which upstream only writes if it is built with RUNTIME_PREFIX.",
+    "large blob": "Blobs above 1 MiB in packs are not read for this; if they had such names, that would be reported.",
     "loose-map": "The lines of loose-object-idx after the first one are sorted: upstream writes them in the order of "
                  "its hash table, ori sorted, and readers put them into a table.",
     "checkout-temporary": "The random part of the names .merge_file_XXXXXX and .merge_link_XXXXXX is replaced by the "
                           "hash of the contents and a number for those with the same contents.",
     "pack-temporary": "The random part of tmp_pack_XXXXXX and the like that are left after an error, as above.",
     "reftable-name": "The names of tables end in a random number; it is replaced by the hash of the normal form.",
+    "loose-directory": "objects/XX is shown for the names above that begin with these digits.",
+    "cut": "Of contents above 4 MiB the first 64 KiB are kept, and the hash of all, so that any difference is reported.",
+    "not compared": "Modification times of files, which are those of the run, except through the index; extended attributes, "
+                    "access lists and flags, which Git never sets and macOS adds by itself; the number of links of directories.",
 }
-
-
-class Corrupt(Exception):
-    pass
 
 
 def digest(data):
@@ -84,10 +94,6 @@ class Names:
                 return name[:2] + b"/" + name[2:]
             return self.get(m[0].decode()).encode()
         return HEX_NAME.sub(shown, data) if self.shown else data
-
-
-def algorithm(size):
-    return hashlib.sha1 if size == 20 else hashlib.sha256
 
 
 class Reader:
@@ -157,16 +163,20 @@ def index_tree(data):
     return r, out, node
 
 
-def parse_untracked(data, rawsz):
+def parse_untracked(data, rawsz, worktrees):
     def varint(r):
         return r.offset_varint()
 
     r = Reader(data)
     ident = r.take(varint(r))
-    out = [f"untracked ident {len(ident)} bytes"]
-    for name in "info/exclude", "excludesfile":
-        r.take(36)
-        out.append(f"untracked stat of {name}")
+    out = [f"untracked ident {show(ident)}"]
+
+    def recorded(name):
+        *fields, size = struct.unpack(">9I", r.take(36))
+        return f"{recorded_stat(fields, name, worktrees)} size {size}"
+    out.append(f"untracked stat of info/exclude {recorded(b'.git/info/exclude')}")
+    *fields, size = struct.unpack(">9I", r.take(36))
+    out.append(f"untracked stat of excludesfile {'set' if any(fields) else 'zero'} size {size}")
     out.append(f"untracked flags {r.number(4):x}")
     out.append(f"untracked {r.take(rawsz).hex()} {r.take(rawsz).hex()}")
     out.append(f"untracked exclude per dir {show(r.until(bytes(1)))}")
@@ -182,21 +192,43 @@ def parse_untracked(data, rawsz):
         for _ in range(below):
             directory(name + "/")
     directory("")
+    if len(names) != dirs:
+        raise Corrupt("the number of directories in the untracked cache")
     bitmaps = [ewah(r) for _ in range(3)]  # valid, check_only, sha1_valid
-    out += [f"untracked dir {name!r} valid {i in bitmaps[0]} check_only {i in bitmaps[1]} "
-            f"exclude {i in bitmaps[2]} {files}" for i, (name, files) in enumerate(names)]
+    stats = {i: recorded(os.fsencode(names[i][0].lstrip("/"))) for i in sorted(bitmaps[0])}
+    oids = {i: r.take(rawsz).hex() for i in sorted(bitmaps[2])}
+    out += [f"untracked dir {name!r} valid {stats.get(i)} check_only {i in bitmaps[1]} "
+            f"exclude {oids.get(i)} {files}" for i, (name, files) in enumerate(names)]
+    if r.rest() != b"\0":
+        raise Corrupt("the end of the untracked cache")
     return out
+
+
+def recorded_stat(fields, name, worktrees):
+    """What the times, the inode and so on in an index are, by the file itself."""
+    ctime, ctime_ns, mtime, mtime_ns, dev, ino, uid, gid = fields
+    if not any(fields):
+        return "zero"
+    for worktree in worktrees:
+        try:
+            current = stat_fields(os.lstat(os.path.join(os.fsencode(worktree), name)))
+        except (OSError, ValueError):
+            continue
+        return "file" + "".join(f"-{k}" for k, x, y in zip(STAT_FIELDS, current, ((ctime, ctime_ns), (mtime, mtime_ns), dev, ino, uid, gid)) if x != y)
+    return "no file"
 
 
 def ewah(r):
     bits, words = r.number(4), r.number(4)
     data = [r.number(8) for _ in range(words)]
-    r.number(4)
+    last, start = r.number(4), 0
     found, position, i = set(), 0, 0
     while i < words:
-        marker = data[i]
+        marker, start = data[i], i
         i += 1
         run, literal = (marker >> 1) & 0xffffffff, marker >> 33
+        if i + literal > words or marker & 1 and not run:
+            raise Corrupt("words of a bitmap")
         if marker & 1:
             found.update(range(position, min(position + 64 * run, bits)))
         position += 64 * run
@@ -204,6 +236,8 @@ def ewah(r):
             found.update(position + b for b in range(64) if word >> b & 1)
             position += 64
         i += literal
+    if last != start or bits != max(found, default=-1) + 1 or position != (bits + 63) // 64 * 64:
+        raise Corrupt("a bitmap")
     return found
 
 
@@ -226,26 +260,19 @@ def parse_index(data, worktrees, shared):
         start = r.position
         starts.append(start)
         fields = struct.unpack(">10I", r.take(40))
-        ctime, ctime_ns, mtime, mtime_ns, dev, ino, mode, uid, gid, size = fields
+        mode, size, more = fields[6], fields[9], ""
         oid, flags = r.take(rawsz).hex(), r.number(2)
         extended = r.number(2) if flags & 0x4000 else 0
         if version == 4:
             strip = r.offset_varint()
-            name = name[:len(name) - strip] + r.until(b"\0")
+            name, more = name[:len(name) - strip] + r.until(b"\0"), f" stripped {strip}"
         else:
             name = r.until(b"\0")
-            r.position = start + (r.position - 1 - start + 8) // 8 * 8
-        recorded = (ctime, ctime_ns), (mtime, mtime_ns), dev, ino, uid, gid
-        state = "zero" if not any(fields[:6] + fields[7:9]) else "no file"
-        for worktree in worktrees if state != "zero" else ():
-            try:
-                current = stat_fields(os.lstat(os.path.join(os.fsencode(worktree), name)))
-            except (OSError, ValueError):
-                continue
-            state = "file" + "".join(f"-{k}" for k, x, y in zip(STAT_FIELDS, current, recorded) if x != y)
-            break
+            if any(r.take((start - r.position) % 8)):
+                raise Corrupt("padding")
+        state = recorded_stat((*fields[:6], *fields[7:9]), name, worktrees)
         out.append(f"{mode:06o} {oid} {flags >> 12 & 3} {show(name)}\tstat {state} size {size} "
-                   f"valid {flags >> 15} extended {flags >> 14 & 1} flags {extended:04x} length {flags & 0xfff}")
+                   f"valid {flags >> 15} extended {flags >> 14 & 1} flags {extended:04x} length {flags & 0xfff}{more}")
     entries_end, headers = r.position, b""
     while r:
         kind, body = r.take(4), Reader(r.take(r.number(4)))
@@ -269,13 +296,15 @@ def parse_index(data, worktrees, shared):
             bitmaps = [sorted(ewah(body)) for _ in range(2)] if body else []
             out.append(f"link {shared.get(base, base)} delete, replace {bitmaps}")
         elif kind == b"UNTR":
-            out += parse_untracked(body.data, rawsz)
+            out += parse_untracked(body.data, rawsz, worktrees)
         elif kind == b"FSMN":
             v = body.number(4)
             token = body.take(8) if v == 1 else body.until(b"\0")
-            body.number(4)
-            shown = "<time>" if v == 1 else "<token>" if token else ""
-            out.append(f"fsmonitor version {v} token {shown} dirty {sorted(ewah(body))}")
+            size, start = body.number(4), body.position
+            shown, dirty = "<time>" if v == 1 else "<token>" if token else "", sorted(ewah(body))
+            if size != body.position - start or body:
+                raise Corrupt("the size of the fsmonitor bitmap")
+            out.append(f"fsmonitor version {v} token {shown} dirty {dirty}")
         elif kind == b"IEOT":
             ieot, blocks = body.number(4), []
             while body:
@@ -288,34 +317,6 @@ def parse_index(data, worktrees, shared):
 
 
 # Packs
-
-def index_of_pack(data):
-    """The sorted object names of a pack index of version 2."""
-    if data[:4] != b"\xfftOc":
-        raise Corrupt("pack index version")
-    n = struct.unpack_from(">I", data, 8 + 255 * 4)[0]
-    for rawsz in 20, 32:
-        table = 8 + 1024 + n * (rawsz + 8)
-        if table <= len(data) - 2 * rawsz and (len(data) - 2 * rawsz - table) % 8 == 0 \
-                and data[-rawsz:] == algorithm(rawsz)(data[:-rawsz]).digest():
-            return [data[i:i + rawsz].hex() for i in range(1032, 1032 + n * rawsz, rawsz)]
-    raise Corrupt("pack index")
-
-
-def parse_midx(data, packs, names):
-    r = Reader(data, 4)
-    version, oid_version, chunks, bases, npacks = r.number(1), r.number(1), r.number(1), r.number(1), r.number(4)
-    table = [(r.take(4), r.number(8)) for _ in range(chunks + 1)]
-    rawsz = 20 if oid_version == 1 else 32
-    chunk = {k: data[a:b] for (k, a), (_, b) in zip(table, table[1:])}
-    pack = [show(name).replace(".idx", "") for name in chunk[b"PNAM"].split(b"\0") if name]
-    pack = [packs.get(name, name) for name in pack]
-    oids = [chunk[b"OIDL"][i:i + rawsz].hex() for i in range(0, len(chunk[b"OIDL"]), rawsz)]
-    where = [struct.unpack_from(">I", chunk[b"OOFF"], 8 * i)[0] for i in range(len(oids))]
-    return "\n".join([f"midx version {version} hash {oid_version} bases {bases} packs {npacks}",
-                      "chunks " + " ".join(sorted(show(k) for k in chunk)), checksum(data, rawsz), *sorted(pack),
-                      *sorted(f"{names.get(oid)} {pack[w]}" for oid, w in zip(oids, where))])
-
 
 def parse_pack(data, names):
     """The objects of a pack, or None if it is not a whole one."""
@@ -348,10 +349,6 @@ def parse_pack(data, names):
                 continue
         out.append(f"{name}{base} size {size} compressed {digest(packed)}")
     return "\n".join([f"pack of {count} objects", *out]) + "\n"
-
-
-def checksum(data, rawsz):
-    return "checksum " + ("valid" if algorithm(rawsz)(data[:-rawsz]).digest() == data[-rawsz:] else "WRONG")
 
 
 def parse_graph(data, names, now):
@@ -395,7 +392,10 @@ def parse_graph(data, names, now):
         if blooms:
             line += " paths " + chunk[b"BDAT"][12 + (blooms[i - 1] if i else 0):12 + blooms[i]].hex()
         lines.append(line)
-    return "\n".join([f"commit-graph version {version} hash {hash_version} bases {bases} {below}", checksum(data, rawsz),
+    first = [int(oid[:2], 16) for oid in oids]
+    good = numbers(b"OIDF") == [bisect.bisect_right(first, i) for i in range(256)] and oids == sorted(set(oids)) and table[-1] == (bytes(4), len(data) - rawsz) \
+        and table[0][1] == 8 + 12 * (chunks + 1) and blooms == sorted(blooms) and (not blooms or blooms[-1] == len(chunk[b"BDAT"]) - 12)
+    return "\n".join([f"commit-graph version {version} hash {hash_version} bases {bases} {below} fanout {packs.right(good)}", checksum(data, rawsz),
                       "chunks " + " ".join(f"{show(k)}" for k in chunk), "paths " + chunk.get(b"BDAT", b"")[:12].hex(),
                       *sorted(lines)])
 
@@ -411,7 +411,7 @@ def parse_reftable(data, now):
     if version == 2:
         rawsz, header, footer = {b"sha1": 20, b"s256": 32}[r.take(4)], 28, 72
     out = [f"reftable version {version} block size {size} updates {low}-{high}"]
-    position, end = header, len(data) - footer
+    position, end, blocks, objects, indexed = header, len(data) - footer, {}, {}, {}
 
     def string(r):
         return show(r.take(r.offset_varint()))
@@ -429,15 +429,34 @@ def parse_reftable(data, now):
             following = len(data) - len(inflate.unused_data)
         else:
             block, following = data[start:start + length], start + length
+        if following <= position or following > end or kind not in b"rgio":
+            raise Corrupt("a block of a reftable")
         restarts = int.from_bytes(block[length - 2:length], "big")
-        b, key = Reader(block[:length - 2 - 3 * restarts], position - start + 4), b""
-        while b and kind in b"rg":
+        b, key, whole = Reader(block[:length - 2 - 3 * restarts], position - start + 4), b"", set()
+        number = 0
+        while b:
+            place, number = b.position, number + 1
             prefix, more = b.offset_varint(), b.offset_varint()
+            if prefix > len(key) or kind == b"i" and more & 7:
+                raise Corrupt("a key of a reftable")
             key, value = key[:prefix] + b.take(more >> 3), more & 7
+            if not prefix:
+                whole.add(place)
+            if kind == b"i":
+                indexed[b.offset_varint()] = key
+                continue
+            if kind == b"o":
+                value = value or b.offset_varint()
+                places = [b.offset_varint() for _ in range(value)]
+                indexed[key] = [sum(places[:i + 1]) for i in range(value)]
+                continue
             if kind == b"r":
                 line = f"ref {show(key)} at +{b.offset_varint()}"
                 if value in (1, 2):
-                    line += " " + " ".join(b.take(rawsz).hex() for _ in range(value))
+                    oids = [b.take(rawsz) for _ in range(value)]
+                    for oid in oids:
+                        objects.setdefault(oid, set()).add(start)
+                    line += " " + " ".join(oid.hex() for oid in oids)
                 elif value == 3:
                     line += " -> " + string(b)
                 else:
@@ -451,11 +470,20 @@ def parse_reftable(data, now):
                 else:
                     line += " deleted"
             out.append(line)
+        # The last key of the block is that in the index, and only whole names can be found by a binary search.
+        blocks[start] = key
+        points = {int.from_bytes(block[i:i + 3], "big") for i in range(length - 2 - 3 * restarts, length - 2, 3)}
+        out.append(f"block {show(kind)} of {number}, {restarts} restarts {packs.right(points <= whole and len(points) == restarts)}")
         position = following
     tail = data[end:]
     refs, *others = struct.unpack_from(">5Q", tail, header)
     out.append(f"footer {'as' if tail[:header] == data[:header] else 'NOT AS'} the header, checksum "
                f"{'valid' if zlib.crc32(tail[:-4]) == int.from_bytes(tail[-4:], 'big') else 'WRONG'}")
+    # What refers to blocks; an object that is in too many of them has none.
+    prefixes = {key: sorted(set().union(*(at for oid, at in objects.items() if oid.startswith(key)))) for key in indexed if isinstance(key, bytes)}
+    good = all(blocks.get(k) == v if isinstance(k, int) else v in ([], prefixes[k]) for k, v in indexed.items()) \
+        and (not prefixes or all(any(oid.startswith(key) for key in prefixes) for oid in objects))
+    out.append(f"{len(indexed)} references to blocks {packs.right(good)}")
     out.append(f"blocks at {refs} {others}, objects abbreviated to {others[0] & 31}")
     return "\n".join(out)
 
@@ -526,7 +554,9 @@ class Snapshots:
         self.root, self.store, self.since, self.git = str(root), store, since, git
         self.cache, self.state = {}, {}
         self.names, self.seen, self.normal, self.directories = Names(), set(), {}, {}
-        self.racy = []
+        self.racy, self.usual = [], None
+        # What packs.py checks bitmaps and indexes against; it is kept when the files go.
+        self.objects, self.indexes, self.owners = packs.Objects(), {}, {}
 
     def loose_object(self, path):
         """(name, kind, contents) or None"""
@@ -556,6 +586,8 @@ class Snapshots:
             sizes = [line.split() for line in git("cat-file", "--batch-check", "--buffer", lines=oids).splitlines()]
             data = git("cat-file", "--batch", "--buffer",
                        lines=[s[0].decode() for s in sizes if len(s) == 3 and (s[1] != b"blob" or int(s[2]) <= 1 << 20)])
+        for name, kind, size in (s for s in sizes if len(s) == 3 and s[1] == b"blob" and int(s[2]) > 1 << 20):
+            self.objects.add(name.decode(), kind, None)
         position = 0
         while position < len(data):
             end = data.index(b"\n", position)
@@ -563,7 +595,8 @@ class Snapshots:
             if not size:
                 return
             position = end + 1 + int(size[0])
-            yield name.decode(), kind, data[end + 1:position]
+            if algorithm(rawsz)(b"%s %s\0" % (kind, size[0]) + data[end + 1:position]).hexdigest() == name.decode():
+                yield name.decode(), kind, data[end + 1:position]
             position += 1
 
     def name_objects(self, found):
@@ -578,12 +611,14 @@ class Snapshots:
             elif (m := PACK.match(path.rsplit("/", 1)[-1])) and m[2] == "idx" and (key := (path, st.st_ino, st.st_mtime_ns)) not in self.seen:
                 self.seen.add(key)
                 try:
-                    oids = index_of_pack(Path(self.root, path).read_bytes())
-                except (Corrupt, OSError, struct.error):
+                    oids = [oid.hex() for oid in packs.Pack(Path(self.root, path).read_bytes()).lexical]
+                except (Corrupt, OSError, struct.error, IndexError):
                     continue
                 if oids := [oid for oid in oids if oid not in self.seen]:
                     new.update((o[0], o[1:]) for o in self.packed_objects(path, oids))
         self.seen.update(new)
+        for name, (kind, data) in new.items():
+            self.objects.add(name, kind, data)
         if not self.names.shown and all(kind == b"tree" or kind == b"blob" and self.blob(data) == data or kind not in (b"tree", b"blob") and self.message(data) == data
                                         for kind, data in new.values()):
             return {}
@@ -693,7 +728,14 @@ class Snapshots:
             elif data[:4] == b"REFT":
                 return "reftable", parse_reftable(data, self.now).encode(), data
             elif data[:4] == b"MIDX":
-                return "midx", parse_midx(data, self.packs, self.names).encode(), data
+                rawsz = 20 if data[5] == 1 else 32
+                if data[-rawsz:] not in self.owners:
+                    raise Corrupt("multi-pack-index")
+                return "midx", packs.layer_text(self.owners[data[-rawsz:]], self.names).encode(), data
+            elif data[:4] == b"BITM":
+                return "bitmap", packs.parse_bitmap(data, self.owners, self.objects, self.names).encode(), data
+            elif data[:4] == b"RIDX":
+                return "rev", packs.parse_reverse(data, self.owners, 20 if data[8:12] == b"\0\0\0\1" else 32).encode(), data
             elif data[:4] == b"CGPH":
                 return "commit-graph", parse_graph(data, self.names, self.now).encode(), data
             elif data[:4] == b"MTME":
@@ -738,13 +780,15 @@ class Snapshots:
             if (m := PACK.match(base)) and m[2] == "idx":
                 if key not in self.cache:
                     try:
-                        oids = index_of_pack(Path(self.root, path).read_bytes())
+                        pack = packs.Pack(Path(self.root, path).read_bytes())
+                        self.indexes[m[1]] = self.owners[pack.checksum] = pack
+                        oids = [oid.hex() for oid in pack.lexical]
                         text = "\n".join(sorted(map(self.names.get, oids))).encode()
                         self.cache[key] = "pack-{" + digest(text)[:16] + "}", text
                         if any(oid in self.names.shown for oid in oids):
                             shown[m[1][5:]] = digest(text).ljust(len(m[1]) - 5, "0")
-                    except (Corrupt, OSError, struct.error):
-                        self.cache[key] = m[1], b""
+                    except (Corrupt, OSError, struct.error, IndexError):
+                        self.cache[key] = m[1], b"corrupt"
                 self.packs[m[1]] = self.cache[key][0]
             elif m := SHARED.match(base):
                 if key not in self.cache:
@@ -754,7 +798,35 @@ class Snapshots:
                         continue
                 self.shared[m[1]] = "{" + self.cache[key][:16] + "}"
         self.names.add(shown)
+        for path, st in found.items():
+            if not isinstance(st, str) and stat.S_ISREG(st.st_mode) and re.search(r"(^|/)multi-pack-index(-[0-9a-f]{40,64}\.midx)?$", path):
+                self.layer(path, (path, st.st_ino, st.st_mtime_ns, st.st_size, "layer"))
         return shown
+
+    def layer(self, path, key=None):
+        """Reads a multi-pack-index with those below it, for what refers to it."""
+        if key in self.cache:
+            return self.cache[key]
+        layer = None
+        try:
+            data, directory = Path(self.root, path).read_bytes(), Path(self.root, path).parent
+            rawsz = 20 if data[5] == 1 else 32
+            if data[:4] == b"MIDX" and checksum(data, rawsz).endswith("valid"):
+                below, name = None, data[-rawsz:].hex()
+                if path.endswith(".midx"):
+                    chain = (directory / "multi-pack-index-chain").read_text().split()
+                    if (n := chain.index(name)):
+                        below = self.owners.get(bytes.fromhex(chain[n - 1])) or self.layer(f"{path.rpartition('/')[0]}/multi-pack-index-{chain[n - 1]}.midx")
+                try:
+                    reverse = (directory / f"multi-pack-index-{name}.rev").read_bytes()
+                except OSError:
+                    reverse = None
+                layer = self.owners[data[-rawsz:]] = packs.Layer(data, below, reverse, self.indexes, self.packs)
+        except (Corrupt, OSError, ValueError, IndexError, KeyError, struct.error):
+            pass
+        if key:
+            self.cache[key] = layer
+        return layer
 
     def fanout(self, path, found):
         """The names that a directory is shown with. An empty one keeps those that it had."""
@@ -769,6 +841,9 @@ class Snapshots:
     def take(self):
         """The changes since the last call: (new lines by path, removed paths, new names of objects)."""
         self.until = int(time.time()) + 1
+        if os.path.isdir(self.root):
+            root = os.stat(self.root)
+            self.usual = root.st_uid, root.st_gid
         # A file that changed shortly before it was read can change again without another time: those of Linux
         # go on in steps of up to 10 ms. It is read again.
         for key in self.racy:
@@ -790,7 +865,7 @@ class Snapshots:
             if kind == stat.S_IFDIR:
                 # Those of loose objects have the first digits of their shown names.
                 for shown in self.fanout(path, found):
-                    new[shown + "/"] = f"dir {mode:o}"
+                    new[shown + "/"] = f"dir {mode:o}" + self.owner(st)
             elif kind == stat.S_IFLNK:
                 try:
                     new[path] = "link " + os.readlink(os.path.join(self.root, path))
@@ -809,31 +884,45 @@ class Snapshots:
                 if TEMPORARY.match(path):
                     name = f"{path[:-6]}{{{line.split()[1][:16]}}}"
                     name += f" {sum(other.startswith(name) for other in new)}"
-                new[name] = f"{line} {mode:o} links {st.st_nlink}" + (f" | {raw}" if raw else "")
+                new[name] = f"{line} {mode:o} links {st.st_nlink}" + self.owner(st) + (f" | {raw}" if raw else "")
         changed = {p: line for p, line in new.items() if self.state.get(p) != line}
         removed = [p for p in self.state if p not in new]
         self.state = new
         return changed, removed, names
+
+    def owner(self, st):
+        """Only if it is not that of the trash directory."""
+        return "" if (st.st_uid, st.st_gid) == self.usual else f" owner {st.st_uid} {st.st_gid}"
+
+    def verified(self, path, pack):
+        """Whether the objects in a pack are those of its index."""
+        with tempfile.TemporaryDirectory() as d:
+            p = subprocess.run([self.git, "verify-pack", f"--object-format={'sha1' if len(pack.checksum) == 20 else 'sha256'}", os.path.join(self.root, path)],
+                               cwd=d, env={"PATH": "/usr/bin:/bin", "HOME": d, "GIT_CONFIG_NOSYSTEM": "1"}, capture_output=True)
+        return "right" if p.returncode == 0 else "WRONG"
 
     def file(self, path, st):
         """Normal name, contents, and the hash of the bytes if they are not the same."""
         kind, normal, data = self.contents(path, st)
         directory, slash, base = path.rpartition("/")
         directory += slash
-        raw = ""
+        raw, copy = "", ".bak" if base.endswith(".bak") else ""
+        base = base.removesuffix(copy)
         if (m := PACK.match(base)) and m[1] in self.packs:
             base = f"{self.packs[m[1]]}.{m[2]}"
-            if m[2] in ("pack", "idx", "rev", "bitmap"):
-                raw, kind = digest(data), m[2]
-                normal = next(v[1] for k, v in self.cache.items() if isinstance(v, tuple) and v[0] == self.packs[m[1]]) \
-                    if m[2] == "idx" else b""
+            if m[2] == "idx" and m[1] in self.indexes:
+                kind, normal = "idx", next(v[1] for v in self.cache.values() if isinstance(v, tuple) and v[0] == self.packs[m[1]])
+            elif m[2] == "pack" and not copy and m[1] in self.indexes:
+                kind, normal = "pack", self.verified(path, self.indexes[m[1]]).encode()
         elif m := SHARED.match(base):
             base = "sharedindex." + self.shared[m[1]]
         elif m := MIDX.match(base):
             if m[2] == "midx":
                 base = "multi-pack-index-{" + digest(normal or data)[:16] + "}.midx"
             else:
-                base, raw, normal = "multi-pack-index-{}." + m[2], digest(data), b""
+                # Of layers there are several.
+                layer = self.owners.get(bytes.fromhex(m[1])) if directory.endswith("multi-pack-index.d/") else None
+                base = "multi-pack-index-{" + (packs.digest([packs.layer_text(layer, self.names)])[:16] if layer else "") + "}." + m[2]
         elif m := TABLE.match(base):
             base = m[1] + "{" + digest(normal or data)[:16] + "}.ref"
         elif base == "tables.list":
@@ -846,13 +935,14 @@ class Snapshots:
                     names.append(TABLE.sub(r"\1{missing}.ref", name))
             normal = "\n".join(names).encode()
         elif base == "multi-pack-index-chain":
-            normal, raw = str(data.count(b"\n")).encode(), digest(data)
+            layers = [self.owners.get(bytes.fromhex(name)) if re.fullmatch("([0-9a-f]{2})+", name) else None for name in data.decode(errors="replace").splitlines()]
+            normal, raw = "\n".join(packs.digest([packs.layer_text(layer, self.names)]) if layer else "not known" for layer in layers).encode(), digest(data)
         elif m := LOOSE.search(path):
             directory, base = path[:m.start()], self.names.replace(m[0].encode()).decode()
         if kind == "object" and directory + base == path or kind in ("reftable", "mtimes", "commit-graph") \
                 and b"<now>" not in normal and self.names.replace(normal) == normal:
             # Nothing in it depends on the run.
             raw = digest(data)
-        if kind == "midx":  # its reverse index and the offsets
+        if kind in ("pack", "idx", "rev", "bitmap", "midx"):  # the order of the objects and the deltas
             raw = digest(data)
-        return directory + base, f"{kind} {self.store.put(data if normal is None else normal)}", raw
+        return directory + base + copy, f"{kind} {self.store.put(data if normal is None else normal)}", raw
