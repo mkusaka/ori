@@ -221,8 +221,10 @@ def parse_index(data, worktrees, shared):
     r = Reader(data[:-rawsz], 4)
     version, count = r.number(4), r.number(4)
     out, name = [f"index version {version} entries {count} hash {end}"], b""
+    starts = []
     for _ in range(count):
         start = r.position
+        starts.append(start)
         fields = struct.unpack(">10I", r.take(40))
         ctime, ctime_ns, mtime, mtime_ns, dev, ino, mode, uid, gid, size = fields
         oid, flags = r.take(rawsz).hex(), r.number(2)
@@ -244,8 +246,14 @@ def parse_index(data, worktrees, shared):
             break
         out.append(f"{mode:06o} {oid} {flags >> 12 & 3} {show(name)}\tstat {state} size {size} "
                    f"valid {flags >> 15} extended {flags >> 14 & 1} flags {extended:04x} length {flags & 0xfff}")
+    entries_end, headers = r.position, b""
     while r:
         kind, body = r.take(4), Reader(r.take(r.number(4)))
+        if kind == b"EOIE":
+            offset, checksum = body.number(4), body.rest()
+            out.append(f"EOIE offset {'valid' if offset == entries_end else 'WRONG'} "
+                       f"hash {'valid' if checksum == algorithm(rawsz)(headers).digest() else 'WRONG'}")
+        headers += kind + len(body.data).to_bytes(4, "big")
         if kind == b"TREE":
             body, lines, node = index_tree(body.data)
             node.rawsz = rawsz
@@ -268,9 +276,13 @@ def parse_index(data, worktrees, shared):
             body.number(4)
             shown = "<time>" if v == 1 else "<token>" if token else ""
             out.append(f"fsmonitor version {v} token {shown} dirty {sorted(ewah(body))}")
-        elif kind in (b"EOIE", b"IEOT"):
-            out.append(kind.decode())
-        else:
+        elif kind == b"IEOT":
+            ieot, blocks = body.number(4), []
+            while body:
+                offset, number = body.number(4), body.number(4)
+                blocks.append(f"{number} at {starts.index(offset) if offset in starts else 'WRONG'}")
+            out.append(f"IEOT version {ieot} entries {', '.join(blocks)}")
+        elif kind != b"EOIE":
             out.append(f"{show(kind)} {body.rest().hex()}")
     return "\n".join(out)
 
@@ -505,6 +517,9 @@ PUSHER = re.compile(rb"^(pusher )SHA256:[A-Za-z0-9+/]{43}(?= )", re.M)
 AUTHOR = re.compile(rb"^( ?(?:author|committer|tagger) .*> )(\d+)(?= [+-]\d{4}$)", re.M)
 
 
+GONE = FileNotFoundError, NotADirectoryError  # also if a directory above it has gone
+
+
 class Snapshots:
     """`git` reads the objects in packs; it is not one of the programs under test."""
     def __init__(self, root, store, since, git):
@@ -639,13 +654,19 @@ class Snapshots:
                 with os.scandir(os.path.join(self.root, directory)) as entries:
                     names = [e.name for e in entries]
             except OSError as e:
-                found[directory + "/?"] = e.strerror
+                if isinstance(e, GONE) and not os.path.lexists(os.path.join(self.root, directory)):
+                    found.pop(directory, None)
+                else:
+                    found[directory + "/?"] = e.strerror
                 continue
             for name in names:
                 path = os.path.join(directory, name)
                 try:
                     st = os.lstat(os.path.join(self.root, path))
-                except OSError:
+                except GONE:
+                    continue
+                except OSError as e:
+                    found[path] = e.strerror
                     continue
                 found[path] = st
                 if stat.S_ISDIR(st.st_mode):
@@ -653,10 +674,12 @@ class Snapshots:
         return found
 
     def contents(self, path, st):
-        """(kind, normal form or None, bytes)"""
+        """(kind, normal form or None, bytes); an error of GONE if a process in the background has removed it."""
         try:
             data = Path(self.root, path).read_bytes()
         except OSError as e:
+            if isinstance(e, GONE) and not os.path.lexists(os.path.join(self.root, path)):
+                raise
             return "unreadable", None, e.strerror.encode()
         loose = LOOSE.search(path)
         try:
@@ -725,7 +748,10 @@ class Snapshots:
                 self.packs[m[1]] = self.cache[key][0]
             elif m := SHARED.match(base):
                 if key not in self.cache:
-                    self.cache[key] = digest(self.contents(path, st)[1] or b"")
+                    try:
+                        self.cache[key] = digest(self.contents(path, st)[1] or b"")
+                    except GONE:
+                        continue
                 self.shared[m[1]] = "{" + self.cache[key][:16] + "}"
         self.names.add(shown)
         return shown
@@ -766,13 +792,19 @@ class Snapshots:
                 for shown in self.fanout(path, found):
                     new[shown + "/"] = f"dir {mode:o}"
             elif kind == stat.S_IFLNK:
-                new[path] = "link " + os.readlink(os.path.join(self.root, path))
+                try:
+                    new[path] = "link " + os.readlink(os.path.join(self.root, path))
+                except GONE:
+                    continue
             elif kind != stat.S_IFREG:
                 new[path] = f"special {kind:o} {mode:o}"
             else:
                 key = path, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
                 if key not in self.cache:
-                    self.cache[key] = self.file(path, st)
+                    try:
+                        self.cache[key] = self.file(path, st)
+                    except GONE:
+                        continue
                 name, line, raw = self.cache[key]
                 if TEMPORARY.match(path):
                     name = f"{path[:-6]}{{{line.split()[1][:16]}}}"
@@ -811,7 +843,7 @@ class Snapshots:
                     part, text, whole = self.contents(directory + name, None)
                     names.append(TABLE.sub(lambda m: m[1] + "{" + digest(text or whole)[:16] + "}.ref", name))
                 except OSError:
-                    names.append(name)
+                    names.append(TABLE.sub(r"\1{missing}.ref", name))
             normal = "\n".join(names).encode()
         elif base == "multi-pack-index-chain":
             normal, raw = str(data.count(b"\n")).encode(), digest(data)
