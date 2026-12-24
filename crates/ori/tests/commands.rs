@@ -831,3 +831,35 @@ fn migration_of_broken_references() {
         assert_eq!(refs, git(&["for-each-ref"]));
     }
 }
+
+/// strtol() with base 0 takes the base from the number. In glibc, that
+/// includes binary numbers.
+#[test]
+fn numbers_of_any_base() {
+    let Some(pair) = Pair::new("bases") else { return };
+    for value in ["0b11", "0B11", "0b1k", "0b", "0b2", "-0b11", "0x1f", "017", "08", "0x"] {
+        for kind in ["--type=int", "--type=bool-or-int"] {
+            pair.compare(&["-c", &format!("a.b={value}"), "config", kind, "a.b"], "");
+        }
+    }
+    let author = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+    for i in 0..12 {
+        let mut commit = author.to_vec();
+        let date = format!("--date={} +0000", 1_700_000_000 + i);
+        commit.extend(["commit", "-q", "--allow-empty", "-m", "x", &date]);
+        for side in ["theirs", "ours"] {
+            let env = [("GIT_COMMITTER_DATE", "1700000000 +0000")];
+            assert_eq!(pair.run(side, &commit, &env, b"").code, Some(0));
+        }
+    }
+    let head = pair.compare(&["rev-parse", "HEAD"], "");
+    for (depth, commits) in [("0x2", 2), ("010", 8), ("3", 3)] {
+        pair.compare(&["init", "-q", depth], "");
+        pair.compare(
+            &["-C", depth, "fetch-pack", "-q", "--no-progress", &format!("--depth={depth}"), "..", "HEAD"],
+            "",
+        );
+        let log = pair.compare(&["-C", depth, "rev-list", head.trim()], "");
+        assert_eq!(log.lines().count(), commits, "{depth}");
+    }
+}
