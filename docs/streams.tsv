@@ -7,6 +7,7 @@
 add-interactive.c, add-patch.c	list, patch_update_file and others	fflush(stdout), no result	add_interactive.rs, add_patch.rs	same
 apply.c	write_out_one_reject	fclose, no result	apply/write.rs	same
 builtin/add.c	edit_patch	closed by diff_free(), no result	builtin/add.rs	fixed: was flushed, and again when dropped
+builtin/archive.c	cmd_archive	setvbuf(stderr) by lines; exit() writes the rest	builtin/archive.rs, stdio.rs	same
 builtin/am.c	split_mail_conv	fclose, no result; exit() writes the rest if the conversion dies	builtin/am.rs	fixed: hg_patch_to_mail() flushed before each date; the file was opened as fopen_for_writing() does
 builtin/am.c	parse_mail (info)	fclose, no result	builtin/am.rs	same
 builtin/am.c	write_commit_patch, write_index_patch	closed by diff_free(), no result	builtin/am.rs	fixed: was flushed, and again when dropped
@@ -60,6 +61,7 @@ odb/source-files.c	odb_source_files_create_on_disk (alternates)	ferror, commit_l
 odb/source-files.c	odb_source_files_generate_pack	fflush, ferror, fclose	odb/source_files.rs	same
 pack-write.c	write_promisor_file	ferror, fclose	pack_write.rs	same
 pkt-line.c	packet_fwrite, packet_fwrite_fmt, packet_fflush	fwrite_or_die, fflush_or_die	pkt_line.rs, write_or_die.rs	fixed: exit() could not try again, as the stream was in use
+progress.c	display	fflush(stderr), no result	progress.rs	same; only of use in git archive, as standard error has no buffer elsewhere
 promisor-remote.c	fetch_objects	fclose, dies	promisor_remote.rs	same
 refs/files-backend.c	create_symref_lock	the result of a write; closed with the lock	refs/files_backend.rs	same
 refs/files-backend.c	files_reflog_expire	close_lock_file_gently, commit_lock_file	refs/files_backend.rs	same
@@ -78,6 +80,7 @@ sequencer.c	write_update_refs_state	commit_lock_file	sequencer/todo.rs	same
 server-info.c	update_info_file	the result of each write, rename_tempfile	server_info.rs	same
 tempfile.c	close_tempfile_gently	ferror, fclose	tempfile.rs	same
 transport-helper.c	do_take_over, disconnect_helper	fclose of a stream for reading	transport_helper.rs	same
+usage.c	vfreportf	fflush(stderr), no result, before the message goes past the buffer	usage.rs	same
 upload-pack.c	do_reachable_revlist	ferror, fflush, fclose	upload_pack.rs	same
 upload-pack.c	upload_pack	fflush_or_die(stdout)	upload_pack.rs	same
 write-or-die.c	maybe_flush_or_die, fwrite_or_die, fflush_or_die	die, and exit() tries again	write_or_die.rs	fixed: exit() could not, as the stream was in use

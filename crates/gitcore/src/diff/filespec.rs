@@ -415,10 +415,8 @@ pub(super) fn run_external_diff(
         DiffFile::None => cmd.no_stdout = true,
         DiffFile::Stdout => {}
         DiffFile::Stream(stream) => {
-            let mut stream = stream.borrow_mut();
-            stream.flush();
             // SAFETY: duplicates an open descriptor.
-            cmd.out = unsafe { libc::dup(stream.fd()) };
+            cmd.out = unsafe { libc::dup(stream.borrow().fd()) };
             if cmd.out < 0 {
                 die_errno!("dup failed");
             }

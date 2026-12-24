@@ -10,6 +10,7 @@ use crate::pkt_line::*;
 use crate::remote::remote_get;
 use crate::repository::Repository;
 use crate::sideband::SidebandType;
+use crate::stdio;
 use crate::transport::Transport;
 use crate::usage::b;
 use crate::wrapper::{close, xopen};
@@ -88,5 +89,6 @@ pub fn cmd_archive(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: 
     if let Some(remote) = remote.take() {
         return run_remote_archiver(&args, &remote, &exec.take().unwrap_or_default(), output.as_deref());
     }
+    stdio::buffer_lines_of_stderr();
     write_archive(args, prefix, repo, output.as_deref(), false)
 }

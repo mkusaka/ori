@@ -67,6 +67,7 @@ impl Handle {
 
 static IN: Mutex<Pending> = Mutex::new(Pending::new(0));
 static OUT: Mutex<Pending> = Mutex::new(Pending::new(1));
+static ERR: Mutex<Pending> = Mutex::new(Pending::new(2));
 
 /// The streams that own a descriptor, in the order of the C library. BSD has a
 /// table in which a new stream takes the first free place; GNU has a list.
@@ -407,6 +408,8 @@ impl Drop for Stream {
 
 static STDIN: Mutex<Stream> = Mutex::new(Stream::standard(0, Handle::Static(&IN)));
 static STDOUT: Mutex<Stream> = Mutex::new(Stream::standard(1, Handle::Static(&OUT)));
+/// Only has a buffer after [`buffer_lines_of_stderr`].
+static STDERR: Mutex<Stream> = Mutex::new(Stream::standard(2, Handle::Static(&ERR)));
 
 pub fn stdin() -> MutexGuard<'static, Stream> {
     STDIN.lock().unwrap_or_else(|e| e.into_inner())
@@ -437,7 +440,39 @@ pub fn puts(line: impl AsRef<[u8]>) {
 pub fn eprint_fmt(args: fmt::Arguments<'_>) {
     let mut v = Vec::new();
     crate::strbuf::addf(&mut v, args);
-    let _ = write_in_full(2, &v);
+    eprint_bytes(&v);
+}
+
+/// `fprintf_ln(stderr, ...)`: standard error has no buffer, so the end of the line is a write of its
+/// own. A server passes on what it reads at a time, which makes that visible to its client.
+pub fn eprint_fmt_ln(args: fmt::Arguments<'_>) {
+    eprint_fmt(args);
+    eprint_bytes(b"\n");
+}
+
+fn eprint_bytes(text: &[u8]) {
+    let mut stream = STDERR.lock().unwrap_or_else(|e| e.into_inner());
+    if stream.line_buffered {
+        stream.write(text);
+    } else {
+        let _ = write_in_full(2, text);
+    }
+}
+
+/// `setvbuf(stderr, NULL, _IOLBF, BUFSIZ)`: from now on, what [`eprintf`](crate::eprintf) and
+/// [`eprintf_ln`](crate::eprintf_ln) print is written by lines.
+pub fn buffer_lines_of_stderr() {
+    let mut stream = STDERR.lock().unwrap_or_else(|e| e.into_inner());
+    stream.line_buffered = true;
+    if BSD {
+        // GNU only takes a size together with a buffer.
+        stream.size = BUFSZ;
+    }
+}
+
+/// `fflush(stderr)`, which reports and the progress need, as the reports go past the buffer.
+pub fn flush_stderr() {
+    ERR.lock().unwrap_or_else(|e| e.into_inner()).flush();
 }
 
 /// `printf()` to the buffered standard output.
@@ -449,6 +484,11 @@ macro_rules! printf {
 #[macro_export]
 macro_rules! eprintf {
     ($($a:tt)*) => { $crate::stdio::eprint_fmt($crate::fmt!($($a)*)) };
+}
+/// `fprintf_ln(stderr, ...)`, see [`eprint_fmt_ln`](crate::stdio::eprint_fmt_ln).
+#[macro_export]
+macro_rules! eprintf_ln {
+    ($($a:tt)*) => { $crate::stdio::eprint_fmt_ln($crate::fmt!($($a)*)) };
 }
 
 static ATEXIT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
@@ -475,10 +515,12 @@ pub fn flush_all() {
     let open = open_streams();
     if BSD {
         flush(&OUT);
+        flush(&ERR);
         open.iter().for_each(|pending| flush(pending));
     } else {
         // From the newest to the oldest
         open.iter().rev().for_each(|pending| flush(pending));
+        flush(&ERR);
         flush(&OUT);
     }
 }
