@@ -485,6 +485,10 @@ def bitmaps(directory):
         text = s.store.get(s.state[shown].split()[1]).decode(errors="replace")
         check(f"finds one object that is missing in the bitmap of a commit, {name}", [f[0] for f in found] == ["state"] and "WRONG without" in text
               and not any(compare.by_rules(compare.about(known, f[0], f[2]), *(compare.text(v, s.store).splitlines() for v in f[3:]))[1] for f in found), str(found))
+        # What the test "git fsck correctly identifies good and bad bitmaps" does; the objects are checked all the same.
+        texts = [normal(data[:12] + b"bogus" + sound[17:]) for sound in (data, sealed(changed, rawsz))]
+        check(f"reads a bitmap whose owner a test has damaged, {name}", all(f"checksum WRONG, names it as {b'bogus'.hex()}..." in text for text in texts)
+              and ["WRONG without" in text for text in texts] == [False, True], str([text[:300] for text in texts]))
         # Another order of the same objects is a difference in the layout only.
         sh("rm .git/objects/pack/multi-pack-index*; touch -t 200001010000 $(ls .git/objects/pack/*.pack | head -1); git multi-pack-index write --bitmap", trash)
         one = s.take() and s.state[shown]
@@ -975,6 +979,7 @@ def rules(_):
     marked = [("1b76360d2432b69f970d2ce5cd6f0772e85f8f22", "name  with 'sq' and $x", 46), ("351f4ba825db77a6a48f03bd3652b8660539c8d9", "test.i", 100)]
     checked = lambda *sizes: [entry(oid, path, "file", size) for (oid, path, _), size in zip(marked, sizes)]
     bug = ["START", "init handshake complete", "IN: clean a 57 [OK] -- OUT: 57 . [OK]", "STOP"]
+    ed = "0b968294884af115eb5a1b941b3dabd48470c3bb"
     packed3 = [[f"{oid} commit 217", f"{oid} tree 69", f"{oid} blob 6"] for oid in (H, G)]
     delay = "test-tool rot13-filter --log=bug.log clean smudge delay"
     packed = [f"{H} commit 200 130 12", f"{G} blob   7 16 142", "non delta: 2 objects", "x.pack: ok", f"objects/pack/pack-{H}.pack: ok"]
@@ -1006,6 +1011,9 @@ def rules(_):
          [([" 9 files changed, 7 insertions(+)"],), ([],), ([" 8 files changed, 9 insertions(+)"],), ([" 9 files changed, 9 insertions(+)", "x"],), ("where", "git commit -m two"), ("t0022-x",)]),
         *((t, *rest) for t in ("t5326-x", "t5327-x") for rest in [
             ("layout", ".git/objects/pack/multi-pack-index-{}.bitmap", ["1"], ["2"], [("t5310-x",), ("where", ".git/objects/pack/pack-{}.bitmap")]),
+            ("layout", ".git/objects/pack/multi-pack-index", ["1"], ["2"], [("t5310-x",), ("where", ".git/objects/pack/multi-pack-index-chain")]),
+            ("state", "actual", ["a", "b"], ["b", "a"], [(["a"],), (["b", "a", "a"],), (["b", "c"],), ("where", "expect")]),
+            ("stdout", "git rev-list --objects --use-bitmap-index second", ["a", "b"], ["b", "a"], [(["a"],), (["b", "c"],), ("where", "git rev-list --objects second")]),
             ("layout", "partial-clone.git/objects/pack/pack-{}.pack", ["1"], ["2"], [("where", ".git/objects/pack/pack-{}.pack")]),
             ("state", "partial-clone.git/have", packed, [packed[3], f"{G} blob   5 21 90 1 {H}", packed[0], f"objects/pack/pack-{G}.pack: ok", "non delta: 1 object", "chain length = 1: 1 object"],
              [([packed[0], *packed[2:]],), ([packed[0], packed[1].replace("blob", "tree"), *packed[2:]],), ([*packed[:4], f"objects/pack/pack-{G}.pack: bad"],),
@@ -1016,8 +1024,6 @@ def rules(_):
         ("t5334-x", "stdout", "git -c core.multiPackIndex=false cat-file --batch-all-objects --batch-check --unordered", [*packed3[0], *packed3[1]], [*packed3[1], *packed3[0]], [
             (packed3[0],), ([*packed3[1], *packed3[0], "x"],), ([*packed3[1], *packed3[0][::-1]],), ([*packed3[1][:2], *packed3[0], packed3[1][2]],),
             ([*packed3[1], *packed3[1]],), ("t5310-x",), ("where", "git cat-file --batch-all-objects --batch-check")]),
-        ("t5326-x", "state", "actual", ["a", "b"], ["b", "a"], [(["a"],), (["b", "a", "a"],), (["b", "c"],), ("where", "expect")]),
-        ("t5326-x", "stdout", "git rev-list --objects --use-bitmap-index second", ["a", "b"], ["b", "a"], [(["a"],), (["b", "c"],), ("where", "git rev-list --objects second")]),
         ("t5326-x", "layout", ".git/objects/pack/pack-{12}.bitmap.bak", ["1"], ["2"], [("where", ".git/objects/pack/pack-{12}.bitmap"), ("t5310-x",)]),
         ("t0027-x", "state", ".git/index", ["a", *checked(74, 0)], ["a", *checked(0, 74)], [
             (["b", *checked(0, 74)],), (["a", *checked(0, 74), "x"],), (["a", *checked(75, 74)],), (["a", checked(0)[0].replace("stat file", "stat file-size"), checked(0, 74)[1]],),
@@ -1035,6 +1041,9 @@ def rules(_):
         ("t5319-x", "started", f"git repack -d > git multi-pack-index write --preferred-pack=pack-{H}.pack x", ["-"], ["started"],
          [("t5310-x",), ("where", "git repack -d > git multi-pack-index write x")]),
         ("t5319-x", "stderr", "git rev-list --test-bitmap HEAD", ["a", f"Located via pack '{H}'."], ["a", f"Located via pack '{G}'."], [(["b", f"Located via pack '{G}'."],), (["a"],)]),
+        ("t5319-x", "state", ".git/index", [entry(ed, "file_101", "file", 8196), "x"], [entry(ed, "file_101", "file-ctime-mtime", 8196), "x"], [
+            ([entry(ed, "file_102", "file-ctime-mtime", 8196), "x"],), ([entry(ed, "file_101", "file-ctime-mtime", 8197), "x"],), ([entry(ed, "file_101", "file-ctime-mtime-ino", 8196), "x"],),
+            ([entry(H, "file_101", "file-ctime-mtime", 8196), "x"],), ([entry(ed, "file_101", "file-ctime-mtime", 8196), "y"],), ("t5318-x",), ("where", "x/.git/index")]),
         ("t5319-x", "state", "actual", ["a", f"test-64-{H}.idx"], ["a", f"test-64-{G}.idx"], [(["a", f"test-65-{G}.idx"],), (["a"],)]),
         ("t5319-x", "state", f"objects64/pack/test-64-{H}.idx", ["-"], ["x"], [("where", f"objects64/pack/test-65-{H}.idx")]),
         ("t5319-x", "state", "objects64/pack/multi-pack-index", [f"{I} test-64-{H}"], [f"{I} test-64-{G}"], [([f"{I} test-65-{G}"],), (["checksum WRONG", f"{I} test-64-{G}"],)]),

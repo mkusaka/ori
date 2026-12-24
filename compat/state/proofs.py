@@ -286,7 +286,8 @@ def duplicates(git, _):
 
 def preferred(git, _):
     """t5326, bitmaps of a multi-pack-index: git multi-pack-index write prefers the pack with the oldest time in seconds,
-    and of several the first in the order of the directory. The bitmap has the objects of that pack first."""
+    and of several the first in the order of the directory. The bitmap has the objects of that pack first,
+    and git rev-list --use-bitmap-index shows the same objects in the order of the bitmap."""
     t = Trash(git)
     t.sh("export GIT_AUTHOR_DATE=@1112354055 GIT_COMMITTER_DATE=@1112354055; git init -q; git config maintenance.auto false; for i in 1 2 3; do echo $i >f; git add f; git commit -q -m $i; git repack -q; done")
     directory, now = t.path / ".git/objects/pack", int(time.time()) - 9
@@ -296,7 +297,9 @@ def preferred(git, _):
             os.utime(pack, (now - (pack == oldest),) * 2)
         t.sh("rm -f .git/objects/pack/multi-pack-index*; git multi-pack-index write --bitmap 2>/dev/null")
         bitmap, = directory.glob("multi-pack-index-*.bitmap")
-        print(f"  {name}: {hashlib.sha1(bitmap.read_bytes()).hexdigest()}")
+        shown = t.sh("git rev-list --objects --use-bitmap-index HEAD").splitlines()
+        print(f"  {name}: {hashlib.sha1(bitmap.read_bytes()).hexdigest()}, rev-list {snapshot.digest(chr(10).join(shown).encode())[:12]}, "
+              f"sorted {snapshot.digest(chr(10).join(sorted(line.split()[0] for line in shown)).encode())[:12]}")
 
 
 def unordered(git, _):
