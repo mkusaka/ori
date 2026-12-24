@@ -398,6 +398,10 @@ def about(rules, kind, where):
 def by_rules(rules, a, b):
     """The lines that rules explain, as an expression, and the class: the last one in EXAMINED
     of the rules that are needed, or empty if something is left. a and b are lists of lines."""
+    simple = [r for r in rules if r[3] not in ("*", "order", *FORMS) and not r[3].startswith(("words ", "order ", "distinct ", "each "))]
+    explained = "|".join(r[3] for r in simple) or "(?!)"
+    left = [[line for line in lines if not re.fullmatch(explained, line)] for lines in (a, b)]
+    needed = [r[4] for r in simple if any(re.fullmatch(r[3], line) for line in changes(a, b))]
     for _, _, _, lines, rule, _ in rules:
         if lines in FORMS:
             shown = [FORMS[lines](side) for side in (a, b)]
@@ -407,15 +411,15 @@ def by_rules(rules, a, b):
         way, _, besides = lines.partition(" but ") if lines.startswith(("order but ", "distinct but ")) else (lines, "", "(?!)")
         rest = [[x for x in side if not re.fullmatch(besides, x)] for side in (a, b)]
         some = way.startswith("order of ") and [[x for x in side if not re.fullmatch(way[9:], x)] for side in (a, b)]
-        each = way.startswith("each ") and [[re.fullmatch(way[5:], x) is not None or x for x in side] for side in (a, b)]
-        if lines == "*" or each and each[0] == each[1] or way == "order" and sorted(rest[0]) == sorted(rest[1]) or way == "distinct" and set(rest[0]) == set(rest[1]) or (
+        if way.startswith("each "):
+            each = [[re.fullmatch(way[5:], x) is not None or x for x in side] for side in left]
+            if left[0] != left[1] and each[0] == each[1]:
+                return "(?!)", max(needed + [rule], key=EXAMINED.index)
+            continue
+        if lines == "*" or way == "order" and sorted(rest[0]) == sorted(rest[1]) or way == "distinct" and set(rest[0]) == set(rest[1]) or (
                 some and some[0] == some[1] and sorted(a) == sorted(b)) or lines.startswith("words ") and all(
                 re.fullmatch(lines[6:], word) for word in changes(" ".join(a).split(), " ".join(b).split())):
             return "(?!)", rule
-    rules = [r for r in rules if r[3] not in ("*", "order", *FORMS) and not r[3].startswith(("words ", "order ", "distinct ", "each "))]
-    explained = "|".join(r[3] for r in rules) or "(?!)"
-    left = [[line for line in lines if not re.fullmatch(explained, line)] for lines in (a, b)]
-    needed = [r[4] for r in rules if any(re.fullmatch(r[3], line) for line in changes(a, b))]
     return explained, max(needed, key=EXAMINED.index) if needed and left[0] == left[1] else ""
 
 
