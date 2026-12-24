@@ -2,7 +2,8 @@
  "perl -e 'alarm 10; exec @ARGV' git grep --no-index -W world -- end": {
   "differs": [
    "status",
-   "stdout"
+   "stdout",
+   "status of a command"
   ],
   "upstream status": -14,
   "status": 0,
@@ -12,7 +13,8 @@
  "perl -e 'alarm 10; exec @ARGV' git grep --no-index -W --threads=1 world -- only": {
   "differs": [
    "status",
-   "stdout"
+   "stdout",
+   "status of a command"
   ],
   "upstream status": -14,
   "status": 0,
@@ -22,7 +24,8 @@
  "perl -e 'alarm 10; exec @ARGV' git grep --no-index -W -n -C1 world -- tab": {
   "differs": [
    "status",
-   "stdout"
+   "stdout",
+   "status of a command"
   ],
   "upstream status": -14,
   "status": 0,

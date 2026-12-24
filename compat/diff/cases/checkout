@@ -287,7 +287,7 @@ echo n >n; git add n; git restore --staged n; git status --short
 echo n >n; git add n; git restore --staged --worktree n; git status --short
 rm a; git rm -q --cached file; git restore --staged .; git status --short
 printf 'a\nfile\n' >../l; echo d >a; echo d >file; git restore --pathspec-from-file=../l; git status --short
-git -c core.splitIndex=true checkout side; git checkout main; git status --short
+git -c core.splitIndex=true checkout side; sleep 0.1; git checkout main; git status --short
 git -c core.untrackedCache=true checkout side; git checkout main; git status --short
 git -c core.fsmonitor=false checkout side; git status --short
 printf '#!/bin/sh\nprintf "tok\\0/\\0"\n' >.git/hooks/fsm; chmod +x .git/hooks/fsm; git config core.fsmonitor .git/hooks/fsm; git update-index --fsmonitor; git checkout side; git status --short; git checkout main; git status --short; git ls-files -f

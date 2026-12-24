@@ -86,8 +86,8 @@ printf 'x\0y\n' | git commit-graph write --stdin-commits; printf "$(git rev-pars
 git clone -q --bare . ../o.git; printf '../../../../o.git/objects\0x\n' >.git/objects/info/alternates; git clone -q . ../c 2>&1; cat ../c/.git/objects/info/alternates; git count-objects -v
 git bundle create -q ../b main; (printf '# v2 git bundle\n'; printf "$(git rev-parse HEAD) refs/heads/main\0x\n\n") >../c; git bundle list-heads ../c; (printf '# v2 git bundle\n'; printf "$(git rev-parse HEAD)\vrefs/heads/main\n\n") >../c; git bundle list-heads ../c
 (printf '# v3 git bundle\n@object-format=sha1\0x\n'; printf "%s refs/heads/main \f\n\n" $(git rev-parse HEAD)) >../c; git bundle list-heads ../c | od -c; printf '# v2 git bundle\n-x\0y z\n\n' >../c; git bundle list-heads ../c; printf '# v3 git bundle\n@x\0y\n\n' >../c; git bundle list-heads ../c
-echo c >c; git add c; git commit -q -m three; GIT_SEQUENCE_EDITOR='sed -i.bak -e "1s/pick/edit/"' git rebase -q -i HEAD~2; printf "pick $(git rev-parse HEAD) x\0y\n" >.git/rebase-merge/done; printf "exec a\0b\n" >.git/rebase-merge/git-rebase-todo; git status; printf 'refs/heads/q\0r\n' >.git/rebase-merge/head-name; git status | head -3
-git bisect start HEAD v1; printf 'x\0y\n' >.git/BISECT_START; git status | head -4; git bisect reset
+echo c >c; git add c; git commit -q -m three; GIT_SEQUENCE_EDITOR='sed -i.bak -e "1s/pick/edit/"' git rebase -q -i HEAD~2; printf "pick $(git rev-parse HEAD) x\0y\n" >.git/rebase-merge/done; printf "exec a\0b\n" >.git/rebase-merge/git-rebase-todo; git status; printf 'refs/heads/q\0r\n' >.git/rebase-merge/head-name; git status | sed -n 1,3p
+git bisect start HEAD v1; printf 'x\0y\n' >.git/BISECT_START; git status | sed -n 1,4p; git bisect reset
 printf 'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\0y\n+z\n' | git patch-id
 printf 'diff --git "a/x\\000y" "b/x\\000z"\nnew file mode 100644\n' | git apply --numstat -; printf 'diff --git a/a "b/a\\000z"\nold mode 100644\nnew mode 100755\n' | git apply --summary -
 for i in "1 h" " 1 h" "x h" "+1 h" "1h" "1" "1 h\377" "1 h\0x"; do printf "$i" >.git/gc.pid; git gc; echo $?; done

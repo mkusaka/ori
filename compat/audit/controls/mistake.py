@@ -31,8 +31,18 @@ if name == "a process left behind" and args[0] == "commit" and os.fork() == 0:
     os.closerange(0, 3)
     time.sleep(90)
     os._exit(0)
-out, err, status = done.stdout, done.stderr, done.returncode
 dot = Path(".git")
+if name == "files that come and go" and args[0] == "commit" and os.fork() == 0:
+    os.setsid()
+    os.closerange(0, 256)  # also the pipe, so that nobody waits
+    end = time.monotonic() + 10
+    while time.monotonic() < end and dot.exists():
+        for n in range(200):
+            os.close(os.open(dot / f"x{n}", os.O_CREAT, 0o600))
+        for n in range(200):
+            (dot / f"x{n}").unlink(missing_ok=True)
+    os._exit(0)
+out, err, status = done.stdout, done.stderr, done.returncode
 
 
 def edit_index(change, checksum=True, path=dot / "index"):
@@ -41,6 +51,14 @@ def edit_index(change, checksum=True, path=dot / "index"):
     if not change(data):
         return
     path.write_bytes(bytes(data) + (hashlib.sha1(data).digest() if checksum else b"\1" * 20))
+
+
+def edit_keybox(change):
+    """Keeps the modification time, which is compared for itself."""
+    path = Path("pubring.kbx")
+    info = path.stat()
+    path.write_bytes(change(path.read_bytes()))
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
 
 
 def put(at, value):
@@ -151,6 +169,12 @@ elif name == "file written again" and args[0] == "log":
 elif name == "temporary file" and args[0] == "log":
     (dot / "tmp").touch()
     (dot / "tmp").unlink()
+elif name == "keybox: other times" and main:
+    edit_keybox(lambda data: data[:16] + b"\1" * 8 + data[24:])
+elif name == "keybox: other flags" and main:
+    edit_keybox(lambda data: data[:7] + b"\2" + data[8:])
+elif name == "keybox: another key" and main:
+    edit_keybox(lambda data: data + b"key")
 elif name == "stdout before stderr" and args[0] == "rev-parse":
     pass  # as below; upstream writes stdout when it ends
 elif args[0] == "update-ref" and (name == "processes: trace cut in a line" or name == "processes: trace without content"):

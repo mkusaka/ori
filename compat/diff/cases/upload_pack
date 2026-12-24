@@ -133,6 +133,6 @@ printf '[uploadpack]\n\tlazyFetchTrusted = rel\n\tlazyFetchTrusted = *\n' >>../h
 . ./lib; f=$(o maintop | sed 's,..,&/,'); rm srv/.git/objects/$f; v0 srv "want $(o main) side-band-64k no-progress" 0000 done
 . ./lib; f=$(o maintop | sed 's,..,&/,'); rm srv/.git/objects/$f; v0 srv "want $(o main) no-progress" 0000 done
 printf '#!/bin/sh\ncat >/dev/null; echo "$@" >&2; sleep 0.1; printf "PACKstub"\n' >h; chmod +x h; git config --global uploadpack.packObjectsHook "$PWD/h"; . ./lib; v2 srv "want $(o main)" "have $(o l3)" thin-pack ofs-delta include-tag "deepen 2" done
-printf '#!/bin/sh\nsleep 1.5; printf PACK; sleep 1.5; exit 3\n' >h; chmod +x h; git config --global uploadpack.packObjectsHook "$PWD/h"; git config --global uploadpack.keepAlive 1; . ./lib; v2 srv "want $(o main)" done
+printf '#!/bin/sh\nsleep 1.5; printf PACK; sleep 1.25; exit 3\n' >h; chmod +x h; git config --global uploadpack.packObjectsHook "$PWD/h"; git config --global uploadpack.keepAlive 1; . ./lib; v2 srv "want $(o main)" done
 printf '#!/bin/sh\ncat >/dev/null; kill -9 $$\n' >h; chmod +x h; git config --global uploadpack.packObjectsHook "$PWD/h"; . ./lib; v2 srv "want $(o main)" done
 printf '#!/bin/sh\necho stub\n' >h; chmod +x h; git -C srv config uploadpack.packObjectsHook "$PWD/h"; . ./lib; v2 srv "want $(o main)" no-progress done

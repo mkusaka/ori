@@ -2,7 +2,8 @@
  "git diagnose --no-suffix >/dev/null; rm -f *.zip; ls": {
   "differs": [
    "stderr",
-   "file repo"
+   "file repo",
+   "status of a command"
   ],
   "upstream status": 0,
   "status": 0,
@@ -11,7 +12,8 @@
  },
  "cd ..; mkdir n; cd n; git diagnose -s x 2>&1 | grep -Ev '^(SHA-256|OpenSSL|built|Avail)'; rm -f *.zip": {
   "differs": [
-   "stdout"
+   "stdout",
+   "status of a command"
   ],
   "upstream status": 0,
   "status": 0,
@@ -21,7 +23,8 @@
  "git bugreport --no-suffix --diagnose >/dev/null; rm -f *.zip *.txt; ls": {
   "differs": [
    "stderr",
-   "file repo"
+   "file repo",
+   "status of a command"
   ],
   "upstream status": 0,
   "status": 0,

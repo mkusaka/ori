@@ -3,7 +3,8 @@
   "differs": [
    "status",
    "stdout",
-   "stderr"
+   "stderr",
+   "status of a command"
   ],
   "upstream status": 142,
   "status": 0,
@@ -14,7 +15,8 @@
   "differs": [
    "status",
    "stdout",
-   "stderr"
+   "stderr",
+   "status of a command"
   ],
   "upstream status": 142,
   "status": 0,
@@ -25,7 +27,8 @@
   "differs": [
    "status",
    "stdout",
-   "stderr"
+   "stderr",
+   "status of a command"
   ],
   "upstream status": 142,
   "status": 0,

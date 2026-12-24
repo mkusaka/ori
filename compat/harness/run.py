@@ -184,6 +184,12 @@ def main():
                                             capture_output=True, text=True).stdout.strip()
         meta["ori_dirty"] = bool(subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"],
                                                 capture_output=True, text=True).stdout)
+    if impl:
+        # What is tested is what is installed, which need not be the commit of the sources next to it.
+        options = subprocess.run([binary, "version", "--build-options"], capture_output=True, text=True).stdout
+        built = re.search("^built from commit: ([0-9a-f]+)$", options, re.M)
+        if built and built[1] != meta["ori_commit"]:
+            meta.update(sources=meta["ori_commit"], ori_commit=built[1])
     if a.update:
         if old_meta["binary_sha256"] != meta["binary_sha256"]:
             sys.exit("--update: the records are those of another binary")

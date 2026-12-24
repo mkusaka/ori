@@ -18,7 +18,8 @@ $HOME/age $1
 X
 cat >../home/age <<'X'
 #!/bin/sh
-# The files are of second 13.
+# age equal|newer|older, or age none FILE: the files are of second 13.
+test $1 != none || exec touch -t 200504071513.13 $2
 case $1 in equal) s=13;; newer) s=14;; older) s=12;; esac
 touch -t 200504071513.13 a b dir/c dir/d
 touch -t 200504071513.$s "$(git rev-parse --git-path index)" $(ls "$(git rev-parse --git-dir)"/sharedindex.* 2>/dev/null)
