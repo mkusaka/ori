@@ -262,11 +262,36 @@ Both are closed in b50bd1c, according to its owner. That commit also judges mark
 they begin to differ. In t0021 and t1701 this drops marks without a report: `fresh()` looks at all lines of the index, also
 at those that a rule explains, finds that not all are marks, and returns nothing. Fixed in 9f415ff, of which the audit only read the change; its owner ran the reproduction.
 
+## Complete run of compat/diff with fbe6847
+
+The case files as they were at the build of fbe6847, with every variant, for that build against upstream dec13ab on macOS
+(`.work/runs/diff-fbe6847`, ended on 2026-12-24). **This is not a result of a release candidate**: many fixes came later.
+
+| Class | Lines |
+| --- | --- |
+| Equal | 21,542 |
+| Documented in `docs/known-differences.md`, exactly as recorded | 20 |
+| Unexpected | 30 |
+| All | 21,592 |
+
+| Unexpected | Lines | Cause | Later |
+| --- | --- | --- | --- |
+| `rev_list`, `rev_list_missing` | 16 | Order of omitted and missing objects | Equal with 6974a9d |
+| `fsck_order` | 3 | Order of the messages about `.gitmodules` | Equal with 6974a9d |
+| `repack` | 2 | Order of omitted objects | Equal with c3807d5 |
+| `am -i` without a terminal | 4 | Real, fixed in ff67746 | Equal with c3807d5 |
+| `merge`, `git merge-one-file` | 2 | Real, order of two messages | Equal with c3807d5 |
+| `receive_pack` with a new shallow root | 2 | Race of the case: upstream differs from itself in 4 of 5 runs | Case changed |
+| `remote_helpers`, `git remote-ext x cat` | 1 | Race of the case, in both programs | Case changed |
+
+The run was started again three times (exhausted processes, a stray signal, a fault of the harness); `NOTES` in its directory says
+which records were kept. The lines before the third start ran with a harness that did not wait for maintenance in the
+background, so that a lock left in a prepared copy could keep maintenance from running with both; that would not be seen.
+
 ## Not looked at, or only in part
 
 * The official suite was not run again with `ori-cand4`; numbers of tests are from cand3.
-* `compat/diff` was not run completely with the stricter comparison: `packs` and `archive`
-  completely, 399 lines of 14 case files, 169 with mixed servers, and all changed lines.
+* `compat/diff` was run completely with the stricter comparison for `ori-fbe6847` only; see above.
 * The Rust tests were read and compiled, not run. `compat/faults`: only `--controls` and the
   signals to the group were run.
 * `compat/exhaustion.py` was run on macOS only. `compat/state`, `compat/faults` and `compat/interop` do not
