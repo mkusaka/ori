@@ -515,6 +515,8 @@ fn revert_selected(r: &'static Repository, head: Option<ObjectId>, files: &Files
 
     let paths: Vec<_> = files.selection().map(<[u8]>::to_vec).collect();
     let mut diffopt = DiffOptions::new(r);
+    // C starts with zeros here instead of repo_diff_setup(): pairs are broken, which may fetch their blobs
+    diffopt.break_opt = 0;
     diffopt.pathspec = parse_pathspec(0, PATHSPEC_PREFER_FULL | PATHSPEC_LITERAL_PATH, None, &paths);
 
     diffopt.output_format = DIFF_FORMAT_CALLBACK;
