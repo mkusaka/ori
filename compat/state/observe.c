@@ -254,13 +254,14 @@ INTERPOSE(my_close, close)
 
 static pid_t my_fork(void)
 {
-	pid_t ret = fork();
+	/* The child cannot ask for it: getppid() is 1 if the parent has already ended. */
+	pid_t parent = getpid(), ret = fork();
 	if (!ret) {
 		for (int i = 0; i < 3; i++) {
 			stream_hash[i] = 0xcbf29ce484222325;
 			stream_len[i] = 0;
 		}
-		record('F', getppid(), 0, NULL, 0);
+		record('F', parent, 0, NULL, 0);
 	}
 	return ret;
 }
